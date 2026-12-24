@@ -1105,7 +1105,8 @@ fn only_the_value_this_version_writes_means_lock_facts() {
     for (value, want) in [
         ("0", false),
         ("1", false),
-        ("3", false),
+        ("2", false),
+        ("4", false),
         ("", false),
         (LOCK_VERSION, true),
     ] {

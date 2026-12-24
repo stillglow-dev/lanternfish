@@ -12,7 +12,6 @@
 //! They are compared here and go nowhere else: the result of a join is a
 //! state, a reason and entry numbers.
 
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use super::npm::semver;
@@ -157,23 +156,13 @@ enum Known<'t> {
 #[derive(Debug)]
 struct RangeText<'t> {
     text: &'t str,
-    whole: Range,
-    /// The alternatives that can name a pre-release.
-    alternatives: Vec<Alternative<'t>>,
-}
-
-#[derive(Debug)]
-struct Alternative<'t> {
-    text: &'t str,
-    range: Option<Range>,
+    range: Range,
 }
 
 #[derive(Debug)]
 struct VersionText<'t> {
     text: &'t str,
     version: Version,
-    /// `1.0.0` and `rc.1` of `1.0.0-rc.1`.
-    prerelease: Option<(&'t str, &'t str)>,
 }
 
 fn meaning(ecosystem: Ecosystem, text: &str) -> Option<Meaning<'_>> {
@@ -186,35 +175,22 @@ fn meaning(ecosystem: Ecosystem, text: &str) -> Option<Meaning<'_>> {
 fn known(ecosystem: Ecosystem, text: &str) -> Option<Known<'_>> {
     match ecosystem {
         Ecosystem::Npm => semver::Version::parse(text).map(|v| Known::Npm(v, text.trim().len())),
-        _ => version_text(text).map(Known::Cargo),
+        _ => version_text(ecosystem, text).map(Known::Cargo),
     }
 }
 
 fn range_text(ecosystem: Ecosystem, text: &str) -> Option<RangeText<'_>> {
-    let whole = parse_range(ecosystem, text)?;
-    // A text that is a range is not long, but for blanks around it.
-    let text = text.trim();
-    let alternatives = text
-        .split("||")
-        .filter(|a| a.contains('-'))
-        .map(|a| Alternative {
-            text: a,
-            range: parse_range(ecosystem, a),
-        })
-        .collect();
     Some(RangeText {
-        text,
-        whole,
-        alternatives,
+        range: parse_range(ecosystem, text)?,
+        // A text that is a range is not long, but for blanks around it.
+        text: text.trim(),
     })
 }
 
-fn version_text(text: &str) -> Option<VersionText<'_>> {
-    let version = Version::parse(text)?;
+fn version_text(ecosystem: Ecosystem, text: &str) -> Option<VersionText<'_>> {
     Some(VersionText {
+        version: Version::parse(ecosystem, text)?,
         text: text.trim(),
-        version,
-        prerelease: text.split('+').next().unwrap_or(text).split_once('-'),
     })
 }
 
@@ -248,7 +224,7 @@ impl<'t> Ranges<'t> {
 
     /// Whether a version satisfies a range, in the grammar of npm or Cargo.
     /// `None`: the text is no range that we understand, or no version, or the
-    /// order of two pre-releases is in doubt, or the comparisons are used up.
+    /// comparisons are used up.
     pub(super) fn satisfied(&mut self, range: &'t str, version: &'t str) -> Option<bool> {
         let ecosystem = self.ecosystem;
         let r = self.ranges.number(range, |t| meaning(ecosystem, t));
@@ -302,80 +278,11 @@ fn compare(
     left: &mut usize,
 ) -> Result<Option<bool>, UsedUp> {
     // A long text counts for more than one.
-    let mut spend = |work: usize| spend(left, work);
-    spend(1 + (range.text.len() + version.text.len()) / 64)?;
+    let work = 1 + (range.text.len() + version.text.len()) / 64;
+    spend(left, work)?;
     #[cfg(test)]
     COMPARED.with(|n| n.set(n.get() + 1));
-    let v = &version.version;
-    let Some((core, tag)) = version.prerelease else {
-        return Ok(Some(range.whole.contains(v)));
-    };
-    // A pre-release satisfies only an alternative that names a pre-release
-    // of the same version: `2.0.0-rc.1` is below 2 and still not in `^1`.
-    let mut in_doubt = false;
-    for alternative in &range.alternatives {
-        let mut named = false;
-        // [`Version`] serves every ecosystem and takes `rc10` for more than
-        // `rc2`. In npm and Cargo that is text, and less.
-        let mut orders_agree = true;
-        for (at, _) in alternative.text.match_indices('-') {
-            // Not the end of a longer number.
-            let same_core = alternative.text[..at]
-                .strip_suffix(core)
-                .is_some_and(|b| !b.ends_with(|c: char| c.is_ascii_digit() || c == '.'));
-            if !same_core {
-                continue;
-            }
-            let other = &alternative.text[at + 1..];
-            let end = other.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-'));
-            let other = &other[..end.unwrap_or(other.len())];
-            named = true;
-            spend(1 + (tag.len() + other.len()) / 16)?;
-            orders_agree = Version::parse(&format!("{core}-{other}"))
-                .is_some_and(|o| v.cmp(&o) == prerelease_order(tag, other));
-            if !orders_agree {
-                break;
-            }
-        }
-        if !named {
-            continue;
-        }
-        if !orders_agree {
-            in_doubt = true;
-            continue;
-        }
-        match &alternative.range {
-            None => return Ok(None),
-            Some(r) if r.contains(v) => return Ok(Some(true)),
-            Some(_) => {}
-        }
-    }
-    Ok((!in_doubt).then_some(false))
-}
-
-/// The order of two pre-releases of one version (SemVer 2.0, section 11).
-fn prerelease_order(a: &str, b: &str) -> Ordering {
-    let is_number = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
-    let (mut a, mut b) = (a.split('.'), b.split('.'));
-    loop {
-        let order = match (a.next(), b.next()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => Ordering::Less,
-            (Some(_), None) => Ordering::Greater,
-            (Some(x), Some(y)) => match (is_number(x), is_number(y)) {
-                (true, true) => {
-                    let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
-                    x.len().cmp(&y.len()).then_with(|| x.cmp(y))
-                }
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                (false, false) => x.cmp(y),
-            },
-        };
-        if order != Ordering::Equal {
-            return order;
-        }
-    }
+    Ok(range.range.admits(&version.version))
 }
 
 /// What a module's starts are known to be before its declarations are

@@ -1,213 +1,37 @@
-//! A small, bounded version comparator and range model, used for
-//! version-compatibility notes (declared constraint vs published version) and
-//! for the `version_range` filter of `find_dependents`.
+//! Versions, their order and their ranges, by each ecosystem's own rules.
 //!
-//! It is deliberately approximate: every ecosystem's range grammar is mapped
-//! onto a union of half-open intervals over a common version order (numeric
-//! components, then a pre-release tag that sorts below the release). Anything
-//! it does not understand yields `None`, which callers report as `unknown`
-//! rather than guessing. All inputs are untrusted; nothing here panics and
-//! every loop is bounded by the input length.
+//! - [`Version`], [`order`](fn@order): how a version is read and compared.
+//! - [`Range`]: a constraint in an ecosystem's grammar, as a union of
+//!   intervals over that ecosystem's order. It answers two questions:
+//!   [`Range::place`], where a version lies (what a caller who names a range
+//!   of versions asks), and [`Range::admits`], whether the ecosystem's own
+//!   resolver takes the version for the constraint, which also knows that
+//!   `^1` does not take `1.5.0-beta`.
+//! - [`compat`]: a declared constraint or a lock against what is published.
+//!
+//! A wrong answer can tell someone that a vulnerable version is safe. So
+//! what cannot be read or judged is `None`, which callers report as unknown,
+//! never as outside. All inputs are untrusted; nothing here panics and every
+//! loop is bounded by the input length.
 
 use std::cmp::Ordering;
 
 use crate::model::Ecosystem;
 
-/// Longest constraint or version string we look at.
-const MAX_LEN: usize = 256;
-/// Most numeric components kept.
-const MAX_PARTS: usize = 6;
-/// Most alternatives (`||`, `,`-unions) per range.
+mod order;
+#[cfg(test)]
+mod order_tests;
+#[cfg(test)]
+mod range_tests;
+
+use order::{Kind, MAX_LEN, Num, Pep440, Semver, semver_number, semver_pre, without_build};
+pub use order::{Scheme, Version, order};
+
+/// Most alternatives (`||`, `,`-unions) and clauses per range.
 const MAX_ALTERNATIVES: usize = 16;
 
-/// A parsed version: numeric components plus an optional pre-release tag.
-/// Equality is by order (`1.2 == 1.2.0`).
-#[derive(Debug, Clone)]
-pub struct Version {
-    nums: Vec<u64>,
-    pre: Option<String>,
-    /// PEP 440 post-release number (`1.0.post2`): after the release, before
-    /// the next one.
-    post: Option<u64>,
-}
-
-impl Version {
-    /// Parse `1.2.3`, `v1.2.3-rc.1`, `5.0.0-SNAPSHOT`, `2.31.0rc1`,
-    /// `1.2.3+build`. Leading `v`/`=` and build metadata are ignored.
-    pub fn parse(raw: &str) -> Option<Version> {
-        let s = raw.trim();
-        if s.is_empty() || s.len() > MAX_LEN {
-            return None;
-        }
-        let s = s.trim_start_matches('=').trim_start();
-        let s = s.strip_prefix(['v', 'V']).unwrap_or(s);
-        let s = s.split('+').next().unwrap_or(s);
-        let mut nums = Vec::new();
-        let mut rest = s;
-        loop {
-            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-            if digits == 0 || digits > 18 {
-                return if nums.is_empty() {
-                    None
-                } else {
-                    finish(nums, rest)
-                };
-            }
-            let n: u64 = rest[..digits].parse().ok()?;
-            if nums.len() < MAX_PARTS {
-                nums.push(n);
-            }
-            rest = &rest[digits..];
-            match rest.as_bytes().first() {
-                Some(b'.') if rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit) => {
-                    rest = &rest[1..];
-                }
-                _ => return finish(nums, rest),
-            }
-        }
-    }
-
-    /// The numeric component at `i`, 0 when absent.
-    fn part(&self, i: usize) -> u64 {
-        self.nums.get(i).copied().unwrap_or(0)
-    }
-
-    fn from_parts(nums: Vec<u64>) -> Version {
-        Version {
-            nums,
-            pre: None,
-            post: None,
-        }
-    }
-
-    /// Whether this is a pre-release (`-rc1`, `-SNAPSHOT`, ...).
-    pub fn is_prerelease(&self) -> bool {
-        self.pre.is_some()
-    }
-}
-
-fn finish(nums: Vec<u64>, rest: &str) -> Option<Version> {
-    let tag = rest.trim_start_matches(['-', '.', '_']);
-    // PEP 440 post-release: `.post1`, `-post2`, `post` (= post0).
-    if let Some(n) = tag
-        .to_ascii_lowercase()
-        .strip_prefix("post")
-        .map(|n| n.trim_start_matches(['.', '-', '_']).to_string())
-    {
-        if n.is_empty() || (n.len() <= 18 && n.bytes().all(|b| b.is_ascii_digit())) {
-            return Some(Version {
-                nums,
-                pre: None,
-                post: Some(n.parse().unwrap_or(0)),
-            });
-        }
-    }
-    let pre = if tag.is_empty() {
-        None
-    } else if tag
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
-    {
-        // Maven `.Final` / `.RELEASE` / `-GA` are releases, not pre-releases.
-        let lower = tag.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "final" | "release" | "ga" | "jre" | "android"
-        ) {
-            None
-        } else {
-            Some(lower)
-        }
-    } else {
-        return None;
-    };
-    Some(Version {
-        nums,
-        pre,
-        post: None,
-    })
-}
-
-impl Ord for Version {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let n = self.nums.len().max(other.nums.len());
-        for i in 0..n {
-            match self.part(i).cmp(&other.part(i)) {
-                Ordering::Equal => {}
-                o => return o,
-            }
-        }
-        match (&self.pre, &other.pre) {
-            (None, None) => self.post.cmp(&other.post),
-            (None, Some(_)) => Ordering::Greater,
-            (Some(_), None) => Ordering::Less,
-            (Some(a), Some(b)) => pre_cmp(a, b),
-        }
-    }
-}
-
-/// Pre-release tags compared identifier by identifier (SemVer 2.0 §11,
-/// also right for PEP 440 `rc1` / `rc10`): runs of digits compare
-/// numerically and below letters, letters compare as text, and a tag that
-/// is a prefix of another sorts first.
-fn pre_cmp(a: &str, b: &str) -> Ordering {
-    fn runs(s: &str) -> Vec<&str> {
-        let mut out = Vec::new();
-        let b = s.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            if matches!(b[i], b'.' | b'-' | b'_') {
-                i += 1;
-                continue;
-            }
-            let digit = b[i].is_ascii_digit();
-            let start = i;
-            while i < b.len()
-                && !matches!(b[i], b'.' | b'-' | b'_')
-                && b[i].is_ascii_digit() == digit
-            {
-                i += 1;
-            }
-            out.push(&s[start..i]);
-        }
-        out
-    }
-    let (ra, rb) = (runs(a), runs(b));
-    for (x, y) in ra.iter().zip(&rb) {
-        let xd = x.bytes().all(|c| c.is_ascii_digit());
-        let yd = y.bytes().all(|c| c.is_ascii_digit());
-        let o = match (xd, yd) {
-            (true, true) => {
-                let (xt, yt) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
-                xt.len().cmp(&yt.len()).then_with(|| xt.cmp(yt))
-            }
-            (true, false) => Ordering::Less,
-            (false, true) => Ordering::Greater,
-            (false, false) => x.cmp(y),
-        };
-        if o != Ordering::Equal {
-            return o;
-        }
-    }
-    ra.len().cmp(&rb.len())
-}
-
-impl PartialEq for Version {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for Version {}
-
-impl PartialOrd for Version {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 /// One end of an [`Interval`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Bound {
     /// The version.
     pub v: Version,
@@ -215,8 +39,14 @@ pub struct Bound {
     pub inclusive: bool,
 }
 
+impl Bound {
+    fn at(v: Version, inclusive: bool) -> Option<Bound> {
+        Some(Bound { v, inclusive })
+    }
+}
+
 /// A contiguous set of versions; `None` ends are unbounded.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Interval {
     /// Lower end.
     pub lo: Option<Bound>,
@@ -224,561 +54,949 @@ pub struct Interval {
     pub hi: Option<Bound>,
 }
 
+/// The order of two versions of which one may be a set: a PEP 440 version
+/// without a local label stands for itself with any label (`==2.0.0` takes
+/// `2.0.0+cu118`), so the labels count only where both have one.
+fn loosely(a: &Version, b: &Version) -> Option<Ordering> {
+    match (&a.0, &b.0) {
+        (Kind::Pep440(x), Kind::Pep440(y)) if x.local.is_empty() || y.local.is_empty() => {
+            Some(x.public_order(y))
+        }
+        _ => a.order(b),
+    }
+}
+
+fn has_local(v: &Version) -> bool {
+    matches!(&v.0, Kind::Pep440(p) if !p.local.is_empty())
+}
+
+/// Two intervals taken together.
+enum Meet {
+    Empty,
+    Common(Box<Interval>),
+    /// Two of the ends have no order.
+    Unknown,
+}
+
 impl Interval {
     fn exact(v: Version) -> Interval {
         Interval {
-            lo: Some(Bound {
-                v: v.clone(),
-                inclusive: true,
-            }),
-            hi: Some(Bound { v, inclusive: true }),
+            lo: Bound::at(v.clone(), true),
+            hi: Bound::at(v, true),
         }
     }
 
     fn half_open(lo: Version, hi: Version) -> Interval {
         Interval {
-            lo: Some(Bound {
-                v: lo,
-                inclusive: true,
-            }),
-            hi: Some(Bound {
-                v: hi,
-                inclusive: false,
-            }),
+            lo: Bound::at(lo, true),
+            hi: Bound::at(hi, false),
         }
     }
 
-    /// Whether `v` is inside.
-    pub fn contains(&self, v: &Version) -> bool {
-        let lo_ok = self.lo.as_ref().is_none_or(|b| match v.cmp(&b.v) {
-            Ordering::Greater => true,
-            Ordering::Equal => b.inclusive,
-            Ordering::Less => false,
-        });
-        let hi_ok = self.hi.as_ref().is_none_or(|b| match v.cmp(&b.v) {
-            Ordering::Less => true,
-            Ordering::Equal => b.inclusive,
-            Ordering::Greater => false,
-        });
-        lo_ok && hi_ok
+    fn above(v: Version, inclusive: bool) -> Interval {
+        Interval {
+            lo: Bound::at(v, inclusive),
+            hi: None,
+        }
     }
 
-    /// Whether `inner` is a subset of `self`.
+    fn below(v: Version, inclusive: bool) -> Interval {
+        Interval {
+            lo: None,
+            hi: Bound::at(v, inclusive),
+        }
+    }
+
+    /// Whether `v` is inside; `None` when that cannot be told. A PyPI version
+    /// without the local label that is asked for may still be the one that
+    /// has it: a pin need not name the label of what it installs.
+    pub fn contains(&self, v: &Version) -> Option<bool> {
+        self.takes(v, false)
+    }
+
+    /// With `labelled`, a version without a local label has none.
+    fn takes(&self, v: &Version, labelled: bool) -> Option<bool> {
+        let end = |b: &Option<Bound>, inside: Ordering| match b {
+            None => Some(true),
+            Some(b) if labelled => Some(match is_wanted(&b.v, v)? {
+                Ordering::Equal => b.inclusive,
+                o => o == inside,
+            }),
+            Some(b) => match loosely(v, &b.v)? {
+                Ordering::Equal if has_local(&b.v) && !has_local(v) => None,
+                Ordering::Equal => Some(b.inclusive),
+                o => Some(o == inside),
+            },
+        };
+        match (
+            end(&self.lo, Ordering::Greater),
+            end(&self.hi, Ordering::Less),
+        ) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Whether `inner` is certainly a subset of `self`.
     fn covers(&self, inner: &Interval) -> bool {
-        let lo_ok = match (&self.lo, &inner.lo) {
-            (None, _) => true,
-            (Some(_), None) => false,
-            (Some(o), Some(i)) => match o.v.cmp(&i.v) {
-                Ordering::Less => true,
-                Ordering::Equal => o.inclusive || !i.inclusive,
-                Ordering::Greater => false,
-            },
-        };
-        let hi_ok = match (&self.hi, &inner.hi) {
-            (None, _) => true,
-            (Some(_), None) => false,
-            (Some(o), Some(i)) => match o.v.cmp(&i.v) {
-                Ordering::Greater => true,
-                Ordering::Equal => o.inclusive || !i.inclusive,
-                Ordering::Less => false,
-            },
-        };
-        lo_ok && hi_ok
+        let end =
+            |outer: &Option<Bound>, inner: &Option<Bound>, wider: Ordering| match (outer, inner) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(o), Some(i)) => {
+                    // `==2.0.0` covers `==2.0.0+cu118`, not the other way round.
+                    let order = if has_local(&o.v) {
+                        o.v.order(&i.v)
+                    } else {
+                        loosely(&o.v, &i.v)
+                    };
+                    match order {
+                        Some(Ordering::Equal) => o.inclusive || !i.inclusive,
+                        Some(order) => order == wider,
+                        None => false,
+                    }
+                }
+            };
+        end(&self.lo, &inner.lo, Ordering::Less) && end(&self.hi, &inner.hi, Ordering::Greater)
     }
 
-    fn intersect(&self, other: &Interval) -> Option<Interval> {
-        let lo = max_lo(self.lo.clone(), other.lo.clone());
-        let hi = min_hi(self.hi.clone(), other.hi.clone());
+    fn meet(&self, other: &Interval) -> Meet {
+        /// The tighter of two ends; `Err` when they have no order.
+        fn tighter(
+            a: &Option<Bound>,
+            b: &Option<Bound>,
+            tight: Ordering,
+        ) -> Result<Option<Bound>, ()> {
+            let (Some(x), Some(y)) = (a, b) else {
+                return Ok(a.clone().or_else(|| b.clone()));
+            };
+            Ok(Some(match loosely(&x.v, &y.v).ok_or(())? {
+                Ordering::Equal => Bound {
+                    v: if has_local(&y.v) { &y.v } else { &x.v }.clone(),
+                    inclusive: x.inclusive && y.inclusive,
+                },
+                o if o == tight => x.clone(),
+                _ => y.clone(),
+            }))
+        }
+        let (Ok(lo), Ok(hi)) = (
+            tighter(&self.lo, &other.lo, Ordering::Greater),
+            tighter(&self.hi, &other.hi, Ordering::Less),
+        ) else {
+            return Meet::Unknown;
+        };
         if let (Some(l), Some(h)) = (&lo, &hi) {
-            match l.v.cmp(&h.v) {
-                Ordering::Greater => return None,
-                Ordering::Equal if !(l.inclusive && h.inclusive) => return None,
-                _ => {}
+            match loosely(&l.v, &h.v) {
+                None => return Meet::Unknown,
+                Some(Ordering::Greater) => return Meet::Empty,
+                Some(Ordering::Equal) if !(l.inclusive && h.inclusive) => return Meet::Empty,
+                Some(_) => {}
             }
         }
-        Some(Interval { lo, hi })
+        Meet::Common(Box::new(Interval { lo, hi }))
     }
 }
 
-fn max_lo(a: Option<Bound>, b: Option<Bound>) -> Option<Bound> {
-    match (a, b) {
-        (None, x) | (x, None) => x,
-        (Some(a), Some(b)) => Some(match a.v.cmp(&b.v) {
-            Ordering::Greater => a,
-            Ordering::Less => b,
-            Ordering::Equal => Bound {
-                v: a.v,
-                inclusive: a.inclusive && b.inclusive,
-            },
-        }),
+/// One alternative of a [`Range`].
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Alternative {
+    interval: Interval,
+    /// npm and Cargo: the pre-releases its comparators name. A pre-release
+    /// satisfies only an alternative that names one of the same three
+    /// numbers.
+    named: Vec<Version>,
+    /// Cargo: where not even those are taken.
+    releases_only: Vec<Interval>,
+}
+
+/// A bound that PEP 440 takes more out of than the order does.
+#[derive(Debug, Clone, PartialEq)]
+enum Edge {
+    /// `<V`, `V` no pre-release: without the pre-releases of `V`.
+    Below(Version),
+    /// `>V`, `V` no post-release: without the post-releases of `V`.
+    Above(Version),
+}
+
+impl Edge {
+    /// Whether the edge takes out `v`, which the order leaves in.
+    fn excludes(&self, v: &Version) -> bool {
+        match self {
+            Edge::Below(b) => pep(b).is_some_and(|b| {
+                let first = with_dev0(b);
+                pep(v).is_some_and(|v| {
+                    v.public_order(&first) != Ordering::Less && v.public_order(b) == Ordering::Less
+                })
+            }),
+            Edge::Above(b) => pep(b).zip(pep(v)).is_some_and(|(b, v)| v.is_post_of(b)),
+        }
+    }
+
+    /// An interval with everything the edge takes out.
+    fn zone(&self) -> Option<Interval> {
+        match self {
+            Edge::Below(v) => {
+                let first = Version(Kind::Pep440(with_dev0(pep(v)?)));
+                Some(Interval::half_open(first, v.clone()))
+            }
+            Edge::Above(v) => {
+                let mut next = with_dev0(pep(v)?);
+                next.post = None;
+                match &mut next.pre {
+                    Some((_, n)) => *n = n.next(),
+                    None => next.release.push(Num::zero().next()),
+                }
+                Some(Interval {
+                    lo: Bound::at(v.clone(), false),
+                    hi: Bound::at(Version(Kind::Pep440(next)), false),
+                })
+            }
+        }
     }
 }
 
-fn min_hi(a: Option<Bound>, b: Option<Bound>) -> Option<Bound> {
-    match (a, b) {
-        (None, x) | (x, None) => x,
-        (Some(a), Some(b)) => Some(match a.v.cmp(&b.v) {
-            Ordering::Less => a,
-            Ordering::Greater => b,
-            Ordering::Equal => Bound {
-                v: a.v,
-                inclusive: a.inclusive && b.inclusive,
-            },
-        }),
+fn pep(v: &Version) -> Option<&Pep440> {
+    match &v.0 {
+        Kind::Pep440(p) => Some(p),
+        _ => None,
     }
 }
 
-/// A union of intervals.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Range(pub Vec<Interval>);
+/// The first development release of a version: below all its pre-releases.
+fn with_dev0(v: &Pep440) -> Pep440 {
+    Pep440 {
+        dev: Some(Num::zero()),
+        local: Vec::new(),
+        ..v.clone()
+    }
+}
+
+/// A constraint: a union of intervals, and what the ecosystem adds to them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Range {
+    alternatives: Vec<Alternative>,
+    edges: Vec<Edge>,
+    rule: Rule,
+}
+
+/// What a resolver asks of a version beside its place in the order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    /// Nothing.
+    Order,
+    /// npm, Cargo: a pre-release must be asked for by name.
+    NamedPrerelease,
+    /// A Go `require` of a path without a major version in it: above 1, only
+    /// `+incompatible` versions are of that path.
+    SameGoPath,
+}
 
 impl Range {
-    /// Whether `v` satisfies the range.
-    pub fn contains(&self, v: &Version) -> bool {
-        self.0.iter().any(|i| i.contains(v))
-    }
-
-    /// Whether some version satisfies both ranges.
-    pub fn intersects(&self, other: &Range) -> bool {
-        self.0
-            .iter()
-            .any(|a| other.0.iter().any(|b| a.intersect(b).is_some()))
-    }
-
-    /// Whether every version of `self` satisfies `other`. Conservative:
-    /// each interval of `self` must sit inside one interval of `other`, so
-    /// a union that only jointly covers an interval answers `false`.
-    pub fn within(&self, other: &Range) -> bool {
-        !self.0.is_empty() && self.0.iter().all(|a| other.0.iter().any(|b| b.covers(a)))
-    }
-
-    /// Where `v` lies relative to the range: inside, above or below it.
-    pub fn relation(&self, v: &Version) -> Relation {
-        if self.contains(v) {
-            return Relation::Within;
-        }
-        let below_all = self.0.iter().all(|i| {
-            i.lo.as_ref()
-                .is_some_and(|b| v < &b.v || (v == &b.v && !b.inclusive))
-        });
-        if below_all {
-            Relation::Below
-        } else {
-            Relation::Above
+    fn of(intervals: Vec<Interval>) -> Range {
+        Range {
+            alternatives: intervals
+                .into_iter()
+                .map(|interval| Alternative {
+                    interval,
+                    ..Alternative::default()
+                })
+                .collect(),
+            edges: Vec::new(),
+            rule: Rule::Order,
         }
     }
-}
 
-/// Where a version lies relative to a range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Relation {
-    /// Satisfies it.
-    Within,
-    /// Older than everything allowed.
-    Below,
-    /// Newer than allowed (or between alternatives).
-    Above,
-}
+    /// Only `v`.
+    pub fn exactly(v: Version) -> Range {
+        Range::of(vec![Interval::exact(v)])
+    }
 
-/// Parse a constraint in `ecosystem`'s grammar into a [`Range`]. `None` means
-/// "not understood" (property references, dist-tags, git specs, ...).
-/// A range a caller asks about (`lf_deps_resolved_versions`' `range`): the
-/// ecosystem's own grammar, and for Go, whose manifests have no range
-/// syntax, npm-style comparators over `v`-prefixed versions
-/// (`>=v0.38.0`, `>=0.38.0 <0.40.0`).
-pub fn parse_query_range(ecosystem: Ecosystem, raw: &str) -> Option<Range> {
-    if ecosystem == Ecosystem::Go && raw.trim_start().starts_with(['<', '>', '=', '~', '^']) {
-        let mut out = String::with_capacity(raw.len());
-        let mut prev: Option<char> = None;
-        let mut it = raw.chars().peekable();
-        while let Some(c) = it.next() {
-            let starts_version = c == 'v'
-                && it.peek().is_some_and(char::is_ascii_digit)
-                && prev.is_none_or(|p| !p.is_ascii_alphanumeric() && p != '.');
-            if !starts_version {
-                out.push(c);
+    /// `v` and everything above it.
+    pub fn at_least(v: Version) -> Range {
+        Range::of(vec![Interval::above(v, true)])
+    }
+
+    /// Whether `v` lies in the range, by the order. `None`: that cannot be
+    /// told, as the two have no order, or PEP 440's order and its rules for
+    /// `<` and `>` disagree (`1.0rc1` and `<1.0`).
+    pub fn place(&self, v: &Version) -> Option<bool> {
+        let mut unsure = false;
+        for a in &self.alternatives {
+            match a.interval.contains(v) {
+                Some(true) if self.edges.iter().any(|e| e.excludes(v)) => return None,
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => unsure = true,
             }
-            prev = Some(c);
         }
-        return parse_range(Ecosystem::Npm, &out);
+        (!unsure).then_some(false)
     }
-    parse_range(ecosystem, raw)
+
+    /// Whether the ecosystem's resolver takes `v` for the range, pre-releases
+    /// that were asked for included. `None`: that cannot be told.
+    pub fn admits(&self, v: &Version) -> Option<bool> {
+        let mut unsure = false;
+        for a in &self.alternatives {
+            if !self.rule.allows(a, v) {
+                continue;
+            }
+            match a.interval.takes(v, true) {
+                Some(true) => return Some(!self.edges.iter().any(|e| e.excludes(v))),
+                Some(false) => {}
+                None => unsure = true,
+            }
+        }
+        (!unsure).then_some(false)
+    }
+
+    /// Whether some version may satisfy both ranges: `false` only when that
+    /// is certain not to be so.
+    pub fn intersects(&self, other: &Range) -> bool {
+        self.alternatives.iter().any(|a| {
+            other
+                .alternatives
+                .iter()
+                .any(|b| !matches!(a.interval.meet(&b.interval), Meet::Empty))
+        })
+    }
+
+    /// Whether every version of `self` is certain to satisfy `other`. Each
+    /// interval of `self` must sit inside one interval of `other`, so a union
+    /// that only jointly covers an interval answers `false`.
+    pub fn within(&self, other: &Range) -> bool {
+        let covered = |a: &Alternative| {
+            other
+                .alternatives
+                .iter()
+                .any(|b| b.interval.covers(&a.interval))
+        };
+        // What an edge of `other` takes out must not be in `self`.
+        let clear = |e: &Edge| {
+            self.edges.contains(e)
+                || e.zone().is_some_and(|zone| {
+                    self.alternatives
+                        .iter()
+                        .all(|a| matches!(a.interval.meet(&zone), Meet::Empty))
+                })
+        };
+        !self.alternatives.is_empty()
+            && self.alternatives.iter().all(covered)
+            && other.edges.iter().all(clear)
+    }
+
+    /// Whether `v`, which is not in the range, is older than all of it.
+    fn is_older(&self, v: &Version) -> bool {
+        self.alternatives.iter().all(|a| {
+            a.interval.lo.as_ref().is_some_and(|b| {
+                loosely(v, &b.v)
+                    .is_some_and(|o| o == Ordering::Less || (o == Ordering::Equal && !b.inclusive))
+            })
+        })
+    }
+
+    /// Both constraints of a Python requirement at once; `None` when that is
+    /// nothing, or unknown.
+    fn and(self, other: Range) -> Option<Range> {
+        let mut alternatives = Vec::new();
+        for a in &self.alternatives {
+            for b in &other.alternatives {
+                match a.interval.meet(&b.interval) {
+                    Meet::Empty => {}
+                    Meet::Unknown => return None,
+                    Meet::Common(interval) => alternatives.push(Alternative {
+                        interval: *interval,
+                        ..Alternative::default()
+                    }),
+                }
+                if alternatives.len() > 2 * MAX_ALTERNATIVES {
+                    return None;
+                }
+            }
+        }
+        let mut edges = self.edges;
+        edges.extend(other.edges);
+        (!alternatives.is_empty()).then_some(Range {
+            alternatives,
+            edges,
+            rule: self.rule,
+        })
+    }
 }
 
+impl Alternative {
+    /// Whether it is `*`, or what is the same.
+    fn is_any(&self) -> bool {
+        self.named.is_empty() && self.interval == Interval::default()
+    }
+}
+
+impl Rule {
+    fn allows(self, a: &Alternative, v: &Version) -> bool {
+        let Kind::Semver(sv) = &v.0 else {
+            return true;
+        };
+        match self {
+            Rule::Order => true,
+            Rule::NamedPrerelease => {
+                let names = |n: &Version| matches!(&n.0, Kind::Semver(n) if n.core == sv.core);
+                let releases = |i: &Interval| i.contains(v) == Some(true);
+                sv.pre.is_empty()
+                    || (a.named.iter().any(names) && !a.releases_only.iter().any(releases))
+            }
+            Rule::SameGoPath => sv.incompatible || !above_one(sv),
+        }
+    }
+}
+
+/// Whether the major version is above 1.
+fn above_one(v: &Semver) -> bool {
+    v.core[0] > Num::zero().next()
+}
+
+// ---------------------------------------------------------------------------
+// Grammars
+// ---------------------------------------------------------------------------
+
+/// Parse a constraint as a manifest of `ecosystem` states it. `None` means
+/// "not understood" (property references, dist-tags, git specs, a range that
+/// nothing satisfies, ...).
 pub fn parse_range(ecosystem: Ecosystem, raw: &str) -> Option<Range> {
     let s = raw.trim();
-    if s.is_empty() || s.len() > MAX_LEN || s.contains("${") || s.contains("$(") {
+    if s.is_empty() || s.len() > MAX_LEN || !s.is_ascii() {
         return None;
     }
     match ecosystem {
-        Ecosystem::Npm => alternatives(s.split("||"), |alt| semver_alt(alt, false)),
-        Ecosystem::Cargo => semver_alt(s, true).map(|i| Range(vec![i])),
-        Ecosystem::Go => go_min(s).map(|i| Range(vec![i])),
-        Ecosystem::Maven => maven_range(s, false),
-        Ecosystem::Nuget => maven_range(s, true),
-        Ecosystem::Pypi => pep440(s).map(|i| Range(vec![i])),
-        Ecosystem::Bazel => Version::parse(s).map(|v| Range(vec![Interval::exact(v)])),
+        Ecosystem::Npm => semver_range(s, Scheme::Npm, false),
+        Ecosystem::Cargo => semver_range(s, Scheme::Cargo, false),
+        Ecosystem::Go => go_require(s),
+        Ecosystem::Maven => maven_range(s),
+        Ecosystem::Nuget => nuget_range(s),
+        Ecosystem::Pypi => python_range(s),
+        Ecosystem::Bazel => Version::parse(ecosystem, s).map(Range::exactly),
         Ecosystem::GitSubmodule => None,
     }
 }
 
-fn alternatives<'a>(
-    parts: impl Iterator<Item = &'a str>,
-    mut f: impl FnMut(&str) -> Option<Interval>,
-) -> Option<Range> {
-    let mut out = Vec::new();
-    for (i, p) in parts.enumerate() {
-        if i >= MAX_ALTERNATIVES {
-            return None;
+/// Parse a range that a caller asks about: the ecosystem's own grammar, and
+/// what advisories write. npm and Cargo take commas and blanks between
+/// comparators (`>=1.0.0, <2.0.0`). Go, whose manifests have no ranges, has
+/// npm's comparators over versions with or without `v` (`>=v0.38.0`,
+/// `>=0.38.0 <0.40.0`). Maven and NuGet take any union of ranges.
+pub fn parse_query_range(ecosystem: Ecosystem, raw: &str) -> Option<Range> {
+    let s = raw.trim();
+    let scheme = match ecosystem {
+        Ecosystem::Npm => Scheme::Npm,
+        Ecosystem::Cargo => Scheme::Cargo,
+        Ecosystem::Go if s.starts_with(['<', '>', '=', '~', '^']) => Scheme::Go,
+        Ecosystem::Maven | Ecosystem::Nuget if s.starts_with(['[', '(']) => {
+            let scheme = Scheme::of(ecosystem)?;
+            return (s.len() <= MAX_LEN)
+                .then(|| bracket_ranges(s, scheme))
+                .flatten();
         }
-        out.push(f(p.trim())?);
+        _ => return parse_range(ecosystem, raw),
+    };
+    if s.is_empty() || s.len() > MAX_LEN || !s.is_ascii() {
+        return None;
     }
-    (!out.is_empty()).then_some(Range(out))
+    semver_range(s, scheme, true)
 }
 
-/// A partial version `1`, `1.2`, `1.x`, `1.2.*`: the given numeric prefix.
-fn partial(s: &str) -> Option<Vec<u64>> {
-    let s = s.trim().trim_start_matches(['v', 'V', '=']);
-    if matches!(s, "*" | "x" | "X" | "") {
-        return Some(Vec::new());
-    }
-    let mut out = Vec::new();
-    for seg in s.split('.') {
-        if matches!(seg, "*" | "x" | "X") {
-            break;
-        }
-        if seg.is_empty() || seg.len() > 18 || !seg.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        out.push(seg.parse().ok()?);
-        if out.len() > MAX_PARTS {
-            return None;
-        }
-    }
-    Some(out)
+/// `1`, `1.2`, `1.x`, `1.2.3-rc.1`: the numbers before a wildcard or the end.
+struct Partial {
+    nums: Vec<Num>,
+    pre: Vec<String>,
+    /// Whether it has a wildcard.
+    wild: bool,
 }
 
-/// `[lo, next(prefix))` for a numeric prefix bumped at `bump` (0-based).
-fn bump_upper(prefix: &[u64], bump: usize) -> Option<Version> {
-    let mut nums: Vec<u64> = prefix.iter().take(bump + 1).copied().collect();
-    while nums.len() <= bump {
-        nums.push(0);
-    }
-    *nums.get_mut(bump)? = nums.get(bump)?.checked_add(1)?;
-    Some(Version::from_parts(nums))
-}
-
-fn caret(v: &Version, given: usize) -> Option<Interval> {
-    // The first non-zero component among those given is the one that bumps.
-    let bump = (0..given.max(1))
-        .find(|&i| v.part(i) != 0)
-        .unwrap_or(given.max(1) - 1);
-    let hi = bump_upper(&v.nums, bump)?;
-    Some(Interval::half_open(v.clone(), hi))
-}
-
-fn tilde(v: &Version, given: usize) -> Option<Interval> {
-    let bump = if given <= 1 { 0 } else { 1 };
-    let hi = bump_upper(&v.nums, bump)?;
-    Some(Interval::half_open(v.clone(), hi))
-}
-
-/// Count of explicit numeric parts in a comparator operand.
-fn given_parts(s: &str) -> usize {
-    let s = s.trim().trim_start_matches(['v', 'V']);
-    let core = s.split(['-', '+']).next().unwrap_or(s);
-    core.split('.')
-        .take_while(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-        .count()
-}
-
-/// One semver alternative: space- or comma-separated comparators, or a
-/// hyphen range. `bare_is_caret` is Cargo's rule (`1.2` means `^1.2`).
-fn semver_alt(s: &str, bare_is_caret: bool) -> Option<Interval> {
-    if let Some((a, b)) = s.split_once(" - ") {
-        let lo = Version::parse(a)?;
-        let hp = partial(b.trim());
-        let hi = match hp {
-            Some(p) if p.len() < 3 && !p.is_empty() => Bound {
-                v: bump_upper(&p, p.len() - 1)?,
-                inclusive: false,
-            },
-            _ => Bound {
-                v: Version::parse(b)?,
-                inclusive: true,
-            },
+impl Partial {
+    fn read(s: &str, scheme: Scheme, query: bool) -> Option<Partial> {
+        let s = match scheme {
+            Scheme::Cargo if !query => s,
+            _ => s.strip_prefix('v').unwrap_or(s),
         };
-        return Some(Interval {
-            lo: Some(Bound {
-                v: lo,
-                inclusive: true,
-            }),
-            hi: Some(hi),
-        });
-    }
-    let mut acc = Interval::default();
-    let mut seen = 0usize;
-    // Join `>= 1.2` into `>=1.2` by tokenizing on operators.
-    let tokens = comparator_tokens(s)?;
-    for tok in tokens {
-        seen += 1;
-        if seen > MAX_ALTERNATIVES {
-            return None;
+        let (s, build) = without_build(s)?;
+        let (core, pre) = match s.split_once('-') {
+            Some((core, pre)) => (core, semver_pre(pre)?),
+            None => (s, Vec::new()),
+        };
+        let mut nums = Vec::new();
+        let mut wild = false;
+        for (i, p) in core.split('.').enumerate() {
+            if i > 2 {
+                return None;
+            }
+            if matches!(p, "*" | "x" | "X") {
+                // Cargo has `*` and `1.*.*`, and no `*.*`.
+                if scheme == Scheme::Cargo && i > 0 && nums.is_empty() {
+                    return None;
+                }
+                wild = true;
+                continue;
+            }
+            let n = semver_number(scheme, p)?;
+            // `1.x.2`: Cargo refuses it, and one npm takes it for `1.x` and
+            // another for no range at all.
+            if wild {
+                return None;
+            }
+            nums.push(n);
         }
-        let i = semver_comparator(&tok, bare_is_caret, true)?;
-        acc = acc.intersect(&i)?;
+        let whole = nums.len() == 3;
+        (whole || (pre.is_empty() && build.is_none())).then_some(Partial { nums, pre, wild })
     }
-    (seen > 0).then_some(acc)
+
+    /// The version it names, zeros for what is missing.
+    fn version(&self) -> Version {
+        Version(Kind::Semver(Semver::new(
+            self.nums.clone(),
+            self.pre.clone(),
+        )))
+    }
+
+    /// The first release after all that share the numbers up to `i`; as an
+    /// exclusive upper end, below its own pre-releases (`2.0.0-0`).
+    fn next(&self, i: usize, prereleases: bool) -> Version {
+        let mut nums: Vec<Num> = self.nums.iter().take(i + 1).cloned().collect();
+        if let Some(n) = nums.last_mut() {
+            *n = n.next();
+        }
+        lowest(nums, prereleases)
+    }
 }
 
-fn comparator_tokens(s: &str) -> Option<Vec<String>> {
-    let mut out: Vec<String> = Vec::new();
-    let mut pending_op = String::new();
-    for raw in s.split([' ', ',', '\t']) {
-        let t = raw.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if t.chars().all(|c| "<>=~^".contains(c)) {
-            pending_op.push_str(t);
-            continue;
-        }
-        out.push(format!("{pending_op}{t}"));
-        pending_op.clear();
-        if out.len() > MAX_ALTERNATIVES {
-            return None;
-        }
-    }
-    pending_op.is_empty().then_some(out)
-}
-
-/// One comparator. With `partial_bounds` (npm, Cargo), a partial version
-/// after `<=` / `>` stands for every version it names: `<=1` is `<2.0.0`,
-/// `>1.2` is `>=1.3.0`. PEP 440 pads with zeros instead.
-fn semver_comparator(t: &str, bare_is_caret: bool, partial_bounds: bool) -> Option<Interval> {
-    let (op, rest) = split_op(t);
-    let mut rest = rest.trim();
-    let wildcard = rest.split('.').any(|p| matches!(p, "*" | "x" | "X"));
-    let stated;
-    if wildcard {
-        let p = partial(rest)?;
-        if p.is_empty() {
-            return match op {
-                // Nothing is outside "any version". npm takes that for a
-                // range that allows nothing; Cargo refuses it.
-                "<" | ">" if partial_bounds && !bare_is_caret => Some(Interval {
-                    lo: None,
-                    hi: Some(Bound {
-                        v: Version::parse("0.0.0-0")?,
-                        inclusive: false,
-                    }),
-                }),
-                "<" | ">" => None,
-                _ => Some(Interval::default()),
-            };
-        }
-        // After an operator, `1.2.*` is the partial version `1.2`.
-        let numbers: Vec<String> = p.iter().map(u64::to_string).collect();
-        stated = numbers.join(".");
-        rest = &stated;
-    }
-    let given = given_parts(rest);
-    let names_all = if wildcard {
-        matches!(op, "" | "=" | "==")
+/// `nums`, or the lowest pre-release of it.
+fn lowest(nums: Vec<Num>, prerelease: bool) -> Version {
+    let pre = if prerelease {
+        vec!["0".to_string()]
     } else {
-        op.is_empty() && !bare_is_caret && given < 3 && given > 0
+        Vec::new()
     };
-    if names_all {
-        // `1.x`, `1.2.*`, or an npm bare partial `1.2`.
-        let p = partial(rest)?;
-        let hi = bump_upper(&p, p.len().checked_sub(1)?)?;
-        return Some(Interval::half_open(Version::from_parts(p), hi));
+    Version(Kind::Semver(Semver::new(nums, pre)))
+}
+
+/// npm's and Cargo's ranges.
+fn semver_range(s: &str, scheme: Scheme, query: bool) -> Option<Range> {
+    let mut alternatives: Vec<Alternative> = Vec::new();
+    // Cargo has no `||`.
+    let parts: Vec<&str> = if scheme == Scheme::Cargo {
+        vec![s]
+    } else {
+        s.split("||").take(MAX_ALTERNATIVES + 1).collect()
+    };
+    if parts.len() > MAX_ALTERNATIVES {
+        return None;
     }
-    if partial_bounds && (1..3).contains(&given) && matches!(op, "=" | "==") {
-        // `=1.80` names every 1.80.x.
-        let p = partial(rest)?;
-        let hi = bump_upper(&p, p.len() - 1)?;
-        return Some(Interval::half_open(Version::from_parts(p), hi));
+    for part in parts {
+        match semver_alternative(part.trim(), scheme, query)? {
+            Some(a) => alternatives.push(a),
+            // Nothing satisfies it.
+            None => continue,
+        }
     }
-    if partial_bounds && (1..3).contains(&given) && matches!(op, "<=" | ">") {
-        let p = partial(rest)?;
-        let next = bump_upper(&p, p.len() - 1)?;
-        return Some(if op == "<=" {
-            Interval {
-                lo: None,
-                hi: Some(Bound {
-                    v: next,
-                    inclusive: false,
-                }),
-            }
+    // npm drops all others beside an alternative that takes any version, and
+    // with them the pre-releases they name.
+    if let Some(any) = alternatives.iter().position(Alternative::is_any) {
+        alternatives = vec![alternatives.swap_remove(any)];
+    }
+    (!alternatives.is_empty()).then_some(Range {
+        alternatives,
+        edges: Vec::new(),
+        rule: if scheme == Scheme::Go {
+            Rule::Order
         } else {
-            Interval {
-                lo: Some(Bound {
-                    v: next,
-                    inclusive: true,
-                }),
-                hi: None,
-            }
-        });
-    }
-    let v = Version::parse(rest)?;
-    let b = |inclusive| Bound {
-        v: v.clone(),
-        inclusive,
-    };
-    Some(match op {
-        "^" => caret(&v, given)?,
-        "~" | "~>" => tilde(&v, given)?,
-        ">=" => Interval {
-            lo: Some(b(true)),
-            hi: None,
+            Rule::NamedPrerelease
         },
-        ">" => Interval {
-            lo: Some(b(false)),
-            hi: None,
-        },
-        "<=" => Interval {
-            lo: None,
-            hi: Some(b(true)),
-        },
-        "<" => Interval {
-            lo: None,
-            hi: Some(b(false)),
-        },
-        "=" | "==" => Interval::exact(v),
-        "" if bare_is_caret => caret(&v, given)?,
-        "" => Interval::exact(v),
-        _ => return None,
     })
 }
 
-fn split_op(t: &str) -> (&str, &str) {
-    let n = t
-        .char_indices()
-        .find(|(_, c)| !"<>=~^!".contains(*c))
-        .map_or(t.len(), |(i, _)| i);
-    (&t[..n], &t[n..])
-}
-
-/// Go `require` versions are minimums under MVS, within one major version.
-fn go_min(s: &str) -> Option<Interval> {
-    let v = Version::parse(s)?;
-    let hi = bump_upper(&v.nums, 0)?;
-    Some(Interval::half_open(v, hi))
-}
-
-/// Maven (and NuGet) version ranges: `[1.0,2.0)`, `(,1.0]`, `[1.5]`, and
-/// comma-joined unions. A bare version is a soft requirement in Maven
-/// (treated as exact) and a minimum in NuGet. NuGet floating `1.*` is a
-/// wildcard.
-fn maven_range(s: &str, nuget: bool) -> Option<Range> {
-    if !s.starts_with(['[', '(']) {
-        if nuget && s.contains('*') {
-            let p = partial(s)?;
-            if p.is_empty() {
-                return Some(Range(vec![Interval::default()]));
-            }
-            let hi = bump_upper(&p, p.len() - 1)?;
-            return Some(Range(vec![Interval::half_open(Version::from_parts(p), hi)]));
+/// One alternative; `Some(None)` when nothing satisfies it.
+fn semver_alternative(s: &str, scheme: Scheme, query: bool) -> Option<Option<Alternative>> {
+    let mut comparators: Vec<(&str, Partial)> = Vec::new();
+    let hyphen = s
+        .split_once(" - ")
+        .filter(|_| scheme != Scheme::Cargo)
+        .map(|(a, b)| (a.trim(), b.trim()));
+    if let Some((a, b)) = hyphen {
+        comparators.push((">=", Partial::read(a, scheme, query)?));
+        comparators.push(("<=", Partial::read(b, scheme, query)?));
+    } else {
+        for (op, rest) in comparator_texts(s, scheme, query)? {
+            comparators.push((op, Partial::read(rest, scheme, query)?));
         }
-        let v = Version::parse(s)?;
-        return Some(Range(vec![if nuget {
-            Interval {
-                lo: Some(Bound { v, inclusive: true }),
-                hi: None,
-            }
-        } else {
-            Interval::exact(v)
-        }]));
     }
+    let named: Vec<Version> = comparators
+        .iter()
+        .filter(|(_, p)| !p.pre.is_empty())
+        .map(|(_, p)| p.version())
+        .collect();
+    let cargo = scheme == Scheme::Cargo;
+    // Cargo's `*` stands alone.
+    if cargo && comparators.len() > 1 && comparators.iter().any(|(_, p)| p.nums.is_empty()) {
+        return None;
+    }
+    let mut interval = Interval::default();
+    let mut releases_only = Vec::new();
+    for (op, p) in &comparators {
+        let mut part = semver_comparator(op, p, scheme, cargo && !named.is_empty())?;
+        // npm drops `>=0.0.0`, also where it comes from `0.x` or `^0`: the
+        // pre-releases of 0.0.0 are then not below it.
+        let exact = p.nums.len() == 3 && matches!(*op, "" | "=");
+        if scheme == Scheme::Npm && !exact && part.lo == Bound::at(lowest(Vec::new(), false), true)
+        {
+            part.lo = None;
+        }
+        match interval.meet(&part) {
+            Meet::Common(i) => interval = *i,
+            Meet::Empty => return Some(None),
+            Meet::Unknown => return None,
+        }
+        // What `1.2` names, Cargo takes for its releases, and only `^1.2`
+        // for the pre-releases too.
+        let releases = matches!(*op, "=" | "~" | ">=" | "<=") || (op.is_empty() && p.wild);
+        if cargo && releases && (1..3).contains(&p.nums.len()) {
+            let first = lowest(p.nums.clone(), true);
+            releases_only.push(Interval::half_open(first, p.next(p.nums.len() - 1, true)));
+        }
+    }
+    Some(Some(Alternative {
+        interval,
+        named,
+        releases_only,
+    }))
+}
+
+/// The comparators of an alternative as operator and operand. npm separates
+/// them with blanks and Cargo with commas; both take blanks after the
+/// operator.
+fn comparator_texts(s: &str, scheme: Scheme, query: bool) -> Option<Vec<(&str, &str)>> {
+    let mut out = Vec::new();
+    let mut rest = s.trim();
+    // An npm alternative without a comparator is any version.
+    if rest.is_empty() {
+        return (scheme == Scheme::Npm).then_some(out);
+    }
+    let commas = query || scheme == Scheme::Cargo;
+    let blanks = query || scheme != Scheme::Cargo;
+    loop {
+        let (op, after) = split_op(rest);
+        let after = after.trim_start();
+        let end = after.find([' ', '\t', ',']).unwrap_or(after.len());
+        let (operand, tail) = after.split_at(end);
+        if operand.is_empty() || out.len() >= MAX_ALTERNATIVES {
+            return None;
+        }
+        out.push((op, operand));
+        rest = tail.trim_start();
+        if rest.is_empty() {
+            return Some(out);
+        }
+        match rest.strip_prefix(',') {
+            Some(r) if commas => rest = r.trim_start(),
+            None if blanks => {}
+            _ => return None,
+        }
+    }
+}
+
+fn split_op(t: &str) -> (&str, &str) {
+    t.split_at(t.find(|c| !"<>=~^!".contains(c)).unwrap_or(t.len()))
+}
+
+/// The versions one comparator takes. A partial version stands for all that
+/// it names: `<=1` is `<2.0.0-0`, `>1.2` is `>=1.3.0`.
+///
+/// `lowered`: Cargo compares a pre-release that another comparator names with
+/// the numbers alone of one that has fewer than three, so that `^1.2` starts
+/// at `1.2.0-0` and `>1.2` at `1.3.0-0`.
+fn semver_comparator(op: &str, p: &Partial, scheme: Scheme, lowered: bool) -> Option<Interval> {
+    let cargo = scheme == Scheme::Cargo;
+    let v = p.version();
+    let n = p.nums.len();
+    // The last number given; without any, every version is meant.
+    let Some(last) = n.checked_sub(1) else {
+        return match op {
+            // npm takes that for a range that allows nothing.
+            "<" | ">" if !cargo => Some(Interval::below(lowest(Vec::new(), true), false)),
+            "" => Some(Interval::default()),
+            "=" | ">=" | "<=" | "^" | "~" | "~>" if !cargo => Some(Interval::default()),
+            _ => None,
+        };
+    };
+    let whole = n == 3;
+    let up_to = |i: usize| Some(Interval::half_open(v.clone(), p.next(i, true)));
+    // The first number that is not zero, else the last one given.
+    let caret = || p.nums.iter().position(|n| !n.is_zero()).unwrap_or(last);
+    let from_first = |i: Option<Interval>| match i {
+        Some(i) if lowered && !whole => Some(Interval {
+            lo: Bound::at(lowest(p.nums.clone(), true), true),
+            ..i
+        }),
+        i => i,
+    };
+    match op {
+        // Cargo's `1.2` is `^1.2`, and its `1.2.*` is `=1.2`.
+        "" if cargo && !p.wild => from_first(up_to(caret())),
+        "^" => from_first(up_to(caret())),
+        "~" => up_to(last.min(1)),
+        "~>" if !cargo => up_to(last.min(1)),
+        "" | "=" if whole => Some(Interval::exact(v)),
+        "" | "=" => up_to(last),
+        ">=" => Some(Interval::above(v, true)),
+        ">" if whole => Some(Interval::above(v, false)),
+        ">" => Some(Interval::above(p.next(last, lowered), true)),
+        "<=" if whole => Some(Interval::below(v, true)),
+        "<=" => Some(Interval::below(p.next(last, true), false)),
+        "<" if whole => Some(Interval::below(v, false)),
+        // A question about Go goes by the order alone: `<0.40` has
+        // `0.40.0-rc.1`, as `<0.40.0` has.
+        "<" => Some(Interval::below(
+            lowest(p.nums.clone(), scheme != Scheme::Go),
+            false,
+        )),
+        _ => None,
+    }
+}
+
+/// A Go `require` is a minimum. A path without a major version in it has
+/// v0, v1 and every `+incompatible` version; one with it has that major only.
+fn go_require(s: &str) -> Option<Range> {
+    let v = Version::read(Scheme::Go, s)?;
+    let Kind::Semver(sv) = &v.0 else {
+        return None;
+    };
+    if above_one(sv) && !sv.incompatible {
+        let hi = lowest(vec![sv.core[0].next()], true);
+        return Some(Range::of(vec![Interval::half_open(v, hi)]));
+    }
+    Some(Range {
+        rule: Rule::SameGoPath,
+        ..Range::at_least(v)
+    })
+}
+
+/// Maven: `[1.0,2.0)`, `(,1.0]`, `[1.5]` and unions of these. A bare version
+/// is what the build takes unless something else in it says otherwise.
+fn maven_range(s: &str) -> Option<Range> {
+    if s.starts_with(['[', '(']) {
+        let range = bracket_ranges(s, Scheme::Maven)?;
+        // Maven refuses parts that overlap or are out of order.
+        let in_order = range.alternatives.windows(2).all(|w| match w {
+            [a, b] => match (&a.interval.hi, &b.interval.lo) {
+                (Some(hi), Some(lo)) => lo.v >= hi.v,
+                (hi, _) => hi.is_none(),
+            },
+            _ => true,
+        });
+        return in_order.then_some(range);
+    }
+    Version::read(Scheme::Maven, s).map(Range::exactly)
+}
+
+/// NuGet: one range in Maven's notation, a bare version as a minimum, or
+/// `1.*`, which prefers 1.x and takes what is above when there is none.
+fn nuget_range(s: &str) -> Option<Range> {
+    if s.starts_with(['[', '(']) {
+        let range = bracket_ranges(s, Scheme::Nuget)?;
+        // It has no unions, and no `(,)`.
+        let one = matches!(&range.alternatives[..], [a] if a.interval != Interval::default());
+        return one.then_some(range);
+    }
+    let least = match s.strip_suffix('*') {
+        None => s.to_string(),
+        Some("") => "0".to_string(),
+        Some(prefix) => {
+            let prefix = prefix.strip_suffix('.')?;
+            if prefix.contains(['-', '+']) {
+                return None;
+            }
+            prefix.to_string()
+        }
+    };
+    Version::read(Scheme::Nuget, &least).map(Range::at_least)
+}
+
+/// `[1.0,2.0)`, `(,1.0]`, `[1.5]`, and comma-joined unions.
+fn bracket_ranges(s: &str, scheme: Scheme) -> Option<Range> {
     let mut out = Vec::new();
     let mut rest = s;
     while !rest.is_empty() {
         if out.len() >= MAX_ALTERNATIVES {
             return None;
         }
-        let open = rest.chars().next()?;
-        let close_at = rest.find([']', ')'])?;
-        let close = rest[close_at..].chars().next()?;
-        let body = &rest[1..close_at];
-        let interval = match body.split_once(',') {
-            None => {
-                let v = Version::parse(body)?;
-                if open != '[' || close != ']' {
-                    return None;
-                }
-                Interval::exact(v)
-            }
-            Some((a, b)) => {
-                let lo = if a.trim().is_empty() {
-                    None
-                } else {
-                    Some(Bound {
-                        v: Version::parse(a)?,
-                        inclusive: open == '[',
-                    })
-                };
-                let hi = if b.trim().is_empty() {
-                    None
-                } else {
-                    Some(Bound {
-                        v: Version::parse(b)?,
-                        inclusive: close == ']',
-                    })
-                };
-                Interval { lo, hi }
-            }
+        let from = match rest.as_bytes().first()? {
+            b'[' => true,
+            b'(' => false,
+            _ => return None,
         };
-        out.push(interval);
-        rest = rest[close_at + 1..].trim_start_matches([',', ' ']);
-        if !rest.is_empty() && !rest.starts_with(['[', '(']) {
-            return None;
+        let close_at = rest.find([']', ')'])?;
+        let to = rest.as_bytes().get(close_at) == Some(&b']');
+        let body = rest.get(1..close_at)?;
+        let end = |t: &str, inclusive: bool| -> Option<Option<Bound>> {
+            if t.trim().is_empty() {
+                return Some(None);
+            }
+            Some(Bound::at(Version::read(scheme, t)?, inclusive))
+        };
+        out.push(match body.split_once(',') {
+            None if from && to => Interval::exact(Version::read(scheme, body)?),
+            None => return None,
+            Some((a, b)) => {
+                let i = Interval {
+                    lo: end(a, from)?,
+                    hi: end(b, to)?,
+                };
+                // The wrong way round, or without an order.
+                match Interval::default().meet(&i) {
+                    Meet::Common(i) => *i,
+                    _ => return None,
+                }
+            }
+        });
+        rest = rest.get(close_at + 1..)?.trim_start();
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(',')?.trim_start();
+            if rest.is_empty() {
+                return None;
+            }
         }
     }
-    (!out.is_empty()).then_some(Range(out))
+    (!out.is_empty()).then(|| Range::of(out))
 }
 
-/// PEP 440 specifier sets: comma-separated `>=`, `>`, `<=`, `<`, `==`
-/// (with `.*`), `~=`, `!=` (ignored: it only punches holes), `===`.
-fn pep440(s: &str) -> Option<Interval> {
-    let mut acc = Interval::default();
+/// PEP 440 specifiers, and Poetry's `^1.2`, `~1.2` and `||`.
+fn python_range(s: &str) -> Option<Range> {
+    let mut all: Option<Range> = None;
+    for (n, part) in s.split("||").enumerate() {
+        if n >= MAX_ALTERNATIVES {
+            return None;
+        }
+        let range = python_clauses(part)?;
+        all = Some(match all {
+            None => range,
+            // The edges are of one alternative each: not told apart here.
+            Some(a) if !a.edges.is_empty() || !range.edges.is_empty() => return None,
+            Some(mut a) => {
+                a.alternatives.extend(range.alternatives);
+                a
+            }
+        });
+    }
+    all
+}
+
+/// Comma-separated clauses, all of which must hold.
+fn python_clauses(s: &str) -> Option<Range> {
+    let mut all = Range::of(vec![Interval::default()]);
     for (n, clause) in s.split(',').enumerate() {
         if n >= MAX_ALTERNATIVES {
             return None;
         }
-        let c = clause.trim();
-        if c.is_empty() {
-            continue;
+        let clause = clause.trim();
+        if !clause.is_empty() {
+            all = all.and(python_clause(clause)?)?;
         }
-        let (op, rest) = split_op(c);
-        let rest = rest.trim();
-        let i = match op {
-            "!=" => continue,
-            "==" | "===" if rest.ends_with(".*") => {
-                let p = partial(rest.trim_end_matches(".*"))?;
-                if p.is_empty() {
-                    continue;
-                }
-                let hi = bump_upper(&p, p.len() - 1)?;
-                Interval::half_open(Version::from_parts(p), hi)
-            }
-            "==" | "===" => Interval::exact(Version::parse(rest)?),
-            "~=" => {
-                let v = Version::parse(rest)?;
-                let given = given_parts(rest);
-                if given < 2 {
-                    return None;
-                }
-                let hi = bump_upper(&v.nums, given - 2)?;
-                Interval::half_open(v, hi)
-            }
-            ">=" | ">" | "<=" | "<" => semver_comparator(c, false, false)?,
-            "" => Interval::exact(Version::parse(rest)?),
-            _ => return None,
-        };
-        acc = acc.intersect(&i)?;
     }
-    Some(acc)
+    Some(all)
+}
+
+fn python_clause(c: &str) -> Option<Range> {
+    let (op, operand) = split_op(c);
+    let operand = operand.trim();
+    if op.is_empty() && operand == "*" {
+        return Some(Range::of(vec![Interval::default()]));
+    }
+    let (operand, prefix) = match operand.strip_suffix(".*") {
+        Some(o) => (o, true),
+        None => (operand, false),
+    };
+    let v = Version::read(Scheme::Pypi, operand)?;
+    let p = pep(&v)?.clone();
+    let plain = p.pre.is_none() && p.post.is_none() && p.dev.is_none() && p.local.is_empty();
+    if prefix && !plain {
+        return None;
+    }
+    // `[lo, next)`, where next is the release with its number `i` one higher.
+    let up_to = |lo: Pep440, i: usize| {
+        let mut release: Vec<Num> = p.release.iter().take(i + 1).cloned().collect();
+        if let Some(n) = release.last_mut() {
+            *n = n.next();
+        }
+        let hi = with_dev0(&Pep440 {
+            release,
+            pre: None,
+            post: None,
+            ..p.clone()
+        });
+        Interval::half_open(Version(Kind::Pep440(lo)), Version(Kind::Pep440(hi)))
+    };
+    let last = p.release.len().checked_sub(1)?;
+    let wanted = match (op, prefix) {
+        ("==" | "!=" | "", true) => up_to(with_dev0(&p), last),
+        ("==" | "!=" | "", false) => Interval::exact(v.clone()),
+        // Only `==` and `!=` may name a local label.
+        _ if !p.local.is_empty() => return None,
+        ("~=", false) => up_to(p.clone(), last.checked_sub(1)?),
+        ("~", _) => up_to(p.clone(), last.min(1)),
+        ("^", _) => {
+            let first = p.release.iter().position(|n| !n.is_zero());
+            up_to(p.clone(), first.unwrap_or(last))
+        }
+        // `>=3.6.*` is no specifier any more; tools read it as `>=3.6`.
+        (">=", _) => Interval::above(v.clone(), true),
+        ("<=", _) => Interval::below(v.clone(), true),
+        (">", _) => Interval::above(v.clone(), false),
+        ("<", _) => Interval::below(v.clone(), false),
+        // `===` compares texts, not versions.
+        _ => return None,
+    };
+    let mut range = Range::of(if op == "!=" {
+        // What is left on both sides.
+        let flip = |b: &Option<Bound>| {
+            b.clone().map(|b| Bound {
+                inclusive: !b.inclusive,
+                ..b
+            })
+        };
+        vec![
+            Interval {
+                lo: None,
+                hi: flip(&wanted.lo),
+            },
+            Interval {
+                lo: flip(&wanted.hi),
+                hi: None,
+            },
+        ]
+    } else {
+        vec![wanted]
+    });
+    match op {
+        "<" if !p.is_prerelease() => range.edges.push(Edge::Below(v)),
+        ">" if p.post.is_none() && p.dev.is_none() => range.edges.push(Edge::Above(v)),
+        _ => {}
+    }
+    Some(range)
+}
+
+/// Whether `found` is the version `wanted`. PyPI: the local label of the
+/// found one counts only when the wanted one has a label, so `2.0.0+cu118`
+/// is `2.0.0`. `None`: one of them cannot be read.
+pub fn same_version(ecosystem: Ecosystem, wanted: &str, found: &str) -> Option<bool> {
+    let wanted = Version::parse(ecosystem, wanted)?;
+    let found = Version::parse(ecosystem, found)?;
+    Some(is_wanted(&wanted, &found)? == Ordering::Equal)
+}
+
+/// The order of `found` against `wanted`, by the rule of [`same_version`].
+pub(crate) fn is_wanted(wanted: &Version, found: &Version) -> Option<Ordering> {
+    if has_local(wanted) {
+        found.order(wanted)
+    } else {
+        loosely(found, wanted)
+    }
 }
 
 /// The outcome of comparing a dependency's constraint (or lock) with what
@@ -815,22 +1033,32 @@ pub fn compat(
     let Some(pub_raw) = published else {
         return (Compat::Unknown, None);
     };
-    let Some(pv) = Version::parse(pub_raw) else {
+    let Some(pv) = Version::parse(ecosystem, pub_raw) else {
         return (
             Compat::Unknown,
             Some(format!("published@HEAD {pub_raw:?} is not a plain version")),
         );
     };
-    if let Some((l, lv)) = locked.and_then(|l| Some((l, Version::parse(l)?))) {
-        let rel = match pv.cmp(&lv) {
-            Ordering::Equal => {
+    if let Some(l) = locked {
+        // A lock decides: one that cannot be compared leaves nothing to say.
+        let order = Version::parse(ecosystem, l).and_then(|lv| is_wanted(&pv, &lv));
+        let rel = match order.map(Ordering::reverse) {
+            None => {
+                return (
+                    Compat::Unknown,
+                    Some(format!(
+                        "locked {l} not comparable; published@HEAD {pub_raw}"
+                    )),
+                );
+            }
+            Some(Ordering::Equal) => {
                 return (
                     Compat::Satisfies,
                     Some(format!("locked {l} = published@HEAD {pub_raw}")),
                 );
             }
-            Ordering::Greater => "newer than",
-            Ordering::Less => "older than",
+            Some(Ordering::Greater) => "newer than",
+            Some(Ordering::Less) => "older than",
         };
         return (
             Compat::Outside,
@@ -851,18 +1079,28 @@ pub fn compat(
             )),
         );
     };
-    match range.relation(&pv) {
-        Relation::Within => (
+    match range.admits(&pv) {
+        None => (
+            Compat::Unknown,
+            Some(format!(
+                "constraint {c:?} not comparable; published@HEAD {pub_raw}"
+            )),
+        ),
+        Some(true) => (
             Compat::Satisfies,
             Some(format!("declared {c} admits published@HEAD {pub_raw}")),
         ),
-        rel => {
+        Some(false) => {
             let pre = if pv.is_prerelease() {
                 " (a pre-release/snapshot)"
             } else {
                 ""
             };
-            let side = if rel == Relation::Below {
+            let side = if range.place(&pv) == Some(true) {
+                // In between, and still not taken: a pre-release that the
+                // constraint does not name.
+                "not admitted by"
+            } else if range.is_older(&pv) {
                 "below"
             } else {
                 "above"
@@ -874,241 +1112,5 @@ pub fn compat(
                 )),
             )
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn v(s: &str) -> Version {
-        Version::parse(s).unwrap()
-    }
-
-    fn r(e: Ecosystem, s: &str) -> Range {
-        parse_range(e, s).unwrap_or_else(|| panic!("{s}"))
-    }
-
-    #[test]
-    fn versions_order() {
-        assert!(v("1.2") == v("1.2.0"));
-        assert!(v("1.10.0") > v("1.9.9"));
-        assert!(v("5.0.0-SNAPSHOT") < v("5.0.0"));
-        assert!(v("2.31.0rc1") < v("2.31.0"));
-        assert!(v("v1.2.3") == v("1.2.3"));
-        assert!(v("33.0.0-jre") == v("33.0.0"));
-        assert!(v("6.0.0.Final") == v("6"));
-        assert!(Version::parse("latest").is_none());
-        assert!(Version::parse("${x}").is_none());
-        assert!(Version::parse("").is_none());
-    }
-
-    #[test]
-    fn npm_ranges() {
-        let n = Ecosystem::Npm;
-        assert!(r(n, "^1.6.0").contains(&v("1.7.9")));
-        assert!(!r(n, "^1.6.0").contains(&v("2.0.0")));
-        assert!(r(n, "^0.2.3").contains(&v("0.2.9")));
-        assert!(!r(n, "^0.2.3").contains(&v("0.3.0")));
-        assert!(r(n, "~1.2.3").contains(&v("1.2.9")));
-        assert!(!r(n, "~1.2.3").contains(&v("1.3.0")));
-        assert!(r(n, ">=1.0.0 <2").contains(&v("1.5.0")));
-        assert!(r(n, ">= 1.0.0 < 2").contains(&v("1.5.0")));
-        assert!(r(n, "1.x || ^3").contains(&v("3.1.0")));
-        assert!(!r(n, "1.x || ^3").contains(&v("2.1.0")));
-        assert!(r(n, "1.2.3 - 2.3").contains(&v("2.3.9")));
-        assert!(r(n, "*").contains(&v("9.9.9")));
-        assert!(r(n, "1.2.3").contains(&v("1.2.3")));
-        assert!(parse_range(n, "workspace:*").is_none());
-        assert!(parse_range(n, "latest").is_none());
-    }
-
-    #[test]
-    fn cargo_go_pypi_maven_nuget() {
-        assert!(r(Ecosystem::Cargo, "1.0").contains(&v("1.0.219")));
-        assert!(!r(Ecosystem::Cargo, "1.0").contains(&v("2.0.0")));
-        assert!(r(Ecosystem::Cargo, ">=1.2, <1.5").contains(&v("1.4.0")));
-        assert!(r(Ecosystem::Cargo, "=1.2.3").contains(&v("1.2.3")));
-        assert!(r(Ecosystem::Go, "v0.17.0").contains(&v("v0.18.0")));
-        assert!(!r(Ecosystem::Go, "v0.17.0").contains(&v("v0.16.0")));
-        let p = Ecosystem::Pypi;
-        assert!(r(p, ">=2.31,<3").contains(&v("2.32.3")));
-        assert!(r(p, "~=2.2").contains(&v("2.9")));
-        assert!(!r(p, "~=2.2").contains(&v("3.0")));
-        assert!(r(p, "==1.4.*").contains(&v("1.4.7")));
-        assert!(r(p, ">=1, !=1.5").contains(&v("1.5")));
-        let m = Ecosystem::Maven;
-        assert!(r(m, "[4.12,)").contains(&v("5.0")));
-        assert!(!r(m, "(,1.0]").contains(&v("1.0.1")));
-        assert!(r(m, "[1.5]").contains(&v("1.5.0")));
-        assert!(r(m, "[1,2),[3,4)").contains(&v("3.5")));
-        assert!(!r(m, "[1,2),[3,4)").contains(&v("2.5")));
-        assert!(r(m, "5.5.1").contains(&v("5.5.1")));
-        assert!(parse_range(m, "${okhttp.version}").is_none());
-        let g = Ecosystem::Nuget;
-        assert!(r(g, "13.0.1").contains(&v("13.0.3")));
-        assert!(r(g, "[13.0.1]").contains(&v("13.0.1")));
-        assert!(!r(g, "[13.0.1]").contains(&v("13.0.3")));
-        assert!(r(g, "13.*").contains(&v("13.0.3")));
-    }
-
-    #[test]
-    fn intersections() {
-        let n = Ecosystem::Npm;
-        assert!(r(n, "^1.2").intersects(&r(n, ">=1.5 <3")));
-        assert!(!r(n, "^1.2").intersects(&r(n, ">=2")));
-        assert!(!r(n, "<1").intersects(&r(n, ">=1")));
-        assert!(r(n, "<=1").intersects(&r(n, ">=1")));
-    }
-
-    #[test]
-    fn compat_notes() {
-        let (c, note) = compat(
-            Ecosystem::Maven,
-            Some("4.12.0"),
-            None,
-            Some("5.0.0-SNAPSHOT"),
-        );
-        assert_eq!(c, Compat::Outside);
-        assert!(note.unwrap().contains("pre-release"));
-        let (c, _) = compat(Ecosystem::Npm, Some("^5.0.0"), Some("5.1.0"), Some("5.1.0"));
-        assert_eq!(c, Compat::Satisfies);
-        let (c, _) = compat(Ecosystem::Npm, Some("^4"), None, Some("5.1.0"));
-        assert_eq!(c, Compat::Outside);
-        let (c, _) = compat(Ecosystem::Go, Some("v0.10.0"), None, None);
-        assert_eq!(c, Compat::Unknown);
-        let (c, _) = compat(Ecosystem::Npm, Some("catalog:"), None, Some("1.0.0"));
-        assert_eq!(c, Compat::Unknown);
-    }
-
-    #[test]
-    fn hostile_inputs_do_not_panic() {
-        let long = "9".repeat(10_000);
-        let deep = "[".repeat(1000);
-        let weird = [
-            "",
-            " ",
-            "^",
-            "~",
-            ">=",
-            "||",
-            " - ",
-            "[,]",
-            "(,)",
-            "[1,",
-            "1.2.3.4.5.6.7.8.9",
-            "99999999999999999999",
-            "^18446744073709551615",
-            ".*",
-            "==.*",
-            "~=1",
-            "\u{0}\u{ffff}",
-            &long,
-            &deep,
-        ];
-        for e in Ecosystem::ALL {
-            for s in weird {
-                let _ = parse_range(e, s);
-                let _ = compat(e, Some(s), Some(s), Some(s));
-            }
-        }
-        // Bumping u64::MAX fails cleanly.
-        assert!(parse_range(Ecosystem::Npm, "^18446744073709551615").is_none());
-    }
-
-    #[test]
-    fn prerelease_identifiers_compare_numerically() {
-        let within = |e, r: &str, v: &str| {
-            parse_range(e, r)
-                .unwrap_or_else(|| panic!("{r}"))
-                .contains(&Version::parse(v).unwrap_or_else(|| panic!("{v}")))
-        };
-        // SemVer §11: beta.15 > beta.8 (was a text comparison).
-        assert!(within(Ecosystem::Npm, "^1.2.0-beta.8", "1.2.0-beta.15"));
-        assert!(within(Ecosystem::Cargo, "2.0.0-rc.9", "2.0.0-rc.15"));
-        assert!(!within(Ecosystem::Npm, "^1.2.0-beta.8", "1.2.0-beta.7"));
-        assert!(Version::parse("2.31.0rc10") > Version::parse("2.31.0rc9"));
-        assert!(Version::parse("1.0.0-alpha") < Version::parse("1.0.0-alpha.1"));
-        assert!(Version::parse("1.0.0-1") < Version::parse("1.0.0-alpha"));
-    }
-
-    #[test]
-    fn pep440_post_releases_follow_their_release() {
-        let p = |s: &str| Version::parse(s).unwrap_or_else(|| panic!("{s}"));
-        assert!(p("10.13.0.post1") > p("10.13.0"));
-        assert!(p("10.13.0.post1") < p("10.13.1"));
-        assert!(p("2.9.0.post0") > p("2.9.0"));
-        assert!(!p("2.9.0.post0").is_prerelease());
-        let r = parse_range(Ecosystem::Pypi, ">=10.13").expect("range");
-        assert!(r.contains(&p("10.13.0.post1")));
-        let r = parse_range(Ecosystem::Pypi, "~=2.9.0").expect("range");
-        assert!(r.contains(&p("2.9.0.post0")));
-    }
-
-    #[test]
-    fn partial_versions_after_le_gt_eq_cover_what_they_name() {
-        let within = |e, r: &str, v: &str| {
-            parse_range(e, r)
-                .unwrap_or_else(|| panic!("{r}"))
-                .contains(&Version::parse(v).unwrap_or_else(|| panic!("{v}")))
-        };
-        // Cargo / npm: `<=1` is `<2.0.0`, `>1.2` is `>=1.3.0`, `=1.80` is 1.80.x.
-        assert!(within(Ecosystem::Cargo, ">=0.9, <=1", "1.0.6"));
-        assert!(!within(Ecosystem::Cargo, ">=0.9, <=1", "2.0.0"));
-        assert!(within(Ecosystem::Npm, ">1.2", "1.3.0"));
-        assert!(!within(Ecosystem::Npm, ">1.2", "1.2.9"));
-        assert!(within(Ecosystem::Cargo, "=1.80", "1.80.1"));
-        assert!(!within(Ecosystem::Cargo, "=1.80", "1.81.0"));
-        // PEP 440 pads with zeros instead: `<=1` is `<=1.0`.
-        assert!(!within(Ecosystem::Pypi, "<=1", "1.0.6"));
-    }
-
-    #[test]
-    fn an_operator_before_a_wildcard_counts() {
-        let within = |e, r: &str, v: &str| {
-            parse_range(e, r)
-                .unwrap_or_else(|| panic!("{r}"))
-                .contains(&Version::parse(v).unwrap_or_else(|| panic!("{v}")))
-        };
-        for e in [Ecosystem::Npm, Ecosystem::Cargo] {
-            for (range, inside, outside) in [
-                ("<2.*", "1.9.9", "2.1.0"),
-                ("<1.2.x", "1.1.9", "1.2.5"),
-                ("<=1.*", "1.5.0", "2.0.0"),
-                (">1.*", "2.0.0", "1.5.0"),
-                (">1.2.*", "1.3.0", "1.2.9"),
-                (">=1.*", "2.5.0", "0.9.0"),
-                ("=1.*", "1.5.0", "2.0.0"),
-                ("^1.2.*", "1.9.0", "1.1.0"),
-                ("^0.2.*", "0.2.9", "0.3.0"),
-                ("^0.*", "0.9.0", "1.0.0"),
-                ("^0.0.*", "0.0.9", "0.1.0"),
-                ("~1.*", "1.9.0", "2.0.0"),
-                ("~1.2.*", "1.2.9", "1.3.0"),
-                ("1.*", "1.9.0", "2.0.0"),
-                (">=1.*, <2.*", "1.9.0", "2.0.0"),
-            ] {
-                assert!(within(e, range, inside), "{e:?} {range} has {inside}");
-                assert!(!within(e, range, outside), "{e:?} {range} lacks {outside}");
-            }
-        }
-        // For npm these allow nothing; Cargo does not take them.
-        for range in [">*", "<x", "> X"] {
-            assert!(!within(Ecosystem::Npm, range, "1.0.0"), "{range}");
-            assert!(!within(Ecosystem::Npm, range, "0.0.0"), "{range}");
-            assert!(parse_range(Ecosystem::Cargo, range).is_none(), "{range}");
-        }
-        for range in [">=*", "<=x", "^*", "~x", "*"] {
-            assert!(within(Ecosystem::Npm, range, "1.0.0"), "{range}");
-        }
-        // PEP 440 pads with zeros here too.
-        assert!(within(Ecosystem::Pypi, ">=3.6.*", "3.9"));
-        assert!(!within(Ecosystem::Pypi, "<3.*", "3.1"));
-        assert!(!within(Ecosystem::Pypi, "<=3.*", "3.1"));
-        // What a tool says of a dependency and the version its source has.
-        let (c, _) = compat(Ecosystem::Npm, Some(">=1.x"), None, Some("2.5.0"));
-        assert_eq!(c, Compat::Satisfies);
-        let (c, _) = compat(Ecosystem::Cargo, Some("<2.*"), None, Some("2.1.0"));
-        assert_eq!(c, Compat::Outside);
     }
 }

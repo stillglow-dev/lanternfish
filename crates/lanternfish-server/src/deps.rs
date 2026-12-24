@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex};
 use lanternfish_deps::facts::serve as facts;
 use lanternfish_deps::facts::{indirect, manifests};
 use lanternfish_deps::query::{self, Filters, IMPACT_DEFAULT_SCOPES, Visible, parse_coordinate};
-use lanternfish_deps::version::parse_range;
+use lanternfish_deps::version::parse_query_range;
 use lanternfish_deps::{Coordinate, Ecosystem, Scope as DepScope};
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -1461,7 +1461,7 @@ pub(crate) fn graph(
             let a: DependentsArgs = parse(args)?;
             let c = coordinate(&a.coordinate)?;
             if let Some(r) = &a.version_range
-                && parse_range(c.ecosystem, r).is_none()
+                && parse_query_range(c.ecosystem, r).is_none()
             {
                 return Err(invalid(format!(
                     "cannot parse {r:?} as a {} version range",
@@ -1782,7 +1782,7 @@ pub(crate) fn graph(
             let a: ResolvedVersionsArgs = parse(args)?;
             let c = coordinate(&a.coordinate)?;
             if let Some(r) = &a.range
-                && lanternfish_deps::version::parse_query_range(c.ecosystem, r).is_none()
+                && parse_query_range(c.ecosystem, r).is_none()
             {
                 return Err(invalid(format!(
                     "cannot parse {r:?} as a {} version range",

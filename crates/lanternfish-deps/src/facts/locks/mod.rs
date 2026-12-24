@@ -40,8 +40,9 @@ use crate::model::{Ecosystem, ModuleIdx};
 /// no usable lock data, whatever tables it has
 /// ([`super::store::has_lock_facts`]). 2: npm ranges are read by the steps of
 /// npm, and an address that names another version or package than its entry
-/// makes the entries partial.
-pub const LOCK_VERSION: &str = "2";
+/// makes the entries partial. 3: Cargo's own order decides on its
+/// pre-releases, which were in doubt.
+pub const LOCK_VERSION: &str = "3";
 
 /// Limits on hostile lockfiles. They apply per lockfile or per snapshot and
 /// never per corpus, so one repository cannot use up another's. The byte,

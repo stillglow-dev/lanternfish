@@ -33,7 +33,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Ecosystem, Scope, SnapshotId};
-use crate::version::Version;
+use crate::version::{Scheme, Version};
 
 /// Version of the resolution rules (design §5.1 `bf_resolver_version`). A
 /// graph built under another version is rebuilt, never mixed. 2: the
@@ -86,8 +86,11 @@ use crate::version::Version;
 /// options in `.mvn/maven.config` are read. That was made beside 12 and still
 /// wrote 11. 14: the join with an npm lockfile reads a range by the steps of
 /// npm and holds the address of an entry to its version. That was made beside
-/// 13 and still wrote 5.
-pub const RESOLVER_VERSION: &str = "14";
+/// 13 and still wrote 5. 15: every ecosystem's own version order and range
+/// rules (`crate::version`) decide how a lock relates to a declaration, and
+/// what cannot be compared is `lock_unchecked`. That was made beside 6 to 14
+/// and wrote 6.
+pub const RESOLVER_VERSION: &str = "15";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;
@@ -819,13 +822,15 @@ fn max_lower_bound(cs: &[&Candidate]) -> Candidate {
         hops.extend(c.hops.iter().cloned());
         let raw = c.value.as_deref().unwrap_or("");
         let bare = raw.trim_start_matches(">=").trim();
-        match Version::parse(bare) {
-            Some(v) => {
-                let better = best.as_ref().is_none_or(|(_, b)| v > *b);
-                if better {
-                    best = Some((c, v));
+        match Version::read(Scheme::Gradle, bare) {
+            Some(v) => match best.as_ref().map(|(_, b)| v.order(b)) {
+                None | Some(Some(std::cmp::Ordering::Greater)) => best = Some((c, v)),
+                Some(Some(_)) => {}
+                // Gradle's rule does not order the two.
+                Some(None) => {
+                    incomparable.insert(bare.to_string());
                 }
-            }
+            },
             None => {
                 incomparable.insert(bare.to_string());
             }

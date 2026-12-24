@@ -4816,6 +4816,31 @@ fn a_text_means_what_it_means_to_npm() {
     }
 }
 
+/// Ranges of npm are read twice: here in npm's loose way, and by
+/// [`crate::version`], which knows fewer texts and says so. Where both have an
+/// answer it is the same one, but for `*`: that npm takes any version for it is
+/// a rule of the lockfile and not of ranges.
+#[test]
+fn the_two_readers_of_npm_ranges_do_not_contradict_each_other() {
+    let all: Vec<[String; 3]> =
+        serde_json::from_str(include_str!("../../fixtures/npm-ranges.json")).unwrap();
+    let mut both = 0;
+    for [text, version, want] in &all {
+        let range = crate::version::parse_range(Ecosystem::Npm, text);
+        let v = crate::version::Version::parse(Ecosystem::Npm, version);
+        let Some(got) = range.zip(v).and_then(|(r, v)| r.admits(&v)) else {
+            continue;
+        };
+        if text.trim() == "*" {
+            continue;
+        }
+        both += 1;
+        let got = if got { "in" } else { "out" };
+        assert_eq!(got, want, "{text:?} and {version}");
+    }
+    assert!(both > 50, "{both}");
+}
+
 /// `#semver:*` of a git address leaves pre-releases out as well.
 #[test]
 fn a_star_after_a_git_address_takes_no_prerelease() {

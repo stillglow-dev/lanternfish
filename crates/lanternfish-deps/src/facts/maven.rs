@@ -762,8 +762,11 @@ pub(crate) fn is_same_version(want: &str, has: &str, of: impl Fn(&str) -> String
     let (want, has) = (of(want), of(has));
     if want.starts_with(['[', '(']) {
         let range = parse_range(Ecosystem::Maven, &want);
-        let version = Version::parse(&has);
-        return range.zip(version).is_some_and(|(r, v)| r.contains(&v));
+        let version = Version::parse(Ecosystem::Maven, &has);
+        // What cannot be told is not the same version.
+        return range
+            .zip(version)
+            .is_some_and(|(r, v)| r.admits(&v) == Some(true));
     }
     want == has
 }
