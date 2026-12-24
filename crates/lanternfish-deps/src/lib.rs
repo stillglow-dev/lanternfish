@@ -35,6 +35,7 @@ pub mod published;
 pub mod python_dotnet;
 pub mod query;
 pub mod resolve;
+pub mod shared;
 pub mod stats;
 pub mod store;
 pub mod version;
@@ -55,7 +56,7 @@ pub use parser::{
     ParseOutput, ParserGroup, Selection, SourceFile, classify_role, select_files,
 };
 
-use facts::locks::{LockCaps, LockContent, LockReason};
+use facts::locks::{LockCaps, LockContent, LockOccurrence, LockReason};
 use facts::store::LockSink;
 
 /// One instance of every parser group, in a fixed order.
@@ -474,8 +475,8 @@ fn extract_fresh(
     let mut edges_left = opts.snapshot_edges as u64;
 
     let mut output = ParseOutput {
-        diagnostics,
-        locks,
+        diagnostics: diagnostics.into(),
+        unread_locks: locks.into(),
         ..ParseOutput::default()
     };
     let mut files_read = BTreeMap::new();
@@ -546,14 +547,17 @@ pub struct ExtractStats {
 }
 
 /// Caches for extracting many refs of the same repos: a parser group's
-/// output is reused whenever the same repo hands it the same files (same
-/// paths, blobs and size classes), the same gitlinks and the same symlinks. Parsers read
-/// several files together (Maven parents, Gradle catalogs, workspaces), so
-/// the unit of reuse is the group's whole input, not a single blob; within
-/// it each blob is read at most once.
+/// output is reused whenever the same repo, with the same clone URL, hands it
+/// the same files (same paths, blobs and size classes), the same unread
+/// manifests, the same gitlinks and the same symlinks under the same
+/// [`Limits`]. Parsers read several files together (Maven parents, Gradle
+/// catalogs, workspaces), so the unit of reuse is the group's whole input,
+/// not a single blob; within it each blob is read at most once.
 ///
 /// The inputs are kept as hashes of a fixed size: they name every link of the
-/// tree, and there is one for each ref that differs in any of them.
+/// tree, and there is one for each ref that differs in any of them. What is
+/// noted of a tree can be as long: the notes of all refs, in the cache and in
+/// the snapshots, are [`shared`].
 #[derive(Debug, Default)]
 pub struct ExtractCache {
     parses: HashMap<blake3::Hash, ParseOutput>,
@@ -562,11 +566,21 @@ pub struct ExtractCache {
     /// Lockfile-ecosystem summaries by group key plus the group's extras.
     eco: HashMap<blake3::Hash, facts::eco::EcoInput>,
     parsed_blobs: HashSet<(String, String)>,
+    notes: shared::Pool<Diagnostic>,
+    unread_locks: shared::Pool<LockOccurrence>,
     /// Running counts.
     pub stats: ExtractStats,
     /// When non-zero, every n-th snapshot is also extracted with
     /// [`extract_snapshot`] and must give exactly the same result.
     pub verify_every: u64,
+}
+
+impl ExtractCache {
+    /// Let `out` hold what it has in common with other refs only once.
+    fn share(&mut self, out: &mut ParseOutput) {
+        out.diagnostics.share(&mut self.notes);
+        out.unread_locks.share(&mut self.unread_locks);
+    }
 }
 
 /// Hashes the parts of a cache key. Each text goes in after its length and
@@ -595,7 +609,8 @@ impl KeyHasher {
 
 /// The cache key of one parser group's input in one repo.
 fn group_key(
-    repo: &str,
+    (repo, url): (&str, &str),
+    limits: &Limits,
     group: ParserGroup,
     files: &[&parser::Selected],
     unread: &[String],
@@ -604,6 +619,23 @@ fn group_key(
 ) -> blake3::Hash {
     let mut k = KeyHasher::new();
     k.text(repo);
+    k.text(url);
+    let Limits {
+        max_manifest_bytes,
+        max_lockfile_bytes,
+        max_files_per_snapshot,
+        max_snapshot_bytes,
+        max_facts_per_file,
+        max_nesting,
+        max_indirection,
+    } = *limits;
+    for n in [max_manifest_bytes, max_lockfile_bytes, max_snapshot_bytes] {
+        k.0.update(&n.to_le_bytes());
+    }
+    k.number(max_files_per_snapshot);
+    k.number(max_facts_per_file);
+    k.number(max_nesting);
+    k.number(max_indirection);
     k.text(&format!("{group:?}"));
     k.number(files.len());
     for f in files {
@@ -740,10 +772,11 @@ fn extract_cached(
     }
 
     let mut output = ParseOutput {
-        diagnostics,
-        locks,
+        diagnostics: diagnostics.into(),
+        unread_locks: locks.into(),
         ..ParseOutput::default()
     };
+    cache.share(&mut output);
     let mut files_read = BTreeMap::new();
     let mut reader = None;
     let extras = facts::extra_paths(&entries, limits);
@@ -756,7 +789,8 @@ fn extract_cached(
         cache.stats.naive_group_parses += 1;
         let unread = unread_of(parser.group(), &entries, files.iter().map(|f| &f.path[..]));
         let key = group_key(
-            &repo.repo_id,
+            (&repo.repo_id, &repo.clone_url),
+            limits,
             parser.group(),
             files,
             &unread,
@@ -811,7 +845,11 @@ fn extract_cached(
                     });
                 }
                 // Missing, or not the listed size: the plain path decides.
-                _ => return extract_fresh(repo, rf, parsers, opts, sink),
+                _ => {
+                    let mut fresh = extract_fresh(repo, rf, parsers, opts, sink)?;
+                    cache.share(&mut fresh.output);
+                    return Ok(fresh);
+                }
             }
         }
         if let (true, Some(fk)) = (need_facts, fkey) {
@@ -848,7 +886,6 @@ fn extract_cached(
                 cache.stats.distinct_blobs_parsed += 1;
             }
         }
-        // The cache key is per repo, so the superproject URL is fixed for it.
         let mut out = parser.parse(&ParseInput {
             snapshot: &snapshot,
             files: &sources,
@@ -866,6 +903,7 @@ fn extract_cached(
             cache.eco.insert(ek, piece.clone());
             eco.extend(piece);
         }
+        cache.share(&mut out);
         cache.parses.insert(key, out.clone());
         charge_edges(&mut out, &mut edges_left);
         output.extend(out);
@@ -1422,7 +1460,8 @@ mod tests {
                 })
                 .collect();
             group_key(
-                repo,
+                (repo, "u"),
+                &Limits::DEFAULT,
                 group,
                 &files.iter().collect::<Vec<_>>(),
                 &owned(unread),

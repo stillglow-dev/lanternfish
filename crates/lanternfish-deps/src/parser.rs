@@ -18,6 +18,7 @@ use crate::model::{
     Dependency, DiagCode, Diagnostic, Ecosystem, Module, ModuleRole, Provenance, Publication,
     Severity, SnapshotId,
 };
+use crate::shared::Shared;
 
 /// Which size cap applies to a requested file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -73,7 +74,7 @@ pub struct ParseOutput {
     /// Coordinates consumed.
     pub dependencies: Vec<Dependency>,
     /// Everything that was skipped, capped or not understood.
-    pub diagnostics: Vec<Diagnostic>,
+    pub diagnostics: Shared<Diagnostic>,
     /// NuGet projects' own `DevelopmentDependency` (agent-tools §5.2):
     /// `Some(true)` literally true, `Some(false)` absent or literally
     /// false, `None` not a literal.
@@ -81,7 +82,10 @@ pub struct ParseOutput {
     /// Lockfiles with their entries and edges, for the lock tables. They
     /// add nothing to `dependencies`: the rows there come from the parsers
     /// as before.
-    pub locks: Vec<crate::facts::locks::LockOccurrence>,
+    pub locks: Vec<LockOccurrence>,
+    /// The npm and Cargo lockfiles that no parser was given, for the same
+    /// tables ([`Selection::locks`]).
+    pub unread_locks: Shared<LockOccurrence>,
 }
 
 impl ParseOutput {
@@ -106,7 +110,9 @@ impl ParseOutput {
                 }
                 d
             }));
-        self.diagnostics.extend(other.diagnostics);
+        self.diagnostics.append(other.diagnostics);
+        // They are in force for no module, so there is no index to re-base.
+        self.unread_locks.append(other.unread_locks);
         self.dev_dependency
             .extend(other.dev_dependency.into_iter().map(|(m, v)| (shift(m), v)));
         self.locks.extend(other.locks.into_iter().map(|mut l| {
@@ -449,6 +455,13 @@ pub fn lock_format(path: &str) -> Option<(LockFormat, LockReason)> {
         }
     };
     Some((format, LockReason::FormatNotParsed))
+}
+
+/// The place of a lockfile and its content decide the rest.
+impl std::hash::Hash for LockOccurrence {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (&self.path, &self.blob_oid, self.format).hash(state);
+    }
 }
 
 /// The occurrence of a lockfile that is not read here; `None` when the file

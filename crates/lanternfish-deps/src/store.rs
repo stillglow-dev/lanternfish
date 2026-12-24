@@ -707,7 +707,9 @@ fn write_rows(
             .context("write build facts")?;
         let mut sink = LockSink::new(tx, locks);
         for ((s, sid), ids) in corpus.snapshots.iter().zip(&snap_ids).zip(&module_ids) {
-            let finished = finish_occurrences(s.output.locks.clone(), &LockCaps::DEFAULT);
+            let unread = s.output.unread_locks.iter();
+            let all = unread.chain(&s.output.locks).cloned().collect();
+            let finished = finish_occurrences(all, &LockCaps::DEFAULT);
             write_locks(&mut sink, *sid, ids, &finished).context("write lockfiles")?;
         }
         drop_unused_locks(tx).context("drop unused lockfiles")?;

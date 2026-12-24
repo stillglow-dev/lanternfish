@@ -2163,7 +2163,7 @@ impl<'a> Extractor<'a> {
             }
         }
 
-        let cut = cut_files(&self.out.diagnostics);
+        let cut = cut_files(&self.out.diagnostics.as_slice());
         let in_full = |p: &Pkg| files.get(p.file).is_some_and(|f| !cut.contains(&f.path));
         fn declare<'p>(p: &'p Pkg, dir: &str, in_full: bool) -> npm_join::Package<'p> {
             let of = |only_bundled: bool| {
