@@ -2920,6 +2920,9 @@ fn prompt_quarantine(refs: crate::fetch::kill_tests::Refs) {
     fx.fetcher.cfg.max_mirror_bytes = CAP;
     // Made before the hook is armed: `git init` runs ref transactions too.
     fx.fetcher.ensure_mirror(&fx.key).unwrap();
+    // What is left is compared by name, and that no lock is left holds in
+    // either format: without this the test passes on the wrong one.
+    assert_eq!(crate::fetch::kill_tests::Refs::of(&mirror), refs);
 
     let (loc, calls) = scripted(vec![Ok(()), Err(moved()), Err(moved())]);
     fx.loc = Some(loc);
