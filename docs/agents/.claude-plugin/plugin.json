@@ -1,0 +1,18 @@
+{
+  "name": "lanternfish",
+  "description": "Code search across your organisation's repositories and branches, through your own lfrg",
+  "author": {
+    "name": "stillglow",
+    "url": "https://lanternfish.io"
+  },
+  "homepage": "https://lanternfish.io/docs/agents.html",
+  "repository": "https://github.com/stillglow-dev/lanternfish",
+  "license": "Apache-2.0",
+  "keywords": ["code-search", "mcp"],
+  "mcpServers": {
+    "lanternfish": {
+      "command": "lfrg",
+      "args": ["mcp"]
+    }
+  }
+}

@@ -4,6 +4,8 @@ The server speaks MCP over Streamable HTTP (stateless) at `/mcp` on its query li
 
 Use `lfrg mcp` when you can: it keeps the token off the command line and checks the certificate. A client that cannot run it sends the URL and an `Authorization: Bearer <token>` header itself (operator guide §4 and §5).
 
+In Claude Code, the [plugin](README.md#install-the-claude-code-plugin) can take the place of the `claude mcp add` lines below: set up `lfrg` as described here, then install it.
+
 ## The quick start
 
 The quick start (operator guide §1.0) serves TLS with its own self-signed certificate and makes a new sign-in token at every start. Agents connect to it through `lfrg mcp`, a stdio MCP server: `quickstart.sh` writes `lfrg`'s config with the certificate's pin and a token file bound to that server, and prints the line to add it, with `lfrg`'s full path. Run that line as printed. When `lfrg` already had a `client.toml` that `up` did not write, or this machine has more than one quick start, the line sets `XDG_CONFIG_HOME` and names the server `lanternfish-<project>`: without that, the agent would read another server's settings. Otherwise this line does the same:
