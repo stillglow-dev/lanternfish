@@ -1344,3 +1344,386 @@ fn the_nearest_catalog_counts() {
     assert_eq!(both(&files, "sub/x/build.gradle").as_deref(), Some("3"));
     assert_eq!(both(&files, A).as_deref(), Some("1"));
 }
+
+/// The import of the BOM `g:{id}` in its version 1.
+fn import(id: &str) -> String {
+    format!(
+        "<dependency><groupId>g</groupId><artifactId>{id}</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>"
+    )
+}
+
+/// The parent `x:m:1`, which is in no file of the build.
+const AWAY: &str =
+    "<parent><groupId>x</groupId><artifactId>m</artifactId><version>1</version></parent>";
+
+/// The POMs `all`, each in a folder of its name, and `r` at the top.
+fn poms(all: &[(&'static str, String)]) -> Files<'static> {
+    let at = |id: &str| match id {
+        "r" => POM,
+        "b1" => "b1/pom.xml",
+        "b2" => "b2/pom.xml",
+        "b3" => "b3/pom.xml",
+        _ => "p/pom.xml",
+    };
+    all.iter().map(|(id, b)| (at(id), pom(id, b))).collect()
+}
+
+/// A parent or a BOM that is not here stands above every import that comes
+/// after it, also when an imported BOM has it. What the POM or its parent
+/// manages itself stands above that.
+#[test]
+fn what_is_not_here_can_manage_what_a_later_import_does() {
+    let two = || ("b2", manages(&version("2")));
+    let use_it = uses(&left(""));
+    let parent = |id: &str| {
+        format!(
+            "<parent><groupId>g</groupId><artifactId>{id}</artifactId><version>1</version></parent>"
+        )
+    };
+    let none = manages(&import("none"));
+    let root = |more: &str, all: &[&str]| {
+        let all: String = all.iter().map(|i| import(i)).collect();
+        ("r", format!("{more}{}{use_it}", manages(&all)))
+    };
+    type Case<'c> = (&'c str, Vec<(&'static str, String)>, Option<&'c str>);
+    let cases: Vec<Case<'_>> = vec![
+        ("no parent", vec![root("", &["b2"]), two()], Some("2")),
+        ("the parent", vec![root(AWAY, &["b2"]), two()], None),
+        (
+            "the parent of the parent",
+            vec![root(&parent("p"), &["b2"]), ("p", AWAY.into()), two()],
+            None,
+        ),
+        (
+            "a parent that is here",
+            vec![root(&parent("p"), &["b2"]), ("p", String::new()), two()],
+            Some("2"),
+        ),
+        (
+            "the parent of an earlier BOM",
+            vec![root("", &["b1", "b2"]), ("b1", AWAY.into()), two()],
+            None,
+        ),
+        (
+            "the parent of a later BOM",
+            vec![root("", &["b2", "b1"]), ("b1", AWAY.into()), two()],
+            Some("2"),
+        ),
+        (
+            "an import of an earlier BOM",
+            vec![root("", &["b1", "b2"]), ("b1", none.clone()), two()],
+            None,
+        ),
+        (
+            "an import of a later BOM",
+            vec![root("", &["b2", "b1"]), ("b1", none.clone()), two()],
+            Some("2"),
+        ),
+        (
+            "the parent of the parent of an earlier BOM",
+            vec![
+                root("", &["b1", "b2"]),
+                ("b1", parent("p")),
+                ("p", AWAY.into()),
+                two(),
+            ],
+            None,
+        ),
+        (
+            "the parent of a BOM in an earlier BOM",
+            vec![
+                root("", &["b1", "b2"]),
+                ("b1", manages(&import("b3"))),
+                ("b3", AWAY.into()),
+                two(),
+            ],
+            None,
+        ),
+        (
+            "an import of a BOM in an earlier BOM",
+            vec![
+                root("", &["b1", "b2"]),
+                ("b1", manages(&import("b3"))),
+                ("b3", none.clone()),
+                two(),
+            ],
+            None,
+        ),
+        // The doubt is in the BOM that has the version.
+        (
+            "the parent of the BOM, which imports it",
+            vec![
+                root("", &["b1"]),
+                ("b1", format!("{AWAY}{}", manages(&import("b2")))),
+                two(),
+            ],
+            None,
+        ),
+        (
+            "an earlier import of the BOM",
+            vec![
+                root("", &["b1"]),
+                ("b1", manages(&(import("none") + &import("b2")))),
+                two(),
+            ],
+            None,
+        ),
+        (
+            "the parent of the BOM, which manages it",
+            vec![
+                root("", &["b1"]),
+                ("b1", format!("{AWAY}{}", manages(&version("2")))),
+            ],
+            Some("2"),
+        ),
+        (
+            "the POM manages it",
+            vec![(
+                "r",
+                format!(
+                    "{AWAY}{}{use_it}",
+                    manages(&(import("none") + &version("2")))
+                ),
+            )],
+            Some("2"),
+        ),
+        (
+            "the parent manages it, whose parent is not here",
+            vec![
+                root(&parent("p"), &["none"]),
+                ("p", format!("{AWAY}{}", manages(&version("2")))),
+            ],
+            Some("2"),
+        ),
+    ];
+    for (name, all, want) in cases {
+        assert_eq!(both(&poms(&all), POM).as_deref(), want, "{name}");
+    }
+}
+
+/// What makes the version of an inner BOM uncertain does so in every POM
+/// that takes it from there.
+#[test]
+fn the_doubt_of_an_inner_bom_reaches_the_pom_that_uses_it() {
+    let above = |v: &str| {
+        format!(
+            "<parent><groupId>g</groupId><artifactId>p</artifactId><version>{v}</version></parent>"
+        )
+    };
+    let on = profile("on", &format!("{ON}{}", manages(&version("3"))));
+    let gated = format!("{}<profiles>{on}</profiles>", manages(&version("2")));
+    let two = manages(&version("2"));
+    for (inner, want) in [
+        (format!("{two}{}", above("1")), Some("2")),
+        (above("1"), Some("5")),
+        // The parent that is here has another version.
+        (above("7"), None),
+        (gated, None),
+        (manages(&(version("2") + &version("3"))), None),
+        (
+            properties("<va>2</va>") + &manages(&version("${va}")),
+            Some("2"),
+        ),
+        (manages(&version("${va}")), None),
+    ] {
+        let p = ("p", manages(&version("5")));
+        let direct = poms(&[
+            ("r", manages(&import("b1")) + &uses(&left(""))),
+            ("b1", inner.clone()),
+            p.clone(),
+        ]);
+        assert_eq!(both(&direct, POM).as_deref(), want, "{inner}");
+        let through = poms(&[
+            ("r", manages(&import("b2")) + &uses(&left(""))),
+            ("b2", manages(&import("b1"))),
+            ("b1", inner.clone()),
+            p,
+        ]);
+        assert_eq!(both(&through, POM).as_deref(), want, "in two: {inner}");
+    }
+}
+
+/// `${project.version}` is what the POM says of itself, whatever property
+/// has that name. `${version}` is that only when no property has the name.
+#[test]
+fn a_short_name_is_that_of_a_property_first() {
+    let own = |v: &str, props: &str| properties(props) + &uses(&version(v));
+    for (v, props, want) in [
+        ("${version}", "", Some("1")),
+        ("${version}", "<version>9</version>", Some("9")),
+        ("${groupId}", "", Some("g")),
+        ("${groupId}", "<groupId>9</groupId>", Some("9")),
+        ("${artifactId}", "", Some("r")),
+        ("${artifactId}", "<artifactId>9</artifactId>", Some("9")),
+        (
+            "${project.version}",
+            "<project.version>9</project.version>",
+            Some("1"),
+        ),
+        ("${pom.version}", "<pom.version>9</pom.version>", Some("1")),
+        ("${pom.groupId}", "<pom.groupId>9</pom.groupId>", Some("g")),
+        // There is no parent, so this is a property like any other.
+        (
+            "${project.parent.version}",
+            "<project.parent.version>9</project.parent.version>",
+            None,
+        ),
+        (
+            "${parent.version}",
+            "<parent.version>9</parent.version>",
+            Some("9"),
+        ),
+        ("${parent.version}", "", None),
+        // Other parts of the POM are not read, and neither is what Maven
+        // sets itself.
+        ("${project.url}", "<project.url>9</project.url>", None),
+        ("${packaging}", "<packaging>9</packaging>", None),
+        ("${packaging}", "", None),
+        ("${basedir}", "<basedir>9</basedir>", None),
+        (
+            "${project.x.version}",
+            "<project.x.version>9</project.x.version>",
+            Some("9"),
+        ),
+    ] {
+        let files = vec![(POM, pom("r", &own(v, props)))];
+        assert_eq!(both(&files, POM).as_deref(), want, "{v} {props}");
+    }
+    // A profile gives such a property too.
+    for (name, want) in [("version", None), ("project.version", Some("1"))] {
+        let on = profile(
+            "on",
+            &format!("{ON}{}", properties(&format!("<{name}>9</{name}>"))),
+        );
+        let body = own(&format!("${{{name}}}"), "") + &format!("<profiles>{on}</profiles>");
+        let files = vec![(POM, pom("r", &body))];
+        assert_eq!(both(&files, POM).as_deref(), want, "{name} in a profile");
+        let inner = format!(
+            "<profiles>{}</profiles>",
+            profile(
+                "p",
+                &(properties(&format!("<{name}>9</{name}>"))
+                    + &uses(&version(&format!("${{{name}}}"))))
+            )
+        );
+        let files = vec![(POM, pom("r", &inner))];
+        let want = if name == "version" { "9" } else { "1" };
+        assert_eq!(row(&files, POM, LEFT).as_deref(), Some(want), "{name}");
+        assert_eq!(profile_fact(&files, "p").as_deref(), Some(want), "{name}");
+    }
+}
+
+/// The property can be one of a parent, and a BOM has its own.
+#[test]
+fn a_short_name_can_be_a_property_of_a_parent() {
+    let nine = properties("<version>9</version>");
+    let short = uses(&version("${version}"));
+    let under = |root: &str, body: &str| {
+        let files = vec![(POM, pom("r", root)), ("a/pom.xml", child("a", "1", body))];
+        both(&files, "a/pom.xml")
+    };
+    assert_eq!(under(&nine, &short).as_deref(), Some("9"));
+    assert_eq!(under("", &short).as_deref(), Some("1"));
+    assert_eq!(under(AWAY, &short), None);
+    assert_eq!(under(&(nine.clone() + AWAY), &short).as_deref(), Some("9"));
+    let long = uses(&version("${project.version}"));
+    assert_eq!(under(AWAY, &long).as_deref(), Some("1"));
+    let above = uses(&version("${project.parent.version}"));
+    assert_eq!(under(AWAY, &above).as_deref(), Some("1"));
+    // An own property that is found first settles it.
+    let mine = properties("<version>8</version>") + &short;
+    assert_eq!(under(AWAY, &mine).as_deref(), Some("8"));
+
+    let bom = |root: &str, b: &str| {
+        let root = format!("{root}{}{}", manages(&import("b1")), uses(&left("")));
+        both(&poms(&[("r", root), ("b1", b.to_string())]), POM)
+    };
+    let short = manages(&version("${version}"));
+    assert_eq!(bom("", &short).as_deref(), Some("1"));
+    assert_eq!(bom(&nine, &short).as_deref(), Some("1"));
+    assert_eq!(bom("", &(nine + &short)).as_deref(), Some("9"));
+    assert_eq!(bom("", &(AWAY.to_string() + &short)), None);
+}
+
+/// Maven merges what a parent and a child manage by the way that a name is
+/// written, and then takes the last entry for one name.
+#[test]
+fn a_name_that_is_written_in_two_ways_is_not_certain() {
+    let entry = |g: &str, v: &str| {
+        format!(
+            "<dependency><groupId>{g}</groupId><artifactId>left</artifactId><version>{v}</version></dependency>"
+        )
+    };
+    let run = |root: &str, a: &str| {
+        let files = vec![
+            (POM, pom("r", &(properties("<ga>org.ex</ga>") + root))),
+            (
+                "a/pom.xml",
+                child("a", "1", &format!("{a}{}", uses(&left("")))),
+            ),
+        ];
+        both(&files, "a/pom.xml")
+    };
+    let (short, long) = (
+        |v| manages(&entry("${ga}", v)),
+        |v| manages(&entry("org.ex", v)),
+    );
+    // Maven has 3 for the first two.
+    assert_eq!(run(&long("3"), &short("2")), None);
+    assert_eq!(run(&short("3"), &long("2")), None);
+    assert_eq!(run(&short("2"), &long("2")).as_deref(), Some("2"));
+    assert_eq!(run(&long("3"), &long("2")).as_deref(), Some("2"));
+    assert_eq!(run(&short("3"), &short("2")).as_deref(), Some("2"));
+    // A name that is not known fits each that has the same known part.
+    let vague = |g: &str, a: &str| {
+        manages(&format!(
+            "<dependency><groupId>{g}</groupId><artifactId>{a}</artifactId><version>3</version></dependency>"
+        ))
+    };
+    for (g, a, want) in [
+        ("${none}", "left", None),
+        ("org.ex", "${none}", None),
+        ("${none}", "right", Some("2")),
+        ("org.ey", "${none}", Some("2")),
+    ] {
+        assert_eq!(run(&vague(g, a), &long("2")).as_deref(), want, "{g}:{a}");
+        // In a BOM it stands below the POM, and not below other BOMs.
+        let of = |own: &str, more: &str| {
+            let all = manages(&format!("{}{}{more}", import("b1"), import("b2")));
+            both(
+                &poms(&[
+                    ("r", format!("{all}{}", uses(&left("")))),
+                    ("b1", vague(g, a)),
+                    ("b2", own.to_string()),
+                ]),
+                POM,
+            )
+        };
+        assert_eq!(of(&long("2"), "").as_deref(), want, "{g}:{a}");
+        assert_eq!(of("", &entry("org.ex", "2")).as_deref(), Some("2"));
+    }
+    // Only so many are compared.
+    let many = |n: usize| {
+        let all: String = (0..n)
+            .map(|i| format!("<dependency><groupId>${{none}}</groupId><artifactId>x{i}</artifactId><version>3</version></dependency>"))
+            .collect();
+        run(&manages(&all), &long("2"))
+    };
+    assert_eq!(many(32).as_deref(), Some("2"));
+    assert_eq!(many(33), None);
+}
+
+/// A type that can be another one takes another version.
+#[test]
+fn a_type_in_doubt_makes_a_managed_version_uncertain() {
+    let jar = |t: &str| left(&format!("<type>{t}</type>"));
+    let all = manages(&(version("1") + &left("<version>2</version><type>test-jar</type>")));
+    let on = |t: &str| {
+        let on = profile("on", &format!("{ON}{}", properties(&format!("<t>{t}</t>"))));
+        let body = properties("<t>jar</t>") + &all + &uses(&jar("${t}"));
+        let files = vec![(POM, pom("r", &format!("{body}<profiles>{on}</profiles>")))];
+        row(&files, POM, LEFT)
+    };
+    assert_eq!(on("jar").as_deref(), Some("1"));
+    assert_eq!(on("test-jar"), None);
+}

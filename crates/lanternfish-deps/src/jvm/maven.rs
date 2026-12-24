@@ -7,7 +7,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{Out, at, dep, join, maven_coord, version_constraint, xml};
-use crate::facts::maven::{CONFIG, Configs, MavenConfig, SETTINGS, is_same_version};
+use crate::facts::maven::{
+    CONFIG, Configs, MODEL, MavenConfig, SETTINGS, is_built_in, is_of_the_model, is_same_version,
+};
 use crate::model::{
     BasisFact, BuildSystem, Confidence, DepSource, DiagCode, Diagnostic, Ecosystem, Module,
     ModuleIdx, ModuleRole, Provenance, Publication, Published, PublishedForm, PublishedHow,
@@ -790,6 +792,16 @@ impl Chain<'_> {
         let name = link.1.artifact.as_deref().unwrap_or("?");
         Some(format!("another version of the parent {name}"))
     }
+
+    /// What stands above the links that are known: Maven has a parent there
+    /// that is not here, or another one.
+    fn open(&self) -> Option<String> {
+        let missing = self.missing_parent.as_ref();
+        let away = missing.or(self.ambiguous_parent.as_ref().map(|p| &p.0));
+        away.map(|p| format!("the parent {}:{}, which is not here", p.group, p.artifact))
+            .or_else(|| self.other.and_then(|i| self.doubt(i)))
+            .or_else(|| self.capped.then(|| "a parent that is not read".into()))
+    }
 }
 
 struct Ctx<'a> {
@@ -945,8 +957,23 @@ struct Managed {
     doubt: Option<String>,
 }
 
-/// An import of a BOM: group, artifact, version, and the profile it is in.
-type BomRef = (String, String, Option<String>, Option<String>);
+/// An import of a BOM.
+struct BomRef {
+    group: String,
+    artifact: String,
+    version: Option<String>,
+    /// The profile it is in.
+    by: Option<String>,
+    /// What can make it the import of another BOM.
+    doubt: Option<String>,
+}
+
+/// The group and the artifact of a name, as far as they are known.
+type Vague = (Option<String>, Option<String>);
+
+/// Most entries with a name that is not known that are compared with the
+/// others. With more, no other is certain.
+const MAX_VAGUE: usize = 32;
 
 /// A dependency as it is written: group, artifact and variant.
 type Written<'p> = (&'p str, &'p str, String);
@@ -955,6 +982,8 @@ type Written<'p> = (&'p str, &'p str, String);
 struct Effective<'a> {
     /// The options of the build.
     config: Option<&'a MavenConfig>,
+    /// The POM names a parent.
+    has_parent: bool,
     props: HashMap<String, String>,
     /// The names in `props` that can have another value, and what gives them
     /// one.
@@ -965,6 +994,12 @@ struct Effective<'a> {
     managed: BTreeMap<ManagedKey, Managed>,
     /// Corpus repo the parent chain reached, if any.
     corpus_parent: Option<String>,
+    /// What can manage more than `managed` says, because it is not here: a
+    /// parent or a BOM, also one that an imported BOM has. Direct entries
+    /// stand above it, and everything that comes later does not.
+    open: Option<String>,
+    /// The entries whose name is not known, and what it hangs on.
+    vague: Vec<(Vague, String)>,
     capped: bool,
 }
 
@@ -979,14 +1014,6 @@ const MAX_RENAMED: usize = 64;
 /// `.mvn/maven.config`.
 fn is_auto(p: &Profile, config: Option<&MavenConfig>) -> bool {
     p.auto || config.is_some_and(|c| c.profiles.contains(&p.id))
-}
-
-/// What a POM says of itself, by a name that no option changes.
-fn is_built_in(name: &str) -> bool {
-    let of = |p: &str| name.strip_prefix(p);
-    of("project.").or(of("pom.")).is_some_and(|r| {
-        ["groupId", "artifactId", "version", "packaging"].contains(&r) || r.starts_with("parent.")
-    })
 }
 
 /// What says that a profile gives a value.
@@ -1040,12 +1067,14 @@ impl Effective<'_> {
                 if !seen.insert(name.to_string()) {
                     continue;
                 }
-                let own = of_profile(me, of, name).filter(|_| self.option(name).is_none());
+                let own = self.of_profile(me, of, name);
                 let by = match own {
+                    // A part of the POM that is not read, or a property.
+                    _ if is_of_the_model(name) && !self.is_own(name) => Some(MODEL.to_string()),
                     _ if self.config.is_some_and(|c| c.maybe.contains(name)) => {
                         Some(CONFIG.to_string())
                     }
-                    _ if self.config.is_some_and(|c| c.settings) && !is_built_in(name) => {
+                    _ if self.config.is_some_and(|c| c.settings) && !self.is_own(name) => {
                         Some(SETTINGS.to_string())
                     }
                     // The profile is active, and so can be another one.
@@ -1065,7 +1094,7 @@ impl Effective<'_> {
     /// Expand `s` as it is written in the profile `of` of the POM `me`.
     fn expand(&self, s: &str, me: &PomModel, of: Option<usize>, max: usize) -> Interp {
         let get = |name: &str| {
-            let own = of_profile(me, of, name).filter(|_| self.option(name).is_none());
+            let own = self.of_profile(me, of, name);
             own.or_else(|| self.props.get(name).map(String::as_str))
         };
         interp_with(s, get, max)
@@ -1074,8 +1103,19 @@ impl Effective<'_> {
     /// The value that an option gives the property `name`. It stands above
     /// every POM and profile.
     fn option(&self, name: &str) -> Option<&str> {
-        let c = self.config.filter(|_| !is_built_in(name))?;
+        let c = self.config.filter(|_| !self.is_own(name))?;
         c.value(name).map(|v| v.0)
+    }
+
+    /// Whether `name` is what the POM says of itself. No property and no
+    /// option of that name counts then.
+    fn is_own(&self, name: &str) -> bool {
+        is_built_in(name, self.has_parent)
+    }
+
+    /// The property `name` of the profile `of` of `me`, when it counts.
+    fn of_profile<'p>(&self, me: &'p PomModel, of: Option<usize>, name: &str) -> Option<&'p str> {
+        of_profile(me, of, name).filter(|_| self.option(name).is_none() && !self.is_own(name))
     }
 }
 
@@ -1118,6 +1158,61 @@ fn variant(d: &RawDep, mut expand: impl FnMut(&str) -> String) -> String {
     }
 }
 
+/// The names that a chain manages in more than one way to write them, with
+/// other versions. Maven merges the entries of a parent and a child as they
+/// are written, and then the last one for a name counts, which can be that of
+/// the parent.
+fn written_twice(chain: &Chain<'_>, mut ip: impl FnMut(&str) -> String) -> Vec<ManagedKey> {
+    let all = chain.links.iter().flat_map(|(_, p)| &p.managed);
+    let all = all.filter(|d| d.profile.is_none() && d.scope.as_deref() != Some("import"));
+    let computed = |s: &Option<String>| s.as_deref().is_some_and(|s| s.contains("${"));
+    let mut out = Vec::new();
+    if !all.clone().any(|d| {
+        step(1);
+        computed(&d.group) || computed(&d.artifact)
+    }) {
+        return out;
+    }
+    let mut first: HashMap<ManagedKey, (Written<'_>, &str)> = HashMap::new();
+    for d in all {
+        step(1);
+        let (Some(g), Some(a), Some(v)) = (&d.group, &d.artifact, &d.version) else {
+            continue;
+        };
+        let own = (g.as_str(), a.as_str(), variant(d, str::to_string));
+        let key = (ip(g), ip(a), variant(d, &mut ip));
+        let first = first.entry(key.clone()).or_insert((own.clone(), v));
+        if first.0 != own && first.1 != v {
+            out.push(key);
+        }
+    }
+    out
+}
+
+/// An entry whose name is not known can be one for each name that it fits.
+fn fit(
+    managed: &mut BTreeMap<ManagedKey, Managed>,
+    vague: &[(Vague, String)],
+    of: impl Fn(&ManagedKey) -> bool,
+) {
+    let Some((_, first)) = vague.first() else {
+        return;
+    };
+    for (k, m) in managed.iter_mut().filter(|(_, m)| m.doubt.is_none()) {
+        step(1 + vague.len().min(MAX_VAGUE));
+        let mut fits = vague.iter().filter(|((g, a), _)| {
+            g.as_ref().is_none_or(|g| *g == k.0) && a.as_ref().is_none_or(|a| *a == k.1)
+        });
+        let by = match vague.len() > MAX_VAGUE {
+            true => Some(first),
+            false => fits.next().map(|(_, by)| by),
+        };
+        if let Some(by) = by.filter(|_| of(k)) {
+            m.doubt = Some(by.clone());
+        }
+    }
+}
+
 fn effective<'a>(
     ctx: &Ctx<'a>,
     chain: &Chain<'a>,
@@ -1128,6 +1223,7 @@ fn effective<'a>(
     let Some(&(_, me)) = chain.links.first() else {
         return Effective {
             config,
+            has_parent: false,
             props: HashMap::new(),
             doubts: HashMap::new(),
             group: None,
@@ -1135,6 +1231,8 @@ fn effective<'a>(
             version: None,
             managed: BTreeMap::new(),
             corpus_parent: None,
+            open: None,
+            vague: Vec::new(),
             capped: false,
         };
     };
@@ -1142,41 +1240,67 @@ fn effective<'a>(
     let group = me.group_or_parent().map(str::to_string);
     let version = me.version_or_parent().map(str::to_string);
     let artifact = me.artifact.clone();
-    let mut set = |k: String, v: &str| {
-        doubts.remove(&k);
-        props.insert(k, v.to_string());
-    };
-    for (k, v) in [
-        ("groupId", &group),
-        ("artifactId", &artifact),
-        ("version", &version),
-        ("packaging", &me.packaging),
-    ] {
-        for prefix in ["project.", "pom.", ""] {
-            if let Some(v) = v {
-                set(format!("{prefix}{k}"), v);
+    let open = chain.open();
+    let has_parent = me.parent.is_some();
+    // `${project.version}` is what the POM says of itself, whatever property
+    // has that name. The short `${version}` comes last: any property of that
+    // name counts, also one of a parent that is not here.
+    let parent = me.parent.as_ref();
+    let own = [
+        ("groupId", group.as_deref()),
+        ("artifactId", artifact.as_deref()),
+        ("version", version.as_deref()),
+        ("parent.groupId", parent.map(|p| p.group.as_str())),
+        ("parent.artifactId", parent.map(|p| p.artifact.as_str())),
+        ("parent.version", parent.and_then(|p| p.version.as_deref())),
+    ];
+    for (k, v) in own {
+        let Some(v) = v else { continue };
+        for prefix in ["project.", "pom."] {
+            doubts.remove(&format!("{prefix}{k}"));
+            props.insert(format!("{prefix}{k}"), v.to_string());
+        }
+        if !props.contains_key(k) {
+            props.insert(k.to_string(), v.to_string());
+            if let Some(by) = &open {
+                doubts.entry(k.to_string()).or_insert_with(|| by.clone());
             }
         }
     }
-    if let Some(pr) = &me.parent {
-        set("project.parent.groupId".into(), &pr.group);
-        set("project.parent.artifactId".into(), &pr.artifact);
-        if let Some(v) = &pr.version {
-            set("project.parent.version".into(), v);
-        }
+    let packaging = me.packaging.as_deref().unwrap_or("jar");
+    for k in ["project.packaging", "pom.packaging"] {
+        doubts.remove(k);
+        props.insert(k.to_string(), packaging.to_string());
     }
+    // The short one is that of the first POM that Maven reads, see
+    // [`is_of_the_model`].
+    props.insert("packaging".into(), packaging.to_string());
     // Options stand above the rest. What is not certain of them is asked for
     // in [`Effective::doubt`].
     for (k, v, _) in config.iter().flat_map(|c| &c.props) {
-        if !is_built_in(k) {
+        if !is_built_in(k, has_parent) && !is_of_the_model(k) {
             doubts.remove(k);
             props.insert(k.clone(), v.clone());
         }
     }
+    let mut eff = Effective {
+        config,
+        has_parent,
+        props,
+        doubts,
+        group: None,
+        artifact: None,
+        version: None,
+        managed: BTreeMap::new(),
+        corpus_parent: None,
+        open: None,
+        vague: Vec::new(),
+        capped: false,
+    };
     let max = ctx.limits.max_indirection;
     let mut capped = chain.capped;
     let mut ip = |s: &str| {
-        let r = interp(s, &props, max);
+        let r = interp(s, &eff.props, max);
         capped |= r.capped;
         r.value
     };
@@ -1189,6 +1313,8 @@ fn effective<'a>(
     // Those that only a profile gives.
     let mut gated: HashMap<ManagedKey, Managed> = HashMap::new();
     let mut imports: Vec<Vec<BomRef>> = Vec::new();
+    // Entries whose name is not known, with the parts of it that are.
+    let mut vague: Vec<(Vague, String)> = Vec::new();
     for (i, (_, p)) in chain.links.iter().enumerate().rev() {
         let mut own = Vec::new();
         // The entries of the POM itself, to find one that is there twice.
@@ -1198,14 +1324,34 @@ fn effective<'a>(
             let (Some(g), Some(a)) = (&d.group, &d.artifact) else {
                 continue;
             };
+            let unsure = |s: &str| {
+                let by = || eff.doubt(s, me, None);
+                s.contains("${").then(by).flatten()
+            };
+            let (raw_g, raw_a) = (g, a);
             let (g, a) = (ip(g), ip(a));
+            let by = unsure(raw_g);
+            let known_g = (by.is_none() && !g.contains("${")).then(|| g.clone());
+            let by_a = unsure(raw_a);
+            let known_a = (by_a.is_none() && !a.contains("${")).then(|| a.clone());
+            let name = by.or(by_a);
             let profile = d.profile.and_then(|i| p.profiles.get(i));
             if d.scope.as_deref().is_some_and(|s| ip(s).trim() == "import") {
-                let by = profile.map(by_profile);
-                own.push((g, a, d.version.as_ref().map(|v| ip(v)), by));
+                let doubt = name.or_else(|| d.version.as_deref().and_then(unsure));
+                own.push(BomRef {
+                    group: g,
+                    artifact: a,
+                    version: d.version.as_ref().map(|v| ip(v)),
+                    by: profile.map(by_profile),
+                    doubt,
+                });
                 continue;
             }
             let Some(v) = &d.version else { continue };
+            if known_g.is_none() || known_a.is_none() {
+                let by = name.unwrap_or_else(|| format!("the name {raw_g}:{raw_a}"));
+                vague.push(((known_g, known_a), by));
+            }
             let key = (g, a, variant(d, &mut ip));
             let new = Managed {
                 version: v.clone(),
@@ -1236,14 +1382,24 @@ fn effective<'a>(
         // The nearest first, each in its order.
         imports.push(own);
     }
+    for k in written_twice(chain, &mut ip) {
+        if let Some(m) = managed.get_mut(&k) {
+            m.doubt.get_or_insert_with(|| "a second entry".into());
+        }
+    }
+    let all = |_: &ManagedKey| true;
+    fit(&mut managed, &vague, all);
+    let direct: HashSet<ManagedKey> = managed.keys().cloned().collect();
     // Imported BOMs contribute below direct entries.
     // What comes before a BOM and is not here can manage the same.
-    // (A parent that is not here has a note of its own.)
-    let mut before = chain.other.and_then(|i| chain.doubt(i));
+    let mut before = open;
+    let mut of_boms: Vec<(Vague, String)> = Vec::new();
     if depth < max {
-        for (g, a, v, by) in imports.into_iter().rev().flatten() {
+        for r in imports.into_iter().rev().flatten() {
+            let (g, a, v, by) = (r.group, r.artifact, r.version, r.by);
             if visited.len() >= MAX_BOM_IMPORTS {
                 capped = true;
+                before.get_or_insert_with(|| "a BOM that is not read".into());
                 break;
             }
             // One in a profile hides no later one of the same name.
@@ -1268,11 +1424,14 @@ fn effective<'a>(
             // Another version of it is another BOM.
             let other = v.is_none() || v != sub.version;
             let other = other.then(|| format!("another version of {g}:{a}"));
+            let other = other.or(r.doubt);
+            of_boms.extend(sub.vague.iter().take(MAX_VAGUE + 1).cloned());
             let earlier = before.clone();
-            // Which has what this one does not.
-            if before.is_none() {
-                before = other.clone();
-            }
+            // Which has what this one does not. One that is whole itself can
+            // have a parent or a BOM that is not here.
+            before = before
+                .or_else(|| other.clone())
+                .or_else(|| sub.open.clone());
             for (k, m) in &sub.managed {
                 step(1);
                 let r = interp(&m.version, &sub.props, max);
@@ -1291,6 +1450,7 @@ fn effective<'a>(
         }
     } else {
         capped = true;
+        before.get_or_insert_with(|| "a BOM that is not read".into());
     }
     for (k, m) in gated {
         match managed.get_mut(&k) {
@@ -1301,21 +1461,23 @@ fn effective<'a>(
             }
         }
     }
+    // Those of a BOM stand below what the POM itself has.
+    fit(&mut managed, &vague, all);
+    fit(&mut managed, &of_boms, |k| !direct.contains(k));
+    vague.append(&mut of_boms);
     let corpus_parent = chain.links.iter().find_map(|(l, _)| match l {
         Loc::Corpus(r, _) => Some(r.to_string()),
         Loc::Local(_) => None,
     });
-    Effective {
-        config,
-        props,
-        doubts,
-        group,
-        artifact,
-        version,
-        managed,
-        corpus_parent,
-        capped,
-    }
+    eff.group = group;
+    eff.artifact = artifact;
+    eff.version = version;
+    eff.managed = managed;
+    eff.corpus_parent = corpus_parent;
+    eff.open = before;
+    eff.vague = vague;
+    eff.capped = capped;
+    eff
 }
 
 /// The scope of a dependency, from its `optional` and `scope`.
@@ -2255,6 +2417,8 @@ pub(crate) fn extract(
                 None if !plugin => {
                     let kind = variant(d, |s| eff.expand(s, p, of, max).value);
                     let unknown = kind.contains("${");
+                    let mut of_kind = [&d.kind, &d.classifier].into_iter().flatten();
+                    let by_kind = of_kind.find_map(|s| eff.doubt(s, p, of));
                     let key = (g.value.clone(), a.value.clone(), kind);
                     // The profile's own entry, then that of the chain.
                     let own = of.and_then(|i| gated.get(&(i, key.clone())));
@@ -2263,11 +2427,11 @@ pub(crate) fn extract(
                             let later = last_managed.get(&key);
                             let later = later.filter(|(j, w)| of < Some(*j) && w != v);
                             let by = later.and_then(|(j, _)| p.profiles.get(*j));
-                            doubt_of = doubt_of.or_else(|| by.map(by_profile));
+                            doubt_of = doubt_of.or_else(|| by.map(by_profile)).or(by_kind);
                             (Some((*v).clone()), DepSource::BomManaged)
                         }
                         (None, Some(m)) => {
-                            doubt_of = doubt_of.or_else(|| m.doubt.clone());
+                            doubt_of = doubt_of.or_else(|| m.doubt.clone()).or(by_kind);
                             (Some(m.version.clone()), DepSource::BomManaged)
                         }
                         // One with a type or classifier that is not known.
