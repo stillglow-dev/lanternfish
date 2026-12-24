@@ -870,6 +870,8 @@ pub mod not_in_full {
     /// A section that is not read, or is written in a way that is not.
     pub const SECTION: &str =
         "not read in full: it declares dependencies in a place that is not read";
+    /// uv: a requirement of which not every source is kept.
+    pub const SOURCES: &str = "not read in full: it takes packages from more places than are kept";
     /// npm, yarn, pnpm: `catalog:` for a package that no catalog here has.
     pub const CATALOG: &str = "not read in full: it names a catalog entry that is not here";
     /// npm, yarn, pnpm, bun: an entry of a catalog, or a specifier, that can

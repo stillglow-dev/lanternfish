@@ -1382,8 +1382,8 @@ impl Call<'_> {
 
     /// Why a verdict on `eco` that rests on there being no other row is not
     /// settled: dependency files of the claimed ref gave no module, or
-    /// (with `indirect`) it uses indirect packages the graph does not hold.
-    /// Its primary modules are asked about, or `module`. Always `None` on a
+    /// (with `indirect`) it uses indirect packages the graph does not hold; with
+    /// `build` those of its build requirements count too. Its primary modules are asked about, or `module`. Always `None` on a
     /// frozen deps arm.
     fn indirect_gap(
         &mut self,
@@ -1392,6 +1392,7 @@ impl Call<'_> {
         eco: lanternfish_deps::Ecosystem,
         module: Option<&str>,
         indirect: bool,
+        build: bool,
     ) -> Result<Option<V>, Fatal> {
         if !self.coverage {
             return Ok(None);
@@ -1412,6 +1413,7 @@ impl Call<'_> {
                 .map_err(|_| crate::oplog::internal_at("claims.indirect", "deps_store"))
         })?;
         let at = short(&t.id, &t.ref_name);
+        let builds = u.build.files.first_key_value().filter(|_| build);
         Ok(if indirect && u.modules > 0 {
             Some(indirect_gap_v(&at))
         } else if u.unclaimed > 0 {
@@ -1419,8 +1421,14 @@ impl Call<'_> {
                 "model_incomplete",
                 format!("a dependency file of {at} gave no module; what it names is not known"),
             ))
+        } else if let Some(v) = self.not_read(t, vis, eco, module)? {
+            Some(v)
+        } else if let (true, Some(((repo, rf, path), _))) = (indirect, builds) {
+            let at = cite(repo, rf, path, None);
+            let why = format!("what the build requirements in {at} pull in is not known");
+            Some(V::unv("model_incomplete", why).ev([at]))
         } else {
-            self.not_read(t, vis, eco, module)?
+            None
         })
     }
 
@@ -1658,7 +1666,14 @@ impl Call<'_> {
                 // one that was not read may: a declaration in a file that
                 // gave no module, or (any route) an indirect copy.
                 DirectV::Done(v) if matches!(v.code, "fact_outside" | "exposure_mismatch") => {
-                    match self.indirect_gap(t, &vis, c.ecosystem, None, via == "any")? {
+                    match self.indirect_gap(
+                        t,
+                        &vis,
+                        c.ecosystem,
+                        None,
+                        via == "any",
+                        scope_ok(scope, "build"),
+                    )? {
                         Some(gap) => held = Some(gap.ev(v.evidence)),
                         None => return Ok(v),
                     }
@@ -1930,7 +1945,7 @@ impl Call<'_> {
         if gap.is_none() {
             let module = ff.module.as_deref();
             gap = self
-                .indirect_gap(t, &vis, c.ecosystem, module, ff.include_lock_only)?
+                .indirect_gap(t, &vis, c.ecosystem, module, ff.include_lock_only, true)?
                 .map(|v| (v.code, v.reason));
         }
         let capped = gap.is_some();
@@ -2233,7 +2248,9 @@ impl Call<'_> {
         if let Some(v) = self.complete_negative(t, &model, &deps, &dc)? {
             return Ok(v);
         }
-        if let Some(v) = self.indirect_gap(t, &vis, dc.ecosystem, Some(&module), true)? {
+        // No consumer gets what the build of a package needs.
+        let build = false;
+        if let Some(v) = self.indirect_gap(t, &vis, dc.ecosystem, Some(&module), true, build)? {
             return Ok(v.ev([publ.cite.clone()]));
         }
         Ok(V::con(

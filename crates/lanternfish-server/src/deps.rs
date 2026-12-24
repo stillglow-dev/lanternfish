@@ -120,7 +120,8 @@ const INDIRECT_TEXT: &str = "Indirect packages (pulled in by another package) ar
 Go (go 1.17+), uv, poetry and compiled requirements files, NuGet lockfiles and Gradle lockfiles, \
 not for npm, yarn, pnpm, bun, Cargo or Maven, nor without a lockfile. When they are asked for and \
 a module in scope lacks them, the answer is complete=false with indirect_not_read in skipped: no \
-row is then not proof that a package is unused.";
+row is then not proof that a package is unused. build_requirements_not_read says the same of what \
+the build requirements of a Python project pull in.";
 
 /// A read-only dependency graph, shared by every request.
 #[derive(Clone)]
@@ -596,19 +597,36 @@ fn capped_skips(rows: &[(String, String, String)]) -> Vec<Skipped> {
 /// many modules, so it never crowds out the others. `scope` is the
 /// `(repo, ref)` of a tool that answers for one. `None` when nothing is
 /// missing, and on the frozen deps arms, whose answers stay as they were.
+///
+/// Beside it the `build_requirements_not_read` one: the modules that lack
+/// nothing but what their build requirements may pull in, which no file says.
+/// Not for a question whose `scopes` leave the build out (empty: every scope).
 fn indirect_skip(
     core: &Core,
     conn: &Connection,
     q: &indirect::Query<'_>,
+    scopes: &[DepScope],
     vis: &Visible,
     scope: Option<(&str, &str)>,
-) -> Result<Option<Skipped>, ToolError> {
+) -> Result<Vec<Skipped>, ToolError> {
     if core.toolset().arm().is_frozen_deps() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let u = indirect::unread(conn, q, vis)
         .map_err(|_| crate::oplog::internal_at("deps.indirect", "deps_store"))?;
-    Ok(indirect_entry(&u, scope))
+    let build = files_skip(
+        "build_requirements_not_read",
+        "Python project(s)",
+        "have build requirements, named in brackets, that no lockfile lists. Whether these pull in \
+         other packages is not in the files; one that they do pull in has no row here",
+        &u.build,
+        scope,
+    );
+    let asked = scopes.is_empty() || scopes.contains(&DepScope::Build);
+    Ok(indirect_entry(&u, scope)
+        .into_iter()
+        .chain(build.filter(|_| asked))
+        .collect())
 }
 
 /// The entry itself; `None` when nothing is missing.
@@ -1510,8 +1528,8 @@ pub(crate) fn graph(
                 };
                 let ask = f.include_transitive;
                 let short = match ask {
-                    true => indirect_skip(core, conn, &q, &vis, None)?,
-                    false => None,
+                    true => indirect_skip(core, conn, &q, &f.scopes, &vis, None)?,
+                    false => Vec::new(),
                 };
                 let files = manifest_skip(core, conn, &[q], &vis, None, ask)?;
                 let computed = computed_skip(core, conn, &[q], &vis, None, ask)?;
@@ -1557,8 +1575,8 @@ pub(crate) fn graph(
                 };
                 let ask = f.include_transitive;
                 let short = match ask {
-                    true => indirect_skip(core, conn, &q, &vis, None)?,
-                    false => None,
+                    true => indirect_skip(core, conn, &q, &f.scopes, &vis, None)?,
+                    false => Vec::new(),
                 };
                 let files = manifest_skip(core, conn, &[q], &vis, None, ask)?;
                 let computed = computed_skip(core, conn, &[q], &vis, None, ask)?;
@@ -1785,8 +1803,8 @@ pub(crate) fn graph(
                 let ask = ff.include_lock_only;
                 let at = Some((id.as_str(), ref_name.as_str()));
                 let short = match ask {
-                    true => indirect_skip(core, conn, &q, &vis, at)?,
-                    false => None,
+                    true => indirect_skip(core, conn, &q, &ff.scopes, &vis, at)?,
+                    false => Vec::new(),
                 };
                 let files = manifest_skip(core, conn, &[q], &vis, at, ask)?;
                 let computed = computed_skip(core, conn, &[q], &vis, at, ask)?;
@@ -1871,8 +1889,8 @@ pub(crate) fn graph(
                 };
                 let ask = rf.include_lock_only;
                 let short = match ask {
-                    true => indirect_skip(core, conn, &q, &vis, None)?,
-                    false => None,
+                    true => indirect_skip(core, conn, &q, &rf.scopes, &vis, None)?,
+                    false => Vec::new(),
                 };
                 let files = manifest_skip(core, conn, &[q], &vis, None, ask)?;
                 let computed = computed_skip(core, conn, &[q], &vis, None, ask)?;

@@ -2505,11 +2505,15 @@ fn module_facts(
         }
         let lv = lockv[i].clone();
         let hop = Hop::new("lock", cite(&l.provenance));
-        let bv = DeclValue {
-            value: Some(lv),
-            kind: ValueKind::Exact,
-            reason: None,
-            notes: Vec::new(),
+        let bv = match lv.is_empty() {
+            // A project that is built with this one.
+            true => unresolved("lock_without_version", ""),
+            false => DeclValue {
+                value: Some(lv),
+                kind: ValueKind::Exact,
+                reason: None,
+                notes: Vec::new(),
+            },
         };
         let declared_elsewhere = decls.iter().any(|d| d.coordinate.name == l.coordinate.name);
         let mut notes = BTreeSet::new();

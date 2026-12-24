@@ -1155,9 +1155,14 @@ fn a_uv_source_is_part_of_the_requirement() {
             "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n\n[tool.uv.sources]\n{sources}\n"
         );
         let s = crate::snapshot_from_files(&snap(), &[("pyproject.toml", &py)]);
-        let mut rows = s.output.dependencies.iter();
-        let d = rows.find(|d| d.coordinate.name == "left").unwrap().clone();
-        assert!(rows.next().is_none());
+        let rows = s.output.dependencies.iter();
+        let mut rows = rows.filter(|d| d.coordinate.name == "left");
+        let d = rows.next().unwrap().clone();
+        // Another place has a row of its own, which says all of them too.
+        for other in rows {
+            assert_eq!(other.constraint, d.constraint);
+            assert_ne!(other.target, d.target);
+        }
         d
     };
     for (sources, raw, reason) in [
@@ -1431,4 +1436,60 @@ fn places_and_replaces_are_looked_up_in_linear_time() {
     };
     let (one, two) = (time(3000), time(6000));
     assert!(two < one * 4, "{one:?}, then {two:?}");
+}
+
+/// Every requirement repeats the places of its package. What that takes is
+/// bounded by the size of the files, and what is not kept is noted.
+#[test]
+fn the_places_of_many_requirements_are_bounded() {
+    let project = |requirements: usize, places: usize, long: usize| {
+        let deps: String = (0..requirements)
+            .map(|i| format!("\"left>={i}\",\n"))
+            .collect();
+        let list: Vec<String> = (0..places)
+            .map(|i| {
+                let name = format!("{i}{}", "x".repeat(long));
+                format!("{{ git = \"https://h.test/{name}\", marker = \"m\" }}")
+            })
+            .collect();
+        let list = list.join(", ");
+        format!(
+            "[project]\nname = \"app\"\ndependencies = [\n{deps}]\n\n[tool.uv.sources]\nleft = [{list}]\n"
+        )
+    };
+    let read = |requirements, places, long| {
+        let py = project(requirements, places, long);
+        let s = crate::snapshot_from_files(&snap(), &[("pyproject.toml", &py)]);
+        let rows = s.output.dependencies;
+        let raw = |d: &crate::model::Dependency| d.constraint.as_ref().unwrap().raw.clone();
+        let bytes: usize = rows.iter().map(|d| raw(d).len()).sum();
+        let place = |d| super::super::python_dotnet::has_place(&raw(d));
+        assert!(rows.iter().all(place));
+        // None of them is taken for the package of a registry.
+        let unresolved = |t: &Resolution| matches!(t, Resolution::Unresolved { .. });
+        let from: std::collections::HashSet<Option<u32>> = rows
+            .iter()
+            .filter(|d| unresolved(&d.target))
+            .map(|d| d.provenance.line)
+            .collect();
+        assert_eq!(
+            from.len(),
+            requirements,
+            "{:?}",
+            s.output.diagnostics.first()
+        );
+        let notes = s.output.diagnostics.iter();
+        let noted = notes
+            .filter(|d| d.message == crate::model::not_in_full::SOURCES)
+            .count();
+        (py.len(), bytes, noted)
+    };
+    let (len, bytes, noted) = read(15_000, 4, 280);
+    assert!(bytes < (2 << 20) + 6 * len, "{bytes} of {len}");
+    assert_eq!(noted, 1);
+    // What people write is all kept.
+    assert_eq!(read(500, 2, 60).2, 0);
+    // One place more than are kept.
+    assert_eq!(read(1, 4, 10).2, 0);
+    assert_eq!(read(1, 5, 10).2, 1);
 }

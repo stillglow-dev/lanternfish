@@ -92,8 +92,11 @@ use crate::version::{Scheme, Version};
 /// and wrote 6. 16: a Python package that comes from a URL or a path says so
 /// with its version, a `replace` counts for an `// indirect` requirement too, a
 /// lockfile in a format of a version that is not known is not read, and a
-/// `Pipfile` is noted. That was made beside 13 to 15 and wrote 13.
-pub const RESOLVER_VERSION: &str = "16";
+/// `Pipfile` is noted. That was made beside 13 to 15 and wrote 13. 17: a Python
+/// package that uv takes from several places has a row for each, or a note; the
+/// value that a `replace` gives an `// indirect` requirement is in its row; and
+/// a package that a lockfile takes from a folder has a row.
+pub const RESOLVER_VERSION: &str = "17";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

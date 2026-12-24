@@ -272,6 +272,13 @@ impl<'l> Out<'l> {
             d.provenance.line,
             // Two projects can have the same name.
             match (&d.constraint, &d.target) {
+                // One package from several places: the constraint is the same.
+                (Some(c), Resolution::Unresolved { reason }) if has_place(&c.raw) => {
+                    Some(reason.clone())
+                }
+                (Some(c), Resolution::InternalResolved { module }) if has_place(&c.raw) => {
+                    Some(format!("module {}", module.0))
+                }
                 (Some(c), _) => Some(c.raw.clone()),
                 (None, Resolution::InternalResolved { .. }) => Some(d.raw_name.clone()),
                 (None, _) => None,
@@ -536,6 +543,8 @@ struct RawDep {
     /// The constraint with the places that `[tool.uv.sources]` names, when
     /// it takes the package from elsewhere than a registry.
     sourced: Option<String>,
+    /// `sourced` names more than one place, or a registry too.
+    several: bool,
     scope: Scope,
     line: u32,
     /// Poetry constraint grammar.
@@ -553,11 +562,74 @@ impl RawDep {
             url: None,
             path: None,
             sourced: None,
+            several: false,
             scope,
             line,
             poetry: false,
             pin: false,
         }
+    }
+
+    /// Add this requirement to `all`, once for each place of `s`, and take
+    /// what the places need from `room`. When that is not enough it is added
+    /// once, with a place that is not said, and the answer is `false`. `from`
+    /// makes a path of `s` one of this requirement's file.
+    fn take_places(
+        &self,
+        s: &UvSource,
+        from: &dyn Fn(&str) -> String,
+        room: &mut usize,
+        all: &mut Vec<RawDep>,
+    ) -> bool {
+        let spec = self.spec.as_deref().unwrap_or_default();
+        let copies = s.places.len() + usize::from(s.otherwise);
+        let each = spec.len() + " @  || ".len();
+        let places: usize = s.places.iter().map(|p| p.text().len()).sum();
+        let need = (places + each * (copies + 1)) * copies;
+        let mut said: Vec<&str> = s.places.iter().map(UvPlace::text).collect();
+        let fits = need <= *room;
+        if fits {
+            *room -= need;
+        } else {
+            said.clear();
+        }
+        if s.more || !fits {
+            said.push(UNSAID);
+        }
+        let mut texts: Vec<String> = said
+            .iter()
+            .map(|p| format!("{spec} @ {p}").trim().to_string())
+            .collect();
+        if s.otherwise {
+            texts.push(if spec.is_empty() { "*" } else { spec }.to_string());
+        }
+        let several = texts.len() > 1;
+        let sourced = Some(texts.join(" || "));
+        let row = |url: Option<String>, path: Option<String>| RawDep {
+            url,
+            path,
+            sourced: sourced.clone(),
+            several,
+            ..self.clone()
+        };
+        if !fits {
+            all.push(row(Some(UNSAID.into()), None));
+            return false;
+        }
+        // What the first one is stands for all of them in an answer, and a
+        // project of the repository is left out of some: it comes last.
+        all.extend(s.places.iter().filter_map(|p| match p {
+            UvPlace::Url(u) => Some(row(Some(u.clone()), None)),
+            UvPlace::Path(_) => None,
+        }));
+        if s.otherwise {
+            all.push(row(None, None));
+        }
+        all.extend(s.places.iter().filter_map(|p| match p {
+            UvPlace::Path(p) => Some(row(None, Some(from(p)))),
+            UvPlace::Url(_) => None,
+        }));
+        true
     }
 
     fn from_pep508(r: Pep508, scope: Scope, line: u32) -> Self {
@@ -567,6 +639,7 @@ impl RawDep {
             url: r.url,
             path: None,
             sourced: None,
+            several: false,
             scope,
             line,
             poetry: false,
@@ -820,8 +893,11 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
 
     note_python_members(found, files, symlinks, out);
     if !sources.is_empty() {
-        let max = out.limits.max_facts_per_file;
-        apply_uv_sources(&sources, &mut pending, max);
+        let read = drafts.values().filter_map(|d| d.pyproject);
+        let bytes: usize = read.map(|f| f.bytes.len()).sum();
+        let room = bytes.saturating_mul(SOURCES_PER_BYTE);
+        let room = room.saturating_add(MIN_SOURCES_ROOM);
+        apply_uv_sources(&sources, &mut pending, room, out);
     }
 
     // Phase 2: declared dependencies (path deps resolve against phase 1).
@@ -908,7 +984,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
             } else {
                 poetry_packages(&root)
             };
-            emit_lock(out, f, info, &pkgs, &declared);
+            emit_lock(out, f, info, &pkgs, &declared, &dir_modules);
         }
     }
 }
@@ -955,20 +1031,41 @@ fn note_pipfile(f: &SourceFile, out: &mut Out<'_>) {
     }
 }
 
-/// Most places of one package that a constraint names, and most characters
-/// of one: every requirement of the package repeats them.
+/// Most places of one package that are read, and most characters of one: every
+/// requirement of the package repeats them.
 const MAX_SOURCES: usize = 4;
 const MAX_PLACE: usize = 300;
+/// Most bytes of places that the requirements of one snapshot repeat, over
+/// [`SOURCES_PER_BYTE`] times the bytes of its pyproject.toml files.
+const MIN_SOURCES_ROOM: usize = 1 << 20;
+const SOURCES_PER_BYTE: usize = 4;
+/// Stands for a place that is not said.
+const UNSAID: &str = "...";
 
-/// Where uv takes a package from, when that is not a registry.
+/// One place that uv takes a package from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UvPlace {
+    /// A URL (`git+` before one of git).
+    Url(String),
+    /// A local path, relative to the file that says it.
+    Path(String),
+}
+
+impl UvPlace {
+    fn text(&self) -> &str {
+        match self {
+            UvPlace::Url(s) | UvPlace::Path(s) => s,
+        }
+    }
+}
+
+/// Where uv takes a package from, when that is not only a registry.
 #[derive(Debug, Default)]
 struct UvSource {
-    /// Every place, as text.
-    places: Vec<String>,
-    /// The first of them, when it is a URL (`git+` before one of git).
-    url: Option<String>,
-    /// The same, when it is a local path.
-    path: Option<String>,
+    /// The first [`MAX_SOURCES`] places.
+    places: Vec<UvPlace>,
+    /// There are others.
+    more: bool,
     /// It is taken from a registry too, or from the workspace.
     otherwise: bool,
 }
@@ -1008,20 +1105,17 @@ impl UvSources {
                     None => s,
                 };
                 let url = git.or_else(|| text("url").map(str::to_string));
-                let url = url.map(short);
-                let path = text("path").map(|p| short(p.into()));
-                let Some(place) = url.clone().or_else(|| path.clone()) else {
+                let path = || text("path").map(|p| UvPlace::Path(short(p.into())));
+                let Some(place) = url.map(|u| UvPlace::Url(short(u))).or_else(path) else {
                     s.otherwise = true;
                     continue;
                 };
-                match s.places.len() {
-                    0 => (s.url, s.path) = (url, path),
-                    MAX_SOURCES => continue,
-                    n if n + 1 == MAX_SOURCES => {
-                        s.places.push("...".into());
-                        continue;
-                    }
-                    _ => {}
+                if s.places.contains(&place) {
+                    continue;
+                }
+                if s.places.len() == MAX_SOURCES {
+                    s.more = true;
+                    continue;
                 }
                 s.places.push(place);
             }
@@ -1045,14 +1139,20 @@ impl UvSources {
     }
 }
 
-/// Give each requirement of a manifest the place that uv takes it from: that
-/// of its own pyproject.toml, else that of the workspace it is a member of.
-/// Poetry's tables have places of their own.
+/// Give each requirement of a manifest the places that uv takes it from: those
+/// of its own pyproject.toml, else those of the workspace it is a member of.
+/// One that comes from several places becomes one for each, and all of them
+/// say every place. Poetry's tables have places of their own.
+///
+/// `room` is the most bytes that the places may take, since each requirement
+/// repeats them. What has no room, or is one place too many, is noted.
 fn apply_uv_sources(
     sources: &HashMap<String, UvSources>,
     pending: &mut [(PyModuleInfo, Vec<FileDeps<'_>>)],
-    max: usize,
+    mut room: usize,
+    out: &mut Out<'_>,
 ) {
+    let max = out.limits.max_facts_per_file;
     let roots: HashMap<&str, Selection<'_>> = sources
         .iter()
         .filter_map(|(dir, s)| {
@@ -1083,44 +1183,44 @@ fn apply_uv_sources(
                 .unwrap_or(true)
         });
         let theirs = above.and_then(|root| Some((root, sources.get(root)?)));
-        for d in decls
-            .iter_mut()
-            .flat_map(|(_, deps)| deps.iter_mut().take(max + 1))
-        {
-            if d.poetry || d.url.is_some() || d.path.is_some() {
-                continue;
+        for (f, deps) in decls.iter_mut() {
+            let mut unsaid: Option<u32> = None;
+            let mut all = Vec::with_capacity(deps.len());
+            for (i, d) in std::mem::take(deps).into_iter().enumerate() {
+                let name = norm_py(&d.name);
+                let found = match own.and_then(|s| s.of.get(&name)) {
+                    Some(s) => Some((None, s)),
+                    None => theirs.and_then(|(r, t)| Some((Some(r), t.of.get(&name)?))),
+                };
+                let found = found.filter(|(_, s)| !s.places.is_empty());
+                let own_place = d.poetry || d.url.is_some() || d.path.is_some();
+                let (Some((root, s)), false, true) = (found, own_place, i <= max) else {
+                    all.push(d);
+                    continue;
+                };
+                if s.more {
+                    unsaid.get_or_insert(d.line);
+                }
+                // A path is relative to the file that says it.
+                let from = |p: &str| match root {
+                    None => p.to_string(),
+                    Some(root) => match join_norm(root, p) {
+                        Some(p) => format!("/{p}"),
+                        None => format!("{}{p}", "../".repeat(parts(dir).len())),
+                    },
+                };
+                if !d.take_places(s, &from, &mut room, &mut all) {
+                    unsaid.get_or_insert(d.line);
+                }
             }
-            let name = norm_py(&d.name);
-            let (root, s) = match own.and_then(|s| s.of.get(&name)) {
-                Some(s) => (None, s),
-                None => match theirs.and_then(|(r, t)| Some((r, t.of.get(&name)?))) {
-                    Some((root, s)) => (Some(root), s),
-                    None => continue,
-                },
-            };
-            if s.places.is_empty() {
-                continue;
+            *deps = all;
+            if let Some(line) = unsaid {
+                out.info(
+                    f.at(Some(line)),
+                    DiagCode::UnevaluatedExpression,
+                    not_in_full::SOURCES,
+                );
             }
-            d.url = s.url.clone();
-            // A path is relative to the file that says it.
-            d.path = s.path.as_ref().map(|p| match root {
-                None => p.clone(),
-                Some(root) => match join_norm(root, p) {
-                    Some(p) => format!("/{p}"),
-                    None => format!("{}{p}", "../".repeat(parts(dir).len())),
-                },
-            });
-            let spec = d.spec.clone().unwrap_or_default();
-            let at = |p: &String| format!("{spec} @ {p}").trim().to_string();
-            let mut all: Vec<String> = s.places.iter().map(at).collect();
-            if s.otherwise {
-                all.push(if spec.is_empty() {
-                    "*".into()
-                } else {
-                    spec.clone()
-                });
-            }
-            d.sourced = Some(all.join(" || "));
         }
     }
 }
@@ -1286,9 +1386,9 @@ fn emit_py_dep(
             },
         };
         // What is published keeps the range, and a project of this snapshot
-        // says itself where it is.
+        // says itself where it is, unless it is one of several places.
         let constraint = match target {
-            Resolution::InternalResolved { .. } => spec_constraint,
+            Resolution::InternalResolved { .. } if !d.several => spec_constraint,
             _ => sourced.or(spec_constraint),
         };
         if coord.name.is_empty() {
@@ -1340,10 +1440,10 @@ fn emit_py_dep(
         }
         sourced.or_else(|| Some(constraint(&format!("@ {url}"), false)))
     } else {
-        spec_constraint
+        sourced.or(spec_constraint)
     };
     if let Some(c) = &c {
-        if !c.parsed && d.url.is_none() {
+        if !c.parsed && d.url.is_none() && d.sourced.is_none() {
             out.info(
                 prov.clone(),
                 DiagCode::ParseError,
@@ -2957,6 +3057,8 @@ struct LockPkg {
     dev: Vec<(Scope, String)>,
     /// poetry.lock < 1.5 `category`.
     category: Option<String>,
+    /// uv: a member of the workspace that the lockfile is for.
+    member: bool,
 }
 
 /// Stands for a source of a kind that is not known.
@@ -2981,6 +3083,9 @@ fn uv_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
             .filter_map(|d| d.get("name").and_then(|n| n.as_str()).map(norm_py))
             .collect()
     };
+    let members = root.path(&["manifest", "members"]);
+    let members = members.and_then(|v| v.as_arr()).unwrap_or(&[]).iter();
+    let members: HashSet<String> = members.filter_map(|m| m.as_str()).map(norm_py).collect();
     let mut out = Vec::new();
     for p in root.get("package").and_then(|v| v.as_arr()).unwrap_or(&[]) {
         let Some(n) = p.get("name") else { continue };
@@ -3011,6 +3116,7 @@ fn uv_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
             line: n.line(),
             local,
             elsewhere,
+            member: members.contains(&norm_py(raw)),
             deps: names(p.get("dependencies")),
             ..LockPkg::default()
         };
@@ -3095,6 +3201,7 @@ fn emit_lock(
     info: &PyModuleInfo,
     pkgs: &[LockPkg],
     declared: &HashMap<String, Scope>,
+    dir_modules: &HashMap<String, PyModuleInfo>,
 ) {
     let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, p) in pkgs.iter().enumerate() {
@@ -3132,8 +3239,29 @@ fn emit_lock(
             queue.extend(pkgs[i].deps.iter().map(|d| (d.clone(), s)));
         }
     }
+    // The projects of this snapshot that the module declares have a row that
+    // says where they are.
+    let rows = out.o.dependencies.iter();
+    let known: HashSet<String> = rows
+        .filter(|d| d.module == info.idx && d.source == DepSource::Declared)
+        .filter(|d| matches!(d.target, Resolution::InternalResolved { .. }))
+        .map(|d| d.coordinate.name.clone())
+        .collect();
+    let needed: HashSet<&str> = pkgs
+        .iter()
+        .flat_map(|p| {
+            let dev = p.dev.iter().map(|(_, n)| n);
+            let all = p.deps.iter().chain(&p.optional).chain(dev);
+            all.filter(|n| **n != p.name).map(String::as_str)
+        })
+        .collect();
     for p in pkgs {
-        if p.local.is_some() || is_root(p) || p.name.is_empty() {
+        if is_root(p) || p.name.is_empty() {
+            continue;
+        }
+        // uv lists every member of a workspace, also one that nothing uses.
+        let unused = p.member && !needed.contains(p.name.as_str());
+        if p.local.is_some() && (unused || known.contains(&p.name)) {
             continue;
         }
         let scope = declared
@@ -3152,7 +3280,11 @@ fn emit_lock(
             .unwrap_or(Scope::Dev);
         // The version of what is at a URL or a path says nothing of the
         // package that a registry has under this name.
-        let (locked_version, target) = match &p.elsewhere {
+        let project = p.local.as_deref().and_then(|at| {
+            let dir = join_norm(dirname(&f.path), at)?;
+            dir_modules.get(&dir).filter(|m| m.idx != info.idx)
+        });
+        let (locked_version, target) = match p.local.as_ref().or(p.elsewhere.as_ref()) {
             None => (p.version.clone(), Resolution::Pending),
             Some(at) => {
                 let version = p.version.as_deref().unwrap_or_default();
@@ -3161,7 +3293,11 @@ fn emit_lock(
                     false => format!("local path dependency: {at}"),
                 };
                 let version = format!("{version} @ {at}").trim().to_string();
-                (Some(version), Resolution::Unresolved { reason })
+                let target = match project {
+                    Some(m) => Resolution::InternalResolved { module: m.idx },
+                    None => Resolution::Unresolved { reason },
+                };
+                (Some(version), target)
             }
         };
         out.dep(Dependency {
@@ -5984,9 +6120,10 @@ fn run_dotnet(files: &[&SourceFile], away: HashSet<String>, out: &mut Out<'_>) {
         }
     }
 
+    let projects = NugetProjects::new(&proj_modules, &out.o.dependencies);
     for f in locks {
         let (idx, scope) = owner_module(out, f, &mut dir_project);
-        emit_nuget_lock(out, f, idx, scope);
+        emit_nuget_lock(out, f, idx, scope, &projects);
     }
 }
 
@@ -6240,9 +6377,44 @@ fn emit_project_deps(
     }
 }
 
+/// The projects of a snapshot by the names that a `packages.lock.json` can
+/// give them: that of the package, and that of the file.
+struct NugetProjects {
+    of: HashMap<String, Vec<(ModuleIdx, String)>>,
+    /// Those that a project file names, by its module.
+    declared: HashSet<(ModuleIdx, String)>,
+}
+
+impl NugetProjects {
+    fn new(projects: &HashMap<String, (ModuleIdx, String)>, rows: &[Dependency]) -> Self {
+        let name = |s: &str| Coordinate::new(Ecosystem::Nuget, s).name;
+        let mut of: HashMap<String, Vec<(ModuleIdx, String)>> = HashMap::new();
+        for (path, project) in projects {
+            for n in BTreeSet::from([name(&project.1), name(stem_of(path))]) {
+                of.entry(n).or_default().push(project.clone());
+            }
+        }
+        let mut declared = HashSet::new();
+        for d in rows.iter().filter(|d| is_msbuild_project(&d.raw_name)) {
+            declared.insert((d.module, d.coordinate.name.clone()));
+            let file = d.raw_name.replace('\\', "/");
+            declared.insert((d.module, name(stem_of(&file))));
+        }
+        NugetProjects { of, declared }
+    }
+}
+
 /// `packages.lock.json`: `{"dependencies": {"<tfm>": {"Id": {"type",
-/// "resolved", ...}}}}`; `Project` entries are skipped.
-fn emit_nuget_lock(out: &mut Out<'_>, f: &SourceFile, idx: ModuleIdx, scope: Scope) {
+/// "resolved", ...}}}}`. A `Project` entry is a project that is built with this
+/// one: it has a row when the project file does not name it, because only
+/// another project does.
+fn emit_nuget_lock(
+    out: &mut Out<'_>,
+    f: &SourceFile,
+    idx: ModuleIdx,
+    scope: Scope,
+    projects: &NugetProjects,
+) {
     let bytes = f.bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&f.bytes);
     let v: serde_json::Value = match serde_json::from_slice(bytes) {
         Ok(v) => v,
@@ -6286,8 +6458,22 @@ fn emit_nuget_lock(out: &mut Out<'_>, f: &SourceFile, idx: ModuleIdx, scope: Sco
             continue;
         };
         for (id, d) in deps {
+            let mut coordinate = Coordinate::new(Ecosystem::Nuget, id);
+            let mut target = Resolution::Pending;
             if d.get("type").and_then(|t| t.as_str()) == Some("Project") {
-                continue;
+                if projects.declared.contains(&(idx, coordinate.name.clone())) {
+                    continue;
+                }
+                target = match projects.of.get(&coordinate.name).map(Vec::as_slice) {
+                    Some([(m, _)]) if *m == idx => continue,
+                    Some([(m, id)]) => {
+                        coordinate = Coordinate::new(Ecosystem::Nuget, id);
+                        Resolution::InternalResolved { module: *m }
+                    }
+                    _ => Resolution::Unresolved {
+                        reason: "project of the lockfile that is not known here".into(),
+                    },
+                };
             }
             let resolved = d
                 .get("resolved")
@@ -6299,7 +6485,7 @@ fn emit_nuget_lock(out: &mut Out<'_>, f: &SourceFile, idx: ModuleIdx, scope: Sco
             out.dep(Dependency {
                 published: None,
                 module: idx,
-                coordinate: Coordinate::new(Ecosystem::Nuget, id),
+                coordinate,
                 raw_name: id.clone(),
                 constraint: None,
                 locked_version: d
@@ -6308,7 +6494,7 @@ fn emit_nuget_lock(out: &mut Out<'_>, f: &SourceFile, idx: ModuleIdx, scope: Sco
                     .map(str::to_string),
                 scope,
                 source: DepSource::Locked,
-                target: Resolution::Pending,
+                target,
                 provenance: f.at(lines.get(&(tfm.clone(), id.clone())).copied()),
             });
         }
@@ -9036,7 +9222,12 @@ lock-version = "2.0"
             Some("3.3.2")
         );
         assert_eq!(locked("black").scope, Scope::Dev);
-        assert!(dep(&o, Ecosystem::Pypi, "local-thing").is_empty());
+        let local = locked("local-thing");
+        assert_eq!(
+            local.locked_version.as_deref(),
+            Some("0.0.0 @ ../local-thing")
+        );
+        assert!(matches!(local.target, Resolution::Unresolved { .. }));
     }
 
     #[test]
@@ -9879,7 +10070,9 @@ n = "2"
         assert_eq!(s.locked_version.as_deref(), Some("3.1.1"));
         assert_eq!(s.module, ModuleIdx(1));
         assert_eq!(dep(&o, Ecosystem::Nuget, "System.Memory").len(), 1);
-        assert!(dep(&o, Ecosystem::Nuget, "Other.Project").is_empty());
+        let other = one(&o, Ecosystem::Nuget, "Other.Project", DepSource::Locked);
+        assert_eq!(other.locked_version, None);
+        assert!(matches!(other.target, Resolution::Unresolved { .. }));
         // Lock rows cite their `"<Id>": {` line under the first framework
         // (in key order) that pins that version.
         assert_eq!(s.provenance.line, Some(10));

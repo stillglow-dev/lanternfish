@@ -3442,3 +3442,623 @@ source = { registry = "https://pypi.org/simple" }
         }
     }
 }
+
+/// The files of one repository, as `(path, content)`.
+type Texts<'t> = Vec<(&'t str, &'t str)>;
+
+/// `f` as `rules` see it, and what they see built alone: the same calls give
+/// the same bytes, but for the token of the snapshot.
+fn assert_hidden_is_absent(f: &Built, alone: &Built, rules: &[&str], calls: &[(&str, Value)]) {
+    let all = core_on(f, &f.graph, rules, Arm::Full);
+    let few = core_on(alone, &alone.graph, rules, Arm::Full);
+    for (tool, args) in calls {
+        let [x, y] = [&all, &few].map(|core| {
+            let a = ask(core, tool, args.clone());
+            let token = a["ok"]["snapshot"].as_str().unwrap_or("<none>").to_string();
+            a.to_string().replace(&token, "<snapshot>")
+        });
+        assert_eq!(x, y, "{tool} {args}");
+    }
+}
+
+/// The verdict of the claim that every version of `c` in `repo`, or in its
+/// `module`, is in `range`, and why.
+fn in_range(core: &Core, repo: &str, c: &str, range: &str, more: Value) -> (String, String) {
+    let mut subject = json!({"coordinate": c, "range": range});
+    let given = more.as_object().unwrap().clone();
+    subject.as_object_mut().unwrap().extend(given);
+    let claim = json!({"kind": "resolved_version_in_range", "repo": repo, "subject": subject});
+    let a = ask(core, "verify_claims", json!({"claims": [claim]}));
+    let r = &a["ok"]["results"][0];
+    let of = |k: &str| r[k].as_str().unwrap_or_else(|| panic!("{a}")).to_string();
+    (of("verdict"), of("reason"))
+}
+
+/// uv takes a package from one of several places, by platform: each of them is
+/// told, in whatever order they are listed, and none is taken for a registry.
+#[test]
+fn every_place_of_a_python_package_is_told() {
+    const HERE: &str = "{ path = \"libs/left\", marker = \"sys_platform == 'win32'\" }";
+    const GIT: &str =
+        "{ git = \"https://h.invalid/x_left.git\", marker = \"sys_platform == 'linux'\" }";
+    const OTHER: &str =
+        "{ git = \"https://h.invalid/x_other.git\", marker = \"sys_platform == 'darwin'\" }";
+    const INDEX: &str = "{ index = \"cpu\", marker = \"sys_platform == 'darwin'\" }";
+    let dir = fixture_dir();
+    let left = "[project]\nname = \"left\"\nversion = \"3.0\"\n";
+    let app = |list: &[&str]| {
+        format!(
+            "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n\n[tool.uv.sources]\nleft = [{}]\n",
+            list.join(", ")
+        )
+    };
+    let cases = [
+        ("x/path-first", vec![HERE, GIT], vec!["x/left"]),
+        ("x/git-first", vec![GIT, HERE], vec!["x/left"]),
+        ("x/two", vec![HERE, OTHER, GIT], vec!["x/left", "x/other"]),
+        ("x/path-index", vec![HERE, INDEX], vec![]),
+        ("x/path-else", vec![HERE], vec![]),
+    ];
+    let texts: Vec<String> = cases.iter().map(|(_, l, _)| app(l)).collect();
+    let make = |dir: &Path, others: bool| {
+        let mut all: Vec<RepoEntry> = cases
+            .iter()
+            .zip(&texts)
+            .map(|((id, ..), text)| {
+                let files = [
+                    ("pyproject.toml", text.as_str()),
+                    ("libs/left/pyproject.toml", left),
+                ];
+                repo(dir, id, &files)
+            })
+            .collect();
+        if others {
+            all.push(repo(dir, "x/left", &[("pyproject.toml", left)]));
+            all.push(repo(dir, "x/other", &[("pyproject.toml", left)]));
+        }
+        build(dir, all)
+    };
+    let f = make(&dir, true);
+    for (id, list, from) in &cases {
+        let core = core_on(&f, &f.graph, &[id, "x/left", "x/other"], Arm::Full);
+        // Not one place alone says what is built.
+        for range in [">=1", ">=2", "<1"] {
+            for direct in [true, false] {
+                let more = json!({"include_lock_only": !direct});
+                let (verdict, why) = in_range(&core, id, "pypi:left", range, more);
+                assert_eq!(verdict, "unverifiable", "{id} {range}: {why}");
+            }
+        }
+        let args = json!({"coordinate": "pypi:left", "version_range": ">=9"});
+        let a = ask(&core, "lf_deps_dependents", args);
+        let rows = a["ok"]["results"]["results"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["repo"] == json!(id)).unwrap();
+        assert_eq!(row["version_unknown"], json!(true), "{a}");
+        let said = row["declared"].to_string();
+        for (place, name) in [
+            (HERE, "libs/left"),
+            (GIT, "x_left.git"),
+            (OTHER, "x_other.git"),
+        ] {
+            let want = list.contains(&place);
+            assert_eq!(said.contains(name), want, "{id} {name}: {said}");
+        }
+        // The repository of a place is one that the project depends on, and a
+        // project beside it does not hide it.
+        for publisher in ["x/left", "x/other"] {
+            let a = ask(&core, "lf_deps_impact", json!({"repo": publisher}));
+            let found = a["ok"]["results"]["results"].to_string().contains(id);
+            assert_eq!(found, from.contains(&publisher), "{id} {publisher}: {a}");
+        }
+        let a = ask(&core, "lf_deps_dependencies", json!({"repo": id}));
+        let rows = a["ok"]["results"]["results"].as_array().unwrap();
+        let kinds: Vec<_> = rows.iter().map(|r| &r["resolution"]["kind"]).collect();
+        match from.is_empty() {
+            true => assert_eq!(a["ok"]["results"]["hidden"]["internal"], json!(1), "{a}"),
+            false => assert_eq!(kinds, [&json!("cross-repo")], "{id}: {a}"),
+        }
+    }
+    // Who does not see the repositories reads what they would without them.
+    let few = fixture_dir();
+    let alone = make(&few, false);
+    for (id, ..) in &cases {
+        let claim = json!({"kind": "resolved_version_in_range", "repo": id, "subject": {"coordinate": "pypi:left", "range": ">=1"}});
+        let mut calls = direct(id, "pypi:left").to_vec();
+        calls.push(("lf_deps_impact", json!({"repo": id})));
+        calls.push(("verify_claims", json!({"claims": [claim]})));
+        assert_hidden_is_absent(&f, &alone, &[id], &calls);
+    }
+}
+
+/// The root of a uv workspace can say where the packages of its members come
+/// from. One that was not read is told of a question about a member.
+#[test]
+fn an_unread_workspace_root_is_told_for_a_member() {
+    let dir = fixture_dir();
+    let member = "[project]\nname = \"m\"\ndependencies = [\"left==1.0\"]\n";
+    let root = "[project]\nname = \"root\"\n\n[tool.uv.workspace]\nmembers = [\"libs/*\"]\n";
+    let big = format!("{root}# {}\n", "x".repeat(300 << 10));
+    let broken = format!("{root}\n[tool.uv.sources\n");
+    let read = "libs/a/uv.lock";
+    let lock = "version = 1\n\n[[package]]\nname = \"left\"\nversion = \"1.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n";
+    let at = |path: &'static str, text| {
+        vec![
+            (path, text),
+            ("libs/a/pyproject.toml", member),
+            (read, lock),
+        ]
+    };
+    let cases = [
+        (
+            "r/link",
+            at("pyproject.toml", "link:config/pyproject.toml"),
+            true,
+        ),
+        ("r/broken", at("pyproject.toml", &broken), true),
+        ("r/big", at("pyproject.toml", &big), true),
+        ("r/nested", at("libs/pyproject.toml", &broken), true),
+        ("r/read", at("pyproject.toml", root), false),
+        // Neither of these is above the module.
+        ("r/beside", at("libs/b/pyproject.toml", &broken), false),
+        ("r/below", at("libs/a/c/pyproject.toml", &broken), false),
+        // This one is, and no workspace of uv is made by it.
+        ("r/setup", at("setup.py", "\u{FFFD}("), false),
+    ];
+    let made = cases.iter().map(|(id, files, _)| repo(&dir, id, files));
+    let f = build(&dir, made.collect());
+    for (id, files, want) in &cases {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let at = format!("{id}@main:{}", files[0].0);
+        for module in ["libs/a", "libs/a/", "libs/a/pyproject.toml"] {
+            for indirect in [false, true] {
+                let args = json!({"repo": id, "module": module, "include_lock_only": indirect});
+                let a = ask(&core, "lf_deps_build_facts", args);
+                let r = reasons(&a);
+                let reason = match indirect {
+                    true => "indirect_not_read",
+                    false => "manifest_not_read",
+                };
+                let expect = if *want { vec![reason] } else { vec![] };
+                assert_eq!(r, expect, "{id} {module}: {a}");
+                if *want && !indirect {
+                    assert!(hint(&a, reason).unwrap().contains(&at), "{a}");
+                }
+                let more = json!({"module": module, "include_lock_only": indirect});
+                let (verdict, why) = in_range(&core, id, "pypi:left", "==1.0", more);
+                let expect = if *want { "unverifiable" } else { "supported" };
+                assert_eq!(verdict, expect, "{id} {module}: {why}");
+            }
+        }
+    }
+}
+
+/// What the build requirements of a Python project pull in is in no lockfile:
+/// that is told with their names, apart from what a lockfile lacks, and only
+/// where the question is about the build too.
+#[test]
+fn build_requirements_are_told_by_name() {
+    const REASON: &str = "build_requirements_not_read";
+    const BUILT: &str = "[build-system]\nrequires = [\"hatchling>=1\", \"hatch-vcs\"]\nbuild-backend = \"hatchling.build\"\n\n";
+    const PROJECT: &str =
+        "[project]\nname = \"app\"\nversion = \"1\"\ndependencies = [\"left>=1\"]\n";
+    const EMPTY: &str = "[project]\nname = \"app\"\nversion = \"1\"\n";
+    const DYNAMIC: &str = "[project]\nname = \"app\"\ndynamic = [\"dependencies\"]\n";
+    let dir = fixture_dir();
+    let entry = |name: &str| {
+        format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"1.5\"\nsource = {{ registry = \"https://pypi.org/simple\" }}\n\n"
+        )
+    };
+    let lock = |names: &[&str]| {
+        let all: String = names.iter().map(|n| entry(n)).collect();
+        format!("version = 1\n\n{all}")
+    };
+    let left = lock(&["left", "deep"]);
+    let one = lock(&["left", "deep", "hatchling"]);
+    let both = lock(&["left", "deep", "hatchling", "hatch-vcs"]);
+    let (built, only) = (format!("{BUILT}{PROJECT}"), format!("{BUILT}{EMPTY}"));
+    let dynamic = format!("{BUILT}{DYNAMIC}");
+    let cases: [(&str, Texts<'_>, &[&str], bool); 8] = [
+        (
+            "b/locked",
+            vec![("pyproject.toml", &built), ("uv.lock", &left)],
+            &["hatch-vcs", "hatchling"],
+            false,
+        ),
+        (
+            "b/listed-one",
+            vec![("pyproject.toml", &built), ("uv.lock", &one)],
+            &["hatch-vcs"],
+            false,
+        ),
+        (
+            "b/listed",
+            vec![("pyproject.toml", &built), ("uv.lock", &both)],
+            &[],
+            false,
+        ),
+        (
+            "b/none",
+            vec![("pyproject.toml", PROJECT), ("uv.lock", &left)],
+            &[],
+            false,
+        ),
+        // There is nothing else that a lockfile could list.
+        (
+            "b/only",
+            vec![("pyproject.toml", &only)],
+            &["hatch-vcs", "hatchling"],
+            false,
+        ),
+        // Something else is missing, and the entry on that says enough.
+        ("b/no-lock", vec![("pyproject.toml", &built)], &[], true),
+        ("b/dynamic", vec![("pyproject.toml", &dynamic)], &[], true),
+        (
+            "b/pdm",
+            vec![("pyproject.toml", &only), ("pdm.lock", "[metadata]\n")],
+            &[],
+            true,
+        ),
+    ];
+    let made = |dir: &Path, only: Option<&str>| {
+        let all = cases
+            .iter()
+            .filter(|(id, ..)| only.is_none_or(|o| o == *id));
+        build(
+            dir,
+            all.map(|(id, files, ..)| repo(dir, id, files)).collect(),
+        )
+    };
+    let f = made(&dir, None);
+    for (id, _, names, missing) in &cases {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let want = match (names.is_empty(), missing) {
+            (_, true) => vec!["indirect_not_read"],
+            (false, _) => vec![REASON],
+            (true, _) => vec![],
+        };
+        let c = "pypi:deep";
+        let asked = |scope: Option<&str>| {
+            let mut all = vec![
+                ("lf_deps_resolved_versions", json!({"coordinate": c})),
+                (
+                    "lf_deps_build_facts",
+                    json!({"repo": id, "include_lock_only": true}),
+                ),
+            ];
+            match scope {
+                Some(s) => all.iter_mut().for_each(|(_, a)| a["scope"] = json!(s)),
+                None => all.extend([
+                    (
+                        "lf_deps_dependents",
+                        json!({"coordinate": c, "include_transitive": true}),
+                    ),
+                    (
+                        "lf_deps_dependencies",
+                        json!({"repo": id, "include_transitive": true}),
+                    ),
+                ]),
+            }
+            all
+        };
+        for scope in [None, Some("build"), Some("runtime"), Some("compile")] {
+            for (tool, args) in asked(scope) {
+                let a = ask(&core, tool, args);
+                let build = matches!(scope, None | Some("build"));
+                let want: Vec<&str> = want
+                    .iter()
+                    .copied()
+                    .filter(|r| build || *r != REASON)
+                    .collect();
+                assert_eq!(reasons(&a), want, "{id} {tool} {scope:?}: {a}");
+                if let Some(h) = hint(&a, REASON) {
+                    let place = format!("{id}@main:pyproject.toml ({})", names.join(", "));
+                    assert!(h.contains(&place), "{h}");
+                    assert!(h.contains("is not in the files"), "{h}");
+                    assert!(a["text"].as_str().unwrap().contains(REASON), "{a}");
+                }
+            }
+        }
+        // One about direct dependencies is not told.
+        for (tool, args) in direct(id, c) {
+            let a = ask(&core, tool, args);
+            assert!(hint(&a, REASON).is_none(), "{id} {tool}: {a}");
+        }
+        // A claim on every version of a package waits for them, one on what
+        // the project uses when it runs does not.
+        if !names.is_empty() && *id != "b/only" {
+            let (verdict, why) = in_range(&core, id, "pypi:left", ">=1", json!({}));
+            assert_eq!(verdict, "unverifiable", "{id}: {why}");
+            assert!(why.contains("build requirements"), "{id}: {why}");
+            let direct = json!({"include_lock_only": false});
+            let (verdict, why) = in_range(&core, id, "pypi:left", ">=1", direct);
+            assert_eq!(verdict, "supported", "{id}: {why}");
+            for (scope, code) in [("runtime", "fact_outside"), ("all", "model_incomplete")] {
+                let subject = json!({"coordinate": "pypi:left@>=2", "scope": scope});
+                let claim = json!({"kind": "depends_on", "repo": id, "subject": subject});
+                let a = ask(&core, "verify_claims", json!({"claims": [claim]}));
+                assert_eq!(
+                    a["ok"]["results"][0]["reason_code"],
+                    json!(code),
+                    "{scope}: {a}"
+                );
+            }
+        }
+    }
+    // Who does not see a project is not told of it.
+    let few = fixture_dir();
+    let alone = made(&few, Some("b/none"));
+    let calls = [
+        (
+            "lf_deps_dependents",
+            json!({"coordinate": "pypi:deep", "include_transitive": true}),
+        ),
+        (
+            "lf_deps_resolved_versions",
+            json!({"coordinate": "pypi:deep"}),
+        ),
+        (
+            "lf_deps_dependents",
+            json!({"coordinate": "pypi:hatchling", "include_transitive": true}),
+        ),
+    ];
+    assert_hidden_is_absent(&f, &alone, &["b/none"], &calls);
+}
+
+/// A `replace` gives an `// indirect` requirement another version, and so its
+/// row, as it does for a direct one.
+#[test]
+fn a_replaced_indirect_requirement_is_told_in_its_row() {
+    let dir = fixture_dir();
+    let module = |replace: &str| {
+        format!(
+            "module h.test/app\n\ngo 1.22\n\nrequire h.test/direct v1.0.0\n\nrequire h.test/deep v1.0.0 // indirect\n\n{replace}\n"
+        )
+    };
+    let fork = module(
+        "replace (\n\th.test/deep => h.test/fork v1.4.0\n\th.test/direct => h.test/fork v1.4.0\n)",
+    );
+    let local = module("replace (\n\th.test/deep => ../deep\n\th.test/direct => ../deep\n)");
+    let plain = module("");
+    let make = |dir: &Path, ids: &[&str]| {
+        let all = [("g/fork", &fork), ("g/local", &local), ("g/plain", &plain)];
+        let all = all.iter().filter(|(id, _)| ids.contains(id));
+        build(
+            dir,
+            all.map(|(id, text)| repo(dir, id, &[("go.mod", text)]))
+                .collect(),
+        )
+    };
+    let f = make(&dir, &["g/fork", "g/local", "g/plain"]);
+    for name in ["go:h.test/deep", "go:h.test/direct"] {
+        let of = |id: &str, range: Option<&str>| {
+            let core = core_on(&f, &f.graph, &[id], Arm::Full);
+            let mut args = json!({"coordinate": name, "include_transitive": true});
+            if let Some(r) = range {
+                args["version_range"] = json!(r);
+            }
+            let a = ask(&core, "lf_deps_dependents", args);
+            assert_eq!(a["ok"]["complete"], json!(true), "{a}");
+            let row = a["ok"]["results"]["results"][0].clone();
+            let args = json!({"repo": id, "include_transitive": true});
+            let a = ask(&core, "lf_deps_dependencies", args);
+            let all = a["ok"]["results"]["results"].as_array().unwrap();
+            let same = all.iter().find(|r| r["coordinate"] == json!(name)).unwrap();
+            if range.is_none() {
+                assert_eq!(same["resolved"], row["resolved"], "{a}");
+            }
+            row
+        };
+        let row = of("g/fork", None);
+        assert_eq!(
+            row["resolved"]["value"],
+            json!("h.test/fork@v1.4.0"),
+            "{row}"
+        );
+        assert_eq!(row["resolved"]["source"], json!("replace"), "{row}");
+        let row = of("g/local", None);
+        assert_eq!(row["resolved"]["kind"], json!("unresolved"), "{row}");
+        assert_eq!(
+            row["resolved"]["reason"],
+            json!("local_replace ../deep"),
+            "{row}"
+        );
+        // What it was before says nothing of what is built.
+        for id in ["g/fork", "g/local"] {
+            for range in ["v1.0.0", "v2.0.0"] {
+                assert_eq!(
+                    of(id, Some(range))["version_unknown"],
+                    json!(true),
+                    "{id} {range}"
+                );
+            }
+        }
+        let row = of("g/plain", Some("v1.0.0"));
+        assert_ne!(row["version_unknown"], json!(true), "{row}");
+    }
+    let alone = make(&fixture_dir(), &["g/plain"]);
+    let calls = [(
+        "lf_deps_dependents",
+        json!({"coordinate": "go:h.test/deep", "include_transitive": true}),
+    )];
+    assert_hidden_is_absent(&f, &alone, &["g/plain"], &calls);
+}
+
+/// A lockfile lists a package that another one brings from a folder: it has a
+/// row, in the snapshot or not. One that is only a member of the workspace and
+/// that nothing uses has none.
+#[test]
+fn an_indirect_package_from_a_folder_has_a_row() {
+    let dir = fixture_dir();
+    let py = |name: &str, deps: &str| {
+        format!("[project]\nname = \"{name}\"\nversion = \"0.1.0\"\ndependencies = [{deps}]\n")
+    };
+    let app = format!(
+        "{}\n[tool.uv.sources]\nnear = {{ path = \"../near\" }}\n",
+        py("app", "\"near\"")
+    );
+    let near = format!(
+        "{}\n[tool.uv.sources]\ndeep = {{ path = \"../deep\" }}\n",
+        py("near", "\"deep\"")
+    );
+    let deep = py("deep", "");
+    let uv = r#"version = 1
+
+[manifest]
+members = ["app", "idle"]
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = { virtual = "." }
+dependencies = [{ name = "near" }]
+
+[[package]]
+name = "deep"
+version = "0.1.0"
+source = { directory = "../deep" }
+
+[[package]]
+name = "idle"
+version = "0.1.0"
+source = { editable = "idle" }
+
+[[package]]
+name = "near"
+version = "0.1.0"
+source = { directory = "../near" }
+dependencies = [{ name = "deep" }]
+"#;
+    let poetry_app = "[tool.poetry]\nname = \"app\"\nversion = \"0.1.0\"\n\n[tool.poetry.dependencies]\nnear = { path = \"../near\" }\n";
+    let poetry = r#"[[package]]
+name = "deep"
+version = "0.1.0"
+
+[package.source]
+type = "directory"
+url = "../deep"
+
+[[package]]
+name = "near"
+version = "0.1.0"
+
+[package.dependencies]
+deep = "*"
+
+[package.source]
+type = "directory"
+url = "../near"
+
+[metadata]
+lock-version = "2.1"
+"#;
+    let csproj = |refs: &str| {
+        format!(
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup><ItemGroup>{refs}</ItemGroup></Project>"
+        )
+    };
+    let to = |n: &str| {
+        csproj(&format!(
+            "<ProjectReference Include=\"..\\{n}\\{n}.csproj\" />"
+        ))
+    };
+    let (net_app, net_near, net_deep) = (to("Near"), to("Deep"), csproj(""));
+    let net = r#"{"version": 1, "dependencies": {"net8.0": {
+  "deep": {"type": "Project"},
+  "near": {"type": "Project", "dependencies": {"Deep": "[1.0.0, )"}}
+}}}"#;
+    let all: [(&str, Texts<'_>, &str); 5] = [
+        (
+            "l/uv",
+            vec![
+                ("app/pyproject.toml", &app),
+                ("app/uv.lock", uv),
+                ("near/pyproject.toml", &near),
+                ("deep/pyproject.toml", &deep),
+                ("app/idle/pyproject.toml", "[project]\nname = \"idle\"\n"),
+            ],
+            "app/pyproject.toml",
+        ),
+        // The folder is not in this repository.
+        (
+            "l/uv-gone",
+            vec![("app/pyproject.toml", &app), ("app/uv.lock", uv)],
+            "app/pyproject.toml",
+        ),
+        (
+            "l/poetry",
+            vec![
+                ("app/pyproject.toml", poetry_app),
+                ("app/poetry.lock", poetry),
+                ("near/pyproject.toml", &near),
+                ("deep/pyproject.toml", &deep),
+            ],
+            "app/pyproject.toml",
+        ),
+        (
+            "l/net",
+            vec![
+                ("App/App.csproj", &net_app),
+                ("App/packages.lock.json", net),
+                ("Near/Near.csproj", &net_near),
+                ("Deep/Deep.csproj", &net_deep),
+            ],
+            "App/App.csproj",
+        ),
+        (
+            "l/net-gone",
+            vec![
+                ("App/App.csproj", &net_app),
+                ("App/packages.lock.json", net),
+            ],
+            "App/App.csproj",
+        ),
+    ];
+    let f = build(
+        &dir,
+        all.iter()
+            .map(|(id, files, _)| repo(&dir, id, files))
+            .collect(),
+    );
+    for (id, _, module) in &all {
+        let eco = if id.contains("net") { "nuget" } else { "pypi" };
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let rows = |name: &str, transitive: bool| -> Vec<Value> {
+            let c = format!("{eco}:{name}");
+            let args = json!({"coordinate": c, "include_transitive": transitive});
+            let a = ask(&core, "lf_deps_dependents", args);
+            let rows = a["ok"]["results"]["results"].as_array().unwrap();
+            rows.iter()
+                .filter(|r| r["module"] == json!(module))
+                .cloned()
+                .collect()
+        };
+        let deep = rows("deep", true);
+        assert_eq!(deep.len(), 1, "{id}: {deep:?}");
+        assert_eq!(deep[0]["transitive"], json!(true), "{id}: {deep:?}");
+        let here = !id.ends_with("-gone");
+        let kind = deep[0]["resolution"]["kind"].as_str().unwrap();
+        assert_eq!(kind == "internal-resolved", here, "{id}: {deep:?}");
+        assert_eq!(kind == "unresolved", !here, "{id}: {deep:?}");
+        assert!(rows("deep", false).is_empty(), "{id}");
+        let near = rows("near", false);
+        assert_eq!(near.len(), 1, "{id}: {near:?}");
+        assert!(rows("idle", true).is_empty(), "{id}");
+        // Its version is not that of the package a registry has.
+        for range in ["0.1.0", "9.0.0"] {
+            let range = match eco {
+                "pypi" => format!("=={range}"),
+                _ => format!("[{range}]"),
+            };
+            let c = format!("{eco}:deep");
+            let more = json!({"module": module});
+            let (verdict, why) = in_range(&core, id, &c, &range, more);
+            assert_eq!(verdict, "unverifiable", "{id} {range}: {why}");
+        }
+    }
+    // Every package of the lockfile is known, also the one that is elsewhere.
+    let core = core_on(&f, &f.graph, &["l/uv-gone"], Arm::Full);
+    let args = json!({"coordinate": "pypi:deep", "include_transitive": true});
+    let a = ask(&core, "lf_deps_dependents", args);
+    assert_eq!(a["ok"]["complete"], json!(true), "{a}");
+}

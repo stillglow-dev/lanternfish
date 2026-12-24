@@ -674,7 +674,7 @@ fn write_rows(
                     ])?;
                 }
                 if d.coordinate.ecosystem != crate::model::Ecosystem::GitSubmodule
-                    && !d.source.is_pin()
+                    && d.source != crate::model::DepSource::Locked
                 {
                     dep_ids
                         .entry((

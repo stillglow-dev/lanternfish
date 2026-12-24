@@ -37,6 +37,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::Role;
 use super::indirect::{
     Query, ecosystem_of, home, is_folder, is_lockfile, is_module_file, read_notes, refs_of,
+    uv_roots_above,
 };
 use crate::model::{Coordinate, Ecosystem, ModuleRole, computed_name, normalize_name, not_in_full};
 use crate::parser::{basename, classify_role};
@@ -121,10 +122,21 @@ fn bears_on(module: &str, e: Ecosystem, path: &str) -> bool {
     }
 }
 
+/// Whether [`bears_on`] holds for a `path` that was not read. What it says is
+/// not known then, so a pyproject.toml above the module may be the root of its
+/// workspace, whose `[tool.uv.sources]` say where packages come from.
+fn unread_bears_on(module: &str, e: Ecosystem, path: &str) -> bool {
+    let folder = match declares(module) {
+        Some(e) => home(e, module),
+        None => module.trim_end_matches('/'),
+    };
+    bears_on(module, e, path) || uv_roots_above(folder).any(|root| root == path)
+}
+
 /// The manifests that `vis` sees and any of `queries` covers which were
 /// not read in full.
 pub fn unread(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Result<UnreadManifests> {
-    scan(conn, queries, vis, declares, |sid, _| {
+    scan(conn, queries, vis, (declares, unread_bears_on), |sid, _| {
         Ok(read_notes(conn, sid)?.cut.all)
     })
 }
@@ -153,25 +165,31 @@ pub fn computed(
             AND d.source != 'locked' AND d.res_reason NOT LIKE 'malformed %'
             AND d.res_reason NOT LIKE '%matches no project in this build'",
     )?;
-    scan(conn, queries, vis, may_declare, |sid, queries| {
-        let mut out = BTreeSet::new();
-        for r in notes.query_map(params![sid], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
-            let (path, message) = r?;
-            if hides_dependency(&message) {
-                out.insert(path);
+    scan(
+        conn,
+        queries,
+        vis,
+        (may_declare, bears_on),
+        |sid, queries| {
+            let mut out = BTreeSet::new();
+            for r in notes.query_map(params![sid], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+                let (path, message) = r?;
+                if hides_dependency(&message) {
+                    out.insert(path);
+                }
             }
-        }
-        if queries
-            .iter()
-            .any(|q| q.ecosystem.is_none_or(|e| e == Ecosystem::Maven))
-        {
-            for r in rows.query_map(params![sid], |r| Ok((r.get(0)?, r.get(1)?)))? {
-                let (written, module): (String, String) = r?;
-                out.extend([written, module]);
+            if queries
+                .iter()
+                .any(|q| q.ecosystem.is_none_or(|e| e == Ecosystem::Maven))
+            {
+                for r in rows.query_map(params![sid], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                    let (written, module): (String, String) = r?;
+                    out.extend([written, module]);
+                }
             }
-        }
-        Ok(out)
-    })
+            Ok(out)
+        },
+    )
 }
 
 /// The manifests that `vis` sees and any of `queries` covers whose project
@@ -192,7 +210,7 @@ pub fn unnamed(
         "SELECT manifest_path, name FROM module
           WHERE snapshot_id = ?1 AND build_system = 'gradle' AND name IS NOT NULL",
     )?;
-    scan(conn, queries, vis, declares, |sid, _| {
+    scan(conn, queries, vis, (declares, bears_on), |sid, _| {
         let mut out = BTreeSet::new();
         let mut groupless: HashSet<String> = HashSet::new();
         let mut named: HashSet<String> = HashSet::new();
@@ -398,7 +416,7 @@ pub fn parents(
           WHERE d.snapshot_id = ?1 AND d.ecosystem = 'maven' AND d.scope = 'import'
             AND m.build_system = 'maven' AND d.res_kind != 'internal-resolved'",
     )?;
-    let mut found = scan(conn, queries, vis, declares, |sid, queries| {
+    let mut found = scan(conn, queries, vis, (declares, bears_on), |sid, queries| {
         let mut out = BTreeSet::new();
         let mut written = BTreeMap::new();
         let maven = Some(Ecosystem::Maven);
@@ -788,13 +806,20 @@ fn hides_dependency(message: &str) -> bool {
     m.starts_with("imported file ") || m.starts_with("package id ")
 }
 
+/// The ecosystem that a file counts for, by its path.
+type OfPath = fn(&str) -> Option<Ecosystem>;
+
+/// Whether a file counts for a module: see [`bears_on`].
+type Bears = fn(&str, Ecosystem, &str) -> bool;
+
 /// The manifests that `vis` sees and any of `queries` covers, of the paths
-/// `find` gives for a snapshot (and the queries that cover it).
+/// `find` gives for a snapshot (and the queries that cover it): `ecosystem` is
+/// that of a path, and `bears` whether it counts for a module.
 fn scan(
     conn: &Connection,
     queries: &[Query<'_>],
     vis: &Visible,
-    ecosystem: fn(&str) -> Option<Ecosystem>,
+    (ecosystem, bears): (OfPath, Bears),
     mut find: impl FnMut(i64, &[&Query<'_>]) -> Result<BTreeSet<String>>,
 ) -> Result<UnreadManifests> {
     let mut refs: BTreeMap<(String, String), Vec<&Query<'_>>> = BTreeMap::new();
@@ -818,7 +843,7 @@ fn scan(
             let wanted = queries.iter().any(|q| {
                 q.ecosystem.is_none_or(|x| x == e)
                     && match q.module {
-                        Some(m) => bears_on(m, e, p),
+                        Some(m) => bears(m, e, p),
                         None => q.include_nonprimary || classify_role(p) == ModuleRole::Primary,
                     }
             });

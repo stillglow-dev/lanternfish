@@ -826,6 +826,24 @@ pub struct BfStats {
 /// alone does not name the row.
 pub type DepIds = std::collections::HashMap<(i64, String, String, Option<u32>), i64>;
 
+/// The dependency row of `f`: that of a direct declaration, or of a
+/// requirement that is not one and whose fact says something else than the
+/// row, because it is replaced. Any other pin speaks for itself.
+fn row_of(dep_ids: &DepIds, module: i64, f: &Fact) -> Option<i64> {
+    let at = match f.role {
+        Role::Direct => f.declared_at.as_ref(),
+        Role::LockOnly => {
+            let mut all = f.candidates.iter();
+            let declared = all.find(|c| c.slot == Slot::Declared)?;
+            declared.hops.first().map(|h| &h.at)
+        }
+        _ => None,
+    }?;
+    at.line?;
+    let key = (module, at.path.clone(), f.name.clone(), at.line);
+    dep_ids.get(&key).copied()
+}
+
 /// Resolve and write the build facts of a whole corpus (design §7 phase
 /// 2), joining each module to the graph's module row by manifest path and
 /// each direct fact to its dependency row by `(module, name, line)`.
@@ -858,17 +876,7 @@ pub fn write_corpus(
                 stats.unmatched += 1;
                 continue;
             };
-            let dep = |f: &Fact| {
-                (f.role == Role::Direct)
-                    .then_some(f.declared_at.as_ref())
-                    .flatten()
-                    .filter(|c| c.line.is_some())
-                    .and_then(|c| {
-                        dep_ids
-                            .get(&(mid, c.path.clone(), f.name.clone(), c.line))
-                            .copied()
-                    })
-            };
+            let dep = |f: &Fact| row_of(dep_ids, mid, f);
             write_module(conn, sid, mid, &mf, &dep)?;
             stats.modules += 1;
             stats.facts += mf.facts.len() as u64;
@@ -895,17 +903,7 @@ pub fn write_corpus(
                 stats.unmatched += 1;
                 continue;
             };
-            let dep = |f: &Fact| {
-                (f.role == Role::Direct)
-                    .then_some(f.declared_at.as_ref())
-                    .flatten()
-                    .filter(|c| c.line.is_some())
-                    .and_then(|c| {
-                        dep_ids
-                            .get(&(mid, c.path.clone(), f.name.clone(), c.line))
-                            .copied()
-                    })
-            };
+            let dep = |f: &Fact| row_of(dep_ids, mid, f);
             write_module(conn, sid, mid, mf, &dep)?;
             stats.modules += 1;
             stats.facts += mf.facts.len() as u64;
