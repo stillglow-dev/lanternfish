@@ -88,20 +88,82 @@ impl Tok {
     }
 }
 
+/// The brackets that are open where a script is read, for [`Self::ends`].
+#[derive(Default)]
+struct Opened {
+    /// By bracket: its character, and whether it is the head of an `if`, a
+    /// `for` or a `while`.
+    open: Vec<(char, bool)>,
+    /// The last bracket that was closed is such a head.
+    head: bool,
+    seen: usize,
+}
+
+impl Opened {
+    /// Whether a line end after `toks`, before `next`, ends a statement.
+    fn ends(&mut self, toks: &[Tok], next: char) -> bool {
+        for (k, t) in toks.iter().enumerate().skip(self.seen) {
+            crate::work::step(1);
+            if t.is_open() {
+                let before = k.checked_sub(1).and_then(|b| toks.get(b));
+                let head = before.is_some_and(|b| {
+                    b.kind == Kind::Ident && t.is_p('(') && places::is_control(&b.text)
+                });
+                self.open.push((t.text.chars().next().unwrap_or('('), head));
+            } else if [')', ']', '}'].iter().any(|&c| t.is_p(c)) {
+                self.head = self.open.pop().is_some_and(|b| b.1);
+            }
+        }
+        self.seen = toks.len();
+        let Some(last) = toks.last() else {
+            return false;
+        };
+        let goes_on = [
+            '.', ',', '=', '+', '-', '*', '/', '(', '[', '{', '}', ';', ':', '?', '&', '|', '!',
+            '<',
+        ];
+        self.open.last().is_none_or(|b| b.0 == '{')
+            && !goes_on.iter().any(|&c| last.is_p(c))
+            && !last.is_id("else")
+            && !(last.is_p(')') && self.head)
+            && !['.', '?', ':', ',', ')', ']', '}', '=', '&', '|', ';'].contains(&next)
+    }
+}
+
 pub(crate) fn lex(src: &str, kotlin: bool, max_nesting: usize) -> Vec<Tok> {
     let cs: Vec<char> = src.chars().collect();
     let at = |k: usize| cs.get(k).copied();
     let mut toks = Vec::new();
     let mut i = 0usize;
     let mut line = 1u32;
+    // Groovy ends a line, and a comment on it, at a carriage return alone
+    // too. Kotlin ends a comment at a line feed only. What cites a line counts
+    // line feeds, so such a line end is a `;` here.
+    let alone = |i: usize| !kotlin && at(i) == Some('\r') && at(i + 1) != Some('\n');
+    let mut returned = false;
+    let mut opened = Opened::default();
     while let Some(c) = at(i) {
+        let comment = c == '/' && matches!(at(i + 1), Some('/' | '*'));
+        if returned && !c.is_whitespace() && !comment {
+            returned = false;
+            if opened.ends(&toks, c) {
+                toks.push(Tok {
+                    kind: Kind::Punct,
+                    text: ";".into(),
+                    line,
+                    interp: false,
+                });
+            }
+        }
         if c == '\n' {
             line = line.saturating_add(1);
             i += 1;
+            returned = false;
         } else if c.is_whitespace() {
+            returned |= alone(i);
             i += 1;
         } else if c == '/' && at(i + 1) == Some('/') {
-            while at(i).is_some_and(|c| c != '\n') {
+            while at(i).is_some_and(|c| c != '\n') && !alone(i) {
                 i += 1;
             }
         } else if c == '/' && at(i + 1) == Some('*') {
@@ -127,7 +189,7 @@ pub(crate) fn lex(src: &str, kotlin: bool, max_nesting: usize) -> Vec<Tok> {
                 i += 1;
             }
         } else if c == '#' && i == 0 && at(1) == Some('!') {
-            while at(i).is_some_and(|c| c != '\n') {
+            while at(i).is_some_and(|c| c != '\n') && !alone(i) {
                 i += 1;
             }
         } else if c == '"' || c == '\'' {
@@ -2884,62 +2946,95 @@ fn parse_catalog(
     Some(cat)
 }
 
-/// `gradle.properties`: `key=value`, `key: value`, `#` / `!` comments,
-/// backslash continuations.
-pub(crate) fn parse_properties(text: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let mut pending = String::new();
-    for raw in text.lines() {
-        let line = raw.trim_start();
-        if pending.is_empty() && (line.starts_with('#') || line.starts_with('!')) {
+/// The entries of a `gradle.properties`, each with the line it starts on, in
+/// the way that `java.util.Properties` reads them: a name ends at `=`, `:` or
+/// a blank, a backslash at the end of a line joins the next one, and one in
+/// front of a character stands for that. What is behind a value belongs to
+/// it. A byte that is not ASCII is one character.
+fn property_entries(text: &str) -> Vec<(String, String, u32)> {
+    let bytes: String;
+    let text = match text.is_ascii() {
+        true => text,
+        false => {
+            bytes = text.bytes().map(char::from).collect();
+            &bytes
+        }
+    };
+    let blank = |c: char| [' ', '\t', '\u{c}'].contains(&c);
+    let mut out = Vec::new();
+    let mut open: Option<(String, u32)> = None;
+    let mut lines = super::java_lines(text).peekable();
+    while let Some((n, raw)) = lines.next() {
+        crate::work::step(1);
+        let line = raw.trim_start_matches(blank);
+        if open.is_none() && (line.is_empty() || line.starts_with(['#', '!'])) {
             continue;
         }
-        if let Some(cont) = line.strip_suffix('\\') {
-            pending.push_str(cont);
-            continue;
-        }
-        pending.push_str(line);
-        let full = std::mem::take(&mut pending);
-        if let Some(i) = full.find(['=', ':']) {
-            let k = full.get(..i).unwrap_or("").trim();
-            let v = full.get(i + 1..).unwrap_or("").trim();
-            if !k.is_empty() {
-                out.insert(k.to_string(), v.to_string());
+        let (mut full, start) = open.take().unwrap_or((String::new(), n));
+        let ends = line.bytes().rev().take_while(|&b| b == b'\\').count();
+        if ends % 2 == 1 {
+            full.push_str(line.get(..line.len() - 1).unwrap_or(""));
+            if lines.peek().is_some() {
+                open = Some((full, start));
+                continue;
             }
+        } else {
+            full.push_str(line);
+        }
+        let mut escaped = false;
+        let end = full.find(|c: char| {
+            let ends = !escaped && (blank(c) || c == '=' || c == ':');
+            escaped = !escaped && c == '\\';
+            ends
+        });
+        let (key, rest) = full.split_at(end.unwrap_or(full.len()));
+        let rest = rest.trim_start_matches(blank);
+        let rest = rest.strip_prefix(['=', ':']).unwrap_or(rest);
+        let value = rest.trim_start_matches(blank);
+        out.push((unescape(key), unescape(value), start));
+    }
+    out
+}
+
+/// A name or a value of a property file without its backslashes.
+fn unescape(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('f') => out.push('\u{c}'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                let c = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32);
+                out.push(c.unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+            Some(c) => out.push(c),
+            None => {}
         }
     }
     out
 }
 
-/// `gradle.properties`: the line each key's (last) logical line starts on,
-/// with the same comment and continuation rules as [`parse_properties`].
+/// `gradle.properties`: the value of each key.
+pub(crate) fn parse_properties(text: &str) -> HashMap<String, String> {
+    let all = property_entries(text).into_iter();
+    all.map(|(k, v, _)| (k, v)).collect()
+}
+
+/// `gradle.properties`: the line each key's (last) entry starts on.
 pub(crate) fn property_lines(text: &str) -> HashMap<String, u32> {
-    let mut out = HashMap::new();
-    let mut pending = String::new();
-    let mut start = 0u32;
-    for (i, raw) in text.lines().enumerate() {
-        let n = u32::try_from(i + 1).unwrap_or(u32::MAX);
-        let line = raw.trim_start();
-        if pending.is_empty() && (line.starts_with('#') || line.starts_with('!')) {
-            continue;
-        }
-        if pending.is_empty() {
-            start = n;
-        }
-        if let Some(cont) = line.strip_suffix('\\') {
-            pending.push_str(cont);
-            continue;
-        }
-        pending.push_str(line);
-        let full = std::mem::take(&mut pending);
-        if let Some(i) = full.find(['=', ':']) {
-            let k = full.get(..i).unwrap_or("").trim();
-            if !k.is_empty() {
-                out.insert(k.to_string(), start);
-            }
-        }
-    }
-    out
+    let all = property_entries(text).into_iter();
+    all.map(|(k, _, n)| (k, n)).collect()
 }
 
 // ---------------------------------------------------------------- model
@@ -5548,8 +5643,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             continue;
         };
         let buildscript = basename(&f.path).starts_with("buildscript");
-        for (n, line) in text.lines().enumerate() {
-            let line_no = u32::try_from(n + 1).unwrap_or(u32::MAX);
+        for (line_no, line) in super::java_lines(text) {
             let l = line.trim();
             if l.is_empty() || l.starts_with('#') || l.starts_with("empty=") {
                 continue;

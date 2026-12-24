@@ -177,6 +177,79 @@ struct Block {
     class: bool,
     /// In a function, which sees no variable of the script.
     method: bool,
+    /// In code that a branch without brackets, or what leaves the code around
+    /// it, can keep from running.
+    gated: bool,
+    /// The block of an `if`, a loop and the like.
+    control: bool,
+    /// The block of a loop or a `switch`.
+    ends: bool,
+    /// What can leave the code up to here, so that the rest need not run.
+    left: Left,
+}
+
+/// How far code that need not run to its end is left.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Left {
+    #[default]
+    No,
+    /// `break`, `continue`: the loop.
+    Loop,
+    /// `return`: the closure, the function or the script.
+    All,
+}
+
+impl Block {
+    /// The block around `self`, which ends here.
+    fn close(self, out: Block) -> Block {
+        let left = match self.left {
+            _ if !self.control => Left::No,
+            Left::Loop if self.ends => Left::No,
+            left => left,
+        };
+        Block {
+            left: out.left.max(left),
+            ..out
+        }
+    }
+}
+
+/// The end of the statement that an `if`, a loop or an `else` at `i` is for,
+/// when that has no brackets.
+fn branch_end(v: &View<'_>, i: usize) -> Option<usize> {
+    let from = match v.text(i) {
+        "else" | "do" => i + 1,
+        "for" | "if" | "while" => v.pair(i + 1).filter(|_| v.p(i + 1, '('))? + 1,
+        _ => return None,
+    };
+    let word = v.toks.get(i).is_some_and(|t| t.kind == Kind::Ident);
+    let member = i > 0 && v.p(i - 1, '.');
+    // The end of `do { ... } while (x)`; and a branch in the branch, which has
+    // an end of its own.
+    let next = v.toks.get(from)?;
+    let inner = next.kind == Kind::Ident && super::places::is_control(&next.text);
+    if !word || member || next.is_p('{') || next.is_p(';') || inner {
+        return None;
+    }
+    Some(super::logical_end(v.toks, v.m, from, false))
+}
+
+/// Whether what starts at `start` is a part of an expression that need not
+/// get to it: `x && (ext.a = 1)`, `x ? ext.set("a", 1) : 2`.
+fn in_expression(v: &View<'_>, start: usize) -> bool {
+    let before = start.checked_sub(1);
+    before.is_some_and(|b| ['(', '&', '|', '?', ':'].iter().any(|&c| v.p(b, c)))
+}
+
+/// The first token of the assignment `set`, which was found at `i`.
+fn set_start(v: &View<'_>, i: usize, set: &Set<'_>) -> usize {
+    match v.p(i, '=') {
+        true if set.at > 1 && v.p(set.at - 1, '[') => v.chain_start(set.at - 2),
+        true => v.chain_start(set.at),
+        // `val x: String? by extra("1")`.
+        false if v.id(i, "by") => set.at,
+        false => v.chain_start(i),
+    }
 }
 
 /// Whether the code has a variable of its own with the name `ext`:
@@ -286,26 +359,53 @@ impl Values {
             ..Block::default()
         };
         let mut import = 0u32;
+        // Where the last statement ends that need not run.
+        let mut branch = 0usize;
         for (i, t) in v.toks.iter().enumerate() {
             step(1);
             if (t.is_id("import") || t.is_id("package")) && stmt_start(v.toks, i) {
                 import = t.line;
             }
             if t.line == import {
-                continue;
-            }
-            if t.is_p('{') {
-                open.push(now);
-                now = code.block(i, now);
+                // More can stand on the line of an import.
+                import = if t.is_p(';') { 0 } else { import };
                 continue;
             }
             if t.is_p('}') {
-                now = open.pop().unwrap_or(now);
+                now = open.pop().map_or(now, |out| now.close(out));
                 continue;
             }
+            let around = now;
+            let gated = now.gated || now.left != Left::No || i < branch;
+            let now = &mut now;
+            if gated {
+                now.gated = true;
+                now.maybe = true;
+            }
+            if t.is_p('{') {
+                open.push(around);
+                *now = code.block(i, *now);
+                continue;
+            }
+            let here = Block {
+                spread: now.spread && !now.gated,
+                ..*now
+            };
+            *now = around;
             if t.is_p('(') {
                 continue;
             }
+            if i >= branch {
+                branch = branch_end(v, i).unwrap_or(branch);
+            }
+            if t.kind == Kind::Ident && !(i > 0 && v.p(i - 1, '.')) {
+                now.left = now.left.max(match t.text.as_str() {
+                    "break" | "continue" => Left::Loop,
+                    "return" => Left::All,
+                    _ => Left::No,
+                });
+            }
+            let now = here;
             if t.is_id("apply") {
                 if now.away || !code.of_script(i) || names_others(v, i) {
                     out.apply_away.insert(t.line);
@@ -357,11 +457,24 @@ impl Values {
                 continue;
             };
             let name = set.name;
+            let mut now = now;
+            if in_expression(v, set_start(v, i, &set)) {
+                now.maybe = true;
+                now.spread = false;
+            }
             // A variable of the code is a property of nothing.
             let local = set.plain && !now.extra && {
                 let here = declaration(v, set.at) || (!now.method && out.declares(name, Some(i)));
                 here && !out.is_extra(v, set.at)
             };
+            // `def x; ext { x = 1 }` gives the variable a value.
+            let hidden = set.plain && now.extra && !v.kotlin && !now.method;
+            if hidden && out.declares(name, Some(i)) {
+                out.many.insert(name.to_string());
+                out.extra.insert(name.to_string());
+                merge(&mut out.away, name, None);
+                continue;
+            }
             let away = !local && (now.away || set.away);
             if set.copies {
                 if away {
@@ -433,6 +546,8 @@ impl Values {
                 import = t.line;
             }
             if t.line == import {
+                // More can stand on the line of an import.
+                import = if t.is_p(';') { 0 } else { import };
                 continue;
             }
             if t.is_p('{') {
@@ -528,7 +643,7 @@ impl Values {
         // `version '1'`.
         let command = EACH.contains(&word)
             && !v.kotlin
-            && stmt_start(v.toks, i)
+            && (v.begins(i) || (i > 0 && v.after_head(i - 1)))
             && v.toks.get(i + 1).is_some_and(|n| n.kind == Kind::Str);
         let (name, value) = if command {
             (word, literal(v, i + 1, false))
@@ -543,6 +658,13 @@ impl Values {
                 _ => return,
             }
         };
+        let mut now = now;
+        if let Some(set) = code.assignment(i)
+            && in_expression(v, set_start(v, i, &set))
+        {
+            now.maybe = true;
+            now.spread = false;
+        }
         if now.extra {
             return;
         }
@@ -920,7 +1042,7 @@ impl<'v, 't> Code<'v, 't> {
         // `x -> { ... }` of a `when`.
         let arm = v.kotlin && i > 1 && v.p(i - 1, '>') && v.p(i - 2, '-');
         let same = arm || head.word.is_some_and(|w| self.same_project(i, w));
-        let spread = single && !v.p(i.wrapping_sub(1), ')') && {
+        let spread = single && !out.gated && !v.p(i.wrapping_sub(1), ')') && {
             let all = ["allprojects", "subprojects"].contains(&word) && !self.own.contains(word);
             (out.top && all) || (out.spread && word == "ext")
         };
@@ -935,6 +1057,10 @@ impl<'v, 't> Code<'v, 't> {
             shadowed: out.shadowed,
             class: out.class,
             method: out.method || head.word.is_some_and(|w| v.defined_here(w)),
+            gated: out.gated,
+            control: super::places::is_control(word),
+            ends: ["do", "for", "switch", "while"].contains(&word),
+            left: Left::No,
         }
     }
 

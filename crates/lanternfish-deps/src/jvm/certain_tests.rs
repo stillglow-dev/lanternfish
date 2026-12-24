@@ -1727,3 +1727,238 @@ fn a_type_in_doubt_makes_a_managed_version_uncertain() {
     assert_eq!(on("jar").as_deref(), Some("1"));
     assert_eq!(on("test-jar"), None);
 }
+
+/// A cross-project block gives its value only when it gets to it. Gradle has
+/// 1, from the property file, where the block does not.
+#[test]
+fn a_shared_value_counts_when_its_statement_always_runs() {
+    let sets = ["ext.va = '2'", "ext { va = '2' }", "ext.set('va', '2')"];
+    let forms = [
+        ("SET", Some("2")),
+        ("p -> SET", Some("2")),
+        ("SET\nif (it.name == 'b') return", Some("2")),
+        ("if (it.name == 'b') { println 'b' }\nSET", Some("2")),
+        ("def f = { return 1 }\nSET", Some("2")),
+        ("for (x in [1]) { if (x) break }\nSET", Some("2")),
+        ("if (it.name == 'b') SET", None),
+        ("if (it.name == 'b')\nSET", None),
+        ("if (it.name == 'b' ||\n it.name == 'c')\nSET", None),
+        ("if (it.path != ':')\nif (it.name == 'b')\nSET", None),
+        ("if (it.name != 'b') { } else SET", None),
+        ("if (it.name != 'b') { } else if (it.name == 'b') SET", None),
+        ("if (it.name != 'b') { }\nelse\nSET", None),
+        ("for (x in (it.name == 'b' ? [1] : [])) SET", None),
+        ("while (false) SET", None),
+        ("if (it.name == 'a') return\nSET", None),
+        ("if (it.name == 'a') { return }\nSET", None),
+        ("if (it.name == 'a') return;SET", None),
+        ("for (x in [1]) { if (it.name == 'a') return }\nSET", None),
+    ];
+    for all in ["allprojects", "subprojects"] {
+        for (form, want) in forms {
+            for set in sets {
+                let s = format!("{all} {{ {} }}", form.replace("SET", set));
+                let of = both(&gradle(&s, USES, ""), A);
+                assert_eq!(of.as_deref(), want, "{s}");
+            }
+        }
+    }
+    for s in [
+        "subprojects { it.name == 'b' && (ext.set('va', '2')) }",
+        "subprojects { it.name == 'b' ? (ext.set('va', '2')) : 1 }",
+        "subprojects { it.name == 'a' || (ext.set('va', '2')) }",
+        "if (false) subprojects { ext.va = '2' }",
+        "if (false)\nsubprojects { ext { va = '2' } }",
+        "if (project.hasProperty('x')) return\nsubprojects { ext.va = '2' }",
+        // In Groovy this gives the variable a value.
+        "def va = '3'\nsubprojects { ext { va = '2' } }",
+    ] {
+        assert_eq!(both(&gradle(s, USES, ""), A), None, "{s}");
+    }
+    // The version that every project has.
+    let uses = "dependencies { api \"org.ex:left:$version\" }\n";
+    for (s, want) in [
+        ("allprojects { version = '2' }", Some("2")),
+        ("allprojects { version '2' }", Some("2")),
+        ("allprojects { if (it.name == 'b') version = '2' }", None),
+        ("allprojects { if (it.name == 'b') version '2' }", None),
+        (
+            "allprojects { if (it.name == 'a') return\nversion = '2' }",
+            None,
+        ),
+    ] {
+        let mut files = gradle(s, uses, "");
+        files[4].1 = "version=1\n".into();
+        assert_eq!(both(&files, A).as_deref(), want, "{s}");
+    }
+}
+
+/// The same in the script of the project itself.
+#[test]
+fn a_value_behind_a_branch_without_brackets_is_not_certain() {
+    for (form, want) in [
+        ("SET", Some("2")),
+        ("if (true) { println 1 }\nSET", Some("2")),
+        ("if (true) println 1\nSET", Some("2")),
+        ("if (name == 'z') SET", None),
+        ("if (name == 'z')\nSET", None),
+        ("if (name == 'z') {\n} else\nSET", None),
+        ("if (path != ':')\nif (name == 'z')\nSET", None),
+        ("for (x in []) SET", None),
+        ("while (false) SET", None),
+    ] {
+        for set in ["ext.va = '2'", "ext { va = '2' }", "project.ext.va = '2'"] {
+            let own = form.replace("SET", set);
+            let script = format!("{own}\n{USES}");
+            assert_eq!(both(&gradle("", &script, ""), A).as_deref(), want, "{own}");
+        }
+    }
+    // A variable of the script hides the property of its name.
+    let hides = format!("def va = '3'\next {{ va = '2' }}\n{USES}");
+    assert_eq!(both(&gradle("", &hides, ""), A), None);
+    let mine = "dependencies { api \"org.ex:left:${rootProject.va}\" }\n";
+    let root = "def va = '2'\next { va = '2' }";
+    assert_eq!(both(&gradle(root, mine, ""), A), None);
+}
+
+/// Groovy ends a line, and a comment on it, at a carriage return alone.
+#[test]
+fn a_carriage_return_alone_ends_a_line_of_groovy() {
+    for (script, want) in [
+        ("// c\rext.va = '2'\nUSES", "2"),
+        ("ext.vb = '1' // c\rext.va = '2'\nUSES", "2"),
+        ("ext.va = '2'\rUSES", "2"),
+        ("ext.va =\r'2'\rUSES", "2"),
+        ("ext\r.va = '2'\nUSES", "2"),
+        ("import java.io.File\rext.va = '2'\rUSES", "2"),
+        ("#!x\rext.va = '2'\nUSES", "2"),
+        ("/* a\rb */ ext.va = '2'\rUSES", "2"),
+        ("dependencies { // c\r api 'org.ex:left:2'\n}\n", "2"),
+        (
+            "dependencies {\r  // c\r  api('org.ex:right:7')\r  api('org.ex:left:2')\r}\r",
+            "2",
+        ),
+        ("// c\r\next.va = '2'\r\nUSES", "2"),
+        // These are no line ends.
+        ("// c\u{85}ext.va = '2'\nUSES", "1"),
+        ("// c\u{2028}ext.va = '2'\nUSES", "1"),
+        ("// c\u{c}ext.va = '2'\nUSES", "1"),
+    ] {
+        let script = script.replace("USES", USES);
+        let of = both(&gradle("", &script, ""), A);
+        assert_eq!(of.as_deref(), Some(want), "{script:?}");
+    }
+    // Every declaration has its row, with the line that git shows.
+    let all = "configurations { api }\r// one\rdependencies {\r  api 'org.ex:left:1'\r  // two\r  api 'org.ex:right:2'\r}\n// three\rdependencies { api 'org.ex:mid:3' }\n";
+    let out = parse_all(&[(A.to_string(), all.to_string())], &[]);
+    let rows = out.dependencies.iter();
+    let rows: Vec<_> = rows
+        .map(|d| (d.coordinate.name.as_str(), d.provenance.line))
+        .collect();
+    let want = [
+        ("org.ex:left", Some(1)),
+        ("org.ex:right", Some(1)),
+        ("org.ex:mid", Some(2)),
+    ];
+    assert_eq!(rows, want);
+    // A branch without brackets is still one.
+    let gated = format!("if (false)\rext.va = '2'\n{USES}");
+    assert_eq!(both(&gradle("", &gated, ""), A), None);
+    let long = format!("if (false) {{ }} else\rext.va = '2'\n{USES}");
+    assert_eq!(both(&gradle("", &long, ""), A), None);
+}
+
+/// Kotlin ends a comment at a line feed only, and so does a catalog.
+#[test]
+fn a_carriage_return_alone_ends_no_comment_of_kotlin_or_toml() {
+    let use_it = "dependencies { api(\"org.ex:left:$x\") }\n";
+    let script = format!("val x = \"1\"\n// c\rval x = \"2\"\n{use_it}");
+    let files = vec![("build.gradle.kts", script)];
+    assert_eq!(both(&files, "build.gradle.kts").as_deref(), Some("1"));
+    let toml = "[versions]\nva = \"1\" # x\r\n# c\rva = \"2\"\n[libraries]\nleft = { module = \"org.ex:left\", version.ref = \"va\" }\n";
+    let files = vec![
+        ("settings.gradle", String::new()),
+        ("gradle/libs.versions.toml", toml.to_string()),
+        ("build.gradle", "dependencies { api libs.left }\n".into()),
+    ];
+    assert_eq!(both(&files, "build.gradle").as_deref(), Some("1"));
+}
+
+/// `gradle.properties` is read as Java reads it.
+#[test]
+fn a_property_file_is_read_as_java_reads_it() {
+    for (props, want) in [
+        ("va=2\n", Some("2")),
+        ("va=1\rva=2\r", Some("2")),
+        ("# c\rva=2\n", Some("2")),
+        ("! c\\\nva=2\n", Some("2")),
+        ("va=1\\\r2\n", Some("12")),
+        ("va=1\\\n   2\n", Some("12")),
+        ("va=1\\\r\n 2\r\n", Some("12")),
+        ("va=1\\\n\nvb=2\n", Some("1")),
+        ("\\\nva=3\n", Some("3")),
+        ("va=\\\n\\\n3\n", Some("3")),
+        ("va 3\n", Some("3")),
+        ("va:4\n", Some("4")),
+        ("va\t=\t8\n", Some("8")),
+        ("va=\\u0036\n", Some("6")),
+        ("v\\u0061=7\n", Some("7")),
+        ("va=1\\.2\n", Some("1.2")),
+        ("va\\=x=3\nva=4\n", Some("4")),
+        ("va\\ x=2\nva=6\n", Some("6")),
+        // What is behind the value is a part of it, so there is no such
+        // version.
+        ("va=5  \n", None),
+        ("va=2 # c\n", None),
+        ("va==3\n", None),
+        ("va=2\\\\\nvb=3\n", None),
+        ("va=1\u{c}va=2\n", None),
+        ("va 1=2\n", None),
+        ("va=1\\t2\n", None),
+        ("va=1\\", Some("1")),
+        ("vb=\u{e9}\nva=2\n", Some("2")),
+        ("va=1\u{e9}\n", None),
+    ] {
+        let files = vec![
+            ("settings.gradle", String::new()),
+            ("gradle.properties", props.to_string()),
+            ("build.gradle", USES.to_string()),
+        ];
+        let of = both(&files, "build.gradle");
+        assert_eq!(of.as_deref(), want, "{props:?}");
+    }
+}
+
+/// So are the options of a Maven build and a lockfile.
+#[test]
+fn options_and_lockfiles_have_the_lines_of_java() {
+    for (config, want) in [
+        ("-B\r-Dva=2", "2"),
+        ("# c\r-Dva=2\n", "2"),
+        ("# c -Dva=2", "1"),
+    ] {
+        let files = with_config("${va}", config);
+        assert_eq!(both(&files, POM).as_deref(), Some(want), "{config:?}");
+    }
+    let lock = "# c\rorg.ex:left:1=api\rorg.ex:right:2=api\nempty=x\n";
+    let owned = [
+        ("build.gradle".to_string(), String::new()),
+        ("gradle.lockfile".to_string(), lock.to_string()),
+    ];
+    let out = parse_all(&owned, &[]);
+    let rows = out.dependencies.iter();
+    let rows: Vec<_> = rows
+        .map(|d| {
+            (
+                d.coordinate.name.as_str(),
+                d.locked_version.as_deref(),
+                d.provenance.line,
+            )
+        })
+        .collect();
+    let want = [
+        ("org.ex:left", Some("1"), Some(1)),
+        ("org.ex:right", Some("2"), Some(1)),
+    ];
+    assert_eq!(rows, want);
+}

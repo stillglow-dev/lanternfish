@@ -53,7 +53,7 @@ use super::{
     MAX_SOURCES_TOTAL, MAX_WORLDS, ModuleFacts, PUBLISHER_CAP, Publisher, Role, Slot, Source,
     SourceKind, ValueKind,
 };
-use crate::jvm::{can_be_active, join, maven_scope, version_constraint, xml};
+use crate::jvm::{can_be_active, java_lines, join, maven_scope, version_constraint, xml};
 use crate::model::{Ecosystem, Scope, SnapshotId};
 use crate::parser::{Limits, SourceFile, basename, dirname};
 use crate::version::{Version, parse_range};
@@ -584,8 +584,7 @@ pub fn parse_maven_config(path: &str, blob_oid: &str, text: &str) -> MavenConfig
     };
     let mut lines: Vec<(String, u32)> = Vec::new();
     let mut words: Vec<(String, u32)> = Vec::new();
-    for (n, l) in text.lines().enumerate() {
-        let line = u32::try_from(n + 1).unwrap_or(u32::MAX);
+    for (line, l) in java_lines(text) {
         if l.is_empty() || l.starts_with('#') {
             continue;
         }
@@ -614,7 +613,7 @@ pub fn parse_maven_config(path: &str, blob_oid: &str, text: &str) -> MavenConfig
         }
     }
     // What is behind the cap can set anything.
-    out.settings |= old.settings || long || text.lines().count() > MAX_OPTIONS;
+    out.settings |= old.settings || long || java_lines(text).count() > MAX_OPTIONS;
     out.profiles.append(&mut old.profiles);
     out.file = out.file.or(old.file);
     out.index()

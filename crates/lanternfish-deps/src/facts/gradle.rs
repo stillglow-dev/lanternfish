@@ -44,7 +44,7 @@ use crate::jvm::gradle::{
     config_scope, is_build_logic_source, lex, lock_scope, matching, property_lines, script_kind,
     split_commas, version_block,
 };
-use crate::jvm::{join, toml};
+use crate::jvm::{join, toml, version_constraint};
 use crate::model::{Ecosystem, Scope, SnapshotId};
 use crate::parser::{Limits, ParseInput, SourceFile, basename, dirname};
 use crate::version::Version;
@@ -300,7 +300,7 @@ pub struct Lockfile {
 
 fn parse_lockfile(path: &str, blob_oid: &str, text: &str, cap: usize) -> Lockfile {
     let mut lines = Vec::new();
-    for (n, l) in text.lines().enumerate() {
+    for (line, l) in crate::jvm::java_lines(text) {
         let l = l.trim();
         if l.is_empty() || l.starts_with('#') || l.starts_with("empty=") {
             continue;
@@ -320,7 +320,7 @@ fn parse_lockfile(path: &str, blob_oid: &str, text: &str, cap: usize) -> Lockfil
                     .filter(|c| !c.is_empty())
                     .map(str::to_string)
                     .collect(),
-                line: u32::try_from(n + 1).unwrap_or(u32::MAX),
+                line,
             });
         }
     }
@@ -2720,6 +2720,17 @@ impl Scanner<'_> {
             (Some(s.to_string()), ValueKind::Range, None)
         } else if s.is_empty() {
             (None, ValueKind::Unresolved, Some("no_version".into()))
+        } else if version_constraint(raw.strip_suffix("!!").unwrap_or(raw))
+            .1
+            .is_some()
+        {
+            // The row says the same: Gradle finds no such version, or it is
+            // none that is known here.
+            (
+                None,
+                ValueKind::Unresolved,
+                Some(format!("unevaluated_expression {raw:?}")),
+            )
         } else if strict {
             (Some(s.to_string()), ValueKind::Exact, None)
         } else {
