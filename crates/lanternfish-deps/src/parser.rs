@@ -189,7 +189,8 @@ pub struct ParseInput<'a> {
     pub limits: &'a Limits,
 }
 
-/// The manifests with these names (or Cargo's own configuration) of a tree
+/// The manifests with these names (or Cargo's own configuration, or the files
+/// of code with which npm changes packages, which no parser asks for) of a tree
 /// that are not among those given to a parser: too large, past a budget, not
 /// in the mirror, a link, or at a path that is not UTF-8 (written as in
 /// [`symlinks`]). The tool reads them all the same, and one can be the
@@ -208,7 +209,10 @@ pub fn unread_manifests<'p>(
             ParserGroup::GoCargo => {
                 basename(p) == "Cargo.toml" || crate::gomod_cargo::is_cargo_config(p)
             }
-            ParserGroup::Js => matches!(basename(p), "package.json" | "pnpm-workspace.yaml"),
+            ParserGroup::Js => {
+                matches!(basename(p), "package.json" | "pnpm-workspace.yaml")
+                    || crate::js::NPM_EXTENSIONS.contains(&basename(p))
+            }
             _ => false,
         })
         .filter(|p| !given.contains(&**p))

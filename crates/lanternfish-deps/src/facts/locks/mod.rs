@@ -41,8 +41,10 @@ use crate::model::{Ecosystem, ModuleIdx};
 /// ([`super::store::has_lock_facts`]). 2: npm ranges are read by the steps of
 /// npm, and an address that names another version or package than its entry
 /// makes the entries partial. 3: Cargo's own order decides on its
-/// pre-releases, which were in doubt.
-pub const LOCK_VERSION: &str = "3";
+/// pre-releases, which were in doubt. 4: npm, what npm 12 changes packages
+/// with, checksums and copies that came along; Cargo, the version of a package
+/// has to be the one in its entry.
+pub const LOCK_VERSION: &str = "4";
 
 /// Limits on hostile lockfiles. They apply per lockfile or per snapshot and
 /// never per corpus, so one repository cannot use up another's. The byte,
@@ -244,7 +246,8 @@ pub enum LockReason {
     Dangling,
     /// The address of an entry names another package or another version than
     /// the entry. What is installed is what is at the address, so it is not
-    /// known which of the two is right.
+    /// known which of the two is right. Or two packages have one checksum, so
+    /// that one of them is another one than is stated.
     AddressMismatch,
     /// Edges only: the file that states yarn's `resolutions` could not be
     /// read.
@@ -966,7 +969,9 @@ pub enum StartsReason {
     PackageMissing,
     /// npm: the module reaches a package whose address names another version or
     /// package than its entry, or has a form that does not tell. npm installs
-    /// what is at the address.
+    /// what is at the address. Or a package has a checksum and no address, two
+    /// have one checksum, or one that came in the archive of another has a name
+    /// that nobody asks for.
     VersionNotConfirmed,
     /// npm: a package needs a peer that is not installed. npm can have been
     /// told to leave peers out, and installs it once it is not. Or an optional

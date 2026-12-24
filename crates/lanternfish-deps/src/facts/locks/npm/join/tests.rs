@@ -63,6 +63,7 @@ fn alone(file: &SourceFile, project: Manifest<'_>, caps: &LockCaps) -> LockOccur
     let rest = Rest {
         overrides: &[],
         members_known: true,
+        is_changed: false,
         work: &work,
     };
     occurrence(file, &[project], rest, |_| None, &Limits::DEFAULT, caps)
@@ -3521,6 +3522,7 @@ fn an_override_that_is_not_compared_for_want_of_steps_is_said() {
         let rest = Rest {
             overrides: std::slice::from_ref(&rule),
             members_known: true,
+            is_changed: false,
             work: &work,
         };
         let project = [project(vec![declared])];
@@ -5117,4 +5119,395 @@ fn a_long_address_is_read_once_however_many_lead_to_it() {
         // What is added are the texts of those who ask, which are short.
         assert!(many < one + 200 * 100, "{many} after {one}");
     }
+}
+
+/// The form of GitHub has a hash in the place of the file, so only what stands
+/// before it names the package.
+#[test]
+fn the_name_counts_in_an_address_with_a_hash() {
+    let of = |key: &str, at: &str| {
+        let address = format!("https://npm.pkg.github.com/download/{at}/0123456789abcdef");
+        let fields = format!(r#""version":"1.2.0","resolved":"{address}""#);
+        from_address(key, "1", &fields)
+    };
+    let wrong = [NOT_CONFIRMED, "partial address_mismatch"];
+    for (key, at, state) in [
+        ("@s/a", "@s/a/1.2.0", ["read", "read -"]),
+        ("@s/a", "@s/b/1.2.0", wrong),
+        ("@s/a", "@t/a/1.2.0", wrong),
+        ("a", "a/1.2.0", ["read", "read -"]),
+        ("a", "b/1.2.0", wrong),
+        ("a", "@s/a/1.2.0", wrong),
+    ] {
+        assert_eq!(of(key, at), state, "{key} {at}");
+    }
+}
+
+/// In the name of a file a version is looked for after so many hyphens and no
+/// more: nobody has a longer name, and each takes a look at the rest.
+#[test]
+fn a_version_is_looked_for_after_so_many_hyphens() {
+    let of = |hyphens: usize| {
+        let file = format!("{}b-1.3.0", "b-".repeat(hyphens - 1));
+        let fields = format!(r#""version":"1.2.0","resolved":"https://r.example/a/-/{file}.tgz""#);
+        from_address("a", "1", &fields)[1].clone()
+    };
+    assert_eq!(of(1), "partial address_mismatch");
+    assert_eq!(of(32), "partial address_mismatch");
+    assert_eq!(of(33), "read -");
+}
+
+/// Without an address npm asks the registry for the version. If the checksum is
+/// that of another one it refuses the whole file, for whoever shares it.
+/// Checked with npm 10, 11 and 12.
+#[test]
+fn a_checksum_without_an_address_confirms_nothing() {
+    let of = |a: &str| {
+        let root = r#"{"workspaces":["p/*"],"dependencies":{"b":"1"}}"#;
+        let m = r#"{"name":"m","dependencies":{"a":"1"}}"#;
+        let lock = v3(&[
+            &format!(r#""":{root}"#),
+            &format!(r#""p/m":{m}"#),
+            r#""node_modules/m":{"resolved":"p/m","link":true}"#,
+            r#""node_modules/b":{"version":"1.0.0"}"#,
+            &format!(r#""node_modules/a":{{"version":"1.2.0"{a}}}"#),
+        ]);
+        let files = [
+            ("package.json", root),
+            ("p/m/package.json", m),
+            ("package-lock.json", &lock),
+        ];
+        let got = join(&files);
+        [got.state("package.json"), got.state("p/m/package.json")]
+    };
+    let read = ["read", "read"];
+    let not = [NOT_CONFIRMED, NOT_CONFIRMED];
+    let address = r#""resolved":"https://r.example/a/-/a-1.2.0.tgz""#;
+    for (a, state) in [
+        (String::new(), read),
+        (r#","integrity":"sha512-AAAA""#.into(), not),
+        (r#","resolved":false,"integrity":"sha512-AAAA""#.into(), not),
+        (r#","integrity":"""#.into(), read),
+        (format!(r#",{address},"integrity":"sha512-AAAA""#), read),
+        (format!(",{address}"), read),
+    ] {
+        assert_eq!(of(&a), state, "{a}");
+    }
+    // The same in version 1.
+    let own = r#"{"dependencies":{"a":"1"}}"#;
+    let v1 = |a: &str| state_v1(own, &format!(r#""a":{{"version":"1.2.0"{a}}}"#));
+    assert_eq!(v1(""), V1_AGREES);
+    assert_eq!(v1(r#","integrity":"sha512-AAAA""#), NOT_CONFIRMED);
+}
+
+/// Two packages do not have one checksum. npm takes what has it from its cache,
+/// so that one of the two becomes the other.
+#[test]
+fn two_packages_with_one_checksum_are_not_read() {
+    let of = |second: &str, sum: &str| {
+        let own = r#"{"dependencies":{"a":"1","b":"1"}}"#;
+        let entry = |key: &str, name: &str, version: &str, sum: &str| {
+            format!(
+                r#""node_modules/{key}":{{"name":"{name}","version":"{version}","resolved":"https://r.example/{name}/-/{name}-{version}.tgz","integrity":"sha512-{sum}"}}"#
+            )
+        };
+        let (name, version) = second.split_once('@').unwrap();
+        let got = pair(
+            own,
+            &v3(&[
+                &format!(r#""":{own}"#),
+                &entry("a", "a", "1.0.0", "AAAA"),
+                &entry("b", "b", "1.0.0", "BBBB"),
+                &entry("a/node_modules/c", name, version, sum),
+            ]),
+        );
+        let state = got.state("package.json");
+        match &got.0.locks[0].content {
+            LockContent::Graph(g) => {
+                let reason = g.status().entries_reason();
+                let reason = reason.map_or("-", LockReason::as_str);
+                (state == NOT_CONFIRMED, reason.to_string())
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let wrong = (true, "address_mismatch".to_string());
+    assert_eq!(of("c@1.0.0", "CCCC"), (false, "-".into()));
+    assert_eq!(of("c@1.0.0", "AAAA"), wrong.clone());
+    assert_eq!(of("a@1.1.0", "AAAA"), wrong);
+    // The same package at another place.
+    assert_eq!(of("a@1.0.0", "AAAA"), (false, "-".into()));
+}
+
+// ----------------------------------- what npm 12 changes a package with
+
+/// The states of a project and of its member, with these fields in the
+/// manifest of each and in the lockfile, and these files beside.
+fn with_npm_12(root: &str, member: &str, own: &str, x: &str, more: &[&str]) -> [String; 2] {
+    let of_root = r#""workspaces":["p/*"],"dependencies":{"x":"1"}"#;
+    let of_member = r#""name":"m","dependencies":{"x":"1"}"#;
+    let lock = v3(&[
+        &format!(r#""":{{{of_root}{own}}}"#),
+        &format!(r#""p/m":{{{of_member}}}"#),
+        r#""node_modules/m":{"resolved":"p/m","link":true}"#,
+        &format!(r#""node_modules/x":{{"version":"1.0.0"{x}}}"#),
+    ]);
+    let (root, member) = (
+        format!("{{{of_root}{root}}}"),
+        format!("{{{of_member}{member}}}"),
+    );
+    let mut files = vec![
+        ("package.json", &root[..]),
+        ("p/m/package.json", &member),
+        ("package-lock.json", &lock),
+    ];
+    files.extend(more.iter().map(|path| (*path, "")));
+    let got = join(&files);
+    [got.state("package.json"), got.state("p/m/package.json")]
+}
+
+/// npm 12 can change what packages ask for, and what is in them. It notes that
+/// in a lockfile of version 4, and `npm ci` refuses one of version 2 or 3 if
+/// the project has something that it does not note. Older versions of npm know
+/// none of that. Each was tried with npm 10.9, 11.21 and 12.2.
+#[test]
+fn a_project_that_npm_12_changes_is_not_read() {
+    let read = ["read", "read"];
+    let not = [NOT_COMPARED, NOT_COMPARED];
+    let rules = r#"{"x":{"dependencies":{"y":"1"}}}"#;
+    for (value, extensions, patches) in [
+        ("{}", not, read),
+        ("null", not, read),
+        ("[]", not, read),
+        (r#""""#, not, read),
+        (rules, not, not),
+    ] {
+        let root = |key: &str| with_npm_12(&format!(r#","{key}":{value}"#), "", "", "", &[]);
+        assert_eq!(root("packageExtensions"), extensions, "{value}");
+        assert_eq!(root("patchedDependencies"), patches, "{value}");
+        // npm passes over the first in a member and refuses the other one.
+        let member = |key: &str| with_npm_12("", &format!(r#","{key}":{value}"#), "", "", &[]);
+        assert_eq!(member("packageExtensions"), read, "{value}");
+        assert_eq!(member("patchedDependencies"), patches, "{value}");
+    }
+    for (file, state) in [
+        (".npm-extension.cjs", not),
+        (".npm-extension.mjs", not),
+        (".npm-extension.js", read),
+        ("p/m/.npm-extension.cjs", read),
+        ("q/.npm-extension.cjs", read),
+    ] {
+        assert_eq!(with_npm_12("", "", "", "", &[file]), state, "{file}");
+    }
+}
+
+/// The marks of such a change count too: npm 12 refuses them in a file of
+/// version 2 or 3 if the project has nothing that made them.
+#[test]
+fn a_mark_of_npm_12_leaves_a_lockfile_in_doubt() {
+    let not = [NOT_COMPARED, NOT_COMPARED];
+    for key in ["packageExtensionsHash", "npmExtensionHash"] {
+        let own = format!(r#","{key}":"sha512-AAAA""#);
+        assert_eq!(with_npm_12("", "", &own, "", &[]), not, "{key}");
+    }
+    for key in ["patched", "packageExtensionsApplied", "npmExtensionApplied"] {
+        let x = format!(r#","{key}":{{"path":"p"}}"#);
+        assert_eq!(with_npm_12("", "", "", &x, &[]), not, "{key}");
+    }
+    let other = r#","license":"MIT""#;
+    assert_eq!(with_npm_12("", "", other, other, &[]), ["read", "read"]);
+}
+
+/// A folder of that name, here a submodule, or a link counts as such a file:
+/// npm cannot read the one and follows the other.
+#[test]
+fn a_file_of_npm_12_counts_by_its_name() {
+    let own = r#"{"dependencies":{"x":"1"}}"#;
+    let lock = v3(&[
+        &format!(r#""":{own}"#),
+        r#""node_modules/x":{"version":"1.0.0"}"#,
+    ]);
+    let of = |gitlink: Option<&str>| {
+        let entries = [
+            (lanternfish_core::EntryMode::Regular, "package.json"),
+            (lanternfish_core::EntryMode::Symlink, ".npm-extension.cjs"),
+        ]
+        .map(|(mode, path)| lanternfish_core::TreeEntry {
+            mode,
+            oid: "0".into(),
+            size: Some(1),
+            path: path.as_bytes().to_vec(),
+        });
+        let group = crate::ParserGroup::Js;
+        let found = crate::parser::unread_manifests(group, &entries, ["package.json"]);
+        assert_eq!(found, [".npm-extension.cjs"]);
+        let unread = if gitlink.is_some() { Vec::new() } else { found };
+        let gitlinks: Vec<crate::parser::Gitlink> = gitlink
+            .iter()
+            .map(|path| crate::parser::Gitlink {
+                path: (*path).into(),
+                commit: "0".into(),
+            })
+            .collect();
+        let files =
+            [("package.json", own), ("package-lock.json", &lock)].map(|(path, text)| SourceFile {
+                path: path.into(),
+                blob_oid: path.into(),
+                kind: crate::parser::FileKind::Manifest,
+                bytes: text.into(),
+            });
+        let out = crate::EcosystemParser::parse(
+            &crate::js::JsParser,
+            &crate::ParseInput {
+                snapshot: &crate::SnapshotId {
+                    repo_id: "acme/app".into(),
+                    ref_name: "refs/heads/main".into(),
+                    commit: "c1".into(),
+                },
+                files: &files,
+                unread: &unread,
+                gitlinks: &gitlinks,
+                symlinks: &[],
+                superproject_url: "https://example.test/x.git",
+                limits: &Limits::DEFAULT,
+            },
+        );
+        out.locks[0].modules[0].state
+    };
+    assert_eq!(of(None), super::NOT_COMPARED);
+    assert_eq!(of(Some(".npm-extension.mjs")), super::NOT_COMPARED);
+    assert_eq!(of(Some("other")), StartsState::Read);
+}
+
+// -------------------------------------------- what comes in an archive
+
+/// npm takes a copy in the folder of a member for one that came with it if the
+/// member has `bundleDependencies`, and `npm ci` does not install it. One
+/// further up is installed, and so is what the project itself names. Checked
+/// with npm 10, 11 and 12.
+#[test]
+fn a_copy_in_the_folder_of_a_member_that_bundles_is_not_read() {
+    let of = |at: &str, bundles: &str| {
+        let root = r#"{"workspaces":["p/*"],"dependencies":{"b":"1"}}"#;
+        let own = r#"{"name":"m","dependencies":{"a":"1"}}"#;
+        let m = own.replace("{\"name\"", &format!("{{{bundles}\"name\""));
+        let lock = v3(&[
+            &format!(r#""":{root}"#),
+            &format!(r#""p/m":{own}"#),
+            r#""node_modules/m":{"resolved":"p/m","link":true}"#,
+            r#""node_modules/b":{"version":"1.0.0"}"#,
+            &format!(r#""{at}node_modules/a":{{"version":"1.2.0","dependencies":{{"c":"1"}}}}"#),
+            &format!(r#""{at}node_modules/a/node_modules/c":{{"version":"1.0.0"}}"#),
+        ]);
+        let files = [
+            ("package.json", root),
+            ("p/m/package.json", &m),
+            ("package-lock.json", &lock),
+        ];
+        let got = join(&files);
+        [got.state("package.json"), got.state("p/m/package.json")]
+    };
+    let names = r#""bundleDependencies":["a"],"#;
+    assert_eq!(of("p/m/", ""), ["read", "read"]);
+    assert_eq!(of("p/m/", names), ["read", NOT_COMPARED]);
+    assert_eq!(of("", names), ["read", "read"]);
+    // The project installs what it names itself.
+    let own = r#"{"dependencies":{"a":"1"},"bundleDependencies":["a"]}"#;
+    let lock = v3(&[
+        &format!(r#""":{own}"#),
+        r#""node_modules/a":{"version":"1.2.0","inBundle":true}"#,
+    ]);
+    assert_eq!(pair(own, &lock).state("package.json"), "read");
+}
+
+/// What came along is in the archive of another package, so a name that nobody
+/// asks for was changed by hand and says nothing of what is installed.
+#[test]
+fn a_package_that_came_along_under_another_name_is_not_confirmed() {
+    let of = |marks: [&str; 2], spec: &str, name: &str| {
+        let own = r#"{"dependencies":{"a":"1"}}"#;
+        let [list, mark] = marks;
+        let lock = v3(&[
+            &format!(r#""":{own}"#),
+            &format!(
+                r#""node_modules/a":{{"version":"1.0.0"{list},"dependencies":{{"x":"{spec}"}}}}"#
+            ),
+            &format!(r#""node_modules/a/node_modules/x":{{{name}"version":"1.0.0"{mark}}}"#),
+        ]);
+        pair(own, &lock).state("package.json")
+    };
+    let (list, mark) = (r#","bundleDependencies":["x"]"#, r#","inBundle":true"#);
+    let y = r#""name":"y","#;
+    for marks in [[list, mark], [list, ""], ["", mark]] {
+        assert_eq!(of(marks, "1", ""), "read", "{marks:?}");
+        assert_eq!(of(marks, "1", r#""name":"x","#), "read", "{marks:?}");
+        assert_eq!(of(marks, "npm:y@1", y), "read", "{marks:?}");
+        assert_eq!(of(marks, "1", y), NOT_CONFIRMED, "{marks:?}");
+    }
+    // npm fetches any other package by the name that is stated.
+    assert_eq!(of(["", ""], "1", y), "read");
+}
+
+// ------------------------------------------------------ limits of ranges
+
+/// `^0.2` does not take 0.3, and `^0` not 1.0.
+#[test]
+fn a_caret_before_a_zero_ends_at_the_next_number() {
+    for (spec, inside, outside) in [
+        ("^0.2.3", ["0.2.3", "0.2.99"], ["0.2.2", "0.3.0"]),
+        ("^0.2", ["0.2.0", "0.2.99"], ["0.1.9", "0.3.0"]),
+        ("^0.2.x", ["0.2.0", "0.2.99"], ["0.1.9", "0.99.0"]),
+        ("^0.0", ["0.0.0", "0.0.9"], ["0.1.0", "1.0.0"]),
+        ("^0.0.3", ["0.0.3", "0.0.3"], ["0.0.2", "0.0.4"]),
+        ("^0.x", ["0.0.0", "0.99.0"], ["1.0.0", "1.0.0-0"]),
+        ("^0", ["0.0.0", "0.99.0"], ["1.0.0", "1.0.0-0"]),
+        (
+            "^0.2.3-rc.1",
+            ["0.2.3-rc.2", "0.2.4"],
+            ["0.2.4-rc.2", "0.3.0"],
+        ),
+    ] {
+        let mut ranges = Ranges::new(Ecosystem::Npm, 100, &LockCaps::DEFAULT);
+        for (versions, want) in [(inside, true), (outside, false)] {
+            for version in versions {
+                let got = ranges.satisfied(spec, version);
+                assert_eq!(got, Some(want), "{spec} and {version}");
+            }
+        }
+    }
+    let state = |range: &str| {
+        let own = format!(r#"{{"dependencies":{{"react":"{range}"}}}}"#);
+        let react = r#""node_modules/react":{"version":"0.3.0"}"#;
+        let lock = r#""":{"dependencies":{"react":"*"}}"#;
+        pair(&own, &v3(&[lock, react])).state("package.json")
+    };
+    assert_eq!(state("^0.3.0"), "read");
+    assert_eq!(state("^0.2.0"), STALE);
+}
+
+/// A longer text or number npm can refuse or count in another way.
+#[test]
+fn a_text_or_a_number_that_is_too_long_is_not_understood() {
+    let text = |len: usize| format!(">=1{}", " >=1".repeat(100))[..len].to_string();
+    // It is cut after a whole word.
+    let (longest, longer) = (text(247) + "  1", text(247) + "   1");
+    assert_eq!([longest.len(), longer.len()], [250, 251]);
+    let version = |len: usize| format!("1.0.0-{}", "a".repeat(len - 6));
+    let number = |digits: usize| "9".repeat(digits);
+    let of = |range: &str, version: &str| {
+        let (range, version) = (range.to_string(), version.to_string());
+        let mut ranges = Ranges::new(Ecosystem::Npm, 100, &LockCaps::DEFAULT);
+        ranges.satisfied(&range, &version)
+    };
+    assert_eq!(of(&longest, "1.0.0"), Some(true));
+    assert_eq!(of(&longer, "1.0.0"), None);
+    assert_eq!(
+        of(&format!(">={}", version(200)), &version(250)),
+        Some(true)
+    );
+    assert_eq!(of(&format!(">={}", version(200)), &version(251)), None);
+    assert_eq!(of("*", &format!("{}.0.0", number(15))), Some(true));
+    assert_eq!(of("*", &format!("{}.0.0", number(16))), None);
+    assert_eq!(of(&format!("<{}", number(15)), "1.0.0"), Some(true));
+    assert_eq!(of(&format!("<{}", number(16)), "1.0.0"), None);
 }

@@ -43,13 +43,21 @@
 //! 9. No address names another package or version than its entry, and those of
 //!    all that the module reaches name both ([`super::address`]).
 //!
+//!    Two packages do not have one checksum, and none has a checksum without an
+//!    address: npm refuses the file if that is of another version. What came in
+//!    the archive of another package has a name that is asked for.
+//! 10. The project has nothing with which npm 12 changes packages, and the file
+//!     has no mark of that: npm 12 refuses it then. No member that has
+//!     `bundleDependencies` has a copy in its own folder: `npm ci` leaves those
+//!     out ([`Join::in_bundling_members`]).
+//!
 //! And two that `npm ci` does not check, but without which the list changes when
 //! npm locks again:
 //!
-//! 10. The module reaches nothing that is there for optional peers alone or is
+//! 11. The module reaches nothing that is there for optional peers alone or is
 //!     marked as `extraneous`. npm 11 drops such a copy and npm 10 keeps it. Who
 //!     does not reach it keeps its packages ([`Join::for_optional_peers`]).
-//! 11. Something leads to every entry ([`Join::reached`]).
+//! 12. Something leads to every entry ([`Join::reached`]).
 //!
 //! Whatever is not checked, or not surely understood, gives `partial` with the
 //! reason `declaration_not_compared`. Only a module that declares nothing is
@@ -78,7 +86,10 @@
 //! | a package from an address, that another one asks for by a range | its version is compared; partial if it is not known, as in version 1 |
 //! | an address of a registry package (`resolved`) with another name or version than the entry | partial for all, and the entries of the lockfile too: npm installs what is at the address. With the `integrity` of the version that is stated it refuses that, or installs the stated one if its cache has it |
 //! | such an address in a form that is not known | partial for the modules that reach the package: nothing confirms the version |
-//! | `integrity` | not compared: what it belongs to cannot be told without the archive. If it is wrong `npm ci` refuses the lockfile |
+//! | `integrity` | what it belongs to cannot be told without the archive. If it is wrong `npm ci` refuses the lockfile. So partial for all if an entry of a registry has one and no address, or if two packages have the same one. Beside an address of the version stated it is taken for right |
+//! | a package that came in the archive of another one, under a name that nobody asks for | partial for the modules that reach it. That its version is another one than in the archive does not show |
+//! | `packageExtensions`, `patchedDependencies`, `.npm-extension.cjs` and `.npm-extension.mjs` | npm 12 goes by them, and notes them in a lockfile of version 4, which is not read. It refuses versions 2 and 3 if the root has `packageExtensions`, whatever is in it, or one of the files, and if the root or a member has `patchedDependencies` with something in it: partial for all. The first and the files it ignores in a member. The same for the marks of these in a lockfile |
+//! | `allow-git`, `allow-remote`, `extension-file` | settings of npm 12 in `.npmrc`, which is not read |
 //! | a folder that was a member or was asked for by its path, and is not any more | out of date, but partial if something still asks for its name, for then npm keeps it, or if it is marked as `extraneous`: npm 10 keeps that entry and npm 11 does not |
 //! | `file:` to a folder | compared, and its own `package.json`; partial if that was not read or has changed, and for version 1 |
 //! | `file:` to an archive, or a folder that was installed as a copy | partial: what it holds is not read |
@@ -94,7 +105,7 @@
 //! | `overrides` of another package, `resolutions` | npm does not read them |
 //! | `name` | compared for members; a folder is found by its path |
 //! | `version` | compared where another package of the repository asks for it; partial if one of a registry does |
-//! | `bundleDependencies` of a package of the repository | does not decide on what a lockfile holds, but for `overrides`: see there. A name that is in no section counts as declared for version 1 only |
+//! | `bundleDependencies` of a package of the repository | does not decide on what a lockfile holds, but for `overrides`: see there. What is in the folder of a member that has some is partial for who reaches it: `npm ci` does not install that. A name that is in no section counts as declared for version 1 only |
 //! | `engines`, `os`, `cpu`, `devEngines` for the runtime | do not decide on what a lockfile holds |
 //! | `packageManager`, `devEngines.packageManager` | another tool than npm: this lockfile is not in force |
 //!
@@ -222,6 +233,11 @@ pub(crate) struct Rest<'m> {
     pub(crate) overrides: &'m [Override],
     /// Whether the members of the workspace are known.
     pub(crate) members_known: bool,
+    /// Whether the project has `packageExtensions`, `patchedDependencies` or a
+    /// `.npm-extension` file, which npm 12 goes by and older versions do not
+    /// know. npm 12 has a version of the lockfile of its own for that, and
+    /// refuses the ones that are read here.
+    pub(crate) is_changed: bool,
     /// The steps that all lockfiles of a snapshot share. Comparing the
     /// overrides takes some.
     pub(crate) work: &'m RefCell<Work>,
@@ -247,7 +263,8 @@ pub(crate) fn occurrence<'m>(
         let mut keys: Vec<&str> = beside.own.values().map(|o| o.key).collect();
         keys.sort_unstable();
         keys.retain(|k| !known.contains(k));
-        let mut state = match rest.members_known {
+        let is_changed = rest.is_changed || beside.is_changed;
+        let mut state = match rest.members_known && !is_changed {
             true => StartsState::Read,
             false => NOT_COMPARED,
         };
@@ -325,7 +342,8 @@ pub(crate) fn occurrence<'m>(
         // npm can refuse the whole file for that: the checksum of one of the two
         // is there, and which one npm has seen decides.
         let addresses = &join.beside.addresses;
-        if addresses.iter().any(|a| a.tells == Tells::Another) {
+        let is_another = addresses.iter().any(|a| a.tells == Tells::Another);
+        if is_another || join.beside.has_wrong_checksum || join.beside.has_lone_checksum {
             state = state.first(NOT_CONFIRMED);
         }
         state = state.first(join.edges(rest));
@@ -584,6 +602,7 @@ impl<'t, 'b> Join<'t, 'b> {
         };
         let mut out = vec![of_all; n];
         for (gaps, state) in [
+            (&self.in_bundling_members(), NOT_COMPARED),
             (&self.for_optional_peers(), NOT_COMPARED),
             (&self.beside.extraneous, NOT_COMPARED),
             (&self.beside.gaps, MISSING),
@@ -598,6 +617,29 @@ impl<'t, 'b> Join<'t, 'b> {
             let lacks = leading_to(n, edges, gaps.iter().copied());
             for (best, _) in out.iter_mut().zip(lacks).filter(|(_, lacks)| *lacks) {
                 *best = best.first(state);
+            }
+        }
+        out
+    }
+
+    /// What is installed in the folder of a package of the repository that names
+    /// packages it brings along, and is not the project. npm takes such a copy
+    /// for one that came with the package, and `npm ci` does not install it.
+    fn in_bundling_members(&self) -> HashSet<u32> {
+        let places = &self.beside.places;
+        let bundling = self.packages.iter();
+        let bundling = bundling.filter(|p| p.bundles && !p.dir.is_empty());
+        let mut within: HashSet<Folder> = bundling.filter_map(|p| places.find(&p.dir)).collect();
+        let mut out = HashSet::new();
+        if within.is_empty() {
+            return out;
+        }
+        for (folder, above) in places.installed() {
+            if within.contains(&above) {
+                within.insert(folder);
+                if let Slot::Entry(n) = places.slot(folder) {
+                    out.insert(n);
+                }
             }
         }
         out
