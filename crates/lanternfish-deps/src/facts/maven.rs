@@ -2,8 +2,9 @@
 //!
 //! What is modelled, from Maven's documented model-building rules:
 //! - **Properties**: `${x}` from the POM and its parent chain (child
-//!   first), the `project.*` / `pom.*` / bare built-ins, `project.parent.*`,
-//!   and CI-friendly `-Dx=y` user properties in `.mvn/maven.config` (which
+//!   first), the `project.*` / `pom.*` built-ins with `project.parent.*`,
+//!   which no property changes, the same by their bare names (`${version}`)
+//!   when no property of the whole chain has the name, and CI-friendly `-Dx=y` user properties in `.mvn/maven.config` (which
 //!   beat POM properties). A property defined nowhere visible is
 //!   `external_property` (it may come from `-D` or `settings.xml`). Every
 //!   substitution is a `property` hop.

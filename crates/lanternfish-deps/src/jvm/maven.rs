@@ -996,7 +996,9 @@ struct Effective<'a> {
     corpus_parent: Option<String>,
     /// What can manage more than `managed` says, because it is not here: a
     /// parent or a BOM, also one that an imported BOM has. Direct entries
-    /// stand above it, and everything that comes later does not.
+    /// stand above it, and everything that comes later does not. (Not above
+    /// one that writes the same name with a property, see [`written_twice`]:
+    /// of a parent that is not here nothing says that it does.)
     open: Option<String>,
     /// The entries whose name is not known, and what it hangs on.
     vague: Vec<(Vague, String)>,
