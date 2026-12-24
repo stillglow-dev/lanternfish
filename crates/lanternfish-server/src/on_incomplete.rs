@@ -18,8 +18,9 @@
 //!   anything else that makes the answer short is, a commit message that
 //!   `read_commit` cut included: its cursor continues the changes. The
 //!   refusal carries the envelope's own `complete`, `truncation_reason`
-//!   kind, `skipped[]` and `index_lag_s` (D41's `Lanternfish` block) and
-//!   nothing else: no row, count, snapshot or cursor. When more than one
+//!   kind, `skipped[]` and `index_lag_s` (D41's `Lanternfish` block), its
+//!   `query_note` (a rule on the query's text alone) and nothing else: no
+//!   row, count, snapshot or cursor. When more than one
 //!   cut shortened the answer, `detail` lists them all.
 //!
 //! - **History search pages** (R130): a page of `search_code`'s history
@@ -323,6 +324,7 @@ pub fn check_page(env: &Value, cont: Option<&Continuation>) -> Result<(), ToolEr
             index_lag_s: env.get("index_lag_s").and_then(Value::as_u64),
         })),
         ..ToolError::new(ErrorCode::Incomplete)
+            .noted(env["query_note"].is_string())
             .detail(format!(
                 "incomplete: {what};{named} on_incomplete is \"error\", so no partial answer is \
                  returned (see skipped)"

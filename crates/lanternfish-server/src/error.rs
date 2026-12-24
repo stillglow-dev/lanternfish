@@ -232,10 +232,24 @@ pub struct ToolError {
     /// other error).
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub incomplete: Option<Box<IncompleteBlock>>,
+    /// The call's text holds U+FFFD: the `query_note` that the refused
+    /// answer would have carried ([`crate::meta::query_note`]). A rule on
+    /// the query as written, never on what the caller can see. A flag, not
+    /// the text, to keep the error small.
+    #[serde(serialize_with = "query_note", skip_serializing_if = "is_false")]
+    pub query_note: bool,
     /// The query parser refused a `rev:` term ([`crate::qs::rev_refusal_with`]
     /// reads this). Never on the wire.
     #[serde(skip)]
     pub rev_term: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
+fn query_note<S: serde::Serializer>(_: &bool, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(crate::meta::QUERY_NOTE)
 }
 
 /// What an `incomplete` error (R92, design `r92-on-incomplete.md` §3)
@@ -267,6 +281,7 @@ impl ToolError {
             reason: None,
             retry_after_ms: None,
             incomplete: None,
+            query_note: false,
             rev_term: false,
         }
     }
@@ -280,6 +295,12 @@ impl ToolError {
     /// Set the hint.
     pub fn hint(mut self, h: impl Into<String>) -> Self {
         self.hint = Some(h.into());
+        self
+    }
+
+    /// Say `query_note` too, when the refused answer has one (`noted`).
+    pub fn noted(mut self, noted: bool) -> Self {
+        self.query_note = noted;
         self
     }
 

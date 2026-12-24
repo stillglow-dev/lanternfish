@@ -495,7 +495,7 @@ pub const LOSSY_NOTE: &str = "bytes that are not valid UTF-8 are shown as U+FFFD
 pub const LOSSY_MARK: &str = " (bytes not valid UTF-8 are shown as U+FFFD)";
 
 /// `query_note` of a query that holds U+FFFD.
-const QUERY_NOTE: &str = "the query holds U+FFFD, the character that stands in shown text for a \
+pub(crate) const QUERY_NOTE: &str = "the query holds U+FFFD, the character that stands in shown text for a \
      byte that is not valid UTF-8; this search was for the character itself. For copied text, \
      search for the part before or after it";
 

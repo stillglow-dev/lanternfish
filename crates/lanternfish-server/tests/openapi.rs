@@ -108,7 +108,8 @@ fn golden_text(name: &str) -> String {
 ///   arm's contract on purpose (`on_incomplete` and the 422 `incomplete`
 ///   error). The default arm is not frozen (D44 item 1), so its pin moves
 ///   only with a recorded decision; this is D97's document, with
-///   `info.version` 0.2.0 (D105) and `query_note` in `ToolAnswer`.
+///   `info.version` 0.2.0 (D105) and `query_note` in `ToolAnswer` and in
+///   the tool error (R212).
 const PRE_R67_OPENAPI_SHA256: [(Arm, &str, &str); 2] = [
     (
         Arm::Deps1,
@@ -123,8 +124,9 @@ const PRE_R67_OPENAPI_SHA256: [(Arm, &str, &str); 2] = [
         // Pre-R67 (and pre-R92): 2a7f43df9bd487ef5c34a0372e3262ee40daa27c58f05d8d91cbb9146dce9dee
         // D97, version 0.1.0: 44426574a074c2a7a7b2af6a2a17fc3d65f65492a7c5b4d637feec3d4aba02aa
         // D105, only info.version moved, to 0.2.0: 241c23cffbc9d831b3d0d03737433852b1055afa9397ecf994a1ab098d2762f9
-        // (then only ToolAnswer's `query_note` was added)
-        "9c2a91f47c6f3e32aff2989718744a7af798fb33e08a024de6abc64d7ecbc9cc",
+        // Then only ToolAnswer's `query_note` was added: 9c2a91f47c6f3e32aff2989718744a7af798fb33e08a024de6abc64d7ecbc9cc
+        // (then only the tool error's `query_note` was added)
+        "f75c0b915fef3b9d938b2277e94345950e2382478e2aec8bd86358132ecf918f",
     ),
 ];
 
@@ -194,13 +196,19 @@ fn each_arms_order_enum_is_the_orders_it_emits() {
 fn tool_answer_documents_query_note_except_on_frozen_arms() {
     for (name, set) in all_toolsets() {
         let doc = describe(&set);
-        let note = &doc["components"]["schemas"]["ToolAnswer"]["properties"]["query_note"];
+        let schemas = &doc["components"]["schemas"];
+        let note = &schemas["ToolAnswer"]["properties"]["query_note"];
         if set.arm().is_frozen() {
             assert!(note.is_null(), "{name}: {note}");
         } else {
             assert_eq!(note["type"], json!("string"), "{name}");
             assert!(note["description"].is_string(), "{name}");
         }
+        // A refusal has it where an answer can be refused as incomplete.
+        let error = &schemas["ToolError"]["properties"];
+        assert!(error["code"].is_object(), "{name}: {error}");
+        let refuses = set.arm().offers_on_incomplete();
+        assert_eq!(error["query_note"].is_object(), refuses, "{name}");
     }
 }
 
