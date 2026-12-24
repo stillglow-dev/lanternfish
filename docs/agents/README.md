@@ -1,6 +1,59 @@
 # Agent kit
 
-These files teach an agent how to use a lanternfish server well. Copy them into your own project or agent setup:
+These files teach an agent how to use a lanternfish server well. In Claude Code, install them as a plugin. For any other agent, copy them by hand.
+
+## Install the Claude Code plugin
+
+The plugin adds both skills below and connects the `lfrg mcp` server. It starts the `lfrg` that is on your `PATH` and holds no address, token or secret: those stay in `lfrg`'s own settings.
+
+1. Install `lfrg` and set it up for your server ([`mcp-clients.md`](mcp-clients.md)), without the `claude mcp add` line. `lfrg whoami` must work before you go on.
+2. If you added the server by hand before, remove that entry, or Claude Code can start the server twice: `claude mcp remove lanternfish`.
+3. Add this repository as a plugin marketplace and install the plugin from it:
+
+```bash
+claude plugin marketplace add stillglow-dev/lanternfish
+claude plugin install lanternfish@lanternfish
+```
+
+4. Start a new session. `/mcp` lists the server as `plugin:lanternfish:lanternfish`, and the skills are `/lanternfish:lanternfish-search` and `/lanternfish:lanternfish-fix-coverage`.
+
+From a checkout, `claude plugin marketplace add ./` in its top directory does the same with your local files.
+
+The plugin has no version number, so each commit that changes it is an update. To get one:
+
+```bash
+claude plugin marketplace update lanternfish
+claude plugin update lanternfish@lanternfish
+```
+
+To uninstall it, and then to forget the marketplace too:
+
+```bash
+claude plugin uninstall lanternfish@lanternfish
+claude plugin marketplace remove lanternfish
+```
+
+This leaves `lfrg` and its settings as they are.
+
+### If the server does not connect
+
+`claude mcp list` shows the state of the server. For the reason, run `lfrg whoami`: it reads the same settings.
+
+| `claude mcp list` says | It means | What to do |
+|---|---|---|
+| `Executable not found in $PATH: "stdio"` | Claude Code did not find `lfrg` (it prints `stdio` in place of the name) | Install `lfrg`, or put its folder on the `PATH` that Claude Code starts with |
+| `Connection closed` | `lfrg` stopped at once, mostly because it has no server or no token | Run `lfrg whoami` and do what it says |
+| `lanternfish: …` | `lfrg` runs, and this is its message | See the troubleshooting table of the operator guide |
+
+After a failure, Claude Code can wait 15 minutes before it starts the server again. To try at once, reconnect it in `/mcp`.
+
+Use `claude mcp add` with the full path from [`mcp-clients.md`](mcp-clients.md) and copy the skills, instead of the plugin, in two cases:
+- Claude Code runs without your shell's `PATH` (a desktop app or an IDE) and does not find `lfrg`.
+- The quick start printed a line that sets `XDG_CONFIG_HOME`. The plugin does not set it, so `lfrg` would read another server's settings.
+
+## The files
+
+To use the kit without the plugin, copy these into your own project or agent setup:
 
 | File | What it is | Where it goes |
 |---|---|---|

@@ -7,6 +7,26 @@ description: Search code across the organisation's repositories and branches wit
 
 The `lanternfish` MCP server is read-only. It answers only over what your token may read.
 
+## When to use it, and when not
+
+Use lanternfish when the answer is not all in the working tree in front of you:
+- the code is in repositories that are not checked out here, or on branches and tags other than the one checked out;
+- you need every match across repositories, or a count per repository, not a sample;
+- the question is where else a file or a snippet occurs.
+
+Use local grep or your editor's search when the question is only about the checkout in front of you. It sees uncommitted and unpushed changes; lanternfish sees only what was pushed and indexed, and can lag behind the code host. For text you just edited, trust the local files. Not every repository has to be indexed: `list_repos` shows the ones you can search.
+
+A local grep never supports a claim about other repositories, and a lanternfish answer never supports one about local changes.
+
+## If the tools are missing or every call fails
+
+The server is the user's own `lfrg` program, started as `lfrg mcp`. If no `search_code` tool is offered, or calls fail to connect, run `lfrg whoami`. It reads the same settings and prints what is wrong:
+- The shell does not find `lfrg`: it is not installed, or not on the `PATH`. Say so.
+- It prints an error (no server, no token, the token was refused, the server cannot be reached): give the user that message as it is.
+- It works: `lfrg` is set up, but this session did not connect. In Claude Code the user can reconnect the server in `/mcp`, or start a new session from a shell that finds `lfrg`.
+
+Do not install or configure `lfrg` unless the user asks, and never ask for a token in the conversation. Say that other repositories were not searched. Do not present a local grep as the answer for them.
+
 ## Every answer: check before you conclude
 
 Each tool answer is an envelope. Before you state a conclusion, read:
