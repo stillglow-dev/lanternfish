@@ -320,7 +320,9 @@ pub struct HardenedFetcher {
 #[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Faults {
-    /// Overrides the probe of an existing mirror (`Some(false)`: names fold).
+    /// Overrides the probe, for a new mirror and an existing one
+    /// (`Some(false)`: names fold, so the mirror is reftable, as on macOS;
+    /// `Some(true)`: they do not, so it is and stays files).
     pub fold_names: Option<bool>,
     pub fail_migrate: bool,
     pub fail_recreate_init: bool,
@@ -1240,6 +1242,8 @@ impl RefFetcher for HardenedFetcher {
         // 2.45+). Probed in the new, empty directory, which has the
         // filesystem (and any `casefold` attribute) the mirror will have.
         let distinct = names_are_distinct(&staging).map_err(|e| io("probing staging", e))?;
+        #[cfg(test)]
+        let distinct = self.faults.fold_names.unwrap_or(distinct);
         let mut init = self.cfg.git.git();
         init.args(["init", "-q", "--bare"]);
         if !distinct {
