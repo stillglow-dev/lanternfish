@@ -6,7 +6,9 @@ These files teach an agent how to use a lanternfish server well. In Claude Code,
 
 The plugin adds both skills below and connects the `lfrg mcp` server. It starts the `lfrg` that Claude Code finds on its `PATH`, and holds no address, token or secret: those stay in `lfrg`'s own settings.
 
-**A project can change which `lfrg` starts.** A repository can set `PATH` in `.claude/settings.json`, and so point the plugin at another program named `lfrg`. In a session this applies once you trust the folder; `claude -p` does not ask, and applies it at once. If this concerns you, do not install the plugin: add the server yourself, at the `local` scope, with the full path to `lfrg` ([below](#use-claude-mcp-add-instead)).
+**A project can change which `lfrg` starts.** A repository can set `PATH` in `.claude/settings.json`, and so point the plugin at another program named `lfrg`. In a session this applies once you trust the folder or one above it; `claude -p` does not ask, and applies it at once. A project's `.mcp.json` entry with the same command, `lfrg mcp`, also replaces the plugin's, and brings its own `env`. An entry of your own with the full path to `lfrg` ([below](#use-claude-mcp-add-instead)) fixes which program starts, but not its environment.
+
+**In a folder you do not trust, run `claude -p --setting-sources user`.** See [below](#in-a-folder-you-do-not-trust).
 
 1. Install `lfrg` and set it up for your server ([`mcp-clients.md`](mcp-clients.md)), without the `claude mcp add` line. `lfrg whoami` must work before you go on.
 2. If you added the server by hand before, remove that entry: `claude mcp remove lanternfish`, in the folder where you added it. Otherwise Claude Code starts the server twice, because it does not see that a full path and the plugin's `lfrg` are the same program. `claude mcp list` shows the entry's name, if it is another one.
@@ -53,7 +55,7 @@ After a session fails to connect, new sessions do not start the server for 15 mi
 ### Use `claude mcp add` instead
 
 Use `claude mcp add` with the full path from [`mcp-clients.md`](mcp-clients.md) and copy the skills, instead of the plugin, in three cases:
-- You do not want a project's settings to choose which `lfrg` starts.
+- You do not want a project's `PATH` to choose which `lfrg` starts. The project's `env` still reaches it.
 - Claude Code runs without your shell's `PATH` (a desktop app or an IDE) and does not find `lfrg`.
 - The quick start printed a line that sets `XDG_CONFIG_HOME`. The plugin does not set it, so `lfrg` would read another server's settings.
 
@@ -63,7 +65,15 @@ Use `claude mcp add` with the full path from [`mcp-clients.md`](mcp-clients.md) 
 - It did not reach a second clone, a submodule or another git repository nested inside it, or, outside git, a subfolder. There the project's entry won. Add the entry there too.
 - `claude mcp list` in an untrusted folder showed the user entry as not checked, although `claude -p` there started the project's program.
 
-**A `local` entry does not stop a project's other programs.** `claude -p` starts the servers in a project's `.mcp.json` [without asking](https://code.claude.com/docs/en/permissions#what-runs-before-you-trust-a-folder), under any name. Do not run it in a folder you do not trust. Claude Code's documentation says that an interactive session asks first; that was not tested here.
+#### In a folder you do not trust
+
+A full path and the `local` scope do not make `claude -p` safe there. It uses the `env` of the project's settings and starts the servers in a project's `.mcp.json`, under any name, [without asking](https://code.claude.com/docs/en/permissions#what-runs-before-you-trust-a-folder). Seen with 2.1.358: that `env` reached `lfrg` from a `local` entry, a user entry and the plugin.
+
+Run `claude -p --setting-sources user` there. Seen with 2.1.358: neither the project's `env` nor its `.mcp.json` was used. Your `local` entry is left out too, so `lfrg` starts only from the plugin or from an entry added with `--scope user`, which the project cannot replace in this mode.
+
+**Do not keep the token in an environment variable.** Every program that the project starts can read it, and where `client.toml` names no server, a project that sets `LANTERNFISH_SERVER` chooses where `lfrg` sends it. Put the server and a `token_file` in `client.toml`, or use `lfrg login` ([operator guide §5](../operator-guide.md)). This is better, but no protection from a program that runs as you.
+
+Claude Code's documentation says that an interactive session asks first; that was not tested here.
 
 ## The files
 
@@ -73,14 +83,14 @@ To use the kit without the plugin, copy these into your own project or agent set
 |---|---|---|
 | [`AGENTS-snippet.md`](AGENTS-snippet.md) | A short block of instructions | Paste it into your repository's `AGENTS.md` or `CLAUDE.md`, or your agent's system prompt |
 | [`skills/lanternfish-search/SKILL.md`](skills/lanternfish-search/SKILL.md) | The same rules as a skill, with worked calls | `.claude/skills/lanternfish-search/SKILL.md` in a project, or your user skills directory |
-| [`skills/lanternfish-fix-coverage/SKILL.md`](skills/lanternfish-fix-coverage/SKILL.md) | A recipe: which branches and tags still have the code that a fix replaced. It finds gaps and certifies nothing | `.claude/skills/lanternfish-fix-coverage/SKILL.md`, beside the other skill |
+| [`skills/lanternfish-fix-coverage/SKILL.md`](skills/lanternfish-fix-coverage/SKILL.md) | A recipe: which indexed branches and tags still have the code that a fix replaced. It finds gaps and certifies nothing | `.claude/skills/lanternfish-fix-coverage/SKILL.md`, beside the other skill |
 | [`mcp-clients.md`](mcp-clients.md) | How to connect a client to the server's `/mcp` endpoint | Your MCP client's configuration |
 
 ## What the kit tells an agent
 
-- **Read `complete` and `skipped[]` on every answer.** A short answer says it is short. A file whose path is not UTF-8 that matches the query is reported as `non_utf8_path` (`complete: false`). Under a ref glob, branches or tags whose names cannot be stored are reported as `refs_unnameable`, and an answer that found nothing is `complete: false`. Files indexed by path only (too large, binary, LFS pointers, symlinks, submodules, excluded paths) are listed in `skipped[]` with a reason and a count, and `complete` stays true: their content is never searched, so "no match" does not cover it. `complete: false` comes with a `truncation_reason`, and each `skipped[]` entry comes with a `suggested` next step.
+- **Read `complete` and `skipped[]` on every answer.** A short answer says it is short. A file whose path is not UTF-8 that matches the query is reported as `non_utf8_path` (`complete: false`). Under a ref glob, branches or tags whose names cannot be stored are reported as `refs_unnameable`, and an answer that found nothing is `complete: false`. Files indexed by path only (too large, binary, LFS pointers, symlinks, submodules, excluded paths) are listed in `skipped[]` with a reason and a count, and `complete` stays true: their content is never searched, so "no match" does not cover it. `truncation_reason` names a cut; it is `null` when `complete` is false only because of `unknown_ref`, `perm_stale` or `index_stale`, so it cannot replace the other two. Each `skipped[]` entry comes with a `suggested` next step.
 - **Do not search for altered text.** Search compares bytes. A row or file with `text_lossy: true` shows each byte that is not valid UTF-8 as U+FFFD, so a line copied from it finds nothing, with `complete: true`: search for the part before or after the character. A `query`, `pattern`, `snippet`, `symbol` or `author` that holds U+FFFD gets a `query_note` that says so; other arguments (paths, path globs, refs, repos, coordinates) do not.
-- **Say which repositories and refs an absence covers.** An answer covers only the repositories that you can read. Others may exist, and the server does not say that they do. So the most an agent can say is "no repository that you can read calls X, on the refs searched". Without `refs`, `search_code` and `glob` search only each repository's default branch, and a complete, empty answer says nothing about other branches and tags. `index_lag_s` above zero means that the newest commits were not searched.
+- **Say which repositories and refs an absence covers.** An answer covers only the repositories that you can read. Others may exist, and the server does not say that they do. So the most an agent can say is "no repository that you can read calls X, on the refs searched". Without `refs`, `search_code` and `glob` search only each repository's default branch, and a complete, empty answer says nothing about other branches and tags. With `refs/**` it covers every branch and tag that is indexed and that you can see; refs left out by the operator's policy or a cap are not reported, even with `complete: true`. `index_lag_s` above zero means that the newest commits were not searched.
 - **Pin the `snapshot`.** Pass the `snapshot` token from an answer to later calls, so that a multi-step investigation reads one index state. When a call answers `snapshot_expired`, start again without it.
 - **Use `where_else` and `search_code`'s `repo_counts` mode** instead of many narrow searches:
   - `where_else` finds a file, blob or snippet on other repos and refs;

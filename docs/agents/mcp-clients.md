@@ -60,7 +60,7 @@ claude mcp add lanternfish -- "$(command -v lfrg)" mcp
 
 With `XDG_CONFIG_HOME` set, `lfrg` reads `$XDG_CONFIG_HOME/lanternfish/client.toml` instead of `~/.config/lanternfish/client.toml`, here and with OIDC: write the file there.
 
-`lfrg` keeps the token off the command line, and any agent can start it, because it reads `client.toml` and not your shell. The environment variables `LANTERNFISH_SERVER` and `LANTERNFISH_TOKEN_FILE` (or `LANTERNFISH_TOKEN`) do the same, but an agent started from an IDE or a desktop app does not see what you exported in a shell, and then `lfrg mcp` stops with `no server`. Where both are set, `--server` and `--token-file` win, then `LANTERNFISH_TOKEN_FILE` and `LANTERNFISH_TOKEN`, then `client.toml`; for the server, `client.toml` comes before `LANTERNFISH_SERVER`.
+`lfrg` keeps the token off the command line, and any agent can start it, because it reads `client.toml` and not your shell. The environment variables `LANTERNFISH_SERVER` and `LANTERNFISH_TOKEN_FILE` (or `LANTERNFISH_TOKEN`) do the same, but an agent started from an IDE or a desktop app does not see what you exported in a shell, and then `lfrg mcp` stops with `no server`. A token in an environment variable can also be read by every program the agent starts, so prefer the file ([why](README.md#in-a-folder-you-do-not-trust)). Where both are set, `--server` and `--token-file` win, then `LANTERNFISH_TOKEN_FILE` and `LANTERNFISH_TOKEN`, then `client.toml`; for the server, `client.toml` comes before `LANTERNFISH_SERVER`.
 
 ## With a static token, as a header
 
