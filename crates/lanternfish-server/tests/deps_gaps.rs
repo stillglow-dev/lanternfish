@@ -53,6 +53,7 @@ enum Want {
 }
 use Want::{Healthy, Not, Parent, Row};
 
+const DYNAMIC: &str = "[project]\nname = \"app\"\ndynamic = [\"dependencies\"]\n";
 const SETTINGS: (&str, &str) = ("settings.gradle", "rootProject.name = 'app'\n");
 const JAVA: &str = "plugins { id 'java' }\n";
 const MORE: (&str, &str) = (
@@ -1029,6 +1030,79 @@ const CASES: &[(&str, &str, Files, Want)] = &[
             ("setup.cfg", "[flake8]\nmax-line-length = 100\n"),
         ],
         Not("pyproject.toml"),
+    ),
+    // Nothing says which tool builds it, and no file read here names a
+    // requirement.
+    (
+        "g/dynamic-bare",
+        "pypi:left",
+        &[("pyproject.toml", DYNAMIC)],
+        Not("pyproject.toml"),
+    ),
+    (
+        "g/dynamic-bare-flake8",
+        "pypi:left",
+        &[
+            ("pyproject.toml", DYNAMIC),
+            ("setup.cfg", "[flake8]\nmax-line-length = 100\n"),
+        ],
+        Not("pyproject.toml"),
+    ),
+    (
+        "g/dynamic-bare-setup-py",
+        "pypi:left",
+        &[
+            ("pyproject.toml", DYNAMIC),
+            ("setup.py", "from setuptools import setup\n\nsetup()\n"),
+        ],
+        Not("pyproject.toml"),
+    ),
+    (
+        "g/dynamic-bare-setup-cfg",
+        "pypi:left",
+        &[
+            ("pyproject.toml", DYNAMIC),
+            ("setup.cfg", "[options]\ninstall_requires =\n    left>=1\n"),
+        ],
+        Row,
+    ),
+    // --- A Pipfile is not read.
+    (
+        "g/pipfile",
+        "pypi:left",
+        &[(
+            "Pipfile",
+            "[[source]]\nurl = \"https://pypi.org/simple\"\nname = \"pypi\"\n\n[packages]\nleft = \"*\"\n",
+        )],
+        Not("Pipfile"),
+    ),
+    (
+        "g/pipfile-group",
+        "pypi:left",
+        &[
+            ("svc/Pipfile", "[docs]\nleft = \"*\"\n"),
+            ("svc/Pipfile.lock", "{}"),
+        ],
+        Not("svc/Pipfile"),
+    ),
+    (
+        "g/pipfile-beside",
+        "pypi:left",
+        &[
+            ("Pipfile", "[dev-packages]\nleft = \"*\"\n"),
+            ("requirements.txt", "right==1.0\n"),
+        ],
+        Not("Pipfile"),
+    ),
+    // It names no package.
+    (
+        "g/pipfile-empty",
+        "pypi:left",
+        &[(
+            "Pipfile",
+            "[packages]\n\n[requires]\npython_version = \"3.12\"\n\n[scripts]\nrun = \"x\"\n",
+        )],
+        Healthy,
     ),
     // Poetry 2 reads what is dynamic from its own tables.
     (
@@ -3215,5 +3289,138 @@ fn an_answer_over_an_older_graph_says_to_rebuild_it() {
         assert!(reasons(&ask(&new, tool, args.clone())).is_empty(), "{tool}");
         let frozen = core_on(f, &old, &["k/healthy"], Arm::Deps1);
         assert!(!ask(&frozen, tool, args).to_string().contains("outdated"));
+    }
+}
+
+/// No parser reads Bazel files, so "no row" says nothing: a question about a
+/// Bazel module is refused, and a claim on one is not settled. The frozen arms
+/// answer as they did.
+#[test]
+fn a_question_about_a_bazel_module_is_refused() {
+    let dir = fixture_dir();
+    let files: Files = &[(
+        "MODULE.bazel",
+        "bazel_dep(name = \"rules_foo\", version = \"1\")\n",
+    )];
+    let f = build(&dir, vec![repo(&dir, "x/bazel", files)]);
+    let c = "bazel:rules_foo";
+    let calls = [
+        ("lf_deps_dependents", json!({"coordinate": c})),
+        ("lf_deps_resolve", json!({"coordinate": c})),
+        ("lf_deps_resolved_versions", json!({"coordinate": c})),
+        (
+            "lf_deps_build_facts",
+            json!({"repo": "x/bazel", "coordinate": c}),
+        ),
+    ];
+    for (tool, args) in &calls {
+        let new = ask(
+            &core_on(&f, &f.graph, &["x/bazel"], Arm::Deps),
+            tool,
+            args.clone(),
+        );
+        assert_eq!(
+            new["err"]["code"],
+            json!("invalid_argument"),
+            "{tool}: {new}"
+        );
+        let text = new["err"].to_string();
+        assert!(text.contains("Bazel files are not read"), "{text}");
+        assert!(text.contains("search_code"), "{text}");
+        // The same for one who sees nothing of it.
+        let none = ask(
+            &core_on(&f, &f.graph, &["x/none"], Arm::Deps),
+            tool,
+            args.clone(),
+        );
+        if args.get("repo").is_none() {
+            assert_eq!(new, none);
+        }
+        let old = ask(
+            &core_on(&f, &f.graph, &["x/bazel"], Arm::Deps1),
+            tool,
+            args.clone(),
+        );
+        assert_eq!(old["ok"]["complete"], json!(true), "{tool}: {old}");
+    }
+    let core = core_on(&f, &f.graph, &["x/bazel"], Arm::Deps);
+    for (kind, subject) in [
+        ("depends_on", json!({"coordinate": c})),
+        ("depends_on", json!({"coordinate": c, "via": "direct"})),
+        ("publishes", json!({"coordinate": c})),
+        (
+            "exposes",
+            json!({"publication": c, "dependency": "npm:left"}),
+        ),
+        (
+            "exposes",
+            json!({"publication": "npm:left", "dependency": c}),
+        ),
+        (
+            "resolved_version_in_range",
+            json!({"coordinate": c, "range": "1"}),
+        ),
+    ] {
+        let args = json!({"claims": [{"repo": "x/bazel", "kind": kind, "subject": subject}]});
+        let a = ask(&core, "verify_claims", args);
+        let r = &a["ok"]["results"][0];
+        assert_eq!(r["verdict"], json!("unverifiable"), "{kind}: {a}");
+    }
+}
+
+/// The version number of a package from git is not judged against a range as
+/// if the registry's package had it: the row stays, and is not certain.
+#[test]
+fn a_package_from_git_is_neither_inside_nor_outside_a_range() {
+    let dir = fixture_dir();
+    let py = "[project]\nname = \"app\"\ndependencies = [\"left>=1\", \"plain\"]\n\n[tool.uv.sources]\nleft = { git = \"https://h.test/o/left\" }\n";
+    let lock = r#"version = 1
+
+[[package]]
+name = "left"
+version = "1.2.0"
+source = { git = "https://h.test/o/left#abc" }
+dependencies = [{ name = "deep" }]
+
+[[package]]
+name = "deep"
+version = "1.2.0"
+source = { git = "https://h.test/o/deep#abc" }
+
+[[package]]
+name = "plain"
+version = "1.2.0"
+source = { registry = "https://pypi.org/simple" }
+"#;
+    let files = [("pyproject.toml", py), ("uv.lock", lock)];
+    let f = build(&dir, vec![repo(&dir, "x/app", &files)]);
+    let core = core_on(&f, &f.graph, &["x/app"], Arm::Deps);
+    for (name, from) in [("left", true), ("deep", true), ("plain", false)] {
+        let c = format!("pypi:{name}");
+        for range in [">=1", ">=2"] {
+            let args = json!({"coordinate": c, "range": range, "outside": true});
+            let a = ask(&core, "lf_deps_resolved_versions", args);
+            assert_eq!(a["ok"]["complete"], json!(true), "{a}");
+            let rows = &a["ok"]["results"]["rows"];
+            let want = match (from, range) {
+                (true, _) => "maybe",
+                (false, ">=1") => "inside",
+                (false, _) => "outside",
+            };
+            assert_eq!(rows[want], json!(1), "{name} {range}: {a}");
+            assert_eq!(a.to_string().contains("git+https://h.test/o/"), from, "{a}");
+
+            let args = json!({"coordinate": c, "version_range": range, "include_transitive": true});
+            let a = ask(&core, "lf_deps_dependents", args);
+            let row = &a["ok"]["results"]["results"][0];
+            assert_eq!(row.is_null(), !from && range == ">=2", "{a}");
+            if from {
+                assert_eq!(row["version_unknown"], json!(true), "{a}");
+                assert_eq!(
+                    row["locked"][0]["value"],
+                    json!(format!("1.2.0 @ git+https://h.test/o/{name}#abc"))
+                );
+            }
+        }
     }
 }

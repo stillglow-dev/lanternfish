@@ -4,7 +4,7 @@
 use super::agreement::snapshot_report;
 use super::eco::resolve_snapshot;
 use super::{CheckKind, Fact, ModuleFacts, Role, Slot, ValueKind};
-use crate::model::{Ecosystem, SnapshotId};
+use crate::model::{Ecosystem, Resolution, SnapshotId};
 
 fn snap() -> SnapshotId {
     SnapshotId {
@@ -966,4 +966,404 @@ fn an_override_of_a_pnpm_workspace_is_told() {
             assert_eq!(has_note(f, "override "), told, "{key} {extra}");
         }
     }
+}
+
+/// The value of the build of the one fact on `name`, and what its check says.
+fn build_of(files: &[(&str, &str)], name: &str) -> (Option<String>, ValueKind, CheckKind) {
+    let (all, _) = facts_of(files);
+    let mut of = all.iter().flat_map(|(_, m)| &m.facts);
+    let f = of.find(|f| f.name == name);
+    let f = f.unwrap_or_else(|| panic!("no fact {name}"));
+    let (v, k) = value(f, Slot::Build);
+    (v, k, f.check)
+}
+
+const UV_PLACES: &str = r#"version = 1
+revision = 3
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [{ name = "left" }, { name = "plain" }, { name = "torch" }]
+
+[[package]]
+name = "left"
+version = "1.2.0"
+source = { git = "https://h.test/o/left?rev=main#0123abc" }
+dependencies = [{ name = "deep" }, { name = "tar" }, { name = "wheel-file" }]
+
+[[package]]
+name = "deep"
+version = "4.17.0"
+source = { git = "ssh://git@h.test/o/deep#4567def" }
+
+[[package]]
+name = "tar"
+version = "2.0"
+source = { url = "https://h.test/tar-2.0.tar.gz" }
+
+[[package]]
+name = "wheel-file"
+version = "3.0"
+source = { path = "dist/wheel_file-3.0-py3-none-any.whl" }
+
+[[package]]
+name = "plain"
+version = "5.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "torch"
+version = "2.5.0"
+source = { registry = "https://index.h.test/cpu" }
+"#;
+
+/// A package that a lockfile takes from a URL or a path says so with its
+/// version, and one of a registry, also of another index, is a plain version.
+#[test]
+fn a_locked_package_carries_its_place() {
+    let py = "[project]\nname = \"app\"\ndependencies = [\"left>=1\", \"plain\", \"torch\"]\n\n[tool.uv.sources]\nleft = { git = \"https://h.test/o/left\", rev = \"main\" }\ntorch = { index = \"cpu\" }\n";
+    let uv = [("pyproject.toml", py), ("uv.lock", UV_PLACES)];
+    let poetry = r#"[[package]]
+name = "left"
+version = "1.2.0"
+
+[package.source]
+type = "git"
+url = "https://h.test/o/left"
+reference = "main"
+resolved_reference = "0123abc"
+
+[[package]]
+name = "deep"
+version = "4.17.0"
+
+[package.source]
+type = "url"
+url = "https://h.test/deep.whl"
+
+[[package]]
+name = "local-file"
+version = "3.0"
+
+[package.source]
+type = "file"
+url = "dist/local.whl"
+
+[[package]]
+name = "plain"
+version = "5.0"
+
+[[package]]
+name = "torch"
+version = "2.5.0"
+
+[package.source]
+type = "legacy"
+url = "https://index.h.test/cpu"
+reference = "cpu"
+
+[metadata]
+lock-version = "2.1"
+"#;
+    let py = "[tool.poetry]\nname = \"app\"\n\n[tool.poetry.dependencies]\nleft = { git = \"https://h.test/o/left\", branch = \"main\" }\nplain = \"^5\"\ntorch = { version = \"^2\", source = \"cpu\" }\n";
+    let poetry = [("pyproject.toml", py), ("poetry.lock", poetry)];
+    for (files, name, want) in [
+        (
+            &uv,
+            "left",
+            "1.2.0 @ git+https://h.test/o/left?rev=main#0123abc",
+        ),
+        (&uv, "deep", "4.17.0 @ git+ssh://git@h.test/o/deep#4567def"),
+        (&uv, "tar", "2.0 @ https://h.test/tar-2.0.tar.gz"),
+        (
+            &uv,
+            "wheel-file",
+            "3.0 @ dist/wheel_file-3.0-py3-none-any.whl",
+        ),
+        (&uv, "plain", "5.0"),
+        (&uv, "torch", "2.5.0"),
+        (&poetry, "left", "1.2.0 @ git+https://h.test/o/left@0123abc"),
+        (&poetry, "deep", "4.17.0 @ https://h.test/deep.whl"),
+        (&poetry, "local-file", "3.0 @ dist/local.whl"),
+        (&poetry, "plain", "5.0"),
+        (&poetry, "torch", "2.5.0"),
+    ] {
+        let (v, k, check) = build_of(files, name);
+        assert_eq!((v.as_deref(), k), (Some(want), ValueKind::Exact), "{name}");
+        // It is not compared with what a registry has.
+        let range = crate::version::parse_range(Ecosystem::Pypi, ">=1").unwrap();
+        let bucket = super::serve::bucket(Ecosystem::Pypi, "exact", v.as_deref(), &range);
+        let own = want.contains(" @ ");
+        assert_eq!(bucket, if own { "maybe" } else { "inside" }, "{name}");
+        if own {
+            assert!(matches!(
+                check,
+                CheckKind::LockUnchecked | CheckKind::LockOnly
+            ));
+        }
+    }
+}
+
+/// Without a lockfile the declaration says where uv takes the package from.
+#[test]
+fn a_uv_source_is_part_of_the_requirement() {
+    let of = |sources: &str| {
+        let py = format!(
+            "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n\n[tool.uv.sources]\n{sources}\n"
+        );
+        let s = crate::snapshot_from_files(&snap(), &[("pyproject.toml", &py)]);
+        let mut rows = s.output.dependencies.iter();
+        let d = rows.find(|d| d.coordinate.name == "left").unwrap().clone();
+        assert!(rows.next().is_none());
+        d
+    };
+    for (sources, raw, reason) in [
+        (
+            "Left = { git = \"https://h.test/o/left\", tag = \"v1\" }",
+            ">=1 @ git+https://h.test/o/left@v1",
+            Some("git dependency: https://h.test/o/left"),
+        ),
+        (
+            "left = { url = \"https://h.test/left.whl\" }",
+            ">=1 @ https://h.test/left.whl",
+            Some("direct URL dependency: https://h.test/left.whl"),
+        ),
+        // Only on one platform: elsewhere it is the one of the registry.
+        (
+            "left = { git = \"https://h.test/o/left\", marker = \"sys_platform == 'win32'\" }",
+            ">=1 @ git+https://h.test/o/left || >=1",
+            Some("git dependency: https://h.test/o/left"),
+        ),
+        (
+            "left = [\n  { index = \"cpu\", marker = \"sys_platform == 'win32'\" },\n  { git = \"https://h.test/o/left\", marker = \"sys_platform != 'win32'\" },\n]",
+            ">=1 @ git+https://h.test/o/left || >=1",
+            Some("git dependency: https://h.test/o/left"),
+        ),
+        // These say nothing of another place.
+        ("left = { index = \"cpu\" }", ">=1", None),
+        ("left = { workspace = true }", ">=1", None),
+        ("other = { git = \"https://h.test/o/left\" }", ">=1", None),
+    ] {
+        let d = of(sources);
+        assert_eq!(d.constraint.as_ref().unwrap().raw, raw, "{sources}");
+        assert_eq!(d.constraint.unwrap().parsed, reason.is_none(), "{sources}");
+        match (d.target, reason) {
+            (Resolution::Pending, None) => {}
+            (Resolution::Unresolved { reason: r }, Some(want)) => assert_eq!(r, want),
+            (t, _) => panic!("{sources}: {t:?}"),
+        }
+    }
+    let d = of("left = { path = \"../left\", editable = true }");
+    assert_eq!(d.constraint.unwrap().raw, ">=1 @ ../left");
+    assert!(matches!(d.target, Resolution::Unresolved { .. }));
+}
+
+/// A workspace hands its sources down to its members, and to no project that
+/// is none; a member that names a source itself has its own.
+#[test]
+fn the_sources_of_a_uv_workspace_are_those_of_its_members() {
+    let root = "[project]\nname = \"app\"\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\nexclude = [\"packages/out\"]\n\n[tool.uv.sources]\nleft = { git = \"https://h.test/o/left\" }\nnear = { path = \"vendor/near\" }\n";
+    let member = "[project]\nname = \"m\"\ndependencies = [\"left>=1\", \"near>=2\"]\n";
+    let own = format!("{member}\n[tool.uv.sources]\nleft = {{ index = \"x\" }}\n");
+    let s = crate::snapshot_from_files(
+        &snap(),
+        &[
+            ("pyproject.toml", root),
+            ("packages/a/pyproject.toml", member),
+            ("packages/own/pyproject.toml", &own),
+            ("packages/out/pyproject.toml", member),
+            ("tools/b/pyproject.toml", member),
+            ("vendor/near/pyproject.toml", "[project]\nname = \"near\"\n"),
+        ],
+    );
+    let row = |dir: &str, name: &str| {
+        let path = format!("{dir}/pyproject.toml");
+        let mut all = s.output.dependencies.iter();
+        all.find(|d| d.provenance.path == path && d.coordinate.name == name)
+            .unwrap_or_else(|| panic!("{dir} {name}"))
+    };
+    let raw = |dir: &str| row(dir, "left").constraint.as_ref().unwrap().raw.clone();
+    assert_eq!(raw("packages/a"), ">=1 @ git+https://h.test/o/left");
+    for dir in ["packages/own", "packages/out", "tools/b"] {
+        assert_eq!(raw(dir), ">=1", "{dir}");
+    }
+    // A project of the snapshot is found, and keeps its range.
+    let near = row("packages/a", "near");
+    assert!(
+        matches!(near.target, Resolution::InternalResolved { .. }),
+        "{near:?}"
+    );
+    assert_eq!(near.constraint.as_ref().unwrap().raw, ">=2");
+}
+
+/// Of two locked versions of one package the one that cannot be compared is
+/// not left out.
+#[test]
+fn a_fork_from_git_is_not_left_out_for_the_one_that_fits() {
+    let lock = "version = 1\n\n[[package]]\nname = \"left\"\nversion = \"1.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n\n[[package]]\nname = \"left\"\nversion = \"1.2\"\nsource = { git = \"https://h.test/o/left#a\" }\n";
+    let py = "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n";
+    let (v, k, check) = build_of(&[("pyproject.toml", py), ("uv.lock", lock)], "left");
+    let want = "1.0 || 1.2 @ git+https://h.test/o/left#a";
+    assert_eq!((v.as_deref(), k), (Some(want), ValueKind::Range));
+    assert_eq!(check, CheckKind::LockUnchecked);
+}
+
+/// A `replace` counts for an `// indirect` requirement as for a direct one.
+#[test]
+fn a_replace_counts_for_an_indirect_requirement() {
+    let work = "go 1.22\n\nuse ./m\n\nreplace example.test/y => example.test/w v3.0.0\n";
+    for (replace, work, want, note) in [
+        (
+            "replace example.test/y => example.test/z v1.1.0",
+            None,
+            (Some("example.test/z@v1.1.0"), ValueKind::Exact),
+            Some("replaced_by example.test/z"),
+        ),
+        (
+            "replace example.test/y v1.0.0 => example.test/y v1.0.1",
+            None,
+            (Some("example.test/y@v1.0.1"), ValueKind::Exact),
+            Some("replaced_by example.test/y"),
+        ),
+        (
+            "replace example.test/y => ../y",
+            None,
+            (None, ValueKind::Unresolved),
+            Some("replaced_by ../y"),
+        ),
+        // For another version it says nothing.
+        (
+            "replace example.test/y v0.9.0 => ../y",
+            None,
+            (Some("v1.0.0"), ValueKind::Exact),
+            None,
+        ),
+        // The one of a go.work wins.
+        (
+            "replace example.test/y => ../y",
+            Some(work),
+            (Some("example.test/w@v3.0.0"), ValueKind::Exact),
+            Some("replaced_by example.test/w"),
+        ),
+        (
+            "replace example.test/y v1.0.0 => ../y",
+            Some("go 1.22\n\nuse ./m\n"),
+            (None, ValueKind::Unresolved),
+            Some("go_work_replace_uncertain"),
+        ),
+    ] {
+        let of = |mark: &str| {
+            let gomod = format!(
+                "module example.test/m\n\ngo 1.22\n\nrequire example.test/y v1.0.0{mark}\n\n{replace}\n"
+            );
+            let mut files = vec![("m/go.mod", gomod.as_str())];
+            files.extend(work.map(|w| ("go.work", w)));
+            fact(&facts_of(&files).0, "m/go.mod", "example.test/y", 0).clone()
+        };
+        let (direct, indirect) = (of(""), of(" // indirect"));
+        for (f, role) in [(&direct, Role::Direct), (&indirect, Role::LockOnly)] {
+            let (v, k) = value(f, Slot::Build);
+            assert_eq!((v.as_deref(), k), want, "{role:?} {replace}");
+            assert_eq!(f.role, role);
+            match note {
+                Some(n) => assert!(has_note(f, n), "{role:?} {replace}: {:?}", f.notes),
+                None => assert!(!has_note(f, "replaced_by"), "{role:?} {replace}"),
+            }
+        }
+        if note.is_some() {
+            assert_eq!(
+                value(&indirect, Slot::Declared),
+                value(&direct, Slot::Declared)
+            );
+        }
+    }
+}
+
+/// A lockfile in a format that is not known gives no version, and the module
+/// says that there is one which was not read.
+#[test]
+fn a_lockfile_of_an_unknown_format_is_not_read() {
+    let py = "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n";
+    let uv = |head: &str| {
+        format!(
+            "{head}[[package]]\nname = \"left\"\nversion = \"1.2.0\"\nsource = {{ registry = \"https://pypi.org/simple\" }}\n"
+        )
+    };
+    let poetry = |tail: &str| {
+        format!("[[package]]\nname = \"left\"\nversion = \"1.2.0\"\n\n[metadata]\n{tail}")
+    };
+    let cs = "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"Left\" Version=\"1.0.0\" /></ItemGroup></Project>";
+    let nuget = |head: &str| {
+        format!(
+            r#"{{{head}"dependencies": {{"net8.0": {{"Left": {{"type": "Direct", "resolved": "1.2.0"}}}}}}}}"#
+        )
+    };
+    let three = r#"{"version": 3, "net8.0": {"framework": "net8.0", "dependencies": {"Left": {"type": "Direct", "resolved": "1.2.0"}}}}"#;
+    for (lock, text, known) in [
+        ("uv.lock", uv("version = 1\n\n"), true),
+        ("uv.lock", uv("version = 1\nrevision = 99\n\n"), true),
+        ("uv.lock", uv("version = 2\n\n"), false),
+        ("uv.lock", uv(""), false),
+        ("poetry.lock", poetry("content-hash = \"x\"\n"), true),
+        ("poetry.lock", poetry("lock-version = \"1.1\"\n"), true),
+        ("poetry.lock", poetry("lock-version = \"2.1\"\n"), true),
+        ("poetry.lock", poetry("lock-version = \"2.2\"\n"), false),
+        ("poetry.lock", poetry("lock-version = \"3.0\"\n"), false),
+        ("packages.lock.json", nuget("\"version\": 1, "), true),
+        ("packages.lock.json", nuget("\"version\": 2, "), true),
+        ("packages.lock.json", nuget("\"version\": 4, "), false),
+        ("packages.lock.json", nuget(""), false),
+        ("packages.lock.json", three.to_string(), false),
+    ] {
+        let manifest = match lock {
+            "packages.lock.json" => ("App.csproj", cs),
+            _ => ("pyproject.toml", py),
+        };
+        let files = [manifest, (lock, text.as_str())];
+        let (all, s) = facts_of(&files);
+        let f = fact(&all, manifest.0, "left", 0);
+        let of = value(f, Slot::Build).0;
+        assert_eq!(of.as_deref() == Some("1.2.0"), known, "{text}: {of:?}");
+        assert_eq!(f.check == CheckKind::LockUnparsed, !known, "{text}");
+        let unread = format!("lock_unparsed {lock}");
+        assert_eq!(all[0].1.reasons == [unread], !known, "{text}");
+        let note = |d: &&crate::model::Diagnostic| d.message.contains("format that is not known");
+        assert_eq!(
+            s.output.diagnostics.iter().any(|d| note(&d)),
+            !known,
+            "{text}"
+        );
+    }
+}
+
+/// The time goes by the length of the files: twice as much of each takes
+/// about twice as long.
+#[test]
+fn places_and_replaces_are_looked_up_in_linear_time() {
+    let time = |n: usize| {
+        let names: Vec<String> = (0..n).map(|i| format!("p{i}")).collect();
+        let list = |f: &dyn Fn(&String) -> String| names.iter().map(f).collect::<String>();
+        let py = format!(
+            "[project]\nname = \"app\"\ndependencies = [\n{}]\n\n[tool.uv.sources]\n{}",
+            list(&|p| format!("  \"{p}>=1\",\n")),
+            list(&|p| format!("{p} = {{ git = \"https://h.test/{p}\" }}\n")),
+        );
+        let gomod = format!(
+            "module m\n\ngo 1.22\n\nrequire (\n{})\n\nreplace (\n{})\n",
+            list(&|p| format!("\th.test/{p} v1.0.0 // indirect\n")),
+            list(&|p| format!("\th.test/{p} => h.test/x{p} v1.0.0\n")),
+        );
+        let files = [("pyproject.toml", py.as_str()), ("go.mod", gomod.as_str())];
+        let once = || {
+            let at = std::time::Instant::now();
+            let (all, _) = facts_of(&files);
+            assert!(all.iter().map(|(_, m)| m.facts.len()).sum::<usize>() >= 2 * n);
+            at.elapsed()
+        };
+        (0..3).map(|_| once()).min().unwrap()
+    };
+    let (one, two) = (time(3000), time(6000));
+    assert!(two < one * 4, "{one:?}, then {two:?}");
 }

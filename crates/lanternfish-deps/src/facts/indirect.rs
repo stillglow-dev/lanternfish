@@ -15,7 +15,7 @@
 //! | Maven | never (a POM names direct dependencies, and a parent more) |
 //! | Gradle | a lockfile in force covers every declared dependency |
 //! | Go | `go.mod` says go 1.17 or later, outside a `go.work` |
-//! | PyPI | every file that declares is locked: a manifest by a `uv.lock` or `poetry.lock` that lists every package it declares, a requirements file by being compiled |
+//! | PyPI | every file that declares is locked: a manifest by a `uv.lock` or `poetry.lock` that lists every package it declares, its build requirements too, a requirements file by being compiled |
 //! | NuGet | `packages.lock.json` lists every declared package, or only `packages.config` declares |
 //!
 //! A module that declares nothing has nothing indirect, and one with a
@@ -102,7 +102,7 @@ pub(super) fn ecosystem_of(path: &str) -> Option<Ecosystem> {
         "package.json" | "pnpm-workspace.yaml" | ".yarnrc.yml" => return Some(Ecosystem::Npm),
         "go.mod" | "go.work" => return Some(Ecosystem::Go),
         "Cargo.toml" => return Some(Ecosystem::Cargo),
-        "pyproject.toml" | "setup.cfg" | "setup.py" => return Some(Ecosystem::Pypi),
+        "pyproject.toml" | "setup.cfg" | "setup.py" | "Pipfile" => return Some(Ecosystem::Pypi),
         "pom.xml" | "gradle.properties" | "gradle.lockfile" | "buildscript-gradle.lockfile" => {
             return Some(Ecosystem::Maven);
         }
@@ -296,6 +296,17 @@ pub(super) fn refs_of(
 /// The modules of `q` that `vis` sees whose indirect packages the graph
 /// does not hold in full.
 pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread> {
+    find(conn, q, vis, false)
+}
+
+/// Those of [`unread`] that have a lockfile, so that the source lists indirect
+/// packages which the graph does not hold: for an answer that takes what the
+/// graph holds of them without being asked for all of them.
+pub fn unread_locks(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread> {
+    find(conn, q, vis, true)
+}
+
+fn find(conn: &Connection, q: &Query<'_>, vis: &Visible, locks_only: bool) -> Result<Unread> {
     let refs = refs_of(conn, q, vis)?;
     let facts = super::store::has_build_facts(conn);
     let eco = q.ecosystem.map(Ecosystem::as_str);
@@ -358,6 +369,9 @@ pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread>
             let Some(gap) = module_unread(conn, &shared, m, &mods, &notes, facts)? else {
                 continue;
             };
+            if locks_only && gap == Gap::NoLock {
+                continue;
+            }
             add(m.ecosystem, 1);
             match gap {
                 Gap::Locked => out.locked += 1,
@@ -365,7 +379,7 @@ pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread>
                 Gap::NoLock => {}
             }
         }
-        for ((ecosystem, _), n) in unclaimed(q, &mods, &notes) {
+        for ((ecosystem, _), n) in unclaimed(q, &mods, &notes, locks_only) {
             add(ecosystem, n);
             out.unclaimed += n;
         }
@@ -381,11 +395,13 @@ pub(super) fn is_folder(module: &str, path: &str) -> bool {
 
 /// The dependency files of one snapshot that were not read and belong to
 /// no module, by ecosystem and folder: one per manifest, and one for a
-/// folder with other files only.
+/// folder with other files only. With `locks_only`, the folders with a
+/// lockfile, each of them once.
 fn unclaimed<'n>(
     q: &Query<'_>,
     mods: &[Module],
     notes: &'n Notes,
+    locks_only: bool,
 ) -> BTreeMap<(Ecosystem, &'n str), u64> {
     let mut manifests: BTreeMap<(Ecosystem, &str), u64> = BTreeMap::new();
     let mut own: HashSet<(Ecosystem, &str)> = HashSet::new();
@@ -398,6 +414,9 @@ fn unclaimed<'n>(
     for p in notes.cut.all.union(&notes.open.all) {
         step(1);
         let Some(e) = ecosystem_of(p) else { continue };
+        if locks_only && !is_lockfile(e, p) {
+            continue;
+        }
         let folder = home(e, p);
         let wanted = match q.module {
             Some(w) => w == p || is_folder(w, folder),
@@ -702,8 +721,7 @@ fn file_rows(conn: &Connection, m: &Module) -> Result<BTreeMap<String, FileRows>
 
 /// Whether the lockfile or compiled file `lock` lists every package the
 /// files `declaring` of `m` declare. Left out: a project of the same
-/// snapshot, whose packages the lockfile lists instead of itself, and the
-/// build requirements of a Python manifest, which no lockfile records.
+/// snapshot, whose packages the lockfile lists instead of itself.
 fn covers(
     conn: &Connection,
     shared: &Shared<'_>,
@@ -715,7 +733,6 @@ fn covers(
     let mut st = conn.prepare_cached(
         "SELECT DISTINCT path, name, raw_name FROM dependency
           WHERE module_id = ?1 AND source != 'locked'
-            AND NOT (ecosystem = 'pypi' AND scope = 'build')
             AND NOT (res_via = 'parser' AND constraint_raw IS NULL
                      AND res_kind = 'internal-resolved')
             AND name NOT IN (SELECT name FROM dependency WHERE module_id = ?1 AND path = ?2)",
@@ -741,12 +758,12 @@ fn covers(
 }
 
 /// Every declaring file is locked. A `uv.lock` or `poetry.lock` that lists
-/// every package the manifests declare counts for all of them, although it
-/// does not record what the build requirements (`[build-system] requires`)
-/// pull in. Without one those count like any other declaration: a manifest
-/// that names only them can still leave its dependencies to the build
-/// (`dynamic`), which has no row. That is also why a compiled requirements
-/// file never counts for a manifest.
+/// every package the manifests declare counts for all of them. It does not
+/// record the build requirements (`[build-system] requires`) as such, nor
+/// what they pull in, so it has to list them for another reason (a dependency
+/// group with the same package). A manifest that names only them can still
+/// leave its dependencies to the build (`dynamic`), which has no row. That is
+/// also why a compiled requirements file never counts for a manifest.
 fn python_locked(
     conn: &Connection,
     shared: &Shared<'_>,
@@ -930,6 +947,7 @@ mod tests {
             "setup.py",
             "uv.lock",
             "poetry.lock",
+            "Pipfile",
             "requirements-dev.txt",
             "requirements/base.in",
             "App.csproj",
@@ -1044,7 +1062,7 @@ mod tests {
                 assert!(mods.iter().all(|m| notes.cut.any_of(m)));
                 assert!(mods.iter().all(|m| notes.open.any_of(m)));
                 assert!(!mods.iter().any(|m| notes.computed.any_of(m)));
-                assert!(unclaimed(&Query::default(), &mods, &notes).is_empty());
+                assert!(unclaimed(&Query::default(), &mods, &notes, false).is_empty());
             })
         };
         let (one, two) = (steps(1000), steps(2000));

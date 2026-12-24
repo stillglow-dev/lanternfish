@@ -62,15 +62,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use crate::globs::{MAX_STEPS, Selection, Work, parts};
 use crate::members::{Members, Syntax, Workspace};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic,
     Ecosystem, Module, ModuleIdx, ModuleRole, Provenance, Publication, Resolution, Scope, Severity,
-    computed_name, not_in_full,
+    computed_name, not_in_full, unknown_lock,
 };
 use crate::parser::{
     EcosystemParser, FileKind, FileRequest, Limits, ParseInput, ParseOutput, ParserGroup,
-    SourceFile, basename, classify_role, dirname,
+    SourceFile, basename, classify_role, dirname, ups,
 };
 use crate::work::step;
 
@@ -118,7 +119,7 @@ impl EcosystemParser for PythonDotnetParser {
             .filter_map(|p| {
                 let b = basename(p);
                 let kind = match b {
-                    "pyproject.toml" | "setup.cfg" | "setup.py" | "packages.config" => {
+                    "pyproject.toml" | "setup.cfg" | "setup.py" | "packages.config" | "Pipfile" => {
                         FileKind::Manifest
                     }
                     "poetry.lock" | "uv.lock" | "packages.lock.json" => FileKind::Lockfile,
@@ -293,6 +294,16 @@ impl<'l> Out<'l> {
                 message,
             });
         }
+    }
+
+    /// A lockfile that parses and whose format is of a version that is not
+    /// known. Nothing is taken from it.
+    fn unknown_lock(&mut self, f: &SourceFile, line: Option<u32>, version: &str) {
+        self.warn(
+            f.at(line),
+            DiagCode::ParseError,
+            unknown_lock::note(version),
+        );
     }
 
     fn info(&mut self, prov: Provenance, code: DiagCode, msg: impl Into<String>) {
@@ -507,6 +518,9 @@ struct RawDep {
     url: Option<String>,
     /// Local path, relative to the declaring file's directory.
     path: Option<String>,
+    /// The constraint with the places that `[tool.uv.sources]` names, when
+    /// it takes the package from elsewhere than a registry.
+    sourced: Option<String>,
     scope: Scope,
     line: u32,
     /// Poetry constraint grammar.
@@ -523,6 +537,7 @@ impl RawDep {
             spec: None,
             url: None,
             path: None,
+            sourced: None,
             scope,
             line,
             poetry: false,
@@ -536,6 +551,7 @@ impl RawDep {
             spec: r.spec,
             url: r.url,
             path: None,
+            sourced: None,
             scope,
             line,
             poetry: false,
@@ -610,6 +626,17 @@ struct PyDraft<'f> {
     locks: Vec<&'f SourceFile>,
 }
 
+impl PyDraft<'_> {
+    fn is_empty(&self) -> bool {
+        self.pyproject
+            .or(self.setup_cfg)
+            .or(self.setup_py)
+            .is_none()
+            && self.reqs.is_empty()
+            && self.locks.is_empty()
+    }
+}
+
 #[derive(Debug)]
 struct NameFact<'f> {
     name: String,
@@ -658,10 +685,14 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
             "setup.cfg" => d.setup_cfg = Some(f),
             "setup.py" => d.setup_py = Some(f),
             "uv.lock" | "poetry.lock" => d.locks.push(f),
+            // Its packages are not read. A folder with nothing else has no
+            // module, so the note is all there is to say so.
+            "Pipfile" => note_pipfile(f, out),
             _ if is_requirements(&f.path) => d.reqs.push(f),
             _ => {}
         }
     }
+    drafts.retain(|_, d| !d.is_empty());
 
     let read: HashSet<&str> = drafts
         .values()
@@ -670,6 +701,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
     // Phase 1: read each module's manifests, create modules and publications.
     let mut dir_modules: HashMap<String, PyModuleInfo> = HashMap::new();
     let mut pending: Vec<(PyModuleInfo, Vec<FileDeps<'_>>)> = Vec::new();
+    let mut sources: HashMap<String, UvSources> = HashMap::new();
     let mut found: Vec<(&SourceFile, u32, Workspace<'_>)> = Vec::new();
     for (dir, d) in &drafts {
         let mut names: Vec<NameFact<'_>> = Vec::new();
@@ -679,6 +711,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
             if let Some(text) = text_of(f, out) {
                 fixed = Fixed::of(text, out.limits.max_nesting);
                 found.extend(python_workspaces(f, text, out.limits));
+                sources.extend(UvSources::of(text, out.limits).map(|s| (dir.clone(), s)));
                 let (project, poetry) = {
                     let setup = setup_declares(text, d, out.limits);
                     parse_pyproject(f, text, setup, &read, out)
@@ -771,6 +804,10 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
     }
 
     note_python_members(found, files, symlinks, out);
+    if !sources.is_empty() {
+        let max = out.limits.max_facts_per_file;
+        apply_uv_sources(&sources, &mut pending, max);
+    }
 
     // Phase 2: declared dependencies (path deps resolve against phase 1).
     for (info, decls) in &pending {
@@ -847,6 +884,10 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
             }
             let (root, errs) = toml_lite::parse(text, out.limits.max_nesting);
             report_toml_errors(out, f, &errs);
+            if let Some((line, version)) = unknown_py_lock(&f.path, &root) {
+                out.unknown_lock(f, line, &version);
+                continue;
+            }
             let pkgs = if basename(&f.path) == "uv.lock" {
                 uv_packages(&root)
             } else {
@@ -857,14 +898,229 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
     }
 }
 
+/// The version of a `uv.lock` or `poetry.lock` whose format is not known, and
+/// its line. A `uv.lock` always has a version (its `revision` only adds to
+/// what an older uv reads); a `poetry.lock` of an early Poetry has none, and
+/// what Poetry says of a newer minor version is that it may not be compatible.
+fn unknown_py_lock(path: &str, root: &toml_lite::Value) -> Option<(Option<u32>, String)> {
+    let text = |v: &toml_lite::Value| match v {
+        toml_lite::Value::Str(s, _) | toml_lite::Value::Other(s, _) => s.clone(),
+        _ => String::new(),
+    };
+    let (v, known): (_, &[&str]) = if basename(path) == "uv.lock" {
+        (root.get("version"), &["1"])
+    } else {
+        let v = root.path(&["metadata", "lock-version"])?;
+        (Some(v), &["1", "1.0", "1.1", "2", "2.0", "2.1"])
+    };
+    // A file without anything in it lists nothing, whatever its version.
+    if v.is_none() && root.get("package").is_none() {
+        return None;
+    }
+    let version = v.map(text).unwrap_or_default();
+    (!known.contains(&version.as_str())).then(|| (v.map(toml_lite::Value::line), version))
+}
+
+/// Note a Pipfile that declares something: a table other than those that
+/// configure Pipenv is a group of packages.
+fn note_pipfile(f: &SourceFile, out: &mut Out<'_>) {
+    let Some(text) = text_of(f, out) else { return };
+    let (root, errs) = toml_lite::parse(text, out.limits.max_nesting);
+    report_toml_errors(out, f, &errs);
+    let group = |(k, v): &&(String, toml_lite::Value)| {
+        !matches!(k.as_str(), "requires" | "scripts" | "pipenv")
+            && v.as_table().is_some_and(|t| !t.is_empty())
+    };
+    if let Some((_, v)) = root.as_table().unwrap_or(&[]).iter().find(group) {
+        out.info(
+            f.at(Some(v.line())),
+            DiagCode::UnevaluatedExpression,
+            not_in_full::SECTION,
+        );
+    }
+}
+
+/// Most places of one package that a constraint names, and most characters
+/// of one: every requirement of the package repeats them.
+const MAX_SOURCES: usize = 4;
+const MAX_PLACE: usize = 300;
+
+/// Where uv takes a package from, when that is not a registry.
+#[derive(Debug, Default)]
+struct UvSource {
+    /// Every place, as text.
+    places: Vec<String>,
+    /// The first of them, when it is a URL (`git+` before one of git).
+    url: Option<String>,
+    /// The same, when it is a local path.
+    path: Option<String>,
+    /// It is taken from a registry too, or from the workspace.
+    otherwise: bool,
+}
+
+/// `[tool.uv.sources]` of one pyproject.toml, and the members it hands them
+/// down to.
+#[derive(Debug, Default)]
+struct UvSources {
+    /// By normalized name. A package that comes from a registry has an entry
+    /// without a place: it keeps the one of the workspace out.
+    of: HashMap<String, UvSource>,
+    /// The members of its workspace, when it is the root of one.
+    members: Option<Vec<String>>,
+}
+
+impl UvSources {
+    fn of(pyproject: &str, limits: &Limits) -> Option<UvSources> {
+        let (root, _) = toml_lite::parse(pyproject, limits.max_nesting);
+        let uv = root.path(&["tool", "uv"])?;
+        let mut out = UvSources::default();
+        for (name, v) in table_of(uv, &["sources"]) {
+            let mut s = UvSource::default();
+            let mut always = false;
+            for entry in v.as_arr().unwrap_or(std::slice::from_ref(v)) {
+                let text = |k: &str| entry.get(k).and_then(|x| x.as_str());
+                let limited = ["marker", "extra", "group"]
+                    .iter()
+                    .any(|k| text(k).is_some());
+                always |= !limited;
+                let git = text("git").map(|git| {
+                    let rev = ["rev", "tag", "branch"].iter().find_map(|k| text(k));
+                    let rev = rev.map(|r| format!("@{r}")).unwrap_or_default();
+                    format!("git+{git}{rev}")
+                });
+                let short = |s: String| match s.char_indices().nth(MAX_PLACE) {
+                    Some((at, _)) => format!("{}...", &s[..at]),
+                    None => s,
+                };
+                let url = git.or_else(|| text("url").map(str::to_string));
+                let url = url.map(short);
+                let path = text("path").map(|p| short(p.into()));
+                let Some(place) = url.clone().or_else(|| path.clone()) else {
+                    s.otherwise = true;
+                    continue;
+                };
+                match s.places.len() {
+                    0 => (s.url, s.path) = (url, path),
+                    MAX_SOURCES => continue,
+                    n if n + 1 == MAX_SOURCES => {
+                        s.places.push("...".into());
+                        continue;
+                    }
+                    _ => {}
+                }
+                s.places.push(place);
+            }
+            s.otherwise |= !always;
+            out.of.insert(norm_py(name), s);
+        }
+        out.members = uv.path(&["workspace", "members"]).map(|members| {
+            let items = |v: Option<&toml_lite::Value>| -> Vec<String> {
+                let items = v.and_then(|v| v.as_arr()).into_iter().flatten();
+                items
+                    .filter_map(|m| m.as_str())
+                    .map(str::to_string)
+                    .collect()
+            };
+            let mut all = items(Some(members));
+            let out = items(uv.path(&["workspace", "exclude"]));
+            all.extend(out.iter().map(|e| format!("!{e}")));
+            all
+        });
+        (!out.of.is_empty() || out.members.is_some()).then_some(out)
+    }
+}
+
+/// Give each requirement of a manifest the place that uv takes it from: that
+/// of its own pyproject.toml, else that of the workspace it is a member of.
+/// Poetry's tables have places of their own.
+fn apply_uv_sources(
+    sources: &HashMap<String, UvSources>,
+    pending: &mut [(PyModuleInfo, Vec<FileDeps<'_>>)],
+    max: usize,
+) {
+    let roots: HashMap<&str, Selection<'_>> = sources
+        .iter()
+        .filter_map(|(dir, s)| {
+            let globs = s.members.as_ref()?.iter().map(String::as_str);
+            Some((dir.as_str(), Selection::new(globs)))
+        })
+        .collect();
+    let mut work = Work::new(MAX_STEPS);
+    for (_, decls) in pending {
+        let Some(dir) = decls.first().map(|(f, _)| py_module_dir(&f.path)) else {
+            continue;
+        };
+        let own = sources.get(dir);
+        // The nearest workspace above is the only one that counts. One whose
+        // members were not all compared may have this one.
+        let above = if own.is_some_and(|s| s.members.is_some()) || dir.is_empty() {
+            None
+        } else {
+            ups(dirname(dir)).find(|d| roots.contains_key(d))
+        };
+        let above = above.filter(|root| {
+            let rel = match root.is_empty() {
+                true => dir,
+                false => dir.get(root.len() + 1..).unwrap_or_default(),
+            };
+            roots[root]
+                .selects(rel, &parts(rel), &mut work)
+                .unwrap_or(true)
+        });
+        let theirs = above.and_then(|root| Some((root, sources.get(root)?)));
+        for d in decls
+            .iter_mut()
+            .flat_map(|(_, deps)| deps.iter_mut().take(max + 1))
+        {
+            if d.poetry || d.url.is_some() || d.path.is_some() {
+                continue;
+            }
+            let name = norm_py(&d.name);
+            let (root, s) = match own.and_then(|s| s.of.get(&name)) {
+                Some(s) => (None, s),
+                None => match theirs.and_then(|(r, t)| Some((r, t.of.get(&name)?))) {
+                    Some((root, s)) => (Some(root), s),
+                    None => continue,
+                },
+            };
+            if s.places.is_empty() {
+                continue;
+            }
+            d.url = s.url.clone();
+            // A path is relative to the file that says it.
+            d.path = s.path.as_ref().map(|p| match root {
+                None => p.clone(),
+                Some(root) => match join_norm(root, p) {
+                    Some(p) => format!("/{p}"),
+                    None => format!("{}{p}", "../".repeat(parts(dir).len())),
+                },
+            });
+            let spec = d.spec.clone().unwrap_or_default();
+            let at = |p: &String| format!("{spec} @ {p}").trim().to_string();
+            let mut all: Vec<String> = s.places.iter().map(at).collect();
+            if s.otherwise {
+                all.push(if spec.is_empty() {
+                    "*".into()
+                } else {
+                    spec.clone()
+                });
+            }
+            d.sourced = Some(all.join(" || "));
+        }
+    }
+}
+
 /// Whether a setup.py or setup.cfg says what a `dynamic` pyproject.toml
 /// leaves out: setuptools builds the project, or one of the two names a
 /// requirement. A setup.cfg that only configures a linter does not.
 fn setup_declares(pyproject: &str, d: &PyDraft<'_>, limits: &Limits) -> bool {
     let (root, _) = toml_lite::parse(pyproject, limits.max_nesting);
+    // Without a build system nothing says that setuptools reads these files.
     let backend = root.path(&["build-system", "build-backend"]);
-    let setuptools =
-        backend.is_none_or(|b| b.as_str().is_some_and(|b| b.starts_with("setuptools")));
+    let setuptools = match backend {
+        Some(b) => b.as_str().is_some_and(|b| b.starts_with("setuptools")),
+        None => root.get("build-system").is_some(),
+    };
     let text = |f: Option<&SourceFile>| -> Option<String> {
         Some(std::str::from_utf8(&f?.bytes).ok()?.to_string())
     };
@@ -985,6 +1241,7 @@ fn emit_py_dep(
         .spec
         .as_deref()
         .map(|s| constraint(s, pep440_ok(s, d.poetry)));
+    let sourced = d.sourced.as_deref().map(|s| constraint(s, false));
     if let Some(p) = &d.path {
         let dir = dirname(&f.path);
         let target = match join_norm(dir, strip_extras(p)) {
@@ -1013,6 +1270,12 @@ fn emit_py_dep(
                 }
             },
         };
+        // What is published keeps the range, and a project of this snapshot
+        // says itself where it is.
+        let constraint = match target {
+            Resolution::InternalResolved { .. } => spec_constraint,
+            _ => sourced.or(spec_constraint),
+        };
         if coord.name.is_empty() {
             let stem = basename(strip_extras(p).trim_end_matches('/'));
             coord = Coordinate::new(Ecosystem::Pypi, stem);
@@ -1029,7 +1292,7 @@ fn emit_py_dep(
             } else {
                 d.name.clone()
             },
-            constraint: spec_constraint,
+            constraint,
             locked_version: None,
             scope: d.scope,
             source: DepSource::Declared,
@@ -1050,15 +1313,17 @@ fn emit_py_dep(
     // npm git specs), anything else is unresolved, never pypi external.
     let mut target = Resolution::Pending;
     let c = if let Some(url) = &d.url {
-        out.info(
-            prov.clone(),
-            DiagCode::UnevaluatedExpression,
-            format!("{} is a direct URL reference; no version", d.name),
-        );
         target = Resolution::Unresolved {
             reason: direct_url_reason(url),
         };
-        Some(constraint(&format!("@ {url}"), false))
+        if d.sourced.is_none() {
+            out.info(
+                prov.clone(),
+                DiagCode::UnevaluatedExpression,
+                format!("{} is a direct URL reference; no version", d.name),
+            );
+        }
+        sourced.or_else(|| Some(constraint(&format!("@ {url}"), false)))
     } else {
         spec_constraint
     };
@@ -2667,13 +2932,26 @@ struct LockPkg {
     name: String,
     version: Option<String>,
     line: u32,
-    /// A local source (editable/virtual/directory/path), e.g. `.`.
+    /// A local project (editable/virtual/directory), e.g. `.`.
     local: Option<String>,
+    /// Where it comes from, when that is not a registry: a URL (`git+` before
+    /// one of git), or the path of an archive.
+    elsewhere: Option<String>,
     deps: Vec<String>,
     optional: Vec<String>,
     dev: Vec<(Scope, String)>,
     /// poetry.lock < 1.5 `category`.
     category: Option<String>,
+}
+
+/// Stands for a source of a kind that is not known.
+const UNKNOWN_SOURCE: &str = "unknown source";
+
+/// Whether a Python version or requirement names where the package comes
+/// from (`1.2.0 @ git+https://...`): its number is then not that of the
+/// package of this name in a registry.
+pub(crate) fn has_place(value: &str) -> bool {
+    value.starts_with("@ ") || value.contains(" @ ")
 }
 
 fn norm_py(s: &str) -> String {
@@ -2692,10 +2970,21 @@ fn uv_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
     for p in root.get("package").and_then(|v| v.as_arr()).unwrap_or(&[]) {
         let Some(n) = p.get("name") else { continue };
         let Some(raw) = n.as_str() else { continue };
-        let local = p.get("source").and_then(|s| {
-            ["editable", "virtual", "directory", "path"]
+        let source = p.get("source");
+        let local = source.and_then(|s| {
+            ["editable", "virtual", "directory"]
                 .iter()
                 .find_map(|k| s.get(k).and_then(|x| x.as_str()).map(str::to_string))
+        });
+        let elsewhere = source.filter(|s| s.get("registry").is_none()).map(|s| {
+            let text = |k: &str| s.get(k).and_then(|x| x.as_str());
+            match text("git") {
+                Some(git) => format!("git+{git}"),
+                None => text("url")
+                    .or(text("path"))
+                    .unwrap_or(UNKNOWN_SOURCE)
+                    .into(),
+            }
         });
         let mut pkg = LockPkg {
             raw_name: raw.to_string(),
@@ -2706,6 +2995,7 @@ fn uv_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
                 .map(str::to_string),
             line: n.line(),
             local,
+            elsewhere,
             deps: names(p.get("dependencies")),
             ..LockPkg::default()
         };
@@ -2736,12 +3026,26 @@ fn poetry_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
         let Some(raw) = n.as_str() else { continue };
         let local = p.get("source").and_then(|s| {
             let ty = s.get("type").and_then(|x| x.as_str())?;
-            matches!(ty, "directory" | "file").then(|| {
+            (ty == "directory").then(|| {
                 s.get("url")
                     .and_then(|x| x.as_str())
                     .unwrap_or(".")
                     .to_string()
             })
+        });
+        // `legacy` is an index of another name; no source is PyPI.
+        let elsewhere = p.get("source").and_then(|s| {
+            let text = |k: &str| s.get(k).and_then(|x| x.as_str());
+            let url = text("url").unwrap_or(UNKNOWN_SOURCE);
+            match text("type") {
+                Some("legacy") => None,
+                Some("git") => {
+                    let rev = text("resolved_reference").or(text("reference"));
+                    let rev = rev.map(|r| format!("@{r}")).unwrap_or_default();
+                    Some(format!("git+{url}{rev}"))
+                }
+                _ => Some(url.to_string()),
+            }
         });
         out.push(LockPkg {
             raw_name: raw.to_string(),
@@ -2752,6 +3056,7 @@ fn poetry_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
                 .map(str::to_string),
             line: n.line(),
             local,
+            elsewhere,
             deps: p
                 .get("dependencies")
                 .and_then(|v| v.as_table())
@@ -2830,16 +3135,30 @@ fn emit_lock(
             })
             .or((p.category.as_deref() == Some("main")).then_some(Scope::Runtime))
             .unwrap_or(Scope::Dev);
+        // The version of what is at a URL or a path says nothing of the
+        // package that a registry has under this name.
+        let (locked_version, target) = match &p.elsewhere {
+            None => (p.version.clone(), Resolution::Pending),
+            Some(at) => {
+                let version = p.version.as_deref().unwrap_or_default();
+                let reason = match at.contains("://") || at.starts_with("git+") {
+                    true => direct_url_reason(at),
+                    false => format!("local path dependency: {at}"),
+                };
+                let version = format!("{version} @ {at}").trim().to_string();
+                (Some(version), Resolution::Unresolved { reason })
+            }
+        };
         out.dep(Dependency {
             published: None,
             module: info.idx,
             coordinate: Coordinate::new(Ecosystem::Pypi, &p.raw_name),
             raw_name: p.raw_name.clone(),
             constraint: None,
-            locked_version: p.version.clone(),
+            locked_version,
             scope,
             source: DepSource::Locked,
-            target: Resolution::Pending,
+            target,
             provenance: f.at(Some(p.line)),
         });
     }
@@ -4786,6 +5105,14 @@ fn emit_nuget_lock(out: &mut Out<'_>, f: &SourceFile, idx: ModuleIdx, scope: Sco
             return;
         }
     };
+    // 3 has its frameworks in another place. NuGet reads no file without a
+    // version.
+    let version = v.get("version");
+    if !version.is_some_and(|v| matches!(v.as_i64(), Some(1 | 2))) {
+        let version = version.map(ToString::to_string).unwrap_or_default();
+        out.unknown_lock(f, None, &version);
+        return;
+    }
     let Some(tfms) = v.get("dependencies").and_then(|d| d.as_object()) else {
         return;
     };
@@ -7299,7 +7626,7 @@ not a requirement !!
             "[project]\nname = \"app\"\ndependencies = [{}]\n",
             declared.join(",")
         );
-        let mut lock = String::new();
+        let mut lock = String::from("version = 1\n");
         for i in 0..40 {
             let deps: String = (0..60)
                 .map(|k| format!("{{ name = \"x{i}-{k}\" }},"))
