@@ -2841,12 +2841,25 @@ fn run_after_a_kill(fx: &mut Fx, now: UnixMillis) -> Outcome {
 /// the mirror, and the repository is quarantined once the lock is stale.
 #[test]
 fn a_kill_while_a_lock_has_no_pid_beside_it_delays_the_quarantine() {
+    delayed_quarantine(crate::fetch::kill_tests::Refs::Files);
+}
+
+/// The same in a reftable mirror, where the lock is the whole stack's.
+#[test]
+fn a_kill_while_a_reftable_lock_has_no_pid_beside_it_delays_the_quarantine() {
+    delayed_quarantine(crate::fetch::kill_tests::Refs::Table);
+}
+
+fn delayed_quarantine(refs: crate::fetch::kill_tests::Refs) {
     use crate::fetch::kill_tests::{CAP, MOMENTS_WITHOUT_PID, Stop, locked_without_pid};
+    let locked = refs.locked("refs/heads/main");
+    let lock = format!("{locked}.lock");
     for (moment, script) in MOMENTS_WITHOUT_PID {
         let d = tempfile::tempdir().unwrap();
         let r = Remote::init(&remote_dir(d.path()));
         r.advance("refs/heads/main");
         let mut fx = Fx::open(d.path());
+        fx.fetcher.faults = refs.faults();
         let mirror = crate::fetch::mirror_dir(&fx.fetcher.cfg.root, &fx.key);
         let stop = Stop::new(d.path(), &mirror);
         fx.fetcher.cfg.git.extra_config.push(stop.config());
@@ -2859,7 +2872,7 @@ fn a_kill_while_a_lock_has_no_pid_beside_it_delays_the_quarantine() {
         stop.arm(&format!("{script}\n{}", Stop::OVER_CAP));
         assert!(fx.run_with(None, None, UnixMillis(10)).is_err());
         assert!(stop.reached(), "{moment}");
-        assert_eq!(stop.left(), ["refs/heads/main.lock"], "{moment}");
+        assert_eq!(stop.left(), [lock.as_str()], "{moment}");
         assert!(locked_without_pid(&mirror, "refs/heads/main"), "{moment}");
 
         let (loc, _) = scripted(vec![]);
@@ -2873,9 +2886,8 @@ fn a_kill_while_a_lock_has_no_pid_beside_it_delays_the_quarantine() {
         check_invariants(&fx.store, &fx.key);
 
         // A lock that names a process is never taken for one of these.
-        let lock = mirror.join("refs/heads/main.lock");
-        std::fs::write(lock, "").unwrap();
-        std::fs::write(mirror.join("refs/heads/main~pid.lock"), "pid 1\n").unwrap();
+        std::fs::write(mirror.join(&lock), "").unwrap();
+        std::fs::write(mirror.join(format!("{locked}~pid.lock")), "pid 1\n").unwrap();
         assert!(!locked_without_pid(&mirror, "refs/heads/main"));
     }
 }
@@ -2886,11 +2898,22 @@ fn a_kill_while_a_lock_has_no_pid_beside_it_delays_the_quarantine() {
 /// once instead of waiting for the lock to age.
 #[test]
 fn a_kill_with_ref_locks_held_does_not_delay_the_quarantine() {
+    prompt_quarantine(crate::fetch::kill_tests::Refs::Files);
+}
+
+/// The same in a reftable mirror.
+#[test]
+fn a_kill_with_the_reftable_lock_held_does_not_delay_the_quarantine() {
+    prompt_quarantine(crate::fetch::kill_tests::Refs::Table);
+}
+
+fn prompt_quarantine(refs: crate::fetch::kill_tests::Refs) {
     use crate::fetch::kill_tests::{CAP, Stop};
     let d = tempfile::tempdir().unwrap();
     let r = Remote::init(&remote_dir(d.path()));
     r.advance("refs/heads/main");
     let mut fx = Fx::open(d.path());
+    fx.fetcher.faults = refs.faults();
     let mirror = crate::fetch::mirror_dir(&fx.fetcher.cfg.root, &fx.key);
     let stop = Stop::new(d.path(), &mirror);
     fx.fetcher.cfg.git.extra_config.push(stop.config());
@@ -2904,7 +2927,8 @@ fn a_kill_with_ref_locks_held_does_not_delay_the_quarantine() {
     assert!(fx.run_with(None, None, UnixMillis(10)).is_err());
     assert!(stop.reached());
     assert_eq!(calls.lock().unwrap().len(), 3);
-    assert_eq!(stop.left(), stop.kept(&["refs/heads/main.lock"]));
+    let lock = format!("{}.lock", refs.locked("refs/heads/main"));
+    assert_eq!(stop.left(), stop.kept(&[&lock]));
     // A git before 2.54: the next run finds a lock that may be another's.
     if !stop.named() {
         return;
