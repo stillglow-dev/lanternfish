@@ -30,7 +30,7 @@ use crate::model::{
     Confidence, Coordinate, Ecosystem, ModuleIdx, ModuleRole, Resolution, canonical_git_url,
     name_error,
 };
-use crate::version::{Compat, Version, compat};
+use crate::version::{Compat, Scheme, Version, compat};
 use crate::{Corpus, RepoMeta};
 
 /// Repos that share history are copies of one project: forks, mirrors,
@@ -146,7 +146,7 @@ pub fn upstream_order(a: &RepoMeta, b: &RepoMeta) -> std::cmp::Ordering {
     let oldest = |r: &RepoMeta| r.history.oldest_tag_time.unwrap_or(i64::MAX);
     oldest(a)
         .cmp(&oldest(b))
-        .then_with(|| newest_tag(b).cmp(&newest_tag(a)))
+        .then_with(|| by_newest_tag(a, b))
         .then_with(|| b.history.tag_count.cmp(&a.history.tag_count))
         .then_with(|| a.repo_id.cmp(&b.repo_id))
 }
@@ -156,8 +156,19 @@ fn newest_tag(r: &RepoMeta) -> Option<Version> {
     r.ref_names
         .iter()
         .filter_map(|n| n.strip_prefix("refs/tags/"))
-        .filter_map(Version::parse)
-        .max()
+        // Tags carry no ecosystem. Maven's rule reads the most of them, and
+        // this only ranks repositories.
+        .filter_map(|t| Version::read(Scheme::Maven, t.strip_prefix('v').unwrap_or(t)))
+        .reduce(|a, b| if b > a { b } else { a })
+}
+
+/// The repository with the newer tag first, one without any last.
+fn by_newest_tag(a: &RepoMeta, b: &RepoMeta) -> std::cmp::Ordering {
+    let (a, b) = (newest_tag(a), newest_tag(b));
+    match (&a, &b) {
+        (Some(a), Some(b)) => b.order(a).unwrap_or(std::cmp::Ordering::Equal),
+        _ => b.is_some().cmp(&a.is_some()),
+    }
 }
 
 /// A publisher of a coordinate.

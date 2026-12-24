@@ -1618,7 +1618,7 @@ impl Call<'_> {
                 }
                 Some((rs, rr)) => {
                     if let Some(r) = &e.resolved
-                        && facts::bucket(c.ecosystem, &r.kind, r.value.as_deref(), rr) == "inside"
+                        && r.bucket(c.ecosystem, rr) == "inside"
                     {
                         return Ok(V::sup(
                             "path",
@@ -1832,12 +1832,7 @@ impl Call<'_> {
         let rows: Vec<(&facts::FactOut, &'static str)> = out
             .results
             .iter()
-            .map(|f| {
-                (
-                    f,
-                    facts::bucket(c.ecosystem, &f.build.kind, f.build.value.as_deref(), &range),
-                )
-            })
+            .map(|f| (f, f.build.bucket(c.ecosystem, &range)))
             .collect();
         let values: Vec<Value> = rows
             .iter()
@@ -2550,9 +2545,7 @@ fn direct_verdict(
         .map(|e| {
             (
                 *e,
-                e.resolved.as_ref().map_or("no_fact", |r| {
-                    facts::bucket(eco, &r.kind, r.value.as_deref(), rr)
-                }),
+                e.resolved.as_ref().map_or("no_fact", |r| r.bucket(eco, rr)),
             )
         })
         .collect();

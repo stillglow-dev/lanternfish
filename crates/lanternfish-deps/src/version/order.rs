@@ -1,0 +1,892 @@
+//! Versions and their order, one rule per ecosystem.
+//!
+//! Each ecosystem has its own grammar and its own order, and here each has
+//! its own code, written after the implementation the ecosystem runs:
+//!
+//! | [`Scheme`] | rule | written after |
+//! |---|---|---|
+//! | `Npm` | SemVer 2.0, item 11 | node-semver, strict |
+//! | `Cargo` | SemVer 2.0, item 11 | the `semver` crate (`cmp_precedence`) |
+//! | `Go` | SemVer 2.0, item 11, `v1` and `v1.2` allowed | `golang.org/x/mod/semver` |
+//! | `Pypi` | PEP 440 | `packaging` |
+//! | `Maven` | `ComparableVersion` | Maven 3.9 |
+//! | `Gradle` | `StaticVersionComparator` | Gradle 8 |
+//! | `Nuget` | four numbers, labels without case | `NuGet.Versioning` |
+//! | `Bazel` | Bzlmod's version format | Bazel's documentation |
+//!
+//! A text that the grammar does not read is no [`Version`], and two versions
+//! that a rule does not order have no order: the answer is `None`, which
+//! callers report as "cannot tell". Nothing is approximated, no part is
+//! dropped and no number is cut: numbers are kept as digits. All inputs are
+//! untrusted; nothing here panics, and the length of a text bounds all work.
+
+use std::cmp::Ordering;
+
+use crate::model::Ecosystem;
+
+/// Longest version we look at (node-semver's limit too).
+pub(super) const MAX_LEN: usize = 256;
+
+/// Whose rules a version is read and ordered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scheme {
+    /// npm.
+    Npm,
+    /// Cargo.
+    Cargo,
+    /// Go modules.
+    Go,
+    /// PyPI (PEP 440).
+    Pypi,
+    /// Maven.
+    Maven,
+    /// Gradle's conflict resolution, which orders the versions of a Maven
+    /// repository by a rule of its own.
+    Gradle,
+    /// NuGet.
+    Nuget,
+    /// Bazel modules.
+    Bazel,
+}
+
+impl Scheme {
+    /// The rule of an ecosystem; a git submodule has no versions.
+    pub fn of(ecosystem: Ecosystem) -> Option<Scheme> {
+        Some(match ecosystem {
+            Ecosystem::Npm => Scheme::Npm,
+            Ecosystem::Cargo => Scheme::Cargo,
+            Ecosystem::Go => Scheme::Go,
+            Ecosystem::Pypi => Scheme::Pypi,
+            Ecosystem::Maven => Scheme::Maven,
+            Ecosystem::Nuget => Scheme::Nuget,
+            Ecosystem::Bazel => Scheme::Bazel,
+            Ecosystem::GitSubmodule => return None,
+        })
+    }
+}
+
+/// The order of two versions under a scheme. `None`: one of them cannot be
+/// read, or the rule contradicts itself on them.
+pub fn order(scheme: Scheme, a: &str, b: &str) -> Option<Ordering> {
+    Version::read(scheme, a)?.order(&Version::read(scheme, b)?)
+}
+
+/// A number of any length: its digits, without leading zeros.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Num(String);
+
+impl Num {
+    pub(super) fn zero() -> Num {
+        Num(String::new())
+    }
+
+    /// Digits only, at least one.
+    pub(super) fn read(s: &str) -> Option<Num> {
+        is_digits(s).then(|| Num(s.trim_start_matches('0').to_string()))
+    }
+
+    pub(super) fn is_zero(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn next(&self) -> Num {
+        let mut digits = self.0.clone().into_bytes();
+        for d in digits.iter_mut().rev() {
+            if *d == b'9' {
+                *d = b'0';
+            } else {
+                *d += 1;
+                return Num(digits.iter().map(|b| char::from(*b)).collect());
+            }
+        }
+        Num(std::iter::once('1')
+            .chain(digits.iter().map(|b| char::from(*b)))
+            .collect())
+    }
+
+    fn at_most(&self, max: &str) -> bool {
+        (self.0.len(), self.0.as_str()) <= (max.len(), max)
+    }
+}
+
+impl Ord for Num {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0
+            .len()
+            .cmp(&other.0.len())
+            .then_with(|| self.0.cmp(&other.0))
+    }
+}
+
+impl PartialOrd for Num {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Numbers compared one by one, a missing one as zero.
+fn padded(a: &[Num], b: &[Num]) -> Ordering {
+    let zero = Num::zero();
+    for i in 0..a.len().max(b.len()) {
+        let o = a.get(i).unwrap_or(&zero).cmp(b.get(i).unwrap_or(&zero));
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
+}
+
+/// A version, read by one scheme. `==`, `<` and so on follow
+/// [`Version::order`]: where that is `None`, all of them are false.
+#[derive(Debug, Clone)]
+pub struct Version(pub(super) Kind);
+
+#[derive(Debug, Clone)]
+pub(super) enum Kind {
+    Semver(Semver),
+    Pep440(Pep440),
+    Maven(Vec<Item>),
+    Gradle(Vec<String>),
+    Nuget(Nuget),
+    Bazel(Bazel),
+}
+
+impl Version {
+    /// Read `raw` as a version of `ecosystem`.
+    pub fn parse(ecosystem: Ecosystem, raw: &str) -> Option<Version> {
+        Version::read(Scheme::of(ecosystem)?, raw)
+    }
+
+    /// Read `raw` by the rules of `scheme`.
+    pub fn read(scheme: Scheme, raw: &str) -> Option<Version> {
+        let s = raw.trim();
+        if s.is_empty() || s.len() > MAX_LEN || !s.is_ascii() {
+            return None;
+        }
+        Some(Version(match scheme {
+            Scheme::Npm | Scheme::Cargo | Scheme::Go => Kind::Semver(Semver::read(scheme, s)?),
+            Scheme::Pypi => Kind::Pep440(Pep440::read(s)?),
+            Scheme::Maven => Kind::Maven(read_maven(s)?),
+            Scheme::Gradle => Kind::Gradle(read_gradle(s)?),
+            Scheme::Nuget => Kind::Nuget(Nuget::read(s)?),
+            Scheme::Bazel => Kind::Bazel(Bazel::read(s)?),
+        }))
+    }
+
+    /// The order of two versions. `None`: they were read by the rules of two
+    /// ecosystems, or the rule contradicts itself on them.
+    pub fn order(&self, other: &Version) -> Option<Ordering> {
+        match (&self.0, &other.0) {
+            (Kind::Semver(a), Kind::Semver(b)) => Some(a.order(b)),
+            (Kind::Pep440(a), Kind::Pep440(b)) => Some(a.order(b)),
+            (Kind::Maven(a), Kind::Maven(b)) => maven_order(a, b),
+            (Kind::Gradle(a), Kind::Gradle(b)) => gradle_order(a, b),
+            (Kind::Nuget(a), Kind::Nuget(b)) => Some(a.order(b)),
+            (Kind::Bazel(a), Kind::Bazel(b)) => Some(a.order(b)),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a pre-release (`-rc1`, `-SNAPSHOT`, `.dev1`, ...).
+    pub fn is_prerelease(&self) -> bool {
+        match &self.0 {
+            Kind::Semver(v) => !v.pre.is_empty(),
+            Kind::Pep440(v) => v.is_prerelease(),
+            // Below what it would be without its qualifiers.
+            Kind::Maven(v) => {
+                let numbers = v.iter().take_while(|i| matches!(i, Item::Num(_))).count();
+                sign(v.get(numbers..).unwrap_or_default()) == Ordering::Less
+            }
+            Kind::Gradle(v) => v.iter().any(|p| !is_digits(p)),
+            Kind::Nuget(v) => !v.labels.is_empty(),
+            Kind::Bazel(v) => !v.pre.is_empty(),
+        }
+    }
+}
+
+impl PartialEq for Version {
+    fn eq(&self, other: &Self) -> bool {
+        self.order(other) == Some(Ordering::Equal)
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.order(other)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SemVer: npm, Cargo, Go
+// ---------------------------------------------------------------------------
+
+/// `major.minor.patch[-pre]`. The build metadata has no part in the order.
+#[derive(Debug, Clone)]
+pub(super) struct Semver {
+    pub(super) core: [Num; 3],
+    pub(super) pre: Vec<String>,
+    /// Go's `+incompatible`: a major version above 1 on a path without it.
+    pub(super) incompatible: bool,
+}
+
+/// The largest number a scheme takes.
+fn semver_max(scheme: Scheme) -> Option<&'static str> {
+    match scheme {
+        Scheme::Npm => Some("9007199254740991"),
+        Scheme::Cargo => Some("18446744073709551615"),
+        _ => None,
+    }
+}
+
+/// One of `major.minor.patch`: no leading zero, within the scheme's limit.
+pub(super) fn semver_number(scheme: Scheme, s: &str) -> Option<Num> {
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    Num::read(s).filter(|n| semver_max(scheme).is_none_or(|max| n.at_most(max)))
+}
+
+/// The dot-separated identifiers after `-`.
+pub(super) fn semver_pre(s: &str) -> Option<Vec<String>> {
+    s.split('.')
+        .map(|id| {
+            let ok = is_identifier(id) && !(id.len() > 1 && id.starts_with('0') && is_digits(id));
+            ok.then(|| id.to_string())
+        })
+        .collect()
+}
+
+fn is_identifier(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// `s` without its build metadata, which must be well formed.
+pub(super) fn without_build(s: &str) -> Option<(&str, Option<&str>)> {
+    match s.split_once('+') {
+        None => Some((s, None)),
+        Some((rest, build)) => build
+            .split('.')
+            .all(is_identifier)
+            .then_some((rest, Some(build))),
+    }
+}
+
+impl Semver {
+    pub(super) fn new(mut nums: Vec<Num>, pre: Vec<String>) -> Semver {
+        let mut nums = nums.drain(..);
+        let mut next = || nums.next().unwrap_or_else(Num::zero);
+        Semver {
+            core: [next(), next(), next()],
+            pre,
+            incompatible: false,
+        }
+    }
+
+    fn read(scheme: Scheme, s: &str) -> Option<Semver> {
+        // Go writes `v`, node-semver allows it, Cargo does not.
+        let s = match scheme {
+            Scheme::Cargo => s,
+            _ => s.strip_prefix('v').unwrap_or(s),
+        };
+        let (s, build) = without_build(s)?;
+        let (core, pre) = match s.split_once('-') {
+            Some((core, pre)) => (core, semver_pre(pre)?),
+            None => (s, Vec::new()),
+        };
+        let nums = core
+            .split('.')
+            .take(4)
+            .map(|n| semver_number(scheme, n))
+            .collect::<Option<Vec<_>>>()?;
+        let short = scheme == Scheme::Go && nums.len() < 3 && pre.is_empty() && build.is_none();
+        if nums.len() != 3 && !short {
+            return None;
+        }
+        Some(Semver {
+            incompatible: build == Some("incompatible"),
+            ..Semver::new(nums, pre)
+        })
+    }
+
+    pub(super) fn order(&self, other: &Semver) -> Ordering {
+        self.core
+            .cmp(&other.core)
+            .then_with(|| semver_pre_order(&self.pre, &other.pre))
+    }
+}
+
+/// SemVer 2.0, item 11: none is above any; numbers are below texts; texts
+/// compare as ASCII; the start of a longer list is below it.
+fn semver_pre_order(a: &[String], b: &[String]) -> Ordering {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+    identifiers_order(a, b)
+}
+
+fn identifiers_order(a: &[String], b: &[String]) -> Ordering {
+    for (x, y) in a.iter().zip(b) {
+        let o = match (Num::read(x), Num::read(y)) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => x.cmp(y),
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+// ---------------------------------------------------------------------------
+// PEP 440
+// ---------------------------------------------------------------------------
+
+/// `[epoch!]release[pre][post][dev][+local]`.
+#[derive(Debug, Clone)]
+pub(super) struct Pep440 {
+    pub(super) epoch: Num,
+    pub(super) release: Vec<Num>,
+    /// 0 = a, 1 = b, 2 = rc.
+    pub(super) pre: Option<(u8, Num)>,
+    pub(super) post: Option<Num>,
+    pub(super) dev: Option<Num>,
+    pub(super) local: Vec<Local>,
+}
+
+/// A part of a local label: a number is above any text.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Local {
+    Text(String),
+    Num(Num),
+}
+
+/// The first of the names that `s` starts with, after an optional separator,
+/// and what follows it.
+fn pep_name<'a, T: Copy>(s: &'a str, names: &[(&str, T)]) -> Option<(T, &'a str)> {
+    let t = s.strip_prefix(['-', '_', '.']).unwrap_or(s);
+    names
+        .iter()
+        .find_map(|(name, value)| Some((*value, t.strip_prefix(name)?)))
+}
+
+/// `[-_.]?[0-9]*` after a name; a missing number is 0. What comes next may
+/// have a separator of its own, and needs none.
+fn pep_number(s: &str) -> (Num, &str) {
+    let t = s.strip_prefix(['-', '_', '.']).unwrap_or(s);
+    let (digits, rest) = t.split_at(t.bytes().take_while(u8::is_ascii_digit).count());
+    match Num::read(digits) {
+        Some(n) => (n, rest),
+        None => (Num::zero(), t),
+    }
+}
+
+impl Pep440 {
+    fn read(s: &str) -> Option<Pep440> {
+        let lower = s.to_ascii_lowercase();
+        let s = lower.strip_prefix('v').unwrap_or(&lower);
+        let (s, local) = match s.split_once('+') {
+            None => (s, Vec::new()),
+            Some((s, local)) => (s, Self::read_local(local)?),
+        };
+        let (epoch, mut s) = match s.split_once('!') {
+            None => (Num::zero(), s),
+            Some((epoch, s)) => (Num::read(epoch)?, s),
+        };
+        let mut release = Vec::new();
+        loop {
+            let (digits, rest) = s.split_at(s.bytes().take_while(u8::is_ascii_digit).count());
+            release.push(Num::read(digits)?);
+            s = rest;
+            match rest.strip_prefix('.') {
+                Some(r) if r.starts_with(|c: char| c.is_ascii_digit()) => s = r,
+                _ => break,
+            }
+        }
+        let mut v = Pep440 {
+            epoch,
+            release,
+            pre: None,
+            post: None,
+            dev: None,
+            local,
+        };
+        // Longer names first: `alpha` also starts with `a`.
+        const PRE: [(&str, u8); 8] = [
+            ("alpha", 0),
+            ("a", 0),
+            ("beta", 1),
+            ("b", 1),
+            ("preview", 2),
+            ("pre", 2),
+            ("rc", 2),
+            ("c", 2),
+        ];
+        if let Some((kind, rest)) = pep_name(s, &PRE) {
+            let (n, rest) = pep_number(rest);
+            v.pre = Some((kind, n));
+            s = rest;
+        }
+        // `1.0-1` is `1.0.post1`.
+        let implicit = s
+            .strip_prefix('-')
+            .map(|r| r.split_at(r.bytes().take_while(u8::is_ascii_digit).count()))
+            .and_then(|(digits, rest)| Some((Num::read(digits)?, rest)));
+        if let Some((n, rest)) = implicit {
+            v.post = Some(n);
+            s = rest;
+        } else if let Some(((), rest)) = pep_name(s, &[("post", ()), ("rev", ()), ("r", ())]) {
+            let (n, rest) = pep_number(rest);
+            v.post = Some(n);
+            s = rest;
+        }
+        if let Some(((), rest)) = pep_name(s, &[("dev", ())]) {
+            let (n, rest) = pep_number(rest);
+            v.dev = Some(n);
+            s = rest;
+        }
+        s.is_empty().then_some(v)
+    }
+
+    fn read_local(s: &str) -> Option<Vec<Local>> {
+        s.split(['-', '_', '.'])
+            .map(|p| match Num::read(p) {
+                Some(n) => Some(Local::Num(n)),
+                None => (!p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+                    .then(|| Local::Text(p.to_string())),
+            })
+            .collect()
+    }
+
+    pub(super) fn is_prerelease(&self) -> bool {
+        self.pre.is_some() || self.dev.is_some()
+    }
+
+    /// The order without the local labels.
+    pub(super) fn public_order(&self, other: &Pep440) -> Ordering {
+        // A development release of the release itself is below its
+        // pre-releases; without either, a version is above them.
+        type Pre<'a> = (u8, Option<&'a (u8, Num)>);
+        fn pre(v: &Pep440) -> Pre<'_> {
+            match &v.pre {
+                Some(p) => (1, Some(p)),
+                None if v.post.is_none() && v.dev.is_some() => (0, None),
+                None => (2, None),
+            }
+        }
+        fn dev(v: &Pep440) -> (bool, Option<&Num>) {
+            (v.dev.is_none(), v.dev.as_ref())
+        }
+        self.epoch
+            .cmp(&other.epoch)
+            .then_with(|| padded(&self.release, &other.release))
+            .then_with(|| pre(self).cmp(&pre(other)))
+            .then_with(|| self.post.cmp(&other.post))
+            .then_with(|| dev(self).cmp(&dev(other)))
+    }
+
+    pub(super) fn order(&self, other: &Pep440) -> Ordering {
+        self.public_order(other)
+            .then_with(|| self.local.cmp(&other.local))
+    }
+
+    /// Whether this is a post-release of `v` (`1.0a1.post2` of `1.0a1`).
+    pub(super) fn is_post_of(&self, v: &Pep440) -> bool {
+        self.post.is_some()
+            && self.epoch == v.epoch
+            && padded(&self.release, &v.release) == Ordering::Equal
+            && self.pre == v.pre
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Maven
+// ---------------------------------------------------------------------------
+
+/// An item of a `ComparableVersion`.
+#[derive(Debug, Clone)]
+pub(super) enum Item {
+    Num(Num),
+    /// A qualifier, its aliases resolved.
+    Text(String),
+    /// What follows a `-`, or a change between digits and letters.
+    List(Vec<Item>),
+}
+
+impl Item {
+    fn text(s: &str, digit_follows: bool) -> Item {
+        let s = match s {
+            "a" if digit_follows => "alpha",
+            "b" if digit_follows => "beta",
+            "m" if digit_follows => "milestone",
+            "ga" | "final" | "release" => "",
+            "cr" => "rc",
+            s => s,
+        };
+        Item::Text(s.to_string())
+    }
+
+    fn is_null(&self) -> bool {
+        match self {
+            Item::Num(n) => n.is_zero(),
+            Item::Text(t) => t.is_empty(),
+            Item::List(l) => l.is_empty(),
+        }
+    }
+}
+
+/// The known qualifiers are below or above the release in this order, and an
+/// unknown one is above them all.
+fn qualifier_rank(t: &str) -> u8 {
+    match t {
+        "alpha" => 0,
+        "beta" => 1,
+        "milestone" => 2,
+        "rc" => 3,
+        "snapshot" => 4,
+        "" => 5,
+        "sp" => 6,
+        _ => 7,
+    }
+}
+
+fn read_maven(s: &str) -> Option<Vec<Item>> {
+    // `ComparableVersion` takes any text. One that starts with a letter is a
+    // property, a keyword (`LATEST`), a branch or a commit, and one that ends
+    // with `+` is a Gradle prefix: no place among versions for these.
+    let readable = s.starts_with(|c: char| c.is_ascii_digit())
+        && !s.ends_with('+')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'));
+    if !readable {
+        return None;
+    }
+    let s = s.to_ascii_lowercase();
+    // The lists are nested, each the last item of the one before it: kept
+    // flat here, outermost first.
+    let mut lists: Vec<Vec<Item>> = vec![Vec::new()];
+    fn add(lists: &mut [Vec<Item>], item: Item) {
+        if let Some(l) = lists.last_mut() {
+            l.push(item);
+        }
+    }
+    let item = |digits: bool, t: &str| -> Option<Item> {
+        if digits {
+            // Maven takes ten or more zeros for a number above zero.
+            let n = Num::read(t).filter(|n| !(n.is_zero() && t.len() > 9))?;
+            Some(Item::Num(n))
+        } else {
+            Some(Item::text(t, false))
+        }
+    };
+    let mut digits = false;
+    let mut start = 0;
+    for (i, c) in s.bytes().enumerate() {
+        match c {
+            b'.' | b'-' => {
+                let new = if i == start {
+                    Item::Num(Num::zero())
+                } else {
+                    item(digits, &s[start..i])?
+                };
+                add(&mut lists, new);
+                start = i + 1;
+                if c == b'-' {
+                    lists.push(Vec::new());
+                }
+            }
+            b'0'..=b'9' => {
+                if !digits && i > start {
+                    if lists.last().is_some_and(|l| !l.is_empty()) {
+                        lists.push(Vec::new());
+                    }
+                    add(&mut lists, Item::text(&s[start..i], true));
+                    start = i;
+                    lists.push(Vec::new());
+                }
+                digits = true;
+            }
+            _ => {
+                if digits && i > start {
+                    add(&mut lists, item(true, &s[start..i])?);
+                    start = i;
+                    lists.push(Vec::new());
+                }
+                digits = false;
+            }
+        }
+    }
+    if s.len() > start {
+        if !digits && lists.last().is_some_and(|l| !l.is_empty()) {
+            lists.push(Vec::new());
+        }
+        add(&mut lists, item(digits, &s[start..])?);
+    }
+    // From the innermost out: the null items at the end go, also those
+    // before a list.
+    let mut inner: Option<Vec<Item>> = None;
+    while let Some(mut list) = lists.pop() {
+        list.extend(inner.take().map(Item::List));
+        let mut i = list.len();
+        while i > 0 {
+            i -= 1;
+            match list.get(i) {
+                Some(item) if item.is_null() => {
+                    list.remove(i);
+                }
+                Some(Item::List(_)) => {}
+                _ => break,
+            }
+        }
+        inner = Some(list);
+    }
+    inner
+}
+
+/// Where the rest of a version lies against nothing at all.
+fn sign(items: &[Item]) -> Ordering {
+    for item in items {
+        let o = match item {
+            Item::Num(n) if n.is_zero() => Ordering::Equal,
+            Item::Num(_) => Ordering::Greater,
+            Item::Text(t) => qualifier_rank(t).cmp(&qualifier_rank("")),
+            Item::List(l) => sign(l),
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Maven's order. It runs in circles where a number, a qualifier and a list
+/// meet at one place: `2.14.1-alpha > 2.14.1.redhat-1 > 2.14.1 >
+/// 2.14.1-alpha`. Two versions that differ in such a way, and that the
+/// version they share the start of puts the other way round, have no order.
+fn maven_order(a: &[Item], b: &[Item]) -> Option<Ordering> {
+    for i in 0..a.len().max(b.len()) {
+        let (rest_a, rest_b) = (
+            a.get(i..).unwrap_or_default(),
+            b.get(i..).unwrap_or_default(),
+        );
+        let direct = match (a.get(i), b.get(i)) {
+            (Some(Item::Num(x)), Some(Item::Num(y))) => x.cmp(y),
+            (Some(Item::Text(x)), Some(Item::Text(y))) => {
+                let (rx, ry) = (qualifier_rank(x), qualifier_rank(y));
+                rx.cmp(&ry).then_with(|| x.cmp(y))
+            }
+            (Some(Item::List(x)), Some(Item::List(y))) => maven_order(x, y)?,
+            (Some(x), Some(y)) => {
+                // A qualifier is below a list, and a list below a number.
+                let rank = |item: &Item| match item {
+                    Item::Text(_) => 0,
+                    Item::List(_) => 1,
+                    Item::Num(_) => 2,
+                };
+                let direct = rank(x).cmp(&rank(y));
+                let against_the_start = sign(rest_a).cmp(&sign(rest_b));
+                if against_the_start == direct.reverse() {
+                    return None;
+                }
+                direct
+            }
+            (Some(x), None) => sign(std::slice::from_ref(x)),
+            (None, Some(y)) => sign(std::slice::from_ref(y)).reverse(),
+            (None, None) => Ordering::Equal,
+        };
+        if direct != Ordering::Equal {
+            return Some(direct);
+        }
+    }
+    Some(Ordering::Equal)
+}
+
+// ---------------------------------------------------------------------------
+// Gradle
+// ---------------------------------------------------------------------------
+
+/// Parts end at `.`, `-`, `_`, `+` and between digits and letters.
+fn read_gradle(s: &str) -> Option<Vec<String>> {
+    let readable = s.starts_with(|c: char| c.is_ascii_digit())
+        && !s.ends_with('+')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'));
+    if !readable {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut digits = false;
+    for (i, c) in s.bytes().enumerate() {
+        if matches!(c, b'.' | b'-' | b'_' | b'+') {
+            parts.push(s[start..i].to_string());
+            start = i + 1;
+            digits = false;
+        } else if c.is_ascii_digit() != digits {
+            if i > start {
+                parts.push(s[start..i].to_string());
+                start = i;
+            }
+            digits = c.is_ascii_digit();
+        }
+    }
+    if s.len() > start {
+        parts.push(s[start..].to_string());
+    }
+    // Gradle takes a number that is too long for 64 bits for a text.
+    let long = |p: &String| is_digits(p) && p.len() > 18;
+    (!parts.iter().any(long)).then_some(parts)
+}
+
+fn gradle_order(a: &[String], b: &[String]) -> Option<Ordering> {
+    // An unknown text is between `dev` and `rc`.
+    fn rank(p: &str) -> u8 {
+        match p.to_ascii_lowercase().as_str() {
+            "dev" => 0,
+            "rc" => 2,
+            "snapshot" => 3,
+            "final" => 4,
+            "ga" => 5,
+            "release" => 6,
+            "sp" => 7,
+            _ => 1,
+        }
+    }
+    for (x, y) in a.iter().zip(b) {
+        if x == y {
+            continue;
+        }
+        let o = match (Num::read(x), Num::read(y)) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(_), None) => Ordering::Greater,
+            (None, Some(_)) => Ordering::Less,
+            (None, None) => match rank(x).cmp(&rank(y)) {
+                Ordering::Equal if rank(x) == 1 => x.cmp(y),
+                // `RC` and `rc`: Gradle stops here and calls `1-RC-1` and
+                // `1-rc-2` equal, which its own `1-rc-1` contradicts.
+                Ordering::Equal => return None,
+                o => o,
+            },
+        };
+        if o != Ordering::Equal {
+            return Some(o);
+        }
+    }
+    // What is longer by a number is above, and by a text below.
+    let longer = |rest: Option<&String>| match rest {
+        None => Ordering::Equal,
+        Some(p) if is_digits(p) => Ordering::Greater,
+        Some(_) => Ordering::Less,
+    };
+    Some(match a.len().cmp(&b.len()) {
+        Ordering::Greater => longer(a.get(b.len())),
+        _ => longer(b.get(a.len())).reverse(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// NuGet
+// ---------------------------------------------------------------------------
+
+/// One to four numbers and labels.
+#[derive(Debug, Clone)]
+pub(super) struct Nuget {
+    nums: Vec<Num>,
+    labels: Vec<String>,
+}
+
+/// The largest `int`.
+const INT_MAX: &str = "2147483647";
+
+impl Nuget {
+    fn read(s: &str) -> Option<Nuget> {
+        let (s, _) = without_build(s)?;
+        let (nums, labels) = match s.split_once('-') {
+            Some((nums, labels)) => (nums, semver_pre(labels)?),
+            None => (s, Vec::new()),
+        };
+        let nums = nums
+            .split('.')
+            .take(5)
+            .map(|n| Num::read(n).filter(|n| n.at_most(INT_MAX)))
+            .collect::<Option<Vec<_>>>()?;
+        (nums.len() <= 4).then_some(Nuget { nums, labels })
+    }
+
+    fn order(&self, other: &Nuget) -> Ordering {
+        let o = padded(&self.nums, &other.nums);
+        if o != Ordering::Equal {
+            return o;
+        }
+        match (self.labels.is_empty(), other.labels.is_empty()) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => return Ordering::Greater,
+            (false, true) => return Ordering::Less,
+            (false, false) => {}
+        }
+        // As `int.TryParse`: a number too long for an `int` is a text, and
+        // the label `-1` is a number below zero.
+        let int = |l: &str| l.parse::<i32>().ok();
+        for (x, y) in self.labels.iter().zip(&other.labels) {
+            let o = match (int(x), int(y)) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => x.to_ascii_uppercase().cmp(&y.to_ascii_uppercase()),
+            };
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        self.labels.len().cmp(&other.labels.len())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bazel
+// ---------------------------------------------------------------------------
+
+/// `RELEASE[-PRERELEASE][+BUILD]`, both of dot-separated identifiers. The
+/// release takes any number of them, letters too, and is not padded:
+/// `1.0 < 1.0.0`.
+#[derive(Debug, Clone)]
+pub(super) struct Bazel {
+    release: Vec<String>,
+    pre: Vec<String>,
+}
+
+impl Bazel {
+    fn read(s: &str) -> Option<Bazel> {
+        let (s, _) = without_build(s)?;
+        let list = |s: &str| -> Option<Vec<String>> {
+            s.split('.')
+                .map(|id| is_identifier(id).then(|| id.to_string()))
+                .collect()
+        };
+        let (release, pre) = match s.split_once('-') {
+            Some((release, pre)) => (release, list(pre)?),
+            None => (s, Vec::new()),
+        };
+        // `latest`, a branch or a commit is no version to place.
+        if !release.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        Some(Bazel {
+            release: list(release)?,
+            pre,
+        })
+    }
+
+    fn order(&self, other: &Bazel) -> Ordering {
+        identifiers_order(&self.release, &other.release)
+            .then_with(|| semver_pre_order(&self.pre, &other.pre))
+    }
+}

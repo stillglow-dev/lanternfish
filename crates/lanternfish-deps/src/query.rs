@@ -23,7 +23,7 @@ use serde::Serialize;
 
 use crate::model::{Coordinate, Ecosystem, Scope, canonical_git_url};
 use crate::resolve::ForkClusters;
-use crate::version::{Range, Version, parse_range};
+use crate::version::{Range, Version, parse_query_range, parse_range};
 
 /// What a caller may see. `All` is the CLI default; an MCP server passes
 /// the caller's grants, as repos or as `(repo, ref)` pairs (`VR(P)`).
@@ -938,7 +938,7 @@ fn fold_verdicts<'s>(
             .into_iter()
             .min_by_key(|(v, scope)| (form_rank(&v.form), exp(v, scope)));
     }
-    if manifest.ends_with(".gradle") || manifest.ends_with(".gradle.kts") {
+    if is_gradle(manifest) {
         return verdicts
             .into_iter()
             .max_by_key(|(v, scope)| (exp(v, scope), form_rank(&v.form)));
@@ -1051,7 +1051,7 @@ pub fn dependents(
     let eco = coordinate.ecosystem;
     let range = match version_range {
         Some(r) => Some(
-            parse_range(eco, r)
+            parse_query_range(eco, r)
                 .ok_or_else(|| anyhow::anyhow!("cannot parse {r:?} as a {eco} version range"))?,
         ),
         None => None,
@@ -1087,13 +1087,11 @@ pub fn dependents(
         }
         if let Some(range) = &range {
             let m = match &e.resolved {
-                Some(r) => {
-                    match crate::facts::serve::bucket(eco, &r.kind, r.value.as_deref(), range) {
-                        "inside" => Some(true),
-                        "outside" => Some(false),
-                        _ => None,
-                    }
-                }
+                Some(r) => match r.bucket(eco, range) {
+                    "inside" => Some(true),
+                    "outside" => Some(false),
+                    _ => None,
+                },
                 None => version_match(eco, range, &e),
             };
             match m {
@@ -1135,24 +1133,41 @@ pub fn dependents(
     })
 }
 
+/// What a declared constraint allows the build to install. A bare version in
+/// a Gradle build is a minimum; in a `pom.xml` it is the version.
+fn declared_range(eco: Ecosystem, manifest: &str, value: &str) -> Option<Range> {
+    if eco == Ecosystem::Maven
+        && is_gradle(manifest)
+        && let Some(v) = Version::parse(eco, value)
+    {
+        return Some(Range::at_least(v));
+    }
+    parse_range(eco, value)
+}
+
+/// Whether a manifest is a Gradle build file.
+pub(crate) fn is_gradle(manifest: &str) -> bool {
+    manifest.ends_with(".gradle") || manifest.ends_with(".gradle.kts")
+}
+
+/// Whether an edge without a build fact is in the range. `None`: nothing in
+/// it says so, and something in it could not be compared.
 fn version_match(eco: Ecosystem, range: &Range, e: &EdgeOut) -> Option<bool> {
-    let locked: Vec<Version> = e
-        .locked
-        .iter()
-        .filter_map(|l| Version::parse(&l.value))
-        .collect();
-    if !locked.is_empty() {
-        return Some(locked.iter().any(|v| range.contains(v)));
+    let any = |answers: Vec<Option<bool>>| {
+        if answers.contains(&Some(true)) {
+            Some(true)
+        } else if answers.is_empty() || answers.contains(&None) {
+            None
+        } else {
+            Some(false)
+        }
+    };
+    if !e.locked.is_empty() {
+        let place = |l: &VersionFact| range.place(&Version::parse(eco, &l.value)?);
+        return any(e.locked.iter().map(place).collect());
     }
-    let declared: Vec<Range> = e
-        .declared
-        .iter()
-        .filter_map(|d| parse_range(eco, &d.value))
-        .collect();
-    if declared.is_empty() {
-        return None;
-    }
-    Some(declared.iter().any(|d| d.intersects(range)))
+    let meets = |d: &VersionFact| Some(declared_range(eco, &e.module, &d.value)?.intersects(range));
+    any(e.declared.iter().map(meets).collect())
 }
 
 /// A diagnostic, cited.
@@ -3487,5 +3502,86 @@ mod tests {
         // Submodule checkouts are not package modules that fail to publish.
         let p = publishes(&conn, "github.com/o/super", &f, &all).unwrap();
         assert_eq!((p.total, p.non_publishing_total), (0, 0));
+    }
+
+    /// Where the only edge to `coordinate` goes with a version filter:
+    /// `Some(true)` kept, `Some(false)` left out, `None` kept as unknown.
+    fn filtered(
+        eco: Ecosystem,
+        manifest: &str,
+        coordinate: &str,
+        rows: &[(&str, DepSource)],
+        range: &str,
+    ) -> Option<bool> {
+        let mut app = Repo::new("h/app");
+        let m = app.module(eco, manifest, ModuleRole::Primary);
+        for (value, source) in rows {
+            app.depend(m, coordinate, value, Scope::Compile, *source);
+        }
+        let mut corpus = Corpus {
+            repos: vec![RepoMeta {
+                repo_id: "h/app".into(),
+                clone_url: "https://h/app.git".into(),
+                ref_commits: vec!["c".into()],
+                ref_names: vec!["refs/heads/main".into()],
+                default_branch: "refs/heads/main".into(),
+                history: Default::default(),
+            }],
+            snapshots: vec![SnapshotResult {
+                snapshot: SnapshotId {
+                    repo_id: "h/app".into(),
+                    ref_name: "refs/heads/main".into(),
+                    commit: "c".into(),
+                },
+                files_read: BTreeMap::new(),
+                bytes_read: 0,
+                output: app.out,
+                facts: Default::default(),
+            }],
+            repos_without_default_ref: vec![],
+            history_unavailable: vec![],
+        };
+        let resolved = resolve::resolve(&mut corpus);
+        let mut conn = Connection::open_in_memory().unwrap();
+        store::write_conn(&mut conn, &corpus, &resolved, &[]).unwrap();
+        let c = parse_coordinate(coordinate).unwrap();
+        let out = dependents(&conn, &c, Some(range), &Filters::default(), &Visible::All).unwrap();
+        match &out.results[..] {
+            [] => {
+                assert_eq!(out.hidden.filtered, 1);
+                Some(false)
+            }
+            [e] => (!e.version_unknown).then_some(true),
+            more => panic!("{more:?}"),
+        }
+    }
+
+    #[test]
+    fn a_locked_version_that_cannot_be_read_is_not_outside() {
+        let npm = |rows: &[(&str, DepSource)]| {
+            filtered(Ecosystem::Npm, "package.json", "npm:x", rows, "^1.0.0")
+        };
+        let (locked, declared) = (DepSource::Locked, DepSource::Declared);
+        assert_eq!(npm(&[("^1", declared), ("1.2.0", locked)]), Some(true));
+        assert_eq!(npm(&[("^1", declared), ("2.0.0", locked)]), Some(false));
+        assert_eq!(npm(&[("^2", declared), ("a-commit", locked)]), None);
+        // Another lock that is outside does not settle it.
+        assert_eq!(
+            npm(&[("^1", declared), ("2.0.0", locked), ("a-commit", locked)]),
+            None
+        );
+    }
+
+    /// Gradle takes a declared version or any above it; a `pom.xml` takes it.
+    #[test]
+    fn a_declared_version_is_a_minimum_in_a_gradle_build() {
+        let of = |manifest: &str, range: &str| {
+            let rows = [("1.5", DepSource::Declared)];
+            filtered(Ecosystem::Maven, manifest, "maven:g:a", &rows, range)
+        };
+        assert_eq!(of("build.gradle.kts", "[1.6,2)"), Some(true));
+        assert_eq!(of("build.gradle.kts", "[1.0,1.5)"), Some(false));
+        assert_eq!(of("pom.xml", "[1.6,2)"), Some(false));
+        assert_eq!(of("pom.xml", "[1.5,2)"), Some(true));
     }
 }
