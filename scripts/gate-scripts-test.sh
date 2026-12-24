@@ -214,6 +214,7 @@ SH
 cat >scripts/c-test.sh <<'SH'
 echo c >>"$REC/ran"
 mktemp -d >>"$REC/left" # and nobody removes it
+echo "build dir: ${CARGO_BUILD_BUILD_DIR:-}" >"$REC/build-dir"
 if [ "$MODE" = count ]; then
   # How many of c, d and e run at once, as each of them sees it.
   : >"$REC/in.$$"
@@ -1205,6 +1206,8 @@ $(grep '=/nowhere$' "$REC/step.env")"
   gate pass
   truth "what the machine sets reaches a step" "$([ "$rc" = 0 ] && [ "$(grep -c -x -e "GIT_CONFIG_GLOBAL=$TMP/none" -e GIT_SSL_CAINFO=x \
     -e "CARGO_HOME=$HOME/.cargo" -e CARGO_NET_RETRY=3 -e LANTERNFISH_DATA=/data "$REC/step.env")" = 5 ]; echo $?)" "$out"
+  truth "... the gate's build directory reaches cargo, and no script test" \
+    "$(grep -qx "CARGO_BUILD_BUILD_DIR=$LF_GATE_DIR/target" "$REC/step.env" && grep -qx 'build dir: ' "$REC/build-dir"; echo $?)" "$(cat "$REC/build-dir")"
   truth "... and no program stands before rustc" "$(grep -qx RUSTC_WRAPPER= "$REC/step.env" && grep -qx RUSTC_WORKSPACE_WRAPPER= "$REC/step.env"; echo $?)"
   START=(env LANTERNFISH_RG=/x/rg LANTERNFISH_REQUIRE_ZOEKT=1)
   gate pass

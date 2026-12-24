@@ -1376,6 +1376,8 @@ run_script_tests() {
   # clean_tmp removes what a stopped file leaves there, with the lock still held.
   export TMPDIR="$CARGO_TARGET_DIR/tmp"
   mkdir -p "$TMPDIR"
+  # A test that builds in a target directory of its own must not build in here.
+  unset CARGO_BUILD_BUILD_DIR
   # exec: the step's first process, which the guard waits for, is the runner.
   exec python3 -I - "$$" "$SCRIPT_S" "$SCRIPT_JOBS" "$STEPS/script-files" "$@" <<'PYSCRIPTS'
 import os, signal, subprocess, sys, tempfile, time
