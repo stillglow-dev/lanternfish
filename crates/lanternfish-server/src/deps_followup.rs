@@ -560,7 +560,7 @@ pub fn call(
     let concise = args.get("response_format").and_then(Value::as_str) != Some("detailed");
     let mut probe = g.results.clone();
     let cut_by_deps1 = deps::cap_results(&mut probe, g.lists, concise.then_some(tool), deps::CAPS);
-    let (reason, cut) = deps::reason(&mut g, tool, args, caps);
+    let (reason, cut) = deps::reason(&mut g, tool, args, caps, ctx.names_every_cut());
     fu["section_a_cut_by_followup_cap"] = json!(cut && !cut_by_deps1);
     let mut results = g.results;
     if let Some(o) = results.as_object_mut() {

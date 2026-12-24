@@ -1377,7 +1377,7 @@ pub(crate) fn graph(
 
 /// Cap a graph part to the response budgets and wrap it in the envelope.
 fn finish(ctx: &Ctx, tool: &str, args: &Value, mut g: GraphPart) -> Result<Value, ToolError> {
-    let (reason, _) = reason(&mut g, tool, args, CAPS);
+    let (reason, _) = reason(&mut g, tool, args, CAPS, ctx.names_every_cut());
     to_value(&Envelope::of(
         ctx,
         reason.is_none() && !g.incomplete,
@@ -1388,22 +1388,28 @@ fn finish(ctx: &Ctx, tool: &str, args: &Value, mut g: GraphPart) -> Result<Value
 }
 
 /// Cap `g.results` to `caps` and say why the answer is short, if it is;
-/// the flag says whether the cap cut anything.
+/// the flag says whether the cap cut anything. `every_cut`: the arm names
+/// every cut ([`Ctx::names_every_cut`]).
 pub(crate) fn reason(
     g: &mut GraphPart,
     tool: &str,
     args: &Value,
     caps: Caps,
+    every_cut: bool,
 ) -> (Option<TruncationReason>, bool) {
     let (truncated, depth_capped) = (g.truncated, g.depth_capped);
     let concise =
         (args.get("response_format").and_then(Value::as_str) != Some("detailed")).then_some(tool);
     let capped = cap_results(&mut g.results, g.lists, concise, caps);
     let first = if capped {
-        Some((
-            Truncation::Cap,
-            "response size cap: lower limit, narrow with version_range, or drop include_transitive / include_nonprimary".to_owned(),
-        ))
+        let mut hint = "response size cap: lower limit, narrow with version_range, or drop include_transitive / include_nonprimary".to_owned();
+        // `max_depth` is a `cap` too, so `also` cannot name it here.
+        if depth_capped && every_cut {
+            hint.push_str(&format!(
+                "; dependents exist beyond max_depth too (at most {MAX_DEPTH})"
+            ));
+        }
+        Some((Truncation::Cap, hint))
     } else if truncated {
         Some((
             Truncation::KLimit,
@@ -1454,7 +1460,7 @@ mod tests {
             let rows = vec!["x".repeat(80); 5000];
             json!({"truncated": false, "results": rows})
         };
-        let why = |results, truncated, depth_capped| {
+        let told = |results, truncated, depth_capped, every_cut| {
             let mut g = GraphPart {
                 results,
                 truncated,
@@ -1464,8 +1470,11 @@ mod tests {
                 incomplete: false,
             };
             let args = json!({"response_format": "detailed"});
-            let (t, _) = reason(&mut g, "lf_deps_impact", &args, CAPS);
-            t.map(|t| (t.kind, t.also))
+            let (t, _) = reason(&mut g, "lf_deps_impact", &args, CAPS, every_cut);
+            t.map(|t| (t.kind, t.also, t.hint.unwrap()))
+        };
+        let why = |results, truncated, depth_capped| {
+            told(results, truncated, depth_capped, true).map(|(kind, also, _)| (kind, also))
         };
         assert_eq!(why(small(), false, false), None);
         assert_eq!(why(small(), true, false), Some((KLimit, vec![])));
@@ -1474,6 +1483,16 @@ mod tests {
         assert_eq!(why(big(), false, false), Some((Cap, vec![])));
         assert_eq!(why(big(), false, true), Some((Cap, vec![])));
         assert_eq!(why(big(), true, false), Some((Cap, vec![KLimit])));
+        // The size and `max_depth` have one name, so the hint tells them
+        // apart; a frozen arm keeps the hint it had.
+        let deeper = |depth_capped, every_cut| {
+            let (_, _, hint) = told(big(), false, depth_capped, every_cut).unwrap();
+            assert!(hint.starts_with("response size cap: "), "{hint}");
+            hint.contains("max_depth")
+        };
+        assert!(deeper(true, true));
+        assert!(!deeper(false, true));
+        assert!(!deeper(true, false));
     }
 
     #[test]
