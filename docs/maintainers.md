@@ -38,9 +38,45 @@ runner, another target or an alias in cargo's configuration. The gate's output
 names what it allows: flags and profiles in cargo's configuration, `test =
 false`, `doctest = false` and `harness = false`, test files that are no target,
 targets that need a feature, crates outside the workspace, and the toolchain.
-The caller's variables for cargo, rustc, rustup and nextest do not reach the
-run, but for those that change no test. To allow another setting, add it to
-`check_config` in the script.
+To allow another setting, add it to `check_config` in the script.
+
+A pass is of the commit and of nothing else:
+
+- **The tree.** After the checkout and before the verdict the gate compares its
+  worktree with the commit: `HEAD`, the index, and the content and mode of every
+  tracked file, which it hashes itself, so that marks in the index
+  (`skip-worktree`, `assume-unchanged`), cached times and filters count for
+  nothing. A difference is `GATE FAIL` (step `tree`) and names the files. So is a
+  file that a step wrote and put back, and a new file that no `.gitignore` of the
+  commit names: cargo would build it, or a check read it. A test therefore writes
+  to a temporary directory, not to the checkout. What the commit's `.gitignore`
+  names may appear, and is gone at the next checkout.
+- **The lock file.** Cargo runs with `--locked`: a `Cargo.lock` that does not fit
+  the manifests fails.
+- **The caller's variables.** Those for cargo, rustc, rustup, nextest, clippy,
+  python and git do not reach the run, but for those that say where a tool lives,
+  how it reaches the network and who commits. Nor do those that the tests read:
+  `LANTERNFISH_BLESS` and its like, by which a test rewrites what it expects,
+  and those that change how much a test does. The gate says which of these it was
+  given. A new variable that a test reads begins with `LANTERNFISH_` or `LF_`,
+  or is added to `passes_on` in the script; `gate-scripts-test.sh` fails on one
+  that would reach the run.
+- **Files above the worktree.** Settings of clippy and rustfmt there, or in the
+  home directory, are shut out. Of cargo's configuration outside the commit, the
+  step `config` lets through jobs, target directories, linkers and the network,
+  switches off `rustc-wrapper`, and refuses what could turn a failure into a pass
+  (other flags than the linker's, `[env]`, `rustdoc`, debug assertions, ...). It
+  also refuses tools that are not those of the toolchain that the commit names,
+  and attributes in the repository's `info/attributes`.
+- **The build cache.** Cargo does not tell two checkouts that share a target
+  directory apart. When something other than a gate has built in the gate's, or a
+  gate was killed there, the workspace's crates are built anew. Do not build
+  there while a gate runs.
+
+What is allowed but changes what a pass means is named in the verdict:
+`LANTERNFISH_GIT`, `_RG`, `_GREP`, `_ZOEKT_BIN` and the like, linker flags,
+build profiles and crate sources of the machine's cargo configuration, another
+nextest than the pinned one, and a `scripts/gate.sh` that is not the commit's.
 
 Each step writes to a file of its own, which the log names and gets when the
 step has ended. A step cannot read the terminal. When a step ends, or the gate

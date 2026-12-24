@@ -5,7 +5,8 @@
 # order, no more run at once than the limit, and a gate that is stopped
 # leaves none of their processes behind. Also what a pass needs besides: a
 # plan that is the one that was made, counts that no test can imitate, a stored
-# verdict; and that a gate stopped in any step ends all that the step started.
+# verdict; a tree that is the commit's before and after the steps; nothing of the
+# caller's that could turn a failure into a pass; and that a gate stopped in any step ends all that the step started.
 # The gate runs in a throwaway repository with toy test files and a stand-in
 # for cargo. No build runs.
 # At the end the same for the shells of ops/install/install-test.sh.
@@ -21,11 +22,11 @@ set -uo pipefail
 # The parts have nothing in common and mostly wait, so without an argument they
 # run side by side, each as a run of this script of its own (--part NAME), and
 # their output follows one after another.
-PARTS="proof limits stop deep faults config"
+PARTS="proof limits stop deep faults config tree"
 PART=""
 case "${1:-} ${2:-}" in
   " ") ;;
-  "--part proof" | "--part limits" | "--part stop" | "--part deep" | "--part faults" | "--part config") PART="$2" ;;
+  "--part proof" | "--part limits" | "--part stop" | "--part deep" | "--part faults" | "--part config" | "--part tree") PART="$2" ;;
   *) echo "usage: gate-scripts-test.sh [--part ${PARTS// /|}]" >&2; exit 2 ;;
 esac
 GATE="$(cd "$(dirname "$0")" && pwd)/gate.sh"
@@ -87,6 +88,9 @@ truth() { # name, condition result (0 = ok), what to show when it fails
 }
 
 unset CARGO_TARGET_DIR LF_GATE_SCRIPT_JOBS LF_GATE_SCRIPT_S
+# Named in the verdict when set, which is compared here.
+unset LANTERNFISH_GIT LANTERNFISH_RG LANTERNFISH_GREP LANTERNFISH_ZOEKT_BIN LANTERNFISH_ZOEKT_RE2_BIN \
+  LANTERNFISH_REQUIRE_ZOEKT LANTERNFISH_REQUIRE_ZOEKT_RE2
 export LF_GATE_DIR="$TMP/gate" LF_GATE_MIN_FREE_GB=0 LF_GATE_STOP_FREE_GB=0
 export LF_GATE_WAIT_MIN=0 LF_GATE_FF_GRACE_S=0 LF_GATE_BASE=main
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
@@ -301,6 +305,27 @@ cargo() {
       echo "clippy: words of its own"
       [ -z "$(command cat)" ] || { echo "clippy: reads what the gate was given to read"; return 1; }
       command env >"$REC/step.env"
+      declare -F >"$REC/step.functions"
+      # What a step can do to the tree; its working directory is the worktree.
+      case "$MODE" in
+        tree_edit) echo '# more' >>eval/test_a.py ;;
+        tree_lock) echo '# more' >>Cargo.lock ;;
+        tree_older) command git checkout -q HEAD~1 ;;
+        tree_there) command git checkout -q HEAD~1 && command git checkout -q - ;;
+        tree_marked) command git update-index --skip-worktree eval/test_a.py && echo '# more' >>eval/test_a.py ;;
+        tree_cached) # the same size and time, which is all that the index looks at
+          command cp -p eval/test_a.py "$REC/was" && sed 's/first line/FIRST line/' "$REC/was" >eval/test_a.py &&
+            touch -r "$REC/was" eval/test_a.py ;;
+        tree_back) command cp eval/test_a.py "$REC/was" && echo x >eval/test_a.py && command cp "$REC/was" eval/test_a.py ;;
+        tree_mode) chmod +x eval/test_a.py ;;
+        tree_gone) rm eval/note.txt ;;
+        tree_link) rm eval/note.txt && ln -s nowhere eval/note.txt ;;
+        tree_index) command git rm -q --cached eval/test_a.py ;;
+        tree_new) echo x >eval/new.py ;;
+        tree_repo) command git init -q eval/repo && echo x >eval/repo/f ;;
+        tree_hidden) mkdir eval/new && echo '*' | command tee eval/new/.gitignore >eval/new/f ;;
+        tree_ignored) mkdir out && echo x >out/f ;;
+      esac
       if [ "$MODE" = lowdisk ]; then
         : >"$REC/full"
         command sleep 300 &
@@ -1015,6 +1040,226 @@ $(grep -E '^(NEXTEST|RUST|CARGO)' "$REC/step.env")"
   rm -rf "$LF_GATE_DIR/lock"
 }
 
+part_tree() {
+  # ---- the tree that the steps see is the commit's
+  local names head f v keep
+  echo '/out/' >.gitignore
+  echo '# lock' >Cargo.lock
+  echo 'a note' >eval/note.txt
+  git add . && git commit -q -m "a lock"
+  echo '# later' >>eval/test_a.py
+  git add . && git commit -q -m later
+  head="$(git rev-parse HEAD)"
+  gate pass
+  truth "(the toys pass)" "$([ "$rc" = 0 ]; echo $?)" "$out"
+  tree() { # MODE, what the step does, the files that are named
+    gate "tree_$1"
+    truth "a step that $2: GATE FAIL names $3, and it is stored" \
+      "$([ "$rc" = 1 ] && grep -q "^GATE FAIL [0-9a-f]*: tree \[full: .*; not the commit's: $3\] (" <<<"$out" &&
+        grep -q "^GATE FAIL .*; not the commit's: $3\]" "$LF_GATE_DIR/results/$head" && [ ! -e "$LF_GATE_DIR/proof/$head" ]; echo $?)" "exit $rc, $out"
+  }
+  tree edit "edits a source" eval/test_a.py
+  tree lock "writes the lock file" Cargo.lock
+  tree older "checks out the commit before" "HEAD, eval/test_a.py, eval/test_a.py"
+  tree there "checks that out and comes back" eval/test_a.py
+  tree marked "marks a file skip-worktree and edits it" eval/test_a.py
+  tree cached "edits a file and keeps its size and time" eval/test_a.py
+  tree back "edits a file and puts it back" eval/test_a.py
+  tree mode "changes a mode" eval/test_a.py
+  tree gone "removes a file" eval/note.txt
+  tree link "puts a link in a file's place" eval/note.txt
+  tree index "takes a file out of the index" eval/test_a.py
+  tree new "leaves a new file" eval/new.py
+  tree repo "leaves a repository" eval/repo/
+  tree hidden "leaves files that ignore themselves" eval/new/.gitignore
+  gate tree_ignored
+  truth "a step that leaves a file which the commit's .gitignore names: GATE PASS" "$([ "$rc" = 0 ]; echo $?)" "$out"
+  truth "... and it is gone in the next run" "$(gate pass; [ "$rc" = 0 ] && [ ! -e "$LF_GATE_DIR/wt/out" ]; echo $?)"
+
+  # What git leaves alone at the checkout.
+  for v in skip-worktree assume-unchanged; do
+    echo "exit 1 # $v" >scripts/c-test.sh
+    git add . && git commit -q -m "a test that fails"
+    gate pass
+    git -C "$LF_GATE_DIR/wt" update-index "--$v" scripts/c-test.sh
+    git show "$head:scripts/c-test.sh" >"$LF_GATE_DIR/wt/scripts/c-test.sh"
+    gate pass
+    truth "a file marked $v that the checkout leaves as it was: no pass of the commit" \
+      "$(! grep -q '^GATE PASS' <<<"$out" && [ "$rc" = 1 ]; echo $?)" "$out"
+    # (git may write an assume-unchanged file anew, and then its test fails.)
+    [ "$v" = skip-worktree ] || continue
+    truth "... the file is named, stored too, and no step ran" \
+      "$(grep -q '^GATE FAIL [0-9a-f]*: tree: .* is not the commit: scripts/c-test.sh; ' "$LF_GATE_DIR/results/$(git rev-parse HEAD)" && [ ! -e "$REC/step.env" ]; echo $?)" "$out"
+    gate pass
+    truth "... and the next run tests the commit" "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: script-tests \[' <<<"$out"; echo $?)" "$out"
+  done
+  git reset -q --hard "$head"
+  printf '#!/bin/sh\necho x >>eval/test_a.py\necho x >more\n' >.git/hooks/post-checkout
+  chmod +x .git/hooks/post-checkout
+  for v in "a new worktree" "the worktree of a run before"; do
+    gate pass
+    truth "a hook that changes the checkout, in $v: GATE FAIL" \
+      "$([ "$rc" = 1 ] && grep -q '^GATE FAIL .*: tree: .* is not the commit: eval/test_a.py; ' <<<"$out"; echo $?)" "$out"
+    git checkout -q --detach "$head~1" 2>/dev/null
+    git checkout -q -f main
+  done
+  rm .git/hooks/post-checkout
+  git checkout -q -f main && git clean -qfd
+  mkdir "$TMP/bad" && cp eval/test_a.py "$TMP/bad/"
+  # A replacement: the same id, and another commit.
+  git checkout -q -b replaced
+  echo 'exit 1' >scripts/c-test.sh
+  git add . && git commit -q -m "a test that fails"
+  git replace HEAD main
+  gate pass
+  truth "a commit that git replace shows as another is tested as it is: GATE FAIL" \
+    "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: script-tests \[' <<<"$out"; echo $?)" "$out"
+  git replace -d HEAD >/dev/null
+  git checkout -q -f main
+
+  # ---- the build cache
+  cached() { # NAME, "stay" or "go": whether the builds that are there stay
+    gate pass
+    truth "$1: the workspace's builds $2" "$([ "$rc" = 0 ] && if [ "$2" = stay ]; then [ -e "$f/invoked.timestamp" ]; else [ ! -e "$f" ]; fi; echo $?)" "$out"
+  }
+  # (The toys have no crate, so all builds count as the workspace's; gate-test.sh
+  # has real ones.)
+  build() { mkdir -p "$f" && : >"$f/invoked.timestamp"; }
+  for v in .fingerprint/a-1 build/a/1/fingerprint; do # older and newer cargo
+    f="$LF_GATE_DIR/target/debug/$v"
+    build
+    rm -f "$LF_GATE_DIR/target/.gate-built"
+    cached "a build cache without the gate's mark ($v)" go
+    build && sleep 0.1 && : >"$LF_GATE_DIR/target/.gate-built"
+    cached "a build that is older than the mark" stay
+    build
+    cached "a build that is younger than the mark" go
+    build && sleep 0.1 && : >"$LF_GATE_DIR/target/.gate-built"
+    touch -t 203801010000 "$LF_GATE_DIR/target/.gate-built"
+    cached "a mark that is younger than now" go
+  done
+  mkdir -p "$LF_GATE_DIR/target/debug/other" && : >"$LF_GATE_DIR/target/.gate-built"
+  gate pass
+  truth "a build cache in which no build is known goes" "$([ "$rc" = 0 ] && [ ! -e "$LF_GATE_DIR/target/debug" ]; echo $?)" "$out"
+  build && sleep 0.1 && : >"$LF_GATE_DIR/target/.gate-built"
+  gate tree_edit
+  truth "a run whose tree was changed leaves no mark" "$([ "$rc" = 1 ] && [ ! -e "$LF_GATE_DIR/target/.gate-built" ]; echo $?)" "$out"
+
+  # ---- what the caller sets
+  # Every variable that the repository's programs and tests read, and every name
+  # that looks like one by which a test rewrites what it expects: none reaches a
+  # step but those listed here. A new one is given a prefix that the gate knows,
+  # or is added to passes_on in gate.sh.
+  keep="HOME PATH XDG_CONFIG_HOME LANTERNFISH_DATA LANTERNFISH_MIN_FREE_GB LANTERNFISH_GIT LANTERNFISH_RG LANTERNFISH_GREP
+    LANTERNFISH_ZOEKT_BIN LANTERNFISH_ZOEKT_RE2_BIN LANTERNFISH_REQUIRE_ZOEKT LANTERNFISH_REQUIRE_ZOEKT_RE2"
+  # (Apart from the command that runs it, for bash 3.2, as in part_config.)
+  cat >"$TMP/names.py" <<'PY'
+import pathlib, re, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+files = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], check=True, stdout=subprocess.PIPE).stdout.decode()
+found, consts, used = set(), {}, set()
+for f in filter(None, files.split("\0")):
+    if f.startswith("scripts/gate"):  # the gate's own words
+        continue
+    try:
+        text = (root / f).read_text()
+    except (OSError, UnicodeDecodeError):
+        continue
+    found.update(re.findall(r"\b[A-Z][A-Z0-9_]*_(?:(?:RE)?BLESS|REGEN(?:ERATE)?|OVERWRITE)\b", text))
+    found.update(re.findall(r"(?<=`)[A-Z][A-Z0-9]*_[A-Z0-9_]*(?=(?:=1|=<path>)[ `])", text) if f.endswith(".rs") else ())
+    if f.endswith(".rs"):
+        found.update(re.findall(r"""\b(?:env::var|env::var_os|option_env!|env!)\(\s*"([A-Z][A-Z0-9_]*)\"""", text))
+        # Through a function of the file's own, which may put a prefix before it.
+        found.update(re.findall(r"""\bvar\(\s*"([A-Z][A-Z0-9]*_[A-Z0-9_]*)\"""", text))
+        here = dict(re.findall(r"""\bconst (\w+): &(?:'static )?str\s*=\s*"([A-Z][A-Z0-9_]*)\"""", text))
+        for c in re.findall(r"\benv::(?:var|var_os)\(\s*&?(?:\w+::)*([A-Z][A-Z0-9_]*)", text):
+            if c in here:
+                found.add(here[c])
+            else:
+                used.add(c)
+        for c, name in here.items():
+            consts.setdefault(c, set()).add(name)
+    elif f.endswith(".py") and not f.startswith("scripts/test_"):
+        found.update(re.findall(r"""environ(?:\.get\(|\[)\s*["']([A-Z][A-Z0-9_]*)""", text))
+for c in used:
+    found |= consts.get(c, set())
+print(" ".join(sorted(n for n in found if not n.startswith("CARGO_"))))
+PY
+  names="$(python3 -I "$TMP/names.py" "$(dirname "$GATE")/..")"
+  for v in LANTERNFISH_BLESS LANTERNFISH_NAV_BLESS LANTERNFISH_STORE_VALUES_BLESS SB_GLOBS_WRITE R142A_SEEDS LANTERNFISH_FUZZ_CASES; do
+    truth "(the search finds $v)" "$(tr " " "\n" <<<"$names" | grep -qx "$v"; echo $?)" "$names"
+  done
+  START=(env)
+  for v in $names BLESS OTHER_BLESS LANTERNFISH_NEW_ONE CLIPPY_CONF_DIR CLIPPY_ARGS PYTHONOPTIMIZE PYTHONPATH GIT_EXEC_PATH \
+    GIT_LITERAL_PATHSPECS GIT_ATTR_SOURCE GIT_EXTERNAL_DIFF NEXTEST_TEST_THREADS RUSTC_WORKSPACE_WRAPPER CDPATH ENV GREP_OPTIONS; do
+    # shellcheck disable=SC2086,SC2116
+    case " $(echo $keep) " in *" $v "*) ;; *) START+=("$v=/nowhere") ;; esac
+  done
+  gate pass
+  START=(env)
+  truth "no variable that the tests read, and none that rewrites what they expect, reaches a step" \
+    "$([ "$rc" = 0 ] && [ -s "$REC/step.env" ] && ! grep '=/nowhere$' "$REC/step.env" >/dev/null; echo $?)" "$out
+$(grep '=/nowhere$' "$REC/step.env")"
+  truth "... and the gate says which it was given" "$(grep -q "^gate: the caller's variables that do not reach the checks: .*LANTERNFISH_BLESS" <<<"$out"; echo $?)" "$out"
+  START=(env GIT_CONFIG_GLOBAL="$TMP/none" GIT_SSL_CAINFO=x CARGO_HOME="$HOME/.cargo" CARGO_NET_RETRY=3 LANTERNFISH_DATA=/data)
+  gate pass
+  truth "what the machine sets reaches a step" "$([ "$rc" = 0 ] && [ "$(grep -c -x -e "GIT_CONFIG_GLOBAL=$TMP/none" -e GIT_SSL_CAINFO=x \
+    -e "CARGO_HOME=$HOME/.cargo" -e CARGO_NET_RETRY=3 -e LANTERNFISH_DATA=/data "$REC/step.env")" = 5 ]; echo $?)" "$out"
+  truth "... and no program stands before rustc" "$(grep -qx RUSTC_WRAPPER= "$REC/step.env" && grep -qx RUSTC_WORKSPACE_WRAPPER= "$REC/step.env"; echo $?)"
+  START=(env LANTERNFISH_RG=/x/rg LANTERNFISH_REQUIRE_ZOEKT=1)
+  gate pass
+  START=(env)
+  truth "a program that the caller chooses for the tests is named in the verdict" \
+    "$([ "$rc" = 0 ] && grep -q '^GATE PASS [0-9a-f]* \[full: --full was given; the caller sets LANTERNFISH_RG LANTERNFISH_REQUIRE_ZOEKT\] (' <<<"$out"; echo $?)" "$out"
+  truth "... and in the record beside the pass" "$(grep -qx 'allowed=the caller sets LANTERNFISH_RG LANTERNFISH_REQUIRE_ZOEKT' "$LF_GATE_DIR/proof/$head"; echo $?)"
+
+  # Functions of the caller's, in place of programs: the gate itself, and not
+  # with the toys' stand-ins, which would be such functions too. No crate is
+  # there to build, so clippy and the tests fail; cargo as a function would pass.
+  for v in exported BASH_ENV; do
+    (
+      cargo() { case "$1 $2" in "nextest --version") echo 'cargo-nextest 0.9.152' ;; "nextest run") echo '     Summary [   0.310s] 8 tests run: 8 passed' ;; esac; }
+      if [ "$v" = exported ]; then export -f cargo; else declare -f cargo >"$TMP/env.sh" && export BASH_ENV="$TMP/env.sh"; fi
+      MODE=pass bash "$GATE" --full HEAD >"$TMP/out" 2>&1
+    )
+    rc=$?
+    out="$(cat "$TMP/out")"
+    truth "a function cargo of the caller's ($v) does not stand in for cargo" \
+      "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*:.* clippy' <<<"$out"; echo $?)" "$out"
+  done
+
+  # ---- the path check does not go by the user's attributes
+  git checkout -q -b paths main
+  cp "$(dirname "$GATE")/check-no-local-paths.sh" scripts/
+  printf '/%s/someone/x\n' Users >p.txt
+  git add . && git commit -q -m "a path"
+  echo '*.txt binary' >"$TMP/attributes"
+  git config -f "$TMP/gitconfig" core.attributesFile "$TMP/attributes"
+  START=(env GIT_CONFIG_GLOBAL="$TMP/gitconfig")
+  gate pass
+  START=(env)
+  truth "a local path in a file that the user's git takes for binary: GATE FAIL" \
+    "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: paths \[' <<<"$out"; echo $?)" "$out"
+  mkdir -p .git/info && cp "$TMP/attributes" .git/info/attributes
+  gate pass
+  truth "... and in one that the repository's info/attributes names: refused" \
+    "$([ "$rc" = 1 ] && grep -q '^  refused: .*info/attributes has attributes of its own' <<<"$out"; echo $?)" "$out"
+  rm .git/info/attributes
+  git checkout -q main
+
+  # ---- a gate that is not the commit's own
+  git checkout -q -b gates main
+  cp "$GATE" scripts/gate.sh
+  git add . && git commit -q -m "the gate"
+  gate pass
+  truth "a commit with this gate: nothing is said of it" "$([ "$rc" = 0 ] && ! grep -q "not the commit's" <<<"$out"; echo $?)" "$out"
+  echo '# more' >>scripts/gate.sh
+  git add . && git commit -q -m "another gate"
+  gate pass
+  truth "a commit with another gate: the verdict says so" "$([ "$rc" = 0 ] && grep -q "^GATE PASS .*; scripts/gate.sh is not the commit's\]" <<<"$out"; echo $?)" "$out"
+  git checkout -q main
+}
+
 part_config() {
   # ---- what can leave tests out. The gate's check alone, in a workspace of
   # two crates; no build runs. gate-test.sh has a real run with it.
@@ -1087,6 +1332,43 @@ part_config() {
   cargo_conf "the environment" passes "note: .* env.LANTERNFISH_X$" '[env]\nLANTERNFISH_X = "1"'
   cargo_conf "a build profile" passes "note: .* profile.test.debug-assertions$" '[profile.test]\ndebug-assertions = false'
   cargo_conf "what has no effect on a test" passes "" '[net]\nretry = 5\n[build]\njobs = 2\n[alias]\nb = "build"'
+
+  # cargo's, outside the commit: in a directory above it
+  above() { # NAME, what happens, a pattern, the file's text
+    mkdir "$TMP/.cargo" && printf '%b\n' "$4" >"$TMP/.cargo/config.toml"
+    config "cargo, above the commit: $1" "$2" "$3"
+    rm -r "$TMP/.cargo"
+  }
+  local no="refused: cargo's configuration outside the commit sets" yes="for the verdict: cargo's configuration outside the commit sets"
+  above "flags that silence the lints" refused "$no build.rustflags:" '[build]\nrustflags = ["--cap-lints", "allow"]'
+  above "... beside a flag of the linker" refused "$no target.x.rustflags:" '[target.x]\nrustflags = "-C link-arg=-s --cap-lints allow"'
+  above "flags of the linker" passes "$yes build.rustflags$" '[build]\nrustflags = ["-C", "link-arg=-fuse-ld=mold", "-Ctarget-cpu=native"]'
+  above "a program for rustdoc" refused "$no build.rustdoc:" '[build]\nrustdoc = "true"'
+  above "a program for rustc" refused "$no build.rustc:" '[build]\nrustc = "rustc"'
+  above "the environment of the tests" refused "$no env.LANTERNFISH_BLESS:" '[env]\nLANTERNFISH_BLESS = "1"'
+  above "... of the C compiler" passes "$yes env.CC$" '[env]\nCC = "cc"'
+  above "no debug assertions" refused "$no profile.test.debug-assertions:" '[profile.test]\ndebug-assertions = false'
+  above "an optimised build" passes "$yes profile.dev.opt-level$" '[profile.dev]\nopt-level = 1'
+  above "another source of crates" passes "$yes source.x.directory$" '[source.x]\ndirectory = "/x"'
+  above "a crate in place of another" refused "$no paths:" 'paths = ["/x"]'
+  above "a runner" refused "refused: .* target.x.runner:" '[target.x]\nrunner = "true"'
+  mkdir "$TMP/.cargo" && printf '[net]\nretry = 5\n[build]\njobs = 2\ntarget-dir = "/x"\nrustc-wrapper = "x"\n[target.x]\nlinker = "x"\n' >"$TMP/.cargo/config.toml"
+  out="$(check_config 2>&1)" && rc=0 || rc=$?
+  truth "cargo, above the commit: jobs, a target directory, a linker, the network: passes, and none is for the verdict" \
+    "$([ "$rc" = 0 ] && ! grep -q 'for the verdict' <<<"$out"; echo $?)" "$out"
+  rm -r "$TMP/.cargo"
+
+  # the tools
+  mkdir "$TMP/tools"
+  tool() { # NAME, the arguments it answers by itself, its answer
+    printf '#!/bin/sh\n[ "$*" = "%s" ] && { echo "%s"; exit; }\nexec "%s" "$@"\n' "$2" "$3" "$(command -v "$1")" >"$TMP/tools/$1"
+    chmod +x "$TMP/tools/$1"
+    PATH="$TMP/tools:$PATH" config "$4" refused "$5"
+    rm "$TMP/tools/$1"
+  }
+  tool rustc --version "rustc 1.0.0 (x)" "a toolchain that the commit does not name" "refused: the toolchain is not the "
+  tool cargo "clippy --version" "clippy 0.0.1" "a clippy that is not the toolchain's" 'refused: `cargo clippy` is not that of the toolchain'
+  tool cargo "fmt --version" "" "a rustfmt that says nothing" 'refused: `cargo fmt` is not that of the toolchain'
 
   # the manifests'
   printf '[lib]\ntest = false\ndoctest = false\n' >>crates/b/Cargo.toml

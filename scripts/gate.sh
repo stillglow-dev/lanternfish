@@ -44,6 +44,13 @@
 # the gate's own words: each step writes to a file of its own, which the log
 # gets when the step has ended.
 #
+# A pass is of the commit, and of nothing else: every file is compared with the
+# commit after the checkout and before the verdict (prove_tree); cargo runs with
+# --locked; what the caller's environment and the files above the worktree could
+# change is unset, shut out or refused (passes_on, shut_out, check_config), and
+# what is allowed but changes what a pass means is named in the verdict; and
+# nothing that another build left in the build cache counts (own_builds).
+#
 # Tests run in parallel under cargo-nextest (D65), with the groups of
 # .config/nextest.toml for the tests that must run alone, and the doctests
 # under cargo test --doc. Without cargo-nextest on PATH the gate runs
@@ -118,6 +125,18 @@
 #                         the tests, which run over the fixtures (default 2, D57)
 set -uo pipefail
 
+# A function that the caller exported, or that BASH_ENV made, would stand in for
+# a program that the gate runs. (A shell that reads this file with `source` has
+# its own on purpose, and --plan gives no verdict.)
+case " $* " in
+  *" --plan "*) ;;
+  *)
+    if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+      for v in $(compgen -A function); do unset -f "$v"; done
+    fi
+    ;;
+esac
+
 # Tests make temp directories with the caller's umask. Under 0002 (Ubuntu's
 # default) they are group-writable, and the product refuses secrets and git
 # there. Only those two write bits are added: a stricter umask stays.
@@ -127,6 +146,9 @@ umask g-w,o-w
 # the repository of its working directory and on its own worktree.
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars 2>/dev/null)
+# A replacement (git replace) would show another commit under the same id.
+export GIT_NO_REPLACE_OBJECTS=1
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/${BASH_SOURCE[0]##*/}"
 
 [ -n "${HOME:-}" ] || {
   echo "gate: HOME is not set; the gate needs it, also when LF_GATE_DIR is set" >&2
@@ -161,16 +183,37 @@ for d in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin" /opt/homebrew/bin; do
 done
 export PATH
 
-# What the caller's environment sets for cargo, rustc, rustup and nextest does
-# not reach the run: another profile, retries, a runner, flags or a toolchain
-# could leave tests out or change what a failure is. Kept: where these tools
-# live, how they reach the network, and what changes no test.
-for v in $(env | sed -E -n 's/^((__CARGO|CARGO|RUST|NEXTEST)[A-Za-z0-9_]*)=.*/\1/p'); do
-  case "$v" in
+# What the caller's environment sets for the tools and the tests does not reach
+# the run: another profile, retries, a runner, flags or a toolchain could leave
+# tests out or change what a failure is; LANTERNFISH_BLESS=1 and its like make a
+# test write down what it got as what it wants, and pass; others make a test
+# smaller. Kept: where the tools live, how they reach the network, who commits,
+# and what changes no test. TOOL_VARS choose the programs that the tests run, or
+# ask for more tests: kept, and named in the verdict. A variable that a test
+# reads and that has none of these prefixes is added here (gate-scripts-test.sh
+# looks for one).
+TOOL_VARS="LANTERNFISH_GIT LANTERNFISH_RG LANTERNFISH_GREP LANTERNFISH_ZOEKT_BIN LANTERNFISH_ZOEKT_RE2_BIN
+  LANTERNFISH_REQUIRE_ZOEKT LANTERNFISH_REQUIRE_ZOEKT_RE2"
+passes_on() { # NAME: does this variable reach the run?
+  case "$1" in
     CARGO_HOME | CARGO_HTTP_* | CARGO_NET_* | CARGO_REGISTR* | CARGO_BUILD_JOBS | CARGO_TARGET_*_LINKER) ;;
     RUSTUP_HOME | RUSTUP_DIST_* | RUSTUP_UPDATE_ROOT | RUST_BACKTRACE) ;;
-    *) unset "$v" ;;
+    GIT_NO_REPLACE_OBJECTS | GIT_AUTHOR_* | GIT_COMMITTER_* | GIT_EDITOR | GIT_ASKPASS | GIT_TERMINAL_PROMPT) ;;
+    GIT_SSL_* | GIT_SSH* | GIT_HTTP_* | GIT_PROXY_* | GIT_CONFIG_GLOBAL | GIT_CONFIG_SYSTEM | GIT_CONFIG_NOSYSTEM) ;;
+    LF_GATE_* | LANTERNFISH_DATA | LANTERNFISH_MIN_FREE_GB) ;;
+    __CARGO* | CARGO* | RUST* | NEXTEST* | CLIPPY_* | PYTHON* | GIT_*) return 1 ;;
+    BASH_ENV | ENV | CDPATH | GREP_OPTIONS) return 1 ;;
+    LANTERNFISH_* | LF_* | SB_* | R142A_* | T0_* | *BLESS*)
+      # shellcheck disable=SC2086,SC2116
+      case " $(echo $TOOL_VARS) " in *" $1 "*) ;; *) return 1 ;; esac
+      ;;
   esac
+}
+DROPPED=""
+for v in $(env | sed -E -n 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p'); do
+  passes_on "$v" && continue
+  unset "$v"
+  case "$v" in LANTERNFISH_* | SB_* | R142A_* | T0_* | *BLESS*) DROPPED="$DROPPED $v" ;; esac
 done
 
 # Free space on the gate's volume, in whole GB (10^9 bytes, as D52 counts).
@@ -286,6 +329,8 @@ proof_covers() { # X
   [ -f "$pf" ] || return 1
   # A record cut short is no record: its last line says it is whole.
   [ "$(tail -1 "$pf")" = "end=1" ] || return 1
+  # Nor is one of a gate that did not compare the tree with the commit.
+  [ "$(proof_get "$pf" tree)" = "$1" ] || return 1
   [ "$(proof_get "$pf" base)" = "$BASE_BRANCH" ] || return 1
   [ "$(proof_get "$pf" lint)" = 1 ] || return 1
   covers "$(proof_get "$pf" tests)" "$TEST_ARGS" || return 1
@@ -296,7 +341,7 @@ proof_covers() { # X
 }
 
 docs_recheck() {
-  RECHECK_OF=""
+  RECHECK_OF="" RECHECK_ALLOWED=""
   [ "$STALE_OK" -eq 0 ] || return
   case "$TIER" in scoped:*) ;; *) return ;; esac
   [ "$LINT" = 1 ] || return # nothing to save on a change that is documents already
@@ -316,6 +361,7 @@ docs_recheck() {
     docs_only_diff "$x" || continue
     proof_covers "$x" || continue
     RECHECK_OF="$(git rev-parse --short "$x")"
+    RECHECK_ALLOWED="$(proof_get "$GATE_DIR/proof/$x" allowed)"
     break
   done
   [ -n "$RECHECK_OF" ] || return
@@ -463,7 +509,7 @@ if why_full:
     plan("full: " + why_full, "1", "--workspace", SCRIPT_DIRS)
 
 meta = json.loads(subprocess.run(
-    ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+    ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
     check=True, capture_output=True, text=True).stdout)
 members = {p["name"] for p in meta["packages"]}
 deps = {p["name"]: {d["name"] for d in p["dependencies"]} & members
@@ -587,8 +633,17 @@ compute_plan() {
   [ "$RUNNER" = nextest ] && [ "$NEXTEST_V" != "$NEXTEST_PIN" ] && NOTE="$NOTE; cargo-nextest $NEXTEST_V, not the pinned $NEXTEST_PIN"
   [ "$BASE_BRANCH" != main ] && NOTE="$NOTE; base $BASE_BRANCH@$(git rev-parse --short "$BASE_TIP")"
   [ "$STALE_OK" -eq 1 ] && is_stale && NOTE="$NOTE; stale-ok: lacks $BASE_BRANCH's tip"
+  # What is allowed and changes what a pass means.
+  local tools="" own
+  for v in $TOOL_VARS; do [ -z "${!v:-}" ] || tools="$tools $v"; done
+  [ -z "$tools" ] || NOTE="$NOTE; the caller sets$tools"
+  own="$(git rev-parse --verify --quiet "$SHA:scripts/gate.sh")" &&
+    [ "$(git hash-object --no-filters "$SELF")" != "$own" ] && NOTE="$NOTE; scripts/gate.sh is not the commit's"
+  # The pass that a docs re-check stands on had its own.
+  [ -z "$RECHECK_ALLOWED" ] || NOTE="$NOTE; $RECHECK_OF passed with: $RECHECK_ALLOWED"
   # What a later docs re-check may rely on: the plan before any note.
   PROOF_LINT="$LINT" PROOF_TESTS="$TEST_ARGS" PROOF_SCRIPTS="$SCRIPT_TESTS" PROOF_SLOW="$SLOW_NAMES"
+  PROOF_ALLOWED="${tools:+the caller sets$tools}"
   TIER="$TIER$NOTE"
   # The steps of which each must end well: see step().
   case "$LINT" in
@@ -599,7 +654,7 @@ compute_plan() {
   DUE="$DUE test test-count test-crates"
   [ "$RUNNER" != nextest ] || DUE="$DUE doctest"
   [ -z "$SCRIPT_TESTS" ] || DUE="$DUE script-tests script-count"
-  DUE="$DUE paths licences config"
+  DUE="$DUE paths licences config tree"
   # Nothing after this changes what the steps go by.
   readonly LINT TEST_ARGS SCRIPT_TESTS SLOW_FILTER SLOW_NAMES SLOW_SAY RUNNER RECHECK_OF DUE
   echo "== plan: $TIER | lint=$LINT | tests: $TEST_ARGS | files: ${SCRIPT_TESTS:-none}" >>"$LOG"
@@ -707,6 +762,7 @@ clean_tmp() {
 }
 
 WATCH=""
+BUILDING=""  # set while what is in the build cache is not known to be the commit's
 STEPS=""     # directory: a file for the output of each step, and `go`
 STEP_PID=""  # the step that runs, and its guard
 GUARD_PID=""
@@ -940,6 +996,8 @@ cleanup() {
     done
   fi
   stop_watch "$WATCH"
+  # What a run that was stopped has built is the commit's too, if its tree is.
+  if [ -n "$BUILDING" ] && prove_tree end >/dev/null 2>&1; then : >"$BUILT"; elif [ -n "$BUILDING" ]; then distrust_tree; fi
   [ -z "$STEPS" ] || rm -rf "$STEPS"
   rm -f "$GATE_DIR/verdict.$$"
   if [ "$(cat "$LOCK/pid" 2>/dev/null || true)" = "$$" ]; then
@@ -1053,17 +1111,20 @@ rm -f "$GATE_DIR/results/$SHA" "$GATE_DIR/proof/$SHA" 2>/dev/null || {
 
 # ---- the commit, in the gate's own worktree
 if [ -e "$WT/.git" ]; then
-  git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -qfdx
+  git -C "$WT" checkout -q --detach -f "$SHA"
 else
   git worktree prune
   git worktree add -q --detach "$WT" "$SHA"
-fi || {
+fi && git -C "$WT" clean -qffdx || { # -ff: a repository that a test left there too
   echo "GATE FAIL $SHORT: could not check the commit out in $WT" >&2
   exit 1
 }
 cd "$WT" || exit 1
 
-export CARGO_TARGET_DIR="$GATE_DIR/target"
+export CARGO_TARGET_DIR="$GATE_DIR/target" CARGO_BUILD_BUILD_DIR="$GATE_DIR/target"
+# Empty: whatever cargo's configuration names, no program stands before rustc.
+# (cargo clippy sets the second for itself.)
+export RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER=""
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
 # No colour codes in the log the counts are read from.
 export CARGO_TERM_COLOR=never NO_COLOR=1
@@ -1081,6 +1142,182 @@ mkdir "$GATE_DIR/steps.$$" || {
 }
 STEPS="$GATE_DIR/steps.$$"
 echo "gate: $SHORT, log $LOG"
+[ -z "$DROPPED" ] || echo "gate: the caller's variables that do not reach the checks:$DROPPED"
+
+# ---- the tree is the commit's
+# prove_tree start|end: compares the worktree with the commit, and says what
+# differs, a line for each. It hashes the files itself: marks in the index
+# (skip-worktree, assume-unchanged), the times that git keeps there, filters and
+# git's configuration do not count. HEAD is the commit; the index lists the
+# commit's files; each has the commit's content and mode. At the start there is
+# nothing else. At the end there may be what the commit's .gitignore files name;
+# any other new file is a difference too: cargo builds a new file in tests/, and
+# a check can read it, so the run was not one of the commit alone. At the end a
+# file must also be the one that was there at the start, not written again: the
+# steps may have seen something else in between.
+prove_tree() {
+  python3 -I - "$1" "$SHA" "$STEPS" <<'PYTREE'
+import hashlib, json, os, stat, subprocess, sys
+
+when, commit, steps = sys.argv[1:]
+env = dict(os.environ, GIT_NO_REPLACE_OBJECTS="1", GIT_OPTIONAL_LOCKS="0")
+own = dict(env, GIT_INDEX_FILE="%s/index.%s" % (steps, when))
+wrong = []
+
+
+def say(name, what):
+    name = os.fsdecode(name)
+    wrong.append(name if name.isprintable() else json.dumps(name))
+    print("  not the commit's: %s: %s" % (wrong[-1], what))
+
+
+def git(*args, env=env):
+    return subprocess.run(
+        ("git", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.sparseCheckout=false") + args,
+        env=env, check=True, stdout=subprocess.PIPE).stdout
+
+
+def names(*args):
+    return [n for n in git("ls-files", "-z", "--others", *args, env=own).split(b"\0") if n]
+
+
+top = git("rev-parse", "--show-toplevel").rstrip(b"\n")
+if not os.path.samefile(top, "."):
+    say("the worktree", "it is that of " + os.fsdecode(top))
+head = git("rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+if head != commit:
+    say("HEAD", "it is " + head)
+
+tree = {}
+for line in git("ls-tree", "-r", "-z", "--full-tree", commit).split(b"\0"):
+    if line:
+        meta, name = line.split(b"\t", 1)
+        mode, _, oid = meta.split()
+        tree[name] = (mode, oid)
+index = {}
+for line in git("ls-files", "-s", "-z").split(b"\0"):
+    if line:
+        meta, name = line.split(b"\t", 1)
+        mode, oid, stage = meta.split()
+        index[name] = (mode, oid) if stage == b"0" else None
+for name in sorted(set(tree) | set(index)):
+    if index.get(name) != tree.get(name):
+        say(name, "the index has another entry" if name in tree and name in index
+            else "it is not in the index" if name in tree else "only the index has it")
+
+stamps = {}
+for name, (mode, oid) in sorted(tree.items()):
+    try:
+        st = os.lstat(name)
+        if stat.S_ISLNK(st.st_mode):
+            now, data = b"120000", os.readlink(name)
+        elif stat.S_ISREG(st.st_mode):
+            now = b"100755" if st.st_mode & stat.S_IXUSR else b"100644"
+            with open(name, "rb") as f:
+                data = f.read()
+        else:
+            say(name, "it is no file")
+            continue
+    except OSError as e:
+        say(name, e.strerror)
+        continue
+    h = hashlib.sha256() if len(oid) == 64 else hashlib.sha1()
+    h.update(b"blob %d\0" % len(data) + data)
+    if h.hexdigest().encode() != oid:
+        say(name, "other content")
+    elif now != mode:
+        say(name, "mode %s, not %s" % (now.decode(), mode.decode()))
+    stamps[os.fsdecode(name)] = [st.st_ino, st.st_size, st.st_mtime_ns]
+
+git("read-tree", commit, env=own)
+record = steps + "/tree.start"
+if when == "start":
+    for name in names():
+        say(name, "the commit has no such file")
+    with open(record, "w") as f:
+        json.dump(stamps, f)
+else:
+    with open(record) as f:
+        was = json.load(f)
+    for name in sorted(stamps):
+        if was.get(name) != stamps[name] and name not in wrong:
+            say(name, "it was written during the run")
+    # A new .gitignore could hide itself and more.
+    new = set(names("--exclude-per-directory=.gitignore"))
+    new |= {n for n in names() if os.path.basename(n) == b".gitignore"}
+    for name in sorted(new):
+        say(name, "it appeared during the run, and no .gitignore of the commit names it")
+with open(steps + "/tree.wrong", "w") as f:
+    more = len(wrong) - 5
+    f.write(", ".join(wrong[:5]) + (" and %d more" % more if more > 0 else ""))
+sys.exit(1 if wrong else 0)
+PYTREE
+}
+# After a difference: without its index git writes every file of the next checkout
+# anew, whatever was marked or kept there.
+distrust_tree() {
+  local index
+  [ "$(git rev-parse --show-toplevel 2>/dev/null)" -ef "$WT" ] &&
+    index="$(git rev-parse --git-path index)" && rm -f "$index"
+}
+not_the_commit() { # VERDICT: says it, and stores it
+  VERDICT="GATE FAIL $SHORT: $1 ($(date '+%Y-%m-%d %H:%M'), log $LOG)"
+  printf '%s\n' "$VERDICT" >"$GATE_DIR/results/$SHA"
+  echo "$VERDICT" >&2
+  exit 1
+}
+prove_tree start >"$STEPS/tree.out" 2>&1 || {
+  tee -a "$LOG" <"$STEPS/tree.out" >&2
+  distrust_tree
+  not_the_commit "tree: the checkout in $WT is not the commit: $(cat "$STEPS/tree.wrong" 2>/dev/null || echo "it could not be compared"); the next run writes it anew"
+}
+
+# ---- what lies above the worktree
+# clippy and rustfmt look for their settings from each crate upwards, to the
+# root, and rustfmt then in the home directory: a file there could allow what the
+# commit forbids. The first one found counts, so an empty one is put just above
+# the worktree; the commit's own come before it. (cargo reads all: check_config.)
+shut_out() {
+  local f
+  for f in clippy rustfmt; do
+    rm -rf "${GATE_DIR:?}/$f.toml" "$GATE_DIR/.$f.toml" && : >"$GATE_DIR/.$f.toml" || return 1
+  done
+}
+shut_out || not_the_commit "could not write the empty settings of clippy and rustfmt in $GATE_DIR"
+
+# ---- what another build left in the build cache
+# cargo takes a crate for built when no source is younger than the build, and
+# does not tell apart two checkouts that share a target directory. So a build of
+# another commit there, by anyone but the gate, would be tested in place of this
+# one. A run that ends in order marks the time. When a build is younger than that
+# mark, or than now, or there is no mark, the workspace's crates are built anew;
+# those of the registry stay.
+BUILT="$GATE_DIR/target/.gate-built"
+builds() { # [find's tests]: when cargo began each build, in either layout of its directory
+  find "$CARGO_TARGET_DIR" -maxdepth 6 -path "$CARGO_TARGET_DIR/tmp" -prune -o -name invoked.timestamp "$@" -print
+}
+own_builds() {
+  local t="$CARGO_TARGET_DIR" all young names n
+  : >"$STEPS/now" || return 1
+  if [ -d "$t/debug" ]; then
+    all="$(builds)" || return 1
+    if [ -f "$BUILT" ] && [ -n "$all" ] && [ -z "$(find "$BUILT" -newer "$STEPS/now")" ] &&
+      young="$(builds -newer "$BUILT")" && [ -z "$young" ]; then :; else
+      echo "gate: the build cache is not as a gate left it: the workspace's crates are built anew"
+      names="$(cargo metadata --locked --no-deps --format-version 1 2>>"$LOG" | python3 -I -c 'import json, sys
+print("\n".join(p["name"] for p in json.load(sys.stdin)["packages"]))' 2>>"$LOG")" || names=""
+      # Neither the crates nor their builds are known: all goes.
+      if [ -z "$names" ] || [ -z "$all" ]; then rm -rf "$t"/*/.fingerprint "$t"/*/build "$t/debug" || return 1; fi
+      for n in $names; do
+        rm -rf "$t"/*/.fingerprint/"$n"-* "$t"/*/build/"$n" "$t"/*/build/"$n"-* || return 1
+      done
+    fi
+  fi
+  # No mark while this run builds: it could be killed.
+  rm -f "$BUILT"
+}
+own_builds || not_the_commit "could not clear the build cache in $CARGO_TARGET_DIR"
+BUILDING=1
 
 # ---- stop the run, rather than fill the disk
 (
@@ -1278,17 +1515,17 @@ def leave(why):  # what cannot be read is no pass
     sys.exit(1)
 
 
-def out(*cmd, **env):
+def out(*cmd, where=".", **env):
     try:
-        return subprocess.run(cmd, check=True, stdout=subprocess.PIPE,
+        return subprocess.run(cmd, check=True, stdout=subprocess.PIPE, cwd=where,
                               env=dict(os.environ, **env)).stdout.decode()
     except (OSError, subprocess.CalledProcessError):
         leave("`%s` failed, so what it would show is not known (see the log)" % " ".join(cmd))
 
 
-def settings(*more):  # `cargo config` is not stable yet
-    return json.loads(out("cargo", "-Zunstable-options", *more, "config", "get", "--format", "json",
-                          RUSTC_BOOTSTRAP="1"))
+def settings(*more, cargo="cargo", where="."):  # `cargo config` is not stable yet
+    return json.loads(out(cargo, "-Zunstable-options", *more, "config", "get", "--format", "json",
+                          where=where, RUSTC_BOOTSTRAP="1"))
 
 
 def leaves(value, path=()):  # the path of each setting, without the places in lists
@@ -1302,7 +1539,24 @@ def leaves(value, path=()):  # the path of each setting, without the places in l
         yield path
 
 
-print("  toolchain: " + out("rustc", "--version").strip())
+version = out("rustc", "--version").strip()
+print("  toolchain: " + version)
+# The one that the commit names, and each tool from it: a directory's override in
+# rustup, or another program of the name on PATH or in cargo's home, would check
+# something else, or nothing.
+try:
+    with open("rust-toolchain.toml", encoding="utf-8") as text:
+        pin = re.search(r"""^\s*channel\s*=\s*["'](\d+\.\d+\.\d+)["']""", text.read(), re.M)
+except FileNotFoundError:
+    pin = None
+if pin and version.split()[1:2] != [pin[1]]:
+    refuse("the toolchain is not the %s of rust-toolchain.toml" % pin[1])
+BIN = out("rustc", "--print", "sysroot").strip() + "/bin/"
+for cmd, own in ((("cargo",), "cargo"), (("cargo", "clippy"), "cargo-clippy"), (("cargo", "fmt"), "rustfmt"),
+                 (("rustdoc",), "rustdoc")):
+    got, want = out(*cmd, "--version").strip(), out(BIN + own, "--version").strip()
+    if got != want:
+        refuse("`%s` is not that of the toolchain: it says %r, not %r" % (" ".join(cmd), got, want))
 
 # ---- cargo's configuration files: the commit's, the user's, and any between
 QUIET = {"net", "http", "registry", "registries", "source", "credential-alias", "term",
@@ -1317,6 +1571,53 @@ for path in sorted(set(leaves(conf))):
     elif path and path[0] not in QUIET and path[-1] not in ("linker", "ar") and path[:2] not in (
             ("build", "jobs"), ("build", "target-dir"), ("build", "build-dir"), ("build", "incremental")):
         print("  note: " + name)
+
+# ---- those of them that are not the commit's: what lies above the worktree and
+# in cargo's home. Only what is known to turn no failure into a pass is let
+# through, and named in the verdict when it changes what is built or run.
+CALM = (QUIET - {"source"}) | {"resolver"}
+BUILD_ONLY = {"opt-level", "debug", "split-debuginfo", "strip", "codegen-units", "lto", "incremental"}
+BUILD_VARS = re.compile(r"(HOST_|TARGET_)?(CC|CXX|AR|LD|RANLIB|CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS)(_\w+)?"
+                        r"|MACOSX_DEPLOYMENT_TARGET|SDKROOT|DEVELOPER_DIR|PKG_CONFIG\w*|(OPENSSL|ZSTD|SQLITE3?|LIBCLANG)_\w+")
+LINK_FLAG = re.compile(r"(-C|--codegen[ =]) *(link-args?|linker|target-cpu)=.*")
+
+
+def link_only(flags):
+    flags = " ".join(flags) if isinstance(flags, list) else str(flags)
+    return all(LINK_FLAG.fullmatch(f.strip()) for f in re.split(r" +(?=-C|--)", flags.strip()) if f)
+
+
+def values(value, path=()):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            yield from values(v, path + (k,))
+    else:
+        yield path, value
+
+
+named = set()
+for path, value in values(settings(cargo=BIN + "cargo", where=os.path.dirname(os.path.realpath(".")))):
+    if path[0] in CALM or path[:1] == ("target",) and path[-1] in ("linker", "ar") or path[:2] in (
+            ("build", "jobs"), ("build", "target-dir"), ("build", "build-dir"), ("build", "incremental"),
+            ("build", "rustc-wrapper"), ("build", "rustc-workspace-wrapper")):  # the last four: the gate sets its own
+        continue
+    if (path[0] == "source" or path[0] == "profile" and path[-1] in BUILD_ONLY
+            or path[0] in ("build", "target") and path[-1] == "rustflags" and link_only(value)
+            or path[0] == "env" and BUILD_VARS.fullmatch(path[1])):
+        named.add(".".join(path))
+    else:
+        refuse("cargo's configuration outside the commit sets %s: it could turn a failure into a pass" % ".".join(path))
+if named:
+    print("  for the verdict: cargo's configuration outside the commit sets " + ", ".join(sorted(named)))
+
+# ---- git's: attributes that no commit holds, and that take files out of a search
+extra = out("git", "rev-parse", "--git-path", "info/attributes").rstrip("\n")
+try:
+    with open(extra, errors="replace") as text:
+        if any(l.strip() and not l.lstrip().startswith("#") for l in text):
+            refuse("%s has attributes of its own: a search could leave files out" % extra)
+except FileNotFoundError:
+    pass
 
 # ---- nextest's: only settings known to leave every test in the run, and its
 # failure a failure. Any other is refused: say it here first.
@@ -1341,7 +1642,7 @@ if os.path.lexists(FILE):
                % (FILE, ".".join(path)))
 
 # ---- what the manifests leave out
-meta = json.loads(out("cargo", "metadata", "--no-deps", "--format-version", "1"))
+meta = json.loads(out("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"))
 here = os.path.realpath(".")
 if os.path.realpath(meta["workspace_root"]) != here:
     refuse("the workspace is that of %s, not of the commit" % meta["workspace_root"])
@@ -1392,13 +1693,18 @@ PYCONFIG
 
 step config check_config
 grep '^  ' "$STEPS/config.out" 2>/dev/null
+SAY_MORE="$(sed -n 's/^  for the verdict: //p' "$STEPS/config.out" 2>/dev/null)"
+if [ -n "$SAY_MORE" ]; then
+  TIER="$TIER; $SAY_MORE"
+  PROOF_ALLOWED="${PROOF_ALLOWED:+$PROOF_ALLOWED, }$SAY_MORE"
+fi
 
 CLIPPY_OK=1
 if [ "$LINT" = 1 ] || [ "$LINT" = fmt ]; then
   step fmt cargo fmt --all --check
 fi
 if [ "$LINT" = 1 ]; then
-  step clippy cargo clippy --workspace --all-targets -- -D warnings || CLIPPY_OK=0
+  step clippy cargo clippy --workspace --locked --all-targets -- -D warnings || CLIPPY_OK=0
 fi
 if [ -n "$TEST_ARGS" ]; then
   # Whatever the commit's configuration says: of a test that passed nothing is
@@ -1408,16 +1714,16 @@ if [ -n "$TEST_ARGS" ]; then
   if [ "$CLIPPY_OK" -eq 1 ] && [ "$RUNNER" = nextest ]; then
     # shellcheck disable=SC2086
     if [ -n "$SLOW_FILTER" ]; then
-      step test cargo nextest run $TEST_ARGS $SAY --no-fail-fast --no-tests=pass -E "not ($SLOW_FILTER)"
+      step test cargo nextest run $TEST_ARGS $SAY --locked --no-fail-fast --no-tests=pass -E "not ($SLOW_FILTER)"
     else
-      step test cargo nextest run $TEST_ARGS $SAY --no-fail-fast --no-tests=pass
+      step test cargo nextest run $TEST_ARGS $SAY --locked --no-fail-fast --no-tests=pass
     fi
     # nextest does not run doctests.
     # shellcheck disable=SC2086
-    step doctest cargo test --doc $TEST_ARGS --no-fail-fast
+    step doctest cargo test --doc $TEST_ARGS --locked --no-fail-fast
   elif [ "$CLIPPY_OK" -eq 1 ]; then
     # shellcheck disable=SC2086
-    step test cargo test $TEST_ARGS --no-fail-fast
+    step test cargo test $TEST_ARGS --locked --no-fail-fast
   else
     echo "  skip  test (clippy failed)"
   fi
@@ -1443,7 +1749,7 @@ if [ -n "$SLOW_SAY" ] && [ -n "$SLOW_FILTER" ] && [ -n "$TEST_ARGS" ] &&
   if [ ! -e "$LOW" ] && grep -q -E '^ +Summary \[' "$STEPS/test.out"; then
     echo "== deferred: cargo nextest list $TEST_ARGS -E $SLOW_FILTER" >>"$LOG"
     # shellcheck disable=SC2086
-    run "$LIST_S" 10 cargo nextest list $TEST_ARGS $NEXTEST_ALL --message-format oneline -E "$SLOW_FILTER" >"$STEPS/deferred" 2>>"$LOG"
+    run "$LIST_S" 10 cargo nextest list $TEST_ARGS $NEXTEST_ALL --locked --message-format oneline -E "$SLOW_FILTER" >"$STEPS/deferred" 2>>"$LOG"
     lrc=$?
     [ "$lrc" -eq 0 ] || echo "== deferred: exit $lrc (stopped after $LIST_S s, or failed)" >>"$LOG"
     if [ -e "$STEPS/late" ]; then
@@ -1457,7 +1763,10 @@ if [ -n "$SLOW_SAY" ] && [ -n "$SLOW_FILTER" ] && [ -n "$TEST_ARGS" ] &&
     fi
   fi
 fi
-step paths bash scripts/check-no-local-paths.sh
+# Without the user's and the system's attributes: `binary` there would take
+# files out of the search.
+step paths env GIT_ATTR_NOSYSTEM=1 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.attributesFile \
+  GIT_CONFIG_VALUE_0=/dev/null bash scripts/check-no-local-paths.sh
 step licences python3 -I scripts/third-party-licenses.py --check
 
 # Reads the output of the two test steps alone, each from its own file. What
@@ -1556,13 +1865,26 @@ crates_ran() {
   [ -z "$SLOW_FILTER" ] || filter="-E not ($SLOW_FILTER) "
   case "$RUNNER" in
     nextest)
-      [ "$TEST_RAN" = " cargo nextest run $TEST_ARGS $SAY --no-fail-fast --no-tests=pass $filter" ] &&
-        [ "$DOCTEST_RAN" = " cargo test --doc $TEST_ARGS --no-fail-fast " ]
+      [ "$TEST_RAN" = " cargo nextest run $TEST_ARGS $SAY --locked --no-fail-fast --no-tests=pass $filter" ] &&
+        [ "$DOCTEST_RAN" = " cargo test --doc $TEST_ARGS --locked --no-fail-fast " ]
       ;;
-    *) [ "$TEST_RAN" = " cargo test $TEST_ARGS --no-fail-fast " ] ;;
+    *) [ "$TEST_RAN" = " cargo test $TEST_ARGS --locked --no-fail-fast " ] ;;
   esac
 }
 crates_ran && GOOD="$GOOD test-crates"
+
+# The last thing before the verdict: what the steps saw was the commit.
+if prove_tree end >"$STEPS/tree.out" 2>&1; then
+  GOOD="$GOOD tree"
+  : >"$BUILT"
+elif distrust_tree; [ ! -e "$LOW" ]; then
+  FAILED="$FAILED tree"
+  TIER="$TIER; not the commit's: $(cat "$STEPS/tree.wrong" 2>/dev/null || echo "not known, it could not be compared")"
+  echo "  FAIL  tree"
+  grep '^  ' "$STEPS/tree.out"
+fi
+BUILDING=""
+{ echo "== tree:" && cat "$STEPS/tree.out"; } >>"$LOG"
 
 MISSING=""
 for s in $DUE; do
@@ -1608,8 +1930,8 @@ if ! { printf '%s\n' "$VERDICT" >"$GATE_DIR/verdict.$$"; } 2>/dev/null ||
 fi
 if [ "$RC" -eq 0 ]; then
   if [ -z "$RECHECK_OF" ] && [ "$PASS_STALE" -eq 0 ]; then
-    printf 'base=%s\nbase_tip=%s\nlint=%s\ntests=%s\nscripts=%s\nslow=%s\nend=1\n' \
-      "$BASE_BRANCH" "$BASE_TIP" "$PROOF_LINT" "$PROOF_TESTS" "$PROOF_SCRIPTS" "$PROOF_SLOW" \
+    printf 'tree=%s\nbase=%s\nbase_tip=%s\nlint=%s\ntests=%s\nscripts=%s\nslow=%s\nallowed=%s\nend=1\n' \
+      "$SHA" "$BASE_BRANCH" "$BASE_TIP" "$PROOF_LINT" "$PROOF_TESTS" "$PROOF_SCRIPTS" "$PROOF_SLOW" "$PROOF_ALLOWED" \
       >"$GATE_DIR/proof/$SHA.$$" && mv "$GATE_DIR/proof/$SHA.$$" "$GATE_DIR/proof/$SHA"
   fi
   # The daily full gate bounds what scoped gates can miss on today's tree.

@@ -46,6 +46,9 @@ check() { # name, wanted exit, got exit, output, pattern the output must hold
 
 # The gate of this test must not inherit the state of the gate running it.
 unset CARGO_TARGET_DIR LF_GATE_BASE
+# Named in the verdict when set, which is compared here.
+unset LANTERNFISH_GIT LANTERNFISH_RG LANTERNFISH_GREP LANTERNFISH_ZOEKT_BIN LANTERNFISH_ZOEKT_RE2_BIN \
+  LANTERNFISH_REQUIRE_ZOEKT LANTERNFISH_REQUIRE_ZOEKT_RE2
 export LF_GATE_DIR="$TMP/gate" LF_GATE_MIN_FREE_GB=0 LF_GATE_STOP_FREE_GB=0 LF_GATE_WAIT_MIN=0
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
 export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
@@ -240,6 +243,8 @@ printf '#!/usr/bin/env bash\nexit 0\n' >scripts/check-no-local-paths.sh
 printf 'import sys\nsys.exit(0)\n' >scripts/third-party-licenses.py
 # A full gate that finds no script test file fails.
 printf '#!/usr/bin/env bash\nexit 0\n' >scripts/a-test.sh
+# The gate runs cargo with --locked.
+cargo generate-lockfile --offline 2>"$TMP/out" || { cat "$TMP/out"; exit 1; }
 git add . && git commit -q -m base
 bash "$GATE" --status >/dev/null # makes the gate directory
 echo "$(date +%s) a full pass, for the test" >"$LF_GATE_DIR/last-full"
@@ -458,7 +463,7 @@ git add . && git commit -q -m lane2
 X="$(git rev-parse HEAD)"
 echo "GATE PASS $(git rev-parse --short "$X") [scoped: lanternfish-daemon] (then)" >"$LF_GATE_DIR/results/$X"
 proof() { # base, tests, deferred, lint: what the gate records beside a pass
-  printf 'base=%s\nbase_tip=x\nlint=%s\ntests=%s\nscripts=\nslow=%s\nend=1\n' "$1" "${4:-1}" "$2" "${3:-}" >"$LF_GATE_DIR/proof/$X"
+  printf "tree=${5:-$X}"'\nbase=%s\nbase_tip=x\nlint=%s\ntests=%s\nscripts=\nslow=%s\nend=1\n' "$1" "${4:-1}" "$2" "${3:-}" >"$LF_GATE_DIR/proof/$X"
 }
 proof main "-p lanternfish-daemon"
 git checkout -q main
@@ -488,6 +493,13 @@ has "a pass that did not run this commit's tests is no proof" "$out" "^gate: sco
 proof main "--workspace"
 out="$(plan)"
 has "a full pass covers any scoped plan" "$out" "^gate: docs re-check of "
+proof main "-p lanternfish-daemon" "" 1 "$(git rev-parse main)"
+out="$(plan)"
+has "a pass whose record names another tree, or none, is no proof" "$out" "^gate: scoped: "
+proof main "-p lanternfish-daemon"
+sed -i.bak 's/^end=/allowed=the caller sets X\nend=/' "$LF_GATE_DIR/proof/$X" && rm "$LF_GATE_DIR/proof/$X.bak"
+out="$(plan)"
+has "what a pass was allowed is said again by its docs re-check" "$out" "^gate: docs re-check of .* passed with: the caller sets X"
 proof main "-p lanternfish-daemon" "" 0
 out="$(plan)"
 has "a pass that ran no lint is no proof" "$out" "^gate: scoped: "
@@ -600,6 +612,50 @@ TOML
   has "... and the gate names what it refuses" "$out" "^  refused: .config/nextest.toml sets profile.default.default-filter:"
   git checkout -q main
 
+  # A crate's version changes and the lock file does not: cargo would write it.
+  git checkout -q -b stalelock main
+  sed 's/0\.0\.0/0.0.1/' crates/lanternfish-server/Cargo.toml >"$TMP/toml" && cp "$TMP/toml" crates/lanternfish-server/Cargo.toml
+  git add . && git commit -q -m stalelock
+  run --full HEAD
+  check "a lock file that does not fit the manifests: GATE FAIL, and nobody writes it" 1 "$rc" "$out" "^GATE FAIL [0-9a-f]*: clippy "
+  hasnt "... so the tree is still the commit's" "$out" "not the commit's"
+  # Without lint, the tests alone.
+  run --full main
+  git checkout -q -b stalelock2 main
+  git checkout -q stalelock -- crates && git commit -q -m stalelock2
+  printf '%s\n' 'cargo() { [ "$1 $2" = "clippy --workspace" ] || command cargo "$@"; }' 'source "$1" --full HEAD' >"$TMP/nolint.sh"
+  bash "$TMP/nolint.sh" "$GATE" >"$TMP/out" 2>&1
+  check "... the tests and the doctests fail too" 1 $? "$(cat "$TMP/out")" "^GATE FAIL [0-9a-f]*: test doctest "
+
+  # Another checkout is built in the gate's target directory after the gate's own
+  # checkout: there the test passes, in the commit it fails.
+  git checkout -q -b leftover main
+  sed 's/fn t() {}/fn t() {\n    panic!();\n}/' crates/lanternfish-server/src/lib.rs >"$TMP/lib.rs" && cp "$TMP/lib.rs" crates/lanternfish-server/src/lib.rs
+  git add . && git commit -q -m leftover
+  run --full HEAD
+  check "(a test that fails: GATE FAIL)" 1 "$rc" "$out" "^GATE FAIL [0-9a-f]*: test \["
+  git worktree add -q --detach "$TMP/beside" main
+  (cd "$TMP/beside" && sleep 1 && CARGO_TARGET_DIR="$LF_GATE_DIR/target" CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+    cargo test --workspace >/dev/null 2>&1) || { echo "FAIL (the other checkout is built)"; FAILS=$((FAILS + 1)); }
+  run --full HEAD
+  check "a build of another checkout in the gate's target directory is not tested in place of the commit" 1 "$rc" "$out" "^GATE FAIL [0-9a-f]*: test \["
+  has "... and the gate says why it builds anew" "$out" "^gate: the build cache is not as a gate left it"
+  run --full main
+  hasnt "after a run of the gate's own nothing is built anew" "$out" "the build cache is not as a gate left it"
+
+  # Settings of clippy and rustfmt above the worktree and in the home directory.
+  git checkout -q -b settings main
+  printf 'pub fn  many(_: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8) {}\n' >>crates/lanternfish-server/src/lib.rs
+  git add . && git commit -q -m settings
+  mkdir -p "$TMP/xdg/rustfmt"
+  echo 'disable_all_formatting = true' | tee "$TMP/rustfmt.toml" >"$TMP/xdg/rustfmt/rustfmt.toml"
+  echo 'too-many-arguments-threshold = 99' >"$TMP/clippy.toml"
+  XDG_CONFIG_HOME="$TMP/xdg" run --full HEAD
+  check "settings above the worktree do not allow what the commit forbids: GATE FAIL" 1 "$rc" "$out" "^GATE FAIL [0-9a-f]*: fmt clippy "
+  rm "$TMP/rustfmt.toml" "$TMP/clippy.toml"
+  git checkout -q main
+
+  run --full main
   cp "$LF_GATE_DIR/last-full" "$LF_GATE_DIR/last-full.kept"
   sleep 1
   run main~1
