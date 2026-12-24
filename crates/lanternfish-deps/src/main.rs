@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use lanternfish_core::Manifest;
-use lanternfish_deps::query::{self, Filters, IMPACT_DEFAULT_SCOPES, Visible, parse_coordinate};
+use lanternfish_deps::query::{self, Filters, IMPACT_DEFAULT_SCOPES, Visible, parse_asked};
 use lanternfish_deps::{
     EcosystemParser, ExtractOptions, NeverIndexContent, ParserGroup, Resolution, Scope, resolve,
     stats, store,
@@ -485,7 +485,7 @@ fn run_query(db: PathBuf, common: Common, q: Query) -> Result<()> {
             coordinate,
             version_range,
         } => {
-            let c = parse_coordinate(&coordinate)?;
+            let c = parse_asked(&coordinate)?;
             serde_json::to_string_pretty(&query::dependents(
                 &conn,
                 &c,
@@ -505,7 +505,7 @@ fn run_query(db: PathBuf, common: Common, q: Query) -> Result<()> {
             serde_json::to_string_pretty(&query::publishes(&conn, &repo, &f, &vis)?)?
         }
         Query::Resolve { coordinate } => {
-            let c = parse_coordinate(&coordinate)?;
+            let c = parse_asked(&coordinate)?;
             serde_json::to_string_pretty(&query::resolve(&conn, &c, &vis)?)?
         }
         Query::Impact {
@@ -548,7 +548,7 @@ fn run_query(db: PathBuf, common: Common, q: Query) -> Result<()> {
             };
             let ff = lanternfish_deps::facts::serve::FactFilters {
                 module,
-                coordinate: coordinate.as_deref().map(parse_coordinate).transpose()?,
+                coordinate: coordinate.as_deref().map(parse_asked).transpose()?,
                 scopes: f.scopes.clone(),
                 include_lock_only,
                 include_nonprimary: f.include_nonprimary,
@@ -565,7 +565,7 @@ fn run_query(db: PathBuf, common: Common, q: Query) -> Result<()> {
             no_lock_only,
             by_repo,
         } => {
-            let c = parse_coordinate(&coordinate)?;
+            let c = parse_asked(&coordinate)?;
             let rf = lanternfish_deps::facts::serve::RvFilters {
                 range,
                 outside: !inside,

@@ -23,8 +23,11 @@ use super::{
     Candidate, CheckKind, Cite, Combine, Fact, Hop, ModuleFacts, Role, Slot, Source, SourceKind,
     ValueKind,
 };
-use crate::model::{DepSource, Dependency, Diagnostic, Ecosystem, Module, Resolution, SnapshotId};
+use crate::model::{
+    DepSource, Dependency, Diagnostic, Ecosystem, Module, Resolution, SnapshotId, unknown_lock,
+};
 use crate::parser::{FileKind, NeverIndexContent, ParseOutput, SourceFile};
+use crate::python_dotnet::has_place;
 use crate::version::{Version, is_wanted, parse_range};
 
 /// The ecosystems this pass covers.
@@ -195,7 +198,8 @@ pub struct LockEvidence {
 pub struct EcoInput {
     /// Lockfiles the parsers were handed.
     pub lockfiles: Vec<LockFile>,
-    /// Lockfiles present but never parsed (`bun.lock`, `Pipfile.lock`, ...).
+    /// Lockfiles present but never parsed (`bun.lock`, `Pipfile.lock`, ...),
+    /// and those in a format of a version that is not known.
     pub unparsed: Vec<LockFile>,
     /// go.mod / go.work summaries.
     pub go: Vec<GoMod>,
@@ -339,6 +343,12 @@ impl EcoInput {
             .filter(|f| basename(&f.path) == "go.sum")
             .map(|f| (dirname(&f.path), f))
             .collect();
+        let unknown: HashSet<&str> = group
+            .diagnostics
+            .iter()
+            .filter(|d| d.message.starts_with(unknown_lock::PREFIX))
+            .map(|d| d.provenance.path.as_str())
+            .collect();
         for f in files {
             let b = basename(&f.path);
             let eco = match b {
@@ -351,11 +361,16 @@ impl EcoInput {
                 _ => None,
             };
             if let (Some(e), FileKind::Lockfile) = (eco, f.kind) {
-                out.lockfiles.push(LockFile {
+                let lock = LockFile {
                     ecosystem: e,
                     path: f.path.clone(),
                     blob_oid: f.blob_oid.clone(),
-                });
+                };
+                if unknown.contains(f.path.as_str()) {
+                    out.unparsed.push(lock);
+                    continue;
+                }
+                out.lockfiles.push(lock);
             }
             let Ok(text) = std::str::from_utf8(&f.bytes) else {
                 continue;
@@ -1574,7 +1589,7 @@ pub fn decl_value(eco: Ecosystem, raw: Option<&str>, go_exact: bool) -> DeclValu
         }
         Ecosystem::Pypi => {
             let spec = raw.split(';').next().unwrap_or(raw).trim();
-            if spec.starts_with('@') || spec.contains("://") {
+            if has_place(spec) || spec.starts_with('@') || spec.contains("://") {
                 return unresolved("non_registry_spec", spec);
             }
             if spec.is_empty() {
@@ -1660,16 +1675,80 @@ fn go_files<'e>(eco: &'e EcoInput, m: &Module) -> (Option<&'e GoMod>, Option<&'e
     (own, work)
 }
 
-/// The `replace` lines of `g` for module `name`.
-fn go_replaces_of<'e>(g: Option<&'e GoMod>, name: &str) -> Vec<(&'e GoMod, &'e GoReplace)> {
-    g.map(|g| {
-        g.replaces
-            .iter()
-            .filter(|r| r.0 == name)
-            .map(|r| (g, r))
-            .collect()
-    })
-    .unwrap_or_default()
+/// The `replace` lines of one file for one module.
+#[derive(Debug, Default)]
+struct GoReplaces<'e> {
+    /// The first few, for the hops.
+    some: Vec<&'e GoReplace>,
+    /// One of them is for one version only.
+    versioned: bool,
+    /// The first for each version, and for all of them.
+    of: HashMap<Option<&'e str>, &'e GoReplace>,
+}
+
+/// The `replace` lines of a snapshot, by file and module: every requirement
+/// is looked up, so the lines are gone through once for all of them.
+type GoIndex<'e> = HashMap<(&'e str, &'e str), GoReplaces<'e>>;
+
+fn go_index(eco: &EcoInput) -> GoIndex<'_> {
+    let mut out = GoIndex::new();
+    for g in &eco.go {
+        for r in &g.replaces {
+            let of = out.entry((g.path.as_str(), r.0.as_str())).or_default();
+            if of.some.len() < 4 {
+                of.some.push(r);
+            }
+            of.versioned |= r.1.is_some();
+            of.of.entry(r.1.as_deref()).or_insert(r);
+        }
+    }
+    out
+}
+
+/// What a `replace` makes of the requirement `name raw`, direct or
+/// `// indirect`: the note, the value the build uses, and the hops to it.
+/// `None` when no `replace` applies.
+///
+/// The precedence is that of cmd/go, not file order: a go.work replace of the
+/// module overrides every go.mod replace of it; within one file a
+/// version-specific replace beats a module-wide one.
+fn go_replaced<'e>(
+    index: &GoIndex<'e>,
+    (own, work): (Option<&'e GoMod>, Option<&'e GoMod>),
+    name: &str,
+    raw: Option<&str>,
+    hops: &[Hop],
+    snapshot: &SnapshotId,
+) -> Option<(String, DeclValue, Vec<Hop>)> {
+    let of = |g: Option<&'e GoMod>| Some((g?, index.get(&(g?.path.as_str(), name))?));
+    let (g, all) = of(work).or_else(|| of(own))?;
+    let hop = |r: &GoReplace| {
+        let at = Cite::new(snapshot, &g.path, Some(r.4), &g.blob_oid);
+        Hop::noted("replace", at, format!("replaced_by {}", r.2))
+    };
+    let mut hops = hops.to_vec();
+    // Inside a go.work the build selects a version at or above the require
+    // (MVS over every member), so whether a version-specific replace applies
+    // is not known statically.
+    if work.is_some() && all.versioned {
+        hops.extend(all.some.iter().map(|r| hop(r)));
+        let note = "go_work_replace_uncertain";
+        return Some((note.into(), unresolved(note, raw.unwrap_or("")), hops));
+    }
+    let versioned = raw.and_then(|v| all.of.get(&Some(v)));
+    let hit = versioned.or_else(|| all.of.get(&None))?;
+    hops.push(hop(hit));
+    let (_, _, new, version, _) = hit;
+    let value = match version {
+        Some(v) => DeclValue {
+            value: Some(format!("{new}@{v}")),
+            kind: ValueKind::Exact,
+            reason: None,
+            notes: Vec::new(),
+        },
+        None => unresolved("local_replace", new),
+    };
+    Some((format!("replaced_by {new}"), value, hops))
 }
 
 /// `go 1.17` or later: the go.mod lists the whole build list (pruned graph).
@@ -1696,6 +1775,7 @@ pub fn resolve_snapshot(
             by_module.entry(d.module.0).or_default().push(d);
         }
     }
+    let go = go_index(eco);
     let mut out = Vec::new();
     for (mi, m) in output.modules.iter().enumerate() {
         if !ECOSYSTEMS.contains(&m.ecosystem) {
@@ -1705,7 +1785,7 @@ pub fn resolve_snapshot(
             .get(&u32::try_from(mi).unwrap_or(u32::MAX))
             .cloned()
             .unwrap_or_default();
-        out.push((mi, module_facts(eco, output, snapshot, m, &rows)));
+        out.push((mi, module_facts(eco, &go, output, snapshot, m, &rows)));
     }
     out
 }
@@ -1799,6 +1879,7 @@ fn covering<'e>(list: &'e [LockFile], output: &ParseOutput, m: &Module) -> Vec<&
 
 fn module_facts(
     eco: &EcoInput,
+    go: &GoIndex<'_>,
     output: &ParseOutput,
     snapshot: &SnapshotId,
     m: &Module,
@@ -2054,38 +2135,11 @@ fn module_facts(
                 }
             }
         }
-        // Go replace (cmd/go precedence, not file order): a go.work replace
-        // of the module overrides every go.mod replace of it; within one
-        // file a version-specific replace beats a module-wide one.
         if e == Ecosystem::Go {
-            let mut list = go_replaces_of(go_work, name);
-            if list.is_empty() {
-                list = go_replaces_of(go_own, name);
-            }
-            let in_work = go_work.is_some();
-            // Inside a go.work the build selects a version at or above the
-            // require (MVS over every member), so whether a version-specific
-            // replace applies is not known statically.
-            let uncertain = in_work && list.iter().any(|r| r.1.1.is_some());
-            let hit = if uncertain {
-                None
-            } else {
-                list.iter()
-                    .find(|r| r.1.1.as_deref().is_some_and(|v| Some(v) == raw))
-                    .or_else(|| list.iter().find(|r| r.1.1.is_none()))
-                    .copied()
-            };
-            if uncertain {
-                notes.insert("go_work_replace_uncertain".into());
-                let mut bh = hops.clone();
-                for (g, r) in list.iter().take(4) {
-                    bh.push(Hop::noted(
-                        "replace",
-                        Cite::new(snapshot, &g.path, Some(r.4), &g.blob_oid),
-                        format!("replaced_by {}", r.2),
-                    ));
-                }
-                let bv = unresolved("go_work_replace_uncertain", raw.unwrap_or(""));
+            let replaced = go_replaced(go, (go_own, go_work), name, raw, &hops, snapshot);
+            if let Some((note, bv, bh)) = replaced {
+                notes.insert(note);
+                // The replace is the build's value; declared keeps the require.
                 facts.push(make_fact(
                     e,
                     d,
@@ -2100,42 +2154,6 @@ fn module_facts(
                     snapshot,
                 ));
                 continue;
-            }
-            if let Some((g, (_, _, new, nv, line))) = hit.map(|(g, r)| (g, r.clone())) {
-                {
-                    let rhop = Hop::noted(
-                        "replace",
-                        Cite::new(snapshot, &g.path, Some(line), &g.blob_oid),
-                        format!("replaced_by {new}"),
-                    );
-                    notes.insert(format!("replaced_by {new}"));
-                    let bv = match nv {
-                        Some(v) => DeclValue {
-                            value: Some(format!("{new}@{v}")),
-                            kind: ValueKind::Exact,
-                            reason: None,
-                            notes: Vec::new(),
-                        },
-                        None => unresolved("local_replace", &new),
-                    };
-                    let mut bh = hops.clone();
-                    bh.push(rhop);
-                    // The replace is the build's value; declared keeps the require.
-                    facts.push(make_fact(
-                        e,
-                        d,
-                        Role::Direct,
-                        CheckKind::Agree,
-                        &dv,
-                        &label,
-                        &hops,
-                        Some((&bv, "replace", bh, SEQ_SELF)),
-                        None,
-                        notes,
-                        snapshot,
-                    ));
-                    continue;
-                }
             }
             for (x, xv, line) in go_own.map(|g| g.excludes.as_slice()).unwrap_or(&[]) {
                 if x == name {
@@ -2505,6 +2523,29 @@ fn module_facts(
         let raw = d.constraint.as_ref().map(|c| c.raw.as_str());
         let dv = decl_value(e, raw, gexact);
         let mut notes = BTreeSet::new();
+        let hops = vec![Hop::new("declares", cite(&d.provenance))];
+        let name = d.coordinate.name.as_str();
+        if let Some((note, bv, bh)) = go_replaced(go, (go_own, go_work), name, raw, &hops, snapshot)
+        {
+            notes.insert(note);
+            let replace = Some((&bv, "replace", bh, SEQ_SELF));
+            let mut f = make_fact(
+                e,
+                d,
+                Role::LockOnly,
+                CheckKind::LockOnly,
+                &dv,
+                "declared",
+                &hops,
+                replace,
+                None,
+                notes,
+                snapshot,
+            );
+            f.declared_at = None;
+            facts.push(f);
+            continue;
+        }
         if let Some(g) = go_own {
             if g.sum.is_some() {
                 let key = format!("{} {}", d.coordinate.name, raw.unwrap_or(""));
@@ -2515,14 +2556,7 @@ fn module_facts(
                 });
             }
         }
-        facts.push(lock_only_fact(
-            e,
-            d,
-            &dv,
-            vec![Hop::new("declares", cite(&d.provenance))],
-            SEQ_SELF,
-            notes,
-        ));
+        facts.push(lock_only_fact(e, d, &dv, hops, SEQ_SELF, notes));
     }
     // NuGet: packages.lock.json per framework adds the TFM condition and
     // the lock type (design §2.5); the rows above carry the
@@ -2626,20 +2660,23 @@ fn pick_lock(
                 .iter()
                 .map(|&i| (i, compare(e, dv, &lockv[i])))
                 .collect();
-            let with = |test: fn(Option<CheckKind>) -> bool| -> Vec<usize> {
+            let with = |test: &dyn Fn(usize, Option<CheckKind>) -> bool| -> Vec<usize> {
                 checks
                     .iter()
-                    .filter(|(_, c)| test(*c))
+                    .filter(|(i, c)| test(*i, *c))
                     .map(|(i, _)| *i)
                     .collect()
             };
-            let mut fits =
-                with(|c| matches!(c, Some(CheckKind::Agree | CheckKind::LockWithinRange)));
-            if fits.is_empty() {
+            // One from a URL or a path is not to be compared: it may be the
+            // one that is installed, also beside one that fits.
+            let placed = |i: usize| e == Ecosystem::Pypi && has_place(&lockv[i]);
+            let fit = |c| matches!(c, Some(CheckKind::Agree | CheckKind::LockWithinRange));
+            let fits = match checks.iter().any(|(_, c)| fit(*c)) {
+                true => with(&|i, c| fit(c) || placed(i)),
                 // None is certain to fit: each that could not be compared
                 // may be the one.
-                fits = with(|c| c.is_none());
-            }
+                false => with(&|_, c| c.is_none()),
+            };
             let same_scope: Vec<usize> = fits
                 .iter()
                 .copied()

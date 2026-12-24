@@ -301,8 +301,8 @@ pub(crate) fn snapshot_from_files(snapshot: &SnapshotId, spec: &[(&str, &str)]) 
         .iter()
         .map(|(p, t)| ((*p).to_string(), oid(p, t)))
         .collect();
-    eco.unparsed =
-        facts::eco::unparsed_from_paths(pairs.iter().map(|(p, o)| (p.as_str(), o.as_str())));
+    let pairs = pairs.iter().map(|(p, o)| (p.as_str(), o.as_str()));
+    eco.unparsed.extend(facts::eco::unparsed_from_paths(pairs));
     facts.eco = eco;
     SnapshotResult {
         snapshot: snapshot.clone(),
@@ -504,7 +504,8 @@ fn extract_fresh(
         charge_edges(&mut out, &mut edges_left);
         output.extend(out);
     }
-    facts.eco.unparsed = facts::eco::unparsed_locks(&entries);
+    let unparsed = facts::eco::unparsed_locks(&entries);
+    facts.eco.unparsed.extend(unparsed);
     Ok(SnapshotResult {
         snapshot,
         files_read,
@@ -870,7 +871,7 @@ fn extract_cached(
         output.extend(out);
     }
     let mut facts = facts.unwrap_or_else(|| facts::FactsInput::empty(&snapshot));
-    eco.unparsed = facts::eco::unparsed_locks(&entries);
+    eco.unparsed.extend(facts::eco::unparsed_locks(&entries));
     facts.eco = eco;
     let result = SnapshotResult {
         snapshot,

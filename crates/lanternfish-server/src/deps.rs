@@ -41,7 +41,9 @@ use std::sync::{Arc, Mutex};
 
 use lanternfish_deps::facts::serve as facts;
 use lanternfish_deps::facts::{indirect, manifests};
-use lanternfish_deps::query::{self, Filters, IMPACT_DEFAULT_SCOPES, Visible, parse_coordinate};
+use lanternfish_deps::query::{
+    self, Filters, IMPACT_DEFAULT_SCOPES, Visible, parse_asked, parse_coordinate,
+};
 use lanternfish_deps::version::parse_query_range;
 use lanternfish_deps::{Coordinate, Ecosystem, Scope as DepScope};
 use rusqlite::Connection;
@@ -606,8 +608,13 @@ fn indirect_skip(
     }
     let u = indirect::unread(conn, q, vis)
         .map_err(|_| crate::oplog::internal_at("deps.indirect", "deps_store"))?;
+    Ok(indirect_entry(&u, scope))
+}
+
+/// The entry itself; `None` when nothing is missing.
+fn indirect_entry(u: &indirect::Unread, scope: Option<(&str, &str)>) -> Option<Skipped> {
     if u.modules == 0 {
-        return Ok(None);
+        return None;
     }
     let per: Vec<String> = u
         .by_ecosystem
@@ -658,7 +665,7 @@ fn indirect_skip(
         ),
     );
     sk.count = Some(u.modules);
-    Ok(Some(sk))
+    Some(sk)
 }
 
 /// The `manifest_not_read` shortfall: the manifests `queries` cover that
@@ -828,6 +835,12 @@ pub(crate) fn dependencies_gaps(
         ..Default::default()
     }];
     let mut out = declared_gaps(conn, &own, vis)?;
+    // `rows` has the indirect packages that the graph holds. Where a lockfile
+    // lists others, a repository that publishes one is not in the scope.
+    let [q] = &own;
+    let locks = indirect::unread_locks(conn, q, vis)
+        .map_err(|_| crate::oplog::internal_at("deps.indirect", "deps_store"))?;
+    out.extend(indirect_entry(&locks, None));
     out.extend(publisher_files(conn, rows, &own, vis)?);
     out.extend(older_graph(conn));
     Ok(out)
@@ -1142,11 +1155,22 @@ fn filters(
     })
 }
 
-fn coordinate(s: &str) -> Result<lanternfish_deps::Coordinate, ToolError> {
-    parse_coordinate(s).map_err(|e| {
+/// The package a caller asks about. One of Bazel is refused: no parser reads
+/// its files. The frozen deps arms take it, as they did.
+fn coordinate(core: &Core, s: &str) -> Result<lanternfish_deps::Coordinate, ToolError> {
+    if core.toolset().arm().is_frozen_deps() {
+        return parse_coordinate(s).map_err(|e| {
+            invalid(e.to_string()).hint(
+                "ecosystem:name with ecosystem one of maven, npm, go, cargo, pypi, nuget, bazel, \
+                 git-submodule",
+            )
+        });
+    }
+    parse_asked(s).map_err(|e| {
         invalid(e.to_string()).hint(
-            "ecosystem:name with ecosystem one of maven, npm, go, cargo, pypi, nuget, bazel, \
-             git-submodule",
+            "ecosystem:name with ecosystem one of maven, npm, go, cargo, pypi, nuget, \
+             git-submodule; for Bazel, search MODULE.bazel, WORKSPACE and BUILD files with \
+             search_code",
         )
     })
 }
@@ -1459,7 +1483,7 @@ pub(crate) fn graph(
     ) = match tool {
         "lf_deps_dependents" => {
             let a: DependentsArgs = parse(args)?;
-            let c = coordinate(&a.coordinate)?;
+            let c = coordinate(core, &a.coordinate)?;
             if let Some(r) = &a.version_range
                 && parse_query_range(c.ecosystem, r).is_none()
             {
@@ -1625,7 +1649,7 @@ pub(crate) fn graph(
         }
         "lf_deps_resolve" => {
             let a: ResolveArgs = parse(args)?;
-            let c = coordinate(&a.coordinate)?;
+            let c = coordinate(core, &a.coordinate)?;
             let owned = begin(a.snapshot.as_deref())?;
             let ctx = pinned
                 .or(owned.as_ref())
@@ -1716,7 +1740,11 @@ pub(crate) fn graph(
         "lf_deps_build_facts" => {
             let a: BuildFactsArgs = parse(args)?;
             let limit = in_range("limit", a.limit, DEFAULT_LIMIT, MAX_LIMIT)?;
-            let coordinate = a.coordinate.as_deref().map(coordinate).transpose()?;
+            let coordinate = a
+                .coordinate
+                .as_deref()
+                .map(|s| coordinate(core, s))
+                .transpose()?;
             let scopes = scope_arg(a.scope.as_deref())?;
             let owned = begin(a.snapshot.as_deref())?;
             let ctx = pinned
@@ -1780,7 +1808,7 @@ pub(crate) fn graph(
         }
         "lf_deps_resolved_versions" => {
             let a: ResolvedVersionsArgs = parse(args)?;
-            let c = coordinate(&a.coordinate)?;
+            let c = coordinate(core, &a.coordinate)?;
             if let Some(r) = &a.range
                 && parse_query_range(c.ecosystem, r).is_none()
             {

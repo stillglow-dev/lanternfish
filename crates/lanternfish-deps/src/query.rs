@@ -137,6 +137,17 @@ pub fn parse_coordinate(s: &str) -> Result<Coordinate> {
     Ok(Coordinate::new(eco, name))
 }
 
+/// [`parse_coordinate`] for a question to the graph: a package of an
+/// ecosystem that no parser reads is refused, since "no row" would read as
+/// "not used".
+pub fn parse_asked(s: &str) -> Result<Coordinate> {
+    let c = parse_coordinate(s)?;
+    if c.ecosystem == Ecosystem::Bazel {
+        bail!("Bazel files are not read, so the graph has nothing on {s:?}");
+    }
+    Ok(c)
+}
+
 /// One dependency fact joined with its module and snapshot.
 #[derive(Debug, Clone)]
 pub(crate) struct DepRow {

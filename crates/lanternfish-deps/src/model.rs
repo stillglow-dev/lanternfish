@@ -820,6 +820,25 @@ pub mod unclaimed_lock {
     pub const ALL: [&str; 4] = [NPM, NPM_UNDECLARED, CARGO, GRADLE];
 }
 
+/// The [`Severity::Warn`] note on a `uv.lock`, a `poetry.lock` or a
+/// `packages.lock.json` in a format of a version that is not known: it is not
+/// read. [`crate::facts::eco`] looks for [`PREFIX`](unknown_lock::PREFIX).
+pub mod unknown_lock {
+    /// How the note starts.
+    pub const PREFIX: &str = "lockfile in a format that is not known, not read: version ";
+    /// Most characters of a version in a note.
+    const MAX: usize = 32;
+
+    /// The note on `version`; empty: the file gives none.
+    pub fn note(version: &str) -> String {
+        if version.is_empty() {
+            return format!("{PREFIX}not given");
+        }
+        let short: String = version.chars().take(MAX).collect();
+        format!("{PREFIX}{short:?}")
+    }
+}
+
 /// Messages of the [`DiagCode::UnevaluatedExpression`] notes on a manifest
 /// that may declare a dependency which has no row, because the declaration
 /// is made elsewhere or by code. [`crate::facts::manifests`] looks for

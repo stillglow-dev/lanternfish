@@ -135,7 +135,7 @@ pub struct ResolvedOut {
 
 /// How far a `build` value settles which version is installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Settles {
+pub(super) enum Settles {
     /// As its kind says.
     #[default]
     AsStated,
@@ -313,7 +313,7 @@ impl ResolvedOut {
 /// `outside`, `maybe` (a range that intersects without being contained, or
 /// a value that cannot be compared) or `unresolved`. `outside` is said only
 /// when it is certain: someone reads it as "not affected".
-fn bucket(
+pub(super) fn bucket(
     eco: Ecosystem,
     kind: &str,
     value: Option<&str>,
