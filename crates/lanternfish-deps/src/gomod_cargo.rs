@@ -2634,6 +2634,8 @@ pub mod toml {
         /// The sub-table `key`, created if absent. For an array of tables it
         /// is the last element (`[[a]]` then `[a.b]`).
         fn child_mut(&mut self, key: &str, line: u32) -> Result<&mut Table, String> {
+            #[cfg(test)]
+            LOOKED_UP.with(|n| n.set(n.get() + key.len()));
             let i = match self.index.get(key) {
                 Some(&i) => i,
                 None => self.push(key, line, Value::Table(Table::new(line))),
@@ -2678,6 +2680,12 @@ pub mod toml {
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// The bytes of the names of tables that were looked up.
+        pub(crate) static LOOKED_UP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     fn table_at<'t>(
@@ -2801,51 +2809,64 @@ pub mod toml {
             let mut root = Table::new(1);
             let mut current: Vec<String> = Vec::new();
             loop {
-                self.skip_blank();
-                let Some(c) = self.peek() else { break };
-                let line = self.line;
-                if c == b'[' {
-                    let array = self.peek_at(1) == Some(b'[');
-                    self.i += if array { 2 } else { 1 };
-                    let path = self.key_path()?;
-                    self.skip_ws();
-                    let close: &[u8] = if array { b"]]" } else { b"]" };
-                    if !self.starts(close) {
-                        return Err(self.err("unterminated table header"));
-                    }
-                    self.i += close.len();
-                    self.end_of_line()?;
-                    let Some((last, parents)) = path.split_last() else {
-                        return Err(self.err("empty table header"));
-                    };
-                    let parent = table_at(&mut root, parents, line).map_err(|m| self.at(m))?;
-                    if array {
-                        parent
-                            .push_array_table(last, line)
-                            .map_err(|m| self.at(m))?;
-                    } else {
-                        parent.child_mut(last, line).map_err(|m| self.at(m))?;
-                    }
-                    current = path;
-                } else {
-                    let path = self.key_path()?;
-                    self.skip_ws();
-                    if self.peek() != Some(b'=') {
-                        return Err(self.err("expected `=` after a key"));
-                    }
-                    self.i += 1;
-                    self.skip_ws();
-                    let value = self.value(1)?;
-                    self.end_of_line()?;
-                    let Some((last, parents)) = path.split_last() else {
-                        return Err(self.err("empty key"));
-                    };
-                    let t = table_at(&mut root, &current, line).map_err(|m| self.at(m))?;
-                    let t = table_at(t, parents, line).map_err(|m| self.at(m))?;
-                    t.insert(last, line, value);
+                // The name of a table can be long and many keys can stand below
+                // it, so it is looked up once for all of them.
+                let at = self.line;
+                let table = table_at(&mut root, &current, at).map_err(|m| self.at(m))?;
+                self.keys_of(table)?;
+                if self.peek().is_none() {
+                    break;
                 }
+                let line = self.line;
+                let array = self.peek_at(1) == Some(b'[');
+                self.i += if array { 2 } else { 1 };
+                let path = self.key_path()?;
+                self.skip_ws();
+                let close: &[u8] = if array { b"]]" } else { b"]" };
+                if !self.starts(close) {
+                    return Err(self.err("unterminated table header"));
+                }
+                self.i += close.len();
+                self.end_of_line()?;
+                let Some((last, parents)) = path.split_last() else {
+                    return Err(self.err("empty table header"));
+                };
+                let parent = table_at(&mut root, parents, line).map_err(|m| self.at(m))?;
+                if array {
+                    parent
+                        .push_array_table(last, line)
+                        .map_err(|m| self.at(m))?;
+                } else {
+                    parent.child_mut(last, line).map_err(|m| self.at(m))?;
+                }
+                current = path;
             }
             Ok(root)
+        }
+
+        /// The keys up to the next header or the end.
+        fn keys_of(&mut self, table: &mut Table) -> R<()> {
+            loop {
+                self.skip_blank();
+                if matches!(self.peek(), None | Some(b'[')) {
+                    return Ok(());
+                }
+                let line = self.line;
+                let path = self.key_path()?;
+                self.skip_ws();
+                if self.peek() != Some(b'=') {
+                    return Err(self.err("expected `=` after a key"));
+                }
+                self.i += 1;
+                self.skip_ws();
+                let value = self.value(1)?;
+                self.end_of_line()?;
+                let Some((last, parents)) = path.split_last() else {
+                    return Err(self.err("empty key"));
+                };
+                let t = table_at(table, parents, line).map_err(|m| self.at(m))?;
+                t.insert(last, line, value);
+            }
         }
 
         fn key_path(&mut self) -> R<Vec<String>> {

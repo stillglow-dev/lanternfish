@@ -92,7 +92,8 @@ fn a_healthy_workspace_is_read_and_starts_at_its_own_entries() {
     let got = join(&[
         (
             "Cargo.toml",
-            "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\n\
+            "[workspace]\nmembers = [\"crates/*\"]\n[workspace.package]\n\
+             version = \"0.1.0\"\n[workspace.dependencies]\n\
              a = \"1\"\nlib = { path = \"crates/lib\", version = \"0.1\" }\n",
         ),
         (
@@ -144,10 +145,11 @@ fn a_module_without_an_entry_is_not_read() {
     assert_eq!(pair(&manifest, &published).state("Cargo.toml"), NO_ENTRY);
     // One that declares nothing needs nothing.
     assert_eq!(pair(&app(""), &without).state("Cargo.toml"), "read");
-    // Only its own version has moved: what it needs is all there.
+    // Only its own version has moved: the entry is still the one of the
+    // module, and Cargo refuses it with `--locked`.
     let moved = lock(&[entry, ("app 0.0.9", &["a"])]);
     let got = pair(&manifest, &moved);
-    assert_eq!(got.state("Cargo.toml"), AGREES);
+    assert_eq!(got.state("Cargo.toml"), STALE);
     assert_eq!(got.starts("Cargo.toml"), ["app@0.0.9 Own"]);
 }
 
@@ -2229,8 +2231,53 @@ fn a_package_with_a_new_version_can_choose_again() {
         pair(&manifest.replace("0.1.0", version), &text).state("Cargo.toml")
     };
     assert_eq!(of("0.1.0", ">=1"), AGREES);
-    assert_eq!(of("0.1.1", ">=1"), NOT_COMPARED);
-    assert_eq!(of("0.1.1", "2"), AGREES);
+    assert_eq!(of("0.1.1", ">=1"), STALE);
+    assert_eq!(of("0.1.1", "2"), STALE);
+}
+
+/// Cargo refuses a lockfile with `--locked` if it has another version of a
+/// package that it has to hold, and that for all who share it.
+#[test]
+fn a_package_has_to_be_locked_with_its_own_version() {
+    let of = |app: &str, lib: &str, locked: &str| {
+        let member = |name: &str, version: &str, rest: &str| {
+            format!("[package]\nname = \"{name}\"\n{version}{rest}")
+        };
+        let needs = "[dependencies]\nlib = { path = \"../lib\" }\n";
+        let manifests = [
+            member("app", app, needs),
+            member("lib", lib, ""),
+            member("other", "version = \"0.1.0\"\n", needs),
+        ];
+        let text = lock(&[
+            ("app 0.1.0", &["lib"]),
+            (&format!("lib {locked}"), &[]),
+            ("other 0.1.0", &["lib"]),
+        ]);
+        let got = join(&[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"app\", \"other\"]\nexclude = [\"lib\"]\n\
+                 [workspace.package]\nversion = \"0.1.0\"\n",
+            ),
+            ("app/Cargo.toml", &manifests[0]),
+            ("lib/Cargo.toml", &manifests[1]),
+            ("other/Cargo.toml", &manifests[2]),
+            ("Cargo.lock", &text),
+        ]);
+        ["app", "other"].map(|p| got.state(&format!("{p}/Cargo.toml")))
+    };
+    let (own, inherited) = ("version = \"0.1.0\"\n", "version.workspace = true\n");
+    let moved = "version = \"0.1.1\"\n";
+    let read = ["read", "read"];
+    assert_eq!(of(own, own, "0.1.0"), read);
+    assert_eq!(of(inherited, own, "0.1.0"), read);
+    // One without a version has this one.
+    assert_eq!(of(own, "", "0.0.0"), read);
+    assert_eq!(of(moved, own, "0.1.0"), [STALE, STALE]);
+    assert_eq!(of(own, moved, "0.1.0"), [STALE, STALE]);
+    assert_eq!(of(own, own, "0.1.1"), [STALE, STALE]);
+    assert_eq!(of(own, "", "0.1.0"), [NOT_COMPARED, NOT_COMPARED]);
 }
 
 #[test]
@@ -3013,4 +3060,45 @@ fn a_patch_with_a_version_that_is_too_long_is_not_compared() {
     };
     assert_eq!(of(10), AGREES);
     assert_eq!(of(300), NOT_COMPARED);
+}
+
+/// The source of a patch is an address only with `://` in it. Anything else is
+/// the name of a registry, and what that stands for is not known.
+#[test]
+fn the_source_of_a_patch_is_an_address_or_a_name() {
+    let of = |source: &str| {
+        let git = "{ git = \"https://host.example/o/b\" }";
+        let own = format!("[dependencies]\na = \"1\"\n[patch.\"{source}\"]\nb = {git}");
+        let a = registry("a 1.0.0");
+        pair(&app(&own), &lock(&[("app 0.1.0", &["a"]), (&a, &[])])).state("Cargo.toml")
+    };
+    // The lockfile knows nothing of the patch.
+    assert_eq!(of("https://host.example/o/c"), STALE);
+    assert_eq!(of("corp"), NOT_COMPARED);
+    assert_eq!(of("corp:internal"), NOT_COMPARED);
+}
+
+/// Many keys can stand below one long name of a table, as the patches of one
+/// source do. The name is looked up once for all of them.
+#[test]
+fn the_name_of_a_table_is_looked_up_once_for_all_its_keys() {
+    use crate::gomod_cargo::toml;
+    const LONG: usize = 10_000;
+    let of = |keys: usize| {
+        let all: String = (0..keys).map(|i| format!("p{i} = 1\n")).collect();
+        let text = format!("[patch.\"{}\"]\n{all}[x]\ny.z = 2\n", "a".repeat(LONG));
+        toml::LOOKED_UP.set(0);
+        let table = toml::parse(&text, 8).unwrap();
+        let patches = table.table("patch").unwrap().entries();
+        let toml::Value::Table(below) = &patches[0].value else {
+            panic!("no table");
+        };
+        assert_eq!(below.entries().len(), keys);
+        let y = table.table("x").and_then(|x| x.table("y"));
+        assert!(y.is_some_and(|y| y.get("z").is_some()));
+        toml::LOOKED_UP.get()
+    };
+    let (one, many) = (of(1), of(500));
+    assert!((LONG..4 * LONG).contains(&one), "{one}");
+    assert_eq!(many, one);
 }
