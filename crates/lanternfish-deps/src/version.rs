@@ -7,6 +7,8 @@
 //!   of versions asks), and [`Range::admits`], whether the ecosystem's own
 //!   resolver takes the version for the constraint, which also knows that
 //!   `^1` does not take `1.5.0-beta`.
+//! - [`Asked`]: the range of a question against what a build file states, by
+//!   the rules of the tool that resolves it ([`Rules`]).
 //! - [`compat`]: a declared constraint or a lock against what is published.
 //!
 //! A wrong answer can tell someone that a vulnerable version is safe. So
@@ -25,7 +27,7 @@ mod order_tests;
 mod range_tests;
 
 use order::{Kind, MAX_LEN, Num, Pep440, Semver, semver_number, semver_pre, without_build};
-pub use order::{Scheme, Version, order};
+pub use order::{Scheme, TagRank, Version, order};
 
 /// Most alternatives (`||`, `,`-unions) and clauses per range.
 const MAX_ALTERNATIVES: usize = 16;
@@ -56,13 +58,15 @@ pub struct Interval {
 
 /// The order of two versions of which one may be a set: a PEP 440 version
 /// without a local label stands for itself with any label (`==2.0.0` takes
-/// `2.0.0+cu118`), so the labels count only where both have one.
+/// `2.0.0+cu118`), so the labels count only where both have one. Maven has
+/// two orders, and which it asks depends on the place: there is one here
+/// where they agree.
 fn loosely(a: &Version, b: &Version) -> Option<Ordering> {
     match (&a.0, &b.0) {
         (Kind::Pep440(x), Kind::Pep440(y)) if x.local.is_empty() || y.local.is_empty() => {
             Some(x.public_order(y))
         }
-        _ => a.order(b),
+        _ => a.order_in_ranges(b),
     }
 }
 
@@ -172,8 +176,14 @@ impl Interval {
                 return Ok(a.clone().or_else(|| b.clone()));
             };
             Ok(Some(match loosely(&x.v, &y.v).ok_or(())? {
+                // `<2` leaves out `2+cpu` too; `<=2` has it, and then what
+                // names the label is tighter.
+                Ordering::Equal if has_local(&x.v) != has_local(&y.v) => {
+                    let (label, public) = if has_local(&x.v) { (x, y) } else { (y, x) };
+                    if public.inclusive { label } else { public }.clone()
+                }
                 Ordering::Equal => Bound {
-                    v: if has_local(&y.v) { &y.v } else { &x.v }.clone(),
+                    v: x.v.clone(),
                     inclusive: x.inclusive && y.inclusive,
                 },
                 o if o == tight => x.clone(),
@@ -190,8 +200,19 @@ impl Interval {
             match loosely(&l.v, &h.v) {
                 None => return Meet::Unknown,
                 Some(Ordering::Greater) => return Meet::Empty,
-                Some(Ordering::Equal) if !(l.inclusive && h.inclusive) => return Meet::Empty,
-                Some(_) => {}
+                // Of a version without a label and one with it, the first
+                // decides whether there is one between them.
+                Some(Ordering::Equal) => {
+                    let empty = match (has_local(&l.v), has_local(&h.v)) {
+                        (false, true) => !l.inclusive,
+                        (true, false) => !h.inclusive,
+                        _ => !(l.inclusive && h.inclusive),
+                    };
+                    if empty {
+                        return Meet::Empty;
+                    }
+                }
+                Some(Ordering::Less) => {}
             }
         }
         Meet::Common(Box::new(Interval { lo, hi }))
@@ -470,7 +491,7 @@ pub fn parse_range(ecosystem: Ecosystem, raw: &str) -> Option<Range> {
         Ecosystem::Npm => semver_range(s, Scheme::Npm, false),
         Ecosystem::Cargo => semver_range(s, Scheme::Cargo, false),
         Ecosystem::Go => go_require(s),
-        Ecosystem::Maven => maven_range(s),
+        Ecosystem::Maven => maven_range(s, Scheme::Maven),
         Ecosystem::Nuget => nuget_range(s),
         Ecosystem::Pypi => python_range(s),
         Ecosystem::Bazel => Version::parse(ecosystem, s).map(Range::exactly),
@@ -505,6 +526,7 @@ pub fn parse_query_range(ecosystem: Ecosystem, raw: &str) -> Option<Range> {
 
 /// `1`, `1.2`, `1.x`, `1.2.3-rc.1`: the numbers before a wildcard or the end.
 struct Partial {
+    scheme: Scheme,
     nums: Vec<Num>,
     pre: Vec<String>,
     /// Whether it has a wildcard.
@@ -544,15 +566,20 @@ impl Partial {
             }
         }
         let whole = nums.len() == 3;
-        (whole || (pre.is_empty() && build.is_none())).then_some(Partial { nums, pre, wild })
+        (whole || (pre.is_empty() && build.is_none())).then_some(Partial {
+            scheme,
+            nums,
+            pre,
+            wild,
+        })
     }
 
     /// The version it names, zeros for what is missing.
     fn version(&self) -> Version {
-        Version(Kind::Semver(Semver::new(
-            self.nums.clone(),
-            self.pre.clone(),
-        )))
+        Version(Kind::Semver(Semver {
+            npm: self.scheme == Scheme::Npm,
+            ..Semver::new(self.nums.clone(), self.pre.clone())
+        }))
     }
 
     /// The first release after all that share the numbers up to `i`; as an
@@ -636,10 +663,19 @@ fn semver_alternative(s: &str, scheme: Scheme, query: bool) -> Option<Option<Alt
     if cargo && comparators.len() > 1 && comparators.iter().any(|(_, p)| p.nums.is_empty()) {
         return None;
     }
-    let mut interval = Interval::default();
+    let mut interval = Some(Interval::default());
     let mut releases_only = Vec::new();
     for (op, p) in &comparators {
         let mut part = semver_comparator(op, p, scheme, cargo && !named.is_empty())?;
+        // `^9007199254740991.0.0` ends at a version that npm does not read,
+        // and npm refuses the range.
+        let readable = |b: &Option<Bound>| match b.as_ref().map(|b| &b.v.0) {
+            Some(Kind::Semver(v)) => v.is_safe_for_npm(),
+            _ => true,
+        };
+        if scheme == Scheme::Npm && !(readable(&part.lo) && readable(&part.hi)) {
+            return None;
+        }
         // npm drops `>=0.0.0`, also where it comes from `0.x` or `^0`: the
         // pre-releases of 0.0.0 are then not below it.
         let exact = p.nums.len() == 3 && matches!(*op, "" | "=");
@@ -647,11 +683,12 @@ fn semver_alternative(s: &str, scheme: Scheme, query: bool) -> Option<Option<Alt
         {
             part.lo = None;
         }
-        match interval.meet(&part) {
-            Meet::Common(i) => interval = *i,
-            Meet::Empty => return Some(None),
-            Meet::Unknown => return None,
-        }
+        // What nothing satisfies must still be read to its end.
+        interval = match interval.as_ref().map(|i| i.meet(&part)) {
+            Some(Meet::Common(i)) => Some(*i),
+            Some(Meet::Unknown) => return None,
+            Some(Meet::Empty) | None => None,
+        };
         // What `1.2` names, Cargo takes for its releases, and only `^1.2`
         // for the pre-releases too.
         let releases = matches!(*op, "=" | "~" | ">=" | "<=") || (op.is_empty() && p.wild);
@@ -660,7 +697,7 @@ fn semver_alternative(s: &str, scheme: Scheme, query: bool) -> Option<Option<Alt
             releases_only.push(Interval::half_open(first, p.next(p.nums.len() - 1, true)));
         }
     }
-    Some(Some(Alternative {
+    Some(interval.map(|interval| Alternative {
         interval,
         named,
         releases_only,
@@ -778,9 +815,9 @@ fn go_require(s: &str) -> Option<Range> {
 
 /// Maven: `[1.0,2.0)`, `(,1.0]`, `[1.5]` and unions of these. A bare version
 /// is what the build takes unless something else in it says otherwise.
-fn maven_range(s: &str) -> Option<Range> {
+fn maven_range(s: &str, scheme: Scheme) -> Option<Range> {
     if s.starts_with(['[', '(']) {
-        let range = bracket_ranges(s, Scheme::Maven)?;
+        let range = bracket_ranges(s, scheme)?;
         // Maven refuses parts that overlap or are out of order.
         let in_order = range.alternatives.windows(2).all(|w| match w {
             [a, b] => match (&a.interval.hi, &b.interval.lo) {
@@ -791,7 +828,7 @@ fn maven_range(s: &str) -> Option<Range> {
         });
         return in_order.then_some(range);
     }
-    Version::read(Scheme::Maven, s).map(Range::exactly)
+    Version::read(scheme, s).map(Range::exactly)
 }
 
 /// NuGet: one range in Maven's notation, a bare version as a minimum, or
@@ -980,6 +1017,188 @@ fn python_clause(c: &str) -> Option<Range> {
     Some(range)
 }
 
+/// Whose rules decide which version a build file's constraint installs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rules {
+    /// Those of the ecosystem.
+    #[default]
+    Ecosystem,
+    /// Gradle's, for a `maven:` coordinate: every version it declares is a
+    /// minimum, which a higher one may replace, and "higher" goes by an order
+    /// of its own. A file of a tool that is not known is judged so too, as
+    /// this allows more than a `pom.xml` does.
+    Gradle,
+}
+
+impl Rules {
+    /// The rules for the constraints of a manifest.
+    pub fn of(ecosystem: Ecosystem, manifest: &str) -> Rules {
+        let name = manifest.rsplit('/').next().unwrap_or(manifest);
+        if ecosystem != Ecosystem::Maven || name.ends_with(".xml") || name.ends_with(".pom") {
+            Rules::Ecosystem
+        } else {
+            Rules::Gradle
+        }
+    }
+}
+
+/// A range that a caller asks about. Every answer is `Some(true)`: all that
+/// may be installed lies in it, `Some(false)`: nothing of it does, or `None`:
+/// that cannot be told.
+///
+/// The range is meant by the ecosystem's order. Under [`Rules::Gradle`] what
+/// may be installed goes by Gradle's, so an answer needs both orders to agree
+/// on it, for the versions that are stated and for those near the ends of the
+/// range.
+#[derive(Debug, Clone)]
+pub struct Asked {
+    ecosystem: Ecosystem,
+    range: Range,
+    /// The same range by Gradle's order.
+    gradle: Option<Range>,
+    /// Versions near the ends of the range.
+    near: Vec<Both>,
+}
+
+/// One version by the orders of Maven and of Gradle.
+#[derive(Debug, Clone)]
+struct Both {
+    maven: Version,
+    gradle: Version,
+}
+
+impl Both {
+    fn read(s: &str) -> Option<Both> {
+        Some(Both {
+            maven: Version::read(Scheme::Maven, s)?,
+            gradle: Version::read(Scheme::Gradle, s)?,
+        })
+    }
+
+    /// `s` and versions with its numbers on which the two orders can differ:
+    /// `1.5.0-rc` is above `1.5` for Gradle, and `1.5-sp` is below it.
+    fn near(s: &str) -> Vec<Both> {
+        let end = s
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(s.len());
+        let numbers = s.get(..end).unwrap_or(s).trim_end_matches('.');
+        let given = numbers.split('.').count();
+        let mut out: Vec<Both> = Both::read(s).into_iter().collect();
+        for zeros in 0..=3usize.saturating_sub(given) {
+            for end in ["", "-alpha", "-rc", "-SNAPSHOT", ".Final", "-sp", "-x"] {
+                out.extend(Both::read(&format!("{numbers}{}{end}", ".0".repeat(zeros))));
+            }
+        }
+        out
+    }
+}
+
+/// Where all versions of `inner` lie against `outer`.
+fn settled(inner: &Range, outer: &Range) -> Option<bool> {
+    if inner.within(outer) {
+        Some(true)
+    } else if !inner.intersects(outer) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+impl Asked {
+    /// Read a range as [`parse_query_range`] does.
+    pub fn parse(ecosystem: Ecosystem, raw: &str) -> Option<Asked> {
+        let range = parse_query_range(ecosystem, raw)?;
+        let s = raw.trim();
+        let (gradle, near) = if ecosystem != Ecosystem::Maven {
+            (None, Vec::new())
+        } else {
+            let gradle = if s.starts_with(['[', '(']) {
+                bracket_ranges(s, Scheme::Gradle)
+            } else {
+                Version::read(Scheme::Gradle, s).map(Range::exactly)
+            };
+            let ends = s.split(['[', ']', '(', ')', ',']).map(str::trim);
+            let near = ends.filter(|e| !e.is_empty()).flat_map(Both::near);
+            (gradle, near.collect())
+        };
+        Some(Asked {
+            ecosystem,
+            range,
+            gradle,
+            near,
+        })
+    }
+
+    /// Where one installed version lies.
+    pub fn version(&self, rules: Rules, version: &str) -> Option<bool> {
+        let place = self
+            .range
+            .place(&Version::parse(self.ecosystem, version)?)?;
+        if rules == Rules::Ecosystem {
+            return Some(place);
+        }
+        let by_gradle = self.gradle.as_ref()?;
+        let same = by_gradle.place(&Version::read(Scheme::Gradle, version)?)?;
+        (place == same).then_some(place)
+    }
+
+    /// Where `version` and all above it lie.
+    pub fn at_least(&self, rules: Rules, version: &str) -> Option<bool> {
+        if rules == Rules::Ecosystem {
+            let least = Version::parse(self.ecosystem, version)?;
+            return settled(&Range::at_least(least), &self.range);
+        }
+        let Both { maven, gradle } = Both::read(version)?;
+        let place = settled(&Range::at_least(maven), &self.range)?;
+        // The same place, when it has one: both have the ends of one text.
+        settled(&Range::at_least(gradle.clone()), self.gradle.as_ref()?)?;
+        let agrees = |v: &Both| {
+            let below = matches!(v.gradle.order(&gradle), None | Some(Ordering::Less));
+            below || self.range.place(&v.maven) == Some(place)
+        };
+        self.near.iter().all(agrees).then_some(place)
+    }
+
+    /// Where all that a declared constraint allows lies. `>=1.5` is `1.5` and
+    /// all above it in every ecosystem.
+    pub fn constraint(&self, rules: Rules, raw: &str) -> Option<bool> {
+        let raw = raw.trim();
+        let least = raw.strip_prefix(">=").map(str::trim);
+        match (rules, least) {
+            (Rules::Gradle, _) => self.at_least(rules, gradle_minimum(least.unwrap_or(raw))?),
+            (_, Some(v)) if Version::parse(self.ecosystem, v).is_some() => self.at_least(rules, v),
+            _ => settled(&parse_range(self.ecosystem, raw)?, &self.range),
+        }
+    }
+
+    /// Whether something that a declared constraint allows lies in the range.
+    /// `None`: that cannot be told.
+    pub fn meets(&self, rules: Rules, raw: &str) -> Option<bool> {
+        if rules == Rules::Ecosystem {
+            return Some(parse_range(self.ecosystem, raw)?.intersects(&self.range));
+        }
+        let least = Both::read(gradle_minimum(raw.trim())?)?;
+        let maven = Range::at_least(least.maven).intersects(&self.range);
+        let gradle = Range::at_least(least.gradle).intersects(self.gradle.as_ref()?);
+        match (maven, gradle) {
+            (true, true) => Some(true),
+            // None of the releases near them may be in it either.
+            (false, false) => self.constraint(rules, raw),
+            _ => None,
+        }
+    }
+}
+
+/// The lowest version that a constraint of a Gradle build allows: `1.5` of
+/// `1.5`, and of `[1.5,2.0)`, whose upper end another requirement can exceed.
+fn gradle_minimum(raw: &str) -> Option<&str> {
+    let Some(rest) = raw.strip_prefix(['[', '(', ']']) else {
+        return Some(raw);
+    };
+    let least = rest.split([',', ')', ']', '[']).next()?.trim();
+    (!least.is_empty()).then_some(least)
+}
+
 /// Whether `found` is the version `wanted`. PyPI: the local label of the
 /// found one counts only when the wanted one has a label, so `2.0.0+cu118`
 /// is `2.0.0`. `None`: one of them cannot be read.
@@ -1022,17 +1241,44 @@ impl Compat {
 }
 
 /// Compare a declared constraint and/or locked version with a published
-/// version. Returns the verdict and a one-line note for agents.
+/// version. Returns the verdict and a one-line note for agents. Under
+/// [`Rules::Gradle`] the orders of Maven and Gradle must give the same.
 pub fn compat(
     ecosystem: Ecosystem,
+    rules: Rules,
     constraint: Option<&str>,
     locked: Option<&str>,
     published: Option<&str>,
 ) -> (Compat, Option<String>) {
-    let Some(pub_raw) = published else {
+    let Some((published, scheme)) = published.zip(Scheme::of(ecosystem)) else {
         return (Compat::Unknown, None);
     };
-    let Some(pv) = Version::parse(ecosystem, pub_raw) else {
+    let own = compat_by(ecosystem, scheme, constraint, locked, published);
+    if rules == Rules::Ecosystem || own.0 == Compat::Unknown {
+        return own;
+    }
+    if own == compat_by(ecosystem, Scheme::Gradle, constraint, locked, published) {
+        return own;
+    }
+    let (what, stated) = match (locked, constraint) {
+        (Some(l), _) => ("locked", l),
+        (None, c) => ("declared", c.unwrap_or_default()),
+    };
+    let note = format!(
+        "{what} {stated} not comparable: Maven and Gradle order it and published@HEAD \
+         {published} differently"
+    );
+    (Compat::Unknown, Some(note))
+}
+
+fn compat_by(
+    ecosystem: Ecosystem,
+    scheme: Scheme,
+    constraint: Option<&str>,
+    locked: Option<&str>,
+    pub_raw: &str,
+) -> (Compat, Option<String>) {
+    let Some(pv) = Version::read(scheme, pub_raw) else {
         return (
             Compat::Unknown,
             Some(format!("published@HEAD {pub_raw:?} is not a plain version")),
@@ -1040,7 +1286,7 @@ pub fn compat(
     };
     if let Some(l) = locked {
         // A lock decides: one that cannot be compared leaves nothing to say.
-        let order = Version::parse(ecosystem, l).and_then(|lv| is_wanted(&pv, &lv));
+        let order = Version::read(scheme, l).and_then(|lv| is_wanted(&pv, &lv));
         let rel = match order.map(Ordering::reverse) {
             None => {
                 return (
@@ -1070,7 +1316,11 @@ pub fn compat(
             Some(format!("no version declared; published@HEAD {pub_raw}")),
         );
     };
-    let Some(range) = parse_range(ecosystem, c) else {
+    let range = match scheme {
+        Scheme::Gradle => maven_range(c.trim(), scheme),
+        _ => parse_range(ecosystem, c),
+    };
+    let Some(range) = range else {
         return (
             Compat::Unknown,
             Some(format!(
@@ -1090,7 +1340,7 @@ pub fn compat(
             Some(format!("declared {c} admits published@HEAD {pub_raw}")),
         ),
         Some(false) => {
-            let pre = if pv.is_prerelease() {
+            let pre = if Version::parse(ecosystem, pub_raw).is_some_and(|v| v.is_prerelease()) {
                 " (a pre-release/snapshot)"
             } else {
                 ""

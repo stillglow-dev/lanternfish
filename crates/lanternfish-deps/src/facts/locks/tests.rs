@@ -1057,7 +1057,7 @@ fn an_older_graph_opens_without_lock_facts_and_a_build_replaces_it() {
     }
     {
         let conn = crate::store::open_read_only(&db).expect("still opens");
-        assert!(crate::facts::store::has_build_facts(&conn));
+        assert!(!crate::facts::store::has_build_facts(&conn));
         assert!(!crate::facts::store::has_lock_facts(&conn));
         assert!(columns(&conn, "bf_lock").is_empty());
     }

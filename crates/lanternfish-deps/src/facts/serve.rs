@@ -25,7 +25,7 @@ use super::eco::LOWEST_APPLICABLE;
 use super::{Fact, Selection, Slot, Source, select};
 use crate::model::{Coordinate, Ecosystem, Scope};
 use crate::query::{self, EdgeOut, Visible, cite, scope_rank};
-use crate::version::{Range, Version, parse_query_range, parse_range};
+use crate::version::{Asked, Rules};
 
 /// Module reasons whose cause can lie in another snapshot's content (a
 /// corpus parent or BOM): shown to a restricted caller only when every
@@ -80,12 +80,16 @@ pub struct SelOut {
     /// How far the value settles what is installed.
     #[serde(skip)]
     settles: Settles,
+    /// Whose rules the module's constraints go by.
+    #[serde(skip)]
+    rules: Rules,
 }
 
 impl SelOut {
-    fn of(s: &Selection, settles: Settles) -> Self {
+    fn of(s: &Selection, settles: Settles, rules: Rules) -> Self {
         SelOut {
             settles,
+            rules,
             value: s.value.clone(),
             kind: s.kind.as_str().to_string(),
             source: s.source.clone(),
@@ -131,6 +135,9 @@ pub struct ResolvedOut {
     /// How far the value settles what is installed.
     #[serde(skip)]
     settles: Settles,
+    /// Whose rules the module's constraints go by.
+    #[serde(skip)]
+    rules: Rules,
 }
 
 /// How far a `build` value settles which version is installed.
@@ -140,11 +147,11 @@ enum Settles {
     #[default]
     AsStated,
     /// The value is the lowest version that may be installed: a NuGet
-    /// reference to `2.0.0` that no lockfile pins, or a version in a Gradle
-    /// build.
+    /// reference to `2.0.0` that no lockfile pins. (What a Gradle build
+    /// declares is one by its [`Rules`].)
     AtLeast,
-    /// Something else in the build replaces it: an npm override or a Cargo
-    /// patch, whose result no lockfile shows.
+    /// Something else in the build replaces it, or may: an npm override or a
+    /// Cargo patch, whose result no lockfile shows.
     Replaced,
 }
 
@@ -164,9 +171,10 @@ impl Settles {
 }
 
 impl ResolvedOut {
-    fn of(s: &Selection, settles: Settles) -> Self {
+    fn of(s: &Selection, settles: Settles, rules: Rules) -> Self {
         ResolvedOut {
             settles,
+            rules,
             value: s.value.clone(),
             kind: s.kind.as_str().to_string(),
             source: s.source.clone(),
@@ -272,40 +280,55 @@ pub fn edge_resolved(conn: &Connection, dep_id: i64, vis: &Visible) -> Result<Op
     if !super::store::has_build_facts(conn) {
         return Ok(None);
     }
-    let row: Option<(i64, i64)> = conn
+    let row: Option<(i64, i64, String)> = conn
         .prepare_cached(
-            "SELECT id, module_id FROM bf_fact WHERE dependency_id = ?1
-              ORDER BY condition IS NOT NULL, condition, id LIMIT 1",
+            "SELECT f.id, f.module_id, m.manifest_path
+               FROM bf_fact f JOIN module m ON m.id = f.module_id
+              WHERE f.dependency_id = ?1
+              ORDER BY f.condition IS NOT NULL, f.condition, f.id LIMIT 1",
         )?
-        .query_row(params![dep_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row(params![dep_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .map(Some)
         .or_else(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => Ok(None),
             e => Err(e),
         })?;
-    let Some((fid, mid)) = row else {
+    let Some((fid, mid, manifest)) = row else {
         return Ok(None);
     };
     let Some(fact) = super::store::read_fact(conn, fid)? else {
         return Ok(None);
     };
     let sources = super::store::read_sources(conn, mid)?;
-    Ok(view(&fact, &sources, vis).map(|v| ResolvedOut::of(&v.build, v.settles)))
+    let rules = Rules::of(fact.ecosystem, &manifest);
+    Ok(view(&fact, &sources, vis).map(|v| ResolvedOut::of(&v.build, v.settles, rules)))
 }
 
 impl SelOut {
     /// Where the value lies against a range: `inside`, `outside`, `maybe`
     /// or `unresolved`.
-    pub fn bucket(&self, eco: Ecosystem, range: &Range) -> &'static str {
-        bucket(eco, &self.kind, self.value.as_deref(), self.settles, range)
+    pub fn bucket(&self, asked: &Asked) -> &'static str {
+        bucket(
+            &self.kind,
+            self.value.as_deref(),
+            self.settles,
+            self.rules,
+            asked,
+        )
     }
 }
 
 impl ResolvedOut {
     /// Where the value lies against a range: `inside`, `outside`, `maybe`
     /// or `unresolved`.
-    pub fn bucket(&self, eco: Ecosystem, range: &Range) -> &'static str {
-        bucket(eco, &self.kind, self.value.as_deref(), self.settles, range)
+    pub fn bucket(&self, asked: &Asked) -> &'static str {
+        bucket(
+            &self.kind,
+            self.value.as_deref(),
+            self.settles,
+            self.rules,
+            asked,
+        )
     }
 }
 
@@ -314,53 +337,28 @@ impl ResolvedOut {
 /// a value that cannot be compared) or `unresolved`. `outside` is said only
 /// when it is certain: someone reads it as "not affected".
 fn bucket(
-    eco: Ecosystem,
     kind: &str,
     value: Option<&str>,
     settles: Settles,
-    range: &Range,
+    rules: Rules,
+    asked: &Asked,
 ) -> &'static str {
-    if kind == "unresolved" {
-        return "unresolved";
-    }
-    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+    let value = value.map(str::trim).filter(|v| !v.is_empty());
+    let Some(v) = value.filter(|_| kind != "unresolved") else {
         return "unresolved";
     };
-    if settles == Settles::Replaced {
-        return "maybe";
-    }
-    if kind == "exact"
-        && settles == Settles::AsStated
-        && let Some(ver) = Version::parse(eco, v)
-    {
-        return match range.place(&ver) {
-            Some(true) => "inside",
-            Some(false) => "outside",
-            None => "maybe",
-        };
-    }
-    let vr = match settles {
-        Settles::AtLeast => Version::parse(eco, v)
-            .map(Range::at_least)
-            .or_else(|| parse_range(eco, v)),
+    let place = match (settles, kind) {
+        (Settles::Replaced, _) => None,
+        (Settles::AtLeast, _) => asked.at_least(rules, v),
         // An exact value that is no version is no range either.
-        _ if kind == "exact" => None,
-        _ => lower_bound(eco, v).or_else(|| parse_range(eco, v)),
+        (Settles::AsStated, "exact") => asked.version(rules, v),
+        (Settles::AsStated, _) => asked.constraint(rules, v),
     };
-    match vr {
-        Some(vr) if vr.within(range) => "inside",
-        Some(vr) if !vr.intersects(range) => "outside",
-        _ => "maybe",
+    match place {
+        Some(true) => "inside",
+        Some(false) => "outside",
+        None => "maybe",
     }
-}
-
-/// `>=v` (a Gradle requirement as a lower bound, design §2.2).
-fn lower_bound(eco: Ecosystem, v: &str) -> Option<Range> {
-    let rest = v.strip_prefix(">=")?.trim();
-    if rest.contains([',', ' ', '|', '<', '>']) {
-        return None;
-    }
-    Version::parse(eco, rest).map(Range::at_least)
 }
 
 // ---------------------------------------------------------------------------
@@ -452,9 +450,12 @@ pub struct BuildFactsOut {
     /// The full ref name.
     #[serde(rename = "ref")]
     pub ref_name: String,
-    /// `false`: the graph was built without build facts; every value is
+    /// `false`: the graph has no build facts of this version; every value is
     /// `not_computed`.
     pub computed: bool,
+    /// Why not, and what to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_computed: Option<&'static str>,
     /// Facts after filters.
     pub total: usize,
     /// Whether `results` was cut at the limit.
@@ -526,10 +527,12 @@ pub fn build_facts(
     let Some(sid) = snapshot_id(conn, repo, ref_name)? else {
         bail!("no snapshot {repo}@{ref_name}");
     };
+    let not_computed = super::store::build_facts_missing(conn);
     let mut out = BuildFactsOut {
         repo: repo.to_string(),
         ref_name: ref_name.to_string(),
-        computed: super::store::has_build_facts(conn),
+        computed: not_computed.is_none(),
+        not_computed,
         total: 0,
         truncated: false,
         hidden: FactHidden::default(),
@@ -640,11 +643,12 @@ pub fn build_facts(
             out.hidden.filtered += 1;
             continue;
         }
-        let build = SelOut::of(&v.build, v.settles);
+        let rules = Rules::of(fact.ecosystem, &manifest);
+        let build = SelOut::of(&v.build, v.settles, rules);
         let declared = v
             .declared
             .as_ref()
-            .map(|s| SelOut::of(s, Settles::AsStated))
+            .map(|s| SelOut::of(s, Settles::AsStated, rules))
             .filter(|d| !d.same_value(&build));
         let (published_form, exposure) = match dep {
             Some(d) => edge_exposure(conn, d, vis)?,
@@ -664,7 +668,7 @@ pub fn build_facts(
                 consumer: v
                     .consumer
                     .as_ref()
-                    .map(|s| SelOut::of(s, Settles::AsStated)),
+                    .map(|s| SelOut::of(s, Settles::AsStated, rules)),
                 declared_at: fact.declared_at.as_ref().map(super::Cite::render),
                 notes: fact.notes.clone(),
                 published_form,
@@ -710,8 +714,11 @@ pub fn build_facts(
 /// reason for it).
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotModel {
-    /// Build facts were computed for this graph.
+    /// The graph has build facts of this version.
     pub computed: bool,
+    /// Why not, and what to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_computed: Option<&'static str>,
     /// Modules of the snapshot.
     pub modules: usize,
     /// Modules with at least one caller-visible reason, by manifest.
@@ -734,13 +741,15 @@ pub fn snapshot_model(
     let Some(sid) = snapshot_id(conn, repo, ref_name)? else {
         return Ok(None);
     };
-    let computed = super::store::has_build_facts(conn);
+    let not_computed = super::store::build_facts_missing(conn);
+    let computed = not_computed.is_none();
     let mods: Vec<(i64, String)> = conn
         .prepare("SELECT id, manifest_path FROM module WHERE snapshot_id = ?1 ORDER BY manifest_path, id")?
         .query_map(params![sid], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut out = SnapshotModel {
         computed,
+        not_computed,
         modules: mods.len(),
         module_reasons: Vec::new(),
     };
@@ -836,14 +845,16 @@ impl Buckets {
     }
 }
 
-/// One distinct build value.
+/// One distinct build value, and with a range one of its buckets: a value
+/// that lies outside for one repository and is `maybe` for another, where an
+/// override can replace it, is two groups, each with its own counts.
 #[derive(Debug, Clone, Serialize)]
 pub struct VersionGroup {
     /// The value (`(unresolved)` for none).
     pub value: String,
     /// exact | range | unresolved.
     pub kind: String,
-    /// Bucket, with a range.
+    /// The bucket of every one of its rows, with a range.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bucket: Option<String>,
     /// Rows with it.
@@ -877,8 +888,12 @@ pub struct RvOut {
     /// Which side of the range `results` holds: outside | inside.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub side: Option<String>,
-    /// `false`: no build facts in the graph; every row is a `graph` row.
+    /// `false`: no build facts of this version in the graph; every row is a
+    /// `graph` row.
     pub computed: bool,
+    /// Why not, and what to do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_computed: Option<&'static str>,
     /// Rows per bucket (with a range).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rows: Option<Buckets>,
@@ -887,9 +902,10 @@ pub struct RvOut {
     pub repos: Option<Buckets>,
     /// Distinct repos over every row.
     pub total_repos: usize,
-    /// Distinct build values, most rows first (at most 50).
+    /// Distinct build values, by bucket with a range, most rows first (at
+    /// most 50).
     pub versions: Vec<VersionGroup>,
-    /// Distinct values in all.
+    /// Such groups in all.
     pub versions_total: usize,
     /// Rows in `results` before the limit.
     pub total: usize,
@@ -940,8 +956,10 @@ fn bucket_rank(b: Option<&str>) -> u8 {
 }
 
 /// The graph's own value of a dependency row with no build fact: locked,
-/// else the declared constraint as a range.
-fn graph_value(r: &query::DepRow) -> ResolvedOut {
+/// else the declared constraint as a range. Without build facts nothing says
+/// whether an override or a patch replaces what npm and Cargo are given.
+fn graph_value(eco: Ecosystem, r: &query::DepRow, computed: bool) -> ResolvedOut {
+    let rules = Rules::of(eco, &r.manifest_path);
     let c = Some(cite(&r.repo, &r.ref_name, &r.path, r.line));
     match (&r.locked, &r.constraint_raw) {
         (Some(l), _) if !l.is_empty() => ResolvedOut {
@@ -952,6 +970,7 @@ fn graph_value(r: &query::DepRow) -> ResolvedOut {
             cite: c,
             notes: Vec::new(),
             settles: Settles::AsStated,
+            rules,
         },
         (_, Some(d)) if !d.trim().is_empty() => ResolvedOut {
             value: Some(d.clone()),
@@ -960,11 +979,12 @@ fn graph_value(r: &query::DepRow) -> ResolvedOut {
             reason: None,
             cite: c,
             notes: Vec::new(),
-            settles: if query::is_gradle(&r.manifest_path) {
-                Settles::AtLeast
+            settles: if !computed && query::can_replace(eco) {
+                Settles::Replaced
             } else {
                 Settles::AsStated
             },
+            rules,
         },
         _ => ResolvedOut {
             value: None,
@@ -974,6 +994,7 @@ fn graph_value(r: &query::DepRow) -> ResolvedOut {
             cite: c,
             notes: Vec::new(),
             settles: Settles::AsStated,
+            rules,
         },
     }
 }
@@ -992,12 +1013,13 @@ pub fn resolved_versions(
     let eco = coordinate.ecosystem;
     let range = match &rf.range {
         Some(r) => Some(
-            parse_query_range(eco, r)
+            Asked::parse(eco, r)
                 .ok_or_else(|| anyhow::anyhow!("cannot parse {r:?} as a {eco} version range"))?,
         ),
         None => None,
     };
-    let computed = super::store::has_build_facts(conn);
+    let not_computed = super::store::build_facts_missing(conn);
+    let computed = not_computed.is_none();
     let in_refs = |repo: &str, rf_name: &str| {
         vis.sees_ref(repo, rf_name)
             && rf
@@ -1067,6 +1089,7 @@ pub fn resolved_versions(
             // in place, exactly as when that publisher is absent and the
             // fact was never stored.
             with_fact.insert(mid);
+            let rules = Rules::of(eco, &manifest);
             keep(
                 RvRow {
                     repo,
@@ -1075,7 +1098,7 @@ pub fn resolved_versions(
                     scope: fscope,
                     condition: fact.condition.clone(),
                     role: frole,
-                    build: ResolvedOut::of(&v.build, v.settles),
+                    build: ResolvedOut::of(&v.build, v.settles, rules),
                     bucket: None,
                 },
                 &mrole,
@@ -1095,7 +1118,7 @@ pub fn resolved_versions(
         if with_fact.contains(&r.module_id) || !in_refs(&r.repo, &r.ref_name) {
             continue;
         }
-        let val = graph_value(&r);
+        let val = graph_value(eco, &r, computed);
         if !seen_graph.insert((r.module_id, r.scope.clone(), val.value.clone())) {
             continue;
         }
@@ -1138,7 +1161,7 @@ pub fn resolved_versions(
     let mut repo_b: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
     for row in &mut rows {
         let b = match &range {
-            Some(r) => row.build.bucket(eco, r),
+            Some(r) => row.build.bucket(r),
             None if row.build.kind == "unresolved" => "unresolved",
             None => "",
         };
@@ -1156,25 +1179,22 @@ pub fn resolved_versions(
         .collect::<BTreeSet<_>>()
         .len();
     // Version groups.
-    type Group = (Option<String>, usize, BTreeSet<String>);
-    let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();
+    type Key = (String, String, Option<String>);
+    let mut groups: BTreeMap<Key, (usize, BTreeSet<String>)> = BTreeMap::new();
     for row in &rows {
         let value = row
             .build
             .value
             .clone()
             .unwrap_or_else(|| "(unresolved)".into());
-        let g = groups.entry((value, row.build.kind.clone())).or_insert((
-            row.bucket.clone(),
-            0,
-            BTreeSet::new(),
-        ));
-        g.1 += 1;
-        g.2.insert(row.repo.clone());
+        let key = (value, row.build.kind.clone(), row.bucket.clone());
+        let g = groups.entry(key).or_default();
+        g.0 += 1;
+        g.1.insert(row.repo.clone());
     }
     let mut versions: Vec<VersionGroup> = groups
         .into_iter()
-        .map(|((value, kind), (bucket, n, repos))| VersionGroup {
+        .map(|((value, kind, bucket), (n, repos))| VersionGroup {
             value,
             kind,
             bucket,
@@ -1187,6 +1207,7 @@ pub fn resolved_versions(
             .cmp(&a.rows)
             .then_with(|| a.value.cmp(&b.value))
             .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| bucket_rank(a.bucket.as_deref()).cmp(&bucket_rank(b.bucket.as_deref())))
     });
     let versions_total = versions.len();
     versions.truncate(50);
@@ -1291,6 +1312,7 @@ pub fn resolved_versions(
             .as_ref()
             .map(|_| if rf.outside { "outside" } else { "inside" }.to_string()),
         computed,
+        not_computed,
         rows: range.as_ref().map(|_| counts),
         repos,
         total_repos,
@@ -1311,87 +1333,104 @@ pub fn resolved_versions(
 mod tests {
     use super::*;
 
-    fn r(eco: Ecosystem, s: &str) -> Range {
-        parse_range(eco, s).unwrap()
+    fn r(eco: Ecosystem, s: &str) -> Asked {
+        Asked::parse(eco, s).unwrap()
     }
 
-    fn stated(eco: Ecosystem, kind: &str, value: Option<&str>, range: &Range) -> &'static str {
-        bucket(eco, kind, value, Settles::AsStated, range)
+    fn stated(kind: &str, value: Option<&str>, range: &Asked) -> &'static str {
+        bucket(kind, value, Settles::AsStated, Rules::Ecosystem, range)
     }
 
     #[test]
     fn three_buckets() {
         let npm = Ecosystem::Npm;
         let rr = r(npm, ">=1.16.0");
-        assert_eq!(stated(npm, "exact", Some("1.15.0"), &rr), "outside");
-        assert_eq!(stated(npm, "exact", Some("1.16.0"), &rr), "inside");
-        assert_eq!(stated(npm, "range", Some("^1.12.0"), &rr), "maybe");
-        assert_eq!(stated(npm, "range", Some("^2.0.0"), &rr), "inside");
-        assert_eq!(stated(npm, "range", Some("~1.12.0"), &rr), "outside");
-        assert_eq!(stated(npm, "range", Some("latest"), &rr), "maybe");
-        assert_eq!(stated(npm, "unresolved", None, &rr), "unresolved");
+        assert_eq!(stated("exact", Some("1.15.0"), &rr), "outside");
+        assert_eq!(stated("exact", Some("1.16.0"), &rr), "inside");
+        assert_eq!(stated("range", Some("^1.12.0"), &rr), "maybe");
+        assert_eq!(stated("range", Some("^2.0.0"), &rr), "inside");
+        assert_eq!(stated("range", Some("~1.12.0"), &rr), "outside");
+        assert_eq!(stated("range", Some("latest"), &rr), "maybe");
+        assert_eq!(stated("unresolved", None, &rr), "unresolved");
         // Go: comparators over v-prefixed versions.
         let go = Ecosystem::Go;
-        let gr = parse_query_range(go, ">=v0.38.0").unwrap();
-        assert_eq!(stated(go, "exact", Some("v0.37.0"), &gr), "outside");
-        assert_eq!(stated(go, "exact", Some("v0.38.1"), &gr), "inside");
-        assert_eq!(stated(go, "range", Some(">=v0.30.0"), &gr), "maybe");
-        assert!(parse_query_range(go, ">=0.38.0 <v0.40.0").is_some());
+        let gr = r(go, ">=v0.38.0");
+        assert_eq!(stated("exact", Some("v0.37.0"), &gr), "outside");
+        assert_eq!(stated("exact", Some("v0.38.1"), &gr), "inside");
+        assert_eq!(stated("range", Some(">=v0.30.0"), &gr), "maybe");
+        assert!(Asked::parse(go, ">=0.38.0 <v0.40.0").is_some());
         // Gradle lower bounds.
         let mvn = Ecosystem::Maven;
         let mr = r(mvn, "[1.16,)");
-        assert_eq!(stated(mvn, "range", Some(">=1.12"), &mr), "maybe");
-        assert_eq!(stated(mvn, "range", Some(">=1.17"), &mr), "inside");
+        assert_eq!(stated("range", Some(">=1.12"), &mr), "maybe");
+        assert_eq!(stated("range", Some(">=1.17"), &mr), "inside");
         let below = r(mvn, "[1.0,1.5)");
-        assert_eq!(stated(mvn, "range", Some(">=1.12"), &below), "outside");
-        assert_eq!(stated(mvn, "range", Some(">=1.2, >=x.y"), &mr), "maybe");
+        assert_eq!(stated("range", Some(">=1.12"), &below), "outside");
+        assert_eq!(stated("range", Some(">=1.2, >=x.y"), &mr), "maybe");
         // An exact value the grammar cannot read is never "outside".
-        assert_eq!(stated(npm, "exact", Some("1.0.0 || 2.0.0"), &rr), "maybe");
+        assert_eq!(stated("exact", Some("1.0.0 || 2.0.0"), &rr), "maybe");
+    }
+
+    /// The graph of repositories with these files.
+    fn graph(repos: &[(&str, &[(&str, &str)])]) -> Connection {
+        let mut corpus = crate::Corpus {
+            repos: vec![],
+            snapshots: vec![],
+            repos_without_default_ref: vec![],
+            history_unavailable: vec![],
+        };
+        for (repo, files) in repos {
+            let snapshot = crate::model::SnapshotId {
+                repo_id: repo.to_string(),
+                ref_name: "refs/heads/main".into(),
+                commit: format!("c-{repo}"),
+            };
+            corpus.repos.push(crate::RepoMeta {
+                repo_id: repo.to_string(),
+                clone_url: format!("https://{repo}.git"),
+                ref_commits: vec![snapshot.commit.clone()],
+                ref_names: vec![snapshot.ref_name.clone()],
+                default_branch: snapshot.ref_name.clone(),
+                history: Default::default(),
+            });
+            let read = crate::snapshot_from_files(&snapshot, files);
+            corpus.snapshots.push(read);
+        }
+        let resolved = crate::resolve::resolve(&mut corpus);
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::store::write_conn(&mut conn, &corpus, &resolved, &[]).unwrap();
+        conn
+    }
+
+    fn ask(conn: &Connection, coordinate: &str, range: &str, vis: &Visible) -> RvOut {
+        let filters = RvFilters {
+            range: Some(range.to_string()),
+            outside: true,
+            refs: None,
+            scopes: Vec::new(),
+            include_lock_only: true,
+            include_nonprimary: false,
+            by_repo: false,
+            limit: 10,
+        };
+        let c = query::parse_coordinate(coordinate).unwrap();
+        resolved_versions(conn, &c, &filters, vis).unwrap()
+    }
+
+    /// The bucket of the only value of `coordinate`, for each range.
+    fn buckets_in(conn: &Connection, coordinate: &str, ranges: &[&str]) -> Vec<String> {
+        let one = |range: &&str| {
+            let out = ask(conn, coordinate, range, &Visible::All);
+            assert_eq!(out.versions.len(), 1, "{range}");
+            out.versions[0].bucket.clone().unwrap()
+        };
+        ranges.iter().map(one).collect()
     }
 
     /// The buckets of `coordinate` in a repository with these files, one for
     /// each range.
     fn buckets(files: &[(&str, &str)], coordinate: &str, ranges: &[&str]) -> Vec<String> {
-        let snapshot = crate::model::SnapshotId {
-            repo_id: "h/app".into(),
-            ref_name: "refs/heads/main".into(),
-            commit: "c0".into(),
-        };
-        let mut corpus = crate::Corpus {
-            repos: vec![crate::RepoMeta {
-                repo_id: snapshot.repo_id.clone(),
-                clone_url: "https://h/app.git".into(),
-                ref_commits: vec![snapshot.commit.clone()],
-                ref_names: vec![snapshot.ref_name.clone()],
-                default_branch: snapshot.ref_name.clone(),
-                history: Default::default(),
-            }],
-            snapshots: vec![crate::snapshot_from_files(&snapshot, files)],
-            repos_without_default_ref: vec![],
-            history_unavailable: vec![],
-        };
-        let resolved = crate::resolve::resolve(&mut corpus);
-        let mut conn = Connection::open_in_memory().unwrap();
-        crate::store::write_conn(&mut conn, &corpus, &resolved, &[]).unwrap();
-        let c = query::parse_coordinate(coordinate).unwrap();
-        ranges
-            .iter()
-            .map(|range| {
-                let filters = RvFilters {
-                    range: Some(range.to_string()),
-                    outside: true,
-                    refs: None,
-                    scopes: Vec::new(),
-                    include_lock_only: true,
-                    include_nonprimary: false,
-                    by_repo: false,
-                    limit: 10,
-                };
-                let out = resolved_versions(&conn, &c, &filters, &Visible::All).unwrap();
-                assert_eq!(out.versions.len(), 1, "{range}");
-                out.versions[0].bucket.clone().unwrap()
-            })
-            .collect()
+        buckets_in(&graph(&[("h/app", files)]), coordinate, ranges)
     }
 
     const RANGES: [&str; 4] = [
@@ -1465,5 +1504,251 @@ mod tests {
             ),
             ["inside", "outside"]
         );
+    }
+
+    /// A value that has no certain place, and one that is not what is
+    /// installed, is `maybe` for every range: never `outside`.
+    #[test]
+    fn what_cannot_be_told_is_maybe() {
+        // In the order, and still not what `<1.0` takes.
+        let pypi = r(Ecosystem::Pypi, "<1.0");
+        assert_eq!(stated("exact", Some("1.0rc1"), &pypi), "maybe");
+        assert_eq!(stated("exact", Some("0.9"), &pypi), "inside");
+        assert_eq!(stated("exact", Some("a-commit"), &pypi), "maybe");
+        // Read as a range, this would be certainly outside.
+        let npm = r(Ecosystem::Npm, ">=3.0.0");
+        assert_eq!(stated("range", Some("1.0.0 || 2.0.0"), &npm), "outside");
+        assert_eq!(stated("exact", Some("1.0.0 || 2.0.0"), &npm), "maybe");
+        for (settles, want) in [(Settles::AsStated, "outside"), (Settles::Replaced, "maybe")] {
+            for kind in ["exact", "range"] {
+                let got = bucket(kind, Some("1.0.0"), settles, Rules::Ecosystem, &npm);
+                assert_eq!(got, want, "{settles:?} {kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cargo_patch_without_a_lockfile_settles_nothing() {
+        let of = |rest: &str| {
+            let manifest = format!(
+                "[package]\nname = \"app\"\nversion = \"1.0.0\"\n\
+                 [dependencies]\nx = \"=1.2.0\"\n{rest}"
+            );
+            let files = [("Cargo.toml", manifest.as_str()), ("src/lib.rs", "")];
+            buckets(&files, "cargo:x", &["^1", ">=2"])
+        };
+        assert_eq!(of(""), ["inside", "outside"]);
+        let patch = "[patch.crates-io]\nx = { path = \"../x\" }\n";
+        assert_eq!(of(patch), ["maybe", "maybe"]);
+    }
+
+    fn gradle(version: &str) -> String {
+        format!(
+            "plugins {{ java }}\ndependencyLocking {{ lockAllConfigurations() }}\n\
+             dependencies {{ implementation(\"org.acme:a:{version}\") }}\n"
+        )
+    }
+
+    const LOCK: &str = "org.acme:a:1.0.0.SP1=compileClasspath,runtimeClasspath\nempty=\n";
+
+    /// Gradle takes `1.0.0` over `1.0.0.SP1`, and `1.5.0-rc` over `1.5`;
+    /// Maven has both the other way round.
+    #[test]
+    fn a_gradle_minimum_goes_by_the_order_of_gradle() {
+        let of = |version: &str, range: &str| {
+            let files = [("build.gradle.kts", gradle(version))];
+            let files = files.each_ref().map(|(p, t)| (*p, t.as_str()));
+            buckets(&files, "maven:org.acme:a", &[range]).remove(0)
+        };
+        assert_eq!(of("1.0.0.SP1", "(,1.0.0]"), "maybe");
+        assert_eq!(of("1.0.0.SP1", "(1.0.0,)"), "maybe");
+        assert_eq!(of("1.0.0.SP1", "(,0.9]"), "outside");
+        assert_eq!(of("1.0.0.SP1", "[0.9,)"), "inside");
+        assert_eq!(of("1.0.0", "(,1.0.0)"), "outside");
+        assert_eq!(of("1.5", "(,1.5)"), "maybe");
+        assert_eq!(of("1.6", "[1.0,1.5)"), "outside");
+        // The upper end of a declared range does not hold.
+        assert_eq!(of("[1.0,2.0)", "[3.0,4.0)"), "maybe");
+        assert_eq!(of("[1.0,2.0)", "[0.5,2.0)"), "maybe");
+        assert_eq!(of("[1.0,2.0)", "(,0.9]"), "outside");
+    }
+
+    #[test]
+    fn a_locked_gradle_version_needs_both_orders() {
+        let script = gradle("1.0.0.SP1");
+        let files = [
+            ("build.gradle.kts", script.as_str()),
+            ("gradle.lockfile", LOCK),
+        ];
+        let ranges = ["(,1.0.0]", "(,2.0.0]", "[2.0.0,)"];
+        assert_eq!(
+            buckets(&files, "maven:org.acme:a", &ranges),
+            ["maybe", "inside", "outside"]
+        );
+    }
+
+    /// The filter of dependents and the comparison with what is published
+    /// know the tool of the module too.
+    #[test]
+    fn edges_of_a_gradle_module_need_both_orders() {
+        let pom = |name: &str, version: &str, rest: &str| {
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>org.acme</groupId>\
+                 <artifactId>{name}</artifactId><version>{version}</version>{rest}</project>"
+            )
+        };
+        let on_a = "<dependencies><dependency><groupId>org.acme</groupId>\
+            <artifactId>a</artifactId><version>1.0.0.SP1</version></dependency></dependencies>";
+        let (lib, maven) = (pom("a", "1.0.0", ""), pom("m", "1", on_a));
+        let script = gradle("1.0.0.SP1");
+        let (lib, maven) = ([("pom.xml", lib.as_str())], [("pom.xml", maven.as_str())]);
+        let script = [("build.gradle.kts", script.as_str())];
+        let c = query::parse_coordinate("maven:org.acme:a").unwrap();
+        let some = Visible::Only(["h/g", "h/m", "h/lib"].map(String::from).into());
+        for repos in [
+            &[
+                ("h/g", &script[..]),
+                ("h/m", &maven[..]),
+                ("h/lib", &lib[..]),
+            ][..],
+            // A second publisher: what a caller sees is compared anew.
+            &[
+                ("h/g", &script[..]),
+                ("h/m", &maven[..]),
+                ("h/lib", &lib[..]),
+                ("h/other", &lib[..]),
+            ],
+        ] {
+            let conn = graph(repos);
+            let f = query::Filters::default();
+            let out = query::dependents(&conn, &c, Some("(,1.0.0]"), &f, &some).unwrap();
+            let kept: Vec<_> = out.results.iter().map(|e| e.repo.as_str()).collect();
+            assert_eq!((kept, out.hidden.filtered), (vec!["h/g"], 1));
+            assert!(out.results[0].version_unknown);
+            let out = query::dependents(&conn, &c, None, &f, &some).unwrap();
+            let compat = |repo: &str| {
+                let e = out.results.iter().find(|e| e.repo == repo).unwrap();
+                (e.compat.clone(), e.compat_note.clone().unwrap())
+            };
+            assert_eq!(compat("h/m").0, "outside");
+            let (verdict, note) = compat("h/g");
+            assert_eq!(verdict, "unknown");
+            assert!(note.contains("Maven and Gradle order it"), "{note}");
+        }
+    }
+
+    /// The same without a build fact, from the rows of the graph.
+    #[test]
+    fn a_gradle_version_in_the_graph_alone_is_a_minimum() {
+        let files = [("build.gradle.kts", gradle("1.5"))];
+        let files = files.each_ref().map(|(p, t)| (*p, t.as_str()));
+        let conn = graph(&[("h/app", &files)]);
+        conn.execute_batch("DELETE FROM bf_fact").unwrap();
+        let of = |range: &str| {
+            let out = ask(&conn, "maven:org.acme:a", range, &Visible::All);
+            assert_eq!(out.results.len() + out.hidden.other_bucket, 1);
+            assert!(out.computed);
+            out.versions[0].bucket.clone().unwrap()
+        };
+        assert_eq!(of("[1.6,2)"), "maybe");
+        assert_eq!(of("(,1.4]"), "outside");
+        assert_eq!(of("[1.4,)"), "inside");
+    }
+
+    /// One value, `outside` in one repository and `maybe` in another: two
+    /// groups, whose counts add up to those of the buckets.
+    #[test]
+    fn a_group_of_versions_has_one_bucket() {
+        let plain = r#"{"name":"a","version":"1.0.0","dependencies":{"x":"1.2.0"}}"#;
+        let overridden = r#"{"name":"b","version":"1.0.0","dependencies":{"x":"1.2.0"},
+            "overrides":{"x":"2.0.0"}}"#;
+        let (plain, overridden) = ([("package.json", plain)], [("package.json", overridden)]);
+        for order in [
+            [
+                ("h/a", &plain[..]),
+                ("h/b", &overridden[..]),
+                ("h/c", &plain[..]),
+            ],
+            [
+                ("h/a", &overridden[..]),
+                ("h/b", &plain[..]),
+                ("h/c", &plain[..]),
+            ],
+        ] {
+            let out = ask(&graph(&order), "npm:x", ">=2.0.0", &Visible::All);
+            let groups: Vec<(&str, &str, usize, usize)> = out
+                .versions
+                .iter()
+                .map(|g| {
+                    (
+                        g.value.as_str(),
+                        g.bucket.as_deref().unwrap(),
+                        g.rows,
+                        g.repos,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                groups,
+                [("1.2.0", "outside", 2, 2), ("1.2.0", "maybe", 1, 1)]
+            );
+            assert_eq!(out.versions_total, 2);
+            let rows = out.rows.unwrap();
+            assert_eq!((rows.outside, rows.maybe), (2, 1));
+        }
+    }
+
+    /// The build facts of another version are not served, and every caller is
+    /// told so in the same words.
+    #[test]
+    fn build_facts_of_another_version_are_not_computed() {
+        let manifest = r#"{"name":"a","version":"1.0.0","dependencies":{"x":"1.2.0"}}"#;
+        let files = [("package.json", manifest)];
+        let conn = graph(&[("h/a", &files), ("h/b", &files)]);
+        let one = Visible::Refs(HashSet::from([(
+            "h/a".to_string(),
+            "refs/heads/main".to_string(),
+        )]));
+        let ff = FactFilters {
+            module: None,
+            coordinate: None,
+            scopes: Vec::new(),
+            include_lock_only: true,
+            include_nonprimary: true,
+            limit: 10,
+        };
+        let main = "refs/heads/main";
+        let facts = |vis: &Visible| build_facts(&conn, "h/a", main, &ff, vis).unwrap();
+        assert_eq!((facts(&one).not_computed, facts(&one).total), (None, 1));
+        let out = ask(&conn, "npm:x", ">=2.0.0", &one);
+        assert_eq!((out.not_computed, out.rows.unwrap().outside), (None, 1));
+        for (sql, why) in [
+            (
+                "UPDATE meta SET value = '5' WHERE key = 'bf_resolver_version'",
+                super::super::store::OTHER_BUILD_FACTS,
+            ),
+            (
+                "UPDATE meta SET value = '70' WHERE key = 'bf_resolver_version'",
+                super::super::store::OTHER_BUILD_FACTS,
+            ),
+            (
+                "DELETE FROM meta WHERE key = 'bf_resolver_version'",
+                super::super::store::NO_BUILD_FACTS,
+            ),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            assert!(why.contains("build it again"));
+            for vis in [&Visible::All, &one] {
+                let f = facts(vis);
+                assert_eq!((f.computed, f.not_computed, f.total), (false, Some(why), 0));
+                let m = snapshot_model(&conn, "h/a", main, vis).unwrap().unwrap();
+                assert_eq!((m.computed, m.not_computed), (false, Some(why)));
+                // An override would not be seen now.
+                let out = ask(&conn, "npm:x", ">=2.0.0", vis);
+                assert_eq!((out.computed, out.not_computed), (false, Some(why)));
+                let rows = out.rows.unwrap();
+                assert_eq!((rows.outside, rows.maybe), (0, out.total_repos));
+            }
+        }
     }
 }

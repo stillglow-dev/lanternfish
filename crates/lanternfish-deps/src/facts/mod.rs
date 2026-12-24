@@ -27,6 +27,7 @@ pub mod sample;
 pub mod serve;
 pub mod store;
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
@@ -54,7 +55,9 @@ use crate::version::{Scheme, Version};
 /// Kotlin plugin default), and the Gradle and NuGet published-form rules
 /// change which rows are `confirmed` / `differs`. 6: every ecosystem's own
 /// version order and range rules (`crate::version`) decide how a lock relates
-/// to a declaration, and what cannot be compared is `lock_unchecked`.
+/// to a declaration, and what cannot be compared is `lock_unchecked`. Bump it
+/// with every change of these rules: only facts of the same version are
+/// served ([`store::build_facts_missing`]).
 pub const RESOLVER_VERSION: &str = "6";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
@@ -777,37 +780,68 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// `>=max` over range candidates whose value is `>=v` (or a bare version);
-/// incomparable bounds are listed, sorted.
-fn max_lower_bound(cs: &[&Candidate]) -> Candidate {
-    let mut best: Option<(&Candidate, Version)> = None;
-    let mut incomparable: BTreeSet<String> = BTreeSet::new();
-    let mut hops: Vec<Hop> = Vec::new();
-    for c in cs {
-        hops.extend(c.hops.iter().cloned());
-        let raw = c.value.as_deref().unwrap_or("");
-        let bare = raw.trim_start_matches(">=").trim();
+/// The highest of `bounds` by Gradle's order, and the texts that are not
+/// certain to be at or below it: what is no version, and what Gradle's rule
+/// has no order for.
+fn highest<'c>(bounds: &[(&'c Candidate, &str)]) -> (Option<&'c Candidate>, BTreeSet<String>) {
+    let mut open: BTreeSet<String> = BTreeSet::new();
+    let mut read: Vec<(&Candidate, &str, Version)> = Vec::new();
+    for (c, bare) in bounds {
         match Version::read(Scheme::Gradle, bare) {
-            Some(v) => match best.as_ref().map(|(_, b)| v.order(b)) {
-                None | Some(Some(std::cmp::Ordering::Greater)) => best = Some((c, v)),
-                Some(Some(_)) => {}
-                // Gradle's rule does not order the two.
-                Some(None) => {
-                    incomparable.insert(bare.to_string());
-                }
-            },
+            Some(v) => read.push((c, bare, v)),
             None => {
-                incomparable.insert(bare.to_string());
+                open.insert(bare.to_string());
             }
         }
     }
+    // One pass finds the one that is above all others, the first of equals.
+    // When there is none, the pass over the texts in order picks one that
+    // does not depend on the order of the candidates.
+    for sorted in [false, true] {
+        if sorted {
+            read.sort_by_key(|(_, bare, _)| *bare);
+        }
+        let mut read_in_turn = read.iter();
+        let Some(mut best) = read_in_turn.next() else {
+            break;
+        };
+        for next in read_in_turn {
+            if next.2.order(&best.2) == Some(Ordering::Greater) {
+                best = next;
+            }
+        }
+        let beside: Vec<&str> = read
+            .iter()
+            .filter(|(_, _, v)| !matches!(v.order(&best.2), Some(Ordering::Less | Ordering::Equal)))
+            .map(|(_, bare, _)| *bare)
+            .collect();
+        if beside.is_empty() || sorted {
+            open.extend(beside.into_iter().map(str::to_string));
+            return (Some(best.0), open);
+        }
+    }
+    (None, open)
+}
+
+/// `>=max` over range candidates whose value is `>=v` (or a bare version);
+/// incomparable bounds are listed, sorted.
+fn max_lower_bound(cs: &[&Candidate]) -> Candidate {
+    let mut hops: Vec<Hop> = cs.iter().flat_map(|c| c.hops.iter().cloned()).collect();
+    let bare = |c: &&'_ Candidate| -> String {
+        let raw = c.value.as_deref().unwrap_or("");
+        raw.trim_start_matches(">=").trim().to_string()
+    };
+    let texts: Vec<String> = cs.iter().map(bare).collect();
+    let bounds: Vec<(&Candidate, &str)> = cs
+        .iter()
+        .zip(&texts)
+        .map(|(c, bare)| (*c, bare.as_str()))
+        .collect();
+    let (best, incomparable) = highest(&bounds);
     hops.sort();
     hops.dedup();
     hops.truncate(MAX_HOPS);
-    let base = best
-        .as_ref()
-        .map(|(c, _)| (*c).clone())
-        .or_else(|| cs.first().map(|c| (*c).clone()));
+    let base = best.cloned().or_else(|| cs.first().map(|c| (*c).clone()));
     let Some(mut out) = base else {
         return Candidate {
             slot: Slot::Build,
@@ -823,7 +857,7 @@ fn max_lower_bound(cs: &[&Candidate]) -> Candidate {
         };
     };
     let mut parts: Vec<String> = Vec::new();
-    if let Some((c, _)) = &best {
+    if let Some(c) = best {
         parts.push(format!(
             ">={}",
             c.value

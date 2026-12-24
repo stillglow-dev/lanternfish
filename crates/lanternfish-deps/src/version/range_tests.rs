@@ -84,19 +84,38 @@ fn intersections() {
 fn compat_notes() {
     let (c, note) = compat(
         Ecosystem::Maven,
+        Rules::Ecosystem,
         Some("4.12.0"),
         None,
         Some("5.0.0-SNAPSHOT"),
     );
     assert_eq!(c, Compat::Outside);
     assert!(note.unwrap().contains("pre-release"));
-    let (c, _) = compat(Ecosystem::Npm, Some("^5.0.0"), Some("5.1.0"), Some("5.1.0"));
+    let (c, _) = compat(
+        Ecosystem::Npm,
+        Rules::Ecosystem,
+        Some("^5.0.0"),
+        Some("5.1.0"),
+        Some("5.1.0"),
+    );
     assert_eq!(c, Compat::Satisfies);
-    let (c, _) = compat(Ecosystem::Npm, Some("^4"), None, Some("5.1.0"));
+    let (c, _) = compat(
+        Ecosystem::Npm,
+        Rules::Ecosystem,
+        Some("^4"),
+        None,
+        Some("5.1.0"),
+    );
     assert_eq!(c, Compat::Outside);
-    let (c, _) = compat(Ecosystem::Go, Some("v0.10.0"), None, None);
+    let (c, _) = compat(Ecosystem::Go, Rules::Ecosystem, Some("v0.10.0"), None, None);
     assert_eq!(c, Compat::Unknown);
-    let (c, _) = compat(Ecosystem::Npm, Some("catalog:"), None, Some("1.0.0"));
+    let (c, _) = compat(
+        Ecosystem::Npm,
+        Rules::Ecosystem,
+        Some("catalog:"),
+        None,
+        Some("1.0.0"),
+    );
     assert_eq!(c, Compat::Unknown);
 }
 
@@ -129,7 +148,7 @@ fn hostile_inputs_do_not_panic() {
         for s in weird {
             let _ = parse_range(e, s);
             let _ = parse_query_range(e, s);
-            let _ = compat(e, Some(s), Some(s), Some(s));
+            let _ = compat(e, Rules::Ecosystem, Some(s), Some(s), Some(s));
         }
     }
     // Bumping u64::MAX fails cleanly.
@@ -198,9 +217,21 @@ fn an_operator_before_a_wildcard_counts() {
     assert!(!within(Ecosystem::Pypi, "<3.*", "3.1"));
     assert!(!within(Ecosystem::Pypi, "<=3.*", "3.1"));
     // What a tool says of a dependency and the version its source has.
-    let (c, _) = compat(Ecosystem::Npm, Some(">=1.x"), None, Some("2.5.0"));
+    let (c, _) = compat(
+        Ecosystem::Npm,
+        Rules::Ecosystem,
+        Some(">=1.x"),
+        None,
+        Some("2.5.0"),
+    );
     assert_eq!(c, Compat::Satisfies);
-    let (c, _) = compat(Ecosystem::Cargo, Some("<2.*"), None, Some("2.1.0"));
+    let (c, _) = compat(
+        Ecosystem::Cargo,
+        Rules::Ecosystem,
+        Some("<2.*"),
+        None,
+        Some("2.1.0"),
+    );
     assert_eq!(c, Compat::Outside);
 }
 
@@ -446,16 +477,269 @@ fn go_requirements() {
 fn compat_cannot_tell_of_an_unreadable_lock() {
     let (c, note) = compat(
         Ecosystem::Npm,
+        Rules::Ecosystem,
         Some("^1.0.0"),
         Some("github:a/b"),
         Some("1.2.0"),
     );
     assert_eq!(c, Compat::Unknown);
     assert!(note.unwrap().contains("not comparable"));
-    let (c, note) = compat(Ecosystem::Npm, Some("^1.0.0"), None, Some("1.5.0-beta"));
+    let (c, note) = compat(
+        Ecosystem::Npm,
+        Rules::Ecosystem,
+        Some("^1.0.0"),
+        None,
+        Some("1.5.0-beta"),
+    );
     assert_eq!(c, Compat::Outside);
     assert!(note.unwrap().contains("not admitted by declared"));
     let p = Ecosystem::Pypi;
-    let (c, _) = compat(p, None, Some("2.0.0+cu118"), Some("2.0.0"));
+    let (c, _) = compat(
+        p,
+        Rules::Ecosystem,
+        None,
+        Some("2.0.0+cu118"),
+        Some("2.0.0"),
+    );
     assert_eq!(c, Compat::Satisfies);
+}
+
+/// npm reads numbers up to 9007199254740991 and refuses a range whose end it
+/// cannot write down.
+#[test]
+fn npm_numbers_at_the_limit() {
+    let n = Ecosystem::Npm;
+    let max = "9007199254740991.0.0";
+    assert_eq!(admits(n, ">=9007199254740991.0.0", max), Some(true));
+    assert_eq!(admits(n, "<=9007199254740990", max), Some(false));
+    for range in [
+        "^9007199254740991.0.0",
+        "~1.9007199254740991.0",
+        "9007199254740991",
+        ">9007199254740991",
+        "<=1.9007199254740991",
+        "9007199254740992.0.0",
+        "1.0.0 || ^9007199254740991.0.0",
+        "1.0.0 || >2.0.0 <1.0.0 ^9007199254740991.0.0",
+        ">2.0.0 <1.0.0 ^9007199254740991.0.0",
+    ] {
+        assert!(parse_range(n, range).is_none(), "{range}");
+    }
+    // Two numbers that are one to npm.
+    let range = ">1.0.0-9007199254740992";
+    assert_eq!(admits(n, range, "1.0.0-9007199254740993"), None);
+    assert_eq!(admits(n, range, "1.0.0-9007199254740996"), Some(true));
+    let cargo = Ecosystem::Cargo;
+    let range = ">1.0.0-9007199254740992";
+    assert_eq!(admits(cargo, range, "1.0.0-9007199254740993"), Some(true));
+}
+
+/// Nothing satisfies `>2 <1`, and an empty alternative is any release.
+#[test]
+fn npm_empty_ranges_and_prereleases() {
+    let n = Ecosystem::Npm;
+    for range in [">2.0.0 <1.0.0", "<0.0.0-0", ">1.0.0-rc.1 <1.0.0-rc.1"] {
+        let answer = parse_range(n, range).and_then(|r| {
+            let v = Version::parse(n, "1.0.0-rc.1")?;
+            r.admits(&v)
+        });
+        assert_ne!(answer, Some(true), "{range}");
+    }
+    for range in ["1.0.0-rc.1 ||", "|| ^1.0.0-rc.1", "*"] {
+        assert_eq!(admits(n, range, "1.0.0-rc.1"), Some(false), "{range}");
+        assert_eq!(admits(n, range, "3.0.0"), Some(true), "{range}");
+    }
+}
+
+/// An interval without a version in it is no range of NuGet's or Maven's.
+#[test]
+fn an_interval_with_nothing_in_it_settles_nothing() {
+    for e in [Ecosystem::Nuget, Ecosystem::Maven] {
+        for range in [
+            "(1,1)",
+            "[1,1)",
+            "(1,1]",
+            "(1.0,1.0.0)",
+            "[2,1]",
+            "(,1),(1,1)",
+        ] {
+            assert!(parse_range(e, range).is_none(), "{e:?} {range}");
+            assert!(parse_query_range(e, range).is_none(), "{e:?} {range}");
+        }
+        assert_eq!(place(e, "[1,1]", "1.0"), Some(true));
+        assert_eq!(place(e, "[1,1]", "1.1"), Some(false));
+    }
+}
+
+/// `ComparableVersion` puts `3.SP-1` below `3.SP1`, and Maven's resolver,
+/// which judges ranges, takes them for one version.
+#[test]
+fn maven_bounds_with_letters_need_both_rules_of_maven() {
+    let m = Ecosystem::Maven;
+    assert_eq!(place(m, "(,3.SP1)", "3.SP-1"), None);
+    assert_eq!(place(m, "[3.SP1,)", "3.SP-1"), None);
+    assert_eq!(place(m, "[1,2.10.redhat-1]", "2.10-foo"), None);
+    assert_eq!(place(m, "(,1.1)", "1-1"), None);
+    for (range, version, want) in [
+        ("[1,3.SP1)", "3", true),
+        ("[1,3.SP1)", "3.Final", true),
+        ("[1,3.SP1)", "3.RC1", true),
+        ("[1,3.SP1)", "3.SP1", false),
+        ("[1,3.SP1)", "3-sp-1", false),
+        ("[1,3.SP1)", "3.SP2", false),
+        ("[1,3.SP1)", "3.1", false),
+        ("[1,3.SP1)", "3.0.1", false),
+        ("(3.SP1,4)", "3.1-alpha", true),
+        ("(3.SP1,4)", "4-alpha", true),
+    ] {
+        assert_eq!(place(m, range, version), Some(want), "{range} {version}");
+    }
+    // The bounds of one range too.
+    assert!(parse_range(m, "[3.SP-1,3.SP1]").is_none());
+}
+
+/// `<2` has none of `2+cpu`, and `!=2+cpu` has `2` and every other label.
+#[test]
+fn a_local_label_beside_the_same_version_without_one() {
+    let p = Ecosystem::Pypi;
+    for (range, version, want) in [
+        ("<2,!=2+cpu", "2.0", false),
+        ("<2,!=2+cpu", "1.9", true),
+        (">2,!=2+cpu", "2.0", false),
+        (">=2,!=2+cpu", "2.0", true),
+        (">=2,!=2+cpu", "2.0+cpu", false),
+        (">=2,!=2+cpu", "2.0+cu118", true),
+        (">1.0,>=2.0,!=2+cpu", "2", true),
+        ("<=2,!=2+cpu", "2", true),
+        ("<=2,==2+cpu", "2+cpu", true),
+        ("<=2,==2+cpu", "2", false),
+    ] {
+        assert_eq!(admits(p, range, version), Some(want), "{range} {version}");
+    }
+    // `===` compares texts.
+    assert!(parse_range(p, "===1.0").is_none());
+}
+
+fn asked(range: &str) -> Asked {
+    Asked::parse(Ecosystem::Maven, range).unwrap()
+}
+
+#[test]
+fn a_gradle_module_meets_a_range_by_both_orders() {
+    let g = Rules::Gradle;
+    let a = asked("(,1.0.0]");
+    assert_eq!(a.version(Rules::Ecosystem, "1.0.0.SP1"), Some(false));
+    assert_eq!(a.version(g, "1.0.0.SP1"), None);
+    assert_eq!(a.version(g, "1.0.1"), Some(false));
+    assert_eq!(a.version(g, "0.9"), Some(true));
+    assert_eq!(a.at_least(Rules::Ecosystem, "1.0.0.SP1"), Some(false));
+    assert_eq!(a.at_least(g, "1.0.0.SP1"), None);
+    assert_eq!(a.at_least(g, "1.0.1"), Some(false));
+    assert_eq!(a.constraint(g, ">=1.0.0.SP1"), None);
+    assert_eq!(a.constraint(g, "[1.0.0.SP1,2.0)"), None);
+    assert_eq!(a.constraint(g, "(,0.5]"), None);
+    assert_eq!(a.constraint(g, "1.+"), None);
+    assert_eq!(a.meets(g, "1.0.0.SP1"), None);
+    assert_eq!(a.meets(g, "0.5"), Some(true));
+    assert_eq!(a.meets(g, "2.0"), Some(false));
+    // Gradle has the ends the other way round.
+    let turned = asked("[1.0.0,1.0.0.SP1]");
+    assert_eq!(turned.version(Rules::Ecosystem, "1.0.0"), Some(true));
+    for v in ["1.0.0", "0.1", "9"] {
+        assert_eq!(turned.version(g, v), None);
+        assert_eq!(turned.at_least(g, v), None);
+    }
+}
+
+#[test]
+fn the_manifest_says_whose_rules_apply() {
+    let of = |m| Rules::of(Ecosystem::Maven, m);
+    assert_eq!(of("a/pom.xml"), Rules::Ecosystem);
+    assert_eq!(of("a/build.gradle.kts"), Rules::Gradle);
+    assert_eq!(of("settings.gradle"), Rules::Gradle);
+    assert_eq!(of("deps.unknown"), Rules::Gradle);
+    assert_eq!(Rules::of(Ecosystem::Npm, "package.json"), Rules::Ecosystem);
+}
+
+/// What is said of a minimum in a Gradle build holds for every version that
+/// Gradle ranks at or above it.
+#[test]
+fn an_answer_about_a_gradle_minimum_holds_for_all_it_allows() {
+    let mut all: Vec<String> = Vec::new();
+    for core in ["1", "1.0", "1.0.0", "1.1", "1.1.0", "2.0.0"] {
+        for end in [
+            "",
+            "-alpha",
+            "-rc",
+            "-SNAPSHOT",
+            ".Final",
+            "-sp",
+            ".SP1",
+            "-jre",
+            "-1",
+        ] {
+            all.push(format!("{core}{end}"));
+        }
+    }
+    let read = |s| Version::read(Scheme::Gradle, s).unwrap();
+    let mut certain = 0;
+    for end in &all {
+        for range in [
+            format!("(,{end}]"),
+            format!("(,{end})"),
+            format!("[{end},)"),
+        ] {
+            let a = asked(&range);
+            for least in &all {
+                let Some(place) = a.at_least(Rules::Gradle, least) else {
+                    continue;
+                };
+                certain += 1;
+                for v in &all {
+                    if read(v) >= read(least) {
+                        let got = a.version(Rules::Ecosystem, v);
+                        // A `-1` or a label of another kind is a version that
+                        // nobody named: only the known ones are looked at.
+                        let known = !v.ends_with("-1") && !v.ends_with("-jre");
+                        assert!(got != Some(!place) || !known, "{range} >={least} {v}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(certain > 1000, "{certain}");
+}
+
+#[test]
+fn compat_of_a_gradle_module_needs_both_orders() {
+    let of = |rules, declared, locked, published| {
+        let (c, note) = compat(Ecosystem::Maven, rules, declared, locked, Some(published));
+        (c, note.unwrap_or_default())
+    };
+    let (own, g) = (Rules::Ecosystem, Rules::Gradle);
+    let (sp, plain) = (Some("1.0.0.SP1"), "1.0.0");
+    assert_eq!(
+        of(own, None, sp, plain),
+        (
+            Compat::Outside,
+            "published@HEAD 1.0.0 is older than locked 1.0.0.SP1".into()
+        )
+    );
+    for (declared, locked) in [(None, sp), (sp, None), (Some("[1.0.0.SP1,2)"), None)] {
+        let (c, note) = of(g, declared, locked, plain);
+        assert_eq!(c, Compat::Unknown);
+        assert!(note.contains("Maven and Gradle order it"), "{note}");
+    }
+    for published in ["1.0.0", "1.1.0", "0.9", "1.1.0-SNAPSHOT"] {
+        for stated in [Some("1.0.0"), Some("[1.0,2.0)"), None] {
+            assert_eq!(
+                of(g, stated, None, published),
+                of(own, stated, None, published)
+            );
+            assert_eq!(
+                of(g, None, Some("1.0.0"), published),
+                of(own, None, Some("1.0.0"), published)
+            );
+        }
+    }
 }

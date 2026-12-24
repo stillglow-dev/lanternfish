@@ -2,6 +2,7 @@
 //! own implementation (named in the module documentation of `order`; Bazel's
 //! against its documentation only).
 
+use super::TagRank;
 use std::cmp::Ordering;
 
 use super::{Scheme, Version, order};
@@ -55,7 +56,6 @@ const SEMVER: &str = "
     1.0.0-0.3.7 < 1.0.0-x
     1.0.0+a = 1.0.0+b
     1.0.0-rc.1+a = 1.0.0-rc.1
-    1.0.0-99999999999999999998 < 1.0.0-99999999999999999999
     1.10.0 > 1.9.9
     1.2.3.4 ? 1.2.3
     01.2.3 ? 1.2.3
@@ -81,12 +81,18 @@ fn semver() {
         "v1.2.3 = 1.2.3
          9007199254740991.0.0 > 1.0.0
          9007199254740992.0.0 ? 1.0.0
+         1.0.0-9007199254740990 < 1.0.0-9007199254740991
+         1.0.0-9007199254740992 ? 1.0.0-9007199254740993
+         1.0.0-9007199254740993 = 1.0.0-9007199254740993
+         1.0.0-9007199254740992 < 1.0.0-9007199254740995
+         1.0.0-9007199254740992.1 ? 1.0.0-9007199254740993.0
          1.2 ? 1.2.0",
     );
     check(
         Scheme::Cargo,
         "v1.2.3 ? 1.2.3
          18446744073709551615.0.0 > 1.0.0
+         1.0.0-99999999999999999998 < 1.0.0-99999999999999999999
          18446744073709551616.0.0 ? 1.0.0",
     );
     check(
@@ -96,6 +102,7 @@ fn semver() {
          v1.2 < v1.2.1
          v1.2-rc1 ? v1.2.0
          v2.0.0+incompatible = v2.0.0
+         v1.0.0-99999999999999999998 < v1.0.0-99999999999999999999
          v0.0.0-20190101000000-abcdefabcdef < v0.0.0-20200101000000-000000000000
          v1.2.4-0.20200101000000-abcdefabcdef > v1.2.3
          v18446744073709551616.0.0 > v18446744073709551615.0.0",
@@ -424,5 +431,99 @@ fn prereleases() {
     ] {
         assert!(is(scheme, pre), "{pre}");
         assert!(!is(scheme, not), "{not}");
+    }
+}
+
+/// Tags of every shape, for [`TagRank`].
+fn tags() -> Vec<String> {
+    let mut all = vec!["2.14.1-alpha".to_string(), "2.14.1.redhat-1".to_string()];
+    for core in ["1", "v1.0", "1.0.0", "1.0.1", "1.1", "10", "0", "2.14.1"] {
+        for end in [
+            "",
+            "-1",
+            "-0",
+            "-alpha",
+            "-ALPHA",
+            "-alpha.1",
+            "a1",
+            "-rc1",
+            "-rc9",
+            "-rc10",
+            "-RC-1",
+            "_rc1",
+            "-sp",
+            ".SP1",
+            "-jre8",
+            ".redhat-1",
+            "-dev",
+            "-1-1",
+            "+a",
+            ".x",
+            "-final",
+            "--1",
+            "-a-",
+            "-snapshot",
+        ] {
+            all.push(format!("{core}{end}"));
+        }
+    }
+    all
+}
+
+#[test]
+fn the_rank_of_tags_is_a_total_order() {
+    let all = tags();
+    let ranks: Vec<TagRank> = all.iter().map(|t| TagRank::read(t).unwrap()).collect();
+    for a in &ranks {
+        for b in &ranks {
+            assert_eq!(a.cmp(b), b.cmp(a).reverse());
+            assert_eq!(a.cmp(b) == Ordering::Equal, a == b);
+            for c in &ranks {
+                assert!(!(a <= b && b <= c) || a <= c);
+            }
+        }
+    }
+    let ascending = [
+        "0",
+        "1.0-alpha",
+        "1.0-alpha.1",
+        "1.0a2",
+        "1.0-beta",
+        "1.0-M1",
+        "1.0-rc9",
+        "1.0_rc10",
+        "1.0-SNAPSHOT",
+        "1.0",
+        "1.0-sp1",
+        "1.0-jre",
+        "1.0-1",
+        "1.0.1",
+        "1.9",
+        "v1.10",
+        "20",
+    ];
+    for w in ascending.windows(2) {
+        assert!(TagRank::read(w[0]) < TagRank::read(w[1]), "{w:?}");
+    }
+    for same in [
+        ["1", "v1.0.0"],
+        ["1.0.RELEASE", "1.0"],
+        ["1.0-CR1", "1.0rc1"],
+    ] {
+        assert_eq!(TagRank::read(same[0]), TagRank::read(same[1]), "{same:?}");
+    }
+    for none in ["", "v", "nightly", "release-1", "1\u{e9}", &"1".repeat(300)] {
+        assert!(TagRank::read(none).is_none(), "{none}");
+    }
+    for odd in [
+        "1-",
+        "1.",
+        "1..",
+        "1+",
+        "0.0",
+        &"1a".repeat(128),
+        &"0.".repeat(128),
+    ] {
+        assert!(TagRank::read(odd).is_some(), "{odd}");
     }
 }

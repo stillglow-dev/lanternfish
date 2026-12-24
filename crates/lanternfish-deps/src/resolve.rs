@@ -24,13 +24,14 @@
 //! vendored copies, fixtures and examples can never become a source repo,
 //! whatever a parser emitted. Suppressed publications are counted.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::model::{
     Confidence, Coordinate, Ecosystem, ModuleIdx, ModuleRole, Resolution, canonical_git_url,
     name_error,
 };
-use crate::version::{Compat, Scheme, Version, compat};
+use crate::version::{Compat, Rules, TagRank, compat};
 use crate::{Corpus, RepoMeta};
 
 /// Repos that share history are copies of one project: forks, mirrors,
@@ -89,7 +90,7 @@ impl ForkClusters {
             .into_values()
             .filter(|g| g.len() > 1)
             .map(|mut g| {
-                g.sort_by(|&a, &b| upstream_order(&repos[a], &repos[b]));
+                g.sort_by_cached_key(|&i| upstream_key(&repos[i]));
                 g.into_iter().map(|i| repos[i].repo_id.clone()).collect()
             })
             .collect();
@@ -142,33 +143,27 @@ impl ForkClusters {
 ///    from: google/leveldb 1.23 > Mojang/leveldb v1.20).
 /// 3. The most **pinned tags**.
 /// 4. The smallest **repo id**.
+///
+/// The rule is a total order: it compares one key of each repository.
 pub fn upstream_order(a: &RepoMeta, b: &RepoMeta) -> std::cmp::Ordering {
-    let oldest = |r: &RepoMeta| r.history.oldest_tag_time.unwrap_or(i64::MAX);
-    oldest(a)
-        .cmp(&oldest(b))
-        .then_with(|| by_newest_tag(a, b))
-        .then_with(|| b.history.tag_count.cmp(&a.history.tag_count))
-        .then_with(|| a.repo_id.cmp(&b.repo_id))
+    upstream_key(a).cmp(&upstream_key(b))
 }
 
-/// The highest version among a repo's pinned `refs/tags/*` names.
-fn newest_tag(r: &RepoMeta) -> Option<Version> {
-    r.ref_names
+/// What a repository is ranked by, least first.
+type UpstreamKey<'r> = (i64, Reverse<Option<TagRank>>, Reverse<usize>, &'r str);
+
+fn upstream_key(r: &RepoMeta) -> UpstreamKey<'_> {
+    let tags = r
+        .ref_names
         .iter()
-        .filter_map(|n| n.strip_prefix("refs/tags/"))
-        // Tags carry no ecosystem. Maven's rule reads the most of them, and
-        // this only ranks repositories.
-        .filter_map(|t| Version::read(Scheme::Maven, t.strip_prefix('v').unwrap_or(t)))
-        .reduce(|a, b| if b > a { b } else { a })
-}
-
-/// The repository with the newer tag first, one without any last.
-fn by_newest_tag(a: &RepoMeta, b: &RepoMeta) -> std::cmp::Ordering {
-    let (a, b) = (newest_tag(a), newest_tag(b));
-    match (&a, &b) {
-        (Some(a), Some(b)) => b.order(a).unwrap_or(std::cmp::Ordering::Equal),
-        _ => b.is_some().cmp(&a.is_some()),
-    }
+        .filter_map(|n| n.strip_prefix("refs/tags/"));
+    (
+        r.history.oldest_tag_time.unwrap_or(i64::MAX),
+        // None at all is the lowest, and so the last.
+        Reverse(tags.filter_map(TagRank::read).max()),
+        Reverse(r.history.tag_count),
+        &r.repo_id,
+    )
 }
 
 /// A publisher of a coordinate.
@@ -462,8 +457,13 @@ pub fn resolve(corpus: &mut Corpus) -> Resolved {
             }
             let d = &corpus.snapshots[si].output.dependencies[di];
             if let Some(best) = annot.candidates.first() {
+                let modules = &corpus.snapshots[si].output.modules;
+                let manifest = modules
+                    .get(d.module.0 as usize)
+                    .map_or("", |m| m.manifest_path.as_str());
                 let (c, note) = compat(
                     d.coordinate.ecosystem,
+                    Rules::of(d.coordinate.ecosystem, manifest),
                     d.constraint.as_ref().map(|c| c.raw.as_str()),
                     d.locked_version.as_deref(),
                     best.version.as_deref(),
@@ -800,6 +800,56 @@ mod tests {
         assert_eq!(upstream_order(&a, &b), std::cmp::Ordering::Greater);
         let b1 = with_history(meta("h/b", &["b"]), "z", Some(5), 1);
         assert_eq!(upstream_order(&a, &b1), std::cmp::Ordering::Less);
+    }
+
+    /// The rank of the same repositories is the same in every order they come
+    /// in, also where versions of their tags have no order between them.
+    #[test]
+    fn the_fork_rank_is_one_total_order() {
+        use std::cmp::Ordering;
+        let tags = [
+            &["2.14.1-alpha"][..],
+            &["2.14.1.redhat-1"],
+            &["2.14.1"],
+            &["2.14.1-jre", "1.0"],
+            &["1-RC-1"],
+            &["1-rc-2"],
+            &["1.0.0", "2.14.1-1"],
+            &["nightly"],
+            &[],
+        ];
+        let mut repos: Vec<RepoMeta> = Vec::new();
+        for oldest in [None, Some(5), Some(7)] {
+            for count in [1, 2] {
+                for names in tags {
+                    let id = format!("h/r{:02}", (repos.len() * 37) % 101);
+                    let mut r = with_history(meta(&id, &["shared"]), "z", oldest, count);
+                    r.ref_names = names.iter().map(|t| format!("refs/tags/{t}")).collect();
+                    repos.push(r);
+                }
+            }
+        }
+        for a in &repos {
+            for b in &repos {
+                let order = upstream_order(a, b);
+                assert_eq!(order, upstream_order(b, a).reverse());
+                assert_eq!(order == Ordering::Equal, a.repo_id == b.repo_id);
+                for c in &repos {
+                    let below = |x, y| upstream_order(x, y) != Ordering::Greater;
+                    assert!(!(below(a, b) && below(b, c)) || below(a, c));
+                }
+            }
+        }
+        let want = ForkClusters::detect(&repos).clusters;
+        assert_eq!(want[0].len(), repos.len());
+        for turn in 1..repos.len() {
+            let mut turned = repos.clone();
+            turned.rotate_left(turn);
+            if turn % 2 == 0 {
+                turned.reverse();
+            }
+            assert_eq!(ForkClusters::detect(&turned).clusters, want);
+        }
     }
 
     #[test]
