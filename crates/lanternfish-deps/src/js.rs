@@ -2243,9 +2243,9 @@ impl<'a> Extractor<'a> {
     }
 
     /// Note the workspace members that have no `package.json` here: one that
-    /// is named and not in the tree, one that is a symbolic link, and one
-    /// that only a lockfile has. Returns the folders of the workspaces that
-    /// can have a member behind a link.
+    /// is named and not in the tree, one that is a symbolic link or in
+    /// a submodule, and one that only a lockfile has. Returns the folders of
+    /// the workspaces that can have a member behind a link or in a submodule.
     fn note_members(
         &mut self,
         pkgs: &[Pkg],
@@ -2292,14 +2292,11 @@ impl<'a> Extractor<'a> {
             })
             .unzip();
         // An installed package is no member.
-        let links: Vec<String> = self
-            .input
-            .symlinks
-            .iter()
-            .filter(|l| !l.split('/').any(|s| s == "node_modules"))
-            .cloned()
-            .collect();
-        let found = members::notes(&all, &links, &have);
+        let own = |l: &&String| !l.split('/').any(|s| s == "node_modules");
+        let links: Vec<String> = self.input.symlinks.iter().filter(own).cloned().collect();
+        let submodules = self.input.gitlinks.iter().map(|g| &g.path);
+        let submodules: Vec<String> = submodules.filter(own).cloned().collect();
+        let found = members::notes_with_submodules(&all, &links, &submodules, &have);
         let hidden = all.iter().zip(&found).filter(|(_, found)| found.hidden);
         let hidden = hidden.map(|(w, _)| w.dir.to_string()).collect();
         let mut notes: Vec<(usize, &str)> = files
@@ -6325,6 +6322,59 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
         };
         assert!(noted_with("b/c"));
         assert!(!noted_with("b/node_modules/c"));
+    }
+
+    /// The packages of a submodule are not in the tree, and npm finds them
+    /// where the submodule is checked out: a lockfile above one that a glob
+    /// can name is not reported as read.
+    #[test]
+    fn a_submodule_that_can_be_a_member_leaves_the_lockfile_in_doubt() {
+        use crate::facts::locks::StartsState;
+        let lock = r#"{"lockfileVersion":3,"packages":{
+            "":{"dependencies":{"a":"1"}},
+            "node_modules/a":{"version":"1.2.0"},
+            "node_modules/p":{"resolved":"p","link":true},
+            "p":{"version":"1.0.0"}}}"#;
+        let run_with = |globs: &str, submodule: Option<&str>| {
+            let root = format!(r#"{{"workspaces":[{globs}],"dependencies":{{"a":"1"}}}}"#);
+            let files = [
+                file("package.json", &root),
+                file("p/package.json", r#"{"name":"p","version":"1.0.0"}"#),
+                file("package-lock.json", lock),
+            ];
+            let gitlinks: Vec<crate::parser::Gitlink> = submodule
+                .iter()
+                .map(|path| crate::parser::Gitlink {
+                    path: path.to_string(),
+                    commit: "c".repeat(40),
+                })
+                .collect();
+            let out = JsParser.parse(&ParseInput {
+                snapshot: &snapshot(),
+                files: &files,
+                unread: &[],
+                gitlinks: &gitlinks,
+                symlinks: &[],
+                superproject_url: "",
+                limits: &Limits::DEFAULT,
+            });
+            let gone = crate::model::not_in_full::MEMBER;
+            let noted = out.diagnostics.iter().any(|d| d.message == gone);
+            (noted, out.locks[0].modules[0].state == StartsState::Read)
+        };
+        let (read, doubt) = ((false, true), (true, false));
+        let globs = r#""p","packages/*""#;
+        assert_eq!(run_with(globs, None), read);
+        assert_eq!(run_with(globs, Some("packages/sub")), doubt);
+        assert_eq!(run_with(globs, Some("packages")), doubt);
+        assert_eq!(
+            run_with(r#""p","packages/sub/x""#, Some("packages/sub")),
+            doubt
+        );
+        assert_eq!(run_with(globs, Some("third/sub")), read);
+        assert_eq!(run_with(r#""p","**""#, Some("node_modules/sub")), read);
+        let without = r#""p","packages/*","!packages/sub""#;
+        assert_eq!(run_with(without, Some("packages/sub")), read);
     }
 
     /// Twice the entries is about twice the work.

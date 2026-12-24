@@ -176,7 +176,8 @@ pub struct ParseInput<'a> {
     /// one that is missing changes what the others mean
     /// ([`unread_manifests`]).
     pub unread: &'a [String],
-    /// Every gitlink of the snapshot (for submodule edges).
+    /// Every gitlink of the snapshot: for submodule edges, and because a
+    /// workspace can have a member in one.
     pub gitlinks: &'a [Gitlink],
     /// The path of every symbolic link of the snapshot ([`symlinks`]). Links
     /// are not followed; a workspace that can have one for a member is noted.

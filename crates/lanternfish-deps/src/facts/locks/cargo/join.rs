@@ -49,7 +49,7 @@
 //! | `[workspace]`: `members`, `exclude`, `package.workspace` | compared; partial if they cannot be told |
 //! | `[patch]` | compared with what the lockfile uses and with its list of unused ones; partial for a source or a patch from a registry |
 //! | `[replace]` | partial |
-//! | `[patch]` in `.cargo/config.toml` at or above the lockfile | partial |
+//! | `[patch]` in `.cargo/config.toml` at or above the lockfile, or a `.cargo` there that is a link or a submodule | partial |
 //! | `package.version` | not compared: only the number in the entry is out of date. It counts where a range or a patch asks for it, and partial if a range of the package has several locked versions to choose from |
 //! | `package.name` | compared |
 //! | `resolver`, `rust-version`, `[profile]`, `[lints]`, `links`, `paths` and `[source]` in the configuration | do not decide on whether a lockfile is accepted |

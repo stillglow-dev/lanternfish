@@ -24,6 +24,10 @@
 //!   it, and no later entry can take that back;
 //! - `exclude` of Cargo has it.
 //!
+//! A submodule is in the same place ([`notes_with_submodules`]): the tree has
+//! its commit and nothing of what is in it, and the tools find the packages
+//! that are checked out there.
+//!
 //! From the first part of a pattern that is written in another way (`[ab]`,
 //! `@(a|b)`, a backslash) it can name anything. A link whose name is not
 //! UTF-8 has U+FFFD in it ([`crate::parser::symlinks`]), and every wildcard
@@ -448,6 +452,33 @@ pub(crate) fn notes(
         }
     }
     sides.iter().map(Side::found).collect()
+}
+
+/// [`notes`], also for the submodules at these paths. One that can be a
+/// member, or have one in it, hides it as a link does; the note then says
+/// that a member is not in this snapshot.
+pub(crate) fn notes_with_submodules(
+    workspaces: &[Workspace<'_>],
+    links: &[String],
+    submodules: &[String],
+    have: &HashSet<&str>,
+) -> Vec<Found> {
+    let mut found = notes(workspaces, links, have);
+    if submodules.is_empty() {
+        return found;
+    }
+    for (f, s) in found.iter_mut().zip(notes(workspaces, submodules, have)) {
+        let note = match s.note {
+            Some(not_in_full::LINK) => Some(not_in_full::MEMBER),
+            other => other,
+        };
+        f.hidden |= s.hidden;
+        // The reason that says most, as in [`Side::found`].
+        if f.note.is_none() || (f.note == Some(not_in_full::MEMBERS) && note.is_some()) {
+            f.note = note;
+        }
+    }
+    found
 }
 
 impl Side<'_, '_> {

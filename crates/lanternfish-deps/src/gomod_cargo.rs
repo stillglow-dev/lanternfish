@@ -134,6 +134,8 @@ struct Cx<'a> {
     /// Every file that was handed in, and every symbolic link.
     files: HashSet<&'a str>,
     symlinks: &'a [String],
+    /// The path of every submodule.
+    submodules: Vec<String>,
 }
 
 impl<'a> Cx<'a> {
@@ -145,6 +147,7 @@ impl<'a> Cx<'a> {
             capped: HashSet::new(),
             files: input.files.iter().map(|f| f.path.as_str()).collect(),
             symlinks: input.symlinks,
+            submodules: input.gitlinks.iter().map(|g| g.path.clone()).collect(),
         }
     }
 
@@ -1654,7 +1657,7 @@ mod cargo {
                 )
             })
             .unzip();
-        let found = crate::members::notes(&all, cx.symlinks, &have);
+        let found = crate::members::notes_with_submodules(&all, cx.symlinks, &cx.submodules, &have);
         let hidden: HashSet<String> = all
             .iter()
             .zip(&found)
@@ -1872,7 +1875,8 @@ mod cargo {
     }
 
     /// The folders whose Cargo configuration states a `[patch]`, or cannot be
-    /// read. It holds for all that lies below them.
+    /// read: also when `.cargo` itself is a link or a submodule, whose files
+    /// are not in the tree. It holds for all that lies below them.
     fn configured_patches(input: &ParseInput<'_>) -> Starts {
         let decides = |f: &&SourceFile| {
             let text = std::str::from_utf8(&f.bytes).ok();
@@ -1882,7 +1886,11 @@ mod cargo {
         let read = input.files.iter().filter(|f| is_cargo_config(&f.path));
         let unread = input.unread.iter().filter(|p| is_cargo_config(p));
         let paths = read.filter(decides).map(|f| &f.path).chain(unread);
-        Starts::new(paths.map(|p| dirname(dirname(p)).to_string()))
+        let links = input.symlinks.iter();
+        let away = links.chain(input.gitlinks.iter().map(|g| &g.path));
+        let away = away.filter(|p| basename(p) == ".cargo");
+        let folders = paths.map(|p| dirname(p)).chain(away.map(|p| &p[..]));
+        Starts::new(folders.map(|p| dirname(p).to_string()))
     }
 
     /// Fill [`ParseOutput::locks`]: every `Cargo.lock`, and under each the
@@ -4483,5 +4491,76 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         assert!(noted("\"c/y\""));
         assert!(!noted("\"c/x\""));
         assert!(!noted("\"./c\""));
+    }
+
+    /// Whether the member that is not here is noted, and whether the
+    /// declarations are compared with the lockfile at the root, with these
+    /// paths as submodules and as links.
+    fn root_lock(workspace: &str, submodules: &[&str], links: &[&str]) -> (bool, bool) {
+        use crate::facts::locks::{StartsReason, StartsState};
+        let text = format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             [dependencies]\na = \"1\"\n{workspace}"
+        );
+        let lock = "version = 4\n\
+            [[package]]\nname = \"a\"\nversion = \"1.2.0\"\n\
+            source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+            [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"a\"]\n";
+        let snapshot = SnapshotId {
+            repo_id: "h/r".into(),
+            ref_name: "refs/heads/main".into(),
+            commit: "c".repeat(40),
+        };
+        let gitlinks: Vec<crate::parser::Gitlink> = submodules
+            .iter()
+            .map(|path| crate::parser::Gitlink {
+                path: path.to_string(),
+                commit: "c".repeat(40),
+            })
+            .collect();
+        let links: Vec<String> = links.iter().map(|l| l.to_string()).collect();
+        let out = GoCargoParser.parse(&ParseInput {
+            snapshot: &snapshot,
+            files: &[file("Cargo.toml", &text), file("Cargo.lock", lock)],
+            unread: &[],
+            gitlinks: &gitlinks,
+            symlinks: &links,
+            superproject_url: "",
+            limits: &Limits::DEFAULT,
+        });
+        let gone = crate::model::not_in_full::MEMBER;
+        let noted = out.diagnostics.iter().any(|d| d.message == gone);
+        let state = out.locks[0].modules[0].state;
+        let doubt = StartsState::Partial(StartsReason::DeclarationNotCompared);
+        (noted, state != doubt)
+    }
+
+    /// Cargo reads the manifest of a member where the submodule is checked
+    /// out; it is not in the tree.
+    #[test]
+    fn a_submodule_that_can_be_a_member_leaves_the_lockfile_in_doubt() {
+        let (compared, doubt) = ((false, true), (true, false));
+        let members = "[workspace]\nmembers = [\"m/*\"]\n";
+        assert_eq!(root_lock(members, &[], &[]), compared);
+        assert_eq!(root_lock(members, &["m/sub"], &[]), doubt);
+        assert_eq!(root_lock(members, &["m"], &[]), doubt);
+        assert_eq!(root_lock(members, &["vendor/sub"], &[]), compared);
+        let exclude = format!("{members}exclude = [\"m/sub\"]\n");
+        assert_eq!(root_lock(&exclude, &["m/sub"], &[]), compared);
+        let named = "[workspace]\nmembers = [\"m/sub/x\"]\n";
+        assert_eq!(root_lock(named, &["m/sub"], &[]), doubt);
+    }
+
+    /// Cargo reads the configuration in a `.cargo` that is a link or a
+    /// submodule. What it says is not known here.
+    #[test]
+    fn a_configuration_folder_that_is_not_followed_is_not_taken_for_read() {
+        let compared = |submodules: &[&str], links: &[&str]| root_lock("", submodules, links).1;
+        assert!(compared(&[], &[]));
+        assert!(!compared(&[], &[".cargo"]));
+        assert!(!compared(&[".cargo"], &[]));
+        // Cargo looks beside the lockfile and above it, not below.
+        assert!(compared(&["x/.cargo"], &["y/.cargo"]));
+        assert!(compared(&[], &["x.cargo", ".cargo2"]));
     }
 }
