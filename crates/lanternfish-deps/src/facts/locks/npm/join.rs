@@ -8,7 +8,7 @@
 //! another version. So `npm ci` accepts a lockfile for all of them or for none.
 //! It takes the `package.json` files of the repository as they are now, follows
 //! every dependency from one entry to the next, and refuses the file if it has
-//! to put something in place. These are the conditions that npm 10 and 11 check
+//! to put something in place. These are the conditions that npm 10, 11 and 12 check
 //! for that. A module is read only if **each** was checked and holds:
 //!
 //! 1. The file has version 2 or 3. All of its entries were read, and each link
@@ -37,13 +37,19 @@
 //!    one below the project asks for by its path ([`Join::overrules`],
 //!    [`Join::rules`]).
 //!
+//! One more is not a reason to refuse for npm, which installs what is at the
+//! address of an entry, whatever version that states:
+//!
+//! 9. No address names another package or version than its entry, and those of
+//!    all that the module reaches name both ([`super::address`]).
+//!
 //! And two that `npm ci` does not check, but without which the list changes when
 //! npm locks again:
 //!
-//! 9. The module reaches nothing that is there for optional peers alone or is
-//!    marked as `extraneous`. npm 11 drops such a copy and npm 10 keeps it. Who
-//!    does not reach it keeps its packages ([`Join::for_optional_peers`]).
-//! 10. Something leads to every entry ([`Join::reached`]).
+//! 10. The module reaches nothing that is there for optional peers alone or is
+//!     marked as `extraneous`. npm 11 drops such a copy and npm 10 keeps it. Who
+//!     does not reach it keeps its packages ([`Join::for_optional_peers`]).
+//! 11. Something leads to every entry ([`Join::reached`]).
 //!
 //! Whatever is not checked, or not surely understood, gives `partial` with the
 //! reason `declaration_not_compared`. Only a module that declares nothing is
@@ -66,10 +72,13 @@
 //! | an optional dependency of a package of the repository that has no entry | partial: npm leaves it out if no version fits |
 //! | a version that is not what a package asks for | partial, and out of date if the project or a member needs it: npm keeps what an override left that is gone. A copy in the folder of a member is out of date only if one further up does not fit either: npm can keep it otherwise, however often it locks. Not out of date if the address of the package has another version in it: then the version was changed by hand, and npm goes by the address. The same for what that package names in its `bundleDependencies` and what is below a package with a lockfile of its own: `npm ls` calls it invalid, but for a peer in the folder of who asks for it. What a package brings along has to be below it |
 //! | a package that nothing leads to, from any package of the repository | partial: it is not known who needs it. In version 1 it can be a peer |
-//! | a range, `npm:name@range` | compared with the version locked, if the text has changed |
-//! | a tag | compared by its text; partial for version 1, which does not repeat it, and if it leads to a git repository or to a package of the repository |
+//! | a range, `npm:name@range` | compared with the version locked, as npm reads it ([`super::semver`]). Only `*` and an empty text take a pre-release that they do not name |
+//! | a tag | compared by its text, if npm surely takes it for one; partial for version 1, which does not repeat it, and if it leads to a git repository or to a package of the repository |
 //! | a git or `https:` address | compared by its text, and with where the package that it leads to is from |
 //! | a package from an address, that another one asks for by a range | its version is compared; partial if it is not known, as in version 1 |
+//! | an address of a registry package (`resolved`) with another name or version than the entry | partial for all, and the entries of the lockfile too: npm installs what is at the address. With the `integrity` of the version that is stated it refuses that, or installs the stated one if its cache has it |
+//! | such an address in a form that is not known | partial for the modules that reach the package: nothing confirms the version |
+//! | `integrity` | not compared: what it belongs to cannot be told without the archive. If it is wrong `npm ci` refuses the lockfile |
 //! | a folder that was a member or was asked for by its path, and is not any more | out of date, but partial if something still asks for its name, for then npm keeps it, or if it is marked as `extraneous`: npm 10 keeps that entry and npm 11 does not |
 //! | `file:` to a folder | compared, and its own `package.json`; partial if that was not read or has changed, and for version 1 |
 //! | `file:` to an archive, or a folder that was installed as a copy | partial: what it holds is not read |
@@ -102,10 +111,11 @@ use super::super::join::{
     MISSING, NOT_COMPARED, Place, Ranges, STALE, before_comparing, leading_to,
 };
 use super::super::{LockModule, LockOccurrence, LockStart, StartKind, StartsReason, StartsState};
+use super::address::Repository;
 use super::*;
 use crate::globs::{UsedUp, Work};
-use crate::js::{Spec, classify_spec, is_semver_range};
-use crate::model::{ModuleIdx, canonical_git_url};
+use crate::js::{Spec, classify_spec};
+use crate::model::ModuleIdx;
 use crate::parser::{SourceFile, basename};
 
 #[cfg(test)]
@@ -119,6 +129,9 @@ const NOT_REACHED: StartsState = StartsState::Partial(StartsReason::PackageNotRe
 
 /// An optional dependency has no entry.
 const NO_OPTIONAL: StartsState = StartsState::Partial(StartsReason::OptionalNotRecorded);
+
+/// The address of a package does not confirm its version.
+const NOT_CONFIRMED: StartsState = StartsState::Partial(StartsReason::VersionNotConfirmed);
 
 /// The lockfile does not say which peers a package needs.
 const NO_WORD_OF_PEERS: StartsState = StartsState::Partial(StartsReason::PeersNotRecorded);
@@ -244,7 +257,7 @@ pub(crate) fn occurrence<'m>(
         let paths = |p: &Package<'_>| -> Vec<String> {
             let declared = p.declared.iter();
             declared
-                .filter_map(|d| match classify_spec(d.spec.trim()) {
+                .filter_map(|d| match asked_by(d.spec) {
                     Spec::Path(_, path) => Some(led_to(&p.dir, path)),
                     _ => None,
                 })
@@ -300,6 +313,12 @@ pub(crate) fn occurrence<'m>(
             if m.is_some() {
                 found.push(module);
             }
+        }
+        // npm can refuse the whole file for that: the checksum of one of the two
+        // is there, and which one npm has seen decides.
+        let addresses = &join.beside.addresses;
+        if addresses.iter().any(|a| a.tells == Tells::Another) {
+            state = state.first(NOT_CONFIRMED);
         }
         state = state.first(join.edges(rest));
         let starts = found.iter().flat_map(|m| &m.starts);
@@ -398,7 +417,7 @@ impl<'t> Doubts<'t> {
         };
         for p in packages {
             for d in p.declared.iter().filter(|d| d.kind == EdgeKind::Optional) {
-                match classify_spec(d.spec.trim()) {
+                match asked_by(d.spec) {
                     Spec::Path(_, path) => {
                         out.folders.insert(led_to(&p.dir, path));
                     }
@@ -559,6 +578,7 @@ impl<'t, 'b> Join<'t, 'b> {
             (&self.for_optional_peers(), NOT_COMPARED),
             (&self.beside.extraneous, NOT_COMPARED),
             (&self.beside.gaps, MISSING),
+            (&self.beside.unconfirmed, NOT_CONFIRMED),
             (&self.beside.peer_can_come, NO_PEER),
             (&self.beside.without_optional, NO_OPTIONAL),
         ] {
@@ -609,7 +629,7 @@ impl<'t, 'b> Join<'t, 'b> {
         // as soon as there is a rule for the name, whatever that says.
         let below = self.packages.iter().filter(|p| !p.dir.is_empty());
         let by_path = below.flat_map(|p| &p.declared);
-        let by_path = by_path.filter(|d| matches!(classify_spec(d.spec.trim()), Spec::Path(..)));
+        let by_path = by_path.filter(|d| matches!(asked_by(d.spec), Spec::Path(..)));
         let by_path: HashSet<&str> = by_path.map(|d| d.name).collect();
         // The project asks for its members too, by their folders.
         let in_workspace = self.members.values().filter(|(_, is_in)| *is_in);
@@ -842,14 +862,15 @@ impl<'t, 'b> Join<'t, 'b> {
             // npm does not look at the version. And the root has every member,
             // whatever it asks for; of the others the manifests say it: see
             // [`on_member`].
-            let is_path = || matches!(classify_spec(a.spec.trim()), Spec::Path(..));
+            let is_path = || matches!(asked_by(a.spec), Spec::Path(..));
             if is_in_its_own || (is_own(a.parent) && to.is_some() && !is_path()) {
                 continue;
             }
             let text = Text::of(a.spec);
+            let address = &self.beside.addresses[a.child as usize];
             let found = match &text {
-                Text::Other => is_from(a, child, &self.members, &mut self.ranges),
-                text => fit(a.name, text, child, a.address, &mut self.ranges),
+                Text::Other => is_from(a, child, address, &self.members, &mut self.ranges),
+                text => fit(a.name, text, child, address.text, &mut self.ranges),
             };
             // Of what the project or a member needs, npm looks for one that
             // fits when it reads the lockfile. For all others it depends: an
@@ -874,7 +895,7 @@ impl<'t, 'b> Join<'t, 'b> {
                             }
                             _ => true,
                         };
-                    if is_kept || !is_as_fetched(&child.version, a.address) {
+                    if is_kept || !self.beside.addresses[a.child as usize].has_version {
                         NOT_COMPARED
                     } else {
                         STALE
@@ -891,10 +912,11 @@ impl<'t, 'b> Join<'t, 'b> {
 fn is_from<'t>(
     a: &Asked<'t>,
     child: &'t LockEntry,
+    address: &Address<'_>,
     members: &Members<'t>,
     ranges: &mut Ranges<'t>,
 ) -> Fit {
-    let agrees = match (classify_spec(a.spec.trim()), a.address) {
+    let agrees = match (asked_by(a.spec), address.text) {
         (Spec::Path(_, path), _) => {
             let own = |n: u32| members.get(&n).map(|(p, _)| p.dir.as_str());
             match (own(a.parent), own(a.child)) {
@@ -903,24 +925,16 @@ fn is_from<'t>(
             }
         }
         (Spec::Url(url), Some(address)) if url == address => true,
-        (Spec::Git(_) | Spec::Url(_), Some(address)) => {
+        (Spec::Git(_) | Spec::Url(_), Some(_)) => {
             let range = a.spec.split_once("#semver:").map(|(_, range)| range);
             child.source == EntrySource::Git
-                && is_repository_of(a.spec.trim(), address)
-                && range.is_none_or(|range| {
-                    matches!(in_range(ranges, range, &child.version), Fit::Inside)
-                })
+                && address.repository().is_some_and(|r| is_repository_of(a.spec, r))
+                // Here `*` leaves pre-releases out as well.
+                && range.is_none_or(|range| ranges.satisfied(range, &child.version) == Some(true))
         }
         _ => false,
     };
     if agrees { Fit::Inside } else { Fit::Unknown }
-}
-
-/// Whether the address that a package was fetched from has its version in it,
-/// as those of registries do. If it has another one the version was changed by
-/// hand. npm then takes the package for the one that it was, and leaves it.
-fn is_as_fetched(version: &str, address: Option<&str>) -> bool {
-    address.is_none_or(|address| address.contains(version))
 }
 
 /// The overrides that say something of what the lockfile holds.
@@ -970,7 +984,7 @@ impl<'t> Text<'t> {
     fn of(spec: &'t str) -> Self {
         #[cfg(test)]
         tests::TEXTS_READ.with(|n| n.set(n.get() + 1));
-        match classify_spec(spec.trim()) {
+        match asked_by(spec) {
             Spec::Range(range) => Text::Range(Asks::of(range)),
             Spec::Alias(name, range) => Text::Alias(name, Asks::of(range)),
             _ => Text::Other,
@@ -992,14 +1006,20 @@ fn fit<'t>(
         Text::Alias(name, asks) => (*name, asks),
         Text::Other => return Fit::Unknown,
     };
-    let fit = match asks {
-        Asks::Range(_) if e.version.is_empty() => Fit::Unknown,
+    let is_fetched = |address: &str| {
+        ["https://", "http://"]
+            .iter()
+            .any(|s| address.starts_with(s))
+    };
+    let fit = match asks.fit(ranges, &e.version) {
         // It has to have an address, and none of a repository or a folder.
-        Asks::Tag => match e.source {
-            EntrySource::Registry | EntrySource::Other if address.is_some() => Fit::Tag,
+        Fit::Tag => match e.source {
+            EntrySource::Registry | EntrySource::Other if address.is_some_and(is_fetched) => {
+                Fit::Tag
+            }
             _ => Fit::Unknown,
         },
-        _ => asks.fit(ranges, &e.version),
+        fit => fit,
     };
     match (e.source, fit) {
         // Also if another package stands there under that name.
@@ -1159,7 +1179,7 @@ fn listed<'t>(
             // It was not asked for by its path, so the workspace has it.
             Some((n, e))
                 if e.source == EntrySource::Local
-                    && !matches!(classify_spec(locked.trim()), Spec::Path(..)) =>
+                    && !matches!(asked_by(locked), Spec::Path(..)) =>
             {
                 let member = members.get(&n);
                 let by_root = m.dir.is_empty() && member.is_some_and(|(_, is_in)| *is_in);
@@ -1187,7 +1207,7 @@ fn listed<'t>(
 /// A declaration whose text is not the one the lockfile repeats. It agrees
 /// only if what is installed is what the new text asks for as well.
 fn moved<'t>(d: &Declared<'t>, e: &'t LockEntry, ranges: &mut Ranges<'t>) -> StartsState {
-    let (name, range) = match classify_spec(d.spec.trim()) {
+    let (name, range) = match asked_by(d.spec) {
         Spec::Range(range) => (d.name, range),
         Spec::Alias(name, range) => (name, range),
         // An address, and not the one that was locked.
@@ -1238,7 +1258,7 @@ fn on_member<'t>(
         true => NOT_COMPARED,
         false => STALE,
     };
-    let (name, range) = match classify_spec(d.spec.trim()) {
+    let (name, range) = match asked_by(d.spec) {
         Spec::Range(range) => (d.name, range),
         Spec::Alias(name, range) => (name, range),
         _ => return is_new,
@@ -1313,7 +1333,7 @@ fn nested<'t>(
         let written = beside.written.as_ref().and_then(|w| w.get(n as usize));
         let state = match (graph.entries.get(n as usize), written) {
             (Some(e), Some(w)) => match installed(d, e, w.version, w.from, ranges) {
-                STALE if !is_as_fetched(&e.version, w.resolved) => NOT_COMPARED,
+                STALE if !beside.addresses[n as usize].has_version => NOT_COMPARED,
                 state => state,
             },
             _ => NOT_COMPARED,
@@ -1339,8 +1359,8 @@ fn installed<'t>(
     ranges: &mut Ranges<'t>,
 ) -> StartsState {
     let agrees = |yes: bool| if yes { StartsState::Read } else { STALE };
-    let spec = d.spec.trim();
-    let (name, range) = match classify_spec(spec) {
+    let spec = d.spec;
+    let (name, range) = match asked_by(spec) {
         Spec::Range(range) => (d.name, range),
         Spec::Alias(name, range) => (name, range),
         Spec::Url(url) => return agrees(url == version),
@@ -1385,14 +1405,14 @@ fn installed<'t>(
 
 /// Whether two git addresses are the same one, with the same `#...`.
 fn same_repository(a: &str, b: &str) -> bool {
-    let at = |s: &str| s.split_once('#').map(|(_, at)| at.to_string());
-    a == b || (at(a) == at(b) && in_same_place(a, b))
+    let (one, other) = (Repository::of(a), Repository::of(b));
+    a == b || (one.at == other.at && one.is_same(&other))
 }
 
 /// Whether what was fetched from `address` is from the repository that is
 /// asked for, and at the commit if one is named. npm takes any other branch
 /// or tag for the one that it was.
-fn is_repository_of(spec: &str, address: &str) -> bool {
+fn is_repository_of(spec: &str, address: &Repository<'_>) -> bool {
     let (place, at) = match spec.split_once('#') {
         Some((place, at)) => (place, Some(at)),
         // `https://github.com/owner/name/tree/branch`
@@ -1402,30 +1422,8 @@ fn is_repository_of(spec: &str, address: &str) -> bool {
         },
     };
     let is_commit = |at: &&str| at.len() >= 40 && at.bytes().all(|b| b.is_ascii_hexdigit());
-    let commit = address.split_once('#').map(|(_, at)| at);
-    in_same_place(place, address) && at.filter(is_commit).is_none_or(|at| Some(at) == commit)
-}
-
-/// Whether two git addresses lead to one repository, whatever follows a `#`.
-/// npm writes `owner/name` out as `github:owner/name`, and adds a `.git`.
-fn in_same_place(a: &str, b: &str) -> bool {
-    let (a, b) = (without_fragment(a), without_fragment(b));
-    if a == b {
-        return true;
-    }
-    // The general form leaves out the port.
-    let has_port = |s: &str| {
-        let rest = s.split_once("://").map_or(s, |(_, r)| r);
-        let host = rest.split('/').next().unwrap_or(rest);
-        host.rsplit_once(':')
-            .is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
-    };
-    let place = |s: &str| match classify_spec(s) {
-        Spec::Git(place) => Some(place),
-        Spec::Url(url) => Some(canonical_git_url(url)),
-        _ => None,
-    };
-    place(a).is_some() && place(a) == place(b) && !has_port(a) && !has_port(b)
+    Repository::of(place).is_same(address)
+        && at.filter(is_commit).is_none_or(|at| Some(at) == address.at)
 }
 
 /// Whether a path is absolute, and its parts without those that say nothing.
@@ -1459,29 +1457,27 @@ enum Fit {
     Unknown,
 }
 
-/// The text of a range or a tag. To tell which it is takes a look at all of
-/// it, so that is done once.
+/// The text of a range or a tag.
 enum Asks<'t> {
+    /// Every version, also a pre-release. Only `*` and an empty text are
+    /// that: `x` and a blank are ranges, and those leave pre-releases out.
     Any,
-    Tag,
-    Range(&'t str),
+    Text(&'t str),
 }
 
 impl<'t> Asks<'t> {
-    fn of(range: &'t str) -> Self {
-        match range.trim() {
-            "" | "*" | "x" | "X" => Asks::Any,
-            _ if !is_semver_range(range) => Asks::Tag,
-            _ => Asks::Range(range),
+    fn of(text: &'t str) -> Self {
+        match text.is_empty() || text.trim() == "*" {
+            true => Asks::Any,
+            false => Asks::Text(text),
         }
     }
 
     fn fit(&self, ranges: &mut Ranges<'t>, version: &'t str) -> Fit {
         match self {
-            // Also a pre-release, if there is nothing else.
             Asks::Any => Fit::Inside,
-            Asks::Tag => Fit::Tag,
-            Asks::Range(range) => match ranges.satisfied(range, version) {
+            Asks::Text(text) if ranges.is_tag(text) => Fit::Tag,
+            Asks::Text(text) => match ranges.satisfied(text, version) {
                 Some(true) => Fit::Inside,
                 Some(false) => Fit::Outside,
                 None => Fit::Unknown,
@@ -1492,4 +1488,14 @@ impl<'t> Asks<'t> {
 
 fn in_range<'t>(ranges: &mut Ranges<'t>, range: &'t str, version: &'t str) -> Fit {
     Asks::of(range).fit(ranges, version)
+}
+
+/// What a text of a `package.json` or a lockfile asks for. npm takes the
+/// blanks around a range away and no others.
+fn asked_by(spec: &str) -> Spec<'_> {
+    match classify_spec(spec) {
+        found @ (Spec::Range(_) | Spec::Alias(..)) => found,
+        found if spec.trim().len() == spec.len() => found,
+        _ => Spec::Other(""),
+    }
 }

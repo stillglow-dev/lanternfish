@@ -1424,6 +1424,7 @@ fn the_reasons_have_an_order() {
         reason(StartsReason::StaleLockfile),
         reason(StartsReason::DeclarationNotCompared),
         reason(StartsReason::PackageMissing),
+        reason(StartsReason::VersionNotConfirmed),
         reason(StartsReason::PeerNotInstalled),
         reason(StartsReason::PackageNotReached),
         reason(StartsReason::OptionalNotRecorded),

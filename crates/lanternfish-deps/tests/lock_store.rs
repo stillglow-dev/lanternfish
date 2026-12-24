@@ -776,7 +776,7 @@ const REAL_NPM: &str = r#"{
     "": {"name": "app", "dependencies": {"left-pad": "^1.0.0"}},
     "node_modules/left-pad": {
       "version": "1.3.0",
-      "resolved": "https://user:planted-secret@npm.example.test/left-pad.tgz",
+      "resolved": "https://user:planted-secret@npm.example.test/left-pad/-/left-pad-1.3.0.tgz",
       "dependencies": {"only-indirect": "^2.0.0"}
     },
     "node_modules/only-indirect": {"version": "2.0.0", "dev": true}

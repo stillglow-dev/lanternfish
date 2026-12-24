@@ -239,6 +239,10 @@ pub enum LockReason {
     LinesSkipped,
     /// A stated edge has no target in the file.
     Dangling,
+    /// The address of an entry names another package or another version than
+    /// the entry. What is installed is what is at the address, so it is not
+    /// known which of the two is right.
+    AddressMismatch,
     /// Edges only: the file that states yarn's `resolutions` could not be
     /// read.
     OverridesNotRead,
@@ -253,7 +257,7 @@ pub enum LockReason {
 
 impl LockReason {
     /// Every reason, in order of precedence.
-    pub const ALL: [LockReason; 21] = [
+    pub const ALL: [LockReason; 22] = [
         LockReason::ExcludedByConfig,
         LockReason::SizeCap,
         LockReason::SnapshotBudget,
@@ -271,6 +275,7 @@ impl LockReason {
         LockReason::EdgesNotStated,
         LockReason::LinesSkipped,
         LockReason::Dangling,
+        LockReason::AddressMismatch,
         LockReason::OverridesNotRead,
         LockReason::Overrides,
         LockReason::MemberEdge,
@@ -297,6 +302,7 @@ impl LockReason {
             LockReason::EdgesNotStated => "edges_not_stated",
             LockReason::LinesSkipped => "lines_skipped",
             LockReason::Dangling => "dangling",
+            LockReason::AddressMismatch => "address_mismatch",
             LockReason::OverridesNotRead => "overrides_not_read",
             LockReason::Overrides => "overrides",
             LockReason::MemberEdge => "member_edge",
@@ -330,6 +336,7 @@ impl LockReason {
             | LockReason::EdgesNotStated => LockState::NotRead,
             LockReason::LinesSkipped
             | LockReason::Dangling
+            | LockReason::AddressMismatch
             | LockReason::OverridesNotRead
             | LockReason::Overrides
             | LockReason::MemberEdge
@@ -954,6 +961,10 @@ pub enum StartsReason {
     /// Something that the module reaches needs a package that the lockfile
     /// does not have, or has in a form that is not read.
     PackageMissing,
+    /// npm: the module reaches a package whose address names another version or
+    /// package than its entry, or has a form that does not tell. npm installs
+    /// what is at the address.
+    VersionNotConfirmed,
     /// npm: a package needs a peer that is not installed. npm can have been
     /// told to leave peers out, and installs it once it is not. Or an optional
     /// peer is not there, and something else can bring it.
@@ -978,11 +989,12 @@ pub enum StartsReason {
 
 impl StartsReason {
     /// Every reason, in order of precedence.
-    pub const ALL: [StartsReason; 9] = [
+    pub const ALL: [StartsReason; 10] = [
         StartsReason::ManifestNotRead,
         StartsReason::StaleLockfile,
         StartsReason::DeclarationNotCompared,
         StartsReason::PackageMissing,
+        StartsReason::VersionNotConfirmed,
         StartsReason::PeerNotInstalled,
         StartsReason::PackageNotReached,
         StartsReason::OptionalNotRecorded,
@@ -997,6 +1009,7 @@ impl StartsReason {
             StartsReason::StaleLockfile => "stale_lockfile",
             StartsReason::DeclarationNotCompared => "declaration_not_compared",
             StartsReason::PackageMissing => "package_missing",
+            StartsReason::VersionNotConfirmed => "version_not_confirmed",
             StartsReason::PeerNotInstalled => "peer_not_installed",
             StartsReason::PackageNotReached => "package_not_reached",
             StartsReason::OptionalNotRecorded => "optional_not_recorded",
@@ -1057,12 +1070,13 @@ impl StartsState {
             StartsState::Partial(StartsReason::StaleLockfile) => 3,
             StartsState::Partial(StartsReason::DeclarationNotCompared) => 4,
             StartsState::Partial(StartsReason::PackageMissing) => 5,
-            StartsState::Partial(StartsReason::PeerNotInstalled) => 6,
-            StartsState::Partial(StartsReason::PackageNotReached) => 7,
-            StartsState::Partial(StartsReason::OptionalNotRecorded) => 8,
-            StartsState::Partial(StartsReason::PeersNotRecorded) => 9,
-            StartsState::Partial(StartsReason::FeaturesNotRecorded) => 10,
-            StartsState::Read => 11,
+            StartsState::Partial(StartsReason::VersionNotConfirmed) => 6,
+            StartsState::Partial(StartsReason::PeerNotInstalled) => 7,
+            StartsState::Partial(StartsReason::PackageNotReached) => 8,
+            StartsState::Partial(StartsReason::OptionalNotRecorded) => 9,
+            StartsState::Partial(StartsReason::PeersNotRecorded) => 10,
+            StartsState::Partial(StartsReason::FeaturesNotRecorded) => 11,
+            StartsState::Read => 12,
         };
         if rank(other) < rank(self) {
             other

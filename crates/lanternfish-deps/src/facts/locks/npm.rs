@@ -11,15 +11,18 @@
 //! the project depends on directly. [`join`] finds that out. It does not state
 //! peers either, and nothing finds that out.
 
+mod address;
 pub mod join;
 mod json;
 mod places;
+pub(super) mod semver;
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, HashSet};
 
+use self::address::{Address, Tells, without_fragment};
 use self::json::{Document, Member, Object, Stop, Value};
 use self::places::{Folder, Landing, Places, ROOT, Slot};
 use super::{
@@ -83,13 +86,17 @@ struct Beside<'t> {
     written: Option<Vec<Written<'t>>>,
     /// The folder of each entry.
     folders: Vec<Folder>,
+    /// Where each entry was fetched from.
+    addresses: Vec<Address<'t>>,
+    /// The entries of which the address does not confirm the version, or has
+    /// another one: npm installs what is at the address.
+    unconfirmed: HashSet<u32>,
 }
 
 /// Fields of a version 1 entry as written.
 struct Written<'t> {
     version: &'t str,
     from: Option<&'t str>,
-    resolved: Option<&'t str>,
 }
 
 /// The entry of a package of this repository.
@@ -117,9 +124,6 @@ struct Asked<'t> {
     came_along: bool,
     /// Whether the parent or the child came with a package.
     is_in_bundle: bool,
-    /// The address that the child was fetched from. It can hold credentials,
-    /// so it is only compared.
-    address: Option<&'t str>,
 }
 
 /// Read one lockfile and hand the graph to `then`, with what lies beside it
@@ -192,8 +196,9 @@ fn read_document<'t>(
             lost,
             written: (version == "1").then(Vec::new),
             folders: Vec::new(),
+            addresses: Vec::new(),
+            unconfirmed: HashSet::new(),
         },
-        resolved: Vec::new(),
         in_bundle: HashSet::new(),
         bundlers: HashMap::new(),
         bundles: HashMap::new(),
@@ -235,7 +240,7 @@ struct Stated<'t> {
 enum Package<'t> {
     Entry {
         entry: LockEntry,
-        resolved: Option<&'t str>,
+        address: Address<'t>,
     },
     Link {
         to: &'t str,
@@ -246,8 +251,6 @@ struct Reader<'t, 'c> {
     caps: &'c LockCaps,
     draft: &'c mut LockDraft,
     beside: Beside<'t>,
-    /// `resolved` of each entry; of version 1 none.
-    resolved: Vec<Option<&'t str>>,
     /// The entries that came with another package.
     in_bundle: HashSet<u32>,
     /// The package that brought along what is in a folder: the outermost one.
@@ -330,11 +333,6 @@ fn alias(spec: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// An address without its `#...`.
-fn without_fragment(address: &str) -> &str {
-    address.split('#').next().unwrap_or(address)
-}
-
 impl<'t> Reader<'t, '_> {
     /// An entry was skipped.
     fn skip_entry(&mut self) {
@@ -363,14 +361,17 @@ impl<'t> Reader<'t, '_> {
         &mut self,
         folder: Folder,
         entry: LockEntry,
-        resolved: Option<&'t str>,
+        address: Address<'t>,
     ) -> Result<u32, LockReason> {
         if self.draft.entries.len() >= self.caps.entries {
             return Err(LockReason::EntryCap);
         }
         let n = self.draft.entries.len() as u32;
         self.draft.entries.push(entry);
-        self.resolved.push(resolved);
+        if address.tells == Tells::Another {
+            self.draft.losses.lose_entries(LockReason::AddressMismatch);
+        }
+        self.beside.addresses.push(address);
         self.beside.folders.push(folder);
         self.beside.places.set(folder, Slot::Entry(n));
         Ok(n)
@@ -456,19 +457,6 @@ impl<'t> Reader<'t, '_> {
             && (bundler.is_none() || bundler != self.bundlers.get(&folder))
     }
 
-    /// The address of an entry. Version 1 has it in the place of the version,
-    /// but for a package of a registry.
-    fn address_of(&self, child: u32) -> Option<&'t str> {
-        let n = child as usize;
-        match &self.beside.written {
-            None => self.resolved[n],
-            Some(_) if self.draft.entries[n].source == EntrySource::Registry => {
-                self.beside.written.as_ref()?.get(n)?.resolved
-            }
-            Some(written) => Some(written.get(n)?.version),
-        }
-    }
-
     // -------------------------------------------------- versions 2 and 3
 
     fn packages(&mut self, packages: &'t Object<'t>) -> Result<(), LockReason> {
@@ -503,8 +491,8 @@ impl<'t> Reader<'t, '_> {
                     self.beside.places.set(folder, Slot::BrokenLink);
                     links.push((folder, to));
                 }
-                Some(Package::Entry { entry, resolved }) => {
-                    let n = self.push(folder, entry, resolved)?;
+                Some(Package::Entry { entry, address }) => {
+                    let n = self.push(folder, entry, address)?;
                     if let Value::Object(fields) = &m.value {
                         if name.is_none() {
                             let key = &m.key;
@@ -565,7 +553,8 @@ impl<'t> Reader<'t, '_> {
         // Its own name if it states one, as an alias does. A plain folder
         // that states none has none. npm would take the name of the folder,
         // but that is not a coordinate, and for the root not in the bytes.
-        let name = match text(o, "name")?.or(installed) {
+        let raw = text(o, "name")?.or(installed);
+        let name = match raw {
             None => String::new(),
             Some(raw) => {
                 let name = normalize_name(Ecosystem::Npm, raw);
@@ -580,6 +569,7 @@ impl<'t> Reader<'t, '_> {
             None if source != EntrySource::Registry => String::new(),
             _ => return None,
         };
+        let address = Address::of(resolved, source, raw.unwrap_or_default(), &version);
         Some(Package::Entry {
             entry: LockEntry {
                 name,
@@ -588,7 +578,7 @@ impl<'t> Reader<'t, '_> {
                 flags: Some(flags(o)?),
                 line: Some(m.line),
             },
-            resolved,
+            address,
         })
     }
 
@@ -689,15 +679,14 @@ impl<'t> Reader<'t, '_> {
                     self.beside.places.set(folder, Slot::Skipped);
                     self.skip_entry();
                 }
-                Some(entry) => {
-                    let n = self.push(folder, entry, None)?;
+                Some((entry, address)) => {
+                    let n = self.push(folder, entry, address)?;
                     self.note_marks(n, folder, o);
                     if let Some(written) = &mut self.beside.written {
                         // An entry has a version that is text.
                         written.push(Written {
                             version: text(o, "version").flatten().unwrap_or(""),
                             from: text(o, "from").flatten(),
-                            resolved: text(o, "resolved").flatten(),
                         });
                     }
                     self.section(n, folder, o.get("requires"), |_| Some(EdgeKind::NotStated));
@@ -717,7 +706,11 @@ impl<'t> Reader<'t, '_> {
     }
 
     /// One entry of version 1. `None`: it is broken.
-    fn nested_entry(&self, o: &Object<'_>, m: &Member<'_>) -> Option<LockEntry> {
+    fn nested_entry(
+        &self,
+        o: &'t Object<'t>,
+        m: &'t Member<'t>,
+    ) -> Option<(LockEntry, Address<'t>)> {
         let stated = text(o, "version")??;
         // `version` is a version, an alias or an address.
         let (name, version, source) = if let Some((name, version)) = alias(stated) {
@@ -739,17 +732,25 @@ impl<'t> Reader<'t, '_> {
         if source == EntrySource::Registry && !self.is_version(version) {
             return None;
         }
+        // The address stands in the place of the version, but for a package of
+        // a registry.
+        let address = match source {
+            EntrySource::Registry => text(o, "resolved").flatten(),
+            _ => Some(stated),
+        };
+        let address = Address::of(address, source, name, version);
         let name = normalize_name(Ecosystem::Npm, name);
         if name_error(Ecosystem::Npm, &name).is_some() {
             return None;
         }
-        Some(LockEntry {
+        let entry = LockEntry {
             name,
             version: version.to_string(),
             source,
             flags: Some(flags(o)?),
             line: Some(m.line),
-        })
+        };
+        Some((entry, address))
     }
 
     // ------------------------------------------------------------- edges
@@ -787,7 +788,6 @@ impl<'t> Reader<'t, '_> {
                             || self.locks_below.contains(&child),
                         is_in_bundle: self.in_bundle.contains(&child)
                             || self.in_bundle.contains(&s.parent),
-                        address: self.address_of(child),
                     });
                     self.draft.edges.push(LockEdge {
                         child,
@@ -852,6 +852,17 @@ impl<'t> Reader<'t, '_> {
                 self.draft.losses.lose_entries(LockReason::Dangling);
             }
         }
+        // Here it is known which ones were asked for by their address: of those
+        // the address is what counts, and the version is only a note.
+        let entries = (0u32..)
+            .zip(&self.draft.entries)
+            .zip(&self.beside.addresses);
+        let unconfirmed = entries.filter(|((_, e), a)| match a.tells {
+            Tells::Same => false,
+            Tells::Another => true,
+            Tells::Nothing => e.source == EntrySource::Registry,
+        });
+        self.beside.unconfirmed = unconfirmed.map(|((n, _), _)| n).collect();
         without.retain(|(_, name)| absent.contains(name));
         // Another dependency of the same name decides for a peer.
         let is_peer = |k| matches!(k, EdgeKind::Peer | EdgeKind::OptionalPeer);
@@ -889,7 +900,7 @@ impl<'t> Reader<'t, '_> {
         let n = child as usize;
         if is_url
             && self.draft.entries[n].source == EntrySource::Registry
-            && self.resolved[n].map(without_fragment) == Some(without_fragment(spec))
+            && self.beside.addresses[n].bare == Some(without_fragment(spec))
         {
             self.draft.entries[n].source = EntrySource::Other;
         }
