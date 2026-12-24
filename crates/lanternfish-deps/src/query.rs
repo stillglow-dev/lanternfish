@@ -3279,6 +3279,7 @@ mod tests {
                 files: &files,
                 unread: &[],
                 gitlinks: &gitlinks,
+                symlinks: &[],
                 superproject_url: url,
                 limits: &Limits::DEFAULT,
             });

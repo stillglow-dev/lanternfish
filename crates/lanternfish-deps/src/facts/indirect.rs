@@ -32,15 +32,20 @@
 //! across repositories, and the reasons a parent or a platform elsewhere
 //! can cause, are never read.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::model::{Ecosystem, ModuleRole, normalize_name, unclaimed_lock};
-use crate::parser::{basename, classify_role, dirname};
+use crate::jvm::gradle::is_build_logic_source;
+use crate::model::{
+    Ecosystem, ModuleRole, computed_name, normalize_name, not_in_full, unclaimed_lock,
+};
+use crate::parser::{basename, classify_role, dirname, ups};
 use crate::python_dotnet::{is_dotnet_file, is_msbuild_project, is_requirements, py_module_dir};
 use crate::query::{self, Visible};
+use crate::work::step;
 
 /// The modules an answer covers.
 #[derive(Debug, Clone, Copy, Default)]
@@ -91,10 +96,10 @@ enum Gap {
 
 /// The ecosystem of a file a parser reads, by its name; `None` for a file
 /// that names no package.
-fn ecosystem_of(path: &str) -> Option<Ecosystem> {
+pub(super) fn ecosystem_of(path: &str) -> Option<Ecosystem> {
     let b = basename(path);
     match b {
-        "package.json" | "pnpm-workspace.yaml" => return Some(Ecosystem::Npm),
+        "package.json" | "pnpm-workspace.yaml" | ".yarnrc.yml" => return Some(Ecosystem::Npm),
         "go.mod" | "go.work" => return Some(Ecosystem::Go),
         "Cargo.toml" => return Some(Ecosystem::Cargo),
         "pyproject.toml" | "setup.cfg" | "setup.py" => return Some(Ecosystem::Pypi),
@@ -109,7 +114,9 @@ fn ecosystem_of(path: &str) -> Option<Ecosystem> {
     {
         return Some(e);
     }
-    if is_dotnet_file(path) {
+    if is_build_logic_source(path) {
+        Some(Ecosystem::Maven)
+    } else if is_dotnet_file(path) {
         Some(Ecosystem::Nuget)
     } else if is_requirements(path) {
         Some(Ecosystem::Pypi)
@@ -125,7 +132,7 @@ fn ecosystem_of(path: &str) -> Option<Ecosystem> {
 
 /// Whether a file of this name is a module of its own. The others belong
 /// to the module of their folder.
-fn is_module_file(path: &str) -> bool {
+pub(super) fn is_module_file(path: &str) -> bool {
     matches!(
         basename(path),
         "package.json" | "go.mod" | "Cargo.toml" | "pom.xml" | "build.gradle" | "build.gradle.kts"
@@ -133,7 +140,7 @@ fn is_module_file(path: &str) -> bool {
 }
 
 /// The folder of the module a file belongs to.
-fn home(eco: Ecosystem, path: &str) -> &str {
+pub(super) fn home(eco: Ecosystem, path: &str) -> &str {
     match eco {
         Ecosystem::Pypi => py_module_dir(path),
         _ => dirname(path),
@@ -142,7 +149,7 @@ fn home(eco: Ecosystem, path: &str) -> &str {
 
 /// Lockfile names per ecosystem whose presence says the entries exist in
 /// the source.
-fn is_lockfile(eco: Ecosystem, path: &str) -> bool {
+pub(super) fn is_lockfile(eco: Ecosystem, path: &str) -> bool {
     let b = basename(path);
     match eco {
         Ecosystem::Npm => matches!(
@@ -186,22 +193,70 @@ struct Module {
     role: String,
 }
 
-impl Module {
-    /// Whether the dependency file `p` is one this module is read from.
-    fn owns(&self, p: &str) -> bool {
-        ecosystem_of(p) == Some(self.ecosystem)
-            && (p == self.manifest || (!is_module_file(p) && home(self.ecosystem, p) == self.path))
+/// Files of one snapshot. A module is asked for its own by its folder, not
+/// by a look at every file.
+#[derive(Default)]
+pub(super) struct Files {
+    pub(super) all: BTreeSet<String>,
+    /// Those that are no module of their own, by ecosystem and folder.
+    shared: HashMap<Ecosystem, HashMap<String, Vec<String>>>,
+    /// The folders of the lockfiles among them.
+    locks: HashMap<Ecosystem, HashSet<String>>,
+}
+
+impl Files {
+    fn insert(&mut self, p: String) {
+        if self.all.contains(&p) {
+            return;
+        }
+        if let Some(e) = ecosystem_of(&p) {
+            if is_lockfile(e, &p) {
+                let folders = self.locks.entry(e).or_default();
+                folders.insert(dirname(&p).to_string());
+            }
+            if !is_module_file(&p) {
+                let folders = self.shared.entry(e).or_default();
+                let at = folders.entry(home(e, &p).to_string()).or_default();
+                at.push(p.clone());
+            }
+        }
+        self.all.insert(p);
+    }
+
+    /// The files that the module `m` is read from.
+    fn of<'f>(&'f self, m: &'f Module) -> impl Iterator<Item = &'f str> {
+        step(1);
+        let own = (ecosystem_of(&m.manifest) == Some(m.ecosystem))
+            .then(|| self.all.get(&m.manifest))
+            .flatten();
+        let shared = self.shared.get(&m.ecosystem).and_then(|s| s.get(&m.path));
+        let shared = shared.into_iter().flatten().filter(|p| **p != m.manifest);
+        own.into_iter()
+            .chain(shared)
+            .inspect(|_| step(1))
+            .map(String::as_str)
+    }
+
+    /// Whether `m` is read from any of them.
+    fn any_of(&self, m: &Module) -> bool {
+        self.of(m).next().is_some()
     }
 }
 
 /// The parser's notes of one snapshot that bear on whether a file was
 /// read.
 #[derive(Default)]
-struct Notes {
+pub(super) struct Notes {
     /// Files something was dropped from, unclaimed lockfiles included.
-    cut: BTreeSet<String>,
+    pub(super) cut: Files,
     /// Files with an expression the parser does not evaluate.
-    computed: HashSet<String>,
+    computed: Files,
+    /// Those of them that name a NuGet package by such an expression.
+    unnamed: Files,
+    /// Files that may declare a dependency elsewhere or by code
+    /// ([`not_in_full`]). A lockfile does not settle what they add: it can be
+    /// for another configuration, or older.
+    pub(super) open: Files,
 }
 
 /// What one file of a module contributes.
@@ -218,10 +273,13 @@ struct FileRows {
     loose: i64,
 }
 
-/// The modules of `q` that `vis` sees whose indirect packages the graph
-/// does not hold in full.
-pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread> {
-    let refs: Vec<(String, String)> = match (q.refs, vis) {
+/// The `(repo, full ref)` pairs `q` covers, of those `vis` sees.
+pub(super) fn refs_of(
+    conn: &Connection,
+    q: &Query<'_>,
+    vis: &Visible,
+) -> Result<Vec<(String, String)>> {
+    Ok(match (q.refs, vis) {
         (Some(r), _) => r
             .iter()
             .filter(|(repo, name)| vis.sees_ref(repo, name))
@@ -232,7 +290,13 @@ pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread>
             .into_keys()
             .filter(|(repo, name)| vis.sees_ref(repo, name))
             .collect(),
-    };
+    })
+}
+
+/// The modules of `q` that `vis` sees whose indirect packages the graph
+/// does not hold in full.
+pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread> {
+    let refs = refs_of(conn, q, vis)?;
     let facts = super::store::has_build_facts(conn);
     let eco = q.ecosystem.map(Ecosystem::as_str);
     let mut out = Unread::default();
@@ -274,6 +338,7 @@ pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread>
                 })
             })
             .collect();
+        let shared = Shared::new(conn, sid);
         let mut add = |ecosystem: Ecosystem, n: u64| {
             out.modules += n;
             *out.by_ecosystem
@@ -290,7 +355,7 @@ pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread>
             if !wanted || m.ecosystem == Ecosystem::GitSubmodule {
                 continue;
             }
-            let Some(gap) = module_unread(conn, sid, m, &mods, &notes, facts)? else {
+            let Some(gap) = module_unread(conn, &shared, m, &mods, &notes, facts)? else {
                 continue;
             };
             add(m.ecosystem, 1);
@@ -310,7 +375,7 @@ pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread>
 }
 
 /// Whether a caller's `module` names the folder `path`.
-fn is_folder(module: &str, path: &str) -> bool {
+pub(super) fn is_folder(module: &str, path: &str) -> bool {
     module == path || module.trim_end_matches('/') == path
 }
 
@@ -323,14 +388,24 @@ fn unclaimed<'n>(
     notes: &'n Notes,
 ) -> BTreeMap<(Ecosystem, &'n str), u64> {
     let mut manifests: BTreeMap<(Ecosystem, &str), u64> = BTreeMap::new();
-    for p in &notes.cut {
+    let mut own: HashSet<(Ecosystem, &str)> = HashSet::new();
+    let mut folders: HashSet<(Ecosystem, &str)> = HashSet::new();
+    for m in mods {
+        step(1);
+        own.insert((m.ecosystem, &m.manifest));
+        folders.insert((m.ecosystem, &m.path));
+    }
+    for p in notes.cut.all.union(&notes.open.all) {
+        step(1);
         let Some(e) = ecosystem_of(p) else { continue };
         let folder = home(e, p);
         let wanted = match q.module {
             Some(w) => w == p || is_folder(w, folder),
             None => q.include_nonprimary || classify_role(p) == ModuleRole::Primary,
         };
-        if wanted && q.ecosystem.is_none_or(|x| x == e) && !mods.iter().any(|m| m.owns(p)) {
+        let claimed =
+            own.contains(&(e, p)) || (!is_module_file(p) && folders.contains(&(e, folder)));
+        if wanted && q.ecosystem.is_none_or(|x| x == e) && !claimed {
             *manifests.entry((e, folder)).or_default() += u64::from(is_module_file(p));
         }
     }
@@ -341,28 +416,70 @@ fn unclaimed<'n>(
 }
 
 /// What the parsers noted about the files of one snapshot. A new kind of
-/// note is one more code or message here.
-fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
+/// note is one more code or message here. Left out: how far the properties
+/// and parents of a POM were followed, which the file alone does not
+/// decide.
+pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
     let mut n = Notes::default();
     let mut st = conn.prepare_cached(
-        "SELECT DISTINCT path, code FROM diagnostic
+        "SELECT DISTINCT path, code, message LIKE 'package id % needs evaluation',
+                substr(message, 1, length(?6)) = ?6 FROM diagnostic
           WHERE snapshot_id = ?1
-            AND (code = 'unevaluated-expression'
+            AND ((code = 'unevaluated-expression'
+                  AND substr(message, 1, length(?7)) != ?7)
                  OR (severity = 'warn' AND code IN ('size-cap', 'depth-cap', 'count-cap',
                                                     'parse-error', 'not-utf8', 'missing-blob',
-                                                    'excluded-by-config'))
-                 OR (code = 'parse-error' AND message IN (?2, ?3, ?4)))",
+                                                    'symlink', 'excluded-by-config')
+                     AND NOT (code = 'depth-cap' AND path LIKE '%pom.xml'
+                              AND message LIKE '%property expansion deeper than %'))
+                 OR (code = 'parse-error' AND message IN (?2, ?3, ?4, ?5)))",
     )?;
-    let [npm, cargo, gradle] = unclaimed_lock::ALL;
-    let rows = st.query_map(params![snapshot, npm, cargo, gradle], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    let [npm, undeclared, cargo, gradle] = unclaimed_lock::ALL;
+    let args = params![
+        snapshot,
+        npm,
+        undeclared,
+        cargo,
+        gradle,
+        not_in_full::PREFIX,
+        // The name of a project says nothing of what it uses.
+        computed_name::PREFIX
+    ];
+    let rows = st.query_map(args, |r| {
+        Ok((
+            r.get(0)?,
+            r.get::<_, String>(1)?,
+            r.get(2)?,
+            r.get::<_, bool>(3)?,
+        ))
     })?;
     for r in rows {
-        let (path, code) = r?;
+        let (path, code, unnamed, open): (String, _, bool, _) = r?;
+        if open {
+            n.open.insert(path.clone());
+        }
         if code == "unevaluated-expression" {
+            if unnamed {
+                n.unnamed.insert(path.clone());
+            }
             n.computed.insert(path);
         } else {
             n.cut.insert(path);
+        }
+    }
+    // An npm or Cargo lockfile that is a link, or whose path is not UTF-8,
+    // has no note: its own row says so. Without build facts there are no
+    // lockfile tables.
+    if super::store::has_build_facts(conn) && super::store::has_lock_facts(conn) {
+        let mut st = conn.prepare_cached(
+            "SELECT path FROM bf_lockfile
+              WHERE snapshot_id = ?1 AND entries_reason IN ('symlink', 'not_utf8')",
+        )?;
+        for path in st.query_map(params![snapshot], |r| r.get::<_, String>(0))? {
+            let path = path?;
+            // Such a path stands between quotes.
+            let bare = path.strip_prefix('"').and_then(|p| p.strip_suffix('"'));
+            n.cut.insert(bare.unwrap_or(&path).to_string());
         }
     }
     Ok(n)
@@ -372,14 +489,14 @@ fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
 /// does, or there is none.
 fn module_unread(
     conn: &Connection,
-    snapshot: i64,
+    shared: &Shared<'_>,
     m: &Module,
     mods: &[Module],
     notes: &Notes,
     facts: bool,
 ) -> Result<Option<Gap>> {
-    let cut = notes.cut.iter().any(|p| m.owns(p));
-    let computed = notes.computed.iter().any(|p| m.owns(p));
+    let cut = notes.cut.any_of(m) || notes.open.any_of(m);
+    let computed = notes.computed.any_of(m);
     let any_row = || -> Result<bool> {
         Ok(conn
             .prepare_cached("SELECT 1 FROM dependency WHERE module_id = ?1")?
@@ -405,23 +522,36 @@ fn module_unread(
             }
             Ecosystem::Go if any_row()? => facts && go_lists_all(conn, m)?,
             Ecosystem::Pypi if !files.is_empty() => {
-                python_locked(conn, snapshot, m, mods, &files, notes)?
+                python_locked(conn, shared, m, mods, &files, notes)?
             }
-            Ecosystem::Nuget if !files.is_empty() => nuget_locked(conn, snapshot, m, mods, &files)?,
+            Ecosystem::Nuget if !files.is_empty() => {
+                nuget_locked(conn, shared, m, mods, &files, notes)?
+            }
             Ecosystem::Npm | Ecosystem::Cargo | Ecosystem::Bazel if any_row()? => false,
+            // A `bun.lock` is known to be there, and not what it lists.
+            Ecosystem::Npm => !computed && facts && !unparsed_lock(conn, m)?,
             _ => !computed,
         };
     if whole {
         return Ok(None);
     }
-    Ok(Some(gap_of(conn, m, mods, &files, notes, facts)?))
+    Ok(Some(gap_of(conn, shared, m, &files, notes, facts)?))
+}
+
+/// Whether `m` has a lockfile no parser reads.
+fn unparsed_lock(conn: &Connection, m: &Module) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM bf_module WHERE module_id = ?1 AND reasons LIKE '%\"lock_unparsed %'",
+        )?
+        .exists(params![m.id])?)
 }
 
 /// Why `m`, which is not read in full, is not.
 fn gap_of(
     conn: &Connection,
+    shared: &Shared<'_>,
     m: &Module,
-    mods: &[Module],
     files: &BTreeMap<String, FileRows>,
     notes: &Notes,
     facts: bool,
@@ -432,7 +562,8 @@ fn gap_of(
         return Ok(Gap::NoLock);
     }
     let lock = |p: &str| is_lockfile(m.ecosystem, p);
-    if notes.cut.iter().any(|p| lock(p) && dirname(p) == m.path) {
+    let cut_lock = notes.cut.locks.get(&m.ecosystem);
+    if cut_lock.is_some_and(|folders| folders.contains(&m.path)) {
         return Ok(Gap::Locked);
     }
     let read = matches!(m.ecosystem, Ecosystem::Pypi | Ecosystem::Nuget);
@@ -459,32 +590,82 @@ fn gap_of(
     if locked {
         return Ok(Gap::Locked);
     }
-    if files.values().any(|f| f.locked > 0) || in_uv_workspace(conn, m, mods)? {
+    if files.values().any(|f| f.locked > 0) || shared.in_uv_workspace(m)? {
         return Ok(Gap::Partial);
     }
     Ok(Gap::NoLock)
 }
 
-/// Whether a folder above `m` has a `uv.lock`: the lockfile of a workspace
-/// `m` may be a member of.
-fn in_uv_workspace(conn: &Connection, m: &Module, mods: &[Module]) -> Result<bool> {
-    if m.ecosystem != Ecosystem::Pypi || m.path.is_empty() {
-        return Ok(false);
-    }
-    let mut st = conn.prepare_cached(
-        "SELECT 1 FROM dependency WHERE module_id = ?1 AND source = 'locked' AND path = ?2",
-    )?;
-    for a in mods.iter().filter(|a| a.ecosystem == m.ecosystem) {
-        let lock = match a.path.as_str() {
-            "" => "uv.lock".to_string(),
-            d if m.path.starts_with(&format!("{d}/")) => format!("{d}/uv.lock"),
-            _ => continue,
-        };
-        if st.exists(params![a.id, lock])? {
-            return Ok(true);
+/// What the modules of one snapshot look up in the others. Each is read
+/// once, for the first module that asks.
+struct Shared<'c> {
+    conn: &'c Connection,
+    snapshot: i64,
+    /// The folders whose Python module has rows of a `uv.lock` in it.
+    uv_locks: OnceCell<HashSet<String>>,
+    /// The normalized names of the Python projects.
+    projects: OnceCell<HashSet<String>>,
+}
+
+impl<'c> Shared<'c> {
+    fn new(conn: &'c Connection, snapshot: i64) -> Self {
+        Shared {
+            conn,
+            snapshot,
+            uv_locks: OnceCell::new(),
+            projects: OnceCell::new(),
         }
     }
-    Ok(false)
+
+    /// The set in `cell`, filled from the one column of `sql` on first use.
+    fn set<'s>(
+        &self,
+        cell: &'s OnceCell<HashSet<String>>,
+        sql: &str,
+        of: fn(String) -> String,
+    ) -> Result<&'s HashSet<String>> {
+        if let Some(s) = cell.get() {
+            return Ok(s);
+        }
+        let mut st = self.conn.prepare_cached(sql)?;
+        let mut all = HashSet::new();
+        for r in st.query_map(params![self.snapshot], |r| r.get(0))? {
+            step(1);
+            all.insert(of(r?));
+        }
+        Ok(cell.get_or_init(|| all))
+    }
+
+    /// Whether a folder above `m` has a `uv.lock`: the lockfile of a
+    /// workspace `m` may be a member of.
+    fn in_uv_workspace(&self, m: &Module) -> Result<bool> {
+        if m.ecosystem != Ecosystem::Pypi || m.path.is_empty() {
+            return Ok(false);
+        }
+        let locks = self.set(
+            &self.uv_locks,
+            "SELECT DISTINCT d.path FROM dependency d JOIN module m ON m.id = d.module_id
+              WHERE d.snapshot_id = ?1 AND m.ecosystem = 'pypi' AND d.source = 'locked'
+                AND d.path = CASE m.path WHEN '' THEN '' ELSE m.path || '/' END || 'uv.lock'",
+            |p| dirname(&p).to_string(),
+        )?;
+        Ok(!locks.is_empty()
+            && ups(dirname(&m.path)).any(|d| {
+                step(1);
+                locks.contains(d)
+            }))
+    }
+
+    /// Whether a Python project of the snapshot has this normalized name.
+    fn has_project(&self, name: &str) -> Result<bool> {
+        let all = self.set(
+            &self.projects,
+            "SELECT name FROM module WHERE snapshot_id = ?1 AND ecosystem = 'pypi'
+                AND name IS NOT NULL",
+            |n| normalize_name(Ecosystem::Pypi, &n),
+        )?;
+        Ok(all.contains(name))
+    }
 }
 
 /// The module's dependency rows by file. `res_via = 'parser'` rows were
@@ -525,7 +706,7 @@ fn file_rows(conn: &Connection, m: &Module) -> Result<BTreeMap<String, FileRows>
 /// build requirements of a Python manifest, which no lockfile records.
 fn covers(
     conn: &Connection,
-    snapshot: i64,
+    shared: &Shared<'_>,
     m: &Module,
     mods: &[Module],
     lock: &str,
@@ -544,7 +725,6 @@ fn covers(
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let mut local: Option<HashSet<String>> = None;
     for (path, name, raw) in missing {
         // `ProjectReference` rows keep the project's path as their name.
         if !declaring(&path) || (m.ecosystem == Ecosystem::Nuget && is_msbuild_project(&raw)) {
@@ -553,18 +733,7 @@ fn covers(
         if m.ecosystem != Ecosystem::Pypi || !mods.iter().any(|o| o.id != m.id) {
             return Ok(false);
         }
-        if local.is_none() {
-            local = Some(
-                conn.prepare_cached(
-                    "SELECT name FROM module WHERE snapshot_id = ?1 AND ecosystem = 'pypi'
-                        AND name IS NOT NULL",
-                )?
-                .query_map(params![snapshot], |r| r.get::<_, String>(0))?
-                .map(|n| n.map(|n| normalize_name(Ecosystem::Pypi, &n)))
-                .collect::<rusqlite::Result<_>>()?,
-            );
-        }
-        if !local.as_ref().is_some_and(|l| l.contains(&name)) {
+        if !shared.has_project(&name)? {
             return Ok(false);
         }
     }
@@ -580,7 +749,7 @@ fn covers(
 /// file never counts for a manifest.
 fn python_locked(
     conn: &Connection,
-    snapshot: i64,
+    shared: &Shared<'_>,
     m: &Module,
     mods: &[Module],
     files: &BTreeMap<String, FileRows>,
@@ -590,13 +759,13 @@ fn python_locked(
     let mut locked = false;
     for (p, f) in files {
         if is_lockfile(m.ecosystem, p) && f.locked > 0 {
-            locked = locked || covers(conn, snapshot, m, mods, p, manifest)?;
+            locked = locked || covers(conn, shared, m, mods, p, manifest)?;
         }
     }
     // A manifest that computes its requirements may declare packages no row
     // shows; a lockfile lists them. A requirements file with such a note
     // names something that was not followed, or only looks compiled.
-    let mut open = notes.computed.iter().filter(|p| m.owns(p));
+    let mut open = notes.computed.of(m);
     if open.any(|p| !(locked && manifest(p))) {
         return Ok(false);
     }
@@ -610,7 +779,7 @@ fn python_locked(
         } else if let Some(stem) = p.strip_suffix(".in") {
             // The source of a compiled file.
             let txt = format!("{stem}.txt");
-            compiled(&txt) && covers(conn, snapshot, m, mods, &txt, |d| d == p)?
+            compiled(&txt) && covers(conn, shared, m, mods, &txt, |d| d == p)?
         } else {
             false
         };
@@ -626,21 +795,25 @@ fn python_locked(
 
 /// `packages.lock.json` lists every package, when it lists the declared
 /// ones. So does `packages.config`, when no other file of the project
-/// names one.
+/// names one, a computed id included.
 fn nuget_locked(
     conn: &Connection,
-    snapshot: i64,
+    shared: &Shared<'_>,
     m: &Module,
     mods: &[Module],
     files: &BTreeMap<String, FileRows>,
+    notes: &Notes,
 ) -> Result<bool> {
     for (p, f) in files {
         if is_lockfile(m.ecosystem, p) && f.locked > 0 {
-            return covers(conn, snapshot, m, mods, p, |_| true);
+            return covers(conn, shared, m, mods, p, |_| true);
         }
     }
     let config = |p: &str| basename(p) == "packages.config";
-    Ok(files.keys().any(|p| config(p)) && files.iter().all(|(p, f)| f.packages == 0 || config(p)))
+    let unnamed = notes.unnamed.any_of(m);
+    Ok(!unnamed
+        && files.keys().any(|p| config(p))
+        && files.iter().all(|(p, f)| f.packages == 0 || config(p)))
 }
 
 /// `go.mod` lists every module of the build from go 1.17 on. The graph
@@ -733,6 +906,7 @@ mod tests {
         let paths = [
             "package.json",
             "pnpm-workspace.yaml",
+            ".yarnrc.yml",
             "package-lock.json",
             "npm-shrinkwrap.json",
             "pnpm-lock.yaml",
@@ -749,6 +923,8 @@ mod tests {
             "build.gradle",
             "settings.gradle.kts",
             "buildSrc/src/main/kotlin/Versions.kt",
+            "build-logic/x/src/main/java/org/ex/P.java",
+            "buildSrc/src/main/groovy/P.groovy",
             "pyproject.toml",
             "setup.cfg",
             "setup.py",
@@ -759,6 +935,7 @@ mod tests {
             "App.csproj",
             "App.fsproj",
             "App.vbproj",
+            "Shared.projitems",
             "Directory.Build.props",
             "Directory.Build.targets",
             "packages.config",
@@ -777,5 +954,172 @@ mod tests {
             }
         }
         assert_eq!(asked.len(), paths.len(), "{asked:?}");
+    }
+
+    /// A linked lockfile counts in its own snapshot and in no other one: what a
+    /// caller reads of a repository says nothing of one that is hidden.
+    #[test]
+    fn a_linked_lockfile_counts_in_its_own_snapshot() {
+        let app = r#"{"name": "app", "version": "1.0.0"}"#;
+        let conn = super::super::tests::graph(&[
+            ("h/a", "refs/heads/main", vec![("package.json", app)]),
+            ("h/hidden", "refs/heads/main", vec![("package.json", app)]),
+        ]);
+        let of = |sees: &[&str]| {
+            let main = |r: &&str| ((*r).to_string(), "refs/heads/main".to_string());
+            let vis = Visible::Refs(sees.iter().map(main).collect());
+            unread(&conn, &Query::default(), &vis).unwrap()
+        };
+        assert_eq!(of(&["h/a", "h/hidden"]), Unread::default());
+        for (path, reason) in [
+            ("package-lock.json", "symlink"),
+            ("x/Cargo.lock", "not_utf8"),
+        ] {
+            conn.execute(
+                "INSERT INTO bf_lockfile(snapshot_id, path, blob_oid, format, entries_state,
+                                         entries_reason, edges_state, edges_reason)
+                 SELECT id, ?1, 'b', 'npm', 'not_read', ?2, 'not_read', ?2
+                   FROM snapshot WHERE repo_id = 'h/hidden'",
+                params![path, reason],
+            )
+            .unwrap();
+        }
+        assert_eq!(of(&["h/hidden"]).modules, 2);
+        assert_eq!(of(&["h/a"]), Unread::default());
+        assert_eq!(of(&["h/a", "h/hidden"]).repos, 1);
+        // The table of another version can have other columns, so it is not
+        // looked at.
+        conn.execute_batch(
+            "UPDATE meta SET value = '0' WHERE key = 'bf_lock_version';
+             DROP TABLE bf_lockfile; CREATE TABLE bf_lockfile(other TEXT);",
+        )
+        .unwrap();
+        assert_eq!(of(&["h/hidden"]), Unread::default());
+    }
+
+    /// Only a note the file itself decides says that it was not read.
+    #[test]
+    fn a_note_other_files_decide_does_not_cut_a_pom() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE diagnostic(snapshot_id INTEGER, path TEXT, code TEXT, severity TEXT,
+                                     message TEXT);
+             INSERT INTO diagnostic VALUES
+               (1, 'a/pom.xml', 'depth-cap', 'warn',
+                'parent chain or property expansion deeper than 64'),
+               (1, 'b/pom.xml', 'depth-cap', 'warn',
+                'version ${v}: property expansion deeper than 64'),
+               (1, 'c/pom.xml', 'depth-cap', 'warn', 'elements nested deeper than 64'),
+               (1, 'd/pom.xml', 'parse-error', 'warn', 'unexpected end of file');",
+        )
+        .unwrap();
+        let cut = read_notes(&conn, 1).unwrap().cut.all;
+        assert_eq!(
+            cut.into_iter().collect::<Vec<_>>(),
+            ["c/pom.xml", "d/pom.xml"]
+        );
+    }
+
+    /// A note is found by the folder of its file: every module and every
+    /// note is looked at once.
+    #[test]
+    fn the_work_grows_with_the_modules_and_the_notes() {
+        let steps = |n: usize| {
+            let mut notes = Notes::default();
+            let mut mods = Vec::new();
+            for i in 0..n {
+                notes.cut.insert(format!("a{i}/build.gradle"));
+                notes.open.insert(format!("a{i}/x.gradle"));
+                notes.computed.insert(format!("b{i}/gradle.properties"));
+                mods.push(Module {
+                    id: 0,
+                    ecosystem: Ecosystem::Maven,
+                    gradle: true,
+                    path: format!("a{i}"),
+                    manifest: format!("a{i}/build.gradle"),
+                    role: "primary".into(),
+                });
+            }
+            crate::work::steps_of(|| {
+                assert!(mods.iter().all(|m| notes.cut.any_of(m)));
+                assert!(mods.iter().all(|m| notes.open.any_of(m)));
+                assert!(!mods.iter().any(|m| notes.computed.any_of(m)));
+                assert!(unclaimed(&Query::default(), &mods, &notes).is_empty());
+            })
+        };
+        let (one, two) = (steps(1000), steps(2000));
+        assert!(one > 1000 && two < one * 5 / 2, "{one} {two}");
+    }
+
+    #[test]
+    fn a_module_has_its_manifest_and_the_shared_files_of_its_folder() {
+        let m = |e, path: &str, manifest: &str| Module {
+            id: 0,
+            ecosystem: e,
+            gradle: false,
+            path: path.into(),
+            manifest: manifest.into(),
+            role: "primary".into(),
+        };
+        let mut f = Files::default();
+        for p in [
+            "a/App.csproj",
+            "a/Other.csproj",
+            "a/x.props",
+            "x.props",
+            "a/package.json",
+            "a/requirements/dev.txt",
+        ] {
+            f.insert(p.into());
+            f.insert(p.into());
+        }
+        let of = |m: Module| f.of(&m).map(str::to_string).collect::<Vec<_>>();
+        let net = of(m(Ecosystem::Nuget, "a", "a/App.csproj"));
+        assert!(net.contains(&"a/App.csproj".into()) && net.contains(&"a/x.props".into()));
+        assert!(!net.contains(&"x.props".into()) && !net.contains(&"a/package.json".into()));
+        assert_eq!(
+            of(m(Ecosystem::Npm, "a", "a/package.json")),
+            ["a/package.json"]
+        );
+        assert_eq!(
+            of(m(Ecosystem::Pypi, "a", "a/setup.py")),
+            ["a/requirements/dev.txt"]
+        );
+        assert!(of(m(Ecosystem::Npm, "b", "b/package.json")).is_empty());
+    }
+
+    /// What the modules look up in the others is read once for all of them.
+    #[test]
+    fn python_modules_do_not_read_each_other() {
+        let steps = |n: usize, locked: bool| {
+            let mut files = vec![(
+                "pyproject.toml".to_string(),
+                "[project]\nname = \"root\"\ndependencies = [\"left\"]\n".to_string(),
+            )];
+            let entry = "[[package]]\nname = \"left\"\nversion = \"1.0.0\"\n";
+            files.extend(locked.then(|| ("uv.lock".to_string(), entry.to_string())));
+            for i in 0..n {
+                let next = (i + 1) % n;
+                let text =
+                    format!("[project]\nname = \"m{i}\"\ndependencies = [\"m{next}\", \"left\"]\n");
+                files.push((format!("a/m{i}/pyproject.toml"), text));
+                files.push((format!("a/m{i}/poetry.lock"), entry.to_string()));
+            }
+            let files = files
+                .iter()
+                .map(|(p, t)| (p.as_str(), t.as_str()))
+                .collect();
+            let conn = super::super::tests::graph(&[("h/a", "refs/heads/main", files)]);
+            let mut found = Unread::default();
+            let steps = crate::work::steps_of(|| {
+                found = unread(&conn, &Query::default(), &Visible::All).unwrap();
+            });
+            println!("{n} {locked}: {steps} {found:?}");
+            steps
+        };
+        for locked in [false, true] {
+            let (one, two) = (steps(100, locked), steps(200, locked));
+            assert!(one > 0 && two < one * 5 / 2, "{locked}: {one}, then {two}");
+        }
     }
 }

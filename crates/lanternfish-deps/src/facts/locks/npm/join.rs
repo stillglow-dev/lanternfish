@@ -73,7 +73,7 @@
 //! | a folder that was a member or was asked for by its path, and is not any more | out of date, but partial if something still asks for its name, for then npm keeps it, or if it is marked as `extraneous`: npm 10 keeps that entry and npm 11 does not |
 //! | `file:` to a folder | compared, and its own `package.json`; partial if that was not read or has changed, and for version 1 |
 //! | `file:` to an archive, or a folder that was installed as a copy | partial: what it holds is not read |
-//! | `workspaces` | compared: each member has to have an entry and a link under its name. Partial and not out of date for one that npm can have left out: in a folder that starts with a dot, beside a glob with `!`, or one that something can do without; and if a glob leads out of the project; also for a glob with `{`, `[`, `(` or a backslash that can name a package below |
+//! | `workspaces` | compared: each member has to have an entry and a link under its name. Partial and not out of date for one that npm can have left out: in a folder that starts with a dot, beside a glob with `!`, or one that something can do without; and if a glob leads out of the project; also for a glob with `{`, `[`, `(` or a backslash that can name a package below, and if a member can be a symbolic link |
 //! | a `package.json` above that was not read | partial: it can be the root |
 //! | `overrides` of the root | one rule for a name and for all who ask for it: compared, whoever asks has to get what it says, else partial. What is installed in the folder of a member has to get what it asks for as well: npm 10 passes no override on to it |
 //! | an override for what a package of the repository asks for itself, or for a member, with another text | partial: npm refuses it for the project |
@@ -85,7 +85,7 @@
 //! | `overrides` of another package, `resolutions` | npm does not read them |
 //! | `name` | compared for members; a folder is found by its path |
 //! | `version` | compared where another package of the repository asks for it; partial if one of a registry does |
-//! | `bundleDependencies` of a package of the repository | does not decide on what a lockfile holds, but for `overrides`: see there |
+//! | `bundleDependencies` of a package of the repository | does not decide on what a lockfile holds, but for `overrides`: see there. A name that is in no section counts as declared for version 1 only |
 //! | `engines`, `os`, `cpu`, `devEngines` for the runtime | do not decide on what a lockfile holds |
 //! | `packageManager`, `devEngines.packageManager` | another tool than npm: this lockfile is not in force |
 //!
@@ -104,7 +104,7 @@ use super::super::join::{
 use super::super::{LockModule, LockOccurrence, LockStart, StartKind, StartsReason, StartsState};
 use super::*;
 use crate::globs::{UsedUp, Work};
-use crate::js::{Spec, classify_spec, is_semver_range};
+use crate::js::{Spec, classify_spec, is_semver_range, npm_alias};
 use crate::model::{ModuleIdx, canonical_git_url};
 use crate::parser::{SourceFile, basename};
 
@@ -148,6 +148,9 @@ pub(crate) struct Package<'m> {
     /// Whether it has `bundleDependencies`.
     pub(crate) bundles: bool,
     pub(crate) declared: Vec<Declared<'m>>,
+    /// What only `bundleDependencies` names. npm 6, which writes version 1
+    /// files, takes it for declared; later versions do not install it.
+    pub(crate) only_bundled: Vec<Declared<'m>>,
 }
 
 impl Package<'_> {
@@ -237,6 +240,11 @@ pub(crate) fn occurrence<'m>(
         };
         // Of one that was not read, [`Join::edges`] says so.
         packages.extend(keys.into_iter().filter_map(other));
+        if beside.written.is_some() {
+            for p in &mut packages {
+                p.declared.append(&mut p.only_bundled);
+            }
+        }
         let declared: usize = packages.iter().map(|p| p.declared.len()).sum();
         let size = declared + graph.entries.len() + beside.asked.len();
         let entries: Vec<Option<u32>> = packages.iter().map(|p| entry(beside, p)).collect();
@@ -306,11 +314,11 @@ pub(crate) fn occurrence<'m>(
         state = state.first(join.reached(starts.map(|s| s.entry).collect()));
         let best = join.best();
         let is_whole = join.is_whole();
-        for (out, m) in found.iter_mut().zip(manifests) {
+        for ((out, m), p) in found.iter_mut().zip(manifests).zip(&packages) {
             if !m.in_force {
                 out.state = before_comparing(m.package.in_full, false, true).first(NOT_COMPARED);
                 out.starts.clear();
-            } else if !m.package.declared.is_empty() {
+            } else if !p.declared.is_empty() {
                 let own = out.starts.iter().map(|s| best[s.entry as usize]);
                 out.state = own.fold(out.state.first(state), StartsState::first);
                 if out.state == StartsState::Read && !is_whole {
@@ -327,7 +335,8 @@ pub(crate) fn occurrence<'m>(
 
 /// A module of a lockfile whose entries were not read.
 fn not_read(m: &Manifest<'_>) -> LockModule {
-    let declares = !m.package.declared.is_empty();
+    // The version of the file is not known.
+    let declares = !(m.package.declared.is_empty() && m.package.only_bundled.is_empty());
     let state = before_comparing(m.package.in_full, declares, false);
     LockModule {
         module: m.module,
@@ -972,7 +981,10 @@ impl<'t> Text<'t> {
         tests::TEXTS_READ.with(|n| n.set(n.get() + 1));
         match classify_spec(spec.trim()) {
             Spec::Range(range) => Text::Range(Asks::of(range)),
-            Spec::Alias(name, range) => Text::Alias(name, Asks::of(range)),
+            Spec::Npm(_) => match npm_alias(spec) {
+                Some((name, range)) => Text::Alias(name, Asks::of(range)),
+                None => Text::Other,
+            },
             _ => Text::Other,
         }
     }
@@ -1189,7 +1201,10 @@ fn listed<'t>(
 fn moved<'t>(d: &Declared<'t>, e: &'t LockEntry, ranges: &mut Ranges<'t>) -> StartsState {
     let (name, range) = match classify_spec(d.spec.trim()) {
         Spec::Range(range) => (d.name, range),
-        Spec::Alias(name, range) => (name, range),
+        Spec::Npm(_) => match npm_alias(d.spec) {
+            Some(alias) => alias,
+            None => return STALE,
+        },
         // An address, and not the one that was locked.
         _ => return STALE,
     };
@@ -1240,7 +1255,10 @@ fn on_member<'t>(
     };
     let (name, range) = match classify_spec(d.spec.trim()) {
         Spec::Range(range) => (d.name, range),
-        Spec::Alias(name, range) => (name, range),
+        Spec::Npm(_) => match npm_alias(d.spec) {
+            Some(alias) => alias,
+            None => return is_new,
+        },
         _ => return is_new,
     };
     if name != own_name {
@@ -1342,7 +1360,10 @@ fn installed<'t>(
     let spec = d.spec.trim();
     let (name, range) = match classify_spec(spec) {
         Spec::Range(range) => (d.name, range),
-        Spec::Alias(name, range) => (name, range),
+        Spec::Npm(_) => match npm_alias(d.spec) {
+            Some(alias) => alias,
+            None => return NOT_COMPARED,
+        },
         Spec::Url(url) => return agrees(url == version),
         Spec::Path(_, path) => {
             return agrees(

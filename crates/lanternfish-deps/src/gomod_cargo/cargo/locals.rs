@@ -307,8 +307,10 @@ impl<'t> Search<'_, '_, 't> {
             }
         }
         if member {
-            self.next
-                .extend(asks.features.keys().map(|f| (i, Some(*f))));
+            // In order: with too few steps the search ends on the way.
+            let mut features: Vec<&str> = asks.features.keys().copied().collect();
+            features.sort_unstable();
+            self.next.extend(features.into_iter().map(|f| (i, Some(f))));
         }
         Ok(())
     }

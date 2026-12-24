@@ -1269,6 +1269,102 @@ fn the_build_command_excludes_and_records_the_globs() {
     assert!(!build(&["src/{a"]).status.success(), "an invalid glob");
 }
 
+/// The keys of the hash maps differ from one process to the next, so what
+/// goes by their order does too. The same input gives the same graph, byte for
+/// byte, and what comes from the cache is what is read again.
+#[test]
+fn every_process_builds_the_same_graph() {
+    let mut repo = Repo::new("same");
+    // Names of which one is behind a link and the others are nowhere.
+    let names: Vec<String> = (0..6).map(|i| format!("\"gone{i}\"")).collect();
+    let (gone, app) = (names.join(","), "\"dependencies\":{\"a\":\"1\"}");
+    let npm = format!("{{\"workspaces\":[{gone},\"p/x\"],{app}}}");
+    let locked = format!(
+        "{{\"lockfileVersion\":3,\"packages\":{{\"\":{{{app}}},\
+         \"node_modules/a\":{{\"version\":\"1.2.0\"}}}}}}"
+    );
+    let package = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+    let features: String = (0..20)
+        .map(|i| format!("f{i} = [\"c{i}\", \"f{}\"]\n", (i + 7) % 20))
+        .collect();
+    let optional: String = (0..20)
+        .map(|i| format!("c{i} = {{ path = \"c{i}\", optional = true }}\n"))
+        .collect();
+    let cargo = format!(
+        "{package}[workspace]\nmembers = [{gone}, \"p/x\"]\n\
+         [dependencies]\n{optional}[features]\n{features}"
+    );
+    let crates: Vec<(String, String)> = (0..20)
+        .map(|i| {
+            (
+                format!("cargo/c{i}/Cargo.toml"),
+                package.replace("app", &format!("c{i}")),
+            )
+        })
+        .collect();
+    let cargo_lock = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n";
+    // More than the search for the scopes of a Python lockfile goes through:
+    // what it does not come to depends on where it starts.
+    let declared: Vec<String> = (0..40).map(|i| format!("\"d{i}\"")).collect();
+    let python = format!(
+        "[project]\nname = \"app\"\ndependencies = [{}]\n",
+        declared.join(",")
+    );
+    let uv: String = (0..40)
+        .map(|i| {
+            let deps: String = (0..60)
+                .map(|k| format!("{{ name = \"x{i}-{k}\" }},"))
+                .collect();
+            format!(
+                "[[package]]\nname = \"d{i}\"\nversion = \"1.0\"\ndependencies = [{deps}]\n\
+                 [[package]]\nname = \"x{i}-59\"\nversion = \"1.0\"\n"
+            )
+        })
+        .collect();
+    let mut files: Vec<(&str, &[u8], &str)> = vec![
+        ("100644", b"npm/package.json", &npm),
+        ("100644", b"npm/package-lock.json", &locked),
+        ("120000", b"npm/p", "../elsewhere"),
+        ("100644", b"cargo/Cargo.toml", &cargo),
+        ("100644", b"cargo/Cargo.lock", cargo_lock),
+        ("120000", b"cargo/p", "../elsewhere"),
+        ("100644", b"py/pyproject.toml", &python),
+        ("100644", b"py/uv.lock", &uv),
+    ];
+    files.extend(crates.iter().map(|(p, t)| ("100644", p.as_bytes(), &**t)));
+    repo.pin_entries("refs/heads/main", &files);
+    repo.pin_entries("refs/heads/other", &files);
+    let manifest = repo.root.join("m.json");
+    std::fs::write(&manifest, serde_json::to_vec(&repo.manifest()).unwrap()).unwrap();
+    let build = |n: usize| {
+        let out = repo.root.join(format!("g{n}.db"));
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_lanternfish-deps"))
+            .args([
+                "build",
+                "--all-refs",
+                "--verify-cache-every",
+                "1",
+                "--manifest",
+            ])
+            .arg(&manifest)
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        // The time of the build is in it.
+        let conn = Connection::open(&out).unwrap();
+        let timeless = "UPDATE meta SET value = '' WHERE key = 'built_at'; VACUUM;";
+        conn.execute_batch(timeless).unwrap();
+        drop(conn);
+        std::fs::read(&out).unwrap()
+    };
+    let first = build(0);
+    for n in 1..16 {
+        assert!(build(n) == first, "process {n} built another graph");
+    }
+}
+
 /// A build that fails takes its unfinished file with it. The graph that is
 /// served stays as it is.
 #[test]
@@ -1321,4 +1417,160 @@ fn a_build_leaves_the_unfinished_file_of_another_alone() {
     assert!(!path.exists());
     drop(last);
     assert!(!tmp.exists());
+}
+
+/// A lockfile or a manifest that was not read counts once, whatever kept it
+/// from being read: an answer about indirect packages has it in one place of
+/// its count, and one about direct ones names the manifest and no lockfile.
+#[test]
+fn a_file_that_is_not_read_counts_once() {
+    use lanternfish_deps::facts::{indirect, manifests};
+    const NONE: &str = r#"{"name":"app"}"#;
+    const PY: &str = "[project]\nname = \"p\"\ndependencies = [\"left\"]\n";
+    const UV: &str = "version = 1\n[[package]]\nname = \"left\"\nversion = \"1.0\"\n";
+    type Entry = (&'static str, &'static [u8], &'static str);
+    // The files, the globs, `modules unclaimed locked`, and the manifests.
+    type Case = (
+        &'static [Entry],
+        &'static [&'static str],
+        &'static str,
+        &'static [&'static str],
+    );
+    let cases: &[Case] = &[
+        (&[("100644", b"package.json", NONE)], &[], "0 0 0", &[]),
+        // A lockfile beside a manifest that declares nothing.
+        (
+            &[
+                ("100644", b"package.json", NONE),
+                ("100644", b"yarn.lock", ""),
+            ],
+            &["yarn.lock"],
+            "1 0 1",
+            &[],
+        ),
+        (
+            &[
+                ("100644", b"package.json", NONE),
+                ("120000", b"yarn.lock", "x"),
+            ],
+            &[],
+            "1 0 1",
+            &[],
+        ),
+        // One without a manifest: no parser, the build's own choice, a link,
+        // and a path that is not UTF-8.
+        (&[("100644", b"k/yarn.lock", "")], &["k/**"], "1 1 0", &[]),
+        (&[("120000", b"k/yarn.lock", "x")], &[], "1 1 0", &[]),
+        (&[("100644", b"k\xff/Cargo.lock", "")], &[], "1 1 0", &[]),
+        (&[("120000", b"test/yarn.lock", "x")], &[], "0 0 0", &[]),
+        // A manifest that is a link, alone and beside such a lockfile.
+        (
+            &[("120000", b"package.json", "x")],
+            &[],
+            "1 1 0",
+            &["package.json"],
+        ),
+        (
+            &[
+                ("120000", b"package.json", "x"),
+                ("120000", b"yarn.lock", "x"),
+            ],
+            &[],
+            "1 1 0",
+            &["package.json"],
+        ),
+        // The configuration keeps no manifest from being read.
+        (
+            &[("100644", b"package.json", NONE)],
+            &["package.json"],
+            "0 0 0",
+            &[],
+        ),
+        (
+            &[
+                ("100644", b"pyproject.toml", PY),
+                ("100644", b"uv.lock", UV),
+            ],
+            &[],
+            "0 0 0",
+            &[],
+        ),
+        (
+            &[
+                ("100644", b"pyproject.toml", PY),
+                ("100644", b"uv.lock", UV),
+            ],
+            &["uv.lock"],
+            "1 0 1",
+            &[],
+        ),
+    ];
+    for (i, (files, globs, count, named)) in cases.iter().enumerate() {
+        let mut repo = Repo::new(&format!("once-{i}"));
+        repo.pin_entries("refs/heads/main", files);
+        let conn = build_with_real_readers(&repo, &never(globs));
+        let q = indirect::Query::default();
+        let all = lanternfish_deps::query::Visible::All;
+        let u = indirect::unread(&conn, &q, &all).unwrap();
+        let got = format!("{} {} {}", u.modules, u.unclaimed, u.locked);
+        assert_eq!(got, *count, "case {i}");
+        let found = manifests::unread(&conn, &[q], &all).unwrap().files;
+        let found: Vec<&str> = found.keys().map(|(_, _, path)| path.as_str()).collect();
+        assert_eq!(found, *named, "case {i}");
+    }
+}
+
+/// Two refs that differ by a link, or by a manifest that is not read, do not
+/// share what was parsed: both lists are part of the key of the cache.
+#[test]
+fn what_is_not_read_is_part_of_the_key_of_the_cache() {
+    const ROOT: &str = r#"{"name":"r","workspaces":["p/*"],"dependencies":{"a":"1"}}"#;
+    const OWN: &str = r#"{"lockfileVersion":3,"packages":{
+        "":{"name":"r","workspaces":["p/*"],"dependencies":{"a":"1"}},
+        "node_modules/a":{"version":"1.2.0"}}}"#;
+    let plain: Vec<(&str, &[u8], &str)> = vec![
+        ("100644", b"w/package.json", ROOT),
+        ("100644", b"w/package-lock.json", OWN),
+    ];
+    let with = |entry: (&'static str, &'static [u8], &'static str)| {
+        let mut all = plain.clone();
+        all.push(entry);
+        all
+    };
+    let mut repo = Repo::new("key");
+    repo.pin_entries("refs/heads/a", &plain);
+    repo.pin_entries("refs/heads/b", &with(("120000", b"w/p/x", "../../x")));
+    repo.pin_entries("refs/heads/c", &with(("120000", b"package.json", "x")));
+    let conn = build_with_real_readers(&repo, &opts());
+    let states = rows(
+        &conn,
+        "SELECT s.ref_name, b.roots_state, b.reason FROM bf_lock_module b
+           JOIN module m ON m.id = b.module_id JOIN snapshot s ON s.id = m.snapshot_id
+          ORDER BY s.ref_name",
+    );
+    assert_eq!(
+        states,
+        [
+            "refs/heads/a read -",
+            "refs/heads/b partial declaration_not_compared",
+            "refs/heads/c partial declaration_not_compared",
+        ]
+    );
+}
+
+/// A graph by either side of the merge, or by an older version, is outdated:
+/// its rows and notes lack what the other side reads.
+#[test]
+fn a_graph_of_an_older_resolver_is_outdated() {
+    use lanternfish_deps::facts::store::is_current;
+    let mut repo = Repo::new("older");
+    repo.pin("refs/heads/main", &[("package.json", PKG)]);
+    drop(build_with_real_readers(&repo, &opts()));
+    let conn = Connection::open(repo.root.join("g.db")).unwrap();
+    assert!(is_current(&conn));
+    for old in 5..=11 {
+        let sql = "UPDATE meta SET value = ?1 WHERE key = 'bf_resolver_version'";
+        assert_eq!(conn.execute(sql, [old.to_string()]).unwrap(), 1);
+        assert!(!is_current(&conn), "{old}");
+    }
 }

@@ -64,9 +64,25 @@ pub(crate) fn not_read_below(text: &str) -> Option<String> {
         return None;
     }
     let plain = |p: &&str| !p.contains(['*', '?', '{', '[', '(', '\\']);
-    let parts = text.split('/').filter(|p| !matches!(*p, "" | "."));
-    let start: Vec<&str> = parts.take_while(plain).collect();
+    let parts = way(text);
+    let start: Vec<&str> = parts.into_iter().take_while(plain).collect();
     Some(start.join("/"))
+}
+
+/// The parts of a glob, without those that say nothing. `..` takes back the
+/// one before it, as npm has it. One that leads out of the workspace stays,
+/// and no folder has that name.
+pub(crate) fn way(text: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for part in text.split('/').filter(|p| !matches!(*p, "" | ".")) {
+        match (part, out.last()) {
+            ("..", Some(last)) if *last != ".." => {
+                out.pop();
+            }
+            _ => out.push(part),
+        }
+    }
+    out
 }
 
 /// The folders of a path.
@@ -85,15 +101,19 @@ pub(crate) struct Glob<'g> {
 
 impl<'g> Glob<'g> {
     pub(crate) fn new(text: &'g str) -> Self {
-        let text = text.trim();
-        let parts: Vec<&str> = text
-            .split('/')
-            .filter(|p| !matches!(*p, "" | "."))
-            .collect();
+        Glob::of(way(text.trim()))
+    }
+
+    /// The glob with these parts.
+    pub(crate) fn of(parts: Vec<&'g str>) -> Self {
         Glob {
             fixed: parts.iter().filter(|p| **p != "**").count(),
             parts,
         }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.parts.is_empty()
     }
 
     /// Whether it names the folder with these parts. The workspace's own
@@ -138,7 +158,7 @@ impl<'g> Glob<'g> {
 }
 
 /// `*` and `?` within the name of one folder.
-fn part_matches(part: &str, name: &str, work: &mut Work) -> Result<bool, UsedUp> {
+pub(crate) fn part_matches(part: &str, name: &str, work: &mut Work) -> Result<bool, UsedUp> {
     work.spend(1)?;
     if !part.contains(['*', '?']) {
         return Ok(part == name);
@@ -201,10 +221,10 @@ impl<'g> Selection<'g> {
         let mut out = Selection::default();
         for (at, text) in globs.into_iter().enumerate() {
             let text = text.trim();
-            let (text, names) = match text.strip_prefix('!') {
-                Some(rest) => (rest.trim(), false),
-                None => (text, true),
-            };
+            // `!!` takes back what `!` says.
+            let bare = text.trim_start_matches('!');
+            let names = (text.len() - bare.len()).is_multiple_of(2);
+            let text = bare.trim();
             let glob = Glob::new(text.strip_suffix("/package.json").unwrap_or(text));
             if text.contains(['*', '?']) {
                 out.globs.push((at, glob, names));
@@ -293,6 +313,21 @@ mod tests {
         assert!(!names(&"*/".repeat(100), &"a/".repeat(99)));
     }
 
+    /// What `..` in a glob does.
+    #[test]
+    fn a_glob_can_go_back() {
+        for (glob, path, want) in [
+            ("p/../x", "x", true),
+            ("p/../x", "p/x", false),
+            ("p/q/../../x*", "xy", true),
+            ("../x", "x", false),
+            ("../../x", "x", false),
+        ] {
+            assert_eq!(names(glob, path), want, "{glob} {path}");
+        }
+        assert_eq!(not_read_below("p/../{a,b}"), Some(String::new()));
+    }
+
     #[test]
     fn the_last_glob_that_names_a_folder_decides() {
         for (globs, path, want) in [
@@ -307,6 +342,8 @@ mod tests {
             (&["a/*", "!a/b"], "a/b", false),
             (&["a/b", "!a/b"], "a/b", false),
             (&["!a/b", "a/b"], "a/b", true),
+            (&["!!a/*", "!!!a/b"], "a/c", true),
+            (&["!!a/*", "!!!a/b"], "a/b", false),
             (&["", "."], "", false),
             (&[], "a", false),
         ] {
