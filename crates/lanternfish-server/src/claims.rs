@@ -509,6 +509,14 @@ fn indirect_gap_v(at: &str) -> V {
     )
 }
 
+/// No parser reads Bazel files, so a missing row settles nothing.
+fn no_bazel_v() -> V {
+    V::unv(
+        "model_incomplete",
+        "Bazel files are not read, so the graph has nothing on a Bazel module",
+    )
+}
+
 fn invalid_v(why: &str) -> V {
     V::unv("invalid_claim", format!("invalid claim: {why}"))
 }
@@ -1483,6 +1491,9 @@ impl Call<'_> {
         if !self.coverage {
             return Ok(None);
         }
+        if eco == lanternfish_deps::Ecosystem::Bazel {
+            return Ok(Some(no_bazel_v()));
+        }
         self.charge_graph(1);
         let refs = HashSet::from([(t.id.clone(), t.ref_name.clone())]);
         let q = [indirect::Query {
@@ -2055,6 +2066,9 @@ impl Call<'_> {
         let Ok(c) = parse_coordinate(&s.coordinate) else {
             return Ok(invalid_v("malformed coordinate"));
         };
+        if self.coverage && c.ecosystem == lanternfish_deps::Ecosystem::Bazel {
+            return Ok(no_bazel_v());
+        }
         let vis = self.dvis(t);
         let model = match self.model(t, &vis)? {
             Ok(m) => m,
@@ -2153,6 +2167,9 @@ impl Call<'_> {
         let want = s.exposure.as_deref().unwrap_or("any");
         if !matches!(want, "compile" | "runtime" | "any") {
             return Ok(invalid_v("exposure must be compile, runtime or any"));
+        }
+        if self.coverage && pc.ecosystem == lanternfish_deps::Ecosystem::Bazel {
+            return Ok(no_bazel_v());
         }
         let vis = self.dvis(t);
         let model = match self.model(t, &vis)? {

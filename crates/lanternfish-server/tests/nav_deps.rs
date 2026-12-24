@@ -451,6 +451,11 @@ fn a_scope_that_may_lack_a_repository_says_so() {
 fn gap_specs() -> Vec<RepoSpec> {
     const BROKEN_POM: &str = "<project>\n";
     const BROKEN_NPM: &str = "{\n";
+    const NPM: &str = r#"{"name": "app", "dependencies": {"left": "^1.0.0"}}"#;
+    const NPM_LOCK: &str = r#"{"name": "app", "lockfileVersion": 3, "packages": {"": {"name": "app", "dependencies": {"left": "^1.0.0"}}, "node_modules/left": {"version": "1.0.0", "dependencies": {"deep": "1"}}, "node_modules/deep": {"version": "1.0.0"}}}"#;
+    const YARN: &str = "left@^1.0.0:\n  version \"1.0.0\"\n";
+    const PY: &str = "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n";
+    const UV: &str = "version = 1\n\n[[package]]\nname = \"left\"\nversion = \"1.0.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n";
     let whole = |a: &str| ("pom.xml", pom("org.k", a, &[]));
     let one = |id: &'static str, mut files: Vec<(&'static str, String)>| -> RepoSpec {
         files.push(("src/A.java", "class A { void render() {} }\n".into()));
@@ -473,6 +478,55 @@ fn gap_specs() -> Vec<RepoSpec> {
         one(
             "g/lib-broken",
             vec![whole("lb"), ("web/package.json", BROKEN_NPM.into())],
+        ),
+        // Only its lockfile, which is not read in full, lists `deep`.
+        one(
+            "g/npm-lock",
+            vec![
+                ("package.json", NPM.into()),
+                ("package-lock.json", NPM_LOCK.into()),
+            ],
+        ),
+        one("g/npm-no-lock", vec![("package.json", NPM.into())]),
+        // Nothing claims this one.
+        one(
+            "g/lone-lock",
+            vec![whole("ll"), ("js/yarn.lock", YARN.into())],
+        ),
+        one(
+            "g/pdm",
+            vec![("pyproject.toml", PY.into()), ("pdm.lock", String::new())],
+        ),
+        one(
+            "g/uv-new",
+            vec![
+                ("pyproject.toml", PY.into()),
+                ("uv.lock", UV.replace("= 1", "= 9")),
+            ],
+        ),
+        one(
+            "g/uv",
+            vec![("pyproject.toml", PY.into()), ("uv.lock", UV.into())],
+        ),
+        (
+            "g/hidden-lock",
+            "main",
+            vec![
+                (
+                    "main",
+                    vec![
+                        whole("hl"),
+                        ("src/A.java", "class A { void render() {} }\n".into()),
+                    ],
+                ),
+                (
+                    "secret",
+                    vec![
+                        ("package.json", NPM.into()),
+                        ("package-lock.json", NPM_LOCK.into()),
+                    ],
+                ),
+            ],
         ),
         one(
             "g/lib-broken-test",
@@ -589,6 +643,43 @@ fn each_reason_for_a_short_scope_is_given() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A lockfile that is not read in full lists packages whose repository the
+/// scope `deps_of_repo` lacks. What no lockfile lists is not in question, and
+/// neither is a lockfile of a ref that the caller cannot see.
+#[test]
+fn a_scope_says_which_lockfiles_it_does_not_rest_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = make_corpus(&dir.path().join("mirrors"), "navlocks", gap_specs());
+    let all = side(&m, &dir.path().join("all"));
+    for (scope, repo, want) in [
+        ("deps_of_repo", "g/npm-lock", Some("npm 1")),
+        ("deps_of_repo", "g/lone-lock", Some("npm 1")),
+        ("deps_of_repo", "g/pdm", Some("pypi 1")),
+        ("deps_of_repo", "g/uv-new", Some("pypi 1")),
+        ("deps_of_repo", "g/uv", None),
+        ("deps_of_repo", "g/npm-no-lock", None),
+        ("deps_of_repo", "g/hidden-lock@refs/heads/main", None),
+        ("deps_of_repo", "g/hidden-lock", Some("npm 1")),
+        // It takes the declared dependencies of the others only.
+        ("dependents", "g/npm-lock", None),
+    ] {
+        let at = ManualClock::fixed().now();
+        let vis = RefSetVisibility::from_rules([("bob", &[repo][..])], at).unwrap();
+        let c = core(&all, Arc::new(vis), Arm::Full);
+        let id = repo.split('@').next().unwrap();
+        let args = json!({"symbol": "render", "scope": scope, "repo": id});
+        let a = answer(&c, "bob", "lf_nav_references", &args);
+        let (reasons, hint) = said(&a);
+        match want {
+            Some(n) => {
+                assert_eq!(reasons, ["indirect_not_read"], "{repo}: {a}");
+                assert!(hint.contains(&format!("({n})")), "{repo}: {hint}");
+            }
+            None => assert!(reasons.is_empty(), "{repo}: {a}"),
+        }
+    }
 }
 
 /// A graph of an older version lacks notes, so a scope from it may lack a

@@ -78,8 +78,12 @@ use crate::version::Version;
 /// Cargo package or an npm package is the one that the tool finds, so a
 /// package can move to another one, and its versions with it; and a lockfile
 /// that the build was told not to read is noted. That was made beside 6 to
-/// 11 and still wrote 5, so no graph with a lower number has all of it.
-pub const RESOLVER_VERSION: &str = "12";
+/// 11 and still wrote 5, so no graph with a lower number has all of it. 13: a
+/// Python package that comes from a URL or a path says so with its version, a
+/// `replace` counts for an `// indirect` requirement too, a lockfile in a
+/// format of a version that is not known is not read, and a `Pipfile` is
+/// noted.
+pub const RESOLVER_VERSION: &str = "13";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

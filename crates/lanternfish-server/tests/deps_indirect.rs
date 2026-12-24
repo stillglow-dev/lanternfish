@@ -87,7 +87,31 @@ dependencies = [
 "#;
 const GO_MOD: &str = "module example.com/app\n\ngo 1.21\n\nrequire example.com/left v1.0.0\n\nrequire example.com/deep v4.17.0 // indirect\n";
 const GO_MOD_OLD: &str = "module example.com/app\n\ngo 1.16\n\nrequire example.com/left v1.0.0\n";
-const PYPROJECT: &str = "[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"left>=1\"]\n";
+const PYPROJECT: &str =
+    "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"left>=1\"]\n";
+/// What `hatchling` needs is in no lockfile that does not list it.
+const PYPROJECT_BUILT: &str = "[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"left>=1\"]\n";
+const UV_LOCK_HATCHLING: &str = r#"version = 1
+
+[[package]]
+name = "deep"
+version = "4.17.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "hatchling"
+version = "1.27.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "left"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+"#;
+const UV_LOCK_NEW: &str = "version = 2\n\n[[package]]\nname = \"left\"\nversion = \"1.0.0\"\n";
+const POETRY_LOCK_NEW: &str =
+    "[[package]]\nname = \"left\"\nversion = \"1.0.0\"\n\n[metadata]\nlock-version = \"3.0\"\n";
+const NUGET_LOCK_NEW: &str = r#"{"version": 3, "net8.0": {"framework": "net8.0", "dependencies": {"Left": {"type": "Direct", "resolved": "1.0.0"}}}}"#;
 const UV_LOCK: &str = r#"version = 1
 requires-python = ">=3.9"
 
@@ -467,6 +491,66 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         &[("pyproject.toml", PYPROJECT), ("uv.lock", UV_LOCK)],
         Read,
     ),
+    // A lockfile does not record what the build requirements pull in, unless
+    // it lists them for another reason.
+    (
+        "n/uv-build",
+        "pypi:deep",
+        &[("pyproject.toml", PYPROJECT_BUILT), ("uv.lock", UV_LOCK)],
+        Partial(1),
+    ),
+    (
+        "n/uv-build-listed",
+        "pypi:deep",
+        &[
+            ("pyproject.toml", PYPROJECT_BUILT),
+            ("uv.lock", UV_LOCK_HATCHLING),
+        ],
+        Read,
+    ),
+    // Formats of a version that is not known.
+    (
+        "n/uv-new",
+        "pypi:deep",
+        &[("pyproject.toml", PYPROJECT), ("uv.lock", UV_LOCK_NEW)],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
+    (
+        "n/poetry-new",
+        "pypi:deep",
+        &[
+            ("pyproject.toml", POETRY_PROJECT),
+            ("poetry.lock", POETRY_LOCK_NEW),
+        ],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
+    (
+        "n/nuget-new",
+        "nuget:deep",
+        &[
+            ("App.csproj", CSPROJ),
+            ("packages.lock.json", NUGET_LOCK_NEW),
+        ],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
+    (
+        "n/pipfile",
+        "pypi:deep",
+        &[
+            ("Pipfile", "[packages]\nleft = \"*\"\n"),
+            ("Pipfile.lock", "{}"),
+        ],
+        Unclaimed(1),
+    ),
     (
         "n/poetry",
         "pypi:deep",
@@ -826,7 +910,7 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         &[
             (
                 "pyproject.toml",
-                "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"left>=1; python_version >= '3.9'\"]\n\n[project.optional-dependencies]\nall = [\"app[x]\"]\nx = [\"left\"]\n\n[dependency-groups]\ndev = [\"deep\"]\n",
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"left>=1; python_version >= '3.9'\"]\n\n[project.optional-dependencies]\nall = [\"app[x]\"]\nx = [\"left\"]\n\n[dependency-groups]\ndev = [\"deep\"]\n",
             ),
             ("setup.py", "from setuptools import setup\n\nsetup()\n"),
             ("uv.lock", UV_LOCK),
@@ -2000,6 +2084,12 @@ cases! {
     go_mod_with_no_require_misses_nothing: "n/go-none",
     go_work_member_is_disclosed: "n/go-work",
     uv_lock_is_read_in_full: "n/uv",
+    a_uv_lock_beside_build_requirements_is_disclosed: "n/uv-build",
+    a_uv_lock_that_lists_the_build_requirements_is_read_in_full: "n/uv-build-listed",
+    a_uv_lock_of_an_unknown_format_is_disclosed: "n/uv-new",
+    a_poetry_lock_of_an_unknown_format_is_disclosed: "n/poetry-new",
+    a_nuget_lock_of_an_unknown_format_is_disclosed: "n/nuget-new",
+    a_lone_pipfile_is_disclosed: "n/pipfile",
     poetry_lock_is_read_in_full: "n/poetry",
     a_cut_poetry_lock_is_disclosed: "n/poetry-cut",
     compiled_requirements_are_read_in_full: "n/pip-compiled",
@@ -2180,6 +2270,7 @@ fn broken_manifests(repo: &str) -> u64 {
 fn computed_files(repo: &str) -> u64 {
     match repo {
         "n/setup-computed"
+        | "n/pipfile"
         | "n/setup-build"
         | "n/setup-compiled"
         | "n/py-dynamic"
