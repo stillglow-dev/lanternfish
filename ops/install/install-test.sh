@@ -2369,8 +2369,11 @@ suite_signals() {
   truth "[$SH] ... which the first removes itself (exit $rc, wanted 143)" "$([ "$rc" = 143 ] && clean; echo $?)"
   # --- the output is gone when the signal comes: the cleanup is done all
   # the same, and the exit status is the signal's. KIND SIG: pipe (its
-  # reader has ended, as tee does at a Ctrl-C), full (a full disk; where
-  # there is a /dev/full), tty (the terminal is closed, which sends the HUP)
+  # reader has ended, as tee does at a Ctrl-C), shut (every write fails, with
+  # no signal, as on a full disk: standard output is open for reading only),
+  # full (the same with a full disk's own error; an extra where there is a
+  # /dev/full, which macOS has not), tty (the terminal is closed, which sends
+  # the HUP)
   [ -p "$TMP/fifo" ] || mkfifo "$TMP/fifo"
   gone_start() { # KIND FD_X=Y...: starts it with that output
     local kind="$1"
@@ -2379,6 +2382,7 @@ suite_signals() {
     outf="$TMP/int.out" via=()
     case "$kind" in
       pipe) cat "$TMP/fifo" >"$TMP/int.out" & r=$!; outf="$TMP/fifo" ;;
+      shut) via=(/bin/sh -c 'exec "$@" 1</dev/null 2>&1' sh) ;;
       full) outf=/dev/full ;;
       tty) via=(python3 -I "$TMP/pty.py" "$TMP/hangup") ;;
     esac
@@ -2387,16 +2391,17 @@ suite_signals() {
   local gs=good gto=group
   noreader() { kill -KILL "$r" 2>/dev/null || true; wait "$r" 2>/dev/null || true; }
   local r
-  for x in "pipe INT 130" "pipe TERM 143" "pipe HUP 129" "full TERM 143" "tty HUP 129"; do
+  local full=()
+  [ ! -c /dev/full ] || full=("full TERM 143")
+  for x in "pipe INT 130" "pipe TERM 143" "pipe HUP 129" "shut TERM 143" ${full[@]+"${full[@]}"} "tty HUP 129"; do
     read -r k s w <<<"$x"
-    [ "$k" != full ] || [ -c /dev/full ] || { echo "skip [$SH] $k: no /dev/full here"; continue; }
     for g in building:FD_BUILD_SLEEP=30 running:FD_RUN_SLEEP=30 held:FD_HOLD=ask; do
       gone_start "$k" "${g#*:}"
       await test -e "$(E)/${g%%:*}" || true
       sleep 0.3
       case "$k" in
         pipe) noreader; sgn "$s" ;;
-        full) sgn "$s" ;;
+        shut | full) sgn "$s" ;;
         tty) : >"$TMP/hangup"; sleep 0.5 ;;
       esac
       : >"$(E)/release"
