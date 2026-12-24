@@ -42,6 +42,7 @@ use std::sync::{Arc, Mutex};
 use lanternfish_deps::Scope as DepScope;
 use lanternfish_deps::facts::indirect;
 use lanternfish_deps::facts::serve as facts;
+use lanternfish_deps::facts::store::{OTHER_BUILD_FACTS, build_facts_missing};
 use lanternfish_deps::query::{self, Filters, IMPACT_DEFAULT_SCOPES, Visible, parse_coordinate};
 use lanternfish_deps::version::parse_query_range;
 use rusqlite::Connection;
@@ -138,6 +139,12 @@ impl DepsDb {
         Ok(DepsDb {
             conn: Arc::new(Mutex::new(lanternfish_deps::store::open_read_only(path)?)),
         })
+    }
+
+    /// Why the graph has no build facts to answer from, if it has none.
+    pub fn build_facts_missing(&self) -> Option<&'static str> {
+        let conn = self.conn.lock().ok()?;
+        build_facts_missing(&conn)
     }
 
     pub(crate) fn with<T>(
@@ -755,6 +762,19 @@ pub(crate) fn uncovered_refs(
     Ok(out)
 }
 
+/// The `build_facts_not_computed` shortfall of an answer that build facts are
+/// part of, on a graph whose build facts another version made. It is a
+/// property of the graph: every caller gets the same entry.
+fn other_build_facts_skip(conn: &Connection) -> Option<Skipped> {
+    let why = build_facts_missing(conn).filter(|w| *w == OTHER_BUILD_FACTS)?;
+    Some(Skipped::new(
+        "build_facts_not_computed",
+        SkipScope::default(),
+        "search_code",
+        why.to_string(),
+    ))
+}
+
 /// The aggregate `no_dep_graph` shortfall for `n` visible refs the graph
 /// does not cover. It has no scope: every graph tool's answer draws on
 /// the whole view (`dependent_repos`, how an edge resolved).
@@ -1352,6 +1372,18 @@ pub(crate) fn graph(
             || core.toolset().arm().is_frozen_deps(),
         "A7: a live union/followup arm would count no_dep_graph twice"
     );
+    let with_facts = matches!(
+        tool,
+        "lf_deps_dependents"
+            | "lf_deps_dependencies"
+            | "lf_deps_build_facts"
+            | "lf_deps_resolved_versions"
+    );
+    if with_facts && !core.toolset().arm().is_frozen_deps() {
+        let other = db.with(|conn| Ok(other_build_facts_skip(conn)))?;
+        incomplete |= other.is_some();
+        skipped.extend(other);
+    }
     if from_graph && !core.toolset().arm().is_frozen_deps() {
         let ctx = pinned
             .or(owned.as_ref())

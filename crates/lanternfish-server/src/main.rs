@@ -184,6 +184,9 @@ impl SurfaceArgs {
             .as_deref()
             .map(|p| DepsDb::open(p).with_context(|| format!("deps db {}", p.display())))
             .transpose()?;
+        if let Some(why) = deps.as_ref().and_then(DepsDb::build_facts_missing) {
+            eprintln!("warn deps_build_facts: build facts not_computed: {why}");
+        }
         let toolset = Toolset::new(self.arm, deps)?
             .with_nav(self.nav)?
             .with_history(self.history)?;

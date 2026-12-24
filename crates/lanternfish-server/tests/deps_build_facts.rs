@@ -1181,3 +1181,96 @@ fn values_for_restricted_principals() {
     let (v, _, _) = x_of(&a, "carol", "m/app2");
     assert_eq!(v, json!("1.1.11"));
 }
+
+/// The same data with build facts of another version.
+fn of_another_version(side: &Side, name: &str) -> Side {
+    let graph = fixture().dir.join(name);
+    std::fs::copy(&side.graph, &graph).unwrap();
+    let conn = rusqlite::Connection::open(&graph).unwrap();
+    let sql = "UPDATE meta SET value = '5' WHERE key = 'bf_resolver_version'";
+    assert_eq!(conn.execute(sql, []).unwrap(), 1);
+    Side {
+        snap: side.snap.clone(),
+        graph,
+    }
+}
+
+/// A graph of another version answers without its build facts and says why,
+/// in the same words to every caller, and hidden repositories read as absent
+/// ones there too.
+#[test]
+fn a_graph_of_another_version_is_not_computed_for_every_caller() {
+    let f = fixture();
+    let old = of_another_version(f.full(), "old-full.db");
+    let old_bob = of_another_version(f.bob(), "old-bob.db");
+    let why = DepsDb::open(&old.graph).unwrap().build_facts_missing();
+    let why = why.expect("facts of another version");
+    assert!(why.contains("build it again"), "{why}");
+    assert_eq!(
+        DepsDb::open(&f.full().graph).unwrap().build_facts_missing(),
+        None
+    );
+
+    let bob = Principal::user("bob");
+    let a = restricted_core(&old, &[("bob", BOB)]);
+    let r = open_core(&old_bob);
+    let calls = battery();
+    let on_a = run(&a, &bob, &calls);
+    assert_eq!(normalize(&on_a), normalize(&run(&r, &bob, &calls)));
+    taint_scan("bob", &on_a, &calls, BOB_TAINT);
+
+    let all = open_core(&old);
+    let mut hints = std::collections::BTreeSet::new();
+    for (core, who) in [(&a, "bob"), (&all, "root")] {
+        for (tool, args) in [
+            (
+                "lf_deps_dependents",
+                json!({"coordinate": "maven:org.ex:x"}),
+            ),
+            ("lf_deps_dependencies", json!({"repo": "m/app4"})),
+            ("lf_deps_build_facts", json!({"repo": "m/app4"})),
+            (
+                "lf_deps_resolved_versions",
+                json!({"coordinate": "maven:org.ex:x", "range": "[1.0,2.0)"}),
+            ),
+        ] {
+            let got = answer(core, &Principal::user(who), tool, &args);
+            assert_eq!(got["ok"]["complete"], json!(false), "{tool} {got}");
+            let skipped = got["ok"]["skipped"].as_array().unwrap();
+            let entry: Vec<&Value> = skipped
+                .iter()
+                .filter(|s| s["reason"] == json!("build_facts_not_computed"))
+                .collect();
+            assert_eq!(entry.len(), 1, "{tool} {got}");
+            hints.insert(entry[0].to_string());
+            let text = got["text"].as_str().unwrap();
+            assert!(text.contains(why), "{tool} {text}");
+            let results = &got["ok"]["results"];
+            if results.get("computed").is_some() {
+                assert_eq!(results["computed"], json!(false), "{tool}");
+                assert_eq!(results["not_computed"], json!(why), "{tool}");
+            }
+            assert!(!got.to_string().contains("\"resolved\":"), "{tool} {got}");
+        }
+    }
+    assert_eq!(hints.len(), 1, "{hints:?}");
+    // No claim about a built version is settled by it.
+    for (core, who) in [(&a, "bob"), (&all, "root")] {
+        let subject = json!({"coordinate": "maven:org.ex:x", "range": "[1.0,9.0)"});
+        let claim = json!({"kind": "resolved_version_in_range", "repo": "m/app4",
+            "subject": subject});
+        let args = json!({"claims": [claim]});
+        let got = answer(core, &Principal::user(who), "verify_claims", &args);
+        let v = &got["ok"]["results"][0];
+        assert_eq!(v["verdict"], json!("unverifiable"), "{got}");
+        assert!(got.to_string().contains(why), "{got}");
+    }
+
+    // On a graph of this version nothing of it is said.
+    let now = open_core(f.full());
+    for (tool, args) in &calls {
+        let got = answer(&now, &Principal::user("root"), tool, args).to_string();
+        assert!(!got.contains("not_computed\":\"the graph"), "{tool} {got}");
+        assert!(!got.contains("build_facts_not_computed"), "{tool} {got}");
+    }
+}
