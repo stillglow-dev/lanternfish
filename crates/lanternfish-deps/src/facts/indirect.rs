@@ -44,7 +44,9 @@ use crate::model::{
     Ecosystem, ModuleRole, computed_name, normalize_name, not_in_full, unclaimed_lock,
 };
 use crate::parser::{basename, classify_role, dirname, ups};
-use crate::python_dotnet::{is_dotnet_file, is_msbuild_project, is_requirements, py_module_dir};
+use crate::python_dotnet::{
+    is_dotnet_file, is_msbuild_project, is_nuget_lock, is_requirements, is_user_file, py_module_dir,
+};
 use crate::query::{self, Visible};
 use crate::work::step;
 
@@ -141,6 +143,7 @@ pub(super) fn is_module_file(path: &str) -> bool {
         basename(path),
         "package.json" | "go.mod" | "Cargo.toml" | "pom.xml" | "build.gradle" | "build.gradle.kts"
     ) || is_msbuild_project(path)
+        || is_user_file(path)
 }
 
 /// The folder of the module a file belongs to.
@@ -167,7 +170,7 @@ pub(super) fn is_lockfile(eco: Ecosystem, path: &str) -> bool {
         ),
         Ecosystem::Cargo => b == "Cargo.lock",
         Ecosystem::Pypi => matches!(b, "uv.lock" | "poetry.lock" | "pdm.lock" | "Pipfile.lock"),
-        Ecosystem::Nuget => b == "packages.lock.json",
+        Ecosystem::Nuget => is_nuget_lock(path),
         _ => false,
     }
 }
@@ -798,7 +801,7 @@ fn nuget_locked(
             return covers(conn, shared, m, mods, p, |_| true);
         }
     }
-    let config = |p: &str| basename(p) == "packages.config";
+    let config = |p: &str| basename(p).eq_ignore_ascii_case("packages.config");
     let unnamed = notes.unnamed.any_of(m);
     Ok(!unnamed
         && files.keys().any(|p| config(p))

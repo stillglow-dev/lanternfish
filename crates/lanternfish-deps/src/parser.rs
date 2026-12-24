@@ -227,6 +227,10 @@ pub struct Limits {
     pub max_nesting: usize,
     /// Deepest property interpolation / include / parent chain.
     pub max_indirection: usize,
+    /// Most steps to evaluate the MSBuild projects or npm packages of one
+    /// snapshot. Many of them can share a file, and a short text can stand
+    /// for a long one. What is left out is noted.
+    pub max_steps: usize,
 }
 
 impl Limits {
@@ -240,6 +244,7 @@ impl Limits {
         max_facts_per_file: 100_000,
         max_nesting: 64,
         max_indirection: 16,
+        max_steps: 100_000_000,
     };
 
     /// The size cap for `kind`.

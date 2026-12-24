@@ -73,7 +73,10 @@ use crate::version::Version;
 /// `version { ... }` block is read; a value of a POM that a profile,
 /// another version of a parent or a second entry can change is not certain,
 /// and a BOM is read with its own properties.
-pub const RESOLVER_VERSION: &str = "11";
+/// 12: F# projects have the packages that the SDK adds, a note on an imported
+/// file is one on the project too, files are read whatever the case of their
+/// names, and `npm:2` is the package `2`.
+pub const RESOLVER_VERSION: &str = "12";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

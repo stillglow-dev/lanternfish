@@ -215,24 +215,25 @@ pub struct EcoInput {
 
 /// Whether the facts pass wants this file among a non-JVM group's files.
 pub fn wants(path: &str) -> bool {
-    matches!(
-        basename(path),
-        "go.mod"
-            | "go.work"
-            | "go.sum"
-            | "package.json"
-            | "pnpm-workspace.yaml"
-            | "Cargo.toml"
-            | "packages.lock.json"
-            | "package-lock.json"
-            | "npm-shrinkwrap.json"
-            | "pnpm-lock.yaml"
-            | "yarn.lock"
-            | "Cargo.lock"
-            | "poetry.lock"
-            | "uv.lock"
-            | "pyproject.toml"
-    ) || (path.ends_with(".txt") && path.contains("require"))
+    crate::python_dotnet::is_nuget_lock(path)
+        || matches!(
+            basename(path),
+            "go.mod"
+                | "go.work"
+                | "go.sum"
+                | "package.json"
+                | "pnpm-workspace.yaml"
+                | "Cargo.toml"
+                | "package-lock.json"
+                | "npm-shrinkwrap.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "Cargo.lock"
+                | "poetry.lock"
+                | "uv.lock"
+                | "pyproject.toml"
+        )
+        || (path.ends_with(".txt") && path.contains("require"))
 }
 
 /// Files the facts pass reads that no parser selects: every `go.sum`
@@ -328,7 +329,10 @@ impl EcoInput {
             .map(|f| (dirname(&f.path), f))
             .collect();
         for f in files {
-            let b = basename(&f.path);
+            let b = match crate::python_dotnet::is_nuget_lock(&f.path) {
+                true => "packages.lock.json",
+                false => basename(&f.path),
+            };
             let eco = match b {
                 "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "yarn.lock" => {
                     Some(Ecosystem::Npm)
@@ -1726,6 +1730,9 @@ fn module_facts(
         let mut hops = vec![Hop::new("declares", cite(&d.provenance))];
         let mut notes: BTreeSet<String> = BTreeSet::new();
         let mut label = source_label(d).to_string();
+        // `npm:2` of the package `2` says nothing of its version.
+        let named = raw.and_then(|r| r.strip_prefix("npm:")) == Some(name);
+        let raw = raw.map(|r| if e == Ecosystem::Npm && named { "*" } else { r });
         let mut dv = decl_value(e, raw, gexact);
 
         // NuGet: a condition that is not evaluated decides whether the row
