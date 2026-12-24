@@ -373,13 +373,6 @@ const CUT_DIFF: u64 = 0;
 /// verified bytes, classified occurrences (navigation), git's output bytes
 /// (commit search) or the size of a diff ([`CUT_DIFF`]).
 fn core(q: &Question, l: &Limits) -> Core {
-    let toolset = if q.arm == Arm::Default {
-        let t = Toolset::default().with_nav(true).unwrap();
-        t.with_history(true).unwrap()
-    } else {
-        let deps = q.arm.has_deps().then(|| DepsDb::open(&fx().graph).unwrap());
-        Toolset::new(q.arm, deps).unwrap()
-    };
     let mut budgets = Budgets::default();
     let mut history = HistoryConfig::default();
     let mut diff: Option<Arc<dyn RevisionDiff>> = None;
@@ -402,6 +395,23 @@ fn core(q: &Question, l: &Limits) -> Core {
             }
         }
     }
+    core_with(q, budgets, history, diff)
+}
+
+/// A server for `q` with just these limits.
+fn core_with(
+    q: &Question,
+    budgets: Budgets,
+    history: HistoryConfig,
+    diff: Option<Arc<dyn RevisionDiff>>,
+) -> Core {
+    let toolset = if q.arm == Arm::Default {
+        let t = Toolset::default().with_nav(true).unwrap();
+        t.with_history(true).unwrap()
+    } else {
+        let deps = q.arm.has_deps().then(|| DepsDb::open(&fx().graph).unwrap());
+        Toolset::new(q.arm, deps).unwrap()
+    };
     Core::with_config(
         Arc::new(StaticSource::new(fx().snap.clone())),
         Arc::new(AllVisible::new(ManualClock::fixed().now())),
@@ -1015,6 +1025,56 @@ fn a_budget_page_that_the_caps_end_does_not_name_k() {
     );
     assert_eq!(also.remove(2), json!(["k_limit"]));
     assert!(also.len() > 2 && also.iter().all(|a| *a == cap), "{also:?}");
+}
+
+/// A page that the listing budget stopped has no cursor, so whatever `k` kept
+/// from it the caller does not get: a page that `k` and the caps cut as well
+/// names all three.
+#[test]
+fn a_page_without_a_cursor_names_k_beside_the_caps() {
+    let q = Question::new(
+        "search_code",
+        Arm::Default,
+        json!({"query": "needle", "scope": {"path": "src/**"}}),
+    );
+    let mut cut_by_all = 0;
+    for listing in [1, 5, 12] {
+        let ask = |l: &Limits| {
+            let budgets = Budgets {
+                listing_entries: listing,
+                response_bytes: l.bytes.unwrap_or(Budgets::default().response_bytes),
+                ..Budgets::default()
+            };
+            let c = core_with(&q, budgets, HistoryConfig::default(), None);
+            call(&c, q.tool, &q.under(l)).structured
+        };
+        let found = q.rows(&ask(&Limits::default()));
+        assert!(found.len() > 8, "more than any k: {found:?}");
+        for k in 1..=8 {
+            for bytes in (300..=1000).step_by(50) {
+                let l = Limits {
+                    k: Some(k),
+                    bytes: Some(bytes),
+                    ..Limits::default()
+                };
+                let e = ask(&l);
+                let at = format!("listing_entries {listing}, {l:?}\n{e}");
+                let rows = q.rows(&e);
+                assert_eq!(rows, found[..rows.len()], "{at}");
+                assert_eq!(e["truncation_reason"]["kind"], "budget", "{at}");
+                assert_eq!(e["complete"], json!(false), "{at}");
+                assert!(cursor(&e).is_none(), "{at}");
+                let also = if rows.len() < k as usize {
+                    cut_by_all += 1;
+                    json!(["k_limit", "cap"])
+                } else {
+                    json!(["k_limit"])
+                };
+                assert_eq!(e["truncation_reason"]["also"], also, "{at}");
+            }
+        }
+    }
+    assert!(cut_by_all > 100, "{cut_by_all}");
 }
 
 /// A commit-search page is filled before the commits that git could not

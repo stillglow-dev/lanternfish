@@ -415,6 +415,133 @@ fn a_build_that_is_stopped_publishes_nothing() {
     assert_eq!(fx.status.lock().unwrap().builds_failed, 0);
 }
 
+/// A stop that comes just before the builder would start: it does not, and
+/// nothing is made for it.
+#[test]
+fn a_stop_before_the_builder_starts_none() {
+    let _log = log_sink::shared();
+    let fx = Fx::new();
+    fx.publish();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (flag, dir) = (stop.clone(), fx.dir());
+    let h = Host::with_free_space(
+        &config(&fx.root, ""),
+        fx.builder("test-1"),
+        // The last thing that is looked at.
+        Box::new(move |_| {
+            assert!(!dir.join("build").exists());
+            flag.store(true, Ordering::SeqCst);
+            Some(u64::MAX)
+        }),
+    )
+    .unwrap();
+    assert_eq!(h.run_once(&fx.status, &stop), Outcome::Stopped);
+    assert_eq!(fx.builds(), 0, "a builder was started");
+    assert_eq!(fx.files(), ["lock"]);
+    stop.store(false, Ordering::SeqCst);
+    assert!(matches!(fx.wake(&fx.host("")), Outcome::Built(_)));
+}
+
+/// What a build leaves because of a stop is no failure of the clean-up, and
+/// goes at the next start.
+#[test]
+fn a_stop_leaves_the_rest_to_the_next_start() {
+    let _log = log_sink::alone();
+    use lanternfish_daemon::log;
+    let fx = Fx::new();
+    fx.publish();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let h = fx.host_of(With(move |input: &BuildInput<'_>| {
+        std::fs::write(input.out_dir.join("part"), "part").unwrap();
+        flag.store(true, Ordering::SeqCst);
+    }));
+    log::hold();
+    assert_eq!(h.run_once(&fx.status, &stop), Outcome::Stopped);
+    let said = log::take_held().join("\n");
+    assert!(!said.contains("deps_cleanup_failed"), "{said}");
+    assert!(fx.dir().join("build/part").exists(), "not after a stop");
+    assert_eq!(fx.wake(&fx.host_with("", "test-1", 0)), Outcome::DiskFloor);
+    assert_eq!(fx.files(), ["lock"]);
+}
+
+/// Builds with a function.
+struct Makes<F>(F);
+
+impl<F: Fn(&BuildInput<'_>) -> Result<PathBuf> + Send> GraphBuilder for Makes<F> {
+    fn format(&self) -> &str {
+        "test-1"
+    }
+    fn build(&self, input: &BuildInput<'_>) -> Result<PathBuf> {
+        (self.0)(input)
+    }
+}
+
+/// A builder that uses SQLite, which wants a path: whenever `build/` or `deps/`
+/// is swapped, nothing is written to what takes the place.
+#[test]
+fn sqlite_writes_only_to_the_directory_it_was_given() {
+    use rusqlite::{Connection, OpenFlags};
+    let _log = log_sink::shared();
+    for (swapped, before) in [
+        (None, true),
+        (Some("build"), true),
+        (Some("build"), false),
+        (Some(""), true),
+        (Some(""), false),
+    ] {
+        for link in [true, false] {
+            let what = format!("{swapped:?}, before the opening: {before}, link: {link}");
+            let fx = Fx::new();
+            fx.publish();
+            let theirs = fx.root.join("theirs");
+            std::fs::create_dir_all(theirs.join("build")).unwrap();
+            let (dir, aside, to) = (fx.dir(), fx.root.join("aside"), theirs.clone());
+            let swap = move || {
+                let Some(at) = swapped else { return };
+                let (p, to) = (dir.join(at), to.join(at));
+                std::fs::rename(&p, &aside).unwrap();
+                match link {
+                    true => symlink(&to, &p).unwrap(),
+                    false => std::fs::create_dir_all(p.join("build")).unwrap(),
+                }
+            };
+            let h = fx.host_of(Makes(move |input: &BuildInput<'_>| {
+                let (_, p) = input.new_file()?;
+                if before {
+                    swap();
+                }
+                let db = Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+                db.pragma_update(None, "journal_mode", "MEMORY")?;
+                db.pragma_update(None, "temp_store", "MEMORY")?;
+                if !before {
+                    swap();
+                }
+                db.execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (7);")?;
+                db.close().map_err(|(_, e)| e)?;
+                Ok(p)
+            }));
+            let out = fx.wake(&h);
+            let count = |p: &Path| std::fs::read_dir(p).unwrap().count();
+            assert_eq!(count(&theirs), 1, "{what}");
+            assert_eq!(count(&theirs.join("build")), 0, "{what}");
+            if swapped == Some("") && !link {
+                assert_eq!(count(&fx.dir().join("build")), 0, "{what}");
+            }
+            // `build/` may be swapped once the file is open: it is still ours.
+            if swapped.is_none() || (swapped == Some("build") && !before) {
+                assert!(matches!(out, Outcome::Built(_)), "{what}: {out:?}");
+                let graph = fx.dir().join(fx.current().unwrap().file);
+                let db = Connection::open(graph).unwrap();
+                let x: i64 = db.query_row("SELECT x FROM t", [], |r| r.get(0)).unwrap();
+                assert_eq!(x, 7, "{what}");
+            } else {
+                assert!(matches!(out, Outcome::Failed(_)), "{what}: {out:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn no_build_under_the_disk_floor() {
     let _log = log_sink::shared();
@@ -1239,6 +1366,27 @@ fn what_cannot_be_removed_keeps_nothing_else() {
     assert!((2 << 20..3 << 20).contains(&bytes), "{bytes}");
     assert!(matches!(fx.wake(&fx.host("")), Outcome::Failed(_)));
     assert!(!fx.dir().join("build/out").exists());
+    assert!(elsewhere.join("x").exists());
+    // And deeper than there are folders open at a time: only the way there
+    // stays.
+    let more = fx.dir().join("build/more");
+    let st = std::process::Command::new("umount").arg(&more).status();
+    assert!(st.unwrap().success());
+    std::fs::remove_dir_all(&more).unwrap();
+    let deep = (0..20).fold(fx.dir().join("build"), |p, _| p.join("d"));
+    std::fs::create_dir_all(&deep).unwrap();
+    for p in deep.ancestors().take(20) {
+        std::fs::write(p.join("a"), "left").unwrap();
+        std::fs::create_dir_all(p.join("x/y")).unwrap();
+    }
+    common::bind(&elsewhere, &deep);
+    let Outcome::Failed(e) = fx.wake(&fx.host("")) else {
+        panic!("not reported");
+    };
+    assert!(e.contains("d/d/d is a mount point"), "{e}");
+    for p in deep.ancestors().skip(1).take(19) {
+        assert_eq!(std::fs::read_dir(p).unwrap().count(), 1, "{p:?}");
+    }
     assert!(elsewhere.join("x").exists());
 }
 
