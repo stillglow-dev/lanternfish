@@ -423,7 +423,8 @@ fn search_refusal(
     if answer.to_string().len() > ctx.budgets().response_bytes {
         return Err(ToolError::new(ErrorCode::InvalidArgument)
             .detail("the selected history scope exceeds the response byte budget")
-            .hint("narrow the repository scope"));
+            .hint("narrow the repository scope")
+            .noted(note.is_some()));
     }
     Ok(answer)
 }

@@ -783,6 +783,108 @@ fn the_note_of_a_commit_search_does_not_depend_on_what_is_hidden() {
     }
 }
 
+/// The error object of a refused call, and its text.
+fn refused(core: &Core, tool: &str, args: &Value) -> (Value, String) {
+    let who = Principal::user("alice");
+    let e = tools::call(core, &who, tool, args, CancelToken::new())
+        .map(|o| o.structured)
+        .expect_err(tool);
+    (e.to_json()["error"].clone(), tools::error_text(&e))
+}
+
+/// A search that `on_incomplete: "error"` refuses says of the query what the
+/// answer would have said, on every tool that looks for text. The note is the
+/// query's alone: a hidden repository gives the error that an absent one does.
+#[test]
+fn a_refused_answer_keeps_the_note() {
+    let c = core();
+    let zoekt = |q: &str| json!({"query": q, "syntax": "zoekt"});
+    for (tool, bad, good) in [
+        (
+            "search_code",
+            json!({"query": "caf\u{FFFD}", "syntax": "pattern"}),
+            json!({"query": "caf", "syntax": "pattern"}),
+        ),
+        (
+            "search_code",
+            zoekt("type:commit author:D\u{FFFD}"),
+            zoekt("type:commit author:D"),
+        ),
+        (
+            "glob",
+            json!({"pattern": "caf\u{FFFD}.txt"}),
+            json!({"pattern": "caf.txt"}),
+        ),
+        (
+            "where_else",
+            json!({"target": {"snippet": "caf\u{FFFD}"}}),
+            json!({"target": {"snippet": "caf"}}),
+        ),
+        (
+            "lf_nav_references",
+            json!({"symbol": "caf\u{FFFD}"}),
+            json!({"symbol": "caf"}),
+        ),
+    ] {
+        // No such branch: `unknown_ref` makes every answer short.
+        let on = |a: &Value, repo: &str, mode: &str| {
+            let mut a = a.clone();
+            a["refs"] = json!(["refs/heads/nope"]);
+            a["on_incomplete"] = json!(mode);
+            let at = if tool == "lf_nav_references" {
+                "repos"
+            } else {
+                "scope"
+            };
+            a[at] = if at == "repos" {
+                json!([repo])
+            } else {
+                json!({"repos": [repo]})
+            };
+            a
+        };
+        let (shown, _) = call(&c, tool, on(&bad, REPO, "disclose"));
+        assert_eq!(shown["complete"], json!(false), "{tool}: {shown}");
+        assert!(shown["query_note"].is_string(), "{tool}: {shown}");
+        let (e, text) = refused(&c, tool, &on(&bad, REPO, "error"));
+        assert_eq!(e["code"], json!("incomplete"), "{tool}: {e}");
+        assert_eq!(e["query_note"], shown["query_note"], "{tool}: {e}");
+        assert!(text.contains("U+FFFD"), "{tool}: {text}");
+        let (e, _) = refused(&c, tool, &on(&good, REPO, "error"));
+        assert_eq!(e["code"], json!("incomplete"), "{tool}: {e}");
+        assert!(e.get("query_note").is_none(), "{tool}: {e}");
+
+        let of = |repo: &str| {
+            let (e, _) = refused(&c, tool, &on(&bad, repo, "error"));
+            assert!(e["query_note"].is_string(), "{tool} {repo}: {e}");
+            e.to_string().replace(repo, "R")
+        };
+        assert_eq!(of("h/hidden"), of("h/absent"), "{tool}");
+    }
+}
+
+/// A commit search whose scope alone does not fit the response is refused in
+/// both modes, with the note, whatever the scope names that is hidden.
+#[test]
+fn a_commit_search_that_cannot_fit_keeps_the_note() {
+    let budgets = Budgets {
+        response_bytes: 64,
+        ..Budgets::default()
+    };
+    let c = core_of(fx(), &["h/enc"], tools_on(), budgets);
+    let args = |author: &str, repo: &str| json!({"query": "", "history": "commits", "author": author, "scope": {"repos": [repo]}});
+    let (e, _) = refused(&c, "search_code", &args("D\u{FFFD}", REPO));
+    assert_eq!(e["code"], json!("invalid_argument"), "{e}");
+    assert!(e["query_note"].is_string(), "{e}");
+    let (e, _) = refused(&c, "search_code", &args("D", REPO));
+    assert_eq!(e["code"], json!("invalid_argument"), "{e}");
+    assert!(e.get("query_note").is_none(), "{e}");
+    let of = |repo| refused(&c, "search_code", &args("\u{FFFD}", repo));
+    let (hidden, absent) = (of("h/hidden"), of("h/absent"));
+    assert!(hidden.0["query_note"].is_string(), "{hidden:?}");
+    assert_eq!(hidden, absent);
+}
+
 /// `glob` looks for text in paths, and a path copied from `blame` can be
 /// altered.
 #[test]

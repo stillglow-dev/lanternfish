@@ -872,6 +872,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "query_note": {
+            "description": "on a refused answer: its query_note (the query holds U+FFFD)",
+            "type": "string"
+          },
           "reason": {
             "description": "on not_text: why",
             "type": "string"
