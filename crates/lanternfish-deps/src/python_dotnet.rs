@@ -3261,7 +3261,9 @@ fn emit_lock(
         }
         // uv lists every member of a workspace, also one that nothing uses.
         let unused = p.member && !needed.contains(p.name.as_str());
-        if p.local.is_some() && (unused || known.contains(&p.name)) {
+        // Beside a second entry of the name, that row does not say it all.
+        let only = by_name.get(p.name.as_str()).is_none_or(|v| v.len() < 2);
+        if p.local.is_some() && (unused || only && known.contains(&p.name)) {
             continue;
         }
         let scope = declared

@@ -4062,3 +4062,51 @@ lock-version = "2.1"
     let a = ask(&core, "lf_deps_dependents", args);
     assert_eq!(a["ok"]["complete"], json!(true), "{a}");
 }
+
+/// A lockfile has a package twice, from a folder on one platform and from a
+/// registry on the others: the version of the registry is not all that is
+/// built.
+#[test]
+fn a_locked_fork_from_a_folder_is_not_left_out() {
+    let dir = fixture_dir();
+    let py = |marker: &str| {
+        format!(
+            "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n\n[tool.uv.sources]\nleft = [{{ path = \"../left\"{marker} }}]\n"
+        )
+    };
+    let some = py(", marker = \"sys_platform == 'win32'\"");
+    let entry = |version: &str, source: &str| {
+        format!(
+            "[[package]]\nname = \"left\"\nversion = \"{version}\"\nsource = {{ {source} }}\n\n"
+        )
+    };
+    let index = entry("1.17.0", "registry = \"https://pypi.org/simple\"");
+    let folder = entry("3.0.0", "directory = \"../left\"");
+    let lock = format!("version = 1\n\n{index}{folder}");
+    let left = "[project]\nname = \"left\"\nversion = \"3.0.0\"\n";
+    let files = [
+        ("app/pyproject.toml", some.as_str()),
+        ("app/uv.lock", &lock),
+        ("left/pyproject.toml", left),
+    ];
+    let gone = &files[..2];
+    let made = vec![repo(&dir, "k/here", &files), repo(&dir, "k/gone", gone)];
+    let f = build(&dir, made);
+    for id in ["k/here", "k/gone"] {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        for range in ["==1.17.0", ">=1", ">=2"] {
+            for more in [json!({}), json!({"include_lock_only": false})] {
+                let (verdict, why) = in_range(&core, id, "pypi:left", range, more);
+                assert_eq!(verdict, "unverifiable", "{id} {range}: {why}");
+            }
+        }
+        let a = ask(
+            &core,
+            "lf_deps_dependents",
+            json!({"coordinate": "pypi:left"}),
+        );
+        let locked = a["ok"]["results"]["results"][0]["locked"].to_string();
+        assert!(locked.contains("\"1.17.0\""), "{id}: {a}");
+        assert!(locked.contains("\"3.0.0 @ ../left\""), "{id}: {a}");
+    }
+}
