@@ -550,19 +550,46 @@ pub struct ExtractStats {
 /// several files together (Maven parents, Gradle catalogs, workspaces), so
 /// the unit of reuse is the group's whole input, not a single blob; within
 /// it each blob is read at most once.
+///
+/// The inputs are kept as hashes of a fixed size: they name every link of the
+/// tree, and there is one for each ref that differs in any of them.
 #[derive(Debug, Default)]
 pub struct ExtractCache {
-    parses: HashMap<String, ParseOutput>,
+    parses: HashMap<blake3::Hash, ParseOutput>,
     /// Build-fact inputs by the JVM group's key plus the facts-only extras.
-    facts: HashMap<String, facts::FactsInput>,
+    facts: HashMap<blake3::Hash, facts::FactsInput>,
     /// Lockfile-ecosystem summaries by group key plus the group's extras.
-    eco: HashMap<String, facts::eco::EcoInput>,
+    eco: HashMap<blake3::Hash, facts::eco::EcoInput>,
     parsed_blobs: HashSet<(String, String)>,
     /// Running counts.
     pub stats: ExtractStats,
     /// When non-zero, every n-th snapshot is also extracted with
     /// [`extract_snapshot`] and must give exactly the same result.
     pub verify_every: u64,
+}
+
+/// Hashes the parts of a cache key. Each text goes in after its length and
+/// each list after the number of its items, so no two inputs give the same
+/// bytes, whatever is in a path.
+struct KeyHasher(blake3::Hasher);
+
+impl KeyHasher {
+    fn new() -> Self {
+        KeyHasher(blake3::Hasher::new())
+    }
+
+    fn number(&mut self, n: usize) {
+        self.0.update(&(n as u64).to_le_bytes());
+    }
+
+    fn text(&mut self, s: &str) {
+        self.number(s.len());
+        self.0.update(s.as_bytes());
+    }
+
+    fn finish(&self) -> blake3::Hash {
+        self.0.finalize()
+    }
 }
 
 /// The cache key of one parser group's input in one repo.
@@ -573,38 +600,46 @@ fn group_key(
     unread: &[String],
     links: &[Gitlink],
     symlinks: &[String],
-) -> String {
-    let mut k = format!("{repo}\0{group:?}");
+) -> blake3::Hash {
+    let mut k = KeyHasher::new();
+    k.text(repo);
+    k.text(&format!("{group:?}"));
+    k.number(files.len());
     for f in files {
-        k.push('\0');
-        k.push_str(&f.path);
-        k.push('\x01');
-        k.push_str(&f.blob_oid);
-        k.push('\x01');
-        k.push(if f.kind == FileKind::Lockfile {
-            'l'
-        } else {
-            'm'
+        k.text(&f.path);
+        k.text(&f.blob_oid);
+        k.text(match f.kind {
+            FileKind::Lockfile => "l",
+            FileKind::Manifest => "m",
         });
     }
-    k.push_str("\0unread");
+    k.number(unread.len());
     for path in unread {
-        k.push('\0');
-        k.push_str(path);
+        k.text(path);
     }
-    k.push_str("\0links");
+    k.number(links.len());
     for l in links {
-        k.push('\0');
-        k.push_str(&l.path);
-        k.push('\x01');
-        k.push_str(&l.commit);
+        k.text(&l.path);
+        k.text(&l.commit);
     }
-    k.push_str("\0symlinks");
+    k.number(symlinks.len());
     for l in symlinks {
-        k.push('\0');
-        k.push_str(l);
+        k.text(l);
     }
-    k
+    k.finish()
+}
+
+/// `group`, the key of a parser group's input, with the `(path, blob)` of
+/// the files that only the facts pass reads.
+fn key_with_extras(group: &blake3::Hash, extras: &[(String, String)]) -> blake3::Hash {
+    let mut k = KeyHasher::new();
+    k.0.update(group.as_bytes());
+    k.number(extras.len());
+    for (path, oid) in extras {
+        k.text(path);
+        k.text(oid);
+    }
+    k.finish()
 }
 
 /// [`extract_snapshot`] through an [`ExtractCache`]: the same result, but a
@@ -728,16 +763,7 @@ fn extract_cached(
             &symlinks,
         );
         let jvm = parser.group() == ParserGroup::Jvm;
-        let fkey = jvm.then(|| {
-            let mut k = key.clone();
-            for (p, o) in &extras {
-                k.push_str("\0facts\0");
-                k.push_str(p);
-                k.push('\x01');
-                k.push_str(o);
-            }
-            k
-        });
+        let fkey = jvm.then(|| key_with_extras(&key, &extras));
         if let Some(f) = fkey.as_ref().and_then(|k| cache.facts.get(k)) {
             let mut f = f.clone();
             f.rebind(&snapshot);
@@ -749,16 +775,7 @@ fn extract_cached(
         } else {
             &[]
         };
-        let ekey = is_eco.then(|| {
-            let mut k = key.clone();
-            for (p, o) in group_eco_extras {
-                k.push_str("\0eco\0");
-                k.push_str(p);
-                k.push('\x01');
-                k.push_str(o);
-            }
-            k
-        });
+        let ekey = is_eco.then(|| key_with_extras(&key, group_eco_extras));
         let mut need_eco = false;
         if let Some(ek) = &ekey {
             match cache.eco.get(ek) {
@@ -809,7 +826,7 @@ fn extract_cached(
         };
         if need_facts || need_eco {
             if let Some(out) = cache.parses.get(&key) {
-                if let (true, Some(ek)) = (need_eco, ekey.clone()) {
+                if let (true, Some(ek)) = (need_eco, ekey) {
                     let piece = eco_piece(&sources, eco_ex, out);
                     cache.eco.insert(ek, piece.clone());
                     eco.extend(piece);
@@ -1315,6 +1332,173 @@ mod tests {
         assert_eq!(st.naive_group_parses, 20);
         assert_eq!(st.group_parses, 6);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A bare repository whose refs all have the same package.json, `links`
+    /// links and one more link each; the length of the cache in writing after
+    /// all of them were extracted.
+    fn written_cache(links: usize) -> usize {
+        let dir = std::env::temp_dir().join(format!(
+            "lanternfish-deps-cache-links-{links}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut init = lanternfish_core::git::hardened_git();
+        init.args(["init", "-q", "--bare"]).arg(&dir);
+        git_stdout(init).unwrap();
+        let blob = |c: &str| git_in(&dir, &["hash-object", "-w", "--stdin"], c.as_bytes());
+        let (package, target) = (blob("{}"), blob("x"));
+        let link = |name: String| format!("120000 blob {target}\t{name}\0");
+        let many: String = (0..links).map(|i| link(format!("l{i:06}"))).collect();
+        let refs: Vec<RefEntry> = (0..4)
+            .map(|n| {
+                let tree = format!("{many}{}", link(format!("n{n}")));
+                let tree = format!("{tree}100644 blob {package}\tpackage.json\0");
+                let root_tree = git_in(&dir, &["mktree", "-z"], tree.as_bytes());
+                RefEntry {
+                    name: format!("refs/heads/b{n}"),
+                    commit: git_in(&dir, &["commit-tree", &root_tree, "-m", "m"], b""),
+                    root_tree,
+                }
+            })
+            .collect();
+        let repo = RepoEntry {
+            repo_id: "h/app".into(),
+            host: "h".into(),
+            clone_url: "https://h/app".into(),
+            mirror_path: dir.clone(),
+            hash_algo: lanternfish_core::HashAlgo::Sha1,
+            default_branch: "refs/heads/b0".into(),
+            refs: refs.clone(),
+        };
+        let owned = default_parsers();
+        let parsers: Vec<&dyn EcosystemParser> = owned.iter().map(|p| p.as_ref()).collect();
+        let mut cache = ExtractCache::default();
+        for rf in &refs {
+            extract_snapshot_cached(&repo, rf, &parsers, &Limits::DEFAULT, &mut cache).unwrap();
+        }
+        // Each ref has its own entries: a link can change what a parser says.
+        assert_eq!(cache.stats.group_parses, 4 * 5);
+        assert_eq!(cache.parses.len(), 4 * 5);
+        std::fs::remove_dir_all(&dir).unwrap();
+        format!("{cache:?}").len()
+    }
+
+    /// What is kept for a ref does not grow with the links in its tree. The
+    /// cache in writing has all its keys and all that it holds under them.
+    #[test]
+    fn the_cache_does_not_grow_with_the_links_of_a_tree() {
+        let (few, many) = (written_cache(1), written_cache(2000));
+        assert!(many < few + 1000, "{few} and {many}");
+    }
+
+    /// Inputs that differ in one thing alone have different keys.
+    #[test]
+    fn no_two_inputs_share_a_cache_key() {
+        type Input = (
+            Vec<(&'static str, &'static str, FileKind)>,
+            Vec<&'static str>,
+            Vec<(&'static str, &'static str)>,
+            Vec<&'static str>,
+        );
+        let key_in = |repo: &str, group, (files, unread, links, symlinks): &Input| {
+            let files: Vec<parser::Selected> = files
+                .iter()
+                .map(|(path, oid, kind)| parser::Selected {
+                    parser: 0,
+                    path: path.to_string(),
+                    blob_oid: oid.to_string(),
+                    kind: *kind,
+                })
+                .collect();
+            let owned =
+                |all: &[&str]| -> Vec<String> { all.iter().map(|p| p.to_string()).collect() };
+            let links: Vec<Gitlink> = links
+                .iter()
+                .map(|(path, commit)| Gitlink {
+                    path: path.to_string(),
+                    commit: commit.to_string(),
+                })
+                .collect();
+            group_key(
+                repo,
+                group,
+                &files.iter().collect::<Vec<_>>(),
+                &owned(unread),
+                &links,
+                &owned(symlinks),
+            )
+        };
+        let key = |input: &Input| key_in("h/r", ParserGroup::Js, input);
+        use FileKind::{Lockfile, Manifest};
+        let base: Input = (
+            vec![("f", "1", Manifest)],
+            vec!["u"],
+            vec![("g", "2")],
+            vec!["s"],
+        );
+        let with = |change: &dyn Fn(&mut Input)| {
+            let mut input = base.clone();
+            change(&mut input);
+            input
+        };
+        let all: Vec<Input> = vec![
+            base.clone(),
+            with(&|i| i.0[0].0 = "f2"),
+            with(&|i| i.0[0].1 = "12"),
+            with(&|i| i.0[0].2 = Lockfile),
+            with(&|i| i.1[0] = "u2"),
+            with(&|i| i.2[0].0 = "g2"),
+            with(&|i| i.2[0].1 = "22"),
+            with(&|i| i.3[0] = "s2"),
+            // The same path in another list.
+            (vec![], vec!["p"], vec![], vec![]),
+            (vec![], vec![], vec![("p", "")], vec![]),
+            (vec![], vec![], vec![], vec!["p"]),
+            (vec![("p", "", Manifest)], vec![], vec![], vec![]),
+            (vec![], vec![], vec![], vec![]),
+            // One path, or two that read the same when put together.
+            (vec![], vec!["ab"], vec![], vec![]),
+            (vec![], vec!["a", "b"], vec![], vec![]),
+            (vec![], vec!["", "ab"], vec![], vec![]),
+            (vec![], vec!["a"], vec![], vec!["b"]),
+            // Paths with the names of the lists, and with control characters.
+            (vec![], vec!["links", "symlinks"], vec![], vec![]),
+            (vec![], vec![], vec![], vec!["links", "symlinks"]),
+            (vec![], vec!["links", "p\u{1}2"], vec![], vec![]),
+            (vec![], vec![], vec![("p", "2"), ("links", "")], vec![]),
+            (vec![("p\u{1}1", "2", Manifest)], vec![], vec![], vec![]),
+            (vec![("p", "1\u{1}2", Manifest)], vec![], vec![], vec![]),
+        ];
+        for (i, a) in all.iter().enumerate() {
+            assert_eq!(key(a), key(&a.clone()));
+            for b in &all[i + 1..] {
+                assert_ne!(key(a), key(b), "{a:?} and {b:?}");
+            }
+        }
+        assert_ne!(key(&base), key_in("h/r2", ParserGroup::Js, &base));
+        assert_ne!(key(&base), key_in("h/r", ParserGroup::Jvm, &base));
+
+        // The files that only the facts pass reads, in the keys of its maps.
+        let extras = |all: &[(&str, &str)]| {
+            let all: Vec<(String, String)> = all
+                .iter()
+                .map(|(p, o)| (p.to_string(), o.to_string()))
+                .collect();
+            key_with_extras(&key(&base), &all)
+        };
+        let all = [
+            extras(&[]),
+            extras(&[("a", "1")]),
+            extras(&[("b", "1")]),
+            extras(&[("a", "2")]),
+            extras(&[("a1", "")]),
+            extras(&[("a", "1"), ("b", "1")]),
+            key_with_extras(&key(&all[1]), &[]),
+        ];
+        for (i, a) in all.iter().enumerate() {
+            assert!(!all[i + 1..].contains(a), "{i}");
+        }
     }
 
     /// Two refs with the same multi-module Maven tree (a local parent): the
