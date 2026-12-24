@@ -296,10 +296,133 @@ fn refs_argument(tool: &str) -> String {
     text(refs, "description").to_string()
 }
 
-/// An empty, complete answer covers only the refs that were searched, and
-/// only what is indexed. The kit says so, with the defaults the tools have.
+const SEARCH: &str = "skills/lanternfish-search/SKILL.md";
+const FIXES: &str = "skills/lanternfish-fix-coverage/SKILL.md";
+const SNIPPET: &str = "AGENTS-snippet.md";
+/// What an agent reads as its instructions.
+const AGENT_TEXTS: [&str; 3] = [SEARCH, FIXES, SNIPPET];
+
+fn source(rel: &str) -> String {
+    read(&format!("{PLUGIN}/{rel}"))
+}
+
+/// The sentences, halves of sentences and table cells of `md`.
+fn clauses(md: &str) -> Vec<String> {
+    flat(md)
+        .replace(".** ", ". ")
+        .replace("; ", ". ")
+        .replace(" | ", ". ")
+        .replace(" - ", ". ")
+        .split(". ")
+        .map(str::to_string)
+        .collect()
+}
+
+/// An absence covers only the refs that were searched: without `refs`, the
+/// default branches.
+fn wrong_on_default_branches(md: &str) -> Vec<String> {
+    let all = clauses(md);
+    let mut bad = Vec::new();
+    let mut only = false;
+    let mut said = false;
+    for c in &all {
+        let low = c.to_lowercase();
+        if low.contains("without `refs`") {
+            said = true;
+            only |= low.contains("only") && low.contains("default branch");
+            let turned = ["every", " all ", "not only", "not just", "never"];
+            if !low.contains("default branch") || turned.iter().any(|w| low.contains(w)) {
+                bad.push(c.clone());
+            }
+        }
+        // The worked call without `refs`, and the one tool whose default differs.
+        if c.contains(r#"`{"query": "X"}`"#) && !low.contains("default branch") {
+            bad.push(c.clone());
+        }
+        if c.contains("`where_else` searches") && !c.contains("every visible ref") {
+            bad.push(c.clone());
+        }
+        // Each glob goes with what it covers.
+        for part in low.split(", ") {
+            let tags = part.contains("branch and tag") || part.contains("for tags");
+            let branches = !tags && part.contains("for every branch");
+            if (tags && part.contains("refs/heads/")) || (branches && part.contains("refs/**")) {
+                bad.push(part.to_string());
+            }
+        }
+    }
+    if !(said && only) {
+        bad.push("nothing says that without `refs` only default branches are searched".into());
+    }
+    bad
+}
+
+/// An absence covers only the repositories that the caller can read.
+fn wrong_on_readable_repositories(md: &str) -> Vec<String> {
+    let mut bad = Vec::new();
+    let mut covers = false;
+    for c in clauses(md) {
+        let low = c.to_lowercase();
+        let read = low.contains("you can read");
+        if low.contains("covers only") {
+            covers |= read;
+            if !read {
+                bad.push(c.clone());
+            }
+        }
+        let wide = ["exhaustive count", "exhaustive over", "match across"];
+        if wide.iter().any(|w| low.contains(w)) && !read {
+            bad.push(c.clone());
+        }
+    }
+    // Quoted claims, outside code spans (JSON has quotes of its own).
+    let prose: String = flat(md).split('`').step_by(2).collect::<Vec<_>>().join("X");
+    let parts: Vec<&str> = prose.split('"').collect();
+    for i in (1..parts.len()).step_by(2) {
+        let claim = parts[i].to_lowercase();
+        let absence = ["no repo", "no other repo", "no hit"];
+        let forbidden = ["never ", "never say "]
+            .iter()
+            .any(|w| parts[i - 1].to_lowercase().ends_with(w));
+        if absence.iter().any(|w| claim.starts_with(w))
+            && !forbidden
+            && !claim.contains("you can read")
+        {
+            bad.push(parts[i].to_string());
+        }
+    }
+    if !covers {
+        bad.push("nothing says that an answer covers only what you can read".into());
+    }
+    bad
+}
+
+/// `index_lag_s: null` is an unknown lag, never a caught-up index.
+fn wrong_on_null_lag(md: &str) -> Vec<String> {
+    let mut bad = Vec::new();
+    let mut said = false;
+    for c in clauses(md) {
+        let low = c.to_lowercase();
+        if low.contains("caught up") || low.contains("up to date") {
+            bad.push(c.clone());
+        }
+        if low.contains("`null`") && low.contains("lag") {
+            let unknown =
+                low.contains("does not track the lag") || low.contains("lag is not known");
+            said |= unknown;
+            if !unknown {
+                bad.push(c.clone());
+            }
+        }
+    }
+    if !said {
+        bad.push("nothing says what a `null` lag means".into());
+    }
+    bad
+}
+
 #[test]
-fn kit_says_which_refs_and_commits_an_absence_covers() {
+fn kit_says_what_an_absence_covers() {
     for tool in ["search_code", "glob"] {
         let d = refs_argument(tool);
         assert!(d.contains("default: each repo's default branch"), "{tool}");
@@ -309,41 +432,278 @@ fn kit_says_which_refs_and_commits_an_absence_covers() {
         INSTRUCTIONS
             .contains("With no `refs` and no rev: term it searches each repo's default branch")
     );
+    let none = Vec::<String>::new();
+    for file in [SEARCH, SNIPPET, "README.md"] {
+        let s = source(file);
+        assert_eq!(wrong_on_default_branches(&s), none, "{file}");
+        assert_eq!(wrong_on_readable_repositories(&s), none, "{file}");
+        assert!(s.contains("`index_lag_s` above zero"), "{file}");
+        assert!(
+            flat(&s).contains("no repository that you can read calls X, on the refs searched"),
+            "{file}"
+        );
+    }
+    let fixes = source(FIXES);
+    assert_eq!(wrong_on_readable_repositories(&fixes), none);
+    assert!(flat(&fixes).contains("no hit in a repository that you can read"));
+    for file in AGENT_TEXTS {
+        assert_eq!(wrong_on_null_lag(&source(file)), none, "{file}");
+    }
+}
 
-    for (file, wants) in [
-        (
-            "skills/lanternfish-search/SKILL.md",
-            vec![
-                "**Branches and tags you did not name.** Without `refs`",
-                "`search_code` and `glob` search only each repository's default branch",
-                "`where_else` searches every visible ref unless you pass `refs`",
-                "**An index that is behind.** `index_lag_s` above zero",
-            ],
-        ),
-        (
-            "AGENTS-snippet.md",
-            vec![
-                "Without `refs` it searches only each repo's default branch",
-                "A complete answer covers only the refs it searched",
-                "`index_lag_s` above zero",
-            ],
-        ),
-        (
-            "skills/lanternfish-fix-coverage/SKILL.md",
-            vec!["`index_lag_s` if it is above zero (the newest commits were not searched)"],
-        ),
-        (
-            "README.md",
-            vec![
-                "**Say which refs an absence covers.**",
-                "`index_lag_s` above zero",
-            ],
-        ),
+#[test]
+fn absence_checks_see_the_opposite() {
+    let good = "Without `refs` it searches only each default branch.\n";
+    assert!(wrong_on_default_branches(good).is_empty());
+    for bad in [
+        "Without `refs` it searches every branch.\n",
+        "Without `refs` it searches not only each default branch.\n",
+        "Pass `refs` to search only the default branch.\n",
     ] {
-        let s = kit(file);
-        for want in wants {
-            assert!(s.contains(want), "{file}: {want}");
+        assert!(!wrong_on_default_branches(bad).is_empty(), "{bad}");
+    }
+    let good = "An answer covers only what you can read.\n";
+    assert!(wrong_on_readable_repositories(good).is_empty());
+    for bad in [
+        "An answer covers only the repositories.\n",
+        "Say \"no repository calls X\".\n",
+    ] {
+        let md = format!("{good}{bad}");
+        assert!(!wrong_on_readable_repositories(&md).is_empty(), "{bad}");
+    }
+    let good = "`null` means that the server does not track the lag.\n";
+    assert!(wrong_on_null_lag(good).is_empty());
+    for bad in [
+        "A `null` lag means that the index is caught up.\n",
+        "A `null` lag is the same as zero.\n",
+    ] {
+        assert!(
+            !wrong_on_null_lag(&format!("{good}{bad}")).is_empty(),
+            "{bad}"
+        );
+    }
+}
+
+/// Code spans of the agent's texts that are single words and are neither a
+/// tool, an argument nor an argument's value: answer fields, reasons, query
+/// terms, program names and the recipe's own names.
+const OTHER_WORDS: &str = "also binary budget cap changed commit complete contains \
+    cursor cut_line_bytes cut_lines excluded_by_config file_too_large files found full \
+    generation hint index_lag_s index_stale k_limit kind lanternfish lfrg lfs_pointer \
+    next_offset non_utf8_path none null occurrence_count overflow param perm_stale \
+    query_note read reason ref_not_indexed ref_stale refs-part refs_unnameable repo_cap \
+    repo_held repo_unavailable results.cursor scope.path search setup_skipped short \
+    skipped_hint snapshot_expired submodule suggested symlink sync_error tree_unavailable \
+    text_lossy truncation_reason unclassified unknown_commit unknown_ref unsupported_mode";
+
+fn schema(tool: &str) -> Value {
+    let defs = definitions();
+    let d = defs.iter().find(|d| d["name"] == tool).expect(tool);
+    d["inputSchema"].clone()
+}
+
+/// The argument names and listed values of `s`, at every depth.
+fn names(s: &Value, out: &mut BTreeSet<String>) {
+    for (k, v) in s["properties"].as_object().into_iter().flatten() {
+        out.insert(k.clone());
+        names(v, out);
+    }
+    for e in s["enum"].as_array().into_iter().flatten() {
+        out.extend(e.as_str().map(str::to_string));
+    }
+}
+
+/// `v` fits the schema `s`: names, types, listed values and bounds. A
+/// `<NAME>` of the recipe stands for any string.
+fn fits(s: &Value, v: &Value) -> bool {
+    let kind = match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "integer",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    let typed = match &s["type"] {
+        Value::Array(a) => a.iter().any(|t| t == kind),
+        t => t == kind,
+    };
+    let listed = s["enum"]
+        .as_array()
+        .is_none_or(|e| e.contains(v) || v.as_str().is_some_and(|v| v.starts_with('<')));
+    let bounded = v.as_i64().is_none_or(|n| {
+        s["minimum"].as_i64().is_none_or(|m| n >= m) && s["maximum"].as_i64().is_none_or(|m| n <= m)
+    });
+    let within = match v {
+        Value::Array(a) => a.iter().all(|x| fits(&s["items"], x)),
+        Value::Object(o) => o.iter().all(|(k, x)| fits(&s["properties"][k], x)),
+        _ => true,
+    };
+    typed && listed && bounded && within
+}
+
+/// `v` is a whole call of `tool`.
+fn is_call(tool: &str, v: &Value) -> bool {
+    let s = schema(tool);
+    let required = s["required"].as_array().into_iter().flatten();
+    fits(&s, v)
+        && required
+            .filter_map(Value::as_str)
+            .all(|k| v.get(k).is_some())
+}
+
+/// The names, calls and arguments in `md` that the server does not have.
+fn misnamed(md: &str) -> Vec<String> {
+    let mut known: BTreeSet<String> = OTHER_WORDS.split_whitespace().map(str::to_string).collect();
+    known.extend(TOOL_NAMES.iter().map(|t| t.to_string()));
+    for t in TOOL_NAMES {
+        names(&schema(t), &mut known);
+    }
+    let mut bad = Vec::new();
+    // The recipe's fenced calls: `**Call `x`** (`tool`)`, then the JSON.
+    let mut tool = None;
+    let mut json_block: Option<String> = None;
+    let mut prose = String::new();
+    for l in md.lines() {
+        if let Some(r) = l.strip_prefix("**Call `") {
+            tool = r
+                .split_once("** (`")
+                .and_then(|(_, r)| r.split('`').next())
+                .and_then(|t| TOOL_NAMES.iter().find(|n| **n == t));
         }
+        match (&mut json_block, l) {
+            (None, "```json") => json_block = Some(String::new()),
+            (Some(b), "```") => {
+                let call = serde_json::from_str(b).ok();
+                if !tool.zip(call).is_some_and(|(t, v)| is_call(t, &v)) {
+                    bad.push(b.clone());
+                }
+                json_block = None;
+            }
+            (Some(b), l) => b.push_str(l),
+            (None, l) => {
+                prose.push_str(l);
+                prose.push('\n');
+            }
+        }
+    }
+    for c in clauses(&prose) {
+        let mut named = None;
+        for span in c.split('`').skip(1).step_by(2) {
+            if let Some(t) = TOOL_NAMES.iter().find(|t| **t == span) {
+                named = Some(*t);
+            }
+            let word = span.starts_with(|c: char| c.is_ascii_lowercase())
+                && span
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b));
+            // `complete: false`, `file:`: the name before the colon.
+            let field = span.split_once(':').map(|(k, _)| k).filter(|k| {
+                !k.is_empty() && k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            });
+            let zoekt = ["file", "lang", "rev", "index lag", "skipped"];
+            if (word && !known.contains(span))
+                || field.is_some_and(|k| !known.contains(k) && !zoekt.contains(&k))
+            {
+                bad.push(span.to_string());
+            } else if span.len() > 1 && span.starts_with('{') {
+                let ok = serde_json::from_str(span).is_ok_and(|v| match named {
+                    Some(t) => is_call(t, &v),
+                    None => TOOL_NAMES.iter().any(|t| is_call(t, &v)),
+                });
+                if !ok {
+                    bad.push(span.to_string());
+                }
+            } else if span.starts_with('"') && span != r#""searchable": false"# {
+                // Some arguments, without the braces.
+                let ok = serde_json::from_str::<Value>(&format!("{{{span}}}"))
+                    .is_ok_and(|v| TOOL_NAMES.iter().any(|t| fits(&schema(t), &v)));
+                if !ok {
+                    bad.push(span.to_string());
+                }
+            }
+        }
+    }
+    bad
+}
+
+/// The numbers in `md` that stand just before `unit`.
+fn numbers_before(md: &str, unit: &str) -> Vec<u64> {
+    let s = flat(md);
+    s.match_indices(unit)
+        .filter_map(|(i, _)| {
+            let head = &s[..i];
+            let n: String = head
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit() || *c == ',')
+                .filter(char::is_ascii_digit)
+                .collect();
+            n.chars().rev().collect::<String>().parse().ok()
+        })
+        .collect()
+}
+
+#[test]
+fn agent_texts_name_what_the_server_has() {
+    for file in AGENT_TEXTS {
+        let mut s = source(file);
+        if file == SNIPPET {
+            s = fenced(&s, "markdown").concat();
+        }
+        assert_eq!(misnamed(&s), Vec::<String>::new(), "{file}");
+    }
+    // Limits in prose, against the schema and the server's constants.
+    let read_lines = schema("read_file")["properties"]["limit"]["maximum"].as_u64();
+    let search = source(SEARCH);
+    assert_eq!(
+        numbers_before(&search, "-line windows"),
+        [read_lines.unwrap()]
+    );
+    let fixes = source(FIXES);
+    assert_eq!(
+        numbers_before(&fixes, " bytes and "),
+        [lanternfish_server::where_else::MAX_SNIPPET_BYTES as u64]
+    );
+    assert_eq!(
+        numbers_before(&fixes, " lines. -"),
+        [lanternfish_server::where_else::MAX_SNIPPET_LINES as u64]
+    );
+    // The recipe needs whole answers: each `k` is the tool's largest.
+    let mut tool = "";
+    let mut seen = 0;
+    for l in fixes.lines() {
+        if let Some(r) = l.strip_prefix("**Call `") {
+            tool = r.split("** (`").nth(1).unwrap().split('`').next().unwrap();
+        }
+        if l.starts_with('{') {
+            let v: Value = serde_json::from_str(l).unwrap();
+            if let Some(k) = v.get("k") {
+                assert_eq!(*k, schema(tool)["properties"]["k"]["maximum"], "{tool}");
+                seen += 1;
+            }
+            // And every ref, where the recipe names them itself.
+            if let Some(refs) = v.get("refs") {
+                assert_eq!(*refs, json!(["refs/**"]), "{tool}");
+            }
+        }
+    }
+    assert_eq!(seen, 2);
+}
+
+#[test]
+fn name_check_sees_wrong_names_and_limits() {
+    for bad in [
+        "Use `globb` for paths.",
+        "Pass `ref` for others: `refz`.",
+        "`search_code` `{\"querry\": \"X\"}`",
+        "`search_code` `{\"query\": \"X\", \"mode\": \"counts\"}`",
+        "`search_code` `{\"query\": \"X\", \"k\": 100000}`",
+        "`glob` `{\"query\": \"X\"}`",
+        "Add `\"mode\": \"close\"`.",
+        "**Call `x`** (`list_refs`):\n```json\n{\"repo\": \"<REPO>\", \"contain\": \"a\"}\n```",
+    ] {
+        assert!(!misnamed(bad).is_empty(), "{bad}");
     }
 }
 
@@ -366,6 +726,10 @@ fn readme_says_what_claude_code_does_with_the_plugin() {
         "`-32000: lanternfish: cannot reach the server: …`",
         "`Not checked (folder not trusted; …)`",
         "new sessions do not start the server for 15 minutes",
+        // Which entry wins.
+        "Do not rely on `--scope user`",
+        "local, then project, then user",
+        "starts the servers in a project's `.mcp.json`",
     ] {
         assert!(s.contains(want), "{want}");
     }

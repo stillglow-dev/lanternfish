@@ -11,7 +11,7 @@ may read. Its tools are read-only.
 - Start with `search_code`. Without `refs` it searches only each repo's default
   branch; pass `refs` for others (`["refs/heads/**"]` for every branch,
   `["refs/**"]` for tags too).
-- **Never treat an answer as whole unless `complete` is true and `skipped[]`
+- **Never treat an answer as whole, even for what you can read, unless `complete` is true and `skipped[]`
   is empty.** If `complete` is false, read `truncation_reason` (its `kind` and
   `hint`). Each `skipped[]` entry names a `reason` and a `suggested` change
   (`param` and `hint`): follow it, or tell the user what was not searched.
@@ -22,11 +22,14 @@ may read. Its tools are read-only.
   match in a file whose path is not UTF-8 (`non_utf8_path`), or no match
   under a ref glob when some refs have names that cannot be stored
   (`refs_unnameable`), makes the answer `complete: false`.
-- **A complete answer covers only the refs it searched.** Say "no repo calls X"
-  only after a search with `"refs": ["refs/**"]`; without `refs`, say "on the
-  default branches". `index_lag_s` above zero (`index lag: …` in the concise
+- **A complete answer covers only the repositories you can read, and the refs
+  it searched.** Never say "no repository calls X": the server does not say
+  that unreadable repositories exist. Say "no repository that you can read
+  calls X, on the refs searched". Say "on every branch and tag" only after a
+  search with `"refs": ["refs/**"]`; without `refs`, say "on the default
+  branches". `index_lag_s` above zero (`index lag: …` in the concise
   text) means that the newest commits were not searched: search again without
-  `snapshot`, or say so.
+  `snapshot`, or say so. `null` means that the server does not track the lag.
 - A row or file marked `text_lossy: true` shows bytes that are not valid UTF-8
   as U+FFFD. Search compares bytes, so do not search for text copied across that
   character: use the part before or after it.
@@ -36,7 +39,7 @@ may read. Its tools are read-only.
   later call of the same task. If a call answers `snapshot_expired`, start
   again without `snapshot` (and without `cursor`).
 - To ask "how many, and where", use `search_code` with
-  `"mode": "repo_counts"`: one exhaustive count per repo and ref. Do not page
+  `"mode": "repo_counts"`: one exhaustive count per repo you can read and ref. Do not page
   through matches to count them.
 - To ask "where else is this file or code", use `where_else` with a `file`,
   `blob` or `snippet` target. Add `"mode": "near"` for near copies of a file.

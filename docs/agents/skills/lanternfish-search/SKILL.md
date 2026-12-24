@@ -11,10 +11,10 @@ The `lanternfish` MCP server is read-only. It answers only over what your token 
 
 Use lanternfish when the answer is not all in the working tree in front of you:
 - the code is in repositories that are not checked out here, or on branches and tags other than the one checked out;
-- you need every match across repositories, or a count per repository, not a sample;
+- you need every match across the repositories you can read, or a count per repository, not a sample;
 - the question is where else a file or a snippet occurs.
 
-Use local grep or your editor's search when the question is only about the checkout in front of you. It sees uncommitted and unpushed changes; lanternfish sees only what was pushed and indexed, and can lag behind the code host. For text you just edited, trust the local files. Not every repository has to be indexed: `list_repos` shows the ones you can search.
+Use local grep or your editor's search when the question is only about the checkout in front of you. It sees uncommitted and unpushed changes; lanternfish sees only what was pushed and indexed, and can lag behind the code host. For text you just edited, trust the local files. Not every repository has to be indexed, and you may not read every one: `list_repos` shows the ones you can read.
 
 A local grep never supports a claim about other repositories, and a lanternfish answer never supports one about local changes.
 
@@ -38,10 +38,10 @@ Each tool answer is an envelope. Before you state a conclusion, read:
 
 In the default concise text these appear as closing lines: `cursor: …`, `complete: false (…)`, `skipped: …`, `index lag: …`, `snapshot: …`.
 
-**Absence claims need a complete answer, and cover only the refs you searched.** "No repo calls X" is true only when `complete` is true and `skipped[]` is empty, and the call searched every branch and tag. Otherwise say what was not covered.
+**An absence covers only the repositories you can read, and the refs you searched.** Never say "no repository calls X". Repositories that you cannot read are not searched, and the server does not say that they exist. The most you can say is "no repository that you can read calls X, on the refs searched". That is true only when `complete` is true and `skipped[]` is empty. Say "on every branch and tag" only when the call searched `refs/**`. Otherwise say what was not covered.
 
 A complete answer does not cover:
-- **Branches and tags you did not name.** Without `refs` (or a `rev:` term in a `zoekt` query), `search_code` and `glob` search only each repository's default branch. Code that is only on `release/2.x` then gives an empty answer with `complete: true`, and nothing in it names that branch. Pass `"refs": ["refs/**"]` to search every branch and tag, or say "on the default branches". `where_else` searches every visible ref unless you pass `refs`.
+- **Branches and tags you did not name.** Without `refs` (or a `rev:` term in a `zoekt` query), `search_code` and `glob` search only each repository's default branch. Code that is only on `release/2.x` then gives an empty answer with `complete: true`, and nothing in it names that branch. Pass `"refs": ["refs/**"]` to search every branch and tag you can see, or say "on the default branches". `where_else` searches every visible ref unless you pass `refs`.
 - **An index that is behind.** `index_lag_s` above zero means that the newest commits were not searched. Search again without `snapshot` and `cursor`, or say so. Zero does not cover a push that the server has not fetched yet, and `null` means that the server does not track the lag.
 - **Files indexed by path only**: binaries, files over the size cap, LFS pointers, symlinks, submodules and paths the operator excluded. Their content is never searched, so "no match" says nothing about them. `search_code` lists them in `skipped[]`, one entry per reason and ref with a count, and `complete` stays true. An index built before these counts were recorded gives only a generic `skipped_hint`; then add a path predicate (`scope.path`, a `file:` term or a `lang:` term) so they are listed, or run `glob`, which lists them with their reason.
 - **Paths and refs that cannot be named.** A file whose path is not UTF-8 that matches the query is reported as `non_utf8_path` and the answer is `complete: false`. Under a ref glob, branches or tags whose names cannot be stored (not UTF-8, over 1,024 bytes, a control byte) are reported as `refs_unnameable`: an answer that found nothing is `complete: false`, and one that found rows keeps the entry as information. A request that names exact refs does not get it. Only a caller who can read the whole repository is told.
@@ -57,7 +57,7 @@ Take `snapshot` from the first answer and pass it as `snapshot` to every later c
 | Question | Call |
 |---|---|
 | Where is X used? | `search_code` `{"query": "X"}` for the default branches; add `"refs": ["refs/heads/**"]` for every branch, `["refs/**"]` for tags too |
-| How many uses, per repo? | `search_code` `{"query": "X", "mode": "repo_counts"}` (exhaustive over the refs it searches, which `refs` sets as above; one row per repo and ref with a match) |
+| How many uses, per repo? | `search_code` `{"query": "X", "mode": "repo_counts"}` (exhaustive over the repositories you can read and the refs it searches, which `refs` sets as above; one row per repo and ref with a match) |
 | Which files? | `search_code` `{"query": "X", "mode": "files"}` |
 | Regex or filters | `{"query": "case:yes file:\\.go$ Handler -test", "syntax": "zoekt"}` |
 | Where else is this file? | `where_else` `{"target": {"file": {"repo": "host/acme/api", "path": "src/client.go"}}}` |
@@ -65,7 +65,7 @@ Take `snapshot` from the first answer and pass it as `snapshot` to every later c
 | Where else is this snippet? | `where_else` `{"target": {"snippet": "retries := 3"}}` |
 | Paths by pattern | `glob` `{"pattern": "**/*.proto"}` |
 | Read a file | `read_file` (500-line windows; follow `next_offset`) |
-| Which repos exist | `list_repos` |
+| Which repos can I read | `list_repos` |
 | Why did a search do that? | `explain_query` with the same arguments as the `search_code` call |
 
 Prefer one `repo_counts` call or one `where_else` call to many narrow searches.
