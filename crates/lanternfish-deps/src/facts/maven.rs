@@ -2,8 +2,9 @@
 //!
 //! What is modelled, from Maven's documented model-building rules:
 //! - **Properties**: `${x}` from the POM and its parent chain (child
-//!   first), the `project.*` / `pom.*` / bare built-ins, `project.parent.*`,
-//!   and CI-friendly `-Dx=y` user properties in `.mvn/maven.config` (which
+//!   first), the `project.*` / `pom.*` built-ins with `project.parent.*`,
+//!   which no property changes, the same by their bare names (`${version}`)
+//!   when no property of the whole chain has the name, and CI-friendly `-Dx=y` user properties in `.mvn/maven.config` (which
 //!   beat POM properties). A property defined nowhere visible is
 //!   `external_property` (it may come from `-D` or `settings.xml`). Every
 //!   substitution is a `property` hop.
@@ -53,7 +54,7 @@ use super::{
     MAX_SOURCES_TOTAL, MAX_WORLDS, ModuleFacts, PUBLISHER_CAP, Publisher, Role, Slot, Source,
     SourceKind, ValueKind,
 };
-use crate::jvm::{can_be_active, join, maven_scope, version_constraint, xml};
+use crate::jvm::{can_be_active, java_lines, join, maven_scope, version_constraint, xml};
 use crate::model::{Ecosystem, Scope, SnapshotId};
 use crate::parser::{Limits, SourceFile, basename, dirname};
 use crate::version::{Version, parse_range};
@@ -198,6 +199,8 @@ pub struct Pom {
     pub artifact: Option<String>,
     /// Own `version` and its line.
     pub version: Option<(String, u32)>,
+    /// `packaging`.
+    pub packaging: Option<String>,
     /// `<parent>`.
     pub parent: Option<Parent>,
     /// The project section.
@@ -318,6 +321,28 @@ impl Auto {
 }
 
 impl Pom {
+    /// What the POM says of itself under `name`, and the line.
+    fn own(&self, name: &str) -> Option<(String, u32)> {
+        let parent = self.parent.as_ref();
+        let of = |s: &str| (s.to_string(), parent.map_or(self.line, |p| p.line));
+        match name {
+            "groupId" => Some((self.group_or_parent()?.to_string(), self.line)),
+            "artifactId" => Some((self.artifact.clone()?, self.line)),
+            "version" => {
+                let above = || parent.and_then(|p| p.version.as_deref()).map(of);
+                self.version.clone().or_else(above)
+            }
+            "packaging" => {
+                let of = self.packaging.as_deref().unwrap_or("jar");
+                Some((of.to_string(), self.line))
+            }
+            "parent.groupId" => parent.map(|p| of(&p.group)),
+            "parent.artifactId" => parent.map(|p| of(&p.artifact)),
+            "parent.version" => parent.and_then(|p| p.version.as_deref()).map(of),
+            _ => None,
+        }
+    }
+
     fn group_or_parent(&self) -> Option<&str> {
         self.group
             .as_deref()
@@ -416,6 +441,7 @@ pub fn parse_pom(path: &str, blob_oid: &str, text: &str, limits: &Limits) -> Opt
             .child("version")
             .map(|v| (v.text.trim().to_string(), v.line))
             .filter(|(v, _)| !v.is_empty()),
+        packaging: root.text_of("packaging").map(str::to_string),
         main: section(&root),
         ..Pom::default()
     };
@@ -559,8 +585,7 @@ pub fn parse_maven_config(path: &str, blob_oid: &str, text: &str) -> MavenConfig
     };
     let mut lines: Vec<(String, u32)> = Vec::new();
     let mut words: Vec<(String, u32)> = Vec::new();
-    for (n, l) in text.lines().enumerate() {
-        let line = u32::try_from(n + 1).unwrap_or(u32::MAX);
+    for (line, l) in java_lines(text) {
         if l.is_empty() || l.starts_with('#') {
             continue;
         }
@@ -589,7 +614,7 @@ pub fn parse_maven_config(path: &str, blob_oid: &str, text: &str) -> MavenConfig
         }
     }
     // What is behind the cap can set anything.
-    out.settings |= old.settings || long || text.lines().count() > MAX_OPTIONS;
+    out.settings |= old.settings || long || java_lines(text).count() > MAX_OPTIONS;
     out.profiles.append(&mut old.profiles);
     out.file = out.file.or(old.file);
     out.index()
@@ -662,6 +687,70 @@ pub struct MavenSnapshot {
     config_at: HashMap<String, usize>,
     applied: Vec<MavenConfig>,
 }
+
+/// Whether `name` is what a POM says of itself and has a value for, by the
+/// long name. No property and no option of that name counts.
+pub(crate) fn is_built_in(name: &str, has_parent: bool) -> bool {
+    let of = name.strip_prefix("project.").or(name.strip_prefix("pom."));
+    of.is_some_and(|r| {
+        ["groupId", "artifactId", "version", "packaging"].contains(&r)
+            || has_parent && ["parent.groupId", "parent.artifactId", "parent.version"].contains(&r)
+    })
+}
+
+/// Whether Maven can take `name` from another part of the POM than its
+/// properties, or set it itself: then a property of that name need not count.
+/// Those of [`is_built_in`] are among them.
+pub(crate) fn is_of_the_model(name: &str) -> bool {
+    const PARTS: &[&str] = &[
+        "groupId",
+        "artifactId",
+        "version",
+        "packaging",
+        "parent",
+        "modelVersion",
+        "id",
+        "name",
+        "description",
+        "url",
+        "inceptionYear",
+        "organization",
+        "licenses",
+        "developers",
+        "contributors",
+        "mailingLists",
+        "prerequisites",
+        "modules",
+        "scm",
+        "issueManagement",
+        "ciManagement",
+        "distributionManagement",
+        "properties",
+        "dependencyManagement",
+        "dependencies",
+        "repositories",
+        "pluginRepositories",
+        "build",
+        "reports",
+        "reporting",
+        "profiles",
+        "childProjectUrlInheritAppendPath",
+        "modelEncoding",
+        "pomFile",
+        "projectDirectory",
+        "class",
+        "basedir",
+        "baseUri",
+    ];
+    if ["basedir", "baseUri", "maven.build.timestamp", "packaging"].contains(&name) {
+        return true;
+    }
+    let of = name.strip_prefix("project.").or(name.strip_prefix("pom."));
+    of.is_some_and(|r| PARTS.contains(&r.split(['.', '[', '(']).next().unwrap_or(r)))
+}
+
+/// What stands for that in a reason.
+pub(crate) const MODEL: &str = "the POM itself";
 
 /// Whether the facts pass wants `path` (a POM or `.mvn/maven.config`).
 pub fn wants(path: &str) -> bool {
@@ -1077,6 +1166,23 @@ struct Unit {
     is_module: bool,
 }
 
+/// Managed (and plugin-managed) candidates by (namespace, name, management
+/// variant, condition).
+type ManagedCands = BTreeMap<(bool, String, String, Option<String>), (Scope, Vec<Candidate>)>;
+
+/// An entry whose name is not known.
+struct Vague {
+    /// The parts of the name that are known.
+    group: Option<String>,
+    artifact: Option<String>,
+    /// It is of the module or a parent, and not of a BOM.
+    module: bool,
+}
+
+/// Most entries with a name that is not known that are compared with the
+/// others. With more, no other is certain.
+const MAX_VAGUE: usize = 32;
+
 struct Builder<'c, 'a> {
     c: &'c MavenCorpus<'a>,
     module: PomRef,
@@ -1105,6 +1211,19 @@ struct Interped {
     /// The profile of a POM that was looked at which can give another value.
     dependent: Option<String>,
     capped: bool,
+}
+
+impl Interped {
+    /// Whether the value is known, from what the publishers `own` have and
+    /// what every principal sees.
+    fn is_known(&self, own: &[(u32, u32)]) -> bool {
+        self.missing.is_empty()
+            && !self.capped
+            // What a profile can change is not known either.
+            && self.dependent.is_none()
+            && xml::entity_at(&self.value).is_none()
+            && self.consulted.iter().all(|t| own.contains(t))
+    }
 }
 
 impl Builder<'_, '_> {
@@ -1713,14 +1832,10 @@ impl Builder<'_, '_> {
         let start_snap = self.c.snap(unit_start.0)?;
         // User properties (`-D` in maven.config) beat the model, but not what
         // a POM says of itself.
-        let built_in = ["project.", "pom."].iter().any(|p| {
-            let rest = name.strip_prefix(p);
-            rest.is_some_and(|r| {
-                ["groupId", "artifactId", "version", "packaging"].contains(&r)
-                    || r.starts_with("parent.")
-            })
-        });
-        if let Some(c) = cfg.filter(|_| !built_in) {
+        let me = self.c.pom(unit_start)?;
+        let built_in = is_built_in(name, me.parent.is_some());
+        let own = built_in || is_of_the_model(name);
+        if let Some(c) = cfg.filter(|_| !own) {
             let settings = c.settings.then_some(SETTINGS);
             let other = c.maybe.contains(name).then_some(CONFIG).or(settings);
             if out.dependent.is_none() {
@@ -1735,52 +1850,19 @@ impl Builder<'_, '_> {
                 return Some(v.to_string());
             }
         }
-        // Built-ins of the unit's start POM.
-        let me = self.c.pom(unit_start)?;
-        let builtin = |k: &str| -> Option<(String, u32)> {
-            match k {
-                "groupId" => me.group_or_parent().map(|g| (g.to_string(), me.line)),
-                "artifactId" => me.artifact.clone().map(|a| (a, me.line)),
-                "version" => me.version.clone().or_else(|| {
-                    me.parent
-                        .as_ref()
-                        .and_then(|p| p.version.clone().map(|v| (v, p.line)))
-                }),
-                _ => None,
-            }
-        };
-        let bare = name
-            .strip_prefix("project.")
-            .or_else(|| name.strip_prefix("pom."))
-            .unwrap_or(name);
-        if let Some(rest) = name.strip_prefix("project.parent.") {
-            let pr = me.parent.as_ref()?;
-            let v = match rest {
-                "groupId" => Some(pr.group.clone()),
-                "artifactId" => Some(pr.artifact.clone()),
-                "version" => pr.version.clone(),
-                _ => None,
-            };
-            if let Some(v) = v {
-                out.hops.push(Hop::noted(
-                    "property",
-                    Cite::new(&start_snap.snapshot, &me.path, Some(pr.line), &me.blob_oid),
-                    format!("{name}={v}"),
-                ));
-                return Some(v);
-            }
+        // What the unit's start POM says of itself, by the long name.
+        let long = name.strip_prefix("project.").or(name.strip_prefix("pom."));
+        if let Some((v, line)) = long.and_then(|n| me.own(n)) {
+            out.hops.push(Hop::noted(
+                "property",
+                Cite::new(&start_snap.snapshot, &me.path, Some(line), &me.blob_oid),
+                format!("{name}={v}"),
+            ));
+            return Some(v);
         }
-        if matches!(bare, "groupId" | "artifactId" | "version")
-            && (name.starts_with("project.") || name.starts_with("pom.") || name == bare)
-        {
-            if let Some((v, line)) = builtin(bare) {
-                out.hops.push(Hop::noted(
-                    "property",
-                    Cite::new(&start_snap.snapshot, &me.path, Some(line), &me.blob_oid),
-                    format!("{name}={v}"),
-                ));
-                return Some(v);
-            }
+        // Another part of it, which is not read, stands above a property.
+        if out.dependent.is_none() && is_of_the_model(name) {
+            out.dependent = Some(MODEL.to_string());
         }
         // Profile properties of the module.
         if let Some((_, v, line)) = extra.iter().rev().find(|(k, _, _)| k == name) {
@@ -1819,10 +1901,122 @@ impl Builder<'_, '_> {
                 return Some(v.clone());
             }
         }
-        if let End::Unknown(seq) = path.end {
-            out.blocked = Some(seq);
+        match path.end {
+            End::Unknown(seq) => out.blocked = Some(seq),
+            End::Capped => out.capped = true,
+            // The short name is that of the POM, when no property has it.
+            End::Root => {
+                if let Some((v, line)) = me.own(name) {
+                    out.hops.push(Hop::noted(
+                        "property",
+                        Cite::new(&start_snap.snapshot, &me.path, Some(line), &me.blob_oid),
+                        format!("{name}={v}"),
+                    ));
+                    return Some(v);
+                }
+            }
         }
         None
+    }
+
+    /// Mark what another entry can stand for too: one whose name is not
+    /// known, or one that writes the same name in another way. Maven merges
+    /// the entries of a parent and a child as they are written, and of two
+    /// for one name the last counts, which can be that of the parent.
+    ///
+    /// Only entries that every principal sees are looked at.
+    fn unsettle(&self, units: &[Unit], managed: &mut ManagedCands) {
+        let mut vague: Vec<Vague> = Vec::new();
+        let mut clash: Vec<(String, String, u32)> = Vec::new();
+        let mut of_module: HashSet<u32> = HashSet::new();
+        for unit in units.iter().filter(|u| u.under.is_empty()) {
+            let Some(path) = unit.paths.first() else {
+                continue;
+            };
+            let local = path.links.iter().take_while(|l| l.tag.is_none());
+            let local: Vec<(usize, &Link)> = local.enumerate().collect();
+            if unit.is_module {
+                of_module.extend(local.iter().map(|(_, l)| l.seq));
+            }
+            let poms = || {
+                local
+                    .iter()
+                    .filter_map(|(d, l)| Some((*d, *l, self.c.pom(l.pom)?)))
+            };
+            let computed = |e: &Entry| {
+                let of = [&e.group, &e.artifact].into_iter().flatten();
+                of.into_iter().any(|s| s.contains("${"))
+            };
+            if !poms().any(|(_, _, p)| p.main.managed.iter().any(computed)) {
+                continue;
+            }
+            type First = (String, Option<String>, Vec<u32>);
+            let mut written: HashMap<(String, String), First> = HashMap::new();
+            for (d, link, p) in poms() {
+                for e in &p.main.managed {
+                    crate::work::step(1);
+                    let (Some(g), Some(a), Some(_)) = (&e.group, &e.artifact, &e.version) else {
+                        continue;
+                    };
+                    if self.scope_of(e, path, d, unit, &[], &[]) == Scope::Import {
+                        continue;
+                    }
+                    let known = |s: &str| {
+                        let r = self.interp_in(s, path, d, unit, &[]);
+                        r.is_known(&[]).then(|| r.value.trim().to_string())
+                    };
+                    let (Some(g), Some(a)) = (known(g), known(a)) else {
+                        vague.push(Vague {
+                            group: known(g),
+                            artifact: known(a),
+                            module: unit.is_module,
+                        });
+                        continue;
+                    };
+                    let key = (format!("{g}:{a}"), e.variant());
+                    let new = || (e.raw_name(), e.version.clone(), Vec::new());
+                    let first = written.entry(key.clone()).or_insert_with(new);
+                    first.2.push(link.seq);
+                    if first.0 != e.raw_name() && first.1 != e.version {
+                        let (name, variant) = key;
+                        let all = first.2.iter();
+                        clash.extend(all.map(|s| (name.clone(), variant.clone(), *s)));
+                    }
+                }
+            }
+        }
+        for (name, variant, seq) in clash {
+            if let Some((_, cands)) = managed.get_mut(&(false, name, variant, None)) {
+                for c in cands.iter_mut().filter(|c| c.rank == seq && c.tie == 0) {
+                    depends(std::slice::from_mut(c), "declared_twice");
+                }
+            }
+        }
+        if vague.is_empty() {
+            return;
+        }
+        let fits = |v: &Vague, name: &str, seq: u32| {
+            let (g, a) = name.split_once(':').unwrap_or((name, ""));
+            (v.module || !of_module.contains(&seq))
+                && (vague.len() > MAX_VAGUE
+                    || v.group.as_ref().is_none_or(|x| x == g)
+                        && v.artifact.as_ref().is_none_or(|x| x == a))
+        };
+        for ((plugin, name, _, _), (_, cands)) in managed.iter_mut() {
+            if *plugin {
+                continue;
+            }
+            for c in cands {
+                crate::work::step(1 + vague.len().min(MAX_VAGUE));
+                let mut of = vague.iter().take(match vague.len() > MAX_VAGUE {
+                    true => vague.len(),
+                    false => MAX_VAGUE,
+                });
+                if of.any(|v| fits(v, name, c.rank)) {
+                    depends(std::slice::from_mut(c), UNNAMED);
+                }
+            }
+        }
     }
 
     /// Turn an interpolated version into a candidate.
@@ -1925,10 +2119,7 @@ impl Builder<'_, '_> {
             .pom(self.module)
             .map(|p| p.path.clone())
             .unwrap_or_default();
-        // Managed (and plugin-managed) candidates by (namespace, name,
-        // management variant, condition).
-        type Key = (bool, String, String, Option<String>);
-        let mut managed: BTreeMap<Key, (Scope, Vec<Candidate>)> = BTreeMap::new();
+        let mut managed: ManagedCands = BTreeMap::new();
         // (fact, management variant, whether the entry states its scope)
         let mut direct: Vec<(Fact, String, bool)> = Vec::new();
         let units = std::mem::take(&mut self.units);
@@ -2219,6 +2410,7 @@ impl Builder<'_, '_> {
                 }
             }
         }
+        self.unsettle(&units, &mut managed);
         // Direct facts declared once per path: fold identical ones (same
         // name, scope, condition, line, variant), merging candidates.
         type FoldKey = (String, Scope, Option<String>, Option<u32>, bool, String);
@@ -2472,20 +2664,7 @@ impl Builder<'_, '_> {
         let (g, a) = (e.group.as_deref()?, e.artifact.as_deref()?);
         let gi = self.interp_in(g, path, d, unit, extra);
         let ai = self.interp_in(a, path, d, unit, extra);
-        let ok = gi.missing.is_empty()
-            && ai.missing.is_empty()
-            && !gi.capped
-            && !ai.capped
-            // The name that a profile can change is not known either.
-            && gi.dependent.is_none()
-            && ai.dependent.is_none()
-            && xml::entity_at(&gi.value).is_none()
-            && xml::entity_at(&ai.value).is_none()
-            && gi
-                .consulted
-                .iter()
-                .chain(ai.consulted.iter())
-                .all(|t| own.contains(t));
+        let ok = gi.is_known(own) && ai.is_known(own);
         if ok {
             Some((format!("{}:{}", gi.value.trim(), ai.value.trim()), true))
         } else {

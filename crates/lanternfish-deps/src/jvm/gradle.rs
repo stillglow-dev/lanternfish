@@ -25,12 +25,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::{Out, at, dep, gradle_reach, join, maven_coord, toml, version_constraint};
 
 mod given;
+mod layout;
 mod places;
 pub(in crate::jvm) mod rule;
 mod unread;
 mod values;
 #[cfg(test)]
 pub(in crate::jvm) use given::MAX_GIVEN;
+pub(in crate::jvm) use layout::sets_folder;
+use layout::{Layout, Placed};
 pub(in crate::jvm) use places::is_control;
 pub(in crate::jvm) use rule::is_keyword;
 #[cfg(test)]
@@ -88,20 +91,82 @@ impl Tok {
     }
 }
 
+/// The brackets that are open where a script is read, for [`Self::ends`].
+#[derive(Default)]
+struct Opened {
+    /// By bracket: its character, and whether it is the head of an `if`, a
+    /// `for` or a `while`.
+    open: Vec<(char, bool)>,
+    /// The last bracket that was closed is such a head.
+    head: bool,
+    seen: usize,
+}
+
+impl Opened {
+    /// Whether a line end after `toks`, before `next`, ends a statement.
+    fn ends(&mut self, toks: &[Tok], next: char) -> bool {
+        for (k, t) in toks.iter().enumerate().skip(self.seen) {
+            crate::work::step(1);
+            if t.is_open() {
+                let before = k.checked_sub(1).and_then(|b| toks.get(b));
+                let head = before.is_some_and(|b| {
+                    b.kind == Kind::Ident && t.is_p('(') && places::is_control(&b.text)
+                });
+                self.open.push((t.text.chars().next().unwrap_or('('), head));
+            } else if [')', ']', '}'].iter().any(|&c| t.is_p(c)) {
+                self.head = self.open.pop().is_some_and(|b| b.1);
+            }
+        }
+        self.seen = toks.len();
+        let Some(last) = toks.last() else {
+            return false;
+        };
+        let goes_on = [
+            '.', ',', '=', '+', '-', '*', '/', '(', '[', '{', '}', ';', ':', '?', '&', '|', '!',
+            '<',
+        ];
+        self.open.last().is_none_or(|b| b.0 == '{')
+            && !goes_on.iter().any(|&c| last.is_p(c))
+            && !last.is_id("else")
+            && !(last.is_p(')') && self.head)
+            && !['.', '?', ':', ',', ')', ']', '}', '=', '&', '|', ';'].contains(&next)
+    }
+}
+
 pub(crate) fn lex(src: &str, kotlin: bool, max_nesting: usize) -> Vec<Tok> {
     let cs: Vec<char> = src.chars().collect();
     let at = |k: usize| cs.get(k).copied();
     let mut toks = Vec::new();
     let mut i = 0usize;
     let mut line = 1u32;
+    // Groovy ends a line, and a comment on it, at a carriage return alone
+    // too. Kotlin ends a comment at a line feed only. What cites a line counts
+    // line feeds, so such a line end is a `;` here.
+    let alone = |i: usize| !kotlin && at(i) == Some('\r') && at(i + 1) != Some('\n');
+    let mut returned = false;
+    let mut opened = Opened::default();
     while let Some(c) = at(i) {
+        let comment = c == '/' && matches!(at(i + 1), Some('/' | '*'));
+        if returned && !c.is_whitespace() && !comment {
+            returned = false;
+            if opened.ends(&toks, c) {
+                toks.push(Tok {
+                    kind: Kind::Punct,
+                    text: ";".into(),
+                    line,
+                    interp: false,
+                });
+            }
+        }
         if c == '\n' {
             line = line.saturating_add(1);
             i += 1;
+            returned = false;
         } else if c.is_whitespace() {
+            returned |= alone(i);
             i += 1;
         } else if c == '/' && at(i + 1) == Some('/') {
-            while at(i).is_some_and(|c| c != '\n') {
+            while at(i).is_some_and(|c| c != '\n') && !alone(i) {
                 i += 1;
             }
         } else if c == '/' && at(i + 1) == Some('*') {
@@ -127,7 +192,7 @@ pub(crate) fn lex(src: &str, kotlin: bool, max_nesting: usize) -> Vec<Tok> {
                 i += 1;
             }
         } else if c == '#' && i == 0 && at(1) == Some('!') {
-            while at(i).is_some_and(|c| c != '\n') {
+            while at(i).is_some_and(|c| c != '\n') && !alone(i) {
                 i += 1;
             }
         } else if c == '"' || c == '\'' {
@@ -743,6 +808,8 @@ struct Facts {
     /// those of [`script_kind`].
     build_file: Option<u32>,
     project_dirs: Vec<(String, String)>,
+    /// The folders of the projects, as far as they are known.
+    layout: Layout,
     /// `project(path).name = "x"`: (path, name, line).
     renames: Vec<(String, String, u32)>,
     helpers: Vec<(String, u32, usize)>,
@@ -2358,8 +2425,12 @@ fn read(
     let settings = matches!(kind, None | Some(ScriptKind::Settings));
     let mut facts = scan(toks, m, kotlin, settings, max_nesting);
     let v = rule::View { toks, m, kotlin };
+    if kind == Some(ScriptKind::ScriptPlugin) {
+        facts.layout = Layout::of(&v);
+    }
     if settings {
         facts.values = rule::Values::of_others(&v, true);
+        facts.layout = Layout::of(&v);
     } else {
         facts.values = rule::Values::of(&v, &facts.vars);
         facts.values.bind_all(&mut facts.deps);
@@ -2884,62 +2955,95 @@ fn parse_catalog(
     Some(cat)
 }
 
-/// `gradle.properties`: `key=value`, `key: value`, `#` / `!` comments,
-/// backslash continuations.
-pub(crate) fn parse_properties(text: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let mut pending = String::new();
-    for raw in text.lines() {
-        let line = raw.trim_start();
-        if pending.is_empty() && (line.starts_with('#') || line.starts_with('!')) {
+/// The entries of a `gradle.properties`, each with the line it starts on, in
+/// the way that `java.util.Properties` reads them: a name ends at `=`, `:` or
+/// a blank, a backslash at the end of a line joins the next one, and one in
+/// front of a character stands for that. What is behind a value belongs to
+/// it. A byte that is not ASCII is one character.
+fn property_entries(text: &str) -> Vec<(String, String, u32)> {
+    let bytes: String;
+    let text = match text.is_ascii() {
+        true => text,
+        false => {
+            bytes = text.bytes().map(char::from).collect();
+            &bytes
+        }
+    };
+    let blank = |c: char| [' ', '\t', '\u{c}'].contains(&c);
+    let mut out = Vec::new();
+    let mut open: Option<(String, u32)> = None;
+    let mut lines = super::java_lines(text).peekable();
+    while let Some((n, raw)) = lines.next() {
+        crate::work::step(1);
+        let line = raw.trim_start_matches(blank);
+        if open.is_none() && (line.is_empty() || line.starts_with(['#', '!'])) {
             continue;
         }
-        if let Some(cont) = line.strip_suffix('\\') {
-            pending.push_str(cont);
-            continue;
-        }
-        pending.push_str(line);
-        let full = std::mem::take(&mut pending);
-        if let Some(i) = full.find(['=', ':']) {
-            let k = full.get(..i).unwrap_or("").trim();
-            let v = full.get(i + 1..).unwrap_or("").trim();
-            if !k.is_empty() {
-                out.insert(k.to_string(), v.to_string());
+        let (mut full, start) = open.take().unwrap_or((String::new(), n));
+        let ends = line.bytes().rev().take_while(|&b| b == b'\\').count();
+        if ends % 2 == 1 {
+            full.push_str(line.get(..line.len() - 1).unwrap_or(""));
+            if lines.peek().is_some() {
+                open = Some((full, start));
+                continue;
             }
+        } else {
+            full.push_str(line);
+        }
+        let mut escaped = false;
+        let end = full.find(|c: char| {
+            let ends = !escaped && (blank(c) || c == '=' || c == ':');
+            escaped = !escaped && c == '\\';
+            ends
+        });
+        let (key, rest) = full.split_at(end.unwrap_or(full.len()));
+        let rest = rest.trim_start_matches(blank);
+        let rest = rest.strip_prefix(['=', ':']).unwrap_or(rest);
+        let value = rest.trim_start_matches(blank);
+        out.push((unescape(key), unescape(value), start));
+    }
+    out
+}
+
+/// A name or a value of a property file without its backslashes.
+fn unescape(s: &str) -> String {
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('f') => out.push('\u{c}'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                let c = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32);
+                out.push(c.unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+            Some(c) => out.push(c),
+            None => {}
         }
     }
     out
 }
 
-/// `gradle.properties`: the line each key's (last) logical line starts on,
-/// with the same comment and continuation rules as [`parse_properties`].
+/// `gradle.properties`: the value of each key.
+pub(crate) fn parse_properties(text: &str) -> HashMap<String, String> {
+    let all = property_entries(text).into_iter();
+    all.map(|(k, v, _)| (k, v)).collect()
+}
+
+/// `gradle.properties`: the line each key's (last) entry starts on.
 pub(crate) fn property_lines(text: &str) -> HashMap<String, u32> {
-    let mut out = HashMap::new();
-    let mut pending = String::new();
-    let mut start = 0u32;
-    for (i, raw) in text.lines().enumerate() {
-        let n = u32::try_from(i + 1).unwrap_or(u32::MAX);
-        let line = raw.trim_start();
-        if pending.is_empty() && (line.starts_with('#') || line.starts_with('!')) {
-            continue;
-        }
-        if pending.is_empty() {
-            start = n;
-        }
-        if let Some(cont) = line.strip_suffix('\\') {
-            pending.push_str(cont);
-            continue;
-        }
-        pending.push_str(line);
-        let full = std::mem::take(&mut pending);
-        if let Some(i) = full.find(['=', ':']) {
-            let k = full.get(..i).unwrap_or("").trim();
-            if !k.is_empty() {
-                out.insert(k.to_string(), start);
-            }
-        }
-    }
-    out
+    let all = property_entries(text).into_iter();
+    all.map(|(k, _, n)| (k, n)).collect()
 }
 
 // ---------------------------------------------------------------- model
@@ -2987,9 +3091,22 @@ struct Project {
     name: String,
     role: ModuleRole,
     module: Option<ModuleIdx>,
+    /// How well `root` and `path` are known.
+    placed: Placed,
     /// The convention scripts whose rows are the project's, in whatever way
     /// they are applied to it, nearest first.
     conventions: Vec<usize>,
+}
+
+impl Project {
+    /// Its folder, or that of its build when it is moved out of that: what
+    /// the build has for all counts there.
+    fn top_dir(&self) -> &str {
+        match under(&self.dir, &self.root) {
+            true => &self.dir,
+            false => &self.root,
+        }
+    }
 }
 
 struct Gradle<'a> {
@@ -3034,6 +3151,8 @@ struct Gradle<'a> {
     places: given::Places,
     /// The scripts that are noted as not read in full.
     noted: HashSet<usize>,
+    /// The build of a script that is not the nearest one above it, by folder.
+    moved_to: HashMap<String, String>,
     /// Project dir -> project.
     root_of: HashMap<String, usize>,
     /// (build root, project path) -> project.
@@ -3097,6 +3216,9 @@ impl Notation {
 
 impl<'a> Gradle<'a> {
     fn build_root(&self, dir: &str) -> String {
+        if let Some(root) = self.moved_to.get(dir) {
+            return root.clone();
+        }
         let mut d = dir;
         loop {
             if self.settings.contains_key(d) || d.is_empty() {
@@ -3123,7 +3245,11 @@ impl<'a> Gradle<'a> {
         for p in &self.projects {
             accessors.push(self.accessor_of(p));
         }
-        for (i, (p, acc)) in self.projects.iter().zip(accessors).enumerate() {
+        let all = self.projects.iter().zip(accessors).enumerate();
+        // Those whose path is known come before those that may have it.
+        let (known, rest): (Vec<_>, Vec<_>) =
+            all.partition(|(_, (p, _))| p.placed == Placed::Known);
+        for (i, (p, acc)) in known.into_iter().chain(rest) {
             self.root_of.entry(p.dir.clone()).or_insert(i);
             self.by_path
                 .entry((p.root.clone(), p.path.clone()))
@@ -3183,7 +3309,7 @@ impl<'a> Gradle<'a> {
     }
 
     fn catalog(&self, p: &Project, name: &str) -> Option<&Catalog> {
-        self.catalog_near(&p.dir, name)
+        self.catalog_near(p.top_dir(), name)
     }
 
     /// The catalog `name` of the nearest folder at or above `dir` that has
@@ -3219,6 +3345,8 @@ impl<'a> Gradle<'a> {
     ) -> (Option<Versioned>, bool) {
         let entry = self.catalog_changed(p, name, table, alias);
         let versions = gradle_reach::Table::Versions;
+        // It is not known which build, and so which catalog.
+        let entry = entry || p.placed == Placed::Lost;
         let of = |r: &String| self.catalog_changed(p, name, versions, r);
         let mut v = v.clone();
         if entry || via.as_ref().is_some_and(of) {
@@ -3440,6 +3568,18 @@ impl<'a> Gradle<'a> {
         }
     }
 
+    /// Whether the project `path` of `from` can be another one than
+    /// [`Self::find_project`] gives.
+    fn is_loose(&self, from: &Project, path: &str) -> bool {
+        let unread = self.layout(&from.root).is_some_and(|l| l.unread.is_some());
+        let relative = !path.starts_with(':') && from.placed != Placed::Known;
+        let at = self.find_project(from, path);
+        let at = at.and_then(|i| self.projects.get(i));
+        relative
+            || from.placed == Placed::Lost
+            || (unread && at.is_none_or(|p| p.placed != Placed::Known))
+    }
+
     /// Interpret one argument expression of a dependency declaration.
     fn interpret(
         &self,
@@ -3580,7 +3720,7 @@ impl<'a> Gradle<'a> {
                         Notation::Project {
                             target: self.find_project(p, &path),
                             raw: format!("project({path:?})"),
-                            unsure,
+                            unsure: unsure || self.is_loose(p, &path),
                         },
                         scope,
                     )),
@@ -4293,6 +4433,10 @@ impl<'a> Gradle<'a> {
 
     /// Why `excl` rules project `p` out, if it does.
     fn excluded(&self, p: &Project, excl: &[Excl]) -> Option<String> {
+        // Its name is not known.
+        if p.placed != Placed::Known {
+            return None;
+        }
         for e in excl {
             match e {
                 Excl::Name(n) if *n == p.name => {
@@ -4405,6 +4549,7 @@ impl<'a> Gradle<'a> {
                 (Err(_), _) => computed = true,
             }
         }
+        let computed = computed || p.placed != Placed::Known;
         (p.name.clone(), false, self.name_provenance(p), computed)
     }
 
@@ -4709,6 +4854,7 @@ fn load<'a>(
         from: std::cell::RefCell::new((None, Vec::new(), None)),
         places: given::Places::default(),
         noted: HashSet::new(),
+        moved_to: HashMap::new(),
         root_of: HashMap::new(),
         by_path: HashMap::new(),
         by_name: HashMap::new(),
@@ -4888,12 +5034,15 @@ fn load<'a>(
     }
 
     // Projects.
+    g.moved_elsewhere(&found);
+    let layouts = g.layouts();
+    let mut moved_to = HashMap::new();
     for &s in &build_scripts {
         let Some(sc) = g.scripts.get(s) else {
             continue;
         };
         let dir = dirname(&sc.file.path).to_string();
-        let root = g.build_root(&dir);
+        let (root, placed_at, placed) = g.place(&layouts, &dir);
         let settings = g.settings_facts(&root);
         let rel = if root.is_empty() {
             dir.clone()
@@ -4903,9 +5052,15 @@ fn load<'a>(
                 .trim_start_matches('/')
                 .to_string()
         };
-        let path = settings
-            .and_then(|st| {
-                st.project_dirs.iter().find_map(|(p, d)| {
+        let known = placed_at.as_deref().filter(|_| placed == Placed::Known);
+        // The last part of the path is the name.
+        let leaf = known.and_then(|p| p.rsplit(':').next());
+        let leaf = leaf.filter(|l| !l.is_empty() && !l.contains('/'));
+        let leaf = leaf.map(str::to_string);
+        // A guess, when it is not known.
+        let path = placed_at
+            .or_else(|| {
+                settings?.project_dirs.iter().find_map(|(p, d)| {
                     (join(&root, d).as_deref() == Some(dir.as_str())).then(|| p.clone())
                 })
             })
@@ -4932,6 +5087,7 @@ fn load<'a>(
                     })
                     .flatten()
             })
+            .or(leaf)
             .unwrap_or_else(|| basename(&dir).to_string());
         let mut role = classify_role(&sc.file.path);
         if role == ModuleRole::Primary
@@ -4947,10 +5103,17 @@ fn load<'a>(
             name,
             role,
             module: None,
+            placed,
             conventions: Vec::new(),
         });
     }
 
+    for p in &g.projects {
+        if g.build_root(&p.dir) != p.root {
+            moved_to.insert(p.dir.clone(), p.root.clone());
+        }
+    }
+    g.moved_to = moved_to;
     g.index_projects();
     let logic = found.logic.iter().map(|l| {
         let file = format!("{}/src", l.dir);
@@ -5043,7 +5206,9 @@ impl<'a> Judge<'a> {
     /// names there.
     pub(crate) fn catalogs(&self, dir: &str) -> BTreeMap<&str, &str> {
         let mut out = BTreeMap::new();
-        for d in ups(dir) {
+        let project = self.g.root_of.get(dir);
+        let project = project.and_then(|&i| self.g.projects.get(i));
+        for d in ups(project.map_or(dir, Project::top_dir)) {
             for (name, i) in self.g.catalog_at.get(d).into_iter().flatten() {
                 if let Some(c) = self.g.catalogs.get(*i) {
                     out.entry(name.as_str()).or_insert(c.path.as_str());
@@ -5474,7 +5639,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 }
             }
             for (n, _) in &mut ns {
-                if let (Notation::Coord { version, .. }, Some(rich)) = (n, &d.rich) {
+                if let (Notation::Coord { version, .. }, Some(rich)) = (&mut *n, &d.rich) {
                     *version = Some(match rich {
                         Rich::Plain(v) => {
                             let (c, reason) = version_constraint(v);
@@ -5485,6 +5650,19 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                             reason: Some("version needs evaluation: version { ... }".into()),
                         },
                     });
+                }
+                // The filter of the block goes by the name of the project.
+                let filtered = d.spread.as_ref().is_some_and(|s| !s.excl.is_empty());
+                if let (
+                    Notation::Coord {
+                        version: Some(v), ..
+                    },
+                    true,
+                ) = (n, filtered)
+                    && p.placed != Placed::Known
+                {
+                    let why = "version needs evaluation: the project is not known";
+                    v.reason.get_or_insert_with(|| why.into());
                 }
             }
             if unsure.is_none() && ns.iter().any(|(n, _)| n.unsure()) {
@@ -5548,8 +5726,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             continue;
         };
         let buildscript = basename(&f.path).starts_with("buildscript");
-        for (n, line) in text.lines().enumerate() {
-            let line_no = u32::try_from(n + 1).unwrap_or(u32::MAX);
+        for (line_no, line) in super::java_lines(text) {
             let l = line.trim();
             if l.is_empty() || l.starts_with('#') || l.starts_with("empty=") {
                 continue;

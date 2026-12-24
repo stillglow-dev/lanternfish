@@ -1344,3 +1344,994 @@ fn the_nearest_catalog_counts() {
     assert_eq!(both(&files, "sub/x/build.gradle").as_deref(), Some("3"));
     assert_eq!(both(&files, A).as_deref(), Some("1"));
 }
+
+/// The import of the BOM `g:{id}` in its version 1.
+fn import(id: &str) -> String {
+    format!(
+        "<dependency><groupId>g</groupId><artifactId>{id}</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>"
+    )
+}
+
+/// The parent `x:m:1`, which is in no file of the build.
+const AWAY: &str =
+    "<parent><groupId>x</groupId><artifactId>m</artifactId><version>1</version></parent>";
+
+/// The POMs `all`, each in a folder of its name, and `r` at the top.
+fn poms(all: &[(&'static str, String)]) -> Files<'static> {
+    let at = |id: &str| match id {
+        "r" => POM,
+        "b1" => "b1/pom.xml",
+        "b2" => "b2/pom.xml",
+        "b3" => "b3/pom.xml",
+        _ => "p/pom.xml",
+    };
+    all.iter().map(|(id, b)| (at(id), pom(id, b))).collect()
+}
+
+/// A parent or a BOM that is not here stands above every import that comes
+/// after it, also when an imported BOM has it. What the POM or its parent
+/// manages itself stands above that.
+#[test]
+fn what_is_not_here_can_manage_what_a_later_import_does() {
+    let two = || ("b2", manages(&version("2")));
+    let use_it = uses(&left(""));
+    let parent = |id: &str| {
+        format!(
+            "<parent><groupId>g</groupId><artifactId>{id}</artifactId><version>1</version></parent>"
+        )
+    };
+    let none = manages(&import("none"));
+    let root = |more: &str, all: &[&str]| {
+        let all: String = all.iter().map(|i| import(i)).collect();
+        ("r", format!("{more}{}{use_it}", manages(&all)))
+    };
+    type Case<'c> = (&'c str, Vec<(&'static str, String)>, Option<&'c str>);
+    let cases: Vec<Case<'_>> = vec![
+        ("no parent", vec![root("", &["b2"]), two()], Some("2")),
+        ("the parent", vec![root(AWAY, &["b2"]), two()], None),
+        (
+            "the parent of the parent",
+            vec![root(&parent("p"), &["b2"]), ("p", AWAY.into()), two()],
+            None,
+        ),
+        (
+            "a parent that is here",
+            vec![root(&parent("p"), &["b2"]), ("p", String::new()), two()],
+            Some("2"),
+        ),
+        (
+            "the parent of an earlier BOM",
+            vec![root("", &["b1", "b2"]), ("b1", AWAY.into()), two()],
+            None,
+        ),
+        (
+            "the parent of a later BOM",
+            vec![root("", &["b2", "b1"]), ("b1", AWAY.into()), two()],
+            Some("2"),
+        ),
+        (
+            "an import of an earlier BOM",
+            vec![root("", &["b1", "b2"]), ("b1", none.clone()), two()],
+            None,
+        ),
+        (
+            "an import of a later BOM",
+            vec![root("", &["b2", "b1"]), ("b1", none.clone()), two()],
+            Some("2"),
+        ),
+        (
+            "the parent of the parent of an earlier BOM",
+            vec![
+                root("", &["b1", "b2"]),
+                ("b1", parent("p")),
+                ("p", AWAY.into()),
+                two(),
+            ],
+            None,
+        ),
+        (
+            "the parent of a BOM in an earlier BOM",
+            vec![
+                root("", &["b1", "b2"]),
+                ("b1", manages(&import("b3"))),
+                ("b3", AWAY.into()),
+                two(),
+            ],
+            None,
+        ),
+        (
+            "an import of a BOM in an earlier BOM",
+            vec![
+                root("", &["b1", "b2"]),
+                ("b1", manages(&import("b3"))),
+                ("b3", none.clone()),
+                two(),
+            ],
+            None,
+        ),
+        // The doubt is in the BOM that has the version.
+        (
+            "the parent of the BOM, which imports it",
+            vec![
+                root("", &["b1"]),
+                ("b1", format!("{AWAY}{}", manages(&import("b2")))),
+                two(),
+            ],
+            None,
+        ),
+        (
+            "an earlier import of the BOM",
+            vec![
+                root("", &["b1"]),
+                ("b1", manages(&(import("none") + &import("b2")))),
+                two(),
+            ],
+            None,
+        ),
+        (
+            "the parent of the BOM, which manages it",
+            vec![
+                root("", &["b1"]),
+                ("b1", format!("{AWAY}{}", manages(&version("2")))),
+            ],
+            Some("2"),
+        ),
+        (
+            "the POM manages it",
+            vec![(
+                "r",
+                format!(
+                    "{AWAY}{}{use_it}",
+                    manages(&(import("none") + &version("2")))
+                ),
+            )],
+            Some("2"),
+        ),
+        (
+            "the parent manages it, whose parent is not here",
+            vec![
+                root(&parent("p"), &["none"]),
+                ("p", format!("{AWAY}{}", manages(&version("2")))),
+            ],
+            Some("2"),
+        ),
+    ];
+    for (name, all, want) in cases {
+        assert_eq!(both(&poms(&all), POM).as_deref(), want, "{name}");
+    }
+}
+
+/// What makes the version of an inner BOM uncertain does so in every POM
+/// that takes it from there.
+#[test]
+fn the_doubt_of_an_inner_bom_reaches_the_pom_that_uses_it() {
+    let above = |v: &str| {
+        format!(
+            "<parent><groupId>g</groupId><artifactId>p</artifactId><version>{v}</version></parent>"
+        )
+    };
+    let on = profile("on", &format!("{ON}{}", manages(&version("3"))));
+    let gated = format!("{}<profiles>{on}</profiles>", manages(&version("2")));
+    let two = manages(&version("2"));
+    for (inner, want) in [
+        (format!("{two}{}", above("1")), Some("2")),
+        (above("1"), Some("5")),
+        // The parent that is here has another version.
+        (above("7"), None),
+        (gated, None),
+        (manages(&(version("2") + &version("3"))), None),
+        (
+            properties("<va>2</va>") + &manages(&version("${va}")),
+            Some("2"),
+        ),
+        (manages(&version("${va}")), None),
+    ] {
+        let p = ("p", manages(&version("5")));
+        let direct = poms(&[
+            ("r", manages(&import("b1")) + &uses(&left(""))),
+            ("b1", inner.clone()),
+            p.clone(),
+        ]);
+        assert_eq!(both(&direct, POM).as_deref(), want, "{inner}");
+        let through = poms(&[
+            ("r", manages(&import("b2")) + &uses(&left(""))),
+            ("b2", manages(&import("b1"))),
+            ("b1", inner.clone()),
+            p,
+        ]);
+        assert_eq!(both(&through, POM).as_deref(), want, "in two: {inner}");
+    }
+}
+
+/// `${project.version}` is what the POM says of itself, whatever property
+/// has that name. `${version}` is that only when no property has the name.
+#[test]
+fn a_short_name_is_that_of_a_property_first() {
+    let own = |v: &str, props: &str| properties(props) + &uses(&version(v));
+    for (v, props, want) in [
+        ("${version}", "", Some("1")),
+        ("${version}", "<version>9</version>", Some("9")),
+        ("${groupId}", "", Some("g")),
+        ("${groupId}", "<groupId>9</groupId>", Some("9")),
+        ("${artifactId}", "", Some("r")),
+        ("${artifactId}", "<artifactId>9</artifactId>", Some("9")),
+        (
+            "${project.version}",
+            "<project.version>9</project.version>",
+            Some("1"),
+        ),
+        ("${pom.version}", "<pom.version>9</pom.version>", Some("1")),
+        ("${pom.groupId}", "<pom.groupId>9</pom.groupId>", Some("g")),
+        // There is no parent, so this is a property like any other.
+        (
+            "${project.parent.version}",
+            "<project.parent.version>9</project.parent.version>",
+            None,
+        ),
+        (
+            "${parent.version}",
+            "<parent.version>9</parent.version>",
+            Some("9"),
+        ),
+        ("${parent.version}", "", None),
+        // Other parts of the POM are not read, and neither is what Maven
+        // sets itself.
+        ("${project.url}", "<project.url>9</project.url>", None),
+        ("${packaging}", "<packaging>9</packaging>", None),
+        ("${packaging}", "", None),
+        ("${basedir}", "<basedir>9</basedir>", None),
+        (
+            "${project.x.version}",
+            "<project.x.version>9</project.x.version>",
+            Some("9"),
+        ),
+    ] {
+        let files = vec![(POM, pom("r", &own(v, props)))];
+        assert_eq!(both(&files, POM).as_deref(), want, "{v} {props}");
+    }
+    // A profile gives such a property too.
+    for (name, want) in [("version", None), ("project.version", Some("1"))] {
+        let on = profile(
+            "on",
+            &format!("{ON}{}", properties(&format!("<{name}>9</{name}>"))),
+        );
+        let body = own(&format!("${{{name}}}"), "") + &format!("<profiles>{on}</profiles>");
+        let files = vec![(POM, pom("r", &body))];
+        assert_eq!(both(&files, POM).as_deref(), want, "{name} in a profile");
+        let inner = format!(
+            "<profiles>{}</profiles>",
+            profile(
+                "p",
+                &(properties(&format!("<{name}>9</{name}>"))
+                    + &uses(&version(&format!("${{{name}}}"))))
+            )
+        );
+        let files = vec![(POM, pom("r", &inner))];
+        let want = if name == "version" { "9" } else { "1" };
+        assert_eq!(row(&files, POM, LEFT).as_deref(), Some(want), "{name}");
+        assert_eq!(profile_fact(&files, "p").as_deref(), Some(want), "{name}");
+    }
+}
+
+/// The property can be one of a parent, and a BOM has its own.
+#[test]
+fn a_short_name_can_be_a_property_of_a_parent() {
+    let nine = properties("<version>9</version>");
+    let short = uses(&version("${version}"));
+    let under = |root: &str, body: &str| {
+        let files = vec![(POM, pom("r", root)), ("a/pom.xml", child("a", "1", body))];
+        both(&files, "a/pom.xml")
+    };
+    assert_eq!(under(&nine, &short).as_deref(), Some("9"));
+    assert_eq!(under("", &short).as_deref(), Some("1"));
+    assert_eq!(under(AWAY, &short), None);
+    assert_eq!(under(&(nine.clone() + AWAY), &short).as_deref(), Some("9"));
+    let long = uses(&version("${project.version}"));
+    assert_eq!(under(AWAY, &long).as_deref(), Some("1"));
+    let above = uses(&version("${project.parent.version}"));
+    assert_eq!(under(AWAY, &above).as_deref(), Some("1"));
+    // An own property that is found first settles it.
+    let mine = properties("<version>8</version>") + &short;
+    assert_eq!(under(AWAY, &mine).as_deref(), Some("8"));
+
+    let bom = |root: &str, b: &str| {
+        let root = format!("{root}{}{}", manages(&import("b1")), uses(&left("")));
+        both(&poms(&[("r", root), ("b1", b.to_string())]), POM)
+    };
+    let short = manages(&version("${version}"));
+    assert_eq!(bom("", &short).as_deref(), Some("1"));
+    assert_eq!(bom(&nine, &short).as_deref(), Some("1"));
+    assert_eq!(bom("", &(nine + &short)).as_deref(), Some("9"));
+    assert_eq!(bom("", &(AWAY.to_string() + &short)), None);
+}
+
+/// Maven merges what a parent and a child manage by the way that a name is
+/// written, and then takes the last entry for one name.
+#[test]
+fn a_name_that_is_written_in_two_ways_is_not_certain() {
+    let entry = |g: &str, v: &str| {
+        format!(
+            "<dependency><groupId>{g}</groupId><artifactId>left</artifactId><version>{v}</version></dependency>"
+        )
+    };
+    let run = |root: &str, a: &str| {
+        let files = vec![
+            (POM, pom("r", &(properties("<ga>org.ex</ga>") + root))),
+            (
+                "a/pom.xml",
+                child("a", "1", &format!("{a}{}", uses(&left("")))),
+            ),
+        ];
+        both(&files, "a/pom.xml")
+    };
+    let (short, long) = (
+        |v| manages(&entry("${ga}", v)),
+        |v| manages(&entry("org.ex", v)),
+    );
+    // Maven has 3 for the first two.
+    assert_eq!(run(&long("3"), &short("2")), None);
+    assert_eq!(run(&short("3"), &long("2")), None);
+    assert_eq!(run(&short("2"), &long("2")).as_deref(), Some("2"));
+    assert_eq!(run(&long("3"), &long("2")).as_deref(), Some("2"));
+    assert_eq!(run(&short("3"), &short("2")).as_deref(), Some("2"));
+    // A name that is not known fits each that has the same known part.
+    let vague = |g: &str, a: &str| {
+        manages(&format!(
+            "<dependency><groupId>{g}</groupId><artifactId>{a}</artifactId><version>3</version></dependency>"
+        ))
+    };
+    for (g, a, want) in [
+        ("${none}", "left", None),
+        ("org.ex", "${none}", None),
+        ("${none}", "right", Some("2")),
+        ("org.ey", "${none}", Some("2")),
+    ] {
+        assert_eq!(run(&vague(g, a), &long("2")).as_deref(), want, "{g}:{a}");
+        // In a BOM it stands below the POM, and not below other BOMs.
+        let of = |own: &str, more: &str| {
+            let all = manages(&format!("{}{}{more}", import("b1"), import("b2")));
+            both(
+                &poms(&[
+                    ("r", format!("{all}{}", uses(&left("")))),
+                    ("b1", vague(g, a)),
+                    ("b2", own.to_string()),
+                ]),
+                POM,
+            )
+        };
+        assert_eq!(of(&long("2"), "").as_deref(), want, "{g}:{a}");
+        assert_eq!(of("", &entry("org.ex", "2")).as_deref(), Some("2"));
+    }
+    // Only so many are compared.
+    let many = |n: usize| {
+        let all: String = (0..n)
+            .map(|i| format!("<dependency><groupId>${{none}}</groupId><artifactId>x{i}</artifactId><version>3</version></dependency>"))
+            .collect();
+        run(&manages(&all), &long("2"))
+    };
+    assert_eq!(many(32).as_deref(), Some("2"));
+    assert_eq!(many(33), None);
+}
+
+/// A type that can be another one takes another version.
+#[test]
+fn a_type_in_doubt_makes_a_managed_version_uncertain() {
+    let jar = |t: &str| left(&format!("<type>{t}</type>"));
+    let all = manages(&(version("1") + &left("<version>2</version><type>test-jar</type>")));
+    let on = |t: &str| {
+        let on = profile("on", &format!("{ON}{}", properties(&format!("<t>{t}</t>"))));
+        let body = properties("<t>jar</t>") + &all + &uses(&jar("${t}"));
+        let files = vec![(POM, pom("r", &format!("{body}<profiles>{on}</profiles>")))];
+        row(&files, POM, LEFT)
+    };
+    assert_eq!(on("jar").as_deref(), Some("1"));
+    assert_eq!(on("test-jar"), None);
+}
+
+/// A cross-project block gives its value only when it gets to it. Gradle has
+/// 1, from the property file, where the block does not.
+#[test]
+fn a_shared_value_counts_when_its_statement_always_runs() {
+    let sets = ["ext.va = '2'", "ext { va = '2' }", "ext.set('va', '2')"];
+    let forms = [
+        ("SET", Some("2")),
+        ("p -> SET", Some("2")),
+        ("SET\nif (it.name == 'b') return", Some("2")),
+        ("if (it.name == 'b') { println 'b' }\nSET", Some("2")),
+        ("def f = { return 1 }\nSET", Some("2")),
+        ("for (x in [1]) { if (x) break }\nSET", Some("2")),
+        ("if (it.name == 'b') SET", None),
+        ("if (it.name == 'b')\nSET", None),
+        ("if (it.name == 'b' ||\n it.name == 'c')\nSET", None),
+        ("if (it.path != ':')\nif (it.name == 'b')\nSET", None),
+        ("if (it.name != 'b') { } else SET", None),
+        ("if (it.name != 'b') { } else if (it.name == 'b') SET", None),
+        ("if (it.name != 'b') { }\nelse\nSET", None),
+        ("for (x in (it.name == 'b' ? [1] : [])) SET", None),
+        ("while (false) SET", None),
+        ("if (it.name == 'a') return\nSET", None),
+        ("if (it.name == 'a') { return }\nSET", None),
+        ("if (it.name == 'a') return;SET", None),
+        ("for (x in [1]) { if (it.name == 'a') return }\nSET", None),
+    ];
+    for all in ["allprojects", "subprojects"] {
+        for (form, want) in forms {
+            for set in sets {
+                let s = format!("{all} {{ {} }}", form.replace("SET", set));
+                let of = both(&gradle(&s, USES, ""), A);
+                assert_eq!(of.as_deref(), want, "{s}");
+            }
+        }
+    }
+    for s in [
+        "subprojects { it.name == 'b' && (ext.set('va', '2')) }",
+        "subprojects { it.name == 'b' ? (ext.set('va', '2')) : 1 }",
+        "subprojects { it.name == 'a' || (ext.set('va', '2')) }",
+        "if (false) subprojects { ext.va = '2' }",
+        "if (false)\nsubprojects { ext { va = '2' } }",
+        "if (project.hasProperty('x')) return\nsubprojects { ext.va = '2' }",
+        // In Groovy this gives the variable a value.
+        "def va = '3'\nsubprojects { ext { va = '2' } }",
+    ] {
+        assert_eq!(both(&gradle(s, USES, ""), A), None, "{s}");
+    }
+    // The version that every project has.
+    let uses = "dependencies { api \"org.ex:left:$version\" }\n";
+    for (s, want) in [
+        ("allprojects { version = '2' }", Some("2")),
+        ("allprojects { version '2' }", Some("2")),
+        ("allprojects { if (it.name == 'b') version = '2' }", None),
+        ("allprojects { if (it.name == 'b') version '2' }", None),
+        (
+            "allprojects { if (it.name == 'a') return\nversion = '2' }",
+            None,
+        ),
+    ] {
+        let mut files = gradle(s, uses, "");
+        files[4].1 = "version=1\n".into();
+        assert_eq!(both(&files, A).as_deref(), want, "{s}");
+    }
+}
+
+/// The same in the script of the project itself.
+#[test]
+fn a_value_behind_a_branch_without_brackets_is_not_certain() {
+    for (form, want) in [
+        ("SET", Some("2")),
+        ("if (true) { println 1 }\nSET", Some("2")),
+        ("if (true) println 1\nSET", Some("2")),
+        ("if (name == 'z') SET", None),
+        ("if (name == 'z')\nSET", None),
+        ("if (name == 'z') {\n} else\nSET", None),
+        ("if (path != ':')\nif (name == 'z')\nSET", None),
+        ("for (x in []) SET", None),
+        ("while (false) SET", None),
+    ] {
+        for set in ["ext.va = '2'", "ext { va = '2' }", "project.ext.va = '2'"] {
+            let own = form.replace("SET", set);
+            let script = format!("{own}\n{USES}");
+            assert_eq!(both(&gradle("", &script, ""), A).as_deref(), want, "{own}");
+        }
+    }
+    // A variable of the script hides the property of its name.
+    let hides = format!("def va = '3'\next {{ va = '2' }}\n{USES}");
+    assert_eq!(both(&gradle("", &hides, ""), A), None);
+    // So it does in a block for other projects, where Gradle has 3.
+    let uses = "subprojects { dependencies { api \"org.ex:left:$va\" } }";
+    for (first, want) in [
+        ("ext.va = '1'\ndef va = '3'", None),
+        ("def va = '3'\next.va = '1'", None),
+        ("ext.va = '3'", Some("1")),
+        ("def va = '3'", Some("3")),
+    ] {
+        let files = gradle(&format!("{first}\n{uses}"), "", "");
+        let of = row(&files, A, LEFT);
+        assert_eq!(of.as_deref(), want, "{first}");
+    }
+    let mine = "dependencies { api \"org.ex:left:${rootProject.va}\" }\n";
+    let root = "def va = '2'\next { va = '2' }";
+    assert_eq!(both(&gradle(root, mine, ""), A), None);
+}
+
+/// Groovy ends a line, and a comment on it, at a carriage return alone.
+#[test]
+fn a_carriage_return_alone_ends_a_line_of_groovy() {
+    for (script, want) in [
+        ("// c\rext.va = '2'\nUSES", "2"),
+        ("ext.vb = '1' // c\rext.va = '2'\nUSES", "2"),
+        ("ext.va = '2'\rUSES", "2"),
+        ("ext.va =\r'2'\rUSES", "2"),
+        ("ext\r.va = '2'\nUSES", "2"),
+        ("import java.io.File\rext.va = '2'\rUSES", "2"),
+        ("#!x\rext.va = '2'\nUSES", "2"),
+        ("/* a\rb */ ext.va = '2'\rUSES", "2"),
+        ("dependencies { // c\r api 'org.ex:left:2'\n}\n", "2"),
+        (
+            "dependencies {\r  // c\r  api('org.ex:right:7')\r  api('org.ex:left:2')\r}\r",
+            "2",
+        ),
+        ("// c\r\next.va = '2'\r\nUSES", "2"),
+        // These are no line ends.
+        ("// c\u{85}ext.va = '2'\nUSES", "1"),
+        ("// c\u{2028}ext.va = '2'\nUSES", "1"),
+        ("// c\u{c}ext.va = '2'\nUSES", "1"),
+    ] {
+        let script = script.replace("USES", USES);
+        let of = both(&gradle("", &script, ""), A);
+        assert_eq!(of.as_deref(), Some(want), "{script:?}");
+    }
+    // Every declaration has its row, with the line that git shows.
+    let all = "configurations { api }\r// one\rdependencies {\r  api 'org.ex:left:1'\r  // two\r  api 'org.ex:right:2'\r}\n// three\rdependencies { api 'org.ex:mid:3' }\n";
+    let out = parse_all(&[(A.to_string(), all.to_string())], &[]);
+    let rows = out.dependencies.iter();
+    let rows: Vec<_> = rows
+        .map(|d| (d.coordinate.name.as_str(), d.provenance.line))
+        .collect();
+    let want = [
+        ("org.ex:left", Some(1)),
+        ("org.ex:right", Some(1)),
+        ("org.ex:mid", Some(2)),
+    ];
+    assert_eq!(rows, want);
+    // A branch without brackets is still one.
+    let gated = format!("if (false)\rext.va = '2'\n{USES}");
+    assert_eq!(both(&gradle("", &gated, ""), A), None);
+    let long = format!("if (false) {{ }} else\rext.va = '2'\n{USES}");
+    assert_eq!(both(&gradle("", &long, ""), A), None);
+}
+
+/// Kotlin ends a comment at a line feed only, and so does a catalog.
+#[test]
+fn a_carriage_return_alone_ends_no_comment_of_kotlin_or_toml() {
+    let use_it = "dependencies { api(\"org.ex:left:$x\") }\n";
+    let script = format!("val x = \"1\"\n// c\rval x = \"2\"\n{use_it}");
+    let files = vec![("build.gradle.kts", script)];
+    assert_eq!(both(&files, "build.gradle.kts").as_deref(), Some("1"));
+    let toml = "[versions]\nva = \"1\" # x\r\n# c\rva = \"2\"\n[libraries]\nleft = { module = \"org.ex:left\", version.ref = \"va\" }\n";
+    let files = vec![
+        ("settings.gradle", String::new()),
+        ("gradle/libs.versions.toml", toml.to_string()),
+        ("build.gradle", "dependencies { api libs.left }\n".into()),
+    ];
+    assert_eq!(both(&files, "build.gradle").as_deref(), Some("1"));
+}
+
+/// `gradle.properties` is read as Java reads it.
+#[test]
+fn a_property_file_is_read_as_java_reads_it() {
+    for (props, want) in [
+        ("va=2\n", Some("2")),
+        ("va=1\rva=2\r", Some("2")),
+        ("# c\rva=2\n", Some("2")),
+        ("! c\\\nva=2\n", Some("2")),
+        ("va=1\\\r2\n", Some("12")),
+        ("va=1\\\n   2\n", Some("12")),
+        ("va=1\\\r\n 2\r\n", Some("12")),
+        ("va=1\\\n\nvb=2\n", Some("1")),
+        ("\\\nva=3\n", Some("3")),
+        ("va=\\\n\\\n3\n", Some("3")),
+        ("va 3\n", Some("3")),
+        ("va:4\n", Some("4")),
+        ("va\t=\t8\n", Some("8")),
+        ("va=\\u0036\n", Some("6")),
+        ("v\\u0061=7\n", Some("7")),
+        ("va=1\\.2\n", Some("1.2")),
+        ("va\\=x=3\nva=4\n", Some("4")),
+        ("va\\ x=2\nva=6\n", Some("6")),
+        // What is behind the value is a part of it, so there is no such
+        // version.
+        ("va=5  \n", None),
+        ("va=2 # c\n", None),
+        ("va==3\n", None),
+        ("va=2\\\\\nvb=3\n", None),
+        ("va=1\u{c}va=2\n", None),
+        ("va 1=2\n", None),
+        ("va=1\\t2\n", None),
+        ("va=1\\", Some("1")),
+        ("vb=\u{e9}\nva=2\n", Some("2")),
+        ("va=1\u{e9}\n", None),
+    ] {
+        let files = vec![
+            ("settings.gradle", String::new()),
+            ("gradle.properties", props.to_string()),
+            ("build.gradle", USES.to_string()),
+        ];
+        let of = both(&files, "build.gradle");
+        assert_eq!(of.as_deref(), want, "{props:?}");
+    }
+}
+
+/// So are the options of a Maven build and a lockfile.
+#[test]
+fn options_and_lockfiles_have_the_lines_of_java() {
+    for (config, want) in [
+        ("-B\r-Dva=2", "2"),
+        ("# c\r-Dva=2\n", "2"),
+        ("# c -Dva=2", "1"),
+    ] {
+        let files = with_config("${va}", config);
+        assert_eq!(both(&files, POM).as_deref(), Some(want), "{config:?}");
+    }
+    let lock = "# c\rorg.ex:left:1=api\rorg.ex:right:2=api\nempty=x\n";
+    let owned = [
+        ("build.gradle".to_string(), String::new()),
+        ("gradle.lockfile".to_string(), lock.to_string()),
+    ];
+    let out = parse_all(&owned, &[]);
+    let rows = out.dependencies.iter();
+    let rows: Vec<_> = rows
+        .map(|d| {
+            (
+                d.coordinate.name.as_str(),
+                d.locked_version.as_deref(),
+                d.provenance.line,
+            )
+        })
+        .collect();
+    let want = [
+        ("org.ex:left", Some("1"), Some(1)),
+        ("org.ex:right", Some("2"), Some(1)),
+    ];
+    assert_eq!(rows, want);
+}
+
+/// A build with the projects `:p`, which gives `va` the value 2, `:q`, which
+/// gives it 3, and `:p:c`, whose folder is `x/a` by the statement `moves`.
+/// Gradle has 2 for the script there.
+fn moved(moves: &str, more: &[(&'static str, &str)]) -> Files<'static> {
+    let mut files = vec![
+        (
+            "settings.gradle",
+            format!("include 'p', 'q', 'p:c'\n{moves}\n"),
+        ),
+        ("build.gradle", String::new()),
+        ("p/build.gradle", "ext.va = '2'\n".into()),
+        ("q/build.gradle", "ext.va = '3'\n".into()),
+        ("x/a/build.gradle", USES.into()),
+    ];
+    for (path, text) in more {
+        files.retain(|(p, _)| p != path);
+        files.push((path, (*text).to_string()));
+    }
+    files
+}
+
+const MOVED: &str = "x/a/build.gradle";
+
+/// Whether a file of `files` is noted as not read in full.
+fn is_noted(files: &Files<'_>, path: &str) -> bool {
+    let all = files.iter().map(|(p, t)| ((*p).to_string(), t.clone()));
+    let all: Vec<(String, String)> = all.collect();
+    super::tests::notes_of(&all).iter().any(|p| p == path)
+}
+
+#[test]
+fn a_project_that_settings_move_has_the_values_of_its_parents() {
+    for s in [
+        "project(':p:c').projectDir = file('x/a')",
+        "project(':p:c').projectDir = new File(rootDir, 'x/a')",
+        "project(':p:c').projectDir = new File(settingsDir, \"x/a\")",
+        "project(':p:c').projectDir = \"$rootDir/x/a\" as File",
+        "project(':p:c').setProjectDir(file('x/a'))",
+        "project(':p:c').projectDir = file('y')\nproject(':p:c').projectDir = file('x/a')",
+        // The script there is that of `:p:c`, or of no project.
+        "if (true) { project(':p:c').projectDir = file('x/a') }",
+        "if (true) project(':p:c').projectDir = file('x/a')",
+        "if (hasProperty('q')) { project(':p:c').projectDir = file('y') } else { project(':p:c').projectDir = file('x/a') }",
+        "['a'].each { n -> include \"p:$n\"\nproject(\":p:$n\").projectDir = file(\"x/$n\") }",
+        "['a'].each { n -> include \"p:c-$n\"\nproject(\":p:c-${n}\").projectDir = new File(rootDir, \"x/${n}\") }",
+    ] {
+        let files = moved(s, &[]);
+        assert_eq!(both(&files, MOVED).as_deref(), Some("2"), "{s}");
+        assert!(!is_noted(&files, "settings.gradle"), "{s}");
+    }
+    for s in [
+        "project(':p').children.findAll { it.name == 'c' }.each { it.projectDir = file('x/a') }",
+        "project(':p').children.each { it.projectDir = new File(rootDir, 'x/a') }",
+        "for (n in ['p:c']) { project(\":$n\").projectDir = file('x/a') }",
+        "for (n in [':p:c']) project(n).projectDir = file('x/a')",
+        "def d = 'x/a'\nproject(':p:c').projectDir = file(d)",
+        "def f(n, d) { project(n).projectDir = file(d) }\nf(':p:c', 'x/a')",
+        "project(':p:c').projectDir = new File(new File(rootDir, 'x'), 'a')",
+        "project(':p:c').projectDir = file(true ? 'x/a' : 'y')",
+        "project(':p:c').with { projectDir = file('x/a') }",
+        "findProject(':p:c')?.projectDir = file('x/a')",
+        "def c = project(':p:c')\nc.projectDir = file('x/a')",
+        "gradle.settingsEvaluated { it.project(':p:c').projectDir = file('x/a') }",
+        "project(':p:c').setProperty('projectDir', file('x/a'))",
+        "project(':p:c').\"${'projectDir'}\" = file('x/a')",
+        "for (n in ['c']) { project(\":p:$n\").projectDir = file('x/a') }",
+        "['a'].each { n -> project(\":p:c\").projectDir = file(\"x/$n\") }",
+    ] {
+        let files = moved(s, &[]);
+        assert_eq!(both(&files, MOVED), None, "{s}");
+        assert!(is_noted(&files, "settings.gradle"), "{s}");
+    }
+}
+
+/// Of two projects that can have a folder it is not known which one has it.
+#[test]
+fn a_folder_of_two_projects_has_no_certain_value() {
+    for s in [
+        "if (true) project(':p:c').projectDir = file('x/a')\nelse project(':q').projectDir = file('x/a')",
+        "['a'].each { n -> project(\":p:$n\").projectDir = file(\"x/$n\") }\nif (false) project(':q').projectDir = file('x/a')",
+    ] {
+        assert_eq!(both(&moved(s, &[]), MOVED), None, "{s}");
+    }
+}
+
+/// Without the move, an `include` that is computed can name the folder.
+#[test]
+fn a_move_that_need_not_run_can_leave_a_folder_to_another_project() {
+    let by = "if (false) project(':p:c').projectDir = file('x/a')";
+    for (more, want) in [
+        ("include 'x:b'", Some("2")),
+        ("['b'].each { n -> include \"x:b-$n\" }", Some("2")),
+        ("['a'].each { n -> include \"x:$n\" }", None),
+        ("def n = 'x:a'\ninclude n", None),
+        ("include(['x:a'] as String[])", None),
+        ("include 'x:a'", None),
+    ] {
+        let files = moved(
+            &format!("{more}\n{by}"),
+            &[("x/build.gradle", "ext.va = '4'\n")],
+        );
+        assert_eq!(both(&files, MOVED).as_deref(), want, "{more}");
+    }
+}
+
+/// A script that the settings apply, a plugin of the settings and a class
+/// can do the same.
+#[test]
+fn other_code_of_the_settings_can_move_a_project() {
+    let by = "project(':p:c').projectDir = new File(rootDir, 'x/a')\n";
+    let class = "class P : Plugin<Settings> { override fun apply(s: Settings) { s.project(\":p:c\").projectDir = java.io.File(\"x/a\") } }\n";
+    for (s, more) in [
+        ("apply from: 'm.gradle'", vec![("m.gradle", by)]),
+        (
+            "apply from: 'g/m.gradle'",
+            vec![
+                ("g/m.gradle", "apply from: 'n.gradle'\n"),
+                ("g/n.gradle", by),
+            ],
+        ),
+        ("", vec![("buildSrc/src/main/groovy/x.settings.gradle", by)]),
+        ("", vec![("buildSrc/src/main/kotlin/P.kt", class)]),
+    ] {
+        let files = moved(s, &more);
+        assert_eq!(both(&files, MOVED), None, "{more:?}");
+        assert!(is_noted(&files, "settings.gradle"), "{more:?}");
+    }
+    // One that nothing of the settings applies moves none.
+    let other = [("m.gradle", "task.projectDir = file('x/a')\n")];
+    let exact = "project(':p:c').projectDir = file('x/a')";
+    assert_eq!(both(&moved(exact, &other), MOVED).as_deref(), Some("2"));
+}
+
+/// What no other project can give is certain wherever the project is.
+#[test]
+fn a_moved_project_keeps_what_only_the_root_and_itself_give() {
+    let by_loop = "for (n in [':p:c']) { project(n).projectDir = file('x/a') }";
+    let none = [("p/build.gradle", ""), ("q/build.gradle", "")];
+    let with = |more: &[(&'static str, &str)]| {
+        let mut all = none.to_vec();
+        all.extend(more);
+        both(&moved(by_loop, &all), MOVED)
+    };
+    let props = ("gradle.properties", "va=6\n");
+    assert_eq!(with(&[props]).as_deref(), Some("6"));
+    let root = ("build.gradle", "ext.va = '6'\n");
+    assert_eq!(with(&[root]).as_deref(), Some("6"));
+    // Each of these can be the parent.
+    assert_eq!(with(&[root, ("q/gradle.properties", "va=5\n")]), None);
+    assert_eq!(with(&[root, ("q/build.gradle", "ext[k] = '5'\n")]), None);
+    let own: [(&str, &str); 2] = [
+        ("x/a/gradle.properties", "va=6\n"),
+        (
+            MOVED,
+            "ext.va = '6'\ndependencies { api \"org.ex:left:$va\" }\n",
+        ),
+    ];
+    for one in own {
+        let files = moved(by_loop, &[one]);
+        assert_eq!(both(&files, MOVED).as_deref(), Some("6"), "{one:?}");
+    }
+    let all = ("build.gradle", "subprojects { version = '6' }\n");
+    let uses = "dependencies { api \"org.ex:left:$version\" }\n";
+    let files = moved(by_loop, &[all, (MOVED, uses)]);
+    assert_eq!(both(&files, MOVED).as_deref(), Some("6"));
+    // A project that was not moved can have a parent that is not known.
+    let parent = "for (n in [':p']) { project(n).projectDir = file('y') }";
+    let files = moved(parent, &[("p/c/build.gradle", USES)]);
+    assert_eq!(both(&files, "p/c/build.gradle"), None);
+    // And a use of another project says which one.
+    let of = "dependencies { api \"org.ex:left:${project(':q').va}\" }\n";
+    let q = "for (n in [':q']) { project(n).projectDir = file('y') }";
+    let files = moved(q, &[("p/build.gradle", of)]);
+    assert_eq!(both(&files, "p/build.gradle"), None);
+}
+
+/// A child is made in the folder that its parent has then.
+#[test]
+fn the_order_of_the_settings_counts() {
+    let y = ("x/build.gradle", "ext.va = '4'\n");
+    let to = "project(':p').projectDir = file('x')\n";
+    let mut files = moved("", &[y]);
+    files[0].1 = format!("include 'p', 'q'\n{to}include 'p:a'\n");
+    assert_eq!(both(&files, MOVED).as_deref(), Some("4"));
+    let mut files = moved("", &[y, ("p/a/build.gradle", USES)]);
+    files[0].1 = format!("include 'p', 'q', 'p:a'\n{to}");
+    assert_eq!(both(&files, "p/a/build.gradle").as_deref(), Some("4"));
+    assert_eq!(both(&files, MOVED), None);
+}
+
+/// A project can be outside of the folder of its settings.
+#[test]
+fn a_project_of_another_folder_is_of_the_build_that_names_it() {
+    let build = |settings: &str, more: &[(&'static str, &str)]| {
+        let mut files: Files<'static> = vec![
+            ("app/settings.gradle", format!("include 'x'\n{settings}\n")),
+            (
+                "app/build.gradle",
+                "subprojects { dependencies { api 'org.ex:mid:1' } }\n".into(),
+            ),
+            ("app/x/build.gradle", USES.into()),
+            ("app/gradle.properties", "va=2\n".into()),
+            ("gradle.properties", "va=1\n".into()),
+            ("lib/build.gradle", USES.into()),
+        ];
+        files.extend(more.iter().map(|(p, t)| (*p, (*t).to_string())));
+        files
+    };
+    let mid = |files: &Files<'_>| {
+        let all = files.iter().map(|(p, t)| ((*p).to_string(), t.clone()));
+        let out = parse_all(&all.collect::<Vec<_>>(), &[]);
+        let mut rows = out.dependencies.iter();
+        rows.any(|d| {
+            let m = &out.modules[d.module.0 as usize];
+            m.path == "lib" && d.coordinate.name == "org.ex:mid"
+        })
+    };
+    const LIB: &str = "lib/build.gradle";
+    for s in [
+        "include 'lib'\nproject(':lib').projectDir = file('../lib')",
+        "include 'lib'\nproject(':lib').projectDir = new File(rootDir, '../lib')",
+        "includeFlat 'lib'",
+    ] {
+        let files = build(s, &[]);
+        assert_eq!(both(&files, LIB).as_deref(), Some("2"), "{s}");
+        assert!(mid(&files), "{s}");
+        // One of two builds: nothing says which is meant.
+        let files = build(
+            s,
+            &[("settings.gradle", "include 'lib'\n"), ("build.gradle", "")],
+        );
+        assert_eq!(both(&files, LIB), None, "{s}");
+        assert!(mid(&files) || is_noted(&files, LIB), "{s}");
+    }
+    for s in [
+        "for (n in ['lib']) { include n; project(\":$n\").projectDir = file(\"../$n\") }",
+        "include 'lib'\nif (true) project(':lib').projectDir = new File(rootDir.parentFile, 'lib')",
+    ] {
+        let files = build(s, &[]);
+        assert_eq!(both(&files, LIB), None, "{s}");
+        assert!(is_noted(&files, "app/settings.gradle"), "{s}");
+        assert!(mid(&files) || is_noted(&files, LIB), "{s}");
+    }
+    // Settings that move projects below them leave the others alone.
+    let files = build(
+        "for (n in [':x']) { project(n).projectDir = file('y') }",
+        &[],
+    );
+    assert_eq!(both(&files, LIB).as_deref(), Some("1"));
+    // The catalog is that of the build.
+    let toml = |v: &str| {
+        format!(
+            "[versions]\nva = \"{v}\"\n[libraries]\nleft = {{ module = \"org.ex:left\", version.ref = \"va\" }}\n"
+        )
+    };
+    let (one, two) = (toml("1"), toml("2"));
+    let mut files = build(
+        "includeFlat 'lib'",
+        &[
+            ("gradle/libs.versions.toml", &one),
+            ("app/gradle/libs.versions.toml", &two),
+        ],
+    );
+    files.retain(|(p, _)| *p != LIB);
+    files.push((LIB, "dependencies { api libs.left }\n".into()));
+    assert_eq!(both(&files, LIB).as_deref(), Some("2"));
+}
+
+/// The name of a project that was moved is that of its path.
+#[test]
+fn a_moved_project_publishes_the_name_of_its_path() {
+    let published = |moves: &str| {
+        let files = moved(moves, &[(MOVED, "group = 'g'\n")]);
+        let all = files.iter().map(|(p, t)| ((*p).to_string(), t.clone()));
+        let out = parse_all(&all.collect::<Vec<_>>(), &[]);
+        let known = crate::model::computed_name::PREFIX;
+        let of = |p: &crate::model::Provenance| p.path == MOVED;
+        let unsure = out.diagnostics.iter();
+        let unsure = unsure
+            .filter(|d| of(&d.provenance))
+            .any(|d| d.message.starts_with(known));
+        let names = out.publications.iter().map(|p| p.coordinate.name.clone());
+        (
+            names.collect::<Vec<_>>().contains(&"g:c".to_string()),
+            unsure,
+        )
+    };
+    assert_eq!(
+        published("project(':p:c').projectDir = file('x/a')"),
+        (true, false)
+    );
+    let by_loop = "for (n in [':p:c']) { project(n).projectDir = file('x/a') }";
+    assert!(published(by_loop).1);
+}
+
+/// The settings can give a version of a catalog another value, and then every
+/// use of that version is uncertain: by a library, by a plugin, and alone.
+#[test]
+fn a_catalog_version_that_the_settings_change_is_not_certain() {
+    let toml = "[versions]\nva = \"1\"\nvb = \"1\"\n[libraries]\nleft = { module = \"org.ex:left\", version.ref = \"va\" }\nright = { module = \"org.ex:right\", version.ref = \"vb\" }\n[plugins]\nkt = { id = \"org.ex.kt\", version.ref = \"va\" }\nku = { id = \"org.ex.ku\", version.ref = \"vb\" }\n[bundles]\nall = [\"left\", \"right\"]\n";
+    let script = "plugins {\n  alias(libs.plugins.kt)\n  alias(libs.plugins.ku)\n}\ndependencies {\n  api libs.left\n  api libs.right\n  api \"org.ex:alone:${libs.versions.va.get()}\"\n  api \"org.ex:other:${libs.versions.vb.get()}\"\n}\n";
+    let build = |change: &str, script: &str| -> Files<'static> {
+        let change = match change {
+            "" => String::new(),
+            c => format!(
+                "dependencyResolutionManagement {{ versionCatalogs {{ libs {{ {c} }} }} }}\n"
+            ),
+        };
+        vec![
+            ("settings.gradle", change),
+            ("gradle/libs.versions.toml", toml.to_string()),
+            ("build.gradle", script.to_string()),
+        ]
+    };
+    const B: &str = "build.gradle";
+    let kt = "org.ex.kt:org.ex.kt.gradle.plugin";
+    let ku = "org.ex.ku:org.ex.ku.gradle.plugin";
+    for (change, want) in [
+        ("", Some("1")),
+        ("version('va', '2')", None),
+        ("version(\"va\", '2')", None),
+        ("version('va') { strictly '2' }", None),
+        ("version('vc', '2')", Some("1")),
+    ] {
+        let files = build(change, script);
+        for (changed, same) in [
+            (LEFT, "org.ex:right"),
+            ("org.ex:alone", "org.ex:other"),
+            (kt, ku),
+        ] {
+            assert_eq!(
+                row(&files, B, changed).as_deref(),
+                want,
+                "{changed}: {change}"
+            );
+            assert_eq!(
+                row(&files, B, same).as_deref(),
+                Some("1"),
+                "{same}: {change}"
+            );
+        }
+        for name in [LEFT, "org.ex:alone"] {
+            assert_eq!(fact(&files, B, name).as_deref(), want, "{name}: {change}");
+        }
+        for name in ["org.ex:right", "org.ex:other"] {
+            assert_eq!(
+                fact(&files, B, name).as_deref(),
+                Some("1"),
+                "{name}: {change}"
+            );
+        }
+        let bundle = build(change, "dependencies { api libs.bundles.all }\n");
+        assert_eq!(both(&bundle, B).as_deref(), want, "bundle: {change}");
+        assert_eq!(
+            row(&bundle, B, "org.ex:right").as_deref(),
+            Some("1"),
+            "bundle: {change}"
+        );
+    }
+}

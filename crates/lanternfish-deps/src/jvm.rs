@@ -170,7 +170,8 @@ pub(crate) fn maven_coord(group: &str, artifact: &str) -> Coordinate {
 
 /// Classify a Maven / Gradle version string. Returns the constraint and, if
 /// static parsing cannot pin it, the reason (dynamic version, unresolved
-/// property or expression).
+/// property or expression). Blanks around it are a part of the version for the
+/// tools, which find no such one.
 pub(crate) fn version_constraint(raw: &str) -> (Constraint, Option<String>) {
     let t = raw.trim();
     let reason = if t.contains('$') {
@@ -179,7 +180,8 @@ pub(crate) fn version_constraint(raw: &str) -> (Constraint, Option<String>) {
         Some(format!("dynamic version {t:?}"))
     } else if t.starts_with('[') || t.starts_with('(') {
         (!maven_range_ok(t)).then(|| format!("malformed version range {t:?}"))
-    } else if !t.is_empty()
+    } else if t.len() == raw.len()
+        && !t.is_empty()
         && t.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
@@ -402,6 +404,17 @@ pub(crate) fn dep(
 /// Provenance of `file` at `line`.
 pub(crate) fn at(file: &SourceFile, line: u32) -> Provenance {
     file.at(Some(line))
+}
+
+/// The lines of a text that Java reads line by line, each with its number:
+/// also a carriage return alone ends one. The number counts line feeds, as
+/// everything that cites a line does.
+pub(crate) fn java_lines(text: &str) -> impl Iterator<Item = (u32, &str)> {
+    let lines = text.lines().enumerate();
+    lines.flat_map(|(i, l)| {
+        let n = u32::try_from(i + 1).unwrap_or(u32::MAX);
+        l.split('\r').map(move |l| (n, l))
+    })
 }
 
 /// Normalize a `/`-separated relative path: drop `.` and empty segments,
