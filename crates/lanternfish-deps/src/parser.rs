@@ -322,7 +322,11 @@ pub(crate) fn ups(dir: &str) -> impl Iterator<Item = &str> {
 /// [`ModuleRole::BuildLogic`] unless a later segment says fixture, example
 /// or vendored.
 pub fn classify_role(path: &str) -> ModuleRole {
-    let dir = dirname(path);
+    // `.mvn/maven.config` has the role of the POM beside `.mvn`.
+    let dir = match crate::facts::maven::is_config(path) {
+        true => dirname(dirname(path)),
+        false => dirname(path),
+    };
     let segs: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
     let mut hidden = false;
     for (i, raw) in segs.iter().enumerate() {

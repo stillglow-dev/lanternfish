@@ -1182,6 +1182,8 @@ mod tests {
             ("svc/package.json", Npm, "other/package.json", false),
             ("svc/pom.xml", Maven, "pom.xml", true),
             ("svc/build.gradle", Maven, "gradle/libs.versions.toml", true),
+            ("svc/pom.xml", Maven, ".mvn/maven.config", true),
+            ("svc/pom.xml", Maven, "svc/.mvn/maven.config", true),
             ("svc/pom.xml", Maven, "svc2/pom.xml", false),
             ("svc/Cargo.toml", Cargo, "Cargo.toml", true),
             ("src/App.csproj", Nuget, "Directory.Build.props", true),
@@ -1235,6 +1237,43 @@ mod tests {
         ] {
             assert_eq!(bears_on(module, e, path), want, "{module} {path}");
         }
+    }
+
+    /// What is not known of the options of a Maven build is said in the
+    /// answers about it, and in those about no other repository.
+    #[test]
+    fn a_note_on_the_options_of_maven_is_in_the_answer() {
+        let app =
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project>";
+        let files = |config| vec![("pom.xml", app), (".mvn/maven.config", config)];
+        let conn = graph(&[
+            ("h/a", "refs/heads/main", files("-T4")),
+            ("h/hidden", "refs/heads/main", files("-fx.xml")),
+        ]);
+        let paths = |sees: &[&str], insert: bool| -> Vec<(String, String)> {
+            let main = |r: &&str| ((*r).to_string(), "refs/heads/main".to_string());
+            let vis = Visible::Refs(sees.iter().map(main).collect());
+            let q = [Query::default()];
+            let found = match insert {
+                true => unread(&conn, &q, &vis),
+                false => computed(&conn, &q, &vis),
+            };
+            let files = found.unwrap().files.into_keys();
+            files.map(|(repo, _, path)| (repo, path)).collect()
+        };
+        let options = |repo: &str| vec![(repo.to_string(), ".mvn/maven.config".to_string())];
+        assert_eq!(paths(&["h/hidden"], false), options("h/hidden"));
+        assert!(paths(&["h/a"], false).is_empty());
+        // One that is a link is not read.
+        conn.execute(
+            "INSERT INTO diagnostic(snapshot_id, path, blob_oid, severity, code, message)
+             SELECT id, '.mvn/maven.config', 'b', 'warn', 'symlink', 'a symbolic link; not followed'
+               FROM snapshot WHERE repo_id = 'h/hidden'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(paths(&["h/hidden", "h/a"], true), options("h/hidden"));
+        assert!(paths(&["h/a"], true).is_empty());
     }
 
     /// The parent of a POM as a caller sees it, with the parent in another

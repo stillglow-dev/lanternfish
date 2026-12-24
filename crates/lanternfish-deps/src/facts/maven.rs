@@ -56,6 +56,7 @@ use super::{
 use crate::jvm::{can_be_active, join, maven_scope, version_constraint, xml};
 use crate::model::{Ecosystem, Scope, SnapshotId};
 use crate::parser::{Limits, SourceFile, basename, dirname};
+use crate::version::{Version, parse_range};
 
 /// Most managed facts per module (spring-boot-dependencies alone manages
 /// about a thousand coordinates); the rest is a module reason.
@@ -214,10 +215,12 @@ struct Auto {
     /// By property.
     properties: HashMap<String, Vec<(String, String)>>,
     /// By place (see [`At`]), name and variant of an entry.
-    entries: HashMap<EntryKey, Vec<(String, Option<String>)>>,
+    entries: HashMap<EntryKey, Vec<(usize, String, Option<String>)>>,
     /// The entries that the main section has more than once, with other
     /// versions.
     twice: HashSet<EntryKey>,
+    /// The same for each profile, by its place.
+    twice_in: HashSet<(usize, EntryKey)>,
 }
 
 /// The place, the name and the variant of an entry.
@@ -244,7 +247,21 @@ impl Auto {
                 }
             }
         }
-        for (id, _, s) in p.profiles.iter().filter(|(_, _, s)| s.activation) {
+        for (i, (_, _, s)) in p.profiles.iter().enumerate() {
+            let mut seen: HashMap<EntryKey, &Option<String>> = HashMap::new();
+            for (at, list) in s.entries() {
+                for e in list {
+                    let key = (at, e.raw_name(), e.variant());
+                    if *seen.entry(key.clone()).or_insert(&e.version) != &e.version {
+                        out.twice_in.insert((i, key));
+                    }
+                }
+            }
+        }
+        for (i, (id, _, s)) in p.profiles.iter().enumerate() {
+            if !s.activation {
+                continue;
+            }
             for (k, v, _) in &s.properties {
                 let all = out.properties.entry(k.clone()).or_default();
                 all.push((id.clone(), v.clone()));
@@ -255,7 +272,7 @@ impl Auto {
                         .entries
                         .entry((at, e.raw_name(), e.variant()))
                         .or_default();
-                    all.push((id.clone(), e.version.clone()));
+                    all.push((i, id.clone(), e.version.clone()));
                 }
             }
         }
@@ -266,6 +283,20 @@ impl Auto {
     fn property(&self, name: &str, v: &str) -> Option<&str> {
         let all = self.properties.get(name)?;
         all.iter().find(|(_, x)| x != v).map(|(id, _)| id.as_str())
+    }
+
+    /// Why the entry `e` of the profile `of` is not the only one: the same
+    /// profile has it twice, or a later one that can be active has it too.
+    fn in_profile(&self, p: &Pom, of: &str, at: At, e: &Entry) -> Option<String> {
+        let (name, variant) = (e.raw_name(), e.variant());
+        let own = p.profiles.iter().position(|(id, _, _)| id == of)?;
+        let key = (at, name, variant);
+        if self.twice_in.contains(&(own, key.clone())) {
+            return Some("declared_twice".into());
+        }
+        let all = self.entries.get(&key)?.iter();
+        let mut later = all.filter(|(k, _, v)| *k > own && *v != e.version);
+        later.next().map(|(_, id, _)| by_profile(id))
     }
 
     /// Why the entry `e` of the main section is not the only one: a profile
@@ -281,8 +312,8 @@ impl Auto {
     /// The same for the profiles alone.
     fn profile_of(&self, at: At, e: &Entry) -> Option<String> {
         let mut all = self.entries.get(&(at, e.raw_name(), e.variant()))?.iter();
-        let other = all.find(|(_, v)| *v != e.version);
-        other.map(|(id, _)| by_profile(id))
+        let other = all.find(|(_, _, v)| *v != e.version);
+        other.map(|(_, id, _)| by_profile(id))
     }
 }
 
@@ -411,7 +442,7 @@ pub fn parse_pom(path: &str, blob_oid: &str, text: &str, limits: &Limits) -> Opt
     Some(p)
 }
 
-/// `.mvn/maven.config`: `-Dname=value` user properties, one directory.
+/// `.mvn/maven.config`: what it adds to every command line of a build.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MavenConfig {
     /// The directory holding `.mvn/` (the multi-module project root).
@@ -422,41 +453,199 @@ pub struct MavenConfig {
     pub blob_oid: String,
     /// `name`, `value`, line.
     pub props: Vec<(String, String, u32)>,
+    /// Names that can have another value than `props` says: Maven before 3.9
+    /// reads a line with a space in another way.
+    pub maybe: BTreeSet<String>,
+    /// The profiles that `-P` makes active.
+    pub profiles: BTreeSet<String>,
+    /// It names a settings file, which can give any property a value.
+    pub settings: bool,
+    /// The POM that `-f` names in the place of `pom.xml`, with the line.
+    pub file: Option<(String, u32)>,
+    /// By name: the place in `props` of the one that counts.
+    last: HashMap<String, usize>,
 }
 
-/// Parse `.mvn/maven.config` as a literal token list (`-Dx=y`, `-D x=y`,
-/// `--define x=y`); every other option is ignored.
-pub fn parse_maven_config(path: &str, blob_oid: &str, text: &str) -> MavenConfig {
-    let dir = dirname(dirname(path)).to_string();
-    let mut props = Vec::new();
-    for (n, l) in text.lines().enumerate() {
-        let line = u32::try_from(n + 1).unwrap_or(u32::MAX);
-        let mut toks = l.split_whitespace();
-        while let Some(t) = toks.next() {
-            let kv = if let Some(rest) = t.strip_prefix("-D") {
-                if rest.is_empty() {
-                    toks.next()
-                } else {
-                    Some(rest)
-                }
-            } else if t == "--define" {
-                toks.next()
-            } else {
-                None
-            };
-            if let Some(kv) = kv {
-                let (k, v) = kv.split_once('=').unwrap_or((kv, "true"));
-                if !k.is_empty() && props.len() < 4096 {
-                    props.push((k.to_string(), v.to_string(), line));
-                }
+/// What stands for a settings file in a reason.
+pub(crate) const SETTINGS: &str = "the settings file of .mvn/maven.config";
+/// What stands for a value of the file itself.
+pub(crate) const CONFIG: &str = ".mvn/maven.config";
+
+/// Most options of one `.mvn/maven.config` that are read. With more, no
+/// property is certain.
+const MAX_OPTIONS: usize = 512;
+
+/// Most of these files, one above the other, that are looked at for a POM.
+/// With more, no property is certain.
+const MAX_NEAR: usize = 8;
+
+impl MavenConfig {
+    /// The value and the line of the property `name`.
+    pub(crate) fn value(&self, name: &str) -> Option<(&str, u32)> {
+        let (_, v, line) = self.props.get(*self.last.get(name)?)?;
+        Some((v, *line))
+    }
+
+    /// Fill `last`, when `props` is whole.
+    fn index(mut self) -> Self {
+        let names = self.props.iter().enumerate();
+        self.last = names.map(|(i, p)| (p.0.clone(), i)).collect();
+        self
+    }
+
+    /// Read the options `args`, each with its line. Those that change no
+    /// value are left out.
+    fn read(&mut self, args: &[(String, u32)]) {
+        // `-Dx`, `-D x` with the value as the next argument, `--define=x`.
+        let value = |k: usize, short: &str, long: &str| -> Option<(String, bool)> {
+            let arg = args.get(k)?.0.as_str();
+            if arg == short || arg == long {
+                return args.get(k + 1).map(|a| (a.0.clone(), true));
             }
+            let long = arg.strip_prefix(long).and_then(|r| r.strip_prefix('='));
+            let short = || {
+                let rest = arg.strip_prefix(short).filter(|_| !arg.starts_with("--"))?;
+                Some(rest.strip_prefix('=').unwrap_or(rest))
+            };
+            long.or_else(short).map(|v| (v.to_string(), false))
+        };
+        let mut k = 0usize;
+        while let Some((arg, line)) = args.get(k) {
+            let mut used = false;
+            if let Some((v, next)) = value(k, "-D", "--define") {
+                used = next;
+                let (name, v) = v.split_once('=').unwrap_or((&v, "true"));
+                if !name.trim().is_empty() {
+                    self.props
+                        .push((name.trim().to_string(), v.to_string(), *line));
+                }
+            } else if let Some((v, next)) = value(k, "-P", "--activate-profiles") {
+                used = next;
+                for id in v.split(',').map(str::trim) {
+                    let off = id.starts_with(['!', '-']);
+                    let id = id.trim_start_matches(['+', '?']);
+                    if !off && !id.is_empty() {
+                        self.profiles.insert(id.to_string());
+                    }
+                }
+            } else if value(k, "-gs", "--global-settings").is_some()
+                || value(k, "-s", "--settings").is_some()
+            {
+                self.settings = true;
+            } else if !["-fae", "-ff", "-fn"].contains(&arg.as_str())
+                && let Some((v, next)) = value(k, "-f", "--file")
+            {
+                used = next;
+                self.file = Some((v.trim().to_string(), *line));
+            }
+            k += 1 + usize::from(used);
         }
     }
-    MavenConfig {
-        dir,
+}
+
+/// Parse `.mvn/maven.config`. Maven 3.9 takes each line as one argument, and
+/// an older one each word: where the two differ, the value is not certain.
+pub fn parse_maven_config(path: &str, blob_oid: &str, text: &str) -> MavenConfig {
+    let dir = dirname(dirname(path)).to_string();
+    let empty = || MavenConfig {
+        dir: dir.clone(),
         path: path.to_string(),
         blob_oid: blob_oid.to_string(),
-        props,
+        ..MavenConfig::default()
+    };
+    let unquote = |s: &str| -> String {
+        let inner = s.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+        inner.unwrap_or(s).to_string()
+    };
+    let mut lines: Vec<(String, u32)> = Vec::new();
+    let mut words: Vec<(String, u32)> = Vec::new();
+    for (n, l) in text.lines().enumerate() {
+        let line = u32::try_from(n + 1).unwrap_or(u32::MAX);
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if words.len() >= MAX_OPTIONS {
+            break;
+        }
+        lines.push((unquote(l), line));
+        words.extend(l.split_whitespace().map(|w| (unquote(w), line)));
+    }
+    let long = words.len() > MAX_OPTIONS;
+    words.truncate(MAX_OPTIONS);
+    let (mut out, mut old) = (empty(), empty());
+    out.read(&lines);
+    old.read(&words);
+    let last = |c: &MavenConfig| -> HashMap<String, String> {
+        let of = c.props.iter();
+        of.map(|(k, v, _)| (k.clone(), v.clone())).collect()
+    };
+    let (new, before) = (last(&out), last(&old));
+    let names = new.keys().chain(before.keys());
+    let differ = names.filter(|k| new.get(*k) != before.get(*k)).cloned();
+    out.maybe = differ.collect();
+    for p in &old.props {
+        if !new.contains_key(&p.0) {
+            out.props.push(p.clone());
+        }
+    }
+    // What is behind the cap can set anything.
+    out.settings |= old.settings || long || text.lines().count() > MAX_OPTIONS;
+    out.profiles.append(&mut old.profiles);
+    out.file = out.file.or(old.file);
+    out.index()
+}
+
+/// Every `.mvn/maven.config` of a snapshot, by its folder, and the folders
+/// that have a POM.
+#[derive(Default)]
+pub(crate) struct Configs<'c> {
+    by_dir: HashMap<&'c str, &'c MavenConfig>,
+    poms: HashSet<&'c str>,
+}
+
+impl<'c> Configs<'c> {
+    /// `poms`: the path of each POM.
+    pub(crate) fn new(all: &'c [MavenConfig], poms: impl Iterator<Item = &'c str>) -> Self {
+        Configs {
+            by_dir: all.iter().map(|c| (c.dir.as_str(), c)).collect(),
+            poms: poms.map(dirname).collect(),
+        }
+    }
+
+    /// The folder of the file that is nearest to the POM at `path`.
+    pub(crate) fn nearest(&self, path: &str) -> Option<&'c str> {
+        let mut ups = crate::parser::ups(dirname(path));
+        ups.find_map(|d| self.by_dir.get(d).map(|c| c.dir.as_str()))
+    }
+
+    /// The options that count for the POMs whose nearest file is that of
+    /// `dir`. A build that starts further up takes others, so what these say
+    /// is not certain then.
+    pub(crate) fn of(&self, dir: &str) -> MavenConfig {
+        let ups = crate::parser::ups(dir);
+        let mut near = ups.filter_map(|d| self.by_dir.get(d).copied());
+        let all: Vec<&MavenConfig> = near.by_ref().take(MAX_NEAR).collect();
+        let more = near.next().is_some();
+        let near = all;
+        let Some(mut out) = near.first().map(|c| (*c).clone()) else {
+            return MavenConfig::default();
+        };
+        let above = crate::parser::ups(dir).skip(1);
+        if near.len() == 1 && !above.into_iter().any(|u| self.poms.contains(u)) {
+            return out;
+        }
+        for c in &near {
+            out.maybe.extend(c.props.iter().map(|p| p.0.clone()));
+            out.maybe.extend(c.maybe.iter().cloned());
+            out.profiles.extend(c.profiles.iter().cloned());
+            out.settings |= c.settings || more;
+        }
+        let have: HashSet<String> = out.props.iter().map(|p| p.0.clone()).collect();
+        for c in near.iter().skip(1) {
+            let more = c.props.iter().filter(|p| !have.contains(&p.0));
+            out.props.extend(more.cloned());
+        }
+        out.index()
     }
 }
 
@@ -469,13 +658,19 @@ pub struct MavenSnapshot {
     pub poms: Vec<Pom>,
     /// Its `.mvn/maven.config` files.
     pub configs: Vec<MavenConfig>,
+    /// For each POM what these say for it: an index into `applied`.
+    config_at: HashMap<String, usize>,
+    applied: Vec<MavenConfig>,
 }
 
 /// Whether the facts pass wants `path` (a POM or `.mvn/maven.config`).
 pub fn wants(path: &str) -> bool {
-    basename(path) == "pom.xml"
-        || path == ".mvn/maven.config"
-        || path.ends_with("/.mvn/maven.config")
+    basename(path) == "pom.xml" || is_config(path)
+}
+
+/// Whether `path` is a file with options for every Maven build of its folder.
+pub(crate) fn is_config(path: &str) -> bool {
+    path == ".mvn/maven.config" || path.ends_with("/.mvn/maven.config")
 }
 
 impl MavenSnapshot {
@@ -485,6 +680,8 @@ impl MavenSnapshot {
             snapshot: snapshot.clone(),
             poms: Vec::new(),
             configs: Vec::new(),
+            config_at: HashMap::new(),
+            applied: Vec::new(),
         };
         for f in files {
             let Ok(text) = std::str::from_utf8(&f.bytes) else {
@@ -494,23 +691,81 @@ impl MavenSnapshot {
                 if let Some(p) = parse_pom(&f.path, &f.blob_oid, text, limits) {
                     s.poms.push(p);
                 }
-            } else if wants(&f.path) {
+            } else if wants(&f.path) && !s.configs.iter().any(|c| c.path == f.path) {
                 s.configs
                     .push(parse_maven_config(&f.path, &f.blob_oid, text));
             }
         }
         s.poms.sort_by(|a, b| a.path.cmp(&b.path));
         s.configs.sort_by(|a, b| a.path.cmp(&b.path));
+        s.apply_configs();
         s
     }
 
-    /// The `maven.config` of the nearest enclosing project root of `path`.
-    fn config_for(&self, path: &str) -> Option<&MavenConfig> {
-        self.configs
-            .iter()
-            .filter(|c| c.dir.is_empty() || path.starts_with(&format!("{}/", c.dir)))
-            .max_by_key(|c| c.dir.len())
+    /// Fill `config_at`, and count the profiles that `-P` makes active as
+    /// those that can be.
+    fn apply_configs(&mut self) {
+        if self.configs.is_empty() {
+            return;
+        }
+        let paths: Vec<String> = self.poms.iter().map(|p| p.path.clone()).collect();
+        let configs = Configs::new(&self.configs, paths.iter().map(String::as_str));
+        // By the folder of the file.
+        let mut same: HashMap<&str, usize> = HashMap::new();
+        for p in &mut self.poms {
+            let Some(dir) = configs.nearest(&p.path) else {
+                continue;
+            };
+            let at = *same.entry(dir).or_insert_with(|| {
+                self.applied.push(configs.of(dir));
+                self.applied.len() - 1
+            });
+            self.config_at.insert(p.path.clone(), at);
+            let Some(c) = self.applied.get(at) else {
+                continue;
+            };
+            let mut more = false;
+            for (id, _, section) in &mut p.profiles {
+                if c.profiles.contains(id) && !section.activation {
+                    section.activation = true;
+                    more = true;
+                }
+            }
+            if more {
+                p.auto = Auto::of(p);
+            }
+        }
     }
+
+    /// What `.mvn/maven.config` says for the POM at `path`.
+    fn config_for(&self, path: &str) -> Option<&MavenConfig> {
+        self.applied.get(*self.config_at.get(path)?)
+    }
+
+    /// The properties of [`MavenSnapshot::config_for`] that are certain.
+    fn user_props(&self, path: &str) -> impl Iterator<Item = (&str, &str)> {
+        let c = self.config_for(path);
+        c.into_iter().flat_map(|c| {
+            let known = c.props.iter().filter(|p| !c.maybe.contains(&p.0));
+            known.map(|(k, v, _)| (k.as_str(), v.as_str()))
+        })
+    }
+}
+
+/// Whether the version `want` of a reference to a parent is the version `has`
+/// of a POM, with the properties that `of` gives them. One with a property
+/// that is not known is only the same when both are written alike.
+pub(crate) fn is_same_version(want: &str, has: &str, of: impl Fn(&str) -> String) -> bool {
+    if want.trim() == has.trim() {
+        return true;
+    }
+    let (want, has) = (of(want), of(has));
+    if want.starts_with(['[', '(']) {
+        let range = parse_range(Ecosystem::Maven, &want);
+        let version = Version::parse(&has);
+        return range.zip(version).is_some_and(|(r, v)| r.contains(&v));
+    }
+    want == has
 }
 
 type PomRef = (usize, usize);
@@ -574,7 +829,7 @@ impl<'a> MavenCorpus<'a> {
                 if let Some(pi) = s.poms.iter().position(|q| q.path == t) {
                     let q = s.poms.get(pi)?;
                     if self.raw_ga(q) == Some((pr.group.clone(), pr.artifact.clone()))
-                        && self.is_version(q, pr)
+                        && self.is_version(s, q, pr)
                     {
                         return Some((r.0, pi));
                     }
@@ -588,7 +843,7 @@ impl<'a> MavenCorpus<'a> {
             .filter(|(i, q)| {
                 *i != r.1
                     && self.raw_ga(q) == Some((pr.group.clone(), pr.artifact.clone()))
-                    && self.is_version(q, pr)
+                    && self.is_version(s, q, pr)
             })
             .map(|(i, _)| i)
             .collect();
@@ -600,16 +855,20 @@ impl<'a> MavenCorpus<'a> {
 
     /// Whether `q` has the version that the reference `pr` names, as far as
     /// both say it: Maven looks for another version elsewhere.
-    fn is_version(&self, q: &Pom, pr: &Parent) -> bool {
-        let props: HashMap<&str, &str> = q
+    fn is_version(&self, s: &MavenSnapshot, q: &Pom, pr: &Parent) -> bool {
+        let mut props: HashMap<&str, &str> = q
             .main
             .properties
             .iter()
             .map(|(k, v, _)| (k.as_str(), v.as_str()))
             .collect();
-        let of = |v: Option<&str>| simple_interp(v?, &props, self.limits.max_indirection);
-        match (of(pr.version.as_deref()), of(q.version_or_parent())) {
-            (Some(want), Some(has)) => want == has || want.contains(['[', '(']),
+        props.extend(s.user_props(&q.path));
+        let of = |v: &str| {
+            let known = simple_interp(v, &props, self.limits.max_indirection);
+            known.unwrap_or_else(|| v.trim().to_string())
+        };
+        match (pr.version.as_deref(), q.version_or_parent()) {
+            (Some(want), Some(has)) => is_same_version(want, has, of),
             _ => true,
         }
     }
@@ -651,11 +910,7 @@ impl<'a> MavenCorpus<'a> {
                 }
             }
         }
-        if let Some(c) = s.config_for(&p.path) {
-            for (k, v, _) in &c.props {
-                props.insert(k, v);
-            }
-        }
+        props.extend(s.user_props(&p.path));
         let (g, a) = self.raw_ga(p)?;
         let v = p
             .version_or_parent()
@@ -1304,13 +1559,7 @@ impl Builder<'_, '_> {
                 let props: HashMap<&str, &str> = self
                     .c
                     .snap(last.pom.0)
-                    .and_then(|s| s.config_for(&p.path))
-                    .map(|c| {
-                        c.props
-                            .iter()
-                            .map(|(k, v, _)| (k.as_str(), v.as_str()))
-                            .collect()
-                    })
+                    .map(|s| s.user_props(&p.path).collect())
                     .unwrap_or_default();
                 simple_interp(v, &props, self.c.limits.max_indirection)
                     .unwrap_or_else(|| v.to_string())
@@ -1459,15 +1708,28 @@ impl Builder<'_, '_> {
         out: &mut Interped,
     ) -> Option<String> {
         let start_snap = self.c.snap(unit_start.0)?;
-        // User properties (`-D` in maven.config) beat the model.
-        if let Some(c) = cfg {
-            if let Some((_, v, line)) = c.props.iter().rev().find(|(k, _, _)| k == name) {
+        // User properties (`-D` in maven.config) beat the model, but not what
+        // a POM says of itself.
+        let built_in = ["project.", "pom."].iter().any(|p| {
+            let rest = name.strip_prefix(p);
+            rest.is_some_and(|r| {
+                ["groupId", "artifactId", "version", "packaging"].contains(&r)
+                    || r.starts_with("parent.")
+            })
+        });
+        if let Some(c) = cfg.filter(|_| !built_in) {
+            let settings = c.settings.then_some(SETTINGS);
+            let other = c.maybe.contains(name).then_some(CONFIG).or(settings);
+            if out.dependent.is_none() {
+                out.dependent = other.map(str::to_string);
+            }
+            if let Some((v, line)) = c.value(name) {
                 out.hops.push(Hop::noted(
                     "property",
-                    Cite::new(&start_snap.snapshot, &c.path, Some(*line), &c.blob_oid),
+                    Cite::new(&start_snap.snapshot, &c.path, Some(line), &c.blob_oid),
                     format!("{name}={v}"),
                 ));
-                return Some(v.clone());
+                return Some(v.to_string());
             }
         }
         // Built-ins of the unit's start POM.
@@ -1769,8 +2031,11 @@ impl Builder<'_, '_> {
                         let profs = if cond.is_none() { profs } else { &[] };
                         // What a profile that can be active has in the place
                         // of an entry of the main section.
-                        let gated =
-                            |at: At, e: &Entry| p.auto.entry(at, e).filter(|_| cond.is_none());
+                        let profile = cond.as_deref().and_then(|c| c.strip_prefix("profile:"));
+                        let gated = |at: At, e: &Entry| match profile {
+                            Some(id) => p.auto.in_profile(p, id, at, e),
+                            None => p.auto.entry(at, e),
+                        };
                         for (plugin, list) in [(false, &sec.managed), (true, &sec.plugin_managed)] {
                             for e in list {
                                 let scope = match plugin {
@@ -1812,13 +2077,14 @@ impl Builder<'_, '_> {
                                 } else {
                                     At::Managed
                                 };
+                                let mut overrides = overrides;
                                 if let Some(why) = gated(at, e).filter(|_| name_ok) {
                                     depends(&mut cands, &why);
+                                    depends_too(&mut overrides, &why, d == 0);
                                 }
                                 let variant = if plugin { String::new() } else { e.variant() };
                                 // Each entry's own scope: a hidden one's must
                                 // never become the fact's.
-                                let mut overrides = overrides;
                                 for c in cands
                                     .iter_mut()
                                     .chain(overrides.iter_mut().flat_map(|(_, o)| o.iter_mut()))
@@ -1891,7 +2157,7 @@ impl Builder<'_, '_> {
                                     ),
                                     (None, true) => (Vec::new(), Vec::new()),
                                 };
-                                let mut cands = cands;
+                                let (mut cands, mut overrides) = (cands, overrides);
                                 let kind = if plugin { At::Plugin } else { At::Dependency };
                                 // A profile nearer to the module replaces
                                 // what it inherits.
@@ -1906,6 +2172,7 @@ impl Builder<'_, '_> {
                                         cands = unresolved_name(r0, t0, Vec::new());
                                     }
                                     depends(&mut cands, &why);
+                                    depends_too(&mut overrides, &why, d == 0);
                                 }
                                 let mut notes = Vec::new();
                                 if plugin {
@@ -2306,6 +2573,19 @@ fn depends(cands: &mut [Candidate], reason: &str) {
             c.kind = ValueKind::Unresolved;
             c.reason = Some(reason.to_string());
         }
+    }
+}
+
+/// The same for what the profiles of the module make of a value. `own`: the
+/// entry is one of the module, and the profile of `reason`, which has another
+/// in its place, has a fact for that.
+fn depends_too(overrides: &mut Vec<(String, Vec<Candidate>)>, reason: &str, own: bool) {
+    overrides.retain(|(cond, _)| {
+        let id = cond.strip_prefix("profile:").map(by_profile);
+        !own || id.as_deref() != Some(reason)
+    });
+    for (_, cands) in overrides {
+        depends(cands, reason);
     }
 }
 

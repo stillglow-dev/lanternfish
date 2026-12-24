@@ -1103,7 +1103,7 @@ fn maven_ci_friendly_revision_from_maven_config() {
     <dependency><groupId>org.acme</groupId><artifactId>other</artifactId><version>${revision}</version></dependency>
   </dependencies>
 </project>"#;
-    let cfg = "-Drevision=1.4.0 -T 4\n--define changelist=\n";
+    let cfg = "-Drevision=1.4.0\n-T4\n--define=changelist=\n";
     let consumer = r#"<project>
   <groupId>org.use</groupId><artifactId>u</artifactId><version>1</version>
   <dependencyManagement><dependencies>
@@ -2966,7 +2966,8 @@ fn maven_a_parent_has_the_version_that_is_named() {
     assert_eq!(run(&root("1", "")), Ok("1".into()));
     assert_eq!(run(&root("${r}", "<r>1</r>")), Ok("1".into()));
     assert!(run(&root("2", "")).is_err());
-    assert_eq!(run(&root("${none}", "")), Ok("1".into()));
+    // Its version is not known, so it can be another one.
+    assert!(run(&root("${none}", "")).is_err());
     // Without `../pom.xml` it is found by its name, with the same rule.
     let moved = |root: &str| left_in(&[("app", vec![("p/pom.xml", root), ("app/pom.xml", &app)])]);
     assert_eq!(moved(&root("1", "")), Ok("1".into()));
