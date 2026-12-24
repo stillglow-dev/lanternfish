@@ -163,7 +163,7 @@ Show the refs in this order:
 4. Not covered.
 5. Check by hand: refs with removed lines first, then refs without a fix commit.
 
-Above the table, give the count of each state, the `snapshot`, `index_lag_s` if it is not 0, what you left out or did not search, the Not covered lines, and this sentence: "Covers the refs this server indexes and you can see. Refs left out by policy are not reported unless named. Files stored by path only were not read."
+Above the table, give the count of each state, the `snapshot`, `index_lag_s` if it is above zero (the newest commits were not searched), what you left out or did not search, the Not covered lines, and this sentence: "Covers the refs this server indexes and you can see. Refs left out by policy are not reported unless named. Files stored by path only were not read."
 
 ## Other repositories
 

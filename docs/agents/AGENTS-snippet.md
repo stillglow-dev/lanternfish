@@ -1,6 +1,6 @@
 # AGENTS.md / CLAUDE.md snippet
 
-Paste the block below into your `AGENTS.md`, `CLAUDE.md` or system prompt. It assumes the lanternfish MCP server is connected under the name `lanternfish` (see `mcp-clients.md`).
+Paste the block below into your `AGENTS.md`, `CLAUDE.md` or system prompt. It assumes the lanternfish MCP server is connected under the name `lanternfish` (see `mcp-clients.md`). The Claude Code plugin's name for it is `plugin:lanternfish:lanternfish`.
 
 ```markdown
 ## Code search (lanternfish)
@@ -8,8 +8,9 @@ Paste the block below into your `AGENTS.md`, `CLAUDE.md` or system prompt. It as
 The `lanternfish` MCP server searches code across every indexed repo and branch you
 may read. Its tools are read-only.
 
-- Start with `search_code`. Without `refs` it searches each repo's default
-  branch; pass `refs` (for example `["refs/heads/**"]`) for other branches.
+- Start with `search_code`. Without `refs` it searches only each repo's default
+  branch; pass `refs` for others (`["refs/heads/**"]` for every branch,
+  `["refs/**"]` for tags too).
 - **Never treat an answer as whole unless `complete` is true and `skipped[]`
   is empty.** If `complete` is false, read `truncation_reason` (its `kind` and
   `hint`). Each `skipped[]` entry names a `reason` and a `suggested` change
@@ -21,6 +22,11 @@ may read. Its tools are read-only.
   match in a file whose path is not UTF-8 (`non_utf8_path`), or no match
   under a ref glob when some refs have names that cannot be stored
   (`refs_unnameable`), makes the answer `complete: false`.
+- **A complete answer covers only the refs it searched.** Say "no repo calls X"
+  only after a search with `"refs": ["refs/**"]`; without `refs`, say "on the
+  default branches". `index_lag_s` above zero (`index lag: …` in the concise
+  text) means that the newest commits were not searched: search again without
+  `snapshot`, or say so.
 - A row or file marked `text_lossy: true` shows bytes that are not valid UTF-8
   as U+FFFD. Search compares bytes, so do not search for text copied across that
   character: use the part before or after it.

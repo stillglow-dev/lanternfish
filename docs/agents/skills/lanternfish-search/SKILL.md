@@ -23,7 +23,7 @@ A local grep never supports a claim about other repositories, and a lanternfish 
 The server is the user's own `lfrg` program, started as `lfrg mcp`. If no `search_code` tool is offered, or calls fail to connect, run `lfrg whoami`. It reads the same settings and prints what is wrong:
 - The shell does not find `lfrg`: it is not installed, or not on the `PATH`. Say so.
 - It prints an error (no server, no token, the token was refused, the server cannot be reached): give the user that message as it is.
-- It works: `lfrg` is set up, but this session did not connect. In Claude Code the user can reconnect the server in `/mcp`, or start a new session from a shell that finds `lfrg`.
+- It works: `lfrg` is set up, but this session did not connect. In Claude Code the user can reconnect the server in `/mcp`. If that does not find `lfrg`, the user starts Claude Code from a shell that finds it, and reconnects there: after a failure, new sessions do not try the plugin's server for 15 minutes.
 
 Do not install or configure `lfrg` unless the user asks, and never ask for a token in the conversation. Say that other repositories were not searched. Do not present a local grep as the answer for them.
 
@@ -33,13 +33,16 @@ Each tool answer is an envelope. Before you state a conclusion, read:
 - `complete`: true means no shortfall. Informational entries can still be listed in `skipped[]` on a complete answer: for example `repo_unavailable`, a repo its code host disabled, which is not searched.
 - `truncation_reason`: present when `complete` is false. Its `kind` is one of `k_limit`, `budget`, `cap` and `repo_cap`, and its `hint` says what to change. `also`, when present, lists further cuts of the same answer.
 - `skipped[]`: what was not searched. Each entry has a `reason`, a `scope` (repo and ref, where it names one) and `suggested` (`param` and `hint`).
+- `index_lag_s`: how many seconds the index is behind what the server has fetched. A small lag leaves `complete` true.
 - `cursor`: more rows exist. Call again with the same arguments plus `cursor`.
 
-In the default concise text these appear as closing lines: `cursor: …`, `complete: false (…)`, `skipped: …`, `snapshot: …`.
+In the default concise text these appear as closing lines: `cursor: …`, `complete: false (…)`, `skipped: …`, `index lag: …`, `snapshot: …`.
 
-**Absence claims need a complete answer.** "No repo calls X" is true only when `complete` is true and `skipped[]` is empty. Otherwise say what was not covered.
+**Absence claims need a complete answer, and cover only the refs you searched.** "No repo calls X" is true only when `complete` is true and `skipped[]` is empty, and the call searched every branch and tag. Otherwise say what was not covered.
 
 A complete answer does not cover:
+- **Branches and tags you did not name.** Without `refs` (or a `rev:` term in a `zoekt` query), `search_code` and `glob` search only each repository's default branch. Code that is only on `release/2.x` then gives an empty answer with `complete: true`, and nothing in it names that branch. Pass `"refs": ["refs/**"]` to search every branch and tag, or say "on the default branches". `where_else` searches every visible ref unless you pass `refs`.
+- **An index that is behind.** `index_lag_s` above zero means that the newest commits were not searched. Search again without `snapshot` and `cursor`, or say so. Zero does not cover a push that the server has not fetched yet, and `null` means that the server does not track the lag.
 - **Files indexed by path only**: binaries, files over the size cap, LFS pointers, symlinks, submodules and paths the operator excluded. Their content is never searched, so "no match" says nothing about them. `search_code` lists them in `skipped[]`, one entry per reason and ref with a count, and `complete` stays true. An index built before these counts were recorded gives only a generic `skipped_hint`; then add a path predicate (`scope.path`, a `file:` term or a `lang:` term) so they are listed, or run `glob`, which lists them with their reason.
 - **Paths and refs that cannot be named.** A file whose path is not UTF-8 that matches the query is reported as `non_utf8_path` and the answer is `complete: false`. Under a ref glob, branches or tags whose names cannot be stored (not UTF-8, over 1,024 bytes, a control byte) are reported as `refs_unnameable`: an answer that found nothing is `complete: false`, and one that found rows keeps the entry as information. A request that names exact refs does not get it. Only a caller who can read the whole repository is told.
 - **Text copied from a row marked `text_lossy: true`.** Each byte that is not valid UTF-8 is shown there as U+FFFD, and search compares bytes, so the copied line finds nothing. Search for the part before or after that character. A query that holds it gets a `query_note`.
@@ -53,8 +56,8 @@ Take `snapshot` from the first answer and pass it as `snapshot` to every later c
 
 | Question | Call |
 |---|---|
-| Where is X used? | `search_code` `{"query": "X"}`; add `"refs": ["refs/heads/**"]` for every branch |
-| How many uses, per repo? | `search_code` `{"query": "X", "mode": "repo_counts"}` (exhaustive; one row per repo and ref with a match) |
+| Where is X used? | `search_code` `{"query": "X"}` for the default branches; add `"refs": ["refs/heads/**"]` for every branch, `["refs/**"]` for tags too |
+| How many uses, per repo? | `search_code` `{"query": "X", "mode": "repo_counts"}` (exhaustive over the refs it searches, which `refs` sets as above; one row per repo and ref with a match) |
 | Which files? | `search_code` `{"query": "X", "mode": "files"}` |
 | Regex or filters | `{"query": "case:yes file:\\.go$ Handler -test", "syntax": "zoekt"}` |
 | Where else is this file? | `where_else` `{"target": {"file": {"repo": "host/acme/api", "path": "src/client.go"}}}` |

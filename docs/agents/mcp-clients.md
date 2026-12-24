@@ -17,6 +17,8 @@ claude mcp list
 
 `"$(command -v lfrg)"` puts in `lfrg`'s full path, wherever the installer or Homebrew put it, and Claude Code stores that path: it may start its servers without your shell's `PATH`. If `command -v lfrg` prints nothing, put `lfrg`'s folder on your `PATH` first.
 
+In Claude Code, `claude mcp add` adds the server only for the folder you run it in, or for the whole git repository if the folder is in one (the `local` scope). To have it everywhere, put `--scope user` after `claude mcp add`. That holds for every `claude mcp add` line on this page.
+
 `lfrg` connects only when the server's certificate is the pinned one, and sends nothing otherwise. After a new token, `lfrg mcp` reads the token file again at the first `401`; after a renewed certificate, restart the agent, which keeps the pin it started with. A client that starts stdio servers from a configuration file takes the same command, with the path `command -v lfrg` prints, as one entry in its list of servers: `{"command": "<that path>", "args": ["mcp"]}`, plus `XDG_CONFIG_HOME` in its environment when the printed line sets it.
 
 Never set `NODE_TLS_REJECT_UNAUTHORIZED=0`, and never point `NODE_EXTRA_CA_CERTS` or `SSL_CERT_FILE` at the quick start's certificate: that would trust it for every connection the agent makes. `lfrg mcp` holds the pin for this server only.

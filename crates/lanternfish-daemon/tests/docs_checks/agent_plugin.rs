@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use lanternfish_server::tools::TOOL_NAMES;
+use lanternfish_server::tools::{INSTRUCTIONS, TOOL_NAMES, definitions};
 use serde_json::{Value, json};
 
 use super::{backticked, fenced, read, root};
@@ -276,4 +276,108 @@ fn readme_installs_and_uninstalls_the_plugin() {
     ] {
         assert!(blocks.lines().any(|l| l == want), "{want}");
     }
+}
+
+/// `md` with every run of whitespace as one space, so that a phrase is found
+/// wherever its line breaks.
+fn flat(md: &str) -> String {
+    md.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn kit(rel: &str) -> String {
+    flat(&read(&format!("{PLUGIN}/{rel}")))
+}
+
+/// The description of `tool`'s `refs` argument.
+fn refs_argument(tool: &str) -> String {
+    let defs = definitions();
+    let d = defs.iter().find(|d| d["name"] == tool).expect(tool);
+    let refs = &d["inputSchema"]["properties"]["refs"];
+    text(refs, "description").to_string()
+}
+
+/// An empty, complete answer covers only the refs that were searched, and
+/// only what is indexed. The kit says so, with the defaults the tools have.
+#[test]
+fn kit_says_which_refs_and_commits_an_absence_covers() {
+    for tool in ["search_code", "glob"] {
+        let d = refs_argument(tool);
+        assert!(d.contains("default: each repo's default branch"), "{tool}");
+    }
+    assert!(refs_argument("where_else").contains("default: every visible ref"));
+    assert!(
+        INSTRUCTIONS
+            .contains("With no `refs` and no rev: term it searches each repo's default branch")
+    );
+
+    for (file, wants) in [
+        (
+            "skills/lanternfish-search/SKILL.md",
+            vec![
+                "**Branches and tags you did not name.** Without `refs`",
+                "`search_code` and `glob` search only each repository's default branch",
+                "`where_else` searches every visible ref unless you pass `refs`",
+                "**An index that is behind.** `index_lag_s` above zero",
+            ],
+        ),
+        (
+            "AGENTS-snippet.md",
+            vec![
+                "Without `refs` it searches only each repo's default branch",
+                "A complete answer covers only the refs it searched",
+                "`index_lag_s` above zero",
+            ],
+        ),
+        (
+            "skills/lanternfish-fix-coverage/SKILL.md",
+            vec!["`index_lag_s` if it is above zero (the newest commits were not searched)"],
+        ),
+        (
+            "README.md",
+            vec![
+                "**Say which refs an absence covers.**",
+                "`index_lag_s` above zero",
+            ],
+        ),
+    ] {
+        let s = kit(file);
+        for want in wants {
+            assert!(s.contains(want), "{file}: {want}");
+        }
+    }
+}
+
+/// What the README says of Claude Code, as seen with 2.1.358 and in its
+/// documentation. The messages that are `lfrg`'s own are in its source.
+#[test]
+fn readme_says_what_claude_code_does_with_the_plugin() {
+    let s = kit("README.md");
+    for want in [
+        // Which program starts.
+        "can set `PATH` in `.claude/settings.json`",
+        "`claude -p` does not ask",
+        // Updates.
+        "each new commit in this repository counts as an update",
+        // What stays on disk.
+        "`~/.claude/plugins/cache/lanternfish`",
+        // `claude mcp list`.
+        "`ENOENT: Executable not found in $PATH: \"stdio\"`",
+        "`CONNECTION_CLOSED: Connection closed`",
+        "`-32000: lanternfish: cannot reach the server: …`",
+        "`Not checked (folder not trusted; …)`",
+        "new sessions do not start the server for 15 minutes",
+    ] {
+        assert!(s.contains(want), "{want}");
+    }
+    assert!(!s.contains("each commit that changes it"));
+    let mcp = read("crates/lanternfish-client/src/mcp.rs");
+    assert!(mcp.contains("lanternfish: cannot reach the server: {e}"));
+}
+
+/// `claude mcp add` without a scope adds the server for one folder only.
+#[test]
+fn mcp_clients_says_what_the_default_scope_covers() {
+    let s = kit("mcp-clients.md");
+    assert!(s.contains("only for the folder you run it in"));
+    assert!(s.contains("`--scope user`"));
 }

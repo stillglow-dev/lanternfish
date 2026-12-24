@@ -4,10 +4,12 @@ These files teach an agent how to use a lanternfish server well. In Claude Code,
 
 ## Install the Claude Code plugin
 
-The plugin adds both skills below and connects the `lfrg mcp` server. It starts the `lfrg` that is on your `PATH` and holds no address, token or secret: those stay in `lfrg`'s own settings.
+The plugin adds both skills below and connects the `lfrg mcp` server. It starts the `lfrg` that Claude Code finds on its `PATH`, and holds no address, token or secret: those stay in `lfrg`'s own settings.
+
+**A project can change which `lfrg` starts.** A repository can set `PATH` in `.claude/settings.json`, and so point the plugin at another program named `lfrg`. In a session this applies once you trust the folder; `claude -p` does not ask, and applies it at once. If this concerns you, do not install the plugin: run `claude mcp add --scope user` with the full path to `lfrg` ([below](#use-claude-mcp-add-instead)). A full path always starts that file.
 
 1. Install `lfrg` and set it up for your server ([`mcp-clients.md`](mcp-clients.md)), without the `claude mcp add` line. `lfrg whoami` must work before you go on.
-2. If you added the server by hand before, remove that entry, or Claude Code can start the server twice: `claude mcp remove lanternfish`.
+2. If you added the server by hand before, remove that entry: `claude mcp remove lanternfish`, in the folder where you added it. Otherwise Claude Code starts the server twice, because it does not see that a full path and the plugin's `lfrg` are the same program. `claude mcp list` shows the entry's name, if it is another one.
 3. Add this repository as a plugin marketplace and install the plugin from it:
 
 ```bash
@@ -17,37 +19,41 @@ claude plugin install lanternfish@lanternfish
 
 4. Start a new session. `/mcp` lists the server as `plugin:lanternfish:lanternfish`, and the skills are `/lanternfish:lanternfish-search` and `/lanternfish:lanternfish-fix-coverage`.
 
-From a checkout, `claude plugin marketplace add ./` in its top directory does the same with your local files.
+From a checkout, run `claude plugin marketplace add ./` in its top directory and install the same way. Claude Code then reads the plugin from the checkout: a change there counts from the next session, with no update.
 
-The plugin has no version number, so each commit that changes it is an update. To get one:
+The plugin has no version number, so each new commit in this repository counts as an update, also one that changes no file of the plugin. Claude Code does not update it by itself unless you turn on auto-update for the marketplace in `/plugin`. To get the newest commit, run both lines, then start a new session:
 
 ```bash
 claude plugin marketplace update lanternfish
 claude plugin update lanternfish@lanternfish
 ```
 
-To uninstall it, and then to forget the marketplace too:
+To uninstall it, and then to forget the marketplace too (removing the marketplace alone also uninstalls the plugin):
 
 ```bash
 claude plugin uninstall lanternfish@lanternfish
 claude plugin marketplace remove lanternfish
 ```
 
-This leaves `lfrg` and its settings as they are.
+This leaves `lfrg` and its settings as they are. The files of the plugin's versions stay in `~/.claude/plugins/cache/lanternfish`. Claude Code deletes an old version after about 14 days, but only while some plugin from a marketplace is installed. After you uninstall the plugin you can delete that folder yourself.
 
 ### If the server does not connect
 
-`claude mcp list` shows the state of the server. For the reason, run `lfrg whoami`: it reads the same settings.
+Run `claude mcp list` in the folder where you use Claude Code. It starts the server and shows its state. For the reason, run `lfrg whoami`: it reads the same settings.
 
 | `claude mcp list` says | It means | What to do |
 |---|---|---|
-| `Executable not found in $PATH: "stdio"` | Claude Code did not find `lfrg` (it prints `stdio` in place of the name) | Install `lfrg`, or put its folder on the `PATH` that Claude Code starts with |
-| `Connection closed` | `lfrg` stopped at once, mostly because it has no server or no token | Run `lfrg whoami` and do what it says |
-| `lanternfish: …` | `lfrg` runs, and this is its message | See the troubleshooting table of the operator guide |
+| `Not checked (folder not trusted; …)` | Claude Code did not start the server here | Run `claude` in this folder and trust it, or run the command in a folder you trust |
+| `ENOENT: Executable not found in $PATH: "stdio"` | Claude Code did not find `lfrg` (it prints `stdio` in place of the name) | Install `lfrg`, or put its folder on the `PATH` that Claude Code starts with |
+| `CONNECTION_CLOSED: Connection closed` | `lfrg` stopped at once, mostly because it has no server or no token | Run `lfrg whoami` and do what it says |
+| `-32000: lanternfish: cannot reach the server: …`, or another number and message | `lfrg` runs, and this is its message | See the [troubleshooting table](../operator-guide.md#10-troubleshooting) of the operator guide |
 
-After a failure, Claude Code can wait 15 minutes before it starts the server again. To try at once, reconnect it in `/mcp`.
+After a session fails to connect, new sessions do not start the server for 15 minutes, even when the cause is gone. `claude mcp list` does start it, so it can say `Connected` while a session has no server. To try at once, reconnect it in `/mcp`.
 
-Use `claude mcp add` with the full path from [`mcp-clients.md`](mcp-clients.md) and copy the skills, instead of the plugin, in two cases:
+### Use `claude mcp add` instead
+
+Use `claude mcp add` with the full path from [`mcp-clients.md`](mcp-clients.md) and copy the skills, instead of the plugin, in three cases:
+- You do not want a project's settings to choose which `lfrg` starts.
 - Claude Code runs without your shell's `PATH` (a desktop app or an IDE) and does not find `lfrg`.
 - The quick start printed a line that sets `XDG_CONFIG_HOME`. The plugin does not set it, so `lfrg` would read another server's settings.
 
@@ -66,6 +72,7 @@ To use the kit without the plugin, copy these into your own project or agent set
 
 - **Read `complete` and `skipped[]` on every answer.** A short answer says it is short. A file whose path is not UTF-8 that matches the query is reported as `non_utf8_path` (`complete: false`). Under a ref glob, branches or tags whose names cannot be stored are reported as `refs_unnameable`, and an answer that found nothing is `complete: false`. Files indexed by path only (too large, binary, LFS pointers, symlinks, submodules, excluded paths) are listed in `skipped[]` with a reason and a count, and `complete` stays true: their content is never searched, so "no match" does not cover it. `complete: false` comes with a `truncation_reason`, and each `skipped[]` entry comes with a `suggested` next step.
 - **Do not search for altered text.** Search compares bytes. A row or file with `text_lossy: true` shows each byte that is not valid UTF-8 as U+FFFD, so a line copied from it finds nothing, with `complete: true`: search for the part before or after the character. A `query`, `pattern`, `snippet`, `symbol` or `author` that holds U+FFFD gets a `query_note` that says so; other arguments (paths, path globs, refs, repos, coordinates) do not.
+- **Say which refs an absence covers.** Without `refs`, `search_code` and `glob` search only each repository's default branch, and a complete, empty answer says nothing about other branches and tags. `index_lag_s` above zero means that the newest commits were not searched.
 - **Pin the `snapshot`.** Pass the `snapshot` token from an answer to later calls, so that a multi-step investigation reads one index state. When a call answers `snapshot_expired`, start again without it.
 - **Use `where_else` and `search_code`'s `repo_counts` mode** instead of many narrow searches:
   - `where_else` finds a file, blob or snippet on other repos and refs;
@@ -76,7 +83,7 @@ To use the kit without the plugin, copy these into your own project or agent set
 
 - No measured effect on agent quality: the kit has not been evaluated.
 - No server-side marking of untrusted text. That is designed but not built. Today the rule is the agent's to follow.
-- No network calls of its own. Every example points at your own server, written here as `https://search.example.test`.
+- No network calls of its own: `lfrg` calls your server, and Claude Code fetches the plugin from GitHub. Every example points at your own server, written here as `https://search.example.test`.
 
 ## Where the names come from
 
