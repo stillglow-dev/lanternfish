@@ -47,7 +47,7 @@
 //! | `features`, `default-features = false`, `[features]` with `name/feature` | compared for packages of the repository; any other makes the module partial, also without them: see above |
 //! | `base` | partial: it stands for a path in Cargo's configuration |
 //! | `[workspace]`: `members`, `exclude`, `package.workspace` | compared; partial if they cannot be told |
-//! | `[patch]` | compared with what the lockfile uses and with its list of unused ones; partial for a source or a patch from a registry |
+//! | `[patch]` | compared with what the lockfile uses and with its list of unused ones, which has to be given by them; partial for a source or a patch from a registry |
 //! | `[replace]` | partial |
 //! | `[patch]` in `.cargo/config.toml` at or above the lockfile, or a `.cargo` there that is a link or a submodule | partial |
 //! | `package.version` | compared: Cargo refuses the lockfile with `--locked` if the entry has another number. That of a package that only a patch leads to counts where something asks for it, and is partial if a range of the package has several locked versions to choose from |
@@ -291,6 +291,8 @@ struct Lookup<'g> {
     /// Those that a patch leads to: the crate's name, and the source in
     /// which it is patched.
     patched: HashMap<u32, (&'g str, &'g str)>,
+    /// The unused ones that a patch gives, each by where its version stands.
+    given: HashSet<Place<'g>>,
     /// The entries by the number of their name.
     named: HashMap<u32, Vec<u32>>,
     /// The names of the entries as numbers.
@@ -378,6 +380,7 @@ impl<'g> Lookup<'g> {
             children,
             listed,
             patched: HashMap::new(),
+            given: HashSet::new(),
             named,
         };
         for p in &covered.patches {
@@ -546,8 +549,17 @@ impl<'g> Lookup<'g> {
         if !covered.all_known || covered.has_replace {
             state = NOT_COMPARED;
         }
+        let mut are_known = covered.all_known;
         for p in &covered.patches {
-            state = state.first(self.patch(p));
+            let found = self.patch(p);
+            are_known &= found != NOT_COMPARED;
+            state = state.first(found);
+        }
+        // Cargo drops one from the list as soon as nothing gives it any more.
+        let beside = self.beside;
+        let mut unused = beside.unused.values().flatten();
+        if unused.any(|u| !self.given.contains(&Place(u.version))) {
+            state = state.first(if are_known { STALE } else { NOT_COMPARED });
         }
         // What is not accounted for can belong to one that was not read.
         let all_known = covered.all_known && covered.packages.iter().all(|p| p.known);
@@ -635,17 +647,25 @@ impl<'g> Lookup<'g> {
                 if version.len() > self.caps.version_bytes {
                     return NOT_COMPARED;
                 }
+                let is_this = |u: &&Unused<'_>| u.source.is_none() && u.version == version;
+                let is_given = self.give(unused.iter().filter(is_this));
                 if used.is_some_and(|e| e.version != version) {
                     // The new one can be a version that nobody asks for.
                     return NOT_COMPARED;
                 }
-                let is_this = |u: &Unused<'_>| u.source.is_none() && u.version == version;
-                if used.is_none() && !unused.iter().any(is_this) {
+                if !is_given && used.is_none() {
                     return STALE;
                 }
             }
             By::Other(from) => {
                 let from = asked(&mut self.texts, from, self.versioned);
+                let mut given: Vec<&'g Unused<'g>> = Vec::new();
+                for u in unused {
+                    let at = u.source;
+                    let at = at.map(|at| source(&mut self.texts, at, self.versioned));
+                    given.extend(is_same(from, at).then_some(u));
+                }
+                let is_given = self.give(given);
                 if let Some(e) = used {
                     match p
                         .range
@@ -655,11 +675,7 @@ impl<'g> Lookup<'g> {
                         Some(Some(false)) => return STALE,
                         Some(None) => return NOT_COMPARED,
                     }
-                } else if !unused.iter().any(|u| {
-                    let at = u.source;
-                    let at = at.map(|at| source(&mut self.texts, at, self.versioned));
-                    is_same(from, at)
-                }) {
+                } else if !is_given {
                     return STALE;
                 }
             }
@@ -682,6 +698,16 @@ impl<'g> Lookup<'g> {
         } else {
             StartsState::Read
         }
+    }
+
+    /// Note the unused ones that a patch gives. Whether there are any.
+    fn give(&mut self, unused: impl IntoIterator<Item = &'g Unused<'g>>) -> bool {
+        let mut any = false;
+        for u in unused {
+            self.given.insert(Place(u.version));
+            any = true;
+        }
+        any
     }
 
     /// Whether an entry is from the source that a patch is for, whatever

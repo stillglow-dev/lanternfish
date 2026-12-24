@@ -3102,3 +3102,40 @@ fn the_name_of_a_table_is_looked_up_once_for_all_its_keys() {
     assert!((LONG..4 * LONG).contains(&one), "{one}");
     assert_eq!(many, one);
 }
+
+/// Cargo takes a patch from the list of unused ones once nothing gives it any
+/// more, and refuses a lockfile with `--locked` that still has it.
+#[test]
+fn an_unused_patch_that_is_gone_is_stale() {
+    let path = "[patch.crates-io]\nb = { path = \"fork\" }";
+    let git = "[patch.crates-io]\nb = { git = \"https://host.example/o/b\" }";
+    let named = "[patch.crates-io]\nb = { registry = \"corp\", version = \"1\" }";
+    let of = |patch: &str, unused: &[&str]| {
+        let list = unused.iter().map(|u| {
+            let (version, source) = u.split_once(' ').unwrap_or((u, ""));
+            let source = match source {
+                "" => String::new(),
+                source => format!("source = \"{source}\"\n"),
+            };
+            format!("\n[[patch.unused]]\nname = \"b\"\nversion = \"{version}\"\n{source}")
+        });
+        patched(
+            patch,
+            &registry("b 1.0.0"),
+            &[],
+            FORK,
+            &list.collect::<String>(),
+        )
+    };
+    let from_git = "1.1.0 git+https://host.example/o/b#0123";
+    assert_eq!(of("", &[]), AGREES);
+    assert_eq!(of("", &["1.1.0"]), STALE);
+    assert_eq!(of("", &[from_git]), STALE);
+    assert_eq!(of(path, &["1.1.0"]), AGREES);
+    assert_eq!(of(path, &["1.1.0", "1.2.0"]), STALE);
+    assert_eq!(of(path, &["1.1.0", from_git]), STALE);
+    assert_eq!(of(git, &[from_git]), AGREES);
+    assert_eq!(of(git, &[from_git, "1.1.0"]), STALE);
+    // What this one gives is not known.
+    assert_eq!(of(named, &["1.1.0"]), NOT_COMPARED);
+}
