@@ -204,7 +204,7 @@ const KEYWORDS: &[&str] = &[
 
 /// Functions that can stand in a `dependencies` block and only make or read
 /// a value.
-const HARMLESS: &[&str] = &[
+pub(in crate::jvm) const HARMLESS: &[&str] = &[
     "arrayOf",
     "because",
     "canCompileOrRun",
@@ -449,7 +449,7 @@ impl<'t> View<'t> {
         self.toks.get(k).is_some_and(|t| t.is_p(c))
     }
 
-    pub(super) fn id(&self, k: usize, s: &str) -> bool {
+    pub(in crate::jvm) fn id(&self, k: usize, s: &str) -> bool {
         self.toks.get(k).is_some_and(|t| t.is_id(s))
     }
 
@@ -464,7 +464,7 @@ impl<'t> View<'t> {
 
     /// Whether the word at `i` is called with an argument: `x(...)`, and in
     /// Groovy `x y`.
-    pub(super) fn called(&self, i: usize) -> bool {
+    pub(in crate::jvm) fn called(&self, i: usize) -> bool {
         let (Some(t), Some(n)) = (self.toks.get(i), self.toks.get(i + 1)) else {
             return false;
         };
@@ -497,6 +497,11 @@ impl<'t> View<'t> {
         self.p(i + 1, '(') && self.pair(i + 1).is_some_and(|c| self.p(c + 1, '{'))
     }
 
+    /// Whether the call at `i` has its closure behind its arguments.
+    pub(in crate::jvm) fn head_of(&self, i: usize) -> bool {
+        self.has_closure(i)
+    }
+
     /// What the call at `i` hangs on: the first word of `a.b(c).d`. `None`
     /// for a call by itself, and for a chain that is long.
     fn root(&self, i: usize) -> Option<&'t str> {
@@ -520,7 +525,7 @@ impl<'t> View<'t> {
     }
 
     /// Whether the bracket at `c` closes the head of an `if` or a loop.
-    fn after_head(&self, c: usize) -> bool {
+    pub(super) fn after_head(&self, c: usize) -> bool {
         self.pair(c).is_some_and(|o| {
             ["if", "for", "while", "when", "switch"]
                 .iter()
@@ -562,7 +567,7 @@ impl<'t> View<'t> {
     }
 }
 
-pub(super) fn is_keyword(s: &str) -> bool {
+pub(in crate::jvm) fn is_keyword(s: &str) -> bool {
     KEYWORDS.contains(&s)
 }
 

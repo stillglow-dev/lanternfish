@@ -118,7 +118,7 @@ pub(super) fn ecosystem_of(path: &str) -> Option<Ecosystem> {
     {
         return Some(e);
     }
-    if is_build_logic_source(path) {
+    if is_build_logic_source(path) || super::maven::is_config(path) {
         Some(Ecosystem::Maven)
     } else if is_dotnet_file(path) {
         Some(Ecosystem::Nuget)
@@ -147,6 +147,8 @@ pub(super) fn is_module_file(path: &str) -> bool {
 pub(super) fn home(eco: Ecosystem, path: &str) -> &str {
     match eco {
         Ecosystem::Pypi => py_module_dir(path),
+        // `.mvn/maven.config` is for the POM beside `.mvn`.
+        Ecosystem::Maven if super::maven::is_config(path) => dirname(dirname(path)),
         _ => dirname(path),
     }
 }
@@ -915,11 +917,19 @@ mod tests {
             "npm-shrinkwrap.json",
             "pnpm-lock.yaml",
             "yarn.lock",
+            "bun.lock",
+            "bun.lockb",
+            ".npmrc",
+            ".pnpmfile.cjs",
+            ".pnpmfile.mjs",
+            "pnpmfile.js",
             "go.mod",
             "go.work",
             "Cargo.toml",
             "Cargo.lock",
             "pom.xml",
+            ".mvn/maven.config",
+            "a/.mvn/maven.config",
             "gradle.properties",
             "gradle.lockfile",
             "buildscript-gradle.lockfile",

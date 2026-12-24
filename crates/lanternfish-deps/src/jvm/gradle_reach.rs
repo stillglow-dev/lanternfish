@@ -386,7 +386,10 @@ const MAX_ARGS: usize = 512;
 
 /// Every `apply from: x`, `apply(from = x)`, `apply(mapOf("from" to x))` and
 /// `apply { from(x) }`.
-fn applies(toks: &[Tok], m: &[usize]) -> Vec<(u32, Target)> {
+///
+/// `kotlin`: `x.apply { ... }` is a function of the language there, unless `x`
+/// is a project.
+fn applies(toks: &[Tok], m: &[usize], kotlin: bool) -> Vec<(u32, Target)> {
     let mut out = Vec::new();
     for (i, t) in toks.iter().enumerate().filter(|(_, t)| t.is_id("apply")) {
         let Some(next) = toks.get(i + 1) else { break };
@@ -394,11 +397,14 @@ fn applies(toks: &[Tok], m: &[usize]) -> Vec<(u32, Target)> {
         let args = if next.is_p('(') || next.is_p('{') {
             // `spec.apply { from(...) }` is Kotlin's own `apply`.
             let of = i.checked_sub(2).and_then(|k| toks.get(k));
-            let scoped = i > 0
+            let project = |o: &Tok| {
+                let w = o.text.to_lowercase();
+                w.contains("project") || ["it", "p", "parent", "target", "this"].contains(&&*w)
+            };
+            let scoped = kotlin
+                && i > 0
                 && toks.get(i - 1).is_some_and(|p| p.is_p('.'))
-                && !of.is_some_and(|o| {
-                    o.is_id("project") || o.is_id("rootProject") || o.is_id("it") || o.is_id("this")
-                });
+                && !of.is_some_and(project);
             if next.is_p('{') && scoped {
                 continue;
             }
@@ -487,6 +493,199 @@ pub(super) fn catalogs(toks: &[Tok], m: &[usize]) -> Vec<(String, String)> {
     out
 }
 
+/// A table of a version catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Table {
+    Versions,
+    Libraries,
+    Plugins,
+    Bundles,
+}
+
+/// What code changes of the catalogs that a build has.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct CatalogChanges {
+    /// Any entry of any catalog.
+    all: bool,
+    /// Any entry of these catalogs.
+    whole: HashSet<String>,
+    /// Entries, by the catalog (`None`: any), the table and the alias.
+    entries: HashSet<(Option<String>, Table, String)>,
+}
+
+impl CatalogChanges {
+    pub(super) fn is_empty(&self) -> bool {
+        *self == CatalogChanges::default()
+    }
+
+    pub(super) fn any() -> Self {
+        CatalogChanges {
+            all: true,
+            ..CatalogChanges::default()
+        }
+    }
+
+    pub(super) fn extend(&mut self, more: CatalogChanges) {
+        self.all |= more.all;
+        self.whole.extend(more.whole);
+        self.entries.extend(more.entries);
+    }
+
+    /// Whether the entry `alias` can be another one than the file has.
+    pub(super) fn has(&self, catalog: &str, table: Table, alias: &str) -> bool {
+        self.all
+            || self.whole.contains(catalog)
+            || [None, Some(catalog.to_string())]
+                .into_iter()
+                .any(|c| self.entries.contains(&(c, table, alias.to_string())))
+    }
+
+    fn whole(&mut self, catalog: &Option<String>) {
+        match catalog {
+            Some(c) => {
+                self.whole.insert(c.clone());
+            }
+            None => self.all = true,
+        }
+    }
+}
+
+/// What the `versionCatalogs` of a settings script change. One `from` with
+/// the file is read ([`catalogs`]), and a call that names its entry changes
+/// that one. Anything else can change them all.
+pub(super) fn catalog_changes(toks: &[Tok], m: &[usize], kotlin: bool) -> CatalogChanges {
+    #[derive(Clone)]
+    enum In {
+        Other,
+        Catalogs,
+        /// The block of one, by its name, and whether it always runs.
+        One(Option<String>, bool),
+    }
+    let v = rule::View { toks, m, kotlin };
+    let mut out = CatalogChanges::default();
+    let mut open: Vec<In> = Vec::new();
+    let mut now = In::Other;
+    let mut from: HashSet<Option<String>> = HashSet::new();
+    // The parameters of every closure.
+    let params: HashSet<&str> = toks
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| {
+            step(1);
+            t.kind == Kind::Ident && v.p(i + 1, '-') && v.p(i + 2, '>')
+        })
+        .map(|(_, t)| t.text.as_str())
+        .collect();
+    let plain = |k: usize| {
+        let s = toks.get(k).filter(|s| s.kind == Kind::Str);
+        s.filter(|s| !(s.interp && s.text.contains('$')))
+            .map(|s| s.text.clone())
+    };
+    for (i, t) in toks.iter().enumerate() {
+        step(1);
+        if t.is_p('{') {
+            open.push(now.clone());
+            let Some(w) = v.head(i).word else {
+                if let In::One(_, always) = &mut now {
+                    *always = false;
+                }
+                continue;
+            };
+            let word = toks.get(w).map_or("", |t| t.text.as_str());
+            now = match now {
+                _ if word == "versionCatalogs" => In::Catalogs,
+                In::Catalogs if super::gradle::is_control(word) => {
+                    // One that need not be made.
+                    out.all = true;
+                    In::Catalogs
+                }
+                In::Catalogs => {
+                    let makes = ["create", "getByName", "maybeCreate", "named", "register"];
+                    let name = match makes.contains(&word) {
+                        true => plain(w + 1 + usize::from(v.p(w + 1, '('))),
+                        false => (w + 1 == i && !["all", "configureEach"].contains(&word))
+                            .then(|| word.to_string()),
+                    };
+                    In::One(name, true)
+                }
+                In::One(name, _) => In::One(name, false),
+                In::Other => In::Other,
+            };
+            continue;
+        }
+        if t.is_p('}') {
+            now = open.pop().unwrap_or(In::Other);
+            continue;
+        }
+        if t.kind != Kind::Ident {
+            continue;
+        }
+        let word = t.text.as_str();
+        // `def b = it`: what is done with it is not looked for.
+        let handed = ["delegate", "it", "owner", "this"].contains(&word) && !v.p(i + 1, '.');
+        match &now {
+            In::One(name, _) if handed || params.contains(word) && !v.p(i + 1, '.') => {
+                if !v.p(i + 1, '-') {
+                    out.whole(name);
+                }
+                continue;
+            }
+            In::Catalogs if handed => out.all = true,
+            _ => {}
+        }
+        if ["getVersionCatalogs", "versionCatalogs"].contains(&word) {
+            out.all |= !v.p(i + 1, '{');
+            continue;
+        }
+        let called = v.called(i) || v.p(i + 1, '{');
+        let In::One(name, always) = &now else {
+            // `versionCatalogs { addTo(it) }`.
+            let known = ["create", "getByName", "maybeCreate", "named", "register"];
+            let one = v.p(i + 1, '{') || (known.contains(&word) && v.head_of(i));
+            out.all |= matches!(now, In::Catalogs) && called && !one;
+            continue;
+        };
+        if !called || super::gradle::is_keyword(word) {
+            continue;
+        }
+        let first = i + 1 + usize::from(v.p(i + 1, '('));
+        let member = i > 0 && v.p(i - 1, '.');
+        let table = match word {
+            // They say more of the entry before.
+            "version" | "versionRef" | "withoutVersion" if member && v.p(i - 2, ')') => continue,
+            "because" | "files" | "prefer" | "reject" | "rejectAll" | "require" | "strictly" => {
+                continue;
+            }
+            "from" => {
+                let file = v.id(first, "files") && v.p(first + 1, '(');
+                let file = file && plain(first + 2).is_some() && v.p(first + 3, ')');
+                if !(file && *always && from.insert(name.clone())) {
+                    out.whole(name);
+                }
+                continue;
+            }
+            "version" => Table::Versions,
+            "library" | "alias" => Table::Libraries,
+            "plugin" => Table::Plugins,
+            "bundle" => Table::Bundles,
+            // `System.getProperty("x")` of a condition.
+            _ if rule::HARMLESS.contains(&word) => continue,
+            _ => {
+                out.whole(name);
+                continue;
+            }
+        };
+        match plain(first) {
+            Some(alias) => {
+                let alias = super::gradle::alias_key(&alias);
+                out.entries.insert((name.clone(), table, alias));
+            }
+            None => out.whole(name),
+        }
+    }
+    out
+}
+
 /// What a script can add beside its rows.
 pub(super) fn of_script(toks: &[Tok], m: &[usize], kotlin: bool, of: rule::Of<'_>) -> Reach {
     let adds = rule::first_unread(toks, m, kotlin, of);
@@ -496,7 +695,7 @@ pub(super) fn of_script(toks: &[Tok], m: &[usize], kotlin: bool, of: rule::Of<'_
             Some(_) => rule::others(toks, m, kotlin, of),
             None => Others::default(),
         },
-        applies: applies(toks, m)
+        applies: applies(toks, m, kotlin)
             .into_iter()
             .chain(applies_a_value(toks, m))
             .collect(),
@@ -611,6 +810,8 @@ pub(super) struct Source {
     pub(super) adds: bool,
     /// The properties that it sets in projects.
     pub(super) values: rule::Values,
+    /// It can change the version catalogs of a build.
+    pub(super) catalogs: bool,
 }
 
 /// What a source file defines.
@@ -633,7 +834,7 @@ pub(super) fn of_source(src: &str, kotlin: bool, max_nesting: usize) -> Source {
     let starts = defines(&toks, kotlin);
     let adds = |toks: &[Tok], m: &[usize]| {
         rule::first_unread(toks, m, kotlin, rule::Of::Source).is_some()
-            || !applies(toks, m).is_empty()
+            || !applies(toks, m, kotlin).is_empty()
     };
     // Each has the code up to the next one. A bracket or a quote without its
     // partner can put the code of one into another.
@@ -662,6 +863,15 @@ pub(super) fn of_source(src: &str, kotlin: bool, max_nesting: usize) -> Source {
             false => adds(&toks, &m),
         },
         defines,
+        catalogs: toks.iter().any(|t| {
+            [
+                "VersionCatalogBuilder",
+                "dependencyResolutionManagement",
+                "getDependencyResolutionManagement",
+            ]
+            .iter()
+            .any(|w| t.is_id(w))
+        }),
         values: rule::Values::of_others(
             &rule::View {
                 toks: &toks,

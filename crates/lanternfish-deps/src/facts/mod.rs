@@ -81,8 +81,10 @@ use crate::version::Version;
 /// 11 and still wrote 5, so no graph with a lower number has all of it. 13:
 /// a package of npm has the name that is in its folder or that an override
 /// gives it, hooks of pnpm, plugins of yarn and other roots that a package
-/// can have are noted, and what an MSBuild condition decides is marked. That
-/// was made beside 12 and still wrote 11.
+/// can have are noted, and what an MSBuild condition decides is marked; a
+/// Gradle property is certain only where no other project can set it, and the
+/// options in `.mvn/maven.config` are read. That was made beside 12 and still
+/// wrote 11.
 pub const RESOLVER_VERSION: &str = "13";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.

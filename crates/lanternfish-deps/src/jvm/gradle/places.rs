@@ -194,17 +194,17 @@ struct Place<'t> {
 }
 
 /// What stands before the bracket at `i`.
-pub(super) struct Head {
+pub(in crate::jvm) struct Head {
     /// The place of the word that is called; `None` for no word.
-    pub(super) word: Option<usize>,
+    pub(in crate::jvm) word: Option<usize>,
     /// The place of the first token of the chain that ends in it.
-    pub(super) start: usize,
+    pub(in crate::jvm) start: usize,
 }
 
 impl<'t> View<'t> {
     /// The word that the bracket or closure at `i` is an argument of, also
     /// behind its other arguments and behind `<T>`.
-    pub(super) fn head(&self, i: usize) -> Head {
+    pub(in crate::jvm) fn head(&self, i: usize) -> Head {
         let none = Head {
             word: None,
             start: i,
@@ -573,7 +573,7 @@ fn enter<'t>(
     Some(next)
 }
 
-fn is_control(word: &str) -> bool {
+pub(in crate::jvm) fn is_control(word: &str) -> bool {
     [
         "catch", "do", "else", "finally", "for", "if", "switch", "try", "when", "while",
     ]

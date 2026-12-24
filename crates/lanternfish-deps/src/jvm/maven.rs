@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{Out, at, dep, join, maven_coord, version_constraint, xml};
+use crate::facts::maven::{CONFIG, Configs, MavenConfig, SETTINGS, is_same_version};
 use crate::model::{
     BasisFact, BuildSystem, Confidence, DepSource, DiagCode, Diagnostic, Ecosystem, Module,
     ModuleIdx, ModuleRole, Provenance, Publication, Published, PublishedForm, PublishedHow,
@@ -794,6 +795,10 @@ impl Chain<'_> {
 struct Ctx<'a> {
     snapshot: &'a SnapshotId,
     poms: &'a [PomModel],
+    /// What the options of the build say, by the folder of the
+    /// `.mvn/maven.config`, and which of these a local POM has.
+    configs: &'a HashMap<&'a str, MavenConfig>,
+    config_at: Vec<Option<&'a str>>,
     by_path: HashMap<&'a str, usize>,
     by_ga: HashMap<(String, String), Vec<usize>>,
     index: Option<&'a PomIndex>,
@@ -851,20 +856,30 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// Whether `p` has the version that the reference `pr` names, as far as
-    /// both say it.
-    fn is_version(&self, p: &PomModel, pr: &ParentRef) -> bool {
+    /// What `.mvn/maven.config` says for the POM at `loc`.
+    fn config(&self, loc: Loc<'a>) -> Option<&'a MavenConfig> {
+        match loc {
+            Loc::Local(i) => self.configs.get(self.config_at.get(i).copied().flatten()?),
+            Loc::Corpus(..) => None,
+        }
+    }
+
+    /// Whether `p`, at `loc`, has the version that the reference `pr` names,
+    /// as far as both say it.
+    fn is_version(&self, loc: Loc<'a>, p: &PomModel, pr: &ParentRef) -> bool {
         let (Some(want), Some(has)) = (pr.version.as_deref(), p.version_or_parent()) else {
             return true;
         };
-        let props: HashMap<&str, &str> = p
-            .properties
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let of = |s: &str| interp_with(s, |n| props.get(n).copied(), self.limits.max_indirection);
-        let (want, has) = (of(want).value, of(has).value);
-        want == has || [&want, &has].iter().any(|v| v.contains(['$', '[', '(']))
+        let own = p.properties.iter();
+        let mut props: HashMap<&str, &str> = own.map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        if let Some(c) = self.config(loc) {
+            let known = c.props.iter().filter(|p| !c.maybe.contains(&p.0));
+            props.extend(known.map(|(k, v, _)| (k.as_str(), v.as_str())));
+        }
+        let max = self.limits.max_indirection;
+        is_same_version(want, has, |s| {
+            interp_with(s, |n| props.get(n).copied(), max).value
+        })
     }
 
     fn chain(&self, start: Loc<'a>, pom: &'a PomModel) -> Chain<'a> {
@@ -889,7 +904,7 @@ impl<'a> Ctx<'a> {
                         c.capped = true;
                         break;
                     }
-                    if c.other.is_none() && !self.is_version(p, pr) {
+                    if c.other.is_none() && !self.is_version(l, p, pr) {
                         c.other = Some(c.links.len());
                     }
                     c.links.push((l, p));
@@ -937,7 +952,9 @@ type BomRef = (String, String, Option<String>, Option<String>);
 type Written<'p> = (&'p str, &'p str, String);
 
 /// Effective (inherited + interpolated) view of one POM.
-struct Effective {
+struct Effective<'a> {
+    /// The options of the build.
+    config: Option<&'a MavenConfig>,
     props: HashMap<String, String>,
     /// The names in `props` that can have another value, and what gives them
     /// one.
@@ -958,6 +975,20 @@ const MAX_BOM_IMPORTS: usize = 256;
 /// one POM. One with more is noted.
 const MAX_RENAMED: usize = 64;
 
+/// Whether the profile `p` can be active: by itself, or with the `-P` of
+/// `.mvn/maven.config`.
+fn is_auto(p: &Profile, config: Option<&MavenConfig>) -> bool {
+    p.auto || config.is_some_and(|c| c.profiles.contains(&p.id))
+}
+
+/// What a POM says of itself, by a name that no option changes.
+fn is_built_in(name: &str) -> bool {
+    let of = |p: &str| name.strip_prefix(p);
+    of("project.").or(of("pom.")).is_some_and(|r| {
+        ["groupId", "artifactId", "version", "packaging"].contains(&r) || r.starts_with("parent.")
+    })
+}
+
 /// What says that a profile gives a value.
 fn by_profile(p: &Profile) -> String {
     format!("profile {:?}", p.id)
@@ -966,7 +997,10 @@ fn by_profile(p: &Profile) -> String {
 /// The properties of a chain, the child's first, with those that a profile
 /// which can be active may change. A profile stands above the POM it is in,
 /// and below a child of that. What the child gives settles a name.
-fn properties(chain: &Chain<'_>) -> (HashMap<String, String>, HashMap<String, String>) {
+fn properties(
+    chain: &Chain<'_>,
+    config: Option<&MavenConfig>,
+) -> (HashMap<String, String>, HashMap<String, String>) {
     let mut props: HashMap<String, String> = HashMap::new();
     let mut doubts: HashMap<String, String> = HashMap::new();
     for (i, (_, p)) in chain.links.iter().enumerate().rev() {
@@ -979,7 +1013,7 @@ fn properties(chain: &Chain<'_>) -> (HashMap<String, String>, HashMap<String, St
             };
             props.insert(k.clone(), v.clone());
         }
-        for profile in p.profiles.iter().filter(|p| p.auto) {
+        for profile in p.profiles.iter().filter(|p| is_auto(p, config)) {
             for (k, v) in &profile.properties {
                 step(1);
                 if props.get(k) != Some(v) {
@@ -991,7 +1025,7 @@ fn properties(chain: &Chain<'_>) -> (HashMap<String, String>, HashMap<String, St
     (props, doubts)
 }
 
-impl Effective {
+impl Effective<'_> {
     /// What the value of `s` hangs on that can have another one, for a
     /// declaration in the profile `of` of the POM `me`.
     fn doubt(&self, s: &str, me: &PomModel, of: Option<usize>) -> Option<String> {
@@ -1006,10 +1040,16 @@ impl Effective {
                 if !seen.insert(name.to_string()) {
                     continue;
                 }
-                let own = of_profile(me, of, name);
+                let own = of_profile(me, of, name).filter(|_| self.option(name).is_none());
                 let by = match own {
+                    _ if self.config.is_some_and(|c| c.maybe.contains(name)) => {
+                        Some(CONFIG.to_string())
+                    }
+                    _ if self.config.is_some_and(|c| c.settings) && !is_built_in(name) => {
+                        Some(SETTINGS.to_string())
+                    }
                     // The profile is active, and so can be another one.
-                    Some(v) => other_profile(me, of, name, v),
+                    Some(v) => other_profile(me, of, name, v, self.config),
                     None => self.doubts.get(name).cloned(),
                 };
                 if let Some(by) = by {
@@ -1025,10 +1065,17 @@ impl Effective {
     /// Expand `s` as it is written in the profile `of` of the POM `me`.
     fn expand(&self, s: &str, me: &PomModel, of: Option<usize>, max: usize) -> Interp {
         let get = |name: &str| {
-            let own = of_profile(me, of, name);
+            let own = of_profile(me, of, name).filter(|_| self.option(name).is_none());
             own.or_else(|| self.props.get(name).map(String::as_str))
         };
         interp_with(s, get, max)
+    }
+
+    /// The value that an option gives the property `name`. It stands above
+    /// every POM and profile.
+    fn option(&self, name: &str) -> Option<&str> {
+        let c = self.config.filter(|_| !is_built_in(name))?;
+        c.value(name).map(|v| v.0)
     }
 }
 
@@ -1042,9 +1089,15 @@ fn of_profile<'p>(me: &'p PomModel, of: Option<usize>, name: &str) -> Option<&'p
 
 /// Another profile than `of` that can be active and gives `name` another
 /// value than `value`.
-fn other_profile(me: &PomModel, of: Option<usize>, name: &str, value: &str) -> Option<String> {
+fn other_profile(
+    me: &PomModel,
+    of: Option<usize>,
+    name: &str,
+    value: &str,
+    config: Option<&MavenConfig>,
+) -> Option<String> {
     let others = me.profiles.iter().enumerate();
-    let mut others = others.filter(|(i, p)| Some(*i) != of && p.auto);
+    let mut others = others.filter(|(i, p)| Some(*i) != of && is_auto(p, config));
     others
         .find(|(_, p)| {
             step(p.properties.len());
@@ -1068,11 +1121,13 @@ fn variant(d: &RawDep, mut expand: impl FnMut(&str) -> String) -> String {
 fn effective<'a>(
     ctx: &Ctx<'a>,
     chain: &Chain<'a>,
+    config: Option<&'a MavenConfig>,
     depth: usize,
     visited: &mut HashSet<(String, String)>,
-) -> Effective {
+) -> Effective<'a> {
     let Some(&(_, me)) = chain.links.first() else {
         return Effective {
+            config,
             props: HashMap::new(),
             doubts: HashMap::new(),
             group: None,
@@ -1083,7 +1138,7 @@ fn effective<'a>(
             capped: false,
         };
     };
-    let (mut props, mut doubts) = properties(chain);
+    let (mut props, mut doubts) = properties(chain, config);
     let group = me.group_or_parent().map(str::to_string);
     let version = me.version_or_parent().map(str::to_string);
     let artifact = me.artifact.clone();
@@ -1108,6 +1163,14 @@ fn effective<'a>(
         set("project.parent.artifactId".into(), &pr.artifact);
         if let Some(v) = &pr.version {
             set("project.parent.version".into(), v);
+        }
+    }
+    // Options stand above the rest. What is not certain of them is asked for
+    // in [`Effective::doubt`].
+    for (k, v, _) in config.iter().flat_map(|c| &c.props) {
+        if !is_built_in(k) {
+            doubts.remove(k);
+            props.insert(k.clone(), v.clone());
         }
     }
     let max = ctx.limits.max_indirection;
@@ -1162,7 +1225,7 @@ fn effective<'a>(
                     }
                 }
                 Some(profile) => match managed.get_mut(&key) {
-                    Some(m) if m.version != *v && profile.auto => m.doubt = new.doubt,
+                    Some(m) if m.version != *v && is_auto(profile, config) => m.doubt = new.doubt,
                     Some(_) => {}
                     None => {
                         gated.insert(key, new);
@@ -1200,7 +1263,7 @@ fn effective<'a>(
                 before.get_or_insert_with(|| format!("the BOM {g}:{a}"));
                 continue;
             };
-            let sub = effective(ctx, &ctx.chain(l, p), depth + 1, visited);
+            let sub = effective(ctx, &ctx.chain(l, p), config, depth + 1, visited);
             capped |= sub.capped;
             // Another version of it is another BOM.
             let other = v.is_none() || v != sub.version;
@@ -1243,6 +1306,7 @@ fn effective<'a>(
         Loc::Local(_) => None,
     });
     Effective {
+        config,
         props,
         doubts,
         group,
@@ -1573,8 +1637,11 @@ fn published(
 }
 
 /// Emit modules, publications and dependencies for every POM in `files`.
+///
+/// `options`: every `.mvn/maven.config`.
 pub(crate) fn extract(
     files: &[(&SourceFile, &str)],
+    options: &[(&SourceFile, MavenConfig)],
     input: &ParseInput<'_>,
     index: Option<&PomIndex>,
     out: &mut Out<'_>,
@@ -1594,9 +1661,34 @@ pub(crate) fn extract(
     if poms.is_empty() {
         return;
     }
+    let given: Vec<MavenConfig> = options.iter().map(|o| o.1.clone()).collect();
+    let all = Configs::new(&given, poms.iter().map(|p| p.path.as_str()));
+    let config_at: Vec<Option<&str>> = poms.iter().map(|p| all.nearest(&p.path)).collect();
+    let used: HashSet<&str> = config_at.iter().copied().flatten().collect();
+    let configs: HashMap<&str, MavenConfig> = used.iter().map(|d| (*d, all.of(d))).collect();
+    // `-f x.xml`: the build is that of another file.
+    for (f, c) in options {
+        let Some((path, line)) = &c.file else {
+            continue;
+        };
+        let read = [path.clone(), format!("{path}/pom.xml")].iter().any(|p| {
+            let p = join(&c.dir, p);
+            p.is_some_and(|p| sources.iter().any(|s| s.path == p))
+        });
+        if !read {
+            out.diag(
+                at(f, *line),
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                crate::model::not_in_full::BUILD_FILE.into(),
+            );
+        }
+    }
     let mut ctx = Ctx {
         snapshot: input.snapshot,
         poms: &poms,
+        configs: &configs,
+        config_at: config_at.clone(),
         by_path: poms
             .iter()
             .enumerate()
@@ -1622,7 +1714,8 @@ pub(crate) fn extract(
         if let Some(k) = p.key(limits) {
             visited.insert(k);
         }
-        let eff = effective(&ctx, &chain, 0, &mut visited);
+        let config = ctx.config(Loc::Local(i));
+        let eff = effective(&ctx, &chain, config, 0, &mut visited);
         let f = sources.get(i).copied();
         let prov = f.map_or_else(
             || Provenance {
@@ -1939,7 +2032,8 @@ pub(crate) fn extract(
             of.filter(move |d| {
                 step(1);
                 let profile = d.profile.and_then(|i| q.profiles.get(i));
-                profile.is_none_or(|p| p.auto) && (computed(&d.group) || computed(&d.artifact))
+                profile.is_none_or(|p| is_auto(p, eff.config))
+                    && (computed(&d.group) || computed(&d.artifact))
             })
             .map(move |d| (q, d))
         });
@@ -1955,7 +2049,8 @@ pub(crate) fn extract(
                 let own = p
                     .profiles
                     .iter()
-                    .any(|x| x.auto && !x.properties.is_empty());
+                    .any(|x| is_auto(x, eff.config) && !x.properties.is_empty())
+                    || eff.config.is_some();
                 s.contains("${")
                     && (other.value != eff.expand(s, p, None, max).value
                         || (own && eff.doubt(s, p, None).is_some()))
@@ -1974,12 +2069,26 @@ pub(crate) fn extract(
         // What this POM declares again, by the name as it is written, also
         // in a profile, and what they manage for their own dependencies.
         let mut redeclared: HashMap<Written<'_>, Vec<(String, String)>> = HashMap::new();
+        // The last profile that can be active and declares it, and what each
+        // profile declares itself, by its place.
+        let mut last_of: HashMap<Written<'_>, (usize, String)> = HashMap::new();
+        let mut in_profile: HashMap<(usize, Written<'_>), (String, bool)> = HashMap::new();
         for d in &p.deps {
             step(1);
             let by = match d.profile.and_then(|i| p.profiles.get(i)) {
                 None => Some("a second declaration".to_string()),
-                Some(x) => x.auto.then(|| by_profile(x)),
+                Some(x) => is_auto(x, eff.config).then(|| by_profile(x)),
             };
+            if let (Some(i), Some(g), Some(a)) = (d.profile, &d.group, &d.artifact) {
+                let name = || (g.as_str(), a.as_str(), variant(d, str::to_string));
+                let version = d.version.clone().unwrap_or_default();
+                if by.is_some() {
+                    last_of.insert(name(), (i, version.clone()));
+                }
+                let first = in_profile.entry((i, name()));
+                let first = first.or_insert_with(|| (version.clone(), false));
+                first.1 |= first.0 != version;
+            }
             if let (Some(g), Some(a), Some(by)) = (&d.group, &d.artifact, by) {
                 let all = redeclared
                     .entry((g, a, variant(d, str::to_string)))
@@ -1992,13 +2101,19 @@ pub(crate) fn extract(
             }
         }
         let mut gated: HashMap<(usize, ManagedKey), &String> = HashMap::new();
+        // The last profile that can be active and manages it.
+        let mut last_managed: HashMap<ManagedKey, (usize, &String)> = HashMap::new();
         for d in &p.managed {
             step(1);
             if let (Some(i), Some(g), Some(a), Some(v)) =
                 (d.profile, &d.group, &d.artifact, &d.version)
             {
                 let name = |s: &str| eff.expand(s, p, d.profile, max).value;
-                gated.insert((i, (name(g), name(a), variant(d, name))), v);
+                let key = (name(g), name(a), variant(d, name));
+                if p.profiles.get(i).is_some_and(|x| is_auto(x, eff.config)) {
+                    last_managed.insert(key.clone(), (i, v));
+                }
+                gated.insert((i, key), v);
             }
         }
         let mut imports = Vec::new();
@@ -2043,7 +2158,8 @@ pub(crate) fn extract(
             let a = eff.expand(ra, p, of, max);
             let raw_name = format!("{rg}:{ra}");
             // Another package, when what names it has another value.
-            if let Some(by) = eff.doubt(rg, p, of).or_else(|| eff.doubt(ra, p, of)) {
+            let renamed = eff.doubt(rg, p, of).or_else(|| eff.doubt(ra, p, of));
+            if let Some(by) = &renamed {
                 out.diag(
                     at(f, d.line),
                     Severity::Info,
@@ -2123,6 +2239,17 @@ pub(crate) fn extract(
             let written = d.version.as_deref().unwrap_or("");
             let again = again.and_then(|all| all.iter().find(|(v, _)| v != written));
             let mut doubt_of = again.map(|(_, by)| by.clone());
+            if let Some(i) = of.filter(|_| !plugin) {
+                // Of two in one profile the last counts, and so does that of
+                // a later profile which can be active too.
+                let own = (rg.as_str(), ra.as_str(), variant(d, str::to_string));
+                let later = last_of.get(&own).filter(|(j, v)| *j > i && v != written);
+                if let Some(x) = later.and_then(|(j, _)| p.profiles.get(*j)) {
+                    doubt_of = Some(by_profile(x));
+                } else if in_profile.get(&(i, own)).is_some_and(|x| x.1) {
+                    doubt_of = Some("a second declaration".into());
+                }
+            }
             let (version, source) = match &d.version {
                 Some(v) => (Some(v.clone()), DepSource::Declared),
                 None if !plugin => {
@@ -2132,7 +2259,13 @@ pub(crate) fn extract(
                     // The profile's own entry, then that of the chain.
                     let own = of.and_then(|i| gated.get(&(i, key.clone())));
                     match (own, eff.managed.get(&key)) {
-                        (Some(v), _) => (Some((*v).clone()), DepSource::BomManaged),
+                        (Some(v), _) => {
+                            let later = last_managed.get(&key);
+                            let later = later.filter(|(j, w)| of < Some(*j) && w != v);
+                            let by = later.and_then(|(j, _)| p.profiles.get(*j));
+                            doubt_of = doubt_of.or_else(|| by.map(by_profile));
+                            (Some((*v).clone()), DepSource::BomManaged)
+                        }
                         (None, Some(m)) => {
                             doubt_of = doubt_of.or_else(|| m.doubt.clone());
                             (Some(m.version.clone()), DepSource::BomManaged)
@@ -2179,6 +2312,9 @@ pub(crate) fn extract(
                 c
             });
             let target = match sibling.get(&(g.value.clone(), a.value.clone())) {
+                _ if renamed.is_some() => Resolution::Unresolved {
+                    reason: "its name can be another one".into(),
+                },
                 Some(&m) if m != module => Resolution::InternalResolved { module: m },
                 _ => Resolution::Pending,
             };
