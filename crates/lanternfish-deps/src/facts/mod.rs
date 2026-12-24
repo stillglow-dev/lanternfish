@@ -92,8 +92,12 @@ use crate::version::{Scheme, Version};
 /// and wrote 6. 16: a Python package that comes from a URL or a path says so
 /// with its version, a `replace` counts for an `// indirect` requirement too, a
 /// lockfile in a format of a version that is not known is not read, and a
-/// `Pipfile` is noted. That was made beside 13 to 15 and wrote 13.
-pub const RESOLVER_VERSION: &str = "16";
+/// `Pipfile` is noted. That was made beside 13 to 15 and wrote 13. 17: F#
+/// projects have the packages that the SDK adds, a note on an imported file is
+/// one on the project too, files of NuGet are read whatever the case of their
+/// names, and `npm:2` is the package `2`, in the row and in the lockfile. That
+/// was made beside 12 to 16 and wrote 12.
+pub const RESOLVER_VERSION: &str = "17";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

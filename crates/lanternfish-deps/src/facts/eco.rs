@@ -220,24 +220,25 @@ pub struct EcoInput {
 
 /// Whether the facts pass wants this file among a non-JVM group's files.
 pub fn wants(path: &str) -> bool {
-    matches!(
-        basename(path),
-        "go.mod"
-            | "go.work"
-            | "go.sum"
-            | "package.json"
-            | "pnpm-workspace.yaml"
-            | "Cargo.toml"
-            | "packages.lock.json"
-            | "package-lock.json"
-            | "npm-shrinkwrap.json"
-            | "pnpm-lock.yaml"
-            | "yarn.lock"
-            | "Cargo.lock"
-            | "poetry.lock"
-            | "uv.lock"
-            | "pyproject.toml"
-    ) || (path.ends_with(".txt") && path.contains("require"))
+    crate::python_dotnet::is_nuget_lock(path)
+        || matches!(
+            basename(path),
+            "go.mod"
+                | "go.work"
+                | "go.sum"
+                | "package.json"
+                | "pnpm-workspace.yaml"
+                | "Cargo.toml"
+                | "package-lock.json"
+                | "npm-shrinkwrap.json"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+                | "Cargo.lock"
+                | "poetry.lock"
+                | "uv.lock"
+                | "pyproject.toml"
+        )
+        || (path.ends_with(".txt") && path.contains("require"))
 }
 
 /// Files the facts pass reads that no parser selects: every `go.sum`
@@ -350,7 +351,10 @@ impl EcoInput {
             .map(|d| d.provenance.path.as_str())
             .collect();
         for f in files {
-            let b = basename(&f.path);
+            let b = match crate::python_dotnet::is_nuget_lock(&f.path) {
+                true => "packages.lock.json",
+                false => basename(&f.path),
+            };
             let eco = match b {
                 "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "yarn.lock" => {
                     Some(Ecosystem::Npm)
@@ -1494,6 +1498,13 @@ fn is_non_registry_npm(s: &str) -> bool {
         || (s.contains('/') && !s.starts_with('@') && !s.contains(' ') && !s.starts_with('<'))
 }
 
+/// What a declaration asks for of the package `name`: `npm:2` of the package
+/// `2` is its name alone and says nothing of its version.
+fn asked<'r>(eco: Ecosystem, name: &str, raw: Option<&'r str>) -> Option<&'r str> {
+    let named = |r: &str| eco == Ecosystem::Npm && r.trim().strip_prefix("npm:") == Some(name);
+    raw.map(|r| if named(r) { "*" } else { r })
+}
+
 /// The declared value of a constraint, per ecosystem rule.
 pub fn decl_value(eco: Ecosystem, raw: Option<&str>, go_exact: bool) -> DeclValue {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -2064,7 +2075,7 @@ fn module_facts(
         let mut hops = vec![Hop::new("declares", cite(&d.provenance))];
         let mut notes: BTreeSet<String> = BTreeSet::new();
         let mut label = source_label(d).to_string();
-        let mut dv = decl_value(e, raw, gexact);
+        let mut dv = decl_value(e, asked(e, name, raw), gexact);
 
         // NuGet: a condition that is not evaluated decides whether the row
         // counts, or its version.
@@ -2082,7 +2093,8 @@ fn module_facts(
             if let Some(c) = catalogs.iter().find(of) {
                 hops.push(Hop::new("catalog", cite(&c.provenance)));
                 add_input(&c.provenance.path, &c.provenance.blob_oid);
-                dv = decl_value(e, c.constraint.as_ref().map(|c| c.raw.as_str()), gexact);
+                let of_entry = c.constraint.as_ref().map(|c| c.raw.as_str());
+                dv = decl_value(e, asked(e, name, of_entry), gexact);
                 label = "catalog".into();
             }
         }

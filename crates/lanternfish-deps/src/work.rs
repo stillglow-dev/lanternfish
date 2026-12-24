@@ -23,3 +23,26 @@ pub(crate) fn steps_of(f: impl FnOnce()) -> u64 {
     f();
     STEPS.with(std::cell::Cell::get)
 }
+
+/// The work that is left for one snapshot. It is counted in steps and not
+/// measured in time, so the same input always gives the same answer.
+#[derive(Debug)]
+pub(crate) struct Budget(std::cell::Cell<usize>);
+
+impl Budget {
+    pub(crate) fn new(steps: usize) -> Self {
+        Budget(std::cell::Cell::new(steps))
+    }
+
+    /// Whether there is some left after `n` more steps.
+    pub(crate) fn spend(&self, n: usize) -> bool {
+        step(n);
+        self.0.set(self.0.get().saturating_sub(n));
+        self.0.get() > 0
+    }
+
+    /// [`spend`](Self::spend) for a text of `n` bytes.
+    pub(crate) fn spend_text(&self, n: usize) -> bool {
+        self.spend(1 + n / 32)
+    }
+}

@@ -858,6 +858,10 @@ pub mod not_in_full {
     pub const BUILD_FILE: &str = "not read in full: it names a build file that is not read as one";
     /// MSBuild: an import of a file this reader does not look at.
     pub const IMPORT: &str = "not read in full: it imports a file that is not read";
+    /// MSBuild: a note on a file that the project imports, for the project.
+    pub const IMPORTED: &str = "not read in full: it imports a file that is not read in full";
+    /// MSBuild, npm: there was more to work out than the reader does.
+    pub const WORK: &str = "not read in full: it takes too much work to evaluate";
     /// A workspace member or a Maven module without a manifest at its place.
     pub const MEMBER: &str = "not read in full: it names a member that is not in this snapshot";
     /// A workspace with more patterns than are compared, or with one that is

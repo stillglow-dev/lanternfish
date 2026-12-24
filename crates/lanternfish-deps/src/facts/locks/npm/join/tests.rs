@@ -1013,9 +1013,16 @@ fn a_search_for_members_that_takes_too_long_is_said() {
     assert_eq!(state, NOT_COMPARED);
     // Each search that is refused is one more step.
     assert!(steps < MAX_STEPS + 1000, "{steps}");
-    let said = &got.0.diagnostics;
+    // Once at the workspace, and at each package that may be a member.
+    let cap = |d: &&crate::Diagnostic| d.code == crate::DiagCode::CountCap;
+    let (said, others): (Vec<_>, Vec<_>) = got.0.diagnostics.iter().partition(cap);
     assert_eq!(said.len(), 1);
     assert_eq!(said[0].provenance.path, "package.json");
+    assert!(!others.is_empty());
+    for d in others {
+        assert_eq!(d.message, crate::model::not_in_full::WORK);
+        assert_ne!(d.provenance.path, "package.json");
+    }
     assert_eq!(got.state("package.json"), "partial manifest_not_read");
 }
 
@@ -4190,6 +4197,116 @@ fn an_alias_is_the_same_package_in_the_row_and_in_the_lockfile() {
             assert!(!rows.is_empty(), "{spec}");
             assert!(rows.iter().all(|d| d.coordinate.name == name), "{spec}");
         }
+    }
+}
+
+/// `npm:2` is the package `2` in the row, in the locked row and in the join,
+/// and any version of it is what the manifest asks for.
+#[test]
+fn a_number_after_npm_is_the_same_package_in_the_row_and_in_the_lockfile() {
+    // The lockfile alone says too that the tool is npm.
+    let tool = r#""packageManager":"npm@10.9.9","#;
+    for (name, tool) in [("2", tool), ("1.1.1", tool), ("2", ""), ("1.1.1", "")] {
+        let manifest = format!(r#"{{{tool}"dependencies":{{"x":"npm:{name}"}}}}"#);
+        let asks = format!(r#""":{{"dependencies":{{"x":"npm:{name}"}}}}"#);
+        let is =
+            |package: &str| format!(r#""node_modules/x":{{"name":"{package}","version":"1.0.0"}}"#);
+        let own = r#""node_modules/x":{"version":"2.0.0"}"#;
+        let old = |version: &str| v1(&[&format!(r#""x":{{"version":"{version}"}}"#)]);
+        for (lock, package, state) in [
+            (v3(&[&asks, &is(name)]), name, "read"),
+            // Another package, and the version 2.0.0 of the package `x`: the
+            // lockfile asks for the same and has something else.
+            (v3(&[&asks, &is("other")]), "other", NOT_COMPARED),
+            (v3(&[&asks, own]), "x", NOT_COMPARED),
+            (old(&format!("npm:{name}@1.0.0")), name, V1_AGREES),
+            (old("2.0.0"), "x", STALE),
+        ] {
+            let files = [
+                ("package.json", manifest.as_str()),
+                ("package-lock.json", lock.as_str()),
+            ];
+            assert_eq!(join(&files).state("package.json"), state, "{lock}");
+            for row in parsed(&files, &[]).dependencies {
+                let want = if row.locked_version.is_some() {
+                    package
+                } else {
+                    name
+                };
+                assert_eq!(row.coordinate.name, want, "{lock}");
+            }
+        }
+    }
+}
+
+/// A package below more workspaces than it is compared with, or for which the
+/// steps are used up, says so, and its lockfile is not taken for read.
+#[test]
+fn a_package_that_is_not_compared_with_all_workspaces_is_not_read() {
+    let of = |depth: usize, max_steps: usize| {
+        let root = r#"{"workspaces":["**"]}"#;
+        let mut files: Vec<(String, String)> = (0..depth)
+            .map(|i| (format!("{}package.json", "n/".repeat(i)), root.to_string()))
+            .collect();
+        let dir = "n/".repeat(depth);
+        let own = format!("{dir}package.json");
+        files.push((own.clone(), r#"{"dependencies":{"a":"1"}}"#.to_string()));
+        let near = format!("{}package-lock.json", "n/".repeat(depth - 1));
+        let lock = v3(&[
+            r#""":{"workspaces":["**"]}"#,
+            r#""n":{"dependencies":{"a":"1"}}"#,
+            r#""node_modules/n":{"resolved":"n","link":true}"#,
+            r#""node_modules/a":{"version":"1.2.0"}"#,
+        ]);
+        files.push((near, lock));
+        let files: Vec<SourceFile> = files
+            .into_iter()
+            .map(|(path, text)| SourceFile {
+                kind: match path.ends_with("lock.json") {
+                    true => crate::parser::FileKind::Lockfile,
+                    false => crate::parser::FileKind::Manifest,
+                },
+                blob_oid: "b".into(),
+                bytes: text.into_bytes(),
+                path,
+            })
+            .collect();
+        let snapshot = crate::model::SnapshotId {
+            repo_id: "h/a".into(),
+            ref_name: "refs/heads/main".into(),
+            commit: "c".into(),
+        };
+        let limits = Limits {
+            max_steps,
+            ..Limits::DEFAULT
+        };
+        let input = crate::parser::ParseInput {
+            snapshot: &snapshot,
+            files: &files,
+            unread: &[],
+            gitlinks: &[],
+            symlinks: &[],
+            superproject_url: "",
+            limits: &limits,
+        };
+        let out = crate::parser::EcosystemParser::parse(&crate::js::JsParser, &input);
+        let work = crate::model::not_in_full::WORK;
+        let mut notes = out.diagnostics.iter();
+        let noted = notes.any(|d| d.message == work && d.provenance.path == own);
+        let module = out.modules.iter().position(|m| m.manifest_path == own);
+        let module = ModuleIdx(module.unwrap() as u32);
+        let states = out.locks.iter().flat_map(|l| &l.modules);
+        let state = states.filter(|m| m.module == module).map(|m| m.state);
+        (noted, state.collect::<Vec<_>>())
+    };
+    let read = crate::facts::locks::StartsState::Read;
+    let most = Limits::DEFAULT.max_steps;
+    assert_eq!(of(1, most), (false, vec![read]));
+    for (depth, steps) in [(20, most), (1, 1)] {
+        let (noted, states) = of(depth, steps);
+        assert!(noted, "{depth} {steps}");
+        assert_eq!(states.len(), 1, "{depth} {steps}");
+        assert!(states[0] != read, "{depth} {steps}");
     }
 }
 

@@ -1433,6 +1433,34 @@ mod tests {
         );
     }
 
+    /// The `FSharp.Core` that the SDK adds has an open version; one that the
+    /// project gives it is a minimum like any other, and a lockfile settles
+    /// both.
+    #[test]
+    fn the_core_library_of_fsharp_is_open_or_a_minimum() {
+        let of = |body: &str, lock: Option<&str>| {
+            let project = format!(r#"<Project Sdk="Microsoft.NET.Sdk">{body}</Project>"#);
+            let mut files = vec![("App.fsproj", project.as_str())];
+            files.extend(lock.map(|text| ("packages.lock.json", text)));
+            buckets(&files, "nuget:fsharp.core", &RANGES)
+        };
+        let update =
+            r#"<ItemGroup><PackageReference Update="FSharp.Core" Version="2.0.0"/></ItemGroup>"#;
+        let property = "<PropertyGroup><FSharpCoreImplicitPackageVersion>2.0.0</FSharpCoreImplicitPackageVersion></PropertyGroup>";
+        assert_eq!(of("", None), ["unresolved"; 4]);
+        for given in [update, property] {
+            assert_eq!(of(given, None), ["maybe", "maybe", "outside", "inside"]);
+        }
+        let lock = r#"{"version": 1, "dependencies": {"net8.0": {"FSharp.Core":
+            {"type": "Direct", "requested": "[2.0.0, )", "resolved": "2.0.0"}}}}"#;
+        for given in ["", update, property] {
+            assert_eq!(
+                of(given, Some(lock)),
+                ["inside", "outside", "outside", "inside"]
+            );
+        }
+    }
+
     /// An override decides over the declaration, and without a lockfile what
     /// comes of it is not known.
     #[test]

@@ -962,6 +962,67 @@ fn a_range_after_npm_is_the_version() {
     assert_eq!(of("right"), (Some("1.2.3".into()), ValueKind::Exact));
 }
 
+/// `npm:2` is the package `2` and says nothing of its version, in a manifest
+/// and in a catalog. A lockfile that has any version of it agrees.
+#[test]
+fn a_number_after_npm_is_no_version() {
+    let any = (Some("*".into()), ValueKind::Range);
+    let (all, _) = facts_of(&[
+        (
+            "package.json",
+            r#"{"name": "a", "packageManager": "pnpm@10.28.0",
+                "dependencies": {"left": "npm:2", "right": "catalog:"}}"#,
+        ),
+        ("pnpm-workspace.yaml", "catalog:\n  right: npm:1.1.1\n"),
+        (
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      left:\n        specifier: npm:2\n        version: '2@7.0.0'\n",
+        ),
+    ]);
+    let left = fact(&all, "package.json", "2", 0);
+    assert_eq!(value(left, Slot::Declared), any);
+    assert!(!has_note(left, "lock_spec_differs"), "{:?}", left.notes);
+    let right = fact(&all, "package.json", "1.1.1", 0);
+    assert_eq!(value(right, Slot::Declared), any);
+    // Where the tool reads a range, it is one of the package itself.
+    let berry = r#"{"packageManager": "yarn@4.19.0", "dependencies": {"left": "npm:2"}}"#;
+    let (all, _) = facts_of(&[("package.json", berry)]);
+    let left = fact(&all, "package.json", "left", 0);
+    let two = (Some("2".into()), ValueKind::Range);
+    assert_eq!(value(left, Slot::Declared), two);
+    // The version that npm locked is one of that package.
+    let npm = r#"{"packageManager": "npm@10.9.9", "dependencies": {"left": "npm:2"}}"#;
+    let lock = r#"{"lockfileVersion": 3, "packages": {
+        "": {"dependencies": {"left": "npm:2"}},
+        "node_modules/left": {"name": "2", "version": "7.0.0"}}}"#;
+    let files = [("package.json", npm), ("package-lock.json", lock)];
+    let want = (
+        Some("7.0.0".into()),
+        ValueKind::Exact,
+        CheckKind::LockWithinRange,
+    );
+    assert_eq!(build_of(&files, "2"), want);
+}
+
+/// A `packages.lock.json` is one whatever the case of its name, also when its
+/// format is not known.
+#[test]
+fn a_nuget_lockfile_in_another_case_is_read_or_said() {
+    let project = r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="X" Version="1.0.0"/></ItemGroup></Project>"#;
+    let of = |version: u32| {
+        let lock = format!(
+            r#"{{"version": {version}, "dependencies": {{"net8.0": {{"X": {{"type": "Direct", "requested": "[1.0.0, )", "resolved": "1.2.0"}}}}}}}}"#
+        );
+        let (all, _) = facts_of(&[("App.csproj", project), ("Packages.Lock.JSON", &lock)]);
+        let f = value(fact(&all, "App.csproj", "x", 0), Slot::Build).0;
+        let said = "lock_unparsed Packages.Lock.JSON";
+        (f, all[0].1.reasons.iter().any(|r| r == said))
+    };
+    assert_eq!(of(1), (Some("1.2.0".into()), false));
+    assert!(of(3).1);
+    assert_ne!(of(3).0, Some("1.2.0".into()));
+}
+
 /// An override in `pnpm-workspace.yaml` is told like one in `package.json`,
 /// by the package that its key names.
 #[test]

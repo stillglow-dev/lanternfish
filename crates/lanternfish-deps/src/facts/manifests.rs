@@ -749,7 +749,7 @@ pub(crate) const TOOLSET: [&str; 5] = [
 /// Whether a parser's note on an expression it does not evaluate says that
 /// a dependency may have no row. The others are about a name, a version or
 /// a publication, or about a dependency that has its row.
-fn hides_dependency(message: &str) -> bool {
+pub(crate) fn hides_dependency(message: &str) -> bool {
     const STARTS: [&str; 9] = [
         // Python: setup.py, setup.cfg, pyproject.toml, requirements files.
         "setup(extras_require=...) ",
