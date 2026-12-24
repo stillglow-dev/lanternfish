@@ -1148,7 +1148,8 @@ pub fn call(
     let mut probe = g.results.clone();
     let cut_by_deps1 = deps::cap_results(&mut probe, g.lists, concise.then_some(tool), deps::CAPS);
     mark_graph(&mut g.results);
-    let (a_reason, cut_by_union) = deps::reason(&mut g, tool, args, SECTION_A_CAPS);
+    let (a_reason, cut_by_union) =
+        deps::reason(&mut g, tool, args, SECTION_A_CAPS, ctx.names_every_cut());
     let (b, b_cut) = section_b(&pats, refs_label, depth, &sweep, &cites, &repos, concise);
     let mut results = g.results;
     if let Some(o) = results.as_object_mut() {
