@@ -14,8 +14,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::given::target_of;
 use super::{
-    Applied, Facts, Gradle, On, Out, Project, ScriptKind, Spread, alias_key, basename, dirname,
-    gradle_reach, join, logic_dir, script_kind,
+    Applied, Facts, Gradle, On, Out, Placed, Project, ScriptKind, Spread, alias_key, basename,
+    dirname, gradle_reach, join, logic_dir, script_kind,
 };
 use crate::model::{DiagCode, Severity, not_in_full};
 use crate::parser::ups;
@@ -587,6 +587,10 @@ impl Gradle<'_> {
             if let Some(line) = self.settings_facts(root).and_then(|f| f.build_file) {
                 found.notes.push((s, Some(line), not_in_full::BUILD_FILE));
             }
+            if let Some(line) = self.layout(root).and_then(|l| l.unread) {
+                let line = (line > 0).then_some(line);
+                found.notes.push((s, line, not_in_full::MEMBERS));
+            }
             if let Some(line) = self.linked_project(root, &linked) {
                 found.notes.push((s, Some(line), not_in_full::LINK));
             }
@@ -732,7 +736,9 @@ impl Gradle<'_> {
             if !all || conventions.iter().any(|&c| links.adds(c).is_some()) {
                 note = note.or(Some(CODE));
             }
-            if note.is_none() && cross.reaches(p) {
+            // What the build that it is of gives all of its projects.
+            let lost = p.placed == Placed::Lost;
+            if note.is_none() && (lost || cross.reaches(p)) {
                 note = Some(CODE);
             }
             // The build logic does not use itself.
@@ -973,6 +979,11 @@ impl Cross {
         let Some(t) = self.projects.get(&p.root) else {
             return false;
         };
+        // It can be any of them.
+        if p.placed != Placed::Known {
+            step(t.len());
+            return t.values().any(|by| *by != Some(p.script));
+        }
         let adds = |at: &str, below: bool| {
             t.get(&(at.to_string(), below))
                 .is_some_and(|by| *by != Some(p.script))

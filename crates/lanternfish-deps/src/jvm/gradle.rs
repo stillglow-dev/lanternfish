@@ -25,12 +25,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::{Out, at, dep, gradle_reach, join, maven_coord, toml, version_constraint};
 
 mod given;
+mod layout;
 mod places;
 pub(in crate::jvm) mod rule;
 mod unread;
 mod values;
 #[cfg(test)]
 pub(in crate::jvm) use given::MAX_GIVEN;
+pub(in crate::jvm) use layout::sets_folder;
+use layout::{Layout, Placed};
 pub(in crate::jvm) use places::is_control;
 pub(in crate::jvm) use rule::is_keyword;
 #[cfg(test)]
@@ -805,6 +808,8 @@ struct Facts {
     /// those of [`script_kind`].
     build_file: Option<u32>,
     project_dirs: Vec<(String, String)>,
+    /// The folders of the projects, as far as they are known.
+    layout: Layout,
     /// `project(path).name = "x"`: (path, name, line).
     renames: Vec<(String, String, u32)>,
     helpers: Vec<(String, u32, usize)>,
@@ -2420,8 +2425,12 @@ fn read(
     let settings = matches!(kind, None | Some(ScriptKind::Settings));
     let mut facts = scan(toks, m, kotlin, settings, max_nesting);
     let v = rule::View { toks, m, kotlin };
+    if kind == Some(ScriptKind::ScriptPlugin) {
+        facts.layout = Layout::of(&v);
+    }
     if settings {
         facts.values = rule::Values::of_others(&v, true);
+        facts.layout = Layout::of(&v);
     } else {
         facts.values = rule::Values::of(&v, &facts.vars);
         facts.values.bind_all(&mut facts.deps);
@@ -3082,9 +3091,22 @@ struct Project {
     name: String,
     role: ModuleRole,
     module: Option<ModuleIdx>,
+    /// How well `root` and `path` are known.
+    placed: Placed,
     /// The convention scripts whose rows are the project's, in whatever way
     /// they are applied to it, nearest first.
     conventions: Vec<usize>,
+}
+
+impl Project {
+    /// Its folder, or that of its build when it is moved out of that: what
+    /// the build has for all counts there.
+    fn top_dir(&self) -> &str {
+        match under(&self.dir, &self.root) {
+            true => &self.dir,
+            false => &self.root,
+        }
+    }
 }
 
 struct Gradle<'a> {
@@ -3129,6 +3151,8 @@ struct Gradle<'a> {
     places: given::Places,
     /// The scripts that are noted as not read in full.
     noted: HashSet<usize>,
+    /// The build of a script that is not the nearest one above it, by folder.
+    moved_to: HashMap<String, String>,
     /// Project dir -> project.
     root_of: HashMap<String, usize>,
     /// (build root, project path) -> project.
@@ -3192,6 +3216,9 @@ impl Notation {
 
 impl<'a> Gradle<'a> {
     fn build_root(&self, dir: &str) -> String {
+        if let Some(root) = self.moved_to.get(dir) {
+            return root.clone();
+        }
         let mut d = dir;
         loop {
             if self.settings.contains_key(d) || d.is_empty() {
@@ -3218,7 +3245,11 @@ impl<'a> Gradle<'a> {
         for p in &self.projects {
             accessors.push(self.accessor_of(p));
         }
-        for (i, (p, acc)) in self.projects.iter().zip(accessors).enumerate() {
+        let all = self.projects.iter().zip(accessors).enumerate();
+        // Those whose path is known come before those that may have it.
+        let (known, rest): (Vec<_>, Vec<_>) =
+            all.partition(|(_, (p, _))| p.placed == Placed::Known);
+        for (i, (p, acc)) in known.into_iter().chain(rest) {
             self.root_of.entry(p.dir.clone()).or_insert(i);
             self.by_path
                 .entry((p.root.clone(), p.path.clone()))
@@ -3278,7 +3309,7 @@ impl<'a> Gradle<'a> {
     }
 
     fn catalog(&self, p: &Project, name: &str) -> Option<&Catalog> {
-        self.catalog_near(&p.dir, name)
+        self.catalog_near(p.top_dir(), name)
     }
 
     /// The catalog `name` of the nearest folder at or above `dir` that has
@@ -3314,6 +3345,8 @@ impl<'a> Gradle<'a> {
     ) -> (Option<Versioned>, bool) {
         let entry = self.catalog_changed(p, name, table, alias);
         let versions = gradle_reach::Table::Versions;
+        // It is not known which build, and so which catalog.
+        let entry = entry || p.placed == Placed::Lost;
         let of = |r: &String| self.catalog_changed(p, name, versions, r);
         let mut v = v.clone();
         if entry || via.as_ref().is_some_and(of) {
@@ -3535,6 +3568,18 @@ impl<'a> Gradle<'a> {
         }
     }
 
+    /// Whether the project `path` of `from` can be another one than
+    /// [`Self::find_project`] gives.
+    fn is_loose(&self, from: &Project, path: &str) -> bool {
+        let unread = self.layout(&from.root).is_some_and(|l| l.unread.is_some());
+        let relative = !path.starts_with(':') && from.placed != Placed::Known;
+        let at = self.find_project(from, path);
+        let at = at.and_then(|i| self.projects.get(i));
+        relative
+            || from.placed == Placed::Lost
+            || (unread && at.is_none_or(|p| p.placed != Placed::Known))
+    }
+
     /// Interpret one argument expression of a dependency declaration.
     fn interpret(
         &self,
@@ -3675,7 +3720,7 @@ impl<'a> Gradle<'a> {
                         Notation::Project {
                             target: self.find_project(p, &path),
                             raw: format!("project({path:?})"),
-                            unsure,
+                            unsure: unsure || self.is_loose(p, &path),
                         },
                         scope,
                     )),
@@ -4388,6 +4433,10 @@ impl<'a> Gradle<'a> {
 
     /// Why `excl` rules project `p` out, if it does.
     fn excluded(&self, p: &Project, excl: &[Excl]) -> Option<String> {
+        // Its name is not known.
+        if p.placed != Placed::Known {
+            return None;
+        }
         for e in excl {
             match e {
                 Excl::Name(n) if *n == p.name => {
@@ -4500,6 +4549,7 @@ impl<'a> Gradle<'a> {
                 (Err(_), _) => computed = true,
             }
         }
+        let computed = computed || p.placed != Placed::Known;
         (p.name.clone(), false, self.name_provenance(p), computed)
     }
 
@@ -4804,6 +4854,7 @@ fn load<'a>(
         from: std::cell::RefCell::new((None, Vec::new(), None)),
         places: given::Places::default(),
         noted: HashSet::new(),
+        moved_to: HashMap::new(),
         root_of: HashMap::new(),
         by_path: HashMap::new(),
         by_name: HashMap::new(),
@@ -4983,12 +5034,15 @@ fn load<'a>(
     }
 
     // Projects.
+    g.moved_elsewhere(&found);
+    let layouts = g.layouts();
+    let mut moved_to = HashMap::new();
     for &s in &build_scripts {
         let Some(sc) = g.scripts.get(s) else {
             continue;
         };
         let dir = dirname(&sc.file.path).to_string();
-        let root = g.build_root(&dir);
+        let (root, placed_at, placed) = g.place(&layouts, &dir);
         let settings = g.settings_facts(&root);
         let rel = if root.is_empty() {
             dir.clone()
@@ -4998,9 +5052,15 @@ fn load<'a>(
                 .trim_start_matches('/')
                 .to_string()
         };
-        let path = settings
-            .and_then(|st| {
-                st.project_dirs.iter().find_map(|(p, d)| {
+        let known = placed_at.as_deref().filter(|_| placed == Placed::Known);
+        // The last part of the path is the name.
+        let leaf = known.and_then(|p| p.rsplit(':').next());
+        let leaf = leaf.filter(|l| !l.is_empty() && !l.contains('/'));
+        let leaf = leaf.map(str::to_string);
+        // A guess, when it is not known.
+        let path = placed_at
+            .or_else(|| {
+                settings?.project_dirs.iter().find_map(|(p, d)| {
                     (join(&root, d).as_deref() == Some(dir.as_str())).then(|| p.clone())
                 })
             })
@@ -5027,6 +5087,7 @@ fn load<'a>(
                     })
                     .flatten()
             })
+            .or(leaf)
             .unwrap_or_else(|| basename(&dir).to_string());
         let mut role = classify_role(&sc.file.path);
         if role == ModuleRole::Primary
@@ -5042,10 +5103,17 @@ fn load<'a>(
             name,
             role,
             module: None,
+            placed,
             conventions: Vec::new(),
         });
     }
 
+    for p in &g.projects {
+        if g.build_root(&p.dir) != p.root {
+            moved_to.insert(p.dir.clone(), p.root.clone());
+        }
+    }
+    g.moved_to = moved_to;
     g.index_projects();
     let logic = found.logic.iter().map(|l| {
         let file = format!("{}/src", l.dir);
@@ -5138,7 +5206,9 @@ impl<'a> Judge<'a> {
     /// names there.
     pub(crate) fn catalogs(&self, dir: &str) -> BTreeMap<&str, &str> {
         let mut out = BTreeMap::new();
-        for d in ups(dir) {
+        let project = self.g.root_of.get(dir);
+        let project = project.and_then(|&i| self.g.projects.get(i));
+        for d in ups(project.map_or(dir, Project::top_dir)) {
             for (name, i) in self.g.catalog_at.get(d).into_iter().flatten() {
                 if let Some(c) = self.g.catalogs.get(*i) {
                     out.entry(name.as_str()).or_insert(c.path.as_str());
@@ -5569,7 +5639,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 }
             }
             for (n, _) in &mut ns {
-                if let (Notation::Coord { version, .. }, Some(rich)) = (n, &d.rich) {
+                if let (Notation::Coord { version, .. }, Some(rich)) = (&mut *n, &d.rich) {
                     *version = Some(match rich {
                         Rich::Plain(v) => {
                             let (c, reason) = version_constraint(v);
@@ -5580,6 +5650,19 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                             reason: Some("version needs evaluation: version { ... }".into()),
                         },
                     });
+                }
+                // The filter of the block goes by the name of the project.
+                let filtered = d.spread.as_ref().is_some_and(|s| !s.excl.is_empty());
+                if let (
+                    Notation::Coord {
+                        version: Some(v), ..
+                    },
+                    true,
+                ) = (n, filtered)
+                    && p.placed != Placed::Known
+                {
+                    let why = "version needs evaluation: the project is not known";
+                    v.reason.get_or_insert_with(|| why.into());
                 }
             }
             if unsure.is_none() && ns.iter().any(|(n, _)| n.unsure()) {

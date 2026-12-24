@@ -812,6 +812,8 @@ pub(super) struct Source {
     pub(super) values: rule::Values,
     /// It can change the version catalogs of a build.
     pub(super) catalogs: bool,
+    /// It can move the projects of a build to other folders.
+    pub(super) moves: bool,
 }
 
 /// What a source file defines.
@@ -855,6 +857,16 @@ pub(super) fn of_source(src: &str, kotlin: bool, max_nesting: usize) -> Source {
             words: words(part, &m, kotlin),
         });
     }
+    let v = rule::View {
+        toks: &toks,
+        m: &m,
+        kotlin,
+    };
+    let of_settings = toks.iter().any(|t| {
+        let words = ["ProjectDescriptor", "Settings", "settings"];
+        words.iter().any(|w| t.is_id(w))
+    });
+    let moves = of_settings && (0..toks.len()).any(|i| super::gradle::sets_folder(&v, i));
     let first = starts.first().map_or(toks.len(), |d| d.0);
     let before = toks.get(..first).unwrap_or(&[]);
     Source {
@@ -872,14 +884,8 @@ pub(super) fn of_source(src: &str, kotlin: bool, max_nesting: usize) -> Source {
             .iter()
             .any(|w| t.is_id(w))
         }),
-        values: rule::Values::of_others(
-            &rule::View {
-                toks: &toks,
-                m: &m,
-                kotlin,
-            },
-            false,
-        ),
+        values: rule::Values::of_others(&v, false),
+        moves,
     }
 }
 

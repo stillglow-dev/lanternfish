@@ -216,7 +216,7 @@ impl Block {
 
 /// The end of the statement that an `if`, a loop or an `else` at `i` is for,
 /// when that has no brackets.
-fn branch_end(v: &View<'_>, i: usize) -> Option<usize> {
+pub(super) fn branch_end(v: &View<'_>, i: usize) -> Option<usize> {
     let from = match v.text(i) {
         "else" | "do" => i + 1,
         "for" | "if" | "while" => v.pair(i + 1).filter(|_| v.p(i + 1, '('))? + 1,
