@@ -84,8 +84,10 @@ use crate::version::Version;
 /// can have are noted, and what an MSBuild condition decides is marked; a
 /// Gradle property is certain only where no other project can set it, and the
 /// options in `.mvn/maven.config` are read. That was made beside 12 and still
-/// wrote 11.
-pub const RESOLVER_VERSION: &str = "13";
+/// wrote 11. 14: the join with an npm lockfile reads a range by the steps of
+/// npm and holds the address of an entry to its version. That was made beside
+/// 13 and still wrote 5.
+pub const RESOLVER_VERSION: &str = "14";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

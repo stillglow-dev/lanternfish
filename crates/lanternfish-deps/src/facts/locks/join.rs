@@ -15,6 +15,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
+use super::npm::semver;
 use super::{
     LockCaps, LockFormat, LockModule, LockOccurrence, LockReason, StartsReason, StartsState,
 };
@@ -139,6 +140,20 @@ impl<'t, T> Parsed<'t, T> {
     }
 }
 
+/// What a text means where a range can stand.
+#[derive(Debug)]
+enum Meaning<'t> {
+    /// npm has rules of its own.
+    Npm(semver::Meaning, usize),
+    Cargo(RangeText<'t>),
+}
+
+#[derive(Debug)]
+enum Known<'t> {
+    Npm(semver::Version, usize),
+    Cargo(VersionText<'t>),
+}
+
 #[derive(Debug)]
 struct RangeText<'t> {
     text: &'t str,
@@ -159,6 +174,20 @@ struct VersionText<'t> {
     version: Version,
     /// `1.0.0` and `rc.1` of `1.0.0-rc.1`.
     prerelease: Option<(&'t str, &'t str)>,
+}
+
+fn meaning(ecosystem: Ecosystem, text: &str) -> Option<Meaning<'_>> {
+    match ecosystem {
+        Ecosystem::Npm => Some(Meaning::Npm(semver::Meaning::of(text), text.trim().len())),
+        _ => range_text(ecosystem, text).map(Meaning::Cargo),
+    }
+}
+
+fn known(ecosystem: Ecosystem, text: &str) -> Option<Known<'_>> {
+    match ecosystem {
+        Ecosystem::Npm => semver::Version::parse(text).map(|v| Known::Npm(v, text.trim().len())),
+        _ => version_text(text).map(Known::Cargo),
+    }
 }
 
 fn range_text(ecosystem: Ecosystem, text: &str) -> Option<RangeText<'_>> {
@@ -195,8 +224,8 @@ fn version_text(text: &str) -> Option<VersionText<'_>> {
 #[derive(Debug)]
 pub(super) struct Ranges<'t> {
     ecosystem: Ecosystem,
-    ranges: Parsed<'t, RangeText<'t>>,
-    versions: Parsed<'t, VersionText<'t>>,
+    ranges: Parsed<'t, Meaning<'t>>,
+    versions: Parsed<'t, Known<'t>>,
     answers: HashMap<(u32, u32), Option<bool>>,
     left: usize,
 }
@@ -222,13 +251,23 @@ impl<'t> Ranges<'t> {
     /// order of two pre-releases is in doubt, or the comparisons are used up.
     pub(super) fn satisfied(&mut self, range: &'t str, version: &'t str) -> Option<bool> {
         let ecosystem = self.ecosystem;
-        let r = self.ranges.number(range, |t| range_text(ecosystem, t));
-        let v = self.versions.number(version, version_text);
+        let r = self.ranges.number(range, |t| meaning(ecosystem, t));
+        let v = self.versions.number(version, |t| known(ecosystem, t));
         if let Some(known) = self.answers.get(&(r, v)) {
             return *known;
         }
         let (range, version) = (self.ranges.get(r)?, self.versions.get(v)?);
-        match compare(range, version, &mut self.left) {
+        let left = &mut self.left;
+        let compared = match (range, version) {
+            (Meaning::Cargo(range), Known::Cargo(version)) => compare(range, version, left),
+            (Meaning::Npm(semver::Meaning::Range(range), a), Known::Npm(version, b)) => {
+                #[cfg(test)]
+                COMPARED.with(|n| n.set(n.get() + 1));
+                spend(left, 1 + (a + b) / 64).map(|()| Some(range.has(version)))
+            }
+            _ => return None,
+        };
+        match compared {
             Ok(answer) => {
                 self.answers.insert((r, v), answer);
                 answer
@@ -239,10 +278,23 @@ impl<'t> Ranges<'t> {
             }
         }
     }
+
+    /// Whether npm takes a text for a tag, like `latest`.
+    pub(super) fn is_tag(&mut self, text: &'t str) -> bool {
+        let ecosystem = self.ecosystem;
+        let n = self.ranges.number(text, |t| meaning(ecosystem, t));
+        let meaning = self.ranges.get(n);
+        matches!(meaning, Some(Meaning::Npm(semver::Meaning::Tag, _)))
+    }
 }
 
 /// [`LockCaps::comparisons`] is reached.
 struct UsedUp;
+
+fn spend(left: &mut usize, work: usize) -> Result<(), UsedUp> {
+    *left = left.checked_sub(work).ok_or(UsedUp)?;
+    Ok(())
+}
 
 fn compare(
     range: &RangeText<'_>,
@@ -250,10 +302,7 @@ fn compare(
     left: &mut usize,
 ) -> Result<Option<bool>, UsedUp> {
     // A long text counts for more than one.
-    let mut spend = |work: usize| {
-        *left = left.checked_sub(work).ok_or(UsedUp)?;
-        Ok(())
-    };
+    let mut spend = |work: usize| spend(left, work);
     spend(1 + (range.text.len() + version.text.len()) / 64)?;
     #[cfg(test)]
     COMPARED.with(|n| n.set(n.get() + 1));

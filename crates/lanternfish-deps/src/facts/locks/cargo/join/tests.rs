@@ -1202,6 +1202,8 @@ thread_local! {
     pub(super) static FORMS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How often a declared name was.
     pub(crate) static NAMES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often the source of a patch was searched for the mark of an address.
+    pub(super) static URLS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Forms made for `declarations` that inherit one address, each compared
@@ -2974,4 +2976,41 @@ fn a_search_that_ends_early_is_the_same_each_time() {
         }
     }
     crate::globs::MOST.set(usize::MAX);
+}
+
+/// Many patches can stand below one long text. It is looked at once.
+#[test]
+fn the_source_of_many_patches_is_read_once() {
+    let of = |patches: usize| {
+        let all: String = (0..patches)
+            .map(|i| format!("p{i} = {{ git = \"https://host.example/o/p{i}\" }}\n"))
+            .collect();
+        let manifest = app(&format!("[patch.\"{}\"]\n{all}", "a".repeat(1000)));
+        URLS_READ.set(0);
+        pair(&manifest, &lock(&[("app 0.1.0", &[])]));
+        URLS_READ.get()
+    };
+    assert_eq!([of(1), of(50)], [1, 1]);
+}
+
+/// A version that is longer than one in an entry can be is not compared with
+/// those of the patches that nothing uses, however many patches lead to it.
+#[test]
+fn a_patch_with_a_version_that_is_too_long_is_not_compared() {
+    let of = |digits: usize| {
+        let version = format!("1.0.0-{}", "a".repeat(digits));
+        let own = "[dependencies]\nb = \"1\"\n[patch.crates-io]\na = { path = \"a\" }";
+        let b = registry("b 1.0.0");
+        let text = lock(&[("app 0.1.0", &["b"]), (&b, &[])]);
+        let text = format!("{text}\n[[patch.unused]]\nname = \"a\"\nversion = \"{version}\"\n");
+        let a = format!("[package]\nname = \"a\"\nversion = \"{version}\"\n");
+        let files = [
+            ("Cargo.toml", &app(own)[..]),
+            ("Cargo.lock", &text),
+            ("a/Cargo.toml", &a),
+        ];
+        join(&files).state("Cargo.toml")
+    };
+    assert_eq!(of(10), AGREES);
+    assert_eq!(of(300), NOT_COMPARED);
 }

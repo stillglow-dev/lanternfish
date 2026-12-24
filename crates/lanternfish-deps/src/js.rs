@@ -2770,7 +2770,7 @@ fn is_tag(s: &str) -> bool {
 }
 
 /// `name@rest` with a name that npm allows.
-fn name_and_range(s: &str) -> Option<(&str, &str)> {
+pub(crate) fn name_and_range(s: &str) -> Option<(&str, &str)> {
     let at = s.get(1..)?.find('@')? + 1;
     let (name, range) = (s.get(..at)?, s.get(at + 1..)?);
     is_valid_npm_name(name).then_some((name, range))

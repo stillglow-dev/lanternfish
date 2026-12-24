@@ -782,7 +782,7 @@ const REAL_NPM: &str = r#"{
     "": {"name": "app", "dependencies": {"left-pad": "^1.0.0"}},
     "node_modules/left-pad": {
       "version": "1.3.0",
-      "resolved": "https://user:planted-secret@npm.example.test/left-pad.tgz",
+      "resolved": "https://user:planted-secret@npm.example.test/left-pad/-/left-pad-1.3.0.tgz",
       "dependencies": {"only-indirect": "^2.0.0"}
     },
     "node_modules/only-indirect": {"version": "2.0.0", "dev": true}
@@ -1574,7 +1574,7 @@ fn a_graph_of_an_older_resolver_is_outdated() {
     drop(build_with_real_readers(&repo, &opts()));
     let conn = Connection::open(repo.root.join("g.db")).unwrap();
     assert!(is_current(&conn));
-    for old in 5..=12 {
+    for old in 5..=13 {
         let sql = "UPDATE meta SET value = ?1 WHERE key = 'bf_resolver_version'";
         assert_eq!(conn.execute(sql, [old.to_string()]).unwrap(), 1);
         assert!(!is_current(&conn), "{old}");

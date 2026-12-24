@@ -1104,7 +1104,8 @@ fn only_the_value_this_version_writes_means_lock_facts() {
     assert!(!crate::facts::store::has_lock_facts(&conn));
     for (value, want) in [
         ("0", false),
-        ("2", false),
+        ("1", false),
+        ("3", false),
         ("", false),
         (LOCK_VERSION, true),
     ] {
@@ -1453,6 +1454,7 @@ fn the_reasons_have_an_order() {
         reason(StartsReason::StaleLockfile),
         reason(StartsReason::DeclarationNotCompared),
         reason(StartsReason::PackageMissing),
+        reason(StartsReason::VersionNotConfirmed),
         reason(StartsReason::PeerNotInstalled),
         reason(StartsReason::PackageNotReached),
         reason(StartsReason::OptionalNotRecorded),

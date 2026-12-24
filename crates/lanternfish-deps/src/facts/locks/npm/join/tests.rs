@@ -2,6 +2,8 @@
 //! rule.
 
 use super::*;
+use crate::facts::locks::LockContent;
+use crate::facts::locks::npm::address::BYTES_READ;
 use crate::facts::locks::tests::{Joined, join};
 
 const STALE: &str = "partial stale_lockfile";
@@ -551,8 +553,9 @@ fn a_version_1_range_that_moved_is_stale() {
         ("2.0.0-rc.0", "^1 || ^2.0.0-rc.1", STALE),
         ("2.0.0-rc.0", ">=1 || ^2.0.0-rc.1", STALE),
         ("2.0.0-rc.2", "^1 || ^2.0.0-rc.1", V1_AGREES),
-        ("1.0.0-rc10", ">=1.0.0-rc2", NOT_COMPARED),
-        ("1.0.0-RC.1", ">=1.0.0-beta.1", NOT_COMPARED),
+        // These are texts for npm: `rc10` is below `rc2`, and `RC` below `beta`.
+        ("1.0.0-rc10", ">=1.0.0-rc2", STALE),
+        ("1.0.0-RC.1", ">=1.0.0-beta.1", STALE),
         ("1.0.0-rc.1", ">=1.0.0-beta.2 <2", V1_AGREES),
         ("npm:real@1.2.0", "npm:real@^1.0.0", V1_AGREES),
         ("npm:real@1.2.0", "npm:real", V1_AGREES),
@@ -1066,7 +1069,8 @@ fn a_glob_with_many_levels_names_members() {
 /// The state of the root with these ranges of `a`, whose version is `locked`,
 /// under these caps. The lockfile has `other` as the text of each.
 fn state_under(version: u32, locked: &str, ranges: &[&str], caps: &LockCaps) -> StartsState {
-    let a = format!(r#"{{"version":"{locked}","resolved":"https://registry.example/a.tgz"}}"#);
+    let resolved = format!("https://registry.example/a/-/a-{locked}.tgz");
+    let a = format!(r#"{{"version":"{locked}","resolved":"{resolved}"}}"#);
     let text = match version {
         1 => format!(r#"{{"lockfileVersion":1,"requires":true,"dependencies":{{"a":{a}}}}}"#),
         _ => format!(
@@ -4147,7 +4151,9 @@ fn an_alias_is_the_same_package_in_the_row_and_in_the_lockfile() {
         ("npm:real@^1.0.0", "real", "read"),
         ("npm:real", "real", "read"),
         ("npm:real@", "real", "read"),
-        (" npm:real@1.x ", "real", "read"),
+        ("npm:real@1.x ", "real", "read"),
+        // npm takes blanks before the `npm:` for a part of a tag.
+        (" npm:real@1.x ", "real", STALE),
         ("npm:@s/other@1", "@s/other", STALE),
         ("npm:other", "other", STALE),
         // What npm refuses.
@@ -4643,4 +4649,447 @@ fn a_renamed_locked_row_leads_to_its_own_package() {
     let row = |name: &str, pending| (name.to_string(), pending);
     assert_eq!(pending("a"), [row("a", false), row("a", false)]);
     assert_eq!(pending("real"), [row("a", false), row("real", true)]);
+}
+
+// ------------------------------------------------ what a text means to npm
+
+/// The state of a project with this one dependency, and of one that has it
+/// below another package, where `react` is locked in this version.
+fn with_react(version: &str, spec: &str) -> [String; 2] {
+    let react = format!(
+        r#""node_modules/react":{{"version":"{version}","resolved":"https://r.example/react/-/react-{version}.tgz"}}"#
+    );
+    let own = format!(r#"{{"dependencies":{{"react":"{spec}"}}}}"#);
+    let of_project = pair(&own, &v3(&[&format!(r#""":{own}"#), &react]));
+    let own = format!(r#"{{"dependencies":{{"q":"1","react":"{version}"}}}}"#);
+    let q =
+        format!(r#""node_modules/q":{{"version":"1.0.0","dependencies":{{"react":"{spec}"}}}}"#);
+    let below = pair(&own, &v3(&[&format!(r#""":{own}"#), &q, &react]));
+    [of_project, below].map(|got| got.state("package.json"))
+}
+
+/// npm takes a pre-release for `*` and for nothing at all, and for no other
+/// text that allows any version. Checked with `npm ci` of npm 10, 11 and 12.
+#[test]
+fn only_a_star_and_an_empty_text_take_a_prerelease() {
+    for spec in [
+        "*",
+        "",
+        " * ",
+        "npm:react@*",
+        "npm:react@",
+        "npm:react",
+        "^19.0.0-0",
+    ] {
+        let got = with_react("19.0.0-rc.1", spec);
+        assert_eq!(got, ["read", "read"], "{spec:?}");
+    }
+    for spec in [
+        "x",
+        "X",
+        " ",
+        "x.x",
+        "X.x.x",
+        "*.*",
+        "=*",
+        "= *",
+        "v*",
+        ">=*",
+        "^*",
+        "~x",
+        "* || 1",
+        "* *",
+        "||",
+        ">=0",
+        "npm:react@x",
+        "npm:react@ ",
+    ] {
+        let got = with_react("19.0.0-rc.1", spec);
+        assert_eq!(got, [STALE, NOT_COMPARED], "{spec:?}");
+        // Any other version is fine.
+        assert_eq!(with_react("19.0.0", spec), ["read", "read"], "{spec:?}");
+    }
+}
+
+/// The same for an optional peer, which npm 10 looks at.
+#[test]
+fn an_optional_peer_takes_a_prerelease_for_a_star_alone() {
+    let of = |spec: &str| {
+        let own = r#"{"dependencies":{"q":"1","react":"19.0.0-rc.1"}}"#;
+        let q = format!(
+            r#""node_modules/q":{{"version":"1.0.0","peerDependencies":{{"react":"{spec}"}},"peerDependenciesMeta":{{"react":{{"optional":true}}}}}}"#
+        );
+        let react = r#""node_modules/react":{"version":"19.0.0-rc.1"}"#;
+        pair(own, &v3(&[&format!(r#""":{own}"#), &q, react])).state("package.json")
+    };
+    assert_eq!(of("*"), "read");
+    assert_eq!(of("x"), NOT_COMPARED);
+}
+
+/// A range that is written in an odd way is still a range. As a tag it would
+/// agree with every version.
+#[test]
+fn a_range_is_not_taken_for_a_tag() {
+    for (spec, fits, other) in [
+        ("==1", "1.2.0", "3.0.0"),
+        ("^=2", "2.1.0", "3.0.0"),
+        ("v 1", "1.2.0", "3.0.0"),
+        ("^ 1", "1.2.0", "3.0.0"),
+        // npm leaves out a part with a comma at its end.
+        ("^1, >=3", "3.0.0", "1.2.0"),
+        ("1 -2", "1.2.0", "2.0.0"),
+    ] {
+        assert_eq!(with_react(fits, spec), ["read", "read"], "{spec}");
+        assert_eq!(with_react(other, spec), [STALE, NOT_COMPARED], "{spec}");
+        // As a new text beside the old one.
+        let own = |spec: &str| format!(r#"{{"dependencies":{{"react":"{spec}"}}}}"#);
+        let react = format!(r#""node_modules/react":{{"version":"{fits}"}}"#);
+        let lock = v3(&[&format!(r#""":{}"#, own(fits)), &react]);
+        assert_eq!(
+            pair(&own(spec), &lock).state("package.json"),
+            "read",
+            "{spec}"
+        );
+    }
+    // These are tags.
+    for spec in ["latest", "V1", "1.x.0", "1.0.0."] {
+        assert_eq!(with_react("3.0.0", spec), ["read", "read"], "{spec}");
+    }
+    // npm refuses these, or takes them for a file.
+    for spec in ["^1,>=1", "a b", " npm:react@3", "react.tgz", ".5", "a.TAR"] {
+        assert_eq!(
+            with_react("3.0.0", spec),
+            [NOT_COMPARED, NOT_COMPARED],
+            "{spec}"
+        );
+    }
+}
+
+/// npm reads a range in an odd form after `npm:` too. The rows do not know the
+/// form, so the module is not read, and the lockfile is not out of date either.
+/// With blanks before the `npm:` npm refuses the text.
+#[test]
+fn an_alias_with_a_range_that_the_rows_do_not_know_is_not_compared() {
+    for spec in ["npm:react@==1", "npm:react@^1, >=1"] {
+        let got = with_react("1.2.0", spec);
+        assert_eq!(got, [NOT_COMPARED, NOT_COMPARED], "{spec}");
+        let own = |spec: &str| format!(r#"{{"dependencies":{{"react":"{spec}"}}}}"#);
+        let react = r#""node_modules/react":{"version":"1.2.0"}"#;
+        let lock = v3(&[&format!(r#""":{}"#, own("1.2.0")), react]);
+        let moved = pair(&own(spec), &lock).state("package.json");
+        assert_eq!(moved, NOT_COMPARED, "{spec}");
+        let of_member = on_a_member(false, "npm:b@^1.0.0", spec, r#""version":"1.0.0""#);
+        assert_eq!(of_member, NOT_COMPARED, "{spec}");
+    }
+}
+
+/// Texts that were put together at random, with what npm 10, 11 and 12 say.
+#[test]
+fn a_text_means_what_it_means_to_npm() {
+    let all: Vec<[String; 3]> =
+        serde_json::from_str(include_str!("../../fixtures/npm-ranges.json")).unwrap();
+    assert_eq!(all.len(), 600);
+    let entries: Vec<LockEntry> = all
+        .iter()
+        .map(|[_, version, _]| LockEntry {
+            name: "react".into(),
+            version: version.clone(),
+            ..LockEntry::default()
+        })
+        .collect();
+    let mut ranges = Ranges::new(Ecosystem::Npm, all.len(), &LockCaps::DEFAULT);
+    for ([text, version, want], e) in all.iter().zip(&entries) {
+        let got = fit(
+            "react",
+            &Text::of(text),
+            e,
+            Some("https://r.example"),
+            &mut ranges,
+        );
+        let got = match got {
+            Fit::Inside => "in",
+            Fit::Outside => "out",
+            Fit::Tag => "tag",
+            Fit::Unknown => "unclear",
+        };
+        assert_eq!(got, want, "{text:?} and {version}");
+    }
+}
+
+/// `#semver:*` of a git address leaves pre-releases out as well.
+#[test]
+fn a_star_after_a_git_address_takes_no_prerelease() {
+    let git = "git+ssh://git@host.example/o/x.git";
+    let of = |version: &str| {
+        let x = format!(r#""version":"{version}","resolved":"{git}#0123""#);
+        shared(&format!("{git}#semver:*"), &x, "*")
+    };
+    assert_eq!(of("1.0.0"), "read");
+    assert_eq!(of("1.0.0-rc.1"), NOT_COMPARED);
+}
+
+// ---------------------------------------- what an address says of a version
+
+const NOT_CONFIRMED: &str = "partial version_not_confirmed";
+
+/// The state of a project with one package under `key`, with these fields, and
+/// that of the lockfile's entries.
+fn from_address(key: &str, spec: &str, fields: &str) -> [String; 2] {
+    let own = format!(r#"{{"dependencies":{{"{key}":"{spec}"}}}}"#);
+    let entry = format!(r#""node_modules/{key}":{{{fields}}}"#);
+    let got = pair(&own, &v3(&[&format!(r#""":{own}"#), &entry]));
+    let status = match &got.0.locks[0].content {
+        LockContent::Graph(g) => g.status(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(status.entries_reason(), status.edges_reason());
+    let reason = status.entries_reason().map_or("-", LockReason::as_str);
+    let entries = format!("{} {reason}", status.entries_state().as_str());
+    [got.state("package.json"), entries]
+}
+
+/// npm installs what is at the address. Checked with npm 10, 11 and 12: with
+/// `version` 4.17.21 and the address of 4.17.20 they install 4.17.20. If the
+/// `integrity` of 4.17.21 is still there they refuse, or install 4.17.21 if
+/// that is in their cache.
+#[test]
+fn an_address_of_another_version_is_not_read() {
+    let wrong = [NOT_CONFIRMED, "partial address_mismatch"];
+    for (key, name, at, state) in [
+        (
+            "lodash",
+            "",
+            "lodash/-/lodash-4.17.21.tgz",
+            ["read", "read -"],
+        ),
+        ("lodash", "", "lodash/-/lodash-4.17.20.tgz", wrong),
+        ("lodash", "", "lodash/-/lodash-4.17.21-rc.1.tgz", wrong),
+        ("lodash", "", "lodash/-/lodash-4.17.210.tgz", wrong),
+        ("lodash", "", "underscore/-/underscore-4.17.21.tgz", wrong),
+        ("lodash", "", "lodash/-/underscore-4.17.21.tgz", wrong),
+        ("lodash", "", "underscore/-/lodash-4.17.21.tgz", wrong),
+        ("lodash", "", "@evil/lodash/-/lodash-4.17.21.tgz", wrong),
+        ("@s/a", "", "@s/a/-/a-4.17.21.tgz", ["read", "read -"]),
+        ("@s/a", "", "@s%2fa/-/a-4.17.21.tgz", ["read", "read -"]),
+        ("@s/a", "", "@s/a/-/a-4.17.20.tgz", wrong),
+        ("@s/a", "", "@t/a/-/a-4.17.21.tgz", wrong),
+        ("@s/a", "", "a/-/a-4.17.21.tgz", wrong),
+        // An alias: the address has the name of the package.
+        (
+            "alias",
+            "real",
+            "real/-/real-4.17.21.tgz",
+            ["read", "read -"],
+        ),
+        ("alias", "real", "real/-/real-4.17.20.tgz", wrong),
+        ("alias", "real", "alias/-/alias-4.17.21.tgz", wrong),
+        ("alias", "@s/a", "@s/a/-/a-4.17.21.tgz", ["read", "read -"]),
+        ("alias", "@s/a", "@s/a/-/a-4.17.20.tgz", wrong),
+    ] {
+        let spec = match name {
+            "" => "^4.0.0".to_string(),
+            name => format!("npm:{name}@^4.0.0"),
+        };
+        let name = match name {
+            "" => String::new(),
+            name => format!(r#""name":"{name}","#),
+        };
+        for host in ["https://registry.npmjs.org", "http://m.example:80/x/@y/npm"] {
+            for integrity in ["", r#","integrity":"sha512-AAAA""#] {
+                let fields =
+                    format!(r#"{name}"version":"4.17.21","resolved":"{host}/{at}"{integrity}"#);
+                assert_eq!(
+                    from_address(key, &spec, &fields),
+                    state,
+                    "{key} {host}/{at}"
+                );
+            }
+        }
+    }
+    // npm asks the registry for the version then.
+    let none = from_address("lodash", "4", r#""version":"4.17.21""#);
+    assert_eq!(none, ["read", "read -"]);
+}
+
+/// Mirrors and private registries have other forms. Where name and version are
+/// in it they are compared. Where they are not, the entries are what the file
+/// says, and who uses one is told that nothing confirms its version.
+#[test]
+fn an_address_in_another_form_says_what_it_can() {
+    let of = |key: &str, address: &str| {
+        let fields = format!(r#""version":"1.2.0","resolved":"{address}""#);
+        from_address(key, "1", &fields)
+    };
+    for (key, address) in [
+        (
+            "@s/a",
+            "https://gitlab.example/api/v4/projects/1/packages/npm/@s/a/-/@s/a-1.2.0.tgz",
+        ),
+        (
+            "@s/a",
+            "https://git.example/api/packages/o/npm/%40s%2Fa/-/1.2.0/a-1.2.0.tgz",
+        ),
+        (
+            "@s/a",
+            "https://npm.pkg.github.com/download/@s/a/1.2.0/0123456789abcdef",
+        ),
+        (
+            "a",
+            "https://registry.npm.taobao.org/a/download/a-1.2.0.tgz?cache=0&other=x",
+        ),
+        (
+            "@s/a",
+            "https://registry.nlark.com/@s/a/download/@s/a-1.2.0.tgz",
+        ),
+        ("@jsr/s__a", "https://npm.jsr.io/~/11/@jsr/s__a/1.2.0.tgz"),
+        (
+            "a",
+            "https://user:pass@art.example/artifactory/api/npm/npm/a/-/a-1.2.0.tgz#0123",
+        ),
+    ] {
+        assert_eq!(of(key, address), ["read", "read -"], "{address}");
+        let other = address.replace("1.2.0", "1.3.0");
+        assert_eq!(of(key, &other)[0], NOT_CONFIRMED, "{other}");
+    }
+    for address in [
+        "https://cdn.example/blobs/0123456789abcdef",
+        "https://cdn.example/a.tgz",
+        "https://cdn.example/a-1.2.0.tgz",
+        "https://cdn.example/?p=/a/-/a-1.2.0.tgz",
+        "https://cdn.example",
+        "nonsense",
+    ] {
+        assert_eq!(of("a", address), [NOT_CONFIRMED, "read -"], "{address}");
+    }
+    // One that is asked for by its address is what is there.
+    let url = "https://cdn.example/a.tgz";
+    let fields = format!(r#""version":"1.2.0","resolved":"{url}""#);
+    assert_eq!(from_address("a", url, &fields), ["read", "read -"]);
+    let url = "https://r.example/a/-/a-1.3.0.tgz";
+    let fields = format!(r#""version":"1.2.0","resolved":"{url}""#);
+    assert_eq!(from_address("a", url, &fields)[0], NOT_CONFIRMED);
+}
+
+#[test]
+fn a_version_1_address_of_another_version_is_not_read() {
+    let own = r#"{"dependencies":{"a":"^1.0.0"}}"#;
+    let of = |version: &str, at: &str| {
+        let a = format!(r#""a":{{"version":"{version}","resolved":"https://r.example/{at}"}}"#);
+        state_v1(own, &a)
+    };
+    assert_eq!(of("1.2.0", "a/-/a-1.2.0.tgz"), V1_AGREES);
+    assert_eq!(of("1.2.0", "a/-/a-1.1.0.tgz"), NOT_CONFIRMED);
+    assert_eq!(of("1.2.0", "a.tgz"), NOT_CONFIRMED);
+    let alias = r#"{"dependencies":{"a":"npm:b@1"}}"#;
+    for (at, state) in [
+        ("b/-/b-1.2.0.tgz", V1_AGREES),
+        ("a/-/a-1.2.0.tgz", NOT_CONFIRMED),
+    ] {
+        let a = format!(r#""a":{{"version":"npm:b@1.2.0","resolved":"https://r.example/{at}"}}"#);
+        assert_eq!(state_v1(alias, &a), state, "{at}");
+    }
+}
+
+/// npm can refuse the whole file for an address of another version, so nobody
+/// who shares the file is read. One that does not tell is said to those who
+/// reach it.
+#[test]
+fn an_address_counts_for_whom_it_concerns() {
+    let of = |address: &str| {
+        let root = r#"{"workspaces":["p/*"],"dependencies":{"b":"1"}}"#;
+        let m = r#"{"name":"m","dependencies":{"a":"1"}}"#;
+        let a = format!(r#""node_modules/a":{{"version":"1.2.0","resolved":"{address}"}}"#);
+        let lock = v3(&[
+            &format!(r#""":{root}"#),
+            &format!(r#""p/m":{m}"#),
+            r#""node_modules/m":{"resolved":"p/m","link":true}"#,
+            r#""node_modules/b":{"version":"1.0.0"}"#,
+            &a,
+        ]);
+        let files = [
+            ("package.json", root),
+            ("p/m/package.json", m),
+            ("package-lock.json", &lock),
+        ];
+        let got = join(&files);
+        [got.state("package.json"), got.state("p/m/package.json")]
+    };
+    assert_eq!(of("https://r.example/a/-/a-1.2.0.tgz"), ["read", "read"]);
+    assert_eq!(
+        of("https://r.example/a/-/a-1.1.0.tgz"),
+        [NOT_CONFIRMED, NOT_CONFIRMED]
+    );
+    assert_eq!(of("https://r.example/0123"), ["read", NOT_CONFIRMED]);
+}
+
+/// The bytes of addresses that are gone through for `users` packages that all
+/// ask for `x` with `spec`, which was fetched from a long address.
+fn bytes_read(users: usize, spec: &str, start: &str, end: &str) -> usize {
+    let long = format!("{start}{}{end}", "a".repeat(LONG));
+    let names: Vec<String> = (0..users).map(|i| format!(r#""q{i}":"1""#)).collect();
+    // The project has a copy of its own that fits.
+    let own = format!(r#"{{"dependencies":{{{}}}}}"#, names.join(","));
+    let mut packages = vec![format!(r#""":{own}"#)];
+    for i in 0..users {
+        packages.push(format!(
+            r#""node_modules/q{i}":{{"version":"1.0.0","dependencies":{{"x":"{spec}"}}}}"#
+        ));
+    }
+    packages.push(format!(
+        r#""node_modules/x":{{"version":"1.0.0","resolved":"{long}"}}"#
+    ));
+    let packages: Vec<&str> = packages.iter().map(String::as_str).collect();
+    let lock = v3(&packages);
+    BYTES_READ.set(0);
+    pair(&own, &lock);
+    BYTES_READ.get()
+}
+
+const LONG: usize = 10_000;
+
+/// The same for members that ask for a version that is not there.
+fn bytes_read_for_members(users: usize) -> usize {
+    let root = r#"{"workspaces":["p/*"]}"#.to_string();
+    let mut packages = vec![format!(r#""":{root}"#)];
+    let mut files = vec![("package.json".to_string(), root)];
+    for i in 0..users {
+        let own = format!(r#"{{"name":"m{i}","dependencies":{{"x":"^2"}}}}"#);
+        packages.push(format!(r#""p/m{i}":{own}"#));
+        packages.push(format!(
+            r#""node_modules/m{i}":{{"resolved":"p/m{i}","link":true}}"#
+        ));
+        files.push((format!("p/m{i}/package.json"), own));
+    }
+    let long = "a".repeat(LONG);
+    packages.push(format!(
+        r#""node_modules/x":{{"version":"1.0.0","resolved":"https://r.example/{long}"}}"#
+    ));
+    let packages: Vec<&str> = packages.iter().map(String::as_str).collect();
+    files.push(("package-lock.json".to_string(), v3(&packages)));
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&p[..], &t[..])).collect();
+    BYTES_READ.set(0);
+    join(&files);
+    BYTES_READ.get()
+}
+
+/// One long address can have many who lead to it. It is gone through a few
+/// times, and not once for each.
+#[test]
+fn a_long_address_is_read_once_however_many_lead_to_it() {
+    let git = "git+ssh://git@host.example/o/";
+    let one = [
+        bytes_read(1, "https://h.example/x", "https://h.example/", ""),
+        bytes_read(1, "git+ssh://git@h.example/x", git, ".git#0123"),
+        bytes_read_for_members(1),
+    ];
+    let many = [
+        bytes_read(200, "https://h.example/x", "https://h.example/", ""),
+        bytes_read(200, "git+ssh://git@h.example/x", git, ".git#0123"),
+        bytes_read_for_members(200),
+    ];
+    for (one, many) in one.into_iter().zip(many) {
+        assert!((LONG..8 * LONG).contains(&one), "{one}");
+        // What is added are the texts of those who ask, which are short.
+        assert!(many < one + 200 * 100, "{many} after {one}");
+    }
 }

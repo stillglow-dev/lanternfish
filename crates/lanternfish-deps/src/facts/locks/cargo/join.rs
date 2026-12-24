@@ -590,7 +590,7 @@ impl<'g> Lookup<'g> {
     fn patch(&mut self, p: &Patch<'g>) -> StartsState {
         let of = match p.of {
             "crates-io" => Asked::CratesIo,
-            url if url.contains("://") => {
+            url if self.texts.is_url(url) => {
                 let git = From::Git { url, at: None };
                 asked(&mut self.texts, git, self.versioned)
             }
@@ -615,6 +615,10 @@ impl<'g> Lookup<'g> {
                     return STALE;
                 }
                 let version = package.version.unwrap_or("0.0.0");
+                // An entry has no such version, and many patches can lead here.
+                if version.len() > self.caps.version_bytes {
+                    return NOT_COMPARED;
+                }
                 if used.is_some_and(|e| e.version != version) {
                     // The new one can be a version that nobody asks for.
                     return NOT_COMPARED;
@@ -929,6 +933,8 @@ fn start(
 struct Texts<'t> {
     numbers: HashMap<String, u32>,
     seen: HashMap<(Place<'t>, Form), u32>,
+    /// Whether a text is an address. Many patches stand below one.
+    urls: HashMap<Place<'t>, bool>,
 }
 
 /// The form in which a text is compared.
@@ -944,6 +950,15 @@ enum Form {
 }
 
 impl<'t> Texts<'t> {
+    fn is_url(&mut self, text: &'t str) -> bool {
+        let read = || {
+            #[cfg(test)]
+            tests::URLS_READ.with(|n| n.set(n.get() + 1));
+            text.contains("://")
+        };
+        *self.urls.entry(Place(text)).or_insert_with(read)
+    }
+
     fn number(&mut self, text: &'t str, form: Form) -> u32 {
         if let Some(n) = self.seen.get(&(Place(text), form)) {
             return *n;
