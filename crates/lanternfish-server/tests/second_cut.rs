@@ -1195,6 +1195,75 @@ fn a_frozen_arm_names_one_cut_on_every_tool() {
     }
 }
 
+/// The limit that the operator guide states of a frozen arm's `search_code`:
+/// however many cuts shorten an answer, it names the first of `budget`, `cap`,
+/// `k_limit` and `repo_cap` alone, in `truncation_reason` and in the text. It
+/// is the live arm's answer less `also`. `skipped` still tells of the budget
+/// and of `per_repo_limit`; nothing tells of a hidden `k` or response size.
+#[test]
+fn a_frozen_search_cut_several_ways_names_the_first_cut_alone() {
+    let args = json!({"query": "needle", "mode": "matches", "refs": ["refs/heads/*"]});
+    let on = |arm| Question::new("search_code", arm, args.clone());
+    // The frozen answer's `kind`, and that it names nothing else.
+    let alone = |arm: Arm, l: &Limits| {
+        let q = on(arm);
+        let out = call(&core(&q, l), q.tool, &q.under(l));
+        let e = out.structured;
+        let t = e["truncation_reason"].as_object().unwrap();
+        assert!(t.keys().eq(["hint", "kind"]), "{arm}: {e}");
+        let kind = t["kind"].as_str().unwrap().to_string();
+        let line = format!("complete: false ({kind}: ");
+        assert!(out.text.contains(&line), "{arm}: {}", out.text);
+        assert_eq!(e["complete"], json!(false), "{arm}: {e}");
+        assert!(cursor(&e).is_none(), "{arm}: {e}");
+        (kind, e)
+    };
+    let limits = |k, budget| Limits {
+        k: Some(k),
+        per_repo: Some(1),
+        bytes: Some(300),
+        budget: Some(budget),
+    };
+    for (l, kind, also) in [
+        (limits(2, 300), "budget", json!(["cap", "repo_cap"])),
+        (limits(2, 500), "cap", json!(["k_limit", "repo_cap"])),
+        (limits(1, 300), "k_limit", json!(["repo_cap"])),
+    ] {
+        let mut live = ask(&on(Arm::Search), &l);
+        let t = live["truncation_reason"].as_object_mut().unwrap();
+        assert_eq!(t["kind"], kind, "{t:?}");
+        assert_eq!(t.remove("also"), Some(also), "{t:?}");
+        let mut arms = 0;
+        for arm in ARMS.into_iter().filter(|a| a.is_frozen()) {
+            if arm == Arm::SearchRanked1 {
+                continue;
+            }
+            let (_, e) = alone(arm, &l);
+            assert_eq!(stable(&e), stable(&live), "{arm}");
+            assert!(has_skip(&e, "repo_cap"), "{arm}: {e}");
+            assert_eq!(has_skip(&e, "budget"), kind == "budget", "{arm}: {e}");
+            arms += 1;
+        }
+        assert!(arms > 1, "{arms}");
+    }
+
+    // Ranked order scores on after `k` rows, so one answer can be cut all
+    // four ways. Lifting the size and then `k` shows that each cut rows.
+    let l = Limits {
+        per_repo: Some(3),
+        ..limits(2, 1503)
+    };
+    let (kind, e) = alone(Arm::SearchRanked1, &l);
+    assert_eq!(kind, "budget", "{e}");
+    assert!(has_skip(&e, "budget") && has_skip(&e, "repo_cap"), "{e}");
+    let q = on(Arm::SearchRanked1);
+    let no_cap = Limits { bytes: None, ..l };
+    let by_k = q.rows(&ask(&q, &no_cap)).len();
+    let found = q.rows(&ask(&q, &Limits { k: None, ..no_cap })).len();
+    assert_eq!(by_k, 2);
+    assert!(q.rows(&e).len() < by_k && by_k < found, "{found}: {e}");
+}
+
 // ------------------------------------------------- a full commit page
 
 /// The room for the names of further cuts is not kept in a commit-search
