@@ -1,0 +1,971 @@
+//! Which value a name has for a project.
+//!
+//! Gradle looks a name up in the script, then in the extra properties of the
+//! project, then in those of its parents. The properties of the
+//! `gradle.properties` of the project's own folder and of the root are among
+//! the extra properties of every project from the start, so they come before
+//! what a parent sets.
+//!
+//! This order is followed here ([`Gradle::find`]). A value is certain when the
+//! nearest place that has one gives it whatever happens, before it is used.
+//! Otherwise the places behind it count too, and all must agree. A script
+//! that sets names which it does not say makes every name of its project
+//! uncertain, and so does a value that another project's script gives.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use super::values::{EACH, Values, first_word, merge};
+use super::{
+    Gradle, Kind, Project, ScriptKind, Tok, Val, basename, dirname, gradle_reach, join, lex,
+    logic_dir, script_kind,
+};
+use crate::work::step;
+use gradle_reach::Target;
+
+/// Most names of applied scripts that are kept for the scripts that apply
+/// them, over a whole build. Behind it, every name is uncertain.
+pub(in crate::jvm) const MAX_GIVEN: usize = 200_000;
+
+/// What one script gives a name.
+#[derive(Debug, Clone, PartialEq)]
+struct Var {
+    /// The script that does it.
+    by: usize,
+    /// `None` when the value was not seen.
+    whole: Option<Val>,
+    /// Those of a map, by their names.
+    members: HashMap<String, Val>,
+    /// It has one value there.
+    sure: bool,
+    /// It need not be given.
+    maybe: bool,
+    /// It is used before.
+    late: bool,
+}
+
+/// Most scripts that a script applies which are looked at one by one for each
+/// name that is used.
+const MAX_VIA: usize = 8;
+
+/// What a script and those it applies leave in the properties of a project.
+#[derive(Debug, Default)]
+struct Given {
+    vars: HashMap<String, Var>,
+    /// The scripts it applies whose names are not among `vars`, and whether
+    /// that need not run. Only for a script that nothing applies.
+    via: Vec<(usize, bool)>,
+    /// It also sets names that are not known.
+    opaque: bool,
+}
+
+/// What the scripts of a build do in projects of others.
+#[derive(Debug, Default)]
+struct Away {
+    names: HashMap<String, Option<String>>,
+    copied: HashSet<String>,
+    opaque: bool,
+}
+
+/// The places that give names a value.
+#[derive(Default)]
+pub(super) struct Places {
+    /// By script.
+    given: Vec<Rc<Given>>,
+    /// By build root; `None`: by build logic, for every build.
+    away: HashMap<Option<String>, Away>,
+    /// By script: those it applies by path.
+    pub(super) applies: Vec<Vec<usize>>,
+    /// By name: the convention scripts that give it a value.
+    conventions: HashMap<String, HashSet<usize>>,
+    /// The convention scripts that set names which are not known.
+    opaque: HashSet<usize>,
+    /// By script: which of the names in [`EACH`] the scripts give a value
+    /// that it applies, itself or through others; for one that is applied,
+    /// with its own.
+    each: Vec<[bool; EACH.len()]>,
+}
+
+/// Fill [`Places::each`] from what each script gives itself. A script changes
+/// once for each name at most.
+fn each_applied(own: Vec<[bool; EACH.len()]>, applies: &[Vec<usize>]) -> Vec<[bool; EACH.len()]> {
+    let mut by: Vec<Vec<usize>> = vec![Vec::new(); own.len()];
+    for (i, to) in applies.iter().enumerate() {
+        for &t in to {
+            step(1);
+            if let Some(b) = by.get_mut(t) {
+                b.push(i);
+            }
+        }
+    }
+    let mut all = own;
+    let mut todo: Vec<usize> = (0..all.len()).collect();
+    while let Some(t) = todo.pop() {
+        let Some(&has) = all.get(t) else { continue };
+        for &i in by.get(t).into_iter().flatten() {
+            step(1);
+            let Some(of) = all.get_mut(i) else { continue };
+            let more = std::array::from_fn(|k| of[k] || has[k]);
+            if *of != more {
+                *of = more;
+                todo.push(i);
+            }
+        }
+    }
+    all
+}
+
+/// How a name is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum How {
+    /// `x`: also a variable of the script.
+    Name,
+    /// `project.x`, `property("x")`.
+    Property,
+    /// `ext.x`: not one of a parent.
+    Own,
+    /// `providers.gradleProperty("x")`.
+    Gradle,
+}
+
+/// Whose property it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Whose {
+    Mine,
+    Root,
+    Parent,
+    /// `project(":x")`.
+    At(String),
+}
+
+/// One use of a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Use {
+    whose: Whose,
+    how: How,
+    name: String,
+    /// It says what stands in when there is none.
+    other: bool,
+}
+
+/// Where a value is used.
+#[derive(Clone, Copy)]
+pub(super) struct Here<'p> {
+    /// The project whose code it is.
+    project: &'p Project,
+    /// The script that has the code.
+    script: usize,
+    /// Not in the value of another variable.
+    top: bool,
+    /// The first token of the declaration there, when it is known.
+    at: Option<usize>,
+}
+
+impl Here<'_> {
+    pub(super) fn script(&self) -> usize {
+        self.script
+    }
+}
+
+/// What a name has.
+enum Got<'g> {
+    /// A value that a script gives, and the place it is made in.
+    Val(&'g Val, Here<'g>),
+    /// The property `name` of the value there: `v.x` with `v = rootProject.v`.
+    Of(String, Here<'g>),
+    /// Of a property file.
+    Text(&'g str),
+    /// One that was not seen.
+    Unknown,
+}
+
+impl Got<'_> {
+    /// The string, when it is a plain one.
+    fn plain(&self) -> Option<&str> {
+        match self {
+            Got::Val(Val::Lit { text, interp }, _) => {
+                (!(*interp && text.contains('$'))).then_some(text)
+            }
+            Got::Text(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Whether both are the same value whatever happens.
+    fn agrees(&self, with: &Got<'_>) -> bool {
+        match (self.plain(), with.plain()) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => match (self, with) {
+                (Got::Val(a, x), Got::Val(b, y)) => a == b && x.script == y.script,
+                (Got::Of(a, x), Got::Of(b, y)) => a == b && x.script == y.script,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+/// Names that every project has and nothing sets.
+const FIXED: &[&str] = &[
+    "buildDir",
+    "buildFile",
+    "childProjects",
+    "displayName",
+    "gradle",
+    "layout",
+    "logger",
+    "name",
+    "parent",
+    "path",
+    "project",
+    "projectDir",
+    "providers",
+    "rootDir",
+    "rootProject",
+    "tasks",
+];
+
+/// Files of a build that are applied by a path, by path.
+pub(super) fn target_of(
+    at: &HashMap<&str, usize>,
+    dir: &str,
+    root: &str,
+    target: &Target,
+) -> Option<usize> {
+    let places = match target {
+        Target::Near(p) => vec![join(dir, p), join(root, p)],
+        Target::Root(p) => vec![join(root, p)],
+        Target::Unknown => Vec::new(),
+    };
+    let mut places = places.iter().flatten();
+    places.find_map(|p| at.get(p.as_str()).copied())
+}
+
+impl Gradle<'_> {
+    /// Fill [`Gradle::places`]. `reach`: what each script applies.
+    pub(super) fn index_values(
+        &mut self,
+        reach: &HashMap<&str, gradle_reach::Reach>,
+        logic: impl Iterator<Item = (Option<String>, Values)>,
+    ) {
+        let mut places = Places::default();
+        let mut at: HashMap<&str, usize> = HashMap::new();
+        for (i, s) in self.scripts.iter().enumerate() {
+            at.insert(s.file.path.as_str(), i);
+        }
+        // By script: what it applies, with whether that need not run; and
+        // whether it applies one that is not found.
+        let mut edges: Vec<Vec<(usize, bool)>> = vec![Vec::new(); self.scripts.len()];
+        let mut blind = vec![false; self.scripts.len()];
+        let mut far: Vec<(usize, Option<usize>)> = Vec::new();
+        for (i, s) in self.scripts.iter().enumerate() {
+            let path = s.file.path.as_str();
+            let dir = dirname(path);
+            let root = self.build_root(dir);
+            let values = &s.facts.values;
+            let mut all = Vec::new();
+            for (line, target) in reach.get(path).into_iter().flat_map(|r| &r.applies) {
+                step(1);
+                let to = target_of(&at, dir, &root, target);
+                all.extend(to);
+                if values.apply_away.contains(line) {
+                    far.push((i, to));
+                } else if let Some(to) = to {
+                    edges[i].push((to, values.apply_maybe.contains(line)));
+                } else {
+                    blind[i] = true;
+                }
+            }
+            places.applies.push(all);
+            let applied = script_kind(path) != Some(ScriptKind::Build);
+            let gives = |k: usize| applied && values.each.contains_key(EACH[k]);
+            places.each.push(std::array::from_fn(gives));
+        }
+        places.each = each_applied(places.each, &places.applies);
+        let elsewhere = far.iter().filter_map(|f| f.1);
+        places.given = self.give(&edges, &blind, elsewhere);
+
+        // Maps that some script has, which another one hands on.
+        let maps: HashSet<&str> = self
+            .scripts
+            .iter()
+            .flat_map(|s| s.facts.vars.keys())
+            .filter_map(|k| k.split_once('.').map(|(m, _)| m))
+            .collect();
+        for (i, s) in self.scripts.iter().enumerate() {
+            let away = places.away.entry(self.whose(i)).or_default();
+            let values = &s.facts.values;
+            for (name, value) in &values.away {
+                step(1);
+                merge(&mut away.names, name, value.clone());
+            }
+            for name in values.shared.iter().filter(|n| maps.contains(n.as_str())) {
+                step(1);
+                merge(&mut away.names, name, None);
+            }
+            away.copied.extend(values.copied.iter().cloned());
+            away.opaque |= values.opaque_away;
+        }
+        for (i, to) in far {
+            let away = places.away.entry(self.whose(i)).or_default();
+            let Some(given) = to.and_then(|t| places.given.get(t)) else {
+                away.opaque = true;
+                continue;
+            };
+            away.opaque |= given.opaque;
+            for (name, var) in &given.vars {
+                step(1);
+                let value = match &var.whole {
+                    Some(Val::Lit { text, interp }) if var.sure && !interp => Some(text.clone()),
+                    _ => None,
+                };
+                merge(&mut away.names, name, value);
+            }
+        }
+        for (whose, values) in logic {
+            let away = places.away.entry(whose).or_default();
+            for (name, value) in values.away {
+                merge(&mut away.names, &name, value);
+            }
+            away.opaque |= values.opaque_away;
+        }
+        let conventions: HashSet<usize> = self.conventions.values().copied().collect();
+        for c in conventions {
+            let Some(given) = places.given.get(c) else {
+                continue;
+            };
+            if given.opaque {
+                places.opaque.insert(c);
+            }
+            for name in given.vars.keys() {
+                step(1);
+                places
+                    .conventions
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(c);
+            }
+        }
+        self.places = places;
+    }
+
+    /// The build that the script `i` can reach the projects of.
+    fn whose(&self, i: usize) -> Option<String> {
+        let path = self.scripts.get(i).map_or("", |s| s.file.path.as_str());
+        let dir = dirname(path);
+        match logic_dir(dir).filter(|_| script_kind(path) == Some(ScriptKind::Build)) {
+            // The projects of the build logic are of a build of their own.
+            Some(logic) => {
+                let root = self.build_root(dir);
+                Some(if super::under(&root, logic) {
+                    root
+                } else {
+                    logic.to_string()
+                })
+            }
+            None => self.serves(path),
+        }
+    }
+
+    /// The build that the file at `path` can reach the projects of: `None`
+    /// for one of the build logic that any build can include.
+    pub(super) fn serves(&self, path: &str) -> Option<String> {
+        let dir = dirname(path);
+        match logic_dir(dir) {
+            // `buildSrc` is for the build it stands in.
+            Some(logic) if basename(logic) == "buildSrc" => Some(self.build_root(dirname(logic))),
+            Some(_) => None,
+            None => {
+                (script_kind(path) != Some(ScriptKind::Convention)).then(|| self.build_root(dir))
+            }
+        }
+    }
+
+    /// By script: what it and the scripts it applies give. `elsewhere`: those
+    /// applied to other projects. Each script is looked at once, and [`MAX_GIVEN`] bounds what is copied.
+    fn give(
+        &self,
+        edges: &[Vec<(usize, bool)>],
+        blind: &[bool],
+        elsewhere: impl Iterator<Item = usize>,
+    ) -> Vec<Rc<Given>> {
+        let mut done: Vec<Option<Rc<Given>>> = vec![None; self.scripts.len()];
+        let mut open = vec![false; self.scripts.len()];
+        let mut left = MAX_GIVEN;
+        let mut used: HashSet<usize> = edges.iter().flatten().map(|e| e.0).collect();
+        used.extend(self.conventions.values());
+        used.extend(elsewhere);
+        for first in 0..self.scripts.len() {
+            // `(script, whether what it applies is done)`.
+            let mut todo = vec![(first, false)];
+            while let Some((s, ready)) = todo.pop() {
+                step(1);
+                if done.get(s).is_none_or(Option::is_some) {
+                    continue;
+                }
+                let applied = edges.get(s).map(Vec::as_slice).unwrap_or(&[]);
+                if !ready {
+                    open[s] = true;
+                    todo.push((s, true));
+                    let next = applied.iter().map(|e| e.0);
+                    todo.extend(next.filter(|&t| !open[t]).map(|t| (t, false)));
+                    continue;
+                }
+                let mut given = self.own_vars(s);
+                given.opaque |= blind.get(s).copied().unwrap_or(false);
+                let few = applied.len() <= MAX_VIA && !used.contains(&s);
+                for &(t, maybe) in applied {
+                    step(1);
+                    // One that applies itself is not known.
+                    let Some(Some(g)) = done.get(t) else {
+                        given.opaque = true;
+                        continue;
+                    };
+                    given.opaque |= g.opaque;
+                    if few {
+                        given.via.push((t, maybe));
+                        continue;
+                    }
+                    if g.vars.len() > left {
+                        given.opaque = true;
+                        continue;
+                    }
+                    left -= g.vars.len();
+                    for (name, var) in &g.vars {
+                        step(1);
+                        let mut var = var.clone();
+                        var.maybe |= maybe;
+                        match given.vars.get_mut(name) {
+                            Some(v) => {
+                                let same = v.whole == var.whole && v.members == var.members;
+                                v.sure &= var.sure && same && !refers(&var);
+                                v.maybe &= var.maybe;
+                            }
+                            None => {
+                                given.vars.insert(name.clone(), var);
+                            }
+                        }
+                    }
+                }
+                done[s] = Some(Rc::new(given));
+            }
+        }
+        done.into_iter().map(Option::unwrap_or_default).collect()
+    }
+
+    /// What the script `s` itself gives.
+    fn own_vars(&self, s: usize) -> Given {
+        let Some(sc) = self.scripts.get(s) else {
+            return Given::default();
+        };
+        let f = &sc.facts;
+        let mut out = Given {
+            opaque: f.values.opaque,
+            ..Given::default()
+        };
+        let new = |key: &str| Var {
+            by: s,
+            whole: None,
+            members: HashMap::new(),
+            sure: !f.values.many.contains(key),
+            maybe: f.values.turns
+                || f.values.maybe.contains(key)
+                || f.values.away.contains_key(key),
+            late: f.values.late.contains(key),
+        };
+        let local = |key: &str| f.locals.contains(key);
+        for (name, val) in &f.vars {
+            step(1);
+            let key = first_word(name);
+            if local(key) {
+                continue;
+            }
+            let var = out.vars.entry(key.to_string()).or_insert_with(|| new(key));
+            match name.get(key.len() + 1..) {
+                Some(rest) => {
+                    var.members.insert(rest.to_string(), val.clone());
+                }
+                None => var.whole = Some(val.clone()),
+            }
+        }
+        for key in f.values.many.iter().filter(|k| !local(k)) {
+            step(1);
+            out.vars.entry(key.clone()).or_insert_with(|| new(key));
+        }
+        // A property beside a variable of the script with its name.
+        for key in f.values.extra.iter().filter(|k| local(k)) {
+            step(1);
+            let var = Var {
+                sure: false,
+                ..new(key)
+            };
+            out.vars.insert(key.clone(), var);
+        }
+        out
+    }
+
+    /// The projects from that at `start` in the build `root` up to the root:
+    /// the path, the folder and the project, when it has a script.
+    fn up(&self, start: &Project) -> Vec<(String, String, Option<usize>)> {
+        let root = start.root.as_str();
+        let mut out = Vec::new();
+        let mut path = start.path.clone();
+        loop {
+            step(1);
+            let project = self.by_path.get(&(root.to_string(), path.clone())).copied();
+            let dir = match project.and_then(|p| self.projects.get(p)) {
+                Some(p) => Some(p.dir.clone()),
+                None => join(root, &path.trim_start_matches(':').replace(':', "/")),
+            };
+            out.push((path.clone(), dir.unwrap_or_default(), project));
+            if path == ":" || path.is_empty() || out.len() > self.limits.max_indirection {
+                break;
+            }
+            path = match path.rsplit_once(':') {
+                Some(("", _)) | None => ":".to_string(),
+                Some((up, _)) => up.to_string(),
+            };
+        }
+        out
+    }
+
+    /// The value of the property `key` of the property files that a project
+    /// in `dir` has.
+    fn property_of(&self, dir: &str, root: &str, key: &str) -> Option<&str> {
+        let of = |d: &str| self.props.get(d).and_then(|m| m.get(key));
+        of(dir).or_else(|| of(root)).map(String::as_str)
+    }
+
+    /// Say that `name` can have another value.
+    fn doubt(&self, name: &str) {
+        self.unsure.borrow_mut().get_or_insert(name.to_string());
+    }
+
+    /// The value of the name that `u` uses in `here`. When it can have another
+    /// one there, [`Gradle::unsure`] names it.
+    fn find<'g>(&'g self, here: Here<'g>, u: &Use) -> Option<Got<'g>> {
+        let name = u.name.as_str();
+        let key = first_word(name);
+        let rest = name.get(key.len() + 1..);
+        let script = self.scripts.get(here.script)?;
+        let kotlin = script.file.path.ends_with(".kts");
+        if here.top && self.from.borrow().1.iter().any(|b| b == key) && u.how == How::Name {
+            self.doubt(name);
+        }
+        // What was found, the nearest first.
+        let mut found: Vec<Got<'g>> = Vec::new();
+        let f = &script.facts;
+        if u.how == How::Name {
+            if f.locals.contains(key) {
+                // Before it, the name is that of a property.
+                let from = f.values.from.get(key);
+                let late = from.is_some_and(|&d| here.at.is_none_or(|at| at < d));
+                // Outside of its block, too.
+                let seen = f.values.declares(key, here.at);
+                if f.values.many.contains(key) || late || !seen {
+                    self.doubt(name);
+                }
+                let mut of = f.vars.get(name).map(|v| Got::Val(v, here));
+                if let (None, Some(rest), Some(v)) = (&of, rest, f.vars.get(key)) {
+                    of = member(v, rest, here);
+                }
+                found.push(of.unwrap_or(Got::Unknown));
+                if !f.values.maybe.contains(key) || f.values.holds(key, here.at) {
+                    return found.pop();
+                }
+            } else if f.values.declares(key, here.at) && !f.vars.contains_key(key) {
+                // A variable whose value was not seen.
+                self.doubt(name);
+            } else if kotlin && !f.vars.contains_key(name) && !EACH.contains(&name) {
+                // A property has to be named as one in Kotlin, unless the
+                // script has it as `val x by extra(...)`.
+                if let Some(Some(v)) = self.top_consts.get(name) {
+                    return Some(Got::Text(v));
+                }
+                self.doubt(name);
+            }
+        }
+        if FIXED.contains(&key) && found.is_empty() && matches!(u.how, How::Name | How::Property) {
+            return None;
+        }
+        if u.how == How::Gradle {
+            let of = self.props.get(&here.project.root)?.get(name)?;
+            return Some(Got::Text(of));
+        }
+        let start = match &u.whose {
+            Whose::Mine => here.project,
+            Whose::Root => self.root_project(&here.project.root)?,
+            Whose::Parent => {
+                let up = self.up(here.project);
+                self.projects.get(up.get(1)?.2?)?
+            }
+            Whose::At(path) => {
+                let at = self.find_project(here.project, path)?;
+                self.projects.get(at)?
+            }
+        };
+        let root = start.root.as_str();
+        let mut levels = self.up(start);
+        if u.how == How::Own || EACH.contains(&key) {
+            levels.truncate(1);
+        }
+        let each = EACH.contains(&key) && u.how != How::Own;
+        let mut from_root = false;
+        let mut there = false;
+        for (path, dir, project) in &levels {
+            step(1);
+            let p = project.and_then(|p| self.projects.get(p));
+            let above = path != &here.project.path
+                && (path == ":" || here.project.path.starts_with(&format!("{path}:")));
+            let own = p.is_some_and(|p| p.script == here.script);
+            let mut closed = false;
+            let n = found.len();
+            if let Some(p) = p.filter(|_| each) {
+                let values = self.scripts.get(p.script).map(|s| &s.facts.values);
+                if let Some((from, value)) = values.and_then(|v| v.each.get(name)) {
+                    found.push(value.as_deref().map_or(Got::Unknown, Got::Text));
+                    // Before that, it has the value of another place.
+                    let late = own && here.at.is_none_or(|at| at < *from);
+                    closed = !late && (own || above);
+                    if late || !(own || above) {
+                        self.doubt(name);
+                    }
+                }
+                if values.is_some_and(|v| v.turns) || self.applies_each(p, key) {
+                    self.doubt(name);
+                }
+            }
+            if let Some(p) = p {
+                for (var, maybe) in self.givers(p, key) {
+                    step(1);
+                    if !var.sure && !each {
+                        self.doubt(name);
+                    }
+                    let at = Here {
+                        project: p,
+                        script: var.by,
+                        top: false,
+                        at: None,
+                    };
+                    // An extra property does not hide the one that every
+                    // project has.
+                    if each {
+                        let by = self.scripts.get(var.by).map(|s| &s.facts);
+                        let extra = |f: &super::Facts| {
+                            f.values.extra.contains(key) || f.vars.contains_key(key)
+                        };
+                        if by.is_some_and(extra) {
+                            self.doubt(name);
+                        }
+                        continue;
+                    }
+                    let mut of = match rest {
+                        Some(r) => var.members.get(r).map(|v| Got::Val(v, at)),
+                        None => var.whole.as_ref().map(|v| Got::Val(v, at)),
+                    };
+                    if let (None, Some(r), Some(v)) = (&of, rest, &var.whole) {
+                        of = member(v, r, at);
+                    }
+                    found.push(of.unwrap_or(Got::Unknown));
+                    // It is there for sure when its script has run, or this
+                    // is the script and the name is not used before.
+                    let before = match var.by == here.script {
+                        true => !var.late,
+                        false => above && !own,
+                    };
+                    closed |= before && !var.maybe && !maybe;
+                }
+                if self.is_opaque(p) {
+                    self.doubt(name);
+                }
+            }
+            // What the root script gives all others is there before their
+            // own scripts run.
+            if !closed
+                && path != ":"
+                && let Some(r) = self.root_project(root)
+                && let Some(Some(v)) = self.spread_of(r.script, name)
+            {
+                found.push(Got::Text(v));
+                closed = here.script != r.script;
+            }
+            if !closed && let Some(v) = self.property_of(dir, root, name) {
+                found.push(Got::Text(v));
+                closed = true;
+            }
+            from_root |= n == 0 && found.len() > n && path == ":";
+            there = closed;
+            if closed {
+                break;
+            }
+        }
+        let first = found.first()?;
+        if found.iter().skip(1).any(|g| !first.agrees(g)) || (u.other && !there) {
+            self.doubt(name);
+        }
+        let logic = logic_dir(&start.dir).map(|l| Some(l.to_string()));
+        for away in [None, Some(root.to_string())].into_iter().chain(logic) {
+            let Some(away) = self.places.away.get(&away) else {
+                continue;
+            };
+            let other = away
+                .names
+                .get(key)
+                .is_some_and(|v| rest.is_some() || v.is_none() || v.as_deref() != first.plain());
+            if other || away.opaque || (away.copied.contains(key) && !from_root) {
+                self.doubt(name);
+            }
+        }
+        // One that was not seen makes the next one a guess.
+        let known = found.iter().position(|g| !matches!(g, Got::Unknown));
+        found.into_iter().nth(known.unwrap_or(0))
+    }
+
+    /// What the script `s` gives the property `name` of every other project.
+    fn spread_of(&self, s: usize, name: &str) -> Option<Option<&str>> {
+        let values = &self.scripts.get(s)?.facts.values;
+        values.spread.get(name).map(Option::as_deref)
+    }
+
+    /// What the scripts of `p` give the name `key`, and whether the script
+    /// that does it need not run.
+    fn givers<'g>(&'g self, p: &'g Project, key: &str) -> Vec<(&'g Var, bool)> {
+        let of = |s: usize| self.places.given.get(s)?.vars.get(key);
+        let mut out: Vec<(&Var, bool)> = of(p.script).map(|v| (v, false)).into_iter().collect();
+        let own = self.places.given.get(p.script);
+        for &(s, maybe) in own.into_iter().flat_map(|g| &g.via) {
+            step(1);
+            out.extend(of(s).map(|v| (v, maybe)));
+        }
+        if let Some(by) = self.places.conventions.get(key) {
+            step(p.conventions.len());
+            let applied = p.conventions.iter().filter(|c| by.contains(c));
+            out.extend(applied.filter_map(|&c| Some((of(c)?, false))));
+        }
+        out
+    }
+
+    /// Whether a script that `p` applies gives `key`, one of [`EACH`], a value.
+    fn applies_each(&self, p: &Project, key: &str) -> bool {
+        let Some(k) = EACH.iter().position(|e| *e == key) else {
+            return false;
+        };
+        step(p.conventions.len());
+        let mut all = std::iter::once(&p.script).chain(&p.conventions);
+        all.any(|&s| self.places.each.get(s).is_some_and(|e| e[k]))
+    }
+
+    /// Whether a script of `p` sets names that are not known.
+    fn is_opaque(&self, p: &Project) -> bool {
+        self.places.given.get(p.script).is_some_and(|g| g.opaque)
+            || (!self.places.opaque.is_empty()
+                && p.conventions.iter().any(|c| self.places.opaque.contains(c)))
+    }
+
+    /// Where a declaration for `p` uses its values.
+    pub(super) fn here<'p>(&self, p: &'p Project) -> Here<'p> {
+        Here {
+            project: p,
+            script: self.from.borrow().0.unwrap_or(p.script),
+            top: true,
+            at: self.from.borrow().2,
+        }
+    }
+
+    /// What the expression `expr` of a template, or a chain of names, stands
+    /// for in `here`.
+    pub(super) fn resolve_expr(&self, here: Here<'_>, expr: &str, depth: usize) -> Option<String> {
+        if depth > self.limits.max_indirection {
+            return None;
+        }
+        let toks = lex(expr, false, self.limits.max_nesting);
+        let u = usage(&toks)?;
+        if let (Some((cat, rest)), Whose::Mine | Whose::Root) = (u.name.split_once('.'), &u.whose)
+            && let Some(alias) = rest.strip_prefix("versions.")
+            && let Some(c) = self.catalog(here.project, cat)
+        {
+            let versions = gradle_reach::Table::Versions;
+            if self.catalog_changed(here.project, cat, versions, &super::alias_key(alias)) {
+                self.doubt(&u.name);
+            }
+            return c
+                .versions
+                .get(&super::alias_key(alias))
+                .filter(|v| v.reason.is_none())
+                .map(|v| v.raw.clone());
+        }
+        let got = self.find(here, &u);
+        // A bare name no script or property defines may be a top-level
+        // constant of build-logic Kotlin (`$coreModule`).
+        let Some(got) = got else {
+            let plain = u.how == How::Name && !u.name.contains('.');
+            return plain.then(|| self.top_consts.get(&u.name).cloned().flatten())?;
+        };
+        match got {
+            Got::Text(t) => Some(t.to_string()),
+            Got::Unknown => None,
+            Got::Of(expr, at) => self.resolve_expr(at, &expr, depth + 1),
+            Got::Val(Val::Lit { text, interp }, at) => {
+                let (s, bad) = self.expand_at(at, text, *interp, depth + 1);
+                bad.is_empty().then_some(s)
+            }
+            Got::Val(Val::Ref(r), at) => self.resolve_expr(at, r, depth + 1),
+            Got::Val(Val::Computed(_), _) => None,
+        }
+    }
+}
+
+/// Whether the value of `var` is made with others.
+fn refers(var: &Var) -> bool {
+    var.whole
+        .iter()
+        .chain(var.members.values())
+        .any(|v| match v {
+            Val::Lit { text, interp } => *interp && text.contains('$'),
+            _ => true,
+        })
+}
+
+/// The property `rest` of the value `v`.
+fn member<'g>(v: &Val, rest: &str, at: Here<'g>) -> Option<Got<'g>> {
+    match v {
+        Val::Ref(r) => Some(Got::Of(format!("{r}.{rest}"), at)),
+        _ => None,
+    }
+}
+
+/// The name that the whole expression `toks` uses, and how. `None` for any
+/// other expression: it is not evaluated.
+fn usage(toks: &[Tok]) -> Option<Use> {
+    let id = |k: usize| toks.get(k).filter(|t| t.kind == Kind::Ident);
+    let is = |k: usize, s: &str| toks.get(k).is_some_and(|t| t.is_id(s));
+    let p = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
+    let string = |k: usize| {
+        let s = toks.get(k).filter(|t| t.kind == Kind::Str)?;
+        (!s.text.contains('$') && !s.text.contains('.')).then(|| s.text.clone())
+    };
+    // `("x")`, `["x"]` at `k`.
+    let named = |k: usize| {
+        let closed = (p(k, '(') && p(k + 2, ')')) || (p(k, '[') && p(k + 2, ']'));
+        string(k + 1).filter(|_| closed)
+    };
+    let mut whose = Whose::Mine;
+    let mut how = How::Name;
+    let mut k = 0usize;
+    // Whose it is.
+    for _ in 0..8 {
+        step(1);
+        let mut dot = k + 1;
+        while p(dot, '!') || (p(dot, '?') && p(dot + 1, '.')) {
+            dot += 1;
+        }
+        if (is(k, "project") || is(k, "findProject")) && p(k + 1, '(') {
+            let path = toks.get(k + 2).filter(|t| t.kind == Kind::Str)?;
+            if path.text.contains('$') || !p(k + 3, ')') || !p(k + 4, '.') {
+                return None;
+            }
+            (whose, how, k) = (Whose::At(path.text.clone()), How::Property, k + 5);
+        } else if !p(dot, '.') {
+            break;
+        } else if is(k, "project") || is(k, "this") {
+            (how, k) = (How::Property, dot + 1);
+        } else if is(k, "rootProject") {
+            (whose, how, k) = (Whose::Root, How::Property, dot + 1);
+        } else if is(k, "parent") && whose == Whose::Mine {
+            (whose, how, k) = (Whose::Parent, How::Property, dot + 1);
+        } else {
+            break;
+        }
+    }
+    let text = id(k)?.text.as_str();
+    let mut end = k + 1;
+    let mut name = None;
+    if ["property", "findProperty", "getProperty"].contains(&text) && p(end, '(') {
+        name = Some(named(end)?);
+        how = How::Property;
+        end += 3;
+    } else if text == "properties" && how == How::Name {
+        // In a `dependencies` block, those of the block.
+        return None;
+    } else if ["ext", "extra", "properties"].contains(&text) {
+        how = match text {
+            "properties" => How::Property,
+            _ => How::Own,
+        };
+        if p(end, '?') && p(end + 1, '.') {
+            end += 1;
+        }
+        if p(end, '[') {
+            name = Some(named(end)?);
+            end += 3;
+        } else if !p(end, '.') {
+            return None;
+        } else if ["get", "getProperty", "getAt"]
+            .iter()
+            .any(|w| is(end + 1, w))
+            && p(end + 2, '(')
+        {
+            name = Some(named(end + 2)?);
+            end += 5;
+        } else {
+            k = end + 1;
+        }
+    } else if text == "providers" && p(end, '.') && is(end + 1, "gradleProperty") {
+        name = Some(named(end + 2)?);
+        how = How::Gradle;
+        end += 5;
+    }
+    let mut name = match name {
+        Some(n) => n,
+        None => {
+            end = k + 1;
+            id(k)?.text.clone()
+        }
+    };
+    // `.x`, `["x"]`, and what gives the same value.
+    loop {
+        step(1);
+        if p(end, '!') && p(end + 1, '!') {
+            end += 2;
+        } else if p(end, '?') && p(end + 1, '.') {
+            end += 1;
+        } else if let Some(m) = named(end).filter(|_| p(end, '[')) {
+            name = format!("{name}.{m}");
+            end += 3;
+        } else if p(end, '.') {
+            let m = id(end + 1)?;
+            if p(end + 2, '(') {
+                let same = ["get", "toString", "getOrNull"].contains(&m.text.as_str());
+                if !same || !p(end + 3, ')') {
+                    // `.getOrElse("x")`: what stands in when there is none.
+                    let other = ["getOrElse", "orElse"].contains(&m.text.as_str());
+                    return other.then_some(Use {
+                        whose,
+                        how,
+                        name,
+                        other,
+                    });
+                }
+                end += 4;
+            } else if m.text == "orNull" {
+                end += 2;
+            } else {
+                name = format!("{name}.{}", m.text);
+                end += 2;
+            }
+        } else {
+            break;
+        }
+    }
+    if is(end, "as") && is(end + 1, "String") {
+        end += 2 + usize::from(p(end + 2, '?') && !p(end + 3, ':'));
+    }
+    // `?: "x"`, and nothing that takes the whole for a condition.
+    let other = p(end, '?') && p(end + 1, ':') && !toks.iter().skip(end + 2).any(|t| t.is_p('?'));
+    (end == toks.len() || other).then_some(Use {
+        whose,
+        how,
+        name,
+        other,
+    })
+}

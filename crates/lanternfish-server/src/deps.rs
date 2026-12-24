@@ -35,15 +35,15 @@
 //! at most [`MAX_RESULT_BYTES`]. Past a cap, trailing entries are dropped
 //! from both and the envelope says `complete: false` (`cap`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use lanternfish_deps::Scope as DepScope;
-use lanternfish_deps::facts::indirect;
 use lanternfish_deps::facts::serve as facts;
+use lanternfish_deps::facts::{indirect, manifests};
 use lanternfish_deps::query::{self, Filters, IMPACT_DEFAULT_SCOPES, Visible, parse_coordinate};
 use lanternfish_deps::version::parse_range;
+use lanternfish_deps::{Coordinate, Ecosystem, Scope as DepScope};
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -661,6 +661,450 @@ fn indirect_skip(
     Ok(Some(sk))
 }
 
+/// The `manifest_not_read` shortfall: the manifests `queries` cover that
+/// were not read in full ([`manifests::unread`]), so a direct dependency
+/// or a publication may have no row. With `indirect` the answer was asked
+/// for indirect packages too, and [`indirect_skip`] already counts these
+/// files; only `.gitmodules`, which it leaves out, is looked at then.
+/// One entry, however many files; `None` on the frozen deps arms.
+fn manifest_skip(
+    core: &Core,
+    conn: &Connection,
+    queries: &[indirect::Query<'_>],
+    vis: &Visible,
+    scope: Option<(&str, &str)>,
+    indirect: bool,
+) -> Result<Option<Skipped>, ToolError> {
+    if core.toolset().arm().is_frozen_deps() {
+        return Ok(None);
+    }
+    let submodule = Ecosystem::GitSubmodule;
+    let queries: Vec<indirect::Query<'_>> = queries
+        .iter()
+        .filter(|q| !indirect || q.ecosystem.is_none_or(|e| e == submodule))
+        .map(|q| indirect::Query {
+            ecosystem: if indirect {
+                Some(submodule)
+            } else {
+                q.ecosystem
+            },
+            ..*q
+        })
+        .collect();
+    unread_files(conn, &queries, vis, scope)
+}
+
+fn unread_files(
+    conn: &Connection,
+    queries: &[indirect::Query<'_>],
+    vis: &Visible,
+    scope: Option<(&str, &str)>,
+) -> Result<Option<Skipped>, ToolError> {
+    let u = manifests::unread(conn, queries, vis)
+        .map_err(|_| crate::oplog::internal_at("deps.manifests", "deps_store"))?;
+    Ok(files_skip(
+        "manifest_not_read",
+        "manifest(s)",
+        "could not be read in full; what they declare may have no row here, read a link or an \
+         escaped path in a clone and search the others with search_code",
+        &u,
+        scope,
+    ))
+}
+
+/// The `computed_dependency` shortfall: the manifests `queries` cover that
+/// leave a dependency for the build to name or to add, or that point to a
+/// file or a member which was not read ([`manifests::computed`]).
+/// `None` on the frozen deps arms, and for an answer asked for indirect
+/// packages: [`indirect_skip`] counts such a file unless a lockfile lists
+/// every package.
+fn computed_skip(
+    core: &Core,
+    conn: &Connection,
+    queries: &[indirect::Query<'_>],
+    vis: &Visible,
+    scope: Option<(&str, &str)>,
+    indirect: bool,
+) -> Result<Option<Skipped>, ToolError> {
+    if indirect || core.toolset().arm().is_frozen_deps() {
+        return Ok(None);
+    }
+    computed_files(conn, queries, vis, scope)
+}
+
+fn computed_files(
+    conn: &Connection,
+    queries: &[indirect::Query<'_>],
+    vis: &Visible,
+    scope: Option<(&str, &str)>,
+) -> Result<Option<Skipped>, ToolError> {
+    let u = manifests::computed(conn, queries, vis)
+        .map_err(|_| crate::oplog::internal_at("deps.computed", "deps_store"))?;
+    Ok(files_skip(
+        "computed_dependency",
+        "file(s)",
+        "may declare dependencies that are not read here (the build names or adds them, or they \
+         are in a file or a member that was not read), so these may have no row; read the files",
+        &u,
+        scope,
+    ))
+}
+
+/// The `parent_not_read` shortfall: the POMs `queries` cover whose parent is
+/// in no snapshot the caller sees ([`manifests::parents`]); and the
+/// `inherited_not_listed` one: those whose parent is, and hands down
+/// dependencies that have a row for the parent only. As [`computed_skip`],
+/// none on the frozen deps arms and for an answer asked for indirect
+/// packages, which counts every Maven module.
+fn parent_skip(
+    core: &Core,
+    conn: &Connection,
+    queries: &[indirect::Query<'_>],
+    vis: &Visible,
+    scope: Option<(&str, &str)>,
+    indirect: bool,
+) -> Result<Vec<Skipped>, ToolError> {
+    if indirect || core.toolset().arm().is_frozen_deps() {
+        return Ok(Vec::new());
+    }
+    parent_files(conn, queries, vis, scope)
+}
+
+fn parent_files(
+    conn: &Connection,
+    queries: &[indirect::Query<'_>],
+    vis: &Visible,
+    scope: Option<(&str, &str)>,
+) -> Result<Vec<Skipped>, ToolError> {
+    let (unseen, inherited) = manifests::parents(conn, queries, vis)
+        .map_err(|_| crate::oplog::internal_at("deps.parents", "deps_store"))?;
+    let unseen = files_skip(
+        "parent_not_read",
+        "POM(s)",
+        "have a parent that no repository you can see here publishes; what they inherit from it \
+         has no row. To have the parent read, add the repository that publishes the parent, named in \
+         brackets as the POM writes it, to the corpus and rebuild the graph",
+        &unseen,
+        scope,
+    );
+    let inherited = files_skip(
+        "inherited_not_listed",
+        "POM(s)",
+        "inherit dependencies from a parent in another repository, named in brackets as the POM \
+         writes it; these have a row for the parent only, ask lf_deps_resolve who publishes it \
+         and lf_deps_dependencies about that repository",
+        &inherited,
+        scope,
+    );
+    Ok(unseen.into_iter().chain(inherited).collect())
+}
+
+/// What the direct answers of the deps tools disclose of the files that
+/// `queries` cover: not read in full, or with declarations that have no row.
+/// For the tools that take repositories from the graph as their scope.
+fn declared_gaps(
+    conn: &Connection,
+    queries: &[indirect::Query<'_>],
+    vis: &Visible,
+) -> Result<Vec<Skipped>, ToolError> {
+    let mut out: Vec<Skipped> = Vec::new();
+    out.extend(unread_files(conn, queries, vis, None)?);
+    out.extend(computed_files(conn, queries, vis, None)?);
+    out.extend(parent_files(conn, queries, vis, None)?);
+    Ok(out)
+}
+
+/// Why the repositories that the one with `refs` depends on, by `rows`, may
+/// not be all, for a tool that takes them as its scope.
+pub(crate) fn dependencies_gaps(
+    conn: &Connection,
+    refs: &HashSet<(String, String)>,
+    rows: &[query::EdgeOut],
+    vis: &Visible,
+) -> Result<Vec<Skipped>, ToolError> {
+    let own = [indirect::Query {
+        refs: Some(refs),
+        include_nonprimary: true,
+        ..Default::default()
+    }];
+    let mut out = declared_gaps(conn, &own, vis)?;
+    out.extend(publisher_files(conn, rows, &own, vis)?);
+    out.extend(older_graph(conn));
+    Ok(out)
+}
+
+/// Why the repositories that depend on `repo`, with `refs`, may not be all.
+pub(crate) fn dependents_gaps(
+    conn: &Connection,
+    repo: &str,
+    refs: &HashSet<(String, String)>,
+    vis: &Visible,
+) -> Result<Vec<Skipped>, ToolError> {
+    let own = indirect::Query {
+        refs: Some(refs),
+        include_nonprimary: true,
+        ..Default::default()
+    };
+    let f = Filters {
+        limit: usize::MAX,
+        include_nonprimary: true,
+        include_transitive: false,
+        include_internal: false,
+        scopes: Vec::new(),
+    };
+    let published = query::publishes(conn, repo, &f, vis)
+        .map_err(|_| crate::oplog::internal_at("deps.published", "deps_store"))?;
+    let others: Vec<indirect::Query<'_>> = ecosystems_of(&published.results)
+        .into_iter()
+        .map(|e| indirect::Query {
+            ecosystem: Some(e),
+            include_nonprimary: true,
+            ..Default::default()
+        })
+        .collect();
+    // Its own manifests say what it publishes, those of the others who uses
+    // it.
+    let all: Vec<indirect::Query<'_>> = std::iter::once(own).chain(others.clone()).collect();
+    let mut out: Vec<Skipped> = Vec::new();
+    out.extend(unread_files(conn, &all, vis, None)?);
+    out.extend(name_files(conn, &[own], None, vis)?);
+    out.extend(computed_files(conn, &others, vis, None)?);
+    out.extend(parent_files(conn, &others, vis, None)?);
+    out.extend(older_graph(conn));
+    Ok(out)
+}
+
+/// The ecosystems that `published` is in.
+fn ecosystems_of(published: &[query::PublicationOut]) -> BTreeSet<Ecosystem> {
+    published
+        .iter()
+        .filter_map(|p| p.coordinate.split_once(':')?.0.parse().ok())
+        .collect()
+}
+
+/// The `computed_name` shortfall: the projects `queries` cover whose name
+/// only the build knows ([`manifests::unnamed`]), so that what they publish
+/// has no row, or a wrong one; with `asked`, those that may publish one of
+/// these packages. `None` on the frozen deps arms.
+fn name_skip(
+    core: &Core,
+    conn: &Connection,
+    queries: &[indirect::Query<'_>],
+    asked: Option<&manifests::Names>,
+    vis: &Visible,
+) -> Result<Option<Skipped>, ToolError> {
+    if core.toolset().arm().is_frozen_deps() {
+        return Ok(None);
+    }
+    name_files(conn, queries, asked, vis)
+}
+
+fn name_files(
+    conn: &Connection,
+    queries: &[indirect::Query<'_>],
+    asked: Option<&manifests::Names>,
+    vis: &Visible,
+) -> Result<Option<Skipped>, ToolError> {
+    let u = manifests::unnamed(conn, queries, asked, vis)
+        .map_err(|_| crate::oplog::internal_at("deps.unnamed", "deps_store"))?;
+    Ok(files_skip(
+        "computed_name",
+        "file(s)",
+        "have a project name that only the build knows, so the package they publish has no row \
+         here or one under another name; read the files",
+        &u,
+        None,
+    ))
+}
+
+/// The `publisher_not_read` shortfall of the edges in `rows` that read
+/// `external`: a visible repository may publish the package and not be known
+/// for it, because its manifest was not read or has a computed name. `own`
+/// covers the files that the answer names already.
+fn publisher_skip(
+    core: &Core,
+    conn: &Connection,
+    rows: &[query::EdgeOut],
+    own: &[indirect::Query<'_>],
+    vis: &Visible,
+) -> Result<Option<Skipped>, ToolError> {
+    if core.toolset().arm().is_frozen_deps() {
+        return Ok(None);
+    }
+    publisher_files(conn, rows, own, vis)
+}
+
+fn publisher_files(
+    conn: &Connection,
+    rows: &[query::EdgeOut],
+    own: &[indirect::Query<'_>],
+    vis: &Visible,
+) -> Result<Option<Skipped>, ToolError> {
+    let external: Vec<Coordinate> = rows
+        .iter()
+        .filter(|r| r.resolution.kind == "external")
+        .filter_map(|r| {
+            let (e, name) = r.coordinate.split_once(':')?;
+            Some(Coordinate::new(e.parse().ok()?, name))
+        })
+        .filter(|c| c.ecosystem != Ecosystem::GitSubmodule)
+        .collect();
+    let ecosystems: BTreeSet<Ecosystem> = external.iter().map(|c| c.ecosystem).collect();
+    let asked = manifests::Names::from_iter(&external);
+    let queries: Vec<indirect::Query<'_>> = ecosystems
+        .into_iter()
+        .map(|e| indirect::Query {
+            ecosystem: Some(e),
+            ..Default::default()
+        })
+        .collect();
+    let find = || -> anyhow::Result<manifests::UnreadManifests> {
+        let mut u = manifests::unread(conn, &queries, vis)?;
+        let named = manifests::unread(conn, own, vis)?;
+        u.files.retain(|k, _| !named.files.contains_key(k));
+        u.files
+            .extend(manifests::unnamed(conn, &queries, Some(&asked), vis)?.files);
+        Ok(u)
+    };
+    let u = find().map_err(|_| crate::oplog::internal_at("deps.publishers", "deps_store"))?;
+    Ok(files_skip(
+        "publisher_not_read",
+        "manifest(s)",
+        "could not be read in full or have a computed name; a package shown as external may be \
+         published there, read the files",
+        &u,
+        None,
+    ))
+}
+
+/// The `build_fact_missing` shortfall of `lf_deps_build_facts`: declarations
+/// that have a row and no fact ([`manifests::without_fact`]). `None` on the
+/// frozen deps arms.
+fn fact_skip(
+    core: &Core,
+    conn: &Connection,
+    at: (&str, &str),
+    q: &indirect::Query<'_>,
+    coordinate: Option<&lanternfish_deps::Coordinate>,
+    vis: &Visible,
+) -> Result<Option<Skipped>, ToolError> {
+    if core.toolset().arm().is_frozen_deps() {
+        return Ok(None);
+    }
+    let u = manifests::without_fact(conn, at, q, coordinate, vis)
+        .map_err(|_| crate::oplog::internal_at("deps.without_fact", "deps_store"))?;
+    Ok(files_skip(
+        "build_fact_missing",
+        "file(s)",
+        "declare dependencies that have no build fact here (a platform, a convention plugin, a \
+         block for other projects, a tool of the build); lf_deps_dependencies lists them, or read \
+         the files",
+        &u,
+        Some(at),
+    ))
+}
+
+/// The `dep_graph_outdated` shortfall: the graph was built by an older
+/// version, which did not note every file it could not read. It says the
+/// same to every caller. `None` on the frozen deps arms.
+fn outdated_skip(core: &Core, conn: &Connection) -> Option<Skipped> {
+    if core.toolset().arm().is_frozen_deps() {
+        return None;
+    }
+    older_graph(conn)
+}
+
+fn older_graph(conn: &Connection) -> Option<Skipped> {
+    let current = lanternfish_deps::facts::store::is_current(conn);
+    (!current).then(dep_graph_outdated_skip)
+}
+
+/// The entry itself, for any tool that reads the graph.
+pub(crate) fn dep_graph_outdated_skip() -> Skipped {
+    Skipped::new(
+        "dep_graph_outdated",
+        SkipScope::default(),
+        "search_code",
+        "the dependency graph was built by an older version and may miss declarations without \
+         saying so; the operator has to rebuild it with lanternfish-deps build, until then search \
+         the manifests with search_code"
+            .into(),
+    )
+}
+
+/// Most characters of what is said of one file beside its name.
+const MAX_ABOUT_CHARS: usize = 200;
+
+/// Most bytes of file names in one entry; the first one is always named.
+const MAX_NAMED_BYTES: usize = 1 << 10;
+
+/// One `skipped[]` entry over `u.files`: how many, of which ecosystems, and
+/// the first of them by repo, ref and path. With no `scope` it has the one
+/// of the files, when they share it. `None` for no file.
+fn files_skip(
+    reason: &'static str,
+    noun: &str,
+    why: &str,
+    u: &manifests::UnreadManifests,
+    scope: Option<(&str, &str)>,
+) -> Option<Skipped> {
+    let ((repo, rf, _), _) = u.files.first_key_value()?;
+    let one = u.files.keys().all(|(r, n, _)| (r, n) == (repo, rf));
+    let scope = scope.or(one.then_some((repo.as_str(), rf.as_str())));
+    let per: Vec<String> = u
+        .by_ecosystem()
+        .iter()
+        .map(|(e, n)| format!("{e} {n}"))
+        .collect();
+    let mut named = String::new();
+    let mut left = u.files.len();
+    // A path is repository content: it stays on its line.
+    let line = |s: &str| -> String {
+        s.chars()
+            .flat_map(|c| match c.is_control() {
+                true => c.escape_default().collect::<Vec<_>>(),
+                false => vec![c],
+            })
+            .collect()
+    };
+    for key in u.files.keys() {
+        let (r, n, p) = key;
+        let mut at = line(&query::cite(r, n, p, None));
+        if let Some(about) = u.about.get(key) {
+            // So is a coordinate, and nothing says how long it is.
+            let short: String = about.chars().take(MAX_ABOUT_CHARS).collect();
+            let more = if short.len() < about.len() { "..." } else { "" };
+            at.push_str(&format!(" ({}{more})", line(&short)));
+        }
+        if !named.is_empty() {
+            if named.len() + at.len() > MAX_NAMED_BYTES {
+                break;
+            }
+            named.push_str(", ");
+        }
+        named.push_str(&at);
+        left -= 1;
+    }
+    if left > 0 {
+        named.push_str(&format!(" and {left} more"));
+    }
+    let mut sk = Skipped::new(
+        reason,
+        SkipScope {
+            repo: scope.map(|s| s.0.to_string()),
+            ref_name: scope.map(|s| s.1.to_string()),
+        },
+        "search_code",
+        format!(
+            "{} {noun} ({}) {why}: {named}",
+            u.files.len(),
+            per.join(", ")
+        ),
+    );
+    sk.count = Some(u.files.len() as u64);
+    Some(sk)
+}
+
 fn parse<T: serde::de::DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
     let v = match args {
         Value::Null => json!({}),
@@ -1040,13 +1484,22 @@ pub(crate) fn graph(
                     include_nonprimary: f.include_nonprimary,
                     ..Default::default()
                 };
-                let short = match f.include_transitive {
+                let ask = f.include_transitive;
+                let short = match ask {
                     true => indirect_skip(core, conn, &q, &vis, None)?,
                     false => None,
                 };
-                Ok((out, short))
+                let files = manifest_skip(core, conn, &[q], &vis, None, ask)?;
+                let computed = computed_skip(core, conn, &[q], &vis, None, ask)?;
+                let parents = parent_skip(core, conn, &[q], &vis, None, ask)?;
+                let all = short
+                    .into_iter()
+                    .chain(files)
+                    .chain(computed)
+                    .chain(parents);
+                Ok((out, all.collect::<Vec<_>>()))
             })?;
-            incomplete |= short.is_some();
+            incomplete |= !short.is_empty();
             skipped.extend(short);
             let t = out.truncated;
             (to_value(&out)?, t, false, &["results"], owned)
@@ -1078,13 +1531,23 @@ pub(crate) fn graph(
                     include_nonprimary: f.include_nonprimary,
                     ..Default::default()
                 };
-                let short = match f.include_transitive {
+                let ask = f.include_transitive;
+                let short = match ask {
                     true => indirect_skip(core, conn, &q, &vis, None)?,
                     false => None,
                 };
-                Ok((out, short))
+                let files = manifest_skip(core, conn, &[q], &vis, None, ask)?;
+                let computed = computed_skip(core, conn, &[q], &vis, None, ask)?;
+                let parents = parent_skip(core, conn, &[q], &vis, None, ask)?;
+                let all = short
+                    .into_iter()
+                    .chain(files)
+                    .chain(computed)
+                    .chain(parents)
+                    .chain(publisher_skip(core, conn, &out.results, &[q], &vis)?);
+                Ok((out, all.collect::<Vec<_>>()))
             })?;
-            incomplete |= short.is_some();
+            incomplete |= !short.is_empty();
             skipped.extend(short);
             let t = out.truncated;
             (to_value(&out)?, t, false, &["results"], owned)
@@ -1103,8 +1566,40 @@ pub(crate) fn graph(
             let id = ctx.repo_name(&repo).to_string();
             let vis = visible(ctx);
             from_graph = true;
-            let out =
-                db.with(|conn| query::publishes(conn, &id, &f, &vis).map_err(graph_err(&id)))?;
+            let refs: HashSet<(String, String)> = ctx
+                .visible_refs(&repo)
+                .iter()
+                .map(|rf| (id.clone(), ctx.ref_name(rf).1.to_string()))
+                .collect();
+            let (out, files) =
+                db.with(|conn| {
+                    let out = query::publishes(conn, &id, &f, &vis).map_err(graph_err(&id))?;
+                    // Its own manifests say what it publishes; those of every
+                    // repo in the same ecosystems, who depends on it.
+                    let mut queries = vec![indirect::Query {
+                        refs: Some(&refs),
+                        include_nonprimary: f.include_nonprimary,
+                        ..Default::default()
+                    }];
+                    queries.extend(ecosystems_of(&out.results).into_iter().map(|e| {
+                        indirect::Query {
+                            ecosystem: Some(e),
+                            include_nonprimary: f.include_nonprimary,
+                            ..Default::default()
+                        }
+                    }));
+                    let files = manifest_skip(core, conn, &queries, &vis, None, false)?;
+                    // What it publishes does not rest on what it depends on.
+                    let others = queries.get(1..).unwrap_or_default();
+                    let computed = computed_skip(core, conn, others, &vis, None, false)?;
+                    let parents = parent_skip(core, conn, others, &vis, None, false)?;
+                    let own = queries.get(..1).unwrap_or_default();
+                    let names = name_skip(core, conn, own, None, &vis)?;
+                    let all = files.into_iter().chain(names).chain(computed);
+                    Ok((out, all.chain(parents).collect::<Vec<_>>()))
+                })?;
+            incomplete |= !files.is_empty();
+            skipped.extend(files);
             // The counts leave out every indirect row, whatever the graph
             // holds, so a call that asks for them is always told.
             if f.include_transitive && !core.toolset().arm().is_frozen_deps() {
@@ -1137,10 +1632,25 @@ pub(crate) fn graph(
                 .ok_or_else(|| crate::oplog::internal_at("deps.snapshot", "invariant"))?;
             let vis = visible(ctx);
             from_graph = true;
-            let out = db.with(|conn| {
-                query::resolve(conn, &c, &vis)
-                    .map_err(|_| crate::oplog::internal_at("deps.resolve", "deps_store"))
+            let (out, files) = db.with(|conn| {
+                let out = query::resolve(conn, &c, &vis)
+                    .map_err(|_| crate::oplog::internal_at("deps.resolve", "deps_store"))?;
+                // A publisher whose manifest was not read is not found.
+                let q = indirect::Query {
+                    ecosystem: Some(c.ecosystem),
+                    ..Default::default()
+                };
+                let files = manifest_skip(core, conn, &[q], &vis, None, false)?;
+                // How many repositories depend on it rests on these.
+                let computed = computed_skip(core, conn, &[q], &vis, None, false)?;
+                let parents = parent_skip(core, conn, &[q], &vis, None, false)?;
+                let asked = manifests::Names::from_iter([&c]);
+                let names = name_skip(core, conn, &[q], Some(&asked), &vis)?;
+                let all = files.into_iter().chain(names).chain(computed);
+                Ok((out, all.chain(parents).collect::<Vec<_>>()))
             })?;
+            incomplete |= !files.is_empty();
+            skipped.extend(files);
             (
                 to_value(&out)?,
                 false,
@@ -1244,13 +1754,26 @@ pub(crate) fn graph(
                     module: ff.module.as_deref(),
                     include_nonprimary: ff.include_nonprimary,
                 };
-                let short = match ff.include_lock_only {
-                    true => indirect_skip(core, conn, &q, &vis, Some((&id, &ref_name)))?,
+                let ask = ff.include_lock_only;
+                let at = Some((id.as_str(), ref_name.as_str()));
+                let short = match ask {
+                    true => indirect_skip(core, conn, &q, &vis, at)?,
                     false => None,
                 };
-                Ok((out, short))
+                let files = manifest_skip(core, conn, &[q], &vis, at, ask)?;
+                let computed = computed_skip(core, conn, &[q], &vis, at, ask)?;
+                let parents = parent_skip(core, conn, &[q], &vis, at, ask)?;
+                let here = (id.as_str(), ref_name.as_str());
+                let facts = fact_skip(core, conn, here, &q, ff.coordinate.as_ref(), &vis)?;
+                let all = short
+                    .into_iter()
+                    .chain(files)
+                    .chain(computed)
+                    .chain(parents)
+                    .chain(facts);
+                Ok((out, all.collect::<Vec<_>>()))
             })?;
-            incomplete |= short.is_some();
+            incomplete |= !short.is_empty();
             skipped.extend(short);
             let t = out.truncated;
             (to_value(&out)?, t, false, &["results", "pins"], owned)
@@ -1318,13 +1841,22 @@ pub(crate) fn graph(
                     module: None,
                     include_nonprimary: rf.include_nonprimary,
                 };
-                let short = match rf.include_lock_only {
+                let ask = rf.include_lock_only;
+                let short = match ask {
                     true => indirect_skip(core, conn, &q, &vis, None)?,
                     false => None,
                 };
-                Ok((out, short))
+                let files = manifest_skip(core, conn, &[q], &vis, None, ask)?;
+                let computed = computed_skip(core, conn, &[q], &vis, None, ask)?;
+                let parents = parent_skip(core, conn, &[q], &vis, None, ask)?;
+                let all = short
+                    .into_iter()
+                    .chain(files)
+                    .chain(computed)
+                    .chain(parents);
+                Ok((out, all.collect::<Vec<_>>()))
             })?;
-            incomplete |= short.is_some();
+            incomplete |= !short.is_empty();
             skipped.extend(short);
             if out.unresolved_total > 0 {
                 incomplete = true;
@@ -1352,6 +1884,10 @@ pub(crate) fn graph(
             || core.toolset().arm().is_frozen_deps(),
         "A7: a live union/followup arm would count no_dep_graph twice"
     );
+    if let Some(old) = db.with(|conn| Ok(outdated_skip(core, conn)))? {
+        incomplete = true;
+        skipped.push(old);
+    }
     if from_graph && !core.toolset().arm().is_frozen_deps() {
         let ctx = pinned
             .or(owned.as_ref())

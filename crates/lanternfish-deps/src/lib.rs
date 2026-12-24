@@ -21,10 +21,13 @@
 
 pub mod audit;
 pub mod facts;
+mod folders;
 pub mod gitlink;
+mod globs;
 pub mod gomod_cargo;
 pub mod js;
 pub mod jvm;
+mod members;
 pub mod model;
 mod nuget_published;
 pub mod parser;
@@ -35,11 +38,12 @@ pub mod resolve;
 pub mod stats;
 pub mod store;
 pub mod version;
+mod work;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};
-use lanternfish_core::{GitRepo, Manifest, RefEntry, RepoEntry};
+use lanternfish_core::{GitRepo, Manifest, RefEntry, RepoEntry, TreeEntry};
 
 pub use model::{
     BasisFact, BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode,
@@ -47,9 +51,12 @@ pub use model::{
     PublishedForm, PublishedHow, Resolution, Scope, Severity, SnapshotId, name_error,
 };
 pub use parser::{
-    EcosystemParser, FileKind, FileRequest, Gitlink, Limits, ParseInput, ParseOutput, ParserGroup,
-    SourceFile, classify_role, select_files,
+    EcosystemParser, FileKind, FileRequest, Gitlink, Limits, NeverIndexContent, ParseInput,
+    ParseOutput, ParserGroup, Selection, SourceFile, classify_role, select_files,
 };
+
+use facts::locks::{LockCaps, LockContent, LockReason};
+use facts::store::LockSink;
 
 /// One instance of every parser group, in a fixed order.
 pub fn default_parsers() -> Vec<Box<dyn EcosystemParser>> {
@@ -81,6 +88,107 @@ pub struct SnapshotResult {
     /// Build-fact input (design build-facts §7, phase 1.5), resolved
     /// corpus-wide when the graph is written.
     pub facts: facts::FactsInput,
+}
+
+/// What an extraction is told beside the manifest.
+#[derive(Debug, Clone)]
+pub struct ExtractOptions {
+    /// Caps on files.
+    pub limits: Limits,
+    /// Most lockfile edges per snapshot ([`LockCaps::snapshot_edges`]). The
+    /// other caps on lockfiles are fixed.
+    pub snapshot_edges: usize,
+    /// Lockfiles that must not be read.
+    pub never_index_content: NeverIndexContent,
+}
+
+impl Default for ExtractOptions {
+    fn default() -> Self {
+        ExtractOptions {
+            limits: Limits::DEFAULT,
+            snapshot_edges: LockCaps::DEFAULT.snapshot_edges,
+            never_index_content: NeverIndexContent::default(),
+        }
+    }
+}
+
+impl ExtractOptions {
+    fn with_limits(limits: &Limits) -> Self {
+        ExtractOptions {
+            limits: *limits,
+            ..ExtractOptions::default()
+        }
+    }
+}
+
+/// Make the lockfiles in a parser group's output exactly those it was
+/// given: one that no reader took is not read, and an occurrence that names
+/// another file or blob does not count.
+fn own_locks(files: &[SourceFile], out: &mut ParseOutput) {
+    let mut given: HashMap<&str, (&SourceFile, facts::locks::LockFormat, LockReason)> = files
+        .iter()
+        .filter_map(|f| {
+            let (format, why) = parser::lock_format(&f.path)?;
+            Some((f.path.as_str(), (f, format, why)))
+        })
+        .collect();
+    out.locks.retain(|l| {
+        given
+            .get(l.path.as_str())
+            .is_some_and(|(f, format, _)| f.blob_oid == l.blob_oid && *format == l.format)
+    });
+    for l in &out.locks {
+        given.remove(l.path.as_str());
+    }
+    let mut unread: Vec<_> = given
+        .into_values()
+        .filter_map(|(f, _, why)| parser::unread_lock(&f.path, &f.blob_oid, why))
+        .collect();
+    unread.sort_by(|a, b| a.path.cmp(&b.path));
+    out.locks.extend(unread);
+}
+
+/// See [`ParseInput::unread`].
+fn unread_of<'p>(
+    group: ParserGroup,
+    entries: &[TreeEntry],
+    given: impl IntoIterator<Item = &'p str>,
+) -> Vec<String> {
+    parser::unread_manifests(group, entries, given)
+}
+
+/// Move the graphs of a parser group's output into the database. Without a
+/// sink they stay in memory, which is fine for a small corpus.
+fn store_locks(out: &mut ParseOutput, sink: Option<&mut LockSink<'_>>) -> Result<()> {
+    let Some(sink) = sink else { return Ok(()) };
+    for l in &mut out.locks {
+        if let LockContent::Graph(g) = &l.content {
+            l.content = sink.store(&l.blob_oid, g)?;
+        }
+    }
+    Ok(())
+}
+
+/// Take a parser group's lockfiles out of what is left of the snapshot's
+/// edge budget, in path order. Each counts in full, whether or not its
+/// content was stored before: the budget must not depend on what other
+/// snapshots hold. One that does not fit is not read here and uses up
+/// nothing. `out` is this snapshot's own copy, never the cached one.
+fn charge_edges(out: &mut ParseOutput, left: &mut u64) {
+    let mut order: Vec<usize> = (0..out.locks.len()).collect();
+    order.sort_by(|a, b| out.locks[*a].path.cmp(&out.locks[*b].path));
+    for i in order {
+        let l = &mut out.locks[i];
+        let edges = match &l.content {
+            LockContent::NotRead => 0,
+            LockContent::Graph(g) => g.edges.len() as u64,
+            LockContent::Stored { edges, .. } => *edges,
+        };
+        match left.checked_sub(edges) {
+            Some(rest) => *left = rest,
+            None => l.drop_content(LockReason::SnapshotBudget),
+        }
+    }
 }
 
 /// Read the files only the facts pass wants ([`facts::extra_paths`]);
@@ -150,13 +258,16 @@ pub(crate) fn snapshot_from_files(snapshot: &SnapshotId, spec: &[(&str, &str)]) 
             .collect();
         files.sort_by(|a, b| a.path.cmp(&b.path));
         files_read.insert(parser.group(), files.len());
-        let out = parser.parse(&ParseInput {
+        let mut out = parser.parse(&ParseInput {
             snapshot,
             files: &files,
+            unread: &[],
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "https://example.test/x.git",
             limits: &limits,
         });
+        own_locks(&files, &mut out);
         if parser.group() == ParserGroup::Jvm {
             jvm_files.extend(files.iter().cloned());
         }
@@ -177,6 +288,13 @@ pub(crate) fn snapshot_from_files(snapshot: &SnapshotId, spec: &[(&str, &str)]) 
             eco.extend(eco_piece(&files, extras, &out));
         }
         output.extend(out);
+    }
+    for (p, t) in spec {
+        if let Some((_, why)) = parser::lock_format(p)
+            && !output.locks.iter().any(|l| l.path == *p)
+        {
+            output.locks.extend(parser::unread_lock(p, &oid(p, t), why));
+        }
     }
     let mut facts = facts_input(snapshot, &jvm_files, Vec::new(), &limits);
     let pairs: Vec<(String, String)> = spec
@@ -240,6 +358,23 @@ pub fn extract_snapshot(
     parsers: &[&dyn EcosystemParser],
     limits: &Limits,
 ) -> Result<SnapshotResult> {
+    extract_fresh(
+        repo,
+        rf,
+        parsers,
+        &ExtractOptions::with_limits(limits),
+        None,
+    )
+}
+
+fn extract_fresh(
+    repo: &RepoEntry,
+    rf: &RefEntry,
+    parsers: &[&dyn EcosystemParser],
+    opts: &ExtractOptions,
+    mut sink: Option<&mut LockSink<'_>>,
+) -> Result<SnapshotResult> {
+    let limits = &opts.limits;
     let snapshot = SnapshotId {
         repo_id: repo.repo_id.clone(),
         ref_name: rf.name.clone(),
@@ -250,8 +385,13 @@ pub fn extract_snapshot(
     let entries = git
         .ls_tree(&rf.root_tree)
         .with_context(|| format!("ls-tree {} {}", repo.repo_id, rf.root_tree))?;
-    let (selected, mut diagnostics) = select_files(&entries, parsers, limits);
+    let Selection {
+        selected,
+        mut diagnostics,
+        mut locks,
+    } = select_files(&entries, parsers, limits, &opts.never_index_content);
     let links = parser::gitlinks(&entries);
+    let symlinks = parser::symlinks(&entries);
 
     let mut per_parser: Vec<Vec<SourceFile>> = vec![Vec::new(); parsers.len()];
     let mut bytes_read = 0u64;
@@ -266,6 +406,12 @@ pub fn extract_snapshot(
                         || bytes_read.saturating_add(bytes.len() as u64)
                             > limits.max_snapshot_bytes =>
                 {
+                    let why = if bytes.len() as u64 > limits.cap(sel.kind) {
+                        LockReason::SizeCap
+                    } else {
+                        LockReason::SnapshotBudget
+                    };
+                    locks.extend(parser::unread_lock(&sel.path, &sel.blob_oid, why));
                     diagnostics.push(Diagnostic {
                         provenance: Provenance {
                             path: sel.path,
@@ -293,16 +439,23 @@ pub fn extract_snapshot(
                         bytes,
                     })
                 }
-                None => diagnostics.push(Diagnostic {
-                    provenance: Provenance {
-                        path: sel.path,
-                        line: None,
-                        blob_oid: sel.blob_oid,
-                    },
-                    severity: Severity::Warn,
-                    code: DiagCode::MissingBlob,
-                    message: "blob listed in the tree is missing from the mirror".into(),
-                }),
+                None => {
+                    locks.extend(parser::unread_lock(
+                        &sel.path,
+                        &sel.blob_oid,
+                        LockReason::MissingBlob,
+                    ));
+                    diagnostics.push(Diagnostic {
+                        provenance: Provenance {
+                            path: sel.path,
+                            line: None,
+                            blob_oid: sel.blob_oid,
+                        },
+                        severity: Severity::Warn,
+                        code: DiagCode::MissingBlob,
+                        message: "blob listed in the tree is missing from the mirror".into(),
+                    });
+                }
             }
         }
     }
@@ -315,22 +468,31 @@ pub fn extract_snapshot(
         .collect();
     let extras = read_fact_extras(&git, &facts::extra_paths(&entries, limits), limits)?;
     let mut facts = facts_input(&snapshot, &jvm_files, extras, limits);
-    let eco_extras = facts::eco::extra_paths(&entries, limits);
+    let (eco_extras, excluded) =
+        facts::eco::extra_paths(&entries, limits, &opts.never_index_content);
+    diagnostics.extend(excluded);
+    let mut edges_left = opts.snapshot_edges as u64;
 
     let mut output = ParseOutput {
         diagnostics,
+        locks,
         ..ParseOutput::default()
     };
     let mut files_read = BTreeMap::new();
     for (parser, files) in parsers.iter().zip(per_parser) {
         files_read.insert(parser.group(), files.len());
-        let out = parser.parse(&ParseInput {
+        let unread = unread_of(parser.group(), &entries, files.iter().map(|f| &f.path[..]));
+        let mut out = parser.parse(&ParseInput {
             snapshot: &snapshot,
             files: &files,
+            unread: &unread,
             gitlinks: &links,
+            symlinks: &symlinks,
             superproject_url: &repo.clone_url,
             limits,
         });
+        own_locks(&files, &mut out);
+        store_locks(&mut out, sink.as_deref_mut())?;
         if eco_group(parser.group()) {
             let ex = if parser.group() == ParserGroup::GoCargo {
                 read_fact_extras(&git, &eco_extras, limits)?
@@ -339,6 +501,7 @@ pub fn extract_snapshot(
             };
             facts.eco.extend(eco_piece(&files, ex, &out));
         }
+        charge_edges(&mut out, &mut edges_left);
         output.extend(out);
     }
     facts.eco.unparsed = facts::eco::unparsed_locks(&entries);
@@ -383,17 +546,20 @@ pub struct ExtractStats {
 
 /// Caches for extracting many refs of the same repos: a parser group's
 /// output is reused whenever the same repo hands it the same files (same
-/// paths, blobs and size classes) and the same gitlinks. Parsers read
+/// paths, blobs and size classes), the same gitlinks and the same symlinks. Parsers read
 /// several files together (Maven parents, Gradle catalogs, workspaces), so
 /// the unit of reuse is the group's whole input, not a single blob; within
 /// it each blob is read at most once.
+///
+/// The inputs are kept as hashes of a fixed size: they name every link of the
+/// tree, and there is one for each ref that differs in any of them.
 #[derive(Debug, Default)]
 pub struct ExtractCache {
-    parses: HashMap<String, ParseOutput>,
+    parses: HashMap<blake3::Hash, ParseOutput>,
     /// Build-fact inputs by the JVM group's key plus the facts-only extras.
-    facts: HashMap<String, facts::FactsInput>,
+    facts: HashMap<blake3::Hash, facts::FactsInput>,
     /// Lockfile-ecosystem summaries by group key plus the group's extras.
-    eco: HashMap<String, facts::eco::EcoInput>,
+    eco: HashMap<blake3::Hash, facts::eco::EcoInput>,
     parsed_blobs: HashSet<(String, String)>,
     /// Running counts.
     pub stats: ExtractStats,
@@ -402,34 +568,78 @@ pub struct ExtractCache {
     pub verify_every: u64,
 }
 
+/// Hashes the parts of a cache key. Each text goes in after its length and
+/// each list after the number of its items, so no two inputs give the same
+/// bytes, whatever is in a path.
+struct KeyHasher(blake3::Hasher);
+
+impl KeyHasher {
+    fn new() -> Self {
+        KeyHasher(blake3::Hasher::new())
+    }
+
+    fn number(&mut self, n: usize) {
+        self.0.update(&(n as u64).to_le_bytes());
+    }
+
+    fn text(&mut self, s: &str) {
+        self.number(s.len());
+        self.0.update(s.as_bytes());
+    }
+
+    fn finish(&self) -> blake3::Hash {
+        self.0.finalize()
+    }
+}
+
 /// The cache key of one parser group's input in one repo.
 fn group_key(
     repo: &str,
     group: ParserGroup,
     files: &[&parser::Selected],
+    unread: &[String],
     links: &[Gitlink],
-) -> String {
-    let mut k = format!("{repo}\0{group:?}");
+    symlinks: &[String],
+) -> blake3::Hash {
+    let mut k = KeyHasher::new();
+    k.text(repo);
+    k.text(&format!("{group:?}"));
+    k.number(files.len());
     for f in files {
-        k.push('\0');
-        k.push_str(&f.path);
-        k.push('\x01');
-        k.push_str(&f.blob_oid);
-        k.push('\x01');
-        k.push(if f.kind == FileKind::Lockfile {
-            'l'
-        } else {
-            'm'
+        k.text(&f.path);
+        k.text(&f.blob_oid);
+        k.text(match f.kind {
+            FileKind::Lockfile => "l",
+            FileKind::Manifest => "m",
         });
     }
-    k.push_str("\0links");
-    for l in links {
-        k.push('\0');
-        k.push_str(&l.path);
-        k.push('\x01');
-        k.push_str(&l.commit);
+    k.number(unread.len());
+    for path in unread {
+        k.text(path);
     }
-    k
+    k.number(links.len());
+    for l in links {
+        k.text(&l.path);
+        k.text(&l.commit);
+    }
+    k.number(symlinks.len());
+    for l in symlinks {
+        k.text(l);
+    }
+    k.finish()
+}
+
+/// `group`, the key of a parser group's input, with the `(path, blob)` of
+/// the files that only the facts pass reads.
+fn key_with_extras(group: &blake3::Hash, extras: &[(String, String)]) -> blake3::Hash {
+    let mut k = KeyHasher::new();
+    k.0.update(group.as_bytes());
+    k.number(extras.len());
+    for (path, oid) in extras {
+        k.text(path);
+        k.text(oid);
+    }
+    k.finish()
 }
 
 /// [`extract_snapshot`] through an [`ExtractCache`]: the same result, but a
@@ -445,6 +655,25 @@ pub fn extract_snapshot_cached(
     limits: &Limits,
     cache: &mut ExtractCache,
 ) -> Result<SnapshotResult> {
+    extract_cached(
+        repo,
+        rf,
+        parsers,
+        &ExtractOptions::with_limits(limits),
+        cache,
+        None,
+    )
+}
+
+fn extract_cached(
+    repo: &RepoEntry,
+    rf: &RefEntry,
+    parsers: &[&dyn EcosystemParser],
+    opts: &ExtractOptions,
+    cache: &mut ExtractCache,
+    mut sink: Option<&mut LockSink<'_>>,
+) -> Result<SnapshotResult> {
+    let limits = &opts.limits;
     cache.stats.snapshots += 1;
     let snapshot = SnapshotId {
         repo_id: repo.repo_id.clone(),
@@ -456,8 +685,16 @@ pub fn extract_snapshot_cached(
     let entries = git
         .ls_tree(&rf.root_tree)
         .with_context(|| format!("ls-tree {} {}", repo.repo_id, rf.root_tree))?;
-    let (selected, mut diagnostics) = select_files(&entries, parsers, limits);
+    let Selection {
+        selected,
+        mut diagnostics,
+        mut locks,
+    } = select_files(&entries, parsers, limits, &opts.never_index_content);
+    let (eco_extras, excluded) =
+        facts::eco::extra_paths(&entries, limits, &opts.never_index_content);
+    diagnostics.extend(excluded);
     let links = parser::gitlinks(&entries);
+    let symlinks = parser::symlinks(&entries);
     let size_of: HashMap<&str, u64> = entries
         .iter()
         .filter_map(|e| Some((e.path_str()?, e.size.unwrap_or(0))))
@@ -473,6 +710,12 @@ pub fn extract_snapshot_cached(
         if size > limits.cap(sel.kind)
             || bytes_read.saturating_add(size) > limits.max_snapshot_bytes
         {
+            let why = if size > limits.cap(sel.kind) {
+                LockReason::SizeCap
+            } else {
+                LockReason::SnapshotBudget
+            };
+            locks.extend(parser::unread_lock(&sel.path, &sel.blob_oid, why));
             diagnostics.push(Diagnostic {
                 provenance: Provenance {
                     path: sel.path.clone(),
@@ -497,30 +740,30 @@ pub fn extract_snapshot_cached(
 
     let mut output = ParseOutput {
         diagnostics,
+        locks,
         ..ParseOutput::default()
     };
     let mut files_read = BTreeMap::new();
     let mut reader = None;
     let extras = facts::extra_paths(&entries, limits);
-    let eco_extras = facts::eco::extra_paths(&entries, limits);
+    let mut edges_left = opts.snapshot_edges as u64;
     let mut facts: Option<facts::FactsInput> = None;
     let mut eco = facts::eco::EcoInput::default();
     for (pi, parser) in parsers.iter().enumerate() {
         let files = &kept[pi];
         files_read.insert(parser.group(), files.len());
         cache.stats.naive_group_parses += 1;
-        let key = group_key(&repo.repo_id, parser.group(), files, &links);
+        let unread = unread_of(parser.group(), &entries, files.iter().map(|f| &f.path[..]));
+        let key = group_key(
+            &repo.repo_id,
+            parser.group(),
+            files,
+            &unread,
+            &links,
+            &symlinks,
+        );
         let jvm = parser.group() == ParserGroup::Jvm;
-        let fkey = jvm.then(|| {
-            let mut k = key.clone();
-            for (p, o) in &extras {
-                k.push_str("\0facts\0");
-                k.push_str(p);
-                k.push('\x01');
-                k.push_str(o);
-            }
-            k
-        });
+        let fkey = jvm.then(|| key_with_extras(&key, &extras));
         if let Some(f) = fkey.as_ref().and_then(|k| cache.facts.get(k)) {
             let mut f = f.clone();
             f.rebind(&snapshot);
@@ -532,16 +775,7 @@ pub fn extract_snapshot_cached(
         } else {
             &[]
         };
-        let ekey = is_eco.then(|| {
-            let mut k = key.clone();
-            for (p, o) in group_eco_extras {
-                k.push_str("\0eco\0");
-                k.push_str(p);
-                k.push('\x01');
-                k.push_str(o);
-            }
-            k
-        });
+        let ekey = is_eco.then(|| key_with_extras(&key, group_eco_extras));
         let mut need_eco = false;
         if let Some(ek) = &ekey {
             match cache.eco.get(ek) {
@@ -551,7 +785,9 @@ pub fn extract_snapshot_cached(
         }
         let need_facts = jvm && facts.is_none();
         if let (Some(out), false, false) = (cache.parses.get(&key), need_facts, need_eco) {
-            output.extend(out.clone());
+            let mut out = out.clone();
+            charge_edges(&mut out, &mut edges_left);
+            output.extend(out);
             continue;
         }
         let mut sources = Vec::with_capacity(files.len());
@@ -574,7 +810,7 @@ pub fn extract_snapshot_cached(
                     });
                 }
                 // Missing, or not the listed size: the plain path decides.
-                _ => return extract_snapshot(repo, rf, parsers, limits),
+                _ => return extract_fresh(repo, rf, parsers, opts, sink),
             }
         }
         if let (true, Some(fk)) = (need_facts, fkey) {
@@ -590,12 +826,14 @@ pub fn extract_snapshot_cached(
         };
         if need_facts || need_eco {
             if let Some(out) = cache.parses.get(&key) {
-                if let (true, Some(ek)) = (need_eco, ekey.clone()) {
+                if let (true, Some(ek)) = (need_eco, ekey) {
                     let piece = eco_piece(&sources, eco_ex, out);
                     cache.eco.insert(ek, piece.clone());
                     eco.extend(piece);
                 }
-                output.extend(out.clone());
+                let mut out = out.clone();
+                charge_edges(&mut out, &mut edges_left);
+                output.extend(out);
                 continue;
             }
         }
@@ -610,19 +848,25 @@ pub fn extract_snapshot_cached(
             }
         }
         // The cache key is per repo, so the superproject URL is fixed for it.
-        let out = parser.parse(&ParseInput {
+        let mut out = parser.parse(&ParseInput {
             snapshot: &snapshot,
             files: &sources,
+            unread: &unread,
             gitlinks: &links,
+            symlinks: &symlinks,
             superproject_url: &repo.clone_url,
             limits,
         });
+        own_locks(&sources, &mut out);
+        // Before the cache copies it: a graph must not be held per input.
+        store_locks(&mut out, sink.as_deref_mut())?;
         if let (true, Some(ek)) = (need_eco, ekey) {
             let piece = eco_piece(&sources, eco_ex, &out);
             cache.eco.insert(ek, piece.clone());
             eco.extend(piece);
         }
         cache.parses.insert(key, out.clone());
+        charge_edges(&mut out, &mut edges_left);
         output.extend(out);
     }
     let mut facts = facts.unwrap_or_else(|| facts::FactsInput::empty(&snapshot));
@@ -636,7 +880,7 @@ pub fn extract_snapshot_cached(
         facts,
     };
     if cache.verify_every > 0 && cache.stats.snapshots % cache.verify_every == 0 {
-        let fresh = extract_snapshot(repo, rf, parsers, limits)?;
+        let fresh = extract_fresh(repo, rf, parsers, opts, sink)?;
         anyhow::ensure!(
             fresh.output == result.output
                 && fresh.facts == result.facts
@@ -891,7 +1135,24 @@ pub fn extract_corpus_with(
     only: &[String],
     parsers: &[&dyn EcosystemParser],
     limits: &Limits,
+    all_refs: Option<&mut ExtractCache>,
+    progress: impl FnMut(&str),
+) -> Result<Corpus> {
+    let opts = ExtractOptions::with_limits(limits);
+    extract_corpus_into(manifest, only, parsers, &opts, all_refs, None, progress)
+}
+
+/// [`extract_corpus_with`], told more and with lockfile graphs handed to
+/// `locks` as they are read. The corpus then belongs to that
+/// [`store::GraphWriter`]. Without `locks` it holds every graph itself,
+/// once per snapshot: only for small corpora.
+pub fn extract_corpus_into(
+    manifest: &Manifest,
+    only: &[String],
+    parsers: &[&dyn EcosystemParser],
+    opts: &ExtractOptions,
     mut all_refs: Option<&mut ExtractCache>,
+    mut locks: Option<&mut LockSink<'_>>,
     mut progress: impl FnMut(&str),
 ) -> Result<Corpus> {
     let mut corpus = Corpus::default();
@@ -917,15 +1178,15 @@ pub fn extract_corpus_with(
         }
         corpus.repos.push(meta);
         match all_refs.as_deref_mut() {
-            None => corpus
-                .snapshots
-                .push(extract_snapshot(repo, rf, parsers, limits)?),
+            None => {
+                let s = extract_fresh(repo, rf, parsers, opts, locks.as_deref_mut())?;
+                corpus.snapshots.push(s);
+            }
             Some(cache) => {
                 let rest = repo.refs.iter().filter(|r| r.name != rf.name);
                 for r in std::iter::once(rf).chain(rest) {
-                    corpus
-                        .snapshots
-                        .push(extract_snapshot_cached(repo, r, parsers, limits, cache)?);
+                    let s = extract_cached(repo, r, parsers, opts, cache, locks.as_deref_mut())?;
+                    corpus.snapshots.push(s);
                 }
             }
         }
@@ -1071,6 +1332,173 @@ mod tests {
         assert_eq!(st.naive_group_parses, 20);
         assert_eq!(st.group_parses, 6);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A bare repository whose refs all have the same package.json, `links`
+    /// links and one more link each; the length of the cache in writing after
+    /// all of them were extracted.
+    fn written_cache(links: usize) -> usize {
+        let dir = std::env::temp_dir().join(format!(
+            "lanternfish-deps-cache-links-{links}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut init = lanternfish_core::git::hardened_git();
+        init.args(["init", "-q", "--bare"]).arg(&dir);
+        git_stdout(init).unwrap();
+        let blob = |c: &str| git_in(&dir, &["hash-object", "-w", "--stdin"], c.as_bytes());
+        let (package, target) = (blob("{}"), blob("x"));
+        let link = |name: String| format!("120000 blob {target}\t{name}\0");
+        let many: String = (0..links).map(|i| link(format!("l{i:06}"))).collect();
+        let refs: Vec<RefEntry> = (0..4)
+            .map(|n| {
+                let tree = format!("{many}{}", link(format!("n{n}")));
+                let tree = format!("{tree}100644 blob {package}\tpackage.json\0");
+                let root_tree = git_in(&dir, &["mktree", "-z"], tree.as_bytes());
+                RefEntry {
+                    name: format!("refs/heads/b{n}"),
+                    commit: git_in(&dir, &["commit-tree", &root_tree, "-m", "m"], b""),
+                    root_tree,
+                }
+            })
+            .collect();
+        let repo = RepoEntry {
+            repo_id: "h/app".into(),
+            host: "h".into(),
+            clone_url: "https://h/app".into(),
+            mirror_path: dir.clone(),
+            hash_algo: lanternfish_core::HashAlgo::Sha1,
+            default_branch: "refs/heads/b0".into(),
+            refs: refs.clone(),
+        };
+        let owned = default_parsers();
+        let parsers: Vec<&dyn EcosystemParser> = owned.iter().map(|p| p.as_ref()).collect();
+        let mut cache = ExtractCache::default();
+        for rf in &refs {
+            extract_snapshot_cached(&repo, rf, &parsers, &Limits::DEFAULT, &mut cache).unwrap();
+        }
+        // Each ref has its own entries: a link can change what a parser says.
+        assert_eq!(cache.stats.group_parses, 4 * 5);
+        assert_eq!(cache.parses.len(), 4 * 5);
+        std::fs::remove_dir_all(&dir).unwrap();
+        format!("{cache:?}").len()
+    }
+
+    /// What is kept for a ref does not grow with the links in its tree. The
+    /// cache in writing has all its keys and all that it holds under them.
+    #[test]
+    fn the_cache_does_not_grow_with_the_links_of_a_tree() {
+        let (few, many) = (written_cache(1), written_cache(2000));
+        assert!(many < few + 1000, "{few} and {many}");
+    }
+
+    /// Inputs that differ in one thing alone have different keys.
+    #[test]
+    fn no_two_inputs_share_a_cache_key() {
+        type Input = (
+            Vec<(&'static str, &'static str, FileKind)>,
+            Vec<&'static str>,
+            Vec<(&'static str, &'static str)>,
+            Vec<&'static str>,
+        );
+        let key_in = |repo: &str, group, (files, unread, links, symlinks): &Input| {
+            let files: Vec<parser::Selected> = files
+                .iter()
+                .map(|(path, oid, kind)| parser::Selected {
+                    parser: 0,
+                    path: path.to_string(),
+                    blob_oid: oid.to_string(),
+                    kind: *kind,
+                })
+                .collect();
+            let owned =
+                |all: &[&str]| -> Vec<String> { all.iter().map(|p| p.to_string()).collect() };
+            let links: Vec<Gitlink> = links
+                .iter()
+                .map(|(path, commit)| Gitlink {
+                    path: path.to_string(),
+                    commit: commit.to_string(),
+                })
+                .collect();
+            group_key(
+                repo,
+                group,
+                &files.iter().collect::<Vec<_>>(),
+                &owned(unread),
+                &links,
+                &owned(symlinks),
+            )
+        };
+        let key = |input: &Input| key_in("h/r", ParserGroup::Js, input);
+        use FileKind::{Lockfile, Manifest};
+        let base: Input = (
+            vec![("f", "1", Manifest)],
+            vec!["u"],
+            vec![("g", "2")],
+            vec!["s"],
+        );
+        let with = |change: &dyn Fn(&mut Input)| {
+            let mut input = base.clone();
+            change(&mut input);
+            input
+        };
+        let all: Vec<Input> = vec![
+            base.clone(),
+            with(&|i| i.0[0].0 = "f2"),
+            with(&|i| i.0[0].1 = "12"),
+            with(&|i| i.0[0].2 = Lockfile),
+            with(&|i| i.1[0] = "u2"),
+            with(&|i| i.2[0].0 = "g2"),
+            with(&|i| i.2[0].1 = "22"),
+            with(&|i| i.3[0] = "s2"),
+            // The same path in another list.
+            (vec![], vec!["p"], vec![], vec![]),
+            (vec![], vec![], vec![("p", "")], vec![]),
+            (vec![], vec![], vec![], vec!["p"]),
+            (vec![("p", "", Manifest)], vec![], vec![], vec![]),
+            (vec![], vec![], vec![], vec![]),
+            // One path, or two that read the same when put together.
+            (vec![], vec!["ab"], vec![], vec![]),
+            (vec![], vec!["a", "b"], vec![], vec![]),
+            (vec![], vec!["", "ab"], vec![], vec![]),
+            (vec![], vec!["a"], vec![], vec!["b"]),
+            // Paths with the names of the lists, and with control characters.
+            (vec![], vec!["links", "symlinks"], vec![], vec![]),
+            (vec![], vec![], vec![], vec!["links", "symlinks"]),
+            (vec![], vec!["links", "p\u{1}2"], vec![], vec![]),
+            (vec![], vec![], vec![("p", "2"), ("links", "")], vec![]),
+            (vec![("p\u{1}1", "2", Manifest)], vec![], vec![], vec![]),
+            (vec![("p", "1\u{1}2", Manifest)], vec![], vec![], vec![]),
+        ];
+        for (i, a) in all.iter().enumerate() {
+            assert_eq!(key(a), key(&a.clone()));
+            for b in &all[i + 1..] {
+                assert_ne!(key(a), key(b), "{a:?} and {b:?}");
+            }
+        }
+        assert_ne!(key(&base), key_in("h/r2", ParserGroup::Js, &base));
+        assert_ne!(key(&base), key_in("h/r", ParserGroup::Jvm, &base));
+
+        // The files that only the facts pass reads, in the keys of its maps.
+        let extras = |all: &[(&str, &str)]| {
+            let all: Vec<(String, String)> = all
+                .iter()
+                .map(|(p, o)| (p.to_string(), o.to_string()))
+                .collect();
+            key_with_extras(&key(&base), &all)
+        };
+        let all = [
+            extras(&[]),
+            extras(&[("a", "1")]),
+            extras(&[("b", "1")]),
+            extras(&[("a", "2")]),
+            extras(&[("a1", "")]),
+            extras(&[("a", "1"), ("b", "1")]),
+            key_with_extras(&key(&all[1]), &[]),
+        ];
+        for (i, a) in all.iter().enumerate() {
+            assert!(!all[i + 1..].contains(a), "{i}");
+        }
     }
 
     /// Two refs with the same multi-module Maven tree (a local parent): the

@@ -557,19 +557,41 @@ fn comparator_tokens(s: &str) -> Option<Vec<String>> {
 /// `>1.2` is `>=1.3.0`. PEP 440 pads with zeros instead.
 fn semver_comparator(t: &str, bare_is_caret: bool, partial_bounds: bool) -> Option<Interval> {
     let (op, rest) = split_op(t);
-    let rest = rest.trim();
-    if matches!(rest, "*" | "x" | "X") {
-        return Some(Interval::default());
-    }
+    let mut rest = rest.trim();
     let wildcard = rest.split('.').any(|p| matches!(p, "*" | "x" | "X"));
-    let given = given_parts(rest);
-    if wildcard || (op.is_empty() && !bare_is_caret && given < 3 && given > 0) {
-        // `1.x`, `1.2.*`, or an npm bare partial `1.2`.
+    let stated;
+    if wildcard {
         let p = partial(rest)?;
         if p.is_empty() {
-            return Some(Interval::default());
+            return match op {
+                // Nothing is outside "any version". npm takes that for a
+                // range that allows nothing; Cargo refuses it.
+                "<" | ">" if partial_bounds && !bare_is_caret => Some(Interval {
+                    lo: None,
+                    hi: Some(Bound {
+                        v: Version::parse("0.0.0-0")?,
+                        inclusive: false,
+                    }),
+                }),
+                "<" | ">" => None,
+                _ => Some(Interval::default()),
+            };
         }
-        let hi = bump_upper(&p, p.len() - 1)?;
+        // After an operator, `1.2.*` is the partial version `1.2`.
+        let numbers: Vec<String> = p.iter().map(u64::to_string).collect();
+        stated = numbers.join(".");
+        rest = &stated;
+    }
+    let given = given_parts(rest);
+    let names_all = if wildcard {
+        matches!(op, "" | "=" | "==")
+    } else {
+        op.is_empty() && !bare_is_caret && given < 3 && given > 0
+    };
+    if names_all {
+        // `1.x`, `1.2.*`, or an npm bare partial `1.2`.
+        let p = partial(rest)?;
+        let hi = bump_upper(&p, p.len().checked_sub(1)?)?;
         return Some(Interval::half_open(Version::from_parts(p), hi));
     }
     if partial_bounds && (1..3).contains(&given) && matches!(op, "=" | "==") {
@@ -1039,5 +1061,54 @@ mod tests {
         assert!(!within(Ecosystem::Cargo, "=1.80", "1.81.0"));
         // PEP 440 pads with zeros instead: `<=1` is `<=1.0`.
         assert!(!within(Ecosystem::Pypi, "<=1", "1.0.6"));
+    }
+
+    #[test]
+    fn an_operator_before_a_wildcard_counts() {
+        let within = |e, r: &str, v: &str| {
+            parse_range(e, r)
+                .unwrap_or_else(|| panic!("{r}"))
+                .contains(&Version::parse(v).unwrap_or_else(|| panic!("{v}")))
+        };
+        for e in [Ecosystem::Npm, Ecosystem::Cargo] {
+            for (range, inside, outside) in [
+                ("<2.*", "1.9.9", "2.1.0"),
+                ("<1.2.x", "1.1.9", "1.2.5"),
+                ("<=1.*", "1.5.0", "2.0.0"),
+                (">1.*", "2.0.0", "1.5.0"),
+                (">1.2.*", "1.3.0", "1.2.9"),
+                (">=1.*", "2.5.0", "0.9.0"),
+                ("=1.*", "1.5.0", "2.0.0"),
+                ("^1.2.*", "1.9.0", "1.1.0"),
+                ("^0.2.*", "0.2.9", "0.3.0"),
+                ("^0.*", "0.9.0", "1.0.0"),
+                ("^0.0.*", "0.0.9", "0.1.0"),
+                ("~1.*", "1.9.0", "2.0.0"),
+                ("~1.2.*", "1.2.9", "1.3.0"),
+                ("1.*", "1.9.0", "2.0.0"),
+                (">=1.*, <2.*", "1.9.0", "2.0.0"),
+            ] {
+                assert!(within(e, range, inside), "{e:?} {range} has {inside}");
+                assert!(!within(e, range, outside), "{e:?} {range} lacks {outside}");
+            }
+        }
+        // For npm these allow nothing; Cargo does not take them.
+        for range in [">*", "<x", "> X"] {
+            assert!(!within(Ecosystem::Npm, range, "1.0.0"), "{range}");
+            assert!(!within(Ecosystem::Npm, range, "0.0.0"), "{range}");
+            assert!(parse_range(Ecosystem::Cargo, range).is_none(), "{range}");
+        }
+        for range in [">=*", "<=x", "^*", "~x", "*"] {
+            assert!(within(Ecosystem::Npm, range, "1.0.0"), "{range}");
+        }
+        // PEP 440 pads with zeros here too.
+        assert!(within(Ecosystem::Pypi, ">=3.6.*", "3.9"));
+        assert!(!within(Ecosystem::Pypi, "<3.*", "3.1"));
+        assert!(!within(Ecosystem::Pypi, "<=3.*", "3.1"));
+        // What a tool says of a dependency and the version its source has.
+        let (c, _) = compat(Ecosystem::Npm, Some(">=1.x"), None, Some("2.5.0"));
+        assert_eq!(c, Compat::Satisfies);
+        let (c, _) = compat(Ecosystem::Cargo, Some("<2.*"), None, Some("2.1.0"));
+        assert_eq!(c, Compat::Outside);
     }
 }

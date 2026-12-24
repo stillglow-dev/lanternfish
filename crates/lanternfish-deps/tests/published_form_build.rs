@@ -45,7 +45,9 @@ fn graph(repos: &[RepoSpec<'_>]) -> Connection {
         let input = ParseInput {
             snapshot: &s,
             files: &fs,
+            unread: &[],
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "",
             limits: &limits,
         };

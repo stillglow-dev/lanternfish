@@ -7,29 +7,43 @@
 //! source): the same name can appear under two scopes or two versions); the
 //! query layer folds them.
 
-use std::path::Path;
+use std::fs::File;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, params};
 
 use crate::Corpus;
+use crate::facts::locks::{LockCaps, finish_occurrences};
+use crate::facts::store::{LockSink, LockStore, drop_unused_locks, write_locks};
 use crate::model::Resolution;
 use crate::resolve::{Resolved, Via};
 
 /// Schema version, stored in `meta`. 2: `module.cite_path`. 3:
 /// `dependency.published_{form,how,why}` and `published_basis`
 /// (`serving-incremental.md` §7.7). 4: build-fact tables
-/// (`docs/design/build-facts.md` §5), on top of 3.
-pub const SCHEMA_VERSION: &str = "4";
+/// (`docs/design/build-facts.md` §5), on top of 3. 5: the lockfile tables
+/// (`bf_lock*`) with other columns than the empty ones of 4, and an index of
+/// the unresolved dependencies.
+pub const SCHEMA_VERSION: &str = "5";
 
 /// The oldest schema [`open_read_only`] still accepts (read-only): every
 /// publishable row then reads as `unchecked` / `not_computed`.
 pub const SCHEMA_VERSION_V2: &str = "2";
 
 /// Every schema [`open_read_only`] opens: each one's tables are a subset of
-/// the next. A graph without build facts reads every build-fact field as
+/// the next, but for the lockfile tables, which are only read in a graph that
+/// has them ([`crate::facts::store::has_lock_facts`]). What an older graph
+/// answers is marked as outdated ([`crate::facts::store::is_current`]). A
+/// graph without build facts reads every build-fact field as
 /// `not_computed` ([`crate::facts::store::has_build_facts`]).
-pub const READABLE_SCHEMA_VERSIONS: &[&str] = &["2", "3", "4"];
+pub const READABLE_SCHEMA_VERSIONS: &[&str] = &["2", "3", "4", "5"];
+
+/// `meta` key of the `never_index_content` globs the lockfiles were left out
+/// by, a JSON list as written (`[]`: none). A graph without the key does not
+/// say. The globs may name private projects: never output them.
+pub const META_NEVER_INDEX_CONTENT: &str = "never_index_content";
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -163,6 +177,7 @@ CREATE INDEX dependency_coord ON dependency(ecosystem, name);
 CREATE INDEX dependency_module ON dependency(module_id);
 CREATE INDEX dependency_snapshot ON dependency(snapshot_id);
 CREATE INDEX dependency_res_repo ON dependency(res_repo_id);
+CREATE INDEX dependency_unresolved ON dependency(snapshot_id) WHERE res_kind = 'unresolved';
 CREATE INDEX publication_coord ON publication(ecosystem, name);
 CREATE INDEX publication_snapshot ON publication(snapshot_id);
 CREATE INDEX module_snapshot ON module(snapshot_id);
@@ -231,21 +246,136 @@ pub fn write_with(
     meta: &[(&str, String)],
     pins: Option<&crate::facts::pins::Pins>,
 ) -> Result<()> {
-    let tmp = path.with_extension("db.tmp");
-    if tmp.exists() {
-        std::fs::remove_file(&tmp).with_context(|| format!("remove {}", tmp.display()))?;
+    GraphWriter::create(path)?.finish(corpus, resolved, meta, pins)
+}
+
+/// A graph database being built. It is open before extraction starts, so
+/// that lockfile graphs go straight into it ([`GraphWriter::locks`], for
+/// [`crate::extract_corpus_into`]) and never pile up in memory.
+#[derive(Debug)]
+pub struct GraphWriter {
+    // Closed before `file` goes, which may delete what it has open.
+    conn: Connection,
+    locks: LockStore,
+    /// `None` for a scratch database.
+    file: Option<Unfinished>,
+}
+
+/// The temporary file of a [`GraphWriter`]. It is deleted when the writer
+/// goes without having finished.
+#[derive(Debug)]
+struct Unfinished {
+    /// Held open so that no other file can get its inode number.
+    made: File,
+    tmp: PathBuf,
+    path: PathBuf,
+}
+
+impl Unfinished {
+    fn create(path: &Path) -> Result<Self> {
+        let tmp = path.with_extension("db.tmp");
+        // What a build that was killed has left.
+        if let Err(e) = std::fs::remove_file(&tmp)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e).with_context(|| format!("remove {}", tmp.display()));
+        }
+        let made = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp)
+            .with_context(|| format!("create {}", tmp.display()))?;
+        Ok(Unfinished {
+            made,
+            tmp,
+            path: path.to_path_buf(),
+        })
     }
-    {
-        let mut conn =
-            Connection::open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        write_conn(&mut conn, corpus, resolved, meta)?;
-        if let Some(p) = pins {
-            crate::facts::pins::write(&conn, p).context("write submodule pins")?;
+
+    /// Whether the temporary name still means the file made here. Another
+    /// build to the same place takes the name for its own.
+    fn is_ours(&self) -> bool {
+        match (self.made.metadata(), std::fs::symlink_metadata(&self.tmp)) {
+            (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+            _ => false,
         }
     }
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
-    Ok(())
+
+    /// Move the file into place. After that the temporary name is free, and
+    /// dropping `self` deletes nothing.
+    fn publish(self) -> Result<()> {
+        let (tmp, path) = (&self.tmp, &self.path);
+        anyhow::ensure!(
+            self.is_ours(),
+            "another build has replaced {}; {} is unchanged",
+            tmp.display(),
+            path.display()
+        );
+        std::fs::rename(tmp, path)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if self.is_ours() {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+impl GraphWriter {
+    /// Start a database that [`GraphWriter::finish`] moves to `path`. A
+    /// writer that is dropped before that deletes it.
+    pub fn create(path: &Path) -> Result<Self> {
+        let file = Unfinished::create(path)?;
+        let conn =
+            Connection::open(&file.tmp).with_context(|| format!("open {}", file.tmp.display()))?;
+        Self::start(conn, Some(file))
+    }
+
+    /// A database that is thrown away, for a caller that needs a corpus and
+    /// no graph. SQLite keeps it in a temporary file of its own.
+    pub fn scratch() -> Result<Self> {
+        Self::start(
+            Connection::open("").context("open a scratch database")?,
+            None,
+        )
+    }
+
+    fn start(conn: Connection, file: Option<Unfinished>) -> Result<Self> {
+        create_schema(&conn)?;
+        conn.execute_batch("BEGIN")?;
+        Ok(GraphWriter {
+            conn,
+            locks: LockStore::default(),
+            file,
+        })
+    }
+
+    /// Where extraction puts lockfile graphs. A corpus extracted into one
+    /// writer can only be finished by the same one.
+    pub fn locks(&mut self) -> LockSink<'_> {
+        LockSink::new(&self.conn, &mut self.locks)
+    }
+
+    /// Write everything else and move the file into place.
+    pub fn finish(
+        mut self,
+        corpus: &Corpus,
+        resolved: &Resolved,
+        meta: &[(&str, String)],
+        pins: Option<&crate::facts::pins::Pins>,
+    ) -> Result<()> {
+        write_rows(&self.conn, &mut self.locks, corpus, resolved, meta)?;
+        self.conn.execute_batch("COMMIT; ANALYZE;")?;
+        if let Some(p) = pins {
+            crate::facts::pins::write(&self.conn, p).context("write submodule pins")?;
+        }
+        drop(self.conn);
+        self.file.map_or(Ok(()), Unfinished::publish)
+    }
 }
 
 /// Write a resolved corpus into an empty connection.
@@ -255,17 +385,40 @@ pub fn write_conn(
     resolved: &Resolved,
     meta: &[(&str, String)],
 ) -> Result<()> {
+    create_schema(conn)?;
+    let tx = conn.transaction()?;
+    write_rows(&tx, &mut LockStore::default(), corpus, resolved, meta)?;
+    tx.commit()?;
+    conn.execute_batch("ANALYZE;")?;
+    Ok(())
+}
+
+fn create_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;")?;
     conn.execute_batch(SCHEMA).context("create schema")?;
     conn.execute_batch(crate::facts::store::BF_SCHEMA)
         .context("create build-fact schema")?;
-    let tx = conn.transaction()?;
+    Ok(())
+}
+
+/// Every row of the graph, in the caller's transaction.
+fn write_rows(
+    tx: &Connection,
+    locks: &mut LockStore,
+    corpus: &Corpus,
+    resolved: &Resolved,
+    meta: &[(&str, String)],
+) -> Result<()> {
     {
         let mut ins_meta = tx.prepare("INSERT INTO meta(key, value) VALUES (?1, ?2)")?;
         ins_meta.execute(params!["schema_version", SCHEMA_VERSION])?;
         ins_meta.execute(params![
             "bf_resolver_version",
             crate::facts::RESOLVER_VERSION
+        ])?;
+        ins_meta.execute(params![
+            "bf_lock_version",
+            crate::facts::locks::LOCK_VERSION
         ])?;
         for (k, v) in meta {
             ins_meta.execute(params![k, v])?;
@@ -550,11 +703,15 @@ pub fn write_conn(
             }
         }
         // Build facts (design build-facts §5, §7 phase 2).
-        crate::facts::store::write_corpus(&tx, corpus, &snap_ids, &module_ids, &dep_ids)
+        crate::facts::store::write_corpus(tx, corpus, &snap_ids, &module_ids, &dep_ids)
             .context("write build facts")?;
+        let mut sink = LockSink::new(tx, locks);
+        for ((s, sid), ids) in corpus.snapshots.iter().zip(&snap_ids).zip(&module_ids) {
+            let finished = finish_occurrences(s.output.locks.clone(), &LockCaps::DEFAULT);
+            write_locks(&mut sink, *sid, ids, &finished).context("write lockfiles")?;
+        }
+        drop_unused_locks(tx).context("drop unused lockfiles")?;
     }
-    tx.commit()?;
-    conn.execute_batch("ANALYZE;")?;
     Ok(())
 }
 

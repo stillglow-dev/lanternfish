@@ -17,6 +17,7 @@
 
 pub(crate) mod gradle;
 mod gradle_published;
+mod gradle_reach;
 mod maven;
 pub(crate) mod toml;
 pub(crate) mod xml;
@@ -25,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub use maven::{ParentRef, PomIndex, PomModel, RawDep, parse_pom};
+pub(crate) use maven::{build_classpath, can_be_active, maven_scope};
 
 use crate::model::{
     Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic, Ecosystem, Module,
@@ -66,12 +68,20 @@ fn detect_jvm(paths: &[&str]) -> Vec<FileRequest> {
         b if b.ends_with(".gradle") || b.ends_with(".gradle.kts") => Some(FileKind::Manifest),
         _ => None,
     });
+    // The options of a Maven build.
+    let config = |p: &&&str| crate::facts::maven::is_config(p);
+    reqs.extend(paths.iter().filter(config).map(|p| FileRequest {
+        path: (*p).to_string(),
+        kind: FileKind::Manifest,
+    }));
     // Build-logic Kotlin sources, for literal project-name tables such as
     // JUnit's `artifactGroup` (scanned, never compiled or evaluated).
+    // With its Java and Groovy sources they also say whether a plugin
+    // class or a helper adds dependencies.
     reqs.extend(
         paths
             .iter()
-            .filter(|p| gradle::is_build_logic_kotlin(p))
+            .filter(|p| gradle::is_build_logic_source(p))
             .map(|p| FileRequest {
                 path: (*p).to_string(),
                 kind: FileKind::Manifest,
@@ -84,6 +94,7 @@ fn parse_jvm(input: &ParseInput<'_>, index: Option<&PomIndex>) -> ParseOutput {
     let mut out = Out::new(input.limits);
     let mut poms = Vec::new();
     let mut gradle_files = Vec::new();
+    let mut options = Vec::new();
     for f in input.files {
         let text = match std::str::from_utf8(&f.bytes) {
             // A UTF-8 BOM (common from Windows editors) is not content.
@@ -100,11 +111,14 @@ fn parse_jvm(input: &ParseInput<'_>, index: Option<&PomIndex>) -> ParseOutput {
         };
         if basename(&f.path) == "pom.xml" {
             poms.push((f, text));
+        } else if crate::facts::maven::is_config(&f.path) {
+            let of = crate::facts::maven::parse_maven_config(&f.path, &f.blob_oid, text);
+            options.push((f, of));
         } else {
             gradle_files.push((f, text));
         }
     }
-    maven::extract(&poms, input, index, &mut out);
+    maven::extract(&poms, &options, input, index, &mut out);
     gradle::extract(&gradle_files, input, &mut out);
     out.finish()
 }
@@ -227,6 +241,8 @@ pub(crate) struct Out<'l> {
     facts: HashMap<String, usize>,
     diags: HashMap<String, usize>,
     capped: HashSet<String>,
+    /// The notes, by path, that were kept over the cap.
+    kept: HashSet<(String, String)>,
 }
 
 impl<'l> Out<'l> {
@@ -237,6 +253,7 @@ impl<'l> Out<'l> {
             facts: HashMap::new(),
             diags: HashMap::new(),
             capped: HashSet::new(),
+            kept: HashSet::new(),
         }
     }
 
@@ -261,6 +278,11 @@ impl<'l> Out<'l> {
             });
         }
         false
+    }
+
+    /// Whether a fact of the file `path` was dropped, as every later one is.
+    pub fn is_capped(&self, path: &str) -> bool {
+        self.capped.contains(path)
     }
 
     pub fn module(&mut self, m: Module) -> Option<ModuleIdx> {
@@ -302,7 +324,11 @@ impl<'l> Out<'l> {
     ) {
         let n = self.diags.entry(provenance.path.clone()).or_insert(0);
         *n += 1;
-        if *n > self.limits.max_facts_per_file {
+        // A note that a declaration may be missing is kept, once each.
+        let open = || msg.starts_with(crate::model::not_in_full::PREFIX);
+        if *n > self.limits.max_facts_per_file
+            && !(open() && self.kept.insert((provenance.path.clone(), msg.clone())))
+        {
             return;
         }
         self.out.diagnostics.push(Diagnostic {
@@ -319,7 +345,15 @@ impl<'l> Out<'l> {
     /// `platform()` import and a plain dependency, or at several versions
     /// keeps a row (and its citation) each.
     pub fn finish(mut self) -> ParseOutput {
-        type Key = (ModuleIdx, Coordinate, DepSource, Scope, String, Option<u32>);
+        type Place = (String, Option<u32>);
+        type Key = (
+            ModuleIdx,
+            Coordinate,
+            DepSource,
+            Scope,
+            Option<String>,
+            Place,
+        );
         let mut seen: HashSet<Key> = HashSet::new();
         let deps = std::mem::take(&mut self.out.dependencies);
         self.out.dependencies = deps
@@ -330,8 +364,8 @@ impl<'l> Out<'l> {
                     d.coordinate.clone(),
                     d.source,
                     d.scope,
-                    d.provenance.path.clone(),
-                    d.provenance.line,
+                    d.constraint.as_ref().map(|c| c.raw.clone()),
+                    (d.provenance.path.clone(), d.provenance.line),
                 ))
             })
             .collect();
@@ -395,5 +429,11 @@ pub(crate) fn join(dir: &str, rel: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
+mod certain_tests;
+#[cfg(test)]
+mod forms;
+#[cfg(test)]
+mod rule_tests;
 #[cfg(test)]
 mod tests;

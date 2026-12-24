@@ -8,9 +8,12 @@
 //! split is the security boundary: hostile repo content only ever reaches
 //! bounded, panic-free parsing code.
 
-use lanternfish_core::{EntryMode, TreeEntry};
+use std::collections::{HashMap, HashSet};
+
+use lanternfish_core::{EntryMode, GlobListError, SkipReason, SkipRules, TreeEntry, Verdict};
 use serde::{Deserialize, Serialize};
 
+use crate::facts::locks::{LockFormat, LockOccurrence, LockReason};
 use crate::model::{
     Dependency, DiagCode, Diagnostic, Ecosystem, Module, ModuleRole, Provenance, Publication,
     Severity, SnapshotId,
@@ -75,6 +78,10 @@ pub struct ParseOutput {
     /// `Some(true)` literally true, `Some(false)` absent or literally
     /// false, `None` not a literal.
     pub dev_dependency: Vec<(crate::model::ModuleIdx, Option<bool>)>,
+    /// Lockfiles with their entries and edges, for the lock tables. They
+    /// add nothing to `dependencies`: the rows there come from the parsers
+    /// as before.
+    pub locks: Vec<crate::facts::locks::LockOccurrence>,
 }
 
 impl ParseOutput {
@@ -102,6 +109,10 @@ impl ParseOutput {
         self.diagnostics.extend(other.diagnostics);
         self.dev_dependency
             .extend(other.dev_dependency.into_iter().map(|(m, v)| (shift(m), v)));
+        self.locks.extend(other.locks.into_iter().map(|mut l| {
+            l.rebase(base);
+            l
+        }));
     }
 }
 
@@ -161,13 +172,60 @@ pub struct ParseInput<'a> {
     pub snapshot: &'a SnapshotId,
     /// The group's requested files that passed the caps, in tree order.
     pub files: &'a [SourceFile],
-    /// Every gitlink of the snapshot (for submodule edges).
+    /// The paths of manifests that are in the tree and not in `files`, where
+    /// one that is missing changes what the others mean
+    /// ([`unread_manifests`]).
+    pub unread: &'a [String],
+    /// Every gitlink of the snapshot: for submodule edges, and because a
+    /// workspace can have a member in one.
     pub gitlinks: &'a [Gitlink],
+    /// The path of every symbolic link of the snapshot ([`symlinks`]). Links
+    /// are not followed; a workspace that can have one for a member is noted.
+    pub symlinks: &'a [String],
     /// The superproject's clone URL (the manifest's `clone_url`): the base
     /// that relative `.gitmodules` URLs (`../x.git`) resolve against.
     pub superproject_url: &'a str,
     /// Resource caps.
     pub limits: &'a Limits,
+}
+
+/// The manifests with these names (or Cargo's own configuration) of a tree
+/// that are not among those given to a parser: too large, past a budget, not
+/// in the mirror, a link, or at a path that is not UTF-8 (written as in
+/// [`symlinks`]). The tool reads them all the same, and one can be the
+/// workspace of the packages below it, or a member of the one above.
+pub fn unread_manifests<'p>(
+    group: ParserGroup,
+    entries: &[TreeEntry],
+    given: impl IntoIterator<Item = &'p str>,
+) -> Vec<String> {
+    let given: HashSet<&str> = given.into_iter().collect();
+    entries
+        .iter()
+        .filter(|e| e.mode != EntryMode::Gitlink)
+        .map(|e| String::from_utf8_lossy(&e.path))
+        .filter(|p| match group {
+            ParserGroup::GoCargo => {
+                basename(p) == "Cargo.toml" || crate::gomod_cargo::is_cargo_config(p)
+            }
+            ParserGroup::Js => matches!(basename(p), "package.json" | "pnpm-workspace.yaml"),
+            _ => false,
+        })
+        .filter(|p| !given.contains(&**p))
+        .map(|p| p.into_owned())
+        .collect()
+}
+
+/// The symbolic links of a tree listing. The listing does not say where one
+/// leads, so one with the name of a file (`chart.js`) counts too: it can be a
+/// folder. Of a path that is not UTF-8 each part that is not text stands as
+/// U+FFFD; whoever compares it has to take that for any text.
+pub fn symlinks(entries: &[TreeEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| e.mode == EntryMode::Symlink)
+        .map(|e| String::from_utf8_lossy(&e.path).into_owned())
+        .collect()
 }
 
 /// The gitlink entries of a tree listing (UTF-8 paths only).
@@ -243,6 +301,17 @@ pub fn dirname(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
+/// `dir` and every folder above it, up to the root (`""`).
+pub(crate) fn ups(dir: &str) -> impl Iterator<Item = &str> {
+    let mut next = Some(dir);
+    std::iter::from_fn(move || {
+        crate::work::step(1);
+        let d = next?;
+        next = (!d.is_empty()).then(|| dirname(d));
+        Some(d)
+    })
+}
+
 /// Classify a module's role from its manifest path (design §4.3). The first
 /// matching directory segment from the root wins.
 ///
@@ -254,7 +323,11 @@ pub fn dirname(path: &str) -> &str {
 /// [`ModuleRole::BuildLogic`] unless a later segment says fixture, example
 /// or vendored.
 pub fn classify_role(path: &str) -> ModuleRole {
-    let dir = dirname(path);
+    // `.mvn/maven.config` has the role of the POM beside `.mvn`.
+    let dir = match crate::facts::maven::is_config(path) {
+        true => dirname(dirname(path)),
+        false => dirname(path),
+    };
     let segs: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
     let mut hidden = false;
     for (i, raw) in segs.iter().enumerate() {
@@ -313,15 +386,211 @@ pub struct Selected {
     pub kind: FileKind,
 }
 
-/// Run every parser's `detect` over a tree listing and apply the size and
-/// count caps, without reading anything. Oversized and over-count files
-/// become diagnostics. Symlinks, gitlinks and non-UTF-8 paths are never
-/// offered to parsers.
+/// The `never_index_content` globs of the index the graph belongs to. A
+/// lockfile that matches is not read: a search does not show its content,
+/// and its entries would. Manifests are read all the same.
+#[derive(Debug, Clone)]
+pub struct NeverIndexContent(SkipRules);
+
+impl Default for NeverIndexContent {
+    fn default() -> Self {
+        NeverIndexContent(SkipRules::LEGACY_D2)
+    }
+}
+
+impl NeverIndexContent {
+    /// Compile the globs as the index does, so that both exclude the same
+    /// paths.
+    pub fn new(globs: Vec<String>) -> Result<Self, GlobListError> {
+        SkipRules::LEGACY_D2
+            .with_globs(Vec::new(), globs)
+            .map(NeverIndexContent)
+    }
+
+    /// The globs as written.
+    pub fn globs(&self) -> Vec<String> {
+        self.0.spec().never_index_content
+    }
+
+    /// Whether the index leaves out the content at `path`.
+    pub fn matches(&self, path: &str) -> bool {
+        self.0.path_cap(EntryMode::Regular, path.as_bytes())
+            == Err(Verdict::PathOnly(SkipReason::Excluded))
+    }
+
+    /// The note on a lockfile that is left out. It does not name the glob,
+    /// which may name a private project.
+    pub(crate) fn note(path: &str, blob_oid: &str) -> Diagnostic {
+        Diagnostic {
+            provenance: Provenance {
+                path: path.to_string(),
+                line: None,
+                blob_oid: blob_oid.to_string(),
+            },
+            severity: Severity::Warn,
+            code: DiagCode::ExcludedByConfig,
+            message: "the configuration excludes this lockfile's content; not read".into(),
+        }
+    }
+}
+
+/// The format of an npm or Cargo lockfile, by its name, and why it is not
+/// read when no reader takes it. `None`: not such a lockfile.
+pub fn lock_format(path: &str) -> Option<(LockFormat, LockReason)> {
+    let format = match basename(path) {
+        "package-lock.json" | "npm-shrinkwrap.json" => LockFormat::Npm,
+        "yarn.lock" => LockFormat::Yarn,
+        "pnpm-lock.yaml" => LockFormat::Pnpm,
+        "Cargo.lock" => LockFormat::Cargo,
+        "bun.lock" | "bun.lockb" => LockFormat::Bun,
+        b => {
+            let branch = b.strip_prefix("pnpm-lock.")?.strip_suffix(".yaml")?;
+            return (!branch.is_empty()).then_some((LockFormat::Pnpm, LockReason::BranchLockfile));
+        }
+    };
+    Some((format, LockReason::FormatNotParsed))
+}
+
+/// The occurrence of a lockfile that is not read here; `None` when the file
+/// is not an npm or Cargo lockfile.
+pub(crate) fn unread_lock(path: &str, blob_oid: &str, why: LockReason) -> Option<LockOccurrence> {
+    let (format, _) = lock_format(path)?;
+    Some(LockOccurrence::unread(
+        path.to_string(),
+        blob_oid.to_string(),
+        format,
+        why,
+    ))
+}
+
+/// The occurrence of a lockfile that is a link, or whose path is not UTF-8;
+/// `None` for every other entry. Only the entry itself is looked at: the
+/// target of a link is not read.
+///
+/// A path that is not UTF-8 is written as git quotes it
+/// (`"x\377/yarn.lock"`). No two paths are written alike, and none like a
+/// UTF-8 path of a lockfile, which does not end in a quote. The exclusion
+/// globs do not apply to it, here as in the index.
+fn odd_lock(e: &TreeEntry, never: &NeverIndexContent) -> Option<LockOccurrence> {
+    let link = e.mode == EntryMode::Symlink;
+    if e.mode == EntryMode::Gitlink || (!link && e.path_str().is_some()) {
+        return None;
+    }
+    let (format, _) = lock_format(&String::from_utf8_lossy(&e.path))?;
+    let why = if e.path_str().is_some_and(|p| never.matches(p)) {
+        LockReason::ExcludedByConfig
+    } else if link {
+        LockReason::Symlink
+    } else {
+        LockReason::NotUtf8
+    };
+    let path = e
+        .path_str()
+        .map_or_else(|| format!("\"{}\"", escaped(&e.path)), str::to_string);
+    Some(LockOccurrence::unread(path, e.oid.clone(), format, why))
+}
+
+/// What [`select_files`] decided.
+#[derive(Debug, Clone, Default)]
+pub struct Selection {
+    /// The files to read, in parser then tree order.
+    pub selected: Vec<Selected>,
+    /// The files that were asked for and are not read.
+    pub diagnostics: Vec<Diagnostic>,
+    /// The npm and Cargo lockfiles that no parser will be given.
+    pub locks: Vec<LockOccurrence>,
+}
+
+impl Selection {
+    fn skip(&mut self, sel: &Selected, code: DiagCode, message: String, why: LockReason) {
+        self.diagnostics.push(Diagnostic {
+            provenance: Provenance {
+                path: sel.path.clone(),
+                line: None,
+                blob_oid: sel.blob_oid.clone(),
+            },
+            severity: Severity::Warn,
+            code,
+            message,
+        });
+        self.locks
+            .extend(unread_lock(&sel.path, &sel.blob_oid, why));
+    }
+}
+
+/// The note on a manifest that is a link, or whose path is not UTF-8, and on
+/// such a lockfile of Python, NuGet or Gradle; `None` for every other entry.
+/// npm's and Cargo's lockfiles have a row that says it ([`odd_lock`]). Only the entry itself is looked at: the
+/// target of a link is not read, also when it is a manifest of the same
+/// tree, which then says nothing about this place.
+///
+/// A path that is not UTF-8 is written [`escaped`]. The folders and the
+/// name keep their place in it, so the rules on paths apply to it.
+fn odd_file(
+    e: &TreeEntry,
+    parsers: &[&dyn EcosystemParser],
+    never: &NeverIndexContent,
+) -> Option<Diagnostic> {
+    let link = e.mode == EntryMode::Symlink;
+    if e.mode == EntryMode::Gitlink || (!link && e.path_str().is_some()) {
+        return None;
+    }
+    let path = e
+        .path_str()
+        .map_or_else(|| escaped(&e.path), str::to_string);
+    let kind = parsers
+        .iter()
+        .flat_map(|p| p.detect(&[&path]))
+        .map(|r| r.kind)
+        .find(|k| *k == FileKind::Manifest || lock_format(&path).is_none())?;
+    if kind == FileKind::Lockfile && e.path_str().is_some_and(|p| never.matches(p)) {
+        return Some(NeverIndexContent::note(&path, &e.oid));
+    }
+    Some(Diagnostic {
+        provenance: Provenance {
+            path,
+            line: None,
+            blob_oid: e.oid.clone(),
+        },
+        severity: Severity::Warn,
+        code: match link {
+            true => DiagCode::Symlink,
+            false => DiagCode::NotUtf8,
+        },
+        message: match link {
+            true => "a symbolic link; not followed".into(),
+            false => "the path is not UTF-8; not read".into(),
+        },
+    })
+}
+
+/// `path` as git writes it between quotes, with every byte outside
+/// printable ASCII in octal (`x\377/pom.xml`). No two paths are written
+/// alike.
+fn escaped(path: &[u8]) -> String {
+    let mut s = String::new();
+    for &b in path {
+        match b {
+            b'"' | b'\\' => s.extend(['\\', char::from(b)]),
+            b' '..=b'~' => s.push(char::from(b)),
+            _ => s.push_str(&format!("\\{b:03o}")),
+        }
+    }
+    s
+}
+
+/// Run every parser's `detect` over a tree listing, leave out the lockfiles
+/// that `never` matches and apply the size and count caps, without reading
+/// anything. What is left out becomes a diagnostic. Symlinks, gitlinks and
+/// non-UTF-8 paths are never offered to parsers: a manifest or a lockfile
+/// among the first and the last becomes a diagnostic too, but an npm or Cargo
+/// lockfile among them has its occurrence and no diagnostic.
 pub fn select_files(
     entries: &[TreeEntry],
     parsers: &[&dyn EcosystemParser],
     limits: &Limits,
-) -> (Vec<Selected>, Vec<Diagnostic>) {
+    never: &NeverIndexContent,
+) -> Selection {
     let files: Vec<&TreeEntry> = entries
         .iter()
         .filter(|e| {
@@ -332,48 +601,73 @@ pub fn select_files(
         })
         .collect();
     let paths: Vec<&str> = files.iter().filter_map(|e| e.path_str()).collect();
-    let by_path: std::collections::HashMap<&str, &TreeEntry> = files
+    let by_path: HashMap<&str, &TreeEntry> = files
         .iter()
         .filter_map(|e| Some((e.path_str()?, *e)))
         .collect();
 
     // Every request that names a selectable file, in parser then tree order.
-    let mut diags = Vec::new();
+    let mut out = Selection {
+        diagnostics: entries
+            .iter()
+            .filter_map(|e| odd_file(e, parsers, never))
+            .collect(),
+        ..Selection::default()
+    };
     let mut cands: Vec<(Selected, u64)> = Vec::new();
+    let mut requested: HashSet<&str> = HashSet::new();
     for (pi, parser) in parsers.iter().enumerate() {
         for req in parser.detect(&paths) {
-            let Some(entry) = by_path.get(req.path.as_str()) else {
+            let Some((path, entry)) = by_path.get_key_value(req.path.as_str()) else {
                 continue;
             };
+            requested.insert(path);
             let size = entry.size.unwrap_or(0);
-            if size > limits.cap(req.kind) {
-                diags.push(Diagnostic {
-                    provenance: Provenance {
-                        path: req.path.clone(),
-                        line: None,
-                        blob_oid: entry.oid.clone(),
-                    },
-                    severity: Severity::Warn,
-                    code: DiagCode::SizeCap,
-                    message: format!(
-                        "{size} bytes exceeds the {:?} cap of {}",
-                        req.kind,
-                        limits.cap(req.kind)
-                    ),
-                });
+            let sel = Selected {
+                parser: pi,
+                path: req.path,
+                blob_oid: entry.oid.clone(),
+                kind: req.kind,
+            };
+            if sel.kind == FileKind::Lockfile && never.matches(&sel.path) {
+                out.diagnostics
+                    .push(NeverIndexContent::note(&sel.path, &sel.blob_oid));
+                out.locks.extend(unread_lock(
+                    &sel.path,
+                    &sel.blob_oid,
+                    LockReason::ExcludedByConfig,
+                ));
                 continue;
             }
-            cands.push((
-                Selected {
-                    parser: pi,
-                    path: req.path,
-                    blob_oid: entry.oid.clone(),
-                    kind: req.kind,
-                },
-                size,
-            ));
+            if size > limits.cap(sel.kind) {
+                let message = format!(
+                    "{size} bytes exceeds the {:?} cap of {}",
+                    sel.kind,
+                    limits.cap(sel.kind)
+                );
+                out.skip(&sel, DiagCode::SizeCap, message, LockReason::SizeCap);
+                continue;
+            }
+            cands.push((sel, size));
         }
     }
+    // Lockfiles that no parser asks for: known by name only, never read.
+    for e in &files {
+        let Some(path) = e.path_str().filter(|p| !requested.contains(p)) else {
+            continue;
+        };
+        let Some((_, why)) = lock_format(path) else {
+            continue;
+        };
+        let why = if never.matches(path) {
+            LockReason::ExcludedByConfig
+        } else {
+            why
+        };
+        out.locks.extend(unread_lock(path, &e.oid, why));
+    }
+    out.locks
+        .extend(entries.iter().filter_map(|e| odd_lock(e, never)));
 
     // Admit manifests before lockfiles, so a pile of large lockfiles cannot
     // starve the small files that define modules, under the count cap and
@@ -386,35 +680,22 @@ pub fn select_files(
             if sel.kind != kind {
                 continue;
             }
-            let prov = || Provenance {
-                path: sel.path.clone(),
-                line: None,
-                blob_oid: sel.blob_oid.clone(),
-            };
             if count >= limits.max_files_per_snapshot {
-                diags.push(Diagnostic {
-                    provenance: prov(),
-                    severity: Severity::Warn,
-                    code: DiagCode::CountCap,
-                    message: format!(
-                        "more than {} dependency files in this snapshot",
-                        limits.max_files_per_snapshot
-                    ),
-                });
+                let message = format!(
+                    "more than {} dependency files in this snapshot",
+                    limits.max_files_per_snapshot
+                );
+                out.skip(sel, DiagCode::CountCap, message, LockReason::SnapshotBudget);
                 continue;
             }
             match bytes.checked_add(*size) {
                 Some(b) if b <= limits.max_snapshot_bytes => bytes = b,
                 _ => {
-                    diags.push(Diagnostic {
-                        provenance: prov(),
-                        severity: Severity::Warn,
-                        code: DiagCode::SizeCap,
-                        message: format!(
-                            "{size} bytes would take this snapshot past its {} byte budget",
-                            limits.max_snapshot_bytes
-                        ),
-                    });
+                    let message = format!(
+                        "{size} bytes would take this snapshot past its {} byte budget",
+                        limits.max_snapshot_bytes
+                    );
+                    out.skip(sel, DiagCode::SizeCap, message, LockReason::SnapshotBudget);
                     continue;
                 }
             }
@@ -424,12 +705,12 @@ pub fn select_files(
             }
         }
     }
-    let selected = cands
+    out.selected = cands
         .into_iter()
         .zip(admit)
         .filter_map(|((sel, _), ok)| ok.then_some(sel))
         .collect();
-    (selected, diags)
+    out
 }
 
 /// A detect helper: request every path whose basename satisfies `pick`.
@@ -533,28 +814,134 @@ mod tests {
         }
     }
 
+    fn select(
+        entries: &[TreeEntry],
+        parsers: &[&dyn EcosystemParser],
+        limits: &Limits,
+    ) -> (Vec<Selected>, Vec<Diagnostic>) {
+        let s = select_files(entries, parsers, limits, &NeverIndexContent::default());
+        (s.selected, s.diagnostics)
+    }
+
+    /// Every link counts, also one with the name of a file, and one whose name
+    /// is not text.
+    #[test]
+    fn every_link_is_given() {
+        let mut entries = vec![
+            entry(EntryMode::Symlink, "p/chart.js", 1),
+            entry(EntryMode::Symlink, "p/LICENSE", 1),
+            entry(EntryMode::Regular, "p/x", 1),
+        ];
+        entries.push(TreeEntry {
+            path: b"p/\xff".to_vec(),
+            ..entry(EntryMode::Symlink, "", 1)
+        });
+        assert_eq!(
+            symlinks(&entries),
+            ["p/chart.js", "p/LICENSE", "p/\u{FFFD}"]
+        );
+        entries.push(TreeEntry {
+            path: b"p/\xff/package.json".to_vec(),
+            ..entry(EntryMode::Regular, "", 1)
+        });
+        let unread = unread_manifests(ParserGroup::Js, &entries, []);
+        assert_eq!(unread, ["p/\u{FFFD}/package.json"]);
+    }
+
+    /// A linked lockfile of Python, NuGet or Gradle has a note. One of npm or
+    /// Cargo has its row, and one that the configuration excludes says that.
+    #[test]
+    fn a_linked_lockfile_is_noted() {
+        let names = [
+            "a/uv.lock",
+            "a/poetry.lock",
+            "a/packages.lock.json",
+            "a/gradle.lockfile",
+            "a/package-lock.json",
+            "a/Cargo.lock",
+        ];
+        let entries: Vec<TreeEntry> = names
+            .iter()
+            .map(|n| entry(EntryMode::Symlink, n, 1))
+            .collect();
+        let parsers = crate::default_parsers();
+        let parsers: Vec<&dyn EcosystemParser> = parsers.iter().map(|p| &**p).collect();
+        let codes = |never: &NeverIndexContent| -> Vec<(String, DiagCode)> {
+            let s = select_files(&entries, &parsers, &Limits::DEFAULT, never);
+            assert!(s.selected.is_empty() && s.locks.len() == 2);
+            let notes = s.diagnostics.into_iter();
+            notes.map(|d| (d.provenance.path, d.code)).collect()
+        };
+        let want = |code| -> Vec<(String, DiagCode)> {
+            names[..4]
+                .iter()
+                .map(|n| ((*n).to_string(), code))
+                .collect()
+        };
+        assert_eq!(
+            codes(&NeverIndexContent::default()),
+            want(DiagCode::Symlink)
+        );
+        let all = NeverIndexContent::new(vec!["a/**".into()]).unwrap();
+        assert_eq!(codes(&all), want(DiagCode::ExcludedByConfig));
+    }
+
     #[test]
     fn select_applies_caps_and_skips_links() {
         let entries = vec![
             entry(EntryMode::Regular, "go.mod", 100),
             entry(EntryMode::Symlink, "lib/go.mod", 10),
+            entry(EntryMode::Symlink, "lib/Cargo.lock", 10),
+            entry(EntryMode::Symlink, "lib/main.go", 10),
             entry(EntryMode::Regular, "big/go.mod", 300 * 1024),
             entry(EntryMode::Regular, "Cargo.lock", 300 * 1024),
             TreeEntry {
                 mode: EntryMode::Regular,
                 oid: "1".repeat(40),
                 size: Some(5),
-                path: b"bad\xff/go.mod".to_vec(),
+                path: b"bad\xff\"\\\n/go.mod".to_vec(),
+            },
+            TreeEntry {
+                mode: EntryMode::Symlink,
+                oid: "2".repeat(40),
+                size: Some(5),
+                path: b"\xfe/Cargo.toml".to_vec(),
+            },
+            TreeEntry {
+                mode: EntryMode::Regular,
+                oid: "3".repeat(40),
+                size: Some(5),
+                path: b"bad\xff/main.go".to_vec(),
             },
         ];
         let parser = crate::gomod_cargo::GoCargoParser;
         let parsers: [&dyn EcosystemParser; 1] = [&parser];
-        let (sel, diags) = select_files(&entries, &parsers, &Limits::DEFAULT);
+        let (sel, diags) = select(&entries, &parsers, &Limits::DEFAULT);
         let paths: Vec<_> = sel.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, ["go.mod", "Cargo.lock"]);
-        assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, DiagCode::SizeCap);
-        assert_eq!(diags[0].provenance.path, "big/go.mod");
+        let notes: Vec<_> = diags
+            .iter()
+            .map(|d| (d.provenance.path.as_str(), d.code))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                ("lib/go.mod", DiagCode::Symlink),
+                (r#"bad\377\"\\\012/go.mod"#, DiagCode::NotUtf8),
+                (r"\376/Cargo.toml", DiagCode::Symlink),
+                ("big/go.mod", DiagCode::SizeCap),
+            ]
+        );
+        assert!(diags.iter().all(|d| d.severity == Severity::Warn));
+
+        // A submodule is no file, whatever it is called.
+        let odd = TreeEntry {
+            path: b"\xff/go.mod".to_vec(),
+            ..entry(EntryMode::Gitlink, "", 0)
+        };
+        let named = [entry(EntryMode::Gitlink, "vendor/go.mod", 0), odd];
+        let (none, notes) = select(&named, &parsers, &Limits::DEFAULT);
+        assert!(none.is_empty() && notes.is_empty(), "{notes:?}");
 
         let mut with_link = entries.clone();
         with_link.push(TreeEntry {
@@ -563,7 +950,7 @@ mod tests {
             size: None,
             path: b"third_party/googletest".to_vec(),
         });
-        let (sel2, _) = select_files(&with_link, &parsers, &Limits::DEFAULT);
+        let (sel2, _) = select(&with_link, &parsers, &Limits::DEFAULT);
         assert_eq!(sel2.len(), sel.len());
         assert_eq!(
             gitlinks(&with_link),
@@ -577,7 +964,7 @@ mod tests {
             max_files_per_snapshot: 1,
             ..Limits::DEFAULT
         };
-        let (sel, diags) = select_files(&entries, &parsers, &tight);
+        let (sel, diags) = select(&entries, &parsers, &tight);
         assert_eq!(sel.len(), 1);
         assert!(diags.iter().any(|d| d.code == DiagCode::CountCap));
     }
@@ -607,7 +994,7 @@ mod tests {
             max_snapshot_bytes: 30 * 1024 * 1024,
             ..Limits::DEFAULT
         };
-        let (sel, diags) = select_files(&entries, &parsers, &limits);
+        let (sel, diags) = select(&entries, &parsers, &limits);
         let total: u64 = sel
             .iter()
             .map(|s| {

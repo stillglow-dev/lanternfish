@@ -20,6 +20,8 @@ pub mod eco;
 pub mod exposure;
 pub mod gradle;
 pub mod indirect;
+pub mod locks;
+pub mod manifests;
 pub mod maven;
 pub mod pins;
 pub mod sample;
@@ -51,8 +53,39 @@ use crate::version::Version;
 /// ones, and a candidate carries its own scope. 5 (agent-tools §5): a
 /// Gradle `kotlin("x")` is a fact (`>=V`, or the `coreLibrariesVersion` /
 /// Kotlin plugin default), and the Gradle and NuGet published-form rules
-/// change which rows are `confirmed` / `differs`.
-pub const RESOLVER_VERSION: &str = "5";
+/// change which rows are `confirmed` / `differs`. 6: the parsers note a
+/// manifest that may declare more than its rows (a script that is applied,
+/// code that adds a dependency, an import or a member that was not read),
+/// and read Maven extensions and annotation processors, `mavenBom`, project
+/// SDKs, `PackageDownload` and flit's metadata. 7: a Gradle plugin counts in
+/// whatever way it is applied, `tool` lines of a `go.mod` and `protoc`
+/// artifacts are read, and folders of workspace members that are links are
+/// noted. 8: every form of a Gradle script that is not known to add nothing
+/// is noted, and so are a build file under another name, an included build
+/// that is not read and a project whose published name is computed. 9: the
+/// catalogs of yarn and bun are read, an alias in a catalog and
+/// `workspace:other@range` are rows of the real package, and so are the
+/// requirements of a setup.cfg for pbr. 10: an entry of a catalog, an
+/// override or an extension is only certain in a form that is understood
+/// completely, the overrides of a `pnpm-workspace.yaml` are read, and
+/// MSBuild conditions are decided for imports, properties and items alike.
+/// 11: a value of a Gradle property is looked up in the order that Gradle
+/// has and is certain only when every place that can set it is known; a
+/// `version { ... }` block is read; a value of a POM that a profile,
+/// another version of a parent or a second entry can change is not certain,
+/// and a BOM is read with its own properties. 12: npm and Cargo lockfiles
+/// are read and joined with their manifests ([`locks`]); the workspace of a
+/// Cargo package or an npm package is the one that the tool finds, so a
+/// package can move to another one, and its versions with it; and a lockfile
+/// that the build was told not to read is noted. That was made beside 6 to
+/// 11 and still wrote 5, so no graph with a lower number has all of it. 13:
+/// a package of npm has the name that is in its folder or that an override
+/// gives it, hooks of pnpm, plugins of yarn and other roots that a package
+/// can have are noted, and what an MSBuild condition decides is marked; a
+/// Gradle property is certain only where no other project can set it, and the
+/// options in `.mvn/maven.config` are read. That was made beside 12 and still
+/// wrote 11.
+pub const RESOLVER_VERSION: &str = "13";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

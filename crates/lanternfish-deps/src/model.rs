@@ -780,7 +780,7 @@ pub enum DiagCode {
     CountCap,
     /// The file is not valid for its format.
     ParseError,
-    /// The file is not UTF-8.
+    /// The file, or its path, is not UTF-8.
     NotUtf8,
     /// A construct needs evaluation (Groovy/Kotlin/Python/Starlark) and was skipped.
     UnevaluatedExpression,
@@ -793,22 +793,96 @@ pub enum DiagCode {
     /// A `.gitmodules` entry with no gitlink at its path, a gitlink with no
     /// `.gitmodules` entry, or an entry git would not use: no edge.
     UnpairedGitlink,
+    /// The build was told not to index this file's content, so it was not
+    /// read.
+    ExcludedByConfig,
+    /// A manifest that is a symbolic link. Links are not followed.
+    Symlink,
 }
 
 /// Messages of the [`Severity::Info`] notes on a lockfile no manifest
-/// claims: no module and no fact comes from it. [`crate::facts::indirect`]
+/// claims, or whose packages none declares: no fact comes from it. [`crate::facts::indirect`]
 /// looks for exactly these, so a parser that skips such a file uses one of
 /// them.
 pub mod unclaimed_lock {
     /// npm, yarn, pnpm (e.g. Kotlin/JS `kotlin-js-store/yarn.lock`).
     pub const NPM: &str = "lockfile has no package.json in its directory or workspace; its direct \
                            dependencies are unknown, so no facts were taken from it";
+    /// npm, yarn, pnpm: a `package.json` claims it, and none declares a
+    /// dependency.
+    pub const NPM_UNDECLARED: &str = "lockfile lists packages, but no package.json read with it \
+                                      declares a dependency; no facts were taken from it";
     /// `Cargo.lock`.
     pub const CARGO: &str = "no Cargo package or workspace at this lockfile's directory";
     /// `gradle.lockfile`.
     pub const GRADLE: &str = "lockfile outside any Gradle project";
     /// Every one of them.
-    pub const ALL: [&str; 3] = [NPM, CARGO, GRADLE];
+    pub const ALL: [&str; 4] = [NPM, NPM_UNDECLARED, CARGO, GRADLE];
+}
+
+/// Messages of the [`DiagCode::UnevaluatedExpression`] notes on a manifest
+/// that may declare a dependency which has no row, because the declaration
+/// is made elsewhere or by code. [`crate::facts::manifests`] looks for
+/// [`PREFIX`](not_in_full::PREFIX). The texts are fixed: they carry nothing
+/// of the file.
+pub mod not_in_full {
+    /// How each of them starts.
+    pub const PREFIX: &str = "not read in full: ";
+    /// Gradle: `dependencies.add(...)`, a helper, a plugin class.
+    pub const CODE: &str = "not read in full: code of the build may add dependencies";
+    /// Gradle: `apply from:`.
+    pub const APPLIED: &str =
+        "not read in full: it applies a script that declares dependencies or was not read";
+    /// Gradle: an alias that no catalog has, or a computed plugin id.
+    pub const PLUGIN: &str = "not read in full: it applies a plugin whose id is not known";
+    /// Gradle: a settings script that gives a project another build file.
+    pub const BUILD_FILE: &str = "not read in full: it names a build file that is not read as one";
+    /// MSBuild: an import of a file this reader does not look at.
+    pub const IMPORT: &str = "not read in full: it imports a file that is not read";
+    /// A workspace member or a Maven module without a manifest at its place.
+    pub const MEMBER: &str = "not read in full: it names a member that is not in this snapshot";
+    /// A workspace with more patterns than are compared, or with one that is
+    /// written in a way this reader does not know.
+    pub const MEMBERS: &str = "not read in full: it names members in a way that is not read";
+    /// A workspace member that is a symbolic link.
+    pub const LINK: &str = "not read in full: a member is a symbolic link; not followed";
+    /// Maven: an entity of the POM that may stand for a declaration.
+    pub const ENTITY: &str = "not read in full: it uses an XML entity, which is not expanded";
+    /// A section that is not read, or is written in a way that is not.
+    pub const SECTION: &str =
+        "not read in full: it declares dependencies in a place that is not read";
+    /// npm, yarn, pnpm: `catalog:` for a package that no catalog here has.
+    pub const CATALOG: &str = "not read in full: it names a catalog entry that is not here";
+    /// npm, yarn, pnpm, bun: an entry of a catalog, or a specifier, that can
+    /// stand for another package than its name says.
+    pub const ENTRY: &str = "not read in full: it uses an entry whose package is not certain";
+    /// npm, yarn, pnpm: an override that puts another package in the place of
+    /// one.
+    pub const ELSEWHERE: &str = "not read in full: it gives a package of others another dependency";
+    /// pnpm: a `.pnpmfile.cjs`, or a setting that names such a file or a plugin.
+    pub const HOOKS: &str = "not read in full: a hook of pnpm may change its dependencies";
+    /// A lockfile that records a workspace member the tree does not have.
+    pub const LOCKED_MEMBER: &str =
+        "not read in full: it records a member that is not in this snapshot";
+}
+
+/// The [`DiagCode::UnevaluatedExpression`] note on a project that publishes
+/// under a name only the build knows, so that the name in the graph is none
+/// or a guess. [`crate::facts::manifests`] looks for
+/// [`PREFIX`](computed_name::PREFIX) and reads the name after it.
+pub mod computed_name {
+    /// How the note starts.
+    pub const PREFIX: &str = "published name not known: ";
+    /// What stands for a part of the name that is not known.
+    pub const ANY: &str = "*";
+    /// Most bytes of a name in a note; a longer one is not known at all.
+    const MAX: usize = 512;
+
+    /// The note on `name`, with [`ANY`] for what is not known of it.
+    pub fn note(name: &str) -> String {
+        let name = if name.len() > MAX { ANY } else { name };
+        format!("{PREFIX}{name}")
+    }
 }
 
 /// A note about a file the graph could not fully understand.

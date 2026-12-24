@@ -1,0 +1,26 @@
+{
+  "name": "shop",
+  "version": "1.0.0",
+  "lockfileVersion": 2,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "shop",
+      "version": "1.0.0",
+      "dependencies": { "left": "^1.0.0" }
+    },
+    "node_modules/left": {
+      "version": "1.2.0",
+      "resolved": "https://registry.example/left/-/left-1.2.0.tgz"
+    }
+  },
+  "dependencies": {
+    "left": {
+      "version": "1.2.0",
+      "requires": { "only-in-the-old-part": "^1.0.0" }
+    },
+    "only-in-the-old-part": {
+      "version": "1.0.0"
+    }
+  }
+}

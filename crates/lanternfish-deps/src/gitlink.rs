@@ -680,7 +680,9 @@ mod tests {
         GitlinkParser.parse(&ParseInput {
             snapshot: &snap,
             files: &files,
+            unread: &[],
             gitlinks,
+            symlinks: &[],
             superproject_url: base,
             limits: &Limits::DEFAULT,
         })

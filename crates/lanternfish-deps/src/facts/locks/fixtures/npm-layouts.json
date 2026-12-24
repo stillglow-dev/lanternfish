@@ -1,0 +1,512 @@
+[
+ {
+  "shape": "file",
+  "changed": "adddep",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"l0\": \"file:./libs/l0\"}, \"overrides\": {\"b\": \"1.0.0\"}}",
+   "libs/l0/package.json": "{\"name\": \"l0\", \"version\": \"1.0.0\", \"dependencies\": {\"g\": \"~1.0.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"l0\": \"file:./libs/l0\"}}, \"libs/l0\": {\"version\": \"1.0.0\", \"optional\": true}, \"node_modules/l0\": {\"resolved\": \"libs/l0\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "file",
+  "changed": "harmless",
+  "moved": [],
+  "read": [
+   "package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"e\": \"1\", \"l0\": \"file:./libs/l0\"}, \"description\": \"x\", \"scripts\": {\"t\": \"x\"}}",
+   "libs/l0/package.json": "{\"name\": \"l0\", \"version\": \"1.0.0\"}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"e\": \"1\", \"l0\": \"file:./libs/l0\"}}, \"libs/l0\": {\"version\": \"1.0.0\"}, \"node_modules/e\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/e/-/e-1.4.0.tgz\", \"dependencies\": {\"g\": \"1\"}}, \"node_modules/g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\"}, \"node_modules/l0\": {\"resolved\": \"libs/l0\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "file",
+  "changed": "newlib",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"peerDependencies\": {\"b\": \"1\"}, \"peerDependenciesMeta\": {\"b\": {\"optional\": true}}, \"optionalDependencies\": {\"a\": \"~1.0.0\", \"l0\": \"file:./libs/l0\"}}",
+   "libs/l0/package.json": "{\"name\": \"l0\", \"version\": \"1.0.0\", \"dependencies\": {\"newl\": \"file:../new\"}}",
+   "libs/new/package.json": "{\"name\": \"newl\", \"version\": \"1.0.0\", \"devDependencies\": {\"d\": \"1.0.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"a\": \"~1.0.0\", \"l0\": \"file:./libs/l0\"}, \"peerDependencies\": {\"b\": \"1\"}, \"peerDependenciesMeta\": {\"b\": {\"optional\": true}}}, \"libs/l0\": {\"version\": \"1.0.0\", \"optional\": true}, \"node_modules/a\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/a/-/a-1.0.0.tgz\", \"optional\": true}, \"node_modules/l0\": {\"resolved\": \"libs/l0\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "file",
+  "changed": "none",
+  "moved": [],
+  "read": [
+   "package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"g\": \"*\", \"b\": \"old\"}, \"devDependencies\": {\"l0\": \"file:./libs/l0\"}}",
+   "libs/l0/package.json": "{\"name\": \"l0\", \"version\": \"1.0.0\"}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"b\": \"old\", \"g\": \"*\"}, \"devDependencies\": {\"l0\": \"file:./libs/l0\"}}, \"libs/l0\": {\"version\": \"1.0.0\", \"dev\": true}, \"node_modules/b\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/b/-/b-1.0.0.tgz\"}, \"node_modules/g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\"}, \"node_modules/l0\": {\"resolved\": \"libs/l0\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "file",
+  "changed": "over",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"g\": \"^1.0.0\", \"c\": \"^1.0.0\"}, \"peerDependencies\": {\"d\": \"1.x || 2.x\"}, \"devDependencies\": {\"l1\": \"file:./libs/l1\"}, \"overrides\": {\"f\": \"1.0.0\"}}",
+   "libs/l0/package.json": "{\"name\": \"l0\", \"version\": \"1.0.0\", \"dependencies\": {\"d\": \"~1.0.0\"}}",
+   "libs/l1/package.json": "{\"name\": \"l1\", \"version\": \"1.0.0\"}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"c\": \"^1.0.0\", \"g\": \"^1.0.0\"}, \"devDependencies\": {\"l1\": \"file:./libs/l1\"}, \"peerDependencies\": {\"d\": \"1.x || 2.x\"}}, \"libs/l1\": {\"version\": \"1.0.0\", \"dev\": true}, \"node_modules/b\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/b/-/b-1.1.0.tgz\", \"peer\": true, \"dependencies\": {\"e\": \"^1.0.0\"}}, \"node_modules/c\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/c/-/c-1.0.0.tgz\", \"peerDependencies\": {\"b\": \"^1.0.0\"}}, \"node_modules/d\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/d/-/d-1.1.0.tgz\", \"peer\": true, \"dependencies\": {\"f\": \"^0.2.0\"}}, \"node_modules/e\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/e/-/e-1.4.0.tgz\", \"peer\": true, \"dependencies\": {\"g\": \"1\"}}, \"node_modules/f\": {\"version\": \"0.2.0\", \"resolved\": \"https://registry.example/f/-/f-0.2.0.tgz\", \"peer\": true}, \"node_modules/g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\"}, \"node_modules/l1\": {\"resolved\": \"libs/l1\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "file",
+  "changed": "overrm",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"peerDependencies\": {\"a\": \"old\"}, \"peerDependenciesMeta\": {\"a\": {\"optional\": true}}, \"dependencies\": {\"h\": \"^1.0.0\", \"l0\": \"file:./libs/l0\"}}",
+   "libs/l0/package.json": "{\"name\": \"l0\", \"version\": \"1.0.0\"}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"h\": \"^1.0.0\", \"l0\": \"file:./libs/l0\"}, \"peerDependencies\": {\"a\": \"old\"}, \"peerDependenciesMeta\": {\"a\": {\"optional\": true}}}, \"libs/l0\": {\"version\": \"1.0.0\"}, \"node_modules/a\": {\"version\": \"1.3.0\", \"resolved\": \"https://registry.example/a/-/a-1.3.0.tgz\", \"dependencies\": {\"b\": \"^1.0.0\", \"c\": \"^1.0.0\"}}, \"node_modules/a/node_modules/b\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/b/-/b-1.1.0.tgz\", \"dependencies\": {\"e\": \"^1.0.0\"}}, \"node_modules/a/node_modules/c\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/c/-/c-1.0.0.tgz\", \"peerDependencies\": {\"b\": \"^1.0.0\"}}, \"node_modules/b\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/b/-/b-2.0.0.tgz\", \"dependencies\": {\"f\": \"^1.0.0\"}}, \"node_modules/e\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/e/-/e-1.4.0.tgz\", \"dependencies\": {\"g\": \"1\"}}, \"node_modules/f\": {\"version\": \"0.2.0\", \"resolved\": \"https://registry.example/f/-/f-0.2.0.tgz\"}, \"node_modules/g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\"}, \"node_modules/h\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/h/-/h-1.0.0.tgz\", \"dependencies\": {\"a\": \"^1.0.0\", \"b\": \"^2.0.0\"}, \"peerDependencies\": {\"e\": \"1\"}, \"peerDependenciesMeta\": {\"e\": {\"optional\": true}}}, \"node_modules/l0\": {\"resolved\": \"libs/l0\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "file",
+  "changed": "range",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"g\": \"latest\"}, \"dependencies\": {\"l0\": \"file:./libs/l0\"}}",
+   "libs/l0/package.json": "{\"name\": \"l0\", \"version\": \"1.0.0\", \"devDependencies\": {\"b\": \"^1.0.0\"}, \"dependencies\": {\"f\": \"~1.0.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"l0\": \"file:./libs/l0\"}, \"optionalDependencies\": {\"g\": \"latest\"}}, \"libs/l0\": {\"version\": \"1.0.0\", \"dependencies\": {\"f\": \"^1.0.0\"}, \"devDependencies\": {\"b\": \"^1.0.0\"}}, \"node_modules/b\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/b/-/b-1.1.0.tgz\", \"dev\": true, \"dependencies\": {\"e\": \"^1.0.0\"}}, \"node_modules/e\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/e/-/e-1.4.0.tgz\", \"dev\": true, \"dependencies\": {\"g\": \"1\"}}, \"node_modules/f\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/f/-/f-1.4.0.tgz\"}, \"node_modules/g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\", \"devOptional\": true}, \"node_modules/l0\": {\"resolved\": \"libs/l0\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "file",
+  "changed": "rmdep",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {}, \"overrides\": {\"a\": {\"f\": \"1.0.0\"}}}",
+   "libs/l0/package.json": "{\"name\": \"l0\", \"version\": \"1.0.0\", \"dependencies\": {\"h\": \"~1.0.0\", \"b\": \"old\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 2, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"g\": \"^1.0.0\"}}, \"node_modules/g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\"}}, \"dependencies\": {\"g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\"}}}"
+  }
+ },
+ {
+  "shape": "outside",
+  "changed": "adddep",
+  "moved": [
+   "app/package.json"
+  ],
+  "read": [],
+  "files": {
+   "app/package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"x0\": \"file:../ext/x0\"}}",
+   "ext/x0/package.json": "{\"name\": \"x0\", \"version\": \"1.0.0\", \"dependencies\": {\"d\": \"latest\"}}",
+   "app/package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"x0\": \"file:../ext/x0\"}}, \"../ext/x0\": {\"version\": \"1.0.0\", \"optional\": true}, \"node_modules/x0\": {\"resolved\": \"../ext/x0\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "outside",
+  "changed": "harmless",
+  "moved": [],
+  "read": [
+   "app/package.json"
+  ],
+  "files": {
+   "app/package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"devDependencies\": {\"x1\": \"file:../ext/x1\"}, \"optionalDependencies\": {\"x0\": \"file:../ext/x0\"}}",
+   "ext/x0/package.json": "{\"name\": \"x0\", \"version\": \"1.0.0\"}",
+   "ext/x1/package.json": "{\"name\": \"x1\", \"version\": \"1.0.0\", \"dependencies\": {\"b\": \"^1.0.0\", \"a\": \"^1.0.0\"}, \"description\": \"x\", \"scripts\": {\"t\": \"x\"}}",
+   "app/package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"devDependencies\": {\"x1\": \"file:../ext/x1\"}, \"optionalDependencies\": {\"x0\": \"file:../ext/x0\"}}, \"../ext/x0\": {\"version\": \"1.0.0\", \"optional\": true}, \"../ext/x1\": {\"version\": \"1.0.0\", \"dev\": true, \"dependencies\": {\"a\": \"^1.0.0\", \"b\": \"^1.0.0\"}}, \"node_modules/x0\": {\"resolved\": \"../ext/x0\", \"link\": true}, \"node_modules/x1\": {\"resolved\": \"../ext/x1\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "outside",
+  "changed": "newlib",
+  "moved": [
+   "app/package.json"
+  ],
+  "read": [],
+  "files": {
+   "app/package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"x0\": \"file:../ext/x0\"}}",
+   "ext/x0/package.json": "{\"name\": \"x0\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"a\": \"1\"}, \"dependencies\": {\"c\": \"^1.0.0\", \"h\": \"latest\", \"newl\": \"file:../../app/libs/new\"}}",
+   "app/libs/new/package.json": "{\"name\": \"newl\", \"version\": \"1.0.0\", \"dependencies\": {\"b\": \"latest\"}}",
+   "app/package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"x0\": \"file:../ext/x0\"}}, \"../ext/x0\": {\"version\": \"1.0.0\", \"optional\": true, \"dependencies\": {\"c\": \"^1.0.0\", \"h\": \"latest\"}, \"optionalDependencies\": {\"a\": \"1\"}}, \"node_modules/x0\": {\"resolved\": \"../ext/x0\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "outside",
+  "changed": "none",
+  "moved": [],
+  "read": [
+   "app/package.json"
+  ],
+  "files": {
+   "app/package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"devDependencies\": {\"b\": \"old\"}, \"optionalDependencies\": {\"x0\": \"file:../ext/x0\"}}",
+   "ext/x0/package.json": "{\"name\": \"x0\", \"version\": \"1.0.0\", \"dependencies\": {\"g\": \"^1.0.0\"}}",
+   "app/package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"devDependencies\": {\"b\": \"old\"}, \"optionalDependencies\": {\"x0\": \"file:../ext/x0\"}}, \"../ext/x0\": {\"version\": \"1.0.0\", \"optional\": true, \"dependencies\": {\"g\": \"^1.0.0\"}}, \"node_modules/b\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/b/-/b-1.0.0.tgz\", \"dev\": true}, \"node_modules/x0\": {\"resolved\": \"../ext/x0\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "outside",
+  "changed": "over",
+  "moved": [
+   "app/package.json"
+  ],
+  "read": [],
+  "files": {
+   "app/package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"al-b\": \"npm:b@>=1\"}, \"dependencies\": {\"bun\": \"^1.0.0\", \"x2\": \"file:../ext/x2\", \"x1\": \"file:../ext/x1\", \"x0\": \"file:../ext/x0\"}, \"overrides\": {\"b\": \"npm:b@^1.0.0\", \"f\": \"1.0.0\"}}",
+   "ext/x0/package.json": "{\"name\": \"x0\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"al-b\": \"npm:b@1.x || 2.x\", \"x2\": \"file:../x2\"}}",
+   "ext/x1/package.json": "{\"name\": \"x1\", \"version\": \"1.0.0\", \"dependencies\": {\"c\": \"^1.0.0\"}}",
+   "ext/x2/package.json": "{\"name\": \"x2\", \"version\": \"1.0.0\"}",
+   "app/package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"bun\": \"^1.0.0\", \"x0\": \"file:../ext/x0\", \"x1\": \"file:../ext/x1\", \"x2\": \"file:../ext/x2\"}, \"optionalDependencies\": {\"al-b\": \"npm:b@>=1\"}}, \"../ext/x0\": {\"version\": \"1.0.0\", \"optionalDependencies\": {\"al-b\": \"npm:b@1.x || 2.x\", \"x2\": \"file:../x2\"}}, \"../ext/x1\": {\"version\": \"1.0.0\", \"dependencies\": {\"c\": \"^1.0.0\"}}, \"../ext/x2\": {\"version\": \"1.0.0\"}, \"node_modules/al-b\": {\"name\": \"b\", \"version\": \"2.0.0\", \"resolved\": \"https://registry.example/b/-/b-2.0.0.tgz\", \"optional\": true, \"dependencies\": {\"f\": \"^1.0.0\"}}, \"node_modules/bun\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/bun/-/bun-1.0.0.tgz\", \"bundleDependencies\": [\"f\"], \"dependencies\": {\"f\": \"^1.0.0\"}}, \"node_modules/f\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/f/-/f-1.4.0.tgz\"}, \"node_modules/x0\": {\"resolved\": \"../ext/x0\", \"link\": true}, \"node_modules/x1\": {\"resolved\": \"../ext/x1\", \"link\": true}, \"node_modules/x2\": {\"resolved\": \"../ext/x2\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "outside",
+  "changed": "overrm",
+  "moved": [
+   "app/package.json"
+  ],
+  "read": [],
+  "files": {
+   "app/package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"h\": \"1.x || 2.x\", \"x0\": \"file:../ext/x0\"}, \"optionalDependencies\": {\"c\": \"^1.0.0\"}}",
+   "ext/x0/package.json": "{\"name\": \"x0\", \"version\": \"1.0.0\"}",
+   "app/package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"h\": \"1.x || 2.x\", \"x0\": \"file:../ext/x0\"}, \"optionalDependencies\": {\"c\": \"^1.0.0\"}}, \"../ext/x0\": {\"version\": \"1.0.0\"}, \"node_modules/a\": {\"version\": \"1.3.0\", \"resolved\": \"https://registry.example/a/-/a-1.3.0.tgz\", \"dependencies\": {\"b\": \"^1.0.0\", \"c\": \"^1.0.0\"}}, \"node_modules/b\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/b/-/b-2.0.0.tgz\", \"dependencies\": {\"f\": \"^1.0.0\"}}, \"node_modules/c\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/c/-/c-1.0.0.tgz\", \"peerDependencies\": {\"b\": \"^1.0.0\"}}, \"node_modules/f\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/f/-/f-1.4.0.tgz\"}, \"node_modules/h\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/h/-/h-1.0.0.tgz\", \"dependencies\": {\"a\": \"^1.0.0\", \"b\": \"^2.0.0\"}, \"peerDependencies\": {\"e\": \"1\"}, \"peerDependenciesMeta\": {\"e\": {\"optional\": true}}}, \"node_modules/x0\": {\"resolved\": \"../ext/x0\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "outside",
+  "changed": "rmdep",
+  "moved": [
+   "app/package.json"
+  ],
+  "read": [],
+  "files": {
+   "app/package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"devDependencies\": {\"x0\": \"file:../ext/x0\"}}",
+   "ext/x0/package.json": "{\"name\": \"x0\", \"version\": \"1.0.0\", \"dependencies\": {}}",
+   "app/package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"devDependencies\": {\"x0\": \"file:../ext/x0\"}}, \"../ext/x0\": {\"version\": \"1.0.0\", \"dev\": true, \"dependencies\": {\"e\": \"1\"}}, \"node_modules/x0\": {\"resolved\": \"../ext/x0\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "outside",
+  "changed": "section",
+  "moved": [
+   "app/package.json"
+  ],
+  "read": [],
+  "files": {
+   "app/package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"g\": \"latest\", \"x0\": \"file:../ext/x0\"}, \"optionalDependencies\": {\"x1\": \"file:../ext/x1\"}}",
+   "ext/x0/package.json": "{\"name\": \"x0\", \"version\": \"1.0.0\", \"dependencies\": {\"b\": \"latest\", \"h\": \"^1.0.0\", \"e\": \"^1.0.0\"}, \"peerDependencies\": {}}",
+   "ext/x1/package.json": "{\"name\": \"x1\", \"version\": \"1.0.0\"}",
+   "app/package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"g\": \"latest\", \"x0\": \"file:../ext/x0\"}, \"optionalDependencies\": {\"x1\": \"file:../ext/x1\"}}, \"../ext/x0\": {\"version\": \"1.0.0\", \"dependencies\": {\"b\": \"latest\", \"h\": \"^1.0.0\"}, \"peerDependencies\": {\"e\": \"^1.0.0\"}}, \"../ext/x1\": {\"version\": \"1.0.0\", \"optional\": true}, \"node_modules/g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\"}, \"node_modules/x0\": {\"resolved\": \"../ext/x0\", \"link\": true}, \"node_modules/x1\": {\"resolved\": \"../ext/x1\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "adddep",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"devDependencies\": {\"c\": \"^1.0.0\"}, \"dependencies\": {\"f\": \"1.0.0\", \"g\": \"1.0.0\", \"l0\": \"file:./libs/l0\"}}",
+   "libs/l0/package.json": "{\"name\": \"l0\", \"version\": \"1.0.0\", \"devDependencies\": {\"al-bun\": \"npm:bun@>=1\"}, \"dependencies\": {\"h\": \"*\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"f\": \"1.0.0\", \"g\": \"1.0.0\", \"l0\": \"file:./libs/l0\"}, \"devDependencies\": {\"c\": \"^1.0.0\"}}, \"libs/l0\": {\"version\": \"1.0.0\", \"devDependencies\": {\"al-bun\": \"npm:bun@>=1\"}}, \"node_modules/al-bun\": {\"name\": \"bun\", \"version\": \"1.0.0\", \"resolved\": \"https://registry.example/bun/-/bun-1.0.0.tgz\", \"bundleDependencies\": [\"f\"], \"dev\": true, \"dependencies\": {\"f\": \"^1.0.0\"}}, \"node_modules/b\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/b/-/b-1.1.0.tgz\", \"dev\": true, \"peer\": true, \"dependencies\": {\"e\": \"^1.0.0\"}}, \"node_modules/c\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/c/-/c-1.0.0.tgz\", \"dev\": true, \"peerDependencies\": {\"b\": \"^1.0.0\"}}, \"node_modules/e\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/e/-/e-1.4.0.tgz\", \"dev\": true, \"peer\": true, \"dependencies\": {\"g\": \"1\"}}, \"node_modules/f\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/f/-/f-1.0.0.tgz\"}, \"node_modules/g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\"}, \"node_modules/l0\": {\"resolved\": \"libs/l0\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "harmless",
+  "moved": [],
+  "read": [
+   "package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"devDependencies\": {\"al-d\": \"npm:d@1\"}, \"dependencies\": {\"l0\": \"file:./libs/l0\"}, \"overrides\": {\"f\": \"0.2.0\"}, \"description\": \"x\", \"scripts\": {\"t\": \"x\"}}",
+   "libs/l0/package.json": "{\"name\": \"l0\", \"version\": \"1.0.0\"}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"l0\": \"file:./libs/l0\"}, \"devDependencies\": {\"al-d\": \"npm:d@1\"}}, \"libs/l0\": {\"version\": \"1.0.0\"}, \"node_modules/al-d\": {\"name\": \"d\", \"version\": \"1.1.0\", \"resolved\": \"https://registry.example/d/-/d-1.1.0.tgz\", \"dev\": true, \"dependencies\": {\"f\": \"^0.2.0\"}}, \"node_modules/f\": {\"version\": \"0.2.0\", \"resolved\": \"https://registry.example/f/-/f-0.2.0.tgz\", \"dev\": true}, \"node_modules/l0\": {\"resolved\": \"libs/l0\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "newlib",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"l0\": \"file:./libs/l0\"}, \"overrides\": {\"e\": \"1.4.0\"}}",
+   "libs/l0/package.json": "{\"name\": \"l0\", \"version\": \"1.0.0\", \"dependencies\": {\"newl\": \"file:../new\"}}",
+   "libs/new/package.json": "{\"name\": \"newl\", \"version\": \"1.0.0\", \"peerDependencies\": {\"b\": \">=1\"}, \"peerDependenciesMeta\": {\"b\": {\"optional\": true}}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"l0\": \"file:./libs/l0\"}}, \"libs/l0\": {\"version\": \"1.0.0\", \"optional\": true}, \"node_modules/l0\": {\"resolved\": \"libs/l0\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "none",
+  "moved": [],
+  "read": [
+   "package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"a\": \"^1.0.0\", \"bun\": \"^1.0.0\"}}",
+   "libs/l0/package.json": "{\"name\": \"l0\", \"version\": \"1.0.0\", \"devDependencies\": {\"b\": \"1.0.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"a\": \"^1.0.0\", \"bun\": \"^1.0.0\"}}, \"node_modules/a\": {\"version\": \"1.3.0\", \"resolved\": \"https://registry.example/a/-/a-1.3.0.tgz\", \"dependencies\": {\"b\": \"^1.0.0\", \"c\": \"^1.0.0\"}}, \"node_modules/b\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/b/-/b-1.1.0.tgz\", \"dependencies\": {\"e\": \"^1.0.0\"}}, \"node_modules/bun\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/bun/-/bun-1.0.0.tgz\", \"bundleDependencies\": [\"f\"], \"dependencies\": {\"f\": \"^1.0.0\"}}, \"node_modules/c\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/c/-/c-1.0.0.tgz\", \"peerDependencies\": {\"b\": \"^1.0.0\"}}, \"node_modules/e\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/e/-/e-1.4.0.tgz\", \"dependencies\": {\"g\": \"1\"}}, \"node_modules/g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\"}}}"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "over",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"h\": \">=1\"}, \"overrides\": {\"b\": \"npm:b@2.0.0\"}}",
+   "libs/l0/package.json": "{\"name\": \"l0\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"al-a\": \"npm:a@>=1\"}, \"dependencies\": {\"e\": \"latest\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"h\": \">=1\"}}, \"node_modules/a\": {\"version\": \"1.3.0\", \"resolved\": \"https://registry.example/a/-/a-1.3.0.tgz\", \"dependencies\": {\"b\": \"^1.0.0\", \"c\": \"^1.0.0\"}}, \"node_modules/a/node_modules/b\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/b/-/b-1.1.0.tgz\", \"dependencies\": {\"e\": \"^1.0.0\"}}, \"node_modules/a/node_modules/c\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/c/-/c-1.0.0.tgz\", \"peerDependencies\": {\"b\": \"^1.0.0\"}}, \"node_modules/b\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/b/-/b-2.0.0.tgz\", \"dependencies\": {\"f\": \"^1.0.0\"}}, \"node_modules/e\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/e/-/e-1.4.0.tgz\", \"dependencies\": {\"g\": \"1\"}}, \"node_modules/f\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/f/-/f-1.4.0.tgz\"}, \"node_modules/g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\"}, \"node_modules/h\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/h/-/h-1.0.0.tgz\", \"dependencies\": {\"a\": \"^1.0.0\", \"b\": \"^2.0.0\"}, \"peerDependencies\": {\"e\": \"1\"}, \"peerDependenciesMeta\": {\"e\": {\"optional\": true}}}}}"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "resolutions",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"devDependencies\": {\"c\": \"^1.0.0\"}, \"dependencies\": {\"f\": \"latest\", \"l0\": \"file:./libs/l0\"}, \"overrides\": {\"b@^1.0.0\": \"2.0.0\"}, \"resolutions\": {\"b\": \"1.0.0\"}}",
+   "libs/l0/package.json": "{\"name\": \"l0\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"c\": \"^1.0.0\"}, \"peerDependencies\": {\"bun\": \"latest\"}, \"devDependencies\": {\"a\": \"^2.0.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"f\": \"latest\", \"l0\": \"file:./libs/l0\"}, \"devDependencies\": {\"c\": \"^1.0.0\"}}, \"libs/l0\": {\"version\": \"1.0.0\", \"devDependencies\": {\"a\": \"^2.0.0\"}, \"optionalDependencies\": {\"c\": \"^1.0.0\"}, \"peerDependencies\": {\"bun\": \"latest\"}}, \"node_modules/a\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/a/-/a-2.0.0.tgz\", \"dev\": true, \"dependencies\": {\"d\": \"^1.0.0\"}}, \"node_modules/b\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/b/-/b-2.0.0.tgz\", \"devOptional\": true, \"peer\": true, \"dependencies\": {\"f\": \"^1.0.0\"}}, \"node_modules/bun\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/bun/-/bun-1.0.0.tgz\", \"bundleDependencies\": [\"f\"], \"peer\": true, \"dependencies\": {\"f\": \"^1.0.0\"}}, \"node_modules/c\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/c/-/c-1.0.0.tgz\", \"devOptional\": true, \"peerDependencies\": {\"b\": \"^1.0.0\"}}, \"node_modules/d\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/d/-/d-1.1.0.tgz\", \"dev\": true, \"dependencies\": {\"f\": \"^0.2.0\"}}, \"node_modules/d/node_modules/f\": {\"version\": \"0.2.0\", \"resolved\": \"https://registry.example/f/-/f-0.2.0.tgz\", \"dev\": true}, \"node_modules/f\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/f/-/f-1.4.0.tgz\"}, \"node_modules/l0\": {\"resolved\": \"libs/l0\", \"link\": true}}}"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "rmdep",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {}}",
+   "libs/l0/package.json": "{\"name\": \"l0\", \"version\": \"1.0.0\", \"devDependencies\": {\"c\": \"*\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"g\": \"1.x || 2.x\"}}, \"node_modules/g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\"}}}"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "adddep",
+  "moved": [
+   "packages/p0/package.json",
+   "packages/p1/package.json"
+  ],
+  "read": [
+   "package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/p0\", \"packages/p1\"]}",
+   "packages/p0/package.json": "{\"name\": \"p0\", \"version\": \"1.0.0\", \"dependencies\": {\"p1\": \"*\"}}",
+   "packages/p1/package.json": "{\"name\": \"p1\", \"version\": \"1.0.0\", \"dependencies\": {\"b\": \"1.0.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/p0\", \"packages/p1\"]}, \"node_modules/p0\": {\"resolved\": \"packages/p0\", \"link\": true}, \"node_modules/p1\": {\"resolved\": \"packages/p1\", \"link\": true}, \"packages/p0\": {\"version\": \"1.0.0\", \"dependencies\": {\"p1\": \"*\"}}, \"packages/p1\": {\"version\": \"1.0.0\"}}}"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "engines",
+  "moved": [
+   "package.json",
+   "packages/p0/package.json",
+   "packages/p1/package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/p0\", \"packages/p1\"], \"devDependencies\": {\"p1\": \"^1.0.0\"}, \"overrides\": {\"b\": \"npm:b@2.0.0\"}}",
+   "packages/p0/package.json": "{\"name\": \"p0\", \"version\": \"1.0.0\", \"dependencies\": {\"bun\": \"^1.0.0\", \"b\": \"*\"}, \"engines\": {\"node\": \">=1\"}}",
+   "packages/p1/package.json": "{\"name\": \"p1\", \"version\": \"1.0.0\", \"peerDependencies\": {\"b\": \"^1.0.0\"}, \"peerDependenciesMeta\": {\"b\": {\"optional\": true}}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/p0\", \"packages/p1\"], \"devDependencies\": {\"p1\": \"^1.0.0\"}}, \"node_modules/b\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/b/-/b-2.0.0.tgz\", \"dependencies\": {\"f\": \"^1.0.0\"}}, \"node_modules/bun\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/bun/-/bun-1.0.0.tgz\", \"bundleDependencies\": [\"f\"], \"dependencies\": {\"f\": \"^1.0.0\"}}, \"node_modules/f\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/f/-/f-1.4.0.tgz\"}, \"node_modules/p0\": {\"resolved\": \"packages/p0\", \"link\": true}, \"node_modules/p1\": {\"resolved\": \"packages/p1\", \"link\": true}, \"packages/p0\": {\"version\": \"1.0.0\", \"dependencies\": {\"b\": \"*\", \"bun\": \"^1.0.0\"}}, \"packages/p1\": {\"version\": \"1.0.0\", \"peerDependencies\": {\"b\": \"^1.0.0\"}, \"peerDependenciesMeta\": {\"b\": {\"optional\": true}}}}}"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "harmless",
+  "moved": [],
+  "read": [
+   "package.json",
+   "packages/p0/package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/p0\"], \"dependencies\": {\"a\": \"~1.0.0\", \"@s/p0\": \"^1.0.0\"}}",
+   "packages/p0/package.json": "{\"name\": \"@s/p0\", \"version\": \"1.0.0\", \"description\": \"x\", \"scripts\": {\"t\": \"x\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 2, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/p0\"], \"dependencies\": {\"@s/p0\": \"^1.0.0\", \"a\": \"~1.0.0\"}}, \"node_modules/@s/p0\": {\"resolved\": \"packages/p0\", \"link\": true}, \"node_modules/a\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/a/-/a-1.0.0.tgz\"}, \"packages/p0\": {\"name\": \"@s/p0\", \"version\": \"1.0.0\"}}, \"dependencies\": {\"@s/p0\": {\"version\": \"file:packages/p0\"}, \"a\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/a/-/a-1.0.0.tgz\"}}}"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "memberover",
+  "moved": [],
+  "read": [
+   "package.json",
+   "packages/p0/package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"peerDependencies\": {\"b\": \"^2.0.0\"}, \"overrides\": {\"a\": {\"e\": \"1.4.0\"}}}",
+   "packages/p0/package.json": "{\"name\": \"p0\", \"version\": \"1.0.0\", \"overrides\": {\"b\": \"2.0.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"peerDependencies\": {\"b\": \"^2.0.0\"}}, \"node_modules/b\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/b/-/b-2.0.0.tgz\", \"peer\": true, \"dependencies\": {\"f\": \"^1.0.0\"}}, \"node_modules/f\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/f/-/f-1.4.0.tgz\", \"peer\": true}, \"node_modules/p0\": {\"resolved\": \"packages/p0\", \"link\": true}, \"packages/p0\": {\"version\": \"1.0.0\"}}}"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "name",
+  "moved": [
+   "packages/p1/package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"other\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"peerDependencies\": {\"bun\": \"^1.0.0\"}, \"peerDependenciesMeta\": {\"bun\": {\"optional\": true}}, \"dependencies\": {\"p0\": \"*\"}, \"overrides\": {\"b\": \"^1.0.0\"}}",
+   "packages/p0/package.json": "{\"name\": \"p0\", \"version\": \"1.0.0\", \"dependencies\": {\"bun\": \"latest\", \"c\": \"1.0.0\"}, \"devDependencies\": {\"e\": \">=1\"}}",
+   "packages/p1/package.json": "{\"name\": \"@s/p1\", \"version\": \"1.0.0\", \"devDependencies\": {\"b\": \"1.0.0\"}, \"dependencies\": {\"c\": \"~1.0.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"dependencies\": {\"p0\": \"*\"}, \"peerDependencies\": {\"bun\": \"^1.0.0\"}, \"peerDependenciesMeta\": {\"bun\": {\"optional\": true}}}, \"node_modules/@s/p1\": {\"resolved\": \"packages/p1\", \"link\": true}, \"node_modules/b\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/b/-/b-1.1.0.tgz\", \"dependencies\": {\"e\": \"^1.0.0\"}}, \"node_modules/bun\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/bun/-/bun-1.0.0.tgz\", \"bundleDependencies\": [\"f\"], \"dependencies\": {\"f\": \"^1.0.0\"}}, \"node_modules/c\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/c/-/c-1.0.0.tgz\", \"peerDependencies\": {\"b\": \"^1.0.0\"}}, \"node_modules/e\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/e/-/e-1.4.0.tgz\", \"dependencies\": {\"g\": \"1\"}}, \"node_modules/g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\"}, \"node_modules/p0\": {\"resolved\": \"packages/p0\", \"link\": true}, \"packages/p0\": {\"version\": \"1.0.0\", \"dependencies\": {\"bun\": \"latest\", \"c\": \"1.0.0\"}, \"devDependencies\": {\"e\": \">=1\"}}, \"packages/p1\": {\"name\": \"@s/p1\", \"version\": \"1.0.0\", \"dependencies\": {\"c\": \"~1.0.0\"}, \"devDependencies\": {\"b\": \"1.0.0\"}}}}"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "nameclash",
+  "moved": [
+   "package.json"
+  ],
+  "read": [
+   "packages/p1/package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"peerDependencies\": {\"b\": \"old\", \"a\": \"1.0.0\", \"e\": \">=1\"}, \"dependencies\": {\"@s/p1\": \"1.0.0\"}}",
+   "packages/p0/package.json": "{\"name\": \"e\", \"version\": \"1.0.0\", \"dependencies\": {\"a\": \"1\", \"b\": \">=1\", \"@s/p1\": \"1.0.0\"}}",
+   "packages/p1/package.json": "{\"name\": \"@s/p1\", \"version\": \"1.0.0\"}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"dependencies\": {\"@s/p1\": \"1.0.0\"}, \"peerDependencies\": {\"a\": \"1.0.0\", \"b\": \"old\", \"e\": \">=1\"}}, \"node_modules/@s/p0\": {\"resolved\": \"packages/p0\", \"link\": true}, \"node_modules/@s/p1\": {\"resolved\": \"packages/p1\", \"link\": true}, \"node_modules/a\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/a/-/a-1.0.0.tgz\"}, \"node_modules/b\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/b/-/b-1.0.0.tgz\"}, \"node_modules/e\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/e/-/e-1.4.0.tgz\", \"peer\": true, \"dependencies\": {\"g\": \"1\"}}, \"node_modules/g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\", \"peer\": true}, \"packages/p0\": {\"name\": \"@s/p0\", \"version\": \"1.0.0\", \"dependencies\": {\"@s/p1\": \"1.0.0\", \"a\": \"1\", \"b\": \">=1\"}}, \"packages/p1\": {\"name\": \"@s/p1\", \"version\": \"1.0.0\"}}}"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "newlib",
+  "moved": [
+   "package.json",
+   "packages/p0/package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"optionalDependencies\": {\"a\": \"1.0.0\", \"p0\": \"1.0.0\"}}",
+   "packages/p0/package.json": "{\"name\": \"p0\", \"version\": \"1.0.0\", \"dependencies\": {\"newl\": \"file:../../libs/new\"}}",
+   "packages/p1/package.json": "{\"name\": \"p1\", \"version\": \"1.0.0\", \"peerDependencies\": {\"b\": \"1.0.0\"}}",
+   "libs/new/package.json": "{\"name\": \"newl\", \"version\": \"1.0.0\", \"devDependencies\": {\"c\": \"1.x || 2.x\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"optionalDependencies\": {\"a\": \"1.0.0\", \"p0\": \"1.0.0\"}}, \"node_modules/a\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/a/-/a-1.0.0.tgz\", \"optional\": true}, \"node_modules/b\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/b/-/b-1.0.0.tgz\", \"peer\": true}, \"node_modules/p0\": {\"resolved\": \"packages/p0\", \"link\": true}, \"node_modules/p1\": {\"resolved\": \"packages/p1\", \"link\": true}, \"packages/p0\": {\"version\": \"1.0.0\"}, \"packages/p1\": {\"version\": \"1.0.0\", \"peerDependencies\": {\"b\": \"1.0.0\"}}}}"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "newpkg",
+  "moved": [
+   "package.json",
+   "packages/new/package.json",
+   "packages/p0/package.json"
+  ],
+  "read": [
+   "packages/p1/package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"dependencies\": {\"p1\": \"*\"}, \"optionalDependencies\": {\"@s/p0\": \"^1.0.0\"}, \"overrides\": {\"f\": \"0.2.0\"}}",
+   "packages/p0/package.json": "{\"name\": \"@s/p0\", \"version\": \"1.0.0\", \"peerDependencies\": {\"f\": \"^1.0.0\"}}",
+   "packages/p1/package.json": "{\"name\": \"p1\", \"version\": \"1.0.0\"}",
+   "packages/new/package.json": "{\"name\": \"new\", \"version\": \"1.0.0\", \"optionalDependencies\": {\"b\": \"^2.0.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"dependencies\": {\"p1\": \"*\"}, \"optionalDependencies\": {\"@s/p0\": \"^1.0.0\"}}, \"node_modules/@s/p0\": {\"resolved\": \"packages/p0\", \"link\": true}, \"node_modules/f\": {\"version\": \"0.2.0\", \"resolved\": \"https://registry.example/f/-/f-0.2.0.tgz\", \"peer\": true}, \"node_modules/p1\": {\"resolved\": \"packages/p1\", \"link\": true}, \"packages/p0\": {\"name\": \"@s/p0\", \"version\": \"1.0.0\", \"peerDependencies\": {\"f\": \"^1.0.0\"}}, \"packages/p1\": {\"version\": \"1.0.0\"}}}"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "over",
+  "moved": [
+   "package.json"
+  ],
+  "read": [
+   "packages/p0/package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/p0\"], \"optionalDependencies\": {\"al-a\": \"npm:a@^1.0.0\"}, \"overrides\": {\"b\": \"1.1.0\"}}",
+   "packages/p0/package.json": "{\"name\": \"p0\", \"version\": \"1.0.0\"}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/p0\"], \"optionalDependencies\": {\"al-a\": \"npm:a@^1.0.0\"}}, \"node_modules/al-a\": {\"name\": \"a\", \"version\": \"1.3.0\", \"resolved\": \"https://registry.example/a/-/a-1.3.0.tgz\", \"optional\": true, \"dependencies\": {\"b\": \"^1.0.0\", \"c\": \"^1.0.0\"}}, \"node_modules/b\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/b/-/b-1.0.0.tgz\", \"optional\": true}, \"node_modules/c\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/c/-/c-1.0.0.tgz\", \"optional\": true, \"peerDependencies\": {\"b\": \"^1.0.0\"}}, \"node_modules/p0\": {\"resolved\": \"packages/p0\", \"link\": true}, \"packages/p0\": {\"version\": \"1.0.0\"}}}"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "range",
+  "moved": [
+   "package.json",
+   "packages/p1/package.json"
+  ],
+  "read": [
+   "packages/p0/package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"dependencies\": {\"e\": \"1.0.0\"}, \"devDependencies\": {\"b\": \"latest\"}, \"overrides\": {\"f@^1.0.0\": \"1.0.0\"}}",
+   "packages/p0/package.json": "{\"name\": \"@s/p0\", \"version\": \"1.0.0\"}",
+   "packages/p1/package.json": "{\"name\": \"p1\", \"version\": \"1.0.0\", \"dependencies\": {\"a\": \"^1.2.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"dependencies\": {\"e\": \">=1\"}, \"devDependencies\": {\"b\": \"latest\"}}, \"node_modules/@s/p0\": {\"resolved\": \"packages/p0\", \"link\": true}, \"node_modules/a\": {\"version\": \"1.3.0\", \"resolved\": \"https://registry.example/a/-/a-1.3.0.tgz\", \"dependencies\": {\"b\": \"^1.0.0\", \"c\": \"^1.0.0\"}}, \"node_modules/b\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/b/-/b-1.1.0.tgz\", \"dependencies\": {\"e\": \"^1.0.0\"}}, \"node_modules/c\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/c/-/c-1.0.0.tgz\", \"peerDependencies\": {\"b\": \"^1.0.0\"}}, \"node_modules/e\": {\"version\": \"1.4.0\", \"resolved\": \"https://registry.example/e/-/e-1.4.0.tgz\", \"dependencies\": {\"g\": \"1\"}}, \"node_modules/g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\"}, \"node_modules/p1\": {\"resolved\": \"packages/p1\", \"link\": true}, \"packages/p0\": {\"name\": \"@s/p0\", \"version\": \"1.0.0\"}, \"packages/p1\": {\"version\": \"1.0.0\", \"dependencies\": {\"a\": \"^1.2.0\"}}}}"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "rmdep",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"dependencies\": {}, \"overrides\": {\"b\": \"1.1.0\"}}",
+   "packages/p0/package.json": "{\"name\": \"p0\", \"version\": \"1.0.0\", \"peerDependencies\": {\"g\": \"~1.0.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"dependencies\": {\"g\": \"^1.0.0\"}}, \"node_modules/g\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/g/-/g-1.0.0.tgz\"}, \"node_modules/p0\": {\"resolved\": \"packages/p0\", \"link\": true}, \"packages/p0\": {\"version\": \"1.0.0\", \"peerDependencies\": {\"g\": \"~1.0.0\"}}}}"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "rmpkg",
+  "moved": [
+   "package.json",
+   "packages/p1/package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"dependencies\": {\"p0\": \"^1.0.0\"}, \"overrides\": {\"f\": \"0.2.0\"}}",
+   "packages/p1/package.json": "{\"name\": \"p1\", \"version\": \"1.0.0\", \"dependencies\": {\"f\": \"1\", \"p2\": \"*\"}}",
+   "packages/p2/package.json": "{\"name\": \"p2\", \"version\": \"1.0.0\", \"devDependencies\": {\"bun\": \"old\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"dependencies\": {\"p0\": \"^1.0.0\"}}, \"node_modules/a\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/a/-/a-1.0.0.tgz\"}, \"node_modules/b\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/b/-/b-2.0.0.tgz\", \"dependencies\": {\"f\": \"^1.0.0\"}}, \"node_modules/bun\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/bun/-/bun-1.0.0.tgz\", \"bundleDependencies\": [\"f\"], \"dev\": true, \"dependencies\": {\"f\": \"^1.0.0\"}}, \"node_modules/f\": {\"version\": \"0.2.0\", \"resolved\": \"https://registry.example/f/-/f-0.2.0.tgz\"}, \"node_modules/h\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/h/-/h-1.0.0.tgz\", \"dependencies\": {\"a\": \"^1.0.0\", \"b\": \"^2.0.0\"}, \"peerDependencies\": {\"e\": \"1\"}, \"peerDependenciesMeta\": {\"e\": {\"optional\": true}}}, \"node_modules/p0\": {\"resolved\": \"packages/p0\", \"link\": true}, \"node_modules/p1\": {\"resolved\": \"packages/p1\", \"link\": true}, \"node_modules/p2\": {\"resolved\": \"packages/p2\", \"link\": true}, \"packages/p0\": {\"version\": \"1.0.0\", \"dependencies\": {\"h\": \"1.x || 2.x\"}, \"peerDependencies\": {\"a\": \"1.0.0\", \"b\": \"1.0.0\"}, \"peerDependenciesMeta\": {\"b\": {\"optional\": true}}}, \"packages/p1\": {\"version\": \"1.0.0\", \"dependencies\": {\"f\": \"1\", \"p2\": \"*\"}}, \"packages/p2\": {\"version\": \"1.0.0\", \"devDependencies\": {\"bun\": \"old\"}}}}"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "wsglob",
+  "moved": [
+   "package.json",
+   "packages/p0/package.json"
+  ],
+  "read": [
+   "packages/p1/package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\", \"libs/*\"], \"dependencies\": {\"p1\": \"*\"}, \"optionalDependencies\": {\"@s/p0\": \"^1.0.0\"}, \"overrides\": {\"f\": \"0.2.0\"}}",
+   "packages/p0/package.json": "{\"name\": \"@s/p0\", \"version\": \"1.0.0\", \"peerDependencies\": {\"f\": \"^1.0.0\"}}",
+   "packages/p1/package.json": "{\"name\": \"p1\", \"version\": \"1.0.0\"}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"packages/*\"], \"dependencies\": {\"p1\": \"*\"}, \"optionalDependencies\": {\"@s/p0\": \"^1.0.0\"}}, \"node_modules/@s/p0\": {\"resolved\": \"packages/p0\", \"link\": true}, \"node_modules/f\": {\"version\": \"0.2.0\", \"resolved\": \"https://registry.example/f/-/f-0.2.0.tgz\", \"peer\": true}, \"node_modules/p1\": {\"resolved\": \"packages/p1\", \"link\": true}, \"packages/p0\": {\"name\": \"@s/p0\", \"version\": \"1.0.0\", \"peerDependencies\": {\"f\": \"^1.0.0\"}}, \"packages/p1\": {\"version\": \"1.0.0\"}}}"
+  }
+ }
+]

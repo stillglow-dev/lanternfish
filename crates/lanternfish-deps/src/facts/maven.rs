@@ -8,7 +8,7 @@
 //!   `external_property` (it may come from `-D` or `settings.xml`). Every
 //!   substitution is a `property` hop.
 //! - **Parent chain**: inside the snapshot first (`relativePath`, then a
-//!   unique `group:artifact`), then in the corpus at the **exact** parent
+//!   unique `group:artifact`), unless it has another version there, then in the corpus at the **exact** parent
 //!   version. Each link is a source.
 //! - **dependencyManagement**: the POM's own entries, then the parent chain
 //!   nearest first, then imported BOMs, each BOM recursively (its own
@@ -28,8 +28,12 @@
 //!   an ancestor's) adds a `profile:<id>` fact; when that profile may be
 //!   active without `-P` (`<activation>` with activeByDefault=true or any
 //!   condition) the default value is `unresolved(profile_dependent <id>)`.
-//!   Profiles of parents and BOMs are not applied; their sources carry the
-//!   note `profiles_ignored`.
+//!   The same holds for a value, a managed version and an inherited
+//!   dependency that such a profile of a parent or a BOM can change, and for
+//!   an entry that a profile declares again. What else the profiles of
+//!   parents and BOMs add is not applied; their sources carry the note
+//!   `profiles_ignored`. An entry that a section has twice, with two
+//!   versions, is `unresolved(declared_twice)`.
 //! - **Management key**: `groupId:artifactId` plus a non-default `type` /
 //!   `classifier` (a `test-jar` entry never manages the jar); such a managed
 //!   fact's condition names the variant (`type:test-jar`).
@@ -49,9 +53,10 @@ use super::{
     MAX_SOURCES_TOTAL, MAX_WORLDS, ModuleFacts, PUBLISHER_CAP, Publisher, Role, Slot, Source,
     SourceKind, ValueKind,
 };
-use crate::jvm::{join, version_constraint, xml};
+use crate::jvm::{can_be_active, join, maven_scope, version_constraint, xml};
 use crate::model::{Ecosystem, Scope, SnapshotId};
 use crate::parser::{Limits, SourceFile, basename, dirname};
+use crate::version::{Version, parse_range};
 
 /// Most managed facts per module (spring-boot-dependencies alone manages
 /// about a thousand coordinates); the rest is a module reason.
@@ -75,8 +80,8 @@ pub struct Entry {
     pub version: Option<String>,
     /// `scope`.
     pub scope: Option<String>,
-    /// `<optional>true</optional>`.
-    pub optional: bool,
+    /// `optional`.
+    pub optional: Option<String>,
     /// `type` (`None`: `jar`).
     pub kind: Option<String>,
     /// `classifier`.
@@ -86,6 +91,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// `groupId:artifactId` as they are written.
+    fn raw_name(&self) -> String {
+        let of = |s: &Option<String>| s.as_deref().map(str::trim).unwrap_or("").to_string();
+        format!("{}:{}", of(&self.group), of(&self.artifact))
+    }
+
     /// The non-default part of Maven's management key
     /// (`groupId:artifactId:type[:classifier]`): empty for a plain jar.
     fn variant(&self) -> String {
@@ -127,18 +138,32 @@ pub struct Section {
     pub plugins: Vec<Entry>,
     /// `<build><pluginManagement><plugins>`.
     pub plugin_managed: Vec<Entry>,
+    /// What the build runs with beside its plugins: their own dependencies,
+    /// annotation processors, extensions, and the `<reporting>` plugins.
+    pub tools: Vec<Entry>,
     /// A profile that may be active without `-P`: its `<activation>` has
     /// `activeByDefault=true` or any condition (jdk, os, file, property).
     pub activation: bool,
 }
 
 impl Section {
+    /// Its entries, by where they stand.
+    fn entries(&self) -> [(At, &Vec<Entry>); 4] {
+        [
+            (At::Managed, &self.managed),
+            (At::PluginManaged, &self.plugin_managed),
+            (At::Dependency, &self.deps),
+            (At::Plugin, &self.plugins),
+        ]
+    }
+
     fn is_empty(&self) -> bool {
         self.properties.is_empty()
             && self.managed.is_empty()
             && self.deps.is_empty()
             && self.plugins.is_empty()
             && self.plugin_managed.is_empty()
+            && self.tools.is_empty()
     }
 }
 
@@ -179,6 +204,117 @@ pub struct Pom {
     pub main: Section,
     /// `<profiles>`: id, line, section.
     pub profiles: Vec<(String, u32, Section)>,
+    /// What those that can be active without `-P` give.
+    auto: Auto,
+}
+
+/// What the profiles of a POM give that can be active without `-P`: the id of
+/// the profile and the value, as it is written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Auto {
+    /// By property.
+    properties: HashMap<String, Vec<(String, String)>>,
+    /// By place (see [`At`]), name and variant of an entry.
+    entries: HashMap<EntryKey, Vec<(usize, String, Option<String>)>>,
+    /// The entries that the main section has more than once, with other
+    /// versions.
+    twice: HashSet<EntryKey>,
+    /// The same for each profile, by its place.
+    twice_in: HashSet<(usize, EntryKey)>,
+}
+
+/// The place, the name and the variant of an entry.
+type EntryKey = (At, String, String);
+
+/// Where an entry of a POM stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum At {
+    Managed,
+    PluginManaged,
+    Dependency,
+    Plugin,
+}
+
+impl Auto {
+    fn of(p: &Pom) -> Self {
+        let mut out = Auto::default();
+        let mut seen: HashMap<EntryKey, &Option<String>> = HashMap::new();
+        for (at, list) in p.main.entries() {
+            for e in list {
+                let key = (at, e.raw_name(), e.variant());
+                if *seen.entry(key.clone()).or_insert(&e.version) != &e.version {
+                    out.twice.insert(key);
+                }
+            }
+        }
+        for (i, (_, _, s)) in p.profiles.iter().enumerate() {
+            let mut seen: HashMap<EntryKey, &Option<String>> = HashMap::new();
+            for (at, list) in s.entries() {
+                for e in list {
+                    let key = (at, e.raw_name(), e.variant());
+                    if *seen.entry(key.clone()).or_insert(&e.version) != &e.version {
+                        out.twice_in.insert((i, key));
+                    }
+                }
+            }
+        }
+        for (i, (id, _, s)) in p.profiles.iter().enumerate() {
+            if !s.activation {
+                continue;
+            }
+            for (k, v, _) in &s.properties {
+                let all = out.properties.entry(k.clone()).or_default();
+                all.push((id.clone(), v.clone()));
+            }
+            for (at, list) in s.entries() {
+                for e in list {
+                    let all = out
+                        .entries
+                        .entry((at, e.raw_name(), e.variant()))
+                        .or_default();
+                    all.push((i, id.clone(), e.version.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The profile that gives the property `name` another value than `v`.
+    fn property(&self, name: &str, v: &str) -> Option<&str> {
+        let all = self.properties.get(name)?;
+        all.iter().find(|(_, x)| x != v).map(|(id, _)| id.as_str())
+    }
+
+    /// Why the entry `e` of the profile `of` is not the only one: the same
+    /// profile has it twice, or a later one that can be active has it too.
+    fn in_profile(&self, p: &Pom, of: &str, at: At, e: &Entry) -> Option<String> {
+        let (name, variant) = (e.raw_name(), e.variant());
+        let own = p.profiles.iter().position(|(id, _, _)| id == of)?;
+        let key = (at, name, variant);
+        if self.twice_in.contains(&(own, key.clone())) {
+            return Some("declared_twice".into());
+        }
+        let all = self.entries.get(&key)?.iter();
+        let mut later = all.filter(|(k, _, v)| *k > own && *v != e.version);
+        later.next().map(|(_, id, _)| by_profile(id))
+    }
+
+    /// Why the entry `e` of the main section is not the only one: a profile
+    /// has it with another version, or the section itself.
+    fn entry(&self, at: At, e: &Entry) -> Option<String> {
+        let key = (at, e.raw_name(), e.variant());
+        if self.twice.contains(&key) {
+            return Some("declared_twice".into());
+        }
+        self.profile_of(at, e)
+    }
+
+    /// The same for the profiles alone.
+    fn profile_of(&self, at: At, e: &Entry) -> Option<String> {
+        let mut all = self.entries.get(&(at, e.raw_name(), e.variant()))?.iter();
+        let other = all.find(|(_, _, v)| *v != e.version);
+        other.map(|(_, id, _)| by_profile(id))
+    }
 }
 
 impl Pom {
@@ -209,7 +345,7 @@ fn entry(e: &xml::Element, default_group: Option<&str>) -> Entry {
         artifact: e.text_of("artifactId").map(str::to_string),
         version: e.text_of("version").map(str::to_string),
         scope: e.text_of("scope").map(str::to_string),
-        optional: e.text_of("optional") == Some("true"),
+        optional: e.text_of("optional").map(str::to_string),
         kind: e.text_of("type").map(str::to_string),
         classifier: e.text_of("classifier").map(str::to_string),
         line: e.child("artifactId").map_or(e.line, |a| a.line),
@@ -248,6 +384,16 @@ fn section(e: &xml::Element) -> Section {
             .children_named("plugin")
             .map(|p| entry(p, Some("org.apache.maven.plugins")))
             .collect();
+    }
+    s.tools = crate::jvm::build_classpath(e)
+        .into_iter()
+        .map(|d| entry(d, None))
+        .collect();
+    if let Some(ps) = e.path(&["reporting", "plugins"]) {
+        s.tools.extend(
+            ps.children_named("plugin")
+                .map(|p| entry(p, Some("org.apache.maven.plugins"))),
+        );
     }
     s
 }
@@ -288,18 +434,15 @@ pub fn parse_pom(path: &str, blob_oid: &str, text: &str, limits: &Limits) -> Opt
         for pr in profiles.children_named("profile") {
             let id = pr.text_of("id").unwrap_or("").to_string();
             let mut sec = section(pr);
-            sec.activation = pr.child("activation").is_some_and(|a| {
-                a.children.iter().any(|c| {
-                    c.name != "activeByDefault" || c.text.trim().eq_ignore_ascii_case("true")
-                })
-            });
+            sec.activation = pr.child("activation").is_some_and(can_be_active);
             p.profiles.push((id, pr.line, sec));
         }
     }
+    p.auto = Auto::of(&p);
     Some(p)
 }
 
-/// `.mvn/maven.config`: `-Dname=value` user properties, one directory.
+/// `.mvn/maven.config`: what it adds to every command line of a build.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MavenConfig {
     /// The directory holding `.mvn/` (the multi-module project root).
@@ -310,41 +453,199 @@ pub struct MavenConfig {
     pub blob_oid: String,
     /// `name`, `value`, line.
     pub props: Vec<(String, String, u32)>,
+    /// Names that can have another value than `props` says: Maven before 3.9
+    /// reads a line with a space in another way.
+    pub maybe: BTreeSet<String>,
+    /// The profiles that `-P` makes active.
+    pub profiles: BTreeSet<String>,
+    /// It names a settings file, which can give any property a value.
+    pub settings: bool,
+    /// The POM that `-f` names in the place of `pom.xml`, with the line.
+    pub file: Option<(String, u32)>,
+    /// By name: the place in `props` of the one that counts.
+    last: HashMap<String, usize>,
 }
 
-/// Parse `.mvn/maven.config` as a literal token list (`-Dx=y`, `-D x=y`,
-/// `--define x=y`); every other option is ignored.
-pub fn parse_maven_config(path: &str, blob_oid: &str, text: &str) -> MavenConfig {
-    let dir = dirname(dirname(path)).to_string();
-    let mut props = Vec::new();
-    for (n, l) in text.lines().enumerate() {
-        let line = u32::try_from(n + 1).unwrap_or(u32::MAX);
-        let mut toks = l.split_whitespace();
-        while let Some(t) = toks.next() {
-            let kv = if let Some(rest) = t.strip_prefix("-D") {
-                if rest.is_empty() {
-                    toks.next()
-                } else {
-                    Some(rest)
-                }
-            } else if t == "--define" {
-                toks.next()
-            } else {
-                None
-            };
-            if let Some(kv) = kv {
-                let (k, v) = kv.split_once('=').unwrap_or((kv, "true"));
-                if !k.is_empty() && props.len() < 4096 {
-                    props.push((k.to_string(), v.to_string(), line));
-                }
+/// What stands for a settings file in a reason.
+pub(crate) const SETTINGS: &str = "the settings file of .mvn/maven.config";
+/// What stands for a value of the file itself.
+pub(crate) const CONFIG: &str = ".mvn/maven.config";
+
+/// Most options of one `.mvn/maven.config` that are read. With more, no
+/// property is certain.
+const MAX_OPTIONS: usize = 512;
+
+/// Most of these files, one above the other, that are looked at for a POM.
+/// With more, no property is certain.
+const MAX_NEAR: usize = 8;
+
+impl MavenConfig {
+    /// The value and the line of the property `name`.
+    pub(crate) fn value(&self, name: &str) -> Option<(&str, u32)> {
+        let (_, v, line) = self.props.get(*self.last.get(name)?)?;
+        Some((v, *line))
+    }
+
+    /// Fill `last`, when `props` is whole.
+    fn index(mut self) -> Self {
+        let names = self.props.iter().enumerate();
+        self.last = names.map(|(i, p)| (p.0.clone(), i)).collect();
+        self
+    }
+
+    /// Read the options `args`, each with its line. Those that change no
+    /// value are left out.
+    fn read(&mut self, args: &[(String, u32)]) {
+        // `-Dx`, `-D x` with the value as the next argument, `--define=x`.
+        let value = |k: usize, short: &str, long: &str| -> Option<(String, bool)> {
+            let arg = args.get(k)?.0.as_str();
+            if arg == short || arg == long {
+                return args.get(k + 1).map(|a| (a.0.clone(), true));
             }
+            let long = arg.strip_prefix(long).and_then(|r| r.strip_prefix('='));
+            let short = || {
+                let rest = arg.strip_prefix(short).filter(|_| !arg.starts_with("--"))?;
+                Some(rest.strip_prefix('=').unwrap_or(rest))
+            };
+            long.or_else(short).map(|v| (v.to_string(), false))
+        };
+        let mut k = 0usize;
+        while let Some((arg, line)) = args.get(k) {
+            let mut used = false;
+            if let Some((v, next)) = value(k, "-D", "--define") {
+                used = next;
+                let (name, v) = v.split_once('=').unwrap_or((&v, "true"));
+                if !name.trim().is_empty() {
+                    self.props
+                        .push((name.trim().to_string(), v.to_string(), *line));
+                }
+            } else if let Some((v, next)) = value(k, "-P", "--activate-profiles") {
+                used = next;
+                for id in v.split(',').map(str::trim) {
+                    let off = id.starts_with(['!', '-']);
+                    let id = id.trim_start_matches(['+', '?']);
+                    if !off && !id.is_empty() {
+                        self.profiles.insert(id.to_string());
+                    }
+                }
+            } else if value(k, "-gs", "--global-settings").is_some()
+                || value(k, "-s", "--settings").is_some()
+            {
+                self.settings = true;
+            } else if !["-fae", "-ff", "-fn"].contains(&arg.as_str())
+                && let Some((v, next)) = value(k, "-f", "--file")
+            {
+                used = next;
+                self.file = Some((v.trim().to_string(), *line));
+            }
+            k += 1 + usize::from(used);
         }
     }
-    MavenConfig {
-        dir,
+}
+
+/// Parse `.mvn/maven.config`. Maven 3.9 takes each line as one argument, and
+/// an older one each word: where the two differ, the value is not certain.
+pub fn parse_maven_config(path: &str, blob_oid: &str, text: &str) -> MavenConfig {
+    let dir = dirname(dirname(path)).to_string();
+    let empty = || MavenConfig {
+        dir: dir.clone(),
         path: path.to_string(),
         blob_oid: blob_oid.to_string(),
-        props,
+        ..MavenConfig::default()
+    };
+    let unquote = |s: &str| -> String {
+        let inner = s.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+        inner.unwrap_or(s).to_string()
+    };
+    let mut lines: Vec<(String, u32)> = Vec::new();
+    let mut words: Vec<(String, u32)> = Vec::new();
+    for (n, l) in text.lines().enumerate() {
+        let line = u32::try_from(n + 1).unwrap_or(u32::MAX);
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if words.len() >= MAX_OPTIONS {
+            break;
+        }
+        lines.push((unquote(l), line));
+        words.extend(l.split_whitespace().map(|w| (unquote(w), line)));
+    }
+    let long = words.len() > MAX_OPTIONS;
+    words.truncate(MAX_OPTIONS);
+    let (mut out, mut old) = (empty(), empty());
+    out.read(&lines);
+    old.read(&words);
+    let last = |c: &MavenConfig| -> HashMap<String, String> {
+        let of = c.props.iter();
+        of.map(|(k, v, _)| (k.clone(), v.clone())).collect()
+    };
+    let (new, before) = (last(&out), last(&old));
+    let names = new.keys().chain(before.keys());
+    let differ = names.filter(|k| new.get(*k) != before.get(*k)).cloned();
+    out.maybe = differ.collect();
+    for p in &old.props {
+        if !new.contains_key(&p.0) {
+            out.props.push(p.clone());
+        }
+    }
+    // What is behind the cap can set anything.
+    out.settings |= old.settings || long || text.lines().count() > MAX_OPTIONS;
+    out.profiles.append(&mut old.profiles);
+    out.file = out.file.or(old.file);
+    out.index()
+}
+
+/// Every `.mvn/maven.config` of a snapshot, by its folder, and the folders
+/// that have a POM.
+#[derive(Default)]
+pub(crate) struct Configs<'c> {
+    by_dir: HashMap<&'c str, &'c MavenConfig>,
+    poms: HashSet<&'c str>,
+}
+
+impl<'c> Configs<'c> {
+    /// `poms`: the path of each POM.
+    pub(crate) fn new(all: &'c [MavenConfig], poms: impl Iterator<Item = &'c str>) -> Self {
+        Configs {
+            by_dir: all.iter().map(|c| (c.dir.as_str(), c)).collect(),
+            poms: poms.map(dirname).collect(),
+        }
+    }
+
+    /// The folder of the file that is nearest to the POM at `path`.
+    pub(crate) fn nearest(&self, path: &str) -> Option<&'c str> {
+        let mut ups = crate::parser::ups(dirname(path));
+        ups.find_map(|d| self.by_dir.get(d).map(|c| c.dir.as_str()))
+    }
+
+    /// The options that count for the POMs whose nearest file is that of
+    /// `dir`. A build that starts further up takes others, so what these say
+    /// is not certain then.
+    pub(crate) fn of(&self, dir: &str) -> MavenConfig {
+        let ups = crate::parser::ups(dir);
+        let mut near = ups.filter_map(|d| self.by_dir.get(d).copied());
+        let all: Vec<&MavenConfig> = near.by_ref().take(MAX_NEAR).collect();
+        let more = near.next().is_some();
+        let near = all;
+        let Some(mut out) = near.first().map(|c| (*c).clone()) else {
+            return MavenConfig::default();
+        };
+        let above = crate::parser::ups(dir).skip(1);
+        if near.len() == 1 && !above.into_iter().any(|u| self.poms.contains(u)) {
+            return out;
+        }
+        for c in &near {
+            out.maybe.extend(c.props.iter().map(|p| p.0.clone()));
+            out.maybe.extend(c.maybe.iter().cloned());
+            out.profiles.extend(c.profiles.iter().cloned());
+            out.settings |= c.settings || more;
+        }
+        let have: HashSet<String> = out.props.iter().map(|p| p.0.clone()).collect();
+        for c in near.iter().skip(1) {
+            let more = c.props.iter().filter(|p| !have.contains(&p.0));
+            out.props.extend(more.cloned());
+        }
+        out.index()
     }
 }
 
@@ -357,13 +658,19 @@ pub struct MavenSnapshot {
     pub poms: Vec<Pom>,
     /// Its `.mvn/maven.config` files.
     pub configs: Vec<MavenConfig>,
+    /// For each POM what these say for it: an index into `applied`.
+    config_at: HashMap<String, usize>,
+    applied: Vec<MavenConfig>,
 }
 
 /// Whether the facts pass wants `path` (a POM or `.mvn/maven.config`).
 pub fn wants(path: &str) -> bool {
-    basename(path) == "pom.xml"
-        || path == ".mvn/maven.config"
-        || path.ends_with("/.mvn/maven.config")
+    basename(path) == "pom.xml" || is_config(path)
+}
+
+/// Whether `path` is a file with options for every Maven build of its folder.
+pub(crate) fn is_config(path: &str) -> bool {
+    path == ".mvn/maven.config" || path.ends_with("/.mvn/maven.config")
 }
 
 impl MavenSnapshot {
@@ -373,6 +680,8 @@ impl MavenSnapshot {
             snapshot: snapshot.clone(),
             poms: Vec::new(),
             configs: Vec::new(),
+            config_at: HashMap::new(),
+            applied: Vec::new(),
         };
         for f in files {
             let Ok(text) = std::str::from_utf8(&f.bytes) else {
@@ -382,23 +691,81 @@ impl MavenSnapshot {
                 if let Some(p) = parse_pom(&f.path, &f.blob_oid, text, limits) {
                     s.poms.push(p);
                 }
-            } else if wants(&f.path) {
+            } else if wants(&f.path) && !s.configs.iter().any(|c| c.path == f.path) {
                 s.configs
                     .push(parse_maven_config(&f.path, &f.blob_oid, text));
             }
         }
         s.poms.sort_by(|a, b| a.path.cmp(&b.path));
         s.configs.sort_by(|a, b| a.path.cmp(&b.path));
+        s.apply_configs();
         s
     }
 
-    /// The `maven.config` of the nearest enclosing project root of `path`.
-    fn config_for(&self, path: &str) -> Option<&MavenConfig> {
-        self.configs
-            .iter()
-            .filter(|c| c.dir.is_empty() || path.starts_with(&format!("{}/", c.dir)))
-            .max_by_key(|c| c.dir.len())
+    /// Fill `config_at`, and count the profiles that `-P` makes active as
+    /// those that can be.
+    fn apply_configs(&mut self) {
+        if self.configs.is_empty() {
+            return;
+        }
+        let paths: Vec<String> = self.poms.iter().map(|p| p.path.clone()).collect();
+        let configs = Configs::new(&self.configs, paths.iter().map(String::as_str));
+        // By the folder of the file.
+        let mut same: HashMap<&str, usize> = HashMap::new();
+        for p in &mut self.poms {
+            let Some(dir) = configs.nearest(&p.path) else {
+                continue;
+            };
+            let at = *same.entry(dir).or_insert_with(|| {
+                self.applied.push(configs.of(dir));
+                self.applied.len() - 1
+            });
+            self.config_at.insert(p.path.clone(), at);
+            let Some(c) = self.applied.get(at) else {
+                continue;
+            };
+            let mut more = false;
+            for (id, _, section) in &mut p.profiles {
+                if c.profiles.contains(id) && !section.activation {
+                    section.activation = true;
+                    more = true;
+                }
+            }
+            if more {
+                p.auto = Auto::of(p);
+            }
+        }
     }
+
+    /// What `.mvn/maven.config` says for the POM at `path`.
+    fn config_for(&self, path: &str) -> Option<&MavenConfig> {
+        self.applied.get(*self.config_at.get(path)?)
+    }
+
+    /// The properties of [`MavenSnapshot::config_for`] that are certain.
+    fn user_props(&self, path: &str) -> impl Iterator<Item = (&str, &str)> {
+        let c = self.config_for(path);
+        c.into_iter().flat_map(|c| {
+            let known = c.props.iter().filter(|p| !c.maybe.contains(&p.0));
+            known.map(|(k, v, _)| (k.as_str(), v.as_str()))
+        })
+    }
+}
+
+/// Whether the version `want` of a reference to a parent is the version `has`
+/// of a POM, with the properties that `of` gives them. One with a property
+/// that is not known is only the same when both are written alike.
+pub(crate) fn is_same_version(want: &str, has: &str, of: impl Fn(&str) -> String) -> bool {
+    if want.trim() == has.trim() {
+        return true;
+    }
+    let (want, has) = (of(want), of(has));
+    if want.starts_with(['[', '(']) {
+        let range = parse_range(Ecosystem::Maven, &want);
+        let version = Version::parse(&has);
+        return range.zip(version).is_some_and(|(r, v)| r.contains(&v));
+    }
+    want == has
 }
 
 type PomRef = (usize, usize);
@@ -461,7 +828,9 @@ impl<'a> MavenCorpus<'a> {
             if let Some(t) = target {
                 if let Some(pi) = s.poms.iter().position(|q| q.path == t) {
                     let q = s.poms.get(pi)?;
-                    if self.raw_ga(q) == Some((pr.group.clone(), pr.artifact.clone())) {
+                    if self.raw_ga(q) == Some((pr.group.clone(), pr.artifact.clone()))
+                        && self.is_version(s, q, pr)
+                    {
                         return Some((r.0, pi));
                     }
                 }
@@ -472,13 +841,35 @@ impl<'a> MavenCorpus<'a> {
             .iter()
             .enumerate()
             .filter(|(i, q)| {
-                *i != r.1 && self.raw_ga(q) == Some((pr.group.clone(), pr.artifact.clone()))
+                *i != r.1
+                    && self.raw_ga(q) == Some((pr.group.clone(), pr.artifact.clone()))
+                    && self.is_version(s, q, pr)
             })
             .map(|(i, _)| i)
             .collect();
         match hits.as_slice() {
             [one] => Some((r.0, *one)),
             _ => None,
+        }
+    }
+
+    /// Whether `q` has the version that the reference `pr` names, as far as
+    /// both say it: Maven looks for another version elsewhere.
+    fn is_version(&self, s: &MavenSnapshot, q: &Pom, pr: &Parent) -> bool {
+        let mut props: HashMap<&str, &str> = q
+            .main
+            .properties
+            .iter()
+            .map(|(k, v, _)| (k.as_str(), v.as_str()))
+            .collect();
+        props.extend(s.user_props(&q.path));
+        let of = |v: &str| {
+            let known = simple_interp(v, &props, self.limits.max_indirection);
+            known.unwrap_or_else(|| v.trim().to_string())
+        };
+        match (pr.version.as_deref(), q.version_or_parent()) {
+            (Some(want), Some(has)) => is_same_version(want, has, of),
+            _ => true,
         }
     }
 
@@ -519,11 +910,7 @@ impl<'a> MavenCorpus<'a> {
                 }
             }
         }
-        if let Some(c) = s.config_for(&p.path) {
-            for (k, v, _) in &c.props {
-                props.insert(k, v);
-            }
-        }
+        props.extend(s.user_props(&p.path));
         let (g, a) = self.raw_ga(p)?;
         let v = p
             .version_or_parent()
@@ -712,6 +1099,8 @@ struct Interped {
     missing: Vec<String>,
     /// The lookup fell through into an unknown source (its seq).
     blocked: Option<u32>,
+    /// The profile of a POM that was looked at which can give another value.
+    dependent: Option<String>,
     capped: bool,
 }
 
@@ -860,7 +1249,11 @@ impl Builder<'_, '_> {
                     continue;
                 };
                 for (k, e) in p.main.managed.iter().enumerate() {
-                    if e.scope.as_deref().map(str::trim) != Some("import") {
+                    let Some(si) = e.scope.as_deref() else {
+                        continue;
+                    };
+                    let si = self.interp(si, path, d, start, &[]);
+                    if si.value.trim() != "import" {
                         continue;
                     }
                     let (Some(g), Some(a)) = (&e.group, &e.artifact) else {
@@ -874,6 +1267,7 @@ impl Builder<'_, '_> {
                         .map(|v| self.interp(v, path, d, start, &[]))
                         .unwrap_or_default();
                     let mut need: BTreeSet<(u32, u32)> = BTreeSet::new();
+                    need.extend(si.consulted.iter().copied());
                     need.extend(gi.consulted.iter().copied());
                     need.extend(ai.consulted.iter().copied());
                     need.extend(vi.consulted.iter().copied());
@@ -1165,13 +1559,7 @@ impl Builder<'_, '_> {
                 let props: HashMap<&str, &str> = self
                     .c
                     .snap(last.pom.0)
-                    .and_then(|s| s.config_for(&p.path))
-                    .map(|c| {
-                        c.props
-                            .iter()
-                            .map(|(k, v, _)| (k.as_str(), v.as_str()))
-                            .collect()
-                    })
+                    .map(|s| s.user_props(&p.path).collect())
                     .unwrap_or_default();
                 simple_interp(v, &props, self.c.limits.max_indirection)
                     .unwrap_or_else(|| v.to_string())
@@ -1320,15 +1708,28 @@ impl Builder<'_, '_> {
         out: &mut Interped,
     ) -> Option<String> {
         let start_snap = self.c.snap(unit_start.0)?;
-        // User properties (`-D` in maven.config) beat the model.
-        if let Some(c) = cfg {
-            if let Some((_, v, line)) = c.props.iter().rev().find(|(k, _, _)| k == name) {
+        // User properties (`-D` in maven.config) beat the model, but not what
+        // a POM says of itself.
+        let built_in = ["project.", "pom."].iter().any(|p| {
+            let rest = name.strip_prefix(p);
+            rest.is_some_and(|r| {
+                ["groupId", "artifactId", "version", "packaging"].contains(&r)
+                    || r.starts_with("parent.")
+            })
+        });
+        if let Some(c) = cfg.filter(|_| !built_in) {
+            let settings = c.settings.then_some(SETTINGS);
+            let other = c.maybe.contains(name).then_some(CONFIG).or(settings);
+            if out.dependent.is_none() {
+                out.dependent = other.map(str::to_string);
+            }
+            if let Some((v, line)) = c.value(name) {
                 out.hops.push(Hop::noted(
                     "property",
-                    Cite::new(&start_snap.snapshot, &c.path, Some(*line), &c.blob_oid),
+                    Cite::new(&start_snap.snapshot, &c.path, Some(line), &c.blob_oid),
                     format!("{name}={v}"),
                 ));
-                return Some(v.clone());
+                return Some(v.to_string());
             }
         }
         // Built-ins of the unit's start POM.
@@ -1385,6 +1786,10 @@ impl Builder<'_, '_> {
                 Cite::new(&start_snap.snapshot, &me.path, Some(*line), &me.blob_oid),
                 format!("{name}={v}"),
             ));
+            // Another profile can be active too.
+            if out.dependent.is_none() {
+                out.dependent = me.auto.property(name, v).map(str::to_string);
+            }
             return Some(v.clone());
         }
         // The chain, child first.
@@ -1395,7 +1800,15 @@ impl Builder<'_, '_> {
             let Some(p) = self.c.pom(link.pom) else {
                 continue;
             };
-            if let Some((_, v, line)) = p.main.properties.iter().rev().find(|(k, _, _)| k == name) {
+            let own = p.main.properties.iter().rev().find(|(k, _, _)| k == name);
+            // A profile of this POM stands above the value that it has.
+            let value = own.map_or("", |(_, v, _)| v.as_str());
+            if out.dependent.is_none()
+                && let Some(id) = p.auto.property(name, value)
+            {
+                out.dependent = Some(id.to_string());
+            }
+            if let Some((_, v, line)) = own {
                 if let Some(c) = self.cite(link.pom, Some(*line)) {
                     out.hops
                         .push(Hop::noted("property", c, format!("{name}={v}")));
@@ -1461,6 +1874,8 @@ impl Builder<'_, '_> {
                         .join(", ")
                 )),
             )
+        } else if let Some(id) = &vi.dependent {
+            (None, ValueKind::Unresolved, Some(by_profile(id)))
         } else {
             classify(&vi.value)
         };
@@ -1559,11 +1974,75 @@ impl Builder<'_, '_> {
                     // of its own).
                     let profs: &[(String, Vec<Prop>, bool)] =
                         if unit.is_module { &mprofiles } else { &[] };
+                    // What only a profile manages, which can be active, comes
+                    // before the entries of a POM further up and of a BOM.
+                    let main: HashSet<EntryKey> = p
+                        .auto
+                        .entries
+                        .keys()
+                        .next()
+                        .into_iter()
+                        .flat_map(|_| {
+                            let own = p.main.managed.iter().map(|e| (At::Managed, e));
+                            let plugins = p.main.plugin_managed.iter();
+                            own.chain(plugins.map(|e| (At::PluginManaged, e)))
+                        })
+                        .map(|(at, e)| (at, e.raw_name(), e.variant()))
+                        .collect();
+                    for (id, _, sec) in p.profiles.iter().filter(|(_, _, s)| s.activation) {
+                        let own = sec.managed.iter().map(|e| (At::Managed, e));
+                        let plugins = sec.plugin_managed.iter();
+                        for (at, e) in own.chain(plugins.map(|e| (At::PluginManaged, e))) {
+                            let plugin = at == At::PluginManaged;
+                            if e.version.is_none()
+                                || main.contains(&(at, e.raw_name(), e.variant()))
+                            {
+                                continue;
+                            }
+                            let extra: &[Prop] = &sec.properties;
+                            let scope = match plugin {
+                                true => Scope::BuildPlugin,
+                                false => self.scope_of(e, path, d, unit, extra, &own_l),
+                            };
+                            let name = self.name_of(e, path, d, unit, extra, &own_l);
+                            let Some((name, true)) = name.filter(|_| scope != Scope::Import) else {
+                                continue;
+                            };
+                            let Some(cite) = self.cite(link.pom, Some(e.line)) else {
+                                continue;
+                            };
+                            let mut hops = unit.import_hops.clone();
+                            hops.extend(link.path_hops.iter().cloned());
+                            hops.push(Hop::new("managed_entry", cite));
+                            let mut cands = unresolved_name(rank, tie, hops);
+                            depends(&mut cands, &by_profile(id));
+                            for c in &mut cands {
+                                c.scope = Some(scope);
+                            }
+                            let variant = if plugin { String::new() } else { e.variant() };
+                            managed
+                                .entry((plugin, name, variant, None))
+                                .or_insert((scope, Vec::new()))
+                                .1
+                                .extend(cands);
+                        }
+                    }
                     for (cond, sec, extra) in sections {
                         let profs = if cond.is_none() { profs } else { &[] };
+                        // What a profile that can be active has in the place
+                        // of an entry of the main section.
+                        let profile = cond.as_deref().and_then(|c| c.strip_prefix("profile:"));
+                        let gated = |at: At, e: &Entry| match profile {
+                            Some(id) => p.auto.in_profile(p, id, at, e),
+                            None => p.auto.entry(at, e),
+                        };
                         for (plugin, list) in [(false, &sec.managed), (true, &sec.plugin_managed)] {
                             for e in list {
-                                if e.scope.as_deref().map(str::trim) == Some("import") {
+                                let scope = match plugin {
+                                    true => Scope::BuildPlugin,
+                                    false => self.scope_of(e, path, d, unit, extra, &own_l),
+                                };
+                                if scope == Scope::Import {
                                     continue;
                                 }
                                 let Some((name, name_ok)) =
@@ -1592,16 +2071,20 @@ impl Builder<'_, '_> {
                                     ),
                                     (None, true) => continue,
                                 };
-                                let scope = if plugin {
-                                    Scope::BuildPlugin
+                                let mut cands = cands;
+                                let at = if plugin {
+                                    At::PluginManaged
                                 } else {
-                                    maven_scope(e)
+                                    At::Managed
                                 };
+                                let mut overrides = overrides;
+                                if let Some(why) = gated(at, e).filter(|_| name_ok) {
+                                    depends(&mut cands, &why);
+                                    depends_too(&mut overrides, &why, d == 0);
+                                }
                                 let variant = if plugin { String::new() } else { e.variant() };
                                 // Each entry's own scope: a hidden one's must
                                 // never become the fact's.
-                                let mut cands = cands;
-                                let mut overrides = overrides;
                                 for c in cands
                                     .iter_mut()
                                     .chain(overrides.iter_mut().flat_map(|(_, o)| o.iter_mut()))
@@ -1631,7 +2114,16 @@ impl Builder<'_, '_> {
                         if !own_decl && (d == 0 || cond.is_some()) {
                             continue;
                         }
-                        for (plugin, list) in [(false, &sec.deps), (true, &sec.plugins)] {
+                        for (plugin, tool, list) in [
+                            (false, false, &sec.deps),
+                            (true, false, &sec.plugins),
+                            (true, true, &sec.tools),
+                        ] {
+                            // A parent's are its own: only what a module
+                            // declares itself is listed.
+                            if tool && !own_decl {
+                                continue;
+                            }
                             for e in list {
                                 let Some((name, name_ok)) =
                                     self.name_of(e, path, d, unit, extra, &own_l)
@@ -1644,7 +2136,7 @@ impl Builder<'_, '_> {
                                 let variant = if plugin { String::new() } else { e.variant() };
                                 let key = (plugin, name.clone(), variant.clone());
                                 if own_decl {
-                                    if cond.is_none() {
+                                    if cond.is_none() && !tool {
                                         declared.insert(key);
                                     }
                                 } else if !declared.insert(key) {
@@ -1665,6 +2157,23 @@ impl Builder<'_, '_> {
                                     ),
                                     (None, true) => (Vec::new(), Vec::new()),
                                 };
+                                let (mut cands, mut overrides) = (cands, overrides);
+                                let kind = if plugin { At::Plugin } else { At::Dependency };
+                                // A profile nearer to the module replaces
+                                // what it inherits.
+                                let nearer = || {
+                                    let above = path.links.iter().take(d);
+                                    let mut above = above.filter_map(|l| self.c.pom(l.pom));
+                                    above.find_map(|q| q.auto.profile_of(kind, e))
+                                };
+                                let why = gated(kind, e).or_else(nearer);
+                                if let Some(why) = why.filter(|_| name_ok && !tool) {
+                                    if cands.is_empty() {
+                                        cands = unresolved_name(r0, t0, Vec::new());
+                                    }
+                                    depends(&mut cands, &why);
+                                    depends_too(&mut overrides, &why, d == 0);
+                                }
                                 let mut notes = Vec::new();
                                 if plugin {
                                     notes.push("plugin".to_string());
@@ -1675,14 +2184,14 @@ impl Builder<'_, '_> {
                                 if !variant.is_empty() {
                                     notes.push(variant.clone());
                                 }
+                                let scope = self.scope_of(e, path, d, unit, extra, &own_l);
                                 let mk = |condition: Option<String>, candidates: Vec<Candidate>| {
                                     Fact {
                                         ecosystem: Ecosystem::Maven,
                                         name: name.clone(),
-                                        scope: if plugin {
-                                            Scope::BuildPlugin
-                                        } else {
-                                            maven_scope(e)
+                                        scope: match plugin {
+                                            true => Scope::BuildPlugin,
+                                            false => scope,
                                         },
                                         condition,
                                         role: Role::Direct,
@@ -1926,13 +2435,7 @@ impl Builder<'_, '_> {
             }
         }
         if let Some(id) = dependent {
-            for c in &mut base {
-                if c.reason.is_none() || c.value.is_some() {
-                    c.value = None;
-                    c.kind = ValueKind::Unresolved;
-                    c.reason = Some(format!("profile_dependent {id}"));
-                }
-            }
+            depends(&mut base, &by_profile(id));
         }
         (base, overrides)
     }
@@ -1970,6 +2473,11 @@ impl Builder<'_, '_> {
             && ai.missing.is_empty()
             && !gi.capped
             && !ai.capped
+            // The name that a profile can change is not known either.
+            && gi.dependent.is_none()
+            && ai.dependent.is_none()
+            && xml::entity_at(&gi.value).is_none()
+            && xml::entity_at(&ai.value).is_none()
             && gi
                 .consulted
                 .iter()
@@ -1980,6 +2488,30 @@ impl Builder<'_, '_> {
         } else {
             Some((format!("{}:{}", g.trim(), a.trim()), false))
         }
+    }
+
+    /// The scope of `e`, with the properties that name it. Like the name, one
+    /// that needs a publisher of another repository is not looked up, and
+    /// neither is one that is not known: the graph says that of the row.
+    fn scope_of(
+        &self,
+        e: &Entry,
+        path: &ChainPath,
+        d: usize,
+        unit: &Unit,
+        extra: &[(String, String, u32)],
+        own: &[(u32, u32)],
+    ) -> Scope {
+        let value = |s: &Option<String>| {
+            let s = s.as_deref()?;
+            if !s.contains("${") {
+                return Some(s.to_string());
+            }
+            let r = self.interp_in(s, path, d, unit, extra);
+            let known = r.missing.is_empty() && !r.capped;
+            (known && r.consulted.iter().all(|t| own.contains(t))).then_some(r.value)
+        };
+        maven_scope(value(&e.optional).as_deref(), value(&e.scope).as_deref())
     }
 }
 
@@ -2005,6 +2537,9 @@ fn under_of(u: &[(u32, u32)]) -> Option<(u32, u32)> {
     u.iter().max_by_key(|(s, _)| *s).copied()
 }
 
+/// Why a coordinate that is not known has no value.
+const UNNAMED: &str = "coordinate_needs_evaluation";
+
 fn unresolved_name(rank: u32, tie: u32, hops: Vec<Hop>) -> Vec<Candidate> {
     [Slot::Build, Slot::Declared]
         .into_iter()
@@ -2015,12 +2550,43 @@ fn unresolved_name(rank: u32, tie: u32, hops: Vec<Hop>) -> Vec<Candidate> {
             value: None,
             kind: ValueKind::Unresolved,
             source: "declared".into(),
-            reason: Some("coordinate_needs_evaluation".into()),
+            reason: Some(UNNAMED.into()),
             hops: hops.clone(),
             needs: Vec::new(),
             scope: None,
         })
         .collect()
+}
+
+/// The reason of a value that the profile `id` can change.
+fn by_profile(id: &str) -> String {
+    format!("profile_dependent {id}")
+}
+
+/// Say of the candidates `cands` that they can have another value, for
+/// `reason`.
+fn depends(cands: &mut [Candidate], reason: &str) {
+    for c in cands {
+        let unnamed = c.reason.as_deref() == Some(UNNAMED);
+        if c.reason.is_none() || c.value.is_some() || unnamed {
+            c.value = None;
+            c.kind = ValueKind::Unresolved;
+            c.reason = Some(reason.to_string());
+        }
+    }
+}
+
+/// The same for what the profiles of the module make of a value. `own`: the
+/// entry is one of the module, and the profile of `reason`, which has another
+/// in its place, has a fact for that.
+fn depends_too(overrides: &mut Vec<(String, Vec<Candidate>)>, reason: &str, own: bool) {
+    overrides.retain(|(cond, _)| {
+        let id = cond.strip_prefix("profile:").map(by_profile);
+        !own || id.as_deref() != Some(reason)
+    });
+    for (_, cands) in overrides {
+        depends(cands, reason);
+    }
 }
 
 /// Kind of a fully expanded Maven version.
@@ -2042,18 +2608,5 @@ fn classify(v: &str) -> (Option<String>, ValueKind, Option<String>) {
             ValueKind::Unresolved,
             Some(format!("unevaluated_expression {r}")),
         ),
-    }
-}
-
-fn maven_scope(e: &Entry) -> Scope {
-    if e.optional {
-        return Scope::Optional;
-    }
-    match e.scope.as_deref().map(str::trim) {
-        Some("test") => Scope::Test,
-        Some("provided") | Some("system") => Scope::Provided,
-        Some("runtime") => Scope::Runtime,
-        Some("import") => Scope::Import,
-        _ => Scope::Compile,
     }
 }

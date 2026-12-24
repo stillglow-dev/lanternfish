@@ -782,6 +782,22 @@ fn nuget_conditional_central_versions_are_all_kept() {
     );
 }
 
+/// A package that only some builds use has a note beside its version.
+#[test]
+fn a_nuget_reference_under_a_condition_is_noted() {
+    for (condition, noted) in [
+        ("", false),
+        ("Condition=\"'$(TargetFramework)' == 'net8.0'\"", true),
+    ] {
+        let app = format!(
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"X\" Version=\"1.0.0\" {condition}/></ItemGroup></Project>"
+        );
+        let (all, _) = facts_of(&[("App/App.csproj", &app)]);
+        let f = fact(&all, "App/App.csproj", "x", 0);
+        assert_eq!(has_note(f, "conditional_declaration"), noted, "{condition}");
+    }
+}
+
 #[test]
 fn go_work_makes_a_member_require_a_lower_bound() {
     let (all, _) = facts_of(&[
@@ -885,4 +901,104 @@ fn go_replace_precedence_is_version_specific_first_not_file_order() {
     let y = fact(&all, "m/go.mod", "example.test/y", 0);
     assert_eq!(value(y, Slot::Build), (None, ValueKind::Unresolved));
     assert!(has_note(y, "go_work_replace_uncertain"));
+}
+
+/// A package can be there twice, once under an alias. Each declaration has
+/// the value of its own catalog entry.
+#[test]
+fn an_alias_in_a_catalog_keeps_its_own_value() {
+    let (all, _) = facts_of(&[
+        (
+            "package.json",
+            r#"{"name": "a", "dependencies": {"left": "catalog:", "other": "catalog:"}}"#,
+        ),
+        (
+            "pnpm-workspace.yaml",
+            "catalog:\n  left: ^1.0.0\n  other: npm:left@^2.0.0\n",
+        ),
+    ]);
+    let mut got: Vec<_> = (0..2)
+        .map(|n| value(fact(&all, "package.json", "left", n), Slot::Declared).0)
+        .collect();
+    got.sort();
+    assert_eq!(got, [Some("^1.0.0".to_string()), Some("^2.0.0".into())]);
+}
+
+/// The range of `workspace:other@range` is what a consumer gets.
+#[test]
+fn an_alias_of_a_member_is_rewritten_like_the_member() {
+    let version = |spec: &str| {
+        let user = format!(r#"{{"name": "u", "version": "1.0.0", "dependencies": {{{spec}}}}}"#);
+        let (all, _) = facts_of(&[
+            ("package.json", r#"{"workspaces": ["*"]}"#),
+            ("u/package.json", &user),
+            ("m/package.json", r#"{"name": "left", "version": "1.4.2"}"#),
+        ]);
+        let f = fact(&all, "u/package.json", "left", 0);
+        [Slot::Declared, Slot::Build, Slot::Consumer].map(|s| value(f, s))
+    };
+    for range in ["*", "^", "~", "^1.0.0"] {
+        assert_eq!(
+            version(&format!(r#""other": "workspace:left@{range}""#)),
+            version(&format!(r#""left": "workspace:{range}""#)),
+            "{range}"
+        );
+    }
+}
+
+/// `npm:^1.0.0` is a range of the package itself, in a manifest and in a
+/// catalog.
+#[test]
+fn a_range_after_npm_is_the_version() {
+    let (all, _) = facts_of(&[
+        (
+            "package.json",
+            r#"{"name": "a", "dependencies": {"left": "npm:^1.0.0", "right": "catalog:"}}"#,
+        ),
+        ("pnpm-workspace.yaml", "catalog:\n  right: npm:1.2.3\n"),
+    ]);
+    let of = |name| value(fact(&all, "package.json", name, 0), Slot::Declared);
+    assert_eq!(of("left"), (Some("^1.0.0".into()), ValueKind::Range));
+    assert_eq!(of("right"), (Some("1.2.3".into()), ValueKind::Exact));
+}
+
+/// An override in `pnpm-workspace.yaml` is told like one in `package.json`,
+/// by the package that its key names.
+#[test]
+fn an_override_of_a_pnpm_workspace_is_told() {
+    for (key, told) in [
+        ("left", true),
+        ("left@>1", true),
+        ("left@>=1 <3", true),
+        ("up@1>left@1", true),
+        ("left>other", false),
+    ] {
+        let yaml = format!("overrides:\n  '{key}': 2.0.0\n");
+        let json = format!(r#""pnpm": {{"overrides": {{"{key}": "2.0.0"}}}}, "#);
+        for (extra, yaml) in [("", yaml.as_str()), (json.as_str(), "packages: []\n")] {
+            let root = format!(r#"{{"name": "a", {extra}"dependencies": {{"left": "^1.0.0"}}}}"#);
+            let (all, _) = facts_of(&[("package.json", &root), ("pnpm-workspace.yaml", yaml)]);
+            let f = fact(&all, "package.json", "left", 0);
+            assert_eq!(has_note(f, "override "), told, "{key} {extra}");
+            // With the line that has it.
+            let mut hops = f.candidates.iter().flat_map(|c| &c.hops);
+            let line = hops.find(|h| h.role == "override").map(|h| h.at.line);
+            let want = if extra.is_empty() { 2 } else { 1 };
+            assert_eq!(line, told.then_some(Some(want)), "{key} {extra}");
+        }
+    }
+}
+
+/// An override is for the name in the manifest, not for the package behind an
+/// alias.
+#[test]
+fn an_override_is_told_by_the_name_in_the_manifest() {
+    for (key, told) in [("left", true), ("real", false)] {
+        let root = format!(
+            r#"{{"dependencies": {{"left": "npm:real@^1"}}, "overrides": {{"{key}": "npm:real@1.0.0"}}}}"#
+        );
+        let (all, _) = facts_of(&[("package.json", &root)]);
+        let f = fact(&all, "package.json", "real", 0);
+        assert_eq!(has_note(f, "override "), told, "{key}");
+    }
 }
