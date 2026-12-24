@@ -14,6 +14,7 @@
 //! module itself; [`super::Combine::First`] makes the lockfile beat the
 //! declaration for `build` while `declared` keeps the declaration.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,7 @@ use super::{
 };
 use crate::model::{DepSource, Dependency, Diagnostic, Ecosystem, Module, Resolution, SnapshotId};
 use crate::parser::{FileKind, NeverIndexContent, ParseOutput, SourceFile};
-use crate::version::{Relation, Version, parse_range};
+use crate::version::{Version, is_wanted, parse_range};
 
 /// The ecosystems this pass covers.
 pub const ECOSYSTEMS: [Ecosystem; 5] = [
@@ -1377,6 +1378,10 @@ fn read_nuget_lock(out: &mut Vec<NugetLockEntry>, f: &SourceFile, text: &str) {
 // Value kinds per ecosystem (design §2.3–§2.7)
 // ---------------------------------------------------------------------------
 
+/// The note of a NuGet version that is a minimum: the build takes the lowest
+/// published version that is not below it.
+pub const LOWEST_APPLICABLE: &str = "nuget_lowest_applicable";
+
 /// A declaration's value: `(value, kind, reason, notes)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclValue {
@@ -1518,7 +1523,7 @@ pub fn decl_value(eco: Ecosystem, raw: Option<&str>, go_exact: bool) -> DeclValu
         Ecosystem::Nuget => {
             if is_plain_version(raw) {
                 let mut d = exact(raw);
-                d.notes.push("nuget_lowest_applicable".into());
+                d.notes.push(LOWEST_APPLICABLE.into());
                 d
             } else if let Some(v) = raw
                 .strip_prefix('[')
@@ -1570,12 +1575,12 @@ pub fn decl_value(eco: Ecosystem, raw: Option<&str>, go_exact: bool) -> DeclValu
 /// `None` when the declaration could not be compared.
 pub fn compare(eco: Ecosystem, decl: &DeclValue, locked: &str) -> Option<CheckKind> {
     let v = decl.value.as_deref()?;
-    let lv = Version::parse(locked.strip_prefix('v').unwrap_or(locked))?;
+    let lv = Version::parse(eco, locked)?;
     if decl.kind == ValueKind::Exact {
-        let dv = Version::parse(v.strip_prefix('v').unwrap_or(v))?;
-        return Some(if dv == lv {
+        let order = is_wanted(&Version::parse(eco, v)?, &lv)?;
+        return Some(if order == Ordering::Equal {
             CheckKind::Agree
-        } else if eco == Ecosystem::Nuget && lv > dv {
+        } else if eco == Ecosystem::Nuget && order == Ordering::Greater {
             // NuGet's lowest-applicable: a higher resolved version is
             // the documented NU1603 fallback, still inside `>= v`.
             CheckKind::LockWithinRange
@@ -1586,18 +1591,10 @@ pub fn compare(eco: Ecosystem, decl: &DeclValue, locked: &str) -> Option<CheckKi
     if v == "*" {
         return Some(CheckKind::LockWithinRange);
     }
-    // Poetry's `^1.2` / `~1.2` follow Cargo's caret / tilde rules.
-    let grammar = if eco == Ecosystem::Pypi
-        && (v.starts_with('^') || (v.starts_with('~') && !v.starts_with("~=")))
-    {
-        Ecosystem::Cargo
+    Some(if parse_range(eco, v)?.admits(&lv)? {
+        CheckKind::LockWithinRange
     } else {
-        eco
-    };
-    let r = parse_range(grammar, v)?;
-    Some(match r.relation(&lv) {
-        Relation::Within => CheckKind::LockWithinRange,
-        Relation::Below | Relation::Above => CheckKind::LockOutsideDeclared,
+        CheckKind::LockOutsideDeclared
     })
 }
 
@@ -2587,16 +2584,24 @@ fn pick_lock(
         [] => Pick::None,
         [i] => Pick::One(*i),
         _ => {
-            let fits: Vec<usize> = cands
+            let checks: Vec<(usize, Option<CheckKind>)> = cands
                 .iter()
-                .copied()
-                .filter(|&i| {
-                    matches!(
-                        compare(e, dv, &lockv[i]),
-                        Some(CheckKind::Agree | CheckKind::LockWithinRange)
-                    )
-                })
+                .map(|&i| (i, compare(e, dv, &lockv[i])))
                 .collect();
+            let with = |test: fn(Option<CheckKind>) -> bool| -> Vec<usize> {
+                checks
+                    .iter()
+                    .filter(|(_, c)| test(*c))
+                    .map(|(i, _)| *i)
+                    .collect()
+            };
+            let mut fits =
+                with(|c| matches!(c, Some(CheckKind::Agree | CheckKind::LockWithinRange)));
+            if fits.is_empty() {
+                // None is certain to fit: each that could not be compared
+                // may be the one.
+                fits = with(|c| c.is_none());
+            }
             let same_scope: Vec<usize> = fits
                 .iter()
                 .copied()

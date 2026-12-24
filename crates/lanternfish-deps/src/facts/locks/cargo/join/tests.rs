@@ -1024,9 +1024,9 @@ fn a_range_that_moved_is_stale() {
         ("1", &pre, STALE),
         ("2", &pre, STALE),
         ("2.0.0-rc.0", &pre, AGREES),
-        // The two orders of pre-releases disagree: as text, `rc2` is above
-        // `rc10`.
-        ("1.0.0-rc2", &registry("a 1.0.0-rc10"), NOT_COMPARED),
+        // As text, `rc2` is above `rc10`.
+        ("1.0.0-rc2", &registry("a 1.0.0-rc10"), STALE),
+        ("1.0.0-rc10", &registry("a 1.0.0-rc2"), AGREES),
         ("1.0.0-rc2", &registry("a 1.0.0-rc3"), AGREES),
         ("1.0.0-rc.2", &registry("a 1.0.0-rc.10"), AGREES),
     ] {
@@ -1396,22 +1396,22 @@ fn the_share_of_a_lockfile_counts_declarations_and_entries() {
     assert_eq!(compared(&long, &versions), share(10));
 }
 
-/// Texts that are long, or name many pre-releases, use up more: a comparison
-/// of them takes longer. And a small lockfile has a small share.
+/// Texts that are long use up more: a comparison of them takes longer. And a
+/// small lockfile has a small share.
 #[test]
 fn a_comparison_that_takes_longer_counts_for_more() {
-    // Each `1-` in it names a pre-release of version 1.
-    let nested = |i: usize| format!("^1-{}{i}", "1-".repeat(120));
+    let nested = |i: usize| format!("^1.0.0-{}{i}", "1-".repeat(120));
     let ranges: Vec<String> = (1000..1200).map(nested).collect();
     let ranges: Vec<&str> = ranges.iter().map(String::as_str).collect();
     let versions: Vec<String> = (0..60)
-        .map(|i| format!("1-{}{i}", "1-".repeat(100)))
+        .map(|i| format!("1.0.0-{}{i}", "1-".repeat(100)))
         .collect();
     let versions: Vec<&str> = versions.iter().map(String::as_str).collect();
     let (state, compared, _) = compared_under(&ranges, &versions, &LockCaps::DEFAULT);
     assert_eq!(state, NOT_COMPARED);
-    // Of 12,000 pairs.
-    assert!((1..500).contains(&compared), "{compared}");
+    // Of 12,000 pairs, 64 for each declaration and entry, at 8 each.
+    let cost = 1 + (ranges[0].len() + versions[0].len()) / 64;
+    assert_eq!((cost, compared), (8, 64 * (200 + 61) / 8));
 }
 
 #[test]

@@ -27,6 +27,7 @@
 //! exact version; only the content inside the BOM's own snapshot is read
 //! (a nested corpus parent or import is an unknown nested source).
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::maven::MavenCorpus;
@@ -41,7 +42,7 @@ use crate::jvm::gradle::{
 use crate::jvm::{join, toml};
 use crate::model::{Ecosystem, Scope, SnapshotId};
 use crate::parser::{Limits, SourceFile, basename, dirname};
-use crate::version::Version;
+use crate::version::{Scheme, Version};
 
 /// Most facts per module from platforms and lock-only entries.
 pub const MAX_GRADLE_FACTS: usize = 8192;
@@ -1246,39 +1247,35 @@ fn check_lock(locked: &str, declared: Option<&[(ValueKind, String)]>) -> CheckKi
     let Some(decl) = declared.filter(|d| !d.is_empty()) else {
         return CheckKind::Agree;
     };
-    let Some(lv) = Version::parse(locked) else {
-        return CheckKind::LockOutsideDeclared;
+    let Some(lv) = Version::read(Scheme::Gradle, locked) else {
+        return CheckKind::LockUnchecked;
     };
-    let mut within = true;
+    let mut read = true;
     let mut equal = true;
     for (k, v) in decl {
         let bare = v.trim_start_matches(">=");
-        match (k, Version::parse(bare)) {
-            (ValueKind::Exact, Some(dv)) => {
-                if dv != lv {
+        let order = Version::read(Scheme::Gradle, bare).and_then(|dv| lv.order(&dv));
+        match (k, order) {
+            (ValueKind::Exact, Some(o)) if o != Ordering::Equal => {
+                return CheckKind::LockOutsideDeclared;
+            }
+            (ValueKind::Exact, Some(_)) => {}
+            (ValueKind::Range, Some(o)) if v.starts_with(">=") => {
+                if o == Ordering::Less {
                     return CheckKind::LockOutsideDeclared;
                 }
+                equal &= o == Ordering::Equal;
             }
-            (ValueKind::Range, Some(dv)) if v.starts_with(">=") => {
-                if lv < dv {
-                    return CheckKind::LockOutsideDeclared;
-                }
-                if lv != dv {
-                    equal = false;
-                }
-            }
-            _ => {
-                within = false;
-                equal = false;
-            }
+            // `[1.0,2.0)`, `1.+`: not compared here.
+            _ => read = false,
         }
     }
-    if equal {
+    if !read {
+        CheckKind::LockUnchecked
+    } else if equal {
         CheckKind::Agree
-    } else if within {
-        CheckKind::LockWithinRange
     } else {
-        CheckKind::LockOutsideDeclared
+        CheckKind::LockWithinRange
     }
 }
 

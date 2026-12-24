@@ -1,0 +1,461 @@
+//! Ranges against versions, and [`compat`].
+
+use super::*;
+
+fn r(e: Ecosystem, s: &str) -> Range {
+    parse_range(e, s).unwrap_or_else(|| panic!("{e:?} {s}"))
+}
+
+/// Whether a version lies in a range, which must be certain.
+fn within(e: Ecosystem, range: &str, version: &str) -> bool {
+    let v = Version::parse(e, version).unwrap_or_else(|| panic!("{e:?} {version}"));
+    r(e, range)
+        .place(&v)
+        .unwrap_or_else(|| panic!("{e:?} {range} {version}"))
+}
+
+fn place(e: Ecosystem, range: &str, version: &str) -> Option<bool> {
+    r(e, range).place(&Version::parse(e, version)?)
+}
+
+fn admits(e: Ecosystem, range: &str, version: &str) -> Option<bool> {
+    r(e, range).admits(&Version::parse(e, version)?)
+}
+
+#[test]
+fn npm_ranges() {
+    let n = Ecosystem::Npm;
+    assert!(within(n, "^1.6.0", "1.7.9"));
+    assert!(!within(n, "^1.6.0", "2.0.0"));
+    assert!(within(n, "^0.2.3", "0.2.9"));
+    assert!(!within(n, "^0.2.3", "0.3.0"));
+    assert!(within(n, "~1.2.3", "1.2.9"));
+    assert!(!within(n, "~1.2.3", "1.3.0"));
+    assert!(within(n, ">=1.0.0 <2", "1.5.0"));
+    assert!(within(n, ">= 1.0.0 < 2", "1.5.0"));
+    assert!(within(n, "1.x || ^3", "3.1.0"));
+    assert!(!within(n, "1.x || ^3", "2.1.0"));
+    assert!(within(n, "1.2.3 - 2.3", "2.3.9"));
+    assert!(within(n, "*", "9.9.9"));
+    assert!(within(n, "1.2.3", "1.2.3"));
+    assert!(parse_range(n, "workspace:*").is_none());
+    assert!(parse_range(n, "latest").is_none());
+}
+
+#[test]
+fn cargo_go_pypi_maven_nuget() {
+    assert!(within(Ecosystem::Cargo, "1.0", "1.0.219"));
+    assert!(!within(Ecosystem::Cargo, "1.0", "2.0.0"));
+    assert!(within(Ecosystem::Cargo, ">=1.2, <1.5", "1.4.0"));
+    assert!(within(Ecosystem::Cargo, "=1.2.3", "1.2.3"));
+    assert!(within(Ecosystem::Go, "v0.17.0", "v0.18.0"));
+    assert!(!within(Ecosystem::Go, "v0.17.0", "v0.16.0"));
+    let p = Ecosystem::Pypi;
+    assert!(within(p, ">=2.31,<3", "2.32.3"));
+    assert!(within(p, "~=2.2", "2.9"));
+    assert!(!within(p, "~=2.2", "3.0"));
+    assert!(within(p, "==1.4.*", "1.4.7"));
+    assert!(!within(p, ">=1, !=1.5", "1.5"));
+    let m = Ecosystem::Maven;
+    assert!(within(m, "[4.12,)", "5.0"));
+    assert!(!within(m, "(,1.0]", "1.0.1"));
+    assert!(within(m, "[1.5]", "1.5.0"));
+    assert!(within(m, "[1,2),[3,4)", "3.5"));
+    assert!(!within(m, "[1,2),[3,4)", "2.5"));
+    assert!(within(m, "5.5.1", "5.5.1"));
+    assert!(parse_range(m, "${okhttp.version}").is_none());
+    let g = Ecosystem::Nuget;
+    assert!(within(g, "13.0.1", "13.0.3"));
+    assert!(within(g, "[13.0.1]", "13.0.1"));
+    assert!(!within(g, "[13.0.1]", "13.0.3"));
+    assert!(within(g, "13.*", "13.0.3"));
+}
+
+#[test]
+fn intersections() {
+    let n = Ecosystem::Npm;
+    assert!(r(n, "^1.2").intersects(&r(n, ">=1.5 <3")));
+    assert!(!r(n, "^1.2").intersects(&r(n, ">=2")));
+    assert!(!r(n, "<1").intersects(&r(n, ">=1")));
+    assert!(r(n, "<=1").intersects(&r(n, ">=1")));
+}
+
+#[test]
+fn compat_notes() {
+    let (c, note) = compat(
+        Ecosystem::Maven,
+        Some("4.12.0"),
+        None,
+        Some("5.0.0-SNAPSHOT"),
+    );
+    assert_eq!(c, Compat::Outside);
+    assert!(note.unwrap().contains("pre-release"));
+    let (c, _) = compat(Ecosystem::Npm, Some("^5.0.0"), Some("5.1.0"), Some("5.1.0"));
+    assert_eq!(c, Compat::Satisfies);
+    let (c, _) = compat(Ecosystem::Npm, Some("^4"), None, Some("5.1.0"));
+    assert_eq!(c, Compat::Outside);
+    let (c, _) = compat(Ecosystem::Go, Some("v0.10.0"), None, None);
+    assert_eq!(c, Compat::Unknown);
+    let (c, _) = compat(Ecosystem::Npm, Some("catalog:"), None, Some("1.0.0"));
+    assert_eq!(c, Compat::Unknown);
+}
+
+#[test]
+fn hostile_inputs_do_not_panic() {
+    let long = "9".repeat(10_000);
+    let deep = "[".repeat(1000);
+    let weird = [
+        "",
+        " ",
+        "^",
+        "~",
+        ">=",
+        "||",
+        " - ",
+        "[,]",
+        "(,)",
+        "[1,",
+        "1.2.3.4.5.6.7.8.9",
+        "99999999999999999999",
+        "^18446744073709551615",
+        ".*",
+        "==.*",
+        "~=1",
+        "\u{0}\u{ffff}",
+        &long,
+        &deep,
+    ];
+    for e in Ecosystem::ALL {
+        for s in weird {
+            let _ = parse_range(e, s);
+            let _ = parse_query_range(e, s);
+            let _ = compat(e, Some(s), Some(s), Some(s));
+        }
+    }
+    // Bumping u64::MAX fails cleanly.
+    assert!(parse_range(Ecosystem::Npm, "^18446744073709551615").is_none());
+}
+
+#[test]
+fn prerelease_identifiers_compare_numerically() {
+    // SemVer §11: beta.15 > beta.8 (was a text comparison).
+    assert!(within(Ecosystem::Npm, "^1.2.0-beta.8", "1.2.0-beta.15"));
+    assert!(within(Ecosystem::Cargo, "2.0.0-rc.9", "2.0.0-rc.15"));
+    assert!(!within(Ecosystem::Npm, "^1.2.0-beta.8", "1.2.0-beta.7"));
+}
+
+#[test]
+fn partial_versions_after_le_gt_eq_cover_what_they_name() {
+    // Cargo / npm: `<=1` is `<2.0.0`, `>1.2` is `>=1.3.0`, `=1.80` is 1.80.x.
+    assert!(within(Ecosystem::Cargo, ">=0.9, <=1", "1.0.6"));
+    assert!(!within(Ecosystem::Cargo, ">=0.9, <=1", "2.0.0"));
+    assert!(within(Ecosystem::Npm, ">1.2", "1.3.0"));
+    assert!(!within(Ecosystem::Npm, ">1.2", "1.2.9"));
+    assert!(within(Ecosystem::Cargo, "=1.80", "1.80.1"));
+    assert!(!within(Ecosystem::Cargo, "=1.80", "1.81.0"));
+    // PEP 440 pads with zeros instead: `<=1` is `<=1.0`.
+    assert!(!within(Ecosystem::Pypi, "<=1", "1.0.6"));
+}
+
+#[test]
+fn an_operator_before_a_wildcard_counts() {
+    for e in [Ecosystem::Npm, Ecosystem::Cargo] {
+        for (range, inside, outside) in [
+            ("<2.*", "1.9.9", "2.1.0"),
+            ("<1.2.x", "1.1.9", "1.2.5"),
+            ("<=1.*", "1.5.0", "2.0.0"),
+            (">1.*", "2.0.0", "1.5.0"),
+            (">1.2.*", "1.3.0", "1.2.9"),
+            (">=1.*", "2.5.0", "0.9.0"),
+            ("=1.*", "1.5.0", "2.0.0"),
+            ("^1.2.*", "1.9.0", "1.1.0"),
+            ("^0.2.*", "0.2.9", "0.3.0"),
+            ("^0.*", "0.9.0", "1.0.0"),
+            ("^0.0.*", "0.0.9", "0.1.0"),
+            ("~1.*", "1.9.0", "2.0.0"),
+            ("~1.2.*", "1.2.9", "1.3.0"),
+            ("1.*", "1.9.0", "2.0.0"),
+        ] {
+            assert!(within(e, range, inside), "{e:?} {range} has {inside}");
+            assert!(!within(e, range, outside), "{e:?} {range} lacks {outside}");
+        }
+    }
+    assert!(within(Ecosystem::Cargo, ">=1.*, <2.*", "1.9.0"));
+    assert!(within(Ecosystem::Npm, ">=1.* <2.*", "1.9.0"));
+    assert!(!within(Ecosystem::Cargo, ">=1.*, <2.*", "2.0.0"));
+    assert!(!within(Ecosystem::Npm, ">=1.* <2.*", "2.0.0"));
+    // For npm these allow nothing; Cargo does not take them.
+    for range in [">*", "<x", "> X"] {
+        assert!(!within(Ecosystem::Npm, range, "1.0.0"), "{range}");
+        assert!(!within(Ecosystem::Npm, range, "0.0.0"), "{range}");
+        assert!(parse_range(Ecosystem::Cargo, range).is_none(), "{range}");
+    }
+    for range in [">=*", "<=x", "^*", "~x", "*"] {
+        assert!(within(Ecosystem::Npm, range, "1.0.0"), "{range}");
+    }
+    // PEP 440 pads with zeros here too.
+    assert!(within(Ecosystem::Pypi, ">=3.6.*", "3.9"));
+    assert!(!within(Ecosystem::Pypi, "<3.*", "3.1"));
+    assert!(!within(Ecosystem::Pypi, "<=3.*", "3.1"));
+    // What a tool says of a dependency and the version its source has.
+    let (c, _) = compat(Ecosystem::Npm, Some(">=1.x"), None, Some("2.5.0"));
+    assert_eq!(c, Compat::Satisfies);
+    let (c, _) = compat(Ecosystem::Cargo, Some("<2.*"), None, Some("2.1.0"));
+    assert_eq!(c, Compat::Outside);
+}
+
+#[test]
+fn pep440_post_releases_follow_their_release() {
+    let p = Ecosystem::Pypi;
+    assert!(within(p, ">=10.13", "10.13.0.post1"));
+    assert!(within(p, "~=2.9.0", "2.9.0.post0"));
+    assert!(!within(p, "<10.13.0", "10.13.0.post1"));
+}
+
+/// Qualifiers that Maven puts above the release, and long numbers.
+#[test]
+fn maven_ranges_follow_comparable_version() {
+    let m = Ecosystem::Maven;
+    assert!(within(m, "[1.0.0,2.0.0)", "1.0.0.SP1"));
+    assert!(within(m, "[12.2.0,12.2.1)", "12.2.0.jre8"));
+    assert!(within(m, "[1.0,1.1)", "1.0-1"));
+    assert!(within(m, "[2.14.1,2.15)", "2.14.1.redhat-00001"));
+    assert!(within(m, "[1.0,2.0)", "2.0-SNAPSHOT"));
+    assert!(within(m, "[1.2,1.3)", "1.2.1234567890123456789"));
+    assert!(!within(m, "(,1.2.3.4.5.6.7]", "1.2.3.4.5.6.8"));
+    assert!(!within(m, "(,1.0.0]", "1.0.0.SP1"));
+    // Maven has no order for the two: neither in nor out.
+    assert_eq!(place(m, "[2.14.1.redhat-1,3)", "2.14.1-alpha"), None);
+    for no_range in [
+        "[1.0,2.0",
+        "(1.0)",
+        "[2.0,1.0]",
+        "[1,2),",
+        "[1,3),[2,4)",
+        "[1,2)[3,4)",
+        "1.+",
+        "LATEST",
+        "]1,2[",
+    ] {
+        assert!(parse_range(m, no_range).is_none(), "{no_range}");
+    }
+    assert!(parse_query_range(m, "[1,3),[2,4)").is_some());
+}
+
+#[test]
+fn npm_and_cargo_ranges_follow_semver() {
+    for e in [Ecosystem::Npm, Ecosystem::Cargo] {
+        // rc10 is a text, and below rc9.
+        assert!(!within(e, ">=1.0.0-rc9", "1.0.0-rc10"));
+        assert!(within(e, "<1.0.0", "1.0.0-post.1"));
+        assert!(within(e, "<1.0.0", "1.0.0-final"));
+        assert!(!within(e, ">=1.0.0", "1.0.0-final"));
+        // The next major version starts with its pre-releases.
+        assert!(!within(e, "^1.0.0", "2.0.0-beta.1"));
+        assert!(within(e, "<2.0.0", "2.0.0-beta.1"));
+        // It lies there, and still nothing installs it for that range.
+        assert!(within(e, "^1.0.0", "1.5.0-beta"));
+        assert_eq!(admits(e, "^1.0.0", "1.5.0-beta"), Some(false));
+        assert_eq!(admits(e, "^1.5.0-alpha", "1.5.0-beta"), Some(true));
+        assert_eq!(admits(e, "^1.5.0-alpha", "1.6.0-beta"), Some(false));
+    }
+    let n = Ecosystem::Npm;
+    // npm forgets what stands beside `*`.
+    assert_eq!(admits(n, "* || 2.0.0-rc.1", "2.0.0-rc.1"), Some(false));
+    assert_eq!(admits(n, ">=0 || 2.0.0-rc.1", "2.0.0-rc.1"), Some(false));
+    // And `>=0.0.0`, as if it were not there.
+    assert_eq!(admits(n, "0.x ~0.0.0-rc.1", "0.0.0-rc.1"), Some(true));
+    assert_eq!(admits(n, "0.x ~0.0.0-rc.1", "0.0.0-beta"), Some(false));
+    for no_range in [
+        "1.2.3.4",
+        "^1.2.3beta",
+        ">=",
+        "1.2.x-beta",
+        ">2 <1",
+        ">=1, <2",
+    ] {
+        assert!(parse_range(n, no_range).is_none(), "{no_range}");
+    }
+    let c = Ecosystem::Cargo;
+    // A pre-release that one comparator names, and another with fewer than
+    // three numbers.
+    for (range, version, taken) in [
+        ("=2.0.0-rc.1, <3", "2.0.0-rc.1", true),
+        ("^1.2, >=1.2.0-alpha", "1.2.0-beta", true),
+        (">1.2, >=1.3.0-alpha", "1.3.0-beta", true),
+        (">=1.2, >=1.2.0-alpha", "1.2.0-beta", false),
+        ("~1.2, >=1.2.5-alpha", "1.2.5-beta", false),
+        ("1.2.*, >=1.2.5-alpha", "1.2.5-beta", false),
+        ("<=1.2, >=1.2.5-alpha", "1.2.5-beta", false),
+        ("<=1.3, >=1.2.5-alpha", "1.2.5-beta", true),
+    ] {
+        assert_eq!(admits(c, range, version), Some(taken), "{range} {version}");
+    }
+    assert!(!within(c, "1.1.*", "1.3.2"));
+    assert!(within(c, "1.1", "1.3.2"));
+    for no_range in ["1 2", "v1.0", "1 || 2", "*, 1", "1.*.2"] {
+        assert!(parse_range(c, no_range).is_none(), "{no_range}");
+    }
+}
+
+/// What advisories write is read in a question, not in a manifest.
+#[test]
+fn a_question_may_use_commas_and_blanks() {
+    for (e, raw) in [
+        (Ecosystem::Npm, ">= 1.0.0, < 2.0.0"),
+        (Ecosystem::Cargo, ">=1.0.0 <2.0.0"),
+        (Ecosystem::Go, ">= v1.0.0, < 2.0.0"),
+        (Ecosystem::Pypi, ">= 1.0.0, < 2.0.0"),
+        (Ecosystem::Nuget, "[0.1,0.2),[1.0.0,2.0.0)"),
+        (Ecosystem::Maven, "[0.1,0.2),[1.0.0,2.0.0)"),
+    ] {
+        let range = parse_query_range(e, raw).unwrap_or_else(|| panic!("{e:?} {raw}"));
+        for (v, inside) in [
+            ("0.9.0", false),
+            ("1.0.0", true),
+            ("1.9.9", true),
+            ("2.0.0", false),
+        ] {
+            let v = Version::parse(e, v).unwrap();
+            assert_eq!(range.place(&v), Some(inside), "{e:?} {raw} {v:?}");
+        }
+    }
+}
+
+/// PEP 440 takes the pre-releases of `V` out of `<V` and its post-releases
+/// out of `>V`. By the order they are in, so that a question about such a
+/// version has no certain answer.
+#[test]
+fn where_pep440_and_its_order_disagree_nothing_is_certain() {
+    let p = Ecosystem::Pypi;
+    for (range, version) in [
+        ("<1.0", "1.0rc1"),
+        ("<1.0", "1.0.dev1"),
+        ("<1.0.post1", "1.0.post1.dev1"),
+        (">1.0", "1.0.post1"),
+        (">1.0a1", "1.0a1.post1"),
+    ] {
+        assert_eq!(place(p, range, version), None, "{range} {version}");
+        assert_eq!(admits(p, range, version), Some(false), "{range} {version}");
+    }
+    for (range, version) in [
+        ("<1.0", "0.9rc1"),
+        ("<1.0rc2", "1.0rc1"),
+        ("<1.0.post1", "1.0rc1"),
+        (">1.0a1", "1.0.post1"),
+        (">1.0.post1", "1.0.post2"),
+    ] {
+        assert_eq!(place(p, range, version), Some(true), "{range} {version}");
+        assert_eq!(admits(p, range, version), Some(true), "{range} {version}");
+    }
+    // `>=0.9,<=1.0rc1` has versions that `<1.0` does not take.
+    assert!(!r(p, ">=0.9,<=1.0rc1").within(&r(p, "<1.0")));
+    assert!(r(p, ">=0.9,<1.0").within(&r(p, "<1.0")));
+    assert!(r(p, ">=0.8,<=0.9").within(&r(p, "<1.0")));
+}
+
+#[test]
+fn pep440_specifiers() {
+    let p = Ecosystem::Pypi;
+    assert!(!within(p, ">=1,!=1.5", "1.5.0"));
+    assert!(!within(p, ">=1,!=1.5.*", "1.5.3"));
+    assert!(within(p, ">=1,!=1.5.*", "1.6"));
+    assert!(within(p, "==1.5.*", "1.5rc1"));
+    assert!(!within(p, "==1.5.*", "1.6.dev0"));
+    assert!(within(p, "~=2.2.1", "2.2.9"));
+    assert!(!within(p, "~=2.2.1", "2.3"));
+    assert!(!within(p, ">=1.0", "1.0.dev1"));
+    // Poetry.
+    assert!(within(p, "^1.2", "1.9"));
+    assert!(!within(p, "^1.2", "2.0rc1"));
+    assert!(!within(p, "~1.2", "1.3"));
+    assert!(within(p, "^1.2 || ^3", "3.1"));
+    for no_range in [
+        "===1.0",
+        "~=1",
+        ">=1.0+cu118",
+        "1.0rc1.*",
+        "<1 || >2",
+        "1.0 beta",
+    ] {
+        assert!(parse_range(p, no_range).is_none(), "{no_range}");
+    }
+}
+
+/// The local label of the found version counts only when one is wanted.
+#[test]
+fn local_labels() {
+    let p = Ecosystem::Pypi;
+    assert_eq!(same_version(p, "2.0.0", "2.0.0+cu118"), Some(true));
+    assert_eq!(same_version(p, "2.0.0+cu118", "2.0.0"), Some(false));
+    assert_eq!(same_version(p, "2.0.0+cu118", "2.0.0+cu121"), Some(false));
+    assert_eq!(same_version(p, "2.0.0+CU118", "2.0+cu118"), Some(true));
+    assert_eq!(same_version(p, "2.0.0", "latest"), None);
+    for range in ["==2.0.0", "<=2.0.0", ">=2.0.0", "==2.0.*"] {
+        assert!(within(p, range, "2.0.0+cu118"), "{range}");
+    }
+    assert!(!within(p, ">2.0.0", "2.0.0+cu118"));
+    assert!(!within(p, "!=2.0.0", "2.0.0+cu118"));
+    assert!(!within(p, "==2.0.0+cu118", "2.0.0+cu121"));
+    // A pin that names no label may have installed the one asked about.
+    assert_eq!(place(p, "==2.0.0+cu118", "2.0.0"), None);
+    assert_eq!(admits(p, "==2.0.0+cu118", "2.0.0"), Some(false));
+    // As sets: one label is a part of all.
+    assert!(r(p, "==2.0.0+cu118").within(&r(p, "==2.0.0")));
+    assert!(!r(p, "==2.0.0").within(&r(p, "==2.0.0+cu118")));
+    assert!(r(p, "==2.0.0").intersects(&r(p, "==2.0.0+cu118")));
+    assert!(!r(p, "==2.0.0+a").intersects(&r(p, "==2.0.0+b")));
+}
+
+#[test]
+fn nuget_ranges() {
+    let g = Ecosystem::Nuget;
+    assert!(within(g, "[1.0.0,2.0.0)", "2.0.0-beta"));
+    assert!(!within(g, "[1.0.0-RC,2)", "1.0.0-beta"));
+    // Without a 1.x, `1.*` takes what is above.
+    assert!(within(g, "1.*", "2.0"));
+    assert!(!within(g, "1.*", "0.9"));
+    for no_range in ["(,)", "(1.0)", "[1,2),[3,4)", "1.0-*", "[1.*,2)", "$(V)"] {
+        assert!(parse_range(g, no_range).is_none(), "{no_range}");
+    }
+}
+
+/// A path without a major version in it has v0, v1 and `+incompatible`.
+#[test]
+fn go_requirements() {
+    let g = Ecosystem::Go;
+    assert_eq!(admits(g, "v0.17.0", "v1.2.0"), Some(true));
+    assert_eq!(admits(g, "v1.2.0", "v2.0.0"), Some(false));
+    assert_eq!(admits(g, "v1.2.0", "v4.0.0+incompatible"), Some(true));
+    assert_eq!(admits(g, "v2.1.0", "v3.0.0"), Some(false));
+    assert_eq!(admits(g, "v0.17.0", "v0.18.0-rc.1"), Some(true));
+    let below = |range: &str| {
+        let v = Version::parse(g, "v0.40.0-rc.1").unwrap();
+        parse_query_range(g, range).unwrap().place(&v)
+    };
+    assert_eq!((below("<0.40"), below("<0.40.0")), (Some(true), Some(true)));
+    // As a set, no version above is ruled out.
+    let above = parse_query_range(g, ">=v4.0.0").unwrap();
+    assert!(r(g, "v1.2.0").intersects(&above));
+    assert!(!r(g, "v2.1.0").intersects(&above));
+}
+
+/// A lock that cannot be read is not silently passed over for the
+/// constraint.
+#[test]
+fn compat_cannot_tell_of_an_unreadable_lock() {
+    let (c, note) = compat(
+        Ecosystem::Npm,
+        Some("^1.0.0"),
+        Some("github:a/b"),
+        Some("1.2.0"),
+    );
+    assert_eq!(c, Compat::Unknown);
+    assert!(note.unwrap().contains("not comparable"));
+    let (c, note) = compat(Ecosystem::Npm, Some("^1.0.0"), None, Some("1.5.0-beta"));
+    assert_eq!(c, Compat::Outside);
+    assert!(note.unwrap().contains("not admitted by declared"));
+    let p = Ecosystem::Pypi;
+    let (c, _) = compat(p, None, Some("2.0.0+cu118"), Some("2.0.0"));
+    assert_eq!(c, Compat::Satisfies);
+}

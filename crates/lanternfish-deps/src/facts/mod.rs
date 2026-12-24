@@ -32,7 +32,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Ecosystem, Scope, SnapshotId};
-use crate::version::Version;
+use crate::version::{Scheme, Version};
 
 /// Version of the resolution rules (design §5.1 `bf_resolver_version`). A
 /// graph built under another version is rebuilt, never mixed. 2: the
@@ -52,8 +52,10 @@ use crate::version::Version;
 /// ones, and a candidate carries its own scope. 5 (agent-tools §5): a
 /// Gradle `kotlin("x")` is a fact (`>=V`, or the `coreLibrariesVersion` /
 /// Kotlin plugin default), and the Gradle and NuGet published-form rules
-/// change which rows are `confirmed` / `differs`.
-pub const RESOLVER_VERSION: &str = "5";
+/// change which rows are `confirmed` / `differs`. 6: every ecosystem's own
+/// version order and range rules (`crate::version`) decide how a lock relates
+/// to a declaration, and what cannot be compared is `lock_unchecked`.
+pub const RESOLVER_VERSION: &str = "6";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;
@@ -785,13 +787,15 @@ fn max_lower_bound(cs: &[&Candidate]) -> Candidate {
         hops.extend(c.hops.iter().cloned());
         let raw = c.value.as_deref().unwrap_or("");
         let bare = raw.trim_start_matches(">=").trim();
-        match Version::parse(bare) {
-            Some(v) => {
-                let better = best.as_ref().is_none_or(|(_, b)| v > *b);
-                if better {
-                    best = Some((c, v));
+        match Version::read(Scheme::Gradle, bare) {
+            Some(v) => match best.as_ref().map(|(_, b)| v.order(b)) {
+                None | Some(Some(std::cmp::Ordering::Greater)) => best = Some((c, v)),
+                Some(Some(_)) => {}
+                // Gradle's rule does not order the two.
+                Some(None) => {
+                    incomparable.insert(bare.to_string());
                 }
-            }
+            },
             None => {
                 incomparable.insert(bare.to_string());
             }
