@@ -152,7 +152,8 @@ impl Targets {
     /// Whether one of them is so; `Some(true)` when each build has it.
     fn any(&self, is: impl Fn(&Target) -> bool) -> Option<bool> {
         let n = self.all.iter().filter(|t| is(t)).count();
-        (n > 0).then(|| n == self.all.len() && !self.open && !self.unknown)
+        let every = n == self.all.len() && !self.open && !self.unknown;
+        (n > 0).then_some(every)
     }
 }
 

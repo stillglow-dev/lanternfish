@@ -13790,6 +13790,11 @@ n = "2"
             };
             let files = [many.clone(), import("../.b/a.props")];
             assert_eq!(told(&files, &limits, "src/App.csproj"), want);
+            // Also the project that comes when the file is over the cap.
+            let mut second = import("../.b/a.props");
+            second.path = "src/Next.csproj".into();
+            let files = [many.clone(), import("../.b/a.props"), second];
+            assert!(told(&files, &limits, "src/Next.csproj"));
         }
         let limits = Limits::DEFAULT;
         for bytes in [b"<Project>\xff</Project>".to_vec(), b"<Project>".to_vec()] {
@@ -13798,6 +13803,12 @@ n = "2"
                     bytes: bytes.clone(),
                     ..file(path, "")
                 };
+                // It is there, though nobody can read it.
+                let text = format!(
+                    "<Project><ItemGroup><PackageReference Include=\"X\" Version=\"1\" Condition=\"!Exists('../{path}')\"/></ItemGroup></Project>"
+                );
+                let out = run(&[odd.clone(), file("src/App.csproj", &text)]);
+                assert!(out.dependencies.is_empty(), "{path}");
                 let dir = dirname(path);
                 for p in [format!("../{path}"), format!("../{dir}/*.props")] {
                     let files = [odd.clone(), import(&p)];
