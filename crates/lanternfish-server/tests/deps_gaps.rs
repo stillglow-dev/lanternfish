@@ -48,10 +48,13 @@ enum Want {
     /// The package has its row, and the answers are complete. Build facts
     /// have no value for it, and say so.
     Row,
+    /// As [`Row`], with a version that only the SDK in use knows: an answer
+    /// about versions says so.
+    OfSdk,
     /// Nothing is missing: every answer is complete.
     Healthy,
 }
-use Want::{Healthy, Not, Parent, Row};
+use Want::{Healthy, Not, OfSdk, Parent, Row};
 
 const DYNAMIC: &str = "[project]\nname = \"app\"\ndynamic = [\"dependencies\"]\n";
 const SETTINGS: (&str, &str) = ("settings.gradle", "rootProject.name = 'app'\n");
@@ -66,6 +69,7 @@ const PROJITEMS: &str = r#"<Project><ItemGroup><PackageReference Include="Left" 
 const HIDDEN: &str = r#"<Project><Import Project="../.build/c.props"/></Project>"#;
 const COMPUTED: &str = r#"<Project><ItemGroup><PackageReference Include="$([System.String]::Copy('Left'))" Version="1.0.0"/></ItemGroup></Project>"#;
 const ALIASED: &str = r#"{"name": "app", "dependencies": {"other": "catalog:"}}"#;
+const RUSH: &str = "{ // Rush\n \"pnpmVersion\": \"9.15.9\", \"projects\": [{\"packageName\": \"a\", \"projectFolder\": \"apps/a\"},] }";
 const CARGO_A: &str =
     "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[dependencies]\nleft = \"1\"\n";
 
@@ -77,6 +81,13 @@ macro_rules! gradle {
 macro_rules! csproj {
     ($repo:literal, $want:expr, $body:expr $(, $more:expr)*) => {
         ($repo, NET, &[("App.csproj", concat!("<Project>", $body, "</Project>")) $(, $more)*], $want)
+    };
+}
+macro_rules! sdk {
+    ($repo:literal, $c:expr, $want:expr, $sdk:literal, $props:literal $(, $rest:literal)?) => {
+        ($repo, $c, &[("App.csproj", concat!(
+            "<Project Sdk=\"", $sdk, "\"><PropertyGroup>", $props, "</PropertyGroup>",
+            $($rest,)? "</Project>"))], $want)
     };
 }
 macro_rules! pom {
@@ -961,17 +972,138 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         "d/sdk",
         NET,
         &[("App.csproj", r#"<Project Sdk="Left/1.0.0"></Project>"#)],
-        Row,
+        Not("App.csproj"),
     ),
     csproj!(
         "d/sdk-element",
-        Row,
+        Not("App.csproj"),
         r#"<Sdk Name="Left" Version="1.0.0"/>"#
     ),
     csproj!(
         "d/sdk-import",
-        Row,
+        Not("App.csproj"),
         r#"<Import Project="Sdk.props" Sdk="Left/1.0.0"/>"#
+    ),
+    (
+        "d/sdk-without-packages",
+        "nuget:microsoft.build.notargets",
+        &[(
+            "App.csproj",
+            r#"<Project Sdk="Microsoft.Build.NoTargets/3.7.134"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>"#,
+        )],
+        Row,
+    ),
+    // Packages that the SDK adds by itself.
+    sdk!(
+        "p/plain",
+        NET,
+        Healthy,
+        "Microsoft.NET.Sdk",
+        "<TargetFramework>net10.0</TargetFramework>"
+    ),
+    sdk!(
+        "p/plain-web",
+        NET,
+        Healthy,
+        "Microsoft.NET.Sdk.Web",
+        "<TargetFramework>net8.0</TargetFramework>"
+    ),
+    sdk!(
+        "p/standard",
+        "nuget:netstandard.library",
+        OfSdk,
+        "Microsoft.NET.Sdk",
+        "<TargetFramework>netstandard2.0</TargetFramework>"
+    ),
+    sdk!(
+        "p/core",
+        "nuget:microsoft.netcore.app",
+        OfSdk,
+        "Microsoft.NET.Sdk",
+        "<TargetFramework>netcoreapp2.1</TargetFramework>"
+    ),
+    sdk!(
+        "p/framework",
+        "nuget:microsoft.netframework.referenceassemblies",
+        OfSdk,
+        "Microsoft.NET.Sdk",
+        "<TargetFramework>net472</TargetFramework>"
+    ),
+    sdk!(
+        "p/trimmable",
+        "nuget:microsoft.net.illink.tasks",
+        OfSdk,
+        "Microsoft.NET.Sdk",
+        "<TargetFramework>net10.0</TargetFramework><IsTrimmable>true</IsTrimmable>"
+    ),
+    sdk!(
+        "p/aot-compatible",
+        "nuget:microsoft.net.illink.tasks",
+        OfSdk,
+        "Microsoft.NET.Sdk",
+        "<TargetFramework>net10.0</TargetFramework><IsAotCompatible>true</IsAotCompatible>"
+    ),
+    sdk!(
+        "p/aot",
+        "nuget:microsoft.dotnet.ilcompiler",
+        Not("App.csproj"),
+        "Microsoft.NET.Sdk",
+        "<TargetFramework>net10.0</TargetFramework><PublishAot>true</PublishAot>"
+    ),
+    sdk!(
+        "p/ready-to-run",
+        NET,
+        Not("App.csproj"),
+        "Microsoft.NET.Sdk",
+        "<TargetFramework>net10.0</TargetFramework><PublishReadyToRun>true</PublishReadyToRun>"
+    ),
+    sdk!(
+        "p/baseline",
+        "nuget:me",
+        Row,
+        "Microsoft.NET.Sdk",
+        "<TargetFramework>net10.0</TargetFramework><PackageId>Me</PackageId><EnablePackageValidation>true</EnablePackageValidation><PackageValidationBaselineVersion>1.0.0</PackageValidationBaselineVersion>"
+    ),
+    sdk!(
+        "p/mstest",
+        "nuget:mstest.testframework",
+        Not("App.csproj"),
+        "MSTest.Sdk/3.8.3",
+        "<TargetFramework>net9.0</TargetFramework>"
+    ),
+    (
+        "p/component",
+        "nuget:microsoft.aspnetcore.app.internal.assets",
+        &[
+            (
+                "App.csproj",
+                r#"<Project Sdk="Microsoft.NET.Sdk.Web"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>"#,
+            ),
+            ("Pages/Home.razor", "<p/>"),
+        ],
+        OfSdk,
+    ),
+    // A build for each of several frameworks does not see the one of the file.
+    sdk!(
+        "p/two-frameworks",
+        NET,
+        Not("App.csproj"),
+        "Microsoft.NET.Sdk",
+        "<TargetFrameworks>net8.0;net9.0</TargetFrameworks><TargetFramework/>",
+        r#"<ItemGroup><PackageReference Include="Left$(TargetFramework)" Version="1.0.0"/></ItemGroup>"#
+    ),
+    sdk!(
+        "p/two-frameworks-import",
+        NET,
+        Not("App.csproj"),
+        "Microsoft.NET.Sdk",
+        "<TargetFrameworks>net8.0;net9.0</TargetFrameworks><TargetFramework/><Copy>$(TargetFramework)</Copy>",
+        r#"<Import Project="$(Copy).props" Condition="Exists('$(Copy).props')"/>"#
+    ),
+    csproj!(
+        "p/empty-entry",
+        Row,
+        r#"<ItemGroup><PackageReference Include="$(More);Left" Version="1.0.0"/></ItemGroup>"#
     ),
     // The SDK adds the core library of F#.
     (
@@ -1535,6 +1667,63 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         Not("pnpm-workspace.yaml"),
     ),
     (
+        "n/pnpm-resolutions",
+        "npm:left",
+        &[(
+            "package.json",
+            r#"{"name": "app", "packageManager": "pnpm@12.30.1", "dependencies": {"other": "npm:left@1.0.0"}, "resolutions": {"other": "2.0.0"}}"#,
+        )],
+        Row,
+    ),
+    (
+        "n/pnpm-old-resolutions",
+        "npm:left",
+        &[(
+            "package.json",
+            r#"{"name": "app", "packageManager": "pnpm@10.34.10", "dependencies": {"left": "npm:other@1.0.0"}, "resolutions": {"left": "2.0.0"}}"#,
+        )],
+        Row,
+    ),
+    (
+        "n/rush-hooks",
+        "npm:left",
+        &[
+            ("rush.json", RUSH),
+            ("apps/a/package.json", r#"{"name": "a"}"#),
+            ("common/config/rush/.pnpmfile.cjs", "module.exports = {}"),
+        ],
+        Not("apps/a/package.json"),
+    ),
+    (
+        "n/rush-overrides",
+        "npm:left",
+        &[
+            ("rush.json", RUSH),
+            (
+                "apps/a/package.json",
+                r#"{"name": "a", "dependencies": {"other": "1.0.0"}}"#,
+            ),
+            (
+                "common/config/rush/pnpm-config.json",
+                "{ // all\n \"globalOverrides\": {\"other\": \"npm:left@1\"} }",
+            ),
+        ],
+        Not("apps/a/package.json"),
+    ),
+    (
+        "n/rush",
+        "npm:left",
+        &[
+            ("rush.json", RUSH),
+            (
+                "apps/a/package.json",
+                r#"{"name": "a", "dependencies": {"left": "1.0.0"}}"#,
+            ),
+            ("common/config/rush/pnpm-config.json", "{ /* none */ }"),
+        ],
+        Row,
+    ),
+    (
         "n/number-unknown",
         "npm:2",
         &[(
@@ -1924,9 +2113,12 @@ fn check(group: &str) {
                         && hint(&a, "parent_not_read")
                             .is_some_and(|h| h.contains(&format!("{repo}@main:{file}")))
                 }
-                Row if tool == "lf_deps_build_facts" => r.is_empty() || r == ["build_fact_missing"],
-                Row if tool == "lf_deps_dependents" => r.is_empty() && rows(&a) > 0,
-                Row | Healthy => r.is_empty(),
+                OfSdk if tool == "lf_deps_resolved_versions" => r == ["unresolved_version"],
+                Row | OfSdk if tool == "lf_deps_build_facts" => {
+                    r.is_empty() || r == ["build_fact_missing"]
+                }
+                Row | OfSdk if tool == "lf_deps_dependents" => r.is_empty() && rows(&a) > 0,
+                Row | OfSdk | Healthy => r.is_empty(),
             };
             if !ok {
                 wrong.push(format!("{repo} {tool}: {r:?}, want {want:?}"));
@@ -1984,6 +2176,11 @@ fn a_workspace_member_that_is_not_in_the_tree_is_disclosed() {
 #[test]
 fn a_package_under_another_name_is_read_or_disclosed() {
     check("n/");
+}
+
+#[test]
+fn a_package_that_the_dotnet_sdk_adds_is_read_or_disclosed() {
+    check("p/");
 }
 
 #[test]
@@ -2399,6 +2596,80 @@ fn manifests_of_tests_count_when_they_are_asked_for() {
         assert_eq!(wide, ["manifest_not_read"], "{tool} {repo}");
     }
     assert!(said(&["y/*"], "lf_deps_dependencies", "y/lib", true).is_empty());
+}
+
+/// An imported file that is too large to be read, a link, or not text is noted
+/// on the project, however it is imported; and a user file only on its own.
+#[test]
+fn an_imported_file_that_is_not_read_is_disclosed() {
+    let dir = fixture_dir();
+    let large = format!("{PROJITEMS}{}", " ".repeat(256 * 1024));
+    let exists = r#"<Project><Import Project="../docs/c.props" Condition="Exists('../docs/c.props')"/></Project>"#;
+    let pattern = r#"<Project><Import Project="../docs/*.props"/></Project>"#;
+    let mut repos = Vec::new();
+    let mut ids = Vec::new();
+    for (by, project) in [("exists", exists), ("pattern", pattern)] {
+        for (kind, text) in [
+            ("large", large.as_str()),
+            ("link", "link:../secret-target"),
+            ("broken", "<Project>"),
+        ] {
+            let id = format!("w/{by}-{kind}");
+            let files = [("src/App.csproj", project), ("docs/c.props", text)];
+            repos.push(repo(&dir, &id, &files));
+            ids.push(id);
+        }
+        let id = format!("w/{by}-read");
+        let files = [("src/App.csproj", project), ("docs/c.props", PROJITEMS)];
+        repos.push(repo(&dir, &id, &files));
+    }
+    let files = [
+        ("src/App.csproj", "<Project/>"),
+        ("src/App.csproj.user", COMPUTED),
+        ("src/Other.csproj", "<Project/>"),
+    ];
+    repos.push(repo(&dir, "w/user", &files));
+    let b = build(&dir, repos);
+    let core = core_on(&b, &b.graph, &["w/*"], Arm::Deps);
+    let said = |repo: &str, module: &str| {
+        let args = json!({"repo": repo, "module": module});
+        reasons(&ask(&core, "lf_deps_build_facts", args))
+    };
+    for id in ids {
+        let a = ask(&core, "lf_deps_dependencies", json!({"repo": id}));
+        assert_eq!(reasons(&a), ["computed_dependency"], "{id}");
+        let hint = hint(&a, "computed_dependency").unwrap();
+        assert!(
+            hint.contains(&format!("{id}@main:src/App.csproj")),
+            "{hint}"
+        );
+    }
+    for id in ["w/exists-read", "w/pattern-read"] {
+        let a = ask(&core, "lf_deps_dependencies", json!({"repo": id}));
+        assert_eq!(reasons(&a), [""; 0], "{id}");
+    }
+    assert_eq!(said("w/user", "src/App.csproj"), ["computed_dependency"]);
+    assert_eq!(said("w/user", "src/Other.csproj"), [""; 0]);
+}
+
+/// Every old project beside a `packages.config` has the rows of it.
+#[test]
+fn each_project_beside_a_packages_config_has_its_rows() {
+    let dir = fixture_dir();
+    let config = r#"<packages><package id="Left" version="1.0.0"/></packages>"#;
+    let files = [
+        ("A.csproj", "<Project/>"),
+        ("B.csproj", "<Project/>"),
+        ("packages.config", config),
+    ];
+    let b = build(&dir, vec![repo(&dir, "z/two", &files)]);
+    let core = core_on(&b, &b.graph, &["z/two"], Arm::Deps);
+    let a = ask(&core, "lf_deps_dependents", json!({"coordinate": NET}));
+    assert_eq!(reasons(&a), [""; 0]);
+    let text = a["ok"]["results"].to_string();
+    for module in ["A.csproj", "B.csproj"] {
+        assert!(text.contains(module), "{module} {text}");
+    }
 }
 
 /// A project in a folder for documents is told of what a file there hides

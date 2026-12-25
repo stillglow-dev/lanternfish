@@ -96,8 +96,12 @@ use crate::version::{Scheme, Version};
 /// projects have the packages that the SDK adds, a note on an imported file is
 /// one on the project too, files of NuGet are read whatever the case of their
 /// names, and `npm:2` is the package `2`, in the row and in the lockfile. That
-/// was made beside 12 to 16 and wrote 12.
-pub const RESOLVER_VERSION: &str = "17";
+/// was made beside 12 to 16 and wrote 12. 18: the packages that the .NET SDK
+/// adds have a row or the project has a note, and so for a project SDK that is
+/// a package; an imported file that is not given to the reader is noted on the
+/// project; every old project has the rows of the `packages.config` beside it;
+/// pnpm 11 does not read `resolutions`, and what Rush sets for pnpm is noted.
+pub const RESOLVER_VERSION: &str = "18";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

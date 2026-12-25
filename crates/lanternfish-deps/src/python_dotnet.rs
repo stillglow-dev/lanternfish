@@ -4469,6 +4469,25 @@ impl<'f> Eval<'f> {
         (all, ok)
     }
 
+    /// Whether `s` is a property that no file here gives a value, so that it is
+    /// empty unless the command line or the environment sets it.
+    fn is_unset(&self, s: &str) -> bool {
+        let name = s.trim().strip_prefix("$(");
+        let Some(name) = name.and_then(|n| n.strip_suffix(')')) else {
+            return false;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let mut chars = name.bytes();
+        !self.blind
+            && !name.is_empty()
+            && chars.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && !self.props.contains_key(&name)
+            && of_sdk(&name).is_none()
+            && !varies(&name)
+            && !of_environment(&name)
+            && !name.starts_with("msbuild")
+    }
+
     /// The list `s` with nothing in place of an entry that is a property
     /// without a value (`$(Shared);Left`). Where no entry is left, `s` stays:
     /// somebody has to set the property then.
@@ -4477,23 +4496,11 @@ impl<'f> Eval<'f> {
         if self.blind || !s.contains(';') || !s.contains("$(") {
             return Cow::Borrowed(s);
         }
-        let unset = |entry: &str| {
-            let name = entry.trim().strip_prefix("$(");
-            let Some(name) = name.and_then(|n| n.strip_suffix(')')) else {
-                return false;
-            };
-            let name = name.trim().to_ascii_lowercase();
-            let mut chars = name.bytes();
-            !name.is_empty()
-                && chars.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                && !self.props.contains_key(&name)
-                && of_sdk(&name).is_none()
-                && !varies(&name)
-                && !of_environment(&name)
-                && !name.starts_with("msbuild")
-        };
         let all: Vec<&str> = s.split(';').collect();
-        let left: Vec<&str> = all.iter().map(|e| if unset(e) { "" } else { *e }).collect();
+        let left: Vec<&str> = all
+            .iter()
+            .map(|e| if self.is_unset(e) { "" } else { *e })
+            .collect();
         match left.iter().all(|e| e.trim().is_empty()) {
             true => Cow::Borrowed(s),
             false => Cow::Owned(left.join(";")),
@@ -5340,7 +5347,8 @@ impl<'f> Eval<'f> {
     ) {
         let (name, inline) = match raw.trim().split_once('/') {
             Some((n, v)) => (n.trim(), Some(v.trim())),
-            None => (raw.trim(), None),
+            // It stands for a folder there.
+            None => (raw.trim().trim_end_matches('\\'), None),
         };
         let version = inline.or(version);
         let shipped = SHIPPED.iter().any(|s| s.eq_ignore_ascii_case(name));
@@ -13342,6 +13350,17 @@ n = "2"
                 &["microsoft.windows.sdk.net.ref -"],
             ),
             (SDK, one("net9.0-android"), &["!"]),
+            (SDK, one("net10.0-browser"), &[]),
+            (
+                SDK,
+                format!("{ten}<PublishProfile>Server</PublishProfile>"),
+                &["!"],
+            ),
+            (
+                SDK,
+                format!("{ten}<PublishProfile>DefaultContainer</PublishProfile>"),
+                &[],
+            ),
             (SDK, on("UseMaui"), &["!"]),
             // Programs for the browser.
             (
@@ -13377,6 +13396,11 @@ n = "2"
             ),
             (
                 SDK,
+                format!("{ten}{baseline}<IsTestProject>true</IsTestProject>"),
+                &[],
+            ),
+            (
+                SDK,
                 format!("{ten}{baseline}<DisablePackageBaselineValidation>true</DisablePackageBaselineValidation>"),
                 &[],
             ),
@@ -13385,7 +13409,18 @@ n = "2"
                 format!("{ten}<PackageValidationBaselineVersion>1.2.0</PackageValidationBaselineVersion>"),
                 &[],
             ),
-            (WEB, format!("{ten}{baseline}"), &["me [1.2.0] ?"]),
+            (WEB, format!("{ten}{baseline}"), &[]),
+            // What only the command line sets is not there.
+            (
+                SDK,
+                format!("{ten}<TargetFramework Condition=\"'$(Leg)' != ''\">net$(Leg).0</TargetFramework><PublishAot>$(Aot)</PublishAot>"),
+                &[],
+            ),
+            (
+                SDK,
+                format!("{ten}<TargetFrameworks Condition=\"'$(Leg)' != ''\">$(TargetFramework)</TargetFrameworks>"),
+                &[],
+            ),
             // What is not known can be any of them.
             (SDK, one("$(Unknown)"), &["!"]),
             (
@@ -13652,5 +13687,142 @@ n = "2"
         assert_eq!(out.dependencies.len(), 10);
         let told = |d: &&Diagnostic| d.message == not_in_full::IMPORTED;
         assert_eq!(out.diagnostics.iter().filter(told).count(), 15);
+    }
+
+    /// However far the work goes, a project is evaluated to the end or none of
+    /// its rows is certain.
+    #[test]
+    fn a_project_that_is_cut_has_no_certain_row() {
+        let shared: String = (0..40).map(|i| format!("<P{i}>{i}</P{i}>")).collect();
+        let text = format!(
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"A\" Version=\"1\"/><PackageDownload Include=\"B\" Version=\"[1]\"/><DotNetCliToolReference Include=\"C\" Version=\"1\"/><ProjectReference Include=\"D.csproj\"/></ItemGroup><PropertyGroup>{shared}</PropertyGroup></Project>"
+        );
+        let files = [file("App.csproj", &text), file("D.csproj", "<Project/>")];
+        let (mut cuts, mut whole) = (0, 0);
+        for max_steps in 1..700 {
+            let limits = Limits {
+                max_steps,
+                ..Limits::DEFAULT
+            };
+            let out = run_with(&files, &limits);
+            let of = |d: &&Diagnostic| d.provenance.path == "App.csproj";
+            let of: Vec<&Diagnostic> = out.diagnostics.iter().filter(of).collect();
+            let open = of
+                .iter()
+                .filter(|d| d.message.starts_with("whether "))
+                .count();
+            if of.iter().any(|d| d.message == not_in_full::WORK) {
+                cuts += 1;
+                assert_eq!(open, out.dependencies.len(), "{max_steps}");
+            } else {
+                whole += 1;
+                assert_eq!((open, out.dependencies.len()), (0, 4), "{max_steps}");
+            }
+        }
+        assert!(cuts > 50 && whole > 50, "{cuts} {whole}");
+    }
+
+    /// Where something decides whether a file or a package is there and it is
+    /// not known, the row says so.
+    #[test]
+    fn a_row_is_only_certain_when_all_before_it_is() {
+        let sdk = |body: &str| format!("<Project Sdk=\"Microsoft.NET.Sdk\">{body}</Project>");
+        let off = "DisableImplicitFSharpCoreReference";
+        let fs = |text: &str| marked(&[("App.fsproj", text)], "App.fsproj");
+        assert_eq!(fs(&sdk("")), ["fsharp.core -"]);
+        for text in [
+            // The SDK itself is there perhaps.
+            "<Project><Import Project=\"Sdk.props\" Sdk=\"Microsoft.NET.Sdk\" Condition=\"'$(X)' == ''\"/><Import Project=\"Sdk.targets\" Sdk=\"Microsoft.NET.Sdk\"/></Project>".to_string(),
+            // A file that is not followed can switch it off.
+            sdk("<Import Project=\"$(Z)\"/>"),
+            // It may be switched off.
+            sdk(&format!("<PropertyGroup><{off} Condition=\"'$(X)' == ''\">true</{off}></PropertyGroup>")),
+        ] {
+            assert_eq!(fs(&text), ["fsharp.core - ?"], "{text}");
+        }
+
+        // The user file in another case.
+        for (name, want) in [("App.csproj.user", "y 1"), ("App.csproj.USER", "y 1 ?")] {
+            let files = [("App.csproj", "<Project/>"), (name, Y)];
+            assert_eq!(marked(&files, "App.csproj"), [want], "{name}");
+        }
+        // And one that is looked for in the folders above.
+        let above =
+            "<Project><Import Project=\"$([MSBuild]::GetPathOfFileAbove('x.props'))\"/></Project>";
+        for (name, want) in [("x.props", "y 1"), ("X.Props", "y 1 ?")] {
+            let files = [("a/App.csproj", above), (name, Y)];
+            assert_eq!(marked(&files, "a/App.csproj"), [want], "{name}");
+        }
+        // A file that is not followed may make the versions central.
+        let global = "<ItemGroup><GlobalPackageReference Include=\"G\" Version=\"1\"/></ItemGroup>";
+        for (import, want) in [("", vec![]), ("<Import Project=\"$(Z)\"/>", vec!["g 1 ?"])] {
+            let text = sdk(&format!("{import}{global}"));
+            assert_eq!(marked(&[("App.csproj", &text)], "App.csproj"), want);
+        }
+    }
+
+    /// What is wrong with an imported file reaches the project: facts over the
+    /// cap, text that is not UTF-8 or does not parse, and a user file.
+    #[test]
+    fn what_is_wrong_with_an_imported_file_reaches_the_project() {
+        let told = |files: &[SourceFile], limits: &Limits, path: &str| {
+            let out = run_with(files, limits);
+            let mut all = out.diagnostics.iter();
+            all.any(|d| d.provenance.path == path && d.message == not_in_full::IMPORTED)
+        };
+        let import = |p: &str| {
+            file(
+                "src/App.csproj",
+                &format!("<Project><Import Project=\"{p}\"/></Project>"),
+            )
+        };
+        let many: String = (0..9)
+            .map(|i| format!("<PackageReference Include=\"P{i}\" Version=\"1\"/>"))
+            .collect();
+        let many = file(
+            ".b/a.props",
+            &format!("<Project><ItemGroup>{many}</ItemGroup></Project>"),
+        );
+        for (max_facts_per_file, want) in [(8, true), (9, false)] {
+            let limits = Limits {
+                max_facts_per_file,
+                ..Limits::DEFAULT
+            };
+            let files = [many.clone(), import("../.b/a.props")];
+            assert_eq!(told(&files, &limits, "src/App.csproj"), want);
+        }
+        let limits = Limits::DEFAULT;
+        for bytes in [b"<Project>\xff</Project>".to_vec(), b"<Project>".to_vec()] {
+            for path in ["docs/a.props", "eng/a.props"] {
+                let odd = SourceFile {
+                    bytes: bytes.clone(),
+                    ..file(path, "")
+                };
+                let dir = dirname(path);
+                for p in [format!("../{path}"), format!("../{dir}/*.props")] {
+                    let files = [odd.clone(), import(&p)];
+                    assert!(told(&files, &limits, "src/App.csproj"), "{p}");
+                }
+            }
+        }
+        // A user file belongs to its own project.
+        let computed = "<Project><ItemGroup><PackageReference Include=\"$([System.String]::Copy('Y'))\" Version=\"1\"/></ItemGroup></Project>";
+        let files = [
+            file("src/App.csproj", "<Project/>"),
+            file("src/App.csproj.user", computed),
+            file("src/Other.csproj", "<Project/>"),
+        ];
+        assert!(told(&files, &limits, "src/App.csproj"));
+        assert!(!told(&files, &limits, "src/Other.csproj"));
+        for (path, is) in [
+            ("a/App.csproj.user", true),
+            ("App.FSPROJ.User", true),
+            ("App.vbproj.user", true),
+            ("App.csproj", false),
+            ("App.user", false),
+            ("App.csproj.user.props", false),
+        ] {
+            assert_eq!(is_user_file(path), is, "{path}");
+        }
     }
 }

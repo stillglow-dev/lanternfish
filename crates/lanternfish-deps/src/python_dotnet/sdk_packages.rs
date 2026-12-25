@@ -38,6 +38,8 @@ pub(super) struct Sdks {
     web: bool,
     /// `Microsoft.NET.Sdk.BlazorWebAssembly` or `.WebAssembly`.
     wasm: bool,
+    /// It makes no package unless the project says so.
+    unpacked: bool,
     /// A project is a program when it does not say what it is.
     exe: bool,
 }
@@ -53,6 +55,7 @@ impl Sdks {
             };
             for name in names.unwrap_or("").split(';') {
                 let name = name.split('/').next().unwrap_or("").trim();
+                let name = name.trim_end_matches('\\');
                 out.add(&name.to_ascii_lowercase());
             }
         }
@@ -68,6 +71,7 @@ impl Sdks {
             );
         self.web |= of == Some(".web");
         self.wasm |= matches!(of, Some(".blazorwebassembly" | ".webassembly"));
+        self.unpacked |= self.web || of == Some(".worker");
         self.exe |= self.web || self.wasm || of == Some(".worker");
     }
 }
@@ -201,18 +205,39 @@ impl<'f> Eval<'f> {
             };
             texts.push(format!("{short}{}", version.trim_start_matches(['v', 'V'])));
         }
+        // Only the command line can give a build one of these. Beside others it
+        // is one more; alone it has to be set.
+        let mut spared = false;
         let mut seen = HashSet::new();
         for t in &texts {
             cx.spend_text(t.len());
             for name in t.split(';').map(str::trim).filter(|n| !n.is_empty()) {
-                if is_computed(name) {
+                if name == "$(targetframework)" || self.is_left_out(name) {
+                    spared = true;
+                } else if is_computed(name) {
                     out.unknown = true;
                 } else if seen.insert(name) {
                     out.all.push(Target::of(name));
                 }
             }
         }
+        out.open |= spared;
+        out.unknown |= spared && out.all.is_empty();
         out
+    }
+
+    /// Whether all that is not known in `s` are properties without a value.
+    fn is_left_out(&self, s: &str) -> bool {
+        let mut parts = s.split("$(");
+        parts.next();
+        let mut parts = parts.peekable();
+        parts.peek().is_some()
+            && !s.contains("@(")
+            && !s.contains("%(")
+            && parts.all(|p| {
+                let name = p.split(')').next().unwrap_or("");
+                self.is_unset(&format!("$({name})"))
+            })
     }
 
     /// The values of the property `name` that are not empty.
@@ -221,7 +246,8 @@ impl<'f> Eval<'f> {
             return Vec::new();
         };
         let all = std::iter::once(&p.value).chain(&p.alts);
-        let all = all.filter(|v| !v.trim().is_empty() && cx.spend_text(v.len()));
+        let all = all.filter(|v| !v.trim().is_empty() && !self.is_unset(v));
+        let all = all.filter(|v| cx.spend_text(v.len()));
         let short = |v: &String| match v.len() > MAX_ID {
             true => MORE.to_string(),
             false => v.trim().to_string(),
@@ -230,7 +256,11 @@ impl<'f> Eval<'f> {
     }
 
     fn on(&self, name: &str) -> Option<bool> {
-        self.switch(name, Some(false))
+        let p = self.props.get(name);
+        match p.is_some_and(|p| p.alts.is_empty() && self.is_unset(&p.value)) {
+            true => Some(false),
+            false => self.switch(name, Some(false)),
+        }
     }
 
     /// The package of the SDK that stands for .NET Standard or for .NET Core.
@@ -389,7 +419,7 @@ impl<'f> Eval<'f> {
         let set = |name| !self.given(cx, name).is_empty();
         let kinds = self.given(cx, "outputtype");
         let exe = match kinds.is_empty() {
-            true => self.sdks.exe || self.blind,
+            true => self.sdks.exe,
             false => kinds.iter().any(|k| {
                 is_computed(k) || ["exe", "winexe"].contains(&k.to_ascii_lowercase().as_str())
             }),
@@ -401,8 +431,11 @@ impl<'f> Eval<'f> {
             || (exe && self.on("selfcontained") != Some(false));
         unnamed |= packs && targets.any(|t| t.kind == Kind::Core).is_some();
         // The workload of a platform sets most of the above.
-        let device =
-            |t: &Target| !t.platform.is_empty() && t.core(5) && !t.platform.starts_with("windows");
+        let device = |t: &Target| {
+            let without = ["windows", "browser"];
+            let plain = t.platform.is_empty() || without.iter().any(|p| t.platform.starts_with(p));
+            t.core(5) && !plain
+        };
         unnamed |= targets.any(device).is_some();
         let kits = [
             "usemaui",
@@ -411,6 +444,16 @@ impl<'f> Eval<'f> {
             "isaspirehost",
         ];
         unnamed |= kits.iter().any(|n| self.on(n) != Some(false));
+        // The SDK imports the profile, unless it is one of its own.
+        let profiles = ["publishprofile", "publishprofilefullpath"];
+        let own = |v: &String| {
+            let path = v.replace('\\', "/");
+            !basename(&path).to_ascii_lowercase().starts_with("default")
+        };
+        if profiles.iter().any(|n| self.given(cx, n).iter().any(own)) {
+            let code = DiagCode::UnevaluatedExpression;
+            out.info(f.at(None), code, not_in_full::IMPORT);
+        }
         if unnamed {
             let code = DiagCode::UnevaluatedExpression;
             out.info(f.at(None), code, not_in_full::OF_SDK);
@@ -419,7 +462,10 @@ impl<'f> Eval<'f> {
 
     /// The package that the one which is made is compared with.
     fn take_baseline(&mut self, cx: &NetCx<'f>, f: &'f SourceFile) {
-        let packable = self.switch("ispackable", (!self.sdks.web).then_some(true));
+        let test = self
+            .on("istestproject")
+            .map(|test| !test && !self.sdks.unpacked);
+        let packable = self.switch("ispackable", test);
         let on = [
             self.on("enablepackagevalidation"),
             packable,

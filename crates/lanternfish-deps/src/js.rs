@@ -8302,4 +8302,257 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
         };
         assert_eq!(steps(20_000), steps(100));
     }
+
+    /// pnpm reads `resolutions` up to version 10: what 7.33, 8.15, 9.15, 10.34,
+    /// 11.0, 11.29 and 12.30 install.
+    #[test]
+    fn pnpm_11_does_not_read_resolutions() {
+        for (manager, want) in [
+            ("pnpm@7.33.5", "ms"),
+            ("pnpm@9.15.9", "ms"),
+            ("pnpm@10.34.10", "ms"),
+            ("pnpm@11.0.0", "is-odd"),
+            ("pnpm@11.29.1", "is-odd"),
+            ("pnpm@12.30.1", "is-odd"),
+            ("pnpm@latest", "is-odd ?"),
+        ] {
+            let root = format!(
+                r#"{{"name": "r", "packageManager": "{manager}", "dependencies": {{"ms": "npm:is-odd@3.0.1"}}, "resolutions": {{"ms": "2.1.3"}}}}"#
+            );
+            let files = [("package.json", root.as_str())];
+            assert_eq!(named_row(&files, "package.json", "ms"), want, "{manager}");
+            // For a member, the other way round.
+            let root = format!(
+                r#"{{"name": "r", "packageManager": "{manager}", "resolutions": {{"ms": "npm:is-odd@3.0.1"}}}}"#
+            );
+            let member = r#"{"name": "m", "dependencies": {"ms": "2.1.3"}}"#;
+            let files = [
+                ("package.json", root.as_str()),
+                ("pnpm-workspace.yaml", "packages: ['m']\n"),
+                ("m/package.json", member),
+            ];
+            let want = match want {
+                "ms" => "is-odd",
+                "is-odd" => "ms",
+                _ => "ms ?",
+            };
+            assert_eq!(named_row(&files, "m/package.json", "ms"), want, "{manager}");
+        }
+        // Only the files of pnpm say which tool it is.
+        let root = r#"{"name": "r", "dependencies": {"ms": "npm:is-odd@3.0.1"}, "resolutions": {"ms": "2.1.3"}}"#;
+        let files = [
+            ("package.json", root),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+        ];
+        assert_eq!(named_row(&files, "package.json", "ms"), "is-odd ?");
+    }
+
+    /// The hooks, overrides and extensions of Rush count for the projects that
+    /// it lists.
+    #[test]
+    fn the_settings_of_rush_are_noted_on_its_projects() {
+        let rush = |version: &str| {
+            format!(
+                "/* Rush */ {{ {version}\n \"projects\": [ // all\n {{\"packageName\": \"a\", \"projectFolder\": \"apps/a\"}}, ]}}"
+            )
+        };
+        let pnpm = rush(r#""pnpmVersion": "9.15.9","#);
+        let config = "common/config/rush/pnpm-config.json";
+        for (path, text, want) in [
+            ("x.json", "{}", false),
+            ("common/config/rush/.pnpmfile.cjs", "", true),
+            ("common/config/rush/pnpmfile.js", "", true),
+            ("common/config/subspaces/s/.pnpmfile-subspace.cjs", "", true),
+            (
+                config,
+                "{ /* \"globalOverrides\": {\"b\": \"npm:c@1\"} */ }",
+                false,
+            ),
+            (config, "{\"globalOverrides\": {}, }", false),
+            (
+                config,
+                r#"{"globalOverrides": {"b": "1.2.3", "d>b": "^2"}}"#,
+                false,
+            ),
+            (
+                config,
+                r#"{"globalOverrides": {"b": "npm:c@1"}} // x"#,
+                true,
+            ),
+            (
+                config,
+                r#"{"globalOverrides": {"b": "workspace:c@*"}}"#,
+                true,
+            ),
+            (config, r#"{"globalOverrides": "b"}"#, true),
+            (
+                config,
+                r#"{"globalPackageExtensions": {"a": {"dependencies": {"b": "1"}}}}"#,
+                true,
+            ),
+            (
+                config,
+                r#"{"globalPackageExtensions": {"z": {"dependencies": {"b": "1"}}}}"#,
+                false,
+            ),
+            (
+                config,
+                r#"{"globalPackageExtensions": {"a": {"dependencies": {}}}}"#,
+                false,
+            ),
+            (
+                config,
+                r#"{"unsupportedPackageJsonSettings": {"dependencies": {"b": "1"}}}"#,
+                true,
+            ),
+            (config, r#"{"unsupportedPackageJsonSettings": {}}"#, false),
+            (config, "{", true),
+        ] {
+            let files = [
+                ("rush.json", pnpm.as_str()),
+                (
+                    "apps/a/package.json",
+                    r#"{"name": "a", "dependencies": {"b": "1"}}"#,
+                ),
+                (
+                    "apps/other/package.json",
+                    r#"{"name": "o", "dependencies": {"b": "1"}}"#,
+                ),
+                (path, text),
+            ];
+            let of: Vec<&str> = if want {
+                vec!["apps/a/package.json"]
+            } else {
+                vec![]
+            };
+            assert_eq!(noted(&run(&files)), of, "{path} {text}");
+        }
+        // The tools without these settings.
+        for version in [
+            r#""npmVersion": "6.14.15","#,
+            r#""yarnVersion": "1.22.22","#,
+        ] {
+            let text = rush(version);
+            let files = [
+                ("rush.json", text.as_str()),
+                ("apps/a/package.json", r#"{"name": "a"}"#),
+                ("common/config/rush/.pnpmfile.cjs", ""),
+            ];
+            assert_eq!(noted(&run(&files)), [""; 0]);
+        }
+        // Files that are there and not given.
+        let snapshot = snapshot();
+        for unread in ["common/config/rush/.pnpmfile.cjs", config, ".pnpmfile.cjs"] {
+            let files = [
+                file("rush.json", &pnpm),
+                file("apps/a/package.json", r#"{"name": "a"}"#),
+                file("package.json", r#"{"packageManager": "pnpm@9.0.0"}"#),
+            ];
+            let out = JsParser.parse(&ParseInput {
+                snapshot: &snapshot,
+                files: &files,
+                unread: &[unread.to_string()],
+                gitlinks: &[],
+                symlinks: &[],
+                superproject_url: "",
+                limits: &Limits::DEFAULT,
+            });
+            let want = match unread {
+                ".pnpmfile.cjs" => "package.json",
+                _ => "apps/a/package.json",
+            };
+            assert_eq!(noted(&out), [want], "{unread}");
+        }
+    }
+
+    /// Every project that Rush lists has one note.
+    #[test]
+    fn many_files_of_rush_keep_the_notes_few() {
+        let listed: Vec<String> = (0..50)
+            .map(|i| format!(r#"{{"projectFolder": "p{i}"}}"#))
+            .collect();
+        let text = format!(
+            r#"{{"pnpmVersion": "9.0.0", "projects": [{}]}}"#,
+            listed.join(",")
+        );
+        let mut files = vec![
+            file("rush.json", &text),
+            file("common/config/rush/.pnpmfile.cjs", ""),
+        ];
+        files.extend((0..50).map(|i| file(&format!("p{i}/package.json"), "{}")));
+        let out = run_with(&files, &Limits::DEFAULT);
+        assert_eq!(noted(&out).len(), 50);
+    }
+
+    /// With npm the last of two entries counts, for every member.
+    #[test]
+    fn a_dependency_that_is_there_twice_is_the_last_one_for_npm() {
+        let twice = r#""dependencies": {"a": "npm:b@1", "a": "^1"}"#;
+        for (tool, want) in [
+            ("npm@10.9.0", "a"),
+            ("yarn@1.22.22", "a"),
+            ("bun@1.4.0", "a ?"),
+        ] {
+            let top = format!(r#"{{"packageManager": "{tool}", "workspaces": ["m"], {twice}}}"#);
+            let files = [
+                ("package.json", top.as_str()),
+                ("m/package.json", r#"{"dependencies": {"a": "^1"}}"#),
+            ];
+            for path in ["package.json", "m/package.json"] {
+                assert_eq!(named_row(&files, path, "a"), want, "{tool} {path}");
+            }
+        }
+    }
+
+    /// A plugin of pnpm among the config dependencies of a `package.json`.
+    #[test]
+    fn a_plugin_in_a_package_json_is_noted() {
+        for (name, want) in [("pnpm-plugin-x", 1), ("@pnpm/plugin-x", 1), ("x", 0)] {
+            let root = format!(
+                r#"{{"packageManager": "pnpm@10.0.0", "pnpm": {{"configDependencies": {{"{name}": "1.0.0"}}}}, "dependencies": {{"a": "1"}}}}"#
+            );
+            let out = run(&[("package.json", &root)]);
+            assert_eq!(noted(&out).len(), want, "{name}");
+        }
+    }
+
+    /// A lockfile entry that there was no work left to look up may be of
+    /// another package.
+    #[test]
+    fn a_lockfile_that_is_not_looked_up_to_the_end_is_noted() {
+        let deps: Vec<String> = (0..200).map(|i| format!(r#""a{i}": "1""#)).collect();
+        let text = format!(r#"{{"name": "r", "dependencies": {{{}}}}}"#, deps.join(","));
+        let packages: Vec<String> = (0..200)
+            .map(|i| format!(r#""node_modules/a{i}": {{"version": "1.0.0"}}"#))
+            .collect();
+        let lock = format!(
+            r#"{{"lockfileVersion": 3, "packages": {{"": {{"name": "r"}}, {}}}}}"#,
+            packages.join(",")
+        );
+        let files = [
+            file("package.json", &text),
+            file("package-lock.json", &lock),
+        ];
+        let run = |max_steps| {
+            let limits = Limits {
+                max_steps,
+                ..Limits::DEFAULT
+            };
+            let out = run_with(&files, &limits);
+            let locked = |d: &&Dependency| d.source == DepSource::Locked;
+            let said = out
+                .diagnostics
+                .iter()
+                .any(|d| d.message == not_in_full::WORK);
+            (out.dependencies.iter().filter(locked).count(), said)
+        };
+        assert_eq!(run(Limits::DEFAULT.max_steps), (200, false));
+        let mut cut = 0;
+        for max in (5..1_500).step_by(50) {
+            let (locked, said) = run(max);
+            assert_eq!(locked < 200, said, "{max} {locked}");
+            cut += usize::from(said);
+        }
+        assert!(cut > 5, "{cut}");
+    }
 }
