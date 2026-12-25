@@ -97,6 +97,11 @@ fn a_block_gives_its_rows_to_the_projects_that_it_is_for() {
         ("subprojects { this.D }", "."),
         ("configure([project(':a'), project(':a')]) { D }", "a"),
         ("configure([rootProject, project(':gone')]) { D }", "."),
+        ("configure([rootProject, project(\":a$x\")]) { D }", ".?"),
+        (
+            "configure(allprojects + project(\":a$x\")) { D }",
+            ".? a/c? a? b?",
+        ),
         (
             "configure([project(':a')] + subprojects.findAll { q }) { D }",
             "a a/c? b?",
@@ -341,6 +346,19 @@ fn a_block_has_the_values_of_its_projects() {
         ("configure([rootProject]) { D }\next.v = '2'", ".~"),
     ] {
         assert_eq!(groovy(&root.replace('D', v)), want, "{root}");
+    }
+    // Each has its own when the block names it.
+    for (root, want) in [
+        ("subprojects { p -> p.D }", "a/c b a=2"),
+        ("subprojects { D }", "a/c b a=2"),
+        ("subprojects.each { p -> p.D }", "a a/c b"),
+    ] {
+        let mut files = build(false, "", &root.replace('D', v), "");
+        files.push(("a/gradle.properties".into(), "v=2\n".into()));
+        let of = rows(&read(&files));
+        let mut want: Vec<&str> = want.split(' ').collect();
+        want.sort_unstable();
+        assert_eq!(of, want.join(" "), "{root}");
     }
     let kts = "extra[\"v\"] = \"2\"\nconfigure(listOf(rootProject)) { dependencies { add(\"api\", \"g:v:${property(\"v\")}\") } }";
     assert_eq!(kotlin(kts), ".=2");

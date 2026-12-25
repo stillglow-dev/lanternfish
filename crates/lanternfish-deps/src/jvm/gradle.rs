@@ -7493,7 +7493,7 @@ impl Reached {
                 Some(path) => {
                     let found = self.one(g, p, path);
                     if found == Some(q) {
-                        return None;
+                        continue;
                     }
                     let full = g.path_in(p, p, path);
                     let known = p.names_read
@@ -7506,7 +7506,7 @@ impl Reached {
                 }
                 None => {
                     if sp.with_self && g.excluded(p, p, sp).is_none() {
-                        return None;
+                        continue;
                     }
                     let base = sp.base(p);
                     let base = g.path_before(p, &base);
@@ -7615,17 +7615,8 @@ impl Reached {
         let alone = alone.filter_map(move |&(q, k, n, part)| {
             let s = g.scripts.get(k)?;
             let d = s.facts.deps.get(n)?;
-            let (p, from) = (p?, g.projects.get(q)?);
-            // One of the others has it already.
-            let before = d.to.iter().enumerate().any(|(o, sp)| {
-                let to = sp.only().filter(|_| o < part);
-                let same = to.is_some_and(|path| self.one(g, from, path) == Some(i));
-                let several = sp.only().is_none() && sp.template().is_none();
-                let sure = || g.excluded(from, p, sp).is_none() && !g.may_exclude(from, p, sp);
-                same || several && sure()
-            });
             let open = self.is_idle(q, k, n, d);
-            (!before).then(|| (d, s.file, k, q, d.to.get(part), open))
+            Some((d, s.file, k, q, d.to.get(part), open))
         });
         spread.chain(alone)
     }
