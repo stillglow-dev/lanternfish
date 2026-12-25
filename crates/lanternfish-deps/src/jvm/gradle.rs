@@ -22,12 +22,14 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::gradle_rules::{Paths, Rich, Rule, Stated, closure_rules, conditions, together, ways};
 use super::{Out, at, dep, join, maven_coord, toml, version_constraint};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, DiagCode, Ecosystem, Module,
     ModuleIdx, ModuleRole, Provenance, Publication, Published, Resolution, Scope, Severity,
 };
 use crate::parser::{ParseInput, SourceFile, basename, classify_role, dirname};
+use crate::version::WAYS;
 
 /// Stands in for an escaped `\$` inside a string literal.
 const ESCAPED_DOLLAR: char = '\u{E000}';
@@ -334,7 +336,7 @@ pub(crate) fn split_commas(toks: &[Tok]) -> Vec<Vec<Tok>> {
 /// End (exclusive) of the logical line starting at `start`: brackets are
 /// skipped whole; the line ends at a newline not preceded by a continuation
 /// token, or at `;` / `}` / (when `stop_at_brace`) `{` at depth 0.
-fn logical_end(toks: &[Tok], m: &[usize], start: usize, stop_at_brace: bool) -> usize {
+pub(super) fn logical_end(toks: &[Tok], m: &[usize], start: usize, stop_at_brace: bool) -> usize {
     let mut k = start;
     while let Some(t) = toks.get(k) {
         if k > start && (t.is_p(';') || t.is_p('}') || (stop_at_brace && t.is_p('{'))) {
@@ -431,10 +433,59 @@ struct RawGradleDep {
     line: u32,
     buildscript: bool,
     test_set: bool,
+    /// Whether a condition decides if it is declared.
+    sometimes: bool,
+    /// The source set or the like whose `dependencies` it is in.
+    place: Option<String>,
     /// Declared inside `allprojects {}` / `subprojects {}` /
     /// `configure(<subprojects|allprojects>...) {}`.
     spread: Option<Spread>,
 }
+
+/// What a `resolutionStrategy` says.
+#[derive(Debug, Clone)]
+struct Strategy {
+    /// The arguments of `force(...)`; `None`: rules that are not followed,
+    /// which can replace the version of anything.
+    force: Option<Vec<Vec<Tok>>>,
+    buildscript: bool,
+    /// Whether it is for some configurations only, or under a condition.
+    sometimes: bool,
+    spread: Option<Spread>,
+}
+
+impl Strategy {
+    /// More than is read: anything can hold.
+    const UNREAD: &'static [Strategy] = &[Strategy::free(false), Strategy::free(true)];
+
+    const fn free(buildscript: bool) -> Strategy {
+        Strategy {
+            force: None,
+            buildscript,
+            sometimes: true,
+            spread: None,
+        }
+    }
+
+    fn args(&self) -> usize {
+        1 + self.force.as_ref().map_or(0, Vec::len)
+    }
+}
+
+/// Most constraints and strategies that are read for the projects of a
+/// snapshot in all.
+const MAX_BESIDE: usize = 200_000;
+
+/// Rules of a `resolutionStrategy` that can put any version in the place of
+/// another, or refuse it.
+const FREE_RULES: &[&str] = &[
+    "eachDependency",
+    "dependencySubstitution",
+    "componentSelection",
+    "forcedModules",
+    "setForcedModules",
+    "failOnVersionConflict",
+];
 
 /// Which projects of the build a cross-project block configures.
 #[derive(Debug, Clone)]
@@ -481,6 +532,9 @@ struct PluginUse {
 #[derive(Debug, Clone, Default)]
 struct Facts {
     deps: Vec<RawGradleDep>,
+    /// The entries of `constraints {}`.
+    constraints: Vec<RawGradleDep>,
+    strategies: Vec<Strategy>,
     plugins: Vec<PluginUse>,
     applied: Vec<String>,
     apply_from: Vec<String>,
@@ -1018,6 +1072,8 @@ struct Scanner<'t> {
     m: Vec<usize>,
     settings: bool,
     f: Facts,
+    /// For each token, whether a condition decides if it is run.
+    sometimes: Vec<bool>,
     /// The current statement sits where `group` / `version` do not name
     /// the project's coordinate (see [`coord_scope_ok`]).
     not_coord_scope: bool,
@@ -1070,8 +1126,10 @@ impl Scanner<'_> {
                 i += 1;
                 continue;
             }
+            self.strategy(i, &blocks);
             let base_pd = blocks.last().map_or(0, |b| b.pd);
-            if i >= skip_until && pd == base_pd && stmt_start(self.toks, i) {
+            let starts = stmt_start(self.toks, i) || self.after_branch(i, &blocks);
+            if i >= skip_until && pd == base_pd && starts {
                 if let Some(end) = self.statement(i, &blocks) {
                     skip_until = end;
                 }
@@ -1079,6 +1137,54 @@ impl Scanner<'_> {
             i += 1;
         }
         self.f
+    }
+
+    /// Whether `i` starts the statement of a branch without a block, as
+    /// `if (x) implementation "g:a:1.5"`, among dependencies.
+    fn after_branch(&self, i: usize, blocks: &[Block]) -> bool {
+        let of_branch = |k: usize| {
+            let callee = self.m.get(k).and_then(|o| self.tok(o.checked_sub(1)?));
+            callee.is_some_and(|t| t.is_id("if"))
+        };
+        i.checked_sub(1).is_some_and(|k| {
+            self.tok(k)
+                .is_some_and(|p| p.is_id("else") || (p.is_p(')') && of_branch(k)))
+        }) && (blocks.iter().rev().find(|b| !is_transparent(&b.name)))
+            .is_some_and(|b| matches!(b.name.as_str(), "dependencies" | "constraints"))
+    }
+
+    /// Keep what the token at `i` says of the versions of everything:
+    /// `force("g:a:1.5")` and the rules that are not followed.
+    fn strategy(&mut self, i: usize, blocks: &[Block]) {
+        let Some(t) = self.tok(i).filter(|t| t.kind == Kind::Ident) else {
+            return;
+        };
+        let force = match t.text.as_str() {
+            "force" => match call_args(self.toks, &self.m, i) {
+                Some((args, _)) => Some(args),
+                None => return,
+            },
+            rule if FREE_RULES.contains(&rule) => None,
+            _ => return,
+        };
+        // `configurations.all { ... }` and `configurations.configureEach`.
+        let all = |(k, b): (usize, &Block)| {
+            let outer = k.checked_sub(1).and_then(|k| blocks.get(k));
+            matches!(b.name.as_str(), "all" | "configureEach")
+                && (b.label.as_deref() == Some("configurations")
+                    || (b.label.is_none() && outer.is_some_and(|o| o.name == "configurations")))
+        };
+        let strategy = Strategy {
+            force,
+            buildscript: blocks.iter().any(|b| b.name == "buildscript"),
+            sometimes: self.is_sometimes(i) || !blocks.iter().enumerate().any(all),
+            spread: spread_of(blocks),
+        };
+        self.f.strategies.push(strategy);
+    }
+
+    fn is_sometimes(&self, i: usize) -> bool {
+        self.sometimes.get(i).copied().unwrap_or(true)
     }
 
     /// Handle a statement starting at `i`; returns the index to skip to.
@@ -1095,7 +1201,17 @@ impl Scanner<'_> {
         if inner_name == "dependencies" {
             let buildscript = any("buildscript");
             let test_set = inner.is_some_and(|b| b.test_set);
-            return self.dep_statement(i, buildscript, test_set, spread_of(blocks));
+            let (dep, end) = self.dep_statement(i, buildscript, test_set, blocks)?;
+            self.f.deps.extend(dep);
+            return Some(end);
+        }
+        if inner_name == "constraints"
+            && (any("dependencies")
+                || inner.is_some_and(|b| b.label.as_deref() == Some("dependencies")))
+        {
+            let (entry, end) = self.dep_statement(i, any("buildscript"), false, blocks)?;
+            self.f.constraints.extend(entry);
+            return Some(end);
         }
         // Strip `project.` qualifiers.
         let mut h = i;
@@ -1396,12 +1512,12 @@ impl Scanner<'_> {
     }
 
     fn dep_statement(
-        &mut self,
+        &self,
         i: usize,
         buildscript: bool,
         test_set: bool,
-        spread: Option<Spread>,
-    ) -> Option<usize> {
+        blocks: &[Block],
+    ) -> Option<(Option<RawGradleDep>, usize)> {
         let t = self.tok(i)?.clone();
         let (config, args, end) = match t.kind {
             Kind::Ident
@@ -1432,7 +1548,7 @@ impl Scanner<'_> {
             }
             _ => return None,
         };
-        if !args.is_empty() {
+        let dep = (!args.is_empty()).then(|| {
             // The notation's own line: in a call split over lines
             // (`api(\n  variantOf(libs.x) { ... })`) that is where the
             // coordinate is written, not the configuration name.
@@ -1444,16 +1560,23 @@ impl Scanner<'_> {
             let closure = (self.tok(end).filter(|t| t.is_p('{')))
                 .and_then(|_| self.toks.get(end..*self.m.get(end)?));
             args.extend(closure.map(<[Tok]>::to_vec));
-            self.f.deps.push(RawGradleDep {
+            let of = (blocks.iter().rev()).find(|b| b.name == "dependencies");
+            RawGradleDep {
                 config,
                 args,
                 line,
                 buildscript,
                 test_set,
-                spread,
-            });
-        }
-        Some(end)
+                sometimes: self.is_sometimes(i),
+                place: of.and_then(|b| {
+                    b.label
+                        .clone()
+                        .or_else(|| test_set.then(|| "test".to_string()))
+                }),
+                spread: spread_of(blocks),
+            }
+        });
+        Some((dep, end))
     }
 
     fn assignment(
@@ -1650,6 +1773,7 @@ fn scan(src: &str, kotlin: bool, settings: bool, max_nesting: usize) -> Facts {
     let m = matching(&toks);
     Scanner {
         toks: &toks,
+        sometimes: conditions(&toks, &m),
         m,
         settings,
         f: Facts::default(),
@@ -1950,87 +2074,49 @@ fn rich_raw(parts: &[(&str, &str)]) -> String {
     }
 }
 
-/// What the closure of a declaration says of its version, beside the one in
-/// the notation: `{ version { strictly("1.5"); reject("1.6") } }` and
-/// `{ isForce = true }`. A value that is not one literal is kept as `?`.
-fn closure_version(args: &[Vec<Tok>], own: Option<&str>) -> Vec<(&'static str, String)> {
-    let closures = args
-        .iter()
-        .filter(|a| a.first().is_some_and(|t| t.is_p('{')));
-    let mut out: Vec<(&'static str, String)> = Vec::new();
-    for toks in closures {
-        for (i, t) in toks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.kind == Kind::Ident)
-        {
-            let key = match t.text.as_str() {
-                "strictly" => "strictly",
-                "require" => "require",
-                "prefer" => "prefer",
-                "reject" | "rejectAll" => "reject",
-                "force" | "isForce" => "force",
-                _ => continue,
-            };
-            let mut after = toks
-                .iter()
-                .skip(i + 1)
-                .filter(|t| !t.is_p('(') && !t.is_p('='));
-            let value = after.next();
-            // Nothing is done with the value: `"1." + x`, `true && x`.
-            let alone = |v: &Tok| {
-                after.clone().next().is_none_or(|t| match t.kind {
-                    Kind::Punct => [')', '}', ';', ','].iter().any(|c| t.is_p(*c)),
-                    _ => t.line > v.line,
-                })
-            };
-            let value = match (key, value.filter(|v| alone(v))) {
-                ("force", Some(v)) if v.is_id("false") => continue,
-                ("force", Some(v)) if v.is_id("true") => own.unwrap_or("?").to_string(),
-                (_, Some(v)) if v.kind == Kind::Str && !v.text.contains('$') => v.text.clone(),
-                _ => "?".to_string(),
-            };
-            out.push((key, value));
-        }
-    }
-    let order = |key: &str| {
-        ["strictly", "require", "prefer", "reject"]
-            .iter()
-            .position(|k| *k == key)
-    };
-    out.sort_by_key(|(key, _)| order(key));
-    out
+/// What `libs.versions.x.get()` gives for a rich version: the one that is
+/// required, also where the catalog has it as strict, else the preferred one.
+/// As a part of a notation it is a minimum.
+fn as_text(raw: &str) -> Option<String> {
+    let rich = Rich::read(raw);
+    let text = rich.principal().or(rich.prefer.as_deref());
+    // One that rejects everything has no version.
+    text.filter(|_| rich.reject.as_deref() != Some("+"))
+        .map(str::to_string)
 }
 
-/// The version of a declaration with what its closure says.
+/// The version of a declaration with what its closure says:
+/// `{ version { strictly("1.5"); reject("1.6") } }` and `{ isForce = true }`.
+/// A value that is not one literal is kept as `?`, and where a condition
+/// decides, the text has each way it can go.
 fn with_closure(version: Option<Versioned>, args: &[Vec<Tok>]) -> Option<Versioned> {
-    let own = version.as_ref().map(|v| v.raw.clone());
-    let mut said = closure_version(args, own.as_deref());
-    if said.is_empty() {
+    let rules: Vec<Rule> = args
+        .iter()
+        .filter(|a| a.first().is_some_and(|t| t.is_p('{')))
+        .flat_map(|a| closure_rules(a))
+        .collect();
+    if rules.is_empty() {
         return version;
     }
-    // `strictly` and `require` replace the version of the notation.
-    let replaced = said
-        .iter()
-        .any(|(k, _)| matches!(*k, "strictly" | "require" | "force"));
-    if let Some(own) = own.filter(|_| !replaced) {
-        if own.contains('=') {
-            let parts: Vec<(&str, &str)> = said.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            let raw = format!("{own};{}", rich_raw(&parts));
-            return version.map(|v| Versioned { raw, ..v });
-        }
-        said.insert(0, ("require", own));
-    }
-    let parts: Vec<(&str, &str)> = said.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let reason = match said.iter().find(|(k, _)| *k != "reject") {
-        Some((_, v)) => version_constraint(v).1,
-        None => None,
+    let own = version.as_ref().map(|v| v.raw.clone());
+    let Some(ways) = ways(own.as_deref(), &rules) else {
+        return Some(Versioned {
+            raw: "strictly=?".to_string(),
+            reason: Some("the version depends on too many conditions".to_string()),
+        });
     };
-    let kept = version.filter(|_| !replaced).and_then(|v| v.reason);
-    Some(Versioned {
-        raw: rich_raw(&parts),
-        reason: kept.or(reason),
-    })
+    let raws: Vec<String> = ways.iter().map(Rich::raw).collect();
+    let reason = match &ways[..] {
+        // What the notation says still counts.
+        [one] if own.is_some() && one.principal() == own.as_deref() => {
+            version.and_then(|v| v.reason)
+        }
+        [one] => (one.principal().or(one.prefer.as_deref())).and_then(|v| version_constraint(v).1),
+        _ => Some("the version depends on a condition".to_string()),
+    };
+    // Nothing is said by `isForce = false` alone.
+    let raw = raws.join(WAYS);
+    (!raw.is_empty()).then_some(Versioned { raw, reason })
 }
 
 /// Longest list of rejected versions that is kept as it is written.
@@ -2661,8 +2747,8 @@ impl<'a> Gradle<'a> {
                     return c
                         .versions
                         .get(&alias_key(alias))
-                        .filter(|v| v.reason.is_none())
-                        .map(|v| v.raw.clone());
+                        .filter(|v| v.reason.is_none() || v.raw.ends_with("!!"))
+                        .and_then(|v| as_text(&v.raw));
                 }
             }
         }
@@ -2729,6 +2815,107 @@ impl<'a> Gradle<'a> {
         {
             Some([i]) => Some(*i),
             _ => None,
+        }
+    }
+
+    /// What one declaration names, with its versions.
+    fn notations(
+        &self,
+        p: &Project,
+        d: &RawGradleDep,
+        scope: Scope,
+        notes: &mut Vec<(DiagCode, String)>,
+    ) -> Vec<(Notation, Scope)> {
+        let mut ns: Vec<(Notation, Scope)> = Vec::new();
+        let is_map = d.args.first().is_some_and(|a| {
+            matches!(a.as_slice(), [k, sep, ..] if k.kind == Kind::Ident && (sep.is_p(':') || sep.is_p('=')))
+        });
+        if is_map {
+            if let Some(n) = self.map_notation(p, &d.args) {
+                ns.push((n, scope));
+            }
+        } else {
+            for a in &d.args {
+                // Kotlin named / trailing lambda args are not notations.
+                if a.first().is_some_and(|t| t.is_p('{')) {
+                    continue;
+                }
+                self.interpret(p, a, scope, 0, &mut ns, notes);
+            }
+        }
+        for (n, _) in &mut ns {
+            if let Notation::Coord { version, .. } = n {
+                *version = with_closure(version.take(), &d.args);
+            }
+        }
+        ns
+    }
+
+    /// Add what the resolution strategies say to each package.
+    fn forced(
+        &self,
+        p: &Project,
+        strategies: &[&Strategy],
+        stated: &mut BTreeMap<String, Vec<Stated>>,
+    ) {
+        // Whether rules that are not followed are there, for the project and
+        // for its build script.
+        let mut free = [false; 2];
+        for s in strategies {
+            let on = s.buildscript.then(|| Paths::of("classpath", true, None));
+            let force = |version: String| Stated {
+                raw: Some(format!("force={version}")),
+                on: on.clone(),
+                sometimes: s.sometimes,
+                dependency: false,
+            };
+            let mut named: Vec<(String, String)> = Vec::new();
+            let known = s.force.iter().flatten().all(|a| {
+                let mut ns = Vec::new();
+                self.interpret(p, a, Scope::Compile, 0, &mut ns, &mut Vec::new());
+                match &ns[..] {
+                    [
+                        (
+                            Notation::Coord {
+                                group,
+                                artifact,
+                                version: Some(v),
+                                coord_reason: None,
+                                ..
+                            },
+                            _,
+                        ),
+                    ] => {
+                        named.push((format!("{group}:{artifact}"), v.raw.clone()));
+                        true
+                    }
+                    _ => false,
+                }
+            });
+            if s.force.is_none() || !known {
+                if let Some(free) = free.get_mut(usize::from(s.buildscript)) {
+                    *free = true;
+                }
+            }
+            for (name, version) in named {
+                if let Some(all) = stated.get_mut(&name) {
+                    all.push(force(version));
+                }
+            }
+        }
+        for (buildscript, _) in [false, true]
+            .into_iter()
+            .zip(free)
+            .filter(|(_, free)| *free)
+        {
+            for all in stated.values_mut() {
+                all.push(Stated {
+                    raw: Some("force=?".to_string()),
+                    on: buildscript.then(|| Paths::of("classpath", true, None)),
+                    sometimes: true,
+                    dependency: false,
+                });
+            }
         }
     }
 
@@ -3211,7 +3398,14 @@ impl<'a> Gradle<'a> {
         let version = get("version").map(|v| match v {
             Ok(s) => {
                 let (c, reason) = version_constraint(&s);
-                Versioned { raw: c.raw, reason }
+                // Only the text of a notation can end with `!!`; here that is
+                // a part of the version.
+                let raw = if c.raw.ends_with("!!") {
+                    format!("require={}", c.raw)
+                } else {
+                    c.raw
+                };
+                Versioned { raw, reason }
             }
             Err(e) => Versioned {
                 raw: fields
@@ -4319,6 +4513,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 .map(|(root, i)| (root.as_str(), *i)),
         )
         .collect();
+    let mut beside_left = MAX_BESIDE;
     for p in &g.projects {
         let (Some(module), Some(sc)) = (p.module, g.scripts.get(p.script)) else {
             continue;
@@ -4440,35 +4635,81 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 .into_iter()
                 .filter_map(|c| g.scripts.get(c)),
         );
+        // Whether what the script `s` of this project says is for it.
+        let for_own = |s: &Script<'_>, spread: &Option<Spread>| {
+            !(is_root && s.file.path == sc.file.path)
+                || (spread.as_ref()).is_none_or(|sp| sp.with_self || !reaches_other(sp))
+        };
+        let for_inherited = |spread: &Option<Spread>| {
+            (spread.as_ref()).is_some_and(|sp| g.excluded(p, &sp.excl).is_none())
+        };
+        // What there is beside the rows: constraints and strategies, also of
+        // the scripts that are applied by path, whose dependencies too.
+        let mut stated: BTreeMap<String, Vec<Stated>> = BTreeMap::new();
+        let applied: Vec<usize> = (sources.iter())
+            .flat_map(|s| {
+                let of = |from: &String| join(dirname(&s.file.path), from);
+                (s.facts.apply_from.iter())
+                    .filter_map(of)
+                    .collect::<Vec<_>>()
+            })
+            .filter_map(|path| g.script_plugins.get(&path).copied())
+            .collect::<std::collections::BTreeSet<usize>>()
+            .into_iter()
+            .collect();
+        let mut beside: Vec<&RawGradleDep> = Vec::new();
+        let mut strategies: Vec<&Strategy> = Vec::new();
+        for s in &sources {
+            beside.extend(s.facts.constraints.iter().filter(|d| for_own(s, &d.spread)));
+            strategies.extend(s.facts.strategies.iter().filter(|d| for_own(s, &d.spread)));
+        }
+        for s in applied.iter().filter_map(|&s| g.scripts.get(s)) {
+            beside.extend(s.facts.constraints.iter().chain(&s.facts.deps));
+            strategies.extend(&s.facts.strategies);
+        }
+        if let Some(rs) = root.and_then(|r| g.scripts.get(r.script)) {
+            beside.extend(
+                rs.facts
+                    .constraints
+                    .iter()
+                    .filter(|d| for_inherited(&d.spread)),
+            );
+            strategies.extend(
+                rs.facts
+                    .strategies
+                    .iter()
+                    .filter(|d| for_inherited(&d.spread)),
+            );
+        }
+        // What is shared is read again for every project.
+        let asked = beside.len() + strategies.iter().map(|s| s.args()).sum::<usize>();
+        let unread = asked > beside_left;
+        if unread {
+            beside.clear();
+            strategies = Strategy::UNREAD.iter().collect();
+        } else {
+            beside_left -= asked;
+        }
+        for d in beside {
+            for (n, _) in g.notations(p, d, Scope::Compile, &mut Vec::new()) {
+                state(&mut stated, d, &n, false);
+            }
+        }
         let own = sources.iter().flat_map(|s| {
-            s.facts
-                .deps
-                .iter()
-                .filter(move |d| {
-                    !(is_root && s.file.path == sc.file.path)
-                        || d.spread
-                            .as_ref()
-                            .is_none_or(|sp| sp.with_self || !reaches_other(sp))
-                })
+            (s.facts.deps.iter())
+                .filter(move |d| for_own(s, &d.spread))
                 .map(move |d| (d, s.file))
         });
         let inherited = root
             .and_then(|r| g.scripts.get(r.script))
             .into_iter()
             .flat_map(|rs| {
-                rs.facts
-                    .deps
-                    .iter()
-                    .filter(|d| {
-                        d.spread
-                            .as_ref()
-                            .is_some_and(|sp| g.excluded(p, &sp.excl).is_none())
-                    })
+                (rs.facts.deps.iter())
+                    .filter(|d| for_inherited(&d.spread))
                     .map(move |d| (d, rs.file))
             });
         for (d, f) in own.chain(inherited) {
             let scope = config_scope(&d.config, d.buildscript, d.test_set);
-            let mut ns: Vec<(Notation, Scope)> = Vec::new();
             let mut notes: Vec<(DiagCode, String)> = Vec::new();
             if scope == Scope::Other {
                 notes.push((
@@ -4479,22 +4720,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                     ),
                 ));
             }
-            let is_map = d.args.first().is_some_and(|a| {
-                matches!(a.as_slice(), [k, sep, ..] if k.kind == Kind::Ident && (sep.is_p(':') || sep.is_p('=')))
-            });
-            if is_map {
-                if let Some(n) = g.map_notation(p, &d.args) {
-                    ns.push((n, scope));
-                }
-            } else {
-                for a in &d.args {
-                    // Kotlin named / trailing lambda args are not notations.
-                    if a.first().is_some_and(|t| t.is_p('{')) {
-                        continue;
-                    }
-                    g.interpret(p, a, scope, 0, &mut ns, &mut notes);
-                }
-            }
+            let ns = g.notations(p, d, scope, &mut notes);
             for (code, msg) in notes {
                 let sev = if code == DiagCode::UnevaluatedExpression {
                     Severity::Info
@@ -4516,13 +4742,19 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                     super::gradle_published::row_verdict(pre, &own_shape, &d.config, d.line)
                 }
             };
-            for (mut n, s) in ns {
-                if let Notation::Coord { version, .. } = &mut n {
-                    *version = with_closure(version.take(), &d.args);
-                }
+            for (n, s) in ns {
+                state(&mut stated, d, &n, true);
                 // Platform rows keep today's verdict (`not_computed`).
                 let v = verdict.clone().filter(|_| s != Scope::Import);
                 emit(out, &g, module, &n, s, f, d.line, &published, &by_coord, v);
+            }
+        }
+        g.forced(p, &strategies, &mut stated);
+        for (name, stated) in stated {
+            if stated.iter().any(|s| s.dependency)
+                && let Some(together) = together(&stated)
+            {
+                out.together(module, name, together);
             }
         }
     }
@@ -4582,6 +4814,32 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             out.dependency(d);
         }
     }
+}
+
+/// Note what a declaration says of the version of the package it names.
+fn state(
+    stated: &mut BTreeMap<String, Vec<Stated>>,
+    d: &RawGradleDep,
+    n: &Notation,
+    dependency: bool,
+) {
+    let Notation::Coord {
+        group,
+        artifact,
+        version,
+        coord_reason: None,
+        ..
+    } = n
+    else {
+        return;
+    };
+    let name = maven_coord(group, artifact).name;
+    stated.entry(name).or_default().push(Stated {
+        raw: version.as_ref().map(|v| v.raw.clone()),
+        on: Some(Paths::of(&d.config, d.buildscript, d.place.as_deref())),
+        sometimes: d.sometimes,
+        dependency,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1375,6 +1375,127 @@ configurations.all {
     assert_eq!(s.value.as_deref(), Some(">=1.2"));
 }
 
+/// What is computed or stands under a condition is not known, and neither is
+/// what holds for a part of the classpaths only.
+#[test]
+fn gradle_facts_keep_to_what_always_holds() {
+    let conditional = "conditional_version";
+    for (body, want) in [
+        (
+            "implementation('g:a:1.4') { version { strictly('1.' + '5') } }",
+            Err("unevaluated_expression strictly"),
+        ),
+        (
+            "implementation('g:a:1.4') { version { strictly(v) } }",
+            Err("unevaluated_expression strictly"),
+        ),
+        (
+            "implementation('g:a:1.4') { version { if (x) { strictly '1.5' } } }",
+            Err(conditional),
+        ),
+        (
+            "implementation('g:a:1.4') { version { if (x) strictly '1.5' } }",
+            Err(conditional),
+        ),
+        (
+            "implementation('g:a:1.4') { version { if (x) { reject '1.5' } } }",
+            Ok(">=1.4"),
+        ),
+        (
+            "implementation('g:a:1.4') { version { strictly '1.5' } }",
+            Ok("1.5"),
+        ),
+        (
+            "implementation('g:a:1.4!!') { version { require '1.5' } }",
+            Ok(">=1.5"),
+        ),
+        (
+            "implementation('g:a:1.4') { version { prefer '1.5' } }",
+            Ok(">=1.4"),
+        ),
+        (
+            "implementation 'g:a:1.4'\n if (x) { implementation 'g:a:1.7' }",
+            Err(conditional),
+        ),
+        (
+            "implementation 'g:a:1.4'\n if (x) { implementation 'g:a:1.3' }",
+            Ok(">=1.4"),
+        ),
+        (
+            "implementation 'g:a:1.4'\n if (x) { implementation 'g:a:1.7!!' }",
+            Err(conditional),
+        ),
+        ("if (x) { implementation 'g:a:1.7' }", Ok(">=1.7")),
+        (
+            "implementation 'g:a'\n if (x) { implementation 'g:a:1.7!!' }",
+            Err(conditional),
+        ),
+        (
+            "if (x) { api 'g:a:1.7' } else { api 'g:a:1.4' }",
+            Err(conditional),
+        ),
+        (
+            "implementation 'g:a:1.4'\n testImplementation 'g:a:1.7'",
+            Ok(">=1.4"),
+        ),
+        (
+            "implementation 'g:a:1.4'\n runtimeOnly 'g:a:1.7!!'",
+            Err(conditional),
+        ),
+        (
+            "implementation 'g:a:1.4'\n runtimeOnly 'g:a:1.3'",
+            Ok(">=1.4"),
+        ),
+    ] {
+        let src = format!("dependencies {{\n {body}\n}}\n");
+        let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", vec![("build.gradle", &src)])];
+        let m = gradle_facts(&spec, "g", "build.gradle");
+        let direct = |f: &&Fact| f.name == "g:a" && f.role == Role::Direct;
+        let f = m
+            .facts
+            .iter()
+            .filter(direct)
+            .min_by_key(|f| f.scope != Scope::Compile);
+        let s = build(&m, f.expect("fact"));
+        match want {
+            Ok(value) => assert_eq!(s.value.as_deref(), Some(value), "{body}"),
+            Err(reason) => {
+                assert_eq!(
+                    (s.value.as_deref(), s.reason.as_deref()),
+                    (None, Some(reason)),
+                    "{body}"
+                );
+            }
+        }
+    }
+    // A forced version is one where it is forced for all, in any case.
+    let force = "resolutionStrategy { force 'g:a:1.5' }";
+    let each = "resolutionStrategy.eachDependency { d ->\n if (d.requested.name == 'a') { d.useVersion('1.5') }\n }";
+    for rule in [force, each] {
+        for (block, forced) in [
+            (format!("configurations.all {{ {rule} }}"), true),
+            (format!("configurations {{ all {{ {rule} }} }}"), true),
+            (
+                format!("configurations.testRuntimeClasspath {{ {rule} }}"),
+                false,
+            ),
+            (
+                format!("if (x) {{ configurations.all {{ {rule} }} }}"),
+                false,
+            ),
+        ] {
+            let src = format!("dependencies {{\n implementation 'g:a:1.4'\n}}\n{block}\n");
+            let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", vec![("build.gradle", &src)])];
+            let m = gradle_facts(&spec, "g", "build.gradle");
+            let s = build(&m, gfact(&m, "g:a", Role::Direct));
+            let want = if forced { "1.5" } else { ">=1.4" };
+            assert_eq!(s.value.as_deref(), Some(want), "{block}");
+            let said = m.reasons.iter().any(|r| r == "computed_config");
+            assert_eq!(said, !forced, "{block}");
+        }
+    }
+}
+
 const CATALOG: &str = r#"
 [versions]
 codec = "1.15"

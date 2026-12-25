@@ -830,15 +830,24 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
         } else if rep.res_kind == "ambiguous" && !matches!(vis, Visible::All) {
             let eco: Ecosystem = rep.ecosystem.parse().map_err(anyhow::Error::msg)?;
             let published = visible.first().and_then(|c| c.version.as_deref());
+            let together = match eco {
+                Ecosystem::Maven => {
+                    crate::facts::store::read_together(conn, first.module_id, &first.name)?
+                }
+                _ => None,
+            };
             g.iter()
                 .map(|r| {
-                    let (c, note) = crate::version::compat(
-                        eco,
-                        Rules::of(eco, &r.manifest_path),
-                        r.constraint_raw.as_deref(),
-                        r.locked.as_deref(),
-                        published,
-                    );
+                    let (c, note) = match together.as_ref().filter(|_| r.locked.is_none()) {
+                        Some(ways) => crate::version::compat_together(ways, published),
+                        None => crate::version::compat(
+                            eco,
+                            Rules::of(eco, &r.manifest_path),
+                            r.constraint_raw.as_deref(),
+                            r.locked.as_deref(),
+                            published,
+                        ),
+                    };
                     (*r, c.as_str().to_string(), note)
                 })
                 .collect()
@@ -847,7 +856,9 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
                 .map(|r| (*r, r.compat.clone(), r.compat_note.clone()))
                 .collect()
         };
-        // Compat: prefer a locked comparison, then a declared one.
+        // Compat: prefer a locked comparison, then a declared one. Those of a
+        // POM that declares a package more than once may differ, as a
+        // classifier or a profile makes them two.
         let visible_target = matches!(
             resolution.kind.as_str(),
             "cross-repo" | "internal-resolved" | "ambiguous"
@@ -857,7 +868,16 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
             .filter(|(_, c, _)| c != "unknown")
             .min_by_key(|(r, _, _)| u8::from(r.source != "locked"))
             .or_else(|| verdicts.iter().find(|(_, _, note)| note.is_some()));
+        let differ = first.ecosystem == Ecosystem::Maven.as_str()
+            && cmp.is_some_and(|(r, one, _)| {
+                r.source != "locked"
+                    && (verdicts.iter()).any(|(_, c, _)| c != "unknown" && c != one)
+            });
         let (compat, compat_note) = match cmp {
+            Some(_) if visible_target && differ => (
+                "unknown".to_string(),
+                Some("the declarations of the package differ".to_string()),
+            ),
             Some((_, c, note)) if visible_target => (c.clone(), note.clone()),
             _ => ("unknown".to_string(), None),
         };

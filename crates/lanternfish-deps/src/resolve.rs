@@ -31,7 +31,7 @@ use crate::model::{
     Confidence, Coordinate, Ecosystem, ModuleIdx, ModuleRole, Resolution, canonical_git_url,
     name_error,
 };
-use crate::version::{Compat, Rules, TagRank, compat};
+use crate::version::{Compat, Rules, TagRank, Together, compat, compat_together};
 use crate::{Corpus, RepoMeta};
 
 /// Repos that share history are copies of one project: forks, mirrors,
@@ -362,6 +362,12 @@ pub fn resolve(corpus: &mut Corpus) -> Resolved {
             .collect();
         let n = corpus.snapshots[si].output.dependencies.len();
         let mut out = Vec::with_capacity(n);
+        // Taken out while the rows are rewritten.
+        let stated = std::mem::take(&mut corpus.snapshots[si].output.together);
+        let together: HashMap<(ModuleIdx, &str), &[Together]> = stated
+            .iter()
+            .map(|(m, name, ways)| ((*m, name.as_str()), ways.as_slice()))
+            .collect();
         for di in 0..n {
             let d = &corpus.snapshots[si].output.dependencies[di];
             let lock_only =
@@ -461,18 +467,26 @@ pub fn resolve(corpus: &mut Corpus) -> Resolved {
                 let manifest = modules
                     .get(d.module.0 as usize)
                     .map_or("", |m| m.manifest_path.as_str());
-                let (c, note) = compat(
-                    d.coordinate.ecosystem,
-                    Rules::of(d.coordinate.ecosystem, manifest),
-                    d.constraint.as_ref().map(|c| c.raw.as_str()),
-                    d.locked_version.as_deref(),
-                    best.version.as_deref(),
-                );
+                let all = together
+                    .get(&(d.module, d.coordinate.name.as_str()))
+                    .filter(|_| d.locked_version.is_none());
+                let (c, note) = match all {
+                    Some(ways) => compat_together(ways, best.version.as_deref()),
+                    None => compat(
+                        d.coordinate.ecosystem,
+                        Rules::of(d.coordinate.ecosystem, manifest),
+                        d.constraint.as_ref().map(|c| c.raw.as_str()),
+                        d.locked_version.as_deref(),
+                        best.version.as_deref(),
+                    ),
+                };
                 annot.compat = c;
                 annot.compat_note = note;
             }
             out.push(annot);
         }
+        drop(together);
+        corpus.snapshots[si].output.together = stated;
         annots.push(out);
     }
 
@@ -898,6 +912,7 @@ mod tests {
             diagnostics: vec![],
             dev_dependency: vec![],
             locks: vec![],
+            together: vec![],
         };
         let lib_repo = ParseOutput {
             modules: vec![module(Ecosystem::Npm, "package.json", ModuleRole::Primary)],

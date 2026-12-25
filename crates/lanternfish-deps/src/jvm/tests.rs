@@ -3257,7 +3257,8 @@ fn gradle_closures_and_enforced_platforms_keep_their_version_rules() {
             ("strict", "strictly=1.5"),
             ("over", "strictly=1.5"),
             ("reject", "require=1.5;reject=1.6"),
-            ("both", "strictly=1.5;reject=1.6"),
+            // A strict version takes back what was rejected before it.
+            ("both", "strictly=1.5"),
             ("require", "1.5"),
             ("prefer", "prefer=1.5"),
             ("computed", "strictly=?"),
@@ -3269,6 +3270,238 @@ fn gradle_closures_and_enforced_platforms_keep_their_version_rules() {
             let d = one(&out, file, &format!("g:{name}"));
             assert_eq!(raw(d), Some(want), "{file} {name}");
         }
+    }
+}
+
+/// The rules of a closure count in their order, and one under a condition may
+/// count or not. By Gradle 8.14.3.
+#[test]
+fn the_rules_of_a_closure_count_in_their_order() {
+    for (closure, want) in [
+        ("prefer '1.4'; strictly '1.5'", "strictly=1.5;prefer=1.4"),
+        ("strictly '1.5'; prefer '1.4'", "strictly=1.5;prefer=1.4"),
+        ("strictly '1.5'; reject '1.6'", "strictly=1.5;reject=1.6"),
+        ("reject '1.6'; prefer '1.5'", "require=1.3;prefer=1.5"),
+        ("strictly '1.5'; require '1.6'", "1.6"),
+        ("require '1.6'; strictly '1.5'", "strictly=1.5"),
+        ("if (x) { strictly '1.5' }", "1.3 | strictly=1.5"),
+        ("if (x) strictly '1.5'", "1.3 | strictly=1.5"),
+        (
+            "if (x)\n strictly '1.5'\n prefer '1.4'",
+            "require=1.3;prefer=1.4 | strictly=1.5;prefer=1.4",
+        ),
+        (
+            "if (x) { strictly '1.5' } else { require '1.6' }",
+            "1.3 | 1.6 | strictly=1.5",
+        ),
+        ("if (x) { require '1.3' }", "1.3"),
+        ("if (x) { reject '1.6' }", "1.3 | require=1.3;reject=1.6"),
+        ("if (x) { return }\n strictly '1.5'", "1.3 | strictly=1.5"),
+        ("if (x) return\n strictly '1.5'", "1.3 | strictly=1.5"),
+        ("x.each { strictly '1.5' }", "1.3 | strictly=1.5"),
+        ("x && strictly('1.5')", "1.3 | strictly=1.5"),
+        ("strictly '1.5'\n if (x) { println(x) }", "strictly=1.5"),
+        // The end of the line ends the value, and an operator does not.
+        ("strictly '1.5'\n because 'x'", "strictly=1.5"),
+        ("strictly('1.5'\n + x)", "strictly=?"),
+        ("strictly '1.5' as String", "strictly=?"),
+        ("strictly('1.' + '5')", "strictly=?"),
+        (
+            "if (a) prefer '1'; if (b) prefer '2'; if (c) prefer '3'; if (d) prefer '4'; \
+             if (e) prefer '5'; if (f) prefer '6'; if (g) prefer '7'; if (h) prefer '8'",
+            "strictly=?",
+        ),
+    ] {
+        let text = format!(
+            "plugins {{ id 'java-library' }}\ndependencies {{\n  \
+             implementation('g:a:1.3') {{\n version {{\n {closure}\n }}\n }}\n}}\n"
+        );
+        let out = run(&[("build.gradle", text.as_str())]);
+        assert_eq!(
+            raw(one(&out, "build.gradle", "g:a")),
+            Some(want),
+            "{closure}"
+        );
+    }
+}
+
+/// `libs.versions.x.get()` is a text, whatever the catalog says beside it,
+/// and `!!` is a part of the version outside a notation.
+#[test]
+fn a_catalog_version_in_a_notation_is_a_minimum() {
+    let toml = "[versions]\nstrict = { strictly = \"1.5\", prefer = \"1.4\" }\n\
+                bangs = \"1.5!!\"\nlisted = { require = \"1.5\", reject = [\"1.6\"] }\n\
+                prefer = { prefer = \"1.5\" }\nplain = \"1.5\"\n\
+                none = { require = \"1.5\", rejectAll = true }\n";
+    for (alias, want) in [
+        ("strict", "1.5"),
+        ("bangs", "1.5"),
+        ("listed", "1.5"),
+        ("prefer", "1.5"),
+        ("plain", "1.5"),
+        ("none", "${libs.versions.none.get()}"),
+    ] {
+        let text = format!(
+            "plugins {{ id 'java-library' }}\ndependencies {{\n  \
+             implementation \"g:a:${{libs.versions.{alias}.get()}}\"\n}}\n"
+        );
+        let out = run(&[
+            ("gradle/libs.versions.toml", toml),
+            ("build.gradle", text.as_str()),
+        ]);
+        let d = one(&out, "build.gradle", "g:a");
+        assert_eq!(raw(d), Some(want), "{alias}");
+    }
+    let text = "dependencies {\n  implementation group: 'g', name: 'a', version: '1.5!!'\n}\n";
+    let out = run(&[("build.gradle", text)]);
+    assert_eq!(raw(one(&out, "build.gradle", "g:a")), Some("require=1.5!!"));
+}
+
+/// What is said of `g:a` in one classpath after the other: what always holds,
+/// and after a `?` what may.
+fn said(files: &[(&str, &str)], manifest: &str) -> Vec<String> {
+    let out = run(files);
+    let m = module(&out, manifest);
+    let ways = out.together.iter().find(|t| t.0 == m && t.1 == "g:a");
+    let text =
+        |w: &crate::version::Together| format!("{} ? {}", w.all.join(" & "), w.maybe.join(" & "));
+    ways.map(|t| t.2.iter().map(text).collect())
+        .unwrap_or_default()
+}
+
+/// Everything a script says of a package is kept, for each classpath.
+#[test]
+fn a_script_says_more_of_a_package_than_its_rows() {
+    let all_conf = |rule: &str| {
+        format!("  implementation 'g:a:1.4'\n}}\nconfigurations.all {{\n  {rule}\n}}\nif (y) {{")
+    };
+    let many: String = (0..40)
+        .map(|i| format!("  implementation 'g:a:1.{i}'\n"))
+        .collect();
+    let cases: Vec<(String, &[&str])> = vec![
+        // The rows alone say as much.
+        ("  implementation 'g:a:1.4'".into(), &[]),
+        ("  implementation 'g:a'".into(), &[]),
+        ("  implementation 'g:a:1.4'\n  testImplementation 'g:a:1.4'".into(), &[]),
+        ("  implementation 'g:a:1.4'\n  constraints { implementation 'g:b:1.5' }".into(), &[]),
+        (
+            "  implementation 'g:a:1.4'\n  constraints { implementation('g:a') { version { strictly '1.5' } } }".into(),
+            &["1.4 & strictly=1.5 ? "],
+        ),
+        (
+            "  implementation 'g:a'\n  constraints { implementation 'g:a:1.5!!' }".into(),
+            &["1.5!! ? "],
+        ),
+        (
+            "  implementation 'g:a:1.4'\n  api 'g:a:1.5!!'".into(),
+            &["1.4 & 1.5!! ? "],
+        ),
+        // The tests have both, and the project itself has one.
+        (
+            "  implementation 'g:a:1.4'\n  testImplementation 'g:a:1.7'".into(),
+            &["1.4 ? ", "1.4 & 1.7 ? "],
+        ),
+        (
+            "  compileOnly 'g:a:1.4'\n  runtimeOnly 'g:a:1.7'".into(),
+            &["1.4 ? ", "1.7 ? "],
+        ),
+        (
+            "  api 'g:a'\n  constraints { testImplementation 'g:a:1.4' }".into(),
+            &[" ? ", "1.4 ? "],
+        ),
+        // Nothing says what is a part of a configuration of the build's own.
+        (
+            "  implementation 'g:a:1.4'\n  custom 'g:a:1.7'".into(),
+            &["1.4 ? 1.7", "1.7 ? 1.4"],
+        ),
+        (
+            "  implementation 'g:a:1.4'\n  if (x) { api 'g:a:1.7' }".into(),
+            &["1.4 ? 1.7"],
+        ),
+        (
+            "  implementation 'g:a:1.4'\n  if (x) api 'g:a:1.7'".into(),
+            &["1.4 ? 1.7"],
+        ),
+        (
+            "  if (x) { api 'g:a:1.7' } else { api 'g:a:1.4' }".into(),
+            &["1.7 ? 1.4", "1.4 ? 1.7"],
+        ),
+        (
+            "  if (x) api 'g:a:1.7'\n  else api 'g:a:1.4'".into(),
+            &["1.7 ? 1.4", "1.4 ? 1.7"],
+        ),
+        (
+            all_conf("resolutionStrategy { force 'g:a:1.5' }"),
+            &["1.4 & force=1.5 ? "],
+        ),
+        (
+            all_conf("resolutionStrategy.force('g:b:1.5', 'g:a:1.5')"),
+            &["1.4 & force=1.5 ? "],
+        ),
+        (all_conf("resolutionStrategy.force('g:b:1.5')"), &[]),
+        (
+            all_conf("resolutionStrategy.force(pinned)"),
+            &["1.4 ? force=?"],
+        ),
+        (
+            all_conf("resolutionStrategy.eachDependency { useVersion '1.5' }"),
+            &["1.4 ? force=?"],
+        ),
+        (
+            all_conf("if (x) { resolutionStrategy.force 'g:a:1.5' }"),
+            &["1.4 ? force=1.5"],
+        ),
+        (
+            "  implementation 'g:a:1.4'\n}\nconfigurations.compileClasspath {\n  \
+             resolutionStrategy.force 'g:a:1.5'\n}\nif (y) {".into(),
+            &["1.4 ? force=1.5"],
+        ),
+        (many, &[" ? force=?"]),
+        (
+            format!("  implementation 'g:a:1.4'\n  api 'g:a:{}'", "1.".repeat(2000)),
+            &[" ? force=?"],
+        ),
+    ];
+    for (body, want) in &cases {
+        let text = format!("plugins {{ id 'java-library' }}\ndependencies {{\n{body}\n}}\n");
+        assert_eq!(
+            &said(&[("build.gradle", &text)], "build.gradle")[..],
+            *want,
+            "{body}"
+        );
+    }
+    // The build script has a classpath of its own.
+    let text = "buildscript {\n  dependencies { classpath 'g:a:1.7' }\n}\n\
+                dependencies {\n  implementation 'g:a:1.4'\n}\n";
+    let got = said(&[("build.gradle", text)], "build.gradle");
+    assert_eq!(got, ["1.7 ? ", "1.4 ? "]);
+}
+
+/// The root script and the scripts applied by path have a say too.
+#[test]
+fn other_scripts_of_the_build_say_something_of_a_package() {
+    let app = "apply from: '../pins.gradle'\ndependencies {\n  implementation 'g:a:1.4'\n}\n";
+    let pins = "dependencies {\n  constraints { implementation 'g:a:1.5!!' }\n}\n";
+    let settings = "include 'app'\n";
+    let root = |block: &str| {
+        format!(
+            "{block} {{\n  configurations.all {{ resolutionStrategy.force 'g:a:1.6' }}\n  \
+                 dependencies {{ constraints {{ implementation 'g:a:1.3' }} }}\n}}\n"
+        )
+    };
+    for (block, want) in [
+        ("subprojects", "1.3 & 1.4 & 1.5!! & force=1.6 ? "),
+        ("allprojects", "1.3 & 1.4 & 1.5!! & force=1.6 ? "),
+        ("println", "1.4 & 1.5!! ? "),
+    ] {
+        let root = root(block);
+        let files = [
+            ("settings.gradle", settings),
+            ("build.gradle", root.as_str()),
+            ("pins.gradle", pins),
+            ("app/build.gradle", app),
+        ];
+        assert_eq!(said(&files, "app/build.gradle"), [want], "{block}");
     }
 }
 
@@ -3293,6 +3526,11 @@ fn a_catalog_keeps_what_it_rejects() {
             "require=1.5;reject=+",
         ),
         (r#"{ require = "1.5", rejectAll = false }"#, "1.5"),
+        // No boolean: not taken for a false one.
+        (
+            r#"{ require = "1.5", rejectAll = "false" }"#,
+            "require=1.5;reject=+",
+        ),
         (r#"{ require = "1.5", reject = [] }"#, "1.5"),
         (
             r#"{ require = "1.5", reject = [17] }"#,

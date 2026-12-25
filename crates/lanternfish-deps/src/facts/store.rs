@@ -30,6 +30,7 @@ use super::{
     SourceKind, ValueKind,
 };
 use crate::model::{Ecosystem, Scope, SnapshotId};
+use crate::version::Together;
 
 /// The build-fact tables.
 pub const BF_SCHEMA: &str = r#"
@@ -154,6 +155,12 @@ CREATE TABLE bf_lock_root(
 CREATE TABLE bf_lock_loose(
   lockfile_id INTEGER NOT NULL, entry INTEGER NOT NULL, grp INTEGER NOT NULL,
   PRIMARY KEY(lockfile_id, entry, grp)
+) WITHOUT ROWID;
+CREATE TABLE bf_together(
+  module_id INTEGER NOT NULL,
+  name TEXT NOT NULL,               -- a Maven coordinate the module depends on
+  ways TEXT NOT NULL,               -- JSON [Together]: all that a Gradle module says of it
+  PRIMARY KEY(module_id, name)
 ) WITHOUT ROWID;
 CREATE TABLE bf_pin(
   dependency_id INTEGER PRIMARY KEY,
@@ -826,6 +833,37 @@ pub struct BfStats {
 /// alone does not name the row.
 pub type DepIds = std::collections::HashMap<(i64, String, String, Option<u32>), i64>;
 
+/// What modules say of a package all in all, where the rows do not.
+fn write_together(
+    conn: &Connection,
+    together: &[(crate::model::ModuleIdx, String, Vec<Together>)],
+    ids: &[i64],
+) -> Result<()> {
+    let mut insert = conn.prepare_cached(
+        "INSERT OR REPLACE INTO bf_together(module_id, name, ways) VALUES (?1, ?2, ?3)",
+    )?;
+    for (module, name, ways) in together {
+        if let Some(id) = ids.get(module.0 as usize) {
+            insert.execute(params![id, name, serde_json::to_string(ways)?])?;
+        }
+    }
+    Ok(())
+}
+
+/// What the module of an edge says of the package all in all. `None`: each
+/// row stands for itself.
+pub(crate) fn read_together(
+    conn: &Connection,
+    module: i64,
+    name: &str,
+) -> Result<Option<Vec<Together>>> {
+    let ways: Option<String> = conn
+        .prepare_cached("SELECT ways FROM bf_together WHERE module_id = ?1 AND name = ?2")?
+        .query_row(params![module, name], |r| r.get(0))
+        .optional()?;
+    ways.map(|w| Ok(serde_json::from_str(&w)?)).transpose()
+}
+
 /// Resolve and write the build facts of a whole corpus (design §7 phase
 /// 2), joining each module to the graph's module row by manifest path and
 /// each direct fact to its dependency row by `(module, name, line)`.
@@ -853,6 +891,7 @@ pub fn write_corpus(
         let (Some(&sid), Some(ids)) = (snap_ids.get(si), module_ids.get(si)) else {
             continue;
         };
+        write_together(conn, &s.output.together, ids)?;
         for (mi, mf) in super::eco::resolve_snapshot(&s.facts.eco, &s.output, &s.snapshot) {
             let Some(&mid) = ids.get(mi) else {
                 stats.unmatched += 1;

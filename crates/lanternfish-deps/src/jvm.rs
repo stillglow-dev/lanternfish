@@ -17,6 +17,7 @@
 
 pub(crate) mod gradle;
 mod gradle_published;
+pub(crate) mod gradle_rules;
 mod maven;
 pub(crate) mod toml;
 pub(crate) mod xml;
@@ -270,6 +271,16 @@ impl<'l> Out<'l> {
         let idx = ModuleIdx(u32::try_from(self.out.modules.len()).ok()?);
         self.out.modules.push(m);
         Some(idx)
+    }
+
+    /// Note what `module` says of the package `name`, all in all.
+    pub fn together(
+        &mut self,
+        module: ModuleIdx,
+        name: String,
+        together: Vec<crate::version::Together>,
+    ) {
+        self.out.together.push((module, name, together));
     }
 
     pub fn set_parent(&mut self, m: ModuleIdx, parent: ModuleIdx) {

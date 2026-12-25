@@ -61,10 +61,13 @@ use crate::version::{Scheme, Version};
 /// too, and `strictly`, `reject` and `force` are kept with it. 8: Gradle keeps
 /// a release over a snapshot of its numbers (`1.5` over `1.5-1-SNAPSHOT`), and
 /// a catalog's `reject` list and `rejectAll`, and what the closure of
-/// `platform(...)` and the like says, are kept with the version. Bump it
+/// `platform(...)` and the like says, are kept with the version. 23: all that
+/// a Gradle module says of a package is compared with what is published
+/// (`bf_together`), what stands under a condition or is computed is not
+/// known, and a timestamped snapshot counts as one. Bump it
 /// with every change of these rules: only facts of the same version are
 /// served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "8";
+pub const RESOLVER_VERSION: &str = "23";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

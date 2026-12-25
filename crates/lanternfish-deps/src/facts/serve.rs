@@ -1643,6 +1643,86 @@ mod tests {
         }
     }
 
+    /// All that a script says of a package counts for each of its rows, also
+    /// where what a caller sees is compared anew.
+    #[test]
+    fn an_edge_is_compared_with_all_the_script_says() {
+        let pom = |v: &str| {
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>org.acme</groupId>\
+                 <artifactId>a</artifactId><version>{v}</version></project>"
+            )
+        };
+        let row = "implementation('org.acme:a:1.4')";
+        for (rest, want) in [
+            ("", "satisfies"),
+            (
+                "constraints { implementation('org.acme:a') { version { strictly '1.5' } } }",
+                "outside",
+            ),
+            (
+                "constraints { implementation('org.acme:a') { version { reject '1.6' } } }",
+                "unknown",
+            ),
+            ("api('org.acme:a:1.5!!')", "outside"),
+            ("if (x) { api('org.acme:a:1.5!!') }", "unknown"),
+            ("testImplementation('org.acme:a:1.7')", "unknown"),
+            (
+                "constraints { implementation('org.acme:a:1.5') }",
+                "satisfies",
+            ),
+        ] {
+            let script = format!(
+                "plugins {{ id 'java-library' }}\ndependencies {{\n  {row}\n  {rest}\n}}\n"
+            );
+            let (seen, hidden) = (pom("1.6"), pom("1.5"));
+            let (app, lib, other) = (
+                [("build.gradle", script.as_str())],
+                [("pom.xml", seen.as_str())],
+                [("pom.xml", hidden.as_str())],
+            );
+            let one = graph(&[("h/app", &app), ("h/lib", &lib)]);
+            let two = graph(&[("h/app", &app), ("h/lib", &lib), ("h/z", &other)]);
+            let some = Visible::Only(["h/app", "h/lib"].map(String::from).into());
+            for (conn, vis) in [(&one, &Visible::All), (&one, &some), (&two, &some)] {
+                let f = query::Filters::default();
+                let out = query::dependencies(conn, "h/app", &f, vis).unwrap();
+                assert_eq!(out.results[0].compat, want, "{rest}");
+            }
+        }
+    }
+
+    /// A POM that has a package twice, in two versions, settles nothing.
+    #[test]
+    fn two_declarations_of_a_pom_that_differ_settle_nothing() {
+        let dep = |v: &str, more: &str| {
+            format!(
+                "\n<dependency><groupId>org.acme</groupId><artifactId>a</artifactId>\
+                     <version>{v}</version>{more}</dependency>"
+            )
+        };
+        let pom = |name: &str, v: &str, deps: &str| {
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>org.acme</groupId>\
+                     <artifactId>{name}</artifactId><version>{v}</version>\
+                     <dependencies>{deps}</dependencies></project>"
+            )
+        };
+        let lib = pom("a", "1.6", "");
+        for (second, want) in [("1.5", "unknown"), ("1.6", "satisfies")] {
+            let twice = dep("1.6", "") + &dep(second, "<classifier>x</classifier>");
+            let app = pom("app", "1", &twice);
+            let conn = graph(&[
+                ("h/app", &[("pom.xml", app.as_str())]),
+                ("h/lib", &[("pom.xml", lib.as_str())]),
+            ]);
+            let f = query::Filters::default();
+            let out = query::dependencies(&conn, "h/app", &f, &Visible::All).unwrap();
+            let e = &out.results[0];
+            assert_eq!(e.compat, want, "{second}");
+        }
+    }
+
     /// The same without a build fact, from the rows of the graph.
     #[test]
     fn a_gradle_version_in_the_graph_alone_is_a_minimum() {
