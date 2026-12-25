@@ -64,8 +64,7 @@ fn request(
     }
     req.push_str("Content-Type: application/json\r\n");
     req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
-    s.write_all(req.as_bytes()).unwrap();
-    s.write_all(body).unwrap();
+    send(&mut s, &req, body);
     let mut raw = Vec::new();
     s.read_to_end(&mut raw).unwrap();
     let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
@@ -92,6 +91,29 @@ fn request(
         body = out;
     }
     (status, body)
+}
+
+/// Send a request in one write: a server that refuses by the head alone may
+/// close before a second one arrives, and that resets the connection.
+fn send(to: &mut impl Write, head: &str, body: &[u8]) {
+    to.write_all(&[head.as_bytes(), body].concat()).unwrap();
+}
+
+#[test]
+fn a_request_is_sent_in_one_write() {
+    struct Writes(Vec<Vec<u8>>);
+    impl Write for Writes {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.push(bytes.to_vec());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writes = Writes(Vec::new());
+    send(&mut writes, "the head\r\n\r\n", b"the body");
+    assert_eq!(writes.0, [b"the head\r\n\r\nthe body"]);
 }
 
 /// A bodiless GET's whole response, minus the `Date` line (which varies

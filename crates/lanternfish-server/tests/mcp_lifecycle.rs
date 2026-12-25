@@ -30,6 +30,8 @@
 
 #[path = "support/golden.rs"]
 mod golden;
+#[path = "support/whole.rs"]
+mod whole;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -185,20 +187,6 @@ impl Resp {
     }
 }
 
-fn dechunk(mut b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let nl = b.windows(2).position(|w| w == b"\r\n").unwrap();
-        let n = usize::from_str_radix(std::str::from_utf8(&b[..nl]).unwrap().trim(), 16).unwrap();
-        b = &b[nl + 2..];
-        if n == 0 {
-            return out;
-        }
-        out.extend_from_slice(&b[..n]);
-        b = &b[n + 2..];
-    }
-}
-
 /// One HTTP/1.1 request with `Host: host`.
 fn request(
     addr: &str,
@@ -217,18 +205,11 @@ fn request(
     req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     s.write_all(req.as_bytes()).unwrap();
     // A server that refuses early (413) may close before the whole body is
-    // written, and the peer then resets the connection: keep what arrived.
+    // written, and the peer then resets the connection: what arrived counts if
+    // it is whole.
     let _ = s.write_all(body);
-    let mut raw = Vec::new();
-    if let Err(e) = s.read_to_end(&mut raw) {
-        assert!(
-            e.kind() == std::io::ErrorKind::ConnectionReset
-                && raw.windows(4).any(|w| w == b"\r\n\r\n"),
-            "{method} {path}: {e}"
-        );
-    }
-    let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = String::from_utf8(raw[..end].to_vec()).unwrap();
+    let (head, body) =
+        whole::read(&mut s, method).unwrap_or_else(|e| panic!("{method} {path}: {e}"));
     let mut lines = head.split("\r\n");
     let status: u16 = lines
         .next()
@@ -242,15 +223,25 @@ fn request(
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
         .collect();
-    let mut r = Resp {
+    Resp {
         status,
         headers,
-        body: raw[end + 4..].to_vec(),
-    };
-    if r.header("transfer-encoding") == Some("chunked") {
-        r.body = dechunk(&r.body);
+        body,
     }
-    r
+}
+
+#[test]
+#[should_panic(expected = "4 of 10 bytes of the body")]
+fn a_request_fails_when_the_answer_is_short() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let _ = s.read(&mut [0; 4096]);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nfour")
+            .unwrap();
+    });
+    request(&addr, "h", "GET", "/", &[], b"");
 }
 
 /// The per-request `_meta` of a 2026-07-28 client.

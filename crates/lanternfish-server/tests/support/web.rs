@@ -8,8 +8,10 @@
 #[path = "fixture_dir.rs"]
 pub(super) mod dirs;
 pub(super) use dirs::fixture_dir;
+#[path = "whole.rs"]
+mod whole;
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -241,20 +243,6 @@ impl Resp {
     }
 }
 
-fn dechunk(mut b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let nl = b.windows(2).position(|w| w == b"\r\n").unwrap();
-        let n = usize::from_str_radix(std::str::from_utf8(&b[..nl]).unwrap().trim(), 16).unwrap();
-        b = &b[nl + 2..];
-        if n == 0 {
-            return out;
-        }
-        out.extend_from_slice(&b[..n]);
-        b = &b[n + 2..];
-    }
-}
-
 /// One request. `headers` may include `Host`; otherwise `host` is sent.
 pub fn raw(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Resp {
     let mut s = TcpStream::connect(addr).unwrap();
@@ -265,14 +253,10 @@ pub fn raw(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body:
     }
     req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     s.write_all(req.as_bytes()).unwrap();
+    // The server may refuse by the head alone and close: see [`whole`].
     let _ = s.write_all(body);
-    let mut out = Vec::new();
-    let _ = s.read_to_end(&mut out);
-    let end = out
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .unwrap_or_else(|| panic!("{method} {path}: no response head"));
-    let head = String::from_utf8(out[..end].to_vec()).unwrap();
+    let (head, body) =
+        whole::read(&mut s, method).unwrap_or_else(|e| panic!("{method} {path}: {e}"));
     let mut lines = head.split("\r\n");
     let status = lines
         .next()
@@ -286,15 +270,11 @@ pub fn raw(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body:
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
         .collect();
-    let mut r = Resp {
+    Resp {
         status,
         headers,
-        body: out[end + 4..].to_vec(),
-    };
-    if r.header("transfer-encoding") == Some("chunked") {
-        r.body = dechunk(&r.body);
+        body,
     }
-    r
 }
 
 impl Srv {

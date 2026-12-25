@@ -27,6 +27,21 @@ fn alice_srv() -> Srv {
     serve(core(), tokens(), None, |_| {})
 }
 
+#[test]
+#[should_panic(expected = "4 of 10 bytes of the body")]
+fn a_request_fails_when_the_answer_is_short() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let _ = s.read(&mut [0; 4096]);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nfour")
+            .unwrap();
+    });
+    raw(&addr, "GET", "/", &[], b"");
+}
+
 const SECURITY: [(&str, &str); 6] = [
     ("content-security-policy", CSP),
     ("x-content-type-options", "nosniff"),

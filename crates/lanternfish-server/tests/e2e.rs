@@ -13,6 +13,8 @@
 
 #[path = "support/golden.rs"]
 mod golden;
+#[path = "support/whole.rs"]
+mod whole;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -107,20 +109,6 @@ impl Resp {
     }
 }
 
-fn dechunk(mut b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let nl = b.windows(2).position(|w| w == b"\r\n").unwrap();
-        let n = usize::from_str_radix(std::str::from_utf8(&b[..nl]).unwrap().trim(), 16).unwrap();
-        b = &b[nl + 2..];
-        if n == 0 {
-            return out;
-        }
-        out.extend_from_slice(&b[..n]);
-        b = &b[n + 2..];
-    }
-}
-
 fn request(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Resp {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
@@ -131,18 +119,11 @@ fn request(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body:
     req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
     s.write_all(req.as_bytes()).unwrap();
     // A server that refuses early (413) may close before the whole body is
-    // written, and the peer then resets the connection: keep what arrived.
+    // written, and the peer then resets the connection: what arrived counts if
+    // it is whole.
     let wrote = s.write_all(body);
-    let mut raw = Vec::new();
-    if let Err(e) = s.read_to_end(&mut raw) {
-        assert!(
-            e.kind() == std::io::ErrorKind::ConnectionReset
-                && raw.windows(4).any(|w| w == b"\r\n\r\n"),
-            "{method} {path}: {e} (write: {wrote:?})"
-        );
-    }
-    let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = String::from_utf8(raw[..end].to_vec()).unwrap();
+    let (head, body) = whole::read(&mut s, method)
+        .unwrap_or_else(|e| panic!("{method} {path}: {e} (write: {wrote:?})"));
     let mut lines = head.split("\r\n");
     let status: u16 = lines
         .next()
@@ -156,15 +137,11 @@ fn request(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body:
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
         .collect();
-    let mut r = Resp {
+    Resp {
         status,
         headers,
-        body: raw[end + 4..].to_vec(),
-    };
-    if r.header("transfer-encoding") == Some("chunked") {
-        r.body = dechunk(&r.body);
+        body,
     }
-    r
 }
 
 fn http_tool(addr: &str, tok: &str, tool: &str, args: &Value) -> Resp {
@@ -207,6 +184,71 @@ fn mcp_call(addr: &str, tok: &str, id: u64, tool: &str, args: &Value) -> Value {
     let v = r.json();
     assert_eq!(v["id"], json!(id), "{v}");
     v["result"].clone()
+}
+
+/// An answer counts only as a whole, also after a reset.
+#[test]
+fn an_answer_that_is_cut_short_is_none() {
+    struct Cut<'a>(&'a [u8], Option<std::io::ErrorKind>);
+    impl Read for Cut<'_> {
+        fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+            match (self.0.read(to)?, self.1) {
+                (0, Some(e)) => Err(e.into()),
+                (n, _) => Ok(n),
+            }
+        }
+    }
+    use std::io::ErrorKind::{ConnectionReset, WouldBlock};
+    let (len, chunks) = ("Content-Length: 4", "Transfer-Encoding: chunked");
+    for (method, status, field, body, whole, whole_if_reset) in [
+        ("POST", 413, len, "four", Some("four"), true),
+        ("POST", 413, len, "fou", None, false),
+        ("POST", 413, len, "", None, false),
+        ("POST", 413, len, "fours", None, false),
+        (
+            "GET",
+            200,
+            chunks,
+            "4\r\nfour\r\n0\r\n\r\n",
+            Some("four"),
+            true,
+        ),
+        ("GET", 200, chunks, "4\r\nfour\r\n0\r\n", None, false),
+        ("GET", 200, chunks, "4\r\nfour\r\n", None, false),
+        ("GET", 200, chunks, "4\r\nfo", None, false),
+        ("GET", 200, chunks, "", None, false),
+        // Nothing says how long it is but the end.
+        ("GET", 200, "X: y", "four", Some("four"), false),
+        ("HEAD", 200, len, "", Some(""), true),
+        ("GET", 304, len, "", Some(""), true),
+        ("DELETE", 204, "X: y", "", Some(""), true),
+    ] {
+        let raw = format!("HTTP/1.1 {status} S\r\n{field}\r\n\r\n{body}");
+        let of = |end| {
+            let got = whole::read(&mut Cut(raw.as_bytes(), end), method);
+            got.ok().map(|(_, body)| String::from_utf8(body).unwrap())
+        };
+        assert_eq!(of(None).as_deref(), whole, "{raw:?}");
+        let reset = whole.filter(|_| whole_if_reset);
+        assert_eq!(of(Some(ConnectionReset)).as_deref(), reset, "{raw:?}");
+        assert_eq!(of(Some(WouldBlock)), None, "{raw:?}");
+    }
+    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n";
+    assert!(whole::read(&mut Cut(head, Some(ConnectionReset)), "GET").is_err());
+}
+
+#[test]
+#[should_panic(expected = "4 of 10 bytes of the body")]
+fn a_request_fails_when_the_answer_is_short() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let _ = s.read(&mut [0; 4096]);
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nfour")
+            .unwrap();
+    });
+    request(&addr, "GET", "/", &[], b"");
 }
 
 #[test]
