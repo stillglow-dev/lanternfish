@@ -90,8 +90,6 @@ pub(super) struct Places {
     /// The same for all builds together: a folder that is not known can be
     /// one of another build.
     all: Strays,
-    /// The scripts that some script applies to other projects than its own.
-    far: HashSet<usize>,
     /// By build script: its project.
     of_script: HashMap<usize, usize>,
 }
@@ -350,7 +348,6 @@ impl Gradle<'_> {
             away.copied.extend(values.copied.iter().cloned());
             away.opaque |= values.opaque_away;
         }
-        places.far = far.iter().filter_map(|f| f.1).collect();
         for (i, to) in far {
             let away = places.away.entry(self.whose(i)).or_default();
             let Some(given) = to.and_then(|t| places.given.get(t)) else {
@@ -683,7 +680,7 @@ impl Gradle<'_> {
 
     /// The path of the project whose code the script of `here` is run with: a
     /// block of the root script for another project runs with the root
-    /// script, and so does what it applies to that.
+    /// script, and so does a convention script that it applies to that.
     fn runner<'g>(&'g self, here: Here<'g>) -> &'g str {
         if let Some(&i) = self.places.of_script.get(&here.script) {
             return self.projects.get(i).map_or(":", |p| p.path.as_str());
@@ -692,10 +689,7 @@ impl Gradle<'_> {
         step(own.conventions.len());
         let by_root = own.conventions.contains(&here.script)
             && !self.applied_by.contains(&(own.script, here.script));
-        match self.places.far.contains(&here.script) || by_root {
-            true => ":",
-            false => own.path.as_str(),
-        }
+        if by_root { ":" } else { own.path.as_str() }
     }
 
     /// The value of the property `key` of the property files that a project

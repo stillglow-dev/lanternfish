@@ -101,6 +101,28 @@ fn a_parent_gives_what_is_in_the_folder_that_it_has() {
     }
 }
 
+/// `parent` is the project of one of two folders. Gradle has 9 here.
+#[test]
+fn a_parent_that_can_be_in_two_folders_is_not_known() {
+    let of = |moves: &str| {
+        let settings = format!("include 'p', 'p:c'\n{moves}\n");
+        let files = build(&[
+            ("settings.gradle", &settings),
+            ("p/build.gradle", "ext.va = '8'\n"),
+            ("m/build.gradle", "ext.va = '9'\n"),
+            (
+                "p/c/build.gradle",
+                "dependencies { api \"org.ex:left:${parent.va}\" }\n",
+            ),
+        ]);
+        both(&files, "p/c/build.gradle")
+    };
+    let to = "project(':p').projectDir = file('m')";
+    assert_eq!(of(&format!("if (true) {to}")), None);
+    assert_eq!(of(to).as_deref(), Some("9"));
+    assert_eq!(of("").as_deref(), Some("8"));
+}
+
 /// A folder that code can give a project of the outer build is not certain
 /// to be one of the build that it is in.
 #[test]
@@ -235,22 +257,48 @@ fn a_script_below_a_moved_project_has_no_certain_parent() {
     );
 }
 
+/// A parent can be in a folder of another build, by a statement or by code
+/// that is not read. Gradle has 9 for the first two.
+#[test]
+fn a_folder_of_another_build_can_be_that_of_a_parent() {
+    let of = |settings: &str, script: &'static str| {
+        let files = build(&[
+            ("settings.gradle", settings),
+            ("build.gradle", "ext.va = '4'\n"),
+            ("m/settings.gradle", "include 'one'\n"),
+            ("m/one/build.gradle", "ext.va = '9'\n"),
+            (script, USES),
+        ]);
+        both(&files, script)
+    };
+    let by_code = "include 'p', 'p:c'\ndef d = 'm/one'\nproject(':p').projectDir = file(d)\n";
+    assert_eq!(of(by_code, "p/c/build.gradle"), None);
+    let branch = "if (false) project(':p:c').projectDir = file('x/a')\nelse project(':q:c').projectDir = file('x/a')\n";
+    let two = format!("include 'p:c', 'q:c'\nproject(':q').projectDir = file('m/one')\n{branch}");
+    assert_eq!(of(&two, MOVED), None);
+    let one = format!("include 'p:c', 'q:c'\n{branch}");
+    assert_eq!(of(&one, MOVED).as_deref(), Some("4"));
+}
+
 /// The value that such a row shows is one that its folder or the root gives:
 /// the path is a guess, and so are the projects above it.
 #[test]
 fn a_guess_of_the_path_gives_no_value() {
     let by_loop = "include 'x'\nfor (n in [':p:c']) { project(n).projectDir = file('x/a') }";
+    let branch = "if (true) project(':p:c').projectDir = file('x/a')\nelse project(':q').projectDir = file('x/a')";
     let more = [
         ("x/build.gradle", "ext.va = '4'\n"),
         ("build.gradle", "ext.va = '1'\n"),
     ];
-    let files = moved(by_loop, &more);
-    let all = files.iter().map(|(p, t)| ((*p).to_string(), t.clone()));
-    let out = parse_all(&all.collect::<Vec<_>>(), &[]);
-    let mut rows = out.dependencies.iter();
-    let row = rows.find(|d| d.provenance.path == MOVED).expect("a row");
-    let c = row.constraint.as_ref().expect("a version");
-    assert_eq!((c.raw.as_str(), c.parsed), ("1", false));
+    for moves in [by_loop, branch] {
+        let files = moved(moves, &more);
+        let all = files.iter().map(|(p, t)| ((*p).to_string(), t.clone()));
+        let out = parse_all(&all.collect::<Vec<_>>(), &[]);
+        let mut rows = out.dependencies.iter();
+        let row = rows.find(|d| d.provenance.path == MOVED).expect("a row");
+        let c = row.constraint.as_ref().expect("a version");
+        assert_eq!((c.raw.as_str(), c.parsed), ("1", false), "{moves}");
+    }
 }
 
 /// Of a project of two builds nothing says which catalog it has.
@@ -337,5 +385,41 @@ fn an_even_number_of_backslashes_does_not_join_lines() {
         ]);
         let of = both(&files, "build.gradle");
         assert_eq!(of.as_deref(), Some(want), "{props:?}");
+    }
+}
+
+/// The work grows with the number of projects, however they are moved.
+#[test]
+fn the_folders_of_projects_take_work_like_their_number() {
+    use crate::work::steps_of;
+    type Settings = fn(usize) -> String;
+    let kinds: [(&str, Settings); 3] = [
+        ("moved", |i| {
+            format!("include 'p{i}:c'\nproject(':p{i}').projectDir = file('m{i}')\n")
+        }),
+        ("one of many", |i| {
+            format!("include 'p{i}:c'\nif (x) project(':p0').projectDir = file('m{i}')\n")
+        }),
+        ("by code", |i| {
+            format!("include 'p{i}:c'\nproject(':p{i}').projectDir = file(d)\n")
+        }),
+    ];
+    for (name, settings) in kinds {
+        let steps = |n: usize| {
+            let mut files = vec![(
+                "settings.gradle".to_string(),
+                (0..n).map(settings).collect(),
+            )];
+            for i in 0..n {
+                files.push((format!("p{i}/c/build.gradle"), USES.to_string()));
+                files.push((format!("m{i}/build.gradle"), format!("ext.v{i} = '1'\n")));
+                files.push((format!("m{i}/settings.gradle"), "include 'x'\n".into()));
+            }
+            steps_of(|| {
+                parse_all(&files, &[]);
+            })
+        };
+        let of = [100, 200, 400].map(steps);
+        assert!(of.windows(2).all(|w| w[1] < w[0] * 5 / 2), "{name}: {of:?}");
     }
 }

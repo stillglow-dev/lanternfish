@@ -186,6 +186,30 @@ fn a_bom_that_a_profile_imports_counts_when_that_can_be_active() {
     }
 }
 
+/// A dependency of a profile has what the BOMs of the profile manage, which
+/// come before those of a parent.
+#[test]
+fn a_bom_of_a_profile_counts_for_its_dependencies() {
+    for (id, want) in [("b1", None), ("", Some("2"))] {
+        let more = if id.is_empty() {
+            String::new()
+        } else {
+            manages(&import(id))
+        };
+        let own = gated("q", false, &(more + &uses(&left(""))));
+        let up =
+            "<parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version></parent>";
+        let files = poms(&[
+            ("r", format!("{up}{own}")),
+            ("p", manages(&import("b2"))),
+            ("b1", manages(&version("1"))),
+            ("b2", manages(&version("2"))),
+        ]);
+        assert_eq!(profile_fact(&files, "q").as_deref(), want, "{id}");
+        assert_eq!(row(&files, POM, LEFT).as_deref(), want, "{id}");
+    }
+}
+
 /// Of two profiles any can be the one that is active.
 #[test]
 fn two_profiles_can_manage_other_versions_than_a_bom() {
@@ -270,6 +294,16 @@ fn what_is_not_read_for_a_cap_can_manage_and_give_a_property() {
     let bom = manages(&import("b2")) + &uses(&left(""));
     assert_eq!(of(max, &bom).as_deref(), Some("2"));
     assert_eq!(of(max + 2, &bom), None);
+    // The same for a BOM with such a parent, and one after it.
+    let after = |n: usize| {
+        let mut all = chain(n, "");
+        let own = manages(&(import("p0") + &import("b2"))) + &uses(&left(""));
+        all.push((POM.into(), pom("r", &own)));
+        let files: Files<'_> = all.iter().map(|(p, t)| (p.as_str(), t.clone())).collect();
+        both(&files, POM)
+    };
+    assert_eq!(after(max).as_deref(), Some("2"));
+    assert_eq!(after(max + 2), None);
     // `${version}` is that of the POM when no property has the name.
     let own = uses(&version("${version}"));
     assert_eq!(of(max, &own).as_deref(), Some("1"));
