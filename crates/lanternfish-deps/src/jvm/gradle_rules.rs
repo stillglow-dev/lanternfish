@@ -613,13 +613,14 @@ impl Paths {
     /// The classpaths that a dependency of `scope` declared for `self` is
     /// meant for.
     pub(crate) fn meant_by(&self, scope: Scope) -> Vec<Classpath> {
-        const TESTS: u16 = TEST_COMPILE | TEST_RUNTIME | FIXTURES_COMPILE | FIXTURES_RUNTIME;
+        const TESTS: u16 =
+            TEST_COMPILE | TEST_RUNTIME | TEST_PROCESSOR | FIXTURES_COMPILE | FIXTURES_RUNTIME;
         let of = match scope {
             Scope::Compile => COMPILE | RUNTIME,
             Scope::Provided => COMPILE,
             Scope::Runtime => RUNTIME,
             Scope::Test => TESTS,
-            Scope::Build => PROCESSOR | TEST_PROCESSOR | BUILDSCRIPT,
+            Scope::Build => PROCESSOR | BUILDSCRIPT,
             _ => 0,
         };
         let own = |c: &Classpath| match c {

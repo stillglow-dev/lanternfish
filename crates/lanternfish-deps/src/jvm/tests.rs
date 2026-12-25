@@ -4285,8 +4285,8 @@ fn a_variable_can_come_from_another_script() {
             "1.4",
         ),
         ("", "", "", "v=1.4", "1.4"),
-        ("ext.v = '1.5'", "", "", "v=1.4", "1.5"),
-        ("if (x) ext.v = '1.5'", "", "", "v=1.4", "1.5 | 1.4"),
+        ("ext.v = '1.5'", "", "", "v=1.4", "1.4"),
+        ("ext.v = '1.5'", "", "ext.w = '1'", "w=1.4", "1.5"),
         ("", "", "if (x) ext.v = '1.5'", "v=1.4", "1.5 | 1.4"),
         ("ext.r = '1.4'", "", "ext.v = r", "", "1.9 | 1.4"),
     ] {
@@ -4296,6 +4296,48 @@ fn a_variable_can_come_from_another_script() {
             Some(want),
             "{root} / {pins} / {app} / {props}"
         );
+    }
+    // Of the project itself and each one around it the scripts come first,
+    // and then the property file.
+    let around = |settings: [&str; 5]| {
+        let [root, root_file, mid, mid_file, own_file] = settings;
+        let files = [
+            ("settings.gradle", "include 'mid', 'mid:app'\n"),
+            ("build.gradle", root),
+            ("gradle.properties", root_file),
+            ("mid/build.gradle", mid),
+            ("mid/gradle.properties", mid_file),
+            ("mid/app/gradle.properties", own_file),
+            ("mid/app/build.gradle", row),
+        ];
+        let out = run(&files);
+        raw(one(&out, "mid/app/build.gradle", "g:a")).map(str::to_string)
+    };
+    let (root, mid) = ("ext.v = '1.4'", "ext.v = '1.6'");
+    for (files, want) in [
+        ([root, "v=1.5", mid, "v=1.7", "v=1.8"], "1.8"),
+        // Every project has the file of the root as its own.
+        ([root, "v=1.5", mid, "v=1.7", ""], "1.5"),
+        ([root, "v=1.5", "", "", ""], "1.5"),
+        ([root, "", mid, "v=1.7", ""], "1.6"),
+        ([root, "", "", "v=1.7", ""], "1.7"),
+        ([root, "", "if (x) ext.v = '1.6'", "v=1.7", ""], "1.6 | 1.7"),
+        ([root, "", "if (x) ext.v = '1.6'", "", ""], "1.6 | 1.4"),
+        ([root, "", "", "", ""], "1.4"),
+    ] {
+        assert_eq!(around(files).as_deref(), Some(want), "{files:?}");
+    }
+    // The root project by name.
+    for of in ["rootProject.ext.v", "rootProject.v", "rootProject.ext['v']"] {
+        let app = format!("ext.v = '1.6'\ndependencies {{ implementation \"g:a:${{{of}}}\" }}\n");
+        let files = [
+            ("settings.gradle", "include 'app'\n"),
+            ("build.gradle", "ext.v = '1.4'\nif (x) ext.v = '1.7'"),
+            ("app/build.gradle", app.as_str()),
+        ];
+        let out = run(&files);
+        let d = one(&out, "app/build.gradle", "g:a");
+        assert_eq!(raw(d), Some("1.4 | 1.7"), "{of}");
     }
     // A script that is applied reads its own variables first.
     let files = [

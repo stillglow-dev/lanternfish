@@ -1726,6 +1726,12 @@ fn a_gradle_fact_goes_by_the_configurations_that_count() {
         ),
         // Each of the two is asked for.
         (
+            "testImplementation 'g:a:1.5'\n testAnnotationProcessor 'g:a:1.7'",
+            "",
+            Scope::Test,
+            of(">=1.4"),
+        ),
+        (
             "annotationProcessor 'g:a:1.5'\n testAnnotationProcessor 'g:a:1.7'",
             "",
             Scope::Build,
@@ -1779,7 +1785,15 @@ fn a_gradle_fact_has_no_variable_that_can_change() {
         ("", "", "if (x) ext.v = '1.7'", "v=1.4", open.clone()),
         ("", "", "", "v=1.4", known("1.4")),
         ("", "", "def w = '1.4'\ndef v = w", "", known("1.4")),
-        ("ext.v = '1.7'", "", "", "v=1.4", open.clone()),
+        ("ext.v = '1.7'", "", "", "v=1.4", known("1.4")),
+        ("ext.v = '1.7'", "", "", "", open.clone()),
+        (
+            "",
+            "",
+            "def v = '1.4'\nprintln rootProject.ext.v",
+            "",
+            known("1.4"),
+        ),
         ("ext.v = '1.7'", "", "ext.v = '1.4'", "", known("1.4")),
         (
             "subprojects { ext.v = '1.7' }",
@@ -1816,6 +1830,37 @@ fn a_gradle_fact_has_no_variable_that_can_change() {
             "{root} / {pins} / {app} / {props}"
         );
     }
+    // The property file of the module comes before the root project.
+    let files = [
+        ("build.gradle", "ext.v = '1.7'"),
+        ("gradle.properties", "v=1.6"),
+        ("app/gradle.properties", "v=1.4"),
+        ("app/build.gradle", row),
+    ];
+    assert_eq!(app_fact(&files, Scope::Compile), known("1.4"));
+    // Every project has the file of the root as its own, and that of a
+    // project in between is one that the fact does not read.
+    for (root_file, want) in [("v=1.6", Some(">=1.6")), ("", None)] {
+        let files = vec![
+            ("settings.gradle", "include 'mid', 'mid:app'\n"),
+            ("gradle.properties", root_file),
+            ("mid/gradle.properties", "v=1.4"),
+            ("mid/build.gradle", ""),
+            ("mid/app/build.gradle", row),
+        ];
+        let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", files)];
+        let m = gradle_facts(&spec, "g", "mid/app/build.gradle");
+        let s = build(&m, gfact(&m, "g:a", Role::Direct));
+        assert_eq!(s.value.as_deref(), want, "{root_file}");
+    }
+    let of_root =
+        "ext.v = '1.4'\ndependencies { implementation \"g:a:${rootProject.ext['v']}\" }\n";
+    let files = [
+        ("build.gradle", "ext.v = '1.7'"),
+        ("app/build.gradle", of_root),
+    ];
+    let got = app_fact(&files, Scope::Compile);
+    assert!(got.is_err(), "{got:?}");
     let app = "val vs = mapOf(\"a\" to \"1.4\")\nval a = \"1.7\"\n\
                dependencies { implementation(\"g:a:${vs[\"a\"]}\") }\n";
     let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", vec![("build.gradle.kts", app)])];

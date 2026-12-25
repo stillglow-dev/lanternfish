@@ -2238,9 +2238,16 @@ impl Scanner<'_> {
         };
         // What another script may have given another value.
         let said = self.env.said;
-        let inherits = !self.vars.contains_key(&key);
+        // The property files of the project itself and of the root come before
+        // its parents.
+        let own_file = self.env.props.iter().any(|(_, _, m)| m.contains_key(&key));
+        let inherits = !self.vars.contains_key(&key) && !own_file;
         let any = key.split_once('.').map(|(map, _)| format!("{map}.*"));
-        if any.is_some_and(|any| self.open.contains(&any))
+        // The root project may have another value than this one.
+        let elsewhere = e.starts_with("rootProject.")
+            && said.is_none_or(|s| s.inherited.contains(&key) || !inherits);
+        if elsewhere
+            || any.is_some_and(|any| self.open.contains(&any))
             || self.open.contains(&key)
             || said.is_some_and(|s| {
                 s.elsewhere.contains(&key) || (inherits && s.inherited.contains(&key))

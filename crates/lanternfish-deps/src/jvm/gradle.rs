@@ -2666,6 +2666,9 @@ struct Crosser {
 /// Most scripts that are read for one project.
 const MAX_REACHED: usize = 64;
 
+/// Most projects around one that are looked at.
+const MAX_PARENTS: usize = 32;
+
 /// Most applied scripts and plugins that are looked at for all projects of a
 /// snapshot.
 const MAX_STEPS: usize = 500_000;
@@ -2798,6 +2801,9 @@ struct Gradle<'a> {
     /// Build root -> the projects whose scripts configure others, with those
     /// scripts.
     crossers: HashMap<String, Vec<Crosser>>,
+    /// For each project the scripts that run for it, leaving out what blocks of
+    /// others apply.
+    contexts: Vec<Vec<(usize, bool)>>,
     /// Build root -> properties that some script sets on the root project.
     of_root: HashMap<String, HashMap<String, Values>>,
     /// The script whose statements are read, when it is not the project's own.
@@ -2808,8 +2814,8 @@ struct Gradle<'a> {
     steps: std::cell::Cell<usize>,
     /// Which of its values each variable has, while the ways are followed.
     picks: std::cell::RefCell<Option<Vec<Pick>>>,
-    /// What was last found out of one project.
-    memo: std::cell::RefCell<Memo>,
+    /// What was last found out of one project, and of a root project.
+    memo: [std::cell::RefCell<Memo>; 2],
     props: HashMap<String, HashMap<String, String>>,
     /// Dir -> its `gradle.properties` and the line of each key.
     prop_lines: HashMap<String, (&'a SourceFile, HashMap<String, u32>)>,
@@ -3300,8 +3306,10 @@ impl<'a> Gradle<'a> {
         };
         let mut crossers: HashMap<String, Vec<Crosser>> = HashMap::new();
         let mut of_root: HashMap<String, HashMap<String, Values>> = HashMap::new();
+        let mut contexts = Vec::with_capacity(self.projects.len());
         for (i, p) in self.projects.iter().enumerate() {
             let (scripts, unread) = self.runs_for(p, vec![(p.script, false)]);
+            contexts.push(scripts.clone());
             for sc in scripts.iter().filter_map(|(s, _)| self.scripts.get(*s)) {
                 for (name, values) in &sc.facts.vars.of_root {
                     let all = of_root.entry(p.root.clone()).or_default();
@@ -3317,14 +3325,22 @@ impl<'a> Gradle<'a> {
                 });
             }
         }
-        (self.crossers, self.of_root) = (crossers, of_root);
-        self.memo.replace(Memo::default());
+        (self.crossers, self.of_root, self.contexts) = (crossers, of_root, contexts);
+        self.memo = Default::default();
+    }
+
+    /// Where what is found out of `p` is kept. A project and its root are read
+    /// in turn.
+    fn memo_of(&self, p: &Project) -> &std::cell::RefCell<Memo> {
+        let [others, of_roots] = &self.memo;
+        if p.path == ":" { of_roots } else { others }
     }
 
     /// The scripts that have a say in `p`.
     fn reach_of(&self, p: &Project) -> std::rc::Rc<Reach> {
-        if self.memo.borrow().of == Some(p.script) {
-            return self.memo.borrow().reach.clone();
+        let memo = self.memo_of(p);
+        if memo.borrow().of == Some(p.script) {
+            return memo.borrow().reach.clone();
         }
         // A path can have a variable in it. While the scripts are looked for,
         // it is one of the project's own script or of the root project.
@@ -3333,7 +3349,7 @@ impl<'a> Gradle<'a> {
             cross: None,
             sometimes: false,
         };
-        self.memo.replace(Memo {
+        memo.replace(Memo {
             of: Some(p.script),
             reach: std::rc::Rc::new(Reach {
                 scripts: vec![own],
@@ -3401,7 +3417,7 @@ impl<'a> Gradle<'a> {
             scripts: own.chain(cross).collect(),
             unread,
         });
-        self.memo.replace(Memo {
+        memo.replace(Memo {
             of: Some(p.script),
             reach: reach.clone(),
             values: HashMap::new(),
@@ -3416,11 +3432,12 @@ impl<'a> Gradle<'a> {
         let reach = self.reach_of(p);
         let at = self.at.get().unwrap_or(p.script);
         let key = (at, name.to_string());
-        if let Some(known) = self.memo.borrow().values.get(&key) {
+        let memo = self.memo_of(p);
+        if let Some(known) = memo.borrow().values.get(&key) {
             return known.clone();
         }
         let found = std::rc::Rc::new(self.find_values(p, name, at, &reach));
-        self.memo.borrow_mut().values.insert(key, found.clone());
+        memo.borrow_mut().values.insert(key, found.clone());
         found
     }
 
@@ -3465,21 +3482,32 @@ impl<'a> Gradle<'a> {
         if out.certain {
             return out;
         }
-        let root = (self.crossers.get(&p.root).into_iter().flatten())
-            .find(|c| self.projects.get(c.project).is_some_and(|q| q.path == ":"));
-        let root = root.map_or(&[][..], |c| &c.scripts[..]);
-        for &(s, sometimes) in root {
-            if let Some(vars) = vars(s) {
-                add(&mut out, &vars.shared, sometimes);
+        // The property file of the project itself, and that of the root, which
+        // every project has as its own.
+        let of_dir = |dir: &str| self.props.get(dir).and_then(|m| m.get(name).cloned());
+        let mut property = of_dir(&p.dir).or_else(|| of_dir(&p.root));
+        // Then what the parents have, nearest first.
+        let mut of_parents: Vec<usize> = Vec::new();
+        for i in self.parents(p) {
+            if property.is_some() {
+                break;
             }
+            for &(s, sometimes) in self.contexts.get(i).map_or(&[][..], Vec::as_slice) {
+                of_parents.push(s);
+                if let Some(vars) = vars(s) {
+                    add(&mut out, &vars.shared, sometimes);
+                }
+            }
+            if out.certain {
+                return out;
+            }
+            property = self.projects.get(i).and_then(|q| of_dir(&q.dir));
         }
-        if out.certain {
-            return out;
-        }
-        let property = self
-            .prop_chain(&p.dir, &p.root)
-            .iter()
-            .find_map(|m| m.get(name).cloned());
+        // Of a folder in between that is no project.
+        let property = property.or_else(|| {
+            let chain = self.prop_chain(&p.dir, &p.root);
+            chain.iter().find_map(|m| m.get(name).cloned())
+        });
         if let Some(text) = property {
             let val = Val::Lit {
                 text,
@@ -3491,13 +3519,28 @@ impl<'a> Gradle<'a> {
         } else if out.all.is_empty() {
             // A build that runs has it from somewhere: a script's own
             // variable, read where that is not seen.
-            for s in (reach.scripts.iter().map(|r| r.script)).chain(root.iter().map(|r| r.0)) {
+            for s in (reach.scripts.iter().map(|r| r.script)).chain(of_parents) {
                 if let Some(vars) = vars(s)
                     && add(&mut out, &vars.own, false)
                 {
                     break;
                 }
             }
+        }
+        out
+    }
+
+    /// The projects that `p` is in, nearest first, and last the root.
+    fn parents(&self, p: &Project) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut path = p.path.as_str();
+        while let Some((before, last)) = path.rsplit_once(':') {
+            if last.is_empty() || out.len() == MAX_PARENTS {
+                break;
+            }
+            path = before;
+            let of = if before.is_empty() { ":" } else { before };
+            out.extend(self.by_path.get(&(p.root.clone(), of.to_string())));
         }
         out
     }
@@ -3689,6 +3732,9 @@ impl<'a> Gradle<'a> {
                 let rest = e.get(q + 1..).unwrap_or("");
                 if let Some(end) = rest.find(quote) {
                     let key = rest.get(..end).unwrap_or("");
+                    if e.starts_with("rootProject.") {
+                        return self.resolve_expr(p, &format!("rootProject.{key}"), depth + 1);
+                    }
                     let (v, interp) = self.lookup_var(p, key)?;
                     let (s, bad) = self.expand(p, &v, interp, depth + 1);
                     return bad.is_empty().then_some(s);
@@ -3720,6 +3766,15 @@ impl<'a> Gradle<'a> {
                 }
                 _ => {}
             }
+        }
+        // `rootProject.ext.x` is what the root project has.
+        if let Some(rest) = e.strip_prefix("rootProject.")
+            && let Some(root) = self.root_project(&p.root).filter(|r| r.script != p.script)
+        {
+            let before = self.at.replace(None);
+            let found = self.resolve_expr(root, rest, depth + 1);
+            self.at.set(before);
+            return found;
         }
         let mut chain = e;
         for prefix in ["project.", "rootProject.", "ext.", "extra."] {
@@ -5316,12 +5371,13 @@ fn read<'a>(
         conventions: HashMap::new(),
         by_file: HashMap::new(),
         crossers: HashMap::new(),
+        contexts: Vec::new(),
         of_root: HashMap::new(),
         at: std::cell::Cell::new(None),
         in_path: std::cell::Cell::new(false),
         steps: std::cell::Cell::new(MAX_STEPS),
         picks: std::cell::RefCell::new(None),
-        memo: std::cell::RefCell::new(Memo::default()),
+        memo: Default::default(),
         props: HashMap::new(),
         prop_lines: HashMap::new(),
         catalogs: Vec::new(),
@@ -5520,23 +5576,37 @@ pub(crate) fn said(
 ) -> BTreeMap<String, Said> {
     let (g, _) = read(files, input, &mut Out::new(input.limits));
     let mut left = MAX_BESIDE;
-    let mut inherited: HashMap<&str, std::sync::Arc<BTreeSet<String>>> = HashMap::new();
-    for (root, crossers) in &g.crossers {
-        let of_root = (crossers.iter())
-            .filter(|c| g.projects.get(c.project).is_some_and(|q| q.path == ":"))
-            .flat_map(|c| &c.scripts)
-            .filter_map(|(s, _)| g.scripts.get(*s))
-            .flat_map(|sc| sc.facts.vars.shared.keys().cloned())
-            .collect();
-        inherited.insert(root, std::sync::Arc::new(of_root));
-    }
+    // The projects of one parent inherit the same.
+    let mut inherited: HashMap<usize, std::sync::Arc<BTreeSet<String>>> = HashMap::new();
     let mut out = BTreeMap::new();
     for p in &g.projects {
         let Some(sc) = g.scripts.get(p.script) else {
             continue;
         };
         let mut said = g.said(p, &mut left);
-        if let Some(names) = inherited.get(p.root.as_str()).filter(|_| p.path != ":") {
+        let parents = g.parents(p);
+        if let Some(nearest) = parents.first() {
+            let names = inherited.entry(*nearest).or_insert_with(|| {
+                let mut names = BTreeSet::new();
+                for (i, q) in parents
+                    .iter()
+                    .filter_map(|i| Some((*i, g.projects.get(*i)?)))
+                {
+                    let scripts = g.contexts.get(i).into_iter().flatten();
+                    let vars = scripts.filter_map(|(s, _)| Some(&g.scripts.get(*s)?.facts.vars));
+                    names.extend(vars.flat_map(|v| v.shared.keys().cloned()));
+                    // The file of the root project is read as such.
+                    if q.path != ":" {
+                        names.extend(
+                            g.props
+                                .get(&q.dir)
+                                .into_iter()
+                                .flat_map(|m| m.keys().cloned()),
+                        );
+                    }
+                }
+                std::sync::Arc::new(names)
+            });
             said.inherited = names.clone();
         }
         out.insert(sc.file.path.clone(), said);
