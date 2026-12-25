@@ -71,6 +71,7 @@ use crate::admission::{CancelToken, Class};
 use crate::core::{Core, Ctx, RunOpts, SearchOutcome, Shown};
 use crate::deps::DepsDb;
 use crate::error::{ErrorCode, ToolError};
+use crate::meta::starts::AT_CLAIM;
 use crate::meta::{Envelope, SkipScope, Skipped, Truncation, TruncationReason};
 use crate::principal::Principal;
 use crate::program::{Filter, FilterGroup, Program};
@@ -2747,7 +2748,7 @@ pub fn concise(results: &Value) -> String {
             None => st(r, "repo").to_string(),
         };
         let mut line = format!(
-            "[{}] {} {} {} {at} — {}",
+            "{AT_CLAIM}{}] {} {} {} {at} — {}",
             st(r, "id"),
             st(r, "verdict"),
             st(r, "reason_code"),
@@ -2988,6 +2989,33 @@ mod tests {
 #[cfg(test)]
 mod cut_tests {
     use super::*;
+
+    /// The concise cap holds for the text as shown, where a control
+    /// character takes six bytes: trailing claims become `cap`.
+    #[test]
+    fn cap_measures_the_text_as_shown() {
+        let one = ClaimOut {
+            id: "a".into(),
+            kind: "contains".into(),
+            repo: "h/a".into(),
+            ref_name: None,
+            verdict: "supported",
+            reason_code: "found",
+            reason: "r".into(),
+            evidence: vec!["\u{7f}".repeat(400)],
+            cite_check: None,
+            better_cite: None,
+            qualifiers: None,
+        };
+        let mut claims = vec![one; MAX_CLAIMS];
+        let text = |c: &[ClaimOut]| concise(&serde_json::to_value(c).unwrap());
+        assert!(text(&claims).len() > MAX_CONCISE_BYTES);
+        assert!(text(&claims).replace("U+007F", "x").len() < MAX_CONCISE_BYTES);
+        assert!(cap(&mut claims, true, 0));
+        assert!(text(&claims).len() <= MAX_CONCISE_BYTES);
+        assert_eq!(claims[0].reason_code, "found");
+        assert_eq!(claims[MAX_CLAIMS - 1].reason_code, "cap");
+    }
 
     #[test]
     fn both_cuts_are_named() {

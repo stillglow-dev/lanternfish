@@ -49,6 +49,7 @@ use crate::deps_union::{
     PYPI_OTHER, PYPI_REQ, VERSION_CARRIERS, bounded, esc, quote, short_or_generic,
 };
 use crate::error::ToolError;
+use crate::meta::starts::AT_OMITTED;
 use crate::meta::{Envelope, Truncation, TruncationReason, one_line_json};
 use crate::principal::Principal;
 
@@ -481,7 +482,7 @@ pub fn text(fu: &Value) -> String {
     let omitted = fu["omitted"].as_u64().unwrap_or(0);
     if omitted > 0 {
         out.push(format!(
-            "({omitted} of {} searches not listed: the list is capped)",
+            "{AT_OMITTED}{omitted} of {} searches not listed: the list is capped)",
             fu["calls_total"].as_u64().unwrap_or(0)
         ));
     }

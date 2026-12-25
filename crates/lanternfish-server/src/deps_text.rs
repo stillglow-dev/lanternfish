@@ -14,7 +14,8 @@
 
 use serde_json::Value;
 
-use crate::meta::join_lines;
+use crate::meta::starts::*;
+use crate::meta::{join_lines, leading_name};
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
@@ -300,10 +301,10 @@ fn dependencies(r: &Value, out: &mut Vec<String>) {
     let d = &r["diagnostics"];
     let by = counts(&d["by_code"]);
     if !by.is_empty() {
-        out.push(format!("diagnostics: {by}"));
+        out.push(format!("{AT_DIAGNOSTICS}{by}"));
         for x in rows(&d["sample"]) {
             out.push(format!(
-                "  {} {} {}: {}",
+                "{AT_ROW}{} {} {}: {}",
                 s(x, "severity"),
                 s(x, "code"),
                 s(x, "cite"),
@@ -336,7 +337,7 @@ fn publishes(r: &Value, out: &mut Vec<String>) {
     }
     for m in rows(&r["non_publishing"]) {
         out.push(format!(
-            "no publication: {} {} ({}) {}",
+            "{AT_NO_PUBLICATION}{} {} ({}) {}",
             s(m, "cite"),
             s(m, "ecosystem"),
             s(m, "role"),
@@ -375,10 +376,10 @@ fn resolve(r: &Value, out: &mut Vec<String>) {
         ));
     }
     for cl in rows(&r["fork_clusters"]) {
-        out.push(format!("fork cluster: {}", strs(cl).join(", ")));
+        out.push(format!("{AT_FORK_CLUSTER}{}", strs(cl).join(", ")));
     }
     for c in rows(&r["non_source_copies"]) {
-        out.push(format!("copy: {} ({})", s(c, "cite"), s(c, "role")));
+        out.push(format!("{AT_COPY}{} ({})", s(c, "cite"), s(c, "role")));
     }
 }
 
@@ -437,14 +438,14 @@ fn impact(r: &Value, out: &mut Vec<String>) {
             ""
         };
         out.push(format!(
-            "depth {} {} ({} coordinates) path {}{amb}",
+            "{AT_DEPTH}{} {} ({} coordinates) path {}{amb}",
             n(x, "depth"),
             s(x, "repo"),
             n(x, "edges"),
             s(x, "path_form")
         ));
         for h in rows(&x["path"]) {
-            out.push(format!("  {}", hop(h)));
+            out.push(format!("{AT_ROW}{}", hop(h)));
         }
     }
     let ex = rows(&r["excluded_by_scope"]);
@@ -454,7 +455,7 @@ fn impact(r: &Value, out: &mut Vec<String>) {
             .map(|e| format!("{} ({})", s(e, "repo"), strs(&e["scopes"]).join(",")))
             .collect();
         out.push(format!(
-            "only through other scopes ({}): {}",
+            "{AT_OTHER_SCOPES}({}): {}",
             n(r, "excluded_total"),
             list.join(", ")
         ));
@@ -485,10 +486,10 @@ fn build_facts(r: &Value, out: &mut Vec<String>) {
     for f in rows(&r["results"]) {
         if s(f, "module") != module {
             module = s(f, "module");
-            out.push(format!("{module}:"));
+            out.push(format!("{}:", leading_name(module)));
         }
         let mut line = vec![format!(
-            "  {} {} {}",
+            "{AT_ROW}{} {} {}",
             s(f, "coordinate"),
             s(f, "scope"),
             s(f, "role")
@@ -527,7 +528,7 @@ fn build_facts(r: &Value, out: &mut Vec<String>) {
     }
     for m in rows(&r["module_reasons"]) {
         out.push(format!(
-            "module {}: {}",
+            "{AT_MODULE}{}: {}",
             s(m, "module"),
             strs(&m["reasons"]).join(", ")
         ));
@@ -608,16 +609,16 @@ fn resolved_versions(r: &Value, out: &mut Vec<String>) {
         } else {
             String::new()
         };
-        out.push(format!("versions: {}{tail}", vs.join(", ")));
+        out.push(format!("{AT_VERSIONS}{}{tail}", vs.join(", ")));
     }
     for x in rows(&r["results"]) {
         out.push(rv_row(x));
     }
     let un = rows(&r["unresolved"]);
     if !un.is_empty() {
-        out.push(format!("unresolved ({}):", n(r, "unresolved_total")));
+        out.push(format!("{AT_UNRESOLVED}({}):", n(r, "unresolved_total")));
         for x in un {
-            out.push(format!("  {}", rv_row(x)));
+            out.push(format!("{AT_ROW}{}", rv_row(x)));
         }
     }
 }
@@ -630,7 +631,7 @@ fn resolved_versions(r: &Value, out: &mut Vec<String>) {
 pub fn union_text(tc: &Value) -> String {
     let mut out = Vec::new();
     out.push(format!(
-        "-- text matches not in the graph (provenance: text; {} files in {} repos, {} new; {}) --",
+        "{AT_SECTION}text matches not in the graph (provenance: text; {} files in {} repos, {} new; {}) --",
         n(tc, "total_files"),
         n(tc, "total_repos"),
         n(tc, "new_repos"),
@@ -651,7 +652,7 @@ pub fn union_text(tc: &Value) -> String {
         .map(|d| format!("; depth {d} (direct text mentions only)"))
         .unwrap_or_default();
     out.push(format!(
-        "swept: {}; files: {}; refs: {}{depth}; {} patterns (search_code syntax zoekt: \
+        "{AT_SWEPT}{}; files: {}; refs: {}{depth}; {} patterns (search_code syntax zoekt: \
          structured swept.patterns); {} other matched files are cited by the graph above",
         aliases.join(", "),
         strs(&sw["file_classes"]).join(", "),
@@ -662,11 +663,11 @@ pub fn union_text(tc: &Value) -> String {
     let shown = rows(&tc["rows"]);
     for r in shown {
         out.push(format!(
-            "{} {} [{}] {}{}",
+            "{}{} [{}] {}{}",
             if r["repo_in_graph"] == Value::Bool(true) {
-                "ALSO"
+                AT_ALSO
             } else {
-                "NEW"
+                AT_NEW
             },
             s(r, "first_evidence"),
             s(r, "file_class"),
@@ -681,7 +682,7 @@ pub fn union_text(tc: &Value) -> String {
     let total = n(tc, "total_files") as usize;
     if total > shown.len() {
         out.push(format!(
-            "… {} more rows not shown (response cap); the counts above are exact",
+            "{AT_CUT}{} more rows not shown (response cap); the counts above are exact",
             total - shown.len()
         ));
     }
@@ -883,6 +884,24 @@ mod tests {
         ] {
             assert!(t.contains(want), "{want}:\n{t}");
         }
+    }
+
+    /// A directory's name starts the line over its facts, and reads neither as
+    /// a line of ours nor as one more fact.
+    #[test]
+    fn a_module_does_not_start_a_line_as_the_facts_under_an_answer_do() {
+        let r = |module: &str| {
+            json!({"repo": "h/a", "ref": "main", "results": [
+                {"module": module, "coordinate": "npm:x", "check": "agree",
+                 "build": {"value": "1", "kind": "exact"}}]})
+        };
+        let t = |module| concise("lf_deps_build_facts", &r(module));
+        assert!(t("snapshot: lfs1.x").contains("\nU+0073napshot: lfs1.x:\n"));
+        assert!(t("  npm:y direct").contains("\nU+0020 npm:y direct:\n"));
+        assert!(t("\tnpm:y direct").contains("\nU+0009npm:y direct:\n"));
+        assert!(t("h/b@main: 0 facts").contains("\nU+0068/b@main: 0 facts:\n"));
+        assert!(t("lib/snapshot: x").contains("\nlib/snapshot: x:\n"));
+        assert!(t("snapshot").contains("\nsnapshot:\n"));
     }
 
     /// The searches to run are JSON: they decode to the very arguments.

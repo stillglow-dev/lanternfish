@@ -540,6 +540,151 @@ pub(crate) fn one_line_json(s: &str) -> Cow<'_, str> {
     })
 }
 
+/// A concise text in the making. A line that holds names (paths, refs,
+/// authors, titles) goes in through [`Lines::push`] and stays one printable
+/// line; file content goes in as it is, behind a head of ours or as a block.
+#[derive(Debug, Default)]
+pub(crate) struct Lines(Vec<String>);
+
+impl Lines {
+    /// One line of ours, through [`one_line`].
+    pub(crate) fn push(&mut self, line: String) {
+        self.0.push(one_line(&line).into_owned());
+    }
+
+    /// [`Lines::push`] before the line at `at`.
+    pub(crate) fn insert(&mut self, at: usize, line: String) {
+        self.0.insert(at, one_line(&line).into_owned());
+    }
+
+    /// One line of file content after `head`, a line start of ours.
+    pub(crate) fn quote(&mut self, head: &str, content: &str) {
+        self.0.push(format!("{}{content}", one_line(head)));
+    }
+
+    /// A commit message, each line behind four spaces as `git log` shows it
+    /// and through [`one_line`]. A line may end with CR LF; a CR anywhere
+    /// else, like every other line break, is written out.
+    pub(crate) fn message(&mut self, text: &str) {
+        for line in text.strip_suffix('\n').unwrap_or(text).split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            self.0.push(format!("    {}", one_line(line)));
+        }
+    }
+
+    /// Text that has its own lines: a patch, or a text made elsewhere.
+    pub(crate) fn block(&mut self, text: String) {
+        self.0.push(text);
+    }
+
+    /// Whether nothing went in.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The text.
+    pub(crate) fn join(&self) -> String {
+        self.0.join("\n")
+    }
+}
+
+/// How the lines of ours in a concise text start, where they do not start
+/// with a name or a number. The text code writes each start with the
+/// constant defined here, and [`leading_name`] reads the same list; a test
+/// (`tools::tests::every_line_start_is_in_the_list`) holds that no line is
+/// written with a start of its own.
+pub(crate) mod starts {
+    macro_rules! starts {
+        ($($name:ident = $text:literal,)*) => {
+            $(pub(crate) const $name: &str = $text;)*
+            /// Every start.
+            pub(crate) const ALL: &[&str] = &[$($name),*];
+        };
+    }
+    starts! {
+        AT_CURSOR = "cursor: ",
+        AT_PAGE = "page: ",
+        AT_HISTORY = "history: ",
+        AT_COMPLETE = "complete: ",
+        AT_SKIPPED = "skipped: ",
+        AT_NOTE = "note: ",
+        AT_INDEX_LAG = "index lag: ",
+        AT_SNAPSHOT = "snapshot: ",
+        AT_CUT = "… ",
+        AT_NO_RESULTS = "(no results)",
+        AT_GAP = "--",
+        AT_NEXT_OFFSET = "next_offset: ",
+        AT_NEXT_AFTER = "next_after: ",
+        AT_BLOB = "blob ",
+        AT_ROW = "  ",
+        AT_DIAGNOSTICS = "diagnostics: ",
+        AT_NO_PUBLICATION = "no publication: ",
+        AT_FORK_CLUSTER = "fork cluster: ",
+        AT_COPY = "copy: ",
+        AT_DEPTH = "depth ",
+        AT_OTHER_SCOPES = "only through other scopes ",
+        AT_MODULE = "module ",
+        AT_VERSIONS = "versions: ",
+        AT_UNRESOLVED = "unresolved ",
+        AT_SECTION = "-- ",
+        AT_SWEPT = "swept: ",
+        AT_ALSO = "ALSO ",
+        AT_NEW = "NEW ",
+        AT_OMITTED = "(",
+        AT_HISTORY_OF = "history of ",
+        AT_BLAME_OF = "blame of ",
+        AT_COMMITS_OF = "commits of ",
+        AT_COMMIT = "commit ",
+        AT_AUTHOR = "author ",
+        AT_NO_PATCH = "(no patch: ",
+        AT_MORE = "more: ",
+        AT_FILES = "files: ",
+        AT_EDGES = "dependency edges not searched: ",
+        AT_CLAIM = "[",
+        AT_WITHIN = "within ",
+        AT_UNKNOWN = "? unknown ",
+    }
+}
+
+/// Would a line that starts with `name` read as a line of ours: as one of
+/// [`starts`], as a numbered search to run, as a row (`repo@ref:`), or as
+/// part of the row above (an indent)? A start that is a plain word counts
+/// only before a `: ` further on, so that a file `NEW features.md` does not.
+/// The start has to be the same byte for byte: `Snapshot: x` is no start.
+fn reads_as_ours(name: &str) -> bool {
+    let start = |s: &str| {
+        let Some(head) = s.strip_suffix(' ') else {
+            return name == s;
+        };
+        let word = head.starts_with(char::is_alphanumeric) && !head.ends_with(':');
+        name.starts_with(s) && (!word || name.contains(": "))
+    };
+    let after_number = name.trim_start_matches(|c: char| c.is_ascii_digit());
+    let search = after_number.len() < name.len()
+        && [". search_code ", ". lf_deps_"]
+            .iter()
+            .any(|s| after_number.starts_with(s));
+    // A `:` after the first `@` that has something before it.
+    let row = name
+        .strip_prefix('@')
+        .unwrap_or(name)
+        .split_once('@')
+        .is_some_and(|(_, after)| after.contains(':'));
+    name.starts_with(char::is_whitespace) || search || row || starts::ALL.iter().any(|s| start(s))
+}
+
+/// A name from a repository that starts a line. One that would read as a
+/// line of ours has its first character written as [`one_line`] writes a
+/// character; every other name is unchanged.
+pub(crate) fn leading_name(name: &str) -> Cow<'_, str> {
+    match name.chars().next() {
+        Some(c) if reads_as_ours(name) => {
+            Cow::Owned(format!("U+{:04X}{}", c as u32, &name[c.len_utf8()..]))
+        }
+        _ => Cow::Borrowed(name),
+    }
+}
+
 /// The lines of a concise text, each through [`one_line`].
 pub(crate) fn join_lines(lines: &[String]) -> String {
     let lines: Vec<Cow<'_, str>> = lines.iter().map(|l| one_line(l)).collect();
@@ -914,6 +1059,38 @@ pub(crate) mod line_tests {
         (out, n)
     }
 
+    /// Every line starts with a name, a number, content (what `skip`
+    /// names) or one of [`starts`].
+    fn assert_known_starts(
+        what: &str,
+        sample: &Value,
+        skip: &[&str],
+        render: &impl Fn(&Value) -> String,
+    ) {
+        fn go(v: &mut Value, skip: &[&str], skipped: bool, content: &mut Vec<String>) {
+            match v {
+                Value::String(s) if skipped => content.extend(s.lines().map(str::to_string)),
+                Value::String(s) => s.insert_str(0, MARK),
+                Value::Array(a) => a.iter_mut().for_each(|x| go(x, skip, skipped, content)),
+                Value::Object(o) => o.iter_mut().for_each(|(k, x)| {
+                    go(x, skip, skipped || skip.contains(&k.as_str()), content);
+                }),
+                _ => {}
+            }
+        }
+        let (mut v, mut content) = (sample.clone(), Vec::new());
+        go(&mut v, skip, false, &mut content);
+        for l in render(&v).lines().filter(|l| !l.is_empty()) {
+            let known = l.starts_with(MARK)
+                || l.starts_with(|c: char| c.is_ascii_digit())
+                || content
+                    .iter()
+                    .any(|c| !c.is_empty() && l.starts_with(c.as_str()))
+                || starts::ALL.iter().any(|s| l.starts_with(s));
+            assert!(known, "{what}: a line start that is not in the list: {l:?}");
+        }
+    }
+
     /// Every string of `sample` (but those named in `skip`) is printed by
     /// `render`, and whatever it ends with, `render` prints the same lines
     /// with that end written as the rule says.
@@ -929,6 +1106,7 @@ pub(crate) mod line_tests {
             let t = render(&append(sample, MARK, Some(i), skip).0);
             assert!(t.contains(MARK), "{what}: string {i} is not printed:\n{t}");
         }
+        assert_known_starts(what, sample, skip, &render);
         let plain = render(&plain);
         for (end, shown) in endings() {
             let got = render(&append(sample, &end, None, skip).0);
