@@ -1000,7 +1000,7 @@ struct Effective<'a> {
     /// stand above it, and everything that comes later does not. (One that
     /// writes the name with a property does not stand above a parent, see
     /// [`written_twice`]. That a parent which is not here writes it so,
-    /// nothing says.)
+    /// nothing says.) The same goes for a dependency.
     open: Option<String>,
     /// The entries whose name is not known, and what it hangs on.
     vague: Vec<(Vague, String)>,
@@ -1235,6 +1235,30 @@ fn written_twice<'a>(
     }
     let twice = seen.into_iter().filter(|(_, t)| t.names && t.versions);
     twice.map(|(k, _)| k).collect()
+}
+
+/// Whether the text `s`, as it is written, can be `of`: a property in it can
+/// be anything.
+pub(crate) fn can_stand_for(s: &str, of: &str) -> bool {
+    step(1 + of.len());
+    let mut parts = s.split("${").enumerate().map(|(i, part)| match i {
+        0 => part,
+        _ => part.split_once('}').map_or("", |(_, rest)| rest),
+    });
+    let Some(mut left) = parts.next().and_then(|p| of.strip_prefix(p)) else {
+        return false;
+    };
+    let rest: Vec<&str> = parts.collect();
+    let Some((last, between)) = rest.split_last() else {
+        return left.is_empty();
+    };
+    for part in between {
+        match left.find(part) {
+            Some(at) => left = left.get(at + part.len()..).unwrap_or(""),
+            None => return false,
+        }
+    }
+    left.ends_with(last)
 }
 
 /// Mark the imports that a profile which can be active replaces by another
@@ -2368,6 +2392,24 @@ pub(crate) fn extract(
             |q| &q.deps,
             |s| eff.expand(s, p, None, max).value,
         );
+        // Dependencies whose name is not known: each can be one for the same
+        // package.
+        let active = |q: &PomModel, d: &RawDep| {
+            let of = d.profile.and_then(|i| q.profiles.get(i));
+            of.is_none_or(|x| is_auto(x, eff.config))
+        };
+        let nameless = chain.links.iter().flat_map(|(_, q)| {
+            let all = q.deps.iter().filter(move |d| active(q, d));
+            all.filter_map(|d| Some((d.group.as_ref()?, d.artifact.as_ref()?, &d.version)))
+        });
+        let nameless = nameless.filter(|(g, a, _)| {
+            step(1);
+            [g, a].iter().any(|s| {
+                let open = || eff.expand(s, p, None, max).value.contains("${");
+                s.contains("${") && (open() || eff.doubt(s, p, None).is_some())
+            })
+        });
+        let nameless: Vec<_> = nameless.take(MAX_VAGUE + 1).collect();
         let mut gated: HashMap<(usize, ManagedKey), &String> = HashMap::new();
         // The last profile that can be active and manages it.
         let mut last_managed: HashMap<ManagedKey, (usize, &String)> = HashMap::new();
@@ -2382,6 +2424,18 @@ pub(crate) fn extract(
                     last_managed.insert(key.clone(), (i, v));
                 }
                 gated.insert((i, key), v);
+            }
+        }
+        // The build plugins that the POM has with two versions: Maven merges
+        // them, and one counts.
+        let mut plugins: HashMap<(String, String), (&String, bool)> = HashMap::new();
+        for d in p.plugins.iter().filter(|d| active(p, d)) {
+            step(1);
+            if let (Some(g), Some(a), Some(v)) = (&d.group, &d.artifact, &d.version) {
+                let name = |s: &str| eff.expand(s, p, d.profile, max).value;
+                let first = plugins.entry((name(g), name(a)));
+                let first = first.or_insert((v, false));
+                first.1 |= first.0 != v;
             }
         }
         let mut imports = Vec::new();
@@ -2403,15 +2457,22 @@ pub(crate) fn extract(
                 note.into(),
             );
         }
+        let twice_there = |d: &RawDep| {
+            let name = |s: &str| eff.expand(s, p, d.profile, max).value;
+            let (Some(g), Some(a)) = (&d.group, &d.artifact) else {
+                return false;
+            };
+            active(p, d) && plugins.get(&(name(g), name(a))).is_some_and(|x| x.1)
+        };
         let rows = p
             .deps
             .iter()
-            .map(|d| (d, false))
-            .chain(imports.into_iter().map(|d| (d, false)))
-            .chain(p.plugins.iter().map(|d| (d, true)))
-            .chain(p.plugin_deps.iter().map(|d| (d, true)))
-            .chain(p.report_plugins.iter().map(|d| (d, true)));
-        for (d, plugin) in rows {
+            .map(|d| (d, false, false))
+            .chain(imports.into_iter().map(|d| (d, false, false)))
+            .chain(p.plugins.iter().map(|d| (d, true, twice_there(d))))
+            .chain(p.plugin_deps.iter().map(|d| (d, true, false)))
+            .chain(p.report_plugins.iter().map(|d| (d, true, false)));
+        for (d, plugin, twice_there) in rows {
             let (Some(rg), Some(ra)) = (&d.group, &d.artifact) else {
                 out.diag(
                     at(f, d.line),
@@ -2524,6 +2585,25 @@ pub(crate) fn extract(
                 if twice.contains(&(g.value.clone(), a.value.clone(), kind)) {
                     doubt_of = Some("a second declaration".into());
                 }
+            }
+            if !plugin && doubt_of.is_none() {
+                let mut all = nameless.iter().take(MAX_VAGUE);
+                let other = all.find(|(x, y, v)| {
+                    (*x, *y) != (rg, ra)
+                        && **v != d.version
+                        && can_stand_for(x, &g.value)
+                        && can_stand_for(y, &a.value)
+                });
+                let other = other.or(nameless.get(MAX_VAGUE));
+                doubt_of = other.map(|(x, y, _)| format!("the dependency {x}:{y}"));
+            }
+            if twice_there {
+                doubt_of = Some("a second declaration".into());
+            }
+            // A parent that is not here can declare the same and write the
+            // name in another way.
+            if !plugin && [rg, ra].iter().any(|s| s.contains("${")) {
+                doubt_of = doubt_of.or_else(|| chain.open());
             }
             let (version, source) = match &d.version {
                 Some(v) => (Some(v.clone()), DepSource::Declared),

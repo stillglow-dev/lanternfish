@@ -403,7 +403,8 @@ fn maven_interpolation_management_scopes_and_internal_links() {
     assert_eq!(shaded.source, DepSource::BomManaged);
     assert_eq!(raw(shaded), Some("9.9"));
 
-    // Property in groupId from the parent; range kept and parsed.
+    // Property in groupId from the parent. The parent above that is not here and
+    // can declare the same package, so the version is not certain.
     let lib = one(&out, "core/pom.xml", "com.lib:lib");
     assert_eq!(lib.raw_name, "${lib.group}:lib");
     assert_eq!(lib.scope, Scope::Provided);
@@ -411,7 +412,7 @@ fn maven_interpolation_management_scopes_and_internal_links() {
         lib.constraint,
         Some(Constraint {
             raw: "[1.0,2.0)".into(),
-            parsed: true
+            parsed: false
         })
     );
     assert_eq!(

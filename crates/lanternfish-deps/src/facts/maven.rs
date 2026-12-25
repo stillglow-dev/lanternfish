@@ -34,7 +34,10 @@
 //!   an entry that a profile declares again. What else the profiles of
 //!   parents and BOMs add is not applied; their sources carry the note
 //!   `profiles_ignored`. An entry that a section has twice, with two
-//!   versions, is `unresolved(declared_twice)`.
+//!   versions, is `unresolved(declared_twice)`. So is one that the chain
+//!   writes in two ways (`${g}:b` beside `org.ex:b`). An entry whose name has
+//!   a property hangs on the parents of other repositories, which can write
+//!   the name out: it is as unknown as the first one that is not visible.
 //! - **Management key**: `groupId:artifactId` plus a non-default `type` /
 //!   `classifier` (a `test-jar` entry never manages the jar); such a managed
 //!   fact's condition names the variant (`type:test-jar`).
@@ -50,11 +53,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{
-    CAP_SENTINEL, Candidate, Cite, Combine, Fact, Hop, MAX_HOPS, MAX_PUBLISHERS, MAX_SOURCES,
-    MAX_SOURCES_TOTAL, MAX_WORLDS, ModuleFacts, PUBLISHER_CAP, Publisher, Role, Slot, Source,
-    SourceKind, ValueKind,
+    CAP_SENTINEL, Candidate, Cite, Combine, DECLARED_TWICE, Fact, Hop, MAX_HOPS, MAX_PUBLISHERS,
+    MAX_SOURCES, MAX_SOURCES_TOTAL, MAX_WORLDS, ModuleFacts, PUBLISHER_CAP, Publisher, Role, Slot,
+    Source, SourceKind, ValueKind,
 };
-use crate::jvm::{can_be_active, java_lines, join, maven_scope, version_constraint, xml};
+use crate::jvm::{
+    can_be_active, can_stand_for, java_lines, join, maven_scope, version_constraint, xml,
+};
 use crate::model::{Ecosystem, Scope, SnapshotId};
 use crate::parser::{Limits, SourceFile, basename, dirname};
 use crate::version::{Version, parse_range};
@@ -295,7 +300,7 @@ impl Auto {
         let own = p.profiles.iter().position(|(id, _, _)| id == of)?;
         let key = (at, name, variant);
         if self.twice_in.contains(&(own, key.clone())) {
-            return Some("declared_twice".into());
+            return Some(DECLARED_TWICE.into());
         }
         let all = self.entries.get(&key)?.iter();
         let mut later = all.filter(|(k, _, v)| *k > own && *v != e.version);
@@ -307,7 +312,7 @@ impl Auto {
     fn entry(&self, at: At, e: &Entry) -> Option<String> {
         let key = (at, e.raw_name(), e.variant());
         if self.twice.contains(&key) {
-            return Some("declared_twice".into());
+            return Some(DECLARED_TWICE.into());
         }
         self.profile_of(at, e)
     }
@@ -1225,13 +1230,14 @@ struct Written {
     names: bool,
     /// Another one has another version.
     versions: bool,
-    /// The sources of all.
-    seqs: Vec<u32>,
+    /// The first link up to which both are so.
+    upto: Option<usize>,
 }
 
 impl Twice {
-    /// `gated`: it is in a profile that can be active.
-    fn add(&mut self, name: String, e: &Entry, seq: u32, gated: bool) {
+    /// `link`: where the entry is. `gated`: it is in a profile that can be
+    /// active.
+    fn add(&mut self, name: String, e: &Entry, link: usize, gated: bool) {
         let raw = (e.raw_name(), e.variant());
         if self.settled.contains(&raw) {
             return;
@@ -1242,12 +1248,12 @@ impl Twice {
             version: e.version.clone(),
             names: false,
             versions: false,
-            seqs: Vec::new(),
+            upto: None,
         });
         of.names |= of.name != raw.0;
         of.versions |= of.version != e.version;
-        if of.seqs.last() != Some(&seq) {
-            of.seqs.push(seq);
+        if of.names && of.versions {
+            of.upto.get_or_insert(link);
         }
         if !gated {
             self.own.push(raw);
@@ -1259,11 +1265,36 @@ impl Twice {
     }
 
     /// The names that are written in two ways, with other versions, and the
-    /// sources of their entries.
-    fn clashes(self) -> impl Iterator<Item = (Named, Vec<u32>)> {
-        let all = self.seen.into_iter().filter(|(_, x)| x.names && x.versions);
-        all.map(|(name, x)| (name, x.seqs))
+    /// link up to which that is so.
+    fn clashes(self) -> HashMap<Named, usize> {
+        let all = self.seen.into_iter();
+        all.filter_map(|(name, x)| Some((name, x.upto?))).collect()
     }
+}
+
+/// What the rest of a chain can make of its entries: see [`Builder::above`].
+#[derive(Default)]
+struct Clashes<'p> {
+    /// The names that are written in two ways, with other versions, and the
+    /// link up to which that is so.
+    names: HashMap<Named, usize>,
+    /// Dependencies whose name is not known, and the link of each: one can
+    /// be for the same package. [`MAX_VAGUE`] and one more at most.
+    nameless: Vec<(&'p Entry, usize)>,
+}
+
+/// What stands above one entry and can give it another version.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Above {
+    /// It is so whoever asks.
+    twice: bool,
+    /// See [`Candidate::unless`].
+    unless: Vec<(u32, u32)>,
+    /// The parents of other repositories, which can write its name in another
+    /// way.
+    needs: Vec<(u32, u32)>,
+    /// The parent that is not here and can do so.
+    unknown: Option<u32>,
 }
 
 /// The entries `of` the POM `p` and of its profiles that can be active, and
@@ -1281,6 +1312,13 @@ fn with_profiles<'p>(
 fn is_computed(e: &Entry) -> bool {
     let of = [&e.group, &e.artifact].into_iter().flatten();
     of.into_iter().any(|s| s.contains("${"))
+}
+
+/// The publishers that the unit itself is read from.
+fn owners(unit: &Unit) -> Vec<(u32, u32)> {
+    let mut own = unit.under.clone();
+    own.extend(unit.tag);
+    own
 }
 
 struct Builder<'c, 'a> {
@@ -2065,15 +2103,128 @@ impl Builder<'_, '_> {
         None
     }
 
-    /// Mark what another entry can stand for too: one whose name is not
-    /// known, or one that writes the same name in another way. Maven merges
-    /// the entries of a parent and a child as they are written, and of two
-    /// for one name the last counts, which can be that of the parent.
+    /// What the POMs of `path` write in two ways in the lists that `of` gives.
+    /// `deps`: these are dependencies.
+    fn clashes<'s>(
+        &'s self,
+        unit: &Unit,
+        path: &ChainPath,
+        of: impl Fn(&'s Section) -> &'s [Entry] + Copy + 's,
+        deps: bool,
+    ) -> Clashes<'s> {
+        let mut out = Clashes::default();
+        let poms = || path.links.iter().map(|l| self.c.pom(l.pom));
+        let any = |p: &'s Pom| with_profiles(p, of).any(|(e, _)| is_computed(e));
+        if !poms().flatten().any(any) {
+            return out;
+        }
+        let mut written = Twice::default();
+        let mut own = owners(unit);
+        for (d, (link, p)) in path.links.iter().zip(poms()).enumerate() {
+            own.extend(link.tag);
+            let Some(p) = p else { continue };
+            for (e, gated) in with_profiles(p, of) {
+                crate::work::step(1);
+                if self.scope_of(e, path, d, unit, &[], &own) == Scope::Import {
+                    continue;
+                }
+                match self.name_of(e, path, d, unit, &[], &own) {
+                    Some((name, true)) => written.add(name, e, d, gated),
+                    Some((_, false)) if deps && out.nameless.len() <= MAX_VAGUE => {
+                        out.nameless.push((e, d));
+                    }
+                    _ => {}
+                }
+            }
+            written.end_of_pom();
+        }
+        out.names = written.clashes();
+        out
+    }
+
+    /// What stands above the entry `e` of the link `d` of `path`. Maven merges
+    /// the entries of a parent and a child as they are written, and of two for
+    /// one name the last counts, which can be that of the parent. `own`: the
+    /// publishers that the entry has anyway.
+    fn above(
+        &self,
+        path: &ChainPath,
+        d: usize,
+        e: &Entry,
+        name: &str,
+        clashes: &Clashes<'_>,
+        own: &[(u32, u32)],
+    ) -> Above {
+        let mut out = Above::default();
+        let tags = |to: usize| -> Vec<(u32, u32)> {
+            let links = path.links.iter().take(to + 1).filter_map(|l| l.tag);
+            links.filter(|t| !own.contains(t)).collect()
+        };
+        let clash = clashes.names.get(&(name.to_string(), e.variant()));
+        let clash = clash.copied().filter(|&to| to >= d);
+        let (g, a) = name.split_once(':').unwrap_or((name, ""));
+        let mut nameless = clashes.nameless.iter().enumerate();
+        let nameless = nameless.find(|(k, (x, at))| {
+            let of =
+                |s: &Option<String>, of: &str| s.as_deref().is_some_and(|s| can_stand_for(s, of));
+            *k >= MAX_VAGUE
+                // One nearer to the module replaces what is written alike.
+                || ((x.raw_name() != e.raw_name() || *at < d)
+                    && x.version != e.version
+                    && of(&x.group, g)
+                    && of(&x.artifact, a))
+        });
+        let nameless = nameless.map(|(_, (_, to))| d.max(*to));
+        if let Some(to) = clash.into_iter().chain(nameless).min() {
+            crate::work::step(path.links.len());
+            out.unless = tags(to);
+            out.twice = out.unless.is_empty();
+        }
+        // Nothing says how a parent that is not here writes a name.
+        if !out.twice && is_computed(e) {
+            crate::work::step(path.links.len());
+            out.needs = tags(path.links.len());
+            match path.end {
+                End::Root => {}
+                End::Unknown(seq) => out.unknown = Some(seq),
+                End::Capped => out.twice = out.needs.is_empty() && out.unless.is_empty(),
+            }
+        }
+        out
+    }
+
+    /// Say of `cands` what `above` can make of them.
+    fn under(&self, above: &Above, cands: &mut [Candidate]) {
+        if above.twice {
+            depends(cands, DECLARED_TWICE);
+            return;
+        }
+        for c in cands.iter_mut().filter(|c| c.value.is_some()) {
+            if let Some(s) = above.unknown.and_then(|seq| self.sources.get(seq as usize)) {
+                let mut unknown = s.unknown_candidate(c.slot, c.rank);
+                unknown.tie = c.tie;
+                unknown.scope = c.scope;
+                unknown.needs = std::mem::take(&mut c.needs);
+                *c = unknown;
+            }
+            for n in above.needs.iter().rev() {
+                if !c.needs.contains(n) {
+                    c.needs.insert(0, *n);
+                }
+            }
+            // Both are the first ones of one way up: the shorter holds more.
+            let more = !above.unless.is_empty();
+            if more && (c.unless.is_empty() || above.unless.len() < c.unless.len()) {
+                c.unless.clone_from(&above.unless);
+            }
+        }
+    }
+
+    /// Mark what an entry whose name is not known can stand for too.
     ///
     /// Only entries that every principal sees are looked at.
     fn unsettle(&self, units: &[Unit], managed: &mut ManagedCands) {
         let mut vague: Vec<Vague> = Vec::new();
-        let mut clash: Vec<(String, String, u32)> = Vec::new();
         let mut of_module: HashSet<u32> = HashSet::new();
         for unit in units.iter().filter(|u| u.under.is_empty()) {
             let Some(path) = unit.paths.first() else {
@@ -2084,56 +2235,31 @@ impl Builder<'_, '_> {
             if unit.is_module {
                 of_module.extend(local.iter().map(|(_, l)| l.seq));
             }
-            let poms = || {
-                local
-                    .iter()
-                    .filter_map(|(d, l)| Some((*d, *l, self.c.pom(l.pom)?)))
-            };
-            let any = |p: &Pom| with_profiles(p, |s| &s.managed).any(|(e, _)| is_computed(e));
-            if !poms().any(|(_, _, p)| any(p)) {
-                continue;
-            }
-            // Nothing says how a parent of another repository writes a name.
-            let away = path.end != End::Root || path.links.iter().any(|l| l.tag.is_some());
-            let mut written = Twice::default();
-            for (d, link, p) in poms() {
-                for (e, gated) in with_profiles(p, |s| &s.managed) {
+            for (d, link) in local {
+                let Some(p) = self.c.pom(link.pom) else {
+                    continue;
+                };
+                for (e, _) in with_profiles(p, |s| &s.managed) {
                     crate::work::step(1);
                     let (Some(g), Some(a), Some(_)) = (&e.group, &e.artifact, &e.version) else {
                         continue;
                     };
-                    if self.scope_of(e, path, d, unit, &[], &[]) == Scope::Import {
+                    if !is_computed(e) || self.scope_of(e, path, d, unit, &[], &[]) == Scope::Import
+                    {
                         continue;
                     }
                     let known = |s: &str| {
                         let r = self.interp_in(s, path, d, unit, &[]);
                         r.is_known(&[]).then(|| r.value.trim().to_string())
                     };
-                    let (Some(g), Some(a)) = (known(g), known(a)) else {
+                    let (group, artifact) = (known(g), known(a));
+                    if group.is_none() || artifact.is_none() {
                         vague.push(Vague {
-                            group: known(g),
-                            artifact: known(a),
+                            group,
+                            artifact,
                             module: unit.is_module,
                         });
-                        continue;
-                    };
-                    let name = format!("{g}:{a}");
-                    if away && is_computed(e) {
-                        clash.push((name.clone(), e.variant(), link.seq));
                     }
-                    written.add(name, e, link.seq, gated);
-                }
-                written.end_of_pom();
-            }
-            for ((name, variant), seqs) in written.clashes() {
-                let all = seqs.into_iter();
-                clash.extend(all.map(|s| (name.clone(), variant.clone(), s)));
-            }
-        }
-        for (name, variant, seq) in clash {
-            if let Some((_, cands)) = managed.get_mut(&(false, name, variant, None)) {
-                for c in cands.iter_mut().filter(|c| c.rank == seq && c.tie == 0) {
-                    depends(std::slice::from_mut(c), "declared_twice");
                 }
             }
         }
@@ -2162,32 +2288,6 @@ impl Builder<'_, '_> {
                 }
             }
         }
-    }
-
-    /// The dependencies that the POMs of the module write in two ways, with
-    /// other versions.
-    fn declared_twice(&self, units: &[Unit]) -> HashSet<Named> {
-        let mut written = Twice::default();
-        let unit = units.iter().find(|u| u.is_module);
-        let Some((unit, path)) = unit.and_then(|u| Some((u, u.paths.first()?))) else {
-            return HashSet::new();
-        };
-        let local = path.links.iter().take_while(|l| l.tag.is_none());
-        let poms: Vec<&Pom> = local.filter_map(|l| self.c.pom(l.pom)).collect();
-        let any = |p: &Pom| with_profiles(p, |s| &s.deps).any(|(e, _)| is_computed(e));
-        if !poms.iter().any(|p| any(p)) {
-            return HashSet::new();
-        }
-        for (d, p) in poms.into_iter().enumerate() {
-            for (e, gated) in with_profiles(p, |s| &s.deps) {
-                crate::work::step(1);
-                if let Some((name, true)) = self.name_of(e, path, d, unit, &[], &[]) {
-                    written.add(name, e, 0, gated);
-                }
-            }
-            written.end_of_pom();
-        }
-        written.clashes().map(|(name, _)| name).collect()
     }
 
     /// Turn an interpolated version into a candidate.
@@ -2270,6 +2370,7 @@ impl Builder<'_, '_> {
                 reason: reason.clone(),
                 hops: hops.clone(),
                 needs: needs.clone(),
+                unless: Vec::new(),
                 scope: None,
             })
             .collect()
@@ -2291,8 +2392,9 @@ impl Builder<'_, '_> {
             .map(|p| p.path.clone())
             .unwrap_or_default();
         let mut managed: ManagedCands = BTreeMap::new();
-        // (fact, management variant, whether the entry states its scope)
-        let mut direct: Vec<(Fact, String, bool)> = Vec::new();
+        // (fact, management variant, whether the entry states its scope, what
+        // stands above it)
+        let mut direct: Vec<(Fact, (String, bool, Above))> = Vec::new();
         let units = std::mem::take(&mut self.units);
         let module = self.module;
         // The module's profiles that override properties: their values
@@ -2310,11 +2412,13 @@ impl Builder<'_, '_> {
             })
             .unwrap_or_default();
         for unit in &units {
-            let mut own: Vec<(u32, u32)> = unit.under.clone();
-            if let Some(t) = unit.tag {
-                own.push(t);
-            }
+            let own = owners(unit);
             for path in &unit.paths {
+                let of_managed = self.clashes(unit, path, |s| &s.managed, false);
+                let of_deps = match unit.is_module {
+                    true => self.clashes(unit, path, |s| &s.deps, true),
+                    false => Clashes::default(),
+                };
                 // Keys already declared nearer on this path (a child's
                 // dependency replaces the inherited one).
                 let mut declared: HashSet<(bool, String, String)> = HashSet::new();
@@ -2322,10 +2426,9 @@ impl Builder<'_, '_> {
                     let Some(p) = self.c.pom(link.pom) else {
                         continue;
                     };
+                    // A parent is only there with those that lead to it.
                     let mut own_l = own.clone();
-                    if let Some(t) = link.tag {
-                        own_l.push(t);
-                    }
+                    own_l.extend(path.links.iter().take(d + 1).filter_map(|l| l.tag));
                     let (rank, tie) = (link.seq, link.tag.map_or(0, |t| t.1));
                     let mut sections: Vec<(Option<String>, &Section, &[Prop])> =
                         vec![(None, &p.main, &[])];
@@ -2452,6 +2555,14 @@ impl Builder<'_, '_> {
                                     depends(&mut cands, &why);
                                     depends_too(&mut overrides, &why, d == 0);
                                 }
+                                if !plugin && name_ok {
+                                    let of = &of_managed;
+                                    let above = self.above(path, d, e, &name, of, &own_l);
+                                    self.under(&above, &mut cands);
+                                    for (_, o) in &mut overrides {
+                                        self.under(&above, o);
+                                    }
+                                }
                                 let variant = if plugin { String::new() } else { e.variant() };
                                 // Each entry's own scope: a hidden one's must
                                 // never become the fact's.
@@ -2576,9 +2687,17 @@ impl Builder<'_, '_> {
                                     }
                                 };
                                 let scoped = plugin || e.scope.is_some();
-                                direct.push((mk(cond.clone(), cands), variant.clone(), scoped));
-                                for (pc, oc) in overrides {
-                                    direct.push((mk(Some(pc), oc), variant.clone(), scoped));
+                                let above = match !plugin && name_ok {
+                                    true => self.above(path, d, e, &name, &of_deps, &own_l),
+                                    false => Above::default(),
+                                };
+                                self.under(&above, &mut cands);
+                                let of = (variant.clone(), scoped, above.clone());
+                                direct.push((mk(cond.clone(), cands), of));
+                                for (pc, mut oc) in overrides {
+                                    self.under(&above, &mut oc);
+                                    let of = (variant.clone(), scoped, above.clone());
+                                    direct.push((mk(Some(pc), oc), of));
                                 }
                             }
                         }
@@ -2590,8 +2709,8 @@ impl Builder<'_, '_> {
         // Direct facts declared once per path: fold identical ones (same
         // name, scope, condition, line, variant), merging candidates.
         type FoldKey = (String, Scope, Option<String>, Option<u32>, bool, String);
-        let mut folded: BTreeMap<FoldKey, (Fact, bool)> = BTreeMap::new();
-        for (f, variant, scoped) in direct {
+        let mut folded: BTreeMap<FoldKey, (Fact, bool, Vec<Above>)> = BTreeMap::new();
+        for (f, (variant, scoped, above)) in direct {
             let plugin = f.notes.iter().any(|n| n == "plugin");
             let key = (
                 f.name.clone(),
@@ -2602,7 +2721,10 @@ impl Builder<'_, '_> {
                 variant,
             );
             match folded.get_mut(&key) {
-                Some((g, _)) => {
+                Some((g, _, all)) => {
+                    if !all.contains(&above) {
+                        all.push(above);
+                    }
                     for c in f.candidates {
                         if !g.candidates.contains(&c) {
                             g.candidates.push(c);
@@ -2610,11 +2732,10 @@ impl Builder<'_, '_> {
                     }
                 }
                 None => {
-                    folded.insert(key, (f, scoped));
+                    folded.insert(key, (f, scoped, vec![above]));
                 }
             }
         }
-        let twice = self.declared_twice(&units);
         // The profiles of the module that import a BOM.
         let of_module = self.c.pom(module);
         let importing: HashSet<String> = of_module
@@ -2627,11 +2748,7 @@ impl Builder<'_, '_> {
             .map(|(id, _, _)| id.clone())
             .collect();
         let mut facts: Vec<Fact> = Vec::new();
-        for ((name, _, cond, _, plugin, variant), (mut f, scoped)) in folded {
-            let is_twice = !plugin && twice.contains(&(name.clone(), variant.clone()));
-            if is_twice {
-                depends(&mut f.candidates, "declared_twice");
-            }
+        for ((name, _, cond, _, plugin, variant), (mut f, scoped, above)) in folded {
             // A declared version wins for the direct dependency (management
             // applies to versionless and transitive ones). Otherwise the
             // unconditional management, plus the profile's own for a
@@ -2651,9 +2768,16 @@ impl Builder<'_, '_> {
                     }
                 }
             }
-            f.candidates = overlay(extra, base);
-            if is_twice {
-                depends(&mut f.candidates, "declared_twice");
+            // One for each way up, as with a version of its own.
+            let managed = overlay(extra, base);
+            for a in &above {
+                let mut all = managed.clone();
+                self.under(a, &mut all);
+                for c in all {
+                    if !f.candidates.contains(&c) {
+                        f.candidates.push(c);
+                    }
+                }
             }
             let profile = cond.as_deref().and_then(|c| c.strip_prefix("profile:"));
             if let Some(id) = profile.filter(|id| importing.contains(*id)) {
@@ -2773,15 +2897,15 @@ impl Builder<'_, '_> {
     }
 
     /// A managed fact's stored scope, from content every principal sees:
-    /// the first local candidate with no `needs`, else `compile`. The
-    /// caller is shown the selected candidate's own scope.
+    /// the first local candidate, else `compile`. Its scope is what the entry
+    /// says, whatever its version needs. The caller is shown the selected
+    /// candidate's own scope.
     fn fact_scope(&self, cands: &[Candidate]) -> Scope {
         cands
             .iter()
             .filter(|c| {
                 c.slot == Slot::Build
                     && c.tie == 0
-                    && c.needs.is_empty()
                     && self
                         .sources
                         .get(c.rank as usize)
@@ -2937,6 +3061,7 @@ fn unresolved_name(rank: u32, tie: u32, hops: Vec<Hop>) -> Vec<Candidate> {
             reason: Some(UNNAMED.into()),
             hops: hops.clone(),
             needs: Vec::new(),
+            unless: Vec::new(),
             scope: None,
         })
         .collect()

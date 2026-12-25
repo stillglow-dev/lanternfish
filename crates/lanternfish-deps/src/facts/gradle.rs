@@ -674,6 +674,7 @@ impl GradleSnapshot {
                     reason: v.reason.clone(),
                     hops,
                     needs: Vec::new(),
+                    unless: Vec::new(),
                     scope: None,
                 };
                 if let Some(val) = &v.value {
@@ -758,6 +759,7 @@ impl GradleSnapshot {
                                 reason: v.reason.clone(),
                                 hops,
                                 needs: Vec::new(),
+                                unless: Vec::new(),
                                 scope: None,
                             });
                     }
@@ -850,6 +852,7 @@ impl GradleSnapshot {
                                     reason: None,
                                     hops,
                                     needs: Vec::new(),
+                                    unless: Vec::new(),
                                     scope: None,
                                 });
                         }
@@ -926,6 +929,7 @@ impl GradleSnapshot {
                     reason,
                     hops,
                     needs: Vec::new(),
+                    unless: Vec::new(),
                     scope: None,
                 }
             };
@@ -939,6 +943,7 @@ impl GradleSnapshot {
                 reason: Some(reason),
                 hops,
                 needs: Vec::new(),
+                unless: Vec::new(),
                 scope: None,
             };
             for name in &kdefault {
@@ -1151,6 +1156,7 @@ impl GradleSnapshot {
                         reason: None,
                         hops: vec![Hop::noted("lock", lock_cite(ll), ll.confs.join(","))],
                         needs: Vec::new(),
+                        unless: Vec::new(),
                         scope: None,
                     });
                 }
@@ -1176,6 +1182,7 @@ impl GradleSnapshot {
                                 self.cite(&script.path, Some(fr.line), &script.blob_oid),
                             )],
                             needs: Vec::new(),
+                            unless: Vec::new(),
                             scope: None,
                         });
                         cands.append(&mut both);

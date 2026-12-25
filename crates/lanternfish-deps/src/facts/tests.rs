@@ -258,6 +258,7 @@ fn cand(rank: u32, tie: u32, v: &str, kind: ValueKind) -> Candidate {
             ),
         )],
         needs: Vec::new(),
+        unless: Vec::new(),
         scope: None,
     }
 }
@@ -3097,4 +3098,249 @@ fn maven_a_scope_of_another_repository_stays_there() {
     assert_eq!(managed.scope, Scope::Compile);
     let scopes: Vec<_> = managed.candidates.iter().map(|c| c.scope).collect();
     assert!(scopes.iter().all(|s| *s == Some(Scope::Test)), "{scopes:?}");
+}
+
+/// What `x:left` of the POM `app` has for one who sees `seen`, when the
+/// repositories `more` are there: the whole selection as text.
+fn seen_left(app: &str, more: &[(&str, &str)], seen: &[&str]) -> String {
+    let mut spec: Vec<Spec<'_>> = vec![("app", "refs/heads/main", vec![("app/pom.xml", app)])];
+    let of = more
+        .iter()
+        .map(|(r, t)| (*r, "refs/heads/main", vec![("pom.xml", *t)]));
+    spec.extend(of);
+    let m = module_facts(&maven_snaps(&spec), "app", "refs/heads/main", "app/pom.xml");
+    let visible = |r: &str, _: &str| r == "app" || seen.contains(&r);
+    let all = rendered(&m, &visible);
+    let of = all.into_iter().filter(|(k, _)| k.starts_with("x:left "));
+    of.map(|(k, v)| format!("{k}: {v}\n")).collect()
+}
+
+/// A POM with the parent `g:{parent}:1`, and the names `x` and `left` as
+/// properties.
+fn below(parent: &str, id: &str, body: &str) -> String {
+    let parent = match parent {
+        "" => String::new(),
+        p => format!(
+            "<parent><groupId>g</groupId><artifactId>{p}</artifactId><version>1</version></parent>"
+        ),
+    };
+    format!(
+        "<project>{parent}<groupId>g</groupId><artifactId>{id}</artifactId><version>1</version><properties><q>x</q></properties>{body}</project>"
+    )
+}
+
+/// The entry `left` with its group behind a property.
+fn computed(v: &str) -> String {
+    left(&format!("<version>{v}</version>")).replace("<groupId>x<", "<groupId>${q}<")
+}
+
+fn plain(v: &str) -> String {
+    left(&format!("<version>{v}</version>"))
+}
+
+/// A name with a property hangs on the parents. One that is seen settles it,
+/// and one that is not seen is like one that is not there.
+#[test]
+fn maven_a_computed_name_hangs_on_the_parents_that_are_seen() {
+    let bare = left("").replace("<groupId>x<", "<groupId>${q}<");
+    type Of = fn(&str) -> String;
+    let kinds: [(&str, String, Of); 3] = [
+        ("declared", using(&computed("1")), |v| using(&plain(v))),
+        (
+            "managed",
+            format!("{}{}", managing(&computed("1")), using(&bare)),
+            |v| managing(&plain(v)),
+        ),
+        (
+            "managed for tests",
+            format!(
+                "{}{}",
+                managing(&computed("1</version><scope>test</scope><version>1")),
+                using(&bare)
+            ),
+            |v| managing(&plain(v)),
+        ),
+    ];
+    for (kind, own, theirs) in kinds {
+        let app = below("root", "app", &own);
+        let absent = seen_left(&app, &[], &[]);
+        assert!(absent.contains("external_parent g:root:1"), "{absent}");
+        for (body, want) in [
+            (String::new(), "\"value\":\"1\""),
+            (theirs("1"), "\"value\":\"1\""),
+            (theirs("2"), "declared_twice"),
+        ] {
+            let root = below("", "root", &body);
+            let more = [("lib", root.as_str())];
+            let of = seen_left(&app, &more, &["lib"]);
+            assert!(of.contains(want), "{kind} {body}: {of}");
+            assert_eq!(seen_left(&app, &more, &[]), absent, "{kind} {body}");
+            // The parent has a parent, which is seen, hidden or not there.
+            let root = below("top", "root", "");
+            let top = below("", "top", &body);
+            let one = [("lib", root.as_str())];
+            let two = [("lib", root.as_str()), ("top", top.as_str())];
+            let open = seen_left(&app, &one, &["lib"]);
+            assert!(open.contains("external_parent g:top:1"), "{open}");
+            assert_eq!(seen_left(&app, &two, &["lib"]), open, "{kind} {body}");
+            assert_eq!(seen_left(&app, &two, &["top"]), absent, "{kind} {body}");
+            assert_eq!(seen_left(&app, &two, &[]), absent, "{kind} {body}");
+            let of = seen_left(&app, &two, &["lib", "top"]);
+            assert!(of.contains(want), "{kind} {body}: {of}");
+        }
+    }
+}
+
+/// A plain name is another one only below a parent that writes it with a
+/// property, and only for one who sees that.
+#[test]
+fn maven_a_parent_that_computes_a_name_counts_for_those_who_see_it() {
+    let bare = using(&left(""));
+    type Of = fn(&str) -> String;
+    let kinds: [(&str, String, Of); 2] = [
+        ("declared", using(&plain("1")), |v| using(&computed(v))),
+        ("managed", format!("{}{bare}", managing(&plain("1"))), |v| {
+            managing(&computed(v))
+        }),
+    ];
+    for (kind, own, theirs) in kinds {
+        let app = below("root", "app", &own);
+        let absent = seen_left(&app, &[], &[]);
+        assert!(absent.contains("\"value\":\"1\""), "{absent}");
+        for (body, want) in [
+            (theirs("1"), "\"value\":\"1\""),
+            (theirs("2"), "declared_twice"),
+        ] {
+            let root = below("", "root", &body);
+            let more = [("lib", root.as_str())];
+            let of = seen_left(&app, &more, &["lib"]);
+            assert!(of.contains(want), "{kind} {body}: {of}");
+            assert_eq!(seen_left(&app, &more, &[]), absent, "{kind} {body}");
+        }
+        // Two repositories have the parent: with one of each, nothing is
+        // certain, and with one that is hidden the other one counts.
+        let clean = below("", "root", "");
+        let other = below("", "root", &theirs("2"));
+        let more = [("lib", clean.as_str()), ("mirror", other.as_str())];
+        let of = seen_left(&app, &more, &["lib", "mirror"]);
+        assert!(!of.contains("\"value\":\""), "{kind}: {of}");
+        assert_eq!(seen_left(&app, &more, &["lib"]), absent, "{kind}");
+        assert_eq!(seen_left(&app, &more, &[]), absent, "{kind}");
+        let of = seen_left(&app, &more, &["mirror"]);
+        assert!(of.contains("declared_twice"), "{kind}: {of}");
+    }
+}
+
+/// The same after the facts are written to a database and read again.
+#[test]
+fn maven_what_a_parent_can_change_is_stored() {
+    let root = below("", "root", &using(&computed("2")));
+    let app = below("root", "app", &using(&plain("1")));
+    let snaps = maven_snaps(&[
+        (
+            "app",
+            "refs/heads/main",
+            vec![("app/pom.xml", app.as_str())],
+        ),
+        ("lib", "refs/heads/main", vec![("pom.xml", root.as_str())]),
+    ]);
+    let m = module_facts(&snaps, "app", "refs/heads/main", "app/pom.xml");
+    let f = fact(&m, "x:left", Role::Direct);
+    assert!(f.candidates.iter().any(|c| !c.unless.is_empty()));
+    let conn = rusqlite::Connection::open_in_memory().expect("db");
+    conn.execute_batch(super::store::BF_SCHEMA).expect("schema");
+    super::store::write_module(&conn, 1, 1, &m, &|_| None).expect("write");
+    let read = super::store::read_module(&conn, 1, &m.snapshot).expect("read");
+    assert_eq!(read.as_ref(), Some(&m));
+}
+
+/// A BOM that is read through too many others, and one that imports itself,
+/// leave what comes after them open.
+#[test]
+fn maven_a_bom_that_is_not_read_to_its_end_leaves_the_rest_open() {
+    let import = |id: &str| {
+        format!(
+            "<dependency><groupId>g</groupId><artifactId>{id}</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>"
+        )
+    };
+    let of = |boms: usize, last: &str| {
+        let bare = using(&left(""));
+        let app = below(
+            "",
+            "app",
+            &format!("{}{bare}", managing(&(import("b0") + &import("own")))),
+        );
+        let mut all = vec![("app/pom.xml".to_string(), app)];
+        all.push((
+            "own/pom.xml".into(),
+            below("", "own", &managing(&plain("2"))),
+        ));
+        for i in 0..boms {
+            let body = match i + 1 == boms {
+                true => last.to_string(),
+                false => managing(&import(&format!("b{}", i + 1))),
+            };
+            all.push((format!("b{i}/pom.xml"), below("", &format!("b{i}"), &body)));
+        }
+        let files: Vec<(&str, &str)> = all.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+        let snaps = maven_snaps(&[("app", "refs/heads/main", files)]);
+        let m = module_facts(&snaps, "app", "refs/heads/main", "app/pom.xml");
+        let s = build(&m, fact(&m, "x:left", Role::Direct));
+        (s.value, m.reasons)
+    };
+    let two = Some("2".to_string());
+    let max = Limits::DEFAULT.max_indirection;
+    assert_eq!(of(2, "").0, two);
+    assert_eq!(of(max - 1, "").0, two);
+    let (value, why) = of(max + 2, "");
+    assert_eq!(value, None);
+    assert!(why.iter().any(|r| r == "bom_depth_cap"), "{why:?}");
+    // The last one imports the first, or itself.
+    for last in ["b0", "b2"] {
+        let (value, why) = of(3, &managing(&import(last)));
+        assert_eq!(value, None, "{last}");
+        assert!(why.iter().any(|r| r == "bom_cycle"), "{why:?}");
+    }
+}
+
+/// A parent of a parent names what it manages with a property of the POM in
+/// between, which is there whenever it is.
+#[test]
+fn maven_a_name_can_need_the_parent_in_between() {
+    let bom = "<dependency><groupId>g</groupId><artifactId>own</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>";
+    let app = below(
+        "root",
+        "app",
+        &format!("{}{}", managing(bom), using(&left(""))),
+    )
+    .replace("<properties><q>x</q></properties>", "");
+    let own = below("", "own", &managing(&plain("1")));
+    let root = below("top", "root", "");
+    let top = below("", "top", &managing(&computed("4")))
+        .replace("<properties><q>x</q></properties>", "");
+    let of = |more: &[(&str, &str)], seen: &[&str]| seen_left(&app, more, seen);
+    let all = [
+        ("lib", root.as_str()),
+        ("own", own.as_str()),
+        ("top", top.as_str()),
+    ];
+    let four = of(&all, &["lib", "own", "top"]);
+    assert!(four.contains("\"value\":\"4\""), "{four}");
+    assert_eq!(of(&all, &["lib", "own"]), of(&all[..2], &["lib", "own"]));
+    assert_eq!(of(&all, &["own", "top"]), of(&all[1..], &["own", "top"]));
+}
+
+/// A dependency of the module replaces that of a parent which is written
+/// alike, also when its name is not known without the parent.
+#[test]
+fn maven_an_inherited_dependency_can_be_replaced_by_one_without_a_name() {
+    let of = |own: &str| {
+        let app =
+            below("root", "app", &using(own)).replace("<properties><q>x</q></properties>", "");
+        let root = below("", "root", &using(&computed("2")));
+        seen_left(&app, &[("lib", root.as_str())], &["lib"])
+    };
+    assert!(of("").contains("\"value\":\"2\""));
+    assert!(of(&computed("2")).contains("\"value\":\"2\""));
+    assert!(!of(&computed("5")).contains("\"value\":\""));
 }
