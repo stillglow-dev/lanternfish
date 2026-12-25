@@ -825,6 +825,10 @@ impl EdgeOut {
 pub const COMPAT_NOT_COMPUTED: &str =
     "compared by the rules of another version of lanternfish-deps: build the graph again";
 
+/// The `compat_note` of an edge that is only an earlier release to compare with.
+pub const COMPAT_BASELINE: &str =
+    "an earlier release that the package is compared with, not one that is used";
+
 pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<Vec<EdgeOut>> {
     let mut groups: BTreeMap<(i64, String, String), Vec<&DepRow>> = BTreeMap::new();
     for r in rows {
@@ -879,7 +883,9 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
         let verdicts: Vec<(&DepRow, String, Option<String>)> = if !computed {
             // Stored by the rules of another version, as the build facts.
             let note = Some(COMPAT_NOT_COMPUTED.to_string());
-            vec![(rep, "unknown".to_string(), note)]
+            let all = g.iter().copied();
+            all.map(|r| (r, "unknown".to_string(), note.clone()))
+                .collect()
         } else if rep.res_kind == "ambiguous" && !matches!(vis, Visible::All) {
             let eco: Ecosystem = rep.ecosystem.parse().map_err(anyhow::Error::msg)?;
             let published = visible.first().and_then(|c| c.version.as_deref());
@@ -916,6 +922,9 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
             .or_else(|| others.find(|(_, _, note)| note.is_some()));
         let (compat, compat_note) = match cmp {
             Some((_, c, note)) if visible_target => (c.clone(), note.clone()),
+            None if visible_target && !g.iter().any(|r| used(r)) => {
+                ("unknown".to_string(), Some(COMPAT_BASELINE.to_string()))
+            }
             _ => ("unknown".to_string(), None),
         };
         // Published form: the worst over the declared facts, else over the

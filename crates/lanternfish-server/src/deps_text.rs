@@ -632,6 +632,10 @@ fn resolved_versions(r: &Value, out: &mut Vec<String>) {
     if open > 0 {
         head.push_str(&format!("; {open} rows use_unknown"));
     }
+    let old = n(r, "total_baselines");
+    if old > 0 {
+        head.push_str(&format!("; {old} rows sdk-baseline, not counted"));
+    }
     head.push_str(&hidden(&r["hidden"]));
     if r["computed"] == Value::Bool(false) {
         head.push_str(&format!(

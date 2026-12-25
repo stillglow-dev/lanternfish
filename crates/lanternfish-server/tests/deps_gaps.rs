@@ -3167,6 +3167,33 @@ fn what_the_sdk_adds_says_so() {
         json!("unknown"),
         "{a}"
     );
+    // Which the edge says.
+    let note = &a["ok"]["results"]["results"][0]["compat_note"];
+    assert_eq!(note, &json!(lanternfish_deps::query::COMPAT_BASELINE), "{a}");
+    // It is listed among the versions, and no number counts it.
+    for (args, rows) in [
+        (json!({"coordinate": "nuget:old"}), Value::Null),
+        (
+            json!({"coordinate": "nuget:old", "range": "[1.0.0]", "outside": false}),
+            json!({"inside": 0, "outside": 1, "maybe": 0, "unresolved": 0}),
+        ),
+    ] {
+        let a = ask(&core, "lf_deps_resolved_versions", args);
+        let out = &a["ok"]["results"];
+        // Only `z/both` uses the package, in version 3.
+        let listed = out["results"].as_array().unwrap();
+        let old = listed
+            .iter()
+            .filter(|r| r["build"]["source"] == json!("sdk-baseline"));
+        assert_eq!(json!(old.count()), out["total_baselines"], "{a}");
+        assert_eq!(out["total_repos"], json!(1), "{a}");
+        assert_eq!(out["total_baselines"], json!(3), "{a}");
+        assert_eq!(out["rows"], rows, "{a}");
+        let versions = out["versions"].as_array().unwrap();
+        assert!(versions.iter().all(|v| v["value"] != json!("1.0.0")), "{a}");
+        let text = a["text"].as_str().unwrap();
+        assert!(text.contains("; 3 rows sdk-baseline, not counted"), "{a}");
+    }
     let a = ask(&core, "lf_deps_dependencies", json!({"repo": "z/both"}));
     let edge = &a["ok"]["results"]["results"][0];
     assert_eq!(edge["declared"].as_array().map(Vec::len), Some(2), "{a}");

@@ -23,7 +23,7 @@ use serde::Serialize;
 
 use super::eco::LOWEST_APPLICABLE;
 use super::{Fact, Selection, Slot, Source, select};
-use crate::model::{Coordinate, Ecosystem, Scope};
+use crate::model::{Coordinate, Ecosystem, SDK_BASELINE, Scope};
 use crate::query::{self, EdgeOut, Visible, cite, scope_rank};
 use crate::version::{Asked, Rules};
 
@@ -922,8 +922,13 @@ pub struct RvOut {
     pub versions: Vec<VersionGroup>,
     /// Such groups in all.
     pub versions_total: usize,
-    /// Rows in `results` before the limit.
+    /// Rows in `results` before the limit, but for those of `total_baselines`.
     pub total: usize,
+    /// Rows there with an earlier release that a package is compared with
+    /// (`sdk-baseline`). They are in none of the other numbers and in no group of
+    /// `versions`, as nothing is built with one.
+    #[serde(skip_serializing_if = "query::is_zero")]
+    pub total_baselines: usize,
     /// Those of them that are not a use for certain (the note `use_unknown`).
     #[serde(skip_serializing_if = "query::is_zero")]
     pub total_use_unknown: usize,
@@ -1005,7 +1010,10 @@ fn graph_value(eco: Ecosystem, r: &query::DepRow, computed: bool) -> ResolvedOut
         (_, Some(d)) if !d.trim().is_empty() => ResolvedOut {
             value: Some(d.clone()),
             kind: "range".into(),
-            source: "declared".into(),
+            source: match r.source.as_str() {
+                SDK_BASELINE => SDK_BASELINE.into(),
+                _ => "declared".into(),
+            },
             reason: None,
             cite: c,
             notes: Vec::new(),
@@ -1214,6 +1222,7 @@ pub fn resolved_versions(
     // Buckets.
     let mut counts = Buckets::default();
     let mut repo_b: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
+    let is_used = |r: &RvRow| r.build.source != SDK_BASELINE;
     for row in &mut rows {
         let b = match &range {
             Some(r) => row.build.bucket(r),
@@ -1221,8 +1230,10 @@ pub fn resolved_versions(
             None => "",
         };
         if range.is_some() {
-            counts.add(b);
-            repo_b.entry(b).or_default().insert(row.repo.clone());
+            if is_used(row) {
+                counts.add(b);
+                repo_b.entry(b).or_default().insert(row.repo.clone());
+            }
             row.bucket = Some(b.to_string());
         } else if b == "unresolved" {
             row.bucket = None;
@@ -1231,12 +1242,13 @@ pub fn resolved_versions(
     let repos_of = |all: &mut dyn Iterator<Item = &RvRow>| -> usize {
         all.map(|r| r.repo.as_str()).collect::<BTreeSet<_>>().len()
     };
-    let total_repos = repos_of(&mut rows.iter());
-    let sure = repos_of(&mut rows.iter().filter(|r| !r.use_unknown()));
+    let mut used = rows.iter().filter(|r| is_used(r));
+    let sure = repos_of(&mut used.clone().filter(|r| !r.use_unknown()));
+    let total_repos = repos_of(&mut used);
     // Version groups.
     type Key = (String, String, Option<String>);
     let mut groups: BTreeMap<Key, (usize, BTreeSet<String>)> = BTreeMap::new();
-    for row in &rows {
+    for row in rows.iter().filter(|r| is_used(r)) {
         let value = row
             .build
             .value
@@ -1305,7 +1317,8 @@ pub fn resolved_versions(
             .then_with(|| a.module.cmp(&b.module))
             .then_with(|| scope_rank(&a.scope).cmp(&scope_rank(&b.scope)))
     });
-    let total = results.len();
+    let all = results.len();
+    let total = results.iter().filter(|r| is_used(r)).count();
     let total_use_unknown = results.iter().filter(|r| r.use_unknown()).count();
     let unresolved_total = unresolved.len();
     let unresolved_at = unresolved
@@ -1377,7 +1390,8 @@ pub fn resolved_versions(
         versions_total,
         total,
         total_use_unknown,
-        truncated: total > rf.limit || unresolved_total > rf.limit,
+        total_baselines: all - total,
+        truncated: all > rf.limit || unresolved_total > rf.limit,
         hidden,
         results,
         unresolved,
