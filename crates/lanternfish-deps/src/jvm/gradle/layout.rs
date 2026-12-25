@@ -342,6 +342,12 @@ impl Layout {
         self.dirs.contains_key(path)
     }
 
+    /// Whether a statement names a project below `path`.
+    pub(super) fn has_below(&self, path: &str) -> bool {
+        step(self.dirs.len());
+        self.dirs.keys().any(|p| super::is_in(p, path, false))
+    }
+
     fn note_gated(&mut self, path: &str, gated: bool) {
         if !gated {
             self.gated_in.remove(path);

@@ -589,6 +589,9 @@ struct RawGradleDep {
     to: Vec<Spread>,
     /// Whose names the ones in it are.
     names: Names,
+    /// The blocks and loops over projects around it that are not what says which
+    /// ones it is for: without a project in one, nothing in it runs.
+    within: Vec<Spread>,
     /// Declared for projects that are not known.
     for_unknown: bool,
     /// What a `version { ... }` in its closure says.
@@ -1027,6 +1030,8 @@ struct Block {
     listed: Option<Vec<Spread>>,
     /// What the `dependencies` of another project are called on.
     on: Option<Targets>,
+    /// The projects that a loop goes over: `subprojects.each { ... }`.
+    over: Vec<Spread>,
     /// Where it starts.
     at: usize,
 }
@@ -1693,6 +1698,7 @@ fn block_info(toks: &[Tok], m: &[usize], i: usize, pd: usize, blocks: &[Block]) 
         spread: None,
         listed: None,
         on: None,
+        over: Vec::new(),
         at: i,
     }
 }
@@ -1989,6 +1995,45 @@ impl Scanner<'_> {
         Targets::Own
     }
 
+    /// See [`RawGradleDep::within`]; `to`: [`Self::targets`] of the same.
+    fn within(&self, blocks: &[Block], to: &Targets) -> Vec<Spread> {
+        let own: &[Spread] = match to {
+            Targets::These(all) => all,
+            _ => &[],
+        };
+        let all = blocks.iter().flat_map(|b| b.spread.iter().chain(&b.over));
+        let mut out: Vec<Spread> = Vec::new();
+        for sp in all {
+            if out.len() < MAX_LISTED && !own.contains(sp) && !out.contains(sp) {
+                out.push(sp.clone());
+            }
+        }
+        out
+    }
+
+    /// The projects that the loop whose block is at `i` goes over, when it is
+    /// one over projects.
+    fn over(&self, name: &str, i: usize, blocks: &[Block]) -> Vec<Spread> {
+        let of = match name {
+            "each" | "forEach" | "forEachIndexed" => {
+                self.callee(i).and_then(|word| self.receiver(word, blocks))
+            }
+            "for" => {
+                let close = i.checked_sub(1);
+                let open = close.and_then(|c| self.m.get(c).copied().filter(|&o| o < c));
+                let head = open.zip(close).and_then(|(o, c)| self.toks.get(o + 1..c));
+                let all = head.and_then(loop_of).map(|(_, all)| all);
+                all.and_then(|all| self.projects_of(all, blocks))
+            }
+            _ => None,
+        };
+        match of {
+            // One project of a list is there.
+            Some(Targets::These(all)) if all.len() == 1 => all,
+            _ => Vec::new(),
+        }
+    }
+
     /// Whose names the ones of a declaration inside `blocks` are.
     fn names(&self, blocks: &[Block], to: &Targets) -> Names {
         let mut run = blocks
@@ -2103,7 +2148,11 @@ impl Scanner<'_> {
         let held = e.len() == 1 && first.kind == Kind::Ident && self.holds(&first.text);
         let by_index = e.last().is_some_and(|t| t.is_p(']')) && word(first);
         let by_call = e.last().is_some_and(|t| t.is_p(')')) && word(first);
-        (!own && (named || held || by_index || by_call)).then_some(Targets::Unknown)
+        // `(subprojects - x).findAll { ... }`.
+        const SEVERAL: &[&str] = &["allprojects", "childProjects", "subprojects"];
+        let several = |t: &Tok| t.kind == Kind::Ident && SEVERAL.contains(&t.text.as_str());
+        let any = named || held || by_index || by_call || e.iter().any(several);
+        (!own && any).then_some(Targets::Unknown)
     }
 
     /// The projects of `subprojects`, `rootProject`, `project(":x")`, a list of
@@ -2155,6 +2204,10 @@ impl Scanner<'_> {
             join(parts.collect())
         };
         match e {
+            // Brackets around all of it.
+            [o, rest @ .., c] if o.is_p('(') && c.is_p(')') && split(e, '.').len() == 1 => {
+                return self.listed(rest, blocks, depth + 1);
+            }
             [o, .., c]
                 if o.is_p('[') && c.is_p(']') && split(e, '.').len() == 1 && !self.kotlin =>
             {
@@ -2199,6 +2252,7 @@ impl Scanner<'_> {
             spread: None,
             listed: None,
             on: None,
+            over: Vec::new(),
             at: 0,
         };
         let around = blocks.iter().rev().find_map(|b| self.run_for(b));
@@ -2349,12 +2403,19 @@ impl Scanner<'_> {
                             if b.name == "configure"
                                 && b.spread.as_ref().is_none_or(|s| s.open)
                                 && let Some(Targets::These(all)) = self.listed(&b.head, &blocks, 0)
+                                && !matches!(all.as_slice(), [sp] if b.spread.as_ref() == Some(sp))
                             {
                                 b.spread = None;
                                 b.listed = Some(all);
                             }
                         }
                         _ => {}
+                    }
+                    if matches!(
+                        b.name.as_str(),
+                        "each" | "forEach" | "forEachIndexed" | "for"
+                    ) {
+                        b.over = self.over(&b.name, i, &blocks);
                     }
                     if self.others_of(&b).is_some() {
                         let end = self.m.get(i).copied().filter(|&c| c != NO_MATCH);
@@ -2545,6 +2606,7 @@ impl Scanner<'_> {
                     bound: Vec::new(),
                     for_unknown: matches!(to, Targets::Unknown),
                     names: self.names(blocks, &to),
+                    within: self.within(blocks, &to),
                     to: match &to {
                         Targets::These(all) => all.clone(),
                         _ => Vec::new(),
@@ -2579,6 +2641,7 @@ impl Scanner<'_> {
                 bound: Vec::new(),
                 for_unknown: matches!(to, Targets::Unknown),
                 names: self.names(blocks, &to),
+                within: self.within(blocks, &to),
                 to: match &to {
                     Targets::These(all) => all.clone(),
                     _ => Vec::new(),
@@ -3139,6 +3202,7 @@ impl Scanner<'_> {
                 bound: Vec::new(),
                 for_unknown: matches!(to, Targets::Unknown),
                 names: self.names(blocks, &to),
+                within: self.within(blocks, &to),
                 to: match &to {
                     Targets::These(all) => all.clone(),
                     _ => Vec::new(),
@@ -6426,6 +6490,7 @@ impl<'a> Judge<'a> {
                     Some(path) => given.one(&g, p, path) == Some(i),
                     None => sp.with_self && g.excluded(p, p, sp).is_none(),
                 });
+                let own = own && !given.idle.contains(&(i, p.script, n));
                 let kept = matches!(given.kept(i, p.script, n, d), Kept::Sure);
                 if d.for_unknown || !(own || kept) {
                     away.insert((p.script, d.at));
@@ -7147,6 +7212,22 @@ struct Reached {
     /// The declarations, by project, script and place, that stay where they
     /// are, and whether that is for sure.
     kept: HashMap<(usize, usize, usize), bool>,
+    /// Those in a block or a loop that may have no project to run for.
+    idle: HashSet<(usize, usize, usize)>,
+}
+
+/// Whether the build of `p` has a project for sure that `sp`, in the script of
+/// `p`, is for.
+fn has_some(g: &Gradle<'_>, p: &Project, sp: &Spread) -> bool {
+    g.projects.iter().any(|r| {
+        crate::work::step(1);
+        r.root == p.root && g.excluded(p, r, sp).is_none() && !g.may_exclude(p, r, sp)
+    }) || {
+        // One without a script.
+        let base = sp.base(p);
+        let below = |l: &Layout| l.has_below(g.path_before(p, &base));
+        sp.is_all() && (sp.with_self || g.layout(&p.root).is_none_or(below))
+    }
 }
 
 impl Reached {
@@ -7165,6 +7246,21 @@ impl Reached {
                 let mut bases: HashSet<String> = HashSet::new();
                 // Of the declarations of one block the answer is the same.
                 let mut last: Option<(&[Spread], Option<bool>)> = None;
+                let mut around: Option<(&[Spread], bool)> = None;
+                for (n, d) in deps
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| !d.within.is_empty())
+                {
+                    let runs = match around {
+                        Some((of, runs)) if *of == d.within => runs,
+                        _ => d.within.iter().all(|sp| has_some(g, p, sp)),
+                    };
+                    around = Some((&d.within, runs));
+                    if !runs {
+                        out.idle.insert((q, k, n));
+                    }
+                }
                 for (n, d) in deps.iter().enumerate().filter(|(_, d)| !d.to.is_empty()) {
                     crate::work::step(1);
                     if left == 0 {
@@ -7241,7 +7337,12 @@ impl Reached {
                         crate::work::step(1);
                         r.root == p.root && r.module.is_some() && g.excluded(p, r, sp).is_none()
                     });
-                    (found, sp.is_all())
+                    // With no project below it is for none.
+                    let base = sp.base(p);
+                    let base = g.path_before(p, &base);
+                    let below = |l: &Layout| l.has_more() || l.has_below(base);
+                    let some = g.layout(&p.root).is_none_or(below);
+                    (found, sp.is_all() && some)
                 }
             };
             if !found {
@@ -7254,8 +7355,11 @@ impl Reached {
     /// What the project `q` keeps of the declaration `d`, the one at `n` of the
     /// script `k`.
     fn kept(&self, q: usize, k: usize, n: usize, d: &RawGradleDep) -> Kept {
+        let idle = !self.idle.is_empty() && self.idle.contains(&(q, k, n));
         match self.kept.get(&(q, k, n)) {
-            _ if d.to.is_empty() => Kept::Sure,
+            _ if d.to.is_empty() && !idle => Kept::Sure,
+            None if d.to.is_empty() => Kept::Unsure,
+            Some(true) if idle => Kept::Unsure,
             None => Kept::No,
             Some(true) => Kept::Sure,
             Some(false) => Kept::Unsure,
@@ -7302,8 +7406,8 @@ impl Reached {
         }
         let spread = givers.into_iter().flat_map(move |(q, k)| {
             let deps = g.scripts.get(k).map_or(&[][..], |s| &s.facts.deps);
-            let all = deps.iter().filter(|d| !d.to.is_empty());
-            all.filter_map(move |d| {
+            let all = deps.iter().enumerate().filter(|(_, d)| !d.to.is_empty());
+            all.filter_map(move |(n, d)| {
                 crate::work::step(1);
                 let (p, from) = (p?, g.projects.get(q)?);
                 let mut to = d.to.iter().filter(|sp| sp.only().is_none());
@@ -7318,7 +7422,7 @@ impl Reached {
                     k,
                     q,
                     by.or(Some(first)),
-                    by.is_none(),
+                    by.is_none() || self.idle.contains(&(q, k, n)),
                 ))
             })
         });
@@ -7333,7 +7437,8 @@ impl Reached {
                 let same = to.is_some_and(|path| self.one(g, from, path) == Some(i));
                 same || sp.only().is_none() && g.excluded(from, p, sp).is_none()
             });
-            (!before).then(|| (d, s.file, k, q, d.to.get(part), false))
+            let open = self.idle.contains(&(q, k, n));
+            (!before).then(|| (d, s.file, k, q, d.to.get(part), open))
         });
         spread.chain(alone)
     }

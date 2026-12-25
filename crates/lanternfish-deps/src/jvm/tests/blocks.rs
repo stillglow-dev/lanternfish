@@ -185,10 +185,45 @@ fn a_block_in_a_project_between_is_for_those_below_it() {
             "a?",
         ),
         ("project(':gone') { D }", "a"),
+        ("subprojects { project(':a') { D } }", "a"),
     ] {
         let of = rows(&read(&build(false, "", "", &a.replace('D', D))));
         assert_eq!(of, want, "{a}");
     }
+}
+
+/// Nothing in a block or a loop over projects runs without one: `:b` has none
+/// below it.
+#[test]
+fn a_block_without_a_project_gives_nothing_for_sure() {
+    for (b, want) in [
+        ("subprojects { D }", "b?"),
+        ("allprojects { D }", "b"),
+        ("subprojects { project(':a') { D } }", "a?"),
+        ("subprojects { project(':b') { D } }", "b?"),
+        ("allprojects { project(':a') { D } }", "a"),
+        ("configure(subprojects) { project(':a') { D } }", "a?"),
+        (
+            "configure(subprojects.findAll { q }) { project(':a') { D } }",
+            "a?",
+        ),
+        ("subprojects.each { D }", "b?"),
+        ("for (p in subprojects) { D }", "b?"),
+        ("subprojects.each { p -> p.D }", "b?"),
+        ("(allprojects - project(':a')).each { it.D }", "b"),
+    ] {
+        let mut files = build(false, "", "", "");
+        let own = files
+            .iter_mut()
+            .find(|(p, _)| p == "b/build.gradle")
+            .unwrap();
+        own.1 = b.replace('D', D);
+        assert_eq!(rows(&read(&files)), want, "{b}");
+    }
+    // Without a settings script it is not known which projects there are.
+    let mut files = build(false, "", &format!("subprojects {{ {D} }}"), "");
+    files.retain(|(p, _)| p == "build.gradle");
+    assert_eq!(rows(&read(&files)), ".");
 }
 
 /// The names in a block are those of the project that it is run as.
