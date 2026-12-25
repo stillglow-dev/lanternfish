@@ -61,6 +61,7 @@ use super::super::{LockModule, LockOccurrence, LockStart, StartKind, StartsReaso
 use super::*;
 use crate::model::ModuleIdx;
 use crate::parser::SourceFile;
+use crate::work::step;
 
 #[cfg(test)]
 mod tests;
@@ -337,6 +338,7 @@ impl<'g> Lookup<'g> {
             let name = *names.entry(&e.name).or_insert(next);
             named.entry(name).or_default().push(n as u32);
         }
+        step(graph.entries.len() + graph.edges.len());
         let mut children: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
         let mut listed: HashMap<u32, Vec<u32>> = HashMap::new();
         for e in &graph.edges {
@@ -394,7 +396,10 @@ impl<'g> Lookup<'g> {
         match all {
             None => Some(Vec::new()),
             Some(all) if all.len() > self.caps.candidates => None,
-            Some(all) => Some(all.clone()),
+            Some(all) => {
+                step(all.len());
+                Some(all.clone())
+            }
         }
     }
 
@@ -485,6 +490,7 @@ impl<'g> Lookup<'g> {
                 }
                 let claims = claims.get(name).unwrap_or(&empty);
                 let listed = self.children.get(&(own, *name));
+                step(1 + listed.map_or(0, Vec::len));
                 let rest = listed.into_iter().flatten();
                 let is_asked = |n: &u32| claims.sure.contains(n) || (p.tests_itself && *n == own);
                 let rest: Vec<&u32> = rest.filter(|n| !is_asked(n)).collect();
@@ -536,6 +542,7 @@ impl<'g> Lookup<'g> {
         // What is not accounted for can belong to one that was not read.
         let all_known = covered.all_known && covered.packages.iter().all(|p| p.known);
         let held: HashSet<u32> = self.own.iter().flatten().copied().collect();
+        step(self.graph.entries.len() + self.graph.edges.len());
         for (n, e) in self.graph.entries.iter().enumerate() {
             let is_known =
                 e.source != EntrySource::Local || held.contains(&(n as u32)) || covered.has_replace;
@@ -742,6 +749,7 @@ impl<'g> Lookup<'g> {
         if listed.len() > self.caps.candidates {
             return only(NOT_COMPARED);
         }
+        step(1 + listed.len());
         let asked_from = asked(&mut self.texts, from, self.versioned);
         let mut out = Compared {
             state: STALE,

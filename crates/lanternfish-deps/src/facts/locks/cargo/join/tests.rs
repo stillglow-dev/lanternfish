@@ -2784,7 +2784,7 @@ fn a_package_in_doubt_does_not_make_its_entry_stale() {
     assert_eq!(of("", replace), STALE);
 }
 
-/// The time for one manifest grows with its length, not with the square of it.
+/// The work for one manifest grows with its length, not with the square of it.
 #[test]
 fn a_manifest_with_many_dependencies_takes_linear_time() {
     let of = |n: usize| {
@@ -2799,16 +2799,24 @@ fn a_manifest_with_many_dependencies_takes_linear_time() {
         let mut packages: Vec<Package<'_>> = vec![("app 0.1.0", &names)];
         packages.extend(ids.iter().map(|id| (id.as_str(), &[][..])));
         let locked = lock(&packages);
-        let once = || {
+        let mut took = std::time::Duration::MAX;
+        let mut steps = 0;
+        for _ in 0..3 {
             let start = std::time::Instant::now();
-            assert_eq!(pair(&manifest, &locked).state("Cargo.toml"), AGREES);
-            start.elapsed()
-        };
-        // The faster one, so that a pause of the machine does not count.
-        once().min(once())
+            steps = crate::work::steps_of(|| {
+                assert_eq!(pair(&manifest, &locked).state("Cargo.toml"), AGREES);
+            });
+            took = took.min(start.elapsed());
+        }
+        (steps, took)
     };
     let (few, many) = (of(1000), of(8000));
-    assert!(many < 24 * few, "{few:?} and {many:?}");
+    // Each declaration and each entry counts at least once.
+    assert!(few.0 > 2000 && many.0 < few.0 * 10, "{few:?} {many:?}");
+    // For a loop that does not count its steps. It takes about 9 times as
+    // long for 8 times the input, and with the square of it up to 64 times.
+    // The best of three, and a wide limit: a busy machine is no fault.
+    assert!(many.1 < few.1 * 45, "{few:?} {many:?}");
 }
 
 /// Cargo follows a link to a member, unless `exclude` leaves it out. An entry
