@@ -39,8 +39,9 @@ use crate::jvm::gradle::{
     self as scripts, Kind, NO_MATCH, Pin, Pins, Said, ScriptKind, Tok, Val, alias_key, call_args,
     config_scope, lex, lock_scope, matching, property_lines, script_kind, split_commas,
 };
+use crate::jvm::gradle_receivers::of_others;
 use crate::jvm::gradle_rules::{Classpath, Paths, Rich, Rule, closure_rules, conditions, ways};
-use crate::jvm::gradle_scripts::{concatenated, each_dependency, of_a_map, vars};
+use crate::jvm::gradle_scripts::{concatenated, each_dependency, of_a_map, property_name, vars};
 use crate::jvm::{join, toml};
 use crate::model::{Ecosystem, Scope, SnapshotId};
 use crate::parser::{Limits, ParseInput, SourceFile, basename, dirname};
@@ -500,9 +501,10 @@ impl GradleSnapshot {
         maven: Option<(&MavenCorpus<'_>, usize)>,
         limits: &Limits,
     ) -> Vec<ModuleFacts> {
+        let mut crossing = HashMap::new();
         self.scripts
             .iter()
-            .map(|s| self.resolve_script(s, maven, limits))
+            .map(|s| self.resolve_script(s, maven, limits, &mut crossing))
             .collect()
     }
 
@@ -511,6 +513,7 @@ impl GradleSnapshot {
         script: &Text,
         maven: Option<(&MavenCorpus<'_>, usize)>,
         limits: &Limits,
+        crossing: &mut HashMap<String, bool>,
     ) -> ModuleFacts {
         let root = self.root_of(&script.path);
         let dir = dirname(&script.path).to_string();
@@ -556,8 +559,12 @@ impl GradleSnapshot {
                 && ancestor(dirname(&other.path))
                 && other.path != script.path
             {
-                let o = scan(other, &Env::new(self, &root, &root, limits), self, limits);
-                if o.cross_project {
+                // Read once for all the projects below it.
+                let crosses = *crossing.entry(other.path.clone()).or_insert_with(|| {
+                    let env = Env::new(self, &root, &root, limits);
+                    scan(other, &env, self, limits).cross_project
+                });
+                if crosses {
                     reasons.insert("cross_project_config".into());
                 }
             }
@@ -1844,6 +1851,8 @@ const NOT_CONFIG: &[&str] = &[
 ];
 
 struct Scanner<'a> {
+    /// The `dependencies` blocks that are for other projects.
+    of_others: HashSet<usize>,
     toks: Vec<Tok>,
     m: Vec<usize>,
     /// For each token, whether a condition decides if it is run.
@@ -1862,6 +1871,7 @@ fn scan(script: &Text, env: &Env<'_>, _s: &GradleSnapshot, limits: &Limits) -> S
     let toks = lex(&script.text, kotlin, limits.max_nesting);
     let m = matching(&toks);
     let mut sc = Scanner {
+        of_others: of_others(&toks, &m, kotlin),
         sometimes: conditions(&toks, &m),
         toks,
         m,
@@ -1903,7 +1913,7 @@ impl Scanner<'_> {
 
     /// The variables that have one value whatever a condition decides.
     fn collect_vars(&mut self) {
-        let found = vars(&self.toks, &self.m, &self.sometimes).own;
+        let found = vars(&self.toks, &self.m, &self.sometimes, self.kotlin).own;
         for (name, values) in &found {
             let any = name.split_once('.').map(|(map, _)| format!("{map}.*"));
             let sure = values.certain && any.is_none_or(|any| !found.contains_key(&any));
@@ -2048,6 +2058,13 @@ impl Scanner<'_> {
         c.all |= each && (ctx.configurations || chain == format!("configurations.{name}"));
         c.configurations = name == "configurations";
         match name {
+            "dependencies"
+                if a.checked_sub(1)
+                    .is_some_and(|i| self.of_others.contains(&i)) =>
+            {
+                self.out.cross_project = true;
+                return;
+            }
             "dependencies" => {
                 c.deps = true;
                 c.constraints = false;
@@ -2221,18 +2238,12 @@ impl Scanner<'_> {
             .trim_end_matches("!!")
             .trim();
         // property("x") / project.property("x") / extra["x"] / findProperty("x")
-        let named = ["roperty", "extra", "ext", "properties"]
-            .iter()
-            .any(|k| e.contains(k));
         let key: String = if let Some(entry) = of_a_map(e) {
             entry
-        } else if let Some(q) = e.find(['"', '\'']) {
-            if !named {
-                return None;
-            }
-            let rest = e.get(q + 1..)?;
-            let end = rest.find(['"', '\''])?;
-            rest.get(..end)?.to_string()
+        } else if let Some(name) = property_name(e) {
+            name.to_string()
+        } else if e.contains(['"', '\'']) {
+            return None;
         } else {
             e.strip_prefix("project.").unwrap_or(e).to_string()
         };

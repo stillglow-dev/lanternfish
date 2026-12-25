@@ -417,7 +417,7 @@ fn of_java(config: &str) -> Option<(u16, u16)> {
         "api" => (MAIN, FIXTURES),
         "implementation" | "compile" => (MAIN, FIXTURES_RUNTIME),
         "compileOnly" => (COMPILE, 0),
-        "compileOnlyApi" => (COMPILE, FIXTURES),
+        "compileOnlyApi" => (COMPILE | TEST_COMPILE, FIXTURES),
         "runtimeOnly" | "runtime" => (RUNTIME | TEST_RUNTIME, FIXTURES_RUNTIME),
         "testImplementation" | "testCompile" => (TESTS, 0),
         "testCompileOnly" | "testCompileClasspath" => (TEST_COMPILE, 0),

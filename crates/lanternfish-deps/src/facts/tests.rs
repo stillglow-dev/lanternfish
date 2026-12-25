@@ -1629,6 +1629,86 @@ fn a_gradle_fact_goes_by_what_other_scripts_force() {
     );
 }
 
+/// The element of a closure can have any name, and a block for other projects
+/// says nothing of this one. By Gradle 7.6, 8.14 and 9.2.
+#[test]
+fn a_gradle_fact_goes_by_what_a_closure_is_given() {
+    let app = "dependencies { implementation 'g:a:1.6' }\n";
+    let of = |v: &str| Ok(v.to_string());
+    let open = || Err("conditional_version".to_string());
+    for (more, want) in [
+        (
+            "configurations.all { it.resolutionStrategy { force 'g:a:1.4' } }",
+            of("1.4"),
+        ),
+        (
+            "configurations.all { c -> c.resolutionStrategy.force 'g:a:1.4' }",
+            of("1.4"),
+        ),
+        (
+            "configurations.each { it.resolutionStrategy.force 'g:a:1.4' }",
+            open(),
+        ),
+        (
+            "def c = configurations.testRuntimeClasspath\nc.resolutionStrategy.force 'g:a:1.4'",
+            of(">=1.6"),
+        ),
+        (
+            "project(':lib') { configurations.all { it.resolutionStrategy.force 'g:a:1.4' } }",
+            of(">=1.6"),
+        ),
+        (
+            "project(':lib').dependencies { implementation 'g:a:1.8' }",
+            of(">=1.6"),
+        ),
+        (
+            "[project(':lib')].each { p -> p.dependencies { implementation 'g:a:1.8' } }",
+            of(">=1.6"),
+        ),
+        (
+            "project.dependencies { implementation 'g:a:1.8' }",
+            of(">=1.8"),
+        ),
+        (
+            "dependencies { [1].each { implementation 'g:a:1.8' } }",
+            of(">=1.6"),
+        ),
+        (
+            "def p = new Properties()\ndependencies { implementation \"g:a:${p.getProperty('v')}\" }",
+            of(">=1.6"),
+        ),
+    ] {
+        let text = format!("{app}{more}\n");
+        let files = [
+            ("gradle.properties", "v=1.8\n"),
+            ("app/build.gradle", text.as_str()),
+        ];
+        assert_eq!(app_fact(&files, Scope::Compile), want, "{more}");
+    }
+    // What the root script says in a loop over the others is none of its own.
+    let root = "subprojects.each { p -> p.dependencies { implementation 'g:a:1.8' } }\n";
+    let files = vec![
+        ("settings.gradle", "include 'app'\n"),
+        ("build.gradle", root),
+        ("app/build.gradle", app),
+    ];
+    let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", files)];
+    assert!(gradle_facts(&spec, "g", "build.gradle").facts.is_empty());
+    let reasons = gradle_facts(&spec, "g", "app/build.gradle").reasons;
+    assert!(
+        reasons.iter().any(|r| r == "cross_project_config"),
+        "{reasons:?}"
+    );
+    // A version of a file that is read is not that of the project.
+    let text =
+        "def p = new Properties()\ndependencies { implementation \"g:a:${p.getProperty('v')}\" }\n";
+    let files = [("gradle.properties", "v=1.8\n"), ("app/build.gradle", text)];
+    assert_eq!(
+        app_fact(&files, Scope::Compile),
+        Err("unevaluated_expression ${p.getProperty('v')}".to_string())
+    );
+}
+
 /// The strict versions and the ways of a build script alone.
 #[test]
 fn a_gradle_fact_with_one_exact_version_keeps_it() {

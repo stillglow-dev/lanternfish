@@ -11,6 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use super::gradle::{
     Kind, NO_MATCH, Tok, Val, call_args, logical_end, split_commas, stmt_start, val_of,
 };
+use super::gradle_receivers::{BY_NAME as CALLS_BY_NAME, Reader, is_of_the_container};
 
 // ---------------------------------------------------------------- blocks
 
@@ -62,6 +63,10 @@ pub(super) fn chain_start(toks: &[Tok], m: &[usize], end: usize) -> (usize, bool
             safe = true;
             before = q.checked_sub(1);
         }
+        // `all*.exclude(...)`
+        if let Some(star) = before.filter(|k| is(*k, '*')) {
+            before = star.checked_sub(1);
+        }
         // `!!.`
         while let Some(k) = before.filter(|k| is(*k, '!')) {
             before = k.checked_sub(1);
@@ -76,8 +81,12 @@ pub(super) fn chain_start(toks: &[Tok], m: &[usize], end: usize) -> (usize, bool
                 return (at, safe);
             };
             at = start;
+            // On a line of its own a bracket that is no block starts something
+            // new.
+            let line = toks.get(start).map_or(0, |t| t.line);
             if !toks
                 .get(start - 1)
+                .filter(|t| t.line == line || is(start, '{'))
                 .is_some_and(|t| t.kind == Kind::Ident || t.is_p(')') || t.is_p(']') || t.is_p('}'))
             {
                 return (at, safe);
@@ -91,6 +100,10 @@ pub(super) fn chain_start(toks: &[Tok], m: &[usize], end: usize) -> (usize, bool
             break;
         }
         at = k;
+        // `this@all.x`
+        if is(k.wrapping_sub(1), '@') && k >= 2 && toks[k - 2].is_id("this") {
+            at = k - 2;
+        }
     }
     (at, safe)
 }
@@ -248,6 +261,7 @@ struct Open {
 }
 
 struct Sites<'t> {
+    reader: Reader<'t>,
     toks: &'t [Tok],
     m: &'t [usize],
     sometimes: &'t [bool],
@@ -298,6 +312,10 @@ impl Sites<'_> {
             };
             if t.is_p('{') || t.is_p('(') || t.is_p('[') {
                 let open = self.opened(i);
+                if t.is_p('{') {
+                    let around = self.open.last().filter(|o| o.bracket);
+                    self.reader.enter(i, around.map(|o| o.at));
+                }
                 self.open.push(open);
                 if t.is_p('{') {
                     self.parameters(i);
@@ -305,6 +323,9 @@ impl Sites<'_> {
             } else if t.is_p('}') || t.is_p(')') || t.is_p(']') {
                 if self.m.get(i).is_some_and(|o| *o != NO_MATCH) {
                     let ended = self.open.pop();
+                    if t.is_p('}') {
+                        self.reader.open.pop();
+                    }
                     for name in ended.map_or(Vec::new(), |o| o.hidden) {
                         if let Some(n) = self.hidden.get_mut(&name) {
                             *n -= 1;
@@ -566,7 +587,19 @@ impl Sites<'_> {
         // A part of a chain, a named argument, or the name of a declaration.
         let line = self.tok(i).map_or(0, |t| t.line);
         let named = |p: &Tok| p.kind == Kind::Ident && p.line == line && !p.is_id("else");
-        if before.is_some_and(|p| p.is_p('.') || named(p))
+        // `p.ext.v = ...`, `project(":x").ext.v = ...`: of another project, or
+        // of this one.
+        let is_ext = self
+            .tok(i)
+            .is_some_and(|t| t.is_id("ext") || t.is_id("extra"));
+        let after_a_dot = before.is_some_and(|p| p.is_p('.'));
+        let place = (is_ext && after_a_dot).then(|| self.reader.statement(i));
+        // That of `rootProject.ext` is read from the start of the chain.
+        let of_another = place
+            .flatten()
+            .and_then(|p| p.spread)
+            .is_some_and(|s| !s.is_root());
+        if (before.is_some_and(|p| p.is_p('.') || named(p)) && !of_another)
             || self.open.last().is_some_and(|o| o.bracket)
         {
             return;
@@ -656,10 +689,11 @@ impl Sites<'_> {
                 continue;
             }
             // Changing a map keeps the rest of it.
-            let sometimes = name.ends_with(".*");
+            let sometimes = name.ends_with(".*") || of_another;
             self.push(&name, val, line, (i, end), sometimes, shared);
             if let Some(site) = self.found.last_mut() {
                 (site.shared, site.of_root) = (shared, of_root && shared);
+                site.cross |= of_another;
             }
         }
     }
@@ -742,13 +776,73 @@ pub(crate) fn of_a_map(expr: &str) -> Option<String> {
             && s.chars()
                 .all(|c| c.is_alphanumeric() || c == '_' || more.contains(c))
     };
-    let names = ["ext", "extra", "properties", "project.ext", "project.extra"];
-    (word(map, ".") && word(key, "-.") && !names.contains(&map) && !map.ends_with(".extra"))
-        .then(|| format!("{map}.{key}"))
+    let of_a_project = ["ext", "extra", "properties"]
+        .iter()
+        .any(|name| map.rsplit('.').next() == Some(name));
+    (word(map, ".") && word(key, "-.") && !of_a_project).then(|| format!("{map}.{key}"))
+}
+
+/// The name of a property that an expression reads by a text:
+/// `property("x")`, `extra["x"]`, `providers.gradleProperty("x")`. `None`: it
+/// is no such call, as `props.getProperty("x")` of a file that the script
+/// reads, or `System.getProperty("x")`.
+pub(crate) fn property_name(expr: &str) -> Option<&str> {
+    let expr = expr.trim();
+    let open = expr.find(['(', '['])?;
+    let (call, rest) = expr.split_at(open);
+    if call.is_empty() {
+        // `(property("x") as String)`
+        return property_name(expr.strip_prefix('(')?.strip_suffix(')')?);
+    }
+    let (on, name) = call.rsplit_once('.').unwrap_or(("", call));
+    let of_a_project = |on: &str| {
+        let mut parts = on.split('.').filter(|p| !p.is_empty());
+        parts.all(|p| matches!(p, "project" | "rootProject" | "this"))
+    };
+    let on_its_own = |on: &str| {
+        let on = on.strip_suffix("ext").or(on.strip_suffix("extra"));
+        on.is_some_and(of_a_project)
+    };
+    let known = match name {
+        "property" | "findProperty" | "getProperty" | "ext" | "extra" | "properties"
+        | "hasProperty" => of_a_project(on) || on_its_own(on),
+        "get" | "getOrNull" => on_its_own(on),
+        "gradleProperty" => on.rsplit('.').next() == Some("providers"),
+        _ => false,
+    };
+    let quote = rest
+        .get(1..2)
+        .filter(|q| known && ["\"", "'"].contains(q))?;
+    let (key, after) = rest.get(2..)?.split_once(quote)?;
+    let close = if rest.starts_with('(') { ')' } else { ']' };
+    let after = after.trim_start().strip_prefix(close)?.trim();
+    if name == "hasProperty" {
+        // `hasProperty("x") ? x : "1.5"`
+        let read = after.strip_prefix('?')?.split_once(':')?.0.trim();
+        return (read == key || property_name(read) == Some(key)).then_some(key);
+    }
+    // What a value that is there goes through unchanged: `.toString()`, a
+    // default, and not `.replace(...)`.
+    let same = [
+        "!!",
+        "as String?",
+        "as String",
+        ".toString()",
+        "?.toString()",
+        ".get()",
+        ".orNull",
+        ".trim()",
+    ];
+    let mut left = after;
+    while let Some(more) = same.iter().find_map(|s| left.strip_prefix(s)) {
+        left = more.trim_start();
+    }
+    let default = ["?:", ".getOrElse(", ".orElse("];
+    (left.is_empty() || default.iter().any(|d| left.starts_with(d))).then_some(key)
 }
 
 /// The variables of a script.
-pub(crate) fn vars(toks: &[Tok], m: &[usize], sometimes: &[bool]) -> Vars {
+pub(crate) fn vars(toks: &[Tok], m: &[usize], sometimes: &[bool], kotlin: bool) -> Vars {
     let mut weighty = Vec::with_capacity(toks.len() + 1);
     let mut count = 0u32;
     for t in toks {
@@ -758,6 +852,7 @@ pub(crate) fn vars(toks: &[Tok], m: &[usize], sometimes: &[bool]) -> Vars {
     }
     weighty.push(count);
     let mut sites = Sites {
+        reader: Reader::new(toks, m, kotlin),
         toks,
         m,
         sometimes,
@@ -854,7 +949,7 @@ pub(crate) struct Extends {
 /// The configuration that an expression names: `mine`, `"mine"`,
 /// `configurations.mine`, `configurations["mine"]`,
 /// `configurations.named("mine")`, each also with `.get()`.
-pub(super) fn configuration(toks: &[Tok]) -> Option<String> {
+fn configuration(toks: &[Tok]) -> Option<String> {
     let mut e = toks;
     while let [rest @ .., dot, get, open, close] = e {
         if !(dot.is_p('.') && get.is_id("get") && open.is_p('(') && close.is_p(')')) {
@@ -870,7 +965,9 @@ pub(super) fn configuration(toks: &[Tok]) -> Option<String> {
     }
     let name = match e {
         [one] => one,
-        [all, dot, one] if all.is_id("configurations") && dot.is_p('.') => one,
+        [all, dot, one] if all.is_id("configurations") && dot.is_p('.') => {
+            return text_or_name(one).filter(|name| !is_of_the_container(name));
+        }
         [all, open, one, close]
             if all.is_id("configurations") && open.is_p('[') && close.is_p(']') =>
         {
@@ -881,21 +978,28 @@ pub(super) fn configuration(toks: &[Tok]) -> Option<String> {
                 && dot.is_p('.')
                 && open.is_p('(')
                 && close.is_p(')')
-                && ["named", "getByName", "maybeCreate", "create", "register"]
-                    .contains(&by.text.as_str()) =>
+                && CALLS_BY_NAME.contains(&by.text.as_str()) =>
         {
             one
         }
         _ => return None,
     };
-    let is_name = name.kind == Kind::Ident || is_text(name);
-    is_name.then(|| name.text.clone())
+    // In brackets a name is a variable.
+    if e.len() == 1 {
+        text_or_name(name)
+    } else {
+        is_text(name).then(|| name.text.clone())
+    }
+}
+
+fn text_or_name(t: &Tok) -> Option<String> {
+    (t.kind == Kind::Ident || is_text(t)).then(|| t.text.clone())
 }
 
 /// The configuration that the block opening at `open` configures, when it is
 /// one: `mine {` inside `configurations {`, `configurations.named("mine") {`,
 /// `val mine by configurations.creating {`.
-pub(super) fn configured(toks: &[Tok], m: &[usize], open: usize, outer: bool) -> Option<String> {
+fn configured(toks: &[Tok], m: &[usize], open: usize, outer: bool) -> Option<String> {
     let last = open.checked_sub(1)?;
     let (name, _) = callee(toks, m, open).or_else(|| {
         // `configurations["mine"] {`
@@ -904,10 +1008,7 @@ pub(super) fn configured(toks: &[Tok], m: &[usize], open: usize, outer: bool) ->
     })?;
     let (start, _) = chain_start(toks, m, name);
     if matches!(toks.get(name)?.text.as_str(), "creating" | "registering") {
-        let by = start.checked_sub(1)?;
-        return (toks.get(by)?.is_id("by"))
-            .then(|| toks.get(by.checked_sub(1)?).map(|t| t.text.clone()))
-            .flatten();
+        return before_by(toks, start).map(|t| t.text.clone());
     }
     let chain = toks.get(start..open)?;
     if chain.first()?.is_id("configurations") {
@@ -917,14 +1018,22 @@ pub(super) fn configured(toks: &[Tok], m: &[usize], open: usize, outer: bool) ->
         return None;
     }
     match chain {
+        [one] if is_of_the_container(&one.text) => None,
         [one] => Some(one.text.clone()),
         [by, open, one, close] if open.is_p('(') && close.is_p(')') && is_text(one) => {
-            ["named", "getByName", "maybeCreate", "create", "register"]
-                .contains(&by.text.as_str())
-                .then(|| one.text.clone())
+            (CALLS_BY_NAME.contains(&by.text.as_str())).then(|| one.text.clone())
         }
         _ => None,
     }
+}
+
+/// The name of `val mine by ...` and `val mine: Configuration by ...`, whose
+/// value starts at `start`.
+fn before_by(toks: &[Tok], start: usize) -> Option<&Tok> {
+    let by = start.checked_sub(1)?;
+    let last = by.checked_sub(1).filter(|_| toks[by].is_id("by"))?;
+    let typed = last.checked_sub(2).filter(|_| toks[last - 1].is_p(':'));
+    toks.get(typed.unwrap_or(last))
 }
 
 /// Words in `configurations {}` that name no configuration.
@@ -932,6 +1041,19 @@ const OF_ALL: &[&str] = &["all", "configureEach", "each", "matching", "if", "els
 
 pub(crate) fn extends(toks: &[Tok], m: &[usize], sometimes: &[bool]) -> Extends {
     let mut out = Extends::default();
+    // Variables, which can be a configuration of another name.
+    let mut variables: HashSet<&str> = HashSet::new();
+    for (i, t) in toks.iter().enumerate() {
+        let assigned = toks.get(i + 1).is_some_and(|n| n.is_p('='));
+        let declared = i.checked_sub(1).and_then(|k| toks.get(k));
+        if assigned
+            && t.kind == Kind::Ident
+            && declared.is_some_and(|d| d.kind == Kind::Ident && d.line == t.line)
+        {
+            variables.insert(&t.text);
+        }
+    }
+    let is_variable = |e: &[Tok]| matches!(e, [one, ..] if variables.contains(one.text.as_str()));
     // For each open block whether it is `configurations {`, `sourceSets {`,
     // and the configuration it is for.
     #[derive(Default)]
@@ -985,8 +1107,7 @@ pub(crate) fn extends(toks: &[Tok], m: &[usize], sometimes: &[bool]) -> Extends 
                 };
                 let name = if t.text.ends_with("ing") {
                     // `val mine by configurations.creating`
-                    let by = start.checked_sub(1).filter(|k| toks[*k].is_id("by"));
-                    by.and_then(|k| toks.get(k.checked_sub(1)?))
+                    before_by(toks, start)
                 } else {
                     let k = i + 1 + usize::from(next.is_some_and(|n| n.is_p('(')));
                     toks.get(k).filter(|t| is_text(t))
@@ -1000,10 +1121,10 @@ pub(crate) fn extends(toks: &[Tok], m: &[usize], sometimes: &[bool]) -> Extends 
                     out.sets.insert(name);
                 }
             }
-            "extendsFrom" if i >= read => {
+            "extendsFrom" | "setExtendsFrom" if i >= read => {
                 let (start, _) = chain_start(toks, m, i);
                 let sub = if start < i {
-                    toks.get(start..i - 1).and_then(configuration)
+                    (toks.get(start..i - 1).filter(|e| !is_variable(e))).and_then(configuration)
                 } else {
                     open.last().and_then(|b| b.one.clone())
                 };
@@ -1011,8 +1132,12 @@ pub(crate) fn extends(toks: &[Tok], m: &[usize], sometimes: &[bool]) -> Extends 
                     read = end;
                     args
                 });
-                let sups: Option<Vec<String>> =
-                    args.and_then(|a| a.iter().map(|a| configuration(a)).collect());
+                let sups: Option<Vec<String>> = args.and_then(|a| {
+                    let of = a
+                        .iter()
+                        .map(|a| configuration(a).filter(|_| !is_variable(a)));
+                    of.collect()
+                });
                 let (Some(sub), Some(sups)) = (sub, sups) else {
                     out.unread = true;
                     continue;
