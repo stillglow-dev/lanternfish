@@ -14,8 +14,9 @@
 //! What Gradle has as a function beside its classes does not win: `java { }`,
 //! `kotlin("x")`, `println()` and `listOf()` call the logic's own function of
 //! that name when it has one without a package. Nearly every script uses these,
-//! so they count as Gradle's, and the operator guide says that such a call is
-//! not disclosed.
+//! so they count as Gradle's. A name in a block whose type is not known and one
+//! behind a dot are taken for a member too. The operator guide says that such
+//! calls are not disclosed.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -50,12 +51,12 @@ pub(super) const SETS: &[&str] = &["convention", "ext", "extensions", "extra", "
 /// short; it has none that a build is likely to give a helper of its own.
 const GRADLES: &str = "
 absolutePath abstract AbstractArchiveTask addAll ALL all annotationProcessorPath any api archiveFile
-archivesBaseName archivesName asFile asPath Attribute BIN Boolean boolean break buildDirectory by
+archivesName asFile asPath Attribute BIN Boolean boolean break buildDirectory by
 ByteArrayOutputStream capability catch Category classes classesDirs classifier collect
 compileClasspath compilerArgs components ConfigurableFileCollection configuration constructor
-contains continue Copy creating Date default DefaultTask Delete directory DirectoryProperty
-disallowChanges distributionType distributionUrl DuplicatesStrategy err eventDate every EXCLUDE Exec
-FAIL FAIL_ON_PROJECT_REPOS FAILED false File FileCollection fileMode Files filterKeysOnly find
+contains continue Copy creating Date default DefaultTask Delete directory Directory DirectoryProperty
+disallowChanges distributionType distributionUrl DuplicatesStrategy err every EXCLUDE Exec
+FAIL FAIL_ON_PROJECT_REPOS FAILED false File FileCollection Files find
 findAll findByName first flatMap for FULL getByType getting GradleException GradleVersion
 gradleVersion groovy imports in INCLUDE Inject Input InputFile InputFiles Int Integer interface
 Internal internal invoke io isPresent it JacocoReport jacocoTestReport Jar JavaCompile Javadoc
@@ -66,7 +67,7 @@ OperatingSystem orElse org orNull out output OutputDirectory OutputFile outputFi
 parallel parentFile PASSED PathSensitivity Pattern plugin PREFER_PROJECT PREFER_SETTINGS private
 Project projectDirectory projects Properties Property Provider publish readText registering
 RegularFile RegularFileProperty RepositoriesMode resolve runtimeClasspath Set set setProjectDir
-SKIPPED sources sourcesJar String Suppress Sync System Tar TaskAction Test testClasses
+SKIPPED sources sourcesJar String Suppress Sync System takeIf Tar TaskAction Test testClasses
 testClassesDirs TestExceptionFormat TestLogEvent text this time to toPath toURI toVersion true type
 URI Usage util values VERSION_11 VERSION_17 VERSION_1_8 VERSION_21 VERSION_25 versions WARN with
 withId Wrapper writeText Zip zip
@@ -119,7 +120,8 @@ const IN_DEPS: &[&str] = &[
 /// The blocks that have names which no other has, and these names. Each pair
 /// was compared with the classes of Gradle 7.6.4, 8.14.3 and 9.2.1: what the
 /// block is for has a member of that name there. (7.6 lacks
-/// `includeGroupAndSubgroups` and its opposite.)
+/// `includeGroupAndSubgroups` and its opposite.) `java` is the extension and
+/// the folders of a set of sources.
 const INSIDE: &[(&str, &str)] = &[
     ("plugins", "alias id"),
     (
@@ -156,7 +158,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("publishing", "publications"),
     (
         "pom",
-        "description developers inceptionYear licenses name scm url",
+        "ciManagement contributors description developers distributionManagement inceptionYear issueManagement licenses mailingLists name organization packaging properties scm url withXml",
     ),
     ("developers", "developer"),
     ("licenses", "license"),
@@ -164,14 +166,28 @@ const INSIDE: &[(&str, &str)] = &[
     ("license", "distribution name url"),
     ("scm", "connection developerConnection url"),
     ("artifacts", "add"),
-    ("dependencies", "add constraints"),
+    ("dependencies", "add constraints create"),
     ("constraints", "add"),
     ("gradlePlugin", "plugins"),
-    ("signing", "isRequired required sign"),
+    (
+        "signing",
+        "isRequired required sign useGpgCmd useInMemoryPgpKeys",
+    ),
     (
         "java",
-        "registerFeature toolchain withJavadocJar withSourcesJar",
+        "consistentResolution disableAutoTargetJvm manifest modularity registerFeature toolchain withJavadocJar withSourcesJar",
     ),
+    (
+        "java",
+        "destinationDirectory exclude excludes filter include includes matching source srcDir srcDirs",
+    ),
+    (
+        "application",
+        "applicationDefaultJvmArgs applicationDistribution applicationName executableDir mainClass mainModule",
+    ),
+    ("base", "archivesName distsDirectory libsDirectory"),
+    ("options", "release"),
+    ("resolutionStrategy", "force"),
     ("toolchain", "languageVersion vendor"),
     ("testing", "suites"),
     ("versionCatalogs", "create"),
@@ -193,24 +209,36 @@ const MADE: &[(&str, &str)] = &[
 
 /// Blocks of [`INSIDE`] that have nothing else of [`IN_BLOCKS`].
 const WHOLE: &[&str] = &[
+    "application",
+    "artifacts",
+    "base",
+    "buildCache",
     "constraints",
+    "content",
     "credentials",
+    "dependencyResolutionManagement",
     "developer",
     "developers",
+    "exclusiveContent",
+    "forRepository",
     "google",
+    "gradlePlugin",
     "ivy",
+    "java",
     "license",
     "licenses",
     "maven",
     "mavenCentral",
     "mavenContent",
     "mavenLocal",
+    "pluginManagement",
+    "pom",
     "scm",
+    "signing",
+    "testing",
+    "toolchain",
     "versionCatalogs",
 ];
-
-/// Words of [`IN_BLOCKS`] that a block with such a name lacks.
-const LACKS: &[(&str, &[&str])] = &[("java", &["languageVersion", "vendor"])];
 
 /// Names that what a block configures has: a task, a set of sources, a
 /// publication or a configuration.
@@ -220,7 +248,7 @@ artifactId attribute attributes because classpath commandLine configureEach cont
 dependsOn destinationDir destinationDirectory dir dirs doFirst doLast duplicatesStrategy each
 eachFile enabled encoding environment events exceptionFormat exclude excludes executable expand
 extendsFrom filter finalizedBy forEach from getByName groupId id implementationClass inputs include
-includeEmptyDirs includes instruction into isCanBeConsumed isCanBeResolved isEnabled isTransitive
+includeEmptyDirs includes into isCanBeConsumed isCanBeResolved isEnabled isTransitive
 java javaLauncher jvmArgs languageVersion main mainClass manifest matching maxHeapSize
 maxParallelForks minHeapSize mustRunAfter named onlyIf option options outputs pom register reports
 required resolutionStrategy resources shouldRunAfter showCauses showExceptions showStackTraces
@@ -230,7 +258,8 @@ workingDir xml
 ";
 
 /// Blocks that hold others, or run them for a project. They have none of the
-/// names in [`IN_BLOCKS`] but those that find or make one.
+/// names in [`IN_BLOCKS`], but for those of [`FINDS`] that the ones in
+/// [`CONTAINERS`] have.
 const HOLDERS: &[&str] = &[
     "afterEvaluate",
     "allprojects",
@@ -258,6 +287,24 @@ const FINDS: &[&str] = &[
     "registering",
     "withType",
 ];
+
+/// The blocks of containers, and what they lack of [`FINDS`].
+const CONTAINERS: &[(&str, &[&str])] = &[
+    ("configurations", &[]),
+    // Of `gradlePlugin`.
+    ("plugins", &[]),
+    ("publications", &[]),
+    (
+        "repositories",
+        &["create", "creating", "register", "registering"],
+    ),
+    ("sourceSets", &[]),
+    ("suites", &[]),
+    ("tasks", &[]),
+];
+
+/// What [`HARMLESS`] has that a value of any kind has.
+const OF_ANY: &[&str] = &["equals", "toString"];
 
 /// Functions that run a closure as the code around them.
 const RUNS: &[&str] = &["also", "each", "forEach", "let", "repeat", "run"];
@@ -415,6 +462,9 @@ fn names(
         }
         if let Some(c) = claim.next_if(|c| c.0 <= i) {
             end = c.1;
+            if v.kotlin && i == c.0 && is_function(v, i, own) {
+                return CALLS;
+            }
         }
         // What a declaration has is a row, or a row without a usable name.
         if i < end {
@@ -469,6 +519,25 @@ fn names(
         found.names |= bad;
     }
     found
+}
+
+/// Whether what looks like a declaration, `format("x")` in `dependencies`, is
+/// a call of something that is no configuration: by its name, or as `x` names
+/// no package.
+fn is_function(v: &View<'_>, i: usize, own: &HashSet<&str>) -> bool {
+    let Some(t) = v.toks.get(i).filter(|t| t.kind == Kind::Ident) else {
+        return false;
+    };
+    let word = t.text.as_str();
+    if is_configuration(word) || own.contains(word) || inside(INSIDE, "dependencies", word) {
+        return false;
+    }
+    let name = v
+        .toks
+        .get(i + 2)
+        .filter(|_| v.p(i + 1, '(') && v.p(i + 3, ')'));
+    let no_package = name.is_some_and(|s| is_plain(s) && !s.text.contains(':'));
+    no_package || HARMLESS.contains(&word) || BLOCKS.contains(word)
 }
 
 /// What the templates of the string `s` have that is strange.
@@ -676,7 +745,9 @@ fn has(v: &View<'_>, i: usize, now: At<'_>, script: Script) -> bool {
             .iter()
             .any(|p| of.is_id(p))
         {
-            return forms.is_some_and(|f| fits(v, i, f));
+            // `project.include("x")`: a name of settings or `dependencies`.
+            let elsewhere = IN_SETTINGS.contains(&word) || IN_DEPS.contains(&word);
+            return !elsewhere && forms.is_some_and(|f| fits(v, i, f));
         }
         // `tasks.license()`: nothing but its block has it.
         return !["developer", "developers", "license", "licenses", "scm"].contains(&word);
@@ -693,8 +764,11 @@ fn has(v: &View<'_>, i: usize, now: At<'_>, script: Script) -> bool {
             return true;
         }
         let holds = HOLDERS.contains(&block) || WHOLE.contains(&block);
-        let lacks = LACKS.iter().any(|(b, n)| *b == block && n.contains(&word));
-        if BLOCKS.contains(word) && !lacks && (!holds || FINDS.contains(&word)) {
+        let finds = || {
+            let mut of = CONTAINERS.iter().filter(|(b, _)| *b == block);
+            of.any(|(_, lacks)| FINDS.contains(&word) && !lacks.contains(&word))
+        };
+        if BLOCKS.contains(word) && (!holds || finds()) {
             return true;
         }
     }
@@ -707,10 +781,11 @@ fn has(v: &View<'_>, i: usize, now: At<'_>, script: Script) -> bool {
     match forms {
         Some(f) => fits(v, i, f),
         None if BLOCKS.contains(word) => false,
-        // A package, and what is no more than a value or a function of it.
+        // A package, and what is no more than a value. `format("x")` is a
+        // function of strings, and none by itself.
         None => {
             v.p(i + 1, '.')
-                || HARMLESS.contains(&word)
+                || (HARMLESS.contains(&word) && (call(v, i).is_none() || OF_ANY.contains(&word)))
                 || is_configuration(word)
                 || INFIX.contains(&word)
         }
@@ -724,6 +799,7 @@ const STRINGS: &[&str] = &[
     "let",
     "plus",
     "replace",
+    "takeIf",
     "toRegex",
     "trimIndent",
 ];

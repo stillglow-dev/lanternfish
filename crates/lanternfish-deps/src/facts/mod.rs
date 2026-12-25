@@ -182,7 +182,9 @@ use crate::version::{Scheme, Version};
 /// source of its own, and an imported BOM gives a Maven plugin no version;
 /// and a helper of an included build that is not in the repository is noted, but no
 /// link beside logic that only reads its sources, nor what is made with a build
-/// that has settings plugins alone.
+/// that has settings plugins alone; and in a Kotlin script beside logic that is
+/// away a name counts as Gradle's in fewer places (`project.include("x")`,
+/// `java { args("x") }`, `format("x")`).
 /// 21, 23, 26 to 33, 36 to 38 and 41 are left out: other changes that are not in
 /// here can have them.
 /// Raise it with every change of these rules: only facts of the same version
