@@ -274,13 +274,13 @@ if cargo nextest --version >/dev/null 2>&1; then
   git add . && git commit -q -m web
   out="$(plan)"
   has "a change under web/ leaves the server's slow programs to the full gate" "$out" \
-    "slow set deferred to full: fuzz_qs, fuzz_canon, fuzz_oracle (3 programs)$"
+    "slow set deferred to full: fuzz_qs, fuzz_canon, fuzz_oracle, sb_import_differential (4 programs)$"
 
   git checkout -q -b parser main
   echo "// x" >crates/lanternfish-server/src/qs.rs
   git add . && git commit -q -m parser
   out="$(plan)"
-  hasnt "a change to the parser runs them" "$out" "slow set deferred"
+  hasnt "a change to the parser runs them" "$out" "fuzz_"
 
   out="$(bash "$GATE" --plan --full HEAD 2>&1)"
   hasnt "a full gate defers nothing" "$out" "slow set deferred"

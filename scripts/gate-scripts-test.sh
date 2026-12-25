@@ -391,6 +391,7 @@ cargo() {
           ;;
         short_summary) ran 8; echo '     Summary [   0.310s] 7 tests run: 7 passed' ;;
         early_summary) ran 8; echo '     Summary [   0.310s] 7/8 tests run: 7 passed' ;;
+        short_start) ran 8 | sed 's/Starting 8/Starting 9/'; echo '     Summary [   0.310s] 8 tests run: 8 passed' ;;
         short_report) ran 8; report 7 0 >"$STEPS/junit.xml"; echo '     Summary [   0.310s] 8 tests run: 8 passed' ;;
         no_report) ran 8; command rm "$STEPS/junit.xml"; echo '     Summary [   0.310s] 8 tests run: 8 passed' ;;
         exits) ran 8; sed 's/^test result: ok.*;</</' "$STEPS/junit.xml" >"$REC/junit" && command cp "$REC/junit" "$STEPS/junit.xml"
@@ -770,7 +771,7 @@ part_found() {
   truth "... with cargo test too, and no other" "$([ "$(grep '^  no proof: ' <<<"$out")" = \
     "  no proof: tests/b.rs (target/debug/deps/a-1) ended before its last test, or does not say what it ran" ]; echo $?)" "$out"
   # ---- nextest: the Summary, the report and the tests that were to start agree
-  for v in short_summary early_summary short_report no_report exits; do no_outcome "$v" test-count; done
+  for v in short_start short_summary early_summary short_report no_report exits; do no_outcome "$v" test-count; done
 
   # ---- another nextest than the pinned one
   for v in "0.9.154 (9849ad241 2026-12-14)" 0.9.152-rc.1 0.9.15 0.9.1520 ""; do
@@ -791,6 +792,20 @@ part_found() {
     scripts/d-test.sh: skip the other half: no such tool
     scripts/e-test.sh: skip the other half: no such tool" ]; echo $?)" "$out"
   truth "... and are in the record beside the pass" "$(grep -q '^allowed=.*skipped themselves: 1 tests' "$LF_GATE_DIR/proof/$(git rev-parse HEAD)"; echo $?)"
+  # In each of the ways in which the tests of this repository say it.
+  cat >"$TMP/words.py" <<'PY'
+import re, sys
+line = re.search(r"^SKIP = (.*)$", open(sys.argv[1]).read(), re.M)[1]
+SKIP = eval(line, {"re": re})
+said = ["skipped: set X to run the test", "skipping: zoekt binaries not installed", "skip: no T0 manifest at /x",
+        "SKIPPED: RE2 gate needs X", "X not set; skipping", "no absolute git on this host (x): skipped",
+        "the test directory's group is 0: group case skipped", "the remedy is not run: x",
+        "a_test: NOT CHECKED, this system has no unprivileged mounts"]
+other = ["skipped = {}", "search says: skipped = 3", "test skips_nothing ... ok", "3 rows skipped", "not set"]
+sys.exit([l for l in said if not SKIP.match(l)] + [l for l in other if SKIP.match(l)] or 0)
+PY
+  out="$(python3 -I "$TMP/words.py" "$GATE" 2>&1)"
+  truth "the words by which a test says that it skipped itself are known" "$?" "$out"
   gate cargoloud
   truth "without nextest the verdict says that they are not named" \
     "$([ "$rc" = 0 ] && grep -q '^GATE PASS .*; cargo-nextest absent, .* none that skips itself is named\]' <<<"$out"; echo $?)" "$out"

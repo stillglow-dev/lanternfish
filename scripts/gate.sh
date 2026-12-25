@@ -967,6 +967,24 @@ def send(procs, sig):
             pass
 
 
+def stopped():  # which of the group of the step are, as by reading the terminal
+    # (run() ignores the signal for that, and bash 3.2 undoes it for what it starts.)
+    out = set()
+    for p in known if PROC else ():
+        try:
+            with open("/proc/%d/stat" % p, "rb") as f:
+                s = f.read().rpartition(b")")[2].split()
+        except OSError:
+            continue
+        if s[0] in b"Tt" and int(s[2]) == step:
+            out.add(p)
+    for l in () if PROC else ps("-axo", "pid=,pgid=,stat="):
+        s = l.split()
+        if len(s) == 3 and s[2][:1] == b"T" and int(s[1]) == step:
+            out.add(int(s[0]))
+    return out
+
+
 def group_of(p):
     try:
         return os.getpgid(p)
@@ -1002,6 +1020,7 @@ def end(grace):
 
 began = looked = time.monotonic()
 look(True)
+halted = set()
 while os.path.exists(steps + "/go") and os.getppid() == gate:
     time.sleep(0.05)
     now = time.monotonic()
@@ -1013,6 +1032,14 @@ while os.path.exists(steps + "/go") and os.getppid() == gate:
     if now - looked >= 2:
         looked = now
         look()
+        was, halted = halted, stopped()
+        if was & halted:  # not only for a moment
+            print("== a process of the step stands still, as one does that reads the terminal: the step is ended", flush=True)
+            try:
+                os.killpg(step, signal.SIGTERM)
+                os.killpg(step, signal.SIGCONT)
+            except OSError:
+                pass
 end(grace if os.getppid() == gate else 1)
 '
 ON_STOP='trap "" INT TERM HUP; exit 130'
@@ -1558,6 +1585,7 @@ cache any
   done
 ) >/dev/null 2>&1 &
 WATCH=$!
+disown "$WATCH" # or bash 3.2 says, after the verdict, that it was killed
 
 FAILED=""
 GOOD="" # the steps that ended well; a pass needs all of DUE in it

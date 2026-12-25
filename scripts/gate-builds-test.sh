@@ -170,6 +170,7 @@ part_build() {
   wrong_word
   built_after 7 "after the tests are built, before they run"
   built_after 9 "after the tests, before the doctests"
+  built_after 10 "while the doctests run"
   built_after 11 "after the last build"
   # The program that the tests start has no name of its own for each build.
   rm -f "$TMP/calls" "$TMP/at"
