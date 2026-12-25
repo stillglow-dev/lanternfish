@@ -47,6 +47,7 @@ fn a_condition_on_a_project_gives_the_row_to_those_for_which_it_holds() {
             "a b",
         ),
         ("subprojects { if (path.startsWith(':a')) { D } }", "a a/c"),
+        ("subprojects { if (path.startsWith('a')) { D } }", ""),
         ("subprojects { if (path.endsWith('c')) { D } }", "a/c"),
         ("subprojects { if (path.contains('a:')) { D } }", "a/c"),
         (
@@ -94,6 +95,10 @@ fn a_condition_on_a_project_gives_the_row_to_those_for_which_it_holds() {
         (
             "subprojects { if (name != 'b')\n if (name != 'a')\n println(1)\n else\n D\n}",
             "a",
+        ),
+        (
+            "subprojects { if (name != 'b')\n if (name != 'a')\n println(1)\n else\n println(2)\n else\n D\n}",
+            "b",
         ),
         ("subprojects { if (name == 'b') { }\n D\n}", "a a/c b"),
         // Another one in it.
@@ -183,6 +188,16 @@ fn a_condition_of_a_kotlin_script_is_read_in_the_same_way() {
             "subprojects { if (name == \"b\") return@subprojects\n D }",
             "a a/c",
         ),
+        // This `else` is not that of the `if`.
+        (
+            "subprojects { when { name == \"b\" -> if (x) println(1)\n else -> D } }",
+            "a a/c",
+        ),
+        ("findProject(\"a\")?.let { D }", ".?"),
+        (
+            "fun f() { }\nf()\nsubprojects { fun f() { D } }",
+            "a/c? a? b?",
+        ),
         ("x?.let { D }", ".?"),
         ("(x as String?)?.also { D }", ".?"),
         ("x.let { D }", "."),
@@ -266,6 +281,8 @@ fn a_return_decides_on_what_is_behind_it() {
             "subprojects { [1].each { if (it == 1) return }\n D }",
             "a a/c b",
         ),
+        ("subprojects { return\n D }", ""),
+        ("subprojects { for (i in x) { return }\n D }", "a/c? a? b?"),
         ("if (x) return\n D", ".?"),
         ("if (name == 'r') return\n D", ""),
         ("if (x) { throw new Exception() }\n D", "."),
@@ -315,6 +332,8 @@ fn what_a_condition_that_is_not_read_decides_is_marked() {
         // Another thing has the name.
         ("def name = 'x'\nif (name == 'x') { D }", ".?"),
         ("def f(String path) { }\nif (path == ':') { D }", ".?"),
+        ("for (name in ['r', 'x']) { if (name == 'r') { D } }", ".?"),
+        ("if (name == 'r' == x) { D }", ".?"),
         ("subprojects.each { name -> if (name == 'b') { D } }", ".?"),
         ("tasks.x { if (name == 'r') { D } }", ".?"),
         ("things.each { if (it.name == 'r') { D } }", ".?"),
@@ -367,6 +386,17 @@ fn a_condition_on_a_name_that_is_not_known_is_not_read() {
     // The name of the root is that of the folder of the checkout.
     let mut files = build(false, "", &"if (name == 'r') { D }".replace('D', D), "");
     files[0].1 = "include 'a', 'b', 'a:c'\n".into();
+    assert_eq!(rows(&read(&files)), ".?");
+    files[1].1 = "if (rootProject.name == 'r') { D }".replace('D', D);
+    assert_eq!(rows(&read(&files)), ".?");
+    // Of projects without a script it is not said for which ones it holds.
+    let mut files = build(
+        false,
+        "",
+        &"subprojects { if (name == 'a') { D } }".replace('D', D),
+        "",
+    );
+    files.retain(|(p, _)| !p.contains('/'));
     assert_eq!(rows(&read(&files)), ".?");
 }
 
@@ -460,6 +490,12 @@ fn a_convention_script_behind_a_condition_is_one_of_its_projects() {
             "",
             "a/c? a? b?",
         ),
+        (
+            "configure(subprojects.findAll { q }) { apply plugin: 'c' }\nsubprojects { apply plugin: 'c' }",
+            String::new(),
+            "",
+            "a a/c b",
+        ),
     ] {
         assert_eq!(of(root, &b, more), want, "{root} {b} {more}");
     }
@@ -541,6 +577,10 @@ fn a_block_that_waits_for_a_plugin_is_for_those_that_have_it() {
             format!("{java}subprojects {{ if (name == 'b') {{ apply plugin: 'java' }} }}\n{block}"),
             "a b",
         ),
+        (
+            format!("configure(subprojects.findAll {{ q }}) {{ apply plugin: 'java' }}\n{block}"),
+            "a/c? a? b?",
+        ),
         // One that is not known can bring it.
         (
             format!("{java}project(':b') {{ apply plugin: 'y.z' }}\n{block}"),
@@ -599,6 +639,7 @@ fn a_plugin_of_a_script_counts_for_a_block_that_waits() {
     assert_eq!(of("plugins { id 'application' }", "", ""), "b");
     assert_eq!(of("plugins { id 'maven-publish' }", "", ""), "");
     assert_eq!(of("plugins { id 'java' apply false }", "", ""), "");
+    assert_eq!(of("if (x) { apply plugin: 'java' }", "", ""), "b?");
     assert_eq!(of("plugins { id 'c' }", "apply plugin: 'java'", ""), "b");
     assert_eq!(of("plugins { id 'c' }", "apply plugin: 'base'", ""), "");
     assert_eq!(
@@ -607,6 +648,8 @@ fn a_plugin_of_a_script_counts_for_a_block_that_waits() {
     );
     let all = "gradle.allprojects { apply plugin: 'java' }";
     assert_eq!(of("", "", all), "a/c? a? b?");
+    let any = "gradle.beforeProject { p -> addTo(p) }";
+    assert_eq!(of("", "", any), "a/c? a? b?");
 }
 
 /// A project that the script works out, or that a function is given.
@@ -667,6 +710,70 @@ fn a_computed_project_does_not_leave_a_sure_row_with_the_root() {
             ("fun <T> f(p: T) { D }\nf(1)", ".?"),
             ("fun f() { D }\nf()", "."),
             ("fun f(): Unit { D }\nf()", "."),
+        ],
+    );
+}
+
+/// What need not be there has no verdict on what is published of it, where the
+/// same row beside it has one.
+#[test]
+fn a_row_that_need_not_be_there_is_not_settled_for_the_artifact() {
+    let of = |more: &str| {
+        let out = run(&[
+            ("settings.gradle.kts", "rootProject.name = \"lib\"\n"),
+            ("build.gradle.kts", &format!("{GLIB}\n{more}\n")),
+        ]);
+        let d = one(&out, "build.gradle.kts", "g:v");
+        (verdict(d).0, d.use_unknown)
+    };
+    let d = "dependencies { api(\"g:v:1\") }";
+    assert_eq!(of(d), ("confirmed".into(), false));
+    for more in [
+        format!("while (x) {{ {d} }}"),
+        format!("x?.let {{ {d} }}"),
+        format!("if (name == \"no\" || x) {{ {d} }}"),
+        format!("for (i in x) {{ if (i == 1) break\n {d} }}"),
+    ] {
+        assert_eq!(of(&more), ("unchecked".into(), true), "{more}");
+    }
+}
+
+/// A row for projects that have no script here has the values of these, and not
+/// that of the project whose script has it.
+#[test]
+fn a_row_for_projects_without_a_script_has_their_values() {
+    let of = |root: &str| {
+        let mut files = build(false, "", root, "");
+        files.retain(|(p, _)| !p.contains('/'));
+        rows(&read(&files))
+    };
+    let d = "dependencies { implementation \"g:v:$version\" }";
+    assert_eq!(of(&format!("version = '3'\n{d}")), ".=3");
+    // That of the root is not handed down.
+    assert_eq!(of(&format!("version = '3'\nsubprojects {{ {d} }}")), ".~");
+    assert_eq!(
+        of(&format!(
+            "allprojects {{ version = '3' }}\nsubprojects {{ {d} }}"
+        )),
+        ".=3"
+    );
+}
+
+/// A list of one project is that one, for what is in the block too.
+#[test]
+fn a_block_over_a_list_of_one_is_one_for_that_project() {
+    check(
+        false,
+        &[
+            ("configure([project(':a')]) { subprojects { D } }", "a/c"),
+            ("configure([project(':a')]) { project('c') { D } }", "a/c"),
+            ("configure([project(':a')]) { if (name == 'a') { D } }", "a"),
+            ("configure([rootProject]) { subprojects { D } }", "a a/c b"),
+            // With two of them it is not said whose projects these are.
+            (
+                "configure([project(':a'), project(':b')]) { subprojects { D } }",
+                "a/c? a? b?",
+            ),
         ],
     );
 }

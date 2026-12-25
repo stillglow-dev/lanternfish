@@ -465,6 +465,20 @@ fn a_processor_that_a_parent_adds_is_there_too() {
         // Any list for the plugin that says so counts for all of them.
         let more = list("", &[("org.ex", "7")]) + &on(&list(APPEND, &[("org.b", "1")]));
         assert_eq!(of(&list("", &[(g, "1")]), &more), None, "{g}");
+        // A profile that can be active adds to it, and one that nothing makes
+        // active does not.
+        let own = list(APPEND, &[(g, "1")]);
+        let auto = own.clone() + &on(&list("", &[("org.ex", "7")]));
+        assert_eq!(of(&auto, ""), None, "{g}");
+        let named = profile("x", &list("", &[("org.ex", "7")]));
+        let named = own + &format!("<profiles>{named}</profiles>");
+        assert_eq!(of(&named, "").as_deref(), Some("1"), "{g}");
+        // The list of one can take the place of it, and say so by an attribute.
+        let own = list("", &[(g, "1")]);
+        let takes = list(" combine.self=\"override\"", &[("org.b", "7")]);
+        assert_eq!(of(&(own.clone() + &on(&takes)), ""), None, "{g}");
+        // That of a parent stands below it.
+        assert_eq!(of(&own, &takes).as_deref(), Some("1"), "{g}");
         // One list has it twice.
         let twice = list("", &[(g, "1"), ("org.ex", "7")]);
         assert_eq!(of(&twice, ""), None, "{g}");

@@ -3169,7 +3169,11 @@ fn what_the_sdk_adds_says_so() {
     );
     // Which the edge says.
     let note = &a["ok"]["results"]["results"][0]["compat_note"];
-    assert_eq!(note, &json!(lanternfish_deps::query::COMPAT_BASELINE), "{a}");
+    assert_eq!(
+        note,
+        &json!(lanternfish_deps::query::COMPAT_BASELINE),
+        "{a}"
+    );
     // It is listed among the versions, and no number counts it.
     for (args, rows) in [
         (json!({"coordinate": "nuget:old"}), Value::Null),

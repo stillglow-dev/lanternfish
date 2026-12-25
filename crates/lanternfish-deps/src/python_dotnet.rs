@@ -5823,10 +5823,8 @@ impl<'f> Eval<'f> {
         let Some(p) = self.props.get("targetframeworks") else {
             return Vec::new();
         };
-        if p.uncertain && p.alts.is_empty() {
-            return Vec::new();
-        }
-        // What is not known in a list can only add to it.
+        // What is not known in a list can only add to it. One that need not be set
+        // has an empty value among the others.
         let list = |s: &str| -> Vec<String> {
             let all = s.split(';').map(str::trim);
             let all = all.filter(|t| !t.is_empty() && !t.contains(['$', '%', '@']));
@@ -12167,6 +12165,29 @@ n = "2"
                     items(&on(EIGHT))
                 ),
                 vec!["x ?"],
+            ),
+            // One for all projects, a project SDK, and an import by a path that
+            // is one of two.
+            (
+                format!(
+                    "<PropertyGroup><ManagePackageVersionsCentrally Condition=\"{OPEN}\">true</ManagePackageVersionsCentrally></PropertyGroup>{}",
+                    items("<GlobalPackageReference Include=\"X\" Version=\"1\"/>")
+                ),
+                vec!["x ?"],
+            ),
+            (
+                format!("<Import Sdk=\"Acme.X/1.0\" Project=\"a.props\" Condition=\"{OPEN}\"/>"),
+                vec!["acme.x ?"],
+            ),
+            (
+                "<Import Sdk=\"Acme.X/1.0\" Project=\"a.props\"/>".into(),
+                vec!["acme.x"],
+            ),
+            (
+                format!(
+                    "{BOTH}<PropertyGroup><F>o.props</F><F Condition=\"{OPEN}\">no.props</F></PropertyGroup><ImportGroup Condition=\"{EIGHT}\"><Import Project=\"$(F)\"/></ImportGroup>"
+                ),
+                vec!["y ?"],
             ),
             // The branches of a `Choose`, an import, and one that is taken away.
             (
