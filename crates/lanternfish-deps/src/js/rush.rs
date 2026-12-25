@@ -5,7 +5,7 @@
 //! may change in the projects that the `rush.json` lists; each of these
 //! projects has a note then. Of a `rush.json` that is there and not read (a
 //! link, too large, no JSON) it is not known which ones it lists, nor for which
-//! tool: every package below it has the note then.
+//! tool: every package below it has the note then, but for the autoinstallers.
 
 use super::*;
 
@@ -28,6 +28,15 @@ fn root_of(path: &str) -> Option<&str> {
         (rest.matches('/').count() == depth).then(|| &dir[..at])
     })?;
     (root.is_empty() || root.ends_with('/')).then(|| root.trim_end_matches('/'))
+}
+
+/// Whether the package in `dir` is an autoinstaller of the Rush in `root`:
+/// what the commands of Rush run with. It is no project, and Rush installs it by
+/// itself, without the settings for the projects.
+fn is_autoinstaller(root: &str, dir: &str) -> bool {
+    let below = crate::folders::from_folder(root, dir);
+    let name = below.strip_prefix("common/autoinstallers/");
+    name.is_some_and(|n| !n.is_empty() && !n.contains('/'))
 }
 
 /// Whether `path` is a file of Rush that is read here.
@@ -199,7 +208,7 @@ impl Rush {
         let above = (!self.unread.is_empty()).then(|| ups(dir).skip(1));
         let above = above.into_iter().flatten().filter(|root| {
             let same = self.unread.get(&root.len());
-            same.is_some_and(|all| all.contains(*root))
+            same.is_some_and(|all| all.contains(*root)) && !is_autoinstaller(root, dir)
         });
         for root in listed.chain(above.take(MAX_ROOTS)) {
             let Some(s) = self.settings.get(root) else {

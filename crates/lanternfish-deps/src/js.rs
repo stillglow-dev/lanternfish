@@ -8808,6 +8808,8 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
                 ("package.json".into(), A),
                 (format!("{root}apps/a/package.json"), A),
                 (format!("{root}tools/package.json"), r#"{"name": "t"}"#),
+                // Rush installs what is in one of these by itself.
+                (format!("{root}common/autoinstallers/a/package.json"), A),
             ];
             files.extend(given.iter().map(|(p, t)| (format!("{root}{p}"), *t)));
             let files: Vec<SourceFile> = files.iter().map(|(p, t)| file(p, t)).collect();
@@ -8852,6 +8854,16 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
         let other = [("w/common/config/rush/.pnpmfile.cjs", "")];
         assert_eq!(of("", &other, &["rush.json"]), [""; 0]);
         assert_eq!(of("w/", &[(hooks, "")], &["a/rush.json"]), [""; 0]);
+        // Only a folder of that kind is left out.
+        for at in [
+            "common/autoinstallers/a/b",
+            "x/autoinstallers/a",
+            "autoinstallers/a",
+        ] {
+            let path = format!("{at}/package.json");
+            let given = of("", &[(hooks, ""), (&path, A)], &["rush.json"]);
+            assert!(given.contains(&path), "{given:?}");
+        }
     }
 
     /// The files that the parser asks for, each once.
