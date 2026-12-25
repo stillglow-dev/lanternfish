@@ -1212,7 +1212,8 @@ fn concise(tool: &str, env: &Value) -> String {
 }
 
 /// The envelope facts, one per line: `complete: false (…)`, each
-/// `skipped:` entry, and `snapshot:`.
+/// `skipped:` entry, and `snapshot:`. Each stays one line whatever its
+/// values hold ([`crate::meta::one_line`]).
 fn facts(env: &Value) -> String {
     let mut out = Vec::new();
     // First, so a cut text keeps it (the head of the facts survives).
@@ -1301,7 +1302,7 @@ fn facts(env: &Value) -> String {
         ));
     }
     out.push(format!("snapshot: {}", s(env, "snapshot")));
-    out.join("\n")
+    crate::meta::join_lines(&out)
 }
 
 /// The HTTP status of a tool error (design §9.1). Invisible objects are
@@ -1374,6 +1375,22 @@ mod tests {
             true,
         );
         assert_facts(&detailed);
+    }
+
+    #[test]
+    fn every_value_of_the_facts_stays_on_its_line() {
+        let skip = |scope: Value| {
+            json!({"reason": "no_dep_graph", "scope": scope, "count": 2,
+                   "suggested": {"param": "refs", "hint": "rebuild"}})
+        };
+        let env = json!({
+            "cursor": "c1", "complete": false,
+            "truncation_reason": {"kind": "cap", "hint": "narrow", "also": ["k_limit"]},
+            "skipped": [skip(json!({"repo": "h/a", "ref": "refs/heads/main"})),
+                        skip(json!({"repo": "h/b"})), skip(json!({"ref": "refs/heads/dev"}))],
+            "skipped_hint": "sh", "query_note": "qn", "snapshot": "lfs1.t"
+        });
+        crate::meta::line_tests::assert_one_line_each("facts", &env, &[], facts);
     }
 
     #[test]

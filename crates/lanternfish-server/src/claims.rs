@@ -2737,7 +2737,8 @@ fn st<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
-/// One line per claim (design §2.2).
+/// One line per claim (design §2.2), whatever its values hold
+/// ([`crate::meta::one_line`]).
 pub fn concise(results: &Value) -> String {
     let mut out = Vec::new();
     for r in results.as_array().map(Vec::as_slice).unwrap_or_default() {
@@ -2769,7 +2770,7 @@ pub fn concise(results: &Value) -> String {
         }
         out.push(line);
     }
-    out.join("\n")
+    crate::meta::join_lines(&out)
 }
 
 #[cfg(test)]
@@ -2820,6 +2821,25 @@ mod tests {
         );
         assert_eq!(parse_cite("h/a/b:main"), None);
         assert_eq!(parse_cite("h/a/b@main:"), None);
+    }
+
+    #[test]
+    fn every_value_of_a_claim_stays_on_its_line() {
+        let r = json!([
+            {"id": "c1", "verdict": "supported", "reason_code": "declared", "kind": "depends_on",
+             "repo": "h/a", "ref": "refs/heads/main", "reason": "declares lib ^1",
+             "evidence": ["h/a@main:p#L1", "h/a@main:q#L2"], "cite_check": "moved",
+             "better_cite": "h/a@main:p#L3"},
+            {"id": "c2", "verdict": "unverifiable", "reason_code": "cap", "kind": "contains",
+             "repo": "h/b", "reason": "cut"}
+        ]);
+        crate::meta::line_tests::assert_one_line_each("claims", &r, &[], concise);
+        assert_eq!(
+            concise(&r),
+            "[c1] supported declared depends_on h/a@main — declares lib ^1 | h/a@main:p#L1, \
+             h/a@main:q#L2  cite:moved → h/a@main:p#L3\n\
+             [c2] unverifiable cap contains h/b — cut"
+        );
     }
 
     #[test]

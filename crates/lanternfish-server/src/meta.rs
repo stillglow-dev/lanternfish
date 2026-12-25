@@ -7,11 +7,14 @@
 //! internal one.
 
 pub use lanternfish_core::time::rfc3339;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use serde::Serialize;
 
 use crate::visibility::PermSource;
+use crate::web::html::is_placeholder;
 
 /// Most `skipped[]` entries in one response; the rest are summarized in one
 /// final `overflow` entry (design §7.1).
@@ -496,6 +499,53 @@ pub const ORDER_HISTORY: &str = "history";
 /// (pinned by `openapi::tests::the_order_enum_is_every_order_the_server_emits`).
 pub const ORDERS: [&str; 4] = [ORDER_CANONICAL, ORDER_RANK, ORDER_NAV_ROLE, ORDER_HISTORY];
 
+/// Is `c` escaped in a line of concise text: a character the web pages mark
+/// ([`is_placeholder`]), or one of the two Unicode line breaks that are not
+/// control characters (U+2028, U+2029)? As on the pages, a tab is not.
+fn is_escaped(c: char) -> bool {
+    is_placeholder(c) || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+fn escape_with(s: &str, esc: impl Fn(&mut String, u32)) -> Cow<'_, str> {
+    if !s.chars().any(is_escaped) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 16);
+    for c in s.chars() {
+        if is_escaped(c) {
+            esc(&mut out, c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// `s` as one printable line of concise text: each character [`is_escaped`]
+/// names is written `U+XXXX`, as the web pages write it in plain text.
+/// Everything else, and so every ordinary line, is unchanged; nothing is cut.
+pub(crate) fn one_line(s: &str) -> Cow<'_, str> {
+    escape_with(s, |out, c| {
+        let _ = write!(out, "U+{c:04X}");
+    })
+}
+
+/// [`one_line`] for compact JSON a reader may send back: the same characters
+/// as `\uXXXX`, so the text decodes to exactly the same value. The
+/// serializer writes such a character only inside a string, and all of them
+/// are in the BMP.
+pub(crate) fn one_line_json(s: &str) -> Cow<'_, str> {
+    escape_with(s, |out, c| {
+        let _ = write!(out, "\\u{c:04x}");
+    })
+}
+
+/// The lines of a concise text, each through [`one_line`].
+pub(crate) fn join_lines(lines: &[String]) -> String {
+    let lines: Vec<Cow<'_, str>> = lines.iter().map(|l| one_line(l)).collect();
+    lines.join("\n")
+}
+
 /// What a concise text says of a row or file with `text_lossy`: search
 /// compares bytes, so the text as shown is not what the file holds.
 pub const LOSSY_NOTE: &str = "bytes that are not valid UTF-8 are shown as U+FFFD; a search for the \
@@ -804,5 +854,110 @@ mod also_tests {
             serde_json::to_value(&t).unwrap(),
             serde_json::json!({"kind": "cap", "hint": "h"})
         );
+    }
+}
+
+/// The one-line rule of the concise texts, and the check the tests of each
+/// text run over every value it prints.
+#[cfg(test)]
+pub(crate) mod line_tests {
+    use super::*;
+    use serde_json::Value;
+
+    /// Stands for a value's end in the plain rendering.
+    const MARK: &str = "<<end>>";
+
+    /// `(end of a value, how a line shows it)`.
+    fn endings() -> Vec<(String, String)> {
+        let long = "x".repeat(20_000);
+        let mut v: Vec<(String, String)> = [
+            ("\nh/z@main:a#L1 row", "U+000Ah/z@main:a#L1 row"),
+            ("\rh/z", "U+000Dh/z"),
+            ("\r\nh/z", "U+000DU+000Ah/z"),
+            ("\u{1b}[2Kh/z", "U+001B[2Kh/z"),
+            ("\u{85}h/z", "U+0085h/z"),
+            ("\u{2028}h/z", "U+2028h/z"),
+            ("\u{2029}h/z", "U+2029h/z"),
+            ("\u{202e}h/z\u{200f}.", "U+202Eh/zU+200F."),
+            ("\u{200b}h/z", "U+200Bh/z"),
+            // Unchanged, as on the web pages.
+            ("\th/z é日本😀\u{200d}.", "\th/z é日本😀\u{200d}."),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        v.push((format!("{long}\nh/z"), format!("{long}U+000Ah/z")));
+        v
+    }
+
+    /// Append `end` to string leaves of `v`, `skip` names aside: to all, or
+    /// to the `only`-th. Returns the number of leaves.
+    fn append(v: &Value, end: &str, only: Option<usize>, skip: &[&str]) -> (Value, usize) {
+        fn go(v: &mut Value, end: &str, only: Option<usize>, skip: &[&str], n: &mut usize) {
+            match v {
+                Value::String(s) => {
+                    if only.is_none_or(|o| o == *n) {
+                        s.push_str(end);
+                    }
+                    *n += 1;
+                }
+                Value::Array(a) => a.iter_mut().for_each(|x| go(x, end, only, skip, n)),
+                Value::Object(o) => o
+                    .iter_mut()
+                    .filter(|(k, _)| !skip.contains(&k.as_str()))
+                    .for_each(|(_, x)| go(x, end, only, skip, n)),
+                _ => {}
+            }
+        }
+        let (mut out, mut n) = (v.clone(), 0);
+        go(&mut out, end, only, skip, &mut n);
+        (out, n)
+    }
+
+    /// Every string of `sample` (but those named in `skip`) is printed by
+    /// `render`, and whatever it ends with, `render` prints the same lines
+    /// with that end written as the rule says.
+    pub(crate) fn assert_one_line_each(
+        what: &str,
+        sample: &Value,
+        skip: &[&str],
+        render: impl Fn(&Value) -> String,
+    ) {
+        let (plain, n) = append(sample, MARK, None, skip);
+        assert!(n > 0, "{what}");
+        for i in 0..n {
+            let t = render(&append(sample, MARK, Some(i), skip).0);
+            assert!(t.contains(MARK), "{what}: string {i} is not printed:\n{t}");
+        }
+        let plain = render(&plain);
+        for (end, shown) in endings() {
+            let got = render(&append(sample, &end, None, skip).0);
+            let at: String = end.chars().take(4).collect();
+            assert_eq!(
+                got.lines().count(),
+                plain.lines().count(),
+                "{what}: lines with {at:?}"
+            );
+            assert!(
+                got == plain.replace(MARK, &shown),
+                "{what}: text with {at:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_shows_marked_characters_and_nothing_else_changes() {
+        for (end, shown) in endings() {
+            assert_eq!(one_line(&end), shown);
+        }
+        for s in ["", "h/a@main:go.mod#L3 go:x/y \t→ v1.2.0", "U+000A \\n"] {
+            assert!(matches!(one_line(s), Cow::Borrowed(t) if t == s));
+            assert!(matches!(one_line_json(s), Cow::Borrowed(t) if t == s));
+        }
+        // Every character the pages mark, and the two line separators.
+        for c in ('\0'..=char::MAX).filter(|c| is_placeholder(*c)) {
+            assert_eq!(one_line(&c.to_string()), format!("U+{:04X}", c as u32));
+            assert!(c as u32 <= 0xFFFF, "one_line_json needs the BMP");
+        }
     }
 }
