@@ -75,6 +75,8 @@ use crate::parser::{
 };
 use crate::work::{Budget, step};
 
+mod sdk_packages;
+
 /// Python + NuGet extractor.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PythonDotnetParser;
@@ -114,6 +116,12 @@ pub(crate) fn is_nuget_lock(path: &str) -> bool {
 
 fn is_packages_config(path: &str) -> bool {
     basename(path).eq_ignore_ascii_case("packages.config")
+}
+
+/// A component of ASP.NET. It is not read; that it is there makes the SDK add
+/// a package.
+pub(crate) fn is_razor(path: &str) -> bool {
+    ends_with_any(path, &[".razor"])
 }
 
 /// Every file the NuGet half reads.
@@ -182,6 +190,7 @@ impl EcosystemParser for PythonDotnetParser {
             }
         }
         run_python(&py, input.symlinks, &mut out);
+        over.extend(input.unread.iter().cloned());
         let links = input.symlinks.iter().map(String::as_str);
         let away = links.chain(input.gitlinks.iter().map(|g| g.path.as_str()));
         run_dotnet(&net, away.map(str::to_string).collect(), over, &mut out);
@@ -253,6 +262,12 @@ impl<'l> Out<'l> {
             return false;
         }
         true
+    }
+
+    /// Whether the file at `path` has as many facts as are kept.
+    fn is_full(&self, path: &str) -> bool {
+        let n = self.facts.get(path).copied().unwrap_or(0);
+        n >= self.limits.max_facts_per_file
     }
 
     fn module(&mut self, m: Module) -> ModuleIdx {
@@ -335,6 +350,22 @@ impl<'l> Out<'l> {
             let code = DiagCode::UnevaluatedExpression;
             let msg = not_in_full::IMPORTED.to_string();
             self.push(project.clone(), Severity::Info, code, msg);
+        }
+    }
+
+    /// The project imports a file that could not be read.
+    fn unread_import(&mut self) {
+        if let Some(project) = self.project.clone() {
+            let code = DiagCode::UnevaluatedExpression;
+            self.push(project, Severity::Info, code, not_in_full::IMPORTED.into());
+        }
+    }
+
+    /// Take back the notes after the first `n`.
+    fn undo_notes(&mut self, n: usize) {
+        for d in self.o.diagnostics.drain(n..) {
+            let at = d.provenance;
+            self.diags.remove(&(at.path, at.line, d.code, d.message));
         }
     }
 
@@ -3287,6 +3318,8 @@ struct Item<'f> {
     global: bool,
     /// The SDK adds it, with a version that only the SDK knows.
     of_sdk: bool,
+    /// And not where the project has a reference of its own.
+    implicit: bool,
 }
 
 /// What one or more `Update` items do to a value of the items before them.
@@ -3464,6 +3497,8 @@ struct NetCx<'f> {
     away: HashSet<String>,
     /// The files that could not be read. Each has a note that says so.
     unread: HashSet<String>,
+    /// The components of ASP.NET, by path.
+    razor: BTreeSet<String>,
     /// What is left of [`Limits::max_steps`]: one is about one element or a
     /// short text.
     left: Budget,
@@ -3518,6 +3553,16 @@ impl NetCx<'_> {
             Some(p) => There::OtherCase(p.clone()),
             None => There::Nothing,
         }
+    }
+
+    /// Whether a component of ASP.NET is in `dir` or below it.
+    fn has_razor(&self, dir: &str) -> bool {
+        if dir.is_empty() {
+            return !self.razor.is_empty();
+        }
+        let below = format!("{dir}/");
+        let mut from = self.razor.range(below.clone()..);
+        from.next().is_some_and(|p| p.starts_with(&below))
     }
 
     /// `name` in `dir` or the nearest ancestor that has it.
@@ -3803,6 +3848,14 @@ struct Eval<'f> {
     sdk_at: Option<usize>,
     /// The SDK adds those of F#; and whether that is certain.
     fsharp: Option<bool>,
+    /// The SDKs that the project names.
+    sdks: sdk_packages::Sdks,
+    /// It uses `MSTest.Sdk`: the versions of it, and whether that is certain.
+    mstest: Option<(Vec<String>, bool)>,
+    /// `TargetFrameworks`, where the project gives `TargetFramework` a value
+    /// too. A build for each of them has its name as the value of that,
+    /// whatever a file says.
+    inner: Option<Prop<'f>>,
     /// The kinds of items with a version in an `ItemDefinitionGroup`.
     defaults: HashSet<String>,
     /// The file that is evaluated.
@@ -4117,7 +4170,7 @@ fn split_args(inner: &str) -> Option<Vec<&str>> {
 
 /// Whether the file at `path` is of a kind that is looked at: when it is not
 /// there, no such file is.
-fn may_be_read(path: &str) -> bool {
+pub(crate) fn may_be_read(path: &str) -> bool {
     let kinds = [".props", ".targets", ".projitems"];
     ends_with_any(path, &kinds) || is_msbuild_project(path) || is_user_file(path)
 }
@@ -4189,6 +4242,11 @@ fn varies(name: &str) -> bool {
     )
 }
 
+/// Whether the environment gives the property a value.
+fn of_environment(name: &str) -> bool {
+    matches!(name, "home" | "path" | "user" | "username" | "temp" | "tmp")
+}
+
 /// A property's value for a condition: `None` when it cannot be known
 /// statically (see [`SDK_PROPERTIES`], `MSBuild*`, an unevaluated
 /// value, or a name no read file ever sets, which the SDK, a package or the
@@ -4203,11 +4261,7 @@ fn cond_prop(
     name: &str,
 ) -> Option<String> {
     let n = name.to_ascii_lowercase();
-    // The environment gives these a value.
-    if matches!(
-        n.as_str(),
-        "home" | "path" | "user" | "username" | "temp" | "tmp"
-    ) {
+    if of_environment(&n) {
         return None;
     }
     // The project's own name is fixed by its file; other `MSBuild*`
@@ -4410,9 +4464,43 @@ impl<'f> Eval<'f> {
     /// [`interp_all`] with the properties so far. Each value is one that is
     /// paid for.
     fn values(&self, cx: &NetCx<'_>, s: &str) -> (Vec<String>, bool) {
-        let (all, ok) = interp_all(s, &self.props);
+        let (all, ok) = interp_all(&self.without_unset(s), &self.props);
         cx.spend_text(s.len() + all.iter().map(String::len).sum::<usize>());
         (all, ok)
+    }
+
+    /// The list `s` with nothing in place of an entry that is a property
+    /// without a value (`$(Shared);Left`). Where no entry is left, `s` stays:
+    /// somebody has to set the property then.
+    fn without_unset<'s>(&self, s: &'s str) -> std::borrow::Cow<'s, str> {
+        use std::borrow::Cow;
+        if self.blind || !s.contains(';') || !s.contains("$(") {
+            return Cow::Borrowed(s);
+        }
+        let unset = |entry: &str| {
+            let name = entry.trim().strip_prefix("$(");
+            let Some(name) = name.and_then(|n| n.strip_suffix(')')) else {
+                return false;
+            };
+            let name = name.trim().to_ascii_lowercase();
+            let mut chars = name.bytes();
+            !name.is_empty()
+                && chars.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                && !self.props.contains_key(&name)
+                && of_sdk(&name).is_none()
+                && !varies(&name)
+                && !of_environment(&name)
+                && !name.starts_with("msbuild")
+        };
+        let all: Vec<&str> = s.split(';').collect();
+        let left: Vec<&str> = all
+            .iter()
+            .map(|e| if unset(e) { "" } else { *e })
+            .collect();
+        match left.iter().all(|e| e.trim().is_empty()) {
+            true => Cow::Borrowed(s),
+            false => Cow::Owned(left.join(";")),
+        }
     }
 
     fn set_builtin(&mut self, name: &str, value: String) {
@@ -4705,6 +4793,7 @@ impl<'f> Eval<'f> {
         ];
         let names = ["targetframework", "targetframeworks"];
         let props = names.iter().filter_map(|n| self.props.get(*n));
+        let props = props.chain(&self.inner);
         let all = props.flat_map(|p| std::iter::once(&p.value).chain(&p.alts));
         all.flat_map(|v| v.split(';')).any(|tfm| {
             let tfm = tfm.trim().to_ascii_lowercase();
@@ -4731,6 +4820,7 @@ impl<'f> Eval<'f> {
             assets_open: false,
             global: false,
             of_sdk: true,
+            implicit: false,
         });
     }
 
@@ -4744,6 +4834,11 @@ impl<'f> Eval<'f> {
             .map(|it| it.include.clone())
             .collect();
         for id in ids {
+            let own = |it: &Item<'_>| !it.of_sdk && it.include.eq_ignore_ascii_case(&id);
+            if self.package_refs.iter().any(|it| own(it) && !it.open) {
+                self.package_refs
+                    .retain(|it| !it.implicit || !it.include.eq_ignore_ascii_case(&id));
+            }
             let same = |it: &&mut Item<'_>| it.include.eq_ignore_ascii_case(&id);
             let all: Vec<&mut Item<'_>> = self.package_refs.iter_mut().filter(same).collect();
             if all.len() > 1 {
@@ -4767,7 +4862,7 @@ impl<'f> Eval<'f> {
             let sets = |u: &Updates| u.before.iter().any(|u| !u.version.0.is_empty());
             let has = |it: &Item<'_>| it.include.eq_ignore_ascii_case(name);
             if self.updates.get(&key).is_some_and(sets) && !self.package_refs.iter().any(has) {
-                self.add_of_sdk(name, Vec::new(), false);
+                self.add_implicit(name, Vec::new(), false, false);
                 if let Some(it) = self.package_refs.last_mut() {
                     it.seq = 0;
                 }
@@ -4907,7 +5002,7 @@ impl<'f> Eval<'f> {
     ) {
         let Some((f, doc)) = cx.docs.get(path) else {
             self.blind = true;
-            out.carry(path, true);
+            out.unread_import();
             return;
         };
         let f: &'f SourceFile = f;
@@ -4943,7 +5038,7 @@ impl<'f> Eval<'f> {
             return;
         };
         for s in root.attr("sdk").unwrap_or("").split(';') {
-            self.sdk(f, root, s, None, unsure);
+            self.sdk(f, root, s, None, unsure, out);
         }
         let from = self.at(Some(path));
         let open = |ev: &mut Self, open| {
@@ -5012,6 +5107,9 @@ impl<'f> Eval<'f> {
                         continue;
                     }
                     for p in doc.children(child).take_while(|_| cx.spend(1)) {
+                        if self.inner.is_some() && p.name == "targetframework" {
+                            continue;
+                        }
                         // Properties are evaluated in order, so a property's
                         // own condition is decided against the table so far.
                         let own = self.decide(cx, &f.path, p, Some(&p.name));
@@ -5042,7 +5140,7 @@ impl<'f> Eval<'f> {
                 }),
                 "sdk" => {
                     let name = child.attr("name").unwrap_or("");
-                    self.sdk(f, child, name, child.attr("version"), unsure);
+                    self.sdk(f, child, name, child.attr("version"), unsure, out);
                 }
                 "import" => {
                     let mut decided = self.decide(cx, &f.path, child, None);
@@ -5072,7 +5170,7 @@ impl<'f> Eval<'f> {
                     }
                     if let Some(s) = sdk {
                         let unsure = unsure || decided.is_none();
-                        self.sdk(f, child, s, child.attr("version"), unsure);
+                        self.sdk(f, child, s, child.attr("version"), unsure, out);
                         continue;
                     }
                     if child.attr("project").is_none() {
@@ -5241,6 +5339,7 @@ impl<'f> Eval<'f> {
         raw: &str,
         version: Option<&str>,
         conditional: bool,
+        out: &mut Out<'_>,
     ) {
         let (name, inline) = match raw.trim().split_once('/') {
             Some((n, v)) => (n.trim(), Some(v.trim())),
@@ -5251,9 +5350,17 @@ impl<'f> Eval<'f> {
         if name.is_empty() || (shipped && version.is_none()) {
             return;
         }
-        // Its files are in the package. They can set any property. What they
-        // add is not told, as for a plugin of another build system.
+        // Its files are in the package. They can set any property, and add
+        // packages.
         self.blind |= !shipped;
+        if name.eq_ignore_ascii_case("MSTest.Sdk") {
+            let version = version.map(|v| interp_all(v, &self.props).0);
+            self.mstest = Some((version.unwrap_or_default(), !conditional));
+        }
+        if !shipped && sdk_packages::may_add(name) {
+            let code = DiagCode::UnevaluatedExpression;
+            out.info(f.at(Some(at.line)), code, not_in_full::OF_SDK);
+        }
         self.seq += 1;
         self.tools.push(Item {
             include: interp(name, &self.props).0,
@@ -5269,6 +5376,7 @@ impl<'f> Eval<'f> {
             assets_open: false,
             global: false,
             of_sdk: false,
+            implicit: false,
         });
     }
 
@@ -5556,6 +5664,7 @@ impl<'f> Eval<'f> {
     fn items(&mut self, cx: &NetCx<'f>, groups: &[Group<'_, 'f>]) {
         for (i, g) in groups.iter().enumerate() {
             if Some(i) == self.sdk_at {
+                self.take_framework(cx);
                 self.take_fsharp(cx);
             }
             if i == self.globals_at {
@@ -5578,6 +5687,7 @@ impl<'f> Eval<'f> {
             }
         }
         if self.sdk_at.is_some_and(|at| at >= groups.len()) {
+            self.take_framework(cx);
             self.take_fsharp(cx);
         }
         if self.globals_at >= groups.len() {
@@ -5837,6 +5947,7 @@ impl<'f> Eval<'f> {
                 assets_open,
                 global: false,
                 of_sdk: false,
+                implicit: false,
             };
             match kind {
                 "packagereference" => self.package_refs.push(item),
@@ -5875,6 +5986,8 @@ struct Refs<'f> {
 #[derive(Debug)]
 struct ProjDraft<'f> {
     file: &'f SourceFile,
+    /// It has no SDK.
+    old: bool,
     refs: Refs<'f>,
     id: String,
     id_prov: Provenance,
@@ -5937,7 +6050,13 @@ fn is_bench_stem(stem: &str) -> bool {
     s.ends_with("benchmarks") || s.ends_with("benchmark") || s.ends_with(".perf")
 }
 
-fn eval_project<'f>(cx: &NetCx<'f>, f: &'f SourceFile, out: &mut Out<'_>) -> ProjDraft<'f> {
+/// The project `f` with all that it imports. `inner`: see [`Eval::inner`].
+fn evaluate<'f>(
+    cx: &NetCx<'f>,
+    f: &'f SourceFile,
+    inner: Option<Prop<'f>>,
+    out: &mut Out<'_>,
+) -> Eval<'f> {
     let dir = dirname(&f.path);
     let stem = stem_of(&f.path);
     let mut ev = Eval {
@@ -5947,6 +6066,12 @@ fn eval_project<'f>(cx: &NetCx<'f>, f: &'f SourceFile, out: &mut Out<'_>) -> Pro
             .docs
             .get(&f.path)
             .map_or(Form::Around, |(_, d)| form_of(d)),
+        sdks: cx
+            .docs
+            .get(&f.path)
+            .map(|(_, d)| sdk_packages::Sdks::of(d))
+            .unwrap_or_default(),
+        inner,
         ..Eval::default()
     };
     ev.set_builtin("msbuildprojectname", stem.to_string());
@@ -5975,11 +6100,31 @@ fn eval_project<'f>(cx: &NetCx<'f>, f: &'f SourceFile, out: &mut Out<'_>) -> Pro
     }
     ev.eval_file(cx, &f.path, 0, false, &mut groups, out);
     ev.finish(cx, false, &mut groups, out);
+    if ev.inner.is_none()
+        && ev.props.get("targetframework").is_some_and(|p| p.file.is_some())
+        && let Some(all) = ev.props.get("targetframeworks")
+        && std::iter::once(&all.value).chain(&all.alts).any(|v| !v.trim().is_empty())
+    {
+        ev.inner = Some(all.clone());
+        return ev;
+    }
     ev.note_hooks(out);
     ev.items(cx, &groups);
     ev.settle(false);
+    ev.take_implicit(cx, out);
     ev.note_twice();
     ev.settle_versions();
+    ev
+}
+
+fn eval_project<'f>(cx: &NetCx<'f>, f: &'f SourceFile, out: &mut Out<'_>) -> ProjDraft<'f> {
+    let stem = stem_of(&f.path);
+    let notes = out.o.diagnostics.len();
+    let mut ev = evaluate(cx, f, None, out);
+    if let Some(all) = ev.inner.take() {
+        out.undo_notes(notes);
+        ev = evaluate(cx, f, Some(all), out);
+    }
     let cut = !cx.spend(0);
     if cut {
         // What was not evaluated can change all of it.
@@ -6167,6 +6312,7 @@ fn eval_project<'f>(cx: &NetCx<'f>, f: &'f SourceFile, out: &mut Out<'_>) -> Pro
     };
     ProjDraft {
         file: f,
+        old: ev.form == Form::Old,
         refs,
         id,
         id_prov,
@@ -6206,11 +6352,21 @@ fn run_dotnet(files: &[&SourceFile], away: HashSet<String>, over: Vec<String>, o
         lower_dirs: HashMap::new(),
         away,
         unread: HashSet::new(),
+        razor: BTreeSet::new(),
         left: Budget::new(out.limits.max_steps),
     };
     for path in over {
-        cx.lower.insert(path.to_ascii_lowercase(), path.clone());
-        cx.unread.insert(path);
+        if !may_be_read(&path) {
+            cx.razor.extend(is_razor(&path).then_some(path));
+            continue;
+        }
+        // A pattern can name it, also when it is a link.
+        let dir = cx.dirs.entry(dirname(&path).to_string()).or_default();
+        dir.push(path.clone());
+        if !cx.away.contains(&path) {
+            cx.lower.insert(path.to_ascii_lowercase(), path.clone());
+            cx.unread.insert(path);
+        }
     }
     let mut configs = Vec::new();
     let mut locks = Vec::new();
@@ -6222,8 +6378,10 @@ fn run_dotnet(files: &[&SourceFile], away: HashSet<String>, over: Vec<String>, o
         if is_packages_config(&f.path) {
             configs.push(*f);
         }
+        cx.lower.insert(f.path.to_ascii_lowercase(), f.path.clone());
+        let dir = cx.dirs.entry(dirname(&f.path).to_string()).or_default();
+        dir.push(f.path.clone());
         let Some(text) = text_of(f, out) else {
-            cx.lower.insert(f.path.to_ascii_lowercase(), f.path.clone());
             cx.unread.insert(f.path.clone());
             continue;
         };
@@ -6236,9 +6394,6 @@ fn run_dotnet(files: &[&SourceFile], away: HashSet<String>, over: Vec<String>, o
                 for g in doc.elems.iter().filter(|e| e.name == "propertygroup") {
                     cx.defined.extend(doc.children(g).map(|p| p.name.clone()));
                 }
-                cx.lower.insert(f.path.to_ascii_lowercase(), f.path.clone());
-                let dir = cx.dirs.entry(dirname(&f.path).to_string()).or_default();
-                dir.push(f.path.clone());
                 cx.docs.insert(f.path.clone(), (*f, doc));
             }
             Err(e) => {
@@ -6247,7 +6402,6 @@ fn run_dotnet(files: &[&SourceFile], away: HashSet<String>, over: Vec<String>, o
                     xml_lite::ErrKind::Syntax => DiagCode::ParseError,
                 };
                 out.warn(f.at(Some(e.line)), code, format!("XML: {}", e.msg));
-                cx.lower.insert(f.path.to_ascii_lowercase(), f.path.clone());
                 cx.unread.insert(f.path.clone());
             }
         }
@@ -6280,6 +6434,8 @@ fn run_dotnet(files: &[&SourceFile], away: HashSet<String>, over: Vec<String>, o
     });
     let mut proj_modules: HashMap<String, (ModuleIdx, String)> = HashMap::new();
     let mut dir_project: HashMap<String, (ModuleIdx, Scope)> = HashMap::new();
+    // Those without an SDK: each of them uses the packages.config beside it.
+    let mut old_projects: HashMap<&str, Vec<(ModuleIdx, Scope, Provenance)>> = HashMap::new();
     let mut idxs = Vec::new();
     let mut publishes = Vec::new();
     for d in &drafts {
@@ -6323,6 +6479,10 @@ fn run_dotnet(files: &[&SourceFile], away: HashSet<String>, over: Vec<String>, o
         dir_project
             .entry(dirname(&d.file.path).to_string())
             .or_insert((idx, d.scope));
+        if d.old {
+            let all = old_projects.entry(dirname(&d.file.path)).or_default();
+            all.push((idx, d.scope, d.file.at(None)));
+        }
         idxs.push(idx);
         publishes.push(role == ModuleRole::Primary && d.packable && !unnamed && !d.id.is_empty());
     }
@@ -6341,27 +6501,43 @@ fn run_dotnet(files: &[&SourceFile], away: HashSet<String>, over: Vec<String>, o
         let Some((_, doc)) = cx.docs.get(&f.path) else {
             continue;
         };
-        let (idx, scope) = owner_module(out, f, &mut dir_project);
         let Some(root) = doc.root() else { continue };
-        for p in doc.children(root).filter(|e| e.name == "package") {
-            let Some(id) = p.attr("id") else { continue };
-            let ver = p.attr("version");
-            let dev = p
-                .attr("developmentdependency")
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-            out.dep(Dependency {
-                published: None,
-                module: idx,
-                coordinate: Coordinate::new(Ecosystem::Nuget, id),
-                raw_name: id.to_string(),
-                constraint: ver.map(|v| constraint(v, nuget_range_ok(v))),
-                locked_version: None,
-                scope: if dev { Scope::Dev.max(scope) } else { scope },
-                source: DepSource::Declared,
-                target: Resolution::Pending,
-                provenance: f.at(Some(p.line)),
-            });
+        let users = match old_projects.get(dirname(&f.path)) {
+            Some(all) => all.clone(),
+            None => {
+                let (idx, scope) = owner_module(out, f, &mut dir_project);
+                vec![(idx, scope, f.at(None))]
+            }
+        };
+        for (idx, scope, project) in users {
+            out.project = Some(project);
+            for p in doc.children(root).filter(|e| e.name == "package") {
+                let Some(id) = p.attr("id") else { continue };
+                if out.is_full(&f.path) {
+                    // Every project is told that rows are missing.
+                    let _ = out.charge(&f.at(None));
+                    out.unread_import();
+                    break;
+                }
+                let ver = p.attr("version");
+                let dev = p
+                    .attr("developmentdependency")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+                out.dep(Dependency {
+                    published: None,
+                    module: idx,
+                    coordinate: Coordinate::new(Ecosystem::Nuget, id),
+                    raw_name: id.to_string(),
+                    constraint: ver.map(|v| constraint(v, nuget_range_ok(v))),
+                    locked_version: None,
+                    scope: if dev { Scope::Dev.max(scope) } else { scope },
+                    source: DepSource::Declared,
+                    target: Resolution::Pending,
+                    provenance: f.at(Some(p.line)),
+                });
+            }
         }
+        out.project = None;
     }
 
     for f in locks {

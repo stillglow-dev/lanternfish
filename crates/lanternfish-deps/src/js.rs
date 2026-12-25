@@ -119,6 +119,13 @@ impl EcosystemParser for JsParser {
 /// The files with the hooks of pnpm, which can change every dependency.
 pub(crate) const PNPMFILES: [&str; 3] = [".pnpmfile.cjs", ".pnpmfile.mjs", "pnpmfile.js"];
 
+/// Whether the file at `path` changes what other packages are: one that is
+/// there and not read leaves them in doubt.
+pub(crate) fn decides(path: &str) -> bool {
+    let name = basename(path);
+    matches!(name, "package.json" | "pnpm-workspace.yaml") || PNPMFILES.contains(&name)
+}
+
 /// The lockfiles of bun, whose content is not read.
 const BUN_LOCKS: [&str; 2] = ["bun.lock", "bun.lockb"];
 

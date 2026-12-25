@@ -193,7 +193,9 @@ pub struct ParseInput<'a> {
 /// that are not among those given to a parser: too large, past a budget, not
 /// in the mirror, a link, or at a path that is not UTF-8 (written as in
 /// [`symlinks`]). The tool reads them all the same, and one can be the
-/// workspace of the packages below it, or a member of the one above.
+/// workspace of the packages below it, or a member of the one above, or be
+/// imported by a project. The components of ASP.NET (`*.razor`) are among them
+/// for .NET: no parser reads one, and a project that has one uses a package.
 pub fn unread_manifests<'p>(
     group: ParserGroup,
     entries: &[TreeEntry],
@@ -208,7 +210,10 @@ pub fn unread_manifests<'p>(
             ParserGroup::GoCargo => {
                 basename(p) == "Cargo.toml" || crate::gomod_cargo::is_cargo_config(p)
             }
-            ParserGroup::Js => matches!(basename(p), "package.json" | "pnpm-workspace.yaml"),
+            ParserGroup::Js => crate::js::decides(p),
+            ParserGroup::PythonDotnet => {
+                crate::python_dotnet::may_be_read(p) || crate::python_dotnet::is_razor(p)
+            }
             _ => false,
         })
         .filter(|p| !given.contains(&**p))
