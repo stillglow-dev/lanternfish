@@ -645,6 +645,9 @@ struct Facts {
     /// The entries of `constraints {}`.
     constraints: Vec<RawGradleDep>,
     strategies: Vec<Strategy>,
+    /// Where in `deps`, `constraints` and `strategies` those are that a block
+    /// for other projects has.
+    for_others: [Vec<usize>; 3],
     plugins: Vec<PluginUse>,
     applied: Vec<String>,
     apply_from: Vec<ApplyFrom>,
@@ -1207,6 +1210,8 @@ struct Scanner<'t> {
     f: Facts,
     /// For each token, whether a condition decides if it is run.
     sometimes: Vec<bool>,
+    /// Where the arguments of the last `apply` end.
+    applied_to: usize,
     /// The current statement sits where `group` / `version` do not name
     /// the project's coordinate (see [`coord_scope_ok`]).
     not_coord_scope: bool,
@@ -1270,6 +1275,22 @@ impl Scanner<'_> {
             }
             i += 1;
         }
+        let of = |spreads: Vec<bool>| (0..spreads.len()).filter(|k| spreads[*k]).collect();
+        self.f.for_others = [
+            of(self.f.deps.iter().map(|d| d.spread.is_some()).collect()),
+            of(self
+                .f
+                .constraints
+                .iter()
+                .map(|d| d.spread.is_some())
+                .collect()),
+            of(self
+                .f
+                .strategies
+                .iter()
+                .map(|d| d.spread.is_some())
+                .collect()),
+        ];
         self.f
     }
 
@@ -1712,14 +1733,16 @@ impl Scanner<'_> {
 
     /// The scripts that the `apply` at `i` applies by path.
     fn applied_scripts(&mut self, i: usize, blocks: &[Block]) {
-        if !self.tok(i).is_some_and(|t| t.is_id("apply")) {
+        if i < self.applied_to || !self.tok(i).is_some_and(|t| t.is_id("apply")) {
             return;
         }
         if self.tok(i + 1).is_some_and(|t| t.is_p('{')) {
             self.apply_block(i, blocks);
             return;
         }
-        for arg in call_args(self.toks, &self.m, i).map_or(Vec::new(), |(args, _)| args) {
+        let (args, end) = call_args(self.toks, &self.m, i).unwrap_or_default();
+        self.applied_to = end;
+        for arg in args {
             if let [key, sep, from @ ..] = &arg[..]
                 && key.is_id("from")
                 && (sep.is_p(':') || sep.is_p('='))
@@ -1970,6 +1993,7 @@ fn scan(src: &str, kotlin: bool, settings: bool, max_nesting: usize) -> Facts {
     Scanner {
         toks: &toks,
         sometimes,
+        applied_to: 0,
         m,
         settings,
         f,
@@ -2642,6 +2666,10 @@ struct Crosser {
 /// Most scripts that are read for one project.
 const MAX_REACHED: usize = 64;
 
+/// Most applied scripts and plugins that are looked at for all projects of a
+/// snapshot.
+const MAX_STEPS: usize = 500_000;
+
 /// A variable with several values, how many, and the one that is meant.
 type Pick = (String, usize, usize);
 
@@ -2776,6 +2804,8 @@ struct Gradle<'a> {
     at: std::cell::Cell<Option<usize>>,
     /// Whether `rootDir` and the like stand for a path in the snapshot.
     in_path: std::cell::Cell<bool>,
+    /// How many more applied scripts and plugins are looked at.
+    steps: std::cell::Cell<usize>,
     /// Which of its values each variable has, while the ways are followed.
     picks: std::cell::RefCell<Option<Vec<Pick>>>,
     /// What was last found out of one project.
@@ -3197,6 +3227,13 @@ impl<'a> Gradle<'a> {
         }
     }
 
+    /// Whether there is work left for `steps` more.
+    fn spend(&self, steps: usize) -> bool {
+        let left = self.steps.get().checked_sub(steps);
+        self.steps.set(left.unwrap_or(0));
+        left.is_some()
+    }
+
     /// The scripts that run for `p` from `starts` on, each with whether a
     /// condition decides on it, and whether one of them is not known.
     fn runs_for(&self, p: &Project, starts: Vec<(usize, bool)>) -> (Vec<(usize, bool)>, bool) {
@@ -3219,6 +3256,10 @@ impl<'a> Gradle<'a> {
             let Some(sc) = self.scripts.get(s) else {
                 continue;
             };
+            if !self.spend(1 + sc.facts.applied.len() + sc.facts.apply_from.len()) {
+                unread = true;
+                break;
+            }
             for id in &sc.facts.applied {
                 if let Some(&c) = self.conventions.get(id) {
                     let cond = own_cond(&sc.facts, id).is_some();
@@ -3310,10 +3351,18 @@ impl<'a> Gradle<'a> {
                 continue;
             };
             unread |= crosser.unread;
+            if cross.len() > MAX_REACHED {
+                break;
+            }
             for &(s, sometimes) in &crosser.scripts {
                 let Some(sc) = self.scripts.get(s) else {
                     continue;
                 };
+                let more = sc.facts.apply_from.len() + sc.facts.all_applied_filters.len();
+                if !self.spend(1 + more) {
+                    unread = true;
+                    break;
+                }
                 for a in &sc.facts.apply_from {
                     let covered = a.spread.as_ref().and_then(|sp| self.covers(Some(q), p, sp));
                     let Some(certain) = covered else {
@@ -3534,6 +3583,7 @@ impl<'a> Gradle<'a> {
                 i += 1;
                 continue;
             }
+            let mut known = None;
             let (expr, next) = if cs.get(i + 1) == Some(&'{') {
                 let mut d = 0usize;
                 let mut j = i + 1;
@@ -3581,11 +3631,12 @@ impl<'a> Gradle<'a> {
                     }
                 }
                 let text = |to: usize| cs.get(i + 1..to).unwrap_or(&[]).iter().collect::<String>();
-                let whole = end > j && self.budget.get() > 0;
-                if whole && self.resolve_expr(p, &text(end), depth).is_some() {
-                    (text(end), end)
-                } else {
-                    (text(j), j)
+                if end > j && self.budget.get() > 0 {
+                    known = self.resolve_expr(p, &text(end), depth);
+                }
+                match known {
+                    Some(_) => (text(end), end),
+                    None => (text(j), j),
                 }
             };
             let left = self.budget.get();
@@ -3595,7 +3646,7 @@ impl<'a> Gradle<'a> {
                 break;
             }
             self.budget.set(left - 1);
-            match self.resolve_expr(p, expr.trim(), depth) {
+            match known.or_else(|| self.resolve_expr(p, expr.trim(), depth)) {
                 Some(v) if out.len() + v.len() > MAX_EXPANDED_LEN => {
                     bad.push(EXPANSION_CAP.to_string());
                     break;
@@ -3902,36 +3953,51 @@ impl<'a> Gradle<'a> {
                 Some(r.sometimes || !certain)
             };
             let f = &sc.facts;
-            let before = deps.len() + strategies.len();
-            for (d, dependency) in
-                (f.deps.iter().map(|d| (d, true))).chain(f.constraints.iter().map(|d| (d, false)))
-            {
-                if let Some(sometimes) = counts(&d.spread) {
-                    deps.push((r.script, d, dependency, sometimes));
+            let other = r.script != p.script;
+            let of = if r.cross.is_some() {
+                &f.vars.cross
+            } else {
+                &f.vars.shared
+            };
+            let read = match r.cross {
+                Some(_) => f.for_others.iter().map(Vec::len).sum(),
+                None => f.deps.len() + f.constraints.len() + f.strategies.len(),
+            };
+            // What is shared is read again for every project.
+            let read = read + of.len() + f.extends.pairs.len() + f.extends.made.len();
+            if other && read >= *left {
+                unread = true;
+                break;
+            }
+            if other {
+                *left -= read + 1;
+                out.elsewhere.extend(of.keys().cloned());
+            }
+            let [of_deps, of_constraints, of_strategies] = match r.cross {
+                Some(_) => f.for_others.clone(),
+                None => [&f.deps.len(), &f.constraints.len(), &f.strategies.len()]
+                    .map(|n| (0..*n).collect()),
+            };
+            for (all, of, dependency) in [
+                (&f.deps, of_deps, true),
+                (&f.constraints, of_constraints, false),
+            ] {
+                for d in of.into_iter().filter_map(|k| all.get(k)) {
+                    if let Some(sometimes) = counts(&d.spread) {
+                        deps.push((r.script, d, dependency, sometimes));
+                    }
                 }
             }
-            for s in &f.strategies {
+            for s in of_strategies
+                .into_iter()
+                .filter_map(|k| f.strategies.get(k))
+            {
                 if let Some(sometimes) = counts(&s.spread) {
                     strategies.push((r.script, s, sometimes));
                 }
             }
             if r.cross.is_none() || !f.extends.made.is_empty() || !f.extends.pairs.is_empty() {
                 (out.configurations).add(&f.extends, r.cross.is_none() && !r.sometimes);
-            }
-            let of = if r.cross.is_some() {
-                &f.vars.cross
-            } else {
-                &f.vars.shared
-            };
-            if r.script != p.script {
-                // What is shared is read again for every project.
-                let read = deps.len() + strategies.len() - before + of.len() + 1;
-                if read > *left {
-                    unread = true;
-                    break;
-                }
-                *left -= read;
-                out.elsewhere.extend(of.keys().cloned());
             }
         }
         // Those of settings, for the projects of the build.
@@ -5253,6 +5319,7 @@ fn read<'a>(
         of_root: HashMap::new(),
         at: std::cell::Cell::new(None),
         in_path: std::cell::Cell::new(false),
+        steps: std::cell::Cell::new(MAX_STEPS),
         picks: std::cell::RefCell::new(None),
         memo: std::cell::RefCell::new(Memo::default()),
         props: HashMap::new(),

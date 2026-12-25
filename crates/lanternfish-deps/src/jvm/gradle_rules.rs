@@ -6,7 +6,7 @@
 //! both are kept: a version text has ` | ` between what the build can come to
 //! mean ([`WAYS`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use super::gradle::{Kind, NO_MATCH, Tok, call_args, logical_end, matching};
 use super::gradle_scripts::{Extends, chain_start, is_kept};
@@ -459,7 +459,12 @@ fn is_of_a_tool(config: &str) -> bool {
 /// Which configuration is a part of which, for one project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Configurations {
-    of: Extends,
+    /// The configurations that extend each one, and whether a condition
+    /// decides on it.
+    subs: HashMap<String, Vec<(String, bool)>>,
+    made: BTreeSet<String>,
+    sets: BTreeSet<String>,
+    unread: bool,
 }
 
 /// Most steps from one configuration to those that extend it.
@@ -469,12 +474,13 @@ impl Configurations {
     /// Add what a script says. Beside what a script of the project itself
     /// says, nothing is certain.
     pub(crate) fn add(&mut self, more: &Extends, certain: bool) {
-        let pairs =
-            (more.pairs.iter()).map(|(a, b, some)| (a.clone(), b.clone(), *some || !certain));
-        self.of.pairs.extend(pairs);
-        self.of.made.extend(more.made.iter().cloned());
-        self.of.sets.extend(more.sets.iter().cloned());
-        self.of.unread |= more.unread;
+        for (sub, sup, sometimes) in &more.pairs {
+            let subs = self.subs.entry(sup.clone()).or_default();
+            subs.push((sub.clone(), *sometimes || !certain));
+        }
+        self.made.extend(more.made.iter().cloned());
+        self.sets.extend(more.sets.iter().cloned());
+        self.unread |= more.unread;
     }
 
     /// The classpaths of the source set that `config` belongs to.
@@ -492,7 +498,7 @@ impl Configurations {
         let (set, compile, runtime) = PARTS
             .iter()
             .find_map(|(part, c, r)| Some((config.strip_suffix(part)?, *c, *r)))?;
-        if !self.of.sets.contains(set) {
+        if !self.sets.contains(set) {
             return None;
         }
         let mut out = Vec::new();
@@ -526,7 +532,7 @@ impl Configurations {
         }
         Paths {
             named: vec![config.to_string()],
-            open: !self.of.made.contains(config) && !is_of_a_tool(config),
+            open: !self.made.contains(config) && !is_of_a_tool(config),
             ..Paths::default()
         }
     }
@@ -545,16 +551,16 @@ impl Configurations {
             };
         }
         let mut out = self.alone(config);
-        out.open |= self.of.unread;
+        out.open |= self.unread;
         // Those that extend it, and those that extend them.
         let mut seen = vec![(config.to_string(), true)];
         let mut next = 0;
         while let Some((sup, certain)) = seen.get(next).cloned() {
             next += 1;
-            for (sub, of, sometimes) in &self.of.pairs {
+            for (sub, sometimes) in self.subs.get(&sup).into_iter().flatten() {
                 let certain = certain && !sometimes;
                 let known = |(name, c): &(String, bool)| name == sub && (*c || !certain);
-                if *of != sup || seen.iter().any(known) {
+                if seen.iter().any(known) {
                     continue;
                 }
                 if seen.len() == MAX_EXTENDS {

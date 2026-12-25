@@ -228,17 +228,23 @@ struct Site {
 
 const DECLARES: &[&str] = &["val", "var", "def", "final"];
 
-/// The token that opens each block or bracket, and what it is.
+/// The token that opens each block or bracket, and what holds in it, that of
+/// the blocks around it too.
 struct Open {
     at: usize,
+    /// Where in the open ones the innermost block is.
+    block: Option<usize>,
     /// Not a block: `(` or `[`.
     bracket: bool,
     /// It may not run, or run later.
     later: bool,
-    ext: bool,
     cross: bool,
+    /// Its name has to do with versions.
+    weighty: bool,
+    /// Directly in `ext {`.
+    ext: bool,
     /// Names that mean something else in it.
-    hidden: HashSet<String>,
+    hidden: Vec<String>,
 }
 
 struct Sites<'t> {
@@ -246,6 +252,10 @@ struct Sites<'t> {
     m: &'t [usize],
     sometimes: &'t [bool],
     open: Vec<Open>,
+    /// How many open blocks have a name that means something else in them.
+    hidden: HashMap<String, usize>,
+    /// Where the last assignment ends that was read, and in what block.
+    line_end: std::cell::Cell<(usize, usize, usize)>,
     /// How many tokens before each one have to do with versions.
     weighty: Vec<u32>,
     found: Vec<Site>,
@@ -294,7 +304,12 @@ impl Sites<'_> {
                 }
             } else if t.is_p('}') || t.is_p(')') || t.is_p(']') {
                 if self.m.get(i).is_some_and(|o| *o != NO_MATCH) {
-                    self.open.pop();
+                    let ended = self.open.pop();
+                    for name in ended.map_or(Vec::new(), |o| o.hidden) {
+                        if let Some(n) = self.hidden.get_mut(&name) {
+                            *n -= 1;
+                        }
+                    }
                 }
             } else if t.kind == Kind::Ident && !self.declaration(i) {
                 self.assignment(i);
@@ -307,29 +322,60 @@ impl Sites<'_> {
         let named = callee(self.toks, self.m, i).filter(|_| !bracket);
         let name = named.and_then(|(k, _)| self.tok(k)).map(|t| &t.text[..]);
         let name = name.unwrap_or_default();
+        let around = self.open.last();
+        let of_projects = matches!(name, "allprojects" | "subprojects" | "configure")
+            || (name == "project" && named.is_some_and(|(_, called)| called));
         Open {
             at: i,
+            block: match around {
+                _ if !bracket => Some(self.open.len()),
+                around => around.and_then(|o| o.block),
+            },
             bracket,
-            later: !bracket && !RUN_AT_ONCE.contains(&name),
+            later: around.is_some_and(|o| o.later) || (!bracket && !RUN_AT_ONCE.contains(&name)),
+            cross: around.is_some_and(|o| o.cross) || of_projects,
+            weighty: around.is_some_and(|o| o.weighty) || WEIGHTY.contains(&name),
             ext: matches!(name, "ext" | "extra"),
-            cross: matches!(name, "allprojects" | "subprojects" | "configure")
-                || (name == "project" && named.is_some_and(|(_, called)| called)),
-            hidden: HashSet::new(),
+            hidden: Vec::new(),
         }
+    }
+
+    /// The innermost block.
+    fn block(&self) -> Option<&Open> {
+        self.open.get(self.open.last()?.block?)
     }
 
     /// Whether the innermost block can read a variable for a version.
     fn is_weighty(&self) -> bool {
-        let Some(block) = self.open.iter().rfind(|o| !o.bracket) else {
+        let Some(block) = self.block() else {
             return true;
-        };
-        let inside = |o: &Open| {
-            let name = callee(self.toks, self.m, o.at).and_then(|(k, _)| self.tok(k));
-            !o.bracket && name.is_some_and(|t| WEIGHTY.contains(&t.text.as_str()))
         };
         let end = self.close(block.at).unwrap_or(self.toks.len());
         let count = |k: usize| self.weighty.get(k).copied().unwrap_or(0);
-        count(end) > count(block.at) || self.open.iter().any(inside)
+        count(end) > count(block.at) || self.open.last().is_some_and(|o| o.weighty)
+    }
+
+    /// `name` is another variable in the innermost block, which reads no
+    /// version.
+    fn is_own_in_block(&mut self, name: &str) {
+        let block = self.open.last().and_then(|o| o.block);
+        if let Some(block) = block.and_then(|b| self.open.get_mut(b)) {
+            block.hidden.push(name.to_string());
+            *self.hidden.entry(name.to_string()).or_default() += 1;
+        }
+    }
+
+    /// Where the statement ends whose value starts at `start`. Those on one
+    /// line end together.
+    fn end_of(&self, start: usize) -> usize {
+        let block = self.open.last().map_or(0, |o| o.at + 1);
+        let (from, to, of) = self.line_end.get();
+        if of == block && from <= start && start < to {
+            return to;
+        }
+        let end = logical_end(self.toks, self.m, start, true);
+        self.line_end.set((start, end, block));
+        end
     }
 
     /// `name` means something of its own in the innermost block.
@@ -338,8 +384,8 @@ impl Sites<'_> {
             let line = self.tok(at).map_or(0, |t| t.line);
             let val = Val::Computed(name.to_string());
             self.push(name, val, line, (at, at + 1), true, true);
-        } else if let Some(block) = self.open.iter_mut().rfind(|o| !o.bracket) {
-            block.hidden.insert(name.to_string());
+        } else {
+            self.is_own_in_block(name);
         }
     }
 
@@ -444,7 +490,7 @@ impl Sites<'_> {
             }
         }
         if self.assigns(k) {
-            let end = logical_end(self.toks, self.m, k + 1, true);
+            let end = self.end_of(k + 1);
             self.declared_as(&var.text, k + 1, end, var.line, i);
         } else if self.tok(k).is_some_and(|t| t.is_id("by")) {
             let end = logical_end(self.toks, self.m, k + 1, false);
@@ -459,7 +505,7 @@ impl Sites<'_> {
                 let val = Val::Computed(var.text.clone());
                 self.declared(&var.text, val, var.line, (i, end), false);
             }
-        } else if self.open.iter().any(|o| !o.bracket) {
+        } else if self.block().is_some() {
             self.hide(&var.text, name);
         }
         true
@@ -473,12 +519,9 @@ impl Sites<'_> {
     }
 
     fn declared(&mut self, name: &str, val: Val, line: u32, at: (usize, usize), shared: bool) {
-        let nested = self.open.iter().rfind(|o| !o.bracket);
         // One inside a block is another variable, which only the block reads.
-        if nested.is_some_and(|b| !b.ext) && !shared && !self.is_weighty() {
-            if let Some(block) = self.open.iter_mut().rfind(|o| !o.bracket) {
-                block.hidden.insert(name.to_string());
-            }
+        if self.block().is_some_and(|b| !b.ext) && !shared && !self.is_weighty() {
+            self.is_own_in_block(name);
             return;
         }
         self.push(name, val, line, at, false, true);
@@ -496,8 +539,8 @@ impl Sites<'_> {
         sometimes: bool,
         bound: bool,
     ) {
-        let blocks = || self.open.iter().filter(|o| !o.bracket);
-        let later = blocks().any(|o| o.later);
+        let around = self.open.last();
+        let later = around.is_some_and(|o| o.later);
         let conditional = self.sometimes.get(from).copied().unwrap_or(true);
         let site = Site {
             name: name.to_string(),
@@ -507,7 +550,7 @@ impl Sites<'_> {
             to,
             sometimes: sometimes || later || conditional,
             shared: false,
-            cross: blocks().any(|o| o.cross),
+            cross: around.is_some_and(|o| o.cross),
             of_root: false,
             bound,
         };
@@ -547,11 +590,7 @@ impl Sites<'_> {
                 break;
             }
         }
-        let mut shared = self
-            .open
-            .iter()
-            .rfind(|o| !o.bracket)
-            .is_some_and(|o| o.ext);
+        let mut shared = self.block().is_some_and(|o| o.ext);
         let mut of_root = false;
         let mut skip = 0;
         for part in &path {
@@ -570,7 +609,7 @@ impl Sites<'_> {
         match &path[..] {
             // `ext["x"] = ...` has its name in the brackets.
             [..] if self.assigns(k) && !path.is_empty() => {
-                let end = logical_end(self.toks, self.m, k + 1, true);
+                let end = self.end_of(k + 1);
                 let rhs = self.toks.get(k + 1..end).unwrap_or_default();
                 let of = entries(&path.join("."), rhs);
                 sites.extend(of.into_iter().map(|(name, val)| (name, val, end)));
@@ -607,12 +646,12 @@ impl Sites<'_> {
         }
         for (name, val, end) in sites {
             let head = name.split('.').next().unwrap_or_default();
-            let hidden = |o: &Open| o.hidden.contains(head) && !shared;
+            let hidden = !shared && self.hidden.get(head).is_some_and(|n| *n > 0);
             // A version or a group is one of the publication or the like.
             let another = matches!(name.as_str(), "version" | "group")
                 && !shared
-                && self.open.iter().any(|o| o.later || o.cross);
-            if self.open.iter().any(hidden) || another {
+                && self.open.last().is_some_and(|o| o.later || o.cross);
+            if hidden || another {
                 continue;
             }
             // Changing a map keeps the rest of it.
@@ -722,6 +761,8 @@ pub(crate) fn vars(toks: &[Tok], m: &[usize], sometimes: &[bool]) -> Vars {
         m,
         sometimes,
         open: Vec::new(),
+        hidden: HashMap::new(),
+        line_end: std::cell::Cell::new((0, 0, 0)),
         weighty,
         found: Vec::new(),
     };
@@ -900,6 +941,8 @@ pub(crate) fn extends(toks: &[Tok], m: &[usize], sometimes: &[bool]) -> Extends 
         one: Option<String>,
     }
     let mut open: Vec<Block> = Vec::new();
+    // Where the arguments end that were read last.
+    let mut read = 0;
     for (i, t) in toks.iter().enumerate() {
         if t.is_p('{') {
             let outer = open.last().is_some_and(|b| b.all);
@@ -957,14 +1000,17 @@ pub(crate) fn extends(toks: &[Tok], m: &[usize], sometimes: &[bool]) -> Extends 
                     out.sets.insert(name);
                 }
             }
-            "extendsFrom" => {
+            "extendsFrom" if i >= read => {
                 let (start, _) = chain_start(toks, m, i);
                 let sub = if start < i {
                     toks.get(start..i - 1).and_then(configuration)
                 } else {
                     open.last().and_then(|b| b.one.clone())
                 };
-                let args = call_args(toks, m, i).map(|(args, _)| args);
+                let args = call_args(toks, m, i).map(|(args, end)| {
+                    read = end;
+                    args
+                });
                 let sups: Option<Vec<String>> =
                     args.and_then(|a| a.iter().map(|a| configuration(a)).collect());
                 let (Some(sub), Some(sups)) = (sub, sups) else {

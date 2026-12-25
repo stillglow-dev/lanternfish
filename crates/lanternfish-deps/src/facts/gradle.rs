@@ -671,6 +671,9 @@ impl GradleSnapshot {
                 .clone();
             let of = meant.entry((d.name.clone(), d.scope)).or_default();
             for one in on.meant_by(d.scope) {
+                if of.len() > MAX_CLASSPATHS {
+                    break;
+                }
                 if !of.contains(&one) {
                     of.push(one);
                 }
@@ -1230,8 +1233,16 @@ impl GradleSnapshot {
                 .get(name)
                 .map_or(0, |all| all.iter().filter(|s| s.dependency).count());
             let open = bare.contains(name) || all_scripts > own_script;
-            let own = settle(stated, &targets, open);
-            if let Some(seq) = force_seq {
+            // Too many classpaths to look at each of them.
+            let many = targets.len() > MAX_CLASSPATHS;
+            let own = if many {
+                (stated.iter().take(1))
+                    .map(|(_, _, c)| unsettled(c.clone()))
+                    .collect()
+            } else {
+                settle(stated, &targets, open)
+            };
+            if let Some(seq) = force_seq.filter(|_| !many) {
                 let forced = forced(&said.pins, name, &targets, |lowest| {
                     // Whatever is taken is at least what is declared.
                     !platform_cands.contains_key(name)
@@ -1409,6 +1420,9 @@ fn platform_value(v: &VersionInfo, enforced: bool) -> (Option<String>, ValueKind
         (x, k, _) => (x.clone(), k),
     }
 }
+
+/// Most classpaths that one fact is about.
+const MAX_CLASSPATHS: usize = 64;
 
 /// What the forced versions of a build come to for one package.
 enum Forced<'a> {
