@@ -273,6 +273,7 @@ impl Extractor<'_> {
                 major,
                 // Its settings are not in a `pnpm-workspace.yaml`.
                 release: None,
+                pre: false,
             },
             root,
         })

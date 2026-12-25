@@ -300,6 +300,8 @@ struct Manager {
     major: Option<u32>,
     /// All three numbers of that version.
     release: Option<(u32, u32, u32)>,
+    /// It is a version before a release (`11.0.0-rc.1`).
+    pre: bool,
 }
 
 impl Manager {
@@ -402,6 +404,8 @@ enum Under<'k> {
 #[derive(Debug, Clone, Default)]
 struct Changes {
     overrides: Vec<Override>,
+    /// `pnpm.overrides` or `resolutions` of a `package.json` has an entry.
+    of_manifest: bool,
     /// The same by the name that the key ends with, for every package.
     direct: HashMap<(Field, String), Few>,
     /// The same for the dependencies of one package, which goes first.
@@ -989,6 +993,7 @@ impl<'a> Extractor<'a> {
         ] {
             let line = lines.get(top, second);
             for (k, v) in o.and_then(Value::as_object).into_iter().flatten() {
+                changes.of_manifest |= of != Field::Overrides;
                 let top = v.is_string();
                 each_override(Under::All, k, v, &mut |under, k, spec| {
                     let new = (k.to_string(), spec.map(str::to_string), line);
@@ -2941,6 +2946,11 @@ struct Overrides<'c> {
 }
 
 impl Overrides<'_> {
+    /// Whether the version is one before the release of 11.0.0.
+    fn before_11(&self) -> bool {
+        self.manager.pre && self.manager.release == Some((11, 0, 0))
+    }
+
     /// Whether the package manager reads `f`; `None` when that is not known.
     fn reads(&self, f: Field) -> Option<bool> {
         let (of, major) = (self.manager.of, self.manager.major);
@@ -2950,13 +2960,23 @@ impl Overrides<'_> {
             (BuildSystem::Yarn, _) => Some(f == Field::Resolutions),
             (BuildSystem::Bun, _) => Some(matches!(f, Field::Overrides | Field::Resolutions)),
             (BuildSystem::Pnpm, Field::Overrides) => Some(false),
-            // Later versions have it in the `pnpm-workspace.yaml` only.
-            (BuildSystem::Pnpm, Field::PnpmOld | Field::Resolutions) => major.map(|m| m < 11),
-            // From 10.5.1 on.
-            (BuildSystem::Pnpm, Field::PnpmFile) => match major? {
-                10 => self.manager.release.map(|r| r >= (10, 5, 1)),
-                major => Some(major > 10),
+            // Later versions have it in the `pnpm-workspace.yaml` only. That
+            // changed on the way to 11.0.0.
+            (BuildSystem::Pnpm, Field::PnpmOld | Field::Resolutions) => match major? {
+                11 if self.before_11() => None,
+                major => Some(major < 11),
             },
+            // From 10.5.1 on. Up to version 10 one entry in the manifest of the
+            // root takes the place of all of them, for whatever package it is.
+            (BuildSystem::Pnpm, Field::PnpmFile) => {
+                let replaced = self.of_root.is_some_and(|p| p.changes.of_manifest);
+                match major? {
+                    11 if replaced && self.before_11() => None,
+                    10 if replaced => Some(false),
+                    10 => self.manager.release.map(|r| r >= (10, 5, 1)),
+                    major => Some(major > 10),
+                }
+            }
             _ => None,
         }
     }
@@ -3500,6 +3520,10 @@ fn manager_of(
         let mut all = v.splitn(3, '.').map(|n| n.parse::<u32>().ok());
         Some((all.next()??, all.next()??, all.next()??))
     });
+    let pre = version.is_some_and(|(_, v)| {
+        let v = v.split('+').next().unwrap_or("");
+        v.contains('-')
+    });
     let locks = locks.get(dir).map_or(&[][..], Vec::as_slice);
     let berry = match (known, major) {
         (true, Some(major)) => major > 1,
@@ -3534,6 +3558,7 @@ fn manager_of(
         word,
         major,
         release,
+        pre,
     }
 }
 
@@ -6058,6 +6083,7 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             word: Word::Package,
             major: None,
             release: None,
+            pre: false,
         };
         let takes = |globs: &[&str], rel: &str| {
             let globs: Vec<String> = globs.iter().map(|g| (*g).to_string()).collect();
@@ -7440,6 +7466,71 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             ];
             assert_eq!(named_row(&files, "m/package.json", "a"), want, "{manager}");
         }
+    }
+
+    /// Up to version 10 of pnpm one override in the manifest of the root takes
+    /// the place of all in its `pnpm-workspace.yaml`, for whatever package it
+    /// is. That holds for each release from 10.5.1 to 10.34.10, as a run of
+    /// each shows, and changed before the release of 11.0.0.
+    #[test]
+    fn an_override_in_the_manifest_takes_the_place_of_those_in_the_workspace_file() {
+        const OLD: &str = r#""pnpm": {"overrides": {"z": "1.0.0"}}"#;
+        const RES: &str = r#""resolutions": {"z": "1.0.0"}"#;
+        const SAME: &str = r#""resolutions": {"a": "npm:c@1.0.0"}"#;
+        const NPM: &str = r#""overrides": {"z": "1.0.0"}"#;
+        const NONE: &str = r#""pnpm": {"overrides": {}}, "resolutions": {}"#;
+        const OTHER: &str = r#""pnpm": {"onlyBuiltDependencies": ["z"]}"#;
+        for (manager, manifest, want) in [
+            ("pnpm@10.5.1", OLD, "a"),
+            ("pnpm@10.5.1", RES, "a"),
+            ("pnpm@10.5.1", SAME, "c"),
+            ("pnpm@10.5.1", NPM, "b"),
+            ("pnpm@10.5.1", NONE, "b"),
+            ("pnpm@10.5.1", OTHER, "b"),
+            ("pnpm@10.34.10", OLD, "a"),
+            ("pnpm@10.34.10", RES, "a"),
+            ("pnpm@10.34.10", SAME, "c"),
+            ("pnpm@10.14.0-0", OLD, "a"),
+            ("pnpm@10.14.0-0", NONE, "b"),
+            ("pnpm@10.5.0", OLD, "a"),
+            ("pnpm@9.15.9", SAME, "c"),
+            // Before 10.5.1 or after it, none of them counts.
+            ("pnpm@10", OLD, "a"),
+            ("pnpm@11.0.0", OLD, "b"),
+            ("pnpm@11.0.0", RES, "b"),
+            ("pnpm@11.0.0", SAME, "b"),
+            ("pnpm@11.0.0+sha512.1-a", SAME, "b"),
+            ("pnpm@12.31.0", SAME, "b"),
+            // On the way to 11.0.0 it was both.
+            ("pnpm@11.0.0-alpha.16", OLD, "a ?"),
+            ("pnpm@11.0.0-rc.5", SAME, "a ?"),
+            ("pnpm@11.0.0-rc.5", NONE, "b"),
+            ("pnpm@11.1.0-rc.5", SAME, "b"),
+            ("pnpm@latest", OLD, "a ?"),
+        ] {
+            let top = format!(r#"{{"packageManager": "{manager}", {manifest}}}"#);
+            let files = [
+                ("package.json", top.as_str()),
+                ("m/package.json", r#"{"dependencies": {"a": "^1"}}"#),
+                (
+                    "pnpm-workspace.yaml",
+                    "packages: ['m']\noverrides:\n  a: npm:b@1.0.0\n",
+                ),
+            ];
+            let row = named_row(&files, "m/package.json", "a");
+            assert_eq!(row, want, "{manager} {manifest}");
+        }
+        // That of a member does not count.
+        let member = format!(r#"{{"dependencies": {{"a": "^1"}}, {OLD}}}"#);
+        let files = [
+            ("package.json", r#"{"packageManager": "pnpm@10.20.0"}"#),
+            ("m/package.json", member.as_str()),
+            (
+                "pnpm-workspace.yaml",
+                "packages: ['m']\noverrides:\n  a: npm:b@1.0.0\n",
+            ),
+        ];
+        assert_eq!(named_row(&files, "m/package.json", "a"), "b");
     }
 
     /// Two overrides that do not agree.
