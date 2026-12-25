@@ -54,6 +54,7 @@ use std::rc::Rc;
 use serde_json::Value;
 
 use crate::facts::locks::join::{cut_files, not_parsed};
+use crate::facts::locks::npm::config::{Engines, Npm};
 use crate::facts::locks::npm::join as npm_join;
 use crate::facts::locks::{EdgeKind, LockCaps, LockFormat};
 use crate::folders::{Folders, Starts, from_folder};
@@ -85,7 +86,8 @@ impl EcosystemParser for JsParser {
     fn detect(&self, paths: &[&str]) -> Vec<FileRequest> {
         let mut found = detect_by_basename(paths, |b| match b {
             "package.json" | "pnpm-workspace.yaml" | ".yarnrc.yml" => Some(FileKind::Manifest),
-            // Only looked at for whether pnpm runs hooks.
+            // Only looked at for whether pnpm runs hooks, and for what npm may
+            // fetch.
             ".npmrc" => Some(FileKind::Manifest),
             b if PNPMFILES.contains(&b) => Some(FileKind::Manifest),
             "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "yarn.lock" => {
@@ -194,6 +196,8 @@ struct Pkg {
     extends_packages: bool,
     /// Whether its `patchedDependencies` name something.
     patches: bool,
+    /// What it says of the versions of npm.
+    npm: Engines,
     deps: Vec<Decl>,
     /// A key of a section, or a section, is there twice. The last one counts,
     /// but not for bun.
@@ -1017,6 +1021,7 @@ impl<'a> Extractor<'a> {
             bundles,
             extends_packages: v.get("packageExtensions").is_some(),
             patches,
+            npm: Engines::of(&v),
             workspaces_unclear,
             config,
             changes,
@@ -2204,9 +2209,20 @@ impl<'a> Extractor<'a> {
             .filter(|p| NPM_EXTENSIONS.contains(&basename(p)))
             .map(|p| dirname(p))
             .collect();
+        let npmrcs = files.iter().filter(|f| basename(&f.path) == ".npmrc");
+        let npmrcs: HashMap<&str, &SourceFile> = npmrcs.map(|f| (dirname(&f.path), f)).collect();
+        // What a link leads to can name a file with which npm changes packages.
+        let links = self.input.symlinks.iter();
+        let links = links.filter(|p| basename(p) == ".npmrc");
+        let linked: HashSet<&str> = links.map(|p| dirname(p)).collect();
         let midx = |i: usize| ModuleIdx(u32::try_from(i).unwrap_or(u32::MAX));
         for (dir, locks) in &given {
-            for (file, tool, _) in locks {
+            let npmrc = npmrcs.get(dir).and_then(|f| {
+                let text = std::str::from_utf8(&f.bytes).ok()?;
+                Some(text.strip_prefix('\u{feff}').unwrap_or(text))
+            });
+            let npm = Npm::of(by_dir.get(dir).map(|p| p.npm).unwrap_or_default(), npmrc);
+            for (file, tool, shrinkwrap) in locks {
                 let Some(src) = files.get(*file) else {
                     continue;
                 };
@@ -2220,7 +2236,14 @@ impl<'a> Extractor<'a> {
                 let occurrence = if format == LockFormat::Npm {
                     let mut members_known = !doubted.contains(dir) && !hidden.contains(*dir);
                     let mut manifests: Vec<npm_join::Manifest<'_>> = Vec::new();
-                    let mut is_changed = extended.contains(dir);
+                    let mut is_changed =
+                        extended.contains(dir) || linked.contains(dir) || npm.has_extension_file();
+                    // npm 12 installs from the other file, if there is one.
+                    let mut others = locks
+                        .iter()
+                        .filter(|(_, tool, shrinkwrap)| *tool == BuildSystem::Npm && !shrinkwrap);
+                    let is_copied = others
+                        .any(|(other, ..)| files.get(*other).is_some_and(|f| f.bytes == src.bytes));
                     for (i, p) in of {
                         // npm refuses patches in a member.
                         is_changed |= p.patches;
@@ -2240,6 +2263,8 @@ impl<'a> Extractor<'a> {
                         members_known: members_known && root.is_some(),
                         is_changed: is_changed
                             || root.is_some_and(|p| p.extends_packages || p.patches),
+                        only_older: *shrinkwrap && !is_copied && !npm.is_older,
+                        npm: &npm,
                         work: &left,
                     };
                     let other = |rel: &str| {

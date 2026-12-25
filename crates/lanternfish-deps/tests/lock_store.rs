@@ -855,7 +855,8 @@ fn what_the_real_readers_read_is_stored() {
         modules(&conn),
         [
             "Cargo.toml Cargo.lock partial features_not_recorded",
-            "web/package.json web/package-lock.json read -",
+            // Its address is not in the registry of npm.
+            "web/package.json web/package-lock.json partial depends_on_npm_version",
         ]
     );
     // Each starts at its own entry.
@@ -884,6 +885,7 @@ fn one_content_under_two_names_beside_different_manifests() {
         &[
             ("a/package.json", PKG),
             ("a/package-lock.json", REAL_NPM),
+            ("a/.npmrc", "registry=https://npm.example.test/\n"),
             ("b/package.json", more),
             ("b/npm-shrinkwrap.json", REAL_NPM),
         ],

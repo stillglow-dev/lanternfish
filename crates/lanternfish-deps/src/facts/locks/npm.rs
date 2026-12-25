@@ -12,6 +12,7 @@
 //! peers either, and nothing finds that out.
 
 mod address;
+pub(crate) mod config;
 pub mod join;
 mod json;
 mod places;

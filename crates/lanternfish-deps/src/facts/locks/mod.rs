@@ -43,8 +43,10 @@ use crate::model::{Ecosystem, ModuleIdx};
 /// makes the entries partial. 3: Cargo's own order decides on its
 /// pre-releases, which were in doubt. 4: npm, what npm 12 changes packages
 /// with, checksums and copies that came along; Cargo, the version of a package
-/// has to be the one in its entry.
-pub const LOCK_VERSION: &str = "4";
+/// has to be the one in its entry. 5: npm, what npm 12 does not read or fetch
+/// ([`StartsReason::DependsOnNpmVersion`]); Cargo, a new member without
+/// dependencies, and features of a patch.
+pub const LOCK_VERSION: &str = "5";
 
 /// Limits on hostile lockfiles. They apply per lockfile or per snapshot and
 /// never per corpus, so one repository cannot use up another's. The byte,
@@ -985,6 +987,11 @@ pub enum StartsReason {
     /// can lose it when it locks again beside a `node_modules`. All that is
     /// there agrees.
     OptionalNotRecorded,
+    /// npm: the versions of npm do not agree on the lockfile. npm 12 does not
+    /// read `npm-shrinkwrap.json`, and does not fetch from a git repository or
+    /// from outside the registry unless it is told to; older versions do. All
+    /// that can be compared agrees.
+    DependsOnNpmVersion,
     /// npm: the module reaches a package through a version 1 lockfile, which
     /// does not say which peers a package needs. So one that is missing
     /// cannot be seen. All that can be compared agrees.
@@ -997,7 +1004,7 @@ pub enum StartsReason {
 
 impl StartsReason {
     /// Every reason, in order of precedence.
-    pub const ALL: [StartsReason; 10] = [
+    pub const ALL: [StartsReason; 11] = [
         StartsReason::ManifestNotRead,
         StartsReason::StaleLockfile,
         StartsReason::DeclarationNotCompared,
@@ -1006,6 +1013,7 @@ impl StartsReason {
         StartsReason::PeerNotInstalled,
         StartsReason::PackageNotReached,
         StartsReason::OptionalNotRecorded,
+        StartsReason::DependsOnNpmVersion,
         StartsReason::PeersNotRecorded,
         StartsReason::FeaturesNotRecorded,
     ];
@@ -1021,6 +1029,7 @@ impl StartsReason {
             StartsReason::PeerNotInstalled => "peer_not_installed",
             StartsReason::PackageNotReached => "package_not_reached",
             StartsReason::OptionalNotRecorded => "optional_not_recorded",
+            StartsReason::DependsOnNpmVersion => "depends_on_npm_version",
             StartsReason::PeersNotRecorded => "peers_not_recorded",
             StartsReason::FeaturesNotRecorded => "features_not_recorded",
         }
@@ -1082,9 +1091,10 @@ impl StartsState {
             StartsState::Partial(StartsReason::PeerNotInstalled) => 7,
             StartsState::Partial(StartsReason::PackageNotReached) => 8,
             StartsState::Partial(StartsReason::OptionalNotRecorded) => 9,
-            StartsState::Partial(StartsReason::PeersNotRecorded) => 10,
-            StartsState::Partial(StartsReason::FeaturesNotRecorded) => 11,
-            StartsState::Read => 12,
+            StartsState::Partial(StartsReason::DependsOnNpmVersion) => 10,
+            StartsState::Partial(StartsReason::PeersNotRecorded) => 11,
+            StartsState::Partial(StartsReason::FeaturesNotRecorded) => 12,
+            StartsState::Read => 13,
         };
         if rank(other) < rank(self) {
             other

@@ -1106,7 +1106,8 @@ fn only_the_value_this_version_writes_means_lock_facts() {
         ("0", false),
         ("1", false),
         ("3", false),
-        ("5", false),
+        ("4", false),
+        ("6", false),
         ("", false),
         (LOCK_VERSION, true),
     ] {
@@ -1399,7 +1400,8 @@ fn a_manifest_with_too_many_facts_is_not_read_in_full() {
 /// was added, removed or changed, beside a wider one or a bundle, or a copy of a
 /// package from an address is gone. npm 10.9 and 11.21 locked them and brought
 /// them up to date. The rest was generated. If neither changes the lockfile
-/// (`kept`), it is not out of date.
+/// (`kept`), it is not out of date. Some take packages from addresses outside
+/// the registry, so each has a `.npmrc` that lets npm 12 do that.
 #[test]
 fn generated_layouts_are_read_only_if_the_tool_agrees() {
     #[derive(serde::Deserialize)]
@@ -1421,7 +1423,9 @@ fn generated_layouts_are_read_only_if_the_tool_agrees() {
         let layouts: Vec<Layout> = serde_json::from_str(text).unwrap();
         assert_eq!(layouts.len(), count);
         for (i, l) in layouts.iter().enumerate() {
-            let files: Vec<(&str, &str)> = l.files.iter().map(|(p, t)| (&p[..], &t[..])).collect();
+            let files = l.files.iter().map(|(p, t)| (&p[..], &t[..]));
+            let settings = (".npmrc", "allow-git=all\nallow-remote=all\n");
+            let files: Vec<(&str, &str)> = files.chain([settings]).collect();
             let got = join(&files);
             let name = format!("{i}: {} {}", l.shape, l.changed);
             for manifest in &l.moved {
@@ -1459,6 +1463,7 @@ fn the_reasons_have_an_order() {
         reason(StartsReason::PeerNotInstalled),
         reason(StartsReason::PackageNotReached),
         reason(StartsReason::OptionalNotRecorded),
+        reason(StartsReason::DependsOnNpmVersion),
         reason(StartsReason::PeersNotRecorded),
         reason(StartsReason::FeaturesNotRecorded),
         StartsState::Read,
