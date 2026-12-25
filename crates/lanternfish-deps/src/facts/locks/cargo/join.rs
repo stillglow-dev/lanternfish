@@ -23,7 +23,11 @@
 //! a git repository, itself or through packages of this repository, is never
 //! read: at best it is partial with a reason of its own
 //! ([`StartsReason::FeaturesNotRecorded`]), and what the lockfile has is
-//! there. Features of packages of this repository are compared.
+//! there. Features of packages of this repository are compared. But a crate from
+//! elsewhere can turn some on through a `[patch]`, also of what the patched
+//! package needs. So beside a patch with a package of this repository, a module
+//! that reaches one whose dependencies go by its features is not read either
+//! ([`open_choices`]).
 //!
 //! An entry can need a package that the lockfile does not have or that was
 //! skipped. The modules that reach such an entry are partial.
@@ -47,7 +51,7 @@
 //! | `[workspace]`: `members`, `exclude`, `package.workspace` | compared; partial if they cannot be told |
 //! | `[patch]` | compared with what the lockfile uses and with its list of unused ones, which has to be given by them; partial for a source or a patch from a registry |
 //! | `[replace]` | partial |
-//! | `[patch]` in `.cargo/config.toml` at or above the lockfile, or a `.cargo` there that is a link or a submodule | partial |
+//! | `[patch]`, `include` or `resolver.lockfile-path` in `.cargo/config.toml` at or above the lockfile, one that cannot be read, or a `.cargo` there that is a link or a submodule | partial |
 //! | `package.version` | compared: Cargo refuses the lockfile with `--locked` if the entry has another number. That of a package that only a patch leads to counts where something asks for it, and is partial if a range of the package has several locked versions to choose from |
 //! | `package.name` | compared |
 //! | `resolver`, `rust-version`, `[profile]`, `[lints]`, `links`, `paths` and `[source]` in the configuration | do not decide on whether a lockfile is accepted |
@@ -199,13 +203,14 @@ pub(crate) fn occurrence(
             let edges = graph.edges.iter().map(|e| (e.parent, e.child));
             leading_to(graph.entries.len(), edges, b.gaps.iter().copied())
         });
-        let mut lookup = beside.map(|b| Lookup::new(graph, b, covered, caps));
+        let open = open_choices(covered);
+        let mut lookup = beside.map(|b| Lookup::new(graph, b, covered, &open, caps));
         let states = lookup.as_mut().map(|l| {
             let packages = l.packages();
             States {
                 whole: l.whole(&packages),
                 packages,
-                has_features: reach_elsewhere(covered),
+                has_features: reach_elsewhere(covered, &open),
                 lacks: lacks.unwrap_or_default(),
             }
         });
@@ -233,21 +238,30 @@ struct States {
     lacks: Vec<bool>,
 }
 
-/// Whether each package reaches a crate from elsewhere, itself or through
-/// packages of the repository. A patch in the place of such a crate counts as
-/// one if what it needs goes by its features: others can turn them on.
-fn reach_elsewhere(covered: &Covered<'_>) -> Vec<bool> {
+/// Whether features that nothing here states can change what each package
+/// needs. A crate from elsewhere asks for features of its own, and only a patch
+/// leads from one to a package of the repository. Which one it asks for then,
+/// and what that turns on below it, depends on what others ask of the crate. A
+/// package that may be a member or not asks for some as well. So if there is
+/// either, that goes for each package that has a choice. All features of a
+/// member are locked, so none has one.
+fn open_choices(covered: &Covered<'_>) -> Vec<bool> {
+    let packages = &covered.packages;
+    let is_open = covered.patches.iter().any(|p| matches!(p.by, By::Path(_)))
+        || packages.iter().any(|p| p.held == Held::Unsure);
+    let is_open = |p: &Package<'_>| is_open && p.has_choices;
+    packages.iter().map(is_open).collect()
+}
+
+/// Whether what each package reaches goes by features that are not stated: it
+/// reaches a crate from elsewhere, or one of `open`, itself or through packages
+/// of the repository.
+fn reach_elsewhere(covered: &Covered<'_>, open: &[bool]) -> Vec<bool> {
     let packages = &covered.packages;
     let mut out = vec![false; packages.len()];
     let mut users: Vec<Vec<usize>> = vec![Vec::new(); packages.len()];
-    let mut next: Vec<usize> = Vec::new();
-    for p in &covered.patches {
-        if let By::Path(i) = p.by
-            && packages[i].has_choices
-        {
-            next.push(i);
-        }
-    }
+    let all = open.iter().enumerate();
+    let mut next: Vec<usize> = all.filter(|(_, open)| **open).map(|(i, _)| i).collect();
     for (i, p) in packages.iter().enumerate() {
         for d in &p.declared {
             match d.wants {
@@ -301,9 +315,8 @@ struct Lookup<'g> {
     children: HashMap<(u32, u32), Vec<u32>>,
     /// The numbers of those names.
     listed: HashMap<u32, Vec<u32>>,
-    /// The packages of which something that is not in the repository can turn
-    /// features on: see [`turned_on_from_elsewhere`].
-    turned_on: Vec<bool>,
+    /// See [`open_choices`].
+    open: &'g [bool],
 }
 
 /// What the lockfile has to say on one declaration.
@@ -331,6 +344,7 @@ impl<'g> Lookup<'g> {
         graph: &'g LockGraph,
         beside: &'g Beside<'g>,
         covered: &'g Covered<'g>,
+        open: &'g [bool],
         caps: &'g LockCaps,
     ) -> Self {
         let mut names: HashMap<&str, u32> = HashMap::new();
@@ -375,7 +389,7 @@ impl<'g> Lookup<'g> {
             versioned: beside.versioned,
             sources,
             beside,
-            turned_on: turned_on_from_elsewhere(graph, covered, &own),
+            open,
             own,
             covered,
             names,
@@ -422,9 +436,7 @@ impl<'g> Lookup<'g> {
     fn packages(&mut self) -> Vec<StartsState> {
         let covered = self.covered;
         let of = |(i, p)| match self.package(i, p) {
-            // Which of its optional dependencies are locked goes by features
-            // that no manifest here asks for.
-            STALE if self.turned_on[i] => NOT_COMPARED,
+            STALE if self.open[i] => NOT_COMPARED,
             state => state,
         };
         covered.packages.iter().enumerate().map(of).collect()
@@ -580,8 +592,11 @@ impl<'g> Lookup<'g> {
         if unused.any(|u| !self.given.contains(&Place(u.version))) {
             state = state.first(if are_known { STALE } else { NOT_COMPARED });
         }
-        // What is not accounted for can belong to one that was not read.
-        let all_known = covered.all_known && covered.packages.iter().all(|p| p.known);
+        // What is not accounted for can belong to one that was not read, or be
+        // what a feature brings in that is not stated here.
+        let all_known = covered.all_known
+            && covered.packages.iter().all(|p| p.known)
+            && !self.open.contains(&true);
         let held: HashSet<u32> = self.own.iter().flatten().copied().collect();
         for (n, e) in self.graph.entries.iter().enumerate() {
             let is_known =
@@ -918,45 +933,6 @@ fn own_entries(graph: &LockGraph, covered: &Covered<'_>, caps: &LockCaps) -> Vec
         }
     };
     names.iter().zip(&covered.packages).map(of).collect()
-}
-
-/// The packages with optional dependencies of which a crate from elsewhere can
-/// turn features on: those that such a crate leads to in the lockfile, by a
-/// patch, and those that one of them leads to.
-fn turned_on_from_elsewhere(
-    graph: &LockGraph,
-    covered: &Covered<'_>,
-    own: &[Option<u32>],
-) -> Vec<bool> {
-    let mut out = vec![false; covered.packages.len()];
-    let own = own.iter().zip(&covered.packages).enumerate();
-    let choices: HashMap<u32, usize> = own
-        .filter(|(_, (_, p))| p.has_choices)
-        .filter_map(|(i, (own, _))| Some(((*own)?, i)))
-        .collect();
-    if choices.is_empty() {
-        return out;
-    }
-    let mut leads: HashMap<u32, Vec<usize>> = HashMap::new();
-    let mut next: Vec<usize> = Vec::new();
-    let mut entries: HashMap<usize, u32> = HashMap::new();
-    for e in &graph.edges {
-        let Some(to) = choices.get(&e.child) else {
-            continue;
-        };
-        entries.insert(*to, e.child);
-        match graph.entries.get(e.parent as usize).map(|p| p.source) {
-            Some(EntrySource::Local) => leads.entry(e.parent).or_default().push(*to),
-            _ => next.push(*to),
-        }
-    }
-    while let Some(i) = next.pop() {
-        if !std::mem::replace(&mut out[i], true) {
-            let to = entries.get(&i).and_then(|n| leads.remove(n));
-            next.extend(to.into_iter().flatten());
-        }
-    }
-    out
 }
 
 /// The part of a version that two versions share if one can take the place

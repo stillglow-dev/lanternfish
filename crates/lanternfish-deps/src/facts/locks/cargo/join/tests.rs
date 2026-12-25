@@ -2410,6 +2410,143 @@ fn a_patch_can_have_features_turned_on_from_elsewhere() {
     assert_eq!(of(&format!("{FORK}{choice}")), AGREES);
 }
 
+/// Such a feature can also turn one on in a package that the patched one needs,
+/// however far that is from it. More is locked then for a member that needs only
+/// that package. Seen with Cargo 1.100: `r/up` turns on `p/extra`, and that
+/// `q/more`, which brings in `z`.
+#[test]
+fn a_feature_reaches_through_a_patch_into_what_it_needs() {
+    let r = registry("r 1.0.0");
+    // The lockfile is from before `n` asked for `up`.
+    let of = |p: &str, q: &str| {
+        let text = lock(&[
+            ("m 0.1.0", &["q"]),
+            ("n 0.1.0", &["r"]),
+            ("o 0.1.0", &["s"]),
+            ("q 0.1.0", &["s"]),
+            (&r, &[]),
+            ("s 0.1.0", &[]),
+        ]) + "\n[[patch.unused]]\nname = \"p\"\nversion = \"0.1.0\"\n";
+        let ws = "[workspace]\nmembers = [\"m\", \"n\", \"o\"]\n\
+                  [patch.crates-io]\np = { path = \"../p\" }\n";
+        let package = |name: &str, needs: &str| {
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{needs}\n")
+        };
+        let q_needs = "[dependencies]\ns = { path = \"../s\" }\n\
+                       z = { path = \"../z\", optional = true }\n";
+        let got = join(&[
+            ("w/Cargo.toml", ws),
+            ("w/Cargo.lock", &text),
+            (
+                "w/m/Cargo.toml",
+                &package("m", "[dependencies]\nq = { path = \"../../q\" }"),
+            ),
+            (
+                "w/n/Cargo.toml",
+                &package(
+                    "n",
+                    "[dependencies]\nr = { version = \"1\", features = [\"up\"] }",
+                ),
+            ),
+            (
+                "w/o/Cargo.toml",
+                &package("o", "[dependencies]\ns = { path = \"../../s\" }"),
+            ),
+            (
+                "p/Cargo.toml",
+                &package(
+                    "p",
+                    &format!("[dependencies]\nq = {{ path = \"../q\" }}\n{p}"),
+                ),
+            ),
+            ("q/Cargo.toml", &package("q", &format!("{q_needs}{q}"))),
+            ("s/Cargo.toml", &package("s", "")),
+            ("z/Cargo.toml", &package("z", "")),
+        ]);
+        ["m", "o"].map(|m| got.state(&format!("w/{m}/Cargo.toml")))
+    };
+    for (p, q) in [
+        ("extra = [\"q/more\"]", "more = [\"dep:z\"]"),
+        ("extra = [\"q/more\"]", "more = [\"z\"]"),
+        ("extra = [\"q/z\"]", ""),
+        ("extra = [\"on\"]\non = [\"q/more\"]", "more = [\"dep:z\"]"),
+    ] {
+        let features = |of: &str| format!("[features]\n{of}\n");
+        // `o` does not need `q`, and `s` has nothing to turn on.
+        assert_eq!(of(&features(p), &features(q)), [AGREES, "read"], "{p} {q}");
+    }
+}
+
+/// A feature that a crate from elsewhere turns on can bring in a package of the
+/// repository that nothing else here leads to. Cargo takes such a lockfile.
+#[test]
+fn a_package_that_only_such_a_feature_brings_in_is_not_stale() {
+    let r = registry("r 1.0.0");
+    let of = |patch: &str, optional: &str| {
+        let text = lock(&[
+            ("app 0.1.0", &["r"]),
+            ("p 0.1.0", &["z"]),
+            (&r, &["p"]),
+            ("z 0.1.0", &[]),
+        ]);
+        let root = format!("[dependencies]\nr = \"1\"\n[patch.crates-io]\n{patch}");
+        let p = format!(
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\n\
+             [dependencies]\nz = {{ path = \"../z\"{optional} }}\n"
+        );
+        join(&[
+            ("Cargo.toml", &app(&root)),
+            ("Cargo.lock", &text),
+            ("p/Cargo.toml", &p),
+            (
+                "z/Cargo.toml",
+                "[package]\nname = \"z\"\nversion = \"0.1.0\"\n",
+            ),
+        ])
+        .state("Cargo.toml")
+    };
+    let patch = "p = { path = \"p\" }\n";
+    assert_eq!(of(patch, ""), AGREES);
+    assert_eq!(of(patch, ", optional = true"), NOT_COMPARED);
+    assert_eq!(of("", ""), STALE);
+}
+
+/// What a package in doubt asks for is not sure either. If it is no member,
+/// Cargo drops what only its features brought in.
+#[test]
+fn a_feature_that_a_package_in_doubt_asks_for_is_not_taken_for_sure() {
+    let text = lock(&[("m 0.1.0", &["q"]), ("q 0.1.0", &["z"]), ("z 0.1.0", &[])]);
+    let package = |name: &str, needs: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{needs}\n")
+    };
+    let of = |q: &str| {
+        join(&[
+            ("w/Cargo.toml", "[workspace]\nmembers = [\"m\"]\n"),
+            ("w/Cargo.lock", &text),
+            (
+                "w/m/Cargo.toml",
+                &package("m", "q = { path = \"../../q\" }"),
+            ),
+            // What a backslash stands for depends on the system.
+            (
+                "w/in/Cargo.toml",
+                "[workspace]\nexclude = [\"u\", 'x\\y']\n",
+            ),
+            (
+                "w/in/u/Cargo.toml",
+                &package("u", "q = { path = \"../../../q\", features = [\"more\"] }"),
+            ),
+            ("q/Cargo.toml", &package("q", q)),
+            ("z/Cargo.toml", &package("z", "")),
+        ])
+        .state("w/m/Cargo.toml")
+    };
+    let z = "z = { path = \"../z\"";
+    let q = |optional: &str, more: &str| format!("{z}{optional} }}\n[features]\nmore = [{more}]");
+    assert_eq!(of(&q(", optional = true", "\"dep:z\"")), AGREES);
+    assert_eq!(of(&q("", "")), "read");
+}
+
 /// What a crate from elsewhere turns on in a patch is listed there, and no
 /// manifest of the repository asks for it. The same for what the patch turns on
 /// in another package here. Cargo takes such a lockfile.
@@ -2448,9 +2585,10 @@ fn features_turned_on_from_elsewhere_do_not_make_a_patch_stale() {
     };
     assert_eq!(of("x", &["a", "q"], &["b"]), NOT_COMPARED);
     assert_eq!(of("x", &["q"], &["b"]), NOT_COMPARED);
-    // Here all that asks for it is in the repository.
-    assert_eq!(of("p", &["a", "q"], &[]), STALE);
-    assert_eq!(of("p", &["q"], &["b"]), STALE);
+    // Here all that asks for it now is in the repository. But the lockfile does
+    // not say whether that is still so once it is brought up to date.
+    assert_eq!(of("p", &["a", "q"], &[]), NOT_COMPARED);
+    assert_eq!(of("p", &["q"], &["b"]), NOT_COMPARED);
 }
 
 // ---------------------------------------------------------------- patches
@@ -2618,6 +2756,14 @@ fn a_patch_in_the_configuration_is_not_compared() {
     ] {
         assert_eq!(of(path, patch), NOT_COMPARED, "{path}");
         assert_eq!(of(path, "[patch"), NOT_COMPARED, "{path}");
+        // Another file, which can have a patch, and another lockfile. Cargo
+        // 1.100 goes by both.
+        let more = "include = [\"more.toml\"]";
+        assert_eq!(of(path, more), NOT_COMPARED, "{path}");
+        let moved = "[resolver]\nlockfile-path = \"x/Cargo.lock\"";
+        assert_eq!(of(path, moved), NOT_COMPARED, "{path}");
+        let other = "[resolver]\nincompatible-rust-versions = \"allow\"";
+        assert_eq!(of(path, other), AGREES, "{path}");
         assert_eq!(of(path, "[build]\njobs = 1"), AGREES, "{path}");
     }
     assert_eq!(of("p/x/.cargo/config.toml", patch), AGREES);

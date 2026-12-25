@@ -1874,14 +1874,20 @@ mod cargo {
         declared
     }
 
-    /// The folders whose Cargo configuration states a `[patch]`, or cannot be
+    /// The folders whose Cargo configuration decides on a lockfile, or cannot be
     /// read: also when `.cargo` itself is a link or a submodule, whose files
-    /// are not in the tree. It holds for all that lies below them.
+    /// are not in the tree. It holds for all that lies below them. What decides
+    /// is a `[patch]`, an `include` of a file that can have one, and a
+    /// `resolver.lockfile-path`, which names another lockfile.
     fn configured_patches(input: &ParseInput<'_>) -> Starts {
         let decides = |f: &&SourceFile| {
             let text = std::str::from_utf8(&f.bytes).ok();
             let table = text.and_then(|t| toml::parse(t, input.limits.max_nesting).ok());
-            table.is_none_or(|t| t.get("patch").is_some())
+            table.is_none_or(|t| {
+                let resolver = t.table("resolver");
+                ["patch", "include"].iter().any(|k| t.get(k).is_some())
+                    || resolver.is_some_and(|r| r.get("lockfile-path").is_some())
+            })
         };
         let read = input.files.iter().filter(|f| is_cargo_config(&f.path));
         let unread = input.unread.iter().filter(|p| is_cargo_config(p));
