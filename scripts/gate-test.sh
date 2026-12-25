@@ -430,14 +430,15 @@ scope() { # name, the pattern of the tier, the test files, the files that change
   check "$1" 0 $? "$out" "^gate: scoped: $2"
   has "... its test files" "$out" "^  test files: $3$"
 }
-scope "a change to eval/" "eval;" eval/test_e.py eval/test_e.py
-scope "a change to ops/" "ops;" ops/x/o-test.sh ops/x/o-test.sh
-scope "a change to scripts/" "scripts;" scripts/a-test.sh scripts/a-test.sh
-scope "a change to all three" "eval; ops; scripts;" "eval/test_e.py ops/x/o-test.sh scripts/a-test.sh" \
-  scripts/note ops/note eval/note
+# They use each other's scripts: a change to one directory runs the tests of all.
+all_three="eval/test_e.py ops/x/o-test.sh scripts/a-test.sh"
+scope "a change to eval/" "eval;" "$all_three" eval/test_e.py
+scope "a change to ops/" "ops;" "$all_three" ops/x/o-test.sh
+scope "a change to scripts/" "scripts;" "$all_three" scripts/a-test.sh
+scope "a change to all three" "eval; ops; scripts;" "$all_three" scripts/note ops/note eval/note
 git checkout -q dirs && git rm -q ops/x/o-test.sh && mkdir -p ops && echo x >ops/x.txt && git add . && git commit -q -m "no tests in ops/"
 dirs_base="$(git rev-parse HEAD)"
-scope "a change to a directory without tests" "ops;" none ops/note
+scope "a change to a directory without tests" "ops;" "eval/test_e.py scripts/a-test.sh" ops/note
 scope "a document at the top named as a crate" "lanternfish-daemon.md;" none lanternfish-daemon.md
 has "... without lint" "$out" "^  lint: none$"
 git checkout -q readback

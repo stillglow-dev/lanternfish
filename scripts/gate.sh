@@ -17,14 +17,17 @@
 # main (D58). Gate the commit that merges, so the base is main's tip.
 #
 #   only docs/ and top-level *.md     the path and licence checks, and the
-#                                     daemon crate's tests, which hold the
-#                                     documentation checks
-#   only eval/, ops/, scripts/        the same, the test files of the changed
-#                                     directory, and the tests of the one
-#                                     other crate that reads it
+#                                     tests that read them: of the daemon, which
+#                                     hold the documentation checks, of the
+#                                     client, and of the release scripts
+#   only eval/, ops/, scripts/        the same, every eval/ops/scripts test
+#                                     file, which use each other's scripts, and
+#                                     the tests of the crates that read there
 #   crates/<name>/                    fmt, clippy on the whole workspace, and
-#                                     the tests of each changed crate and of
-#                                     every crate that depends on it
+#                                     the tests of each changed crate, of every
+#                                     crate that depends on it, and of those and
+#                                     the script test files that read the sources
+#                                     of all (READERS below)
 #   anything else (Cargo.toml,        the full gate: fmt, clippy, every
 #   Cargo.lock, the toolchain,        workspace test, every eval/ops/scripts
 #   fixtures/, ...), or --full        test file, the path and licence checks
@@ -181,6 +184,11 @@ for v in LF_GATE_SCRIPT_JOBS LF_GATE_SCRIPT_S; do
     exit 2
   }
 done
+# (08 would be no number to the shell, and no pass ever too old.)
+[[ "$FULL_EVERY_H" =~ ^(0|[1-9][0-9]*)$ ]] || {
+  echo "gate: LF_GATE_FULL_EVERY_H is not a whole number: $FULL_EVERY_H" >&2
+  exit 2
+}
 FORCE_FULL=0
 PLAN_ONLY=0
 STALE_OK=0
@@ -213,7 +221,7 @@ passes_on() { # NAME: does this variable reach the run?
     GIT_SSL_* | GIT_SSH* | GIT_HTTP_* | GIT_PROXY_* | GIT_CONFIG_GLOBAL | GIT_CONFIG_SYSTEM | GIT_CONFIG_NOSYSTEM) ;;
     LF_GATE_* | LANTERNFISH_DATA | LANTERNFISH_MIN_FREE_GB) ;;
     __CARGO* | CARGO* | RUST* | NEXTEST* | CLIPPY_* | PYTHON* | GIT_*) return 1 ;;
-    BASH_ENV | ENV | CDPATH | GREP_OPTIONS) return 1 ;;
+    BASH_ENV | ENV | CDPATH | GREP_OPTIONS | LD_PRELOAD | LD_AUDIT | DYLD_INSERT_LIBRARIES) return 1 ;;
     LANTERNFISH_* | LF_* | SB_* | R142A_* | T0_* | *BLESS*)
       # shellcheck disable=SC2086,SC2116
       case " $(echo $TOOL_VARS) " in *" $1 "*) ;; *) return 1 ;; esac
@@ -392,8 +400,14 @@ docs_recheck() {
   [ -n "$RECHECK_OF" ] || return
   TIER="docs re-check of $RECHECK_OF"
   LINT=fmt
-  TEST_ARGS="-p lanternfish-daemon"
-  SCRIPT_TESTS=""
+  # All that reads a document, as the plan of a change to one has it (READERS).
+  TEST_ARGS="" SCRIPT_TESTS=""
+  for f in lanternfish-client lanternfish-daemon; do
+    [ ! -f "crates/$f/Cargo.toml" ] || TEST_ARGS="$TEST_ARGS${TEST_ARGS:+ }-p $f"
+  done
+  for f in scripts/release-finish-test.sh scripts/release-manifest-test.sh scripts/release-test.sh; do
+    [ ! -f "$f" ] || SCRIPT_TESTS="$SCRIPT_TESTS${SCRIPT_TESTS:+ }$f"
+  done
   if [ "$RUNNER" = nextest ]; then
     SLOW_FILTER="(package(=lanternfish-daemon) & binary(=sb_import_differential))"
     SLOW_NAMES="sb_import_differential"
@@ -458,8 +472,8 @@ def script_tests(ds):
             out.update(str(p) for p in Path(d).rglob(pat))
     return sorted(out)
 
-def plan(tier, lint, tests, script_dirs, slow=()):
-    lines = [tier, lint, tests, " ".join(script_tests(script_dirs)),
+def plan(tier, lint, tests, scripts, slow=()):
+    lines = [tier, lint, tests, " ".join(sorted(scripts)),
              " | ".join("(package(=%s) & binary(=%s))" % cb for cb in slow),
              ", ".join(b for _, b in slow)]
     text = "".join(l + "\n" for l in lines).encode(errors="surrogateescape")
@@ -531,7 +545,7 @@ def deferred(tests):
     return out
 
 if why_full:
-    plan("full: " + why_full, "1", "--workspace", SCRIPT_DIRS)
+    plan("full: " + why_full, "1", "--workspace", script_tests(SCRIPT_DIRS))
 
 meta = json.loads(subprocess.run(
     ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
@@ -542,7 +556,7 @@ deps = {p["name"]: {d["name"] for d in p["dependencies"]} & members
 unknown = crates - members
 if unknown:
     plan("full: " + ", ".join(sorted(unknown)) + " is not a workspace member",
-         "1", "--workspace", SCRIPT_DIRS)
+         "1", "--workspace", script_tests(SCRIPT_DIRS))
 
 # Every crate that depends on a changed crate, directly or not.
 affected = set(crates)
@@ -554,22 +568,38 @@ while grew:
             affected.add(name)
             grew = True
 
-# Crates whose tests read the repository files outside crates/. The
-# documentation, release-file and reference-config checks live in the
-# daemon crate; a new test that reads such a file goes there, or its crate
-# is added here.
+# Tests that read files of the repository outside their own crate: which crates
+# and which script test files have some, by what changes. A change under eval/,
+# ops/ or scripts/ runs every script test file. scripts/test_gate_readers.py
+# fails on a test that reads what no row here has.
 READERS = {
-    "docs": {"lanternfish-daemon"},
+    "docs": {"lanternfish-client", "lanternfish-daemon"},
     "*.md": {"lanternfish-daemon"},
-    "ops": {"lanternfish-daemon", "lanternfish-index"},
-    "scripts": {"lanternfish-daemon", "lanternfish-index"},
+    "ops": {"lanternfish-client", "lanternfish-daemon", "lanternfish-index"},
+    "scripts": {"lanternfish-client", "lanternfish-daemon", "lanternfish-index"},
     "eval": {"lanternfish-daemon", "lanternfish-server"},
+    # The threat model names tests of every crate.
+    "crates": {"lanternfish-daemon"},
+    # The features that a build of the workspace turns on.
+    "crates/*/Cargo.toml": {"lanternfish-index"},
+}
+SCRIPT_READERS = {
+    "docs": ("scripts/release-finish-test.sh", "scripts/release-manifest-test.sh", "scripts/release-test.sh"),
+    "crates": ("scripts/gate-scripts-test.sh", "scripts/gate-test.sh", "scripts/macos-tests-test.sh",
+               "scripts/test_gate_readers.py"),
 }
 readers = set()
 for d in dirs:
     readers |= READERS[d]
 if root_md:
     readers |= READERS["*.md"]
+if crates:
+    readers |= READERS["crates"]
+if any(f.startswith("crates/") and f.endswith("/Cargo.toml") for f in files):
+    readers |= READERS["crates/*/Cargo.toml"]
+scripts = set(script_tests(SCRIPT_DIRS)) if dirs & set(SCRIPT_DIRS) else set()
+for d in dirs | ({"crates"} if crates else set()):
+    scripts |= {f for f in SCRIPT_READERS.get(d, ()) if os.path.exists(f)}
 readers = (readers & members) - affected
 
 what = []
@@ -584,7 +614,7 @@ tests = affected | readers
 plan("scoped: " + "; ".join(what), "1" if crates else "0",
      "--workspace" if tests == members
      else " ".join("-p " + t for t in sorted(tests)),
-     dirs & set(SCRIPT_DIRS), deferred(tests))
+     scripts, deferred(tests))
   '
 }
 
@@ -677,7 +707,10 @@ compute_plan() {
   [ "$STALE_OK" -eq 1 ] && is_stale && NOTE="$NOTE; stale-ok: lacks $BASE_BRANCH's tip"
   # What is allowed and changes what a pass means.
   local tools="" own
-  for v in $TOOL_VARS; do [ -z "${!v:-}" ] || tools="$tools $v"; done
+  # (The second line: for the C of the crates. The same in cargo's configuration
+  # is named by check_config.)
+  for v in $TOOL_VARS \
+    CC CXX AR CFLAGS CXXFLAGS CPPFLAGS LDFLAGS; do [ -z "${!v:-}" ] || tools="$tools $v"; done
   [ -z "$tools" ] || NOTE="$NOTE; the caller sets$tools"
   own="$(git rev-parse --verify --quiet "$SHA:scripts/gate.sh")" &&
     [ "$(git hash-object --no-filters "$SELF")" != "$own" ] && NOTE="$NOTE; scripts/gate.sh is not the commit's"

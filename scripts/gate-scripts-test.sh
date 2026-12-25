@@ -812,6 +812,10 @@ part_found() {
   truth "... a worktree of the same clone is no other clone" "$([ "$rc" = 0 ] && ! grep -q 'made anew' <<<"$out"; echo $?)" "$out"
   cd "$TMP/repo" || exit 1
   truth "(all of one commit)" "$([ "$(git rev-parse HEAD)" = "$head" ]; echo $?)"
+  for v in 08 -1 day; do
+    LF_GATE_FULL_EVERY_H=$v gate pass
+    truth "a full gate every '$v' hours is refused" "$([ "$rc" = 2 ] && [ ! -e "$REC/ran" ]; echo $?)" "$out"
+  done
   LF_GATE_DIR=gate gate pass
   truth "a gate directory that is not an absolute path is refused" "$([ "$rc" = 2 ] && [ ! -e gate ] && [ ! -e "$REC/ran" ]; echo $?)" "$out"
 }
@@ -1306,7 +1310,8 @@ PY
   done
   START=(env)
   for v in $names BLESS OTHER_BLESS LANTERNFISH_NEW_ONE CLIPPY_CONF_DIR CLIPPY_ARGS PYTHONOPTIMIZE PYTHONPATH GIT_EXEC_PATH \
-    GIT_LITERAL_PATHSPECS GIT_ATTR_SOURCE GIT_EXTERNAL_DIFF NEXTEST_TEST_THREADS RUSTC_WORKSPACE_WRAPPER CDPATH ENV GREP_OPTIONS; do
+    GIT_LITERAL_PATHSPECS GIT_ATTR_SOURCE GIT_EXTERNAL_DIFF NEXTEST_TEST_THREADS RUSTC_WORKSPACE_WRAPPER CDPATH ENV GREP_OPTIONS \
+    LD_AUDIT DYLD_INSERT_LIBRARIES; do
     # shellcheck disable=SC2086,SC2116
     case " $(echo $keep) " in *" $v "*) ;; *) START+=("$v=/nowhere") ;; esac
   done
@@ -1328,6 +1333,13 @@ $(grep '=/nowhere$' "$REC/step.env")"
   START=(env)
   truth "a program that the caller chooses for the tests is named in the verdict" \
     "$([ "$rc" = 0 ] && grep -q '^GATE PASS [0-9a-f]* \[full: --full was given; the caller sets LANTERNFISH_RG LANTERNFISH_REQUIRE_ZOEKT\] (' <<<"$out"; echo $?)" "$out"
+  START=(env CFLAGS=-g0)
+  gate pass
+  START=(env)
+  truth "... and so are flags for the C compiler" "$([ "$rc" = 0 ] && grep -q '^GATE PASS .*; the caller sets CFLAGS\]' <<<"$out"; echo $?)" "$out"
+  START=(env LANTERNFISH_RG=/x/rg LANTERNFISH_REQUIRE_ZOEKT=1)
+  gate pass
+  START=(env)
   truth "... and in the record beside the pass" "$(grep -qx 'allowed=the caller sets LANTERNFISH_RG LANTERNFISH_REQUIRE_ZOEKT' "$LF_GATE_DIR/proof/$head"; echo $?)"
 
   # Functions of the caller's, in place of programs: the gate itself, and not

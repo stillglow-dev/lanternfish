@@ -113,7 +113,7 @@ EOS
 printf '#!/bin/sh\necho "ripgrep 1.0"\n' >"$TMP/tools.ok/rg"
 printf '#!/bin/sh\necho "grep (GNU grep) 1.0"\n' >"$TMP/tools.ok/ggrep"
 chmod +x "$TMP/tools.ok/rg" "$TMP/tools.ok/ggrep"
-cp "$HERE/cloud-setup.sh" "$TMP/repo/scripts/"
+cp "$HERE/cloud-setup.sh" "$HERE/gate.sh" "$TMP/repo/scripts/"
 echo '[workspace]' >"$TMP/repo/Cargo.toml"
 echo "echo made >>'$TMP/fixtures.log'" >"$TMP/repo/fixtures/make_fixtures.sh"
 git -C "$TMP/repo" init -q
@@ -331,17 +331,31 @@ lacks "ssh-keygen is there: not installed again" "$(cat "$TMP/apt.log" 2>/dev/nu
 # Without cargo-nextest the setup installs the version the gate pins.
 reset
 pin="$(sed -n 's/^NEXTEST_PIN=//p' "$HERE/gate.sh")"
-cp "$HERE/gate.sh" "$TMP/repo/scripts/"
 mv "$TMP/bin/cargo-nextest" "$TMP/cargo-nextest.stub"
 no_nextest=""
 while IFS= read -r d; do
   [ -x "$d/cargo-nextest" ] || no_nextest="$no_nextest:$d"
 done < <(printf '%s\n' "$PATH" | tr ':' '\n')
 out="$(run PATH="$TMP/bin$no_nextest")"
-mv "$TMP/cargo-nextest.stub" "$TMP/bin/cargo-nextest"
 has "no cargo-nextest: exits 0" "$out" "exit 0"
 is "no cargo-nextest: installs the gate's pinned version" \
-  "cargo install --locked cargo-nextest --version $pin" "$(grep -F 'cargo install' "$TMP/cargo.log")"
+  "cargo install --locked --force cargo-nextest --version $pin" "$(grep -F 'cargo install' "$TMP/cargo.log")"
+
+# Another version is replaced, the pinned one is not.
+nextest_says() { # VERSION
+  printf '#!/bin/bash\necho "cargo-nextest %s (x 2026-01-01)"\n' "$1" >"$TMP/bin/cargo-nextest"
+  chmod 755 "$TMP/bin/cargo-nextest"
+}
+reset
+nextest_says "${pin}1"
+out="$(run)"
+is "another cargo-nextest: the pinned version is installed in its place" \
+  "cargo install --locked --force cargo-nextest --version $pin" "$(grep -F 'cargo install' "$TMP/cargo.log")"
+reset
+nextest_says "$pin"
+out="$(run)"
+lacks "the pinned cargo-nextest: not installed again" "$(cat "$TMP/cargo.log" 2>/dev/null)" "cargo install"
+mv "$TMP/cargo-nextest.stub" "$TMP/bin/cargo-nextest"
 
 [ "$FAILS" -eq 0 ] || { echo "cloud-setup-test: $FAILS failed"; exit 1; }
 echo "cloud-setup-test: all passed"

@@ -194,10 +194,12 @@ if ! have rustup; then
 fi
 rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install   # reads rust-toolchain.toml (1.100.1, rustfmt, clippy)
 
-if ! have cargo-nextest; then
-  # The version the gate pins, read from where it pins it.
-  cargo install --locked cargo-nextest --version "$(sed -n 's/^NEXTEST_PIN=//p' scripts/gate.sh)"
-fi
+# The version the gate pins, read from where it pins it: it runs with no other.
+nextest_pin="$(sed -n 's/^NEXTEST_PIN=//p' scripts/gate.sh)"
+case "$(cargo-nextest nextest --version 2>/dev/null | head -n 1) " in
+  "cargo-nextest $nextest_pin "*) ;;
+  *) cargo install --locked --force cargo-nextest --version "$nextest_pin" ;;
+esac
 
 # --- Linux-only tools -------------------------------------------------------
 # lanternfish needs git >= 2.46 and defaults to the macOS Homebrew paths
