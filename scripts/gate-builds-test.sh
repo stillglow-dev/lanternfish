@@ -92,6 +92,8 @@ fn says() {
     assert_eq!(out.stdout, b"right\n");
 }
 RS
+mkdir crates/lanternfish-toy/examples
+cp crates/lanternfish-toy/src/main.rs crates/lanternfish-toy/examples/shown.rs
 cargo generate-lockfile --offline 2>"$TMP/out" || { cat "$TMP/out"; exit 1; }
 git add . && git commit -q -m base
 
@@ -158,6 +160,9 @@ built_after() { # the number of a call, name
 part_clippy() {
   gate --full main
   truth "(main passes)" "$([ "$rc" = 0 ] && [ "$(grep -c . "$TMP/calls")" = 12 ]; echo $?)" "$out $(cat "$TMP/calls")"
+  rm -f "$TMP/calls"
+  INSTEAD='touch "$LF_GATE_DIR/target/debug/examples/"*.d' AT=8 gate --full main
+  truth "files that cargo writes again at each call, with the same words, are no other build" "$([ "$rc" = 0 ]; echo $?)" "$out"
   gate --full main
   truth "a second run finds the cache as the first one left it" "$([ "$rc" = 0 ] && ! grep -q 'built anew' <<<"$out"; echo $?)" "$out"
   wrong_word

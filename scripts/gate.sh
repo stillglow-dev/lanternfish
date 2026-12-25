@@ -1474,8 +1474,9 @@ own_builds || not_the_commit "could not clear the build cache in $CARGO_TARGET_D
 #   cache done      as `nothing`, and the mark is written that all is a gate's
 # Each looks with cargo's locks in hand: when one is taken, someone builds there.
 # Not looked at: what the tests and nextest write (tmp/, nextest/) and cargo's
-# note of the compiler. The programs directly in debug/ are compared by content,
-# as macOS copies them there at each call of cargo.
+# note of the compiler. What is directly in debug/ and debug/examples/ is compared
+# by content: at each call cargo may write its lists of sources there again, with
+# the same words, and on macOS copies the programs.
 cache() { # nothing|more|any|done; succeeds when it is so
   [ ! -e "$STEPS/foreign" ] || return 1
   python3 -I - "$1" "$CARGO_TARGET_DIR" "$STEPS/cache.json" "$BUILT" >"$STEPS/cache.out" 2>&1 <<'PYCACHE' ||
@@ -1510,7 +1511,7 @@ def look(path, depth):
             continue
         st = e.stat(follow_symlinks=False)
         seen = [st.st_ino, st.st_size, st.st_mtime_ns]
-        if depth == 1 and e.is_file(follow_symlinks=False):
+        if (depth == 1 or depth == 2 and os.path.basename(path) == "examples") and e.is_file(follow_symlinks=False):
             h = hashlib.sha256()
             with open(e.path, "rb") as f:
                 while part := f.read(1 << 20):
