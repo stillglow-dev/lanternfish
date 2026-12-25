@@ -2287,7 +2287,8 @@ fn every_member_has_to_agree() {
         let got = workspace(root, &[("m", "member", m), ("n", "n", n)]);
         ["m", "n"].map(|p| got.state(&format!("{p}/Cargo.toml")))
     };
-    assert_eq!(of(NEEDS_A, ""), [AGREES, "read"]);
+    // The other one has no entry, and Cargo would add one.
+    assert_eq!(of(NEEDS_A, ""), [STALE, "read"]);
     assert_eq!(of(NEEDS_A, NEEDS_A), [STALE, NO_ENTRY]);
     assert_eq!(
         of(NEEDS_A, "[dependencies]\na = 7"),
@@ -2407,6 +2408,49 @@ fn a_patch_can_have_features_turned_on_from_elsewhere() {
     assert_eq!(of(FORK), "read");
     let choice = "[dependencies]\nc = { version = \"1\", optional = true }";
     assert_eq!(of(&format!("{FORK}{choice}")), AGREES);
+}
+
+/// What a crate from elsewhere turns on in a patch is listed there, and no
+/// manifest of the repository asks for it. The same for what the patch turns on
+/// in another package here. Cargo takes such a lockfile.
+#[test]
+fn features_turned_on_from_elsewhere_do_not_make_a_patch_stale() {
+    let of = |user: &str, p_needs: &[&str], q_needs: &[&str]| {
+        let root = app(&format!(
+            "[dependencies]\n{user} = \"1\"\n[patch.crates-io]\np = {{ path = \"p\" }}\n"
+        ));
+        let (a, b, x) = (
+            registry("a 1.2.0"),
+            registry("b 1.0.0"),
+            registry("x 1.0.0"),
+        );
+        let app_needs = [user];
+        let mut locked: Vec<Package<'_>> = vec![(&a, &[]), ("app 0.1.0", &app_needs), (&b, &[])];
+        locked.extend([("p 1.0.0", p_needs), ("q 1.0.0", q_needs)]);
+        if user == "x" {
+            locked.push((&x, &["p"]));
+        }
+        join(&[
+            ("Cargo.toml", &root),
+            (
+                "p/Cargo.toml",
+                "[package]\nname = \"p\"\nversion = \"1.0.0\"\n[features]\nmore = [\"dep:a\", \"q/more\"]\n\
+                 [dependencies]\na = { version = \"1\", optional = true }\nq = { path = \"../q\" }\n",
+            ),
+            (
+                "q/Cargo.toml",
+                "[package]\nname = \"q\"\nversion = \"1.0.0\"\n[features]\nmore = [\"dep:b\"]\n\
+                 [dependencies]\nb = { version = \"1\", optional = true }\n",
+            ),
+            ("Cargo.lock", &lock(&locked)),
+        ])
+        .state("Cargo.toml")
+    };
+    assert_eq!(of("x", &["a", "q"], &["b"]), NOT_COMPARED);
+    assert_eq!(of("x", &["q"], &["b"]), NOT_COMPARED);
+    // Here all that asks for it is in the repository.
+    assert_eq!(of("p", &["a", "q"], &[]), STALE);
+    assert_eq!(of("p", &["q"], &["b"]), STALE);
 }
 
 // ---------------------------------------------------------------- patches
@@ -2792,9 +2836,10 @@ fn a_feature_takes_a_step_for_each_declaration_it_turns_on() {
 }
 
 /// A new member that declares nothing has no entry yet, and Cargo refuses the
-/// lockfile with `--locked`. But it needs no package, and nobody needs it.
+/// lockfile with `--locked` for the whole workspace. It needs no package
+/// itself, so all of its packages are known.
 #[test]
-fn a_new_member_without_dependencies_leaves_the_lockfile_whole() {
+fn a_new_member_without_dependencies_makes_the_lockfile_stale() {
     let of = |new: &str| {
         let member = ("m", "member", NEEDS_A);
         let other = ("o", "other", "");
@@ -2805,10 +2850,29 @@ fn a_new_member_without_dependencies_leaves_the_lockfile_whole() {
         assert_eq!(got.starts("new/Cargo.toml"), [""; 0]);
         ["m", "o", "new"].map(|dir| got.state(&format!("{dir}/Cargo.toml")))
     };
-    assert_eq!(of(""), [AGREES, "read", "read"]);
-    assert_eq!(of("[features]\nx = []"), [AGREES, "read", "read"]);
-    // With one it needs something, and can move what the others get.
+    assert_eq!(of(""), [STALE, "read", "read"]);
+    assert_eq!(of("[features]\nx = []"), [STALE, "read", "read"]);
     assert_eq!(of(NEEDS_A), [STALE, "read", NO_ENTRY]);
+    // A lockfile that lacks an entry only because it was not understood does
+    // not say that the member is new.
+    let manifests = [
+        ("Cargo.toml", "[workspace]\nmembers = [\"*\"]\n".to_string()),
+        ("m/Cargo.toml", app(NEEDS_A)),
+        (
+            "new/Cargo.toml",
+            "[package]\nname = \"new\"\nversion = \"0.1.0\"\n".to_string(),
+        ),
+    ];
+    let a = registry("a 1.2.0");
+    let whole = lock(&[(&a, &[]), ("app 0.1.0", &["a"])]);
+    let broken = format!("{whole}\n[[package]]\nname = \"new\"\n");
+    let state = |text: &str| {
+        let mut files: Vec<(&str, &str)> = manifests.iter().map(|(p, t)| (*p, &t[..])).collect();
+        files.push(("Cargo.lock", text));
+        join(&files).state("m/Cargo.toml")
+    };
+    assert_eq!(state(&whole), STALE);
+    assert_eq!(state(&broken), NOT_COMPARED);
 }
 
 /// What is listed and not asked for is only out of date if nothing in doubt can

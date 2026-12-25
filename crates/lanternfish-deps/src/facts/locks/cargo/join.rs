@@ -13,11 +13,9 @@
 //! package asks for, all of it and nothing else. Whatever is not proven gives
 //! `partial` with a reason. Only a module that declares nothing is read
 //! whatever the others say: it has nothing indirect. That holds for a new
-//! member too, which has no entry yet: Cargo refuses the lockfile with
-//! `--locked` until it has added one, but `read` says that the list of the
-//! module's packages is whole, and that is so of an empty one. The entry leads
-//! to nothing and nobody asks for it, so the state of the other modules does
-//! not change.
+//! member too, which has no entry yet. But Cargo refuses the lockfile with
+//! `--locked` until it has added one, so it is out of date for the others,
+//! whatever the new member declares.
 //!
 //! A `Cargo.lock` does not say for which features it was made. If a manifest
 //! asks for others of a crate, that crate can need more packages, and nothing
@@ -303,6 +301,9 @@ struct Lookup<'g> {
     children: HashMap<(u32, u32), Vec<u32>>,
     /// The numbers of those names.
     listed: HashMap<u32, Vec<u32>>,
+    /// The packages of which something that is not in the repository can turn
+    /// features on: see [`turned_on_from_elsewhere`].
+    turned_on: Vec<bool>,
 }
 
 /// What the lockfile has to say on one declaration.
@@ -364,6 +365,7 @@ impl<'g> Lookup<'g> {
             .iter()
             .map(|s| Some(source(&mut texts, (*s)?, beside.versioned)))
             .collect();
+        let own = own_entries(graph, covered, caps);
         let mut out = Lookup {
             graph,
             caps,
@@ -373,7 +375,8 @@ impl<'g> Lookup<'g> {
             versioned: beside.versioned,
             sources,
             beside,
-            own: own_entries(graph, covered, caps),
+            turned_on: turned_on_from_elsewhere(graph, covered, &own),
+            own,
             covered,
             names,
             declared: HashMap::new(),
@@ -418,7 +421,12 @@ impl<'g> Lookup<'g> {
     /// The state of each package by its own manifest.
     fn packages(&mut self) -> Vec<StartsState> {
         let covered = self.covered;
-        let of = |(i, p)| self.package(i, p);
+        let of = |(i, p)| match self.package(i, p) {
+            // Which of its optional dependencies are locked goes by features
+            // that no manifest here asks for.
+            STALE if self.turned_on[i] => NOT_COMPARED,
+            state => state,
+        };
         covered.packages.iter().enumerate().map(of).collect()
     }
 
@@ -518,12 +526,23 @@ impl<'g> Lookup<'g> {
         .fold(rest, |whole, ((p, own), state)| {
             let whole = whole.first(self.version_of(p, *own));
             whole.first(match state {
+                // Cargo adds an entry for it, whatever it declares.
+                StartsState::Read if own.is_none() && p.name.is_some() => self.without_entry(),
                 StartsState::Read => StartsState::Read,
                 StartsState::NoOwnEntry => STALE,
                 StartsState::Partial(StartsReason::StaleLockfile) => STALE,
                 _ => NOT_COMPARED,
             })
         })
+    }
+
+    /// What it says that a package which declares nothing has no entry: it is
+    /// new, unless an entry was not read.
+    fn without_entry(&self) -> StartsState {
+        match self.graph.status().entries_state() {
+            LockState::Read => STALE,
+            _ => NOT_COMPARED,
+        }
     }
 
     /// Whether the entry of a package has the version of its manifest. If not,
@@ -899,6 +918,45 @@ fn own_entries(graph: &LockGraph, covered: &Covered<'_>, caps: &LockCaps) -> Vec
         }
     };
     names.iter().zip(&covered.packages).map(of).collect()
+}
+
+/// The packages with optional dependencies of which a crate from elsewhere can
+/// turn features on: those that such a crate leads to in the lockfile, by a
+/// patch, and those that one of them leads to.
+fn turned_on_from_elsewhere(
+    graph: &LockGraph,
+    covered: &Covered<'_>,
+    own: &[Option<u32>],
+) -> Vec<bool> {
+    let mut out = vec![false; covered.packages.len()];
+    let own = own.iter().zip(&covered.packages).enumerate();
+    let choices: HashMap<u32, usize> = own
+        .filter(|(_, (_, p))| p.has_choices)
+        .filter_map(|(i, (own, _))| Some(((*own)?, i)))
+        .collect();
+    if choices.is_empty() {
+        return out;
+    }
+    let mut leads: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut next: Vec<usize> = Vec::new();
+    let mut entries: HashMap<usize, u32> = HashMap::new();
+    for e in &graph.edges {
+        let Some(to) = choices.get(&e.child) else {
+            continue;
+        };
+        entries.insert(*to, e.child);
+        match graph.entries.get(e.parent as usize).map(|p| p.source) {
+            Some(EntrySource::Local) => leads.entry(e.parent).or_default().push(*to),
+            _ => next.push(*to),
+        }
+    }
+    while let Some(i) = next.pop() {
+        if !std::mem::replace(&mut out[i], true) {
+            let to = entries.get(&i).and_then(|n| leads.remove(n));
+            next.extend(to.into_iter().flatten());
+        }
+    }
+    out
 }
 
 /// The part of a version that two versions share if one can take the place
