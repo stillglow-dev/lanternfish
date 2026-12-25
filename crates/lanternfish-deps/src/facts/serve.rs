@@ -1863,4 +1863,79 @@ mod tests {
             }
         }
     }
+
+    /// Every query that shows an edge, and the count of what is not read, go
+    /// without the build facts of another version.
+    #[test]
+    fn each_query_goes_without_the_facts_of_another_version() {
+        use crate::facts::indirect;
+        let lib = r#"{"name":"lib","version":"2.0.0"}"#;
+        let app = r#"{"name":"app","version":"1.0.0","dependencies":{"lib":"1.2.0"}}"#;
+        let go_mod = "module example.com/m\n\ngo 1.21\n\nrequire example.com/x v1.2.0\n";
+        let conn = graph(&[
+            ("h/lib", &[("package.json", lib)]),
+            ("h/app", &[("package.json", app)]),
+            ("h/go", &[("go.mod", go_mod)]),
+        ]);
+        let some = Visible::Only(["h/app", "h/lib", "h/go"].map(String::from).into());
+        let refs = Visible::Refs(HashSet::from(
+            ["h/app", "h/lib", "h/go"].map(|r| (r.to_string(), "refs/heads/main".to_string())),
+        ));
+        let row: i64 = conn
+            .query_row(
+                "SELECT dependency_id FROM bf_fact WHERE dependency_id IS NOT NULL LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let edges = |vis: &Visible| {
+            let f = query::Filters::default();
+            let c = query::parse_coordinate("npm:lib").unwrap();
+            let up = query::dependents(&conn, &c, None, &f, vis).unwrap().results;
+            let down = query::dependencies(&conn, "h/app", &f, vis)
+                .unwrap()
+                .results;
+            assert_eq!((up.len(), down.len()), (1, 1));
+            [up, down].map(|mut e| {
+                let e = e.remove(0);
+                (e.resolved.is_some(), e.compat, e.compat_note)
+            })
+        };
+        let unread = |vis: &Visible| {
+            let q = indirect::Query {
+                ecosystem: Some(Ecosystem::Go),
+                refs: None,
+                module: None,
+                include_nonprimary: true,
+            };
+            indirect::unread(&conn, &q, vis).unwrap().modules
+        };
+        let views = [&Visible::All, &some, &refs];
+        for vis in views {
+            for (resolved, compat, _) in edges(vis) {
+                assert_eq!((resolved, compat.as_str()), (true, "outside"));
+            }
+            assert!(edge_resolved(&conn, row, vis).unwrap().is_some());
+            assert_eq!(unread(vis), 0);
+        }
+        for (sql, why) in [
+            (
+                "UPDATE meta SET value = '5' WHERE key = 'bf_resolver_version'",
+                query::COMPAT_OF_ANOTHER_VERSION,
+            ),
+            (
+                "DELETE FROM meta WHERE key = 'bf_resolver_version'",
+                query::COMPAT_OF_NO_VERSION,
+            ),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            for vis in views {
+                for edge in edges(vis) {
+                    assert_eq!(edge, (false, "unknown".into(), Some(why.into())));
+                }
+                assert!(edge_resolved(&conn, row, vis).unwrap().is_none());
+                assert_eq!(unread(vis), 1);
+            }
+        }
+    }
 }
