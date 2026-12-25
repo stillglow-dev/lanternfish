@@ -271,6 +271,8 @@ impl Extractor<'_> {
                 known: true,
                 word: Word::Package,
                 major,
+                // Its settings are not in a `pnpm-workspace.yaml`.
+                release: None,
             },
             root,
         })

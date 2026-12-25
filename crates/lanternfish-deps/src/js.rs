@@ -298,6 +298,8 @@ struct Manager {
     word: Word,
     /// The first number of its version in the `packageManager` field.
     major: Option<u32>,
+    /// All three numbers of that version.
+    release: Option<(u32, u32, u32)>,
 }
 
 impl Manager {
@@ -2950,7 +2952,11 @@ impl Overrides<'_> {
             (BuildSystem::Pnpm, Field::Overrides) => Some(false),
             // Later versions have it in the `pnpm-workspace.yaml` only.
             (BuildSystem::Pnpm, Field::PnpmOld | Field::Resolutions) => major.map(|m| m < 11),
-            (BuildSystem::Pnpm, Field::PnpmFile) => Some(true),
+            // From 10.5.1 on.
+            (BuildSystem::Pnpm, Field::PnpmFile) => match major? {
+                10 => self.manager.release.map(|r| r >= (10, 5, 1)),
+                major => Some(major > 10),
+            },
             _ => None,
         }
     }
@@ -3489,6 +3495,11 @@ fn manager_of(
         let end = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
         v.get(..end)?.parse::<u32>().ok()
     });
+    let release = version.and_then(|(_, v)| {
+        let v = v.split(['-', '+']).next()?;
+        let mut all = v.splitn(3, '.').map(|n| n.parse::<u32>().ok());
+        Some((all.next()??, all.next()??, all.next()??))
+    });
     let locks = locks.get(dir).map_or(&[][..], Vec::as_slice);
     let berry = match (known, major) {
         (true, Some(major)) => major > 1,
@@ -3522,6 +3533,7 @@ fn manager_of(
         known,
         word,
         major,
+        release,
     }
 }
 
@@ -6045,6 +6057,7 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             known: true,
             word: Word::Package,
             major: None,
+            release: None,
         };
         let takes = |globs: &[&str], rel: &str| {
             let globs: Vec<String> = globs.iter().map(|g| (*g).to_string()).collect();
@@ -7372,7 +7385,10 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
         // The same from a `pnpm-workspace.yaml`, and to a package of the
         // repository.
         let out = run(&[
-            ("package.json", r#"{"dependencies": {"a": "npm:b@1"}}"#),
+            (
+                "package.json",
+                r#"{"packageManager": "pnpm@10.5.1", "dependencies": {"a": "npm:b@1"}}"#,
+            ),
             ("m/package.json", r#"{"name": "a"}"#),
             (
                 "pnpm-workspace.yaml",
@@ -7383,6 +7399,47 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
         let row = &out.dependencies[0];
         assert_eq!((row.coordinate.name.as_str(), noted(&out)), ("a", vec![]));
         assert_eq!(internal_to(&out, row), "m");
+    }
+
+    /// pnpm reads the overrides in a `pnpm-workspace.yaml` from 10.5.1 on, as
+    /// a run of each of these versions shows. Where the repository does not
+    /// give the version, it may be either.
+    #[test]
+    fn an_older_pnpm_does_not_read_the_overrides_of_its_workspace_file() {
+        for (manager, want) in [
+            ("pnpm@7.33.7", "a"),
+            ("pnpm@8.15.9", "a"),
+            ("pnpm@9.15.9", "a"),
+            ("pnpm@10.0.0", "a"),
+            ("pnpm@10.4.1", "a"),
+            ("pnpm@10.5.0", "a"),
+            ("pnpm@10.5.0+sha512.10a", "a"),
+            ("pnpm@10.5.1", "b"),
+            ("pnpm@10.5.2+sha512.1a", "b"),
+            ("pnpm@10.28.0", "b"),
+            ("pnpm@11.0.0", "b"),
+            ("pnpm@12.0.0", "b"),
+            ("pnpm@9", "a"),
+            ("pnpm@10", "a ?"),
+            ("pnpm@10.5", "a ?"),
+            ("pnpm@10.x.1", "a ?"),
+            ("pnpm@^10.6.0", "a ?"),
+            ("pnpm@latest", "a ?"),
+            ("pnpm@", "a ?"),
+            ("", "a ?"),
+        ] {
+            let top = format!(r#"{{"packageManager": "{manager}"}}"#);
+            let files = [
+                ("package.json", top.as_str()),
+                ("m/package.json", r#"{"dependencies": {"a": "^1"}}"#),
+                (
+                    "pnpm-workspace.yaml",
+                    "packages: ['m']\noverrides:\n  a: npm:b@1.0.0\n",
+                ),
+                ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+            ];
+            assert_eq!(named_row(&files, "m/package.json", "a"), want, "{manager}");
+        }
     }
 
     /// Two overrides that do not agree.
@@ -7700,7 +7757,7 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             (r#""p/!(m)""#, "p/n", OPEN),
             (r#""/p/m""#, "p/m", OPEN),
         ] {
-            for tool in ["npm@10.9.0", "pnpm@10.0.0", "yarn@4.1.0"] {
+            for tool in ["npm@10.9.0", "pnpm@10.5.1", "yarn@4.1.0"] {
                 // Without a lockfile an alias is not certain with npm.
                 let want = match tool.starts_with("npm") && want == YES {
                     true => "b ?",
@@ -7716,9 +7773,9 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             ("npm@10.9.0", last, NO),
             ("npm@10.9.0", again, YES),
             ("npm@10.9.0", first, OPEN),
-            ("pnpm@10.0.0", last, NO),
-            ("pnpm@10.0.0", again, NO),
-            ("pnpm@10.0.0", first, NO),
+            ("pnpm@10.5.1", last, NO),
+            ("pnpm@10.5.1", again, NO),
+            ("pnpm@10.5.1", first, NO),
             ("yarn@4.1.0", again, NO),
             ("yarn@1.22.22", last, YES),
             ("yarn@1.22.22", first, YES),
@@ -7964,6 +8021,23 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             got.sort_unstable();
             assert_eq!(got, want, "{path} {text}");
         }
+        // One that is there and not read may be anything.
+        let snapshot = snapshot();
+        for path in PNPMFILES {
+            for (at, want) in [("", 1), ("other/", 0)] {
+                let top = r#"{"packageManager": "pnpm@10.0.0", "dependencies": {"a": "1"}}"#;
+                let out = JsParser.parse(&ParseInput {
+                    snapshot: &snapshot,
+                    files: &[file("package.json", top)],
+                    unread: &[format!("{at}{path}")],
+                    gitlinks: &[],
+                    symlinks: &[],
+                    superproject_url: "",
+                    limits: &Limits::DEFAULT,
+                });
+                assert_eq!(noted(&out).len(), want, "{at}{path}");
+            }
+        }
         // Another tool does not read it.
         for (tool, want) in [("npm@10.9.0", 0), ("", 1)] {
             let top = format!(r#"{{"packageManager": "{tool}"}}"#);
@@ -8151,7 +8225,7 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             (r#""y": "1""#, "catalog:", "npm:b@1\n  a: npm:b@1", "a ?"),
             (r#""y": "1""#, "catalog:", "&x npm:b@1", "a ?"),
         ] {
-            let top = format!(r#"{{"packageManager": "pnpm@10.0.0", "dependencies": {{{deps}}}}}"#);
+            let top = format!(r#"{{"packageManager": "pnpm@10.5.1", "dependencies": {{{deps}}}}}"#);
             let ws =
                 format!("packages: ['m']\ncatalog:\n  a: {entry}\noverrides:\n  a: '{over}'\n");
             let files = [
