@@ -1174,8 +1174,14 @@ fn files_as(d: &RawDep, mut expand: impl FnMut(&str) -> String) -> (String, Opti
 }
 
 /// Most profiles that give a property in the name of an entry which are looked
-/// at one by one.
-pub(crate) const MAX_NAMING: usize = 16;
+/// at one by one: with `entries` of these, or fewer than [`MAX_NAMED`] in all.
+pub(crate) fn max_naming(entries: usize) -> usize {
+    const MAX_NAMING: usize = 16;
+    MAX_NAMING.max(MAX_NAMED / entries.max(1))
+}
+
+/// Most entries that are looked at for it, each once for a profile.
+const MAX_NAMED: usize = 200_000;
 
 /// The names of the properties that `texts` use, also by the value of another
 /// one. `defined`: the properties, each as often as something gives it.
@@ -1259,10 +1265,11 @@ fn written_twice<'a>(
         .chain(given.map(|(i, _)| Some(i)))
         .collect();
     let mut out = HashSet::new();
-    for &profile in given.iter().take(MAX_NAMING + 1) {
+    let most = max_naming(poms().map(|p| of(p).len()).sum());
+    for &profile in given.iter().take(most + 1) {
         let seen = written_in(chain, config, &of, deps, profile, |s| ip(s, profile));
         // One that is not looked at can do it to each of them.
-        let more = given.len() > MAX_NAMING + 1;
+        let more = given.len() > most + 1;
         let twice = seen
             .into_iter()
             .filter(|(_, t)| more || (t.names && t.versions));

@@ -62,7 +62,7 @@ use crate::jvm::tools::{
     ToolOf, Used, build_classpath, clashes, files_of, has_other_spelling, spelled,
 };
 use crate::jvm::{
-    MAX_NAMING, can_be_active, can_stand_for, java_lines, join, maven_scope, properties_in,
+    can_be_active, can_stand_for, java_lines, join, maven_scope, max_naming, properties_in,
     version_constraint, xml,
 };
 use crate::model::{Ecosystem, Scope, SnapshotId};
@@ -2276,9 +2276,11 @@ impl Builder<'_, '_> {
         let named = properties_in(texts.flatten().map(String::as_str), defined);
         let gives = |s: &&'s Section| s.properties.iter().any(|(k, _, _)| named.contains(&k[..]));
         let given: Vec<&Section> = profiles.iter().map(|(_, _, s)| s).filter(gives).collect();
-        let more = given.len() > MAX_NAMING;
+        let entries = poms().flatten().map(|p| with_profiles(p, of).count());
+        let most = max_naming(entries.sum());
+        let more = given.len() > most;
         let all = std::iter::once(None).chain(given.into_iter().map(Some));
-        for profile in all.take(MAX_NAMING + 1) {
+        for profile in all.take(most + 1) {
             let written = self.written(unit, path, of, deps, profile, &mut out);
             // One that is not looked at can do it to each of them.
             if more {

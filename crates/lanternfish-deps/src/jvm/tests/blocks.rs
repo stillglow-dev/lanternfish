@@ -94,6 +94,17 @@ fn a_block_gives_its_rows_to_the_projects_that_it_is_for() {
         ("subprojects { project(':b') { D } }", "b"),
         ("allprojects { subprojects { D } }", "a a/c b"),
         ("subprojects { allprojects { D } }", "a a/c b"),
+        ("subprojects { this.D }", "."),
+        ("configure([project(':a'), project(':a')]) { D }", "a"),
+        ("configure([rootProject, project(':gone')]) { D }", "."),
+        (
+            "configure([project(':a')] + subprojects.findAll { q }) { D }",
+            "a a/c? b?",
+        ),
+        (
+            "configure([project(':b')] + subprojects - project(':b')) { D }",
+            ".?",
+        ),
         // The closure of a loop runs as the script; its parameter is a project.
         ("subprojects.each { D }", "."),
         ("subprojects.each { project -> D }", "."),
@@ -182,6 +193,7 @@ fn a_block_in_a_project_between_is_for_those_below_it() {
         ("allprojects { D }", "a a/c"),
         ("rootProject.subprojects { D }", "a a/c b"),
         ("rootProject.D", "."),
+        ("rootProject.subprojects { allprojects { D } }", "a a/c b"),
         ("gradle.allprojects { D }", ". a a/c b"),
         ("project(':b') { D }", "b"),
         ("project('c') { D }", "a/c"),
@@ -225,6 +237,14 @@ fn a_block_without_a_project_gives_nothing_for_sure() {
         own.1 = b.replace('D', D);
         assert_eq!(rows(&read(&files)), want, "{b}");
     }
+    // One that need not be there.
+    let mut files = build(false, "if (q) { include 'b:d' }", "", "");
+    let own = files
+        .iter_mut()
+        .find(|(p, _)| p == "b/build.gradle")
+        .unwrap();
+    own.1 = format!("subprojects {{ {D} }}");
+    assert_eq!(rows(&read(&files)), "b?");
     // Without a settings script it is not known which projects there are.
     let mut files = build(false, "", &format!("subprojects {{ {D} }}"), "");
     files.retain(|(p, _)| p == "build.gradle");
@@ -248,6 +268,53 @@ fn a_build_fact_is_not_surer_than_its_row() {
         let of = crate::jvm::certain_tests::fact(&files, "build.gradle", "g:v");
         assert_eq!(of.as_deref(), want, "{root}");
     }
+    // `:b` has none below it.
+    for (b, want) in [
+        ("project(':b') { D }", Some("1")),
+        ("for (p in subprojects) { D }", None),
+        ("for (p in subprojects) { project(':b') { D } }", None),
+    ] {
+        let mut files = build(false, "", "", "");
+        files[4].1 = b.replace('D', D);
+        let files = files.iter().map(|(p, t)| (&p[..], t.clone())).collect();
+        let of = crate::jvm::certain_tests::fact(&files, "b/build.gradle", "g:v");
+        assert_eq!(of.as_deref(), want, "{b}");
+    }
+}
+
+/// A project between that need not be the one of its script: what it has for
+/// another one stays with it, and the other one has a note.
+#[test]
+fn what_a_script_of_an_unknown_project_gives_is_noted() {
+    let of = |more: &str| {
+        let files = build(false, more, "", &format!("project(':a:c') {{ {D} }}"));
+        let noted = notes_of(&files).iter().any(|p| p == "a/c/build.gradle");
+        (rows(&read(&files)), noted)
+    };
+    assert_eq!(of(""), ("a/c".to_string(), false));
+    // The script in `a` can be that of `:b`.
+    let gated = "if (q) { project(':b').projectDir = file('a') }";
+    assert_eq!(of(gated), ("a?".to_string(), true));
+}
+
+/// A convention script does the same for each project that has it, with the
+/// values of that.
+#[test]
+fn a_convention_script_that_several_projects_have_gives_no_sure_value_to_others() {
+    let of = |text: &str, both: bool| {
+        let mut files = build(false, "", "", "apply plugin: 'c'");
+        if both {
+            files[4].1 = "apply plugin: 'c'".into();
+        }
+        files.push(("a/gradle.properties".into(), "v=2\n".into()));
+        files.push(("buildSrc/src/main/groovy/c.gradle".into(), text.into()));
+        rows(&read(&files))
+    };
+    let v = "rootProject.subprojects.each { it.dependencies { implementation \"g:v:$v\" } }";
+    assert_eq!(of(v, false), "a/c=2 a=2 b=2");
+    assert_eq!(of(v, true), "a/c? a? b?");
+    let plain = v.replace("$v", "1");
+    assert_eq!(of(&plain, false), "a a/c b");
 }
 
 /// The names in a block are those of the project that it is run as.
@@ -268,6 +335,7 @@ fn a_block_has_the_values_of_its_projects() {
         ("ext.v = '2'\nconfigure(project(':b'), { D })", "b"),
         ("ext.v = '2'\nproject(':b') { D }", "b"),
         ("ext.v = '2'\nproject(':b').D", "b=2"),
+        ("ext.v = '2'\nsubprojects { p -> p.D }", "a a/c b"),
         ("ext.v = '2'\nsubprojects.each { it.D }", "a/c=2 a=2 b=2"),
         // It is set after the block, or that is not known.
         ("configure([rootProject]) { D }\next.v = '2'", ".~"),
@@ -437,9 +505,21 @@ fn a_project_is_found_by_its_new_name() {
     assert_eq!(run(named, "configure(project(':n')) { D }"), "a");
     assert_eq!(run(named, "project(':n') { subprojects { D } }"), "a/c");
     assert_eq!(run(named, "project(':a:c') { D }"), "a/c");
-    // With names that are not known it can be any of them.
+    // With names that are not known it can be any of them, but for the root.
     let by_loop = "rootProject.children.each { it.name = 'x-' + it.name }";
     assert_eq!(run(by_loop, "project(':n') { D }"), ".?");
+    assert_eq!(run(by_loop, "project(':a') { D }"), ".?");
+    assert_eq!(run(by_loop, "project(':') { D }"), ".");
+    // Nor with folders that are not known.
+    let moves = "for (n in all) { project(n).projectDir = file(n) }";
+    assert_eq!(run(moves, "project(':a') { D }"), ".?");
+    // It is none of them when they have no script.
+    for path in ["':n'", "\":n_$x\""] {
+        let root = format!("project({path}) {{ {D} }}");
+        let mut files = build(false, by_loop, &root, "");
+        files.retain(|(p, _)| !p.contains('/'));
+        assert_eq!(rows(&read(&files)), ".", "{path}");
+    }
 }
 
 /// A script that the settings apply can give projects other names.

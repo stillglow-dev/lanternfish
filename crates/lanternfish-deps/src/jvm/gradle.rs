@@ -1600,10 +1600,7 @@ fn is_test_set(
         .iter()
         .any(|b| holds(&b.name) || b.label.as_deref().is_some_and(holds));
     let all: Vec<&str> = own.chain(chain).collect();
-    // Every suite of `testing` is one.
-    if all.contains(&"testing") {
-        return true;
-    }
+    // Every suite of `testing` is one by that name.
     (around || all.iter().any(|t| holds(t)))
         && all.iter().any(|t| t.to_lowercase().contains("test"))
 }
@@ -7463,7 +7460,7 @@ impl Reached {
     /// The project `path` of the script of `from`, when it is known and has a
     /// module.
     fn one(&self, g: &Gradle<'_>, from: &Project, path: &str) -> Option<usize> {
-        if !from.names_read || (from.path != ":" && from.placed != Placed::Known) {
+        if (!from.names_read && path != ":") || (from.path != ":" && from.placed != Placed::Known) {
             return None;
         }
         let path = g.path_in(from, from, path);
@@ -7485,10 +7482,11 @@ impl Reached {
         let mut sure: Option<bool> = None;
         for sp in to {
             if sp.template().is_some() {
+                // The path of the root is known, whatever the names are.
                 let can = all.any(g, &p.root, ":", |r| {
-                    r.module.is_some() && g.excluded(p, r, sp).is_none()
+                    r.path != ":" && r.module.is_some() && g.excluded(p, r, sp).is_none()
                 });
-                sure = Some(sure.unwrap_or(true) && !can && p.names_read);
+                sure = Some(sure.unwrap_or(true) && !can);
                 continue;
             }
             let (found, known) = match sp.only() {
@@ -7501,6 +7499,9 @@ impl Reached {
                     let known = p.names_read
                         && (p.path == ":" || p.placed == Placed::Known)
                         && !g.is_loose(p, &full);
+                    // Or none beside the root has a script.
+                    let other = |r: &Project| r.module.is_some() && r.path != ":";
+                    let known = known || full != ":" && !all.any(g, &p.root, ":", other);
                     (found.is_some(), known)
                 }
                 None => {
@@ -7595,6 +7596,11 @@ impl Reached {
                 let first = to.find(hits)?;
                 let sure = |sp: &&Spread| hits(sp) && !g.may_exclude(from, p, sp);
                 let by = std::iter::once(first).chain(to).find(sure);
+                // One of the others is for it alone, and for sure.
+                let own = |sp: &Spread| sp.only().and_then(|path| self.one(g, from, path));
+                if by.is_none() && d.to.iter().any(|sp| own(sp) == Some(i)) {
+                    return None;
+                }
                 Some((
                     d,
                     g.scripts.get(k)?.file,
@@ -7615,7 +7621,8 @@ impl Reached {
                 let to = sp.only().filter(|_| o < part);
                 let same = to.is_some_and(|path| self.one(g, from, path) == Some(i));
                 let several = sp.only().is_none() && sp.template().is_none();
-                same || several && g.excluded(from, p, sp).is_none()
+                let sure = || g.excluded(from, p, sp).is_none() && !g.may_exclude(from, p, sp);
+                same || several && sure()
             });
             let open = self.is_idle(q, k, n, d);
             (!before).then(|| (d, s.file, k, q, d.to.get(part), open))

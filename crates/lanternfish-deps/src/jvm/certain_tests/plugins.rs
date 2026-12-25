@@ -460,6 +460,8 @@ fn a_processor_that_a_parent_adds_is_there_too() {
         assert_eq!(last(APPEND, "1").as_deref(), Some("1"), "{g}");
         let own = list(APPEND, &[(g, "1")]);
         assert_eq!(of(&own, &list("", &[("org.ex", "7")])), None, "{g}");
+        let other = list("", &[("org.b", "7")]);
+        assert_eq!(of(&own, &other).as_deref(), Some("1"), "{g}");
         // Any list for the plugin that says so counts for all of them.
         let more = list("", &[("org.ex", "7")]) + &on(&list(APPEND, &[("org.b", "1")]));
         assert_eq!(of(&list("", &[(g, "1")]), &more), None, "{g}");
@@ -547,6 +549,30 @@ fn a_profile_can_make_one_file_of_two_entries() {
         let own = jar.clone() + &deps(&entry("3", ""));
         assert_eq!(of(&main, id, &own).1, None, "{id}");
     }
+}
+
+/// Many profiles that give such a property are looked at each by itself; with
+/// too many for the size of the POM nothing is certain.
+#[test]
+fn many_profiles_can_give_a_property_of_a_name() {
+    let of = |profiles: usize, more: usize| {
+        let entry = |a: &str, v: &str| {
+            format!(
+                "<dependency><groupId>org.ex</groupId><artifactId>{a}</artifactId><version>{v}</version></dependency>"
+            )
+        };
+        let all: String = (0..more).map(|i| entry(&format!("m{i}"), "1")).collect();
+        let deps = entry("left", "1") + &entry("b_${s}", "2") + &all;
+        let all: String = (0..profiles)
+            .map(|i| profile(&format!("x{i}"), &properties(&format!("<s>{i}</s>"))))
+            .collect();
+        let body = properties("<s>z</s>")
+            + &format!("<dependencies>{deps}</dependencies><profiles>{all}</profiles>");
+        both(&vec![(POM, pom("r", &body))], POM)
+    };
+    assert_eq!(of(40, 0).as_deref(), Some("1"));
+    assert_eq!(of(15, 3000).as_deref(), Some("1"));
+    assert_eq!(of(90, 3000), None);
 }
 
 /// An import brings the `<dependencyManagement>` of a BOM and nothing of its
