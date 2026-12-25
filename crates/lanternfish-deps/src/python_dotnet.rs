@@ -353,14 +353,6 @@ impl<'l> Out<'l> {
         }
     }
 
-    /// The project imports a file that could not be read.
-    fn unread_import(&mut self) {
-        if let Some(project) = self.project.clone() {
-            let code = DiagCode::UnevaluatedExpression;
-            self.push(project, Severity::Info, code, not_in_full::IMPORTED.into());
-        }
-    }
-
     /// Take back the notes after the first `n`.
     fn undo_notes(&mut self, n: usize) {
         for d in self.o.diagnostics.drain(n..) {
@@ -5006,7 +4998,7 @@ impl<'f> Eval<'f> {
     ) {
         let Some((f, doc)) = cx.docs.get(path) else {
             self.blind = true;
-            out.unread_import();
+            out.carry(path, true);
             return;
         };
         let f: &'f SourceFile = f;
@@ -6524,9 +6516,8 @@ fn run_dotnet(files: &[&SourceFile], away: HashSet<String>, over: Vec<String>, o
             for p in doc.children(root).filter(|e| e.name == "package") {
                 let Some(id) = p.attr("id") else { continue };
                 if out.is_full(&f.path) {
-                    // Every project is told that rows are missing.
+                    // Rows are missing: the file has a note, or the project.
                     let _ = out.charge(&f.at(None));
-                    out.unread_import();
                     break;
                 }
                 let ver = p.attr("version");
@@ -13560,7 +13551,15 @@ n = "2"
                 }
             }
         }
-        // Nothing depends on it: no note, and each note is there once.
+        // What the file says of it is not said beside that.
+        let text = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFrameworks>net8.0;net9.0</TargetFrameworks><TargetFramework>net6.0</TargetFramework></PropertyGroup><Import Project=\"$(TargetFramework)/x.proj\"/></Project>";
+        let out = run(&[file("App.csproj", text)]);
+        let notes: Vec<&str> = out.diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(
+            notes,
+            ["import \"$(TargetFramework)/x.proj\" needs evaluation"]
+        );
+        // Nothing depends on it: no note.
         let text = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFrameworks>net8.0;net9.0</TargetFrameworks><TargetFramework/></PropertyGroup><ItemGroup><PackageReference Include=\"X\" Version=\"1\"/></ItemGroup></Project>";
         assert_eq!(
             read(&[("App.csproj", text)], "App.csproj"),
@@ -13601,7 +13600,7 @@ n = "2"
         };
         let guarded = |p: &str| format!("<Import Project=\"{p}\" Condition=\"Exists('{p}')\"/>");
         let plain = |p: &str| format!("<Import Project=\"{p}\"/>");
-        for path in ["docs/c.props", "eng/c.props", "docs/C.PROPS"] {
+        for path in ["docs/c.props", ".build/c.props", "docs/C.PROPS"] {
             let dir = dirname(path);
             for import in [
                 guarded(&format!("../{path}")),
@@ -13614,10 +13613,16 @@ n = "2"
                 assert!(noted(&import, &[path], &[path], &[]), "{import}");
             }
         }
-        for name in ["Directory.Build.props", "src/App.csproj.user"] {
-            assert!(noted("", &[name], &[], &[]), "{name}");
-            assert!(noted("", &[], &[], &[name]), "{name}");
-        }
+        let user = "src/App.csproj.user";
+        assert!(noted("", &[user], &[], &[]));
+        assert!(noted("", &[], &[], &[user]));
+        // One in another folder has a note that counts for the project.
+        assert!(!noted(
+            &guarded("../eng/c.props"),
+            &["eng/c.props"],
+            &[],
+            &[]
+        ));
         let other = guarded("../docs/other.props");
         assert!(!noted(&other, &["docs/c.props"], &[], &["docs/d.props"]));
         assert!(!noted("", &["docs/c.props"], &[], &[]));
@@ -13674,19 +13679,24 @@ n = "2"
         // One with an SDK does not use it.
         assert_eq!(rows(new, old), [0, 2]);
         assert_eq!(rows(old, new), [2, 0]);
-        // With more facts than are kept each project is told.
-        let mut files: Vec<SourceFile> = (0..20)
-            .map(|i| file(&format!("a/P{i}.csproj"), old))
-            .collect();
-        files.push(file("a/packages.config", config));
-        let limits = Limits {
-            max_facts_per_file: 10,
-            ..Limits::DEFAULT
-        };
-        let out = run_with(&files, &limits);
-        assert_eq!(out.dependencies.len(), 10);
-        let told = |d: &&Diagnostic| d.message == not_in_full::IMPORTED;
-        assert_eq!(out.diagnostics.iter().filter(told).count(), 15);
+        // With more facts than are kept, a note says so: on the file, and in a
+        // folder that an answer leaves out on each project.
+        for (dir, want) in [("a", 0), ("docs", 15)] {
+            let mut files: Vec<SourceFile> = (0..20)
+                .map(|i| file(&format!("{dir}/P{i}.csproj"), old))
+                .collect();
+            files.push(file(&format!("{dir}/packages.config"), config));
+            let limits = Limits {
+                max_facts_per_file: 10,
+                ..Limits::DEFAULT
+            };
+            let out = run_with(&files, &limits);
+            assert_eq!(out.dependencies.len(), 10);
+            let over = |d: &&Diagnostic| d.code == DiagCode::CountCap;
+            assert_eq!(out.diagnostics.iter().filter(over).count(), 1);
+            let told = |d: &&Diagnostic| d.message == not_in_full::IMPORTED;
+            assert_eq!(out.diagnostics.iter().filter(told).count(), want, "{dir}");
+        }
     }
 
     /// However far the work goes, a project is evaluated to the end or none of
@@ -13798,7 +13808,7 @@ n = "2"
         }
         let limits = Limits::DEFAULT;
         for bytes in [b"<Project>\xff</Project>".to_vec(), b"<Project>".to_vec()] {
-            for path in ["docs/a.props", "eng/a.props"] {
+            for path in ["docs/a.props", ".build/a.props"] {
                 let odd = SourceFile {
                     bytes: bytes.clone(),
                     ..file(path, "")
