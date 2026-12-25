@@ -755,9 +755,9 @@ fn the_build_logic_has_no_rows_of_the_root_script() {
         Some("1")
     );
     // It has the values of its own folder alone.
-    let own = |more: &[(&'static str, &str)]| {
+    let own = |settings: &str, more: &[(&'static str, &str)]| {
         let mut files = vec![
-            ("settings.gradle", include.to_string()),
+            ("settings.gradle", format!("{include}{settings}")),
             ("build.gradle", "subprojects { ext.va = '4' }\n".to_string()),
             ("gradle.properties", "va=1\n".to_string()),
             ("buildSrc/build.gradle", USES.to_string()),
@@ -765,9 +765,23 @@ fn the_build_logic_has_no_rows_of_the_root_script() {
         files.extend(more.iter().map(|(p, t)| (*p, t.to_string())));
         super::both(&files, "buildSrc/build.gradle")
     };
-    assert_eq!(own(&[]), None);
-    assert_eq!(
-        own(&[("buildSrc/gradle.properties", "va=7\n")]).as_deref(),
-        Some("7")
+    assert_eq!(own("", &[]), None);
+    let seven = ("buildSrc/gradle.properties", "va=7\n");
+    assert_eq!(own("", &[seven]).as_deref(), Some("7"));
+    // Code of the settings that is not read can move a project there.
+    let by = (
+        "m.gradle",
+        "project(':a').projectDir = new File(rootDir, x)\n",
     );
+    assert_eq!(own("apply from: 'm.gradle'\n", &[seven, by]), None);
+    // No settings are here, and those of a build in another folder can.
+    let alone = |more: &[(&'static str, &str)]| {
+        let mut files = vec![("buildSrc/build.gradle", USES.to_string())];
+        let more = more.iter().chain([&seven]);
+        files.extend(more.map(|(p, t)| (*p, t.to_string())));
+        super::both(&files, "buildSrc/build.gradle")
+    };
+    assert_eq!(alone(&[]).as_deref(), Some("7"));
+    let far = "include 'p'\nproject(':p').projectDir = file(\"../${n}\")\n";
+    assert_eq!(alone(&[("x/settings.gradle", far)]), None);
 }

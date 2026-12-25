@@ -43,11 +43,11 @@ pub struct ToolOf {
 }
 
 impl ToolOf {
-    /// Whether what a parent has for the same plugin leaves it as it is, however
-    /// the names are written. The name of the plugin itself has no property.
+    /// Whether what a parent has in the same place for the plugin leaves it as it
+    /// is, however the names are written. That of the plugin has no property.
     pub(crate) fn stands_alone(&self) -> bool {
         let plain = |(g, a): &(String, String)| !g.contains("${") && !a.contains("${");
-        self.whole && !self.managed && self.plugin.as_ref().is_some_and(plain)
+        self.whole && self.plugin.as_ref().is_some_and(plain)
     }
 }
 
@@ -80,13 +80,12 @@ pub(crate) fn build_classpath(section: &xml::Element) -> Vec<(&xml::Element, Too
             }
             let executions = p.child("executions").into_iter();
             let executions = executions.flat_map(|x| x.children_named("execution"));
-            for (above, c) in std::iter::once(p).chain(executions).filter_map(|x| {
-                let above = x.child("configuration")?;
-                Some((above, above.child("annotationProcessorPaths")?))
-            }) {
-                let merged = above.combined || c.combined;
+            for c in std::iter::once(p)
+                .chain(executions)
+                .filter_map(|x| x.path(&["configuration", "annotationProcessorPaths"]))
+            {
                 out.extend(c.children.iter().map(|d| {
-                    let whole = !merged && !d.combined;
+                    let whole = !c.combined && !d.combined;
                     (d, ToolOf { whole, ..of(true) })
                 }));
             }

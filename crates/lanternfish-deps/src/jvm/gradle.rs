@@ -764,6 +764,10 @@ fn one_project(args: &[Tok]) -> Option<On> {
     }
 }
 
+fn names_root(args: &[Tok]) -> bool {
+    matches!(one_project(args), Some(On::Project(p)) if p == ":")
+}
+
 /// One application of a plugin, in whatever form it is written.
 #[derive(Debug, Clone)]
 struct Applied {
@@ -1587,8 +1591,9 @@ impl Scanner<'_> {
                             _ => b.of = Some(On::Others),
                         },
                         // The `subprojects` in the brackets are those of the
-                        // project that the block around is for.
-                        "configure" if !b.head.is_empty() => {
+                        // project that the block around is for. The root is that
+                        // of the build.
+                        "configure" if !b.head.is_empty() && !names_root(&b.head) => {
                             let mut around = blocks.iter().rev();
                             match around.find_map(|x| self.others_of(x)) {
                                 Some(On::Project(p)) if p != ":" => b.of = Some(On::Others),

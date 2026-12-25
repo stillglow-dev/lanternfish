@@ -168,9 +168,11 @@ fn a_function_can_run_its_block_as_another_project() {
 /// Every project can be the one of a path that is not known.
 #[test]
 fn a_block_for_a_computed_path_is_noted_for_all() {
-    for (path, all) in [("\":$n\"", true), ("':a'", false)] {
+    let paths = [("\":$n\"", true), ("':a'", false)].into_iter();
+    let forms = paths.flat_map(|of| [("with", of), ("configure", of)]);
+    for (word, (path, all)) in forms {
         let files: Vec<(String, String)> =
-            build(&format!("with(project({path})) {{ {API_VA} }}"), "")
+            build(&format!("{word}(project({path})) {{ {API_VA} }}"), "")
                 .into_iter()
                 .map(|(p, t)| (p.to_string(), t))
                 .collect();
@@ -422,6 +424,17 @@ fn a_block_that_configures_one_project_has_its_values() {
         ("configure(project(\":${x}\"))", None),
     ] {
         assert_eq!(of(script).as_deref(), want, "{script}");
+    }
+    // The root is that of the build, whatever block names it.
+    for (around, want) in [
+        ("project(':b')", Some("3")),
+        ("subprojects", Some("3")),
+        ("configure([project(':a')])", Some("3")),
+    ] {
+        for own in [USES, "def v = va\ndependencies { api \"org.ex:left:$v\" }"] {
+            let script = format!("ext.va = '3'\n{around} {{ configure(rootProject) {{ {own} }} }}");
+            assert_eq!(root(&script).as_deref(), want, "{script}");
+        }
     }
     // What one gives the root is not followed, and never taken for the value of
     // the property file.

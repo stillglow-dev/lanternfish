@@ -102,6 +102,10 @@ fn a_file_that_two_dependencies_name_has_no_certain_version() {
         (kind("zip"), kind("${t}"), true),
         (kind("test-jar"), class("tests"), true),
         (kind("${tj}"), class("tests"), true),
+        (kind("java-source"), class("sources"), true),
+        (kind("javadoc"), class("javadoc"), true),
+        (kind("java-source"), String::new(), false),
+        (kind("javadoc"), String::new(), false),
         (kind("ejb"), String::new(), true),
         (class(""), String::new(), true),
         (
@@ -391,6 +395,8 @@ fn the_file_of_a_dependency_of_a_plugin_counts() {
     is(&of(&class("cc"), &class("dd")), &["1", "2"], "classifiers");
     is(&of(&class("cc"), &class("${c}")), &[], "a property");
     is(&of(&kind("test-jar"), &class("tests")), &[], "a type");
+    is(&of(&kind("ejb-client"), &class("client")), &[], "another");
+    is(&of(&kind("ejb-client"), ""), &["1", "2"], "the main jar");
     // `${q}` is written alike, and Maven 3 can leave both.
     let q = |v: &str| {
         let d = left_of(v, "").replace("org.ex", "${q}");
@@ -418,6 +424,15 @@ fn the_file_of_a_dependency_of_a_plugin_counts() {
     let all = left_of("1", "") + &none;
     let of = alone(&runs(&plugin("com.pl", &uses(&all))));
     is(&of, &[], "not known");
+    // Too many of them are not compared.
+    let far = |n: usize| {
+        let none = |i: usize| left_of("2", "").replace("org.ex", &format!("y{i}.${{none}}"));
+        let all: String = (0..n).map(none).collect();
+        let all = left_of("1", "") + &all;
+        alone(&runs(&plugin("com.pl", &uses(&all))))
+    };
+    is(&far(20), &["1"], "some");
+    is(&far(40), &[], "many");
 }
 
 /// Of two lists of annotation processors one counts, as a whole.
@@ -554,6 +569,7 @@ fn a_plugin_has_the_version_of_the_nearest_plugins() {
         (runs(&p("org.ex", "2")), Some("1")),
         (runs(&p("${q}", "2")), None),
         (runs(&p("${q}", "1")), Some("1")),
+        (runs(&p("${q}", "")), None),
         (both_lists(&p("${q}", "2"), ""), Some("1")),
     ] {
         assert_eq!(both(&under(&own, &up), POM).as_deref(), want, "{up}");

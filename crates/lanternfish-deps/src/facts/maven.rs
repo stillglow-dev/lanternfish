@@ -373,7 +373,7 @@ impl Auto {
             return Some(DECLARED_TWICE.into());
         }
         let mut all = self.entries.get(&key)?.iter();
-        let other = all.find(|(i, _, v)| *i != own && v.is_some() && *v != e.version);
+        let other = all.find(|(_, _, v)| v.is_some() && *v != e.version);
         other.map(|(_, id, _)| by_profile(id))
     }
 
@@ -1388,22 +1388,23 @@ fn with_profiles<'p>(
     of(&p.main).iter().map(|e| (e, false)).chain(more)
 }
 
-/// Add the version of `e`, which is for the plugin `name` too, to what all
-/// places say. `here`: how the module writes it.
-fn agree<'p>(
-    agreed: &mut HashMap<String, Option<&'p str>>,
-    here: &HashMap<String, (String, Option<&str>, bool)>,
-    name: String,
-    e: &'p Entry,
-) {
-    let Some((raw, _, _)) = here.get(&name) else {
-        return;
-    };
-    if *raw != e.raw_name() {
-        agreed.insert(name, None);
-    } else if let Some(v) = e.version.as_deref() {
-        let first = agreed.entry(name).or_insert(Some(v));
-        *first = first.filter(|first| *first == v);
+/// The version that every place gives a plugin, the nearest first, as it is
+/// written, and the first link that has another one.
+#[derive(Default)]
+struct Agreed<'p>(HashMap<String, (&'p str, Option<usize>)>);
+
+impl<'p> Agreed<'p> {
+    fn add(&mut self, name: &str, e: &'p Entry, link: usize) {
+        let Some(v) = e.version.as_deref() else {
+            return;
+        };
+        match self.0.get_mut(name) {
+            Some((first, other)) if *first != v => *other = other.or(Some(link)),
+            Some(_) => {}
+            None => {
+                self.0.insert(name.to_string(), (v, None));
+            }
+        }
     }
 }
 
@@ -2352,10 +2353,8 @@ impl Builder<'_, '_> {
         twice: &mut HashMap<String, usize>,
     ) -> HashMap<String, usize> {
         let mut here: HashMap<String, (String, Option<&str>, bool)> = HashMap::new();
-        // What every place gives a plugin that has no version here: `None` when
-        // they do not agree.
-        let mut agreed: HashMap<String, Option<&str>> = HashMap::new();
-        let mut out = HashMap::new();
+        let mut agreed = Agreed::default();
+        let mut out: HashMap<String, usize> = HashMap::new();
         let mut own = owners(unit);
         for (d, link) in path.links.iter().enumerate() {
             own.extend(link.tag);
@@ -2371,13 +2370,10 @@ impl Builder<'_, '_> {
                         if let Some((name, true)) = self.name_of(e, path, 0, unit, extra, &own) {
                             let version = e.version.as_deref();
                             let new = || (e.raw_name(), version, false);
-                            let first = here.entry(name.clone()).or_insert_with(new);
+                            agreed.add(&name, e, 0);
+                            let first = here.entry(name).or_insert_with(new);
                             first.2 |=
                                 first.0 != e.raw_name() || first.1 != version || version.is_none();
-                            // One with a version, or another name.
-                            if version.is_some() || first.0 != e.raw_name() {
-                                agreed.insert(name, None);
-                            }
                         }
                     }
                 }
@@ -2389,7 +2385,7 @@ impl Builder<'_, '_> {
                     for e in &s.plugin_managed {
                         crate::work::step(1);
                         if let Some((name, true)) = self.name_of(e, path, 0, unit, extra, &own) {
-                            agree(&mut agreed, &here, name, e);
+                            agreed.add(&name, e, 0);
                         }
                     }
                 }
@@ -2397,8 +2393,10 @@ impl Builder<'_, '_> {
             }
             for (e, _) in with_profiles(p, |s| &s.plugin_managed) {
                 crate::work::step(1);
-                if let Some((name, true)) = self.name_of(e, path, d, unit, &[], &own) {
-                    agree(&mut agreed, &here, name, e);
+                if let Some((name, true)) = self.name_of(e, path, d, unit, &[], &own)
+                    && here.contains_key(&name)
+                {
+                    agreed.add(&name, e, d);
                 }
             }
             for (e, _) in with_profiles(p, |s| &s.plugins) {
@@ -2414,12 +2412,24 @@ impl Builder<'_, '_> {
                     if *version != theirs && (other || *any && theirs.is_some()) {
                         out.entry(name.clone()).or_insert(d);
                     }
-                    agree(&mut agreed, &here, name, e);
+                    agreed.add(&name, e, d);
                 }
             }
         }
-        // The same text has one value, wherever it stands.
-        out.retain(|name, _| !matches!(agreed.get(name), Some(Some(_))));
+        // The same text has one value, wherever it stands: a plugin without a
+        // version here has another one only where two of these differ. Both have
+        // to be seen for that.
+        out.retain(|name, link| {
+            let bare = here
+                .get(name)
+                .is_some_and(|(_, version, _)| version.is_none());
+            match agreed.0.get(name).filter(|_| bare) {
+                Some((_, Some(other))) => *link = (*other).max(*link),
+                Some((_, None)) => return false,
+                None => {}
+            }
+            true
+        });
         out
     }
 
@@ -2946,13 +2956,15 @@ impl Builder<'_, '_> {
                         };
                         for (plugin, list) in [(false, &sec.managed), (true, &sec.plugin_managed)] {
                             for (nth, e) in list.iter().enumerate() {
+                                // One that is not handed down gives no version,
+                                // which the plugin of the child has to say.
                                 let is_kept = match plugin && cond.is_none() {
                                     true => kept.get(&(d, At::PluginManaged, nth)),
                                     false => None,
                                 };
-                                if is_kept.is_some_and(Option::is_none) {
-                                    continue;
-                                }
+                                let is_kept = is_kept.map(|why| {
+                                    why.clone().unwrap_or_else(|| NOT_INHERITED.to_string())
+                                });
                                 let scope = match plugin {
                                     true => Scope::BuildPlugin,
                                     false => self.scope_of(e, path, d, unit, extra, &own_l),
@@ -3001,7 +3013,7 @@ impl Builder<'_, '_> {
                                 };
                                 let mut overrides = overrides;
                                 let why = gated(at, e).or_else(|| unit.gate.clone());
-                                let why = is_kept.cloned().flatten().or(why);
+                                let why = is_kept.or(why);
                                 if let Some(why) = why.filter(|_| name_ok) {
                                     depends(&mut cands, &why);
                                     depends_too(&mut overrides, &why, d == 0);
@@ -3658,7 +3670,8 @@ const NO_VERSION: &str = "managed_without_version";
 const UNNAMED: &str = "coordinate_needs_evaluation";
 
 /// Why a plugin of a parent need not be there, which says that it is not
-/// inherited: something above it can have executions for it.
+/// inherited: something above it can have executions for it. And why one of
+/// `<pluginManagement>` gives no version.
 const NOT_INHERITED: &str = "not_inherited";
 
 fn unresolved_name(rank: u32, tie: u32, hops: Vec<Hop>) -> Vec<Candidate> {

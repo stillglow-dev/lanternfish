@@ -1977,6 +1977,11 @@ fn gradle_intermediate_parent_cross_project_block_is_a_module_reason() {
     // A project outside that parent is not affected.
     let m = gradle_facts(&spec, "g", "other/build.gradle.kts");
     assert!(m.reasons.is_empty(), "{:?}", m.reasons);
+    // Nor is one of a build of its own in the folder of that parent.
+    let mut own = spec.clone();
+    own[0].2.push(("libs/core/settings.gradle.kts", ""));
+    let m = gradle_facts(&own, "g", "libs/core/build.gradle.kts");
+    assert!(m.reasons.is_empty(), "{:?}", m.reasons);
 }
 
 #[test]
@@ -3224,6 +3229,8 @@ fn maven_a_parent_that_computes_a_name_counts_for_those_who_see_it() {
         let more = [("lib", clean.as_str()), ("mirror", other.as_str())];
         let of = seen_left(&app, &more, &["lib", "mirror"]);
         assert!(!of.contains("\"value\":\""), "{kind}: {of}");
+        // Which one the build takes is not known, not what one of them says.
+        assert!(of.contains("ambiguous_source"), "{kind}: {of}");
         assert_eq!(seen_left(&app, &more, &["lib"]), absent, "{kind}");
         assert_eq!(seen_left(&app, &more, &[]), absent, "{kind}");
         let of = seen_left(&app, &more, &["mirror"]);
@@ -3478,5 +3485,68 @@ fn maven_a_second_name_of_a_plugin_is_one_for_those_who_see_it() {
     for (theirs, want) in [(plugin("x", ""), one.clone()), (plugin("${q}", ""), None)] {
         assert_eq!(of(&theirs, true), want, "{theirs}");
         assert_eq!(of(&theirs, false), one, "{theirs}");
+    }
+}
+
+/// A plugin that a parent keeps for itself, and one that all places give the same
+/// version, hang on a parent of another repository for those who see that one.
+/// For the others it is as if it were not there.
+#[test]
+fn maven_the_plugins_of_a_parent_that_is_not_seen_are_not_told() {
+    const NO: &str = "<inherited>false</inherited>";
+    const RUNS: &str = "<executions><execution><id>e</id></execution></executions>";
+    let plugin = |more: &str| format!("<plugin>{LEFT}{more}</plugin>");
+    let v = |v: &str, more: &str| plugin(&format!("<version>{v}</version>{more}"));
+    let build = |managed: &str, all: &str| {
+        format!(
+            "<build><pluginManagement><plugins>{managed}</plugins></pluginManagement><plugins>{all}</plugins></build>"
+        )
+    };
+    let bare = build("", &plugin(""));
+    let kept = [
+        build("", &v("1", NO)),
+        build(&v("1", NO), ""),
+        build(&v("1", ""), &v("1", "")),
+        build(&v("1", ""), &v("1", NO)),
+        String::new(),
+    ];
+    let above = [
+        String::new(),
+        build("", &v("1", "")),
+        build("", &v("2", RUNS)),
+        build("", &v("2", NO)),
+        build(&v("2", ""), &v("1", "")),
+        gate(&format!("{ON}{}", build("", &v("1", RUNS)))),
+    ];
+    let seen = |root: &str, own: &str, top: Option<&str>, seen: &[&str]| {
+        let (root, app) = (below("top", "root", root), below("root", "app", own));
+        let top = top.map(|body| below("", "top", body));
+        let files = vec![("pom.xml", root.as_str()), ("app/pom.xml", app.as_str())];
+        let mut spec: Vec<Spec<'_>> = vec![("app", "refs/heads/main", files)];
+        let lib = top
+            .iter()
+            .map(|t| ("lib", "refs/heads/main", vec![("pom.xml", &t[..])]));
+        spec.extend(lib);
+        let m = module_facts(&maven_snaps(&spec), "app", "refs/heads/main", "app/pom.xml");
+        let visible = |r: &str, _: &str| r == "app" || seen.contains(&r);
+        let all = rendered(&m, &visible).into_iter();
+        let of = all.filter(|(k, _)| k.starts_with("x:left "));
+        of.map(|(k, v)| format!("{k}: {v}\n")).collect::<String>()
+    };
+    for root in &kept {
+        for own in ["", bare.as_str()] {
+            let absent = seen(root, own, None, &[]);
+            assert!(!absent.contains("\"value\":\"2\""), "{absent}");
+            for top in &above {
+                let hidden = seen(root, own, Some(top), &[]);
+                assert_eq!(hidden, absent, "{root} {own} {top}");
+            }
+        }
+    }
+    // Nothing says for one who does not see the parent that it has no
+    // executions, so the plugin is told, and no version is certain.
+    let of = |top: &str, who: &[&str]| seen(&kept[0], "", Some(top), who);
+    for who in [&[][..], &["lib"]] {
+        assert!(of("", who).contains("not_inherited"), "{}", of("", who));
     }
 }

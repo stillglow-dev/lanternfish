@@ -197,6 +197,13 @@ fn a_plugin_that_is_not_inherited_is_none_of_the_children() {
             none,
         ),
         ("of the second parent", String::new(), one(NO), none),
+        // Only a profile has the nearer one.
+        (
+            "a profile alone",
+            on(&build("", &plug("2", NO))),
+            build("", &plug("2", "")),
+            &["?"],
+        ),
         // The nearer one says so for both.
         ("of the first", one(NO), build("", &plug("2", "")), none),
         ("of the last", one(""), build("", &plug("2", NO)), &["1"]),
@@ -300,6 +307,9 @@ fn a_managed_plugin_that_is_not_inherited_gives_no_version() {
     ] {
         assert_eq!(has(&below(&own, &p, &q)), [want], "{what}");
     }
+    // A plugin that is inherited without a version is still told.
+    let files = below("", &own, &one(NO));
+    assert_eq!(has(&files), ["?"]);
 }
 
 /// A profile that has a plugin without a version leaves that of its POM, which
@@ -344,6 +354,11 @@ fn a_plugin_of_a_profile_has_the_version_of_its_pom() {
     // The POM has two versions.
     let both = build("", &(plug("1", "") + &plug("2", ""))) + &on(&bare);
     assert_eq!(x(&both), None);
+    // The profile has two entries.
+    let twice = on(&build("", &(plug("", "") + &plug("5", ""))));
+    assert_eq!(x(&two(&twice)), None);
+    let by_name = twice.replace("<activation><jdk>17</jdk></activation>", "");
+    assert_eq!(x(&two(&by_name)), None);
     // It writes the name in another way: Maven 3 keeps both.
     let other = properties("<q>org.ex</q>")
         + &build(&plug("1", ""), &plug("2", "").replace("org.ex", "${q}"))
@@ -408,4 +423,10 @@ fn a_processor_with_a_property_in_its_name_is_certain() {
         let files = list(plugin, attr, managed, g);
         assert_eq!(both(&files, POM).as_deref(), want, "{what}");
     }
+    // The item says how it is merged.
+    let mut files = list("com.pl", "", false, "${project.groupId}");
+    files[0].1 = files[0]
+        .1
+        .replace("<path>", "<path combine.self=\"remove\">");
+    assert_eq!(both(&files, POM), None);
 }

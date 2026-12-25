@@ -943,6 +943,8 @@ mod tests {
             ".pnpmfile.cjs",
             ".pnpmfile.mjs",
             "pnpmfile.js",
+            "rush.json",
+            "common/config/rush/pnpm-config.json",
             "go.mod",
             "go.work",
             "Cargo.toml",
