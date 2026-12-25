@@ -1844,8 +1844,10 @@ fn deep_specs() -> Vec<RepoSpec> {
         }
         p.to_string()
     };
-    // Each row cites its manifest: a long path makes a few repos enough.
-    let dir = vec!["d".repeat(200); 5].join("/");
+    // Each row cites its manifest twice: a long path makes a few repos enough.
+    // It is written below the temporary directory, and macOS takes no path of
+    // 1,024 bytes or more, so the most of that is left to the directory.
+    let dir = vec!["d".repeat(200); 2].join("/");
     let mut v: Vec<RepoSpec> = vec![
         (
             "h/root",
