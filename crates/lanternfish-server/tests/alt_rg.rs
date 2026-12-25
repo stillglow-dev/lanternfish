@@ -698,6 +698,9 @@ struct Crafted {
     git_dir: PathBuf,
 }
 
+/// A text whose bytes are not all UTF-8.
+const LATIN: &[u8] = b"plain\ncaf\xe9 ALTERED_MARKER\n";
+
 fn crafted() -> Crafted {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let root = dir.path().to_path_buf();
@@ -716,6 +719,7 @@ fn crafted() -> Crafted {
     let late = blob(&g, &late);
     let big = blob(&g, &big);
     let back = blob(&g, b"COLLIDE_MARKER backslash\n");
+    let latin = blob(&g, LATIN);
     let foo_up = tree(&g, &[("100644", "blob", &a, "a")]);
     let foo_low = tree(&g, &[("100644", "blob", &b, "b")]);
     let dotgit = blob(&g, b"COLLIDE_MARKER dotgit\n");
@@ -731,6 +735,7 @@ fn crafted() -> Crafted {
             ("100644", "blob", &big, "big.txt"),
             ("040000", "tree", &foo_low, "foo"),
             ("100644", "blob", &late, "late.txt"),
+            ("100644", "blob", &latin, "latin.txt"),
             ("120000", "blob", &link, "link"),
             ("100644", "blob", &low, "readme"),
             ("160000", "commit", commit_for_link, "sub"),
@@ -793,6 +798,7 @@ fn crafted_repo_collisions_and_skips() {
                 "back\\slash.txt",
                 "foo/b",
                 "late.txt",
+                "latin.txt",
                 "readme"
             ]
             .map(String::from)
@@ -807,9 +813,15 @@ fn crafted_repo_collisions_and_skips() {
         assert_eq!(rep.collisions, 2);
         assert_eq!(
             got,
-            ["Foo/a", "README", "back\\slash.txt", "late.txt"]
-                .map(String::from)
-                .into()
+            [
+                "Foo/a",
+                "README",
+                "back\\slash.txt",
+                "late.txt",
+                "latin.txt"
+            ]
+            .map(String::from)
+            .into()
         );
     }
 
@@ -834,6 +846,11 @@ fn crafted_repo_collisions_and_skips() {
         .collect();
     assert_eq!(sk[0]["reason"], "not_indexed", "{g}");
     assert_eq!(g["ok"]["complete"], false);
+    // An altered line keeps its own bytes.
+    let own = (2, b"caf\xe9 ALTERED_MARKER".to_vec());
+    let want = (vec![own.clone()], own);
+    assert_eq!(alt::raw_lines(&native, "ALTERED_MARKER"), want);
+    assert_eq!(alt::raw_lines(&core, "ALTERED_MARKER"), want);
     if sc.case_sensitive_fs {
         assert_eq!(sk[0]["count"], 1, "{g}");
     } else {

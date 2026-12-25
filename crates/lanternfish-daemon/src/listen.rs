@@ -32,6 +32,9 @@
 //!   HTTP framing tells the client that the response was cut. A closed
 //!   slot goes to the oldest connection in the backlog, so a reconnecting
 //!   client queues behind the clients already waiting.
+//! - **Unread replies**: the kernel holds a fixed amount per connection at
+//!   most, and a closed connection keeps its permit until the client has
+//!   that or `idle_timeout` passed ([`crate::unsent`]).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -56,6 +59,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::config::LogLevel;
 use crate::log;
+use crate::unsent::{self, Accepted};
 
 /// The effective limits of one listener.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +98,7 @@ pub async fn serve(l: Listener, shutdown: impl Future<Output = ()> + Send) {
     let limits = Arc::new(limits);
     let tls = tls.map(TlsAcceptor::from);
     let permits = Arc::new(Semaphore::new(limits.max_connections));
+    let wide = unsent::wide_places();
     let (closing_tx, closing_rx) = watch::channel(false);
     tokio::pin!(shutdown);
     loop {
@@ -124,6 +129,17 @@ pub async fn serve(l: Listener, shutdown: impl Future<Output = ()> + Send) {
             _ = &mut shutdown => break,
         };
         let _ = stream.set_nodelay(true);
+        // The permit goes with the socket: free when the kernel holds
+        // nothing more of it. Fails only when the client is gone already.
+        let Ok(stream) = Accepted::new(
+            stream,
+            permit,
+            limits.idle_timeout,
+            closing_rx.clone(),
+            wide.clone(),
+        ) else {
+            continue;
+        };
         let (app, limits, tls, closing) =
             (app.clone(), limits.clone(), tls.clone(), closing_rx.clone());
         let born = Instant::now();
@@ -137,7 +153,6 @@ pub async fn serve(l: Listener, shutdown: impl Future<Output = ()> + Send) {
                     }
                 }
             }
-            drop(permit);
         });
     }
     drop(tcp);

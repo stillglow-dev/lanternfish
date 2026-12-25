@@ -713,9 +713,9 @@ pub fn call_as(
             &parse::<crate::list_repos::ListReposArgs>(args)?,
             &cancel,
         )?)?,
-        "explain_query" => {
-            to_value(&explain_query(core, p, &parse::<SearchCodeArgs>(args)?).map_err(nav_sym)?)?
-        }
+        "explain_query" => to_value(
+            &explain_query(core, p, &parse::<SearchCodeArgs>(args)?, &cancel).map_err(nav_sym)?,
+        )?,
         "where_else" => to_value(&where_else(core, p, &parse::<WhereArgs>(args)?, cancel)?)?,
         "compare_revisions" => {
             let a = if ui {

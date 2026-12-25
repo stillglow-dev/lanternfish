@@ -48,7 +48,7 @@ use crate::error::{ErrorCode, ToolError};
 use crate::meta::{Envelope, SkipScope, Skipped, Truncation, TruncationReason};
 use crate::patch;
 use crate::principal::Principal;
-use crate::search_code::{Format, MAX_K};
+use crate::search_code::{Format, MAX_K, cut_path, long_paths_skip};
 use lanternfish_core::EntryMode;
 
 /// The tool name (cursors are bound to it).
@@ -126,6 +126,9 @@ fn is_zero(n: &u64) -> bool {
 pub struct ChangeRow {
     /// Path.
     pub path: String,
+    /// `path` is longer than any path a call can name, and cut there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub path_cut: bool,
     /// `A`, `D`, `M` or `T` (type change).
     pub status: &'static str,
     /// What the path is on the head side (the base side for `D`): `file`,
@@ -276,8 +279,10 @@ fn status_name(s: u8) -> &'static str {
 
 fn row_of(e: &DiffEntry, path: &str) -> ChangeRow {
     let shown = e.new.as_ref().or(e.old.as_ref()).expect("a side");
+    let (path, path_cut) = cut_path(path);
     ChangeRow {
-        path: path.to_string(),
+        path,
+        path_cut,
         status: status_name(e.status),
         kind: mode_kind(&shown.mode),
         old_mode: e.old.as_ref().map(|s| s.mode.clone()),
@@ -305,6 +310,9 @@ enum PatchFill {
     /// The sides have more than [`PATCH_MAX_INPUT_LINES`] lines together:
     /// `null` with reason `budget` is set.
     TooManyLines,
+    /// Git's memory or time limit stopped the read of a side: `null` with
+    /// reason `budget` is set.
+    GitLimit,
 }
 
 /// The sides of entry `i` present in the diff: `(index, new side?)`.
@@ -359,7 +367,11 @@ fn fill_patch(
         return Ok(PatchFill::OverBudget);
     }
     *used += total;
-    let contents = ctx.side_contents(d, &sides)?;
+    let Some(contents) = ctx.side_contents(d, &sides)? else {
+        row.patch = Some(None);
+        row.reason = Some("budget");
+        return Ok(PatchFill::GitLimit);
+    };
     for (&(_, new), c) in sides.iter().zip(&contents) {
         let mode = EntryMode::from_octal(&side(new).expect("side").mode)
             .ok_or_else(ToolError::internal)?;
@@ -486,7 +498,20 @@ pub fn compare_revisions(
         (&base, &head),
         cancel,
         &|r| r,
+        &PageHead::default(),
     )
+}
+
+/// What the caller of [`page`] puts in the same answer besides the page.
+#[derive(Default)]
+pub(crate) struct PageHead {
+    /// Bytes of it to count against the response limit.
+    pub(crate) bytes: usize,
+    /// What it left out: each entry makes the answer incomplete.
+    pub(crate) skipped: Vec<Skipped>,
+    /// Set by [`page`] when the first patch was left out only because of
+    /// `bytes`: the caller can say less and ask again.
+    pub(crate) crowded: std::cell::Cell<bool>,
 }
 
 /// One page of the changes from `base` to `head` (two revisions this
@@ -508,6 +533,7 @@ pub(crate) fn page(
     (base, head): (&Revision, &Revision),
     cancel: &CancelToken,
     wrap: &dyn Fn(String) -> String,
+    beside: &PageHead,
 ) -> Result<Envelope<CompareOut>, ToolError> {
     let glob = a.path_glob.as_deref().map(canon::path_glob).transpose()?;
     let k = a.k.unwrap_or(COMPARE_DEFAULT_K);
@@ -559,11 +585,15 @@ pub(crate) fn page(
     let b = ctx.budgets();
     let budget = b.verify_bytes(Class::Batch);
     let mut used = 0u64;
-    let mut resp = 0usize;
+    let mut resp = beside.bytes;
     let mut rows: Vec<ChangeRow> = Vec::new();
     let mut stop: Option<Truncation> = None;
     let mut budget_nulls = 0u64;
     let mut line_nulls = 0u64;
+    let mut git_nulls = 0u64;
+    let mut paths_cut = 0u64;
+    // The full path of the last row: a row's own may be cut.
+    let mut last_path = "";
     let mut path_only: Vec<Skipped> = Vec::new();
     // The page's rows are diffs between commits the caller can read: the
     // call's time budget runs for them (admission.rs), batch class.
@@ -583,10 +613,12 @@ pub(crate) fn page(
         }
         let mut row = row_of(&entries[i], path);
         let mut too_many_lines = false;
+        let mut git_limit = false;
         if a.patch {
             match fill_patch(ctx, &d, i, &mut row, &mut used, budget)? {
                 PatchFill::Done => {}
                 PatchFill::TooManyLines => too_many_lines = true,
+                PatchFill::GitLimit => git_limit = true,
                 PatchFill::OverBudget if rows.is_empty() => {
                     row.patch = Some(None);
                     row.reason = Some("budget");
@@ -604,6 +636,7 @@ pub(crate) fn page(
                 break;
             }
             if row.patch.as_ref().is_some_and(Option::is_some) {
+                beside.crowded.set(rb <= b.response_bytes);
                 row.patch = Some(None);
                 row.reason = Some("budget");
                 row.cut_lines = 0;
@@ -615,6 +648,7 @@ pub(crate) fn page(
         resp += rb;
         match row.reason {
             Some("budget") if too_many_lines => line_nulls += 1,
+            Some("budget") if git_limit => git_nulls += 1,
             Some("budget") => budget_nulls += 1,
             Some(r) => path_only.push(repo_skip(
                 &repo_name,
@@ -625,32 +659,48 @@ pub(crate) fn page(
             )),
             None => {}
         }
+        paths_cut += u64::from(row.path_cut);
+        last_path = path;
         rows.push(row);
     }
     // A stop with nothing left after it is not a stop.
-    let cursor = match (stop, rows.last()) {
-        (Some(_), Some(last)) => {
+    let cursor = match stop {
+        Some(_) if !rows.is_empty() => {
             let r = Resume {
                 repo: repo_name.clone(),
                 base: base.commit().to_string(),
                 head: head.commit().to_string(),
-                after: hex(last.path.as_bytes()),
+                after: hex(last_path.as_bytes()),
             };
             let s = serde_json::to_string(&r).map_err(|_| ToolError::internal())?;
             Some(core.put_cursor(p, ctx, tool, digest, wrap(s))?)
         }
         _ => None,
     };
+    let beside_cut = !beside.skipped.is_empty();
     let mut skipped = path_only;
+    skipped.extend(beside.skipped.iter().cloned());
     if d.diff().truncated {
         skipped.push(repo_skip(
             &repo_name,
             "budget",
             None,
             "base",
-            &format!(
-                "the diff has more than {MAX_DIFF_ENTRIES} changed paths and only those are listed; compare closer revisions"
-            ),
+            &if d.diff().stopped_early && entries.is_empty() {
+                "the diff is too large to read: none of its changed paths are known; compare \
+                 closer revisions, or diff them in a clone"
+                    .to_string()
+            } else if d.diff().stopped_early {
+                format!(
+                    "the diff is too large to read whole: only the first {} changed paths are \
+                     known and listed; compare closer revisions, or diff them in a clone",
+                    entries.len()
+                )
+            } else {
+                format!(
+                    "the diff has more than {MAX_DIFF_ENTRIES} changed paths and only those are listed; compare closer revisions"
+                )
+            },
         ));
     }
     if budget_nulls > 0 {
@@ -658,9 +708,31 @@ pub(crate) fn page(
             &repo_name,
             "budget",
             Some(budget_nulls),
-            "path_glob",
-            "patch left out by the budget; repeat with path_glob naming the file",
+            if tool == TOOL { "path_glob" } else { "patch" },
+            if tool == TOOL {
+                "patch left out by the budget; repeat with path_glob naming the file"
+            } else {
+                // No path_glob to narrow with: the patch is over the budget
+                // by itself.
+                "patch left out by the budget; read_file each side, or diff them in a clone"
+            },
         ));
+    }
+    if git_nulls > 0 {
+        skipped.push(repo_skip(
+            &repo_name,
+            "budget",
+            Some(git_nulls),
+            "patch",
+            "patch left out: git reached its memory or time limit reading a side; diff them in a clone",
+        ));
+    }
+    if paths_cut > 0 {
+        let at = SkipScope {
+            repo: Some(repo_name.clone()),
+            ref_name: None,
+        };
+        skipped.push(long_paths_skip(at, paths_cut));
     }
     if line_nulls > 0 {
         skipped.push(repo_skip(
@@ -683,7 +755,8 @@ pub(crate) fn page(
             "these changed paths are not valid UTF-8 and cannot be named here; diff them in a clone",
         ));
     }
-    let budget_cut = d.diff().truncated || budget_nulls > 0 || line_nulls > 0;
+    let budget_cut =
+        d.diff().truncated || budget_nulls + line_nulls + git_nulls + paths_cut > 0 || beside_cut;
     let truncation = match (&cursor, stop) {
         (Some(_), Some(kind)) => Some(
             TruncationReason::new(kind, "more changes: pass results.cursor as cursor")

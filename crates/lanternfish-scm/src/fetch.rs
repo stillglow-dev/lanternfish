@@ -20,6 +20,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use lanternfish_core::git::child::{self, ChildLimits};
 use lanternfish_core::lease::{Lease, LeaseError};
 use lanternfish_corpus::mirror::{
     Caps, FetchArea, GitEnd, GraphArea, MirrorOptions, RefFetchOutcome,
@@ -610,6 +611,10 @@ fn recover_recreate(dir: &Path) -> Result<(), HostError> {
     Ok(())
 }
 
+/// Most bytes read from a listing of the mirror's own refs **[T]**: ten
+/// million refs of a hundred bytes.
+const MAX_REFS_BYTES: u64 = 1 << 30;
+
 /// R77: a failed local git command (`update-ref`, `for-each-ref`, `init`,
 /// `refs migrate`) as a fixed, classified detail: its stderr names refs
 /// (`cannot lock ref '<name>'`) and never reaches the error.
@@ -1186,14 +1191,29 @@ impl HardenedFetcher {
         stdin: Option<&[u8]>,
     ) -> Result<Vec<u8>, HostError> {
         let mut cmd = self.cfg.git.git_in(&m.dir);
-        cmd.args(args)
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(args);
+        if matches!(args.first(), Some(&("for-each-ref" | "rev-parse"))) {
+            // A read of the repository's own objects (a tag can be any
+            // size) is bounded. The writes below are not: stopping a ref
+            // update half way is worse than waiting for it.
+            let out = child::output(&mut cmd, None, ChildLimits::INDEX, MAX_REFS_BYTES)
+                .map_err(|e| io("git", e))?;
+            if !out.status.success() {
+                return Err(git_local_failure(
+                    &format!("git {}", args[0]),
+                    out.status,
+                    &out.stderr,
+                ));
+            }
+            return Ok(out.stdout);
+        }
+        cmd.stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| io("spawn git", e))?;
         if let Some(b) = stdin {
             let mut si = child.stdin.take().expect("piped");

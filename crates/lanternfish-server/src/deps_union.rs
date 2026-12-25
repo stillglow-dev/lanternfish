@@ -40,7 +40,7 @@
 //! `lf_deps_publishes` of the target), so a hidden repo, ref, file or
 //! publisher changes nothing.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use lanternfish_deps::query::cite;
@@ -49,13 +49,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::admission::{CancelToken, Class};
-use crate::core::{Core, Ctx, RunOpts, Scope};
+use crate::core::{Core, Ctx, RunOpts, Scope, Shown};
 use crate::deps::{self, Caps, DepsDb};
 use crate::error::{ErrorCode, ToolError};
 use crate::meta::{Envelope, SkipScope, Skipped, Suggested, Truncation, TruncationReason};
 use crate::principal::Principal;
 use crate::program::Program;
-use crate::search_code::{Mode, SearchCodeArgs, Syntax, compile};
+use crate::search_code::{Mode, SearchCodeArgs, Syntax, compile, cut_cite};
 use crate::trees::{ItemKind, TreeListing};
 use crate::visibility::RefHandle;
 
@@ -592,7 +592,8 @@ struct SweepOut {
     files: BTreeMap<(String, String, String), Hit>,
     skipped: Vec<Skipped>,
     complete: bool,
-    /// Some ref or pattern went unverified for budget (not path-only).
+    /// Some ref or pattern went unverified, or its files were not kept,
+    /// for budget (not path-only).
     budget_cut: bool,
 }
 
@@ -601,22 +602,19 @@ struct Sweep<'a> {
     cancel: CancelToken,
     spent: u64,
     listed: u64,
-    trees: HashMap<RefHandle, Option<Arc<TreeListing>>>,
 }
 
 impl Sweep<'_> {
+    /// The listing of `h`, charged; not kept, for listings share their
+    /// room with every request.
     fn tree(&mut self, h: RefHandle) -> Result<Option<Arc<TreeListing>>, ToolError> {
-        if let Some(t) = self.trees.get(&h) {
-            return Ok(t.clone());
-        }
         if self.cancel.check().is_some() {
             return Err(ToolError::new(ErrorCode::Cancelled));
         }
-        let t = self.ctx.tree(&h)?;
-        self.listed = self.listed.saturating_add(t.items.len() as u64);
-        let t = (self.listed <= self.ctx.budgets().listing_entries).then_some(t);
-        self.trees.insert(h, t.clone());
-        Ok(t)
+        let t = self.ctx.listing(&h)?;
+        let entries = t.as_ref().map_or(0, |t| t.items.len() as u64);
+        self.listed = self.listed.saturating_add(entries);
+        Ok(t.filter(|_| self.listed <= self.ctx.budgets().listing_entries))
     }
 
     fn run(&mut self, pats: &[Pattern], scope: &Scope) -> Result<SweepOut, ToolError> {
@@ -624,9 +622,10 @@ impl Sweep<'_> {
         let mut files: BTreeMap<(String, String, String), Hit> = BTreeMap::new();
         // (repo, ref) → patterns not verified there.
         let mut unverified: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
-        // (reason, repo, ref) → path-only paths.
-        let mut path_only: BTreeMap<(&'static str, String, String), BTreeSet<String>> =
-            BTreeMap::new();
+        // (reason, repo, ref) → path-only files.
+        let mut path_only: BTreeMap<(&'static str, String, String), u64> = BTreeMap::new();
+        let mut held = 0usize;
+        let mut swept: Vec<Program> = Vec::new();
         let mut unlisted: BTreeSet<(String, String)> = BTreeSet::new();
         let names = |h: &RefHandle| {
             let (r, f) = self.ctx.ref_name(h);
@@ -648,6 +647,10 @@ impl Sweep<'_> {
                 k: None,
                 class: Class::Batch,
                 line_text: true,
+                shown: Some(Shown {
+                    line_bytes: MAX_LINE_BYTES,
+                    ..Shown::FIRST
+                }),
                 cancel: self.cancel.clone(),
                 per_repo_limit: None,
                 post: None,
@@ -670,47 +673,60 @@ impl Sweep<'_> {
                     continue;
                 };
                 let key = (repo, rf, g.path.clone());
-                let better = files.get(&key).is_none_or(|h| *line < h.line);
+                if !files.contains_key(&key) {
+                    // All patterns together: past the bound a file is left
+                    // out, and its ref is a lower bound for the pattern.
+                    let bytes = 256 + key.0.len() + key.1.len() + key.2.len() + MAX_LINE_BYTES;
+                    if held.saturating_add(bytes) > self.ctx.budgets().held_bytes {
+                        let pis = unverified.entry((key.0, key.1)).or_default();
+                        if pis.last() != Some(&pi) {
+                            pis.push(pi);
+                        }
+                        continue;
+                    }
+                    held += bytes;
+                }
+                let better = files.get(&key).is_none_or(|h| line < h.line);
                 if better {
+                    // Of a long line only its beginning is held. When that
+                    // ends in `\r`s they are left out here, although more
+                    // text may follow them.
                     let shown = cut(text.trim_end_matches(['\r', '\n']), MAX_LINE_BYTES);
                     files.insert(
                         key,
                         Hit {
-                            line: *line,
-                            lossy: g.is_lossy(*line, &shown),
+                            line,
+                            lossy: g.is_lossy(line, &shown),
                             text: shown,
                             pattern: pi,
                         },
                     );
                 }
             }
-            // Path-only files in the pattern's classes could hide a match.
+            swept.push(prog);
+        }
+        // Path-only files in a pattern's classes could hide a match.
+        if !swept.is_empty() {
             for h in &refs {
                 let (repo, rf) = names(h);
                 let Some(tree) = self.tree(*h)? else {
                     unlisted.insert((repo, rf));
                     continue;
                 };
+                let mut count = |r: &'static str| {
+                    *path_only.entry((r, repo.clone(), rf.clone())).or_default() += 1;
+                };
                 for it in &tree.items {
-                    if it.kind == ItemKind::Dir || !prog.occ_passes(&repo, &it.path) {
-                        continue;
-                    }
-                    if let Some(r) = it.verdict.reason()
+                    if it.kind != ItemKind::Dir
+                        && let Some(r) = it.verdict.reason()
                         && let Some(r) = BLOCKING.iter().find(|b| **b == r)
+                        && swept.iter().any(|p| p.occ_passes(&repo, &it.path))
                     {
-                        path_only
-                            .entry((r, repo.clone(), rf.clone()))
-                            .or_default()
-                            .insert(it.path.clone());
+                        count(r);
                     }
                 }
-                if !tree.non_utf8.is_empty() {
-                    let e = path_only
-                        .entry(("non_utf8_path", repo.clone(), rf.clone()))
-                        .or_default();
-                    for raw in &tree.non_utf8 {
-                        e.insert(format!("{raw:?}"));
-                    }
+                for _ in &tree.non_utf8 {
+                    count("non_utf8_path");
                 }
             }
         }
@@ -754,7 +770,7 @@ impl Sweep<'_> {
                     .to_string(),
             ));
         }
-        for ((reason, repo, rf), paths) in &path_only {
+        for ((reason, repo, rf), files) in &path_only {
             skipped.push(Skipped {
                 walked_until: None,
                 reason,
@@ -762,7 +778,7 @@ impl Sweep<'_> {
                     repo: Some(repo.clone()),
                     ref_name: Some(rf.clone()),
                 },
-                count: Some(paths.len() as u64),
+                count: Some(*files),
                 suggested: Suggested {
                     param: "scope",
                     hint: format!(
@@ -936,7 +952,7 @@ fn section_b(
             provenance: "text",
             alias: p.alias.clone(),
             file_class: p.class_of(path),
-            first_evidence: cite(repo, rf, path, u32::try_from(hit.line).ok()),
+            first_evidence: cut_cite(cite(repo, rf, path, u32::try_from(hit.line).ok())),
             line: hit.text.clone(),
             text_lossy: hit.lossy,
         };
@@ -1131,7 +1147,6 @@ pub fn call(
         cancel,
         spent: 0,
         listed: 0,
-        trees: HashMap::new(),
     }
     .run(&pats, &scope)?;
     // The scope's own skips (`no_visible_default`, `unknown_ref`), once;

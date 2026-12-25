@@ -7,14 +7,18 @@
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 
 use crate::blob::{BlobKey, HashAlgo};
 use crate::error::{Error, Result};
 use crate::manifest::RefEntry;
 use crate::skip::EntryMode;
 
+pub mod child;
 pub mod history;
+pub mod size;
+
+use child::{ChildLimits, GitChild, GitOutput, LimitKind};
 
 /// `(major, minor)` from `git version 2.47.3` or `git version 2.39.5
 /// (Apple Git-154)`.
@@ -232,21 +236,57 @@ pub fn git_cmd_at(git: &Path, git_dir: &Path) -> Command {
     cmd
 }
 
-fn run(mut cmd: Command) -> Result<Vec<u8>> {
-    let out = cmd
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| Error::Git(format!("spawn {:?}: {e}", cmd.get_program())))?;
-    if !out.status.success() {
-        let args: Vec<_> = cmd.get_args().map(OsStr::to_string_lossy).collect();
-        return Err(Error::Git(format!(
-            "git {} failed ({}): {}",
-            args.join(" "),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
+/// Most bytes of output taken from a git command that is not a listing.
+const MAX_OUTPUT_BYTES: u64 = 512 << 20;
+/// Most entries of one tree listing, directories included where they are
+/// listed. The largest public repositories have under a million files. Past
+/// a bound a listing is [`Error::GitLimit`], never a short one.
+pub const MAX_LISTING_ENTRIES: usize = 2_000_000;
+/// Most path bytes of one tree listing.
+pub const MAX_LISTING_PATH_BYTES: u64 = 256 << 20;
+
+/// Longest record of a listing without its path: mode, type, object id and
+/// size.
+const MAX_RECORD_HEAD: u64 = 128;
+
+/// Read an `ls-tree -r -l -z` stream of at most `path_bytes` and `entries`,
+/// giving each entry to `each`. `Ok(false)`: it holds more, or `each` said
+/// to stop.
+fn read_ls_tree(
+    r: impl Read,
+    path_bytes: u64,
+    entries: usize,
+    mut each: impl FnMut(TreeEntry) -> Result<bool>,
+) -> Result<bool> {
+    let mut r = BufReader::with_capacity(64 << 10, r);
+    let (mut left, mut n) = (path_bytes, 0usize);
+    let mut rec = Vec::new();
+    loop {
+        rec.clear();
+        // Never a longer record than the bound leaves room for.
+        let most = left.saturating_add(MAX_RECORD_HEAD);
+        let got = (&mut r).take(most).read_until(0, &mut rec)?;
+        if got as u64 == most || (got > 0 && n == entries) {
+            return Ok(false);
+        }
+        if got == 0 {
+            return Ok(true);
+        }
+        if rec.pop() != Some(0) {
+            return Err(Error::Git("ls-tree output truncated".into()));
+        }
+        if !rec.is_empty() {
+            let e = parse_ls_record(&rec)?;
+            let Some(rest) = left.checked_sub(e.path.len() as u64) else {
+                return Ok(false);
+            };
+            left = rest;
+            n += 1;
+            if !each(e)? {
+                return Ok(false);
+            }
+        }
     }
-    Ok(out.stdout)
 }
 
 /// One entry of a recursive tree listing.
@@ -274,11 +314,18 @@ impl TreeEntry {
 pub struct GitRepo {
     git_dir: PathBuf,
     algo: HashAlgo,
+    limits: ChildLimits,
 }
 
 impl GitRepo {
-    /// Open a bare repository and detect its object format.
+    /// Open a bare repository and detect its object format. Its git
+    /// children run under [`ChildLimits::INDEX`].
     pub fn open(git_dir: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_with(git_dir, ChildLimits::INDEX)
+    }
+
+    /// [`GitRepo::open`] with other limits for its git children.
+    pub fn open_with(git_dir: impl Into<PathBuf>, limits: ChildLimits) -> Result<Self> {
         let git_dir = git_dir.into();
         if !git_dir.is_dir() {
             return Err(Error::Git(format!(
@@ -288,7 +335,7 @@ impl GitRepo {
         }
         let mut cmd = git_cmd(&git_dir);
         cmd.args(["rev-parse", "--is-bare-repository", "--show-object-format"]);
-        let out = String::from_utf8_lossy(&run(cmd)?).into_owned();
+        let out = String::from_utf8_lossy(&run(cmd, None, limits)?).into_owned();
         let mut lines = out.lines();
         if lines.next() != Some("true") {
             return Err(Error::Git(format!(
@@ -297,7 +344,16 @@ impl GitRepo {
             )));
         }
         let algo = lines.next().unwrap_or("sha1").parse()?;
-        Ok(GitRepo { git_dir, algo })
+        Ok(GitRepo {
+            git_dir,
+            algo,
+            limits,
+        })
+    }
+
+    /// The same repository with other limits for its git children.
+    pub fn with_limits(self, limits: ChildLimits) -> Self {
+        GitRepo { limits, ..self }
     }
 
     /// The repository directory.
@@ -315,12 +371,28 @@ impl GitRepo {
         git_cmd(&self.git_dir)
     }
 
+    /// Start a [`GitRepo::command`] under this repository's limits.
+    pub fn spawn(&self, cmd: &mut Command) -> Result<GitChild> {
+        GitChild::spawn(cmd, self.limits)
+    }
+
+    /// Run a [`GitRepo::command`] under this repository's limits, with
+    /// `input` on stdin ([`child::output`]).
+    pub fn output(&self, cmd: &mut Command, input: Option<Vec<u8>>) -> Result<GitOutput> {
+        child::output(cmd, input, self.limits, MAX_OUTPUT_BYTES)
+    }
+
+    fn run(&self, cmd: Command) -> Result<Vec<u8>> {
+        run(cmd, None, self.limits)
+    }
+
     /// The full ref name `HEAD` points to, if it is a symbolic ref.
     pub fn head_ref(&self) -> Result<Option<String>> {
         let mut cmd = self.command();
         cmd.args(["symbolic-ref", "-q", "HEAD"]);
-        match run(cmd) {
+        match self.run(cmd) {
             Ok(out) => Ok(Some(String::from_utf8_lossy(&out).trim().to_string())),
+            Err(e @ Error::GitLimit { .. }) => Err(e),
             Err(_) => Ok(None),
         }
     }
@@ -336,7 +408,7 @@ impl GitRepo {
             "refs/heads/",
             "refs/tags/",
         ]);
-        let out = run(cmd)?;
+        let out = self.run(cmd)?;
         let names: Vec<String> = String::from_utf8_lossy(&out)
             .lines()
             .filter(|l| !l.is_empty())
@@ -351,7 +423,7 @@ impl GitRepo {
         }
         let mut cmd = self.command();
         cmd.args(["cat-file", "--batch-check=%(objectname) %(objecttype)"]);
-        let out = run_with_input(cmd, input.as_bytes())?;
+        let out = run(cmd, Some(input.into_bytes()), self.limits)?;
         let text = String::from_utf8_lossy(&out);
         let mut lines = text.lines();
         let mut refs = Vec::new();
@@ -377,9 +449,59 @@ impl GitRepo {
     /// Recursive listing of a tree (or commit-ish): `git ls-tree -r -l -z
     /// --full-tree`. Entries come in git's tree order.
     pub fn ls_tree(&self, treeish: &str) -> Result<Vec<TreeEntry>> {
+        self.list(treeish, false)
+    }
+
+    fn list(&self, treeish: &str, trees: bool) -> Result<Vec<TreeEntry>> {
+        let mut out = Vec::new();
+        self.ls_tree_each(treeish, trees, |e| {
+            out.push(e);
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    /// [`GitRepo::ls_tree`] (with `trees`, [`GitRepo::ls_tree_with_trees`]),
+    /// each entry given to `each` as git writes it. `each` answers whether
+    /// to go on: a listing it stops is [`Error::GitLimit`], as one past the
+    /// bounds is.
+    pub fn ls_tree_each(
+        &self,
+        treeish: &str,
+        trees: bool,
+        mut each: impl FnMut(TreeEntry) -> Result<bool>,
+    ) -> Result<()> {
         let mut cmd = self.command();
-        cmd.args(["ls-tree", "-r", "-l", "-z", "--full-tree", treeish]);
-        parse_ls_tree(&run(cmd)?)
+        cmd.args(["ls-tree", "-r", "-l", "-z", "--full-tree"]);
+        if trees {
+            cmd.arg("-t");
+        }
+        cmd.arg(treeish).stdout(Stdio::piped());
+        let child = self.spawn(&mut cmd)?;
+        let out = child.take_stdout().expect("piped stdout");
+        // An error of `each` is its own, not the child's.
+        let mut own = None;
+        let whole = read_ls_tree(out, MAX_LISTING_PATH_BYTES, MAX_LISTING_ENTRIES, |e| {
+            each(e).or_else(|e| {
+                own = Some(e);
+                Ok(false)
+            })
+        })
+        .map_err(|e| child.cause(e))?;
+        if let Some(e) = own {
+            return Err(e);
+        }
+        if !whole {
+            return Err(child.stopped(LimitKind::Output));
+        }
+        let (status, stderr) = child.finish()?;
+        succeeded(&cmd, status, &stderr)
+    }
+
+    /// Whether `treeish` can be listed, with its subtrees, within the
+    /// bounds: [`Error::GitLimit`] if not. Nothing of the listing is kept.
+    pub fn check_listing(&self, treeish: &str) -> Result<()> {
+        self.ls_tree_each(treeish, true, |_| Ok(true))
     }
 
     /// [`GitRepo::ls_tree`] with the subtrees listed too (`-t`): each
@@ -387,9 +509,7 @@ impl GitRepo {
     /// contents, and the non-tree entries are exactly those of `ls_tree`, in
     /// the same order.
     pub fn ls_tree_with_trees(&self, treeish: &str) -> Result<Vec<TreeEntry>> {
-        let mut cmd = self.command();
-        cmd.args(["ls-tree", "-r", "-t", "-l", "-z", "--full-tree", treeish]);
-        parse_ls_tree(&run(cmd)?)
+        self.list(treeish, true)
     }
 
     /// Start a `git cat-file --batch` reader.
@@ -414,7 +534,7 @@ impl GitRepo {
         self.check_oid(oid)?;
         let mut cmd = self.command();
         cmd.args(["cat-file", "--batch-check=%(objectname) %(objecttype)"]);
-        let out = run_with_input(cmd, format!("{oid}\n").as_bytes())?;
+        let out = run(cmd, Some(format!("{oid}\n").into_bytes()), self.limits)?;
         let line = String::from_utf8_lossy(&out);
         let line = line.trim_end();
         if line.ends_with(" missing") {
@@ -433,12 +553,8 @@ impl GitRepo {
         self.check_oid(a)?;
         self.check_oid(b)?;
         let mut cmd = self.command();
-        cmd.args(["merge-base", "--is-ancestor", a, b])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let st = cmd
-            .status()
-            .map_err(|e| Error::Git(format!("spawn git merge-base: {e}")))?;
+        cmd.args(["merge-base", "--is-ancestor", a, b]);
+        let st = self.output(&mut cmd, None)?.status;
         match st.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
@@ -454,7 +570,7 @@ impl GitRepo {
         let mut cmd = self.command();
         let range = format!("{base}..{tip}");
         cmd.args(["rev-list", "--count", range.as_str(), "--"]);
-        let out = run(cmd)?;
+        let out = self.run(cmd)?;
         String::from_utf8_lossy(&out)
             .trim()
             .parse()
@@ -462,66 +578,59 @@ impl GitRepo {
     }
 }
 
-fn run_with_input(mut cmd: Command, input: &[u8]) -> Result<Vec<u8>> {
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| Error::Git(format!("spawn git: {e}")))?;
-    let mut stdin = child.stdin.take().expect("piped stdin");
-    let input = input.to_vec();
-    let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let out = child
-        .wait_with_output()
-        .map_err(|e| Error::Git(format!("git: {e}")))?;
-    writer
-        .join()
-        .map_err(|_| Error::Git("stdin writer panicked".into()))??;
-    if !out.status.success() {
-        return Err(Error::Git(format!(
-            "git failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
+fn run(mut cmd: Command, input: Option<Vec<u8>>, limits: ChildLimits) -> Result<Vec<u8>> {
+    let out = child::output(&mut cmd, input, limits, MAX_OUTPUT_BYTES)?;
+    succeeded(&cmd, out.status, &out.stderr)?;
     Ok(out.stdout)
+}
+
+/// An error unless git exited with success.
+fn succeeded(cmd: &Command, status: std::process::ExitStatus, stderr: &[u8]) -> Result<()> {
+    if status.success() {
+        return Ok(());
+    }
+    let args: Vec<_> = cmd.get_args().map(OsStr::to_string_lossy).collect();
+    Err(Error::Git(format!(
+        "git {} failed ({status}): {}",
+        args.join(" "),
+        String::from_utf8_lossy(stderr).trim()
+    )))
 }
 
 /// Parse `git ls-tree -r -l -z` output:
 /// `<mode> SP <type> SP <oid> SP+ <size|-> TAB <path> NUL`.
 pub fn parse_ls_tree(out: &[u8]) -> Result<Vec<TreeEntry>> {
-    let bad = |rec: &[u8]| {
+    out.split(|&b| b == 0)
+        .filter(|r| !r.is_empty())
+        .map(parse_ls_record)
+        .collect()
+}
+
+/// One record of [`parse_ls_tree`], without its NUL.
+fn parse_ls_record(rec: &[u8]) -> Result<TreeEntry> {
+    let bad = || {
         Error::Git(format!(
             "bad ls-tree record {:?}",
-            String::from_utf8_lossy(rec)
+            String::from_utf8_lossy(&rec[..rec.len().min(200)])
         ))
     };
-    let mut entries = Vec::new();
-    for rec in out.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-        let tab = rec
-            .iter()
-            .position(|&b| b == b'\t')
-            .ok_or_else(|| bad(rec))?;
-        let meta = std::str::from_utf8(&rec[..tab]).map_err(|_| bad(rec))?;
-        let mut f = meta.split_ascii_whitespace();
-        let (Some(mode), Some(_ty), Some(oid), Some(size)) =
-            (f.next(), f.next(), f.next(), f.next())
-        else {
-            return Err(bad(rec));
-        };
-        entries.push(TreeEntry {
-            mode: EntryMode::from_octal(mode).ok_or_else(|| bad(rec))?,
-            oid: oid.to_string(),
-            size: if size == "-" {
-                None
-            } else {
-                Some(size.parse().map_err(|_| bad(rec))?)
-            },
-            path: rec[tab + 1..].to_vec(),
-        });
-    }
-    Ok(entries)
+    let tab = rec.iter().position(|&b| b == b'\t').ok_or_else(bad)?;
+    let meta = std::str::from_utf8(&rec[..tab]).map_err(|_| bad())?;
+    let mut f = meta.split_ascii_whitespace();
+    let (Some(mode), Some(_ty), Some(oid), Some(size)) = (f.next(), f.next(), f.next(), f.next())
+    else {
+        return Err(bad());
+    };
+    Ok(TreeEntry {
+        mode: EntryMode::from_octal(mode).ok_or_else(bad)?,
+        oid: oid.to_string(),
+        size: if size == "-" {
+            None
+        } else {
+            Some(size.parse().map_err(|_| bad())?)
+        },
+        path: rec[tab + 1..].to_vec(),
+    })
 }
 
 /// A blob read with a size bound ([`BlobReader::read_bounded`]).
@@ -536,7 +645,8 @@ pub enum Bounded {
 /// A long-lived `git cat-file --batch` process for reading blobs.
 #[derive(Debug)]
 pub struct BlobReader {
-    child: Child,
+    child: GitChild,
+    time: std::time::Duration,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     algo: HashAlgo,
@@ -547,15 +657,15 @@ impl BlobReader {
         let mut cmd = repo.command();
         cmd.args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| Error::Git(format!("spawn cat-file: {e}")))?;
-        let stdin = BufWriter::new(child.stdin.take().expect("piped stdin"));
-        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+            .stdout(Stdio::piped());
+        let child = repo.spawn(&mut cmd)?;
+        // The deadline runs during a read only.
+        child.disarm();
+        let stdin = BufWriter::new(child.take_stdin().expect("piped stdin"));
+        let stdout = BufReader::new(child.take_stdout().expect("piped stdout"));
         Ok(BlobReader {
             child,
+            time: repo.limits.time,
             stdin,
             stdout,
             algo: repo.algo,
@@ -577,11 +687,73 @@ impl BlobReader {
     /// (repository content is untrusted; the content cap is also the bound
     /// on what one blob may cost).
     pub fn read_bounded(&mut self, oid: &str, max: u64) -> Result<Option<Bounded>> {
+        self.timed(|r| r.read_bounded_now(oid, max, "blob"))
+    }
+
+    /// [`BlobReader::read_bounded`] for a raw tree object.
+    pub(crate) fn read_tree(&mut self, oid: &str, max: u64) -> Result<Option<Bounded>> {
+        self.timed(|r| r.read_bounded_now(oid, max, "tree"))
+    }
+
+    /// Mode and object id of the entry at `path` below the tree `root`
+    /// (`None`: there is none), reading only the directories on the way.
+    pub fn find_in_tree(&mut self, root: &str, path: &[u8]) -> Result<Option<(EntryMode, String)>> {
+        let mut at = (EntryMode::Tree, root.to_owned());
+        for name in path.split(|&b| b == b'/') {
+            if at.0 != EntryMode::Tree {
+                return Ok(None);
+            }
+            let raw = match self.read_tree(&at.1, size::TREE_BYTES as u64)? {
+                Some(Bounded::Content(raw)) => raw,
+                Some(Bounded::TooLarge(_)) => return Err(self.child.stopped(LimitKind::Output)),
+                None => return Err(Error::Git(format!("missing tree {}", at.1))),
+            };
+            match size::find_entry(&raw, name, self.algo.hex_len() / 2)? {
+                Some(e) => at = e,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(at))
+    }
+
+    /// [`BlobReader::read_tree`] of several, asked for together. Few enough
+    /// that git takes all their ids before it has to be read from.
+    pub(crate) fn read_trees(&mut self, oids: &[&str], max: u64) -> Result<Vec<Option<Bounded>>> {
+        self.timed(|r| {
+            for oid in oids {
+                r.ask(oid)?;
+            }
+            r.stdin.flush()?;
+            oids.iter().map(|o| r.answer(o, max, "tree")).collect()
+        })
+    }
+
+    /// One read under the deadline; a failure is the limit that ended git,
+    /// if one did.
+    fn timed<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.child.arm(self.time);
+        let r = read(self);
+        self.child.disarm();
+        r.map_err(|e| match e {
+            Error::Invalid(_) => e,
+            e => self.child.cause(e),
+        })
+    }
+
+    fn read_bounded_now(&mut self, oid: &str, max: u64, want: &str) -> Result<Option<Bounded>> {
+        self.ask(oid)?;
+        self.stdin.flush()?;
+        self.answer(oid, max, want)
+    }
+
+    fn ask(&mut self, oid: &str) -> Result<()> {
         if oid.len() != self.algo.hex_len() || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Invalid(format!("bad object id {oid:?}")));
         }
-        writeln!(self.stdin, "{oid}")?;
-        self.stdin.flush()?;
+        Ok(writeln!(self.stdin, "{oid}")?)
+    }
+
+    fn answer(&mut self, oid: &str, max: u64, want: &str) -> Result<Option<Bounded>> {
         let mut header = String::new();
         self.stdout.read_line(&mut header)?;
         let header = header.trim_end();
@@ -600,8 +772,8 @@ impl BlobReader {
             if n != size + 1 {
                 return Err(Error::Git("cat-file output truncated".into()));
             }
-            if ty != "blob" {
-                return Err(Error::Git(format!("{oid} is a {ty}, not a blob")));
+            if ty != want {
+                return Err(Error::Git(format!("{oid} is a {ty}, not a {want}")));
             }
             return Ok(Some(Bounded::TooLarge(size)));
         }
@@ -612,8 +784,8 @@ impl BlobReader {
         if buf.pop() != Some(b'\n') {
             return Err(Error::Git("cat-file output not newline-terminated".into()));
         }
-        if ty != "blob" {
-            return Err(Error::Git(format!("{oid} is a {ty}, not a blob")));
+        if ty != want {
+            return Err(Error::Git(format!("{oid} is a {ty}, not a {want}")));
         }
         Ok(Some(Bounded::Content(buf)))
     }
@@ -624,6 +796,10 @@ impl BlobReader {
     /// ([`crate::SkipRules::content_probe_len`]): a probe costs `n` bytes of
     /// memory whatever the blob's size.
     pub fn read_prefix(&mut self, oid: &str, n: usize) -> Result<Option<(u64, Vec<u8>)>> {
+        self.timed(|r| r.read_prefix_now(oid, n))
+    }
+
+    fn read_prefix_now(&mut self, oid: &str, n: usize) -> Result<Option<(u64, Vec<u8>)>> {
         if oid.len() != self.algo.hex_len() || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Invalid(format!("bad object id {oid:?}")));
         }
@@ -685,8 +861,7 @@ impl BlobReader {
 impl Drop for BlobReader {
     fn drop(&mut self) {
         let _ = self.stdin.flush();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.kill();
     }
 }
 
@@ -752,6 +927,140 @@ mod tests {
         );
         std::fs::remove_file(good.join("git")).unwrap();
         assert_eq!(git_on_path(link.as_os_str()), None, "a dangling link");
+    }
+
+    /// A tree whose listing is long: ten entries for one shared subtree at
+    /// each of `levels` levels.
+    fn nested(git_dir: &Path, levels: usize) -> String {
+        let run = |args: &[&str], input: &str| {
+            let input = input.as_bytes().to_vec();
+            let out = run(
+                {
+                    let mut c = git_cmd(git_dir);
+                    c.args(args);
+                    c
+                },
+                Some(input),
+                ChildLimits::INDEX,
+            )
+            .unwrap();
+            String::from_utf8(out).unwrap().trim().to_owned()
+        };
+        run(&["init", "-q", "--bare"], "");
+        let blob = run(&["hash-object", "-w", "--stdin"], "x\n");
+        let mut t = run(&["mktree"], &format!("100644 blob {blob}\tf\n"));
+        for _ in 0..levels {
+            let list: String = (0..10)
+                .map(|i| format!("040000 tree {t}\td{i}\n"))
+                .collect();
+            t = run(&["mktree"], &list);
+        }
+        t
+    }
+
+    /// A listing that passes a bound is an error that names the
+    /// repository, never a shorter listing.
+    #[test]
+    fn a_listing_over_its_bounds_is_a_limit_never_a_short_listing() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("r.git");
+        let tree = nested(&dir, 3);
+        let repo = GitRepo::open(&dir).unwrap();
+        assert_eq!(repo.ls_tree(&tree).unwrap().len(), 1000);
+        assert_eq!(repo.ls_tree_with_trees(&tree).unwrap().len(), 2110);
+        repo.check_listing(&tree).unwrap();
+
+        let list = |bytes, entries| {
+            let mut cmd = repo.command();
+            cmd.args(["ls-tree", "-r", "-l", "-z", &tree]);
+            let out = run(cmd, None, ChildLimits::INDEX).unwrap();
+            let (mut n, mut size) = (0, 0);
+            let whole = read_ls_tree(&out[..], bytes, entries, |e| {
+                (n, size) = (n + 1, size + e.path.len() as u64);
+                Ok(true)
+            })
+            .unwrap();
+            (whole, n, size)
+        };
+        let (_, _, size) = list(1 << 40, usize::MAX);
+        assert_eq!(list(size, 1000), (true, 1000, size));
+        assert!(!list(size - 1, 1000).0);
+        assert!(!list(size, 999).0);
+
+        // Time: the deadline of a repository opened with none left.
+        let none = ChildLimits {
+            time: std::time::Duration::ZERO,
+            ..ChildLimits::INDEX
+        };
+        let repo = repo.with_limits(none);
+        match repo.check_listing(&tree) {
+            Err(Error::GitLimit { git_dir, kind }) => {
+                assert_eq!(git_dir.as_deref(), Some(dir.as_path()));
+                assert_eq!(kind, LimitKind::Time);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A reader whose git runs out of memory says so, not that the object
+    /// is missing or malformed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_blob_git_cannot_hold_is_a_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("r.git");
+        nested(&dir, 0);
+        let git = |args: &[&str], input: Vec<u8>| {
+            let mut cmd = git_cmd(&dir);
+            cmd.args(args);
+            let out = run(cmd, Some(input), ChildLimits::INDEX).unwrap();
+            String::from_utf8(out).unwrap().trim().to_owned()
+        };
+        // Packed as a difference from a like one, so git holds both.
+        let pair = [0u8, 1].map(|last| {
+            let mut b = vec![0; 40 << 20];
+            b.push(last);
+            git(&["hash-object", "-w", "--stdin"], b)
+        });
+        let pack = dir.join("objects/pack/pack");
+        let ids = (pair.join("\n") + "\n").into_bytes();
+        git(&["pack-objects", "-q", pack.to_str().unwrap()], ids);
+        git(&["prune-packed", "-q"], Vec::new());
+        let limits = ChildLimits {
+            memory: 32 << 20,
+            ..ChildLimits::INDEX
+        };
+        let repo = GitRepo::open_with(&dir, limits).unwrap();
+        let stopped =
+            pair.iter().filter(
+                |id| match repo.blob_reader().unwrap().read_bounded(id, 10) {
+                    Err(Error::GitLimit { kind, .. }) => kind == LimitKind::Memory,
+                    Ok(Some(Bounded::TooLarge(_))) => false,
+                    other => panic!("{other:?}"),
+                },
+            );
+        assert!(stopped.count() > 0);
+    }
+
+    /// A read of a blob has a deadline too.
+    #[test]
+    fn a_blob_that_takes_too_long_is_a_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("r.git");
+        nested(&dir, 0);
+        let mut cmd = git_cmd(&dir);
+        cmd.args(["hash-object", "-w", "--stdin"]);
+        let out = run(cmd, Some(vec![0; 100 << 20]), ChildLimits::INDEX).unwrap();
+        let id = String::from_utf8(out).unwrap().trim().to_owned();
+        let limits = ChildLimits {
+            time: std::time::Duration::from_millis(1),
+            ..ChildLimits::INDEX
+        };
+        let repo = GitRepo::open(&dir).unwrap().with_limits(limits);
+        match repo.blob_reader().unwrap().read(&id) {
+            Err(Error::GitLimit { kind, .. }) => assert_eq!(kind, LimitKind::Time),
+            other => panic!("{:?}", other.map(|b| b.map(|b| b.len()))),
+        }
     }
 
     #[test]

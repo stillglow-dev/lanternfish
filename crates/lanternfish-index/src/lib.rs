@@ -46,8 +46,10 @@ pub mod crc;
 pub mod fold;
 pub mod format;
 pub mod generation;
+pub mod limits;
 pub mod locks;
 pub mod nav;
+pub mod places;
 pub mod plan;
 pub mod reader;
 pub mod refusal;
@@ -170,9 +172,9 @@ pub struct SpikeEngine {
     /// The skip rules builds and updates classify with
     /// ([`SkipRules::LEGACY_D2`] unless [`SpikeEngine::with_rules`]).
     rules: SkipRules,
-    /// Postings memory budget for builds; `None` uses
-    /// [`spill::default_memory_budget`].
-    memory_budget: Option<usize>,
+    /// Memory and size bounds of builds (a memory budget of `None` uses
+    /// [`spill::default_memory_budget`]).
+    opts: limits::BuildOpts,
     /// Nav sidecars to build (`None`: none, exactly as before nav).
     nav: Option<nav::NavBuild>,
     index: Option<Snapshot>,
@@ -193,7 +195,7 @@ impl SpikeEngine {
         SpikeEngine {
             scheme,
             rules,
-            memory_budget: None,
+            opts: limits::BuildOpts::default(),
             nav: None,
             index: None,
         }
@@ -225,7 +227,14 @@ impl SpikeEngine {
     /// Bound the postings held in RAM during a build to about `bytes`
     /// (the rest is spilled to disk; the index is the same).
     pub fn with_memory_budget(mut self, bytes: usize) -> Self {
-        self.memory_budget = Some(bytes);
+        self.opts.memory_budget = Some(bytes);
+        self
+    }
+
+    /// Bound what builds and updates take from repositories
+    /// ([`limits`]).
+    pub fn with_limits(mut self, limits: limits::IndexLimits) -> Self {
+        self.opts.limits = limits;
         self
     }
 
@@ -286,7 +295,7 @@ impl SpikeEngine {
             manifest,
             &self.scheme,
             &self.rules,
-            self.memory_budget,
+            &self.opts,
             self.nav.as_ref(),
             mode,
         )?;
@@ -303,11 +312,11 @@ impl SpikeEngine {
     /// ([`update::compact`]).
     pub fn compact(&mut self, manifest: &Manifest, index_dir: &Path) -> anyhow::Result<IndexStats> {
         self.index = None;
-        let stats = update::compact_with_nav(
+        let stats = update::compact_within(
             index_dir,
             manifest,
             &self.rules,
-            self.memory_budget,
+            &self.opts,
             self.nav.as_ref(),
         )?;
         self.index = Some(Snapshot::open_with_rules(
@@ -377,13 +386,7 @@ impl Engine for SpikeEngine {
         // the binding would also refuse it (design §6.3).
         nav::remove_files(index_dir)?;
         update::test_fault("index_inplace_start");
-        let mut stats = build_any(
-            &self.scheme,
-            &self.rules,
-            manifest,
-            index_dir,
-            self.memory_budget,
-        )?;
+        let mut stats = build_any(&self.scheme, &self.rules, manifest, index_dir, &self.opts)?;
         if let Some(nb) = &self.nav {
             // A first build: an infrastructure failure publishes without
             // nav (O20); nothing flips, nav was never available.
@@ -439,11 +442,11 @@ impl Engine for SpikeEngine {
     /// (built before snapshots) is rebuilt.
     fn update(&mut self, manifest: &Manifest, index_dir: &Path) -> anyhow::Result<IndexStats> {
         self.index = None;
-        let Some(stats) = update::update_with_nav(
+        let Some(stats) = update::update_within(
             index_dir,
             manifest,
             &self.rules,
-            self.memory_budget,
+            &self.opts,
             self.nav.as_ref(),
         )?
         else {
@@ -656,17 +659,13 @@ pub(crate) fn build_any(
     rules: &SkipRules,
     manifest: &Manifest,
     index_dir: &Path,
-    memory_budget: Option<usize>,
+    opts: &limits::BuildOpts,
 ) -> anyhow::Result<IndexStats> {
     match scheme.clone() {
-        scheme::AnyScheme::Trigram => build_with(
-            scheme::TrigramScheme,
-            rules,
-            manifest,
-            index_dir,
-            memory_budget,
-        ),
-        scheme::AnyScheme::Sparse(s) => build_with(s, rules, manifest, index_dir, memory_budget),
+        scheme::AnyScheme::Trigram => {
+            build_with(scheme::TrigramScheme, rules, manifest, index_dir, opts)
+        }
+        scheme::AnyScheme::Sparse(s) => build_with(s, rules, manifest, index_dir, opts),
     }
 }
 
@@ -676,7 +675,7 @@ fn build_with<S: scheme::GramScheme>(
     rules: &SkipRules,
     manifest: &Manifest,
     index_dir: &Path,
-    memory_budget: Option<usize>,
+    opts: &limits::BuildOpts,
 ) -> anyhow::Result<IndexStats> {
     let started = Instant::now();
     let describe = format!(
@@ -685,8 +684,14 @@ fn build_with<S: scheme::GramScheme>(
         scheme.max_gram_len(),
         scheme.table_hash()
     );
+    // Before anything is read: a repository over its bounds costs no build.
+    let mut clock = limits::BuildClock::default();
+    for r in &manifest.repos {
+        let git = lanternfish_core::GitRepo::open(&r.mirror_path)?;
+        clock.check_repo(&git, r, &opts.limits)?;
+    }
     let mut b = IndexBuilder::with_scheme(index_dir, scheme, rules.clone())?;
-    if let Some(bytes) = memory_budget {
+    if let Some(bytes) = opts.memory_budget {
         b.set_memory_budget(bytes)?;
     }
     b.record_skip_counts()?;
@@ -699,23 +704,44 @@ fn build_with<S: scheme::GramScheme>(
     // time still grows with refs x paths even though the catalog does not;
     // walk tree objects and skip subtrees already in the catalog (P2.5
     // update cost: O(changed trees) per ref).
-    let walk = walk_manifest_with_trees(manifest, rules, |ev| match ev {
-        WalkEvent::Ref { repo, rf } => {
-            b.begin_ref(&repo.repo_id, &rf.name, repo.hash_algo, &rf.root_tree)
+    // The repository being read and when its time ends; the one that ran
+    // out of it (the walk makes a text of a visitor's error).
+    let mut now: Option<(&lanternfish_core::RepoEntry, Instant)> = None;
+    let mut late = None;
+    let walk = walk_manifest_with_trees(manifest, rules, |ev| {
+        if let WalkEvent::Ref { repo, .. } = &ev
+            && now.is_none_or(|(r, _)| r.repo_id != repo.repo_id)
+        {
+            let repo = manifest.repos.iter().find(|r| r.repo_id == repo.repo_id);
+            now = repo.map(|r| (r, clock.until(r, &opts.limits)));
         }
-        WalkEvent::Tree { path, oid } => b.add_tree(path, oid),
-        WalkEvent::Entry(item) => {
-            if let Some(content) = item.content {
-                b.add_doc(&item.occ.blob, content)?;
-            }
-            if let Some(r) = item.verdict.reason() {
-                b.count_skip(r)?;
-            }
-            let key = item.verdict.is_indexed().then_some(&item.occ.blob);
-            b.add_entry(item.raw_path, key)
+        if let Some((repo, until)) = now
+            && Instant::now() >= until
+        {
+            late = Some(repo);
+            anyhow::bail!("a repository took too long");
         }
-    })
-    .context("walking manifest")?;
+        match ev {
+            WalkEvent::Ref { repo, rf } => {
+                b.begin_ref(&repo.repo_id, &rf.name, repo.hash_algo, &rf.root_tree)
+            }
+            WalkEvent::Tree { path, oid } => b.add_tree(path, oid),
+            WalkEvent::Entry(item) => {
+                if let Some(content) = item.content {
+                    b.add_doc(&item.occ.blob, content)?;
+                }
+                if let Some(r) = item.verdict.reason() {
+                    b.count_skip(r)?;
+                }
+                let key = item.verdict.is_indexed().then_some(&item.occ.blob);
+                b.add_entry(item.raw_path, key)
+            }
+        }
+    });
+    if let Some(repo) = late {
+        return Err(limits::too_long(repo).into());
+    }
+    let walk = walk.context("walking manifest")?;
     let fp = manifest_fingerprint(manifest);
     let out = b.finish(&fp, &manifest.tier)?;
     let mut extra = std::collections::BTreeMap::new();

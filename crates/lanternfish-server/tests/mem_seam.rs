@@ -278,7 +278,13 @@ impl lanternfish_server::trees::TreeSource for NoTrees {
         bail!("no mirrors")
     }
 
-    fn contains(&self, _repo: &RepoInfo, _commit: &str, _tips: &[&str]) -> Result<Vec<bool>> {
+    fn contains(
+        &self,
+        _repo: &RepoInfo,
+        _commit: &str,
+        _tips: &[&str],
+        _cancel: &lanternfish_server::admission::CancelToken,
+    ) -> Result<Vec<Option<bool>>> {
         bail!("no mirrors")
     }
 }

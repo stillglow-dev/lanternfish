@@ -17,8 +17,7 @@ use std::path::Path;
 const ABSENT: &str = "0123456789abcdef0123456789abcdef01234567";
 
 /// `line` with every 40-hex word as `<ID>`: the shape of a spawn, which
-/// may differ only in the ids it names (the probe of an unusable id is a
-/// visible tip against itself, design §4.3).
+/// may differ only in the ids it names (design §4.3).
 fn shape(line: &str) -> String {
     line.split(' ')
         .map(|w| {
@@ -47,8 +46,8 @@ fn page_spawns(s: &web::Srv, cookie: &str, log: &Path, u: &str) -> (u16, Vec<Str
 /// lists, in the same order, per page, in either slot and with or
 /// without a file. This holds under `Added`, and under `Grafts` and
 /// `Replace`, where the mirror's git could see the object graph
-/// differently (review L2). An id spawns one `merge-base` per visible tip
-/// (bob has two), so the log is known to see the probes. A repository
+/// differently (review L2). An id spawns one `rev-list` from all
+/// visible tips, so the log is known to see the probes. A repository
 /// bob cannot see spawns what an absent one does: nothing.
 #[test]
 fn hidden_and_absent_compare_pages_spawn_the_same_git() {
@@ -150,9 +149,9 @@ fn hidden_and_absent_compare_pages_spawn_the_same_git() {
                 let absent = spawns(&url(ABSENT));
                 assert_eq!(absent.0, 404, "{v:?}");
                 assert_eq!(
-                    absent.1.iter().filter(|l| l.contains("merge-base")).count(),
-                    2,
-                    "{v:?} {slot}{file}: one merge-base per visible tip: {:?}",
+                    absent.1.iter().filter(|l| l.contains("rev-list")).count(),
+                    1,
+                    "{v:?} {slot}{file}: one walk from the visible tips: {:?}",
                     absent.1
                 );
                 for id in &ids {

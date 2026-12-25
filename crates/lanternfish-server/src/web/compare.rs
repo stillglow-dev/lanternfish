@@ -9,7 +9,7 @@ use super::session::mask;
 use super::url::{CompareParams, decode_query};
 use super::view::{
     INTERNAL, OrderV, PatchCut, ToolErr, honesty_panel_with_cuts, lossy_note, patch_cut_note,
-    person_error, person_error_as, plain, status_of,
+    path_cut_note, person_error, person_error_as, plain, status_of,
 };
 use super::{UiState, page, require_session, run_timed, timed};
 use crate::core::looks_like_commit;
@@ -42,6 +42,8 @@ impl Side {
 #[serde(deny_unknown_fields)]
 struct Change {
     path: String,
+    #[serde(default)]
+    path_cut: bool,
     status: String,
     kind: String,
     old_mode: Option<String>,
@@ -210,7 +212,7 @@ fn answer(h: &mut Html, value: Value, p: &CompareParams) -> Option<()> {
             h.raw("<tr><td>")
                 .text(status_word(&row.status))
                 .raw("</td><td>");
-            if crate::canon::path(&row.path).is_ok() {
+            if !row.path_cut && crate::canon::path(&row.path).is_ok() {
                 let target = CompareParams {
                     path: Some(row.path.clone()),
                     ..pinned.clone()
@@ -222,6 +224,7 @@ fn answer(h: &mut Html, value: Value, p: &CompareParams) -> Option<()> {
                     .raw("</a>");
             } else {
                 h.text(&row.path);
+                path_cut_note(h, row.path_cut);
             }
             h.raw("</td></tr>");
         }

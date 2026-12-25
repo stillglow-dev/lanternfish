@@ -1043,35 +1043,53 @@ impl Generation {
     }
 
     fn build_gone(&self) -> Result<Vec<RoaringBitmap>> {
-        let meta = self.base_index().meta();
-        let mut ex = self.base_index().expander()?;
-        let mut buf = Vec::new();
-        let mut out = vec![RoaringBitmap::new(); self.live.len()];
-        for (s, src) in self.src.iter().enumerate() {
-            let Src::Derived {
-                base: Some(b),
-                tomb: Some(t),
-            } = *src
-            else {
-                continue;
-            };
-            let tomb = &self.tombs[t as usize];
-            for &p in tomb {
-                let Some(d) = self.base_lookup(b, &meta.paths[p as usize])? else {
-                    continue;
-                };
-                if out[s].contains(d) {
-                    continue;
-                }
-                buf.clear();
-                ex.occurrences(d, &mut buf)?;
-                let kept = buf.iter().any(|&(r, q)| r == b && !tomb.contains(&q));
-                if !kept {
-                    out[s].insert(d);
-                }
-            }
+        self.src
+            .iter()
+            .map(|src| match *src {
+                Src::Derived {
+                    base: Some(b),
+                    tomb: Some(t),
+                } => self.left_only_buried(b, t),
+                _ => Ok(RoaringBitmap::new()),
+            })
+            .collect()
+    }
+
+    /// The base ref live ref `s` reads, and its tombstone set.
+    pub(crate) fn base_of(&self, s: LiveRef) -> (Option<u32>, Option<u32>) {
+        match self.src[s as usize] {
+            Src::Base(b) => (Some(b), None),
+            Src::Derived { base, tomb } => (base, tomb),
         }
-        Ok(out)
+    }
+
+    /// The live refs that read base ref `b`, with their tombstone sets.
+    pub(crate) fn readers_of(&self, b: u32) -> &[(LiveRef, Option<u32>)] {
+        &self.derived[b as usize]
+    }
+
+    /// Whether tombstone set `t` holds base path `p`.
+    pub(crate) fn buried(&self, t: u32, p: GPath) -> bool {
+        self.tombs[t as usize].contains(&p)
+    }
+
+    pub(crate) fn buried_len(&self, t: u32) -> usize {
+        self.tombs[t as usize].len()
+    }
+
+    pub(crate) fn buried_paths(&self, t: u32) -> impl Iterator<Item = GPath> + '_ {
+        self.tombs[t as usize].iter().copied()
+    }
+
+    /// What the overlay adds to live ref `s`.
+    pub(crate) fn adds_on(&self, s: LiveRef) -> &[(GPath, GDoc)] {
+        &self.adds[s as usize]
+    }
+
+    /// An add that no update would write.
+    #[cfg(test)]
+    pub(crate) fn add_for_test(&mut self, s: LiveRef, p: GPath, d: GDoc) {
+        self.adds[s as usize].push((p, d));
     }
 
     /// The docs with at least one occurrence on a live ref in `refs`,
@@ -1111,7 +1129,7 @@ impl Generation {
     }
 
     /// The doc at `path` in base ref `b`'s tree, if indexed there.
-    fn base_lookup(&self, b: u32, path: &str) -> Result<Option<u32>> {
+    pub(crate) fn base_lookup(&self, b: u32, path: &str) -> Result<Option<u32>> {
         let cat = self.base_index().catalog()?;
         let mut node = cat.root(b);
         if node == NO_NODE || path.is_empty() {

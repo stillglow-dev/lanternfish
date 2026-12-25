@@ -61,7 +61,9 @@ use crate::error::{ErrorCode, ToolError};
 use crate::meta::{Envelope, SkipScope, Skipped, Truncation, TruncationReason};
 use crate::principal::Principal;
 use crate::program::{Filter, FilterGroup, Program};
-use crate::search_code::{Format, check_lists, path_only_skips, stored_path_only_counts};
+use crate::search_code::{
+    Format, check_lists, cut_path, long_paths_skip, path_only_skips, stored_path_only_counts,
+};
 use crate::snapshot::{DocId, Grammar, NavLookup};
 
 /// The tool names, in `tools/list` order.
@@ -616,6 +618,9 @@ pub struct NavRow {
     pub ref_name: String,
     /// Path.
     pub path: String,
+    /// `path` is longer than any path a call can name, and cut there.
+    #[serde(skip_serializing_if = "is_false")]
+    pub path_cut: bool,
     /// 1-based line.
     pub line: u64,
     /// Byte offset of the occurrence in the raw line.
@@ -928,9 +933,8 @@ pub fn outline(
     };
     let r = ctx.resolve_repo(&a.repo)?;
     let rf = ctx.resolve_ref(&r, a.ref_name.as_deref().unwrap_or("HEAD"))?;
-    let tree = ctx.tree(&rf)?;
     let (repo, rname) = ctx.ref_name(&rf);
-    if tree.get(path).is_none() {
+    if ctx.item(&rf, path)?.is_none() {
         return Err(ToolError::new(ErrorCode::UnknownPath)
             .detail(format!("no file {path:?} at {repo}@{rname}"))
             .hint("glob or list_tree show the paths of this ref"));
@@ -1346,6 +1350,7 @@ pub fn call_with_stop(
         k: None,
         class: Class::Batch,
         line_text: false,
+        shown: None,
         cancel,
         per_repo_limit: None,
         post: Some(Arc::new(Boundary(c.symbol.as_bytes().to_vec()))),
@@ -1512,7 +1517,7 @@ pub fn call_with_stop(
                     && x.scope.ref_name.as_deref() == Some(rf.as_str())
             });
             match have {
-                Some(x) => x.count = Some(x.count.unwrap_or(0) + n),
+                Some(x) => x.count = x.count.map(|have| have + n),
                 None => o.skipped.push(Skipped {
                     count: Some(n),
                     ..Skipped::new(
@@ -1580,17 +1585,21 @@ pub fn call_with_stop(
     let mut cap_hit = pending.len() > c.limit;
     pending.truncate(c.limit);
     let mut rows: Vec<NavRow> = Vec::with_capacity(pending.len());
-    let mut used = 0usize;
+    let query_note = crate::meta::query_note(&c.symbol);
+    let note = crate::meta::note_bytes(query_note);
+    let mut used = note;
     for x in &pending {
         let g = &o.groups[x.group];
         let (repo, rf) = ctx.ref_name(&g.rf);
         let content = ctx.doc_content(x.doc)?;
         let raw = &content[x.range.clone()];
         let (line_text, line_cut) = cut(&String::from_utf8_lossy(raw), b.line_bytes);
+        let (path, path_cut) = cut_path(&g.path);
         let row = NavRow {
             repo: repo.to_string(),
             ref_name: rf.to_string(),
-            path: g.path.clone(),
+            path,
+            path_cut,
             line: x.line,
             col_start: x.col as u64,
             col_end: (x.start + sym.len() - x.range.start) as u64,
@@ -1649,10 +1658,11 @@ pub fn call_with_stop(
         results.cursor =
             (pageable && cap_hit && !results.results.is_empty()).then(cursor_placeholder);
         let v = serde_json::to_value(&results).map_err(|_| ToolError::internal())?;
-        let size = serde_json::to_vec(&v).map_or(usize::MAX, |x| x.len());
+        let size = serde_json::to_vec(&v).map_or(usize::MAX, |x| x.len().saturating_add(note));
         let over = if concise {
             size > crate::deps::MAX_STRUCTURED_BYTES
-                || crate::nav_text::concise(tool, &v).len() > crate::nav_text::MAX_CONCISE_BYTES
+                || crate::nav_text::concise(tool, &v).len() + note
+                    > crate::nav_text::MAX_CONCISE_BYTES
         } else {
             size > crate::deps::MAX_RESULT_BYTES
         };
@@ -1674,7 +1684,11 @@ pub fn call_with_stop(
             rank: which.rank(last.role),
             repo: last.repo.clone(),
             ref_name: last.ref_name.clone(),
-            path: last.path.clone(),
+            // The whole path: the row's own may be cut. Rows are the first
+            // of `pending`, in its order.
+            path: o.groups[pending[results.results.len() - 1].group]
+                .path
+                .clone(),
             line: last.line,
             col: last.col_start,
         };
@@ -1687,6 +1701,14 @@ pub fn call_with_stop(
     if let Some(sk) = graph_short {
         complete = false;
         o.skipped.push(sk);
+    }
+    for r in results.results.iter().filter(|r| r.path_cut) {
+        complete = false;
+        let at = SkipScope {
+            repo: Some(r.repo.clone()),
+            ref_name: Some(r.ref_name.clone()),
+        };
+        o.skipped.push(long_paths_skip(at, 1));
     }
     if cap_hit {
         complete = false;
@@ -1719,7 +1741,7 @@ pub fn call_with_stop(
     env.absence(absent);
     env.order = crate::meta::ORDER_NAV_ROLE;
     env.skipped_hint = hint;
-    env.query_note = crate::meta::query_note(&c.symbol);
+    env.query_note = query_note;
     serde_json::to_value(&env).map_err(|_| ToolError::internal())
 }
 

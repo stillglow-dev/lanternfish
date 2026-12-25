@@ -1569,6 +1569,14 @@ fn log_applied(role: &str, a: &identity::Applied) {
     );
 }
 
+fn by_cause(isolated: &[crate::indexer::Isolated]) -> BTreeMap<&'static str, u64> {
+    let mut n = BTreeMap::new();
+    for i in isolated {
+        *n.entry(i.cause.as_str()).or_default() += 1;
+    }
+    n
+}
+
 /// The index role's loop (design §3.4).
 fn index_loop(
     cfg: &Config,
@@ -1628,6 +1636,7 @@ fn index_loop_with(
         );
     }));
     let mut failures = 0u32;
+    let mut logged = Vec::new();
     // TM-G14: an index of another format (an upgrade) is found by opening
     // the served generation as the server does, before any run: a run
     // whose manifest is unchanged would never open it.
@@ -1759,9 +1768,12 @@ fn index_loop_with(
             ) => Some(*generation),
             _ => None,
         };
+        let published = matches!(r, Ok(RunOutcome::Published { .. }));
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         st.status.held_repos = ix.last_isolated.iter().filter(|i| i.held).count() as u64;
         st.status.withheld_repos = ix.last_isolated.iter().filter(|i| !i.held).count() as u64;
+        st.status.isolated_by_cause = by_cause(&ix.last_isolated);
+        st.status.compactions_over_limit = ix.compactions_over_limit();
         st.status.rules_rebuild_deferred = ix.rules_rebuild_deferred();
         if !matches!(&r, Err(e) if crate::indexer::is_lock_busy(e)) {
             st.lock_busy_since = None;
@@ -1820,18 +1832,6 @@ fn index_loop_with(
                 }
                 if rebuilt {
                     log::event(LogLevel::Info, "index", "index_rebuilt", &[]);
-                }
-                for i in &ix.last_isolated {
-                    log::event(
-                        LogLevel::Warn,
-                        "index",
-                        "repo_isolated",
-                        &[
-                            ("repo", Value::from(i.repo_id.as_str())),
-                            ("cause", Value::from(i.cause.as_str())),
-                            ("held", Value::from(i.held)),
-                        ],
-                    );
                 }
                 // Serve the new generation at once (in-process).
                 if let Some(s) = serving.get() {
@@ -1921,6 +1921,23 @@ fn index_loop_with(
                 );
                 wake.failed(backoff(failures));
             }
+        }
+        // At each publish, and when it changed without one: a repository
+        // can be left out of a run that has nothing else to do.
+        if published || ix.last_isolated != logged {
+            for i in &ix.last_isolated {
+                log::event(
+                    LogLevel::Warn,
+                    "index",
+                    "repo_isolated",
+                    &[
+                        ("repo", Value::from(i.repo_id.as_str())),
+                        ("cause", Value::from(i.cause.as_str())),
+                        ("held", Value::from(i.held)),
+                    ],
+                );
+            }
+            logged.clone_from(&ix.last_isolated);
         }
         // A slot run that compacted the served manifest asks for the
         // pending update at once: what it served is not yet this
@@ -2381,6 +2398,7 @@ pub fn serving_visibility(
                 .unwrap_or(crate::config::DEFAULT_INDEX_LAG_BOUND_S),
         ),
     );
+    vis = vis.with_index_dir(cfg.index_dir());
     if let Some(g) = idp_gate {
         vis = vis.with_idp_gate(g);
     }

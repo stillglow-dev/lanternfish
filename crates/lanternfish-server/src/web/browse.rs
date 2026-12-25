@@ -32,7 +32,8 @@ use crate::web::session::mask;
 use crate::web::url::{FileParams, FindParams, ReposParams, TreeParams, decode_query};
 use crate::web::view::{
     Envelope, FileWindow, RefsOut, RepoListRow, ReposOut, ToolErr, TreeListing, TreeRow,
-    browse_panel, browse_panel_as, paged_part, part, person_error, reason_label, short_ref,
+    browse_panel, browse_panel_as, paged_part, part, path_cut_note, person_error, reason_label,
+    short_ref,
 };
 use crate::web::{UiState, page, require_session, run_timed, see_other, timed};
 
@@ -498,6 +499,7 @@ pub fn readme_of(l: &TreeListing) -> Option<&TreeRow> {
     README_NAMES.iter().find_map(|want| {
         l.entries.iter().find(|e| {
             e.kind == "file"
+                && !e.path_cut
                 && e.searchable == Some(true)
                 && name_in(&l.path, &e.path) == Some(*want)
         })
@@ -544,7 +546,7 @@ pub fn build_tree(call: &mut ToolCaller<'_>, p: &TreeParams) -> TreeView {
             if l.results
                 .entries
                 .iter()
-                .all(|e| name_in(&l.results.path, &e.path).is_some())
+                .all(|e| e.path_cut || name_in(&l.results.path, &e.path).is_some())
             {
                 Ok(l)
             } else {
@@ -930,6 +932,10 @@ fn tree_body(h: &mut Html, p: &TreeParams, v: &TreeView, e: &Envelope<TreeListin
         let name = name_in(&l.path, &x.path).unwrap_or(&x.path);
         h.raw("<tr class=\"r\" tabindex=\"-1\"><td>");
         match x.kind.as_str() {
+            _ if x.path_cut => {
+                h.raw("<span class=\"nolink\">").text(name).raw("</span>");
+                path_cut_note(h, true);
+            }
             "dir" => {
                 h.raw("<a")
                     .attr(
@@ -1132,6 +1138,7 @@ mod tests {
             entries: paths
                 .iter()
                 .map(|(p, k, s)| TreeRow {
+                    path_cut: false,
                     path: p.to_string(),
                     kind: k.to_string(),
                     size: Some(1),

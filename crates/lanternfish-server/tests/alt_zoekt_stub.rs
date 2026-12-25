@@ -392,6 +392,26 @@ fn reply_conversion_and_placeholders() {
     assert_eq!(v["ok"]["complete"], true, "{v}");
 }
 
+/// An altered line keeps its own bytes, in a search and in a count.
+#[test]
+fn altered_lines_keep_their_own_bytes() {
+    let (url, st) = stub();
+    let core = core_of(connect(&url));
+    let raw = b"caf\xe9 func";
+    for _ in 0..2 {
+        let mut f = file(
+            "fixtures/alpha",
+            &["refs/heads/main"],
+            "src/main.go",
+            &[(25, "")],
+        );
+        f["LineMatches"][0]["Line"] = json!(b64(raw));
+        push(&st, 200, result(vec![f], json!({})));
+    }
+    let own = (25, raw.to_vec());
+    assert_eq!(alt::raw_lines(&core, "func"), (vec![own.clone()], own));
+}
+
 #[test]
 fn completeness_from_stats_and_errors() {
     let (url, st) = stub();

@@ -34,6 +34,9 @@
 //!   [`DURATION`] (it ran nothing). Which principal hit its cap is in the
 //!   query log (when on, as a keyed hash), never in a label; nor is whether
 //!   the web UI's or the agents' cap was hit, beyond `transport="ui"`.
+//! - **Replies not sent.** A reply that finds no room among those that wait
+//!   to be read becomes a 429 after its call was counted, with the outcome
+//!   the call had. [`REPLIES_REFUSED`] counts these, without a label.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,13 +72,18 @@ pub const BUCKETS_S: [f64; 14] = [
 /// Calls by tool, transport and outcome.
 pub const CALLS: &str = "lf_tool_calls_total";
 /// Call duration by tool (every counted call except one refused as
-/// `overloaded`, which ran nothing).
+/// `overloaded`, which ran nothing or was refused for want of room).
 pub const DURATION: &str = "lf_tool_call_duration_seconds";
 /// Incomplete answers by tool and reason.
 pub const INCOMPLETE: &str = "lf_tool_incomplete_total";
-/// Calls refused over the caller's in-flight cap, by tool, transport and
-/// class.
+/// Calls refused over the caller's in-flight cap, and large searches
+/// refused for want of room, by tool, transport and class.
 pub const REFUSED: &str = "lf_tool_in_flight_refused_total";
+
+/// Replies to signed-in callers that were made and not sent, because the
+/// replies that wait to be read left no room: tool calls (counted in
+/// [`CALLS`] with the outcome they had), errors and web pages.
+pub const REPLIES_REFUSED: &str = "lf_replies_refused_total";
 
 /// `ok` plus every error code.
 const OUTCOMES: usize = 1 + ErrorCode::ALL.len();
@@ -167,6 +175,7 @@ pub struct ToolMetrics {
     sum_us: Box<[AtomicU64]>,
     /// `[tool][transport][class]`.
     refused: Box<[AtomicU64]>,
+    replies_refused: AtomicU64,
 }
 
 fn zeros(n: usize) -> Box<[AtomicU64]> {
@@ -191,6 +200,7 @@ impl ToolMetrics {
             buckets: zeros(n * SLOTS),
             sum_us: zeros(n),
             refused: zeros(n * TRANSPORTS.len() * Class::ALL.len()),
+            replies_refused: AtomicU64::new(0),
         }
     }
 
@@ -253,7 +263,17 @@ impl ToolMetrics {
         );
     }
 
-    /// The four families as Prometheus text: `# HELP` and `# TYPE`
+    /// Count a reply that was made and not sent for want of room.
+    pub(crate) fn reply_refused(&self) {
+        self.replies_refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Replies that were made and not sent for want of room.
+    pub fn replies_refused(&self) -> u64 {
+        self.replies_refused.load(Ordering::Relaxed)
+    }
+
+    /// The five families as Prometheus text: `# HELP` and `# TYPE`
     /// always, series once non-zero.
     pub fn render(&self) -> String {
         let mut s = String::new();
@@ -313,7 +333,7 @@ impl ToolMetrics {
             }
         }
         s.push_str(&format!(
-            "# HELP {REFUSED} Calls refused because the caller already had its cap of running calls of the class (outcome overloaded).\n\
+            "# HELP {REFUSED} Calls refused because the caller already had its cap of running calls of the class, and large searches refused for want of room (outcome overloaded).\n\
              # TYPE {REFUSED} counter\n"
         ));
         for (ti, tool) in self.tools.iter().enumerate() {
@@ -330,6 +350,14 @@ impl ToolMetrics {
                     }
                 }
             }
+        }
+        s.push_str(&format!(
+            "# HELP {REPLIES_REFUSED} Replies made but not sent for want of room (429); a tool call keeps the outcome it had.\n\
+             # TYPE {REPLIES_REFUSED} counter\n"
+        ));
+        let n = self.replies_refused();
+        if n > 0 {
+            let _ = writeln!(s, "{REPLIES_REFUSED} {n}");
         }
         s
     }

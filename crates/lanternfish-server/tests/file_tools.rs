@@ -32,7 +32,7 @@ use lanternfish_server::principal::Principal;
 use lanternfish_server::snapshot::RepoInfo;
 use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
 use lanternfish_server::tools;
-use lanternfish_server::trees::{MirrorTrees, TreeListing, TreeSource};
+use lanternfish_server::trees::{MirrorTrees, NotListed, TreeItem, TreeListing, TreeSource};
 use lanternfish_server::visibility::{AllVisible, RefSetVisibility, Visibility};
 use serde_json::{Value, json};
 
@@ -1480,12 +1480,13 @@ impl lanternfish_server::trees::TreeSource for RecordingTrees {
         repo: &lanternfish_server::snapshot::RepoInfo,
         commit: &str,
         tips: &[&str],
-    ) -> anyhow::Result<Vec<bool>> {
+        cancel: &CancelToken,
+    ) -> anyhow::Result<Vec<Option<bool>>> {
         self.calls.lock().unwrap().push((
             repo.id.clone(),
             tips.iter().map(|t| t.to_string()).collect(),
         ));
-        self.inner.contains(repo, commit, tips)
+        self.inner.contains(repo, commit, tips, cancel)
     }
 }
 
@@ -1578,6 +1579,67 @@ fn contains_commit_probes_the_same_visible_tips_for_any_id() {
         assert_eq!(calls[0].0, "fixtures/alpha");
         assert_eq!(got, want, "{what}: only visible tips, the same for any id");
     }
+}
+
+/// A walk of the history that was stopped is said, never "no ref has it",
+/// in the same words whatever the id is.
+#[test]
+fn a_stopped_history_walk_is_disclosed_alike_for_every_id() {
+    let f = fixture();
+    let m = &f.full.manifest;
+    let alpha = repo_entry(m, "fixtures/alpha");
+    let bob = RefSetVisibility::from_rules([("bob", BOB)], clock().now()).unwrap();
+    let c = Core::with_config(
+        Arc::new(StaticSource::new(f.full.snap.clone())),
+        Arc::new(bob),
+        clock(),
+        CoreConfig {
+            trees: Some(Arc::new(FailingTrees {
+                walk_stops: true,
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    );
+    let ask = |tool: &str, a: Value, id: &str| {
+        let v = call(&c, "bob", tool, &a);
+        v.to_string().replace(id, "ID")
+    };
+    let of = |id: &str| {
+        let refs = json!({"repo": "fixtures/alpha", "contains_commit": id});
+        let cmp = json!({"repo": "fixtures/alpha", "base": id, "head": "main"});
+        (
+            ask("list_refs", refs, id),
+            ask("compare_revisions", cmp, id),
+        )
+    };
+    let absent = of("0123456789abcdef0123456789abcdef01234567");
+    for id in [
+        &tip(m, "fixtures/alpha", "refs/heads/feature-x"),
+        &alpha.refs[0].root_tree,
+    ] {
+        assert_eq!(of(id), absent, "{id}");
+    }
+    let v: Value = serde_json::from_str(&absent.0).unwrap();
+    let env = ok(&v);
+    assert_eq!(env["complete"], json!(false), "{env}");
+    assert_eq!(env["results"]["refs"], json!([]), "{env}");
+    let budget = env["skipped"].as_array().unwrap();
+    let budget = budget.iter().find(|s| s["reason"] == json!("budget"));
+    let budget = budget.unwrap_or_else(|| panic!("{env}"));
+    assert_eq!(budget["scope"]["repo"], json!("fixtures/alpha"));
+    let visible = alpha.refs.iter();
+    let visible = visible.filter(|r| bob_sees("fixtures/alpha", &r.name));
+    assert_eq!(budget["count"], json!(visible.count()));
+    assert!(absent.1.contains("may be there"), "{}", absent.1);
+
+    // A visible tip needs no walk; the other refs stay open.
+    let main = tip(m, "fixtures/alpha", "refs/heads/main");
+    let a = json!({"repo": "fixtures/alpha", "contains_commit": main});
+    let v = call(&c, "bob", "list_refs", &a);
+    let env = ok(&v);
+    assert_eq!(env["complete"], json!(false), "{env}");
+    assert!(!env["results"]["refs"].as_array().unwrap().is_empty());
 }
 
 /// R107: a file at a non-UTF-8 path cannot be named in an answer, and its
@@ -1906,6 +1968,10 @@ struct FailingTrees {
     inner: MirrorTrees,
     list_fails: &'static str,
     read_fails: &'static str,
+    /// A repository whose trees are over the bound of a listing.
+    too_large: &'static str,
+    /// A walk of the history is stopped before it finds anything.
+    walk_stops: bool,
 }
 
 impl TreeSource for FailingTrees {
@@ -1919,7 +1985,20 @@ impl TreeSource for FailingTrees {
         if repo.id == self.list_fails {
             anyhow::bail!("listing failed (test)");
         }
+        if repo.id == self.too_large {
+            return Err(NotListed("test").into());
+        }
         self.inner.list(repo, tree, rules, indexed)
+    }
+    fn find(
+        &self,
+        repo: &RepoInfo,
+        tree: &str,
+        path: &str,
+        rules: &lanternfish_core::SkipRules,
+        indexed: &dyn Fn(&str) -> bool,
+    ) -> anyhow::Result<Option<TreeItem>> {
+        self.inner.find(repo, tree, path, rules, indexed)
     }
     fn read_blob(&self, repo: &RepoInfo, oid: &str) -> anyhow::Result<Option<Vec<u8>>> {
         if repo.id == self.read_fails {
@@ -1927,8 +2006,17 @@ impl TreeSource for FailingTrees {
         }
         self.inner.read_blob(repo, oid)
     }
-    fn contains(&self, repo: &RepoInfo, commit: &str, tips: &[&str]) -> anyhow::Result<Vec<bool>> {
-        self.inner.contains(repo, commit, tips)
+    fn contains(
+        &self,
+        repo: &RepoInfo,
+        commit: &str,
+        tips: &[&str],
+        cancel: &lanternfish_server::admission::CancelToken,
+    ) -> anyhow::Result<Vec<Option<bool>>> {
+        if self.walk_stops {
+            return Ok(vec![None; tips.len()]);
+        }
+        self.inner.contains(repo, commit, tips, cancel)
     }
 }
 
@@ -2016,6 +2104,116 @@ fn a_failing_tree_listing_is_a_disclosed_shortfall() {
         vec![("fixtures/edge".to_string(), "refs/heads/main".to_string())],
         "{env}"
     );
+}
+
+/// A tree too large to list is a `budget` entry for its ref: the other
+/// repositories are answered as before, and a call for one known path of
+/// that ref is answered in full.
+#[test]
+fn a_tree_too_large_to_list_is_disclosed_and_stops_nothing_else() {
+    const BIG: &str = "fixtures/vendorer";
+    let f = fixture();
+    let plain = all_visible(&f.full.snap);
+    let capped = Core::with_config(
+        Arc::new(StaticSource::new(f.full.snap.clone())),
+        Arc::new(AllVisible::new(clock().now())),
+        clock(),
+        CoreConfig {
+            trees: Some(Arc::new(FailingTrees {
+                too_large: BIG,
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    );
+    // Without the snapshot tokens, which are each core's own.
+    let run = |c: &Core, tool: &str, a: &Value| {
+        let v = call(c, "alice", tool, a);
+        match v["ok"]["snapshot"].as_str() {
+            Some(s) => serde_json::from_str(&v.to_string().replace(s, "S")).unwrap(),
+            None => v,
+        }
+    };
+    let both = |tool: &str, a: &Value| {
+        let want = run(&plain, tool, a);
+        let got = run(&capped, tool, a);
+        (want, got)
+    };
+    let of_big = |v: &Value| v["repo"] == json!(BIG);
+    let glob = both("glob", &json!({"pattern": "**", "scope": {"repos": [BIG]}})).0;
+    let path = ok(&glob)["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == json!("file"))
+        .expect("a file")["path"]
+        .clone();
+
+    // Over several repositories.
+    let source = json!({"file": {"repo": "fixtures/alpha", "path": "src/http_client.go"}});
+    for (tool, a) in [
+        ("glob", json!({"pattern": "**/*.go"})),
+        ("where_else", json!({"target": source})),
+    ] {
+        let (want, got) = both(tool, &a);
+        let (want, env) = (ok(&want), ok(&got));
+        // `where_else` has its rows one level down.
+        let rows = |v: &Value| match &v["results"] {
+            Value::Object(o) => o["occurrences"].clone(),
+            r => r.clone(),
+        };
+        let all = rows(want);
+        let rest: Vec<&Value> = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| !of_big(r))
+            .collect();
+        assert!(!rest.is_empty(), "{tool}: {want}");
+        assert!(rest.len() < all.as_array().unwrap().len(), "{tool}: {want}");
+        assert_eq!(json!(rest), rows(env), "{tool}: {env}");
+        assert_eq!(env["complete"], json!(false), "{tool}: {env}");
+        let refs = entries_of(env, "budget");
+        assert!(!refs.is_empty(), "{tool}: {env}");
+        assert!(refs.iter().all(|(r, _)| r == BIG), "{tool}: {env}");
+    }
+
+    // A search has all its rows, for they are not from the listing; the
+    // files it cannot read are, so the ref is not known to be complete.
+    let (want, got) = both(
+        "search_code",
+        &json!({"query": "func", "refs": ["refs/**"], "k": null, "scope": {"path": "**"}}),
+    );
+    let (want, env) = (ok(&want), ok(&got));
+    assert_eq!(want["results"], env["results"]);
+    assert!(entries_of(want, "budget").is_empty(), "{want}");
+    assert_eq!(env["complete"], json!(false), "{env}");
+    let refs = entries_of(env, "budget");
+    assert!(!refs.is_empty(), "{env}");
+    assert!(refs.iter().all(|(r, _)| r == BIG), "{env}");
+
+    // The listing itself.
+    let (_, got) = both("list_tree", &json!({"repo": BIG}));
+    let env = ok(&got);
+    assert_eq!(env["complete"], json!(false), "{env}");
+    assert_eq!(entries_of(env, "budget").len(), 1, "{env}");
+    let (want, got) = both("list_tree", &json!({"repo": BIG, "path": "no/such"}));
+    assert_eq!(want, got);
+
+    // One path, there or not.
+    for path in [path, json!("no/such.go")] {
+        for (tool, a) in [
+            ("read_file", json!({"repo": BIG, "path": path})),
+            (
+                "where_else",
+                json!({"target": {"file": {"repo": BIG, "path": path}},
+                    "scope": {"repos": ["fixtures/alpha"]}}),
+            ),
+        ] {
+            let (want, got) = both(tool, &a);
+            assert_eq!(want, got, "{tool} {a}");
+        }
+    }
 }
 
 /// R107 (review M2): every cursor page reports the `non_utf8_path` entry
@@ -2402,6 +2600,110 @@ fn a_wildcard_glob_counts_a_double_byte_path() {
     assert!(repos("unknown").contains(&"h/raw".to_string()), "{env}");
 }
 
+/// One path is read by itself: no listing of the whole tree is made for
+/// it, or waited for.
+#[test]
+fn a_path_is_read_without_listing_its_tree() {
+    const REPO: &str = "fixtures/alpha";
+    let f = fixture();
+    let plain = all_visible(&f.full.snap);
+    let unlisted = Core::with_config(
+        Arc::new(StaticSource::new(f.full.snap.clone())),
+        Arc::new(AllVisible::new(clock().now())),
+        clock(),
+        CoreConfig {
+            trees: Some(Arc::new(FailingTrees {
+                list_fails: REPO,
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    );
+    let at = json!({"repo": REPO, "path": "src/http_client.go"});
+    for (tool, a) in [
+        ("read_file", at.clone()),
+        ("read_file", json!({"repo": REPO, "path": "src/none.go"})),
+        ("read_file", json!({"repo": REPO, "path": "src"})),
+        (
+            "where_else",
+            json!({"target": {"file": at}, "scope": {"repos": ["fixtures/vendorer"]}}),
+        ),
+        (
+            "search_code",
+            json!({"query": "func", "scope": {"repos": [REPO]}, "context": 2}),
+        ),
+    ] {
+        let mut v = [&plain, &unlisted].map(|c| call(c, "alice", tool, &a));
+        for v in &mut v {
+            if let Some(o) = v["ok"].as_object_mut() {
+                o.remove("snapshot");
+                o.remove("cursor");
+            }
+            v["text"] = Value::Null;
+        }
+        assert_eq!(v[0], v[1], "{tool} {a}");
+    }
+}
+
+/// `glob` stops at the listing budget and at the time budget, as the other
+/// tools do: the refs not listed are named, those before them answered.
+#[test]
+fn a_glob_over_many_trees_is_cut_and_says_so() {
+    let f = fixture();
+    let a = json!({"pattern": "**", "refs": ["refs/**"], "k": 1000});
+    let whole = call(&all_visible(&f.full.snap), "alice", "glob", &a);
+    let whole = ok(&whole);
+    let all = whole["results"].as_array().unwrap();
+    assert_eq!(entries_of(whole, "budget"), vec![], "{whole}");
+    let ref_of = |r: &Value| {
+        let s = |k: &str| r[k].as_str().unwrap().to_string();
+        (s("repo"), s("ref"))
+    };
+    let mut refs: Vec<(String, String)> = all.iter().map(ref_of).collect();
+    refs.dedup();
+    assert!(refs.is_sorted() && refs.len() > 4, "{refs:?}");
+
+    let check = |v: &Value, why: &str| {
+        let env = ok(v);
+        assert_eq!(env["complete"], json!(false), "{env}");
+        assert_eq!(env["truncation_reason"]["kind"], "budget", "{env}");
+        let cut = entries_of(env, "budget");
+        let kept = refs.len() - cut.len();
+        assert_eq!(cut, refs[kept..], "{env}");
+        assert!(env.to_string().contains(why), "{env}");
+        let rows: Vec<&Value> = all
+            .iter()
+            .filter(|r| refs[..kept].contains(&ref_of(r)))
+            .collect();
+        assert_eq!(env["results"], json!(rows), "{env}");
+        kept
+    };
+    // Trees are charged by their entries, a tree of two refs once.
+    let budget = |listing_entries: u64| {
+        let b = Budgets {
+            listing_entries,
+            ..Budgets::default()
+        };
+        let c = core(&f.full.snap, Arc::new(AllVisible::new(clock().now())), b);
+        call(&c, "alice", "glob", &a)
+    };
+    assert_eq!(check(&budget(1), "listing budget"), 0);
+    let some = check(&budget(20), "listing budget");
+    assert!(0 < some && some < refs.len(), "{some}");
+    assert_eq!(ok(&budget(4_000_000))["results"], whole["results"]);
+
+    let c = all_visible(&f.full.snap);
+    let user = Principal::user("alice");
+    let run = |stop: CancelToken| tools::call(&c, &user, "glob", &a, stop);
+    let late = run(CancelToken::deadline_after_checks(3)).unwrap();
+    let kept = check(&json!({"ok": late.structured}), "time budget");
+    assert!(0 < kept && kept < refs.len(), "{kept}");
+    let stop = CancelToken::new();
+    stop.cancel();
+    let e = run(stop).unwrap_err().to_json();
+    assert_eq!(e["error"]["code"], "cancelled", "{e}");
+}
+
 /// `glob` cut by `k` and then by the response size names both.
 #[test]
 fn glob_names_the_k_cut_under_a_cap_cut() {
@@ -2429,6 +2731,25 @@ fn glob_names_the_k_cut_under_a_cap_cut() {
         !hint.contains("lower k") && !hint.contains("raise k"),
         "{hint}"
     );
+    // The listing budget, then `k`, then the size: each is named.
+    let short = |response_bytes, k: usize| {
+        let b = Budgets {
+            listing_entries: 20,
+            response_bytes,
+            ..Budgets::default()
+        };
+        let c = core(&f.full.snap, Arc::new(AllVisible::new(clock().now())), b);
+        let a = json!({"pattern": "**", "refs": ["refs/**"], "k": k});
+        let v = call(&c, "alice", "glob", &a);
+        let t = ok(&v)["truncation_reason"].clone();
+        assert_ne!(entries_of(ok(&v), "budget"), vec![], "{v}");
+        (t["kind"].clone(), t["also"].clone())
+    };
+    let named = |kind: &str, also: Value| (json!(kind), also);
+    assert_eq!(short(256 << 10, 1000), named("budget", Value::Null));
+    assert_eq!(short(256 << 10, 5), named("budget", json!(["k_limit"])));
+    assert_eq!(short(400, 1000), named("cap", json!(["budget"])));
+    assert_eq!(short(400, 5), named("cap", json!(["k_limit", "budget"])));
     // One cut: no `also`.
     let v = call(&c(256 << 10), "alice", "glob", &a);
     assert_eq!(ok(&v)["truncation_reason"]["kind"], "k_limit", "{v}");

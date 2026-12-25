@@ -82,6 +82,7 @@ pub fn select(
 ) -> Result<SearchOutcome, ToolError> {
     let in_scope: BTreeSet<RefHandle> = scope.refs().iter().copied().collect();
     let mut out = SearchOutcome {
+        tally: Vec::new(),
         groups: Vec::new(),
         complete: true,
         truncation: None,
@@ -90,8 +91,10 @@ pub fn select(
         repo_capped: false,
         stats: SearchStats::default(),
         timed_out: false,
+        no_room: false,
         past_k: false,
         verified: Vec::new(),
+        taken: Default::default(),
     };
     let mut keyed: Vec<(Key, Group)> = Vec::with_capacity(found.groups.len());
     for g in found.groups {

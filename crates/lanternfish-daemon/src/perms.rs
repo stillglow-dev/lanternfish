@@ -199,11 +199,18 @@ struct Mem {
 #[derive(Debug, Default)]
 pub struct MemPermStore {
     m: Mutex<Mem>,
+    /// What it answers as its version; none until a test sets one.
+    version: Mutex<Option<i64>>,
 }
 
 impl MemPermStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The refs are at version `v` until told otherwise, whatever changes.
+    pub fn at_version(&self, v: Option<i64>) {
+        *self.version.lock().unwrap_or_else(|e| e.into_inner()) = v;
     }
 
     fn edit<T>(&self, f: impl FnOnce(&mut Mem) -> T) -> T {
@@ -725,7 +732,7 @@ impl PermFactsSource for MemPermStore {
             .clone())
     }
     fn ref_state_version(&self) -> Result<Option<i64>> {
-        Ok(None)
+        Ok(*self.version.lock().unwrap_or_else(|e| e.into_inner()))
     }
     fn tip_left_at(&self, q: &[(RepoKey, String, String)]) -> Result<Vec<Option<UnixMillis>>> {
         let m = self.m.lock().unwrap_or_else(|e| e.into_inner());

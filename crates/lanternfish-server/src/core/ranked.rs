@@ -3,10 +3,11 @@
 //! the best k + 1 **cap survivors** (each repo's N best groups).
 //!
 //! Every verified group is offered once. The global set holds at most
-//! k + 1 groups (exhaustive: every survivor), so memory is bounded by k,
-//! not by the number of matches; a group's text is built only when it
-//! enters the global set. Per repo, only the `(score, key)` of its N best
-//! groups and a count of its verified groups are kept.
+//! k + 1 groups (exhaustive: every survivor that fits in the byte budget,
+//! [`Held`]), so memory is bounded by k, not by the number of matches; a
+//! group's text is built only when it enters the global set. Per repo, only
+//! the `(score, key)` of its N best groups and a count of its verified
+//! groups are kept.
 //!
 //! The global set is exactly the best k + 1 survivors at every step. A
 //! repo's set pushes a survivor out only for a better group of the same
@@ -17,38 +18,44 @@
 //! comes back.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
+use super::held::{Bytes, Held};
+use super::room::Taken;
 use super::{Group, Key};
+use crate::snapshot::DocId;
 
 /// The rank order of a group: score descending, then canonical key.
 pub(super) type RankKey = (Reverse<u64>, Key);
 
 /// Phase A's selector.
-pub(super) struct Ranked {
-    /// k + 1, or `None` (exhaustive).
-    target: Option<usize>,
+pub(super) struct Ranked<'a> {
     /// `per_repo_limit`.
     n: Option<usize>,
     /// Repo → (verified groups, its N best rank keys).
     per_repo: HashMap<u32, (u64, BTreeSet<RankKey>)>,
-    /// The best `target` survivors.
-    global: BTreeMap<RankKey, Group>,
+    /// The best k + 1 survivors (exhaustive: all).
+    global: Held<'a, RankKey>,
 }
 
-impl Ranked {
-    pub(super) fn new(k: Option<usize>, per_repo_limit: Option<usize>) -> Self {
+impl<'a> Ranked<'a> {
+    pub(super) fn new(k: Option<usize>, per_repo_limit: Option<usize>, bytes: Bytes<'a>) -> Self {
         Ranked {
-            target: k.map(|k| k + 1),
             n: per_repo_limit,
             per_repo: HashMap::new(),
-            global: BTreeMap::new(),
+            global: Held::new(k.map(|k| k + 1), bytes),
         }
     }
 
-    /// Offer a verified group of `repo`; `make` builds it (with its text)
-    /// only if it enters the global set.
-    pub(super) fn offer(&mut self, repo: u32, rk: RankKey, make: impl FnOnce() -> Group) {
+    /// Offer a verified group of `repo`, of document `doc`; `make` builds
+    /// it (with its text) only if it enters the global set.
+    pub(super) fn offer(
+        &mut self,
+        repo: u32,
+        rk: RankKey,
+        doc: DocId,
+        make: impl FnOnce() -> Group,
+    ) {
         if let Some(n) = self.n {
             let (count, best) = self.per_repo.entry(repo).or_default();
             *count += 1;
@@ -62,21 +69,7 @@ impl Ranked {
                 self.global.remove(&out);
             }
         }
-        if let Some(t) = self.target
-            && self.global.len() >= t
-            && self
-                .global
-                .last_key_value()
-                .is_some_and(|(last, _)| rk > *last)
-        {
-            return;
-        }
-        self.global.insert(rk, make());
-        if let Some(t) = self.target
-            && self.global.len() > t
-        {
-            self.global.pop_last();
-        }
+        self.global.insert(rk, doc, make);
     }
 
     /// Repos with more than N verified groups (`repo_cap`).
@@ -88,8 +81,13 @@ impl Ranked {
             .map(|(r, _)| *r)
     }
 
-    /// The held groups in rank order.
-    pub(super) fn into_groups(self) -> Vec<Group> {
-        self.global.into_values().collect()
+    /// The survivors that are held.
+    pub(super) fn held(&self) -> &Held<'a, RankKey> {
+        &self.global
+    }
+
+    /// The held groups in rank order, and the shared room they take.
+    pub(super) fn into_groups(self) -> (Vec<Group>, Taken) {
+        self.global.into_groups()
     }
 }

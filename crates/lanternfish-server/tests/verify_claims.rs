@@ -742,6 +742,25 @@ fn hidden_and_absent_targets_answer_alike() {
     assert_eq!(normalize(&[a]), normalize(&[d]));
 }
 
+/// A cite can name any line that matches, not only the first one.
+#[test]
+fn a_cite_may_name_a_later_matching_line() {
+    let files = vec![("f.txt", "needle\nplain\nneedle\n".to_string())];
+    let (_dir, side) = local_side(vec![("h/r", "main", vec![("main", files)])], "g.db");
+    let core = open_core(&side);
+    for (line, want) in [
+        (1, "ok"),
+        (2, "not_evidence"),
+        (3, "ok"),
+        (4, "not_evidence"),
+    ] {
+        let c = claim("h/r", "contains", json!({"query": "needle"}));
+        let c = with_cite(c, &format!("h/r@main:f.txt#L{line}"));
+        let a = answer(&core, &Principal::user("alice"), &json!({"claims": [c]}));
+        assert_eq!(result(&a)["cite_check"], json!(want), "line {line}: {a}");
+    }
+}
+
 #[test]
 fn verdicts_for_an_unrestricted_principal() {
     let f = fixture();

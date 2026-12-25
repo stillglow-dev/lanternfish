@@ -7,7 +7,7 @@ use super::html::{self, AssetPaths, Html};
 use super::url::{decode_query, link};
 use super::view::{
     Envelope, OrderV, PatchCut, PersonV, ToolErr, honesty_panel, honesty_panel_with_cuts,
-    lossy_note, patch_cut_note, person_error, status_of,
+    lossy_note, patch_cut_note, path_cut_note, person_error, status_of,
 };
 use super::{UiState, page, require_session, run_timed, timed};
 use crate::core::looks_like_commit;
@@ -129,6 +129,10 @@ struct List {
 struct Row {
     commit: String,
     parents: Vec<String>,
+    #[serde(default)]
+    parent_count: Option<u64>,
+    #[serde(default)]
+    parents_cut: bool,
     subject: String,
     #[serde(default)]
     subject_cut: bool,
@@ -142,6 +146,10 @@ struct Detail {
     repo: String,
     commit: String,
     parents: Vec<String>,
+    #[serde(default)]
+    parent_count: Option<u64>,
+    #[serde(default)]
+    parents_cut: bool,
     author: PersonV,
     committer: PersonV,
     message: String,
@@ -158,6 +166,8 @@ struct Detail {
 #[serde(deny_unknown_fields)]
 struct Change {
     path: String,
+    #[serde(default)]
+    path_cut: bool,
     status: String,
     kind: String,
     old_mode: Option<String>,
@@ -197,6 +207,18 @@ pub(super) fn commit_link(h: &mut Html, repo: &str, id: &str) {
         .raw(">");
     commit_id(h, id);
     h.raw("</a>");
+}
+
+/// The sentence of a commit whose parents the tool cut: how many it has,
+/// and how many the answer names.
+fn parents_note(h: &mut Html, cut: bool, total: Option<u64>, named: usize) {
+    if cut {
+        h.raw("<p class=\"meta\">This commit has ")
+            .num(total.unwrap_or(0))
+            .raw(" parents; the server names only the first ")
+            .num(named as u64)
+            .raw(".</p>");
+    }
 }
 
 fn more(h: &mut Html, p: &Params<'_>, cursor: Option<&str>) {
@@ -263,7 +285,9 @@ fn list(h: &mut Html, p: &Params<'_>, v: Value) -> Option<()> {
             None => ref_fits(rf, &r.ref_name),
         }
         || r.commits.iter().any(|row| {
-            !looks_like_commit(&row.commit) || !row.parents.iter().all(|id| looks_like_commit(id))
+            row.parents_cut != row.parent_count.is_some()
+                || !looks_like_commit(&row.commit)
+                || !row.parents.iter().all(|id| looks_like_commit(id))
         })
     {
         return None;
@@ -307,7 +331,9 @@ fn list(h: &mut Html, p: &Params<'_>, v: Value) -> Option<()> {
         person(h, &row.author);
         h.raw("</p><p>Committed ")
             .text(&super::view::utc(row.committer.time))
-            .raw("</p></article>");
+            .raw("</p>");
+        parents_note(h, row.parents_cut, row.parent_count, row.parents.len());
+        h.raw("</article>");
     }
     list_pages(
         h,
@@ -355,6 +381,7 @@ fn detail(h: &mut Html, p: &Params<'_>, v: Value) -> Option<()> {
         || e.cursor.is_some()
         || e.before.is_some()
         || r.diff_against != against
+        || r.parents_cut != r.parent_count.is_some()
         || !r.parents.iter().all(|id| looks_like_commit(id))
         || !looks_like_commit(&r.base)
         || r.parents.first().is_some_and(|id| *id != r.base)
@@ -389,6 +416,7 @@ fn detail(h: &mut Html, p: &Params<'_>, v: Value) -> Option<()> {
         }
         h.raw("</p>");
     }
+    parents_note(h, r.parents_cut, r.parent_count, r.parents.len());
     h.raw("<h2>Changed files</h2><p>Compared with ")
         .text(against)
         .raw(" ");
@@ -418,16 +446,14 @@ fn detail(h: &mut Html, p: &Params<'_>, v: Value) -> Option<()> {
         &cuts,
     );
     for c in &r.changes {
-        h.raw("<article><h3>")
-            .text(&c.path)
-            .raw("</h3><p>")
-            .text(&c.status)
-            .raw(" · ")
-            .text(&c.kind);
+        h.raw("<article><h3>").text(&c.path);
+        path_cut_note(h, c.path_cut);
+        h.raw("</h3><p>").text(&c.status).raw(" · ").text(&c.kind);
         // The file on the compare page against the first parent (R89). A
         // root commit's base is the empty tree, which the compare page
         // cannot name.
         if !r.parents.is_empty()
+            && !c.path_cut
             && let Some(href) = super::history::compare_file_href(repo, &r.base, id, &c.path)
         {
             h.raw(" · <a")

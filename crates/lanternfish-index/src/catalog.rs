@@ -944,8 +944,11 @@ impl<'a> CatalogView<'a> {
     }
 
     fn find(table: &[u8], a: u32, b: u32) -> Option<u32> {
-        let n = table.len() / TRIPLE_LEN;
-        let (mut lo, mut hi) = (0usize, n);
+        Self::find_in(table, 0..table.len() / TRIPLE_LEN, a, b)
+    }
+
+    fn find_in(table: &[u8], at: Range<usize>, a: u32, b: u32) -> Option<u32> {
+        let (mut lo, mut hi) = (at.start, at.end);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let at = mid * TRIPLE_LEN;
@@ -967,6 +970,29 @@ impl<'a> CatalogView<'a> {
     /// The path id of file `name` inside `dir`.
     pub fn file(&self, dir: u32, name: u32) -> Option<u32> {
         Self::find(self.files, dir, name)
+    }
+
+    /// The part of the file table that holds the files of `dir`.
+    pub(crate) fn files_of(&self, dir: u32) -> Range<usize> {
+        // The first record at or past `(dir, 0)`.
+        let first = |dir: u32| {
+            let (mut lo, mut hi) = (0usize, self.files.len() / TRIPLE_LEN);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if u32_at(self.files, mid * TRIPLE_LEN) < dir {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        };
+        first(dir)..first(dir.saturating_add(1))
+    }
+
+    /// [`CatalogView::file`] within `at` ([`CatalogView::files_of`]).
+    pub(crate) fn file_in(&self, at: Range<usize>, dir: u32, name: u32) -> Option<u32> {
+        Self::find_in(self.files, at, dir, name)
     }
 
     /// Upward links.
@@ -1058,19 +1084,24 @@ impl Upward {
         Ok(up)
     }
 
-    fn doc_parents(&self, doc: u32) -> &[(u32, u32)] {
+    /// Number of docs.
+    pub(crate) fn n_docs(&self) -> u32 {
+        (self.doc_at.len() - 1) as u32
+    }
+
+    pub(crate) fn doc_parents(&self, doc: u32) -> &[(u32, u32)] {
         let a = self.doc_at[doc as usize] as usize;
         let b = self.doc_at[doc as usize + 1] as usize;
         &self.doc_parents[a..b]
     }
 
-    fn node_parents(&self, node: u32) -> &[(u32, u32)] {
+    pub(crate) fn node_parents(&self, node: u32) -> &[(u32, u32)] {
         let a = self.node_at[node as usize] as usize;
         let b = self.node_at[node as usize + 1] as usize;
         &self.node_parents[a..b]
     }
 
-    fn root_refs(&self, node: u32) -> &[u32] {
+    pub(crate) fn root_refs(&self, node: u32) -> &[u32] {
         let a = self.root_at[node as usize] as usize;
         let b = self.root_at[node as usize + 1] as usize;
         &self.root_refs[a..b]

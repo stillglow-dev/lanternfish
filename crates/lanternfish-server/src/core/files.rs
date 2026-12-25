@@ -9,9 +9,10 @@ use lanternfish_core::EntryMode;
 use roaring::RoaringBitmap;
 
 use super::{Ctx, Fail, RepoHandle, Scope, SearchStats};
-use crate::admission::Class;
+use crate::admission::{CancelToken, Class};
 use crate::alt::BackendPlan;
 use crate::error::{ErrorCode, ToolError};
+use crate::meta::{SkipScope, Skipped};
 use crate::program::Program;
 use crate::trees::{ItemKind, ItemVerdict, TreeItem, TreeListing, verdict_of};
 use crate::visibility::RefHandle;
@@ -34,6 +35,9 @@ pub struct Explained {
     pub atoms: Vec<AtomPlan>,
     /// `candidate_docs` and `candidate_bytes` over V; nothing verified.
     pub stats: SearchStats,
+    /// The time budget ran out before every candidate was counted: a
+    /// `budget` entry for each ref that has places left.
+    pub skipped: Vec<Skipped>,
 }
 
 pub(crate) fn not_text(reason: &'static str, path: &str) -> ToolError {
@@ -83,8 +87,11 @@ impl Ctx {
         repo.default_ref == Some(rf.id())
     }
 
-    /// The classified listing of `rf`'s pinned root tree (§5.4).
-    pub fn tree(&self, rf: &RefHandle) -> Result<Arc<TreeListing>, ToolError> {
+    /// The classified listing of `rf`'s pinned root tree (§5.4); `None`
+    /// when it is over a bound of listings ([`crate::trees::not_listed`]),
+    /// which a tool discloses for this ref ([`Ctx::not_listed_skip`]) and
+    /// goes on.
+    pub fn listing(&self, rf: &RefHandle) -> Result<Option<Arc<TreeListing>>, ToolError> {
         self.own(rf)?;
         let r = &self.snap.refs()[rf.id() as usize];
         let repo = &self.snap.repos()[r.repo as usize];
@@ -93,7 +100,58 @@ impl Ctx {
         let indexed = |p: &str| snap.lookup(id, p).ok().flatten().is_some();
         self.trees
             .list(repo, &r.root_tree, snap.content_rules(), &indexed)
-            .map_err(|_| crate::oplog::internal_at("files.list", "mirror_read"))
+            .map(Some)
+            .or_else(|e| {
+                if crate::trees::not_listed(&e) {
+                    let cause = crate::oplog::Cause::kind("git_limit");
+                    crate::oplog::internal_cause("files.list", cause);
+                    return Ok(None);
+                }
+                Err(crate::oplog::internal_at("files.list", "mirror_read"))
+            })
+    }
+
+    /// [`Ctx::listing`] where a missing one is a failure (the alternative
+    /// backends, which answer for all refs or not at all).
+    pub fn tree(&self, rf: &RefHandle) -> Result<Arc<TreeListing>, ToolError> {
+        self.listing(rf)?
+            .ok_or_else(|| crate::oplog::internal_at("files.list", "git_limit"))
+    }
+
+    /// The item at `path` of `rf`'s tree. The tree is not listed for it:
+    /// that can take long, or be too much. Its verdict can be
+    /// `unclassified` if there is a listing already;
+    /// [`Ctx::file_content`] looks into such a file itself.
+    pub fn item(&self, rf: &RefHandle, path: &str) -> Result<Option<TreeItem>, ToolError> {
+        self.own(rf)?;
+        let r = &self.snap.refs()[rf.id() as usize];
+        let repo = &self.snap.repos()[r.repo as usize];
+        let snap = self.snap.as_ref();
+        if let Some(t) = self.trees.listed(repo, &r.root_tree, snap.content_rules()) {
+            return Ok(t.get(path).cloned());
+        }
+        let indexed = |p: &str| snap.lookup(rf.id(), p).ok().flatten().is_some();
+        match self
+            .trees
+            .find(repo, &r.root_tree, path, snap.content_rules(), &indexed)
+        {
+            Ok(i) => Ok(i),
+            Err(e) if crate::trees::not_listed(&e) => Ok(self.tree(rf)?.get(path).cloned()),
+            Err(_) => Err(crate::oplog::internal_at("files.find", "mirror_read")),
+        }
+    }
+
+    /// The `budget` entry of a ref whose tree was not listed.
+    pub fn not_listed_skip(&self, rf: &RefHandle, param: &'static str) -> Skipped {
+        let (repo, name) = self.ref_name(rf);
+        let at = SkipScope {
+            repo: Some(repo.to_string()),
+            ref_name: Some(name.to_string()),
+        };
+        let hint = "this ref has too many files to list, or the server was too busy; \
+                    read_file takes a path you know"
+            .to_string();
+        Skipped::new("budget", at, param, hint)
     }
 
     /// The `(repo, root tree)` of `rf` (a ref this `Ctx` resolved): refs
@@ -274,14 +332,16 @@ impl Ctx {
     /// For each of `refs` (visible refs of one repo), whether its pinned
     /// tip contains `commit` (full hex of the repo's algorithm, already
     /// canonicalized). "Absent", "exists only through a private fork's
-    /// objects" and "not an ancestor" all answer `false`; a git failure is
-    /// `internal`, never `false` (§4.3).
+    /// objects" and "not an ancestor" all answer the same; a git failure is
+    /// `internal`, never `false` (§4.3). `None`: not settled, because the
+    /// history was too much to walk; the caller says so.
     pub fn refs_containing(
         &self,
         refs: &[RefHandle],
         commit: &str,
-    ) -> Result<Vec<bool>, ToolError> {
-        let mut out = vec![false; refs.len()];
+        cancel: &CancelToken,
+    ) -> Result<Vec<Option<bool>>, ToolError> {
+        let mut out = vec![Some(false); refs.len()];
         let mut repo = None;
         let mut probe = Vec::new();
         for (i, rf) in refs.iter().enumerate() {
@@ -295,7 +355,7 @@ impl Ctx {
                 Some(_) => {}
             }
             if r.commit == commit {
-                out[i] = true;
+                out[i] = Some(true);
             } else {
                 probe.push((i, r.commit.as_str()));
             }
@@ -311,7 +371,7 @@ impl Ctx {
         let tips: Vec<&str> = probe.iter().map(|(_, t)| *t).collect();
         let got = self
             .trees
-            .contains(&self.snap.repos()[repo as usize], commit, &tips)
+            .contains(&self.snap.repos()[repo as usize], commit, &tips, cancel)
             .map_err(|_| crate::oplog::internal_at("files.contains", "mirror_read"))?;
         if got.len() != tips.len() {
             return Err(crate::oplog::internal_at("files.contains", "mirror_read"));
@@ -340,7 +400,13 @@ impl Ctx {
 
     /// Plan a program over `scope` without verifying anything: per-atom
     /// plans and post-ACL candidate counters (`explain_query`).
-    pub fn explain(&self, prog: &Program, scope: &Scope) -> Result<Explained, ToolError> {
+    pub fn explain(
+        &self,
+        prog: &Program,
+        scope: &Scope,
+        class: Class,
+        cancel: &CancelToken,
+    ) -> Result<Explained, ToolError> {
         if scope.ctx != self.nonce || scope.refs.iter().any(|h| !self.view.contains(h.id())) {
             return Err(crate::oplog::internal_at("files.plan", "invariant"));
         }
@@ -351,6 +417,7 @@ impl Ctx {
         }
         let refs: RoaringBitmap = scope.refs.iter().map(RefHandle::id).collect();
         let mut stats = SearchStats::default();
+        let mut skipped = Vec::new();
         let atoms = if refs.is_empty() {
             prog.atoms()
                 .iter()
@@ -358,8 +425,11 @@ impl Ctx {
                 .collect::<anyhow::Result<Vec<_>>>()
                 .map_err(|_| crate::oplog::internal_at("files.plan", "index_read"))?
         } else {
-            match self.candidates(prog, &refs, &mut stats, false) {
-                Ok(c) => c.plans,
+            match self.explain_candidates(prog, &refs, class, cancel, &mut stats) {
+                Ok((plans, left)) => {
+                    skipped = left;
+                    plans
+                }
                 Err(Fail::Tool(e)) => return Err(e),
                 Err(Fail::Internal) => return Err(ToolError::internal()),
             }
@@ -373,6 +443,7 @@ impl Ctx {
                 })
                 .collect(),
             stats,
+            skipped,
         })
     }
 }

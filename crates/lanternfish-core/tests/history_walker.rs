@@ -292,7 +292,7 @@ fn walker_reads_the_fixture() {
     assert_eq!(bl.lines.len(), 10);
     assert_eq!(bl.lines[1].text, b"line 31 token31");
     assert_eq!(bl.lines[1].commit.as_str(), f.id("c31"));
-    assert_eq!(bl.lines[1].orig_path, b"src/a.rs");
+    assert_eq!(bl.lines[1].orig_path[..], b"src/a.rs"[..]);
     let c31 = &bl.commits[&oid(f.id("c31"))];
     assert_eq!(c31.author.name, "Bob Example");
     assert_eq!(c31.author.email, "bob@example.com");
@@ -1064,6 +1064,33 @@ fn history_usable_deadline_equals_absent() {
     assert_eq!(absent, Ok(false));
     assert_eq!(ask(f.id("hidden")), absent);
     assert_eq!(ask("not-an-id"), absent);
+}
+
+/// A history command that runs out of memory is a budget, not a broken
+/// mirror; and it has a memory limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn history_commands_have_a_memory_limit_and_say_when_it_is_reached() {
+    let d = tempfile::tempdir().unwrap();
+    let f = build(&d.path().join("r"), Hidden::Base);
+    let log = d.path().join("limits");
+    let (fake, _) = fake_git(
+        d.path(),
+        &format!(
+            "case \" $* \" in *\" cat-file \"*) sleep 0.5; ulimit -H -d >> '{}'; \
+             echo 'fatal: Out of memory, malloc failed' >&2; exit 128 ;; esac\n\
+             exec '{}' \"$@\"",
+            log.display(),
+            git_binary().display()
+        ),
+    );
+    let w = HistoryWalker::new(&f.git_dir, Limits::new(Duration::from_secs(60), GIB))
+        .with_git_binary(&fake);
+    let r = w.usable(&f.main, &[oid(&f.main)]);
+    assert_eq!(r, Err(HistoryError::OutputCap));
+    let limit = lanternfish_core::git::child::ChildLimits::REQUEST.memory >> 10;
+    let seen = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(seen.trim(), limit.to_string());
 }
 
 /// A git that appends its stderr to `log` and is otherwise the real one.

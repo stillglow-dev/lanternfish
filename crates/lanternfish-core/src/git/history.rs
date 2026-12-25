@@ -56,6 +56,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::blob::HashAlgo;
+use crate::git::child::{self, ChildLimits};
 use crate::git::{TreeEntry, git_binary, git_cmd_at, parse_ls_tree};
 use crate::skip::EntryMode;
 
@@ -163,8 +164,8 @@ pub enum HistoryError {
     Unavailable,
     /// The call's deadline passed; the git process was killed and reaped.
     Deadline,
-    /// A git command's output passed the byte cap; it was killed and
-    /// reaped.
+    /// A git command's output passed the byte cap and it was killed and
+    /// reaped, or it reached its memory limit.
     OutputCap,
     /// An argument is malformed: an id that is not full lowercase hex of
     /// the repository's hash, an empty or NUL-bearing path, a bad range.
@@ -522,8 +523,9 @@ pub struct BlameLine {
     pub orig_line: u32,
     /// Line number in the blamed version, 1-based.
     pub final_line: u32,
-    /// The file's path in that commit.
-    pub orig_path: Vec<u8>,
+    /// The file's path in that commit, shared by the commit's lines: git
+    /// names it once, and nothing bounds its length.
+    pub orig_path: Arc<[u8]>,
     /// The line's bytes, without its newline.
     pub text: Vec<u8>,
 }
@@ -1153,6 +1155,11 @@ impl HistoryWalker {
                 return Err(HistoryError::Transient);
             }
         };
+        if let Err(e) = child::limit_memory(&child, ChildLimits::REQUEST.memory) {
+            kill_reap(&mut child);
+            self.log(|| format!("history: limit the memory of git {sub}: {e}"));
+            return Err(HistoryError::Transient);
+        }
         let writer = match (stdin, child.stdin.take()) {
             (Some(data), Some(mut w)) => Some(std::thread::spawn(move || {
                 // A write error (the child exited or was killed) is not
@@ -1247,7 +1254,9 @@ impl HistoryWalker {
     /// spawn) is still there is [`HistoryError::Unavailable`] (a missing
     /// object, a broken pack: this mirror cannot serve this history); git
     /// killed by a signal, or the mirror gone or replaced meanwhile, is
-    /// [`HistoryError::Transient`].
+    /// [`HistoryError::Transient`]. Only git's own word that it is out of
+    /// memory ([`ChildLimits::REQUEST`]) is read from stderr: that is
+    /// [`HistoryError::OutputCap`], a budget and not a broken mirror.
     fn run(&self, algo: HashAlgo, args: Vec<OsString>, stdin: Option<Vec<u8>>) -> HResult<Vec<u8>> {
         let sub = args[0].to_string_lossy().into_owned();
         let out = self.exec(algo, args, stdin)?;
@@ -1261,7 +1270,9 @@ impl HistoryWalker {
                     String::from_utf8_lossy(&out.stderr).trim()
                 )
             });
-            if out.status.code().is_some() && mirror_id(&self.git_dir) == Some(out.mirror) {
+            if child::says_out_of_memory(&out.stderr) {
+                Err(HistoryError::OutputCap)
+            } else if out.status.code().is_some() && mirror_id(&self.git_dir) == Some(out.mirror) {
                 Err(HistoryError::Unavailable)
             } else {
                 Err(HistoryError::Transient)
@@ -2340,7 +2351,7 @@ fn parse_porcelain(out: &[u8]) -> Option<Porcelain> {
     let mut blame = Porcelain::default();
     // A commit's later groups repeat only the header line: their path is
     // the one its previous group named.
-    let mut last_path: BTreeMap<Oid, Vec<u8>> = BTreeMap::new();
+    let mut last_path: BTreeMap<Oid, Arc<[u8]>> = BTreeMap::new();
     let mut lines = out.split(|&b| b == b'\n').peekable();
     while let Some(h) = lines.next() {
         if h.is_empty() && lines.peek().is_none() {
@@ -2373,7 +2384,7 @@ fn parse_porcelain(out: &[u8]) -> Option<Porcelain> {
                 None => (l, &b""[..]),
             };
             match k {
-                b"filename" => orig_path = Some(unquote_c(v)?),
+                b"filename" => orig_path = Some(unquote_c(v)?.into()),
                 _ if !first => {}
                 b"boundary" => info.0 = true,
                 b"previous" => {
@@ -2989,6 +3000,31 @@ mod tests {
         let (rows, sides, _) = run(30_000);
         assert_eq!(rows, ["c1"]);
         assert_eq!(sides, Some(MergeSides::Unknown));
+    }
+
+    /// Git runs under a memory limit. A diff stream that meets it is asked
+    /// for again, fewer edges at a time; one that meets it alone fails the
+    /// walk, and the shortfall stays disclosed.
+    #[test]
+    fn walk_splits_a_stream_that_is_out_of_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |l: &str| format!("a\n{l}\nc\n").into_bytes();
+        let (git_dir, ids) = mirror_of(dir.path(), &reverting_merge(file));
+        let run = |most: usize| {
+            let script = format!(
+                "in=$(cat)\nif [ $(printf '%s\\n' \"$in\" | wc -l) -gt {most} ]; then\n\
+                 echo 'fatal: Out of memory, malloc failed' >&2; exit 128; fi\n\
+                 printf '%s\\n' \"$in\" | \"$git\" \"$@\""
+            );
+            let git = git_that(dir.path(), "--always", &script);
+            let w = HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), 1 << 26))
+                .with_git_binary(&git);
+            let walk = w.line_walk(&ids[3], b"f", 2, 2, 10).unwrap();
+            (subjects(&walk), walk.merge_sides())
+        };
+        let all = vec!["c1".to_owned(), "c3".to_owned()];
+        assert_eq!(run(1), (all, Some(MergeSides::None)));
+        assert_eq!(run(0), (vec!["c1".to_owned()], Some(MergeSides::Unknown)));
     }
 
     /// The deadline holds between two edges of one stream, not only at a

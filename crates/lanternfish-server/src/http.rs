@@ -55,7 +55,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Bytes, HttpBody};
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -77,7 +77,7 @@ use crate::admission::CancelToken;
 use crate::core::Core;
 use crate::error::{ErrorCode, ToolError};
 use crate::identity::{self, IdentityInfo};
-use crate::principal::{Authenticator, Principal};
+use crate::principal::{Authenticator, Principal, PrincipalId};
 use crate::query_log::{Entry, LogOutcome, QueryLog, class_of};
 use crate::resource_meta::ResourceMetadata;
 use crate::tool_metrics::Outcome;
@@ -686,6 +686,64 @@ async fn tool_route(
     }
 }
 
+/// A reply, and the room it takes until it was sent.
+struct Sent(
+    Vec<u8>,
+    #[expect(dead_code, reason = "held until it is dropped")] crate::core::Taken,
+);
+
+impl AsRef<[u8]> for Sent {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Marks a response whose body counts already.
+#[derive(Clone, Copy)]
+struct Counted;
+
+/// `r`, a reply to `who`, counted against the memory all callers share
+/// until it was sent or the client is gone ([`crate::core::room`]),
+/// so what a client leaves unread is bounded. No room: `Err`, the refusal to send instead. A body of unknown length is passed
+/// as it is; no route here that answers with content sends one.
+pub(crate) async fn until_sent(
+    core: &Core,
+    who: &PrincipalId,
+    r: Response,
+) -> Result<Response, ToolError> {
+    if r.extensions().get::<Counted>().is_some() {
+        return Ok(r);
+    }
+    let bytes = match r.body().size_hint().exact() {
+        None | Some(0) => return Ok(r),
+        Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
+    };
+    let taken = core.take_reply(who, bytes).map_err(|_| {
+        core.tool_metrics().reply_refused();
+        crate::admission::reply_without_room()
+    })?;
+    let (parts, body) = r.into_parts();
+    let body = axum::body::to_bytes(body, bytes)
+        .await
+        .map_err(|_| crate::oplog::internal_at("http.reply", "body"))?;
+    // A copy of its own size: the buffer it was written to can be twice as
+    // large.
+    let body = Bytes::from_owner(Sent(body.to_vec(), taken));
+    Ok(Response::from_parts(parts, body.into()))
+}
+
+/// [`until_sent`] for every reply to an authenticated caller.
+async fn count_replies(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    let who = req.extensions().get::<Principal>().map(|p| p.id.clone());
+    let r = next.run(req).await;
+    match who {
+        Some(who) => until_sent(&st.core, &who, r)
+            .await
+            .unwrap_or_else(|e| tool_error_response(&e)),
+        None => r,
+    }
+}
+
 /// `POST /api/search` ([`zoekt_api`]).
 async fn api_search_route(State(st): State<AppState>, req: Request) -> Response {
     let Some(p) = req.extensions().get::<Principal>().cloned() else {
@@ -760,9 +818,13 @@ async fn api_search_route(State(st): State<AppState>, req: Request) -> Response 
                     header::CONTENT_TYPE,
                     HeaderValue::from_static("application/json"),
                 )],
-                r.body,
+                Bytes::from_owner(Sent(r.body, r.taken)),
             )
                 .into_response();
+            if status == StatusCode::OK {
+                // Counted before it was made.
+                resp.extensions_mut().insert(Counted);
+            }
             if status == StatusCode::TOO_MANY_REQUESTS {
                 resp.headers_mut()
                     .insert(header::RETRY_AFTER, retry_after());
@@ -1038,6 +1100,7 @@ pub fn router(core: Arc<Core>, auth: Arc<dyn Authenticator>, cfg: &HttpConfig) -
     }
     let hosts = HostAllowlist::of(cfg);
     let api = api
+        .layer(middleware::from_fn_with_state(st.clone(), count_replies))
         .layer(middleware::from_fn_with_state(st.clone(), authenticate))
         .layer(DefaultBodyLimit::max(cfg.max_body_bytes))
         .layer(middleware::from_fn_with_state(hosts.clone(), check_host))

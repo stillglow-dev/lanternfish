@@ -25,9 +25,10 @@ use lanternfish_index::SpikeEngine;
 use lanternfish_index::nav::NavBuild;
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
-use lanternfish_server::core::{Core, CoreConfig};
+use lanternfish_server::core::{Core, CoreConfig, RunOpts};
 use lanternfish_server::history::HistoryConfig;
 use lanternfish_server::principal::Principal;
+use lanternfish_server::search_code::{SearchCodeArgs, compile};
 use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
 use lanternfish_server::toolset::{ARMS, Arm, Toolset};
 use lanternfish_server::visibility::RefSetVisibility;
@@ -728,6 +729,178 @@ fn blame_says_an_old_path_was_altered() {
     assert!(t.contains("path not valid UTF-8"), "{t}");
 }
 
+/// `files` in one repository, and a server over it.
+fn server_over(files: Vec<(&'static str, Vec<u8>)>) -> (Fx, impl Fn(&Fx, Budgets) -> Core) {
+    let dir = web::dirs::static_tempdir();
+    let m = make_corpus_bytes(
+        &dir.path().join("mirrors"),
+        "one",
+        vec![("h/one", "main", vec![("main", files)])],
+    );
+    let open = |f: &Fx, b: Budgets| core_of(f, &["h/*"], tools_on(), b);
+    (fixture(dir, m), open)
+}
+
+fn leaked(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+/// The note is part of the answer: its bytes come out of the limit, so an
+/// answer that is full holds a row less, not more bytes. Every limit in a
+/// range is tried, for a row may leave room by chance.
+#[test]
+fn the_query_note_counts_against_the_response_limit() {
+    let files = (0..60)
+        .map(|i| {
+            let text = format!("Shif\u{FFFD} {i}\n");
+            (leaked(format!("d{i:02}/f\u{FFFD}.txt")), text.into_bytes())
+        })
+        .collect();
+    let (f, open) = server_over(files);
+    let calls = [
+        ("search_code", json!({"query": "Shif\u{FFFD}", "k": 60})),
+        (
+            "search_code",
+            json!({"query": "Shif\u{FFFD}", "k": 60, "mode": "files"}),
+        ),
+        (
+            "lf_nav_references",
+            json!({"symbol": "Shif\u{FFFD}", "limit": 60}),
+        ),
+        (
+            "where_else",
+            json!({"target": {"snippet": "Shif\u{FFFD}"}, "k": 60}),
+        ),
+        ("glob", json!({"pattern": "**/f\u{FFFD}.txt", "k": 60})),
+    ];
+    for (tool, args) in calls {
+        for response_bytes in (3000..3400).step_by(20) {
+            let c = open(
+                &f,
+                Budgets {
+                    response_bytes,
+                    ..Budgets::default()
+                },
+            );
+            let (v, t) = call(&c, tool, args.clone());
+            let r = &v["results"];
+            let rows = [&r["results"], &r["occurrences"], r]
+                .into_iter()
+                .find(|r| r.is_array())
+                .unwrap();
+            let n = rows.as_array().unwrap().len();
+            assert!((2..60).contains(&n), "{tool}: {n} rows");
+            assert_eq!(v["complete"], json!(false), "{tool}");
+            let note = v["query_note"].as_str().unwrap();
+            assert!(t.contains(note), "{tool}: {t}");
+            let bytes = rows.to_string().len() + note.len();
+            assert!(
+                bytes <= response_bytes,
+                "{tool}: {bytes} bytes, over {response_bytes}"
+            );
+        }
+    }
+}
+
+/// The same for the row of an answer that holds one row only: it stops its
+/// lines sooner.
+#[test]
+fn the_only_row_of_an_answer_leaves_room_for_the_query_note() {
+    let text = "Shif\u{FFFD}\n".repeat(8_000).into_bytes();
+    let (f, open) = server_over(vec![("f.txt", text)]);
+    for response_bytes in (70_000..70_200).step_by(20) {
+        let budgets = Budgets {
+            response_bytes,
+            ..Budgets::default()
+        };
+        let args = json!({"query": "Shif\u{FFFD}"});
+        let (v, _) = call(&open(&f, budgets), "search_code", args);
+        assert!(v["results"][0]["lines_omitted"].as_u64() > Some(0), "{v}");
+        let note = v["query_note"].as_str().unwrap();
+        let bytes = v["results"].to_string().len() + note.len();
+        assert!(bytes <= response_bytes, "{bytes}, over {response_bytes}");
+    }
+}
+
+/// The navigation tools have fixed limits for the structured rows, for all
+/// of a detailed answer and for the concise text. An answer with the most
+/// rows that are not cut keeps to them with its note.
+#[test]
+fn the_query_note_counts_against_the_limits_of_a_navigation_answer() {
+    const ROWS: usize = 200;
+    // A control character takes six bytes in JSON and one in the text: it
+    // decides which limit comes first.
+    // Lines of several lengths, for a row may leave room by chance.
+    let kinds = [
+        ("\u{1}", 60, "concise", false),
+        ("x", 300, "concise", true),
+        ("x", 150, "detailed", false),
+    ];
+    let of = |(c, n, format, text): (&str, usize, _, _), more| (c.repeat(n + more), format, text);
+    let all = kinds.iter().flat_map(|k| (0..10).map(|more| of(*k, more)));
+    for (filler, format, text_first) in all {
+        let line = format!("Shif\u{FFFD} {filler}\n");
+        let (f, open) = server_over(vec![("f.txt", line.repeat(ROWS).into_bytes())]);
+        let c = open(
+            &f,
+            Budgets {
+                line_bytes: 1 << 10,
+                response_bytes: 1 << 20,
+                ..Budgets::default()
+            },
+        );
+        let ask = |limit: usize| {
+            let args = json!({"symbol": "Shif\u{FFFD}", "limit": limit, "response_format": format});
+            call(&c, "lf_nav_references", args).0
+        };
+        let whole =
+            |v: &Value, limit: usize| v["results"]["results"].as_array().unwrap().len() == limit;
+        let (mut most, mut over) = (1, ROWS);
+        assert!(!whole(&ask(over), over), "{format} {text_first}");
+        while over - most > 1 {
+            let mid = (most + over) / 2;
+            match whole(&ask(mid), mid) {
+                true => most = mid,
+                false => over = mid,
+            }
+        }
+        let v = ask(most);
+        let note = v["query_note"].as_str().unwrap().len();
+        let rows = v["results"].to_string().len() + note;
+        let text = lanternfish_server::nav_text::concise("lf_nav_references", &v["results"]);
+        let text = text.len() + note;
+        let at = format!("{format} {text_first}: {most} rows, {rows} and {text} bytes");
+        let near = |n: usize, limit: usize| n <= limit && n + 1_000 > limit;
+        use lanternfish_server::{deps, nav_text};
+        match (format, text_first) {
+            ("concise", false) => assert!(near(rows, deps::MAX_STRUCTURED_BYTES), "{at}"),
+            ("concise", true) => assert!(near(text, nav_text::MAX_CONCISE_BYTES), "{at}"),
+            _ => assert!(near(rows, deps::MAX_RESULT_BYTES), "{at}"),
+        }
+    }
+}
+
+/// The search page asks for the places of the matches. The lines keep
+/// their own bytes all the same.
+#[test]
+fn lines_with_match_spans_keep_their_own_bytes() {
+    let c = more_core(Budgets::default());
+    let ctx = c.begin(&Principal::user("alice"), None).unwrap();
+    let scope = ctx.scope_where(None, None, &|_| true).unwrap();
+    let args: SearchCodeArgs = serde_json::from_value(json!({"query": "Shifted"})).unwrap();
+    let program = compile(&args).unwrap().program;
+    for spans in [None, Some(10)] {
+        let o = ctx
+            .run_spans(&program, &scope, &RunOpts::new(Some(5)), spans)
+            .unwrap();
+        let g = &o.groups[0];
+        assert_eq!(g.spans.is_some(), spans.is_some());
+        let raw: Vec<(u64, &[u8])> = g.raw_lines.iter().collect();
+        let line = NAV.split(|b| *b == b'\n').nth(2).unwrap();
+        assert_eq!(raw, [(3, line)], "{spans:?}");
+    }
+}
+
 /// A commit search and `list_commits` look for an author; a commit search
 /// also gets the note when another part of its query holds the character.
 #[test]
@@ -925,6 +1098,96 @@ fn the_symbol_and_find_pages_show_the_note() {
             assert_eq!(folded, 0, "{path}: {t}");
         }
     }
+}
+
+/// A run cut for want of room says so and keeps the marks and the note.
+#[test]
+fn an_answer_cut_by_the_room_for_results_keeps_the_marks_and_the_note() {
+    let files = (0..20)
+        .map(|i| {
+            let text = format!("mark \u{FFFD} {i} ").into_bytes();
+            (
+                leaked(format!("d{i:02}/f.txt")),
+                [&text[..], b"\xe9\n"].concat(),
+            )
+        })
+        .collect();
+    let (f, open) = server_over(files);
+    let c = open(
+        &f,
+        Budgets {
+            held_bytes: 1500,
+            ..Budgets::default()
+        },
+    );
+    for order in ["canonical", "rank"] {
+        let (v, t) = call(
+            &c,
+            "search_code",
+            json!({"query": "mark \u{FFFD}", "syntax": "pattern", "k": null, "order": order}),
+        );
+        let rows = v["results"].as_array().unwrap();
+        assert!((1..20).contains(&rows.len()), "{v}");
+        assert!(rows.iter().all(|r| r["text_lossy"] == json!(true)), "{v}");
+        assert_eq!(v["truncation_reason"]["kind"], "budget", "{v}");
+        assert!(t.contains(v["query_note"].as_str().unwrap()), "{t}");
+    }
+}
+
+/// The only row of a page stops its lines at the limit. The mark is about
+/// the lines that are left.
+#[test]
+fn a_row_that_stops_its_lines_is_marked_for_the_lines_it_shows() {
+    let file = |altered: usize| -> Vec<u8> {
+        (0..2000)
+            .flat_map(|i| {
+                let end: &[u8] = if i == altered { b"\xe9\n" } else { b"\n" };
+                let mut l = format!("Needle {i} {}", "z".repeat(200)).into_bytes();
+                l.extend_from_slice(end);
+                l
+            })
+            .collect()
+    };
+    for (altered, marked) in [(0, true), (1999, false)] {
+        let (f, open) = server_over(vec![("f.txt", file(altered))]);
+        let (v, _) = call(
+            &open(&f, Budgets::default()),
+            "search_code",
+            json!({"query": "Needle", "lines_per_file": 100_000}),
+        );
+        let row = &v["results"][0];
+        assert!(row["lines_omitted"].as_u64() > Some(0), "{v}");
+        assert_eq!(row["text_lossy"] == json!(true), marked, "line {altered}");
+    }
+}
+
+/// The reply holds a line's own bytes, so those count, not the up to three
+/// times longer text that other tools show.
+#[test]
+fn api_search_counts_the_bytes_it_sends() {
+    let line = |i: usize| {
+        let mut l = b"needle ".to_vec();
+        l.extend(std::iter::repeat_n(b'\xe9', 3000));
+        (leaked(format!("d{i}/f.txt")), l)
+    };
+    let (f, open) = server_over((0..10).map(line).collect());
+    let status = |held_bytes: usize| {
+        let c = open(
+            &f,
+            Budgets {
+                held_bytes,
+                ..Budgets::default()
+            },
+        );
+        let alice = Principal::user("alice");
+        let r = zoekt_api::api_search(&c, &alice, br#"{"Q": "needle"}"#, CancelToken::new());
+        (r.status, r.body.len())
+    };
+    let (ok, sent) = status(usize::MAX);
+    assert_eq!(ok, 200);
+    assert!((40_000..60_000).contains(&sent), "{sent} bytes");
+    assert_eq!(status(80_000).0, 200);
+    assert_eq!(status(sent / 2).0, 422);
 }
 
 /// `x::x` overlaps itself in `x::x::x`. Either place fits the second row's

@@ -20,7 +20,7 @@
 //! layout and an unassigned ref are all invisible.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -310,7 +310,8 @@ fn freezes(w: &HeldWhy) -> bool {
         | HeldWhy::NoDefault
         | HeldWhy::DefaultNotIndexed { .. }
         | HeldWhy::Excluded
-        | HeldWhy::HostMaintenance => true,
+        | HeldWhy::HostMaintenance
+        | HeldWhy::IndexLimit => true,
         HeldWhy::RefCap | HeldWhy::Unknown => false,
     }
 }
@@ -547,6 +548,7 @@ impl PendingIndex {
         state: &BTreeMap<RepoKey, RepoRefState>,
         snap: &dyn IndexSnapshot,
         bind: &Binding,
+        over_limit: &BTreeSet<RepoKey>,
     ) -> Self {
         let bound: HashMap<&RepoKey, u32> = bind
             .iter()
@@ -654,6 +656,9 @@ impl PendingIndex {
                     pr.dropped.push((name.clone(), *reason));
                 }
             }
+            // What the index does not have of it is over a limit.
+            let over_limit =
+                over_limit.contains(key) && !(pr.lagging.is_empty() && pr.unserved.is_empty());
             if !(pr.lagging.is_empty() && pr.unserved.is_empty() && pr.dropped.is_empty()) {
                 repos.insert(key.clone(), pr);
             }
@@ -712,6 +717,8 @@ impl PendingIndex {
                 // empty on the host, and nothing to fetch later. (A
                 // refused fetch is a sync error, disclosed as such.)
                 Some(HeldWhy::Excluded)
+            } else if over_limit {
+                Some(HeldWhy::IndexLimit)
             } else if hold.is_some() {
                 // R49: its advertisement is over a cap. Stored refs keep
                 // updating; new ones are dropped (unrecorded) until a run
@@ -730,7 +737,11 @@ impl PendingIndex {
             // default included, keep updating), so the served-repo checks
             // below still apply. Suppressing them would let a hidden-driven
             // state remove a disclosure from a `Classes` reader (A4).
-            let frozen = why.as_ref().is_some_and(freezes);
+            // So is a limit of the index, which counts refs such a reader
+            // may not see.
+            let frozen = why
+                .as_ref()
+                .is_some_and(|w| freezes(w) && *w != HeldWhy::IndexLimit);
             if let Some(w) = why {
                 held.insert(key.clone(), w);
             }
@@ -857,7 +868,18 @@ fn granted_keys(ev: &Evaluated) -> BTreeSet<&RepoKey> {
 }
 
 /// (binding key, store version, index).
-type PendingCacheEntry = ([u8; 32], i64, Arc<PendingIndex>);
+type PendingCacheEntry = ([u8; 32], (i64, OverLimitStamp), Arc<PendingIndex>);
+
+/// Which [`crate::indexer::OVER_LIMIT_FILE`] was read: the index role
+/// replaces the file, so another one has another inode or time. `None`:
+/// there is none.
+type OverLimitStamp = Option<(u64, SystemTime, u64)>;
+
+fn over_limit_stamp(index: Option<&Path>) -> OverLimitStamp {
+    let m = std::fs::metadata(index?.join(crate::indexer::OVER_LIMIT_FILE)).ok()?;
+    let inode = std::os::unix::fs::MetadataExt::ino(&m);
+    Some((inode, m.modified().ok()?, m.len()))
+}
 
 /// Snapshot repo index → bound store key.
 type Binding = Vec<Option<RepoKey>>;
@@ -923,6 +945,8 @@ pub struct SyncedVisibility {
     /// R175: `[quickstart]`: the one principal told how many directories
     /// the setup skipped, and the count.
     setup_skipped: Option<(String, u64)>,
+    /// Where the index role says which repositories are over a limit.
+    index_dir: Option<PathBuf>,
 }
 
 impl SyncedVisibility {
@@ -942,7 +966,16 @@ impl SyncedVisibility {
             disclosure_work: AtomicU64::new(0),
             lag_bound: Duration::from_secs(30),
             setup_skipped: None,
+            index_dir: None,
         }
+    }
+
+    /// Tell readers of a whole repository that it is over a limit of the
+    /// index, as the index role recorded in `index_dir`
+    /// ([`crate::indexer::OVER_LIMIT_FILE`]).
+    pub fn with_index_dir(mut self, index_dir: PathBuf) -> Self {
+        self.index_dir = Some(index_dir);
+        self
     }
 
     /// R175: `principal`'s views (and no other's) disclose that the setup
@@ -1378,7 +1411,8 @@ impl SyncedVisibility {
         let k = binding_key(snap);
         // The version first: a commit between the two reads only costs a
         // rebuild on the next request.
-        let version = self.src.ref_state_version()?;
+        let stamp = over_limit_stamp(self.index_dir.as_deref());
+        let version = self.src.ref_state_version()?.map(|v| (v, stamp));
         if let Some(v) = version {
             let c = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, _, idx)) = c.iter().find(|(x, ver, _)| *x == k && *ver == v) {
@@ -1386,7 +1420,14 @@ impl SyncedVisibility {
             }
         }
         let state = self.src.ref_state()?;
-        let mut idx = PendingIndex::build(&state, snap, bind);
+        // Unreadable: the repositories are not indexed yet, as far as a
+        // caller is told, which is no less of a shortfall.
+        let over = self
+            .index_dir
+            .as_deref()
+            .map(crate::indexer::read_over_limit);
+        let over = over.and_then(Result::ok).unwrap_or_default();
+        let mut idx = PendingIndex::build(&state, snap, bind, &over);
         self.fill_since(&mut idx, snap)?;
         let idx = Arc::new(idx);
         if let Some(v) = version {

@@ -9,7 +9,7 @@
 //! canonical group order over visible occurrences (§5.3), never doc-id
 //! order.
 
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -40,9 +40,18 @@ use crate::visibility::{
 };
 
 mod files;
+mod held;
 mod hist;
+mod lines;
 mod ranked;
 mod revs;
+pub(crate) mod room;
+mod sweep;
+
+pub(crate) use lines::LinesBuf;
+pub use lines::{HeldSpans, Lines, Numbered, RawLines};
+pub use room::Taken;
+pub use sweep::{BUSY_HINT, HELD_HINT};
 
 /// The `skipped[].suggested.hint` of a `budget` entry from `search_code`,
 /// shared by the engine and the alt backends so the hint never tells them
@@ -71,9 +80,6 @@ pub use revs::{RevDiff, Revision, looks_like_commit};
 
 /// Canonical group order key `(ref rank, path rank)`. Internal.
 type Key = (u32, u32);
-
-/// A doc's in-scope occurrences with their keys, sorted.
-type KeyedOccs = Vec<(Key, Occ)>;
 
 /// Most visible names listed in one hint.
 const HINT_NAMES: usize = 20;
@@ -109,6 +115,8 @@ pub struct Core {
     /// `[history]` (design history §11), read by the history tools.
     history: crate::history::HistoryConfig,
     pub(crate) history_spills: Arc<crate::history::spill::Pool>,
+    /// What large searches hold, all requests together.
+    room: Arc<room::Room>,
 }
 
 /// Ranked answers served since start, by the profile that ordered them
@@ -243,6 +251,7 @@ impl Core {
             rank_served: RankServedCounts::default(),
             history: cfg.history,
             history_spills: Arc::default(),
+            room: Arc::new(room::Room::new(cfg.budgets.held_shared_bytes)),
         }
     }
 
@@ -434,6 +443,8 @@ impl Core {
                     ref_scope: Mutex::new(BTreeSet::new()),
                     whole_view: std::sync::atomic::AtomicBool::new(false),
                     full_view,
+                    room: self.room.clone(),
+                    who: p.id.clone(),
                 })
             }
             Some(tok) => {
@@ -459,6 +470,8 @@ impl Core {
                     ref_scope: Mutex::new(BTreeSet::new()),
                     whole_view: std::sync::atomic::AtomicBool::new(false),
                     full_view,
+                    room: self.room.clone(),
+                    who: p.id.clone(),
                 })
             }
         }
@@ -502,6 +515,8 @@ impl Core {
                 ref_scope: Mutex::new(BTreeSet::new()),
                 whole_view: std::sync::atomic::AtomicBool::new(false),
                 full_view,
+                room: self.room.clone(),
+                who: p.id.clone(),
             },
             r.resume,
         ))
@@ -575,13 +590,15 @@ pub struct Group {
     /// The path.
     pub path: String,
     /// Matching lines: number and text (lossy UTF-8; empty when the run
-    /// asked for no text).
-    pub lines: Vec<(u64, String)>,
+    /// asked for no text; the first ones, and of each no more than its
+    /// beginning, when it asked for what it shows, [`RunOpts::shown`]),
+    /// shared by the groups of one document.
+    pub lines: Lines,
     /// The raw bytes of the lines whose text in `lines` is not the file's
     /// own bytes ([`lanternfish_core::is_lossy`]), in line order; empty
-    /// for a file of valid UTF-8.
+    /// for a file of valid UTF-8. Shared like `lines`.
     pub raw_lines: RawLines,
-    /// Number of matching lines (equals `lines.len()`).
+    /// Number of matching lines, those not held in `lines` included.
     pub match_count: u64,
     /// Where the matches fall in the texts of the first lines of `lines`
     /// (as many as the run asked for: the lines a row shows), one list per
@@ -590,21 +607,17 @@ pub struct Group {
     /// be left out), when the run asked for them ([`Ctx::run_spans`]);
     /// `None` otherwise. A run that asks for them on an engine that cannot
     /// report them is refused, never answered without them.
-    pub spans: Option<LineSpans>,
+    pub spans: Option<Arc<HeldSpans>>,
     /// The [`PostVerify`] score of the group's document (0 without one),
     /// or under ranked order the group's rank score (ranking design §3).
     /// Internal: never serialized (no score is ever returned, §4.6).
     pub score: u64,
 }
 
-/// Numbered raw lines ([`Group::raw_lines`]).
-pub type RawLines = Vec<(u64, Vec<u8>)>;
-
 impl Group {
     /// The raw bytes of line `n` when its text is not the file's own.
     pub(crate) fn raw_line(&self, n: u64) -> Option<&[u8]> {
-        let i = self.raw_lines.binary_search_by_key(&n, |(m, _)| *m).ok()?;
-        Some(&self.raw_lines[i].1)
+        self.raw_lines.of(n)
     }
 
     /// Whether `shown`, the text of line `n` or its beginning, is not the
@@ -615,29 +628,35 @@ impl Group {
     }
 }
 
-/// The text of line `n` (lossy UTF-8); its bytes go to `raw_lines` when
-/// the text is not them.
-pub(crate) fn line_text(n: u64, raw: &[u8], raw_lines: &mut RawLines) -> String {
-    match String::from_utf8_lossy(raw) {
-        std::borrow::Cow::Borrowed(t) => t.to_owned(),
-        std::borrow::Cow::Owned(t) => {
-            raw_lines.push((n, raw.to_vec()));
-            t
-        }
-    }
+/// Per shown line, the `[start, end)` byte offsets of its matches in the
+/// line's text, as an answer has them ([`Group::spans`]).
+pub type LineSpans = Vec<Vec<(usize, usize)>>;
+
+/// The matches of one ref, counted and not held ([`Ctx::tally`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tally {
+    /// The ref (visible by construction).
+    pub rf: RefHandle,
+    /// Files that match.
+    pub files: u64,
+    /// Their matching lines.
+    pub lines: u64,
+    /// The first file in canonical order, its first matching line, and the
+    /// start of that line, the file's own bytes ([`TALLY_BYTES`]).
+    pub first: (String, u64, Vec<u8>),
 }
 
-/// Per shown line, the `[start, end)` byte offsets of its matches in the
-/// line's text ([`Group::spans`]).
-pub type LineSpans = Vec<Vec<(usize, usize)>>;
+/// Bytes of a line a [`Tally`] keeps: more than an answer shows of it.
+pub const TALLY_BYTES: usize = 4096;
 
 /// Post-ACL work counters. Count only V = C ∩ VB(P) ∩ scope, so they are
 /// safe to report (`explain_query`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SearchStats {
-    /// Documents in V.
+    /// Documents of V that the run met: all of them in `explain_query` and
+    /// in an exhaustive search that was not cut.
     pub candidate_docs: u64,
-    /// Σ bytes over V.
+    /// Σ bytes over those.
     pub candidate_bytes: u64,
     /// Documents verified.
     pub verified_docs: u64,
@@ -650,6 +669,9 @@ pub struct SearchStats {
 pub struct SearchOutcome {
     /// Groups in canonical `(repo, ref, path)` order.
     pub groups: Vec<Group>,
+    /// [`Ctx::tally`]: the matches per ref, in canonical order, in place of
+    /// `groups`.
+    pub tally: Vec<Tally>,
     /// No shortfall: every matching group is in `groups`.
     pub complete: bool,
     /// Why not complete.
@@ -667,9 +689,13 @@ pub struct SearchOutcome {
     /// Work counters.
     pub stats: SearchStats,
     /// Verification stopped on the time budget (the deadline), not on a
-    /// byte budget: a `budget` stop that a repeat of the same run on the
-    /// same snapshot and view may not reproduce (P5§23.7).
+    /// byte budget, or found no room for more: a `budget` stop that a
+    /// repeat of the same run on the same snapshot and view may not
+    /// reproduce (P5§23.7).
     pub timed_out: bool,
+    /// It was cut because other searches held the room for more
+    /// ([`BUSY_HINT`]).
+    pub no_room: bool,
     /// More than k groups were found (whatever the reported truncation:
     /// under a `budget` stop, too).
     pub past_k: bool,
@@ -678,6 +704,8 @@ pub struct SearchOutcome {
     /// §7.4). Internal: never rendered.
     #[doc(hidden)]
     pub verified: Vec<String>,
+    /// The shared room `groups` take, given back with this.
+    pub(crate) taken: Taken,
 }
 
 /// What a [`PostVerify`] check found in one document.
@@ -700,6 +728,32 @@ pub trait PostVerify: Send + Sync + fmt::Debug {
     fn check(&self, content: &[u8]) -> Option<PostMatch>;
 }
 
+/// The first lines of a file that an answer can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shown {
+    /// At most this many.
+    pub lines: usize,
+    /// No more once those kept take over this many bytes in JSON: a row of
+    /// them does not fit in the answer, whatever follows.
+    pub bytes: usize,
+    /// Bytes of a line an answer shows ([`Budgets::line_bytes`]). Little
+    /// more of it is held. 0: only the lines' numbers are wanted.
+    pub line_bytes: usize,
+    /// Matching lines to keep after those: a row's context leaves out the
+    /// lines that match.
+    pub after: usize,
+}
+
+impl Shown {
+    /// The number of the first line.
+    pub const FIRST: Shown = Shown {
+        lines: 1,
+        bytes: usize::MAX,
+        line_bytes: 0,
+        after: 0,
+    };
+}
+
 /// How to run a program.
 #[derive(Debug, Clone)]
 pub struct RunOpts {
@@ -709,6 +763,10 @@ pub struct RunOpts {
     pub class: Class,
     /// Fill line text.
     pub line_text: bool,
+    /// Keep only what an answer can show of a file's lines (`None`: all,
+    /// whole).
+    /// The counts are of all lines either way.
+    pub shown: Option<Shown>,
     /// Cancellation and deadline.
     pub cancel: CancelToken,
     /// At most this many groups per repo, all its refs together, in
@@ -732,6 +790,7 @@ impl RunOpts {
                 Class::Batch
             },
             line_text: true,
+            shown: None,
             cancel: CancelToken::new(),
             per_repo_limit: None,
             post: None,
@@ -798,12 +857,8 @@ fn formula_cands(n: &CNode, atoms: &[Option<RoaringBitmap>]) -> Option<RoaringBi
 struct Candidates {
     plans: Vec<Plan>,
     atom_cands: Vec<Option<RoaringBitmap>>,
-    /// `(min key, doc, keyed in-scope occurrences)`, canonical order.
-    order: Vec<(Key, u32, KeyedOccs)>,
-    /// Doc → the distinct repos among **all** its occurrences on the
-    /// generation's live refs, before the scope filter (ranking design
-    /// §2.3, `open`'s duplicate term). Filled only when asked for.
-    repos: HashMap<u32, u64>,
+    /// V = C ∩ VB(P) ∩ scope, before the filters.
+    visible: RoaringBitmap,
 }
 
 /// One request's view of the world.
@@ -837,6 +892,9 @@ pub struct Ctx {
     /// [`Visibility::full_view`] of this request's view (ranking design
     /// §5.3): `None` is unknown and resolves to `strict`.
     full_view: Option<bool>,
+    /// [`Core`]'s room for large searches, and who asks for it.
+    room: Arc<room::Room>,
+    who: crate::principal::PrincipalId,
 }
 
 fn next_nonce() -> u64 {
@@ -844,13 +902,20 @@ fn next_nonce() -> u64 {
     N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `per_repo_limit` state (design §17.2): verified group keys per repo
-/// and the keys that survive the limit. Keys only; every decision is in
-/// canonical order over visible, in-scope occurrences.
+/// `per_repo_limit` state (design §17.2): each repo's first N + 1 verified
+/// group keys. Keys only; every decision is in canonical order over
+/// visible, in-scope places.
 struct RepoCaps {
     n: usize,
-    per_repo: HashMap<u32, BTreeSet<Key>>,
-    survivors: BTreeSet<Key>,
+    per_repo: HashMap<u32, RepoCap>,
+}
+
+#[derive(Default)]
+struct RepoCap {
+    /// The first N + 1 keys.
+    keys: BTreeSet<Key>,
+    /// The N-th, once there are more.
+    nth: Option<Key>,
 }
 
 impl RepoCaps {
@@ -858,23 +923,32 @@ impl RepoCaps {
         RepoCaps {
             n,
             per_repo: HashMap::new(),
-            survivors: BTreeSet::new(),
         }
     }
 
-    /// Record a verified group of `repo`.
-    fn add(&mut self, repo: u32, key: Key) {
-        let set = self.per_repo.entry(repo).or_default();
-        if !set.insert(key) {
-            return;
+    /// Record a verified group of `repo`: whether it is now among the
+    /// repo's first N, and the key that no longer is.
+    fn add(&mut self, repo: u32, key: Key) -> (bool, Option<Key>) {
+        let c = self.per_repo.entry(repo).or_default();
+        let before = c.nth;
+        if before.is_some() && c.keys.last().is_some_and(|last| key >= *last) {
+            return (false, None);
         }
-        if set.range(..key).count() < self.n {
-            self.survivors.insert(key);
+        if !c.keys.insert(key) {
+            return (false, None);
         }
-        // The group pushed from N-th to (N+1)-th place no longer survives.
-        if let Some(out) = set.iter().nth(self.n) {
-            self.survivors.remove(out);
+        if c.keys.len() > self.n + 1 {
+            c.keys.pop_last();
         }
+        if c.keys.len() <= self.n {
+            return (true, None);
+        }
+        // N + 1 keys: the last is out, the one before it is the N-th.
+        let mut ends = c.keys.iter().rev();
+        let out = ends.next().copied();
+        c.nth = ends.next().copied();
+        let survives = out != Some(key);
+        (survives, out.filter(|_| survives))
     }
 
     /// Can a group of `repo` at `key` never be among its first N, and is
@@ -885,21 +959,15 @@ impl RepoCaps {
     fn dominated(&self, repo: u32, key: Key) -> bool {
         self.per_repo
             .get(&repo)
-            .filter(|s| s.len() > self.n)
-            .and_then(|s| s.iter().nth(self.n - 1))
-            .is_some_and(|nth| key > *nth)
-    }
-
-    /// The `i`-th smallest surviving key.
-    fn nth_survivor(&self, i: usize) -> Option<Key> {
-        self.survivors.iter().nth(i).copied()
+            .and_then(|c| c.nth)
+            .is_some_and(|nth| key > nth)
     }
 
     /// Repos with more than N verified groups.
     fn capped(&self) -> impl Iterator<Item = u32> + '_ {
         self.per_repo
             .iter()
-            .filter(|(_, s)| s.len() > self.n)
+            .filter(|(_, c)| c.nth.is_some())
             .map(|(r, _)| *r)
     }
 }
@@ -954,43 +1022,60 @@ fn line_texts(
     content: &[u8],
     lines: &BTreeMap<u64, Range<usize>>,
     text: bool,
+    shown: Option<Shown>,
     marks: Option<&Marks<'_>>,
     broken: &std::cell::Cell<bool>,
-) -> (Vec<(u64, String)>, RawLines, Option<LineSpans>) {
-    let mut raws = Vec::new();
+) -> (Lines, RawLines, Option<Arc<HeldSpans>>) {
     if !text {
-        return (Vec::new(), raws, None);
+        return (Lines::default(), RawLines::default(), None);
     }
-    let Some(marks) = marks else {
-        let out = lines
-            .iter()
-            .map(|(n, r)| (*n, line_text(*n, &content[r.clone()], &mut raws)))
-            .collect();
-        return (out, raws, None);
-    };
-    let mut out = Vec::with_capacity(lines.len());
-    let mut spans = Vec::with_capacity(lines.len().min(marks.lines));
+    let mut out = LinesBuf::default();
+    let mut spans = HeldSpans::default();
     let mut buf = Vec::new();
+    // What the lines so far take in JSON at least (`[1,"x"],`), and how
+    // many were kept past what an answer shows.
+    let (mut bytes, mut past) = (0usize, 0);
     for (i, (n, r)) in lines.iter().enumerate() {
-        if i >= marks.lines {
-            out.push((*n, line_text(*n, &content[r.clone()], &mut raws)));
-            continue;
-        }
         let raw = &content[r.clone()];
+        let mut held = raw;
+        // How much of the line's text is shown at least: a cut line ends
+        // at a character, up to 3 bytes sooner.
+        let mut least = usize::MAX;
+        if let Some(s) = shown {
+            if i >= s.lines || bytes > s.bytes {
+                if past >= s.after {
+                    break;
+                }
+                past += 1;
+            }
+            held = lines::beginning(raw, s.line_bytes);
+            // The text is never shorter than the bytes.
+            least = raw.len().min(s.line_bytes.saturating_sub(3));
+            let digits = n.checked_ilog10().unwrap_or(0) as usize + 1;
+            bytes = bytes.saturating_add(least + digits + 6);
+        }
+        out.push(*n, held);
+        let Some(marks) = marks.filter(|m| i < m.lines) else {
+            continue;
+        };
         buf.clear();
         for m in &marks.matchers {
             if !m.match_spans(raw, marks.limit, &mut buf) {
                 broken.set(true);
             }
         }
-        let (t, s) = lossy_spans(raw, &buf);
-        if lanternfish_core::is_lossy(raw, &t) {
-            raws.push((*n, raw.to_vec()));
-        }
-        out.push((*n, t));
-        spans.push(s);
+        let of_line = lossy_spans(raw, &buf).1;
+        // `[[0,1],[2,3]],`: the row has them too.
+        let seen = of_line.iter().filter(|(start, _)| *start < least).count();
+        bytes = bytes.saturating_add((6 * seen + 2).max(3));
+        spans.push(&of_line);
     }
-    (out, raws, Some(spans))
+    spans.shrink();
+    let Some((text, raws)) = out.finish() else {
+        broken.set(true);
+        return (Lines::default(), RawLines::default(), None);
+    };
+    (text, raws, marks.map(|_| Arc::new(spans)))
 }
 
 /// The refusal of `spans` where the engine cannot report them: the alt
@@ -1172,6 +1257,9 @@ pub fn held_cause(why: &HeldWhy) -> String {
         HeldWhy::RefCap => "its list of branches and tags is over lanternfish's limit, so new \
              branches and tags are not indexed (those already indexed keep updating)"
             .to_string(),
+        HeldWhy::IndexLimit => {
+            "it is over a limit on what one repository may cost the index".to_string()
+        }
         // A cause a newer version recorded: named to nobody.
         HeldWhy::Unknown => "its reason is not shown".to_string(),
     }
@@ -1203,6 +1291,10 @@ fn held_remedy(why: &HeldWhy) -> &'static str {
         HeldWhy::RefCap => {
             "it clears at the first sync after the repository's list of branches and tags fits \
              the limit"
+        }
+        HeldWhy::IndexLimit => {
+            "trying again soon does not help: it is indexed once it fits the limits; ask the \
+             operator, whose log names the limit"
         }
         HeldWhy::Unknown => "if it lasts, ask the operator",
     }
@@ -2254,6 +2346,69 @@ impl Ctx {
         opts: &RunOpts,
         spans: Option<usize>,
     ) -> Result<SearchOutcome, ToolError> {
+        self.run_as(prog, scope, opts, spans, false)
+    }
+
+    /// Run exhaustively and count: [`SearchOutcome::tally`] has the matches
+    /// per ref, and `groups` is empty. The counts are those of the groups
+    /// [`Ctx::run`] would give, and `inexact` names the refs whose counts
+    /// are lower bounds. No file is held, whatever their number.
+    pub fn tally(
+        &self,
+        prog: &Program,
+        scope: &Scope,
+        class: Class,
+        cancel: CancelToken,
+    ) -> Result<SearchOutcome, ToolError> {
+        let opts = RunOpts {
+            k: None,
+            class,
+            line_text: true,
+            shown: None,
+            cancel,
+            per_repo_limit: None,
+            post: None,
+            rank: None,
+        };
+        let mut o = self.run_as(prog, scope, &opts, None, true)?;
+        // An alt backend gives groups.
+        for g in std::mem::take(&mut o.groups) {
+            let first = || {
+                let (n, raw) = match g.lines.first() {
+                    Some((n, text)) => (n, g.raw_line(n).unwrap_or(text.as_bytes())),
+                    None => (0, &[][..]),
+                };
+                (
+                    g.path.clone(),
+                    n,
+                    raw[..raw.len().min(TALLY_BYTES)].to_vec(),
+                )
+            };
+            let at = o.tally.iter_mut().rev().find(|t| t.rf == g.rf);
+            match at {
+                Some(t) => {
+                    t.files += 1;
+                    t.lines += g.match_count;
+                }
+                None => o.tally.push(Tally {
+                    rf: g.rf,
+                    files: 1,
+                    lines: g.match_count,
+                    first: first(),
+                }),
+            }
+        }
+        Ok(o)
+    }
+
+    fn run_as(
+        &self,
+        prog: &Program,
+        scope: &Scope,
+        opts: &RunOpts,
+        spans: Option<usize>,
+        tally: bool,
+    ) -> Result<SearchOutcome, ToolError> {
         if opts.k == Some(0) {
             return Err(ToolError::new(ErrorCode::InvalidQuery).detail("k must be at least 1"));
         }
@@ -2265,6 +2420,7 @@ impl Ctx {
         }
         let mut out = SearchOutcome {
             groups: Vec::new(),
+            tally: Vec::new(),
             complete: true,
             truncation: None,
             skipped: scope.skipped.clone(),
@@ -2272,8 +2428,10 @@ impl Ctx {
             repo_capped: false,
             stats: SearchStats::default(),
             timed_out: false,
+            no_room: false,
             past_k: false,
             verified: Vec::new(),
+            taken: Taken::default(),
         };
         if opts.per_repo_limit == Some(0) {
             return Err(
@@ -2320,521 +2478,11 @@ impl Ctx {
         if let Some(b) = &self.backend {
             return b.run(self, prog, scope, opts);
         }
-        match self.run_inner(prog, &refs, opts, spans, &mut out) {
+        match self.run_inner(prog, &refs, opts, spans, tally, &mut out) {
             Ok(()) => Ok(out),
             Err(Fail::Tool(e)) => Err(e),
             Err(Fail::Internal) => Err(ToolError::internal()),
         }
-    }
-
-    /// Steps 2 to 5 of §5.2: plans, V = C ∩ VB(P) ∩ scope with in-scope
-    /// occurrences passing the filters, in canonical order, and the
-    /// post-ACL candidate counters.
-    ///
-    /// `dup_repos`: also count each doc's distinct repos over every live
-    /// occurrence (`open` ranking only; never under `strict`).
-    fn candidates(
-        &self,
-        prog: &Program,
-        refs: &RoaringBitmap,
-        stats: &mut SearchStats,
-        dup_repos: bool,
-    ) -> Result<Candidates, Fail> {
-        let snap = self.snap.as_ref();
-        let plans: Vec<Plan> = prog
-            .atoms()
-            .iter()
-            .map(|q| snap.plan(q))
-            .collect::<anyhow::Result<_>>()?;
-        let atom_cands: Vec<Option<RoaringBitmap>> = plans
-            .iter()
-            .map(|p| p.cands.as_ref().map(|c| c.iter().copied().collect()))
-            .collect();
-        let vb = snap.docs_of_refs(refs)?;
-        // V = C ∩ VB(P) ∩ scope. Everything after this line sees only V.
-        let visible: RoaringBitmap = match formula_cands(prog.content(), &atom_cands) {
-            None => (*vb).clone(),
-            Some(c) => c & &*vb,
-        };
-
-        // In-scope occurrences passing the filters, keyed canonically.
-        let mut ex = snap.expander()?;
-        let mut occ_buf = Vec::new();
-        let mut order: Vec<(Key, u32, KeyedOccs)> = Vec::new();
-        let mut repos: HashMap<u32, u64> = HashMap::new();
-        let mut seen: Vec<u32> = Vec::new();
-        for doc in &visible {
-            occ_buf.clear();
-            ex.occurrences(doc, &mut occ_buf)?;
-            if dup_repos {
-                // Every occurrence the expander returns is on a live ref
-                // (deleted refs and tombstoned paths have none).
-                seen.clear();
-                seen.extend(occ_buf.iter().map(|o| snap.refs()[o.ref_id as usize].repo));
-                seen.sort_unstable();
-                seen.dedup();
-                repos.insert(doc, seen.len() as u64);
-            }
-            let mut v: KeyedOccs = Vec::new();
-            for &o in &occ_buf {
-                if !refs.contains(o.ref_id) {
-                    continue;
-                }
-                let rinfo = &snap.refs()[o.ref_id as usize];
-                let repo = &snap.repos()[rinfo.repo as usize].id;
-                if prog.occ_passes(repo, snap.path(o.path_id)?) {
-                    v.push((snap.group_order_key(o)?, o));
-                }
-            }
-            v.sort_unstable();
-            if let Some(&(key, _)) = v.first() {
-                order.push((key, doc, v));
-            }
-        }
-        // Always canonical: doc ids depend on invisible repos, so any cut
-        // (k, budget, deadline) in doc-id order would leak. Min keys are
-        // unique per doc (one (ref, path) holds one blob).
-        order.sort_unstable_by_key(|(key, _, _)| *key);
-        for (_, doc, _) in &order {
-            stats.candidate_bytes += snap.content_len(*doc)?;
-        }
-        stats.candidate_docs = order.len() as u64;
-        Ok(Candidates {
-            plans,
-            atom_cands,
-            order,
-            repos,
-        })
-    }
-
-    fn run_inner(
-        &self,
-        prog: &Program,
-        refs: &RoaringBitmap,
-        opts: &RunOpts,
-        match_spans: Option<usize>,
-        out: &mut SearchOutcome,
-    ) -> Result<(), Fail> {
-        let snap = self.snap.as_ref();
-        // `open`-only inputs (ranking R2) are read only when the profile is
-        // `open` and the table has `open` terms; under `strict` none of
-        // them is computed.
-        let open = opts.rank.filter(RankOpts::reads_open);
-        let Candidates {
-            plans,
-            atom_cands,
-            order,
-            repos: dup_repos,
-        } = self.candidates(
-            prog,
-            refs,
-            &mut out.stats,
-            open.is_some_and(|r| r.weights.w_dup > 0),
-        )?;
-        // Spans from every matcher or none: refused before any document is
-        // read, never answered without them.
-        if match_spans.is_some() && !spans_reported(prog, &plans) {
-            return Err(Fail::Tool(spans_unavailable()));
-        }
-        let broken = std::cell::Cell::new(false);
-        // `open`'s corpus idf and `avgdl` (§3.2) over the generation's live
-        // docs, before the clock like the candidates.
-        let corpus = match open.filter(|r| r.weights.open_corpus) {
-            Some(_) => {
-                let live = snap.live_stats()?;
-                let idfs = (0..plans.len())
-                    .filter(|&i| prog.is_positive(i))
-                    .map(|i| crate::rank::idf(live.n(), live.df(atom_cands[i].as_ref())))
-                    .collect();
-                Some(crate::rank::OpenCorpus {
-                    idfs,
-                    avgdl: live.avgdl(),
-                })
-            }
-            None => None,
-        };
-        // The wall-time budget runs from here: everything above read
-        // postings and occurrences of content the principal cannot see,
-        // and its timing must not decide 200 vs `budget` (admission.rs).
-        // It pauses when this run returns, so a later search of the same
-        // call plans off the clock.
-        let _clock = ClockRun::start(&opts.cancel, self.budgets.wall(opts.class));
-        if opts.k.is_none()
-            && opts.class == Class::Interactive
-            && out.stats.candidate_bytes > self.budgets.candidate_bytes
-        {
-            return Err(Fail::Tool(
-                ToolError::new(ErrorCode::UseBatch)
-                    .detail("an exhaustive search this broad runs in the batch class")
-                    .hint("pass k, narrow the scope, or use mode=repo_counts"),
-            ));
-        }
-        let verify_cap = self.budgets.verify_bytes(opts.class);
-        let repo_of = |ref_id: u32| snap.refs()[ref_id as usize].repo;
-        // Ranked order, phase A (ranking design §4.2): every doc of V is
-        // verified in the same canonical order, with no k stop and no
-        // `dominated` skip, and every verified group is scored and offered
-        // to the selector. Canonical order is untouched below.
-        let rank = opts.rank;
-        let spans = match &rank {
-            Some(_) => Some(crate::rank::Spans::new(prog)?),
-            None => None,
-        };
-        let mut ranked = rank.map(|_| ranked::Ranked::new(opts.k, opts.per_repo_limit));
-        // Nav availability is generation-wide and fixed at open (nav.md
-        // §6.5): the definition term reads it, never a per-doc state.
-        let nav = rank.is_some() && snap.nav_available();
-        let mut caps = match rank {
-            None => opts.per_repo_limit.map(RepoCaps::new),
-            Some(_) => None,
-        };
-        // Matching lines of each positive atom (BM25 tf), per doc.
-        let mut tfs: Vec<u64> = Vec::new();
-
-        // Top-k holds k + 1 groups so `k_limit` is reported exactly when
-        // more than k groups match. Under `per_repo_limit` it holds the
-        // surviving groups instead (`RepoCaps`).
-        let target = opts.k.map(|k| k + 1);
-        let mut heap: BinaryHeap<Key> = BinaryHeap::new();
-        let mut groups: Vec<(Key, Group)> = Vec::new();
-        let mut buf = Vec::new();
-        let mut truth = vec![false; plans.len()];
-        let mut stopped_at = None;
-        // Why verification stopped early: the byte budget, or the time
-        // budget (checked per document and inside one, per verifier
-        // window).
-        let mut timed_out = false;
-        let stop = || opts.cancel.check().is_some();
-        for (idx, (min_key, doc, occs)) in order.iter().enumerate() {
-            if let Some(t) = target.filter(|_| rank.is_none()) {
-                let top = match &caps {
-                    None => (heap.len() >= t).then(|| heap.peek().copied()).flatten(),
-                    Some(c) => c.nth_survivor(t - 1),
-                };
-                // Every later group has a key of at least `min_key`: with
-                // k + 1 surviving groups below it, none can enter the
-                // first k (a later group only ever displaces a group of
-                // its own repo with a larger key, design §17.2).
-                if top.is_some_and(|top| *min_key > top) {
-                    break;
-                }
-            }
-            if let Some(c) = &caps
-                && occs
-                    .iter()
-                    .all(|(key, o)| c.dominated(repo_of(o.ref_id), *key))
-            {
-                // Every occurrence lies past the first N groups of a repo
-                // that already has N + 1: nothing to verify or charge.
-                continue;
-            }
-            match opts.cancel.check() {
-                Some(Stop::Cancelled) => {
-                    return Err(Fail::Tool(ToolError::new(ErrorCode::Cancelled)));
-                }
-                Some(Stop::Deadline) => {
-                    stopped_at = Some(idx);
-                    timed_out = true;
-                    break;
-                }
-                None => {}
-            }
-            let content = snap.content(*doc)?;
-            let len = content.len() as u64;
-            if out.stats.verified_bytes + len > verify_cap {
-                stopped_at = Some(idx);
-                break;
-            }
-            out.stats.verified_bytes += len;
-            out.stats.verified_docs += 1;
-            let mut lines: BTreeMap<u64, Range<usize>> = BTreeMap::new();
-            let mut halted = false;
-            tfs.clear();
-            for (i, plan) in plans.iter().enumerate() {
-                truth[i] = false;
-                if prog.is_positive(i) {
-                    tfs.push(0);
-                }
-                if atom_cands[i].as_ref().is_some_and(|c| !c.contains(*doc)) {
-                    continue;
-                }
-                buf.clear();
-                if !plan.matcher.matching_lines_until(content, &mut buf, &stop) {
-                    // Stopped inside this document: it is not verified,
-                    // whatever its atoms found so far.
-                    halted = true;
-                    break;
-                }
-                truth[i] = !buf.is_empty();
-                if prog.is_positive(i) {
-                    if let Some(t) = tfs.last_mut() {
-                        *t = buf.len() as u64;
-                    }
-                    for (n, r) in buf.drain(..) {
-                        lines.entry(n).or_insert(r);
-                    }
-                }
-            }
-            if halted {
-                out.stats.verified_bytes -= len;
-                out.stats.verified_docs -= 1;
-                if opts.cancel.check() == Some(Stop::Cancelled) {
-                    return Err(Fail::Tool(ToolError::new(ErrorCode::Cancelled)));
-                }
-                stopped_at = Some(idx);
-                timed_out = true;
-                break;
-            }
-            if let Some(r) = &rank
-                && r.trace
-            {
-                out.verified.push(snap.blob_key(*doc)?.to_string());
-            }
-            if !prog.eval(&truth) || lines.is_empty() {
-                continue;
-            }
-            // The matchers whose matches are marked: the positive atoms
-            // that held in this document (the atoms whose lines `lines`
-            // holds).
-            let marks = match_spans.map(|shown| Marks {
-                matchers: plans
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| prog.is_positive(*i) && truth[*i])
-                    .map(|(_, p)| p.matcher.as_ref())
-                    .collect(),
-                lines: shown,
-                limit: self.budgets.line_bytes,
-            });
-            if let (Some(r), Some(sel), Some(sp)) = (&rank, &mut ranked, &spans) {
-                // Ranked: score the doc's groups (§3); the text is built
-                // only for a group that enters the selector's set.
-                let w = &r.weights;
-                let mut doc_score =
-                    crate::rank::static_score(w, crate::rank::intrinsic_noise(w, content))
-                        + crate::rank::content_term(
-                            w,
-                            &tfs,
-                            crate::rank::doc_lines(w, content),
-                            corpus.as_ref(),
-                            sp.flags(w, content, &lines),
-                        );
-                if let Some(n) = dup_repos.get(doc) {
-                    doc_score += crate::rank::dup_term(w, *n);
-                }
-                // The definition term (R2, both profiles) per grammar of
-                // the group's path: nav-available generations only.
-                let mut defs: Vec<(Option<Grammar>, u64)> = Vec::new();
-                let mut def_term = |path: &str| -> u64 {
-                    if w.w_def == 0 || !nav {
-                        return 0;
-                    }
-                    let g = lanternfish_nav::grammar_of(path);
-                    if let Some(&(_, t)) = defs.iter().find(|(x, _)| *x == g) {
-                        return t;
-                    }
-                    let t = match g.map(|g| snap.nav(*doc, g)) {
-                        Some(NavLookup::Record(rec)) => {
-                            let spans: Vec<Range<usize>> = rec
-                                .defs
-                                .iter()
-                                .map(|d| d.start as usize..(d.start as usize + d.len as usize))
-                                .collect();
-                            if sp.in_defs(w, content, &lines, &spans) {
-                                w.w_def
-                            } else {
-                                0
-                            }
-                        }
-                        // No grammar, nav unavailable, a missing or an
-                        // invalid record: 0, never a guess.
-                        _ => 0,
-                    };
-                    defs.push((g, t));
-                    t
-                };
-                // The text and spans are the document's, the same for
-                // every occurrence: built at most once, when the first of
-                // its groups enters the selector's set, and cloned for the
-                // rest (as canonical order does below).
-                let built = std::cell::OnceCell::new();
-                for &(key, o) in occs {
-                    let rf = self
-                        .view
-                        .handle(o.ref_id)
-                        .ok_or_else(|| anyhow::anyhow!("occurrence outside the view"))?;
-                    let path = snap.path(o.path_id)?;
-                    let rinfo = &snap.refs()[o.ref_id as usize];
-                    let default = snap.repos()[rinfo.repo as usize].default_ref == Some(o.ref_id);
-                    let score = doc_score
-                        + sp.path_term(w, path)
-                        + crate::rank::prior(w, path, default)
-                        + def_term(path);
-                    sel.offer(rinfo.repo, (std::cmp::Reverse(score), key), || {
-                        let (text, raw_lines, spans) = built
-                            .get_or_init(|| {
-                                line_texts(content, &lines, opts.line_text, marks.as_ref(), &broken)
-                            })
-                            .clone();
-                        Group {
-                            rf,
-                            path: path.to_string(),
-                            lines: text,
-                            raw_lines,
-                            match_count: lines.len() as u64,
-                            score,
-                            spans,
-                        }
-                    });
-                }
-                continue;
-            }
-            let mut score = 0;
-            if let Some(post) = &opts.post {
-                let Some(m) = post.check(content) else {
-                    continue;
-                };
-                if m.lines.is_empty() {
-                    return Err(Fail::Internal);
-                }
-                score = m.score;
-                lines = line_ranges(content, &m.lines);
-            }
-            // A post-verify check's lines are not the atoms' (`run_spans`
-            // never asks for spans with one).
-            let (text, raw_lines, spans) =
-                line_texts(content, &lines, opts.line_text, marks.as_ref(), &broken);
-            for &(key, o) in occs {
-                let rf = self
-                    .view
-                    .handle(o.ref_id)
-                    .ok_or_else(|| anyhow::anyhow!("occurrence outside the view"))?;
-                groups.push((
-                    key,
-                    Group {
-                        rf,
-                        path: snap.path(o.path_id)?.to_string(),
-                        lines: text.clone(),
-                        raw_lines: raw_lines.clone(),
-                        match_count: lines.len() as u64,
-                        score,
-                        spans: spans.clone(),
-                    },
-                ));
-                match &mut caps {
-                    Some(c) => c.add(repo_of(o.ref_id), key),
-                    None => {
-                        if let Some(t) = target {
-                            heap.push(key);
-                            if heap.len() > t {
-                                heap.pop();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(c) = &caps {
-            groups.retain(|(key, _)| c.survivors.contains(key));
-        }
-        groups.sort_unstable_by_key(|(key, _)| *key);
-        if let Some(idx) = stopped_at {
-            // Count the unverified files per (repo, ref): visible,
-            // in-scope occurrences only, less those already past their
-            // repo's cap.
-            let hint = match opts.cancel.time_budget() {
-                Some(b) if timed_out => time_budget_hint(b, opts.class),
-                _ => BUDGET_HINT.to_string(),
-            };
-            // Ranked order (§4.2): every unverified, visible, in-scope
-            // occurrence in the rest of the order; `caps` is `None` there.
-            let mut per_ref: BTreeMap<u32, u64> = BTreeMap::new();
-            for (_, _, occs) in &order[idx..] {
-                for (key, o) in occs {
-                    if caps
-                        .as_ref()
-                        .is_some_and(|c| c.dominated(repo_of(o.ref_id), *key))
-                    {
-                        continue;
-                    }
-                    *per_ref.entry(o.ref_id).or_default() += 1;
-                }
-            }
-            for (ref_id, n) in per_ref {
-                let rf = self
-                    .view
-                    .handle(ref_id)
-                    .ok_or_else(|| anyhow::anyhow!("occurrence outside the view"))?;
-                let (repo, name) = self.ref_name(&rf);
-                out.skipped.push(Skipped {
-                    count: Some(n),
-                    ..Skipped::new(
-                        "budget",
-                        SkipScope {
-                            repo: Some(repo.to_string()),
-                            ref_name: Some(name.to_string()),
-                        },
-                        "scope",
-                        hint.clone(),
-                    )
-                });
-                out.inexact.push(rf);
-            }
-            out.complete = false;
-            out.truncation = Some(Truncation::Budget);
-            out.timed_out |= timed_out;
-        }
-        let capped_repos: Option<Vec<u32>> = match (&caps, &ranked) {
-            (Some(c), _) => Some(c.capped().collect()),
-            (None, Some(r)) if opts.per_repo_limit.is_some() => Some(r.capped().collect()),
-            _ => None,
-        };
-        if let Some(capped_repos) = capped_repos {
-            // A repo is capped once an (N+1)-th group of it was verified,
-            // as k_limit needs a verified (k+1)-th group.
-            let mut capped: Vec<&str> = capped_repos
-                .into_iter()
-                .map(|r| self.snap.repos()[r as usize].id.as_str())
-                .collect();
-            capped.sort_unstable();
-            for repo in capped {
-                out.skipped.push(Skipped::new(
-                    "repo_cap",
-                    SkipScope {
-                        repo: Some(repo.to_string()),
-                        ref_name: None,
-                    },
-                    "scope.repos",
-                    "per_repo_limit reached; search this repo alone for the rest".to_string(),
-                ));
-                out.repo_capped = true;
-            }
-        }
-        if let Some(r) = ranked {
-            // Rank order (score desc, key asc); `groups` is empty here.
-            groups = r.into_groups().into_iter().map(|g| ((0, 0), g)).collect();
-        }
-        if let Some(k) = opts.k
-            && groups.len() > k
-        {
-            groups.truncate(k);
-            out.complete = false;
-            out.past_k = true;
-            if out.truncation.is_none() {
-                out.truncation = Some(Truncation::KLimit);
-            }
-        }
-        if out.repo_capped {
-            out.complete = false;
-            if out.truncation.is_none() {
-                out.truncation = Some(Truncation::RepoCap);
-            }
-        }
-        if broken.get() {
-            return Err(Fail::Internal);
-        }
-        out.groups = groups.into_iter().map(|(_, g)| g).collect();
-        Ok(())
     }
 
     /// The doc of a group this ctx produced (docs/design/nav.md §7.3):
@@ -2875,13 +2523,13 @@ impl Ctx {
         let mut v = Vec::new();
         for g in &o.groups {
             let (repo, rf) = self.ref_name(&g.rf);
-            for (n, text) in &g.lines {
+            for (n, text) in g.lines.iter() {
                 v.push(Hit {
                     repo: repo.to_string(),
                     ref_name: rf.to_string(),
                     path: g.path.clone(),
-                    line_number: *n,
-                    line_text: Some(text.clone()),
+                    line_number: n,
+                    line_text: Some(text.to_string()),
                 });
             }
         }
@@ -2994,5 +2642,94 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every match of one byte.
+    #[derive(Debug)]
+    struct Each(u8);
+
+    impl crate::snapshot::LineMatcher for Each {
+        fn matching_lines(&self, _: &[u8], _: &mut Vec<(u64, std::ops::Range<usize>)>) {}
+
+        fn reports_spans(&self) -> bool {
+            true
+        }
+
+        fn match_spans(
+            &self,
+            line: &[u8],
+            limit: usize,
+            out: &mut Vec<std::ops::Range<usize>>,
+        ) -> bool {
+            let at = |(i, b): (usize, &u8)| (*b == self.0).then_some(i..i + 1);
+            out.extend(
+                line.iter()
+                    .enumerate()
+                    .filter_map(at)
+                    .take_while(|r| r.start < limit),
+            );
+            true
+        }
+    }
+
+    /// The lines held of a file fill the bytes an answer has for them, also
+    /// when a line is cut inside a character and has matches past the cut.
+    #[test]
+    fn the_lines_held_fill_the_answer() {
+        use super::{Marks, Shown, line_texts};
+        use crate::search_code::{clip_spans, cut};
+        const MAX: usize = 11;
+        // Cut at 8 bytes: the character of 4 bytes after them does not fit.
+        // The last is shown as longer than it is, and its matches later.
+        let kinds: [&[u8]; 4] = [
+            "xxxxxxxx\u{1d11e}xxxx\n".as_bytes(),
+            "abcdefgh\u{1d11e}\n".as_bytes(),
+            "x\u{1d11e}\u{1d11e}xx\n".as_bytes(),
+            b"\xff\xff\xff\xffxxxxxx\n",
+        ];
+        for one in kinds {
+            let content = one.repeat(2_000);
+            let lines: std::collections::BTreeMap<u64, std::ops::Range<usize>> = (0..2_000)
+                .map(|i| (i as u64 + 1, i * one.len()..(i + 1) * one.len() - 1))
+                .collect();
+            let shown = Shown {
+                lines: usize::MAX,
+                bytes: 20_000,
+                line_bytes: MAX,
+                after: 0,
+            };
+            let each = Each(b'x');
+            for marked in [false, true] {
+                let marks = marked.then(|| Marks {
+                    matchers: vec![&each],
+                    lines: usize::MAX,
+                    limit: MAX,
+                });
+                let broken = std::cell::Cell::new(false);
+                let (text, _, spans) =
+                    line_texts(&content, &lines, true, Some(shown), marks.as_ref(), &broken);
+                assert!(!broken.get() && text.len() < 2_000);
+                let mut spans = spans.iter().flat_map(|s| s.iter());
+                let mut row = 0;
+                for (n, t) in text.iter() {
+                    let t = cut(t, MAX).0;
+                    row += serde_json::json!([n, t]).to_string().len() + 1;
+                    if marked {
+                        let s = clip_spans(&spans.next().unwrap(), t.len());
+                        row += serde_json::json!(s).to_string().len() + 1;
+                    }
+                }
+                assert!(row > shown.bytes, "{one:?} {marked}: {row} bytes");
+            }
+        }
+    }
+
+    /// A line whose number cannot be held is an error, not an absent line.
+    #[test]
+    fn a_line_that_cannot_be_held_is_told() {
+        let broken = std::cell::Cell::new(false);
+        let lines = [(1, 0..1), (1 << 32, 2..3)].into_iter().collect();
+        let (text, ..) = super::line_texts(b"x\nx\n", &lines, true, None, None, &broken);
+        assert!(text.is_empty() && broken.get());
     }
 }

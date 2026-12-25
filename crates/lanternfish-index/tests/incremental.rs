@@ -22,7 +22,8 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::{
-    SynthRepo, exhaustive, query, ref_at, repo_entry, streamed, synth_repo, walk_occurrences,
+    SynthRepo, exhaustive, query, ref_at, repo_entry, streamed, synth_repo, tree_commit,
+    walk_occurrences,
 };
 use lanternfish_core::{Engine, HitSet, Manifest, Query, SearchOpts, fixtures};
 use lanternfish_index::SpikeEngine;
@@ -294,6 +295,71 @@ fn live_index(g: &Generation) -> BTreeMap<(String, String), u32> {
         .collect()
 }
 
+/// The stream of places against the expander, for random docs and refs:
+/// the same places in canonical order, wherever a walk stops exactly the refs
+/// that have more, and each doc's own places and refs.
+fn check_places(step: usize, g: &Generation, rng: &mut ChaCha8Rng) {
+    let mut ex = g.expander().unwrap();
+    let mut of: Vec<Vec<(u32, u32)>> = Vec::new();
+    for d in 0..g.n_docs() {
+        let mut v = Vec::new();
+        ex.occurrences(d, &mut v).unwrap();
+        v.sort_unstable();
+        of.push(v);
+    }
+    for d in 0..g.n_docs() {
+        let want: RoaringBitmap = of[d as usize].iter().map(|&(s, _)| s).collect();
+        assert_eq!(g.refs_of_doc(d).unwrap(), want, "step {step}: refs of {d}");
+    }
+    for (docs, refs) in [(1.0, 1.0), (1.0, 0.4), (0.3, 1.0), (0.1, 0.5), (0.02, 0.3)] {
+        let docs: RoaringBitmap = (0..g.n_docs()).filter(|_| rng.random_bool(docs)).collect();
+        let refs: RoaringBitmap = (0..g.live_refs().len() as u32)
+            .filter(|_| rng.random_bool(refs))
+            .collect();
+        let mut want: Vec<(u32, u32, u32)> = docs
+            .iter()
+            .flat_map(|d| of[d as usize].iter().map(move |&(s, p)| (s, p, d)))
+            .filter(|(s, _, _)| refs.contains(*s))
+            .collect();
+        want.sort_by_key(|&(s, p, _)| (g.ref_rank(s), g.path_rank(p).unwrap()));
+
+        let mut places = g.places(&docs, &refs).unwrap();
+        let stop = rng.random_range(0..=want.len());
+        for (i, w) in want.iter().enumerate() {
+            if i == stop {
+                let rest = places.rest().unwrap();
+                let mut later: Vec<u32> = want[i..].iter().map(|w| w.0).collect();
+                later.dedup();
+                assert_eq!(rest, later, "step {step}");
+            }
+            assert_eq!(places.next().unwrap().as_ref(), Some(w), "step {step}: {i}");
+            if rng.random_bool(0.05) {
+                let d = docs.select(rng.random_range(0..docs.len() as u32)).unwrap();
+                let mut got = Vec::new();
+                let all = places
+                    .of_doc(d, &mut |s, p| {
+                        got.push((s, p));
+                        Ok(true)
+                    })
+                    .unwrap();
+                assert!(all);
+                got.sort_unstable();
+                let mut want = of[d as usize].clone();
+                want.retain(|(s, _)| refs.contains(*s));
+                assert_eq!(got, want, "step {step}: places of {d}");
+                let mut n = 0;
+                let all = places.of_doc(d, &mut |_, _| {
+                    n += 1;
+                    Ok(false)
+                });
+                assert_eq!((all.unwrap(), n), (want.is_empty(), want.len().min(1)));
+            }
+        }
+        assert_eq!(places.next().unwrap(), None, "step {step}");
+        assert!(places.rest().unwrap().is_empty(), "step {step}");
+    }
+}
+
 /// The occurrence-level API of the incrementally updated generation
 /// (opened pinned, through `cache`) against the rebuild's and the manifest
 /// walk, in string space (design `serving-incremental.md` §3): the
@@ -405,6 +471,8 @@ fn check_generation(
         assert_eq!(blobs(&g, &rg), truth, "step {step}: VB of {set:?}");
         assert_eq!(blobs(&f, &rf), truth, "step {step}: rebuild VB of {set:?}");
     }
+
+    check_places(step, &g, rng);
 
     // Canonical order: ranks sort exactly as the strings do.
     let mut by_rank: Vec<u32> = (0..g.live_refs().len() as u32).collect();
@@ -679,4 +747,59 @@ fn derived_refs_moved_twice_without_compaction() {
         gone_total += check_generation(step, &inc_dir, &fresh_dir, m, &mut rng, &cache).1;
     }
     assert!(gone_total > 0, "no step hid a base doc behind tombstones");
+}
+
+/// A ref that loses hundreds of files: what no longer stands on it, and the
+/// places that are left, are those of a rebuild.
+#[test]
+fn a_ref_that_loses_hundreds_of_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("r.git");
+    // Contents repeat: some stand only at paths that go, some at others too.
+    let files: Vec<(String, String)> = (0..900)
+        .map(|i| {
+            (
+                // `d-x/` comes before `d/`, though `d` comes before `d-x`.
+                format!("{}/e{}/f{i}", ["d", "d-x", "d.y"][i % 3], i % 7),
+                format!("text {}\n", i % 450),
+            )
+        })
+        .collect();
+    let commit = |keep: &dyn Fn(usize) -> bool| {
+        let v: Vec<(&str, &[u8])> = files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keep(*i))
+            .map(|(_, (p, c))| (p.as_str(), c.as_bytes()))
+            .collect();
+        tree_commit(&repo, "refs/heads/x", &v)
+    };
+    let all = commit(&|_| true);
+    let less = commit(&|i| i >= 400 && i % 5 != 0);
+    let manifest = |main: &(String, String)| {
+        let mut m = fixtures::build(&dir.path().join("fixtures")).unwrap();
+        m.repos.push(repo_entry(
+            "synth/one",
+            &repo,
+            vec![
+                ref_at("refs/heads/main", main),
+                ref_at("refs/heads/old", &all),
+            ],
+        ));
+        m.sort();
+        m
+    };
+    let (inc_dir, fresh_dir) = (dir.path().join("inc"), dir.path().join("fresh"));
+    std::fs::create_dir_all(&inc_dir).unwrap();
+    std::fs::create_dir_all(&fresh_dir).unwrap();
+    let mut inc = SpikeEngine::legacy_d2();
+    inc.index(&manifest(&all), &inc_dir).unwrap();
+    let m = manifest(&less);
+    let stats = inc.update(&m, &inc_dir).unwrap();
+    assert_eq!(stats.extra["incremental"], true);
+    let mut fresh = SpikeEngine::legacy_d2();
+    fresh.index(&m, &fresh_dir).unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(5);
+    let (_, gone) = check_generation(1, &inc_dir, &fresh_dir, &m, &mut rng, &SegmentCache::new());
+    assert!(gone > 0);
 }

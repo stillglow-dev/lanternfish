@@ -68,13 +68,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::admission::{CancelToken, Class};
-use crate::core::{Core, Ctx, RunOpts, SearchOutcome};
+use crate::core::{Core, Ctx, RunOpts, SearchOutcome, Shown};
 use crate::deps::DepsDb;
 use crate::error::{ErrorCode, ToolError};
 use crate::meta::{Envelope, SkipScope, Skipped, Truncation, TruncationReason};
 use crate::principal::Principal;
 use crate::program::{Filter, FilterGroup, Program};
-use crate::search_code::{ScopeArg, SearchCodeArgs, Syntax, compile_unscoped as compile};
+use crate::search_code::{ScopeArg, SearchCodeArgs, Syntax, compile_unscoped as compile, cut_cite};
 use crate::trees::ItemKind;
 use crate::visibility::RefHandle;
 use crate::where_else::{FileTarget, Meter, Target, WhereArgs, WhereMode, where_else_metered};
@@ -729,7 +729,8 @@ pub fn call(
     let over_budget = |rs: &[ClaimOut]| rs.iter().any(|r| r.reason_code == "budget");
     // Before the cap: it may turn every budget claim into a cap one.
     let budget_cut = over_budget(&results);
-    let capped = cap(&mut results, concise);
+    let query_note = a.claims.iter().find_map(crate::meta::query_note_in);
+    let capped = cap(&mut results, concise, crate::meta::note_bytes(query_note));
     let budget = over_budget(&results);
     let reason = cut_reason(budget, budget_cut, capped);
     let mut skipped = std::mem::take(&mut c.skipped);
@@ -739,7 +740,7 @@ pub fn call(
     let whole = short.is_none();
     skipped.extend(short);
     serde_json::to_value(Envelope {
-        query_note: a.claims.iter().find_map(crate::meta::query_note_in),
+        query_note,
         ..Envelope::of(&ctx, reason.is_none() && whole, reason, skipped, results)
     })
     .map_err(|_| ToolError::internal())
@@ -761,13 +762,14 @@ fn cut_reason(budget: bool, budget_cut: bool, capped: bool) -> Option<Truncation
     }
 }
 
-/// Turn trailing claims into `cap` until the results fit. Returns whether
-/// any was cut.
-fn cap(results: &mut [ClaimOut], concise_text: bool) -> bool {
+/// Turn trailing claims into `cap` until the results fit beside a note of
+/// `note` bytes. Returns whether any was cut.
+fn cap(results: &mut [ClaimOut], concise_text: bool, note: usize) -> bool {
     let over = |r: &[ClaimOut]| {
         let v = serde_json::to_value(r).unwrap_or(Value::Null);
-        serde_json::to_vec(&v).map_or(usize::MAX, |b| b.len()) > MAX_STRUCTURED_BYTES
-            || (concise_text && concise(&v).len() > MAX_CONCISE_BYTES)
+        serde_json::to_vec(&v).map_or(usize::MAX, |b| b.len().saturating_add(note))
+            > MAX_STRUCTURED_BYTES
+            || (concise_text && concise(&v).len() + note > MAX_CONCISE_BYTES)
     };
     let mut cut_any = false;
     let mut i = results.len();
@@ -873,7 +875,7 @@ impl<'a> Call<'a> {
         Ok(Checked {
             verdict: v.verdict,
             code: v.code,
-            evidence: v.evidence,
+            evidence: v.evidence.into_iter().map(cut_cite).collect(),
         })
     }
 }
@@ -902,7 +904,7 @@ impl Call<'_> {
             verdict: v.verdict,
             reason_code: v.code,
             reason: cut(&v.reason, MAX_REASON_BYTES),
-            evidence: v.evidence,
+            evidence: v.evidence.into_iter().map(cut_cite).collect(),
             cite_check: None,
             better_cite: None,
             qualifiers: v.qualifiers,
@@ -1022,6 +1024,18 @@ impl Call<'_> {
         prog: &Program,
         k: Option<usize>,
     ) -> Result<Option<SearchOutcome>, Result<V, Fatal>> {
+        self.run_shown(t, prog, k, Some(Shown::FIRST))
+    }
+
+    /// [`Checker::run`], with the lines of a file that are wanted.
+    #[allow(clippy::result_large_err)]
+    fn run_shown(
+        &mut self,
+        t: &Tgt,
+        prog: &Program,
+        k: Option<usize>,
+        shown: Option<Shown>,
+    ) -> Result<Option<SearchOutcome>, Result<V, Fatal>> {
         if self.over_budget() {
             return Ok(None);
         }
@@ -1041,6 +1055,7 @@ impl Call<'_> {
                 Class::Batch
             },
             line_text: true,
+            shown,
             cancel: self.cancel.clone(),
             per_repo_limit: None,
             post: None,
@@ -1061,14 +1076,16 @@ impl Call<'_> {
 
     /// Files of the claimed ref's tree passing `keep` whose content is not
     /// searchable: `(blocking, informational per reason)`; `None` when the
-    /// listing budget is spent.
+    /// listing budget is spent or the tree is too large to list.
     #[allow(clippy::type_complexity)]
     fn path_only(
         &mut self,
         t: &Tgt,
         keep: &dyn Fn(&str) -> bool,
     ) -> Result<Option<(u64, BTreeMap<&'static str, u64>)>, Fatal> {
-        let tree = self.ctx.tree(&t.rf)?;
+        let Some(tree) = self.ctx.listing(&t.rf)? else {
+            return Ok(None);
+        };
         self.listed = self.listed.saturating_add(tree.items.len() as u64);
         if self.listed > self.ctx.budgets().listing_entries {
             return Ok(None);
@@ -1118,7 +1135,7 @@ impl Call<'_> {
         let at = short(&t.id, &t.ref_name);
         let witness = |o: &SearchOutcome| {
             o.groups.first().map(|g| {
-                let line = g.lines.first().map(|(n, _)| *n as u32);
+                let line = g.lines.first().map(|(n, _)| n as u32);
                 cite(&t.id, &t.ref_name, &g.path, line)
             })
         };
@@ -1177,7 +1194,7 @@ impl Call<'_> {
         v: &V,
         ci: &str,
     ) -> Result<(&'static str, Option<String>), Fatal> {
-        let better = || v.evidence.first().cloned();
+        let better = || v.evidence.first().cloned().map(cut_cite);
         let Some((repo, rf, path, line)) = parse_cite(ci) else {
             return Ok(("not_found", better()));
         };
@@ -1212,8 +1229,8 @@ impl Call<'_> {
         // that does not hold the evidence may be there on the host.
         let stale = self.ctx.view().ref_may_lag(&rid, &rname);
         let miss = |c: &'static str| if stale { "index_stale" } else { c };
-        let tree = self.ctx.tree(&h)?;
-        if tree.get(path).is_none_or(|i| i.kind == ItemKind::Dir) {
+        let item = self.ctx.item(&h, path)?;
+        if item.is_none_or(|i| i.kind == ItemKind::Dir) {
             return Ok((miss("not_found"), better()));
         }
         if v.verdict != "supported" {
@@ -1230,14 +1247,19 @@ impl Call<'_> {
             let exact = Regex::new(&format!("^{}$", regex::escape(path)))
                 .map_err(|_| ToolError::internal())?;
             let prog = prog.and_filter(FilterGroup::one(Filter::File(exact)));
-            let o = match self.run(t, &prog, Some(1)) {
+            // The number of every line.
+            let numbers = Shown {
+                lines: usize::MAX,
+                ..Shown::FIRST
+            };
+            let o = match self.run_shown(t, &prog, Some(1), Some(numbers)) {
                 Ok(Some(o)) => o,
                 Ok(None) => return Ok((miss("not_evidence"), better())),
                 Err(Err(e)) => return Err(e),
                 Err(Ok(_)) => return Ok((miss("not_evidence"), better())),
             };
             let ok = o.groups.first().is_some_and(|g| {
-                line.is_none_or(|l| g.lines.iter().any(|(n, _)| *n == u64::from(l)))
+                line.is_none_or(|l| g.lines.iter().any(|(n, _)| n == u64::from(l)))
             });
             return Ok(if ok {
                 ("ok", None)
@@ -1444,7 +1466,7 @@ impl Call<'_> {
             Err(Ok(_)) => return Ok(Some(budget_v())),
         };
         if let Some(g) = o.groups.first() {
-            let line = g.lines.first().map(|(n, _)| *n as u32);
+            let line = g.lines.first().map(|(n, _)| n as u32);
             let c = cite(&t.id, &t.ref_name, &g.path, line);
             return Ok(Some(
                 V::unv(
@@ -2753,6 +2775,38 @@ pub fn concise(results: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Results that are exactly full without a note lose a claim with one.
+    #[test]
+    fn the_results_leave_room_for_the_query_note() {
+        let claims = |n: usize| {
+            vec![ClaimOut {
+                id: "0".into(),
+                kind: "contains".into(),
+                repo: "h/r".into(),
+                ref_name: None,
+                verdict: "supported",
+                reason_code: "found",
+                reason: String::new(),
+                evidence: vec!["x".repeat(n)],
+                cite_check: None,
+                better_cite: None,
+                qualifiers: None,
+            }]
+        };
+        let size = serde_json::to_vec(&claims(0)).unwrap().len();
+        let full = || claims(MAX_STRUCTURED_BYTES - size);
+        assert!(!cap(&mut full(), false, 0));
+        let note = crate::meta::note_bytes(crate::meta::query_note("\u{FFFD}"));
+        assert!(note > 0);
+        assert!(cap(&mut full(), false, note));
+
+        // The text has a limit of its own.
+        let fits = |n: &usize| !cap(&mut claims(*n), true, 0);
+        let most = (0..=MAX_CONCISE_BYTES).rev().find(fits).unwrap();
+        assert!(!cap(&mut claims(most), false, note));
+        assert!(cap(&mut claims(most), true, note));
+    }
 
     #[test]
     fn cites_parse() {

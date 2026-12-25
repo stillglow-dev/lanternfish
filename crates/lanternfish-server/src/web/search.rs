@@ -51,7 +51,7 @@ use crate::web::url::{FileParams, SearchParams, TreeParams, decode_query};
 use crate::web::view::INTERNAL;
 use crate::web::view::{
     CountRow, Envelope, FileRow, MatchRow, OrderV, SearchRows, ToolErr, error_block, honesty,
-    lossy_note, short_ref, status_of,
+    lossy_note, path_cut_note, short_ref, status_of,
 };
 use crate::web::{UiState, page, require_session, run_timed, timed};
 
@@ -553,7 +553,7 @@ fn pinned(repo: &str, rf: &str, path: &str, commit: &str, line: Option<u64>) -> 
 /// A result group's heading: `repo / path` on the first line, then the
 /// row's ref and the counts (the caller writes them inside `.gm` and
 /// closes both with `</span></h2>`), and the directory link last.
-fn group_head(h: &mut Html, repo: &str, rf: &str, path: &str, commit: &str) {
+fn group_head(h: &mut Html, repo: &str, rf: &str, (path, cut): (&str, bool), commit: &str) {
     let (short, kind) = short_ref(rf);
     // The repo links to its root at the row's ref (design §15.2).
     // A heading per result group (WCAG 1.3.1, design §18); the caller
@@ -562,11 +562,20 @@ fn group_head(h: &mut Html, repo: &str, rf: &str, path: &str, commit: &str) {
         .attr("href", &TreeParams::of(repo, Some(rf), "").url())
         .raw(">")
         .text(repo)
-        .raw("</a><span class=\"sep\"> / </span><a")
-        .attr("href", &pinned(repo, rf, path, commit, None))
-        .raw("><span class=\"path\">")
-        .text(path)
-        .raw("</span></a></span> <span class=\"gm\"><span class=\"ref\"")
+        .raw("</a><span class=\"sep\"> / </span>");
+    if cut {
+        h.raw("<span class=\"nolink path\">")
+            .text(path)
+            .raw("</span>");
+        path_cut_note(h, true);
+    } else {
+        h.raw("<a")
+            .attr("href", &pinned(repo, rf, path, commit, None))
+            .raw("><span class=\"path\">")
+            .text(path)
+            .raw("</span></a>");
+    }
+    h.raw("</span> <span class=\"gm\"><span class=\"ref\"")
         .attr("title", rf)
         .raw(">")
         .text(short)
@@ -1008,6 +1017,11 @@ fn pages<T>(h: &mut Html, p: &SearchParams, later: bool, shown: u64, e: &Envelop
     h.raw("</p>");
 }
 
+/// Most bytes of a results page whose line numbers are links [T]. Each
+/// link repeats the file's path, which can be thousands of bytes, so many
+/// matching lines in such a file would make a very large page. Past it the numbers are shown without a link.
+const LINKED_BYTES: usize = 8 << 20;
+
 fn matches(h: &mut Html, p: &SearchParams, rows: &[MatchRow], m: Option<&Matcher>) {
     if rows.is_empty() {
         return;
@@ -1017,7 +1031,13 @@ fn matches(h: &mut Html, p: &SearchParams, rows: &[MatchRow], m: Option<&Matcher
         h.raw("<li class=\"g\" tabindex=\"-1\"")
             .attr("id", &format!("g{i}"))
             .raw(">");
-        group_head(h, &r.repo, &r.ref_name, &r.path, &r.indexed_commit);
+        group_head(
+            h,
+            &r.repo,
+            &r.ref_name,
+            (&r.path, r.path_cut),
+            &r.indexed_commit,
+        );
         h.raw(" <span class=\"mc\">");
         plural(h, r.match_count, " matching line", " matching lines");
         h.raw("</span>");
@@ -1064,14 +1084,20 @@ fn matches(h: &mut Html, p: &SearchParams, rows: &[MatchRow], m: Option<&Matcher
                 Vec::new()
             };
             h.raw(if hit { "<tr>" } else { "<tr class=\"ctx\">" })
-                .raw("<th scope=\"row\"><a")
-                .attr(
-                    "href",
-                    &pinned(&r.repo, &r.ref_name, &r.path, &r.indexed_commit, Some(n)),
-                )
-                .raw(">")
-                .num(n)
-                .raw("</a></th><td><code>")
+                .raw("<th scope=\"row\">");
+            if r.path_cut || h.written() > LINKED_BYTES {
+                h.num(n);
+            } else {
+                h.raw("<a")
+                    .attr(
+                        "href",
+                        &pinned(&r.repo, &r.ref_name, &r.path, &r.indexed_commit, Some(n)),
+                    )
+                    .raw(">")
+                    .num(n)
+                    .raw("</a>");
+            }
+            h.raw("</th><td><code>")
                 .text_spans(text, &spans, "</mark>")
                 .raw("</code></td></tr>");
         }
@@ -1089,7 +1115,17 @@ fn matches(h: &mut Html, p: &SearchParams, rows: &[MatchRow], m: Option<&Matcher
                 })
                 .raw(". Every matching line is still shown.</p>");
         }
-        if r.lines_omitted > 0 {
+        if r.lines_omitted > 0 && p.lpf.as_deref() == Some("all") {
+            // Asked for every line already: these did not fit the answer.
+            h.raw("<p class=\"omitted\">");
+            plural(
+                h,
+                r.lines_omitted,
+                " more matching line in this file does not fit this page",
+                " more matching lines in this file do not fit this page",
+            );
+            h.raw("</p>");
+        } else if r.lines_omitted > 0 {
             let mut all = p.clone();
             all.lpf = Some("all".into());
             h.raw("<p class=\"omitted\"><a")
@@ -1174,7 +1210,13 @@ fn files(h: &mut Html, rows: &[FileRow]) {
         h.raw("<li class=\"g\" tabindex=\"-1\"")
             .attr("id", &format!("g{i}"))
             .raw(">");
-        group_head(h, &r.repo, &r.ref_name, &r.path, &r.indexed_commit);
+        group_head(
+            h,
+            &r.repo,
+            &r.ref_name,
+            (&r.path, r.path_cut),
+            &r.indexed_commit,
+        );
         h.raw(" <span class=\"mc\">");
         plural(h, r.match_count, " matching line", " matching lines");
         h.raw("</span>");

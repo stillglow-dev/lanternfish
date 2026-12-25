@@ -19,15 +19,17 @@
 //! are counted in a `non_utf8_path` `skipped[]` entry and make the answer
 //! `complete: false`.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
-use crate::admission::CancelToken;
+use crate::admission::{CancelToken, Class, ClockRun, Stop};
 use crate::canon;
 use crate::core::{Core, Ctx, RepoHandle};
 use crate::error::{ErrorCode, ToolError};
 use crate::meta::{Envelope, SkipScope, Skipped, Truncation, TruncationReason};
 use crate::principal::Principal;
-use crate::search_code::{Format, MAX_K};
+use crate::search_code::{Format, MAX_K, cut_path, long_paths_skip};
 use crate::trees::{ItemKind, TreeItem};
 use crate::visibility::RefHandle;
 
@@ -157,14 +159,13 @@ pub fn read_file(
     }
     let ctx = core.begin(p, a.snapshot.as_deref())?;
     let (_, rf) = resolve(&ctx, &a.repo, a.ref_name.as_deref())?;
-    let tree = ctx.tree(&rf)?;
     let (repo, rname) = ctx.ref_name(&rf);
-    let item = tree.get(path).ok_or_else(|| {
+    let item = ctx.item(&rf, path)?.ok_or_else(|| {
         ToolError::new(ErrorCode::UnknownPath)
             .detail(format!("no file {path:?} at {repo}@{rname}"))
             .hint("glob or list_tree show the paths of this ref")
     })?;
-    let content = ctx.file_content(&rf, item)?;
+    let content = ctx.file_content(&rf, &item)?;
     // One pass: count the lines, keep only the window's (at most `limit`
     // slices). Memory per call is the content plus the window, whatever
     // the content cap: a 16 MiB file of newlines is 16 M lines, and a
@@ -274,6 +275,9 @@ pub struct ListTreeArgs {
 pub struct TreeRow {
     /// Path from the repo root.
     pub path: String,
+    /// `path` is longer than any path a call can name, and cut there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub path_cut: bool,
     /// `file`, `dir`, `symlink`, `submodule` or `other`.
     pub kind: &'static str,
     /// Blob size (files and symlinks).
@@ -290,8 +294,10 @@ pub struct TreeRow {
 impl TreeRow {
     fn of(i: &TreeItem) -> Self {
         let dir = i.kind == ItemKind::Dir;
+        let (path, path_cut) = cut_path(&i.path);
         TreeRow {
-            path: i.path.clone(),
+            path,
+            path_cut,
             kind: i.kind.as_str(),
             size: i.size,
             searchable: (!dir).then(|| i.verdict.reason().is_none()),
@@ -432,7 +438,9 @@ pub fn list_tree_paged(
         None => (core.begin(p, a.snapshot.as_deref())?, None),
     };
     let (_, rf) = resolve(&ctx, &a.repo, a.ref_name.as_deref())?;
-    let tree = ctx.tree(&rf)?;
+    let listing = ctx.listing(&rf)?;
+    let listed = listing.is_some();
+    let tree = listing.unwrap_or_default();
     let (repo, rname) = ctx.ref_name(&rf);
     let commit = ctx.indexed_commit(&rf).to_string();
     if let Some(r) = &resume
@@ -446,7 +454,12 @@ pub fn list_tree_paged(
         );
     }
     if !dir.is_empty() {
-        match tree.get(dir) {
+        let found = if listed {
+            tree.get(dir).cloned()
+        } else {
+            ctx.item(&rf, dir)?
+        };
+        match found {
             None => {
                 return Err(ToolError::new(ErrorCode::UnknownPath)
                     .detail(format!("no directory {dir:?} at {repo}@{rname}"))
@@ -476,6 +489,8 @@ pub fn list_tree_paged(
     };
     let mut used = 0usize;
     let mut entries = Vec::new();
+    // The whole path of each entry, for the cursor.
+    let mut whole: Vec<&str> = Vec::new();
     let mut before = 0u64;
     let mut capped = false;
     for i in &tree.items {
@@ -502,6 +517,7 @@ pub fn list_tree_paged(
             break;
         }
         entries.push(row);
+        whole.push(&i.path);
     }
     let non_utf8 = tree
         .non_utf8
@@ -513,6 +529,9 @@ pub fn list_tree_paged(
         // On every page: the listing as a whole cannot name them.
         skipped.push(non_utf8_skip(&ctx, &rf, non_utf8, "path"));
     }
+    if !listed {
+        skipped.push(ctx.not_listed_skip(&rf, "path"));
+    }
     let mut out = TreeListingOut {
         repo: repo.to_string(),
         ref_name: rname.to_string(),
@@ -523,11 +542,20 @@ pub fn list_tree_paged(
         cursor: None,
     };
     let envelope = |out: TreeListingOut, capped: bool, hint: &str| {
+        let mut skipped = skipped.clone();
+        let paths_cut = out.entries.iter().filter(|e| e.path_cut).count() as u64;
+        if paths_cut > 0 {
+            let at = SkipScope {
+                repo: Some(out.repo.clone()),
+                ref_name: Some(out.ref_name.clone()),
+            };
+            skipped.push(long_paths_skip(at, paths_cut));
+        }
         Envelope::of(
             &ctx,
-            !capped && non_utf8 == 0,
+            !capped && listed && non_utf8 + paths_cut == 0,
             if capped { cut_reason(hint) } else { None },
-            skipped.clone(),
+            skipped,
             out,
         )
     };
@@ -551,10 +579,10 @@ pub fn list_tree_paged(
         }
         out.cursor = None;
     }
-    if capped && let Some(last) = out.entries.last() {
+    if capped && let Some(last) = out.entries.len().checked_sub(1) {
         let r = TreeResume {
             commit,
-            after: last.path.clone(),
+            after: whole[last].to_string(),
         };
         let r = serde_json::to_string(&r).map_err(|_| ToolError::internal())?;
         out.cursor = Some(core.put_cursor(p, &ctx, LIST_TREE, digest, r)?);
@@ -611,6 +639,9 @@ pub struct GlobRow {
     pub ref_name: String,
     /// Path.
     pub path: String,
+    /// `path` is longer than any path a call can name, and cut there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub path_cut: bool,
     /// The ref's pinned commit.
     pub indexed_commit: String,
     /// `file`, `symlink`, `submodule` or `other`.
@@ -639,26 +670,88 @@ pub fn glob(
     }
     let ctx = core.begin(p, a.snapshot.as_deref())?;
     let scope = ctx.scope_where(repos, a.refs.as_deref(), &|_| true)?;
-    let mut rows = Vec::new();
+    let mut rows: Vec<GlobRow> = Vec::new();
+    // The first `k` rows in canonical order, and one more to tell that
+    // there are more.
+    let keep_first = |rows: &mut Vec<GlobRow>| {
+        rows.sort_by(|x, y| {
+            (x.repo.as_bytes(), x.ref_name.as_bytes(), x.path.as_bytes()).cmp(&(
+                y.repo.as_bytes(),
+                y.ref_name.as_bytes(),
+                y.path.as_bytes(),
+            ))
+        });
+        rows.truncate(k + 1);
+    };
     let mut skipped = scope.skipped.clone();
     let mut short = false;
-    for rf in scope.refs() {
-        if cancel.check().is_some() {
-            return Err(ToolError::new(ErrorCode::Cancelled));
+    // Everything here is over visible refs. The listing budget is charged
+    // per distinct tree, refs in canonical order, as `search_code` does.
+    let mut refs: Vec<&RefHandle> = scope.refs().iter().collect();
+    refs.sort_by(|a, b| ctx.ref_name(a).cmp(&ctx.ref_name(b)));
+    let b = ctx.budgets();
+    // The first listing of a tree is slow, so a call over many refs gets
+    // more than the interactive time; but half of the batch time, for one
+    // more listing (up to a minute) can start just before the end, and the
+    // answer has to come before the request times out.
+    let _clock = ClockRun::start(cancel, b.wall(Class::Batch).map(|w| w / 2));
+    let mut charged = 0u64;
+    let mut trees = HashSet::new();
+    // Why the remaining refs are not looked at.
+    let mut cut: Option<&'static str> = None;
+    for rf in refs {
+        if cut.is_none() {
+            match cancel.check() {
+                Some(Stop::Cancelled) => return Err(ToolError::new(ErrorCode::Cancelled)),
+                Some(Stop::Deadline) => cut = Some("time budget"),
+                None => {}
+            }
         }
-        let tree = ctx.tree(rf)?;
         let (repo, rname) = ctx.ref_name(rf);
+        let not_looked_at = |why: &str| {
+            Skipped::new(
+                "budget",
+                SkipScope {
+                    repo: Some(repo.to_string()),
+                    ref_name: Some(rname.to_string()),
+                },
+                "scope",
+                format!("this ref was not listed ({why}); narrow scope.repos or refs"),
+            )
+        };
+        if let Some(why) = cut {
+            skipped.push(not_looked_at(why));
+            continue;
+        }
+        let Some(tree) = ctx.listing(rf)? else {
+            short = true;
+            skipped.push(ctx.not_listed_skip(rf, "scope"));
+            continue;
+        };
+        if trees.insert(ctx.tree_key(rf)?) {
+            charged = charged.saturating_add(tree.items.len() as u64);
+        }
+        if charged > b.listing_entries {
+            cut = Some("listing budget");
+            skipped.push(not_looked_at("listing budget"));
+            continue;
+        }
         for i in &tree.items {
             if i.kind != ItemKind::Dir && g.matches(&i.path) {
                 rows.push(GlobRow {
                     repo: repo.to_string(),
                     ref_name: rname.to_string(),
                     path: i.path.clone(),
+                    path_cut: false,
                     indexed_commit: ctx.indexed_commit(rf).to_string(),
                     kind: i.kind.as_str(),
                     searchable: i.verdict.reason().is_none(),
                     reason: i.verdict.reason(),
                 });
+                // Never every match at once: a tree can have millions.
+                if rows.len() >= 2 * MAX_K {
+                    keep_first(&mut rows);
+                }
             }
         }
         let non_utf8 = tree
@@ -671,26 +764,32 @@ pub fn glob(
             skipped.push(non_utf8_skip(&ctx, rf, non_utf8, "pattern"));
         }
     }
-    rows.sort_by(|x, y| {
-        (x.repo.as_bytes(), x.ref_name.as_bytes(), x.path.as_bytes()).cmp(&(
-            y.repo.as_bytes(),
-            y.ref_name.as_bytes(),
-            y.path.as_bytes(),
-        ))
+    keep_first(&mut rows);
+    let mut truncation = cut.map(|_| TruncationReason {
+        also: Vec::new(),
+        kind: Truncation::Budget,
+        hint: Some("see skipped[] for the refs not listed; narrow scope.repos or refs".into()),
     });
-    let mut truncation = None;
     let k_cut = rows.len() > k;
     if k_cut {
         rows.truncate(k);
-        truncation = Some(TruncationReason::new(
-            Truncation::KLimit,
-            "more paths matched: raise k, or narrow the pattern",
-        ));
+        truncation = Some(match truncation {
+            Some(t) => t.and(Truncation::KLimit, true),
+            None => TruncationReason::new(
+                Truncation::KLimit,
+                "more paths matched: raise k, or narrow the pattern",
+            ),
+        });
     }
-    let b = ctx.budgets();
-    let mut used = 0usize;
+    // A frozen set's answers stay as they were.
+    let query_note = match core.toolset().arm().is_frozen() {
+        true => None,
+        false => crate::meta::query_note(&a.pattern),
+    };
+    let mut used = crate::meta::note_bytes(query_note);
     let mut keep = rows.len();
-    for (n, r) in rows.iter().enumerate() {
+    for (n, r) in rows.iter_mut().enumerate() {
+        (r.path, r.path_cut) = cut_path(&r.path);
         used += row_bytes(r);
         if used > b.response_bytes {
             keep = n;
@@ -706,16 +805,24 @@ pub fn glob(
         } else {
             "response size cap: lower k or narrow the pattern"
         };
-        truncation = cut_reason(hint).map(|t| t.and(Truncation::KLimit, k_cut));
+        truncation = cut_reason(hint).map(|t| {
+            t.and(Truncation::KLimit, k_cut)
+                .and(Truncation::Budget, cut.is_some())
+        });
+    }
+    for r in rows.iter().filter(|r| r.path_cut) {
+        let at = SkipScope {
+            repo: Some(r.repo.clone()),
+            ref_name: Some(r.ref_name.clone()),
+        };
+        skipped.push(long_paths_skip(at, 1));
+        short = true;
     }
     let complete = truncation.is_none() && !short;
     let absent = rows.is_empty();
     let mut env = Envelope::of(&ctx, complete, truncation, skipped, rows);
     env.absence(absent);
-    // A frozen set's answers stay as they were.
-    if !core.toolset().arm().is_frozen() {
-        env.query_note = crate::meta::query_note(&a.pattern);
-    }
+    env.query_note = query_note;
     Ok(env)
 }
 
@@ -831,15 +938,21 @@ pub fn list_refs(
             kind_ok(name) && glob.as_ref().is_none_or(|g| g.matches(name) != g.negated)
         })
         .collect();
+    // Refs of which it is not known whether they contain the commit.
+    let mut open = 0u64;
     if let Some(c) = &commit {
         if cancel.check().is_some() {
             return Err(ToolError::new(ErrorCode::Cancelled));
         }
-        let keep = ctx.refs_containing(&refs, c)?;
+        let keep = ctx.refs_containing(&refs, c, cancel)?;
+        if cancel.check() == Some(crate::admission::Stop::Cancelled) {
+            return Err(ToolError::new(ErrorCode::Cancelled));
+        }
+        open = keep.iter().filter(|k| k.is_none()).count() as u64;
         refs = refs
             .into_iter()
             .zip(keep)
-            .filter_map(|(h, k)| k.then_some(h))
+            .filter_map(|(h, k)| (k == Some(true)).then_some(h))
             .collect();
     }
     let b = ctx.budgets();
@@ -868,6 +981,19 @@ pub fn list_refs(
         ctx.note_ref(h);
         rows.push(row);
     }
+    if open > 0 {
+        let at = SkipScope {
+            repo: Some(ctx.repo_name(&repo).to_string()),
+            ref_name: None,
+        };
+        let hint = "the history of these refs is too long to walk in one call: whether they \
+                    contain the commit is not known; pass glob or kind"
+            .to_string();
+        pending.push(Skipped {
+            count: Some(open),
+            ..Skipped::new("budget", at, "contains_commit", hint)
+        });
+    }
     // R121 (review M2): a filtered listing that lists nothing is an
     // absence ("no branch holds this commit", "no tag"); an unnameable
     // ref may be the one, so the `refs_unnameable` entry makes it short.
@@ -880,7 +1006,7 @@ pub fn list_refs(
     };
     let mut env = Envelope::of(
         &ctx,
-        !capped,
+        !capped && open == 0,
         if capped {
             cut_reason("entry cap: pass kind or glob")
         } else {

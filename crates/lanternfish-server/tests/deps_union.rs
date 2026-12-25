@@ -39,9 +39,10 @@ use lanternfish_server::deps::DepsDb;
 use lanternfish_server::deps_followup;
 use lanternfish_server::deps_union::{self, Pattern};
 use lanternfish_server::principal::Principal;
-use lanternfish_server::snapshot::{IndexSnapshot, StaticSource};
+use lanternfish_server::snapshot::{IndexSnapshot, RepoInfo, StaticSource};
 use lanternfish_server::tools;
 use lanternfish_server::toolset::{ARMS, Arm, Toolset};
+use lanternfish_server::trees::{MirrorTrees, NotListed, TreeListing, TreeSource};
 use lanternfish_server::visibility::{AllVisible, RefSetVisibility, Visibility};
 use serde_json::{Value, json};
 
@@ -911,6 +912,118 @@ fn a_budget_cut_is_incomplete_with_a_search_code_call_per_ref() {
         let r = answer(&c, "alice", "search_code", &call);
         assert!(r.get("ok").is_some(), "{r}");
     }
+}
+
+/// Trees of `h/widget` are too large to list.
+#[derive(Debug, Default)]
+struct WidgetTooLarge(MirrorTrees);
+
+impl TreeSource for WidgetTooLarge {
+    fn list(
+        &self,
+        repo: &RepoInfo,
+        tree: &str,
+        rules: &lanternfish_core::SkipRules,
+        indexed: &dyn Fn(&str) -> bool,
+    ) -> anyhow::Result<Arc<TreeListing>> {
+        if repo.id == "h/widget" {
+            return Err(NotListed("test").into());
+        }
+        self.0.list(repo, tree, rules, indexed)
+    }
+    fn read_blob(&self, repo: &RepoInfo, oid: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        self.0.read_blob(repo, oid)
+    }
+    fn contains(
+        &self,
+        repo: &RepoInfo,
+        commit: &str,
+        tips: &[&str],
+        cancel: &CancelToken,
+    ) -> anyhow::Result<Vec<Option<bool>>> {
+        self.0.contains(repo, commit, tips, cancel)
+    }
+}
+
+/// The sweep finds build files it cannot read by listing: a tree that is
+/// too much to list leaves its ref open, and says so.
+#[test]
+fn a_tree_too_large_to_list_leaves_the_sweep_incomplete() {
+    let f = fx();
+    let a = json!({"coordinate": "maven:com.example:widget"});
+    let core = Core::with_config(
+        Arc::new(StaticSource::new(f.full.snap.clone())),
+        Arc::new(AllVisible::new(t0())),
+        Arc::new(ManualClock::fixed()),
+        CoreConfig {
+            toolset: Toolset::new(Arm::Deps1Union, Some(DepsDb::open(&f.full.graph).unwrap()))
+                .unwrap(),
+            trees: Some(Arc::new(WidgetTooLarge::default())),
+            ..Default::default()
+        },
+    );
+    let budget = |v: &Value| -> BTreeSet<String> {
+        v["ok"]["skipped"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{v}"))
+            .iter()
+            .filter(|s| s["reason"] == "budget")
+            .map(|s| s["scope"]["repo"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let plain = answer(
+        &open(&f.full, Arm::Deps1Union),
+        "alice",
+        "lf_deps_dependents",
+        &a,
+    );
+    assert!(budget(&plain).is_empty(), "{plain}");
+    let got = answer(&core, "alice", "lf_deps_dependents", &a);
+    assert_eq!(
+        budget(&got),
+        BTreeSet::from(["h/widget".to_owned()]),
+        "{got}"
+    );
+    let env = &got["ok"];
+    assert_eq!(env["complete"], json!(false), "{env}");
+    let text = |v: &Value| v["ok"]["results"]["text_candidates"].clone();
+    assert_eq!(text(&got)["complete"], json!(false), "{env}");
+    assert_eq!(text(&got)["results"], text(&plain)["results"], "{env}");
+}
+
+/// The sweep keeps the files of all its patterns up to the bytes one
+/// answer may hold, and names the refs of those it left out.
+#[test]
+fn a_sweep_past_the_room_for_its_files_is_incomplete() {
+    let f = fx();
+    let a = json!({"coordinate": "maven:com.example:widget"});
+    let all = || Arc::new(AllVisible::new(t0()));
+    let run = |held_bytes: usize| {
+        let b = Budgets {
+            held_bytes,
+            ..Budgets::default()
+        };
+        let c = core_with(&f.full, all(), Arm::Deps1Union, b);
+        answer(&c, "alice", "lf_deps_dependents", &a)["ok"].clone()
+    };
+    let (whole, got) = (run(256 << 20), run(1));
+    let budget = |v: &Value| {
+        v["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["reason"] == "budget")
+            .count()
+    };
+    assert_eq!(budget(&whole), 0, "{whole}");
+    assert!(budget(&got) > 0, "{got}");
+    assert_eq!(got["complete"], json!(false), "{got}");
+    assert_eq!(got["results"]["text_candidates"]["complete"], json!(false));
+
+    // The bound is on the files of all patterns together, not only on each
+    // search, whose results take a third less here.
+    let least = (1..200).map(|i| i * 50).find(|b| budget(&run(*b)) == 0);
+    assert!(least.is_some_and(|b| b > 4_000), "{least:?}");
 }
 
 #[test]

@@ -2741,3 +2741,91 @@ fn the_quickstart_section_reaches_the_serving_visibility() {
         assert_eq!(format!("{a:?}"), format!("{b:?}"), "{who}");
     }
 }
+
+/// What the index role says of repositories over its limits reaches a
+/// reader of the whole repository, and changes nothing for anyone else:
+/// not for a stranger, and not for a reader of some refs, for whom the
+/// limit may come from refs that are hidden.
+#[test]
+fn an_index_limit_is_told_to_readers_of_the_whole_repo_only() {
+    let _log = log_sink::shared();
+    use lanternfish_daemon::indexer::OVER_LIMIT_FILE;
+    use lanternfish_server::visibility::{HeldWhy, NotIndexed};
+    let w = World::new();
+    let index = w.root.with_file_name("index");
+    std::fs::create_dir(&index).unwrap();
+    let (r, new, mono) = (key("ga", "r"), key("ga", "new"), key("ge", "mono"));
+    for k in [&r, &new, &mono] {
+        w.mem.repo(k, RepoVis::Private);
+    }
+    for k in [&r, &new] {
+        w.mem.repo_snapshot(k, at(0), &[(acct("7"), unit(k))]);
+        w.mem.tip(k, "refs/heads/main", &commit('d'));
+        w.mem.tip(k, "refs/heads/more", &commit('e'));
+        let id = format!("ga/{}", k.repo.as_str());
+        w.mem.repo_meta(k, &id, Some("refs/heads/main"));
+    }
+    w.mem.link("alice", &hid("ga"), "7");
+    w.mem.user_snapshot(&hid("ga"), "7", at(0), true, &[]);
+    w.mem.repo_snapshot(&mono, at(0), &[]);
+    w.mem.link("erin", &hid("ge"), "1000");
+    let sees = [class(&mono, "c1")];
+    w.mem.user_snapshot(&hid("ge"), "1000", at(0), true, &sees);
+    let classes = [
+        ("refs/heads/main", "c1"),
+        ("refs/heads/more", "c1"),
+        ("refs/heads/hidden", "c2"),
+    ];
+    w.mem.classes(&mono, Some(AclMode::Classes), &classes);
+    for (name, _) in classes {
+        w.mem.tip(&mono, name, &commit('d'));
+    }
+    // The default moved to a ref erin sees: she is told, held or not.
+    w.mem.repo_meta(&mono, "ge/mono", Some("refs/heads/more"));
+    let main = [("refs/heads/main", 'a')];
+    let s = snap(
+        1,
+        &[(&r, w.bound(&r), &main), (&mono, w.bound(&mono), &main)],
+    );
+    let vis = w.vis().with_index_dir(index.clone());
+    let view = |who: &str| vis.view(&p(who), &s).unwrap();
+    // Only the file changes, and is seen, while the store does not.
+    w.mem.at_version(Some(1));
+    let who = ["alice", "erin", "nobody"];
+    let before = who.map(|x| view(x).pending().cloned().unwrap());
+    let (r_id, new_id) = ("ga/r".to_string(), "ga/new".to_string());
+    assert!(before[0].held_repos.is_empty());
+    assert_eq!(before[1].default_moved["ge/mono"], "refs/heads/more");
+    assert!(before[0].unindexed_repos.contains(&new_id));
+    let more = &before[1].refs.values().next().unwrap()["refs/heads/more"];
+    assert_eq!(more.why, NotIndexed::Indexing);
+
+    let say = |keys: &[&RepoKey]| {
+        let text = serde_json::to_vec(keys).unwrap();
+        let tmp = index.join("new");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(&tmp, index.join(OVER_LIMIT_FILE)).unwrap();
+    };
+    say(&[&r, &new, &mono]);
+    let after = who.map(|x| view(x).pending().cloned().unwrap());
+    for (id, served) in [(&r_id, true), (&new_id, false)] {
+        let h = &after[0].held_repos[id];
+        assert_eq!((&h.why, h.served), (&HeldWhy::IndexLimit, served), "{id}");
+    }
+    // Not "being indexed", so no advice to retry.
+    assert!(after[0].refs.is_empty() && after[0].unindexed_repos.is_empty());
+    assert!(!view("alice").has_no_shortfall());
+    assert_eq!(after[1..], before[1..]);
+
+    // Up to date, or not named: no hold.
+    say(&[&r]);
+    assert_eq!(view("alice").pending().unwrap().held_repos.len(), 1);
+    w.mem.at_version(None);
+    w.mem.tip(&r, "refs/heads/main", &commit('a'));
+    w.mem.forget_tip(&r, "refs/heads/more");
+    assert!(view("alice").pending().unwrap().held_repos.is_empty());
+    // A file that cannot be read hides nothing.
+    std::fs::write(index.join(OVER_LIMIT_FILE), "{").unwrap();
+    let p = view("alice").pending().cloned().unwrap();
+    assert!(p.held_repos.is_empty() && p.unindexed_repos.contains(&new_id));
+}

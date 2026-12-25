@@ -31,8 +31,8 @@ use crate::web::html::{self, AssetPaths, Html};
 use crate::web::session::mask;
 use crate::web::url::{FileParams, SymbolParams, TreeParams, decode_query};
 use crate::web::view::{
-    Envelope, NavOut, NavRowV, ToolErr, browse_panel, person_error, short_ref, status_of,
-    unparsed_words,
+    Envelope, NavOut, NavRowV, ToolErr, browse_panel, path_cut_note, person_error, short_ref,
+    status_of, unparsed_words,
 };
 use crate::web::{UiState, page, require_session, run_timed, timed};
 
@@ -476,11 +476,20 @@ fn rows_table(h: &mut Html, rows: &[&NavRowV], sym: &str) {
                 .attr("title", &row.ref_name)
                 .raw(">")
                 .text(short)
-                .raw("</span> · <a")
-                .attr("href", &pinned(None).url())
-                .raw("><span class=\"path\">")
-                .text(&row.path)
-                .raw("</span></a></td></tr>");
+                .raw("</span> · ");
+            if row.path_cut {
+                h.raw("<span class=\"nolink path\">")
+                    .text(&row.path)
+                    .raw("</span>");
+                path_cut_note(h, true);
+            } else {
+                h.raw("<a")
+                    .attr("href", &pinned(None).url())
+                    .raw("><span class=\"path\">")
+                    .text(&row.path)
+                    .raw("</span></a>");
+            }
+            h.raw("</td></tr>");
             last = Some(key);
         }
         let text = crate::web::file::crlf(&row.line_text);
@@ -490,11 +499,17 @@ fn rows_table(h: &mut Html, rows: &[&NavRowV], sym: &str) {
             .collect();
         let link = format!("{}#L{}", pinned(Some(row.line)).url(), row.line);
         // `tr.r`: j/k move between rows, o/Enter open the line (app.js).
-        h.raw("<tr class=\"r\" tabindex=\"-1\"><th scope=\"row\"><a")
-            .attr("href", &link)
-            .raw(">")
-            .num(row.line)
-            .raw("</a></th><td class=\"role\">")
+        h.raw("<tr class=\"r\" tabindex=\"-1\"><th scope=\"row\">");
+        if row.path_cut {
+            h.num(row.line);
+        } else {
+            h.raw("<a")
+                .attr("href", &link)
+                .raw(">")
+                .num(row.line)
+                .raw("</a>");
+        }
+        h.raw("</th><td class=\"role\">")
             .text(&role_words(row))
             .raw("</td><td><code>")
             .text_spans(text, &spans, "</mark>")

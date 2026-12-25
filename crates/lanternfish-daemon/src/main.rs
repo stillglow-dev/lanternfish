@@ -396,6 +396,19 @@ fn principal_run(cmd: PrincipalCmd) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Have glibc give freed buffers of 128 KiB and more back to the system. By
+/// itself it raises that bound to as much as 32 MiB once such buffers were
+/// freed, and then each thread that ran a large search keeps what it used.
+fn give_memory_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[allow(unsafe_code)]
+    // SAFETY: mallopt sets a number in the allocator, before any other
+    // thread runs. A refusal (0) leaves the default: more memory is kept.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 << 10);
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     // The nav parse worker (docs/design/nav.md §5): this binary re-run by
     // the supervisor with a cleared environment, dispatched before the
@@ -408,6 +421,7 @@ fn main() -> anyhow::Result<()> {
     }
     match Cli::parse().cmd {
         Cmd::Run { config } => {
+            give_memory_back();
             let c = Config::load_to_serve(&config)?;
             // The same check as `check-config`, before anything starts
             // (R46).

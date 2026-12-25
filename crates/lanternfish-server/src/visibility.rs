@@ -217,6 +217,10 @@ pub enum HeldWhy {
     /// advertisement caps (R49): the ones already indexed keep updating,
     /// new ones are not indexed. A shortfall; `Repo` mode only.
     RefCap,
+    /// Its new content is over a limit on what one repository may cost the
+    /// index: left out until it fits, not until a retry. A shortfall;
+    /// `Repo` mode only, since refs the reader cannot see count too.
+    IndexLimit,
     /// The sync role holds it for a cause this version does not know (a
     /// newer version recorded it; R68 review L1). Told with no cause, since
     /// a newer cause may derive from refs the reader cannot see. A
@@ -261,6 +265,11 @@ impl RefHandle {
     /// The snapshot ref id (internal; for [`IndexSnapshot`] calls).
     pub fn id(&self) -> u32 {
         self.id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(id: u32) -> Self {
+        RefHandle { id, _priv: () }
     }
 }
 

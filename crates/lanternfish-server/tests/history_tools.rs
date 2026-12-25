@@ -5593,6 +5593,7 @@ impl lanternfish_server::diff::RevisionDiff for CutDiff {
         Ok(Arc::new(lanternfish_server::diff::TreeDiff {
             entries: Vec::new(),
             truncated: true,
+            stopped_early: true,
         }))
     }
 

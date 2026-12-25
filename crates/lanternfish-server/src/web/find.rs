@@ -34,7 +34,7 @@ use crate::web::search::{canon_suggestion, try_link, typed_number};
 use crate::web::session::mask;
 use crate::web::url::{FileParams, FindParams, TreeParams, decode_query};
 use crate::web::view::{
-    Envelope, GlobRowV, INTERNAL, ToolErr, browse_panel, person_error, short_ref,
+    Envelope, GlobRowV, INTERNAL, ToolErr, browse_panel, path_cut_note, person_error, short_ref,
 };
 use crate::web::{UiState, page, require_session, run_timed, timed};
 
@@ -259,7 +259,7 @@ fn results(h: &mut Html, p: &FindParams, e: &Envelope<Vec<GlobRowV>>) {
         h.raw("<tr class=\"r\" tabindex=\"-1\"")
             .attr("id", &format!("r{i}"))
             .raw("><td>");
-        if r.kind == "file" {
+        if r.kind == "file" && !r.path_cut {
             h.raw("<a")
                 .attr("href", &pinned(r))
                 .raw("><span class=\"path\">")
@@ -269,6 +269,7 @@ fn results(h: &mut Html, p: &FindParams, e: &Envelope<Vec<GlobRowV>>) {
             h.raw("<span class=\"nolink path\">")
                 .text(&r.path)
                 .raw("</span>");
+            path_cut_note(h, r.path_cut);
         }
         let dir = r.path.rsplit_once('/').map_or("", |(d, _)| d);
         h.raw("</td><td><a class=\"dirlink\"")

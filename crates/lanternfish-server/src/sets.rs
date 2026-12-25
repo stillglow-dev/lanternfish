@@ -62,14 +62,14 @@ use serde_json::{Value, json};
 use crate::admission::{CancelToken, Class};
 use crate::canon::{self, PathGlob};
 use crate::claims::{Call, check_dep_coordinate, path_only_counts};
-use crate::core::{Core, Ctx, RunOpts, Scope};
+use crate::core::{Core, Ctx, Scope};
 use crate::deps::DepsDb;
 use crate::error::{ErrorCode, ToolError};
 use crate::meta::{Envelope, SkipScope, Skipped, Truncation, TruncationReason};
 use crate::principal::Principal;
 use crate::program::{CNode, Filter, FilterGroup, Program};
 use crate::search_code::{
-    Format, ScopeArg, SearchCodeArgs, Syntax, check_lists, compile_unscoped as compile,
+    Format, ScopeArg, SearchCodeArgs, Syntax, check_lists, compile_unscoped as compile, cut_cite,
 };
 use crate::trees::TreeListing;
 use crate::visibility::RefHandle;
@@ -716,7 +716,7 @@ struct Sets<'a> {
     u: Vec<RefHandle>,
     names: Vec<(String, String)>,
     /// Listings fetched (charged once each).
-    trees: HashMap<usize, Arc<TreeListing>>,
+    trees: HashMap<usize, Option<Arc<TreeListing>>>,
     /// `cells[slot][ref]`.
     cells: Vec<Vec<Cell>>,
     /// The program of each content slot, for the path-only check.
@@ -764,16 +764,9 @@ impl Sets<'_> {
         if self.over_budget() {
             return Ok(vec![Cell::U("budget"); n]);
         }
-        let opts = RunOpts {
-            k: None,
-            class: Class::Batch,
-            line_text: true,
-            cancel: self.cancel.clone(),
-            per_repo_limit: None,
-            post: None,
-            rank: None,
-        };
-        let o = self.ctx.run(prog, &self.scope, &opts)?;
+        let o = self
+            .ctx
+            .tally(prog, &self.scope, Class::Batch, self.cancel.clone())?;
         self.call.spent = self.call.spent.saturating_add(o.stats.verified_bytes);
         let idx: HashMap<RefHandle, usize> =
             self.u.iter().enumerate().map(|(i, h)| (*h, i)).collect();
@@ -789,55 +782,52 @@ impl Sets<'_> {
                 }
             })
             .collect();
-        for g in &o.groups {
-            let Some(&i) = idx.get(&g.rf) else {
+        for t in &o.tally {
+            let Some(&i) = idx.get(&t.rf) else {
                 return Err(ToolError::internal());
             };
-            if !matches!(cells[i], Cell::T(_)) {
-                let (repo, rf) = &self.names[i];
-                let mut first_lossy = false;
-                let first = g.lines.first().map(|(line, text)| {
-                    let text = text.trim_end_matches(['\r', '\n']);
-                    let shown = cut(text, MAX_FIRST_TEXT);
-                    // Without the mark `cut` ends a shortened text with.
-                    let kept = match shown.strip_suffix('…') {
-                        Some(k) if text.len() > MAX_FIRST_TEXT => k,
-                        _ => &shown,
-                    };
-                    first_lossy = g.is_lossy(*line, kept);
-                    format!("{}: {shown}", cite(repo, rf, &g.path, Some(*line)))
-                });
-                cells[i] = Cell::T(Ev {
-                    files: 0,
-                    lines: 0,
-                    first,
-                    first_lossy,
-                    inexact: inexact.contains(&g.rf),
-                });
-            }
-            if let Cell::T(ev) = &mut cells[i] {
-                ev.files += 1;
-                ev.lines += g.match_count;
-            }
+            let (repo, rf) = &self.names[i];
+            let (path, line, raw) = &t.first;
+            let text = String::from_utf8_lossy(raw);
+            let text = text.trim_end_matches(['\r', '\n']);
+            let shown = cut(text, MAX_FIRST_TEXT);
+            // Without the mark `cut` ends a shortened text with.
+            let kept = match shown.strip_suffix('…') {
+                Some(k) if text.len() > MAX_FIRST_TEXT => k,
+                _ => &shown,
+            };
+            cells[i] = Cell::T(Ev {
+                files: t.files,
+                lines: t.lines,
+                first_lossy: lanternfish_core::is_lossy(raw, kept),
+                first: Some(format!(
+                    "{}: {shown}",
+                    cut_cite(cite(repo, rf, path, Some(*line)))
+                )),
+                inexact: inexact.contains(&t.rf),
+            });
         }
         Ok(cells)
     }
 
     /// The listing of U's `i`-th ref, charged on first use; `None` past the
-    /// listing budget.
+    /// listing budget, or for a tree too large to list.
     fn listing(&mut self, i: usize) -> Result<Option<Arc<TreeListing>>, ToolError> {
         if let Some(t) = self.trees.get(&i) {
-            return Ok(Some(t.clone()));
+            return Ok(t.clone());
         }
         if self.cancel.check().is_some() {
             return Err(ToolError::new(ErrorCode::Cancelled));
         }
-        let tree = self.ctx.tree(&self.u[i])?;
+        let Some(tree) = self.ctx.listing(&self.u[i])? else {
+            self.trees.insert(i, None);
+            return Ok(None);
+        };
         self.call.listed = self.call.listed.saturating_add(tree.items.len() as u64);
         if self.call.listed > self.ctx.budgets().listing_entries {
             return Ok(None);
         }
-        self.trees.insert(i, tree.clone());
+        self.trees.insert(i, Some(tree.clone()));
         Ok(Some(tree))
     }
 
@@ -854,7 +844,7 @@ impl Sets<'_> {
                 if it.kind != crate::trees::ItemKind::Dir && ok(&it.path) {
                     if ev.first.is_none() {
                         let (repo, rf) = &self.names[i];
-                        ev.first = Some(cite(repo, rf, &it.path, None));
+                        ev.first = Some(cut_cite(cite(repo, rf, &it.path, None)));
                     }
                     ev.files += 1;
                 }
@@ -889,7 +879,7 @@ impl Sets<'_> {
             let c = self.call.depends_on_ref(self.u[i], subject)?;
             cells.push(match c.verdict {
                 "supported" => Cell::T(Ev {
-                    first: c.evidence.first().cloned(),
+                    first: c.evidence.first().cloned().map(cut_cite),
                     ..Ev::default()
                 }),
                 "contradicted" => Cell::F,
@@ -1473,6 +1463,7 @@ pub fn call(
         universe: rows.len(),
         matched_total: matched.len(),
         unknown_total: unknown.len(),
+        query_note: args.get("terms").and_then(crate::meta::query_note_in),
     };
     while page.len() > 1 && over_cap(&head, &page, concise_text) {
         page.pop();
@@ -1519,7 +1510,7 @@ pub fn call(
     let mut env = Envelope::of(&ctx, reason.is_none() && whole, reason, skipped, results);
     // R121: no matched row in the whole answer is an absence answer.
     env.absence(head.matched_total == 0);
-    env.query_note = args.get("terms").and_then(crate::meta::query_note_in);
+    env.query_note = head.query_note;
     serde_json::to_value(env).map_err(|_| ToolError::internal())
 }
 
@@ -1577,6 +1568,7 @@ struct Head {
     universe: usize,
     matched_total: usize,
     unknown_total: usize,
+    query_note: Option<&'static str>,
 }
 
 fn results_value(h: &Head, page: &[(u8, Value)], cursor: Option<&str>) -> Value {
@@ -1608,8 +1600,10 @@ fn results_value(h: &Head, page: &[(u8, Value)], cursor: Option<&str>) -> Value 
 /// Would the page overflow a response cap (with room for a cursor)?
 fn over_cap(h: &Head, page: &[(u8, Value)], concise_text: bool) -> bool {
     let v = results_value(h, page, Some(CURSOR_ROOM));
-    serde_json::to_vec(&v).map_or(usize::MAX, |b| b.len()) > MAX_STRUCTURED_BYTES
-        || (concise_text && concise(&v).len() > MAX_CONCISE_BYTES)
+    let note = crate::meta::note_bytes(h.query_note);
+    serde_json::to_vec(&v).map_or(usize::MAX, |b| b.len().saturating_add(note))
+        > MAX_STRUCTURED_BYTES
+        || (concise_text && concise(&v).len() + note > MAX_CONCISE_BYTES)
 }
 
 /// A stand-in as long as a real cursor token, for the cap check.
@@ -1757,6 +1751,36 @@ mod tests {
 
     fn names() -> Vec<&'static str> {
         vec!["A", "B", "C"]
+    }
+
+    /// A page that is exactly full without a note is over with one.
+    #[test]
+    fn a_page_leaves_room_for_the_query_note() {
+        let mut h = Head {
+            within: Within::Ref,
+            universe: 1,
+            matched_total: 1,
+            unknown_total: 0,
+            query_note: None,
+        };
+        let page = |n: usize| vec![(0, json!("x".repeat(n)))];
+        let size = |n: usize| {
+            results_value(&h, &page(n), Some(CURSOR_ROOM))
+                .to_string()
+                .len()
+        };
+        let full = page(MAX_STRUCTURED_BYTES - size(0));
+        assert!(!over_cap(&h, &full, false));
+        h.query_note = crate::meta::query_note("\u{FFFD}");
+        assert!(over_cap(&h, &full, false));
+
+        // The text has a limit of its own.
+        h.query_note = None;
+        let fits = |n: &usize| !over_cap(&h, &page(*n), true);
+        let most = (0..=MAX_CONCISE_BYTES).rev().find(fits).unwrap();
+        h.query_note = crate::meta::query_note("\u{FFFD}");
+        assert!(!over_cap(&h, &page(most), false));
+        assert!(over_cap(&h, &page(most), true));
     }
 
     #[test]

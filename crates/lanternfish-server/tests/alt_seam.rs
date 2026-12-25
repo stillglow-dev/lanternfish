@@ -89,6 +89,7 @@ impl SearchBackend for NativeAsBackend {
                 k: None,
                 class: Class::Batch,
                 line_text: opts.line_text,
+                shown: None,
                 cancel: CancelToken::new(),
                 per_repo_limit: None,
                 post: None,
@@ -183,9 +184,14 @@ fn explain_query_fields() {
     // (serialized from the struct: `Value` would sort the keys).
     let args: SearchCodeArgs = serde_json::from_value(a.clone()).unwrap();
     let s = serde_json::to_string(
-        &explain_query(&native, &Principal::user("alice"), &args)
-            .unwrap()
-            .results,
+        &explain_query(
+            &native,
+            &Principal::user("alice"),
+            &args,
+            &CancelToken::new(),
+        )
+        .unwrap()
+        .results,
     )
     .unwrap();
     let keys = [

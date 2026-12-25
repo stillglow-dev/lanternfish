@@ -23,10 +23,10 @@
 
 use serde::Serialize;
 
-use crate::admission::Class;
+use crate::admission::{CancelToken, Class};
 use crate::core::Core;
 use crate::error::{ErrorCode, ToolError};
-use crate::meta::Envelope;
+use crate::meta::{Envelope, Truncation, TruncationReason};
 use crate::principal::Principal;
 use crate::search_code::{Mode, SearchCodeArgs, Syntax, compile};
 
@@ -130,6 +130,7 @@ pub fn explain_query(
     core: &Core,
     p: &Principal,
     a: &SearchCodeArgs,
+    cancel: &CancelToken,
 ) -> Result<Envelope<Explanation>, ToolError> {
     let c = compile(a)?;
     let order = crate::search_code::effective_order(core, a, &c)?;
@@ -154,7 +155,7 @@ pub fn explain_query(
     }
     let ex = match alt {
         Some(_) => None,
-        None => Some(ctx.explain(&c.program, &scope)?),
+        None => Some(ctx.explain(&c.program, &scope, c.class, cancel)?),
     };
     let mut names: Vec<(String, String)> = scope
         .refs()
@@ -257,7 +258,16 @@ pub fn explain_query(
         rank,
         warnings,
     };
-    let mut env = Envelope::of(&ctx, true, None, scope.skipped.clone(), out);
+    let mut skipped = scope.skipped.clone();
+    // The counts stop where the time budget did.
+    let stopped = ex.map(|e| e.skipped).unwrap_or_default();
+    let cut = stopped.first().map(|s| TruncationReason {
+        kind: Truncation::Budget,
+        hint: Some(s.suggested.hint.clone()),
+        also: Vec::new(),
+    });
+    skipped.extend(stopped);
+    let mut env = Envelope::of(&ctx, cut.is_none(), cut, skipped, out);
     env.query_note = crate::meta::query_note(&a.query);
     Ok(env)
 }

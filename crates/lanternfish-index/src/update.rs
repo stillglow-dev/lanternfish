@@ -41,10 +41,12 @@ use lanternfish_core::{
     BlobKey, BlobReader, Bounded, EntryMode, GitRepo, IndexStats, Manifest, SkipReason, SkipRules,
 };
 
+use lanternfish_core::git::child::{self, ChildLimits, LimitKind};
 use lanternfish_core::{Lease, LeaseError};
 
 use crate::build::{IndexBuilder, SkipCounts};
 use crate::format::{CONTENT_FILE, INDEX_FILE};
+use crate::limits::{BuildOpts, OverlayUse, check_repo};
 use crate::locks::{
     BASE_IN_PLACE_PIN, PINS_DIR, PublishGuard, PublishMode, TRASH_PREFIX, pin_path,
     record_segments, writer_lock,
@@ -329,9 +331,18 @@ pub fn parse_diff_tree_records(out: &[u8]) -> Result<Vec<DiffRecord>> {
     Ok(records)
 }
 
+/// Most bytes of a tree diff that no other bound is set for.
+const DIFF_BYTES: u64 = 512 << 20;
+
 /// Full-record tree diff of `old` against `new` (root tree OIDs), renames
 /// off, gitlinks compared by id.
 pub fn diff_tree_records(git: &GitRepo, old: &str, new: &str) -> Result<Vec<DiffRecord>> {
+    diff_records_within(git, old, new, DIFF_BYTES)
+}
+
+/// [`diff_tree_records`] of at most `bytes` as git writes them: more is
+/// [`lanternfish_core::Error::GitLimit`].
+fn diff_records_within(git: &GitRepo, old: &str, new: &str, bytes: u64) -> Result<Vec<DiffRecord>> {
     let mut cmd = git.command();
     cmd.args([
         "diff-tree",
@@ -346,7 +357,8 @@ pub fn diff_tree_records(git: &GitRepo, old: &str, new: &str) -> Result<Vec<Diff
         old,
         new,
     ]);
-    let out = cmd.output().context("running git diff-tree")?;
+    let out = child::output(&mut cmd, None, ChildLimits::INDEX, bytes)
+        .context("running git diff-tree")?;
     ensure!(
         out.status.success(),
         "git diff-tree {old} {new} failed: {}",
@@ -390,27 +402,52 @@ pub fn parse_diff_tree(out: &[u8]) -> Result<Vec<Change>> {
         .collect())
 }
 
-/// Tree diff of `old` against `new` (root tree OIDs), renames off.
-pub fn diff_trees(git: &GitRepo, old: &str, new: &str) -> Result<Vec<Change>> {
-    Ok(diff_tree_records(git, old, new)?
+/// Tree diff of `old` against `new` (root tree OIDs), renames off, of at
+/// most `bytes` ([`diff_records_within`]).
+fn diff_trees(git: &GitRepo, old: &str, new: &str, bytes: u64) -> Result<Vec<Change>> {
+    Ok(diff_records_within(git, old, new, bytes)?
         .into_iter()
         .map(Change::from)
         .collect())
 }
 
-/// Every non-tree entry of `root` as an addition.
-fn list_all(git: &GitRepo, root: &str) -> Result<Vec<Change>> {
-    Ok(git
-        .ls_tree(root)?
-        .into_iter()
-        .filter(|e| e.mode != EntryMode::Tree)
-        .map(|e| Change {
-            old: false,
-            old_side: None,
-            new: Some((e.mode, e.oid)),
-            path: e.path,
-        })
-        .collect())
+/// Every non-tree entry of `root` as an addition; `None` when there are
+/// more than `most`.
+fn list_all(git: &GitRepo, root: &str, most: u64) -> Result<Option<Vec<Change>>> {
+    let mut out = Vec::new();
+    let mut over = false;
+    let r = git.ls_tree_each(root, false, |e| {
+        over = out.len() as u64 == most;
+        if !over {
+            out.push(Change {
+                old: false,
+                old_side: None,
+                new: Some((e.mode, e.oid)),
+                path: e.path,
+            });
+        }
+        Ok(!over)
+    });
+    if over {
+        return Ok(None);
+    }
+    r?;
+    Ok(Some(out))
+}
+
+/// Whether `e` is a git child that wrote more than its reader takes.
+fn over_output(e: &anyhow::Error) -> bool {
+    use lanternfish_core::Error::GitLimit;
+    let is = |c: &(dyn std::error::Error + 'static)| {
+        matches!(
+            c.downcast_ref(),
+            Some(GitLimit {
+                kind: LimitKind::Output,
+                ..
+            })
+        )
+    };
+    e.chain().any(is)
 }
 
 /// An index builder for the base's scheme.
@@ -1002,6 +1039,20 @@ pub fn update_with_nav(
     memory_budget: Option<usize>,
     nav: Option<&NavBuild>,
 ) -> Result<Option<IndexStats>> {
+    update_within(dir, manifest, rules, &BuildOpts::budget(memory_budget), nav)
+}
+
+/// [`update_with_nav`] with bounds of the caller's. A repository over them
+/// is [`lanternfish_core::Error::GitLimit`]; changes that do not fit an
+/// overlay are [`crate::limits::OverlayFull`], which names a repository that changed.
+/// Nothing is published then.
+pub fn update_within(
+    dir: &Path,
+    manifest: &Manifest,
+    rules: &SkipRules,
+    opts: &BuildOpts,
+    nav: Option<&NavBuild>,
+) -> Result<Option<IndexStats>> {
     manifest.validate()?;
     let started = Instant::now();
     if read_record(dir)?.is_none() {
@@ -1124,7 +1175,7 @@ pub fn update_with_nav(
         builder: None,
         builder_dir: ov_dir.clone(),
         scheme: base.scheme().clone(),
-        memory_budget,
+        memory_budget: opts.memory_budget,
         new_docs: 0,
         c: Counters::default(),
     };
@@ -1141,7 +1192,11 @@ pub fn update_with_nav(
         }
     };
     let mut refs = Vec::with_capacity(manifest.ref_count());
+    let mut used = OverlayUse::new(opts.limits);
     for repo in &manifest.repos {
+        used.begin_repo(&repo.repo_id);
+        // Whether this repository, changed, was found within its bounds.
+        let mut checked = false;
         let brepo = base_repo
             .get(repo.repo_id.as_str())
             .filter(|b| b.hash_algo == repo.hash_algo);
@@ -1179,8 +1234,10 @@ pub fn update_with_nav(
             // (A previous overlay without counts over a base with them, as
             // an older binary writes, is not reused: its refs would lack
             // counts the generation has.)
-            if let Some(p) = prev_ref.get(&(repo.repo_id.as_str(), rf.name.as_str()))
-                && p.root_tree == rf.root_tree
+            let served = prev_ref
+                .get(&(repo.repo_id.as_str(), rf.name.as_str()))
+                .filter(|p| p.root_tree == rf.root_tree);
+            if let Some(p) = served
                 && (!counting || p.skipped.is_some())
                 && let RefSource::Derived {
                     base_ref: pb,
@@ -1189,6 +1246,8 @@ pub fn update_with_nav(
                 } = &p.source
             {
                 res.c.refs_reused += 1;
+                let path_bytes = adds.iter().map(|a| a.path.len() as u64).sum();
+                used.take((adds.len() + tombstones.len()) as u64, path_bytes, false)?;
                 let prev_meta = prev_index.map(Index::meta);
                 let mut out = Vec::with_capacity(adds.len());
                 for a in adds {
@@ -1228,6 +1287,10 @@ pub fn update_with_nav(
                 });
                 continue;
             }
+            if !checked {
+                check_repo(g, repo, &opts.limits)?;
+                checked = true;
+            }
             let pick = brepo.and_then(|b| {
                 same.copied().or_else(|| {
                     base_ref
@@ -1235,20 +1298,39 @@ pub fn update_with_nav(
                         .copied()
                 })
             });
-            let (from, changes) = match pick {
-                Some(b) => match diff_trees(g, base_root[b as usize], &rf.root_tree) {
-                    Ok(c) => (Some(b), c),
-                    // The base tree is gone from the mirror (e.g. pruned
-                    // after a force push): list the ref in full instead.
-                    Err(_) => {
-                        res.c.diff_fallbacks += 1;
-                        res.c.refs_listed_in_full += 1;
-                        (None, list_all(g, &rf.root_tree)?)
+            // What is served already is no change, however it is derived.
+            let changed = served.is_none();
+            let diff_bytes = if changed {
+                used.diff_bytes()
+            } else {
+                DIFF_BYTES
+            };
+            let diff = match pick {
+                Some(b) => {
+                    match diff_trees(g, base_root[b as usize], &rf.root_tree, diff_bytes) {
+                        Ok(c) => Some((Some(b), c)),
+                        Err(e) if changed && over_output(&e) => {
+                            return Err(used.this_repo().into());
+                        }
+                        // The base tree is gone from the mirror (e.g. pruned
+                        // after a force push): list the ref in full instead.
+                        Err(_) => {
+                            res.c.diff_fallbacks += 1;
+                            None
+                        }
                     }
-                },
+                }
+                None => None,
+            };
+            let (from, changes) = match diff {
+                Some(d) => d,
                 None => {
                     res.c.refs_listed_in_full += 1;
-                    (None, list_all(g, &rf.root_tree)?)
+                    let most = if changed { used.room() } else { u64::MAX };
+                    let Some(c) = list_all(g, &rf.root_tree, most)? else {
+                        return Err(used.over_room().into());
+                    };
+                    (None, c)
                 }
             };
             res.c.diff_entries += changes.len() as u64;
@@ -1263,6 +1345,13 @@ pub fn update_with_nav(
             } else {
                 None
             };
+            // Before the content of anything new is read. An entry with an
+            // old and a new side can take two.
+            let sides = changes
+                .iter()
+                .map(|c| u64::from(c.old) + u64::from(c.new.is_some()));
+            let path_bytes = changes.iter().map(|c| c.path.len() as u64).sum();
+            used.take(sides.sum(), path_bytes, changed)?;
             let mut tombstones = Vec::new();
             let mut adds = Vec::new();
             for ch in changes {
@@ -1326,7 +1415,8 @@ pub fn update_with_nav(
                 // An old side could not be read: count this ref from its
                 // own full listing (it depends on nothing else).
                 let mut c = SkipCounts::new();
-                for ch in list_all(g, &rf.root_tree)? {
+                let all = list_all(g, &rf.root_tree, u64::MAX)?;
+                for ch in all.into_iter().flatten() {
                     if let Some((mode, oid)) = ch.new {
                         let key = BlobKey::new(repo.hash_algo, &oid)?;
                         let reason = res
@@ -1544,6 +1634,17 @@ pub fn compact_with_nav(
     memory_budget: Option<usize>,
     nav: Option<&NavBuild>,
 ) -> Result<IndexStats> {
+    compact_within(dir, manifest, rules, &BuildOpts::budget(memory_budget), nav)
+}
+
+/// [`compact_with_nav`] with bounds of the caller's, as [`update_within`].
+pub fn compact_within(
+    dir: &Path,
+    manifest: &Manifest,
+    rules: &SkipRules,
+    opts: &BuildOpts,
+    nav: Option<&NavBuild>,
+) -> Result<IndexStats> {
     let fp = crate::manifest_fingerprint(manifest);
     ensure!(
         read_record(dir)?.is_some(),
@@ -1570,7 +1671,7 @@ pub fn compact_with_nav(
     let rel = format!("{SEGMENTS_DIR}/base-{generation:08}");
     let seg = dir.join(&rel);
     fs::create_dir_all(&seg).with_context(|| format!("creating {}", seg.display()))?;
-    let mut stats = crate::build_any(&scheme, rules, manifest, &seg, memory_budget)?;
+    let mut stats = crate::build_any(&scheme, rules, manifest, &seg, opts)?;
     if let (Some(nb), Some(view)) = (nav, &nav_view) {
         let reuse = nav::reuse_of(view, true);
         let report = nav::build_base(nb, &seg, &fp, &reuse, view.available())?;
@@ -1622,7 +1723,7 @@ pub(crate) fn rebuild_into_segment(
     manifest: &Manifest,
     scheme: &AnyScheme,
     rules: &SkipRules,
-    memory_budget: Option<usize>,
+    opts: &BuildOpts,
     nav: Option<&NavBuild>,
     mode: PublishMode,
 ) -> Result<IndexStats> {
@@ -1634,7 +1735,7 @@ pub(crate) fn rebuild_into_segment(
     let rel = format!("{SEGMENTS_DIR}/base-{generation:08}");
     let seg = dir.join(&rel);
     fs::create_dir_all(&seg).with_context(|| format!("creating {}", seg.display()))?;
-    let mut stats = crate::build_any(scheme, rules, manifest, &seg, memory_budget)?;
+    let mut stats = crate::build_any(scheme, rules, manifest, &seg, opts)?;
     if let Some(nb) = nav {
         let report = nav::build_base(nb, &seg, &fp, &nav::Reuse::default(), false)?;
         stats.extra.insert("nav".into(), report);

@@ -603,8 +603,7 @@ impl RgBackend {
             if !prog.occ_passes(&repo, path) || !prog.eval(&truth) || lines.is_empty() {
                 continue;
             }
-            let mut text = Vec::new();
-            let mut raw_lines = Vec::new();
+            let mut text = crate::core::LinesBuf::default();
             if line_text {
                 let content = std::fs::read(dir.root.join(path)).map_err(|e| {
                     eprintln!("rg backend: reading {path:?}: {e}");
@@ -613,7 +612,7 @@ impl RgBackend {
                 let mut want = lines.iter().copied().peekable();
                 for (n, l) in lanternfish_core::split_lines(&content) {
                     if want.peek() == Some(&n) {
-                        text.push((n, crate::core::line_text(n, l, &mut raw_lines)));
+                        text.push(n, l);
                         want.next();
                     }
                 }
@@ -623,6 +622,10 @@ impl RgBackend {
                     continue;
                 }
             }
+            let Some((text, raw_lines)) = text.finish() else {
+                eprintln!("rg backend: {path:?}: too many or too long lines");
+                return Err(ToolError::internal());
+            };
             out.push(Group {
                 rf: h,
                 path: path.to_string(),

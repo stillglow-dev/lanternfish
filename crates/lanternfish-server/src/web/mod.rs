@@ -556,7 +556,23 @@ async fn guard(State(st): State<Arc<UiState>>, req: Request, next: Next) -> Resp
     {
         fixed(&st, 403, "Forbidden", "This request was refused.")
     } else {
-        next.run(req).await
+        let who = session_cookie(&st, req.headers()).and_then(|id| st.store.who(id));
+        let r = next.run(req).await;
+        match who {
+            Some(who) => crate::http::until_sent(&st.core, &who, r)
+                .await
+                .unwrap_or_else(|_| {
+                    fixed(
+                        &st,
+                        429,
+                        "Too many open pages",
+                        "The server holds as many unread pages for you as it can. Try again \
+                         shortly.",
+                    )
+                }),
+            // Signed out: a small fixed page, a redirect or an asset.
+            None => r,
+        }
     };
     let h = r.headers_mut();
     h.insert(header::CONTENT_SECURITY_POLICY, st.csp());

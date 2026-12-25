@@ -47,7 +47,7 @@ use crate::web::session::mask;
 use crate::web::url::{BlameParams, FileParams, HistoryParams, decode_query, parse_lines};
 use crate::web::view::{
     BlameOut, Envelope, FileHistoryOut, LineHistoryOut, OrderV, PersonV, ToolErr, honesty_panel,
-    person_error, person_error_as, status_of, utc,
+    path_cut_note, person_error, person_error_as, status_of, utc,
 };
 use crate::web::{UiState, page, require_session, run_timed, see_other, timed};
 
@@ -443,6 +443,7 @@ fn withheld_words(reason: &str) -> &'static str {
         "file_too_large" => "not shown: a side of the file is too large",
         "excluded_by_config" => "not shown: a side of the file is excluded by the server's rules",
         "not_checked" => "not shown: the change could not be checked",
+        "budget" => "not shown: more line ranges than one answer holds",
         _ => "not shown",
     }
 }
@@ -847,6 +848,9 @@ fn blame_body(h: &mut Html, p: &BlameParams, e: &Envelope<BlameOut>, window: u64
         if let Some(op) = &l.orig_path {
             title.push_str(" at ");
             title.push_str(op);
+            if l.orig_path_cut {
+                title.push_str(" (path cut)");
+            }
             if l.orig_path_lossy {
                 title.push_str(PATH_LOSSY);
             }
@@ -935,14 +939,17 @@ fn blame_body(h: &mut Html, p: &BlameParams, e: &Envelope<BlameOut>, window: u64
             h.raw(" at <span class=\"path\">")
                 .text(&pv.path)
                 .raw("</span>");
+            path_cut_note(h, pv.path_cut);
             if pv.path_lossy {
                 h.raw(PATH_LOSSY);
             }
             // The file's change in this commit, on the compare page (R89):
             // the path this commit gives it, against `previous`.
             let here = l.orig_path.as_deref().unwrap_or(&r.path);
-            // An altered path names no file: no link.
-            if !l.orig_path_lossy
+            // A path that was cut or altered names another file, or none:
+            // no link.
+            if !l.orig_path_cut
+                && !l.orig_path_lossy
                 && let Some(href) = compare_file_href(&r.repo, &pv.commit, &l.commit, here)
             {
                 h.raw(" · <a").attr("href", &href).raw(">Compare</a>");

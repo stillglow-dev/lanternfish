@@ -622,6 +622,7 @@ fn ranked_run_with(core: &Core, who: &str, args: &Value, rank: RankOpts) -> Sear
             k: c.k,
             class: c.class,
             line_text: true,
+            shown: None,
             cancel: CancelToken::new(),
             per_repo_limit: c.per_repo_limit,
             post: None,

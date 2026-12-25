@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use super::{Ctx, RepoHandle};
+use crate::admission::CancelToken;
 use crate::canon;
 use crate::diff::TreeDiff;
 use crate::error::{ErrorCode, ToolError};
@@ -63,6 +64,16 @@ fn unknown_commit(repo: &str, commit: &str) -> ToolError {
         )
 }
 
+/// The error for a commit the caller can see whose object was not read.
+fn unread_commit(e: &anyhow::Error, commit: &str) -> ToolError {
+    if crate::diff::stopped_by_limit(e) {
+        return ToolError::new(ErrorCode::UnknownCommit)
+            .detail(format!("commit {commit} is too large to read here"))
+            .hint("read it in a clone");
+    }
+    crate::oplog::internal_at("revs.commit_tree", "mirror_read")
+}
+
 /// Is `s` spelled as a full commit id (any algorithm)? Such a spelling is
 /// always a commit, never a ref name.
 pub fn looks_like_commit(s: &str) -> bool {
@@ -112,14 +123,25 @@ impl Ctx {
                 ref_name: None,
             });
         }
-        let reach = self.refs_containing(&refs, &commit)?;
-        if !reach.iter().any(|&b| b) {
-            return Err(unknown_commit(&info.id, &commit));
+        let reach = self.refs_containing(&refs, &commit, &CancelToken::new())?;
+        if !reach.contains(&Some(true)) {
+            // The same for every id the walk did not come to.
+            return Err(if reach.contains(&None) {
+                ToolError::new(ErrorCode::UnknownCommit)
+                    .detail(format!(
+                        "{commit} was not found in {} before the walk of its history was \
+                         stopped; it may be there",
+                        info.id
+                    ))
+                    .hint("name a ref, or a commit that is a visible ref's tip")
+            } else {
+                unknown_commit(&info.id, &commit)
+            });
         }
         let tree = self
             .diff
             .commit_tree(info, &commit)
-            .map_err(|_| crate::oplog::internal_at("revs.commit_tree", "mirror_read"))?;
+            .map_err(|e| unread_commit(&e, &commit))?;
         Ok(Revision {
             ctx: self.nonce,
             repo: repo.id,
@@ -148,7 +170,7 @@ impl Ctx {
         let tree = self
             .diff
             .commit_tree(info, u.id().as_str())
-            .map_err(|_| crate::oplog::internal_at("revs.commit_tree", "mirror_read"))?;
+            .map_err(|e| unread_commit(&e, u.id().as_str()))?;
         Ok(Revision {
             ctx: self.nonce,
             repo: repo.id,
@@ -243,25 +265,30 @@ impl Ctx {
 
     /// Contents of entry sides of `d`, as [`Ctx::side_sizes`]. A missing
     /// blob is `internal` (the trees are in the mirror, so are their
-    /// blobs).
+    /// blobs). `None`: git's memory or time limit stopped the read.
     pub fn side_contents(
         &self,
         d: &RevDiff,
         sides: &[(usize, bool)],
-    ) -> Result<Vec<Vec<u8>>, ToolError> {
+    ) -> Result<Option<Vec<Vec<u8>>>, ToolError> {
         if d.ctx != self.nonce {
             return Err(crate::oplog::internal_at("revs.sides", "invariant"));
         }
         let ids = Self::side_ids(d, sides)?;
-        let got = self
+        let read = self
             .diff
-            .read_blobs(&self.snap.repos()[d.repo as usize], &ids)
-            .map_err(|_| crate::oplog::internal_at("revs.read_blobs", "mirror_read"))?;
+            .read_blobs(&self.snap.repos()[d.repo as usize], &ids);
+        let got = match read {
+            Ok(got) => got,
+            Err(e) if crate::diff::stopped_by_limit(&e) => return Ok(None),
+            Err(_) => return Err(crate::oplog::internal_at("revs.read_blobs", "mirror_read")),
+        };
         if got.len() != ids.len() {
             return Err(crate::oplog::internal_at("revs.sides", "mirror_read"));
         }
         got.into_iter()
             .map(|b| b.ok_or_else(|| crate::oplog::internal_at("revs.read_blobs", "mirror_read")))
-            .collect()
+            .collect::<Result<_, _>>()
+            .map(Some)
     }
 }
