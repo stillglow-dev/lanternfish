@@ -1016,6 +1016,9 @@ fn is_usual(v: &View<'_>, k: usize) -> bool {
 /// Whether the folders that are named at `i` are others than `src/main`, or
 /// may be: what is not a string on the same line is not known.
 fn moves(v: &View<'_>, i: usize) -> bool {
+    if names_none(v, i) {
+        return false;
+    }
     let line = v.toks.get(i).map_or(0, |t| t.line);
     let rest = v.toks.iter().skip(i + 1).take(MAX_FOLDERS);
     let mut read = false;
@@ -1027,6 +1030,33 @@ fn moves(v: &View<'_>, i: usize) -> bool {
         }
     }
     !read
+}
+
+/// Whether the list that is given at `i` is an empty one and nothing else:
+/// `srcDirs = []`, `setSrcDirs(emptyList())`. A set of sources has none then.
+fn names_none(v: &View<'_>, i: usize) -> bool {
+    let (from, given) = match (v.p(i + 1, '='), v.p(i + 1, '(')) {
+        (true, _) => (i + 2, false),
+        (_, true) => (i + 2, true),
+        _ => return false,
+    };
+    const EMPTY: &[&str] = &["emptyList", "emptySet", "files", "listOf", "setOf"];
+    let end = if v.p(from, '[') && v.p(from + 1, ']') {
+        from + 2
+    } else if EMPTY.iter().any(|w| v.id(from, w)) && v.p(from + 1, '(') && v.p(from + 2, ')') {
+        from + 3
+    } else {
+        return false;
+    };
+    let end = match given {
+        true if v.p(end, ')') => end + 1,
+        true => return false,
+        false => end,
+    };
+    // More than that can follow: `[] + x`.
+    let last = v.toks.get(end - 1).map(|t| t.line);
+    let next = v.toks.get(end);
+    next.is_none_or(|n| n.is_p('}') || n.is_p(';') || Some(n.line) != last && !n.is_p('.'))
 }
 
 /// Most tokens looked at after a `srcDirs`. With more they are not known.
