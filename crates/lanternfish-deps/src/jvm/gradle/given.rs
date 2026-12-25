@@ -242,6 +242,9 @@ enum How {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Whose {
     Mine,
+    /// `this.x`: in Groovy the script, whatever project the block around is
+    /// for.
+    This,
     Root,
     Parent,
     /// `project(":x")`.
@@ -263,6 +266,8 @@ struct Use {
 pub(super) struct Here<'p> {
     /// The project whose code it is.
     project: &'p Project,
+    /// The one that the script is run for. A block in it can be for another.
+    runs: &'p Project,
     /// The script that has the code.
     script: usize,
     /// Not in the value of another variable.
@@ -488,7 +493,8 @@ impl Gradle<'_> {
         let deps = self.scripts.get(p.script).map(|s| &s.facts.deps);
         deps.into_iter().flatten().any(|d| {
             step(1);
-            d.others.is_some() || d.spread.as_ref().is_some_and(|s| !s.with_self)
+            let far = |s: &super::Spread| !s.with_self || s.of_root;
+            d.others.is_some() || d.spread.as_ref().is_some_and(far)
         })
     }
 
@@ -833,7 +839,7 @@ impl Gradle<'_> {
         let rest = name.get(key.len() + 1..);
         let script = self.scripts.get(here.script)?;
         let kotlin = script.file.path.ends_with(".kts");
-        if here.top && self.from.borrow().1.iter().any(|b| b == key) && u.how == How::Name {
+        if here.top && self.from.borrow().bound.iter().any(|b| b == key) && u.how == How::Name {
             self.doubt(name);
         }
         // What was found, the nearest first.
@@ -849,9 +855,14 @@ impl Gradle<'_> {
                 if f.values.many.contains(key) || late || !seen {
                     self.doubt(name);
                 }
-                let mut of = f.vars.get(name).map(|v| Got::Val(v, here));
+                let made = self.made(here, key);
+                if made.is_none() {
+                    self.doubt(name);
+                }
+                let there = made.unwrap_or(here);
+                let mut of = f.vars.get(name).map(|v| Got::Val(v, there));
                 if let (None, Some(rest), Some(v)) = (&of, rest, f.vars.get(key)) {
-                    of = member(v, rest, here);
+                    of = member(v, rest, there);
                 }
                 found.push(of.unwrap_or(Got::Unknown));
                 if !f.values.maybe.contains(key) || f.values.holds(key, here.at) {
@@ -882,12 +893,9 @@ impl Gradle<'_> {
         let start = match &u.whose {
             // In Kotlin a name alone is a variable of the script, whatever
             // project the block around it is for.
-            Whose::Mine if kotlin && u.how == How::Name && !EACH.contains(&key) => {
-                let own = self.places.of_script.get(&here.script);
-                let own = own.and_then(|&i| self.projects.get(i));
-                own.unwrap_or(here.project)
-            }
-            Whose::Mine => here.project,
+            Whose::Mine if kotlin && u.how == How::Name && !EACH.contains(&key) => here.runs,
+            Whose::This if !kotlin => here.runs,
+            Whose::Mine | Whose::This => here.project,
             Whose::Root => {
                 if here.project.placed == Placed::Lost {
                     self.doubt(name);
@@ -986,6 +994,7 @@ impl Gradle<'_> {
                     }
                     let at = Here {
                         project: p,
+                        runs: p,
                         script: var.by,
                         top: false,
                         at: None,
@@ -1168,13 +1177,39 @@ impl Gradle<'_> {
     }
 
     /// Where a declaration for `p` uses its values.
-    pub(super) fn here<'p>(&self, p: &'p Project) -> Here<'p> {
+    pub(super) fn here<'p>(&'p self, p: &'p Project) -> Here<'p> {
+        let from = self.from.borrow();
+        let script = from.script.unwrap_or(p.script);
+        let runs = from
+            .runs
+            .or_else(|| self.places.of_script.get(&script).copied());
         Here {
             project: p,
-            script: self.from.borrow().0.unwrap_or(p.script),
+            runs: runs.and_then(|i| self.projects.get(i)).unwrap_or(p),
+            script,
             top: true,
-            at: self.from.borrow().2,
+            at: from.at,
         }
+    }
+
+    /// The place where the variable `name` of the script of `here` is given
+    /// its value: it is worked out once, there, whatever project the block is
+    /// for that uses it. `None` when it is not known which project that is.
+    fn made<'p>(&self, here: Here<'p>, name: &str) -> Option<Here<'p>> {
+        let f = &self.scripts.get(here.script)?.facts;
+        let made = f.values.made.get(name)?;
+        let project = match made.block {
+            None => here.runs,
+            // Each project of the block has its own.
+            of if here.at.is_some_and(|at| f.foreign.around(at) == of) => here.project,
+            Some(_) => return None,
+        };
+        Some(Here {
+            project,
+            top: false,
+            at: Some(made.at),
+            ..here
+        })
     }
 
     /// What the expression `expr` of a template, or a chain of names, stands
@@ -1273,6 +1308,9 @@ fn usage(toks: &[Tok]) -> Option<Use> {
         } else if !p(dot, '.') {
             break;
         } else if is(k, "project") || is(k, "this") {
+            if is(k, "this") && whose == Whose::Mine && how == How::Name {
+                whose = Whose::This;
+            }
             (how, k) = (How::Property, dot + 1);
         } else if is(k, "rootProject") {
             (whose, how, k) = (Whose::Root, How::Property, dot + 1);

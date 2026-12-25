@@ -10,6 +10,7 @@ use crate::parser::{FileKind, Limits, SourceFile};
 mod builds;
 mod merged;
 mod placed;
+mod worked;
 mod written;
 
 type Files<'f> = Vec<(&'f str, String)>;

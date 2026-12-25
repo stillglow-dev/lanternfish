@@ -78,6 +78,47 @@ pub(in crate::jvm) struct Values {
     /// By name of [`EACH`]: where the script first gives its own project a
     /// value, and the plain string, when it is always that.
     pub(super) each: HashMap<String, (usize, Option<String>)>,
+    /// By name: where a variable of the script is first given its value. One
+    /// that is given another later is in `many`.
+    pub(super) made: HashMap<String, Made>,
+}
+
+/// Where a variable is given its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Made {
+    /// The `=` or the `by` before the value.
+    pub(super) at: usize,
+    /// The block for other projects that this is in, see [`Nested`].
+    pub(super) block: Option<usize>,
+}
+
+/// Blocks that can stand in each other, in the order of their first tokens.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Nested {
+    /// The first and the last token, and the block around it.
+    all: Vec<(usize, usize, Option<usize>)>,
+}
+
+impl Nested {
+    /// Add the block from `from` to `to`, which is behind all others or in
+    /// them.
+    pub(super) fn add(&mut self, from: usize, to: usize) {
+        let around = self.around(from);
+        self.all.push((from, to, around));
+    }
+
+    /// The innermost block that the token `at` is in.
+    pub(super) fn around(&self, at: usize) -> Option<usize> {
+        let mut k = self.all.partition_point(|b| b.0 <= at).checked_sub(1);
+        while let Some((_, to, around)) = k.and_then(|k| self.all.get(k)) {
+            step(1);
+            if at <= *to {
+                break;
+            }
+            k = *around;
+        }
+        k
+    }
 }
 
 /// The variable that `a.b` starts with.
@@ -339,7 +380,8 @@ impl Values {
         }
     }
 
-    pub(super) fn of(v: &View<'_>, vars: &HashMap<String, Val>) -> Self {
+    /// `foreign`: the blocks for other projects.
+    pub(super) fn of(v: &View<'_>, vars: &HashMap<String, Val>, foreign: &Nested) -> Self {
         let mut out = Values::default();
         out.declarations(v);
         let code = Code::new(v, &out);
@@ -473,6 +515,15 @@ impl Values {
                 let here = declaration(v, set.at) || (!now.method && out.declares(name, Some(i)));
                 here && !out.is_extra(v, set.at)
             };
+            // Also `val x: String by project`. One that is no variable of the
+            // script is not asked for.
+            if set.plain && !now.extra {
+                let made = out.made.entry(name.to_string());
+                made.or_insert_with(|| Made {
+                    at: i,
+                    block: foreign.around(i),
+                });
+            }
             // `def x; ext { x = 1 }` gives the variable a value.
             let hidden = set.plain && now.extra && !v.kotlin && !now.method;
             if hidden && out.declares(name, Some(i)) {
@@ -1497,6 +1548,11 @@ fn declared(v: &View<'_>, at: usize) -> usize {
     for _ in 0..16 {
         step(1);
         let Some(b) = k.checked_sub(1) else { break };
+        // A type goes on in the next line only inside of its brackets.
+        let same = v.toks.get(b).map(|t| t.line) == v.toks.get(k).map(|t| t.line);
+        if !(same || v.p(b, '<') || v.p(b, ',')) {
+            break;
+        }
         if v.p(b, ':') {
             let val = b > 1 && ["val", "var"].iter().any(|w| v.id(b - 2, w));
             return if val { b - 1 } else { at };

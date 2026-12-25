@@ -882,6 +882,7 @@ fn here(u: &Applied) -> bool {
 /// [`MAX_FILTERS`].
 fn distinct(list: &mut Vec<FromRoot<'_>>) {
     static ALL: Spread = Spread {
+        of_root: false,
         with_self: false,
         excl: Vec::new(),
     };
