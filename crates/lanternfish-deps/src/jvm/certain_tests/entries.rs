@@ -724,3 +724,37 @@ fn an_inherited_dependency_can_be_one_of_a_profile_here() {
     let names = properties("<e>eft</e>");
     assert_eq!(of(&(names + &profiles(&[&two]))), None);
 }
+
+/// A `test-jar` with an empty classifier is the main jar for every version of
+/// Maven. Maven 4 takes it for the same entry as one without a classifier.
+#[test]
+fn an_empty_classifier_takes_the_place_of_the_one_of_a_type() {
+    for (a, b, two) in [
+        (kind("test-jar") + &class(""), String::new(), true),
+        (kind("test-jar") + &class(""), class(""), true),
+        (kind("ejb-client") + &class(""), String::new(), true),
+        (kind("${tj}") + &class(""), String::new(), true),
+        (kind("test-jar") + &class(""), kind("test-jar"), true),
+        (kind("test-jar") + &class(""), class("cc"), false),
+        (kind("test-jar") + &class(""), kind("zip"), false),
+        (kind("test-jar"), String::new(), false),
+        (kind("zip") + &class(""), String::new(), false),
+    ] {
+        let want: &[&str] = if two { &[] } else { &["1", "2"] };
+        for (x, y) in [(&a, &b), (&b, &a)] {
+            let (one, other) = (left_of("1", x), left_of("2", y));
+            let what = format!("{x} {y}");
+            is(&alone(&uses(&(one.clone() + &other))), want, &what);
+            // What a plugin has.
+            let all = plugin("com.pl", &uses(&(one.clone() + &other)));
+            is(&alone(&runs(&all)), want, &format!("plugin {what}"));
+            // The other one is in a parent.
+            let want: &[&str] = if two { &[] } else { &["1"] };
+            is(
+                &under(&uses(&one), &uses(&other)),
+                want,
+                &format!("parent {what}"),
+            );
+        }
+    }
+}

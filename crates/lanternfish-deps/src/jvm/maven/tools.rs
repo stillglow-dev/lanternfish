@@ -15,7 +15,9 @@
 //!   list. The plugin then gets one of them. Maven 3 can also leave both
 //!   where `<plugins>` and `<pluginManagement>` write a name alike that has a
 //!   property.
-//! - Of two lists of annotation processors one counts, as a whole.
+//! - Of two lists of annotation processors one counts, as a whole. Item by item
+//!   the one of the child replaces that of the parent, whatever their names are,
+//!   unless one of the two says otherwise (`combine.children="append"`).
 //! - When `<plugins>` names one plugin in two ways, each of the two gets what
 //!   `<pluginManagement>` has before they are made one.
 
@@ -36,6 +38,17 @@ pub struct ToolOf {
     pub managed: bool,
     /// An annotation processor.
     pub path: bool,
+    /// One whose list nothing says to merge in another way.
+    pub whole: bool,
+}
+
+impl ToolOf {
+    /// Whether what a parent has for the same plugin leaves it as it is, however
+    /// the names are written. The name of the plugin itself has no property.
+    pub(crate) fn stands_alone(&self) -> bool {
+        let plain = |(g, a): &(String, String)| !g.contains("${") && !a.contains("${");
+        self.whole && !self.managed && self.plugin.as_ref().is_some_and(plain)
+    }
 }
 
 /// The elements of `<project>` or `<profile>` that name what the build runs
@@ -59,6 +72,7 @@ pub(crate) fn build_classpath(section: &xml::Element) -> Vec<(&xml::Element, Too
                 nth,
                 managed,
                 path,
+                whole: false,
             };
             if let Some(ds) = p.child("dependencies") {
                 let all = ds.children_named("dependency");
@@ -66,11 +80,15 @@ pub(crate) fn build_classpath(section: &xml::Element) -> Vec<(&xml::Element, Too
             }
             let executions = p.child("executions").into_iter();
             let executions = executions.flat_map(|x| x.children_named("execution"));
-            for c in std::iter::once(p)
-                .chain(executions)
-                .filter_map(|x| x.path(&["configuration", "annotationProcessorPaths"]))
-            {
-                out.extend(c.children.iter().map(|d| (d, of(true))));
+            for (above, c) in std::iter::once(p).chain(executions).filter_map(|x| {
+                let above = x.child("configuration")?;
+                Some((above, above.child("annotationProcessorPaths")?))
+            }) {
+                let merged = above.combined || c.combined;
+                out.extend(c.children.iter().map(|d| {
+                    let whole = !merged && !d.combined;
+                    (d, ToolOf { whole, ..of(true) })
+                }));
             }
         }
     }
@@ -88,6 +106,8 @@ pub(crate) struct Used<'d> {
     /// The plugin, and the file for it: [`file_of`] with the name before it.
     pub(crate) plugin: String,
     pub(crate) file: String,
+    /// See [`files_of`].
+    pub(crate) second: Option<String>,
     /// All of its name as it is written.
     pub(crate) raw: String,
     pub(crate) version: Option<&'d str>,
@@ -106,6 +126,13 @@ pub(crate) struct Used<'d> {
 const MAX_SAME: usize = 32;
 
 impl Used<'_> {
+    /// The files that it can be. All processors of a plugin are one list.
+    fn files(&self) -> impl Iterator<Item = &str> {
+        let second = self.second.as_deref().filter(|_| !self.of.path);
+        let first = if self.of.path { "" } else { self.file.as_str() };
+        std::iter::once(first).chain(second)
+    }
+
     /// The `<plugin>` that it is in.
     fn element(&self) -> (usize, Option<usize>, bool, usize) {
         (self.link, self.profile, self.of.managed, self.of.nth)
@@ -150,13 +177,14 @@ pub(crate) fn clashes(all: &[Used<'_>], twice: &HashMap<String, usize>) -> HashM
     let mut lists: HashSet<_> = HashSet::new();
     for (i, x) in all.iter().enumerate() {
         step(1);
-        let file = if x.of.path { "" } else { &x.file };
-        let of = same.entry((&x.plugin, x.of.path, file)).or_default();
-        // One processor stands for its list.
-        let last = of.last().and_then(|&l| all.get(l));
-        let listed = x.of.path && last.is_some_and(|l| l.element() == x.element());
-        if of.len() <= MAX_SAME && !listed {
-            of.push(i);
+        for file in x.files() {
+            let of = same.entry((&x.plugin, x.of.path, file)).or_default();
+            // One processor stands for its list.
+            let last = of.last().and_then(|&l| all.get(l));
+            let listed = x.of.path && last.is_some_and(|l| l.element() == x.element());
+            if of.len() <= MAX_SAME && !listed {
+                of.push(i);
+            }
         }
         if x.of.path {
             lists.insert((x.element(), x.file.as_str(), x.version));
@@ -172,21 +200,24 @@ pub(crate) fn clashes(all: &[Used<'_>], twice: &HashMap<String, usize>) -> HashM
             Some(&two) if x.yields_to(y, true) => Some(y.link.max(two)),
             _ => None,
         };
-        let file = if x.of.path { "" } else { &x.file };
-        let of = same.get(&(x.plugin.as_str(), x.of.path, file));
-        let of = of.map(Vec::as_slice).unwrap_or(&[]);
+        let of = x.files().filter_map(|file| {
+            let of = same.get(&(x.plugin.as_str(), x.of.path, file));
+            of.map(Vec::as_slice)
+        });
         let other = |y: &Used<'_>| match x.of.path {
             true => !lists.contains(&(y.element(), x.file.as_str(), x.version)),
             false => x.version != y.version,
         };
-        let first = of.iter().enumerate().filter_map(|(k, &j)| {
-            let y = all.get(j)?;
-            step(1);
-            match k >= MAX_SAME {
-                true => Some(y.link),
-                false => upto(y).filter(|_| j != i && other(y)),
-            }
-        });
+        let first = of
+            .flat_map(|of| of.iter().enumerate())
+            .filter_map(|(k, &j)| {
+                let y = all.get(j)?;
+                step(1);
+                match k >= MAX_SAME {
+                    true => Some(y.link),
+                    false => upto(y).filter(|_| j != i && other(y)),
+                }
+            });
         // One whose name is not known can be for the same.
         let second = vague.iter().enumerate().filter_map(|(k, y)| {
             if k >= MAX_SAME {
@@ -196,7 +227,7 @@ pub(crate) fn clashes(all: &[Used<'_>], twice: &HashMap<String, usize>) -> HashM
                 && !std::ptr::eq(x, *y)
                 && (x.of.path || x.version != y.version)
                 && can_stand_for(&y.plugin, &x.plugin)
-                && (x.of.path || can_stand_for(&y.file, &x.file));
+                && (x.of.path || x.files().any(|file| can_stand_for(&y.file, file)));
             upto(y).filter(|_| fits)
         });
         if let Some(link) = first.chain(second).min() {
@@ -230,6 +261,16 @@ pub(crate) fn file_of(kind: &str, class: &str) -> String {
     };
     let class = if class.is_empty() { own } else { class };
     format!("{ext}:{class}")
+}
+
+/// [`file_of`] for the text of a POM, and a second one: with an empty
+/// `<classifier/>` a `test-jar` is the main jar, but an entry like any other
+/// `test-jar` for Maven 4.
+pub(crate) fn files_of(kind: &str, class: Option<&str>) -> (String, Option<String>) {
+    let first = file_of(kind, class.unwrap_or(""));
+    let main = first.split_once(':').map(|(ext, _)| format!("{ext}:"));
+    let second = main.filter(|main| class == Some("") && *main != first);
+    (first, second)
 }
 
 /// The type and the classifier as Maven compares them when it merges two

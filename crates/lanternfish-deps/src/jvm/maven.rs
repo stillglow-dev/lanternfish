@@ -19,7 +19,7 @@ use crate::model::{
 };
 use crate::parser::{Limits, ParseInput, SourceFile, basename, classify_role, dirname};
 use crate::work::step;
-use tools::{ToolOf, build_classpath, clashes, file_of, has_other_spelling, spelled};
+use tools::{ToolOf, build_classpath, clashes, files_of, has_other_spelling, spelled};
 
 /// Interpolated strings longer than this stop expanding (property bombs).
 const MAX_INTERP_LEN: usize = 64 * 1024;
@@ -64,6 +64,14 @@ impl RawDep {
         let of_plugin = plugin.is_some_and(|(g, a)| g.contains("${") || a.contains("${"));
         let mut name = name.into_iter().flatten();
         name.any(|s| s.contains("${")) || of_plugin
+    }
+
+    /// Whether a parent that is not here can write the same in another way, or
+    /// have what stands above it.
+    fn hangs_on_parents(&self) -> bool {
+        let tool = self.tool.as_ref();
+        let below = tool.is_some_and(|t| t.managed);
+        below || self.is_computed() && !tool.is_some_and(ToolOf::stands_alone)
     }
 }
 
@@ -1158,11 +1166,11 @@ fn variant(d: &RawDep, mut expand: impl FnMut(&str) -> String) -> String {
     }
 }
 
-/// The file that `d` is, see [`file_of`].
-fn file(d: &RawDep, mut expand: impl FnMut(&str) -> String) -> String {
-    let mut of = |s: &Option<String>| s.as_deref().map(|s| expand(s.trim())).unwrap_or_default();
-    let (kind, class) = (of(&d.kind), of(&d.classifier));
-    file_of(&kind, &class)
+/// The files that `d` can be, see [`files_of`].
+fn files_as(d: &RawDep, mut expand: impl FnMut(&str) -> String) -> (String, Option<String>) {
+    let mut of = |s: &Option<String>| s.as_deref().map(|s| expand(s.trim()));
+    let (kind, class) = (of(&d.kind).unwrap_or_default(), of(&d.classifier));
+    files_of(&kind, class.as_deref())
 }
 
 /// The entries of one name, as [`written_twice`] has seen them.
@@ -1220,24 +1228,26 @@ fn written_twice<'a>(
                 own.push(name.clone());
             }
             let version = d.version.as_deref();
-            let of = match deps {
-                true => file(d, &mut ip),
-                false => variant(d, &mut ip),
+            let (first, second) = match deps {
+                true => files_as(d, &mut ip),
+                false => (variant(d, &mut ip), None),
             };
-            let key = (ip(g), ip(a), of);
-            match seen.get_mut(&key) {
-                Some(t) => {
-                    t.names |= t.name != name;
-                    t.versions |= t.version != version;
-                }
-                None => {
-                    let new = Twice {
-                        name,
-                        version,
-                        names: false,
-                        versions: false,
-                    };
-                    seen.insert(key, new);
+            for of in std::iter::once(first).chain(second) {
+                let key = (ip(g), ip(a), of);
+                match seen.get_mut(&key) {
+                    Some(t) => {
+                        t.names |= t.name != name;
+                        t.versions |= t.version != version;
+                    }
+                    None => {
+                        let new = Twice {
+                            name: name.clone(),
+                            version,
+                            names: false,
+                            versions: false,
+                        };
+                        seen.insert(key, new);
+                    }
                 }
             }
         }
@@ -1661,12 +1671,15 @@ fn clashing_tools(
         let name = |f: &dyn Fn(&str) -> String| {
             plugin.map_or_else(String::new, |(g, a)| format!("{}:{}", f(g), f(a)))
         };
-        let (plugin, file) = (name(&ip), format!("{}:{}:{}", ip(g), ip(a), file(d, ip)));
+        let (first, second) = files_as(d, ip);
+        let of_name = |file: String| format!("{}:{}:{file}", ip(g), ip(a));
+        let (plugin, file) = (name(&ip), of_name(first));
         Some(tools::Used {
             of,
             vague: plugin.contains("${") || file.contains("${"),
             plugin,
             file,
+            second: second.map(of_name),
             raw: format!("{} {g}:{a}:{}", name(&str::to_string), d.spelled()),
             version: d.version.as_deref(),
             link,
@@ -2713,8 +2726,9 @@ pub(crate) fn extract(
                 }
             }
             if !twice.is_empty() && !plugin && doubt_of.is_none() {
-                let kind = file(d, |s| eff.expand(s, p, of, max).value);
-                if twice.contains(&(g.value.clone(), a.value.clone(), kind)) {
+                let (first, second) = files_as(d, |s| eff.expand(s, p, of, max).value);
+                let mut all = std::iter::once(first).chain(second);
+                if all.any(|kind| twice.contains(&(g.value.clone(), a.value.clone(), kind))) {
                     doubt_of = Some("a second declaration".into());
                 }
             }
@@ -2735,8 +2749,7 @@ pub(crate) fn extract(
             // A parent that is not here can declare the same and write the
             // name in another way.
             // The `<plugins>` of it stands above a `<pluginManagement>` here.
-            let below = d.tool.as_ref().is_some_and(|t| t.managed);
-            if d.is_computed() || below {
+            if d.hangs_on_parents() {
                 doubt_of = doubt_of.or_else(|| chain.open());
             }
             // Another file, when what names that has another value.

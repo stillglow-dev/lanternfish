@@ -151,7 +151,13 @@ use crate::version::{Scheme, Version};
 /// classifier is written in two ways; neither is a dependency of a plugin
 /// that another place gives another version; and a managed entry without a
 /// version hides what stands behind it. 40: the rules of 34, which were made
-/// beside 20 to 39, together with those of 39.
+/// beside 20 to 39, together with those of 39; a Maven plugin that a parent
+/// does not hand down is none of its children, one of a profile has the version
+/// of its POM, and one to which every place gives the same version has that; an
+/// annotation processor does not hang on a parent for a property in its name;
+/// `test-jar` with an empty classifier is the main jar; and in Gradle
+/// `configure(rootProject)` is for the root, and `buildSrc` and an included
+/// folder without a settings script are builds of their own.
 /// 21, 23, 26 to 33 and 36 to 38 are left out: other changes that are not in
 /// here can have them.
 /// Raise it with every change of these rules: only facts of the same version

@@ -11,6 +11,7 @@ mod builds;
 mod entries;
 mod merged;
 mod placed;
+mod plugins;
 mod worked;
 mod written;
 

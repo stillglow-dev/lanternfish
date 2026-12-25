@@ -1,6 +1,7 @@
 //! A small, bounded XML element reader for `pom.xml`.
 //!
-//! It understands elements, attributes (skipped), text, comments, CDATA,
+//! It understands elements, attributes (skipped, but for a flag that one
+//! starts with `combine.`), text, comments, CDATA,
 //! processing instructions and a DOCTYPE (skipped, internal subset
 //! included). Entities are never expanded beyond the five predefined ones
 //! and numeric character references, so there is no entity-expansion
@@ -17,6 +18,9 @@ pub(crate) struct Element {
     /// Line of the first entity in the direct text that is not expanded. It
     /// can stand for text or for child elements.
     pub entity: Option<u32>,
+    /// It has an attribute that says how Maven merges it with the same element
+    /// of a parent (`combine.children`, `combine.self`).
+    pub combined: bool,
 }
 
 impl Element {
@@ -328,6 +332,7 @@ pub(crate) fn parse(
                 return Err(c.err("malformed start tag"));
             }
             // Attributes: skip, honoring quotes.
+            let attributes = c.i;
             let mut self_closing = false;
             loop {
                 match c.bump() {
@@ -362,9 +367,11 @@ pub(crate) fn parse(
                     depth_cap: true,
                 });
             }
+            let attributes = src.get(attributes..c.i).unwrap_or("");
             let el = Element {
                 name: local_name(qname).to_string(),
                 line,
+                combined: attributes.contains("combine."),
                 ..Element::default()
             };
             if self_closing {
