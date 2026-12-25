@@ -116,9 +116,14 @@ use crate::version::{Scheme, Version};
 /// no script has the value of these; and a Maven dependency whose name has a
 /// property is not certain below a parent that is not here, and is below one
 /// of the corpus that writes no other entry for it. That was made beside 21
-/// and wrote 20. Raise it with every change of these rules: only facts of the
+/// and wrote 20. 34: a variable of a Gradle script has the value of the
+/// project of the script, also in a block for another one; of two Maven
+/// dependencies for one file none is certain, also when only the type or the
+/// classifier is written in two ways; neither is a dependency of a plugin
+/// that another place gives another version; and a managed entry without a
+/// version hides what stands behind it. Raise it with every change of these rules: only facts of the
 /// same version are served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "22";
+pub const RESOLVER_VERSION: &str = "34";
 
 /// The reason of a value that another entry for the same package can change.
 pub const DECLARED_TWICE: &str = "declared_twice";

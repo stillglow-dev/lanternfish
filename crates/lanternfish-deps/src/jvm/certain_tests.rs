@@ -8,6 +8,7 @@ use crate::model::SnapshotId;
 use crate::parser::{FileKind, Limits, SourceFile};
 
 mod builds;
+mod entries;
 mod merged;
 mod placed;
 mod worked;

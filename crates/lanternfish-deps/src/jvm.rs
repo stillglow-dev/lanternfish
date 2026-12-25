@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub use maven::{ParentRef, PomIndex, PomModel, RawDep, parse_pom};
-pub(crate) use maven::{build_classpath, can_be_active, can_stand_for, maven_scope};
+pub(crate) use maven::{can_be_active, can_stand_for, maven_scope, tools};
 
 use crate::model::{
     Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic, Ecosystem, Module,

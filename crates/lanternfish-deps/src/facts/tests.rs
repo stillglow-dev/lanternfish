@@ -3344,3 +3344,139 @@ fn maven_an_inherited_dependency_can_be_replaced_by_one_without_a_name() {
     assert!(of(&computed("2")).contains("\"value\":\"2\""));
     assert!(!of(&computed("5")).contains("\"value\":\""));
 }
+
+/// What another POM can change of a plugin, of what that runs with, of a
+/// classifier and of an entry without a version: a parent that is not seen is
+/// like one that is not there.
+#[test]
+fn maven_a_hidden_parent_changes_nothing_of_a_plugin_or_a_classifier() {
+    // Every fact, also of two that are alike but for the place.
+    let seen_left = |app: &str, more: &[(&str, &str)], seen: &[&str]| -> String {
+        let mut spec: Vec<Spec<'_>> = vec![("app", "refs/heads/main", vec![("app/pom.xml", app)])];
+        let more = more.iter();
+        spec.extend(more.map(|(r, t)| (*r, "refs/heads/main", vec![("pom.xml", *t)])));
+        let m = module_facts(&maven_snaps(&spec), "app", "refs/heads/main", "app/pom.xml");
+        let visible = |r: &str, _: &str| r == "app" || seen.contains(&r);
+        let mut out = String::new();
+        for f in m.facts.iter().filter(|f| f.name == "x:left") {
+            for slot in [Slot::Build, Slot::Declared] {
+                if let Some(s) = select(&m.sources, f, slot, &visible) {
+                    let s = serde_json::to_string(&s).expect("json");
+                    out += &format!("{:?} {:?} {:?} {s}\n", f.role, f.scope, f.condition);
+                }
+            }
+        }
+        out
+    };
+    let plugin = |g: &str, all: &str| {
+        format!("<plugin><groupId>{g}</groupId><artifactId>plug</artifactId>{all}</plugin>")
+    };
+    let paths = |all: &str| {
+        let all = all.replace("dependency>", "path>");
+        format!(
+            "<configuration><annotationProcessorPaths>{all}</annotationProcessorPaths></configuration>"
+        )
+    };
+    let as_plugin = |d: String| d.replace("dependency>", "plugin>");
+    let runs = |managed: &str, own: &str| {
+        format!(
+            "<build><pluginManagement><plugins>{managed}</plugins></pluginManagement><plugins>{own}</plugins></build>"
+        )
+    };
+    let class = |c: &str, v: &str| {
+        left(&format!(
+            "<version>{v}</version><classifier>{c}</classifier>"
+        ))
+    };
+    let q = |body: &str| plugin("${q}", body);
+    // With `x` for the group, as the parent has it, too.
+    let bodies = |v: &str| {
+        let used = using(&plain(v));
+        vec![
+            String::new(),
+            runs(&plugin("x", &used), &plugin("x", "")),
+            runs("", &plugin("x", &used)),
+            runs(&plugin("x", &using(&plain("3"))), &plugin("x", &used)),
+            runs("", &q(&used)),
+            runs("", &q("")),
+            runs(&q(&using(&computed(v))), &plugin("x", &used)),
+            runs("", &plugin("x", &paths(&plain(v)))),
+            runs(&plugin("x", &paths(&plain(v))), ""),
+            runs(&as_plugin(plain(v)), &as_plugin(left(""))),
+            runs("", &as_plugin(plain(v))),
+            runs("", &as_plugin(computed(v))),
+            using(&class("${q}", v)),
+            using(&class("x", v)),
+            managing(&left("")),
+            managing(&plain(v)),
+        ]
+    };
+    let (mut settled, mut open) = (0, 0);
+    let used = format!("{}{}", managing(&left("")), using(&left("")));
+    let more = [used, using(&left(""))];
+    for own in bodies("1").into_iter().chain(more) {
+        let app = below("root", "app", &own);
+        let absent = seen_left(&app, &[], &[]);
+        for theirs in bodies("2") {
+            let clean = below("", "root", "");
+            let root = below("", "root", &theirs);
+            let one = [("lib", root.as_str())];
+            assert_eq!(seen_left(&app, &one, &[]), absent, "{own}\n{theirs}");
+            match seen_left(&app, &one, &["lib"]).contains("\"value\":\"") {
+                true => settled += 1,
+                false => open += 1,
+            }
+            // Two that publish the parent, of which one is seen.
+            let two = [("lib", clean.as_str()), ("mirror", root.as_str())];
+            let of = seen_left(&app, &two, &["lib"]);
+            assert_eq!(of, seen_left(&app, &two[..1], &["lib"]), "{own}\n{theirs}");
+            // The parent of the parent.
+            let middle = below("top", "root", "");
+            let top = below("", "top", &theirs);
+            let all = [("lib", middle.as_str()), ("top", top.as_str())];
+            let of = seen_left(&app, &all, &["lib"]);
+            assert_eq!(of, seen_left(&app, &all[..1], &["lib"]), "{own}\n{theirs}");
+            assert_eq!(seen_left(&app, &all, &["top"]), absent, "{own}\n{theirs}");
+        }
+    }
+    assert!(settled > 50 && open > 20, "{settled} {open}");
+}
+
+/// A parent that names a plugin in another way lets what is managed for it
+/// count, for those who see that parent.
+#[test]
+fn maven_a_second_name_of_a_plugin_is_one_for_those_who_see_it() {
+    let plugin = |g: &str, all: &str| {
+        format!("<plugin><groupId>{g}</groupId><artifactId>plug</artifactId>{all}</plugin>")
+    };
+    // The managed one is on the first line.
+    let own = format!(
+        "<build><pluginManagement><plugins>{}</plugins></pluginManagement>\n<plugins>{}</plugins></build>",
+        plugin("x", &using(&plain("3"))),
+        plugin("x", &using(&plain("1")))
+    );
+    let app = below("root", "app", &own);
+    let of = |theirs: &str, seen: bool| {
+        let body = format!("<build><plugins>{theirs}</plugins></build>");
+        let root = below("", "root", &body);
+        let snaps = maven_snaps(&[
+            (
+                "app",
+                "refs/heads/main",
+                vec![("app/pom.xml", app.as_str())],
+            ),
+            ("lib", "refs/heads/main", vec![("pom.xml", root.as_str())]),
+        ]);
+        let m = module_facts(&snaps, "app", "refs/heads/main", "app/pom.xml");
+        let line = |f: &&Fact| f.declared_at.as_ref().and_then(|c| c.line);
+        let all = m.facts.iter().filter(|f| f.name == "x:left");
+        let f = all.max_by_key(line).expect("a fact");
+        let sees = |r: &str, _: &str| r == "app" || seen;
+        select(&m.sources, f, Slot::Declared, &sees).and_then(|s| s.value)
+    };
+    let one = Some("1".to_string());
+    for (theirs, want) in [(plugin("x", ""), one.clone()), (plugin("${q}", ""), None)] {
+        assert_eq!(of(&theirs, true), want, "{theirs}");
+        assert_eq!(of(&theirs, false), one, "{theirs}");
+    }
+}

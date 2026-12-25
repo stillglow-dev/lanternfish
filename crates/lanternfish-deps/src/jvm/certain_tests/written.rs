@@ -23,7 +23,9 @@ fn parent(id: &str) -> String {
 const Q: &str = "<q>org.ex</q><l>left</l>";
 
 /// A parent that is not here can declare the same package and write its name
-/// out. Maven 4 has the version of the parent then, Maven 3.9 that of the POM.
+/// out. Then both are left. Maven 3.8 and 3.9 take the higher version, in
+/// whatever order, scope and POM they are, and Maven 4 the last one, which is
+/// that of the parent furthest up.
 #[test]
 fn a_dependency_with_a_property_in_its_name_needs_its_parents() {
     let of = |above: &str, d: &str| {
