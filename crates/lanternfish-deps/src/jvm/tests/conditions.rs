@@ -608,3 +608,65 @@ fn a_plugin_of_a_script_counts_for_a_block_that_waits() {
     let all = "gradle.allprojects { apply plugin: 'java' }";
     assert_eq!(of("", "", all), "a/c? a? b?");
 }
+
+/// A project that the script works out, or that a function is given.
+#[test]
+fn a_computed_project_does_not_leave_a_sure_row_with_the_root() {
+    check(
+        false,
+        &[
+            ("['a', 'b'].each { n -> project(':' + n) { D } }", ".?"),
+            ("['a', 'b'].each { n -> project(':' + n).D }", ".?"),
+            (
+                "['a', 'b'].collect { project(\":$it\") }.each { it.D }",
+                ".?",
+            ),
+            (
+                "['a', 'b'].collect { n -> project(':' + n) }.each { p -> p.D }",
+                ".?",
+            ),
+            ("for (p in ['a'].collect { findProject(it) }) { p.D }", ".?"),
+            ("def f(p) { p.D }\nf(project(':a'))", ".?"),
+            ("def f(Project p) { p.D }\nf(project(':a'))", ".?"),
+            ("void f(p) { p.with { D } }", ".?"),
+            ("def f(p) { p.each { q -> D } }", ".?"),
+            // That there is one is noted.
+            ("def f = { p -> p.D }\nf(project(':a'))", ""),
+            ("def f = { it.D }\nsubprojects.each(f)", ""),
+            ("ext.f = { D }", ""),
+            ("def all = [project(':a')]\nall.each { it.D }", ".?"),
+            (
+                "def all = ['a'].collect { project(it) }\nall.each { it.D }",
+                ".?",
+            ),
+            // One without an argument is for the project of the script.
+            ("def f() { D }\nf()", "."),
+            ("def f() { D }", ".?"),
+            ("def f() { D }\nif (x) { f() }", ".?"),
+            ("def f() { D }\nif (x) return\nf()", ".?"),
+            ("def f = { D }\nf()", ""),
+            // The first argument is all of the path.
+            ("project(':a', { D })", "a"),
+            ("things.each { it.D }", "."),
+        ],
+    );
+    check(
+        true,
+        &[
+            (
+                "listOf(\"a\").forEach { n -> project(\":\" + n) { D } }",
+                ".?",
+            ),
+            (
+                "listOf(\"a\").map { project(\":$it\") }.forEach { it.D }",
+                ".?",
+            ),
+            ("fun f(p: Project) { p.D }\nf(project(\":a\"))", ".?"),
+            ("fun Project.f() { D }\nproject(\":a\").f()", ".?"),
+            ("fun Project.f(): Unit { D }\nproject(\":a\").f()", ".?"),
+            ("fun <T> f(p: T) { D }\nf(1)", ".?"),
+            ("fun f() { D }\nf()", "."),
+            ("fun f(): Unit { D }\nf()", "."),
+        ],
+    );
+}

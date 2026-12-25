@@ -1669,8 +1669,11 @@ fn block_info(toks: &[Tok], m: &[usize], i: usize, pd: usize, blocks: &[Block]) 
                         .cloned()
                         .collect();
                 }
+                // `project(':' + x)` names none.
+                let whole = name != "project"
+                    || get(Some(open + 2)).is_some_and(|t| t.is_p(')') || t.is_p(','));
                 label = get(Some(open + 1))
-                    .filter(|t| t.kind == Kind::Str)
+                    .filter(|t| t.kind == Kind::Str && whole)
                     .map(|t| t.text.clone());
                 if label.is_none() && get(open.checked_sub(2)).is_some_and(|t| t.is_p('.')) {
                     label = get(open.checked_sub(3))
@@ -1788,7 +1791,7 @@ fn loop_of(head: &[Tok]) -> Option<(&str, &[Tok])> {
 }
 
 /// The variables that are given a project somewhere, or one of several.
-fn holders(toks: &[Tok]) -> HashSet<String> {
+fn holders(toks: &[Tok], m: &[usize]) -> HashSet<String> {
     let mut out = HashSet::new();
     let id = |k: usize, w: &str| toks.get(k).is_some_and(|t| t.is_id(w));
     let p = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
@@ -1800,6 +1803,19 @@ fn holders(toks: &[Tok]) -> HashSet<String> {
             let all = ["allprojects", "childProjects", "subprojects"];
             call || own || all.iter().any(|w| id(k, w))
         };
+        // `all = [project(":a")]`, `all = names.collect { project(it) }`.
+        let several = |k: usize| {
+            let near = toks.get(..k + MAX_NOTATION).unwrap_or(toks);
+            let end = logical_end(near, m, k, false);
+            let made = ["[", "listOf", "setOf"].iter().any(|w| toks[k].text == *w)
+                || toks.get(end - 1).is_some_and(|t| t.is_p('}'));
+            let one = |k: usize| (id(k, "project") || id(k, "findProject")) && p(k + 1, '(');
+            made && (k..end).any(one)
+        };
+        let given = t.kind == Kind::Ident && p(i + 1, '=') && toks.get(i + 2).is_some();
+        if given && !p(i + 2, '=') && several(i + 2) {
+            out.insert(t.text.clone());
+        }
         if t.kind == Kind::Ident
             && ((p(i + 1, '=') && value(i + 2)) || (id(i + 1, "in") && value(i + 2)))
         {
@@ -2159,6 +2175,11 @@ impl Scanner<'_> {
             if let Some(of) = self.bound(&t.text, blocks) {
                 return Some(of);
             }
+            // That of a function, which any project can be given to.
+            let at = blocks.last().map_or(0, |b| b.at + 1);
+            if self.is_parameter(&t.text, at) {
+                return Some(Targets::Unknown);
+            }
             // The script itself, whatever the block is for.
             if t.is_id("this") && !self.kotlin {
                 return Some(Targets::Own);
@@ -2187,7 +2208,15 @@ impl Scanner<'_> {
         // `(subprojects - x).findAll { ... }`.
         const SEVERAL: &[&str] = &["allprojects", "childProjects", "subprojects"];
         let several = |t: &Tok| t.kind == Kind::Ident && SEVERAL.contains(&t.text.as_str());
-        let any = named || held || by_index || by_call || e.iter().any(several);
+        // `["a", "b"].collect { project(":$it") }`.
+        let gives = |k: usize| {
+            let word = e
+                .get(k)
+                .filter(|t| t.is_id("project") || t.is_id("findProject"));
+            word.is_some() && e.get(k + 1).is_some_and(|t| t.is_p('('))
+        };
+        let made = e.last().is_some_and(|t| t.is_p('}')) && (0..e.len()).any(gives);
+        let any = named || held || by_index || by_call || made || e.iter().any(several);
         (!own && any).then_some(Targets::Unknown)
     }
 
@@ -2464,7 +2493,7 @@ impl Scanner<'_> {
                         b.over = self.over(&b.name, i, &blocks);
                     }
                     if !self.settings {
-                        self.gate_block(i, &b, &blocks);
+                        self.gate_block(i, &mut b, &blocks);
                     }
                     if self.others_of(&b).is_some() {
                         let end = self.m.get(i).copied().filter(|&c| c != NO_MATCH);
@@ -3527,7 +3556,7 @@ fn scan(toks: &[Tok], m: &[usize], kotlin: bool, settings: bool, max_nesting: us
         m,
         kotlin,
         settings,
-        held: holders(toks),
+        held: holders(toks, m),
         gates: Vec::new(),
         known: cond::Known::of(&rule::View { toks, m, kotlin }),
         f: Facts {

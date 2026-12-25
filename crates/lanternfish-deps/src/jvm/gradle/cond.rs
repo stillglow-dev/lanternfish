@@ -112,6 +112,15 @@ pub(super) struct Gate {
     cond: usize,
 }
 
+/// A function of the script: its block, its parameters, and whether it is one
+/// for a project (`fun Project.f()`).
+#[derive(Debug, Clone)]
+pub(super) struct Function {
+    from: usize,
+    to: usize,
+    params: Vec<String>,
+}
+
 /// What is known of a script before its conditions are read.
 #[derive(Debug, Default)]
 pub(super) struct Known {
@@ -120,6 +129,7 @@ pub(super) struct Known {
     shadowed: Vec<&'static str>,
     /// The functions that the script itself calls, and always.
     called: HashSet<String>,
+    functions: Vec<Function>,
 }
 
 impl Known {
@@ -691,7 +701,7 @@ impl Scanner<'_> {
 
     /// Note whether the block at `i`, which is `b` in `blocks`, runs, and what
     /// it is for when it is a function.
-    pub(super) fn gate_block(&mut self, i: usize, b: &Block, blocks: &[Block]) {
+    pub(super) fn gate_block(&mut self, i: usize, b: &mut Block, blocks: &[Block]) {
         let end = self.end_of(Some(i));
         self.pass(i);
         if let Some((name, params, project)) = self.function(i) {
@@ -700,6 +710,15 @@ impl Scanner<'_> {
             if !(called && self.known.called.contains(&name)) {
                 self.gate(i + 1, end, Cond::Open);
             }
+            if project {
+                b.of = Some(On::Others);
+                b.on = Some(Targets::Unknown);
+            }
+            self.known.functions.push(Function {
+                from: i,
+                to: end,
+                params,
+            });
             return;
         }
         // In Groovy a block that runs later sees the last value of a `for`.
@@ -834,6 +853,14 @@ impl Scanner<'_> {
         let params = args.filter(|t| t.kind == Kind::Ident);
         let params = params.map(|t| t.text.clone()).collect();
         Some((name.text.clone(), params, first != word))
+    }
+
+    /// Whether `name` is the parameter of a function that `at` is in.
+    pub(super) fn is_parameter(&self, name: &str, at: usize) -> bool {
+        self.known.functions.iter().any(|f| {
+            step(1);
+            f.from < at && at < f.to && f.params.iter().any(|p| p == name)
+        })
     }
 
     /// The condition of a block that waits for a plugin; `None` when it is
