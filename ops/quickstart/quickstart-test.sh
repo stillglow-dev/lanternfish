@@ -892,8 +892,24 @@ check "held: a port another container publishes on [::1] is named as held" $? "$
 [[ "$(grep -cE ' up -d ' "$d/fake/calls")" == 1 ]]; check "held: one start (container)" $?
 
 # A listener of another program on the port, seen before anything runs.
-free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+# A port found free now, below the ports a system gives to whoever asks for
+# any: a test server started meanwhile does not get it.
+free_port() {
+  python3 -c '
+import random, socket
+for port in random.sample(range(20000, 32000), 200):
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", port))
+    except OSError:
+        continue
+    print(port)
+    break'
+}
 hold() { # hold FAMILY ADDR PORT: a listener until the test kills it; prints its pid
+  # Emptied here, not only by the job below: the wait must not read the
+  # "ready" of the listener before.
+  : >"$T/hold.out"
   python3 -c '
 import socket, sys, time
 s = socket.socket(socket.AF_INET6 if sys.argv[1] == "6" else socket.AF_INET)

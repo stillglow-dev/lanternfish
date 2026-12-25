@@ -1,0 +1,343 @@
+#!/usr/bin/env bash
+# Tests of scripts/gate.sh with real builds of small crates, in a throwaway
+# repository: another build in the gate's build cache while the gate runs is
+# noticed at any moment, a test that ends its program hides no other, and a
+# second clone that shares the gate directory is measured against its own main.
+# The parts have nothing in common and run side by side.
+# INT, TERM, HUP and QUIT at their defaults, as in gate-test.sh.
+if [ -z "${LF_TEST_TERM_DFL:-}" ]; then
+  LF_TEST_TERM_DFL=1 exec python3 -I -c 'import os, signal, sys
+for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
+    signal.signal(getattr(signal, s), signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "$@"
+fi
+set -uo pipefail
+PARTS="clippy build run blocked exits clones"
+PART="${2:-}"
+case "${1:-}" in
+  "") ;;
+  --part) case " $PARTS " in *" $PART "*) ;; *) PART="" ;; esac ;;
+  *) PART="" ;;
+esac
+[ -z "${1:-}" ] || [ -n "$PART" ] || { echo "usage: gate-builds-test.sh [--part ${PARTS// /|}]" >&2; exit 2; }
+GATE="$(cd "$(dirname "$0")" && pwd)/gate.sh"
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars 2>/dev/null)
+TMP="$(mktemp -d)" || exit 1
+[ -d "$TMP" ] || exit 1
+trap 'trap "" INT TERM HUP; kill $(jobs -p) 2>/dev/null || :; wait; rm -rf "$TMP"' EXIT
+trap 'trap "" INT TERM HUP; exit 143' INT TERM HUP
+if [ -z "$PART" ]; then
+  for p in $PARTS; do
+    env -u LF_TEST_TERM_DFL bash "$0" --part "$p" >"$TMP/$p" 2>&1 </dev/null &
+    eval "RUN_$p=$!"
+  done
+  BAD=""
+  for p in $PARTS; do
+    eval "wait \"\$RUN_$p\"" && rc=0 || rc=$?
+    cat "$TMP/$p"
+    [ "$rc" = 0 ] && tail -n 1 "$TMP/$p" | grep -q "^gate-builds-test.sh: [1-9][0-9]* checks of the part $p, 0 failed$" ||
+      BAD="$BAD $p (exit $rc)"
+  done
+  [ -z "$BAD" ] || { echo "gate-builds-test.sh: FAILED:$BAD"; exit 1; }
+  exit 0
+fi
+
+FAILS=0 CHECKS=0
+truth() { # name, condition result (0 = ok), what to show when it fails
+  CHECKS=$((CHECKS + 1))
+  if [ "$2" = 0 ]; then echo "ok   $1"; else
+    echo "FAIL $1"
+    [ -z "${3:-}" ] || printf '%s\n' "$3" | sed 's/^/    /'
+    FAILS=$((FAILS + 1))
+  fi
+}
+finish() {
+  echo "gate-builds-test.sh: $CHECKS checks of the part $PART, $FAILS failed"
+  [ "$FAILS" -eq 0 ] || exit 1
+  exit 0
+}
+unset CARGO_TARGET_DIR LF_GATE_SCRIPT_JOBS LF_GATE_SCRIPT_S
+unset LANTERNFISH_GIT LANTERNFISH_RG LANTERNFISH_GREP LANTERNFISH_ZOEKT_BIN LANTERNFISH_ZOEKT_RE2_BIN \
+  LANTERNFISH_REQUIRE_ZOEKT LANTERNFISH_REQUIRE_ZOEKT_RE2
+export LF_GATE_DIR="$TMP/gate" LF_GATE_MIN_FREE_GB=0 LF_GATE_STOP_FREE_GB=0
+export LF_GATE_WAIT_MIN=0 LF_GATE_FF_GRACE_S=0 LF_GATE_BASE=main
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
+export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
+export TMP
+if [ "$PART" != exits ] && ! cargo nextest --version >/dev/null 2>&1; then
+  echo "skip the part $PART: cargo-nextest is not installed"
+  truth "(nothing to check)" 0
+  finish
+fi
+
+git init -q -b main "$TMP/repo"
+cd "$TMP/repo" || exit 1
+mkdir -p scripts crates/lanternfish-toy/src crates/lanternfish-toy/tests crates/lanternfish-other/src
+echo 'exit 0' | tee scripts/check-no-local-paths.sh >scripts/a-test.sh
+: >scripts/third-party-licenses.py
+printf '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n' >Cargo.toml
+cp "$(dirname "$GATE")/../rust-toolchain.toml" .
+for c in toy other; do
+  printf '[package]\nname = "lanternfish-%s"\nversion = "0.0.0"\nedition = "2021"\n' "$c" >"crates/lanternfish-$c/Cargo.toml"
+  printf '//! A toy.\n/// The word that the tests ask for.\npub fn word() -> &%sstatic str {\n    "right"\n}\n#[test]\nfn unit() {\n    assert_eq!(word(), "right");\n}\n' "'" >"crates/lanternfish-$c/src/lib.rs"
+done
+printf 'fn main() {\n    println!("{}", lanternfish_toy::word());\n}\n' >crates/lanternfish-toy/src/main.rs
+cat >crates/lanternfish-toy/tests/program.rs <<'RS'
+#[test]
+fn says() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lanternfish-toy"))
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout, b"right\n");
+}
+RS
+mkdir crates/lanternfish-toy/examples
+cp crates/lanternfish-toy/src/main.rs crates/lanternfish-toy/examples/shown.rs
+cargo generate-lockfile --offline 2>"$TMP/out" || { cat "$TMP/out"; exit 1; }
+git add . && git commit -q -m base
+
+gate() { # the gate's arguments; sets rc and out
+  bash "${RUNNER:-$GATE}" "$@" >"$TMP/out" 2>&1 </dev/null
+  rc=$?
+  out="$(cat "$TMP/out")"
+}
+# main is right and has passed. The commit is wrong, and another checkout, of
+# main, is built in the gate's target directory while the commit's gate runs.
+wrong_word() {
+  git checkout -q -b wrong main
+  sed 's/^    "right"/    "wrong"/' crates/lanternfish-toy/src/lib.rs >"$TMP/lib.rs" && cp "$TMP/lib.rs" crates/lanternfish-toy/src/lib.rs
+  git add . && git commit -q -m wrong
+  git worktree add -q --detach "$TMP/beside" main
+}
+# The gate, with its calls of its own program `cache` counted: after the one
+# whose number is AT the other checkout is built, or in the mode "held" begins to.
+export RUNNER="$TMP/runner"
+cat >"$RUNNER" <<'MOCK'
+foreign() {
+  [ -z "${INSTEAD:-}" ] || { eval "$INSTEAD"; return; }
+  (
+    cd "$TMP/beside" && touch crates/*/src/*.rs crates/*/tests/*.rs && command sleep 0.1 &&
+      CARGO_TARGET_DIR="$LF_GATE_DIR/target" CARGO_BUILD_BUILD_DIR="$LF_GATE_DIR/target" CARGO_INCREMENTAL=0 \
+        CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 command cargo test --no-run --workspace
+  ) >"$TMP/foreign" 2>&1
+}
+python3() {
+  local rc
+  command python3 "$@"
+  rc=$?
+  case "${5:-}" in
+    */cache.json)
+      echo "$3" >>"$TMP/calls"
+      if [ "$(grep -c . "$TMP/calls")" = "${AT:-0}" ]; then
+        echo "$(tail -n 1 "$TMP/calls")" >"$TMP/at"
+        foreign </dev/null
+      fi
+      ;;
+  esac
+  return "$rc"
+}
+source "$SCRIPT" "$@"
+MOCK
+export SCRIPT="$GATE"
+
+noticed() { # name: the last run failed for its build cache
+  truth "$1: GATE FAIL names the build cache" \
+    "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*:.* cache \[.*the build cache is not known to be the gate.s own: ' <<<"$out" && ! grep -q '^GATE PASS' <<<"$out"; echo $?)" \
+    "exit $rc, $out
+$(cat "$TMP/calls" "$TMP/foreign" 2>&1)"
+  truth "... and leaves no mark that its builds are a gate's" "$([ ! -e "$LF_GATE_DIR/target/.gate-built" ]; echo $?)"
+}
+built_after() { # the number of a call, name
+  rm -f "$TMP/calls" "$TMP/at"
+  AT="$1" gate --full HEAD
+  truth "(the other checkout is built $2)" "$([ -s "$TMP/at" ] && grep -q Finished "$TMP/foreign"; echo $?)" "$(cat "$TMP/foreign" "$TMP/calls" 2>&1) $out"
+  noticed "another checkout is built in the gate's directory $2"
+}
+
+# The calls: after the clean-up 1; before and after fmt 2 3, clippy 4 5, build 6
+# 7, the tests 8 9, the doctests 10 11; at the end 12.
+part_clippy() {
+  gate --full main
+  truth "(main passes)" "$([ "$rc" = 0 ] && [ "$(grep -c . "$TMP/calls")" = 12 ]; echo $?)" "$out $(cat "$TMP/calls")"
+  rm -f "$TMP/calls"
+  INSTEAD='touch "$LF_GATE_DIR/target/debug/examples/"*.d' AT=8 gate --full main
+  truth "files that cargo writes again at each call, with the same words, are no other build" "$([ "$rc" = 0 ]; echo $?)" "$out"
+  gate --full main
+  truth "a second run finds the cache as the first one left it" "$([ "$rc" = 0 ] && ! grep -q 'built anew' <<<"$out"; echo $?)" "$out"
+  wrong_word
+  built_after 1 "before the first step"
+  built_after 5 "after clippy, before the tests are built"
+  gate --full HEAD
+  truth "the next run tests the commit" "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: test \[' <<<"$out"; echo $?)" "$out"
+}
+part_build() {
+  wrong_word
+  built_after 7 "after the tests are built, before they run"
+  built_after 9 "after the tests, before the doctests"
+  built_after 10 "while the doctests run"
+  built_after 11 "after the last build"
+  # The program that the tests start has no name of its own for each build.
+  rm -f "$TMP/calls" "$TMP/at"
+  INSTEAD='printf "#!/bin/sh\necho right\n" >"$TMP/right"; chmod 755 "$TMP/right"
+    command cp "$TMP/right" "$TMP/new" && command mv "$TMP/new" "$LF_GATE_DIR/target/debug/lanternfish-toy"' \
+    AT=7 gate --full HEAD
+  noticed "a program that the tests start is replaced after the build"
+}
+part_run() {
+  # While the tests run: one waits until the other checkout is built. It is told
+  # so in a file, and the commit passes but for that.
+  git checkout -q -b waits main
+  cat >crates/lanternfish-other/src/lib.rs <<'RS'
+//! A toy.
+#[test]
+fn waits() {
+    let dir = std::path::PathBuf::from(std::env::var("TMP").unwrap());
+    std::fs::write(dir.join("running"), "").unwrap();
+    for _ in 0..1200 {
+        if dir.join("built").exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("nobody built");
+}
+RS
+  git add . && git commit -q -m waits
+  git worktree add -q --detach "$TMP/beside" main
+  : >"$TMP/built"
+  gate --full HEAD
+  truth "(it passes alone)" "$([ "$rc" = 0 ]; echo $?)" "$out"
+  rm -f "$TMP/built" "$TMP/running" "$TMP/calls"
+  (
+    until [ -e "$TMP/running" ]; do sleep 0.05; done
+    eval "$(sed -n '/^foreign() {$/,/^}$/p' "$RUNNER")"
+    foreign
+    : >"$TMP/built"
+  ) &
+  gate --full HEAD
+  wait
+  noticed "another checkout is built in the gate's directory while the tests run"
+
+  # The gate is stopped after that.
+  rm -f "$TMP/built" "$TMP/running" "$TMP/calls"
+  bash "$RUNNER" --full HEAD >"$TMP/out" 2>&1 </dev/null &
+  G=$!
+  for _ in $(seq 1 1200); do
+    [ ! -e "$TMP/running" ] && kill -0 "$G" 2>/dev/null || break
+    sleep 0.05
+  done
+  eval "$(sed -n '/^foreign() {$/,/^}$/p' "$RUNNER")"
+  foreign
+  kill -TERM "$G"
+  wait "$G"
+  truth "a gate that is stopped after another build leaves no mark that its builds are a gate's" \
+    "$([ "$?" = 130 ] && [ -e "$TMP/running" ] && grep -q Finished "$TMP/foreign" && [ ! -e "$LF_GATE_DIR/target/.gate-built" ]; echo $?)" \
+    "$(cat "$TMP/out" "$TMP/foreign")"
+
+  # The gate's script is written anew in place while it runs, with lines that a
+  # shell would run from wherever it reads on.
+  cp "$SCRIPT" "$TMP/edited.sh"
+  rm -f "$TMP/built" "$TMP/running"
+  (
+    until [ -e "$TMP/running" ]; do sleep 0.05; done
+    python3 -I -c 'import sys
+open(sys.argv[1], "r+").write("echo words of the edit; \n" * 20000)' "$TMP/edited.sh"
+    : >"$TMP/built"
+  ) &
+  RUNNER="$TMP/edited.sh" gate --full HEAD
+  wait
+  truth "an edit of the gate's script while it runs changes nothing" \
+    "$([ "$rc" = 0 ] && ! grep -q 'words of the edit' <<<"$out" && [ "$(tail -n 1 <<<"$out" | cut -c1-9)" = "GATE PASS" ] &&
+      grep -q 'words of the edit' "$TMP/edited.sh"; echo $?)" "$(head -c 4000 <<<"$out")"
+}
+part_blocked() {
+  # The other build holds cargo's lock when a step of the gate begins to build,
+  # and when it has ended.
+  gate --full main
+  wrong_word
+  locked() { # NAME, the call of `cache` after which it takes the lock, "shut" or "wait": what the gate finds
+    rm -f "$TMP/calls" "$TMP/locked"
+    cat >"$TMP/locker" <<'PY'
+import fcntl, glob, os, sys, time
+files = [open(n) for n in glob.glob(sys.argv[1] + "/debug/.cargo*lock")]
+assert files
+for f in files:
+    fcntl.flock(f, fcntl.LOCK_EX)
+open(sys.argv[2], "w").close()
+time.sleep(3)
+PY
+    sed 's/^        foreign <\/dev\/null$/        command python3 -I "$TMP\/locker" "$LF_GATE_DIR\/target" "$TMP\/locked" >\/dev\/null 2>\&1 \& until [ -e "$TMP\/locked" ]; do command sleep 0.05; done/' "$RUNNER" >"$TMP/runner2"
+    RUNNER="$TMP/runner2" AT="$2" gate --full HEAD
+    truth "(the lock was taken)" "$([ -e "$TMP/locked" ]; echo $?)" "$out"
+    noticed "$1"
+    truth "... with the reason" "$(grep -q "the gate's own: $3" <<<"$out"; echo $?)" "$out"
+  }
+  locked "cargo has to wait for another build" 4 "another build ran in it when the step clippy began"
+  locked "another build runs when a step has ended" 2 "another build runs in it"
+}
+part_exits() {
+  # A test that ends its program, with the real cargo and without nextest.
+  cat >"$TMP/no-nextest" <<'MOCK'
+cargo() { [ "$1" != nextest ] || return 101; command cargo "$@"; }
+source "$SCRIPT" "$@"
+MOCK
+  RUNNER="$TMP/no-nextest"
+  gate --full main
+  truth "without cargo-nextest: GATE PASS, and the verdict says so" "$([ "$rc" = 0 ] && grep -q '^GATE PASS .*cargo-nextest absent' <<<"$out"; echo $?)" "$out"
+  git checkout -q -b exits main
+  # One at a time, in the order of their names.
+  printf '#[test]\nfn a() {}\n#[test]\nfn b() {\n    std::process::exit(0);\n}\n#[test]\nfn c() {\n    std::thread::sleep(std::time::Duration::from_secs(2));\n    panic!();\n}\n' >crates/lanternfish-toy/tests/exits.rs
+  git add . && git commit -q -m exits
+  gate --full HEAD
+  truth "without cargo-nextest, a test that ends its program before another fails: GATE FAIL" \
+    "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: no good outcome on record for test-count \[' <<<"$out"; echo $?)" "$out"
+  truth "... and names the program" "$(grep -q '^  no proof: tests/exits.rs ' <<<"$out"; echo $?)" "$out"
+  cargo nextest --version >/dev/null 2>&1 || { echo "skip the same with nextest: cargo-nextest is not installed"; return; }
+  RUNNER="$GATE"
+  sed 's/panic!();//' crates/lanternfish-toy/tests/exits.rs >"$TMP/rs" && cp "$TMP/rs" crates/lanternfish-toy/tests/exits.rs
+  cargo fmt --all
+  git add . && git commit -q -m "exits alone"
+  gate --full HEAD
+  truth "with it, a test that ends its program has not passed" \
+    "$([ "$rc" = 1 ] && grep -q '^  no proof: lanternfish-toy::exits b passed, but its program ended before the test did$' <<<"$out"; echo $?)" "$out"
+}
+part_clones() {
+  RUNNER="$GATE"
+  # In the first clone main has the change to the toy; in the second it has not, so
+  # there the same commit changes the toy too.
+  git clone -q "$TMP/repo" "$TMP/second"
+  git checkout -q -b change main
+  echo '// more' >>crates/lanternfish-toy/src/lib.rs
+  git add . && git commit -q -m "the toy"
+  git checkout -q main && git merge -q change
+  git checkout -q -b lane main
+  echo '// more' >>crates/lanternfish-other/src/lib.rs
+  git add . && git commit -q -m "the other"
+  gate --full main
+  truth "(a full gate passes in the first clone)" "$([ "$rc" = 0 ]; echo $?)" "$out"
+  gate lane
+  truth "(the lane's gate there is of the one crate)" "$([ "$rc" = 0 ] && grep -q '^gate: scoped: lanternfish-other$' <<<"$out"; echo $?)" "$out"
+  cd "$TMP/second" || exit 1
+  git fetch -q origin lane && git branch -q lane FETCH_HEAD
+  gate lane
+  truth "a full pass of another clone is none of this one's" \
+    "$([ "$rc" = 0 ] && grep -q '^gate: full: the last full pass on this machine is of another clone' <<<"$out"; echo $?)" "$out"
+  gate --full main
+  gate lane
+  truth "the plan in the second clone is measured against its own main" \
+    "$([ "$rc" = 0 ] && grep -q '^gate: scoped: lanternfish-other, lanternfish-toy$' <<<"$out"; echo $?)" "$out"
+  # A tag of the base's name, on the lane's own commit.
+  git tag main lane
+  gate lane
+  truth "a tag that is called main is not main" "$([ "$rc" = 0 ] && grep -q '^gate: scoped: lanternfish-other, lanternfish-toy$' <<<"$out"; echo $?)" "$out"
+  git tag -d main >/dev/null
+  python3 -I -c 'import re, sys, time
+p = sys.argv[1] + "/last-full"
+s = open(p).read()
+open(p, "w").write(re.sub(r"^\d+", str(int(time.time()) + 90000), s))' "$LF_GATE_DIR"
+  out="$(bash "$GATE" --plan lane 2>&1)"
+  truth "a full pass that is yet to come is none" "$(grep -q '^gate: full: the last full pass has a time that is yet to come' <<<"$out"; echo $?)" "$out"
+}
+"part_$PART"
+finish

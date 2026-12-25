@@ -256,6 +256,7 @@ fn run_with_mirror_graph(algo: HashAlgo, hidden: Hidden) {
         lanternfish_core::git::parse_git_version(std::str::from_utf8(&version.stdout).unwrap())
             .unwrap();
     if version < (2, 46) {
+        eprintln!("skipped: the rest needs git 2.46 or later");
         return;
     }
     assert_eq!(outcome, RefFetchOutcome::Done, "{hidden:?}");

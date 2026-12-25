@@ -18,15 +18,19 @@
 # The installer runs under every POSIX shell found here: /bin/sh, dash,
 # bash --posix and busybox sh, both as `sh install.sh ...` and piped
 # (`cat install.sh | sh -s -- ...`, as from curl). Every run gets a fresh
-# temporary HOME and a cleared environment (env -i).
+# temporary HOME and a cleared environment (env -i). Each shell is a run of
+# this script of its own (--shell), with its own fixtures, servers and
+# ports; without an argument the runs go side by side, and their output
+# follows one after another when each has ended.
 #
 # Needs python3, openssl, /usr/bin/curl and /usr/bin/ssh-keygen.
-# Usage: ops/install/install-test.sh [--quick] [--shell SH] [--part PART]
-#   --quick      /bin/sh only
-#   --shell SH   this shell only ("/bin/busybox sh")
-#   --part PART  only this part of each shell's tests: install, signals (and
-#                an output that is gone) or rest; the parts and the shells
-#                can run at the same time
+# Usage: ops/install/install-test.sh [--quick] [--shell SHELL] [--part PART]
+#   --quick         /bin/sh only
+#   --shell SHELL   one of the shells above, as it is named in the output
+#                   ("/bin/busybox sh")
+#   --part PART     only this part of each shell's tests: install, signals (and
+#                   an output that is gone) or rest; the parts and the shells
+#                   can run at the same time
 set -euo pipefail
 for v in $(compgen -e); do
   case "$v" in
@@ -51,6 +55,19 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+SHELLS=()
+[ -x /bin/sh ] && SHELLS+=("/bin/sh")
+for d in /bin/dash /usr/bin/dash; do
+  if [ -x "$d" ]; then SHELLS+=("$d"); break; fi
+done
+[ -x /bin/bash ] && SHELLS+=("/bin/bash --posix")
+[ -x /bin/busybox ] && SHELLS+=("/bin/busybox sh")
+if [ -n "$ONLY" ]; then
+  for d in "${SHELLS[@]}"; do [ "$d" != "$ONLY" ] || { SHELLS=("$d"); d=""; break; }; done
+  [ -z "$d" ] || { echo "install-test.sh: not a shell to test here: $ONLY" >&2; exit 2; }
+elif [ "$QUICK" = 1 ]; then
+  SHELLS=("/bin/sh")
+fi
 
 for t in python3 openssl; do
   command -v "$t" >/dev/null 2>&1 || { echo "install-test.sh: needs $t" >&2; exit 1; }
@@ -72,19 +89,49 @@ if [ "$(id -u)" = 0 ]; then
   exit 1
 fi
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/install-test.XXXXXXXX")"
-[ -d "$TMP" ] || exit 1
-TMP="$(cd "$TMP" && pwd -P)"
-SRV_PID="" PORT_PID=""
+# Stopped, a run ends what it started and waits for it before it removes its
+# directory: one that still ran would write there. A second signal must not cut
+# that short. KILL for its own jobs, which keep nothing (and may have been
+# started with TERM ignored); TERM for the runs below, which have jobs too.
+TMP="" STOP=KILL
+[ "${#SHELLS[@]}" -eq 1 ] || STOP=TERM
 cleanup() {
-  # (KILL: the helpers keep nothing, and a suite started with TERM ignored
-  # passes the ignore on to them)
-  [ -z "$SRV_PID" ] || { kill -KILL "$SRV_PID" 2>/dev/null; wait "$SRV_PID" 2>/dev/null; } || true
-  [ -z "$PORT_PID" ] || { kill -KILL "$PORT_PID" 2>/dev/null; wait "$PORT_PID" 2>/dev/null; } || true
+  trap '' INT TERM HUP
+  local p
+  for p in $(jobs -pr); do
+    kill "-$STOP" -- "-$p" 2>/dev/null || kill "-$STOP" "$p" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
+  [ -n "$TMP" ] || return 0
   chmod -R u+rwX "$TMP" 2>/dev/null || true
   rm -rf "$TMP"
 }
 trap cleanup EXIT
+trap 'trap "" INT TERM HUP; exit 130' INT
+trap 'trap "" INT TERM HUP; exit 143' TERM HUP
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/install-test.XXXXXXXX")"
+[ -d "$TMP" ] || exit 1
+TMP="$(cd "$TMP" && pwd -P)"
+if [ "${#SHELLS[@]}" -gt 1 ]; then
+  # One run of this script for each shell, with its directory in this one's.
+  # Every one of them must end with 0 and have reached its last line, which
+  # says that none of its checks failed.
+  RUNS=()
+  for n in "${!SHELLS[@]}"; do
+    TMPDIR="$TMP" "${DFL[@]}" bash "$ROOT/ops/install/install-test.sh" --shell "${SHELLS[$n]}" ${PART:+--part "$PART"} >"$TMP/$n.out" 2>&1 </dev/null &
+    RUNS+=("$!")
+  done
+  BAD=""
+  for n in "${!SHELLS[@]}"; do
+    wait "${RUNS[$n]}" && rc=0 || rc=$?
+    cat "$TMP/$n.out"
+    [ "$rc" = 0 ] && grep -q "^install-test.sh: [1-9][0-9]* checks, 0 failed (shells: ${SHELLS[$n]})\$" "$TMP/$n.out" ||
+      BAD="$BAD, ${SHELLS[$n]} (exit $rc)"
+  done
+  if [ -n "$BAD" ]; then echo "install-test.sh: FAILED under ${BAD#, }"; exit 1; fi
+  echo "install-test.sh: passed under all ${#SHELLS[@]} shells"
+  exit 0
+fi
 FAILS=0 CHECKS=0
 
 check() { # name, wanted exit, got exit, output, pattern the output must hold
@@ -354,7 +401,6 @@ EOF
 SRVLOG="$TMP/srv.log"
 : >"$SRVLOG"
 python3 -I "$TMP/srv.py" "$TMP/www" "$TMP/ca/cert.pem" "$TMP/ca/key.pem" "$SRVLOG" >"$TMP/srv.port" 2>"$TMP/srv.err" &
-SRV_PID=$!
 for _ in $(seq 1 100); do [ -s "$TMP/srv.port" ] && break; sleep 0.1; done
 PORT="$(cat "$TMP/srv.port")"
 [ -n "$PORT" ] || { echo "install-test.sh: the HTTPS server did not start" >&2; cat "$TMP/srv.err" >&2; exit 1; }
@@ -448,7 +494,12 @@ gets() { grep -c "^GET /$1/" "$SRVLOG" || true; }
 # lines, and does not die of a closed pipe when their reader ends): what
 # the installer finds when docker is ending just as it looks (docker still
 # answers, its child has another parent already). FD_OTHER=1 gives that
-# docker another child, which a TERM ends. FD_STEPS_FIRST=1 has the
+# docker another child, which a TERM ends. FD_PLUGIN=lost: the same child
+# again, but docker takes a second to die of the TERM, and ps does not show
+# the build as its child: what the installer sees when docker dies just as it
+# looks. FD_BUILD_WAIT=1 has the build make FD_STATE/waiting, its output
+# written, and wait until FD_STATE/go is there (2 minutes at most).
+# FD_STEPS_FIRST=1 has the
 # classic build make its steps first, then wait FD_BUILD_SLEEP.
 # FD_HOLD=PLACE: the first call that comes to PLACE makes FD_STATE/held and
 # waits there for FD_STATE/release. The places: ask (the image under the
@@ -654,6 +705,11 @@ case "$*" in
   "buildx build "* | "build "*)
     if [ "$1" = buildx ] && [ -z "${FD_IN_PLUGIN:-}" ]; then
       echo "$$" >"$S/cli"
+      if [ "${FD_PLUGIN:-}" = lost ]; then
+        trap 'sleep 1; exit 143' TERM
+        (FD_IN_PLUGIN=1 "$0" "$@" &)
+        while :; do sleep 1; done
+      fi
       if [ "${FD_PLUGIN:-}" = detached ]; then
         (FD_IN_PLUGIN=1 "$0" "$@" &)
         [ "${FD_OTHER:-0}" != 1 ] || { trap 'kill "$o"; exit 143' TERM; sleep 60 & o=$!; wait "$o"; }
@@ -669,7 +725,7 @@ case "$*" in
     fi
     if [ -n "${FD_IN_PLUGIN:-}" ]; then
       case "${FD_PLUGIN:-}" in
-        orphan | detached) trap '' TERM HUP INT; echo "$$" >"$S/plugin" ;;
+        orphan | detached | lost) trap '' TERM HUP INT; echo "$$" >"$S/plugin" ;;
       esac
     fi
     bx=0; [ "$1" != buildx ] || bx=1
@@ -701,6 +757,9 @@ case "$*" in
     [ -z "${FD_BUILD_CR:-}" ] || printf 'step one\r\nprogress 10%%\rprogress 50%%\n\033[1mbold\n'
     : >"$S/building"
     [ -z "${FD_BUILD_SLEEP:-}" ] || [ "${FD_STEPS_FIRST:-0}" = 1 ] || sleep "$FD_BUILD_SLEEP"
+    [ "${FD_BUILD_WAIT:-0}" != 1 ] || : >"$S/waiting"
+    i=0
+    while [ "${FD_BUILD_WAIT:-0}" = 1 ] && [ ! -e "$S/go" ] && [ "$i" -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done
     if [ "${FD_TAG_DURING_BUILD:-0}" = 1 ]; then
       o=$(hexof other); echo "linux|arm64|10001:10001|0.2.0|other|1765000000|2025-12-06T05:46:40Z|$LABELS" >"$S/ids/$o"
       echo "sha256:$o" >"$(tagf "lanternfish/daemon:$(sed -n 's/^ARG LF_VERSION=//p' "$ctx/Dockerfile")")"
@@ -887,6 +946,16 @@ layer() {
     "$4" "$5" "$6" "$3/new" client
     echo "layer passed"' lf-layer "$TMP/s/lib.sh" "$V" "$d" "$1" "$2" "$3" 2>&1 </dev/null)" && rc=0 || rc=$?
 }
+# The names in DIR, read from inside it: a DIR called -t is then no option. One
+# that cannot be read shows a name too, so it is never taken for an empty one.
+# (Below, no `grep -q` after it: that ends early, and what still writes fails.)
+names() { (CDPATH='' cd -- "$1" && ls -A) 2>/dev/null || echo "(cannot be read: $1)"; }
+empty() { [ -z "$(names "$1")" ]; }
+tidy() { ! names "$1" | grep -e '^lanternfish' -e '^(cannot be read' >/dev/null; } # nothing of the installer's in DIR
+# The fake engine makes its directories when docker is first called: one that
+# is not there holds nothing.
+only() { [ ! -e "$1" ] || ! names "$1" | grep -vxF -e "$2" >/dev/null; } # DIR NAME: nothing in DIR but, at most, NAME
+notry() { [ ! -e "$(E)/tags" ] || ! names "$(E)/tags" | grep -e '-try\.' -e '^(cannot be read' >/dev/null; } # no temporary name of a build
 nothing() { # nothing under $H but what the test put there
   [ ! -e "$H/.local" ] && [ ! -e "$H/qs.log" ] && [ ! -e "$H/.docker" ]
 }
@@ -905,8 +974,7 @@ builds() { grep -cE '^(buildx )?build ' "$TMP/docker.log" || true; }
 # nothing in the engine but, at most, the Debian base image (--try pulls
 # it, when the engine does not hold it, to check what the engine lists in DIR)
 nobuilt() {
-  [ -z "$(ls "$(E)/ids" 2>/dev/null | grep -vx "$(hx "$BASEREF")")" ] &&
-    [ -z "$(ls "$(E)/tags" 2>/dev/null | grep -vx "$(printf '%s' "$BASEREF" | tr '/:' '__')")" ]
+  only "$(E)/ids" "$(hx "$BASEREF")" && only "$(E)/tags" "$(printf '%s' "$BASEREF" | tr '/:' '__')"
 }
 TRYTAG='lanternfish/daemon:[0-9.]*-try\.[0-9a-f]\{16\}' # the build's temporary name
 # no image rm but of the build's temporary name alone (without --no-prune:
@@ -1046,20 +1114,20 @@ for k in $HOSTILE; do fill "hc-$k" "$V"; fill "hq-$k" "$V"; fill "hs-$k" "$V"; d
 fill primaryonly "$V" --allowed-signers "$K/primary_only"
 rm -rf "$TMP/www/primaryonly"; cp -R "$TMP/www/backup" "$TMP/www/primaryonly"
 
+# What says that a directory holds nothing sees what one holds, whatever the
+# directory is called, and never takes one that cannot be read for empty.
+mkdir -p "$TMP/names/-t/lanternfish-install.x" "$TMP/names/-e" "$TMP/names/e/tags/x-try.1"
+: >"$TMP/names/e/ids"
+truth "a leftover in a directory called -t is seen" "$(cd "$TMP/names" && ! tidy -t && ! empty -t; echo $?)"
+truth "... and an empty one called -e is empty" "$(cd "$TMP/names" && tidy -e && empty -e; echo $?)"
+truth "... and one that is not there, or no directory, is not" \
+  "$(cd "$TMP/names" && ! tidy gone && ! empty gone && ! empty e/ids && ! only e/ids x; echo $?)"
+truth "... a build's temporary name is seen, and a list of names that cannot be read" \
+  "$(E() { echo "$TMP/names/e"; }; ! notry && ! nobuilt && rm -r "$TMP/names/e/tags" && notry && : >"$TMP/names/e/tags" && ! notry; echo $?)"
+
 # ===========================================================================
 # The installer, under each shell
 # ===========================================================================
-SHELLS=()
-[ -x /bin/sh ] && SHELLS+=("/bin/sh")
-if [ "$QUICK" = 0 ]; then
-  for d in /bin/dash /usr/bin/dash; do
-    if [ -x "$d" ]; then SHELLS+=("$d"); break; fi
-  done
-  [ -x /bin/bash ] && SHELLS+=("/bin/bash --posix")
-  [ -x /bin/busybox ] && SHELLS+=("/bin/busybox sh")
-fi
-[ -z "$ONLY" ] || SHELLS=("$ONLY")
-
 suite_install() {
   local n f g s k l
   IPATH="$TPATH"
@@ -1076,7 +1144,7 @@ suite_install() {
   truth "[$SH] client install: current is $V" "$([ "$(cat "$H/$SHARE/client/current")" = "$V" ]; echo $?)"
   truth "[$SH] client install: no quick start, no wrapper, no image" \
     "$([ ! -e "$H/$SHARE/quickstart" ] && [ ! -e "$H/.local/bin/lanternfish-quickstart" ] && [ ! -e "$H/$SHARE/images" ]; echo $?)"
-  truth "[$SH] client install: the temporary directory is gone" "$([ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+  truth "[$SH] client install: the temporary directory is gone" "$(empty "$TMP/t"; echo $?)"
   inst good
   check "[$SH] client re-run: already installed" 0 "$rc" "$out" "already installed"
   inst good --uninstall --dry-run
@@ -1094,7 +1162,7 @@ suite_install() {
   mkdir -p "$H/.local/bin/.lanternfish-install.999999999.x"
   inst good --uninstall
   check "[$SH] leftovers: --uninstall removes the one beside the links too" 0 "$rc" "$(ls -A "$H/.local/bin")$out" "^lanternfish-install: removed $H/.local/bin/.lanternfish-install.999999999.x"
-  truth "[$SH] ... and leaves nothing there" "$([ -z "$(ls -A "$H/.local/bin")" ]; echo $?)"
+  truth "[$SH] ... and leaves nothing there" "$(empty "$H/.local/bin"; echo $?)"
   # paths with a newline, a leading '-' or a '*': none is split, read as an
   # option or expanded, and nothing but this run's own is removed
   mkdir -p "$TMP/nl/keep/d" "$TMP/nl/keep"$'\n'"y" "$TMP/cwd/-t"; : >"$TMP/nl/keep/f"
@@ -1103,7 +1171,7 @@ suite_install() {
       newhome; XENV=("TMPDIR=$x"); inst good $a; XENV=()
       check "[$SH] TMPDIR ${x##*/} ($a): installs" 0 "$rc" "$out" "^lanternfish-install: done"
       truth "[$SH] ... what the path's first line names is still there, and nothing of the installer's is" \
-        "$([ -f "$TMP/nl/keep/f" ] && [ -d "$TMP/nl/keep/d" ] && [ -z "$(cd "$TMP/cwd" && ls -A "./${x#/}" "$x/" 2>/dev/null | grep lanternfish)" ]; echo $?)"
+        "$([ -f "$TMP/nl/keep/f" ] && [ -d "$TMP/nl/keep/d" ] && (cd "$TMP/cwd" && tidy "$x"); echo $?)"
       mkdir -p "$TMP/nl/keep/d"; : >"$TMP/nl/keep/f"
     done
   done
@@ -1163,7 +1231,7 @@ suite_install() {
     "$(grep -qx "path /.*/docker-bin:/usr/bin:/bin:/usr/sbin:/sbin:$TMP/fakebin" "$H/qs.log"; echo $?)"
   truth "[$SH] --try: the build's PATH is the same (docker's credential helpers beside it)" \
     "$(grep -qx "path /.*/docker-bin:/usr/bin:/bin:/usr/sbin:/sbin:$TMP/fakebin" "$(E)/build"; echo $?)"
-  truth "[$SH] --try: the temporary directory is gone" "$([ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+  truth "[$SH] --try: the temporary directory is gone" "$(empty "$TMP/t"; echo $?)"
   truth "[$SH] --try: the engine was asked its version, compose, architecture and builder" \
     "$(grep -q '^version --format' "$TMP/docker.log" && grep -q '^compose version' "$TMP/docker.log" && grep -q '^info --format {{.Architecture}}' "$TMP/docker.log" && grep -qx 'buildx inspect default' "$TMP/docker.log"; echo $?)"
   truth "[$SH] --try: docker builds, inspects and tags; besides, it only pulls the base, runs the one check of DIR, and removes the build's temporary name" \
@@ -1338,7 +1406,7 @@ suite_install() {
     check "[$SH] ... and that the base image this run pulled stays, with how to remove it" 1 "$rc" "$(grep 'error:' <<<"$out")" \
       "This run pulled the Debian base image $BASEREF; it stays in Docker, for a re-run (to remove it: docker image rm $BASEREF)"
     truth "[$SH] ... nothing built, nothing installed, no temporary directory" \
-      "$([ "$(builds)" = 0 ] && nothing && [ -z "$(ls -A "$TMP/t")" ] && [ -e "$(E)/ran" ]; echo $?)"
+      "$([ "$(builds)" = 0 ] && nothing && empty "$TMP/t" && [ -e "$(E)/ran" ]; echo $?)"
   done
   check "[$SH] ... Colima's empty folder: the entries counted" 1 "$rc" "$out" "it lists 0 entries there, this machine 1"
   XENV=(FD_SHARE=fail)
@@ -1505,7 +1573,7 @@ suite_install() {
   inst good --try "$REPOS"
   check "[$SH] the image built was already there as backup:1, and the name is taken meanwhile" 0 "$rc" "$out" "appeared.*left as it is"
   truth "[$SH] ... backup:1 keeps its name and its image" \
-    "$([ -f "$(E)/ids/$bi" ] && [ "$(cat "$(E)/tags/backup_1")" = "sha256:$bi" ] && rm_only_tmp && [ "$(ls "$(E)/tags" | grep -c try)" = 0 ]; echo $?)"
+    "$([ -f "$(E)/ids/$bi" ] && [ "$(cat "$(E)/tags/backup_1")" = "sha256:$bi" ] && rm_only_tmp && notry; echo $?)"
   bi="$(hx "$V $C linux/s390x")"
   XENV=(FD_BAD_FACTS=arch)
   newhome; : >"$TMP/docker.log"; mkdir -p "$(E)/ids" "$(E)/tags"
@@ -1534,7 +1602,7 @@ suite_install() {
     check "[$SH] build fails ($name): the cause is named" 1 "$rc" "$out" "$p"
     check "[$SH] build fails ($name): says nothing was installed or started" 1 "$rc" "$out" "[Nn]othing was installed and nothing was started"
     truth "[$SH] build fails ($name): nothing written, no up, no image named, no image left, no temporary directory" \
-      "$(nothing && ! named && nobuilt && ! grep -q '^compose up' "$TMP/docker.log" && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+      "$(nothing && ! named && nobuilt && ! grep -q '^compose up' "$TMP/docker.log" && empty "$TMP/t"; echo $?)"
     XENV=()
   }
   bfail "Docker Hub rate limit" "rate limit.*registry-1.docker.io" FD_BUILD_FAIL=ratelimit
@@ -1594,7 +1662,7 @@ suite_install() {
     "pulled the Debian base image $BASEREF; it stays in Docker, for a re-run (to remove it: docker image rm $BASEREF)"
   check "[$SH] ... and that the classic builder's step images are removed" 1 "$rc" "$out" "step images (2) are removed"
   truth "[$SH] ... the step images are gone: the base is all that is left, nothing written, no temporary directory" \
-    "$(only_base && nothing && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+    "$(only_base && nothing && empty "$TMP/t"; echo $?)"
   truth "[$SH] ... no build cache is claimed (the classic builder keeps its steps as images)" "$(! grep -q 'builder prune' <<<"$out"; echo $?)"
   XENV=(FD_NOBUILDX=1 FD_BUILD_FAIL=debian); newhome; : >"$TMP/docker.log"
   s1="$(hx "step1 $V")"; mkdir -p "$(E)/ids" "$(E)/tags" "$(E)/parent"; echo "linux|arm64||||||" >"$(E)/ids/$s1"; echo "$bid" >"$(E)/parent/$s1"
@@ -1607,7 +1675,7 @@ suite_install() {
   truth "[$SH] ... no pull is claimed, the base is kept, the steps removed" "$(! grep -q 'pulled' <<<"$out" && only_base; echo $?)"
   XENV=(FD_NOBUILDX=1 FD_BUILD_FAIL=hub); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] classic build, Docker Hub unreachable: the cause named" 1 "$rc" "$out" "could not reach registry-1.docker.io"
-  truth "[$SH] ... no pull is claimed, nothing is left" "$(! grep -q 'pulled' <<<"$out" && [ -z "$(ls -A "$(E)/ids")" ]; echo $?)"
+  truth "[$SH] ... no pull is claimed, nothing is left" "$(! grep -q 'pulled' <<<"$out" && empty "$(E)/ids"; echo $?)"
   XENV=(FD_BUILD_FAIL=debian); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] buildx, Debian unreachable: it says the build cache stays, and how to remove it" 1 "$rc" "$out" \
     "Docker's build cache keeps what the build fetched and the steps it finished, for a re-run (docker builder du shows it; to remove it: docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's)"
@@ -1680,7 +1748,7 @@ suite_install() {
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] buildx: built and started" 0 "$rc" "$out" "up --repos"
   truth "[$SH] ... nothing under ~/.docker: the build's BUILDX_CONFIG is the installer's temporary one, and it is gone" \
-    "$([ ! -e "$H/.docker" ] && grep -q "^bxcfg $TMP/t/lanternfish-install\.[A-Za-z0-9]*/buildx\$" "$(E)/build" && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+    "$([ ! -e "$H/.docker" ] && grep -q "^bxcfg $TMP/t/lanternfish-install\.[A-Za-z0-9]*/buildx\$" "$(E)/build" && empty "$TMP/t"; echo $?)"
 
   # piped, as from curl
   newhome; pinst good --try "$REPOS"
@@ -1694,11 +1762,11 @@ suite_install() {
   check "[$SH] --try with a relative TMPDIR" 0 "$rc" "$out" "up --repos"
   truth "[$SH] relative TMPDIR: every entry of quickstart.sh's PATH is absolute" \
     "$(sed -n 's/^path //p' "$H/qs.log" | awk -F: 'NF == 0 { exit 1 } { for (i = 1; i <= NF; i++) if (substr($i, 1, 1) != "/") exit 1 }'; echo $?)"
-  truth "[$SH] relative TMPDIR: the temporary directory is gone" "$([ -z "$(ls -A "$TMP/cwd/t-rel")" ]; echo $?)"
+  truth "[$SH] relative TMPDIR: the temporary directory is gone" "$(empty "$TMP/cwd/t-rel"; echo $?)"
   mkdir -p "$TMP/t:c"; XENV=("TMPDIR=$TMP/t:c")
   newhome; inst good --try "$REPOS"
   check "[$SH] --try with a ':' in TMPDIR: refused" 1 "$rc" "$out" "':'"
-  truth "[$SH] ':' in TMPDIR: nothing written" "$(nothing && [ -z "$(ls -A "$TMP/t:c")" ]; echo $?)"
+  truth "[$SH] ':' in TMPDIR: nothing written" "$(nothing && empty "$TMP/t:c"; echo $?)"
   XENV=()
   newhome; inst good --try "$REPOS" --port 9123
   check "[$SH] --try --port" 0 "$rc" "$out" "up --repos $REPOS --port 9123"
@@ -1961,7 +2029,7 @@ suite_signals() {
   : >"$SRVLOG.tmp"; grep -v "^GET /slow/" "$SRVLOG" >"$SRVLOG.tmp" || true; mv -f "$SRVLOG.tmp" "$SRVLOG"
   truth "[$SH] interrupted during the server archive download: it stopped (exit $rc)" "$([ "$rc" != 0 ]; echo $?)"
   check "[$SH] TERM during a download: exit 143, and it says nothing was installed or started" 143 "$rc" "$(cat "$TMP/int.out")" "interrupted (TERM): nothing was installed and nothing was started"
-  truth "[$SH] interrupted: nothing installed, nothing built, no temporary directory left" "$(nothing && [ ! -e "$(E)/build" ] && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+  truth "[$SH] interrupted: nothing installed, nothing built, no temporary directory left" "$(nothing && [ ! -e "$(E)/build" ] && empty "$TMP/t"; echo $?)"
   rm -f "$TMP/www/slow/$SRV_ARM.slow"
   inst slow --try "$REPOS"
   check "[$SH] after the interruption, a re-run completes" 0 "$rc" "$out" "up --repos"
@@ -1984,7 +2052,7 @@ suite_signals() {
   truth "[$SH] interrupted during the image build: it stopped (exit $rc)" "$([ "$rc" != 0 ] && [ -s "$(E)/build" ]; echo $?)"
   check "[$SH] INT during the build: exit 130, and it says nothing was installed or started" 130 "$rc" "$(cat "$TMP/int.out")" "interrupted (INT): nothing was installed and nothing was started"
   truth "[$SH] interrupted during the build: nothing installed, no image, no temporary directory left" \
-    "$(nothing && ! named && nobuilt && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+    "$(nothing && ! named && nobuilt && empty "$TMP/t"; echo $?)"
   # the installer's shell alone stopped (not its process group): it stops the build
   newhome; fdenv FD_BUILD_SLEEP=3; : >"$TMP/docker.log"
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
@@ -1998,7 +2066,7 @@ suite_signals() {
   check "[$SH] HUP to the installer alone during the build: exit 129, and the message" 129 "$rc" "$(cat "$TMP/int.out")" "interrupted (HUP): nothing was installed and nothing was started"
   sleep 4
   truth "[$SH] the installer alone stopped during the build: the build stopped too, no image left" \
-    "$([ "$rc" != 0 ] && [ -s "$(E)/build" ] && nobuilt && ! named && nothing && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+    "$([ "$rc" != 0 ] && [ -s "$(E)/build" ] && nobuilt && ! named && nothing && empty "$TMP/t"; echo $?)"
   # A signal during the build, to the installer alone or to its process
   # group, with buildx (the build a child process of docker, which a TERM
   # to docker does not reach) and with the classic builder: the build is
@@ -2023,12 +2091,12 @@ suite_signals() {
         check "[$SH] $sg to the installer ($to) during the build ($bld): exit $w, and it says nothing was installed or started" "$w" "$rc" "$(cat "$TMP/int.out")" \
           "interrupted ($sg): nothing was installed and nothing was started"
         truth "[$SH] ... no image and no name left when it exits, nothing installed, no temporary directory" \
-          "$(nobuilt && ! ls "$(E)/tags" | grep -q -- '-try\.' && ! named && nothing && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+          "$(nobuilt && notry && ! named && nothing && empty "$TMP/t"; echo $?)"
         if [ "$bld:$to" = buildx:alone ]; then
           truth "[$SH] ... the build was stopped before it loaded anything: nothing to remove" "$(! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
           pstruth "[$SH] ... and nothing is said to be still building" "$(! grep -q 'had not ended\|may still load' "$TMP/int.out"; echo $?)"
           sleep 3
-          truth "[$SH] ... nor once the build's time is over (docker's child was stopped too)" "$(nobuilt && ! ls "$(E)/tags" | grep -q -- '-try\.'; echo $?)"
+          truth "[$SH] ... nor once the build's time is over (docker's child was stopped too)" "$(nobuilt && notry; echo $?)"
         fi
       done
     done
@@ -2069,7 +2137,7 @@ suite_signals() {
   check "[$SH] ... saying that it stops docker and its child and waits" 143 "$rc" "$o" \
     "stopping docker (process [0-9]* and its child processes [0-9 ]*) and waiting for it to end, for 60 s at most"
   truth "[$SH] ... by its temporary name; no image and no name left, then or later" \
-    "$(grep -qx "image rm --no-prune $TRYTAG" "$TMP/docker.log" && nobuilt && sleep 1 && nobuilt && ! ls "$(E)/tags" | grep -q -- '-try\.'; echo $?)"
+    "$(grep -qx "image rm --no-prune $TRYTAG" "$TMP/docker.log" && nobuilt && sleep 1 && nobuilt && notry; echo $?)"
   # the same, a build that takes long: TERM to the installer, then a second
   # signal, to its process group (a second Ctrl-C), ends the wait, and the
   # message names the temporary name and the command
@@ -2116,28 +2184,54 @@ suite_signals() {
   truth "[$SH] ... within seconds of the second INT (took $((SECONDS - t0)) s)" "$([ "$((SECONDS - t0))" -lt 10 ]; echo $?)"
   kill -KILL "$(cat "$(E)/plugin")" 2>/dev/null || true
   # docker dies with its process group during a buildx build, the child
-  # goes on unseen: its end is not known, and the temporary name is named
-  newhome; fdenv FD_BUILD_SLEEP=6 FD_PLUGIN=orphan; : >"$TMP/docker.log"
-  set -m
+  # goes on unseen: its end is not known, and the temporary name is named.
+  # The build loads its image only once the installer has ended. orphan:
+  # docker is gone before the installer looks for it (which is held until
+  # then); lost: docker is still there then, and dies while it looks.
+  for pl in orphan lost; do
+    newhome; fdenv FD_BUILD_WAIT=1 FD_PLUGIN="$pl"; : >"$TMP/docker.log"
+    set -m
+    (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+      CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
+      >"$TMP/int.out" 2>&1 </dev/null) &
+    n=$!
+    set +m
+    for _ in $(seq 1 600); do [ -e "$(E)/waiting" ] && break; sleep 0.1; done
+    if [ "$pl" = orphan ]; then
+      kill -STOP "$n" 2>/dev/null || true
+      kill -TERM -- "-$n" 2>/dev/null || true
+      dk="$(cat "$(E)/cli" 2>/dev/null)" || dk=''
+      for _ in $(seq 1 600); do [ -n "$dk" ] && kill -0 "$dk" 2>/dev/null || break; sleep 0.1; done
+      truth "[$SH] TERM to the group, buildx's child outlives docker: docker is gone before the installer looks" "$([ -n "$dk" ] && ! kill -0 "$dk" 2>/dev/null; echo $?)"
+      kill -CONT "$n" 2>/dev/null || true
+    else
+      kill -TERM -- "-$n" 2>/dev/null || true
+    fi
+    wait "$n" && rc=0 || rc=$?
+    check "[$SH] TERM to the group, buildx's child outlives docker ($pl): the temporary name and its removal named" 143 "$rc" "$(cat "$TMP/int.out")" \
+      "may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
+    : >"$(E)/go"
+    for _ in $(seq 1 600); do ls "$(E)/tags" | grep -q -- '-try\.' && break; sleep 0.1; done
+    truth "[$SH] ... (and it did load: the message was true)" "$(ls "$(E)/tags" | grep -q -- '-try\.'; echo $?)"
+  done
+  # TERM to the installer alone just before the build's docker notes its
+  # process id: that docker must not start once the installer has looked for
+  # it, for nothing would stop it, and nobody would name its image. Two waits
+  # planted in a copy of the script hold both at that moment.
+  sed -e 's|if \[ -n "$1" \]; then echo "$$" >"$1"|if [ -n "$1" ]; then case " $* " in *" buildx build "*) : >"$HOME/starting"; while [ ! -e "$HOME/looked" ]; do sleep 0.1; done ;; esac; echo "$$" >"$1"|' \
+    -e 's|^  lf_stop_bg$|  lf_stop_bg; : >"$HOME/looked"; sleep 2|' "$TMP/s/good.sh" >"$TMP/s/early.sh"
+  truth "[$SH] the two waits are planted" "$([ "$(diff "$TMP/s/good.sh" "$TMP/s/early.sh" | grep -c '^>')" = 2 ]; echo $?)"
+  newhome; fdenv FD_PLUGIN=orphan; : >"$TMP/docker.log"
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/early.sh" --try "$REPOS" --port "$FREE" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
-  set +m
-  for _ in $(seq 1 150); do [ -e "$(E)/building" ] && break; sleep 0.1; done
-  # (the installer is held until docker is gone: on a busy machine it can
-  # look first, and would then find the child and wait for it)
-  cli="$(cat "$(E)/cli" 2>/dev/null)" || cli='' # (none: the check below fails)
-  kill -STOP "$n" 2>/dev/null || true # (it may have ended: the checks fail)
-  kill -TERM -- "-$n" 2>/dev/null || true
-  for _ in $(seq 1 150); do kill -0 "$cli" 2>/dev/null || break; sleep 0.1; done
-  truth "[$SH] TERM to the group, buildx's child outlives docker: docker is gone before the installer looks" "$([ -n "$cli" ] && ! kill -0 "$cli" 2>/dev/null; echo $?)"
-  kill -CONT "$n" 2>/dev/null || true
+  for _ in $(seq 1 600); do [ -e "$H/starting" ] && break; sleep 0.1; done
+  kill -TERM "$n" 2>/dev/null || true
   wait "$n" && rc=0 || rc=$?
-  check "[$SH] TERM to the group, buildx's child outlives docker: the temporary name and its removal named" 143 "$rc" "$(cat "$TMP/int.out")" \
-    "may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
-  for _ in $(seq 1 100); do ls "$(E)/tags" | grep -q -- '-try\.' && break; sleep 0.1; done
-  truth "[$SH] ... (and it did load: the message was true)" "$(ls "$(E)/tags" | grep -q -- '-try\.'; echo $?)"
+  check "[$SH] TERM to the installer alone just before its build's docker starts: exit 143, and the message" 143 "$rc" "$(cat "$TMP/int.out")" \
+    "interrupted (TERM): nothing was installed and nothing was started"
+  truth "[$SH] ... that docker does not start any more, no image left" "$([ -e "$H/looked" ] && [ "$(builds)" = 0 ] && nobuilt; echo $?)"
   # docker still answers when the installer looks, but its child is not
   # found (docker was ending, and the child has another parent already):
   # the end of the build is not known, and the temporary name is named
@@ -2194,7 +2288,6 @@ suite_signals() {
   }
   sgn() { if [ "$bgto" = alone ]; then kill -"$1" "$n" 2>/dev/null || true; else kill -"$1" -- "-$n" 2>/dev/null || true; fi; }
   await() { local i; for i in $(seq 1 300); do "$@" && return 0; sleep 0.1; done; return 1; }
-  notry() { ! ls "$(E)/tags" | grep -q -- '-try\.'; }
   rcnoted() { grep -qs . "$TMP/t"/lanternfish-install.*/bg.rc; }
   local STILL="may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
   # The "late" script: what starts docker waits, while the file late is
@@ -2305,7 +2398,7 @@ suite_signals() {
   # HOLD: the script waits there (at.held) until at.go is there
   local HOLD=": >\"$TMP/at.held\"; while [ ! -e \"$TMP/at.go\" ]; do sleep 0.1; done"
   clean() { # nothing of the installer's own left: temporary, or beside what it installs
-    [ -z "$(ls -A "$TMP/t")" ] && [ -z "$(find "$H" -name '.staging.*' -o -name '.lanternfish-install.*' -o -name '*.lanternfish-new' -o -name '.current.new')" ]
+    empty "$TMP/t" && [ -z "$(find "$H" -name '.staging.*' -o -name '.lanternfish-install.*' -o -name '*.lanternfish-new' -o -name '.current.new')" ]
   }
   # a signal just after a directory is made (the script sends it to itself
   # there), or to the process group while mktemp runs, once it has made the
@@ -2414,7 +2507,7 @@ suite_signals() {
       wait "$n" && rc=0 || rc=$?
       truth "[$SH] output gone ($k), $s, ${g%%:*}: exit $rc (wanted $w)" "$([ -e "$(E)/${g%%:*}" ] && [ "$rc" = "$w" ]; echo $?)"
       truth "[$SH] ... no temporary directory left, no image under the temporary name, no container, nothing installed" \
-        "$([ -z "$(ls -A "$TMP/t")" ] && notry && nothing && { [ "${g%%:*}" = held ] || nobuilt; } && { [ "${g%%:*}" != running ] || grep -q '^rm -f lf-try-check-' "$TMP/docker.log"; }; echo $?)"
+        "$(empty "$TMP/t" && notry && nothing && { [ "${g%%:*}" = held ] || nobuilt; } && { [ "${g%%:*}" != running ] || grep -q '^rm -f lf-try-check-' "$TMP/docker.log"; }; echo $?)"
       truth "[$SH] ... and the output was gone (no last message)" "$(! grep -qs interrupted "$TMP/int.out"; echo $?)"
       [ ! -e "$(E)/plugin" ] || kill -KILL "$(cat "$(E)/plugin")" 2>/dev/null || true
       rm -rf "$TMP/t"/lanternfish-*
@@ -2439,7 +2532,7 @@ suite_signals() {
   mark release
   wait "$n" && rc=0 || rc=$?
   truth "[$SH] the reader of the output ends, no signal: exit $rc (wanted 141), no temporary directory or name left" \
-    "$([ -e "$(E)/held" ] && [ "$rc" = 141 ] && [ -z "$(ls -A "$TMP/t")" ] && notry && nothing; echo $?)"
+    "$([ -e "$(E)/held" ] && [ "$rc" = 141 ] && empty "$TMP/t" && notry && nothing; echo $?)"
   rm -rf "$TMP/t"/lanternfish-*
   # ... and that a failure's message, the one of a quick start that did not
   # start, and one while installing are such messages too
@@ -2672,7 +2765,7 @@ suite_signals() {
   check "[$SH] ... and a re-run is said to continue" 143 "$rc" "$o" "run this installer again"
   check "[$SH] ... the lanternfish-quickstart wrapper is named too" 143 "$rc" "$(grep 'interrupted (TERM)' <<<"$o")" "$H/.local/bin/lanternfish-quickstart"
   truth "[$SH] ... and it does not claim nothing was installed" "$(! grep -q 'nothing was installed' <<<"$o"; echo $?)"
-  truth "[$SH] ... no temporary directory left" "$([ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+  truth "[$SH] ... no temporary directory left" "$(empty "$TMP/t"; echo $?)"
   inst good --try "$REPOS"
   check "[$SH] after that, a re-run completes" 0 "$rc" "$out" "already installed"
 }
@@ -2736,14 +2829,22 @@ import socket, sys, time
 s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(8)
 print(s.getsockname()[1], flush=True)
 time.sleep(3600)' >"$TMP/busy.port" &
-PORT_PID=$!
 for _ in $(seq 1 100); do [ -s "$TMP/busy.port" ] && break; sleep 0.1; done
 BUSY="$(cat "$TMP/busy.port")"
 [ -n "$BUSY" ] || { echo "install-test.sh: no busy port" >&2; exit 1; }
-# a port found free now (bound and released)
+# a port found free now (bound and released), below the ports a system gives
+# to whoever asks for any (from 32768 on Linux, 49152 on macOS): a test
+# server started meanwhile, here or in another run, does not get it
 FREE="$(python3 -I -c '
-import socket
-s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+import random, socket
+for port in random.sample(range(20000, 32000), 200):
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", port))
+    except OSError:
+        continue
+    print(port)
+    break')"
 [ -n "$FREE" ] && [ "$FREE" != "$BUSY" ] || { echo "install-test.sh: no free port" >&2; exit 1; }
 
 for SH in "${SHELLS[@]}"; do
