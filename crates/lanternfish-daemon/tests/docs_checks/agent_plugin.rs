@@ -521,7 +521,7 @@ fn agent_texts_state_the_limits_of_the_code() {
     fixes.extend(1..=6);
     assert_eq!(numbers(&prose(&source(FIXES))), fixes);
     // 200 refs fit one answer.
-    assert!(200 <= file_tools::MAX_LIST_ENTRIES);
+    const { assert!(200 <= file_tools::MAX_LIST_ENTRIES) };
 
     // The longest ref name that is stored, as sync and the server check it.
     let name = |len: usize| format!("refs/heads/{}", "a".repeat(len - "refs/heads/".len()));
