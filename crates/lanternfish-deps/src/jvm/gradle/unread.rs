@@ -307,6 +307,9 @@ impl Gradle<'_> {
             p.conventions = c;
         }
         self.applied_scripts = found.applied_scripts;
+        let by = self.applied_scripts.iter().enumerate();
+        let by = by.flat_map(|(i, all)| all.iter().map(move |(s, _)| (i, *s)));
+        self.applied_by = by.collect();
         self.noted = found.notes.iter().map(|n| n.0).collect();
         for (s, line, msg) in found.notes {
             if let Some(sc) = self.scripts.get(s) {
@@ -587,7 +590,7 @@ impl Gradle<'_> {
             if let Some(line) = self.settings_facts(root).and_then(|f| f.build_file) {
                 found.notes.push((s, Some(line), not_in_full::BUILD_FILE));
             }
-            if let Some(line) = self.layout(root).and_then(|l| l.unread) {
+            if let Some(line) = self.layout(root).and_then(|l| l.unread.or(l.gated)) {
                 let line = (line > 0).then_some(line);
                 found.notes.push((s, line, not_in_full::MEMBERS));
             }

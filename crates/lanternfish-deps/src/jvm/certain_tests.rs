@@ -8,6 +8,7 @@ use crate::model::SnapshotId;
 use crate::parser::{FileKind, Limits, SourceFile};
 
 mod merged;
+mod placed;
 
 type Files<'f> = Vec<(&'f str, String)>;
 
@@ -2016,16 +2017,24 @@ fn a_project_that_settings_move_has_the_values_of_its_parents() {
         "project(':p:c').projectDir = \"$rootDir/x/a\" as File",
         "project(':p:c').setProjectDir(file('x/a'))",
         "project(':p:c').projectDir = file('y')\nproject(':p:c').projectDir = file('x/a')",
-        // The script there is that of `:p:c`, or of no project.
-        "if (true) { project(':p:c').projectDir = file('x/a') }",
-        "if (true) project(':p:c').projectDir = file('x/a')",
-        "if (hasProperty('q')) { project(':p:c').projectDir = file('y') } else { project(':p:c').projectDir = file('x/a') }",
         "['a'].each { n -> include \"p:$n\"\nproject(\":p:$n\").projectDir = file(\"x/$n\") }",
         "['a'].each { n -> include \"p:c-$n\"\nproject(\":p:c-${n}\").projectDir = new File(rootDir, \"x/${n}\") }",
     ] {
         let files = moved(s, &[]);
         assert_eq!(both(&files, MOVED).as_deref(), Some("2"), "{s}");
         assert!(!is_noted(&files, "settings.gradle"), "{s}");
+    }
+    // The script there is that of `:p:c`, or of no project. That a statement
+    // need not run is noted.
+    for s in [
+        "if (true) { project(':p:c').projectDir = file('x/a') }",
+        "if (true) project(':p:c').projectDir = file('x/a')",
+        "if (hasProperty('q')) { project(':p:c').projectDir = file('y') } else { project(':p:c').projectDir = file('x/a') }",
+        "if (false) return\nproject(':p:c').projectDir = file('x/a')",
+    ] {
+        let files = moved(s, &[]);
+        assert_eq!(both(&files, MOVED).as_deref(), Some("2"), "{s}");
+        assert!(is_noted(&files, "settings.gradle"), "{s}");
     }
     for s in [
         "project(':p').children.findAll { it.name == 'c' }.each { it.projectDir = file('x/a') }",

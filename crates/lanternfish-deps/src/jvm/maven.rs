@@ -1494,8 +1494,8 @@ fn effective<'a>(
         for r in imports.into_iter().rev().flatten() {
             let (g, a, v, by) = (r.group, r.artifact, r.version, r.by);
             if visited.main.len() + visited.profiles.len() >= MAX_BOM_IMPORTS {
+                // No other one is read for this POM.
                 capped = true;
-                before.get_or_insert_with(|| "a BOM that is not read".into());
                 break;
             }
             // One in a profile hides no later one of the same name, save

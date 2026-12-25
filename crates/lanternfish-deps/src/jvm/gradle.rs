@@ -33,7 +33,7 @@ mod values;
 #[cfg(test)]
 pub(in crate::jvm) use given::MAX_GIVEN;
 pub(in crate::jvm) use layout::sets_folder;
-use layout::{Layout, Placed};
+use layout::{At, Layout, Placed};
 pub(in crate::jvm) use places::is_control;
 pub(in crate::jvm) use rule::is_keyword;
 #[cfg(test)]
@@ -3116,6 +3116,8 @@ struct Gradle<'a> {
     conventions: HashMap<String, usize>,
     /// By script: the convention scripts it applies itself, with their ids.
     applied_scripts: Vec<Vec<(usize, String)>>,
+    /// Each script with one of these.
+    applied_by: HashSet<(usize, usize)>,
     script_plugins: HashMap<String, usize>,
     props: HashMap<String, HashMap<String, String>>,
     /// Dir -> its `gradle.properties` and the line of each key.
@@ -3163,6 +3165,17 @@ struct Gradle<'a> {
     by_accessor: HashMap<(String, String), Vec<usize>>,
     /// (build root, loose leaf name) -> projects.
     by_leaf: HashMap<(String, String), Vec<usize>>,
+}
+
+/// The path from the root that `path` is in the script of `from`.
+fn absolute(from: &Project, path: &str) -> String {
+    if path.starts_with(':') {
+        path.to_string()
+    } else if from.path == ":" {
+        format!(":{path}")
+    } else {
+        format!("{}:{path}", from.path)
+    }
 }
 
 /// `dir` equals `anc` or lies under it.
@@ -3547,13 +3560,7 @@ impl<'a> Gradle<'a> {
     }
 
     fn find_project(&self, from: &Project, path: &str) -> Option<usize> {
-        let path = if path.starts_with(':') {
-            path.to_string()
-        } else if from.path == ":" {
-            format!(":{path}")
-        } else {
-            format!("{}:{path}", from.path)
-        };
+        let path = absolute(from, path);
         if let Some(&i) = self.by_path.get(&(from.root.clone(), path.clone())) {
             return Some(i);
         }
@@ -3575,9 +3582,13 @@ impl<'a> Gradle<'a> {
         let relative = !path.starts_with(':') && from.placed != Placed::Known;
         let at = self.find_project(from, path);
         let at = at.and_then(|i| self.projects.get(i));
+        // The settings can give it another folder than that of the script.
+        let place = self.at_path(&from.root, &absolute(from, path));
         relative
             || from.placed == Placed::Lost
             || (unread && at.is_none_or(|p| p.placed != Placed::Known))
+            || place.loose
+            || at.is_some_and(|p| p.dir != place.dir)
     }
 
     /// Interpret one argument expression of a dependency declaration.
@@ -4836,6 +4847,7 @@ fn load<'a>(
         settings: BTreeMap::new(),
         conventions: HashMap::new(),
         applied_scripts: Vec::new(),
+        applied_by: HashSet::new(),
         script_plugins: HashMap::new(),
         props: HashMap::new(),
         prop_lines: HashMap::new(),
@@ -5236,7 +5248,9 @@ impl<'a> Judge<'a> {
             Entry::Plugin(a) => c.plugins.get(a)?.via.as_deref(),
             Entry::Bundle(_) => None,
         });
-        self.g.catalog_changed(p, catalog, table, alias)
+        // It is not known which build, and so which catalog.
+        p.placed == Placed::Lost
+            || self.g.catalog_changed(p, catalog, table, alias)
             || via.is_some_and(|v| self.g.catalog_changed(p, catalog, Table::Versions, v))
     }
 }

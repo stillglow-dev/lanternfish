@@ -245,7 +245,7 @@ fn a_version_with_a_property_is_not_parsed_when_the_name_is_not_known() {
 #[test]
 fn what_is_not_read_for_a_cap_can_manage_and_give_a_property() {
     let max = Limits::DEFAULT.max_indirection;
-    let of = |n: usize, body: &str| {
+    let chain = |n: usize, body: &str| {
         let mut all: Vec<(String, String)> = (0..n)
             .map(|i| {
                 let up = match i + 1 < n {
@@ -260,6 +260,10 @@ fn what_is_not_read_for_a_cap_can_manage_and_give_a_property() {
             })
             .collect();
         all.push(("b2/pom.xml".into(), pom("b2", &manages(&version("2")))));
+        all
+    };
+    let of = |n: usize, body: &str| {
+        let all = chain(n, body);
         let files: Files<'_> = all.iter().map(|(p, t)| (p.as_str(), t.clone())).collect();
         both(&files, "p0/pom.xml")
     };
@@ -270,6 +274,17 @@ fn what_is_not_read_for_a_cap_can_manage_and_give_a_property() {
     let own = uses(&version("${version}"));
     assert_eq!(of(max, &own).as_deref(), Some("1"));
     assert_eq!(of(max + 2, &own), None);
+    // The fact says that it is the cap, and not that nothing has the name.
+    let why = |n: usize| {
+        let all = chain(n, &own);
+        let files: Files<'_> = all.iter().map(|(p, t)| (p.as_str(), t.clone())).collect();
+        let all = facts_of(&files);
+        let m = all.iter().find(|m| m.manifest_path == "p0/pom.xml")?;
+        let f = m.facts.iter().find(|f| f.name == LEFT)?;
+        select_all(&m.sources, f, Slot::Declared)?.reason
+    };
+    assert_eq!(why(max), None);
+    assert_eq!(why(max + 2).as_deref(), Some("property_depth_cap"));
 
     let boms = |n: usize| {
         let all: String = (0..n).map(|i| import(&format!("c{i}"))).collect();

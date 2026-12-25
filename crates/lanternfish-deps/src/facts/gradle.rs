@@ -470,13 +470,10 @@ impl GradleSnapshot {
     /// The build root of `path`: the nearest ancestor holding a settings
     /// script, else the snapshot root.
     fn root_of(&self, path: &str) -> String {
-        let dir = dirname(path);
-        self.roots
-            .iter()
-            .filter(|r| r.is_empty() || dir == r.as_str() || dir.starts_with(&format!("{r}/")))
-            .max_by_key(|r| r.len())
-            .cloned()
-            .unwrap_or_default()
+        // They are sorted.
+        let is_root = |d: &&str| self.roots.binary_search_by(|r| r.as_str().cmp(d)).is_ok();
+        let mut ups = crate::parser::ups(dirname(path));
+        ups.find(is_root).unwrap_or("").to_string()
     }
 
     fn cite(&self, path: &str, line: Option<u32>, blob: &str) -> Cite {

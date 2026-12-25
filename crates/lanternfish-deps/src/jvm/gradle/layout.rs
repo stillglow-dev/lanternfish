@@ -52,6 +52,9 @@ pub(super) struct Layout {
     moved: Vec<String>,
     /// The first line that may move projects in a way that is not read.
     pub(super) unread: Option<u32>,
+    /// The first line that gives a project a folder and is behind a branch
+    /// or a `return`.
+    pub(super) gated: Option<u32>,
     /// Those that such a line names, when each does.
     named: HashSet<String>,
     any: bool,
@@ -178,7 +181,9 @@ impl Layout {
             names.iter().any(|w| v.id(i, w)) && v.defined_here(i) && !v.id(i - 1, "new")
         };
         let strange = (1..v.toks.len()).any(own);
-        let mut open = 0usize;
+        // For each block that is open: whether it is that of a branch, or in
+        // one.
+        let mut open: Vec<bool> = Vec::new();
         let mut branch = 0usize;
         let mut done = 0usize;
         // A `return` at the top: the rest need not run.
@@ -186,9 +191,11 @@ impl Layout {
         for (i, t) in v.toks.iter().enumerate() {
             step(1);
             if t.is_p('{') {
-                open += 1;
+                let b = i.wrapping_sub(1);
+                let own = v.id(b, "else") || v.p(b, ')') && v.after_head(b);
+                open.push(own || open.last() == Some(&true));
             } else if t.is_p('}') {
-                open = open.saturating_sub(1);
+                open.pop();
             }
             if i >= branch {
                 branch = values::branch_end(v, i).unwrap_or(branch);
@@ -216,13 +223,17 @@ impl Layout {
                 out.include_any |= args.is_empty();
                 continue;
             }
-            let always = open == 0 && i >= branch && !left;
+            let gated = i < branch || left || open.last() == Some(&true);
+            let always = open.is_empty() && !gated;
             if own
                 && !strange
                 && (v.begins(i) || v.after_head(i.wrapping_sub(1)))
                 && let Some((path, dir, end)) = moves(v, i)
                 && out.place(path, dir, always)
             {
+                if gated {
+                    out.gated.get_or_insert(t.line);
+                }
                 done = end;
                 continue;
             }
@@ -314,6 +325,33 @@ impl Layout {
         })
     }
 
+    /// The folders, from that of the settings, that the project `path` can
+    /// have by what is read, and whether it is the first of them for sure.
+    /// `None`: no statement names it.
+    fn folders(&self, path: &str) -> Option<(Vec<String>, bool)> {
+        let usual = || path.trim_start_matches(':').replace(':', "/");
+        step(1 + self.both.len());
+        let by = self.both.iter().filter_map(|(p, d)| {
+            let value = p.value(path).filter(|v| !v.contains(['/', ':']))?;
+            Some(d.with(value))
+        });
+        let by: Vec<String> = by.collect();
+        let own = self.dirs.get(path);
+        if own.is_none() && by.is_empty() {
+            return None;
+        }
+        let maybe = own.is_none() || self.maybe.contains(path);
+        let mut all = own.cloned().unwrap_or_default();
+        if maybe {
+            all.push(usual());
+        }
+        all.extend(by);
+        let mut seen = HashSet::new();
+        all.retain(|d| seen.insert(d.clone()));
+        let sure = all.len() == 1 && !self.unsure(path);
+        Some((all, sure))
+    }
+
     /// Whether some `include` that is not a plain string can name `path`, or a
     /// template can move it.
     fn can_be(&self, path: &str) -> bool {
@@ -394,9 +432,67 @@ pub(super) struct Layouts {
     moved: HashSet<String>,
     /// The builds that may have a project outside of their folder.
     out: Vec<String>,
+    /// Those that may have one in any folder below theirs.
+    unread: HashSet<String>,
+}
+
+/// Where the project of a path is.
+#[derive(Debug, Default)]
+pub(super) struct At {
+    /// Its folder.
+    pub(super) dir: String,
+    /// What has a script there.
+    pub(super) project: Option<usize>,
+    /// The folders that it can have in the place of `dir`, which then is a
+    /// guess; `None`: any.
+    pub(super) other: Option<Vec<String>>,
+    /// `dir` is a guess.
+    pub(super) loose: bool,
 }
 
 impl Gradle<'_> {
+    /// Where the project `path` of the build `root` is.
+    pub(super) fn at_path(&self, root: &str, path: &str) -> At {
+        let by_path = self.by_path.get(&(root.to_string(), path.to_string()));
+        let usual = || join(root, &path.trim_start_matches(':').replace(':', "/"));
+        let of = self.layout(root).filter(|_| path != ":");
+        let Some((all, sure)) = of.and_then(|l| l.folders(path)) else {
+            let project = by_path.copied();
+            let dir = project.and_then(|p| self.projects.get(p));
+            return At {
+                dir: dir.map_or_else(|| usual().unwrap_or_default(), |p| p.dir.clone()),
+                project,
+                ..At::default()
+            };
+        };
+        // With more it can be any.
+        let more = (all.len() > MAX_FOLDERS).then_some(None);
+        let all = all.iter().map(|d| join(root, d));
+        let all: Vec<Option<String>> = all.take(MAX_FOLDERS).chain(more).collect();
+        let first = all.first().cloned().flatten();
+        let project = first.as_ref().and_then(|d| self.root_of.get(d)).copied();
+        // A script of another build, or one that several projects can have.
+        let own = project.and_then(|p| self.projects.get(p));
+        let own = own.is_none_or(|p| p.root == root && p.placed == Placed::Known);
+        At {
+            loose: !sure || !own || first.is_none(),
+            dir: first.unwrap_or_default(),
+            project,
+            other: all.into_iter().collect(),
+        }
+    }
+
+    /// The folders of the projects of the build `root`, as far as statements
+    /// name them.
+    pub(super) fn folders_of<'g>(&'g self, root: &'g str) -> impl Iterator<Item = String> + 'g {
+        let all = self.layout(root).into_iter();
+        let all = all.flat_map(|l| l.dirs.values().flatten().chain(&l.moved));
+        all.filter_map(move |d| {
+            step(1);
+            join(root, d)
+        })
+    }
+
     /// Note in the layouts what else moves projects: a script that settings
     /// apply, a settings plugin, a class of the build logic.
     pub(super) fn moved_elsewhere(&mut self, files: &Files<'_>) {
@@ -468,6 +564,9 @@ impl Gradle<'_> {
             if l.out {
                 out.out.push(root.clone());
             }
+            if l.unread.is_some() {
+                out.unread.insert(root.clone());
+            }
         }
         for all in out.at.values_mut() {
             all.sort();
@@ -479,6 +578,20 @@ impl Gradle<'_> {
     /// The build root, the path when the settings say it, and how well both
     /// are known, of the project whose script is in `dir`.
     pub(super) fn place(&self, all: &Layouts, dir: &str) -> (String, Option<String>, Placed) {
+        let (root, path, placed) = self.place_in(all, dir);
+        // A project of a build further up can have been moved here.
+        let near = self.build_root(dir);
+        let mut above = ups(&near).skip(1);
+        let other = !all.unread.is_empty()
+            && self.settings.contains_key(&near)
+            && above.any(|d| all.unread.contains(d));
+        let placed = if other { Placed::Lost } else { placed };
+        (root, path, placed)
+    }
+
+    /// The same, when no code that is not read moves a project out of the
+    /// build of another one.
+    fn place_in(&self, all: &Layouts, dir: &str) -> (String, Option<String>, Placed) {
         let near = self.build_root(dir);
         let mut here = all.at.get(dir).cloned().unwrap_or_default();
         let below = dir.strip_prefix(near.as_str()).unwrap_or(dir);

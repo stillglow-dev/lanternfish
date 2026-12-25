@@ -12,12 +12,12 @@
 //! that sets names which it does not say makes every name of its project
 //! uncertain, and so does a value that another project's script gives.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use super::values::{EACH, Values, first_word, merge};
 use super::{
-    Gradle, Kind, Placed, Project, ScriptKind, Tok, Val, basename, dirname, gradle_reach, join,
+    At, Gradle, Kind, Placed, Project, ScriptKind, Tok, Val, basename, dirname, gradle_reach, join,
     lex, logic_dir, script_kind,
 };
 use crate::work::step;
@@ -87,26 +87,44 @@ pub(super) struct Places {
     /// By build root with projects whose path is not known: what the scripts
     /// and property files of its projects give, save those of the root.
     strays: HashMap<String, Strays>,
+    /// The same for all builds together: a folder that is not known can be
+    /// one of another build.
+    all: Strays,
+    /// The scripts that some script applies to other projects than its own.
+    far: HashSet<usize>,
+    /// By build script: its project.
+    of_script: HashMap<usize, usize>,
 }
 
 /// What any project of a build may give those below it.
 #[derive(Default)]
 struct Strays {
-    /// By name: the folder of the only project that gives it, or `None` for
-    /// several.
-    names: HashMap<String, Option<String>>,
+    /// By name: the folders of the projects that give it, [`MAX_STRAYS`] at
+    /// most.
+    names: HashMap<String, Vec<String>>,
     /// The same for the projects that set names which are not known.
-    opaque: Option<Option<String>>,
+    opaque: Vec<String>,
+}
+
+/// Two folders, that of the project and that of its root, are left out when
+/// they are asked for.
+const MAX_STRAYS: usize = 3;
+
+/// Add `dir` to the first few of `all`.
+fn add_stray(all: &mut Vec<String>, dir: &str) {
+    step(1);
+    if all.len() < MAX_STRAYS && !all.iter().any(|d| d == dir) {
+        all.push(dir.to_string());
+    }
 }
 
 impl Strays {
     fn add(&mut self, name: &str, dir: &str) {
-        step(1);
         match self.names.get_mut(name) {
-            Some(d) if d.as_deref() != Some(dir) => *d = None,
-            Some(_) => {}
+            Some(all) => add_stray(all, dir),
             None => {
-                self.names.insert(name.to_string(), Some(dir.to_string()));
+                step(1);
+                self.names.insert(name.to_string(), vec![dir.to_string()]);
             }
         }
     }
@@ -332,6 +350,7 @@ impl Gradle<'_> {
             away.copied.extend(values.copied.iter().cloned());
             away.opaque |= values.opaque_away;
         }
+        places.far = far.iter().filter_map(|f| f.1).collect();
         for (i, to) in far {
             let away = places.away.entry(self.whose(i)).or_default();
             let Some(given) = to.and_then(|t| places.given.get(t)) else {
@@ -373,47 +392,92 @@ impl Gradle<'_> {
             }
         }
         self.places = places;
-        self.places.strays = self.strays();
+        let projects = self.projects.iter().enumerate();
+        self.places.of_script = projects.map(|(i, p)| (p.script, i)).collect();
+        (self.places.strays, self.places.all) = self.strays();
     }
 
-    fn strays(&self) -> HashMap<String, Strays> {
+    /// Note in `out` what the project `p` gives.
+    fn add_strays(&self, out: &mut Strays, p: &Project) {
+        let own = self.places.given.get(p.script);
+        let via = own.into_iter().flat_map(|g| &g.via).map(|v| v.0);
+        let via = via.filter_map(|s| self.places.given.get(s));
+        for g in own.into_iter().chain(via) {
+            for name in g.vars.keys() {
+                out.add(name, &p.dir);
+            }
+            if g.opaque {
+                add_stray(&mut out.opaque, &p.dir);
+            }
+        }
+    }
+
+    /// See [`Places::strays`] and [`Places::all`].
+    fn strays(&self) -> (HashMap<String, Strays>, Strays) {
         let loose = self.projects.iter().filter(|p| p.placed != Placed::Known);
         let mut out: HashMap<String, Strays> =
             loose.map(|p| (p.root.clone(), Strays::default())).collect();
+        let mut all = Strays::default();
+        let mut unread = false;
         for root in self.settings.keys() {
             if self.layout(root).is_some_and(|l| l.unread.is_some()) {
                 out.entry(root.clone()).or_default();
+                unread = true;
             }
         }
         if out.is_empty() {
-            return out;
+            return (out, all);
         }
-        for p in self.projects.iter().filter(|p| p.dir != p.root) {
-            let Some(strays) = out.get_mut(&p.root) else {
-                continue;
-            };
-            let own = self.places.given.get(p.script);
-            let via = own.into_iter().flat_map(|g| &g.via).map(|v| v.0);
-            let via = via.filter_map(|s| self.places.given.get(s));
-            for g in own.into_iter().chain(via) {
-                for name in g.vars.keys() {
-                    strays.add(name, &p.dir);
-                }
-                if g.opaque {
-                    let one = strays.opaque.get_or_insert_with(|| Some(p.dir.clone()));
-                    *one = one.take().filter(|d| *d == p.dir);
-                }
+        for p in &self.projects {
+            if let Some(strays) = out.get_mut(&p.root).filter(|_| p.dir != p.root) {
+                self.add_strays(strays, p);
+            }
+            if unread {
+                self.add_strays(&mut all, p);
             }
         }
         for (dir, props) in &self.props {
             let root = self.build_root(dir);
-            if let Some(strays) = out.get_mut(&root).filter(|_| *dir != root) {
-                for name in props.keys() {
+            let mut of = out.get_mut(&root).filter(|_| *dir != root);
+            for name in props.keys() {
+                if let Some(strays) = &mut of {
                     strays.add(name, dir);
+                }
+                if unread {
+                    all.add(name, dir);
                 }
             }
         }
-        out
+        // The folders that the settings name and that are of another build.
+        let mut left = MAX_GIVEN;
+        let mut in_order: Vec<_> = out.iter_mut().collect();
+        in_order.sort_by_key(|(root, _)| *root);
+        for (root, strays) in in_order {
+            let dirs: BTreeSet<String> = self.folders_of(root).collect();
+            for dir in dirs {
+                if self.build_root(&dir) == *root {
+                    continue;
+                }
+                // Many builds can name one folder.
+                let of = self.root_of.get(&dir).and_then(|&i| self.projects.get(i));
+                let of = of.and_then(|p| self.places.given.get(p.script));
+                let names = of.map_or(0, |g| g.vars.len() + g.via.len());
+                let props = self.props.get(&dir).map_or(0, HashMap::len);
+                left = left.saturating_sub(1 + names + props);
+                if left == 0 {
+                    add_stray(&mut strays.opaque, &dir);
+                    continue;
+                }
+                let there = self.root_of.get(&dir);
+                if let Some(p) = there.and_then(|&i| self.projects.get(i)) {
+                    self.add_strays(strays, p);
+                }
+                for name in self.props.get(&dir).into_iter().flat_map(HashMap::keys) {
+                    strays.add(name, &dir);
+                }
+            }
+        }
+        (out, all)
     }
 
     /// Whether a project of the build of `p`, other than `p` and the root, may
@@ -422,10 +486,12 @@ impl Gradle<'_> {
         let Some(s) = self.places.strays.get(&p.root) else {
             return p.placed == Placed::Lost;
         };
-        let other = |by: &Option<String>| by.as_deref() != Some(p.dir.as_str());
+        let other = |by: &Vec<String>| by.iter().any(|d| *d != p.dir && *d != p.root);
+        let gives = |s: &Strays| s.names.get(key).is_some_and(other) || other(&s.opaque);
+        let unread = self.layout(&p.root).is_some_and(|l| l.unread.is_some());
         p.placed == Placed::Lost
-            || s.names.get(key).is_some_and(other)
-            || s.opaque.as_ref().is_some_and(other)
+            || gives(s)
+            || (unread && gives(&self.places.all))
             || self.places.conventions.contains_key(key)
             || !self.places.opaque.is_empty()
     }
@@ -585,29 +651,51 @@ impl Gradle<'_> {
         out
     }
 
-    /// The projects from that at `start` in the build `root` up to the root:
-    /// the path, the folder and the project, when it has a script.
-    fn up(&self, start: &Project) -> Vec<(String, String, Option<usize>)> {
+    /// The projects from `start` up to the root of its build: the path, and
+    /// where each is.
+    fn up(&self, start: &Project) -> Vec<(String, At)> {
         let root = start.root.as_str();
-        let mut out = Vec::new();
-        let mut path = start.path.clone();
-        loop {
+        let own = At {
+            dir: start.dir.clone(),
+            project: self.places.of_script.get(&start.script).copied(),
+            ..At::default()
+        };
+        let mut out = vec![(start.path.clone(), own)];
+        let mut path = start.path.as_str();
+        while path != ":" && !path.is_empty() && out.len() <= self.limits.max_indirection {
             step(1);
-            let project = self.by_path.get(&(root.to_string(), path.clone())).copied();
-            let dir = match project.and_then(|p| self.projects.get(p)) {
-                Some(p) => Some(p.dir.clone()),
-                None => join(root, &path.trim_start_matches(':').replace(':', "/")),
-            };
-            out.push((path.clone(), dir.unwrap_or_default(), project));
-            if path == ":" || path.is_empty() || out.len() > self.limits.max_indirection {
-                break;
-            }
             path = match path.rsplit_once(':') {
-                Some(("", _)) | None => ":".to_string(),
-                Some((up, _)) => up.to_string(),
+                Some(("", _)) | None => ":",
+                Some((up, _)) => up,
             };
+            out.push((path.to_string(), self.at_path(root, path)));
         }
         out
+    }
+
+    /// Whether what is in the folder `dir` gives the name `key`, or can.
+    fn gives(&self, dir: &str, key: &str) -> bool {
+        step(1);
+        let there = self.root_of.get(dir).and_then(|&i| self.projects.get(i));
+        there.is_some_and(|p| self.is_opaque(p) || !self.givers(p, key).is_empty())
+            || self.props.get(dir).is_some_and(|m| m.contains_key(key))
+    }
+
+    /// The path of the project whose code the script of `here` is run with: a
+    /// block of the root script for another project runs with the root
+    /// script, and so does what it applies to that.
+    fn runner<'g>(&'g self, here: Here<'g>) -> &'g str {
+        if let Some(&i) = self.places.of_script.get(&here.script) {
+            return self.projects.get(i).map_or(":", |p| p.path.as_str());
+        }
+        let own = here.project;
+        step(own.conventions.len());
+        let by_root = own.conventions.contains(&here.script)
+            && !self.applied_by.contains(&(own.script, here.script));
+        match self.places.far.contains(&here.script) || by_root {
+            true => ":",
+            false => own.path.as_str(),
+        }
     }
 
     /// The value of the property `key` of the property files that a project
@@ -678,13 +766,22 @@ impl Gradle<'_> {
         }
         let start = match &u.whose {
             Whose::Mine => here.project,
-            Whose::Root => self.root_project(&here.project.root)?,
+            Whose::Root => {
+                if here.project.placed == Placed::Lost {
+                    self.doubt(name);
+                }
+                self.root_project(&here.project.root)?
+            }
             Whose::Parent => {
                 if here.project.placed != Placed::Known {
                     self.doubt(name);
                 }
                 let up = self.up(here.project);
-                self.projects.get(up.get(1)?.2?)?
+                let (_, at) = up.get(1)?;
+                if at.loose {
+                    self.doubt(name);
+                }
+                self.projects.get(at.project?)?
             }
             Whose::At(path) => {
                 if self.is_loose(here.project, path) {
@@ -708,19 +805,36 @@ impl Gradle<'_> {
         let each = EACH.contains(&key) && u.how != How::Own;
         let mut from_root = false;
         let mut there = false;
-        for (k, (path, dir, project)) in levels.iter().enumerate() {
+        let runner = self.runner(here);
+        for (k, (path, level)) in levels.iter().enumerate() {
             step(1);
-            let p = project.and_then(|p| self.projects.get(p));
+            let p = level.project.and_then(|p| self.projects.get(p));
             let p = if k == 0 { Some(start) } else { p };
             // Another project than the one that is found can be here.
             let loose = match k {
                 0 => start.placed != Placed::Known,
-                _ => unread && path != ":" && p.is_none_or(|p| p.placed != Placed::Known),
+                _ => {
+                    let known = p.is_some_and(|p| p.placed == Placed::Known);
+                    level.loose || (unread && path != ":" && !known)
+                }
             };
+            // Each folder that it can have by what is read.
+            if k > 0 && level.loose {
+                let gives = |all: &Vec<String>| all.iter().any(|d| self.gives(d, key));
+                if level.other.as_ref().is_none_or(gives) {
+                    self.doubt(name);
+                }
+            }
             let p = p.filter(|_| k == 0 || !loose);
-            let dir = if k > 0 && loose { root } else { dir.as_str() };
-            let above = path != &here.project.path
-                && (path == ":" || here.project.path.starts_with(&format!("{path}:")));
+            let dir = if k > 0 && loose {
+                root
+            } else {
+                level.dir.as_str()
+            };
+            // Its script has run before the code that uses the name.
+            let above = path != runner
+                && path != &here.project.path
+                && (path == ":" || runner.starts_with(&format!("{path}:")));
             let own = p.is_some_and(|p| p.script == here.script);
             let mut closed = false;
             let n = found.len();
