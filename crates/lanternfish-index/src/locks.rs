@@ -329,12 +329,17 @@ mod tests {
         let dir = t.path().join("idx");
         std::fs::create_dir_all(&dir).unwrap();
         let reader = publish_lock(&dir, LeaseMode::Shared, "reader").unwrap();
-        let hold = PUBLISH_LOCK_PAUSE * (PUBLISH_LOCK_TRIES + 10);
+        // The reader lets go only once the quick tries have run out, however
+        // long they took, and then after as long again as they pause: a wait
+        // no longer than theirs fails.
+        let (quick_failed, failed) = std::sync::mpsc::channel::<()>();
         let h = std::thread::spawn(move || {
-            std::thread::sleep(hold);
+            let _ = failed.recv();
+            std::thread::sleep(PUBLISH_LOCK_PAUSE * (PUBLISH_LOCK_TRIES + 10));
             drop(reader);
         });
         assert!(publish_lock(&dir, LeaseMode::Exclusive, "quick").is_err());
+        quick_failed.send(()).unwrap();
         let started = std::time::Instant::now();
         let g = PublishGuard::take_to_publish(&dir, PublishMode::Acquire, "writer").unwrap();
         assert!(started.elapsed() < PUBLISH_WAIT);
