@@ -637,6 +637,7 @@ pub(crate) mod starts {
         AT_COMMIT = "commit ",
         AT_AUTHOR = "author ",
         AT_NO_PATCH = "(no patch: ",
+        AT_FIRST_PAGE = "(message on the first page)",
         AT_MORE = "more: ",
         AT_FILES = "files: ",
         AT_EDGES = "dependency edges not searched: ",

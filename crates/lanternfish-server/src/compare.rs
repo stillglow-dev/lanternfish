@@ -470,6 +470,18 @@ pub fn compare_revisions(
     a: &CompareArgs,
     cancel: &CancelToken,
 ) -> Result<Envelope<CompareOut>, ToolError> {
+    compare_revisions_paged(core, p, a, cancel, None)
+}
+
+/// [`compare_revisions`]; with `text_args` (an agent transport's arguments)
+/// a page also ends where its text does.
+pub(crate) fn compare_revisions_paged(
+    core: &Core,
+    p: &Principal,
+    a: &CompareArgs,
+    cancel: &CancelToken,
+    text_args: Option<&Value>,
+) -> Result<Envelope<CompareOut>, ToolError> {
     // Syntax first, before any lease: the same answer for every principal.
     let digest = checked_digest(a)?;
     let (ctx, resume) = match &a.cursor {
@@ -487,6 +499,11 @@ pub fn compare_revisions(
     };
     let head = ctx.resolve_revision(&repo, &a.head)?;
     let repo_name = ctx.repo_name(&repo).to_string();
+    let fits = text_args.map(|args| {
+        move |env: &Envelope<CompareOut>| {
+            serde_json::to_value(env).is_ok_and(|v| crate::tools::text_fits(TOOL, args, &v))
+        }
+    });
     page(
         core,
         p,
@@ -499,7 +516,17 @@ pub fn compare_revisions(
         cancel,
         &|r| r,
         &PageHead::default(),
+        fits.as_ref()
+            .map(|f| f as &dyn Fn(&Envelope<CompareOut>) -> bool),
     )
+}
+
+/// Why the budget left out a row's patch.
+#[derive(Clone, Copy)]
+enum Left {
+    Bytes,
+    Lines,
+    Git,
 }
 
 /// What the caller of [`page`] puts in the same answer besides the page.
@@ -521,6 +548,8 @@ pub(crate) struct PageHead {
 /// revisions (a commit the history walker proved usable and its first
 /// parent, or the empty tree for a root). `wrap` makes the stored resume
 /// record from this page's own (the identity for `compare_revisions`).
+/// `fits`, where the page is shown as text: does the text of this page
+/// fit? Trailing rows are left to the next page until it does.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn page(
     core: &Core,
@@ -534,6 +563,7 @@ pub(crate) fn page(
     cancel: &CancelToken,
     wrap: &dyn Fn(String) -> String,
     beside: &PageHead,
+    fits: Option<&dyn Fn(&Envelope<CompareOut>) -> bool>,
 ) -> Result<Envelope<CompareOut>, ToolError> {
     let glob = a.path_glob.as_deref().map(canon::path_glob).transpose()?;
     let k = a.k.unwrap_or(COMPARE_DEFAULT_K);
@@ -588,13 +618,9 @@ pub(crate) fn page(
     let mut resp = beside.bytes;
     let mut rows: Vec<ChangeRow> = Vec::new();
     let mut stop: Option<Truncation> = None;
-    let mut budget_nulls = 0u64;
-    let mut line_nulls = 0u64;
-    let mut git_nulls = 0u64;
-    let mut paths_cut = 0u64;
-    // The full path of the last row: a row's own may be cut.
-    let mut last_path = "";
-    let mut path_only: Vec<Skipped> = Vec::new();
+    // Per row: its full path (the row's own may be cut), and why its patch
+    // was left out if the budget did it.
+    let mut of_rows: Vec<(&str, Left)> = Vec::new();
     // The page's rows are diffs between commits the caller can read: the
     // call's time budget runs for them (admission.rs), batch class.
     let _clock = ClockRun::start(cancel, b.wall(Class::Batch));
@@ -612,13 +638,12 @@ pub(crate) fn page(
             _ => {}
         }
         let mut row = row_of(&entries[i], path);
-        let mut too_many_lines = false;
-        let mut git_limit = false;
+        let mut left = Left::Bytes;
         if a.patch {
             match fill_patch(ctx, &d, i, &mut row, &mut used, budget)? {
                 PatchFill::Done => {}
-                PatchFill::TooManyLines => too_many_lines = true,
-                PatchFill::GitLimit => git_limit = true,
+                PatchFill::TooManyLines => left = Left::Lines,
+                PatchFill::GitLimit => left = Left::Git,
                 PatchFill::OverBudget if rows.is_empty() => {
                     row.patch = Some(None);
                     row.reason = Some("budget");
@@ -646,139 +671,171 @@ pub(crate) fn page(
             }
         }
         resp += rb;
-        match row.reason {
-            Some("budget") if too_many_lines => line_nulls += 1,
-            Some("budget") if git_limit => git_nulls += 1,
-            Some("budget") => budget_nulls += 1,
-            Some(r) => path_only.push(repo_skip(
-                &repo_name,
-                r,
-                Some(1),
-                "patch",
-                "no patch for path-only files; read_file each side, or diff them in a clone",
-            )),
-            None => {}
-        }
-        paths_cut += u64::from(row.path_cut);
-        last_path = path;
+        of_rows.push((path, left));
         rows.push(row);
+    }
+    // The page of the first `n` rows; `cursor`: more follow.
+    let answer = |n: usize, stop: Option<Truncation>, cursor: Option<String>| {
+        let mut budget_nulls = 0u64;
+        let mut line_nulls = 0u64;
+        let mut git_nulls = 0u64;
+        let mut paths_cut = 0u64;
+        let mut skipped: Vec<Skipped> = Vec::new();
+        for (row, (_, left)) in rows[..n].iter().zip(&of_rows) {
+            match (row.reason, left) {
+                (Some("budget"), Left::Lines) => line_nulls += 1,
+                (Some("budget"), Left::Git) => git_nulls += 1,
+                (Some("budget"), Left::Bytes) => budget_nulls += 1,
+                (Some(r), _) => skipped.push(repo_skip(
+                    &repo_name,
+                    r,
+                    Some(1),
+                    "patch",
+                    "no patch for path-only files; read_file each side, or diff them in a clone",
+                )),
+                (None, _) => {}
+            }
+            paths_cut += u64::from(row.path_cut);
+        }
+        let beside_cut = !beside.skipped.is_empty();
+        skipped.extend(beside.skipped.iter().cloned());
+        if d.diff().truncated {
+            skipped.push(repo_skip(
+                &repo_name,
+                "budget",
+                None,
+                "base",
+                &if d.diff().stopped_early && entries.is_empty() {
+                    "the diff is too large to read: none of its changed paths are known; compare \
+                     closer revisions, or diff them in a clone"
+                        .to_string()
+                } else if d.diff().stopped_early {
+                    format!(
+                        "the diff is too large to read whole: only the first {} changed paths are \
+                         known and listed; compare closer revisions, or diff them in a clone",
+                        entries.len()
+                    )
+                } else {
+                    format!(
+                        "the diff has more than {MAX_DIFF_ENTRIES} changed paths and only those are listed; compare closer revisions"
+                    )
+                },
+            ));
+        }
+        if budget_nulls > 0 {
+            skipped.push(repo_skip(
+                &repo_name,
+                "budget",
+                Some(budget_nulls),
+                if tool == TOOL { "path_glob" } else { "patch" },
+                if tool == TOOL {
+                    "patch left out by the budget; repeat with path_glob naming the file"
+                } else {
+                    // No path_glob to narrow with: the patch is over the budget
+                    // by itself.
+                    "patch left out by the budget; read_file each side, or diff them in a clone"
+                },
+            ));
+        }
+        if git_nulls > 0 {
+            skipped.push(repo_skip(
+                &repo_name,
+                "budget",
+                Some(git_nulls),
+                "patch",
+                "patch left out: git reached its memory or time limit reading a side; diff them in a clone",
+            ));
+        }
+        if paths_cut > 0 {
+            let at = SkipScope {
+                repo: Some(repo_name.clone()),
+                ref_name: None,
+            };
+            skipped.push(long_paths_skip(at, paths_cut));
+        }
+        if line_nulls > 0 {
+            skipped.push(repo_skip(
+                &repo_name,
+                "budget",
+                Some(line_nulls),
+                "patch",
+                &format!(
+                    "patch left out: the two sides have more than {PATCH_MAX_INPUT_LINES} lines \
+                     together; read_file each side, or diff them in a clone"
+                ),
+            ));
+        }
+        if non_utf8 > 0 {
+            skipped.push(repo_skip(
+                &repo_name,
+                "non_utf8_path",
+                Some(non_utf8),
+                "path_glob",
+                "these changed paths are not valid UTF-8 and cannot be named here; diff them in a clone",
+            ));
+        }
+        let budget_cut = d.diff().truncated
+            || budget_nulls + line_nulls + git_nulls + paths_cut > 0
+            || beside_cut;
+        let truncation = match (&cursor, stop) {
+            (Some(_), Some(kind)) => Some(
+                TruncationReason::new(kind, "more changes: pass results.cursor as cursor")
+                    .and(Truncation::Budget, budget_cut),
+            ),
+            _ if budget_cut => Some(TruncationReason {
+                also: Vec::new(),
+                kind: Truncation::Budget,
+                hint: Some("see skipped[]".into()),
+            }),
+            _ => None,
+        };
+        let complete = truncation.is_none() && non_utf8 == 0;
+        let out = CompareOut {
+            repo: repo_name.clone(),
+            base: rev_out(base),
+            head: rev_out(head),
+            change_count: listable.len() as u64,
+            changes: rows[..n].to_vec(),
+            cursor,
+        };
+        Envelope::of(ctx, complete, truncation, skipped, out)
+    };
+    let (mut n, mut one_row_cut) = (rows.len(), false);
+    if let Some(fits) = fits {
+        let (shown, whole) = crate::tools::rows_that_fit(n, |n| {
+            let stop = if n < rows.len() {
+                Some(Truncation::Cap)
+            } else {
+                stop
+            };
+            let cursor = stop.map(|_| crate::search_code::cursor_placeholder());
+            fits(&answer(n, stop, cursor))
+        });
+        if shown < n {
+            (n, stop) = (shown, Some(Truncation::Cap));
+        }
+        one_row_cut = !whole && n == 1;
     }
     // A stop with nothing left after it is not a stop.
     let cursor = match stop {
-        Some(_) if !rows.is_empty() => {
+        Some(_) if n > 0 => {
             let r = Resume {
                 repo: repo_name.clone(),
                 base: base.commit().to_string(),
                 head: head.commit().to_string(),
-                after: hex(last_path.as_bytes()),
+                after: hex(of_rows[n - 1].0.as_bytes()),
             };
             let s = serde_json::to_string(&r).map_err(|_| ToolError::internal())?;
             Some(core.put_cursor(p, ctx, tool, digest, wrap(s))?)
         }
         _ => None,
     };
-    let beside_cut = !beside.skipped.is_empty();
-    let mut skipped = path_only;
-    skipped.extend(beside.skipped.iter().cloned());
-    if d.diff().truncated {
-        skipped.push(repo_skip(
-            &repo_name,
-            "budget",
-            None,
-            "base",
-            &if d.diff().stopped_early && entries.is_empty() {
-                "the diff is too large to read: none of its changed paths are known; compare \
-                 closer revisions, or diff them in a clone"
-                    .to_string()
-            } else if d.diff().stopped_early {
-                format!(
-                    "the diff is too large to read whole: only the first {} changed paths are \
-                     known and listed; compare closer revisions, or diff them in a clone",
-                    entries.len()
-                )
-            } else {
-                format!(
-                    "the diff has more than {MAX_DIFF_ENTRIES} changed paths and only those are listed; compare closer revisions"
-                )
-            },
-        ));
+    let more = cursor.is_some();
+    let mut env = answer(n, stop, cursor);
+    if one_row_cut && more {
+        crate::tools::say_one_row_cut(&mut env.truncation_reason);
     }
-    if budget_nulls > 0 {
-        skipped.push(repo_skip(
-            &repo_name,
-            "budget",
-            Some(budget_nulls),
-            if tool == TOOL { "path_glob" } else { "patch" },
-            if tool == TOOL {
-                "patch left out by the budget; repeat with path_glob naming the file"
-            } else {
-                // No path_glob to narrow with: the patch is over the budget
-                // by itself.
-                "patch left out by the budget; read_file each side, or diff them in a clone"
-            },
-        ));
-    }
-    if git_nulls > 0 {
-        skipped.push(repo_skip(
-            &repo_name,
-            "budget",
-            Some(git_nulls),
-            "patch",
-            "patch left out: git reached its memory or time limit reading a side; diff them in a clone",
-        ));
-    }
-    if paths_cut > 0 {
-        let at = SkipScope {
-            repo: Some(repo_name.clone()),
-            ref_name: None,
-        };
-        skipped.push(long_paths_skip(at, paths_cut));
-    }
-    if line_nulls > 0 {
-        skipped.push(repo_skip(
-            &repo_name,
-            "budget",
-            Some(line_nulls),
-            "patch",
-            &format!(
-                "patch left out: the two sides have more than {PATCH_MAX_INPUT_LINES} lines \
-                 together; read_file each side, or diff them in a clone"
-            ),
-        ));
-    }
-    if non_utf8 > 0 {
-        skipped.push(repo_skip(
-            &repo_name,
-            "non_utf8_path",
-            Some(non_utf8),
-            "path_glob",
-            "these changed paths are not valid UTF-8 and cannot be named here; diff them in a clone",
-        ));
-    }
-    let budget_cut =
-        d.diff().truncated || budget_nulls + line_nulls + git_nulls + paths_cut > 0 || beside_cut;
-    let truncation = match (&cursor, stop) {
-        (Some(_), Some(kind)) => Some(
-            TruncationReason::new(kind, "more changes: pass results.cursor as cursor")
-                .and(Truncation::Budget, budget_cut),
-        ),
-        _ if budget_cut => Some(TruncationReason {
-            also: Vec::new(),
-            kind: Truncation::Budget,
-            hint: Some("see skipped[]".into()),
-        }),
-        _ => None,
-    };
-    let complete = truncation.is_none() && non_utf8 == 0;
-    let out = CompareOut {
-        repo: repo_name,
-        base: rev_out(base),
-        head: rev_out(head),
-        change_count: listable.len() as u64,
-        changes: rows,
-        cursor,
-    };
-    Ok(Envelope::of(ctx, complete, truncation, skipped, out))
+    Ok(env)
 }
 
 #[cfg(test)]

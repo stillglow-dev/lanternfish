@@ -1344,6 +1344,11 @@ impl Mini {
 
     /// The snapshot with `main` at `tip` (root tree `tree`).
     fn snap(&self, tip: &str, tree: &str) -> Arc<dyn IndexSnapshot> {
+        self.snap_of(&[("refs/heads/main", tip, tree)])
+    }
+
+    /// The snapshot with these refs (name, commit, root tree).
+    fn snap_of(&self, refs: &[(&str, &str, &str)]) -> Arc<dyn IndexSnapshot> {
         let m = Manifest {
             format_version: lanternfish_core::manifest::MANIFEST_FORMAT_VERSION,
             tier: "fixtures".into(),
@@ -1354,11 +1359,14 @@ impl Mini {
                 mirror_path: self.git_dir.clone(),
                 hash_algo: HashAlgo::Sha1,
                 default_branch: "refs/heads/main".into(),
-                refs: vec![RefEntry {
-                    name: "refs/heads/main".into(),
-                    commit: tip.to_owned(),
-                    root_tree: tree.to_owned(),
-                }],
+                refs: refs
+                    .iter()
+                    .map(|(name, commit, tree)| RefEntry {
+                        name: (*name).to_owned(),
+                        commit: (*commit).to_owned(),
+                        root_tree: (*tree).to_owned(),
+                    })
+                    .collect(),
             }],
         };
         m.validate().unwrap();
@@ -5716,4 +5724,269 @@ fn a_second_cut_never_costs_a_commit_search_page_its_row_or_cursor() {
         s.spawn(|| check("type:commit"));
         s.spawn(|| check("type:commit -repo:\u{fffd}"));
     });
+}
+
+/// `n` commits on `main`, one after the other. Each subject names its commit
+/// at both ends and is many times longer shown than stored. `f` changes its
+/// first line in each of them; the last one also adds `l` (long lines) and a
+/// directory `d` of files, one with a patch longer than a text, and has
+/// `last_message` where one is given.
+fn long_history(
+    n: usize,
+    last_message: Option<&str>,
+) -> (Mini, Arc<dyn IndexSnapshot>, String, String) {
+    let g = Mini::new();
+    let mut s = String::new();
+    for i in 0..n {
+        let date = 1_700_000_000 + i;
+        let subject = format!("c{i:03}. {} .c{i:03}", "\u{7f}".repeat(90));
+        let subject = match last_message {
+            Some(m) if i + 1 == n => m.to_owned(),
+            _ => subject,
+        };
+        s.push_str(&format!(
+            "commit refs/heads/main\nauthor A <a@x> {date} +0000\n\
+             committer A <a@x> {date} +0000\ndata {}\n{subject}\n",
+            subject.len()
+        ));
+        let mut file = |path: &str, content: String| {
+            s.push_str(&format!(
+                "M 100644 inline {path}\ndata {}\n{content}\n",
+                content.len()
+            ));
+        };
+        file("f", format!("v{i}\nsame\n"));
+        if i + 1 == n {
+            let line = |k: usize| format!("L{k:04}. {} .L{k:04}\n", "x".repeat(200));
+            file("l", (1..=450).map(line).collect());
+            for k in 0..200 {
+                let long = if k == 100 { 380 } else { 2 };
+                let mut text = format!("<{k:03}\n");
+                text.push_str(&format!("{}\n", "y".repeat(200)).repeat(long));
+                text.push_str(&format!("{k:03}>\n"));
+                file(&format!("d/{k:03}"), text);
+            }
+        }
+    }
+    g.piped(&["fast-import", "--quiet"], s.as_bytes());
+    let tip = g.piped(&["rev-parse", "refs/heads/main"], b"");
+    let tree = g.piped(&["rev-parse", "refs/heads/main^{tree}"], b"");
+    let snap = g.snap(&tip, &tree);
+    (g, snap, tip, tree)
+}
+
+/// Reads the texts only: from `args` on, `next` names the argument to add
+/// for the page after a text. Every text of the chain.
+fn texts(
+    core: &Core,
+    tool: &str,
+    args: &Value,
+    next: impl Fn(&str) -> Option<(&'static str, Value)>,
+) -> Vec<String> {
+    let (mut ask, mut out) = (args.clone(), Vec::new());
+    loop {
+        assert!(out.len() < 100, "{tool}: no end");
+        let a = call(core, "bob", tool, &ask);
+        ok(&a);
+        let text = a["text"].as_str().unwrap().to_owned();
+        let more = next(&text);
+        out.push(text);
+        match more {
+            Some((key, value)) => ask[key] = value,
+            None => return out,
+        }
+    }
+}
+
+/// The word after `label` at the start of a line.
+fn word_after<'a>(text: &'a str, label: &str) -> Option<&'a str> {
+    text.lines()
+        .find_map(|l| l.strip_prefix(label))
+        .and_then(|l| l.split_whitespace().next())
+}
+
+fn next_cursor(text: &str) -> Option<(&'static str, Value)> {
+    word_after(text, "cursor: ").map(|c| ("cursor", json!(c)))
+}
+
+/// Who follows the cursors and reads nothing but the text gets every commit
+/// of every paged history tool once, in both formats.
+#[test]
+fn a_reader_of_the_text_gets_every_commit_once() {
+    let n = 150;
+    let (_g, snap, _, _) = long_history(n, None);
+    let core = core_on(&snap, small_vis(), true, None);
+    let repo = "fixtures/small";
+    for (tool, args) in [
+        ("file_history", json!({"repo": repo, "path": "f", "k": 200})),
+        ("list_commits", json!({"repo": repo, "k": 200})),
+        (
+            "line_history",
+            json!({"repo": repo, "path": "f", "start_line": 1, "end_line": 1, "k": 200}),
+        ),
+        (
+            "search_code",
+            json!({"query": "type:commit", "syntax": "zoekt", "k": 200}),
+        ),
+    ] {
+        for format in ["concise", "detailed"] {
+            let mut args = args.clone();
+            args["response_format"] = json!(format);
+            // The detailed text is the JSON, which holds the cursor itself.
+            let texts = texts(&core, tool, &args, |t| {
+                next_cursor(t).or_else(|| {
+                    let c = t
+                        .lines()
+                        .find_map(|l| l.trim().strip_prefix("\"cursor\": \""))?;
+                    Some(("cursor", json!(c.trim_end_matches(['"', ',']))))
+                })
+            });
+            assert!(texts.len() > 1, "{tool} {format}: one page");
+            for t in &texts {
+                assert!(t.len() <= tools::MAX_TEXT_BYTES, "{tool} {format}");
+                assert!(!t.contains("text truncated"), "{tool} {format}");
+            }
+            let all = texts.concat();
+            for i in 0..n {
+                for name in [format!("c{i:03}. "), format!(" .c{i:03}")] {
+                    let seen = all.matches(&name).count();
+                    assert_eq!(seen, 1, "{tool} {format}: {name:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The same for the changed files and their patches. One patch is longer
+/// than a text: its page says that it is cut, and the next one goes on.
+#[test]
+fn a_reader_of_the_text_gets_every_changed_file_once() {
+    let (_g, snap, tip, _) = long_history(3, None);
+    let core = core_on(&snap, small_vis(), true, None);
+    let args = json!({"repo": "fixtures/small", "commit": tip, "patch": true, "k": 1000});
+    let texts = texts(&core, "read_commit", &args, next_cursor);
+    assert_every_file_once(&texts);
+}
+
+/// `compare_revisions` between two branches, read the same way.
+#[test]
+fn a_reader_of_the_text_gets_every_compared_file_once() {
+    let (g, _, tip, tree) = long_history(3, None);
+    let base = g.piped(&["rev-parse", "refs/heads/main^"], b"");
+    let base_tree = g.piped(&["rev-parse", "refs/heads/main^^{tree}"], b"");
+    let snap = g.snap_of(&[
+        ("refs/heads/base", &base, &base_tree),
+        ("refs/heads/main", &tip, &tree),
+    ]);
+    let core = core_on(&snap, small_vis(), true, None);
+    let args = json!({"repo": "fixtures/small", "base": "refs/heads/base",
+                      "head": "refs/heads/main", "patch": true, "k": 1000});
+    let texts = texts(&core, "compare_revisions", &args, next_cursor);
+    assert_every_file_once(&texts);
+}
+
+/// A commit message of nearly 64 KiB leaves the files their room: the first
+/// text has its beginning and says how much is left out, the later ones have
+/// its first line, and the structured content has it whole every time.
+#[test]
+fn a_reader_of_the_text_gets_every_file_of_a_long_message() {
+    let message: String = (0..1000)
+        .map(|i| format!("m{i:04} {}\n", "w".repeat(56)))
+        .collect();
+    let (_g, snap, tip, _) = long_history(3, Some(&message));
+    let core = core_on(&snap, small_vis(), true, None);
+    for format in ["concise", "detailed"] {
+        let args = json!({"repo": "fixtures/small", "commit": tip, "patch": true, "k": 1000,
+                          "response_format": format});
+        let whole = call(&core, "bob", "read_commit", &args);
+        assert_eq!(ok(&whole)["results"]["message"], json!(message));
+        let texts = texts(&core, "read_commit", &args, |t| {
+            next_cursor(t).or_else(|| {
+                let c = t
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("\"cursor\": \""))?;
+                Some(("cursor", json!(c.trim_end_matches(['"', ',']))))
+            })
+        });
+        let lines = (0..1000)
+            .take_while(|i| texts[0].contains(&format!("m{i:04} ")))
+            .count();
+        assert!((200..300).contains(&lines), "{format}: {lines}");
+        let left = message.len() - lines * 62;
+        let note = format!("… {left} more bytes of the message (structuredContent has them)");
+        assert!(texts[0].contains(&note), "{format}");
+        assert!(texts.len() > 2);
+        for t in &texts[1..] {
+            assert!(t.contains("m0000 ") && !t.contains("m0001 "), "{format}");
+            assert!(t.contains("(message on the first page)"), "{format}");
+        }
+        if format == "concise" {
+            assert_every_file_once(&texts);
+        } else {
+            let all = texts.concat();
+            for k in 0..200 {
+                let path = format!("\"path\": \"d/{k:03}\"");
+                assert_eq!(all.matches(&path).count(), 1, "{k}");
+            }
+        }
+    }
+}
+
+/// The files the last commit of [`long_history`] adds, in these texts.
+fn assert_every_file_once(texts: &[String]) {
+    let cut: Vec<&String> = texts
+        .iter()
+        .filter(|t| t.contains("text truncated"))
+        .collect();
+    // The long patch, and the file `l`.
+    assert_eq!(cut.len(), 2);
+    assert!(cut[0].contains("\nadded d/100\n"));
+    // `l` is the last file, so no page follows its cut text.
+    let one_row = |t: &String| t.contains("this page has one row and its text is cut");
+    assert!(one_row(cut[0]) && !one_row(cut[1]));
+    assert_eq!(next_cursor(cut[1]), None);
+    let all = texts.concat();
+    for k in 0..200 {
+        let seen = |what: String| all.matches(&what).count();
+        assert_eq!(seen(format!("\nadded d/{k:03}\n")), 1, "{k}");
+        assert_eq!(seen(format!("\n+<{k:03}\n")), 1, "{k}");
+        assert_eq!(seen(format!("\n+{k:03}>\n")), usize::from(k != 100), "{k}");
+    }
+    assert_eq!(all.matches("\nadded l\n").count(), 1);
+}
+
+/// And for the lines of a file: `blame` and `read_file` name the line after
+/// the last one of the text.
+#[test]
+fn a_reader_of_the_text_gets_every_line_once() {
+    let (_g, snap, _, _) = long_history(2, None);
+    let core = core_on(&snap, small_vis(), true, None);
+    for (tool, format) in [
+        ("blame", "concise"),
+        ("blame", "detailed"),
+        ("read_file", "concise"),
+        ("read_file", "detailed"),
+    ] {
+        let args = json!({"repo": "fixtures/small", "path": "l", "response_format": format});
+        let texts = texts(&core, tool, &args, |t| {
+            if tool == "read_file" {
+                return word_after(t, "next_offset: ")
+                    .map(|n| ("offset", json!(n.parse::<u64>().unwrap())));
+            }
+            let (_, n) = t.split_once("; pass start_line ")?;
+            let n = n.split_whitespace().next().unwrap();
+            Some(("start_line", json!(n.parse::<u64>().unwrap())))
+        });
+        assert!(texts.len() > 1, "{tool} {format}: one page");
+        let all = texts.concat();
+        for k in 1..=450 {
+            // A JSON text may show the start of the row it was cut in.
+            let seen = all.matches(&format!(" .L{k:04}")).count();
+            assert_eq!(seen, 1, "{tool} {format}: line {k}");
+            if (tool, format) != ("read_file", "detailed") {
+                let seen = all.matches(&format!("L{k:04}. ")).count();
+                assert_eq!(seen, 1, "{tool} {format}: line {k}");
+            }
+        }
+    }
 }

@@ -44,7 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lanternfish_core::git::history::{
-    CommitMeta, HistoryError, HistoryWalker, Ident, Limits, MergeSides, Oid, SpawnHook,
+    CommitKey, CommitMeta, HistoryError, HistoryWalker, Ident, Limits, MergeSides, Oid, SpawnHook,
     redact_ident, redact_message, subject_of,
 };
 use serde::de::DeserializeOwned;
@@ -983,6 +983,7 @@ pub fn file_history(
     core: &Core,
     p: &Principal,
     args: &Value,
+    fit_text: bool,
 ) -> Result<Envelope<FileHistoryResults>, ToolError> {
     let a: FileHistoryArgs = parse(args)?;
     let path = canon::path(&a.path)?;
@@ -998,11 +999,22 @@ pub fn file_history(
         a.snapshot.as_deref(),
     )?;
     let chain = ctx.history_chain.as_ref().ok_or_else(ToolError::internal)?;
-    serve_file_history(core, p, &ctx, &a, resume.as_ref(), path, k).inspect_err(|_| {
+    serve_file_history(
+        core,
+        p,
+        &ctx,
+        &a,
+        resume.as_ref(),
+        path,
+        k,
+        fit_text.then_some(args),
+    )
+    .inspect_err(|_| {
         chain.set_run(None);
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_file_history(
     core: &Core,
     p: &Principal,
@@ -1011,6 +1023,7 @@ fn serve_file_history(
     resume: Option<&Resume>,
     path: &str,
     k: u64,
+    text_args: Option<&Value>,
 ) -> Result<Envelope<FileHistoryResults>, ToolError> {
     let cfg = core.history_config();
     let chain = ctx.history_chain.as_ref().ok_or_else(ToolError::internal)?;
@@ -1097,6 +1110,8 @@ fn serve_file_history(
     let mut served = start;
     let mut unparsed = 0u64;
     let mut capped = false;
+    // Where the page stood after each row, for a page that ends there.
+    let mut after_row: Vec<(usize, u64)> = Vec::new();
     for (id, meta) in &metas {
         let Some(m) = meta else {
             unparsed += 1;
@@ -1111,6 +1126,39 @@ fn serve_file_history(
         }
         out.commits.push(row);
         served += 1;
+        after_row.push((served, unparsed));
+    }
+    let mut one_row_cut = false;
+    if let Some(args) = text_args {
+        let len = out.commits.len();
+        let (n, whole) = crate::tools::rows_that_fit(len, |n| {
+            let (at, bad) = if n == len {
+                (served, unparsed)
+            } else {
+                after_row[n - 1]
+            };
+            let mut o = out.clone();
+            o.commits.truncate(n);
+            o.cursor = (at < total).then(crate::search_code::cursor_placeholder);
+            let env = finish(
+                ctx,
+                scope.clone(),
+                at < total,
+                capped || n < len,
+                bad,
+                None,
+                Vec::new(),
+                o,
+            );
+            let v = serde_json::to_value(&env);
+            v.is_ok_and(|v| crate::tools::text_fits(FILE_HISTORY, args, &v))
+        });
+        if n < len {
+            (served, unparsed) = after_row[n - 1];
+            out.commits.truncate(n);
+            capped = true;
+        }
+        one_row_cut = !whole && n == 1;
     }
     let more = served < total;
     if more && served > 0 {
@@ -1134,16 +1182,11 @@ fn serve_file_history(
     } else {
         chain.set_run(None);
     }
-    Ok(finish(
-        ctx,
-        scope,
-        more,
-        capped,
-        unparsed,
-        None,
-        Vec::new(),
-        out,
-    ))
+    let mut env = finish(ctx, scope, more, capped, unparsed, None, Vec::new(), out);
+    if one_row_cut {
+        crate::tools::say_one_row_cut(&mut env.truncation_reason);
+    }
+    Ok(env)
 }
 
 /// The envelope of a page: `complete` only when nothing is left and every
@@ -1232,6 +1275,7 @@ pub fn blame(
     core: &Core,
     p: &Principal,
     args: &Value,
+    fit_text: bool,
 ) -> Result<Envelope<BlameResults>, ToolError> {
     let a: BlameArgs = parse(args)?;
     let path = canon::path(&a.path)?;
@@ -1328,7 +1372,8 @@ pub fn blame(
     let b = ctx.budgets();
     let mut used = 0usize;
     let mut commits_used = 0usize;
-    let mut paths_cut = 0u64;
+    // Per line: how many earlier paths were cut in it and its new commit.
+    let mut paths_cut: Vec<u64> = Vec::new();
     let mut capped = false;
     for l in &bl.lines {
         let n = u64::from(l.final_line);
@@ -1392,48 +1437,71 @@ pub fn blame(
             capped = true;
             break;
         }
-        paths_cut += u64::from(orig_path_cut);
+        let mut cut_here = u64::from(orig_path_cut);
         if let Some(c) = commit {
-            paths_cut += u64::from(c.previous.as_ref().is_some_and(|p| p.path_cut));
+            cut_here += u64::from(c.previous.as_ref().is_some_and(|p| p.path_cut));
             out.commits.insert(row.commit.clone(), c);
         }
+        paths_cut.push(cut_here);
         out.lines.push(row);
     }
-    out.end_line = out.lines.last().map_or(start - 1, |l| l.line);
-    let partial = capped || short;
-    let why = partial.then(|| TruncationReason {
-        kind: Truncation::Cap,
-        hint: Some(format!(
-            "blamed lines {start} to {}; pass start_line {} (and end_line) for the next lines",
-            out.end_line,
-            out.end_line + 1
-        )),
-        also: Vec::new(),
-    });
-    let mut skipped = Vec::new();
-    let why = if paths_cut > 0 {
-        let hint = format!(
-            "{paths_cut} earlier paths are longer than any path a call can name: \
-             orig_path_cut and path_cut mark them; git blame in a clone shows them whole"
-        );
-        let at = SkipScope {
-            repo: Some(repo),
-            ref_name: Some(rname),
+    let len = out.lines.len();
+    // The answer of the first `n` lines.
+    let answer = |n: usize| {
+        let mut out = out.clone();
+        out.lines.truncate(n);
+        let named: std::collections::HashSet<&str> =
+            out.lines.iter().map(|l| l.commit.as_str()).collect();
+        out.commits.retain(|id, _| named.contains(id.as_str()));
+        out.end_line = out.lines.last().map_or(start - 1, |l| l.line);
+        let paths_cut = paths_cut[..n].iter().sum::<u64>();
+        let partial = capped || short || n < len;
+        let why = partial.then(|| TruncationReason {
+            kind: Truncation::Cap,
+            hint: Some(format!(
+                "blamed lines {start} to {}; pass start_line {} (and end_line) for the next lines",
+                out.end_line,
+                out.end_line + 1
+            )),
+            also: Vec::new(),
+        });
+        let mut skipped = Vec::new();
+        let why = if paths_cut > 0 {
+            let hint = format!(
+                "{paths_cut} earlier paths are longer than any path a call can name: \
+                 orig_path_cut and path_cut mark them; git blame in a clone shows them whole"
+            );
+            let at = SkipScope {
+                repo: Some(repo.clone()),
+                ref_name: Some(rname.clone()),
+            };
+            let mut e = Skipped::new("budget", at, "path", hint.clone());
+            e.count = Some(paths_cut);
+            skipped.push(e);
+            Some(match why {
+                Some(t) => t.and(Truncation::Budget, true),
+                None => TruncationReason::new(Truncation::Budget, hint),
+            })
+        } else {
+            why
         };
-        let mut e = Skipped::new("budget", at, "path", hint.clone());
-        e.count = Some(paths_cut);
-        skipped.push(e);
-        Some(match why {
-            Some(t) => t.and(Truncation::Budget, true),
-            None => TruncationReason::new(Truncation::Budget, hint),
-        })
-    } else {
-        why
+        let complete = why.is_none();
+        let mut env = Envelope::of(&ctx, complete, why, skipped, out);
+        env.order = ORDER_HISTORY;
+        env
     };
-    let complete = why.is_none();
-    let mut env = Envelope::of(&ctx, complete, why, skipped, out);
-    env.order = ORDER_HISTORY;
-    Ok(env)
+    // Where the answer is shown as text, the line its hint names follows
+    // the last line of the text.
+    let n = if fit_text {
+        let fits = |n: usize| {
+            let v = serde_json::to_value(answer(n));
+            v.is_ok_and(|v| crate::tools::text_fits(BLAME, args, &v))
+        };
+        crate::tools::rows_that_fit(len, fits).0
+    } else {
+        len
+    };
+    Ok(answer(n))
 }
 
 // --------------------------------------------------------- line_history
@@ -1461,6 +1529,7 @@ pub fn line_history(
     core: &Core,
     p: &Principal,
     args: &Value,
+    fit_text: bool,
 ) -> Result<Envelope<LineHistoryResults>, ToolError> {
     let a: LineHistoryArgs = parse(args)?;
     let path = canon::path(&a.path)?;
@@ -1482,10 +1551,20 @@ pub fn line_history(
         a.snapshot.as_deref(),
     )?;
     let chain = ctx.history_chain.as_ref().ok_or_else(ToolError::internal)?;
-    serve_line_history(core, p, &ctx, &a, resume.as_ref(), path, k)
-        .inspect_err(|_| chain.set_line_run(None))
+    serve_line_history(
+        core,
+        p,
+        &ctx,
+        &a,
+        resume.as_ref(),
+        path,
+        k,
+        fit_text.then_some(args),
+    )
+    .inspect_err(|_| chain.set_line_run(None))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_line_history(
     core: &Core,
     p: &Principal,
@@ -1494,6 +1573,7 @@ fn serve_line_history(
     resume: Option<&Resume>,
     path: &str,
     k: u64,
+    text_args: Option<&Value>,
 ) -> Result<Envelope<LineHistoryResults>, ToolError> {
     let cfg = core.history_config();
     let chain = ctx.history_chain.as_ref().ok_or_else(ToolError::internal)?;
@@ -1577,6 +1657,8 @@ fn serve_line_history(
     let mut served = start;
     let mut unparsed = 0u64;
     let mut capped = false;
+    // Where the page stood after each row, for a page that ends there.
+    let mut after_row: Vec<(usize, u64)> = Vec::new();
     // R123 (audit F3): rows listed without ranges, per reason.
     let mut no_ranges: std::collections::BTreeMap<&'static str, u64> = Default::default();
     // Rows whose ranges are more than one answer holds.
@@ -1633,6 +1715,7 @@ fn serve_line_history(
         out.commits.push(view);
         too_many += u64::from(over);
         served += 1;
+        after_row.push((served, unparsed));
     }
     // R123 (audit F2, review M1 and M3): may the walk have missed commits
     // at a merge? The walker answers once, with the run (it walks every
@@ -1645,6 +1728,124 @@ fn serve_line_history(
         (None, Some(walk)) => walk.merge_sides(),
         (None, None) => return Err(ToolError::internal()),
     };
+    // The envelope of a page of these rows.
+    type NoRanges = std::collections::BTreeMap<&'static str, u64>;
+    let answer = |out, more: bool, capped: bool, unparsed: u64, rows: &(NoRanges, u64)| {
+        let (no_ranges, too_many) = (&rows.0, rows.1);
+        let at = || SkipScope {
+            repo: Some(rrepo.clone()),
+            ref_name: Some(rname.clone()),
+        };
+        let mut budget = None;
+        let mut extra = Vec::new();
+        for (&reason, &n) in no_ranges {
+            if reason == "not_checked" {
+                // The commit's tree diff was cut: a budget shortfall.
+                let mut e = Skipped::new(
+                    "budget",
+                    at(),
+                    "path",
+                    format!(
+                        "{n} listed commits changed too many paths to check this file's ranges \
+                         (reason not_checked); read them with read_commit"
+                    ),
+                );
+                e.count = Some(n);
+                budget = Some(e);
+            } else {
+                let mut e = Skipped::new(
+                    reason,
+                    at(),
+                    "path",
+                    "listed without line ranges: a side of the change is not searchable text; \
+                     read_file each side"
+                        .to_owned(),
+                );
+                e.count = Some(n);
+                extra.push(e);
+            }
+        }
+        if too_many > 0 {
+            let hint = format!(
+                "{too_many} listed commits changed more line ranges than one answer holds \
+                 (reason budget); run git log -L on these lines in a clone"
+            );
+            // One entry per reason and scope is kept, with the first hint: a
+            // page short in both ways says both in one.
+            match &mut budget {
+                Some(e) => {
+                    e.count = Some(e.count.unwrap_or(0) + too_many);
+                    e.suggested.hint = format!("{}; {hint}", e.suggested.hint);
+                }
+                None => {
+                    let mut e = Skipped::new("budget", at(), "path", hint);
+                    e.count = Some(too_many);
+                    extra.push(e);
+                }
+            }
+        }
+        // A shortfall (design decision on R123 review M2): the rows may be
+        // fewer than the commits that changed the lines.
+        if sides != Some(MergeSides::None) {
+            let mut e = Skipped::new(
+                "merge_side_history",
+                at(),
+                "path",
+                "at a merge the line walk follows one parent; commits that changed these lines \
+                 on another parent may be missing; file_history lists every commit that changed \
+                 the file"
+                    .to_owned(),
+            );
+            e.count = match sides {
+                Some(MergeSides::AtMost(n)) => Some(n),
+                _ => None,
+            };
+            extra.push(e);
+        }
+        let scope = (rrepo.clone(), rname.clone());
+        let mut env = finish(ctx, scope, more, capped, unparsed, budget, extra, out);
+        env.truncation_reason = env
+            .truncation_reason
+            .map(|t| with_page_end(t, more, capped));
+        env
+    };
+    let mut no_ranges = (no_ranges, too_many);
+    let mut one_row_cut = false;
+    if let Some(args) = text_args {
+        let len = out.commits.len();
+        // The withheld ranges of the first `n` rows.
+        let withheld = |n: usize| {
+            let (mut m, mut too_many) = (NoRanges::new(), 0u64);
+            for r in out.commits[..n].iter().filter_map(|c| c.reason) {
+                match r {
+                    "merge" => {}
+                    "budget" => too_many += 1,
+                    _ => *m.entry(r).or_default() += 1,
+                }
+            }
+            (m, too_many)
+        };
+        let (n, whole) = crate::tools::rows_that_fit(len, |n| {
+            let mut o = out.clone();
+            o.commits.truncate(n);
+            let env = if n == len {
+                o.cursor = (served < total).then(crate::search_code::cursor_placeholder);
+                answer(o, served < total, capped, unparsed, &no_ranges)
+            } else {
+                o.cursor = Some(crate::search_code::cursor_placeholder());
+                answer(o, true, true, after_row[n - 1].1, &withheld(n))
+            };
+            let v = serde_json::to_value(&env);
+            v.is_ok_and(|v| crate::tools::text_fits(LINE_HISTORY, args, &v))
+        });
+        if n < len {
+            no_ranges = withheld(n);
+            (served, unparsed) = after_row[n - 1];
+            out.commits.truncate(n);
+            capped = true;
+        }
+        one_row_cut = !whole && n == 1;
+    }
     let more = served < total;
     if more && served > 0 {
         if let Some(walk) = fresh {
@@ -1672,81 +1873,10 @@ fn serve_line_history(
     } else {
         chain.set_line_run(None);
     }
-    let at = || SkipScope {
-        repo: Some(rrepo.clone()),
-        ref_name: Some(rname.clone()),
-    };
-    let mut budget = None;
-    let mut extra = Vec::new();
-    for (reason, n) in no_ranges {
-        if reason == "not_checked" {
-            // The commit's tree diff was cut: a budget shortfall.
-            let mut e = Skipped::new(
-                "budget",
-                at(),
-                "path",
-                format!(
-                    "{n} listed commits changed too many paths to check this file's ranges \
-                     (reason not_checked); read them with read_commit"
-                ),
-            );
-            e.count = Some(n);
-            budget = Some(e);
-        } else {
-            let mut e = Skipped::new(
-                reason,
-                at(),
-                "path",
-                "listed without line ranges: a side of the change is not searchable text; \
-                 read_file each side"
-                    .to_owned(),
-            );
-            e.count = Some(n);
-            extra.push(e);
-        }
+    let mut env = answer(out, more, capped, unparsed, &no_ranges);
+    if one_row_cut {
+        crate::tools::say_one_row_cut(&mut env.truncation_reason);
     }
-    if too_many > 0 {
-        let hint = format!(
-            "{too_many} listed commits changed more line ranges than one answer holds \
-             (reason budget); run git log -L on these lines in a clone"
-        );
-        // One entry per reason and scope is kept, with the first hint: a
-        // page short in both ways says both in one.
-        match &mut budget {
-            Some(e) => {
-                e.count = Some(e.count.unwrap_or(0) + too_many);
-                e.suggested.hint = format!("{}; {hint}", e.suggested.hint);
-            }
-            None => {
-                let mut e = Skipped::new("budget", at(), "path", hint);
-                e.count = Some(too_many);
-                extra.push(e);
-            }
-        }
-    }
-    // A shortfall (design decision on R123 review M2): the rows may be
-    // fewer than the commits that changed the lines.
-    if sides != Some(MergeSides::None) {
-        let mut e = Skipped::new(
-            "merge_side_history",
-            at(),
-            "path",
-            "at a merge the line walk follows one parent; commits that changed these lines \
-             on another parent may be missing; file_history lists every commit that changed \
-             the file"
-                .to_owned(),
-        );
-        e.count = match sides {
-            Some(MergeSides::AtMost(n)) => Some(n),
-            _ => None,
-        };
-        extra.push(e);
-    }
-    let scope = (rrepo.clone(), rname.clone());
-    let mut env = finish(ctx, scope, more, capped, unparsed, budget, extra, out);
-    env.truncation_reason = env
-        .truncation_reason
-        .map(|t| with_page_end(t, more, capped));
     Ok(env)
 }
 
@@ -1877,6 +2007,10 @@ pub fn concise(tool: &str, r: &Value) -> String {
             });
             out.push(String::new());
             out.message(&s(r, "message"));
+            // Set for the text only (`tools::with_short_message`).
+            if let Some(note) = r.get("message_note").and_then(Value::as_str) {
+                out.push(note.to_owned());
+            }
             out.push(String::new());
             for c in r["changes"].as_array().into_iter().flatten() {
                 out.push(format!("{} {}", s(c, "status"), s(c, "path")));

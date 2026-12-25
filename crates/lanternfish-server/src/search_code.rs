@@ -730,7 +730,7 @@ const GRANT_RERUNS: usize = 64;
 
 /// A stand-in of a cursor token's exact length, so the text cap sees the
 /// bytes the real token will take.
-fn cursor_placeholder() -> String {
+pub(crate) fn cursor_placeholder() -> String {
     format!("{}{}", crate::lease::CURSOR_PREFIX, "A".repeat(22))
 }
 
