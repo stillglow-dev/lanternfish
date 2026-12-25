@@ -107,10 +107,31 @@ use crate::version::{Scheme, Version};
 /// of the input; Python's `===` is checked by the text; and npm refuses a range
 /// that ends above its largest number. That was made beside 7 to 18 and wrote
 /// 6. 24: the join of npm and Cargo lockfiles goes by the rules of version 7
-/// ([`locks::LOCK_VERSION`]). That was made beside 17 to 19 and wrote 16. 20 to
-/// 23 are left out: other changes that are not in here can have them. Raise it with every change of these rules: only facts of the same version
+/// ([`locks::LOCK_VERSION`]). That was made beside 17 to 19 and wrote 16. 25:
+/// the packages that the .NET SDK adds have a row or the project has a note,
+/// and so for a project SDK that is a package; an imported file that is not
+/// given to the reader is noted on the project; every old project has the rows
+/// of the `packages.config` beside it; pnpm 11 does not read `resolutions`, and
+/// what Rush sets for pnpm is noted. The packages of the .NET SDK are those of
+/// SDK 8, 9, 10 and 11, and a row is certain only where all of them agree: a
+/// target framework is read as NuGet reads it (`netstandard20`), a project that
+/// may need packages for a platform is noted, the Windows SDK, the runtime for
+/// the browser and the package for components of ASP.NET follow the properties
+/// and items that choose them, the packages of
+/// `Microsoft.Build.CentralPackageVersions` and the properties of a
+/// `Directory.Build.rsp` are noted, and pnpm before 10.5.1 does not read the
+/// overrides of a `pnpm-workspace.yaml`. An override in the `package.json` of
+/// the root takes the place of all in the `pnpm-workspace.yaml` up to pnpm 10,
+/// a single file has the package for trimming only with its analyzer, the
+/// Windows SDK is certain where every SDK has its version, a web project for
+/// the browser, the host for a library and the lists of the SDK that a
+/// repository changes are followed, and `IsAotCompatible` and `IsTestProject`
+/// of a `Directory.Build.targets` make no note. That was made beside 18 to 24,
+/// and wrote 18, 21 and 25 for its parts. 35: all of these together. 20, 22, 23
+/// and 26 to 34 are left out: other changes that are not in here can have them.
+/// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "24";
+pub const RESOLVER_VERSION: &str = "35";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

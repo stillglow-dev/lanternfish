@@ -192,10 +192,13 @@ pub struct ParseInput<'a> {
 /// The manifests with these names (or Cargo's own configuration or npm's, or
 /// what no parser asks for: the files of code with which npm changes packages or
 /// for which it builds one, and beside a configuration of Cargo all that it can
-/// include) of a tree that are not among those given to a parser: too large, past a budget, not
-/// in the mirror, a link, or at a path that is not UTF-8 (written as in
-/// [`symlinks`]). The tool reads them all the same, and one can be the
-/// workspace of the packages below it, or a member of the one above.
+/// include) of a tree that are not among those given to a parser: too large,
+/// past a budget, not in the mirror, a link, or at a path that is not UTF-8
+/// (written as in [`symlinks`]). The tool reads them all the same, and one can be the
+/// workspace of the packages below it, or a member of the one above, or be
+/// imported by a project, or give its build properties. The components of
+/// ASP.NET (`*.razor`) are among them for .NET: no parser reads one, and a
+/// project that has one uses a package.
 pub fn unread_manifests<'p>(
     group: ParserGroup,
     entries: &[TreeEntry],
@@ -215,12 +218,11 @@ pub fn unread_manifests<'p>(
                     || crate::gomod_cargo::is_cargo_config(p)
                     || (can_include && crate::gomod_cargo::can_be_included(p))
             }
-            ParserGroup::Js => {
-                matches!(
-                    basename(p),
-                    "package.json" | "pnpm-workspace.yaml" | ".npmrc"
-                ) || crate::js::NPM_EXTENSIONS.contains(&basename(p))
-                    || basename(p) == crate::js::BINDING_GYP
+            ParserGroup::Js => crate::js::decides(p),
+            ParserGroup::PythonDotnet => {
+                crate::python_dotnet::may_be_read(p)
+                    || crate::python_dotnet::is_razor(p)
+                    || crate::python_dotnet::is_options(p)
             }
             _ => false,
         })

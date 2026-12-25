@@ -106,6 +106,7 @@ pub(super) fn ecosystem_of(path: &str) -> Option<Ecosystem> {
             return Some(Ecosystem::Npm);
         }
         b if PNPMFILES.contains(&b) => return Some(Ecosystem::Npm),
+        _ if crate::js::is_rush_file(path) => return Some(Ecosystem::Npm),
         "go.mod" | "go.work" => return Some(Ecosystem::Go),
         "Cargo.toml" => return Some(Ecosystem::Cargo),
         "pyproject.toml" | "setup.cfg" | "setup.py" | "Pipfile" => return Some(Ecosystem::Pypi),
