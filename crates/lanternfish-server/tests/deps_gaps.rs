@@ -412,7 +412,7 @@ const CASES: &[(&str, &str, Files, Want)] = &[
             "def left = find()\ndependencies {\n    implementation left\n}\n"
         )
     ),
-    // For another project than that of the script.
+    // For another project than that of the script, which has the row.
     (
         "b/for-another-project",
         LEFT,
@@ -424,7 +424,7 @@ const CASES: &[(&str, &str, Files, Want)] = &[
             ),
             ("svc/build.gradle", JAVA),
         ],
-        SVC,
+        Row,
     ),
     gradle!(
         "b/function",
