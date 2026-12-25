@@ -369,11 +369,11 @@ fn a_plugin_of_a_profile_has_the_version_of_its_pom() {
     assert_eq!(x(&away).as_deref(), Some("2"));
 }
 
-/// A parent that is not here cannot change the version of an annotation
-/// processor: the list of the child stands in the place of its own, however the
-/// names are written.
+/// The list of the child stands in the place of that of a parent, however the
+/// names are written, unless one of the two says otherwise. So a parent that is
+/// not here can add another version of a processor.
 #[test]
-fn a_processor_with_a_property_in_its_name_is_certain() {
+fn a_processor_with_a_property_in_its_name_hangs_on_the_parents() {
     let list = |plugin: &str, attr: &str, managed: bool, g: &str| {
         let path = format!(
             "<path><groupId>{g}</groupId><artifactId>left</artifactId><version>1</version></path>"
@@ -397,15 +397,8 @@ fn a_processor_with_a_property_in_its_name_is_certain() {
     };
     for (what, plugin, attr, managed, g, want) in [
         ("plain", "com.pl", "", false, "org.ex", Some("1")),
-        (
-            "the group",
-            "com.pl",
-            "",
-            false,
-            "${project.groupId}",
-            Some("1"),
-        ),
-        ("a property", "com.pl", "", false, "${q}", Some("1")),
+        ("the group", "com.pl", "", false, "${project.groupId}", None),
+        ("a property", "com.pl", "", false, "${q}", None),
         // What the parent has comes before it then.
         (
             "append",
@@ -413,6 +406,14 @@ fn a_processor_with_a_property_in_its_name_is_certain() {
             " combine.children=\"append\"",
             false,
             "${project.groupId}",
+            None,
+        ),
+        (
+            "append to a plain one",
+            "com.pl",
+            " combine.children=\"append\"",
+            false,
+            "org.ex",
             None,
         ),
         // The `<plugins>` of the parent stands above it.
@@ -429,6 +430,123 @@ fn a_processor_with_a_property_in_its_name_is_certain() {
         .1
         .replace("<path>", "<path combine.self=\"remove\">");
     assert_eq!(both(&files, POM), None);
+}
+
+/// Of a parent that is here the attribute counts for the child too: Maven has
+/// the processors of both then.
+#[test]
+fn a_processor_that_a_parent_adds_is_there_too() {
+    let list = |attr: &str, all: &[(&str, &str)]| {
+        let paths: String = all
+            .iter()
+            .map(|(g, v)| {
+                format!("<path><groupId>{g}</groupId><artifactId>left</artifactId><version>{v}</version></path>\n")
+            })
+            .collect();
+        build(
+            "",
+            &format!(
+                "<plugin><groupId>com.pl</groupId><artifactId>plug</artifactId><version>1</version><configuration>\n<annotationProcessorPaths{attr}>{paths}</annotationProcessorPaths></configuration></plugin>"
+            ),
+        )
+    };
+    const APPEND: &str = " combine.children=\"append\"";
+    let of = |own: &str, p: &str| both(&below(own, p, ""), POM);
+    for g in ["org.ex", "${q}"] {
+        let own = list("", &[(g, "1")]);
+        let last = |attr: &str, v: &str| of(&own, &list(attr, &[("org.ex", v)]));
+        assert_eq!(last("", "7").as_deref(), Some("1"), "{g}");
+        assert_eq!(last(APPEND, "7"), None, "{g}");
+        assert_eq!(last(APPEND, "1").as_deref(), Some("1"), "{g}");
+        let own = list(APPEND, &[(g, "1")]);
+        assert_eq!(of(&own, &list("", &[("org.ex", "7")])), None, "{g}");
+        // Any list for the plugin that says so counts for all of them.
+        let more = list("", &[("org.ex", "7")]) + &on(&list(APPEND, &[("org.b", "1")]));
+        assert_eq!(of(&list("", &[(g, "1")]), &more), None, "{g}");
+        // One list has it twice.
+        let twice = list("", &[(g, "1"), ("org.ex", "7")]);
+        assert_eq!(of(&twice, ""), None, "{g}");
+    }
+}
+
+/// A plugin without a version in the `<plugins>` of a parent has that of a
+/// `<plugins>` further up, before any `<pluginManagement>`.
+#[test]
+fn a_plugin_of_a_parent_has_the_version_of_one_further_up() {
+    let bare = build("", &plug("", ""));
+    let managed = |v: &str| build(&plug(v, ""), "");
+    let of = |own: &str, p: &str, q: &str| has(&below(own, p, q));
+    let four = build("", &plug("4", ""));
+    assert_eq!(of(&managed("2"), &bare, &four), ["?"]);
+    assert_eq!(of(&managed("4"), &bare, &four), ["4"]);
+    assert_eq!(of(&managed("2"), &bare, ""), ["2"]);
+    assert_eq!(of(&managed("2"), &bare, &managed("4")), ["2"]);
+    assert_eq!(of(&managed("2"), &build("", &plug("3", "")), &four), ["3"]);
+    // One that no child has.
+    assert_eq!(of(&managed("2"), &bare, &build("", &plug("4", NO))), ["2"]);
+    // The one further up is not here.
+    let away = poms(&[
+        (
+            "r",
+            "<parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version></parent>"
+                .to_string()
+                + &managed("2"),
+        ),
+        ("p", AWAY.to_string() + &bare),
+    ]);
+    assert_eq!(has(&away), ["?"]);
+    // Another way to write its name, in the same POM or in a profile here.
+    let other = plug("3", "").replace("org.ex", "${q}");
+    let two = build("", &(plug("", "") + &other));
+    assert_eq!(of(&managed("2"), &two, ""), ["?"]);
+    let by_profile = on(&build("", &other));
+    assert_eq!(of(&by_profile, &build("", &plug("1", "")), ""), ["?"]);
+}
+
+/// A profile can give a property of a name another value, and then an entry
+/// that is written elsewhere is for the same file as one of its own. Maven 4
+/// takes the last of two dependencies, and an entry of the POM comes first.
+#[test]
+fn a_profile_can_make_one_file_of_two_entries() {
+    let entry = |v: &str, kind: &str| {
+        let v = match v {
+            "" => String::new(),
+            v => format!("<version>{v}</version>"),
+        };
+        format!(
+            "<dependency><groupId>org.ex</groupId><artifactId>left</artifactId>{v}{kind}</dependency>\n"
+        )
+    };
+    let deps = |all: &str| format!("<dependencies>{all}</dependencies>");
+    let manages = |all: &str| format!("<dependencyManagement>{}</dependencyManagement>", deps(all));
+    const T: &str = "<type>${t}</type>";
+    let of = |main: &str, id: &str, body: &str| {
+        let body = format!("{id}{body}");
+        let pom_ = properties("<t>test-jar</t><u>${t}</u>")
+            + main
+            + &format!("<profiles>{}</profiles>", profile("x", &body));
+        let files = vec![(POM, pom("r", &pom_))];
+        (row(&files, POM, LEFT), profile_fact(&files, "x"))
+    };
+    const ON: &str = "<activation><activeByDefault>true</activeByDefault></activation>";
+    let jar = properties("<t>jar</t>");
+    let none = (None, None);
+    let sure = |v: &str| (Some(v.to_string()), Some(v.to_string()));
+    for id in [ON, ""] {
+        for t in [T, "<type>${u}</type>"] {
+            let main = manages(&entry("2", t));
+            let own = deps(&entry("", "")) + &manages(&entry("3", ""));
+            assert_eq!(of(&main, id, &(jar.clone() + &own)), none, "{id} {t}");
+            // The property stays, or the version does.
+            assert_eq!(of(&main, id, &own), sure("3"), "{id} {t}");
+            let same = deps(&entry("", "")) + &manages(&entry("2", ""));
+            assert_eq!(of(&main, id, &(jar.clone() + &same)), sure("2"), "{id} {t}");
+        }
+        // Dependencies too.
+        let main = deps(&entry("2", T));
+        let own = jar.clone() + &deps(&entry("3", ""));
+        assert_eq!(of(&main, id, &own).1, None, "{id}");
+    }
 }
 
 /// An import brings the `<dependencyManagement>` of a BOM and nothing of its

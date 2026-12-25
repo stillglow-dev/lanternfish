@@ -71,7 +71,7 @@ impl RawDep {
     fn hangs_on_parents(&self) -> bool {
         let tool = self.tool.as_ref();
         let below = tool.is_some_and(|t| t.managed);
-        below || self.is_computed() && !tool.is_some_and(ToolOf::stands_alone)
+        below || self.is_computed() || tool.is_some_and(ToolOf::is_merged)
     }
 }
 
@@ -1173,6 +1173,40 @@ fn files_as(d: &RawDep, mut expand: impl FnMut(&str) -> String) -> (String, Opti
     files_of(&kind, class.as_deref())
 }
 
+/// Most profiles that give a property in the name of an entry which are looked
+/// at one by one.
+pub(crate) const MAX_NAMING: usize = 16;
+
+/// The names of the properties that `texts` use, also by the value of another
+/// one. `defined`: the properties, each as often as something gives it.
+pub(crate) fn properties_in<'s>(
+    texts: impl Iterator<Item = &'s str>,
+    defined: impl Iterator<Item = (&'s str, &'s str)>,
+) -> HashSet<&'s str> {
+    let used = |s: &'s str| {
+        step(1);
+        let parts = s.split("${").skip(1);
+        parts.filter_map(|part| part.split_once('}').map(|(name, _)| name))
+    };
+    let mut out: HashSet<&str> = HashSet::new();
+    let mut open: Vec<&str> = texts.flat_map(used).collect();
+    if open.is_empty() {
+        return out;
+    }
+    let mut values: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (name, value) in defined.filter(|(_, v)| v.contains("${")) {
+        step(1);
+        values.entry(name).or_default().push(value);
+    }
+    while let Some(name) = open.pop() {
+        if out.insert(name) {
+            let of = values.get(name).into_iter().flatten();
+            open.extend(of.flat_map(|v| used(v)));
+        }
+    }
+    out
+}
+
 /// The entries of one name, as [`written_twice`] has seen them.
 struct Twice<'p> {
     name: Written<'p>,
@@ -1188,15 +1222,16 @@ struct Twice<'p> {
 /// as they are written, so both are left. Of two dependencies Maven 3 then
 /// takes the higher version and Maven 4 the last one, which is that of the
 /// parent. An entry of a profile that can be active is one of its POM.
-/// `deps`: these are dependencies, of which each file has one version.
+/// `deps`: these are dependencies, of which each file has one version. `ip`: the
+/// value of a text with the properties of a profile of the module, if any. One
+/// can give an entry that is written elsewhere the name of another.
 fn written_twice<'a>(
     chain: &Chain<'a>,
     config: Option<&MavenConfig>,
     of: impl Fn(&'a PomModel) -> &'a [RawDep],
     deps: bool,
-    mut ip: impl FnMut(&str) -> String,
+    mut ip: impl FnMut(&str, Option<usize>) -> String,
 ) -> HashSet<ManagedKey> {
-    let is_import = |d: &RawDep| d.scope.as_deref() == Some("import");
     let computed = |s: &Option<String>| s.as_deref().is_some_and(|s| s.contains("${"));
     let mut all = chain.links.iter().flat_map(|(_, p)| of(p));
     if !all.any(|d| {
@@ -1206,10 +1241,50 @@ fn written_twice<'a>(
     }) {
         return HashSet::new();
     }
+    let poms = || chain.links.iter().map(|(_, p)| *p);
+    let texts = poms().flat_map(&of);
+    let texts = texts.flat_map(|d| [&d.group, &d.artifact, &d.kind, &d.classifier]);
+    let defined = poms().flat_map(|p| {
+        let more = p.profiles.iter().map(|x| &x.properties);
+        std::iter::once(&p.properties).chain(more).flatten()
+    });
+    let defined = defined.map(|(k, v)| (&k[..], &v[..]));
+    let named = properties_in(texts.flatten().map(String::as_str), defined);
+    let profiles = poms().next().map_or(&[][..], |p| &p.profiles);
+    let given = profiles.iter().enumerate().filter(|(_, x)| {
+        step(x.properties.len());
+        x.properties.iter().any(|(k, _)| named.contains(&k[..]))
+    });
+    let given: Vec<Option<usize>> = std::iter::once(None)
+        .chain(given.map(|(i, _)| Some(i)))
+        .collect();
+    let mut out = HashSet::new();
+    for &profile in given.iter().take(MAX_NAMING + 1) {
+        let seen = written_in(chain, config, &of, deps, profile, |s| ip(s, profile));
+        // One that is not looked at can do it to each of them.
+        let more = given.len() > MAX_NAMING + 1;
+        let twice = seen
+            .into_iter()
+            .filter(|(_, t)| more || (t.names && t.versions));
+        out.extend(twice.map(|(k, _)| k));
+    }
+    out
+}
+
+/// What [`written_twice`] sees with the properties of `profile`.
+fn written_in<'a>(
+    chain: &Chain<'a>,
+    config: Option<&MavenConfig>,
+    of: &impl Fn(&'a PomModel) -> &'a [RawDep],
+    deps: bool,
+    profile: Option<usize>,
+    mut ip: impl FnMut(&str) -> String,
+) -> HashMap<ManagedKey, Twice<'a>> {
+    let is_import = |d: &RawDep| d.scope.as_deref() == Some("import");
     let mut seen: HashMap<ManagedKey, Twice<'_>> = HashMap::new();
     // What a POM nearer to the child has replaces the same further up.
     let mut settled: HashSet<Written<'_>> = HashSet::new();
-    for (_, p) in &chain.links {
+    for (link, (_, p)) in chain.links.iter().enumerate() {
         let mut own = Vec::new();
         for d in of(p) {
             step(1);
@@ -1217,14 +1292,15 @@ fn written_twice<'a>(
                 continue;
             };
             let name = (g.as_str(), a.as_str(), d.spelled());
-            let profile = d.profile.and_then(|i| p.profiles.get(i));
+            let in_it = link == 0 && profile.is_some() && d.profile == profile;
+            let by = d.profile.and_then(|i| p.profiles.get(i));
             if is_import(d)
-                || profile.is_some_and(|p| !is_auto(p, config))
+                || by.is_some_and(|x| !in_it && !is_auto(x, config))
                 || settled.contains(&name)
             {
                 continue;
             }
-            if profile.is_none() {
+            if by.is_none() {
                 own.push(name.clone());
             }
             let version = d.version.as_deref();
@@ -1253,8 +1329,7 @@ fn written_twice<'a>(
         }
         settled.extend(own);
     }
-    let twice = seen.into_iter().filter(|(_, t)| t.names && t.versions);
-    twice.map(|(k, _)| k).collect()
+    seen
 }
 
 /// Whether the text `s`, as it is written, can be `of`: a property in it can
@@ -1526,7 +1601,13 @@ fn effective<'a>(
         imports.push(own);
     }
     replaced_imports(imports.iter_mut().rev());
-    let twice = written_twice(chain, config, |p| &p.managed, false, &mut ip);
+    let twice = written_twice(
+        chain,
+        config,
+        |p| &p.managed,
+        false,
+        |s, profile| eff.expand(s, me, profile, max).value,
+    );
     for k in &twice {
         if let Some(m) = managed.get_mut(k) {
             m.doubt.get_or_insert_with(|| "a second entry".into());
@@ -2481,7 +2562,7 @@ pub(crate) fn extract(
             eff.config,
             |q| &q.deps,
             true,
-            |s| eff.expand(s, p, None, max).value,
+            |s, profile| eff.expand(s, p, profile, max).value,
         );
         // Dependencies whose name is not known: each can be one for the same
         // package.

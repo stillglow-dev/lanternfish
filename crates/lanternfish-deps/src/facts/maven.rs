@@ -62,7 +62,8 @@ use crate::jvm::tools::{
     ToolOf, Used, build_classpath, clashes, files_of, has_other_spelling, spelled,
 };
 use crate::jvm::{
-    can_be_active, can_stand_for, java_lines, join, maven_scope, version_constraint, xml,
+    MAX_NAMING, can_be_active, can_stand_for, java_lines, join, maven_scope, properties_in,
+    version_constraint, xml,
 };
 use crate::model::{Ecosystem, Scope, SnapshotId};
 use crate::parser::{Limits, SourceFile, basename, dirname};
@@ -1409,6 +1410,36 @@ impl<'p> Agreed<'p> {
     }
 }
 
+/// One entry of a plugin: the link, whether it is in a `<pluginManagement>`,
+/// and its name and version as they are written.
+#[derive(PartialEq, Eq)]
+struct Gives {
+    link: usize,
+    managed: bool,
+    name: Named,
+    version: Option<String>,
+}
+
+/// The first link up to which another entry than `e`, which a parent has in its
+/// `<plugins>` at the link `d`, can give the plugin its version, when not all of
+/// `of` say the same. A `<plugins>` further up does it for an `e` without a
+/// version, and one that writes the name in another way for each `e`: both
+/// stand above every `<pluginManagement>`.
+fn other_plugin(of: &[Gives], e: &Entry, d: usize) -> Option<usize> {
+    crate::work::step(of.len());
+    let name = e.key();
+    let bare = e.version.is_none();
+    let mut others = of.iter().filter(|g| !g.managed);
+    let first = others.find(|g| g.name != name || (bare && g.link >= d && g.version.is_some()))?;
+    let mut all = of.iter().filter(|g| g.version.is_some());
+    let version = match bare {
+        true => &all.clone().next()?.version,
+        false => &e.version,
+    };
+    let other = all.find(|g| g.version != *version)?;
+    Some(first.link.max(other.link))
+}
+
 /// Whether a property is in what names `e`.
 fn is_computed(e: &Entry) -> bool {
     let of = [&e.group, &e.artifact, &e.kind, &e.classifier];
@@ -2231,18 +2262,66 @@ impl Builder<'_, '_> {
         if !poms().flatten().any(any) {
             return out;
         }
+        // A profile of the module can give what is written elsewhere another
+        // name, and then two entries are one.
+        let module = path.links.first().and_then(|l| self.c.pom(l.pom));
+        let profiles = module.map_or(&[][..], |p| &p.profiles);
+        let texts = poms().flatten().flat_map(|p| with_profiles(p, of));
+        let texts = texts.flat_map(|(e, _)| [&e.group, &e.artifact, &e.kind, &e.classifier]);
+        let sections = poms().flatten().flat_map(|p| {
+            let more = p.profiles.iter().map(|(_, _, s)| s);
+            std::iter::once(&p.main).chain(more)
+        });
+        let defined = sections.flat_map(|s| s.properties.iter().map(|(k, v, _)| (&k[..], &v[..])));
+        let named = properties_in(texts.flatten().map(String::as_str), defined);
+        let gives = |s: &&'s Section| s.properties.iter().any(|(k, _, _)| named.contains(&k[..]));
+        let given: Vec<&Section> = profiles.iter().map(|(_, _, s)| s).filter(gives).collect();
+        let more = given.len() > MAX_NAMING;
+        let all = std::iter::once(None).chain(given.into_iter().map(Some));
+        for profile in all.take(MAX_NAMING + 1) {
+            let written = self.written(unit, path, of, deps, profile, &mut out);
+            // One that is not looked at can do it to each of them.
+            if more {
+                out.names
+                    .extend(written.seen.keys().map(|k| (k.clone(), 0)));
+            }
+            for (name, upto) in written.clashes() {
+                let at = out.names.entry(name).or_insert(upto);
+                *at = upto.min(*at);
+            }
+        }
+        out
+    }
+
+    /// The entries of [`Self::clashes`] with the properties of `profile`, one of
+    /// the module.
+    fn written<'s>(
+        &'s self,
+        unit: &Unit,
+        path: &ChainPath,
+        of: impl Fn(&'s Section) -> &'s [Entry] + Copy + 's,
+        deps: bool,
+        profile: Option<&'s Section>,
+        out: &mut Clashes<'s>,
+    ) -> Twice {
+        let extra: &[Prop] = profile.map_or(&[], |s| &s.properties);
         let mut written = Twice::default();
         let mut own = owners(unit);
-        for (d, (link, p)) in path.links.iter().zip(poms()).enumerate() {
+        for (d, link) in path.links.iter().enumerate() {
             own.extend(link.tag);
-            let Some(p) = p else { continue };
-            for (e, gated) in with_profiles(p, of) {
+            let Some(p) = self.c.pom(link.pom) else {
+                continue;
+            };
+            // Its own entries are among them when it can be active without `-P`.
+            let more = profile.filter(|s| d == 0 && !s.activation);
+            let more = more.into_iter().flat_map(|s| of(s)).map(|e| (e, true));
+            for (e, gated) in with_profiles(p, of).chain(more) {
                 crate::work::step(1);
-                if self.scope_of(e, path, d, unit, &[], &own) == Scope::Import {
+                if self.scope_of(e, path, d, unit, extra, &own) == Scope::Import {
                     continue;
                 }
-                let kind = self.variant_of(e, path, d, unit, &[], &own);
-                match (self.name_of(e, path, d, unit, &[], &own), kind) {
+                let kind = self.variant_of(e, path, d, unit, extra, &own);
+                match (self.name_of(e, path, d, unit, extra, &own), kind) {
                     (Some((name, true)), Some(kind)) => {
                         let (first, second) = match deps {
                             true => kind.files(),
@@ -2252,7 +2331,9 @@ impl Builder<'_, '_> {
                             written.add((name.clone(), of), e, d, gated);
                         }
                     }
-                    (Some(_), _) if deps && out.nameless.len() <= MAX_VAGUE => {
+                    (Some(_), _)
+                        if deps && profile.is_none() && out.nameless.len() <= MAX_VAGUE =>
+                    {
                         out.nameless.push((e, d));
                     }
                     _ => {}
@@ -2260,8 +2341,7 @@ impl Builder<'_, '_> {
             }
             written.end_of_pom();
         }
-        out.names = written.clashes();
-        out
+        written
     }
 
     /// The plugins of the parents in `path` that say `<inherited>false</inherited>`.
@@ -2434,6 +2514,49 @@ impl Builder<'_, '_> {
         out
     }
 
+    /// By name: the entries of a plugin, the nearest first, without those that a
+    /// child does not have.
+    fn plugin_versions(
+        &self,
+        unit: &Unit,
+        path: &ChainPath,
+        kept: &Kept,
+    ) -> HashMap<String, Vec<Gives>> {
+        let mut out: HashMap<String, Vec<Gives>> = HashMap::new();
+        let mut own = owners(unit);
+        for (link, l) in path.links.iter().enumerate() {
+            own.extend(l.tag);
+            let Some(p) = self.c.pom(l.pom) else {
+                continue;
+            };
+            let managed = with_profiles(p, |s| &s.plugin_managed);
+            let managed = managed.enumerate().map(|x| (x, At::PluginManaged));
+            let plugins = with_profiles(p, |s| &s.plugins);
+            let plugins = plugins.enumerate().map(|x| (x, At::Plugin));
+            for ((nth, (e, gated)), at) in managed.chain(plugins) {
+                crate::work::step(1);
+                let managed = matches!(at, At::PluginManaged);
+                // Those of the POM come before those of its profiles.
+                if !gated && matches!(kept.get(&(link, at, nth)), Some(None)) {
+                    continue;
+                }
+                if let Some((name, true)) = self.name_of(e, path, link, unit, &[], &own) {
+                    let of = out.entry(name).or_default();
+                    let gives = Gives {
+                        link,
+                        managed,
+                        name: e.key(),
+                        version: e.version.clone(),
+                    };
+                    if of.last() != Some(&gives) {
+                        of.push(gives);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The build plugins that the module names in two ways, and whether with
     /// other versions. One without a version can have that of a parent.
     fn plugins_twice(&self, unit: &Unit, path: &ChainPath) -> HashMap<String, bool> {
@@ -2596,8 +2719,8 @@ impl Builder<'_, '_> {
             out.twice = out.unless.is_empty();
         }
         // Nothing says how a parent that is not here writes a name.
-        let alone = e.tool.as_ref().is_some_and(ToolOf::stands_alone);
-        if !out.twice && (open || is_computed(e) && !alone) {
+        let merged = e.tool.as_ref().is_some_and(ToolOf::is_merged);
+        if !out.twice && (open || is_computed(e) || merged) {
             crate::work::step(path.links.len());
             out.needs = tags(path.links.len());
             match path.end {
@@ -2853,6 +2976,10 @@ impl Builder<'_, '_> {
                 let kept = match unit.is_module {
                     true => self.kept(path),
                     false => Kept::new(),
+                };
+                let versions = match unit.is_module {
+                    true => self.plugin_versions(unit, path, &kept),
+                    false => HashMap::new(),
                 };
                 // Keys already declared nearer on this path (a child's
                 // dependency replaces the inherited one).
@@ -3248,6 +3375,19 @@ impl Builder<'_, '_> {
                                         let to = of_parents.get(&name).copied();
                                         let to = if two { Some(0) } else { to };
                                         self.above(path, d, e, &name, to, &[], bare, &own_l)
+                                    }
+                                    // One without a version has that of a parent
+                                    // further up, before a `<pluginManagement>`.
+                                    false if !tool && name_ok => {
+                                        let to = versions.get(&name);
+                                        let to = to.and_then(|of| other_plugin(of, e, d));
+                                        let bare = e.version.is_none();
+                                        match to.is_some() || bare {
+                                            true => {
+                                                self.above(path, d, e, &name, to, &[], bare, &own_l)
+                                            }
+                                            false => Above::default(),
+                                        }
                                     }
                                     false => Above::default(),
                                 };

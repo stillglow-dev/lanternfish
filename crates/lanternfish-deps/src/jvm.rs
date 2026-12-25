@@ -25,8 +25,10 @@ pub(crate) mod xml;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+pub(crate) use maven::{
+    MAX_NAMING, can_be_active, can_stand_for, maven_scope, properties_in, tools,
+};
 pub use maven::{ParentRef, PomIndex, PomModel, RawDep, parse_pom};
-pub(crate) use maven::{can_be_active, can_stand_for, maven_scope, tools};
 
 use crate::model::{
     Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic, Ecosystem, Module,

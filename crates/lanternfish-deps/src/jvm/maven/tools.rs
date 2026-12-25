@@ -17,7 +17,9 @@
 //!   property.
 //! - Of two lists of annotation processors one counts, as a whole. Item by item
 //!   the one of the child replaces that of the parent, whatever their names are,
-//!   unless one of the two says otherwise (`combine.children="append"`).
+//!   unless one of the two says otherwise (`combine.children="append"`): the
+//!   attribute of the parent counts for the child, and then all of both are
+//!   there. A parent that is not here can have it.
 //! - When `<plugins>` names one plugin in two ways, each of the two gets what
 //!   `<pluginManagement>` has before they are made one.
 
@@ -43,11 +45,10 @@ pub struct ToolOf {
 }
 
 impl ToolOf {
-    /// Whether what a parent has in the same place for the plugin leaves it as it
-    /// is, however the names are written. That of the plugin has no property.
-    pub(crate) fn stands_alone(&self) -> bool {
-        let plain = |(g, a): &(String, String)| !g.contains("${") && !a.contains("${");
-        self.whole && self.plugin.as_ref().is_some_and(plain)
+    /// Whether its list says itself that what a parent has is there too, or may
+    /// be.
+    pub(crate) fn is_merged(&self) -> bool {
+        self.path && !self.whole
     }
 }
 
@@ -132,15 +133,26 @@ impl Used<'_> {
         std::iter::once(first).chain(second)
     }
 
+    /// Whether both are processors that are there together. `merged`: a list
+    /// for the plugin says so, which then counts for all of them.
+    fn merges_with(&self, y: &Used<'_>, merged: bool) -> bool {
+        self.of.path && y.of.path && (merged || self.element() == y.element())
+    }
+
     /// The `<plugin>` that it is in.
     fn element(&self) -> (usize, Option<usize>, bool, usize) {
         (self.link, self.profile, self.of.managed, self.of.nth)
     }
 
     /// Whether `y` can count in the place of `self`, which the module has.
-    /// `twice`: the module names the plugin in two ways.
-    fn yields_to(&self, y: &Used<'_>, twice: bool) -> bool {
+    /// `twice`: the module names the plugin in two ways; `merged`: see
+    /// [`Self::merges_with`].
+    fn yields_to(&self, y: &Used<'_>, twice: bool, merged: bool) -> bool {
         let path = self.of.path;
+        // Each in one list, or in two that are put together: see `clashes`.
+        if self.merges_with(y, merged) {
+            return y.profile.is_none() || y.auto || y.profile == self.profile;
+        }
         // Both are there.
         let computed = self.of.managed != y.of.managed && self.raw.contains("${");
         let beside = !path && (self.raw != y.raw || computed);
@@ -151,19 +163,23 @@ impl Used<'_> {
         if y.profile.is_some() && !y.auto && y.profile != self.profile {
             return false;
         }
+        twice || beside || self.replaced_by(y)
+    }
+
+    /// Whether `y`, in another place, stands above `self` when both are written
+    /// alike.
+    fn replaced_by(&self, y: &Used<'_>) -> bool {
         let later = match (self.profile, y.profile) {
             _ if y.link > 0 => false,
             (None, _) => true,
             (Some(_), None) => false,
             (Some(i), Some(j)) => i <= j,
         };
-        twice
-            || beside
-            || match (self.of.managed, y.of.managed) {
-                (true, false) => true,
-                (false, true) => false,
-                _ => later,
-            }
+        match (self.of.managed, y.of.managed) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => later,
+        }
     }
 }
 
@@ -174,6 +190,8 @@ impl Used<'_> {
 pub(crate) fn clashes(all: &[Used<'_>], twice: &HashMap<String, usize>) -> HashMap<usize, usize> {
     let mut same: HashMap<(&str, bool, &str), Vec<usize>> = HashMap::new();
     let mut lists: HashSet<_> = HashSet::new();
+    // The versions of one processor in one list, each once.
+    let mut versions: HashMap<_, Vec<Option<&str>>> = HashMap::new();
     for (i, x) in all.iter().enumerate() {
         step(1);
         for file in x.files() {
@@ -187,16 +205,24 @@ pub(crate) fn clashes(all: &[Used<'_>], twice: &HashMap<String, usize>) -> HashM
         }
         if x.of.path {
             lists.insert((x.element(), x.file.as_str(), x.version));
+            let of = versions.entry((x.element(), x.file.as_str())).or_default();
+            // Two are enough to say that there is another one.
+            if of.len() < 2 && !of.contains(&x.version) {
+                of.push(x.version);
+            }
         }
     }
+    let merged = all.iter().filter(|x| x.of.is_merged());
+    let merged: HashSet<&str> = merged.map(|x| x.plugin.as_str()).collect();
     let vague: Vec<&Used<'_>> = all.iter().filter(|x| x.vague).take(MAX_SAME + 1).collect();
     let mut out = HashMap::new();
     for (i, x) in all.iter().enumerate().take_while(|(_, x)| x.link == 0) {
         let two = twice.get(&x.plugin);
+        let merged = x.of.path && merged.contains(x.plugin.as_str());
         // Up to where `y` is there and can count.
         let upto = |y: &Used<'_>| match two {
-            _ if x.yields_to(y, false) => Some(y.link),
-            Some(&two) if x.yields_to(y, true) => Some(y.link.max(two)),
+            _ if x.yields_to(y, false, merged) => Some(y.link),
+            Some(&two) if x.yields_to(y, true, merged) => Some(y.link.max(two)),
             _ => None,
         };
         let of = x.files().filter_map(|file| {
@@ -204,7 +230,14 @@ pub(crate) fn clashes(all: &[Used<'_>], twice: &HashMap<String, usize>) -> HashM
             of.map(Vec::as_slice)
         });
         let other = |y: &Used<'_>| match x.of.path {
-            true => !lists.contains(&(y.element(), x.file.as_str(), x.version)),
+            true => {
+                let of = versions.get(&(y.element(), x.file.as_str()));
+                let another = of.is_some_and(|of| of.iter().any(|v| *v != x.version));
+                // One that replaces the list can say so by an attribute too.
+                let stays = x.merges_with(y, merged) && !x.replaced_by(y);
+                let there = lists.contains(&(y.element(), x.file.as_str(), x.version));
+                another || !(stays || there || x.element() == y.element())
+            }
             false => x.version != y.version,
         };
         let first = of
@@ -214,7 +247,8 @@ pub(crate) fn clashes(all: &[Used<'_>], twice: &HashMap<String, usize>) -> HashM
                 step(1);
                 match k >= MAX_SAME {
                     true => Some(y.link),
-                    false => upto(y).filter(|_| j != i && other(y)),
+                    // A list stands for itself too.
+                    false => upto(y).filter(|_| (j != i || x.of.path) && other(y)),
                 }
             });
         // One whose name is not known can be for the same.
@@ -223,6 +257,7 @@ pub(crate) fn clashes(all: &[Used<'_>], twice: &HashMap<String, usize>) -> HashM
                 return Some(y.link);
             }
             let fits = x.of.path == y.of.path
+                && !(x.of.path && x.element() == y.element())
                 && !std::ptr::eq(x, *y)
                 && (x.of.path || x.version != y.version)
                 && can_stand_for(&y.plugin, &x.plugin)
