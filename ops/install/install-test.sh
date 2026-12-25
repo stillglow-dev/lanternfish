@@ -2420,6 +2420,17 @@ suite_signals() {
       rm -rf "$TMP/t"/lanternfish-*
     done
   done
+  # no signal, and no message can be written: the installation is completed,
+  # and no message is in a file or a name it made (bash 3.2, the /bin/sh of
+  # macOS, writes such text with its next output). The second line holds on
+  # every system: messages are written by lf_put alone
+  gone_start shut
+  wait "$n" && rc=0 || rc=$?
+  truth "[$SH] output gone (shut), no signal: exit $rc (wanted 0), installed, and no message in what it wrote" \
+    "$([ "$rc" = 0 ] && [ "$(cat "$H/$SHARE/client/current")" = "$V" ] && [ "$(sed -n 1p "$H/.local/bin/lanternfish-quickstart")" = '#!/bin/sh' ] \
+      && named && notry && clean && ! grep -rqF 'lanternfish-install: ' "$H" && [ -z "$(find "$H" -name '*lanternfish-install:*')" ]; echo $?)"
+  truth "[$SH] ... every message goes through lf_put" \
+    "$(! grep -nE "(printf|echo) ['\"]?lanternfish-install:" "$TMP/s/good.sh" >&2; echo $?)"
   # no signal, the reader of the output ends (install.sh | head): it ends at
   # its next message, as any program does, and leaves nothing half done
   gone_start pipe FD_HOLD=ask
