@@ -47,7 +47,7 @@ LEAVE = {
 SCRIPTS = {
     "ops/install/clean-machine-test.sh": "",
     "ops/install/install-test.sh": "",
-    "ops/quickstart/quickstart-test.sh": "",
+    "ops/quickstart/quickstart-test.sh": "docs",  # its messages name the guide only where it is
     "ops/quickstart/smoke-guard-test.sh": "",
     "ops/quickstart/smoke-refusal-test.sh": "",
     "scripts/cloud-setup-test.sh": "",
@@ -161,7 +161,7 @@ class Plan:
         (gate / "results" / passed).write_text("GATE PASS x [full: --full was given]\n")
         files = " ".join(f for f in tracked("eval", "ops", "scripts") if TEST_FILE.fullmatch(os.path.basename(f)))
         (gate / "proof" / passed).write_text(
-            "tree=%s\ngate=%s\nbase=main\nbase_tip=x\nlint=1\ntests=--workspace\nscripts=%s\nslow=\nallowed=\nend=1\n" 
+            "tree=%s\ngate=%s\nbase=main\nbase_tip=x\nlint=1\ntests=--workspace\nscripts=%s\nslow=\nallowed=\nend=1\n"
             % (passed, git("rev-parse", "HEAD:scripts/gate.sh", cwd=self.tree).strip(), files))
         self.git("branch", "-f", "before", "main")
         self.git("checkout", "-q", "main")

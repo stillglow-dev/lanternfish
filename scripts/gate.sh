@@ -410,7 +410,7 @@ docs_recheck() {
   for f in lanternfish-client lanternfish-daemon; do
     [ ! -f "crates/$f/Cargo.toml" ] || TEST_ARGS="$TEST_ARGS${TEST_ARGS:+ }-p $f"
   done
-  for f in scripts/release-finish-test.sh scripts/release-manifest-test.sh scripts/release-test.sh; do
+  for f in ops/quickstart/quickstart-test.sh scripts/release-finish-test.sh scripts/release-manifest-test.sh scripts/release-test.sh; do
     [ ! -f "$f" ] || SCRIPT_TESTS="$SCRIPT_TESTS${SCRIPT_TESTS:+ }$f"
   done
   if [ "$RUNNER" = nextest ]; then
@@ -589,7 +589,7 @@ READERS = {
     "crates/*/Cargo.toml": {"lanternfish-index"},
 }
 SCRIPT_READERS = {
-    "docs": ("scripts/release-finish-test.sh", "scripts/release-manifest-test.sh", "scripts/release-test.sh"),
+    "docs": ("ops/quickstart/quickstart-test.sh", "scripts/release-finish-test.sh", "scripts/release-manifest-test.sh", "scripts/release-test.sh"),
     "crates": ("scripts/gate-scripts-test.sh", "scripts/gate-test.sh", "scripts/macos-tests-test.sh",
                "scripts/test_gate_readers.py"),
 }
@@ -2039,6 +2039,42 @@ for f in sorted(filter(None, out("git", "ls-files", "-z").split("\0"))):
     elif f not in sources and any(
             f.startswith(c + "/" if c else "") and PROGRAM.fullmatch(f[len(c) + 1 if c else 0:]) for c in crates):
         print("  not run: %s is no program of its crate" % f)
+
+# ---- what looks like a test and is none that the gate runs
+LOOKS = re.compile(r"(test|tests?[-_.].*|.*[-_]test)\.(sh|bash|zsh|py)")
+RUNS = re.compile(r"(eval|ops|scripts)/(.*/)?(test_[^/]*\.py|test-[^/]*\.sh|[^/]*-test\.sh)")
+for f in sorted(filter(None, out("git", "ls-files", "-z").split("\0"))):
+    if not LOOKS.fullmatch(os.path.basename(f)):
+        continue
+    if not RUNS.fullmatch(f):
+        refuse("%s looks like a test and is not run: only test_*.py, test-*.sh and *-test.sh under eval/, ops/ and "
+               "scripts/ are" % f)
+    elif f.endswith(".py") and os.path.isfile(f):
+        with open(f, encoding="utf-8", errors="replace") as text:
+            text = text.read()
+        if re.search(r"^\s*(async\s+)?def test|\bTestCase\b", text, re.M) and not re.search(
+                r"^if __name__ == |^unittest\.main\(", text, re.M):
+            refuse("%s has tests and does not run them when it is started: it needs unittest.main()" % f)
+
+# ---- what lies outside the commit
+def outside(path):
+    return os.path.commonpath([os.path.realpath(path), here]) != here
+
+
+for line in filter(None, out("git", "ls-files", "-s", "-z").split("\0")):
+    mode, f = line.split(" ", 1)[0], line.split("\t", 1)[1]
+    if mode == "120000" and outside(f):
+        refuse("%s is a link to %s, outside the commit" % (f, os.readlink(f)))
+for p in meta["packages"]:
+    for d in p["dependencies"]:
+        if d.get("path") and outside(d["path"]):
+            refuse("%s takes %s from %s, outside the commit" % (p["name"], d["name"], d["path"]))
+with open("Cargo.toml", encoding="utf-8") as text:
+    replaced = re.search(r"\b(patch|replace)\b", text.read())
+if replaced:  # what stands in for a dependency is only in the whole list
+    for p in json.loads(out("cargo", "metadata", "--locked", "--format-version", "1"))["packages"]:
+        if p["source"] is None and outside(p["manifest_path"]):
+            refuse("%s is that of %s, outside the commit" % (p["name"], p["manifest_path"]))
 
 # ---- what the caller tells the tests themselves
 told = [v for v in sorted(os.environ) if v.startswith("LANTERNFISH_") and v[12:] not in (

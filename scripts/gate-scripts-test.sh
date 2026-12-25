@@ -1626,6 +1626,35 @@ part_config() {
   printf '[package]\nname = "r"\nversion = "0.0.0"\nedition = "2021"\nworkspace = "crates"\n' >Cargo.toml
   printf '[workspace]\nmembers = ["..", "a", "b"]\n' >crates/Cargo.toml && mkdir src && : >src/lib.rs
   config "a workspace that is not the commit's" refused "refused: the workspace is that of "
+
+  # what looks like a test and is not run
+  for v in scripts/test_b.sh scripts/b_test.sh scripts/b_test.py scripts/test-b.py scripts/test.sh ops/x/tests.b.sh \
+    docs/b-test.sh crates/a/test_b.py b-test.sh; do
+    mkdir -p "$(dirname "$v")" && echo 'exit 1' >"$v"
+    config "$v" refused "refused: $v looks like a test and is not run"
+  done
+  mkdir -p ops/x scripts && echo 'exit 1' | tee ops/x/b-test.sh scripts/test-b.sh scripts/tests-of.txt scripts/macos-tests.sh >scripts/latest.sh
+  config "test files that are run, and names that are no test's" passes ""
+  mkdir -p scripts && printf 'import unittest\nclass T(unittest.TestCase):\n    def test_a(self): self.fail()\n' >scripts/test_b.py
+  config "a test_*.py that does not run its tests" refused "refused: scripts/test_b.py has tests and does not run them"
+  mkdir -p scripts && printf 'import unittest\nclass T(unittest.TestCase):\n    def test_a(self): self.fail()\nif __name__ == "__main__":\n    unittest.main()\n' >scripts/test_b.py
+  config "... and one that does" passes ""
+
+  # what lies outside the commit
+  mkdir "$TMP/out-there" && printf '[package]\nname = "c"\nversion = "0.0.0"\nedition = "2021"\n' >"$TMP/out-there/Cargo.toml"
+  mkdir "$TMP/out-there/src" && : >"$TMP/out-there/src/lib.rs"
+  ln -s ../../../../out-there/src/lib.rs crates/a/src/far.rs
+  config "a link that leaves the commit" refused "refused: crates/a/src/far.rs is a link to .*, outside the commit"
+  ln -s lib.rs crates/a/src/near.rs
+  config "a link that stays in it" passes ""
+  printf '[dependencies]\nc = { path = "../../../out-there" }\n' >>crates/a/Cargo.toml
+  config "a crate from outside the commit" refused "refused: a takes c from .*, outside the commit"
+  printf '[dependencies]\nc = "0.0.0"\n' >>crates/a/Cargo.toml
+  printf '[patch.crates-io]\nc = { path = "../out-there" }\n' >>Cargo.toml
+  cargo generate-lockfile --offline 2>"$TMP/out"
+  truth "(a lock file with a crate in place of another)" "$?" "$(cat "$TMP/out")"
+  config "a crate from outside in place of another" refused "refused: c is that of .*, outside the commit"
+
   export LANTERNFISH_FUZZ_CASES=1
   config "a setting of the caller's for the tests" passes "note: the caller sets, for the tests, .*LANTERNFISH_FUZZ_CASES"
   unset LANTERNFISH_FUZZ_CASES
