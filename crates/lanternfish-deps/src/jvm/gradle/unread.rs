@@ -881,6 +881,7 @@ fn distinct(list: &mut Vec<FromRoot<'_>>) {
     static ALL: Spread = Spread {
         with_self: false,
         excl: Vec::new(),
+        open: true,
     };
     let mut filters = 0usize;
     let mut scripts = 0usize;

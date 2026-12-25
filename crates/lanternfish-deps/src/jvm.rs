@@ -388,6 +388,7 @@ pub(crate) fn dep(
     provenance: Provenance,
 ) -> Dependency {
     Dependency {
+        use_unknown: false,
         published: None,
         module,
         coordinate,

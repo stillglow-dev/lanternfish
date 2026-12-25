@@ -690,6 +690,8 @@ struct Spread {
     with_self: bool,
     /// Projects a `configure(... .filter { ... })` predicate rules out.
     excl: Vec<Excl>,
+    /// Something else, which is not read, can rule out more of them.
+    open: bool,
 }
 
 /// The cross-project block a dependency sits in, when its target set is
@@ -711,10 +713,43 @@ fn spread_of(blocks: &[Block]) -> Option<Spread> {
         "subprojects" => false,
         _ => return None,
     };
+    let (excl, open) = filter_exclusions(&b.head);
     Some(Spread {
         with_self,
-        excl: filter_exclusions(&b.head),
+        excl,
+        open,
     })
+}
+
+impl Spread {
+    /// The projects of the block around, for what publishes them. Of a block
+    /// that is not read, any of them may be left out.
+    fn publishing(blocks: &[Block]) -> Spread {
+        spread_of(blocks).unwrap_or(Spread {
+            with_self: false,
+            excl: Vec::new(),
+            open: true,
+        })
+    }
+
+    /// Every project, whatever else is said.
+    fn is_all(&self) -> bool {
+        self.excl.is_empty() && !self.open
+    }
+
+    /// One spread for two blocks: that of all projects, or one that may
+    /// leave any of them out.
+    fn or(self, other: Spread) -> Spread {
+        match (self.is_all(), other.is_all()) {
+            (true, _) => self,
+            (_, true) => other,
+            _ => Spread {
+                excl: Vec::new(),
+                open: true,
+                ..self
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -782,8 +817,9 @@ struct Facts {
     /// Plugins applied inside `allprojects {}` / `subprojects {}` /
     /// `configure(...) {}`.
     all_applied: Vec<String>,
-    /// A publishing block inside `allprojects {}` / `subprojects {}`.
-    all_publishing: bool,
+    /// The projects of the publishing blocks inside `allprojects {}` /
+    /// `subprojects {}` / `configure(...) {}`.
+    all_publishing: Option<Spread>,
     /// A publishing block outside any `if` / `else` / `when` branch.
     uncond_publishing_block: bool,
     /// The condition of a publishing block inside a branch.
@@ -793,7 +829,7 @@ struct Facts {
     cond_applied: Vec<(String, String)>,
     /// Every `all_applied` plugin with the exclusions of its
     /// `configure(subprojects.filter { ... })` predicate (empty: none).
-    all_applied_filters: Vec<(String, Vec<Excl>)>,
+    all_applied_filters: Vec<(String, Spread)>,
     // Settings only.
     root_name: Option<Val>,
     /// Line of the `rootProject.name = ...` assignment.
@@ -866,6 +902,8 @@ enum Excl {
     /// `!s.contains(it.name)` / `it.name !in s`, with `s` a literal set of
     /// build-logic Kotlin.
     Set(String),
+    /// `subprojects - project(":x")`.
+    Path(String),
 }
 
 /// Plugins that publish a project's artifacts.
@@ -1061,19 +1099,41 @@ fn branch_cond(blocks: &[Block]) -> Option<String> {
         })
 }
 
-/// The exclusions of a `configure(<x>.filter { <predicate> })` head. Only
-/// a top-level conjunction is read; any `||` makes the filter opaque (no
+/// The projects that `subprojects - project(":x")` takes out, when the head is
+/// this and nothing else.
+fn without(head: &[Tok]) -> Option<Vec<Excl>> {
+    let rest = head.get(1..).filter(|r| !r.is_empty())?;
+    let one = |t: &[Tok]| match t {
+        [minus, project, open, path, close]
+            if minus.is_p('-') && project.is_id("project") && open.is_p('(') && close.is_p(')') =>
+        {
+            let path = plain_str(path)?;
+            Some(Excl::Path(format!(":{}", path.trim_start_matches(':'))))
+        }
+        _ => None,
+    };
+    rest.chunks(5).map(one).collect()
+}
+
+/// The exclusions of a `configure(<x>.filter { <predicate> })` head, and
+/// whether it has anything else that can leave a project out. Only a
+/// top-level conjunction is read; any `||` makes the filter opaque (no
 /// exclusions).
-fn filter_exclusions(head: &[Tok]) -> Vec<Excl> {
+fn filter_exclusions(head: &[Tok]) -> (Vec<Excl>, bool) {
     // What is behind the cap can be an `||`.
     if head.len() >= MAX_HEAD_TOKS {
-        return Vec::new();
+        return (Vec::new(), true);
     }
+    if let Some(out) = without(head) {
+        return (out, false);
+    }
+    // `configure(subprojects)`, `subprojects { ... }`.
+    let mut open = head.len() > 1;
     let Some(f) = head
         .windows(2)
         .position(|w| w[0].is_id("filter") && w[1].is_p('{'))
     else {
-        return Vec::new();
+        return (Vec::new(), open);
     };
     let body = &head[f + 2..];
     let mut depth = 0usize;
@@ -1091,9 +1151,11 @@ fn filter_exclusions(head: &[Tok]) -> Vec<Excl> {
             depth -= 1;
         }
     }
+    // `subprojects.filter { ... }` is all of it.
+    open = f != 2 || !head[1].is_p('.') || end + 1 != body.len();
     let body = &body[..end];
     if body.windows(2).any(|w| w[0].is_p('|') && w[1].is_p('|')) {
-        return Vec::new();
+        return (Vec::new(), true);
     }
     let is_name =
         |t: &[Tok]| matches!(t, [a, d, n] if a.is_id("it") && d.is_p('.') && n.is_id("name"));
@@ -1131,12 +1193,14 @@ fn filter_exclusions(head: &[Tok]) -> Vec<Excl> {
                     out.push(Excl::Name(lit));
                 } else if v.kind == Kind::Ident {
                     out.push(Excl::NameRef(v.text.clone()));
+                } else {
+                    open = true;
                 }
             }
-            _ => {}
+            _ => open = true,
         }
     }
-    out
+    (out, open)
 }
 
 /// Literal name sets and string constants of a build-logic Kotlin file:
@@ -1195,7 +1259,7 @@ fn scan_name_sets(src: &str, max_nesting: usize) -> NameSets {
         else {
             continue;
         };
-        let elems: Vec<Tok> = toks
+        let mut elems: Vec<Tok> = toks
             .get(i + 5..close)
             .unwrap_or(&[])
             .iter()
@@ -1207,6 +1271,9 @@ fn scan_name_sets(src: &str, max_nesting: usize) -> NameSets {
             .iter()
             .all(|t| plain_str(t).is_some() || t.kind == Kind::Ident)
         {
+            // `setOf("a") + others`: an element that no constant gives.
+            let rest = logical_end(&toks, &m, close, false) > close + 1;
+            elems.extend(toks.get(close + 1).filter(|_| rest).cloned());
             sets.entry(n.text.clone()).or_insert(elems);
         }
     }
@@ -1383,6 +1450,7 @@ impl Scanner<'_> {
             On::Spread(Spread {
                 with_self,
                 excl: Vec::new(),
+                open: false,
             })
         };
         let project = |t: Option<&Tok>| match t {
@@ -1497,7 +1565,11 @@ impl Scanner<'_> {
                         if blocks.iter().any(|x| {
                             matches!(x.name.as_str(), "allprojects" | "subprojects" | "configure")
                         }) {
-                            self.f.all_publishing = true;
+                            let of = Spread::publishing(&blocks);
+                            self.f.all_publishing = Some(match self.f.all_publishing.take() {
+                                Some(had) => had.or(of),
+                                None => of,
+                            });
                         }
                     }
                     blocks.push(b);
@@ -1699,18 +1771,13 @@ impl Scanner<'_> {
             }
             // `configure(subprojects.filter { ... }) {}` applies to all
             // subprojects except those its predicate visibly rules out (a
-            // literal name or a literal name set); the rest of the filter
-            // is not evaluated.
+            // literal name or a literal name set); what is not read of the
+            // filter makes it a condition.
             if any("allprojects") || any("subprojects") || any("configure") {
-                let excl = blocks
-                    .iter()
-                    .rev()
-                    .find(|b| b.name == "configure")
-                    .map(|b| filter_exclusions(&b.head))
-                    .unwrap_or_default();
+                let of = Spread::publishing(blocks);
                 self.f
                     .all_applied_filters
-                    .extend(added.iter().map(|id| (id.clone(), excl.clone())));
+                    .extend(added.iter().map(|id| (id.clone(), of.clone())));
                 self.f.all_applied.extend(added);
             }
             return end;
@@ -3132,6 +3199,8 @@ struct Gradle<'a> {
     name_rules: HashMap<String, NameRule>,
     /// Build-logic literal name sets (`val unpublished = setOf(...)`).
     name_sets: HashMap<String, HashSet<String>>,
+    /// Those with an element that is not known.
+    open_sets: HashSet<String>,
     /// Build-logic string constants (`val testUtilsModule = "test-utils"`).
     consts: HashMap<String, String>,
     /// Top-level build-logic string constants, visible to build scripts as
@@ -3179,6 +3248,10 @@ struct Coord {
     /// The group can be another one.
     unsure: bool,
 }
+
+/// Why a row is not certain when a filter of the projects that is not read, or
+/// one that goes by a name that is not known, can leave its project out.
+const BY_FILTER: &str = "needs evaluation: a filter of the projects decides it";
 
 /// Why the version that the variable `name` gives needs evaluation.
 fn another_version(name: String) -> String {
@@ -4268,11 +4341,19 @@ impl<'a> Gradle<'a> {
             .and_then(|r| self.scripts.get(r.script))
             .map(|s| &s.facts)
         {
-            if rf.all_publishing {
-                paths.push(None);
+            // What a filter decides is under a condition that is not read.
+            let by_filter = |sp: &Spread| {
+                self.may_exclude(p, sp)
+                    .then(|| "the filter of the projects".to_string())
+            };
+            if let Some(sp) = &rf.all_publishing {
+                match self.excluded(p, &sp.excl) {
+                    Some(why) => filtered.push(why),
+                    None => paths.push(by_filter(sp)),
+                }
             }
-            for (id, excl) in &rf.all_applied_filters {
-                if let Some(why) = self.excluded(p, excl) {
+            for (id, sp) in &rf.all_applied_filters {
+                if let Some(why) = self.excluded(p, &sp.excl) {
                     filtered.push(why);
                     continue;
                 }
@@ -4280,7 +4361,8 @@ impl<'a> Gradle<'a> {
                     .cond_applied
                     .iter()
                     .find(|(c, _)| c == id)
-                    .map(|(_, c)| c.clone());
+                    .map(|(_, c)| c.clone())
+                    .or_else(|| by_filter(sp));
                 if PUBLISH_PLUGINS.contains(&id.as_str()) {
                     paths.push(cond.clone());
                 }
@@ -4450,6 +4532,11 @@ impl<'a> Gradle<'a> {
                         "excluded from the publishing `configure(subprojects.filter {{ ... }})` by `{r}`"
                     ));
                 }
+                Excl::Path(path) if *path == p.path => {
+                    return Some(format!(
+                        "taken out by `- project({path:?})` of the publishing `configure(...)`"
+                    ));
+                }
                 Excl::Set(set) => {
                     let hit = self
                         .name_sets
@@ -4466,6 +4553,18 @@ impl<'a> Gradle<'a> {
             }
         }
         None
+    }
+
+    /// Whether a block for the projects `sp`, which do not [exclude](Self::excluded)
+    /// `p`, may leave it out all the same.
+    fn may_exclude(&self, p: &Project, sp: &Spread) -> bool {
+        let known = |e: &Excl| match e {
+            Excl::Name(_) | Excl::Path(_) => true,
+            Excl::NameRef(r) => self.consts.contains_key(r),
+            Excl::Set(s) => self.name_sets.contains_key(s) && !self.open_sets.contains(s),
+        };
+        let named = p.placed == Placed::Known && sp.excl.iter().all(known);
+        sp.open || !(sp.excl.is_empty() || named)
     }
 
     /// Settle a branch condition for `p`: `project.isX` / `isX` / `X` where
@@ -4846,6 +4945,7 @@ fn load<'a>(
         included: Vec::new(),
         name_rules: HashMap::new(),
         name_sets: HashMap::new(),
+        open_sets: HashSet::new(),
         consts: HashMap::new(),
         top_consts: HashMap::new(),
         budget: std::cell::Cell::new(EXPANSION_BUDGET),
@@ -5027,10 +5127,12 @@ fn load<'a>(
     }
     // The elements of a name set that are constants, by their value.
     for (set, elems) in name_sets {
-        let names = elems
-            .iter()
-            .filter_map(|t| plain_str(t).or_else(|| g.consts.get(&t.text).cloned()));
-        g.name_sets.insert(set, names.collect());
+        let value = |t: &Tok| plain_str(t).or_else(|| g.consts.get(&t.text).cloned());
+        let names: HashSet<String> = elems.iter().filter_map(value).collect();
+        if elems.iter().any(|t| value(t).is_none()) {
+            g.open_sets.insert(set.clone());
+        }
+        g.name_sets.insert(set, names);
     }
 
     // Projects.
@@ -5457,6 +5559,8 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 .map(|(root, i)| (root.as_str(), *i)),
         )
         .collect();
+    // The declarations that are noted as ones that a filter decides.
+    let mut by_filter: HashSet<(usize, usize, String)> = HashSet::new();
     for p in &g.projects {
         let (Some(module), Some(sc)) = (p.module, g.scripts.get(p.script)) else {
             continue;
@@ -5500,6 +5604,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                     &published,
                     &by_coord,
                     None,
+                    false,
                 )
             };
             if let Some(chain) = &u.alias {
@@ -5574,15 +5679,17 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
         let mut sources: Vec<(usize, &Script<'_>)> = vec![(p.script, sc)];
         let conventions = p.conventions.iter();
         sources.extend(conventions.filter_map(|&c| Some((c, g.scripts.get(c)?))));
+        let all = &g;
         let own = sources.iter().flat_map(|&(k, s)| {
             s.facts
                 .deps
                 .iter()
                 .filter(move |d| {
                     !(is_root && s.file.path == sc.file.path)
-                        || d.spread
-                            .as_ref()
-                            .is_none_or(|sp| sp.with_self || !reaches_other(sp))
+                        || d.spread.as_ref().is_none_or(|sp| {
+                            let own = sp.with_self && all.excluded(p, &sp.excl).is_none();
+                            own || !reaches_other(sp)
+                        })
                 })
                 .map(move |d| (d, s.file, k))
         });
@@ -5638,6 +5745,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                     g.interpret(p, a, scope, 0, &mut ns, &mut notes);
                 }
             }
+            let filtered = d.spread.as_ref().is_some_and(|sp| g.may_exclude(p, sp));
             for (n, _) in &mut ns {
                 if let (Notation::Coord { version, .. }, Some(rich)) = (&mut *n, &d.rich) {
                     *version = Some(match rich {
@@ -5651,18 +5759,25 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                         },
                     });
                 }
-                // The filter of the block goes by the name of the project.
-                let filtered = d.spread.as_ref().is_some_and(|s| !s.excl.is_empty());
-                if let (
+                if !filtered {
+                    continue;
+                }
+                // A row that says itself that it is not certain, or a note.
+                match n {
                     Notation::Coord {
                         version: Some(v), ..
-                    },
-                    true,
-                ) = (n, filtered)
-                    && p.placed != Placed::Known
-                {
-                    let why = "version needs evaluation: the project is not known";
-                    v.reason.get_or_insert_with(|| why.into());
+                    } => {
+                        let why = format!("whether it is used here {BY_FILTER}");
+                        v.reason.get_or_insert(why);
+                    }
+                    Notation::Coord { raw, .. } | Notation::Project { raw, .. } => {
+                        if by_filter.insert((k, d.at, raw.clone())) {
+                            notes.push((
+                                DiagCode::UnevaluatedExpression,
+                                format!("whether {raw} is used here {BY_FILTER}"),
+                            ));
+                        }
+                    }
                 }
             }
             if unsure.is_none() && ns.iter().any(|(n, _)| n.unsure()) {
@@ -5690,10 +5805,19 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                     super::gradle_published::row_verdict(pre, &own_shape, &d.config, d.line)
                 }
             };
+            // What a filter decides is not settled for the artifact either.
+            let verdict = verdict.map(|v| match filtered {
+                true => {
+                    Published::unchecked(crate::model::published_why::CONVENTION_PLUGIN, Vec::new())
+                }
+                false => v,
+            });
             for (n, s) in ns {
                 // Platform rows keep today's verdict (`not_computed`).
                 let v = verdict.clone().filter(|_| s != Scope::Import);
-                emit(out, &g, module, &n, s, f, d.line, &published, &by_coord, v);
+                emit(
+                    out, &g, module, &n, s, f, d.line, &published, &by_coord, v, filtered,
+                );
             }
         }
         g.from.replace((None, Vec::new(), None));
@@ -5776,6 +5900,7 @@ fn emit(
     published: &HashMap<usize, Coordinate>,
     by_coord: &HashMap<Coordinate, ModuleIdx>,
     verdict: Option<Published>,
+    use_unknown: bool,
 ) {
     match n {
         Notation::Coord {
@@ -5844,6 +5969,7 @@ fn emit(
                 at(f, line),
             );
             d.published = verdict;
+            d.use_unknown = use_unknown;
             out.dependency(d);
         }
         Notation::Project { target, raw, .. } => {
@@ -5882,6 +6008,7 @@ fn emit(
                 at(f, line),
             );
             d.published = verdict;
+            d.use_unknown = use_unknown;
             out.dependency(d);
         }
     }

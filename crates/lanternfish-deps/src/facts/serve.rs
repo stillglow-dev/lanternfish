@@ -140,6 +140,9 @@ pub struct ResolvedOut {
     rules: Rules,
 }
 
+/// The note on the version of a dependency that the module may not have.
+pub const USE_UNKNOWN: &str = "use_unknown";
+
 /// How far a `build` value settles which version is installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Settles {
@@ -1113,15 +1116,22 @@ pub fn resolved_versions(
     // Dependency rows with no build fact in their module (bazel, gitlinks,
     // npm transitive lock rows, a graph without facts).
     let mut seen_graph: HashSet<(i64, String, Option<String>)> = HashSet::new();
-    for r in query::dep_rows(
+    let mut graph_rows = query::dep_rows(
         conn,
         "d.ecosystem = ?1 AND d.name = ?2",
         &[&eco.as_str(), &coordinate.name],
-    )? {
+    )?;
+    // Of two alike, the one that is certain stays.
+    graph_rows.sort_by_key(|r| r.use_unknown);
+    for r in graph_rows {
         if with_fact.contains(&r.module_id) || !in_refs(&r.repo, &r.ref_name) {
             continue;
         }
-        let val = graph_value(eco, &r, computed);
+        let mut val = graph_value(eco, &r, computed);
+        if r.use_unknown {
+            val.settles = Settles::Replaced;
+            val.notes.push(USE_UNKNOWN.into());
+        }
         if !seen_graph.insert((r.module_id, r.scope.clone(), val.value.clone())) {
             continue;
         }

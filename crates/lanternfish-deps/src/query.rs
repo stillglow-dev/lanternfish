@@ -177,6 +177,8 @@ pub(crate) struct DepRow {
     pub(crate) line: Option<u32>,
     /// Stored `published_{form,how,why}` (NULL on a v2 graph).
     pub(crate) published: StoredPublished,
+    /// Whether the module has it at all needs evaluation.
+    pub(crate) use_unknown: bool,
 }
 
 const DEP_SELECT: &str =
@@ -196,6 +198,16 @@ fn published_cols(conn: &Connection, alias: &str) -> Result<String> {
         format!("{alias}.published_form, {alias}.published_how, {alias}.published_why")
     } else {
         "NULL, NULL, NULL".to_string()
+    })
+}
+
+/// The column that says whether a row is one of `use_unknown`, or 0 on a graph
+/// without that table.
+fn use_unknown_col(conn: &Connection, alias: &str) -> Result<String> {
+    Ok(if crate::store::has_use_unknown(conn)? {
+        format!("EXISTS (SELECT 1 FROM use_unknown u WHERE u.dependency_id = {alias}.id)")
+    } else {
+        "0".to_string()
     })
 }
 
@@ -379,6 +391,7 @@ fn dep_row(r: &Row<'_>) -> rusqlite::Result<DepRow> {
         line: r.get(22)?,
         module_path: r.get(23)?,
         published: (r.get(24)?, r.get(25)?, r.get(26)?),
+        use_unknown: r.get(27)?,
     })
 }
 
@@ -388,7 +401,8 @@ pub(crate) fn dep_rows(
     p: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<DepRow>> {
     let cols = published_cols(conn, "d")?;
-    let sql = format!("{DEP_SELECT}, {cols} {DEP_FROM} WHERE {where_sql} ORDER BY d.id");
+    let unknown = use_unknown_col(conn, "d")?;
+    let sql = format!("{DEP_SELECT}, {cols}, {unknown} {DEP_FROM} WHERE {where_sql} ORDER BY d.id");
     let mut st = conn.prepare(&sql)?;
     let rows = st.query_map(p, dep_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -727,6 +741,10 @@ pub struct EdgeOut {
     /// Why.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compat_note: Option<String>,
+    /// Whether the module has this dependency at all needs evaluation: the
+    /// build decides it in a way that is not read. Not a use for certain.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub use_unknown: bool,
     /// With a version filter: no fact could be compared to the range.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub version_unknown: bool,
@@ -911,6 +929,7 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
             resolution,
             compat,
             compat_note,
+            use_unknown: g.iter().all(|r| r.use_unknown),
             version_unknown: false,
             published_form: published.as_ref().map(|p| p.form.clone()),
             published_how: published.as_ref().and_then(|p| p.how.clone()),
@@ -1117,12 +1136,12 @@ pub fn dependents(
                 None => version_match(eco, range, &e, computed),
             };
             match m {
-                Some(true) => {}
+                Some(true) if !e.use_unknown => {}
                 Some(false) => {
                     hidden.filtered += 1;
                     continue;
                 }
-                None => e.version_unknown = true,
+                _ => e.version_unknown = true,
             }
         }
         kept.push(e);
@@ -1907,6 +1926,10 @@ pub struct HopOut {
     /// consumer gets does not pass the declaring module on).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link_exposure: Option<String>,
+    /// Whether `from` has this dependency at all needs evaluation
+    /// ([`EdgeOut::use_unknown`]), or one of those that `link` goes through.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub use_unknown: bool,
     /// The statically resolved `build` version of this hop's dependency
     /// ([`EdgeOut::resolved`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1935,6 +1958,10 @@ pub struct ImpactOut {
     pub edges: usize,
     /// Some hop of the witness path went through an ambiguous coordinate.
     pub via_ambiguous: bool,
+    /// Some hop of the witness path is not a use for certain
+    /// ([`HopOut::use_unknown`]): neither is this dependent.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub use_unknown: bool,
     /// One witness path, from this repo down to the changed repo.
     pub path: Vec<HopOut>,
     /// The worst published form along `path` (differs < unchecked <
@@ -2012,6 +2039,7 @@ struct Edge {
     published: Option<PubVerdict>,
     /// The dependency row.
     dep_id: i64,
+    use_unknown: bool,
 }
 
 /// Deepest `impact` traversal honoured; larger requests are clamped.
@@ -2038,11 +2066,12 @@ pub fn impact(
     let max_depth = max_depth.min(MAX_IMPACT_DEPTH);
     let scope_names: Vec<String> = scopes.iter().map(crate::store::kebab).collect();
     let cols = published_cols(conn, "d")?;
+    let unknown = use_unknown_col(conn, "d")?;
     let mut st = conn.prepare(&format!(
         "SELECT e.src_repo, e.dst_repo, e.scope, e.role, e.lock_only, e.via_ambiguous,
                 d.ecosystem, d.name, s.ref_name, d.path, d.line, d.id,
                 d.module_id, CASE WHEN e.via_ambiguous = 0 THEN d.res_module_id END,
-                {cols}
+                {cols}, {unknown}
            FROM repo_edge e JOIN dependency d ON d.id = e.dependency_id
            JOIN snapshot s ON s.id = d.snapshot_id"
     ))?;
@@ -2070,6 +2099,7 @@ pub fn impact(
                 r.get::<_, Option<String>>(15)?,
                 r.get::<_, Option<String>>(16)?,
             ),
+            r.get::<_, bool>(17)?,
         ))
     })? {
         let (
@@ -2088,6 +2118,7 @@ pub fn impact(
             src_module,
             dst_module,
             stored,
+            use_unknown,
         ) = r?;
         if lock_only
             || src == dst
@@ -2125,9 +2156,10 @@ pub fn impact(
             dst_module,
             published,
             dep_id,
+            use_unknown,
         });
     }
-    // Deterministic witness choice: best scope, then an unambiguous fact,
+    // Deterministic witness choice: a use for certain, best scope, then an unambiguous fact,
     // then the strongest exposure and form (parallel rows of one scope, e.g.
     // Gradle `api` and `implementation` of one coordinate: the dependency is
     // published as the strongest of them, so the strongest is a witness),
@@ -2144,6 +2176,7 @@ pub fn impact(
         v.sort_by(|a, b| {
             a.src
                 .cmp(&b.src)
+                .then_with(|| a.use_unknown.cmp(&b.use_unknown))
                 .then_with(|| scope_rank(&a.scope).cmp(&scope_rank(&b.scope)))
                 .then_with(|| a.via_ambiguous.cmp(&b.via_ambiguous))
                 .then_with(|| witness_form(b).cmp(&witness_form(a)))
@@ -2254,6 +2287,7 @@ pub fn impact(
                             exposure: exposure.into(),
                             exposure_note: exposure_note.map(str::to_string),
                             link_exposure: None,
+                            use_unknown: e.use_unknown,
                             resolved: None,
                         },
                     ));
@@ -2272,13 +2306,22 @@ pub fn impact(
                 hop.resolved = crate::facts::serve::edge_resolved(conn, e.dep_id, vis)?;
                 if k > 0 {
                     let prev = hops[k - 1].0;
-                    let (link, link_form, link_exposure) =
-                        link_of(conn, prev.dst_module, e, &scope_names, vis)?;
+                    // Over uses that are certain, when they reach it.
+                    let link = |all| link_of(conn, prev.dst_module, e, &scope_names, vis, all);
+                    let mut found = link(false)?;
+                    if found.0 == "unlinked" && crate::store::has_use_unknown(conn)? {
+                        found = link(true)?;
+                        hop.use_unknown |= found.0 != "unlinked";
+                    }
+                    let (link, link_form, link_exposure) = found;
                     hop.link = Some(link.into());
                     hop.link_form = link_form;
                     hop.link_exposure = link_exposure;
                 }
                 let mut rank = hop.published_form.as_deref().map_or(1, form_rank);
+                if hop.use_unknown {
+                    rank = rank.min(1);
+                }
                 match (hop.link.as_deref(), hop.link_form.as_deref()) {
                     (Some("unlinked"), _) => rank = rank.min(1),
                     (Some("internal"), Some(f)) => rank = rank.min(form_rank(f)),
@@ -2297,6 +2340,7 @@ pub fn impact(
                 depth,
                 edges,
                 via_ambiguous: amb,
+                use_unknown: path.iter().any(|h| h.use_unknown),
                 path,
                 path_form: ["differs", "unchecked", "confirmed"][worst as usize].into(),
                 path_form_counts: counts,
@@ -2376,12 +2420,14 @@ fn visible_candidate_module(
 /// with the best form an internal path reaches `e`'s declaring module with,
 /// or `unlinked`. Internal edges are same-snapshot `internal-resolved` rows
 /// in the followed `scopes`, never pins; their forms are masked for `vis`.
+/// Rows whose use is not known count only with `all`.
 fn link_of(
     conn: &Connection,
     publisher: Option<i64>,
     e: &Edge,
     scopes: &[String],
     vis: &Visible,
+    all: bool,
 ) -> Result<(&'static str, Option<String>, Option<String>)> {
     let Some(start) = publisher else {
         return Ok(("unlinked", None, None));
@@ -2390,12 +2436,14 @@ fn link_of(
         return Ok(("same_module", None, None));
     }
     let cols = published_cols(conn, "d")?;
+    let unknown = use_unknown_col(conn, "d")?;
     let mut st = conn.prepare_cached(&format!(
         "SELECT d.id, d.res_module_id, d.scope, {cols}, d.ecosystem
            FROM dependency d
           WHERE d.module_id = ?1 AND d.res_kind = 'internal-resolved' AND d.lock_only = 0
             AND d.res_module_id IS NOT NULL AND d.snapshot_id =
-                (SELECT snapshot_id FROM module WHERE id = ?1)"
+                (SELECT snapshot_id FROM module WHERE id = ?1)
+            AND (?2 OR NOT {unknown})"
     ))?;
     // Max-min search: the best "worst form" any internal path reaches each
     // module with (ranks: differs 0, unchecked 1, confirmed 2).
@@ -2413,7 +2461,7 @@ fn link_of(
         let here = best.get(&m).copied().unwrap_or(0);
         let here_exp = at.get(&m).copied().flatten();
         let rows: Vec<(i64, i64, String, StoredPublished, String)> = st
-            .query_map(params![m], |r| {
+            .query_map(params![m, all], |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
@@ -2518,6 +2566,7 @@ mod tests {
             let line = self.out.dependencies.len() as u32 + 10;
             let coordinate = parse_coordinate(c).unwrap();
             self.out.dependencies.push(Dependency {
+                use_unknown: false,
                 published: None,
                 module: ModuleIdx(m),
                 raw_name: coordinate.name.clone(),

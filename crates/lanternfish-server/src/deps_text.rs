@@ -203,6 +203,9 @@ fn edge(e: &Value, coord: bool) -> String {
     if let Some(r) = e.get("resolved").filter(|r| !r.is_null()) {
         out.push(format!("→ {}", value(r)));
     }
+    if e["use_unknown"] == Value::Bool(true) {
+        out.push("use_unknown".into());
+    }
     if e["version_unknown"] == Value::Bool(true) {
         out.push("version_unknown".into());
     }
@@ -384,6 +387,9 @@ fn hop(h: &Value) -> String {
         s(h, "scope").to_string(),
         s(h, "cite").to_string(),
     ];
+    if h["use_unknown"] == Value::Bool(true) {
+        out.push("use_unknown".into());
+    }
     if let Some(r) = h.get("resolved").filter(|r| !r.is_null()) {
         out.push(format!("→ {}", value(r)));
     }
@@ -431,8 +437,13 @@ fn impact(r: &Value, out: &mut Vec<String>) {
         } else {
             ""
         };
+        let unknown = if x["use_unknown"] == Value::Bool(true) {
+            " use_unknown"
+        } else {
+            ""
+        };
         out.push(format!(
-            "depth {} {} ({} coordinates) path {}{amb}",
+            "depth {} {} ({} coordinates) path {}{amb}{unknown}",
             n(x, "depth"),
             s(x, "repo"),
             n(x, "edges"),

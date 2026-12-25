@@ -2227,6 +2227,167 @@ fun local() { val shadow = "nope" }
     assert_robust(&spec);
 }
 
+/// A filter that is not read is a condition for what publishes a project: one
+/// with the name of a test project is not taken as published by it.
+#[test]
+fn a_filter_that_is_not_read_does_not_publish_a_test_project() {
+    let run = |over: &str, body: &str| -> Vec<String> {
+        let root = format!("allprojects {{ group = \"g\" }}\nconfigure({over}) {{ {body} }}\n");
+        let out = run(&[
+            ("settings.gradle.kts", "include(\"a\", \"it-tests\")\n"),
+            ("build.gradle.kts", &root),
+            ("a/build.gradle.kts", "\n"),
+            ("it-tests/build.gradle.kts", "\n"),
+        ]);
+        pubs(&out).into_iter().map(|p| p.0).collect()
+    };
+    let cases: [(&str, &[&str]); 5] = [
+        ("subprojects", &["g:a", "g:it-tests"]),
+        (
+            "subprojects.filter { it.name != \"x\" }",
+            &["g:a", "g:it-tests"],
+        ),
+        ("subprojects.filter { it.name != \"a\" }", &["g:it-tests"]),
+        ("subprojects.filter { it.name in some }", &["g:a"]),
+        ("some", &["g:a"]),
+    ];
+    for body in ["apply(plugin = \"maven-publish\")", "publishing { }"] {
+        for (over, want) in cases {
+            assert_eq!(run(over, body), want, "{over} {body}");
+        }
+    }
+}
+
+/// How many declarations are noted as ones that a filter decides.
+fn by_filter(out: &ParseOutput) -> usize {
+    let of = |d: &&Diagnostic| d.message.contains("a filter of the projects decides it");
+    out.diagnostics.iter().filter(of).count()
+}
+
+/// A block for the projects that a filter lets through. One that is not read
+/// can leave each of them out, so no row that it gives is certain.
+#[test]
+fn a_row_that_a_filter_decides_is_not_certain() {
+    const PLAIN: &str = "include(\"a\", \"b\")\n";
+    const LOOP: &str = "include(\"a\", \"b\")\nfor (n in all) project(n).projectDir = file(n)\n";
+    let run = |settings: &str, over: &str| -> (usize, usize) {
+        let root = format!(
+            "configure({over}) {{\n    dependencies {{\n        add(\"api\", \"g:v:1\")\n        add(\"api\", \"g:n\")\n        add(\"api\", project(\":b\"))\n    }}\n}}\n"
+        );
+        let out = run(&[
+            ("settings.gradle.kts", settings),
+            ("build.gradle.kts", &root),
+            (
+                "buildSrc/src/main/kotlin/P.kt",
+                "val it_is = \"a\"\nval no = \"x\"\nval has = setOf(\"a\")\nval not = setOf(\"x\", no)\nval part = setOf(\"x\", other())\nval more = setOf(\"x\", gone)\nval sum = setOf(\"x\") + has\n",
+            ),
+            ("a/build.gradle.kts", "\n"),
+            ("b/build.gradle.kts", "\n"),
+        ]);
+        let a = module(&out, "a/build.gradle.kts");
+        let rows: Vec<&Dependency> = out.dependencies.iter().filter(|d| d.module == a).collect();
+        let open = |d: &&&Dependency| d.constraint.as_ref().is_some_and(|c| !c.parsed);
+        let open = rows.iter().filter(open).count();
+        // Each is marked for the tools.
+        let marked = rows.iter().filter(|d| d.use_unknown).count();
+        assert_eq!(marked, 3 * open, "{over}");
+        // The one with a version says it itself, the two others by a note.
+        let notes = by_filter(&out);
+        assert!(
+            [(0, 0), (1, 4)].contains(&(open, notes)) || rows.is_empty(),
+            "{over}: {open} {notes} {:#?}",
+            out.diagnostics
+        );
+        (rows.len(), open)
+    };
+    for (over, plain, by_loop) in [
+        ("subprojects", (3, 0), (3, 0)),
+        ("allprojects", (3, 0), (3, 0)),
+        // These are read; the name of a project counts.
+        ("subprojects.filter { it.name != \"x\" }", (3, 0), (3, 1)),
+        ("subprojects.filter { it.name != \"a\" }", (0, 0), (3, 1)),
+        ("subprojects.filter { it.name != it_is }", (0, 0), (3, 1)),
+        ("subprojects.filter { it.name != no }", (3, 0), (3, 1)),
+        ("subprojects.filter { it.name !in has }", (0, 0), (3, 1)),
+        ("subprojects.filter { it.name !in not }", (3, 0), (3, 1)),
+        (
+            "subprojects.filter { !not.contains(it.name) && it.name != no }",
+            (3, 0),
+            (3, 1),
+        ),
+        // A name or a part of a list that is not known.
+        ("subprojects.filter { it.name != gone }", (3, 1), (3, 1)),
+        ("subprojects.filter { it.name !in gone }", (3, 1), (3, 1)),
+        ("subprojects.filter { it.name !in part }", (3, 1), (3, 1)),
+        ("subprojects.filter { it.name !in more }", (3, 1), (3, 1)),
+        ("subprojects.filter { it.name !in sum }", (3, 1), (3, 1)),
+        // The filter turned round.
+        ("subprojects.filter { it.name == \"x\" }", (3, 1), (3, 1)),
+        ("subprojects.filter { it.name in not }", (3, 1), (3, 1)),
+        (
+            "subprojects.filter { not.contains(it.name) }",
+            (3, 1),
+            (3, 1),
+        ),
+        ("subprojects.filterNot { it.name != \"x\" }", (3, 1), (3, 1)),
+        // Others that are not read.
+        (
+            "subprojects.filter { it.name != \"x\" || q }",
+            (3, 1),
+            (3, 1),
+        ),
+        (
+            "subprojects.filter { it.name != \"x\" && q }",
+            (3, 1),
+            (3, 1),
+        ),
+        ("subprojects.filter { it.path != \":x\" }", (3, 1), (3, 1)),
+        (
+            "subprojects.filter { it.name != \"x\" }.filter { q }",
+            (3, 1),
+            (3, 1),
+        ),
+        (
+            "subprojects.filter { it.name != \"a\" }.filter { q }",
+            (0, 0),
+            (3, 1),
+        ),
+        ("subprojects.findAll { it.name != \"x\" }", (3, 1), (3, 1)),
+        ("subprojects - project(\":x\")", (3, 0), (3, 1)),
+        ("subprojects - project(\":a\")", (0, 0), (3, 1)),
+        (
+            "subprojects - project(\":x\") - project(\"a\")",
+            (0, 0),
+            (3, 1),
+        ),
+        ("subprojects - project(\":$x\")", (3, 1), (3, 1)),
+        ("subprojects - listOf(project(\":a\"))", (3, 1), (3, 1)),
+    ] {
+        assert_eq!(run(PLAIN, over), plain, "{over}");
+        assert_eq!(run(LOOP, over), by_loop, "{over}, by a loop");
+    }
+}
+
+/// `allprojects` has the root too, and a filter counts for it.
+#[test]
+fn a_filter_counts_for_the_root_of_all_projects() {
+    let run = |name: &str| {
+        let root = format!(
+            "configure(allprojects.filter {{ it.name != \"{name}\" }}) {{\n    dependencies {{ add(\"api\", \"g:v:1\") }}\n}}\n"
+        );
+        let out = run(&[
+            (
+                "settings.gradle.kts",
+                "rootProject.name = \"r\"\ninclude(\"a\")\n",
+            ),
+            ("build.gradle.kts", &root),
+            ("a/build.gradle.kts", "\n"),
+        ]);
+        ["build.gradle.kts", "a/build.gradle.kts"].map(|m| deps(&out, m, "g:v").len())
+    };
+    assert_eq!([run("r"), run("a"), run("x")], [[0, 1], [1, 0], [1, 1]]);
+}
+
 #[test]
 fn cross_project_blocks_with_no_reachable_project_stay_on_the_root() {
     let out = run(&[

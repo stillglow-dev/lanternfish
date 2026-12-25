@@ -1653,12 +1653,23 @@ impl Call<'_> {
             .copied()
             .filter(|e| !e.transitive && e.role == "primary" && in_scope(e))
             .collect();
+        // One that the module may not have settles nothing, either way.
+        let (unknown, direct): (Vec<&EdgeOut>, Vec<&EdgeOut>) =
+            direct.into_iter().partition(|e| e.use_unknown);
         let mut held: Option<V> = None;
+        if via != "transitive"
+            && let Some(e) = unknown.first()
+        {
+            held = Some(use_unknown_v(&at, &cs).ev(edge_cites(e)));
+        }
         if via != "transitive" && !direct.is_empty() {
             match direct_verdict(&direct, want, range.as_ref(), &at, &cs) {
                 // No row found is in the range, or has the exposure, but
                 // one that was not read may: a declaration in a file that
                 // gave no module, or (any route) an indirect copy.
+                DirectV::Done(v)
+                    if matches!(v.code, "fact_outside" | "exposure_mismatch")
+                        && !unknown.is_empty() => {}
                 DirectV::Done(v) if matches!(v.code, "fact_outside" | "exposure_mismatch") => {
                     match self.indirect_gap(t, &vis, c.ecosystem, None, via == "any")? {
                         Some(gap) => held = Some(gap.ev(v.evidence)),
@@ -2208,7 +2219,11 @@ impl Call<'_> {
             .iter()
             .filter(|e| !e.transitive && same_coordinate(&e.coordinate, &dc))
             .collect();
-        if let Some(e) = declared.iter().find(|e| e.module == module) {
+        let own = declared.iter().find(|e| e.module == module);
+        if let Some(e) = own.filter(|e| e.use_unknown) {
+            return Ok(use_unknown_v(&at, &ds).ev(edge_cites(e)));
+        }
+        if let Some(e) = own {
             let v = match exposure_meets(&e.exposure, want, true) {
                 Meets::Yes => V::sup("exposed", format!("{ps} passes {ds} on as {}", e.exposure)),
                 Meets::No => V::con(
@@ -2605,6 +2620,13 @@ enum DirectV {
     Hold(V),
 }
 
+fn use_unknown_v(at: &str, cs: &str) -> V {
+    V::unv(
+        "model_incomplete",
+        format!("whether the module of {at} that names {cs} has it needs evaluation"),
+    )
+}
+
 fn direct_verdict(
     direct: &[&EdgeOut],
     want: &str,
@@ -2729,6 +2751,11 @@ fn route_verdict(r: &ImpactOut, cs: &str, at: &str, want: &str, scope: &str) -> 
         )
         .ev([hops[0].cite.clone(), last.cite.clone()])
         .acc(all_cites);
+    }
+    if let Some(h) = hops.iter().find(|h| h.use_unknown) {
+        return use_unknown_v(&h.from, &h.coordinate)
+            .ev([hops[0].cite.clone(), h.cite.clone(), last.cite.clone()])
+            .acc(all_cites);
     }
     if !scope_ok(scope, &hops[0].scope) {
         return V::unv(

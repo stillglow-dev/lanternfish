@@ -3620,3 +3620,195 @@ source = { registry = "https://pypi.org/simple" }
         }
     }
 }
+
+/// Whether a project has what a block declares for the projects that a filter
+/// lets through is not known when the filter is not read. No tool confirms
+/// such a use, that of another project of the build included, and none says
+/// that there is no use. Without the filter each of them does confirm it.
+#[test]
+fn what_an_unread_filter_decides_is_confirmed_by_no_tool() {
+    const PUBLISHES: &str = "plugins { `java-library`; `maven-publish` }\n";
+    let settings = "rootProject.name = \"r\"\ninclude(\"a\", \"b\")\n";
+    let lib = "plugins { `java-library`; `maven-publish` }\ngroup = \"g\"\nversion = \"1\"\n";
+    let root = |over: &str| {
+        format!(
+            "allprojects {{\n    group = \"x\"\n    version = \"1\"\n}}\nconfigure({over}) {{\n    dependencies {{\n        add(\"api\", \"g:v:1\")\n        add(\"api\", project(\":b\"))\n    }}\n}}\n"
+        )
+    };
+    for (over, sure) in [
+        ("subprojects", true),
+        ("subprojects.filter { it.name in listed }", false),
+    ] {
+        let dir = fixture_dir();
+        let root = root(over);
+        let app = [
+            ("settings.gradle.kts", settings),
+            ("build.gradle.kts", root.as_str()),
+            ("a/build.gradle.kts", PUBLISHES),
+            ("b/build.gradle.kts", PUBLISHES),
+        ];
+        let v = [
+            ("settings.gradle.kts", "rootProject.name = \"v\"\n"),
+            ("build.gradle.kts", lib),
+        ];
+        let top = [
+            ("settings.gradle.kts", "rootProject.name = \"top\"\n"),
+            (
+                "build.gradle.kts",
+                "plugins { `java-library` }\ndependencies { api(\"x:a:1\") }\n",
+            ),
+        ];
+        let f = build(
+            &dir,
+            vec![
+                repo(&dir, "x/app", &app),
+                repo(&dir, "x/top", &top),
+                repo(&dir, "x/v", &v),
+            ],
+        );
+        let core = core_on(&f, &f.graph, &["x/app", "x/top", "x/v"], Arm::Deps);
+        let mark = if sure { Value::Null } else { json!(true) };
+
+        // verify_claims.
+        let direct = |c: &str| json!({"coordinate": c, "via": "direct"});
+        let exposes = |c: &str| json!({"publication": "maven:x:a", "dependency": c});
+        for (at, kind, subject) in [
+            ("x/app", "depends_on", direct("maven:g:v")),
+            ("x/app", "depends_on", direct("maven:x:b")),
+            ("x/app", "exposes", exposes("maven:g:v")),
+            ("x/app", "exposes", exposes("maven:x:b")),
+            (
+                "x/top",
+                "depends_on",
+                json!({"coordinate": "maven:g:v", "via": "transitive"}),
+            ),
+        ] {
+            let args = json!({"claims": [{"repo": at, "kind": kind, "subject": subject}]});
+            let a = ask(&core, "verify_claims", args);
+            // What the artifact says of a row of the root script is not
+            // settled in either case, for another reason.
+            let direct = subject["via"] == json!("direct");
+            let want = match sure && direct {
+                true => "supported",
+                false => "unverifiable",
+            };
+            let got = &a["ok"]["results"][0];
+            assert_eq!(got["verdict"], json!(want), "{over} {kind} {subject}: {a}");
+            let said = got.to_string().contains("has it needs evaluation");
+            assert_eq!(said, !sure, "{over} {kind} {subject}: {a}");
+        }
+        // The version of what may not be used is never in a range for certain,
+        // and never outside one.
+        for range in ["[1,2)", "[5,6)"] {
+            let subject = json!({"coordinate": "maven:g:v", "range": range});
+            let args = json!({"claims": [
+                {"repo": "x/app", "kind": "resolved_version_in_range", "subject": subject}
+            ]});
+            let a = ask(&core, "verify_claims", args);
+            let got = &a["ok"]["results"][0]["verdict"];
+            assert_eq!(got, &json!("unverifiable"), "{over} {range}: {a}");
+            if !sure {
+                let args = json!({"coordinate": "maven:g:v", "range": range, "outside": true});
+                let a = ask(&core, "lf_deps_resolved_versions", args);
+                let rows = &a["ok"]["results"]["rows"];
+                assert_eq!(rows["inside"], json!(0), "{a}");
+                assert_eq!(rows["outside"], json!(0), "{a}");
+                assert_ne!(rows["maybe"], json!(0), "{a}");
+            }
+        }
+
+        // The rows are listed with the mark, in the text too.
+        for (c, range) in [
+            ("maven:g:v", None),
+            ("maven:g:v", Some("[1,2)")),
+            ("maven:x:b", None),
+        ] {
+            let mut args = json!({"coordinate": c});
+            if let Some(r) = range {
+                args["version_range"] = json!(r);
+            }
+            let a = ask(&core, "lf_deps_dependents", args);
+            let rows = a["ok"]["results"]["results"].as_array().unwrap();
+            assert!(!rows.is_empty(), "{over} {c}: {a}");
+            for r in rows {
+                assert_eq!(r["use_unknown"], mark, "{over} {c}: {a}");
+                if !sure && range.is_some() {
+                    assert_eq!(r["version_unknown"], json!(true), "{a}");
+                }
+            }
+            assert_eq!(a["text"].to_string().contains("use_unknown"), !sure, "{a}");
+        }
+
+        // So are the repositories that come after such a row.
+        let a = ask(&core, "lf_deps_impact", json!({"repo": "x/v"}));
+        let rows = a["ok"]["results"]["results"].as_array().unwrap();
+        let repos: Vec<&Value> = rows.iter().map(|r| &r["repo"]).collect();
+        assert_eq!(repos, [&json!("x/app"), &json!("x/top")], "{a}");
+        for r in rows {
+            assert_eq!(r["use_unknown"], mark, "{over}: {a}");
+            assert_ne!(r["path_form"], json!("confirmed"), "{over}: {a}");
+        }
+        assert_eq!(a["text"].to_string().contains("use_unknown"), !sure, "{a}");
+    }
+}
+
+/// The same one step further: the block gives the published project another
+/// one of the build, and only that one uses the package.
+#[test]
+fn a_link_inside_a_build_that_a_filter_decides_is_marked() {
+    for (over, sure) in [
+        ("subprojects", true),
+        ("subprojects.filter { it.name in listed }", false),
+    ] {
+        let dir = fixture_dir();
+        let root = format!(
+            "allprojects {{\n    group = \"x\"\n    version = \"1\"\n}}\nconfigure({over}) {{\n    dependencies {{ add(\"api\", project(\":b\")) }}\n}}\n"
+        );
+        let app = [
+            (
+                "settings.gradle.kts",
+                "rootProject.name = \"r\"\ninclude(\"a\", \"b\")\n",
+            ),
+            ("build.gradle.kts", root.as_str()),
+            (
+                "a/build.gradle.kts",
+                "plugins { `java-library`; `maven-publish` }\n",
+            ),
+            (
+                "b/build.gradle.kts",
+                "plugins { `java-library`; `maven-publish` }\ndependencies { api(\"g:v:1\") }\n",
+            ),
+        ];
+        let v = [
+            ("settings.gradle.kts", "rootProject.name = \"v\"\n"),
+            (
+                "build.gradle.kts",
+                "plugins { `java-library`; `maven-publish` }\ngroup = \"g\"\nversion = \"1\"\n",
+            ),
+        ];
+        let top = [
+            ("settings.gradle.kts", "rootProject.name = \"top\"\n"),
+            (
+                "build.gradle.kts",
+                "plugins { `java-library` }\ndependencies { api(\"x:a:1\") }\n",
+            ),
+        ];
+        let f = build(
+            &dir,
+            vec![
+                repo(&dir, "x/app", &app),
+                repo(&dir, "x/top", &top),
+                repo(&dir, "x/v", &v),
+            ],
+        );
+        let core = core_on(&f, &f.graph, &["x/app", "x/top", "x/v"], Arm::Deps);
+        let a = ask(&core, "lf_deps_impact", json!({"repo": "x/v"}));
+        let rows = a["ok"]["results"]["results"].as_array().unwrap();
+        let top = rows.iter().find(|r| r["repo"] == json!("x/top")).unwrap();
+        assert_eq!(top["path"][1]["link"], json!("internal"), "{a}");
+        let mark = if sure { Value::Null } else { json!(true) };
+        assert_eq!(top["use_unknown"], mark, "{over}: {a}");
+        let app = rows.iter().find(|r| r["repo"] == json!("x/app")).unwrap();
+        assert_eq!(app["use_unknown"], Value::Null, "{over}: {a}");
+    }
+}

@@ -106,9 +106,10 @@ use crate::version::{Scheme, Version};
 /// of several Gradle minimums and the rank of forks do not depend on the order
 /// of the input; Python's `===` is checked by the text; and npm refuses a range
 /// that ends above its largest number. That was made beside 7 to 18 and wrote
-/// 6. Raise it with every change of these rules: only facts of the same version
-/// are served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "19";
+/// 6. 33: a row that a filter of the projects may leave out is marked. Raise it
+/// with every change of these rules: only facts of the same version are served
+/// ([`store::build_facts_missing`]).
+pub const RESOLVER_VERSION: &str = "33";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

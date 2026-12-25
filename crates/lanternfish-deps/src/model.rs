@@ -531,6 +531,11 @@ pub struct Dependency {
     /// reach a published artifact (test, dev, build, build-plugin, other).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published: Option<Published>,
+    /// Whether the module has this dependency at all needs evaluation: a
+    /// filter that is not read may leave the module out. No tool takes such a
+    /// row for a use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_unknown: bool,
 }
 
 /// Whether a published artifact keeps a source-declared dependency.
