@@ -1653,12 +1653,14 @@ impl Call<'_> {
             .copied()
             .filter(|e| !e.transitive && e.role == "primary" && in_scope(e))
             .collect();
-        // One that the module may not have settles nothing, either way.
-        let (unknown, direct): (Vec<&EdgeOut>, Vec<&EdgeOut>) =
-            direct.into_iter().partition(|e| e.use_unknown);
+        // One that the module may not have in the scope settles nothing, either
+        // way.
+        let unknown = direct.iter().copied().find(|e| e.some_unknown());
+        let sure = |e: &&EdgeOut| e.sure_scopes().iter().any(|x| scope_ok(scope, x));
+        let direct: Vec<&EdgeOut> = direct.into_iter().filter(sure).collect();
         let mut held: Option<V> = None;
         if via != "transitive"
-            && let Some(e) = unknown.first()
+            && let Some(e) = unknown
         {
             held = Some(use_unknown_v(&at, &cs).ev(edge_cites(e)));
         }
@@ -1669,7 +1671,7 @@ impl Call<'_> {
                 // gave no module, or (any route) an indirect copy.
                 DirectV::Done(v)
                     if matches!(v.code, "fact_outside" | "exposure_mismatch")
-                        && !unknown.is_empty() => {}
+                        && unknown.is_some() => {}
                 DirectV::Done(v) if matches!(v.code, "fact_outside" | "exposure_mismatch") => {
                     match self.indirect_gap(t, &vis, c.ecosystem, None, via == "any")? {
                         Some(gap) => held = Some(gap.ev(v.evidence)),
@@ -2099,6 +2101,10 @@ impl Call<'_> {
             .iter()
             .find(|p| same_coordinate(&p.coordinate, &c))
         {
+            if p.publish_unknown {
+                let why = format!("whether {} of {at} is published needs evaluation", p.module);
+                return Ok(V::unv("model_incomplete", why).ev([p.cite.clone()]));
+            }
             return Ok(V::sup(
                 "published",
                 format!("{at} publishes {cs} from {}", p.module),
@@ -2681,7 +2687,7 @@ fn direct_verdict(
         return DirectV::Done(
             V::sup(
                 "edge",
-                format!("{at} declares {cs} ({})", e.scopes.join("/")),
+                format!("{at} declares {cs} ({})", e.sure_scopes().join("/")),
             )
             .ev(edge_cites(e))
             .q(json!({"exposure": e.exposure, "via": "direct"})),

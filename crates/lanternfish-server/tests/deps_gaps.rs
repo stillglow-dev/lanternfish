@@ -3812,3 +3812,410 @@ fn a_link_inside_a_build_that_a_filter_decides_is_marked() {
         assert_eq!(app["use_unknown"], Value::Null, "{over}: {a}");
     }
 }
+
+/// A module can have a package for certain in one scope and only maybe in
+/// another: `b` declares it for its tests, and an unread filter may add it as
+/// `implementation`. Every tool says so of the scope, and not of the module.
+#[test]
+fn what_an_unread_filter_decides_is_said_of_each_scope() {
+    use lanternfish_deps::Scope;
+    use lanternfish_deps::query::{self, Filters, Visible, parse_coordinate};
+    const B: &str = "plugins { `java-library`; `maven-publish` }\ndependencies { testImplementation(\"g:n:1\") }\n";
+    let settings = "rootProject.name = \"r\"\ninclude(\"a\", \"b\")\n";
+    let run = |version: &str| {
+        let dir = fixture_dir();
+        let root = format!(
+            "allprojects {{\n    group = \"x\"\n    version = \"1\"\n}}\nconfigure(subprojects.filter {{ it.name in listed }}) {{\n    dependencies {{ add(\"implementation\", \"g:n:{version}\") }}\n}}\n"
+        );
+        let app = [
+            ("settings.gradle.kts", settings),
+            ("build.gradle.kts", root.as_str()),
+            ("b/build.gradle.kts", B),
+        ];
+        let n = [
+            ("settings.gradle.kts", "rootProject.name = \"n\"\n"),
+            (
+                "build.gradle.kts",
+                "plugins { `java-library`; `maven-publish` }\ngroup = \"g\"\nversion = \"1\"\n",
+            ),
+        ];
+        let repos = vec![repo(&dir, "x/app", &app), repo(&dir, "x/n", &n)];
+        let f = build(&dir, repos);
+        let core = core_on(&f, &f.graph, &["x/app", "x/n"], Arm::Deps);
+        (dir, f, core)
+    };
+    let (_dir, f, core) = run("1");
+    let list = |tool: &str, args: Value| -> (Value, String) {
+        let a = ask(&core, tool, args);
+        (a["ok"]["results"].clone(), a["text"].to_string())
+    };
+
+    // By scope: both, those that have it for certain, and those that may.
+    let c = json!({"coordinate": "maven:g:n"});
+    for (tool, args) in [
+        ("lf_deps_dependents", c.clone()),
+        ("lf_deps_dependencies", json!({"repo": "x/app"})),
+    ] {
+        let (r, text) = list(tool, args);
+        let rows = r["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{r}");
+        assert_eq!(rows[0]["scopes"], json!(["compile", "test"]), "{r}");
+        assert_eq!(rows[0]["use_unknown_scopes"], json!(["compile"]), "{r}");
+        assert_eq!(rows[0]["use_unknown"], Value::Null, "{r}");
+        assert_eq!(rows[0]["declared"][0]["scope"], json!("test"), "{r}");
+        assert_eq!(rows[0]["declared"][0]["use_unknown"], Value::Null, "{r}");
+        assert_eq!(rows[0]["declared"][1]["use_unknown"], json!(true), "{r}");
+        assert_eq!(r["total_use_unknown"], Value::Null, "{r}");
+        assert!(text.contains("use_unknown(compile)"), "{text}");
+    }
+
+    // Of the scope alone that is asked for, the row is not a use.
+    let conn = rusqlite::Connection::open(&f.graph).unwrap();
+    let asked = |scope: Scope| Filters {
+        scopes: vec![scope],
+        ..Filters::default()
+    };
+    let n = parse_coordinate("maven:g:n").unwrap();
+    for (scope, open) in [(Scope::Compile, 1), (Scope::Test, 0)] {
+        let f = asked(scope);
+        let r = query::dependents(&conn, &n, None, &f, &Visible::All).unwrap();
+        assert_eq!(r.results[0].use_unknown, open == 1, "{r:?}");
+        assert_eq!((r.total, r.total_use_unknown), (1, open), "{r:?}");
+        assert_eq!((r.total_repos, r.total_repos_use_unknown), (1, open));
+        let r = query::dependencies(&conn, "x/app", &f, &Visible::All).unwrap();
+        assert_eq!(r.results[0].use_unknown, open == 1, "{r:?}");
+        assert_eq!((r.total, r.total_use_unknown), (1, open), "{r:?}");
+    }
+
+    // A walk along the scope that is not certain, and one along both.
+    let (r, text) = list("lf_deps_impact", json!({"repo": "x/n"}));
+    assert_eq!(r["results"][0]["use_unknown"], json!(true), "{r}");
+    assert_eq!(r["total_use_unknown"], json!(1), "{r}");
+    assert_eq!(r["results"][0]["edges_use_unknown"], json!(1), "{r}");
+    assert!(text.contains("1 dependents (1 use_unknown)"), "{text}");
+    assert!(text.contains("(1 coordinates, 1 use_unknown)"), "{text}");
+    let both = json!({"repo": "x/n", "include_test": true});
+    let (r, text) = list("lf_deps_impact", both);
+    let hop = &r["results"][0]["path"][0];
+    assert_eq!(hop["scope"], json!("test"), "{r}");
+    assert_eq!(hop["use_unknown"], Value::Null, "{r}");
+    assert_eq!(hop["use_unknown_scopes"], json!(["compile"]), "{r}");
+    assert_eq!(r["total_use_unknown"], Value::Null, "{r}");
+    assert_eq!(r["results"][0]["edges_use_unknown"], Value::Null, "{r}");
+    assert!(text.contains("use_unknown(compile)"), "{text}");
+    // Neither scope is followed.
+    let f = Filters::default();
+    let r = query::impact(&conn, "x/n", &[Scope::Runtime], 3, &f, &Visible::All).unwrap();
+    let left = &r.excluded_by_scope[0];
+    assert_eq!(left.scopes, ["compile", "test"], "{r:?}");
+    assert_eq!(left.use_unknown_scopes, ["compile"], "{r:?}");
+
+    // The versions: a row for each scope.
+    let (r, text) = list("lf_deps_resolved_versions", c.clone());
+    let rows = r["results"].as_array().unwrap();
+    let of = |scope: &str| rows.iter().find(|x| x["scope"] == json!(scope)).unwrap();
+    assert_eq!(rows.len(), 2, "{r}");
+    assert_eq!(
+        of("compile")["build"]["notes"],
+        json!(["use_unknown"]),
+        "{r}"
+    );
+    assert_eq!(of("test")["build"]["notes"], Value::Null, "{r}");
+    assert_eq!(r["total_use_unknown"], json!(1), "{r}");
+    assert_eq!(r["total_repos_use_unknown"], Value::Null, "{r}");
+    assert!(text.contains("1 rows use_unknown"), "{text}");
+
+    // The claims.
+    let verdict = |core: &_, kind: &str, subject: Value| {
+        let args = json!({"claims": [{"repo": "x/app", "kind": kind, "subject": subject}]});
+        let a = ask(core, "verify_claims", args);
+        a["ok"]["results"][0].clone()
+    };
+    for via in ["direct", "any"] {
+        for (scope, want) in [
+            ("runtime", "unverifiable"),
+            ("dev", "supported"),
+            ("all", "supported"),
+        ] {
+            let subject = json!({"coordinate": "maven:g:n", "via": via, "scope": scope});
+            let got = verdict(&core, "depends_on", subject);
+            assert_eq!(got["verdict"], json!(want), "{via} {scope}: {got}");
+            let said = got.to_string().contains("has it needs evaluation");
+            assert_eq!(said, want == "unverifiable", "{via} {scope}: {got}");
+            assert!(!got["reason"].to_string().contains("compile"), "{got}");
+        }
+    }
+
+    // Another version than the certain one: nothing is outside of a range.
+    let (_dir, _f, core) = run("5");
+    for range in ["[5,6)", "[0,1)"] {
+        let subject =
+            json!({"coordinate": format!("maven:g:n@{range}"), "via": "direct", "scope": "all"});
+        let got = verdict(&core, "depends_on", subject);
+        assert_eq!(got["verdict"], json!("unverifiable"), "{range}: {got}");
+        let args = json!({"coordinate": "maven:g:n", "version_range": range});
+        let a = ask(&core, "lf_deps_dependents", args);
+        let rows = a["ok"]["results"]["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{range}: {a}");
+        assert_eq!(rows[0]["version_unknown"], json!(true), "{range}: {a}");
+    }
+}
+
+/// How many repositories use a package: those that only may use it are told.
+#[test]
+fn the_counts_of_dependents_say_which_only_may_be_one() {
+    let dir = fixture_dir();
+    let lib = "plugins { `java-library`; `maven-publish` }\ngroup = \"g\"\nversion = \"1\"\n";
+    let uses = "plugins { `java-library` }\ndependencies { api(\"g:n:1\") }\n";
+    let may = "configure(x) { dependencies { add(\"api\", \"g:n:1\") } }\n";
+    let both = format!("{uses}{may}");
+    let one = |body: &'static str| [("build.gradle.kts", body)];
+    let n = [
+        ("settings.gradle.kts", "rootProject.name = \"n\"\n"),
+        ("build.gradle.kts", lib),
+    ];
+    let both = [("build.gradle.kts", both.as_str())];
+    let repos = vec![
+        repo(&dir, "x/n", &n),
+        repo(&dir, "x/may", &one(may)),
+        repo(&dir, "x/uses", &one(uses)),
+        repo(&dir, "x/both", &both),
+    ];
+    let f = build(&dir, repos);
+    let all = ["x/n", "x/may", "x/uses", "x/both"];
+    let count = |seen: &[&str]| {
+        let core = core_on(&f, &f.graph, seen, Arm::Deps);
+        let a = ask(&core, "lf_deps_publishes", json!({"repo": "x/n"}));
+        let b = ask(&core, "lf_deps_resolve", json!({"coordinate": "maven:g:n"}));
+        let p = &a["ok"]["results"]["results"][0];
+        let r = &b["ok"]["results"];
+        for k in ["dependent_repos", "dependent_repos_use_unknown"] {
+            assert_eq!(p[k], r[k], "{a} {b}");
+        }
+        let text = format!("{}{}", a["text"], b["text"]);
+        assert_eq!(
+            text.matches("(1 use_unknown)").count(),
+            if p["dependent_repos_use_unknown"].is_null() {
+                0
+            } else {
+                2
+            },
+            "{text}"
+        );
+        (
+            p["dependent_repos"].clone(),
+            p["dependent_repos_use_unknown"].clone(),
+        )
+    };
+    assert_eq!(count(&all), (json!(3), json!(1)));
+    // A row that is open in each of its scopes says no more than that.
+    let core = core_on(&f, &f.graph, &all, Arm::Deps);
+    let c = json!({"coordinate": "maven:g:n"});
+    let a = ask(&core, "lf_deps_dependents", c.clone());
+    let text = a["text"].to_string();
+    assert!(text.contains(" use_unknown "), "{text}");
+    assert!(!text.contains("use_unknown(compile)"), "{text}");
+    assert_eq!(a["ok"]["results"]["total_repos"], json!(3), "{a}");
+    assert_eq!(
+        a["ok"]["results"]["total_repos_use_unknown"],
+        json!(1),
+        "{a}"
+    );
+    let a = ask(&core, "lf_deps_resolved_versions", c);
+    assert_eq!(a["ok"]["results"]["total_repos"], json!(3), "{a}");
+    assert_eq!(
+        a["ok"]["results"]["total_repos_use_unknown"],
+        json!(1),
+        "{a}"
+    );
+    // One that the caller cannot see is in neither count.
+    assert_eq!(count(&["x/n", "x/uses"]), (json!(1), Value::Null));
+    assert_eq!(count(&["x/n", "x/may"]), (json!(1), json!(1)));
+}
+
+/// What is certain is told from the marks of another module, of another package
+/// and of a block that comes first; and a version that is known for certain does
+/// not hide the row that may add another one.
+#[test]
+fn a_mark_is_no_mark_of_what_stands_beside_it() {
+    use lanternfish_deps::query::{self, Filters, Visible, parse_coordinate};
+    let dir = fixture_dir();
+    let lib = [
+        ("settings.gradle.kts", "include(\"n\", \"m\")\n"),
+        (
+            "build.gradle.kts",
+            "subprojects { group = \"g\"; version = \"1\"; apply(plugin = \"maven-publish\") }\n",
+        ),
+        ("n/build.gradle.kts", "\n"),
+        ("m/build.gradle.kts", "\n"),
+    ];
+    let bom = [(
+        "pom.xml",
+        "<project><modelVersion>4.0.0</modelVersion><groupId>h</groupId><artifactId>bom</artifactId><version>1</version><packaging>pom</packaging><dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>n</artifactId><version>5</version></dependency></dependencies></dependencyManagement></project>\n",
+    )];
+    // `b` for its tests, `a` only if a filter lets it through; and `b` with
+    // another package in the same way.
+    let two = [
+        ("settings.gradle.kts", "include(\"a\", \"b\")\n"),
+        (
+            "build.gradle.kts",
+            "configure(subprojects.filter { q && it.name != \"b\" }) { dependencies { add(\"api\", \"g:n:1\") } }\nconfigure(subprojects.filter { q && it.name != \"a\" }) { dependencies { add(\"runtimeOnly\", \"g:m:1\") } }\n",
+        ),
+        ("a/build.gradle.kts", "\n"),
+        (
+            "b/build.gradle.kts",
+            "dependencies { testImplementation(\"g:n:1!!\") }\n",
+        ),
+    ];
+    // The block that is open comes first.
+    let first = [
+        ("settings.gradle.kts", "include(\"c\")\n"),
+        (
+            "build.gradle.kts",
+            "configure(subprojects.filter { q }) { dependencies { add(\"api\", \"g:n:5\") } }\nsubprojects { dependencies { add(\"testImplementation\", \"g:n:1\") } }\n",
+        ),
+        ("c/build.gradle.kts", "\n"),
+    ];
+    // Its own row and the open one are alike, and so are the open one and what
+    // a platform manages.
+    let alike = [
+        ("settings.gradle.kts", "include(\"d\", \"e\", \"f\")\n"),
+        (
+            "build.gradle.kts",
+            "configure(subprojects.filter { q }) { dependencies { add(\"api\", \"g:n:5\") } }\n",
+        ),
+        (
+            "d/build.gradle.kts",
+            "plugins { `java-library` }\ndependencies { api(\"g:n:5\") }\n",
+        ),
+        (
+            "e/build.gradle.kts",
+            "plugins { `java-library` }\ndependencies { api(enforcedPlatform(\"h:bom:1\")) }\n",
+        ),
+        (
+            "f/build.gradle.kts",
+            "plugins { `java-library` }\ndependencies { testImplementation(\"g:n:1!!\") }\n",
+        ),
+    ];
+    let repos = vec![
+        repo(&dir, "x/alike", &alike),
+        repo(&dir, "x/bom", &bom),
+        repo(&dir, "x/first", &first),
+        repo(&dir, "x/lib", &lib),
+        repo(&dir, "x/two", &two),
+    ];
+    let f = build(&dir, repos);
+    let all = ["x/alike", "x/bom", "x/first", "x/lib", "x/two"];
+    let core = core_on(&f, &f.graph, &all, Arm::Deps);
+
+    let args = json!({"repo": "x/lib", "include_test": true});
+    let a = ask(&core, "lf_deps_impact", args);
+    let rows = a["ok"]["results"]["results"].as_array().unwrap();
+    let two = rows.iter().find(|r| r["repo"] == json!("x/two")).unwrap();
+    assert_eq!(two["path"][0]["scope"], json!("test"), "{a}");
+    assert_eq!(two["path"][0]["use_unknown_scopes"], Value::Null, "{a}");
+    assert_eq!(two["edges"], json!(2), "{a}");
+    assert_eq!(two["edges_use_unknown"], json!(1), "{a}");
+
+    let conn = rusqlite::Connection::open(&f.graph).unwrap();
+    let n = parse_coordinate("maven:g:n").unwrap();
+    let r = query::dependents(&conn, &n, None, &Filters::default(), &Visible::All).unwrap();
+    let c = r.results.iter().find(|e| e.repo == "x/first").unwrap();
+    let marks: Vec<bool> = c.declared.iter().map(|d| d.use_unknown).collect();
+    assert_eq!(marks, [false, true], "{c:?}");
+
+    // `1!!` is no other version, and `f` may still have 5.
+    let r = query::dependents(&conn, &n, Some("[5,6)"), &Filters::default(), &Visible::All);
+    let r = r.unwrap().results;
+    let listed = |m: &str| r.iter().find(|e| e.module == m).map(|e| e.version_unknown);
+    assert_eq!(listed("f/build.gradle.kts"), Some(true), "{r:?}");
+    assert_eq!(listed("b/build.gradle.kts"), None, "{r:?}");
+
+    let a = ask(
+        &core,
+        "lf_deps_resolved_versions",
+        json!({"coordinate": "maven:g:n"}),
+    );
+    let rows = a["ok"]["results"]["results"].as_array().unwrap();
+    let of = |m: &str| -> Vec<(String, String)> {
+        let path = json!(format!("{m}/build.gradle.kts"));
+        let mine = rows.iter().filter(|r| r["module"] == path);
+        let said = |r: &Value| {
+            if r["build"]["notes"].to_string().contains("use_unknown") {
+                "?"
+            } else {
+                ""
+            }
+        };
+        mine.map(|r| {
+            (
+                r["role"].as_str().unwrap().to_string(),
+                format!("{}{}", r["scope"].as_str().unwrap(), said(r)),
+            )
+        })
+        .collect()
+    };
+    let want = |all: &[(&str, &str)]| -> Vec<(String, String)> {
+        all.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    };
+    assert_eq!(of("d"), want(&[("direct", "compile")]), "{a}");
+    assert_eq!(of("e").len(), 2, "{a}");
+    assert!(of("e").iter().any(|r| r.0 == "managed"), "{a}");
+    assert_eq!(
+        of("f"),
+        want(&[("direct", "test"), ("graph", "compile?")]),
+        "{a}"
+    );
+}
+
+/// A project with the name of a test project that an unread filter lets
+/// through: Gradle publishes it, so who uses it is still found. That it is
+/// published is not certain.
+#[test]
+fn a_publication_that_a_filter_leaves_open_keeps_its_dependents() {
+    for (over, sure) in [
+        ("subprojects", true),
+        ("subprojects.filter { it.name !in listOf(\"b\") }", false),
+    ] {
+        let dir = fixture_dir();
+        let root = format!(
+            "allprojects {{\n    group = \"g\"\n    version = \"1\"\n}}\nconfigure({over}) {{ apply(plugin = \"maven-publish\") }}\n"
+        );
+        let kit = [
+            ("settings.gradle.kts", "include(\"kit-tests\", \"b\")\n"),
+            ("build.gradle.kts", root.as_str()),
+            ("kit-tests/build.gradle.kts", "plugins { `java-library` }\n"),
+            ("b/build.gradle.kts", "plugins { `java-library` }\n"),
+        ];
+        let app = [(
+            "build.gradle.kts",
+            "plugins { `java-library` }\ndependencies { api(\"g:kit-tests:1\") }\n",
+        )];
+        let repos = vec![repo(&dir, "x/app", &app), repo(&dir, "x/kit", &kit)];
+        let f = build(&dir, repos);
+        let core = core_on(&f, &f.graph, &["x/app", "x/kit"], Arm::Deps);
+        let a = ask(&core, "lf_deps_impact", json!({"repo": "x/kit"}));
+        assert_eq!(a["ok"]["results"]["total"], json!(1), "{over}: {a}");
+        let c = "maven:g:kit-tests";
+        let a = ask(&core, "lf_deps_resolve", json!({"coordinate": c}));
+        assert_eq!(a["ok"]["results"]["status"], json!("in-corpus"), "{a}");
+        let a = ask(&core, "lf_deps_publishes", json!({"repo": "x/kit"}));
+        let rows = a["ok"]["results"]["results"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["coordinate"] == json!(c)).unwrap();
+        let mark = if sure { Value::Null } else { json!(true) };
+        assert_eq!(row["publish_unknown"], mark, "{over}: {a}");
+        assert_eq!(
+            a["text"].to_string().contains("publish_unknown"),
+            !sure,
+            "{a}"
+        );
+        let args = json!({"claims": [
+            {"repo": "x/kit", "kind": "publishes", "subject": {"coordinate": c}}
+        ]});
+        let a = ask(&core, "verify_claims", args);
+        let want = if sure { "supported" } else { "unverifiable" };
+        assert_eq!(a["ok"]["results"][0]["verdict"], json!(want), "{over}: {a}");
+    }
+}

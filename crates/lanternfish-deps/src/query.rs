@@ -21,7 +21,7 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 
-use crate::model::{Coordinate, Ecosystem, Scope, canonical_git_url};
+use crate::model::{Coordinate, Ecosystem, Scope, canonical_git_url, publish_unknown};
 use crate::resolve::ForkClusters;
 use crate::version::{Asked, Rules};
 
@@ -699,6 +699,10 @@ pub struct VersionFact {
     /// Whether the constraint parsed in the ecosystem's grammar (declared only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parsed: Option<bool>,
+    /// Whether the module has this declaration needs evaluation
+    /// ([`EdgeOut::use_unknown_scopes`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub use_unknown: bool,
     /// `repo@ref:path#Lline`.
     pub cite: String,
 }
@@ -742,9 +746,13 @@ pub struct EdgeOut {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compat_note: Option<String>,
     /// Whether the module has this dependency at all needs evaluation: the
-    /// build decides it in a way that is not read. Not a use for certain.
+    /// build decides it in a way that is not read, for each of `scopes`, or of
+    /// those that were asked for. Not a use for certain.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub use_unknown: bool,
+    /// Those of `scopes` for which only the build decides it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub use_unknown_scopes: Vec<String>,
     /// With a version filter: no fact could be compared to the range.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub version_unknown: bool,
@@ -784,6 +792,29 @@ impl EdgeOut {
     fn best_scope(&self) -> u8 {
         self.scopes.first().map_or(11, |s| scope_rank(s))
     }
+
+    /// Whether some declaration is one of which it is not known whether the
+    /// module has it. It can add a scope or a version.
+    pub fn some_unknown(&self) -> bool {
+        self.declared.iter().any(|d| d.use_unknown)
+    }
+
+    /// The scopes in which the module declares it for certain.
+    pub fn sure_scopes(&self) -> Vec<&str> {
+        let sure = |s: &&String| {
+            let mut of = self.declared.iter().filter(|d| d.scope == **s);
+            !self.some_unknown() || of.any(|d| !d.use_unknown)
+        };
+        let all = self.scopes.iter().filter(sure);
+        all.map(String::as_str).collect()
+    }
+
+    /// Say `use_unknown` for the scopes that are asked for.
+    fn ask(&mut self, f: &Filters) {
+        let open = |s: &&String| self.use_unknown_scopes.contains(s);
+        let mut of = self.scopes.iter().filter(|s| f.has_scope(s));
+        self.use_unknown = of.clone().next().is_some() && of.all(|s| open(&s));
+    }
 }
 
 /// The `compat_note` of every edge of a graph whose build facts are not of
@@ -812,6 +843,7 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
             source: r.source.clone(),
             scope: r.scope.clone(),
             parsed,
+            use_unknown: r.use_unknown,
             cite: cite(&r.repo, &r.ref_name, &r.path, r.line),
         };
         let mut declared = Vec::new();
@@ -826,6 +858,10 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
                 declared.push(fact(r, value, r.constraint_parsed));
             }
         }
+        // What is certain comes first.
+        declared.sort_by_key(|d| d.use_unknown);
+        let mut use_unknown_scopes = scopes.clone();
+        use_unknown_scopes.retain(|s| !g.iter().any(|r| r.scope == *s && !r.use_unknown));
         // The resolution of the most specific (non-locked) fact; locked rows
         // resolve the same coordinate the same way.
         let rep = g
@@ -930,6 +966,7 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
             compat,
             compat_note,
             use_unknown: g.iter().all(|r| r.use_unknown),
+            use_unknown_scopes,
             version_unknown: false,
             published_form: published.as_ref().map(|p| p.form.clone()),
             published_how: published.as_ref().and_then(|p| p.how.clone()),
@@ -1047,11 +1084,18 @@ impl Default for Filters {
 
 impl Filters {
     fn scope_ok(&self, scopes: &[String]) -> bool {
-        self.scopes.is_empty()
-            || scopes
-                .iter()
-                .any(|s| self.scopes.iter().any(|f| crate::store::kebab(f) == *s))
+        self.scopes.is_empty() || scopes.iter().any(|s| self.has_scope(s))
     }
+
+    fn has_scope(&self, scope: &str) -> bool {
+        let of = |f: &Scope| crate::store::kebab(f) == scope;
+        self.scopes.is_empty() || self.scopes.iter().any(of)
+    }
+}
+
+/// For counts that are left out of an answer when there is nothing to count.
+pub(crate) fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// `find_dependents` result.
@@ -1066,8 +1110,14 @@ pub struct DependentsOut {
     pub version_range: Option<String>,
     /// Distinct visible depending repos after filters.
     pub total_repos: usize,
+    /// Those of them of which no entry is a use for certain.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub total_repos_use_unknown: usize,
     /// Folded (module, coordinate) entries after filters.
     pub total: usize,
+    /// Those of them with `use_unknown`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub total_use_unknown: usize,
     /// Whether `results` was cut at the limit.
     pub truncated: bool,
     /// What the defaults left out.
@@ -1126,6 +1176,7 @@ pub fn dependents(
             hidden.filtered += 1;
             continue;
         }
+        e.ask(f);
         if let Some(range) = &range {
             let m = match &e.resolved {
                 Some(r) => match r.bucket(range) {
@@ -1137,7 +1188,8 @@ pub fn dependents(
             };
             match m {
                 Some(true) if !e.use_unknown => {}
-                Some(false) => {
+                // A declaration that is not certain can have another version.
+                Some(false) if !e.some_unknown() => {
                     hidden.filtered += 1;
                     continue;
                 }
@@ -1155,19 +1207,22 @@ pub fn dependents(
             .then_with(|| a.repo.cmp(&b.repo))
             .then_with(|| a.module.cmp(&b.module))
     });
-    let total_repos = kept
-        .iter()
-        .map(|e| e.repo.as_str())
-        .collect::<BTreeSet<_>>()
-        .len();
+    let repos_of = |all: &mut dyn Iterator<Item = &EdgeOut>| -> usize {
+        all.map(|e| e.repo.as_str()).collect::<BTreeSet<_>>().len()
+    };
+    let total_repos = repos_of(&mut kept.iter());
+    let sure = repos_of(&mut kept.iter().filter(|e| !e.use_unknown));
     let total = kept.len();
+    let total_use_unknown = kept.iter().filter(|e| e.use_unknown).count();
     kept.truncate(f.limit);
     Ok(DependentsOut {
         coordinate: coordinate.to_string(),
         publisher,
         version_range: version_range.map(str::to_string),
         total_repos,
+        total_repos_use_unknown: total_repos - sure,
         total,
+        total_use_unknown,
         truncated: total > f.limit,
         hidden,
         results: kept,
@@ -1245,6 +1300,9 @@ pub struct DependenciesOut {
     pub by_kind: BTreeMap<String, usize>,
     /// Entries after filters.
     pub total: usize,
+    /// Those of them with `use_unknown`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub total_use_unknown: usize,
     /// Whether `results` was cut at the limit.
     pub truncated: bool,
     /// What the defaults left out.
@@ -1272,7 +1330,7 @@ pub fn dependencies(
     let mut hidden = Hidden::default();
     let mut kept = Vec::new();
     let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
-    for e in fold(conn, &rows, vis)? {
+    for mut e in fold(conn, &rows, vis)? {
         if !f.include_nonprimary && e.role != "primary" {
             hidden.nonprimary += 1;
             continue;
@@ -1289,6 +1347,7 @@ pub fn dependencies(
             hidden.internal += 1;
             continue;
         }
+        e.ask(f);
         *by_kind.entry(e.resolution.kind.clone()).or_default() += 1;
         kept.push(e);
     }
@@ -1300,11 +1359,13 @@ pub fn dependencies(
             .then_with(|| a.module.cmp(&b.module))
     });
     let total = kept.len();
+    let total_use_unknown = kept.iter().filter(|e| e.use_unknown).count();
     kept.truncate(f.limit);
     Ok(DependenciesOut {
         repo: repo.to_string(),
         by_kind,
         total,
+        total_use_unknown,
         truncated: total > f.limit,
         hidden,
         results: kept,
@@ -1412,8 +1473,16 @@ pub struct PublicationOut {
     pub module: String,
     /// Where.
     pub cite: String,
+    /// Whether it is published at all needs evaluation: the build decides it
+    /// in a way that is not read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub publish_unknown: bool,
     /// Visible other repos with a (non-transitive) edge to it.
     pub dependent_repos: usize,
+    /// Those of them of which no edge is a use for certain
+    /// ([`EdgeOut::use_unknown`]).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dependent_repos_use_unknown: usize,
 }
 
 /// A module that publishes nothing, with why.
@@ -1461,40 +1530,49 @@ pub fn publishes(
     }
     let users = dependent_repos_by_coordinate(conn, vis)?;
     let mut st = conn.prepare(
-        "SELECT p.ecosystem, p.name, p.version, p.confidence, m.manifest_path, s.ref_name, p.path, p.line
+        "SELECT p.ecosystem, p.name, p.version, p.confidence, m.manifest_path, s.ref_name, p.path, p.line,
+                EXISTS (SELECT 1 FROM diagnostic d
+                         WHERE d.snapshot_id = m.snapshot_id AND d.path = m.manifest_path
+                           AND d.message LIKE ?2)
            FROM publication p JOIN module m ON m.id = p.module_id JOIN snapshot s ON s.id = p.snapshot_id
           WHERE s.repo_id = ?1 AND p.indexed = 1",
     )?;
     let mut results = st
-        .query_map(params![repo], |r| {
-            let eco: String = r.get(0)?;
-            let name: String = r.get(1)?;
-            Ok((
-                eco,
-                name,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, Option<u32>>(7)?,
-            ))
-        })?
+        .query_map(
+            params![repo, format!("{}%", publish_unknown::PREFIX)],
+            |r| {
+                let eco: String = r.get(0)?;
+                let name: String = r.get(1)?;
+                Ok((
+                    eco,
+                    name,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<u32>>(7)?,
+                    r.get::<_, bool>(8)?,
+                ))
+            },
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
         .filter(|row| vis.sees_ref(repo, &row.5))
         .map(
-            |(eco, name, version, confidence, module, ref_name, path, line)| {
-                let dependent_repos = users
-                    .get(&(eco.clone(), name.clone()))
-                    .map_or(0, |s| s.iter().filter(|r| r.as_str() != repo).count());
+            |(eco, name, version, confidence, module, ref_name, path, line, publish_unknown)| {
+                let of = users.get(&(eco.clone(), name.clone()));
+                let others = of.into_iter().flatten().filter(|(r, _)| r.as_str() != repo);
+                let dependent_repos = others.clone().count();
                 PublicationOut {
                     coordinate: format!("{eco}:{name}"),
                     version,
                     confidence,
                     module,
                     cite: cite(repo, &ref_name, &path, line),
+                    publish_unknown,
                     dependent_repos,
+                    dependent_repos_use_unknown: others.filter(|(_, sure)| !**sure).count(),
                 }
             },
         )
@@ -1574,28 +1652,33 @@ pub fn publishes(
     })
 }
 
+/// Repos, and whether some edge of each is a use for certain.
+type Users = BTreeMap<String, bool>;
+
 /// (ecosystem, name) -> visible repos with a non-transitive edge to it.
 fn dependent_repos_by_coordinate(
     conn: &Connection,
     vis: &Visible,
-) -> Result<HashMap<(String, String), BTreeSet<String>>> {
-    let mut st = conn.prepare(
-        "SELECT DISTINCT d.ecosystem, d.name, s.repo_id, s.ref_name FROM dependency d
+) -> Result<HashMap<(String, String), Users>> {
+    let unknown = use_unknown_col(conn, "d")?;
+    let mut st = conn.prepare(&format!(
+        "SELECT DISTINCT d.ecosystem, d.name, s.repo_id, s.ref_name, {unknown} FROM dependency d
            JOIN snapshot s ON s.id = d.snapshot_id JOIN module m ON m.id = d.module_id
           WHERE d.res_kind IN ('cross-repo', 'ambiguous') AND d.lock_only = 0 AND m.role = 'primary'",
-    )?;
-    let mut out: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
+    ))?;
+    let mut out: HashMap<(String, String), Users> = HashMap::new();
     for r in st.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
+            r.get::<_, bool>(4)?,
         ))
     })? {
-        let (e, n, repo, ref_name) = r?;
+        let (e, n, repo, ref_name, unknown) = r?;
         if vis.sees_ref(&repo, &ref_name) {
-            out.entry((e, n)).or_default().insert(repo);
+            *out.entry((e, n)).or_default().entry(repo).or_default() |= !unknown;
         }
     }
     Ok(out)
@@ -1609,22 +1692,26 @@ fn dependent_repos_of(
     name: &str,
     exclude: &[CandidateOut],
     vis: &Visible,
-) -> Result<BTreeSet<String>> {
-    let mut st = conn.prepare_cached(
-        "SELECT DISTINCT s.repo_id, s.ref_name FROM dependency d JOIN snapshot s ON s.id = d.snapshot_id
+) -> Result<Users> {
+    let unknown = use_unknown_col(conn, "d")?;
+    let mut st = conn.prepare_cached(&format!(
+        "SELECT DISTINCT s.repo_id, s.ref_name, {unknown} FROM dependency d JOIN snapshot s ON s.id = d.snapshot_id
            JOIN module m ON m.id = d.module_id
           WHERE d.ecosystem = ?1 AND d.name = ?2 AND d.lock_only = 0 AND m.role = 'primary'",
-    )?;
+    ))?;
     // D18 at (repo, ref): a dependent counts only through a visible ref.
-    Ok(st
+    let rows = st
         .query_map(params![eco, name], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
-        .collect::<rusqlite::Result<Vec<(String, String)>>>()?
-        .into_iter()
-        .filter(|(r, rf)| vis.sees_ref(r, rf) && !exclude.iter().any(|c| &c.repo == r))
-        .map(|(r, _)| r)
-        .collect())
+        .collect::<rusqlite::Result<Vec<(String, String, bool)>>>()?;
+    let mut out = Users::new();
+    for (r, rf, unknown) in rows {
+        if vis.sees_ref(&r, &rf) && !exclude.iter().any(|c| c.repo == r) {
+            *out.entry(r).or_default() |= !unknown;
+        }
+    }
+    Ok(out)
 }
 
 fn resolve_status(candidates: usize, dependents: usize) -> &'static str {
@@ -1684,6 +1771,7 @@ fn resolve_clone_url(
         fork_clusters: Vec::new(),
         non_source_copies: Vec::new(),
         dependent_repos: dep_repos.len(),
+        dependent_repos_use_unknown: dep_repos.values().filter(|sure| !**sure).count(),
     })
 }
 
@@ -1721,6 +1809,10 @@ pub struct ResolveOut {
     pub non_source_copies: Vec<CopyOut>,
     /// Visible repos that depend on it (non-transitive, primary modules).
     pub dependent_repos: usize,
+    /// Those of them of which no edge is a use for certain
+    /// ([`EdgeOut::use_unknown`]).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dependent_repos_use_unknown: usize,
 }
 
 /// Which repo (and module) is the source of `coordinate`. A Go package path
@@ -1875,6 +1967,7 @@ pub fn resolve(conn: &Connection, coordinate: &Coordinate, vis: &Visible) -> Res
         fork_clusters,
         non_source_copies: copies,
         dependent_repos: dep_repos.len(),
+        dependent_repos_use_unknown: dep_repos.values().filter(|sure| !**sure).count(),
     })
 }
 
@@ -1930,6 +2023,10 @@ pub struct HopOut {
     /// ([`EdgeOut::use_unknown`]), or one of those that `link` goes through.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub use_unknown: bool,
+    /// The followed scopes for which that is so
+    /// ([`EdgeOut::use_unknown_scopes`]), beside the one of this hop too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub use_unknown_scopes: Vec<String>,
     /// The statically resolved `build` version of this hop's dependency
     /// ([`EdgeOut::resolved`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1956,6 +2053,9 @@ pub struct ImpactOut {
     pub depth: usize,
     /// Distinct coordinates this repo uses from the next repo on its path.
     pub edges: usize,
+    /// Those of them that are not a use for certain in any followed scope.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub edges_use_unknown: usize,
     /// Some hop of the witness path went through an ambiguous coordinate.
     pub via_ambiguous: bool,
     /// Some hop of the witness path is not a use for certain
@@ -1984,6 +2084,9 @@ pub struct ImpactResult {
     pub max_depth: usize,
     /// Dependents found.
     pub total: usize,
+    /// Those of them with `use_unknown`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub total_use_unknown: usize,
     /// Whether `results` was cut at the limit.
     pub truncated: bool,
     /// Dependents exist beyond `max_depth`.
@@ -2011,6 +2114,10 @@ pub struct ExcludedOut {
     pub repo: String,
     /// The scopes of its edges into the impact set, ranked.
     pub scopes: Vec<String>,
+    /// Those of them in which no edge is a use for certain
+    /// ([`EdgeOut::use_unknown`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub use_unknown_scopes: Vec<String>,
 }
 
 /// The default scopes `impact` follows (design §7): compile, runtime,
@@ -2076,8 +2183,9 @@ pub fn impact(
            JOIN snapshot s ON s.id = d.snapshot_id"
     ))?;
     let mut rev: HashMap<String, Vec<Edge>> = HashMap::new();
-    // dst -> (src, scope) for edges dropped only because of their scope.
-    let mut unfollowed: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    // dst -> (src, scope, use_unknown) for edges dropped only because of their
+    // scope.
+    let mut unfollowed: HashMap<String, Vec<(String, String, bool)>> = HashMap::new();
     for r in st.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -2133,7 +2241,8 @@ pub fn impact(
         let amb = amb
             && (matches!(vis, Visible::All) || candidates_of(conn, dep_id, vis, None)?.len() > 1);
         if !scope_names.contains(&scope) {
-            unfollowed.entry(dst).or_default().push((src, scope));
+            let all = unfollowed.entry(dst).or_default();
+            all.push((src, scope, use_unknown));
             continue;
         }
         let cite = cite(&src, &ref_name, &path, line);
@@ -2203,6 +2312,8 @@ pub fn impact(
         depth: usize,
         parent: Option<(String, usize)>, // (dst repo, index into rev[dst])
         edges: usize,
+        edges_unknown: usize,
+        unknown_scopes: Vec<String>,
         amb: bool,
     }
     let mut seen: HashMap<String, Seen> = HashMap::new();
@@ -2212,6 +2323,8 @@ pub fn impact(
             depth: 0,
             parent: None,
             edges: 0,
+            edges_unknown: 0,
+            unknown_scopes: Vec::new(),
             amb: false,
         },
     );
@@ -2233,12 +2346,16 @@ pub fn impact(
                 } else {
                     let coords: HashSet<&str> =
                         edges[i..j].iter().map(|e| e.coordinate.as_str()).collect();
+                    let sure = edges[i..j].iter().filter(|e| !e.use_unknown);
+                    let sure: HashSet<&str> = sure.map(|e| e.coordinate.as_str()).collect();
                     seen.insert(
                         src.clone(),
                         Seen {
                             depth: d + 1,
                             parent: Some((dst.clone(), i)),
                             edges: coords.len(),
+                            edges_unknown: coords.len() - sure.len(),
+                            unknown_scopes: unknown_scopes(&edges[i..j]),
                             amb: amb || edges[i].via_ambiguous,
                         },
                     );
@@ -2257,6 +2374,7 @@ pub fn impact(
             let mut guard = 0;
             while let Some(Seen {
                 parent: Some((dst, idx)),
+                unknown_scopes,
                 ..
             }) = seen.get(&cur)
             {
@@ -2288,17 +2406,18 @@ pub fn impact(
                             exposure_note: exposure_note.map(str::to_string),
                             link_exposure: None,
                             use_unknown: e.use_unknown,
+                            use_unknown_scopes: unknown_scopes.clone(),
                             resolved: None,
                         },
                     ));
                 }
                 cur = dst.clone();
             }
-            (r.clone(), s.depth, s.edges, s.amb, path)
+            (r.clone(), s.depth, (s.edges, s.edges_unknown), s.amb, path)
         })
         .collect::<Vec<_>>()
         .into_iter()
-        .map(|(r, depth, edges, amb, hops)| {
+        .map(|(r, depth, (edges, edges_use_unknown), amb, hops)| {
             let mut path: Vec<HopOut> = Vec::with_capacity(hops.len());
             let mut counts = FormCounts::default();
             let mut worst = 2u8;
@@ -2339,6 +2458,7 @@ pub fn impact(
                 repo: r,
                 depth,
                 edges,
+                edges_use_unknown,
                 via_ambiguous: amb,
                 use_unknown: path.iter().any(|h| h.use_unknown),
                 path,
@@ -2359,31 +2479,41 @@ pub fn impact(
         .map(|x| x.repo.clone())
         .collect();
     cycles_through.sort();
-    let mut excluded: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // By scope: whether some edge is a use for certain.
+    let mut excluded: BTreeMap<String, BTreeMap<String, bool>> = BTreeMap::new();
     for dst in seen.keys() {
-        for (src, scope) in unfollowed.get(dst).into_iter().flatten() {
+        for (src, scope, unknown) in unfollowed.get(dst).into_iter().flatten() {
             if !seen.contains_key(src) {
-                excluded.entry(src.clone()).or_default().push(scope.clone());
+                let of = excluded.entry(src.clone()).or_default();
+                *of.entry(scope.clone()).or_default() |= !unknown;
             }
         }
     }
     let mut excluded_by_scope: Vec<ExcludedOut> = excluded
         .into_iter()
-        .map(|(repo, mut scopes)| {
+        .map(|(repo, of)| {
+            let mut scopes: Vec<String> = of.keys().cloned().collect();
             scopes.sort_by_key(|s| scope_rank(s));
-            scopes.dedup();
-            ExcludedOut { repo, scopes }
+            let mut use_unknown_scopes = scopes.clone();
+            use_unknown_scopes.retain(|s| of.get(s) == Some(&false));
+            ExcludedOut {
+                repo,
+                scopes,
+                use_unknown_scopes,
+            }
         })
         .collect();
     let excluded_total = excluded_by_scope.len();
     excluded_by_scope.truncate(f.limit);
     let total = results.len();
+    let total_use_unknown = results.iter().filter(|r| r.use_unknown).count();
     results.truncate(f.limit);
     Ok(ImpactResult {
         repo: repo.to_string(),
         scopes: scope_names,
         max_depth,
         total,
+        total_use_unknown,
         truncated: total > f.limit,
         depth_capped,
         cycles_through,
@@ -2391,6 +2521,22 @@ pub fn impact(
         excluded_by_scope,
         excluded_total,
     })
+}
+
+/// The scopes in which the module of the first edge of `all`, those of one
+/// repo, may have its coordinate, and does not for certain.
+fn unknown_scopes(all: &[Edge]) -> Vec<String> {
+    let mut scopes: BTreeMap<&str, bool> = BTreeMap::new();
+    for e in all {
+        let first = &all[0];
+        if e.src_module == first.src_module && e.coordinate == first.coordinate {
+            *scopes.entry(e.scope.as_str()).or_default() |= !e.use_unknown;
+        }
+    }
+    scopes.retain(|_, sure| !*sure);
+    let mut out: Vec<String> = scopes.into_keys().map(str::to_string).collect();
+    out.sort_by_key(|s| scope_rank(s));
+    out
 }
 
 /// The best-ranked `dep_candidate` module of row `dep_id` in `repo` whose
