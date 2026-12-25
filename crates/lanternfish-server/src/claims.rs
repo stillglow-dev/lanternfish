@@ -1655,8 +1655,9 @@ impl Call<'_> {
             .filter(|e| !e.transitive && e.role == "primary" && in_scope(e))
             .collect();
         // One that the module may not have in the scope settles nothing, either
-        // way.
-        let unknown = direct.iter().copied().find(|e| e.some_unknown());
+        // way. What it may have in another scope is no matter.
+        let open = |d: &query::VersionFact| d.use_unknown && scope_ok(scope, &d.scope);
+        let unknown = direct.iter().copied().find(|e| e.declared.iter().any(open));
         let sure = |e: &&EdgeOut| e.sure_scopes().iter().any(|x| scope_ok(scope, x));
         let direct: Vec<&EdgeOut> = direct.into_iter().filter(sure).collect();
         let mut held: Option<V> = None;
@@ -2103,11 +2104,7 @@ impl Call<'_> {
         let pubs = self.publications(t, &vis)?;
         let at = short(&t.id, &t.ref_name);
         let cs = c.to_string();
-        if let Some(p) = pubs
-            .results
-            .iter()
-            .find(|p| same_coordinate(&p.coordinate, &c))
-        {
+        if let Some(p) = published(&pubs, &c) {
             if p.publish_unknown {
                 let why = format!("whether {} of {at} is published needs evaluation", p.module);
                 return Ok(V::unv("model_incomplete", why).ev([p.cite.clone()]));
@@ -2209,11 +2206,7 @@ impl Call<'_> {
         let at = short(&t.id, &t.ref_name);
         let (ps, ds) = (pc.to_string(), dc.to_string());
         let pubs = self.publications(t, &vis)?;
-        let Some(publ) = pubs
-            .results
-            .iter()
-            .find(|p| same_coordinate(&p.coordinate, &pc))
-        else {
+        let Some(publ) = published(&pubs, &pc) else {
             return Ok(V::unv(
                 "publication_not_found",
                 format!("{at} has no publication {ps} in the graph (it may be computed)"),
@@ -2662,6 +2655,20 @@ fn use_unknown_v(at: &str, cs: &str) -> V {
         "model_incomplete",
         format!("whether the module of {at} that names {cs} has it needs evaluation"),
     )
+}
+
+/// The publication of `c`: of several, one of which it is certain that it is
+/// one.
+fn published<'p>(
+    pubs: &'p query::PublishesOut,
+    c: &Coordinate,
+) -> Option<&'p query::PublicationOut> {
+    let mut all = pubs
+        .results
+        .iter()
+        .filter(|p| same_coordinate(&p.coordinate, c));
+    let first = all.clone().next();
+    all.find(|p| !p.publish_unknown).or(first)
 }
 
 fn direct_verdict(

@@ -977,6 +977,17 @@ fn bucket_rank(b: Option<&str>) -> u8 {
 /// else the declared constraint as a range. Without build facts nothing says
 /// whether an override, a patch or a `replace` changes what npm, Cargo and Go
 /// are given.
+/// How a build fact writes the version `v` of a row: in Gradle `1` is a lower
+/// bound, `>=1`, and `1!!` is 1 alone.
+fn as_fact(manifest: &str, v: &str) -> String {
+    let gradle = manifest.ends_with(".gradle") || manifest.ends_with(".gradle.kts");
+    match v.strip_suffix("!!") {
+        Some(v) if gradle => v.to_string(),
+        None if gradle && !v.contains(['[', ']', '(', ')', ',', '+', '>']) => format!(">={v}"),
+        _ => v.to_string(),
+    }
+}
+
 fn graph_value(eco: Ecosystem, r: &query::DepRow, computed: bool) -> ResolvedOut {
     let rules = Rules::of(eco, &r.manifest_path);
     let c = Some(cite(&r.repo, &r.ref_name, &r.path, r.line));
@@ -1111,11 +1122,9 @@ pub fn resolved_versions(
             // in place, exactly as when that publisher is absent and the
             // fact was never stored.
             with_fact.insert(mid);
-            // What a platform manages is no use. A lower bound of Gradle is
-            // written `>=1`.
+            // What a platform manages is no use.
             if matches!(frole.as_str(), "direct" | "lock_only") {
-                let value = v.declared.as_ref().unwrap_or(&v.build).value.as_deref();
-                let value = value.map(|v| v.strip_prefix(">=").unwrap_or(v).to_string());
+                let value = v.declared.as_ref().unwrap_or(&v.build).value.clone();
                 fact_vals.insert((mid, fscope.clone(), value));
             }
             let rules = Rules::of(eco, &manifest);
@@ -1154,7 +1163,8 @@ pub fn resolved_versions(
             continue;
         }
         let mut val = graph_value(eco, &r, computed);
-        if fact_vals.contains(&(r.module_id, r.scope.clone(), val.value.clone())) {
+        let of_fact = val.value.as_deref().map(|v| as_fact(&r.manifest_path, v));
+        if fact_vals.contains(&(r.module_id, r.scope.clone(), of_fact)) {
             continue;
         }
         if r.use_unknown {

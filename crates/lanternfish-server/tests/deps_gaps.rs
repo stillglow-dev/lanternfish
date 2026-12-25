@@ -4952,6 +4952,85 @@ fn a_mark_is_no_mark_of_what_stands_beside_it() {
     );
 }
 
+/// A claim is settled by what is certain, whatever stands in front of it: a
+/// publication, or a use in the scope that is asked for.
+#[test]
+fn a_claim_is_settled_by_what_is_certain_beside_a_mark() {
+    const PUB: &str = "apply(plugin = \"maven-publish\")\n";
+    let dir = fixture_dir();
+    let root = "allprojects { group = \"g\"; version = \"1\" }\nconfigure(subprojects.filter { q }) { apply(plugin = \"maven-publish\") }\n";
+    let twice = [
+        ("settings.gradle.kts", "include(\"x:n\", \"y:n\")\n"),
+        ("build.gradle.kts", root),
+        ("x/n/build.gradle.kts", "\n"),
+        ("y/n/build.gradle.kts", PUB),
+    ];
+    let n5 = "configure(subprojects.filter { q }) { dependencies { add(\"testImplementation\", \"g:n:5!!\") } }\n";
+    let own = "plugins { `java-library` }\ndependencies { implementation(\"g:n:1!!\") }\n";
+    let after = [
+        ("settings.gradle.kts", "include(\"a\")\n"),
+        ("build.gradle.kts", n5),
+        ("a/build.gradle.kts", own),
+    ];
+    // The other way round, and the same version twice in one scope.
+    let turned = [
+        ("settings.gradle.kts", "include(\"a\")\n"),
+        (
+            "build.gradle.kts",
+            "configure(subprojects.filter { q }) { dependencies { add(\"implementation\", \"g:n:1!!\") } }\n",
+        ),
+        ("a/build.gradle.kts", own),
+    ];
+    // A lower bound is another thing than that version alone.
+    let loose = [
+        ("settings.gradle.kts", "include(\"a\")\n"),
+        (
+            "build.gradle.kts",
+            "configure(subprojects.filter { q }) { dependencies { add(\"implementation\", \"g:n:1\") } }\n",
+        ),
+        ("a/build.gradle.kts", own),
+    ];
+    let repos = vec![
+        repo(&dir, "x/after", &after),
+        repo(&dir, "x/loose", &loose),
+        repo(&dir, "x/turned", &turned),
+        repo(&dir, "x/twice", &twice),
+    ];
+    let f = build(&dir, repos);
+    let all = ["x/after", "x/loose", "x/turned", "x/twice"];
+    let core = core_on(&f, &f.graph, &all, Arm::Deps);
+    let verdict = |at: &str, kind: &str, subject: Value| {
+        let args = json!({"claims": [{"repo": at, "kind": kind, "subject": subject}]});
+        ask(&core, "verify_claims", args)["ok"]["results"][0].clone()
+    };
+    let got = verdict("x/twice", "publishes", json!({"coordinate": "maven:g:n"}));
+    assert_eq!(got["verdict"], json!("supported"), "{got}");
+    assert!(got.to_string().contains("y/n/build.gradle.kts"), "{got}");
+
+    let of = |scope: &str, range: &str| {
+        let c = format!("maven:g:n@{range}");
+        let subject = json!({"coordinate": c, "via": "direct", "scope": scope});
+        verdict("x/after", "depends_on", subject)
+    };
+    for (scope, range, want) in [
+        ("runtime", "[1,2)", "supported"),
+        ("runtime", "[5,6)", "contradicted"),
+        // The tests may have 5.
+        ("all", "[5,6)", "unverifiable"),
+        ("dev", "[5,6)", "unverifiable"),
+    ] {
+        let got = of(scope, range);
+        assert_eq!(got["verdict"], json!(want), "{scope} {range}: {got}");
+    }
+
+    let args = json!({"coordinate": "maven:g:n"});
+    let a = ask(&core, "lf_deps_resolved_versions", args);
+    let rows = a["ok"]["results"]["results"].as_array().unwrap();
+    let count = |repo: &str| rows.iter().filter(|r| r["repo"] == json!(repo)).count();
+    assert_eq!(count("x/turned"), 1, "{a}");
+    assert_eq!(count("x/loose"), 2, "{a}");
+}
+
 /// A project with the name of a test project that an unread filter lets
 /// through: Gradle publishes it, so who uses it is still found. That it is
 /// published is not certain.

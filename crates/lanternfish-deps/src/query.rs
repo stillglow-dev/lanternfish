@@ -836,7 +836,9 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
     let mut out = Vec::with_capacity(groups.len());
     let forks = Forks::new(conn, vis);
     let computed = crate::facts::store::has_build_facts(conn);
-    for g in groups.into_values() {
+    for mut g in groups.into_values() {
+        // What is certain comes first.
+        g.sort_by_key(|r| r.use_unknown);
         let first = g[0];
         let mut scopes: Vec<String> = g.iter().map(|r| r.scope.clone()).collect();
         scopes.sort_by_key(|s| scope_rank(s));
@@ -861,8 +863,6 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
                 declared.push(fact(r, value, r.constraint_parsed));
             }
         }
-        // What is certain comes first.
-        declared.sort_by_key(|d| d.use_unknown);
         let mut use_unknown_scopes = scopes.clone();
         use_unknown_scopes.retain(|s| !g.iter().any(|r| r.scope == *s && !r.use_unknown));
         // The resolution of the most specific (non-locked) fact; locked rows
