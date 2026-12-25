@@ -1405,6 +1405,18 @@ fn minimum_corpus() -> Vec<(&'static str, &'static str, Vec<Branch>)> {
 #[test]
 fn a_version_that_may_be_in_the_range_settles_no_claim() {
     let (_dir, side) = local_side(minimum_corpus(), "minimum.db");
+    // No parser joins a transitive lock row to its fact today: joined here, so
+    // that the claims are seen to read what it says.
+    let joined = rusqlite::Connection::open(&side.graph)
+        .unwrap()
+        .execute(
+            "UPDATE bf_fact SET dependency_id =
+                (SELECT id FROM dependency d WHERE d.name = bf_fact.name AND d.lock_only = 1)
+              WHERE name = 'org.x:deep'",
+            [],
+        )
+        .unwrap();
+    assert!(joined > 0);
     let c = open_core(&side);
     let p = Principal::user("alice");
     let ask = |repo: &str, kind: &str, subject: Value| {
@@ -1467,8 +1479,10 @@ fn a_version_that_may_be_in_the_range_settles_no_claim() {
         depends("h/locked", "maven:org.x:deep@(,2.0.0]", "any"),
         pair("supported", "path")
     );
-    let (verdict, _) = depends("h/locked", "maven:org.x:deep@(,1.0.0]", "any");
-    assert_eq!(verdict, "unverifiable");
+    assert_eq!(
+        depends("h/locked", "maven:org.x:deep@(,1.0.0]", "any"),
+        pair("unverifiable", "route_unchecked")
+    );
 
     // The same through the tools of the graph.
     let tool = |name: &str, args: Value| match tools::call(&c, &p, name, &args, CancelToken::new())
