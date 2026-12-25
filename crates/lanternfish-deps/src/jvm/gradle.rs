@@ -832,6 +832,24 @@ impl Spread {
         }
     }
 
+    /// A project whose path has a variable in it.
+    fn like(path: String) -> Spread {
+        Spread {
+            with_self: true,
+            of_root: false,
+            excl: vec![Excl::Unlike(path)],
+            open: true,
+        }
+    }
+
+    /// The path with a variable of the one project that it is for.
+    fn template(&self) -> Option<&str> {
+        self.excl.iter().find_map(|e| match e {
+            Excl::Unlike(path) => Some(path.as_str()),
+            _ => None,
+        })
+    }
+
     /// The path of the project that it is for, when it is one.
     fn only(&self) -> Option<&str> {
         self.excl.iter().find_map(|e| match e {
@@ -1117,6 +1135,8 @@ enum Excl {
     /// Every one but the project `path`, by the path in the script:
     /// `project(":x") { ... }`.
     Not(String),
+    /// Every one that `project(":x_$y")` cannot be, by that path.
+    Unlike(String),
 }
 
 /// Plugins that publish a project's artifacts.
@@ -1553,6 +1573,13 @@ fn is_test_set(
     let mut k = word;
     while let Some(t) = k.checked_sub(1).and_then(|k| toks.get(k)) {
         crate::work::step(1);
+        let next = toks.get(k);
+        // The end of another statement.
+        if next.is_some_and(|n| n.line != t.line && !n.is_p('.') && !t.is_p('.'))
+            || chain.len() > MAX_TYPE
+        {
+            break;
+        }
         k -= 1;
         if t.is_p(')') || t.is_p(']') {
             match m.get(k).copied().filter(|&o| o < k) {
@@ -1560,26 +1587,11 @@ fn is_test_set(
                 None => break,
             }
             // The name in the brackets.
-            chain.extend(
-                toks.get(k + 1)
-                    .filter(|t| t.kind == Kind::Str)
-                    .map(|t| &t.text[..]),
-            );
-            continue;
-        }
-        if t.kind == Kind::Ident && !is_keyword(&t.text) {
+            let name = toks.get(k + 1).filter(|t| t.kind == Kind::Str);
+            chain.extend(name.map(|t| &t.text[..]));
+        } else if t.kind == Kind::Ident && !is_keyword(&t.text) {
             chain.push(&t.text);
         } else if !['.', '=', '?', '!'].iter().any(|&c| t.is_p(c)) && !t.is_id("by") {
-            break;
-        }
-        // Another statement.
-        if toks
-            .get(k + 1)
-            .is_some_and(|n| n.line != t.line && !n.is_p('.'))
-        {
-            break;
-        }
-        if chain.len() > MAX_TYPE {
             break;
         }
     }
@@ -1981,7 +1993,17 @@ impl Scanner<'_> {
             // gives it no project, and what else is there was no project.
             if b.of.is_some() || (b.name == "configure" && !b.is_cross()) {
                 if b.name == "project" {
-                    return Targets::of(b.of.clone().unwrap_or(On::Others));
+                    let on = b.of.clone().unwrap_or(On::Others);
+                    let computed = b
+                        .label
+                        .as_ref()
+                        .filter(|l| l.starts_with(':') && l.contains('$'));
+                    return match (on, computed) {
+                        (On::Others, Some(path)) => {
+                            Targets::These(vec![Spread::like(path.clone())])
+                        }
+                        (on, _) => Targets::of(on),
+                    };
                 }
                 continue;
             }
@@ -4250,6 +4272,34 @@ struct Gradle<'a> {
     by_leaf: HashMap<(String, String), Vec<usize>>,
 }
 
+/// Whether the project path `s`, which has variables in it, can be `path`. What
+/// is linked to a variable by a dot can be a part of it.
+fn can_be(s: &str, path: &str) -> bool {
+    crate::work::step(path.len());
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+    let mut parts = s.split('$').enumerate().map(|(i, part)| match i {
+        0 => part,
+        _ => match part.strip_prefix('{') {
+            Some(p) => p.split_once('}').map_or("", |(_, rest)| rest),
+            None => part.trim_start_matches(word),
+        },
+    });
+    let Some(mut left) = parts.next().and_then(|p| path.strip_prefix(p)) else {
+        return false;
+    };
+    let rest: Vec<&str> = parts.collect();
+    let Some((last, between)) = rest.split_last() else {
+        return left.is_empty();
+    };
+    for part in between {
+        match left.find(part) {
+            Some(at) => left = left.get(at + part.len()..).unwrap_or(""),
+            None => return false,
+        }
+    }
+    left.ends_with(last)
+}
+
 /// Whether the project `path` is below `base`, or that itself.
 fn is_in(path: &str, base: &str, with_self: bool) -> bool {
     match path == base {
@@ -5459,7 +5509,17 @@ impl<'a> Gradle<'a> {
             let Some(rf) = self.scripts.get(s).map(|s| &s.facts) else {
                 continue;
             };
-            if let Some(why) = self.excluded(at, p, sp) {
+            // The script stands for the projects that have none.
+            let stays = || {
+                at.script == p.script
+                    && s == p.script
+                    && !self.projects.iter().any(|r| {
+                        let other = r.root == p.root && r.script != p.script;
+                        other && self.excluded(at, r, sp).is_none()
+                    })
+            };
+            let why = self.excluded(at, p, sp).filter(|_| !stays());
+            if let Some(why) = why {
                 // One block for another project says nothing of this one.
                 if sp.only().is_none() {
                     filtered.push(why);
@@ -5653,6 +5713,9 @@ impl<'a> Gradle<'a> {
         for e in &sp.excl {
             match e {
                 Excl::Path(_) | Excl::Outside { .. } | Excl::Not(_) if !p.names_read => {}
+                Excl::Unlike(path) if p.names_read && !can_be(path, &p.path) => {
+                    return Some(format!("not `project({path:?})`"));
+                }
                 Excl::Not(path) if self.path_in(at, p, path) != p.path => {
                     return Some(format!("not `project({path:?})`"));
                 }
@@ -5705,6 +5768,7 @@ impl<'a> Gradle<'a> {
     fn may_exclude(&self, at: &Project, p: &Project, sp: &Spread) -> bool {
         let known = |e: &Excl| match e {
             Excl::Path(_) | Excl::Outside { .. } | Excl::Not(_) => p.names_read,
+            Excl::Unlike(_) => false,
             Excl::Name(_) => p.named,
             Excl::NameRef(r) => p.named && self.consts.contains_key(r),
             Excl::Set(s) => {
@@ -7344,6 +7408,10 @@ impl Reached {
                         out.idle.insert((q, k, n));
                     }
                     for (part, sp) in d.to.iter().enumerate() {
+                        // It stays where it is.
+                        if sp.template().is_some() {
+                            continue;
+                        }
                         if let Some(path) = sp.only() {
                             if let Some(to) = out.one(g, p, path) {
                                 left = left.saturating_sub(1);
@@ -7416,6 +7484,13 @@ impl Reached {
     ) -> Option<bool> {
         let mut sure: Option<bool> = None;
         for sp in to {
+            if sp.template().is_some() {
+                let can = all.any(g, &p.root, ":", |r| {
+                    r.module.is_some() && g.excluded(p, r, sp).is_none()
+                });
+                sure = Some(sure.unwrap_or(true) && !can && p.names_read);
+                continue;
+            }
             let (found, known) = match sp.only() {
                 Some(path) => {
                     let found = self.one(g, p, path);
@@ -7512,7 +7587,9 @@ impl Reached {
             all.filter_map(move |(n, d)| {
                 crate::work::step(1);
                 let (p, from) = (p?, g.projects.get(q)?);
-                let mut to = d.to.iter().filter(|sp| sp.only().is_none());
+                let mut to =
+                    d.to.iter()
+                        .filter(|sp| sp.only().is_none() && sp.template().is_none());
                 // For sure by one of them, or perhaps.
                 let hits = |sp: &&Spread| g.excluded(from, p, sp).is_none();
                 let first = to.find(hits)?;
@@ -7537,7 +7614,8 @@ impl Reached {
             let before = d.to.iter().enumerate().any(|(o, sp)| {
                 let to = sp.only().filter(|_| o < part);
                 let same = to.is_some_and(|path| self.one(g, from, path) == Some(i));
-                same || sp.only().is_none() && g.excluded(from, p, sp).is_none()
+                let several = sp.only().is_none() && sp.template().is_none();
+                same || several && g.excluded(from, p, sp).is_none()
             });
             let open = self.is_idle(q, k, n, d);
             (!before).then(|| (d, s.file, k, q, d.to.get(part), open))

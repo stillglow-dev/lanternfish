@@ -845,6 +845,7 @@ impl Gradle<'_> {
         let read = p.path == ":" || p.placed == Placed::Known;
         let all = |sp: &Spread| match sp.only() {
             Some(path) => p.names_read && self.named(p, Some(path)).is_some(),
+            None if sp.template().is_some() => false,
             None => p.dir == p.root || self.layout(&p.root).is_none_or(|l| l.unread.is_none()),
         };
         read && !to.is_empty() && to.iter().all(all)

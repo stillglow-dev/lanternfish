@@ -125,6 +125,11 @@ fn a_block_gives_its_rows_to_the_projects_that_it_is_for() {
             "configure(subprojects + project(':a') - project(':b')) { D }",
             "a/c? a? b?",
         ),
+        ("project(\":a$x\") { D }", ".?"),
+        ("project(\":a:${x.y}\") { D }", ".?"),
+        // None of those with a script can be it, or it has none.
+        ("project(\":z_$x\") { D }", "."),
+        ("project(\":a:z_$x.y\") { D }", "."),
         // One that has no script is not there: the script keeps the row.
         ("project(':gone') { D }", "."),
         ("configure([project(':a'), project(':gone')]) { D }", ". a"),
@@ -331,6 +336,13 @@ fn only_a_source_set_makes_a_dependency_one_of_the_tests() {
             Test,
         ),
         ("testing.suites.register(\"functional\") { D }", Test),
+        ("sourceSets.test.java.srcDirs()\nD", Compile),
+        ("sourceSets.named(\"test\")\nD", Compile),
+        (
+            "kotlin {\n lib(\"x.test\")\n sourceSets {\n all { }\n commonMain.D } }",
+            Compile,
+        ),
+        ("kotlin.sourceSets\n.commonTest\n.D", Test),
         (
             "project(\":x-test\") { testing { suites { named(\"test\") { D } } } }",
             Test,
@@ -532,4 +544,24 @@ fn rows_for_other_projects_have_a_cap_that_is_told() {
     // One of its own for each, and the others.
     let most = crate::jvm::gradle::MAX_FAR + n;
     assert_eq!(out.dependencies.len(), most);
+}
+
+/// A root script stands for the projects that have none, also for what it
+/// publishes of them.
+#[test]
+fn a_script_publishes_for_projects_without_one() {
+    let run = |more: &[(&str, &str)]| {
+        let mut spec = vec![
+            ("settings.gradle", "rootProject.name = 'r'\ninclude 'a'\n"),
+            (
+                "build.gradle",
+                "allprojects { group = 'g' }\nsubprojects { apply plugin: 'maven-publish' }\n",
+            ),
+        ];
+        spec.extend(more);
+        let all = pubs(&run(&spec));
+        all.into_iter().map(|p| p.0).collect::<Vec<_>>()
+    };
+    assert_eq!(run(&[]), ["g:r"]);
+    assert_eq!(run(&[("a/build.gradle", "")]), ["g:a"]);
 }
