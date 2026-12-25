@@ -358,7 +358,7 @@ pub(super) struct Settings<'t> {
     scopes: HashMap<&'t str, Option<Place<'t>>>,
     /// `replace-registry-host`.
     replaces: Option<Option<&'t str>>,
-    /// The settings with a value with which every version of npm fails.
+    /// The settings with a value with which a version of npm fails.
     fails: Vec<&'t str>,
 }
 
@@ -373,6 +373,7 @@ impl<'t> Settings<'t> {
             }
             let (key, value) = line.split_once('=').unwrap_or((line, "true"));
             let is_odd = is_json(value);
+            let is_blank = optional == Optional::Unset && is_optional(value);
             let value = match plain(value) {
                 None if is_optional(value) => match optional {
                     Optional::Set => None,
@@ -413,7 +414,9 @@ impl<'t> Settings<'t> {
                 continue;
             }
             let value = value.map(str::trim);
-            if let Some(fails) = fails_with(key, value) {
+            // Here a variable that is not there leaves an empty value.
+            let given = if is_blank { Some("") } else { value };
+            if let Some(fails) = fails_with(key, given) {
                 // Of two the last one counts here as well.
                 out.fails.retain(|other| *other != key);
                 out.fails.extend(fails.then_some(key));
@@ -491,20 +494,90 @@ impl<'t> Settings<'t> {
     }
 }
 
-/// Whether every version of npm fails with this value; `None` for a setting that
-/// is not looked at here. Each was tried with npm 10.9.11, 11.21.3 and 12.2.3.
-/// `None` for the value: the environment decides on it.
+/// Whether a version of npm fails with this value, or can; `None` for a setting
+/// that is not looked at here. Each was tried with npm 10.9.11, 11.21.3 and
+/// 12.2.3, as were all other settings with an empty value, a word, `true`, `null`
+/// and `${X?}`. `None` for the value: the environment decides on it.
 fn fails_with(key: &str, value: Option<&str>) -> Option<bool> {
     Some(match key {
         // It takes these for no text.
         "cache" | "prefix" | "user-agent" => matches!(value, Some("true" | "false" | "null")),
-        "cafile" | "logs-dir" => value == Some("true"),
+        "logs-dir" => value == Some("true"),
+        // It reads the current folder as a file.
+        "cafile" => matches!(value, Some("" | "true")),
+        "proxy" | "https-proxy" => value.is_some_and(|v| !is_proxy(v)),
+        "before" => value.is_some_and(|v| !(is_off(value) || is_date(v))),
+        "loglevel" => value.is_some_and(|v| !LEVELS.contains(&v)),
+        "lockfile-version" => value.is_some_and(|v| {
+            let number = v.parse::<f64>().ok();
+            !matches!(v, "null" | "undefined")
+                && !number.is_some_and(|n| [1.0, 2.0, 3.0].contains(&n))
+        }),
+        "searchexclude" => matches!(value, Some("true" | "false" | "null")),
+        // npm 10 does not know these two.
+        "min-release-age-exclude" => matches!(value, Some("true" | "false" | "null")),
+        "min-release-age" => value.is_some_and(|v| {
+            !matches!(v, "" | "true" | "false" | "null") && v.parse::<f64>().is_err()
+        }),
         // Without a scheme it is no address.
         "registry" => value.is_some_and(|v| !v.contains(':')),
         // These have to be for one registry (`//host/:_authToken`).
         "_auth" | "_authToken" | "_password" | "username" => value != Some("") && !is_off(value),
         _ => return None,
     })
+}
+
+/// What `loglevel` can be.
+const LEVELS: [&str; 8] = [
+    "error", "http", "info", "notice", "silent", "silly", "verbose", "warn",
+];
+
+/// Whether npm can use an address as that of a proxy, or takes it for none.
+fn is_proxy(value: &str) -> bool {
+    let place = |scheme: &str| {
+        let start = value.get(..scheme.len())?;
+        let rest = value.get(scheme.len()..)?;
+        start.eq_ignore_ascii_case(scheme).then_some(rest)
+    };
+    let host = place("http://").or_else(|| place("https://"));
+    value.is_empty()
+        || is_off(Some(value))
+        || host.is_some_and(|h| !h.is_empty() && !h.contains([' ', '\t']))
+}
+
+/// Whether a value is a date in the form `2020-01-31`, with or without a time.
+/// JavaScript reads other texts as one too, which are not looked at.
+fn is_date(value: &str) -> bool {
+    let (day, time) = value.split_once('T').unwrap_or((value, ""));
+    // Numbers of two digits, up to these.
+    let all = |text: &str, sign: char, most: &[u32]| {
+        let parts: Vec<&str> = text.split(sign).collect();
+        parts.len() == most.len()
+            && parts.iter().zip(most).all(|(part, most)| {
+                let digits = part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit());
+                digits && part.parse().is_ok_and(|n: u32| n <= *most)
+            })
+    };
+    let has_year = day
+        .get(..4)
+        .is_some_and(|y| y.bytes().all(|b| b.is_ascii_digit()));
+    let rest = day.get(4..).and_then(|rest| rest.strip_prefix('-'));
+    let day = rest.is_some_and(|rest| all(rest, '-', &[12, 31]) && !rest.contains("00"));
+    if time.is_empty() {
+        return has_year && day && !value.ends_with('T');
+    }
+    let (clock, zone) = match time.strip_suffix('Z') {
+        Some(clock) => (clock, None),
+        None => match time.split_once(['+', '-']) {
+            Some((clock, zone)) => (clock, Some(zone)),
+            None => (time, None),
+        },
+    };
+    let (clock, part) = clock.split_once('.').unwrap_or((clock, "0"));
+    let seconds = clock.len() > "00:00".len();
+    let clock = all(clock, ':', if seconds { &[23, 59, 59] } else { &[23, 59] });
+    let part = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    has_year && day && clock && part && zone.is_none_or(|z| all(z, ':', &[23, 59]))
 }
 
 /// Whether a value is a variable that need not be there, and nothing else.
@@ -519,20 +592,28 @@ fn is_printed(b: u8) -> bool {
 }
 
 /// What else is read here, besides the registries of scopes.
-const OTHERS: [&str; 17] = [
+const OTHERS: [&str; 25] = [
     "_auth",
     "_authToken",
     "_password",
     "allow-git",
     "allow-remote",
+    "before",
     "cache",
     "cafile",
     "engine-strict",
     "extension-file",
+    "https-proxy",
+    "lockfile-version",
+    "loglevel",
     "logs-dir",
+    "min-release-age",
+    "min-release-age-exclude",
     "prefix",
+    "proxy",
     "registry",
     "replace-registry-host",
+    "searchexclude",
     "strict-allow-scripts",
     "strict-npmrc",
     "user-agent",
@@ -1295,7 +1376,7 @@ mod tests {
         assert_eq!(ignores("legacy-peer-deps=${X?}"), Says::ByVersion);
     }
 
-    /// Every version of npm fails with these. Each was tried with npm 10.9.11,
+    /// A version of npm fails with each of these, and mostly all. Each was tried with npm 10.9.11,
     /// 11.21.3 and 12.2.3.
     #[test]
     fn a_value_that_npm_cannot_use_is_unclear() {
@@ -1334,6 +1415,46 @@ mod tests {
             "_password=x",
             "username=x",
             "cache=false\nprefix=x\nregistry=https://registry.npmjs.org/",
+            // Nothing is no file, also when the variable is not there.
+            "cafile=",
+            "cafile=${X?}",
+            // npm 10 takes the text for the address.
+            "https-proxy=${X?}",
+            "https-proxy=x",
+            "https-proxy=http://",
+            "https-proxy=http://a b",
+            "https-proxy=ftp://x",
+            "proxy=${X?}",
+            "proxy=true",
+            "before=",
+            "before=${X?}",
+            "before=x",
+            "before=true",
+            "before",
+            "before=2020-13-01",
+            "before=2020-01-32",
+            "before=2020-01-01T25:00:00Z",
+            "before=2020-01-01T00:00:00Zx",
+            // Something that JavaScript reads as a date, in one way or another.
+            "before=Jan 1 2020",
+            "loglevel=",
+            "loglevel=${X?}",
+            "loglevel=null",
+            "loglevel=undefined",
+            "loglevel=Info",
+            "loglevel=timing",
+            "loglevel[]=info",
+            "lockfile-version=",
+            "lockfile-version=${X?}",
+            "lockfile-version=4",
+            "lockfile-version=false",
+            "lockfile-version=0x2",
+            "searchexclude=null",
+            "searchexclude=false",
+            // For npm 11 and 12.
+            "min-release-age=1d",
+            "min-release-age=undefined",
+            "min-release-age-exclude=true",
         ] {
             assert!(is_unclear(text), "{text:?}");
         }
@@ -1357,6 +1478,32 @@ mod tests {
             "_authToken=false",
             "//registry.npmjs.org/:_authToken=x",
             "@s:registry=true",
+            "cafile=${X}",
+            "https-proxy=",
+            "https-proxy=null",
+            "https-proxy=${X}",
+            "https-proxy=HTTP://127.0.0.1:9",
+            "proxy=https://x",
+            "proxy=x\nproxy=false",
+            "noproxy=true",
+            "before=null",
+            "before=undefined",
+            "before=${X}",
+            "before=2020-01-01",
+            "before=\"2020-01-01\"",
+            "before=2020-01-01T10:59:59.123Z",
+            "before=2020-01-01T10:59+02:00",
+            "loglevel=silent",
+            "loglevel=\"http\"",
+            "loglevel=x\nloglevel=info",
+            "lockfile-version=3",
+            "lockfile-version=02",
+            "lockfile-version=null",
+            "searchexclude=",
+            "searchexclude=x",
+            "min-release-age=",
+            "min-release-age=7",
+            "min-release-age-exclude=x",
         ] {
             assert!(!is_unclear(text), "{text:?}");
         }

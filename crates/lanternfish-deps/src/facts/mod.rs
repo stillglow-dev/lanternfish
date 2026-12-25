@@ -185,7 +185,8 @@ use crate::version::{Scheme, Version};
 /// that has settings plugins alone; and in a Kotlin script beside logic that is
 /// away a name counts as Gradle's in fewer places (`project.include("x")`,
 /// `java { args("x") }`, `format("x")`); and an autoinstaller of Rush is not noted
-/// beside a `rush.json` that is not read.
+/// beside a `rush.json` that is not read. The join of lockfiles goes by the rules
+/// of version 10.
 /// 21, 23, 26 to 33, 36 to 38 and 41 are left out: other changes that are not in
 /// here can have them.
 /// Raise it with every change of these rules: only facts of the same version

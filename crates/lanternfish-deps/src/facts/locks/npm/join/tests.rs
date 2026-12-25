@@ -6618,6 +6618,16 @@ fn a_value_that_npm_reads_in_another_way_is_not_read() {
         ("cache=false", NOT_COMPARED),
         ("prefix=null", NOT_COMPARED),
         ("registry=true", NOT_COMPARED),
+        ("cafile=", NOT_COMPARED),
+        ("cafile=${X?}", NOT_COMPARED),
+        ("https-proxy=${X?}", NOT_COMPARED),
+        ("before=x", NOT_COMPARED),
+        ("loglevel=x", NOT_COMPARED),
+        ("lockfile-version=9", NOT_COMPARED),
+        (
+            "before=2024-01-01\nloglevel=warn\nlockfile-version=2",
+            "read",
+        ),
         ("cache=x\nprefix=x", "read"),
         ("registry=https://registry.npmjs.org/", "read"),
     ] {
