@@ -757,10 +757,13 @@ impl<'a> Extractor<'a> {
             if is_rush_file(&f.path) {
                 continue;
             }
+            let dir = dirname(&f.path).to_string();
             let Some(text) = self.text_of(i, f) else {
+                if is_npmrc(&f.path) {
+                    hooks.insert(dir);
+                }
                 continue;
             };
-            let dir = dirname(&f.path).to_string();
             match basename(&f.path) {
                 "package.json" => {
                     if let Some(p) = self.read_package_json(i, dir, text) {
@@ -802,8 +805,9 @@ impl<'a> Extractor<'a> {
             }
         }
 
+        // A `.npmrc` that is there and not read can name such a file.
         let unread = self.input.unread.iter();
-        let unread = unread.filter(|p| PNPMFILES.contains(&basename(p)));
+        let unread = unread.filter(|p| PNPMFILES.contains(&basename(p)) || is_npmrc(p));
         hooks.extend(unread.map(|p| dirname(p).to_string()));
         let rush = self.read_rush();
         self.link(&pkgs, &workspaces, &yarnrcs, &locks, &hooks, &bun, &rush);
@@ -2325,7 +2329,6 @@ impl<'a> Extractor<'a> {
             .collect();
         // One that is there counts, whether it was read or not: a link, one that
         // is too large.
-        let is_npmrc = |path: &str| basename(path) == ".npmrc";
         let unread = self.input.unread.iter().filter(|p| is_npmrc(p));
         let read = files.iter().filter(|f| is_npmrc(&f.path));
         let npmrcs: HashMap<&str, Npmrc<'_>> = unread
@@ -3263,6 +3266,10 @@ fn package_of(all: &serde_json::Map<String, Value>, entry: &Value) -> Option<Str
 fn is_plugin(name: &str) -> bool {
     let own = name.rsplit('/').next().unwrap_or(name);
     own.starts_with("pnpm-plugin-") || name.starts_with("@pnpm/plugin-")
+}
+
+fn is_npmrc(path: &str) -> bool {
+    basename(path) == ".npmrc"
 }
 
 /// Whether the settings in a `.npmrc` name a file with hooks of pnpm.
@@ -8248,6 +8255,45 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
                 assert_eq!(noted(&out).len(), want, "{at}{path}");
             }
         }
+        // So may a `.npmrc`, which can name such a file: a link, one that is too
+        // large, and one that is no text. It is that of the workspace.
+        let member = file("m/package.json", r#"{"dependencies": {"a": "1"}}"#);
+        for (tool, at, want) in [
+            ("pnpm@10.0.0", "", &["package.json", "m/package.json"][..]),
+            ("pnpm@10.0.0", "m/", &[]),
+            ("npm@10.9.0", "", &[]),
+        ] {
+            let top = format!(
+                r#"{{"packageManager": "{tool}", "workspaces": ["m"], "dependencies": {{"a": "1"}}}}"#
+            );
+            let of = |unread: &[String], npmrc: Option<&[u8]>| {
+                let mut files = vec![
+                    file("package.json", &top),
+                    member.clone(),
+                    file("pnpm-workspace.yaml", yaml),
+                ];
+                files.extend(npmrc.map(|bytes| SourceFile {
+                    bytes: bytes.to_vec(),
+                    ..file(&format!("{at}.npmrc"), "")
+                }));
+                let out = JsParser.parse(&ParseInput {
+                    snapshot: &snapshot,
+                    files: &files,
+                    unread,
+                    gitlinks: &[],
+                    symlinks: &[],
+                    superproject_url: "",
+                    limits: &Limits::DEFAULT,
+                });
+                let mut got: Vec<String> = noted(&out).iter().map(|p| p.to_string()).collect();
+                got.sort_by_key(|p| p.len());
+                got
+            };
+            assert_eq!(of(&[], None), [""; 0], "{tool}");
+            assert_eq!(of(&[], Some(b"a=b\n")), [""; 0], "{tool}");
+            assert_eq!(of(&[format!("{at}.npmrc")], None), want, "{tool} {at}");
+            assert_eq!(of(&[], Some(b"# \xfc\n")), want, "{tool} {at}");
+        }
         // Another tool does not read it.
         for (tool, want) in [("npm@10.9.0", 0), ("", 1)] {
             let top = format!(r#"{{"packageManager": "{tool}"}}"#);
@@ -8747,6 +8793,64 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             };
             assert_eq!(noted(&out), [want], "{unread}");
         }
+    }
+
+    /// Of a `rush.json` that is there and not read it is not known what it lists.
+    #[test]
+    fn below_a_rush_file_that_is_not_read_every_package_is_noted() {
+        const A: &str = r#"{"name": "a", "dependencies": {"b": "1"}}"#;
+        let hooks = "common/config/rush/.pnpmfile.cjs";
+        let config = "common/config/subspaces/s/pnpm-config.json";
+        let all = ["apps/a/package.json", "tools/package.json"];
+        let of = |root: &str, given: &[(&str, &str)], unread: &[&str]| {
+            let mut files: Vec<(String, &str)> = vec![
+                ("package.json".into(), A),
+                (format!("{root}apps/a/package.json"), A),
+                (format!("{root}tools/package.json"), r#"{"name": "t"}"#),
+            ];
+            files.extend(given.iter().map(|(p, t)| (format!("{root}{p}"), *t)));
+            let files: Vec<SourceFile> = files.iter().map(|(p, t)| file(p, t)).collect();
+            let unread: Vec<String> = unread.iter().map(|p| format!("{root}{p}")).collect();
+            let out = JsParser.parse(&ParseInput {
+                snapshot: &snapshot(),
+                files: &files,
+                unread: &unread,
+                gitlinks: &[],
+                symlinks: &[],
+                superproject_url: "",
+                limits: &Limits::DEFAULT,
+            });
+            let strip = |p: &str| p.strip_prefix(root).unwrap_or(p).to_string();
+            let mut got: Vec<String> = noted(&out).into_iter().map(strip).collect();
+            got.sort();
+            got.dedup();
+            got
+        };
+        for root in ["", "w/", "w/x/"] {
+            // It is a link or too large, and the settings are given or not.
+            assert_eq!(of(root, &[(hooks, "")], &["rush.json"]), all, "{root}");
+            assert_eq!(of(root, &[], &["rush.json", hooks]), all, "{root}");
+            assert_eq!(of(root, &[], &["rush.json", config]), all, "{root}");
+            // It is no JSON.
+            let broken = [("rush.json", "{"), (hooks, "")];
+            assert_eq!(of(root, &broken, &[]), all, "{root}");
+            // Settings that change nothing, no settings, and no `rush.json`.
+            let over = r#"{"globalOverrides": {"b": "npm:c@1"}}"#;
+            assert_eq!(of(root, &[(config, over)], &["rush.json"]), all, "{root}");
+            let one = r#"{"globalPackageExtensions": {"a": {"dependencies": {"b": "1"}}}}"#;
+            let given = of(root, &[(config, one)], &["rush.json"]);
+            assert_eq!(given, all[..1], "{root}");
+            assert_eq!(of(root, &[(config, "{}")], &["rush.json"]), [""; 0]);
+            assert_eq!(of(root, &[], &["rush.json"]), [""; 0], "{root}");
+            assert_eq!(of(root, &[(hooks, "")], &[]), [""; 0], "{root}");
+            // One that is read and is for npm.
+            let npm = [("rush.json", r#"{"npmVersion": "6.0.0"}"#), (hooks, "")];
+            assert_eq!(of(root, &npm, &[]), [""; 0], "{root}");
+        }
+        // The settings of another folder say nothing.
+        let other = [("w/common/config/rush/.pnpmfile.cjs", "")];
+        assert_eq!(of("", &other, &["rush.json"]), [""; 0]);
+        assert_eq!(of("w/", &[(hooks, "")], &["a/rush.json"]), [""; 0]);
     }
 
     /// The files that the parser asks for, each once.

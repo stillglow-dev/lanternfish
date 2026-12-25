@@ -3,7 +3,9 @@
 //! `pnpm-config.json`. They are in `common/config/rush` beside the
 //! `rush.json`, or in `common/config/subspaces/<name>`. Here is only what they
 //! may change in the projects that the `rush.json` lists; each of these
-//! projects has a note then.
+//! projects has a note then. Of a `rush.json` that is there and not read (a
+//! link, too large, no JSON) it is not known which ones it lists, nor for which
+//! tool: every package below it has the note then.
 
 use super::*;
 
@@ -164,16 +166,43 @@ pub(super) struct Rush {
     settings: HashMap<String, Settings>,
     /// The places in `projects` of those that list a folder.
     of: HashMap<String, Vec<usize>>,
+    /// The folders with a `rush.json` that was not read and with settings, by
+    /// the length of their path: only one folder above a package has it.
+    unread: HashMap<usize, HashSet<String>>,
 }
+
+/// What a `rush.json` says.
+enum Read {
+    Projects(Project),
+    /// It is for a tool without these settings.
+    Other,
+    Unread,
+}
+
+const PNPM: Manager = Manager {
+    of: BuildSystem::Pnpm,
+    known: true,
+    word: Word::Package,
+    major: None,
+    // Its settings are not in a `pnpm-workspace.yaml`.
+    release: None,
+    pre: false,
+};
 
 impl Rush {
     /// Why the dependencies of the package `name` in `dir` are not certain.
     pub(super) fn notes(&self, dir: &str, name: Option<&str>) -> BTreeSet<&'static str> {
         let name = name.map(|n| Coordinate::new(Ecosystem::Npm, n).name);
         let mut out = BTreeSet::new();
-        for i in self.of.get(dir).into_iter().flatten() {
-            let root = self.projects.get(*i).map(|p| p.root.as_str());
-            let Some(s) = root.and_then(|r| self.settings.get(r)) else {
+        let listed = self.of.get(dir).into_iter().flatten();
+        let listed = listed.filter_map(|i| Some(self.projects.get(*i)?.root.as_str()));
+        let above = (!self.unread.is_empty()).then(|| ups(dir).skip(1));
+        let above = above.into_iter().flatten().filter(|root| {
+            let same = self.unread.get(&root.len());
+            same.is_some_and(|all| all.contains(*root))
+        });
+        for root in listed.chain(above.take(MAX_ROOTS)) {
+            let Some(s) = self.settings.get(root) else {
                 continue;
             };
             out.extend(&s.all);
@@ -189,13 +218,19 @@ impl Extractor<'_> {
     pub(super) fn read_rush(&mut self) -> Rush {
         let mut out = Rush::default();
         let files = self.input.files;
+        let not_given = self.input.unread.iter();
+        let not_given = not_given.filter(|p| basename(p) == "rush.json");
+        let mut unread: HashSet<String> = not_given.map(|p| dirname(p).to_string()).collect();
         for (i, f) in files.iter().enumerate() {
             if basename(&f.path) == "rush.json" {
-                out.projects.extend(self.read_rush_json(i, f));
+                match self.read_rush_json(i, f) {
+                    Read::Projects(p) => out.projects.push(p),
+                    Read::Other => {}
+                    Read::Unread => {
+                        unread.insert(dirname(&f.path).to_string());
+                    }
+                }
             }
-        }
-        if out.projects.is_empty() {
-            return out;
         }
         for (i, p) in out.projects.iter().enumerate() {
             for folder in &p.folders {
@@ -210,6 +245,7 @@ impl Extractor<'_> {
             .projects
             .iter()
             .map(|p| (p.root.clone(), p.manager))
+            .chain(unread.iter().map(|root| (root.clone(), PNPM)))
             .collect();
         for (i, f) in files.iter().enumerate() {
             let Some((root, manager)) = root_of(&f.path).and_then(|r| managers.get_key_value(r))
@@ -238,6 +274,9 @@ impl Extractor<'_> {
                 false => not_in_full::HOOKS,
             });
         }
+        for root in unread.into_iter().filter(|r| out.settings.contains_key(r)) {
+            out.unread.entry(root.len()).or_default().insert(root);
+        }
         out
     }
 
@@ -252,10 +291,14 @@ impl Extractor<'_> {
         Some(self.read_json(i, &text)?.0)
     }
 
-    fn read_rush_json(&mut self, i: usize, f: &SourceFile) -> Option<Project> {
-        let v = self.read_rush_file(i, f)?;
+    fn read_rush_json(&mut self, i: usize, f: &SourceFile) -> Read {
+        let Some(v) = self.read_rush_file(i, f) else {
+            return Read::Unread;
+        };
         // With npm or yarn it has no such settings.
-        let version = v.get("pnpmVersion")?.as_str()?;
+        let Some(version) = v.get("pnpmVersion").and_then(Value::as_str) else {
+            return Read::Other;
+        };
         let end = version.find(|c: char| !c.is_ascii_digit());
         let major = version[..end.unwrap_or(version.len())].parse().ok();
         let root = dirname(&f.path).to_string();
@@ -264,17 +307,9 @@ impl Extractor<'_> {
             let folder = p.get("projectFolder")?.as_str()?;
             join_rel(&root, folder)
         });
-        Some(Project {
+        Read::Projects(Project {
             folders: folders.collect(),
-            manager: Manager {
-                of: BuildSystem::Pnpm,
-                known: true,
-                word: Word::Package,
-                major,
-                // Its settings are not in a `pnpm-workspace.yaml`.
-                release: None,
-                pre: false,
-            },
+            manager: Manager { major, ..PNPM },
             root,
         })
     }

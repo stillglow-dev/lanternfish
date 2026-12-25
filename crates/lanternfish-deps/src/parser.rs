@@ -889,6 +889,93 @@ mod tests {
         }
     }
 
+    /// What is told to the parsers of a tree with these links and folders.
+    fn told(group: ParserGroup, links: &[&str]) -> Vec<String> {
+        let entry = |path: &&str| TreeEntry {
+            mode: EntryMode::Symlink,
+            oid: "0".into(),
+            size: Some(1),
+            path: path.as_bytes().to_vec(),
+        };
+        let entries: Vec<TreeEntry> = links.iter().map(entry).collect();
+        unread_manifests(group, &entries, [])
+    }
+
+    /// Every file that can change what others say, by the parser that is told of it
+    /// when it is there and not given.
+    #[test]
+    fn each_file_that_decides_is_told_to_its_parser_alone() {
+        let js = [
+            "package.json",
+            "pnpm-workspace.yaml",
+            "a/.npmrc",
+            "binding.gyp",
+            ".npm-extension.cjs",
+            ".npm-extension.mjs",
+            ".pnpmfile.cjs",
+            ".pnpmfile.mjs",
+            "a/pnpmfile.js",
+            "rush.json",
+            "a/rush.json",
+            "common/config/rush/pnpm-config.json",
+            "common/config/rush/.pnpmfile.cjs",
+            "common/config/subspaces/s/pnpm-config.json",
+            "common/config/subspaces/s/.pnpmfile-subspace.cjs",
+        ];
+        let cargo = ["Cargo.toml", ".cargo/config.toml", "a/.cargo/config"];
+        let net = [
+            "Directory.Build.rsp",
+            "Pages/Home.razor",
+            "Directory.Build.props",
+        ];
+        let all: Vec<&str> = [&js[..], &cargo, &net].concat();
+        // Each alone: beside a configuration of Cargo more files count.
+        let of = |group| -> Vec<&str> {
+            let is_told = |path: &&&str| !told(group, &[**path]).is_empty();
+            all.iter().filter(is_told).copied().collect()
+        };
+        assert_eq!(of(ParserGroup::Js), js);
+        assert_eq!(of(ParserGroup::GoCargo), cargo);
+        assert_eq!(of(ParserGroup::PythonDotnet), net);
+        for path in [
+            "pnpm-config.json",
+            "config/rush/pnpm-config.json",
+            "README.md",
+        ] {
+            assert_eq!(told(ParserGroup::Js, &[path]), [""; 0], "{path}");
+        }
+    }
+
+    /// A folder in the place of a file counts for Cargo, which fails then. The
+    /// files of pnpm, Rush and .NET count only as files, also in such a folder and
+    /// beside a configuration of Cargo.
+    #[test]
+    fn a_folder_with_the_name_of_a_file_counts_for_cargo_alone() {
+        let links = [
+            ".cargo/config.toml/rush.json",
+            ".pnpmfile.cjs/a",
+            "rush.json/b",
+            "more.toml/.npmrc",
+            "more.toml/Directory.Build.rsp",
+            "Directory.Build.rsp/c.toml",
+        ];
+        let of = |group| told(group, &links);
+        assert_eq!(of(ParserGroup::Js), [links[0], links[3]]);
+        assert_eq!(of(ParserGroup::PythonDotnet), [links[4]]);
+        // No file is Cargo's configuration here, so nothing can be included.
+        assert_eq!(of(ParserGroup::GoCargo), [".cargo/config.toml"]);
+        let mut beside = links.to_vec();
+        beside[0] = ".cargo/config.toml";
+        assert_eq!(
+            told(ParserGroup::GoCargo, &beside),
+            [
+                ".cargo/config.toml",
+                "Directory.Build.rsp/c.toml",
+                "more.toml"
+            ]
+        );
+    }
+
     #[test]
     fn roles_follow_path_segments() {
         let r = classify_role;
