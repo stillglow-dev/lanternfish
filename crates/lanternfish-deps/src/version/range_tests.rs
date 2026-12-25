@@ -647,8 +647,11 @@ fn a_gradle_module_meets_a_range_by_both_orders() {
     assert_eq!(turned.version(Rules::Ecosystem, "1.0.0"), Some(true));
     for v in ["1.0.0", "0.1", "9"] {
         assert_eq!(turned.version(g, v), None);
-        assert_eq!(turned.at_least(g, v), None);
     }
+    // A minimum above the numbers of both ends is clear of them.
+    assert_eq!(turned.at_least(g, "1.0.0"), None);
+    assert_eq!(turned.at_least(g, "0.1"), None);
+    assert_eq!(turned.at_least(g, "9"), Some(false));
 }
 
 #[test]
@@ -661,53 +664,215 @@ fn the_manifest_says_whose_rules_apply() {
     assert_eq!(Rules::of(Ecosystem::Npm, "package.json"), Rules::Ecosystem);
 }
 
-/// What is said of a minimum in a Gradle build holds for every version that
-/// Gradle ranks at or above it.
-#[test]
-fn an_answer_about_a_gradle_minimum_holds_for_all_it_allows() {
-    let mut all: Vec<String> = Vec::new();
-    for core in ["1", "1.0", "1.0.0", "1.1", "1.1.0", "2.0.0"] {
-        for end in [
-            "",
-            "-alpha",
-            "-rc",
-            "-SNAPSHOT",
-            ".Final",
-            "-sp",
-            ".SP1",
-            "-jre",
-            "-1",
-        ] {
-            all.push(format!("{core}{end}"));
+/// `count` versions of up to seven numbers with words between and after them.
+fn odd_versions(count: usize) -> Vec<String> {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut pick = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state >> 33).unwrap() % n
+    };
+    let words = [
+        "alpha", "beta", "M1", "rc", "RC2", "SNAPSHOT", "Final", "GA", "sp", "SP1", "jre", "dev",
+        "x", "redhat-1", "1", "0",
+    ];
+    let mut out = Vec::new();
+    while out.len() < count {
+        let mut v = (1 + pick(2)).to_string();
+        for _ in 0..pick(7) {
+            v.push(if pick(5) == 0 { '-' } else { '.' });
+            v.push_str(["0", "0", "1", "2", "10"][pick(5)]);
+        }
+        for _ in 0..pick(3) {
+            v.push_str(["-", "-", ".", "", "_"][pick(5)]);
+            v.push_str(words[pick(words.len())]);
+        }
+        if !out.contains(&v) {
+            out.push(v);
         }
     }
-    let read = |s| Version::read(Scheme::Gradle, s).unwrap();
-    let mut certain = 0;
+    out
+}
+
+/// What is said of a minimum in a Gradle build holds for every version that
+/// Gradle takes over it, whatever its form.
+#[test]
+fn an_answer_about_a_gradle_minimum_holds_for_all_it_allows() {
+    let mut all = odd_versions(130);
+    for v in [
+        "1.2.1",
+        "1.2.1.0.M1",
+        "2.1-1",
+        "2.1-1.0-rc",
+        "2.1.0-alpha",
+        "1-3",
+        "1.2-4",
+    ] {
+        all.push(v.to_string());
+    }
+    let read = |s: &String| Version::read(Scheme::Gradle, s).unwrap();
+    let less = Some(std::cmp::Ordering::Less);
+    let parsed: Vec<Version> = all.iter().map(read).collect();
+    // For each minimum, what may win over it and what a range from it takes.
+    let allowed: Vec<Vec<(bool, bool)>> = parsed
+        .iter()
+        .map(|l| {
+            let of = |v: &Version| (v.wins_over(l) != less, v.order(l) != less);
+            parsed.iter().map(of).collect()
+        })
+        .collect();
+    let (mut certain, mut maybe) = (0, 0);
     for end in &all {
         for range in [
             format!("(,{end}]"),
             format!("(,{end})"),
             format!("[{end},)"),
+            format!("({end},)"),
         ] {
             let a = asked(&range);
-            for least in &all {
-                let Some(place) = a.at_least(Rules::Gradle, least) else {
+            let places: Vec<Option<bool>> =
+                (all.iter().map(|v| a.version(Rules::Ecosystem, v))).collect();
+            for (least, allowed) in all.iter().zip(&allowed) {
+                let minimum = a.constraint(Rules::Gradle, least);
+                let from = a.constraint(Rules::Gradle, &format!("[{least},99)"));
+                if minimum.is_none() {
+                    // What a range allows is more than what a minimum does.
+                    assert_eq!(from, None, "{range} [{least},99)");
+                    maybe += 1;
                     continue;
-                };
+                }
                 certain += 1;
-                for v in &all {
-                    if read(v) >= read(least) {
-                        let got = a.version(Rules::Ecosystem, v);
-                        // A `-1` or a label of another kind is a version that
-                        // nobody named: only the known ones are looked at.
-                        let known = !v.ends_with("-1") && !v.ends_with("-jre");
-                        assert!(got != Some(!place) || !known, "{range} >={least} {v}");
+                for ((v, got), (wins, taken)) in all.iter().zip(&places).zip(allowed) {
+                    if *wins {
+                        assert_ne!(*got, minimum.map(|p| !p), "{range} >={least} {v}");
+                    }
+                    if from.is_some() && *taken {
+                        assert_ne!(*got, from.map(|p| !p), "{range} [{least},99) {v}");
                     }
                 }
             }
         }
     }
-    assert!(certain > 1000, "{certain}");
+    // Near a third: half of all pairs are the other way round.
+    assert!(certain * 5 > maybe * 2, "{certain} {maybe}");
+}
+
+/// The number of parts has no part in it.
+#[test]
+fn a_gradle_minimum_may_lose_to_a_prerelease_of_more_numbers() {
+    let g = Rules::Gradle;
+    let mut v = "1".to_string();
+    for _ in 0..40 {
+        v.push_str(".1");
+        let next = format!("{v}.1");
+        assert_eq!(asked(&format!("(,{v})")).constraint(g, &v), None, "{v}");
+        assert_eq!(asked(&format!("[{v},)")).constraint(g, &v), None, "{v}");
+        let below = asked(&format!("(,{v}]"));
+        assert_eq!(below.constraint(g, &next), Some(false), "{next}");
+        let above = asked(&format!("[{v},)"));
+        assert_eq!(above.constraint(g, &next), Some(true), "{next}");
+    }
+    for (range, least, want) in [
+        ("(,1.2.1)", "1.2.1", None),
+        ("(,2.1]", "2.1-1", None),
+        ("(,2.1-1)", "2.1-1", None),
+        ("(,2.0]", "2.1-1", Some(false)),
+        ("(,1.2.3)", "1.2.5", Some(false)),
+        ("[1.2.3,)", "1.2.5", Some(true)),
+        ("[1.2.3,2)", "1.2.5", None),
+        ("(,1.2.3)", "1.2-4", None),
+        ("(,1.0)", "0.9", None),
+        // One rule of Maven has `1.1-10` above `1.1.3`.
+        ("(,1.1-10.0-M1)", "1.1.3", None),
+        // Of a range Gradle takes `1-7`, and of two versions never.
+        ("(,1.2.3)", "[1.2.5,2)", None),
+        ("(,0.9]", "[1.2.5,2)", Some(false)),
+        ("(,1.2.3)", "]1.2.5,2)", None),
+        ("(,0.9]", "]1.2.5,2)", Some(false)),
+        ("[0.9,)", "]1.2.5,2)", Some(true)),
+    ] {
+        assert_eq!(asked(range).constraint(g, least), want, "{range} {least}");
+    }
+}
+
+/// Which of two requested versions Gradle 8.14.3 resolves to.
+#[test]
+fn gradle_compares_the_bases_of_two_versions_first() {
+    let winner = |a: &str, b: &str| {
+        let read = |s| Version::read(Scheme::Gradle, s).unwrap();
+        read(a).wins_over(&read(b))
+    };
+    for (high, low) in [
+        ("1.2.1.0.M1", "1.2.1"),
+        ("2.1-1.0-rc", "2.1-1"),
+        ("2.1.0-alpha", "2.1-1"),
+        ("1.2.1", "1-3"),
+        ("1.2.3", "1.2-4"),
+        ("1.5", "1.5-rc"),
+        ("1.5.0-rc", "1.5"),
+        ("1.5-rc", "1.2.1"),
+    ] {
+        assert_eq!(
+            winner(high, low),
+            Some(std::cmp::Ordering::Greater),
+            "{high} {low}"
+        );
+        assert_eq!(
+            winner(low, high),
+            Some(std::cmp::Ordering::Less),
+            "{high} {low}"
+        );
+    }
+    // The status of the module decides, and nothing here knows it.
+    assert_eq!(winner("1.5-SNAPSHOT", "1.5-alpha"), None);
+}
+
+/// A declared version in a Gradle build is a minimum: a higher one that is
+/// published satisfies it.
+#[test]
+fn compat_of_a_gradle_version_is_that_of_a_minimum() {
+    let of = |declared: &str, published| {
+        compat(
+            Ecosystem::Maven,
+            Rules::Gradle,
+            Some(declared),
+            None,
+            Some(published),
+        )
+        .0
+    };
+    use Compat::{Outside, Satisfies, Unknown};
+    for (declared, published, want) in [
+        ("1.5", "1.6", Satisfies),
+        ("1.5", "1.5", Satisfies),
+        ("1.5", "1.4", Outside),
+        ("1.5", "1.5.1-rc", Satisfies),
+        // Gradle takes it, and Maven has it below.
+        ("1.5", "1.5.0-rc", Unknown),
+        ("2.1-1", "2.1.0-alpha", Unknown),
+        // The two rules of Maven differ on it.
+        ("1.2.3", "1.2-4", Unknown),
+        ("1.5!!", "1.5", Satisfies),
+        ("1.5!!", "1.6", Outside),
+        ("strictly=1.5", "1.6", Outside),
+        ("strictly=1.5;prefer=1.4", "1.5", Satisfies),
+        ("strictly=[1.0,2.0);prefer=1.5", "1.6", Satisfies),
+        ("strictly=[1.0,2.0)", "2.1", Outside),
+        ("force=1.5", "1.6", Outside),
+        ("force=1.5", "1.5", Satisfies),
+        ("[1.0,2.0)", "1.6", Satisfies),
+        ("[1.0,2.0)", "2.1", Outside),
+        ("[1.5]", "1.6", Outside),
+        ("require=1.5;reject=1.6", "1.6", Unknown),
+        ("strictly=[1,2);reject=1.6", "1.6", Unknown),
+        ("prefer=1.5", "1.6", Unknown),
+        ("strictly=?", "1.6", Unknown),
+        ("reject=?", "1.6", Unknown),
+        ("1.+", "1.6", Unknown),
+    ] {
+        assert_eq!(of(declared, published), want, "{declared} {published}");
+    }
 }
 
 #[test]
@@ -731,14 +896,14 @@ fn compat_of_a_gradle_module_needs_both_orders() {
         assert!(note.contains("Maven and Gradle order it"), "{note}");
     }
     for published in ["1.0.0", "1.1.0", "0.9", "1.1.0-SNAPSHOT"] {
-        for stated in [Some("1.0.0"), Some("[1.0,2.0)"), None] {
+        for (stated, locked) in [
+            (Some("[1.0,2.0)"), None),
+            (None, None),
+            (None, Some("1.0.0")),
+        ] {
             assert_eq!(
-                of(g, stated, None, published),
-                of(own, stated, None, published)
-            );
-            assert_eq!(
-                of(g, None, Some("1.0.0"), published),
-                of(own, None, Some("1.0.0"), published)
+                of(g, stated, locked, published),
+                of(own, stated, locked, published)
             );
         }
     }

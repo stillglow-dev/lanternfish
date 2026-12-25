@@ -928,11 +928,10 @@ pub const OTHER_BUILD_FACTS: &str = "the graph's build facts are of another vers
 /// on the graph alone, never on who asks. Every build-fact field is then
 /// `not_computed`.
 pub fn build_facts_missing(conn: &Connection) -> Option<&'static str> {
-    let version = conn.query_row(
-        "SELECT value FROM meta WHERE key = 'bf_resolver_version'",
-        [],
-        |r| r.get::<_, String>(0),
-    );
+    // Asked once for each row: the statement is kept.
+    let version = conn
+        .prepare_cached("SELECT value FROM meta WHERE key = 'bf_resolver_version'")
+        .and_then(|mut s| s.query_row([], |r| r.get::<_, String>(0)));
     match version {
         Ok(v) if v == super::RESOLVER_VERSION => None,
         Err(rusqlite::Error::QueryReturnedNoRows) => Some(NO_BUILD_FACTS),

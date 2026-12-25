@@ -1564,13 +1564,19 @@ mod tests {
         assert_eq!(of("1.0.0.SP1", "(1.0.0,)"), "maybe");
         assert_eq!(of("1.0.0.SP1", "(,0.9]"), "outside");
         assert_eq!(of("1.0.0.SP1", "[0.9,)"), "inside");
-        assert_eq!(of("1.0.0", "(,1.0.0)"), "outside");
+        // `1.0.0.0-rc` is above it for Gradle, and below for Maven.
+        assert_eq!(of("1.0.0", "(,1.0.0)"), "maybe");
+        assert_eq!(of("1.2.1", "(,1.2.1)"), "maybe");
+        assert_eq!(of("2.1-1", "(,2.1-1)"), "maybe");
+        assert_eq!(of("1.0.1", "(,1.0.0]"), "outside");
         assert_eq!(of("1.5", "(,1.5)"), "maybe");
         assert_eq!(of("1.6", "[1.0,1.5)"), "outside");
         // The upper end of a declared range does not hold.
         assert_eq!(of("[1.0,2.0)", "[3.0,4.0)"), "maybe");
         assert_eq!(of("[1.0,2.0)", "[0.5,2.0)"), "maybe");
         assert_eq!(of("[1.0,2.0)", "(,0.9]"), "outside");
+        assert_eq!(of("]1.0,2.0[", "(,0.9]"), "outside");
+        assert_eq!(of("]1.0,2.0[", "[3.0,4.0)"), "maybe");
     }
 
     #[test]
@@ -1653,6 +1659,112 @@ mod tests {
         assert_eq!(of("[1.6,2)"), "maybe");
         assert_eq!(of("(,1.4]"), "outside");
         assert_eq!(of("[1.4,)"), "inside");
+    }
+
+    /// The facts of one repository go by the rules of its tool too, in every
+    /// slot.
+    #[test]
+    fn build_facts_of_a_gradle_module_are_a_minimum() {
+        let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+            <artifactId>app</artifactId><version>1</version><dependencies><dependency>\
+            <groupId>org.acme</groupId><artifactId>a</artifactId><version>1.2.1</version>\
+            </dependency></dependencies></project>";
+        let script = gradle("1.2.1");
+        let conn = graph(&[
+            ("h/g", &[("build.gradle.kts", script.as_str())]),
+            ("h/m", &[("pom.xml", pom)]),
+        ]);
+        let ff = FactFilters {
+            module: None,
+            coordinate: None,
+            scopes: Vec::new(),
+            include_lock_only: true,
+            include_nonprimary: true,
+            limit: 10,
+        };
+        let of = |repo: &str, range: &str| {
+            let out = build_facts(&conn, repo, "refs/heads/main", &ff, &Visible::All).unwrap();
+            let asked = r(Ecosystem::Maven, range);
+            let one = &out.results[..];
+            assert_eq!(one.len(), 1);
+            one[0].build.bucket(&asked)
+        };
+        for (range, in_gradle, in_maven) in [
+            ("(,1.2.1)", "maybe", "outside"),
+            ("[1.3,2)", "maybe", "outside"),
+            ("[1.2.1,2)", "maybe", "inside"),
+            ("(,1.2.0]", "outside", "outside"),
+        ] {
+            assert_eq!(of("h/g", range), in_gradle, "{range}");
+            assert_eq!(of("h/m", range), in_maven, "{range}");
+        }
+    }
+
+    /// Without a build fact an npm or Cargo declaration is still settled when
+    /// the graph has the facts of this version, which would name an override.
+    #[test]
+    fn an_npm_or_cargo_row_without_a_fact_is_settled() {
+        let npm = r#"{"name":"a","version":"1.0.0","dependencies":{"x":"1.2.0"}}"#;
+        let cargo = "[package]\nname = \"app\"\nversion = \"1.0.0\"\n\
+                     [dependencies]\nx = \"=1.2.0\"\n";
+        for (files, coordinate) in [
+            (&[("package.json", npm)][..], "npm:x"),
+            (&[("Cargo.toml", cargo), ("src/lib.rs", "")][..], "cargo:x"),
+        ] {
+            let conn = graph(&[("h/app", files)]);
+            conn.execute_batch("DELETE FROM bf_fact").unwrap();
+            let got = buckets_in(&conn, coordinate, &["^1.0.0", ">=2.0.0"]);
+            assert_eq!(got, ["inside", "outside"], "{coordinate}");
+            conn.execute_batch("DELETE FROM meta WHERE key = 'bf_resolver_version'")
+                .unwrap();
+            let got = buckets_in(&conn, coordinate, &["^1.0.0", ">=2.0.0"]);
+            assert_eq!(got, ["maybe", "maybe"], "{coordinate}");
+        }
+    }
+
+    /// More groups than are listed: the total counts all of them, and those
+    /// with as many rows come by value, kind and bucket.
+    #[test]
+    fn version_groups_are_counted_before_the_cut_and_have_one_order() {
+        let manifest = |version: &str, rest: &str| {
+            format!(r#"{{"name":"a","version":"1.0.0","dependencies":{{"x":"{version}"}}{rest}}}"#)
+        };
+        let overridden = r#","overrides":{"x":"9.0.0"}"#;
+        let mut texts: Vec<(String, String)> = (10..68)
+            .map(|n| (format!("h/r{n}"), manifest(&format!("1.{n}.0"), "")))
+            .collect();
+        // The same value again, where an override may replace it.
+        texts.push(("h/s".into(), manifest("1.10.0", overridden)));
+        for turned in [false, true] {
+            if turned {
+                texts.reverse();
+            }
+            let files: Vec<[(&str, &str); 1]> = texts
+                .iter()
+                .map(|(_, t)| [("package.json", t.as_str())])
+                .collect();
+            let repos: Vec<(&str, &[(&str, &str)])> = texts
+                .iter()
+                .zip(&files)
+                .map(|((repo, _), f)| (repo.as_str(), &f[..]))
+                .collect();
+            let out = ask(&graph(&repos), "npm:x", ">=2.0.0", &Visible::All);
+            assert_eq!((out.versions.len(), out.versions_total), (50, 59));
+            let got: Vec<(&str, &str)> = out
+                .versions
+                .iter()
+                .map(|g| (g.value.as_str(), g.bucket.as_deref().unwrap()))
+                .collect();
+            assert_eq!(
+                got[..3],
+                [
+                    ("1.10.0", "outside"),
+                    ("1.10.0", "maybe"),
+                    ("1.11.0", "outside")
+                ]
+            );
+            assert!(got.is_sorted_by_key(|(value, _)| *value), "{got:?}");
+        }
     }
 
     /// One value, `outside` in one repository and `maybe` in another: two

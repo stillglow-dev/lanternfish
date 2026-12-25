@@ -1457,7 +1457,15 @@ fn a_graph_without_build_facts_fails_closed() {
             let a = answer(&core, "u", tool, &args);
             match want {
                 Some((m, l)) => assert_disclosed(&a, m, l),
-                None => assert_complete(&a),
+                // Its indirect packages are read; the build facts are missing.
+                None => {
+                    assert_eq!(a["ok"]["complete"], json!(false), "{a}");
+                    assert!(entries(&a).is_empty(), "{a}");
+                    let skipped = a["ok"]["skipped"].as_array().unwrap();
+                    let not_computed = json!("build_facts_not_computed");
+                    assert_eq!(skipped.len(), 1, "{a}");
+                    assert_eq!(skipped[0]["reason"], not_computed, "{a}");
+                }
             }
         }
     }

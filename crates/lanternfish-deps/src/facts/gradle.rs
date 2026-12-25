@@ -1254,7 +1254,7 @@ fn check_lock(locked: &str, declared: Option<&[(ValueKind, String)]>) -> CheckKi
     let mut equal = true;
     for (k, v) in decl {
         let bare = v.trim_start_matches(">=");
-        let order = Version::read(Scheme::Gradle, bare).and_then(|dv| lv.order(&dv));
+        let order = Version::read(Scheme::Gradle, bare).and_then(|dv| lv.wins_over(&dv));
         match (k, order) {
             (ValueKind::Exact, Some(o)) if o != Ordering::Equal => {
                 return CheckKind::LockOutsideDeclared;

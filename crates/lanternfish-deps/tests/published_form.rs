@@ -401,6 +401,43 @@ fn a_hidden_parent_candidate_next_to_a_visible_one_reads_like_an_absent_one() {
     assert_eq!(f.as_deref(), Some("differs"));
 }
 
+/// The rules of the published form belong to the resolver version: what the
+/// ones of another version gave is not served, to anyone.
+#[test]
+fn the_published_form_of_another_version_is_not_computed() {
+    let conn = graph(&[leaf(), repo_r(true, true), consumer()]);
+    let forms = |vis: &Visible| {
+        let f = Filters {
+            include_internal: true,
+            ..Filters::default()
+        };
+        let deps = query::dependencies(&conn, R, &f, vis).unwrap();
+        let mut out: Vec<_> = deps
+            .results
+            .into_iter()
+            .filter(|e| e.published_form.is_some())
+            .map(|e| (e.published_form.unwrap(), e.published_why))
+            .collect();
+        let results = impact_of(&conn, LEAF, vis);
+        for h in &consumer_result(&results).path {
+            out.push((h.published_form.clone().unwrap(), h.published_why.clone()));
+        }
+        out
+    };
+    let settled = |(form, _): &(String, Option<String>)| form != "unchecked";
+    assert!(forms(&Visible::All).iter().any(settled));
+    for sql in [
+        "UPDATE meta SET value = '4' WHERE key = 'bf_resolver_version'",
+        "DELETE FROM meta WHERE key = 'bf_resolver_version'",
+    ] {
+        conn.execute_batch(sql).unwrap();
+        let got = forms(&Visible::All);
+        assert!(!got.is_empty());
+        let want = ("unchecked".to_string(), Some("not_computed".to_string()));
+        assert!(got.iter().all(|f| *f == want), "{sql} {got:?}");
+    }
+}
+
 #[test]
 fn a_v2_graph_reads_as_not_computed() {
     let dir = std::env::temp_dir().join(format!("lf-published-v2-{}", std::process::id()));

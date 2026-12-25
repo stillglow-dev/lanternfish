@@ -1184,10 +1184,26 @@ fn values_for_restricted_principals() {
 
 /// The same data with build facts of another version.
 fn of_another_version(side: &Side, name: &str) -> Side {
+    changed(
+        side,
+        name,
+        "UPDATE meta SET value = '5' WHERE key = 'bf_resolver_version'",
+    )
+}
+
+/// The same data in a graph that names no version of its build facts.
+fn of_no_version(side: &Side, name: &str) -> Side {
+    changed(
+        side,
+        name,
+        "DELETE FROM meta WHERE key = 'bf_resolver_version'",
+    )
+}
+
+fn changed(side: &Side, name: &str, sql: &str) -> Side {
     let graph = fixture().dir.join(name);
     std::fs::copy(&side.graph, &graph).unwrap();
     let conn = rusqlite::Connection::open(&graph).unwrap();
-    let sql = "UPDATE meta SET value = '5' WHERE key = 'bf_resolver_version'";
     assert_eq!(conn.execute(sql, []).unwrap(), 1);
     Side {
         snap: side.snap.clone(),
@@ -1195,14 +1211,23 @@ fn of_another_version(side: &Side, name: &str) -> Side {
     }
 }
 
-/// A graph of another version answers without its build facts and says why,
-/// in the same words to every caller, and hidden repositories read as absent
-/// ones there too.
 #[test]
 fn a_graph_of_another_version_is_not_computed_for_every_caller() {
+    not_computed_for_every_caller(of_another_version, "old", "of another version of");
+}
+
+#[test]
+fn a_graph_of_no_version_is_not_computed_for_every_caller() {
+    not_computed_for_every_caller(of_no_version, "none", "does not say by which rules");
+}
+
+/// A graph without build facts of this version answers without them and says
+/// why, in the same words to every caller, and hidden repositories read as
+/// absent ones there too.
+fn not_computed_for_every_caller(make: fn(&Side, &str) -> Side, name: &str, compat: &str) {
     let f = fixture();
-    let old = of_another_version(f.full(), "old-full.db");
-    let old_bob = of_another_version(f.bob(), "old-bob.db");
+    let old = make(f.full(), &format!("{name}-full.db"));
+    let old_bob = make(f.bob(), &format!("{name}-bob.db"));
     let why = DepsDb::open(&old.graph).unwrap().build_facts_missing();
     let why = why.expect("facts of another version");
     assert!(why.contains("build it again"), "{why}");
@@ -1228,6 +1253,7 @@ fn a_graph_of_another_version_is_not_computed_for_every_caller() {
                 json!({"coordinate": "maven:org.ex:x"}),
             ),
             ("lf_deps_dependencies", json!({"repo": "m/app4"})),
+            ("lf_deps_impact", json!({"repo": "m/fork1"})),
             ("lf_deps_build_facts", json!({"repo": "m/app4"})),
             (
                 "lf_deps_resolved_versions",
@@ -1250,7 +1276,16 @@ fn a_graph_of_another_version_is_not_computed_for_every_caller() {
                 assert_eq!(results["computed"], json!(false), "{tool}");
                 assert_eq!(results["not_computed"], json!(why), "{tool}");
             }
-            assert!(!got.to_string().contains("\"resolved\":"), "{tool} {got}");
+            let all = got.to_string();
+            assert!(!all.contains("\"resolved\":"), "{tool} {got}");
+            for form in ["confirmed", "differs"] {
+                let served = format!("\"published_form\":\"{form}\"");
+                assert!(!all.contains(&served), "{tool} {got}");
+            }
+            let notes = results["results"].as_array().into_iter().flatten();
+            for note in notes.filter_map(|e| e["compat_note"].as_str()) {
+                assert!(note.contains(compat), "{tool} {note}");
+            }
         }
     }
     assert_eq!(hints.len(), 1, "{hints:?}");

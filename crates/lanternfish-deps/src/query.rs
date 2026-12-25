@@ -220,8 +220,10 @@ pub fn form_rank(form: &str) -> u8 {
 /// The stored verdict of dependency row `dep_id`, masked for `vis` (§7.4):
 /// for any caller but [`Visible::All`], a verdict with a basis (it rests
 /// on a POM of another snapshot) is reported exactly as a parent outside
-/// the corpus is (`unchecked` / `external_parent`). On a v2 graph every publishable row is `unchecked`
-/// / `not_computed`.
+/// the corpus is (`unchecked` / `external_parent`). On a v2 graph, and on one
+/// whose build facts are not of this version, every publishable row is
+/// `unchecked` / `not_computed`: the rules of the published form belong to the
+/// resolver version too.
 pub(crate) fn masked_published(
     conn: &Connection,
     dep_id: i64,
@@ -230,7 +232,7 @@ pub(crate) fn masked_published(
     vis: &Visible,
 ) -> Result<Option<PubVerdict>> {
     use crate::model::published_why as why;
-    if !crate::store::has_published_form(conn)? {
+    if !crate::store::has_published_form(conn)? || !crate::facts::store::has_build_facts(conn) {
         return Ok(publishable_scope(scope).then(|| PubVerdict {
             form: "unchecked".into(),
             how: None,
@@ -757,10 +759,24 @@ impl EdgeOut {
     }
 }
 
-/// The `compat_note` of every edge of a graph whose build facts are not of
-/// this version.
-pub const COMPAT_NOT_COMPUTED: &str =
+/// The `compat_note` of every edge of a graph whose build facts are of
+/// another version.
+pub const COMPAT_OF_ANOTHER_VERSION: &str =
     "compared by the rules of another version of lanternfish-deps: build the graph again";
+
+/// The `compat_note` of every edge of a graph that names no version.
+pub const COMPAT_OF_NO_VERSION: &str = "the graph does not say by which rules it was compared, as it was built without build facts: \
+     build the graph again";
+
+/// Why the stored comparisons of a graph are not repeated, if they are not.
+/// It depends on the graph alone.
+fn compat_not_served(conn: &Connection) -> Option<&'static str> {
+    use crate::facts::store::{NO_BUILD_FACTS, build_facts_missing};
+    build_facts_missing(conn).map(|why| match why {
+        NO_BUILD_FACTS => COMPAT_OF_NO_VERSION,
+        _ => COMPAT_OF_ANOTHER_VERSION,
+    })
+}
 
 pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<Vec<EdgeOut>> {
     let mut groups: BTreeMap<(i64, String, String), Vec<&DepRow>> = BTreeMap::new();
@@ -772,7 +788,7 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
     }
     let mut out = Vec::with_capacity(groups.len());
     let forks = Forks::new(conn, vis);
-    let computed = crate::facts::store::has_build_facts(conn);
+    let not_served = compat_not_served(conn);
     for g in groups.into_values() {
         let first = g[0];
         let mut scopes: Vec<String> = g.iter().map(|r| r.scope.clone()).collect();
@@ -808,10 +824,9 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
         // The stored verdict of an ambiguous row compares with its best
         // candidate over the whole corpus, which `vis` may hide (D18):
         // compare again with the best visible one.
-        let verdicts: Vec<(&DepRow, String, Option<String>)> = if !computed {
-            // Stored by the rules of another version, as the build facts.
-            let note = Some(COMPAT_NOT_COMPUTED.to_string());
-            vec![(rep, "unknown".to_string(), note)]
+        let verdicts: Vec<(&DepRow, String, Option<String>)> = if let Some(why) = not_served {
+            // Stored by other rules, as the build facts.
+            vec![(rep, "unknown".to_string(), Some(why.to_string()))]
         } else if rep.res_kind == "ambiguous" && !matches!(vis, Visible::All) {
             let eco: Ecosystem = rep.ecosystem.parse().map_err(anyhow::Error::msg)?;
             let published = visible.first().and_then(|c| c.version.as_deref());
@@ -3728,7 +3743,10 @@ mod tests {
         conn.execute_batch("UPDATE meta SET value = '5' WHERE key = 'bf_resolver_version'")
             .unwrap();
         for vis in [&Visible::All, &some] {
-            let want = ("unknown".to_string(), Some(COMPAT_NOT_COMPUTED.to_string()));
+            let want = (
+                "unknown".to_string(),
+                Some(COMPAT_OF_ANOTHER_VERSION.to_string()),
+            );
             assert_eq!(of(vis), want);
         }
     }

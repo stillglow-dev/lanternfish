@@ -1354,6 +1354,154 @@ fn in_range_over_rows_waits_for_an_unmodelled_module() {
     );
 }
 
+/// Gradle builds whose versions have no certain place, and a publisher.
+fn minimum_corpus() -> Vec<(&'static str, &'static str, Vec<Branch>)> {
+    let script = |deps: &str| {
+        format!(
+            "plugins {{\n    java\n}}\n\ndependencyLocking {{ lockAllConfigurations() }}\ndependencies {{\n{deps}}}\n"
+        )
+    };
+    let on = |v: &str| script(&format!("    implementation(\"org.x:lib:{v}\")\n"));
+    let one = |id, files| (id, "main", vec![("main", files)]);
+    vec![
+        one(
+            "h/lib",
+            vec![(
+                "pom.xml",
+                "<project><groupId>org.x</groupId><artifactId>lib</artifactId><version>1.6</version></project>\n".into(),
+            )],
+        ),
+        one("h/min", vec![("build.gradle.kts", on("1.2.1"))]),
+        one("h/strict", vec![("build.gradle.kts", on("1.2.1!!"))]),
+        one(
+            "h/two",
+            vec![
+                (
+                    "settings.gradle.kts",
+                    "rootProject.name = \"two\"\ninclude(\":a\", \":b\")\n".into(),
+                ),
+                ("a/build.gradle.kts", on("5.0")),
+                ("b/build.gradle.kts", on("1.2.1")),
+            ],
+        ),
+        one(
+            "h/locked",
+            vec![
+                ("build.gradle.kts", script("    implementation(\"org.x:top:1.0\")\n")),
+                (
+                    "gradle.lockfile",
+                    "org.x:deep:1.0.0.SP1=compileClasspath,runtimeClasspath\n\
+                     org.x:top:1.0=compileClasspath,runtimeClasspath\nempty=\n"
+                        .into(),
+                ),
+            ],
+        ),
+    ]
+}
+
+/// `maybe` settles no claim, neither for nor against it: a declared Gradle
+/// version is a minimum, `1.2.1.0.M1` can replace `1.2.1`, and Maven has that
+/// in `(,1.2.1)`.
+#[test]
+fn a_version_that_may_be_in_the_range_settles_no_claim() {
+    let (_dir, side) = local_side(minimum_corpus(), "minimum.db");
+    let c = open_core(&side);
+    let p = Principal::user("alice");
+    let ask = |repo: &str, kind: &str, subject: Value| {
+        let a = answer(&c, &p, &json!({"claims": [claim(repo, kind, subject)]}));
+        let r = result(&a).clone();
+        let text = |k: &str| r[k].as_str().unwrap_or_default().to_string();
+        (text("verdict"), text("reason_code"))
+    };
+    let built = |repo: &str, range: &str, quantifier: &str| {
+        let subject = json!({"coordinate": "maven:org.x:lib", "range": range,
+            "quantifier": quantifier, "include_lock_only": false});
+        ask(repo, "resolved_version_in_range", subject)
+    };
+    let pair = |v: &str, c: &str| (v.to_string(), c.to_string());
+    let maybe = pair("unverifiable", "fact_maybe");
+    let outside = pair("contradicted", "fact_outside");
+    for quantifier in ["any", "all"] {
+        assert_eq!(
+            built("h/min", "(,1.2.1)", quantifier),
+            maybe,
+            "{quantifier}"
+        );
+        assert_eq!(
+            built("h/min", "[1.2.1,2)", quantifier),
+            maybe,
+            "{quantifier}"
+        );
+        assert_eq!(
+            built("h/min", "(,1.2.0]", quantifier),
+            outside,
+            "{quantifier}"
+        );
+        assert_eq!(
+            built("h/strict", "(,1.2.1)", quantifier),
+            outside,
+            "{quantifier}"
+        );
+    }
+    // One module outside and one that may be inside.
+    assert_eq!(built("h/two", "(,1.2.1)", "any"), maybe);
+    assert_eq!(built("h/two", "(,1.2.1)", "all"), outside);
+
+    let depends = |repo: &str, coordinate: &str, via: &str| {
+        ask(
+            repo,
+            "depends_on",
+            json!({"coordinate": coordinate, "via": via}),
+        )
+    };
+    assert_eq!(
+        depends("h/two", "maven:org.x:lib@(,1.2.1)", "direct"),
+        maybe
+    );
+    assert_eq!(
+        depends("h/min", "maven:org.x:lib@(,1.2.1)", "direct"),
+        maybe
+    );
+    // The two orders disagree on the locked `1.0.0.SP1`.
+    assert_eq!(
+        depends("h/locked", "maven:org.x:deep@(,2.0.0]", "any"),
+        pair("supported", "path")
+    );
+    let (verdict, _) = depends("h/locked", "maven:org.x:deep@(,1.0.0]", "any");
+    assert_eq!(verdict, "unverifiable");
+
+    // The same through the tools of the graph.
+    let tool = |name: &str, args: Value| match tools::call(&c, &p, name, &args, CancelToken::new())
+    {
+        Ok(o) => o.structured["results"].clone(),
+        Err(e) => panic!("{}", e.to_json()),
+    };
+    let lib = "maven:org.x:lib";
+    let got = tool(
+        "lf_deps_resolved_versions",
+        json!({"coordinate": lib, "range": "(,1.2.1)"}),
+    );
+    let bucket = |repo: &str| {
+        let rows = got["results"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["repo"] == json!(repo)).unwrap();
+        row["bucket"].as_str().unwrap().to_string()
+    };
+    assert_eq!(
+        (bucket("h/min"), bucket("h/strict")),
+        ("maybe".into(), "outside".into())
+    );
+    let got = tool("lf_deps_dependents", json!({"coordinate": lib}));
+    let compat = |repo: &str| {
+        let rows = got["results"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["repo"] == json!(repo)).unwrap();
+        row["compat"].as_str().unwrap().to_string()
+    };
+    assert_eq!(
+        (compat("h/min"), compat("h/strict")),
+        ("satisfies".into(), "outside".into())
+    );
+}
+
 /// `vendors` claims run `where_else`, whose reads are charged to the call's
 /// shared budget like any content run: with the batch cap at exactly the
 /// bytes the first claim verifies, the second is gated before it runs.

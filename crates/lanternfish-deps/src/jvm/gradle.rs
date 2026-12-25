@@ -426,6 +426,7 @@ fn val_of(toks: &[Tok]) -> Val {
 #[derive(Debug, Clone)]
 struct RawGradleDep {
     config: String,
+    /// The arguments, and last the closure that follows the call, if any.
     args: Vec<Vec<Tok>>,
     line: u32,
     buildscript: bool,
@@ -1439,6 +1440,10 @@ impl Scanner<'_> {
                 .first()
                 .and_then(|a| a.first())
                 .map_or(t.line, |x| x.line);
+            let mut args = args;
+            let closure = (self.tok(end).filter(|t| t.is_p('{')))
+                .and_then(|_| self.toks.get(end..*self.m.get(end)?));
+            args.extend(closure.map(<[Tok]>::to_vec));
             self.f.deps.push(RawGradleDep {
                 config,
                 args,
@@ -1932,6 +1937,94 @@ pub(crate) fn alias_key(s: &str) -> String {
         .to_lowercase()
 }
 
+/// A rich version as one text: `strictly=1.5;reject=1.6`, or `1.5` where it
+/// only says `require`.
+fn rich_raw(parts: &[(&str, &str)]) -> String {
+    match parts {
+        [("require", s)] => s.to_string(),
+        _ => parts
+            .iter()
+            .map(|(k, s)| format!("{k}={s}"))
+            .collect::<Vec<_>>()
+            .join(";"),
+    }
+}
+
+/// What the closure of a declaration says of its version, beside the one in
+/// the notation: `{ version { strictly("1.5"); reject("1.6") } }` and
+/// `{ isForce = true }`. A value that is no literal is kept as `?`.
+fn closure_version(args: &[Vec<Tok>], own: Option<&str>) -> Vec<(&'static str, String)> {
+    let closures = args
+        .iter()
+        .filter(|a| a.first().is_some_and(|t| t.is_p('{')));
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    for toks in closures {
+        for (i, t) in toks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.kind == Kind::Ident)
+        {
+            let key = match t.text.as_str() {
+                "strictly" => "strictly",
+                "require" => "require",
+                "prefer" => "prefer",
+                "reject" | "rejectAll" => "reject",
+                "force" | "isForce" => "force",
+                _ => continue,
+            };
+            let mut after = toks
+                .iter()
+                .skip(i + 1)
+                .filter(|t| !t.is_p('(') && !t.is_p('='));
+            let value = match (key, after.next()) {
+                ("force", Some(v)) if v.is_id("false") => continue,
+                ("force", _) => own.unwrap_or("?").to_string(),
+                (_, Some(v)) if v.kind == Kind::Str && !v.text.contains('$') => v.text.clone(),
+                _ => "?".to_string(),
+            };
+            out.push((key, value));
+        }
+    }
+    let order = |key: &str| {
+        ["strictly", "require", "prefer", "reject"]
+            .iter()
+            .position(|k| *k == key)
+    };
+    out.sort_by_key(|(key, _)| order(key));
+    out
+}
+
+/// The version of a declaration with what its closure says.
+fn with_closure(version: Option<Versioned>, args: &[Vec<Tok>]) -> Option<Versioned> {
+    let own = version.as_ref().map(|v| v.raw.clone());
+    let mut said = closure_version(args, own.as_deref());
+    if said.is_empty() {
+        return version;
+    }
+    // `strictly` and `require` replace the version of the notation.
+    let replaced = said
+        .iter()
+        .any(|(k, _)| matches!(*k, "strictly" | "require" | "force"));
+    if let Some(own) = own.filter(|_| !replaced) {
+        if own.contains('=') {
+            let parts: Vec<(&str, &str)> = said.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let raw = format!("{own};{}", rich_raw(&parts));
+            return version.map(|v| Versioned { raw, ..v });
+        }
+        said.insert(0, ("require", own));
+    }
+    let parts: Vec<(&str, &str)> = said.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let reason = match said.iter().find(|(k, _)| *k != "reject") {
+        Some((_, v)) => version_constraint(v).1,
+        None => None,
+    };
+    let kept = version.filter(|_| !replaced).and_then(|v| v.reason);
+    Some(Versioned {
+        raw: rich_raw(&parts),
+        reason: kept.or(reason),
+    })
+}
+
 fn rich_version(v: &toml::Value, versions: &HashMap<String, Versioned>) -> Option<Versioned> {
     match v {
         toml::Value::Str(s) => {
@@ -1950,14 +2043,7 @@ fn rich_version(v: &toml::Value, versions: &HashMap<String, Versioned>) -> Optio
                 .filter_map(|k| Some((*k, v.get(k)?.as_str()?)))
                 .collect();
             let principal = parts.iter().find(|(k, _)| *k != "reject")?.1;
-            let raw = match parts.as_slice() {
-                [("require", s)] => s.to_string(),
-                _ => parts
-                    .iter()
-                    .map(|(k, s)| format!("{k}={s}"))
-                    .collect::<Vec<_>>()
-                    .join(";"),
-            };
+            let raw = rich_raw(&parts);
             let (_, reason) = version_constraint(principal);
             Some(Versioned { raw, reason })
         }
@@ -2668,7 +2754,19 @@ impl<'a> Gradle<'a> {
         match head.text.as_str() {
             "platform" | "enforcedPlatform" => {
                 if let Some(inner) = call_inner().and_then(|a| a.into_iter().next()) {
+                    let from = out.len();
                     self.interpret(p, &inner, Scope::Import, depth + 1, out, notes);
+                    // An enforced platform's version wins over a higher one.
+                    let enforced = head.text == "enforcedPlatform";
+                    for (n, _) in out.iter_mut().skip(from).filter(|_| enforced) {
+                        if let Notation::Coord {
+                            version: Some(v), ..
+                        } = n
+                            && !v.raw.contains('=')
+                        {
+                            v.raw = format!("force={}", v.raw);
+                        }
+                    }
                 }
             }
             "testFixtures" | "variantOf" => {
@@ -4363,7 +4461,10 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                     super::gradle_published::row_verdict(pre, &own_shape, &d.config, d.line)
                 }
             };
-            for (n, s) in ns {
+            for (mut n, s) in ns {
+                if let Notation::Coord { version, .. } = &mut n {
+                    *version = with_closure(version.take(), &d.args);
+                }
                 // Platform rows keep today's verdict (`not_computed`).
                 let v = verdict.clone().filter(|_| s != Scope::Import);
                 emit(out, &g, module, &n, s, f, d.line, &published, &by_coord, v);

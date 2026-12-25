@@ -3208,3 +3208,66 @@ fn gradle_published_form_near_misses_stay_unchecked() {
         Some("not_computed")
     );
 }
+
+/// What a closure says of the version is kept with it, as a catalog's is, and
+/// so is what an enforced platform does.
+#[test]
+fn gradle_closures_and_enforced_platforms_keep_their_version_rules() {
+    for (file, open, close) in [("build.gradle.kts", "(", ")"), ("build.gradle", " ", "")] {
+        let line =
+            |notation: &str, closure: &str| format!("  implementation(\"{notation}\"){closure}\n");
+        let call = |name: &str, v: &str| format!("{name}{open}\"{v}\"{close}");
+        let version = |body: String| format!(" {{ version {{ {body} }} }}");
+        let force = if file.ends_with("kts") {
+            "isForce"
+        } else {
+            "force"
+        };
+        let text = [
+            "plugins { id(\"java-library\") }\ndependencies {\n".to_string(),
+            line("g:plain:1.5", ""),
+            line("g:excl:1.5", " { exclude(group = \"x\") }"),
+            line("g:strict", &version(call("strictly", "1.5"))),
+            line("g:over:1.4", &version(call("strictly", "1.5"))),
+            line("g:reject:1.5", &version(call("reject", "1.6"))),
+            line(
+                "g:both:1.4",
+                &version(format!(
+                    "{}; {}",
+                    call("reject", "1.6"),
+                    call("strictly", "1.5")
+                )),
+            ),
+            line("g:require", &version(call("require", "1.5"))),
+            line("g:prefer", &version(call("prefer", "1.5"))),
+            line(
+                "g:computed:1.5",
+                &version(format!("strictly{open}v{close}")),
+            ),
+            line("g:force:1.5", &format!(" {{ {force} = true }}")),
+            line("g:noforce:1.5", &format!(" {{ {force} = false }}")),
+            "  implementation(platform(\"g:bom:1.5\"))\n".into(),
+            "  implementation(enforcedPlatform(\"g:enforced:1.5\"))\n}\n".into(),
+        ]
+        .concat();
+        let out = run(&[(file, text.as_str())]);
+        for (name, want) in [
+            ("plain", "1.5"),
+            ("excl", "1.5"),
+            ("strict", "strictly=1.5"),
+            ("over", "strictly=1.5"),
+            ("reject", "require=1.5;reject=1.6"),
+            ("both", "strictly=1.5;reject=1.6"),
+            ("require", "1.5"),
+            ("prefer", "prefer=1.5"),
+            ("computed", "strictly=?"),
+            ("force", "force=1.5"),
+            ("noforce", "1.5"),
+            ("bom", "1.5"),
+            ("enforced", "force=1.5"),
+        ] {
+            let d = one(&out, file, &format!("g:{name}"));
+            assert_eq!(raw(d), Some(want), "{file} {name}");
+        }
+    }
+}

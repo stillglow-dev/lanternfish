@@ -55,10 +55,13 @@ use crate::version::{Scheme, Version};
 /// Kotlin plugin default), and the Gradle and NuGet published-form rules
 /// change which rows are `confirmed` / `differs`. 6: every ecosystem's own
 /// version order and range rules (`crate::version`) decide how a lock relates
-/// to a declaration, and what cannot be compared is `lock_unchecked`. Bump it
+/// to a declaration, and what cannot be compared is `lock_unchecked`. 7: of
+/// several Gradle minimums the one that Gradle takes is the highest (`1.2.3`
+/// over `1.2-4`), a declared Gradle version is a minimum for what is published
+/// too, and `strictly`, `reject` and `force` are kept with it. Bump it
 /// with every change of these rules: only facts of the same version are
 /// served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "6";
+pub const RESOLVER_VERSION: &str = "7";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;
@@ -780,7 +783,7 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// The highest of `bounds` by Gradle's order, and the texts that are not
+/// The one of `bounds` that Gradle takes when all are asked for, and the texts that are not
 /// certain to be at or below it: what is no version, and what Gradle's rule
 /// has no order for.
 fn highest<'c>(bounds: &[(&'c Candidate, &str)]) -> (Option<&'c Candidate>, BTreeSet<String>) {
@@ -806,13 +809,15 @@ fn highest<'c>(bounds: &[(&'c Candidate, &str)]) -> (Option<&'c Candidate>, BTre
             break;
         };
         for next in read_in_turn {
-            if next.2.order(&best.2) == Some(Ordering::Greater) {
+            if next.2.wins_over(&best.2) == Some(Ordering::Greater) {
                 best = next;
             }
         }
         let beside: Vec<&str> = read
             .iter()
-            .filter(|(_, _, v)| !matches!(v.order(&best.2), Some(Ordering::Less | Ordering::Equal)))
+            .filter(|(_, _, v)| {
+                !matches!(v.wins_over(&best.2), Some(Ordering::Less | Ordering::Equal))
+            })
             .map(|(_, bare, _)| *bare)
             .collect();
         if beside.is_empty() || sorted {

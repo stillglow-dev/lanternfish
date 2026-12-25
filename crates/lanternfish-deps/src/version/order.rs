@@ -153,7 +153,7 @@ pub(super) enum Kind {
     Semver(Semver),
     Pep440(Pep440),
     Maven(Maven),
-    Gradle(Vec<String>),
+    Gradle(Gradle),
     Nuget(Nuget),
     Bazel(Bazel),
 }
@@ -187,7 +187,7 @@ impl Version {
             (Kind::Semver(a), Kind::Semver(b)) => a.order(b),
             (Kind::Pep440(a), Kind::Pep440(b)) => Some(a.order(b)),
             (Kind::Maven(a), Kind::Maven(b)) => maven_order(&a.items, &b.items),
-            (Kind::Gradle(a), Kind::Gradle(b)) => gradle_order(a, b),
+            (Kind::Gradle(a), Kind::Gradle(b)) => gradle_order(&a.parts, &b.parts),
             (Kind::Nuget(a), Kind::Nuget(b)) => Some(a.order(b)),
             (Kind::Bazel(a), Kind::Bazel(b)) => Some(a.order(b)),
             _ => None,
@@ -207,6 +207,55 @@ impl Version {
         }
     }
 
+    /// Which of two versions wins where both are asked for: [`Self::order`],
+    /// but for Gradle, which compares their bases first and calls `1.2.3`
+    /// higher than `1.2-4`. `None` also where it asks for the status of the
+    /// module, which `-SNAPSHOT` changes.
+    pub fn wins_over(&self, other: &Version) -> Option<Ordering> {
+        let (Kind::Gradle(a), Kind::Gradle(b)) = (&self.0, &other.0) else {
+            return self.order(other);
+        };
+        let bases = gradle_order(a.base(), b.base())?;
+        if bases != Ordering::Equal {
+            return Some(bases);
+        }
+        let order = gradle_order(&a.parts, &b.parts)?;
+        let snapshot = |v: &Gradle| {
+            let last = v.parts.last();
+            last.is_some_and(|p| p.eq_ignore_ascii_case("snapshot"))
+        };
+        let by_status = snapshot(a) != snapshot(b) && a.is_qualified() && b.is_qualified();
+        (order == Ordering::Equal || !by_status).then_some(order)
+    }
+
+    /// The numbers a Maven version starts with, the ones that a `.` parts.
+    pub(super) fn leading_numbers(&self) -> Vec<Num> {
+        let Kind::Maven(v) = &self.0 else {
+            return Vec::new();
+        };
+        let number = |i: &Item| match i {
+            Item::Num(n) => Some(n.clone()),
+            _ => None,
+        };
+        v.items.iter().map_while(number).collect()
+    }
+
+    /// Whether a Maven version is below every one whose leading numbers are
+    /// `floor` or higher, by both rules of Maven: `1.0-5` starts with `1.0`
+    /// for the one and with `1.0.5` for the other.
+    pub(super) fn is_below_numbers(&self, floor: &[Num]) -> bool {
+        let Kind::Maven(v) = &self.0 else {
+            return false;
+        };
+        let number = |t: &Token| match t {
+            Token::Num(n) => Some(n.clone()),
+            _ => None,
+        };
+        let tokens: Vec<Num> = v.tokens.iter().map_while(number).collect();
+        let below = |numbers: &[Num]| padded(numbers, floor) == Ordering::Less;
+        below(&self.leading_numbers()) && below(&tokens)
+    }
+
     /// Whether this is a pre-release (`-rc1`, `-SNAPSHOT`, `.dev1`, ...).
     pub fn is_prerelease(&self) -> bool {
         match &self.0 {
@@ -217,7 +266,7 @@ impl Version {
                 let numbers = v.iter().take_while(|i| matches!(i, Item::Num(_))).count();
                 sign(v.get(numbers..).unwrap_or_default()) == Ordering::Less
             }
-            Kind::Gradle(v) => v.iter().any(|p| !is_digits(p)),
+            Kind::Gradle(v) => v.parts.iter().any(|p| !is_digits(p)),
             Kind::Nuget(v) => !v.labels.is_empty(),
             Kind::Bazel(v) => !v.pre.is_empty(),
         }
@@ -890,8 +939,27 @@ fn maven_order(a: &[Item], b: &[Item]) -> Option<Ordering> {
 // Gradle
 // ---------------------------------------------------------------------------
 
+/// The parts of a version, and how many of them are its base: those before
+/// the first separator that is no `.`, and before the first change between
+/// digits and letters. `1.2.3-rc-1` has the base `1.2.3`.
+#[derive(Debug, Clone)]
+pub(super) struct Gradle {
+    parts: Vec<String>,
+    base: usize,
+}
+
+impl Gradle {
+    fn base(&self) -> &[String] {
+        self.parts.get(..self.base).unwrap_or(&self.parts)
+    }
+
+    fn is_qualified(&self) -> bool {
+        self.base < self.parts.len()
+    }
+}
+
 /// Parts end at `.`, `-`, `_`, `+` and between digits and letters.
-fn read_gradle(s: &str) -> Option<Vec<String>> {
+fn read_gradle(s: &str) -> Option<Gradle> {
     let readable = s.starts_with(|c: char| c.is_ascii_digit())
         && !s.ends_with('+')
         && s.bytes()
@@ -902,14 +970,19 @@ fn read_gradle(s: &str) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     let mut start = 0;
     let mut digits = false;
+    let mut base = None;
     for (i, c) in s.bytes().enumerate() {
         if matches!(c, b'.' | b'-' | b'_' | b'+') {
             parts.push(s[start..i].to_string());
+            if c != b'.' {
+                base.get_or_insert(parts.len());
+            }
             start = i + 1;
             digits = false;
         } else if c.is_ascii_digit() != digits {
             if i > start {
                 parts.push(s[start..i].to_string());
+                base.get_or_insert(parts.len());
                 start = i;
             }
             digits = c.is_ascii_digit();
@@ -920,7 +993,8 @@ fn read_gradle(s: &str) -> Option<Vec<String>> {
     }
     // Gradle takes a number that is too long for 64 bits for a text.
     let long = |p: &String| is_digits(p) && p.len() > 18;
-    (!parts.iter().any(long)).then_some(parts)
+    let base = base.unwrap_or(parts.len());
+    (!parts.iter().any(long)).then_some(Gradle { parts, base })
 }
 
 fn gradle_order(a: &[String], b: &[String]) -> Option<Ordering> {
