@@ -598,7 +598,15 @@ impl Gradle<'_> {
         let submodules = submodules.iter().map(|g| &g.path);
         let away = symlinks.iter().chain(submodules.clone());
         let away: Vec<&str> = away.map(String::as_str).collect();
-        let away = away::noted(self, files, &at, &applies, &away, &scopes.unread);
+        let away = away::noted(
+            self,
+            files,
+            &at,
+            &applies,
+            &away,
+            &scopes.unread,
+            &scopes.there,
+        );
 
         // Settings scripts.
         let linked = Starts::new(symlinks.iter().cloned());
@@ -1029,13 +1037,15 @@ struct Scopes<'g> {
     /// Included builds that make plugins and whose sources are not read,
     /// because their folder does not have one of the usual names.
     unread: BTreeSet<String>,
+    /// The folders with a script or a source of build logic in them or below.
+    there: HashSet<&'g str>,
     /// The builds that include one of `unread`.
     hidden: HashSet<&'g str>,
 }
 
 impl<'g> Scopes<'g> {
     /// `lost`: folders of build logic that make plugins which nothing names.
-    fn new(g: &'g Gradle<'_>, files: &Files<'_>, lost: impl Iterator<Item = &'g str>) -> Self {
+    fn new(g: &'g Gradle<'_>, files: &'g Files<'_>, lost: impl Iterator<Item = &'g str>) -> Self {
         // Without a plugin of its own a project has no code to compile.
         let makes = all_ups(g.projects.iter().filter_map(|p| {
             let s = g.scripts.get(p.script)?;
@@ -1099,6 +1109,7 @@ impl<'g> Scopes<'g> {
         let mut scopes = Scopes {
             includes,
             unread,
+            there,
             hidden,
         };
         let lost: Vec<&str> = lost.collect();

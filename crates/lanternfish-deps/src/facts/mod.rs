@@ -179,7 +179,8 @@ use crate::version::{Scheme, Version};
 /// an included build, for one beside a plugin with `apply false`, and for a
 /// project that a closure is given and hands on. 28 to 35 were given to changes
 /// made beside this one. New in 42: what the .NET SDK adds to a project has a
-/// source of its own, and an imported BOM gives a Maven plugin no version.
+/// source of its own, and an imported BOM gives a Maven plugin no version;
+/// and a helper of an included build that is not in the repository is noted.
 /// 21, 23, 26 to 33, 36 to 38 and 41 are left out: other changes that are not in
 /// here can have them.
 /// Raise it with every change of these rules: only facts of the same version

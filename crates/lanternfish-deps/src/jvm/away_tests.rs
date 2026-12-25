@@ -410,6 +410,7 @@ const ADDS: &[Layout] = &[
     (
         &[
             ("buildSrc/settings.gradle", "includeBuild '../base'\n"),
+            ("base/settings.gradle", ""),
             ("buildSrc/build.gradle", MAKES),
             ("buildSrc/src/main/java/org/ex/Own.java", CLASS),
         ],
@@ -2145,4 +2146,50 @@ fn a_project_is_away_in_any_folder_that_it_can_have() {
     ] {
         assert_eq!(run(settings, away), want, "{settings} {away}");
     }
+}
+
+/// Of a build whose folder is not in the repository nothing is known, so a
+/// helper that comes with a plugin of it is noted, applied or not.
+#[test]
+fn a_helper_of_a_build_that_is_not_there_is_noted() {
+    let run = |settings: &str, script: &str, more: &[(&str, &str)]| {
+        let mut files = vec![("settings.gradle", settings), ("build.gradle", script)];
+        files.extend(more);
+        notes(&files, &[], &[])
+    };
+    let off = "plugins { id 'org.ex.own' apply false }\n";
+    let calls = "Hide.on(project)\n";
+    let both = format!("{off}{calls}");
+    let gone = ["includeBuild 'gone'\n", "includeBuild '../gone'\n"];
+    for settings in gone {
+        assert_eq!(run(settings, &both, &[]), ROOT, "{settings}");
+        // In another script than the one with the plugin.
+        assert_eq!(
+            run(settings, off, &[("a/build.gradle", calls)]),
+            ["a/build.gradle", "build.gradle"],
+            "{settings}"
+        );
+        // Without a call, without a plugin, and with one from elsewhere.
+        assert!(run(settings, off, &[]).is_empty(), "{settings}");
+        assert!(run(settings, calls, &[]).is_empty(), "{settings}");
+        let other = "plugins { id 'org.other' version '3' apply false }\n";
+        assert!(run(settings, &format!("{other}{calls}"), &[]).is_empty());
+        // For the settings, only what `pluginManagement` includes.
+        let of_settings = "plugins { id 'org.ex.own' apply false }\nHide.on(settings)\n";
+        let managed = format!("pluginManagement {{ {settings} }}\n{of_settings}");
+        assert_eq!(run(&managed, JAVA, &[]), ["settings.gradle"], "{settings}");
+        assert!(run(&format!("{of_settings}{settings}"), JAVA, &[]).is_empty());
+        // Logic that is read takes it as a library.
+        let logic = [
+            ("build-logic/settings.gradle", settings),
+            ("build-logic/build.gradle", MAKES),
+            ("build-logic/src/main/groovy/conv.gradle", JAVA),
+            ("build-logic/src/main/java/A.java", PLAIN),
+        ];
+        let helps = "plugins { id 'conv' }\nHide.on(project)\n";
+        assert_eq!(run(LOGIC, helps, &logic), ROOT, "{settings}");
+    }
+    // A build that includes none of them has none.
+    let own = [("x/settings.gradle", gone[1]), ("x/build.gradle", JAVA)];
+    assert!(run("", &both, &own).is_empty());
 }

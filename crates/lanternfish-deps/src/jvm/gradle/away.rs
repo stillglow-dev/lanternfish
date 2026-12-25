@@ -244,7 +244,7 @@ fn plausible(path: &str) -> bool {
 /// The scripts that logic which is not whole can add to: by number, those of
 /// projects and of settings. `applies`: by script, those it applies.
 /// `unread`: the included builds whose sources are in no folder of those that
-/// are looked at.
+/// are looked at. `there`: the folders that have something of a build in them.
 pub(super) fn noted(
     g: &Gradle<'_>,
     files: &Files<'_>,
@@ -252,9 +252,18 @@ pub(super) fn noted(
     applies: &[Vec<usize>],
     away: &[&str],
     unread: &BTreeSet<String>,
+    there: &HashSet<&str>,
 ) -> HashSet<usize> {
     let sources = files.reach.values().any(|r| r.strange.sources);
-    if away.is_empty() && !sources && unread.is_empty() {
+    let mut settings = g
+        .settings
+        .keys()
+        .filter_map(|r| Some((r, g.settings_facts(r)?)));
+    let gone = settings.any(|(root, f)| {
+        let mut all = f.include_builds.iter().map(|b| join(root, b));
+        all.any(|d| d.is_none_or(|d| !there.contains(d.as_str())))
+    });
+    if away.is_empty() && !sources && unread.is_empty() && !gone {
         return HashSet::new();
     }
     let uses = uses(g, files, applies);
@@ -270,15 +279,21 @@ pub(super) fn noted(
     let own = builds.with_members(sees.own.clone());
     // The sources of these are not read, but what plugins they have is known.
     let lost = |b: usize| paths.roots.get(b).is_some_and(|r| unread.contains(r));
+    // Of these nothing is: they can have any, and be a library too.
+    let gone = |b: usize| {
+        let root = paths.roots.get(b).map(String::as_str);
+        paths.included.contains(&b) && root.is_some_and(|r| !there.contains(r))
+    };
     let none = |_: usize| Said::default();
     // Logic that is read hands on what it takes from such a build. (One in
     // `pluginManagement` is no library of it.)
     let hands_on = |b: usize| {
         let mut all_of = all[b].includes.iter();
-        (all[b].said.gives || all[b].said.makes) && all_of.any(|&i| lost(i) && !all[i].said.gives)
+        (all[b].said.gives || all[b].said.makes)
+            && all_of.any(|&i| gone(i) || (lost(i) && !all[i].said.gives))
     };
-    let scripts = web.sees(|b| lost(b) && all[b].said.gives, none);
-    let classes = web.sees(|b| lost(b) && all[b].said.makes, none);
+    let scripts = web.sees(|b| gone(b) || (lost(b) && all[b].said.gives), none);
+    let classes = web.sees(|b| gone(b) || (lost(b) && all[b].said.makes), none);
     let handed = web.sees(hands_on, none);
     let hidden = (0..all.len()).map(|b| {
         let said = all[b].said;
@@ -697,6 +712,10 @@ impl<'g> Known<'g> {
     }
 }
 
+/// The folder of the builds outside of the repository; a path in it has none
+/// of this name.
+const OUTSIDE: &str = "..";
+
 /// The folders of builds and projects, by their paths.
 #[derive(Default)]
 struct Paths {
@@ -704,6 +723,8 @@ struct Paths {
     roots: Vec<String>,
     at: HashMap<String, usize>,
     all: Vec<Place>,
+    /// Those that some settings include.
+    included: HashSet<usize>,
     /// The folders of the projects that settings name, with the build.
     projects: Vec<(String, usize)>,
 }
@@ -729,8 +750,9 @@ impl Paths {
                 continue;
             };
             for (n, dir) in f.include_builds.iter().enumerate() {
-                let Some(dir) = join(root, dir) else { continue };
-                let i = p.build(&dir);
+                // All that are outside of the repository are one.
+                let i = p.build(join(root, dir).as_deref().unwrap_or(OUTSIDE));
+                p.included.insert(i);
                 let of = &mut p.all[b];
                 match f.managed_builds.binary_search(&n) {
                     Ok(_) => of.managed.push(i),
@@ -764,6 +786,9 @@ impl Paths {
             }
         }
         for b in 0..p.roots.len() {
+            if p.roots[b] == OUTSIDE {
+                continue;
+            }
             let src = |root: &str| join(root, "buildSrc").unwrap_or_default();
             let first = src(&p.roots[b]);
             let second = src(&first);
