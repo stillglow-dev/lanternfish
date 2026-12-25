@@ -3911,6 +3911,9 @@ struct Eval<'f> {
     /// An item adds content that can be a component of ASP.NET, or takes some
     /// away.
     content: bool,
+    /// The lists of the SDK, by which it finds its packages, that the
+    /// repository adds to or takes from (`KnownILLinkPack`).
+    known: sdk_packages::Known,
     /// It uses `MSTest.Sdk`: the versions of it, and whether that is certain.
     mstest: Option<(Vec<String>, bool)>,
     /// `TargetFrameworks`, where the project gives `TargetFramework` a value
@@ -5323,8 +5326,11 @@ impl<'f> Eval<'f> {
                             }
                         }
                     };
-                    let mut inside = doc.children(child).flat_map(|g| doc.children(g));
-                    if let Some(it) = inside.find(makes) {
+                    let inside = || doc.children(child).flat_map(|g| doc.children(g));
+                    for it in inside().take_while(|_| cx.spend(1)) {
+                        self.known.take(doc, it);
+                    }
+                    if let Some(it) = inside().find(makes) {
                         out.info(
                             f.at(Some(it.line)),
                             DiagCode::UnevaluatedExpression,
@@ -5809,6 +5815,7 @@ impl<'f> Eval<'f> {
             self.content |= names.any(may_name_razor);
         }
         if !is_reference(kind) {
+            self.known.take(doc, it);
             return;
         }
         let mut version = self.meta(cx, &f.path, doc, it, "version");
@@ -13032,6 +13039,8 @@ n = "2"
         // A framework without tuples.
         for (tfm, tuple) in [
             ("net461", true),
+            ("net47", true),
+            ("net471", false),
             ("net472", false),
             ("net8.0;netstandard1.6", true),
         ] {
@@ -13485,6 +13494,26 @@ n = "2"
             ),
             (WEB, format!("{ten}{baseline}"), &["me [1.2.0] ?"]),
             (
+                "Microsoft.NET.Sdk.Worker",
+                format!("{ten}{baseline}"),
+                &["me [1.2.0] ?"],
+            ),
+            (
+                "Microsoft.NET.Sdk.Worker",
+                format!("{ten}{baseline}<IsPackable>true</IsPackable>"),
+                &["me [1.2.0]"],
+            ),
+            (
+                SDK,
+                format!("{ten}<PackageId>Me</PackageId><EnablePackageValidation>true</EnablePackageValidation><PackageValidationBaselineVersion Condition=\"'$(Configuration)' == 'A'\">1.2.0</PackageValidationBaselineVersion>"),
+                &["me [1.2.0] ?"],
+            ),
+            (
+                SDK,
+                format!("{ten}{baseline}<PackageValidationBaselineVersion Condition=\"'$(Configuration)' == 'A'\">1.3.0</PackageValidationBaselineVersion>"),
+                &["me [1.2.0] || [1.3.0] ?"],
+            ),
+            (
                 WASM,
                 format!("{}{baseline}", one("net8.0")),
                 &[
@@ -13522,6 +13551,17 @@ n = "2"
                 "Microsoft.Build.NoTargets/3.7.134",
                 ten.into(),
                 &["microsoft.build.notargets 3.7.134"],
+            ),
+            // It takes in the .NET SDK.
+            (
+                "Microsoft.Build.NoTargets/3.7.134",
+                one("netstandard2.0"),
+                &["microsoft.build.notargets 3.7.134", "netstandard.library - ?"],
+            ),
+            (
+                "Microsoft.Build.Traversal/4.1.82",
+                one("netstandard2.0"),
+                &["microsoft.build.traversal 4.1.82"],
             ),
         ] {
             let text = format!("<Project Sdk=\"{sdk}\"><PropertyGroup>{body}</PropertyGroup></Project>");
@@ -13643,6 +13683,257 @@ n = "2"
         assert!(of_sdk_with("Microsoft.NET.Sdk", &both, &[]).contains(&"!".to_string()));
     }
 
+    /// The SDK adds `Microsoft.NET.ILLink.Tasks` for a single file only with
+    /// the analyzer for it, which has a default in C# and Visual Basic from
+    /// analysis level 5 on.
+    #[test]
+    fn the_analyzer_for_a_single_file_has_its_default_in_some_languages() {
+        const ROW: Option<bool> = Some(true);
+        const NO: Option<bool> = Some(false);
+        const IF: &str = "Condition=\"'$(Configuration)' == 'A'\"";
+        let row = |file: &str, body: &str, items: &str| {
+            let text = format!(
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup>{body}</PropertyGroup>{items}</Project>"
+            );
+            let (rows, hides) = read(&[(file, &text)], file);
+            assert!(!hides, "{file} {text}");
+            let name = "microsoft.net.illink.tasks -";
+            match rows.iter().find_map(|r| r.strip_prefix(name)) {
+                None => NO,
+                Some("") => ROW,
+                Some(_) => None,
+            }
+        };
+        for (file, body, want) in [
+            ("A.csproj", "PublishSingleFile=true", ROW),
+            ("A.vbproj", "PublishSingleFile=true", ROW),
+            ("A.fsproj", "PublishSingleFile=true", NO),
+            ("A.fsproj", "EnableSingleFileAnalyzer=true", ROW),
+            ("A.fsproj", "PublishTrimmed=true", ROW),
+            ("A.fsproj", "IsTrimmable=true", ROW),
+            ("A.fsproj", "IsAotCompatible=true", ROW),
+            ("A.csproj", "PublishSingleFile=true;AnalysisLevel=none", NO),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevel=None-all",
+                NO,
+            ),
+            ("A.csproj", "PublishSingleFile=true;AnalysisLevel=4.0", NO),
+            ("A.csproj", "PublishSingleFile=true;AnalysisLevel=4", NO),
+            ("A.csproj", "PublishSingleFile=true;AnalysisLevel=5", ROW),
+            ("A.csproj", "PublishSingleFile=true;AnalysisLevel=10.0", ROW),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevel=5-minimum",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevel=latest",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevel=Preview-all",
+                ROW,
+            ),
+            ("A.csproj", "PublishSingleFile=true;AnalysisLevel=x", None),
+            ("A.csproj", "IsTrimmable=true;AnalysisLevel=none", ROW),
+            ("A.csproj", "AnalysisLevel=latest", NO),
+            // Each other cause, and the switch over all of them.
+            ("A.csproj", "_RequiresILLinkPack=true", ROW),
+            ("A.csproj", "_RequiresILLinkPack=false;IsTrimmable=true", NO),
+            // SDK 8 takes it all the same.
+            (
+                "A.csproj",
+                "IsTrimmable=true;EnableRuntimePackDownload=false",
+                None,
+            ),
+            (
+                "A.csproj",
+                "IsTrimmable=true;EnableRuntimePackDownload=true",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "IsTrimmable=true;DisableImplicitFrameworkReferences=true",
+                ROW,
+            ),
+        ] {
+            let body = elements(&format!("TargetFramework=net8.0;{body}"));
+            assert_eq!(row(file, &body, ""), want, "{file} {body}");
+        }
+        // Without its value the switch has the default, not `false`.
+        for (body, want) in [
+            (
+                format!(
+                    "<PublishSingleFile>true</PublishSingleFile><EnableSingleFileAnalyzer {IF}>false</EnableSingleFileAnalyzer>"
+                ),
+                None,
+            ),
+            (
+                format!(
+                    "<PublishSingleFile>true</PublishSingleFile><EnableSingleFileAnalyzer {IF}>true</EnableSingleFileAnalyzer>"
+                ),
+                ROW,
+            ),
+            (
+                format!("<EnableSingleFileAnalyzer {IF}>false</EnableSingleFileAnalyzer>"),
+                NO,
+            ),
+            (
+                format!(
+                    "<PublishSingleFile>true</PublishSingleFile><AnalysisLevel {IF}>none</AnalysisLevel>"
+                ),
+                None,
+            ),
+            (
+                format!(
+                    "<PublishSingleFile>true</PublishSingleFile><AnalysisLevel {IF}>latest</AnalysisLevel>"
+                ),
+                ROW,
+            ),
+        ] {
+            let body = format!("<TargetFramework>net8.0</TargetFramework>{body}");
+            assert_eq!(row("A.csproj", &body, ""), want, "{body}");
+        }
+        // The list by which the SDK finds the package.
+        let of_target =
+            |item: &str| format!("<Target Name=\"T\"><ItemGroup>{item}</ItemGroup></Target>");
+        let own =
+            "<KnownILLinkPack Include=\"@(KnownILLinkPack)\" TargetFramework=\"netstandard2.1\"/>";
+        let less = "<KnownILLinkPack Remove=\"Microsoft.NET.ILLink.Tasks\"/>";
+        let update = "<KnownILLinkPack Update=\"@(KnownILLinkPack)\" ILLinkPackVersion=\"8.0.5\"/>";
+        let group = |item: &str| format!("<ItemGroup>{item}</ItemGroup>");
+        for (tfm, trim, items, want) in [
+            ("netstandard2.1", "true", String::new(), NO),
+            ("netstandard2.1", "true", group(own), None),
+            ("netstandard2.1", "true", of_target(own), None),
+            ("netstandard2.1", "false", group(own), NO),
+            ("netstandard2.1", "true", group(less), NO),
+            ("netstandard2.1", "true", group(update), NO),
+            ("net8.0", "true", group(own), ROW),
+            ("net8.0;netstandard2.1", "true", of_target(own), None),
+            ("net8.0", "true", group(less), None),
+            ("net8.0", "true", of_target(less), None),
+            ("net8.0", "true", group(update), ROW),
+        ] {
+            let body = format!(
+                "<TargetFrameworks>{tfm}</TargetFrameworks><IsTrimmable>{trim}</IsTrimmable>"
+            );
+            assert_eq!(row("A.csproj", &body, &items), want, "{body} {items}");
+        }
+    }
+
+    /// The other lists by which the SDK finds its packages.
+    #[test]
+    fn an_entry_that_the_repository_takes_from_a_list_of_the_sdk_leaves_a_row_open() {
+        const WASM: &str = "Microsoft.NET.Sdk.BlazorWebAssembly";
+        const ILC: &str = "microsoft.dotnet.ilcompiler -";
+        const PACK: &str = "microsoft.net.sdk.webassembly.pack -";
+        const RUN: &str = "microsoft.netcore.app.runtime.mono.browser-wasm -";
+        const WIN: &str = "microsoft.windows.sdk.net.ref -";
+        for (sdk, body, list, row) in [
+            (
+                "Microsoft.NET.Sdk",
+                "net8.0;PublishAot=true",
+                "KnownILCompilerPack",
+                ILC,
+            ),
+            (WASM, "net8.0", "KnownWebAssemblySdkPack", PACK),
+            (WASM, "net8.0", "KnownRuntimePack", RUN),
+            (WASM, "net8.0", "KnownFrameworkReference", RUN),
+            (
+                "Microsoft.NET.Sdk",
+                "net8.0-windows10.0.19041.0",
+                "KnownFrameworkReference",
+                WIN,
+            ),
+            (
+                "Microsoft.NET.Sdk",
+                "net8.0-windows10.0.19041.0",
+                "WindowsSdkSupportedTargetPlatformVersion",
+                WIN,
+            ),
+        ] {
+            for (item, open) in [(list, true), ("KnownCrossgen2Pack", false)] {
+                let body = elements(&format!("TargetFramework={body}"));
+                let text = format!(
+                    "<Project Sdk=\"{sdk}\"><PropertyGroup>{body}</PropertyGroup><ItemGroup><{item} Remove=\"X\"/></ItemGroup></Project>"
+                );
+                let rows = read(&[("App.csproj", &text)], "App.csproj").0;
+                let want = if open {
+                    format!("{row} ?")
+                } else {
+                    row.to_string()
+                };
+                assert!(rows.contains(&want), "{text} {rows:?}");
+            }
+        }
+        // A framework of the repository is in a package that it names.
+        for (item, want) in [
+            (
+                "<KnownFrameworkReference Include=\"My\" TargetingPackName=\"My.Ref\"/>",
+                true,
+            ),
+            ("<KnownFrameworkReference Include=\"My\"/>", false),
+            (
+                "<KnownFrameworkReference Include=\"Microsoft.NETCore.App\" TargetingPackName=\"Microsoft.NETCore.App.Ref\"/>",
+                false,
+            ),
+            (
+                "<KnownFrameworkReference Update=\"My\" TargetingPackName=\"My.Ref\"/>",
+                false,
+            ),
+        ] {
+            let text = format!(
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup><ItemGroup>{item}</ItemGroup></Project>"
+            );
+            assert_eq!(
+                read(&[("App.csproj", &text)], "App.csproj").1,
+                want,
+                "{item}"
+            );
+        }
+    }
+
+    /// A web project is a program for the browser in the build for it.
+    #[test]
+    fn a_web_project_that_is_also_built_for_the_browser_has_its_packages() {
+        const WEB: &str = "Microsoft.NET.Sdk.Web";
+        const TRIM: &str = "microsoft.net.illink.tasks - ?";
+        const PACK: &str = "microsoft.net.sdk.webassembly.pack - ?";
+        const RUN: &str = "microsoft.netcore.app.runtime.mono.browser-wasm - ?";
+        const RELOAD: &str = "microsoft.dotnet.hotreload.webassembly.browser - ?";
+        for (sdk, body, want) in [
+            (WEB, "net9.0|net9.0-browser", &[TRIM, PACK, RUN][..]),
+            (WEB, "net8.0|net8.0-browser", &[TRIM, PACK, RUN]),
+            (WEB, "net9.0|net10.0-browser", &[RELOAD, TRIM, PACK, RUN]),
+            (WEB, "net10.0|net9.0-browser", &[TRIM, PACK, RUN]),
+            (
+                WEB,
+                "net9.0|net9.0-browser;PublishTrimmed=false",
+                &[PACK, RUN],
+            ),
+            (
+                WEB,
+                "net9.0|net9.0-browser;_RequiresILLinkPack=false",
+                &[PACK, RUN],
+            ),
+            (
+                WEB,
+                "net9.0|net9.0-browser;UseMonoRuntime=false",
+                &["!", TRIM, PACK, RUN],
+            ),
+            (WEB, "net9.0|net8.0", &[]),
+            ("Microsoft.NET.Sdk", "net9.0|net9.0-browser", &[]),
+            ("Microsoft.NET.Sdk.Razor", "net9.0|net9.0-browser", &[]),
+        ] {
+            let body = elements(&format!("TargetFrameworks={body}"));
+            assert_eq!(of_sdk_with(sdk, &body, &[]), want, "{sdk} {body}");
+        }
+    }
+
     /// Whether the packages for one platform are restored rests on the SDK
     /// for a program that is only published for one.
     #[test]
@@ -13702,6 +13993,64 @@ n = "2"
                 true,
             ),
             (SDK, "Library", "PublishRuntimeIdentifier=linux-x64", true),
+            // The host is a program, whatever uses it.
+            (
+                SDK,
+                "Library",
+                "RuntimeIdentifier=linux-x64;EnableComHosting=true",
+                true,
+            ),
+            (
+                SDK,
+                "Library",
+                "RuntimeIdentifier=linux-x64;UseIJWHost=true",
+                true,
+            ),
+            (
+                SDK,
+                "Library",
+                "RuntimeIdentifier=linux-x64;UseAppHost=true",
+                true,
+            ),
+            (
+                SDK,
+                "Library",
+                "RuntimeIdentifier=linux-x64;HasRuntimeOutput=true",
+                true,
+            ),
+            (
+                SDK,
+                "Library",
+                "RuntimeIdentifier=linux-x64;_IsExecutable=true",
+                true,
+            ),
+            (
+                SDK,
+                "Library",
+                "RuntimeIdentifier=linux-x64;EnableComHosting=false",
+                false,
+            ),
+            (SDK, "Library", "EnableComHosting=true", false),
+            (
+                SDK,
+                "Library",
+                "_IsExecutable=true;SelfContained=true",
+                true,
+            ),
+            (SDK, "Library", "AppHostRuntimeIdentifier=win-x64", true),
+            (
+                SDK,
+                "Library",
+                "DefaultAppHostRuntimeIdentifier=win-x64",
+                false,
+            ),
+            (SDK, "Exe", "DefaultAppHostRuntimeIdentifier=win-x64", true),
+            (
+                SDK,
+                "Library",
+                "UseAppHost=true;DefaultAppHostRuntimeIdentifier=win-x64",
+                true,
+            ),
             (
                 SDK,
                 "Library",
@@ -13719,6 +14068,19 @@ n = "2"
                 let noted = rows.first().is_some_and(|r| r == "!");
                 assert_eq!(noted, want, "{sdk} {body} {rows:?}");
             }
+        }
+        // An output type under a condition is that of the SDK without it.
+        const IF: &str = "Condition=\"'$(Configuration)' == 'A'\"";
+        for (sdk, rest, want) in [
+            (WEB, RID, true),
+            (WORKER, RID, true),
+            (WEB, "PublishTrimmed=true", true),
+            (SDK, RID, false),
+        ] {
+            let body = elements(&format!("TargetFramework=net8.0;{rest}"));
+            let body = format!("{body}<OutputType {IF}>Library</OutputType>");
+            let rows = of_sdk_with(sdk, &body, &[]);
+            assert_eq!(rows.contains(&"!".to_string()), want, "{sdk} {rest}");
         }
         // Only .NET Core has them.
         let body = elements("TargetFramework=net48;OutputType=Exe;PublishSingleFile=true");
@@ -13758,6 +14120,22 @@ n = "2"
                 "SelfContained=true",
                 true,
             ),
+            (
+                "OutputType=Exe;PublishReadyToRun=true",
+                TARGETS,
+                "PublishReadyToRun=false",
+                true,
+            ),
+            (
+                "IsTrimmable=true;UseCurrentRuntimeIdentifier=true",
+                TARGETS,
+                "UseCurrentRuntimeIdentifier=false",
+                true,
+            ),
+            // Nothing of these is read before it.
+            ("OutputType=Exe", TARGETS, "IsTestProject=true", false),
+            ("OutputType=Exe", TARGETS, "IsAotCompatible=true", false),
+            ("OutputType=Exe", TARGETS, "AnalysisLevel=none", false),
             // In time.
             (
                 "IsTrimmable=true",
@@ -13823,6 +14201,50 @@ n = "2"
             ),
             (
                 "TargetFramework=netstandard2.1;TargetPlatformIdentifier=Windows",
+                &[],
+            ),
+            ("TargetFramework=net8.0-windows8.0", &[]),
+            // Before .NET 5 a target framework has no platform.
+            ("TargetFramework=netcoreapp3.1-windows10.0.19041.0", &[]),
+            // Which .NET has a version of Windows, and in every SDK for it.
+            ("TargetFramework=net5.0-windows10.0.17763.0", SURE),
+            ("TargetFramework=net5.0-windows10.0.18362.0", SURE),
+            ("TargetFramework=net5.0-windows10.0.20348.0", SURE),
+            ("TargetFramework=net5.0-windows10.0.22000.0", SURE),
+            ("TargetFramework=net5.0-windows10.0.22621.0", OPEN),
+            ("TargetFramework=net5.0-windows10.0.26100.0", OPEN),
+            ("TargetFramework=net6.0-windows10.0.22621.0", SURE),
+            ("TargetFramework=net6.0-windows10.0.26100.0", OPEN),
+            ("TargetFramework=net8.0-windows10.0.26100.0", OPEN),
+            ("TargetFramework=net9.0-windows10.0.26100.0", SURE),
+            ("TargetFramework=net10.0-windows10.0.26100.1", SURE),
+            ("TargetFramework=net9.0-windows10.0.22621.1", OPEN),
+            ("TargetFramework=net10.0-windows10.0.22621.2", OPEN),
+            (
+                "TargetFrameworks=net8.0-windows10.0.26100.0|net9.0-windows10.0.26100.0",
+                OPEN,
+            ),
+            // Any version will do.
+            (
+                "TargetFramework=net5.0-windows10.0.22621.0;UseWindowsSDKPreview=true",
+                SURE,
+            ),
+            (
+                "TargetFramework=net8.0-windows;UseWindowsSDKPreview=true",
+                SURE,
+            ),
+            (
+                "TargetFramework=net8.0-windows;UseWindowsSDKPreview=$(Configuration)",
+                OPEN,
+            ),
+            ("TargetFramework=net8.0;UseWindowsSDKPreview=true", &[]),
+            (
+                "TargetFramework=net5.0-windows10.0.22621.0;WindowsSdkPackageVersion=10.0.22621.31",
+                &["microsoft.windows.sdk.net.ref 10.0.22621.31"],
+            ),
+            // Only a target framework for Windows can have it by this.
+            (
+                "TargetFramework=net8.0;IncludeWindowsSDKRefFrameworkReferences=true",
                 &[],
             ),
             // Not every SDK knows the version.
@@ -13899,7 +14321,7 @@ n = "2"
             ("net10.0;WasmEnableHotReload=false", &[TRIM, PACK, RUN]),
             (
                 "net8.0;DisableImplicitFrameworkReferences=true",
-                &["microsoft.net.illink.tasks - ?", PACK_OPEN, RUN_OPEN],
+                &[TRIM, PACK, RUN_OPEN],
             ),
             ("net6.0", &[OLD[0], OLD[1], PACK_OPEN, RUN_OPEN]),
             // One runtime for all, and no package of the tools.
@@ -13978,7 +14400,18 @@ n = "2"
                     "{}<DisableImplicitFrameworkReferences {IF}>true</DisableImplicitFrameworkReferences>",
                     elements("TargetFramework=net8.0;IsTrimmable=true")
                 ),
-                &["microsoft.net.illink.tasks - ?"],
+                &["microsoft.net.illink.tasks -"],
+            ),
+            // Which compiler it uses.
+            (
+                SDK,
+                elements("TargetFramework=net8.0;RoslynCompilerType=$(Configuration)"),
+                &["microsoft.net.sdk.compilers.toolset - ?"],
+            ),
+            (
+                SDK,
+                elements("TargetFramework=net8.0;RoslynCompilerType=Core"),
+                &[],
             ),
             // Kits that add packages of their own.
             (SDK, elements("TargetFramework=net8.0;UseMaui=true"), &["!"]),
@@ -14119,7 +14552,11 @@ n = "2"
             ("a/App.csproj", project),
         ];
         assert!(!read(&files, "a/App.csproj").1);
-        // One that is not read can have any.
+        // One that is not text can have any.
+        let mut odd = file("Directory.Build.rsp", "");
+        odd.bytes = vec![b'-', b'm', 0xff];
+        assert!(hides(&run(&[odd, file("a/App.csproj", project)])));
+        // So can one that is not read.
         let out = with_unread(&[("a/App.csproj", project)], &["Directory.Build.rsp"], &[]);
         assert!(hides(&out));
         let out = with_unread(
@@ -14242,6 +14679,31 @@ n = "2"
             (WEB, "net10.0", "a/", "a/bin/X.razor", "", None),
             (WEB, "net10.0", "a/", "a/Obj/X.razor", "", None),
             (WEB, "net10.0", "a/", "a/C/node_modules/b/X.razor", "", None),
+            (WEB, "net10.0", "a/", "a/bower_components/X.razor", "", None),
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "a/X.razor",
+                &set("ArtifactsPath=out"),
+                None,
+            ),
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "a/X.razor",
+                "<ItemGroup><KnownAspNetCorePack Remove=\"X\"/></ItemGroup>",
+                None,
+            ),
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "a/X.razor",
+                &set("EnableRuntimePackDownload=false"),
+                None,
+            ),
             // Items and properties choose among them.
             (WEB, "net10.0", "a/", "S/X.razor", &linked, None),
             (WEB, "net9.0", "a/", "S/X.razor", &linked, NO),
@@ -14374,7 +14836,13 @@ n = "2"
         }
         // A folder that is a link can have one.
         let text = "<Project Sdk=\"Microsoft.NET.Sdk.Web\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>";
-        for (link, rows) in [("a/C", 1), ("b", 0), ("a/.b/C", 0)] {
+        for (link, rows) in [
+            ("a/C", 1),
+            ("a/X.razor", 1),
+            ("a/C/X.razor", 1),
+            ("b", 0),
+            ("a/.b/C", 0),
+        ] {
             let out = with_unread(&[("a/A.csproj", text)], &[], &[link]);
             assert_eq!(out.dependencies.len(), rows, "{link}");
         }

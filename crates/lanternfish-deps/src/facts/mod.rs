@@ -108,8 +108,15 @@ use crate::version::{Scheme, Version};
 /// components of ASP.NET follow the properties and items that choose them, the
 /// packages of `Microsoft.Build.CentralPackageVersions` and the properties of a
 /// `Directory.Build.rsp` are noted, and pnpm before 10.5.1 does not read the
-/// overrides of a `pnpm-workspace.yaml`. 19 and 20 are not used here.
-pub const RESOLVER_VERSION: &str = "21";
+/// overrides of a `pnpm-workspace.yaml`. 19 and 20 are not used here. 25: an
+/// override in the `package.json` of the root takes the place of all in the
+/// `pnpm-workspace.yaml` up to pnpm 10, a single file has the package for
+/// trimming only with its analyzer, the Windows SDK is certain where every SDK
+/// has its version, a web project for the browser, the host for a library and
+/// the lists of the SDK that a repository changes are followed, and
+/// `IsAotCompatible` and `IsTestProject` of a `Directory.Build.targets` make no
+/// note. 22 to 24 are not used here.
+pub const RESOLVER_VERSION: &str = "25";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

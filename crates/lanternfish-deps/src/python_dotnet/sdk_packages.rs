@@ -1,8 +1,9 @@
 //! The packages that the .NET SDK adds to a project which does not name them.
 //!
 //! What is here was read in the targets of the SDK and compared with the
-//! `project.assets.json` that `dotnet restore` writes (SDK 8.0.4xx, 9.0.3xx,
-//! 10.0.1xx, 10.0.4xx and 11.0.1xx, projects for .NET Core 1.1 to .NET 11, .NET
+//! `project.assets.json` that `dotnet restore` writes, or with the packages
+//! that its targets collect for that (SDK 8.0.100, 8.0.4xx, 9.0.3xx, 10.0.1xx,
+//! 10.0.4xx and 11.0.1xx, projects for .NET Core 1.1 to .NET 11, .NET
 //! Standard and .NET Framework). A package whose name is certain with each of
 //! them has a row; its version is that of the SDK in use. Where the SDK
 //! decides, or a name is not known, the row is not certain or the project has a
@@ -35,6 +36,10 @@ pub(super) fn may_add(name: &str) -> bool {
 /// Whether the SDK takes the value that the property has at the end of the
 /// project file. One from a `Directory.Build.targets` is too late for that, and
 /// in time for what the SDK does later: which packages come of it is not known.
+///
+/// `IsAotCompatible` is not among them: all that reads it comes later. SDK 8 and
+/// 9 ask `IsTestProject` early, and only of a program with `SelfContained`,
+/// which is noted for that.
 pub(super) fn counts_early(name: &str) -> bool {
     matches!(
         name,
@@ -56,9 +61,7 @@ pub(super) fn counts_early(name: &str) -> bool {
             | "publishtrimmed"
             | "publishaot"
             | "publishreadytorun"
-            | "isaotcompatible"
             | "packastool"
-            | "istestproject"
     )
 }
 
@@ -110,6 +113,59 @@ impl Sdks {
         self.exe |= self.web || self.wasm || of == Some(".worker");
     }
 }
+
+/// The lists by which the SDK finds the package for a target framework
+/// (`KnownILLinkPack`), as far as the repository adds an entry to one or takes
+/// some away. An `Update` leaves the names as they are.
+#[derive(Debug, Default)]
+pub(super) struct Known {
+    /// The lowercased names of the lists that get one more, and of those that
+    /// have fewer.
+    more: BTreeSet<String>,
+    fewer: BTreeSet<String>,
+    /// One adds a framework with reference assemblies of its own. Those are
+    /// taken from a package, also when no project uses the framework.
+    framework: bool,
+}
+
+impl Known {
+    pub(super) fn take(&mut self, doc: &xml_lite::Doc, it: &xml_lite::Elem) {
+        const LISTS: [&str; 7] = [
+            "knownillinkpack",
+            "knownilcompilerpack",
+            "knownwebassemblysdkpack",
+            "knownaspnetcorepack",
+            "knownruntimepack",
+            KNOWN_FRAMEWORK,
+            "windowssdksupportedtargetplatformversion",
+        ];
+        let kind = it.name.as_str();
+        let adds = it.attr("include").is_some();
+        if !LISTS.contains(&kind) {
+            return;
+        }
+        if adds {
+            self.more.insert(kind.to_string());
+        } else if it.attr("remove").is_some() {
+            self.fewer.insert(kind.to_string());
+        }
+        if adds && kind == KNOWN_FRAMEWORK {
+            let of_sdk = |name: &str| {
+                let name = name.trim().to_ascii_lowercase();
+                name.starts_with("microsoft.") && name.ends_with(".app.ref")
+            };
+            self.framework |= item_meta(doc, it, "targetingpackname").is_some_and(|n| !of_sdk(n));
+        }
+    }
+
+    /// Whether the lists have all that the SDK has in them. A second entry
+    /// for one framework is an error, so what is added changes none of those.
+    fn whole(&self, lists: &[&str]) -> bool {
+        !lists.iter().any(|l| self.fewer.contains(*l))
+    }
+}
+
+const KNOWN_FRAMEWORK: &str = "knownframeworkreference";
 
 /// A target framework, as far as it matters here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,19 +237,36 @@ impl Target {
     }
 
     /// Whether it uses the Windows SDK: `Some(true)` for a version that every
-    /// .NET SDK knows. `TargetPlatformVersion` does not count beside it.
-    fn windows_sdk(&self) -> Option<bool> {
-        const KNOWN: [&str; 7] = [
-            "17763", "18362", "19041", "20348", "22000", "22621", "26100",
-        ];
+    /// .NET SDK knows which can build it. `TargetPlatformVersion` does not
+    /// count beside it. `named`: the project gives the version of the package,
+    /// and the SDK does not look for it then.
+    fn windows_sdk(&self, named: bool) -> Option<bool> {
         let version = self.windows()?;
-        let build = version.strip_prefix("10.0.");
-        let build = build.map(|b| b.strip_suffix(".0").unwrap_or(b));
-        if build.is_some_and(|b| KNOWN.contains(&b)) {
-            return Some(true);
+        if version.is_empty() || matches!(version, "7.0" | "8.0") {
+            return None;
         }
-        let old = version.is_empty() || matches!(version, "7.0" | "8.0");
-        (!old).then_some(false)
+        let build = version.strip_prefix("10.0.");
+        let (build, last) = build.map_or(("", ""), |b| b.split_once('.').unwrap_or((b, "0")));
+        // From which .NET on each SDK for it has that version.
+        let from = match build {
+            "17763" | "18362" | "19041" | "20348" | "22000" => 5,
+            "22621" => 6,
+            // SDK 8.0.100 does not have it, and 8.0.4xx does.
+            "26100" => 9,
+            _ => return Some(named && version.starts_with("10.")),
+        };
+        let known = match last {
+            "0" => self.core(from),
+            // Another form of the package.
+            "1" => self.core(10),
+            _ => false,
+        };
+        Some(known || named)
+    }
+
+    /// Whether it is built for the browser.
+    fn browser(&self) -> bool {
+        self.platform.starts_with("browser") && self.core(5)
     }
 
     /// Whether F# gives it `System.ValueTuple`: it has no tuples of its own.
@@ -236,6 +309,11 @@ fn or(all: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
         }
     }
     out
+}
+
+/// Both of two states.
+fn and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    or([a.map(|a| !a), b.map(|b| !b)]).map(|on| !on)
 }
 
 impl<'f> Eval<'f> {
@@ -319,27 +397,60 @@ impl<'f> Eval<'f> {
             })
     }
 
-    /// The values of the property `name` that are not empty.
-    fn given(&self, cx: &NetCx<'f>, name: &str) -> Vec<String> {
+    /// The values that the property `name` can have. One of them is empty
+    /// where it may have none.
+    fn each(&self, cx: &NetCx<'f>, name: &str) -> Vec<String> {
         let Some(p) = self.props.get(name) else {
-            return Vec::new();
+            return vec![String::new()];
         };
         let all = std::iter::once(&p.value).chain(&p.alts);
-        let all = all.filter(|v| !v.trim().is_empty() && !self.is_unset(v));
         let all = all.filter(|v| cx.spend_text(v.len()));
-        let short = |v: &String| match v.len() > MAX_ID {
-            true => MORE.to_string(),
-            false => v.trim().to_string(),
+        let short = |v: &String| match v {
+            v if v.len() > MAX_ID => MORE.to_string(),
+            v if self.is_unset(v) => String::new(),
+            v => v.trim().to_string(),
         };
         all.map(short).collect()
     }
 
+    /// Those of them that are not empty.
+    fn given(&self, cx: &NetCx<'f>, name: &str) -> Vec<String> {
+        let mut all = self.each(cx, name);
+        all.retain(|v| !v.is_empty());
+        all
+    }
+
     fn on(&self, name: &str) -> Option<bool> {
+        self.on_or(name, Some(false))
+    }
+
+    /// Whether the switch `name` is on; `unset` where it has no value.
+    fn on_or(&self, name: &str, unset: Option<bool>) -> Option<bool> {
         let p = self.props.get(name);
         match p.is_some_and(|p| p.alts.is_empty() && self.is_unset(&p.value)) {
-            true => Some(false),
-            false => self.switch(name, Some(false)),
+            true => unset,
+            false => self.switch(name, unset),
         }
+    }
+
+    /// Whether the SDK gives the analyzers for .NET their defaults: it does
+    /// for C# and Visual Basic, unless `AnalysisLevel` is below 5.
+    fn analyzed(&self, cx: &NetCx<'f>) -> Option<bool> {
+        let of = |f: &SourceFile| ends_with_any(&f.path, &[".csproj", ".vbproj"]);
+        if !self.project.is_some_and(of) {
+            return Some(false);
+        }
+        let level = |v: &String| {
+            let v = v.split('-').next().unwrap_or("").to_ascii_lowercase();
+            match v.as_str() {
+                "" | "latest" | "preview" => Some(true),
+                "none" => Some(false),
+                v => v.split('.').next()?.parse::<u32>().ok().map(|n| n >= 5),
+            }
+        };
+        let all: Vec<_> = self.each(cx, "analysislevel").iter().map(level).collect();
+        let first = *all.first()?;
+        all.iter().all(|l| *l == first).then_some(first)?
     }
 
     /// Whether the property `name` may have a value.
@@ -415,15 +526,16 @@ impl<'f> Eval<'f> {
         let targets = self.targets(cx);
         // Without its framework a project has less of what follows.
         let usual = self.on("disableimplicitframeworkreferences") == Some(false);
-        let sure = !self.blind && usual && !self.late;
-        let mut unnamed = targets.unknown || self.late;
+        let known = !self.blind && !self.late;
+        let sure = known && usual;
+        let mut unnamed = targets.unknown || self.late || self.known.framework;
+        // SDK 9 and later take none of these then.
+        let packs = known && self.on_or("enableruntimepackdownload", Some(true)) == Some(true);
 
         // The analyzers and tools for trimming, single files and AOT.
         let aot = self.on("publishaot");
-        let single = match self.gives(cx, "enablesinglefileanalyzer") {
-            true => self.on("enablesinglefileanalyzer"),
-            false => self.on("publishsinglefile"),
-        };
+        let single = and(self.on("publishsinglefile"), self.analyzed(cx));
+        let single = self.on_or("enablesinglefileanalyzer", single);
         let names = [
             "isaotcompatible",
             "enableaotanalyzer",
@@ -439,12 +551,22 @@ impl<'f> Eval<'f> {
             .map(|n| self.on(n))
             .into_iter()
             .chain([aot, single, trimmed]));
-        let trims = self.switch("_requiresillinkpack", trims);
+        let trims = self.on_or("_requiresillinkpack", trims);
         let old = |t: &Target| t.core(3) && !t.core(8);
-        if trims != Some(false) {
-            if let Some(all) = targets.any(|t| t.core(3)) {
+        // A web project is a program for the browser too where it is built for
+        // both.
+        let browser = self.sdks.web && targets.any(Target::browser).is_some();
+        let linked = browser && self.on_or("publishtrimmed", Some(true)) != Some(false);
+        let linked = linked && self.on_or("_requiresillinkpack", Some(true)) != Some(false);
+        if trims != Some(false) || linked {
+            // An entry of the repository can be for any framework.
+            let own = self.known.more.contains("knownillinkpack");
+            let here = |t: &Target| t.core(3) || (own && t.kind != Kind::Other);
+            if targets.any(here).is_some() {
+                let all = targets.any(|t| t.core(3)) == Some(true);
                 // Before .NET 8 that rests on the SDK.
-                let sure = sure && all && trims.is_some() && targets.any(old).is_none();
+                let sure = packs && all && trims == Some(true) && targets.any(old).is_none();
+                let sure = sure && self.known.whole(&["knownillinkpack"]);
                 self.add_implicit("Microsoft.NET.ILLink.Tasks", Vec::new(), sure, true);
             }
             if targets.any(old).is_some() {
@@ -454,13 +576,16 @@ impl<'f> Eval<'f> {
         if aot != Some(false)
             && let Some(all) = targets.any(|t| t.core(7))
         {
-            let sure = sure && all && aot.is_some();
+            let sure = packs && all && aot.is_some();
+            let sure = sure && self.known.whole(&["knownilcompilerpack"]);
             self.add_implicit("Microsoft.DotNet.ILCompiler", Vec::new(), sure, true);
             // And the one for the machine: `runtime.linux-x64.*`.
             unnamed = true;
         }
 
-        if self.sdks.wasm {
+        if self.sdks.wasm || browser {
+            let wasm = self.sdks.wasm;
+            let here = |t: &Target| wasm || t.browser();
             // Each of these can give it another runtime, whose name is not
             // known here.
             let other = [
@@ -472,14 +597,19 @@ impl<'f> Eval<'f> {
             ];
             let other = other.iter().any(|n| self.gives(cx, n)) || self.may("wasmenablethreads");
             unnamed |= other;
-            if let Some(all) = targets.any(|t| t.core(6)) {
-                let sure = sure && !other && all && targets.any(old).is_none();
+            let from_6 = targets.any(|t| t.core(6) && here(t));
+            let from_5 = targets.any(|t| t.core(5) && !t.core(6) && here(t));
+            if let Some(all) = from_6 {
+                let sure = packs && !other && all && !browser && targets.any(old).is_none();
+                let pack = sure && self.known.whole(&["knownwebassemblysdkpack"]);
                 let name = "Microsoft.NET.Sdk.WebAssembly.Pack";
-                self.add_implicit(name, Vec::new(), sure, true);
+                self.add_implicit(name, Vec::new(), pack, true);
+                let lists = ["knownruntimepack", KNOWN_FRAMEWORK];
+                let runtime = sure && usual && self.known.whole(&lists);
                 let name = "Microsoft.NETCore.App.Runtime.Mono.browser-wasm";
-                self.add_download(name, Vec::new(), sure);
+                self.add_download(name, Vec::new(), runtime);
             }
-            if targets.any(|t| t.core(5) && !t.core(6)).is_some() {
+            if from_5.is_some() {
                 let name = "Microsoft.NETCore.App.Runtime.browser-wasm";
                 self.add_download(name, Vec::new(), false);
             }
@@ -487,7 +617,8 @@ impl<'f> Eval<'f> {
             let reload = self.switch("wasmenablehotreload", Some(false));
             let from = if reload == Some(false) { 10 } else { 5 };
             let off = self.gives(cx, "wasmenablehotreload") && reload == Some(false);
-            if !off && targets.any(|t| t.core(from)).is_some() {
+            let here = |t: &Target| wasm || t.browser();
+            if !off && targets.any(|t| t.core(from) && here(t)).is_some() {
                 let name = "Microsoft.DotNet.HotReload.WebAssembly.Browser";
                 self.add_implicit(name, Vec::new(), false, false);
             }
@@ -501,7 +632,8 @@ impl<'f> Eval<'f> {
             && let Some(all) = targets.any(|t| t.core(10))
         {
             let name = "Microsoft.AspNetCore.App.Internal.Assets";
-            let sure = sure && all && assets.is_some();
+            let sure = packs && usual && all && assets.is_some();
+            let sure = sure && self.known.whole(&["knownaspnetcorepack"]);
             self.add_implicit(name, Vec::new(), sure, true);
         }
 
@@ -513,15 +645,26 @@ impl<'f> Eval<'f> {
         }
         let version = self.given(cx, "windowssdkpackageversion");
         let named = !version.is_empty();
-        // These can bring it to any project, or take it from one.
-        let other = self.gives(cx, "targetplatformidentifier")
-            || self.gives(cx, "includewindowssdkrefframeworkreferences");
+        let always = named && self.each(cx, "windowssdkpackageversion").len() == version.len();
+        // With this it takes one for any version, also for Windows 7.
+        let preview = self.on("usewindowssdkpreview");
+        // These can bring it to a project, or take it from one.
+        let platform = self.gives(cx, "targetplatformidentifier");
+        let include = self.gives(cx, "includewindowssdkrefframeworkreferences");
+        let other = platform || include;
         let windows = |t: &Target| {
-            t.windows_sdk().is_some() || (named && t.windows().is_some()) || (other && t.core(5))
+            t.windows_sdk(always).is_some()
+                || ((named || include || preview != Some(false)) && t.windows().is_some())
+                || (platform && t.core(5))
         };
         if let Some(all) = targets.any(windows) {
-            let known = targets.any(|t| t.windows_sdk() == Some(true)) == Some(true);
-            let sure = sure && all && known && !other;
+            let known = |t: &Target| {
+                t.windows_sdk(always) == Some(true)
+                    || (preview == Some(true) && t.windows().is_some())
+            };
+            let known = targets.any(known) == Some(true);
+            let lists = [KNOWN_FRAMEWORK, "windowssdksupportedtargetplatformversion"];
+            let sure = sure && all && known && !other && self.known.whole(&lists);
             self.add_download("Microsoft.Windows.SDK.NET.Ref", version, sure);
         }
         let hosted = self.on("buildwithnetframeworkhostedcompiler");
@@ -583,14 +726,23 @@ impl<'f> Eval<'f> {
         if self.may("publishreadytorun") || lists.iter().any(|n| self.gives(cx, n)) {
             return true;
         }
-        let kinds = self.given(cx, "outputtype");
-        let exe = match kinds.is_empty() {
-            true => self.sdks.exe,
-            false => kinds.iter().any(|k| {
-                is_computed(k) || ["exe", "winexe"].contains(&k.to_ascii_lowercase().as_str())
-            }),
-        };
-        let exe = exe || self.may("_isexecutable");
+        let exe = self
+            .each(cx, "outputtype")
+            .iter()
+            .any(|k| match k.as_str() {
+                "" => self.sdks.exe,
+                k => is_computed(k) || ["exe", "winexe"].contains(&k.to_ascii_lowercase().as_str()),
+            });
+        let exe = exe || self.may("_isexecutable") || self.may("hasruntimeoutput");
+        // Each of these uses a file of the host, which is in a package of the
+        // SDK for its own machine only.
+        let library = self.may("enablecomhosting") || self.may("useijwhost");
+        let host = library || self.may("useapphost");
+        if self.gives(cx, "apphostruntimeidentifier")
+            || ((exe || host) && self.gives(cx, "defaultapphostruntimeidentifier"))
+        {
+            return true;
+        }
         let one = self.gives(cx, "runtimeidentifier") || self.may("usecurrentruntimeidentifier");
         let whole = ["selfcontained", "publishselfcontained", "publishsinglefile"];
         let whole = whole.iter().any(|n| self.may(n));
@@ -598,7 +750,7 @@ impl<'f> Eval<'f> {
         let trim = |on: bool| on && !self.sdks.wasm;
         match exe {
             true => one || whole || trim(self.may("publishtrimmed")),
-            false => one && (whole || trim(trimmed)),
+            false => one && (host || whole || trim(trimmed)),
         }
     }
 
