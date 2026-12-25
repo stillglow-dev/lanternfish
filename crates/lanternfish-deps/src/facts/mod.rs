@@ -194,7 +194,13 @@ use crate::version::{Scheme, Version};
 /// where the receiver of a `configure` is not read, or where the settings give
 /// projects other names; a publication that a filter leaves open stays, with a
 /// note; and `subprojects` in a block for another project are those of that
-/// project. 21, 23, 26 to 32, 36 to 38 and 43 to 50 are left out: other changes
+/// project. New in 51: a block of a Gradle script for other projects gives these
+/// its rows, values and plugins, whichever script has it, and is marked when it may
+/// have none to run for; the scope of a row does not come from the name of a
+/// project; names that a script applied by the settings gives are not known. In
+/// Maven a plugin without a version in a parent takes that of a `<plugins>` further
+/// up, a list of annotation processors can be put together with that of a parent,
+/// and a profile can make two entries one by a property in their names. 21, 23, 26 to 32, 36 to 38 and 43 to 50 are left out: other changes
 /// that are not in here can have them.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).

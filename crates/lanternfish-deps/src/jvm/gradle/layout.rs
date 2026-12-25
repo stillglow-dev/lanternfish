@@ -71,6 +71,8 @@ pub(super) struct Layout {
     /// The first line that may give projects other names in a way that is not
     /// read ([`names`]).
     pub(super) renames: Option<u32>,
+    /// The projects that have one below them.
+    parents: HashSet<String>,
     /// It gives projects other names, in whatever way.
     names: bool,
 }
@@ -317,6 +319,9 @@ impl Layout {
         let path = path_of(text);
         self.lines.entry(path.clone()).or_insert(line);
         if flat {
+            if !gated {
+                self.parents.insert(":".into());
+            }
             let dir = format!("../{}", path.trim_start_matches(':'));
             self.note_gated(&path, gated);
             self.dirs.entry(path).or_insert_with(|| vec![dir]);
@@ -326,6 +331,15 @@ impl Layout {
         let mut dirs = vec![String::new()];
         for name in path.split(':').skip(1).filter(|n| !n.is_empty()) {
             step(dirs.len());
+            // One that only a statement includes which need not run may not be
+            // there.
+            if !gated {
+                self.parents.insert(if at.is_empty() {
+                    ":".into()
+                } else {
+                    at.clone()
+                });
+            }
             at = format!("{at}:{name}");
             let of = |dir: &String| match dir.is_empty() {
                 true => name.to_string(),
@@ -342,10 +356,9 @@ impl Layout {
         self.dirs.contains_key(path)
     }
 
-    /// Whether a statement names a project below `path`.
+    /// Whether a statement that always runs names a project below `path`.
     pub(super) fn has_below(&self, path: &str) -> bool {
-        step(self.dirs.len());
-        self.dirs.keys().any(|p| super::is_in(p, path, false))
+        self.parents.contains(path)
     }
 
     fn note_gated(&mut self, path: &str, gated: bool) {

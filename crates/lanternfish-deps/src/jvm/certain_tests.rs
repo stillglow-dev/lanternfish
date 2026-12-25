@@ -15,7 +15,7 @@ mod plugins;
 mod worked;
 mod written;
 
-type Files<'f> = Vec<(&'f str, String)>;
+pub(super) type Files<'f> = Vec<(&'f str, String)>;
 
 /// The certain version of `name` in the script or POM `path`, by the rows: of
 /// its module, or of the one that a block in it is for.
@@ -68,7 +68,7 @@ fn facts_of(files: &Files<'_>) -> Vec<ModuleFacts> {
 }
 
 /// The same by the build facts.
-fn fact(files: &Files<'_>, path: &str, name: &str) -> Option<String> {
+pub(super) fn fact(files: &Files<'_>, path: &str, name: &str) -> Option<String> {
     let all = facts_of(files);
     let m = all.iter().find(|m| m.manifest_path == path);
     let m = m.expect("the module");

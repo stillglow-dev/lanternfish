@@ -758,16 +758,14 @@ fn the_build_logic_has_no_rows_of_the_root_script() {
             "{settings} {block} {script}"
         );
     }
-    // The root keeps the rows when no other project is there.
+    // The root keeps the rows when no other project is there, which Gradle then
+    // gives to none.
     let files = [
         ("settings.gradle", String::new()),
         ("build.gradle", below.to_string()),
         ("buildSrc/build.gradle", String::new()),
     ];
-    assert_eq!(
-        row(&files.to_vec(), "build.gradle", LEFT).as_deref(),
-        Some("1")
-    );
+    assert_eq!(row_of(&files.to_vec(), "build.gradle", LEFT), (None, true));
     // It has the values of its own folder alone.
     let own = |settings: &str, more: &[(&'static str, &str)]| {
         let mut files = vec![

@@ -6488,9 +6488,9 @@ impl<'a> Judge<'a> {
                 crate::work::step(1);
                 let own = d.to.iter().any(|sp| match sp.only() {
                     Some(path) => given.one(&g, p, path) == Some(i),
-                    None => sp.with_self && g.excluded(p, p, sp).is_none(),
+                    None => g.excluded(p, p, sp).is_none() && !g.may_exclude(p, p, sp),
                 });
-                let own = own && !given.idle.contains(&(i, p.script, n));
+                let own = own && !given.is_idle(i, p.script, n, d);
                 let kept = matches!(given.kept(i, p.script, n, d), Kept::Sure);
                 if d.for_unknown || !(own || kept) {
                     away.insert((p.script, d.at));
@@ -6861,6 +6861,9 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
     // The declarations that are noted as ones that a filter decides.
     let mut by_filter: HashSet<(usize, usize, String)> = HashSet::new();
     let given = &Reached::new(&g);
+    // What is left of [`MAX_FAR`], and the scripts that are noted for it.
+    let mut far = MAX_FAR;
+    let mut full: HashSet<usize> = HashSet::new();
     for (i, p) in g.projects.iter().enumerate() {
         let (Some(module), Some(sc)) = (p.module, g.scripts.get(p.script)) else {
             continue;
@@ -6987,6 +6990,23 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             // Its rows are over the cap, which is said once.
             if out.is_capped(&f.path) {
                 continue;
+            }
+            // Those of a root script have the cap of a file alone.
+            if whose != i && root.is_none_or(|r| r.script != k) {
+                if far == 0 {
+                    if full.insert(k) {
+                        out.diag(
+                            f.at(None),
+                            Severity::Warn,
+                            DiagCode::CountCap,
+                            format!(
+                                "more than {MAX_FAR} rows for other projects; the rest were dropped"
+                            ),
+                        );
+                    }
+                    continue;
+                }
+                far -= 1;
             }
             let Some(from) = g.projects.get(whose) else {
                 continue;
@@ -7191,12 +7211,18 @@ enum Kept {
     Unsure,
 }
 
-/// A script of a project with declarations for others, and the first of them.
+/// A project, and a script of it with declarations for others.
 type Giver = (usize, usize);
 
-/// Most such scripts, and projects that are named in them, that are kept. What
-/// is over that stays with the project of the script, and is not certain.
-const MAX_GIVERS: usize = 100_000;
+/// Most entries of [`Reached`]. What is over that stays with the project of the
+/// script, and is not certain.
+pub(in crate::jvm) const MAX_GIVERS: usize = 100_000;
+
+/// Most rows that scripts other than that of the root give to other projects.
+pub(in crate::jvm) const MAX_FAR: usize = 200_000;
+
+/// Most projects that are looked at for them.
+const MAX_LOOKS: usize = 20_000_000;
 
 /// The declarations that scripts have for other projects than their own.
 #[derive(Default)]
@@ -7214,32 +7240,85 @@ struct Reached {
     kept: HashMap<(usize, usize, usize), bool>,
     /// Those in a block or a loop that may have no project to run for.
     idle: HashSet<(usize, usize, usize)>,
+    /// The scripts, each with its project, that were not looked at to the end:
+    /// nothing in them is certain.
+    over: HashSet<Giver>,
+    /// The scripts that several projects have, which do the same to others.
+    shared: HashSet<usize>,
+}
+
+/// The projects of the builds, so that those below one are found at once.
+struct Below {
+    /// By build and path, with a sign for the colon that comes before all others.
+    known: Vec<(String, usize)>,
+    /// By build: those whose path is not known.
+    loose: HashMap<String, Vec<usize>>,
+    looks: std::cell::Cell<usize>,
+}
+
+impl Below {
+    fn new(g: &Gradle<'_>) -> Self {
+        let mut known = Vec::new();
+        let mut loose: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, p) in g.projects.iter().enumerate() {
+            crate::work::step(1);
+            match p.placed {
+                Placed::Known => known.push((Self::key(&p.root, &p.path), i)),
+                _ => loose.entry(p.root.clone()).or_default().push(i),
+            }
+        }
+        known.sort_unstable();
+        Below {
+            known,
+            loose,
+            looks: std::cell::Cell::new(MAX_LOOKS),
+        }
+    }
+
+    fn key(root: &str, path: &str) -> String {
+        let path = path.trim_end_matches(':').replace(':', "\u{1}");
+        format!("{root}\u{0}{path}")
+    }
+
+    /// Whether `test` is true for a project that can be `base` or below it.
+    fn any(&self, g: &Gradle<'_>, root: &str, base: &str, test: impl Fn(&Project) -> bool) -> bool {
+        let look = |i: usize| {
+            crate::work::step(1);
+            self.looks.set(self.looks.get().saturating_sub(1));
+            g.projects.get(i).is_some_and(&test)
+        };
+        let own = Self::key(root, base);
+        let next = format!("{own}\u{1}");
+        let from = self.known.partition_point(|(k, _)| *k < own);
+        let known = self.known.get(from..).unwrap_or(&[]).iter();
+        let known = known.take_while(|(k, _)| *k == own || k.starts_with(&next));
+        known.clone().any(|&(_, i)| look(i))
+            || self.loose.get(root).into_iter().flatten().any(|&i| look(i))
+    }
 }
 
 /// Whether the build of `p` has a project for sure that `sp`, in the script of
 /// `p`, is for.
-fn has_some(g: &Gradle<'_>, p: &Project, sp: &Spread) -> bool {
-    g.projects.iter().any(|r| {
-        crate::work::step(1);
-        r.root == p.root && g.excluded(p, r, sp).is_none() && !g.may_exclude(p, r, sp)
-    }) || {
-        // One without a script.
-        let base = sp.base(p);
-        let below = |l: &Layout| l.has_below(g.path_before(p, &base));
-        sp.is_all() && (sp.with_self || g.layout(&p.root).is_none_or(below))
-    }
+fn has_some(g: &Gradle<'_>, all: &Below, p: &Project, sp: &Spread) -> bool {
+    let base = sp.base(p);
+    let base = g.path_before(p, &base);
+    // Or one without a script.
+    let below = |l: &Layout| l.has_below(base);
+    all.any(g, &p.root, base, |r| {
+        g.excluded(p, r, sp).is_none() && !g.may_exclude(p, r, sp)
+    }) || sp.is_all() && (sp.with_self || g.layout(&p.root).is_none_or(below))
 }
 
 impl Reached {
     fn new(g: &Gradle<'_>) -> Self {
         let mut out = Reached::default();
         let mut left = MAX_GIVERS;
-        for (q, p) in g
-            .projects
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.module.is_some())
-        {
+        let all = Below::new(g);
+        let mut givers: HashSet<(String, String, usize)> = HashSet::new();
+        for (q, p) in g.projects.iter().enumerate() {
+            if p.module.is_none() {
+                continue;
+            }
             for k in std::iter::once(p.script).chain(p.conventions.iter().copied()) {
                 crate::work::step(1);
                 let deps = g.scripts.get(k).map_or(&[][..], |s| &s.facts.deps);
@@ -7247,25 +7326,22 @@ impl Reached {
                 // Of the declarations of one block the answer is the same.
                 let mut last: Option<(&[Spread], Option<bool>)> = None;
                 let mut around: Option<(&[Spread], bool)> = None;
-                for (n, d) in deps
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, d)| !d.within.is_empty())
-                {
+                let far = |d: &RawGradleDep| !d.to.is_empty() || !d.within.is_empty();
+                for (n, d) in deps.iter().enumerate().filter(|(_, d)| far(d)) {
+                    crate::work::step(1);
+                    if left == 0 || all.looks.get() == 0 {
+                        out.over.insert((q, k));
+                        break;
+                    }
                     let runs = match around {
+                        _ if d.within.is_empty() => true,
                         Some((of, runs)) if *of == d.within => runs,
-                        _ => d.within.iter().all(|sp| has_some(g, p, sp)),
+                        _ => d.within.iter().all(|sp| has_some(g, &all, p, sp)),
                     };
                     around = Some((&d.within, runs));
                     if !runs {
+                        left = left.saturating_sub(1);
                         out.idle.insert((q, k, n));
-                    }
-                }
-                for (n, d) in deps.iter().enumerate().filter(|(_, d)| !d.to.is_empty()) {
-                    crate::work::step(1);
-                    if left == 0 {
-                        out.kept.insert((q, k, n), false);
-                        continue;
                     }
                     for (part, sp) in d.to.iter().enumerate() {
                         if let Some(path) = sp.only() {
@@ -7273,31 +7349,47 @@ impl Reached {
                                 left = left.saturating_sub(1);
                                 out.alone.entry(to).or_default().push((q, k, n, part));
                             }
+                            continue;
+                        }
+                        let base = sp.base(p);
+                        let base = g.path_before(p, &base).to_string();
+                        if !bases.insert(base.clone()) {
+                            continue;
+                        }
+                        // The same script does the same for each that has it.
+                        if givers.insert((p.root.clone(), base.clone(), k)) {
+                            left = left.saturating_sub(1);
+                            let of = out.by_base.entry((p.root.clone(), base)).or_default();
+                            of.push((q, k));
                         } else {
-                            let base = sp.base(p);
-                            let base = g.path_before(p, &base);
-                            if bases.insert(base.to_string()) {
-                                left = left.saturating_sub(1);
-                                let key = (p.root.clone(), base.to_string());
-                                out.by_base.entry(key).or_default().push((q, k));
-                            }
+                            out.shared.insert(k);
                         }
                     }
                     let kept = match &last {
+                        _ if d.to.is_empty() => None,
                         Some((to, kept)) if *to == d.to.as_slice() => *kept,
-                        _ => out.stays(g, q, p, &d.to),
+                        _ => out.stays(g, &all, q, p, &d.to),
                     };
                     last = Some((&d.to, kept));
                     if let Some(sure) = kept {
+                        left = left.saturating_sub(1);
                         out.kept.insert((q, k, n), sure);
                     }
                 }
-                if !bases.is_empty() {
+                if !bases.is_empty() && givers.insert((p.root.clone(), String::new(), k)) {
                     out.by_root.entry(p.root.clone()).or_default().push((q, k));
                 }
             }
         }
         out
+    }
+
+    /// Whether the declaration `d`, the one at `n` of the script `k` of the
+    /// project `q`, may not be reached.
+    fn is_idle(&self, q: usize, k: usize, n: usize, d: &RawGradleDep) -> bool {
+        self.idle.contains(&(q, k, n))
+            || self.over.contains(&(q, k))
+            || (d.names == Names::Script && self.shared.contains(&k))
     }
 
     /// The project `path` of the script of `from`, when it is known and has a
@@ -7314,7 +7406,14 @@ impl Reached {
 
     /// Whether what is for `to` in a script of the project `p` stays there,
     /// since some of these have no script here; and then whether for sure.
-    fn stays(&self, g: &Gradle<'_>, q: usize, p: &Project, to: &[Spread]) -> Option<bool> {
+    fn stays(
+        &self,
+        g: &Gradle<'_>,
+        all: &Below,
+        q: usize,
+        p: &Project,
+        to: &[Spread],
+    ) -> Option<bool> {
         let mut sure: Option<bool> = None;
         for sp in to {
             let (found, known) = match sp.only() {
@@ -7333,13 +7432,12 @@ impl Reached {
                     if sp.with_self && g.excluded(p, p, sp).is_none() {
                         return None;
                     }
-                    let found = g.projects.iter().any(|r| {
-                        crate::work::step(1);
-                        r.root == p.root && r.module.is_some() && g.excluded(p, r, sp).is_none()
-                    });
-                    // With no project below it is for none.
                     let base = sp.base(p);
                     let base = g.path_before(p, &base);
+                    let found = all.any(g, &p.root, base, |r| {
+                        r.module.is_some() && g.excluded(p, r, sp).is_none()
+                    });
+                    // With no project below it is for none.
                     let below = |l: &Layout| l.has_more() || l.has_below(base);
                     let some = g.layout(&p.root).is_none_or(below);
                     (found, sp.is_all() && some)
@@ -7355,8 +7453,12 @@ impl Reached {
     /// What the project `q` keeps of the declaration `d`, the one at `n` of the
     /// script `k`.
     fn kept(&self, q: usize, k: usize, n: usize, d: &RawGradleDep) -> Kept {
-        let idle = !self.idle.is_empty() && self.idle.contains(&(q, k, n));
+        if d.to.is_empty() && d.within.is_empty() {
+            return Kept::Sure;
+        }
+        let idle = self.is_idle(q, k, n, d);
         match self.kept.get(&(q, k, n)) {
+            None if self.over.contains(&(q, k)) => Kept::Unsure,
             _ if d.to.is_empty() && !idle => Kept::Sure,
             None if d.to.is_empty() => Kept::Unsure,
             Some(true) if idle => Kept::Unsure,
@@ -7422,7 +7524,7 @@ impl Reached {
                     k,
                     q,
                     by.or(Some(first)),
-                    by.is_none() || self.idle.contains(&(q, k, n)),
+                    by.is_none() || self.is_idle(q, k, n, d),
                 ))
             })
         });
@@ -7437,7 +7539,7 @@ impl Reached {
                 let same = to.is_some_and(|path| self.one(g, from, path) == Some(i));
                 same || sp.only().is_none() && g.excluded(from, p, sp).is_none()
             });
-            let open = self.idle.contains(&(q, k, n));
+            let open = self.is_idle(q, k, n, d);
             (!before).then(|| (d, s.file, k, q, d.to.get(part), open))
         });
         spread.chain(alone)

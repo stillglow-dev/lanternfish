@@ -2314,7 +2314,7 @@ impl Builder<'_, '_> {
             };
             // Its own entries are among them when it can be active without `-P`.
             let more = profile.filter(|s| d == 0 && !s.activation);
-            let more = more.into_iter().flat_map(|s| of(s)).map(|e| (e, true));
+            let more = more.into_iter().flat_map(of).map(|e| (e, true));
             for (e, gated) in with_profiles(p, of).chain(more) {
                 crate::work::step(1);
                 if self.scope_of(e, path, d, unit, extra, &own) == Scope::Import {

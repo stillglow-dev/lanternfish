@@ -4317,7 +4317,7 @@ fn the_work_of_linking_a_build_grows_with_it() {
     fn own<const N: usize>(f: [(&str, String); N]) -> Vec<(String, String)> {
         f.into_iter().map(|(p, t)| (p.to_string(), t)).collect()
     }
-    let shapes: [(&str, Make); 12] = [
+    let shapes: [(&str, Make); 14] = [
         ("a chain of applied scripts", |n| {
             let link = |i: usize| {
                 (
@@ -4438,6 +4438,21 @@ fn the_work_of_linking_a_build_grows_with_it() {
                 .collect();
             let mut f = own([("build.gradle", all)]);
             f.extend((0..n).map(|i| (format!("p{i}/build.gradle"), String::new())));
+            (f, vec![])
+        }),
+        ("blocks for those below in every script", |n| {
+            let own = "subprojects { dependencies { api 'g:a:1' } }\nsubprojects.each { p -> p.dependencies { api 'g:b:1' } }\nproject(':p0') { dependencies { api 'g:c:1' } }\n";
+            let all: String = (0..n).map(|i| format!("include 'p{i}'\n")).collect();
+            let mut f = vec![("settings.gradle".to_string(), all)];
+            f.extend((0..n).map(|i| (format!("p{i}/build.gradle"), own.to_string())));
+            (f, vec![])
+        }),
+        ("a convention script with blocks for others", |n| {
+            let every: String = (0..8)
+                .map(|i| format!("configure(rootProject.subprojects.findAll {{ it.name != 'x{i}' }}) {{ project(':p{i}') {{ dependencies {{ api 'g:a{i}:1' }} }} }}\nsubprojects {{ dependencies {{ api 'g:b{i}:1' }} }}\n"))
+                .collect();
+            let mut f = vec![("buildSrc/src/main/groovy/c.gradle".to_string(), every)];
+            f.extend((0..n).map(|i| (format!("p{i}/build.gradle"), "apply plugin: 'c'\n".into())));
             (f, vec![])
         }),
         ("plugins without a name", |n| {

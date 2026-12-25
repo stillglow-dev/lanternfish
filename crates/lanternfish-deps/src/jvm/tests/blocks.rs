@@ -226,6 +226,25 @@ fn a_block_without_a_project_gives_nothing_for_sure() {
     assert_eq!(rows(&read(&files)), ".");
 }
 
+/// A build fact says nothing for sure that the row leaves open.
+#[test]
+fn a_build_fact_is_not_surer_than_its_row() {
+    for (root, want) in [
+        ("allprojects.each { it.D }", Some("1")),
+        ("allprojects.findAll { q }.each { it.D }", None),
+        ("allprojects.findAll { it.name != 'r' }.each { it.D }", None),
+        ("project(':a') { D }", None),
+        ("project(':gone') { D }", Some("1")),
+        ("project(\":$x\") { D }", None),
+        ("subprojects.each { D }", Some("1")),
+    ] {
+        let files = build(false, "", &root.replace('D', D), "");
+        let files = files.iter().map(|(p, t)| (&p[..], t.clone())).collect();
+        let of = crate::jvm::certain_tests::fact(&files, "build.gradle", "g:v");
+        assert_eq!(of.as_deref(), want, "{root}");
+    }
+}
+
 /// The names in a block are those of the project that it is run as.
 #[test]
 fn a_block_has_the_values_of_its_projects() {
@@ -491,4 +510,26 @@ fn the_name_of_the_root_is_no_name_of_a_project() {
         let want = if sure { "a a/c" } else { "a/c? a? b?" };
         assert_eq!(rows(&read(&build(true, more, &filter, ""))), want, "{more}");
     }
+}
+
+/// More rows for other projects than are kept are told.
+#[test]
+fn rows_for_other_projects_have_a_cap_that_is_told() {
+    let n = 460usize;
+    let mut files = vec![(
+        "settings.gradle".to_string(),
+        (0..n)
+            .map(|i| format!("include 'p{i}'\n"))
+            .collect::<String>(),
+    )];
+    files.push(("build.gradle".into(), String::new()));
+    let own = format!("rootProject.subprojects {{ {D} }}");
+    files.extend((0..n).map(|i| (format!("p{i}/build.gradle"), own.clone())));
+    let out = read(&files);
+    let capped = |d: &&crate::model::Diagnostic| d.code == DiagCode::CountCap;
+    let told = out.diagnostics.iter().filter(capped).count();
+    assert!(told > 0 && told <= n, "{told}");
+    // One of its own for each, and the others.
+    let most = crate::jvm::gradle::MAX_FAR + n;
+    assert_eq!(out.dependencies.len(), most);
 }
