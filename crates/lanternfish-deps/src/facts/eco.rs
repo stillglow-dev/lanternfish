@@ -27,7 +27,7 @@ use crate::model::{
     DepSource, Dependency, Diagnostic, Ecosystem, Module, Resolution, SnapshotId, unknown_lock,
 };
 use crate::parser::{FileKind, NeverIndexContent, ParseOutput, SourceFile};
-use crate::python_dotnet::{has_place, is_left_out, left_out_reason};
+use crate::python_dotnet::{LEFT_OUT_BY_MARKER, has_place, is_left_out, left_out_reason};
 use crate::version::{Version, is_wanted, parse_range};
 
 /// The ecosystems this pass covers.
@@ -2361,8 +2361,12 @@ fn module_facts(
         // Pair with a lock row. Every lock row of the name is a candidate:
         // one package declared in several sections (dependency groups,
         // extras, dev and normal) has one lock entry.
+        // What no version of Python of the project has is there for others.
+        let no_python =
+            e == Ecosystem::Pypi && raw.and_then(left_out_reason) == Some(LEFT_OUT_BY_MARKER);
         let cands: Vec<usize> = lock_by_name
             .get(name)
+            .filter(|_| !no_python)
             .map(|v| {
                 v.iter()
                     .copied()

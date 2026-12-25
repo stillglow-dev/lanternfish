@@ -101,8 +101,11 @@ use crate::version::{Scheme, Version};
 /// package no scope; and an override of uv is noted. 26: one entry of Poetry is
 /// read as a list of them, its place counts for `[project]` too, a requirement
 /// for versions of Python that the project leaves out has no value, and a source
-/// of uv can be the workspace or a URL of an override.
-pub const RESOLVER_VERSION: &str = "26";
+/// of uv can be the workspace or a URL of an override. 37: each version of a
+/// package in a lockfile has the scope of what needs it, a uv workspace is for
+/// the versions of Python of all its projects, and a note on the place of a
+/// package has a code of its own. 35 and 36 were taken beside it.
+pub const RESOLVER_VERSION: &str = "37";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

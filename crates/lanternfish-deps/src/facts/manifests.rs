@@ -167,15 +167,36 @@ pub fn unread(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Result
 
 /// The manifests that `vis` sees and any of `queries` covers which declare
 /// a dependency that only the build can name, or may declare one in a place
-/// that was not read.
+/// that was not read; and those that take a package with a known name from a
+/// place that is not said, which can be a repository.
 pub fn computed(
     conn: &Connection,
     queries: &[Query<'_>],
     vis: &Visible,
 ) -> Result<UnreadManifests> {
+    find_computed(conn, queries, vis, true)
+}
+
+/// [`computed`] for a question about packages by their name: a place that is
+/// not said hides none.
+pub fn computed_packages(
+    conn: &Connection,
+    queries: &[Query<'_>],
+    vis: &Visible,
+) -> Result<UnreadManifests> {
+    find_computed(conn, queries, vis, false)
+}
+
+fn find_computed(
+    conn: &Connection,
+    queries: &[Query<'_>],
+    vis: &Visible,
+    places: bool,
+) -> Result<UnreadManifests> {
     let mut notes = conn.prepare_cached(
         "SELECT DISTINCT path, message FROM diagnostic
-          WHERE snapshot_id = ?1 AND code = 'unevaluated-expression'",
+          WHERE snapshot_id = ?1
+            AND (code = 'unevaluated-expression' OR (?2 AND code = 'package-place'))",
     )?;
     // A Maven or Gradle declaration whose name is not known is a row with a
     // reason. Only the parser gives one, except for a name no repository
@@ -196,7 +217,9 @@ pub fn computed(
         (may_declare, bears_on),
         |sid, queries| {
             let mut out = BTreeSet::new();
-            for r in notes.query_map(params![sid], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+            for r in notes.query_map(params![sid, places], |r| {
+                Ok((r.get(0)?, r.get::<_, String>(1)?))
+            })? {
                 let (path, message) = r?;
                 if hides_dependency(&message) {
                     out.insert(path);

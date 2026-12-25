@@ -1391,6 +1391,24 @@ mod tests {
         bucket(eco, kind, value, Settles::AsStated, range)
     }
 
+    /// Alternatives of Python that are no one range are each compared.
+    #[test]
+    fn alternatives_are_in_one_bucket_only_together() {
+        let py = Ecosystem::Pypi;
+        let range = r(py, ">=2");
+        for (value, want) in [
+            (">=3 || ^2 || ==2.5", "inside"),
+            ("<1 || ==1.5", "outside"),
+            (">=1 || ==3.0", "maybe"),
+            (">=1 || <3", "maybe"),
+            (">=1 || !=5", "maybe"),
+            (">=1 || what", "maybe"),
+            ("<1 || what", "maybe"),
+        ] {
+            assert_eq!(stated(py, "range", Some(value), &range), want, "{value}");
+        }
+    }
+
     #[test]
     fn three_buckets() {
         let npm = Ecosystem::Npm;

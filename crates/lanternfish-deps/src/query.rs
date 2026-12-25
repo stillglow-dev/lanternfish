@@ -807,13 +807,15 @@ impl EdgeOut {
         of.map(|(_, r)| Some(r.bucket(eco, range))).collect()
     }
 
-    /// Whether each requirement of the module is for versions of Python that
-    /// its project leaves out, so that nothing installs the package for it.
-    pub fn is_left_out(&self) -> bool {
-        match self.by_scope.is_empty() {
-            true => self.resolved.as_ref().is_some_and(|r| !r.may_be_built()),
-            false => self.by_scope.iter().all(|(_, r)| !r.may_be_built()),
+    /// Whether each requirement of the module in a scope that `wanted` takes is
+    /// for versions of Python that its project leaves out, so that nothing
+    /// installs the package for it.
+    pub fn is_left_out(&self, wanted: impl Fn(&str) -> bool) -> bool {
+        if self.by_scope.is_empty() {
+            return self.resolved.as_ref().is_some_and(|r| !r.may_be_built());
         }
+        let mut of = self.by_scope.iter().filter(|(s, _)| wanted(s)).peekable();
+        of.peek().is_some() && of.all(|(_, r)| !r.may_be_built())
     }
 
     fn best_scope(&self) -> u8 {
@@ -957,13 +959,18 @@ pub(crate) fn fold(
             }
         }
         let (by_scope, in_lock) = match values && first.ecosystem == Ecosystem::Pypi.as_str() {
-            // Without a build fact of its own the edge is compared by its rows.
-            true if resolved.is_some() => {
+            true => {
                 let locked = g.iter().filter(|r| r.source == "locked");
                 let value = |r: &&DepRow| (r.scope.clone(), crate::facts::serve::graph_value(r));
-                (values_by_scope(conn, &g, vis)?, locked.map(value).collect())
+                // Without a build fact of its own the edge is compared by its
+                // rows.
+                let declared = match resolved.is_some() {
+                    true => values_by_scope(conn, &g, vis)?,
+                    false => Vec::new(),
+                };
+                (declared, locked.map(value).collect())
             }
-            _ => Default::default(),
+            false => Default::default(),
         };
         out.push(EdgeOut {
             repo: first.repo.clone(),

@@ -39,6 +39,11 @@
 //! of the build. A transitive-only package takes the best scope that reaches it
 //! from the declared roots (or, in `uv.lock`, from the project's own entry),
 //! with `compile` downgraded to `runtime`; anything unreachable is `dev`.
+//! What another package needs at run time is `runtime` whatever the module
+//! declares it for, and what only the other members of a uv workspace need has
+//! the scope that they need it in. Each version of a package has a scope of its
+//! own: the one that a `uv.lock` names, that of the groups of an entry in a
+//! `poetry.lock`, or, in an older one, of the requirements whose bound has it.
 //!
 //! ## NuGet modules
 //!
@@ -75,6 +80,7 @@ use crate::parser::{
     SourceFile, basename, classify_role, dirname, ups,
 };
 use crate::python_marker::Pythons;
+use crate::version::{Range, Version, parse_range};
 use crate::work::step;
 
 /// Python + NuGet extractor.
@@ -707,6 +713,15 @@ impl RawDep {
         }
     }
 
+    /// Mark it when none of `pythons` has it. A build has a Python of its own.
+    fn leave_out(&mut self, pythons: &mut Pythons) {
+        if self.scope != Scope::Build && pythons.leave_out(self.marker.as_deref(), None) {
+            self.left_out = self.marker.clone();
+            // No tool looks at the place either.
+            self.url = None;
+        }
+    }
+
     /// The constraint of a requirement without a place, as [`Self::left_out`]
     /// qualifies it.
     fn bound(&self) -> Option<Constraint> {
@@ -846,13 +861,7 @@ impl PyFacts {
     /// build is not of the project's own environment.
     fn leave_out(&mut self) {
         let mut pythons = Pythons::new(self.python.as_deref());
-        for d in self.deps.iter_mut().filter(|d| d.scope != Scope::Build) {
-            if pythons.leave_out(d.marker.as_deref(), None) {
-                d.left_out = d.marker.clone();
-                // No tool looks at the place either.
-                d.url = None;
-            }
-        }
+        self.deps.iter_mut().for_each(|d| d.leave_out(&mut pythons));
     }
 }
 
@@ -905,6 +914,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
     let mut dir_modules: HashMap<String, PyModuleInfo> = HashMap::new();
     let mut pending: Vec<(PyModuleInfo, Vec<FileDeps<'_>>)> = Vec::new();
     let mut sources: HashMap<String, UvSources> = HashMap::new();
+    let mut projects: HashMap<&str, UvProject<'_>> = HashMap::new();
     let mut found: Vec<(&SourceFile, u32, Workspace<'_>)> = Vec::new();
     // What the places of all requirements may take.
     let bytes = drafts.values().filter_map(|d| d.pyproject);
@@ -919,11 +929,14 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
             if let Some(text) = text_of(f, out) {
                 fixed = Fixed::of(text, out.limits.max_nesting);
                 found.extend(python_workspaces(f, text, out.limits));
-                sources.extend(UvSources::of(text, out.limits).map(|s| (dir.clone(), s)));
                 let (project, poetry) = {
                     let setup = setup_declares(text, d, out.limits);
                     parse_pyproject(f, text, setup, &read, &mut room, out)
                 };
+                let python = project.python.clone();
+                let own = UvSources::of(text, python.as_deref(), out.limits);
+                sources.extend(own.map(|s| (dir.clone(), s)));
+                projects.insert(dir, UvProject { text, python });
                 for (facts, conf) in [(project, Confidence::Exact), (poetry, Confidence::Exact)] {
                     if let Some((n, line)) = facts.name.clone() {
                         names.push(NameFact {
@@ -1013,7 +1026,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
     }
 
     note_python_members(found, files, symlinks, out);
-    apply_uv_sources(&sources, &mut pending, &mut room, out);
+    apply_uv_sources(&sources, &projects, &mut pending, &mut room, out);
 
     // Phase 2: declared dependencies (path deps resolve against phase 1).
     for (info, decls) in &pending {
@@ -1067,6 +1080,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
     }
 
     // Lockfiles last, so they can borrow the declared scopes.
+    let markers = markers_of(&pending);
     for (dir, d) in &drafts {
         let Some(info) = dir_modules.get(dir) else {
             continue;
@@ -1091,21 +1105,13 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
             let Some(text) = text_of(f, out) else {
                 continue;
             };
-            // A name declared several times borrows its strongest scope.
-            let mut declared: HashMap<String, Scope> = HashMap::new();
-            for x in out
-                .o
-                .dependencies
-                .iter()
+            let rows = out.o.dependencies.iter();
+            let declared: Vec<Asked> = rows
                 .filter(|x| x.module == info.idx && x.source == DepSource::Declared)
                 // A build has an environment of its own, which is not locked.
                 .filter(|x| x.scope != Scope::Build)
-            {
-                declared
-                    .entry(x.coordinate.name.clone())
-                    .and_modify(|s| *s = (*s).min(x.scope))
-                    .or_insert(x.scope);
-            }
+                .filter_map(|x| Asked::of(x, &markers))
+                .collect();
             let (root, errs) = toml_lite::parse(text, out.limits.max_nesting);
             report_toml_errors(out, f, &errs);
             if let Some((line, version)) = unknown_py_lock(&f.path, &root) {
@@ -1287,12 +1293,12 @@ struct UvSources {
 }
 
 impl UvSources {
-    fn of(pyproject: &str, limits: &Limits) -> Option<UvSources> {
+    /// `python`: the versions of Python that it is for.
+    fn of(pyproject: &str, python: Option<&str>, limits: &Limits) -> Option<UvSources> {
         let (root, _) = toml_lite::parse(pyproject, limits.max_nesting);
         let uv = root.path(&["tool", "uv"])?;
         let mut out = UvSources::default();
-        let python = root.path(&["project", "requires-python"]);
-        let mut pythons = Pythons::new(python.and_then(|p| p.as_str()));
+        let mut pythons = Pythons::new(python);
         for (name, v) in table_of(uv, &["sources"]) {
             let mut s = UvSource::default();
             let mut always = false;
@@ -1347,6 +1353,73 @@ impl UvSources {
     }
 }
 
+/// A pyproject.toml, for uv.
+struct UvProject<'t> {
+    text: &'t str,
+    /// Its `requires-python`.
+    python: Option<String>,
+}
+
+/// The versions of Python that all of these are for, as one text: uv locks a
+/// workspace for these. One that is not understood, or has no room, is not in
+/// it.
+fn common_python<'p>(all: impl Iterator<Item = &'p str>) -> String {
+    let mut texts: BTreeSet<&str> = BTreeSet::new();
+    let mut len = 0;
+    for text in all.map(str::trim) {
+        let known = !text.is_empty() && !text.contains('|');
+        let fits = len + text.len() < crate::python_marker::MAX_MARKER;
+        if known && fits && parse_range(Ecosystem::Pypi, text).is_some() && texts.insert(text) {
+            len += text.len() + 1;
+        }
+    }
+    texts.into_iter().collect::<Vec<_>>().join(",")
+}
+
+/// Leave out what no version of Python has that every project of a uv workspace
+/// is for, and read the sources of its projects again for these versions.
+/// `inside` has the folder of the root of each project that is certain to be in
+/// one, with its own.
+fn narrow_to_workspace<'d>(
+    inside: &[Option<(&'d str, &'d str)>],
+    projects: &HashMap<&str, UvProject<'_>>,
+    pending: &mut [(PyModuleInfo, Vec<FileDeps<'_>>)],
+    limits: &Limits,
+) -> HashMap<String, UvSources> {
+    let mut asked: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (root, dir) in inside.iter().flatten() {
+        let python = projects.get(dir).and_then(|p| p.python.as_deref());
+        asked.entry(root).or_default().extend(python);
+    }
+    let mut common: HashMap<&str, (String, Pythons)> = HashMap::new();
+    for (root, all) in asked {
+        let text = common_python(all.into_iter());
+        let pythons = Pythons::new(Some(&text));
+        // uv refuses a workspace that no version of Python is for.
+        if !pythons.is_empty() {
+            common.insert(root, (text, pythons));
+        }
+    }
+    let mut sources = HashMap::new();
+    for ((_, decls), at) in pending.iter_mut().zip(inside) {
+        let Some((root, dir)) = at else { continue };
+        let Some((text, pythons)) = common.get_mut(root) else {
+            continue;
+        };
+        for d in decls.iter_mut().flat_map(|(_, deps)| deps) {
+            if !d.poetry && d.left_out.is_none() {
+                d.leave_out(pythons);
+            }
+        }
+        let own = projects
+            .get(dir)
+            .filter(|p| p.python.as_deref() != Some(text));
+        let own = own.and_then(|p| UvSources::of(p.text, Some(text), limits));
+        sources.extend(own.map(|s| (dir.to_string(), s)));
+    }
+    sources
+}
+
 /// Give each requirement of a manifest the places that uv takes it from: those
 /// of its own pyproject.toml, else those of the workspace it is a member of.
 /// One that comes from several places becomes one for each, and all of them
@@ -1356,6 +1429,7 @@ impl UvSources {
 /// repeats them. What has no room, or is one place too many, is noted.
 fn apply_uv_sources(
     sources: &HashMap<String, UvSources>,
+    projects: &HashMap<&str, UvProject<'_>>,
     pending: &mut [(PyModuleInfo, Vec<FileDeps<'_>>)],
     room: &mut usize,
     out: &mut Out<'_>,
@@ -1370,6 +1444,8 @@ fn apply_uv_sources(
         .collect();
     let mut work = Work::new(MAX_STEPS);
     let mut all_above: Vec<Option<&str>> = Vec::with_capacity(pending.len());
+    // The root of the workspace that each project is certain to be in.
+    let mut inside: Vec<Option<(&str, &str)>> = Vec::with_capacity(pending.len());
     // The members of each workspace by name, for a source that says no more.
     let named = |s: &UvSources| s.of.values().any(|s| s.places.contains(&UvPlace::Member));
     let named = sources.values().any(named);
@@ -1377,9 +1453,12 @@ fn apply_uv_sources(
     for (info, decls) in pending.iter() {
         let Some((first, _)) = decls.first() else {
             all_above.push(None);
+            inside.push(None);
             continue;
         };
         let dir = py_module_dir(&first.path);
+        let has_project = basename(&first.path) == "pyproject.toml";
+        let mut certain = None;
         let own = sources.get(dir);
         // The nearest workspace above is the only one that counts. One whose
         // members were not all compared may have this one.
@@ -1394,11 +1473,11 @@ fn apply_uv_sources(
                 false => dir.get(root.len() + 1..).unwrap_or_default(),
             };
             let selects = roots[root].selects(rel, &parts(rel), &mut work);
+            if matches!(selects, Ok(true)) && has_project {
+                certain = Some((*root, dir));
+            }
             // No file is above the first folder.
-            if matches!(selects, Ok(true))
-                && !root.is_empty()
-                && basename(&first.path) == "pyproject.toml"
-            {
+            if certain.is_some() && !root.is_empty() {
                 out.info(first.at(None), DiagCode::WorkspaceRoot, *root);
             }
             selects.unwrap_or(true)
@@ -1408,16 +1487,20 @@ fn apply_uv_sources(
             members.insert((root, name.clone()), dir.to_string());
         }
         all_above.push(above);
+        let own_root = roots.contains_key(dir).then_some((dir, dir));
+        inside.push(certain.or(own_root));
     }
     if sources.is_empty() {
         return share_places(pending, all_above, room, out);
     }
+    let narrowed = narrow_to_workspace(&inside, projects, pending, out.limits);
+    let sources_of = |dir: &str| narrowed.get(dir).or_else(|| sources.get(dir));
     for ((_, decls), above) in pending.iter_mut().zip(&all_above) {
         let Some(dir) = decls.first().map(|(f, _)| py_module_dir(&f.path)) else {
             continue;
         };
-        let own = sources.get(dir);
-        let theirs = above.and_then(|root| Some((root, sources.get(root)?)));
+        let own = sources_of(dir);
+        let theirs = above.and_then(|root| Some((root, sources_of(root)?)));
         // The project that has a say in what all of the workspace takes.
         let top = theirs.map(|(_, s)| s).or(own);
         let top_dir = above.unwrap_or(dir);
@@ -1484,7 +1567,7 @@ fn apply_uv_sources(
             if let Some(line) = unsaid {
                 out.info(
                     f.at(Some(line)),
-                    DiagCode::UnevaluatedExpression,
+                    DiagCode::PackagePlace,
                     not_in_full::SOURCES,
                 );
             }
@@ -1564,7 +1647,7 @@ fn share_places(
             if let Some(line) = unsaid {
                 out.info(
                     f.at(Some(line)),
-                    DiagCode::UnevaluatedExpression,
+                    DiagCode::PackagePlace,
                     not_in_full::SOURCES,
                 );
             }
@@ -1752,9 +1835,14 @@ fn emit_py_dep(
                     Resolution::InternalResolved { module: m.idx }
                 }
                 None => {
+                    // Every tool refuses a package of another name there.
+                    let code = match d.name.is_empty() {
+                        true => DiagCode::UnevaluatedExpression,
+                        false => DiagCode::PackagePlace,
+                    };
                     out.info(
                         prov.clone(),
-                        DiagCode::UnevaluatedExpression,
+                        code,
                         format!(
                             "local path requirement {p:?} has no Python module in this snapshot"
                         ),
@@ -2810,7 +2898,7 @@ fn take_poetry_places(
     if let Some(line) = unsaid {
         out.info(
             f.at(Some(line)),
-            DiagCode::UnevaluatedExpression,
+            DiagCode::PackagePlace,
             not_in_full::SOURCES,
         );
     }
@@ -2978,7 +3066,7 @@ fn poetry_table(
         if s.more {
             out.info(
                 f.at(Some(val.line())),
-                DiagCode::UnevaluatedExpression,
+                DiagCode::PackagePlace,
                 not_in_full::SOURCES,
             );
         }
@@ -3628,14 +3716,104 @@ struct LockPkg {
     /// Where it comes from, when that is not a registry: a URL (`git+` before
     /// one of git), or the path of an archive.
     elsewhere: Option<String>,
-    deps: Vec<String>,
-    optional: Vec<String>,
-    dev: Vec<(Scope, String)>,
-    /// poetry.lock < 1.5 `category`.
-    category: Option<String>,
+    deps: Vec<Need>,
+    optional: Vec<Need>,
+    dev: Vec<(Scope, Need)>,
+    /// Poetry: the groups that it is locked for (`category` before 1.5).
+    groups: Option<Vec<String>>,
+    /// Poetry: only an extra of the project needs it.
+    extra: bool,
     /// uv: a member of the workspace that the lockfile is for.
     member: bool,
     extras: LockExtras,
+}
+
+/// A package that another one needs, and of its entries in the lockfile those
+/// that can be meant.
+#[derive(Debug, Clone, Default)]
+struct Need {
+    /// Normalized.
+    name: String,
+    /// uv: the version of the entry, when there are several.
+    version: Option<String>,
+    /// Poetry: the range of each requirement. Empty, or with one that is not
+    /// understood: every entry.
+    bounds: Vec<Option<Range>>,
+    /// The marker that it is needed under.
+    marker: Option<String>,
+}
+
+impl Need {
+    /// Whether the entry `p` of its name can be the one.
+    fn may_be(&self, p: &LockPkg) -> bool {
+        if self.version.is_some() && p.version.is_some() {
+            return self.version == p.version;
+        }
+        let version = p.version.as_deref();
+        let Some(version) = version.and_then(|v| Version::parse(Ecosystem::Pypi, v)) else {
+            return true;
+        };
+        let admits = |r: &Option<Range>| {
+            let r = r.as_ref();
+            r.is_none_or(|r| r.admits(&version) != Some(false))
+        };
+        self.bounds.is_empty() || self.bounds.iter().any(admits)
+    }
+}
+
+/// What the manifests of a module ask for, for the scopes of its lockfile.
+struct Asked {
+    scope: Scope,
+    need: Need,
+}
+
+impl Asked {
+    /// `None` for a requirement that no version of Python of the project has.
+    fn of(d: &Dependency, markers: &Markers) -> Option<Asked> {
+        let raw = d.constraint.as_ref().map(|c| c.raw.as_str());
+        let why = raw.and_then(left_out_reason);
+        if why == Some(LEFT_OUT_BY_MARKER) {
+            return None;
+        }
+        let bound = raw.filter(|r| why.is_none() && !has_place(r));
+        let need = Need {
+            name: d.coordinate.name.clone(),
+            version: None,
+            bounds: vec![bound.and_then(|b| parse_range(Ecosystem::Pypi, b))],
+            marker: markers
+                .get(&(d.module, d.coordinate.name.clone(), d.scope))
+                .cloned()
+                .flatten(),
+        };
+        Some(Asked {
+            scope: d.scope,
+            need,
+        })
+    }
+}
+
+/// The marker of a package in one scope of a module, when each requirement for
+/// it there has one.
+type Markers = HashMap<(ModuleIdx, String, Scope), Option<String>>;
+
+fn markers_of(pending: &[(PyModuleInfo, Vec<FileDeps<'_>>)]) -> Markers {
+    let mut all = Markers::new();
+    for (info, decls) in pending {
+        let deps = decls.iter().flat_map(|(_, deps)| deps);
+        for d in deps.filter(|d| d.left_out.is_none()) {
+            let key = (info.idx, norm_py(&d.name), d.scope);
+            let of = all.entry(key).or_insert_with(|| d.marker.clone());
+            if *of != d.marker {
+                *of = None;
+            }
+        }
+    }
+    all
+}
+
+/// Whether what has this scope is there when the project runs.
+fn runs(s: Scope) -> bool {
+    matches!(s, Scope::Compile | Scope::Runtime)
 }
 
 /// What a lockfile says of the extras of a package.
@@ -3684,12 +3862,18 @@ fn norm_py(s: &str) -> String {
 }
 
 fn uv_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
-    let names = |v: Option<&toml_lite::Value>| -> Vec<String> {
-        v.and_then(|v| v.as_arr())
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(|d| d.get("name").and_then(|n| n.as_str()).map(norm_py))
-            .collect()
+    let names = |v: Option<&toml_lite::Value>| -> Vec<Need> {
+        let one = |d: &toml_lite::Value| {
+            let text = |k: &str| d.get(k).and_then(|x| x.as_str());
+            Some(Need {
+                name: norm_py(text("name")?),
+                version: text("version").map(str::to_string),
+                bounds: Vec::new(),
+                marker: text("marker").map(str::to_string),
+            })
+        };
+        let all = v.and_then(|v| v.as_arr()).unwrap_or(&[]).iter();
+        all.filter_map(one).collect()
     };
     let members = root.path(&["manifest", "members"]);
     let members = members.and_then(|v| v.as_arr()).unwrap_or(&[]).iter();
@@ -3783,6 +3967,8 @@ fn poetry_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
     // Poetry lists the extras of every package from its first version of the
     // format on, but for those that pull in nothing.
     let lists_extras = root.path(&["metadata", "lock-version"]).is_some();
+    let python = root.path(&["metadata", "python-versions"]);
+    let mut pythons = Pythons::new(python.and_then(|v| v.as_str()));
     for p in root.get("package").and_then(|v| v.as_arr()).unwrap_or(&[]) {
         let Some(n) = p.get("name") else { continue };
         let Some(raw) = n.as_str() else { continue };
@@ -3818,17 +4004,12 @@ fn poetry_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
             line: n.line(),
             local,
             elsewhere,
-            deps: p
-                .get("dependencies")
-                .and_then(|v| v.as_table())
-                .unwrap_or(&[])
+            deps: table_of(p, &["dependencies"])
                 .iter()
-                .map(|(k, _)| norm_py(k))
+                .filter_map(|(k, v)| poetry_need(k, v, &mut pythons))
                 .collect(),
-            category: p
-                .get("category")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
+            groups: poetry_locked_for(p, &mut pythons),
+            extra: p.get("optional").is_some_and(|v| v.is_true()),
             extras: match lists_extras {
                 true => LockExtras::Known(
                     table_of(p, &["extras"])
@@ -3844,6 +4025,47 @@ fn poetry_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
     out
 }
 
+/// The groups that an entry of a `poetry.lock` is for. One that no version of
+/// Python of the project needs it in is listed too, with the marker `<empty>`.
+fn poetry_locked_for(p: &toml_lite::Value, pythons: &mut Pythons) -> Option<Vec<String>> {
+    let Some(groups) = p.get("groups").and_then(|g| g.as_arr()) else {
+        let category = p.get("category").and_then(|v| v.as_str())?;
+        return Some(vec![norm_py(category)]);
+    };
+    let markers = p.get("markers");
+    let one = markers.and_then(|m| m.as_str());
+    let mut there = |g: &&str| {
+        let marker = one.or_else(|| markers?.get(g)?.as_str());
+        marker != Some("<empty>") && !pythons.leave_out(marker, None)
+    };
+    let groups = groups.iter().filter_map(|g| g.as_str());
+    Some(groups.filter(|g| there(g)).map(norm_py).collect())
+}
+
+/// What a package of a `poetry.lock` needs of `name`; `None` when it needs it
+/// for versions of Python only that the project leaves out.
+fn poetry_need(name: &str, val: &toml_lite::Value, pythons: &mut Pythons) -> Option<Need> {
+    let mut bounds = Vec::new();
+    let mut markers = Vec::new();
+    for v in poetry_items(val) {
+        let text = |k: &str| v.get(k).and_then(|x| x.as_str());
+        if pythons.leave_out(text("markers"), text("python")) {
+            continue;
+        }
+        let bound = v.as_str().or_else(|| text("version"));
+        bounds.push(bound.and_then(|b| parse_range(Ecosystem::Pypi, b)));
+        markers.push(text("markers"));
+    }
+    let marker = markers.first().copied().flatten();
+    let marker = marker.filter(|m| markers.iter().all(|o| *o == Some(m)));
+    (!bounds.is_empty()).then(|| Need {
+        name: norm_py(name),
+        version: None,
+        bounds,
+        marker: marker.map(str::to_string),
+    })
+}
+
 /// The packages of an extra in a `poetry.lock` (`["tomli (>=1) ; marker"]`);
 /// `None` when they are not all known.
 fn poetry_extra(needs: &toml_lite::Value) -> Option<Vec<String>> {
@@ -3856,51 +4078,218 @@ fn poetry_extra(needs: &toml_lite::Value) -> Option<Vec<String>> {
     needs.collect()
 }
 
+/// The entries of a lockfile by what needs them.
+struct LockGraph<'p> {
+    pkgs: &'p [LockPkg],
+    by_name: HashMap<&'p str, Vec<usize>>,
+    /// Steps that are left for a search, and whether one had too few.
+    budget: usize,
+    cut: bool,
+}
+
+impl<'p> LockGraph<'p> {
+    fn new(pkgs: &'p [LockPkg]) -> Self {
+        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, p) in pkgs.iter().enumerate() {
+            by_name.entry(p.name.as_str()).or_default().push(i);
+        }
+        LockGraph {
+            pkgs,
+            by_name,
+            budget: 0,
+            cut: false,
+        }
+    }
+
+    /// Begin a search.
+    fn refill(&mut self) {
+        self.budget = self.pkgs.len().saturating_mul(12).saturating_add(1024);
+    }
+
+    /// Take `n` steps; `false` when they are not left.
+    fn spend(&mut self, n: usize) -> bool {
+        step(n);
+        self.budget = self.budget.saturating_sub(n);
+        self.cut |= self.budget == 0;
+        self.budget > 0
+    }
+
+    fn entries(&self, name: &str) -> &[usize] {
+        self.by_name.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// The entries that `need` can mean. Of one entry only the name counts:
+    /// the lockfile can be older than what asks for it. `None`: no steps are
+    /// left.
+    fn meant(&mut self, need: &Need) -> Option<Vec<usize>> {
+        let n = self.entries(&need.name).len();
+        // A list of bounds is compared with each entry; a few are one step.
+        let all = n.saturating_mul(need.bounds.len());
+        step(all);
+        let each = 1 + all / 8;
+        if !self.spend(each) {
+            return None;
+        }
+        let all = self.entries(&need.name);
+        let may_be = |i: &&usize| n == 1 || need.may_be(&self.pkgs[**i]);
+        Some(all.iter().filter(may_be).copied().collect())
+    }
+
+    /// The best scope that comes to each entry from `first`. With `sure` only
+    /// by a way that is certain to be there: not by a need that can mean
+    /// several entries, nor by two with another marker each, which may have no
+    /// platform in common.
+    fn reach(&mut self, first: &[(Scope, &'p Need)], sure: bool) -> Vec<Option<Scope>> {
+        self.refill();
+        let pkgs = self.pkgs;
+        // With the marker of the way there.
+        let mut best: Vec<Option<(Scope, Option<&str>)>> = vec![None; pkgs.len()];
+        let mut queue: VecDeque<(Scope, Option<&str>, &Need)> =
+            first.iter().map(|(s, n)| (*s, None, *n)).collect();
+        while let Some((s, before, need)) = queue.pop_front() {
+            let Some(meant) = self.meant(need) else {
+                break;
+            };
+            let marker = need.marker.as_deref().filter(|_| sure);
+            let apart = before.is_some() && marker.is_some() && before != marker;
+            if sure && (meant.len() > 1 || apart) {
+                continue;
+            }
+            let marker = before.or(marker);
+            for i in meant {
+                // One without a marker is better than one with.
+                let better =
+                    |(b, m): (Scope, Option<&str>)| (s, marker.is_some()) < (b, m.is_some());
+                if best[i].is_none_or(better) {
+                    best[i] = Some((s, marker));
+                    queue.extend(pkgs[i].deps.iter().map(|d| (s, marker, d)));
+                }
+            }
+        }
+        best.into_iter().map(|b| b.map(|(s, _)| s)).collect()
+    }
+
+    /// The scope of each entry, from what the manifests and the entry of the
+    /// project itself (`own`) ask for, and the `others` of its workspace.
+    fn scopes(
+        &mut self,
+        declared: &'p [Asked],
+        own: &[(Scope, &'p Need)],
+        others: &[(Scope, &'p Need)],
+    ) -> Vec<Scope> {
+        let mut named: HashMap<&str, Scope> = HashMap::new();
+        for a in declared {
+            let s = named.entry(a.need.name.as_str()).or_insert(a.scope);
+            *s = (*s).min(a.scope);
+        }
+        // In order: what the search does not come to depends on where it
+        // starts. The entry of the project says which of several it means.
+        let mut first: Vec<(Scope, &'p Need)> = declared
+            .iter()
+            .filter(|a| own.is_empty() || self.entries(&a.need.name).len() < 2)
+            .map(|a| (a.scope, &a.need))
+            .collect();
+        first.sort_by(|a, b| (&a.1.name, a.0).cmp(&(&b.1.name, b.0)));
+        first.extend(own);
+        // Where the project itself asks for one of several.
+        self.refill();
+        let mut direct: Vec<Option<Scope>> = vec![None; self.pkgs.len()];
+        for (s, need) in &first {
+            for i in self.meant(need).unwrap_or_default() {
+                direct[i] = Some(direct[i].map_or(*s, |d| d.min(*s)));
+            }
+        }
+        first.extend(others);
+        let best = self.reach(&first, false);
+        // Without the groups of an entry, what comes to it by a way that is not
+        // certain to be there may be needed by the development only.
+        let plain = self.pkgs.iter().any(|p| p.groups.is_none());
+        let (sure, other) = match plain {
+            true => {
+                // One that is cut short only finds less to be certain.
+                let cut = self.cut;
+                let sure = self.reach(&first, true);
+                self.cut = cut;
+                first.retain(|(s, _)| !runs(*s) && *s != Scope::Optional);
+                (sure, self.reach(&first, false))
+            }
+            false => (best.clone(), best.clone()),
+        };
+        let mut out = Vec::with_capacity(self.pkgs.len());
+        for (i, p) in self.pkgs.iter().enumerate() {
+            let one = self.entries(&p.name).len() == 1;
+            let said = match one {
+                true => named.get(p.name.as_str()).copied(),
+                false => direct[i],
+            };
+            let found = match (best[i], sure[i], other[i]) {
+                (Some(b), s, Some(o)) if runs(b) && !s.is_some_and(runs) => Some(o),
+                (b, ..) => b,
+            };
+            let in_run = |s: Scope| {
+                if said.is_some_and(runs) {
+                    said
+                } else {
+                    Some(s)
+                }
+            };
+            let main = p.groups.as_ref().map(|g| g.iter().any(|g| g == MAIN));
+            let scope = match (main, found) {
+                (Some(true), _) if said == Some(Scope::Optional) => said,
+                (Some(true), _) if p.extra => in_run(Scope::Optional),
+                (Some(true), _) => in_run(Scope::Runtime),
+                (Some(false), _) => {
+                    let known = said
+                        .or(found)
+                        .filter(|s| !runs(*s) && *s != Scope::Optional);
+                    let groups = p.groups.iter().flatten().map(|g| group_scope(g));
+                    known.or_else(|| groups.min())
+                }
+                (None, Some(s)) if runs(s) => in_run(Scope::Runtime),
+                (None, found) if one => said.or(found),
+                (None, found) => found,
+            };
+            out.push(scope.unwrap_or(Scope::Dev));
+        }
+        out
+    }
+}
+
 fn emit_lock(
     out: &mut Out<'_>,
     f: &SourceFile,
     info: &PyModuleInfo,
     pkgs: &[LockPkg],
-    declared: &HashMap<String, Scope>,
+    declared: &[Asked],
     asked: &HashMap<String, BTreeSet<String>>,
     dir_modules: &HashMap<String, PyModuleInfo>,
 ) {
-    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, p) in pkgs.iter().enumerate() {
-        by_name.entry(p.name.as_str()).or_default().push(i);
-    }
+    let mut graph = LockGraph::new(pkgs);
     let is_root = |p: &LockPkg| {
         p.local.as_deref() == Some(".") || info.name.as_deref() == Some(p.name.as_str())
     };
-    // In order: what the search does not come to depends on where it starts.
-    let first: BTreeMap<&String, &Scope> = declared.iter().collect();
-    let mut queue: VecDeque<(String, Scope)> =
-        first.into_iter().map(|(n, s)| (n.clone(), *s)).collect();
-    for p in pkgs.iter().filter(|p| is_root(p)) {
-        queue.extend(p.deps.iter().map(|n| (n.clone(), Scope::Compile)));
-        queue.extend(p.optional.iter().map(|n| (n.clone(), Scope::Optional)));
-        queue.extend(p.dev.iter().map(|(s, n)| (n.clone(), *s)));
+    // What the project needs, and what the others of its workspace do.
+    let mut own: Vec<(Scope, &Need)> = Vec::new();
+    let mut others: Vec<(Scope, &Need)> = Vec::new();
+    for p in pkgs {
+        let (to, main) = match (is_root(p), p.member) {
+            (true, _) => (&mut own, Scope::Compile),
+            (false, true) => (&mut others, Scope::Runtime),
+            (false, false) => continue,
+        };
+        to.extend(p.deps.iter().map(|n| (main, n)));
+        to.extend(p.optional.iter().map(|n| (Scope::Optional, n)));
+        to.extend(p.dev.iter().map(|(s, n)| (*s, n)));
     }
-    let mut best: HashMap<String, Scope> = HashMap::new();
-    let mut budget = pkgs.len().saturating_mul(12).saturating_add(1024);
-    while let Some((n, s)) = queue.pop_front() {
-        budget = budget.saturating_sub(1);
-        if budget == 0 {
-            out.warn(
-                f.at(None),
-                DiagCode::CountCap,
-                "lock graph traversal budget exhausted",
-            );
-            break;
-        }
-        if best.get(&n).is_some_and(|b| *b <= s) {
-            continue;
-        }
-        best.insert(n.clone(), s);
-        for &i in by_name.get(n.as_str()).map_or(&[][..], |v| v.as_slice()) {
-            queue.extend(pkgs[i].deps.iter().map(|d| (d.clone(), s)));
-        }
+    let scopes = graph.scopes(declared, &own, &others);
+    if graph.cut {
+        out.warn(
+            f.at(None),
+            DiagCode::CountCap,
+            "lock graph traversal budget exhausted",
+        );
     }
+    let by_name = &graph.by_name;
     // The projects of this snapshot that the module declares have a row that
     // says where they are.
     let rows = out.o.dependencies.iter();
@@ -3914,10 +4303,10 @@ fn emit_lock(
         .flat_map(|p| {
             let dev = p.dev.iter().map(|(_, n)| n);
             let all = p.deps.iter().chain(&p.optional).chain(dev);
-            all.filter(|n| **n != p.name).map(String::as_str)
+            all.map(|n| n.name.as_str()).filter(|n| *n != p.name)
         })
         .collect();
-    for p in pkgs {
+    for (p, scope) in pkgs.iter().zip(scopes) {
         if is_root(p) || p.name.is_empty() {
             continue;
         }
@@ -3928,20 +4317,6 @@ fn emit_lock(
         if p.local.is_some() && (unused || only && known.contains(&p.name)) {
             continue;
         }
-        let scope = declared
-            .get(&p.name)
-            .copied()
-            .or_else(|| {
-                best.get(&p.name).map(|s| {
-                    if *s == Scope::Compile {
-                        Scope::Runtime
-                    } else {
-                        *s
-                    }
-                })
-            })
-            .or((p.category.as_deref() == Some("main")).then_some(Scope::Runtime))
-            .unwrap_or(Scope::Dev);
         // The version of what is at a URL or a path says nothing of the
         // package that a registry has under this name.
         let project = p.local.as_deref().and_then(|at| {
@@ -3974,7 +4349,7 @@ fn emit_lock(
                     .get(&p.name)
                     .into_iter()
                     .flatten()
-                    .filter(|e| p.extras.listed(e, &by_name)),
+                    .filter(|e| p.extras.listed(e, by_name)),
             ),
             constraint: None,
             locked_version,
@@ -9887,6 +10262,48 @@ source = { registry = "https://pypi.org/simple" }
                 assert_eq!(noted, usize::from(more), "{:?}", o.diagnostics);
             }
         }
+    }
+
+    /// The versions of Python of a workspace: each text once, and none that is
+    /// not understood, has alternatives, or has no room.
+    #[test]
+    fn a_workspace_has_the_pythons_that_are_understood() {
+        let long = format!(">=3.8{}", ",!=3.8.1".repeat(80));
+        let all = [
+            ">=3.11",
+            "what",
+            "",
+            "^2.7 || ^3.9",
+            " >=3.9",
+            ">=3.11",
+            &long,
+        ];
+        assert_eq!(common_python(all.into_iter()), ">=3.11,>=3.9");
+        assert_eq!(common_python([].into_iter()), "");
+    }
+
+    /// Many versions of a package, each needed by many, are compared in few
+    /// steps.
+    #[test]
+    fn many_locked_versions_of_a_package_take_few_steps() {
+        let steps = |n: usize| {
+            let mut lock = String::new();
+            for i in 0..n {
+                lock += &format!("[[package]]\nname = \"left\"\nversion = \"{i}\"\n");
+                lock += &format!(
+                    "[[package]]\nname = \"p{i}\"\nversion = \"1\"\n[package.dependencies]\nleft = \">=1\"\n"
+                );
+            }
+            lock += "[metadata]\nlock-version = \"2.0\"\n";
+            let deps: String = (0..n).map(|i| format!("p{i} = \"*\"\n")).collect();
+            let py = format!("[tool.poetry.dependencies]\n{deps}");
+            let files = [file("pyproject.toml", &py), file("poetry.lock", &lock)];
+            crate::work::steps_of(|| {
+                run(&files);
+            })
+        };
+        let (few, many) = (steps(400), steps(1600));
+        assert!(many < few * 6, "{few} {many}");
     }
 
     /// The entries of a lockfile do not each repeat a long list of extras.

@@ -5696,3 +5696,903 @@ fn a_source_of_uv_counts_before_the_url_of_the_requirement() {
     assert_eq!(dependents_of(&core, "k/left"), ["k/some"]);
     assert_eq!(dependents_of(&core, "k/other"), ["k/all", "k/some"]);
 }
+
+/// The verdict of a claim that `repo` declares `c` in `scope` itself, and its
+/// code.
+fn declares(core: &Core, repo: &str, c: &str, scope: &str) -> (String, String) {
+    let subject = json!({"coordinate": c, "scope": scope, "via": "direct"});
+    let claim = json!({"kind": "depends_on", "repo": repo, "subject": subject});
+    let a = ask(core, "verify_claims", json!({"claims": [claim]}));
+    let r = &a["ok"]["results"][0];
+    let of = |k: &str| r[k].as_str().unwrap_or_else(|| panic!("{a}")).to_string();
+    (of("verdict"), of("reason_code"))
+}
+
+/// A note on where a package with a known name comes from, or on the root of a
+/// workspace, says nothing of any other package.
+#[test]
+fn a_note_on_one_package_leaves_the_others_certain() {
+    let dir = fixture_dir();
+    let project = |name: &str, more: &str| {
+        format!("[project]\nname = \"{name}\"\nversion = \"1\"\ndependencies = [\"left\"]\n{more}")
+    };
+    let workspace = "\n[tool.uv.workspace]\nmembers = [\"libs/*\"]\n";
+    let root = project("root", workspace);
+    let member = project("m", "");
+    let computed = "[project]\nname = \"m\"\ndynamic = [\"dependencies\"]\n";
+    let poetry = |entry: &str| {
+        format!("[tool.poetry]\nname = \"app\"\n\n[tool.poetry.dependencies]\nleft = {entry}\n")
+    };
+    let places: Vec<String> = (0..6)
+        .map(|i| {
+            format!(
+                "{{ git = \"https://h.invalid/p{i}\", marker = \"platform_machine == 'm{i}'\" }}"
+            )
+        })
+        .collect();
+    let places = format!("[{}]", places.join(", "));
+    let source = |s: &str| format!("\n[tool.uv.sources]\nleft = {s}\n");
+    let wheel = "[tool.uv.sources]\nleft = { path = \"left-1.0-py3-none-any.whl\" }\n";
+    let far = root.replace(
+        "name = \"root\"",
+        "name = \"root\"\nrequires-python = \">=3.9\"",
+    );
+    let shared = format!("{root}{}", source(&places));
+    let one = |text: String| vec![("pyproject.toml", text)];
+    let at = |text: &str, m: &str| {
+        vec![
+            ("backend/pyproject.toml", text.to_string()),
+            ("backend/libs/a/pyproject.toml", m.to_string()),
+        ]
+    };
+    let npm = (
+        "web/package.json",
+        "{\"name\": \"web\", \"dependencies\": {\"react\": \"18\"}}",
+    );
+    let lock = "version = 1\n\n[[package]]\nname = \"left\"\nversion = \"1.0\"\nsource = { git = \"https://h.invalid/p0\" }\n";
+    let cases = [
+        ("n/workspace", at(&root, &member), true),
+        ("n/python", at(&far, &member), true),
+        // What a member leaves to its build is still told.
+        ("n/computed", at(&root, computed), false),
+        (
+            "n/wheel",
+            one(poetry("{ file = \"left-1.0-py3-none-any.whl\" }")),
+            true,
+        ),
+        (
+            "n/folder",
+            one(poetry("{ path = \"../left\", develop = true }")),
+            true,
+        ),
+        (
+            "n/below",
+            one(poetry("{ path = \"vendor\", subdirectory = \"left\" }")),
+            true,
+        ),
+        (
+            "n/uv-wheel",
+            one(project("app", &format!("\n{wheel}"))),
+            true,
+        ),
+        ("n/many", one(project("app", &source(&places))), true),
+        (
+            "n/many-poetry",
+            one(poetry(&places.replace("marker", "markers"))),
+            true,
+        ),
+        ("n/many-shared", at(&shared, &member), true),
+        (
+            "n/many-locked",
+            vec![
+                ("pyproject.toml", project("app", &source(&places))),
+                ("uv.lock", lock.into()),
+            ],
+            true,
+        ),
+        // A file without a name can be of any package.
+        (
+            "n/unnamed",
+            vec![("requirements.txt", "./dist/some-1.0.whl\n".into())],
+            false,
+        ),
+    ];
+    let made = cases.iter().map(|(id, files, _)| {
+        let mut files: Vec<_> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        files.push(npm);
+        repo(&dir, id, &files)
+    });
+    let f = build(&dir, made.collect());
+    for (id, _, settled) in &cases {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        for c in ["pypi:absent", "npm:absent"] {
+            for scope in ["runtime", "all"] {
+                let (verdict, code) = declares(&core, id, c, scope);
+                let want = if *settled {
+                    "contradicted"
+                } else {
+                    "unverifiable"
+                };
+                assert_eq!(verdict, want, "{id} {c} {scope}: {code}");
+            }
+        }
+        assert_eq!(declares(&core, id, "npm:react", "runtime").0, "supported");
+        if *id != "n/computed" && *id != "n/unnamed" {
+            assert_eq!(declares(&core, id, "pypi:left", "runtime").0, "supported");
+        }
+        // Where the package comes from is still told as not known.
+        if id.starts_with("n/many") {
+            let a = ask(&core, "lf_deps_dependencies", json!({"repo": id}));
+            assert!(hint(&a, "computed_dependency").is_some(), "{id}: {a}");
+            let args = json!({"coordinate": "pypi:left", "include_transitive": true});
+            let a = ask(&core, "lf_deps_dependents", args);
+            assert!(hint(&a, "indirect_not_read").is_some(), "{id}: {a}");
+            let more = json!({"include_lock_only": false});
+            let (verdict, why) = in_range(&core, id, "pypi:left", ">=0", more);
+            assert_eq!(verdict, "unverifiable", "{id}: {why}");
+        }
+    }
+}
+
+/// A requirement that no version of Python of the project has is not one for
+/// running it because another group has the package.
+#[test]
+fn a_package_left_out_at_run_time_is_not_supported_by_another_group() {
+    let dir = fixture_dir();
+    let project = |deps: &str, more: &str| {
+        format!(
+            "[project]\nname = \"app\"\nrequires-python = \">=3.11\"\ndependencies = [{deps}]\n\n{more}\n"
+        )
+    };
+    let old = "\"left; python_version < '3.11'\"";
+    let dev = "[dependency-groups]\ndev = [\"left>=1\"]";
+    let tool = "[dependency-groups]\ndev = [\"tool\"]";
+    let poetry = "[tool.poetry]\nname = \"app\"\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\nleft = { version = \"*\", python = \"<3.11\" }\n\n[tool.poetry.group.dev.dependencies]\nleft = \">=1\"\n";
+    let entry = |name: &str, more: &str| {
+        format!(
+            "\n[[package]]\nname = \"{name}\"\nversion = \"2.0\"\nsource = {{ registry = \"https://pypi.org/simple\" }}\n{more}"
+        )
+    };
+    let lock = |deps: &str, dev: &str, more: &str| {
+        format!(
+            "version = 1\nrequires-python = \">=3.11\"\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = {{ virtual = \".\" }}\ndependencies = [{deps}]\n\n[package.dev-dependencies]\ndev = [{{ name = \"{dev}\" }}]\n{}{more}",
+            entry("left", "")
+        )
+    };
+    let needs = "dependencies = [{ name = \"left\" }]\n";
+    let by_dev = lock("", "left", "");
+    let by_tool = lock("", "tool", &entry("tool", needs));
+    let by_main = lock("{ name = \"tool\" }", "left", &entry("tool", needs));
+    let both = format!("{old}, \"tool\"");
+    let cases = [
+        ("o/plain", project(old, dev), None, false),
+        ("o/poetry", poetry.into(), None, false),
+        ("o/locked", project(old, dev), Some(by_dev.as_str()), false),
+        ("o/tool", project(old, tool), Some(by_tool.as_str()), false),
+        // The package comes along with another one.
+        ("o/along", project(&both, dev), Some(by_main.as_str()), true),
+    ];
+    let made = cases.iter().map(|(id, text, lock, _)| {
+        let mut files = vec![("pyproject.toml", text.as_str())];
+        files.extend(lock.map(|l| ("uv.lock", l)));
+        repo(&dir, id, &files)
+    });
+    let f = build(&dir, made.collect());
+    for (id, _, lock, runs) in &cases {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let want = if *runs { "supported" } else { "unverifiable" };
+        for c in ["pypi:left", "pypi:left@>=1"] {
+            let (verdict, code) = depends(&core, id, c, "runtime");
+            assert_eq!(verdict, want, "{id} {c}: {code}");
+            // It is there for development.
+            if c == "pypi:left" || lock.is_some() {
+                assert_eq!(depends(&core, id, c, "dev").0, "supported", "{id} {c}");
+            }
+        }
+        let (verdict, code) = declares(&core, id, "pypi:left", "runtime");
+        assert_eq!(verdict, "unverifiable", "{id}: {code}");
+    }
+}
+
+/// uv locks a workspace for the versions of Python that each of its projects
+/// is for.
+#[test]
+fn a_workspace_is_for_the_pythons_of_every_project_in_it() {
+    let dir = fixture_dir();
+    let project = |name: &str, python: &str, deps: &str| {
+        let python = match python.is_empty() {
+            true => String::new(),
+            false => format!("requires-python = \"{python}\"\n"),
+        };
+        format!("[project]\nname = \"{name}\"\n{python}dependencies = [{deps}]\n")
+    };
+    let two = "\"left<2; python_version < '3.10'\", \"left>=2; python_version >= '3.10'\"";
+    let workspace = "\n[tool.uv.workspace]\nmembers = [\"libs/*\"]\n";
+    let root = |python: &str| project("root", python, "") + workspace;
+    let member = project("m", ">=3.9", two);
+    let apart = root(">=3.11").replace("libs/*", "apps/*");
+    let sources = format!(
+        "{member}\n[tool.uv.sources]\nleft = [{{ git = \"https://h.invalid/j_left.git\", marker = \"python_version < '3.10'\" }}]\n"
+    );
+    let virtual_root = workspace.to_string();
+    let sibling = project("n", ">=3.12", "");
+    let cases = [
+        ("j/root", root(">=3.11"), member.clone(), None, true),
+        (
+            "j/sibling",
+            virtual_root.clone(),
+            member.clone(),
+            Some(sibling.clone()),
+            true,
+        ),
+        ("j/none", virtual_root, member.clone(), None, false),
+        ("j/unread", root("what"), member.clone(), None, false),
+        // It is no member.
+        ("j/apart", apart, member.clone(), None, false),
+        ("j/source", root(">=3.11"), sources, None, true),
+        // No version of Python is left, which uv refuses.
+        ("j/refused", root("<3.8"), member.clone(), None, false),
+        // The root is for fewer versions because of a member.
+        (
+            "j/of-root",
+            project("root", ">=3.9", two) + workspace,
+            sibling,
+            None,
+            true,
+        ),
+    ];
+    let mut made = vec![repo(
+        &dir,
+        "j/left",
+        &[("pyproject.toml", "[project]\nname = \"lib\"\n")],
+    )];
+    for (id, root, m, n, _) in &cases {
+        for (prefix, under) in [("", ""), ("backend/", "/below")] {
+            let at = |p: &str| format!("{prefix}{p}");
+            let paths = [
+                at("pyproject.toml"),
+                at("libs/m/pyproject.toml"),
+                at("libs/n/pyproject.toml"),
+            ];
+            let mut files = vec![(paths[0].as_str(), root.as_str()), (&paths[1], m.as_str())];
+            files.extend(n.as_ref().map(|n| (paths[2].as_str(), n.as_str())));
+            made.push(repo(&dir, &format!("{id}{under}"), &files));
+        }
+    }
+    let f = build(&dir, made);
+    for (id, .., out) in &cases {
+        for under in ["", "/below"] {
+            let id = format!("{id}{under}");
+            let core = core_on(&f, &f.graph, &[&id, "j/left"], Arm::Full);
+            let (verdict, code) = depends(&core, &id, "pypi:left@<2", "runtime");
+            assert_eq!(verdict == "supported", !out, "{id}: {verdict} {code}");
+            let direct = json!({"include_lock_only": false});
+            let (verdict, why) = in_range(&core, &id, "pypi:left", ">=2", direct);
+            let want = if *out { "supported" } else { "contradicted" };
+            assert_eq!(verdict, want, "{id}: {why}");
+            assert!(dependents_of(&core, "j/left").is_empty(), "{id}");
+        }
+    }
+}
+
+/// Of two versions of a package in a lockfile each has the scope of what needs
+/// it.
+#[test]
+fn each_locked_version_has_a_scope_of_its_own() {
+    let dir = fixture_dir();
+    let poetry = "[tool.poetry]\nname = \"app\"\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\nleft = { version = \"^1\", markers = \"sys_platform == 'linux'\" }\n\n[tool.poetry.group.test.dependencies]\nleft = { version = \"^3\", markers = \"sys_platform != 'linux'\" }\n";
+    let wide = poetry.replace("version = \"^1\"", "version = \"*\"");
+    let entry = |name: &str, version: &str, more: &str| {
+        format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n{more}\n")
+    };
+    let end =
+        |v: &str| format!("[metadata]\nlock-version = \"{v}\"\npython-versions = \"^3.11\"\n");
+    let new = |two: &str| {
+        let one = entry("left", "1.5", "groups = [\"main\"]\n");
+        one + &entry("left", "3.0", &format!("groups = [{two}]\n")) + &end("2.1")
+    };
+    let old = entry("left", "1.5", "") + &entry("left", "3.0", "");
+    let needs = |bound: &str| {
+        entry(
+            "tool",
+            "1.0",
+            &format!("[package.dependencies]\nleft = \"{bound}\"\n"),
+        )
+    };
+    let with_tool = poetry.replace("\n[tool.poetry.group", "tool = \"*\"\n\n[tool.poetry.group");
+    let uv = "[project]\nname = \"app\"\nrequires-python = \">=3.11\"\ndependencies = [\"left<2; sys_platform == 'linux'\"]\n\n[dependency-groups]\ntest = [\"left>=3; sys_platform != 'linux'\"]\n";
+    let from = "source = { registry = \"https://pypi.org/simple\" }";
+    let uv_lock = format!(
+        "version = 1\nrequires-python = \">=3.11\"\n\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = {{ virtual = \".\" }}\ndependencies = [{{ name = \"left\", version = \"1.5\", {from} }}]\n\n[package.dev-dependencies]\ntest = [{{ name = \"left\", version = \"3.0\", {from} }}]\n\n{}{}",
+        entry("left", "1.5", from),
+        entry("left", "3.0", from)
+    );
+    // Poetry lists a group that needs an entry for no version of Python too.
+    let limited = |main: &str| {
+        let two =
+            "\"main\", \"test\"]\nmarkers = { main = MARK, test = \"sys_platform != 'linux'\" }\n#";
+        new(&two.replace("MARK", main))
+    };
+    let category = entry("left", "1.5", "category = \"main\"\n")
+        + &entry("left", "3.0", "category = \"dev\"\n")
+        + &end("1.1");
+    let cases = [
+        ("q/groups", poetry, "poetry.lock", new("\"test\""), false),
+        (
+            "q/both",
+            poetry,
+            "poetry.lock",
+            new("\"main\", \"test\""),
+            true,
+        ),
+        (
+            "q/bounds",
+            poetry,
+            "poetry.lock",
+            old.clone() + &end("2.0"),
+            false,
+        ),
+        // The bound of the project does not say which of the two it takes.
+        (
+            "q/wide",
+            &wide,
+            "poetry.lock",
+            old.clone() + &end("2.0"),
+            false,
+        ),
+        (
+            "q/needs-old",
+            &with_tool,
+            "poetry.lock",
+            old.clone() + &needs(">=1,<2") + &end("2.0"),
+            false,
+        ),
+        (
+            "q/needs-new",
+            &with_tool,
+            "poetry.lock",
+            old.clone() + &needs(">=3") + &end("2.0"),
+            true,
+        ),
+        ("q/uv", uv, "uv.lock", uv_lock, false),
+        (
+            "q/empty",
+            poetry,
+            "poetry.lock",
+            limited("\"<empty>\""),
+            false,
+        ),
+        (
+            "q/older",
+            poetry,
+            "poetry.lock",
+            limited("\"python_version < '3.10'\""),
+            false,
+        ),
+        (
+            "q/newer",
+            poetry,
+            "poetry.lock",
+            limited("\"python_version < '3.12'\""),
+            true,
+        ),
+        ("q/category", poetry, "poetry.lock", category, false),
+    ];
+    let made = cases
+        .iter()
+        .map(|(id, text, path, lock, _)| repo(&dir, id, &[("pyproject.toml", text), (path, lock)]));
+    let f = build(&dir, made.collect());
+    for (id, .., runs) in &cases {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let (verdict, code) = depends(&core, id, "pypi:left@>=3", "runtime");
+        assert_eq!(verdict == "supported", *runs, "{id}: {verdict} {code}");
+        assert_eq!(
+            depends(&core, id, "pypi:left@>=3", "dev").0,
+            "supported",
+            "{id}"
+        );
+        let (verdict, code) = depends(&core, id, "pypi:left@<2", "runtime");
+        assert_eq!(verdict, "supported", "{id}: {code}");
+    }
+}
+
+/// The rest of what a lockfile and a requirement say of one scope.
+#[test]
+fn what_is_locked_for_one_scope_is_not_said_of_another() {
+    let dir = fixture_dir();
+    const FROM: &str = "source = { registry = \"https://pypi.org/simple\" }";
+    let entry = |name: &str, version: &str, more: &str| {
+        format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n{more}\n\n")
+    };
+    let project = |deps: &str, more: &str| {
+        format!(
+            "[project]\nname = \"app\"\nrequires-python = \">=3.11\"\ndependencies = [{deps}]\n\n{more}\n"
+        )
+    };
+    // A uv.lock: what the project and its group need, and the other packages.
+    let uv = |main: &str, dev: &str, all: &[String]| {
+        let own = format!(
+            "source = {{ virtual = \".\" }}\ndependencies = [{main}]\n\n[package.dev-dependencies]\ndev = [{dev}]"
+        );
+        format!(
+            "version = 1\nrequires-python = \">=3.11\"\n\n{}{}",
+            entry("app", "0", &own),
+            all.concat()
+        )
+    };
+    let end =
+        |v: &str| format!("[metadata]\nlock-version = \"{v}\"\npython-versions = \"^3.11\"\n");
+    let poetry = |main: &str, dev: &str| {
+        format!(
+            "[tool.poetry]\nname = \"app\"\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\n{main}\n\n[tool.poetry.group.dev.dependencies]\n{dev}\n"
+        )
+    };
+    let one = |v: &str| entry("left", v, FROM);
+    let two = [one("1.5"), one("3.0")].concat();
+    let pinned = |v: &str| format!("{{ name = \"left\", version = \"{v}\", {FROM} }}");
+    let needs =
+        |name: &str, what: &str| entry(name, "1.0", &format!("{FROM}\ndependencies = [{what}]"));
+    let left = "{ name = \"left\" }";
+    let dev = |list: &str| format!("[dependency-groups]\ndev = [{list}]");
+    let tool = "{ name = \"tool\" }";
+    let by_tool = [one("2.0"), needs("tool", left)];
+    let member =
+        "[project]\nname = \"m\"\nrequires-python = \">=3.11\"\ndependencies = [\"tool\"]\n";
+    let workspace = "[tool.uv.workspace]\nmembers = [\"libs/*\"]\n";
+    let of_member = format!(
+        "{}{}",
+        uv("", "", &by_tool).replace(
+            "[[package]]\nname = \"app\"",
+            "[manifest]\nmembers = [\"app\", \"m\"]\n\n[[package]]\nname = \"app\""
+        ),
+        entry(
+            "m",
+            "0",
+            &format!("source = {{ virtual = \"libs/m\" }}\ndependencies = [{tool}]")
+        )
+    );
+    let need = |what: &str| entry("tool", "1.0", &format!("[package.dependencies]\n{what}\n"));
+    type Ask<'t> = (&'t str, &'t str, &'t str, &'t str);
+    type Case<'t> = (&'t str, Vec<(&'t str, String)>, Vec<Ask<'t>>);
+    let cases: Vec<Case<'_>> = vec![
+        (
+            // Another package needs at run time what is declared for dev.
+            "v/along",
+            vec![
+                (
+                    "pyproject.toml",
+                    project("\"tool\"", &dev("\"left>=1\", \"left<3\"")),
+                ),
+                ("uv.lock", uv(tool, left, &by_tool)),
+            ],
+            vec![
+                ("any", "pypi:left", "runtime", "supported edge"),
+                ("any", "pypi:left@>=2", "runtime", "supported path"),
+                ("any", "pypi:left", "dev", "supported edge"),
+                (
+                    "direct",
+                    "pypi:left",
+                    "runtime",
+                    "unverifiable unmodelled_mention",
+                ),
+                (
+                    "direct",
+                    "pypi:left@>=2",
+                    "runtime",
+                    "unverifiable unmodelled_mention",
+                ),
+                ("direct", "pypi:left", "dev", "supported edge"),
+            ],
+        ),
+        (
+            // What runs is there for the development too.
+            "v/runs",
+            vec![
+                ("pyproject.toml", project("\"tool\"", "")),
+                ("uv.lock", uv(tool, "", &by_tool)),
+            ],
+            vec![
+                ("any", "pypi:left", "dev", "supported path"),
+                ("any", "pypi:left", "runtime", "supported path"),
+            ],
+        ),
+        (
+            // The bound for development is for no Python of the project.
+            "v/other",
+            vec![(
+                "pyproject.toml",
+                project("\"left>=2\"", &dev("\"left<2; python_version < '3.11'\"")),
+            )],
+            vec![
+                ("direct", "pypi:left@>=2", "dev", "unverifiable no_fact"),
+                ("any", "pypi:left@>=2", "dev", "supported edge"),
+                ("direct", "pypi:left@>=2", "runtime", "supported edge"),
+            ],
+        ),
+        (
+            "v/nobody",
+            vec![(
+                "pyproject.toml",
+                project(
+                    "\"left<2; python_version < '3.11'\", \"left<3; python_version < '3.10'\"",
+                    "",
+                ),
+            )],
+            vec![(
+                "any",
+                "pypi:left@<2",
+                "runtime",
+                "unverifiable fact_unresolved",
+            )],
+        ),
+        (
+            // Nor is this one, and the lockfile has what is there.
+            "v/replaced",
+            vec![
+                (
+                    "pyproject.toml",
+                    project("\"tool\", \"left==1.5; python_version < '3.11'\"", ""),
+                ),
+                ("uv.lock", uv(tool, "", &by_tool)),
+            ],
+            vec![
+                (
+                    "any",
+                    "pypi:left@<2",
+                    "runtime",
+                    "contradicted fact_outside",
+                ),
+                ("any", "pypi:left@>=2", "runtime", "supported edge"),
+            ],
+        ),
+        (
+            // Each of the two packages needs one of the two versions.
+            "v/exact",
+            vec![
+                ("pyproject.toml", project("\"tool\"", &dev("\"kit\""))),
+                (
+                    "uv.lock",
+                    uv(
+                        tool,
+                        "{ name = \"kit\" }",
+                        &[
+                            two.clone(),
+                            needs("tool", &pinned("1.5")),
+                            needs("kit", &pinned("3.0")),
+                        ],
+                    ),
+                ),
+            ],
+            vec![
+                ("any", "pypi:left@<2", "runtime", "supported path"),
+                ("any", "pypi:left@>=3", "dev", "supported path"),
+            ],
+        ),
+        (
+            // The bound of the project has both; its entry says which it is.
+            "v/own",
+            vec![
+                (
+                    "pyproject.toml",
+                    project(
+                        "\"left>=1; sys_platform == 'linux'\"",
+                        &dev("\"left; sys_platform != 'linux'\""),
+                    ),
+                ),
+                ("uv.lock", uv(&pinned("1.5"), &pinned("3.0"), &[two])),
+            ],
+            vec![("any", "pypi:left@<2", "runtime", "supported edge")],
+        ),
+        (
+            // There is no platform where the project has the second package.
+            "v/apart",
+            vec![
+                (
+                    "pyproject.toml",
+                    project("\"kit; sys_platform == 'linux'\"", &dev("\"left\"")),
+                ),
+                (
+                    "uv.lock",
+                    uv(
+                        "{ name = \"kit\", marker = \"sys_platform == 'linux'\" }",
+                        left,
+                        &[
+                            one("1.0"),
+                            needs(
+                                "kit",
+                                "{ name = \"left\", marker = \"sys_platform == 'win32'\" }",
+                            ),
+                        ],
+                    ),
+                ),
+            ],
+            vec![
+                (
+                    "any",
+                    "pypi:left",
+                    "runtime",
+                    "unverifiable route_unchecked",
+                ),
+                ("any", "pypi:left", "dev", "supported edge"),
+            ],
+        ),
+        (
+            "v/apart-poetry",
+            vec![
+                (
+                    "pyproject.toml",
+                    poetry(
+                        "tool = { version = \"*\", markers = \"sys_platform == 'linux'\" }",
+                        "left = \"*\"",
+                    ),
+                ),
+                (
+                    "poetry.lock",
+                    entry("left", "1.0", "")
+                        + &need(
+                            "left = { version = \"*\", markers = \"sys_platform == 'win32'\" }",
+                        )
+                        + &end("2.0"),
+                ),
+            ],
+            vec![(
+                "any",
+                "pypi:left",
+                "runtime",
+                "unverifiable route_unchecked",
+            )],
+        ),
+        (
+            // One marker, and the same one twice.
+            "v/together",
+            vec![
+                (
+                    "pyproject.toml",
+                    project(
+                        "\"kit; sys_platform == 'linux'\"",
+                        &dev("\"left\", \"deep\""),
+                    ),
+                ),
+                (
+                    "uv.lock",
+                    uv(
+                        "{ name = \"kit\", marker = \"sys_platform == 'linux'\" }",
+                        &format!("{left}, {{ name = \"deep\" }}"),
+                        &[
+                            one("1.0"),
+                            entry("deep", "1.0", FROM),
+                            needs(
+                                "kit",
+                                "{ name = \"left\", marker = \"sys_platform == 'linux'\" }, { name = \"deep\" }",
+                            ),
+                        ],
+                    ),
+                ),
+            ],
+            vec![
+                ("any", "pypi:left", "runtime", "supported edge"),
+                ("any", "pypi:deep", "runtime", "supported edge"),
+            ],
+        ),
+        (
+            // On two platforms, of which one has the second package.
+            "v/either",
+            vec![
+                (
+                    "pyproject.toml",
+                    poetry(
+                        "tool = [{ version = \"*\", markers = \"sys_platform == 'linux'\" }, { version = \">=1\", markers = \"sys_platform == 'win32'\" }]",
+                        "left = \"*\"",
+                    ),
+                ),
+                (
+                    "poetry.lock",
+                    entry("left", "1.0", "")
+                        + &need(
+                            "left = { version = \"*\", markers = \"sys_platform == 'win32'\" }",
+                        )
+                        + &end("2.0"),
+                ),
+            ],
+            vec![("any", "pypi:left", "runtime", "supported edge")],
+        ),
+        (
+            "v/list",
+            vec![
+                (
+                    "pyproject.toml",
+                    poetry(
+                        "tool = { version = \"*\", markers = \"sys_platform == 'linux'\" }",
+                        "left = \"*\"",
+                    ),
+                ),
+                (
+                    "poetry.lock",
+                    entry("left", "1.0", "")
+                        + &need(
+                            "left = [{ version = \"*\", markers = \"sys_platform == 'win32'\" }, { version = \">=1\", markers = \"sys_platform == 'linux'\" }]",
+                        )
+                        + &end("2.0"),
+                ),
+            ],
+            vec![("any", "pypi:left", "runtime", "supported edge")],
+        ),
+        (
+            // The second way to it has no marker.
+            "v/ways",
+            vec![
+                (
+                    "pyproject.toml",
+                    project("\"a; sys_platform == 'linux'\", \"b\"", &dev("\"left\"")),
+                ),
+                (
+                    "uv.lock",
+                    uv(
+                        "{ name = \"a\", marker = \"sys_platform == 'linux'\" }, { name = \"b\" }",
+                        left,
+                        &[
+                            one("1.0"),
+                            needs("a", "{ name = \"c\" }"),
+                            needs("b", "{ name = \"c\" }"),
+                            needs(
+                                "c",
+                                "{ name = \"left\", marker = \"sys_platform == 'win32'\" }",
+                            ),
+                        ],
+                    ),
+                ),
+            ],
+            vec![("any", "pypi:left", "runtime", "supported edge")],
+        ),
+        (
+            "v/member",
+            vec![
+                ("pyproject.toml", project("", workspace)),
+                ("libs/m/pyproject.toml", member.into()),
+                ("uv.lock", of_member),
+            ],
+            vec![("any", "pypi:left", "runtime", "supported path")],
+        ),
+        (
+            // The lockfile is older than what needs the package.
+            "v/older",
+            vec![
+                ("pyproject.toml", poetry("tool = \"*\"", "")),
+                (
+                    "poetry.lock",
+                    entry("left", "1.0", "") + &need("left = \">=2\"") + &end("2.0"),
+                ),
+            ],
+            vec![("any", "pypi:left", "runtime", "supported path")],
+        ),
+        (
+            "v/python",
+            vec![
+                ("pyproject.toml", poetry("tool = \"*\"", "kit = \"*\"")),
+                (
+                    "poetry.lock",
+                    entry("left", "1.0", "")
+                        + &need(
+                            "left = { version = \"*\", markers = \"python_version < '3.10'\" }",
+                        )
+                        + &need("left = \"*\"").replace("tool", "kit")
+                        + &end("2.0"),
+                ),
+            ],
+            vec![
+                (
+                    "any",
+                    "pypi:left",
+                    "runtime",
+                    "unverifiable route_unchecked",
+                ),
+                ("any", "pypi:left", "dev", "supported path"),
+            ],
+        ),
+        (
+            // An extra is not installed for the development.
+            "v/extra",
+            vec![
+                ("pyproject.toml", poetry("tool = \"*\"", "")),
+                (
+                    "poetry.lock",
+                    entry("left", "1.0", "")
+                        .replace("\n\n", "\noptional = true\ngroups = [\"main\"]\n\n")
+                        + &entry("tool", "1.0", "groups = [\"main\"]")
+                        + &end("2.1"),
+                ),
+            ],
+            vec![
+                ("any", "pypi:left", "runtime", "supported path"),
+                ("any", "pypi:left", "dev", "unverifiable route_unchecked"),
+            ],
+        ),
+        (
+            // No version of Python is for both: uv refuses it.
+            "v/refused",
+            vec![
+                (
+                    "pyproject.toml",
+                    project("", workspace).replace(">=3.11", "==3.7.*"),
+                ),
+                (
+                    "libs/m/pyproject.toml",
+                    member.replace("\"tool\"", "\"left; python_version >= '3.12'\""),
+                ),
+            ],
+            vec![("any", "pypi:left", "runtime", "supported edge")],
+        ),
+    ];
+    let made = cases.iter().map(|(id, files, _)| {
+        let files: Vec<_> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        repo(&dir, id, &files)
+    });
+    let f = build(&dir, made.collect());
+    let mut wrong: Vec<String> = Vec::new();
+    for (id, _, asks) in &cases {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        for (via, c, scope, want) in asks {
+            let (verdict, code) = match *via {
+                "direct" => declares(&core, id, c, scope),
+                _ => depends(&core, id, c, scope),
+            };
+            let got = format!("{verdict} {code}");
+            if got != *want {
+                wrong.push(format!("{id} {via} {c} {scope}: {got}, not {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let core = core_on(&f, &f.graph, &["v/own"], Arm::Full);
+    let a = ask(
+        &core,
+        "lf_deps_dependents",
+        json!({"coordinate": "pypi:left"}),
+    );
+    let locked = a["ok"]["results"]["results"][0]["locked"].as_array();
+    let scopes: Vec<_> = locked
+        .unwrap()
+        .iter()
+        .map(|l| (&l["value"], &l["scope"]))
+        .collect();
+    let want = [("1.5", "compile"), ("3.0", "dev")].map(|(v, s)| (json!(v), json!(s)));
+    assert_eq!(scopes, want.each_ref().map(|(v, s)| (v, s)), "{a}");
+}
+
+/// An override of uv is that of its own project, in whatever folder, and a
+/// lockfile has it already.
+#[test]
+fn an_override_of_uv_counts_for_its_folder_and_not_beside_a_lockfile() {
+    let dir = fixture_dir();
+    let app = "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n\n[tool.uv]\noverride-dependencies = [\"left==3.0\"]\n";
+    let lock = "version = 1\n\n[[package]]\nname = \"left\"\nversion = \"3.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n";
+    let f = build(
+        &dir,
+        vec![
+            repo(&dir, "l/below", &[("sub/pyproject.toml", app)]),
+            repo(
+                &dir,
+                "l/locked",
+                &[("pyproject.toml", app), ("uv.lock", lock)],
+            ),
+        ],
+    );
+    for (id, want) in [("l/below", "unverifiable"), ("l/locked", "supported")] {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let direct = json!({"include_lock_only": false});
+        let (verdict, why) = in_range(&core, id, "pypi:left", ">=2", direct);
+        assert_eq!(verdict, want, "{id}: {why}");
+        let a = ask(
+            &core,
+            "lf_deps_dependents",
+            json!({"coordinate": "pypi:left"}),
+        );
+        let value = &a["ok"]["results"]["results"][0]["resolved"]["value"];
+        let said = if id == "l/below" {
+            ">=1 || ==3.0"
+        } else {
+            "3.0"
+        };
+        assert_eq!(value, &json!(said), "{id}: {a}");
+    }
+}

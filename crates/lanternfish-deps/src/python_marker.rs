@@ -13,7 +13,7 @@ use crate::model::Ecosystem;
 use crate::version::{Range, Version, parse_range};
 
 /// A longer marker is not looked at.
-const MAX_MARKER: usize = 512;
+pub(crate) const MAX_MARKER: usize = 512;
 /// Most brackets around a part of a marker.
 const MAX_DEPTH: usize = 16;
 /// The last minor version of Python 3 that is tried beside those that a text
@@ -50,6 +50,11 @@ impl Pythons {
             some,
             known: HashMap::new(),
         }
+    }
+
+    /// Whether the project is for no version of Python at all.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.allowed.is_some() && self.some.is_empty()
     }
 
     /// Whether none of them meets `marker` and is in `python`, a range as
@@ -302,6 +307,9 @@ mod tests {
             (">=3.11", "'3.10' < python_version", false),
             (">=3.9,<3.12", "'3.12' <= python_version", true),
             (">=3.9,<3.12", "'3.11' >= python_version", false),
+            (">=3.9,<3.13", "'3.12' <= python_version", false),
+            // The first patch version alone.
+            (">=3.11", "python_full_version <= '3.11'", false),
             (">=3.9,<3.13", "python_version >= '3.13'", true),
             (">=3.9,<3.13", "python_version >= '3.12'", false),
             (">=3.9", "python_version > '3.8'", false),

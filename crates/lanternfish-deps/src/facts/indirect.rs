@@ -495,7 +495,7 @@ pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
                 substr(message, 1, length(?6)) = ?6
                  OR message LIKE 'setup(setup_requires=%' FROM diagnostic
           WHERE snapshot_id = ?1
-            AND ((code = 'unevaluated-expression'
+            AND ((code IN ('unevaluated-expression', 'package-place')
                   AND substr(message, 1, length(?7)) != ?7)
                  OR (severity = 'warn' AND code IN ('size-cap', 'depth-cap', 'count-cap',
                                                     'parse-error', 'not-utf8', 'missing-blob',
@@ -528,7 +528,7 @@ pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
         if open {
             n.open.insert(path.clone());
         }
-        if code == "unevaluated-expression" {
+        if matches!(code.as_str(), "unevaluated-expression" | "package-place") {
             if unnamed {
                 n.unnamed.insert(path.clone());
             }

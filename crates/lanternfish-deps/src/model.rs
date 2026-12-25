@@ -804,6 +804,10 @@ pub enum DiagCode {
     /// whose root is in the folder that the message is. One further up has no
     /// say in it.
     WorkspaceRoot,
+    /// Where a package comes from is not known, or not said in full: a local
+    /// path without a project, or a place too many. The package has its row,
+    /// and no other one is concerned.
+    PackagePlace,
 }
 
 /// Messages of the [`Severity::Info`] notes on a lockfile no manifest
@@ -876,7 +880,8 @@ pub mod not_in_full {
     /// A section that is not read, or is written in a way that is not.
     pub const SECTION: &str =
         "not read in full: it declares dependencies in a place that is not read";
-    /// uv: a requirement of which not every source is kept.
+    /// uv, Poetry: a requirement of which not every source is kept
+    /// ([`DiagCode::PackagePlace`](super::DiagCode::PackagePlace)).
     pub const SOURCES: &str = "not read in full: it takes packages from more places than are kept";
     /// npm, yarn, pnpm: `catalog:` for a package that no catalog here has.
     pub const CATALOG: &str = "not read in full: it names a catalog entry that is not here";
