@@ -1471,12 +1471,18 @@ $(grep -e '=/nowhere$' -e '^DYLD_INSERT_LIBRARIES=' "$REC/step.env")"
   git checkout -q -b gates main
   cp "$GATE" scripts/gate.sh
   git add . && git commit -q -m "the gate"
+  git branch -q -f main && rm -f "$LF_GATE_DIR/last-full"
   gate pass
   truth "a commit with this gate: nothing is said of it" "$([ "$rc" = 0 ] && ! grep -q "not the commit's" <<<"$out"; echo $?)" "$out"
+  truth "... and its pass is on record, with the gate" "$([ -e "$LF_GATE_DIR/last-full" ] &&
+    grep -qx "gate=$(git rev-parse HEAD:scripts/gate.sh)" "$LF_GATE_DIR/proof/$(git rev-parse HEAD)"; echo $?)"
   echo '# more' >>scripts/gate.sh
   git add . && git commit -q -m "another gate"
+  rm -f "$LF_GATE_DIR/last-full"
   gate pass
-  truth "a commit with another gate: the verdict says so" "$([ "$rc" = 0 ] && grep -q "^GATE PASS .*; scripts/gate.sh is not the commit's\]" <<<"$out"; echo $?)" "$out"
+  truth "a commit with another gate: the verdict says so" "$([ "$rc" = 0 ] && grep -q "^GATE PASS .*; scripts/gate.sh is not the commit's, so this pass is no proof for a later run\]" <<<"$out"; echo $?)" "$out"
+  truth "... and it is neither the day's full pass nor the proof of a docs re-check" \
+    "$([ ! -e "$LF_GATE_DIR/last-full" ] && [ ! -e "$LF_GATE_DIR/proof/$(git rev-parse HEAD)" ]; echo $?)" "$(ls "$LF_GATE_DIR/proof")"
   git checkout -q main
 }
 

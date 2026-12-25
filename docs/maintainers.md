@@ -96,6 +96,8 @@ What is allowed but changes what a pass means is named in the verdict:
 `LANTERNFISH_GIT`, `_RG`, `_GREP`, `_ZOEKT_BIN` and the like, linker flags,
 build profiles and crate sources of the machine's cargo configuration, tests
 that skipped themselves, and a `scripts/gate.sh` that is not the commit's.
+Such a pass proves nothing later: it is neither the day's full gate nor the
+ground of a docs re-check.
 
 Each step writes to a file of its own, which the log names and gets when the
 step has ended. A step cannot read the terminal. When a step ends, or the gate

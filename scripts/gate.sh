@@ -157,6 +157,7 @@ unset $(git rev-parse --local-env-vars 2>/dev/null)
 # A replacement (git replace) would show another commit under the same id.
 export GIT_NO_REPLACE_OBJECTS=1
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/${BASH_SOURCE[0]##*/}"
+SELF_ID="$(git hash-object --no-filters "$SELF")" # now: the file may change while the gate runs
 
 [ -n "${HOME:-}" ] || {
   echo "gate: HOME is not set; the gate needs it, also when LF_GATE_DIR is set" >&2
@@ -365,6 +366,9 @@ proof_covers() { # X
   [ "$(tail -1 "$pf")" = "end=1" ] || return 1
   # Nor is one of a gate that did not compare the tree with the commit.
   [ "$(proof_get "$pf" tree)" = "$1" ] || return 1
+  # Nor one of a gate that was not the commit's own: it says nothing of the
+  # commit by the commit's rules.
+  [ "$(proof_get "$pf" gate)" = "$(git rev-parse --verify --quiet "$1:scripts/gate.sh")" ] || return 1
   [ "$(proof_get "$pf" base)" = "$BASE_BRANCH" ] || return 1
   [ "$(proof_get "$pf" lint)" = 1 ] || return 1
   covers "$(proof_get "$pf" tests)" "$TEST_ARGS" || return 1
@@ -713,8 +717,9 @@ compute_plan() {
   for v in $TOOL_VARS \
     CC CXX AR CFLAGS CXXFLAGS CPPFLAGS LDFLAGS; do [ -z "${!v:-}" ] || tools="$tools $v"; done
   [ -z "$tools" ] || NOTE="$NOTE; the caller sets$tools"
-  own="$(git rev-parse --verify --quiet "$SHA:scripts/gate.sh")" &&
-    [ "$(git hash-object --no-filters "$SELF")" != "$own" ] && NOTE="$NOTE; scripts/gate.sh is not the commit's"
+  OWN_GATE="" # the commit's gate, which must be this one for the pass to prove anything later
+  own="$(git rev-parse --verify --quiet "$SHA:scripts/gate.sh")" && OWN_GATE="$own" &&
+    [ "$SELF_ID" != "$own" ] && NOTE="$NOTE; scripts/gate.sh is not the commit's, so this pass is no proof for a later run"
   # The pass that a docs re-check stands on had its own.
   [ -z "$RECHECK_ALLOWED" ] || NOTE="$NOTE; $RECHECK_OF passed with: $RECHECK_ALLOWED"
   # What a later docs re-check may rely on: the plan before any note.
@@ -2363,10 +2368,10 @@ if ! { printf '%s\n' "$VERDICT" >"$GATE_DIR/verdict.$$"; } 2>/dev/null ||
     echo "gate: the verdict could not be stored in $GATE_DIR/results" >&2
   fi
 fi
-if [ "$RC" -eq 0 ]; then
+if [ "$RC" -eq 0 ] && { [ -z "$OWN_GATE" ] || [ "$OWN_GATE" = "$SELF_ID" ]; }; then
   if [ -z "$RECHECK_OF" ] && [ "$PASS_STALE" -eq 0 ]; then
-    printf 'tree=%s\nbase=%s\nbase_tip=%s\nlint=%s\ntests=%s\nscripts=%s\nslow=%s\nallowed=%s\nend=1\n' \
-      "$SHA" "$BASE_BRANCH" "$BASE_TIP" "$PROOF_LINT" "$PROOF_TESTS" "$PROOF_SCRIPTS" "$PROOF_SLOW" "$PROOF_ALLOWED" \
+    printf 'tree=%s\ngate=%s\nbase=%s\nbase_tip=%s\nlint=%s\ntests=%s\nscripts=%s\nslow=%s\nallowed=%s\nend=1\n' \
+      "$SHA" "$OWN_GATE" "$BASE_BRANCH" "$BASE_TIP" "$PROOF_LINT" "$PROOF_TESTS" "$PROOF_SCRIPTS" "$PROOF_SLOW" "$PROOF_ALLOWED" \
       >"$GATE_DIR/proof/$SHA.$$" && mv "$GATE_DIR/proof/$SHA.$$" "$GATE_DIR/proof/$SHA"
   fi
   # The daily full gate bounds what scoped gates can miss on today's tree.

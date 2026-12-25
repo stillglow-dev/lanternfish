@@ -161,7 +161,8 @@ class Plan:
         (gate / "results" / passed).write_text("GATE PASS x [full: --full was given]\n")
         files = " ".join(f for f in tracked("eval", "ops", "scripts") if TEST_FILE.fullmatch(os.path.basename(f)))
         (gate / "proof" / passed).write_text(
-            "tree=%s\nbase=main\nbase_tip=x\nlint=1\ntests=--workspace\nscripts=%s\nslow=\nallowed=\nend=1\n" % (passed, files))
+            "tree=%s\ngate=%s\nbase=main\nbase_tip=x\nlint=1\ntests=--workspace\nscripts=%s\nslow=\nallowed=\nend=1\n" 
+            % (passed, git("rev-parse", "HEAD:scripts/gate.sh", cwd=self.tree).strip(), files))
         self.git("branch", "-f", "before", "main")
         self.git("checkout", "-q", "main")
         (self.tree / "docs/new.md").write_text("new\n")
