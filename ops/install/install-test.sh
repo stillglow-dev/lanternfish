@@ -895,6 +895,11 @@ SRV_ARM="lanternfish-$V-aarch64-unknown-linux-gnu.tar.gz"
 SRV_AMD="lanternfish-$V-x86_64-unknown-linux-gnu.tar.gz"
 getf() { grep -c "^GET /$1/$2\$" "$SRVLOG" || true; } # SCENARIO FILE: how often it was fetched
 E() { printf '%s' "$TMP/engine/$HN"; }                # the fake engine of the current home
+# mark NAME: make the file NAME in that engine (release lets a held docker go
+# on). A broken installer may never have run docker, so that there is no
+# engine: a failed check, and the suite goes on. (In a subshell: a failed
+# redirection of ":" would end a POSIX shell.)
+mark() { (: >"$(E)/$1") 2>/dev/null || truth "[$SH] there is a fake engine to mark $1 in (the installer ran docker)" 1; }
 named() { [ -f "$(E)/tags/lanternfish_daemon_$V" ]; }  # lanternfish/daemon:$V is in it
 builds() { grep -cE '^(buildx )?build ' "$TMP/docker.log" || true; }
 # nothing in the engine but, at most, the Debian base image (--try pulls
@@ -2122,12 +2127,12 @@ suite_signals() {
   for _ in $(seq 1 150); do [ -e "$(E)/building" ] && break; sleep 0.1; done
   # (the installer is held until docker is gone: on a busy machine it can
   # look first, and would then find the child and wait for it)
-  cli="$(cat "$(E)/cli")"
-  kill -STOP "$n"
+  cli="$(cat "$(E)/cli" 2>/dev/null)" || cli='' # (none: the check below fails)
+  kill -STOP "$n" 2>/dev/null || true # (it may have ended: the checks fail)
   kill -TERM -- "-$n" 2>/dev/null || true
   for _ in $(seq 1 150); do kill -0 "$cli" 2>/dev/null || break; sleep 0.1; done
-  truth "[$SH] TERM to the group, buildx's child outlives docker: docker is gone before the installer looks" "$(! kill -0 "$cli" 2>/dev/null; echo $?)"
-  kill -CONT "$n"
+  truth "[$SH] TERM to the group, buildx's child outlives docker: docker is gone before the installer looks" "$([ -n "$cli" ] && ! kill -0 "$cli" 2>/dev/null; echo $?)"
+  kill -CONT "$n" 2>/dev/null || true
   wait "$n" && rc=0 || rc=$?
   check "[$SH] TERM to the group, buildx's child outlives docker: the temporary name and its removal named" 143 "$rc" "$(cat "$TMP/int.out")" \
     "may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
@@ -2204,7 +2209,7 @@ suite_signals() {
     x=FD_BUILD_SLEEP=1; [ "$w" != pull ] || x=FD_PULL_SLEEP=1
     bgi late alone FD_LATE="$TMP/late" "$x"
     await test -e "$TMP/late.at" || true
-    : >"$(E)/sent"
+    mark sent
     sgn TERM
     wait "$n" && rc=0 || rc=$?
     check "[$SH] TERM just after docker $w is started, its process id not noted yet: exit 143, the message" 143 "$rc" "$(cat "$TMP/int.out")" \
@@ -2219,7 +2224,7 @@ suite_signals() {
     bgi good "$to" FD_HOLD=ask
     await test -e "$(E)/held" || true
     sgn TERM
-    : >"$(E)/release"
+    mark release
     wait "$n" && rc=0 || rc=$?
     check "[$SH] TERM ($to) while the build's temporary name is removed: exit 143, the image in place" 143 "$rc" "$(cat "$TMP/int.out")" \
       "in place: the image lanternfish/daemon:$V (sha256:[0-9a-f]*), which a re-run uses"
@@ -2231,7 +2236,7 @@ suite_signals() {
     bgi good group "$x" FD_HOLD=rm
     await test -e "$(E)/held" || true
     sgn TERM
-    : >"$(E)/release"
+    mark release
     wait "$n" && rc=0 || rc=$?
     check "[$SH] TERM while the image built is removed ($x): exit 143, and it says that it is removed" 143 "$rc" "$(cat "$TMP/int.out")" \
       "interrupted (TERM): nothing was installed.*The image built (sha256:[0-9a-f]*) is removed"
@@ -2253,7 +2258,7 @@ suite_signals() {
   bgi nops alone FD_TAG_DURING_BUILD=1 FD_HOLD=rm-done
   await test -e "$(E)/held" || true
   sgn TERM
-  : >"$(E)/release"
+  mark release
   wait "$n" && rc=0 || rc=$?
   check "[$SH] TERM once the build ended well and its image is removed, no ps: exit 143" 143 "$rc" "$(cat "$TMP/int.out")" "interrupted (TERM)"
   pstruth "[$SH] ... and nothing is said to be still building" "$([ -e "$(E)/held" ] && notry && ! grep -q 'had not ended\|may still load' "$TMP/int.out"; echo $?)"
@@ -2261,7 +2266,7 @@ suite_signals() {
   bgi good alone FD_BUILD_FAIL=other FD_HOLD=ask
   await test -e "$(E)/held" || true
   sgn TERM
-  : >"$(E)/release"
+  mark release
   wait "$n" && rc=0 || rc=$?
   check "[$SH] TERM after a failed build: exit 143" 143 "$rc" "$(cat "$TMP/int.out")" "interrupted (TERM): nothing was installed"
   pstruth "[$SH] ... and nothing is said to be still building" "$([ -e "$(E)/held" ] && ! grep -q 'had not ended\|may still load' "$TMP/int.out"; echo $?)"
@@ -2279,7 +2284,8 @@ suite_signals() {
   o=$!
   bgi good alone FD_BUILD_SLEEP=30 FD_PLUGIN=orphan
   await test -e "$(E)/building" || true
-  echo "$o" >"$(echo "$TMP/t"/lanternfish-install.*/bg.pid)"
+  (echo "$o" >"$(echo "$TMP/t"/lanternfish-install.*/bg.pid)") 2>/dev/null ||
+    truth "[$SH] there is a note of docker's process id to overwrite" 1
   sgn TERM
   wait "$n" && rc=0 || rc=$?
   check "[$SH] TERM, docker's process id is another process's by now: the temporary name named" 143 "$rc" "$(cat "$TMP/int.out")" "$STILL"
@@ -2404,7 +2410,7 @@ suite_signals() {
         shut | full) sgn "$s" ;;
         tty) : >"$TMP/hangup"; sleep 0.5 ;;
       esac
-      : >"$(E)/release"
+      mark release
       wait "$n" && rc=0 || rc=$?
       truth "[$SH] output gone ($k), $s, ${g%%:*}: exit $rc (wanted $w)" "$([ -e "$(E)/${g%%:*}" ] && [ "$rc" = "$w" ]; echo $?)"
       truth "[$SH] ... no temporary directory left, no image under the temporary name, no container, nothing installed" \
@@ -2419,7 +2425,7 @@ suite_signals() {
   gone_start pipe FD_HOLD=ask
   await test -e "$(E)/held" || true
   noreader
-  : >"$(E)/release"
+  mark release
   wait "$n" && rc=0 || rc=$?
   truth "[$SH] the reader of the output ends, no signal: exit $rc (wanted 141), no temporary directory or name left" \
     "$([ -e "$(E)/held" ] && [ "$rc" = 141 ] && [ -z "$(ls -A "$TMP/t")" ] && notry && nothing; echo $?)"
@@ -2429,7 +2435,7 @@ suite_signals() {
   gone_start pipe FD_BUILD_FAIL=other FD_HOLD=ask
   await test -e "$(E)/held" || true
   noreader
-  : >"$(E)/release"
+  mark release
   wait "$n" && rc=0 || rc=$?
   truth "[$SH] the reader ends, then the build's failure is said: exit $rc (wanted 141), nothing left" \
     "$([ -e "$(E)/held" ] && [ "$rc" = 141 ] && clean && notry && nothing; echo $?)"
@@ -2452,7 +2458,7 @@ suite_signals() {
   gone_start pipe FD_HOLD=ask
   await test -e "$(E)/held" || true
   noreader
-  : >"$(E)/release"
+  mark release
   wait "$n" && rc=0 || rc=$?
   truth "[$SH] the reader ends, then TERM: exit $rc (wanted 143), nothing left" "$([ "$rc" = 143 ] && clean && notry; echo $?)"
   gs=good
@@ -2474,7 +2480,7 @@ suite_signals() {
     await test -e "$(E)/held" || true
     noreader
     sgn "$s"
-    : >"$(E)/release"
+    mark release
     wait "$n" && rc=0 || rc=$?
     truth "[$SH] output gone, $s during buildx inspect: exit $rc (wanted $w), nothing left" "$([ -e "$(E)/held" ] && [ "$rc" = "$w" ] && clean && nothing; echo $?)"
     rm -rf "$TMP/t"/lanternfish-*
