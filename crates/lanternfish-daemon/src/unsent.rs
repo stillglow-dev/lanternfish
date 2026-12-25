@@ -419,4 +419,29 @@ mod tests {
         let unread = fill(&mut a).await;
         assert!(unread <= SEND_BUFFER, "{unread}");
     }
+
+    /// A wide connection that the server closes keeps its wide place until
+    /// the kernel holds nothing more of it.
+    #[tokio::test]
+    async fn a_closed_wide_connection_keeps_its_place_until_it_is_read() {
+        let wide = Arc::new(Semaphore::new(1));
+        let (mut a, mut a_client) = pair(&wide).await;
+        let part = 2 * WIDE_AFTER;
+        let (_, ()) = tokio::join!(
+            async { a.write_all(&vec![0; part]).await.unwrap() },
+            read(&mut a_client, part)
+        );
+        if a.wide.is_none() {
+            // Linux before 5.14.
+            assert!(widen(&a.open.as_ref().unwrap().0).is_err());
+            return;
+        }
+        let unread = fill(&mut a).await;
+        drop(a);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(wide.available_permits(), 0);
+        read(&mut a_client, unread).await;
+        let free = tokio::time::timeout(Duration::from_secs(10), wide.acquire()).await;
+        assert!(free.is_ok());
+    }
 }
