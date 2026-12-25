@@ -21,7 +21,7 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 
-use crate::model::{Coordinate, Ecosystem, Scope, canonical_git_url, is_of_sdk};
+use crate::model::{Coordinate, Ecosystem, SDK_BASELINE, Scope, canonical_git_url, is_of_sdk};
 use crate::resolve::ForkClusters;
 use crate::version::{Asked, Rules};
 
@@ -849,11 +849,15 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
             resolution.kind.as_str(),
             "cross-repo" | "internal-resolved" | "ambiguous"
         );
-        let cmp = verdicts
-            .iter()
+        // An earlier release to compare with is older than what is published,
+        // and that says nothing.
+        let used = |r: &DepRow| r.source != SDK_BASELINE;
+        let mut others = verdicts.iter().filter(|(r, _, _)| used(r));
+        let cmp = others
+            .clone()
             .filter(|(_, c, _)| c != "unknown")
             .min_by_key(|(r, _, _)| u8::from(r.source != "locked"))
-            .or_else(|| verdicts.iter().find(|(_, _, note)| note.is_some()));
+            .or_else(|| others.find(|(_, _, note)| note.is_some()));
         let (compat, compat_note) = match cmp {
             Some((_, c, note)) if visible_target => (c.clone(), note.clone()),
             _ => ("unknown".to_string(), None),

@@ -450,6 +450,12 @@ fn a_bom_gives_a_plugin_no_version() {
         let mut of = m.facts.iter().filter(|f| f.name == LEFT);
         let f = of.next().expect("the plugin");
         assert!(of.next().is_none());
+        // A caller who cannot see the BOM is not told of one either.
+        let is_bom = |rank: u32| {
+            let mut of = m.sources.iter().filter(|s| s.seq == rank);
+            of.any(|s| s.kind == crate::facts::SourceKind::Bom)
+        };
+        assert!(!f.candidates.iter().any(|c| is_bom(c.rank)));
         let v = select_all(&m.sources, f, Slot::Build).expect("a slot");
         (v.value, v.reason.unwrap_or_default())
     };

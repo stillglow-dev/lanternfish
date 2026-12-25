@@ -3084,6 +3084,13 @@ fn what_the_sdk_adds_says_so() {
     let old =
         format!("{baseline}<PackageValidationBaselineName>Old</PackageValidationBaselineName>");
     const OWN: &str = r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Left" Version="1.0.0"/></ItemGroup></Project>"#;
+    const LOCK: &str = r#"{"version": 1, "dependencies": {"net10.0": {"Left": {"type": "Direct", "requested": "[3.0.0, )", "resolved": "3.0.0"}}}}"#;
+    let uses = |id: &str| {
+        let item = format!(
+            r#"<ItemGroup><PackageReference Include="{id}" Version="3.0.0"/></ItemGroup></Project>"#
+        );
+        named("New", &old).replace("</Project>", &item)
+    };
     let core = |v: &str| {
         format!(
             r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Update="FSharp.Core" Version="{v}"/></ItemGroup></Project>"#
@@ -3101,6 +3108,12 @@ fn what_the_sdk_adds_says_so() {
             repo(&dir, "z/fs", &[("App.fsproj", &core("9.0.1"))]),
             repo(&dir, "z/base", &[("New.csproj", &named("New", &old))]),
             repo(&dir, "z/own", &[("Own.csproj", OWN)]),
+            repo(
+                &dir,
+                "z/lock",
+                &[("New.csproj", &uses("Left")), ("packages.lock.json", LOCK)],
+            ),
+            repo(&dir, "z/both", &[("New.csproj", &uses("Old"))]),
         ],
     );
     let core = core_on(&b, &b.graph, &["z/*"], Arm::Deps);
@@ -3147,6 +3160,18 @@ fn what_the_sdk_adds_says_so() {
             );
         }
     }
+    // It is older than what is published, and that says nothing.
+    let a = ask(&core, "lf_deps_dependencies", json!({"repo": "z/base"}));
+    assert_eq!(
+        a["ok"]["results"]["results"][0]["compat"],
+        json!("unknown"),
+        "{a}"
+    );
+    let a = ask(&core, "lf_deps_dependencies", json!({"repo": "z/both"}));
+    let edge = &a["ok"]["results"]["results"][0];
+    assert_eq!(edge["declared"].as_array().map(Vec::len), Some(2), "{a}");
+    let note = edge["compat_note"].as_str().unwrap_or_default();
+    assert!(note.contains("3.0.0"), "{a}");
     // What a file writes does not.
     let a = ask(&core, "lf_deps_dependencies", json!({"repo": "z/own"}));
     assert!(!said(&a, "sdk") && !said(&a, "sdk-baseline"), "{a}");
@@ -3187,6 +3212,25 @@ fn what_the_sdk_adds_says_so() {
         ("unverifiable", &json!("no_fact")),
         "{a}"
     );
+    // Nor is a lockfile without it one that lacks something.
+    let a = ask(&core, "lf_deps_build_facts", json!({"repo": "z/lock"}));
+    assert!(!a.to_string().contains("lock_missing"), "{a}");
+    let args = json!({"repo": "z/lock", "include_transitive": true});
+    let a = ask(&core, "lf_deps_dependencies", args);
+    assert!(reasons(&a).is_empty(), "{a}");
+    // Beside a reference that counts it makes no version of its own.
+    let claims = |range: &str| {
+        let subject =
+            json!({"coordinate": "nuget:old", "range": range, "include_lock_only": false});
+        claim("resolved_version_in_range", "z/both", subject)
+    };
+    let (verdict, r, a) = claims("[3.0.0,)");
+    assert_eq!(
+        r["qualifiers"]["values"].as_array().map(Vec::len),
+        Some(1),
+        "{a}"
+    );
+    assert_ne!(verdict, "contradicted", "{a}");
 }
 
 /// What a repository publishes does not rest on the names of others, nor on

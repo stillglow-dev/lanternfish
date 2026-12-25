@@ -407,10 +407,7 @@ impl Layout {
     /// Whether there can be projects, or folders of them, that
     /// [`Self::places`] does not have.
     pub(super) fn has_more(&self) -> bool {
-        self.include_any
-            || !self.includes.is_empty()
-            || !self.both.is_empty()
-            || self.unread.is_some()
+        self.include_any || !self.includes.is_empty() || self.unread.is_some()
     }
 
     /// Whether some `include` that is not a plain string can name `path`, or a

@@ -1308,6 +1308,20 @@ mod tests {
         assert_eq!(dirname("go.mod"), "");
     }
 
+    /// What one parser says of lockfiles that no parser was given is kept beside
+    /// what another one does.
+    #[test]
+    fn outputs_are_joined_whole() {
+        let of = |path: &str| ParseOutput {
+            unread_locks: vec![unread_lock(path, "b", LockReason::SizeCap).unwrap()].into(),
+            ..ParseOutput::default()
+        };
+        let mut all = of("a/Cargo.lock");
+        all.extend(of("b/package-lock.json"));
+        let paths: Vec<&str> = all.unread_locks.iter().map(|l| l.path.as_str()).collect();
+        assert_eq!(paths, ["a/Cargo.lock", "b/package-lock.json"]);
+    }
+
     #[test]
     fn limits_pick_cap_by_kind() {
         let l = Limits::DEFAULT;

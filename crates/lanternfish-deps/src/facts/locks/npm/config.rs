@@ -1435,6 +1435,7 @@ mod tests {
             "before=2020-01-32",
             "before=2020-01-01T25:00:00Z",
             "before=2020-01-01T00:00:00Zx",
+            "before=2020-01-01T10:00+99:00",
             // Something that JavaScript reads as a date, in one way or another.
             "before=Jan 1 2020",
             "loglevel=",

@@ -1771,6 +1771,7 @@ fn a_project_that_a_closure_is_given_can_be_handed_on() {
         "configure(rootProject) { Files.add(it) }",
         "rootProject.configure(rootProject) { p -> Files.add(p) }",
         "Helper.configure(rootProject) { }",
+        "Files.configure(rootProject) { }",
     ] {
         assert!(run(script, true), "{script}");
         assert!(!run(script, false), "{script}");
@@ -1990,6 +1991,7 @@ fn settings_that_are_not_read_for_certain_take_every_link() {
         "include 'a'\nincludeFlat 'b', 'c'\n",
         "include 'a'\nproject(':a').projectDir = new File(settingsDir, '../a')\n",
         "include 'a'\nproject(':a').projectDir = file(\"$rootDir/../a\")\n",
+        "['a', 'b'].each { n ->\n  include n\n  project(\":$n\").projectDir = file(\"m/$n\")\n}\n",
         "if (rootProject.projectDir == x) println rootProject.projectDir\n",
     ] {
         assert!(!run(settings), "{settings}");
@@ -2186,6 +2188,8 @@ fn a_project_is_away_in_any_folder_that_it_can_have() {
         !notes(&files, &[], &[away.to_string()]).is_empty()
     };
     let gated = "include 'a'\nif (x) project(':a').projectDir = file('m')\n";
+    let loops =
+        "['a', 'b'].each { n ->\n  include n\n  project(\":$n\").projectDir = file(\"m/$n\")\n}\n";
     let moved = "include 'a:b'\nproject(':a').projectDir = file('m')\n";
     let below = "include 'a'\nproject(':a').projectDir = file('m')\ninclude 'a:b'\n";
     for (settings, away, want) in [
@@ -2198,6 +2202,8 @@ fn a_project_is_away_in_any_folder_that_it_can_have() {
         (moved, "m", true),
         (moved, "a/b", true),
         (moved, "m/b", false),
+        (loops, "m/b", true),
+        (loops, "m/c", false),
         (below, "m/b", true),
         (below, "a/b", false),
     ] {
@@ -2245,6 +2251,11 @@ fn a_helper_of_a_build_that_is_not_there_is_noted() {
         ];
         let helps = "plugins { id 'conv' }\nHide.on(project)\n";
         assert_eq!(run(LOGIC, helps, &logic), ROOT, "{settings}");
+        // And so can a class of that logic, which needs no call here.
+        let mut class = logic.to_vec();
+        class.push(("build-logic/src/main/java/org/ex/Own.java", CLASS));
+        let alias = "plugins { id 'org.ex.own' }\n";
+        assert_eq!(run(LOGIC, alias, &class), ROOT, "{settings}");
     }
     // A build that includes none of them has none.
     let own = [("x/settings.gradle", gone[1]), ("x/build.gradle", JAVA)];

@@ -13694,6 +13694,26 @@ n = "2"
             .collect()
     }
 
+    /// A project that has both properties is evaluated twice, and what the first
+    /// time said is taken back. The second time it is said again.
+    #[test]
+    fn a_note_that_is_taken_back_can_be_made_again() {
+        for tfm in [
+            "<TargetFramework>net8.0</TargetFramework>",
+            "<TargetFrameworks>net8.0;net9.0</TargetFrameworks><TargetFramework/>",
+        ] {
+            let text = format!(
+                "<Project Sdk=\"Microsoft.NET.Sdk\">\n<PropertyGroup>{tfm}</PropertyGroup>\n<Import Project=\"$(Nope)/a.props\"/>\n</Project>"
+            );
+            let out = run(&[file("App.csproj", &text)]);
+            let on_import = out
+                .diagnostics
+                .iter()
+                .filter(|d| d.provenance.line == Some(3));
+            assert_eq!(on_import.count(), 1, "{tfm} {:?}", out.diagnostics);
+        }
+    }
+
     /// A target framework is read as NuGet does: without a dot each digit is
     /// a number, so `net10` is not .NET 10.
     #[test]
