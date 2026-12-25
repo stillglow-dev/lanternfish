@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use super::gradle::{
     Kind, NO_MATCH, Tok, Val, call_args, logical_end, split_commas, stmt_start, val_of,
 };
-use super::gradle_receivers::{BY_NAME as CALLS_BY_NAME, Reader, is_of_the_container};
+use super::gradle_receivers::{BY_NAME as CALLS_BY_NAME, Reader, is_of_the_container, split_twice};
 
 // ---------------------------------------------------------------- blocks
 
@@ -46,6 +46,30 @@ fn callee(toks: &[Tok], m: &[usize], open: usize) -> Option<(usize, bool)> {
         return (toks.get(name)?.kind == Kind::Ident).then_some((name, true));
     }
     (t.kind == Kind::Ident).then_some((last, false))
+}
+
+/// The callee before the `<...>` that ends at `k`: `withType<Configuration>`.
+pub(super) fn before_types(toks: &[Tok], k: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for back in 0..32 {
+        let at = k.checked_sub(back)?;
+        let t = toks.get(at)?;
+        if t.is_p('>') {
+            depth += 1;
+        } else if t.is_p('<') {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                let name = at.checked_sub(1)?;
+                return toks
+                    .get(name)
+                    .filter(|t| t.kind == Kind::Ident)
+                    .map(|_| name);
+            }
+        } else if t.kind != Kind::Ident && !['.', ',', '?', '*'].iter().any(|c| t.is_p(*c)) {
+            return None;
+        }
+    }
+    None
 }
 
 /// The first token of the chain `a.b(c)?.d` that ends with the name at `end`,
@@ -84,6 +108,11 @@ pub(super) fn chain_start(toks: &[Tok], m: &[usize], end: usize) -> (usize, bool
             // On a line of its own a bracket that is no block starts something
             // new.
             let line = toks.get(start).map_or(0, |t| t.line);
+            // `withType<X>().all`
+            if let Some(name) = before_types(toks, start - 1).filter(|_| is(start - 1, '>')) {
+                k = name;
+                continue;
+            }
             if !toks
                 .get(start - 1)
                 .filter(|t| t.line == line || is(start, '{'))
@@ -1253,6 +1282,260 @@ pub(crate) fn each_dependency(toks: &[Tok], m: &[usize], a: usize, b: usize) -> 
         }
     }
     Some(out)
+}
+
+/// A package that a rule names, or all of a group: `org.x*` is each group that
+/// starts so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Package {
+    pub group: Option<String>,
+    pub name: Option<String>,
+}
+
+impl Package {
+    /// That of `g:a` and `g:a:1.5`.
+    fn of(text: &str) -> Option<Package> {
+        let mut parts = text.split(':');
+        let part = |part: Option<&str>| {
+            let known = part.filter(|p| !p.is_empty() && !p.contains(['$', '*', ' ']))?;
+            Some(known.to_string())
+        };
+        Some(Package {
+            group: Some(part(parts.next())?),
+            name: Some(part(parts.next())?),
+        })
+    }
+
+    /// What is known of one that a script computes: `"g:$name:1.5"`.
+    pub(crate) fn of_text(arg: &[Tok]) -> Option<Package> {
+        let [one] = arg else {
+            return None;
+        };
+        let (group, rest) = (one.text.split_once(':')).filter(|_| one.kind == Kind::Str)?;
+        if group.is_empty() || rest.is_empty() || group.contains(['$', '*', ' ', '{']) {
+            return None;
+        }
+        Some(Package::of(&one.text).unwrap_or(Package {
+            group: Some(group.to_string()),
+            name: None,
+        }))
+    }
+}
+
+/// The packages of `add('api', 'g:a:1.5')` and the like. `None`: some of what
+/// is added cannot be read.
+pub(crate) fn added_by(args: &[Vec<Tok>]) -> Option<Vec<Package>> {
+    const CALLS: &[&str] = &["project", "dependencies", "create", "add", "platform", "it"];
+    let toks = || args.iter().flatten();
+    let known = toks().all(|t| match t.kind {
+        Kind::Ident => CALLS.contains(&t.text.as_str()),
+        Kind::Punct => !t.is_p('{') && !t.is_p('+'),
+        _ => true,
+    });
+    let texts = toks().filter(|t| t.kind == Kind::Str);
+    // `'api'` names the configuration.
+    let of: Option<Vec<Package>> = (texts.filter(|t| t.text.contains([':', '$'])))
+        .map(|t| Package::of(&t.text))
+        .collect();
+    of.filter(|of| known && !of.is_empty())
+}
+
+/// The packages that a `dependencySubstitution` or a `componentSelection`
+/// named at `i` is about: those it takes away and those it puts there. `None`:
+/// it may be any.
+pub(crate) fn replaced(toks: &[Tok], m: &[usize], i: usize) -> Option<Vec<Package>> {
+    const CALLS: &[&str] = &[
+        "substitute",
+        "using",
+        "with",
+        "by",
+        "because",
+        "project",
+        "platform",
+        "variant",
+        "withoutClassifier",
+        "withoutArtifactSelectors",
+        "if",
+        "else",
+    ];
+    let is = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
+    let close = |k: usize| m.get(k).copied().filter(|c| *c != NO_MATCH && *c > k);
+    let (from, to) = match () {
+        () if is(i + 1, '{') => (i + 2, close(i + 1)?),
+        () if is(i + 1, '(') => (i + 2, close(i + 1)?),
+        () if is(i + 1, '.') => (i + 2, logical_end(toks, m, i + 2, false)),
+        () => return None,
+    };
+    let selects = toks.get(i)?.is_id("componentSelection");
+    if !selects && !toks.get(i)?.is_id("dependencySubstitution") {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut k = from;
+    while k < to {
+        let t = toks.get(k)?;
+        let next = toks.get(k + 1).filter(|_| k + 1 < to);
+        let called = next.is_some_and(|n| {
+            n.is_p('(') || n.is_p('{') || (n.kind == Kind::Str && n.line == t.line)
+        });
+        k += 1;
+        // A name that is only read, as a parameter, does nothing.
+        if t.kind != Kind::Ident || !called {
+            // `substitute x`
+            if t.is_id("substitute")
+                && !next.is_some_and(|n| n.is_id("module") || n.is_id("project"))
+            {
+                return None;
+            }
+            continue;
+        }
+        let of = if selects { "withModule" } else { "module" };
+        if t.is_id(of) {
+            let (args, end) = call_args(toks, m, k - 1)?;
+            let [one] = args.first()?.as_slice() else {
+                return None;
+            };
+            out.push(Package::of(&one.text).filter(|_| one.kind == Kind::Str)?);
+            // The rule for it may say anything.
+            let rule = end.max(k);
+            k = if selects && is(rule, '{') {
+                close(rule)?
+            } else {
+                k
+            };
+        } else if (t.is_id("substitute") && !is(k, '('))
+            || selects
+            || !CALLS.contains(&t.text.as_str())
+        {
+            return None;
+        }
+    }
+    (!out.is_empty() || from == to).then_some(out)
+}
+
+/// The packages whose version a rule of `eachDependency {}` may set that is
+/// not followed, whose body is `toks[a..b]`: each call that sets one is behind
+/// a condition that asks for them. `None`: it may be any.
+pub(crate) fn changed(toks: &[Tok], m: &[usize], a: usize, b: usize) -> Option<Vec<Package>> {
+    // The conditions, and what is run only where they hold.
+    let mut branches: Vec<(usize, usize, Vec<Package>)> = Vec::new();
+    for k in (a..b).filter(|k| toks.get(*k).is_some_and(|t| t.is_id("if"))) {
+        let close = m.get(k + 1).copied().filter(|c| *c != NO_MATCH && *c < b)?;
+        let body = close + 1;
+        let end = if toks.get(body)?.is_p('{') {
+            m.get(body).copied().filter(|c| *c != NO_MATCH)?
+        } else {
+            logical_end(toks, m, body, false)
+        };
+        if let Some(of) = asked_for(toks.get(k + 2..close)?) {
+            branches.push((body, end, of));
+        }
+    }
+    let mut out: Vec<Package> = Vec::new();
+    for k in a..b {
+        let t = toks.get(k)?;
+        if t.kind != Kind::Ident || !["useVersion", "useTarget"].contains(&t.text.as_str()) {
+            continue;
+        }
+        let around = branches
+            .iter()
+            .rev()
+            .find(|(from, to, _)| *from <= k && k < *to);
+        out.extend(around?.2.iter().cloned());
+        if t.is_id("useTarget") {
+            let (args, _) = call_args(toks, m, k)?;
+            let [one] = args.first()?.as_slice() else {
+                return None;
+            };
+            out.push(Package::of(&one.text).filter(|_| one.kind == Kind::Str)?);
+        }
+        if out.len() > MAX_PACKAGES {
+            return None;
+        }
+    }
+    out.dedup();
+    (!out.is_empty()).then_some(out)
+}
+
+/// Most packages that one rule is kept for by their names.
+const MAX_PACKAGES: usize = 64;
+
+/// The packages for which a condition can hold. `None`: it may be any.
+fn asked_for(toks: &[Tok]) -> Option<Vec<Package>> {
+    let mut out = Vec::new();
+    for one in split_twice(toks, '|') {
+        let mut found = None;
+        for term in split_twice(one, '&') {
+            if let Some(of) = asked_by_term(term) {
+                // Any of them has to hold; the one that says the most.
+                let better = found.as_ref().is_none_or(|f: &Vec<Package>| {
+                    f.iter().any(|p| p.name.is_none()) && of.iter().all(|p| p.name.is_some())
+                });
+                if better {
+                    found = Some(of);
+                }
+            }
+        }
+        out.extend(found?);
+    }
+    Some(out)
+}
+
+/// `d.requested.group == "g"`, `it.requested.name in ["a", "b"]`,
+/// `requested.group.startsWith("g")`.
+fn asked_by_term(term: &[Tok]) -> Option<Vec<Package>> {
+    let lead = |lhs: &[Tok]| -> Option<bool> {
+        let (field, on) = lhs.split_last()?;
+        let of = on.iter().filter(|t| !t.is_p('.'));
+        let all = of.map(|t| (t.kind == Kind::Ident).then_some(t.text.as_str()));
+        let all: Option<Vec<&str>> = all.collect();
+        let known = matches!(
+            &all?[..],
+            ["requested"] | [_, "requested"] | ["requested", "module"] | [_, "requested", "module"]
+        );
+        match field.text.as_str() {
+            "group" if known => Some(true),
+            "name" if known => Some(false),
+            _ => None,
+        }
+    };
+    let one = |group: bool, text: &str| match group {
+        true => Package {
+            group: Some(text.to_string()),
+            name: None,
+        },
+        false => Package {
+            group: None,
+            name: Some(text.to_string()),
+        },
+    };
+    match term {
+        [lhs @ .., a, b, text] if a.is_p('=') && b.is_p('=') && is_text(text) => {
+            Some(vec![one(lead(lhs)?, &text.text)])
+        }
+        [lhs @ .., dot, call, open, text, close]
+            if dot.is_p('.')
+                && call.is_id("startsWith")
+                && open.is_p('(')
+                && close.is_p(')')
+                && is_text(text) =>
+        {
+            (lead(lhs)?).then(|| vec![one(true, &format!("{}*", text.text))])
+        }
+        [.., close] if close.is_p(']') => {
+            let at = term.iter().position(|t| t.is_id("in"))?;
+            let group = lead(term.get(..at)?)?;
+            let [open, inner @ .., _] = term.get(at + 1..)? else {
+                return None;
+            };
+            let texts = split_commas(inner).into_iter().map(|e| match &e[..] {
+                [text] if is_text(text) => Some(one(group, &text.text)),
+                _ => None,
+            });
+            texts.collect::<Option<Vec<_>>>().filter(|_| open.is_p('['))
+        }
+        _ => None,
+    }
 }
 
 /// The group and the name that a condition asks for, and whether it asks for

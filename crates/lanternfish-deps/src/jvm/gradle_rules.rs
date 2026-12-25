@@ -9,11 +9,13 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::gradle::{Kind, NO_MATCH, Tok, call_args, logical_end, matching};
-use super::gradle_scripts::{Extends, chain_start, is_kept};
+use super::gradle_receivers::{EACH, FILTERS, OF_THE_BUILD, body_of};
+use super::gradle_scripts::{Extends, before_types, chain_start, is_kept};
 use crate::model::Scope;
 use crate::version::{Together, WAYS, is_strict_range};
 
-/// Callees whose block runs only sometimes, or once per element.
+/// Callees whose block runs only sometimes, beside those that run once for each
+/// element of a list.
 const BRANCHES: &[&str] = &[
     "if",
     "else",
@@ -22,41 +24,85 @@ const BRANCHES: &[&str] = &[
     "for",
     "while",
     "catch",
-    "each",
-    "forEach",
-    "let",
-    "takeIf",
     "withId",
     "withPlugin",
     "withType",
     "doFirst",
     "doLast",
+    "whenReady",
+    "beforeEvaluate",
 ];
 
+/// A block that is open, or a pair of brackets.
+#[derive(Clone, Copy)]
+struct Open {
+    /// Not a block: `(` or `[`.
+    bracket: bool,
+    /// It may not run.
+    branch: bool,
+    /// From where on something in it may already have left it.
+    left: usize,
+    /// Leaving it leaves the block around it too.
+    statement: bool,
+    /// It is among the tasks, which are made when they are needed.
+    tasks: bool,
+    /// Until where an operator decides if something is run: `x && ...`.
+    guarded: usize,
+}
+
 /// For each token, whether a condition decides if it is run: it is in the
-/// block or the statement of a branch, or behind a `return`.
+/// block or the statement of a branch, behind a `return`, or behind an
+/// operator that may leave it out.
 pub(crate) fn conditions(toks: &[Tok], m: &[usize]) -> Vec<bool> {
     let mut out = vec![false; toks.len()];
-    // For each open block, whether it is a branch, whether something in it may
-    // already have left it, and whether that leaves the block around it too.
-    let mut open: Vec<(bool, bool, bool)> = vec![(false, false, false)];
+    let script = Open {
+        bracket: false,
+        branch: false,
+        left: usize::MAX,
+        statement: false,
+        tasks: false,
+        guarded: 0,
+    };
+    let mut open: Vec<Open> = vec![script];
     let mut until = 0;
     for (i, t) in toks.iter().enumerate() {
+        let around = open.last().copied().unwrap_or(script);
+        let sometimes = around.branch || i >= around.left || i < around.guarded || i < until;
         if t.is_p('{') {
-            let sometimes = open.last().is_some_and(|(b, r, _)| *b || *r) || i < until;
-            let branch = sometimes || is_branch(toks, m, i);
-            open.push((branch, false, is_statement(toks, m, i)));
-        } else if t.is_p('}') {
-            if open.len() > 1 {
-                let ended = open.pop();
+            let (branch, tasks) = is_branch(toks, m, i, around.tasks);
+            open.push(Open {
+                branch: sometimes || branch,
+                statement: is_statement(toks, m, i),
+                tasks,
+                ..script
+            });
+        } else if t.is_p('(') || t.is_p('[') {
+            open.push(Open {
+                bracket: true,
+                branch: sometimes,
+                ..around
+            });
+        } else if t.is_p('}') || t.is_p(')') || t.is_p(']') {
+            if open.len() > 1 && m.get(i).is_some_and(|o| *o != NO_MATCH) {
+                let ended = open.pop().unwrap_or(script);
                 // To leave a branch is to leave what it is in.
-                if let (Some((true, true, true)), Some(outer)) = (ended, open.last_mut()) {
-                    outer.1 = true;
+                if ended.branch && ended.left <= i && ended.statement {
+                    if let Some(outer) = open.last_mut() {
+                        outer.left = outer.left.min(i);
+                    }
                 }
             }
         } else if t.is_id("return") {
-            if let Some(block) = open.last_mut() {
-                block.1 = true;
+            // What is given back is still run.
+            let ends = |n: &Tok| n.line > t.line || n.is_p(';') || n.is_p('}');
+            let alone = toks.get(i + 1).is_none_or(ends);
+            let end = if alone {
+                i + 1
+            } else {
+                logical_end(toks, m, i + 1, false)
+            };
+            if let Some(block) = open.iter_mut().rev().find(|o| !o.bracket) {
+                block.left = block.left.min(end);
             }
         }
         // `if (x) strictly("1.5")`: a branch without a block.
@@ -65,15 +111,52 @@ pub(crate) fn conditions(toks: &[Tok], m: &[usize]) -> Vec<bool> {
         if head_ends && i + 1 >= until && next.is_some_and(|n| !n.is_p('{') && !n.is_id("if")) {
             until = logical_end(toks, m, i + 1, false);
         }
+        // `fun pin() = ...`
+        if let Some((_, _, end)) = body_of(toks, m, i) {
+            until = until.max(end);
+        }
+        if let Some(within) = open.last_mut()
+            && i >= within.guarded
+            && leaves_out(toks, i)
+        {
+            within.guarded = logical_end(toks, m, i + 1, false);
+        }
         let by_operator = i
             .checked_sub(1)
             .and_then(|k| toks.get(k))
             .is_some_and(|p| ['?', '&', '|', ':'].iter().any(|c| p.is_p(*c)));
         if let Some(o) = out.get_mut(i) {
-            *o = i < until || by_operator || open.last().is_some_and(|(b, r, _)| *b || *r);
+            let around = open.last().copied().unwrap_or(script);
+            let left = open
+                .iter()
+                .rev()
+                .find(|o| !o.bracket)
+                .map_or(usize::MAX, |o| o.left);
+            *o = i < until || by_operator || around.branch || i >= left || i < around.guarded;
         }
     }
     out
+}
+
+/// Whether the operator at `i` decides if what follows it is run: `&&`, `||`,
+/// `?:`, `x ? a : b`, and `?.` behind what may not be there.
+fn leaves_out(toks: &[Tok], i: usize) -> bool {
+    let is = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
+    if (is(i, '&') && is(i + 1, '&')) || (is(i, '|') && is(i + 1, '|')) {
+        return true;
+    }
+    if !is(i, '?') {
+        return false;
+    }
+    if is(i + 1, '.') {
+        // The element of a closure or a variable is there; what a call looks
+        // for may not be.
+        let before = |back: usize| i.checked_sub(back).and_then(|k| toks.get(k));
+        let name = before(1).is_some_and(|t| t.kind == Kind::Ident && !t.is_id("null"));
+        return !name || before(2).is_some_and(|t| t.is_p('.'));
+    }
+    // `val x: String? = ...`
+    !['=', ',', ')', '>', '{'].iter().any(|c| is(i + 1, *c))
 }
 
 /// Whether the `)` at `end` ends the head of a branch, whose statement may
@@ -105,30 +188,52 @@ fn is_statement(toks: &[Tok], m: &[usize], open: usize) -> bool {
 }
 
 /// Whether the block that opens at `open` may not run: `if (x) {`, `else {`,
-/// `x -> {` of a `when`, `x?.run {`, `x && f {`, and the body of a function or
-/// a closure that is only kept.
-fn is_branch(toks: &[Tok], m: &[usize], open: usize) -> bool {
+/// `x -> {` of a `when`, `x?.run {`, and the body of a function or a closure
+/// that is only kept; and whether it is among the tasks, as the block around it
+/// is where `in_tasks` says so.
+fn is_branch(toks: &[Tok], m: &[usize], open: usize, in_tasks: bool) -> (bool, bool) {
     let Some(last) = open.checked_sub(1) else {
-        return false;
+        return (false, false);
     };
     let callee = match toks.get(last) {
-        Some(t) if t.is_p('>') || t.is_p('=') => return true,
+        Some(t) if t.is_p('=') => return (true, in_tasks),
+        Some(t) if t.is_p('>') => match before_types(toks, last) {
+            Some(name) => Some(name),
+            None => return (true, in_tasks),
+        },
         Some(t) if t.is_p(')') => match m.get(last) {
-            Some(&o) if o != NO_MATCH => o.checked_sub(1),
+            Some(&o) if o != NO_MATCH => {
+                let name = o.checked_sub(1);
+                let typed = name.filter(|k| toks.get(*k).is_some_and(|t| t.is_p('>')));
+                typed.map_or(name, |k| before_types(toks, k))
+            }
             _ => None,
         },
         _ => Some(last),
     };
     let named = callee.and_then(|k| toks.get(k).map(|t| (k, t)));
     let Some((k, name)) = named.filter(|(_, t)| t.kind == Kind::Ident) else {
-        return false;
+        return (in_tasks, in_tasks);
     };
-    if BRANCHES.contains(&name.text.as_str()) || is_kept(toks, m, open) {
-        return true;
+    if is_kept(toks, m, open) {
+        return (true, in_tasks);
     }
     let (start, safe) = chain_start(toks, m, k);
-    let before = start.checked_sub(1).and_then(|k| toks.get(k));
-    safe || before.is_some_and(|p| ['?', '&', '|', ':'].iter().any(|c| p.is_p(*c)))
+    let of_tasks = toks
+        .get(start..=k)
+        .unwrap_or_default()
+        .iter()
+        .any(|t| t.is_id("tasks"));
+    let tasks = in_tasks || of_tasks;
+    // `configurations.withType(Configuration) {`: every one.
+    let of_all = name.is_id("withType")
+        && (toks.get(k + 1..open).unwrap_or_default().iter()).any(|t| t.is_id("Configuration"));
+    let text = name.text.as_str();
+    let by_name = (BRANCHES.contains(&text) && !of_all)
+        || [EACH, FILTERS].iter().any(|names| names.contains(&text))
+        || (OF_THE_BUILD.contains(&text) && text != "projectsEvaluated");
+    let own = tasks && !name.is_id("tasks");
+    (by_name || safe || own, tasks)
 }
 
 /// One call of a closure that has to do with the version.
@@ -376,6 +481,8 @@ pub(crate) struct Paths {
     named: Vec<String>,
     /// Whether any other may have it too, but that of the build script.
     open: bool,
+    /// Whether any other may have it but those of the Java plugins.
+    later: bool,
 }
 
 /// One classpath.
@@ -595,15 +702,30 @@ impl Configurations {
         } else {
             0
         };
+        // `debugCompileClasspath` of an Android project is the one that is
+        // compiled with there, and which it stands for is not known.
+        let set = config.strip_suffix("CompileClasspath");
+        let set = set.or(config.strip_suffix("RuntimeClasspath"));
+        let open = set.is_some_and(|set| of_java(config).is_none() && !self.sets.contains(set));
         Paths {
             known,
             named: vec![config.to_string()],
+            open,
             ..Paths::default()
         }
     }
 }
 
 impl Paths {
+    /// Those of configurations that no Java plugin makes, and which they are is
+    /// not known.
+    pub(crate) fn later() -> Paths {
+        Paths {
+            later: true,
+            ..Paths::default()
+        }
+    }
+
     pub(crate) fn buildscript() -> Paths {
         Paths {
             known: BUILDSCRIPT,
@@ -652,7 +774,7 @@ impl Paths {
             Classpath::Known(bit) => (self.known & bit != 0, self.maybe & bit != 0 || self.open),
             Classpath::Named(name, open) => (
                 self.named.contains(name),
-                (self.open || *open) && self.known & BUILDSCRIPT == 0,
+                (self.open || self.later || *open) && self.known & BUILDSCRIPT == 0,
             ),
         };
         match (certain, possible) {
