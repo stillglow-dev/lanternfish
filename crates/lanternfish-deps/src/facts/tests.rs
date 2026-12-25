@@ -1709,6 +1709,38 @@ fn a_gradle_fact_goes_by_what_a_closure_is_given() {
     );
 }
 
+/// The dependencies of a source set are those of the project around it, and
+/// those of a block that is not read may be for any.
+#[test]
+fn a_gradle_fact_is_one_of_a_block_that_is_known() {
+    for (block, want) in [
+        (
+            "kotlin { sourceSets { commonMain.dependencies { DEP } } }",
+            true,
+        ),
+        (
+            "kotlin { sourceSets { commonMain { dependencies { DEP } } } }",
+            true,
+        ),
+        (
+            "testing { suites { withType<JvmTestSuite> { dependencies { DEP } } } }",
+            true,
+        ),
+        ("jib { dependencies { DEP } }", true),
+        ("fun JvmTestSuite.x() { dependencies { DEP } }", false),
+        ("x { dependencies { DEP } }", false),
+        ("x.dependencies { DEP }", false),
+        ("project(\":app\").dependencies { DEP }", false),
+    ] {
+        let text = block.replace("DEP", "implementation(\"g:a:1.7\")") + "\n";
+        let files = vec![("build.gradle.kts", text.as_str())];
+        let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", files)];
+        let m = gradle_facts(&spec, "g", "build.gradle.kts");
+        let has = m.facts.iter().any(|f| f.name == "g:a");
+        assert_eq!(has, want, "{block}: {:?}", m.facts);
+    }
+}
+
 /// The strict versions and the ways of a build script alone.
 #[test]
 fn a_gradle_fact_with_one_exact_version_keeps_it() {

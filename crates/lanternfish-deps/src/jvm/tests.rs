@@ -5284,6 +5284,8 @@ fn a_filter_of_projects_is_read_or_open() {
         ("it.name.endsWith('pp')", YES),
         ("it.name.equals('lib')", NO),
         ("it.name.equals('app')", YES),
+        ("it.name.equals('ap')", NO),
+        ("!it.name == 'app'", MAYBE),
         ("!it.name.equals('app')", NO),
         ("it.path.equals(':app')", YES),
         ("it.path.equals('app')", NO),
@@ -5987,6 +5989,30 @@ fn a_closure_has_the_names_of_what_it_is_run_on() {
             NO,
         ),
         (format!("subprojects {{ rootProject.{rule} }}"), NO, YES),
+        (
+            format!("configure(subprojects.findAll {{ x }}) {{ rootProject.{rule} }}"),
+            NO,
+            MAYBE,
+        ),
+        (
+            format!("subprojects {{ allprojects {{ {rule} }} }}"),
+            YES,
+            NO,
+        ),
+        // The filter is one of those above the ones that it is for.
+        (
+            format!(
+                "subprojects.findAll {{ it.name == 'lib' }}.each {{ it.allprojects {{ {rule} }} }}"
+            ),
+            MAYBE,
+            MAYBE,
+        ),
+        (format!("childProjects*.value*.with {{ {rule} }}"), YES, NO),
+        (
+            format!("project.findAll {{ x }}.each {{ it.{rule} }}"),
+            MAYBE,
+            MAYBE,
+        ),
     ] {
         check(".gradle", block, app, root);
     }
@@ -6005,6 +6031,7 @@ fn a_closure_has_the_names_of_what_it_is_run_on() {
         ("subprojects.forEach".into(), NO, MAYBE),
         ("subprojects.onEach".into(), NO, MAYBE),
         ("subprojects.map".into(), NO, MAYBE),
+        ("subprojects.all".into(), NO, YES),
         ("repeat(1)".into(), NO, YES),
         (format!("{one}.configure<JavaPluginExtension>"), NO, YES),
         (format!("{one}.plugins.withType<JavaPlugin>"), NO, MAYBE),
@@ -6088,6 +6115,7 @@ fn a_rule_for_what_is_added_leaves_out_what_is_there() {
     for (block, want) in [
         ("subprojects { apply plugin: 'java'\n RULE }", NO),
         ("apply plugin: 'java'\nsubprojects { RULE }", MAYBE),
+        ("apply plugin: 'java'\nproject(':app').RULE", MAYBE),
         (
             "subprojects { apply plugin: 'java' }\nsubprojects { RULE }",
             MAYBE,
@@ -6197,6 +6225,7 @@ fn a_block_can_be_for_the_projects_below_another() {
         (tools, "subprojects", vec![cli, deep]),
         (tools, "project('cli').subprojects", vec![deep]),
         (tools, "rootProject.project('app')", vec![app]),
+        (tools, "project(':app').parent", vec![root]),
         (
             tools,
             "rootProject.subprojects",
@@ -6315,6 +6344,13 @@ fn a_rule_with_a_receiver_that_is_not_read_is_open() {
             any,
         ),
         (format!("subprojects({{ {rule} }} as Action<Project>)"), any),
+        (
+            format!("class P {{ void apply(p) {{ this.{rule} }} }}"),
+            any,
+        ),
+        // A name that the script gives a meaning of its own.
+        (format!("def java(c) {{ c() }}\njava {{ {rule} }}"), any),
+        (format!("def run(c) {{ c() }}\nrun {{ {rule} }}"), any),
         // One that is only called has the names around it.
         (format!("def pins = {{ {rule} }}\npins()"), (NO, MAYBE)),
         (format!("def pins() {{ {rule} }}\npins()"), (NO, MAYBE)),
@@ -6330,8 +6366,27 @@ fn a_rule_with_a_receiver_that_is_not_read_is_open() {
             format!("subprojects.collect {{ it.configurations }}.each {{ it.all {{ {f} }} }}"),
             any,
         ),
-        // Known to be no strategy.
+        // Known to be no strategy, or that of a copy which nothing has.
         ("tasks.x.force('g:a:1.5')".into(), (NO, NO)),
+        (format!("configurations.api.copyRecursive().{f}"), (NO, NO)),
+        (
+            format!("def c = configurations.detachedConfiguration(x)\nc.{f}"),
+            (NO, NO),
+        ),
+        // A closure of Java's form.
+        (
+            format!("configurations.all (Configuration c) -> {{ c.{f} }}"),
+            (NO, YES),
+        ),
+        (format!("configurations.all((c) -> {{ c.{f} }})"), (NO, YES)),
+        (
+            format!("configurations.all((Configuration c) -> {{ {f} }})"),
+            (NO, YES),
+        ),
+        (
+            format!("subprojects((Project p) -> {{ p.{rule} }})"),
+            (YES, NO),
+        ),
         (format!("configurations*.with {{ {f} }}"), (NO, MAYBE)),
         (
             format!("subprojects {{ p -> p.configurations*.with {{ it.{f} }} }}"),
@@ -6497,6 +6552,20 @@ fn a_rule_behind_a_condition_is_open() {
         let got = said(&[("build.gradle.kts", &text)], "build.gradle.kts");
         assert_eq!(got, want, "{body}");
     }
+    // What is looked for may not be there.
+    let one = "findByName('compileClasspath')";
+    for (dot, want) in [
+        (".", &["1.4 & force=1.5 ? ", "1.4 ? "][..]),
+        ("?.", &["1.4 ? force=1.5", "1.4 ? "]),
+    ] {
+        let text =
+            format!("{APP_ROW}configurations.{one}{dot}resolutionStrategy.force('g:a:1.5')\n");
+        assert_eq!(
+            said(&[("build.gradle", &text)], "build.gradle"),
+            want,
+            "{dot}"
+        );
+    }
     let rule = FORCE_5.trim_end();
     for (text, want) in [
         (format!("x && {rule}"), MAYBE),
@@ -6632,6 +6701,12 @@ fn a_rule_that_is_not_followed_is_for_the_packages_it_names() {
         ),
         (all("dependencySubstitution { add(it) }"), any),
         (
+            all(
+                "dependencySubstitution { substitute module('g:b') using module('g:c:1')\n add(it) }",
+            ),
+            any,
+        ),
+        (
             all("dependencySubstitution { substitute y using module('g:b:1') }"),
             any,
         ),
@@ -6705,6 +6780,24 @@ fn a_rule_that_is_not_followed_is_for_the_packages_it_names() {
         ),
         (each("if (d.requested.name == 'b') { d.useTarget y }"), any),
         (
+            all(
+                "dependencySubstitution { all { d -> def m = (X) d.requested\n if (m.group == 'h' && y) { d.useTarget(project(':x')) } } }",
+            ),
+            NO,
+        ),
+        (
+            all(
+                "dependencySubstitution { all { d -> def m = (X) d.requested\n if (m.group == 'g' && y) { d.useTarget(project(':x')) } } }",
+            ),
+            any,
+        ),
+        (
+            all(
+                "dependencySubstitution { all { d -> if (y.group == 'h') { d.useTarget(project(':x')) } } }",
+            ),
+            any,
+        ),
+        (
             each("if (d.requested.group == 'h') { d.useVersion y } else { d.useVersion z }"),
             any,
         ),
@@ -6743,6 +6836,28 @@ fn a_rule_that_is_not_followed_is_for_the_packages_it_names() {
             said(&[("build.gradle", &text)], "build.gradle"),
             want,
             "{rule}"
+        );
+    }
+}
+
+/// `startsWith` asks for each group that starts so.
+#[test]
+fn a_rule_for_groups_that_start_so_is_for_each_of_them() {
+    for (start, open) in [
+        ("org.", true),
+        ("org.x", true),
+        ("org.y", false),
+        ("x", false),
+    ] {
+        let text = format!(
+            "dependencies {{\n  api 'org.x:a:1.4'\n}}\nconfigurations.all {{ resolutionStrategy.eachDependency {{ d ->\n if (d.requested.group.startsWith('{start}')) {{ d.useVersion y }}\n }} }}\n"
+        );
+        let out = run(&[("build.gradle", &text)]);
+        assert_eq!(
+            !out.together.is_empty(),
+            open,
+            "{start}: {:?}",
+            out.together
         );
     }
 }

@@ -507,6 +507,24 @@ const NO_MEANING: &[&str] = &[
     "protobuf",
     "osgi",
     "dokka",
+    "jib",
+    "docker",
+    "ksp",
+    "kapt",
+    "compose",
+    "minecraft",
+    "loom",
+    "micronaut",
+    "sonar",
+    "sonarqube",
+    "rat",
+    "spotbugs",
+    "modernizer",
+    "versionCatalogs",
+    "develocity",
+    "gradleEnterprise",
+    "buildScan",
+    "cyclonedxBom",
     // Tasks that a plugin makes.
     "jar",
     "test",
@@ -616,7 +634,7 @@ pub(super) struct Reader<'t> {
     /// a Java project, by where the block opens.
     of_java: HashMap<Option<usize>, usize>,
     /// The bodies of `fun Project.pin() = ...`, and what is `this` in them.
-    bodies: Vec<(usize, usize, Thing)>,
+    bodies: Vec<Body>,
     /// The token that is read.
     at: Cell<usize>,
     /// The open blocks, outermost first.
@@ -625,6 +643,15 @@ pub(super) struct Reader<'t> {
     within: Cell<Option<usize>>,
     /// What the variables stand for that were read.
     values: RefCell<HashMap<String, Thing>>,
+}
+
+/// The body of a function that extends a type and is no block.
+struct Body {
+    from: usize,
+    to: usize,
+    this: Thing,
+    /// Which one is around it.
+    outer: Option<usize>,
 }
 
 /// One part of a chain: `.name(args) { closure }`.
@@ -727,7 +754,19 @@ impl<'t> Reader<'t> {
         self.at.set(i);
         let mut found = self.meaning(i, bracket);
         let given = found.it.clone().unwrap_or_default();
-        let (names, taken_apart) = self.parameters(i);
+        let (mut names, taken_apart) = self.parameters(i);
+        if let Some(head) = self.lambda(i) {
+            let parts = split_commas(self.toks.get(head..i.saturating_sub(2)).unwrap_or_default());
+            let of = |part: &Vec<Tok>| {
+                let mut names = part.iter().filter(|t| t.kind == Kind::Ident);
+                names.next_back().map(|t| t.text.clone())
+            };
+            names = parts
+                .iter()
+                .flat_map(|p| split_commas(unwrapped(p)))
+                .filter_map(|p| of(&p))
+                .collect();
+        }
         if !names.is_empty() {
             found.it = None;
             let things = match given {
@@ -786,9 +825,30 @@ impl<'t> Reader<'t> {
         (Vec::new(), false)
     }
 
+    /// Where the parameters start of a closure of Java's form, whose block is at
+    /// `i`: `(Configuration c) -> {`, `c -> {`.
+    fn lambda(&self, i: usize) -> Option<usize> {
+        let arrow = i
+            .checked_sub(1)
+            .filter(|k| !self.kotlin && is_arrow(self.toks, *k))?;
+        let last = arrow.checked_sub(2)?;
+        if self.is(last, ')') {
+            return self.m.get(last).copied().filter(|o| *o < last);
+        }
+        self.tok(last)
+            .filter(|t| t.kind == Kind::Ident)
+            .map(|_| last)
+    }
+
     /// The name of what the block at `i` is a closure of, and its arguments.
     fn callee(&self, i: usize, bracket: Option<usize>) -> Option<(usize, Option<(usize, usize)>)> {
         let last = i.checked_sub(1)?;
+        // `all((Configuration c) -> { ... })`, and with no brackets around it.
+        if let Some(head) = self.lambda(i) {
+            let of_a_call = head.checked_sub(1).filter(|k| self.is(*k, '('));
+            let name = of_a_call.unwrap_or(head).checked_sub(1)?;
+            return self.tok(name).filter(|t| is_word(t)).map(|_| (name, None));
+        }
         // `all({ ... })`: a closure among the arguments.
         let inner = bracket.filter(|b| self.is(*b, '(') && (self.is(last, ',') || last == *b));
         let (name, args) = match inner {
@@ -825,9 +885,6 @@ impl<'t> Reader<'t> {
         let set = |given: Given, out: &mut Meaning| {
             (out.names, out.it) = (given.names, given.it);
         };
-        if out.class {
-            return out;
-        }
         let last = i.saturating_sub(1);
         if is_arrow(self.toks, last) && self.blocks().last().is_some_and(|b| b.name == "when") {
             (out.names, out.closure) = (Names::Around, false);
@@ -886,7 +943,14 @@ impl<'t> Reader<'t> {
         } else if self.kept.contains(text) {
             return Given::default();
         } else {
-            within.filter(|_| !of_the_project(text)).cloned()
+            let has_calls = |t: &&Thing| {
+                let of = matches!(
+                    t,
+                    Thing::Configurations(_) | Thing::Configuration(..) | Thing::Strategy(..)
+                );
+                of && !of_the_project(text)
+            };
+            within.filter(has_calls).cloned()
         };
         let whose = || match &on {
             None => Some(self.place()),
@@ -923,6 +987,9 @@ impl<'t> Reader<'t> {
             "dependencies" => match &on {
                 Some(Thing::Configuration(..) | Thing::Configurations(_)) => on_it(Thing::Other),
                 // Of a source set or the like: of the project around it.
+                Some(Thing::Unknown) if self.is_within_other() && self.is_new(start) => {
+                    on_it(Thing::Dependencies(self.place()))
+                }
                 Some(Thing::Other) => on_it(Thing::Dependencies(self.place())),
                 _ => on_it(whose().map_or(Thing::Unknown, Thing::Dependencies)),
             },
@@ -945,6 +1012,16 @@ impl<'t> Reader<'t> {
                 } else {
                     with_it(Thing::Build)
                 }
+            }
+            // In a declaration, or in the block of something that has no meaning
+            // here, whatever is called is of that.
+            _ if bare
+                && on.is_none()
+                && self.is_within_other()
+                && !of_the_project(text)
+                && !text.starts_with(char::is_uppercase) =>
+            {
+                on_it(Thing::Other)
             }
             // `with(configurations.a) {`
             "with" if bare && args.is_some() => {
@@ -976,11 +1053,6 @@ impl<'t> Reader<'t> {
             // A type: `Action<Project> {`.
             _ if text.starts_with(char::is_uppercase) => Given::default(),
             _ => match self.read(start, open, 0) {
-                // A closure in a declaration, and whatever is in the block of
-                // something that has no meaning here.
-                Thing::Unknown | Thing::Other if bare && self.is_within_other() => {
-                    on_it(Thing::Other)
-                }
                 // `task pin {`, `task pin(type: Copy) {`
                 Thing::Unknown if bare && self.is_after(name, "task") => on_it(Thing::Other),
                 Thing::Build | Thing::Texts(_) => on_it(Thing::Other),
@@ -988,6 +1060,18 @@ impl<'t> Reader<'t> {
                 of => on_it(of),
             },
         }
+    }
+
+    /// Whether the script says nothing of the name at `k`.
+    fn is_new(&self, k: usize) -> bool {
+        self.tok(k).is_some_and(|t| {
+            let named = |b: &Meaning| b.named.iter().any(|(name, _)| *name == t.text);
+            t.kind == Kind::Ident
+                && t.text != "it"
+                && self.value_of(&t.text).is_none()
+                && !self.kept.contains(t.text.as_str())
+                && !self.blocks().iter().any(named)
+        })
     }
 
     /// Whether the word before `k` on its line is `word`.
@@ -1149,17 +1233,23 @@ impl<'t> Reader<'t> {
     fn scopes(&self) -> impl Iterator<Item = &Thing> {
         let at = self.at.get();
         // The body of a function that is no block.
-        let body = (self.bodies.iter().rev()).find(|(from, to, _)| *from <= at && at < *to);
+        let mut last = (self.bodies.partition_point(|b| b.from <= at)).checked_sub(1);
+        let body = loop {
+            match last.and_then(|k| self.bodies.get(k)) {
+                Some(body) if at >= body.to => last = body.outer,
+                body => break body,
+            }
+        };
         let blocks = self.blocks();
-        let outside = body.map_or(blocks.len(), |(from, _, _)| {
-            blocks.partition_point(|b| b.open < *from)
+        let outside = body.map_or(blocks.len(), |body| {
+            blocks.partition_point(|b| b.open < body.from)
         });
         let (outer, inner) = blocks.split_at(outside);
         inner
             .iter()
             .rev()
             .filter_map(Meaning::receiver)
-            .chain(body.map(|(_, _, thing)| thing))
+            .chain(body.map(|body| &body.this))
             .chain(outer.iter().rev().filter_map(Meaning::receiver))
     }
 
@@ -1354,17 +1444,9 @@ impl<'t> Reader<'t> {
     /// Whether the project `place` has its Java configurations before the
     /// token that is read: the same block or script applies a plugin first.
     fn is_after_java(&self, place: &Place) -> bool {
-        let mut of = None;
-        for b in self.blocks().iter().rev() {
-            match b.receiver() {
-                Some(Thing::Project(p)) if p == place => {
-                    of = Some(b.open);
-                    break;
-                }
-                Some(Thing::Project(_) | Thing::Unknown) => return false,
-                _ => {}
-            }
-        }
+        let of = (self.blocks().iter().rev())
+            .find(|b| matches!(b.receiver(), Some(Thing::Project(p)) if p == place))
+            .map(|b| b.open);
         if of.is_none() && place.spread.is_some() {
             return false;
         }
@@ -1655,10 +1737,7 @@ impl<'t> Reader<'t> {
                 _ => Thing::Unknown,
             };
         }
-        match value {
-            Thing::Other => Thing::Unknown,
-            thing => thing,
-        }
+        value
     }
 
     /// The texts of an argument, or each one that it can be:
@@ -1807,6 +1886,8 @@ impl<'t> Reader<'t> {
                             _ => one(text()),
                         }
                     }
+                    // One that no classpath has a part in.
+                    "detachedConfiguration" => Thing::Other,
                     // Those of a type: all, where it is that of each of them.
                     "withType" if self.is_any_configuration(args) => on.clone(),
                     name if EACH_EVER.contains(&name) && closure.is_some() => {
@@ -1822,6 +1903,8 @@ impl<'t> Reader<'t> {
             Thing::Configuration(place, which) => match name {
                 "resolutionStrategy" => Thing::Strategy(place.clone(), which.clone()),
                 "with" | "run" | "let" => Thing::Unknown,
+                // It has rules of its own, and nothing else has them.
+                "copy" | "copyRecursive" => Thing::Other,
                 name if SAME.contains(&name) => on.clone(),
                 name if is_of_the_container(name) => {
                     Thing::Configuration(place.clone(), Which::Some)
@@ -1952,12 +2035,19 @@ fn kept<'t>(toks: &'t [Tok], m: &[usize]) -> (HashSet<&'t str>, HashMap<&'t str,
     let mut handed: HashMap<&str, usize> = HashMap::new();
     for (i, t) in toks.iter().enumerate() {
         let named = t.kind == Kind::Ident && kept.contains(t.text.as_str());
-        let of_another = i.checked_sub(1).is_some_and(|k| is(k, '.'));
-        if named && !is(i + 1, '=') && (of_another || !is(i + 1, '(')) {
+        if named && !is(i + 1, '=') && !is(i + 1, '(') {
             *handed.entry(&t.text).or_default() += 1;
         }
     }
     (kept, handed)
+}
+
+/// `toks` without the brackets around all of them.
+fn unwrapped(toks: &[Tok]) -> &[Tok] {
+    match toks {
+        [open, inner @ .., close] if open.is_p('(') && close.is_p(')') => inner,
+        _ => toks,
+    }
 }
 
 /// Whether the `->` of a closure ends at `k`.
@@ -2018,10 +2108,10 @@ fn extended(of: Option<&Tok>) -> Thing {
     }
 }
 
-/// Where the body of the function starts and ends whose `fun` is at `i`, if it
-/// is no block, and where the brackets of its parameters open:
+/// Where the body of the function starts whose `fun` is at `i`, if it is no
+/// block, and where the brackets of its parameters open:
 /// `fun Project.pin() = configurations.all { ... }`.
-pub(super) fn body_of(toks: &[Tok], m: &[usize], i: usize) -> Option<(usize, usize, usize)> {
+fn body_at(toks: &[Tok], m: &[usize], i: usize) -> Option<(usize, usize)> {
     let is = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
     toks.get(i).filter(|t| t.is_id("fun"))?;
     let open = (i + 1..i + 24).find(|k| is(*k, '('))?;
@@ -2031,18 +2121,57 @@ pub(super) fn body_of(toks: &[Tok], m: &[usize], i: usize) -> Option<(usize, usi
         .filter(|c| *c != NO_MATCH && *c > open)?;
     let head = (close + 1..close + 16).find(|k| is(*k, '=') || is(*k, '{'));
     let eq = head.filter(|k| is(*k, '='))?;
-    Some((open, eq + 1, logical_end(toks, m, eq + 1, false)))
+    Some((open, eq + 1))
 }
 
-/// The bodies of functions that extend a type and are no block, and what is
-/// `this` in them.
-fn bodies(toks: &[Tok], m: &[usize]) -> Vec<(usize, usize, Thing)> {
-    let bodies = (0..toks.len()).filter_map(|i| body_of(toks, m, i));
-    let extending = bodies.filter_map(|(open, from, to)| {
-        toks.get(open.checked_sub(2)?).filter(|t| t.is_p('.'))?;
-        Some((from, to, extended(toks.get(open.checked_sub(3)?))))
-    });
-    extending.collect()
+/// Where the body of the function ends whose `fun` is at `i`, if it is no
+/// block.
+pub(super) fn body_end(toks: &[Tok], m: &[usize], i: usize) -> Option<usize> {
+    let (_, from) = body_at(toks, m, i)?;
+    Some(logical_end(toks, m, from, false))
+}
+
+/// The bodies of functions that extend a type and are no block.
+fn bodies(toks: &[Tok], m: &[usize]) -> Vec<Body> {
+    let mut out: Vec<Body> = Vec::new();
+    // Those that are around the token.
+    let mut around: Vec<usize> = Vec::new();
+    let mut line_end = 0;
+    for i in 0..toks.len() {
+        let Some((open, from)) = body_at(toks, m, i) else {
+            continue;
+        };
+        let of = |back: usize| open.checked_sub(back).and_then(|k| toks.get(k));
+        if !of(2).is_some_and(|t| t.is_p('.')) {
+            continue;
+        }
+        // Those on one line end together at the latest.
+        let to = if from < line_end {
+            line_end
+        } else {
+            logical_end(toks, m, from, false)
+        };
+        line_end = to;
+        while around
+            .last()
+            .is_some_and(|k| out.get(*k).is_none_or(|b| b.to <= i))
+        {
+            around.pop();
+        }
+        around.push(out.len());
+        let outer = around
+            .len()
+            .checked_sub(2)
+            .and_then(|k| around.get(k))
+            .copied();
+        out.push(Body {
+            from,
+            to,
+            this: extended(of(3)),
+            outer,
+        });
+    }
+    out
 }
 
 /// The project a statement is for that is called on `thing`.

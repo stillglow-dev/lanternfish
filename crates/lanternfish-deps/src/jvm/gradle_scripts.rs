@@ -1337,7 +1337,7 @@ pub(crate) fn added_by(args: &[Vec<Tok>]) -> Option<Vec<Package>> {
     let of: Option<Vec<Package>> = (texts.filter(|t| t.text.contains([':', '$'])))
         .map(|t| Package::of(&t.text))
         .collect();
-    of.filter(|of| known && !of.is_empty())
+    of.filter(|of| known && !of.is_empty() && of.len() <= MAX_PACKAGES)
 }
 
 /// The packages that a `dependencySubstitution` or a `componentSelection`
@@ -1366,7 +1366,14 @@ pub(crate) fn replaced(toks: &[Tok], m: &[usize], i: usize) -> Option<Vec<Packag
         () if is(i + 1, '.') => (i + 2, logical_end(toks, m, i + 2, false)),
         () => return None,
     };
+    if to.saturating_sub(from) > 8 * MAX_BODY {
+        return None;
+    }
     let selects = toks.get(i)?.is_id("componentSelection");
+    let of_all = |k: usize| {
+        let end = close(k + 1).filter(|_| is(k + 1, '{'))?;
+        changed(toks, m, k + 2, end)
+    };
     if !selects && !toks.get(i)?.is_id("dependencySubstitution") {
         return None;
     }
@@ -1403,6 +1410,10 @@ pub(crate) fn replaced(toks: &[Tok], m: &[usize], i: usize) -> Option<Vec<Packag
             } else {
                 k
             };
+        } else if t.is_id("all") && !selects {
+            // `all { if (it.requested.group == "g") it.useTarget(...) }`
+            out.extend(of_all(k - 1)?);
+            k = close(k)?;
         } else if (t.is_id("substitute") && !is(k, '('))
             || selects
             || !CALLS.contains(&t.text.as_str())
@@ -1410,13 +1421,33 @@ pub(crate) fn replaced(toks: &[Tok], m: &[usize], i: usize) -> Option<Vec<Packag
             return None;
         }
     }
-    (!out.is_empty() || from == to).then_some(out)
+    let known = !out.is_empty() || from == to;
+    (known && out.len() <= MAX_PACKAGES).then_some(out)
 }
 
 /// The packages whose version a rule of `eachDependency {}` may set that is
 /// not followed, whose body is `toks[a..b]`: each call that sets one is behind
 /// a condition that asks for them. `None`: it may be any.
 pub(crate) fn changed(toks: &[Tok], m: &[usize], a: usize, b: usize) -> Option<Vec<Package>> {
+    if b.saturating_sub(a) > MAX_BODY {
+        return None;
+    }
+    // Other names of what is asked for: `def module = it.requested`.
+    let mut names: Vec<&str> = Vec::new();
+    for k in a..b {
+        let is = |k: usize| toks.get(k).is_some_and(|t| t.is_p('='));
+        let name = toks.get(k).filter(|t| t.kind == Kind::Ident);
+        if let Some(name) = name.filter(|_| is(k + 1) && !is(k + 2)) {
+            // No more than such a value has: many can stand on one line.
+            let near = toks.get(..b.min(k + 32)).unwrap_or(toks);
+            let end = logical_end(near, m, k + 2, false).min(b);
+            let value = toks.get(k + 2..end).unwrap_or_default();
+            // In brackets it is a type: `(ModuleComponentSelector) it.requested`.
+            if value.last().is_some_and(|t| t.is_id("requested")) && !name.is_id("requested") {
+                names.push(&name.text);
+            }
+        }
+    }
     // The conditions, and what is run only where they hold.
     let mut branches: Vec<(usize, usize, Vec<Package>)> = Vec::new();
     for k in (a..b).filter(|k| toks.get(*k).is_some_and(|t| t.is_id("if"))) {
@@ -1427,7 +1458,7 @@ pub(crate) fn changed(toks: &[Tok], m: &[usize], a: usize, b: usize) -> Option<V
         } else {
             logical_end(toks, m, body, false)
         };
-        if let Some(of) = asked_for(toks.get(k + 2..close)?) {
+        if let Some(of) = asked_for(toks.get(k + 2..close)?, &names) {
             branches.push((body, end, of));
         }
     }
@@ -1444,10 +1475,11 @@ pub(crate) fn changed(toks: &[Tok], m: &[usize], a: usize, b: usize) -> Option<V
         out.extend(around?.2.iter().cloned());
         if t.is_id("useTarget") {
             let (args, _) = call_args(toks, m, k)?;
-            let [one] = args.first()?.as_slice() else {
-                return None;
-            };
-            out.push(Package::of(&one.text).filter(|_| one.kind == Kind::Str)?);
+            match args.first()?.as_slice() {
+                [one] => out.push(Package::of(&one.text).filter(|_| one.kind == Kind::Str)?),
+                [project, open, ..] if project.is_id("project") && open.is_p('(') => {}
+                _ => return None,
+            }
         }
         if out.len() > MAX_PACKAGES {
             return None;
@@ -1457,16 +1489,18 @@ pub(crate) fn changed(toks: &[Tok], m: &[usize], a: usize, b: usize) -> Option<V
     (!out.is_empty()).then_some(out)
 }
 
-/// Most packages that one rule is kept for by their names.
-const MAX_PACKAGES: usize = 64;
+/// Most packages that one rule is kept for by their names, and the longest rule
+/// that is looked through for them, in tokens.
+const MAX_PACKAGES: usize = 256;
+const MAX_BODY: usize = 2048;
 
 /// The packages for which a condition can hold. `None`: it may be any.
-fn asked_for(toks: &[Tok]) -> Option<Vec<Package>> {
+fn asked_for(toks: &[Tok], names: &[&str]) -> Option<Vec<Package>> {
     let mut out = Vec::new();
     for one in split_twice(toks, '|') {
         let mut found = None;
         for term in split_twice(one, '&') {
-            if let Some(of) = asked_by_term(term) {
+            if let Some(of) = asked_by_term(term, names) {
                 // Any of them has to hold; the one that says the most.
                 let better = found.as_ref().is_none_or(|f: &Vec<Package>| {
                     f.iter().any(|p| p.name.is_none()) && of.iter().all(|p| p.name.is_some())
@@ -1483,16 +1517,22 @@ fn asked_for(toks: &[Tok]) -> Option<Vec<Package>> {
 
 /// `d.requested.group == "g"`, `it.requested.name in ["a", "b"]`,
 /// `requested.group.startsWith("g")`.
-fn asked_by_term(term: &[Tok]) -> Option<Vec<Package>> {
+fn asked_by_term(term: &[Tok], names: &[&str]) -> Option<Vec<Package>> {
     let lead = |lhs: &[Tok]| -> Option<bool> {
         let (field, on) = lhs.split_last()?;
         let of = on.iter().filter(|t| !t.is_p('.'));
         let all = of.map(|t| (t.kind == Kind::Ident).then_some(t.text.as_str()));
         let all: Option<Vec<&str>> = all.collect();
-        let known = matches!(
-            &all?[..],
-            ["requested"] | [_, "requested"] | ["requested", "module"] | [_, "requested", "module"]
-        );
+        let all = all?;
+        let of = match &all[..] {
+            [of @ .., "module"] if !of.is_empty() => of,
+            of => of,
+        };
+        let known = match of {
+            ["requested"] | [_, "requested"] => true,
+            [name] => names.contains(name),
+            _ => false,
+        };
         match field.text.as_str() {
             "group" if known => Some(true),
             "name" if known => Some(false),

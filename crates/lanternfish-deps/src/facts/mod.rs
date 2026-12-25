@@ -68,7 +68,10 @@ use crate::version::{Scheme, Version};
 /// path is read wherever the path can be known, blocks for other projects
 /// count for the projects they name, a variable has each value it can be
 /// given, a configuration counts where another extends it, and a fact and the
-/// comparison go by the same forced versions. Bump it
+/// comparison go by the same forced versions. 44: a rule of a Gradle build
+/// counts for the projects and configurations that its closure is run on, may
+/// hold for any where that is not read, and leaves other packages alone where
+/// it names its own. Bump it
 /// with every change of these rules: only facts of the same version are
 /// served ([`store::build_facts_missing`]).
 pub const RESOLVER_VERSION: &str = "44";

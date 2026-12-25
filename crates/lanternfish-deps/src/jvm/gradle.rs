@@ -575,6 +575,9 @@ struct Facts {
     /// Where in `deps`, `constraints` and `strategies` those are that a block
     /// for other projects has.
     for_others: [Vec<usize>; 3],
+    /// Those are for projects that are not known, so whichever project gets
+    /// the script they say the same.
+    for_any: bool,
     plugins: Vec<PluginUse>,
     applied: Vec<String>,
     apply_from: Vec<ApplyFrom>,
@@ -1203,6 +1206,16 @@ impl Scanner<'_> {
             }
             i += 1;
         }
+        let f = &self.f;
+        let deps = f.deps.iter().chain(&f.constraints).map(|d| &d.spread);
+        let mut spreads = (deps.chain(f.strategies.iter().map(|s| &s.spread)))
+            .chain(f.apply_from.iter().map(|a| &a.spread))
+            .chain(f.plugged.iter().map(|a| &a.spread));
+        let for_any = |s: &Option<Spread>| s.as_ref().is_none_or(|s| s.over == Over::Any);
+        self.f.for_any = spreads.all(for_any)
+            && f.vars.cross.is_empty()
+            && f.apply_from.iter().all(|a| a.spread.is_none())
+            && f.plugged.iter().all(|a| a.spread.is_none());
         let of = |spreads: Vec<bool>| (0..spreads.len()).filter(|k| spreads[*k]).collect();
         self.f.for_others = [
             of(self.f.deps.iter().map(|d| d.spread.is_some()).collect()),
@@ -3559,7 +3572,7 @@ impl<'a> Gradle<'a> {
     /// Whether there is any project that a block of `q` is run for, and whether
     /// that is certain. `None`: there is none.
     fn any_of(&self, q: &Project, spread: &Spread) -> Option<bool> {
-        if !self.spend(self.projects.len()) {
+        if spread.over == Over::Any || !self.spend(self.projects.len()) {
             return Some(false);
         }
         let covered = self
@@ -3694,7 +3707,10 @@ impl<'a> Gradle<'a> {
                     all.entry(name.clone()).or_default().join(values);
                 }
             }
-            if p.path == ":" || unread || scripts.iter().any(|(s, _)| crosses(*s)) {
+            // The others say nothing of another project.
+            let scripts: Vec<(usize, bool)> =
+                scripts.into_iter().filter(|(s, _)| crosses(*s)).collect();
+            if p.path == ":" || !scripts.is_empty() {
                 crossers.entry(p.root.clone()).or_default().push(Crosser {
                     project: i,
                     // One that is not known may configure any project below.
@@ -3740,6 +3756,7 @@ impl<'a> Gradle<'a> {
         let mut starts = vec![(p.script, false)];
         let mut cross: Vec<Reached> = Vec::new();
         let mut unread = false;
+        let mut once: HashSet<usize> = HashSet::new();
         for crosser in crossers {
             let Some(q) = (self.projects.get(crosser.project)).filter(|q| q.script != p.script)
             else {
@@ -3753,6 +3770,9 @@ impl<'a> Gradle<'a> {
                 let Some(sc) = self.scripts.get(s) else {
                     continue;
                 };
+                if sc.facts.for_any && !once.insert(s) {
+                    continue;
+                }
                 let more = sc.facts.apply_from.len() + sc.facts.plugged.len();
                 if !self.spend(1 + more) {
                     unread = true;
@@ -4459,6 +4479,14 @@ impl<'a> Gradle<'a> {
                     .map_or(Some(true), |sp| self.any_of(q, sp));
                 if let Some((sometimes, run)) = counts(&s.spread).zip(run) {
                     let sometimes = sometimes || !run;
+                    // Each package of a rule is one more.
+                    if let StrategyRule::Free(Some(of)) = &s.rule {
+                        let Some(rest) = left.checked_sub(of.len()) else {
+                            unread = true;
+                            break;
+                        };
+                        *left = rest;
+                    }
                     strategies.push((r.script, s, sometimes));
                 }
             }
@@ -6273,6 +6301,8 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
     let mut beside_left = MAX_BESIDE;
     let mut others_left = MAX_BESIDE;
     let plugins: HashSet<usize> = g.conventions.values().copied().collect();
+    // Whether a block for others in one of them reaches any project.
+    let reached: std::cell::RefCell<HashMap<*const Spread, bool>> = Default::default();
     for p in &g.projects {
         let (Some(module), Some(sc)) = (p.module, g.scripts.get(p.script)) else {
             continue;
@@ -6385,10 +6415,16 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
         };
         // The same of a plugin that other projects get too.
         let applied_reaches = |s: usize, sp: &Spread| {
-            let all = g.crossers.get(&p.root).into_iter().flatten();
-            let with = all.filter(|c| c.scripts.iter().any(|(of, _)| *of == s));
-            with.filter_map(|c| g.projects.get(c.project))
-                .any(|q| g.any_of(q, sp).is_some())
+            let key = std::ptr::from_ref(sp);
+            if let Some(known) = reached.borrow().get(&key) {
+                return *known;
+            }
+            let all = g.crossers.get(&p.root).map_or(&[][..], Vec::as_slice);
+            let with = (all.iter()).filter(|c| c.scripts.iter().any(|(of, _)| *of == s));
+            let mut with = with.filter_map(|c| g.projects.get(c.project));
+            let reaches = g.spend(all.len()) && with.any(|q| g.any_of(q, sp).is_some());
+            reached.borrow_mut().insert(key, reaches);
+            reaches
         };
         let mut sources: Vec<usize> = vec![p.script];
         sources.extend(g.conventions_for(p));
@@ -6397,7 +6433,11 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             (spread.as_ref()).is_none_or(|sp| {
                 sp.over == Over::Any
                     || g.covers(Some(p), p, sp).is_some()
-                    || !(reaches_other(sp) || (s != p.script && applied_reaches(s, sp)))
+                    || !(if s == p.script {
+                        reaches_other(sp)
+                    } else {
+                        applied_reaches(s, sp)
+                    })
             })
         };
         let from = |q: &Project, d: &RawGradleDep| {

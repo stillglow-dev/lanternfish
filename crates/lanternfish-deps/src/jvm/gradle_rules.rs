@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::gradle::{Kind, NO_MATCH, Tok, call_args, logical_end, matching};
-use super::gradle_receivers::{EACH, FILTERS, OF_THE_BUILD, body_of};
+use super::gradle_receivers::{EACH, FILTERS, OF_THE_BUILD, body_end};
 use super::gradle_scripts::{Extends, before_types, chain_start, is_kept};
 use crate::model::Scope;
 use crate::version::{Together, WAYS, is_strict_range};
@@ -93,16 +93,19 @@ pub(crate) fn conditions(toks: &[Tok], m: &[usize]) -> Vec<bool> {
                 }
             }
         } else if t.is_id("return") {
-            // What is given back is still run.
+            // What is given back is still run. Only the first one of a block
+            // counts.
+            let block = open.iter_mut().rev().find(|o| !o.bracket);
+            let block = block.filter(|o| o.left == usize::MAX);
             let ends = |n: &Tok| n.line > t.line || n.is_p(';') || n.is_p('}');
             let alone = toks.get(i + 1).is_none_or(ends);
-            let end = if alone {
+            let end = if alone || block.is_none() {
                 i + 1
             } else {
                 logical_end(toks, m, i + 1, false)
             };
-            if let Some(block) = open.iter_mut().rev().find(|o| !o.bracket) {
-                block.left = block.left.min(end);
+            if let Some(block) = block {
+                block.left = end;
             }
         }
         // `if (x) strictly("1.5")`: a branch without a block.
@@ -112,8 +115,10 @@ pub(crate) fn conditions(toks: &[Tok], m: &[usize]) -> Vec<bool> {
             until = logical_end(toks, m, i + 1, false);
         }
         // `fun pin() = ...`
-        if let Some((_, _, end)) = body_of(toks, m, i) {
-            until = until.max(end);
+        if i >= until
+            && let Some(end) = body_end(toks, m, i)
+        {
+            until = end;
         }
         if let Some(within) = open.last_mut()
             && i >= within.guarded
@@ -187,6 +192,26 @@ fn is_statement(toks: &[Tok], m: &[usize], open: usize) -> bool {
         .is_some_and(|t| STATEMENTS.contains(&t.text.as_str()))
 }
 
+/// The callee of `all (Configuration c) -> {`, whose `->` ends at `k`.
+fn of_a_lambda(toks: &[Tok], m: &[usize], k: usize) -> Option<usize> {
+    let close = k.checked_sub(2)?;
+    toks.get(k - 1).filter(|t| t.is_p('-'))?;
+    toks.get(close).filter(|t| t.is_p(')'))?;
+    let open = m
+        .get(close)
+        .copied()
+        .filter(|o| *o != NO_MATCH && *o < close)?;
+    let before = open.checked_sub(1)?;
+    let name = if toks.get(before)?.is_p('(') {
+        before.checked_sub(1)?
+    } else {
+        before
+    };
+    toks.get(name)
+        .filter(|t| t.kind == Kind::Ident)
+        .map(|_| name)
+}
+
 /// Whether the block that opens at `open` may not run: `if (x) {`, `else {`,
 /// `x -> {` of a `when`, `x?.run {`, and the body of a function or a closure
 /// that is only kept; and whether it is among the tasks, as the block around it
@@ -197,6 +222,10 @@ fn is_branch(toks: &[Tok], m: &[usize], open: usize, in_tasks: bool) -> (bool, b
     };
     let callee = match toks.get(last) {
         Some(t) if t.is_p('=') => return (true, in_tasks),
+        // `all (Configuration c) -> {` runs as any other closure.
+        Some(t) if t.is_p('>') && of_a_lambda(toks, m, last).is_some() => {
+            of_a_lambda(toks, m, last)
+        }
         Some(t) if t.is_p('>') => match before_types(toks, last) {
             Some(name) => Some(name),
             None => return (true, in_tasks),
