@@ -13825,4 +13825,43 @@ n = "2"
             assert_eq!(is_user_file(path), is, "{path}");
         }
     }
+
+    /// A long list of target frameworks that many projects share costs each of
+    /// them, so the work of one snapshot has an end.
+    #[test]
+    fn many_target_frameworks_are_counted() {
+        let all: String = (0..2_000).map(|i| format!("net8.0-a{i};")).collect();
+        let shared = format!(
+            "<Project><PropertyGroup><TargetFrameworks>{all}</TargetFrameworks></PropertyGroup></Project>"
+        );
+        let mut files = vec![file("Directory.Build.props", &shared)];
+        files.extend((0..50).map(|i| {
+            let path = format!("p{i}/P{i}.csproj");
+            file(&path, "<Project Sdk=\"Microsoft.NET.Sdk\"/>")
+        }));
+        let limits = Limits {
+            max_steps: 200_000,
+            ..Limits::DEFAULT
+        };
+        let mut out = None;
+        let steps = crate::work::steps_of(|| out = Some(run_with(&files, &limits)));
+        assert!(steps < 250_000, "{steps}");
+        // None of the projects is taken for one without a package.
+        let hidden = |d: &&Diagnostic| {
+            [not_in_full::OF_SDK, not_in_full::WORK].contains(&d.message.as_str())
+        };
+        let out = out.unwrap();
+        let of: HashSet<&str> = out
+            .diagnostics
+            .iter()
+            .filter(hidden)
+            .map(|d| d.provenance.path.as_str())
+            .collect();
+        assert_eq!(of.len(), 50);
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.message == not_in_full::WORK)
+        );
+    }
 }

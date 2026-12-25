@@ -212,6 +212,11 @@ impl<'f> Eval<'f> {
         for t in &texts {
             cx.spend_text(t.len());
             for name in t.split(';').map(str::trim).filter(|n| !n.is_empty()) {
+                // As much as an item, or the rest is not looked at.
+                if !cx.spend(ITEM / 5) {
+                    out.unknown = true;
+                    return out;
+                }
                 if name == "$(targetframework)" || self.is_left_out(name) {
                     spared = true;
                 } else if is_computed(name) {
