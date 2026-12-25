@@ -125,6 +125,10 @@
 #                         the tests, which run over the fixtures (default 2, D57)
 set -uo pipefail
 
+# The braces, closed on the last line: bash reads a script as it runs it, and a
+# gate runs for an hour. So it reads this one whole first, and an edit of the file
+# in the meantime changes nothing.
+{
 # A function that the caller exported, or that BASH_ENV made, would stand in for
 # a program that the gate runs. (A shell that reads this file with `source` has
 # its own on purpose, and --plan gives no verdict.)
@@ -155,6 +159,13 @@ SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/${BASH_SOURCE[0]##*/}"
   exit 2
 }
 GATE_DIR="${LF_GATE_DIR:-$HOME/.cache/lanternfish-gate}"
+case "$GATE_DIR" in
+  /*) ;;
+  *)
+    echo "gate: LF_GATE_DIR is not an absolute path: $GATE_DIR" >&2
+    exit 2
+    ;;
+esac
 MIN_FREE_GB="${LF_GATE_MIN_FREE_GB:-30}"
 STOP_FREE_GB="${LF_GATE_STOP_FREE_GB:-10}"
 WAIT_MIN="${LF_GATE_WAIT_MIN:-120}"
@@ -239,7 +250,7 @@ case "${1:-}" in
       echo "build cache: not measured yet (du -sh $GATE_DIR/target)"
     fi
     if [ -f "$GATE_DIR/last-full" ]; then
-      echo "last full pass: $(cut -d' ' -f2- "$GATE_DIR/last-full")"
+      echo "last full pass: $(head -n 1 "$GATE_DIR/last-full" | cut -d' ' -f2-)"
     else
       echo "last full pass: none recorded"
     fi
@@ -281,8 +292,22 @@ SHA="$(git rev-parse --verify --quiet "$REF^{commit}")" || {
   exit 2
 }
 SHORT="$(git rev-parse --short "$SHA")"
-BASE_TIP="$(git rev-parse --verify --quiet "$BASE_BRANCH^{commit}")" || {
+# The tip of the base now. The branch first: a tag of its name would win else.
+base_now() {
+  git rev-parse --verify --quiet "refs/heads/$BASE_BRANCH^{commit}" ||
+    git rev-parse --verify --quiet "$BASE_BRANCH^{commit}"
+}
+BASE_TIP="$(base_now)" || {
   echo "gate: no such base branch: $BASE_BRANCH (LF_GATE_BASE)" >&2
+  exit 2
+}
+# The repository that this run is of: the directory that all its worktrees share.
+# Another clone has a main of its own, and may use the same gate directory.
+repository() { # [a directory in it]
+  (cd "${1:-.}" && d="$(git rev-parse --git-common-dir)" && [ -n "$d" ] && cd "$d" && pwd -P) 2>/dev/null
+}
+REPO="$(repository)" && [ -n "$REPO" ] || {
+  echo "gate: the repository's directory cannot be told" >&2
   exit 2
 }
 # Stale: the commit lacks the base's tip and is not itself on the base.
@@ -357,7 +382,7 @@ docs_recheck() {
     git cat-file -e "$x^{commit}" 2>/dev/null || continue
     git merge-base --is-ancestor "$x" "$SHA" || continue
     # Every commit added on top of X is on main, or is a merge.
-    [ -z "$(git rev-list --max-parents=1 "$x..$SHA" "^$BASE_BRANCH" 2>/dev/null || echo fail)" ] || continue
+    [ -z "$(git rev-list --max-parents=1 "$x..$SHA" "^$BASE_TIP" 2>/dev/null || echo fail)" ] || continue
     docs_only_diff "$x" || continue
     proof_covers "$x" || continue
     RECHECK_OF="$(git rev-parse --short "$x")"
@@ -576,9 +601,11 @@ compute_plan() {
       -path '*[!A-Za-z0-9._/+-]*')" || plan_fail "the script test files could not be listed"
     [ -z "$odd" ] || plan_fail "the path of a script test file may hold only A-Z a-z 0-9 . _ / + -: $odd"
   fi
-  BASE="$(git merge-base "$BASE_BRANCH" "$SHA" 2>/dev/null || true)"
+  # By the commit, not the name: in the gate's worktree, or a moment later, the
+  # name could be another commit.
+  BASE="$(git merge-base "$BASE_TIP" "$SHA" 2>/dev/null || true)"
   WHY_FULL=""
-  last="$(cut -d' ' -f1 "$GATE_DIR/last-full" 2>/dev/null)"
+  last="$(head -n 1 "$GATE_DIR/last-full" 2>/dev/null | cut -d' ' -f1)"
   if [ "$FORCE_FULL" -eq 1 ]; then
     WHY_FULL="--full was given"
   elif [ -z "$BASE" ]; then
@@ -587,8 +614,12 @@ compute_plan() {
     WHY_FULL="the commit is already on $BASE_BRANCH, so there is no change to scope by"
   elif ! [[ "$last" =~ ^[1-9][0-9]*$ ]]; then # no file, or one cut short
     WHY_FULL="no full pass is recorded on this machine"
+  elif [ "$(sed -n 's/^repository=//p' "$GATE_DIR/last-full")" != "$REPO" ]; then
+    WHY_FULL="the last full pass on this machine is of another clone, with a $BASE_BRANCH of its own"
   elif [ $(($(date +%s) - last)) -ge $((FULL_EVERY_H * 3600)) ]; then
     WHY_FULL="the last full pass is more than $FULL_EVERY_H hours old"
+  elif [ "$last" -gt "$(date +%s)" ]; then
+    WHY_FULL="the last full pass has a time that is yet to come"
   fi
 
   if plan="$(make_plan 2>>"$LOG")"; then
@@ -614,8 +645,19 @@ compute_plan() {
   case "$LINT" in 0 | 1) ;; *) plan_fail "the plan does not say what to lint: $LINT" ;; esac
   [ -n "$TEST_ARGS" ] || plan_fail "the plan names no crate to test"
   RUNNER="cargo test"
-  NEXTEST_V="$(cargo nextest --version 2>/dev/null | sed -n 's/^cargo-nextest \([0-9.]*\).*/\1/p' | head -1)"
-  [ -n "$NEXTEST_V" ] && RUNNER="nextest"
+  # What the gate reads of nextest, and the options that it gives, are those of
+  # one version. With another there is no verdict; without any, cargo test runs.
+  local nextest other=""
+  if nextest="$(cargo nextest --version 2>/dev/null)"; then
+    RUNNER="nextest"
+    nextest="${nextest%%"$nl"*}"
+    case "$nextest " in
+      "cargo-nextest $NEXTEST_PIN "*) ;;
+      *) other="cargo-nextest is not the pinned $NEXTEST_PIN but '$nextest'" ;;
+    esac
+    [ -z "$other" ] || [ "$PLAN_ONLY" -eq 1 ] ||
+      plan_fail "$other: cargo install cargo-nextest --locked --version $NEXTEST_PIN"
+  fi
   # cargo test cannot leave a test program out, so without nextest the slow
   # set runs.
   if [ "$RUNNER" != nextest ]; then SLOW_FILTER="" SLOW_NAMES=""; fi
@@ -629,8 +671,8 @@ compute_plan() {
     [ "$SLOW_SAY" = "1 programs" ] && SLOW_SAY="1 program"
     NOTE="; slow set deferred to full: $SLOW_NAMES ($SLOW_SAY)"
   fi
-  [ "$RUNNER" != nextest ] && [ -n "$TEST_ARGS" ] && NOTE="$NOTE; cargo-nextest absent, tests run one program at a time"
-  [ "$RUNNER" = nextest ] && [ "$NEXTEST_V" != "$NEXTEST_PIN" ] && NOTE="$NOTE; cargo-nextest $NEXTEST_V, not the pinned $NEXTEST_PIN"
+  [ "$RUNNER" != nextest ] && [ -n "$TEST_ARGS" ] && NOTE="$NOTE; cargo-nextest absent, tests run one program at a time, and none that skips itself is named"
+  [ -z "$other" ] || NOTE="$NOTE; $other: a gate would refuse to run"
   [ "$BASE_BRANCH" != main ] && NOTE="$NOTE; base $BASE_BRANCH@$(git rev-parse --short "$BASE_TIP")"
   [ "$STALE_OK" -eq 1 ] && is_stale && NOTE="$NOTE; stale-ok: lacks $BASE_BRANCH's tip"
   # What is allowed and changes what a pass means.
@@ -651,10 +693,10 @@ compute_plan() {
     fmt) lint=fmt DUE=fmt ;;
     *) lint=none DUE="" ;;
   esac
-  DUE="$DUE test test-count test-crates"
+  DUE="$DUE build test test-count test-crates"
   [ "$RUNNER" != nextest ] || DUE="$DUE doctest"
   [ -z "$SCRIPT_TESTS" ] || DUE="$DUE script-tests script-count"
-  DUE="$DUE paths licences config tree"
+  DUE="$DUE paths licences config tree cache"
   # Nothing after this changes what the steps go by.
   readonly LINT TEST_ARGS SCRIPT_TESTS SLOW_FILTER SLOW_NAMES SLOW_SAY RUNNER RECHECK_OF DUE
   echo "== plan: $TIER | lint=$LINT | tests: $TEST_ARGS | files: ${SCRIPT_TESTS:-none}" >>"$LOG"
@@ -997,7 +1039,10 @@ cleanup() {
   fi
   stop_watch "$WATCH"
   # What a run that was stopped has built is the commit's too, if its tree is.
-  if [ -n "$BUILDING" ] && prove_tree end >/dev/null 2>&1; then : >"$BUILT"; elif [ -n "$BUILDING" ]; then distrust_tree; fi
+  if [ -n "$BUILDING" ] && ! prove_tree end >/dev/null 2>&1; then distrust_tree; elif [ -n "$BUILDING" ]; then
+    [ "$MAY" = nothing ] || cache "$MAY"
+    cache done
+  fi
   [ -z "$STEPS" ] || rm -rf "$STEPS"
   rm -f "$GATE_DIR/verdict.$$"
   if [ "$(cat "$LOCK/pid" 2>/dev/null || true)" = "$$" ]; then
@@ -1045,7 +1090,7 @@ clean_tmp
 # ---- a commit without main's tip cannot merge by fast-forward (D65).
 # Checked now, with the lock held, and not when the run joined the queue:
 # main may have moved while it waited.
-BASE_TIP="$(git rev-parse --verify --quiet "$BASE_BRANCH^{commit}" || echo "$BASE_TIP")"
+BASE_TIP="$(base_now || echo "$BASE_TIP")"
 
 # ---- a pass that has not reached main yet (see the head of this file)
 # When a file was last written, in seconds; fails when that cannot be read.
@@ -1091,7 +1136,7 @@ if [ "$STALE_OK" -eq 0 ] && PENDING="$(pending_pass)"; then
     WAITED=$((WAITED + 3))
     # Main's tip now, which ends the wait once the pass is merged or can no
     # longer be; the last one known when it cannot be read.
-    BASE_TIP="$(git rev-parse --verify --quiet "$BASE_BRANCH^{commit}" || echo "$BASE_TIP")"
+    BASE_TIP="$(base_now || echo "$BASE_TIP")"
   done
 fi
 
@@ -1110,12 +1155,19 @@ rm -f "$GATE_DIR/results/$SHA" "$GATE_DIR/proof/$SHA" 2>/dev/null || {
 }
 
 # ---- the commit, in the gate's own worktree
+# One that another clone made would give that clone's branches to all that asks
+# git from here on: it is made anew, as this repository's.
+WT_OF="$(repository "$WT")"
+if [ -e "$WT/.git" ] && [ -n "$WT_OF" ] && [ "$WT_OF" != "$REPO" ]; then
+  echo "gate: the worktree $WT is that of $WT_OF: made anew"
+  rm -rf "${WT:?}"
+fi
 if [ -e "$WT/.git" ]; then
   git -C "$WT" checkout -q --detach -f "$SHA"
 else
   git worktree prune
   git worktree add -q --detach "$WT" "$SHA"
-fi && git -C "$WT" clean -qffdx || { # -ff: a repository that a test left there too
+fi && git -C "$WT" clean -qffdx && [ "$(repository "$WT")" = "$REPO" ] || { # -ff: a repository that a test left there too
   echo "GATE FAIL $SHORT: could not check the commit out in $WT" >&2
   exit 1
 }
@@ -1154,7 +1206,11 @@ echo "gate: $SHORT, log $LOG"
 # any other new file is a difference too: cargo builds a new file in tests/, and
 # a check can read it, so the run was not one of the commit alone. At the end a
 # file must also be the one that was there at the start, not written again: the
-# steps may have seen something else in between.
+# steps may have seen something else in between. Times that can be set back do not
+# count: the system sets a file's ctime when it is written, moved, or given
+# another time. A file or a directory that was moved away for a while also shows in
+# the directory that holds it, which no step may change, but for what a .gitignore
+# names.
 prove_tree() {
   python3 -I - "$1" "$SHA" "$STEPS" <<'PYTREE'
 import hashlib, json, os, stat, subprocess, sys
@@ -1227,7 +1283,22 @@ for name, (mode, oid) in sorted(tree.items()):
         say(name, "other content")
     elif now != mode:
         say(name, "mode %s, not %s" % (now.decode(), mode.decode()))
-    stamps[os.fsdecode(name)] = [st.st_ino, st.st_size, st.st_mtime_ns]
+    stamps[os.fsdecode(name)] = [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+dirs = {b"."}
+for name in tree:
+    while b"/" in name:
+        name = name.rpartition(b"/")[0]
+        dirs.add(name)
+held = {}
+for name in sorted(dirs):
+    try:
+        st = os.lstat(name)
+    except OSError:  # its files are named above
+        continue
+    if not stat.S_ISDIR(st.st_mode):
+        say(name + b"/", "it is no directory")
+    held[os.fsdecode(name)] = [st.st_ino, st.st_mtime_ns, st.st_ctime_ns]
 
 git("read-tree", commit, env=own)
 record = steps + "/tree.start"
@@ -1235,10 +1306,10 @@ if when == "start":
     for name in names():
         say(name, "the commit has no such file")
     with open(record, "w") as f:
-        json.dump(stamps, f)
+        json.dump([stamps, held], f)
 else:
     with open(record) as f:
-        was = json.load(f)
+        was, had = json.load(f)
     for name in sorted(stamps):
         if was.get(name) != stamps[name] and name not in wrong:
             say(name, "it was written during the run")
@@ -1247,6 +1318,20 @@ else:
     new |= {n for n in names() if os.path.basename(n) == b".gitignore"}
     for name in sorted(new):
         say(name, "it appeared during the run, and no .gitignore of the commit names it")
+    # A directory that holds something the commit has not has changed for that: what
+    # a .gitignore names, or an empty directory, as nextest makes one.
+    ours = {}
+    for name in list(tree) + list(dirs - {b"."}):
+        ours.setdefault(os.path.dirname(name) or b".", set()).add(os.path.basename(name))
+    added = {os.fsdecode(d) for d in dirs if os.path.isdir(d) and set(os.listdir(d)) - ours.get(d, set()) - {b".git"}}
+    for name in sorted(held):
+        ino, mtime, ctime = had.get(name, (0, 0, 0))
+        if held[name] == [ino, mtime, ctime]:
+            continue
+        if name in added and held[name][0] == ino and held[name][1] != mtime:
+            continue
+        if not any(name == "." or w.startswith(name + "/") for w in wrong):
+            say(os.fsencode(name) + b"/", "something in it was made, moved or removed during the run")
 with open(steps + "/tree.wrong", "w") as f:
     more = len(wrong) - 5
     f.write(", ".join(wrong[:5]) + (" and %d more" % more if more > 0 else ""))
@@ -1317,7 +1402,114 @@ print("\n".join(p["name"] for p in json.load(sys.stdin)["packages"]))' 2>>"$LOG"
   rm -f "$BUILT"
 }
 own_builds || not_the_commit "could not clear the build cache in $CARGO_TARGET_DIR"
+
+# ---- nobody else builds in the build cache while the gate runs
+# The same trap, sprung in the middle of a run: after cargo has built the tests
+# and before the last of them has run, another build can put its programs in the
+# place of the commit's. cargo's own lock is free then. So what is in the cache is
+# noted at the end of each step, and the next step has to find it so:
+#   cache nothing   there is what was noted, no more and no less
+#   cache more      nothing that was noted has changed; there may be more
+#   cache any       after a step that builds, which held cargo's lock meanwhile
+#   cache done      as `nothing`, and the mark is written that all is a gate's
+# Each looks with cargo's locks in hand: when one is taken, someone builds there.
+# Not looked at: what the tests and nextest write (tmp/, nextest/) and cargo's
+# note of the compiler. The programs directly in debug/ are compared by content,
+# as macOS copies them there at each call of cargo.
+cache() { # nothing|more|any|done
+  [ ! -s "$STEPS/foreign" ] || return 0
+  python3 -I - "$1" "$CARGO_TARGET_DIR" "$STEPS/cache.json" "$BUILT" >"$STEPS/cache.out" 2>&1 <<'PYCACHE' ||
+import fcntl, glob, hashlib, json, os, sys
+
+may, top, record, mark = sys.argv[1:]
+locks = []
+for name in glob.glob(glob.escape(top) + "/*/.cargo*lock") + glob.glob(glob.escape(top) + "/*/*/.cargo*lock"):
+    f = open(name)
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another build runs in it")
+        sys.exit(1)
+    locks.append(f)
+
+now = {}
+
+
+def look(path, depth):
+    try:
+        entries = list(os.scandir(path))
+    except FileNotFoundError:
+        return
+    for e in entries:
+        if e.name.startswith(".cargo") and e.name.endswith("lock"):
+            continue
+        if depth == 0 and e.name in ("tmp", "nextest", ".rustc_info.json", os.path.basename(mark)):
+            continue
+        if e.is_dir(follow_symlinks=False):
+            look(e.path, depth + 1)
+            continue
+        st = e.stat(follow_symlinks=False)
+        seen = [st.st_ino, st.st_size, st.st_mtime_ns]
+        if depth == 1 and e.is_file(follow_symlinks=False):
+            h = hashlib.sha256()
+            with open(e.path, "rb") as f:
+                while part := f.read(1 << 20):
+                    h.update(part)
+            seen = h.hexdigest()
+        now[os.path.relpath(e.path, top)] = seen
+
+
+look(top, 0)
+if may != "any":
+    with open(record) as f:
+        was = json.load(f)
+    other = {n for n in was if now.get(n) != was[n]}
+    if may != "more":
+        other |= set(now) - set(was)
+    if other:
+        print("%d files there are not as the gate's own build left them, %s among them" % (len(other), min(other)))
+        sys.exit(1)
+with open(record + ".new", "w") as f:
+    json.dump(now, f)
+os.replace(record + ".new", record)
+if may == "done":
+    os.makedirs(top, exist_ok=True)
+    open(mark, "w").close()
+PYCACHE
+    { tail -n 1 "$STEPS/cache.out" | grep . || echo "it could not be looked at"; } >"$STEPS/foreign"
+  [ ! -s "$STEPS/cache.out" ] || { echo "== cache ($1):" && cat "$STEPS/cache.out"; } >>"$LOG"
+}
+MAY=nothing # what the step that runs may do there
+# A step that calls cargo. What it left is noted as soon as cargo has ended, still
+# in the step: another build may have been waiting for the lock. When cargo itself
+# had to wait, another build had it, and what that one left is not told apart from
+# cargo's own.
+cargo_step() { # nothing|more|any, NAME, COMMAND...
+  local rc
+  cache nothing
+  MAY="$1"
+  shift
+  step "$@"
+  rc=$?
+  MAY=nothing
+  if [ ! -s "$STEPS/foreign" ] && grep -q '^ *Blocking waiting for file lock on .*directory' "$STEPS/$1.out" 2>/dev/null; then
+    echo "another build ran in it when the step $1 began" >"$STEPS/foreign"
+  fi
+  return "$rc"
+}
+then_note() { # nothing|more|any, COMMAND...
+  local rc may="$1" told=""
+  shift
+  # Told to stop, it stays until the command has ended: the guard waits for the
+  # step's first process, and a runner of tests needs that time to end them.
+  trap 'told=1' INT TERM HUP
+  "$@"
+  rc=$?
+  [ -n "$told" ] || cache "$may"
+  return "$rc"
+}
 BUILDING=1
+cache any
 
 # ---- stop the run, rather than fill the disk
 (
@@ -1345,7 +1537,10 @@ step() {
     doctest) DOCTEST_RAN=" $* " ;;
   esac
   # The runner of the script tests gives its files ten seconds and then five.
-  run 0 20 "$@" >"$out" 2>&1
+  case "$1" in
+    cargo) run 0 20 then_note "$MAY" "$@" >"$out" 2>&1 ;;
+    *) run 0 20 "$@" >"$out" 2>&1 ;;
+  esac
   rc=$?
   cat "$out" >>"$LOG"
   : >"$out.logged"
@@ -1376,11 +1571,11 @@ run_script_tests() {
   # clean_tmp removes what a stopped file leaves there, with the lock still held.
   export TMPDIR="$CARGO_TARGET_DIR/tmp"
   mkdir -p "$TMPDIR"
-  # A test that builds in a target directory of its own must not build in here.
-  unset CARGO_BUILD_BUILD_DIR
+  # A test that builds must not build in the gate's cache.
+  unset CARGO_BUILD_BUILD_DIR CARGO_TARGET_DIR
   # exec: the step's first process, which the guard waits for, is the runner.
   exec python3 -I - "$$" "$SCRIPT_S" "$SCRIPT_JOBS" "$STEPS/script-files" "$@" <<'PYSCRIPTS'
-import os, signal, subprocess, sys, tempfile, time
+import os, re, signal, subprocess, sys, tempfile, time
 
 os.setpgid(0, 0)
 # The gate's id comes from the gate: one killed before this line is not the
@@ -1435,6 +1630,9 @@ outs = [tempfile.TemporaryFile() for _ in files]
 codes = [tempfile.TemporaryFile() for _ in files]  # written by the file's shell
 running, start, ended = {}, {}, {}  # by the file's number; ended: how, and after how long
 shown = 0
+# How a script test says that it left a check out, and unittest: how many tests.
+SKIPS = re.compile(r"skip(?:ped|ping)?:? |(?:OK|FAILED) \((?:.*, )?skipped=(\d+)", re.I)
+skips = []
 
 
 def show(last):
@@ -1446,6 +1644,10 @@ def show(last):
         text = outs[shown].read()
         say(text if not text or text.endswith(b"\n") else text + b"\n")
         say("--- %s: %s (%d s)" % (files[shown], *ended.get(shown, ("not run", 0))))
+        for line in text.decode(errors="replace").splitlines():
+            m = SKIPS.match(line)
+            if m:
+                skips.append("%s %s: %s\n" % (m[1] or 1, files[shown], line))
         shown += 1
 
 
@@ -1484,6 +1686,8 @@ finally:
 with open(report, "w") as out:
     for i, f in enumerate(files):
         out.write("%s %s\n" % (ended.get(i, ("not run",))[0], f))
+with open(report + ".skips", "w") as out:
+    out.writelines(skips)
 failed = [f for i, f in enumerate(files) if ended.get(i, ("",))[0] != "exit 0"]
 say("--- %d files, %d at a time, %d s" % (len(files), jobs, time.monotonic() - began))
 if failed:
@@ -1703,29 +1907,39 @@ fi
 
 CLIPPY_OK=1
 if [ "$LINT" = 1 ] || [ "$LINT" = fmt ]; then
-  step fmt cargo fmt --all --check
+  cargo_step nothing fmt cargo fmt --all --check
 fi
 if [ "$LINT" = 1 ]; then
-  step clippy cargo clippy --workspace --locked --all-targets -- -D warnings || CLIPPY_OK=0
+  cargo_step any clippy cargo clippy --workspace --locked --all-targets -- -D warnings || CLIPPY_OK=0
 fi
 if [ -n "$TEST_ARGS" ]; then
   # Whatever the commit's configuration says: of a test that passed nothing is
   # shown, and of one that failed before the Summary; no test is left out, and
-  # one that failed once has failed. The user's configuration is not read.
+  # one that failed once has failed. The user's configuration is not read. What a
+  # test that passed said is in nextest's report, for the tests that skip themselves.
   SAY="--success-output never --failure-output immediate $NEXTEST_ALL --retries 0"
+  if ! python3 -I -c 'import json, sys
+print("[profile.default.junit]\npath = %s\nstore-success-output = true" % json.dumps(sys.argv[1]))' "$STEPS/junit.xml" >"$STEPS/nextest.toml"; then
+    echo "gate: $STEPS/nextest.toml could not be written" >&2
+  fi
+  # Built first and by itself, so that from here on nothing in the build cache has
+  # a reason to change. (nextest builds with this very command.)
+  # shellcheck disable=SC2086
+  [ "$CLIPPY_OK" -ne 1 ] || cargo_step any build cargo test --no-run $TEST_ARGS --locked
   if [ "$CLIPPY_OK" -eq 1 ] && [ "$RUNNER" = nextest ]; then
     # shellcheck disable=SC2086
     if [ -n "$SLOW_FILTER" ]; then
-      step test cargo nextest run $TEST_ARGS $SAY --locked --no-fail-fast --no-tests=pass -E "not ($SLOW_FILTER)"
+      cargo_step nothing test cargo nextest run $TEST_ARGS $SAY --tool-config-file "gate:$STEPS/nextest.toml" --locked --no-fail-fast --no-tests=pass -E "not ($SLOW_FILTER)"
     else
-      step test cargo nextest run $TEST_ARGS $SAY --locked --no-fail-fast --no-tests=pass
+      cargo_step nothing test cargo nextest run $TEST_ARGS $SAY --tool-config-file "gate:$STEPS/nextest.toml" --locked --no-fail-fast --no-tests=pass
     fi
     # nextest does not run doctests.
     # shellcheck disable=SC2086
-    step doctest cargo test --doc $TEST_ARGS --locked --no-fail-fast
+    cargo_step more doctest cargo test --doc $TEST_ARGS --locked --no-fail-fast
   elif [ "$CLIPPY_OK" -eq 1 ]; then
     # shellcheck disable=SC2086
-    step test cargo test $TEST_ARGS --locked --no-fail-fast
+    # (more: this one builds what the doctests need, as it runs them too.)
+    cargo_step more test cargo test $TEST_ARGS --locked --no-fail-fast
   else
     echo "  skip  test (clippy failed)"
   fi
@@ -1774,14 +1988,26 @@ step licences python3 -I scripts/third-party-licenses.py --check
 # Reads the output of the two test steps alone, each from its own file. What
 # another step prints cannot get there. Of what is in them, a program's own
 # last word counts: nextest's Summary and cargo's `test result:` of each test
-# program come after all that its tests print. (Under cargo test alone a test
-# that writes cargo's `Running` line too can still raise the number that is
-# shown; then a test did run.) When nextest never prints its summary, its last
-# progress counter still tells us how many tests finished.
-# Succeeds when the test step says how many tests it ran, and that is not none.
+# program come after all that its tests print. When nextest never prints its
+# summary, its last progress counter still tells us how many tests finished.
+#
+# A test that ends its program, as by exit(0), takes the tests after it along, and
+# cargo sees a program that ended well. So under cargo test, and for the doctests,
+# each program must say of as many tests how they ended as it said it would run.
+# Under nextest each test is a program of its own; the report must have as many
+# tests as the Summary says ran, and the Summary as many as were to start, and one
+# that passed must have come to the end of its program.
+#
+# The tests that passed because they left themselves out, for want of a tool or a
+# variable, are found by what they say, and go to $STEPS/skipped, a line for each,
+# with those of the script tests.
+#
+# Succeeds when the test step says how many tests it ran, that is not none, and
+# all of the above holds.
 count_tests() {
   python3 -I - "$RUNNER" "$STEPS" "$SLOW_SAY" "$DEFERRED" <<'PYCOUNTS'
 import re, sys
+import xml.etree.ElementTree as xml
 
 passed = failed = skipped = 0
 completed = 0
@@ -1790,6 +2016,7 @@ scheduled = None
 nextest = sys.argv[1] == "nextest"
 summary = None
 cargo_result = False
+wrong = []  # why the numbers prove nothing
 
 
 def lines(name):
@@ -1800,16 +2027,43 @@ def lines(name):
         pass
 
 
-def cargo(name):  # the numbers of the last result line of each program
-    last, results = None, []
+def cargo(name):  # the numbers of each run of tests of each program
+    runs = []  # [program, tests it was to run, the numbers of its last result line]
     for line in lines(name):
-        if re.match(r" +(Running|Doc-tests) ", line):
-            results.append(last)
-            last = None
-        m = re.match(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", line)
-        if m:
-            last = [int(n) for n in m.groups()]
-    return [r for r in results + [last] if r]
+        if m := re.match(r" +(?:Running|Doc-tests) (.*)", line):
+            runs.append([m[1].strip(), None, None])
+        elif runs and (m := re.match(r"running (\d+) tests?$", line)):
+            if runs[-1][1] is not None:  # the doctests of a crate can be two runs
+                runs.append([runs[-1][0], None, None])
+            runs[-1][1:] = int(m[1]), None
+        elif runs and (m := re.match(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured", line)):
+            runs[-1][2] = [int(n) for n in m.groups()]
+    for program, wanted, result in runs:
+        if wanted is None or result is None or sum(result) != wanted:
+            wrong.append("%s ended before its last test, or does not say what it ran" % program)
+    return [r[2][:3] for r in runs if r[2]]
+
+
+# How the tests of this repository say that they left themselves out.
+SKIP = re.compile(r"\s*(skip|skipped|skipping) ?:|.*: .*\bskipped$|.*; skipping$|.* is not run:|.*\bNOT CHECKED\b", re.I)
+left_out = []
+
+
+def report():  # of nextest: the number of tests in it
+    count = 0
+    for suite in xml.parse(sys.argv[2] + "/junit.xml").getroot().iter("testsuite"):
+        for case in suite.iter("testcase"):
+            count += 1
+            if case.find("failure") is not None or case.find("error") is not None:
+                continue
+            name = "%s %s" % (suite.get("name"), case.get("name"))
+            out, err = ((case.findtext(k) or "").splitlines() for k in ("system-out", "system-err"))
+            if not any(l.startswith("test result: ok. 1 passed; ") for l in out):
+                wrong.append("%s passed, but its program ended before the test did" % name)
+            said = [l.strip() for l in out + err if SKIP.match(l)]
+            if said:
+                left_out.append("%s: %s" % (name, said[0]))
+    return count
 
 
 for name in ("doctest",) if nextest else ("test", "doctest"):
@@ -1836,7 +2090,21 @@ for n, word in re.findall(r"(\d+) (passed|failed|timed out|exec failed|skipped)"
         skipped += int(n)
     else:
         failed += int(n)
+if summary and ran:
+    whole = re.match(r" +Summary \[[^\]]*\] +(\d+) tests? run: ", summary)
+    try:
+        reported = report()
+    except (OSError, xml.ParseError) as e:
+        wrong.append("nextest's report cannot be read: %s" % e)
+    else:
+        if not whole or not int(whole[1]) == scheduled == reported:
+            wrong.append("nextest was to run %s tests, says %s, and reports %d"
+                         % (scheduled, whole[1] if whole else "that it stopped early", reported))
+with open(sys.argv[2] + "/skipped", "w") as f:
+    f.writelines(l + "\n" for l in left_out)
 
+for w in wrong[:20]:
+    print("  no proof: " + w)
 if nextest and not summary:
     progress = f"{completed} of {scheduled} tests finished" if scheduled is not None else "test count unknown"
     say = f"  tests: nextest stopped before its summary ({progress})"
@@ -1855,10 +2123,22 @@ if programs and tests and tests != "tests not counted":
 elif programs:
     say += "; deferred to the full gate and not counted here: %s (tests not counted)" % programs
 print(say)
-sys.exit(0 if ran and (summary or not nextest) else 1)
+sys.exit(0 if ran and not wrong and (summary or not nextest) else 1)
 PYCOUNTS
 }
 COUNTS="$(count_tests)" && GOOD="$GOOD test-count"
+
+# What passed and checked nothing, or not all: said above the verdict, each by its
+# name, and counted in it.
+SKIPPED=""
+if [ -s "$STEPS/skipped" ] || [ -s "$STEPS/script-files.skips" ]; then
+  n="$(cat "$STEPS/skipped" 2>/dev/null | grep -c .)"
+  m="$(awk '{ n += $1 } END { print n + 0 }' "$STEPS/script-files.skips" 2>/dev/null)"
+  SKIPPED="skipped themselves: ${n:-0} tests, ${m:-0} checks of the script tests"
+  TIER="$TIER; $SKIPPED"
+  PROOF_ALLOWED="${PROOF_ALLOWED:+$PROOF_ALLOWED, }$SKIPPED"
+  { echo "== $SKIPPED" && cat "$STEPS/skipped" "$STEPS/script-files.skips"; } >>"$LOG" 2>/dev/null
+fi
 
 # Every planned crate is in the commands that ran, and nothing was filtered out
 # but what the plan defers.
@@ -1867,7 +2147,7 @@ crates_ran() {
   [ -z "$SLOW_FILTER" ] || filter="-E not ($SLOW_FILTER) "
   case "$RUNNER" in
     nextest)
-      [ "$TEST_RAN" = " cargo nextest run $TEST_ARGS $SAY --locked --no-fail-fast --no-tests=pass $filter" ] &&
+      [ "$TEST_RAN" = " cargo nextest run $TEST_ARGS $SAY --tool-config-file gate:$STEPS/nextest.toml --locked --no-fail-fast --no-tests=pass $filter" ] &&
         [ "$DOCTEST_RAN" = " cargo test --doc $TEST_ARGS --locked --no-fail-fast " ]
       ;;
     *) [ "$TEST_RAN" = " cargo test $TEST_ARGS --locked --no-fail-fast " ] ;;
@@ -1875,10 +2155,11 @@ crates_ran() {
 }
 crates_ran && GOOD="$GOOD test-crates"
 
-# The last thing before the verdict: what the steps saw was the commit.
+# The last thing before the verdict: what the steps saw was the commit, and what
+# they ran was built from it.
 if prove_tree end >"$STEPS/tree.out" 2>&1; then
   GOOD="$GOOD tree"
-  : >"$BUILT"
+  cache done
 elif distrust_tree; [ ! -e "$LOW" ]; then
   FAILED="$FAILED tree"
   TIER="$TIER; not the commit's: $(cat "$STEPS/tree.wrong" 2>/dev/null || echo "not known, it could not be compared")"
@@ -1886,6 +2167,11 @@ elif distrust_tree; [ ! -e "$LOW" ]; then
   grep '^  ' "$STEPS/tree.out"
 fi
 BUILDING=""
+if [ ! -e "$STEPS/foreign" ]; then GOOD="$GOOD cache"; elif [ ! -e "$LOW" ]; then
+  FAILED="$FAILED cache"
+  TIER="$TIER; the build cache is not known to be the gate's own: $(cat "$STEPS/foreign")"
+  echo "  FAIL  cache"
+fi
 { echo "== tree:" && cat "$STEPS/tree.out"; } >>"$LOG"
 
 MISSING=""
@@ -1907,7 +2193,7 @@ else
   RC=0
   PASS_STALE=0
   if [ "$STALE_OK" -eq 1 ] && is_stale; then PASS_STALE=1; fi
-  NOW_TIP="$(git rev-parse --verify --quiet "$BASE_BRANCH^{commit}" || true)"
+  NOW_TIP="$(base_now || true)"
   if [ -n "$NOW_TIP" ] && [ "$NOW_TIP" != "$BASE_TIP" ] &&
     ! git merge-base --is-ancestor "$NOW_TIP" "$SHA" &&
     ! git merge-base --is-ancestor "$SHA" "$NOW_TIP"; then
@@ -1943,13 +2229,18 @@ if [ "$RC" -eq 0 ]; then
     full:*)
       if [ "$BASE_BRANCH" = main ] && [ "$PASS_STALE" -eq 0 ] &&
         git merge-base --is-ancestor "$BASE_TIP" "$SHA"; then
-        echo "$(date +%s) $SHORT, $(date '+%Y-%m-%d %H:%M')" >"$GATE_DIR/last-full"
+        printf '%s %s, %s\nrepository=%s\n' "$(date +%s)" "$SHORT" "$(date '+%Y-%m-%d %H:%M')" "$REPO" >"$GATE_DIR/last-full"
       fi
       ;;
   esac
 fi
 
 [ -z "$COUNTS" ] || printf '%s\n' "$COUNTS"
+[ -z "$SKIPPED" ] || {
+  echo "  passed, but skipped themselves or a part:"
+  cat "$STEPS/skipped" 2>/dev/null | sed 's/^/    /'
+  sed 's/^[0-9]* /    /' "$STEPS/script-files.skips" 2>/dev/null
+}
 cat "$STEPS/test.out" "$STEPS/doctest.out" 2>/dev/null |
   grep -E '^test .* FAILED$|^ +(FAIL|TIMEOUT|SIGABRT|SIGSEGV) \[' | sort -u | head -20 | sed 's/^ */  /'
 echo "$VERDICT"
@@ -1962,3 +2253,4 @@ echo "$VERDICT"
 ) </dev/null >/dev/null 2>&1 &
 disown 2>/dev/null || true
 exit "$RC"
+}

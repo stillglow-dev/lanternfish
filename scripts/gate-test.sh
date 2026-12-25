@@ -247,7 +247,10 @@ printf '#!/usr/bin/env bash\nexit 0\n' >scripts/a-test.sh
 cargo generate-lockfile --offline 2>"$TMP/out" || { cat "$TMP/out"; exit 1; }
 git add . && git commit -q -m base
 bash "$GATE" --status >/dev/null # makes the gate directory
-echo "$(date +%s) a full pass, for the test" >"$LF_GATE_DIR/last-full"
+full_pass() { # SECONDS ago, [the repository it is of]: a full pass is on record
+  printf '%s a full pass, for the test\nrepository=%s\n' "$(($(date +%s) - $1))" "${2-$(cd "$TMP/ws/.git" && pwd -P)}" >"$LF_GATE_DIR/last-full"
+}
+full_pass 0
 
 plan() { bash "$GATE" --plan "${1:-HEAD}" 2>&1; }
 has() { # name, output, pattern
@@ -327,9 +330,9 @@ for v in "" "soon a full pass"; do
   out="$(plan)"
   check "a record of the last full pass that holds '$v' is none" 0 $? "$out" "^gate: full: no full pass is recorded on this machine"
 done
-echo "$(($(date +%s) - 86400)) a day ago" >"$LF_GATE_DIR/last-full"
+full_pass 86400
 has "a full pass of a day ago is too old for a scoped run" "$(plan)" "^gate: full: the last full pass is more than 24 hours old"
-echo "$(($(date +%s) - 86000)) less than a day ago" >"$LF_GATE_DIR/last-full"
+full_pass 86000
 has "... and a younger one is not" "$(plan)" "^gate: scoped: "
 echo "$kept" >"$LF_GATE_DIR/last-full"
 git checkout -q -b samefiles main
@@ -625,7 +628,7 @@ TOML
   git checkout -q stalelock -- crates && git commit -q -m stalelock2
   printf '%s\n' 'cargo() { [ "$1 $2" = "clippy --workspace" ] || command cargo "$@"; }' 'source "$1" --full HEAD' >"$TMP/nolint.sh"
   bash "$TMP/nolint.sh" "$GATE" >"$TMP/out" 2>&1
-  check "... the tests and the doctests fail too" 1 $? "$(cat "$TMP/out")" "^GATE FAIL [0-9a-f]*: test doctest "
+  check "... the tests and the doctests fail too" 1 $? "$(cat "$TMP/out")" "^GATE FAIL [0-9a-f]*: build test doctest "
 
   # Another checkout is built in the gate's target directory after the gate's own
   # checkout: there the test passes, in the commit it fails.

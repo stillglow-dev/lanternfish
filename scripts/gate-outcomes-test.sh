@@ -43,7 +43,7 @@ git checkout -qb lane
 echo '// fix' > crates/lanternfish-daemon/src/other.rs
 git add . && git commit -qm change
 mkdir -p "$LF_GATE_DIR"
-echo "$(date +%s) test" > "$LF_GATE_DIR/last-full"
+printf '%s test\nrepository=%s\n' "$(date +%s)" "$(cd "$tmp/repo/.git" && pwd -P)" > "$LF_GATE_DIR/last-full"
 
 # Shell commands run inside the gate as normal, except the cargo runner.
 cat > "$tmp/runner" <<'MOCK'
@@ -59,6 +59,9 @@ cargo() {
         return 1
       fi
       echo '     Summary [   0.310s] 8 tests run: 8 passed'
+      python3 -I -c 'print("<a><testsuite name=\"toy\">" + "".join(
+        "<testcase name=\"t%d\"><system-out>test result: ok. 1 passed; 0 failed;</system-out></testcase>" % i
+        for i in range(8)) + "</testsuite></a>")' >"$STEPS/junit.xml"
       ;;
     "nextest list")
       if [ "$SCENARIO" = partial_listing ]; then
@@ -75,7 +78,7 @@ root = pathlib.Path(sys.argv[1])
 time.sleep(25)
 (root / "listing-finished").touch()' "$LF_GATE_DIR"
       ;;
-    "test --doc") echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured' ;;
+    "test --doc") printf '   Doc-tests toy\nrunning 1 test\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\n' ;;
     *) return 0 ;;
   esac
 }

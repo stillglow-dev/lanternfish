@@ -22,11 +22,11 @@ set -uo pipefail
 # The parts have nothing in common and mostly wait, so without an argument they
 # run side by side, each as a run of this script of its own (--part NAME), and
 # their output follows one after another.
-PARTS="proof limits stop deep faults config tree"
+PARTS="proof found limits stop deep faults config tree"
 PART=""
 case "${1:-} ${2:-}" in
   " ") ;;
-  "--part proof" | "--part limits" | "--part stop" | "--part deep" | "--part faults" | "--part config" | "--part tree") PART="$2" ;;
+  "--part proof" | "--part found" | "--part limits" | "--part stop" | "--part deep" | "--part faults" | "--part config" | "--part tree") PART="$2" ;;
   *) echo "usage: gate-scripts-test.sh [--part ${PARTS// /|}]" >&2; exit 2 ;;
 esac
 GATE="$(cd "$(dirname "$0")" && pwd)/gate.sh"
@@ -137,6 +137,8 @@ if os.environ["MODE"] == "meet":
         time.sleep(0.05)
     time.sleep(1)
 print("a: last line", file=sys.stderr)
+if os.environ["MODE"] == "skips":
+    print("OK (skipped=2)")
 PY
 cat >ops/x/b-test.sh <<'SH'
 echo b >>"$REC/ran"
@@ -223,6 +225,7 @@ if [ "$MODE" = count ]; then
   sleep 0.3
   rm "$REC/in.$$"
 fi
+[ "$MODE" != skips ] || { echo "skip the other half: no such tool"; echo "ok   skipped: not one of them"; }
 if [ "$MODE" = late ]; then
   # Ends well, but only while the runner is busy stopping b.
   until [ -e "$REC/told" ]; do sleep 0.1; done
@@ -297,9 +300,30 @@ with open(sys.argv[1], "w") as f:
 time.sleep(600)
 PY
 cat >"$TMP/runner" <<'MOCK'
+ran() { # N [FAILED]: nextest runs N tests, and reports them
+  echo "    Starting $1 tests across 2 binaries"
+  report "$1" "${2:-0}" >"$STEPS/junit.xml"
+}
+report() { # N FAILED [what the first one says]
+  local i
+  echo '<testsuites><testsuite name="toy::a">'
+  for i in $(command seq 1 "$1"); do
+    echo "<testcase name=\"t$i\">$([ "$i" -gt "$2" ] || echo '<failure/>')<system-out>"
+    [ "$i" != 1 ] || echo "${3:-}"
+    echo "test result: ok. 1 passed; 0 failed;</system-out></testcase>"
+  done
+  echo '</testsuite></testsuites>'
+}
+program() { # NAME P F I: what cargo test shows of a program
+  echo "     Running $1 (target/debug/deps/a-1)"
+  echo "running $(($2 + $3 + $4)) tests"
+  [ "$MODE" != cargoloud ] || echo 'test result: ok. 99 passed; 0 failed; 0 ignored; 0 measured'
+  echo "test result: ok. $2 passed; $3 failed; $4 ignored; 0 measured"
+}
 cargo() {
   case "$1 $2" in
-    "nextest --version") case "$MODE" in cargo* | imitate_cargo) false ;; esac && echo 'cargo-nextest 0.9.152' ;;
+    "nextest --version")
+      case "$MODE" in cargo* | imitate_cargo) false ;; esac && echo "cargo-nextest ${TOY_NEXTEST-0.9.152 (26ebeda79 2026-11-13)}" ;;
     "clippy --workspace")
       [ "${DEEP_IN:-}" != clippy ] || python3 -I "$TMP/deep.py"
       [ "$MODE" != tty ] || { command cat /dev/tty; return; }
@@ -307,6 +331,7 @@ cargo() {
       [ -z "$(command cat)" ] || { echo "clippy: reads what the gate was given to read"; return 1; }
       command env >"$REC/step.env"
       declare -F >"$REC/step.functions"
+      [ "$MODE" != where ] || (cd "$(command git rev-parse --git-common-dir)" && pwd -P) >"$REC/repository"
       # What a step can do to the tree; its working directory is the worktree.
       case "$MODE" in
         tree_edit) echo '# more' >>eval/test_a.py ;;
@@ -318,6 +343,16 @@ cargo() {
           command cp -p eval/test_a.py "$REC/was" && sed 's/first line/FIRST line/' "$REC/was" >eval/test_a.py &&
             touch -r "$REC/was" eval/test_a.py ;;
         tree_back) command cp eval/test_a.py "$REC/was" && echo x >eval/test_a.py && command cp "$REC/was" eval/test_a.py ;;
+        tree_moved) # away and back, with the time that it had; another in its place meanwhile
+          command mv eval/test_a.py "$REC/was" && echo x >eval/test_a.py && command mv "$REC/was" eval/test_a.py ;;
+        tree_moved_dir)
+          command mv eval "$REC/was" && command cp -R "$REC/was" eval && echo x >eval/test_a.py && rm -r eval && command mv "$REC/was" eval ;;
+        tree_touched) # written in place and written back, with the time that it had
+          command cp -p eval/test_a.py "$REC/was" && echo x >eval/test_a.py && command cat "$REC/was" >eval/test_a.py &&
+            touch -r "$REC/was" eval/test_a.py ;;
+        tree_came) echo x >eval/new.py && rm eval/new.py ;;
+        tree_link_dir) command mv eval "$REC/was" && ln -s "$REC/was" eval ;;
+        tree_ignored_dir) echo x >eval/x.o ;;
         tree_mode) chmod +x eval/test_a.py ;;
         tree_gone) rm eval/note.txt ;;
         tree_link) rm eval/note.txt && ln -s nowhere eval/note.txt ;;
@@ -346,28 +381,42 @@ cargo() {
       [ "${DEEP_IN:-}" != test ] || python3 -I "$TMP/deep.py"
       [ "$MODE" != late_words ] || command sleep 1
       case "$MODE" in
-        none | imitate | late_words) echo '     Summary [   0.000s] 0 tests run: 0 passed' ;;
+        none | imitate | late_words) ran 0; echo '     Summary [   0.000s] 0 tests run: 0 passed' ;;
         silent) ;;
         loud) # a test that fails and prints a Summary, before the true one
+          ran 8 1
           echo '     Summary [   0.310s] 99 tests run: 99 passed'
           echo '     Summary [   0.310s] 8 tests run: 7 passed, 1 failed'
           return 100
           ;;
-        *) echo '     Summary [   0.310s] 8 tests run: 8 passed' ;;
+        short_summary) ran 8; echo '     Summary [   0.310s] 7 tests run: 7 passed' ;;
+        early_summary) ran 8; echo '     Summary [   0.310s] 7/8 tests run: 7 passed' ;;
+        short_report) ran 8; report 7 0 >"$STEPS/junit.xml"; echo '     Summary [   0.310s] 8 tests run: 8 passed' ;;
+        no_report) ran 8; command rm "$STEPS/junit.xml"; echo '     Summary [   0.310s] 8 tests run: 8 passed' ;;
+        exits) ran 8; sed 's/^test result: ok.*;</</' "$STEPS/junit.xml" >"$REC/junit" && command cp "$REC/junit" "$STEPS/junit.xml"
+          echo '     Summary [   0.310s] 8 tests run: 8 passed' ;;
+        skips) ran 8; report 8 0 'skipped: set LANTERNFISH_X to run this' >"$STEPS/junit.xml"
+          echo '     Summary [   0.310s] 8 tests run: 8 passed' ;;
+        *) ran 8; echo '     Summary [   0.310s] 8 tests run: 8 passed' ;;
       esac
       case "$MODE" in # the runner's last word, from another step
         idle) echo '--- 5 files, 2 at a time, 0 s' ;;
       esac
       ;;
     "test --workspace")
-      echo '     Running tests/a.rs (target/debug/deps/a-1)'
-      [ "$MODE" != cargoloud ] || echo 'test result: ok. 99 passed; 0 failed; 0 ignored; 0 measured'
       case "$MODE" in
-        cargoloud) echo 'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured' ;;
-        *) echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured' ;;
+        cargoloud) program tests/a.rs 2 0 1 ;;
+        cargoexit) program tests/a.rs 2 0 1; program tests/b.rs 3 0 0 | sed '$d'; program tests/c.rs 1 0 0 ;;
+        cargofew) program tests/a.rs 2 0 1; program tests/b.rs 3 0 0 | sed 's/3 passed/1 passed/' ;;
+        cargomute) program tests/a.rs 2 0 1; program tests/b.rs 3 0 0 | sed -n 1p ;;
+        *) program tests/a.rs 0 0 0 ;;
       esac
       ;;
-    "test --doc") echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured' ;;
+    "test --doc")
+      echo '   Doc-tests a'
+      echo 'running 1 test'
+      [ "$MODE" = docexit ] || echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured'
+      ;;
   esac
 }
 # The gate's runner of the script tests.
@@ -527,6 +576,12 @@ await() { # FILE: waits until it holds something
   done
 }
 
+no_outcome() { # MODE, what is missing
+  gate "$1"
+  truth "steps in the mode $1: GATE FAIL names $2" \
+    "$([ "$rc" = 1 ] && grep -q "^GATE FAIL [0-9a-f]*: no good outcome on record for $2 \[full: " <<<"$out" && ! grep -q '^GATE PASS' <<<"$out"; echo $?)" "exit $rc, $out"
+}
+
 part_proof() {
   # ---- no pass without a whole plan
   gate pass # makes the gate directory
@@ -550,11 +605,6 @@ part_proof() {
 
   # ---- no pass without a good outcome of each step, and a step that ran nothing
   # has none
-  no_outcome() { # MODE, what is missing
-    gate "$1"
-    truth "steps in the mode $1: GATE FAIL names $2" \
-      "$([ "$rc" = 1 ] && grep -q "^GATE FAIL [0-9a-f]*: no good outcome on record for $2 \[full: " <<<"$out" && ! grep -q '^GATE PASS' <<<"$out"; echo $?)" "exit $rc, $out"
-  }
   no_outcome none test-count
   no_outcome silent test-count
   no_outcome cargonone test-count
@@ -588,15 +638,16 @@ part_proof() {
     no_outcome "${4:-pass}" "$3"
     GATE="$real"
   }
-  left_out() { faulty "no step $1" "s/^\( *\)step $1 /\1: /" "$2"; }
+  left_out() { faulty "no step $1" "s/cargo_step [a-z]* $1 /: /; s/^\( *\)step $1 /\1: /" "$2"; }
   for s in fmt clippy paths licences config; do left_out "$s" "$s"; done
+  left_out build build
   left_out doctest "test-crates doctest"
   left_out test "test test-count test-crates"
   left_out script-tests "script-tests script-count"
-  faulty "one crate for the workspace" '/step test cargo nextest/s/\$TEST_ARGS/-p lanternfish-core/' test-crates
-  faulty "one crate for the doctests" '/step doctest cargo/s/\$TEST_ARGS/-p lanternfish-core/' test-crates
-  faulty "one crate and no nextest" '/step test cargo test/s/\$TEST_ARGS/-p lanternfish-core/' "test-count test-crates" cargoloud
-  faulty "a filter that the plan does not know" '/step test cargo nextest/s/\$SAY/$SAY -E x/' test-crates
+  faulty "one crate for the workspace" '/cargo_step nothing test/s/\$TEST_ARGS/-p lanternfish-core/' test-crates
+  faulty "one crate for the doctests" '/cargo_step more doctest/s/\$TEST_ARGS/-p lanternfish-core/' test-crates
+  faulty "one crate and no nextest" '/cargo_step more test/s/\$TEST_ARGS/-p lanternfish-core/' "test-count test-crates" cargoloud
+  faulty "a filter that the plan does not know" '/cargo_step nothing test/s/\$SAY/$SAY -E x/' test-crates
 
   # ---- a verdict that cannot be stored is no pass
   HEAD="$(git rev-parse HEAD)"
@@ -708,6 +759,61 @@ os.execvp(sys.argv[1], sys.argv[1:])')
   gate pass
   truth "SIGCHLD ignored, no file fails: GATE PASS" "$([ "$rc" = 0 ] && grep -q '^GATE PASS ' <<<"$out"; echo $?)" "$out"
   START=(env)
+}
+
+part_found() {
+  local head f v
+  # ---- a program that ends before its last test
+  for v in cargoexit cargofew cargomute docexit; do no_outcome "$v" test-count; done
+  truth "... and the gate names the program" "$(grep -q '^  no proof: a ended before its last test' <<<"$out"; echo $?)" "$out"
+  gate cargoexit
+  truth "... with cargo test too, and no other" "$([ "$(grep '^  no proof: ' <<<"$out")" = \
+    "  no proof: tests/b.rs (target/debug/deps/a-1) ended before its last test, or does not say what it ran" ]; echo $?)" "$out"
+  # ---- nextest: the Summary, the report and the tests that were to start agree
+  for v in short_summary early_summary short_report no_report exits; do no_outcome "$v" test-count; done
+
+  # ---- another nextest than the pinned one
+  for v in "0.9.154 (9849ad241 2026-12-14)" 0.9.152-rc.1 0.9.15 0.9.1520 ""; do
+    TOY_NEXTEST="$v " gate pass
+    truth "a cargo-nextest that says '$v': GATE FAIL names the pinned one, and nothing runs" \
+      "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: cargo-nextest is not the pinned 0.9.152 but ' <<<"$out" &&
+        ! grep -q '^GATE PASS' <<<"$out" && [ ! -e "$REC/nextest" ] && [ ! -e "$REC/ran" ]; echo $?)" "$out"
+  done
+
+  # ---- tests that skip themselves
+  gate skips
+  truth "tests that pass and skipped themselves are counted in the verdict" \
+    "$([ "$rc" = 0 ] && grep -q '^GATE PASS [0-9a-f]* \[full: --full was given; skipped themselves: 1 tests, 5 checks of the script tests\] (' <<<"$out"; echo $?)" "$out"
+  truth "... and named above it" "$([ "$(sed -n '/^  passed, but skipped/,/^GATE PASS/p' <<<"$out" | sed '$d')" = "  passed, but skipped themselves or a part:
+    toy::a t1: skipped: set LANTERNFISH_X to run this
+    eval/test_a.py: OK (skipped=2)
+    scripts/c-test.sh: skip the other half: no such tool
+    scripts/d-test.sh: skip the other half: no such tool
+    scripts/e-test.sh: skip the other half: no such tool" ]; echo $?)" "$out"
+  truth "... and are in the record beside the pass" "$(grep -q '^allowed=.*skipped themselves: 1 tests' "$LF_GATE_DIR/proof/$(git rev-parse HEAD)"; echo $?)"
+  gate cargoloud
+  truth "without nextest the verdict says that they are not named" \
+    "$([ "$rc" = 0 ] && grep -q '^GATE PASS .*; cargo-nextest absent, .* none that skips itself is named\]' <<<"$out"; echo $?)" "$out"
+
+  # ---- another clone uses the same gate directory
+  head="$(git rev-parse HEAD)"
+  git clone -q "$TMP/repo" "$TMP/clone"
+  cd "$TMP/clone" || exit 1
+  gate where
+  truth "a gate of another clone in the same gate directory: the worktree is that clone's" \
+    "$([ "$rc" = 0 ] && [ "$(cat "$REC/repository")" = "$(cd .git && pwd -P)" ]; echo $?)" "$(cat "$REC/repository") $out"
+  cd "$TMP/repo" || exit 1
+  gate where
+  truth "... and then again the first one's" \
+    "$([ "$rc" = 0 ] && [ "$(cat "$REC/repository")" = "$(cd .git && pwd -P)" ]; echo $?)" "$(cat "$REC/repository") $out"
+  git worktree add -q --detach "$TMP/beside" HEAD
+  cd "$TMP/beside" || exit 1
+  gate where
+  truth "... a worktree of the same clone is no other clone" "$([ "$rc" = 0 ] && ! grep -q 'made anew' <<<"$out"; echo $?)" "$out"
+  cd "$TMP/repo" || exit 1
+  truth "(all of one commit)" "$([ "$(git rev-parse HEAD)" = "$head" ]; echo $?)"
+  LF_GATE_DIR=gate gate pass
+  truth "a gate directory that is not an absolute path is refused" "$([ "$rc" = 2 ] && [ ! -e gate ] && [ ! -e "$REC/ran" ]; echo $?)" "$out"
 }
 
 part_limits() {
@@ -1011,7 +1117,7 @@ $(grep -E '^(NEXTEST|RUST|CARGO)' "$REC/step.env")"
   # ---- the start of a step
   gate nogo
   truth "a step whose file go cannot be written fails, and does not run" \
-    "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: test ' <<<"$out" && [ ! -e "$REC/nextest" ]; echo $?)" "$out"
+    "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: build test ' <<<"$out" && [ ! -e "$REC/nextest" ]; echo $?)" "$out"
   gate early
   truth "TERM while a step is being started stops the gate" \
     "$([ "$rc" = 130 ] && [ ! -e "$REC/nextest" ] && [ ! -e "$LF_GATE_DIR/lock" ]; echo $?)" "exit $rc, $out"
@@ -1044,7 +1150,7 @@ $(grep -E '^(NEXTEST|RUST|CARGO)' "$REC/step.env")"
 part_tree() {
   # ---- the tree that the steps see is the commit's
   local names head f v keep
-  echo '/out/' >.gitignore
+  printf '/out/\n*.o\n' >.gitignore
   echo '# lock' >Cargo.lock
   echo 'a note' >eval/note.txt
   git add . && git commit -q -m "a lock"
@@ -1066,6 +1172,11 @@ part_tree() {
   tree marked "marks a file skip-worktree and edits it" eval/test_a.py
   tree cached "edits a file and keeps its size and time" eval/test_a.py
   tree back "edits a file and puts it back" eval/test_a.py
+  tree moved "moves a file away and back, with another in its place meanwhile" eval/test_a.py
+  tree moved_dir "does that with a directory" "[.]/, eval/"
+  tree touched "edits a file, puts its words back and gives it the time that it had" eval/test_a.py
+  tree came "makes a file and removes it" eval/
+  tree link_dir "puts a link in a directory's place" "eval/.*"
   tree mode "changes a mode" eval/test_a.py
   tree gone "removes a file" eval/note.txt
   tree link "puts a link in a file's place" eval/note.txt
@@ -1075,6 +1186,9 @@ part_tree() {
   tree hidden "leaves files that ignore themselves" eval/new/.gitignore
   gate tree_ignored
   truth "a step that leaves a file which the commit's .gitignore names: GATE PASS" "$([ "$rc" = 0 ]; echo $?)" "$out"
+  gate tree_ignored_dir
+  truth "... also beside files of the commit" "$([ "$rc" = 0 ]; echo $?)" "$out"
+  gate tree_ignored
   truth "... and it is gone in the next run" "$(gate pass; [ "$rc" = 0 ] && [ ! -e "$LF_GATE_DIR/wt/out" ]; echo $?)"
 
   # What git leaves alone at the checkout.
