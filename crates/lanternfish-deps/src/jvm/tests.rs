@@ -3822,6 +3822,17 @@ fn applied_scripts_are_followed_from_one_to_the_next() {
         ];
         assert_eq!(read(&files), [want], "{first} {second}");
     }
+    let maybe = app("if (x) { apply from: \"$rootDir/gradle/pins.gradle\" }");
+    for pins in [
+        "dependencies { constraints { api 'g:a:1.7' } }",
+        "dependencies { api 'g:a:1.7' }",
+    ] {
+        let files = [
+            ("app/build.gradle", maybe.as_str()),
+            ("gradle/pins.gradle", pins),
+        ];
+        assert_eq!(read(&files), ["1.4 ? 1.7"], "{pins}");
+    }
     // Two that apply each other.
     let round = [
         ("app/build.gradle", nested.as_str()),
@@ -4443,6 +4454,11 @@ fn a_configuration_counts_where_another_extends_it() {
         ("", "testFixturesCompileOnly", &["1.4 ? ", "1.7 ? "]),
         ("", "madeByAPlugin", &["1.4 ? 1.7", "1.7 ? 1.4"]),
         ("configurations { mine }", "mine", &["1.4 ? ", "1.7 ? "]),
+        (
+            "configurations {\n  create('mine')\n}",
+            "mine",
+            &["1.4 ? ", "1.7 ? "],
+        ),
         (
             "configurations.create('mine')",
             "mine",

@@ -1854,13 +1854,21 @@ fn a_gradle_fact_has_no_variable_that_can_change() {
         let s = build(&m, gfact(&m, "g:a", Role::Direct));
         assert_eq!(s.value.as_deref(), want, "{root_file}");
     }
-    let of_root =
-        "ext.v = '1.4'\ndependencies { implementation \"g:a:${rootProject.ext['v']}\" }\n";
-    let files = [
-        ("build.gradle", "ext.v = '1.7'"),
-        ("app/build.gradle", of_root),
-    ];
-    let got = app_fact(&files, Scope::Compile);
+    // What the root project has by name is not what this one has.
+    let of_root = "dependencies { implementation \"g:a:${rootProject.ext['v']}\" }\n";
+    let own = format!("ext.v = '1.4'\n{of_root}");
+    for (app, props) in [(own.as_str(), ""), (of_root, "v=1.4")] {
+        let files = [
+            ("build.gradle", "ext.v = '1.7'"),
+            ("gradle.properties", props),
+            ("app/build.gradle", app),
+        ];
+        let got = app_fact(&files, Scope::Compile);
+        assert!(got.is_err(), "{app}: {got:?}");
+    }
+    // Any other call with a text is no variable of that name.
+    let call = "def a = '1.7'\ndependencies { implementation \"g:a:${find('a')}\" }\n";
+    let got = app_fact(&[("app/build.gradle", call)], Scope::Compile);
     assert!(got.is_err(), "{got:?}");
     let app = "val vs = mapOf(\"a\" to \"1.4\")\nval a = \"1.7\"\n\
                dependencies { implementation(\"g:a:${vs[\"a\"]}\") }\n";
