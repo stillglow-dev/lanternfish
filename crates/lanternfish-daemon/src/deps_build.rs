@@ -5455,7 +5455,13 @@ mod tests {
         if !alone("no_depth_keeps_the_rest_of_a_build") {
             return;
         }
-        const DEPTH: usize = 12_000;
+        // On macOS the time of one `mkdirat` or `unlinkat` grows with the depth:
+        // 3,000 folders take a minute to make and remove, and 12,000 more than half an hour.
+        const DEPTH: usize = if cfg!(target_os = "macos") {
+            1_200
+        } else {
+            12_000
+        };
         let tmp = tempfile::tempdir().unwrap();
         let cfg = host_config(tmp.path());
         let dir = cfg.deps_dir();
@@ -5464,12 +5470,12 @@ mod tests {
             drop(make(&dir).unwrap());
             let mut at = make_dir_at(&open_dir(&dir).unwrap(), c"build").unwrap();
             for n in 0..DEPTH {
-                if n % 1000 == 0 {
+                if n % (DEPTH / 12) == 0 {
                     let new = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
                     let mut f = open_at(&at, c"file", new).unwrap();
                     f.write_all(&[1; 64 << 10]).unwrap();
                 }
-                if comb && n % 2000 == 0 {
+                if comb && n % (DEPTH / 6) == 0 {
                     // A side way, longer than what stays open.
                     let mut side = make_dir_at(&at, c"side").unwrap();
                     for _ in 0..3 * OPEN_LAST {
