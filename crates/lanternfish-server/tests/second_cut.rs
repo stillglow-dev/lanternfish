@@ -1432,8 +1432,10 @@ fn post(addr: &str, path: &str, body: &Value) -> Value {
          MCP-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
-    s.write_all(head.as_bytes()).unwrap();
-    s.write_all(body.as_bytes()).unwrap();
+    // One write: a server that refuses by the head alone may close before a
+    // second one arrives, and that resets the connection.
+    s.write_all(&[head.as_bytes(), body.as_bytes()].concat())
+        .unwrap();
     let mut raw = String::new();
     s.read_to_string(&mut raw).unwrap();
     let (head, body) = raw.split_once("\r\n\r\n").unwrap();

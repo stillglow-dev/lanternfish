@@ -99,6 +99,9 @@
 //! | a `.npmrc` there that cannot be read (a link, too large, not UTF-8), or has a line that npm can take for something else | partial for all, as if it named an `extension-file` |
 //! | `strict-allow-scripts` in it | npm 11 and 12 refuse a package with an install script that is not approved: partial for all with the same reason if any entry has such a script, approved or not. A folder that is asked for by its path counts by its own `package.json`, also for `prepare`, and for a `binding.gyp` that npm builds by itself |
 //! | `omit`, `include`, `production`, `only`, `optional`, `also`, `dev` in it | npm installs less than the lockfile has: partial for all with a reason of its own if something is asked for in a way that is left out |
+//! | `dry-run`, `package-lock-only`, `global`, `location`, `usage`, `workspaces`, `workspace` in it | npm installs nothing, or for a part of the workspace: partial for all with the same reason |
+//! | `legacy-peer-deps` in it | npm 11 and 12 leave out what is there for peers alone, and npm 10 does if the project has peers of its own: partial for all if there is such a package, with that reason if every version leaves it out, and else with that for the versions of npm |
+//! | `install-links` in it | npm 11 and 12 copy a folder that is asked for by its path, without what it needs for its development: partial for all with the reason for the versions of npm if a folder has such a dependency |
 //! | `strict-npmrc` in it | npm 12 refuses a setting that it does not know: partial for all with that reason |
 //! | `npm-shrinkwrap.json` | npm 12 does not read it: partial for all with that reason, unless the same bytes are in a `package-lock.json` beside it |
 //! | `devEngines.packageManager`, and `engines.npm` with `engine-strict` in `.npmrc` | if they leave out npm 12, what only that refuses does not count: see [`super::config`] |
@@ -121,11 +124,9 @@
 //! | other `engines`, `os`, `cpu`, `devEngines` for the runtime | do not decide on what a lockfile holds |
 //! | `packageManager`, `devEngines.packageManager` | another tool than npm: this lockfile is not in force |
 //!
-//! Nothing else in `.npmrc` counts. It can say how peers and folders are
-//! installed. A lockfile that was written with peers can be used with a
-//! `legacy-peer-deps` that was set since: npm then installs less than is
-//! listed. What is read is what the lockfile has, so there are packages too
-//! many and none too few.
+//! Nothing else in `.npmrc` counts. What a user, the environment or the command
+//! line sets is not in the repository: npm can install less with that, so there
+//! can be packages too many and none too few.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::hash_map::Entry;
@@ -380,8 +381,16 @@ pub(crate) fn occurrence<'m>(
         // member runs needs nobody's leave.
         join.beside.has_scripts |= packages[manifests.len()..].iter().any(|p| p.has_scripts);
         state = state.first(join.fetched(rest.npm));
-        state = state.first(join.omitted(rest.npm));
+        let folders = &packages[manifests.len()..];
+        let has_members = manifests.iter().any(|m| !m.package.dir.is_empty());
         let starts = found.iter().flat_map(|m| &m.starts);
+        // What every version leaves out goes before what some do.
+        state = state.first(match join.omitted(rest.npm, has_members) {
+            StartsState::Read => join
+                .copied(rest.npm, folders)
+                .first(join.without_peers(rest.npm, starts.clone())),
+            omitted => omitted,
+        });
         state = state.first(join.reached(starts.map(|s| s.entry).collect()));
         let best = join.best();
         let is_whole = join.is_whole();
@@ -696,13 +705,50 @@ impl<'t, 'b> Join<'t, 'b> {
     /// what something asks for in the way that is left out. That other packages
     /// need the same one, so that it is installed, is not looked at. Version 1
     /// does not state in which way.
-    fn omitted(&self, npm: &Npm<'_>) -> StartsState {
+    fn omitted(&self, npm: &Npm<'_>, has_members: bool) -> StartsState {
         let edges = self.graph.edges.iter().map(|e| e.kind);
-        let declared = self.packages.iter().flat_map(|p| &p.declared);
         let not_stated = self.beside.written.iter().map(|_| EdgeKind::NotStated);
-        let mut all = edges.chain(declared.map(|d| d.kind)).chain(not_stated);
-        match all.any(|kind| npm.omits(kind)) {
+        let mut all = edges.chain(not_stated);
+        match npm.installs_less(has_members) || all.any(|kind| npm.omits(kind)) {
             true => OMITTED,
+            false => StartsState::Read,
+        }
+    }
+
+    /// Whether npm installs what is there for peers alone. With `legacy-peer-deps`
+    /// npm 11 and 12 leave that out. npm 10 goes by the marks of the lockfile,
+    /// and finds those out again only if the project itself has changed: it has
+    /// then if it has peers. `starts`: where the modules start.
+    fn without_peers<'s>(
+        &self,
+        npm: &Npm<'_>,
+        starts: impl Iterator<Item = &'s LockStart>,
+    ) -> StartsState {
+        if !npm.ignores_peers() {
+            return StartsState::Read;
+        }
+        let is_peer = |kind| matches!(kind, EdgeKind::Peer | EdgeKind::OptionalPeer);
+        let edges = self.graph.edges.iter().filter(|e| !is_peer(e.kind));
+        let edges = edges.map(|e| (e.child, e.parent));
+        let starts = starts.filter(|s| s.kind != StartKind::Direct(EdgeKind::Peer));
+        let needed = leading_to(self.graph.entries.len(), edges, starts.map(|s| s.entry));
+        if needed.iter().all(|is| *is) {
+            return StartsState::Read;
+        }
+        let mut own = self.packages.iter().filter(|p| p.dir.is_empty());
+        match own.any(|p| p.declared.iter().any(|d| d.kind == EdgeKind::Peer)) {
+            true => OMITTED,
+            false => BY_VERSION,
+        }
+    }
+
+    /// Whether every version of npm installs what `folders` need for their
+    /// development, which are asked for by their path. npm 11 and 12 do not if
+    /// they copy a folder.
+    fn copied(&self, npm: &Npm<'_>, folders: &[Package<'_>]) -> StartsState {
+        let mut declared = folders.iter().flat_map(|p| &p.declared);
+        match npm.copies_folders() && declared.any(|d| d.kind == EdgeKind::Dev) {
+            true => BY_VERSION,
             false => StartsState::Read,
         }
     }

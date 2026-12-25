@@ -227,7 +227,8 @@ struct Pkg {
     /// Whether it has a script that npm runs where it installs it from its
     /// folder.
     has_scripts: bool,
-    /// Whether npm builds it if it has a [`BINDING_GYP`].
+    /// Whether npm builds it if it has a [`BINDING_GYP`]. It does not beside a
+    /// script for `preinstall` or `install`, but that counts by itself.
     builds_gyp: bool,
     /// What it says of the versions of npm.
     npm: Engines,
@@ -1098,9 +1099,7 @@ impl<'a> Extractor<'a> {
             has_scripts: ["preinstall", "install", "postinstall", "prepare"]
                 .iter()
                 .any(|name| runs(name)),
-            builds_gyp: v.get("gypfile") != Some(&Value::Bool(false))
-                && !runs("preinstall")
-                && !runs("install"),
+            builds_gyp: v.get("gypfile") != Some(&Value::Bool(false)),
             npm: Engines::of(&v),
             workspaces_unclear,
             config,

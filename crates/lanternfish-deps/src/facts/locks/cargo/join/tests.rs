@@ -2817,9 +2817,26 @@ fn an_optional_include_of_a_file_that_is_not_there_decides_on_nothing() {
         "",
         "{x}.toml",
         " x.toml",
+        ".toml",
+        "x/.toml",
+        "x.TOML",
     ] {
         assert_eq!(of(&one(path), "p/other.toml"), NOT_COMPARED, "{path:?}");
     }
+    assert_eq!(of(&one(".x.toml"), "p/other.toml"), AGREES);
+    // Cargo cannot read a folder, and one that is there is not passed over.
+    for (path, there) in [
+        ("x.toml", "p/.cargo/x.toml/a"),
+        ("x.toml", "p/.cargo/X.toml/a/b"),
+        ("../../x.toml", "x.toml/a.toml/b"),
+        ("../x.toml/y.toml", "p/x.toml/y.toml/a"),
+    ] {
+        assert_eq!(of(&one(path), there), NOT_COMPARED, "{path} {there}");
+    }
+    for there in ["p/.cargo/x.toml.d/a", "p/x.toml/a", ".cargo/x.toml/a"] {
+        assert_eq!(of(&one("x.toml"), there), AGREES, "{there}");
+    }
+    assert_eq!(of(&one("../y/x.toml"), "p/y/z"), AGREES);
     // `p` and `.cargo` are on the way too.
     let deep = |n: usize| one(&("x/".repeat(n) + "x.toml"));
     assert_eq!(of(&deep(62), "p/other.toml"), AGREES);
@@ -2837,6 +2854,33 @@ fn an_optional_include_of_a_file_that_is_not_there_decides_on_nothing() {
         "include = [{ path = \"a.toml\", optional = true }]\n[patch.crates-io]",
     ] {
         assert_eq!(of(config, "p/other.toml"), NOT_COMPARED, "{config}");
+    }
+}
+
+/// Nor can Cargo read a folder that has the name of its configuration. Tried
+/// with Cargo 1.100.
+#[test]
+fn a_folder_in_the_place_of_the_configuration_is_not_compared() {
+    let a = registry("a 1.2.0");
+    let text = lock(&[("app 0.1.0", &["a"]), (&a, &[])]);
+    let manifest = app(NEEDS_A);
+    let of = |there: &str| {
+        let files = [
+            ("p/Cargo.toml", &manifest[..]),
+            ("p/Cargo.lock", &text),
+            (there, ""),
+        ];
+        join(&files).state("p/Cargo.toml")
+    };
+    for there in [
+        "p/.cargo/config.toml/a",
+        "p/.cargo/config/a/b",
+        ".cargo/config.toml/a",
+    ] {
+        assert_eq!(of(there), NOT_COMPARED, "{there}");
+    }
+    for there in ["q/.cargo/config.toml/a", "p/.cargo/a", "p/config.toml/a"] {
+        assert_eq!(of(there), AGREES, "{there}");
     }
 }
 
@@ -2886,6 +2930,10 @@ fn an_optional_include_can_be_behind_a_link_or_in_a_submodule() {
     assert_eq!(of("conf", "y", "z.toml"), doubt);
     assert_eq!(of("conf/more.toml", "y", "z.toml"), doubt);
     assert_eq!(of("x", "conf", "z.toml"), doubt);
+    // Some file systems take these for the same.
+    assert_eq!(of("x", "Conf", "z.toml"), doubt);
+    assert_eq!(of("CONF", "y", "z.toml"), doubt);
+    assert_eq!(of("x", "Conf/More.toml", "z.toml"), doubt);
     assert_eq!(of("x", "y", "conf/more.toml"), doubt);
 }
 
@@ -2899,7 +2947,11 @@ fn what_a_configuration_can_include_is_noted() {
                 mode: lanternfish_core::EntryMode::Regular,
                 oid: "0".into(),
                 size: Some(1),
-                path: path.as_bytes().to_vec(),
+                // `?` stands for a byte that is no text.
+                path: path
+                    .bytes()
+                    .map(|b| if b == b'?' { 255 } else { b })
+                    .collect(),
             })
             .collect();
         crate::parser::unread_manifests(crate::ParserGroup::GoCargo, &entries, ["Cargo.toml"])
@@ -2913,6 +2965,23 @@ fn what_a_configuration_can_include_is_noted() {
         "toml",
     ];
     assert_eq!(found(&beside), [".cargo/config.toml", "a.toml", "b/c.TOML"]);
+    // Of folders the first one on the way, once.
+    let folders = [
+        ".cargo/config.toml",
+        "Cargo.toml",
+        "a/x.toml/b",
+        "a/x.toml/y.toml/c",
+        "a/x.toml/z.toml",
+    ];
+    assert_eq!(
+        found(&folders),
+        [".cargo/config.toml", "a/x.toml/z.toml", "a/x.toml"]
+    );
+    // One in the place of a configuration counts by itself.
+    let config = ["Cargo.toml", "x.toml/a", "p/.cargo/config/.cargo/config/a"];
+    assert_eq!(found(&config), ["p/.cargo/config"]);
+    let no_text = [".cargo/config.toml", "Cargo.toml", "x.toml/?"];
+    assert_eq!(found(&no_text), [".cargo/config.toml", "x.toml"]);
 }
 
 /// Cargo locks a member with all its features, so nothing that a patch leads to

@@ -130,12 +130,14 @@ use crate::version::{Scheme, Version};
 /// and wrote 18, 21 and 25 for its parts. 35: all of these together, and the
 /// compiler to native code or the tools for the browser that a repository gives
 /// a framework for which the SDK has none, and `EffectiveAnalysisLevel` counts
-/// for the analyzer of a single file.
-/// 20, 22, 23 and 26 to 34 are left out: other changes that are not in here can
-/// have them.
+/// for the analyzer of a single file. 39: those rules and the join by the rules of
+/// version 8 of [`locks::LOCK_VERSION`], which was made beside 24 to 35 and wrote
+/// 24.
+/// 20, 22, 23, 26 to 34 and 36 to 38 are left out: other changes that are not in
+/// here can have them.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "35";
+pub const RESOLVER_VERSION: &str = "39";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

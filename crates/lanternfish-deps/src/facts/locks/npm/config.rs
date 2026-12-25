@@ -35,7 +35,8 @@
 //! knows is looked at.
 //!
 //! `omit`, and the older settings that say the same, make every version of npm
-//! install less than the lockfile has ([`Omits`]).
+//! install less than the lockfile has ([`Omits`]), and so do some that are not
+//! about a kind of dependency ([`Whole`]).
 
 use std::collections::HashMap;
 
@@ -126,64 +127,114 @@ impl Kinds {
     }
 }
 
+/// A setting that is no list. npm goes by the value that it reads from the file,
+/// before it checks that this is one that the setting can have.
+#[derive(Debug, Clone, Copy, Default)]
+enum Given<'t> {
+    #[default]
+    Nowhere,
+    /// The last value. `None` within: the environment decides on it.
+    One(Option<&'t str>),
+    /// One line has `[]`. npm makes a list then of all values, also of those that
+    /// follow without it. The first one, and whether there is no other.
+    List(Option<&'t str>, bool),
+}
+
+impl<'t> Given<'t> {
+    fn add(&mut self, to_list: bool, value: Option<&'t str>) {
+        *self = match *self {
+            Given::List(first, _) => Given::List(first, false),
+            Given::One(first) if to_list => Given::List(first, false),
+            _ if to_list => Given::List(value, true),
+            _ => Given::One(value),
+        };
+    }
+
+    /// The one value without blanks around it, which npm takes away here and not
+    /// in a list.
+    fn one(&self) -> Option<Option<&'t str>> {
+        match self {
+            Given::One(value) => Some(value.map(str::trim)),
+            _ => None,
+        }
+    }
+
+    fn is(&self, text: &str) -> bool {
+        self.one() == Some(Some(text))
+    }
+
+    /// Whether npm can take it for yes: any text but these, also an empty one, and
+    /// any list.
+    fn can_be_on(&self) -> bool {
+        match self.one() {
+            Some(value) => !is_off(value),
+            None => matches!(self, Given::List(..)),
+        }
+    }
+
+    /// Whether npm surely does.
+    fn is_on(&self) -> bool {
+        self.can_be_on() && self.one() != Some(None)
+    }
+}
+
+/// Whether npm takes a value for no, or for one that is not there.
+fn is_off(value: Option<&str>) -> bool {
+    matches!(value, Some("false" | "null" | "undefined"))
+}
+
 /// What npm does not install, though the lockfile has it: `buildOmitList` in
-/// the definitions of `@npmcli/config`. Each form was tried with npm 10.9.11
-/// and 12.2.3. A value that is not understood leaves out what it can, and
-/// brings nothing back.
+/// the definitions of `@npmcli/config`. Each form was tried with npm 10.9.11,
+/// 11.21.3 and 12.2.3. A value that is not understood leaves out what it can,
+/// and brings nothing back.
 #[derive(Debug, Default)]
 struct Omits<'t> {
     omit: Kinds,
     /// What is in both is installed.
     include: Kinds,
-    /// `None` within: the environment decides on it.
-    production: Option<Option<&'t str>>,
-    only: Option<Option<&'t str>>,
-    optional: Option<Option<&'t str>>,
-    also: Option<Option<&'t str>>,
-    dev: Option<Option<&'t str>>,
-    /// Whether one of the first two is given as a list. npm takes any list for
-    /// `production`.
-    by_list: bool,
+    production: Given<'t>,
+    only: Given<'t>,
+    optional: Given<'t>,
+    also: Given<'t>,
+    dev: Given<'t>,
 }
 
 impl<'t> Omits<'t> {
-    /// Whether the key is one of these.
-    fn set(&mut self, key: &str, value: Option<&'t str>) -> bool {
-        match key {
-            "omit" => self.omit.add(false, value),
-            "omit[]" => self.omit.add(true, value),
-            "include" => self.include.add(false, value),
-            "include[]" => self.include.add(true, value),
-            "production" => self.production = Some(value),
-            "only" => self.only = Some(value),
-            "optional" => self.optional = Some(value),
-            "also" => self.also = Some(value),
-            "dev" => self.dev = Some(value),
-            "production[]" => self.by_list = true,
-            "only[]" => self.by_list |= !is_other_than_production(value),
-            _ => return false,
-        }
-        true
+    /// The setting of this name, if it is one of these and no list.
+    fn named(&mut self, key: &str) -> Option<&mut Given<'t>> {
+        Some(match key {
+            "production" => &mut self.production,
+            "only" => &mut self.only,
+            "optional" => &mut self.optional,
+            "also" => &mut self.also,
+            "dev" => &mut self.dev,
+            _ => return None,
+        })
     }
 
     fn dev(&self) -> bool {
-        let by_production = match self.production {
-            Some(value) => !matches!(value, Some("false" | "null")),
-            None => false,
+        // npm joins the values of a list to compare them.
+        let by_only = match self.only {
+            Given::List(only, true) => can_be_production(only),
+            _ => self.only.one().is_some_and(can_be_production),
         };
-        let by_only = self.only.is_some_and(|v| !is_other_than_production(v));
+        let also = match self.also {
+            Given::List(first, _) => Some(first),
+            _ => self.also.one(),
+        };
         let is_out = self.omit.dev || self.omit.unclear;
-        let is_out = is_out || self.by_list || by_production || by_only;
+        let is_out = is_out || by_only || self.production.can_be_on();
+        // `only` goes before a `production` that is no.
         let is_back = self.include.dev
-            || self.production == Some(Some("false"))
-            || matches!(self.also, Some(Some(also)) if also.starts_with("dev"))
-            || matches!(self.dev, Some(Some(dev)) if !["false", "null"].contains(&dev));
+            || (self.production.is("false") && !by_only)
+            || also.flatten().is_some_and(|also| also.starts_with("dev"))
+            || self.dev.is_on();
         is_out && !is_back
     }
 
     fn optional(&self) -> bool {
-        let by_optional = matches!(self.optional, Some(None | Some("false")));
-        let is_back = self.include.optional || self.optional == Some(Some("true"));
+        let by_optional = matches!(self.optional.one(), Some(None | Some("false")));
+        let is_back = self.include.optional || self.optional.is("true") || self.optional.is("");
         (self.omit.optional || self.omit.unclear || by_optional) && !is_back
     }
 
@@ -197,15 +248,76 @@ impl<'t> Omits<'t> {
     }
 }
 
-/// Whether `only` surely says something else than `prod` and `production`.
-fn is_other_than_production(only: Option<&str>) -> bool {
-    !matches!(only, None | Some("prod" | "production"))
+fn can_be_production(only: Option<&str>) -> bool {
+    matches!(only, None | Some("prod" | "production"))
+}
+
+/// Settings with which npm installs less, whatever is asked for in which way.
+/// Each was tried with npm 10.9.11, 11.21.3 and 12.2.3.
+#[derive(Debug, Default)]
+struct Whole<'t> {
+    /// With any of these it installs nothing.
+    dry_run: Given<'t>,
+    package_lock_only: Given<'t>,
+    global: Given<'t>,
+    location: Given<'t>,
+    usage: Given<'t>,
+    /// Whether it installs for the members alone, or for the project alone.
+    workspaces: Given<'t>,
+    /// The members that it installs for.
+    workspace: Given<'t>,
+    include_workspace_root: Given<'t>,
+    legacy_peer_deps: Given<'t>,
+    install_links: Given<'t>,
+}
+
+impl<'t> Whole<'t> {
+    fn named(&mut self, key: &str) -> Option<&mut Given<'t>> {
+        Some(match key {
+            "dry-run" => &mut self.dry_run,
+            "package-lock-only" => &mut self.package_lock_only,
+            "global" => &mut self.global,
+            "location" => &mut self.location,
+            "usage" => &mut self.usage,
+            "workspaces" => &mut self.workspaces,
+            "workspace" => &mut self.workspace,
+            "include-workspace-root" => &mut self.include_workspace_root,
+            "legacy-peer-deps" => &mut self.legacy_peer_deps,
+            "install-links" => &mut self.install_links,
+            _ => return None,
+        })
+    }
+
+    /// Whether npm installs nothing.
+    fn is_nothing(&self) -> bool {
+        let settings = [
+            &self.dry_run,
+            &self.package_lock_only,
+            &self.global,
+            &self.usage,
+        ];
+        settings.iter().any(|s| s.can_be_on())
+            || matches!(self.location.one(), Some(None | Some("global")))
+    }
+
+    /// Whether npm installs only for some of the project and its members. Without
+    /// members it stops if it is told to install for them. Which ones `workspace`
+    /// names is not looked at.
+    fn leaves_out(&self, has_members: bool) -> bool {
+        let with_root = &self.include_workspace_root;
+        let with_root = with_root.is("true") || with_root.is("");
+        !matches!(self.workspace, Given::Nowhere)
+            || (self.workspaces.can_be_on()
+                && !(self.workspaces.is_on() && with_root && has_members))
+            || (self.workspaces.is("false") && has_members)
+    }
 }
 
 /// What the `.npmrc` of a project sets.
 #[derive(Debug, Default)]
 struct Settings<'t> {
     omits: Omits<'t>,
+    whole: Whole<'t>,
     allow_git: Option<Allow>,
     allow_remote: Option<Allow>,
     engine_strict: bool,
@@ -233,21 +345,41 @@ impl<'t> Settings<'t> {
             if line.is_empty() || line.starts_with([';', '#']) {
                 continue;
             }
-            let (key, value) = match line.split_once('=') {
-                Some((key, value)) => (key, plain(value)),
-                None => (line, Some("true")),
-            };
+            let (key, value) = line.split_once('=').unwrap_or((line, "true"));
+            let is_odd = is_json(value);
+            let value = plain(value);
             // What follows a section is in it, but not if the line starts with
             // a space. JavaScript has other spaces than ASCII, and ends a line
             // at some of them.
             let is_clear = !line.starts_with('[') && line.bytes().all(is_printed);
-            let Some(key) = plain(key).filter(|key| is_clear && !is_list(key)) else {
+            let Some(key) = plain(key).filter(|_| is_clear) else {
                 out.unclear = true;
                 return out;
             };
-            if out.omits.set(key, value) {
+            let (name, to_list) = match key.strip_suffix("[]") {
+                Some(name) => (name, true),
+                None => (key, false),
+            };
+            let is_other = OTHERS.contains(&name) || name.ends_with(":registry");
+            let is_read = is_other
+                || matches!(name, "omit" | "include")
+                || out.omits.named(name).is_some()
+                || out.whole.named(name).is_some();
+            // None of the others is a list, and npm does not pass over that:
+            // `extension-file[]=` makes npm 12 refuse the lockfile.
+            if (is_odd && is_read) || (to_list && is_other) {
+                out.unclear = true;
+                return out;
+            }
+            if let Some(given) = out.omits.named(name) {
+                given.add(to_list, value);
                 continue;
             }
+            if let Some(given) = out.whole.named(name) {
+                given.add(to_list, value);
+                continue;
+            }
+            let value = value.map(str::trim);
             // Of two the last one counts. One that is not understood allows
             // nothing.
             let allow = || match value {
@@ -256,13 +388,15 @@ impl<'t> Settings<'t> {
                 _ => Allow::None,
             };
             match key {
+                "omit" | "omit[]" => out.omits.omit.add(to_list, value),
+                "include" | "include[]" => out.omits.include.add(to_list, value),
                 "allow-git" => out.allow_git = Some(allow()),
                 "allow-remote" => out.allow_remote = Some(allow()),
                 "engine-strict" => out.engine_strict = value == Some("true"),
                 // Also one that is empty or not there: npm 12 refuses it.
                 "extension-file" => out.extension_file = !matches!(value, Some("null" | "false")),
-                "strict-allow-scripts" => out.strict_scripts = value != Some("false"),
-                "strict-npmrc" => out.strict_npmrc = value != Some("false"),
+                "strict-allow-scripts" => out.strict_scripts = !is_off(value),
+                "strict-npmrc" => out.strict_npmrc = !is_off(value),
                 "registry" => out.registry = Some(value.and_then(Place::of)),
                 "replace-registry-host" => out.replaces = Some(value),
                 key => {
@@ -280,33 +414,40 @@ fn is_printed(b: u8) -> bool {
     matches!(b, b'\t' | b' '..=b'~')
 }
 
-/// Whether a key adds to the list of a setting that is read here. None of them
-/// is a list, and npm does not pass over that: `extension-file[]=` makes npm 12
-/// refuse the lockfile.
-fn is_list(key: &str) -> bool {
-    let read = [
-        "allow-git",
-        "allow-remote",
-        "engine-strict",
-        "extension-file",
-        "registry",
-        "replace-registry-host",
-        "strict-allow-scripts",
-        "strict-npmrc",
-    ];
-    key.strip_suffix("[]")
-        .is_some_and(|key| read.contains(&key) || key.ends_with(":registry"))
+/// What else is read here, besides the registries of scopes.
+const OTHERS: [&str; 8] = [
+    "allow-git",
+    "allow-remote",
+    "engine-strict",
+    "extension-file",
+    "registry",
+    "replace-registry-host",
+    "strict-allow-scripts",
+    "strict-npmrc",
+];
+
+/// Whether npm can read a value as a number, a list or an object: what stands in
+/// single quotes is read as JSON.
+fn is_json(value: &str) -> bool {
+    let value = value.trim();
+    let quoted = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\''));
+    quoted.is_some_and(|text| {
+        let text = text.trim_start();
+        text.starts_with(['[', '{', '-']) || text.starts_with(|c: char| c.is_ascii_digit())
+    })
 }
 
 /// A key or a value without its quotes and what is said after it. `None`: it
-/// has a variable or something else that is not plain.
+/// has a variable or something else that is not plain. With a tab in it npm
+/// leaves the quotes as they are.
 fn plain(text: &str) -> Option<&str> {
     let text = text.trim();
     let quoted = ['"', '\'']
         .iter()
         .find_map(|q| text.strip_prefix(*q)?.strip_suffix(*q));
     let text = quoted.unwrap_or_else(|| text.split([';', '#']).next().unwrap_or(text).trim());
-    (!text.contains(['\\', '$', '"', '\''])).then_some(text)
+    let is_plain = !text.contains(['\\', '$', '"', '\'']);
+    (is_plain && (quoted.is_none() || !text.contains('\t'))).then_some(text)
 }
 
 /// What a `package.json` says of the versions of npm.
@@ -422,6 +563,7 @@ impl<'t> Npm<'t> {
     pub(super) fn omits(&self, kind: EdgeKind) -> bool {
         let omits = &self.settings.omits;
         omits.all()
+            || self.settings.whole.is_nothing()
             || match kind {
                 EdgeKind::Dev => omits.dev(),
                 EdgeKind::Optional => omits.optional(),
@@ -429,6 +571,23 @@ impl<'t> Npm<'t> {
                 EdgeKind::NotStated => omits.dev() || omits.optional() || omits.peer(),
                 EdgeKind::Normal => false,
             }
+    }
+
+    /// Whether npm installs only for a part of a workspace, or stops because it
+    /// finds none.
+    pub(super) fn installs_less(&self, has_members: bool) -> bool {
+        self.settings.whole.leaves_out(has_members)
+    }
+
+    /// Whether npm can take no peer for needed (`legacy-peer-deps`).
+    pub(super) fn ignores_peers(&self) -> bool {
+        self.settings.whole.legacy_peer_deps.can_be_on()
+    }
+
+    /// Whether npm can copy a folder that is asked for by its path, and not link
+    /// it (`install-links`).
+    pub(super) fn copies_folders(&self) -> bool {
+        self.settings.whole.install_links.can_be_on()
     }
 
     /// Whether every version of npm fetches a package.
@@ -847,6 +1006,163 @@ mod tests {
         }
     }
 
+    /// Each was tried with npm 10.9.11, 11.21.3 and 12.2.3.
+    #[test]
+    fn a_value_counts_as_npm_reads_it() {
+        let of = |text: &str| {
+            let npm = Npm::of(Engines::default(), Npmrc::Text(text));
+            let kinds = [
+                (EdgeKind::Dev, "dev"),
+                (EdgeKind::Optional, "optional"),
+                (EdgeKind::Peer, "peer"),
+                (EdgeKind::Normal, "all"),
+            ];
+            let out = kinds.iter().filter(|(kind, _)| npm.omits(*kind));
+            let out: Vec<&str> = out.map(|(_, name)| *name).collect();
+            match npm.is_unclear() {
+                true => "unclear".to_string(),
+                false => out.join(" "),
+            }
+        };
+        for (text, out) in [
+            // `only` goes before `production`, and `undefined` is no value.
+            ("only=prod\nproduction=false", "dev"),
+            ("only=production\nproduction=false", "dev"),
+            ("only=prod\nproduction=false\ndev=true", ""),
+            ("only=dev\nomit=dev\nproduction=false", ""),
+            ("only=${X}\nproduction=false", "dev"),
+            ("omit=dev\ndev=undefined", "dev"),
+            ("omit=dev\ndev=null", "dev"),
+            ("omit=dev\ndev=${X}", "dev"),
+            ("omit=dev\ndev=no", ""),
+            ("production=undefined", ""),
+            ("omit=dev\nproduction=undefined", "dev"),
+            ("omit=undefined", ""),
+            ("optional=undefined", ""),
+            ("optional=null", ""),
+            ("omit=optional\noptional=", ""),
+            ("omit=optional\noptional", ""),
+            // A list counts as yes, whatever is in it, and is neither `true`
+            // nor `false`. It stays one.
+            ("production[]=false\nproduction=false", "dev"),
+            ("omit=dev\nproduction[]=false\nproduction=false", "dev"),
+            ("omit=dev\ndev[]=false", ""),
+            ("omit=dev\ndev[]=false\ndev=false", ""),
+            ("optional[]=false", ""),
+            ("optional[]=false\noptional=false", ""),
+            ("omit=optional\noptional[]=true\noptional=true", "optional"),
+            // npm joins a list to compare it.
+            ("only[]=production", "dev"),
+            ("only[]=prod\nonly[]=prod", ""),
+            ("only=prod\nonly[]=prod", ""),
+            ("omit=dev\nalso[]=dev", ""),
+            ("omit=dev\nalso[]=dev\nalso[]=x", ""),
+            ("omit=dev\nalso[]=x\nalso[]=dev", "dev"),
+            ("omit=dev\nalso[]=${X}", "dev"),
+            // The blanks within quotes go, but not in a list.
+            ("omit=\" dev\"", "dev"),
+            ("omit[]=\" dev\"", "dev"),
+            ("only=\"prod \"", "dev"),
+            ("omit=dev\ndev=\" false\"", "dev"),
+            ("omit=dev\nalso[]=\" dev\"", "dev"),
+            // With a tab it is no JSON, and keeps its quotes.
+            ("omit=dev\ninclude=\"\tdev\"", "dev"),
+            // In these quotes it is read as JSON: a number, a list, an object.
+            ("omit='1'", "unclear"),
+            ("omit=dev\ndev='0'", "unclear"),
+            ("omit[]='{}'", "unclear"),
+            ("allow-git='[]'", "unclear"),
+            ("@s:registry='-1'", "unclear"),
+            ("omit='dev'", "dev"),
+            ("omit=dev\ndev='false'", "dev"),
+            ("omit=\"1\"", ""),
+            ("fetch-retries='5'", ""),
+        ] {
+            assert_eq!(of(text), out, "{text:?}");
+        }
+    }
+
+    /// With these npm installs nothing, or not for all. Each was tried with npm
+    /// 10.9.11, 11.21.3 and 12.2.3.
+    #[test]
+    fn settings_that_are_not_about_a_kind_leave_out_too() {
+        let of = |text: &str| {
+            let npm = Npm::of(Engines::default(), Npmrc::Text(text));
+            assert!(!npm.is_unclear(), "{text}");
+            let is_less = |has_members| npm.installs_less(has_members);
+            (npm.omits(EdgeKind::Normal), is_less(false), is_less(true))
+        };
+        let (none, all) = ((false, false, false), (true, false, false));
+        for key in ["dry-run", "package-lock-only", "global", "usage"] {
+            for value in ["", "=", "=true", "=yes", "=${X}", "[]=false"] {
+                let text = format!("{key}{value}");
+                assert_eq!(of(&text), all, "{text}");
+            }
+            for value in ["=false", "=null", "=undefined", "=true\n_=1"] {
+                let text = format!("{key}{value}");
+                let is_on = value.starts_with("=true");
+                assert_eq!(of(&text), if is_on { all } else { none }, "{text}");
+            }
+            assert_eq!(of(&format!("{key}=true\n{key}=false")), none, "{key}");
+            assert_eq!(of(&format!("no-{key}")), none, "{key}");
+        }
+        assert_eq!(of("location=global"), all);
+        assert_eq!(of("location=${X}"), all);
+        assert_eq!(of("location=global\nglobal=false"), all);
+        for text in ["location=user", "location[]=global", "location"] {
+            assert_eq!(of(text), none, "{text}");
+        }
+        // Without members there is nothing to install then.
+        let (always, by_members) = ((false, true, true), (false, false, true));
+        let by_none = (false, true, false);
+        for (text, less) in [
+            ("workspaces=true", always),
+            ("workspaces", always),
+            ("workspaces[]=false", always),
+            ("workspaces=${X}", always),
+            ("workspaces=false", by_members),
+            ("workspaces=null", none),
+            ("workspaces=undefined", none),
+            ("workspaces=true\ninclude-workspace-root=true", by_none),
+            ("workspaces=true\ninclude-workspace-root", by_none),
+            ("workspaces=true\ninclude-workspace-root=false", always),
+            ("workspaces=true\ninclude-workspace-root=${X}", always),
+            ("workspaces=false\ninclude-workspace-root=true", by_members),
+            ("include-workspace-root=true", none),
+            ("workspace=a", always),
+            ("workspace[]=a", always),
+            ("workspace=", always),
+            ("workspace=null", always),
+            ("workspace=a\ninclude-workspace-root=true", always),
+        ] {
+            assert_eq!(of(text), less, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn peers_and_copies_of_folders_go_by_yes_and_no() {
+        for key in ["legacy-peer-deps", "install-links"] {
+            let of = |text: String| {
+                let npm = Npm::of(Engines::default(), Npmrc::Text(&text));
+                match key {
+                    "install-links" => npm.copies_folders(),
+                    _ => npm.ignores_peers(),
+                }
+            };
+            for value in ["", "=", "=true", "=0", "=yes", "=${X}", "[]=false"] {
+                assert!(of(format!("{key}{value}")), "{key}{value}");
+            }
+            for value in ["=false", "=null", "=undefined", "=true\nx=1\n"] {
+                let text = format!("{key}{value}");
+                assert_eq!(of(text), value.starts_with("=true"), "{key}{value}");
+            }
+            assert!(!of(format!("{key}=true\n{key}=false")));
+            // npm reads a name with `_` only in the environment.
+            assert!(!of(key.replace('-', "_")));
+            assert!(!of(String::new()));
+        }
+    }
+
     #[test]
     fn strict_settings_make_a_version_of_npm_refuse() {
         let is_strict = |text: &str, engines: &str, has_scripts: bool| {
@@ -868,6 +1184,10 @@ mod tests {
             ("strict-npmrc=yes", false, true, false),
             ("strict-npmrc=${X}", false, true, false),
             ("strict-npmrc=false", false, false, false),
+            ("strict-allow-scripts=null", true, false, false),
+            ("strict-allow-scripts=undefined", true, false, false),
+            ("strict-npmrc=null", false, false, false),
+            ("strict-npmrc=undefined", false, false, false),
         ] {
             assert_eq!(is_strict(text, "{}", scripts), by_any, "{text}");
             assert_eq!(is_strict(text, older, scripts), by_older, "{text}");

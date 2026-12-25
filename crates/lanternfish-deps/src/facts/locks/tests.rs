@@ -1110,7 +1110,8 @@ fn only_the_value_this_version_writes_means_lock_facts() {
         ("4", false),
         ("5", false),
         ("6", false),
-        ("8", false),
+        ("7", false),
+        ("9", false),
         ("", false),
         (LOCK_VERSION, true),
     ] {
