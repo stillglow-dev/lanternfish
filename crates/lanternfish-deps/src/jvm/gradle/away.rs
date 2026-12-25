@@ -22,12 +22,28 @@
 //!
 //! An included build whose sources are in a folder that is not looked at is
 //! there, and its scripts are read. So only the names count for that.
+//!
+//! **Who can use it** is what Gradle does ([`Seen`]); a note that it makes
+//! impossible is none:
+//!
+//! - A build has no plugin and no class of its own in its scripts, nor in
+//!   those of its `buildSrc`.
+//! - The plugins of an included build are there for every other build that is
+//!   made with it. Those of one that `pluginManagement` includes are there
+//!   only for the build that has the block, but what such a build includes in
+//!   the usual way is there for all.
+//! - A settings script runs before the builds that it includes are known. It
+//!   has the plugins of those in its `pluginManagement`, and one in a
+//!   `buildSrc` those of all.
+//! - The classes of an included build come with a plugin of it, also with one
+//!   that is not applied (`apply false`), or by a `buildscript` block. Those of
+//!   `buildSrc` are always there.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::given::target_of;
 use super::unread::Files;
-use super::{Facts, Gradle, ScriptKind, dirname, gradle_reach, join, script_kind, under};
+use super::{Facts, Gradle, ScriptKind, dirname, gradle_reach, join, known, script_kind, under};
 use crate::folders::Folders;
 use crate::work::step;
 use gradle_reach::Named;
@@ -44,14 +60,38 @@ fn makes_plugins(f: &Facts, words: &HashSet<String>) -> bool {
 }
 
 /// How much of a script is not Gradle's own.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Uses {
-    /// A plugin or a name.
-    any: bool,
-    /// The same, less the plugins with a version.
-    more: bool,
+    /// A plugin that it applies.
+    plugin: bool,
+    /// The same, of those without a version.
+    bare: bool,
+    /// A plugin that a build here can have and that is no script.
+    class: bool,
     /// A name.
     names: bool,
+    /// What gives it classes.
+    loads: Loads,
+}
+
+/// The plugins that a script names, not Gradle's own.
+#[derive(Debug, Clone, Copy, Default)]
+struct Loads {
+    /// Any, applied or not.
+    any: bool,
+    /// One that an included build whose sources are not looked at can have:
+    /// it has no version, or a script says that a build here makes it.
+    here: bool,
+    /// Such a one that is not applied, so that nothing else notes it.
+    off: bool,
+}
+
+impl Loads {
+    fn add(&mut self, o: Loads) {
+        self.any |= o.any;
+        self.here |= o.here;
+        self.off |= o.off;
+    }
 }
 
 /// The projects that the settings `f` in `root` name, with the line. Of two
@@ -84,6 +124,8 @@ pub(super) fn projects_of<'f>(
 #[derive(Default)]
 struct Place {
     includes: Vec<usize>,
+    /// Those that `pluginManagement` includes.
+    managed: Vec<usize>,
     /// Its `buildSrc`.
     src: Option<usize>,
     /// It may be none: only a `buildSrc` says that there is one, and the
@@ -99,6 +141,8 @@ struct Said {
     anywhere: bool,
     /// It can include builds that are not known.
     open: bool,
+    /// The same in `pluginManagement`.
+    managed_open: bool,
     /// It has a build script that makes plugins.
     makes: bool,
     /// It has a script that is a plugin, which gives whoever applies it the
@@ -110,17 +154,20 @@ struct Said {
     away: bool,
     /// A script of it has something that is not Gradle's own.
     strange: bool,
+    loads: Loads,
 }
 
 impl Said {
     fn add(&mut self, o: Said) {
         self.anywhere |= o.anywhere;
         self.open |= o.open;
+        self.managed_open |= o.managed_open;
         self.makes |= o.makes;
         self.gives |= o.gives;
         self.takes |= o.takes;
         self.away |= o.away;
         self.strange |= o.strange;
+        self.loads.add(o.loads);
     }
 }
 
@@ -230,33 +277,55 @@ pub(super) fn noted(
     builds.read(g, files, at, &uses);
     builds.compare(away);
     let all = &builds.all;
-    let users = users(all);
-    let gone = carry(&users, all.iter().map(|b| b.said.away).collect());
-    let open = all.iter().map(|b| b.said.open).collect();
-    let own = all.iter().map(|b| b.src.is_some_and(|s| gone[s])).collect();
-    let included = builds.with_members(sees(all, &gone, open));
-    let own = builds.with_members(own);
-    // The classes of a build come with a plugin that is applied. One that is
-    // not read is noted for itself, and a `buildscript` block needs none.
-    let classes = |b: &Place, i: usize| {
-        let of = all[i].said;
-        unread.contains(&paths.roots[i]) && (of.gives || (b.said.takes && of.makes))
+    let web = Web::new(all);
+    let sees = web.sees(|b| all[b].said.away, |b| all[b].said);
+    let included = builds.with_members(sees.projects.clone());
+    let own = builds.with_members(sees.own.clone());
+    // The sources of these are not read, but what plugins they have is known.
+    let lost = |b: usize| paths.roots.get(b).is_some_and(|r| unread.contains(r));
+    let none = |_: usize| Said::default();
+    // Logic that is read hands on what it takes from such a build. (One in
+    // `pluginManagement` is no library of it.)
+    let hands_on = |b: usize| {
+        let mut all_of = all[b].includes.iter();
+        (all[b].said.gives || all[b].said.makes) && all_of.any(|&i| lost(i) && !all[i].said.gives)
     };
-    let hidden = all
-        .iter()
-        .map(|b| b.includes.iter().any(|&i| classes(b, i)));
-    let hidden: Vec<bool> = hidden.collect();
-    let hidden = sees(all, &carry(&users, hidden.clone()), hidden);
-    let hidden = builds.with_members(hidden);
+    let scripts = web.sees(|b| lost(b) && all[b].said.gives, none);
+    let classes = web.sees(|b| lost(b) && all[b].said.makes, none);
+    let handed = web.sees(hands_on, none);
+    let hidden = (0..all.len()).map(|b| {
+        let said = all[b].said;
+        let plugin = scripts.projects[b] || handed.projects[b];
+        let class = classes.projects[b] && said.loads.off;
+        (plugin && said.loads.here)
+            || class
+            || ((plugin || classes.projects[b]) && said.takes)
+            || [&scripts, &classes, &handed].iter().any(|s| s.own[b])
+    });
+    let hidden = builds.with_members(hidden.collect());
+    // A plugin of that logic which is a class can call what it was handed.
+    let by_class = (0..all.len()).map(|b| handed.projects[b] || handed.own[b]);
+    let by_class = builds.with_members(by_class.collect());
 
+    // The classes come with a plugin, whichever script of the build has it.
+    let loads = all.iter().map(|b| b.said.loads.any || b.said.takes);
+    let loads = builds.with_members(loads.collect());
     let strange = |b: usize, s: usize| {
         let of = uses[s];
-        (included[b] && of.any) || (own[b] && of.more) || (hidden[b] && of.names)
+        (included[b] && (of.plugin || (of.names && loads[b])))
+            || (own[b] && (of.bare || of.names))
+            || (hidden[b] && of.names)
+            || (by_class[b] && of.class)
     };
     // What settings do is for all projects, and their note says so.
     let settings = g.settings.iter().filter(|(root, s)| {
-        let b = builds.root(root);
-        b.is_some_and(|b| (included[b] && uses[**s].any) || (hidden[b] && uses[**s].names))
+        let of = uses[**s];
+        builds.root(root).is_some_and(|b| {
+            (sees.settings[b] && (of.plugin || (of.names && of.loads.any)))
+                || ((scripts.settings[b] || handed.settings[b]) && of.names && of.loads.here)
+                || (handed.settings[b] && of.class)
+                || (classes.settings[b] && of.names && of.loads.off)
+        })
     });
     let mut out: HashSet<usize> = settings.map(|(_, &s)| s).collect();
     // The builds with a script that is noted. A note at the root script
@@ -283,13 +352,52 @@ pub(super) fn noted(
     out
 }
 
-/// What `has` something, and all that is reached from it: `to`, by number.
-fn carry(to: &[Vec<usize>], mut has: Vec<bool>) -> Vec<bool> {
-    let mut open: Vec<usize> = (0..has.len()).filter(|&n| has[n]).collect();
+/// Where something is from: up to two builds, which are enough to say whether
+/// there is another one than a given one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct From([Option<usize>; 2]);
+
+/// The build that is none of those that are known.
+const UNKNOWN: usize = usize::MAX;
+
+impl From {
+    /// Whether it was not there and is now.
+    fn add(&mut self, b: usize) -> bool {
+        let new = !self.0.contains(&Some(b));
+        let free = self.0.iter_mut().find(|s| s.is_none());
+        match free.filter(|_| new) {
+            Some(slot) => {
+                *slot = Some(b);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn all(self) -> impl Iterator<Item = usize> {
+        self.0.into_iter().flatten()
+    }
+
+    fn other_than(self, b: usize) -> bool {
+        self.all().any(|o| o != b)
+    }
+}
+
+/// What each `has`, and all that is reached from it: `to`, by number. One
+/// changes twice at most.
+fn carry(to: &[Vec<usize>], mut has: Vec<From>) -> Vec<From> {
+    let mut open: Vec<usize> = (0..has.len())
+        .filter(|&n| has[n].all().count() > 0)
+        .collect();
     while let Some(n) = open.pop() {
+        let from = has[n];
         for &t in &to[n] {
             step(1);
-            if !std::mem::replace(&mut has[t], true) {
+            let mut new = false;
+            for b in from.all() {
+                new |= has[t].add(b);
+            }
+            if new {
                 open.push(t);
             }
         }
@@ -297,29 +405,131 @@ fn carry(to: &[Vec<usize>], mut has: Vec<bool>) -> Vec<bool> {
     has
 }
 
-/// By build, those that are made with it.
-fn users(all: &[Place]) -> Vec<Vec<usize>> {
-    let mut users: Vec<Vec<usize>> = vec![Vec::new(); all.len()];
-    for (b, of) in all.iter().enumerate() {
-        // The sources of a build do not see its `buildSrc`; its scripts do.
-        let src = of.src.filter(|_| of.said.strange);
-        for i in of.includes.iter().copied().chain(src) {
-            step(1);
-            users[i].push(b);
-        }
-    }
-    users
+/// [`carry`] of what has no place it is from.
+fn reached(to: &[Vec<usize>], has: impl Iterator<Item = bool>) -> Vec<bool> {
+    let from = |h: bool| From([h.then_some(0), None]);
+    let has = carry(to, has.map(from).collect());
+    has.into_iter().map(|h| h.all().count() > 0).collect()
 }
 
-/// The builds that see an included one of `gone`: those that include it, and
-/// all that is included beside it, with their `buildSrc`.
-fn sees(all: &[Place], gone: &[bool], mut has: Vec<bool>) -> Vec<bool> {
-    let mut to = Vec::with_capacity(all.len());
-    for (b, has) in all.iter().zip(&mut has) {
-        *has |= b.includes.iter().any(|&i| gone[i]);
-        to.push(b.includes.iter().copied().chain(b.src).collect());
+/// Which builds are made with which.
+struct Web<'a> {
+    all: &'a [Place],
+    /// By build, those that are made with it: they hand on its classes.
+    users: Vec<Vec<usize>>,
+    /// By build, those that include it, and the other way round, there with
+    /// its `buildSrc`.
+    up: Vec<Vec<usize>>,
+    down: Vec<Vec<usize>>,
+    /// By build, the one it is the `buildSrc` of, or itself.
+    family: Vec<usize>,
+    /// It is a `buildSrc`, or one includes it.
+    of_src: Vec<bool>,
+}
+
+/// Which builds can use something that a part of the logic has.
+struct Seen {
+    /// Those whose projects can, by a plugin.
+    projects: Vec<bool>,
+    /// Those whose settings can.
+    settings: Vec<bool>,
+    /// Those whose `buildSrc` has it.
+    own: Vec<bool>,
+}
+
+impl<'a> Web<'a> {
+    fn new(all: &'a [Place]) -> Self {
+        let mut users = vec![Vec::new(); all.len()];
+        let mut up = users.clone();
+        let mut down = users.clone();
+        let mut family: Vec<usize> = (0..all.len()).collect();
+        for (b, of) in all.iter().enumerate() {
+            // The sources of a build do not see its `buildSrc`; its scripts do.
+            // What `pluginManagement` includes is no library for them.
+            let libraries = of.includes.iter().copied();
+            for i in libraries.chain(of.src.filter(|_| of.said.strange)) {
+                step(1);
+                users[i].push(b);
+            }
+            let included = of.includes.iter().chain(&of.managed).copied();
+            for i in included {
+                step(1);
+                up[i].push(b);
+                down[b].push(i);
+            }
+            down[b].extend(of.src);
+            // One in another: `buildSrc/buildSrc`.
+            let mut above = b;
+            while let Some(src) = all[above].src {
+                step(1);
+                family[src] = family[b];
+                above = src;
+            }
+        }
+        let src: HashSet<usize> = all.iter().filter_map(|p| p.src).collect();
+        let of_src = reached(&down, (0..all.len()).map(|b| src.contains(&b)));
+        Web {
+            all,
+            users,
+            up,
+            down,
+            family,
+            of_src,
+        }
     }
-    carry(&to, has)
+
+    /// Who can use what the builds `gone` have. `said`: which builds include
+    /// some that are not known.
+    fn sees(&self, gone: impl Fn(usize) -> bool, said: impl Fn(usize) -> Said) -> Seen {
+        let count = self.all.len();
+        let from = |b: usize| From([gone(b).then(|| self.family[b]), None]);
+        let gone = carry(&self.users, (0..count).map(from).collect());
+        let add = |to: &mut From, more: From| {
+            for b in more.all() {
+                to.add(b);
+            }
+        };
+        // What is included in the usual way is there for all builds that some
+        // build is made with.
+        let mut below = vec![From::default(); count];
+        for (b, of) in self.all.iter().enumerate() {
+            for &i in &of.includes {
+                step(1);
+                add(&mut below[b], gone[i]);
+            }
+            if said(b).open {
+                below[b].add(UNKNOWN);
+            }
+        }
+        let below = carry(&self.up, below);
+        let around = carry(&self.down, below.clone());
+        let mut seen = Seen {
+            projects: Vec::with_capacity(count),
+            settings: Vec::with_capacity(count),
+            own: Vec::with_capacity(count),
+        };
+        for (b, of) in self.all.iter().enumerate() {
+            let mut managed = From::default();
+            for &i in &of.managed {
+                step(1);
+                add(&mut managed, gone[i]);
+                add(&mut managed, below[i]);
+            }
+            if said(b).managed_open {
+                managed.add(UNKNOWN);
+            }
+            let other = |from: From| from.other_than(self.family[b]);
+            let all = other(around[b]);
+            // What its `buildSrc` includes is there for its own projects.
+            let by_src = of.src.is_some_and(|s| other(below[s]));
+            seen.projects.push(all || other(managed) || by_src);
+            seen.settings
+                .push(other(managed) || (all && self.of_src[b]));
+            seen.own
+                .push(of.src.is_some_and(|s| gone[s] != From::default()));
+        }
+        seen
+    }
 }
 
 /// What each script uses, also through the scripts that it applies.
@@ -347,31 +557,49 @@ fn uses(g: &Gradle<'_>, files: &Files<'_>, applies: &[Vec<usize>]) -> Vec<Uses> 
             }
         }
     }
+    let known = Known::new(g, files);
+    let named = |r: &gradle_reach::Reach| r.strange.calls || (known.sets && r.strange.names);
     let of = |s: &super::Script<'_>| {
         let reach = files.reach.get(s.file.path.as_str());
         let mut out = Uses {
-            names: reach.is_some_and(|r| r.strange.names),
-            more: reach.is_some_and(|r| r.strange.names),
-            any: false,
+            names: reach.is_some_and(named),
+            ..Uses::default()
         };
         let dir = dirname(&s.file.path);
         let root = g.build_root(dir);
-        for u in &s.facts.uses {
+        let applied = s.facts.uses.iter().map(|u| (&u.named, true));
+        let off = s.facts.off.iter().map(|n| (n, false));
+        for (named, applied) in applied.chain(off) {
             step(root.len());
             let versioned = |id: &str| versions.contains(&(root.clone(), id));
-            let known = match &u.named {
+            // Its id, and whether it has a version.
+            let (id, pinned) = match named {
                 Named::Id(id) if gradle_reach::is_core_plugin(id) => continue,
-                Named::Id(id) => versioned(id),
-                Named::Alias(catalog, alias) => g
-                    .catalog_near(dir, catalog.as_deref().unwrap_or("libs"))
-                    .and_then(|c| c.plugins.get(&super::alias_key(alias)))
-                    .is_some_and(|p| has_version(p) || versioned(&p.id)),
-                Named::Class(_) | Named::Computed => false,
+                Named::Id(id) => (Some(id.as_str()), versioned(id)),
+                Named::Alias(catalog, alias) => {
+                    let near = g.catalog_near(dir, catalog.as_deref().unwrap_or("libs"));
+                    let p = near.and_then(|c| c.plugins.get(&super::alias_key(alias)));
+                    let pinned = p.is_some_and(|p| has_version(p) || versioned(&p.id));
+                    (p.map(|p| p.id.as_str()), pinned)
+                }
+                Named::Class(_) | Named::Computed => (None, false),
             };
-            out.any = true;
-            out.more |= !known;
+            out.plugin |= applied;
+            out.bare |= applied && !pinned;
+            let here = !pinned || id.is_none_or(|id| known.makes(id));
+            let script =
+                |id: &str| g.conventions.contains_key(id) || known.for_settings.contains_key(id);
+            out.class |= applied && here && !id.is_some_and(script);
+            // A script that is a plugin of settings has names of its own.
+            let settings = script_kind(&s.file.path) == Some(ScriptKind::Settings);
+            let calls = |id: &str| known.for_settings.get(id) == Some(&true);
+            out.names |= applied && settings && id.is_some_and(calls);
+            out.loads.add(Loads {
+                any: true,
+                here,
+                off: here && !applied,
+            });
         }
-        out.any |= out.more;
         out
     };
     let own: Vec<Uses> = g.scripts.iter().map(of).collect();
@@ -385,11 +613,101 @@ fn uses(g: &Gradle<'_>, files: &Files<'_>, applies: &[Vec<usize>]) -> Vec<Uses> 
         }
     }
     // Whoever applies a script has what it has.
-    let carry = |has: fn(&Uses) -> bool| carry(&used_by, own.iter().map(has).collect());
-    let (any, more, names) = (carry(|u| u.any), carry(|u| u.more), carry(|u| u.names));
-    let all = any.into_iter().zip(more).zip(names);
-    all.map(|((any, more), names)| Uses { any, more, names })
-        .collect()
+    let carry = |has: fn(&Uses) -> bool| reached(&used_by, own.iter().map(has));
+    let plugin = carry(|u| u.plugin);
+    let bare = carry(|u| u.bare);
+    let class = carry(|u| u.class);
+    let names = carry(|u| u.names);
+    let all = own.iter().enumerate().map(|(s, u)| Uses {
+        plugin: plugin[s],
+        bare: bare[s],
+        class: class[s],
+        names: names[s],
+        loads: u.loads,
+    });
+    all.collect()
+}
+
+/// The plugins that some build of the repository makes, as far as the scripts
+/// say.
+struct Known<'g> {
+    ids: HashSet<&'g str>,
+    /// One has an id that is computed: it can be any.
+    any: bool,
+    /// One that is a script gives its projects functions of any name.
+    sets: bool,
+    /// Those of settings that are scripts: whether one, or another that it
+    /// applies, has a name that is not Gradle's own.
+    for_settings: HashMap<&'g str, bool>,
+}
+
+impl<'g> Known<'g> {
+    fn new(g: &'g Gradle<'_>, files: &'g Files<'_>) -> Self {
+        let mut ids: HashSet<&str> = g.conventions.keys().map(String::as_str).collect();
+        let mut any = false;
+        let own = g.conventions.values().filter_map(|&s| g.scripts.get(s));
+        let own = own.map(|s| s.file.path.as_str());
+        let sets = own.chain(files.settings_plugins.iter().map(|(p, _)| *p));
+        let sets = sets.filter_map(|p| files.reach.get(p)).any(|r| {
+            step(known::SETS.len());
+            known::SETS.iter().any(|w| r.words.contains(*w))
+        });
+        let name_of = |path: &'g str| {
+            let name = super::basename(path);
+            let name = name.strip_suffix(".kts").unwrap_or(name);
+            name.strip_suffix(".settings.gradle")
+        };
+        let plugins = &files.settings_plugins;
+        let at: HashMap<&str, usize> = plugins
+            .iter()
+            .enumerate()
+            .filter_map(|(n, (path, _))| Some((name_of(path)?, n)))
+            .collect();
+        ids.extend(at.keys());
+        let mut used_by: Vec<Vec<usize>> = vec![Vec::new(); plugins.len()];
+        for (n, (_, facts)) in plugins.iter().enumerate() {
+            for u in &facts.uses {
+                step(1);
+                if let Named::Id(id) = &u.named
+                    && let Some(&used) = at.get(id.as_str())
+                {
+                    used_by[used].push(n);
+                }
+            }
+        }
+        let names = plugins.iter().map(|(path, _)| {
+            let reach = files.reach.get(path);
+            reach.is_some_and(|r| r.strange.calls || (sets && r.strange.names))
+        });
+        let names = reached(&used_by, names);
+        // Two builds can have one of the same name.
+        let mut for_settings: HashMap<&str, bool> = HashMap::new();
+        for ((path, _), &calls) in plugins.iter().zip(&names) {
+            step(1);
+            if let Some(name) = name_of(path) {
+                *for_settings.entry(name).or_default() |= calls;
+            }
+        }
+        for (_, named, _) in &files.registered {
+            step(1);
+            match named {
+                Named::Id(id) => {
+                    ids.insert(id);
+                }
+                _ => any = true,
+            }
+        }
+        Known {
+            ids,
+            any,
+            sets,
+            for_settings,
+        }
+    }
+
+    fn makes(&self, id: &str) -> bool {
+        self.any || self.ids.contains(id)
+    }
 }
 
 /// The folders of builds and projects, by their paths.
@@ -423,15 +741,21 @@ impl Paths {
             let Some(f) = g.settings_facts(root) else {
                 continue;
             };
-            for i in f.include_builds.iter().filter_map(|d| join(root, d)) {
-                let i = p.build(&i);
-                p.all[b].includes.push(i);
+            for (n, dir) in f.include_builds.iter().enumerate() {
+                let Some(dir) = join(root, dir) else { continue };
+                let i = p.build(&dir);
+                let of = &mut p.all[b];
+                match f.managed_builds.binary_search(&n) {
+                    Ok(_) => of.managed.push(i),
+                    Err(_) => of.includes.push(i),
+                }
             }
             let dirs = projects_of(f, root).filter_map(|(dir, _)| dir);
             p.projects.extend(dirs.map(|dir| (dir, b)));
             p.all[b].said = Said {
                 anywhere: f.names_unread || f.places_unread,
                 open: f.include_unread,
+                managed_open: f.managed_unread,
                 ..Said::default()
             };
         }
@@ -461,8 +785,10 @@ impl Paths {
             p.all[first].src = Some(second);
         }
         for b in &mut p.all {
-            b.includes.sort_unstable();
-            b.includes.dedup();
+            for all in [&mut b.includes, &mut b.managed] {
+                all.sort_unstable();
+                all.dedup();
+            }
         }
         p
     }
@@ -548,9 +874,10 @@ impl<'g> Builds<'g> {
                 let more = reach.applies.iter().any(|(_, t)| {
                     let of = target_of(at, dir, dir, t).and_then(|t| applied.get(&t));
                     of.is_none_or(|of| says(&of.words, PLACES))
-                }) || (by_plugin && uses.any);
-                if let Some(b) = self.root(dir).filter(|_| more) {
-                    self.all[b].said.open = true;
+                }) || (by_plugin && uses.plugin);
+                if let Some(b) = self.root(dir) {
+                    self.all[b].said.open |= more;
+                    self.all[b].said.loads.add(uses.loads);
                 }
                 continue;
             }
@@ -569,7 +896,8 @@ impl<'g> Builds<'g> {
                 makes,
                 gives: kind == Some(ScriptKind::Convention),
                 takes: reach.words.contains("buildscript"),
-                strange: uses.more,
+                strange: uses.bare || uses.names,
+                loads: uses.loads,
                 ..Said::default()
             };
             self.say(self.at(dir), said);
@@ -613,6 +941,7 @@ impl<'g> Builds<'g> {
         for b in &mut self.all {
             let s = &mut b.said;
             s.open &= any;
+            s.managed_open &= any;
             s.away |= s.open || (s.anywhere && any);
         }
     }

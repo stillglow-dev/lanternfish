@@ -1782,7 +1782,7 @@ const CASES: &[(&str, &str, Files, Want)] = &[
     gradle_included!(
         "k/gradle-included-helper",
         Not("build.gradle"),
-        "commonDeps()\n"
+        "org.ex.Common.on(project)\n"
     ),
     gradle_included!("k/gradle-included-read", Healthy, ""),
     // `includeFlat`: a project beside the folder of the settings script.

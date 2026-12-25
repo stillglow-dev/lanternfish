@@ -693,6 +693,8 @@ struct Facts {
     plugins: Vec<PluginUse>,
     /// Every plugin the script applies; not those with `apply false`.
     uses: Vec<Applied>,
+    /// Those with `apply false`: only their classes are there.
+    off: Vec<gradle_reach::Named>,
     /// Plugins that the `pluginManagement` of a settings script gives a
     /// version.
     managed: Vec<String>,
@@ -739,6 +741,12 @@ struct Facts {
     /// The same of `includeFlat`: projects beside the folder of the script.
     include_flat: Vec<(String, u32)>,
     include_builds: Vec<String>,
+    /// Those of `include_builds` that `pluginManagement` names, by place.
+    /// Gradle has the plugins of these for this build only, and before the
+    /// settings run.
+    managed_builds: Vec<usize>,
+    /// `pluginManagement` has an `includeBuild` that was not read.
+    managed_unread: bool,
     /// How many `includeBuild` name a build in a way that was read.
     included: usize,
     /// An `includeBuild` that was not.
@@ -1464,6 +1472,7 @@ impl Scanner<'_> {
         if self.settings {
             let named = self.toks.iter().filter(|t| t.is_id("includeBuild"));
             self.f.include_unread = named.count() > self.f.included;
+            self.f.managed_unread = self.managed() > self.f.managed_builds.len();
             let count = |of: &dyn Fn(usize, &Tok) -> bool| {
                 let all = self.toks.iter().enumerate();
                 all.filter(|(i, t)| of(*i, t)).count()
@@ -1567,7 +1576,7 @@ impl Scanner<'_> {
             if inner_name == "plugins" {
                 return self.plugin_statement(i, any("pluginManagement"), true);
             }
-            return self.settings_statement(i, inner_name);
+            return self.settings_statement(i, inner_name, any("pluginManagement"));
         }
         if inner_name == "plugins" && !any("pluginManagement") && !any("protobuf") {
             let own = blocks.len() == 1;
@@ -1690,7 +1699,22 @@ impl Scanner<'_> {
         self.assignment(h, top, all, ext, publishing, inner_name == "base")
     }
 
-    fn settings_statement(&mut self, i: usize, inner_name: &str) -> Option<usize> {
+    /// How many `includeBuild` are in a `pluginManagement` block.
+    fn managed(&self) -> usize {
+        let mut end = 0usize;
+        let mut found = 0usize;
+        for (i, t) in self.toks.iter().enumerate() {
+            crate::work::step(1);
+            if t.is_id("pluginManagement") && self.tok(i + 1).is_some_and(|t| t.is_p('{')) {
+                // Without its bracket it goes on to the end.
+                end = end.max(self.m.get(i + 1).copied().unwrap_or(NO_MATCH));
+            }
+            found += usize::from(i < end && t.is_id("includeBuild"));
+        }
+        found
+    }
+
+    fn settings_statement(&mut self, i: usize, inner_name: &str, managed: bool) -> Option<usize> {
         let t = self.tok(i)?.clone();
         if t.is_id("include") {
             let (args, end) = call_args(self.toks, self.m, i)?;
@@ -1732,6 +1756,9 @@ impl Scanner<'_> {
         if t.is_id("includeBuild") {
             let (args, end) = call_args(self.toks, self.m, i)?;
             if let Some(path) = args.first().and_then(|a| included_path(a)) {
+                if managed {
+                    self.f.managed_builds.push(self.f.include_builds.len());
+                }
                 self.f.include_builds.push(path);
                 self.f.included += 1;
             }
@@ -1952,7 +1979,9 @@ impl Scanner<'_> {
             // accessor of a script plugin, `my.conventions`.
             self.f.applied.push(t.text.clone());
             let id = ident_chain(line).join(".");
-            if own && !managed && !off {
+            if own && !managed && off {
+                self.f.off.push(Named::Id(id));
+            } else if own && !managed {
                 self.f.uses.push(Applied {
                     named: Named::Id(id),
                     line: t.line,
@@ -1984,7 +2013,9 @@ impl Scanner<'_> {
         if managed {
             return Some(end);
         }
-        if own && !off {
+        if own && off {
+            self.f.off.push(named);
+        } else if own {
             self.f.uses.push(Applied {
                 named,
                 line: t.line,

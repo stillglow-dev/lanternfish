@@ -302,7 +302,16 @@ pub(super) fn registered(toks: &[Tok], m: &[usize]) -> Vec<(Named, Option<String
         if !(class || t.is_id("id")) {
             continue;
         }
+        // `val id = x` is a variable.
+        let before = i.checked_sub(1).and_then(|k| toks.get(k));
+        if before.is_some_and(|b| b.kind == Kind::Ident && b.line == t.line && !b.is_id("else")) {
+            continue;
+        }
         let Some(next) = toks.get(i + 1) else { break };
+        // Nor is `id == x` a value of it.
+        if next.is_p('=') && toks.get(i + 2).is_some_and(|t| t.is_p('=')) {
+            continue;
+        }
         let from = if next.is_p('=') || (class && next.is_p('(')) {
             i + 2
         } else if next.is_p('.') && toks.get(i + 2).is_some_and(|s| s.is_id("set")) {

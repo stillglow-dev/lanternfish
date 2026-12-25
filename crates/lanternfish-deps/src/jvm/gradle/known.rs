@@ -1,12 +1,21 @@
 //! Which names and signs of a script are Gradle's own, for a build of which
 //! some logic is away. What is not may call something in there.
 //!
-//! In Groovy a name is enough: code that is away has a class of its own, and
-//! is given the project. In Kotlin a function or a property for `Project` can
+//! In Groovy code that is away is called by the name of its class, or it is
+//! given the project. A function or a property of any other name is there only
+//! when a plugin sets it, in the extra properties or as an extension: a plugin
+//! that is not read is noted for itself, and one that is a script says that it
+//! sets some ([`SETS`]). In Kotlin a function or a property for `Project` can
 //! have any name, without an import: `license()`, `project("x", 1)` and
-//! `project += "x"` are calls of the logic when it has them. What Gradle has
-//! itself wins over these, so there a name counts only where Gradle has it
-//! ([`INSIDE`], [`IN_BLOCKS`]) and in the form that it has ([`ANYWHERE`]).
+//! `project += "x"` are calls of the logic when it has them. A member of what a
+//! block is for wins over these, so there a name counts only where Gradle has
+//! it ([`INSIDE`], [`IN_BLOCKS`]) and in the form that it has ([`ANYWHERE`]).
+//!
+//! What Gradle has as a function beside its classes does not win: `java { }`,
+//! `kotlin("x")`, `println()` and `listOf()` call the logic's own function of
+//! that name when it has one without a package. Nearly every script uses these,
+//! so they count as Gradle's, and the operator guide says that such a call is
+//! not disclosed.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -21,9 +30,15 @@ use crate::work::step;
 pub(in crate::jvm) struct Strange {
     /// It has a name that is not known to be Gradle's own, or its own.
     pub(in crate::jvm) names: bool,
+    /// Such a name can be code of the build logic by itself.
+    pub(in crate::jvm) calls: bool,
     /// It names folders of sources that are not those that are read.
     pub(in crate::jvm) sources: bool,
 }
+
+/// With one of these words a plugin can give its projects functions of any
+/// name.
+pub(super) const SETS: &[&str] = &["convention", "ext", "extensions", "extra", "metaClass"];
 
 /// Names that Gradle, its own plugins, Java, Kotlin and Groovy have beside
 /// those in the lists below, as far as ordinary build scripts use them. With
@@ -40,7 +55,7 @@ FAIL FAIL_ON_PROJECT_REPOS FAILED false File FileCollection fileMode Files filte
 findAll findByName first flatMap for FULL getByType getting GradleException GradleVersion
 gradleVersion groovy imports in INCLUDE Inject Input InputFile InputFiles Int Integer interface
 Internal internal invoke io isPresent it JacocoReport jacocoTestReport Jar JavaCompile Javadoc
-javadocJar JavaExec JavaLanguageVersion JavaPlugin JavaPluginExtension JavaVersion javax jvm key
+javadocJar JavaExec JavaLanguageVersion JavaPlugin JavaPluginExtension JavaVersion javax jvm JvmVendorSpec key
 last launcherFor length let LibraryElements lifecycle line lines List list logging Long
 mainClassName Map map mavenJava MavenPublication metaInf mkdirs module net new nio null of
 OperatingSystem orElse org orNull out output OutputDirectory OutputFile outputFile Override override
@@ -73,25 +88,65 @@ settings settingsDir signing{ sourceCompatibility sourceSets{ startParameter sub
 targetCompatibility task:13 tasks{ testFixtures:12 testing{ uri:11 version war{ zipTree:11
 ";
 
-/// The blocks that have names which no other has, and these names.
+/// Those of [`ANYWHERE`] that only settings have.
+const IN_SETTINGS: &[&str] = &[
+    "buildCache",
+    "dependencyResolutionManagement",
+    "enableFeaturePreview",
+    "include",
+    "includeBuild",
+    "includeFlat",
+    "pluginManagement",
+    "settings",
+    "settingsDir",
+    "startParameter",
+];
+
+/// Those that only `dependencies` has, and what is in it.
+const IN_DEPS: &[&str] = &[
+    "enforcedPlatform",
+    "gradleApi",
+    "gradleTestKit",
+    "localGroovy",
+    "platform",
+    "testFixtures",
+];
+
+/// The blocks that have names which no other has, and these names. Each pair
+/// was compared with the classes of Gradle 7.6.4, 8.14.3 and 9.2.1: what the
+/// block is for has a member of that name there. (7.6 lacks
+/// `includeGroupAndSubgroups` and its opposite.)
 const INSIDE: &[(&str, &str)] = &[
-    ("plugins", "alias id version"),
+    ("plugins", "alias id"),
     (
-        "dependencyResolutionManagement pluginManagement",
-        "repositoriesMode resolutionStrategy versionCatalogs",
+        "dependencyResolutionManagement",
+        "defaultLibrariesExtensionName defaultProjectsExtensionName repositoriesMode rulesMode versionCatalogs",
+    ),
+    ("pluginManagement", "resolutionStrategy"),
+    ("eachPlugin", "requested useModule useVersion"),
+    ("buildCache", "local remote"),
+    (
+        "forRepository repositories",
+        "flatDir google gradlePluginPortal ivy maven mavenCentral mavenLocal",
     ),
     (
-        "repositories",
-        "exclusiveContent flatDir google gradlePluginPortal ivy maven mavenCentral mavenLocal",
+        "google maven mavenCentral mavenLocal",
+        "allowInsecureProtocol artifactUrls content credentials isAllowInsecureProtocol mavenContent metadataSources name setUrl url",
     ),
     (
-        "google ivy maven mavenCentral mavenLocal",
-        "allowInsecureProtocol artifactUrls content credentials isAllowInsecureProtocol mavenContent metadataSources name url",
+        "ivy",
+        "allowInsecureProtocol content credentials isAllowInsecureProtocol metadataSources name patternLayout setUrl url",
     ),
     (
         "content filter mavenContent",
-        "includeGroup includeModule releasesOnly snapshotsOnly",
+        "includeGroup includeGroupAndSubgroups includeGroupByRegex includeModule includeModuleByRegex includeVersion includeVersionByRegex",
     ),
+    (
+        "content mavenContent",
+        "excludeGroup excludeGroupAndSubgroups excludeGroupByRegex excludeModule excludeModuleByRegex excludeVersion excludeVersionByRegex onlyForConfigurations notForConfigurations",
+    ),
+    ("mavenContent", "releasesOnly snapshotsOnly"),
+    ("repositories", "exclusiveContent"),
     ("exclusiveContent", "filter forRepository"),
     ("credentials", "password username"),
     ("publishing", "publications"),
@@ -101,25 +156,57 @@ const INSIDE: &[(&str, &str)] = &[
     ),
     ("developers", "developer"),
     ("licenses", "license"),
-    ("developer license scm", "distribution id name url"),
+    ("developer", "email id name url"),
+    ("license", "distribution name url"),
+    ("scm", "connection developerConnection url"),
     ("artifacts", "add"),
-    ("dependencies", "add annotationProcessor constraints"),
-    ("constraints", "add because"),
+    ("dependencies", "add constraints"),
+    ("constraints", "add"),
     ("gradlePlugin", "plugins"),
-    ("signing", "required sign"),
+    ("signing", "isRequired required sign"),
     (
         "java",
         "registerFeature toolchain withJavadocJar withSourcesJar",
     ),
-    ("java toolchain", "languageVersion vendor"),
+    ("toolchain", "languageVersion vendor"),
+    ("testing", "suites"),
+    ("versionCatalogs", "create"),
+    // The root project has it.
+    ("tasks", "wrapper"),
+    ("wrapper", "distributionType distributionUrl gradleVersion"),
+];
+
+/// The same of what a plugin makes, so that only a script which has a plugin,
+/// or is given one, can have them.
+const MADE: &[(&str, &str)] = &[
+    ("dependencies", "annotationProcessor"),
     ("sourceSets", "main test"),
     (
         "tasks",
-        "build compileJava compileTestJava jar javadoc processResources processTestResources test wrapper",
+        "build compileJava compileTestJava jar javadoc processResources processTestResources test",
     ),
-    ("testing", "suites"),
-    ("versionCatalogs", "create"),
 ];
+
+/// Blocks of [`INSIDE`] that have nothing else of [`IN_BLOCKS`].
+const WHOLE: &[&str] = &[
+    "constraints",
+    "credentials",
+    "developer",
+    "developers",
+    "google",
+    "ivy",
+    "license",
+    "licenses",
+    "maven",
+    "mavenCentral",
+    "mavenContent",
+    "mavenLocal",
+    "scm",
+    "versionCatalogs",
+];
+
+/// Words of [`IN_BLOCKS`] that a block with such a name lacks.
+const LACKS: &[(&str, &[&str])] = &[("java", &["languageVersion", "vendor"])];
 
 /// Names that what a block configures has: a task, a set of sources, a
 /// publication or a configuration.
@@ -200,7 +287,8 @@ static FORMS: LazyLock<HashMap<&str, Vec<&str>>> = LazyLock::new(|| {
 });
 static BLOCKS: LazyLock<HashSet<&str>> = LazyLock::new(|| IN_BLOCKS.split_whitespace().collect());
 static KNOWN: LazyLock<HashSet<&str>> = LazyLock::new(|| {
-    let inside = INSIDE.iter().flat_map(|(_, names)| names.split(' '));
+    let inside = INSIDE.iter().chain(MADE);
+    let inside = inside.flat_map(|(_, names)| names.split(' '));
     let more = FORMS.keys().chain(BLOCKS.iter()).copied().chain(inside);
     GRADLES.split_whitespace().chain(more).collect()
 });
@@ -213,10 +301,29 @@ fn is_gradles(word: &str) -> bool {
         || gradle_reach::is_core_plugin(word)
 }
 
-/// The names of [`INSIDE`] in a block.
-fn inside(block: &str) -> impl Iterator<Item = &'static str> {
-    let of = move |(blocks, _): &&(&str, &str)| blocks.split(' ').any(|b| b == block);
-    INSIDE.iter().filter(of).flat_map(|(_, n)| n.split(' '))
+/// Whether `names`, [`INSIDE`] or [`MADE`], has `word` in a block.
+fn inside(names: &[(&str, &str)], block: &str, word: &str) -> bool {
+    let has = |list: &str, w: &str| list.split(' ').any(|x| x == w);
+    names.iter().any(|(b, n)| has(b, block) && has(n, word))
+}
+
+/// Where a word of a script is.
+#[derive(Debug, Clone, Copy, Default)]
+struct At<'t> {
+    /// The nearest block that has a name.
+    block: Option<&'t str>,
+    /// One around it is `dependencies`.
+    in_deps: bool,
+    /// The closure around it is given other projects, as `it` or by this name.
+    each: Option<&'t str>,
+}
+
+/// What is known of a whole script.
+#[derive(Clone, Copy)]
+struct Script {
+    settings: bool,
+    /// It applies some plugin, or another script does so for it.
+    plugged: bool,
 }
 
 /// Look for what is not Gradle's own in the names of a script.
@@ -239,20 +346,42 @@ pub(in crate::jvm) fn strange(v: &View<'_>, of: Of<'_>) -> Strange {
             own.insert(&t.text);
         }
     }
+    let script = Script {
+        settings: matches!(of, Of::Settings),
+        plugged: v
+            .toks
+            .iter()
+            .any(|t| t.is_id("plugins") || t.is_id("apply")),
+    };
+    let found = names(v, claims, &own, script, 0);
     Strange {
-        names: names(v, claims, &own, 0),
         sources: sources(v),
+        ..found
     }
 }
 
-fn names(v: &View<'_>, claims: &[(usize, usize)], own: &HashSet<&str>, deep: usize) -> bool {
+fn names(
+    v: &View<'_>,
+    claims: &[(usize, usize)],
+    own: &HashSet<&str>,
+    script: Script,
+    deep: usize,
+) -> Strange {
+    const CALLS: Strange = Strange {
+        names: true,
+        calls: true,
+        sources: false,
+    };
+    let mut found = Strange::default();
+    // The line of an `import`.
+    let mut import = None;
     let mut claim = claims.iter().copied().peekable();
     let mut end = 0usize;
     // The accessors of a catalog have any name: `libs.versions.x.get()`.
     let mut accessor = false;
-    // By open brace, the block around it that has a name.
-    let mut open: Vec<(Option<&str>, usize)> = Vec::new();
-    let mut now: Option<&str> = None;
+    // By open brace, what is around it.
+    let mut open: Vec<(At<'_>, usize)> = Vec::new();
+    let mut now = At::default();
     // How many round brackets are open in it.
     let mut round = 0usize;
     for (i, t) in v.toks.iter().enumerate() {
@@ -260,8 +389,17 @@ fn names(v: &View<'_>, claims: &[(usize, usize)], own: &HashSet<&str>, deep: usi
         if t.is_p('{') {
             open.push((now, round));
             round = 0;
-            let word = v.head(i).word.map(|w| v.toks[w].text.as_str());
-            now = word.filter(|w| !is_keyword(w) && !RUNS.contains(w)).or(now);
+            let head = v.head(i);
+            let word = head.word.map(|w| v.toks[w].text.as_str());
+            let named = word.filter(|w| !is_keyword(w) && !RUNS.contains(w));
+            now = At {
+                block: named.or(now.block),
+                in_deps: now.in_deps || named == Some("dependencies"),
+                each: over_projects(v, head.start, i).or(now.each.filter(|&e| {
+                    // Another closure has an `it` of its own.
+                    e != "it" || word.is_none_or(|w| is_keyword(w) || w == "afterEvaluate")
+                })),
+            };
         } else if t.is_p('}') {
             (now, round) = open.pop().unwrap_or_default();
         } else if t.is_p('(') {
@@ -275,16 +413,28 @@ fn names(v: &View<'_>, claims: &[(usize, usize)], own: &HashSet<&str>, deep: usi
         // What a declaration has is a row, or a row without a usable name.
         if i < end {
             if v.kotlin && t.kind == Kind::Num {
-                return true;
+                return CALLS;
             }
             continue;
         }
         let word = t.text.as_str();
         let member = i > 0 && v.p(i - 1, '.');
         let called = v.called(i) || v.p(i + 1, '{');
+        if t.is_id("import") {
+            import = Some(t.line);
+        }
+        // In Groovy: a class, also a known name, as one of the logic can have it.
+        let mut calls = v.kotlin || import == Some(t.line) || word.starts_with(char::is_uppercase);
         let bad = match t.kind {
             // `"common"(project)`.
-            Kind::Str => v.p(i + 1, '(') || (t.interp && templates(v, word, own, deep)),
+            Kind::Str => {
+                let inner = match t.interp {
+                    true => templates(v, word, own, script, deep),
+                    false => Strange::default(),
+                };
+                calls = v.kotlin || inner.calls;
+                v.p(i + 1, '(') || inner.names
+            }
             Kind::Num => false,
             Kind::Punct => v.kotlin && sign(v, i, own, round > 0),
             Kind::Ident => {
@@ -300,20 +450,29 @@ fn names(v: &View<'_>, claims: &[(usize, usize)], own: &HashSet<&str>, deep: usi
                     let called = called && !v.id(i + 1, "apply");
                     called && !is_gradles(word)
                 } else {
-                    let known = is_gradles(word) && (!v.kotlin || has(v, i, now));
-                    given_away(v, i) || !(known || own.contains(word))
+                    let known = is_gradles(word) && (!v.kotlin || has(v, i, now, script));
+                    let given = given_away(v, i) || hands_on(v, i, now);
+                    calls |= given;
+                    given || !(known || own.contains(word))
                 }
             }
         };
-        if bad {
-            return true;
+        if bad && calls {
+            return CALLS;
         }
+        found.names |= bad;
     }
-    false
+    found
 }
 
-/// Whether the templates of the string `s` have something strange.
-fn templates(v: &View<'_>, s: &str, own: &HashSet<&str>, deep: usize) -> bool {
+/// What the templates of the string `s` have that is strange.
+fn templates(v: &View<'_>, s: &str, own: &HashSet<&str>, script: Script, deep: usize) -> Strange {
+    const UNKNOWN: Strange = Strange {
+        names: true,
+        calls: true,
+        sources: false,
+    };
+    let mut found = Strange::default();
     let mut rest = s;
     while let Some((_, after)) = rest.split_once('$') {
         step(1);
@@ -326,7 +485,7 @@ fn templates(v: &View<'_>, s: &str, own: &HashSet<&str>, deep: usize) -> bool {
                     open == 0
                 });
                 // Without an end it is not known.
-                let Some(end) = end else { return true };
+                let Some(end) = end else { return UNKNOWN };
                 rest = &code[end..];
                 &code[..end]
             }
@@ -342,7 +501,7 @@ fn templates(v: &View<'_>, s: &str, own: &HashSet<&str>, deep: usize) -> bool {
             continue;
         }
         if deep == MAX_TEMPLATES {
-            return true;
+            return UNKNOWN;
         }
         step(code.len());
         let toks = lex(code, v.kotlin, MAX_NESTING);
@@ -353,11 +512,13 @@ fn templates(v: &View<'_>, s: &str, own: &HashSet<&str>, deep: usize) -> bool {
             m: &m,
             kotlin,
         };
-        if names(&v, &[], own, deep + 1) {
-            return true;
+        let inner = names(&v, &[], own, script, deep + 1);
+        if inner.calls {
+            return inner;
         }
+        found.names |= inner.names;
     }
-    false
+    found
 }
 
 /// Most brackets in brackets of a template that are looked at.
@@ -378,6 +539,77 @@ fn given_away(v: &View<'_>, i: usize) -> bool {
     let compared = i > 1 && v.p(i - 1, '=') && (v.p(i - 2, '=') || v.p(i - 2, '!'));
     let read = v.kotlin && i > 0 && v.id(i - 1, "by");
     (handle || word == "this") && !used && !compared && !read
+}
+
+/// The name that the closure at `open` has for what it is given, when the
+/// statement from `start` on is over projects: `subprojects { p -> }`.
+fn over_projects<'t>(v: &View<'t>, start: usize, open: usize) -> Option<&'t str> {
+    let head = v.toks.get(start.max(open.saturating_sub(MAX_HEAD))..open)?;
+    let over = head.iter().any(|t| {
+        step(1);
+        PROJECTS.iter().any(|w| t.is_id(w))
+    });
+    let named = v.p(open + 2, '-') && v.p(open + 3, '>');
+    let name = v.toks.get(open + 1).filter(|_| named);
+    over.then(|| name.map_or("it", |t| t.text.as_str()))
+}
+
+/// What gives a closure other projects.
+const PROJECTS: &[&str] = &[
+    "allprojects",
+    "childProjects",
+    "getAllprojects",
+    "getSubprojects",
+    "subprojects",
+];
+
+/// Most tokens before a closure that are looked at.
+const MAX_HEAD: usize = 32;
+
+/// Whether the project that a closure is given is handed on at `i` to a
+/// function of a class: `subprojects { Files.add(it) }`.
+fn hands_on(v: &View<'_>, i: usize, now: At<'_>) -> bool {
+    let Some(name) = now.each else { return false };
+    let word = &v.toks[i];
+    let of = i
+        .checked_sub(1)
+        .filter(|_| word.is_id(name) || word.is_id("delegate"));
+    let Some(before) = of else { return false };
+    // Not a value of it.
+    if ['.', '(', '{', '[', '?', '-']
+        .iter()
+        .any(|&c| v.p(i + 1, c))
+    {
+        return false;
+    }
+    // `Files.add(it)`, `Files.add(x, it)` and in Groovy `Files.add it`.
+    let called = match v.p(before, '(') || v.p(before, ',') {
+        true => opened(v, before).and_then(|o| o.checked_sub(1)),
+        false => Some(before),
+    };
+    let Some(f) = called.filter(|&f| v.toks[f].kind == Kind::Ident && f > 1) else {
+        return false;
+    };
+    let class = &v.toks[f - 2];
+    v.p(f - 1, '.')
+        && class.kind == Kind::Ident
+        && class.text.starts_with(char::is_uppercase)
+        && !["Objects", "String"].contains(&class.text.as_str())
+}
+
+/// The round bracket that is open at `k`, when it is near.
+fn opened(v: &View<'_>, mut k: usize) -> Option<usize> {
+    for _ in 0..MAX_HEAD {
+        step(1);
+        if v.p(k, '(') {
+            return Some(k);
+        }
+        if [')', ']', '}'].iter().any(|&c| v.p(k, c)) {
+            k = v.pair(k).filter(|&o| o < k)?;
+        }
+        k = k.checked_sub(1)?;
+    }
+    None
 }
 
 /// How the word at `i` is called: the place of the bracket, behind `<T>`.
@@ -401,9 +633,9 @@ fn call(v: &View<'_>, i: usize) -> Option<usize> {
 /// Most tokens of the types of a call that are looked at.
 const MAX_TYPES: usize = 32;
 
-/// Whether Gradle has the name at `i` of a Kotlin script there, in the block
-/// `now`, and in that form.
-fn has(v: &View<'_>, i: usize, now: Option<&str>) -> bool {
+/// Whether Gradle has the name at `i` of a Kotlin script there and in that
+/// form.
+fn has(v: &View<'_>, i: usize, now: At<'_>, script: Script) -> bool {
     let word = v.toks[i].text.as_str();
     let forms = FORMS.get(word);
     let class = word.starts_with(char::is_uppercase);
@@ -425,16 +657,25 @@ fn has(v: &View<'_>, i: usize, now: Option<&str>) -> bool {
     if class || is_keyword(word) || ["it", "this", "true", "false", "null"].contains(&word) {
         return true;
     }
-    if now.is_some_and(|b| inside(b).any(|n| n == word)) {
-        return true;
+    if let Some(block) = now.block {
+        if inside(INSIDE, block, word) || (script.plugged && inside(MADE, block, word)) {
+            return true;
+        }
+        // `java`, `` `maven-publish` ``, `id("x") version "1"`.
+        if block == "plugins" && (gradle_reach::is_core_plugin(word) || word == "version") {
+            return true;
+        }
+        let holds = HOLDERS.contains(&block) || WHOLE.contains(&block);
+        let lacks = LACKS.iter().any(|(b, n)| *b == block && n.contains(&word));
+        if BLOCKS.contains(word) && !lacks && (!holds || FINDS.contains(&word)) {
+            return true;
+        }
     }
-    // `java`, `` `maven-publish` ``.
-    if now == Some("plugins") && gradle_reach::is_core_plugin(word) {
-        return true;
-    }
-    let holds = now.is_none_or(|b| HOLDERS.contains(&b));
-    if BLOCKS.contains(word) && now.is_some() && (!holds || FINDS.contains(&word)) {
-        return true;
+    // Something of another kind of script, or of another block.
+    if (IN_SETTINGS.contains(&word) && !script.settings)
+        || (IN_DEPS.contains(&word) && !now.in_deps)
+    {
+        return false;
     }
     match forms {
         Some(f) => fits(v, i, f),

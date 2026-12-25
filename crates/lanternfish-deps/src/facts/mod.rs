@@ -105,8 +105,14 @@ use crate::version::{Scheme, Version};
 /// of Gradle's own, is noted; so are a helper of an included build whose
 /// sources are not looked at, and a plugin with a version where an included
 /// build registers some by computed ids. 20 to 26 were given to changes made
-/// beside this one.
-pub const RESOLVER_VERSION: &str = "27";
+/// beside that one. 36: a note on Gradle build logic that is not read is only
+/// made where Gradle has the logic (not on settings for a build that they
+/// include outside of `pluginManagement`, nor on the scripts of the build
+/// itself), and one is made for a helper of a library that the logic takes from
+/// an included build, for one beside a plugin with `apply false`, and for a
+/// project that a closure is given and hands on. 28 to 35 were given to changes
+/// made beside this one.
+pub const RESOLVER_VERSION: &str = "36";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;
