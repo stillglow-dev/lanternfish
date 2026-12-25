@@ -8750,6 +8750,35 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
         }
     }
 
+    /// The files that the parser asks for, each once.
+    #[test]
+    fn the_files_of_rush_and_the_hooks_of_pnpm_are_asked_for_once() {
+        let all = [
+            ".npmrc",
+            ".pnpmfile.cjs",
+            "common/config/rush/.pnpmfile.cjs",
+            "common/config/rush/pnpm-config.json",
+            "common/config/subspaces/s/.pnpmfile-subspace.cjs",
+            "package.json",
+            "pnpm-workspace.yaml",
+            "rush.json",
+        ];
+        // The last ones are no files of Rush, or not read.
+        let others = [
+            "config/pnpm-config.json",
+            ".npm-extension.cjs",
+            "binding.gyp",
+        ];
+        let paths: Vec<&str> = all.iter().chain(&others).copied().collect();
+        let mut asked: Vec<String> = Vec::new();
+        for request in JsParser.detect(&paths) {
+            assert_eq!(request.kind, FileKind::Manifest, "{}", request.path);
+            asked.push(request.path);
+        }
+        asked.sort();
+        assert_eq!(asked, all);
+    }
+
     /// Every project that Rush lists has one note.
     #[test]
     fn many_files_of_rush_keep_the_notes_few() {

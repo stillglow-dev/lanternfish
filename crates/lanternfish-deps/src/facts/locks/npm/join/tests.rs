@@ -4717,6 +4717,30 @@ fn a_member_whose_manifest_is_not_read_leaves_the_lockfile_in_doubt() {
     assert_eq!(given("docs/x/package.json", b"{"), StartsState::Read);
 }
 
+/// Of the files that are there and not read only a manifest or the file of a
+/// pnpm workspace can be the workspace of the packages below it. Settings and
+/// hooks beside it, of npm, pnpm or Rush, are none.
+#[test]
+fn a_setting_that_is_not_read_is_no_workspace_above() {
+    let all = with_p(r#""p""#).map(|(path, text)| (format!("w/{path}"), text));
+    let files: Vec<(&str, &[u8])> = all.iter().map(|(p, t)| (&**p, t.as_bytes())).collect();
+    let run = |unread: &[&str]| first_state(&files, &[], unread, "w/package-lock.json");
+    assert_eq!(run(&[]), StartsState::Read);
+    for root in ["package.json", "pnpm-workspace.yaml"] {
+        assert_eq!(run(&[root]), NOT_COMPARED_STATE, "{root}");
+    }
+    for other in [
+        ".npmrc",
+        ".npm-extension.cjs",
+        "binding.gyp",
+        ".pnpmfile.cjs",
+        "rush.json",
+        "common/config/rush/pnpm-config.json",
+    ] {
+        assert_eq!(run(&[other]), StartsState::Read, "{other}");
+    }
+}
+
 /// Two workspaces in one repository: a link in one says nothing of the other.
 #[test]
 fn a_link_in_one_workspace_leaves_the_others_alone() {

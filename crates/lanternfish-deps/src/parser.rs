@@ -753,6 +753,129 @@ pub fn detect_by_basename(
 mod tests {
     use super::*;
 
+    /// What a parser says of `files` beside a link at `link`: its rows, and its
+    /// notes with their files.
+    fn beside_a_link(
+        parser: &dyn EcosystemParser,
+        files: &[(&str, &str)],
+        link: Option<&str>,
+    ) -> Vec<String> {
+        let entry = |mode, path: &str| TreeEntry {
+            mode,
+            oid: "0".into(),
+            size: Some(1),
+            path: path.as_bytes().to_vec(),
+        };
+        let regular = files.iter().map(|(p, _)| entry(EntryMode::Regular, p));
+        let mut entries: Vec<TreeEntry> = regular.collect();
+        entries.extend(link.map(|p| entry(EntryMode::Symlink, p)));
+        let given = files.iter().map(|(p, _)| *p);
+        let out = parser.parse(&ParseInput {
+            snapshot: &SnapshotId {
+                repo_id: "h/r".into(),
+                ref_name: "refs/heads/main".into(),
+                commit: "0".into(),
+            },
+            files: &files
+                .iter()
+                .map(|(path, text)| SourceFile {
+                    kind: FileKind::Manifest,
+                    path: (*path).to_string(),
+                    blob_oid: "0".into(),
+                    bytes: text.as_bytes().to_vec(),
+                })
+                .collect::<Vec<_>>(),
+            unread: &unread_manifests(parser.group(), &entries, given),
+            gitlinks: &[],
+            symlinks: &[],
+            superproject_url: "",
+            limits: &Limits::DEFAULT,
+        });
+        let rows = out.dependencies.iter().map(|d| d.coordinate.name.clone());
+        let notes = out.diagnostics.iter();
+        let notes = notes.map(|d| format!("{}: {}", d.provenance.path, d.message));
+        rows.chain(notes).collect()
+    }
+
+    /// Each kind of file that can change what others say is told to its parser
+    /// when it is there and not given, and the parser says so of the files that
+    /// it can change.
+    #[test]
+    fn a_file_that_matters_and_is_not_given_is_disclosed() {
+        use crate::js::JsParser;
+        use crate::model::not_in_full::{HOOKS, IMPORTED, OPTIONS, SECTION};
+        use crate::python_dotnet::PythonDotnetParser;
+        const PNPM: &str =
+            r#"{"name": "r", "packageManager": "pnpm@10.0.0", "dependencies": {"b": "1"}}"#;
+        const RUSH: &str = "{ // all\n \"pnpmVersion\": \"9.15.9\", \"projects\": [{\"packageName\": \"a\", \"projectFolder\": \"apps/a\"},] }";
+        const A: &str = r#"{"name": "a", "dependencies": {"b": "1"}}"#;
+        const WEB: &str = "<Project Sdk=\"Microsoft.NET.Sdk.Web\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>";
+        const EXISTS: &str = "<Project><Import Project=\"docs/c.props\" Condition=\"Exists('docs/c.props')\"/></Project>";
+        let rush = [("rush.json", RUSH), ("apps/a/package.json", A)];
+        let js: &dyn EcosystemParser = &JsParser;
+        let net: &dyn EcosystemParser = &PythonDotnetParser;
+        for (parser, files, link, more) in [
+            (
+                js,
+                &[("package.json", PNPM)][..],
+                ".pnpmfile.cjs",
+                format!("package.json: {HOOKS}"),
+            ),
+            (
+                js,
+                &rush,
+                "common/config/rush/pnpm-config.json",
+                format!("apps/a/package.json: {SECTION}"),
+            ),
+            (
+                js,
+                &rush,
+                "common/config/subspaces/s/.pnpmfile-subspace.cjs",
+                format!("apps/a/package.json: {HOOKS}"),
+            ),
+            (
+                net,
+                &[("App.csproj", EXISTS)],
+                "docs/c.props",
+                format!("App.csproj: {IMPORTED}"),
+            ),
+            (
+                net,
+                &[("App.csproj", WEB)],
+                "Pages/Home.razor",
+                "microsoft.aspnetcore.app.internal.assets".to_string(),
+            ),
+            (
+                net,
+                &[("App.csproj", WEB)],
+                "Directory.Build.rsp",
+                format!("App.csproj: {OPTIONS}"),
+            ),
+        ] {
+            let without = beside_a_link(parser, files, None);
+            assert!(!without.contains(&more), "{link} {without:?}");
+            let with = beside_a_link(parser, files, Some(link));
+            assert!(with.contains(&more), "{link} {with:?}");
+        }
+        // The comments in the settings of Rush are no reason for a note.
+        assert_eq!(beside_a_link(js, &rush, None), ["b"]);
+        // This one can take a package from its workspace, which a lockfile
+        // rests on.
+        let of = |link| beside_a_link(js, &[("m/package.json", A)], link);
+        let entry = TreeEntry {
+            mode: EntryMode::Symlink,
+            oid: "0".into(),
+            size: Some(1),
+            path: b"pnpm-workspace.yaml".to_vec(),
+        };
+        let told = unread_manifests(ParserGroup::Js, &[entry], ["m/package.json"]);
+        assert_eq!(told, ["pnpm-workspace.yaml"]);
+        // No parser has a use for these.
+        for link in ["README.md", "a.razor", "x.props", "Cargo.toml"] {
+            assert_eq!(of(None), of(Some(link)), "{link}");
+        }
+    }
+
     #[test]
     fn roles_follow_path_segments() {
         let r = classify_role;
