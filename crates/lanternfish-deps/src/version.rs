@@ -1040,38 +1040,234 @@ impl Together {
         }
     }
 
-    /// Whether the build takes `published` beside all of this. Gradle takes
-    /// a version that every statement allows, and gives up one that a single
-    /// statement does not, unless something forces it.
+    /// Whether the build takes `published` beside all of this, in each way
+    /// that its texts can go.
     fn compat(&self, published: &str) -> (Compat, Option<String>) {
-        let alone = self.all.len() + self.maybe.len() == 1;
-        let of = |raw: &String| {
-            let (mut verdict, note) = compat_one(raw, published);
-            if verdict == Compat::Outside && !alone && is_exceeded(raw, published) {
-                verdict = Compat::Unknown;
+        let mut ways: Vec<Vec<&str>> = vec![Vec::new()];
+        for raw in &self.all {
+            let mut longer = Vec::new();
+            for way in &ways {
+                for text in raw.split(WAYS) {
+                    let mut way = way.clone();
+                    if !way.contains(&text) {
+                        way.push(text);
+                    }
+                    longer.push(way);
+                }
             }
-            (raw.contains("force="), verdict, note)
-        };
-        let all: Vec<_> = self.all.iter().map(of).collect();
-        let maybe: Vec<_> = self.maybe.iter().map(of).collect();
-        let mut any = all.iter().chain(&maybe);
-        let forced = any.any(|(force, verdict, _)| *force && *verdict != Compat::Outside);
-        if let Some((_, verdict, note)) =
-            (all.iter()).find(|(_, verdict, _)| !forced && *verdict == Compat::Outside)
-        {
-            return (*verdict, note.clone());
+            if longer.len() > MAX_ALTERNATIVES {
+                return (Compat::Unknown, None);
+            }
+            ways = longer;
         }
-        if (all.iter().chain(&maybe)).any(|(_, v, _)| *v != Compat::Satisfies) {
-            return (Compat::Unknown, None);
-        }
-        // A classpath without a version takes any.
-        let note = all
-            .into_iter()
-            .chain(maybe)
-            .next()
-            .and_then(|(_, _, note)| note);
-        (Compat::Satisfies, note)
+        let maybe: Vec<&str> = self.maybe.iter().flat_map(|m| m.split(WAYS)).collect();
+        agreed(ways.iter().map(|all| beside(all, &maybe, published)))
     }
+}
+
+/// The verdict that all of them have, with the first note; else unknown.
+fn agreed(
+    verdicts: impl IntoIterator<Item = (Compat, Option<String>)>,
+) -> (Compat, Option<String>) {
+    let mut out: Option<(Compat, Option<String>)> = None;
+    for (verdict, note) in verdicts {
+        match &mut out {
+            None => out = Some((verdict, note)),
+            Some((first, _)) if *first != verdict => return (Compat::Unknown, None),
+            Some((_, first)) if first.is_none() => *first = note,
+            Some(_) => {}
+        }
+    }
+    out.unwrap_or((Compat::Unknown, None))
+}
+
+/// Whether a Gradle build takes `published` where `all` is said of the package
+/// and each of `maybe` may be. What is forced replaces all else. Without it
+/// Gradle takes a version that every statement allows, and gives up one that a
+/// single statement does not.
+fn beside(all: &[&str], maybe: &[&str], published: &str) -> (Compat, Option<String>) {
+    let forces = |raw: &&&str| raw.starts_with("force=");
+    let is = |raw: &&str| compat_one(raw, published);
+    if all
+        .iter()
+        .chain(maybe)
+        .filter(forces)
+        .any(|f| f.ends_with('?'))
+    {
+        return (Compat::Unknown, None);
+    }
+    let forced: Vec<_> = all.iter().filter(forces).map(is).collect();
+    let may_be_forced = maybe.iter().filter(forces).map(is);
+    if !forced.is_empty() {
+        return agreed(forced.into_iter().chain(may_be_forced));
+    }
+    let unforced = unforced(&parts(all), &parts(maybe), published);
+    agreed(std::iter::once(unforced).chain(may_be_forced))
+}
+
+/// The texts that force nothing. One that cannot be read is among them, and is
+/// not comparable.
+fn parts<'a>(texts: &[&'a str]) -> Vec<Part<'a>> {
+    let kept = texts.iter().filter(|raw| !raw.starts_with("force="));
+    kept.map(|raw| Part::read(raw)).collect()
+}
+
+fn unforced(all: &[Part<'_>], maybe: &[Part<'_>], published: &str) -> (Compat, Option<String>) {
+    if let ([one], []) = (all, maybe) {
+        return compat_one(one.raw, published);
+    }
+    let both = || all.iter().chain(maybe);
+    // One that is rejected is never taken.
+    let rejects = |p: &Part<'_>| p.reject.map_or(Some(false), |r| is_rejected(r, published));
+    if let Some(p) = all.iter().find(|p| rejects(p) == Some(true)) {
+        return (Compat::Outside, compat_one(p.raw, published).1);
+    }
+    let sure = both().all(|p| rejects(p) == Some(false));
+    let judge = |p: &Part<'_>| {
+        p.principal.map(|raw| {
+            let (verdict, note) = compat_one(raw, published);
+            if verdict == Compat::Outside && is_exceeded(raw, published) {
+                (Compat::Unknown, None)
+            } else {
+                (verdict, note)
+            }
+        })
+    };
+    let (all_judged, maybe_judged): (Vec<_>, Vec<_>) = (
+        all.iter().filter_map(judge).collect(),
+        maybe.iter().filter_map(judge).collect(),
+    );
+    if let Some((_, note)) = all_judged.iter().find(|(v, _)| *v == Compat::Outside) {
+        return (Compat::Outside, note.clone());
+    }
+    let mut judged = all_judged.iter().chain(&maybe_judged);
+    if !sure || judged.any(|(v, _)| *v != Compat::Satisfies) {
+        return (Compat::Unknown, None);
+    }
+    // Beside a strict range nothing from elsewhere counts: Gradle takes what
+    // the module itself names in the range, else the preferred or the newest
+    // version. A version below the range is no choice.
+    let ranges: Vec<&Part<'_>> = both().filter(|p| p.is_strict_range()).collect();
+    if !ranges.is_empty() {
+        let inside = |name: &&str| {
+            let mut of = ranges.iter().filter_map(|r| r.principal);
+            of.all(|range| compat_one(range, name).0 != Compat::Outside)
+        };
+        let own: Vec<&str> = (all.iter().filter_map(Part::version))
+            .filter(inside)
+            .collect();
+        if !own.contains(&published) {
+            let mut open = maybe.iter().filter_map(Part::version).filter(inside);
+            let certain = all.iter().any(Part::is_strict_range);
+            if certain && !own.is_empty() && !open.any(|v| v == published) {
+                let texts: Vec<&str> = both().map(|p| p.raw).take(MAX_ALTERNATIVES).collect();
+                let note = format!(
+                    "published@HEAD {published} is not the version that the build takes of {}",
+                    texts.join(", ")
+                );
+                return (Compat::Outside, Some(note));
+            }
+            let newest = own.is_empty() && open.next().is_none();
+            if !certain || !newest || both().any(|p| p.prefer.is_some()) {
+                return (Compat::Unknown, None);
+            }
+        }
+    }
+    if all_judged.is_empty() && maybe_judged.is_empty() {
+        // Only preferred versions, which give way to any other.
+        return both()
+            .next()
+            .map_or((Compat::Satisfies, None), |p| compat_one(p.raw, published));
+    }
+    let note = all_judged.into_iter().chain(maybe_judged).next();
+    (Compat::Satisfies, note.and_then(|(_, note)| note))
+}
+
+/// One version text of a Gradle build in its parts: what is required, what is
+/// preferred and what is rejected.
+#[derive(Debug, Clone, Copy)]
+struct Part<'a> {
+    raw: &'a str,
+    /// `1.5`, `strictly=1.5`; or the whole text where it is not understood.
+    principal: Option<&'a str>,
+    prefer: Option<&'a str>,
+    reject: Option<&'a str>,
+}
+
+impl<'a> Part<'a> {
+    fn read(raw: &'a str) -> Part<'a> {
+        let whole = Part {
+            raw,
+            principal: Some(raw),
+            prefer: None,
+            reject: None,
+        };
+        let mut out = Part {
+            principal: None,
+            ..whole
+        };
+        for part in raw.split(';') {
+            let slot = match part.split_once('=') {
+                Some(("prefer", v)) => {
+                    out.prefer = Some(v);
+                    continue;
+                }
+                Some(("reject", v)) => {
+                    out.reject = Some(v);
+                    continue;
+                }
+                // In a rich version `!!` is a part of the text.
+                Some(("require", v)) if !v.ends_with("!!") => v,
+                Some(("strictly" | "force", _)) | None => part,
+                Some(_) => return whole,
+            };
+            if out.principal.replace(slot).is_some() {
+                return whole;
+            }
+        }
+        out
+    }
+
+    fn strict(&self) -> Option<&'a str> {
+        let raw = self.principal?;
+        raw.strip_prefix("strictly=").or(raw.strip_suffix("!!"))
+    }
+
+    fn is_strict_range(&self) -> bool {
+        self.strict().is_some_and(|v| {
+            v.starts_with(['[', '(', ']']) && one_version(v).is_none() && gradle_ends(v).is_some()
+        })
+    }
+
+    /// The version it names, where it names one.
+    fn version(&self) -> Option<&'a str> {
+        match Takes::read(self.principal?)? {
+            Takes::AtLeast(v) | Takes::Only(v) => Some(v),
+            Takes::Between(_) => None,
+        }
+    }
+}
+
+/// Whether `1.6,1.7` rejects `published`. `None`: that is not known, as with
+/// `1.+` and `?`.
+fn is_rejected(list: &str, published: &str) -> Option<bool> {
+    let published = published.trim();
+    let mut known = Some(false);
+    for one in list.split(',').map(str::trim) {
+        if one == published || one == "+" {
+            return Some(true);
+        }
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+        let same = || {
+            let read = |v| Version::read(Scheme::Gradle, v);
+            Some(read(one)?.wins_over(&read(published)?)? == Ordering::Equal)
+        };
+        let is_one = !one.is_empty() && one.chars().all(plain) && !one.starts_with("latest.");
+        if !is_one || same() != Some(false) {
+            known = None;
+        }
+    }
+    known
 }
 
 /// [`compat`] of a published version with all that a module of a Gradle build
@@ -1488,6 +1684,12 @@ pub fn compat(
             ),
         };
     }
+    if let Some(c) = constraint.filter(|_| rules == Rules::Gradle && locked.is_none()) {
+        let part = Part::read(c.trim());
+        if part.prefer.is_some() || part.reject.is_some() {
+            return compat_rich(c, part, published);
+        }
+    }
     let by = |scheme| compat_by(ecosystem, scheme, rules, constraint, locked, published);
     let declared = constraint.map(str::trim).filter(|_| locked.is_none());
     if rules == Rules::Gradle {
@@ -1519,6 +1721,38 @@ pub fn compat(
          {published} differently"
     );
     (Compat::Unknown, Some(note))
+}
+
+/// [`compat`] of a version of a Gradle build that prefers or rejects others.
+fn compat_rich(raw: &str, part: Part<'_>, published: &str) -> (Compat, Option<String>) {
+    let readable = |v| Version::read(Scheme::Gradle, v).is_some();
+    let inside = |principal: &str, v| compat_one(principal, v).0;
+    let verdict = match (part.principal, part.prefer) {
+        (Some(p), Some(v)) if part.is_strict_range() => match inside(p, v) {
+            // The range takes the preferred version, and one outside of it is
+            // not looked at.
+            Compat::Satisfies if v == published.trim() => Compat::Satisfies,
+            Compat::Satisfies => Compat::Outside,
+            Compat::Outside => inside(p, published),
+            Compat::Unknown => Compat::Unknown,
+        },
+        (Some(p), _) => inside(p, published),
+        // What is only preferred gives way to any other.
+        (None, Some(v)) if readable(v) && readable(published) => Compat::Satisfies,
+        (None, _) => Compat::Unknown,
+    };
+    let rejected = (part.reject).map_or(Some(false), |list| is_rejected(list, published));
+    let verdict = match (verdict, rejected) {
+        (Compat::Outside, _) | (_, Some(true)) => Compat::Outside,
+        (Compat::Satisfies, None) => Compat::Unknown,
+        (verdict, _) => verdict,
+    };
+    let what = match verdict {
+        Compat::Satisfies => format!("declared {raw} admits published@HEAD {published}"),
+        Compat::Outside => format!("published@HEAD {published} is not admitted by declared {raw}"),
+        Compat::Unknown => format!("constraint {raw:?} not comparable; published@HEAD {published}"),
+    };
+    (verdict, Some(what))
 }
 
 fn compat_by(
