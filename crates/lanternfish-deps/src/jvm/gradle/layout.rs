@@ -48,6 +48,8 @@ pub(super) struct Layout {
     /// a variable, or anything.
     includes: Vec<Template>,
     include_any: bool,
+    /// The paths that only a statement includes which need not run.
+    gated_in: HashSet<String>,
     /// The folders that projects were moved to.
     moved: Vec<String>,
     /// The first line that may move projects in a way that is not read.
@@ -66,6 +68,9 @@ pub(super) struct Layout {
 /// script.
 const MAX_FOLDERS: usize = 8;
 const MAX_TEMPLATES: usize = 32;
+
+/// How far into the block of a loop an `include` of its variable is read.
+const MAX_BODY: usize = 256;
 
 /// A string with one variable in it: what is before and behind that.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +189,8 @@ impl Layout {
         // For each block that is open: whether it is that of a branch, or in
         // one.
         let mut open: Vec<bool> = Vec::new();
+        // Where each of them starts.
+        let mut starts: Vec<usize> = Vec::new();
         let mut branch = 0usize;
         let mut done = 0usize;
         // A `return` at the top: the rest need not run.
@@ -194,8 +201,10 @@ impl Layout {
                 let b = i.wrapping_sub(1);
                 let own = v.id(b, "else") || v.p(b, ')') && v.after_head(b);
                 open.push(own || open.last() == Some(&true));
+                starts.push(i);
             } else if t.is_p('}') {
                 open.pop();
+                starts.pop();
             }
             if i >= branch {
                 branch = values::branch_end(v, i).unwrap_or(branch);
@@ -205,13 +214,25 @@ impl Layout {
                 continue;
             }
             let own = i == 0 || !v.p(i - 1, '.') || v.id(i.wrapping_sub(2), "settings");
+            let gated = i < branch || left || open.last() == Some(&true);
             if own && (t.is_id("include") || t.is_id("includeFlat")) {
                 let args = call_args(v.toks, v.m, i).map_or_else(Vec::new, |a| a.0);
+                let flat = t.is_id("includeFlat");
                 for a in &args {
-                    match a.as_slice() {
-                        [s] if s.kind == Kind::Str && !(s.interp && s.text.contains('$')) => {
-                            out.include(&s.text, t.is_id("includeFlat"));
+                    if let Some(all) = listed(v, i, a, starts.last().copied()) {
+                        // A loop over a list that is not empty runs.
+                        let outer = open.len().checked_sub(2).and_then(|k| open.get(k));
+                        let by_loop = starts.last().is_some_and(|&b| runs_loop(v, b));
+                        let gated =
+                            gated && (!by_loop || i < branch || left || outer == Some(&true));
+                        for path in all {
+                            step(1);
+                            out.include(path, flat, gated);
                         }
+                        continue;
+                    }
+                    match a.as_slice() {
+                        [s] if is_plain(s) => out.include(&s.text, flat, gated),
                         [s] if out.includes.len() < MAX_TEMPLATES
                             && let Some(of) = Template::of(&path_of(&s.text)) =>
                         {
@@ -223,7 +244,6 @@ impl Layout {
                 out.include_any |= args.is_empty();
                 continue;
             }
-            let gated = i < branch || left || open.last() == Some(&true);
             let always = open.is_empty() && !gated;
             if own
                 && !strange
@@ -264,10 +284,12 @@ impl Layout {
         self.unread.get_or_insert(0);
     }
 
-    fn include(&mut self, text: &str, flat: bool) {
+    /// `gated`: the statement need not run.
+    fn include(&mut self, text: &str, flat: bool, gated: bool) {
         let path = path_of(text);
         if flat {
             let dir = format!("../{}", path.trim_start_matches(':'));
+            self.note_gated(&path, gated);
             self.dirs.entry(path).or_insert_with(|| vec![dir]);
             return;
         }
@@ -281,7 +303,21 @@ impl Layout {
                 false => format!("{dir}/{name}"),
             };
             let own = || dirs.iter().map(of).collect();
+            self.note_gated(&at, gated);
             dirs = self.dirs.entry(at.clone()).or_insert_with(own).clone();
+        }
+    }
+
+    /// Whether a statement names the project `path`.
+    pub(super) fn has(&self, path: &str) -> bool {
+        self.dirs.contains_key(path)
+    }
+
+    fn note_gated(&mut self, path: &str, gated: bool) {
+        if !gated {
+            self.gated_in.remove(path);
+        } else if !self.dirs.contains_key(path) {
+            self.gated_in.insert(path.to_string());
         }
     }
 
@@ -366,6 +402,110 @@ impl Layout {
     }
 }
 
+/// Whether `t` is a string without a variable.
+fn is_plain(t: &Tok) -> bool {
+    t.kind == Kind::Str && !(t.interp && t.text.contains('$'))
+}
+
+/// The strings of a list, `'a', 'b'`, when it has nothing else.
+fn strings(toks: &[Tok]) -> Option<Vec<&str>> {
+    step(toks.len());
+    let mut out = Vec::new();
+    for (k, t) in toks.iter().enumerate() {
+        match k % 2 {
+            0 if is_plain(t) => out.push(t.text.as_str()),
+            1 if t.is_p(',') => {}
+            _ => return None,
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Whether the block at `b` is that of a `for` that no branch is in front of.
+fn runs_loop(v: &View<'_>, b: usize) -> bool {
+    let open = b.checked_sub(1).filter(|&c| v.p(c, ')'));
+    let head = open.and_then(|c| v.pair(c)).and_then(|o| o.checked_sub(1));
+    head.is_some_and(|h| {
+        let after = h > 0 && (v.p(h - 1, ')') || v.id(h - 1, "else") || v.id(h - 1, "do"));
+        v.id(h, "for") && !after
+    })
+}
+
+/// The paths that the argument `arg` of the `include` at `i` stands for, when
+/// it is a list of plain strings, or the variable of a loop over one:
+/// `['a', 'b'].each { include it }`, `for (n in ['a']) { include n }`,
+/// `include(['a', 'b'] as String[])`. `block`: where the block around it
+/// starts.
+fn listed<'t>(
+    v: &View<'t>,
+    i: usize,
+    arg: &'t [Tok],
+    block: Option<usize>,
+) -> Option<Vec<&'t str>> {
+    // `*['a']`, `['a'] as String[]`.
+    let from = usize::from(arg.first().is_some_and(|t| t.is_p('*')));
+    if arg.get(from).is_some_and(|t| t.is_p('[')) {
+        let end = arg.iter().position(|t| t.is_p(']'))?;
+        let array = |t: &[Tok]| match t {
+            [a, s, o, c] => a.is_id("as") && s.is_id("String") && o.is_p('[') && c.is_p(']'),
+            _ => false,
+        };
+        let rest = arg.get(end + 1..)?;
+        return strings(arg.get(from + 1..end)?).filter(|_| rest.is_empty() || array(rest));
+    }
+    let name = match arg {
+        [t] if t.kind == Kind::Ident => t.text.as_str(),
+        _ => return None,
+    };
+    // The list that ends at `close`, and nothing in front of it.
+    let list = |close: usize, first: Option<usize>| {
+        let open = v.pair(close).filter(|&o| o < close)?;
+        let of = open.checked_sub(1).filter(|&k| v.id(k, "listOf"));
+        let start = match (v.p(open, '['), of) {
+            (true, _) if !v.kotlin => open,
+            (_, Some(k)) if v.kotlin => k,
+            _ => return None,
+        };
+        let begins = first.map_or_else(|| v.begins(start), |f| f == start);
+        strings(v.toks.get(open + 1..close)?).filter(|_| begins)
+    };
+    // `for (n in LIST)`, whose brackets close at `close`.
+    let by_for = |close: usize| {
+        let open = v.pair(close).filter(|&o| o < close && o > 0)?;
+        let head = v.id(open - 1, "for") && v.id(open + 1, name) && v.id(open + 2, "in");
+        list(close.checked_sub(1)?, Some(open + 3)).filter(|_| head)
+    };
+    // `for (n in LIST) include n`.
+    if i > 0 && v.p(i - 1, ')') {
+        return by_for(i - 1);
+    }
+    let b = block.filter(|b| i - b <= MAX_BODY)?;
+    // The variable can be given another value.
+    let changes = (b..i).any(|k| {
+        step(1);
+        let sign = (v.p(k + 1, '+') || v.p(k + 1, '-')) && !v.p(k + 2, '>');
+        v.id(k, name) && (v.p(k + 1, '=') || sign)
+    });
+    if changes || b == 0 {
+        return None;
+    }
+    if v.p(b - 1, ')') {
+        return by_for(b - 1);
+    }
+    let each = b > 2 && (v.id(b - 1, "each") || v.id(b - 1, "forEach")) && v.p(b - 2, '.');
+    let arrow = |k: usize| v.p(k, '-') && v.p(k + 1, '>');
+    let bound = match name {
+        // `{ include it }`, without names of its own.
+        "it" => !(b + 1..i).any(arrow),
+        _ => v.id(b + 1, name) && arrow(b + 2),
+    };
+    if each && bound {
+        list(b - 3, None)
+    } else {
+        None
+    }
+}
+
 /// The statement at `i`, when it moves a project to a folder that is read:
 /// the path, the folder, and the end.
 fn moves(v: &View<'_>, i: usize) -> Option<(String, String, usize)> {
@@ -434,7 +574,26 @@ pub(super) struct Layouts {
     out: Vec<String>,
     /// Those that may have one in any folder below theirs.
     unread: HashSet<String>,
+    /// The folders of included builds: what is in one is not of a build
+    /// further up, unless that names it.
+    own: HashSet<String>,
 }
+
+/// The builds of a folder with a build script. A build can stand in a folder
+/// of another one, and then the script there is one of both.
+pub(super) struct Place {
+    /// The build that it is taken for.
+    pub(super) root: String,
+    /// The path, when the settings say it.
+    pub(super) path: Option<String>,
+    /// How well both are known.
+    pub(super) placed: Placed,
+    /// The other builds that can have a project there; `None`: any.
+    pub(super) others: Vec<Option<String>>,
+}
+
+/// Most builds that are kept for one folder.
+pub(super) const MAX_BUILDS: usize = 4;
 
 /// Where the project of a path is.
 #[derive(Debug, Default)]
@@ -548,7 +707,10 @@ impl Gradle<'_> {
     }
 
     pub(super) fn layouts(&self) -> Layouts {
-        let mut out = Layouts::default();
+        let mut out = Layouts {
+            own: self.included.iter().cloned().collect(),
+            ..Layouts::default()
+        };
         for root in self.settings.keys() {
             let Some(l) = self.layout(root) else { continue };
             let all = l.dirs.iter().filter(|(p, _)| *p != ":");
@@ -575,23 +737,73 @@ impl Gradle<'_> {
         out
     }
 
-    /// The build root, the path when the settings say it, and how well both
-    /// are known, of the project whose script is in `dir`.
-    pub(super) fn place(&self, all: &Layouts, dir: &str) -> (String, Option<String>, Placed) {
-        let (root, path, placed) = self.place_in(all, dir);
+    /// The builds further up that can have a project in `dir` by an `include`
+    /// that is not read, and the nearest one when it is one of these.
+    fn may_include(&self, all: &Layouts, dir: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for up in ups(dir) {
+            step(1);
+            let rel = dir.strip_prefix(up).unwrap_or(dir);
+            let usual = path_of(&rel.trim_start_matches('/').replace('/', ":"));
+            if usual != ":" && self.layout(up).is_some_and(|l| l.can_be(&usual)) {
+                out.push(up.to_string());
+            }
+            if all.own.contains(up) || super::basename(up) == "buildSrc" {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Of which build the project whose script is in `dir` is.
+    pub(super) fn place(&self, all: &Layouts, dir: &str) -> Place {
+        let may = self.may_include(all, dir);
+        let (root, path, placed) = self.place_in(all, dir, &may);
         // A project of a build further up can have been moved here.
         let near = self.build_root(dir);
-        let mut above = ups(&near).skip(1);
-        let other = !all.unread.is_empty()
-            && self.settings.contains_key(&near)
-            && above.any(|d| all.unread.contains(d));
-        let placed = if other { Placed::Lost } else { placed };
-        (root, path, placed)
+        let above = ups(&near).skip(1).filter(|d| all.unread.contains(*d));
+        let above: Vec<&str> = match self.settings.contains_key(&near) {
+            true if !all.unread.is_empty() => above.collect(),
+            _ => Vec::new(),
+        };
+        let placed = if above.is_empty() {
+            placed
+        } else {
+            Placed::Lost
+        };
+        let named = all.at.get(dir).into_iter().flatten().map(|(r, _)| r);
+        let far = all.out.iter().filter(|_| placed == Placed::Lost);
+        let far = far.filter(|r| !under(dir, r)).take(MAX_BUILDS + 1);
+        let named = named.chain(&may).chain(far).map(String::as_str);
+        let named = named.chain(above).chain([near.as_str()]);
+        let mut others: Vec<Option<String>> = Vec::new();
+        for r in named.filter(|r| *r != root) {
+            step(1);
+            if others.len() >= MAX_BUILDS {
+                others = vec![None];
+                break;
+            }
+            if !others.iter().any(|o| o.as_deref() == Some(r)) {
+                others.push(Some(r.to_string()));
+            }
+        }
+        Place {
+            root,
+            path,
+            placed,
+            others,
+        }
     }
 
     /// The same, when no code that is not read moves a project out of the
     /// build of another one.
-    fn place_in(&self, all: &Layouts, dir: &str) -> (String, Option<String>, Placed) {
+    /// `may`: see [`Self::may_include`].
+    fn place_in(
+        &self,
+        all: &Layouts,
+        dir: &str,
+        may: &[String],
+    ) -> (String, Option<String>, Placed) {
         let near = self.build_root(dir);
         let mut here = all.at.get(dir).cloned().unwrap_or_default();
         let below = dir.strip_prefix(near.as_str()).unwrap_or(dir);
@@ -617,17 +829,30 @@ impl Gradle<'_> {
             let other = here.iter().any(|(r, _)| r != dir) || unsure(dir, ":");
             // One whose root itself can be in any folder has none that is
             // known, but the script of the settings' folder is its usual one.
-            let lost = other && (!here.is_empty() || self.names_root(dir));
+            let lost = !may.is_empty() || (other && (!here.is_empty() || self.names_root(dir)));
             let placed = if lost { Placed::Lost } else { Placed::Known };
             return (near, None, placed);
         }
         let mut roots: Vec<&str> = here.iter().map(|(r, _)| r.as_str()).collect();
         roots.dedup();
+        // Another build can have it too.
+        let first = roots.first().copied().unwrap_or(&near);
+        if may.iter().any(|r| r != first) {
+            let one = here.first().filter(|_| roots.len() == 1);
+            let path = one.map(|(_, p)| p.clone());
+            return (first.to_string(), path, Placed::Lost);
+        }
+        // The build that has it only when a statement runs which need not.
+        let gated = |root: &str, path: &str| {
+            root != near && (self.layout(root)).is_some_and(|l| l.gated_in.contains(path))
+        };
         match (roots.as_slice(), here.as_slice()) {
             ([root], [(_, path)]) => {
-                let placed = match unsure(root, path) || usual_too(path) {
-                    true => Placed::Below,
-                    false => Placed::Known,
+                let below = unsure(root, path) || usual_too(path);
+                let placed = match (gated(root, path), below) {
+                    (true, _) => Placed::Lost,
+                    (false, true) => Placed::Below,
+                    (false, false) => Placed::Known,
                 };
                 (root.to_string(), Some(path.clone()), placed)
             }

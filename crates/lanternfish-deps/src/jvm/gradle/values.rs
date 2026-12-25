@@ -36,8 +36,9 @@ pub(in crate::jvm) struct Values {
     /// it is always that.
     pub(super) away: HashMap<String, Option<String>>,
     /// Given to every other project, by a block over all that the script
-    /// always runs: the plain string, when it is always that.
-    pub(super) spread: HashMap<String, Option<String>>,
+    /// always runs: where it does so first, and the plain string, when it is
+    /// always that.
+    pub(super) spread: HashMap<String, (usize, Option<String>)>,
     /// Given that of another project in others: `subprojects { ext.x =
     /// rootProject.x }`.
     pub(super) copied: HashSet<String>,
@@ -53,8 +54,13 @@ pub(in crate::jvm) struct Values {
     pub(super) opaque: bool,
     /// The same for projects that may be others.
     pub(super) opaque_away: bool,
-    /// Has other projects evaluated before the end of the script.
-    pub(super) turns: bool,
+    /// Has other projects evaluated before the end of the script: from where
+    /// on. In a block it is where the outermost one starts, since a block
+    /// over projects gets to the next one after it.
+    pub(super) turns: Option<usize>,
+    /// Has one evaluated by `x.evaluate()`, which does not see to the projects
+    /// above that one.
+    pub(super) jumps: bool,
     /// The lines with an `apply` that may be for other projects, and those
     /// with one that need not run.
     pub(super) apply_away: HashSet<u32>,
@@ -504,7 +510,7 @@ impl Values {
             if away {
                 let value = set.value.filter(|_| !set.adds).map(str::to_string);
                 if now.spread && !set.away {
-                    merge(&mut out.spread, name, value.clone());
+                    merge_from(&mut out.spread, name, i, value.clone());
                 }
                 merge(&mut out.away, name, value);
                 if let Some(of) = set.of {
@@ -516,12 +522,8 @@ impl Values {
                 merge(&mut out.away, name, None);
             }
         }
-        // What another project does first can come before the rest of this
-        // script.
-        out.turns = v.toks.iter().any(|t| {
-            step(1);
-            t.is_id("evaluationDependsOn") || t.is_id("evaluationDependsOnChildren")
-        });
+        out.turns = turns(v);
+        out.jumps = (0..v.toks.len()).any(|i| evaluates(v, i));
         out
     }
 
@@ -532,6 +534,8 @@ impl Values {
         let mut out = Values::default();
         out.declarations(v);
         let code = Code::new(v, &out);
+        out.turns = turns(v);
+        out.jumps = (0..v.toks.len()).any(|i| evaluates(v, i));
         let mut open: Vec<Block> = Vec::new();
         let mut now = Block {
             shadowed: shadows(v),
@@ -670,7 +674,7 @@ impl Values {
         }
         if now.away {
             if command && now.spread {
-                merge(&mut self.spread, name, value.map(str::to_string));
+                merge_from(&mut self.spread, name, i, value.map(str::to_string));
             }
             if command {
                 merge(&mut self.away, name, value.map(str::to_string));
@@ -780,6 +784,50 @@ pub(super) fn merge(all: &mut HashMap<String, Option<String>>, name: &str, value
             all.insert(name.to_string(), value);
         }
     }
+}
+
+/// The same with the place `at` of the first.
+fn merge_from(
+    all: &mut HashMap<String, (usize, Option<String>)>,
+    name: &str,
+    at: usize,
+    value: Option<String>,
+) {
+    let (_, v) = all
+        .entry(name.to_string())
+        .or_insert_with(|| (at, value.clone()));
+    if *v != value {
+        *v = None;
+    }
+}
+
+/// Whether `x.evaluate()` is at `i`.
+fn evaluates(v: &View<'_>, i: usize) -> bool {
+    step(1);
+    v.id(i, "evaluate") && i > 0 && v.p(i - 1, '.') && v.p(i + 1, '(')
+}
+
+/// See [`Values::turns`]. What another project does first can come before the
+/// rest of the script.
+fn turns(v: &View<'_>) -> Option<usize> {
+    let mut deep = 0usize;
+    let mut start = 0usize;
+    for (i, t) in v.toks.iter().enumerate() {
+        step(1);
+        if t.is_p('{') {
+            start = if deep == 0 { i } else { start };
+            deep += 1;
+        } else if t.is_p('}') {
+            deep = deep.saturating_sub(1);
+        }
+        if evaluates(v, i)
+            || t.is_id("evaluationDependsOn")
+            || t.is_id("evaluationDependsOnChildren")
+        {
+            return Some(if deep == 0 { i } else { start });
+        }
+    }
+    None
 }
 
 /// Whether the word at `i` is what an assignment gives a value.

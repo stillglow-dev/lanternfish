@@ -7,6 +7,7 @@ use crate::facts::{FactsInput, ModuleFacts, Role, Slot, resolve_corpus, select_a
 use crate::model::SnapshotId;
 use crate::parser::{FileKind, Limits, SourceFile};
 
+mod builds;
 mod merged;
 mod placed;
 

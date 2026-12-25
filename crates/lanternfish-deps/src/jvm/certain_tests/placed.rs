@@ -4,7 +4,7 @@
 use super::*;
 
 /// The files `all`.
-fn build(all: &[(&'static str, &str)]) -> Files<'static> {
+pub(super) fn build(all: &[(&'static str, &str)]) -> Files<'static> {
     all.iter().map(|(p, t)| (*p, (*t).to_string())).collect()
 }
 

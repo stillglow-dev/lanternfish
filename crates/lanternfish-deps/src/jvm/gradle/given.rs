@@ -65,6 +65,67 @@ struct Away {
     names: HashMap<String, Option<String>>,
     copied: HashSet<String>,
     opaque: bool,
+    /// Build logic has projects evaluated in an order of its own.
+    turns: bool,
+    /// See [`Values::jumps`].
+    jumps: bool,
+}
+
+/// The builds whose projects a script can reach; `None`: any.
+type Builds = BTreeSet<Option<String>>;
+
+/// Add the builds that each script reaches by the scripts that apply it: a
+/// script does what it does in the build of the project that applies it.
+fn reached(own: Vec<Builds>, applies: &[Vec<usize>]) -> Vec<Builds> {
+    let mut all = own;
+    let mut todo: Vec<usize> = (0..all.len()).collect();
+    while let Some(i) = todo.pop() {
+        let Some(from) = all.get(i).cloned() else {
+            continue;
+        };
+        for &t in applies.get(i).into_iter().flatten() {
+            step(1 + from.len());
+            let Some(of) = all.get_mut(t).filter(|of| !of.is_superset(&from)) else {
+                continue;
+            };
+            // Any build stands for all, so none is added to that.
+            if of.contains(&None) {
+                continue;
+            }
+            of.extend(from.iter().cloned());
+            if of.len() > super::layout::MAX_BUILDS || of.contains(&None) {
+                *of = BTreeSet::from([None]);
+            }
+            todo.push(t);
+        }
+    }
+    all
+}
+
+/// By script: whether `own` holds for it or for one that it applies, itself
+/// or through others.
+fn or_applied(own: Vec<bool>, applies: &[Vec<usize>]) -> Vec<bool> {
+    let mut by: Vec<Vec<usize>> = vec![Vec::new(); own.len()];
+    for (i, to) in applies.iter().enumerate() {
+        for &t in to {
+            step(1);
+            if let Some(b) = by.get_mut(t) {
+                b.push(i);
+            }
+        }
+    }
+    let mut all = own;
+    let mut todo: Vec<usize> = (0..all.len()).filter(|&i| all[i]).collect();
+    while let Some(t) = todo.pop() {
+        for &i in by.get(t).into_iter().flatten() {
+            step(1);
+            if let Some(of) = all.get_mut(i).filter(|of| !**of) {
+                *of = true;
+                todo.push(i);
+            }
+        }
+    }
+    all
 }
 
 /// The places that give names a value.
@@ -92,6 +153,10 @@ pub(super) struct Places {
     all: Strays,
     /// By build script: its project.
     of_script: HashMap<usize, usize>,
+    /// By script: whether one that it applies has other projects evaluated.
+    turned: Vec<bool>,
+    /// The convention scripts that do, themselves or by one they apply.
+    turning: HashSet<usize>,
 }
 
 /// What any project of a build may give those below it.
@@ -103,6 +168,9 @@ struct Strays {
     /// The same for the projects that set names which are not known.
     opaque: Vec<String>,
 }
+
+/// Stands for the script of a project that has none, see [`Gradle::below`].
+const NO_SCRIPT: usize = usize::MAX;
 
 /// Two folders, that of the project and that of its root, are left out when
 /// they are asked for.
@@ -324,8 +392,21 @@ impl Gradle<'_> {
             places.each.push(std::array::from_fn(gives));
         }
         places.each = each_applied(places.each, &places.applies);
+        let own: Vec<bool> = self
+            .scripts
+            .iter()
+            .map(|s| s.facts.values.turns.is_some())
+            .collect();
+        let turns = or_applied(own, &places.applies);
+        let by_applied = |to: &Vec<usize>| to.iter().any(|&t| turns.get(t) == Some(&true));
+        places.turned = places.applies.iter().map(by_applied).collect();
+        let conventions = self.conventions.values().copied();
+        places.turning = conventions
+            .filter(|&c| turns.get(c) == Some(&true))
+            .collect();
         let elsewhere = far.iter().filter_map(|f| f.1);
-        places.given = self.give(&edges, &blind, elsewhere);
+        places.given = self.give(&edges, &blind, &turns, elsewhere);
+        let whose = reached(self.whose(), &places.applies);
 
         // Maps that some script has, which another one hands on.
         let maps: HashSet<&str> = self
@@ -334,8 +415,9 @@ impl Gradle<'_> {
             .flat_map(|s| s.facts.vars.keys())
             .filter_map(|k| k.split_once('.').map(|(m, _)| m))
             .collect();
-        for (i, s) in self.scripts.iter().enumerate() {
-            let away = places.away.entry(self.whose(i)).or_default();
+        let all = self.scripts.iter().zip(&whose);
+        for (s, build) in all.flat_map(|(s, of)| of.iter().map(move |b| (s, b))) {
+            let away = places.away.entry(build.clone()).or_default();
             let values = &s.facts.values;
             for (name, value) in &values.away {
                 step(1);
@@ -347,9 +429,14 @@ impl Gradle<'_> {
             }
             away.copied.extend(values.copied.iter().cloned());
             away.opaque |= values.opaque_away;
+            away.jumps |= values.jumps;
         }
-        for (i, to) in far {
-            let away = places.away.entry(self.whose(i)).or_default();
+        let far = far.iter().flat_map(|&(i, to)| {
+            let of = whose.get(i).into_iter().flatten();
+            of.map(move |b| (b, to))
+        });
+        for (build, to) in far {
+            let away = places.away.entry(build.clone()).or_default();
             let Some(given) = to.and_then(|t| places.given.get(t)) else {
                 away.opaque = true;
                 continue;
@@ -370,6 +457,8 @@ impl Gradle<'_> {
                 merge(&mut away.names, &name, value);
             }
             away.opaque |= values.opaque_away;
+            away.turns |= values.turns.is_some();
+            away.jumps |= values.jumps;
         }
         let conventions: HashSet<usize> = self.conventions.values().copied().collect();
         for c in conventions {
@@ -394,6 +483,15 @@ impl Gradle<'_> {
         (self.places.strays, self.places.all) = self.strays();
     }
 
+    /// Whether the script of `p` declares something for other projects.
+    fn spreads(&self, p: &Project) -> bool {
+        let deps = self.scripts.get(p.script).map(|s| &s.facts.deps);
+        deps.into_iter().flatten().any(|d| {
+            step(1);
+            d.others.is_some() || d.spread.as_ref().is_some_and(|s| !s.with_self)
+        })
+    }
+
     /// Note in `out` what the project `p` gives.
     fn add_strays(&self, out: &mut Strays, p: &Project) {
         let own = self.places.given.get(p.script);
@@ -412,8 +510,11 @@ impl Gradle<'_> {
     /// See [`Places::strays`] and [`Places::all`].
     fn strays(&self) -> (HashMap<String, Strays>, Strays) {
         let loose = self.projects.iter().filter(|p| p.placed != Placed::Known);
-        let mut out: HashMap<String, Strays> =
-            loose.map(|p| (p.root.clone(), Strays::default())).collect();
+        let below = self.projects.iter().filter(|p| self.spreads(p));
+        let mut out: HashMap<String, Strays> = loose
+            .chain(below)
+            .map(|p| (p.root.clone(), Strays::default()))
+            .collect();
         let mut all = Strays::default();
         let mut unread = false;
         for root in self.settings.keys() {
@@ -426,8 +527,11 @@ impl Gradle<'_> {
             return (out, all);
         }
         for p in &self.projects {
-            if let Some(strays) = out.get_mut(&p.root).filter(|_| p.dir != p.root) {
-                self.add_strays(strays, p);
+            let others = p.others.iter().flatten();
+            for root in std::iter::once(&p.root).chain(others) {
+                if let Some(strays) = out.get_mut(root).filter(|_| p.dir != *root) {
+                    self.add_strays(strays, p);
+                }
             }
             if unread {
                 self.add_strays(&mut all, p);
@@ -493,8 +597,25 @@ impl Gradle<'_> {
             || !self.places.opaque.is_empty()
     }
 
-    /// The build that the script `i` can reach the projects of.
-    fn whose(&self, i: usize) -> Option<String> {
+    /// By script: the builds that it can reach the projects of by itself.
+    fn whose(&self) -> Vec<Builds> {
+        let all = 0..self.scripts.len();
+        let mut out: Vec<Builds> = all.map(|i| BTreeSet::from([self.build_of(i)])).collect();
+        for p in &self.projects {
+            step(1 + p.others.len());
+            if let Some(of) = out.get_mut(p.script) {
+                // The build logic is not of the build that it stands in.
+                if logic_dir(&p.dir).is_none() {
+                    of.insert(Some(p.root.clone()));
+                }
+                of.extend(p.others.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// The build that the script `i` is in.
+    fn build_of(&self, i: usize) -> Option<String> {
         let path = self.scripts.get(i).map_or("", |s| s.file.path.as_str());
         let dir = dirname(path);
         match logic_dir(dir).filter(|_| script_kind(path) == Some(ScriptKind::Build)) {
@@ -531,6 +652,7 @@ impl Gradle<'_> {
         &self,
         edges: &[Vec<(usize, bool)>],
         blind: &[bool],
+        turns: &[bool],
         elsewhere: impl Iterator<Item = usize>,
     ) -> Vec<Rc<Given>> {
         let mut done: Vec<Option<Rc<Given>>> = vec![None; self.scripts.len()];
@@ -555,7 +677,7 @@ impl Gradle<'_> {
                     todo.extend(next.filter(|&t| !open[t]).map(|t| (t, false)));
                     continue;
                 }
-                let mut given = self.own_vars(s);
+                let mut given = self.own_vars(s, turns.get(s) == Some(&true));
                 given.opaque |= blind.get(s).copied().unwrap_or(false);
                 let few = applied.len() <= MAX_VIA && !used.contains(&s);
                 for &(t, maybe) in applied {
@@ -597,8 +719,9 @@ impl Gradle<'_> {
         done.into_iter().map(Option::unwrap_or_default).collect()
     }
 
-    /// What the script `s` itself gives.
-    fn own_vars(&self, s: usize) -> Given {
+    /// What the script `s` itself gives. `turns`: other projects are evaluated
+    /// before its end.
+    fn own_vars(&self, s: usize, turns: bool) -> Given {
         let Some(sc) = self.scripts.get(s) else {
             return Given::default();
         };
@@ -612,9 +735,7 @@ impl Gradle<'_> {
             whole: None,
             members: HashMap::new(),
             sure: !f.values.many.contains(key),
-            maybe: f.values.turns
-                || f.values.maybe.contains(key)
-                || f.values.away.contains_key(key),
+            maybe: turns || f.values.maybe.contains(key) || f.values.away.contains_key(key),
             late: f.values.late.contains(key),
         };
         let local = |key: &str| f.locals.contains(key);
@@ -759,6 +880,13 @@ impl Gradle<'_> {
             return Some(Got::Text(of));
         }
         let start = match &u.whose {
+            // In Kotlin a name alone is a variable of the script, whatever
+            // project the block around it is for.
+            Whose::Mine if kotlin && u.how == How::Name && !EACH.contains(&key) => {
+                let own = self.places.of_script.get(&here.script);
+                let own = own.and_then(|&i| self.projects.get(i));
+                own.unwrap_or(here.project)
+            }
             Whose::Mine => here.project,
             Whose::Root => {
                 if here.project.placed == Placed::Lost {
@@ -800,6 +928,7 @@ impl Gradle<'_> {
         let mut from_root = false;
         let mut there = false;
         let runner = self.runner(here);
+        let jumps = self.jumps(root);
         for (k, (path, level)) in levels.iter().enumerate() {
             step(1);
             let p = level.project.and_then(|p| self.projects.get(p));
@@ -830,6 +959,8 @@ impl Gradle<'_> {
                 && path != &here.project.path
                 && (path == ":" || runner.starts_with(&format!("{path}:")));
             let own = p.is_some_and(|p| p.script == here.script);
+            let above = above && !p.is_some_and(|p| self.turned_by_convention(p));
+            let above = above && (path == ":" || !jumps);
             let mut closed = false;
             let n = found.len();
             if let Some(p) = p.filter(|_| each) {
@@ -843,7 +974,7 @@ impl Gradle<'_> {
                         self.doubt(name);
                     }
                 }
-                if values.is_some_and(|v| v.turns) || self.applies_each(p, key) {
+                if values.is_some_and(|v| v.turns.is_some()) || self.applies_each(p, key) {
                     self.doubt(name);
                 }
             }
@@ -895,14 +1026,19 @@ impl Gradle<'_> {
                 self.doubt(name);
             }
             // What the root script gives all others is there before their
-            // own scripts run.
+            // own scripts run, save those that it has evaluated before.
             if !closed
                 && path != ":"
                 && let Some(r) = self.root_project(root)
-                && let Some(Some(v)) = self.spread_of(r.script, name)
+                && let Some((from, Some(v))) = self.spread_of(r.script, name)
             {
                 found.push(Got::Text(v));
-                closed = here.script != r.script;
+                closed = !self.turns_before(r, *from)
+                    && (here.script != r.script || here.at.is_some_and(|at| at > *from));
+            }
+            // One without a script has a property file that is not known.
+            if !closed && start.script == NO_SCRIPT && self.is_stray(start, key) {
+                self.doubt(name);
             }
             if !closed && let Some(v) = self.property_of(dir, root, name) {
                 found.push(Got::Text(v));
@@ -918,7 +1054,9 @@ impl Gradle<'_> {
             }
         }
         let first = found.first()?;
-        if found.iter().skip(1).any(|g| !first.agrees(g)) || (u.other && !there) {
+        // Without a value, a name in [`EACH`] is "unspecified" or the like.
+        let may_miss = (u.other || each) && !there;
+        if found.iter().skip(1).any(|g| !first.agrees(g)) || may_miss {
             self.doubt(name);
         }
         let logic = logic_dir(&start.dir).map(|l| Some(l.to_string()));
@@ -940,9 +1078,58 @@ impl Gradle<'_> {
     }
 
     /// What the script `s` gives the property `name` of every other project.
-    fn spread_of(&self, s: usize, name: &str) -> Option<Option<&str>> {
-        let values = &self.scripts.get(s)?.facts.values;
-        values.spread.get(name).map(Option::as_deref)
+    fn spread_of(&self, s: usize, name: &str) -> Option<&(usize, Option<String>)> {
+        self.scripts.get(s)?.facts.values.spread.get(name)
+    }
+
+    /// Whether the root script of `r` may have projects evaluated before it
+    /// gets to the token `at`, itself or by what it applies.
+    fn turns_before(&self, r: &Project, at: usize) -> bool {
+        let of = self.scripts.get(r.script).map(|s| &s.facts.values);
+        let own = of.and_then(|v| v.turns).is_some_and(|t| t < at);
+        let any = |root: Option<String>| self.places.away.get(&root).is_some_and(|a| a.turns);
+        own || self.places.turned.get(r.script) == Some(&true)
+            || self.turned_by_convention(r)
+            || any(None)
+            || any(Some(r.root.clone()))
+    }
+
+    /// Whether a script can have a project of the build `root` evaluated before
+    /// those above it.
+    fn jumps(&self, root: &str) -> bool {
+        let of = |r: Option<String>| self.places.away.get(&r).is_some_and(|a| a.jumps);
+        of(None) || of(Some(root.to_string()))
+    }
+
+    fn turned_by_convention(&self, p: &Project) -> bool {
+        !self.places.turning.is_empty() && {
+            step(p.conventions.len());
+            let mut all = p.conventions.iter();
+            all.any(|c| self.places.turning.contains(c))
+        }
+    }
+
+    /// A project of the build of `p` that has no script and is below it: the
+    /// one that a block over the projects below `p` runs for when none of them
+    /// has a script. Nothing says which folder it has.
+    pub(super) fn below(&self, p: &Project) -> Project {
+        // No file and no path has this name.
+        const NAME: &str = "\u{0}";
+        Project {
+            script: NO_SCRIPT,
+            dir: join(&p.dir, NAME).unwrap_or_default(),
+            root: p.root.clone(),
+            path: super::absolute(p, NAME),
+            name: NAME.to_string(),
+            role: p.role,
+            module: None,
+            placed: match p.placed {
+                Placed::Lost => Placed::Lost,
+                _ => Placed::Below,
+            },
+            others: p.others.clone(),
+            conventions: Vec::new(),
+        }
     }
 
     /// What the scripts of `p` give the name `key`, and whether the script
