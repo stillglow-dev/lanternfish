@@ -210,9 +210,10 @@ impl Version {
     /// Which of two versions wins where both are asked for: [`Self::order`],
     /// but for Gradle, which compares their bases first and calls `1.2.3`
     /// higher than `1.2-4`. Of a release and a snapshot with the same base,
-    /// `1.5` and `1.5-1-SNAPSHOT`, it keeps the release. `None` also where it
-    /// asks for the status of the module, which `-SNAPSHOT` changes, and where
-    /// it keeps the one that it meets first: `1.5` and `1.05`.
+    /// `1.5` and `1.5-1-SNAPSHOT`, it keeps the release; `1.5-20240101.123456-7`
+    /// is a snapshot too. `None` also where it asks for the status of the
+    /// module, which `1.5-1SNAPSHOT` changes, and where it keeps the one that
+    /// it meets first: `1.5` and `1.05`.
     pub fn wins_over(&self, other: &Version) -> Option<Ordering> {
         let (Kind::Gradle(a), Kind::Gradle(b)) = (&self.0, &other.0) else {
             return self.order(other);
@@ -221,7 +222,7 @@ impl Version {
         if bases != Ordering::Equal {
             return Some(bases);
         }
-        if a.base() != b.base() {
+        if !a.has_base_of(b) {
             return None;
         }
         if a.is_snapshot_of(b) {
@@ -234,7 +235,12 @@ impl Version {
         if order == Ordering::Equal && a.text != b.text {
             return None;
         }
-        let by_status = a.is_snapshot() != b.is_snapshot() && a.is_qualified() && b.is_qualified();
+        let (higher, lower) = if order == Ordering::Less {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        let by_status = higher.is_snapshot() && !higher.is_maven_snapshot() && !lower.is_snapshot();
         (order == Ordering::Equal || !by_status).then_some(order)
     }
 
@@ -962,6 +968,9 @@ pub(super) struct Gradle {
     text: String,
     parts: Vec<String>,
     base: usize,
+    /// How much of the text is the base. `3-` has the parts of `3`, and more
+    /// text: it is no release.
+    base_text: usize,
 }
 
 impl Gradle {
@@ -970,18 +979,42 @@ impl Gradle {
     }
 
     fn is_qualified(&self) -> bool {
-        self.base < self.parts.len()
+        self.base_text < self.text.len()
     }
 
-    /// Gradle goes by the end of the text and by its case.
+    /// Two bases are the same one by their text.
+    fn has_base_of(&self, v: &Gradle) -> bool {
+        self.text.get(..self.base_text) == v.text.get(..v.base_text)
+    }
+
+    /// Whether Gradle does not take it for a release. It goes by the end of
+    /// the text and by its case.
     fn is_snapshot(&self) -> bool {
-        self.text.ends_with("SNAPSHOT")
+        self.text.ends_with("SNAPSHOT") || is_timestamped(&self.text)
+    }
+
+    /// Whether it is a snapshot that Gradle keeps over what is lower and no
+    /// base version. `1.5-1SNAPSHOT` is none, and no release either.
+    fn is_maven_snapshot(&self) -> bool {
+        self.text.ends_with("-SNAPSHOT") || is_timestamped(&self.text)
     }
 
     /// `1.5-1-SNAPSHOT` of `1.5`.
     fn is_snapshot_of(&self, v: &Gradle) -> bool {
-        self.is_snapshot() && self.is_qualified() && !v.is_qualified() && self.base() == v.base()
+        self.is_snapshot() && self.is_qualified() && !v.is_qualified() && self.has_base_of(v)
     }
+}
+
+/// One build of a snapshot: `1.5-20240101.123456-7` of `1.5-SNAPSHOT`.
+fn is_timestamped(text: &str) -> bool {
+    let mut ends = text.rsplitn(3, '-');
+    let (build, time, version) = (ends.next(), ends.next(), ends.next());
+    let time = time.and_then(|t| t.split_once('.'));
+    version.is_some_and(|v| !v.is_empty())
+        && build.is_some_and(is_digits)
+        && time.is_some_and(|(day, second)| {
+            (day.len(), second.len()) == (8, 6) && is_digits(day) && is_digits(second)
+        })
 }
 
 /// Parts end at `.`, `-`, `_`, `+` and between digits and letters.
@@ -1001,14 +1034,14 @@ fn read_gradle(s: &str) -> Option<Gradle> {
         if matches!(c, b'.' | b'-' | b'_' | b'+') {
             parts.push(s[start..i].to_string());
             if c != b'.' {
-                base.get_or_insert(parts.len());
+                base.get_or_insert((parts.len(), i));
             }
             start = i + 1;
             digits = false;
         } else if c.is_ascii_digit() != digits {
             if i > start {
                 parts.push(s[start..i].to_string());
-                base.get_or_insert(parts.len());
+                base.get_or_insert((parts.len(), i));
                 start = i;
             }
             digits = c.is_ascii_digit();
@@ -1019,11 +1052,12 @@ fn read_gradle(s: &str) -> Option<Gradle> {
     }
     // Gradle takes a number that is too long for 64 bits for a text.
     let long = |p: &String| is_digits(p) && p.len() > 18;
-    let base = base.unwrap_or(parts.len());
+    let (base, base_text) = base.unwrap_or((parts.len(), s.len()));
     (!parts.iter().any(long)).then(|| Gradle {
         text: s.to_string(),
         parts,
         base,
+        base_text,
     })
 }
 

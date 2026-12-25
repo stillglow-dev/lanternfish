@@ -1017,6 +1017,116 @@ fn python_clause(c: &str) -> Option<Range> {
     Some(range)
 }
 
+/// Between the ways that a version text can go where a condition of a Gradle
+/// build decides: `1.4 | strictly=1.5`.
+pub const WAYS: &str = " | ";
+
+/// What a module of a Gradle build says of one package in one classpath, as
+/// the texts of its declarations, constraints and forced versions.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Together {
+    /// What holds in any case.
+    pub all: Vec<String>,
+    /// What may hold as well.
+    pub maybe: Vec<String>,
+}
+
+impl Together {
+    /// Nothing is known of what is said.
+    pub fn unknown() -> Together {
+        Together {
+            all: Vec::new(),
+            maybe: vec!["force=?".to_string()],
+        }
+    }
+
+    /// Whether the build takes `published` beside all of this. Gradle takes
+    /// a version that every statement allows, and gives up one that a single
+    /// statement does not, unless something forces it.
+    fn compat(&self, published: &str) -> (Compat, Option<String>) {
+        let alone = self.all.len() + self.maybe.len() == 1;
+        let of = |raw: &String| {
+            let (mut verdict, note) = compat_one(raw, published);
+            if verdict == Compat::Outside && !alone && is_exceeded(raw, published) {
+                verdict = Compat::Unknown;
+            }
+            (raw.contains("force="), verdict, note)
+        };
+        let all: Vec<_> = self.all.iter().map(of).collect();
+        let maybe: Vec<_> = self.maybe.iter().map(of).collect();
+        let mut any = all.iter().chain(&maybe);
+        let forced = any.any(|(force, verdict, _)| *force && *verdict != Compat::Outside);
+        if let Some((_, verdict, note)) =
+            (all.iter()).find(|(_, verdict, _)| !forced && *verdict == Compat::Outside)
+        {
+            return (*verdict, note.clone());
+        }
+        if (all.iter().chain(&maybe)).any(|(_, v, _)| *v != Compat::Satisfies) {
+            return (Compat::Unknown, None);
+        }
+        // A classpath without a version takes any.
+        let note = all
+            .into_iter()
+            .chain(maybe)
+            .next()
+            .and_then(|(_, _, note)| note);
+        (Compat::Satisfies, note)
+    }
+}
+
+/// [`compat`] of a published version with all that a module of a Gradle build
+/// says of its package, for each classpath that has it. Where they differ it
+/// is unknown.
+pub fn compat_together(ways: &[Together], published: Option<&str>) -> (Compat, Option<String>) {
+    let Some(published) = published else {
+        return (Compat::Unknown, None);
+    };
+    let verdicts: Vec<_> = ways.iter().map(|w| w.compat(published)).collect();
+    // One that says why, if there is one.
+    let first = (verdicts.iter().find(|(_, note)| note.is_some())).or(verdicts.first());
+    let agreed = first
+        .filter(|(v, _)| *v != Compat::Unknown && verdicts.iter().all(|(other, _)| other == v));
+    match agreed.cloned() {
+        Some(one) => one,
+        None => {
+            let texts: std::collections::BTreeSet<&str> = (ways.iter())
+                .flat_map(|w| w.all.iter().chain(&w.maybe))
+                .map(String::as_str)
+                .collect();
+            let texts: Vec<&str> = texts.into_iter().take(MAX_ALTERNATIVES).collect();
+            let note = format!(
+                "not certain with all that the build says of the package ({}); \
+                 published@HEAD {published}",
+                texts.join(", ")
+            );
+            (Compat::Unknown, Some(note))
+        }
+    }
+}
+
+/// Whether `published` is above a range that is not strict. Beside other
+/// requirements Gradle takes such a version, and for the range alone not.
+fn is_exceeded(raw: &str, published: &str) -> bool {
+    let Some(Takes::Between(range)) =
+        Takes::read(raw).filter(|_| gradle_ends(raw.trim()).is_some())
+    else {
+        return false;
+    };
+    let read = maven_range(range, Scheme::Gradle).zip(Version::read(Scheme::Gradle, published));
+    read.is_none_or(|(range, v)| !range.is_older(&v))
+}
+
+/// [`compat`] of one version text of a Gradle build, in each way it can go.
+fn compat_one(raw: &str, published: &str) -> (Compat, Option<String>) {
+    compat(
+        Ecosystem::Maven,
+        Rules::Gradle,
+        Some(raw),
+        None,
+        Some(published),
+    )
+}
+
 /// Whose rules decide which version a build file's constraint installs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Rules {
@@ -1083,6 +1193,11 @@ impl Floor {
         // Both tools must be able to read it.
         Version::read(Scheme::Gradle, least)?;
         let mut numbers = Version::read(Scheme::Maven, least)?.leading_numbers();
+        // An empty part is a zero to Maven, and to Gradle below any number: it
+        // takes `2.0` over `2..5`.
+        if let Some(empty) = least.split(['.', '-', '_', '+']).position(str::is_empty) {
+            numbers.truncate(empty);
+        }
         // A range takes any published version that is in it by the order of
         // all parts, where `1-7` is above `1.5`: only the first number holds.
         if raw.starts_with(['[', '(', ']']) && one_version(raw).is_none() {
@@ -1199,15 +1314,18 @@ fn gradle_ends(raw: &str) -> Option<(&str, &str)> {
         return None;
     }
     let Some((lo, hi)) = body.split_once(',') else {
-        let one = body.trim();
+        // `[1.5 ]` is no such range: Gradle allows a blank only before it.
+        let one = body.trim_start();
         let closed = raw.starts_with('[') && raw.ends_with(']');
-        return (closed && !one.is_empty()).then_some((one, one));
+        let whole = !one.is_empty() && !one.contains(char::is_whitespace);
+        return (closed && whole).then_some((one, one));
     };
     let (lo, hi) = (lo.trim(), hi.trim());
     let readable = (!lo.is_empty() || raw.starts_with('('))
         && (!hi.is_empty() || raw.ends_with(')'))
         && !(lo.is_empty() && hi.is_empty())
-        && !hi.contains(',');
+        && !hi.contains(',')
+        && ![lo, hi].iter().any(|end| end.contains(char::is_whitespace));
     readable.then_some((lo, hi))
 }
 
@@ -1253,8 +1371,8 @@ impl Takes<'_> {
             }
         }
         let only = only.or_else(|| raw.strip_suffix("!!"));
-        let v = only.unwrap_or(raw).trim();
-        let v = v.strip_suffix("!!").unwrap_or(v);
+        // A strict version is that text, blanks and all.
+        let v = only.unwrap_or(raw.trim());
         let v = match one_version(v) {
             Some(one) => one,
             None if v.starts_with(['[', '(', ']']) => {
@@ -1357,6 +1475,19 @@ pub fn compat(
     let Some((published, scheme)) = published.zip(Scheme::of(ecosystem)) else {
         return (Compat::Unknown, None);
     };
+    if let Some(c) = constraint.filter(|c| c.contains(WAYS) && locked.is_none()) {
+        let mut ways = c.split(WAYS).map(|way| compat_one(way, published));
+        let first = ways.next().filter(|_| rules == Rules::Gradle);
+        return match first.filter(|(v, _)| ways.all(|(w, _)| w == *v)) {
+            Some(one) if one.0 != Compat::Unknown => one,
+            _ => (
+                Compat::Unknown,
+                Some(format!(
+                    "declared {c}: a condition decides; published@HEAD {published}"
+                )),
+            ),
+        };
+    }
     let by = |scheme| compat_by(ecosystem, scheme, rules, constraint, locked, published);
     let declared = constraint.map(str::trim).filter(|_| locked.is_none());
     if rules == Rules::Gradle {
@@ -1373,7 +1504,8 @@ pub fn compat(
         let maven = Rules::Ecosystem;
         compat_by(ecosystem, scheme, maven, constraint, locked, published).0
     };
-    let in_brackets = declared.is_some_and(|c| c.starts_with(['[', '(']));
+    // `[1.5]` is a minimum to Gradle.
+    let in_brackets = declared.is_some_and(|c| c.starts_with('['));
     let one_reading = rules == Rules::Gradle || !in_brackets || own.0 == as_maven();
     if own == by(Scheme::Gradle) && one_reading {
         return own;
