@@ -843,7 +843,15 @@ impl EdgeOut {
     ) -> Vec<Option<&'static str>> {
         let mut found = self.buckets_in_lock(eco, range, &wanted);
         if found.is_empty() {
-            return self.buckets(eco, range, wanted);
+            let mut found = self.buckets(eco, range, &wanted);
+            // The lockfile has it for other scopes alone.
+            let own = self.by_scope.iter().filter(|(s, _)| wanted(s));
+            let mut own = own.map(|(_, r)| r).chain(&self.resolved);
+            if !self.in_lock.is_empty() && own.any(|r| r.is_of_scopes()) {
+                let inside = found.iter_mut().filter(|b| **b == Some("inside"));
+                inside.for_each(|b| *b = Some("maybe"));
+            }
+            return found;
         }
         let one = match (self.by_scope.as_slice(), self.declared.as_slice()) {
             ([], [d]) => self.resolved.as_ref().filter(|_| wanted(&d.scope)),

@@ -28,8 +28,8 @@ use crate::model::{
 };
 use crate::parser::{FileKind, NeverIndexContent, ParseOutput, SourceFile};
 use crate::python_dotnet::{
-    LEFT_OUT_BY_MARKER, has_place, has_row_per_scope, is_left_out, is_one_of, left_out_reason,
-    locked_reason, without_doubt,
+    LEFT_OUT_BY_MARKER, bare_version, has_place, has_row_per_scope, is_left_out, is_one_of,
+    left_out_reason, locked_reason, without_doubt,
 };
 use crate::version::{Version, is_wanted, parse_range};
 
@@ -2094,6 +2094,8 @@ fn module_facts(
         *u = true;
     }
     let mut facts = Vec::new();
+    // The versions in the lockfiles that the declarations of a name get.
+    let mut selected: HashMap<&str, HashSet<&str>> = HashMap::new();
 
     for d in &decls {
         let name = d.coordinate.name.as_str();
@@ -2379,6 +2381,15 @@ fn module_facts(
             })
             .unwrap_or_default();
         let pick = pick_lock(e, &dv, &cands, &lockv, d, &locks);
+        let picked = match &pick {
+            Pick::None => &[][..],
+            Pick::One(i) => std::slice::from_ref(i),
+            Pick::Many(is) => is,
+        };
+        if !picked.is_empty() {
+            let of = picked.iter().flat_map(|&i| versions_of(e, &lockv[i]));
+            selected.entry(name).or_default().extend(of);
+        }
         let check;
         let mut build: Option<(DeclValue, &str, Vec<Hop>, u32)> = None;
         match pick {
@@ -2585,9 +2596,13 @@ fn module_facts(
             true => unresolved("lock_without_version", ""),
             false => locked_value(lv),
         };
-        let declared_elsewhere = decls.iter().any(|d| d.coordinate.name == l.coordinate.name);
+        // Beside a declaration for which the lockfile has a version, one that is
+        // another one.
+        let other = selected
+            .get(l.coordinate.name.as_str())
+            .is_some_and(|s| versions_of(e, &lockv[i]).all(|v| !s.contains(v)));
         let mut notes = BTreeSet::new();
-        if declared_elsewhere {
+        if other {
             notes.insert("declared_name_other_version".to_string());
         }
         facts.push(lock_only_fact(e, l, &bv, vec![hop], SEQ_LOCK, notes));
@@ -2715,6 +2730,14 @@ enum Pick {
     None,
     One(usize),
     Many(Vec<usize>),
+}
+
+/// The versions that an entry of a lockfile may stand for.
+fn versions_of(e: Ecosystem, locked: &str) -> impl Iterator<Item = &str> {
+    let python = e == Ecosystem::Pypi;
+    let version = if python { bare_version(locked) } else { locked };
+    // Of the others none has several.
+    version.split(if python { " || " } else { "\0" })
 }
 
 /// The value of an entry of a lockfile.

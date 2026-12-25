@@ -108,8 +108,14 @@ use crate::version::{Scheme, Version};
 /// in a `uv.lock` or `poetry.lock` has a row for each scope that needs it, on
 /// some version of Python and platform, and says so when there is none; a
 /// requirement stands for every version that it can get; and the extras of a
-/// package are followed. 38 to 42 were taken beside it.
-pub const RESOLVER_VERSION: &str = "43";
+/// package are followed. 38 to 42 were taken beside it. 52: a version in a
+/// `poetry.lock` without groups is certain only when it is there whichever
+/// Poetry reads the lockfile, optional packages have a say in it, and one that a
+/// group or an extra brings may be there at run time; a release of a platform
+/// tells environments apart; the `environments` of uv count for what is
+/// declared; and the note on another version is for another version only. 44 to
+/// 51 were taken beside it.
+pub const RESOLVER_VERSION: &str = "52";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

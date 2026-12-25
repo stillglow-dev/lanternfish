@@ -17,6 +17,8 @@ use crate::version::{Range, Version, parse_range};
 pub(crate) const MAX_MARKER: usize = 512;
 /// Most brackets around a part of a marker.
 const MAX_DEPTH: usize = 16;
+/// What an operator starts with, and no version or name of a platform does.
+pub(crate) const OPERATORS: [char; 5] = ['<', '>', '=', '!', '~'];
 /// The last minor version of Python 3 that is tried beside those that a text
 /// names, and one patch version that is later than every real one.
 const LAST_MINOR: u32 = 40;
@@ -163,6 +165,9 @@ pub(crate) enum Marker {
     Python(bool, Range),
     /// Of the platform or the implementation of Python.
     Place(Key, Test, String),
+    /// `implementation_version`: whether it is compared by its order, and the
+    /// versions that are meant.
+    Implementation(bool, Range),
     /// That this extra is asked for, or with `false` that it is not.
     Extra(bool, String),
     /// Of something else, or not understood.
@@ -178,6 +183,10 @@ pub(crate) enum Key {
     Machine,
     Implementation,
     ImplementationName,
+    Release,
+    Version,
+    /// `implementation_version`, compared with what is no version.
+    ImplementationVersion,
 }
 
 /// How a marker compares a value with its text.
@@ -191,6 +200,21 @@ pub(crate) enum Test {
     /// The value has the text in it.
     Has,
     HasNot,
+    /// The value comes before the text, or after it.
+    Below,
+    AtMost,
+    Above,
+    AtLeast,
+}
+
+impl Test {
+    /// Whether it asks for the order of the value and the text.
+    pub(crate) fn is_of_order(self) -> bool {
+        matches!(
+            self,
+            Test::Below | Test::AtMost | Test::Above | Test::AtLeast
+        )
+    }
 }
 
 impl Key {
@@ -204,6 +228,8 @@ impl Key {
             | "platform.python_implementation"
             | "python_implementation" => Key::Implementation,
             "implementation_name" => Key::ImplementationName,
+            "platform_release" => Key::Release,
+            "platform_version" | "platform.version" => Key::Version,
             _ => return None,
         })
     }
@@ -217,6 +243,10 @@ impl Marker {
             "!=" => Test::IsNot,
             "in" => Test::In,
             "not" => Test::NotIn,
+            "<" => Test::Below,
+            "<=" => Test::AtMost,
+            ">" => Test::Above,
+            ">=" => Test::AtLeast,
             _ => return Marker::Other,
         };
         match (Key::read(name), test) {
@@ -232,7 +262,9 @@ impl Marker {
         match self {
             Marker::All(of) | Marker::Any(of) => of.iter().any(Marker::is_of_python),
             Marker::Python(..) => true,
-            Marker::Place(..) | Marker::Extra(..) | Marker::Other => false,
+            Marker::Place(..) | Marker::Implementation(..) | Marker::Extra(..) | Marker::Other => {
+                false
+            }
         }
     }
 
@@ -241,7 +273,9 @@ impl Marker {
             Marker::All(of) => of.iter().all(|m| m.may_hold(v)),
             Marker::Any(of) => of.iter().any(|m| m.may_hold(v)),
             Marker::Python(full, range) => v.meets(*full, range) != Some(false),
-            Marker::Place(..) | Marker::Extra(..) | Marker::Other => true,
+            Marker::Place(..) | Marker::Implementation(..) | Marker::Extra(..) | Marker::Other => {
+                true
+            }
         }
     }
 }
@@ -327,15 +361,28 @@ impl<'t> Reader<'t> {
         };
         let full = match name {
             "python_version" => false,
-            "python_full_version" => true,
+            "python_full_version" | "implementation_version" => true,
             _ => return Some(Marker::of_text(name, op, value)),
         };
+        if name == "implementation_version" && value.starts_with(OPERATORS) {
+            let place = |test| Marker::Place(Key::ImplementationVersion, test, value.to_string());
+            return Some(match op {
+                "==" => place(Test::Is),
+                "!=" => place(Test::IsNot),
+                _ => Marker::Other,
+            });
+        }
         // `in` compares texts.
         let range = match op {
             "in" | "not" => None,
             op => parse_range(Ecosystem::Pypi, &format!("{op}{}", value.trim())),
         };
-        Some(range.map_or(Marker::Other, |r| Marker::Python(full, r)))
+        let of_python = name != "implementation_version";
+        Some(match range {
+            None => Marker::Other,
+            Some(r) if of_python => Marker::Python(full, r),
+            Some(r) => Marker::Implementation(!matches!(op, "==" | "===" | "!="), r),
+        })
     }
 
     fn side(&mut self) -> Option<Side<'t>> {

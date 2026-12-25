@@ -25,7 +25,7 @@ use super::eco::LOWEST_APPLICABLE;
 use super::{Fact, Selection, Slot, Source, select};
 use crate::model::{Coordinate, Ecosystem, Scope};
 use crate::python_dotnet::{
-    LEFT_OUT_BY_MARKER, NOT_IN_PROJECT_CODE, NOT_SAID, is_one_of, locked_reason,
+    LEFT_OUT_BY_MARKER, NOT_IN_PROJECT_CODE, NOT_SAID, is_one_of, locked_reason, version_in_reason,
 };
 use crate::query::{self, EdgeOut, Visible, cite, scope_rank};
 use crate::version::{Range, Version, parse_query_range, parse_range};
@@ -368,9 +368,27 @@ impl SelOut {
 
 impl ResolvedOut {
     /// Where the value lies against a range: `inside`, `outside`, `maybe`
-    /// or `unresolved`.
+    /// or `unresolved`. A version of a lockfile that may not be there is outside
+    /// all the same when the range does not have it.
     pub fn bucket(&self, eco: Ecosystem, range: &Range) -> &'static str {
-        bucket(eco, &self.kind, self.value.as_deref(), self.settles, range)
+        let found = bucket(eco, &self.kind, self.value.as_deref(), self.settles, range);
+        let locked = self.reason.as_deref().and_then(version_in_reason);
+        match locked.map(|v| bucket(eco, "exact", Some(v), Settles::AsStated, range)) {
+            Some("outside") if found == "unresolved" => "outside",
+            Some("inside" | "maybe") if self.is_not_said() => "maybe",
+            _ => found,
+        }
+    }
+
+    /// Whether the value is that of a `uv.lock` or `poetry.lock`, which has a
+    /// row for each scope that a version is there for.
+    pub(crate) fn is_of_scopes(&self) -> bool {
+        let at = self.cite.as_deref().filter(|_| self.source == "lockfile");
+        let path = at.and_then(|c| c.rsplit_once("#L")).map(|(p, _)| p);
+        path.is_some_and(|p| {
+            let name = p.rsplit(['/', ':']).next();
+            matches!(name, Some("uv.lock" | "poetry.lock"))
+        })
     }
 }
 

@@ -6672,7 +6672,7 @@ fn check_locked(cases: &[Locked<'_>]) {
                     wrong.push(format!("{id} {c}: {row} is in {rows:?}"));
                 }
             }
-            for row in got.iter().filter(|r| !r.contains(';')) {
+            for row in got.iter().filter(|r| !r.contains([';', '|'])) {
                 let (version, scope) = row.split_once(' ').unwrap();
                 let (rows, _) = versions(&core, c, scope);
                 let there = |v: &String| v.split(" || ").any(|v| v == version);
@@ -6695,7 +6695,8 @@ fn check_locked(cases: &[Locked<'_>]) {
                 "direct" => declares(&core, id, c, scope),
                 _ => depends(&core, id, c, scope),
             };
-            if verdict != *want {
+            // With the reason where that is asked for.
+            if verdict != *want && format!("{verdict} {code}") != *want {
                 wrong.push(format!(
                     "{id} {via} {c} {scope}: {verdict} {code}, not {want}"
                 ));
@@ -7016,7 +7017,8 @@ fn an_optional_need_counts_only_with_its_extra() {
         },
         Locked {
             // Poetry takes the highest that everything there admits, and
-            // without the group nothing asks for the lower one.
+            // without the group nothing asks for the lower one. With it the
+            // project gets that too.
             id: "x/highest",
             files: vec![
                 (
@@ -7028,7 +7030,7 @@ fn an_optional_need_counts_only_with_its_extra() {
                 ),
                 ("poetry.lock", both + &tool + end),
             ],
-            has: vec![("left", &["1.0 dev", "2.0 compile"])],
+            has: vec![("left", &["1.0 dev", "1.0; or none compile", "2.0 compile"])],
             says: vec![],
         },
     ]);
@@ -7308,6 +7310,866 @@ fn a_skipped_python_and_a_build_have_nothing_of_the_lockfile() {
             ],
         },
     ]);
+}
+
+/// An entry of a `poetry.lock` without groups.
+fn poetry_entry(name: &str, version: &str, more: &str) -> String {
+    format!(
+        "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\noptional = false\npython-versions = \"*\"\n\n{more}\n"
+    )
+}
+
+/// The project `app` of Poetry with its packages, and the tables after them.
+fn poetry_app(main: &str, more: &str) -> String {
+    format!(
+        "[tool.poetry]\nname = \"app\"\nversion = \"0\"\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\n{main}\n\n{more}\n"
+    )
+}
+
+const POETRY_END: &str = "[metadata]\nlock-version = \"2.0\"\npython-versions = \"^3.11\"\n";
+
+/// What a marker compares whose values cannot be listed can end either way, and
+/// each version is there for one of the two.
+#[test]
+fn a_marker_on_a_release_leaves_both_versions() {
+    let both = |name: &str| poetry_entry(name, "2.10", "") + &poetry_entry(name, "3.4", "");
+    // `idna` with two bounds, each under its own marker.
+    let list = |old: &str, new: &str, more: &str| {
+        format!(
+            "idna = [{{version = \"<3\", markers = \"{old}\"{more}}}, {{version = \">=3\", markers = \"{new}\"{more}}}]"
+        )
+    };
+    let pairs = [
+        (
+            "release",
+            "platform_release < '20'",
+            "platform_release >= '20'",
+        ),
+        // Beside another one the higher version is not said.
+        (
+            "beside",
+            "platform_release < '20'",
+            "platform_release >= '6'",
+        ),
+        (
+            "same",
+            "platform_release != '6.8'",
+            "platform_release == '6.8'",
+        ),
+        (
+            "part",
+            "'azure' in platform_release",
+            "'azure' not in platform_release",
+        ),
+        (
+            "version",
+            "platform_version == '1'",
+            "platform_version != '1'",
+        ),
+        (
+            "full",
+            "python_full_version < '3.12.4'",
+            "python_full_version >= '3.12.4'",
+        ),
+        (
+            "implementation",
+            "implementation_version == '3.12.4'",
+            "implementation_version != '3.12.4'",
+        ),
+        (
+            "with",
+            "platform_release < '20' and sys_platform == 'win32'",
+            "platform_release >= '20' or sys_platform != 'win32'",
+        ),
+    ];
+    let mut cases: Vec<(String, String, String, &[&str])> = Vec::new();
+    for (id, old, new) in pairs {
+        if id != "beside" {
+            let main = list(old, new, "");
+            let files = (poetry_app(&main, ""), both("idna") + POETRY_END);
+            cases.push((
+                format!("r/{id}"),
+                files.0,
+                files.1,
+                &["2.10 compile", "3.4 compile"],
+            ));
+        }
+        // The same for an extra of the project.
+        if matches!(id, "release" | "full") {
+            let main = list(old, new, ", optional = true");
+            let extra = "[tool.poetry.extras]\nnames = [\"idna\"]\n";
+            let lock = both("idna").replace("optional = false", "optional = true")
+                + "[extras]\nnames = [\"idna\"]\n\n"
+                + POETRY_END;
+            let app = poetry_app(&main, extra);
+            cases.push((
+                format!("r/extra-{id}"),
+                app,
+                lock,
+                &["2.10 optional", "3.4 optional"],
+            ));
+        }
+        // And for a package that needs one of them, beside one that needs any.
+        let needs = format!(
+            "[package.dependencies]\nidna = {{version = \"<3\", markers = \"{}\"}}\n",
+            old.replace('\'', "\\\"")
+        );
+        let lock = both("idna")
+            + &poetry_entry("tool", "1.0", &needs)
+            + &poetry_entry("web", "1.0", "[package.dependencies]\nidna = \"*\"\n")
+            + POETRY_END;
+        let app = poetry_app("tool = \"*\"\nweb = \"*\"", "");
+        cases.push((
+            format!("r/along-{id}"),
+            app,
+            lock,
+            &["2.10 runtime", "3.4 runtime"],
+        ));
+    }
+    let says = vec![
+        ("any", "pypi:idna@<3", "runtime", "supported"),
+        ("any", "pypi:idna@>=3", "runtime", "supported"),
+        ("any", "pypi:idna@>=4", "runtime", "contradicted"),
+    ];
+    let mut all: Vec<Locked<'_>> = cases
+        .iter()
+        .map(|(id, app, lock, want)| Locked {
+            id,
+            files: vec![
+                ("pyproject.toml", app.clone()),
+                ("poetry.lock", lock.clone()),
+            ],
+            has: vec![("idna", *want)],
+            // Of a package that is only needed by another one the answer for a
+            // version that the lockfile does not have is another one.
+            says: says[..if id.contains("along") { 2 } else { 3 }].to_vec(),
+        })
+        .collect();
+    // One that is not understood says nothing of which version is there.
+    let odd = list(
+        "python_version in '3.11 3.12'",
+        "python_version not in '3.11 3.12'",
+        "",
+    );
+    all.push(Locked {
+        id: "r/odd",
+        files: vec![
+            ("pyproject.toml", poetry_app(&odd, "")),
+            ("poetry.lock", both("idna") + POETRY_END),
+        ],
+        has: vec![("idna", &["2.10 || 3.4 compile", "2.10 || 3.4 compile"])],
+        says: vec![
+            ("any", "pypi:idna@<3", "runtime", "unverifiable"),
+            ("any", "pypi:idna@>=3", "runtime", "unverifiable"),
+            ("any", "pypi:idna@>=4", "runtime", "contradicted"),
+        ],
+    });
+    // Poetry has no order for these: the marker is met nowhere.
+    let order = |name: &str| {
+        let need = format!(
+            "[package.dependencies]\nleft = {{version = \"*\", markers = \"{name} >= \\\"1\\\"\"}}\n"
+        );
+        poetry_entry("tool", "1.0", &need) + &poetry_entry("left", "1.0", "") + POETRY_END
+    };
+    for (id, name) in [
+        ("r/order-version", "platform_version"),
+        ("r/order-implementation", "implementation_version"),
+    ] {
+        all.push(Locked {
+            id,
+            files: vec![
+                ("pyproject.toml", poetry_app("tool = \"*\"", "")),
+                ("poetry.lock", order(name)),
+            ],
+            has: vec![("left", &["1.0; not installed dev"])],
+            says: vec![("any", "pypi:left@>=1", "runtime", "unverifiable")],
+        });
+    }
+    // A release has one for it: that of versions.
+    let release =
+        |marker: &str| order("platform_release").replace("platform_release >= \\\"1\\\"", marker);
+    let there: &[&str] = &["1.0 runtime"];
+    let not: &[&str] = &["1.0; not installed dev"];
+    for (id, marker, want) in [
+        (
+            "r/release-order",
+            "platform_release >= '6' and platform_release < '20'",
+            there,
+        ),
+        (
+            "r/release-between",
+            "platform_release > '6' and platform_release < '7'",
+            there,
+        ),
+        (
+            "r/release-same",
+            "platform_release >= '6.0' and platform_release <= '6'",
+            there,
+        ),
+        (
+            "r/release-never",
+            "platform_release >= '6' and platform_release < '6'",
+            not,
+        ),
+    ] {
+        all.push(Locked {
+            id,
+            files: vec![
+                ("pyproject.toml", poetry_app("tool = \"*\"", "")),
+                ("poetry.lock", release(marker)),
+            ],
+            has: vec![("left", want)],
+            says: vec![],
+        });
+    }
+    // uv has: it compares texts, and the version of CPython is that of Python.
+    let uv = |marker: &str| {
+        uv_app(
+            ">=3.11",
+            "",
+            &format!("dependencies = [{}]\n", uv_need("tool", "", "")),
+        ) + &uv_entry(
+            "tool",
+            "1.0",
+            &format!("dependencies = [{}]", uv_need("left", "", marker)),
+        ) + &uv_entry("left", "1.0", "")
+    };
+    for (id, marker, want) in [
+        ("r/uv-version", "platform_version >= '10'", there),
+        (
+            "r/uv-text",
+            "platform_release >= '6' and platform_release < '60'",
+            there,
+        ),
+        (
+            "r/uv-order",
+            "platform_release >= '6' and platform_release < '20'",
+            not,
+        ),
+        (
+            "r/uv-same",
+            "platform_release == '6' and platform_release == '7'",
+            not,
+        ),
+        (
+            "r/uv-implementation",
+            "implementation_version >= '3.12.4'",
+            there,
+        ),
+        (
+            "r/uv-implementations",
+            "implementation_version >= '3.12.4' and python_version < '3.12' and implementation_name == 'cpython'",
+            not,
+        ),
+    ] {
+        all.push(Locked {
+            id,
+            files: vec![
+                ("pyproject.toml", app(">=3.11", "\"tool\"", "")),
+                ("uv.lock", uv(marker)),
+            ],
+            has: vec![("left", want)],
+            says: vec![],
+        });
+    }
+    check_locked(&all);
+}
+
+/// For a `poetry.lock` without groups the packages that are installed along
+/// decide which version of another one is there. Optional ones that nobody asked
+/// for count too, but where their marker names the extra: Poetry 1 counts those
+/// and Poetry 2 does not.
+#[test]
+fn a_version_that_depends_on_what_else_is_installed_is_not_certain() {
+    let left = "left = {version = \"*\", markers = \"sys_platform == 'win32'\"}";
+    let both = poetry_entry("left", "1.0", "") + &poetry_entry("left", "2.0", "");
+    let tool = poetry_entry("tool", "1.0", "[package.dependencies]\nleft = \"<2\"\n");
+    let dev = "[tool.poetry.group.dev.dependencies]\n";
+    let new = "left = {version = \">=2\", markers = \"sys_platform != 'win32'\"}\n";
+    let optional = |marker: &str| {
+        let main =
+            format!("{left}\ntool = {{version = \"*\", optional = true, markers = \"{marker}\"}}");
+        let more = format!("[tool.poetry.extras]\nx = [\"tool\"]\n\n{dev}{new}");
+        let lock = both.clone()
+            + &tool.replace("optional = false", "optional = true")
+            + "[extras]\nx = [\"tool\"]\n\n"
+            + POETRY_END;
+        vec![
+            ("pyproject.toml", poetry_app(&main, &more)),
+            ("poetry.lock", lock),
+        ]
+    };
+    check_locked(&[
+        Locked {
+            // Only `tool`, which is not asked for, does not take 2.0. No
+            // Poetry installs that here all the same.
+            id: "o/optional",
+            files: optional("sys_platform == 'win32'"),
+            has: vec![
+                ("left", &["1.0 compile", "1.0 optional", "2.0 dev"]),
+                ("tool", &["1.0 optional"]),
+            ],
+            says: vec![
+                ("any", "pypi:left@<2", "runtime", "supported"),
+                ("any", "pypi:left@>=2", "runtime", "contradicted"),
+                ("any", "pypi:left@>=2", "dev", "supported"),
+            ],
+        },
+        Locked {
+            // Where the marker names the extra Poetry 2 does.
+            id: "o/marked",
+            files: optional("sys_platform == 'win32' and extra == 'x'"),
+            has: vec![(
+                "left",
+                &[
+                    "1.0 optional",
+                    "1.0 || 2.0 compile",
+                    "1.0 || 2.0 compile",
+                    "2.0 dev",
+                ],
+            )],
+            says: vec![
+                ("any", "pypi:left@<3", "runtime", "supported"),
+                ("any", "pypi:left@>=2", "runtime", "unverifiable"),
+                ("any", "pypi:left@>=3", "runtime", "contradicted"),
+                ("any", "pypi:left@>=2", "dev", "supported"),
+            ],
+        },
+        Locked {
+            // What the project asks for on no platform is there for the group.
+            id: "o/other-scope",
+            files: vec![
+                (
+                    "pyproject.toml",
+                    poetry_app(
+                        "left = {version = \"*\", markers = \"sys_platform == 'win32' and sys_platform == 'linux'\"}",
+                        &format!("{dev}left = \"*\"\n"),
+                    ),
+                ),
+                ("poetry.lock", poetry_entry("left", "1.0", "") + POETRY_END),
+            ],
+            has: vec![("left", &["1.0 dev"])],
+            says: vec![
+                ("any", "pypi:left@>=1", "runtime", "unverifiable"),
+                ("any", "pypi:left@>=1", "dev", "supported"),
+            ],
+        },
+        Locked {
+            // A list of requirements for the tests says no more of the scopes
+            // than its own lines.
+            id: "o/list",
+            files: vec![
+                ("pyproject.toml", app(">=3.11", "\"left>=1\"", "")),
+                (
+                    "requirements-test.txt",
+                    "left==1.5\n    # via tool\ntool==1.0\n    # via -r test.in\n".into(),
+                ),
+            ],
+            has: vec![],
+            says: vec![("any", "pypi:left@==1.5", "runtime", "supported")],
+        },
+        Locked {
+            // With the group, which is there when nothing else is said, the
+            // project gets 1.0, and 2.0 without it.
+            id: "o/group",
+            files: vec![
+                (
+                    "pyproject.toml",
+                    poetry_app(
+                        "left = \"*\"",
+                        &format!(
+                            "{dev}tool = {{version = \"*\", markers = \"sys_platform == 'win32'\"}}\n"
+                        ),
+                    ),
+                ),
+                ("poetry.lock", both.clone() + &tool + POETRY_END),
+            ],
+            has: vec![("left", &["1.0 dev", "1.0; or none compile", "2.0 compile"])],
+            says: vec![
+                ("any", "pypi:left@>=2", "runtime", "supported"),
+                ("any", "pypi:left@<2", "runtime", "unverifiable fact_maybe"),
+                ("any", "pypi:left@<2", "dev", "supported"),
+                ("any", "pypi:left@<1", "runtime", "contradicted"),
+                ("any", "pypi:left@>=3", "runtime", "contradicted"),
+            ],
+        },
+        Locked {
+            // `optional` of an entry does not count where the project needs it.
+            id: "o/said-optional",
+            files: vec![
+                (
+                    "pyproject.toml",
+                    poetry_app(
+                        "web = \"*\"\nleft = {version = \"*\", optional = true}",
+                        "[tool.poetry.extras]\nx = [\"left\"]\n",
+                    ),
+                ),
+                (
+                    "poetry.lock",
+                    poetry_entry("left", "1.0", "").replace("optional = false", "optional = true")
+                        + &poetry_entry("web", "1.0", "[package.dependencies]\nleft = \"*\"\n")
+                        + "[extras]\nx = [\"left\"]\n\n"
+                        + POETRY_END,
+                ),
+            ],
+            has: vec![("left", &["1.0 optional", "1.0 runtime"])],
+            says: vec![],
+        },
+    ]);
+}
+
+/// An optional package that no extra of the project has cannot be asked for.
+/// Poetry installs it nevertheless for a lockfile that has the groups, from
+/// version 2 on.
+#[test]
+fn an_optional_package_without_an_extra_depends_on_poetry() {
+    let main = "web = \"*\"\nsolo = {version = \"*\", optional = true}";
+    let optional = |name: &str, more: &str| {
+        poetry_entry(name, "1.0", more).replace("optional = false", "optional = true")
+    };
+    let old = poetry_entry("web", "1.0", "")
+        + &optional("solo", "[package.dependencies]\nleft = \"*\"\n")
+        + &optional("left", "")
+        + POETRY_END;
+    let new = old
+        .replace("optional = true", "optional = true\ngroups = [\"main\"]")
+        .replace("optional = false", "optional = false\ngroups = [\"main\"]")
+        .replace("lock-version = \"2.0\"", "lock-version = \"2.1\"");
+    // Of an extra: the entry has its marker.
+    let extra = new
+        .replace(
+            "optional = true\n",
+            "optional = true\nmarkers = \"extra == \\\"x\\\"\"\n",
+        )
+        .replace("[metadata]", "[extras]\nx = [\"solo\"]\n\n[metadata]");
+    let files =
+        |app: String, lock: &str| vec![("pyproject.toml", app), ("poetry.lock", lock.to_string())];
+    let app = poetry_app(main, "");
+    let with = poetry_app(main, "[tool.poetry.extras]\nx = [\"solo\"]\n");
+    check_locked(&[
+        Locked {
+            id: "p/old",
+            files: files(app.clone(), &old),
+            has: vec![
+                ("solo", &["1.0; not installed optional"]),
+                ("left", &["1.0; not installed optional"]),
+                ("web", &["1.0 compile"]),
+            ],
+            says: vec![
+                ("any", "pypi:solo@>=1", "runtime", "unverifiable"),
+                ("any", "pypi:solo@<1", "runtime", "contradicted"),
+                ("any", "pypi:left@>=1", "runtime", "unverifiable"),
+            ],
+        },
+        Locked {
+            id: "p/new",
+            files: files(app, &new),
+            has: vec![
+                ("solo", &["1.0; depends on Poetry runtime"]),
+                ("left", &["1.0; depends on Poetry runtime"]),
+                ("web", &["1.0 compile"]),
+            ],
+            says: vec![
+                ("any", "pypi:solo@>=1", "runtime", "unverifiable"),
+                ("any", "pypi:solo@<1", "runtime", "contradicted"),
+                ("any", "pypi:left@>=1", "runtime", "unverifiable"),
+            ],
+        },
+        Locked {
+            id: "p/extra",
+            files: files(with, &extra),
+            has: vec![
+                ("solo", &["1.0 optional"]),
+                ("left", &["1.0 optional"]),
+                ("web", &["1.0 compile"]),
+            ],
+            says: vec![("any", "pypi:solo@>=1", "runtime", "supported")],
+        },
+    ]);
+}
+
+/// The notes that build facts have on each row of `c`: with its version and
+/// scope, whether one says that the project declares another version.
+fn other_versions(core: &Core, repo: &str, c: &str) -> Vec<String> {
+    let args = json!({"repo": repo, "coordinate": c, "include_lock_only": true});
+    let a = ask(core, "lf_deps_build_facts", args);
+    let rows = a["ok"]["results"]["results"].as_array();
+    let rows = rows.unwrap_or_else(|| panic!("{a}")).iter();
+    let mut all: Vec<String> = rows
+        .map(|r| {
+            let notes = r["notes"].to_string();
+            let b = &r["build"];
+            let value = b["value"].as_str().or(b["reason"].as_str());
+            format!(
+                "{} {} {}",
+                value.unwrap_or("?"),
+                r["scope"].as_str().unwrap(),
+                notes.contains("declared_name_other_version")
+            )
+        })
+        .collect();
+    all.sort_unstable();
+    all
+}
+
+/// Another version than the declared one is one that differs from it: a row for
+/// another scope alone is not.
+#[test]
+fn the_note_on_another_version_is_for_another_version() {
+    let dir = fixture_dir();
+    let main = |own: &str, more: &str| {
+        uv_app(
+            ">=3.11",
+            "",
+            &format!(
+                "dependencies = [{}]\n\n[package.dev-dependencies]\ndev = [{own}]\n",
+                uv_need("pandas", "", "")
+            ),
+        ) + &uv_entry("pandas", "3.0", &format!("dependencies = [{more}]"))
+    };
+    let project = |dev: &str| {
+        let dev = format!("[dependency-groups]\ndev = [{dev}]");
+        app(">=3.11", "\"pandas\"", &dev)
+    };
+    let one = uv_entry("numpy", "2.4.6", "");
+    let two = one.clone() + &uv_entry("numpy", "2.5.5", "");
+    let forks = format!(
+        "{}, {}",
+        uv_need("numpy", "2.4.6", OLD),
+        uv_need("numpy", "2.5.5", NEW)
+    );
+    let cases = [
+        // One version, for two scopes.
+        (
+            "n/one",
+            project("\"numpy\""),
+            main(&uv_need("numpy", "", ""), &uv_need("numpy", "", "")) + &one,
+            &["2.4.6 dev false", "2.4.6 runtime false"][..],
+        ),
+        // The declaration gets both.
+        (
+            "n/both",
+            project("\"numpy\""),
+            main(&forks, &forks) + &two,
+            &[
+                "2.4.6 runtime false",
+                "2.4.6 || 2.5.5 dev false",
+                "2.5.5 runtime false",
+            ],
+        ),
+        // It gets one of them, and another package the other.
+        (
+            "n/other",
+            project("\"numpy<2.5\""),
+            main(
+                &uv_need("numpy", "2.4.6", ""),
+                &uv_need("numpy", "2.5.5", ""),
+            ) + &two,
+            &["2.4.6 dev false", "2.5.5 runtime true"],
+        ),
+        // It gets two, and a third is another one.
+        (
+            "n/third",
+            project("\"numpy<2.6\""),
+            main(&forks, &uv_need("numpy", "2.6.0", "")) + &two + &uv_entry("numpy", "2.6.0", ""),
+            &["2.4.6 || 2.5.5 dev false", "2.6.0 runtime true"],
+        ),
+        // Nothing is said by a requirement that no Python has.
+        (
+            "n/none",
+            project("\"numpy<2; python_version < '3.9'\""),
+            main("", &uv_need("numpy", "", "")) + &one,
+            &[
+                "2.4.6 runtime false",
+                "marker_left_out <2; python_version < '3.9' dev false",
+            ],
+        ),
+        (
+            "n/build",
+            app(
+                ">=3.11",
+                "\"pandas\"",
+                "[build-system]\nrequires = [\"numpy>=2\"]\n",
+            ),
+            main("", &uv_need("numpy", "", "")) + &one,
+            &["2.4.6 runtime false", ">=2 build false"],
+        ),
+    ];
+    let mut repos: Vec<RepoEntry> = cases
+        .iter()
+        .map(|(id, app, lock, _)| repo(&dir, id, &[("pyproject.toml", app), ("uv.lock", lock)]))
+        .collect();
+    // The same without a certain version: 1.0 is that of the declaration.
+    let left = poetry_entry("left", "1.0", "") + &poetry_entry("left", "2.0", "");
+    let tool = poetry_entry("tool", "1.0", "[package.dependencies]\nleft = \"<2\"\n");
+    let dev = "[tool.poetry.group.dev.dependencies]\nleft = {version = \"<2\", markers = \"sys_platform == 'win32'\"}\n";
+    let web = poetry_entry("web", "1.0", "[package.dependencies]\nleft = \"*\"\n");
+    repos.push(repo(
+        &dir,
+        "n/open",
+        &[
+            ("pyproject.toml", &poetry_app("web = \"*\"", dev)),
+            ("poetry.lock", &(left + &tool + &web + POETRY_END)),
+        ],
+    ));
+    // Either version may be there, and one of them is that of the declaration.
+    let odd = "left = {version = \"<2\", markers = \"python_version in '3.11 3.12'\"}\nweb = \"*\"";
+    let dev = "[tool.poetry.group.dev.dependencies]\nleft = \"<2\"\n";
+    repos.push(repo(
+        &dir,
+        "n/either",
+        &[
+            (
+                "pyproject.toml",
+                &poetry_app(&odd.replace("left", "old"), dev),
+            ),
+            (
+                "poetry.lock",
+                &(poetry_entry("left", "1.0", "")
+                    + &poetry_entry("left", "2.0", "")
+                    + &poetry_entry("web", "1.0", "[package.dependencies]\nleft = \"*\"\n")
+                    + &poetry_entry("old", "1.0", "[package.dependencies]\nleft = \"<2\"\n")
+                    + POETRY_END),
+            ),
+        ],
+    ));
+    let f = build(&dir, repos);
+    let either: &[&str] = &[
+        "1.0 dev false",
+        "1.0 || 2.0 runtime false",
+        "1.0 || 2.0 runtime false",
+    ];
+    let open: &[&str] = &[
+        "1.0 dev false",
+        "2.0 runtime true",
+        "locked_version_not_said 1.0; or none runtime false",
+    ];
+    let mut wrong = Vec::new();
+    let named = cases
+        .iter()
+        .map(|(id, _, _, want)| (*id, "pypi:numpy", *want));
+    for (id, c, want) in named.chain([
+        ("n/open", "pypi:left", open),
+        ("n/either", "pypi:left", either),
+    ]) {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let mut want = want.to_vec();
+        want.sort_unstable();
+        let got = other_versions(&core, id, c);
+        if got != want {
+            wrong.push(format!("{id}: {got:?}, not {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A requirement for none of the `environments` of uv is not installed. Those of
+/// a workspace are the ones of its root.
+#[test]
+fn a_requirement_outside_the_environments_of_uv_is_left_out() {
+    let dir = fixture_dir();
+    let project = |name: &str, marker: &str, uv: &str| {
+        format!(
+            "[project]\nname = \"{name}\"\nversion = \"0\"\nrequires-python = \">=3.11\"\ndependencies = [\"left>=1{marker}\"]\n\n[build-system]\nrequires = [\"left>=1{marker}\"]\n\n{uv}\n"
+        )
+    };
+    let linux =
+        "[tool.uv]\nenvironments = [\"sys_platform == 'linux'\", \"sys_platform == 'darwin'\"]\n";
+    let win = "; sys_platform == 'win32'";
+    let root = format!("{linux}\n[tool.uv.workspace]\nmembers = [\"libs/*\"]\n");
+    let one = |marker: &str, uv: &str| vec![("pyproject.toml", project("app", marker, uv))];
+    let member = |uv: &str, marker: &str, own: &str| {
+        vec![
+            ("pyproject.toml", project("app", "", uv)),
+            ("libs/m/pyproject.toml", project("m", marker, own)),
+        ]
+    };
+    let poetry = format!(
+        "{linux}\n[tool.poetry.dependencies]\nleft = {{version = \">=1\", markers = \"sys_platform == 'win32'\"}}\n"
+    );
+    let table = format!(
+        "[tool.poetry]\nname = \"app\"\n\n[tool.poetry.dependencies]\nleft = {{version = \">=1\", markers = \"sys_platform == 'win32'\"}}\n\n[build-system]\nrequires = [\"left>=1\"]\n\n{linux}"
+    );
+    let cases = [
+        // Poetry does not read them.
+        (
+            "e/table",
+            vec![("pyproject.toml", table)],
+            "pyproject.toml",
+            false,
+        ),
+        ("e/win", one(win, linux), "pyproject.toml", true),
+        (
+            "e/unlimited",
+            one(win, "[tool.uv]\n"),
+            "pyproject.toml",
+            false,
+        ),
+        (
+            "e/none",
+            one(win, "[tool.uv]\nenvironments = []\n"),
+            "pyproject.toml",
+            false,
+        ),
+        // Where a text stands for a list.
+        (
+            "e/text",
+            one(
+                win,
+                "[tool.uv]\nenvironments = \"sys_platform == 'linux'\"\n",
+            ),
+            "pyproject.toml",
+            true,
+        ),
+        (
+            "e/linux",
+            one("; sys_platform == 'linux'", linux),
+            "pyproject.toml",
+            false,
+        ),
+        (
+            "e/posix",
+            one("; os_name == 'nt'", linux),
+            "pyproject.toml",
+            true,
+        ),
+        (
+            "e/or",
+            one(
+                "; sys_platform == 'win32' or python_version < '3.13'",
+                linux,
+            ),
+            "pyproject.toml",
+            false,
+        ),
+        ("e/plain", one("", linux), "pyproject.toml", false),
+        (
+            "e/python",
+            one(
+                "; python_version >= '3.13'",
+                "[tool.uv]\nenvironments = [\"python_version < '3.13'\"]\n",
+            ),
+            "pyproject.toml",
+            true,
+        ),
+        // An environment that no Python of the project is in says nothing.
+        (
+            "e/never",
+            one(
+                win,
+                "[tool.uv]\nenvironments = [\"python_version < '3'\"]\n",
+            ),
+            "pyproject.toml",
+            false,
+        ),
+        (
+            "e/other",
+            one(
+                win,
+                "[tool.uv]\nrequired-environments = [\"sys_platform == 'linux'\"]\n",
+            ),
+            "pyproject.toml",
+            false,
+        ),
+        (
+            "e/member",
+            member(&root, win, ""),
+            "libs/m/pyproject.toml",
+            true,
+        ),
+        // uv does not look at those of a member.
+        (
+            "e/own",
+            member("[tool.uv.workspace]\nmembers = [\"libs/*\"]\n", win, linux),
+            "libs/m/pyproject.toml",
+            false,
+        ),
+        (
+            "e/beside",
+            member(linux, win, ""),
+            "libs/m/pyproject.toml",
+            false,
+        ),
+        ("e/poetry", one(win, &poetry), "pyproject.toml", true),
+    ];
+    let made = cases.iter().map(|(id, files, ..)| {
+        let files: Vec<_> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        repo(&dir, id, &files)
+    });
+    let f = build(&dir, made.collect());
+    let mut wrong = Vec::new();
+    for (id, _, module, out) in &cases {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let args = json!({"repo": id, "coordinate": "pypi:left"});
+        let a = ask(&core, "lf_deps_build_facts", args);
+        let rows = a["ok"]["results"]["results"].as_array();
+        let rows = rows.unwrap_or_else(|| panic!("{a}"));
+        let left_out = |scope: &str| {
+            let of = rows.iter().filter(|r| r["module"] == json!(module));
+            let of = of.filter(|r| r["scope"] == json!(scope));
+            let of: Vec<bool> = of
+                .map(|r| r["build"]["reason"].to_string().contains("marker_left_out"))
+                .collect();
+            assert!(!of.is_empty(), "{id} {scope}: {a}");
+            // Poetry does not read them.
+            let count = of.iter().filter(|out| **out).count();
+            assert!(count == of.len() || count == 0 || *id == "e/poetry", "{a}");
+            count == 1
+        };
+        if left_out("compile") != *out || left_out("build") {
+            wrong.push(format!("{id}: {a}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The text of an answer says what its count of rows counts.
+#[test]
+fn a_count_of_rows_says_that_each_scope_has_one() {
+    let dir = fixture_dir();
+    let lock = uv_app(
+        ">=3.11",
+        "",
+        &format!(
+            "dependencies = [{0}]\n\n[package.dev-dependencies]\ndev = [{0}]\n",
+            uv_need("left", "", "")
+        ),
+    ) + &uv_entry("left", "1.0", "");
+    let project = app(
+        ">=3.11",
+        "\"left\"",
+        "[dependency-groups]\ndev = [\"left\"]",
+    );
+    let npm = "{\"name\": \"web\", \"dependencies\": {\"right\": \"1.0.0\"}}";
+    let f = build(
+        &dir,
+        vec![
+            repo(
+                &dir,
+                "t/py",
+                &[("pyproject.toml", &project), ("uv.lock", &lock)],
+            ),
+            repo(&dir, "t/npm", &[("package.json", npm)]),
+        ],
+    );
+    let core = core_on(&f, &f.graph, &["t/*"], Arm::Full);
+    let said = "for each scope";
+    for (repo, c, want) in [("t/py", "pypi:left", true), ("t/npm", "npm:right", false)] {
+        for (tool, args) in [
+            (
+                "lf_deps_build_facts",
+                json!({"repo": repo, "response_format": "concise"}),
+            ),
+            (
+                "lf_deps_resolved_versions",
+                json!({"coordinate": c, "response_format": "concise"}),
+            ),
+        ] {
+            let a = ask(&core, tool, args);
+            let text = a["text"].as_str().unwrap_or_else(|| panic!("{a}"));
+            assert_eq!(text.contains(said), want, "{tool}: {text}");
+        }
+    }
 }
 
 /// An override of uv is that of its own project, in whatever folder, and a

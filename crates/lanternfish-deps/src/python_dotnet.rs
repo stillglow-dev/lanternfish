@@ -79,10 +79,10 @@ use crate::parser::{
     EcosystemParser, FileKind, FileRequest, Limits, ParseInput, ParseOutput, ParserGroup,
     SourceFile, basename, classify_role, dirname, ups,
 };
-use crate::python_env::{Conditions, Envs};
+use crate::python_env::{Conditions, Envs, Extras};
 use crate::python_marker::Pythons;
 use crate::python_scopes::{
-    Entry, Groups, MAIN, Need, Start, Use, conflict_item, group_scope, uses,
+    Certainty, Entry, Groups, MAIN, Need, Start, Use, conflict_item, group_scope, uses,
 };
 use crate::version::parse_range;
 use crate::work::step;
@@ -616,6 +616,8 @@ struct RawDep {
     /// A transitive pin of a compiled requirements file (pip-compile, uv,
     /// a freeze section), not a direct declaration.
     pin: bool,
+    /// Optional in a table of Poetry, and no extra of the project has it.
+    lone: bool,
 }
 
 impl RawDep {
@@ -637,6 +639,7 @@ impl RawDep {
             line,
             poetry: false,
             pin: false,
+            lone: false,
         }
     }
 
@@ -724,6 +727,7 @@ impl RawDep {
             line,
             poetry: false,
             pin: false,
+            lone: false,
         }
     }
 
@@ -777,7 +781,11 @@ const NOWHERE: &str = "not installed";
 /// has all of the versions (`1.0 || 2.0`).
 const PERHAPS: &str = "or none";
 
-/// The reason of a version that is [`PERHAPS`] there.
+/// Stands after the version of an entry that one version of Poetry installs and
+/// another one does not: the lockfile does not say which of them reads it.
+const BY_POETRY: &str = "depends on Poetry";
+
+/// The reason of a version that is [`PERHAPS`] there, or [`BY_POETRY`].
 pub(crate) const NOT_SAID: &str = "locked_version_not_said";
 
 /// Why a locked version has no certain value.
@@ -790,15 +798,32 @@ pub(crate) fn locked_reason(version: &str) -> Option<&'static str> {
     if is(NOWHERE) {
         return Some(LEFT_OUT_BY_MARKER);
     }
-    is(PERHAPS).then_some(NOT_SAID)
+    (is(PERHAPS) || is(BY_POETRY)).then_some(NOT_SAID)
 }
 
-/// The version of an entry that is [`PERHAPS`] there.
+/// The version of an entry that is [`PERHAPS`] there, or [`BY_POETRY`].
 pub(crate) fn without_doubt(version: &str) -> &str {
     let version_of = version.strip_suffix(PERHAPS);
+    let version_of = version_of.or(version.strip_suffix(BY_POETRY));
     version_of
         .and_then(|v| v.strip_suffix("; "))
         .unwrap_or(version)
+}
+
+/// A locked version without what is said of it.
+pub(crate) fn bare_version(version: &str) -> &str {
+    match (locked_reason(version), version.rsplit_once("; ")) {
+        (Some(_), Some((bare, _))) => bare,
+        _ => version,
+    }
+}
+
+/// The version in the reason of a locked one without a value: the code of
+/// [`locked_reason`] and the text that it is about.
+pub(crate) fn version_in_reason(reason: &str) -> Option<&str> {
+    let (code, text) = reason.split_once(' ')?;
+    let version = text.rsplit_once("; ")?.0;
+    (locked_reason(text) == Some(code)).then_some(version)
 }
 
 /// Whether a locked version is one of several, of which one is there.
@@ -986,7 +1011,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
                 let python = project.python.clone();
                 let own = UvSources::of(text, python.as_deref(), out.limits);
                 sources.extend(own.map(|s| (dir.clone(), s)));
-                projects.insert(dir, UvProject { text, python });
+                projects.insert(dir, UvProject::of(text, python, out.limits));
                 for (facts, conf) in [(project, Confidence::Exact), (poetry, Confidence::Exact)] {
                     if let Some((n, line)) = facts.name.clone() {
                         names.push(NameFact {
@@ -1160,8 +1185,8 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
                 out.unknown_lock(f, line, &version);
                 continue;
             }
-            let mut conditions = Conditions::new();
             let poetry = basename(&f.path) == "poetry.lock";
+            let mut conditions = Conditions::new(poetry);
             let (pkgs, entries) = match poetry {
                 false => uv_packages(&root, &mut conditions),
                 true => poetry_packages(&root, &mut conditions),
@@ -1189,6 +1214,10 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
                 entries,
                 envs: Envs::new(python.and_then(|p| p.as_str()), &limits, conditions),
                 conflicts: uv_conflicts(&root),
+                extras: table_of(&root, &["extras"])
+                    .iter()
+                    .map(|(e, needs)| (norm_py(e), poetry_extra_names(needs)))
+                    .collect(),
                 poetry,
             };
             emit_lock(out, f, info, lock, &declared, &asked, &dir_modules);
@@ -1426,6 +1455,27 @@ struct UvProject<'t> {
     text: &'t str,
     /// Its `requires-python`.
     python: Option<String>,
+    /// The markers of which uv wants one to be met, if there are any. Only those
+    /// of the root of a workspace count.
+    environments: Vec<String>,
+}
+
+impl<'t> UvProject<'t> {
+    fn of(text: &'t str, python: Option<String>, limits: &Limits) -> Self {
+        let mut environments = Vec::new();
+        // Most projects say nothing of them.
+        if text.contains("environments") {
+            let (root, _) = toml_lite::parse(text, limits.max_nesting);
+            let all = root.path(&["tool", "uv", "environments"]);
+            let all = all.map_or(&[][..], |v| v.as_arr().unwrap_or(std::slice::from_ref(v)));
+            environments.extend(all.iter().filter_map(|m| m.as_str()).map(str::to_string));
+        }
+        UvProject {
+            text,
+            python,
+            environments,
+        }
+    }
 }
 
 /// The versions of Python that all of these are for, as one text: uv locks a
@@ -1486,6 +1536,60 @@ fn narrow_to_workspace<'d>(
         sources.extend(own.map(|s| (dir.to_string(), s)));
     }
     sources
+}
+
+/// Leave out the requirements that uv installs in none of the `environments` of
+/// the project, or of the root of its workspace. `inside` is that of
+/// [`narrow_to_workspace`], and `above` has the folder of a workspace that a
+/// project may be in.
+fn narrow_to_environments(
+    inside: &[Option<(&str, &str)>],
+    above: &[Option<&str>],
+    projects: &HashMap<&str, UvProject<'_>>,
+    pending: &mut [(PyModuleInfo, Vec<FileDeps<'_>>)],
+) {
+    if projects.values().all(|p| p.environments.is_empty()) {
+        return;
+    }
+    for (((_, decls), inside), above) in pending.iter_mut().zip(inside).zip(above) {
+        let dir = decls.first().map(|(f, _)| py_module_dir(&f.path));
+        // Nothing is certain of one that may be in a workspace.
+        let own = dir.filter(|_| above.is_none()).map(|dir| (dir, dir));
+        let Some((root, dir)) = inside.or(own) else {
+            continue;
+        };
+        let environments = projects.get(root).map(|p| p.environments.as_slice());
+        let environments = environments.unwrap_or_default();
+        if environments.is_empty() {
+            continue;
+        }
+        let mut conditions = Conditions::new(false);
+        let limits: Vec<usize> = environments
+            .iter()
+            .map(|m| conditions.add(Some(m), None))
+            .collect();
+        let mut limited: Vec<(&mut RawDep, usize)> = Vec::new();
+        for d in decls.iter_mut().flat_map(|(_, deps)| deps) {
+            let counts = !d.poetry && d.left_out.is_none() && d.scope != Scope::Build;
+            if let (true, Some(marker)) = (counts, d.marker.as_deref()) {
+                let at = conditions.add(Some(marker), None);
+                limited.push((d, at));
+            }
+        }
+        let python = projects.get(dir).and_then(|p| p.python.as_deref());
+        let mut envs = Envs::new(python, &limits, conditions);
+        // uv refuses a project that is for no environment.
+        if envs.all().is_empty() {
+            continue;
+        }
+        let any = Extras::any();
+        for (d, at) in limited {
+            if envs.met(at, &any).may.is_empty() {
+                d.left_out = d.marker.clone();
+                d.url = None;
+            }
+        }
+    }
 }
 
 /// Give each requirement of a manifest the places that uv takes it from: those
@@ -1558,6 +1662,7 @@ fn apply_uv_sources(
         let own_root = roots.contains_key(dir).then_some((dir, dir));
         inside.push(certain.or(own_root));
     }
+    narrow_to_environments(&inside, &all_above, projects, pending);
     if sources.is_empty() {
         return share_places(pending, all_above, room, out);
     }
@@ -2840,6 +2945,10 @@ fn parse_pyproject(
         let python = python.and_then(|v| v.as_str()).map(str::to_string);
         poetry.python = python.or_else(|| pep.python.clone());
         let mut pythons = Pythons::new(poetry.python.as_deref());
+        let in_extras = table_of(tp, &["extras"]).iter();
+        let in_extras: HashSet<String> = in_extras
+            .flat_map(|(_, needs)| poetry_extra_names(needs))
+            .collect();
         for (group, table) in poetry_groups(tp) {
             let scope = match group.as_str() {
                 MAIN => Scope::Compile,
@@ -2849,6 +2958,7 @@ fn parse_pyproject(
             poetry_table(out, f, Some(table), scope, &mut pythons, &mut poetry.deps);
             for d in &mut poetry.deps[from..] {
                 d.group = Some(group.clone());
+                d.lone = d.scope == Scope::Optional && !in_extras.contains(&norm_py(&d.name));
             }
         }
         let dynamic = root.path(&["project", "dynamic"]);
@@ -3791,17 +3901,19 @@ struct LockPkg {
 /// What the manifests of a module ask for, for the scopes of its lockfile.
 struct Asked {
     scope: Scope,
+    /// It is optional, and no extra of the manifest has it.
+    lone: bool,
     /// The group of Poetry that it is in.
     group: Option<String>,
     need: Need,
 }
 
 impl Asked {
-    /// `None` for a requirement that no version of Python of the project has,
-    /// or that is for the environment of the build, which is not locked.
+    /// `None` for one that is for the environment of the build, which is not
+    /// locked. A requirement that no version of Python of the project has leads
+    /// nowhere: its marker says so.
     fn of(d: &RawDep, conditions: &mut Conditions) -> Option<Asked> {
-        let other = d.left_out.as_deref().is_some_and(|w| w != NOT_IN_PROJECT);
-        if other || d.pin || d.scope == Scope::Build || d.name.is_empty() {
+        if d.pin || d.scope == Scope::Build || d.name.is_empty() {
             return None;
         }
         let placed = d.url.is_some() || d.path.is_some() || d.sourced.is_some();
@@ -3815,6 +3927,7 @@ impl Asked {
         };
         Some(Asked {
             scope: d.scope,
+            lone: d.lone,
             group: d.group.clone().filter(|g| g != MAIN),
             need: Need {
                 name: norm_py(&d.name),
@@ -3830,6 +3943,7 @@ impl Asked {
     fn of_row(d: &Dependency) -> Asked {
         Asked {
             scope: d.scope,
+            lone: false,
             group: None,
             need: Need {
                 name: d.coordinate.name.clone(),
@@ -4135,6 +4249,18 @@ fn poetry_extra(needs: &toml_lite::Value) -> Option<Vec<String>> {
     needs.collect()
 }
 
+/// The extras of the project that have what `a` asks for, by what the lockfile
+/// says of them; `None` for what is not optional, and where only the manifest
+/// has an extra for it.
+fn extras_with(a: &Asked, extras: &[(String, Vec<String>)]) -> Option<Vec<String>> {
+    if a.scope != Scope::Optional {
+        return None;
+    }
+    let all = extras.iter().filter(|(_, has)| has.contains(&a.need.name));
+    let all: Vec<String> = all.map(|(e, _)| e.clone()).collect();
+    (a.lone || !all.is_empty()).then_some(all)
+}
+
 /// What the project, its extras and its groups ask for, and the other members
 /// of its workspace. An entry of a `uv.lock` for the project itself says it with
 /// the version; what that does not have is asked for by the manifests alone.
@@ -4143,6 +4269,7 @@ fn lock_starts<'p>(
     entries: &'p [Entry],
     root: &[bool],
     declared: &'p [Asked],
+    extras: &[(String, Vec<String>)],
 ) -> Vec<Start<'p>> {
     let mut starts = Vec::new();
     let mut has: HashSet<(bool, Scope, &str)> = HashSet::new();
@@ -4163,6 +4290,7 @@ fn lock_starts<'p>(
                 needs: needs.iter().collect(),
                 own: *root,
                 group: None,
+                extras: None,
                 item,
             });
         };
@@ -4188,6 +4316,7 @@ fn lock_starts<'p>(
                 needs: vec![&a.need],
                 own: true,
                 group: a.group.clone(),
+                extras: extras_with(a, extras),
                 item: None,
             });
         }
@@ -4204,6 +4333,8 @@ struct Lock {
     /// uv: the extras and groups of which only one can be there, by the names
     /// that they have in a marker.
     conflicts: Vec<Vec<String>>,
+    /// Poetry: the extras of the project, with the names of their packages.
+    extras: Vec<(String, Vec<String>)>,
     poetry: bool,
 }
 
@@ -4225,7 +4356,7 @@ fn emit_lock(
         pkg.local.as_deref() == Some(".") || info.name.as_deref() == Some(p.name.as_str())
     };
     let root: Vec<bool> = pkgs.iter().zip(entries).map(is_root).collect();
-    let starts = lock_starts(pkgs, entries, &root, declared);
+    let starts = lock_starts(pkgs, entries, &root, declared, &lock.extras);
     let (used, cut) = uses(
         entries,
         &by_name,
@@ -4242,22 +4373,39 @@ fn emit_lock(
             "lock graph traversal budget exhausted",
         );
     }
-    // Of an entry that may be there or another one of its name: these versions.
-    let mut one_of: Vec<Option<String>> = vec![None; entries.len()];
+    // Of an entry that may be there or another one of its name: these versions,
+    // by scope. Beside one that is certain it may be none of them.
+    let mut one_of: HashMap<(usize, Scope), String> = HashMap::new();
+    let how = |i: usize, scope: Scope| match &used[i] {
+        Use::In(s) => s.get(&scope).copied(),
+        _ => None,
+    };
     for all in by_name.values().filter(|all| all.len() > 1) {
-        let is_open = |i: &&usize| matches!(&used[**i], Use::In(s) if s.values().any(|c| !c));
-        let open: Vec<usize> = all.iter().filter(is_open).copied().collect();
-        let versions: BTreeSet<&str> = open
-            .iter()
-            .filter(|i| pkgs[**i].elsewhere.is_none())
-            .filter_map(|i| entries[*i].version.as_deref())
-            .collect();
-        // The rows of one file have few versions of a package.
-        if versions.len() == open.len() && (2..=MAX_VERSIONS).contains(&open.len()) {
-            let versions: Vec<&str> = versions.into_iter().collect();
-            let text = versions.join(" || ");
-            for i in open {
-                one_of[i] = Some(text.clone());
+        let scopes = all.iter().filter_map(|i| match &used[*i] {
+            Use::In(s) => Some(s.keys().copied()),
+            _ => None,
+        });
+        let scopes: BTreeSet<Scope> = scopes.flatten().collect();
+        for scope in scopes {
+            // What the project needs itself is there when it runs.
+            let of = |i: usize| match scope {
+                Scope::Compile => how(i, scope).or(how(i, Scope::Runtime)),
+                Scope::Runtime => how(i, scope).or(how(i, Scope::Compile)),
+                _ => how(i, scope),
+            };
+            let there: Vec<usize> = all.iter().copied().filter(|i| of(*i).is_some()).collect();
+            if there.iter().any(|i| of(*i) != Some(Certainty::Open)) {
+                continue;
+            }
+            let versions: BTreeSet<&str> = there
+                .iter()
+                .filter(|i| pkgs[**i].elsewhere.is_none())
+                .filter_map(|i| entries[*i].version.as_deref())
+                .collect();
+            // The rows of one file have few versions of a package.
+            if versions.len() == there.len() && (2..=MAX_VERSIONS).contains(&there.len()) {
+                let text = versions.into_iter().collect::<Vec<_>>().join(" || ");
+                one_of.extend(there.into_iter().map(|i| ((i, scope), text.clone())));
             }
         }
     }
@@ -4318,18 +4466,21 @@ fn emit_lock(
         };
         let rows: Vec<(Scope, Option<String>)> = match used {
             Use::In(scopes) => {
-                let version = |certain: bool| match (certain, &one_of[i]) {
-                    (true, _) => locked_version.clone(),
-                    (false, None) => qualified(PERHAPS),
-                    (false, one_of) => one_of.clone(),
+                let version = |scope: Scope, there: Certainty| match there {
+                    Certainty::Certain => locked_version.clone(),
+                    Certainty::ByPoetry => qualified(BY_POETRY),
+                    Certainty::Open => match one_of.get(&(i, scope)) {
+                        None => qualified(PERHAPS),
+                        all => all.cloned(),
+                    },
                 };
                 scopes
                     .into_iter()
-                    .map(|(s, certain)| (s, version(certain)))
+                    .map(|(s, there)| (s, version(s, there)))
                     .collect()
             }
             Use::Unknown => vec![(Scope::Dev, locked_version)],
-            Use::Nowhere => vec![(Scope::Dev, qualified(NOWHERE))],
+            Use::Nowhere(scope) => vec![(scope, qualified(NOWHERE))],
         };
         let row = Dependency {
             published: None,
@@ -10157,8 +10308,12 @@ not a requirement !!
             "left 699 runtime",
             "left 699 dev",
         ] {
-            assert!(locked.contains(&row.to_string()), "{row}");
+            let open = row.replace(' ', "; or none ").replacen("; or none", "", 1);
+            let found = locked.iter().any(|r| r == row || *r == open);
+            assert!(found, "{row} {open}");
         }
+        let open = locked.iter().filter(|r| r.contains("; or none")).count();
+        assert!(open > 0 && open < locked.len(), "{open} {:?}", &locked[..8]);
         for _ in 0..4 {
             assert!(all() == first);
         }
@@ -10349,7 +10504,7 @@ version = "1"
             "c 1.0 runtime",
             "c 1.0 test",
             "d 1.0; not installed dev",
-            "e 1.0 optional",
+            "e 1.0; depends on Poetry runtime",
         ];
         assert_eq!(of(&bare, &entries, "2.1"), want);
         // Before 1.5 there is one word, and it is `main` for a package of both.
@@ -10389,7 +10544,8 @@ version = "1"
         );
         assert_eq!(
             of(&py, &entries, "2.0"),
-            ["a 1.0 optional", "b 1.0 dev", "z 1.0 dev"]
+            // No extra has it.
+            ["a 1.0; not installed optional", "b 1.0 dev", "z 1.0 dev"]
         );
         assert_eq!(of(&bare, &entries[..1], "2.0"), ["a 1.0 optional"]);
     }
@@ -10470,7 +10626,12 @@ version = "1"
         let web = "left = {version = \"<2\", optional = true}\ntool = \"*\"\n[tool.poetry.extras]\nweb = [\"left\"]";
         assert_eq!(
             of(web, "left = \"*\"", ""),
-            ["left 1.0 optional", "left 2.0 runtime"]
+            // Its bound counts also when nobody asks for the extra.
+            [
+                "left 1.0 optional",
+                "left 1.0 runtime",
+                "left 2.0; not installed dev"
+            ]
         );
         let web = "left = {version = \"*\", optional = true}\ntool = \"*\"\n[tool.poetry.extras]\nweb = [\"left\"]";
         assert_eq!(
@@ -10510,7 +10671,10 @@ version = "1"
         // One that no version of Python of the project has, beside a lockfile
         // that is older than this.
         let gone = "left = {version = \"*\", python = \"<3.11\"}";
-        assert_eq!(of(gone, "", ""), ["left 1.0 dev", "left 2.0 dev"]);
+        assert_eq!(
+            of(gone, "", ""),
+            ["left 1.0; not installed dev", "left 2.0; not installed dev"]
+        );
         let dev = "tool = \"*\"\n[tool.poetry.group.dev.dependencies]\nleft = \"*\"";
         assert_eq!(
             of(dev, "left = \"<2\"", ""),
@@ -10667,6 +10831,353 @@ source = { registry = "https://pypi.org/simple" }
         assert!(many < few * 6, "{few} {many}");
     }
 
+    /// The rows of a project of Poetry with a lockfile without groups.
+    fn poetry_rows(main: &str, more: &str, lock: &str) -> Vec<String> {
+        let py = format!(
+            "[tool.poetry]\nname = \"app\"\n[tool.poetry.dependencies]\npython = \"^3.11\"\n{main}\n{more}\n"
+        );
+        let end = "[metadata]\nlock-version = \"2.0\"\npython-versions = \"^3.11\"\n";
+        locked_rows(&run(&[
+            file("pyproject.toml", &py),
+            file("poetry.lock", &format!("{lock}{end}")),
+        ]))
+    }
+
+    fn poetry_package(name: &str, version: &str, needs: &str) -> String {
+        format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n[package.dependencies]\n{needs}\n"
+        )
+    }
+
+    /// Poetry 1 looks at one entry of each name for what comes along with an
+    /// extra, and Poetry 2 at the one that is there.
+    #[test]
+    fn what_one_entry_of_an_extra_needs_is_not_certain() {
+        let optional = |name: &str, version: &str, needs: &str| {
+            poetry_package(name, version, needs)
+                .replace("[package.dep", "optional = true\n[package.dep")
+        };
+        let main = "a = [{version = \"<2\", python = \"<3.12\", optional = true}, {version = \">=2\", python = \">=3.12\", optional = true}]";
+        let extra = "[tool.poetry.extras]\nx = [\"a\"]";
+        let lock = |new: &str| {
+            optional("a", "1.0", "b = \"*\"\nc = \"*\"")
+                + &optional("a", "2.0", new)
+                + &optional("b", "1.0", "d = \"*\"")
+                + &optional("c", "1.0", "")
+                + &optional("d", "1.0", "")
+                + "[extras]\nx = [\"a\", \"a\"]\n"
+        };
+        assert_eq!(
+            poetry_rows(main, extra, &lock("c = \"*\"")),
+            [
+                "a 1.0 optional",
+                "a 2.0 optional",
+                "b 1.0; or none optional",
+                "c 1.0 optional",
+                "d 1.0; or none optional"
+            ]
+        );
+        // Also where a group needs it too, and the entry is not an optional one.
+        let more = format!("{extra}\n[tool.poetry.group.dev.dependencies]\nd = \"*\"");
+        let said = lock("c = \"*\"").replace(
+            "name = \"d\"\nversion = \"1.0\"\noptional = true",
+            "name = \"d\"\nversion = \"1.0\"\noptional = false",
+        );
+        let group = poetry_rows(main, &more, &said);
+        assert_eq!(group[4..], ["d 1.0 dev", "d 1.0; or none optional"]);
+        let both = poetry_rows(main, extra, &lock("b = \"*\""));
+        assert!(both.contains(&"d 1.0 optional".to_string()), "{both:?}");
+        // What the project needs too is there.
+        let run = format!("{main}\nd = \"*\"");
+        let run = poetry_rows(&run, extra, &lock(""));
+        assert!(run.contains(&"d 1.0 compile".to_string()), "{run:?}");
+    }
+
+    /// Poetry writes the opposite of an order that it does not have as a text
+    /// that no platform has.
+    #[test]
+    fn a_text_with_an_operator_is_that_of_no_platform() {
+        let of = |marker: &str| {
+            let name = if marker.contains('.') {
+                "implementation_version"
+            } else {
+                "platform_version"
+            };
+            let need = format!("left = {{version = \"*\", markers = \"{name} {marker}\"}}");
+            let lock = poetry_package("tool", "1.0", &need) + &poetry_package("left", "1.0", "");
+            poetry_rows("tool = \"*\"", "", &lock).remove(0)
+        };
+        let not = "left 1.0; not installed dev";
+        assert_eq!(of("== '>= 10'"), not);
+        assert_eq!(of("== '< 10' or platform_version == '!= 10'"), not);
+        assert_eq!(of("!= '< 10'"), "left 1.0 runtime");
+        assert_eq!(of("== '10'"), "left 1.0 runtime");
+        assert_eq!(of("== '>= 3.12.4'"), not);
+        assert_eq!(of("!= '>= 3.12.4'"), "left 1.0 runtime");
+        assert_eq!(of("== '3.12.4'"), "left 1.0 runtime");
+        // What the marker of a requirement leaves out is not there for any
+        // scope, also where only that requirement names it.
+        let gone = poetry_rows(
+            "left = {version = \"*\", markers = \"python_version < '3.10'\"}",
+            "",
+            &(poetry_package("left", "1.0", "more = \"*\"") + &poetry_package("more", "1.0", "")),
+        );
+        assert_eq!(gone, [not, "more 1.0; not installed dev"]);
+    }
+
+    /// Where a marker that is not understood decides whether something is there
+    /// that has a say in a version, that version is open, and what does not
+    /// depend on it is certain.
+    #[test]
+    fn a_marker_that_is_not_known_leaves_open_what_depends_on_it() {
+        let odd = "markers = \"python_version in '3.11 3.12'\"";
+        let both = poetry_package("left", "1.0", "") + &poetry_package("left", "2.0", "");
+        let old = poetry_package("old", "1.0", "left = \"<2\"");
+        let any = poetry_package("any", "1.0", "left = \"*\"");
+        let open = ["left 1.0 || 2.0 runtime", "left 1.0 || 2.0 runtime"];
+        let of = |needs: &str, more: &str| {
+            let lock = both.clone() + &old + &any + more;
+            let mut rows = poetry_rows(needs, "", &lock);
+            rows.retain(|r| r.starts_with("left") || r.starts_with("any"));
+            rows
+        };
+        // What needs the older one may be there.
+        let main = format!("any = \"*\"\nold = {{version = \"*\", {odd}}}");
+        assert_eq!(of(&main, ""), [&["any 1.0 compile"], &open[..]].concat());
+        // Or what brings that along.
+        let main = format!("any = \"*\"\nfar = {{version = \"*\", {odd}}}");
+        let far = poetry_package("far", "1.0", "old = \"*\"");
+        assert_eq!(of(&main, &far), [&["any 1.0 compile"], &open[..]].concat());
+        // Something else may be there: that changes nothing.
+        let main = format!("any = \"*\"\nfar = {{version = \"*\", {odd}}}");
+        let far = poetry_package("far", "1.0", "");
+        assert_eq!(
+            of(&main, &far),
+            [
+                "any 1.0 compile",
+                "left 1.0; not installed dev",
+                "left 2.0 runtime"
+            ]
+        );
+        // What the chosen version of another one brings may be there.
+        let main = "any = \"*\"\nnew = \"*\"";
+        let new = poetry_package("new", "1.0", "")
+            + &poetry_package("new", "2.0", &format!("old = {{version = \"*\", {odd}}}"));
+        assert_eq!(of(main, &new), [&["any 1.0 compile"], &open[..]].concat());
+        // The project may ask for one itself, and gets the other one with `any`.
+        let main = format!("any = \"*\"\nleft = {{version = \"<2\", {odd}}}");
+        assert_eq!(
+            of(&main, ""),
+            [
+                "any 1.0 compile",
+                "left 1.0 || 2.0 compile",
+                "left 1.0 || 2.0 runtime"
+            ]
+        );
+        // On one platform alone it is not known, and on the others it is.
+        let main = "any = \"*\"\nold = {version = \"*\", markers = \"sys_platform == 'plan9'\"}";
+        assert_eq!(
+            of(main, ""),
+            [
+                "any 1.0 compile",
+                "left 1.0; or none runtime",
+                "left 2.0 runtime"
+            ]
+        );
+    }
+
+    /// A group or an extra can change the version of a package that the project
+    /// needs itself, alone or together with others. The rows are what Poetry
+    /// 1.8, 2.0 and 2.5 install.
+    #[test]
+    fn what_else_is_installed_can_bring_another_version() {
+        let left = poetry_package("left", "1.0", "") + &poetry_package("left", "2.0", "");
+        let of = |main: &str, more: &str, lock: &str, names: &[&str]| {
+            let mut rows = poetry_rows(main, more, &(left.clone() + lock));
+            rows.retain(|r| names.contains(&r.split(' ').next().unwrap()));
+            rows
+        };
+        let group =
+            |g: &str, needs: &str| format!("[tool.poetry.group.{g}.dependencies]\n{needs}\n");
+        let a = poetry_package("a", "1.0", "") + &poetry_package("a", "2.0", "left = \"<2\"");
+        let old_a = a.clone() + &poetry_package("b", "1.0", "a = \"<2\"");
+        // The first group alone brings the older one, and both do not.
+        let more = group("one", "a = \"*\"") + &group("two", "b = \"*\"");
+        assert_eq!(
+            of("left = \"*\"", &more, &old_a, &["left", "a"]),
+            [
+                "a 1.0 dev",
+                "a 2.0 dev",
+                "left 1.0 dev",
+                "left 1.0; or none compile",
+                "left 2.0 compile"
+            ]
+        );
+        // Both together bring it: `a` has an extra in its older version alone.
+        let fast = "left = {version = \"<2\", optional = true, markers = \"extra == \\\"fast\\\"\"}\n[package.extras]\nfast = [\"left (<2)\"]";
+        let fast = poetry_package("a", "1.0", fast) + &poetry_package("a", "2.0", "");
+        let one = group("one", "a = {version = \"*\", extras = [\"fast\"]}");
+        let more = one.clone() + &group("two", "b = \"*\"");
+        let lock = fast.clone() + &poetry_package("b", "1.0", "a = \"<2\"");
+        let want = [
+            "left 1.0 dev",
+            "left 1.0; or none compile",
+            "left 2.0 compile",
+        ];
+        assert_eq!(of("left = \"*\"", &more, &lock, &["left"]), want);
+        // The same for an extra.
+        let main = "left = {version = \"*\", optional = true}";
+        let extra = format!("[tool.poetry.extras]\nx = [\"left\"]\n{more}");
+        assert_eq!(
+            of(main, &extra, &lock, &["left"]),
+            [
+                "left 1.0 dev",
+                "left 1.0; or none optional",
+                "left 2.0 optional"
+            ]
+        );
+        // Two of three bring it, and not all of them.
+        let more = more + &group("three", "d = \"*\"");
+        let lock = fast
+            + &poetry_package("b", "1.0", "")
+            + &poetry_package("b", "2.0", "a = \"<2\"")
+            + &poetry_package("d", "1.0", "b = \"<2\"");
+        let want = [
+            "left 1.0; or none compile",
+            "left 1.0; or none dev",
+            "left 2.0 compile",
+        ];
+        assert_eq!(of("left = \"*\"", &more, &lock, &["left"]), want);
+        let three = lock + "[extras]\nx = [\"a\"]\ny = [\"d\"]\n";
+        // An extra of the project with one group of two.
+        let more = group("one", "a = \"*\"") + &group("two", "b = \"*\"");
+        let main = "left = {version = \"*\", optional = true}";
+        let extra = format!("[tool.poetry.extras]\nx = [\"left\"]\n{more}");
+        assert_eq!(
+            of(main, &extra, &old_a, &["left"]),
+            [
+                "left 1.0 dev",
+                "left 1.0; or none optional",
+                "left 2.0 optional"
+            ]
+        );
+        // An extra counts only when it is asked for where a marker names it, and
+        // for Poetry 1 always.
+        let optional = |name: &str, e: &str| {
+            format!("{name} = {{version = \"*\", optional = true, markers = \"extra == '{e}'\"}}")
+        };
+        let main = format!(
+            "left = \"*\"\n{}\n{}",
+            optional("a", "x"),
+            optional("b", "y")
+        );
+        let extras = "[tool.poetry.extras]\nx = [\"a\"]\ny = [\"b\"]";
+        let lock = old_a.replace("[package.dep", "optional = true\n[package.dep")
+            + "[extras]\nx = [\"a\"]\ny = [\"b\"]\n";
+        assert_eq!(
+            of(&main, extras, &lock, &["left", "a"]),
+            [
+                "a 1.0 optional",
+                "a 2.0; or none optional",
+                "left 1.0; or none compile",
+                "left 1.0; or none optional",
+                "left 2.0 compile"
+            ]
+        );
+        // The same without anything that depends on it.
+        let lone = lock.replace("left = \"<2\"", "");
+        let without = main.replace("left = \"*\"", "");
+        assert_eq!(
+            of(&without, extras, &lone, &["a"]),
+            ["a 1.0 optional", "a 2.0; or none optional"]
+        );
+        // One without such a marker counts for both beside one that has it.
+        let mixed = format!(
+            "left = \"*\"\ntool = {{version = \"*\", optional = true}}\n{}",
+            optional("z", "x")
+        );
+        let tool = poetry_package("tool", "1.0", "left = \"<2\"") + &poetry_package("z", "1.0", "");
+        let tables = "[tool.poetry.extras]\nx = [\"z\"]\ny = [\"tool\"]";
+        assert_eq!(
+            of(&mixed, tables, &tool, &["left"]),
+            [
+                "left 1.0 compile",
+                "left 1.0 optional",
+                "left 2.0; not installed dev"
+            ]
+        );
+        // One of two extras together with a group.
+        let some = format!(
+            "left = \"*\"\n{}\n{}",
+            optional("a", "x").replace("optional", "extras = [\"fast\"], optional"),
+            optional("d", "y")
+        );
+        let tables = format!(
+            "[tool.poetry.extras]\nx = [\"a\"]\ny = [\"d\"]\n{}",
+            group("one", "b = \"*\"")
+        );
+        assert_eq!(
+            of(&some, &tables, &three, &["left"]),
+            [
+                "left 1.0; or none compile",
+                "left 1.0; or none optional",
+                "left 2.0 compile"
+            ]
+        );
+        // Without that marker it is as if both were asked for.
+        let main = main.replace(", markers = \"extra == 'x'\"", "");
+        let main = main.replace(", markers = \"extra == 'y'\"", "");
+        assert_eq!(
+            of(&main, extras, &lock, &["left", "a"]),
+            [
+                "a 1.0 optional",
+                "a 2.0; not installed dev",
+                "left 1.0; not installed dev",
+                "left 2.0 compile"
+            ]
+        );
+        // One that no extra has counts too.
+        let old = poetry_package("old", "1.0", "left = \"<2\"");
+        let main = "left = \"*\"\nold = {version = \"*\", optional = true}";
+        assert_eq!(
+            of(main, "", &old, &["left"]),
+            ["left 1.0 compile", "left 2.0; not installed dev"]
+        );
+        // A lockfile that says what the development alone has.
+        let dev = |g: &str| format!("category = \"{g}\"\n[package.dep");
+        let lock = left.replacen("[package.dep", &dev("dev"), 1).replace(
+            "version = \"2.0\"\n[package.dep",
+            &format!("version = \"2.0\"\n{}", dev("main")),
+        ) + &poetry_package("old", "1.0", "left = \"<2\"")
+            .replace("[package.dep", &dev("dev"));
+        let more = group("dev", "old = {version = \"*\", platform = \"win32\"}");
+        let mut rows = poetry_rows("left = \"*\"", &more, &lock);
+        rows.retain(|r| r.starts_with("left"));
+        assert_eq!(rows, ["left 1.0 dev", "left 2.0 compile"]);
+    }
+
+    /// An optional package without an extra, in the older formats, and one that
+    /// no platform has.
+    #[test]
+    fn a_lone_optional_package_is_not_installed() {
+        let main = "solo = {version = \"*\", optional = true}";
+        let of = |more: &str| {
+            let lock = poetry_package("solo", "1.0", "").replace(
+                "[package.dep",
+                &format!("optional = true\n{more}\n[package.dep"),
+            );
+            poetry_rows(main, "", &lock)
+        };
+        let not = ["solo 1.0; not installed optional"];
+        assert_eq!(of(""), not);
+        assert_eq!(of("category = \"main\""), not);
+        assert_eq!(of("groups = [\"main\"]\nmarkers = \"<empty>\""), not);
+        assert_eq!(
+            of("groups = [\"main\"]"),
+            ["solo 1.0; depends on Poetry runtime"]
+        );
+    }
+
     /// The version of each of a row of packages depends on that of the one
     /// before. A long row is not followed to its end, and the rest left open.
     #[test]
@@ -10706,6 +11217,8 @@ source = { registry = "https://pypi.org/simple" }
         let want = [
             "left 1.0 dev",
             "left 1.0 test",
+            // With the tests.
+            "left 1.0; or none compile",
             "left 2.0 compile",
             "left 2.0 dev",
             "left 3.0 dev",
@@ -10739,7 +11252,8 @@ source = { registry = "https://pypi.org/simple" }
         };
         let (few, many) = (steps(300, 12), steps(1200, 12));
         assert!(many < few * 6, "{few} {many}");
-        assert!(steps(1200, 200) < many * 2);
+        let groups = steps(1200, 200);
+        assert!(groups < many * 2, "{groups} {many}");
     }
 
     /// Each search is small, and there are very many of them: one for each two
@@ -10784,7 +11298,7 @@ source = { registry = "https://pypi.org/simple" }
         let out = out.unwrap();
         let capped = |d: &Diagnostic| d.code == DiagCode::CountCap;
         assert!(out.diagnostics.iter().any(capped));
-        assert!(locked_rows(&out).contains(&"odd 1 runtime".to_string()));
+        assert!(locked_rows(&out).contains(&"odd 1; or none runtime".to_string()));
         assert!(steps < 4_000_000, "{steps}");
     }
 
