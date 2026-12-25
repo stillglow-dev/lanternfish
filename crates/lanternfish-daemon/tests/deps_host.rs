@@ -481,8 +481,8 @@ impl<F: Fn(&BuildInput<'_>) -> Result<PathBuf> + Send> GraphBuilder for Makes<F>
 /// is swapped, nothing is written to what takes the place.
 #[test]
 fn sqlite_writes_only_to_the_directory_it_was_given() {
-    use rusqlite::{Connection, OpenFlags};
     let _log = log_sink::shared();
+    use rusqlite::{Connection, OpenFlags};
     for (swapped, before) in [
         (None, true),
         (Some("build"), true),
