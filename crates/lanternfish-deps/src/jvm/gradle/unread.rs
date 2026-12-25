@@ -14,8 +14,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::given::target_of;
 use super::{
-    Applied, Facts, Gradle, On, Out, Placed, Project, ScriptKind, Spread, alias_key, basename,
-    dirname, gradle_reach, join, logic_dir, script_kind,
+    Applied, Excl, Facts, Gradle, On, Out, Placed, Project, ScriptKind, Spread, alias_key,
+    basename, dirname, gradle_reach, join, logic_dir, script_kind,
 };
 use crate::model::{DiagCode, Severity, not_in_full};
 use crate::parser::ups;
@@ -869,7 +869,11 @@ fn used_scripts(script: usize, applies: &[Vec<usize>]) -> (Vec<usize>, bool) {
 fn here(u: &Applied) -> bool {
     match &u.on {
         On::Own => true,
-        On::Spread(s) => s.with_self,
+        // `project(":x") { allprojects { ... } }` has no root project.
+        On::Spread(s) => {
+            let outside = |e: &Excl| matches!(e, Excl::Outside { .. });
+            s.with_self && !s.excl.iter().any(outside)
+        }
         On::Project(p) => p == ":",
         On::Others => false,
     }
@@ -879,7 +883,7 @@ fn here(u: &Applied) -> bool {
 /// [`MAX_FILTERS`].
 fn distinct(list: &mut Vec<FromRoot<'_>>) {
     static ALL: Spread = Spread {
-        with_self: false,
+        with_self: true,
         excl: Vec::new(),
         open: true,
     };

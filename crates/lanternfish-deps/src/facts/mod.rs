@@ -108,9 +108,13 @@ use crate::version::{Scheme, Version};
 /// that ends above its largest number. That was made beside 7 to 18 and wrote
 /// 6. 33: a row that a filter of the projects may leave out is marked, and
 /// a function of the Gradle settings that makes a project from its folder is
-/// followed. Raise it with every change of these rules: only facts of the same
-/// version are served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "33";
+/// followed. 41: the mark is also set where the receiver of a `configure` is not
+/// read, or where the settings give projects other names; a publication that a
+/// filter leaves open stays, with a note; and `subprojects` in a block for
+/// another project are those of that project. Raise it with every change of
+/// these rules: only facts of the same version are served
+/// ([`store::build_facts_missing`]).
+pub const RESOLVER_VERSION: &str = "41";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

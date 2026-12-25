@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::helper::Helper;
+use super::names::Renames;
 use super::rule::{View, assigns};
 use super::unread::Files;
 use super::{Gradle, Kind, Tok, call_args, dirname, join, logical_end, under, values};
@@ -59,6 +60,9 @@ pub(super) struct Layout {
     any: bool,
     /// Such a line can lead out of the folder of the settings.
     out: bool,
+    /// The first line that may give projects other names in a way that is not
+    /// read ([`names`]).
+    pub(super) renames: Option<u32>,
 }
 
 /// Most folders that are kept for one project, and most templates of one
@@ -180,7 +184,10 @@ impl Layout {
             names.iter().any(|w| v.id(i, w)) && v.defined_here(i) && !v.id(i - 1, "new")
         };
         let strange = (1..v.toks.len()).any(own);
-        let helper = Helper::of(v).filter(|_| !strange);
+        let renames = Renames::of(v);
+        out.renames = renames.unread;
+        // One of a project that has another name then makes another one.
+        let helper = Helper::of(v).filter(|_| !strange && !renames.any);
         let mut open = 0usize;
         let mut branch = 0usize;
         let mut done = 0usize;
@@ -420,14 +427,41 @@ impl Gradle<'_> {
             roots.push(self.serves(&format!("{}/src", l.dir)));
         }
         let moves = |l: &Layout| l.unread.is_some() || !l.moved.is_empty();
-        for (path, _) in files
-            .settings_plugins
-            .iter()
-            .filter(|(_, f)| moves(&f.layout))
-        {
+        self.run_by_settings(files, moves, &mut roots);
+        let mut named: Vec<Option<String>> = Vec::new();
+        self.run_by_settings(files, |l| l.renames.is_some(), &mut named);
+        let all: Vec<(String, usize)> =
+            self.settings.iter().map(|(r, s)| (r.clone(), *s)).collect();
+        for (root, s) in all {
+            step(roots.len() + named.len());
+            let of =
+                |all: &[Option<String>]| all.iter().any(|r| r.as_ref().is_none_or(|r| *r == root));
+            let (moved, named) = (of(&roots), of(&named));
+            let Some(sc) = self.scripts.get_mut(s) else {
+                continue;
+            };
+            if moved {
+                sc.facts.layout.add_unread();
+            }
+            if named {
+                sc.facts.layout.renames.get_or_insert(0);
+            }
+        }
+    }
+
+    /// Add to `roots` the builds that run another script than their settings
+    /// with them whose layout is as `test` says.
+    fn run_by_settings(
+        &self,
+        files: &Files<'_>,
+        test: impl Fn(&Layout) -> bool,
+        roots: &mut Vec<Option<String>>,
+    ) {
+        let plugins = files.settings_plugins.iter();
+        for (path, _) in plugins.filter(|(_, f)| test(&f.layout)) {
             roots.push(self.serves(path));
         }
-        if self.scripts.iter().any(|s| moves(&s.facts.layout)) {
+        if self.scripts.iter().any(|s| test(&s.facts.layout)) {
             let at = self.scripts.iter().enumerate();
             let at: HashMap<&str, usize> = at.map(|(i, s)| (s.file.path.as_str(), i)).collect();
             for (root, &s) in &self.settings {
@@ -438,7 +472,7 @@ impl Gradle<'_> {
                         continue;
                     };
                     let path = sc.file.path.as_str();
-                    if seen.len() > 1 && s != self.settings[root] && moves(&sc.facts.layout) {
+                    if seen.len() > 1 && s != self.settings[root] && test(&sc.facts.layout) {
                         roots.push(Some(root.clone()));
                     }
                     let applies = files.reach.get(path).into_iter().flat_map(|r| &r.applies);
@@ -448,16 +482,6 @@ impl Gradle<'_> {
                         open.extend(to.filter(|&t| seen.insert(t)));
                     }
                 }
-            }
-        }
-        let all: Vec<(String, usize)> =
-            self.settings.iter().map(|(r, s)| (r.clone(), *s)).collect();
-        for (root, s) in all {
-            step(roots.len());
-            if roots.iter().any(|r| r.as_ref().is_none_or(|r| *r == root))
-                && let Some(sc) = self.scripts.get_mut(s)
-            {
-                sc.facts.layout.add_unread();
             }
         }
     }
@@ -808,6 +832,23 @@ mod tests {
                 }
             }
         }
+        // Two folders with the same last part are one project: the last counts.
+        let l = of(&format!(
+            "{after}module(\"x/a\")\nmodule(\"y/a\")\nmodule(\"y/b\")\n"
+        ));
+        let mut all: Vec<_> = l
+            .dirs
+            .iter()
+            .map(|(p, d)| (p.as_str(), d.join(" ")))
+            .collect();
+        all.sort();
+        let want = [(":", ""), (":a", "y/a"), (":b", "y/b")];
+        assert_eq!(all, want.map(|(p, d)| (p, d.to_string())));
+        // The name of the root project is no part of it.
+        let l = of(&format!(
+            "rootProject.name = \"r\"\n{after}module(\"x/a\")\n"
+        ));
+        assert_eq!((l.unread, l.renames), (None, None));
         // Another function, or another use of it.
         let one = "module(\"x/a\")\n";
         let with = |from: &str, to: &str| {
@@ -833,9 +874,45 @@ mod tests {
             with("\n}\n", "\n}\nfun file(x: String) = f(x)\n"),
             with("\n}\n", "\n}\nfun include(x: String) = f(x)\n"),
             with("\n}\n", "\n}\nfun module(x: Int) { }\n"),
+            // An `include` of the script itself, in each way to write it.
+            with("\n}\n", "\n}\nfun Settings.include(x: String) = f(x)\n"),
+            with("\n}\n", "\n}\nfun <T : Any> include(x: T) = f(x)\n"),
+            with("\n}\n", "\n}\nfun a.b.C<D?>.project(x: String) = f(x)\n"),
+            with("\n}\n", "\n}\nval include = { x: String -> f(x) }\n"),
+            with("\n}\n", "\n}\nval project: (String) -> P = f()\n"),
+            format!("import a.b.include\n{after}{one}"),
+            format!("import a.b.include as c\n{after}{one}"),
+            // The names of Gradle's own functions for its own.
+            after.replace("path", "file") + one,
+            after.replace("path", "project") + one,
+            after.replace("path", "include") + one,
+            after.replace("name", "file") + one,
+            after.replace("name", "include") + one,
+            index
+                .replace("val i ", "val file ")
+                .replace("(i ", "(file ")
+                + one,
+            // Projects that get another name.
+            format!("{after}{one}project(\":a\").name = \"b\"\n"),
+            format!("{after}{one}project(\":a\").setName(\"b\")\n"),
+            format!("{after}{one}findProject(\":a\")?.name = \"b\"\n"),
+            format!("{after}{one}for (p in rootProject.children) p.name = \"b\"\n"),
+            format!("rootProject.children.forEach {{ it.name = \"b\" }}\n{after}{one}"),
+            // A call that is a part of an expression, or of another statement.
+            format!("{after}{one}val x = module(\"y/b\")\n"),
+            format!("{after}{one}println(module(\"y/b\"))\n"),
+            format!("{after}{one}q && module(\"y/b\") == Unit\n"),
+            format!("{after}{one}module(\"y/b\") + x\n"),
+            format!("{after}{one}module(\"y/b\") ?: x\n"),
+            format!("{after}{one}module(\"y/b\").let {{ }}\n"),
+            format!("{after}{one}x.module(\"y/b\")\n"),
             index.replace("i + 1", "i + 2") + one,
             index.replace("substring(i", "substring(j") + one,
             index.replace("val i", "val name") + one,
+            index
+                .replace("val i ", "val name ")
+                .replace("(i ", "(name ")
+                + one,
             format!("object O {{\n{after}}}\n{one}"),
             format!("{after}module(d)\n"),
             format!("{after}module(\"x/$d\")\n"),

@@ -913,6 +913,17 @@ pub mod computed_name {
     }
 }
 
+/// The note on a project of which it is not known whether it is published.
+pub mod publish_unknown {
+    /// How the note starts.
+    pub const PREFIX: &str = "whether published not known: ";
+
+    /// The note on the project `path`.
+    pub fn note(path: &str) -> String {
+        format!("{PREFIX}a filter of the projects decides it for {path}")
+    }
+}
+
 /// A note about a file the graph could not fully understand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {

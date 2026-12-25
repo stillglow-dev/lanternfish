@@ -82,6 +82,34 @@ const MAKES: &[&str] = &[
     ")",
 ];
 
+/// The functions of Gradle that it calls.
+const GRADLE: [&str; 3] = ["include", "project", "file"];
+
+/// Whether the word at `i`, one of [`GRADLE`], is a call, and not the name of
+/// what the script defines or imports: `fun Settings.include(x: String)`,
+/// `val include = ...`, `import x.include`.
+fn is_gradle(v: &View<'_>, i: usize) -> bool {
+    // The receiver and the types of a function.
+    let mut k = i;
+    while let Some(b) = v.back(k, 1) {
+        step(1);
+        let part = ['.', '<', '>', ',', '?', ':', '`']
+            .iter()
+            .any(|&c| b.is_p(c));
+        if b.is_id("fun") || i > k + MAX_RECEIVER {
+            return false;
+        }
+        if !part && (b.kind != Kind::Ident || super::rule::is_keyword(&b.text)) {
+            break;
+        }
+        k -= 1;
+    }
+    v.p(i + 1, '(') && !v.defined_here(i)
+}
+
+/// Most tokens between `fun` and the name of a function.
+const MAX_RECEIVER: usize = 32;
+
 /// Whether the tokens from `from` to `to` are `want`, with `p` as `P`.
 fn is_body(v: &View<'_>, from: usize, to: usize, p: &str, want: &[&str]) -> bool {
     if to.checked_sub(from) != Some(want.len()) {
@@ -114,10 +142,7 @@ fn is_body(v: &View<'_>, from: usize, to: usize, p: &str, want: &[&str]) -> bool
             return false;
         }
     }
-    let taken = ["include", "project", "file"];
-    let all = [Some(p), place, name];
-    let differ = place != name && place != Some(p) && name != Some(p);
-    differ && !all.iter().flatten().any(|n| taken.contains(n))
+    place != name && place != Some(p) && name != Some(p)
 }
 
 impl<'t> Helper<'t> {
@@ -143,9 +168,8 @@ impl<'t> Helper<'t> {
         let of = found?;
         let good = v.toks.iter().enumerate().all(|(i, t)| {
             step(1);
-            // `fun include(x)`: another thing than that of Gradle.
-            let gradle = ["include", "project", "file"].iter().any(|w| t.is_id(w));
-            if gradle && v.defined_here(i) {
+            // Another thing than that of Gradle.
+            if GRADLE.iter().any(|w| t.is_id(w)) && !is_gradle(v, i) {
                 return false;
             }
             // `"${module("x")}"`.
