@@ -76,8 +76,9 @@ fn request(addr: &str, method: &str, path: &str, auth: bool, body: &[u8]) -> (u1
         req.push_str("Content-Type: application/json\r\n");
     }
     req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
-    s.write_all(req.as_bytes()).unwrap();
-    s.write_all(body).unwrap();
+    // One write: a server that refuses by the head alone may close before a
+    // second one arrives, and that resets the connection.
+    s.write_all(&[req.as_bytes(), body].concat()).unwrap();
     let mut raw = Vec::new();
     s.read_to_end(&mut raw).unwrap();
     let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
