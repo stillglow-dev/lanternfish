@@ -8,8 +8,11 @@
 //!   (and the unit and image) name exists in the daemon;
 //! - every test the threat model cites as evidence exists in the
 //!   workspace;
-//! - the Claude Code plugin's manifests and skills (`agent_plugin`).
+//! - the Claude Code plugin's manifests and skills (`agent_plugin`), and what
+//!   the kit says of a narrowed search (`agent_narrowing`).
 
+#[path = "docs_checks/agent_narrowing.rs"]
+mod agent_narrowing;
 #[path = "docs_checks/agent_plugin.rs"]
 mod agent_plugin;
 

@@ -163,8 +163,8 @@ Show the refs in this order:
 4. Not covered.
 5. Check by hand: refs with removed lines first, then refs without a fix commit.
 
-Above the table, give the count of each state, the `snapshot`, `index_lag_s` if it is above zero (the newest commits were not searched) or, if it is `null`, that the lag is not known, what you left out or did not search, the Not covered lines, and this sentence: "Covers only the repositories that you can read, and the refs this server indexes and you can see. Other repositories may exist. Refs left out by policy or a cap are not reported unless named. Files stored by path only were not read."
+Above the table, give the count of each state, the `snapshot`, `index_lag_s` if it is above zero (the newest commits were not searched) or, if it is `null`, that the lag is not known, what you left out or did not search, the Not covered lines, and this sentence: "Covers only `<REPO>`, and the refs of it that this server indexes and that you can see. Other repositories may have the old code. Refs left out by policy or a cap are not reported unless named. Files stored by path only were not read."
 
 ## Other repositories
 
-The old code may be copied elsewhere. Send call `search` once more for each old text, without `scope` and `snapshot`. Run the whole recipe on each repository with a hit. If the search was cut or short, say "not fully searched", never "no hit". With no hit, say "no hit in a repository that you can read, on the refs searched", never "no other repository has it".
+The old code may be copied elsewhere. Send call `search` once more for each old text, without `scope` and `snapshot`. Run the whole recipe on each repository with a hit. If you narrow this call (`scope`, `refs`), it covers only that part. If the search was cut or short, say "not fully searched", never "no hit". With no hit, say "no hit in a repository that you can read, on the refs searched", never "no other repository has it".
