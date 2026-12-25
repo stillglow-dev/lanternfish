@@ -16,6 +16,7 @@
 //! and runs [`JvmCorpusParser`] instead of [`JvmParser`].
 
 pub(crate) mod gradle;
+pub(crate) mod gradle_forms;
 mod gradle_published;
 pub(crate) mod gradle_receivers;
 pub(crate) mod gradle_rules;

@@ -1371,8 +1371,34 @@ configurations.all {
         "{:?}",
         m.reasons
     );
+    // `isCodec` can do anything with what it is given.
     let s = build(&m, gfact(&m, "org.ex:codec", Role::Direct));
-    assert_eq!(s.value.as_deref(), Some(">=1.2"));
+    assert_eq!(s.value.as_deref(), None);
+}
+
+/// An enforced platform that the script gives itself with others is one that is
+/// not read, and a project of another build can replace the package.
+#[test]
+fn a_gradle_fact_is_open_where_all_versions_are() {
+    let dep = "dependencies { implementation 'g:a:1.7' }\n";
+    let all = "allprojects { dependencies { implementation enforcedPlatform('b:o:1') } }\n";
+    let included = "includeBuild 'inc'\n";
+    for (settings, root, want) in [
+        ("", format!("{all}{dep}"), None),
+        (included, dep.to_string(), None),
+        ("", dep.to_string(), Some(">=1.7")),
+    ] {
+        let files = vec![
+            ("settings.gradle", settings),
+            ("build.gradle", root.as_str()),
+            ("inc/settings.gradle", "rootProject.name = 'a'\n"),
+            ("inc/build.gradle", ""),
+        ];
+        let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", files)];
+        let m = gradle_facts(&spec, "g", "build.gradle");
+        let s = build(&m, gfact(&m, "g:a", Role::Direct));
+        assert_eq!(s.value.as_deref(), want, "{settings}{root}");
+    }
 }
 
 /// What is computed or stands under a condition is not known, and neither is
@@ -1549,6 +1575,13 @@ fn a_gradle_fact_goes_by_what_other_scripts_force() {
             &five,
         ),
         (force("1.5"), String::new(), app, &least),
+        // What an enforced platform has is not known here.
+        (
+            "allprojects { dependencies { implementation enforcedPlatform('b:o:1') } }".into(),
+            String::new(),
+            app,
+            &open,
+        ),
         (String::new(), force("1.5"), &applied, &five),
         (String::new(), rule.to_string(), &applied, &five),
         (String::new(), of("if (x)", "1.5"), &applied, &open),

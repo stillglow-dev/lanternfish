@@ -71,10 +71,15 @@ use crate::version::{Scheme, Version};
 /// comparison go by the same forced versions. 44: a rule of a Gradle build
 /// counts for the projects and configurations that its closure is run on, may
 /// hold for any where that is not read, and leaves other packages alone where
-/// it names its own. Bump it
+/// it names its own. 53: a rule counts for less than everything only where each
+/// token of it is in one of the forms that are written down
+/// (`jvm/gradle_forms.rs`), each branch of it counts for the packages that come
+/// to it, projects without a script go by the rules for them, and an enforced
+/// platform, Spring's dependency management and the projects of builds that are
+/// run together leave the versions that they can reach open. Bump it
 /// with every change of these rules: only facts of the same version are
 /// served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "44";
+pub const RESOLVER_VERSION: &str = "53";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

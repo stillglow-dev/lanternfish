@@ -9,29 +9,10 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::gradle::{Kind, NO_MATCH, Tok, call_args, logical_end, matching};
-use super::gradle_receivers::{EACH, FILTERS, OF_THE_BUILD, body_end};
-use super::gradle_scripts::{Extends, before_types, chain_start, is_kept};
+use super::gradle_receivers::{Reader, body_end};
+use super::gradle_scripts::{Extends, chain_start};
 use crate::model::Scope;
 use crate::version::{Together, WAYS, is_strict_range};
-
-/// Callees whose block runs only sometimes, beside those that run once for each
-/// element of a list.
-const BRANCHES: &[&str] = &[
-    "if",
-    "else",
-    "when",
-    "switch",
-    "for",
-    "while",
-    "catch",
-    "withId",
-    "withPlugin",
-    "withType",
-    "doFirst",
-    "doLast",
-    "whenReady",
-    "beforeEvaluate",
-];
 
 /// A block that is open, or a pair of brackets.
 #[derive(Clone, Copy)]
@@ -48,12 +29,18 @@ struct Open {
     tasks: bool,
     /// Until where an operator decides if something is run: `x && ...`.
     guarded: usize,
+    /// It is in a `try`, whose statements behind the first one may be skipped.
+    tried: bool,
+    /// From where on nothing is run, as an exception is thrown before.
+    thrown: usize,
 }
 
-/// For each token, whether a condition decides if it is run: it is in the
-/// block or the statement of a branch, behind a `return`, or behind an
-/// operator that may leave it out.
-pub(crate) fn conditions(toks: &[Tok], m: &[usize]) -> Vec<bool> {
+/// For each token, whether a condition may decide if it is run. It is known to
+/// run where each block around it is one that surely runs
+/// ([`super::gradle_forms::runs_once`] and what is run on a project or a
+/// configuration), and nothing before it leaves the block.
+pub(crate) fn conditions(toks: &[Tok], m: &[usize], kotlin: bool) -> Vec<bool> {
+    let mut reader = Reader::new(toks, m, kotlin);
     let mut out = vec![false; toks.len()];
     let script = Open {
         bracket: false,
@@ -62,21 +49,38 @@ pub(crate) fn conditions(toks: &[Tok], m: &[usize]) -> Vec<bool> {
         statement: false,
         tasks: false,
         guarded: 0,
+        tried: false,
+        thrown: usize::MAX,
     };
     let mut open: Vec<Open> = vec![script];
+    // The open brackets: where one is that is no block.
+    let mut brackets: Vec<Option<usize>> = Vec::new();
     let mut until = 0;
     for (i, t) in toks.iter().enumerate() {
         let around = open.last().copied().unwrap_or(script);
-        let sometimes = around.branch || i >= around.left || i < around.guarded || i < until;
+        let sometimes =
+            around.branch || i >= around.left.min(around.thrown) || i < around.guarded || i < until;
         if t.is_p('{') {
-            let (branch, tasks) = is_branch(toks, m, i, around.tasks);
+            reader.enter(i, brackets.last().copied().flatten());
+            brackets.push(None);
+            let once = reader.open.last().is_some_and(|b| b.once);
+            let (own, tasks) = of_the_tasks(toks, m, i, around.tasks);
+            let is_try = i.checked_sub(1).and_then(|k| toks.get(k));
+            let tried = around.tried || is_try.is_some_and(|t| t.is_id("try"));
             open.push(Open {
-                branch: sometimes || branch,
+                branch: sometimes || !once || own,
                 statement: is_statement(toks, m, i),
                 tasks,
+                tried,
+                thrown: if tried {
+                    first_end(toks, m, i + 1)
+                } else {
+                    usize::MAX
+                },
                 ..script
             });
         } else if t.is_p('(') || t.is_p('[') {
+            brackets.push(Some(i));
             open.push(Open {
                 bracket: true,
                 branch: sometimes,
@@ -84,9 +88,13 @@ pub(crate) fn conditions(toks: &[Tok], m: &[usize]) -> Vec<bool> {
             });
         } else if t.is_p('}') || t.is_p(')') || t.is_p(']') {
             if open.len() > 1 && m.get(i).is_some_and(|o| *o != NO_MATCH) {
+                brackets.pop();
+                if t.is_p('}') {
+                    reader.open.pop();
+                }
                 let ended = open.pop().unwrap_or(script);
                 // To leave a branch is to leave what it is in.
-                if ended.branch && ended.left <= i && ended.statement {
+                if ended.left <= i && ended.statement {
                     if let Some(outer) = open.last_mut() {
                         outer.left = outer.left.min(i);
                     }
@@ -107,6 +115,13 @@ pub(crate) fn conditions(toks: &[Tok], m: &[usize]) -> Vec<bool> {
             if let Some(block) = block {
                 block.left = end;
             }
+        } else if t.is_id("throw") && i >= until {
+            if let Some(block) = open.iter_mut().rev().find(|o| !o.bracket) {
+                block.thrown = block.thrown.min(logical_end(toks, m, i + 1, false));
+            }
+        } else if t.is_id("assert") {
+            // What it writes is read only where it fails.
+            until = until.max(logical_end(toks, m, i + 1, false));
         }
         // `if (x) strictly("1.5")`: a branch without a block.
         let head_ends = t.is_id("else") || (t.is_p(')') && is_head(toks, m, i));
@@ -136,7 +151,7 @@ pub(crate) fn conditions(toks: &[Tok], m: &[usize]) -> Vec<bool> {
                 .iter()
                 .rev()
                 .find(|o| !o.bracket)
-                .map_or(usize::MAX, |o| o.left);
+                .map_or(usize::MAX, |o| o.left.min(o.thrown));
             *o = i < until || by_operator || around.branch || i >= left || i < around.guarded;
         }
     }
@@ -176,7 +191,17 @@ fn is_head(toks: &[Tok], m: &[usize], end: usize) -> bool {
 /// closure or function, which a `return` leaves alone.
 fn is_statement(toks: &[Tok], m: &[usize], open: usize) -> bool {
     const STATEMENTS: &[&str] = &[
-        "if", "else", "when", "switch", "for", "while", "try", "catch",
+        "if",
+        "else",
+        "when",
+        "switch",
+        "for",
+        "while",
+        "do",
+        "try",
+        "catch",
+        "finally",
+        "synchronized",
     ];
     let Some(last) = open.checked_sub(1) else {
         return false;
@@ -192,77 +217,31 @@ fn is_statement(toks: &[Tok], m: &[usize], open: usize) -> bool {
         .is_some_and(|t| STATEMENTS.contains(&t.text.as_str()))
 }
 
-/// The callee of `all (Configuration c) -> {`, whose `->` ends at `k`.
-fn of_a_lambda(toks: &[Tok], m: &[usize], k: usize) -> Option<usize> {
-    let close = k.checked_sub(2)?;
-    toks.get(k - 1).filter(|t| t.is_p('-'))?;
-    toks.get(close).filter(|t| t.is_p(')'))?;
-    let open = m
-        .get(close)
-        .copied()
-        .filter(|o| *o != NO_MATCH && *o < close)?;
-    let before = open.checked_sub(1)?;
-    let name = if toks.get(before)?.is_p('(') {
-        before.checked_sub(1)?
-    } else {
-        before
-    };
-    toks.get(name)
-        .filter(|t| t.kind == Kind::Ident)
-        .map(|_| name)
+/// Where the first statement of a block ends, whose body starts at `k`.
+fn first_end(toks: &[Tok], m: &[usize], k: usize) -> usize {
+    logical_end(toks, m, k, false)
 }
 
-/// Whether the block that opens at `open` may not run: `if (x) {`, `else {`,
-/// `x -> {` of a `when`, `x?.run {`, and the body of a function or a closure
-/// that is only kept; and whether it is among the tasks, as the block around it
+/// Whether the block that opens at `open` is one of the tasks, which are made
+/// when they are needed, and whether it is among them, as the block around it
 /// is where `in_tasks` says so.
-fn is_branch(toks: &[Tok], m: &[usize], open: usize, in_tasks: bool) -> (bool, bool) {
-    let Some(last) = open.checked_sub(1) else {
-        return (false, false);
-    };
-    let callee = match toks.get(last) {
-        Some(t) if t.is_p('=') => return (true, in_tasks),
-        // `all (Configuration c) -> {` runs as any other closure.
-        Some(t) if t.is_p('>') && of_a_lambda(toks, m, last).is_some() => {
-            of_a_lambda(toks, m, last)
-        }
-        Some(t) if t.is_p('>') => match before_types(toks, last) {
-            Some(name) => Some(name),
-            None => return (true, in_tasks),
-        },
-        Some(t) if t.is_p(')') => match m.get(last) {
-            Some(&o) if o != NO_MATCH => {
-                let name = o.checked_sub(1);
-                let typed = name.filter(|k| toks.get(*k).is_some_and(|t| t.is_p('>')));
-                typed.map_or(name, |k| before_types(toks, k))
-            }
-            _ => None,
-        },
-        _ => Some(last),
-    };
-    let named = callee.and_then(|k| toks.get(k).map(|t| (k, t)));
-    let Some((k, name)) = named.filter(|(_, t)| t.kind == Kind::Ident) else {
+fn of_the_tasks(toks: &[Tok], m: &[usize], open: usize, in_tasks: bool) -> (bool, bool) {
+    let last = open.checked_sub(1);
+    let callee = last.and_then(|k| match toks.get(k) {
+        Some(t) if t.is_p(')') => (m.get(k).copied())
+            .filter(|o| *o != NO_MATCH)
+            .and_then(|o| o.checked_sub(1)),
+        _ => Some(k),
+    });
+    let Some(name) = callee else {
         return (in_tasks, in_tasks);
     };
-    if is_kept(toks, m, open) {
-        return (true, in_tasks);
-    }
-    let (start, safe) = chain_start(toks, m, k);
-    let of_tasks = toks
-        .get(start..=k)
-        .unwrap_or_default()
-        .iter()
-        .any(|t| t.is_id("tasks"));
-    let tasks = in_tasks || of_tasks;
-    // `configurations.withType(Configuration) {`: every one.
-    let of_all = name.is_id("withType")
-        && (toks.get(k + 1..open).unwrap_or_default().iter()).any(|t| t.is_id("Configuration"));
-    let text = name.text.as_str();
-    let by_name = (BRANCHES.contains(&text) && !of_all)
-        || [EACH, FILTERS].iter().any(|names| names.contains(&text))
-        || (OF_THE_BUILD.contains(&text) && text != "projectsEvaluated");
-    let own = tasks && !name.is_id("tasks");
-    (by_name || safe || own, tasks)
+    let (start, safe) = chain_start(toks, m, name);
+    let chain = toks.get(start..=name).unwrap_or_default();
+    let tasks = in_tasks || chain.iter().any(|t| t.is_id("tasks"));
+    let itself = toks.get(name).is_some_and(|t| t.is_id("tasks"));
+    // `x?.run {`: what a call looks for may not be there.
+    (safe || (tasks && !itself), tasks)
 }
 
 /// One call of a closure that has to do with the version.
@@ -296,7 +275,7 @@ pub(crate) fn closure_rules(toks: &[Tok]) -> Vec<Rule> {
         return Vec::new();
     }
     let m = &matching(toks)[..];
-    let sometimes = conditions(toks, m);
+    let sometimes = conditions(toks, m, false);
     let mut out = Vec::new();
     for (i, t) in toks.iter().enumerate() {
         let Some(key) = key(t) else {
@@ -746,6 +725,11 @@ impl Configurations {
 }
 
 impl Paths {
+    /// Whether what is declared for them may reach what depends on the project.
+    pub(crate) fn is_passed_on(&self) -> bool {
+        (self.known | self.maybe) & (COMPILE | RUNTIME) != 0 || self.open || self.later
+    }
+
     /// Those of configurations that no Java plugin makes, and which they are is
     /// not known.
     pub(crate) fn later() -> Paths {
@@ -849,6 +833,36 @@ const MAX_TOGETHER: usize = 16 * 1024;
 /// What a project says of one package, for each classpath that has it.
 /// `None`: the rows say the same, each on its own.
 pub(super) fn together(stated: &[Stated]) -> Option<Vec<Together>> {
+    together_of(&[stated])
+}
+
+/// The same where the rows are those of several projects.
+pub(super) fn together_of(projects: &[&[Stated]]) -> Option<Vec<Together>> {
+    let mut all: Vec<Together> = Vec::new();
+    let mut of_the_rows = true;
+    for stated in projects {
+        let (ways, same) = of_one(stated);
+        // Where no version at all is stated there is nothing to compare.
+        let bare = (ways.iter()).all(|w| w.all.is_empty() && w.maybe.is_empty());
+        if bare {
+            continue;
+        }
+        of_the_rows &= same;
+        for way in ways {
+            if !all.contains(&way) {
+                all.push(way);
+            }
+        }
+    }
+    let size = |w: &Together| w.all.iter().chain(&w.maybe).map(String::len).sum::<usize>();
+    if all.iter().map(size).sum::<usize>() > MAX_TOGETHER {
+        return Some(vec![Together::unknown()]);
+    }
+    (!of_the_rows || all.len() > 1).then_some(all)
+}
+
+/// What one project says of a package, and whether its rows say the same.
+fn of_one(stated: &[Stated]) -> (Vec<Together>, bool) {
     let mut distinct: Vec<&Stated> = Vec::new();
     for s in stated {
         let known = distinct.iter().any(|d| {
@@ -862,7 +876,7 @@ pub(super) fn together(stated: &[Stated]) -> Option<Vec<Together>> {
             .as_ref()
             .is_some_and(|raw| raw.len() > MAX_WAYS * MAX_TEXT);
         if distinct.len() == MAX_STATED || long {
-            return Some(vec![Together::unknown()]);
+            return (vec![Together::unknown()], false);
         }
         distinct.push(s);
     }
@@ -911,24 +925,20 @@ pub(super) fn together(stated: &[Stated]) -> Option<Vec<Together>> {
             let texts = way.all.iter().chain(&way.maybe);
             size += 1 + texts.map(String::len).sum::<usize>();
             if size > MAX_TOGETHER {
-                return Some(vec![Together::unknown()]);
+                return (vec![Together::unknown()], false);
             }
             out.push(way);
         }
     }
-    // No version at all is stated.
-    if (out.iter()).all(|w| w.all.is_empty() && w.maybe.is_empty()) {
-        return None;
-    }
     let of_the_rows = match &out[..] {
-        [Together { all, maybe }] => {
-            let [one] = &all[..] else {
-                return Some(out);
-            };
-            maybe.is_empty()
-                && (distinct.iter()).any(|s| s.dependency && s.raw.as_ref() == Some(one))
-        }
+        [Together { all, maybe }] => match &all[..] {
+            [one] => {
+                maybe.is_empty()
+                    && (distinct.iter()).any(|s| s.dependency && s.raw.as_ref() == Some(one))
+            }
+            _ => false,
+        },
         _ => false,
     };
-    (!of_the_rows).then_some(out)
+    (out, of_the_rows)
 }

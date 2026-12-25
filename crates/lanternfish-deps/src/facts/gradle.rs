@@ -39,9 +39,10 @@ use crate::jvm::gradle::{
     self as scripts, Kind, NO_MATCH, Pin, Pins, Said, ScriptKind, Tok, Val, alias_key, call_args,
     config_scope, lex, lock_scope, matching, property_lines, script_kind, split_commas,
 };
+use crate::jvm::gradle_forms::{Does, Of, Step, steps};
 use crate::jvm::gradle_receivers::of_others;
 use crate::jvm::gradle_rules::{Classpath, Paths, Rich, Rule, closure_rules, conditions, ways};
-use crate::jvm::gradle_scripts::{concatenated, each_dependency, of_a_map, property_name, vars};
+use crate::jvm::gradle_scripts::{concatenated, of_a_map, property_name, vars};
 use crate::jvm::{join, toml};
 use crate::model::{Ecosystem, Scope, SnapshotId};
 use crate::parser::{Limits, ParseInput, SourceFile, basename, dirname};
@@ -631,7 +632,7 @@ impl GradleSnapshot {
             )
         });
         let on_the_project = |pin: &&Pin| pin.on.as_ref() != Some(&Paths::buildscript());
-        let forces = said.pins.all.iter().any(|pin| on_the_project(&pin));
+        let forces = said.pins.are_any();
         let force_seq =
             forces.then(|| push_local(&mut sources, SourceKind::SelfModule, script_cite.clone()));
         let self_seq = push_local(&mut sources, SourceKind::SelfModule, script_cite.clone());
@@ -1281,8 +1282,8 @@ impl GradleSnapshot {
                 };
                 match forced {
                     Forced::No => {}
-                    Forced::To(version, pin) => cands.extend(slots(candidate(Some(version), pin))),
-                    Forced::Open(pin) => cands.extend(slots(candidate(None, pin))),
+                    Forced::To(version, pin) => cands.extend(slots(candidate(Some(version), &pin))),
+                    Forced::Open(pin) => cands.extend(slots(candidate(None, &pin))),
                 }
             }
             // Self (declarations and constraints of the script); not on a
@@ -1432,11 +1433,11 @@ fn platform_value(v: &VersionInfo, enforced: bool) -> (Option<String>, ValueKind
 const MAX_CLASSPATHS: usize = 64;
 
 /// What the forced versions of a build come to for one package.
-enum Forced<'a> {
+enum Forced {
     No,
-    To(String, &'a Pin),
+    To(String, Box<Pin>),
     /// One of several, or one that is not known.
-    Open(&'a Pin),
+    Open(Box<Pin>),
 }
 
 /// Whether the version text `lowest` is at or above the bound `>=1.4`.
@@ -1449,15 +1450,17 @@ fn is_at_least(lowest: &str, bound: Option<&str>) -> bool {
 
 /// What `pins` come to for `name` in the classpaths `targets`. One that may
 /// not hold counts for nothing where `harmless` says so of its version.
-fn forced<'a>(
-    pins: &'a Pins,
+fn forced(
+    pins: &Pins,
     name: &str,
     targets: &[Classpath],
     harmless: impl Fn(&str) -> bool,
-) -> Forced<'a> {
+) -> Forced {
+    let pins = pins.of(name);
     let mut to: Option<(&str, &Pin)> = None;
     let mut open: Vec<(&str, &Pin)> = Vec::new();
-    for pin in pins.of(name) {
+    let kept = |pin: &Pin| Box::new(pin.clone());
+    for pin in pins.iter().map(AsRef::as_ref) {
         let on = |one: &Classpath| match &pin.on {
             Some(on) => on.has(one),
             None => Some(!one.is_of_the_build_script()),
@@ -1471,7 +1474,7 @@ fn forced<'a>(
             let version = text.strip_prefix("force=").unwrap_or("?");
             let readable = Version::read(Scheme::Gradle, version).is_some();
             match to {
-                _ if !readable => return Forced::Open(pin),
+                _ if !readable => return Forced::Open(kept(pin)),
                 None if always && !pin.raw.contains(WAYS) => to = Some((version, pin)),
                 _ => open.push((version, pin)),
             }
@@ -1479,11 +1482,11 @@ fn forced<'a>(
     }
     match to {
         Some((version, pin)) => match open.iter().find(|(other, _)| *other != version) {
-            Some((_, other)) => Forced::Open(other),
-            None => Forced::To(version.to_string(), pin),
+            Some((_, other)) => Forced::Open(kept(other)),
+            None => Forced::To(version.to_string(), kept(pin)),
         },
         None => match open.iter().find(|(version, _)| !harmless(version)) {
-            Some((_, pin)) => Forced::Open(pin),
+            Some((_, pin)) => Forced::Open(kept(pin)),
             None => Forced::No,
         },
     }
@@ -1872,7 +1875,7 @@ fn scan(script: &Text, env: &Env<'_>, _s: &GradleSnapshot, limits: &Limits) -> S
     let m = matching(&toks);
     let mut sc = Scanner {
         of_others: of_others(&toks, &m, kotlin),
-        sometimes: conditions(&toks, &m),
+        sometimes: conditions(&toks, &m, kotlin),
         toks,
         m,
         env,
@@ -2127,10 +2130,21 @@ impl Scanner<'_> {
     /// `eachDependency { if (<literal predicate>) useVersion("v") }`. Any
     /// other shape is a module reason (`computed_config`).
     fn each_dependency(&mut self, a: usize, b: usize, all: bool) {
-        let rules = each_dependency(&self.toks, &self.m, a, b);
+        let declared = |name: &str| self.vars.contains_key(name) || self.open.contains(name);
+        let rules = steps(
+            &self.toks,
+            &self.m,
+            (a, b),
+            Of::Requests,
+            self.kotlin,
+            &declared,
+        );
+        let literal = |step: &Step| match &step.does {
+            Does::Version(arg) => self.literal(arg).is_some(),
+            Does::Open => false,
+        };
         let known = rules.is_some_and(|rules| {
-            !rules.is_empty()
-                && (rules.iter()).all(|r| !r.partly && self.literal(&r.version).is_some())
+            !rules.is_empty() && (rules.iter()).all(|r| r.when.is_read() && literal(r))
         });
         if !known || !all || self.is_sometimes(a) {
             self.out.reasons.insert("computed_config".into());

@@ -17,6 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use super::gradle::{Kind, NO_MATCH, Tok, logical_end, split_commas, stmt_start};
+use super::gradle_forms::runs_once;
 use super::gradle_scripts::{before_types, chain_start, is_kept};
 
 /// Which projects of the build a statement is for.
@@ -183,6 +184,8 @@ pub(super) enum Thing {
     Constraints(Place),
     /// Each of these texts, as in `["a", "b"].each { configurations[it] }`.
     Texts(Vec<String>),
+    /// A configuration of its own, that no classpath has a part in.
+    Apart,
     /// Something that is known to have no meaning for versions: a task, a
     /// source set, the settings of a plugin.
     Other,
@@ -208,6 +211,8 @@ struct Given {
     /// What `it` or the first parameter is. `None`: it has none, and `it` is
     /// that of the block around.
     it: Option<Thing>,
+    /// It surely runs, once for each of what it is run on.
+    once: bool,
 }
 
 /// More than is read.
@@ -216,7 +221,15 @@ impl Default for Given {
         Given {
             names: Names::Of(Thing::Unknown),
             it: Some(Thing::Unknown),
+            once: false,
         }
+    }
+}
+
+impl Given {
+    /// It runs where `once` says so, and else may not.
+    fn runs(self, once: bool) -> Given {
+        Given { once, ..self }
     }
 }
 
@@ -236,7 +249,20 @@ pub(super) struct Meaning {
     closure: bool,
     /// The body of a class.
     class: bool,
+    /// It surely runs, once for each of what it is run on.
+    pub once: bool,
+    /// It is the closure of a rule, which is read as a whole, or in one.
+    rule: bool,
 }
+
+/// Closures of rules.
+const RULES: &[&str] = &[
+    "eachDependency",
+    "dependencySubstitution",
+    "componentSelection",
+    "capabilitiesResolution",
+    "withCapability",
+];
 
 impl Meaning {
     fn receiver(&self) -> Option<&Thing> {
@@ -624,10 +650,13 @@ pub(super) struct Reader<'t> {
     kotlin: bool,
     /// Variables with one value: where that starts, and where it ends.
     named: HashMap<&'t str, Option<(usize, usize)>>,
+    /// Where the script first declares each, with any value or none, by the
+    /// block that it is in: `def x`.
+    declared: HashMap<&'t str, HashMap<Option<usize>, usize>>,
     /// Those that something is added to.
     longer: HashSet<&'t str>,
     /// The functions of the script, and the closures that are kept in it.
-    kept: HashSet<&'t str>,
+    pub kept: HashSet<&'t str>,
     /// How often each name of one stands anywhere but in a call of it.
     handed: HashMap<&'t str, usize>,
     /// The first plugin that a block applies which makes the configurations of
@@ -665,12 +694,40 @@ impl<'t> Reader<'t> {
     pub(super) fn new(toks: &'t [Tok], m: &'t [usize], kotlin: bool) -> Reader<'t> {
         let mut named: HashMap<&str, Option<(usize, usize)>> = HashMap::new();
         let mut longer: HashSet<&str> = HashSet::new();
+        let mut declared: HashMap<&str, HashMap<Option<usize>, usize>> = HashMap::new();
+        // The open brackets, blocks among them.
+        let mut open: Vec<usize> = Vec::new();
         let (kept, handed) = kept(toks, m);
         for (i, t) in toks.iter().enumerate() {
             let is = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
             let before = i.checked_sub(1).and_then(|k| toks.get(k));
+            if t.is_p('{') || t.is_p('(') {
+                open.push(i);
+            } else if (t.is_p('}') || t.is_p(')')) && m.get(i).is_some_and(|o| *o != NO_MATCH) {
+                open.pop();
+            }
             if t.kind != Kind::Ident || before.is_some_and(|p| p.is_p('.')) {
                 continue;
+            }
+            // One in brackets is a parameter, which only its function has: no
+            // block is open that starts there.
+            let block = open.last().copied();
+            let mut declare = |name: &'t str| {
+                declared.entry(name).or_default().entry(block).or_insert(i);
+            };
+            const DECLARES: &[&str] = &["val", "var", "def", "final"];
+            if DECLARES.contains(&t.text.as_str()) && is(i + 1, '(') {
+                // `def (a, b) = ...`
+                let end = m.get(i + 1).copied().filter(|c| *c != NO_MATCH);
+                let of = toks.get(i + 2..end.unwrap_or(i + 2)).unwrap_or_default();
+                let names = of.iter().filter(|t| t.kind == Kind::Ident);
+                names.for_each(|t| declare(&t.text));
+            } else if let Some(p) = before.filter(|p| p.kind == Kind::Ident && p.line == t.line) {
+                let typed = p.text.starts_with(char::is_uppercase)
+                    || ["boolean", "int", "long"].contains(&p.text.as_str());
+                if DECLARES.contains(&p.text.as_str()) || (!kotlin && typed && !is(i + 1, '-')) {
+                    declare(&t.text);
+                }
             }
             // `list << x`, `list += x`, `list.add(x)`
             let adds = |k: usize| {
@@ -710,6 +767,7 @@ impl<'t> Reader<'t> {
             m,
             kotlin,
             named,
+            declared,
             longer,
             kept,
             handed,
@@ -858,7 +916,13 @@ impl<'t> Reader<'t> {
             }
             None if self.is(last, ')') => {
                 let start = self.m.get(last).copied().filter(|o| *o < last)?;
-                (start.checked_sub(1)?, Some((start + 1, last)))
+                let name = start.checked_sub(1)?;
+                // `(x) {` on a line of its own calls nothing before it.
+                let line = |k: usize| self.tok(k).map(|t| t.line);
+                if line(start) != line(name) {
+                    return None;
+                }
+                (name, Some((start + 1, last)))
             }
             None => (last, None),
         };
@@ -881,9 +945,17 @@ impl<'t> Reader<'t> {
             named: Vec::new(),
             closure: true,
             class: self.is_class(i),
+            // One alone, as that of a declaration.
+            once: i == 0,
+            rule: self.blocks().last().is_some_and(|b| b.rule),
         };
+        if out.rule {
+            (out.names, out.it) = (Names::Of(Thing::Other), Some(Thing::Other));
+            return out;
+        }
         let set = |given: Given, out: &mut Meaning| {
             (out.names, out.it) = (given.names, given.it);
+            out.once |= given.once && !out.class;
         };
         let last = i.saturating_sub(1);
         if is_arrow(self.toks, last) && self.blocks().last().is_some_and(|b| b.name == "when") {
@@ -908,9 +980,12 @@ impl<'t> Reader<'t> {
                 out.named = self.of_a_loop(a, b);
             }
             (out.names, out.closure) = (Names::Around, false);
+            out.once = ["try", "finally", "synchronized"].contains(&text);
+            self.of_a_condition(i, text, args, &mut out);
             return out;
         }
         set(self.given(start, name, args, i), &mut out);
+        out.rule = RULES.contains(&text);
         out
     }
 
@@ -924,11 +999,13 @@ impl<'t> Reader<'t> {
         let on_it = |t: Thing| Given {
             it: (!kotlin).then(|| t.clone()),
             names: Names::Of(t),
+            once: true,
         };
         // Called with it alone.
         let with_it = |t: Thing| Given {
             names: Names::Around,
             it: Some(t),
+            once: true,
         };
         let within = self.typed_receiver();
         // `subprojects({ ... } as Action<Project>)`
@@ -940,7 +1017,7 @@ impl<'t> Reader<'t> {
         let on = if !bare {
             Some(self.read(start, self.end_of_receiver(name), 0))
                 .map(|on| self.starred(on, self.end_of_receiver(name)))
-        } else if self.kept.contains(text) {
+        } else if self.kept.contains(text) || self.is_shadowed(text) {
             return Given::default();
         } else {
             let has_calls = |t: &&Thing| {
@@ -952,6 +1029,14 @@ impl<'t> Reader<'t> {
             };
             within.filter(has_calls).cloned()
         };
+        // `configurations { java {`: a configuration, or what the project has.
+        if bare
+            && matches!(on, Some(Thing::Configurations(_)))
+            && NO_MEANING.contains(&text)
+            && !is_of_the_container(text)
+        {
+            return Given::default();
+        }
         let whose = || match &on {
             None => Some(self.place()),
             Some(on) => place_of(on),
@@ -960,13 +1045,31 @@ impl<'t> Reader<'t> {
             on,
             None | Some(Thing::Project(_) | Thing::Build | Thing::Unknown)
         );
+        // The call that the closure's one is made on or in.
+        let around = if bare {
+            self.blocks().last().map_or("", |b| b.name.as_str())
+        } else {
+            self.name_before(name)
+        };
+        let known = runs_once(text, around, is_of_the_container);
+        // A task can have a `resolutionStrategy` of its own, as that of the
+        // plugin which looks for updates.
+        let of_a_task = !bare && self.tok(start).is_some_and(|t| t.is_id("tasks"));
+        let updates = bare && on.is_none() && text == "dependencyUpdates";
+        if (of_a_task && !self.is_declared("tasks")) || updates {
+            let names = [EACH, FILTERS, HANDS].iter().any(|all| all.contains(&text));
+            let of = Thing::Apart;
+            return if names { with_it(of) } else { on_it(of) }.runs(false);
+        }
         match text {
             "configure" if args.is_some() && of_a_project => {
                 let of = args.map_or(Thing::Unknown, |(a, b)| self.read(a, b, 0));
+                let read = !matches!(of, Thing::Unknown);
                 on_it(match of {
                     Thing::Configurations(p) => Thing::Configuration(p, Which::Some),
                     t => t,
                 })
+                .runs(read)
             }
             // `configure<JavaPluginExtension> {`
             "configure" if on.is_none() || self.is(name + 1, '<') => on_it(Thing::Other),
@@ -1000,19 +1103,20 @@ impl<'t> Reader<'t> {
             },
             "afterEvaluate" | "beforeEvaluate" => {
                 let of = on.unwrap_or_else(|| Thing::Project(self.place()));
-                if kotlin { on_it(of) } else { with_it(of) }
+                if kotlin { on_it(of) } else { with_it(of) }.runs(text == "afterEvaluate")
             }
+            // Those of `gradle.lifecycle` are run on it.
             "beforeProject" | "afterProject" => {
                 let of = Thing::Project(Place::any());
-                if kotlin { on_it(of) } else { with_it(of) }
+                let on = kotlin || self.name_before(name) != "gradle";
+                if on { on_it(of) } else { with_it(of) }.runs(false)
             }
-            hook if OF_THE_BUILD.contains(&hook) => {
-                if kotlin {
-                    on_it(Thing::Build)
-                } else {
-                    with_it(Thing::Build)
-                }
+            hook if OF_THE_BUILD.contains(&hook) => if kotlin {
+                on_it(Thing::Build)
+            } else {
+                with_it(Thing::Build)
             }
+            .runs(hook == "projectsEvaluated"),
             // In a declaration, or in the block of something that has no meaning
             // here, whatever is called is of that.
             _ if bare
@@ -1021,8 +1125,9 @@ impl<'t> Reader<'t> {
                 && !of_the_project(text)
                 && !text.starts_with(char::is_uppercase) =>
             {
-                on_it(Thing::Other)
+                on_it(Thing::Other).runs(known)
             }
+            rule if RULES.contains(&rule) => on_it(Thing::Other),
             // `with(configurations.a) {`
             "with" if bare && args.is_some() => {
                 on_it(args.map_or(Thing::Unknown, |(a, b)| self.read(a, b, 0)))
@@ -1031,23 +1136,35 @@ impl<'t> Reader<'t> {
             "apply" if matches!(on, None | Some(Thing::Project(_))) => on_it(Thing::Other),
             // The names in it are those of the project or what is around it.
             "run" | "apply" | "with" if on.is_none() => with_it(Thing::Unknown),
+            // `find { ... }.with {`: where it finds none, the names in it are
+            // those around it.
+            call if DELEGATES.contains(&call) && self.may_be_none(start, name) => Given::default(),
             call if DELEGATES.contains(&call) => match on {
                 Some(of) => on_it(of),
                 None => Given::default(),
             },
-            call if HANDS.contains(&call) => with_it(on.unwrap_or_default()),
-            call if AS_IT_STANDS.contains(&call) && on.is_none() => with_it(Thing::Other),
+            call if HANDS.contains(&call) => {
+                with_it(on.unwrap_or_default()).runs(["also", "let"].contains(&call))
+            }
+            call if AS_IT_STANDS.contains(&call) && on.is_none() => {
+                with_it(Thing::Other).runs(false)
+            }
             // Of the plugins, the tasks and the like.
-            _ if matches!(on, Some(Thing::Other | Thing::Plugins(_))) => on_it(Thing::Other),
+            _ if matches!(on, Some(Thing::Other)) => on_it(Thing::Other).runs(known),
+            _ if matches!(on, Some(Thing::Plugins(_))) => on_it(Thing::Other).runs(false),
             call if EACH.contains(&call) || FILTERS.contains(&call) => {
-                with_it(on.map_or(Thing::Unknown, |of| self.element(of, call, args)))
+                with_it(on.map_or(Thing::Unknown, |of| self.element(of, call, args))).runs(false)
             }
             // `all {` of a list asks something of each element.
             "all" if matches!(on, Some(Thing::Project(_) | Thing::Texts(_))) => {
-                with_it(on.unwrap_or_default())
+                with_it(on.unwrap_or_default()).runs(false)
             }
             call if EACH_EVER.contains(&call) || call == EACH_LATER => match on {
-                Some(of) => on_it(self.element(of, call, self.types_or(name, args))),
+                Some(of) => {
+                    // What is added later may be nothing.
+                    let each = matches!(of, Thing::Configurations(_)) && call != EACH_LATER;
+                    on_it(self.element(of, call, self.types_or(name, args))).runs(each)
+                }
                 None => Given::default(),
             },
             // A type: `Action<Project> {`.
@@ -1055,10 +1172,204 @@ impl<'t> Reader<'t> {
             _ => match self.read(start, open, 0) {
                 // `task pin {`, `task pin(type: Copy) {`
                 Thing::Unknown if bare && self.is_after(name, "task") => on_it(Thing::Other),
-                Thing::Build | Thing::Texts(_) => on_it(Thing::Other),
-                Thing::Children(_) | Thing::Entry(_) => Given::default(),
+                Thing::Build | Thing::Texts(_) => on_it(Thing::Other).runs(false),
+                Thing::Children(_) | Thing::Entry(_) | Thing::Unknown => Given::default(),
+                Thing::Other => on_it(Thing::Other).runs(known),
                 of => on_it(of),
             },
+        }
+    }
+
+    /// Whether the chain from `start` to `name` looks for something that may not
+    /// be there.
+    fn may_be_none(&self, start: usize, name: usize) -> bool {
+        let chain = self.toks.get(start..name).unwrap_or_default();
+        let finds = |t: &Tok| t.text.starts_with("find") && !t.text.starts_with("findAll");
+        !self.kotlin && chain.iter().any(|t| t.kind == Kind::Ident && finds(t))
+    }
+
+    /// The name of the call before the one at `name`: `a` of `a.b {` and of
+    /// `a(x).b {`.
+    fn name_before(&self, name: usize) -> &'t str {
+        let mut k = self.end_of_receiver(name).checked_sub(1);
+        while let Some(end) = k.filter(|k| self.is(*k, ')') || self.is(*k, '}')) {
+            k = (self.m.get(end).copied())
+                .filter(|o| *o < end)
+                .and_then(|o| o.checked_sub(1));
+        }
+        k.and_then(|k| self.tok(k)).map_or("", |t| t.text.as_str())
+    }
+
+    /// Whether the script gives a name of the project a meaning of its own:
+    /// `def rootProject = ...`.
+    fn is_shadowed(&self, name: &str) -> bool {
+        OF_A_PROJECT.contains(&name) && self.is_variable(name)
+    }
+
+    /// Whether a variable of the script is meant by `name` at the token that is
+    /// read: one that is declared before it, in a block around it.
+    fn is_variable(&self, name: &str) -> bool {
+        let Some(all) = self.declared.get(name) else {
+            return false;
+        };
+        let seen = |block| all.get(&block).is_some_and(|at| *at < self.at.get());
+        seen(None) || self.open.iter().any(|b| seen(Some(b.open)))
+    }
+
+    /// Whether the script itself declares `name`, as a variable, a function or
+    /// a parameter of a block that is open.
+    pub(super) fn is_declared(&self, name: &str) -> bool {
+        let parameter = |b: &Meaning| b.named.iter().any(|(n, _)| n == name);
+        self.is_variable(name) || self.kept.contains(name) || self.open.iter().any(parameter)
+    }
+
+    /// The block of `if (name == "x") {` in one for several projects is for
+    /// those that meet the condition, and that of `else {` for the others.
+    fn of_a_condition(
+        &self,
+        open: usize,
+        text: &str,
+        args: Option<(usize, usize)>,
+        out: &mut Meaning,
+    ) {
+        let (args, holds) = match text {
+            "if" => (args, true),
+            "else" => (self.condition_before(open), false),
+            _ => return,
+        };
+        let Some(toks) = args.and_then(|(a, b)| self.toks.get(a..b)) else {
+            return;
+        };
+        if toks.len() > MAX_CHAIN {
+            return;
+        }
+        // The project that the condition asks for its name.
+        let own = self.blocks().iter().rev().find(|b| b.closure);
+        let own = own.and_then(|b| match (&b.names, &b.it) {
+            (Names::Of(Thing::Project(p)), _) => Some(p.clone()),
+            _ => None,
+        });
+        let of = |name: &str| {
+            let part = Part {
+                name,
+                args: None,
+                closure: None,
+            };
+            match self.base(&part, 0) {
+                Thing::Project(place) => Some(place),
+                _ => None,
+            }
+        };
+        let mut whose: Option<(Place, Option<String>)> = None;
+        let mut plain: Vec<Tok> = Vec::new();
+        let mut k = 0;
+        while let Some(t) = toks.get(k) {
+            let is = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
+            let member = |k: usize| {
+                toks.get(k)
+                    .is_some_and(|t| t.is_id("name") || t.is_id("path"))
+            };
+            let first = t.kind == Kind::Ident && !(k > 0 && is(k - 1, '.'));
+            let (place, name) = if first && member(k) && !self.is_declared(&t.text) {
+                (own.clone(), None)
+            } else if first && is(k + 1, '.') && member(k + 2) {
+                let named = !["project", "this"].contains(&t.text.as_str());
+                (of(&t.text), named.then(|| t.text.clone()))
+            } else {
+                plain.push(t.clone());
+                k += 1;
+                continue;
+            };
+            let Some(place) = place else {
+                return;
+            };
+            match &whose {
+                Some((known, _)) if *known != place => return,
+                Some((_, Some(_))) => {}
+                _ => whose = Some((place, name)),
+            }
+            // As `it.name`.
+            let like = |kind: Kind, text: &str| Tok {
+                kind,
+                text: text.to_string(),
+                ..t.clone()
+            };
+            plain.extend([like(Kind::Ident, "it"), like(Kind::Punct, ".")]);
+            k += if member(k) && !is(k + 1, '.') { 0 } else { 2 };
+            plain.extend(toks.get(k).cloned());
+            k += 1;
+        }
+        let Some((place, name)) = whose else {
+            return;
+        };
+        let pred = self.known_texts(condition(&plain, "it", 0));
+        let Some(spread) = place.spread.clone().filter(|_| pred != Pred::Unknown) else {
+            return;
+        };
+        let mut only = spread.only.clone();
+        only.push(if holds {
+            pred
+        } else {
+            Pred::Not(Box::new(pred))
+        });
+        let of = Thing::Project(Place {
+            spread: Some(Spread { only, ..spread }),
+            ..place.clone()
+        });
+        if own.as_ref() == Some(&place) {
+            out.names = Names::Of(of.clone());
+        }
+        out.named.extend(name.map(|name| (name, of)));
+    }
+
+    /// The condition of the `if` whose `else {` opens at `open`.
+    fn condition_before(&self, open: usize) -> Option<(usize, usize)> {
+        let end = open.checked_sub(2).filter(|k| self.is(*k, '}'))?;
+        let close = self
+            .m
+            .get(end)?
+            .checked_sub(1)
+            .filter(|k| self.is(*k, ')'))?;
+        let start = self.m.get(close).copied().filter(|o| *o < close)?;
+        self.tok(start.checked_sub(1)?).filter(|t| t.is_id("if"))?;
+        Some((start + 1, close))
+    }
+
+    /// `pred` with the texts of the script's own variables. A name that the
+    /// script gives a value that is not read says nothing.
+    fn known_texts(&self, pred: Pred) -> Pred {
+        let text = |t: Text| match t {
+            Text::Of(name) if self.is_declared(&name) || self.named.contains_key(&name[..]) => {
+                match self.named.get(name.as_str()) {
+                    Some(Some((a, b))) if *b == a + 1 => {
+                        let one = self.tok(*a).and_then(plain);
+                        one.filter(|_| !self.longer.contains(name.as_str()))
+                            .map(Text::Is)
+                    }
+                    _ => None,
+                }
+            }
+            t => Some(t),
+        };
+        let all = |of: Vec<Text>| of.into_iter().map(text).collect::<Option<Vec<Text>>>();
+        let each = |of: Vec<Pred>| of.into_iter().map(|p| self.known_texts(p)).collect();
+        match pred {
+            Pred::Name(t) => text(t).map_or(Pred::Unknown, Pred::Name),
+            Pred::Path(t) => text(t).map_or(Pred::Unknown, Pred::Path),
+            Pred::NameIn(Ok(of)) => all(of).map_or(Pred::Unknown, |of| Pred::NameIn(Ok(of))),
+            Pred::NameIn(Err(set))
+                if self.is_declared(&set) || self.named.contains_key(&set[..]) =>
+            {
+                Pred::Unknown
+            }
+            Pred::PathIn(of) => all(of).map_or(Pred::Unknown, Pred::PathIn),
+            Pred::Not(one) => match self.known_texts(*one) {
+                Pred::Unknown => Pred::Unknown,
+                one => Pred::Not(Box::new(one)),
+            },
+            Pred::All(of) => Pred::All(each(of)),
+            Pred::One(of) => Pred::One(each(of)),
+            other => other,
         }
     }
 
@@ -1124,7 +1435,9 @@ impl<'t> Reader<'t> {
         of.is_some_and(|b| {
             matches!(
                 b.names,
-                Names::Of(Thing::Other | Thing::Dependencies(_) | Thing::Constraints(_))
+                Names::Of(
+                    Thing::Other | Thing::Apart | Thing::Dependencies(_) | Thing::Constraints(_)
+                )
             )
         })
     }
@@ -1257,7 +1570,7 @@ impl<'t> Reader<'t> {
     /// has a meaning for versions.
     fn typed_receiver(&self) -> Option<&Thing> {
         self.scopes()
-            .find(|t| !matches!(t, Thing::Other | Thing::Build))
+            .find(|t| !matches!(t, Thing::Other | Thing::Apart | Thing::Build))
     }
 
     /// The project that is meant at the token `i` where none is named.
@@ -1280,35 +1593,74 @@ impl<'t> Reader<'t> {
 
     /// The configurations that a rule is for where none is named, and their
     /// project.
-    fn strategy(&self) -> (Place, Which) {
+    /// `None`: it is that of a task. `rule`: it is asked for a rule, which the
+    /// strategy has, and not for the strategy, which the configuration has.
+    fn strategy(&self, rule: bool) -> Option<(Place, Which)> {
+        let mut apart = false;
+        // What has it not, and is passed for what is around it.
+        let mut other = None;
+        let mut project = None;
         for thing in self.scopes() {
             match thing {
+                Thing::Strategy(p, w) if rule => return Some((p.clone(), w.clone())),
+                Thing::Configuration(p, w) if !rule => return Some((p.clone(), w.clone())),
                 Thing::Strategy(p, w) | Thing::Configuration(p, w) => {
-                    return (p.clone(), w.clone());
+                    other.get_or_insert_with(|| (p.clone(), w.clone()));
                 }
-                Thing::Project(p) | Thing::Configurations(p) => return (p.clone(), Which::Some),
-                Thing::Unknown => return (Place::any(), Which::Some),
+                Thing::Unknown => return Some((Place::any(), Which::Some)),
+                // In a task it is its own, or that of what is around it.
+                Thing::Apart => apart |= project.is_none() && other.is_none(),
+                Thing::Project(p) | Thing::Configurations(p) => {
+                    project.get_or_insert_with(|| p.clone());
+                }
                 _ => {}
             }
         }
-        (Place::own(), Which::Some)
+        let own = || (project.unwrap_or_else(Place::own), Which::Some);
+        other.or_else(|| (!apart).then(own))
     }
 
     /// The configurations that the rule named at `i` is for, as the `force` of
-    /// `configurations.a.resolutionStrategy.force(...)`.
-    /// `None`: it is known to be said of something else.
+    /// `configurations.a.resolutionStrategy.force(...)`. Where it is said of
+    /// something else as far as that is read, it may be for any. `None`: it
+    /// is one of a task, or of a configuration that nothing else has.
     pub(super) fn rule(&self, i: usize) -> Option<(Place, Which)> {
         self.at.set(i);
         let (start, _) = chain_start(self.toks, self.m, i);
         if start == i {
-            return Some(self.strategy());
+            return self.strategy(true);
+        }
+        if self.tok(start).is_some_and(|t| t.is_id("tasks")) && !self.is_declared("tasks") {
+            return None;
         }
         Some(match self.on(start, i) {
             Thing::Strategy(p, w) | Thing::Configuration(p, w) => (p, w),
             Thing::Configurations(p) | Thing::Project(p) => (p, Which::Some),
-            Thing::Other | Thing::Texts(_) => return None,
+            Thing::Apart => return None,
             _ => (Place::any(), Which::Some),
         })
+    }
+
+    /// The configurations that the innermost closure is run on or called with,
+    /// their project, whether it is their strategy, and the names that they
+    /// have in it.
+    pub(super) fn configured(&self) -> Option<(Place, Which, bool, Vec<&str>)> {
+        let block = self.open.iter().rev().find(|b| b.closure)?;
+        let of = |thing: &Thing| match thing {
+            Thing::Configuration(p, w) => Some((p.clone(), w.clone(), false)),
+            Thing::Strategy(p, w) => Some((p.clone(), w.clone(), true)),
+            _ => None,
+        };
+        let named = block.named.iter().find(|(_, thing)| of(thing).is_some());
+        let mut names: Vec<&str> = named.iter().map(|(name, _)| name.as_str()).collect();
+        if block.it.as_ref().and_then(of).is_some() {
+            names.push("it");
+        }
+        names.extend(if self.kotlin { ["this"] } else { ["delegate"] });
+        let (place, which, strategy) = (block.receiver().and_then(of))
+            .or_else(|| named.and_then(|(_, thing)| of(thing)))
+            .or_else(|| block.it.as_ref().and_then(of))?;
+        Some((place, which, strategy, names))
     }
 
     /// The projects that the innermost block is run for, where a statement in
@@ -1424,6 +1776,8 @@ impl<'t> Reader<'t> {
                 let whole = name != "withType" || self.is_any_configuration(args);
                 Thing::Configuration(p, if whole { Which::All } else { Which::Some })
             }
+            // The elements of one are its files.
+            Thing::Configuration(_, Which::One(_)) => Thing::Other,
             // `each` misses those that are made later.
             Thing::Configurations(p) => Thing::Configuration(p, Which::Some),
             Thing::Children(p) => Thing::Entry(p),
@@ -1612,6 +1966,8 @@ impl<'t> Reader<'t> {
         }
         match configurations {
             Some((p, which)) => match &which[..] {
+                // It is a list too, and no configuration itself.
+                [Which::One(name)] => Thing::Configuration(p, Which::Each(vec![name.clone()])),
                 [one] => Thing::Configuration(p, one.clone()),
                 _ => Thing::Configuration(p, Which::Some),
             },
@@ -1648,12 +2004,17 @@ impl<'t> Reader<'t> {
             ("this", _) => return Thing::Project(Place::own()),
             ("delegate", _) => return self.delegate(),
             ("listOf" | "setOf" | "listOfNotNull", Some((a, b))) => return self.list(a, b, depth),
-            ("gradle", None) => return Thing::Build,
+            ("gradle", None) if !self.is_shadowed("gradle") => return Thing::Build,
             ("resolutionStrategy", _) => {
-                let (p, w) = self.strategy();
-                return Thing::Strategy(p, w);
+                return match self.strategy(false) {
+                    Some((p, w)) => Thing::Strategy(p, w),
+                    None => Thing::Apart,
+                };
             }
             _ => {}
+        }
+        if self.kept.contains(part.name) {
+            return Thing::Unknown;
         }
         // Inside of `configurations {`.
         if let Some(on @ Thing::Configurations(_)) = self.typed_receiver()
@@ -1662,24 +2023,20 @@ impl<'t> Reader<'t> {
         {
             return self.step(Some(on), part.name, part.args, part.closure);
         }
+        if self.is_shadowed(part.name) {
+            return Thing::Unknown;
+        }
         if OF_A_PROJECT.contains(&part.name)
             || property_of(part.name).is_some_and(|p| OF_A_PROJECT.contains(&p.as_str()))
         {
             let own = Thing::Project(self.place());
             return self.step(Some(&own), part.name, part.args, part.closure);
         }
-        if self.kept.contains(part.name) {
-            return Thing::Unknown;
-        }
         match self.value_of(part.name) {
             Some(Some((a, b))) if part.args.is_none() => self.variable(part.name, *a, *b, depth),
             Some(_) => Thing::Unknown,
-            // `JavaVersion.current()`, `System.getenv("x")`
-            None if NO_MEANING.contains(&part.name)
-                || part.name.starts_with(char::is_uppercase) =>
-            {
-                Thing::Other
-            }
+            None if NO_MEANING.contains(&part.name) => Thing::Other,
+            // Of a class like `Pins.of(it)` it is not known what it does.
             None => Thing::Unknown,
         }
     }
@@ -1886,8 +2243,7 @@ impl<'t> Reader<'t> {
                             _ => one(text()),
                         }
                     }
-                    // One that no classpath has a part in.
-                    "detachedConfiguration" => Thing::Other,
+                    "detachedConfiguration" => Thing::Apart,
                     // Those of a type: all, where it is that of each of them.
                     "withType" if self.is_any_configuration(args) => on.clone(),
                     name if EACH_EVER.contains(&name) && closure.is_some() => {
@@ -1904,7 +2260,13 @@ impl<'t> Reader<'t> {
                 "resolutionStrategy" => Thing::Strategy(place.clone(), which.clone()),
                 "with" | "run" | "let" => Thing::Unknown,
                 // It has rules of its own, and nothing else has them.
-                "copy" | "copyRecursive" => Thing::Other,
+                "copy" | "copyRecursive" => Thing::Apart,
+                // Its elements are files.
+                name if matches!(which, Which::One(_))
+                    && (EACH.contains(&name) || FILTERS.contains(&name)) =>
+                {
+                    Thing::Other
+                }
                 name if SAME.contains(&name) => on.clone(),
                 name if is_of_the_container(name) => {
                     Thing::Configuration(place.clone(), Which::Some)
@@ -1912,7 +2274,7 @@ impl<'t> Reader<'t> {
                 name if NO_MEANING.contains(&name) || name == "dependencies" => Thing::Other,
                 _ => Thing::Unknown,
             },
-            Thing::Strategy(..) => on.clone(),
+            Thing::Strategy(..) | Thing::Apart => on.clone(),
             Thing::Texts(_) if SAME.contains(&name) || name == "each" => on.clone(),
             Thing::Texts(_) => Thing::Unknown,
             Thing::Dependencies(place) if name == "constraints" => {
@@ -1962,7 +2324,7 @@ impl<'t> Reader<'t> {
         if body.is_empty() || body.len() > MAX_CHAIN {
             return Pred::Unknown;
         }
-        condition(body, it, 0)
+        self.known_texts(condition(body, it, 0))
     }
 }
 
