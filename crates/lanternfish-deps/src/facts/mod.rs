@@ -101,7 +101,15 @@ use crate::version::{Scheme, Version};
 /// a package; an imported file that is not given to the reader is noted on the
 /// project; every old project has the rows of the `packages.config` beside it;
 /// pnpm 11 does not read `resolutions`, and what Rush sets for pnpm is noted.
-pub const RESOLVER_VERSION: &str = "18";
+/// 21: the packages of the .NET SDK are those of SDK 8, 9, 10 and 11, and a row
+/// is certain only where all of them agree: a target framework is read as NuGet
+/// reads it (`netstandard20`), a project that may need packages for a platform
+/// is noted, the Windows SDK, the runtime for the browser and the package for
+/// components of ASP.NET follow the properties and items that choose them, the
+/// packages of `Microsoft.Build.CentralPackageVersions` and the properties of a
+/// `Directory.Build.rsp` are noted, and pnpm before 10.5.1 does not read the
+/// overrides of a `pnpm-workspace.yaml`. 19 and 20 are not used here.
+pub const RESOLVER_VERSION: &str = "21";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

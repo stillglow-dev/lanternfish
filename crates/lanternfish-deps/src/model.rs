@@ -858,6 +858,9 @@ pub mod not_in_full {
     pub const BUILD_FILE: &str = "not read in full: it names a build file that is not read as one";
     /// MSBuild: an import of a file this reader does not look at.
     pub const IMPORT: &str = "not read in full: it imports a file that is not read";
+    /// MSBuild: a `Directory.Build.rsp` that can set a property.
+    pub const OPTIONS: &str =
+        "not read in full: a Directory.Build.rsp can give it properties that are not read";
     /// MSBuild: a note on a file that the project imports, for the project.
     pub const IMPORTED: &str = "not read in full: it imports a file that is not read in full";
     /// MSBuild: a package that the SDK adds, or a project SDK that is a package.

@@ -124,9 +124,40 @@ pub(crate) fn is_razor(path: &str) -> bool {
     ends_with_any(path, &[".razor"])
 }
 
+/// Whether the items `list` can have a component of ASP.NET among them: not
+/// when each of them ends with another extension.
+fn may_name_razor(list: &str) -> bool {
+    list.split(';').any(|item| {
+        let item = unescape(item.trim());
+        let name = item.rsplit(['/', '\\']).next().unwrap_or("");
+        let end = name.rsplit_once('.').map_or("", |(_, end)| end);
+        is_razor(&item)
+            || (!item.is_empty()
+                && (end.is_empty() || end.contains(['*', '?', '$', '@', '%', ')'])))
+    })
+}
+
+/// `Directory.Build.rsp`: options for each command line of MSBuild below it.
+pub(crate) fn is_options(path: &str) -> bool {
+    basename(path).eq_ignore_ascii_case("Directory.Build.rsp")
+}
+
+/// Whether the options in `text` can give a project a property: by
+/// `-p:Name=value`, or by another file of options.
+fn sets_property(text: &str) -> bool {
+    let lines = text.lines().map(str::trim).filter(|l| !l.starts_with('#'));
+    lines.flat_map(str::split_whitespace).any(|word| {
+        let word = word.trim_start_matches(['"', '\'']);
+        let option = word.trim_start_matches(['-', '/']);
+        let name = option.split(':').next().unwrap_or("");
+        let is = |n: &str| name.eq_ignore_ascii_case(n);
+        word.starts_with('@') || (option.len() < word.len() && (is("p") || is("property")))
+    })
+}
+
 /// Every file the NuGet half reads.
 pub(crate) fn is_dotnet_file(path: &str) -> bool {
-    may_be_read(path) || is_packages_config(path) || is_nuget_lock(path)
+    may_be_read(path) || is_packages_config(path) || is_nuget_lock(path) || is_options(path)
 }
 
 impl EcosystemParser for PythonDotnetParser {
@@ -3489,8 +3520,13 @@ struct NetCx<'f> {
     away: HashSet<String>,
     /// The files that could not be read. Each has a note that says so.
     unread: HashSet<String>,
+    /// The folders with a `Directory.Build.rsp`, and whether it can set a
+    /// property.
+    options: HashMap<String, bool>,
     /// The components of ASP.NET, by path.
     razor: BTreeSet<String>,
+    /// [`NetCx::away`] in order.
+    links: BTreeSet<String>,
     /// What is left of [`Limits::max_steps`]: one is about one element or a
     /// short text.
     left: Budget,
@@ -3547,14 +3583,41 @@ impl NetCx<'_> {
         }
     }
 
-    /// Whether a component of ASP.NET is in `dir` or below it.
-    fn has_razor(&self, dir: &str) -> bool {
-        if dir.is_empty() {
-            return !self.razor.is_empty();
+    /// Whether a component of ASP.NET is among the files that a project in
+    /// `dir` takes by default. `None` when that is not known.
+    fn has_razor(&self, dir: &str) -> Option<bool> {
+        let below = match dir {
+            "" => String::new(),
+            dir => format!("{dir}/"),
+        };
+        let inside = |all: &BTreeSet<String>| {
+            let mut found = Some(false);
+            let all = all.range(below.clone()..);
+            for path in all.map_while(|p| p.strip_prefix(&below)) {
+                if !self.spend_text(path.len()) {
+                    return None;
+                }
+                let folders = dirname(path);
+                // What is in a folder with such a name is left out.
+                if folders.split('/').any(|d| d.starts_with('.')) {
+                    continue;
+                }
+                // Those of the build and of other tools are left out too, by
+                // some of the SDKs or in some places.
+                let other = ["bin", "obj", "node_modules", "bower_components"];
+                let other = |d: &str| other.iter().any(|o| d.eq_ignore_ascii_case(o));
+                if !folders.split('/').any(other) {
+                    return Some(true);
+                }
+                found = None;
+            }
+            found
+        };
+        // A link or a submodule can have one.
+        match inside(&self.razor) {
+            Some(false) if inside(&self.links) != Some(false) => None,
+            known => known,
         }
-        let below = format!("{dir}/");
-        let mut from = self.razor.range(below.clone()..);
-        from.next().is_some_and(|p| p.starts_with(&below))
     }
 
     /// `name` in `dir` or the nearest ancestor that has it.
@@ -3842,6 +3905,12 @@ struct Eval<'f> {
     fsharp: Option<bool>,
     /// The SDKs that the project names.
     sdks: sdk_packages::Sdks,
+    /// A file that the SDK reads after its own sets one of the properties by
+    /// which it has decided on its packages by then.
+    late: bool,
+    /// An item adds content that can be a component of ASP.NET, or takes some
+    /// away.
+    content: bool,
     /// It uses `MSTest.Sdk`: the versions of it, and whether that is certain.
     mstest: Option<(Vec<String>, bool)>,
     /// `TargetFrameworks`, where the project gives `TargetFramework` a value
@@ -4541,6 +4610,7 @@ impl<'f> Eval<'f> {
         mut values: Vec<String>,
         certain: bool,
     ) {
+        self.late |= self.finished && sdk_packages::counts_early(name);
         if varies(name) || values.iter().any(|v| v.len() > MAX_VALUE) {
             values = vec![format!("$({name})")];
         }
@@ -4776,27 +4846,10 @@ impl<'f> Eval<'f> {
             let sure = sure && off.is_some();
             self.add_of_sdk("FSharp.Core", version.unwrap_or_default(), sure);
         }
-        if self.old_framework() && self.switch(NO_VALUE_TUPLE, unset) != Some(true) {
+        if self.without_tuples(cx) && self.switch(NO_VALUE_TUPLE, unset) != Some(true) {
             // Only the build for that framework has it.
             self.add_of_sdk("System.ValueTuple", Vec::new(), false);
         }
-    }
-
-    /// One of the target frameworks is one that has no tuples of its own.
-    fn old_framework(&self) -> bool {
-        const OLD: [&str; 8] = [
-            "net40", "net45", "net451", "net452", "net46", "net461", "net462", "net47",
-        ];
-        let names = ["targetframework", "targetframeworks"];
-        let props = names.iter().filter_map(|n| self.props.get(*n));
-        let props = props.chain(&self.inner);
-        let all = props.flat_map(|p| std::iter::once(&p.value).chain(&p.alts));
-        all.flat_map(|v| v.split(';')).any(|tfm| {
-            let tfm = tfm.trim().to_ascii_lowercase();
-            OLD.contains(&tfm.as_str())
-                || tfm.starts_with("netstandard1.")
-                || tfm.starts_with("netcoreapp1.")
-        })
     }
 
     /// A package reference that the SDK adds.
@@ -5751,6 +5804,10 @@ impl<'f> Eval<'f> {
             }
             return;
         }
+        if kind == "content" {
+            let mut names = ["include", "remove"].iter().filter_map(|n| it.attr(n));
+            self.content |= names.any(may_name_razor);
+        }
         if !is_reference(kind) {
             return;
         }
@@ -6071,6 +6128,13 @@ fn evaluate<'f>(
         inner,
         ..Eval::default()
     };
+    // MSBuild takes the nearest one for each command line.
+    let options = ups(dir).find_map(|d| cx.options.get(d));
+    if options.is_some_and(|sets| *sets) {
+        ev.blind = true;
+        let code = DiagCode::UnevaluatedExpression;
+        out.info(f.at(None), code, not_in_full::OPTIONS);
+    }
     ev.set_builtin("msbuildprojectname", stem.to_string());
     ev.set_builtin("msbuildprojectdirectory", format!("/{dir}"));
     ev.set_builtin("msbuildprojectfile", basename(&f.path).to_string());
@@ -6346,6 +6410,7 @@ fn raw_has_expr(cx: &NetCx<'_>, p: &Prop<'_>) -> bool {
 /// `away`: the symbolic links and submodules of the snapshot. `over`: the
 /// files that are too large.
 fn run_dotnet(files: &[&SourceFile], away: HashSet<String>, over: Vec<String>, out: &mut Out<'_>) {
+    let links = away.iter().cloned().collect();
     let mut cx = NetCx {
         docs: HashMap::new(),
         lower: HashMap::new(),
@@ -6354,10 +6419,16 @@ fn run_dotnet(files: &[&SourceFile], away: HashSet<String>, over: Vec<String>, o
         lower_dirs: HashMap::new(),
         away,
         unread: HashSet::new(),
+        options: HashMap::new(),
         razor: BTreeSet::new(),
+        links,
         left: Budget::new(out.limits.max_steps),
     };
     for path in over {
+        if is_options(&path) {
+            cx.options.insert(dirname(&path).to_string(), true);
+            continue;
+        }
         if !may_be_read(&path) {
             cx.razor.extend(is_razor(&path).then_some(path));
             continue;
@@ -6375,6 +6446,11 @@ fn run_dotnet(files: &[&SourceFile], away: HashSet<String>, over: Vec<String>, o
     for f in files {
         if is_nuget_lock(&f.path) {
             locks.push(*f);
+            continue;
+        }
+        if is_options(&f.path) {
+            let sets = text_of(f, out).is_none_or(sets_property);
+            cx.options.insert(dirname(&f.path).to_string(), sets);
             continue;
         }
         if is_packages_config(&f.path) {
@@ -13208,10 +13284,12 @@ n = "2"
         assert!(steps < 12_000, "{steps}");
     }
 
-    /// The packages that `dotnet restore` (SDK 10.0.116) puts in the
-    /// `project.assets.json` of a project with these properties: those that the
-    /// SDK references, and those it downloads other than its own reference
-    /// assemblies and hosts. `!` stands for a note on the project.
+    /// The packages that `dotnet restore` (SDK 8.0.428, 9.0.321, 10.0.116,
+    /// 10.0.405 and 11.0.101) puts in the `project.assets.json` of a project
+    /// with these properties: those that the SDK references, and those it
+    /// downloads other than its own reference assemblies and hosts. `!` stands
+    /// for a note on the project, and `?` for a row that is not certain: the
+    /// SDK decides, or what is not known here.
     #[test]
     fn the_packages_that_the_sdk_adds_have_a_row_or_a_note() {
         const WEB: &str = "Microsoft.NET.Sdk.Web";
@@ -13283,8 +13361,8 @@ n = "2"
             (SDK, on("EnableTrimAnalyzer"), &[TRIM]),
             (SDK, on("EnableAotAnalyzer"), &[TRIM]),
             (SDK, on("EnableSingleFileAnalyzer"), &[TRIM]),
-            (SDK, on_exe("PublishTrimmed"), &[TRIM]),
-            (SDK, on_exe("PublishSingleFile"), &[TRIM]),
+            (SDK, on_exe("PublishTrimmed"), &["!", TRIM]),
+            (SDK, on_exe("PublishSingleFile"), &["!", TRIM]),
             (
                 SDK,
                 format!("{}<EnableSingleFileAnalyzer>false</EnableSingleFileAnalyzer>", on("PublishSingleFile")),
@@ -13383,12 +13461,17 @@ n = "2"
             (
                 SDK,
                 format!("{ten}{baseline}<IsPackable>false</IsPackable>"),
-                &[],
+                &["me [1.2.0] ?"],
             ),
             (
                 SDK,
                 format!("{ten}{baseline}<IsTestProject>true</IsTestProject>"),
-                &[],
+                &["me [1.2.0] ?"],
+            ),
+            (
+                SDK,
+                format!("{ten}{baseline}<PackAsTool>true</PackAsTool>"),
+                &["me [1.2.0] ?"],
             ),
             (
                 SDK,
@@ -13400,7 +13483,17 @@ n = "2"
                 format!("{ten}<PackageValidationBaselineVersion>1.2.0</PackageValidationBaselineVersion>"),
                 &[],
             ),
-            (WEB, format!("{ten}{baseline}"), &[]),
+            (WEB, format!("{ten}{baseline}"), &["me [1.2.0] ?"]),
+            (
+                WASM,
+                format!("{}{baseline}", one("net8.0")),
+                &[
+                    "me [1.2.0] ?",
+                    TRIM,
+                    "microsoft.net.sdk.webassembly.pack -",
+                    "microsoft.netcore.app.runtime.mono.browser-wasm -",
+                ],
+            ),
             // What only the command line sets is not there.
             (
                 SDK,
@@ -13446,6 +13539,639 @@ n = "2"
         assert_eq!(read(&[("App.csproj", &old)], "App.csproj"), (vec![], false));
     }
 
+    /// What [`read`] gives for one project of `sdk`: a `!` first for a note.
+    fn of_sdk_with(sdk: &str, body: &str, others: &[(&str, &str)]) -> Vec<String> {
+        let text =
+            format!("<Project Sdk=\"{sdk}\"><PropertyGroup>{body}</PropertyGroup></Project>");
+        let mut files = vec![("App.csproj", text.as_str())];
+        files.extend(others);
+        let (mut rows, hides) = read(&files, "App.csproj");
+        if hides {
+            rows.insert(0, "!".into());
+        }
+        rows
+    }
+
+    /// `A=b;C=d e` as elements. `|` in a value stands for `;`.
+    fn elements(all: &str) -> String {
+        let all = all.split(';').filter_map(|p| p.split_once('='));
+        all.map(|(k, v)| format!("<{k}>{}</{k}>", v.replace('|', ";")))
+            .collect()
+    }
+
+    /// A target framework is read as NuGet does: without a dot each digit is
+    /// a number, so `net10` is not .NET 10.
+    #[test]
+    fn a_target_framework_is_read_as_nuget_does() {
+        const STD: &[&str] = &["netstandard.library -"];
+        const APP: &[&str] = &["microsoft.netcore.app -"];
+        const TRIM: &[&str] = &["microsoft.net.illink.tasks -"];
+        const OLD: &[&str] = &[
+            "microsoft.net.illink.analyzers - ?",
+            "microsoft.net.illink.tasks - ?",
+        ];
+        const REFS: &[&str] = &["microsoft.netframework.referenceassemblies - ?"];
+        const NOTE: &[&str] = &["!"];
+        for (all, want) in [
+            (
+                "netstandard20 netstandard2.0 netstandard2 netstandard1.6",
+                STD,
+            ),
+            (
+                "netstandard16 netstandard13 NetStandard20 netstandard2.0.0",
+                STD,
+            ),
+            ("netstandard21 netstandard2.1", &[][..]),
+            ("netcoreapp21 netcoreapp2.1 netcoreapp20 netcoreapp11", APP),
+            (
+                "netcoreapp31 netcoreapp3.1 netcoreapp30 net50 net5 net5.0 net60 net6.0",
+                OLD,
+            ),
+            (
+                "net80 net8 net8.0 net90 net9 net9.0 net10.0 net11.0 net8.0-windows",
+                TRIM,
+            ),
+            (
+                "net10 net11 net100 net48 net4.8 net472 net35 net45 net403 net4",
+                REFS,
+            ),
+            // An SDK in a package gives these a meaning.
+            (
+                "uap10.0 monoandroid90 tizen40 net netstandard net8.x net472123",
+                NOTE,
+            ),
+        ] {
+            for tfm in all.split(' ') {
+                let body = elements(&format!("TargetFramework={tfm};IsTrimmable=true"));
+                assert_eq!(of_sdk_with("Microsoft.NET.Sdk", &body, &[]), want, "{tfm}");
+            }
+        }
+        // By its long name. Beside a short one it is not known which counts.
+        for (body, want) in [
+            (
+                "TargetFrameworkIdentifier=.NETStandard;TargetFrameworkVersion=v2.0",
+                STD,
+            ),
+            (
+                "TargetFrameworkIdentifier=.NETCoreApp;TargetFrameworkVersion=v2.1",
+                APP,
+            ),
+            (
+                "TargetFrameworkIdentifier=.NETCoreApp;TargetFrameworkVersion=v10.0",
+                TRIM,
+            ),
+            (
+                "TargetFrameworkIdentifier=.NETFramework;TargetFrameworkVersion=v4.8",
+                REFS,
+            ),
+            ("TargetFrameworkIdentifier=.NETStandard", NOTE),
+            (
+                "TargetFrameworkIdentifier=MonoAndroid;TargetFrameworkVersion=v9.0",
+                NOTE,
+            ),
+            // A part of a framework is that framework.
+            ("TargetFramework=net40-client", REFS),
+            ("TargetFramework=net48;TargetFrameworkProfile=Full", REFS),
+            ("TargetFramework=net8.0;TargetFrameworkProfile=Full", TRIM),
+        ] {
+            let body = elements(&format!("{body};IsTrimmable=true"));
+            assert_eq!(of_sdk_with("Microsoft.NET.Sdk", &body, &[]), want, "{body}");
+        }
+        let both = elements(
+            "TargetFramework=net8.0;TargetFrameworkIdentifier=.NETStandard;TargetFrameworkVersion=v2.0",
+        );
+        assert!(of_sdk_with("Microsoft.NET.Sdk", &both, &[]).contains(&"!".to_string()));
+    }
+
+    /// Whether the packages for one platform are restored rests on the SDK
+    /// for a program that is only published for one.
+    #[test]
+    fn a_project_that_may_need_packages_for_a_platform_is_noted() {
+        const SDK: &str = "Microsoft.NET.Sdk";
+        const WEB: &str = "Microsoft.NET.Sdk.Web";
+        const WORKER: &str = "Microsoft.NET.Sdk.Worker";
+        const RID: &str = "RuntimeIdentifier=linux-x64";
+        for (sdk, kind, body, want) in [
+            (SDK, "Exe", "PublishSingleFile=true", true),
+            (SDK, "Exe", "PublishTrimmed=true", true),
+            (SDK, "Exe", "PublishSelfContained=true", true),
+            (SDK, "exe", "PublishSelfContained=true", true),
+            (SDK, "WinExe", "PublishSingleFile=true", true),
+            (SDK, "$(Configuration)", "PublishSingleFile=true", true),
+            (WEB, "", "PublishSingleFile=true", true),
+            (WEB, "", "PublishTrimmed=true", true),
+            (WEB, "", "PublishSelfContained=true", true),
+            (WEB, "", "SelfContained=true", true),
+            (WORKER, "", "PublishSingleFile=true", true),
+            (WORKER, "", "SelfContained=true", true),
+            (WORKER, "", RID, true),
+            (WEB, "Library", "PublishSingleFile=true", false),
+            (WORKER, "Library", "SelfContained=true", false),
+            (SDK, "Exe", "PublishSingleFile=false", false),
+            (SDK, "Exe", "PublishTrimmed=false", false),
+            (SDK, "Exe", "SelfContained=false", false),
+            (SDK, "Exe", "IsTrimmable=true", false),
+            (SDK, "Exe", "UseCurrentRuntimeIdentifier=true", true),
+            (SDK, "Library", "PublishSingleFile=true", false),
+            (SDK, "Library", "PublishTrimmed=true", false),
+            (SDK, "Library", "SelfContained=true", false),
+            // With a platform a library has them too.
+            (SDK, "Library", RID, false),
+            (
+                SDK,
+                "Library",
+                "RuntimeIdentifier=linux-x64;SelfContained=true",
+                true,
+            ),
+            (
+                SDK,
+                "Library",
+                "RuntimeIdentifier=linux-x64;PublishSingleFile=true",
+                true,
+            ),
+            (
+                SDK,
+                "Library",
+                "RuntimeIdentifier=linux-x64;PublishTrimmed=true",
+                true,
+            ),
+            (
+                SDK,
+                "Library",
+                "RuntimeIdentifier=linux-x64;EnableTrimAnalyzer=true",
+                true,
+            ),
+            (SDK, "Library", "PublishRuntimeIdentifier=linux-x64", true),
+            (
+                SDK,
+                "Library",
+                "UseDefaultPublishRuntimeIdentifier=true",
+                true,
+            ),
+        ] {
+            for tfm in ["netcoreapp3.1", "net8.0", "net10.0", "net11.0"] {
+                let kind = match kind {
+                    "" => String::new(),
+                    kind => format!("OutputType={kind};"),
+                };
+                let body = elements(&format!("TargetFramework={tfm};{kind}{body}"));
+                let rows = of_sdk_with(sdk, &body, &[]);
+                let noted = rows.first().is_some_and(|r| r == "!");
+                assert_eq!(noted, want, "{sdk} {body} {rows:?}");
+            }
+        }
+        // Only .NET Core has them.
+        let body = elements("TargetFramework=net48;OutputType=Exe;PublishSingleFile=true");
+        assert!(!of_sdk_with(SDK, &body, &[]).contains(&"!".to_string()));
+    }
+
+    /// The SDK decides by some properties before it reads a
+    /// `Directory.Build.targets`, and does the rest after it. So one that is
+    /// set there leaves it open what comes of it.
+    #[test]
+    fn a_property_that_comes_too_late_for_the_sdk_is_noted() {
+        const TARGETS: &str = "Directory.Build.targets";
+        const PROPS: &str = "Directory.Build.props";
+        for (own, path, shared, want) in [
+            (
+                "OutputType=Exe;PublishSingleFile=true",
+                TARGETS,
+                "PublishSingleFile=false",
+                true,
+            ),
+            (
+                "PublishSingleFile=true",
+                TARGETS,
+                "OutputType=Library",
+                true,
+            ),
+            ("IsTrimmable=true", TARGETS, "TargetFramework=net8.0", true),
+            (
+                "IsTrimmable=true",
+                TARGETS,
+                "TargetPlatformVersion=10.0.19041.0",
+                true,
+            ),
+            (
+                "IsTrimmable=true",
+                "App.csproj.user",
+                "SelfContained=true",
+                true,
+            ),
+            // In time.
+            (
+                "IsTrimmable=true",
+                PROPS,
+                "PublishSelfContained=true",
+                false,
+            ),
+            ("", TARGETS, "IsTrimmable=true;Version=2", false),
+        ] {
+            let body = elements(&format!("TargetFramework=netstandard2.0;{own}"));
+            let shared = elements(shared);
+            let text = format!("<Project><PropertyGroup>{shared}</PropertyGroup></Project>");
+            let rows = of_sdk_with("Microsoft.NET.Sdk", &body, &[(path, &text)]);
+            let noted = rows.first().is_some_and(|r| r == "!");
+            assert_eq!(noted, want, "{own} {path} {shared} {rows:?}");
+            // And no row is certain.
+            let open = rows.iter().skip(1).all(|r| r.ends_with(" ?"));
+            assert!(!want || open, "{own} {path} {shared} {rows:?}");
+        }
+        // The place counts, also in one file.
+        for (first, last, want) in [(true, false, false), (false, true, true)] {
+            let set = |on: bool| match on {
+                true => "<PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>",
+                false => "",
+            };
+            let text = format!(
+                "<Project><Import Project=\"Sdk.props\" Sdk=\"Microsoft.NET.Sdk\"/><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>{}<Import Project=\"Sdk.targets\" Sdk=\"Microsoft.NET.Sdk\"/>{}</Project>",
+                set(first),
+                set(last)
+            );
+            assert_eq!(
+                read(&[("App.csproj", &text)], "App.csproj").1,
+                want,
+                "{text}"
+            );
+        }
+    }
+
+    /// The Windows SDK is that of the target framework.
+    #[test]
+    fn the_windows_sdk_is_named_by_the_target_framework() {
+        const SURE: &[&str] = &["microsoft.windows.sdk.net.ref -"];
+        const OPEN: &[&str] = &["microsoft.windows.sdk.net.ref - ?"];
+        for (body, want) in [
+            ("TargetFramework=net8.0-windows10.0.19041.0", SURE),
+            ("TargetFramework=net80-windows10.0.19041.0", SURE),
+            ("TargetFramework=net10.0-Windows10.0.22621", SURE),
+            ("TargetFramework=net6.0-windows10.0.17763.0", SURE),
+            // Without that it is that of Windows 7, whatever else is set.
+            ("TargetFramework=net8.0-windows", &[]),
+            ("TargetFramework=net8.0-windows7.0", &[]),
+            (
+                "TargetFramework=net8.0-windows;TargetPlatformVersion=10",
+                &[],
+            ),
+            (
+                "TargetFramework=net8.0-windows;TargetPlatformVersion=10.0.19041.0",
+                &[],
+            ),
+            (
+                "TargetFramework=net8.0;TargetPlatformVersion=10.0.19041.0",
+                &[],
+            ),
+            (
+                "TargetFramework=netstandard2.1;TargetPlatformIdentifier=Windows",
+                &[],
+            ),
+            // Not every SDK knows the version.
+            ("TargetFramework=net8.0-windows10.0", OPEN),
+            ("TargetFramework=net8.0-windows10.0.26100.1", OPEN),
+            ("TargetFramework=net8.0-windows10.0.99999.0", OPEN),
+            (
+                "TargetFramework=net8.0-windows10.0.19041.0;DisableImplicitFrameworkReferences=true",
+                OPEN,
+            ),
+            (
+                "TargetFramework=net8.0-windows10.0.19041.0;IncludeWindowsSDKRefFrameworkReferences=false",
+                OPEN,
+            ),
+            (
+                "TargetFramework=net8.0;TargetPlatformIdentifier=Windows;TargetPlatformVersion=10.0.19041.0",
+                OPEN,
+            ),
+            (
+                "TargetFramework=net8.0-windows;WindowsSdkPackageVersion=10.0.19041.31",
+                &["microsoft.windows.sdk.net.ref 10.0.19041.31 ?"],
+            ),
+            (
+                "TargetFramework=net8.0-windows10.0.19041.0;WindowsSdkPackageVersion=10.0.19041.31",
+                &["microsoft.windows.sdk.net.ref 10.0.19041.31"],
+            ),
+        ] {
+            let body = elements(body);
+            assert_eq!(of_sdk_with("Microsoft.NET.Sdk", &body, &[]), want, "{body}");
+        }
+    }
+
+    /// A program for the browser is trimmed unless it says otherwise, and has
+    /// another runtime with some properties.
+    #[test]
+    fn the_packages_of_a_program_for_the_browser() {
+        const TRIM: &str = "microsoft.net.illink.tasks -";
+        const PACK: &str = "microsoft.net.sdk.webassembly.pack -";
+        const RUN: &str = "microsoft.netcore.app.runtime.mono.browser-wasm -";
+        const PACK_OPEN: &str = "microsoft.net.sdk.webassembly.pack - ?";
+        const RUN_OPEN: &str = "microsoft.netcore.app.runtime.mono.browser-wasm - ?";
+        const RELOAD: &str = "microsoft.dotnet.hotreload.webassembly.browser - ?";
+        const FIVE: &str = "microsoft.netcore.app.runtime.browser-wasm - ?";
+        const OLD: [&str; 2] = [
+            "microsoft.net.illink.analyzers - ?",
+            "microsoft.net.illink.tasks - ?",
+        ];
+        for (body, want) in [
+            ("net8.0", &[TRIM, PACK, RUN][..]),
+            ("net8.0;PublishTrimmed=true", &[TRIM, PACK, RUN]),
+            ("net8.0;PublishTrimmed=false", &[PACK, RUN]),
+            (
+                "net8.0;PublishTrimmed=false;IsTrimmable=true",
+                &[TRIM, PACK, RUN],
+            ),
+            ("net8.0;WasmEnableThreads=false", &[TRIM, PACK, RUN]),
+            (
+                "net8.0;WasmEnableThreads=true",
+                &["!", TRIM, PACK_OPEN, RUN_OPEN],
+            ),
+            (
+                "net9.0;UseMonoRuntime=false",
+                &["!", TRIM, PACK_OPEN, RUN_OPEN],
+            ),
+            (
+                "net9.0;RuntimeIdentifier=linux-x64",
+                &["!", TRIM, PACK_OPEN, RUN_OPEN],
+            ),
+            (
+                "net8.0;WasmEnableHotReload=true",
+                &[RELOAD, TRIM, PACK, RUN],
+            ),
+            ("net10.0", &[RELOAD, TRIM, PACK, RUN]),
+            ("net10.0;WasmEnableHotReload=false", &[TRIM, PACK, RUN]),
+            (
+                "net8.0;DisableImplicitFrameworkReferences=true",
+                &["microsoft.net.illink.tasks - ?", PACK_OPEN, RUN_OPEN],
+            ),
+            ("net6.0", &[OLD[0], OLD[1], PACK_OPEN, RUN_OPEN]),
+            // One runtime for all, and no package of the tools.
+            ("net5.0", &[OLD[0], OLD[1], FIVE]),
+            ("net5.0;PublishTrimmed=false", &[FIVE]),
+        ] {
+            let body = elements(&format!("TargetFramework={body}"));
+            for sdk in [
+                "Microsoft.NET.Sdk.BlazorWebAssembly",
+                "Microsoft.NET.Sdk.WebAssembly",
+            ] {
+                assert_eq!(of_sdk_with(sdk, &body, &[]), want, "{sdk} {body}");
+            }
+        }
+    }
+
+    /// A list, a switch or a project SDK that is not known in full leaves the
+    /// packages of the SDK open.
+    #[test]
+    fn a_package_of_the_sdk_is_certain_only_where_all_is_known() {
+        const SDK: &str = "Microsoft.NET.Sdk";
+        const REFS: &str = "microsoft.netframework.referenceassemblies - ?";
+        const STD: &str = "netstandard.library -";
+        const STD_OPEN: &str = "netstandard.library - ?";
+        const IF: &str = "Condition=\"'$(Configuration)' == 'Release'\"";
+        for (sdk, body, want) in [
+            // A list of frameworks, or a part of it, under a condition.
+            (
+                SDK,
+                format!(
+                    "<TargetFrameworks>netstandard2.0</TargetFrameworks><TargetFrameworks {IF}>netstandard1.6</TargetFrameworks>"
+                ),
+                &[STD_OPEN][..],
+            ),
+            (
+                SDK,
+                format!(
+                    "<TargetFramework>netstandard2.0</TargetFramework><TargetFramework {IF}>net8.0</TargetFramework>"
+                ),
+                &[STD_OPEN],
+            ),
+            (
+                SDK,
+                format!(
+                    "<TargetFramework>net8.0</TargetFramework><TargetFrameworks {IF}>net8.0;net48</TargetFrameworks>"
+                ),
+                &[REFS],
+            ),
+            (
+                SDK,
+                "<TargetFrameworks>netstandard2.0;$(More)</TargetFrameworks>".to_string(),
+                &[STD],
+            ),
+            (
+                SDK,
+                "<TargetFrameworks>netstandard2.0;$(More)x</TargetFrameworks>".into(),
+                &[STD_OPEN],
+            ),
+            (
+                SDK,
+                "<TargetFrameworks>netstandard2.0;$(RuntimeIdentifier)</TargetFrameworks>".into(),
+                &["!", STD_OPEN],
+            ),
+            // The framework is taken away for certain, or not.
+            (
+                SDK,
+                format!(
+                    "{}<DisableImplicitFrameworkReferences {IF}>true</DisableImplicitFrameworkReferences>",
+                    elements("TargetFramework=netstandard2.0")
+                ),
+                &[STD_OPEN],
+            ),
+            (
+                SDK,
+                format!(
+                    "{}<DisableImplicitFrameworkReferences {IF}>true</DisableImplicitFrameworkReferences>",
+                    elements("TargetFramework=net8.0;IsTrimmable=true")
+                ),
+                &["microsoft.net.illink.tasks - ?"],
+            ),
+            // Kits that add packages of their own.
+            (SDK, elements("TargetFramework=net8.0;UseMaui=true"), &["!"]),
+            (
+                SDK,
+                elements("TargetFramework=net8.0;UseMauiCore=true"),
+                &["!"],
+            ),
+            (
+                SDK,
+                elements("TargetFramework=net8.0;UseMauiEssentials=true"),
+                &["!"],
+            ),
+            (
+                SDK,
+                elements("TargetFramework=net8.0;IsAspireHost=true"),
+                &["!"],
+            ),
+            (
+                SDK,
+                elements("TargetFramework=net8.0;UseMauiEssentials=false"),
+                &[],
+            ),
+            (
+                SDK,
+                elements("TargetFramework=net8.0;PublishProfileFullPath=eng/a.pubxml"),
+                &["!"],
+            ),
+            // Project SDKs that add packages, and some that do not.
+            (
+                "Microsoft.DotNet.Arcade.Sdk/1.0.0",
+                elements("TargetFramework=net8.0"),
+                &["!", "microsoft.dotnet.arcade.sdk 1.0.0"],
+            ),
+            (
+                "Aspire.AppHost.Sdk/9.0.0",
+                elements("TargetFramework=net8.0"),
+                &["!", "aspire.apphost.sdk 9.0.0"],
+            ),
+            (
+                "Microsoft.Build.CentralPackageVersions/2.1.3",
+                elements("TargetFramework=net8.0"),
+                &["!", "microsoft.build.centralpackageversions 2.1.3"],
+            ),
+            (
+                "Microsoft.Build.Traversal/4.1.82",
+                String::new(),
+                &["microsoft.build.traversal 4.1.82"],
+            ),
+        ] {
+            assert_eq!(of_sdk_with(sdk, &body, &[]), want, "{sdk} {body}");
+        }
+        // A shared file switches the framework off, and the project gives the
+        // property no value.
+        let shared = "<Project><PropertyGroup><DisableImplicitFrameworkReferences>true</DisableImplicitFrameworkReferences></PropertyGroup></Project>";
+        let shared = [("Directory.Build.props", shared)];
+        for (own, want) in [
+            ("", &[][..]),
+            ("<DisableImplicitFrameworkReferences/>", &[STD]),
+            (
+                "<DisableImplicitFrameworkReferences>false</DisableImplicitFrameworkReferences>",
+                &[STD],
+            ),
+        ] {
+            let body = format!("{}{own}", elements("TargetFramework=netstandard2.0"));
+            assert_eq!(of_sdk_with(SDK, &body, &shared), want, "{body}");
+        }
+    }
+
+    /// `Microsoft.Build.CentralPackageVersions` takes packages from a
+    /// `Packages.props`: the project says that it does.
+    #[test]
+    fn the_packages_of_central_package_versions_are_noted() {
+        let all = "<Project><ItemGroup><GlobalPackageReference Include=\"Tool\" Version=\"1\"/></ItemGroup></Project>";
+        let project = |more: &str| {
+            format!(
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>{more}</Project>"
+            )
+        };
+        let element = "<Sdk Name=\"Microsoft.Build.CentralPackageVersions\" Version=\"2.1.3\"/>";
+        let own = project(element);
+        assert!(
+            read(
+                &[("Packages.props", all), ("App.csproj", &own)],
+                "App.csproj"
+            )
+            .1
+        );
+        // By a file for all projects of a folder.
+        let shared = format!("<Project>{element}</Project>");
+        let files = [
+            ("Packages.props", all),
+            ("Directory.Build.targets", shared.as_str()),
+            ("App.csproj", &project("")),
+        ];
+        assert!(read(&files, "App.csproj").1);
+    }
+
+    /// A `Directory.Build.rsp` gives every project below it properties, if it
+    /// has any.
+    #[test]
+    fn a_file_of_options_that_sets_a_property_is_noted() {
+        let project = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>netstandard2.0</TargetFramework></PropertyGroup></Project>";
+        for (path, text, want) in [
+            ("Directory.Build.rsp", "-p:IsTrimmable=true", true),
+            ("a/Directory.Build.rsp", "/nologo\n/P:X=1\n", true),
+            ("directory.build.RSP", "--property:X=1", true),
+            ("Directory.Build.rsp", "-m \"-property:X=1\"", true),
+            ("Directory.Build.rsp", "@other.rsp", true),
+            ("Directory.Build.rsp", "", false),
+            (
+                "Directory.Build.rsp",
+                "# -p:X=1\n-m\n-nr:false\n-v:m",
+                false,
+            ),
+            ("Directory.Build.rsp", "-warnaserror:p", false),
+            ("b/Directory.Build.rsp", "-p:X=1", false),
+            ("other.rsp", "-p:X=1", false),
+        ] {
+            let files = [(path, text), ("a/App.csproj", project)];
+            let files: Vec<(&str, &str)> = files
+                .into_iter()
+                .filter(|(p, _)| *p != "other.rsp")
+                .collect();
+            let (rows, hides) = read(&files, "a/App.csproj");
+            assert_eq!(hides, want, "{path} {text}");
+            let row = if want {
+                "netstandard.library - ?"
+            } else {
+                "netstandard.library -"
+            };
+            assert_eq!(rows, [row], "{path} {text}");
+        }
+        // The nearest one counts.
+        let files = [
+            ("Directory.Build.rsp", "-p:X=1"),
+            ("a/Directory.Build.rsp", "-m"),
+            ("a/App.csproj", project),
+        ];
+        assert!(!read(&files, "a/App.csproj").1);
+        // One that is not read can have any.
+        let out = with_unread(&[("a/App.csproj", project)], &["Directory.Build.rsp"], &[]);
+        assert!(hides(&out));
+        let out = with_unread(
+            &[("a/App.csproj", project)],
+            &["b/Directory.Build.rsp"],
+            &[],
+        );
+        assert!(!hides(&out));
+    }
+
+    /// `files`, beside those that are there and not given to the reader and
+    /// the symbolic links.
+    fn with_unread(files: &[(&str, &str)], unread: &[&str], links: &[&str]) -> ParseOutput {
+        let snapshot = snap();
+        let files: Vec<SourceFile> = files.iter().map(|(p, t)| file(p, t)).collect();
+        let [unread, symlinks] =
+            [unread, links].map(|all| all.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        PythonDotnetParser.parse(&ParseInput {
+            snapshot: &snapshot,
+            files: &files,
+            unread: &unread,
+            gitlinks: &[],
+            symlinks: &symlinks,
+            superproject_url: "",
+            limits: &Limits::DEFAULT,
+        })
+    }
+
+    /// An imported file that is a link: what it leads to is not read.
+    #[test]
+    fn an_import_of_a_link_is_noted() {
+        for import in ["eng/a.props", "ENG/A.props"] {
+            let text = format!(
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><Import Project=\"{import}\"/></Project>"
+            );
+            let files = [("App.csproj", text.as_str())];
+            // The file is a link, or its folder is, which hides the file.
+            for link in ["eng/a.props", "eng"] {
+                if link == "eng" && import != "eng/a.props" {
+                    continue;
+                }
+                let unread = [link].into_iter().filter(|l| *l != "eng");
+                let out = with_unread(&files, &unread.collect::<Vec<_>>(), &[link]);
+                let own = out
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.provenance.path == "App.csproj" && !d.message.contains("SDK"));
+                assert!(own && hides(&out), "{import} {link} {:?}", out.diagnostics);
+            }
+        }
+    }
+
     /// A project can take away or change a package of its framework, and one of
     /// its own goes before any that the SDK adds.
     #[test]
@@ -13487,34 +14213,203 @@ n = "2"
         );
     }
 
-    /// The SDK adds a package to a web project that has a component.
+    /// The SDK adds a package to a web project that has a component: one of its
+    /// folder that no rule leaves out, or one that an item names.
     #[test]
     fn a_component_of_aspnet_brings_its_package() {
+        const WEB: &str = "Microsoft.NET.Sdk.Web";
+        const BLAZOR: &str = "Microsoft.NET.Sdk.BlazorWebAssembly";
+        const YES: Option<bool> = Some(true);
+        const NO: Option<bool> = Some(false);
+        let content = |what: &str| format!("<ItemGroup><Content {what}/></ItemGroup>");
+        let linked = content("Include=\"../S/X.razor\"");
+        let set = |all: &str| format!("<PropertyGroup>{}</PropertyGroup>", elements(all));
+        for (sdk, tfm, at, razor, more, want) in [
+            (WEB, "net10.0", "a/", "a/C/X.razor", "", YES),
+            (WEB, "net11.0", "", "a/C/X.RAZOR", "", YES),
+            (WEB, "net9.0", "a/", "a/C/X.razor", "", NO),
+            (WEB, "net9.0;net10.0", "a/", "a/C/X.razor", "", None),
+            (WEB, "net10.0", "a/", "ab/X.razor", "", NO),
+            (WEB, "net10.0", "a/", "X.razor", "", NO),
+            (BLAZOR, "net10.0", "a/", "a/C/X.razor", "", YES),
+            ("Microsoft.NET.Sdk.Razor", "net10.0", "", "X.razor", "", NO),
+            ("Microsoft.NET.Sdk.Worker", "net10.0", "", "X.razor", "", NO),
+            // A folder with a dot is left out, a file is not.
+            (WEB, "net10.0", "a/", "a/.b/X.razor", "", NO),
+            (WEB, "net10.0", "a/", "a/C/.b/D/X.razor", "", NO),
+            (WEB, "net10.0", "a/", "a/C/.X.razor", "", YES),
+            (WEB, "net10.0", ".a/", ".a/C/X.razor", "", YES),
+            (WEB, "net10.0", "a/", "a/bin/X.razor", "", None),
+            (WEB, "net10.0", "a/", "a/Obj/X.razor", "", None),
+            (WEB, "net10.0", "a/", "a/C/node_modules/b/X.razor", "", None),
+            // Items and properties choose among them.
+            (WEB, "net10.0", "a/", "S/X.razor", &linked, None),
+            (WEB, "net9.0", "a/", "S/X.razor", &linked, NO),
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "S/X.razor",
+                &content("Include=\"..\\S\\**\""),
+                None,
+            ),
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "S/X.razor",
+                &content("Include=\"$(S)\""),
+                None,
+            ),
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "S/X.razor",
+                &content("Include=\"../S/*.json\""),
+                NO,
+            ),
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "a/X.razor",
+                &content("Include=\"../S/x.json\""),
+                YES,
+            ),
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "a/X.razor",
+                &content("Remove=\"X.razor\""),
+                None,
+            ),
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "a/X.razor",
+                &content("Remove=\"a.json;**\""),
+                None,
+            ),
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "a/X.razor",
+                &content("Update=\"X.razor\""),
+                YES,
+            ),
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "a/X.razor",
+                &set("EnableDefaultItems=false"),
+                None,
+            ),
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "a/X.razor",
+                &set("EnableDefaultContentItems=false"),
+                None,
+            ),
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "a/X.razor",
+                &set("DefaultItemExcludes=**"),
+                None,
+            ),
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "a/X.razor",
+                &set("RequiresAspNetWebAssets=false"),
+                NO,
+            ),
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "b/X.razor",
+                &set("RequiresAspNetWebAssets=true"),
+                YES,
+            ),
+            (
+                "Microsoft.NET.Sdk",
+                "net10.0",
+                "a/",
+                "b/X.razor",
+                &set("RequiresAspNetWebAssets=true"),
+                YES,
+            ),
+        ] {
+            let project = format!("{at}A.csproj");
+            let text = format!(
+                "<Project Sdk=\"{sdk}\"><PropertyGroup><TargetFrameworks>{tfm}</TargetFrameworks></PropertyGroup>{more}</Project>"
+            );
+            let out = with_unread(&[(&project, &text)], &[razor], &[]);
+            let mut rows = out.dependencies.iter();
+            let name = "microsoft.aspnetcore.app.internal.assets";
+            let row = rows.find(|d| d.coordinate.name == name);
+            let open = |d: &Dependency| {
+                d.constraint.as_ref().is_some_and(|c| !c.parsed)
+                    || out.diagnostics.iter().any(|n| {
+                        n.message.contains(&d.raw_name) && n.message.contains("needs evaluation")
+                    })
+            };
+            let got = match row {
+                None => NO,
+                Some(d) if open(d) => None,
+                Some(_) => YES,
+            };
+            assert_eq!(got, want, "{sdk} {tfm} {project} {razor} {more}");
+            assert!(!hides(&out), "{razor} {more}");
+        }
+        // A folder that is a link can have one.
+        let text = "<Project Sdk=\"Microsoft.NET.Sdk.Web\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>";
+        for (link, rows) in [("a/C", 1), ("b", 0), ("a/.b/C", 0)] {
+            let out = with_unread(&[("a/A.csproj", text)], &[], &[link]);
+            assert_eq!(out.dependencies.len(), rows, "{link}");
+        }
+    }
+
+    /// Many components that are left out are looked at for the cost of each.
+    #[test]
+    fn many_components_that_are_left_out_are_counted() {
+        let text = "<Project Sdk=\"Microsoft.NET.Sdk.Web\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>";
+        let razor: Vec<String> = (0..3_000).map(|i| format!("obj/X{i}.razor")).collect();
+        let mut files = vec![file("A.csproj", text)];
+        files.extend((0..200).map(|i| file(&format!("B{i}.csproj"), text)));
         let snapshot = snap();
-        let text = |tfm: &str| {
-            format!(
-                "<Project Sdk=\"Microsoft.NET.Sdk.Web\"><PropertyGroup><TargetFramework>{tfm}</TargetFramework></PropertyGroup></Project>"
-            )
+        let limits = Limits {
+            max_steps: 200_000,
+            ..Limits::DEFAULT
         };
-        let count = |path: &str, tfm: &str, razor: &str| {
-            let files = [file(path, &text(tfm))];
-            let out = PythonDotnetParser.parse(&ParseInput {
+        let mut out = None;
+        let steps = crate::work::steps_of(|| {
+            out = Some(PythonDotnetParser.parse(&ParseInput {
                 snapshot: &snapshot,
                 files: &files,
-                unread: &[razor.to_string()],
+                unread: &razor,
                 gitlinks: &[],
                 symlinks: &[],
                 superproject_url: "",
-                limits: &Limits::DEFAULT,
-            });
-            assert!(!hides(&out));
-            out.dependencies.len()
-        };
-        assert_eq!(count("a/A.csproj", "net10.0", "a/C/X.razor"), 1);
-        assert_eq!(count("A.csproj", "net10.0", "a/C/X.RAZOR"), 1);
-        assert_eq!(count("a/A.csproj", "net9.0", "a/C/X.razor"), 0);
-        assert_eq!(count("a/A.csproj", "net10.0", "ab/X.razor"), 0);
-        assert_eq!(count("a/A.csproj", "net10.0", "X.razor"), 0);
+                limits: &limits,
+            }));
+        });
+        assert!(steps < 300_000, "{steps}");
+        // Each has the row that is not certain, or the note on the work.
+        let out = out.unwrap();
+        let noted = out.diagnostics.iter();
+        let noted = noted.filter(|d| d.message == not_in_full::WORK).count();
+        assert!(noted > 0 && out.dependencies.len() + noted >= 201);
     }
 
     /// With `TargetFrameworks`, a build has one of them as `TargetFramework`,

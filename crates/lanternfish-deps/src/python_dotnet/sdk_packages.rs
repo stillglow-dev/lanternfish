@@ -1,10 +1,12 @@
 //! The packages that the .NET SDK adds to a project which does not name them.
 //!
 //! What is here was read in the targets of the SDK and compared with the
-//! `project.assets.json` that `dotnet restore` writes (SDK 10.0.1xx, projects
-//! for .NET Core 2.1 to .NET 10, .NET Standard and .NET Framework). A package
-//! whose name is certain has a row; its version is that of the SDK in use. For
-//! others the project has a note ([`not_in_full::OF_SDK`]).
+//! `project.assets.json` that `dotnet restore` writes (SDK 8.0.4xx, 9.0.3xx,
+//! 10.0.1xx, 10.0.4xx and 11.0.1xx, projects for .NET Core 1.1 to .NET 11, .NET
+//! Standard and .NET Framework). A package whose name is certain with each of
+//! them has a row; its version is that of the SDK in use. Where the SDK
+//! decides, or a name is not known, the row is not certain or the project has a
+//! note ([`not_in_full::OF_SDK`]).
 //!
 //! The reference assemblies of a framework (`Microsoft.NETCore.App.Ref`) and
 //! the host of the machine that builds (`Microsoft.NETCore.App.Host.*`) are
@@ -13,10 +15,10 @@
 
 use super::*;
 
-/// The SDKs in packages that add no package. Any other may.
+/// The SDKs in packages that add no package. Any other may:
+/// `Microsoft.Build.CentralPackageVersions` takes them from a `Packages.props`.
 const ADD_NOTHING: &[&str] = &[
     "Microsoft.Build.Artifacts",
-    "Microsoft.Build.CentralPackageVersions",
     "Microsoft.Build.CopyOnWrite",
     "Microsoft.Build.NoTargets",
     "Microsoft.Build.RunVSTest",
@@ -30,6 +32,36 @@ pub(super) fn may_add(name: &str) -> bool {
     !ADD_NOTHING.iter().any(|s| s.eq_ignore_ascii_case(name))
 }
 
+/// Whether the SDK takes the value that the property has at the end of the
+/// project file. One from a `Directory.Build.targets` is too late for that, and
+/// in time for what the SDK does later: which packages come of it is not known.
+pub(super) fn counts_early(name: &str) -> bool {
+    matches!(
+        name,
+        "targetframework"
+            | "targetframeworks"
+            | "targetframeworkidentifier"
+            | "targetframeworkversion"
+            | "targetplatformidentifier"
+            | "targetplatformversion"
+            | "outputtype"
+            | "runtimeidentifier"
+            | "runtimeidentifiers"
+            | "publishruntimeidentifier"
+            | "usecurrentruntimeidentifier"
+            | "usedefaultpublishruntimeidentifier"
+            | "selfcontained"
+            | "publishselfcontained"
+            | "publishsinglefile"
+            | "publishtrimmed"
+            | "publishaot"
+            | "publishreadytorun"
+            | "isaotcompatible"
+            | "packastool"
+            | "istestproject"
+    )
+}
+
 /// The SDKs that a project names, by what they add.
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct Sdks {
@@ -38,6 +70,8 @@ pub(super) struct Sdks {
     web: bool,
     /// `Microsoft.NET.Sdk.BlazorWebAssembly` or `.WebAssembly`.
     wasm: bool,
+    /// Components of ASP.NET are content of the project.
+    razor: bool,
     /// It makes no package unless the project says so.
     unpacked: bool,
     /// A project is a program when it does not say what it is.
@@ -71,7 +105,8 @@ impl Sdks {
             );
         self.web |= of == Some(".web");
         self.wasm |= matches!(of, Some(".blazorwebassembly" | ".webassembly"));
-        self.unpacked |= self.web || of == Some(".worker");
+        self.razor |= self.web || of == Some(".blazorwebassembly");
+        self.unpacked |= self.razor || of == Some(".worker");
         self.exe |= self.web || self.wasm || of == Some(".worker");
     }
 }
@@ -84,14 +119,14 @@ enum Kind {
     Standard,
     /// .NET Framework.
     Framework,
-    /// One that only an SDK in a package knows (`uap10.0`).
+    /// One that only an SDK in a package knows (`uap10.0`), or none at all.
     Other,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
     kind: Kind,
-    version: (u32, u32),
+    version: (u32, u32, u32),
     /// `windows10.0.19041.0` in `net8.0-windows10.0.19041.0`.
     platform: String,
 }
@@ -100,7 +135,7 @@ impl Target {
     /// `name` is lowercased.
     fn of(name: &str) -> Self {
         let (base, platform) = name.split_once('-').unwrap_or((name, ""));
-        let (kind, version) = Self::kind_of(base).unwrap_or((Kind::Other, (0, 0)));
+        let (kind, version) = Self::kind_of(base).unwrap_or((Kind::Other, (0, 0, 0)));
         Target {
             kind,
             version,
@@ -108,10 +143,18 @@ impl Target {
         }
     }
 
-    fn kind_of(base: &str) -> Option<(Kind, (u32, u32))> {
+    fn kind_of(base: &str) -> Option<(Kind, (u32, u32, u32))> {
+        // As NuGet reads it: without a dot each digit is a number of its own,
+        // so `net472` is 4.7.2, `netstandard20` is 2.0, `net80` is 8.0, and
+        // `net10` is .NET Framework 1.0.
         let number = |v: &str| {
-            let mut parts = v.split('.').map(|p| p.parse::<u32>().ok());
-            Some((parts.next()??, parts.next().unwrap_or(Some(0))?))
+            let all: Option<Vec<u32>> = match v.contains('.') {
+                true => v.split('.').map(|p| p.parse().ok()).collect(),
+                false => v.chars().map(|c| c.to_digit(10)).collect(),
+            };
+            let all = all.filter(|all| all.len() <= 4)?;
+            let at = |i: usize| all.get(i).copied().unwrap_or(0);
+            Some((*all.first()?, at(1), at(2)))
         };
         if let Some(v) = base.strip_prefix("netstandard") {
             return Some((Kind::Standard, number(v)?));
@@ -119,22 +162,47 @@ impl Target {
         if let Some(v) = base.strip_prefix("netcoreapp") {
             return Some((Kind::Core, number(v)?));
         }
-        let v = base.strip_prefix("net")?;
-        let (major, minor) = number(v)?;
-        // `net48`, `net4.8` and `net35`; `net5` is `net5.0`, and `net10` is
-        // .NET Framework 1.0.
-        let core = match v.contains('.') {
-            true => major >= 5,
-            false => (5..10).contains(&major),
+        let version = number(base.strip_prefix("net")?)?;
+        let kind = match version.0 {
+            5.. => Kind::Core,
+            _ => Kind::Framework,
         };
-        Some(match core {
-            true => (Kind::Core, (major, minor)),
-            false => (Kind::Framework, (major, minor)),
-        })
+        Some((kind, version))
     }
 
     fn core(&self, from: u32) -> bool {
         self.kind == Kind::Core && self.version.0 >= from
+    }
+
+    /// The version of Windows that it names, if it is for Windows.
+    fn windows(&self) -> Option<&str> {
+        let version = self.platform.strip_prefix("windows")?;
+        self.core(5).then_some(version)
+    }
+
+    /// Whether it uses the Windows SDK: `Some(true)` for a version that every
+    /// .NET SDK knows. `TargetPlatformVersion` does not count beside it.
+    fn windows_sdk(&self) -> Option<bool> {
+        const KNOWN: [&str; 7] = [
+            "17763", "18362", "19041", "20348", "22000", "22621", "26100",
+        ];
+        let version = self.windows()?;
+        let build = version.strip_prefix("10.0.");
+        let build = build.map(|b| b.strip_suffix(".0").unwrap_or(b));
+        if build.is_some_and(|b| KNOWN.contains(&b)) {
+            return Some(true);
+        }
+        let old = version.is_empty() || matches!(version, "7.0" | "8.0");
+        (!old).then_some(false)
+    }
+
+    /// Whether F# gives it `System.ValueTuple`: it has no tuples of its own.
+    fn without_tuples(&self) -> bool {
+        match self.kind {
+            Kind::Framework => self.version >= (4, 0, 0) && self.version <= (4, 7, 0),
+            Kind::Core | Kind::Standard => self.version < (2, 0, 0),
+            Kind::Other => false,
+        }
     }
 }
 
@@ -193,18 +261,21 @@ impl<'f> Eval<'f> {
             let all = std::iter::once(&p.value).chain(&p.alts);
             texts.extend(all.map(|v| v.to_ascii_lowercase()));
         }
-        if texts.iter().all(|t| t.trim().is_empty())
-            && let Some(kind) = self.prop("targetframeworkidentifier")
-        {
-            let version = self.prop("targetframeworkversion");
-            let version = version.map_or("", |p| p.value.trim());
-            let kind = kind.value.trim().to_ascii_lowercase();
-            let short = match kind.trim_start_matches('.') {
-                "netframework" => "net",
-                "netcoreapp" if version.trim_start_matches(['v', 'V']) >= "5" => "net",
-                other => other,
-            };
-            texts.push(format!("{short}{}", version.trim_start_matches(['v', 'V'])));
+        // Beside `TargetFramework` it can make another framework of it.
+        let long = ["targetframeworkidentifier", "targetframeworkversion"];
+        let [kind, version] = long.map(|n| self.given(cx, n));
+        match (kind.as_slice(), version.as_slice()) {
+            ([], []) => {}
+            ([kind], [version]) if texts.iter().all(|t| t.trim().is_empty()) => {
+                let kind = kind.to_ascii_lowercase();
+                let version = version.trim_start_matches(['v', 'V']);
+                let short = match kind.trim_start_matches('.') {
+                    "netframework" => "net",
+                    other => other,
+                };
+                texts.push(format!("{short}{version}"));
+            }
+            _ => out.unknown = true,
         }
         // Only the command line can give a build one of these. Beside others it
         // is one more; alone it has to be set.
@@ -223,7 +294,9 @@ impl<'f> Eval<'f> {
                 } else if is_computed(name) {
                     out.unknown = true;
                 } else if seen.insert(name) {
-                    out.all.push(Target::of(name));
+                    let target = Target::of(name);
+                    out.unknown |= target.kind == Kind::Other;
+                    out.all.push(target);
                 }
             }
         }
@@ -269,6 +342,21 @@ impl<'f> Eval<'f> {
         }
     }
 
+    /// Whether the property `name` may have a value.
+    fn gives(&self, cx: &NetCx<'f>, name: &str) -> bool {
+        !self.given(cx, name).is_empty()
+    }
+
+    /// Whether the switch `name` is on, or may be.
+    fn may(&self, name: &str) -> bool {
+        self.on(name) != Some(false)
+    }
+
+    /// Whether one of the target frameworks has no tuples of its own.
+    pub(super) fn without_tuples(&self, cx: &NetCx<'f>) -> bool {
+        self.targets(cx).any(Target::without_tuples).is_some()
+    }
+
     /// The package of the SDK that stands for .NET Standard or for .NET Core.
     /// These stand before the items of the project, which can change them.
     pub(super) fn take_framework(&mut self, cx: &NetCx<'f>) {
@@ -284,13 +372,13 @@ impl<'f> Eval<'f> {
             (
                 "NETStandard.Library",
                 Kind::Standard,
-                (2, 1),
+                (2, 1, 0),
                 "netstandardimplicitpackageversion",
             ),
             (
                 "Microsoft.NETCore.App",
                 Kind::Core,
-                (3, 0),
+                (3, 0, 0),
                 "runtimeframeworkversion",
             ),
         ] {
@@ -299,10 +387,10 @@ impl<'f> Eval<'f> {
                 continue;
             };
             let version = self.given(cx, version);
-            let sure = sure && off.is_some() && !self.blind;
+            let sure = sure && off.is_some() && !self.blind && !self.late;
             // A package that is made for 1.x depends on it.
             let mut all = targets.all.iter().filter(|t| has(t));
-            let private = all.all(|t| t.version >= (2, 0));
+            let private = all.all(|t| t.version >= (2, 0, 0));
             self.add_implicit(name, version, sure, private);
         }
     }
@@ -325,25 +413,33 @@ impl<'f> Eval<'f> {
             return;
         }
         let targets = self.targets(cx);
-        let sure = !self.blind;
-        let mut unnamed = targets.unknown;
+        // Without its framework a project has less of what follows.
+        let usual = self.on("disableimplicitframeworkreferences") == Some(false);
+        let sure = !self.blind && usual && !self.late;
+        let mut unnamed = targets.unknown || self.late;
 
         // The analyzers and tools for trimming, single files and AOT.
         let aot = self.on("publishaot");
-        let single = match self.given(cx, "enablesinglefileanalyzer").is_empty() {
-            true => self.on("publishsinglefile"),
-            false => self.on("enablesinglefileanalyzer"),
+        let single = match self.gives(cx, "enablesinglefileanalyzer") {
+            true => self.on("enablesinglefileanalyzer"),
+            false => self.on("publishsinglefile"),
         };
         let names = [
             "isaotcompatible",
             "enableaotanalyzer",
-            "publishtrimmed",
             "istrimmable",
             "enabletrimanalyzer",
         ];
-        let wasm = Some(self.sdks.wasm);
-        let trims = or(names.map(|n| self.on(n)).into_iter().chain([aot, single]));
-        let trims = or([self.switch("_requiresillinkpack", trims), wasm]);
+        let trimmed = match self.sdks.wasm {
+            // For the browser that is the default.
+            true => self.switch("publishtrimmed", Some(true)),
+            false => self.on("publishtrimmed"),
+        };
+        let trims = or(names
+            .map(|n| self.on(n))
+            .into_iter()
+            .chain([aot, single, trimmed]));
+        let trims = self.switch("_requiresillinkpack", trims);
         let old = |t: &Target| t.core(3) && !t.core(8);
         if trims != Some(false) {
             if let Some(all) = targets.any(|t| t.core(3)) {
@@ -365,8 +461,19 @@ impl<'f> Eval<'f> {
         }
 
         if self.sdks.wasm {
+            // Each of these can give it another runtime, whose name is not
+            // known here.
+            let other = [
+                "usecurrentruntimeidentifier",
+                "usemonoruntime",
+                "runtimeidentifier",
+                "runtimeidentifiers",
+                "selfcontained",
+            ];
+            let other = other.iter().any(|n| self.gives(cx, n)) || self.may("wasmenablethreads");
+            unnamed |= other;
             if let Some(all) = targets.any(|t| t.core(6)) {
-                let sure = sure && all && targets.any(old).is_none();
+                let sure = sure && !other && all && targets.any(old).is_none();
                 let name = "Microsoft.NET.Sdk.WebAssembly.Pack";
                 self.add_implicit(name, Vec::new(), sure, true);
                 let name = "Microsoft.NETCore.App.Runtime.Mono.browser-wasm";
@@ -376,15 +483,20 @@ impl<'f> Eval<'f> {
                 let name = "Microsoft.NETCore.App.Runtime.browser-wasm";
                 self.add_download(name, Vec::new(), false);
             }
-            let reload = self.switch("wasmenablehotreload", None);
-            if reload != Some(false) && targets.any(|t| t.core(10)).is_some() {
-                // The default is that of the configuration.
+            // The default is that of the configuration, for .NET 10 and later.
+            let reload = self.switch("wasmenablehotreload", Some(false));
+            let from = if reload == Some(false) { 10 } else { 5 };
+            let off = self.gives(cx, "wasmenablehotreload") && reload == Some(false);
+            if !off && targets.any(|t| t.core(from)).is_some() {
                 let name = "Microsoft.DotNet.HotReload.WebAssembly.Browser";
                 self.add_implicit(name, Vec::new(), false, false);
             }
         }
-        let razor = self.sdks.web && cx.has_razor(&self.dir);
-        let assets = self.switch("requiresaspnetwebassets", Some(razor));
+        let razor = match self.sdks.razor {
+            true => self.razor(cx),
+            false => Some(false),
+        };
+        let assets = self.switch("requiresaspnetwebassets", razor);
         if assets != Some(false)
             && let Some(all) = targets.any(|t| t.core(10))
         {
@@ -399,15 +511,18 @@ impl<'f> Eval<'f> {
             let name = "Microsoft.NETFramework.ReferenceAssemblies";
             self.add_implicit(name, Vec::new(), false, true);
         }
-        let platform = self.given(cx, "targetplatformversion");
-        let ten = platform.iter().any(|v| v.starts_with("10"));
+        let version = self.given(cx, "windowssdkpackageversion");
+        let named = !version.is_empty();
+        // These can bring it to any project, or take it from one.
+        let other = self.gives(cx, "targetplatformidentifier")
+            || self.gives(cx, "includewindowssdkrefframeworkreferences");
         let windows = |t: &Target| {
-            let version = t.platform.strip_prefix("windows").filter(|_| t.core(5));
-            version.is_some_and(|v| v.starts_with("10") || (v.is_empty() && ten))
+            t.windows_sdk().is_some() || (named && t.windows().is_some()) || (other && t.core(5))
         };
         if let Some(all) = targets.any(windows) {
-            let version = self.given(cx, "windowssdkpackageversion");
-            self.add_download("Microsoft.Windows.SDK.NET.Ref", version, sure && all);
+            let known = targets.any(|t| t.windows_sdk() == Some(true)) == Some(true);
+            let sure = sure && all && known && !other;
+            self.add_download("Microsoft.Windows.SDK.NET.Ref", version, sure);
         }
         let hosted = self.on("buildwithnetframeworkhostedcompiler");
         let kinds = self.given(cx, "roslyncompilertype");
@@ -422,20 +537,8 @@ impl<'f> Eval<'f> {
 
         // Those with the name of a platform: the runtime, the compiler to
         // native code, the host of another machine.
-        let set = |name| !self.given(cx, name).is_empty();
-        let kinds = self.given(cx, "outputtype");
-        let exe = match kinds.is_empty() {
-            true => self.sdks.exe,
-            false => kinds.iter().any(|k| {
-                is_computed(k) || ["exe", "winexe"].contains(&k.to_ascii_lowercase().as_str())
-            }),
-        };
-        let packs = set("runtimeidentifiers")
-            || set("packastoolshimruntimeidentifiers")
-            || self.on("publishreadytorun") != Some(false)
-            || (exe && set("runtimeidentifier"))
-            || (exe && self.on("selfcontained") != Some(false));
-        unnamed |= packs && targets.any(|t| t.kind == Kind::Core).is_some();
+        unnamed |= targets.any(|t| t.kind == Kind::Core).is_some()
+            && self.for_platforms(cx, trims != Some(false));
         // The workload of a platform sets most of the above.
         let device = |t: &Target| {
             let without = ["windows", "browser"];
@@ -449,7 +552,7 @@ impl<'f> Eval<'f> {
             "usemauiessentials",
             "isaspirehost",
         ];
-        unnamed |= kits.iter().any(|n| self.on(n) != Some(false));
+        unnamed |= kits.iter().any(|n| self.may(n));
         // The SDK imports the profile, unless it is one of its own.
         let profiles = ["publishprofile", "publishprofilefullpath"];
         let own = |v: &String| {
@@ -466,6 +569,65 @@ impl<'f> Eval<'f> {
         }
     }
 
+    /// Whether a project for .NET Core may have packages for one platform.
+    /// SDK 10.0.4xx and 11 restore what a program needs to be published, for the
+    /// platform of the machine, and with a platform given also what a library
+    /// needs that may be `trimmed`. SDK 8, 9 and 10.0.1xx do not.
+    fn for_platforms(&self, cx: &NetCx<'f>, trimmed: bool) -> bool {
+        let lists = [
+            "runtimeidentifiers",
+            "packastoolshimruntimeidentifiers",
+            "publishruntimeidentifier",
+            "usedefaultpublishruntimeidentifier",
+        ];
+        if self.may("publishreadytorun") || lists.iter().any(|n| self.gives(cx, n)) {
+            return true;
+        }
+        let kinds = self.given(cx, "outputtype");
+        let exe = match kinds.is_empty() {
+            true => self.sdks.exe,
+            false => kinds.iter().any(|k| {
+                is_computed(k) || ["exe", "winexe"].contains(&k.to_ascii_lowercase().as_str())
+            }),
+        };
+        let exe = exe || self.may("_isexecutable");
+        let one = self.gives(cx, "runtimeidentifier") || self.may("usecurrentruntimeidentifier");
+        let whole = ["selfcontained", "publishselfcontained", "publishsinglefile"];
+        let whole = whole.iter().any(|n| self.may(n));
+        // For the browser trimming is the default, and the platform is known.
+        let trim = |on: bool| on && !self.sdks.wasm;
+        match exe {
+            true => one || whole || trim(self.may("publishtrimmed")),
+            false => one && (whole || trim(trimmed)),
+        }
+    }
+
+    /// Whether a web project has a component of ASP.NET, as far as the items
+    /// and properties that choose its files leave that known.
+    fn razor(&self, cx: &NetCx<'f>) -> Option<bool> {
+        let choose = [
+            "enabledefaultitems",
+            "enabledefaultcontentitems",
+            "defaultitemexcludes",
+            "defaultitemexcludesinprojectfolder",
+            "defaultexcludesinprojectfolder",
+            "baseoutputpath",
+            "baseintermediateoutputpath",
+            "outputpath",
+            "intermediateoutputpath",
+            "artifactspath",
+            "publishdir",
+        ];
+        let choose = || choose.iter().any(|n| self.gives(cx, n));
+        match cx.has_razor(&self.dir) {
+            Some(false) if !self.content => Some(false),
+            // Beside no component in the repository no item can add one.
+            Some(false) if cx.razor.is_empty() && cx.away.is_empty() => Some(false),
+            Some(true) if !self.content && !choose() => Some(true),
+            _ => None,
+        }
+    }
+
     /// The package that the one which is made is compared with.
     fn take_baseline(&mut self, cx: &NetCx<'f>, f: &'f SourceFile) {
         let test = self
@@ -474,7 +636,10 @@ impl<'f> Eval<'f> {
         let packable = self.switch("ispackable", test);
         let on = [
             self.on("enablepackagevalidation"),
-            packable,
+            // SDK 8 and 9 do not ask that.
+            packable.filter(|on| *on),
+            // The newer ones say that a tool is none.
+            (self.gives(cx, "ispackable") || !self.may("packastool")).then_some(true),
             self.on("disablepackagebaselinevalidation").map(|off| !off),
         ];
         let paths = self.props.get("packagevalidationbaselinepath");
