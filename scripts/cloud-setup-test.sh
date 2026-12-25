@@ -64,7 +64,7 @@ printf '#!/bin/sh\necho "rustc 1.0.0-test"\n' >"$TMP/sysroot/1.0.0-test/bin/rust
 chmod +x "$TMP/sysroot/1.0.0-test/bin/rustc"
 # The copy of rustup made for the user is what "cargo" runs there.
 stub rustup <<'EOS'
-exit 0
+echo "${AS_USER:+user: }rustup $*" >>"$T/rustup.log"
 EOS
 stub cargo <<'EOS'
 echo "cargo $*" >>"$T/cargo.log"
@@ -76,7 +76,7 @@ stub nproc <<'EOS'
 echo 1
 EOS
 stub apt-get <<'EOS'
-exit 0
+echo "apt-get $*" >>"$T/apt.log"
 EOS
 # For the full run, which links what it finds: a Mac's grep is not GNU's.
 stub rg <<'EOS'
@@ -113,16 +113,18 @@ EOS
 printf '#!/bin/sh\necho "ripgrep 1.0"\n' >"$TMP/tools.ok/rg"
 printf '#!/bin/sh\necho "grep (GNU grep) 1.0"\n' >"$TMP/tools.ok/ggrep"
 chmod +x "$TMP/tools.ok/rg" "$TMP/tools.ok/ggrep"
-cp "$HERE/cloud-setup.sh" "$TMP/repo/scripts/"
+cp "$HERE/cloud-setup.sh" "$HERE/gate.sh" "$TMP/repo/scripts/"
 echo '[workspace]' >"$TMP/repo/Cargo.toml"
 echo "echo made >>'$TMP/fixtures.log'" >"$TMP/repo/fixtures/make_fixtures.sh"
 git -C "$TMP/repo" init -q
 
+# HOME is one of its own, beside the stand-ins: the step leaves what lies below
+# HOME out of the user's PATH, and the caller's may be above $TMP, or unset.
 SCRIPT_ARGS=--test-user
 run() { # run [VAR=value ...]: the step's output, then its exit code
   (cd "$TMP/repo" && env -u SSL_CERT_FILE -u CARGO_HTTP_CAINFO -u GIT_SSL_CAINFO -u CURL_CA_BUNDLE \
     -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY -u http_proxy -u https_proxy -u all_proxy -u no_proxy \
-    PATH="$TMP/bin:$PATH" GIT_CONFIG_NOSYSTEM=1 LF_TEST_GIT_PREFIX="$PREFIX" LF_TEST_TOOL_DIR="$TMP/tools" "$@" \
+    HOME="$TMP/roothome" PATH="$TMP/bin:$PATH" GIT_CONFIG_NOSYSTEM=1 LF_TEST_GIT_PREFIX="$PREFIX" LF_TEST_TOOL_DIR="$TMP/tools" "$@" \
     bash scripts/cloud-setup.sh $SCRIPT_ARGS 2>&1; echo "exit $?")
 }
 reset() {
@@ -165,6 +167,8 @@ lacks "root: no warning" "$out" WARNING
 has "root: command names the user's git" "$out" "LANTERNFISH_GIT=$PREFIX/bin/git"
 is "root: git built and installed" yes "$(there "$PREFIX/libexec/helper")"
 is "root: toolchain copied" "rustc 1.0.0-test" "$("$TMP/home/.rustup/toolchains/1.0.0-test/bin/rustc" 2>&1)"
+is "root: the copy is the user's default toolchain, for a directory that pins none" 1 \
+  "$(grep -cx 'user: rustup default 1.0.0-test' "$TMP/rustup.log" 2>/dev/null)"
 is "root: fixtures made" 1 "$(lines fixtures.log)"
 is "root: nothing written into the user's HOME as root" "" "$(cat "$TMP/root-writes.log" 2>/dev/null)"
 made="$(lines make.log)"
@@ -309,20 +313,49 @@ has "full run: exits 0" "$out" "exit 0"
 has "full run: ends in the test-user step" "$out" "runuser -u lanternfish-test -- cargo "
 lacks "full run: no warning" "$out" WARNING
 
+# Every program of the caller's but ssh-keygen, which the gate's script tests need.
+mkdir "$TMP/no-ssh"
+while IFS= read -r d; do
+  [ -z "$d" ] || ln -s "$d"/* "$TMP/no-ssh/" 2>/dev/null
+done < <(printf '%s\n' "$PATH" | tr ':' '\n')
+rm -f "$TMP/no-ssh/ssh-keygen"
+reset
+out="$(run PATH="$TMP/bin:$TMP/no-ssh")"
+has "no ssh-keygen: exits 0" "$out" "exit 0"
+has "no ssh-keygen: installed" "$(cat "$TMP/apt.log" 2>/dev/null)" "install -y -qq openssh-client"
+stub ssh-keygen </dev/null
+reset
+out="$(run PATH="$TMP/bin:$TMP/no-ssh")"
+lacks "ssh-keygen is there: not installed again" "$(cat "$TMP/apt.log" 2>/dev/null)" "openssh-client"
+
 # Without cargo-nextest the setup installs the version the gate pins.
 reset
 pin="$(sed -n 's/^NEXTEST_PIN=//p' "$HERE/gate.sh")"
-cp "$HERE/gate.sh" "$TMP/repo/scripts/"
 mv "$TMP/bin/cargo-nextest" "$TMP/cargo-nextest.stub"
 no_nextest=""
 while IFS= read -r d; do
   [ -x "$d/cargo-nextest" ] || no_nextest="$no_nextest:$d"
 done < <(printf '%s\n' "$PATH" | tr ':' '\n')
 out="$(run PATH="$TMP/bin$no_nextest")"
-mv "$TMP/cargo-nextest.stub" "$TMP/bin/cargo-nextest"
 has "no cargo-nextest: exits 0" "$out" "exit 0"
 is "no cargo-nextest: installs the gate's pinned version" \
-  "cargo install --locked cargo-nextest --version $pin" "$(grep -F 'cargo install' "$TMP/cargo.log")"
+  "cargo install --locked --force cargo-nextest --version $pin" "$(grep -F 'cargo install' "$TMP/cargo.log")"
+
+# Another version is replaced, the pinned one is not.
+nextest_says() { # VERSION
+  printf '#!/bin/bash\necho "cargo-nextest %s (x 2026-01-01)"\n' "$1" >"$TMP/bin/cargo-nextest"
+  chmod 755 "$TMP/bin/cargo-nextest"
+}
+reset
+nextest_says "${pin}1"
+out="$(run)"
+is "another cargo-nextest: the pinned version is installed in its place" \
+  "cargo install --locked --force cargo-nextest --version $pin" "$(grep -F 'cargo install' "$TMP/cargo.log")"
+reset
+nextest_says "$pin"
+out="$(run)"
+lacks "the pinned cargo-nextest: not installed again" "$(cat "$TMP/cargo.log" 2>/dev/null)" "cargo install"
+mv "$TMP/cargo-nextest.stub" "$TMP/bin/cargo-nextest"
 
 [ "$FAILS" -eq 0 ] || { echo "cloud-setup-test: $FAILS failed"; exit 1; }
 echo "cloud-setup-test: all passed"

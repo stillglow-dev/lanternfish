@@ -28,7 +28,10 @@ unset $(git rev-parse --local-env-vars 2>/dev/null)
 GATE="$(cd "$(dirname "$0")" && pwd)/gate.sh"
 TMP="$(mktemp -d)" || exit 1
 [ -d "$TMP" ] || exit 1
-trap 'rm -rf "$TMP"' EXIT
+# Stopped, it ends its own runs and waits for them first: they write there. A
+# second signal does not cut that short.
+trap 'trap "" INT TERM HUP; kill $(jobs -p) 2>/dev/null || :; wait; rm -rf "$TMP"' EXIT
+trap 'trap "" INT TERM HUP; exit 143' INT TERM HUP
 FAILS=0
 
 check() { # name, wanted exit, got exit, output, pattern the output must hold
@@ -43,6 +46,9 @@ check() { # name, wanted exit, got exit, output, pattern the output must hold
 
 # The gate of this test must not inherit the state of the gate running it.
 unset CARGO_TARGET_DIR LF_GATE_BASE
+# Named in the verdict when set, which is compared here.
+unset LANTERNFISH_GIT LANTERNFISH_RG LANTERNFISH_GREP LANTERNFISH_ZOEKT_BIN LANTERNFISH_ZOEKT_RE2_BIN \
+  LANTERNFISH_REQUIRE_ZOEKT LANTERNFISH_REQUIRE_ZOEKT_RE2
 export LF_GATE_DIR="$TMP/gate" LF_GATE_MIN_FREE_GB=0 LF_GATE_STOP_FREE_GB=0 LF_GATE_WAIT_MIN=0
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
 export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
@@ -51,6 +57,9 @@ git init -q -b main "$TMP/repo"
 cd "$TMP/repo" || exit 1
 commit() { echo "$1" >"$1.md" && git add "$1.md" && git commit -q -m "$1"; }
 commit one
+# A full gate that finds no script test file fails.
+mkdir scripts && echo 'exit 0' >scripts/a-test.sh
+git add . && git commit -q -m scripts
 git checkout -q -b lane
 commit lane
 LANE="$(git rev-parse HEAD)"
@@ -224,16 +233,24 @@ printf '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n' >Cargo.toml
 for c in lanternfish-server lanternfish-daemon; do
   mkdir -p "crates/$c/src/web"
   printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2021"\n' "$c" >"crates/$c/Cargo.toml"
-  printf '//! A toy crate.\n' >"crates/$c/src/lib.rs"
+  # With a test: a gate that ran none fails.
+  printf '//! A toy crate.\n#[test]\nfn t() {}\n' >"crates/$c/src/lib.rs"
 done
 # The real tree's toolchain pin, so that fmt and clippy are there.
 cp "$(dirname "$GATE")/../rust-toolchain.toml" . 2>/dev/null || true
 mkdir -p scripts
 printf '#!/usr/bin/env bash\nexit 0\n' >scripts/check-no-local-paths.sh
 printf 'import sys\nsys.exit(0)\n' >scripts/third-party-licenses.py
+# A full gate that finds no script test file fails.
+printf '#!/usr/bin/env bash\nexit 0\n' >scripts/a-test.sh
+# The gate runs cargo with --locked.
+cargo generate-lockfile --offline 2>"$TMP/out" || { cat "$TMP/out"; exit 1; }
 git add . && git commit -q -m base
 bash "$GATE" --status >/dev/null # makes the gate directory
-echo "$(date +%s) a full pass, for the test" >"$LF_GATE_DIR/last-full"
+full_pass() { # SECONDS ago, [the repository it is of]: a full pass is on record
+  printf '%s a full pass, for the test\nrepository=%s\n' "$(($(date +%s) - $1))" "${2-$(cd "$TMP/ws/.git" && pwd -P)}" >"$LF_GATE_DIR/last-full"
+}
+full_pass 0
 
 plan() { bash "$GATE" --plan "${1:-HEAD}" 2>&1; }
 has() { # name, output, pattern
@@ -257,13 +274,13 @@ if cargo nextest --version >/dev/null 2>&1; then
   git add . && git commit -q -m web
   out="$(plan)"
   has "a change under web/ leaves the server's slow programs to the full gate" "$out" \
-    "slow set deferred to full: fuzz_qs, fuzz_canon, fuzz_oracle (3 programs)$"
+    "slow set deferred to full: fuzz_qs, fuzz_canon, fuzz_oracle, sb_import_differential (4 programs)$"
 
   git checkout -q -b parser main
   echo "// x" >crates/lanternfish-server/src/qs.rs
   git add . && git commit -q -m parser
   out="$(plan)"
-  hasnt "a change to the parser runs them" "$out" "slow set deferred"
+  hasnt "a change to the parser runs them" "$out" "fuzz_"
 
   out="$(bash "$GATE" --plan --full HEAD 2>&1)"
   hasnt "a full gate defers nothing" "$out" "slow set deferred"
@@ -274,7 +291,7 @@ fi
 # The plan cannot be computed (here: a crate's manifest that cargo cannot
 # read): the full run that stands in runs the same script test files as a
 # planned full run (R32). On a branch of its own, so that no other run here
-# picks the files up; one name matches two patterns and is listed twice.
+# picks the files up; one name matches two patterns and is listed once.
 git checkout -q -b noplan main
 mkdir -p ops/x eval
 printf '#!/usr/bin/env bash\nexit 0\n' >scripts/a-test.sh
@@ -285,9 +302,11 @@ echo "not toml [" >>crates/lanternfish-daemon/Cargo.toml
 git add . && git commit -q -m noplan
 out="$(plan)"
 has "a plan that cannot be computed is a full run" "$out" "^gate: full: the plan could not be computed"
+has "... of every crate" "$out" "^  tests: --workspace$"
+has "... with lint" "$out" "^  lint: fmt and clippy$"
 full_files="$(bash "$GATE" --plan --full HEAD 2>&1 | grep '^  test files: ')"
 has "a planned full run lists the toy's test files" "$full_files" \
-  "^  test files: eval/test_y.py ops/x/pilot-test.sh scripts/a-test.sh scripts/test-b-test.sh scripts/test-b-test.sh$"
+  "^  test files: eval/test_y.py ops/x/pilot-test.sh scripts/a-test.sh scripts/test-b-test.sh$"
 if [ -n "$full_files" ] && [ "$(grep '^  test files: ' <<<"$out")" = "$full_files" ]; then
   echo "ok   and the run that stands in for it runs the same test files"
 else
@@ -299,6 +318,132 @@ fi
 bash "$GATE" HEAD >"$TMP/out" 2>&1
 log="$(sed -n 's/.*, log \(.*\.log\))$/\1/p' "$TMP/out" | tail -1)"
 has "the fallback full run runs the script test files" "$(cat "$log" 2>&1)" "^-- ops/x/pilot-test.sh$"
+git checkout -q main
+
+# ---- what is read back empty never means less work
+kept="$(cat "$LF_GATE_DIR/last-full")"
+git checkout -q -b readback main
+echo "// r" >crates/lanternfish-daemon/src/r.rs
+git add . && git commit -q -m readback
+for v in "" "soon a full pass"; do
+  echo "$v" >"$LF_GATE_DIR/last-full"
+  out="$(plan)"
+  check "a record of the last full pass that holds '$v' is none" 0 $? "$out" "^gate: full: no full pass is recorded on this machine"
+done
+full_pass 86400
+has "a full pass of a day ago is too old for a scoped run" "$(plan)" "^gate: full: the last full pass is more than 24 hours old"
+full_pass 86000
+has "... and a younger one is not" "$(plan)" "^gate: scoped: "
+echo "$kept" >"$LF_GATE_DIR/last-full"
+git checkout -q -b samefiles main
+git commit -q --allow-empty -m empty
+out="$(plan)"
+check "a commit that changes no file is a full run, not an empty one" 0 $? "$out" "^gate: full: the commit changes no file"
+git checkout -q readback
+out="$(
+  find() { command find "$@"; return 1; }
+  export -f find
+  plan
+)"
+check "script test files that cannot be listed: no plan" 1 $? "$out" "^GATE FAIL .*: the script test files could not be listed"
+out="$(
+  git() { case "$1 ${2:-} ${3:-} ${4:-}" in ("diff --name-only --no-renames "[0-9a-f]*) return 128 ;; esac; command git "$@"; }
+  export -f git
+  plan
+)"
+check "a change that cannot be read for the Linux tier's advice: --plan fails" 1 $? "$out" "^GATE FAIL .*: the change could not be read"
+out="$(
+  find() { case "$*" in (*-mindepth*) return 1 ;; esac; command find "$@"; }
+  python3() { return 120; }
+  export -f find python3
+  plan
+)"
+check "no plan, and no list for the run that stands in for it: --plan fails" 1 $? "$out" "^GATE FAIL .*: the script test files could not be listed"
+out="$(env -u HOME bash "$GATE" --plan HEAD 2>&1)"
+check "HOME unset is refused with the reason, also with LF_GATE_DIR" 2 $? "$out" "^gate: HOME is not set; .*LF_GATE_DIR"
+# A plan that is altered between its making and its use, wherever: a crate, a
+# lane's test files and a slow program that is left out are all in this one.
+git checkout -q -b sealed main
+mkdir -p crates/lanternfish-extra/src
+sed 's/lanternfish-daemon/lanternfish-extra/' crates/lanternfish-daemon/Cargo.toml >crates/lanternfish-extra/Cargo.toml
+touch crates/lanternfish-extra/src/lib.rs
+echo "// s" >crates/lanternfish-daemon/src/s.rs
+echo 'exit 0' >scripts/b-test.sh
+git add . && git commit -q -m sealed
+out="$(plan)"
+check "a change to two crates and scripts/ is scoped to them" 0 $? "$out" "^gate: scoped: lanternfish-daemon, lanternfish-extra; scripts"
+has "... with both crates" "$out" "^  tests: -p lanternfish-daemon -p lanternfish-extra$"
+has "... and both test files" "$out" "^  test files: scripts/a-test.sh scripts/b-test.sh$"
+altered() { # what is altered, a sed script for the plan's lines, the gate's arguments
+  out="$(
+    export PLAN_EDIT="$2"
+    python3() {
+      if [ "$2" != -c ] || [[ "$3" != *WHY_FULL* ]]; then command python3 "$@"; return; fi
+      command python3 "$@" >"$TMP/plan.made"
+      sed "$PLAN_EDIT" "$TMP/plan.made" | tee "$TMP/plan.read"
+    }
+    export -f python3
+    export TMP
+    bash "$GATE" --plan "${@:3}" 2>&1
+  )"
+  check "a plan with $1 is refused" 1 $? "$out" "^GATE FAIL .*: the plan is not the one that was made"
+  # (Or the check above has shown nothing.)
+  ! cmp -s "$TMP/plan.made" "$TMP/plan.read" || { echo "FAIL ... the plan was not altered"; FAILS=$((FAILS + 1)); }
+}
+altered "a test file dropped" '4s/ [^ ]*$//' HEAD
+altered "no test file" '4s/.*//' HEAD
+altered "a test file named twice" '4s/[^ ]*$/& &/' HEAD
+altered "a changed crate dropped" '3s/ -p lanternfish-extra//' HEAD
+altered "a crate for another" '3s/extra/server/' HEAD
+altered "another tier" '1s/scripts/docs/' HEAD
+altered "no lint" '2s/1/0/' HEAD
+altered "a line less" 4d HEAD
+altered "a line more" 4p HEAD
+altered "a line after its seal" '$p' HEAD
+altered "no seal" '$d' HEAD
+altered "another seal" '$s/^./x/' HEAD
+altered "a space more" '3s/$/ /' HEAD
+altered "two lines exchanged" '2{h;d;};3{G;}' HEAD
+altered "a program left out that must run" '6s/$/fuzz_qs/' HEAD
+altered "a filter that leaves out more" '5s/$/ | all()/' HEAD
+altered "a full tier and a test file dropped" '4s/ [^ ]*$//' --full HEAD
+altered "a full tier and one crate" '3s/.*/-p lanternfish-daemon/' --full HEAD
+altered "a full tier without lint" '2s/1/0/' --full HEAD
+if cargo nextest --version >/dev/null 2>&1; then
+  altered "no word of the program that is left out" '6s/.*//' HEAD
+  altered "no filter for it" '5s/.*//' HEAD
+fi
+# Each directory of tests, alone, together, and without tests; a document
+# whose name begins as a crate's does.
+git checkout -q -b dirs main
+mkdir -p eval ops/x docs
+echo 'import sys' >eval/test_e.py
+echo 'exit 0' >ops/x/o-test.sh
+git add . && git commit -q -m "tests in all three"
+dirs_base="$(git rev-parse HEAD)"
+scope() { # name, the pattern of the tier, the test files, the files that change
+  git checkout -q --detach "$dirs_base"
+  local f
+  for f in "${@:4}"; do echo '# more' >>"$f"; done
+  git add . && git commit -q -m "$1"
+  out="$(LF_GATE_BASE=dirs plan)"
+  check "$1" 0 $? "$out" "^gate: scoped: $2"
+  has "... its test files" "$out" "^  test files: $3$"
+}
+# They use each other's scripts: a change to one directory runs the tests of all.
+all_three="eval/test_e.py ops/x/o-test.sh scripts/a-test.sh"
+scope "a change to eval/" "eval;" "$all_three" eval/test_e.py
+scope "a change to ops/" "ops;" "$all_three" ops/x/o-test.sh
+scope "a change to scripts/" "scripts;" "$all_three" scripts/a-test.sh
+scope "a change to all three" "eval; ops; scripts;" "$all_three" scripts/note ops/note eval/note
+git checkout -q dirs && git rm -q ops/x/o-test.sh && mkdir -p ops && echo x >ops/x.txt && git add . && git commit -q -m "no tests in ops/"
+dirs_base="$(git rev-parse HEAD)"
+scope "a change to a directory without tests" "ops;" "eval/test_e.py scripts/a-test.sh" ops/note
+scope "a document at the top named as a crate" "lanternfish-daemon.md;" none lanternfish-daemon.md
+has "... without lint" "$out" "^  lint: none$"
+git checkout -q readback
+bash "$GATE" --plan HEAD >&- 2>"$TMP/out"
+check "a plan that cannot be printed: --plan fails" 1 $? "$(cat "$TMP/out")" "the plan could not be printed"
 git checkout -q main
 
 # The Linux tier is advised for sync code (R57), and only in --plan.
@@ -322,7 +467,7 @@ git add . && git commit -q -m lane2
 X="$(git rev-parse HEAD)"
 echo "GATE PASS $(git rev-parse --short "$X") [scoped: lanternfish-daemon] (then)" >"$LF_GATE_DIR/results/$X"
 proof() { # base, tests, deferred, lint: what the gate records beside a pass
-  printf 'base=%s\nbase_tip=x\nlint=%s\ntests=%s\nscripts=\nslow=%s\nend=1\n' "$1" "${4:-1}" "$2" "${3:-}" >"$LF_GATE_DIR/proof/$X"
+  printf "tree=${5:-$X}"'\nbase=%s\nbase_tip=x\nlint=%s\ntests=%s\nscripts=\nslow=%s\nend=1\n' "$1" "${4:-1}" "$2" "${3:-}" >"$LF_GATE_DIR/proof/$X"
 }
 proof main "-p lanternfish-daemon"
 git checkout -q main
@@ -352,6 +497,13 @@ has "a pass that did not run this commit's tests is no proof" "$out" "^gate: sco
 proof main "--workspace"
 out="$(plan)"
 has "a full pass covers any scoped plan" "$out" "^gate: docs re-check of "
+proof main "-p lanternfish-daemon" "" 1 "$(git rev-parse main)"
+out="$(plan)"
+has "a pass whose record names another tree, or none, is no proof" "$out" "^gate: scoped: "
+proof main "-p lanternfish-daemon"
+sed -i.bak 's/^end=/allowed=the caller sets X\nend=/' "$LF_GATE_DIR/proof/$X" && rm "$LF_GATE_DIR/proof/$X.bak"
+out="$(plan)"
+has "what a pass was allowed is said again by its docs re-check" "$out" "^gate: docs re-check of .* passed with: the caller sets X"
 proof main "-p lanternfish-daemon" "" 0
 out="$(plan)"
 has "a pass that ran no lint is no proof" "$out" "^gate: scoped: "
@@ -435,6 +587,79 @@ if cargo nextest --version >/dev/null 2>&1; then
   has "the record names its base" "$(cat "$LF_GATE_DIR/proof/$MAIN" 2>&1)" "^base=main$"
   has "the record names what ran" "$(cat "$LF_GATE_DIR/proof/$MAIN" 2>&1)" "^tests=--workspace$"
 
+  # A test that always fails, and one that fails at its first try, with a
+  # configuration that hides both: both fail, and the configuration is refused.
+  git checkout -q -b hidden main
+  mkdir .config crates/lanternfish-server/tests
+  cat >crates/lanternfish-server/tests/hidden.rs <<'RS'
+#[test]
+fn always() {
+    panic!();
+}
+#[test]
+fn once() {
+    assert_ne!(std::env::var("NEXTEST_ATTEMPT").as_deref(), Ok("1"));
+}
+RS
+  cat >.config/nextest.toml <<'TOML'
+[profile.default]
+default-filter = "not test(=always)"
+retries = 2
+[[profile.default.overrides]]
+filter = "test(=once)"
+retries = 3
+TOML
+  git add . && git commit -q -m hidden
+  run --full HEAD
+  check "tests that the commit's nextest configuration hides: GATE FAIL" 1 "$rc" "$out" "^GATE FAIL [0-9a-f]*: config test \["
+  has "... both ran, and both failed" "$out" "^  tests: 2 passed, 2 failed, 0 ignored"
+  has "... and the gate names what it refuses" "$out" "^  refused: .config/nextest.toml sets profile.default.default-filter:"
+  git checkout -q main
+
+  # A crate's version changes and the lock file does not: cargo would write it.
+  git checkout -q -b stalelock main
+  sed 's/0\.0\.0/0.0.1/' crates/lanternfish-server/Cargo.toml >"$TMP/toml" && cp "$TMP/toml" crates/lanternfish-server/Cargo.toml
+  git add . && git commit -q -m stalelock
+  run --full HEAD
+  check "a lock file that does not fit the manifests: GATE FAIL, and nobody writes it" 1 "$rc" "$out" "^GATE FAIL [0-9a-f]*: clippy "
+  hasnt "... so the tree is still the commit's" "$out" "not the commit's"
+  # Without lint, the tests alone.
+  run --full main
+  git checkout -q -b stalelock2 main
+  git checkout -q stalelock -- crates && git commit -q -m stalelock2
+  printf '%s\n' 'cargo() { [ "$1 $2" = "clippy --workspace" ] || command cargo "$@"; }' 'source "$1" --full HEAD' >"$TMP/nolint.sh"
+  bash "$TMP/nolint.sh" "$GATE" >"$TMP/out" 2>&1
+  check "... the tests and the doctests fail too" 1 $? "$(cat "$TMP/out")" "^GATE FAIL [0-9a-f]*: build test doctest "
+
+  # Another checkout is built in the gate's target directory after the gate's own
+  # checkout: there the test passes, in the commit it fails.
+  git checkout -q -b leftover main
+  sed 's/fn t() {}/fn t() {\n    panic!();\n}/' crates/lanternfish-server/src/lib.rs >"$TMP/lib.rs" && cp "$TMP/lib.rs" crates/lanternfish-server/src/lib.rs
+  git add . && git commit -q -m leftover
+  run --full HEAD
+  check "(a test that fails: GATE FAIL)" 1 "$rc" "$out" "^GATE FAIL [0-9a-f]*: test \["
+  git worktree add -q --detach "$TMP/beside" main
+  (cd "$TMP/beside" && sleep 1 && CARGO_TARGET_DIR="$LF_GATE_DIR/target" CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+    cargo test --workspace >/dev/null 2>&1) || { echo "FAIL (the other checkout is built)"; FAILS=$((FAILS + 1)); }
+  run --full HEAD
+  check "a build of another checkout in the gate's target directory is not tested in place of the commit" 1 "$rc" "$out" "^GATE FAIL [0-9a-f]*: test \["
+  has "... and the gate says why it builds anew" "$out" "^gate: the build cache is not as a gate left it"
+  run --full main
+  hasnt "after a run of the gate's own nothing is built anew" "$out" "the build cache is not as a gate left it"
+
+  # Settings of clippy and rustfmt above the worktree and in the home directory.
+  git checkout -q -b settings main
+  printf 'pub fn  many(_: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8, _: u8) {}\n' >>crates/lanternfish-server/src/lib.rs
+  git add . && git commit -q -m settings
+  mkdir -p "$TMP/xdg/rustfmt"
+  echo 'disable_all_formatting = true' | tee "$TMP/rustfmt.toml" >"$TMP/xdg/rustfmt/rustfmt.toml"
+  echo 'too-many-arguments-threshold = 99' >"$TMP/clippy.toml"
+  XDG_CONFIG_HOME="$TMP/xdg" run --full HEAD
+  check "settings above the worktree do not allow what the commit forbids: GATE FAIL" 1 "$rc" "$out" "^GATE FAIL [0-9a-f]*: fmt clippy "
+  rm "$TMP/rustfmt.toml" "$TMP/clippy.toml"
+  git checkout -q main
+
+  run --full main
   cp "$LF_GATE_DIR/last-full" "$LF_GATE_DIR/last-full.kept"
   sleep 1
   run main~1
@@ -528,7 +753,7 @@ if cargo nextest --version >/dev/null 2>&1; then
   check "a scoped run that defers a slow program passes" 0 "$rc" "$out" \
     "^GATE PASS .*slow set deferred to full: sb_import_differential (1 program, 2 tests)\]"
   has "its count line says what was deferred apart from what was ignored" "$out" \
-    "^  tests: 1 passed, 0 failed, 1 ignored or left out; deferred to the full gate and not counted here: 2 tests (1 program)$"
+    "^  tests: 2 passed, 0 failed, 1 ignored or left out; deferred to the full gate and not counted here: 2 tests (1 program)$"
 
   # A listing that hangs is stopped after its bound, and changes nothing
   # but the words: the toy slow program sleeps 150 s when listed, longer
@@ -541,10 +766,20 @@ if cargo nextest --version >/dev/null 2>&1; then
   git checkout -q -b hanglane main
   echo "// n" >crates/lanternfish-daemon/src/n3.rs
   git add . && git commit -q -m hanglane
+  listing() { # the toy's listing, where it runs: one that has ended and that
+    # its parent has not waited for yet does not
+    local p
+    for p in $(pgrep -f "$LF_GATE_DIR/target/.*sb_import_differential.* --list"); do
+      case "$(ps -o stat= -p "$p" 2>/dev/null)" in "" | Z*) ;; *) echo "$p" ;; esac
+    done
+  }
   t0=$(date +%s)
   LF_GATE_LIST_S=3 run HEAD
   took=$(($(date +%s) - t0))
-  pkill -f "$LF_GATE_DIR/target/" 2>/dev/null
+  if [ -z "$(listing)" ]; then echo "ok   a listing that hangs is ended"; else
+    echo "FAIL a listing that hung still runs: $(listing)"
+    FAILS=$((FAILS + 1))
+  fi
   check "a listing that hangs: the run still passes" 0 "$rc" "$out" \
     "^GATE PASS .*slow set deferred to full: sb_import_differential (1 program)\]"
   has "and says the tests were not counted" "$out" \
@@ -554,45 +789,35 @@ if cargo nextest --version >/dev/null 2>&1; then
     FAILS=$((FAILS + 1))
   fi
 
-  # A gate stopped while the listing hangs leaves neither the listing's
-  # watcher nor its sleep behind, nor the listing's file.
+  # A gate stopped while the listing hangs leaves nothing of it behind.
   git checkout -q -b termlane main
   echo "// n" >crates/lanternfish-daemon/src/n4.rs
   git add . && git commit -q -m termlane
   LF_GATE_LIST_S=300 bash "$GATE" HEAD >"$TMP/out" 2>&1 &
   G=$!
-  watcher="" sleeper=""
-  for _ in $(seq 1 240); do
-    for k in $(pgrep -P "$G"); do
-      for c in $(pgrep -P "$k"); do
-        case "$(ps -o command= -p "$c" 2>/dev/null)" in
-          "sleep 300") watcher="$k" sleeper="$c" ;;
-        esac
-      done
-    done
-    [ -n "$watcher" ] && break
-    sleep 0.5
+  for _ in $(seq 1 1200); do
+    [ -z "$(listing)" ] && kill -0 "$G" 2>/dev/null || break
+    sleep 0.1
   done
-  if [ -z "$watcher" ]; then
-    echo "FAIL the listing's watcher was not found; output:"
+  if [ -z "$(listing)" ]; then
+    echo "FAIL the listing was not found; output:"
     sed 's/^/    /' "$TMP/out"
     FAILS=$((FAILS + 1))
   else
-    has "the listing writes its file in the gate directory" "$(ls "$LF_GATE_DIR")" "^deferred\.$G$"
+    has "the listing writes its file in the gate directory" "$(ls "$LF_GATE_DIR/steps.$G")" "^deferred$"
     kill -TERM "$G"
     wait "$G" 2>/dev/null
-    sleep 1
-    if kill -0 "$watcher" 2>/dev/null || kill -0 "$sleeper" 2>/dev/null; then
-      echo "FAIL a stopped gate left the listing's watcher ($watcher) or its sleep ($sleeper) running"
+    if [ -n "$(listing)" ]; then
+      echo "FAIL a stopped gate left the listing running: $(listing)"
       FAILS=$((FAILS + 1))
-      kill "$watcher" "$sleeper" 2>/dev/null
-    else echo "ok   a gate stopped during the listing leaves no watcher or sleep"; fi
-    if ls "$LF_GATE_DIR"/deferred.* >/dev/null 2>&1; then
-      echo "FAIL a stopped gate left the listing's file: $(ls "$LF_GATE_DIR"/deferred.*)"
+      # shellcheck disable=SC2046
+      kill $(listing) 2>/dev/null
+    else echo "ok   a gate stopped during the listing leaves none of its processes"; fi
+    if ls -d "$LF_GATE_DIR"/steps.* >/dev/null 2>&1; then
+      echo "FAIL a stopped gate left the files of its steps: $(ls -d "$LF_GATE_DIR"/steps.*)"
       FAILS=$((FAILS + 1))
-    else echo "ok   nor the listing's file"; fi
+    else echo "ok   nor the files of its steps"; fi
   fi
-  pkill -f "$LF_GATE_DIR/target/" 2>/dev/null
   git checkout -q main
 else
   echo "skip the real passes: cargo-nextest is not installed"
@@ -753,6 +978,20 @@ else
   FAILS=$((FAILS + 1))
 fi
 
+# The lock cannot be signed, as on a full disk (here: no file may hold a
+# byte): another gate would take it for stale after a minute.
+rm -rf "$LF_GATE_DIR/lock"
+out="$(python3 -I -c 'import os, resource, signal, sys
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+os.execvp(sys.argv[1], sys.argv[1:])' bash "$GATE" --stale-ok HEAD 2>&1)"
+check "a lock that cannot be signed: no gate runs" 74 $? "$out" "^GATE BLOCKED .*: disk: the lock could not be written"
+if [ ! -e "$LF_GATE_DIR/lock" ]; then echo "ok   and it is given back"; else
+  echo "FAIL a lock that could not be signed was left behind"
+  FAILS=$((FAILS + 1))
+fi
+rm -rf "$LF_GATE_DIR/lock"
+
 # A run stopped while it waits for the lock takes nothing with it, and a
 # run stopped just after taking the lock gives it back.
 sleep 300 &
@@ -781,6 +1020,54 @@ if [ $(($(date +%s) - t0)) -le 2 ]; then echo "ok   and at once"; else
   echo "FAIL --status took more than two seconds"
   FAILS=$((FAILS + 1))
 fi
+
+# ---- the path check: a search that fails is not one that found nothing
+PATHS="$(dirname "$GATE")/check-no-local-paths.sh"
+out="$(bash "$PATHS" 2>&1)"
+check "the path check passes a clean tree" 0 $? "$out" "^check-no-local-paths: ok$"
+out="$(
+  git() { [ "$1" != grep ] || return 128; command git "$@"; }
+  export -f git
+  bash "$PATHS" 2>&1
+)"
+check "the path check fails when git grep does" 1 $? "$out" "git grep failed"
+out="$(
+  git() { [ "$1" != grep ] || { echo "fatal: the reason" >&2; return 128; }; command git "$@"; }
+  export -f git
+  bash "$PATHS" 2>&1 >/dev/null
+)"
+check "... and shows on its error output what git said" 1 $? "$out" "^fatal: the reason$"
+for n in 1 2; do # it searches twice
+  out="$(
+    export N="$n" SEEN="$TMP/greps.$n"
+    git() {
+      [ "$1" = grep ] || { command git "$@"; return; }
+      echo x >>"$SEEN"
+      [ "$(grep -c . "$SEEN")" != "$N" ] || return 128
+      command git "$@"
+    }
+    export -f git
+    bash "$PATHS" 2>&1
+  )"
+  check "the path check fails when only search $n of its two does" 1 $? "$out" "git grep failed"
+done
+# A tracked file that cannot be read, for root too: its directory is a link
+# to itself.
+mkdir loop && echo x >loop/f.txt && git add loop/f.txt
+rm -r loop && ln -s loop loop
+out="$(bash "$PATHS" 2>&1)"
+check "the path check fails when a tracked file cannot be read, and names it" 1 $? "$out" "loop/f.txt"
+rm loop && git rm -q --cached loop/f.txt
+if [ "$(id -u)" -ne 0 ]; then
+  echo x >shut.txt && git add shut.txt && chmod 000 shut.txt
+  out="$(bash "$PATHS" 2>&1)"
+  check "... the same for one without read permission" 1 $? "$out" "shut.txt"
+  git rm -q -f shut.txt
+fi
+printf '/%s/someone/x\n' Users >p.txt && git add p.txt
+out="$(bash "$PATHS" 2>&1)"
+check "the path check finds a path" 1 $? "$out" "^p.txt:1:"
+git rm -q -f p.txt
 
 # ---- the real tree: every program the script and the nextest config name
 # exists, so a rename fails here with its reason, not inside nextest.

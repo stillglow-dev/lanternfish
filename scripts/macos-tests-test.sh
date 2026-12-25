@@ -61,6 +61,8 @@ stub uname 'echo "${FAKE_OS:-Darwin}"'
 # Any git command but --version goes to the real one.
 stub git "[ \"\${1:-}\" = --version ] || exec '$(command -v git)' \"\$@\"
 echo \"git version \${FAKE_GIT:-2.52.0}\""
+stub find "'$(command -v find)' \"\$@\"
+[ -z \"\${FAKE_FIND:-}\" ]"
 stub rg 'echo ripgrep 15.1.0'
 # shellcheck disable=SC2016
 stub ggrep 'echo "${FAKE_GREP:-ggrep (GNU grep) 3.12}"'
@@ -231,6 +233,10 @@ run fails crates daemon
 check "a later part runs after one that failed" 1 "$rc" "$out" "lanternfish-daemon$"
 
 # ---- the script tests
+export FAKE_FIND=fails
+run good scripts
+check "test files that cannot all be listed fail" 1 "$rc" "$out" "FAIL  scripts: the test files could not be listed"
+unset FAKE_FIND
 printf 'exit 3\n' >"$TMP/repo/ops/bad-test.sh"
 run good scripts
 check "a test file that fails" 1 "$rc" "$out" "FAIL  ops/bad-test.sh: exit 3"
@@ -245,6 +251,23 @@ check "... in unittest's words too" 1 "$rc" "$out" "OK (skipped=2)"
 printf 'echo "skip [sh] the user'"'"'s own private group: not named after it"\n' >"$TMP/repo/ops/bad-test.sh"
 run good scripts
 check "... unless every Mac skips it" 0 "$rc" "$out" "ok    ops/bad-test.sh"
+printf 'echo "skip [sh] full: no /dev/full here"\n' >"$TMP/repo/ops/bad-test.sh"
+run good scripts
+check "... as a full disk: macOS has no /dev/full" 0 "$rc" "$out" "ok    ops/bad-test.sh"
+# Nothing but these two lines, whole and as they are written.
+for w in "skip [sh] another check: no such tool" \
+  "skip [sh] full: no /dev/full here, and no such tool" \
+  "skip [sh] full: no such tool" \
+  "skip [sh] the user's own private group, and another check" \
+  "skip the user's own private group: not named after it" \
+  "skip full: no /dev/full here" \
+  "skip [sh the user's own private group: not named after it" \
+  "skip [sh] another check; [sh] full: no /dev/full here" \
+  "skip another check, then skip [sh] full: no /dev/full here"; do
+  printf 'echo "%s"\n' "$w" >"$TMP/repo/ops/bad-test.sh"
+  run good scripts
+  check "... and not: $w" 1 "$rc" "$out" "FAIL  ops/bad-test.sh: skipped a check"
+done
 rm "$TMP/repo/ops/bad-test.sh" "$TMP/repo/ops/test_good.py" "$TMP/repo/scripts/good-test.sh"
 run good scripts
 check "no test file at all fails" 1 "$rc" "$out" "no test file was found"

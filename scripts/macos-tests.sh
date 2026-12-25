@@ -73,9 +73,10 @@ lanternfish-scm bbcloud_live live_workspace_contract needs a live Bitbucket Clou
 lanternfish-harness lanternfish-harness zoekt::tests::zoekt_index_refuses_a_refreshed_mirror needs the zoekt binaries
 '
 
-# What a script test may say it skipped, as a pattern of the whole line.
-# macOS gives its users the group staff, never one of their own.
-SCRIPT_MAY_SKIP='^skip \[.*\] the user.s own private group: '
+# What a script test may say it skipped, as an extended pattern of the whole
+# line. macOS gives its users the group staff, never one of their own, and it
+# has no /dev/full.
+SCRIPT_MAY_SKIP='^skip \[[^]]*\] (the user.s own private group: |full: no /dev/full here$)'
 
 rows() { # table: its rows, without the empty ones
   printf '%s\n' "$1" | sed '/^ *$/d'
@@ -92,7 +93,7 @@ script_tests() {
   for d in eval ops scripts; do
     [ -d "$d" ] || continue
     for p in 'test_*.py' 'test-*.sh' '*-test.sh'; do
-      find "$d" -mindepth 1 -name "$p"
+      find "$d" -mindepth 1 -name "$p" || exit 1
     done
   done | LC_ALL=C sort -u
 }
@@ -130,7 +131,7 @@ done
 [ -n "$CHOSEN" ] || CHOSEN="$PARTS"
 
 if [ "$PLAN" = 1 ]; then
-  for part in $CHOSEN; do plan "$part"; done
+  for part in $CHOSEN; do plan "$part" || exit 1; done
   echo "Doctests are left out: they are examples in comments, and none depends on the system."
   exit 0
 fi
@@ -337,9 +338,14 @@ PY
 }
 
 run_scripts() {
-  local log="$LOGS/scripts.log" one="$LOGS/scripts.one" f n=0 bad=0 rc skipped
+  local log="$LOGS/scripts.log" one="$LOGS/scripts.one" f n=0 bad=0 rc skipped files
+  files="$(script_tests)" || {
+    failed scripts "the test files could not be listed"
+    return
+  }
   : >"$log"
   while IFS= read -r f; do
+    [ -n "$f" ] || continue
     n=$((n + 1))
     echo "== $f" >>"$log"
     # macOS's own bash, 3.2, whatever bash is first on PATH.
@@ -351,7 +357,7 @@ run_scripts() {
     cat "$one" >>"$log"
     echo "== $f: exit $rc" >>"$log"
     # unittest's own words for it are "OK (skipped=1)".
-    skipped="$(grep -E '^(skip |OK \(skipped=)' "$one" | grep -v "$SCRIPT_MAY_SKIP")"
+    skipped="$(grep -E '^(skip |OK \(skipped=)' "$one" | grep -vE "$SCRIPT_MAY_SKIP")"
     if [ "$rc" -eq 0 ] && [ -z "$skipped" ]; then
       echo "  ok    $f"
     elif [ "$rc" -eq 0 ]; then
@@ -362,7 +368,7 @@ run_scripts() {
       echo "  FAIL  $f: exit $rc"
       bad=$((bad + 1))
     fi
-  done < <(script_tests)
+  done <<<"$files"
   rm -f "$one"
   if [ "$n" -eq 0 ]; then
     failed scripts "no test file was found under eval, ops and scripts"
