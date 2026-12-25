@@ -152,7 +152,7 @@ pub(super) struct Places {
     /// one of another build.
     all: Strays,
     /// By build script: its project.
-    of_script: HashMap<usize, usize>,
+    pub(super) of_script: HashMap<usize, usize>,
     /// By script: whether one that it applies has other projects evaluated.
     turned: Vec<bool>,
     /// The convention scripts that do, themselves or by one they apply.
@@ -493,8 +493,8 @@ impl Gradle<'_> {
         let deps = self.scripts.get(p.script).map(|s| &s.facts.deps);
         deps.into_iter().flatten().any(|d| {
             step(1);
-            let far = |s: &super::Spread| !s.with_self || s.of_root;
-            d.others.is_some() || d.spread.as_ref().is_some_and(far)
+            let far = |s: &super::Spread| !s.with_self || s.of_root || s.only().is_some();
+            matches!(d.names, super::Names::Of(_)) || d.to.iter().any(far)
         })
     }
 

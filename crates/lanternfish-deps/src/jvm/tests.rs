@@ -4,6 +4,8 @@
 use super::*;
 use crate::model::{BuildSystem, Confidence, ModuleRole, SnapshotId};
 
+mod blocks;
+
 fn snap(repo: &str) -> SnapshotId {
     SnapshotId {
         repo_id: repo.into(),
@@ -2174,8 +2176,11 @@ subprojects {
 configure(subprojects.filter { !sourceless.contains(it.name) && it.name != coreModule }) {
     dependencies { add("api", project(":$coreModule")) }
 }
-configure(listOf(project(":kx-io"))) {
+configure(some(project(":kx-io"))) {
     dependencies { implementation("org.opaque:target:1") }
+}
+configure(listOf(project(":kx-io"))) {
+    dependencies { implementation("org.listed:target:1") }
 }
 dependencies { implementation("org.root:own:1") }
 "#,
@@ -2222,10 +2227,13 @@ fun local() { val shadow = "nope" }
     assert_eq!(on("build.gradle.kts", "junit:junit"), 0);
     assert_eq!(on("build.gradle.kts", "org.all:everywhere"), 1);
     assert_eq!(on("build.gradle.kts", "org.root:own"), 1);
-    // An opaque `configure(...)` target keeps the row on the root, marked.
+    // An opaque `configure(...)` target keeps the row on the root, marked. A
+    // list of projects is read.
     assert_eq!(on("build.gradle.kts", "org.opaque:target"), 1);
     assert!(one(&out, "build.gradle.kts", "org.opaque:target").use_unknown);
     assert_eq!(on("kx-io/build.gradle.kts", "org.opaque:target"), 0);
+    assert_eq!(on("build.gradle.kts", "org.listed:target"), 0);
+    assert!(!one(&out, "kx-io/build.gradle.kts", "org.listed:target").use_unknown);
     assert_robust(&spec);
 }
 
@@ -2606,8 +2614,8 @@ fn a_receiver_that_is_not_read_gives_no_project_a_certain_row() {
     let any = ".?";
     for (head, want) in [
         ("val x = subprojects.filter { q }\nconfigure(x)", any),
-        ("configure(listOf(project(\":a\")))", any),
-        ("configure(project(\":a\"))", "."),
+        ("configure(listOf(project(\":a\")))", "a"),
+        ("configure(project(\":a\"))", "a"),
         ("configure(rootProject)", "."),
         ("rootProject.configure(x)", any),
         ("subprojects { configure(x)", any),
@@ -2745,9 +2753,9 @@ fn a_head_that_takes_projects_out_is_read_as_a_whole() {
             "subprojects.filter { it.name != \"a\" && it.name != \"b\" }",
             ".?",
         ),
-        ("subprojects + project(\":a\")", "a? b?"),
+        ("subprojects + project(\":a\")", "a b"),
         ("subprojects * project(\":a\")", "a? b?"),
-        ("subprojects - project(\":a\") + project(\":a\")", "a? b?"),
+        ("subprojects - project(\":a\") + project(\":a\")", "a b"),
         ("subprojects - rootProject(\":a\")", "a? b?"),
         ("subprojects - project(\":a\").subprojects", "a? b?"),
     ] {

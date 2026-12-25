@@ -362,7 +362,8 @@ fn a_project_that_another_script_reaches_is_noted() {
         "rootProject.childProjects.svc.dependencies.add('api', d)\n",
         "evaluationDependsOn(path).dependencies.add('api', d)\n",
         "rootProject.project(':svc').dependencies.add('api', d)\n",
-        "project(':svc') { dependencies { api 'org.ex:left:1' } }\n",
+        // Which of the projects it is is not known.
+        "project(\":$n\") { dependencies { api 'org.ex:left:1' } }\n",
     ] {
         let more = [("other/build.gradle", s)];
         assert!(svc_noted("", "", &more), "{s}");

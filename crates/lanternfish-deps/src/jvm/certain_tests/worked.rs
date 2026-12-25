@@ -18,14 +18,18 @@ fn build(root: &str, a: &str) -> Files<'static> {
 }
 
 /// Of the root script `root`; the fact says the same, when there is one: not
-/// each of these blocks is read for the facts.
+/// each of these blocks is read for the facts, and none is a fact of the root
+/// when it is for another project.
 fn root(root: &str) -> Option<String> {
     let files = build(root, "");
-    let of = row(&files, "build.gradle", LEFT);
+    let (of, own) = row_of(&files, "build.gradle", LEFT);
     let fact = fact(&files, "build.gradle", LEFT);
-    assert!(fact.is_none() || fact == of, "{root}: {of:?} {fact:?}");
+    assert!(
+        fact.is_none() || (own && fact == of),
+        "{root}: {of:?} {fact:?}"
+    );
     if root.contains("\nproject(':a') {") {
-        assert_eq!(fact, of, "{root}");
+        assert!(!own, "{root}");
     }
     of
 }
@@ -118,12 +122,14 @@ fn a_variable_in_a_block_has_the_value_of_the_project_of_the_block() {
     // One for each project of the outer block: nothing says which one the
     // inner block has.
     for root in [
-        format!("subprojects {{ def v = va\nproject(':b') {{ {API} }} }}"),
         format!("def v\nsubprojects {{ v = va }}\nsubprojects {{ {API} }}"),
         format!("def v\nproject(':b') {{ v = va }}\nsubprojects {{ {API} }}"),
     ] {
         assert_eq!(row_a(&root), None, "{root}");
     }
+    // Only `:b` has this one.
+    let inner = format!("subprojects {{ def v = va\nproject(':b') {{ {API} }} }}");
+    assert_eq!(root(&inner), None);
 }
 
 /// Which project a name is one of, in a block that is not written as usual.
@@ -177,7 +183,8 @@ fn a_block_for_a_computed_path_is_noted_for_all() {
                 .map(|(p, t)| (p.to_string(), t))
                 .collect();
         let notes = crate::jvm::tests::notes_of(&files);
-        assert!(notes.iter().any(|p| p == A), "{path}: {notes:?}");
+        // `:a` has the row when it is known to be the one.
+        assert_eq!(notes.iter().any(|p| p == A), all, "{path}: {notes:?}");
         assert_eq!(notes.iter().any(|p| p == "b/build.gradle"), all, "{path}");
     }
 }
@@ -213,8 +220,8 @@ fn a_block_for_the_projects_below_another_one_is_for_these() {
     }
     // From a project, `rootProject.allprojects` is for the ones beside it too.
     for (block, want) in [
-        ("rootProject.allprojects", None),
-        ("rootProject.subprojects", None),
+        ("rootProject.allprojects", Some("2")),
+        ("rootProject.subprojects", Some("2")),
         ("allprojects", Some("2")),
     ] {
         let files = build("", &format!("{block} {{ {API_VA} }}"));
@@ -246,7 +253,7 @@ fn a_block_for_all_in_one_for_others_leaves_the_project_out() {
     let mut files = build("", &all);
     files.push(("a/c/build.gradle", String::new()));
     files.push(("a/c/gradle.properties", "va=4\n".into()));
-    assert_eq!(rows(files), [("a".to_string(), None)]);
+    assert_eq!(rows(files), [("a/c".to_string(), Some("4".into()))]);
 }
 
 #[test]
@@ -424,9 +431,10 @@ fn a_block_that_configures_one_project_has_its_values() {
         ("rootProject.configure(rootProject)", Some("3")),
         ("project(':a')", Some("2")),
         ("configure(project(':a'))", Some("2")),
+        // Each has its own; the first row is that of the root.
+        ("configure([rootProject, project(':a')])", Some("3")),
         // Which ones these are is not read.
         ("configure(findAll())", None),
-        ("configure([rootProject, project(':a')])", None),
         ("configure(project(\":${x}\"))", None),
     ] {
         assert_eq!(of(script).as_deref(), want, "{script}");

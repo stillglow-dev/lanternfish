@@ -673,11 +673,11 @@ impl Gradle<'_> {
                     }
                 }
             }
-            // Its `dependencies` blocks for others: the rows are its own,
-            // save those that the root script gives to all.
+            // Its `dependencies` blocks for others: the rows are its own, save
+            // those of blocks whose projects are known.
             for (on, given) in &sc.facts.elsewhere {
                 step(1);
-                if matches!(on, On::Own) || (*given && is_root) {
+                if matches!(on, On::Own) || self.settled(p, given) {
                     continue;
                 }
                 for target in cross_targets(on, &p.path) {
@@ -747,7 +747,8 @@ impl Gradle<'_> {
             if p.dir != p.root {
                 for r in from_root.get(p.root.as_str()).into_iter().flatten() {
                     step(1);
-                    if self.excluded(p, &r.spread.excl).is_some() {
+                    let root = self.root_project(&p.root).unwrap_or(p);
+                    if self.excluded(root, p, r.spread).is_some() {
                         continue;
                     }
                     match r.plugin {
@@ -836,6 +837,17 @@ impl Gradle<'_> {
             }
         }
         found
+    }
+
+    /// Whether each of the projects `to`, which are named in the script of `p`,
+    /// has the rows of a block for them.
+    fn settled(&self, p: &Project, to: &[Spread]) -> bool {
+        let read = p.path == ":" || p.placed == Placed::Known;
+        let all = |sp: &Spread| match sp.only() {
+            Some(path) => p.names_read && self.named(p, Some(path)).is_some(),
+            None => p.dir == p.root || self.layout(&p.root).is_none_or(|l| l.unread.is_none()),
+        };
+        read && !to.is_empty() && to.iter().all(all)
     }
 
     /// The line of an `include(":a")` or `includeFlat("a")` whose folder, or

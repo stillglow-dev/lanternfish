@@ -71,6 +71,8 @@ pub(super) struct Layout {
     /// The first line that may give projects other names in a way that is not
     /// read ([`names`]).
     pub(super) renames: Option<u32>,
+    /// It gives projects other names, in whatever way.
+    names: bool,
 }
 
 /// Most folders that are kept for one project, and most templates of one
@@ -197,6 +199,7 @@ impl Layout {
         let strange = (1..v.toks.len()).any(own);
         let renames = Renames::of(v);
         out.renames = renames.unread;
+        out.names = renames.any;
         // One of a project that has another name then makes another one.
         let helper = Helper::of(v).filter(|_| !strange && !renames.any);
         // For each block that is open: whether it is that of a branch, or in
@@ -706,7 +709,8 @@ impl Gradle<'_> {
         let moves = |l: &Layout| l.unread.is_some() || !l.moved.is_empty();
         self.run_by_settings(files, moves, &mut roots);
         let mut named: Vec<Option<String>> = Vec::new();
-        self.run_by_settings(files, |l| l.renames.is_some(), &mut named);
+        // What another script than the settings does to names is not followed.
+        self.run_by_settings(files, |l| l.names, &mut named);
         let all: Vec<(String, usize)> =
             self.settings.iter().map(|(r, s)| (r.clone(), *s)).collect();
         for (root, s) in all {
@@ -749,7 +753,7 @@ impl Gradle<'_> {
                         continue;
                     };
                     let path = sc.file.path.as_str();
-                    if seen.len() > 1 && s != self.settings[root] && test(&sc.facts.layout) {
+                    if s != self.settings[root] && test(&sc.facts.layout) {
                         roots.push(Some(root.clone()));
                     }
                     let applies = files.reach.get(path).into_iter().flat_map(|r| &r.applies);

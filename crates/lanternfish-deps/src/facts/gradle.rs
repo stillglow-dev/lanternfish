@@ -557,7 +557,7 @@ impl GradleSnapshot {
                 }
             }
         }
-        if parsed.cross_project && dir != root {
+        if parsed.cross_project && dir != root || judge.is_reached(&script.path) {
             reasons.insert("cross_project_config".into());
         }
         // A precompiled convention plugin (`<id>.gradle(.kts)` under
@@ -2276,6 +2276,12 @@ impl Scanner<'_> {
         ctx: Ctx,
         line: u32,
     ) {
+        // It is for another project, or may be.
+        let judge = self.env.judge;
+        if judge.is_away(&self.script.path, self.at.get()) {
+            self.out.cross_project = true;
+            return;
+        }
         let scope = config_scope(config, ctx.buildscript, false);
         let rich = closure
             .map(|(a, b)| self.rich_closure(a, b))

@@ -367,7 +367,7 @@ fn a_project_with_a_guessed_name_gets_what_others_add() {
     }
     // One that adds to any of them.
     let any = "rootProject.subprojects.each { it.dependencies { api 'org.ex:mid:1' } }\n";
-    assert_eq!(mid("include 'x:a'", "q/build.gradle", any), (false, true));
+    assert_eq!(mid("include 'x:a'", "q/build.gradle", any), (true, true));
 }
 
 /// Two backslashes at the end of a line are one, and the line ends there.

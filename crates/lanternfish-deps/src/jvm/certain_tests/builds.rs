@@ -267,10 +267,24 @@ fn a_block_for_one_project_has_the_values_of_that() {
     let four = ("a/gradle.properties", "va=4\n");
     // Nothing is known of a project without a script.
     assert_eq!(of(&one, &[four]), None);
-    assert_eq!(of(&one, &[four, (A, "")]).as_deref(), Some("4"));
+    // One that has a script has the row, and no build fact says it of the root.
+    let files = |root: String| -> Files<'static> {
+        let all = [
+            ("settings.gradle", "include 'a', 'b'\n".into()),
+            ("gradle.properties", "va=1\n".into()),
+            ("a/gradle.properties", "va=4\n".into()),
+            (A, String::new()),
+            ("build.gradle", root),
+        ];
+        all.into()
+    };
+    let there = files(one.clone());
+    assert_eq!(row(&there, A, LEFT).as_deref(), Some("4"));
+    assert_eq!(fact(&there, "build.gradle", LEFT), None);
     assert_eq!(of(&block("project(':b')"), &[four, (A, "")]), None);
+    // Which project it is is not known: it can be the root itself, with 7.
     let away = block("project(path)");
-    assert_eq!(of(&away, &[]).as_deref(), Some("1"));
+    assert_eq!(of(&away, &[]), None);
     assert_eq!(of(&away, &[four]), None);
     assert_eq!(of(&block("project(':')"), &[]).as_deref(), Some("7"));
 }

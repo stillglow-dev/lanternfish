@@ -482,7 +482,7 @@ impl Values {
                     }
                 }
             } else if t.kind == Kind::Str && t.interp && t.text.contains('$') {
-                for w in templates(&t.text).flat_map(idents_of) {
+                for w in templates(&t.text, !v.kotlin).flat_map(idents_of) {
                     step(1);
                     if !set_in[usize::from(!now.first)].contains(w) {
                         used[usize::from(!now.first)].insert(w);
@@ -1586,21 +1586,22 @@ pub(super) fn hangs_on(args: &[Tok], changes: &impl Fn(&str) -> bool) -> bool {
                 parts
                     .iter()
                     .take(2)
-                    .any(|p| templates(p).any(|e| idents_of(e).any(changes)))
+                    .any(|p| templates(p, true).any(|e| idents_of(e).any(changes)))
             }
             _ => false,
         }
     })
 }
 
-/// The expressions of the templates in `s`: `a` of `$a`, `a.b` of `${a.b}`.
-fn templates(s: &str) -> impl Iterator<Item = &str> {
+/// The expressions of the templates in `s`: `a` of `$a`, `a.b` of `${a.b}`,
+/// and with `dots`, as in Groovy, of `$a.b`.
+fn templates(s: &str, dots: bool) -> impl Iterator<Item = &str> {
     s.split('$')
         .skip(1)
-        .map(|part| match part.strip_prefix('{') {
+        .map(move |part| match part.strip_prefix('{') {
             Some(p) => p.split_once('}').map_or(p, |(e, _)| e),
             None => part
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .split(|c: char| !(c.is_alphanumeric() || c == '_' || (dots && c == '.')))
                 .next()
                 .unwrap_or(""),
         })

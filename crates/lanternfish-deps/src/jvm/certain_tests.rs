@@ -17,21 +17,34 @@ mod written;
 
 type Files<'f> = Vec<(&'f str, String)>;
 
-/// The certain version of `name` in the script or POM `path`, by the rows.
+/// The certain version of `name` in the script or POM `path`, by the rows: of
+/// its module, or of the one that a block in it is for.
 fn row(files: &Files<'_>, path: &str, name: &str) -> Option<String> {
+    row_of(files, path, name).0
+}
+
+/// The same, and whether the row is of the module of `path`.
+fn row_of(files: &Files<'_>, path: &str, name: &str) -> (Option<String>, bool) {
     let owned: Vec<(String, String)> = files
         .iter()
         .map(|(p, t)| ((*p).to_string(), t.clone()))
         .collect();
     let out = parse_all(&owned, &[]);
     let dir = crate::parser::dirname(path);
-    let mut rows = out.dependencies.iter().filter(|d| {
+    let named = || {
+        out.dependencies
+            .iter()
+            .filter(|d| d.coordinate.name == name)
+    };
+    let own = |d: &&crate::model::Dependency| {
         let m = out.modules.get(d.module.0 as usize);
-        m.is_some_and(|m| m.path == dir) && d.coordinate.name == name
-    });
-    let row = rows.next().unwrap_or_else(|| panic!("no row: {files:?}"));
-    let c = row.constraint.as_ref()?;
-    c.parsed.then(|| c.raw.clone())
+        m.is_some_and(|m| m.path == dir)
+    };
+    let mut there = named().filter(|d| d.provenance.path == path);
+    let row = named().find(own).or_else(|| there.next());
+    let row = row.unwrap_or_else(|| panic!("no row: {files:?}"));
+    let c = row.constraint.as_ref().filter(|c| c.parsed);
+    (c.map(|c| c.raw.clone()), own(&row))
 }
 
 fn facts_of(files: &Files<'_>) -> Vec<ModuleFacts> {
@@ -65,10 +78,12 @@ fn fact(files: &Files<'_>, path: &str, name: &str) -> Option<String> {
     Some(v.trim_start_matches(">=").to_string())
 }
 
-/// What both say, which must be the same.
+/// What both say, which must be the same. What the script has for another
+/// project is no fact of its own.
 fn both(files: &Files<'_>, path: &str) -> Option<String> {
-    let (r, f) = (row(files, path, LEFT), fact(files, path, LEFT));
-    assert_eq!(r, f, "the row and the fact of {files:?}");
+    let ((r, own), f) = (row_of(files, path, LEFT), fact(files, path, LEFT));
+    let want = r.clone().filter(|_| own);
+    assert_eq!(want, f, "the row and the fact of {files:?}");
     r
 }
 
