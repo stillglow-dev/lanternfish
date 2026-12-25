@@ -2293,7 +2293,7 @@ impl<'a> Extractor<'a> {
             }
         }
 
-        let cut = cut_files(&self.out.diagnostics);
+        let cut = cut_files(&self.out.diagnostics.as_slice());
         let in_full = |p: &Pkg| files.get(p.file).is_some_and(|f| !cut.contains(&f.path));
         let is_gyp = |path: &&String| basename(path) == BINDING_GYP;
         let gyps = self.input.unread.iter().filter(is_gyp);
@@ -6587,6 +6587,7 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
                 .iter()
                 .map(|path| crate::parser::Gitlink {
                     path: path.to_string(),
+                    is_text: true,
                     commit: "c".repeat(40),
                 })
                 .collect();

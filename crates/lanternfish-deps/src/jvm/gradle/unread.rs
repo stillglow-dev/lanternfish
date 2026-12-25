@@ -14,11 +14,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::given::target_of;
 use super::{
-    Applied, Facts, Gradle, On, Out, Placed, Project, ScriptKind, Spread, alias_key, basename,
-    dirname, gradle_reach, join, logic_dir, script_kind,
+    Applied, Facts, Gradle, On, Out, Placed, Project, ScriptKind, Spread, alias_key, away,
+    basename, dirname, gradle_reach, join, logic_dir, script_kind,
 };
+use crate::folders::Starts;
 use crate::model::{DiagCode, Severity, not_in_full};
-use crate::parser::ups;
+use crate::parser::{Gitlink, ups};
 use crate::work::step;
 use gradle_reach::{Named, Reach};
 
@@ -99,6 +100,9 @@ struct Plugins<'g> {
     registered: HashMap<String, usize>,
     /// The places there of those whose id is not known: they can have any.
     unnamed: Vec<usize>,
+    /// Whether an included build has one of these: Gradle ignores the version
+    /// of its plugins, so that a version says nothing then.
+    any_id: bool,
 }
 
 impl<'g> Plugins<'g> {
@@ -109,6 +113,7 @@ impl<'g> Plugins<'g> {
             versioned: HashSet::new(),
             registered: HashMap::new(),
             unnamed: Vec::new(),
+            any_id: false,
         };
         // An included build can give its plugins the version "unspecified".
         let pinned = |raw: &str| !raw.is_empty() && raw != "unspecified";
@@ -142,7 +147,10 @@ impl<'g> Plugins<'g> {
                 Some(id) => {
                     p.registered.entry(id.to_string()).or_insert(i);
                 }
-                None => p.unnamed.push(i),
+                None => {
+                    p.unnamed.push(i);
+                    p.any_id |= !away::in_src(dir);
+                }
             }
         }
         p
@@ -182,7 +190,8 @@ impl<'g> Plugins<'g> {
             Plugin::Script(s)
         } else if let Some(&r) = self.registered.get(id) {
             Plugin::Registered(r)
-        } else if gradle_reach::is_core_plugin(id) || self.versioned.contains(id) {
+        } else if gradle_reach::is_core_plugin(id) || (self.versioned.contains(id) && !self.any_id)
+        {
             Plugin::Outside
         } else {
             Plugin::Unknown
@@ -301,8 +310,14 @@ fn paths_of(path: &str, at: &str) -> impl Iterator<Item = String> {
 impl Gradle<'_> {
     /// Fill [`super::Project::conventions`], and note every settings and
     /// build script that may add a dependency which has no row.
-    pub(super) fn link(&mut self, files: &Files<'_>, symlinks: &[String], out: &mut Out<'_>) {
-        let found = self.find_unread(files, symlinks);
+    pub(super) fn link(
+        &mut self,
+        files: &Files<'_>,
+        symlinks: &[String],
+        submodules: &[Gitlink],
+        out: &mut Out<'_>,
+    ) {
+        let found = self.find_unread(files, symlinks, submodules);
         for (p, c) in self.projects.iter_mut().zip(found.conventions) {
             p.conventions = c;
         }
@@ -323,7 +338,7 @@ impl Gradle<'_> {
         }
     }
 
-    fn find_unread(&self, files: &Files<'_>, symlinks: &[String]) -> Found {
+    fn find_unread(&self, files: &Files<'_>, symlinks: &[String], submodules: &[Gitlink]) -> Found {
         let plugins = Plugins::new(self, files);
         let mut links = Links::default();
         let mut found = Found::default();
@@ -580,11 +595,17 @@ impl Gradle<'_> {
             }
         }
         links.settle();
+        let submodules = submodules.iter().map(|g| &g.path);
+        let away = symlinks.iter().chain(submodules.clone());
+        let away: Vec<&str> = away.map(String::as_str).collect();
+        let away = away::noted(self, files, &at, &applies, &away, &scopes.unread);
 
         // Settings scripts.
-        let linked: HashSet<&str> = symlinks.iter().map(String::as_str).collect();
+        let linked = Starts::new(symlinks.iter().cloned());
+        let submodules = Starts::new(submodules.cloned());
         for (root, &s) in &self.settings {
-            if let Some((line, msg)) = links.adds(s) {
+            let away = away.contains(&s).then_some(CODE);
+            if let Some((line, msg)) = links.adds(s).or(away) {
                 found.notes.push((s, line, msg));
             }
             if let Some(line) = self.settings_facts(root).and_then(|f| f.build_file) {
@@ -594,8 +615,11 @@ impl Gradle<'_> {
                 let line = (line > 0).then_some(line);
                 found.notes.push((s, line, not_in_full::MEMBERS));
             }
-            if let Some(line) = self.linked_project(root, &linked) {
+            if let Some(line) = self.project_in(root, &linked) {
                 found.notes.push((s, Some(line), not_in_full::LINK));
+            }
+            if let Some(line) = self.project_in(root, &submodules) {
+                found.notes.push((s, Some(line), not_in_full::MEMBER));
             }
         }
 
@@ -741,7 +765,7 @@ impl Gradle<'_> {
             }
             // What the build that it is of gives all of its projects.
             let lost = p.placed == Placed::Lost;
-            if note.is_none() && (lost || cross.reaches(p)) {
+            if note.is_none() && (lost || cross.reaches(p) || away.contains(&p.script)) {
                 note = Some(CODE);
             }
             // The build logic does not use itself.
@@ -806,29 +830,17 @@ impl Gradle<'_> {
         found
     }
 
-    /// The line of an `include(":a")` whose folder, or one above it, is a
-    /// symbolic link.
-    fn linked_project(&self, root: &str, symlinks: &HashSet<&str>) -> Option<u32> {
-        if symlinks.is_empty() {
+    /// The line of an `include(":a")` or `includeFlat("a")` whose folder, or
+    /// one above it, is in `away`: the symbolic links or the submodules of
+    /// the snapshot.
+    fn project_in(&self, root: &str, away: &Starts) -> Option<u32> {
+        if away.is_empty() {
             return None;
         }
         let f = self.settings_facts(root)?;
-        let mut moved: HashMap<&str, &str> = HashMap::new();
-        for (path, dir) in &f.project_dirs {
-            step(1);
-            moved.entry(path).or_insert(dir);
-        }
-        f.includes
-            .iter()
-            .find(|(path, _)| {
-                step(1);
-                let dir = match moved.get(path.as_str()) {
-                    Some(d) => (*d).to_string(),
-                    None => path.trim_start_matches(':').replace(':', "/"),
-                };
-                join(root, &dir).is_some_and(|d| ups(&d).any(|d| symlinks.contains(d)))
-            })
-            .map(|(_, line)| *line)
+        away::projects_of(f, root)
+            .find(|(dir, _)| dir.as_deref().is_some_and(|d| away.has_start_of(d)))
+            .map(|(_, line)| line)
     }
 }
 

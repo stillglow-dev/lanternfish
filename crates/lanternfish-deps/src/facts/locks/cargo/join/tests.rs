@@ -2921,6 +2921,7 @@ fn an_optional_include_can_be_behind_a_link_or_in_a_submodule() {
                 unread: &[unread.to_string()],
                 gitlinks: &[crate::parser::Gitlink {
                     path: submodule.into(),
+                    is_text: true,
                     commit: "c2".into(),
                 }],
                 symlinks: &[link.to_string()],

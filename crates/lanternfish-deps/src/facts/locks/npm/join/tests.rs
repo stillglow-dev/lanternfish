@@ -5561,6 +5561,7 @@ fn a_file_of_npm_12_counts_by_its_name() {
             .iter()
             .map(|path| crate::parser::Gitlink {
                 path: (*path).into(),
+                is_text: true,
                 commit: "0".into(),
             })
             .collect();

@@ -37,6 +37,8 @@ pub(super) struct Reach {
     pub(super) applies: Vec<(u32, Target)>,
     /// Every word of it.
     pub(super) words: HashSet<String>,
+    /// What matters when some of the build logic is away.
+    pub(super) strange: super::gradle::known::Strange,
 }
 
 /// How a script or a class names a plugin that it applies.
@@ -300,7 +302,16 @@ pub(super) fn registered(toks: &[Tok], m: &[usize]) -> Vec<(Named, Option<String
         if !(class || t.is_id("id")) {
             continue;
         }
+        // `val id = x` is a variable.
+        let before = i.checked_sub(1).and_then(|k| toks.get(k));
+        if before.is_some_and(|b| b.kind == Kind::Ident && b.line == t.line && !b.is_id("else")) {
+            continue;
+        }
         let Some(next) = toks.get(i + 1) else { break };
+        // Nor is `id == x` a value of it.
+        if next.is_p('=') && toks.get(i + 2).is_some_and(|t| t.is_p('=')) {
+            continue;
+        }
         let from = if next.is_p('=') || (class && next.is_p('(')) {
             i + 2
         } else if next.is_p('.') && toks.get(i + 2).is_some_and(|s| s.is_id("set")) {
@@ -700,6 +711,7 @@ pub(super) fn of_script(toks: &[Tok], m: &[usize], kotlin: bool, of: rule::Of<'_
             .chain(applies_a_value(toks, m))
             .collect(),
         words: words(toks, m, kotlin),
+        strange: super::gradle::known::strange(&rule::View { toks, m, kotlin }, of),
     }
 }
 

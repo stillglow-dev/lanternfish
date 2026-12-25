@@ -459,12 +459,15 @@ fn extract(
     max_facts: usize,
 ) -> ParseOutput {
     let mut out = ParseOutput::default();
+    // A path that is not UTF-8 is known in part only ([`crate::parser::gitlinks`]),
+    // so nothing pairs with it.
     let by_path: BTreeMap<&str, &str> = gitlinks
         .iter()
+        .filter(|g| g.is_text)
         .map(|g| (g.path.as_str(), g.commit.as_str()))
         .collect();
     let orphans = |out: &mut ParseOutput, used: &dyn Fn(&str) -> bool| {
-        for g in gitlinks.iter().filter(|g| !used(&g.path)) {
+        for g in gitlinks.iter().filter(|g| !(g.is_text && used(&g.path))) {
             unpaired(
                 out,
                 Provenance {
@@ -657,6 +660,7 @@ mod tests {
         spec.iter()
             .map(|(p, c)| Gitlink {
                 path: (*p).into(),
+                is_text: true,
                 commit: (*c).into(),
             })
             .collect()
@@ -754,6 +758,43 @@ mod tests {
         let out = run(Some(text), &links(&[("3rdparty/curl", C1)]), BASE);
         assert!(out.dependencies.is_empty());
         assert_eq!(out.diagnostics.len(), 2, "{:?}", out.diagnostics);
+    }
+
+    /// Of a path that is not UTF-8 only a part is known, so no section is
+    /// about it, not even one that is written the same.
+    #[test]
+    fn a_path_that_is_not_text_pairs_with_nothing() {
+        let text = "[submodule \"x\"]\n\tpath = x\u{FFFD}\n\turl = https://h/o/x\n";
+        let real = links(&[("x\u{FFFD}", C1)]);
+        let part = vec![Gitlink {
+            is_text: false,
+            commit: C2.into(),
+            ..real[0].clone()
+        }];
+        let about = |out: &ParseOutput| -> Vec<(String, String)> {
+            let of = out.diagnostics.iter().map(|d| &d.provenance);
+            of.map(|p| (p.path.clone(), p.blob_oid.clone())).collect()
+        };
+        let noted = ("x\u{FFFD}".to_string(), C2.to_string());
+        let out = run(Some(text), &part, BASE);
+        assert!(out.dependencies.is_empty() && out.modules.is_empty());
+        assert_eq!(
+            about(&out),
+            [(GITMODULES.into(), "b".into()), noted.clone()]
+        );
+
+        // A U+FFFD that is in the path itself is text like any other.
+        let out = run(Some(text), &real, BASE);
+        assert_eq!(out.dependencies[0].locked_version.as_deref(), Some(C1));
+        assert_eq!(about(&out), []);
+
+        // Both in one tree: each is what it is.
+        for both in [[&real[..], &part].concat(), [&part[..], &real].concat()] {
+            let out = run(Some(text), &both, BASE);
+            assert_eq!(out.dependencies.len(), 1);
+            assert_eq!(out.dependencies[0].locked_version.as_deref(), Some(C1));
+            assert_eq!(about(&out), std::slice::from_ref(&noted));
+        }
     }
 
     #[test]
@@ -966,6 +1007,7 @@ mod tests {
         let gl: Vec<Gitlink> = (0..5000)
             .map(|i| Gitlink {
                 path: format!("s{i}"),
+                is_text: true,
                 commit: C1.into(),
             })
             .collect();

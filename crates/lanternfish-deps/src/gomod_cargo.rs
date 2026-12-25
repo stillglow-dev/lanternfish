@@ -2004,7 +2004,7 @@ mod cargo {
                 listed.entry(m.lock_dir).or_default().push(i);
             }
         }
-        let cut = cut_files(&cx.out.diagnostics);
+        let cut = cut_files(&cx.out.diagnostics.as_slice());
         let mut ways = Ways::new(mans, layout);
         let mut work = Work::new(globs::MAX_STEPS);
         for f in files.iter().filter(|f| basename(&f.path) == "Cargo.lock") {
@@ -4628,6 +4628,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             .iter()
             .map(|path| crate::parser::Gitlink {
                 path: path.to_string(),
+                is_text: true,
                 commit: "c".repeat(40),
             })
             .collect();

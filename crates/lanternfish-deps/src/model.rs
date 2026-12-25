@@ -915,7 +915,7 @@ pub mod computed_name {
 }
 
 /// A note about a file the graph could not fully understand.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Diagnostic {
     /// Where.
     pub provenance: Provenance,

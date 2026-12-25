@@ -18,6 +18,7 @@ use crate::model::{
     Dependency, DiagCode, Diagnostic, Ecosystem, Module, ModuleRole, Provenance, Publication,
     Severity, SnapshotId,
 };
+use crate::shared::Shared;
 
 /// Which size cap applies to a requested file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -73,7 +74,7 @@ pub struct ParseOutput {
     /// Coordinates consumed.
     pub dependencies: Vec<Dependency>,
     /// Everything that was skipped, capped or not understood.
-    pub diagnostics: Vec<Diagnostic>,
+    pub diagnostics: Shared<Diagnostic>,
     /// NuGet projects' own `DevelopmentDependency` (agent-tools §5.2):
     /// `Some(true)` literally true, `Some(false)` absent or literally
     /// false, `None` not a literal.
@@ -81,7 +82,10 @@ pub struct ParseOutput {
     /// Lockfiles with their entries and edges, for the lock tables. They
     /// add nothing to `dependencies`: the rows there come from the parsers
     /// as before.
-    pub locks: Vec<crate::facts::locks::LockOccurrence>,
+    pub locks: Vec<LockOccurrence>,
+    /// The npm and Cargo lockfiles that no parser was given, for the same
+    /// tables ([`Selection::locks`]).
+    pub unread_locks: Shared<LockOccurrence>,
 }
 
 impl ParseOutput {
@@ -106,7 +110,9 @@ impl ParseOutput {
                 }
                 d
             }));
-        self.diagnostics.extend(other.diagnostics);
+        self.diagnostics.append(other.diagnostics);
+        // They are in force for no module, so there is no index to re-base.
+        self.unread_locks.append(other.unread_locks);
         self.dev_dependency
             .extend(other.dev_dependency.into_iter().map(|(m, v)| (shift(m), v)));
         self.locks.extend(other.locks.into_iter().map(|mut l| {
@@ -159,8 +165,11 @@ pub trait EcosystemParser: Send + Sync + std::fmt::Debug {
 /// gitlink as a file; `.gitmodules` maps its path to a URL.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Gitlink {
-    /// Path of the submodule, relative to the root tree.
+    /// Path of the submodule, relative to the root tree. Of one that is not
+    /// UTF-8 each part that is not text stands as U+FFFD.
     pub path: String,
+    /// Whether the path is UTF-8, so that a U+FFFD in it is one.
+    pub is_text: bool,
     /// The pinned commit in the submodule's repo.
     pub commit: String,
 }
@@ -256,16 +265,16 @@ pub fn symlinks(entries: &[TreeEntry]) -> Vec<String> {
         .collect()
 }
 
-/// The gitlink entries of a tree listing (UTF-8 paths only).
+/// The gitlink entries of a tree listing, with their paths written as in
+/// [`symlinks`]: one that is not text can be the folder of a member too.
 pub fn gitlinks(entries: &[TreeEntry]) -> Vec<Gitlink> {
     entries
         .iter()
         .filter(|e| e.mode == EntryMode::Gitlink)
-        .filter_map(|e| {
-            Some(Gitlink {
-                path: e.path_str()?.to_string(),
-                commit: e.oid.clone(),
-            })
+        .map(|e| Gitlink {
+            path: String::from_utf8_lossy(&e.path).into_owned(),
+            is_text: e.path_str().is_some(),
+            commit: e.oid.clone(),
         })
         .collect()
 }
@@ -482,6 +491,13 @@ pub fn lock_format(path: &str) -> Option<(LockFormat, LockReason)> {
         }
     };
     Some((format, LockReason::FormatNotParsed))
+}
+
+/// The place of a lockfile and its content decide the rest.
+impl std::hash::Hash for LockOccurrence {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (&self.path, &self.blob_oid, self.format).hash(state);
+    }
 }
 
 /// The occurrence of a lockfile that is not read here; `None` when the file
@@ -1186,6 +1202,20 @@ mod tests {
         let (none, notes) = select(&named, &parsers, &Limits::DEFAULT);
         assert!(none.is_empty() && notes.is_empty(), "{notes:?}");
 
+        // A workspace can have a member in it all the same.
+        // Two paths that read the same are told apart.
+        let same = entry(EntryMode::Gitlink, "\u{FFFD}/go.mod", 0);
+        let links = gitlinks(&[&named[..], &[same]].concat());
+        let links: Vec<_> = links.iter().map(|g| (g.path.as_str(), g.is_text)).collect();
+        assert_eq!(
+            links,
+            [
+                ("vendor/go.mod", true),
+                ("\u{FFFD}/go.mod", false),
+                ("\u{FFFD}/go.mod", true)
+            ]
+        );
+
         let mut with_link = entries.clone();
         with_link.push(TreeEntry {
             mode: EntryMode::Gitlink,
@@ -1199,6 +1229,7 @@ mod tests {
             gitlinks(&with_link),
             [Gitlink {
                 path: "third_party/googletest".into(),
+                is_text: true,
                 commit: "a".repeat(40)
             }]
         );

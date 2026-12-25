@@ -895,7 +895,8 @@ mod tests {
                 ),
                 dep(0, &lib, "1.2.0", DepSource::Indirect),
             ],
-            diagnostics: vec![],
+            diagnostics: vec![].into(),
+            unread_locks: vec![].into(),
             dev_dependency: vec![],
             locks: vec![],
         };

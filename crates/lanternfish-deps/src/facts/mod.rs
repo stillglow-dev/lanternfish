@@ -158,11 +158,32 @@ use crate::version::{Scheme, Version};
 /// `test-jar` with an empty classifier is the main jar; and in Gradle
 /// `configure(rootProject)` is for the root, and `buildSrc` and an included
 /// folder without a settings script are builds of their own.
-/// 21, 23, 26 to 33 and 36 to 38 are left out: other changes that are not in
+/// 42: the rules of 40 together with those of another line of changes, which was
+/// made beside 17 to 40 and had numbers of its own. Its 17: a uv,
+/// rye or Gradle workspace that can have a member in a submodule is noted, as
+/// npm's and Cargo's are, and so is a submodule at a path that is not UTF-8.
+/// 18: so are a Gradle plugin whose sources can be in a link or a submodule
+/// below `buildSrc` or an included build, and a project of `includeFlat` that
+/// is one; a submodule whose path has a U+FFFD of its own has its edge. 19:
+/// one rule for Gradle build logic of which any part is in a link or a
+/// submodule notes every script that can use it, whatever version a plugin
+/// has there, and so does a `buildSrc` with other folders of sources. 27: what
+/// such logic can add to another project, or by a Kotlin function with a name
+/// of Gradle's own, is noted; so are a helper of an included build whose
+/// sources are not looked at, and a plugin with a version where an included
+/// build registers some by computed ids. 20 to 26 were given to changes made
+/// beside that one. 36: a note on Gradle build logic that is not read is only
+/// made where Gradle has the logic (not on settings for a build that they
+/// include outside of `pluginManagement`, nor on the scripts of the build
+/// itself), and one is made for a helper of a library that the logic takes from
+/// an included build, for one beside a plugin with `apply false`, and for a
+/// project that a closure is given and hands on. 28 to 35 were given to changes
+/// made beside this one.
+/// 21, 23, 26 to 33, 36 to 38 and 41 are left out: other changes that are not in
 /// here can have them.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "40";
+pub const RESOLVER_VERSION: &str = "42";
 
 /// The reason of a value that another entry for the same package can change.
 pub const DECLARED_TWICE: &str = "declared_twice";

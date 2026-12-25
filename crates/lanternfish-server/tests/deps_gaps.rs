@@ -59,6 +59,28 @@ use Want::{Healthy, Not, OfSdk, Parent, Row};
 const DYNAMIC: &str = "[project]\nname = \"app\"\ndynamic = [\"dependencies\"]\n";
 const SETTINGS: (&str, &str) = ("settings.gradle", "rootProject.name = 'app'\n");
 const JAVA: &str = "plugins { id 'java' }\n";
+/// A script that applies a plugin which nothing that is read makes.
+const OWN: &str = "plugins { id 'org.ex.own' }\n";
+const PLUGINS: (&str, &str) = (
+    "buildSrc/build.gradle",
+    "plugins { id 'groovy-gradle-plugin' }\n",
+);
+/// A build that uses a plugin of an included one, and more.
+macro_rules! gradle_included {
+    ($repo:literal, $want:expr, $more:literal) => {
+        (
+            $repo,
+            LEFT,
+            &[
+                ("settings.gradle", "includeBuild 'buildLogic'\n"),
+                ("build.gradle", concat!("plugins { id 'conv' }\n", $more)),
+                ("buildLogic/build.gradle", PLUGINS.1),
+                ("buildLogic/src/main/groovy/conv.gradle", JAVA),
+            ],
+            $want,
+        )
+    };
+}
 const MORE: (&str, &str) = (
     "gradle/deps.gradle",
     "dependencies {\n    implementation 'org.ex:left:1.0'\n}\n",
@@ -1800,6 +1822,306 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Not("settings.gradle"),
     ),
+    // The same with submodules: at the folder of the member, above, below.
+    (
+        "k/uv-submodule",
+        "pypi:left",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = []\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+            ),
+            ("packages/a", SUBMODULE),
+        ],
+        Not("pyproject.toml"),
+    ),
+    (
+        "k/uv-submodule-above",
+        "pypi:left",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = []\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+            ),
+            ("packages", SUBMODULE),
+        ],
+        Not("pyproject.toml"),
+    ),
+    (
+        "k/uv-submodule-below",
+        "pypi:left",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = []\n\n[tool.uv.workspace]\nmembers = [\"packages/**\"]\n",
+            ),
+            ("packages/a/b", SUBMODULE),
+        ],
+        Not("pyproject.toml"),
+    ),
+    (
+        "k/uv-submodule-other",
+        "pypi:left",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = []\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+            ),
+            ("docs/a", SUBMODULE),
+        ],
+        Healthy,
+    ),
+    (
+        "k/gradle-submodule",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'libs:a'\n",
+            ),
+            ("build.gradle", JAVA),
+            ("libs/a", SUBMODULE),
+        ],
+        Not("settings.gradle"),
+    ),
+    (
+        "k/gradle-submodule-above",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'libs:a'\n",
+            ),
+            ("build.gradle", JAVA),
+            ("libs", SUBMODULE),
+        ],
+        Not("settings.gradle"),
+    ),
+    (
+        "k/gradle-submodule-other",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'libs:a'\n",
+            ),
+            ("build.gradle", JAVA),
+            ("docs", SUBMODULE),
+        ],
+        Healthy,
+    ),
+    // `buildSrc` belongs to every build, and has the plugin of this id.
+    (
+        "k/gradle-buildsrc-submodule",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'libs:a'\n",
+            ),
+            ("build.gradle", "plugins { id 'org.ex.own' }\n"),
+            ("buildSrc", SUBMODULE),
+        ],
+        Not("build.gradle"),
+    ),
+    (
+        "k/gradle-buildsrc-link",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'libs:a'\n",
+            ),
+            ("build.gradle", "plugins { id 'org.ex.own' }\n"),
+            ("buildSrc", "link:../secret-target"),
+        ],
+        Not("build.gradle"),
+    ),
+    (
+        "k/gradle-buildsrc-unused",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'libs:a'\n",
+            ),
+            ("build.gradle", JAVA),
+            ("buildSrc", SUBMODULE),
+        ],
+        Healthy,
+    ),
+    // The folders of its sources, at every level, and those of an included
+    // build of which another part is read.
+    gradle!(
+        "k/gradle-buildsrc-src",
+        Not("build.gradle"),
+        OWN,
+        PLUGINS,
+        ("buildSrc/src", SUBMODULE)
+    ),
+    gradle!(
+        "k/gradle-buildsrc-src-link",
+        Not("build.gradle"),
+        OWN,
+        PLUGINS,
+        ("buildSrc/src", "link:../../secret-target")
+    ),
+    gradle!(
+        "k/gradle-buildsrc-main",
+        Not("build.gradle"),
+        OWN,
+        PLUGINS,
+        ("buildSrc/src/main", SUBMODULE)
+    ),
+    gradle!(
+        "k/gradle-buildsrc-groovy",
+        Not("build.gradle"),
+        OWN,
+        PLUGINS,
+        ("buildSrc/src/main/groovy", "link:../../../../secret-target")
+    ),
+    gradle!(
+        "k/gradle-buildsrc-java",
+        Not("build.gradle"),
+        OWN,
+        PLUGINS,
+        ("buildSrc/src/main/java", SUBMODULE)
+    ),
+    gradle!(
+        "k/gradle-buildsrc-kotlin",
+        Not("build.gradle"),
+        OWN,
+        PLUGINS,
+        ("buildSrc/src/main/kotlin", SUBMODULE)
+    ),
+    gradle!(
+        "k/gradle-buildsrc-package",
+        Not("build.gradle"),
+        OWN,
+        PLUGINS,
+        ("buildSrc/src/main/java/org/ex", SUBMODULE)
+    ),
+    gradle!(
+        "k/gradle-buildsrc-project",
+        Not("build.gradle"),
+        OWN,
+        ("buildSrc/settings.gradle", "include 'conv'\n"),
+        ("buildSrc/conv/build.gradle", PLUGINS.1),
+        ("buildSrc/conv/src", SUBMODULE)
+    ),
+    (
+        "k/gradle-included-src",
+        LEFT,
+        &[
+            ("settings.gradle", "includeBuild 'build-logic'\n"),
+            ("build.gradle", OWN),
+            ("build-logic/settings.gradle", "include 'a', 'b'\n"),
+            ("build-logic/a/build.gradle", PLUGINS.1),
+            ("build-logic/a/src/main/java/A.java", "class A {}\n"),
+            ("build-logic/b/build.gradle", PLUGINS.1),
+            ("build-logic/b/src", SUBMODULE),
+        ],
+        Not("build.gradle"),
+    ),
+    // Whatever is away, wherever the logic is, and however it is used.
+    (
+        "k/gradle-included-nested",
+        LEFT,
+        &[
+            ("settings.gradle", "includeBuild 'build-logic'\n"),
+            (
+                "build.gradle",
+                "plugins { id 'org.ex.own' version '1.0' }\n",
+            ),
+            ("build-logic/settings.gradle", "includeBuild '../base'\n"),
+            ("build-logic/build.gradle", PLUGINS.1),
+            ("build-logic/src/main/java/A.java", "class A {}\n"),
+            ("base/build.gradle", PLUGINS.1),
+            ("base/src", SUBMODULE),
+        ],
+        Not("build.gradle"),
+    ),
+    gradle!(
+        "k/gradle-buildsrc-helper",
+        Not("build.gradle"),
+        "org.ex.Helper.deps(project)\n",
+        PLUGINS,
+        (
+            "buildSrc/src/main/java/org/ex",
+            "link:../../../../../../secret-target"
+        )
+    ),
+    gradle!(
+        "k/gradle-buildsrc-src-unused",
+        Healthy,
+        JAVA,
+        PLUGINS,
+        ("buildSrc/src", SUBMODULE)
+    ),
+    gradle!(
+        "k/gradle-buildsrc-test",
+        Healthy,
+        OWN,
+        PLUGINS,
+        ("buildSrc/src/test", SUBMODULE),
+        ("buildSrc/docs", "link:../../secret-target")
+    ),
+    // Kotlin code there can have a function of any name.
+    gradle!(
+        "k/gradle-buildsrc-license",
+        Healthy,
+        "license()\n",
+        PLUGINS,
+        ("buildSrc/src", SUBMODULE)
+    ),
+    (
+        "k/gradle-buildsrc-license-kts",
+        LEFT,
+        &[
+            ("build.gradle.kts", "license()\n"),
+            PLUGINS,
+            ("buildSrc/src", SUBMODULE),
+        ],
+        Not("build.gradle.kts"),
+    ),
+    // Nothing is away, and the sources are in a folder that is not looked at.
+    gradle_included!(
+        "k/gradle-included-helper",
+        Not("build.gradle"),
+        "org.ex.Common.on(project)\n"
+    ),
+    gradle_included!("k/gradle-included-read", Healthy, ""),
+    // `includeFlat`: a project beside the folder of the settings script.
+    (
+        "k/gradle-flat-submodule",
+        LEFT,
+        &[
+            ("app/settings.gradle", "includeFlat 'x'\n"),
+            ("app/build.gradle", JAVA),
+            ("x", SUBMODULE),
+        ],
+        Not("app/settings.gradle"),
+    ),
+    (
+        "k/gradle-flat-link",
+        LEFT,
+        &[
+            ("app/settings.gradle", "includeFlat 'y', 'x'\n"),
+            ("app/build.gradle", JAVA),
+            ("x", "link:secret-target"),
+        ],
+        Not("app/settings.gradle"),
+    ),
+    (
+        "k/gradle-flat-missing",
+        LEFT,
+        &[
+            ("app/settings.gradle", "includeFlat 'x'\n"),
+            ("app/build.gradle", JAVA),
+            ("app/x", SUBMODULE),
+        ],
+        Healthy,
+    ),
     // `project(':a')` is at another place, and that is the link.
     (
         "k/gradle-moved",
@@ -2340,6 +2662,32 @@ fn a_missing_fact_is_said_for_its_own_module() {
         assert_eq!(named(Some("b/"), c), ['b']);
         assert_eq!(named(Some("b/build.gradle"), c), ['b']);
         assert_eq!(named(Some("a/build.gradle"), c), []);
+    }
+}
+
+/// A plugin that is away and that one project applies can add to another one:
+/// the build facts of that one are not complete either.
+#[test]
+fn a_plugin_that_is_away_leaves_no_module_complete() {
+    let dir = fixture_dir();
+    let make = |id: &str, a: &str| {
+        let files = [
+            ("settings.gradle", "include 'a', 'b'\n"),
+            ("a/build.gradle", a),
+            ("b/build.gradle", JAVA),
+            PLUGINS,
+            ("buildSrc/src", SUBMODULE),
+        ];
+        repo(&dir, id, &files)
+    };
+    let b = build(&dir, vec![make("t/own", OWN), make("t/java", JAVA)]);
+    for (r, complete) in [("t/own", false), ("t/java", true)] {
+        let core = core_on(&b, &b.graph, &[r], Arm::Deps);
+        for module in ["a", "b"] {
+            let args = json!({"repo": r, "module": module});
+            let a = ask(&core, "lf_deps_build_facts", args);
+            assert_eq!(a["ok"]["complete"], json!(complete), "{r} {module}: {a}");
+        }
     }
 }
 

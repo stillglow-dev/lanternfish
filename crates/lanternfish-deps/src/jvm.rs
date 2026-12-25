@@ -443,6 +443,8 @@ pub(crate) fn join(dir: &str, rel: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod away_tests;
+#[cfg(test)]
 mod certain_tests;
 #[cfg(test)]
 mod forms;

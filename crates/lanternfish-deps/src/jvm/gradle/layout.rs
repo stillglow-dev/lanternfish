@@ -50,6 +50,9 @@ pub(super) struct Layout {
     include_any: bool,
     /// The paths that only a statement includes which need not run.
     gated_in: HashSet<String>,
+    /// By path: the first line that names the project in an `include`, or
+    /// gives it a folder.
+    lines: HashMap<String, u32>,
     /// The folders that projects were moved to.
     moved: Vec<String>,
     /// The first line that may move projects in a way that is not read.
@@ -227,12 +230,12 @@ impl Layout {
                             gated && (!by_loop || i < branch || left || outer == Some(&true));
                         for path in all {
                             step(1);
-                            out.include(path, flat, gated);
+                            out.include(path, flat, gated, t.line);
                         }
                         continue;
                     }
                     match a.as_slice() {
-                        [s] if is_plain(s) => out.include(&s.text, flat, gated),
+                        [s] if is_plain(s) => out.include(&s.text, flat, gated, s.line),
                         [s] if out.includes.len() < MAX_TEMPLATES
                             && let Some(of) = Template::of(&path_of(&s.text)) =>
                         {
@@ -249,7 +252,7 @@ impl Layout {
                 && !strange
                 && (v.begins(i) || v.after_head(i.wrapping_sub(1)))
                 && let Some((path, dir, end)) = moves(v, i)
-                && out.place(path, dir, always)
+                && out.place(path, dir, always, t.line)
             {
                 if gated {
                     out.gated.get_or_insert(t.line);
@@ -285,8 +288,9 @@ impl Layout {
     }
 
     /// `gated`: the statement need not run.
-    fn include(&mut self, text: &str, flat: bool, gated: bool) {
+    fn include(&mut self, text: &str, flat: bool, gated: bool, line: u32) {
         let path = path_of(text);
+        self.lines.entry(path.clone()).or_insert(line);
         if flat {
             let dir = format!("../{}", path.trim_start_matches(':'));
             self.note_gated(&path, gated);
@@ -323,10 +327,11 @@ impl Layout {
 
     /// Give the project `path` the folder `dir`; `always`: the statement runs
     /// whatever happens. Whether that is understood.
-    fn place(&mut self, path: String, dir: String, always: bool) -> bool {
+    fn place(&mut self, path: String, dir: String, always: bool, line: u32) -> bool {
         match (Template::of(&path), Template::of(&dir)) {
             (None, None) => {
                 self.moved.push(dir.clone());
+                self.lines.entry(path.clone()).or_insert(line);
                 if always {
                     self.dirs.insert(path, vec![dir]);
                     return true;
@@ -386,6 +391,26 @@ impl Layout {
         all.retain(|d| seen.insert(d.clone()));
         let sure = all.len() == 1 && !self.unsure(path);
         Some((all, sure))
+    }
+
+    /// Every folder that a project can have which a statement names, from
+    /// that of the settings, with the line.
+    pub(super) fn places(&self) -> impl Iterator<Item = (String, u32)> {
+        let mut all: Vec<(&str, u32)> = self.lines.iter().map(|(p, l)| (&p[..], *l)).collect();
+        all.sort_unstable_by_key(|&(path, line)| (line, path));
+        all.into_iter().flat_map(|(path, line)| {
+            let dirs = self.folders(path).map_or_else(Vec::new, |f| f.0);
+            dirs.into_iter().map(move |d| (d, line))
+        })
+    }
+
+    /// Whether there can be projects, or folders of them, that
+    /// [`Self::places`] does not have.
+    pub(super) fn has_more(&self) -> bool {
+        self.include_any
+            || !self.includes.is_empty()
+            || !self.both.is_empty()
+            || self.unread.is_some()
     }
 
     /// Whether some `include` that is not a plain string can name `path`, or a
