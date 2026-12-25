@@ -380,10 +380,10 @@ impl ResolvedOut {
         }
     }
 
-    /// Whether the value is that of a `uv.lock` or `poetry.lock`, which has a
-    /// row for each scope that a version is there for.
+    /// Whether a line of a `uv.lock` or `poetry.lock` supplied the value: these
+    /// have a row for each scope that a version is there for.
     pub(crate) fn is_of_scopes(&self) -> bool {
-        let at = self.cite.as_deref().filter(|_| self.source == "lockfile");
+        let at = self.cite.as_deref();
         let path = at.and_then(|c| c.rsplit_once("#L")).map(|(p, _)| p);
         path.is_some_and(|p| {
             let name = p.rsplit(['/', ':']).next();

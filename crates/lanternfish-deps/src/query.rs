@@ -784,15 +784,24 @@ impl EdgeOut {
         range: &crate::version::Range,
         wanted: impl Fn(&str) -> bool,
     ) -> Vec<Option<&'static str>> {
+        self.buckets_by(wanted, |r| r.bucket(eco, range))
+    }
+
+    /// [`Self::buckets`] as `bucket` tells them.
+    fn buckets_by(
+        &self,
+        wanted: impl Fn(&str) -> bool,
+        bucket: impl Fn(&crate::facts::serve::ResolvedOut) -> &'static str,
+    ) -> Vec<Option<&'static str>> {
         if self.by_scope.is_empty() {
-            return vec![self.resolved.as_ref().map(|r| r.bucket(eco, range))];
+            return vec![self.resolved.as_ref().map(bucket)];
         }
         let of: Vec<_> = self.by_scope.iter().filter(|(s, _)| wanted(s)).collect();
         // Beside another requirement, one that no version of Python has says
         // nothing.
         let some = of.iter().any(|(_, r)| !r.is_left_out());
         let of = of.iter().filter(|(_, r)| !some || !r.is_left_out());
-        let all: Vec<_> = of.map(|(_, r)| Some(r.bucket(eco, range))).collect();
+        let all: Vec<_> = of.map(|(_, r)| Some(bucket(r))).collect();
         if all.is_empty() { vec![None] } else { all }
     }
 
@@ -843,15 +852,12 @@ impl EdgeOut {
     ) -> Vec<Option<&'static str>> {
         let mut found = self.buckets_in_lock(eco, range, &wanted);
         if found.is_empty() {
-            let mut found = self.buckets(eco, range, &wanted);
-            // The lockfile has it for other scopes alone.
-            let own = self.by_scope.iter().filter(|(s, _)| wanted(s));
-            let mut own = own.map(|(_, r)| r).chain(&self.resolved);
-            if !self.in_lock.is_empty() && own.any(|r| r.is_of_scopes()) {
-                let inside = found.iter_mut().filter(|b| **b == Some("inside"));
-                inside.for_each(|b| *b = Some("maybe"));
-            }
-            return found;
+            // A version of a lockfile that has it for other scopes alone.
+            let elsewhere = self.in_lock.iter().any(|(_, r)| r.is_of_scopes());
+            return self.buckets_by(wanted, |r| match r.bucket(eco, range) {
+                "inside" if elsewhere && r.source == "lockfile" => "maybe",
+                found => found,
+            });
         }
         let one = match (self.by_scope.as_slice(), self.declared.as_slice()) {
             ([], [d]) => self.resolved.as_ref().filter(|_| wanted(&d.scope)),

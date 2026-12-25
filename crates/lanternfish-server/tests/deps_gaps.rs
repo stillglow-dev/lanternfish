@@ -6504,7 +6504,7 @@ fn what_is_locked_for_one_scope_is_not_said_of_another() {
                 (
                     "poetry.lock",
                     entry("left", "1.0", "")
-                        .replace("\n\n", "\noptional = true\ngroups = [\"main\"]\n\n")
+                        .replace("\n\n", "\noptional = true\ngroups = [\"main\"]\nmarkers = \"extra == \\\"web\\\"\"\n\n")
                         + &entry("tool", "1.0", "groups = [\"main\"]")
                         + &end("2.1"),
                 ),
@@ -7426,7 +7426,7 @@ fn a_marker_on_a_release_leaves_both_versions() {
             &["2.10 runtime", "3.4 runtime"],
         ));
     }
-    let says = vec![
+    let says = [
         ("any", "pypi:idna@<3", "runtime", "supported"),
         ("any", "pypi:idna@>=3", "runtime", "supported"),
         ("any", "pypi:idna@>=4", "runtime", "contradicted"),
@@ -7652,6 +7652,26 @@ fn a_version_that_depends_on_what_else_is_installed_is_not_certain() {
             says: vec![
                 ("any", "pypi:left@>=1", "runtime", "unverifiable"),
                 ("any", "pypi:left@>=1", "dev", "supported"),
+            ],
+        },
+        Locked {
+            // Nor is an optional one that no extra has, beside the tests.
+            id: "o/lone-and-test",
+            files: vec![
+                (
+                    "pyproject.toml",
+                    poetry_app(
+                        "left = {version = \"*\", optional = true}",
+                        "[tool.poetry.group.test.dependencies]\nleft = \"==1.0\"\n",
+                    ),
+                ),
+                ("poetry.lock", poetry_entry("left", "1.0", "") + POETRY_END),
+            ],
+            has: vec![("left", &["1.0 test"])],
+            says: vec![
+                ("any", "pypi:left@==1.0", "runtime", "unverifiable"),
+                ("any", "pypi:left@==1.0", "dev", "supported"),
+                ("any", "pypi:left@<1", "runtime", "contradicted"),
             ],
         },
         Locked {
