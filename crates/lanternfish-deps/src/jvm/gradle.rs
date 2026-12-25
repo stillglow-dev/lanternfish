@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::{Out, at, dep, gradle_reach, join, maven_coord, toml, version_constraint};
 
 mod given;
+mod helper;
 mod layout;
 mod places;
 pub(in crate::jvm) mod rule;

@@ -2227,6 +2227,73 @@ fun local() { val shadow = "nope" }
     assert_robust(&spec);
 }
 
+/// The same when a function of the settings makes the projects, as in
+/// kotlinx.coroutines: the filter goes by their names, and these are known.
+#[test]
+fn a_filter_counts_for_projects_that_a_function_of_the_settings_makes() {
+    let settings = r#"rootProject.name = "kx"
+fun module(path: String) {
+    val i = path.lastIndexOf("/")
+    val name = path.substring(i + 1)
+    include(name)
+    project(":$name").projectDir = file(path)
+}
+include("kx-core")
+module("test-utils")
+module("kx-bom")
+module("integration/kx-io")
+if (JavaVersion.current().isJava11Compatible()) {
+    module("ui/kx-fx")
+}
+"#;
+    let files = |settings: &str| {
+        run(&[
+            ("settings.gradle.kts", settings),
+            (
+                "build.gradle.kts",
+                r#"allprojects { group = "org.kx" }
+configure(subprojects.filter { !sourceless.contains(it.name) && it.name != testUtils }) {
+    dependencies { add("testImplementation", project(":$testUtils")) }
+}
+configure(subprojects.filter { !sourceless.contains(it.name) && it.name != coreModule }) {
+    dependencies { add("api", project(":$coreModule")) }
+}
+"#,
+            ),
+            (
+                "buildSrc/src/main/kotlin/Projects.kt",
+                "val coreModule = \"kx-core\"\nval testUtils = \"test-utils\"\nval sourceless = setOf(\"kx\", \"kx-bom\")\n",
+            ),
+            ("kx-core/build.gradle.kts", "\n"),
+            ("test-utils/build.gradle.kts", "\n"),
+            ("kx-bom/build.gradle.kts", "\n"),
+            ("integration/kx-io/build.gradle.kts", "\n"),
+            ("ui/kx-fx/build.gradle.kts", "\n"),
+        ])
+    };
+    let on = |out: &ParseOutput, dir: &str| {
+        let manifest = format!("{dir}/build.gradle.kts");
+        ["org.kx:kx-core", "org.kx:test-utils"].map(|c| deps(out, &manifest, c).len())
+    };
+    let out = files(settings);
+    for (dir, want) in [
+        ("kx-core", [0, 1]),
+        ("test-utils", [1, 0]),
+        ("kx-bom", [0, 0]),
+        ("integration/kx-io", [1, 1]),
+        ("ui/kx-fx", [1, 1]),
+    ] {
+        assert_eq!(on(&out, dir), want, "{dir}");
+    }
+    // One that does something else too is not read: then no project is known
+    // to be out of the filter.
+    let more = settings.replace("file(path)\n", "file(path)\n    println(name)\n");
+    let unread = files(&more);
+    assert_eq!(on(&unread, "kx-bom"), [1, 1]);
+    // The rows say so, and those that are read do not.
+    assert_eq!([&out, &unread].map(by_filter), [0, 2]);
+}
+
 /// A filter that is not read is a condition for what publishes a project: one
 /// with the name of a test project is not taken as published by it.
 #[test]

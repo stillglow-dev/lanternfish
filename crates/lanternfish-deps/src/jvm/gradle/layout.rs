@@ -7,7 +7,8 @@
 //! ([`folder`]). One that need not run says which project a folder is for all
 //! the same, and so does one with a variable in both names
 //! (`project(":a-$x").projectDir = file("b/a-$x")`): the project can then be
-//! in several folders. A settings script is code, though, and can move its
+//! in several folders. A function that does both with the folder that it is
+//! called with is followed too ([`Helper`]). A settings script is code, though, and can move its
 //! projects in any other way: with a name that it computes, by a function, in
 //! a loop over all. Then it is not known which project a script is for
 //! ([`Placed`]), so a value that another project can give it is not certain,
@@ -15,6 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::helper::Helper;
 use super::rule::{View, assigns};
 use super::unread::Files;
 use super::{Gradle, Kind, Tok, call_args, dirname, join, logical_end, under, values};
@@ -178,6 +180,7 @@ impl Layout {
             names.iter().any(|w| v.id(i, w)) && v.defined_here(i) && !v.id(i - 1, "new")
         };
         let strange = (1..v.toks.len()).any(own);
+        let helper = Helper::of(v).filter(|_| !strange);
         let mut open = 0usize;
         let mut branch = 0usize;
         let mut done = 0usize;
@@ -217,6 +220,18 @@ impl Layout {
                 continue;
             }
             let always = open == 0 && i >= branch && !left;
+            if let Some(end) = helper.as_ref().and_then(|h| h.skip(i)) {
+                done = end;
+                continue;
+            }
+            if let Some((name, dir)) = helper.as_ref().and_then(|h| h.call(v, i)) {
+                out.include(name, false);
+                if !out.place(path_of(name), dir.to_string(), always) {
+                    out.unread.get_or_insert(t.line);
+                    out.named.insert(path_of(name));
+                }
+                continue;
+            }
             if own
                 && !strange
                 && (v.begins(i) || v.after_head(i.wrapping_sub(1)))
@@ -753,5 +768,105 @@ mod tests {
         ] {
             assert_eq!(of(s).unread, None, "{s}");
         }
+    }
+
+    /// A function that makes a project from its folder.
+    #[test]
+    fn a_function_for_projects_is_followed_when_all_of_it_is_read() {
+        let of = |s: &str| {
+            let toks = lex(s, true, 64);
+            let m = matching(&toks);
+            let v = View {
+                toks: &toks,
+                m: &m,
+                kotlin: true,
+            };
+            Layout::of(&v)
+        };
+        let after = "fun module(path: String) {\n val name = path.substringAfterLast(\"/\")\n include(name)\n project(\":$name\").projectDir = file(path)\n}\n";
+        let index = "fun module(path: String) {\n val i = path.lastIndexOf(\"/\")\n val name = path.substring(i + 1)\n include(name)\n project(\":${name}\").projectDir = file(path)\n}\n";
+        for (calls, path, want) in [
+            ("module(\"a\")", ":a", "a"),
+            ("module(\"x/a\")", ":a", "x/a"),
+            ("module(\"x/y/a\")", ":a", "x/y/a"),
+            ("module(\"x/a\"); module(\"y/b\")", ":a", "x/a"),
+            ("module(\"x/a\")\nmodule(\"y/a\")", ":a", "y/a"),
+            ("if (q) {\n module(\"x/a\")\n}", ":a", "a x/a"),
+            ("if (q) module(\"x/a\")", ":a", "a x/a"),
+            ("fun g() {\n module(\"x/a\")\n}", ":a", "a x/a"),
+        ] {
+            for f in [after, index] {
+                for s in [format!("{f}{calls}\n"), format!("{calls}\n{f}")] {
+                    let l = of(&s);
+                    let dirs = l.dirs.get(path).map(|d| d.join(" "));
+                    assert_eq!(dirs.as_deref(), Some(want), "{s}");
+                    assert_eq!(
+                        (l.unread, l.any, l.include_any),
+                        (None, false, false),
+                        "{s}"
+                    );
+                }
+            }
+        }
+        // Another function, or another use of it.
+        let one = "module(\"x/a\")\n";
+        let with = |from: &str, to: &str| {
+            assert!(after.contains(from), "{from}");
+            format!("{}{one}", after.replace(from, to))
+        };
+        for s in [
+            with("(path: String)", "(path: String, b: Boolean = false)"),
+            with("(path: String)", "(path: Any)"),
+            with("AfterLast", "BeforeLast"),
+            with("AfterLast", "After"),
+            with("\"/\"", "\"-\""),
+            with("include(name)", "include(path)"),
+            with("include(name)", "include(\"x-$name\")"),
+            with("include(name)", "if (name != \"a\") include(name)"),
+            with("\":$name\"", "\":x$name\""),
+            with("\":$name\"", "\":$path\""),
+            with("file(path)", "file(name)"),
+            with("file(path)", "file(\"z/$path\")"),
+            with("file(path)", "file(path).parentFile"),
+            with("file(path)\n", "file(path)\n println(name)\n"),
+            with("fun module", "private fun module"),
+            with("\n}\n", "\n}\nfun file(x: String) = f(x)\n"),
+            with("\n}\n", "\n}\nfun include(x: String) = f(x)\n"),
+            with("\n}\n", "\n}\nfun module(x: Int) { }\n"),
+            index.replace("i + 1", "i + 2") + one,
+            index.replace("substring(i", "substring(j") + one,
+            index.replace("val i", "val name") + one,
+            format!("object O {{\n{after}}}\n{one}"),
+            format!("{after}module(d)\n"),
+            format!("{after}module(\"x/$d\")\n"),
+            format!("{after}module(\"../a\" + d)\n"),
+            format!("{after}module(\"../a\")\n"),
+            format!("{after}module(\"/a\")\n"),
+            format!("{after}module(\"x/\")\n"),
+            format!("{after}module(\"x:a\")\n"),
+            format!("{after}module(\"x/a\").also {{ }}\n"),
+            format!("{after}listOf(\"x/a\").forEach(::module)\n"),
+            format!("{after}for (d in all) module(d)\n"),
+            format!("{after}{one}println(\"${{module(\"b\")}}\")\n"),
+            format!("{after}{one}module(d)\n"),
+        ] {
+            let l = of(&s);
+            assert!(l.unread.is_some() && l.any, "{s}");
+        }
+        // Groovy has no types to go by.
+        let toks = lex(after, false, 64);
+        let m = matching(&toks);
+        let v = View {
+            toks: &toks,
+            m: &m,
+            kotlin: false,
+        };
+        assert!(Layout::of(&v).unread.is_some());
+        // More folders for one project than are kept.
+        let more: String = (0..=MAX_FOLDERS)
+            .map(|k| format!("if (q) module(\"x{k}/a\")\n"))
+            .collect();
+        let l = of(&format!("{after}{more}"));
+        assert!(l.unread.is_some() && l.named.contains(":a"));
     }
 }
