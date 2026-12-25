@@ -1857,7 +1857,14 @@ fn a_gradle_fact_has_no_variable_that_can_change() {
     // What the root project has by name is not what this one has.
     let of_root = "dependencies { implementation \"g:a:${rootProject.ext['v']}\" }\n";
     let own = format!("ext.v = '1.4'\n{of_root}");
-    for (app, props) in [(own.as_str(), ""), (of_root, "v=1.4")] {
+    let own_extra = own.replace("rootProject.ext", "rootProject.extra");
+    let of_extra = of_root.replace("rootProject.ext", "rootProject.extra");
+    for (app, props) in [
+        (own.as_str(), ""),
+        (of_root, "v=1.4"),
+        (own_extra.as_str(), ""),
+        (of_extra.as_str(), "v=1.4"),
+    ] {
         let files = [
             ("build.gradle", "ext.v = '1.7'"),
             ("gradle.properties", props),

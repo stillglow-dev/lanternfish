@@ -4254,6 +4254,16 @@ fn an_entry_of_a_map_has_each_value_that_it_can_have() {
             "{vars} {notation}"
         );
     }
+    // One that a block among the dependencies has for itself.
+    let text = "val v = \"1.4\"\ndependencies {\n  run {\n    val v = \"1.7\"\n    \
+                implementation(\"g:a:$v\")\n  }\n}\n";
+    let out = run(&[("build.gradle.kts", text)]);
+    assert_eq!(raw(one(&out, "build.gradle.kts", "g:a")), Some("1.4 | 1.7"));
+    let text = "val v = \"1.4\"\nrun {\n  val v = \"1.7\"\n  \
+                dependencies { implementation(\"g:b:$v\") }\n}\n\
+                dependencies { implementation(\"g:a:$v\") }\n";
+    let out = run(&[("build.gradle.kts", text)]);
+    assert_eq!(raw(one(&out, "build.gradle.kts", "g:a")), Some("1.4 | 1.7"));
     // A whole notation in a map, and in a sum.
     let text = "ext.libs2 = [a: 'g:a:1.4']\ndef v = '1.5'\ndependencies {\n  \
                 implementation libs2.a\n  api 'g:b:' + v\n  api 'g:c:' + find()\n}\n";
@@ -4563,12 +4573,22 @@ fn a_configuration_counts_where_another_extends_it() {
             "implementation 'g:a:1.4'\n  compileOnly 'g:a:1.7'",
             &["1.4 & 1.7 ? ", "1.4 ? "],
         ),
+        // They are there where anything is declared for them.
+        (
+            "api 'g:a:1.4'\n  implementation 'g:a:1.7'\n  testFixturesApi 'g:b:1'",
+            &["1.4 & 1.7 ? ", "1.4 ? ", "1.4 ? 1.7", "1.7 ? 1.4"],
+        ),
         // A strict range binds the project that states it alone.
         (
             "testFixturesApi 'g:a:[1.4,2.0)!!'",
             &["[1.4,2.0)!! ? ", " ? [1.4,2.0)!!"],
         ),
     ] {
+        let plugins = if deps.contains("testFixtures") {
+            ""
+        } else {
+            plugins
+        };
         let text = format!("{plugins}dependencies {{\n  {deps}\n}}\n");
         let mut got = said(&[("build.gradle", &text)], "build.gradle");
         got.sort();

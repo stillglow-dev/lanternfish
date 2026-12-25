@@ -520,11 +520,13 @@ impl Sites<'_> {
 
     fn declared(&mut self, name: &str, val: Val, line: u32, at: (usize, usize), shared: bool) {
         // One inside a block is another variable, which only the block reads.
-        if self.block().is_some_and(|b| !b.ext) && !shared && !self.is_weighty() {
+        let nested = self.block().is_some_and(|b| !b.ext) && !shared;
+        if nested && !self.is_weighty() {
             self.is_own_in_block(name);
             return;
         }
-        self.push(name, val, line, at, false, true);
+        // After the block the one outside of it is meant again.
+        self.push(name, val, line, at, nested, true);
         if let Some(site) = self.found.last_mut().filter(|_| shared) {
             site.shared = true;
         }
