@@ -405,6 +405,23 @@ impl<'p> Search<'p> {
             .collect()
     }
 
+    /// Of `found` the entries that `first` names, on whatever environment, and
+    /// what these bring along.
+    fn named(&mut self, first: &[&'p Need], found: &Reached<'p>) -> Vec<bool> {
+        let mut seen = vec![false; self.pkgs.len()];
+        let mut todo: Vec<&'p Need> = first.to_vec();
+        let pkgs = self.pkgs;
+        while let Some(need) = todo.pop() {
+            for &i in self.meant(need).iter().filter(|i| found.has(**i)) {
+                if !std::mem::replace(&mut seen[i], true) {
+                    step(1 + pkgs[i].deps.len());
+                    todo.extend(&pkgs[i].deps);
+                }
+            }
+        }
+        seen
+    }
+
     /// Which of several versions Poetry installs with `first` where its
     /// lockfile does not say. What has to be there refuses some; of the others
     /// it takes the highest, unless one of those refuses another one. Which it
@@ -1052,7 +1069,8 @@ fn uses_of_poetry<'p>(
         all
     };
     let wanted = Wanted::of(starts, &search.envs);
-    let plain = |i: &usize| !matches!(pkgs[*i].groups, Groups::Said(_));
+    let said = |p: &Entry| matches!(p.groups, Groups::Said(_));
+    let plain = |i: &usize| !said(&pkgs[*i]);
     let mut names = search.by_name.values();
     let several = names.any(|all| all.len() > 1 && all.iter().any(plain));
     let of_extras = all_of(&wanted.extras.iter().map(Vec::as_slice).collect::<Vec<_>>());
@@ -1144,6 +1162,30 @@ fn uses_of_poetry<'p>(
                 if kind == Scope::Runtime {
                     mark_direct(search, starts, &extras, &found, scopes);
                 }
+            }
+        }
+        if kind != Scope::Optional && !wanted.optional.is_empty() && !pkgs.iter().any(said) {
+            // Poetry takes an entry for one that is not optional when the project
+            // or a group names it too, also under a marker that is not met. What
+            // is optional alone is installed there then, with what it needs.
+            let own = match kind {
+                Scope::Runtime => wanted.run.clone(),
+                _ => {
+                    let own = wanted.groups.iter().filter(|(k, _)| *k == kind);
+                    all_of(&own.map(|(_, n)| n.as_slice()).collect::<Vec<_>>())
+                }
+            };
+            let there = match several {
+                true => {
+                    let with = all_of(&[&wanted.run, &own, &wanted.optional]);
+                    within(&choose(search, &with).allowed, &there)
+                }
+                false => there.clone(),
+            };
+            let found = search.reach(&wanted.optional, &extras, Some(&there));
+            let named = search.named(&own, &found);
+            for (s, _) in scopes.iter_mut().zip(named).filter(|(_, named)| *named) {
+                add(s, kind, Certainty::Open);
             }
         }
         if kind == Scope::Optional && !wanted.lone.is_empty() {

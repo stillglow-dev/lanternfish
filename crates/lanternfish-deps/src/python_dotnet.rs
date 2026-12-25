@@ -11156,6 +11156,66 @@ source = { registry = "https://pypi.org/simple" }
         assert_eq!(rows, ["left 1.0 dev", "left 2.0 compile"]);
     }
 
+    /// Poetry installs an optional package without its extra where something else
+    /// names it under a marker that is not met.
+    #[test]
+    fn an_optional_package_that_a_group_names_too_may_be_there() {
+        let left = poetry_package("left", "1.0", "") + &poetry_package("left", "2.0", "");
+        let main = "left = [{version = \"<2\", python = \"<3.12\", optional = true}, {version = \">=2\", python = \">=3.12\", optional = true}]";
+        let of = |main: &str, dev: &str, lock: &str| {
+            let more = format!(
+                "[tool.poetry.extras]\nx = [\"left\"]\n[tool.poetry.group.dev.dependencies]\n{dev}"
+            );
+            let lock = left.clone() + lock + "[extras]\nx = [\"left\"]\n";
+            let mut rows = poetry_rows(main, &more, &lock);
+            rows.retain(|r| r.starts_with("left"));
+            rows
+        };
+        let optional = ["left 1.0 optional", "left 2.0 optional"];
+        let want = |more: &[&'static str]| {
+            let mut all = [&optional[..], more].concat();
+            all.sort_unstable();
+            all
+        };
+        let dev = "left = {version = \"*\", python = \">=3.12\"}";
+        assert_eq!(
+            of(main, dev, ""),
+            want(&["left 1.0; or none dev", "left 2.0 dev"])
+        );
+        // Also where the group needs it for another package, and only a version
+        // that this one takes.
+        let tool = poetry_package(
+            "tool",
+            "1.0",
+            "left = {version = \">=2\", python = \">=3.12\"}",
+        );
+        assert_eq!(of(main, "tool = \"*\"", &tool), want(&["left 2.0 dev"]));
+        // What another package names is not told by that.
+        let tool = poetry_package(
+            "tool",
+            "1.0",
+            "left = {version = \"*\", python = \">=3.12\"}",
+        );
+        let main = format!("{main}\ntool = \"*\"");
+        assert_eq!(of(&main, "", &tool), want(&["left 2.0 runtime"]));
+        // What comes along with such a one is there too.
+        let deep = left.replacen(
+            "[package.dependencies]\n",
+            "[package.dependencies]\nmore = \"*\"\n",
+            1,
+        ) + &poetry_package("more", "1.0", "");
+        let more = format!(
+            "[tool.poetry.extras]\nx = [\"left\"]\n[tool.poetry.group.dev.dependencies]\n{dev}"
+        );
+        let first = main.split('\n').next().unwrap();
+        let rows = poetry_rows(first, &more, &(deep + "[extras]\nx = [\"left\"]\n"));
+        assert_eq!(
+            rows[4..],
+            ["more 1.0; or none dev", "more 1.0; or none optional"]
+        );
+        assert_eq!(of(main.split('\n').next().unwrap(), "", ""), optional);
+    }
+
     /// An optional package without an extra, in the older formats, and one that
     /// no platform has.
     #[test]
