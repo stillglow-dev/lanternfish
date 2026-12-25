@@ -13,177 +13,24 @@
 //!
 //! Then nothing is known of what the logic does, whatever else of it was
 //! read. So a script that can use it is noted unless all in it is **Gradle's
-//! own** ([`strange`]): every plugin and every name. A plugin with a version
+//! own** ([`super::known`]): every plugin and every name. A plugin with a version
 //! comes from outside only where no included build can be in its place: Gradle
 //! ignores the version then, and refuses one for a plugin of `buildSrc`.
+//!
+//! What such a script applies can add to any project of its build, so all of
+//! these are noted with it.
+//!
+//! An included build whose sources are in a folder that is not looked at is
+//! there, and its scripts are read. So only the names count for that.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::given::target_of;
-use super::rule::{HARMLESS, Of, View, is_configuration, is_keyword};
 use super::unread::Files;
-use super::{
-    Facts, Gradle, Kind, ScriptKind, dirname, gradle_reach, idents_of, join, script_kind, under,
-};
-use crate::folders::{Folders, is_in};
+use super::{Facts, Gradle, ScriptKind, dirname, gradle_reach, join, script_kind, under};
+use crate::folders::Folders;
 use crate::work::step;
 use gradle_reach::Named;
-
-/// What a script says that matters when some of the build logic is away.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(in crate::jvm) struct Strange {
-    /// It has a name that is not known to be Gradle's own, or its own.
-    pub(in crate::jvm) names: bool,
-    /// It names other projects.
-    others: bool,
-    /// It names folders of sources that are not those that are read.
-    sources: bool,
-}
-
-/// Names that Gradle, its own plugins, Java, Kotlin and Groovy have, as far
-/// as ordinary build scripts use them. With one that is missing here a script
-/// is noted without need, so the list can be short; it has none that a build
-/// is likely to give a helper of its own.
-const GRADLES: &str = "
-absolutePath abstract AbstractArchiveTask add addAll alias ALL all allowInsecureProtocol allprojects
-annotationProcessorPath ant any api application apply archiveBaseName archiveClassifier
-archiveExtension archiveFile archiveFileName archivesBaseName archivesName archiveVersion args
-artifact artifactId artifacts artifactUrls asFile asPath Attribute attribute attributes base
-because BIN Boolean boolean break build buildCache buildDir buildDirectory buildFile buildscript
-by ByteArrayOutputStream capability catch Category checkstyle classes classesDirs classifier
-classpath collect commandLine compileClasspath compileJava compilerArgs compileTestJava
-components ConfigurableFileCollection configuration configurations configureEach constraints
-constructor contains content continue Copy copy create credentials Date default DefaultTask
-defaultTasks Delete delete dependencies dependencyResolutionManagement dependsOn description
-destinationDir destinationDirectory developer developers dir directory DirectoryProperty
-disallowChanges displayName distribution distributions distributionType distributionUrl doFirst
-doLast DuplicatesStrategy duplicatesStrategy each eachFile ear enabled enableFeaturePreview
-encoding environment err eventDate events every exceptionFormat EXCLUDE excludes
-exclusiveContent Exec exec executable expand ext extendsFrom extensions extra FAIL
-FAIL_ON_PROJECT_REPOS FAILED false File file FileCollection fileMode Files files fileTree filter
-filterKeysOnly finalizedBy find findAll findByName first flatMap for forEach forRepository from
-FULL getByName getByType gradle GradleException gradlePlugin gradlePluginPortal GradleVersion
-gradleVersion groovy group groupId id idea implementationClass imports in inceptionYear INCLUDE
-include includeBuild includeEmptyDirs includeFlat includeGroup includeModule includes Inject
-Input InputFile InputFiles inputs instruction Int Integer interface Internal internal into
-invoke io isAllowInsecureProtocol isCanBeConsumed isCanBeResolved isEnabled isPresent
-isTransitive it jacoco JacocoReport jacocoTestReport Jar jar java JavaCompile Javadoc javadoc
-javadocJar JavaExec JavaLanguageVersion javaLauncher JavaPlugin JavaPluginExtension
-javaToolchains JavaVersion javax jvm jvmArgs key kotlin languageVersion last launcherFor layout
-length let LibraryElements license licenses lifecycle line lines List list logger logging Long
-main mainClass mainClassName manifest Map map matching maven mavenCentral mavenContent mavenJava
-mavenLocal MavenPublication maxHeapSize maxParallelForks metadataSources metaInf minHeapSize
-mkdirs module mustRunAfter name named net new nio null objects of onlyIf OperatingSystem option
-options orElse org orNull out output OutputDirectory OutputFile outputFile outputs Override
-override parallel parentFile PASSED password path PathSensitivity Pattern plugin
-pluginManagement pluginManager plugins pmd pom PREFER_PROJECT PREFER_SETTINGS println private
-processResources processTestResources Project project projectDir projectDirectory projects
-Properties properties Property Provider provider providers publications publish publishing
-readText register RegularFile RegularFileProperty releasesOnly reports repositories
-RepositoriesMode repositoriesMode required resolutionStrategy resolve resources rootDir
-rootProject run runtimeClasspath scm Set set settings settingsDir shouldRunAfter showCauses
-showExceptions showStackTraces showStandardStreams sign signing SKIPPED snapshotsOnly source
-sourceCompatibility sources sourceSets sourcesJar srcDir srcDirs startParameter strictly String
-subprojects suites Sync System Tar targetCompatibility task TaskAction tasks Test test
-testClasses testClassesDirs TestExceptionFormat testing TestLogEvent testLogging text this time
-to toolchain toolVersion toPath toURI toVersion transitive true type URI uri url Usage useJUnit
-useJUnitPlatform username useTestNG util value values vendor version VERSION_11 VERSION_17
-VERSION_1_8 VERSION_21 VERSION_25 versionCatalogs versions war WARN with withId withJavadocJar
-withSourcesJar withType workingDir Wrapper wrapper writeText xml Zip zip zipTree
-";
-
-static KNOWN: LazyLock<HashSet<&str>> = LazyLock::new(|| GRADLES.split_whitespace().collect());
-
-fn is_gradles(word: &str) -> bool {
-    KNOWN.contains(word)
-        || HARMLESS.contains(&word)
-        || is_keyword(word)
-        || is_configuration(word)
-        || gradle_reach::is_core_plugin(word)
-}
-
-/// Look for what is not Gradle's own in the names of a script.
-pub(in crate::jvm) fn strange(v: &View<'_>, of: Of<'_>) -> Strange {
-    let (claims, vars) = match of {
-        Of::Build { claims, vars, .. } => (claims, Some(vars)),
-        _ => (&[][..], None),
-    };
-    // What the script defines: variables, functions, tasks and parameters.
-    let mut own: HashSet<&str> = vars
-        .into_iter()
-        .flatten()
-        .map(|(k, _)| k.as_str())
-        .collect();
-    for (i, t) in v.toks.iter().enumerate() {
-        step(1);
-        let typed = t.kind == Kind::Ident && v.back(i, 1).is_some_and(|b| b.kind == Kind::Ident);
-        let parameter = v.p(i + 1, '-') && v.p(i + 2, '>');
-        if parameter || v.defined_here(i) || (typed && (v.p(i + 1, '=') || v.id(i + 1, "in"))) {
-            own.insert(&t.text);
-        }
-    }
-    let known = |w: &str| own.contains(w) || is_gradles(w);
-    let mut out = Strange::default();
-    let mut claim = claims.iter().copied().peekable();
-    let mut end = 0usize;
-    // The accessors of a catalog have any name: `libs.versions.x.get()`.
-    let mut accessor = false;
-    // By open block, whether it is for tests.
-    let mut open: Vec<bool> = Vec::new();
-    for (i, t) in v.toks.iter().enumerate() {
-        step(1);
-        if t.is_p('{') {
-            let tests = i > 0 && v.id(i - 1, "test");
-            open.push(tests || open.last() == Some(&true));
-        } else if t.is_p('}') {
-            open.pop();
-        }
-        if let Some(c) = claim.next_if(|c| c.0 <= i) {
-            end = c.1;
-        }
-        // What a declaration has is a row, or a row without a usable name.
-        if i < end {
-            continue;
-        }
-        if t.kind == Kind::Str {
-            // `"common"(project)`.
-            out.names |= v.p(i + 1, '(');
-            out.names |= t.interp && {
-                let code = t.text.split('$').skip(1);
-                let code = code.map(|c| match c.strip_prefix('{') {
-                    // One with a closure of its own goes on behind that.
-                    Some(c) => c.split_once('}').map_or(c, |(x, _)| match x.contains('{') {
-                        true => c,
-                        false => x,
-                    }),
-                    None => c.split(|c: char| !c.is_alphanumeric()).next().unwrap_or(""),
-                });
-                code.flat_map(idents_of).any(|w| !known(w))
-            };
-            continue;
-        }
-        if t.kind != Kind::Ident {
-            continue;
-        }
-        let word = t.text.as_str();
-        let member = i > 0 && v.p(i - 1, '.');
-        accessor = word == "libs" && !member || accessor && member;
-        // `group: 'x'`, `f(name = x)`.
-        let label = v.p(i + 1, ':') && !v.p(i + 2, ':')
-            || v.p(i + 1, '=') && i > 0 && (v.p(i - 1, '(') || v.p(i - 1, ','));
-        out.names |= !accessor && !label && !known(word);
-        out.others |= match word {
-            "allprojects" | "subprojects" | "childProjects" | "parent" | "configure" => true,
-            "rootProject" | "getRootProject" => true,
-            "project" => v.p(i + 1, '(') || v.called(i),
-            _ => false,
-        };
-        let sets = ["srcDir", "srcDirs", "setSrcDirs"].contains(&word);
-        out.sources |= sets && open.last() != Some(&true) && moves(v, i);
-    }
-    out
-}
 
 /// Whether a build script makes plugins: then what it compiles matters to
 /// whoever uses it.
@@ -196,25 +43,6 @@ fn makes_plugins(f: &Facts, words: &HashSet<String>) -> bool {
     uses || words.contains("gradleApi")
 }
 
-/// Whether the folders that are named at `i` are others than `src/main`, or
-/// may be: what is not a string on the same line is not known.
-fn moves(v: &View<'_>, i: usize) -> bool {
-    let line = v.toks.get(i).map_or(0, |t| t.line);
-    let rest = v.toks.iter().skip(i + 1).take(MAX_FOLDERS);
-    let mut read = false;
-    for t in rest.take_while(|t| t.line == line && !t.is_p('}')) {
-        match t.kind {
-            Kind::Str if is_in("src/main", &t.text) || is_in("src/test", &t.text) => read = true,
-            Kind::Str | Kind::Ident => return true,
-            _ => {}
-        }
-    }
-    !read
-}
-
-/// Most tokens looked at after a `srcDirs`. With more they are not known.
-const MAX_FOLDERS: usize = 64;
-
 /// How much of a script is not Gradle's own.
 #[derive(Clone, Copy)]
 struct Uses {
@@ -222,11 +50,12 @@ struct Uses {
     any: bool,
     /// The same, less the plugins with a version.
     more: bool,
-    /// It names other projects.
-    others: bool,
+    /// A name.
+    names: bool,
 }
 
-/// The projects that the settings `f` in `root` name, with the line.
+/// The projects that the settings `f` in `root` name, with the line. Of two
+/// places for one the last counts.
 pub(super) fn projects_of<'f>(
     f: &'f Facts,
     root: &'f str,
@@ -234,7 +63,7 @@ pub(super) fn projects_of<'f>(
     let mut moved: HashMap<&str, &str> = HashMap::new();
     for (path, dir) in &f.project_dirs {
         step(1);
-        moved.entry(path).or_insert(dir);
+        moved.insert(path, dir);
     }
     let below = f.includes.iter().map(|i| (i, false));
     let beside = f.include_flat.iter().map(|i| (i, true));
@@ -266,14 +95,17 @@ struct Place {
 /// What is known of a place.
 #[derive(Debug, Clone, Copy, Default)]
 struct Said {
-    /// Its projects or sources can be anywhere below it.
-    below: bool,
-    /// They can be anywhere.
+    /// Its projects or sources can be anywhere.
     anywhere: bool,
     /// It can include builds that are not known.
     open: bool,
-    /// Something in it is a link or a submodule that can be a folder.
-    has: bool,
+    /// It has a build script that makes plugins.
+    makes: bool,
+    /// It has a script that is a plugin, which gives whoever applies it the
+    /// other classes of the build.
+    gives: bool,
+    /// It takes classes by a `buildscript` block.
+    takes: bool,
     /// Itself, without what it uses, is not whole.
     away: bool,
     /// A script of it has something that is not Gradle's own.
@@ -282,10 +114,11 @@ struct Said {
 
 impl Said {
     fn add(&mut self, o: Said) {
-        self.below |= o.below;
         self.anywhere |= o.anywhere;
         self.open |= o.open;
-        self.has |= o.has;
+        self.makes |= o.makes;
+        self.gives |= o.gives;
+        self.takes |= o.takes;
         self.away |= o.away;
         self.strange |= o.strange;
     }
@@ -348,7 +181,7 @@ fn holds(path: &str) -> bool {
             return true;
         }
     }
-    script_kind(path).is_some() || path.ends_with(".gradle") || path.ends_with(".gradle.kts")
+    path.ends_with(".gradle") || path.ends_with(".gradle.kts")
 }
 
 /// The words that say which projects and builds there are, and where.
@@ -364,7 +197,7 @@ const PLACES: &[&str] = &[
 const SETTERS: &[&str] = &["includeBuild", "includeFlat", "setProjectDir"];
 
 /// Whether `dir` is in a `buildSrc`: all that is there is build logic.
-fn in_src(dir: &str) -> bool {
+pub(super) fn in_src(dir: &str) -> bool {
     dir.split('/').any(|p| p == "buildSrc")
 }
 
@@ -376,15 +209,18 @@ fn plausible(path: &str) -> bool {
 
 /// The scripts that logic which is not whole can add to: by number, those of
 /// projects and of settings. `applies`: by script, those it applies.
+/// `unread`: the included builds whose sources are in no folder of those that
+/// are looked at.
 pub(super) fn noted(
     g: &Gradle<'_>,
     files: &Files<'_>,
     at: &HashMap<&str, usize>,
     applies: &[Vec<usize>],
     away: &[&str],
+    unread: &BTreeSet<String>,
 ) -> HashSet<usize> {
     let sources = files.reach.values().any(|r| r.strange.sources);
-    if away.is_empty() && !sources {
+    if away.is_empty() && !sources && unread.is_empty() {
         return HashSet::new();
     }
     let uses = uses(g, files, applies);
@@ -393,40 +229,97 @@ pub(super) fn noted(
     let mut builds = Builds::new(g, &paths, all, away);
     builds.read(g, files, at, &uses);
     builds.compare(away);
-    let (included, own) = spread(&builds.all);
-    let included = builds.with_members(included);
+    let all = &builds.all;
+    let users = users(all);
+    let gone = carry(&users, all.iter().map(|b| b.said.away).collect());
+    let open = all.iter().map(|b| b.said.open).collect();
+    let own = all.iter().map(|b| b.src.is_some_and(|s| gone[s])).collect();
+    let included = builds.with_members(sees(all, &gone, open));
     let own = builds.with_members(own);
+    // The classes of a build come with a plugin that is applied. One that is
+    // not read is noted for itself, and a `buildscript` block needs none.
+    let classes = |b: &Place, i: usize| {
+        let of = all[i].said;
+        unread.contains(&paths.roots[i]) && (of.gives || (b.said.takes && of.makes))
+    };
+    let hidden = all
+        .iter()
+        .map(|b| b.includes.iter().any(|&i| classes(b, i)));
+    let hidden: Vec<bool> = hidden.collect();
+    let hidden = sees(all, &carry(&users, hidden.clone()), hidden);
+    let hidden = builds.with_members(hidden);
 
-    let strange = |b: usize, s: usize| (included[b] && uses[s].any) || (own[b] && uses[s].more);
+    let strange = |b: usize, s: usize| {
+        let of = uses[s];
+        (included[b] && of.any) || (own[b] && of.more) || (hidden[b] && of.names)
+    };
+    // What settings do is for all projects, and their note says so.
     let settings = g.settings.iter().filter(|(root, s)| {
         let b = builds.root(root);
-        uses[**s].any && b.is_some_and(|b| included[b])
+        b.is_some_and(|b| (included[b] && uses[**s].any) || (hidden[b] && uses[**s].names))
     });
     let mut out: HashSet<usize> = settings.map(|(_, &s)| s).collect();
-    // The builds with a script that is noted and names other projects. A
-    // note at the root script counts for all below it.
-    let mut others = vec![false; builds.all.len()];
-    let mut far = others.clone();
+    // The builds with a script that is noted. A note at the root script
+    // counts for all below it.
+    let mut root = vec![false; all.len()];
+    let mut hit = root.clone();
     for p in &g.projects {
         for b in builds.at(&p.dir).filter(|&b| strange(b, p.script)) {
             out.insert(p.script);
-            if uses[p.script].others {
-                others[b] = true;
-                far[b] |= paths.roots.get(b) != Some(&p.dir);
-            }
+            let at_root = paths.roots.get(b) == Some(&p.dir);
+            root[b] |= at_root;
+            hit[b] |= !at_root;
         }
     }
     for &(folder, b) in &builds.members {
-        far[b] |= far[folder];
+        hit[b] |= hit[folder];
     }
-    let mut hit = far;
     for (&(folder, b), (dir, _)) in builds.members.iter().zip(&paths.projects) {
         step(dir.len());
-        hit[folder] |= hit[b] || (others[b] && !under(dir, &paths.roots[b]));
+        hit[folder] |= hit[b] || (root[b] && !under(dir, &paths.roots[b]));
     }
     let hit = |p: &&super::Project| builds.at(&p.dir).any(|b| hit[b]);
     out.extend(g.projects.iter().filter(hit).map(|p| p.script));
     out
+}
+
+/// What `has` something, and all that is reached from it: `to`, by number.
+fn carry(to: &[Vec<usize>], mut has: Vec<bool>) -> Vec<bool> {
+    let mut open: Vec<usize> = (0..has.len()).filter(|&n| has[n]).collect();
+    while let Some(n) = open.pop() {
+        for &t in &to[n] {
+            step(1);
+            if !std::mem::replace(&mut has[t], true) {
+                open.push(t);
+            }
+        }
+    }
+    has
+}
+
+/// By build, those that are made with it.
+fn users(all: &[Place]) -> Vec<Vec<usize>> {
+    let mut users: Vec<Vec<usize>> = vec![Vec::new(); all.len()];
+    for (b, of) in all.iter().enumerate() {
+        // The sources of a build do not see its `buildSrc`; its scripts do.
+        let src = of.src.filter(|_| of.said.strange);
+        for i in of.includes.iter().copied().chain(src) {
+            step(1);
+            users[i].push(b);
+        }
+    }
+    users
+}
+
+/// The builds that see an included one of `gone`: those that include it, and
+/// all that is included beside it, with their `buildSrc`.
+fn sees(all: &[Place], gone: &[bool], mut has: Vec<bool>) -> Vec<bool> {
+    let mut to = Vec::with_capacity(all.len());
+    for (b, has) in all.iter().zip(&mut has) {
+        *has |= b.includes.iter().any(|&i| gone[i]);
+        to.push(b.includes.iter().copied().chain(b.src).collect());
+    }
+    carry(&to, has)
 }
 
 /// What each script uses, also through the scripts that it applies.
@@ -457,7 +350,7 @@ fn uses(g: &Gradle<'_>, files: &Files<'_>, applies: &[Vec<usize>]) -> Vec<Uses> 
     let of = |s: &super::Script<'_>| {
         let reach = files.reach.get(s.file.path.as_str());
         let mut out = Uses {
-            others: reach.is_some_and(|r| r.strange.others),
+            names: reach.is_some_and(|r| r.strange.names),
             more: reach.is_some_and(|r| r.strange.names),
             any: false,
         };
@@ -492,22 +385,10 @@ fn uses(g: &Gradle<'_>, files: &Files<'_>, applies: &[Vec<usize>]) -> Vec<Uses> 
         }
     }
     // Whoever applies a script has what it has.
-    let carry = |has: fn(&Uses) -> bool| {
-        let mut out: Vec<bool> = own.iter().map(has).collect();
-        let mut open: Vec<usize> = (0..out.len()).filter(|&s| out[s]).collect();
-        while let Some(s) = open.pop() {
-            for &by in &used_by[s] {
-                step(1);
-                if !std::mem::replace(&mut out[by], true) {
-                    open.push(by);
-                }
-            }
-        }
-        out
-    };
-    let (any, more, others) = (carry(|u| u.any), carry(|u| u.more), carry(|u| u.others));
-    let all = any.into_iter().zip(more).zip(others);
-    all.map(|((any, more), others)| Uses { any, more, others })
+    let carry = |has: fn(&Uses) -> bool| carry(&used_by, own.iter().map(has).collect());
+    let (any, more, names) = (carry(|u| u.any), carry(|u| u.more), carry(|u| u.names));
+    let all = any.into_iter().zip(more).zip(names);
+    all.map(|((any, more), names)| Uses { any, more, names })
         .collect()
 }
 
@@ -548,11 +429,8 @@ impl Paths {
             }
             let dirs = projects_of(f, root).filter_map(|(dir, _)| dir);
             p.projects.extend(dirs.map(|dir| (dir, b)));
-            let moved = f.project_dirs.iter().filter_map(|(_, dir)| join(root, dir));
-            p.projects.extend(moved.map(|dir| (dir, b)));
             p.all[b].said = Said {
-                below: f.names_unread,
-                anywhere: f.places_unread,
+                anywhere: f.names_unread || f.places_unread,
                 open: f.include_unread,
                 ..Said::default()
             };
@@ -672,7 +550,6 @@ impl<'g> Builds<'g> {
                     of.is_none_or(|of| says(&of.words, PLACES))
                 }) || (by_plugin && uses.any);
                 if let Some(b) = self.root(dir).filter(|_| more) {
-                    self.all[b].said.anywhere = true;
                     self.all[b].said.open = true;
                 }
                 continue;
@@ -685,10 +562,13 @@ impl<'g> Builds<'g> {
             let makes = kind == Some(ScriptKind::Build)
                 && (in_src(dir) || makes_plugins(&s.facts, &reach.words));
             let said = Said {
-                below: lost || (makes && reach.words.contains("sourceSets")),
+                anywhere: lost || (makes && reach.words.contains("sourceSets")),
                 // Sources of the logic that are not read, even when they are
                 // there.
                 away: makes && reach.strange.sources,
+                makes,
+                gives: kind == Some(ScriptKind::Convention),
+                takes: reach.words.contains("buildscript"),
                 strange: uses.more,
                 ..Said::default()
             };
@@ -721,7 +601,6 @@ impl<'g> Builds<'g> {
             let path = self.folders.path(f);
             let said = Said {
                 away: holds(path),
-                has: plausible(path),
                 ..Said::default()
             };
             self.say(self.near[f].into_iter().flatten(), said);
@@ -734,54 +613,7 @@ impl<'g> Builds<'g> {
         for b in &mut self.all {
             let s = &mut b.said;
             s.open &= any;
-            s.away |= s.open || (s.anywhere && any) || (s.below && s.has);
+            s.away |= s.open || (s.anywhere && any);
         }
     }
-}
-
-/// The builds that have an included build which is not whole, or one beside
-/// it, and those whose `buildSrc` is not.
-fn spread(all: &[Place]) -> (Vec<bool>, Vec<bool>) {
-    let mut users: Vec<Vec<usize>> = vec![Vec::new(); all.len()];
-    for (b, of) in all.iter().enumerate() {
-        // The sources of a build do not see its `buildSrc`; its scripts do.
-        let src = of.src.filter(|_| of.said.strange);
-        for i in of.includes.iter().copied().chain(src) {
-            step(1);
-            users[i].push(b);
-        }
-    }
-    let mut away: Vec<bool> = all.iter().map(|b| b.said.away).collect();
-    let mut open: Vec<usize> = (0..all.len()).filter(|&b| away[b]).collect();
-    while let Some(b) = open.pop() {
-        for &u in &users[b] {
-            step(1);
-            if !std::mem::replace(&mut away[u], true) {
-                open.push(u);
-            }
-        }
-    }
-    // An included build sees those that are included beside it, and so does
-    // `buildSrc`.
-    let lost = |b: &Place| b.includes.iter().filter(|&&i| away[i]).count();
-    let lost: Vec<usize> = all
-        .iter()
-        .map(|b| lost(b) + 2 * usize::from(b.said.open))
-        .collect();
-    let mut included: Vec<bool> = lost.iter().map(|n| *n > 0).collect();
-    let mut from_above = vec![false; all.len()];
-    let mut open: Vec<usize> = (0..all.len()).filter(|&b| included[b]).collect();
-    while let Some(b) = open.pop() {
-        for i in all[b].includes.iter().copied().chain(all[b].src) {
-            step(1);
-            let itself = away[i] && all[b].src != Some(i);
-            let beside = from_above[b] || lost[b] > usize::from(itself);
-            if beside && !std::mem::replace(&mut from_above[i], true) {
-                included[i] = true;
-                open.push(i);
-            }
-        }
-    }
-    let own = all.iter().map(|b| b.src.is_some_and(|s| away[s]));
-    (included, own.collect())
 }

@@ -100,8 +100,13 @@ use crate::version::{Scheme, Version};
 /// is one; a submodule whose path has a U+FFFD of its own has its edge. 19:
 /// one rule for Gradle build logic of which any part is in a link or a
 /// submodule notes every script that can use it, whatever version a plugin
-/// has there, and so does a `buildSrc` with other folders of sources.
-pub const RESOLVER_VERSION: &str = "19";
+/// has there, and so does a `buildSrc` with other folders of sources. 27: what
+/// such logic can add to another project, or by a Kotlin function with a name
+/// of Gradle's own, is noted; so are a helper of an included build whose
+/// sources are not looked at, and a plugin with a version where an included
+/// build registers some by computed ids. 20 to 26 were given to changes made
+/// beside this one.
+pub const RESOLVER_VERSION: &str = "27";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

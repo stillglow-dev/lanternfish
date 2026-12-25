@@ -74,6 +74,12 @@ const ADDS: &[Layout] = &[
         "buildSrc/src/main/java/org",
         ROOT,
     ),
+    (
+        &[],
+        &[("build.gradle", OWN)],
+        "buildSrc/build.gradle.kts",
+        ROOT,
+    ),
     (&[], &[("build.gradle", OWN)], "buildSrc/build.gradle", ROOT),
     (
         SRC,
@@ -358,6 +364,126 @@ const ADDS: &[Layout] = &[
         "build-logic/buildSrc",
         &["build-logic/build.gradle", "build.gradle"],
     ),
+    // `buildSrc` of `buildSrc`, and settings that are a link.
+    (
+        &[("buildSrc/build.gradle", CALLS)],
+        &[("build.gradle", OWN)],
+        "buildSrc/buildSrc",
+        &["build.gradle", "buildSrc/build.gradle"],
+    ),
+    (&[], &[("build.gradle", PINNED)], "settings.gradle", ROOT),
+    (
+        &[
+            ("settings.gradle", LOGIC),
+            ("build-logic/build.gradle", MAKES),
+        ],
+        &[("build.gradle", PINNED)],
+        "build-logic/settings.gradle",
+        ROOT,
+    ),
+    // What the settings of the logic apply says where its projects are.
+    (
+        &[
+            ("settings.gradle", LOGIC),
+            ("build-logic/settings.gradle", "apply from: 's.gradle'\n"),
+            ("build-logic/s.gradle", "include 'conv'\n"),
+        ],
+        &[("build.gradle", PINNED)],
+        "build-logic/conv",
+        ROOT,
+    ),
+    (
+        &[
+            ("settings.gradle", LOGIC),
+            ("build-logic/settings.gradle", "apply from: 's.gradle'\n"),
+            (
+                "build-logic/s.gradle",
+                "rootProject.children.each { it.projectDir = file(\"../ext/$it.name\") }\n",
+            ),
+        ],
+        &[("build.gradle", PINNED)],
+        "ext/conv",
+        &["build-logic/settings.gradle", "build.gradle"],
+    ),
+    (
+        &[
+            ("settings.gradle", LOGIC),
+            ("build-logic/settings.gradle", "apply from: 's.gradle'\n"),
+            (
+                "build-logic/s.gradle",
+                "rootProject.children.each { it.setProjectDir(file(\"../ext/$it.name\")) }\n",
+            ),
+        ],
+        &[("build.gradle", PINNED)],
+        "ext/conv",
+        &["build-logic/settings.gradle", "build.gradle"],
+    ),
+    // A project that is moved twice is in the last place.
+    (
+        &[
+            ("settings.gradle", LOGIC),
+            (
+                "build-logic/settings.gradle",
+                "include 'conv'\nproject(':conv').projectDir = file('../a')\nproject(':conv').projectDir = file('../ext/conv')\n",
+            ),
+        ],
+        &[("build.gradle", PINNED)],
+        "ext/conv/src",
+        ROOT,
+    ),
+    (
+        &[
+            ("settings.gradle", LOGIC),
+            (
+                "build-logic/settings.gradle",
+                "include 'conv'\nif (file('a').exists()) project(':conv').projectDir = file('../a')\nelse project(':conv').projectDir = file('../b')\n",
+            ),
+        ],
+        &[("build.gradle", PINNED)],
+        "a/src",
+        ROOT,
+    ),
+    // A project of the build that is not below it, and one beside that.
+    (
+        &[
+            (
+                "app/settings.gradle",
+                "includeBuild '../build-logic'\nincludeFlat 'a'\n",
+            ),
+            ("build-logic/build.gradle", MAKES),
+        ],
+        &[("a/build.gradle", PINNED)],
+        "build-logic/src",
+        &["a/build.gradle"],
+    ),
+    (
+        &[
+            ("app/settings.gradle", "includeFlat 'a'\ninclude 'b'\n"),
+            ("app/buildSrc/build.gradle", MAKES),
+        ],
+        &[("a/build.gradle", OWN), ("app/b/build.gradle", JAVA)],
+        "app/buildSrc/src",
+        &["a/build.gradle", "app/b/build.gradle"],
+    ),
+    // An included build gives this version to its plugins.
+    (
+        SRC,
+        &[
+            ("build.gradle", ALIAS),
+            (
+                "gradle/libs.versions.toml",
+                "[plugins]\nown = \"org.ex.own:unspecified\"\n",
+            ),
+        ],
+        "buildSrc/src",
+        ROOT,
+    ),
+    (
+        SRC,
+        &[("build.gradle", "'common'()\n")],
+        "buildSrc/src",
+        ROOT,
+    ),
     // The rest of the logic is read, and says nothing of it.
     (
         READ,
@@ -427,6 +553,23 @@ const ADDS: &[Layout] = &[
             (
                 "build-logic/src/main/groovy/org.ex.set.settings.gradle",
                 "includeBuild 'plugs'\n",
+            ),
+        ],
+        &[("build.gradle", PINNED)],
+        "plugs",
+        &["build.gradle", "settings.gradle"],
+    ),
+    // The same by a class.
+    (
+        &[
+            (
+                "settings.gradle",
+                "pluginManagement { includeBuild 'build-logic' }\nplugins { id 'org.ex.set' }\n",
+            ),
+            ("build-logic/build.gradle", MAKES),
+            (
+                "build-logic/src/main/java/S.java",
+                "class S implements Plugin<Settings> { public void apply(Settings s) { s.includeBuild(\"plugs\"); } }\n",
             ),
         ],
         &[("build.gradle", PINNED)],
@@ -526,6 +669,40 @@ const ADDS_NOTHING: &[Layout] = &[
         "buildSrc/src",
         &[],
     ),
+    (
+        SRC,
+        &[
+            (
+                "settings.gradle",
+                "pluginManagement { plugins { id 'org.ex.own' version '1.0' } }\n",
+            ),
+            ("build.gradle", OWN),
+        ],
+        "buildSrc/src",
+        &[],
+    ),
+    (
+        SRC,
+        &[(
+            "build.gradle",
+            "plugins { alias libs.plugins.x apply false }\n",
+        )],
+        "buildSrc/src",
+        &[],
+    ),
+    // A settings plugin includes builds, and this build does not apply it.
+    (
+        &[
+            (
+                "x/build-logic/src/main/groovy/org.ex.set.settings.gradle",
+                "includeBuild 'plugs'\n",
+            ),
+            ("settings.gradle", "include 'a'\n"),
+        ],
+        &[("a/build.gradle", PINNED)],
+        "docs",
+        &[],
+    ),
     // No part of the logic.
     (INC, &[("build.gradle", OWN)], "docs", &[]),
     (INC, &[("build.gradle", OWN)], ".claude/skills", &[]),
@@ -577,16 +754,6 @@ const ADDS_NOTHING: &[Layout] = &[
         ],
         &[("build.gradle", OWN)],
         "ext/other",
-        &[],
-    ),
-    // Sources of tests.
-    (
-        &[(
-            "buildSrc/build.gradle",
-            "plugins { id 'groovy-gradle-plugin' }\nsourceSets { test { java { srcDirs 'more' } } }\n",
-        )],
-        &[("build.gradle", OWN)],
-        "docs",
         &[],
     ),
 ];
@@ -649,7 +816,270 @@ fn logic_that_is_away_is_noted_where_it_can_be_used() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     // A stored graph is only rebuilt under another version. Who changes what
     // is noted raises it, and then writes both numbers here.
-    assert_eq!((crate::facts::RESOLVER_VERSION, all), ("19", 62));
+    assert_eq!((crate::facts::RESOLVER_VERSION, all), ("27", 81));
+}
+
+/// What a Kotlin script can call without an import when `buildSrc` has it. Of
+/// each kind forms were built with Gradle 8.14.9 and 9.2.1, and added a
+/// dependency there.
+#[test]
+fn kotlin_names_of_gradle_count_only_where_and_as_gradle_has_them() {
+    let mut wrong = Vec::new();
+    let run = |script: &str| {
+        let more = [("build.gradle.kts", script)];
+        let files: Vec<(&str, &str)> = SRC.iter().chain(&more).copied().collect();
+        let [before, after] =
+            [&[][..], &["buildSrc/src".to_string()]].map(|a| notes(&files, a, &[]));
+        (before.is_empty(), !after.is_empty())
+    };
+    for script in [
+        // A name that only a block of something else has, in every place.
+        "license()",
+        "license { }",
+        "main",
+        "url = \"x\"",
+        "from(\"x\")",
+        "named(\"x\")",
+        "first()",
+        "allprojects { license() }",
+        "if (true) { license() }",
+        "listOf(1).forEach { if (it > 0) { url } }",
+        "tasks { license() }",
+        "tasks { from(\"x\") }",
+        "tasks.license()",
+        "tasks.jar { developers() }",
+        "tasks.jar { gradlePluginPortal() }",
+        "println(\"${license()}\")",
+        "println(\"${listOf(\"${license()}\")}\")",
+        "println(\"$main\")",
+        // A bracket in a string of a template, and too many in one another.
+        "println(\"${listOf(\"{\")}\")",
+        "\"${\"${\"${\"${license()}\"}\"}\"}\"",
+        // Another number of arguments, or none, or another kind.
+        "project(\"x\", 1)",
+        "project(1)",
+        "project()",
+        "project(\"x\", \"y\") { }",
+        "repositories<String>()",
+        "exclude(\"x\")",
+        "main.toString()",
+        "project(\"x\", \"y\", \"z\")",
+        "dependencies { project(\"x\", 1) }",
+        "dependencies { implementation(\"x:y:1\", 1) }",
+        "repositories()",
+        "project.repositories()",
+        "project.license",
+        "project.url = \"x\"",
+        "this.from(\"x\")",
+        "rootProject.project(\"x\", 1)",
+        "version(\"a\")",
+        "group { }",
+        "include(1)",
+        "plugins(\"x\")",
+        "configurations(\"x\")",
+        "project { }",
+        "apply(\"x\")",
+        // Signs.
+        "project += \"x\"",
+        "project + \"x\"",
+        "project[\"x\"]",
+        "project to \"x\"",
+        "+\"x\"",
+        "println(\"a\")\n+\"x\"",
+        "println(listOf(1).map {\n+\"x\"\n})",
+        "tasks -= \"x\"",
+        "tasks + \"x\"",
+        "file(\"x\") + \"y\"",
+        "version + \"x\"",
+        "configurations += \"x:y:1\"",
+        "configurations[\"api\"] = \"x:y:1\"",
+        "objects += \"x\"",
+        // On a value that has it not.
+        "\"x:y:1\".add()",
+        "libs.common(project)",
+        "libs.common { }",
+        "libs()",
+        "\"common\"()",
+        // The project is given away.
+        "libs.first(project)",
+        "Category.add(project)",
+        "Category.add(this)",
+        "Category.add(rootProject)",
+        "Category.add(tasks.jar.project)",
+        "Category.add(configurations)",
+        "Files(project)",
+        "subprojects.forEach { project -> Category.add(project) }",
+        "val p = project",
+        "println(\"${Category.add(project)}\")",
+    ] {
+        if run(script) != (true, true) {
+            wrong.push(script);
+        }
+    }
+    for script in [
+        "group = \"g\"\nversion = \"1\"\ndescription = name + \"x\"",
+        "repositories { mavenCentral(); maven { url = uri(\"x\"); credentials { username = \"x\" } } }",
+        "dependencies { implementation(libs.a.b); api(platform(\"g:a:1\")); testImplementation(project(\":x\")) }",
+        "java { toolchain { languageVersion.set(JavaLanguageVersion.of(17)) }; withSourcesJar() }",
+        "tasks.test { useJUnitPlatform(); jvmArgs(\"-Xmx1g\"); testLogging { events(\"failed\") } }",
+        "tasks.named<Jar>(\"jar\") { from(\"x\"); manifest { attributes(\"A\" to \"b\") } }",
+        "tasks { named(\"x\") { enabled = false } }",
+        "tasks.withType<JavaCompile>().configureEach { options.compilerArgs.add(\"-Xlint\") }",
+        "tasks.withType<JavaCompile>().configureEach { options.compilerArgs += listOf(\"-Xlint\") }",
+        "tasks.register(\"x\") { doLast { println(\"hi ${project.version} $name $project\") } }",
+        "publishing { publications { create<MavenPublication>(\"x\") { pom { name = \"x\"; licenses { license { name = \"x\" } }; developers { developer { id = \"x\" } } } } } }",
+        "defaultTasks(\"a\", \"b\")",
+        "plugins { java; checkstyle }",
+        "plugins { `maven-publish` }",
+        "plugins { java }\napply(plugin = \"idea\")",
+        "@Deprecated(\"x\")\nval a = 1",
+        "val b = tasks.jar.group + \"/y\"",
+        "val c = project.configurations\nval d = tasks.jar.configurations",
+        "val f = files(\"a\") + files(\"b\")\nval s = \"a\" + project.name + 1",
+        "var n = 1\nn += 1\nn++\nval m = -1",
+        "val x: String by project\nval z by extra(\"z\")\nextra[\"y\"] = files(1)",
+        "val v = libs.versions.x.get()\nif (project == rootProject) println(v)",
+        "@file:Suppress(\"x\")\nval a = listOf(\"b\",\n\"c\"\n+ \"d\")",
+        "sourceSets { main { java.srcDir(\"x\") } }\nval go by tasks.registering(Copy::class) { from(\"x\") }",
+    ] {
+        if run(script) != (true, false) {
+            wrong.push(script);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n    "));
+}
+
+/// The sources of an included build are looked at only in folders with a usual
+/// name. Of another one a helper can come with a plugin that is read.
+#[test]
+fn a_helper_of_a_build_that_is_not_looked_at_is_noted() {
+    const SETTINGS: &str = "includeBuild 'buildLogic'\n";
+    const CONV: &str = "buildLogic/src/main/groovy/conv.gradle";
+    const USES: &str = "plugins { id 'conv' }\n";
+    let run = |settings: &str, conv: &str, script: &str, more: &[(&str, &str)]| {
+        let mut files = vec![
+            ("settings.gradle", settings),
+            ("build.gradle", script),
+            ("a/build.gradle", JAVA),
+            ("buildLogic/settings.gradle", ""),
+            ("buildLogic/build.gradle", MAKES),
+            (CONV, conv),
+        ];
+        files.retain(|f| !f.1.is_empty() || f.0 != CONV);
+        files.extend(more);
+        notes(&files, &[], &[])
+    };
+    let helper = "plugins { id 'conv' }\ncommonDeps()\n";
+    assert_eq!(run(SETTINGS, JAVA, helper, &[]), ROOT);
+    // By the plugin itself, and by the settings.
+    assert_eq!(run(SETTINGS, "commonDeps()\n", USES, &[]), ROOT);
+    let calls = "includeBuild 'buildLogic'\norg.ex.Common.settings(it)\n";
+    assert_eq!(run(calls, JAVA, USES, &[]), ["settings.gradle"]);
+    // By way of other builds.
+    let through = [
+        ("other/settings.gradle", "includeBuild '../third'\n"),
+        ("third/settings.gradle", "includeBuild '../buildLogic'\n"),
+    ];
+    let other = "includeBuild 'other'\n";
+    assert_eq!(run(other, JAVA, helper, &through), ROOT);
+    // A `buildscript` block takes classes without a plugin.
+    let takes = "buildscript { dependencies { classpath 'org.ex:b:1' } }\ncommonDeps()\n";
+    assert_eq!(run(SETTINGS, "", takes, &[]), ROOT);
+    // In a project that is not below its build.
+    let flat = [
+        (
+            "w/settings.gradle",
+            "includeBuild '../buildLogic'\nincludeFlat 'p'\n",
+        ),
+        ("p/build.gradle", helper),
+    ];
+    assert_eq!(run("", JAVA, JAVA, &flat), ["p/build.gradle"]);
+    // Where the sources are looked at, they say what the helper does.
+    let read = [
+        ("settings.gradle", LOGIC),
+        ("build.gradle", helper),
+        ("build-logic/build.gradle", MAKES),
+        ("build-logic/src/main/groovy/conv.gradle", JAVA),
+        ("build-logic/src/main/java/A.java", PLAIN),
+    ];
+    assert!(notes(&read, &["docs".to_string()], &[]).is_empty());
+    // Of Gradle's own names, and of a build that is not included, nothing.
+    assert!(run(SETTINGS, JAVA, USES, &[]).is_empty());
+    assert!(run("", JAVA, helper, &[]).is_empty());
+    assert!(run(SETTINGS, "", "commonDeps()\n", &[]).is_empty());
+}
+
+/// A plugin that is away can add to every project of the build that applies
+/// it, and to none of another one.
+#[test]
+fn a_plugin_that_is_away_can_add_to_every_project() {
+    let settings = "include 'a', 'b'\nproject(':c').projectDir = file('ext/c')\n";
+    let projects = [
+        ("settings.gradle", settings),
+        ("buildSrc/build.gradle", MAKES),
+        ("b/build.gradle", JAVA),
+        ("ext/c/build.gradle", JAVA),
+        ("alone/settings.gradle", ""),
+        ("alone/build.gradle", JAVA),
+    ];
+    let away = ["buildSrc/src".to_string()];
+    let run = |more: &[(&str, &str)]| {
+        let files: Vec<(&str, &str)> = projects.iter().chain(more).copied().collect();
+        notes(&files, &away, &[])
+    };
+    let all = ["a/build.gradle", "b/build.gradle", "ext/c/build.gradle"];
+    assert_eq!(run(&[("a/build.gradle", OWN)]), all);
+    let applied = [
+        ("a/build.gradle", "apply from: 'x.gradle'\n"),
+        ("a/x.gradle", OWN),
+    ];
+    assert_eq!(run(&applied), all);
+    // The note of the root script counts for all.
+    assert_eq!(run(&[("build.gradle", OWN)]), ROOT);
+    assert!(run(&[("a/build.gradle", JAVA)]).is_empty());
+}
+
+/// Gradle ignores the version of a plugin that an included build has, so one
+/// with an id that is not known can be any.
+#[test]
+fn a_version_says_nothing_where_an_id_is_computed() {
+    const COMPUTED: &str = "gradlePlugin { plugins { names.each { n -> create(n) { id = \"org.ex.$n\"; implementationClass = 'org.ex.Own' } } } }\n";
+    const PROPERTY: &str =
+        "gradlePlugin { plugins { own { id = pid; implementationClass = 'org.ex.Own' } } }\n";
+    const KNOWN: &str = "gradlePlugin { plugins { own { id = 'org.ex.other'; implementationClass = 'org.ex.Own' } } }\n";
+    const ADDS: &str = "class Own implements Plugin<Project> { public void apply(Project p) { p.getDependencies().add(\"api\", \"g:a:1\"); } }\n";
+    const QUIET: &str =
+        "class Own implements Plugin<Project> { public void apply(Project p) {} }\n";
+    let run = |dir: &str, registers: &str, class: &str, files: &[(&str, &str)]| {
+        let (build, own) = (
+            format!("{dir}/build.gradle"),
+            format!("{dir}/src/main/java/Own.java"),
+        );
+        let mut all = vec![(build.as_str(), registers), (own.as_str(), class)];
+        all.extend(files);
+        notes(&all, &[], &[])
+    };
+    let pinned = [("settings.gradle", LOGIC), ("build.gradle", PINNED)];
+    let alias = [
+        ("settings.gradle", LOGIC),
+        ("build.gradle", ALIAS),
+        (
+            "gradle/libs.versions.toml",
+            "[plugins]\nown = \"org.ex.own:1.0\"\n",
+        ),
+    ];
+    for registers in [COMPUTED, PROPERTY] {
+        assert_eq!(run("build-logic", registers, ADDS, &pinned), ROOT);
+        assert_eq!(run("build-logic", registers, ADDS, &alias), ROOT);
+        assert!(run("build-logic", registers, QUIET, &pinned).is_empty());
+        // Gradle refuses a version for a plugin of `buildSrc`.
+        assert!(run("buildSrc", registers, ADDS, &pinned[1..]).is_empty());
+        assert_eq!(
+            run("buildSrc", registers, ADDS, &[("build.gradle", OWN)]),
+            ROOT
+        );
+    }
+    assert!(run("build-logic", KNOWN, ADDS, &pinned).is_empty());
 }
 
 /// The sources of `buildSrc` are there, in a folder that is not read.
@@ -671,14 +1101,50 @@ fn sources_in_another_folder_are_noted() {
         "sourceSets { main { groovy { srcDir('src/main/groovy'); srcDir('plugins') } } }",
         "sourceSets { main { groovy { srcDir folder } } }",
         "sourceSets.main.groovy.setSrcDirs(\n['plugins'])",
+        "sourceSets.main.groovy.srcDirs += 'plugins'",
+        "sourceSets.main.groovy.srcDir file('plugins')",
+        "sourceSets { extra { groovy.srcDir 'plugins' } }",
+        "if (isTest) { sourceSets { main { groovy.srcDir 'plugins' } } }",
     ] {
         assert_eq!(run(sets, OWN), ROOT, "{sets}");
         assert!(run(sets, JAVA).is_empty(), "{sets}");
     }
+    // Whatever makes the plugins, in `buildSrc` and in an included build.
+    let run_in = |dir: &str, script: &str, build: &str| {
+        let build = format!("{dir}/{build}");
+        let files = [
+            ("settings.gradle", LOGIC),
+            ("build.gradle", PINNED),
+            (build.as_str(), script),
+        ];
+        notes(&files, &[], &[])
+    };
+    for (makes, build) in [
+        ("plugins { id 'groovy-gradle-plugin' }", "build.gradle"),
+        ("plugins { id 'java-gradle-plugin' }", "build.gradle"),
+        ("plugins { `kotlin-dsl` }", "build.gradle.kts"),
+        (
+            "dependencies { implementation gradleApi() }",
+            "build.gradle",
+        ),
+    ] {
+        let script = format!("{makes}\nsourceSets.main.java.srcDir(\"plugins\")\n");
+        assert_eq!(run_in("build-logic", &script, build), ROOT, "{makes}");
+    }
+    let plain = "plugins { id 'groovy' }\nsourceSets.main.groovy.srcDir('plugins')\n";
+    assert!(run_in("build-logic", plain, "build.gradle").is_empty());
+    let own = [("build.gradle", OWN), ("buildSrc/build.gradle", plain)];
+    assert_eq!(notes(&own, &[], &[]), ROOT);
     for sets in [
         "",
         "sourceSets { main { groovy { srcDirs 'src/main/groovy', 'src/main/java' } } }",
         "sourceSets { test { groovy { srcDirs 'plugins' } } }",
+        "sourceSets { integrationTest { java.srcDir file('src/it/java') } }",
+        "sourceSets { create('integrationTest') { java { srcDir file('src/it/java') } } }",
+        "sourceSets.integrationTest.java.srcDir file('src/it/java')",
+        "println sourceSets.main.java.srcDirs.first()",
+        "inputs.files(sourceSets.main.java.srcDirs)",
+        "if (sourceSets.main.java.srcDirs == x) println 'x'",
     ] {
         assert!(run(sets, OWN).is_empty(), "{sets}");
     }
@@ -721,7 +1187,7 @@ fn settings_that_are_not_read_for_certain_take_every_link() {
     let (names, places) = ("includes.each { include it }\n", "includeFlat(names)\n");
     for (settings, away, want) in [
         (names, "build-logic/x", true),
-        (names, "x", false),
+        (names, "x", true),
         (names, "build-logic/.idea/x", false),
         (names, "build-logic/README.md", false),
         (places, "x", true),
@@ -750,7 +1216,7 @@ fn a_project_with_a_build_src_stays_in_its_build() {
 #[test]
 fn the_work_grows_with_the_size_of_the_paths() {
     type Make = fn(usize, usize) -> (Vec<(String, String)>, Vec<String>);
-    let shapes: [(&str, Make); 5] = [
+    let shapes: [(&str, Make); 8] = [
         ("links in the logic", |n, d| {
             let link = |i| format!("buildSrc/{i}/{}src/main", "ab/".repeat(d));
             (vec![], (0..n).map(link).collect())
@@ -778,6 +1244,49 @@ fn the_work_grows_with_the_size_of_the_paths() {
             let scripts = (0..n).map(|i| (format!("b{i}/build.gradle"), OWN.into()));
             let files = (0..n).map(all).chain(scripts).collect();
             (files, vec!["b1/src".into()])
+        }),
+        ("names of long Kotlin scripts", |n, d| {
+            let args = "file(\"x\"), ".repeat(d);
+            let line = format!("files({args}\"${{listOf(\"a\") + \"b\"}}\")\n");
+            let deep = format!("{}{}\n", "listOf(".repeat(d), ")".repeat(d));
+            let chain = format!(
+                "a.srcDir(\"src/main\"){}\n",
+                ".srcDir(\"src/main\")".repeat(d)
+            );
+            let script = format!(
+                "val a = files()\n{}",
+                (line + &deep + &chain).repeat(n / 10)
+            );
+            let files = vec![("build.gradle.kts".into(), script)];
+            (files, vec!["buildSrc/src".into()])
+        }),
+        ("scripts that apply each other", |n, _| {
+            let one = |i| {
+                (
+                    format!("s{i}.gradle"),
+                    format!("apply from: 's{}.gradle'\n", (i + 1) % n),
+                )
+            };
+            let all = (0..n).map(one).chain([("s0.gradle".into(), OWN.into())]);
+            (all.collect(), vec!["buildSrc/src".into()])
+        }),
+        ("builds that share one which is not looked at", |n, _| {
+            let of = |i| {
+                let include = "includeBuild '../logic'\n".to_string();
+                [
+                    (format!("b{i}/settings.gradle"), include),
+                    (format!("b{i}/build.gradle"), CALLS.into()),
+                ]
+            };
+            let logic = [
+                ("logic/build.gradle", MAKES),
+                ("logic/src/main/groovy/c.gradle", JAVA),
+            ];
+            let logic = logic.map(|(p, t)| (p.to_string(), t.to_string()));
+            (
+                (0..n).flat_map(of).chain(logic).collect(),
+                vec!["docs".into()],
+            )
         }),
     ];
     for (what, make) in shapes {

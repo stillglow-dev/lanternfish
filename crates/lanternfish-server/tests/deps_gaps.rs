@@ -62,6 +62,22 @@ const PLUGINS: (&str, &str) = (
     "buildSrc/build.gradle",
     "plugins { id 'groovy-gradle-plugin' }\n",
 );
+/// A build that uses a plugin of an included one, and more.
+macro_rules! gradle_included {
+    ($repo:literal, $want:expr, $more:literal) => {
+        (
+            $repo,
+            LEFT,
+            &[
+                ("settings.gradle", "includeBuild 'buildLogic'\n"),
+                ("build.gradle", concat!("plugins { id 'conv' }\n", $more)),
+                ("buildLogic/build.gradle", PLUGINS.1),
+                ("buildLogic/src/main/groovy/conv.gradle", JAVA),
+            ],
+            $want,
+        )
+    };
+}
 const MORE: (&str, &str) = (
     "gradle/deps.gradle",
     "dependencies {\n    implementation 'org.ex:left:1.0'\n}\n",
@@ -1744,6 +1760,31 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ("buildSrc/src/test", SUBMODULE),
         ("buildSrc/docs", "link:../../secret-target")
     ),
+    // Kotlin code there can have a function of any name.
+    gradle!(
+        "k/gradle-buildsrc-license",
+        Healthy,
+        "license()\n",
+        PLUGINS,
+        ("buildSrc/src", SUBMODULE)
+    ),
+    (
+        "k/gradle-buildsrc-license-kts",
+        LEFT,
+        &[
+            ("build.gradle.kts", "license()\n"),
+            PLUGINS,
+            ("buildSrc/src", SUBMODULE),
+        ],
+        Not("build.gradle.kts"),
+    ),
+    // Nothing is away, and the sources are in a folder that is not looked at.
+    gradle_included!(
+        "k/gradle-included-helper",
+        Not("build.gradle"),
+        "commonDeps()\n"
+    ),
+    gradle_included!("k/gradle-included-read", Healthy, ""),
     // `includeFlat`: a project beside the folder of the settings script.
     (
         "k/gradle-flat-submodule",
@@ -2307,6 +2348,32 @@ fn a_missing_fact_is_said_for_its_own_module() {
         assert_eq!(named(Some("b/"), c), ['b']);
         assert_eq!(named(Some("b/build.gradle"), c), ['b']);
         assert_eq!(named(Some("a/build.gradle"), c), []);
+    }
+}
+
+/// A plugin that is away and that one project applies can add to another one:
+/// the build facts of that one are not complete either.
+#[test]
+fn a_plugin_that_is_away_leaves_no_module_complete() {
+    let dir = fixture_dir();
+    let make = |id: &str, a: &str| {
+        let files = [
+            ("settings.gradle", "include 'a', 'b'\n"),
+            ("a/build.gradle", a),
+            ("b/build.gradle", JAVA),
+            PLUGINS,
+            ("buildSrc/src", SUBMODULE),
+        ];
+        repo(&dir, id, &files)
+    };
+    let b = build(&dir, vec![make("t/own", OWN), make("t/java", JAVA)]);
+    for (r, complete) in [("t/own", false), ("t/java", true)] {
+        let core = core_on(&b, &b.graph, &[r], Arm::Deps);
+        for module in ["a", "b"] {
+            let args = json!({"repo": r, "module": module});
+            let a = ask(&core, "lf_deps_build_facts", args);
+            assert_eq!(a["ok"]["complete"], json!(complete), "{r} {module}: {a}");
+        }
     }
 }
 

@@ -100,6 +100,9 @@ struct Plugins<'g> {
     registered: HashMap<String, usize>,
     /// The places there of those whose id is not known: they can have any.
     unnamed: Vec<usize>,
+    /// Whether an included build has one of these: Gradle ignores the version
+    /// of its plugins, so that a version says nothing then.
+    any_id: bool,
 }
 
 impl<'g> Plugins<'g> {
@@ -110,6 +113,7 @@ impl<'g> Plugins<'g> {
             versioned: HashSet::new(),
             registered: HashMap::new(),
             unnamed: Vec::new(),
+            any_id: false,
         };
         // An included build can give its plugins the version "unspecified".
         let pinned = |raw: &str| !raw.is_empty() && raw != "unspecified";
@@ -143,7 +147,10 @@ impl<'g> Plugins<'g> {
                 Some(id) => {
                     p.registered.entry(id.to_string()).or_insert(i);
                 }
-                None => p.unnamed.push(i),
+                None => {
+                    p.unnamed.push(i);
+                    p.any_id |= !away::in_src(dir);
+                }
             }
         }
         p
@@ -183,7 +190,8 @@ impl<'g> Plugins<'g> {
             Plugin::Script(s)
         } else if let Some(&r) = self.registered.get(id) {
             Plugin::Registered(r)
-        } else if gradle_reach::is_core_plugin(id) || self.versioned.contains(id) {
+        } else if gradle_reach::is_core_plugin(id) || (self.versioned.contains(id) && !self.any_id)
+        {
             Plugin::Outside
         } else {
             Plugin::Unknown
@@ -587,7 +595,7 @@ impl Gradle<'_> {
         let submodules = submodules.iter().map(|g| &g.path);
         let away = symlinks.iter().chain(submodules.clone());
         let away: Vec<&str> = away.map(String::as_str).collect();
-        let away = away::noted(self, files, &at, &applies, &away);
+        let away = away::noted(self, files, &at, &applies, &away, &scopes.unread);
 
         // Settings scripts.
         let linked = Starts::new(symlinks.iter().cloned());
