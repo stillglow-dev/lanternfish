@@ -749,6 +749,21 @@ enum On {
     Others,
 }
 
+/// The project that the argument `args` of a function is, when it is
+/// `rootProject` or `project(":x")`.
+fn one_project(args: &[Tok]) -> Option<On> {
+    match args {
+        [p, o, s, c] if p.is_id("project") && o.is_p('(') && c.is_p(')') => {
+            Some(match s.kind == Kind::Str && !s.text.contains('$') {
+                true => On::Project(s.text.clone()),
+                false => On::Others,
+            })
+        }
+        [p] if p.is_id("rootProject") => Some(On::Project(":".into())),
+        _ => None,
+    }
+}
+
 /// One application of a plugin, in whatever form it is written.
 #[derive(Debug, Clone)]
 struct Applied {
@@ -1468,14 +1483,10 @@ impl Scanner<'_> {
             const PROJECTS: &[&str] = &["parent", "project", "rootProject", "subprojects"];
             crate::work::step(args.len().min(MAX_HEAD_TOKS));
             let named = |t: &Tok| t.kind == Kind::Ident && PROJECTS.contains(&t.text.as_str());
+            if let Some(on) = one_project(args) {
+                return Some(on);
+            }
             return match args {
-                [p, o, s, c] if p.is_id("project") && o.is_p('(') && c.is_p(')') => {
-                    Some(match s.kind == Kind::Str && !s.text.contains('$') {
-                        true => On::Project(s.text.clone()),
-                        false => On::Others,
-                    })
-                }
-                [p] if p.is_id("rootProject") => Some(On::Project(":".into())),
                 [p] if p.is_id("project") => None,
                 _ => {
                     let mut args = args.iter().take(MAX_HEAD_TOKS);
@@ -1519,8 +1530,8 @@ impl Scanner<'_> {
             "allprojects" => return Some(all(true)),
             "subprojects" => return Some(all(false)),
             "configure" if !b.head.is_empty() => {
-                let of = spread_of(std::slice::from_ref(b));
-                return Some(of.map_or(On::Others, On::Spread));
+                let of = spread_of(std::slice::from_ref(b)).map(On::Spread);
+                return of.or_else(|| one_project(&b.head)).or(Some(On::Others));
             }
             "project" => {
                 return Some(match &b.label {

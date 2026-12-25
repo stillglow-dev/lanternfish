@@ -760,9 +760,11 @@ impl Gradle<'_> {
         let may = self.may_include(all, dir);
         let (root, path, placed) = self.place_in(all, dir, &may);
         // A project of a build further up can have been moved here.
-        let near = self.build_root(dir);
+        let up = self.build_root(dir);
+        let apart = up != root && self.apart(all, dir, &up) == Some(&root);
+        let near = if apart { root.clone() } else { up };
         let above = ups(&near).skip(1).filter(|d| all.unread.contains(*d));
-        let above: Vec<&str> = match self.settings.contains_key(&near) {
+        let above: Vec<&str> = match apart || self.settings.contains_key(&near) {
             true if !all.unread.is_empty() => above.collect(),
             _ => Vec::new(),
         };
@@ -793,6 +795,16 @@ impl Gradle<'_> {
             placed,
             others,
         }
+    }
+
+    /// The build without a settings script that `dir` is in: `buildSrc` or an
+    /// included one. `near`: the folder of the settings script that is the
+    /// nearest one, or the top.
+    fn apart<'d>(&self, all: &Layouts, dir: &'d str, near: &str) -> Option<&'d str> {
+        ups(dir).take_while(|d| *d != near).find(|d| {
+            step(1);
+            all.own.contains(*d) || super::basename(d) == "buildSrc"
+        })
     }
 
     /// The same, when no code that is not read moves a project out of the
@@ -875,6 +887,10 @@ impl Gradle<'_> {
                     let mut both = l.both.iter();
                     l.dirs.contains_key(&usual) || both.any(|(p, _)| p.value(&usual).is_some())
                 });
+                if let Some(apart) = self.apart(all, dir, &near) {
+                    let placed = if away { Placed::Lost } else { Placed::Known };
+                    return (apart.to_string(), None, placed);
+                }
                 let placed = match (away, own || moved || taken) {
                     (true, _) => Placed::Lost,
                     (false, true) => Placed::Below,

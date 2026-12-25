@@ -679,3 +679,95 @@ fn a_loop_with_many_statements_takes_work_like_its_length() {
     let of = [1000, 2000, 4000].map(steps);
     assert!(of.windows(2).all(|w| w[1] < w[0] * 5 / 2), "{of:?}");
 }
+
+/// `buildSrc` is a build of its own without a settings script, and so is a folder
+/// that `includeBuild` names: what the root script gives other projects is not for
+/// them. Measured with Gradle 7.6, 8.14 and 9.2.
+#[test]
+fn the_build_logic_has_no_rows_of_the_root_script() {
+    let has = |settings: &str, block: &str, script: &'static str| {
+        let files = [
+            ("settings.gradle", settings.to_string()),
+            ("build.gradle", format!("{block}\n")),
+            ("gradle.properties", "va=1\n".to_string()),
+            ("a/build.gradle", String::new()),
+            (script, "dependencies { api 'org.ex:own:1' }\n".to_string()),
+        ];
+        let files: Vec<_> = files.map(|(p, t)| (p.to_string(), t)).into();
+        let out = parse_all(&files, &[]);
+        let dir = crate::parser::dirname(script);
+        let rows = |dir: &str| {
+            let of = out.dependencies.iter().filter(|d| {
+                let m = &out.modules[d.module.0 as usize];
+                m.path == dir
+            });
+            let mut all: Vec<_> = of.map(|d| d.coordinate.name.clone()).collect();
+            all.sort();
+            all.join(" ")
+        };
+        [rows(""), rows("a"), rows(dir)]
+    };
+    let below = "subprojects { dependencies { api 'org.ex:left:1' } }";
+    let all = "allprojects { dependencies { api 'org.ex:left:1' } }";
+    let (left, own, both) = (LEFT, "org.ex:own", "org.ex:left org.ex:own");
+    let include = "include 'a'\n";
+    let with = |more: &str| format!("{include}{more}\n");
+    for (settings, block, script, want) in [
+        (with(""), below, "buildSrc/build.gradle", ["", left, own]),
+        (with(""), all, "buildSrc/build.gradle", [left, left, own]),
+        // Not even one of the build that it stands in.
+        (with(""), below, "buildSrc/x/build.gradle", ["", left, own]),
+        (with(""), below, "a/buildSrc/build.gradle", ["", left, own]),
+        (
+            with("includeBuild 'tools'"),
+            below,
+            "tools/build.gradle",
+            ["", left, own],
+        ),
+        // A project like any other.
+        (
+            with("include 'tools'"),
+            below,
+            "tools/build.gradle",
+            ["", left, both],
+        ),
+        (
+            with("include 'build-logic'"),
+            below,
+            "build-logic/build.gradle",
+            ["", left, both],
+        ),
+    ] {
+        assert_eq!(
+            has(&settings, block, script),
+            want,
+            "{settings} {block} {script}"
+        );
+    }
+    // The root keeps the rows when no other project is there.
+    let files = [
+        ("settings.gradle", String::new()),
+        ("build.gradle", below.to_string()),
+        ("buildSrc/build.gradle", String::new()),
+    ];
+    assert_eq!(
+        row(&files.to_vec(), "build.gradle", LEFT).as_deref(),
+        Some("1")
+    );
+    // It has the values of its own folder alone.
+    let own = |more: &[(&'static str, &str)]| {
+        let mut files = vec![
+            ("settings.gradle", include.to_string()),
+            ("build.gradle", "subprojects { ext.va = '4' }\n".to_string()),
+            ("gradle.properties", "va=1\n".to_string()),
+            ("buildSrc/build.gradle", USES.to_string()),
+        ];
+        files.extend(more.iter().map(|(p, t)| (*p, t.to_string())));
+        super::both(&files, "buildSrc/build.gradle")
+    };
+    assert_eq!(own(&[]), None);
+    assert_eq!(
+        own(&[("buildSrc/gradle.properties", "va=7\n")]).as_deref(),
+        Some("7")
+    );
+}

@@ -404,3 +404,34 @@ fn the_blocks_around_a_variable_take_work_like_their_number() {
         assert!(w.windows(2).all(|w| w[1] <= 3 * w[0]), "{w:?}");
     }
 }
+
+/// `configure(rootProject)` and `configure(project(":a"))` name one project, as
+/// `project(":a") { ... }` does. Measured with Gradle 7.6, 8.14 and 9.2.
+#[test]
+fn a_block_that_configures_one_project_has_its_values() {
+    let of = |script: &str| root(&format!("ext.va = '3'\n{script} {{ {USES} }}"));
+    for (script, want) in [
+        ("configure(rootProject)", Some("3")),
+        ("configure(project(':'))", Some("3")),
+        ("rootProject.configure(rootProject)", Some("3")),
+        ("project(':a')", Some("2")),
+        ("configure(project(':a'))", Some("2")),
+        // Which ones these are is not read.
+        ("configure(findAll())", None),
+        ("configure([rootProject, project(':a')])", None),
+        ("configure(project(\":${x}\"))", None),
+    ] {
+        assert_eq!(of(script).as_deref(), want, "{script}");
+    }
+    // What one gives the root is not followed, and never taken for the value of
+    // the property file.
+    let gives = |of: &str| root(&format!("configure({of}) {{ ext.va = '4' }}\n{API_VA}"));
+    assert_eq!(gives("rootProject"), None);
+    assert_eq!(
+        gives("project(':a')"),
+        root(&format!("project(':a') {{ ext.va = '4' }}\n{API_VA}"))
+    );
+    let files =
+        kts("configure(listOf(rootProject)) { dependencies { \"api\"(\"org.ex:left:$va\") } }\n");
+    assert_eq!(both(&files, "build.gradle.kts"), None);
+}
