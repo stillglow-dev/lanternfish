@@ -59,7 +59,9 @@ use crate::model::{Ecosystem, ModuleIdx};
 /// not be there, and values that npm cannot use; Cargo, `paths`.
 /// 10: npm, more of these values: an empty `cafile`, and a proxy, a `before`, a
 /// `loglevel` or a `lockfile-version` that a version of npm refuses.
-pub const LOCK_VERSION: &str = "10";
+/// 11: npm, a variable in quotes that need not be there, and a `min-release-age`
+/// that is a number for one of the two languages only.
+pub const LOCK_VERSION: &str = "11";
 
 /// Limits on hostile lockfiles. They apply per lockfile or per snapshot and
 /// never per corpus, so one repository cannot use up another's. The byte,

@@ -378,7 +378,7 @@ impl<'t> Settings<'t> {
                 None if is_optional(value) => match optional {
                     Optional::Set => None,
                     Optional::Unset => Some("undefined"),
-                    Optional::Text => Some(value.trim()),
+                    Optional::Text => Some(unquoted(value)),
                 },
                 value => value,
             };
@@ -516,9 +516,9 @@ fn fails_with(key: &str, value: Option<&str>) -> Option<bool> {
         "searchexclude" => matches!(value, Some("true" | "false" | "null")),
         // npm 10 does not know these two.
         "min-release-age-exclude" => matches!(value, Some("true" | "false" | "null")),
-        "min-release-age" => value.is_some_and(|v| {
-            !matches!(v, "" | "true" | "false" | "null") && v.parse::<f64>().is_err()
-        }),
+        "min-release-age" => {
+            value.is_some_and(|v| !matches!(v, "" | "true" | "false" | "null") && !is_days(v))
+        }
         // Without a scheme it is no address.
         "registry" => value.is_some_and(|v| !v.contains(':')),
         // These have to be for one registry (`//host/:_authToken`).
@@ -580,9 +580,33 @@ fn is_date(value: &str) -> bool {
     has_year && day && clock && part && zone.is_none_or(|z| all(z, ':', &[23, 59]))
 }
 
+/// A value without the quotes around all of it, which npm takes away.
+fn unquoted(value: &str) -> &str {
+    let value = value.trim();
+    let inner = |quote: char| value.strip_prefix(quote)?.strip_suffix(quote);
+    inner('"').or_else(|| inner('\'')).unwrap_or(value)
+}
+
+/// Whether JavaScript reads a text as a number that can be one of days. It has
+/// `Infinity`, but not the names of Rust for it; and with one that is too large
+/// npm has no date.
+fn is_days(value: &str) -> bool {
+    let whole = |sign: &str, base: u32| {
+        let digits = value.strip_prefix(sign);
+        digits.is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_digit(base)))
+    };
+    let plain = |b: u8| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-');
+    let number = value.bytes().all(plain).then(|| value.parse::<f64>().ok());
+    whole("0x", 16)
+        || whole("0X", 16)
+        || whole("0o", 8)
+        || whole("0b", 2)
+        || number.flatten().is_some_and(|n| n.abs() < 1e8)
+}
+
 /// Whether a value is a variable that need not be there, and nothing else.
 fn is_optional(value: &str) -> bool {
-    let name = value.trim().strip_prefix("${");
+    let name = unquoted(value).strip_prefix("${");
     let name = name.and_then(|v| v.strip_suffix("?}"));
     name.is_some_and(|name| !name.is_empty() && !name.contains(['$', '{', '}', '\\']))
 }
@@ -1418,8 +1442,13 @@ mod tests {
             // Nothing is no file, also when the variable is not there.
             "cafile=",
             "cafile=${X?}",
+            "cafile=\"${X?}\"",
+            "cafile='${X?}'",
+            "cafile= \"${X?}\" ",
             // npm 10 takes the text for the address.
             "https-proxy=${X?}",
+            "https-proxy=\"${X?}\"",
+            "https-proxy='${X?}'",
             "https-proxy=x",
             "https-proxy=http://",
             "https-proxy=http://a b",
@@ -1455,6 +1484,15 @@ mod tests {
             // For npm 11 and 12.
             "min-release-age=1d",
             "min-release-age=undefined",
+            // Numbers for Rust, and none for JavaScript.
+            "min-release-age=inf",
+            "min-release-age=+inf",
+            "min-release-age=infinity",
+            "min-release-age=nan",
+            "min-release-age=NaN",
+            "min-release-age=0x",
+            "min-release-age=Infinity",
+            "min-release-age=1e999",
             "min-release-age-exclude=true",
         ] {
             assert!(is_unclear(text), "{text:?}");
@@ -1480,6 +1518,8 @@ mod tests {
             "//registry.npmjs.org/:_authToken=x",
             "@s:registry=true",
             "cafile=${X}",
+            "cafile=\"${X}\"",
+            "cafile=\"${X?}/a\"",
             "https-proxy=",
             "https-proxy=null",
             "https-proxy=${X}",
@@ -1504,6 +1544,10 @@ mod tests {
             "searchexclude=x",
             "min-release-age=",
             "min-release-age=7",
+            "min-release-age=-1",
+            "min-release-age=1e3",
+            "min-release-age=.5",
+            "min-release-age=0x10",
             "min-release-age-exclude=x",
         ] {
             assert!(!is_unclear(text), "{text:?}");
