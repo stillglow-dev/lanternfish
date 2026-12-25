@@ -95,7 +95,10 @@ use crate::version::{Scheme, Version};
 /// `Pipfile` is noted. That was made beside 13 to 15 and wrote 13. 17: a uv,
 /// rye or Gradle workspace that can have a member in a submodule is noted, as
 /// npm's and Cargo's are, and so is a submodule at a path that is not UTF-8.
-pub const RESOLVER_VERSION: &str = "17";
+/// 18: so are a Gradle plugin whose sources can be in a link or a submodule
+/// below `buildSrc` or an included build, and a project of `includeFlat` that
+/// is one; a submodule whose path has a U+FFFD of its own has its edge.
+pub const RESOLVER_VERSION: &str = "18";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

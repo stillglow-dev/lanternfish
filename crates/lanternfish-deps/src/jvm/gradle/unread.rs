@@ -68,6 +68,34 @@ fn all_ups<'d>(dirs: impl Iterator<Item = &'d str>) -> HashSet<&'d str> {
     out
 }
 
+/// The projects that have sources of their own at `path`: `a` for `a/src`,
+/// `a/src/main` and all below that. `buildSrc` stands for itself. Whatever
+/// is at the path, Gradle compiles it with the project, also from a link.
+fn projects_with(path: &str) -> impl Iterator<Item = &str> {
+    let own = (basename(path) == "buildSrc").then_some(path);
+    let of = ups(path).filter(move |u| {
+        let below = path.get(u.len()..).unwrap_or("");
+        let in_main = |b: &str| b.is_empty() || b.starts_with('/');
+        basename(u) == "src"
+            && (below.is_empty() || below.strip_prefix("/main").is_some_and(in_main))
+    });
+    own.into_iter().chain(of.map(dirname))
+}
+
+/// The builds that can have a plugin from a project in one of `dirs`: each
+/// folder above it, up to a `buildSrc`, which is for the build it is in only.
+fn builds_with<'d>(dirs: impl Iterator<Item = &'d str>) -> HashSet<&'d str> {
+    let mut out = HashSet::new();
+    for d in dirs {
+        for u in ups(d) {
+            if !out.insert(u) || basename(u) == "buildSrc" {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// What a plugin is that something applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Plugin {
@@ -433,13 +461,21 @@ impl Gradle<'_> {
         let mut scopes = Scopes::new(self, files, lost);
         let linked: HashSet<&str> = symlinks.iter().map(String::as_str).collect();
         let submodules: HashSet<&str> = submodules.iter().map(|g| g.path.as_str()).collect();
-        // Every build includes its `buildSrc`, whose plugins are not seen
-        // when it is a link or a submodule.
-        let away = |d: String| linked.contains(d.as_str()) || submodules.contains(d.as_str());
+        // Every build includes its `buildSrc`. The plugins of that and of
+        // the other builds it includes are not all seen when a folder of
+        // their sources is a link or a submodule.
+        let away = linked.iter().chain(&submodules);
+        let away = builds_with(away.flat_map(|path| projects_with(path)));
         let roots: HashSet<&str> = self.projects.iter().map(|p| p.root.as_str()).collect();
         let roots = roots.into_iter();
-        let without = roots.filter(|root| join(root, "buildSrc").is_some_and(away));
+        let without =
+            roots.filter(|root| join(root, "buildSrc").is_some_and(|d| away.contains(d.as_str())));
         scopes.hidden.extend(without);
+        let including = scopes.includes.iter().filter(|(_, dirs)| {
+            step(dirs.len());
+            dirs.iter().any(|d| away.contains(d.as_str()))
+        });
+        scopes.hidden.extend(including.map(|(root, _)| *root));
         // What an included build may hold whose sources are not read.
         let foreign = links.node();
         if !scopes.unread.is_empty() || !scopes.hidden.is_empty() {
@@ -814,8 +850,9 @@ impl Gradle<'_> {
         found
     }
 
-    /// The line of an `include(":a")` whose folder, or one above it, is in
-    /// `away`: the symbolic links or the submodules of the snapshot.
+    /// The line of an `include(":a")` or `includeFlat("a")` whose folder, or
+    /// one above it, is in `away`: the symbolic links or the submodules of
+    /// the snapshot.
     fn project_in(&self, root: &str, away: &HashSet<&str>) -> Option<u32> {
         if away.is_empty() {
             return None;
@@ -826,17 +863,21 @@ impl Gradle<'_> {
             step(1);
             moved.entry(path).or_insert(dir);
         }
-        f.includes
-            .iter()
-            .find(|(path, _)| {
+        let below = f.includes.iter().map(|i| (i, false));
+        let beside = f.include_flat.iter().map(|i| (i, true));
+        below
+            .chain(beside)
+            .find(|((path, _), flat)| {
                 step(1);
+                let name = path.trim_start_matches(':');
                 let dir = match moved.get(path.as_str()) {
                     Some(d) => (*d).to_string(),
-                    None => path.trim_start_matches(':').replace(':', "/"),
+                    None if *flat => format!("../{name}"),
+                    None => name.replace(':', "/"),
                 };
                 join(root, &dir).is_some_and(|d| ups(&d).any(|d| away.contains(d)))
             })
-            .map(|(_, line)| *line)
+            .map(|((_, line), _)| *line)
     }
 }
 

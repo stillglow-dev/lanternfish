@@ -3297,6 +3297,7 @@ mod tests {
                 .iter()
                 .map(|(p, c)| Gitlink {
                     path: (*p).into(),
+                    is_text: true,
                     commit: (*c).into(),
                 })
                 .collect();

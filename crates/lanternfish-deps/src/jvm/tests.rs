@@ -3354,6 +3354,7 @@ fn a_gradle_project_in_a_submodule_is_noted() {
             unread: &[],
             gitlinks: &[crate::parser::Gitlink {
                 path: submodule.into(),
+                is_text: true,
                 commit: "c".repeat(40),
             }],
             symlinks: &[link.to_string()],
@@ -3372,6 +3373,8 @@ fn a_gradle_project_in_a_submodule_is_noted() {
     let app = "include ':app'\n";
     let lib = format!("{app}include ':libs:one'\n");
     let moved = format!("{app}include ':x'\nproject(':x').projectDir = file('../ext/x')\n");
+    let flat = format!("{app}includeFlat 'y', 'x'\n");
+    let flat_moved = format!("{app}includeFlat('x')\nproject(':x').projectDir = file('z')\n");
     for (settings, submodule, want) in [
         (&lib, "w/other", vec![]),
         (&lib, "libs/one", vec![]),
@@ -3381,10 +3384,101 @@ fn a_gradle_project_in_a_submodule_is_noted() {
         (&moved, "ext/x", vec![gone.clone()]),
         (&moved, "ext", vec![gone.clone()]),
         (&moved, "w/x", vec![]),
+        (&flat, "x", vec![gone.clone()]),
+        (&flat, "w/x", vec![]),
+        (&flat, "x/y", vec![]),
+        (&flat_moved, "w/z", vec![gone.clone()]),
+        (&flat_moved, "x", vec![]),
     ] {
         assert_eq!(run(settings, submodule, "none"), want, "{submodule}");
     }
     assert_eq!(run(&lib, "none", "w/libs"), [link]);
+}
+
+/// A plugin that nothing here makes can be in a source folder that is a link
+/// or a submodule: of the `buildSrc` of the same build, wherever that build
+/// is, or of a build it includes. Gradle finds it there, and nowhere else.
+#[test]
+fn a_source_folder_of_the_build_logic_that_is_away_is_noted() {
+    let run = |away: &str, is_link: bool| {
+        let file = |path: &str, text: &str| SourceFile {
+            path: path.into(),
+            blob_oid: "a".repeat(40),
+            kind: crate::parser::FileKind::Manifest,
+            bytes: text.as_bytes().to_vec(),
+        };
+        let link = crate::parser::Gitlink {
+            path: away.into(),
+            is_text: true,
+            commit: "c".repeat(40),
+        };
+        let uses = "plugins { id 'org.ex.own' }\n";
+        let makes = "plugins { id 'groovy-gradle-plugin' }\n";
+        let out = JvmParser.parse(&ParseInput {
+            snapshot: &crate::model::SnapshotId {
+                repo_id: "h/r".into(),
+                ref_name: "refs/heads/main".into(),
+                commit: "c".repeat(40),
+            },
+            files: &[
+                file("settings.gradle", "include 'w'\n"),
+                file("build.gradle", uses),
+                file("w/settings.gradle", "includeBuild '../build-logic'\n"),
+                file("w/a/build.gradle", uses),
+                file("build-logic/settings.gradle", ""),
+                file("build-logic/build.gradle", makes),
+                file("build-logic/src/main/java/A.java", "class A {}\n"),
+            ],
+            unread: &[],
+            gitlinks: if is_link {
+                &[]
+            } else {
+                std::slice::from_ref(&link)
+            },
+            symlinks: if is_link {
+                std::slice::from_ref(&link.path)
+            } else {
+                &[]
+            },
+            superproject_url: "",
+            limits: &Limits::DEFAULT,
+        });
+        let open = out
+            .diagnostics
+            .iter()
+            .filter(|d| d.message.starts_with(crate::model::not_in_full::PREFIX));
+        open.map(|d| d.provenance.path.clone()).collect::<Vec<_>>()
+    };
+    let (root, nested) = ("build.gradle", "w/a/build.gradle");
+    for (away, want) in [
+        ("buildSrc", Some(root)),
+        ("buildSrc/src", Some(root)),
+        ("buildSrc/src/main", Some(root)),
+        ("buildSrc/src/main/groovy", Some(root)),
+        ("buildSrc/src/main/kotlin/org/ex", Some(root)),
+        ("buildSrc/x/src/main/java", Some(root)),
+        ("w/buildSrc", Some(nested)),
+        ("w/buildSrc/src", Some(nested)),
+        ("w/buildSrc/src/main/kotlin", Some(nested)),
+        ("build-logic/src/main/kotlin", Some(nested)),
+        ("build-logic/x/src", Some(nested)),
+        // For the scripts of the included build only.
+        ("build-logic/buildSrc", None),
+        ("build-logic/buildSrc/src", None),
+        ("buildSrc/buildSrc/src", None),
+        // No sources of the plugins, or of no build logic.
+        ("buildSrc/src/test", None),
+        ("buildSrc/src/mainly", None),
+        ("buildSrc/docs", None),
+        ("buildSrc2/src", None),
+        ("src", None),
+        ("w/a/src/main/java", None),
+    ] {
+        for is_link in [false, true] {
+            let want: Vec<&str> = want.into_iter().collect();
+            assert_eq!(run(away, is_link), want, "{away} {is_link}");
+        }
+    }
 }
 
 /// The paths of the files that are noted as not read in full.

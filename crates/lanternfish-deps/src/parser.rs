@@ -168,6 +168,8 @@ pub struct Gitlink {
     /// Path of the submodule, relative to the root tree. Of one that is not
     /// UTF-8 each part that is not text stands as U+FFFD.
     pub path: String,
+    /// Whether the path is UTF-8, so that a U+FFFD in it is one.
+    pub is_text: bool,
     /// The pinned commit in the submodule's repo.
     pub commit: String,
 }
@@ -243,6 +245,7 @@ pub fn gitlinks(entries: &[TreeEntry]) -> Vec<Gitlink> {
         .filter(|e| e.mode == EntryMode::Gitlink)
         .map(|e| Gitlink {
             path: String::from_utf8_lossy(&e.path).into_owned(),
+            is_text: e.path_str().is_some(),
             commit: e.oid.clone(),
         })
         .collect()
@@ -973,6 +976,7 @@ mod tests {
             gitlinks(&with_link),
             [Gitlink {
                 path: "third_party/googletest".into(),
+                is_text: true,
                 commit: "a".repeat(40)
             }]
         );

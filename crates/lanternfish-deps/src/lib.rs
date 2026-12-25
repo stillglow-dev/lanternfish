@@ -653,6 +653,7 @@ fn group_key(
     k.number(links.len());
     for l in links {
         k.text(&l.path);
+        k.number(usize::from(l.is_text));
         k.text(&l.commit);
     }
     k.number(symlinks.len());
@@ -1456,6 +1457,7 @@ mod tests {
                 .iter()
                 .map(|(path, commit)| Gitlink {
                     path: path.to_string(),
+                    is_text: true,
                     commit: commit.to_string(),
                 })
                 .collect();
@@ -1535,6 +1537,37 @@ mod tests {
             extras(&[("a1", "")]),
             extras(&[("a", "1"), ("b", "1")]),
             key_with_extras(&key(&all[1]), &[]),
+        ];
+        for (i, a) in all.iter().enumerate() {
+            assert!(!all[i + 1..].contains(a), "{i}");
+        }
+    }
+
+    /// Nor do inputs that differ in one limit, or in whether the path of a
+    /// submodule is text.
+    #[test]
+    fn a_cache_key_has_every_limit() {
+        let key = |is_text: bool, change: &dyn Fn(&mut Limits)| {
+            let mut limits = Limits::DEFAULT;
+            change(&mut limits);
+            let link = Gitlink {
+                path: "g\u{FFFD}".into(),
+                is_text,
+                commit: "2".into(),
+            };
+            let group = ParserGroup::Js;
+            group_key(("h/r", "u"), &limits, group, &[], &[], &[link], &[])
+        };
+        let all = [
+            key(true, &|_| {}),
+            key(false, &|_| {}),
+            key(true, &|l| l.max_manifest_bytes += 1),
+            key(true, &|l| l.max_lockfile_bytes += 1),
+            key(true, &|l| l.max_files_per_snapshot += 1),
+            key(true, &|l| l.max_snapshot_bytes += 1),
+            key(true, &|l| l.max_facts_per_file += 1),
+            key(true, &|l| l.max_nesting += 1),
+            key(true, &|l| l.max_indirection += 1),
         ];
         for (i, a) in all.iter().enumerate() {
             assert!(!all[i + 1..].contains(a), "{i}");

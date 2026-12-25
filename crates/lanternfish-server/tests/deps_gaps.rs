@@ -56,6 +56,12 @@ use Want::{Healthy, Not, Parent, Row};
 const DYNAMIC: &str = "[project]\nname = \"app\"\ndynamic = [\"dependencies\"]\n";
 const SETTINGS: (&str, &str) = ("settings.gradle", "rootProject.name = 'app'\n");
 const JAVA: &str = "plugins { id 'java' }\n";
+/// A script that applies a plugin which nothing that is read makes.
+const OWN: &str = "plugins { id 'org.ex.own' }\n";
+const PLUGINS: (&str, &str) = (
+    "buildSrc/build.gradle",
+    "plugins { id 'groovy-gradle-plugin' }\n",
+);
 const MORE: (&str, &str) = (
     "gradle/deps.gradle",
     "dependencies {\n    implementation 'org.ex:left:1.0'\n}\n",
@@ -1619,6 +1625,125 @@ const CASES: &[(&str, &str, Files, Want)] = &[
             ),
             ("build.gradle", JAVA),
             ("buildSrc", SUBMODULE),
+        ],
+        Healthy,
+    ),
+    // The folders of its sources, at every level, and those of an included
+    // build of which another part is read.
+    gradle!(
+        "k/gradle-buildsrc-src",
+        Not("build.gradle"),
+        OWN,
+        PLUGINS,
+        ("buildSrc/src", SUBMODULE)
+    ),
+    gradle!(
+        "k/gradle-buildsrc-src-link",
+        Not("build.gradle"),
+        OWN,
+        PLUGINS,
+        ("buildSrc/src", "link:../../secret-target")
+    ),
+    gradle!(
+        "k/gradle-buildsrc-main",
+        Not("build.gradle"),
+        OWN,
+        PLUGINS,
+        ("buildSrc/src/main", SUBMODULE)
+    ),
+    gradle!(
+        "k/gradle-buildsrc-groovy",
+        Not("build.gradle"),
+        OWN,
+        PLUGINS,
+        ("buildSrc/src/main/groovy", "link:../../../../secret-target")
+    ),
+    gradle!(
+        "k/gradle-buildsrc-java",
+        Not("build.gradle"),
+        OWN,
+        PLUGINS,
+        ("buildSrc/src/main/java", SUBMODULE)
+    ),
+    gradle!(
+        "k/gradle-buildsrc-kotlin",
+        Not("build.gradle"),
+        OWN,
+        PLUGINS,
+        ("buildSrc/src/main/kotlin", SUBMODULE)
+    ),
+    gradle!(
+        "k/gradle-buildsrc-package",
+        Not("build.gradle"),
+        OWN,
+        PLUGINS,
+        ("buildSrc/src/main/java/org/ex", SUBMODULE)
+    ),
+    gradle!(
+        "k/gradle-buildsrc-project",
+        Not("build.gradle"),
+        OWN,
+        ("buildSrc/settings.gradle", "include 'conv'\n"),
+        ("buildSrc/conv/build.gradle", PLUGINS.1),
+        ("buildSrc/conv/src", SUBMODULE)
+    ),
+    (
+        "k/gradle-included-src",
+        LEFT,
+        &[
+            ("settings.gradle", "includeBuild 'build-logic'\n"),
+            ("build.gradle", OWN),
+            ("build-logic/settings.gradle", "include 'a', 'b'\n"),
+            ("build-logic/a/build.gradle", PLUGINS.1),
+            ("build-logic/a/src/main/java/A.java", "class A {}\n"),
+            ("build-logic/b/build.gradle", PLUGINS.1),
+            ("build-logic/b/src", SUBMODULE),
+        ],
+        Not("build.gradle"),
+    ),
+    gradle!(
+        "k/gradle-buildsrc-src-unused",
+        Healthy,
+        JAVA,
+        PLUGINS,
+        ("buildSrc/src", SUBMODULE)
+    ),
+    gradle!(
+        "k/gradle-buildsrc-test",
+        Healthy,
+        OWN,
+        PLUGINS,
+        ("buildSrc/src/test", SUBMODULE),
+        ("buildSrc/docs", "link:../../secret-target")
+    ),
+    // `includeFlat`: a project beside the folder of the settings script.
+    (
+        "k/gradle-flat-submodule",
+        LEFT,
+        &[
+            ("app/settings.gradle", "includeFlat 'x'\n"),
+            ("app/build.gradle", JAVA),
+            ("x", SUBMODULE),
+        ],
+        Not("app/settings.gradle"),
+    ),
+    (
+        "k/gradle-flat-link",
+        LEFT,
+        &[
+            ("app/settings.gradle", "includeFlat 'y', 'x'\n"),
+            ("app/build.gradle", JAVA),
+            ("x", "link:secret-target"),
+        ],
+        Not("app/settings.gradle"),
+    ),
+    (
+        "k/gradle-flat-missing",
+        LEFT,
+        &[
+            ("app/settings.gradle", "includeFlat 'x'\n"),
+            ("app/build.gradle", JAVA),
+            ("app/x", SUBMODULE),
         ],
         Healthy,
     ),

@@ -734,6 +734,8 @@ struct Facts {
     /// Line of the `rootProject.name = ...` assignment.
     root_name_line: Option<u32>,
     includes: Vec<(String, u32)>,
+    /// The same of `includeFlat`: projects beside the folder of the script.
+    include_flat: Vec<(String, u32)>,
     include_builds: Vec<String>,
     /// How many `includeBuild` name a build in a way that was read.
     included: usize,
@@ -1677,6 +1679,18 @@ impl Scanner<'_> {
                         t.line,
                         format!("include({}) needs evaluation", text_of(other)),
                     )),
+                }
+            }
+            return Some(end);
+        }
+        if t.is_id("includeFlat") {
+            let (args, end) = call_args(self.toks, self.m, i)?;
+            for a in args {
+                if let [s] = a.as_slice()
+                    && s.kind == Kind::Str
+                    && !s.text.contains('$')
+                {
+                    self.f.include_flat.push((format!(":{}", s.text), s.line));
                 }
             }
             return Some(end);

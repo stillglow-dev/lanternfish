@@ -4515,6 +4515,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             .iter()
             .map(|path| crate::parser::Gitlink {
                 path: path.to_string(),
+                is_text: true,
                 commit: "c".repeat(40),
             })
             .collect();

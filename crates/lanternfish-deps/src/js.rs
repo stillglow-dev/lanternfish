@@ -6346,6 +6346,7 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
                 .iter()
                 .map(|path| crate::parser::Gitlink {
                     path: path.to_string(),
+                    is_text: true,
                     commit: "c".repeat(40),
                 })
                 .collect();

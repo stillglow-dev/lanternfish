@@ -3,6 +3,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -275,6 +276,10 @@ fn pairs() -> Vec<(&'static str, Vec<Entry>, Vec<Entry>)> {
     let mvn = [file("pom.xml", pom)];
     let config = |v: &str| file(".mvn/maven.config", &format!("-Dv={v}\n"));
     let paired = [modules("../x.git")];
+    let odd = file(
+        ".gitmodules",
+        "[submodule \"x\"]\n\tpath = x\u{FFFD}\n\turl = ../x.git\n",
+    );
     let npm = [npm];
     vec![
         (
@@ -316,6 +321,11 @@ fn pairs() -> Vec<(&'static str, Vec<Entry>, Vec<Entry>)> {
             "the commit of a submodule",
             with(&paired, submodule("x", 1)),
             with(&paired, submodule("x", 2)),
+        ),
+        (
+            "whether the path of a submodule is text",
+            vec![odd.clone(), submodule("x\u{FFFD}", 1)],
+            vec![odd, ("160000", b"x\xff".to_vec(), format!("{:040x}", 1))],
         ),
         (
             "the path of a link",
@@ -380,6 +390,10 @@ fn a_cache_does_not_mix_repositories_urls_or_limits() {
             "package.json",
             r#"{"name":"a","dependencies":{"b":"1","c":"1"}}"#,
         ),
+        file(
+            "p/pom.xml",
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version></project>",
+        ),
     ];
     let repo = repo("inputs", &[tree]);
     let mut moved = repo.entry.clone();
@@ -390,13 +404,18 @@ fn a_cache_does_not_mix_repositories_urls_or_limits() {
         max_facts_per_file: 2,
         ..Limits::DEFAULT
     };
+    let flat = Limits {
+        max_nesting: 1,
+        ..Limits::DEFAULT
+    };
     let mut cache = ExtractCache::default();
     let mut outputs = Vec::new();
     for (entry, limits, what) in [
         (&repo.entry, Limits::DEFAULT, "first"),
         (&other, Limits::DEFAULT, "another repository"),
         (&moved, Limits::DEFAULT, "another clone URL"),
-        (&repo.entry, few, "other limits"),
+        (&repo.entry, few, "fewer facts"),
+        (&repo.entry, flat, "less nesting"),
         (&repo.entry, Limits::DEFAULT, "first again"),
     ] {
         let r = &entry.refs[0];
@@ -405,7 +424,9 @@ fn a_cache_does_not_mix_repositories_urls_or_limits() {
         assert_same(&cached, &fresh, what);
         outputs.push(fresh.output);
     }
-    assert!(outputs[0] != outputs[2] && outputs[0] != outputs[3]);
+    for other in [2, 3, 4] {
+        assert!(outputs[0] != outputs[other], "{other}");
+    }
 }
 
 /// Numbers that are the same in every run.
@@ -426,7 +447,7 @@ fn random_entry(r: &mut Numbers) -> Entry {
     let dir = ["", "p/a/", "p/b/", "p/", "q/", "m/x/"][r.below(6) as usize];
     let at = |name: &str| format!("{dir}{name}");
     let v = r.below(3);
-    match r.below(20) {
+    match r.below(23) {
         0 => file(
             &at("package.json"),
             &format!(
@@ -496,6 +517,22 @@ fn random_entry(r: &mut Numbers) -> Entry {
         16 => link(&at("package.json")),
         17 => link(&at("yarn.lock")),
         18 => link(&at(&format!("link{v}"))),
+        19 => file(
+            &at("build.gradle"),
+            "plugins { id 'org.ex.own' }\ndependencies { implementation 'g:left:1' }\n",
+        ),
+        20 => {
+            let below = ["", "/src", "/src/main/java"][r.below(3) as usize];
+            let path = at(&format!("buildSrc{below}"));
+            match v {
+                0 => link(&path),
+                _ => submodule(&path, v),
+            }
+        }
+        21 => file(
+            "p/a/settings.gradle",
+            &format!("includeFlat 'b', 'sub{v}'\n"),
+        ),
         _ => {
             let mode = ["100644", "120000", "160000"][v as usize];
             let mut path = at("").into_bytes();
@@ -546,6 +583,15 @@ fn a_cached_graph_equals_a_fresh_one_on_random_repositories() {
         let (cached, fresh) = (corpus(&repo, true), corpus(&repo, false));
         for (c, f) in cached.snapshots.iter().zip(&fresh.snapshots) {
             assert_same(c, f, &format!("seed {seed}"));
+            // Rows are in the order of their paths, so which of the two lists
+            // is written first matters only for a path that is in both.
+            let read: HashSet<&str> = c.output.locks.iter().map(|l| &l.path[..]).collect();
+            let both = c
+                .output
+                .unread_locks
+                .iter()
+                .find(|l| read.contains(&l.path[..]));
+            assert!(both.is_none(), "seed {seed}: {both:?}");
         }
         let rows = graph(&repo, cached);
         assert!(rows.len() > 1000, "{}", rows.len());

@@ -280,6 +280,25 @@ mod tests {
         assert_eq!(twice, list([1, 1, 2, 1]));
     }
 
+    /// No item of a list needs to end a run, so one of a repository's making
+    /// can have none that does: a run ends at its longest all the same.
+    #[test]
+    fn a_run_has_an_end_whatever_is_in_the_list() {
+        let ends = |s: &String| {
+            let mut h = DefaultHasher::new();
+            s.hash(&mut h);
+            h.finish().trailing_zeros() >= END_BITS
+        };
+        let open: Vec<String> = list(0..5000).into_iter().filter(|s| !ends(s)).collect();
+        let mut l: Shared<String> = open.iter().cloned().collect();
+        l.share(&mut Pool::default());
+        let lengths: Vec<usize> = l.runs.iter().map(|r| r.len()).collect();
+        let (last, whole) = lengths.split_last().unwrap();
+        assert!(whole.len() > 5 && whole.iter().all(|n| *n == MAX_RUN));
+        assert!(*last <= MAX_RUN);
+        assert_eq!(l, open.into());
+    }
+
     /// One item more, less or changed costs that item and the run it is in.
     #[test]
     fn a_list_that_differs_in_one_item_adds_little() {

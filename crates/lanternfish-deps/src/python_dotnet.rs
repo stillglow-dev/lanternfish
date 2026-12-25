@@ -8340,6 +8340,7 @@ fast =
                     .into_iter()
                     .map(|path| crate::parser::Gitlink {
                         path,
+                        is_text: true,
                         commit: "c".repeat(40),
                     })
                     .collect();
@@ -12170,6 +12171,7 @@ n = "2"
             let files = [file("a/A.csproj", text), file("Directory.Build.props", Y)];
             let gitlinks = [crate::parser::Gitlink {
                 path: module.into(),
+                is_text: true,
                 commit: "c".repeat(40),
             }];
             hides(&PythonDotnetParser.parse(&ParseInput {
