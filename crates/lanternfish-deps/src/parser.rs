@@ -192,7 +192,7 @@ pub struct ParseInput<'a> {
 /// The manifests with these names (or Cargo's own configuration or npm's, or
 /// what no parser asks for: the files of code with which npm changes packages or
 /// for which it builds one, and beside a configuration of Cargo all that it can
-/// include) of a tree that are not among those given to a parser: too large, past a budget, not
+/// include, also a folder that has such a name) of a tree that are not among those given to a parser: too large, past a budget, not
 /// in the mirror, a link, or at a path that is not UTF-8 (written as in
 /// [`symlinks`]). The tool reads them all the same, and one can be the
 /// workspace of the packages below it, or a member of the one above.
@@ -204,7 +204,19 @@ pub fn unread_manifests<'p>(
     let given: HashSet<&str> = given.into_iter().collect();
     let is_config =
         |e: &TreeEntry| crate::gomod_cargo::is_cargo_config(&String::from_utf8_lossy(&e.path));
-    let can_include = group == ParserGroup::GoCargo && entries.iter().any(is_config);
+    let is_cargo = group == ParserGroup::GoCargo;
+    let can_include = is_cargo && entries.iter().any(is_config);
+    let mut folders: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for path in entries.iter().filter(|_| is_cargo).map(|e| &e.path) {
+        let path = String::from_utf8_lossy(path);
+        for folder in crate::gomod_cargo::folders_for_config(&path, can_include) {
+            if !seen.contains(folder) {
+                seen.insert(folder.to_string());
+                folders.push(folder.to_string());
+            }
+        }
+    }
     entries
         .iter()
         .filter(|e| e.mode != EntryMode::Gitlink)
@@ -226,6 +238,7 @@ pub fn unread_manifests<'p>(
         })
         .filter(|p| !given.contains(&**p))
         .map(|p| p.into_owned())
+        .chain(folders)
         .collect()
 }
 

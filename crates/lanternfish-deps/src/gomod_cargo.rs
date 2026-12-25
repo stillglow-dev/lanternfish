@@ -123,6 +123,19 @@ pub(crate) fn can_be_included(path: &str) -> bool {
     end.is_some_and(|end| end.eq_ignore_ascii_case(b".toml"))
 }
 
+/// The folders on the way to a file that stand where Cargo looks for its
+/// configuration, or for a file that this can include if there is one. Cargo
+/// fails then. Of each of the two the first one on the way.
+pub(crate) fn folders_for_config(path: &str, can_include: bool) -> impl Iterator<Item = &str> {
+    let above = path.match_indices('/').map(|(at, _)| &path[..at]);
+    let config = above.clone().find(|folder| is_cargo_config(folder));
+    let mut above = above.filter(move |_| can_include);
+    let included = above.find(|folder| can_be_included(folder));
+    config
+        .into_iter()
+        .chain(included.filter(move |i| Some(*i) != config))
+}
+
 /// Whether this is a file in which Cargo looks for its configuration.
 pub(crate) fn is_cargo_config(path: &str) -> bool {
     matches!(basename(path), "config.toml" | "config") && basename(dirname(path)) == ".cargo"
@@ -1917,6 +1930,8 @@ mod cargo {
 
     /// What a path in the configuration of Cargo can lead to, in lower case.
     struct There {
+        /// Also folders with the name of such a file, but none within another
+        /// one: see [`super::folders_for_config`].
         files: HashSet<String>,
         /// Links and submodules: what lies below them is not known.
         away: HashSet<String>,
@@ -1937,16 +1952,15 @@ mod cargo {
         fn has_none_at(&self, path: &str) -> bool {
             let path = path.to_lowercase();
             let mut above = path.match_indices('/').map(|(at, _)| &path[..at]);
-            !self.files.contains(&path)
-                && !self.away.contains(&path)
-                && !above.any(|folder| self.away.contains(folder))
+            let is_known = |path: &str| !self.files.contains(path) && !self.away.contains(path);
+            is_known(&path) && above.all(is_known)
         }
     }
 
     /// Whether Cargo passes over an entry of `include` in the configuration at
     /// `config`: it is `optional`, and there is no such file. Tried with Cargo
-    /// 1.100. What it does not take for a path, and one that leads out of the
-    /// repository, is not passed over.
+    /// 1.100. What it does not take for a path, a folder with that name, and one
+    /// that leads out of the repository, is not passed over.
     fn passes_over<'t>(config: &str, one: &Value, there: impl Fn() -> &'t There) -> bool {
         /// Longer than any path that a system opens.
         const MAX_PATH: usize = 4096;
@@ -1960,6 +1974,7 @@ mod cargo {
         };
         let is_plain = path.len() <= MAX_PATH
             && path.ends_with(".toml")
+            && basename(path) != ".toml"
             && path.trim() == path
             && !path.contains(['\\', '{', '}', '\0']);
         let at = is_plain.then(|| join_rel(dirname(config), path)).flatten();

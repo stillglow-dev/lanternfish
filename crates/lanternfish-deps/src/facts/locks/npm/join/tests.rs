@@ -5978,13 +5978,26 @@ fn what_a_folder_runs_counts_where_each_has_to_be_approved() {
     assert_eq!(of("", false, "", true), "read");
     assert_eq!(of(strict, false, r#","gypfile":false"#, true), "read");
     assert_eq!(of(strict, false, r#","gypfile":true"#, true), BY_NPM);
+    // One that runs counts by itself, and npm builds beside one that is empty.
+    for name in ["preinstall", "install"] {
+        for (text, gypfile, state) in [
+            ("true", "", BY_NPM),
+            ("true", r#","gypfile":false"#, BY_NPM),
+            ("", "", BY_NPM),
+            ("", r#","gypfile":false"#, "read"),
+        ] {
+            let fields = script(name, text) + gypfile;
+            assert_eq!(of(strict, false, &fields, true), state, "{fields}");
+        }
+    }
 }
+
+const OMITTED: &str = "partial omitted_by_settings";
 
 /// The settings of the project that make npm install less than is listed. They
 /// count if something is asked for in the way that is left out, by whomever.
 #[test]
 fn what_the_settings_leave_out_is_not_read() {
-    const OMITTED: &str = "partial omitted_by_settings";
     let of = |npmrc: &str, section: &str, below: &str| {
         let own = format!(r#""{section}":{{"x":"1"}}"#);
         let lock = v3(&[
@@ -6056,6 +6069,253 @@ fn what_the_settings_leave_out_is_not_read() {
         (".npmrc", "omit"),
     ];
     assert_eq!(join_as_it_is(&files).state("package.json"), "read");
+}
+
+/// These files with the packages as npm locks them: `x` needs the peer `p`, that
+/// needs `pp`, and `z` needs `y`.
+fn beside_an_npmrc(npmrc: &str, root: &str, packages: &[&str], more: &[(&str, &str)]) -> Joined {
+    let package = |name: &&str| {
+        let needs = match *name {
+            "x" => r#","peerDependencies":{"p":"1"}"#,
+            "p" => r#","dependencies":{"pp":"1"}"#,
+            "z" => r#","dependencies":{"y":"1"}"#,
+            _ => "",
+        };
+        format!(
+            r#""node_modules/{name}":{{"version":"1.0.0","resolved":"https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"{needs}}}"#
+        )
+    };
+    let mut all = vec![format!(r#""":{{{root}}}"#)];
+    all.extend(packages.iter().map(package));
+    for (path, text) in more {
+        if let Some(dir) = path.strip_suffix("/package.json") {
+            let link = format!(r#""node_modules/{dir}":{{"resolved":"{dir}","link":true}}"#);
+            all.extend([link, format!(r#""{dir}":{text}"#)]);
+        }
+    }
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    let (manifest, lock) = (format!("{{{root}}}"), v3(&all));
+    let mut files = vec![
+        ("package.json", &manifest[..]),
+        ("package-lock.json", &lock),
+        (".npmrc", npmrc),
+    ];
+    files.extend(more);
+    join_as_it_is(&files)
+}
+
+/// With `legacy-peer-deps` npm 11 and 12 leave out what only peers lead to. npm
+/// 10 does so only if the project has peers of its own. Each was tried with npm
+/// 10.9.11, 11.21.3 and 12.2.3.
+#[test]
+fn what_only_peers_lead_to_is_not_read_if_npm_ignores_them() {
+    const LEGACY: &str = "legacy-peer-deps=true";
+    let of = |npmrc: &str, root: &str, packages: &[&str]| {
+        beside_an_npmrc(npmrc, root, packages, &[]).state("package.json")
+    };
+    let x = r#""dependencies":{"x":"1"}"#;
+    let q = r#""peerDependencies":{"q":"1"}"#;
+    for (root, packages, state) in [
+        (x, &["x", "p", "pp"][..], BY_NPM),
+        (q, &["q"], OMITTED),
+        (
+            r#""dependencies":{"x":"1"},"peerDependencies":{"p":"1"}"#,
+            &["x", "p", "pp"],
+            OMITTED,
+        ),
+        // Something else leads there too.
+        (
+            r#""dependencies":{"x":"1","p":"1"}"#,
+            &["x", "p", "pp"],
+            "read",
+        ),
+        (
+            r#""dependencies":{"z":"1"},"peerDependencies":{"y":"1"}"#,
+            &["z", "y"],
+            "read",
+        ),
+        (
+            r#""devDependencies":{"q":"1"},"peerDependencies":{"q":"1"}"#,
+            &["q"],
+            "read",
+        ),
+        // It is not there with peers either.
+        (
+            r#""dependencies":{"y":"1"},"peerDependencies":{"q":"1"},"peerDependenciesMeta":{"q":{"optional":true}}"#,
+            &["y"],
+            "read",
+        ),
+        (r#""dependencies":{"z":"1"}"#, &["z", "y"], "read"),
+    ] {
+        assert_eq!(of("", root, packages), "read", "{root}");
+        assert_eq!(of("legacy-peer-deps=false", root, packages), "read");
+        assert_eq!(of(LEGACY, root, packages), state, "{root}");
+    }
+    // Every version leaves out what `omit` says.
+    let both = format!("{LEGACY}\nomit=peer");
+    assert_eq!(of(&both, x, &["x", "p", "pp"]), OMITTED);
+    // One that is not there was left out by it before.
+    assert_eq!(of(LEGACY, x, &["x"]), NO_PEER);
+
+    // The peers of a member and of a folder count as those of any package.
+    let a = r#"{"name":"a","version":"1.0.0","peerDependencies":{"q":"1"}}"#;
+    for root in [
+        r#""workspaces":["a"],"dependencies":{"y":"1"}"#,
+        r#""dependencies":{"y":"1","a":"file:a"}"#,
+    ] {
+        let of = |npmrc| {
+            let files = [("a/package.json", a)];
+            beside_an_npmrc(npmrc, root, &["y", "q"], &files).state("package.json")
+        };
+        assert_eq!(of(""), "read", "{root}");
+        assert_eq!(of(LEGACY), BY_NPM, "{root}");
+    }
+
+    // An optional peer is ignored as well, also for who does not reach it.
+    let root = r#""workspaces":["a","b"]"#;
+    let peer = r#""peerDependencies":{"q":"1"},"peerDependenciesMeta":{"q":{"optional":true}}"#;
+    let files = [
+        (
+            "a/package.json",
+            r#"{"name":"a","version":"1.0.0","dependencies":{"y":"1"}}"#,
+        ),
+        (
+            "b/package.json",
+            &format!(r#"{{"name":"b","version":"1.0.0",{peer}}}"#),
+        ),
+    ];
+    for (npmrc, state) in [("", "read"), (LEGACY, BY_NPM)] {
+        let got = beside_an_npmrc(npmrc, root, &["y", "q"], &files);
+        assert_eq!(got.state("a/package.json"), state, "{npmrc}");
+        assert_eq!(got.state("b/package.json"), NOT_COMPARED, "{npmrc}");
+    }
+
+    // Version 1 has the peers of the project alone.
+    let old = v1(&[r#""q":{"version":"1.0.0"}"#]);
+    let of = |npmrc: &str, root: &str| {
+        join_as_it_is(&[
+            ("package.json", root),
+            ("package-lock.json", &old),
+            (".npmrc", npmrc),
+        ])
+        .state("package.json")
+    };
+    let peer = r#"{"peerDependencies":{"q":"1"}}"#;
+    assert_eq!(of("", peer), V1_AGREES);
+    assert_eq!(of(LEGACY, peer), OMITTED);
+    assert_eq!(of(LEGACY, r#"{"dependencies":{"q":"1"}}"#), V1_AGREES);
+    let both = r#"{"dependencies":{"q":"1"},"peerDependencies":{"q":"1"}}"#;
+    assert_eq!(of(LEGACY, both), V1_AGREES);
+}
+
+/// With `install-links` npm 11 and 12 copy a folder that is asked for by its
+/// path, without what it needs for its development. npm 10 installs that. Tried
+/// with npm 10.9.11, 11.21.3 and 12.2.3.
+#[test]
+fn a_folder_that_is_copied_comes_without_what_is_for_its_development() {
+    let of = |npmrc: &str, root: &str, section: &str| {
+        let g = format!(r#"{{"name":"g","version":"1.0.0","{section}":{{"y":"1"}}}}"#);
+        let files = [("g/package.json", &g[..])];
+        beside_an_npmrc(npmrc, root, &["y"], &files).state("package.json")
+    };
+    let folder = r#""dependencies":{"g":"file:g"}"#;
+    let member = r#""workspaces":["g"],"dependencies":{"g":"1"}"#;
+    let (dev, normal) = ("devDependencies", "dependencies");
+    for (npmrc, root, section, state) in [
+        ("", folder, dev, "read"),
+        ("install-links=true", folder, dev, BY_NPM),
+        ("install-links=false", folder, dev, "read"),
+        ("install-links=true", folder, normal, "read"),
+        ("install-links=true", member, dev, "read"),
+    ] {
+        assert_eq!(of(npmrc, root, section), state, "{npmrc} {root} {section}");
+    }
+}
+
+/// Settings with which npm installs nothing, or only for a part of a workspace.
+#[test]
+fn an_installation_of_nothing_or_of_a_part_is_not_read() {
+    let z = r#""dependencies":{"z":"1"}"#;
+    let alone = |npmrc| beside_an_npmrc(npmrc, z, &["z", "y"], &[]).state("package.json");
+    let root = r#""workspaces":["a"],"dependencies":{"z":"1"}"#;
+    let a = r#"{"name":"a","version":"1.0.0","dependencies":{"q":"1"}}"#;
+    let shared = |npmrc| {
+        let files = [("a/package.json", a)];
+        let got = beside_an_npmrc(npmrc, root, &["z", "y", "q"], &files);
+        assert_eq!(got.state("a/package.json"), got.state("package.json"));
+        got.state("package.json")
+    };
+    for (npmrc, by_itself, with_members) in [
+        ("", "read", "read"),
+        ("dry-run=true", OMITTED, OMITTED),
+        ("package-lock-only=true", OMITTED, OMITTED),
+        ("global=true", OMITTED, OMITTED),
+        ("location=global", OMITTED, OMITTED),
+        ("usage=true", OMITTED, OMITTED),
+        ("workspaces=true", OMITTED, OMITTED),
+        ("workspaces=false", "read", OMITTED),
+        ("workspace=a", OMITTED, OMITTED),
+        (
+            "workspaces=true\ninclude-workspace-root=true",
+            OMITTED,
+            "read",
+        ),
+    ] {
+        assert_eq!(alone(npmrc), by_itself, "{npmrc}");
+        assert_eq!(shared(npmrc), with_members, "{npmrc}");
+    }
+}
+
+/// What is left out goes by the section that npm goes by if a name is in several,
+/// and by what the lockfile has. Tried with npm 10.9.11, 11.21.3 and 12.2.3.
+#[test]
+fn what_the_project_declares_is_left_out_by_its_kind() {
+    let (dev, optional) = ("omit=dev", "omit=optional");
+    let both = |a: &str, b: &str| format!(r#""{a}":{{"y":"1"}},"{b}":{{"y":"1"}}"#);
+    let one = |a: &str| format!(r#""{a}":{{"y":"1"}}"#);
+    let (normal, for_dev) = ("dependencies", "devDependencies");
+    for (npmrc, root, state) in [
+        (dev, one(for_dev), OMITTED),
+        (dev, one(normal), "read"),
+        (dev, one("optionalDependencies"), "read"),
+        (dev, one("peerDependencies"), "read"),
+        (optional, one("optionalDependencies"), OMITTED),
+        (optional, one(for_dev), "read"),
+        ("omit=peer", one("peerDependencies"), OMITTED),
+        ("omit=peer", one(normal), "read"),
+        (dev, both(normal, for_dev), OMITTED),
+        (optional, both(normal, for_dev), "read"),
+        (dev, both("optionalDependencies", for_dev), OMITTED),
+        (dev, both("peerDependencies", for_dev), OMITTED),
+    ] {
+        let got = beside_an_npmrc(npmrc, &root, &["y"], &[]);
+        assert_eq!(got.state("package.json"), state, "{npmrc} {root}");
+    }
+    // An optional peer that is not there is not left out.
+    let root = r#""dependencies":{"y":"1"},"peerDependencies":{"q":"1"},"peerDependenciesMeta":{"q":{"optional":true}}"#;
+    let got = beside_an_npmrc("omit=peer", root, &["y"], &[]);
+    assert_eq!(got.state("package.json"), "read");
+}
+
+/// npm refuses a lockfile with a gap whatever it leaves out, so that is what a
+/// module says that does not reach the gap.
+#[test]
+fn what_is_left_out_does_not_hide_that_npm_refuses_the_lockfile() {
+    let root = r#""workspaces":["a"],"devDependencies":{"q":"1"}"#;
+    let a = r#"{"name":"a","version":"1.0.0","dependencies":{"z":"1"}}"#;
+    let of = |npmrc: &str, packages: &[&str]| {
+        let got = beside_an_npmrc(npmrc, root, packages, &[("a/package.json", a)]);
+        [got.state("package.json"), got.state("a/package.json")]
+    };
+    for (npmrc, state) in [
+        ("", "read"),
+        ("omit=dev", OMITTED),
+        ("dry-run=true", OMITTED),
+    ] {
+        assert_eq!(of(npmrc, &["q", "z", "y"]), [state, state], "{npmrc}");
+        let gap = of(npmrc, &["q", "z"]);
+        assert_eq!(gap, [NOT_COMPARED, MISSING], "{npmrc}");
+    }
 }
 
 /// `:443` in an address is the same as nothing. Tried with npm 12.2.3.
