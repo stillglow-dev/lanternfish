@@ -71,7 +71,7 @@ use crate::version::{Scheme, Version};
 /// comparison go by the same forced versions. Bump it
 /// with every change of these rules: only facts of the same version are
 /// served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "32";
+pub const RESOLVER_VERSION: &str = "38";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

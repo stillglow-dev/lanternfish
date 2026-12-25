@@ -3944,8 +3944,9 @@ fn a_block_for_other_projects_reaches_those_it_names() {
             Some(YES),
         ),
         ("configure(subprojects.filter { it.name != \"app\" })", None),
+        ("configure(subprojects.filter { it.name == \"lib\" })", None),
         (
-            "configure(subprojects.filter { it.name == \"lib\" })",
+            "configure(subprojects.filter { it.name == x })",
             Some(MAYBE),
         ),
         (
@@ -3953,12 +3954,13 @@ fn a_block_for_other_projects_reaches_those_it_names() {
             Some(MAYBE),
         ),
         (
-            "configure(subprojects.filter { it.name != \"lib\" || y })",
+            "configure(subprojects.filter { it.name != \"app\" || y })",
             Some(MAYBE),
         ),
         ("configure(subprojects - project(\":app\"))", Some(MAYBE)),
         ("configure(javaProjects)", Some(MAYBE)),
-        ("subprojects.each", Some(MAYBE)),
+        // The closure of `each` leaves the names in it to the script.
+        ("subprojects.each", None),
         ("gradle.beforeProject", Some(MAYBE)),
         ("gradle.allprojects", Some(YES)),
         ("println", None),
@@ -4800,4 +4802,1078 @@ fn what_many_projects_share_is_read_within_a_budget() {
         .map(|(p, t)| (p.as_str(), t.as_str()))
         .collect();
     assert_eq!(said(&files, "build.gradle"), ["1.4 ? force=?"]);
+}
+
+/// The configurations of a rule can be named in many ways, and one that is not
+/// read may be for any. By Gradle 7.6, 8.14 and 9.2.
+#[test]
+fn a_rule_counts_however_its_configurations_are_named() {
+    let yes = &["1.4 & force=1.5 ? "][..];
+    let maybe = &["1.4 ? force=1.5"][..];
+    let compile = &["1.4 & force=1.5 ? ", "1.4 ? "][..];
+    let compile_maybe = &["1.4 ? ", "1.4 ? force=1.5"][..];
+    let any = &["1.4 ? force=?"][..];
+    let none = &[][..];
+    let f = "force(\"g:a:1.5\")";
+    let groovy: Vec<(String, &[&str])> = vec![
+        (
+            format!("configurations.all {{ it.resolutionStrategy {{ {f} }} }}"),
+            yes,
+        ),
+        (
+            format!("configurations.all {{ it.resolutionStrategy.{f} }}"),
+            yes,
+        ),
+        (
+            format!("configurations.all {{ c -> c.resolutionStrategy {{ {f} }} }}"),
+            yes,
+        ),
+        (
+            format!("configurations.all {{ Configuration c -> c.resolutionStrategy.{f} }}"),
+            yes,
+        ),
+        (
+            format!("configurations.configureEach {{ c -> c.resolutionStrategy {{ {f} }} }}"),
+            yes,
+        ),
+        (
+            format!("configurations.all {{ c -> c.resolutionStrategy {{ s -> s.{f} }} }}"),
+            yes,
+        ),
+        (
+            format!("configurations.all\n{{\n it.resolutionStrategy\n {{\n {f} }}\n}}"),
+            yes,
+        ),
+        (
+            format!("configurations.all({{ it.resolutionStrategy({{ {f} }}) }})"),
+            yes,
+        ),
+        (
+            format!("configurations {{ all {{ it.resolutionStrategy.{f} }} }}"),
+            yes,
+        ),
+        (
+            format!("project.configurations.all {{ delegate.resolutionStrategy.{f} }}"),
+            yes,
+        ),
+        (
+            format!("configurations.all {{ def s = it.resolutionStrategy\n s.{f} }}"),
+            yes,
+        ),
+        (
+            "configurations.all { it.resolutionStrategy.eachDependency { d -> \
+             if (d.requested.name == 'a') d.useVersion '1.5' } }"
+                .into(),
+            yes,
+        ),
+        // Those that are made later have it not.
+        (
+            format!("configurations.each {{ it.resolutionStrategy {{ {f} }} }}"),
+            maybe,
+        ),
+        (
+            format!("configurations.each {{ c -> c.resolutionStrategy.{f} }}"),
+            maybe,
+        ),
+        (
+            format!("configurations.all*.resolutionStrategy {{ {f} }}"),
+            maybe,
+        ),
+        (format!("configurations*.resolutionStrategy*.{f}"), maybe),
+        (
+            format!("for (c in configurations) {{ c.resolutionStrategy.{f} }}"),
+            maybe,
+        ),
+        (
+            format!("configurations {{ matching {{ x }}.all {{ resolutionStrategy.{f} }} }}"),
+            maybe,
+        ),
+        (
+            format!("configurations.findAll {{ x }}.each {{ it.resolutionStrategy.{f} }}"),
+            maybe,
+        ),
+        (
+            format!("configurations.getByName(x).resolutionStrategy.{f}"),
+            maybe,
+        ),
+        (format!("configurations[x].resolutionStrategy.{f}"), maybe),
+        (format!("def c = pick()\nc.resolutionStrategy.{f}"), maybe),
+        (format!("def pin(c) {{ c.resolutionStrategy.{f} }}"), maybe),
+        (format!("ext.pin = {{ {f} }}"), maybe),
+        (
+            format!(
+                "[configurations.compileClasspath, configurations.api].each {{ it.resolutionStrategy.{f} }}"
+            ),
+            maybe,
+        ),
+        (
+            format!(
+                "def c = configurations.compileClasspath\nc = configurations.api\nc.resolutionStrategy.{f}"
+            ),
+            maybe,
+        ),
+        // With a name for the element there is no `it`, and the second one is
+        // no element.
+        (
+            format!("configurations.all {{ c -> it.resolutionStrategy.{f} }}"),
+            maybe,
+        ),
+        (
+            format!("configurations.all {{ c, i -> i.resolutionStrategy.{f} }}"),
+            maybe,
+        ),
+        // One, by its name or that of a variable.
+        (
+            format!("def c = configurations.compileClasspath\nc.resolutionStrategy.{f}"),
+            compile,
+        ),
+        (
+            format!("configurations.compileClasspath {{ it.resolutionStrategy.{f} }}"),
+            compile,
+        ),
+        (
+            format!("configurations {{ compileClasspath {{ c -> c.resolutionStrategy.{f} }} }}"),
+            compile,
+        ),
+        (
+            format!("configurations.compileClasspath.with {{ resolutionStrategy.{f} }}"),
+            compile,
+        ),
+        (
+            format!("configure(configurations.compileClasspath) {{ resolutionStrategy.{f} }}"),
+            compile,
+        ),
+        (
+            format!(
+                "['compileClasspath', 'x'].each {{ configurations[it].resolutionStrategy.{f} }}"
+            ),
+            compile_maybe,
+        ),
+        (
+            format!(
+                "['compileClasspath'].each {{ n -> configurations.named(n) {{ resolutionStrategy.{f} }} }}"
+            ),
+            compile_maybe,
+        ),
+        (
+            format!(
+                "def l = [configurations.compileClasspath]\nl << y\nl.each {{ it.resolutionStrategy.{f} }}"
+            ),
+            maybe,
+        ),
+        (
+            format!(
+                "configurations.named('compileClasspath').configure {{ it.resolutionStrategy.{f} }}"
+            ),
+            compile,
+        ),
+        // The build script has its own.
+        (
+            format!("buildscript.configurations.all {{ resolutionStrategy.{f} }}"),
+            none,
+        ),
+        // What is said of a configuration in ways that are not followed.
+        ("configurations.api.withDependencies { x }".into(), any),
+        (
+            "configurations.api.dependencyConstraints.add(x)".into(),
+            any,
+        ),
+        ("configurations.api.dependencies.add(x)".into(), any),
+        ("configurations*.dependencies*.add(x)".into(), any),
+        ("configurations.api.defaultDependencies { x }".into(), any),
+        (
+            "configurations.compileOnly.withDependencies { x }".into(),
+            &["1.4 ? ", "1.4 ? force=?"],
+        ),
+        // For one that nothing extends it changes nothing else.
+        (
+            "configurations { mine }\nconfigurations.mine.defaultDependencies { x }".into(),
+            none,
+        ),
+        (
+            "configurations { mine { defaultDependencies { x } } }".into(),
+            none,
+        ),
+        (
+            "configurations { mine }\nconfigurations.mine.dependencies.add(x)\n\
+             configurations.api.extendsFrom(configurations.mine)"
+                .into(),
+            any,
+        ),
+        ("configurations.api.dependencyConstraints << x".into(), any),
+        (
+            "configurations*.dependencyConstraints*.addAll(x)".into(),
+            any,
+        ),
+        (
+            "configurations.matching { x }.all { it.withDependencies { y } }".into(),
+            any,
+        ),
+        (
+            "configurations.all { it.resolutionStrategy.dependencySubstitution { x } }".into(),
+            any,
+        ),
+        (
+            "configurations.all { c -> c.resolutionStrategy.componentSelection { x } }".into(),
+            any,
+        ),
+        // And what only reads them.
+        (
+            "configurations.api.dependencyConstraints.each { println it }".into(),
+            none,
+        ),
+        (
+            "configurations.api.dependencies.each { println it }".into(),
+            none,
+        ),
+        ("components.all { withDependencies { x } }".into(), none),
+    ];
+    let kotlin: Vec<(String, &[&str])> = vec![
+        (
+            format!("configurations.all {{ this.resolutionStrategy {{ {f} }} }}"),
+            yes,
+        ),
+        (
+            format!("configurations.configureEach {{ this.resolutionStrategy.{f} }}"),
+            yes,
+        ),
+        (
+            format!("configurations.configureEach {{ this@configureEach.resolutionStrategy.{f} }}"),
+            yes,
+        ),
+        (
+            format!("configurations.all {{ resolutionStrategy {{ this.{f} }} }}"),
+            yes,
+        ),
+        (
+            format!("configurations.forEach {{ it.resolutionStrategy.{f} }}"),
+            maybe,
+        ),
+        (
+            format!("configurations.named(\"compileClasspath\") {{ this.resolutionStrategy.{f} }}"),
+            compile,
+        ),
+        (
+            format!(
+                "val compileClasspath by configurations.getting\ncompileClasspath.resolutionStrategy.{f}"
+            ),
+            compile,
+        ),
+        (
+            format!(
+                "listOf(\"compileClasspath\").forEach {{ configurations.named(it) {{ resolutionStrategy.{f} }} }}"
+            ),
+            compile_maybe,
+        ),
+    ];
+    let all = groovy.iter().map(|c| ("build.gradle", c));
+    for (file, (rule, want)) in all.chain(kotlin.iter().map(|c| ("build.gradle.kts", c))) {
+        let text = format!("dependencies {{\n  implementation(\"g:a:1.4\")\n}}\n{rule}\n");
+        let mut got = said(&[(file, &text)], file);
+        got.sort();
+        let mut want = want.to_vec();
+        want.sort_unstable();
+        assert_eq!(got, want, "{file}: {rule}");
+    }
+}
+
+/// What the root script says of `g:a` for `app` and for itself.
+fn said_by_root(ext: &str, root: &str, more: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
+    let (settings, build, app, lib) = (
+        format!("settings{ext}"),
+        format!("build{ext}"),
+        format!("app/build{ext}"),
+        format!("lib/build{ext}"),
+    );
+    let root = format!("{APP_ROW}{root}\n");
+    let mut files = vec![
+        (settings.as_str(), "include(\"app\", \"lib\")\n"),
+        (build.as_str(), root.as_str()),
+        (app.as_str(), APP_ROW),
+        (lib.as_str(), APP_ROW),
+    ];
+    files.extend_from_slice(more);
+    (said(&files, &app), said(&files, &build))
+}
+
+const YES: &[&str] = &["1.4 & force=1.5 ? "];
+const MAYBE: &[&str] = &["1.4 ? force=1.5"];
+const NO: &[&str] = &[];
+
+/// A rule is for the projects that it is called on, however they are named.
+/// By Gradle 7.6, 8.14 and 9.2.
+#[test]
+fn a_rule_counts_for_the_projects_that_it_is_called_on() {
+    let rule = FORCE_5.trim_end();
+    for (block, app, root) in [
+        (format!("project(':app').{rule}"), YES, NO),
+        (format!("project(':lib').{rule}"), NO, NO),
+        (format!("rootProject.{rule}"), NO, YES),
+        (format!("this.{rule}"), NO, YES),
+        (format!("subprojects {{ p -> p.{rule} }}"), YES, NO),
+        (format!("subprojects {{ project.{rule} }}"), YES, NO),
+        (format!("allprojects {{ it.{rule} }}"), YES, YES),
+        (format!("subprojects {{ this.{rule} }}"), NO, YES),
+        (format!("subprojects {{ rootProject.{rule} }}"), NO, YES),
+        // A closure in it may be run or not.
+        (format!("subprojects.each {{ p -> p.{rule} }}"), MAYBE, NO),
+        (format!("subprojects.each {{ {rule} }}"), NO, MAYBE),
+        (format!("for (p in subprojects) {{ p.{rule} }}"), MAYBE, NO),
+        (
+            format!("for (Project p : allprojects) {{ p.{rule} }}"),
+            MAYBE,
+            MAYBE,
+        ),
+        (
+            format!("subprojects.findAll {{ it.name != 'app' }}.each {{ p -> p.{rule} }}"),
+            NO,
+            NO,
+        ),
+        (
+            format!("[project(':app')].each {{ p -> p.{rule} }}"),
+            MAYBE,
+            NO,
+        ),
+        (format!("def pin(p) {{ p.{rule} }}"), MAYBE, MAYBE),
+        (format!("x.each {{ p -> p.{rule} }}"), MAYBE, MAYBE),
+        (
+            format!("configure([project(':'), project(':app')]) {{ {rule} }}"),
+            YES,
+            YES,
+        ),
+        (
+            format!("configure(subprojects - project(':lib')) {{ {rule} }}"),
+            MAYBE,
+            NO,
+        ),
+        (
+            format!("configure(subprojects + rootProject) {{ {rule} }}"),
+            MAYBE,
+            MAYBE,
+        ),
+        (
+            format!("def l = [project(':lib')]\nconfigure(l) {{ {rule} }}"),
+            NO,
+            NO,
+        ),
+        (
+            format!("def l = [project(':lib')]\nl << x\nconfigure(l) {{ {rule} }}"),
+            MAYBE,
+            MAYBE,
+        ),
+        (
+            format!(
+                "def l = subprojects.findAll {{ it.name == 'app' }}\nconfigure(l) {{ {rule} }}"
+            ),
+            YES,
+            NO,
+        ),
+        (
+            format!("project(':app').afterEvaluate {{ {rule} }}"),
+            YES,
+            NO,
+        ),
+        (format!("project(':app').with {{ {rule} }}"), YES, NO),
+        (
+            format!("subprojects {{ afterEvaluate {{ p -> p.{rule} }} }}"),
+            YES,
+            NO,
+        ),
+        (format!("afterEvaluate {{ p -> p.{rule} }}"), NO, YES),
+        // Any project can run what is kept in a property.
+        (format!("ext.pin = {{ {rule} }}"), MAYBE, MAYBE),
+        (format!("def pin = {{ {rule} }}"), NO, MAYBE),
+        ("def s = pick()\ns.force('g:a:1.5')".into(), MAYBE, MAYBE),
+        // Nothing says for which configurations.
+        (
+            "project(':app') { pin { force('g:a:1.5') } }".into(),
+            MAYBE,
+            NO,
+        ),
+        // The path counts from another project there.
+        (
+            format!("subprojects {{ project('app').{rule} }}"),
+            MAYBE,
+            MAYBE,
+        ),
+        // Those right below it.
+        (
+            format!("configure(childProjects.values()) {{ {rule} }}"),
+            MAYBE,
+            NO,
+        ),
+        (format!("gradle.rootProject {{ {rule} }}"), NO, YES),
+        (format!("gradle.allprojects {{ p -> p.{rule} }}"), YES, YES),
+    ] {
+        let got = said_by_root(".gradle", &block, &[]);
+        assert_eq!(
+            (&got.0[..], &got.1[..]),
+            (&strings(app)[..], &strings(root)[..]),
+            "{block}"
+        );
+    }
+    for (block, app, root) in [
+        (format!("subprojects.forEach {{ it.{rule} }}"), MAYBE, NO),
+        (format!("subprojects.forEach {{ {rule} }}"), NO, MAYBE),
+        (format!("with(project(\":app\")) {{ {rule} }}"), YES, NO),
+        // `it` is that of the block around one that has a receiver.
+        (
+            format!("subprojects.forEach {{ with(x) {{ it.{rule} }} }}"),
+            MAYBE,
+            NO,
+        ),
+        // `apply` is a method of the project itself, and takes no such block.
+        (format!("project(\":app\").apply {{ {rule} }}"), NO, YES),
+        (format!("fun Project.pin() {{ {rule} }}"), MAYBE, MAYBE),
+        (format!("subprojects {{ this.{rule} }}"), YES, NO),
+        (
+            format!("allprojects {{ this@allprojects.{rule} }}"),
+            YES,
+            YES,
+        ),
+    ] {
+        let got = said_by_root(".gradle.kts", &block, &[]);
+        assert_eq!(
+            (&got.0[..], &got.1[..]),
+            (&strings(app)[..], &strings(root)[..]),
+            "{block}"
+        );
+    }
+    // Of a project that is no parent of it.
+    let lib = [(
+        "lib/build.gradle",
+        "project(':app') { configurations.all { resolutionStrategy.force 'g:a:1.5' } }\n",
+    )];
+    assert_eq!(said_by_root(".gradle", "", &lib).0, YES);
+}
+
+fn strings(all: &[&str]) -> Vec<String> {
+    all.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// A filter leaves out the projects that do not meet it; one that is not read
+/// may leave out any. By Gradle 7.6, 8.14 and 9.2.
+#[test]
+fn a_filter_of_projects_is_read_or_open() {
+    for (filter, want) in [
+        ("it.name != 'lib'", YES),
+        ("it.name != 'app'", NO),
+        ("it.name == 'app'", YES),
+        ("it.name == 'lib'", NO),
+        ("it.path != ':app'", NO),
+        ("it.path == ':app'", YES),
+        ("p -> p.name != 'app'", NO),
+        ("Project p -> p.name != 'lib'", YES),
+        ("p -> it.name != 'app'", MAYBE),
+        ("p, q -> p.name != 'app'", MAYBE),
+        ("return it.name != 'app'", NO),
+        ("it.name in ['app', 'x']", YES),
+        ("it.name in ['lib', 'x']", NO),
+        ("it.name in ['lib', x]", MAYBE),
+        ("!(it.name in ['app'])", NO),
+        ("it.path in [':app']", YES),
+        ("!['app'].contains(it.name)", NO),
+        ("['app'].contains(it.name)", YES),
+        ("it.name.startsWith('a')", YES),
+        ("it.name.startsWith('l')", NO),
+        ("it.name.endsWith('pp')", YES),
+        ("it.name.equals('lib')", NO),
+        ("it.name.contains('app')", MAYBE),
+        ("it.name == 'lib' || it.name == 'app'", YES),
+        ("it.name == 'lib' || it.name == 'x'", NO),
+        ("it.name == 'lib' || x", MAYBE),
+        ("it.name == 'app' || x", YES),
+        ("it.name != 'lib' && it.name != 'x'", YES),
+        ("it.name != 'app' && x", NO),
+        ("it.name != 'lib' && x", MAYBE),
+        ("(it.name != 'lib') && (it.path != ':x')", YES),
+        ("it.name != x", MAYBE),
+        ("it.name > 'x'", MAYBE),
+        ("it.name =~ 'app'", MAYBE),
+        ("it.file('x').exists()", MAYBE),
+        ("!it.file('x').exists()", MAYBE),
+        ("it.plugins.hasPlugin('java')", MAYBE),
+        ("", MAYBE),
+    ] {
+        // The same whether the block has the rule, or a plugin or a script that
+        // it applies.
+        let conv = [
+            ("buildSrc/src/main/groovy/my.conv.gradle", FORCE_5),
+            ("pins.gradle", FORCE_5),
+        ];
+        for body in [
+            FORCE_5.trim_end(),
+            "apply plugin: 'my.conv'",
+            "apply from: \"$rootDir/pins.gradle\"",
+        ] {
+            let block = format!("configure(subprojects.findAll {{ {filter} }}) {{ {body} }}");
+            assert_eq!(said_by_root(".gradle", &block, &conv).0, want, "{block}");
+        }
+    }
+}
+
+/// The same in Kotlin.
+#[test]
+fn a_filter_in_kotlin_is_read_or_open() {
+    let rule = FORCE_5.trim_end();
+    for (filter, want) in [
+        ("it.name !in listOf(\"app\")", NO),
+        ("it.name !in setOf(\"lib\")", YES),
+        ("it.name in listOf(\"app\")", YES),
+        ("it.path !in listOf(\":app\")", NO),
+        ("it.name !in listOf(\"lib\", x)", MAYBE),
+        ("it.name !in x", MAYBE),
+        ("p -> p.name != \"app\"", NO),
+        ("!listOf(\"app\").contains(it.name)", NO),
+    ] {
+        let block = format!("configure(subprojects.filter {{ {filter} }}) {{ {rule} }}");
+        assert_eq!(said_by_root(".gradle.kts", &block, &[]).0, want, "{block}");
+    }
+}
+
+/// What a convention plugin says is certain for the projects that surely get
+/// it. By Gradle 7.6, 8.14 and 9.2.
+#[test]
+fn a_convention_plugin_counts_where_it_is_applied() {
+    let conv = [("buildSrc/src/main/groovy/my.conv.gradle", FORCE_5)];
+    let either = MAYBE;
+    for (block, app, root) in [
+        (
+            "configure([project(':lib')]) { apply plugin: 'my.conv' }",
+            NO,
+            NO,
+        ),
+        (
+            "configure([project(':app')]) { apply plugin: 'my.conv' }",
+            YES,
+            NO,
+        ),
+        (
+            "configure(allprojects) { apply plugin: 'my.conv' }",
+            YES,
+            YES,
+        ),
+        ("subprojects { apply plugin: 'my.conv' }", YES, NO),
+        ("subprojects { p -> p.apply plugin: 'my.conv' }", YES, NO),
+        ("subprojects { apply { plugin 'my.conv' } }", YES, NO),
+        ("subprojects*.apply plugin: 'my.conv'", YES, NO),
+        ("project(':app').apply plugin: 'my.conv'", YES, NO),
+        ("project(':lib').apply plugin: 'my.conv'", NO, NO),
+        ("project(':app').plugins.apply('my.conv')", YES, NO),
+        ("project(':app') { pluginManager.apply 'my.conv' }", YES, NO),
+        ("apply plugin: 'my.conv'", NO, YES),
+        (
+            "if (x) { subprojects { apply plugin: 'my.conv' } }",
+            MAYBE,
+            NO,
+        ),
+        (
+            "subprojects { if (x) { apply plugin: 'my.conv' } }",
+            MAYBE,
+            NO,
+        ),
+        // Which it is cannot be told.
+        ("subprojects { apply plugin: x }", MAYBE, NO),
+        ("apply plugin: x", NO, MAYBE),
+        ("apply plugin: MyPlugin", NO, NO),
+        ("plugins { id 'my.conv' }", NO, YES),
+        ("plugins { id 'my.conv' apply false }", NO, NO),
+        (
+            "plugins { id('my.conv').apply(false) }\nsubprojects { apply plugin: 'my.conv' }",
+            YES,
+            NO,
+        ),
+        // In a closure inside of the block Gradle 7 and 8 apply it to the
+        // project of the script, and Gradle 9 to that of the block.
+        (
+            "subprojects { afterEvaluate { apply plugin: 'my.conv' } }",
+            either,
+            either,
+        ),
+        (
+            "subprojects { plugins.withId('java') { apply plugin: 'my.conv' } }",
+            either,
+            either,
+        ),
+        (
+            "subprojects { p -> p.afterEvaluate { apply plugin: 'my.conv' } }",
+            either,
+            either,
+        ),
+        (
+            "subprojects { p -> afterEvaluate { p.apply plugin: 'my.conv' } }",
+            YES,
+            NO,
+        ),
+    ] {
+        let got = said_by_root(".gradle", block, &conv);
+        assert_eq!(
+            (&got.0[..], &got.1[..]),
+            (&strings(app)[..], &strings(root)[..]),
+            "{block}"
+        );
+    }
+    // By an alias of a catalog.
+    let catalog = [
+        (
+            "gradle/libs.versions.toml",
+            "[plugins]\nmy-conv = { id = \"my.conv\" }\nother = \"x.y:1\"\n",
+        ),
+        ("buildSrc/src/main/kotlin/my.conv.gradle.kts", FORCE_5),
+    ];
+    for (block, want) in [
+        ("plugins { alias(libs.plugins.my.conv) }", YES),
+        ("apply(plugin = libs.plugins.my.conv.get().pluginId)", YES),
+        ("plugins { alias(libs.plugins.my.conv) apply false }", NO),
+        ("plugins { alias(libs.plugins.other) }", NO),
+    ] {
+        assert_eq!(
+            said_by_root(".gradle.kts", block, &catalog).1,
+            want,
+            "{block}"
+        );
+    }
+}
+
+/// The settings script can say something of a project too. What it says in ways
+/// that are not followed leaves the project open.
+#[test]
+fn a_settings_script_configures_projects() {
+    let any = &["1.4 ? force=?"][..];
+    let rule = FORCE_5.trim_end();
+    for (settings, app, root) in [
+        (format!("gradle.allprojects {{ {rule} }}"), YES, YES),
+        (format!("gradle.rootProject {{ {rule} }}"), NO, YES),
+        (
+            format!("gradle.beforeProject {{ p -> p.{rule} }}"),
+            MAYBE,
+            MAYBE,
+        ),
+        (
+            "gradle.allprojects { dependencies { constraints { api 'g:a:1.7' } } }".into(),
+            any,
+            any,
+        ),
+        (
+            "gradle.rootProject { dependencies.add('api', 'g:a:1.7') }".into(),
+            NO,
+            any,
+        ),
+        (
+            "gradle.allprojects { apply from: 'x.gradle' }".into(),
+            any,
+            any,
+        ),
+        ("gradle.rootProject { apply plugin: 'x' }".into(), NO, any),
+        ("apply from: 'x.gradle'".into(), NO, NO),
+        (
+            "pluginManagement { plugins { id 'x' version '1' } }".into(),
+            NO,
+            NO,
+        ),
+    ] {
+        let settings = format!("include 'app'\n{settings}\n");
+        let files = [
+            ("settings.gradle", settings.as_str()),
+            ("build.gradle", APP_ROW),
+            ("app/build.gradle", APP_ROW),
+        ];
+        assert_eq!(said(&files, "app/build.gradle"), app, "{settings}");
+        assert_eq!(said(&files, "build.gradle"), root, "{settings}");
+    }
+}
+
+/// The names of the modules that have a row of `coord`.
+fn modules_with(files: &[(&str, &str)], coord: &str) -> Vec<String> {
+    let out = run(files);
+    let of = |d: &&Dependency| d.coordinate.name == coord;
+    let mut all: Vec<String> = (out.dependencies.iter().filter(of))
+        .map(|d| out.modules[d.module.0 as usize].manifest_path.clone())
+        .collect();
+    all.sort();
+    all
+}
+
+/// A dependency is one of the project whose `dependencies` it is in.
+#[test]
+fn a_dependency_belongs_to_the_project_of_its_block() {
+    let (root, app, lib) = ("build.gradle", "app/build.gradle", "lib/build.gradle");
+    let dep = "implementation('g:c:1')";
+    for (block, want) in [
+        // A loop over projects declares for the project around it.
+        (
+            format!("dependencies {{ subprojects.each {{ {dep} }} }}"),
+            vec![root],
+        ),
+        (
+            format!("dependencies {{ subprojects.forEach {{ p -> {dep} }} }}"),
+            vec![root],
+        ),
+        (
+            format!("subprojects.each {{ dependencies {{ {dep} }} }}"),
+            vec![root],
+        ),
+        (
+            format!("subprojects.each {{ p -> p.dependencies {{ {dep} }} }}"),
+            vec![app, lib],
+        ),
+        (
+            format!("subprojects {{ dependencies {{ allprojects.each {{ {dep} }} }} }}"),
+            vec![app, lib],
+        ),
+        (
+            format!("configure([project(':'), project(':app')]) {{ dependencies {{ {dep} }} }}"),
+            vec![app, root],
+        ),
+        (
+            format!("configure([project(':app')]) {{ dependencies {{ {dep} }} }}"),
+            vec![app],
+        ),
+        (
+            format!("allprojects {{ dependencies {{ {dep} }} }}"),
+            vec![app, root, lib],
+        ),
+        (
+            format!("project(':app').dependencies {{ {dep} }}"),
+            vec![app],
+        ),
+        (
+            "project(':app').dependencies.add('api', 'g:c:1')".into(),
+            vec![app],
+        ),
+        ("dependencies.add('api', 'g:c:1')".into(), vec![root]),
+        (
+            "project.dependencies.add('api', 'g:c:1')".into(),
+            vec![root],
+        ),
+        ("dependencies.implementation 'g:c:1'".into(), vec![root]),
+        ("dependencies.create('g:c:1')".into(), vec![]),
+        ("def d = dependencies.create('g:c:1')".into(), vec![]),
+        (
+            "dependencies { implementation(['g:c:1', 'g:d:1']) }".into(),
+            vec![root],
+        ),
+        (
+            "dependencies { implementation([[group: 'g', name: 'd'], [group: 'g', name: 'c']]) }"
+                .into(),
+            vec![root],
+        ),
+        (
+            "dependencies { implementation([group: 'g', name: 'c', version: '1']) }".into(),
+            vec![root],
+        ),
+        (
+            "dependencies { implementation([group: 'g', name: 'd'], [group: 'g', name: 'c']) }"
+                .into(),
+            vec![root],
+        ),
+    ] {
+        let files = [
+            ("settings.gradle", "include 'app', 'lib'\n"),
+            (root, block.as_str()),
+            (app, ""),
+            (lib, ""),
+        ];
+        assert_eq!(modules_with(&files, "g:c"), want, "{block}");
+    }
+    // Of a project between the root and the others, and of one beside them.
+    let files = |mid: &'static str| {
+        [
+            ("settings.gradle", "include 'mid', 'mid:app', 'lib'\n"),
+            ("build.gradle", ""),
+            ("mid/build.gradle", mid),
+            ("mid/app/build.gradle", ""),
+            ("lib/build.gradle", ""),
+        ]
+    };
+    for (mid, want) in [
+        (
+            "subprojects { dependencies { api 'g:c:1' } }",
+            vec!["mid/app/build.gradle"],
+        ),
+        ("rootProject.dependencies.api 'g:c:1'", vec!["build.gradle"]),
+        (
+            "project(':lib') { dependencies { api 'g:c:1' } }",
+            vec!["lib/build.gradle"],
+        ),
+        (
+            "project(':x') { dependencies { api 'g:c:1' } }",
+            vec!["mid/build.gradle"],
+        ),
+        ("dependencies { api 'g:c:1' }", vec!["mid/build.gradle"]),
+    ] {
+        assert_eq!(modules_with(&files(mid), "g:c"), want, "{mid}");
+    }
+    // `buildSrc` and an included build are builds of their own.
+    let files = [
+        ("settings.gradle", "include 'app'\nincludeBuild 'logic'\n"),
+        (
+            "build.gradle",
+            "allprojects { dependencies { api 'g:c:1' } }",
+        ),
+        ("app/build.gradle", ""),
+        ("logic/build.gradle", ""),
+        ("buildSrc/build.gradle", ""),
+    ];
+    assert_eq!(
+        modules_with(&files, "g:c"),
+        ["app/build.gradle", "build.gradle"]
+    );
+}
+
+/// The dependencies of a convention plugin are those of the projects that get
+/// it, whichever script applies it.
+#[test]
+fn the_dependencies_of_a_convention_plugin_go_where_it_is_applied() {
+    let (root, app, lib) = ("build.gradle", "app/build.gradle", "lib/build.gradle");
+    let conv = "buildSrc/src/main/groovy/my.conv.gradle";
+    for (script, want) in [
+        ("apply plugin: 'my.conv'", vec![root]),
+        ("plugins { id 'my.conv' }", vec![root]),
+        ("plugins { id 'my.conv' apply false }", vec![]),
+        ("apply { plugin 'my.conv' }", vec![root]),
+        ("pluginManager.apply 'my.conv'", vec![root]),
+        ("subprojects { apply plugin: 'my.conv' }", vec![app, lib]),
+        (
+            "allprojects { apply plugin: 'my.conv' }",
+            vec![app, root, lib],
+        ),
+        ("project(':app') { apply plugin: 'my.conv' }", vec![app]),
+        (
+            "configure(subprojects.findAll { it.name != 'lib' }) { apply plugin: 'my.conv' }",
+            vec![app],
+        ),
+        ("subprojects { apply plugin: 'my.outer' }", vec![app, lib]),
+        ("subprojects { apply plugin: x }", vec![]),
+    ] {
+        let files = [
+            ("settings.gradle", "include 'app', 'lib'\n"),
+            (root, script),
+            (app, ""),
+            (lib, ""),
+            (conv, "dependencies { api 'g:c:1' }\n"),
+            (
+                "buildSrc/src/main/groovy/my.outer.gradle",
+                "plugins { id 'my.conv' }\n",
+            ),
+        ];
+        assert_eq!(modules_with(&files, "g:c"), want, "{script}");
+    }
+}
+
+/// Dependencies and constraints that are added in one call count like others.
+#[test]
+fn a_dependency_that_is_added_in_a_call_counts() {
+    for (add, want) in [
+        (
+            "dependencies.add('implementation', 'g:a:1.7')",
+            &["1.4 & 1.7 ? "][..],
+        ),
+        (
+            "dependencies.add('testImplementation', 'g:a:1.7')",
+            &["1.4 & 1.7 ? ", "1.4 ? "],
+        ),
+        (
+            "dependencies.add('api', 'g:a') { version { strictly '1.3' } }",
+            &["1.4 & strictly=1.3 ? "],
+        ),
+        (
+            "dependencies.constraints.add('api', 'g:a:1.7')",
+            &["1.4 & 1.7 ? "],
+        ),
+        (
+            "dependencies.constraints { api 'g:a:1.7' }",
+            &["1.4 & 1.7 ? "],
+        ),
+        ("project.dependencies { api 'g:a:1.7' }", &["1.4 & 1.7 ? "]),
+        ("if (x) dependencies.add('api', 'g:a:1.7')", &["1.4 ? 1.7"]),
+        (
+            "dependencies { api(['g:a:1.7', 'g:b:1']) }",
+            &["1.4 & 1.7 ? "],
+        ),
+        (
+            "dependencies { api([group: 'g', name: 'a', version: '1.7']) }",
+            &["1.4 & 1.7 ? "],
+        ),
+        (
+            "dependencies { api(['g:a']) { version { strictly '1.7' } } }",
+            &["1.4 & strictly=1.7 ? "],
+        ),
+        (
+            "configurations.all { resolutionStrategy.force(['g:b:1', 'g:a:1.5']) }",
+            &["1.4 & force=1.5 ? "],
+        ),
+        (
+            "configurations.all { resolutionStrategy.force(x) }",
+            &["1.4 ? force=?"],
+        ),
+    ] {
+        let text = format!("{APP_ROW}{add}\n");
+        let mut got = said(&[("build.gradle", &text)], "build.gradle");
+        got.sort();
+        assert_eq!(got, want, "{add}");
+    }
+}
+
+/// What `compileOnlyApi` has is there for the tests to compile with, too. By
+/// Gradle 7.6, 8.14 and 9.2.
+#[test]
+fn the_tests_compile_with_what_is_api_for_compiling() {
+    let text = "dependencies {\n  compileOnlyApi 'g:a:1.4'\n  testImplementation 'g:a:1.7'\n}\n";
+    let got = said(&[("build.gradle", text)], "build.gradle");
+    assert_eq!(got, ["1.4 ? ", "1.4 & 1.7 ? ", "1.7 ? "]);
+}
+
+/// A variable that is a configuration made under another name.
+#[test]
+fn a_configuration_in_a_variable_can_extend_another() {
+    let deps = "dependencies {\n  implementation(\"g:a:1.4\")\n  mine(\"g:a:1.7\")\n}\n";
+    for (file, make, want) in [
+        (
+            "build.gradle",
+            "def c = configurations.create('mine')\nconfigurations.api.extendsFrom(c)",
+            &["1.4 ? 1.7", "1.7 ? 1.4"][..],
+        ),
+        (
+            "build.gradle",
+            "configurations { mine }\nconfigurations.all { extendsFrom(configurations.mine) }",
+            &["1.4 ? 1.7", "1.7 ? 1.4"],
+        ),
+        (
+            "build.gradle",
+            "configurations { mine }\nconfigurations[x].extendsFrom(configurations.mine)",
+            &["1.4 ? 1.7", "1.7 ? 1.4"],
+        ),
+        (
+            "build.gradle",
+            "configurations { mine }\nconfigurations.implementation.setExtendsFrom([configurations.mine])",
+            &["1.4 ? 1.7", "1.7 ? 1.4"],
+        ),
+        (
+            "build.gradle.kts",
+            "val mine: Configuration by configurations.creating",
+            &["1.4 ? ", "1.7 ? "],
+        ),
+        (
+            "build.gradle.kts",
+            "val mine: Configuration by configurations.creating\nconfigurations.implementation { extendsFrom(mine) }",
+            &["1.4 & 1.7 ? ", "1.7 ? "],
+        ),
+    ] {
+        let text = format!("{make}\n{deps}");
+        assert_eq!(said(&[(file, &text)], file), want, "{make}");
+    }
+}
+
+/// Only a property of a project is one: a file that the script reads has its
+/// own.
+#[test]
+fn a_property_of_a_file_is_not_that_of_the_project() {
+    for (expr, want) in [
+        ("property('v')", Some("1.7")),
+        ("project.property('v')", Some("1.7")),
+        ("findProperty('v')", Some("1.7")),
+        ("project.findProperty('v').toString()", Some("1.7")),
+        ("rootProject.findProperty('v')", Some("1.7")),
+        ("providers.gradleProperty('v').get()", Some("1.7")),
+        ("project.properties['v']", Some("1.7")),
+        ("ext['v']", Some("1.7")),
+        ("project.ext.get('v')", Some("1.7")),
+        ("(project.property('v') as String)", Some("1.7")),
+        ("property('v').toString().trim()", Some("1.7")),
+        ("findProperty('v') ?: '1.4'", Some("1.7")),
+        (
+            "providers.gradleProperty('v').getOrElse('1.4')",
+            Some("1.7"),
+        ),
+        ("hasProperty('v') ? v : '1.4'", Some("1.7")),
+        (
+            "project.hasProperty('v') ? project.property('v') : '1.4'",
+            Some("1.7"),
+        ),
+        ("project.hasProperty('v') ? '1.4' : '1.5'", None),
+        ("project.hasProperty('v') ? project.w : '1.5'", None),
+        ("props.getProperty('v')", None),
+        ("props.get('v')", None),
+        ("props['v']", None),
+        ("System.getProperty('v')", None),
+        ("providers.systemProperty('v').get()", None),
+        ("props.property('v')", None),
+        ("property('v').replace('7', '8')", None),
+    ] {
+        let text = format!("def props = load()\ndependencies {{\n  api \"g:a:${{{expr}}}\"\n}}\n");
+        let files = [
+            ("gradle.properties", "v=1.7\n"),
+            ("build.gradle", text.as_str()),
+        ];
+        let out = run(&files);
+        let d = one(&out, "build.gradle", "g:a");
+        let parsed = d
+            .constraint
+            .as_ref()
+            .filter(|c| c.parsed)
+            .map(|c| c.raw.as_str());
+        assert_eq!(parsed, want, "{expr}");
+    }
+}
+
+/// What a script sets on the root project does not make it one that configures
+/// others, of which only so many are read.
+#[test]
+fn many_projects_can_set_a_property_of_the_root() {
+    let mut files = vec![("build.gradle".to_string(), "ext.v = '1'\n".to_string())];
+    let mut settings = String::new();
+    for i in 0..80 {
+        settings += &format!("include 'p{i}'\n");
+        files.push((
+            format!("p{i}/build.gradle"),
+            format!("{APP_ROW}rootProject.ext.set('v', '2')\n"),
+        ));
+    }
+    files.push(("settings.gradle".to_string(), settings));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    assert_eq!(said(&files, "p1/build.gradle"), strings(NO));
+}
+
+/// A property that a script sets on another project is one of that project.
+#[test]
+fn a_property_can_be_set_on_another_project() {
+    let app = "dependencies {\n  implementation \"g:a:$v\"\n}\n";
+    for (root, want) in [
+        ("subprojects.each { it.ext.v = '1.7' }", Some("1.7 | 1.4")),
+        (
+            "subprojects.each { p -> p.ext.set('v', '1.7') }",
+            Some("1.7 | 1.4"),
+        ),
+        ("project(':app').ext.v = '1.7'", Some("1.7 | 1.4")),
+        ("project(':app').ext['v'] = '1.7'", Some("1.7 | 1.4")),
+        ("tasks.withType(X) { it.ext.v = '1.7' }", Some("1.4")),
+        // Of a task.
+        ("tasks.all { it.ext.v = '1.7' }", Some("1.4")),
+    ] {
+        let files = [
+            ("settings.gradle", "include 'app'\n"),
+            ("gradle.properties", "v=1.4\n"),
+            ("build.gradle", root),
+            ("app/build.gradle", app),
+        ];
+        let out = run(&files);
+        assert_eq!(raw(one(&out, "app/build.gradle", "g:a")), want, "{root}");
+    }
+    // It may be the project of the script itself, or not.
+    for set in [
+        "allprojects.each { it.ext.v = '1.7' }",
+        "project(':app').ext.v = '1.7'",
+    ] {
+        let text = format!("{set}\ndependencies {{\n  api \"g:a:$v\"\n}}\n");
+        let out = run(&[("gradle.properties", "v=1.4\n"), ("build.gradle", &text)]);
+        assert_eq!(
+            raw(one(&out, "build.gradle", "g:a")),
+            Some("1.7 | 1.4"),
+            "{set}"
+        );
+    }
 }

@@ -17,6 +17,7 @@
 
 pub(crate) mod gradle;
 mod gradle_published;
+pub(crate) mod gradle_receivers;
 pub(crate) mod gradle_rules;
 pub(crate) mod gradle_scripts;
 mod maven;
