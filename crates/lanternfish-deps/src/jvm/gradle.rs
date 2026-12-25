@@ -6945,7 +6945,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
         if let Some(gr) = &group {
             published.insert(i, maven_coord(gr, &artifact));
         }
-        if p.role != ModuleRole::Primary || (is_root && multi) {
+        if p.role != ModuleRole::Primary {
             continue;
         }
         let sig = signals.get(i).cloned().unwrap_or(PubSignal {
@@ -6957,6 +6957,23 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
         });
         let (found, held) = g.found(p);
         let some = found.iter().any(|f| f.sure);
+        // A root with projects below it publishes nothing by itself, unless it
+        // says so.
+        if is_root && multi && !some {
+            if !found.is_empty() || (sig.publish && !sig.stands) {
+                let name = match (&group, computed || unsure) {
+                    (Some(group), false) => format!("{group}:{artifact}"),
+                    _ => format!("{0}:{0}", computed_name::ANY),
+                };
+                out.diag(
+                    sc.file.at(None),
+                    Severity::Info,
+                    DiagCode::UnevaluatedExpression,
+                    computed_name::note(&name),
+                );
+            }
+            continue;
+        }
         // The script publishes others in the place of its own project.
         if sig.stands && bare.iter().any(|(q, _)| q.root == p.root) {
             continue;

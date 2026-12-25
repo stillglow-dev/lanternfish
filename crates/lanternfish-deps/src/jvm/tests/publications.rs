@@ -61,6 +61,63 @@ fn check(cases: &[(&str, &str, &str)]) {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A root project with projects below it that publishes itself.
+#[test]
+fn a_root_project_that_publishes_itself_is_found_or_noted() {
+    check(&[
+        (
+            "M;publishing { publications { m(MavenPublication) { } } }",
+            "",
+            ".=g:r",
+        ),
+        (
+            "M;publishing { publications { m(MavenPublication) { artifactId = 'x' } } }",
+            "",
+            ".=g:x",
+        ),
+        (
+            "M;publishing { publications { m(MavenPublication) { groupId = 'h'\n version = '2' } } }",
+            "",
+            ".=h:r@2",
+        ),
+        (
+            "M;publishing { publications { m(MavenPublication) { artifactId = q } } }",
+            "",
+            "~g:*",
+        ),
+        // It has no publication, as far as this is read.
+        ("M;", "", "~g:r"),
+        ("M;publishing { }", "", "~g:r"),
+        (
+            "if (x) { M;publishing { publications { m(MavenPublication) } } }",
+            "",
+            "~g:r",
+        ),
+        (
+            "if (name == 'x') { M;publishing { publications { m(MavenPublication) } } }",
+            "",
+            "~g:r",
+        ),
+        // Nothing says that it does.
+        ("", "", "a/c=g:c a=g:a b=g:b"),
+        (
+            "",
+            "M;publishing { publications { m(MavenPublication) } }",
+            "a=g:a",
+        ),
+        (
+            "subprojects { M;publishing { publications { m(MavenPublication) } } }",
+            "",
+            "a/c=g:c a=g:a b=g:b",
+        ),
+        (
+            "allprojects { M;publishing { publications { m(MavenPublication) } } }",
+            "",
+            ".=g:r a/c=g:c a=g:a b=g:b",
+        ),
+    ]);
+}
+
 /// A block for several projects gives each a publication of its own name.
 #[test]
 fn a_shared_block_names_the_publication_of_each_project() {
@@ -170,7 +227,7 @@ fn a_shared_block_names_the_publication_of_each_project() {
         (
             "configure(q) { M;publishing { publications { m(MavenPublication) { artifactId = project.name } } } }",
             "",
-            "a/c=g:c? a=g:a? b=g:b?",
+            "a/c=g:c? a=g:a? b=g:b? ~*:*",
         ),
         // One that is given a name in another place.
         (
