@@ -4,13 +4,13 @@
 
 use super::*;
 
-const D: &str = "dependencies { implementation \"g:v:1\" }";
-const KD: &str = "dependencies { add(\"implementation\", \"g:v:1\") }";
+pub(super) const D: &str = "dependencies { implementation \"g:v:1\" }";
+pub(super) const KD: &str = "dependencies { add(\"implementation\", \"g:v:1\") }";
 
 /// The rows of `g:v` by the folder of their project: with `?` when it may not
 /// have it, and with the version when it is not 1, `~` before one that is not
 /// certain.
-fn rows(out: &ParseOutput) -> String {
+pub(super) fn rows(out: &ParseOutput) -> String {
     let rows = out
         .dependencies
         .iter()
@@ -37,7 +37,7 @@ fn rows(out: &ParseOutput) -> String {
 
 /// A build of `:a`, `:a:c` and `:b` with the root script `root`, the script `a`
 /// of `:a`, `more` in the settings, and `v=1` for every project.
-fn build(kotlin: bool, more: &str, root: &str, a: &str) -> Vec<(String, String)> {
+pub(super) fn build(kotlin: bool, more: &str, root: &str, a: &str) -> Vec<(String, String)> {
     let kts = if kotlin { ".kts" } else { "" };
     let include = "rootProject.name = \"r\"\ninclude(\"a\", \"b\", \"a:c\")\n";
     vec![
@@ -53,16 +53,16 @@ fn build(kotlin: bool, more: &str, root: &str, a: &str) -> Vec<(String, String)>
     ]
 }
 
-fn read(files: &[(String, String)]) -> ParseOutput {
+pub(super) fn read(files: &[(String, String)]) -> ParseOutput {
     let spec: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&p[..], &t[..])).collect();
     run(&spec)
 }
 
-fn groovy(root: &str) -> String {
+pub(super) fn groovy(root: &str) -> String {
     rows(&read(&build(false, "", root, "")))
 }
 
-fn kotlin(root: &str) -> String {
+pub(super) fn kotlin(root: &str) -> String {
     rows(&read(&build(true, "", root, "")))
 }
 

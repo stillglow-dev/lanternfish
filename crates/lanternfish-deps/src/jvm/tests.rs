@@ -5,6 +5,7 @@ use super::*;
 use crate::model::{BuildSystem, Confidence, ModuleRole, SnapshotId};
 
 mod blocks;
+mod conditions;
 
 fn snap(repo: &str) -> SnapshotId {
     SnapshotId {

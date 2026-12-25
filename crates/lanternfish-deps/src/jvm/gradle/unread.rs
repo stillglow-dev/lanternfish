@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use super::cond::Asked;
 use super::given::target_of;
 use super::{
     Applied, Excl, Facts, Gradle, On, Out, Placed, Project, ScriptKind, Spread, alias_key, away,
@@ -288,6 +289,15 @@ impl Links {
 struct FromRoot<'g> {
     plugin: Plugin,
     spread: &'g Spread,
+    /// What it is behind there.
+    conds: &'g [usize],
+}
+
+/// One use of a convention script by another script.
+struct Use<'g> {
+    script: usize,
+    id: String,
+    by: &'g Applied,
 }
 
 /// The projects of a build that scripts of others add to. By build root, the
@@ -318,8 +328,9 @@ impl Gradle<'_> {
         out: &mut Out<'_>,
     ) {
         let found = self.find_unread(files, symlinks, submodules);
-        for (p, c) in self.projects.iter_mut().zip(found.conventions) {
+        for (p, (c, maybe)) in self.projects.iter_mut().zip(found.conventions) {
             p.conventions = c;
+            p.maybe = maybe;
         }
         self.applied_scripts = found.applied_scripts;
         let by = self.applied_scripts.iter().enumerate();
@@ -501,7 +512,8 @@ impl Gradle<'_> {
             .map(|s| (s.file.path.as_str(), &s.facts));
         let extra = files.settings_plugins.iter().map(|(p, f)| (*p, f));
         let mut unknown = vec![false; self.scripts.len()];
-        let mut script_uses: Vec<Vec<(usize, String)>> = vec![Vec::new(); self.scripts.len()];
+        let mut script_uses: Vec<Vec<Use<'_>>> = Vec::new();
+        script_uses.resize_with(self.scripts.len(), Vec::new);
         // By script: the ones it uses, as a plugin or by path.
         let mut applies: Vec<Vec<usize>> = vec![Vec::new(); self.scripts.len()];
         let mut cross = Cross::default();
@@ -581,7 +593,11 @@ impl Gradle<'_> {
                     && here(u)
                     && let Some(id) = plugins.id(self, dir, &u.named, convention)
                 {
-                    v.push((s, id.to_string()));
+                    v.push(Use {
+                        script: s,
+                        id: id.to_string(),
+                        by: u,
+                    });
                 }
             }
         }
@@ -661,7 +677,11 @@ impl Gradle<'_> {
                         let plugin = plugins.find(self, &p.dir, &u.named, false);
                         if matches!(plugin, Plugin::Script(_)) || brings(plugin) {
                             let list = from_root.entry(p.root.as_str()).or_default();
-                            list.push(FromRoot { plugin, spread });
+                            list.push(FromRoot {
+                                plugin,
+                                spread,
+                                conds: &u.conds,
+                            });
                         }
                         continue;
                     }
@@ -741,8 +761,27 @@ impl Gradle<'_> {
             .map(|p| p.root.as_str())
             .collect();
         for p in &self.projects {
+            // Whether `p` has what the script `s` applies there.
+            let has = |s: usize, u: &Use<'_>| {
+                let to: &[Spread] = match &u.by.on {
+                    On::Spread(sp) => std::slice::from_ref(sp),
+                    _ => &[],
+                };
+                let of = Asked {
+                    row: Some(p),
+                    runs: p,
+                };
+                self.holds(s, &u.by.conds, to, of)
+            };
             let own = script_uses.get(p.script).map(Vec::as_slice).unwrap_or(&[]);
-            let mut roots: Vec<usize> = own.iter().map(|(s, _)| *s).collect();
+            // With whether it is there for sure.
+            let mut roots: Vec<(usize, bool)> = Vec::new();
+            for u in own {
+                match has(p.script, u) {
+                    Some(false) => {}
+                    runs => roots.push((u.script, runs.is_some())),
+                }
+            }
             let mut note: Option<Why> = links.adds(p.script);
             if p.dir != p.root {
                 for r in from_root.get(p.root.as_str()).into_iter().flatten() {
@@ -751,8 +790,18 @@ impl Gradle<'_> {
                     if self.excluded(root, p, r.spread).is_some() {
                         continue;
                     }
+                    let of = Asked {
+                        row: Some(p),
+                        runs: root,
+                    };
+                    let to = std::slice::from_ref(r.spread);
+                    let runs = self.holds(root.script, r.conds, to, of);
+                    if runs == Some(false) {
+                        continue;
+                    }
+                    let sure = runs.is_some() && !self.may_exclude(root, p, r.spread);
                     match r.plugin {
-                        Plugin::Script(s) => roots.push(s),
+                        Plugin::Script(s) => roots.push((s, sure)),
                         _ => note = note.or(Some(CODE)),
                     }
                 }
@@ -764,11 +813,27 @@ impl Gradle<'_> {
                 // `subprojects { ... }` of a build with one project here.
                 let l = from_root.get(p.root.as_str()).into_iter().flatten();
                 roots.extend(l.filter_map(|r| match r.plugin {
-                    Plugin::Script(s) => Some(s),
+                    Plugin::Script(s) => Some((s, r.conds.is_empty())),
                     _ => None,
                 }));
             }
-            let (conventions, all) = closure(&roots, &script_uses, self.limits.max_indirection);
+            let max = self.limits.max_indirection;
+            let (conventions, all) =
+                closure(&roots, &script_uses, max, |s, u| has(s, u) != Some(false));
+            let mut maybe = HashSet::new();
+            let gated = |s: &usize| {
+                let mut uses = script_uses.get(*s).into_iter().flatten();
+                uses.any(|u| {
+                    step(1);
+                    !u.by.conds.is_empty()
+                })
+            };
+            if roots.iter().any(|(_, sure)| !sure) || conventions.iter().any(gated) {
+                roots.retain(|(_, sure)| *sure);
+                let (sure, _) = closure(&roots, &script_uses, max, |s, u| has(s, u) == Some(true));
+                let sure: HashSet<usize> = sure.into_iter().collect();
+                maybe.extend(conventions.iter().filter(|c| !sure.contains(c)));
+            }
             if !all || conventions.iter().any(|&c| links.adds(c).is_some()) {
                 note = note.or(Some(CODE));
             }
@@ -803,9 +868,10 @@ impl Gradle<'_> {
             if let Some((line, msg)) = note {
                 found.notes.push((p.script, line, msg));
             }
-            found.conventions.push(conventions);
+            found.conventions.push((conventions, maybe));
         }
-        found.applied_scripts = script_uses;
+        let ids = |all: Vec<Use<'_>>| all.into_iter().map(|u| (u.script, u.id)).collect();
+        found.applied_scripts = script_uses.into_iter().map(ids).collect();
         found
     }
 
@@ -929,16 +995,17 @@ fn distinct(list: &mut Vec<FromRoot<'_>>) {
     let mut seen: HashSet<String> = HashSet::new();
     list.retain_mut(|r| {
         step(1);
-        if !r.spread.excl.is_empty() {
+        if !(r.spread.excl.is_empty() && r.conds.is_empty()) {
             filters += 1;
             if filters <= MAX_FILTERS {
                 return true;
             }
             r.spread = &ALL;
+            r.conds = &[];
         }
         // What is no script only says that something is missing.
         let key = match r.plugin {
-            Plugin::Script(s) => format!("{s}"),
+            Plugin::Script(s) => format!("{s} {}", r.spread.open),
             _ => String::new(),
         };
         // One more than a project is read with, so that it is noted.
@@ -950,8 +1017,13 @@ fn distinct(list: &mut Vec<FromRoot<'_>>) {
 }
 
 /// The convention plugins that `roots` apply, themselves included, nearest
-/// first, and whether these are all.
-fn closure(roots: &[usize], uses: &[Vec<(usize, String)>], max_depth: usize) -> (Vec<usize>, bool) {
+/// first, and whether these are all. `has`: whether a use of a script counts.
+fn closure(
+    roots: &[(usize, bool)],
+    uses: &[Vec<Use<'_>>],
+    max_depth: usize,
+    has: impl Fn(usize, &Use<'_>) -> bool,
+) -> (Vec<usize>, bool) {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut open: Vec<(usize, usize)> = Vec::new();
@@ -965,15 +1037,19 @@ fn closure(roots: &[usize], uses: &[Vec<(usize, String)>], max_depth: usize) -> 
         open.push((c, d));
         true
     };
-    for &c in roots {
+    for &(c, _) in roots {
         if seen.insert(c) {
             whole &= visit(c, 1, &mut out, &mut open);
         }
     }
     let mut followed = 0usize;
     while let Some((s, d)) = open.pop() {
-        for (c, _) in uses.get(s).into_iter().flatten() {
+        for u in uses.get(s).into_iter().flatten() {
             step(1);
+            let c = &u.script;
+            if !has(s, u) {
+                continue;
+            }
             followed += 1;
             if followed > MAX_FOLLOWED {
                 return (out, false);
@@ -1162,8 +1238,9 @@ impl<'g> Scopes<'g> {
 /// What [`Gradle::find_unread`] found.
 #[derive(Default)]
 struct Found {
-    /// By project: the convention plugins whose rows are its rows.
-    conventions: Vec<Vec<usize>>,
+    /// By project: the convention plugins whose rows are its rows, and those
+    /// of them that it need not have.
+    conventions: Vec<(Vec<usize>, HashSet<usize>)>,
     /// By script: the convention plugins it applies itself, with their ids.
     applied_scripts: Vec<Vec<(usize, String)>>,
     /// `(script, line, message)`.

@@ -3345,6 +3345,9 @@ struct Item<'f> {
     /// Whether it is there, or what it is, depends on something that is not
     /// evaluated: its row says so.
     open: bool,
+    /// The builds of the project that have it for certain, by a bit for each of
+    /// [`Eval::frameworks`]. Without one no tool takes it for a use.
+    on: u16,
     /// One that may not apply sets `assets`.
     assets_open: bool,
     /// It is a `GlobalPackageReference`.
@@ -3456,15 +3459,19 @@ impl Updates {
 
 /// The items of one `<ItemGroup>`, for when every property is known (MSBuild
 /// evaluates every property before any item).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Group<'d, 'f> {
     file: &'f SourceFile,
     doc: &'d xml_lite::Doc,
     elem: &'d xml_lite::Elem,
     /// It is under a condition that is not decided.
     unsure: bool,
+    /// The frameworks for which that holds all the same.
+    on: Vec<String>,
 }
 
+/// Most frameworks of a project for which its conditions are looked at.
+const MAX_TARGETS: usize = 16;
 /// Most versions that are kept for one package of a project.
 const MAX_VERSIONS: usize = 16;
 /// Stands last among the versions when there are more than are kept, or one
@@ -3817,6 +3824,8 @@ struct Removal {
     /// It takes away the items before this one.
     seq: usize,
     certain: bool,
+    /// The builds in which it may, by a bit as in [`Item::on`].
+    on: u16,
 }
 
 /// The last item of a kind that changes others which it does not name in a
@@ -3890,6 +3899,9 @@ fn known_of(v: &str) -> String {
 struct Eval<'f> {
     /// Items and removals seen so far.
     seq: usize,
+    /// Within a condition that is not decided: the frameworks for which the code
+    /// there is evaluated for certain.
+    on: Option<Vec<String>>,
     removals: Vec<Removal>,
     /// By kind and lowercased id.
     updates: HashMap<(String, String), Updates>,
@@ -4409,6 +4421,8 @@ impl<'f> Eval<'f> {
         // By kind and id: the place of the last one, and of the last one that
         // is not certain.
         let mut removed: HashMap<(&str, String), [usize; 2]> = HashMap::new();
+        // The builds in which one of the latter may count.
+        let mut taken: HashMap<(&str, &str), u16> = HashMap::new();
         for r in &self.removals {
             step(1);
             for id in &r.ids {
@@ -4416,6 +4430,9 @@ impl<'f> Eval<'f> {
                 let last = removed.entry((r.kind.as_str(), id.clone())).or_default();
                 let last = &mut last[usize::from(!r.certain)];
                 *last = r.seq.max(*last);
+                if !r.certain {
+                    *taken.entry((r.kind.as_str(), id)).or_default() |= r.on;
+                }
             }
         }
         let of_globals = [("globalpackagereference", &mut self.global_refs)];
@@ -4438,6 +4455,14 @@ impl<'f> Eval<'f> {
                 let id = key_of(kind, &self.dir, &it.include);
                 let [gone, perhaps] = last(&id).unwrap_or_default();
                 it.open |= perhaps.max(all[1]).max(blanket.open) > it.seq;
+                if blanket.open > it.seq {
+                    it.on = 0;
+                }
+                for (last, id) in [(perhaps, id.as_str()), (all[1], ALL)] {
+                    if last > it.seq {
+                        it.on &= !taken.get(&(kind, id)).copied().unwrap_or(0);
+                    }
+                }
                 it.conditional |= it.open || blanket.assets > it.seq;
                 gone.max(all[0]) <= it.seq
             });
@@ -4464,6 +4489,7 @@ impl<'f> Eval<'f> {
         let packages = self.package_refs.iter_mut().chain(&mut self.project_refs);
         for it in packages.chain(&mut self.tools).chain(&mut self.cli_tools) {
             it.open = true;
+            it.on = 0;
             it.conditional = true;
         }
     }
@@ -4491,6 +4517,18 @@ impl<'f> Eval<'f> {
         elem: &xml_lite::Elem,
         own: Option<&str>,
     ) -> Option<bool> {
+        self.decide_for(cx, file, elem, own, None)
+    }
+
+    /// The same in the build for the framework `target`.
+    fn decide_for(
+        &self,
+        cx: &NetCx<'_>,
+        file: &str,
+        elem: &xml_lite::Elem,
+        own: Option<&str>,
+        target: Option<&str>,
+    ) -> Option<bool> {
         let Some(cond) = elem.attr("condition") else {
             return Some(true);
         };
@@ -4501,6 +4539,9 @@ impl<'f> Eval<'f> {
             return None;
         }
         let value = |name: &str| {
+            if target.is_some() && name.eq_ignore_ascii_case("targetframework") {
+                return target.map(str::to_string);
+            }
             if own.is_some_and(|own| own.eq_ignore_ascii_case(name)) {
                 let name = name.to_ascii_lowercase();
                 return match self.props.get(&name) {
@@ -4895,6 +4936,7 @@ impl<'f> Eval<'f> {
             of_sdk: true,
             baseline: false,
             implicit: false,
+            on: u16::MAX,
         });
     }
 
@@ -5211,6 +5253,10 @@ impl<'f> Eval<'f> {
                     doc,
                     elem: child,
                     unsure,
+                    on: match unsure {
+                        true => self.on.clone().unwrap_or_default(),
+                        false => Vec::new(),
+                    },
                 }),
                 "sdk" => {
                     let name = child.attr("name").unwrap_or("");
@@ -5225,6 +5271,10 @@ impl<'f> Eval<'f> {
                     let sdk = child.attr("sdk").filter(|s| !s.trim().is_empty());
                     // The condition on a file of the toolset is that it exists.
                     let perhaps = unsure || (sdk.is_some() && decided.is_none());
+                    let around = self.on.clone();
+                    if decided.is_none() {
+                        self.on = Some(self.holds_on(cx, &f.path, child));
+                    }
                     match toolset_file(proj, sdk) {
                         Some(_) if sdk.is_some() && self.form != Form::Imports => {
                             // The shared files were read before all others.
@@ -5242,6 +5292,7 @@ impl<'f> Eval<'f> {
                         }
                         None => {}
                     }
+                    self.on = around;
                     if let Some(s) = sdk {
                         let unsure = unsure || decided.is_none();
                         self.sdk(f, child, s, child.attr("version"), unsure, out);
@@ -5269,10 +5320,17 @@ impl<'f> Eval<'f> {
                         decided = Some(true);
                     }
                     let guarded = unsure || decided.is_none();
+                    let around = self.on.clone();
+                    if !found.sure {
+                        self.on = Some(Vec::new());
+                    } else if decided.is_none() {
+                        self.on = Some(self.holds_on(cx, &f.path, child));
+                    }
                     for p in &found.files {
                         let unsure = guarded || !found.sure;
                         self.eval_file(cx, p, depth + 1, unsure, groups, out);
                     }
+                    self.on = around;
                     let Some(gap) = found.gap else { continue };
                     let computed = gap.msg.ends_with(NEEDS_EVALUATION);
                     let asks = condition.to_ascii_lowercase().contains("exists(");
@@ -5303,6 +5361,9 @@ impl<'f> Eval<'f> {
                 "choose" => {
                     // The first branch whose condition holds applies.
                     let mut open = unsure;
+                    let around = self.on.clone();
+                    // The frameworks for which none of those before may.
+                    let mut left = around.clone().unwrap_or_else(|| self.frameworks());
                     for branch in doc.children(child) {
                         let holds = match branch.name.as_str() {
                             "when" => self.decide(cx, &f.path, branch, None),
@@ -5313,17 +5374,32 @@ impl<'f> Eval<'f> {
                             continue;
                         }
                         open |= holds.is_none();
+                        let of = |t: &String| match branch.name.as_str() {
+                            "when" => self.decide_for(cx, &f.path, branch, None, Some(t)),
+                            _ => Some(true),
+                        };
+                        let of: Vec<(String, Option<bool>)> =
+                            left.drain(..).map(|t| (t.clone(), of(&t))).collect();
+                        let some = |is| of.iter().filter(move |t| t.1 == is).map(|t| t.0.clone());
+                        left = some(Some(false)).collect();
+                        self.on = Some(some(Some(true)).collect());
                         self.walk(cx, f, doc, branch, open, depth, groups, out);
                         if holds == Some(true) {
                             break;
                         }
                     }
+                    self.on = around;
                 }
                 "importgroup" => {
                     let decided = self.decide(cx, &f.path, child, None);
                     if decided != Some(false) {
+                        let around = self.on.clone();
+                        if decided.is_none() {
+                            self.on = Some(self.holds_on(cx, &f.path, child));
+                        }
                         let unsure = unsure || decided.is_none();
                         self.walk(cx, f, doc, child, unsure, depth, groups, out);
+                        self.on = around;
                     }
                 }
                 // The items of a target are made when it runs, if it does. One
@@ -5451,6 +5527,7 @@ impl<'f> Eval<'f> {
             seq: self.seq,
             conditional,
             open: conditional,
+            on: if conditional { 0 } else { u16::MAX },
             assets_open: false,
             global: false,
             of_sdk: false,
@@ -5699,6 +5776,7 @@ impl<'f> Eval<'f> {
             it.seq = self.seq;
             it.global = true;
             it.open |= !certain;
+            it.on *= u16::from(certain);
             it.conditional |= it.open;
             let version = Item {
                 version: std::mem::take(&mut it.version),
@@ -5739,8 +5817,68 @@ impl<'f> Eval<'f> {
         assign(&mut have.version, item.version, false);
     }
 
+    /// The frameworks that the project is built for in any case, one after the
+    /// other.
+    fn frameworks(&self) -> Vec<String> {
+        let Some(p) = self.props.get("targetframeworks") else {
+            return Vec::new();
+        };
+        if p.uncertain && p.alts.is_empty() {
+            return Vec::new();
+        }
+        // What is not known in a list can only add to it.
+        let list = |s: &str| -> Vec<String> {
+            let all = s.split(';').map(str::trim);
+            let all = all.filter(|t| !t.is_empty() && !t.contains(['$', '%', '@']));
+            all.map(str::to_string).collect()
+        };
+        let mut all = list(&p.value);
+        for other in &p.alts {
+            let other = list(other);
+            all.retain(|t| other.contains(t));
+        }
+        all.truncate(MAX_TARGETS);
+        all
+    }
+
+    /// The builds in which the item `it` of `g` is there for certain, and those in
+    /// which it may be, by a bit for each of `all`. Without a list of
+    /// frameworks there is one build.
+    fn builds(
+        &self,
+        cx: &NetCx<'_>,
+        g: &Group<'_, '_>,
+        it: &xml_lite::Elem,
+        certain: bool,
+        all: &[String],
+    ) -> [u16; 2] {
+        if certain || all.is_empty() {
+            return [if certain { u16::MAX } else { 0 }, u16::MAX];
+        }
+        // The bits without a framework say nothing.
+        let n = u32::try_from(all.len()).unwrap_or(u32::MAX);
+        let [mut on, mut may] = [0, u16::MAX.checked_shl(n).unwrap_or(0)];
+        for (i, t) in all.iter().enumerate() {
+            let holds = |of| self.decide_for(cx, &g.file.path, of, None, Some(t));
+            let both = [holds(g.elem), holds(it)];
+            let there = !g.unsure || g.on.contains(t);
+            on |= u16::from(there && both == [Some(true); 2]) << i;
+            may |= u16::from(!both.contains(&Some(false))) << i;
+        }
+        [on, may]
+    }
+
+    /// Those of the frameworks that the code around has for certain for which
+    /// `elem`, whose condition is not decided, holds.
+    fn holds_on(&self, cx: &NetCx<'_>, file: &str, elem: &xml_lite::Elem) -> Vec<String> {
+        let mut all = self.on.clone().unwrap_or_else(|| self.frameworks());
+        all.retain(|t| self.decide_for(cx, file, elem, None, Some(t)) == Some(true));
+        all
+    }
+
     /// The items of `groups`, with every property as it is at the end.
     fn items(&mut self, cx: &NetCx<'f>, groups: &[Group<'_, 'f>]) {
+        let targets = self.frameworks();
         for (i, g) in groups.iter().enumerate() {
             if Some(i) == self.sdk_at {
                 self.take_framework(cx);
@@ -5761,7 +5899,8 @@ impl<'f> Eval<'f> {
                 if own != Some(false) {
                     let certain = !g.unsure && of_group == Some(true) && own == Some(true);
                     let conditional = written || it.attr("condition").is_some();
-                    self.item(cx, g.file, g.doc, it, certain, conditional);
+                    let on = self.builds(cx, g, it, certain, &targets);
+                    self.item(cx, g.file, g.doc, it, (certain, on), conditional);
                 }
             }
         }
@@ -5810,14 +5949,15 @@ impl<'f> Eval<'f> {
         (all, given)
     }
 
-    /// One item whose condition is not false. `certain` when it holds.
+    /// One item whose condition is not false. `certain` when it holds; beside
+    /// that, what [`Self::builds`] says of it.
     fn item(
         &mut self,
         cx: &NetCx<'_>,
         f: &'f SourceFile,
         doc: &xml_lite::Doc,
         it: &xml_lite::Elem,
-        certain: bool,
+        (certain, [mut on, may]): (bool, [u16; 2]),
         conditional: bool,
     ) {
         let kind = it.name.as_str();
@@ -5905,6 +6045,7 @@ impl<'f> Eval<'f> {
                     ids: named,
                     seq: self.seq,
                     certain,
+                    on: may,
                 });
                 return;
             }
@@ -5975,6 +6116,7 @@ impl<'f> Eval<'f> {
             return;
         };
         let mut certain = certain && one(inc);
+        on *= u16::from(one(inc));
         if self.defaults.contains(kind) && !version.1 {
             // The definition of its kind may give it one.
             assign(&mut version.0, vec![MORE.into()], false);
@@ -5990,7 +6132,9 @@ impl<'f> Eval<'f> {
         let mut left_out = HashSet::new();
         if let Some(ex) = it.attr("exclude") {
             let ids = ids(ex);
-            certain &= one(ex) && !ids.iter().any(|x| loose(x));
+            let read = one(ex) && !ids.iter().any(|x| loose(x));
+            certain &= read;
+            on *= u16::from(read);
             if one(ex) {
                 left_out.extend(ids.iter().map(|x| key(x)));
             }
@@ -6028,6 +6172,7 @@ impl<'f> Eval<'f> {
                 line: it.attr_line("include").unwrap_or(it.line),
                 conditional: conditional || !certain || assets_open,
                 open: !certain,
+                on,
                 assets_open,
                 global: false,
                 of_sdk: false,
@@ -6775,7 +6920,7 @@ fn emit_project_deps(
             d.scope
         };
         out.dep(Dependency {
-            use_unknown: false,
+            use_unknown: r.on == 0,
             published: Some(gate(crate::nuget_published::package_verdict(
                 &d.pack,
                 &r.assets,
@@ -6803,7 +6948,7 @@ fn emit_project_deps(
         }
         let constraint = package_version(out, r, versions, sure);
         out.dep(Dependency {
-            use_unknown: false,
+            use_unknown: r.on == 0,
             published: None,
             module: idx,
             coordinate: Coordinate::new(Ecosystem::Nuget, &r.include),
@@ -6888,7 +7033,7 @@ fn emit_project_deps(
             _ => None,
         };
         out.dep(Dependency {
-            use_unknown: false,
+            use_unknown: r.on == 0,
             published: Some(gate(crate::nuget_published::project_verdict(
                 &d.pack,
                 &r.assets,
@@ -11922,6 +12067,230 @@ n = "2"
                 ("Directory.Packages.props", "<Project/>"),
             ];
             assert_eq!(marked(&files, "A.csproj"), want, "{body}");
+        }
+    }
+
+    /// A reference that no build is known to have is not taken for a use; one
+    /// that a build for one of the frameworks has is one.
+    #[test]
+    fn a_reference_that_need_not_be_there_is_no_certain_use() {
+        const X: &str = "<PackageReference Include=\"X\" Version=\"1\"/>";
+        let on = |c: &str| X.replace("/>", &format!(" Condition=\"{c}\"/>"));
+        let items = |i: &str| format!("<ItemGroup>{i}</ItemGroup>");
+        let group = |c: &str, i: &str| format!("<ItemGroup Condition=\"{c}\">{i}</ItemGroup>");
+        const OPEN: &str = "'$(Configuration)' == 'Debug'";
+        const EIGHT: &str = "'$(TargetFramework)' == 'net8.0'";
+        const BOTH: &str =
+            "<PropertyGroup><TargetFrameworks>net6.0;net8.0</TargetFrameworks></PropertyGroup>";
+        const NONE: &[&str] = &[];
+        for (body, want) in [
+            (items(X), vec!["x"]),
+            (items(&on(OPEN)), vec!["x ?"]),
+            (items(&on("'a' == 'a'")), vec!["x"]),
+            (items(&on("'a' == 'b'")), NONE.to_vec()),
+            (group(OPEN, X), vec!["x ?"]),
+            (group("'a' == 'a'", X), vec!["x"]),
+            (
+                format!(
+                    "<Choose><When Condition=\"{OPEN}\">{}</When></Choose>",
+                    items(X)
+                ),
+                vec!["x ?"],
+            ),
+            (
+                format!("<Import Project=\"o.props\" Condition=\"{OPEN}\"/>"),
+                vec!["y ?"],
+            ),
+            ("<Import Project=\"o.props\"/>".into(), vec!["y"]),
+            (
+                items(&format!(
+                    "{X}<PackageReference Remove=\"X\" Condition=\"{OPEN}\"/>"
+                )),
+                vec!["x ?"],
+            ),
+            (
+                items(&format!("{X}<PackageReference Remove=\"X*\"/>")),
+                vec!["x ?"],
+            ),
+            // Only which version it has is open.
+            (
+                items(&format!(
+                    "{X}<PackageReference Update=\"X\" Version=\"2\" Condition=\"{OPEN}\"/>"
+                )),
+                vec!["x"],
+            ),
+            // One of two packages.
+            (
+                format!(
+                    "<PropertyGroup><P>X</P><P Condition=\"{OPEN}\">Y</P></PropertyGroup>{}",
+                    items("<PackageReference Include=\"$(P)\" Version=\"1\"/>")
+                ),
+                vec!["x ?", "y ?"],
+            ),
+            // A framework of the project, and one that it does not have.
+            (items(&on(EIGHT)), vec!["x ?"]),
+            (format!("{BOTH}{}", items(&on(EIGHT))), vec!["x"]),
+            (format!("{BOTH}{}", group(EIGHT, X)), vec!["x"]),
+            (
+                format!("{BOTH}{}", items(&on(&EIGHT.replace("8.0", "7.0")))),
+                vec!["x ?"],
+            ),
+            (
+                format!("{BOTH}{}", group(EIGHT, &on(&EIGHT.replace("8.0", "6.0")))),
+                vec!["x ?"],
+            ),
+            (
+                format!("{BOTH}{}", items(&on(&format!("{EIGHT} And {OPEN}")))),
+                vec!["x ?"],
+            ),
+            // Of two lists, what is in both.
+            (
+                format!(
+                    "{BOTH}{}{}",
+                    BOTH.replace("s>net6.0;net8.0", &format!("s Condition=\"{OPEN}\">net8.0")),
+                    items(&on(EIGHT))
+                ),
+                vec!["x"],
+            ),
+            (
+                format!(
+                    "{BOTH}{}{}",
+                    BOTH.replace("s>net6.0;net8.0", &format!("s Condition=\"{OPEN}\">net6.0")),
+                    items(&on(EIGHT))
+                ),
+                vec!["x ?"],
+            ),
+            (
+                format!(
+                    "{}{}",
+                    BOTH.replace("s>net", &format!("s Condition=\"{OPEN}\">net")),
+                    items(&on(EIGHT))
+                ),
+                vec!["x ?"],
+            ),
+            // The branches of a `Choose`, an import, and one that is taken away.
+            (
+                format!(
+                    "{BOTH}<Choose><When Condition=\"{EIGHT}\">{}</When></Choose>",
+                    items(X)
+                ),
+                vec!["x"],
+            ),
+            (
+                format!(
+                    "{BOTH}<Choose><When Condition=\"{EIGHT}\"/><Otherwise>{}</Otherwise></Choose>",
+                    items(&on(&EIGHT.replace("8.0", "6.0")))
+                ),
+                vec!["x"],
+            ),
+            (
+                format!(
+                    "{BOTH}<Choose><When Condition=\"{EIGHT}\"/><Otherwise>{}</Otherwise></Choose>",
+                    items(&on(EIGHT))
+                ),
+                vec!["x ?"],
+            ),
+            (
+                format!(
+                    "{BOTH}<Choose><When Condition=\"{OPEN}\"/><Otherwise>{}</Otherwise></Choose>",
+                    items(X)
+                ),
+                vec!["x ?"],
+            ),
+            (
+                format!("{BOTH}<Import Project=\"o.props\" Condition=\"{EIGHT}\"/>"),
+                vec!["y"],
+            ),
+            (
+                format!(
+                    "{BOTH}<ImportGroup Condition=\"{EIGHT}\"><Import Project=\"o.props\"/></ImportGroup>"
+                ),
+                vec!["y"],
+            ),
+            (
+                format!(
+                    "{BOTH}<ImportGroup Condition=\"{EIGHT}\"><Import Project=\"o.props\" Condition=\"{OPEN}\"/></ImportGroup>"
+                ),
+                vec!["y ?"],
+            ),
+            (
+                format!(
+                    "{BOTH}{}",
+                    items(&format!(
+                        "{X}<PackageReference Remove=\"X\" Condition=\"{EIGHT}\"/>"
+                    ))
+                ),
+                vec!["x"],
+            ),
+            (
+                format!(
+                    "{BOTH}{}",
+                    items(&format!(
+                        "{}<PackageReference Remove=\"X\" Condition=\"{EIGHT}\"/>",
+                        on(EIGHT)
+                    ))
+                ),
+                vec!["x ?"],
+            ),
+            (
+                format!(
+                    "{BOTH}{}",
+                    items(&format!(
+                        "{X}<PackageReference Remove=\"*\" Condition=\"{OPEN}\"/>"
+                    ))
+                ),
+                vec!["x ?"],
+            ),
+            // What can only add one more.
+            (
+                format!(
+                    "{}{}",
+                    BOTH.replace("net6.0;", "$(More);"),
+                    items(&on(EIGHT))
+                ),
+                vec!["x"],
+            ),
+            // The other kinds.
+            (
+                items(&format!(
+                    "<ProjectReference Include=\"b/B.csproj\" Condition=\"{OPEN}\"/>"
+                )),
+                vec!["b ?"],
+            ),
+            (
+                items("<ProjectReference Include=\"b/B.csproj\"/>"),
+                vec!["b"],
+            ),
+            (
+                items(&format!(
+                    "<PackageDownload Include=\"X\" Version=\"[1]\" Condition=\"{OPEN}\"/>"
+                )),
+                vec!["x ?"],
+            ),
+        ] {
+            let text = format!("<Project>{body}</Project>");
+            let files = [
+                file("A.csproj", &text),
+                file("b/B.csproj", "<Project/>"),
+                file(
+                    "o.props",
+                    "<Project><ItemGroup><PackageReference Include=\"Y\" Version=\"1\"/></ItemGroup></Project>",
+                ),
+            ];
+            let out = run(&files);
+            let mut all: Vec<String> = out
+                .dependencies
+                .iter()
+                .map(|d| {
+                    format!(
+                        "{}{}",
+                        d.coordinate.name,
+                        if d.use_unknown { " ?" } else { "" }
+                    )
+                })
+                .collect();
+            all.sort();
+            assert_eq!(all, want, "{body}");
         }
     }
 

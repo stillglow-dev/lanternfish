@@ -2011,7 +2011,8 @@ fn a_map_that_is_handed_on_can_change() {
         "v?.remove('a')",
         "return v",
     ] {
-        assert!(!run(map, s).1, "svc: {s}");
+        // Nothing runs behind a `return`.
+        assert!(s == "return v" || !run(map, s).1, "svc: {s}");
         assert!(!run(&format!("{map}{s}\n"), "").1, "root: {s}");
     }
     for s in [

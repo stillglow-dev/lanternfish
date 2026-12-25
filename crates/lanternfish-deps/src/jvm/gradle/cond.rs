@@ -1,0 +1,1229 @@
+//! Conditions around a declaration, and for which projects they hold.
+//!
+//! A condition is read only when all of it is understood: the name or the path
+//! of a project against plain strings, `rootProject`, `true` and `false`, put
+//! together by `!`, `&&` and `||`, in an `if`, a `when` or a `switch`. Then a
+//! declaration behind it is one of the projects for which it holds. Behind any
+//! other condition it stays, and says that it may not be there.
+//!
+//! What counts as a condition is listed: the branches of `if`, `when` and
+//! `switch`, a `while`, a `catch`, a block that is called with `?.`, a function or a kept
+//! closure that nothing calls for sure, and what is behind a `return` or a
+//! `continue` that such a condition decides. A loop over something else than
+//! projects is none: that its list is empty is not said.
+//!
+//! Every place of a script that a condition is for is a [`Gate`]: a range of
+//! tokens. A declaration has all that it stands in.
+
+use super::places::is_control;
+use super::rule::View;
+use std::collections::HashSet;
+
+use super::{
+    Block, Gradle, Kind, NO_MATCH, On, Placed, Project, RawGradleDep, Scanner, Spread, Targets,
+    Tok, logical_end, plain_str, stmt_start,
+};
+use crate::work::step;
+
+/// Why a row is not certain that stands behind a condition which is not read.
+pub(super) const BY_CONDITION: &str = "needs evaluation: a condition decides it";
+
+/// Most tokens of a condition that is read.
+const MAX_TOKS: usize = 128;
+
+/// How deep the brackets of one can be.
+const MAX_DEPTH: usize = 8;
+
+/// Most branches of a `when` or a `switch`, and most `else if` in a row.
+const MAX_BRANCHES: usize = 32;
+
+/// Most gates that a place can stand in. With more nothing is known there.
+const MAX_GATES: usize = 48;
+
+/// Most tokens of a loop in which a `break` is looked for.
+const MAX_LOOP: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Cond {
+    Known(bool),
+    /// Not understood.
+    Open,
+    Not(Box<Cond>),
+    All(Vec<Cond>),
+    Any(Vec<Cond>),
+    /// The name, or with `path` the path, of a project of `of`.
+    Is {
+        of: Targets,
+        path: bool,
+        test: Test,
+    },
+    /// The build has the project of this path: `findProject(":x")?.let {`.
+    There(String),
+}
+
+/// What a name is compared with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Test {
+    /// It is one of these.
+    In(Vec<String>),
+    Starts(String),
+    Ends(String),
+    Contains(String),
+}
+
+impl Test {
+    fn holds(&self, s: &str) -> bool {
+        match self {
+            Test::In(all) => {
+                step(all.len());
+                all.iter().any(|x| x == s)
+            }
+            Test::Starts(x) => s.starts_with(x.as_str()),
+            Test::Ends(x) => s.ends_with(x.as_str()),
+            Test::Contains(x) => s.contains(x.as_str()),
+        }
+    }
+}
+
+impl Cond {
+    fn not(self) -> Cond {
+        match self {
+            Cond::Known(b) => Cond::Known(!b),
+            Cond::Open => Cond::Open,
+            Cond::Not(c) => *c,
+            c => Cond::Not(Box::new(c)),
+        }
+    }
+}
+
+/// The tokens `from..to` of a script, which run only when `cond` holds: its
+/// place in [`super::Facts::conds`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Gate {
+    from: usize,
+    to: usize,
+    cond: usize,
+}
+
+/// What is known of a script before its conditions are read.
+#[derive(Debug, Default)]
+pub(super) struct Known {
+    /// The words `name`, `path` and `project` that the script gives another
+    /// meaning.
+    shadowed: Vec<&'static str>,
+    /// The functions that the script itself calls, and always.
+    called: HashSet<String>,
+}
+
+impl Known {
+    pub(super) fn of(v: &View<'_>) -> Self {
+        let mut out = Known::default();
+        // By open brace, whether it is that of an `if` or the like.
+        let mut open: Vec<bool> = Vec::new();
+        let mut left = false;
+        for (i, t) in v.toks.iter().enumerate() {
+            step(1);
+            if t.is_p('{') {
+                let last = i.checked_sub(1);
+                let word = ["else", "try", "do", "finally"];
+                let word = last.is_some_and(|k| word.iter().any(|w| v.id(k, w)));
+                open.push(word || last.is_some_and(|k| v.p(k, ')') && v.after_head(k)));
+            } else if t.is_p('}') {
+                open.pop();
+            }
+            if t.kind != Kind::Ident {
+                continue;
+            }
+            left |= t.is_id("return") && open.iter().all(|c| *c);
+            if open.is_empty() && !left && v.p(i + 1, '(') && stmt_start(v.toks, i) {
+                out.called.insert(t.text.clone());
+            }
+            for word in ["name", "path", "project"] {
+                if t.is_id(word) && declares(v, i) && !out.shadowed.contains(&word) {
+                    out.shadowed.push(word);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Whether the word at `i` is a variable or a parameter that is declared there.
+fn declares(v: &View<'_>, i: usize) -> bool {
+    let Some(last) = v.back(i, 1) else {
+        return false;
+    };
+    let line = v.toks.get(i).map(|t| t.line);
+    // `def name`, `String name`; not `return name`, `x in name`.
+    let typed = last.kind == Kind::Ident
+        && Some(last.line) == line
+        && !["return", "in", "is", "as", "case", "else", "instanceof"]
+            .iter()
+            .any(|w| last.is_id(w));
+    // `Map<String, String> name`, `String[] name = `.
+    let generic = (last.is_p('>') && !v.back(i, 2).is_some_and(|t| t.is_p('-')) || last.is_p(']'))
+        && v.p(i + 1, '=')
+        && !v.p(i + 2, '=');
+    // `for (name in x)`, `{ name -> `, `{ name, x -> `, `(name, x) ->`.
+    let looped = v.id(i + 1, "in") && v.back(i, 2).is_some_and(|t| t.is_id("for"));
+    let arrow = v.p(i + 1, '-') && v.p(i + 2, '>') && !v.p(i.saturating_sub(1), '.');
+    let listed = (last.is_p('{') || last.is_p(',')) && v.p(i + 1, ',') && {
+        let all = v.toks.iter().skip(i + 1).take(8);
+        let part = |t: &&Tok| t.kind == Kind::Ident || t.is_p(',') || t.is_p(':');
+        let n = all.take_while(part).count();
+        v.p(i + 1 + n, '-') && v.p(i + 2 + n, '>')
+    };
+    // `fun f(name: String)`, `def f(name) {`.
+    let of_kotlin = v.kotlin && v.p(i + 1, ':') && (last.is_p('(') || last.is_p(','));
+    let plain = last.is_p('(')
+        && v.p(i + 1, ')')
+        && v.p(i + 2, '{')
+        && v.back(i, 3).is_some_and(|t| t.is_id("def"));
+    // `project ->` of a closure over projects is one: see `Scanner::bound`.
+    (typed || generic || looped || arrow || listed || of_kotlin || plain)
+        && !(v.id(i, "project") && (looped || arrow || typed))
+}
+
+/// The end (exclusive) of the statement at `from`, which can be a block or an
+/// `if` with all its branches.
+fn statement_end(v: &View<'_>, mut from: usize) -> Option<usize> {
+    // The `if`s that can still have an `else`.
+    let mut ifs = 0usize;
+    for _ in 0..2 * MAX_BRANCHES {
+        step(1);
+        let mut end = if v.p(from, '{') {
+            v.pair(from).filter(|&c| c > from)? + 1
+        } else if ["if", "for", "while"].iter().any(|w| v.id(from, w)) && v.p(from + 1, '(') {
+            ifs += usize::from(v.id(from, "if"));
+            from = v.pair(from + 1).filter(|&c| c > from)? + 1;
+            continue;
+        } else {
+            logical_end(v.toks, v.m, from, false)
+        };
+        if v.p(end, ';') && is_else(v, end + 1) {
+            end += 1;
+        }
+        if ifs == 0 || !is_else(v, end) {
+            return Some(end);
+        }
+        ifs -= 1;
+        from = end + 1;
+    }
+    None
+}
+
+/// Whether the word at `k` is the `else` of an `if`, and not that of a `when`.
+fn is_else(v: &View<'_>, k: usize) -> bool {
+    v.id(k, "else") && !(v.p(k + 1, '-') && v.p(k + 2, '>'))
+}
+
+/// The parts of `e` between the signs `at`, written twice, at the top of it.
+fn parts(e: &[Tok], at: char) -> Vec<&[Tok]> {
+    let (mut out, mut from, mut open, mut k) = (Vec::new(), 0usize, 0usize, 0usize);
+    while let Some(t) = e.get(k) {
+        step(1);
+        if t.is_open() {
+            open += 1;
+        } else if is_close(t) {
+            open = open.saturating_sub(1);
+        } else if open == 0 && t.is_p(at) && e.get(k + 1).is_some_and(|n| n.is_p(at)) {
+            out.push(e.get(from..k).unwrap_or(&[]));
+            from = k + 2;
+            k += 1;
+        }
+        k += 1;
+    }
+    out.push(e.get(from..).unwrap_or(&[]));
+    out
+}
+
+fn is_close(t: &Tok) -> bool {
+    [')', ']', '}'].iter().any(|&c| t.is_p(c))
+}
+
+/// Whether brackets are around all of `e`.
+fn wrapped(e: &[Tok]) -> bool {
+    if !e.first().is_some_and(|t| t.is_p('(')) {
+        return false;
+    }
+    let mut open = 0usize;
+    for (k, t) in e.iter().enumerate() {
+        step(1);
+        if t.is_open() {
+            open += 1;
+        } else if is_close(t) {
+            open = open.saturating_sub(1);
+        }
+        if open == 0 {
+            return k + 1 == e.len();
+        }
+    }
+    false
+}
+
+/// Whether the top of `e` has a sign that binds less than `||`: `x ? a : b`,
+/// `a ?: b`, `x = y`, `a -> b`.
+fn has_more(e: &[Tok]) -> bool {
+    let mut open = 0usize;
+    let p = |k: usize, c: char| e.get(k).is_some_and(|t| t.is_p(c));
+    for (k, t) in e.iter().enumerate() {
+        step(1);
+        if t.is_open() {
+            open += 1;
+        } else if is_close(t) {
+            open = open.saturating_sub(1);
+        }
+        if open > 0 {
+            continue;
+        }
+        let before = |c: char| k > 0 && p(k - 1, c);
+        let compares =
+            p(k + 1, '=') || ['=', '!', '<', '>', '~'].iter().any(|&c| before(c)) || p(k + 1, '~');
+        if ['?', ':', ',', ';'].iter().any(|&c| t.is_p(c)) || (t.is_p('=') && !compares) {
+            return true;
+        }
+        if t.is_p('-') && p(k + 1, '>') {
+            return true;
+        }
+    }
+    false
+}
+
+/// The plain strings of `['a', 'b']`, `listOf("a", "b")` or `setOf("a")`.
+fn strings(e: &[Tok]) -> Option<Vec<String>> {
+    let inner = match e {
+        [o, rest @ .., c] if o.is_p('[') && c.is_p(']') => rest,
+        [f, o, rest @ .., c]
+            if ["listOf", "setOf"].iter().any(|w| f.is_id(w)) && o.is_p('(') && c.is_p(')') =>
+        {
+            rest
+        }
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    for (k, t) in inner.iter().enumerate() {
+        step(1);
+        match k % 2 {
+            0 => out.push(plain_str(t)?),
+            _ if t.is_p(',') => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+impl Scanner<'_> {
+    fn view(&self) -> View<'_> {
+        View {
+            toks: self.toks,
+            m: self.m,
+            kotlin: self.kotlin,
+        }
+    }
+
+    /// The end of the block at `at`, or of the script.
+    fn end_of(&self, at: Option<usize>) -> usize {
+        let end = at.and_then(|k| self.m.get(k).copied());
+        end.filter(|&c| c != NO_MATCH).unwrap_or(self.toks.len())
+    }
+
+    fn gate(&mut self, from: usize, to: usize, cond: Cond) {
+        if cond == Cond::Known(true) || from >= to {
+            return;
+        }
+        let n = self.f.conds.len();
+        if self.gates.len() >= MAX_GATES {
+            // Nothing is known in here.
+            if let Some(last) = self.gates.last_mut() {
+                last.from = last.from.min(from);
+                last.to = last.to.max(to);
+                if self.f.conds.last() != Some(&Cond::Open) {
+                    self.f.conds.push(Cond::Open);
+                }
+                last.cond = self.f.conds.len() - 1;
+            }
+            return;
+        }
+        self.f.conds.push(cond);
+        self.gates.push(Gate { from, to, cond: n });
+    }
+
+    /// The conditions that what stands at `i` is behind.
+    pub(super) fn conds(&self, i: usize) -> Vec<usize> {
+        step(self.gates.len());
+        let all = self.gates.iter().filter(|g| g.from <= i && i < g.to);
+        all.map(|g| g.cond).collect()
+    }
+
+    /// Forget the gates that end before `i`.
+    fn pass(&mut self, i: usize) {
+        self.gates.retain(|g| {
+            step(1);
+            g.to > i
+        });
+    }
+
+    /// Note what the word at `i`, inside `blocks`, decides on.
+    pub(super) fn gate_word(&mut self, i: usize, blocks: &[Block]) {
+        let Some(t) = self.toks.get(i) else { return };
+        const WORDS: &[&str] = &["break", "continue", "if", "return", "switch", "when"];
+        if !WORDS.contains(&t.text.as_str()) {
+            return;
+        }
+        self.pass(i);
+        if i > 0 && self.toks.get(i - 1).is_some_and(|b| b.is_p('.')) {
+            return;
+        }
+        match t.text.as_str() {
+            "if" => self.gate_if(i, blocks),
+            "when" if self.kotlin => self.gate_when(i, blocks),
+            "switch" if !self.kotlin => self.gate_switch(i, blocks),
+            "return" | "continue" | "break" => self.gate_left(i, blocks),
+            _ => {}
+        }
+    }
+
+    fn gate_if(&mut self, i: usize, blocks: &[Block]) {
+        let v = self.view();
+        let around = self.end_of(blocks.last().map(|b| b.at));
+        let Some(close) = v.pair(i + 1).filter(|_| v.p(i + 1, '(')) else {
+            return;
+        };
+        let cond = self.toks.get(i + 2..close).unwrap_or(&[]);
+        let cond = self.condition(cond, blocks);
+        let from = close + 1;
+        // The end of its own branch, and then that of the rest.
+        let own = if v.p(from, '{') {
+            v.pair(from).filter(|&c| c > from).map(|c| c + 1)
+        } else if ["if", "for", "while"].iter().any(|w| v.id(from, w)) {
+            statement_end(&v, from)
+        } else {
+            Some(logical_end(v.toks, v.m, from, false))
+        };
+        let Some(own) = own else {
+            return self.gate(from, around, Cond::Open);
+        };
+        let other = match v.p(own, ';') && is_else(&v, own + 1) {
+            true => own + 1,
+            false => own,
+        };
+        let rest = is_else(&v, other).then(|| statement_end(&v, other + 1));
+        self.gate(from, own, cond.clone());
+        match rest {
+            None => {}
+            Some(Some(end)) => self.gate(other + 1, end, cond.not()),
+            Some(None) => self.gate(other + 1, around, Cond::Open),
+        }
+    }
+
+    fn gate_when(&mut self, i: usize, blocks: &[Block]) {
+        let v = self.view();
+        let head = v.pair(i + 1).filter(|_| v.p(i + 1, '('));
+        let subject = head.and_then(|c| self.toks.get(i + 2..c));
+        let open = head.map_or(i + 1, |c| c + 1);
+        let Some(end) = v.pair(open).filter(|_| v.p(open, '{')) else {
+            return;
+        };
+        let mut before: Vec<Cond> = Vec::new();
+        let mut gates = Vec::new();
+        let mut k = open + 1;
+        while k < end {
+            if v.p(k, ';') {
+                k += 1;
+                continue;
+            }
+            // Its `->`.
+            let mut a = k;
+            while a < end && !(v.p(a, '-') && v.p(a + 1, '>')) {
+                step(1);
+                let bracket = v.toks.get(a).is_some_and(Tok::is_open);
+                a = v.pair(a).filter(|&c| bracket && c > a).unwrap_or(a) + 1;
+            }
+            let body = statement_end(&v, a + 2).filter(|_| a < end);
+            let Some(to) = body.filter(|_| before.len() < MAX_BRANCHES) else {
+                gates.push((k, end, Cond::Open));
+                break;
+            };
+            let to = to.min(end);
+            let what = self.toks.get(k..a).unwrap_or(&[]);
+            let own = match what {
+                [e] if e.is_id("else") => Cond::Known(true),
+                _ => self.branch(subject, what, blocks),
+            };
+            let mut all: Vec<Cond> = before.iter().cloned().map(Cond::not).collect();
+            all.push(own.clone());
+            gates.push((a + 2, to, Cond::All(all)));
+            before.push(own);
+            k = to.max(a + 2);
+        }
+        for (from, to, cond) in gates {
+            self.gate(from, to, cond);
+        }
+    }
+
+    /// The condition of the branch `what` of a `when`.
+    fn branch(&self, subject: Option<&[Tok]>, what: &[Tok], blocks: &[Block]) -> Cond {
+        let Some(subject) = subject else {
+            return self.condition(what, blocks);
+        };
+        let all = super::split_commas(what);
+        let one = |e: &Vec<Tok>| match e.as_slice() {
+            [t] if t.kind == Kind::Str => plain_str(t).map(|s| vec![s]),
+            [i, rest @ ..] if i.is_id("in") => strings(rest),
+            _ => None,
+        };
+        let names: Option<Vec<Vec<String>>> = all.iter().map(one).collect();
+        match (names, self.subject(subject, blocks)) {
+            (Some(names), Some((of, path))) => Cond::Is {
+                of,
+                path,
+                test: Test::In(names.concat()),
+            },
+            _ => Cond::Open,
+        }
+    }
+
+    fn gate_switch(&mut self, i: usize, blocks: &[Block]) {
+        let v = self.view();
+        let Some(close) = v.pair(i + 1).filter(|_| v.p(i + 1, '(')) else {
+            return;
+        };
+        let subject = self.toks.get(i + 2..close).unwrap_or(&[]);
+        let open = close + 1;
+        let Some(end) = v.pair(open).filter(|_| v.p(open, '{')) else {
+            return;
+        };
+        // The labels: where each starts, and where its statements do.
+        let mut labels: Vec<(usize, usize)> = Vec::new();
+        let mut k = open + 1;
+        let mut plain = true;
+        while k < end {
+            step(1);
+            let label = (v.id(k, "case") || v.id(k, "default")) && stmt_start_or_label(&v, k);
+            if label {
+                let mut c = k + 1;
+                while c < end && !v.p(c, ':') {
+                    step(1);
+                    plain &= !(v.p(c, '-') && v.p(c + 1, '>'));
+                    let bracket = v.toks.get(c).is_some_and(Tok::is_open);
+                    c = v.pair(c).filter(|&p| bracket && p > c).unwrap_or(c) + 1;
+                }
+                labels.push((k, c + 1));
+                k = c;
+            }
+            let bracket = v.toks.get(k).is_some_and(Tok::is_open);
+            k = v.pair(k).filter(|&c| bracket && c > k).unwrap_or(k) + 1;
+        }
+        let last = labels.len().saturating_sub(1);
+        let late = |(n, &(k, _)): (usize, &(usize, usize))| v.id(k, "default") && n != last;
+        if !plain || labels.len() > MAX_BRANCHES || labels.iter().enumerate().any(late) {
+            return self.gate(open + 1, end, Cond::Open);
+        }
+        let mut before: Vec<Cond> = Vec::new();
+        let mut falls: Option<Cond> = None;
+        let mut gates = Vec::new();
+        for (n, &(at, from)) in labels.iter().enumerate() {
+            let to = labels.get(n + 1).map_or(end, |l| l.0);
+            let own = if v.id(at, "default") {
+                Cond::Known(true)
+            } else {
+                let what = self.toks.get(at + 1..from.saturating_sub(1)).unwrap_or(&[]);
+                let names = match what {
+                    [t] => plain_str(t).map(|s| vec![s]),
+                    e => strings(e),
+                };
+                match (names, self.subject(subject, blocks)) {
+                    (Some(names), Some((of, path))) => Cond::Is {
+                        of,
+                        path,
+                        test: Test::In(names),
+                    },
+                    _ => Cond::Open,
+                }
+            };
+            let mut all: Vec<Cond> = before.iter().cloned().map(Cond::not).collect();
+            all.push(own.clone());
+            before.push(own);
+            let enters = Cond::All(all);
+            let runs = match falls.take() {
+                Some(from) => Cond::Any(vec![from, enters]),
+                None => enters,
+            };
+            let runs = if n >= 8 && matches!(runs, Cond::Any(_)) {
+                Cond::Open
+            } else {
+                runs
+            };
+            gates.push((from, to, runs.clone()));
+            // Its last statement leaves the `switch`, or it goes on.
+            let ends = |k: usize| v.id(k, "break") || v.id(k, "return") || v.id(k, "continue");
+            let mut k = from;
+            let mut leaves = false;
+            while k < to {
+                step(1);
+                let branch = v.id(k - 1, "else") || v.after_head(k - 1);
+                leaves |= ends(k) && !branch && (k == from || stmt_start(v.toks, k));
+                let bracket = v.toks.get(k).is_some_and(Tok::is_open);
+                k = v.pair(k).filter(|&c| bracket && c > k).unwrap_or(k) + 1;
+            }
+            if !leaves {
+                falls = Some(runs);
+            }
+        }
+        for (from, to, cond) in gates {
+            self.gate(from, to, cond);
+        }
+    }
+
+    /// Note that what is behind the `return`, `continue` or `break` at `i` runs
+    /// only when that does not.
+    fn gate_left(&mut self, i: usize, blocks: &[Block]) {
+        let v = self.view();
+        let word = v.toks.get(i).map_or("", |t| t.text.as_str());
+        let starts = v.begins(i) || (i > 0 && v.p(i - 1, ')') && v.after_head(i - 1));
+        // By itself, and not the branch of an `if`.
+        let plain = !(i > 0 && (v.id(i - 1, "else") || v.after_head(i - 1)));
+        let name = |b: &Block| b.name.clone();
+        let inner = |test: &dyn Fn(&str) -> bool| blocks.iter().rposition(|b| test(&name(b)));
+        let label = v.toks.get(i + 2).filter(|_| v.p(i + 1, '@'));
+        let is_loop = |n: &str| ["for", "while", "do"].contains(&n);
+        let k = match (word, label) {
+            ("return", Some(l)) => inner(&|n| n == l.text),
+            // A branch of a `when` is a block without a name.
+            ("return", None) => {
+                let when = |k: usize| k > 0 && blocks.get(k - 1).is_some_and(|b| b.name == "when");
+                let all = blocks.iter().enumerate();
+                let own = all.rev().find(|(k, b)| {
+                    !(is_control(&b.name) || (b.name == "<anon>" && when(*k) && self.kotlin))
+                });
+                own.map(|(k, _)| k)
+            }
+            ("continue", None) => inner(&is_loop),
+            // That of a `switch` is seen to by its labels, unless a condition in
+            // there decides on it.
+            ("break", None) => {
+                let k = inner(&|n| is_loop(n) || n == "switch");
+                match k.and_then(|k| Some((k, blocks.get(k)?))) {
+                    Some((k, b)) if b.name == "switch" && k + 1 == blocks.len() && plain => return,
+                    Some((k, _)) => Some(k),
+                    None => return,
+                }
+            }
+            _ => None,
+        };
+        let known = k.is_some() || (word == "return" && label.is_none());
+        let from = k.and_then(|k| blocks.get(k)).map(|b| b.at);
+        let end = match known {
+            true => self.end_of(from),
+            false => self.end_of(blocks.first().map(|b| b.at)),
+        };
+        let above = k.map_or(0, |k| k + 1);
+        let loops = |b: &Block| ["for", "do", "try", "finally", "while"].contains(&b.name.as_str());
+        let between = blocks.get(above..).unwrap_or(&[]);
+        let read = known && starts && word != "break" && !between.iter().any(loops);
+        let cond = match read {
+            true => {
+                let inside = |g: &&Gate| {
+                    step(1);
+                    from.is_none_or(|f| g.from > f) && g.from <= i && i < g.to
+                };
+                let all = self.gates.iter().filter(inside);
+                let all = all.filter_map(|g| self.f.conds.get(g.cond).cloned());
+                Cond::All(all.collect())
+            }
+            false => Cond::Open,
+        };
+        let cond = match cond {
+            Cond::All(all) if all.is_empty() => Cond::Known(false),
+            c => c.not(),
+        };
+        self.gate(i + 1, end, cond);
+    }
+
+    /// Note whether the block at `i`, which is `b` in `blocks`, runs, and what
+    /// it is for when it is a function.
+    pub(super) fn gate_block(&mut self, i: usize, b: &Block, blocks: &[Block]) {
+        let end = self.end_of(Some(i));
+        self.pass(i);
+        if let Some((name, params, project)) = self.function(i) {
+            // A function of a plugin class and the like is called by others.
+            let called = blocks.is_empty() && !project && params.is_empty();
+            if !(called && self.known.called.contains(&name)) {
+                self.gate(i + 1, end, Cond::Open);
+            }
+            return;
+        }
+        // In Groovy a block that runs later sees the last value of a `for`.
+        let late = ["afterEvaluate", "withId", "withPlugin", "withType"];
+        let shares = !self.kotlin && blocks.iter().any(|b| b.name == "for");
+        // `withType<JavaPlugin> {`.
+        let typed = i > 0 && self.toks[i - 1].is_p('>') && b.name == "<anon>";
+        let word = if typed { "withType" } else { b.name.as_str() };
+        match word {
+            "while" | "catch" | "ifPresent" => return self.gate(i + 1, end, Cond::Open),
+            w if shares && late.contains(&w) => return self.gate(i + 1, end, Cond::Open),
+            "for" if self.breaks(i, end) => return self.gate(i + 1, end, Cond::Open),
+            _ => {}
+        }
+        // `x?.let {`: also when that is further up in the chain.
+        let mut found = None;
+        let safe = self.callee(i).filter(|&w| w > 0).and_then(|word| {
+            let dot = self
+                .tok(word - 1)
+                .filter(|t| t.is_p('.'))
+                .map(|_| word - 1)?;
+            let from = self
+                .before(dot)
+                .map_or(dot.saturating_sub(1), |(from, _)| from);
+            let mut open = 0usize;
+            let all = self.toks.get(from..=dot)?;
+            if let [f, o, s, c, _, _] = all
+                && f.is_id("findProject")
+                && (o.is_p('(') && c.is_p(')'))
+            {
+                found = plain_str(s).filter(|p| p.starts_with(':'));
+            }
+            Some(all.windows(2).any(|w| {
+                step(1);
+                if w[0].is_open() {
+                    open += 1;
+                } else if is_close(&w[0]) {
+                    open = open.saturating_sub(1);
+                }
+                open == 0 && w[0].is_p('?') && w[1].is_p('.')
+            }))
+        });
+        if safe == Some(true) {
+            self.gate(i + 1, end, found.map_or(Cond::Open, Cond::There));
+        }
+    }
+
+    /// Whether the loop from `open` to `end` has a `break` of its own.
+    fn breaks(&self, open: usize, end: usize) -> bool {
+        let v = self.view();
+        let mut k = open + 1;
+        while k < end {
+            step(1);
+            if k > open + MAX_LOOP || v.id(k, "break") {
+                return true;
+            }
+            let inner = ["for", "switch", "while"].iter().any(|w| v.id(k, w));
+            if inner && let Some(c) = v.pair(k + 1).filter(|&c| c > k && v.p(k + 1, '(')) {
+                k = v
+                    .pair(c + 1)
+                    .filter(|&e| e > c && v.p(c + 1, '{'))
+                    .unwrap_or(c);
+            }
+            k += 1;
+        }
+        false
+    }
+
+    /// The function whose block is at `i`: its name, its parameters, and whether
+    /// it is one for a project. A closure that is kept is one without a name.
+    fn function(&self, i: usize) -> Option<(String, Vec<String>, bool)> {
+        let v = self.view();
+        let last = i.checked_sub(1)?;
+        // `x.f = { ... }`: nothing says when it runs.
+        if v.p(last, '=') && !v.p(last.saturating_sub(1), '=') {
+            return Some((String::new(), Vec::new(), false));
+        }
+        // `fun f(): Unit {`.
+        let mut close = last;
+        if v.kotlin && !v.p(close, ')') {
+            let from = close.saturating_sub(super::MAX_TYPE);
+            let types = |t: &Tok| {
+                step(1);
+                t.kind == Kind::Ident || ['.', ':', '<', '>', ',', '?'].iter().any(|&c| t.is_p(c))
+            };
+            let before = (from..=close).rev();
+            close = before
+                .take_while(|&k| v.toks.get(k).is_some_and(types))
+                .last()?;
+            close = close
+                .checked_sub(1)
+                .filter(|&k| v.p(k, ')') && v.p(k + 1, ':'))?;
+        }
+        let open = v.pair(close).filter(|&o| v.p(close, ')') && o < close)?;
+        let word = open.checked_sub(1)?;
+        let name = v.toks.get(word).filter(|t| t.kind == Kind::Ident)?;
+        let first = match v.p(word.saturating_sub(1), '.') {
+            true => v.chain_start(word),
+            false => word,
+        };
+        let before = v.back(first, 1)?;
+        let kept = match v.kotlin {
+            // `fun <T> f(`; not `p -> if (`.
+            true => {
+                let types = first.saturating_sub(super::MAX_TYPE)..first;
+                before.is_id("fun")
+                    || before.is_p('>') && types.rev().any(|k| v.id(k, "fun") && v.p(k + 1, '<'))
+            }
+            // `def f(`, `void f(`, `static Map<A, B> f(`; not `return f(x) {`.
+            false => {
+                first == word
+                    && before.line == name.line
+                    && (before.kind == Kind::Ident
+                        && !super::is_keyword(&before.text)
+                        && !["return", "in", "new"].iter().any(|w| before.is_id(w))
+                        || before.is_id("def")
+                        || before.is_id("void"))
+            }
+        };
+        if !kept {
+            return None;
+        }
+        // `Project p`, `p`, `p: Project`: the names, and no harm in the types.
+        let args = self.toks.get(open + 1..close).unwrap_or(&[]).iter();
+        let args = args.take(super::MAX_HEAD_TOKS);
+        let params = args.filter(|t| t.kind == Kind::Ident);
+        let params = params.map(|t| t.text.clone()).collect();
+        Some((name.text.clone(), params, first != word))
+    }
+
+    /// The projects whose names a word in `blocks` has, without a project in
+    /// front of it.
+    fn context(&self, blocks: &[Block]) -> Option<Targets> {
+        for b in blocks.iter().rev() {
+            step(1);
+            if let Some(all) = &b.listed {
+                return Some(Targets::These(all.clone()));
+            }
+            if let Some(on) = self.run_for(b) {
+                return Some(Targets::of(on));
+            }
+        }
+        Some(Targets::Own)
+    }
+
+    /// Whether a name alone in `blocks` is that of the project of
+    /// [`Self::context`], and not of a task or the like.
+    fn is_plain(&self, blocks: &[Block]) -> bool {
+        const SAME: &[&str] = &[
+            "afterEvaluate",
+            "also",
+            "buildscript",
+            "dependencies",
+            "each",
+            "eachWithIndex",
+            "forEach",
+            "forEachIndexed",
+            "let",
+            "onEach",
+            "projectsEvaluated",
+            "repeat",
+            "times",
+            "withId",
+        ];
+        for (k, b) in blocks.iter().enumerate().rev() {
+            step(1);
+            if b.listed.is_some() || self.run_for(b).is_some() {
+                return true;
+            }
+            let branch = b.name == "<anon>" && k > 0 && blocks[k - 1].name == "when";
+            if !(is_control(&b.name) || SAME.contains(&b.name.as_str()) || branch) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The project whose name, or with `true` whose path, `e` is.
+    fn subject(&self, e: &[Tok], blocks: &[Block]) -> Option<(Targets, bool)> {
+        let e = match e {
+            [rest @ .., n, o, c] if o.is_p('(') && c.is_p(')') => {
+                let word = match n.text.as_str() {
+                    "getName" => "name",
+                    "getPath" => "path",
+                    _ => return None,
+                };
+                return self.subject_of(rest, word, blocks);
+            }
+            e => e,
+        };
+        let (word, rest) = e.split_last()?;
+        let word = ["name", "path"].into_iter().find(|w| word.is_id(w))?;
+        self.subject_of(rest, word, blocks)
+    }
+
+    /// The same for the part `of` in front of the word `name` or `path`.
+    fn subject_of(&self, of: &[Tok], word: &str, blocks: &[Block]) -> Option<(Targets, bool)> {
+        let path = word == "path";
+        let shadowed = |w: &str| self.known.shadowed.contains(&w);
+        let of = match of {
+            [] if shadowed(word) || !self.is_plain(blocks) => return None,
+            [] => self.context(blocks)?,
+            [rest @ .., dot] if dot.is_p('.') => self.project(rest, blocks)?,
+            _ => return None,
+        };
+        self.told_apart(&of, blocks).then_some((of, path))
+    }
+
+    /// The project that the expression `e` is.
+    fn project(&self, e: &[Tok], blocks: &[Block]) -> Option<Targets> {
+        match e {
+            [p, d, r] if p.is_id("project") && d.is_p('.') && r.is_id("rootProject") => {
+                Some(Targets::of(On::Project(":".into())))
+            }
+            [r] if r.is_id("rootProject") => Some(Targets::of(On::Project(":".into()))),
+            [t] if t.kind == Kind::Ident => {
+                if let Some(of) = self.bound_to(&t.text, blocks) {
+                    return of;
+                }
+                let own = t.is_id("project") && !self.known.shadowed.contains(&"project");
+                let this = t.is_id("this") && self.kotlin && self.is_plain(blocks);
+                match own || this {
+                    true => self.context(blocks),
+                    false => None,
+                }
+            }
+            // `project(":x")`, from the root on.
+            [p, o, s, c] if p.is_id("project") && o.is_p('(') && c.is_p(')') => {
+                let path = plain_str(s).filter(|p| p.starts_with(':'))?;
+                Some(Targets::of(On::Project(path)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether only one of `blocks` goes over the projects `of`, so that one of
+    /// them is the one that a declaration is for.
+    fn told_apart(&self, of: &Targets, blocks: &[Block]) -> bool {
+        let Targets::These(all) = of else {
+            return *of != Targets::Unknown;
+        };
+        if matches!(all.as_slice(), [one] if one.only().is_some()) {
+            return true;
+        }
+        let same = |b: &&Block| {
+            step(1);
+            let own = match &b.listed {
+                Some(l) => l == all,
+                None => match self.run_for(b) {
+                    Some(On::Spread(s)) => all.as_slice() == [s],
+                    _ => false,
+                },
+            };
+            own || (!b.over.is_empty() && b.over == *all)
+        };
+        blocks.iter().filter(same).count() < 2
+    }
+
+    /// The condition that `e` says, inside `blocks`.
+    pub(super) fn condition(&self, e: &[Tok], blocks: &[Block]) -> Cond {
+        match e.len() > MAX_TOKS {
+            true => Cond::Open,
+            false => self.condition_in(e, blocks, 0),
+        }
+    }
+
+    fn condition_in(&self, e: &[Tok], blocks: &[Block], depth: usize) -> Cond {
+        if depth > MAX_DEPTH || has_more(e) {
+            return Cond::Open;
+        }
+        for (at, any) in [('|', true), ('&', false)] {
+            let all = parts(e, at);
+            if all.len() > 1 {
+                let all = all.into_iter();
+                let all = all.map(|e| self.condition_in(e, blocks, depth + 1));
+                return match any {
+                    true => Cond::Any(all.collect()),
+                    false => Cond::All(all.collect()),
+                };
+            }
+        }
+        if wrapped(e) {
+            return self.condition_in(&e[1..e.len() - 1], blocks, depth + 1);
+        }
+        match e {
+            [t] if t.is_id("true") => return Cond::Known(true),
+            [t] if t.is_id("false") => return Cond::Known(false),
+            [not, rest @ ..] if not.is_p('!') => {
+                // `!a.b("x")` and `!(...)`; `!a == b` is another thing.
+                return match compared(rest).is_some() {
+                    true => Cond::Open,
+                    false => self.condition_in(rest, blocks, depth + 1).not(),
+                };
+            }
+            _ => {}
+        }
+        self.comparison(e, blocks).unwrap_or(Cond::Open)
+    }
+
+    /// A single comparison.
+    fn comparison(&self, e: &[Tok], blocks: &[Block]) -> Option<Cond> {
+        let is = |(of, path): (Targets, bool), test: Test| Cond::Is { of, path, test };
+        if let Some((left, sign, right)) = compared(e) {
+            let cond = match sign {
+                Sign::Same | Sign::Other => {
+                    let one = |a: &[Tok], b: &[Tok]| match b {
+                        [s] => {
+                            let of = self.subject(a, blocks)?;
+                            Some(is(of, Test::In(vec![plain_str(s)?])))
+                        }
+                        _ => None,
+                    };
+                    let cond = one(left, right).or_else(|| one(right, left));
+                    cond.or_else(|| self.same_project(left, right, blocks))?
+                }
+                Sign::In | Sign::NotIn => {
+                    is(self.subject(left, blocks)?, Test::In(strings(right)?))
+                }
+            };
+            return Some(match sign {
+                Sign::Other | Sign::NotIn => cond.not(),
+                _ => cond,
+            });
+        }
+        // `name.startsWith("x")`, `["a", "b"].contains(name)`, `"a".equals(name)`.
+        let mut open = 0usize;
+        let end = e.len().checked_sub(1).filter(|&k| e[k].is_p(')'))?;
+        let at = (0..=end).rev().find(|&k| {
+            step(1);
+            if is_close(&e[k]) {
+                open += 1;
+            } else if e[k].is_open() {
+                open = open.saturating_sub(1);
+            }
+            open == 0
+        })?;
+        let (word, dot) = (e.get(at.checked_sub(1)?)?, e.get(at.checked_sub(2)?)?);
+        let (left, arg) = (e.get(..at - 2)?, e.get(at + 1..end)?);
+        if !dot.is_p('.') {
+            return None;
+        }
+        if let [s] = arg
+            && let Some(s) = plain_str(s)
+        {
+            let test = match word.text.as_str() {
+                "startsWith" => Test::Starts(s),
+                "endsWith" => Test::Ends(s),
+                "contains" => Test::Contains(s),
+                "equals" => Test::In(vec![s]),
+                _ => return None,
+            };
+            return Some(is(self.subject(left, blocks)?, test));
+        }
+        let names = match (word.text.as_str(), left) {
+            ("contains", l) => strings(l)?,
+            ("equals", [s]) => vec![plain_str(s)?],
+            _ => return None,
+        };
+        Some(is(self.subject(arg, blocks)?, Test::In(names)))
+    }
+
+    /// `project == rootProject`, `it != project(":x")`.
+    fn same_project(&self, a: &[Tok], b: &[Tok], blocks: &[Block]) -> Option<Cond> {
+        let path = |of: &Targets| match of {
+            Targets::These(all) => match all.as_slice() {
+                [one] => one.only().map(str::to_string),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (a, b) = (self.project(a, blocks)?, self.project(b, blocks)?);
+        let (of, path) = match (path(&a), path(&b)) {
+            (_, Some(p)) => (a, p),
+            (Some(p), None) => (b, p),
+            _ => return None,
+        };
+        let test = Test::In(vec![path]);
+        let told = self.told_apart(&of, blocks);
+        told.then_some(Cond::Is {
+            of,
+            path: true,
+            test,
+        })
+    }
+}
+
+/// Whether a label of a `switch` can start at `k`: `case 'a': case 'b':`.
+fn stmt_start_or_label(v: &View<'_>, k: usize) -> bool {
+    stmt_start(v.toks, k) || (k > 0 && v.p(k - 1, ':'))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sign {
+    Same,
+    Other,
+    In,
+    NotIn,
+}
+
+/// The two sides of the one comparison at the top of `e`.
+fn compared(e: &[Tok]) -> Option<(&[Tok], Sign, &[Tok])> {
+    let p = |k: usize, c: char| e.get(k).is_some_and(|t| t.is_p(c));
+    let mut open = 0usize;
+    let mut found = None;
+    let mut k = 0usize;
+    while let Some(t) = e.get(k) {
+        step(1);
+        if t.is_open() {
+            open += 1;
+        } else if is_close(t) {
+            open = open.saturating_sub(1);
+        }
+        let sign = match t {
+            _ if open > 0 => None,
+            t if t.is_p('=') && p(k + 1, '=') => Some((Sign::Same, 2)),
+            t if t.is_p('!') && p(k + 1, '=') => Some((Sign::Other, 2)),
+            t if t.is_p('!') && e.get(k + 1).is_some_and(|t| t.is_id("in")) => {
+                Some((Sign::NotIn, 2))
+            }
+            t if t.is_id("in") => Some((Sign::In, 1)),
+            _ => None,
+        };
+        let Some((sign, n)) = sign else {
+            k += 1;
+            continue;
+        };
+        // `a == b == c`, `a === b`.
+        if found.is_some() || p(k + n, '=') {
+            return None;
+        }
+        found = Some((e.get(..k)?, sign, e.get(k + n..)?));
+        k += n;
+    }
+    found
+}
+
+/// The project that a condition is asked for.
+#[derive(Clone, Copy)]
+pub(super) struct Asked<'g> {
+    /// The project that the row would be of, unless that is not one that the
+    /// block is for.
+    pub(super) row: Option<&'g Project>,
+    /// The project that the script is run for.
+    pub(super) runs: &'g Project,
+}
+
+impl Gradle<'_> {
+    /// Whether the conditions `at` of the script `k` hold for a declaration for
+    /// the projects `to`; `None` when that is not known.
+    pub(super) fn holds(
+        &self,
+        k: usize,
+        at: &[usize],
+        to: &[Spread],
+        of: Asked<'_>,
+    ) -> Option<bool> {
+        let conds = self.scripts.get(k).map_or(&[][..], |s| &s.facts.conds);
+        let mut all = Some(true);
+        for c in at {
+            match conds.get(*c).and_then(|c| self.cond_holds(c, to, of)) {
+                Some(false) => return Some(false),
+                Some(true) => {}
+                None => all = None,
+            }
+        }
+        all
+    }
+
+    /// The same for a declaration.
+    pub(super) fn runs(&self, k: usize, d: &RawGradleDep, of: Asked<'_>) -> Option<bool> {
+        self.holds(k, &d.conds, &d.to, of)
+    }
+
+    fn cond_holds<'g>(&'g self, c: &Cond, to: &[Spread], of: Asked<'g>) -> Option<bool> {
+        step(1);
+        match c {
+            Cond::Known(b) => Some(*b),
+            Cond::Open => None,
+            Cond::Not(c) => self.cond_holds(c, to, of).map(|b| !b),
+            Cond::All(all) => {
+                let mut out = Some(true);
+                for c in all {
+                    match self.cond_holds(c, to, of) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => out = None,
+                    }
+                }
+                out
+            }
+            Cond::Any(all) => {
+                let mut out = Some(false);
+                for c in all {
+                    match self.cond_holds(c, to, of) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => out = None,
+                    }
+                }
+                out
+            }
+            Cond::Is {
+                of: which,
+                path,
+                test,
+            } => {
+                let named = match which {
+                    Targets::These(all) => match all.as_slice() {
+                        [one] => one.only(),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(at) = named {
+                    return self.path_of(of.runs, at, *path).map(|s| test.holds(&s));
+                }
+                let p = self.asked(which, to, of)?;
+                let known = match path {
+                    true => {
+                        let plain = self.renamed.get(&p.root).is_none_or(|r| r.is_empty());
+                        p.placed == Placed::Known && p.names_read && plain
+                    }
+                    false => p.named,
+                };
+                let value = if *path { &p.path } else { &p.name };
+                known.then(|| test.holds(value))
+            }
+            // One that has no script need not be there.
+            Cond::There(path) => self.named(of.runs, Some(path)).map(|_| true),
+        }
+    }
+
+    /// The one of `which` that the row is of.
+    fn asked<'g>(&'g self, which: &Targets, to: &[Spread], of: Asked<'g>) -> Option<&'g Project> {
+        let one = match which {
+            Targets::These(all) if all.len() == 1 => all[0].only(),
+            _ => None,
+        };
+        if one == Some(":") {
+            return self.root_project(&of.runs.root).filter(|r| r.path == ":");
+        }
+        if one.is_some() {
+            let read = of.runs.path == ":" || of.runs.placed == Placed::Known;
+            return self.named(of.runs, one).filter(|_| read);
+        }
+        match which {
+            Targets::Own => Some(of.runs),
+            Targets::These(all) if all.as_slice() == to => of.row,
+            _ => None,
+        }
+    }
+
+    /// The path of the project `at`, by that in the script of `from`, or its
+    /// name.
+    fn path_of(&self, from: &Project, at: &str, path: bool) -> Option<String> {
+        if at == ":" {
+            return match path {
+                true => Some(":".into()),
+                false => {
+                    let root = self.root_project(&from.root)?;
+                    (root.path == ":" && root.named).then(|| root.name.clone())
+                }
+            };
+        }
+        let plain = self.renamed.get(&from.root).is_none_or(|r| r.is_empty());
+        let placed = from.placed == Placed::Known || at.starts_with(':');
+        if !(plain && from.names_read && placed) {
+            return None;
+        }
+        let whole = super::absolute(from, at);
+        Some(match path {
+            true => whole,
+            false => whole.rsplit(':').next()?.to_string(),
+        })
+    }
+}

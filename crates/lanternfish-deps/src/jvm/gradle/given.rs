@@ -1140,6 +1140,7 @@ impl Gradle<'_> {
             named: false,
             names_read: p.names_read,
             conventions: Vec::new(),
+            maybe: HashSet::new(),
         }
     }
 

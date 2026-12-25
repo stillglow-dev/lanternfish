@@ -202,9 +202,13 @@ use crate::version::{Scheme, Version};
 /// up, a list of annotation processors can be put together with that of a parent,
 /// and a profile can make two entries one by a property in their names. 21, 23, 26 to 32, 36 to 38 and 43 to 50 are left out: other changes
 /// that are not in here can have them.
+/// 54: a declaration behind a condition is one of the projects for which that
+/// holds, and marked where it is not read, in Gradle and in MSBuild; so are the
+/// rows of a convention script that is applied behind one. 52 and 53 were given
+/// to changes made beside this one.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "51";
+pub const RESOLVER_VERSION: &str = "54";
 
 /// The note on the fact of a Maven plugin. An import brings the
 /// `<dependencyManagement>` of a BOM only, so no BOM, here or not, has a say in

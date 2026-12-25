@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::{Out, at, dep, gradle_reach, join, maven_coord, toml, version_constraint};
 
 mod away;
+mod cond;
 mod given;
 mod helper;
 pub(in crate::jvm) mod known;
@@ -596,6 +597,8 @@ struct RawGradleDep {
     for_unknown: bool,
     /// What a `version { ... }` in its closure says.
     rich: Option<Rich>,
+    /// What it is behind, by the place in [`Facts::conds`].
+    conds: Vec<usize>,
 }
 
 /// A `version { ... }` block of a declaration.
@@ -709,7 +712,7 @@ enum Names {
 }
 
 /// The projects that a statement in some blocks is for.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Targets {
     /// That of the script.
     Own,
@@ -932,6 +935,8 @@ struct Applied {
     on: On,
     /// In the `plugins` block, which also names the plugin as a dependency.
     block: bool,
+    /// What it is behind, by the place in [`Facts::conds`].
+    conds: Vec<usize>,
 }
 
 /// What one script says, before cross-file resolution.
@@ -1024,6 +1029,8 @@ struct Facts {
     /// `dependencies` blocks for other projects than that of the script, and
     /// the projects that have their rows, when these are known.
     elsewhere: Vec<(On, Vec<Spread>)>,
+    /// The conditions of the script that something stands behind.
+    conds: Vec<cond::Cond>,
 }
 
 #[derive(Debug, Clone)]
@@ -1807,6 +1814,9 @@ struct Scanner<'t> {
     settings: bool,
     /// See [`Scanner::holds`].
     held: HashSet<String>,
+    /// What the conditions up to here are for.
+    gates: Vec<cond::Gate>,
+    known: cond::Known,
     f: Facts,
     /// The current statement sits where `group` / `version` do not name
     /// the project's coordinate (see [`coord_scope_ok`]).
@@ -2109,7 +2119,12 @@ impl Scanner<'_> {
                 linked -= 1;
             }
             match linked.checked_sub(1).filter(|&d| p(d, '.')) {
-                Some(d) => k = d,
+                Some(d) => {
+                    k = d;
+                    while k > 0 && (p(k - 1, '?') || p(k - 1, '!')) {
+                        k -= 1;
+                    }
+                }
                 None => return Some((k, end)),
             }
         }
@@ -2295,8 +2310,16 @@ impl Scanner<'_> {
     }
 
     /// The projects that `name` stands for, when it is the parameter of a block
-    /// or a loop in `blocks`.
+    /// or a loop in `blocks`. One of something else is taken for the project of
+    /// the script.
     fn bound(&self, name: &str, blocks: &[Block]) -> Option<Targets> {
+        self.bound_to(name, blocks)
+            .map(|of| of.unwrap_or(Targets::Own))
+    }
+
+    /// The same, with `None` in it for something that is not known to be a
+    /// project.
+    fn bound_to(&self, name: &str, blocks: &[Block]) -> Option<Option<Targets>> {
         for (k, b) in blocks.iter().enumerate().rev() {
             crate::work::step(1);
             let around = blocks.get(..k)?;
@@ -2307,7 +2330,7 @@ impl Scanner<'_> {
                 if let Some((n, all)) = loop_of(head)
                     && n == name
                 {
-                    return Some(self.projects_of(all, around).unwrap_or(Targets::Own));
+                    return Some(self.projects_of(all, around));
                 }
                 continue;
             }
@@ -2322,19 +2345,19 @@ impl Scanner<'_> {
             if !mine {
                 continue;
             }
-            return Some(match b.name.as_str() {
-                "each" | "forEach" | "forEachIndexed" | "onEach" | "let" | "also" => self
-                    .receiver(self.callee(b.at)?, around)
-                    .unwrap_or(Targets::Own),
+            return match b.name.as_str() {
+                "each" | "forEach" | "forEachIndexed" | "onEach" | "let" | "also" => {
+                    Some(self.receiver(self.callee(b.at)?, around))
+                }
                 "afterEvaluate" => {
                     let of = self.receiver(self.callee(b.at)?, around);
-                    of.unwrap_or_else(|| self.targets(around))
+                    Some(Some(of.unwrap_or_else(|| self.targets(around))))
                 }
                 "allprojects" | "subprojects" | "configure" | "project" | "with" | "run"
-                | "tap" => self.targets(blocks.get(..=k)?),
-                "beforeProject" | "afterProject" | "beforeEvaluate" => Targets::Unknown,
-                _ => return None,
-            });
+                | "tap" => Some(Some(self.targets(blocks.get(..=k)?))),
+                "beforeProject" | "afterProject" | "beforeEvaluate" => Some(Some(Targets::Unknown)),
+                _ => None,
+            };
         }
         None
     }
@@ -2381,11 +2404,13 @@ impl Scanner<'_> {
         while let Some(t) = self.toks.get(i) {
             while let Some((_, line, named)) = applied.next_if(|a| a.0 <= i) {
                 let on = self.on(i, &blocks);
+                let conds = self.conds(i);
                 self.f.uses.push(Applied {
                     named,
                     line,
                     on,
                     block: false,
+                    conds,
                 });
             }
             if t.kind == Kind::Punct {
@@ -2436,6 +2461,9 @@ impl Scanner<'_> {
                     ) {
                         b.over = self.over(&b.name, i, &blocks);
                     }
+                    if !self.settings {
+                        self.gate_block(i, &b, &blocks);
+                    }
                     if self.others_of(&b).is_some() {
                         let end = self.m.get(i).copied().filter(|&c| c != NO_MATCH);
                         self.f.foreign.add(i, end.unwrap_or(self.toks.len()));
@@ -2484,6 +2512,9 @@ impl Scanner<'_> {
                 i += 1;
                 continue;
             }
+            if t.kind == Kind::Ident && !self.settings {
+                self.gate_word(i, &blocks);
+            }
             let base_pd = blocks.last().map_or(0, |b| b.pd);
             if i >= skip_until && pd == base_pd && stmt_start(self.toks, i) {
                 if let Some(end) = self.statement(i, &blocks) {
@@ -2504,6 +2535,7 @@ impl Scanner<'_> {
             line,
             on: On::Others,
             block: false,
+            conds: Vec::new(),
         }));
         self.f
     }
@@ -2631,6 +2663,7 @@ impl Scanner<'_> {
                         _ => Vec::new(),
                     },
                     rich: None,
+                    conds: self.conds(i),
                 });
             }
             return Some(end);
@@ -2666,6 +2699,7 @@ impl Scanner<'_> {
                     _ => Vec::new(),
                 },
                 rich: None,
+                conds: self.conds(i),
             });
             return Some(end);
         }
@@ -3032,6 +3066,7 @@ impl Scanner<'_> {
                     line: t.line,
                     on: On::Own,
                     block: true,
+                    conds: Vec::new(),
                 });
             }
             return Some(end);
@@ -3066,6 +3101,7 @@ impl Scanner<'_> {
                 line: t.line,
                 on: On::Own,
                 block: true,
+                conds: Vec::new(),
             });
         }
         if u.id.is_some() || u.alias.is_some() {
@@ -3227,6 +3263,7 @@ impl Scanner<'_> {
                     _ => Vec::new(),
                 },
                 rich,
+                conds: self.conds(i),
             });
         }
         Some(end)
@@ -3479,6 +3516,8 @@ fn scan(toks: &[Tok], m: &[usize], kotlin: bool, settings: bool, max_nesting: us
         kotlin,
         settings,
         held: holders(toks),
+        gates: Vec::new(),
+        known: cond::Known::of(&rule::View { toks, m, kotlin }),
         f: Facts {
             package,
             ..Facts::default()
@@ -4177,6 +4216,8 @@ struct Project {
     /// The convention scripts whose rows are the project's, in whatever way
     /// they are applied to it, nearest first.
     conventions: Vec<usize>,
+    /// Those of them that it need not have.
+    maybe: HashSet<usize>,
 }
 
 impl Project {
@@ -6474,6 +6515,7 @@ fn load<'a>(
             placed,
             others,
             conventions: Vec::new(),
+            maybe: HashSet::new(),
         });
     }
 
@@ -6553,7 +6595,8 @@ impl<'a> Judge<'a> {
                 });
                 let own = own && !given.is_idle(i, p.script, n, d);
                 let kept = matches!(given.kept(i, p.script, n, d), Kept::Sure);
-                if d.for_unknown || !(own || kept) {
+                let runs = g.runs(p.script, d, asked(p, p, d, own)) == Some(true);
+                if d.for_unknown || !runs || !(own || kept) {
                     away.insert((p.script, d.at));
                 }
             }
@@ -6922,6 +6965,8 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
     // The declarations that are noted as ones that a filter decides.
     let mut by_filter: HashSet<(usize, usize, String)> = HashSet::new();
     let given = &Reached::new(&g);
+    // The declarations behind a condition, and whether a project has one.
+    let mut behind: HashMap<(usize, usize), bool> = HashMap::new();
     // What is left of [`MAX_FAR`], and the scripts that are noted for it.
     let mut far = MAX_FAR;
     let mut full: HashSet<usize> = HashSet::new();
@@ -7072,6 +7117,20 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             let Some(from) = g.projects.get(whose) else {
                 continue;
             };
+            // `None`: a condition that is not read decides on it.
+            let runs = g.runs(k, d, asked(p, from, d, by.is_some()));
+            // A convention script that the project need not have.
+            let runs = match runs {
+                Some(true) if whose == i && p.maybe.contains(&k) => None,
+                runs => runs,
+            };
+            if !d.conds.is_empty() {
+                let some = behind.entry((k, d.at)).or_insert(false);
+                *some |= runs != Some(false);
+            }
+            if runs == Some(false) {
+                continue;
+            }
             let of_other = (k != p.script).then_some(k);
             let of = match (&d.names, by.is_some()) {
                 (Names::Script, _) => from,
@@ -7121,7 +7180,11 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                     g.interpret(of, a, scope, 0, &mut ns, &mut notes);
                 }
             }
-            let filtered = open || d.for_unknown;
+            let filtered = open || d.for_unknown || runs.is_none();
+            let by_what = match runs {
+                None => cond::BY_CONDITION,
+                Some(_) => BY_FILTER,
+            };
             for (n, _) in &mut ns {
                 if let (Notation::Coord { version, .. }, Some(rich)) = (&mut *n, &d.rich) {
                     *version = Some(match rich {
@@ -7143,14 +7206,14 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                     Notation::Coord {
                         version: Some(v), ..
                     } => {
-                        let why = format!("whether it is used here {BY_FILTER}");
+                        let why = format!("whether it is used here {by_what}");
                         v.reason.get_or_insert(why);
                     }
                     Notation::Coord { raw, .. } | Notation::Project { raw, .. } => {
                         if by_filter.insert((k, d.at, raw.clone())) {
                             notes.push((
                                 DiagCode::UnevaluatedExpression,
-                                format!("whether {raw} is used here {BY_FILTER}"),
+                                format!("whether {raw} is used here {by_what}"),
                             ));
                         }
                     }
@@ -7182,7 +7245,8 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 }
             };
             // What a filter decides is not settled for the artifact either.
-            let verdict = verdict.map(|v| match filtered {
+            let settled = |v: &Published| v.form != crate::model::PublishedForm::Unchecked;
+            let verdict = verdict.map(|v| match filtered && settled(&v) {
                 true => {
                     Published::unchecked(crate::model::published_why::CONVENTION_PLUGIN, Vec::new())
                 }
@@ -7204,6 +7268,31 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 Severity::Info,
                 DiagCode::UnevaluatedExpression,
                 crate::model::not_in_full::CODE.into(),
+            );
+        }
+    }
+
+    // What holds for no project that was found is not dropped without a word.
+    let mut none: Vec<(usize, usize)> = behind
+        .into_iter()
+        .filter_map(|(at, some)| (!some).then_some(at))
+        .collect();
+    none.sort_unstable();
+    for (k, first) in none {
+        let Some(sc) = g.scripts.get(k) else { continue };
+        let all = &sc.facts.deps;
+        let found = all.partition_point(|d| d.at < first);
+        if let Some(d) = all.get(found).filter(|d| d.at == first) {
+            let what = d.args.iter().map(|a| text_of(a)).collect::<Vec<_>>();
+            out.diag(
+                at(sc.file, d.line),
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                format!(
+                    "{} {} is behind a condition that holds for no project here",
+                    d.config,
+                    what.join(", ")
+                ),
             );
         }
     }
@@ -7261,6 +7350,15 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             d.locked_version = Some(v.to_string());
             out.dependency(d);
         }
+    }
+}
+
+/// The project that the conditions of `d` are asked for, when its row is one of
+/// `p`. `by`: `p` is one of those that it is for, and does not only keep it.
+fn asked<'g>(p: &'g Project, runs: &'g Project, d: &RawGradleDep, by: bool) -> cond::Asked<'g> {
+    cond::Asked {
+        row: Some(p).filter(|_| by || d.to.is_empty()),
+        runs,
     }
 }
 

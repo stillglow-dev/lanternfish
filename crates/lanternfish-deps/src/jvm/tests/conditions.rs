@@ -1,0 +1,486 @@
+//! Conditions around the declarations of a Gradle script: which project has the
+//! row, and which row is marked. What is wanted is what Gradle 8.14 says of the
+//! same build; `x` is a variable of which nothing is known.
+
+use super::blocks::{D, KD, build, groovy, kotlin, read, rows};
+use super::*;
+
+fn check(kotlin_script: bool, cases: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
+    for (root, want) in cases {
+        let of = match kotlin_script {
+            true => kotlin(&root.replace('D', KD)),
+            false => groovy(&root.replace('D', D)),
+        };
+        if of != *want {
+            wrong.push(format!("{root}: {of}, not {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The rows of `text` in the script of `:b`.
+fn of_b(text: &str) -> String {
+    let mut files = build(false, "", "", "");
+    files[4].1 = text.replace('D', D);
+    rows(&read(&files))
+}
+
+#[test]
+fn a_condition_on_a_project_gives_the_row_to_those_for_which_it_holds() {
+    let cases = [
+        ("subprojects { if (name == 'b') { D } }", "b"),
+        ("subprojects { if (name != 'b') { D } }", "a a/c"),
+        ("subprojects { if ('b' == name) { D } }", "b"),
+        ("subprojects { if (project.name == 'b') { D } }", "b"),
+        ("subprojects { if (it.name == 'b') { D } }", "b"),
+        ("subprojects { p -> if (p.name == 'b') { p.D } }", "b"),
+        ("subprojects { if (getName() == 'b') { D } }", "b"),
+        ("subprojects { if (project.getPath() == ':b') { D } }", "b"),
+        ("subprojects { if (path == ':a:c') { D } }", "a/c"),
+        ("subprojects { if (name.equals('b')) { D } }", "b"),
+        ("subprojects { if ('b'.equals(name)) { D } }", "b"),
+        ("subprojects { if (name in ['a', 'b']) { D } }", "a b"),
+        ("subprojects { if (!(name in ['a', 'b'])) { D } }", "a/c"),
+        (
+            "subprojects { if (['a', 'b'].contains(name)) { D } }",
+            "a b",
+        ),
+        ("subprojects { if (path.startsWith(':a')) { D } }", "a a/c"),
+        ("subprojects { if (path.endsWith('c')) { D } }", "a/c"),
+        ("subprojects { if (path.contains('a:')) { D } }", "a/c"),
+        (
+            "subprojects { if (name == 'a' || name == 'b') { D } }",
+            "a b",
+        ),
+        (
+            "subprojects { if (name != 'a' && name != 'b') { D } }",
+            "a/c",
+        ),
+        (
+            "subprojects { if (name == 'a' || name == 'c' && path == ':c') { D } }",
+            "a",
+        ),
+        ("subprojects { if (!(name == 'a')) { D } }", "a/c b"),
+        ("subprojects { if (!name.startsWith('a')) { D } }", "a/c b"),
+        ("subprojects { if (((name == 'a'))) { D } }", "a"),
+        (
+            "subprojects { if (rootProject.name == 'r') { D } }",
+            "a a/c b",
+        ),
+        ("allprojects { if (name == 'r') { D } }", "."),
+        ("allprojects { if (project == rootProject) { D } }", "."),
+        (
+            "allprojects { if (project != rootProject) { D } }",
+            "a a/c b",
+        ),
+        ("allprojects { if (it == project(':a')) { D } }", "a"),
+        // The rest of an `if`.
+        ("subprojects { if (name == 'b') { } else { D } }", "a a/c"),
+        (
+            "subprojects { if (name == 'b') { } else if (name == 'a') { D } else { } }",
+            "a",
+        ),
+        (
+            "subprojects { if (name == 'b') { } else if (name == 'a') { } else { D } }",
+            "a/c",
+        ),
+        ("subprojects { if (name == 'b')\n D\n}", "b"),
+        ("subprojects { if (name == 'b') D\n}", "b"),
+        (
+            "subprojects { if (name == 'b')\n println(1)\nelse\n D\n}",
+            "a a/c",
+        ),
+        (
+            "subprojects { if (name != 'b')\n if (name != 'a')\n println(1)\n else\n D\n}",
+            "a",
+        ),
+        ("subprojects { if (name == 'b') { }\n D\n}", "a a/c b"),
+        // Another one in it.
+        (
+            "subprojects { if (name != 'b') { if (name != 'a') { D } } }",
+            "a/c",
+        ),
+        (
+            "subprojects { dependencies { if (name == 'b') { implementation 'g:v:1' } } }",
+            "b",
+        ),
+        ("subprojects.each { p -> if (p.name == 'b') { p.D } }", "b"),
+        ("subprojects.each { if (it.name == 'b') { it.D } }", "b"),
+        (
+            "subprojects.each { p -> if (name == 'r') { p.D } }",
+            "a a/c b",
+        ),
+        ("for (p in subprojects) { if (p.name == 'b') { p.D } }", "b"),
+        (
+            "configure([project(':a'), project(':b')]) { if (name == 'b') { D } }",
+            "b",
+        ),
+        (
+            "subprojects { afterEvaluate { if (name == 'b') { D } } }",
+            "b",
+        ),
+        ("project(':a') { if (name == 'a') { D } }", "a"),
+        // That of the script itself.
+        ("if (name == 'r') { D }", "."),
+        ("if (path == ':') { D } else { }", "."),
+        ("if (true) { D }", "."),
+        ("if (name == 'x') { D }", ""),
+        ("if (false) { D }", ""),
+        ("subprojects { if (name == 'gone') { D } }", ""),
+    ];
+    check(false, &cases);
+}
+
+#[test]
+fn a_condition_of_a_kotlin_script_is_read_in_the_same_way() {
+    let cases = [
+        ("subprojects { if (name == \"b\") { D } }", "b"),
+        ("subprojects { if (this.name == \"b\") { D } }", "b"),
+        (
+            "subprojects { if (name !in listOf(\"a\", \"b\")) { D } }",
+            "a/c",
+        ),
+        (
+            "subprojects { if (name in setOf(\"a\", \"b\")) { D } }",
+            "a b",
+        ),
+        (
+            "subprojects { if (this != rootProject && name != \"b\") { D } }",
+            "a a/c",
+        ),
+        (
+            "subprojects.forEach { p -> if (p.path == \":b\") { p.D } }",
+            "b",
+        ),
+        (
+            "subprojects { when (name) { \"a\" -> D\n \"b\", \"c\" -> { } } }",
+            "a",
+        ),
+        (
+            "subprojects { when (name) { \"a\", \"c\" -> { D } } }",
+            "a a/c",
+        ),
+        (
+            "subprojects { when (name) { \"a\" -> { }\n else -> D } }",
+            "a/c b",
+        ),
+        (
+            "subprojects { when (name) { in listOf(\"a\", \"b\") -> { }\n else -> { D } } }",
+            "a/c",
+        ),
+        ("subprojects { when { name == \"a\" -> D } }", "a"),
+        (
+            "subprojects { when { name == \"a\" -> { }\n path == \":b\" -> { }\n else -> D } }",
+            "a/c",
+        ),
+        (
+            "subprojects { when (name) { is String -> D } }",
+            "a/c? a? b?",
+        ),
+        ("subprojects { when (x) { \"a\" -> D } }", "a/c? a? b?"),
+        (
+            "subprojects { if (name == \"b\") return@subprojects\n D }",
+            "a a/c",
+        ),
+        ("x?.let { D }", ".?"),
+        ("(x as String?)?.also { D }", ".?"),
+        ("x.let { D }", "."),
+        ("findProject(\":a\")?.let { D }", "."),
+        ("findProject(\":gone\")?.let { D }", ".?"),
+        ("findProject(\":a\")?.parent?.let { D }", ".?"),
+        ("findProject(x)?.let { D }", ".?"),
+        ("if (x ?: true) { D }", ".?"),
+    ];
+    check(true, &cases);
+}
+
+#[test]
+fn a_switch_is_read_with_what_falls_through() {
+    let cases = [
+        (
+            "subprojects { switch (name) { case 'a': D; break; case 'b': break } }",
+            "a",
+        ),
+        (
+            "subprojects { switch (name) {\ncase 'a':\ncase 'b':\nD\nbreak\n} }",
+            "a b",
+        ),
+        (
+            "subprojects { switch (name) {\ncase 'a':\nprintln(1)\ncase 'b':\nD\n} }",
+            "a b",
+        ),
+        (
+            "subprojects { switch (name) {\ncase 'a':\nbreak\ndefault:\nD\n} }",
+            "a/c b",
+        ),
+        (
+            "subprojects { switch (path) {\ncase [':a', ':b']:\nD\n} }",
+            "a b",
+        ),
+        (
+            "subprojects { switch (name) {\ncase x:\nD\n} }",
+            "a/c? a? b?",
+        ),
+        (
+            "subprojects { switch (name) {\ncase ~/a/:\nD\n} }",
+            "a/c? a? b?",
+        ),
+        // `default` in front of another one.
+        (
+            "subprojects { switch (name) {\ndefault:\nD\nbreak\ncase 'a':\nbreak\n} }",
+            "a/c? a? b?",
+        ),
+        (
+            "subprojects { switch (name) {\ncase 'a':\nif (x) break\ncase 'b':\nD\n} }",
+            "a? b?",
+        ),
+    ];
+    check(false, &cases);
+}
+
+#[test]
+fn a_return_decides_on_what_is_behind_it() {
+    let cases = [
+        ("subprojects { if (name == 'b') return\n D }", "a a/c"),
+        ("subprojects { if (name == 'b') { return }\n D }", "a a/c"),
+        ("subprojects { D\n if (name == 'b') return\n }", "a a/c b"),
+        (
+            "subprojects { if (name != 'b') { if (name != 'a') { return } }\n D }",
+            "a b",
+        ),
+        (
+            "subprojects { p -> if (p.name == 'b') return\n p.D }",
+            "a a/c",
+        ),
+        (
+            "for (p in subprojects) { if (p.name == 'b') continue\n p.D }",
+            "a a/c",
+        ),
+        (
+            "for (p in subprojects) { if (p.name == 'b') break\n p.D }",
+            "a/c? a? b?",
+        ),
+        ("subprojects { if (x) return\n D }", "a/c? a? b?"),
+        (
+            "subprojects { [1].each { if (it == 1) return }\n D }",
+            "a a/c b",
+        ),
+        ("if (x) return\n D", ".?"),
+        ("if (name == 'r') return\n D", ""),
+        ("if (x) { throw new Exception() }\n D", "."),
+        ("subprojects { if (name == 'b') { return }\n}\nD", "."),
+    ];
+    check(false, &cases);
+}
+
+/// Behind a condition that is not understood in full every project may have
+/// the row, and none has it for sure.
+#[test]
+fn what_a_condition_that_is_not_read_decides_is_marked() {
+    let cases = [
+        ("if (x) { D }", ".?"),
+        ("if (x) { } else { D }", ".?"),
+        ("if (x)\n D", ".?"),
+        ("while (x) { D }", ".?"),
+        ("try { f() } catch (Exception e) { D }", ".?"),
+        ("try { D } finally { }", "."),
+        ("x?.with { D }", ".?"),
+        ("x.y?.z.each { D }", ".?"),
+        ("x.each { D }", "."),
+        ("x.f(a?.b).each { D }", "."),
+        // The block runs later, when `p` is the last one.
+        (
+            "for (p in subprojects) { p.afterEvaluate { p.D } }",
+            "a/c? a? b?",
+        ),
+        ("if (name == 'r' && x) { D }", ".?"),
+        ("if (name == 'x' && x) { D }", ""),
+        ("if (name == 'r' || x) { D }", "."),
+        ("if (name == \"$x\") { D }", ".?"),
+        ("if (name =~ 'r') { D }", ".?"),
+        ("if (name.length() > 1) { D }", ".?"),
+        ("if (name.toUpperCase() == 'R') { D }", ".?"),
+        ("if (x ? true : name == 'r') { D }", ".?"),
+        ("if (x ? false : true || true) { D }", ".?"),
+        ("if (!name == 'r') { D }", ".?"),
+        ("if (it.name == 'r') { D }", ".?"),
+        ("if (version == 'r') { D }", ".?"),
+        ("if (plugins.hasPlugin('java')) { D }", ".?"),
+        ("if (project.hasProperty('x')) { D }", ".?"),
+        (
+            "subprojects { if (parent.name == 'r') { D } }",
+            "a/c? a? b?",
+        ),
+        // Another thing has the name.
+        ("def name = 'x'\nif (name == 'x') { D }", ".?"),
+        ("def f(String path) { }\nif (path == ':') { D }", ".?"),
+        ("subprojects.each { name -> if (name == 'b') { D } }", ".?"),
+        ("tasks.x { if (name == 'r') { D } }", ".?"),
+        ("things.each { if (it.name == 'r') { D } }", ".?"),
+        // It is not said which of the two loops the name is of.
+        (
+            "subprojects.each { p -> subprojects.each { q -> if (p.name == 'b') { q.D } } }",
+            "a/c? a? b?",
+        ),
+        (
+            "subprojects { if (name == 'b') { project(':a') { D } } }",
+            "a?",
+        ),
+        ("project(\":$x\") { if (name == 'b') { D } }", ".?"),
+    ];
+    check(false, &cases);
+}
+
+#[test]
+fn a_condition_counts_in_the_script_of_a_project() {
+    for (b, want) in [
+        ("if (name == 'b') { D }", "b"),
+        ("if (project.path == ':b') { D }", "b"),
+        ("if (name == 'a') { D }", ""),
+        ("if (x) { D }", "b?"),
+        (
+            "if (x) { dependencyManagement { imports { mavenBom 'g:v:1' } } }",
+            "b?",
+        ),
+    ] {
+        assert_eq!(of_b(b), want, "{b}");
+    }
+}
+
+/// A project whose name or path need not be the one that is read.
+#[test]
+fn a_condition_on_a_name_that_is_not_known_is_not_read() {
+    let of = |more: &str, root: &str| rows(&read(&build(false, more, &root.replace('D', D), "")));
+    let by_name = "subprojects { if (name == 'b') { D } }";
+    let by_path = "subprojects { if (path == ':b') { D } }";
+    let renamed = "project(':a').name = 'b'";
+    assert_eq!(of(renamed, by_name), "a b");
+    assert_eq!(of(renamed, by_path), "a/c? a? b?");
+    let any = "rootProject.children.each { it.name = x }";
+    assert_eq!(of(any, by_name), "a/c? a? b?");
+    assert_eq!(of(any, by_path), "a/c? a? b?");
+    // The name of the root is that of the folder of the checkout.
+    let mut files = build(false, "", &"if (name == 'r') { D }".replace('D', D), "");
+    files[0].1 = "include 'a', 'b', 'a:c'\n".into();
+    assert_eq!(rows(&read(&files)), ".?");
+}
+
+/// The row says why, and what holds for no project is not dropped without a
+/// word.
+#[test]
+fn a_condition_is_said_in_the_row_or_in_a_note() {
+    let of = |root: &str| read(&build(false, "", &root.replace('D', D), ""));
+    let notes = |out: &ParseOutput, what: &str| {
+        let all = out.diagnostics.iter();
+        all.filter(|d| d.message.contains(what)).count()
+    };
+    let out = of("if (x) { D }");
+    let row = out.dependencies.iter().find(|d| d.coordinate.name == "g:v");
+    assert!(row.is_some_and(|d| d.use_unknown && !d.constraint.as_ref().unwrap().parsed));
+    assert_eq!(notes(&out, "needs evaluation: a condition decides it"), 1);
+    let out = of("if (x) { dependencies { implementation project(':a') } }");
+    assert_eq!(notes(&out, "needs evaluation: a condition decides it"), 1);
+    let none = "is behind a condition that holds for no project here";
+    for (root, want) in [
+        ("subprojects { if (name == 'gone') { D } }", 1),
+        ("subprojects { if (name == 'b') { D } }", 0),
+        ("if (false) { D }", 1),
+        ("if (x) { D }", 0),
+    ] {
+        assert_eq!(notes(&of(root), none), want, "{root}");
+    }
+}
+
+/// No fact is served for a declaration that need not be there.
+#[test]
+fn a_build_fact_behind_a_condition_is_not_certain() {
+    for (root, want) in [
+        ("if (name == 'r') { D }", Some("1")),
+        ("if (name == 'b') { D }", None),
+        ("if (x) { D }", None),
+        ("if (x) { }\nD", Some("1")),
+        (
+            "allprojects.each { if (it.path == ':') { it.D } }",
+            Some("1"),
+        ),
+        ("allprojects.each { if (it.path != ':') { it.D } }", None),
+    ] {
+        let files = build(false, "", &root.replace('D', D), "");
+        let files = files.iter().map(|(p, t)| (&p[..], t.clone())).collect();
+        let of = crate::jvm::certain_tests::fact(&files, "build.gradle", "g:v");
+        assert_eq!(of.as_deref(), want, "{root}");
+    }
+}
+
+/// The rows of a convention script that is applied behind a condition.
+#[test]
+fn a_convention_script_behind_a_condition_is_one_of_its_projects() {
+    let of = |root: &str, b: &str, more: &str| {
+        let mut files = build(false, "", root, "");
+        files[4].1 = b.into();
+        let c = "buildSrc/src/main/groovy/c.gradle";
+        files.push((c.into(), D.into()));
+        files.push(("buildSrc/src/main/groovy/e.gradle".into(), more.into()));
+        rows(&read(&files))
+    };
+    let c = "apply plugin: 'c'";
+    for (root, b, more, want) in [
+        ("", c.to_string(), "", "b"),
+        ("", format!("if (x) {{ {c} }}"), "", "b?"),
+        ("", format!("if (name == 'b') {{ {c} }}"), "", "b"),
+        ("", format!("if (name == 'a') {{ {c} }}"), "", ""),
+        ("", format!("if (x) {{ {c} }}\n{c}"), "", "b"),
+        (
+            "",
+            "apply plugin: 'e'".into(),
+            "if (x) { apply plugin: 'c' }",
+            "b?",
+        ),
+        ("", "apply plugin: 'e'".into(), c, "b"),
+        (
+            "subprojects { if (name == 'b') { apply plugin: 'c' } }",
+            String::new(),
+            "",
+            "b",
+        ),
+        (
+            "subprojects { if (x) { apply plugin: 'c' } }",
+            String::new(),
+            "",
+            "a/c? a? b?",
+        ),
+        (
+            "configure(subprojects.findAll { q }) { apply plugin: 'c' }",
+            String::new(),
+            "",
+            "a/c? a? b?",
+        ),
+    ] {
+        assert_eq!(of(root, &b, more), want, "{root} {b} {more}");
+    }
+}
+
+/// Many conditions around one place, and long ones, are not read.
+#[test]
+fn a_condition_has_its_bounds() {
+    let nest = |n: usize, c: &str| {
+        let open = format!("if ({c}) {{ ").repeat(n);
+        format!("{open}{D}{}", " }".repeat(n))
+    };
+    assert_eq!(groovy(&nest(40, "name == 'r'")), ".");
+    assert_eq!(groovy(&nest(60, "name == 'r'")), ".?");
+    let long = |n: usize| vec!["name == 'r'"; n].join(" || ");
+    assert_eq!(groovy(&format!("if ({}) {{ {D} }}", long(20))), ".");
+    assert_eq!(groovy(&format!("if ({}) {{ {D} }}", long(200))), ".?");
+    // The work grows with the size of the script.
+    let steps = |n: usize| {
+        let chain = "if (name == 'a') { } else ".repeat(n);
+        let text = format!("subprojects {{ {chain} {{ {D} }} }}");
+        crate::work::steps_of(|| {
+            groovy(&text);
+        })
+    };
+    let (one, four) = (steps(200), steps(800));
+    assert!(four < 6 * one, "{one} {four}");
+}
