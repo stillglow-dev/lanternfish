@@ -18,6 +18,7 @@
 pub(crate) mod gradle;
 mod gradle_published;
 pub(crate) mod gradle_rules;
+pub(crate) mod gradle_scripts;
 mod maven;
 pub(crate) mod toml;
 pub(crate) mod xml;

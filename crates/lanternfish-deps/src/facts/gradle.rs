@@ -28,7 +28,7 @@
 //! (a nested corpus parent or import is an unknown nested source).
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::maven::MavenCorpus;
 use super::{
@@ -36,14 +36,15 @@ use super::{
     SourceKind, ValueKind, select,
 };
 use crate::jvm::gradle::{
-    Kind, NO_MATCH, ScriptKind, Tok, alias_key, call_args, config_scope, lex, lock_scope, matching,
-    property_lines, script_kind, split_commas,
+    self as scripts, Kind, NO_MATCH, Pin, Pins, Said, ScriptKind, Tok, Val, alias_key, call_args,
+    config_scope, lex, lock_scope, matching, property_lines, script_kind, split_commas,
 };
-use crate::jvm::gradle_rules::{Paths, Rich, Rule, closure_rules, conditions, ways};
+use crate::jvm::gradle_rules::{Classpath, Paths, Rich, Rule, closure_rules, conditions, ways};
+use crate::jvm::gradle_scripts::{concatenated, each_dependency, of_a_map, vars};
 use crate::jvm::{join, toml};
 use crate::model::{Ecosystem, Scope, SnapshotId};
-use crate::parser::{Limits, SourceFile, basename, dirname};
-use crate::version::{Scheme, Version};
+use crate::parser::{Limits, ParseInput, SourceFile, basename, dirname};
+use crate::version::{Scheme, Version, WAYS};
 
 /// Most facts per module from platforms and lock-only entries.
 pub const MAX_GRADLE_FACTS: usize = 8192;
@@ -365,6 +366,11 @@ pub struct GradleSnapshot {
     pub kotlin: Vec<Text>,
     /// Convention / script plugins present (paths).
     pub plugin_scripts: Vec<String>,
+    /// What all scripts of a build say together, by the path of the build
+    /// script they say it for.
+    said: BTreeMap<String, Said>,
+    /// The blob of each script that is not a build script, by path.
+    blobs: HashMap<String, String>,
 }
 
 /// Whether the Gradle facts pass reads `path`.
@@ -399,7 +405,10 @@ impl GradleSnapshot {
             locks: Vec::new(),
             kotlin: Vec::new(),
             plugin_scripts: Vec::new(),
+            said: BTreeMap::new(),
+            blobs: HashMap::new(),
         };
+        let mut texts: Vec<(&SourceFile, &str)> = Vec::new();
         for f in files {
             if !wants(&f.path) {
                 continue;
@@ -408,6 +417,9 @@ impl GradleSnapshot {
                 continue;
             };
             let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+            if !f.path.ends_with(".lockfile") {
+                texts.push((f, text));
+            }
             let t = Text {
                 path: f.path.clone(),
                 blob_oid: f.blob_oid.clone(),
@@ -437,11 +449,26 @@ impl GradleSnapshot {
                         s.settings.push(t);
                     }
                     Some(ScriptKind::Convention | ScriptKind::ScriptPlugin) => {
-                        s.plugin_scripts.push(f.path.clone())
+                        s.plugin_scripts.push(f.path.clone());
+                        s.blobs.insert(f.path.clone(), f.blob_oid.clone());
                     }
                     None => {}
                 }
             }
+        }
+        s.said = scripts::said(
+            &texts,
+            &ParseInput {
+                snapshot,
+                files,
+                unread: &[],
+                gitlinks: &[],
+                superproject_url: "",
+                limits,
+            },
+        );
+        for t in s.scripts.iter().chain(&s.settings) {
+            s.blobs.insert(t.path.clone(), t.blob_oid.clone());
         }
         s.scripts.sort_by(|a, b| a.path.cmp(&b.path));
         s.roots.sort();
@@ -487,7 +514,12 @@ impl GradleSnapshot {
     ) -> ModuleFacts {
         let root = self.root_of(&script.path);
         let dir = dirname(&script.path).to_string();
-        let env = Env::new(self, &root, &dir, limits);
+        let nothing = Said::default();
+        let said = self.said.get(&script.path).unwrap_or(&nothing);
+        let env = Env {
+            said: Some(said),
+            ..Env::new(self, &root, &dir, limits)
+        };
         let mut reasons: BTreeSet<String> = BTreeSet::new();
         let mut inputs: BTreeSet<(String, String, String, String)> = BTreeSet::new();
         let snap = &self.snapshot;
@@ -509,6 +541,11 @@ impl GradleSnapshot {
         }
         let parsed = scan(script, &env, self, limits);
         reasons.extend(parsed.reasons.iter().cloned());
+        for (path, _) in said.pins.all.iter().filter_map(|pin| pin.at.as_ref()) {
+            if let Some(blob) = self.blobs.get(path) {
+                input(&mut inputs, path, blob);
+            }
+        }
         // Cross-project configuration in a script of this build's root or of
         // an ancestor project (an intermediate `subprojects {}` /
         // `allprojects {}`) lands on projects the facts do not attribute it
@@ -586,8 +623,10 @@ impl GradleSnapshot {
                 self.cite(&l.path, None, &l.blob_oid),
             )
         });
-        let force_seq = (!parsed.forces.is_empty())
-            .then(|| push_local(&mut sources, SourceKind::SelfModule, script_cite.clone()));
+        let on_the_project = |pin: &&Pin| pin.on.as_ref() != Some(&Paths::buildscript());
+        let forces = said.pins.all.iter().any(|pin| on_the_project(&pin));
+        let force_seq =
+            forces.then(|| push_local(&mut sources, SourceKind::SelfModule, script_cite.clone()));
         let self_seq = push_local(&mut sources, SourceKind::SelfModule, script_cite.clone());
 
         // candidates by (name) for the self source, from declarations and
@@ -597,6 +636,10 @@ impl GradleSnapshot {
         let mut self_cands: BTreeMap<String, Vec<(Paths, bool, Candidate)>> = BTreeMap::new();
         let mut self_versions: BTreeMap<String, Vec<(ValueKind, String)>> = BTreeMap::new();
         let mut bare: BTreeSet<String> = BTreeSet::new();
+        // The classpaths that the declarations of a package are for, by scope.
+        let mut declarations: BTreeMap<String, usize> = BTreeMap::new();
+        let mut meant: BTreeMap<(String, Scope), Vec<Classpath>> = BTreeMap::new();
+        let mut paths: HashMap<(&str, bool), Paths> = HashMap::new();
         let mut platforms: Vec<&Decl> = Vec::new();
         for d in &parsed.decls {
             if d.platform.is_some() {
@@ -622,6 +665,17 @@ impl GradleSnapshot {
                 candidates: Vec::new(),
                 notes: Vec::new(),
             });
+            let on = paths
+                .entry((&d.config, d.buildscript))
+                .or_insert_with(|| (said.configurations).paths(&d.config, d.buildscript, None))
+                .clone();
+            let of = meant.entry((d.name.clone(), d.scope)).or_default();
+            for one in on.meant_by(d.scope) {
+                if !of.contains(&one) {
+                    of.push(one);
+                }
+            }
+            *declarations.entry(d.name.clone()).or_default() += usize::from(!d.constraint);
             if d.version.is_none() && !d.constraint && !d.sometimes {
                 bare.insert(d.name.clone());
             }
@@ -659,7 +713,6 @@ impl GradleSnapshot {
                         .or_default()
                         .push((kind, val.clone()));
                 }
-                let on = Paths::of(&d.config, d.scope == Scope::Build, None);
                 self_cands
                     .entry(d.name.clone())
                     .or_default()
@@ -987,8 +1040,12 @@ impl GradleSnapshot {
 
         // Managed facts: platform entries and force rules.
         let mut managed: BTreeSet<String> = platform_cands.keys().cloned().collect();
-        for fr in &parsed.forces {
-            if let (Some(g), Some(a)) = (&fr.group, &fr.name) {
+        for pin in said.pins.all.iter().filter(on_the_project) {
+            let own = pin
+                .at
+                .as_ref()
+                .is_some_and(|(path, _)| *path == script.path);
+            if let (Some(g), Some(a), true) = (&pin.group, &pin.name, own && !pin.sometimes) {
                 managed.insert(format!("{g}:{a}"));
             }
         }
@@ -1151,35 +1208,69 @@ impl GradleSnapshot {
                 continue;
             }
             // Force.
+            let mut targets = meant.remove(&(name.clone(), *scope)).unwrap_or_default();
+            let always_meant = match scope {
+                Scope::Test => &[Classpath::TEST_COMPILE, Classpath::TEST_RUNTIME][..],
+                _ if targets.is_empty() => &[Classpath::COMPILE, Classpath::RUNTIME],
+                _ => &[],
+            };
+            for one in always_meant {
+                if !targets.contains(one) {
+                    targets.push(one.clone());
+                }
+            }
+            let stated = match role {
+                Role::Managed => &[][..],
+                _ => self_cands.get(name).map_or(&[][..], Vec::as_slice),
+            };
+            // What another script declares may be all there is.
+            let own_script = declarations.get(name).copied().unwrap_or(0);
+            let all_scripts = said
+                .stated
+                .get(name)
+                .map_or(0, |all| all.iter().filter(|s| s.dependency).count());
+            let open = bare.contains(name) || all_scripts > own_script;
+            let own = settle(stated, &targets, open);
             if let Some(seq) = force_seq {
-                for fr in &parsed.forces {
-                    if fr.matches(name) {
-                        let mut both = slots(Candidate {
-                            slot: Slot::Declared,
-                            rank: seq,
-                            tie: 0,
-                            value: Some(fr.version.clone()),
-                            kind: ValueKind::Exact,
-                            source: "force".into(),
-                            reason: None,
-                            hops: vec![Hop::new(
-                                "force",
-                                self.cite(&script.path, Some(fr.line), &script.blob_oid),
-                            )],
-                            needs: Vec::new(),
-                            scope: None,
-                        });
-                        cands.append(&mut both);
-                    }
+                let forced = forced(&said.pins, name, &targets, |lowest| {
+                    // Whatever is taken is at least what is declared.
+                    !platform_cands.contains_key(name)
+                        && !own.is_empty()
+                        && (own.iter()).all(|c| is_at_least(lowest, c.value.as_deref()))
+                        || (own.iter()).all(|c| {
+                            c.kind == ValueKind::Exact && c.value.as_deref() == Some(lowest)
+                        }) && !own.is_empty()
+                });
+                let candidate = |value: Option<String>, pin: &Pin| Candidate {
+                    slot: Slot::Declared,
+                    rank: seq,
+                    tie: 0,
+                    kind: match value {
+                        Some(_) => ValueKind::Exact,
+                        None => ValueKind::Unresolved,
+                    },
+                    reason: value.is_none().then(|| CONDITIONAL.to_string()),
+                    value,
+                    source: "force".into(),
+                    hops: (pin.at.iter())
+                        .filter_map(|(path, line)| {
+                            let blob = self.blobs.get(path)?;
+                            Some(Hop::new("force", self.cite(path, Some(*line), blob)))
+                        })
+                        .collect(),
+                    needs: Vec::new(),
+                    scope: None,
+                };
+                match forced {
+                    Forced::No => {}
+                    Forced::To(version, pin) => cands.extend(slots(candidate(Some(version), pin))),
+                    Forced::Open(pin) => cands.extend(slots(candidate(None, pin))),
                 }
             }
             // Self (declarations and constraints of the script); not on a
             // managed fact, for the same reason as the lock.
-            if *role != Role::Managed {
-                let stated = self_cands.get(name).map_or(&[][..], Vec::as_slice);
-                for c in settle(stated, *scope, bare.contains(name)) {
-                    cands.extend(slots(c));
-                }
+            for c in own {
+                cands.extend(slots(c));
             }
             for c in platform_cands.get(name).into_iter().flatten() {
                 cands.extend(slots(c.clone()));
@@ -1319,55 +1410,127 @@ fn platform_value(v: &VersionInfo, enforced: bool) -> (Option<String>, ValueKind
     }
 }
 
-/// Most pairs of declarations of one package that are compared.
-const MAX_COMPARED: usize = 4096;
+/// What the forced versions of a build come to for one package.
+enum Forced<'a> {
+    No,
+    To(String, &'a Pin),
+    /// One of several, or one that is not known.
+    Open(&'a Pin),
+}
 
-/// What the declarations of a package come to for a dependency of `scope`.
-/// Of those under a condition, or for a part of its classpaths, one that
-/// changes nothing goes, and any other is not known. `bare`: a declaration
-/// without a version always holds.
-fn settle(stated: &[(Paths, bool, Candidate)], scope: Scope, bare: bool) -> Vec<Candidate> {
-    let of = |wanted: bool| {
-        (stated.iter())
-            .filter_map(|(on, sometimes, c)| {
-                let counts = on.counts_for(scope);
-                let always = counts == Some(true) && !sometimes;
-                (counts != Some(false) && always == wanted).then(|| c.clone())
-            })
-            .collect::<Vec<Candidate>>()
-    };
-    let (mut always, sometimes) = (of(true), of(false));
-    let bound = |c: &Candidate| {
-        let text = c.value.as_deref()?.strip_prefix(">=")?;
-        Version::read(Scheme::Gradle, text)
-    };
-    let covers = |c: &Candidate, other: &Candidate| {
-        let same = (&c.value, c.kind) == (&other.value, other.kind);
-        let below = || {
-            matches!(
-                bound(other)?.wins_over(&bound(c)?)?,
-                Ordering::Less | Ordering::Equal
-            )
-            .then_some(())
+/// Whether the version text `lowest` is at or above the bound `>=1.4`.
+fn is_at_least(lowest: &str, bound: Option<&str>) -> bool {
+    let read = |v| Version::read(Scheme::Gradle, v);
+    let bound = bound.and_then(|b| read(b.strip_prefix(">=")?));
+    let order = read(lowest).zip(bound).and_then(|(v, b)| v.wins_over(&b));
+    matches!(order, Some(Ordering::Greater | Ordering::Equal))
+}
+
+/// What `pins` come to for `name` in the classpaths `targets`. One that may
+/// not hold counts for nothing where `harmless` says so of its version.
+fn forced<'a>(
+    pins: &'a Pins,
+    name: &str,
+    targets: &[Classpath],
+    harmless: impl Fn(&str) -> bool,
+) -> Forced<'a> {
+    let mut to: Option<(&str, &Pin)> = None;
+    let mut open: Vec<(&str, &Pin)> = Vec::new();
+    for pin in pins.of(name) {
+        let on = |one: &Classpath| match &pin.on {
+            Some(on) => on.has(one),
+            None => Some(!one.is_of_the_build_script()),
         };
-        c.kind != ValueKind::Unresolved && (same || below().is_some())
-    };
-    // One of them has to hold when none always does.
-    let alike = always.is_empty()
-        && !bare
-        && sometimes
-            .iter()
-            .all(|c| Some((&c.value, c.kind)) == sometimes.first().map(|f| (&f.value, f.kind)));
-    if alike {
+        let has: Vec<Option<bool>> = targets.iter().map(on).collect();
+        if has.iter().all(|h| *h == Some(false)) {
+            continue;
+        }
+        let always = !pin.sometimes && has.iter().all(|h| *h == Some(true));
+        for text in pin.raw.split(WAYS) {
+            let version = text.strip_prefix("force=").unwrap_or("?");
+            let readable = Version::read(Scheme::Gradle, version).is_some();
+            match to {
+                _ if !readable => return Forced::Open(pin),
+                None if always && !pin.raw.contains(WAYS) => to = Some((version, pin)),
+                _ => open.push((version, pin)),
+            }
+        }
+    }
+    match to {
+        Some((version, pin)) => match open.iter().find(|(other, _)| *other != version) {
+            Some((_, other)) => Forced::Open(other),
+            None => Forced::To(version.to_string(), pin),
+        },
+        None => match open.iter().find(|(version, _)| !harmless(version)) {
+            Some((_, pin)) => Forced::Open(pin),
+            None => Forced::No,
+        },
+    }
+}
+
+/// What the declarations of a package come to in the classpaths `targets`.
+/// Whatever is said beside a version that always counts can raise it, or
+/// makes the build fail, and never lowers it. Where nothing always counts, one
+/// of the others has to: it is the lowest of them or more. `bare`: a
+/// declaration without a version always holds.
+fn settle(
+    stated: &[(Paths, bool, Candidate)],
+    targets: &[Classpath],
+    bare: bool,
+) -> Vec<Candidate> {
+    let (mut always, mut sometimes) = (Vec::new(), Vec::new());
+    for (on, conditional, c) in stated {
+        let has: Vec<Option<bool>> = targets.iter().map(|one| on.has(one)).collect();
+        if has.iter().all(|h| *h == Some(false)) {
+            continue;
+        }
+        let holds = !conditional && has.iter().all(|h| *h == Some(true));
+        let into = if holds { &mut always } else { &mut sometimes };
+        into.push(c.clone());
+    }
+    let known = |c: &Candidate| c.kind != ValueKind::Unresolved;
+    if always.iter().any(known) {
+        always.retain(known);
+        return always;
+    }
+    if !always.is_empty() || bare {
+        always.extend(sometimes.into_iter().map(unsettled));
+        return always;
+    }
+    let said = |c: &Candidate| (c.value.clone(), c.kind);
+    if sometimes
+        .iter()
+        .all(|c| Some(said(c)) == sometimes.first().map(said))
+    {
         return sometimes;
     }
-    let compared = always.len().saturating_mul(sometimes.len()) <= MAX_COMPARED;
-    let open: Vec<Candidate> = (sometimes.into_iter())
-        .filter(|c| !compared || !always.iter().any(|a| covers(a, c)))
-        .map(unsettled)
-        .collect();
-    always.extend(open);
-    always
+    let bound = |c: &Candidate| {
+        let text = c.value.as_deref()?;
+        let text = match (c.kind, text.strip_prefix(">=")) {
+            (_, Some(least)) => least,
+            (ValueKind::Exact, None) => text,
+            _ => return None,
+        };
+        Some((Version::read(Scheme::Gradle, text)?, format!(">={text}")))
+    };
+    let mut lowest: Option<(Version, String, &Candidate)> = None;
+    for c in &sometimes {
+        let Some((version, text)) = bound(c) else {
+            return sometimes.into_iter().map(unsettled).collect();
+        };
+        let order = lowest.as_ref().map(|(v, _, _)| version.wins_over(v));
+        match order {
+            Some(None) => return sometimes.into_iter().map(unsettled).collect(),
+            Some(Some(Ordering::Greater | Ordering::Equal)) => {}
+            None | Some(Some(Ordering::Less)) => lowest = Some((version, text, c)),
+        }
+    }
+    let least = lowest.map(|(_, text, c)| Candidate {
+        value: Some(text),
+        kind: ValueKind::Range,
+        ..c.clone()
+    });
+    least.into_iter().collect()
 }
 
 /// The candidate of a statement that may not hold.
@@ -1400,6 +1563,8 @@ struct Env<'s> {
     consts: HashMap<String, (String, Cite)>,
     snapshot: &'s SnapshotId,
     max_depth: usize,
+    /// What the other scripts of the build say.
+    said: Option<&'s Said>,
 }
 
 impl<'s> Env<'s> {
@@ -1446,6 +1611,7 @@ impl<'s> Env<'s> {
             consts,
             snapshot: &s.snapshot,
             max_depth: limits.max_indirection,
+            said: None,
         }
     }
 
@@ -1569,6 +1735,8 @@ struct Decl {
     /// A version-less `kotlin("x")` (agent-tools §5.3): its default comes
     /// from `coreLibrariesVersion` or the Kotlin Gradle plugin version.
     kotlin_default: bool,
+    /// In the `buildscript` block.
+    buildscript: bool,
     /// Whether a condition decides if it is declared.
     sometimes: bool,
     /// Whether that is still to be noted.
@@ -1585,26 +1753,9 @@ struct KotlinVersion {
     hops: Vec<Hop>,
 }
 
-/// A `force` / literal `eachDependency` rule.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Force {
-    group: Option<String>,
-    name: Option<String>,
-    version: String,
-    line: u32,
-}
-
-impl Force {
-    fn matches(&self, coord: &str) -> bool {
-        let (g, a) = coord.split_once(':').unwrap_or((coord, ""));
-        self.group.as_deref().is_none_or(|x| x == g) && self.name.as_deref().is_none_or(|x| x == a)
-    }
-}
-
 #[derive(Debug, Default)]
 struct Scanned {
     decls: Vec<Decl>,
-    forces: Vec<Force>,
     reasons: BTreeSet<String>,
     cross_project: bool,
     applied_plugins: Vec<String>,
@@ -1637,6 +1788,11 @@ const NOT_CONFIG: &[&str] = &[
     "for",
     "while",
     "when",
+    "switch",
+    "case",
+    "default",
+    "break",
+    "continue",
     "return",
     "throw",
     "try",
@@ -1681,6 +1837,8 @@ struct Scanner<'a> {
     env: &'a Env<'a>,
     script: &'a Text,
     vars: HashMap<String, (String, u32)>,
+    /// Variables that can have more than one value, or one that is computed.
+    open: HashSet<String>,
     out: Scanned,
     kotlin: bool,
 }
@@ -1696,6 +1854,7 @@ fn scan(script: &Text, env: &Env<'_>, _s: &GradleSnapshot, limits: &Limits) -> S
         env,
         script,
         vars: HashMap::new(),
+        open: HashSet::new(),
         out: Scanned::default(),
         kotlin,
     };
@@ -1728,76 +1887,26 @@ impl Scanner<'_> {
         self.m.get(i).copied().filter(|c| *c != NO_MATCH && *c > i)
     }
 
-    /// `val|var|def x [: T] = "lit"`, `ext.x = "lit"`, `ext["x"] = "lit"`,
-    /// `extra["x"] = "lit"`, and `x = "lit"` inside `ext { }`.
+    /// The variables that have one value whatever a condition decides.
     fn collect_vars(&mut self) {
-        let mut ext_close: Option<usize> = None;
-        for i in 0..self.toks.len() {
-            let Some(t) = self.toks.get(i) else {
-                break;
-            };
-            if ext_close.is_some_and(|c| i > c) {
-                ext_close = None;
-            }
-            if (t.is_id("ext") || t.is_id("extra")) && self.tok(i + 1).is_some_and(|x| x.is_p('{'))
-            {
-                ext_close = self.close(i + 1);
-                continue;
-            }
-            let lit_at = |k: usize| -> Option<(String, u32)> {
-                let v = self.toks.get(k)?;
-                (v.kind == Kind::Str).then(|| (v.text.clone(), v.line))
-            };
-            if t.is_id("val") || t.is_id("var") || t.is_id("def") {
-                let Some(n) = self.tok(i + 1).filter(|n| n.kind == Kind::Ident) else {
-                    continue;
-                };
-                let mut k = i + 2;
-                if self.tok(k).is_some_and(|x| x.is_p(':')) {
-                    k += 2;
+        let found = vars(&self.toks, &self.m, &self.sometimes).own;
+        for (name, values) in &found {
+            let any = name.split_once('.').map(|(map, _)| format!("{map}.*"));
+            let sure = values.certain && any.is_none_or(|any| !found.contains_key(&any));
+            let text = values
+                .only()
+                .filter(|_| sure)
+                .and_then(|(val, line)| match val {
+                    Val::Lit { text, .. } => Some((text.clone(), *line)),
+                    Val::Ref(name) => Some((format!("${{{name}}}"), *line)),
+                    Val::Computed(_) => None,
+                });
+            match text {
+                Some(text) => {
+                    self.vars.insert(name.clone(), text);
                 }
-                if self.tok(k).is_some_and(|x| x.is_p('='))
-                    && !self.tok(k + 1).is_some_and(|x| x.is_p('='))
-                {
-                    if let Some(v) = lit_at(k + 1) {
-                        self.vars.insert(n.text.clone(), v);
-                    }
-                }
-                continue;
-            }
-            if (t.is_id("ext") || t.is_id("extra")) && self.tok(i + 1).is_some_and(|x| x.is_p('.'))
-            {
-                if let (Some(n), Some(eq)) = (self.tok(i + 2), self.tok(i + 3)) {
-                    if n.kind == Kind::Ident && eq.is_p('=') {
-                        if let Some(v) = lit_at(i + 4) {
-                            self.vars.insert(n.text.clone(), v);
-                        }
-                    }
-                }
-                continue;
-            }
-            if (t.is_id("ext") || t.is_id("extra")) && self.tok(i + 1).is_some_and(|x| x.is_p('['))
-            {
-                if let (Some(n), Some(cl), Some(eq)) =
-                    (self.tok(i + 2), self.tok(i + 3), self.tok(i + 4))
-                {
-                    if n.kind == Kind::Str && cl.is_p(']') && eq.is_p('=') {
-                        if let Some(v) = lit_at(i + 5) {
-                            self.vars.insert(n.text.clone(), v);
-                        }
-                    }
-                }
-                continue;
-            }
-            if ext_close.is_some() && t.kind == Kind::Ident {
-                let prev_ok = i == 0
-                    || self
-                        .tok(i - 1)
-                        .is_some_and(|p| p.is_p('{') || p.line < t.line || p.is_p(';'));
-                if prev_ok && self.tok(i + 1).is_some_and(|x| x.is_p('=')) {
-                    if let Some(v) = lit_at(i + 2) {
-                        self.vars.insert(t.text.clone(), v);
-                    }
+                None => {
+                    self.open.insert(name.clone());
                 }
             }
         }
@@ -1845,7 +1954,7 @@ impl Scanner<'_> {
                         i = j + 1;
                         continue;
                     };
-                    self.block(&name, &chain, j + 2, close, ctx, depth, t.line);
+                    self.block(&name, &chain, j + 2, close, ctx, depth);
                     i = close + 1;
                 }
                 Some(n) if n.is_p('(') => {
@@ -1862,7 +1971,7 @@ impl Scanner<'_> {
                         let args = call_args(&self.toks, &self.m, j)
                             .map(|a| a.0)
                             .unwrap_or_default();
-                        self.force(&args, ctx, t.line, i);
+                        self.force(&args, ctx, i);
                     } else if ctx.deps && i == j && !NOT_CONFIG.contains(&name.as_str()) {
                         let args = call_args(&self.toks, &self.m, j)
                             .map(|a| a.0)
@@ -1880,7 +1989,7 @@ impl Scanner<'_> {
                             self.walk(a, b, ctx, depth + 1);
                         }
                     } else if let Some((a, b)) = closure {
-                        self.block(&name, &chain, a, b, ctx, depth, t.line);
+                        self.block(&name, &chain, a, b, ctx, depth);
                     }
                     i = after;
                 }
@@ -1893,7 +2002,7 @@ impl Scanner<'_> {
                     // `resolutionStrategy.force "g:a:v"`.
                     if name == "force" && (ctx.resolution || chain.contains("resolutionStrategy")) {
                         let (args, end) = call_args(&self.toks, &self.m, j).unwrap_or_default();
-                        self.force(&args, ctx, t.line, i);
+                        self.force(&args, ctx, i);
                         i = end.max(j + 1);
                     } else if ctx.deps && i == j && !NOT_CONFIG.contains(&name.as_str()) {
                         let (args, end) = call_args(&self.toks, &self.m, j).unwrap_or_default();
@@ -1919,16 +2028,7 @@ impl Scanner<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn block(
-        &mut self,
-        name: &str,
-        chain: &str,
-        a: usize,
-        b: usize,
-        ctx: Ctx,
-        depth: usize,
-        line: u32,
-    ) {
+    fn block(&mut self, name: &str, chain: &str, a: usize, b: usize, ctx: Ctx, depth: usize) {
         let mut c = ctx;
         let each = matches!(name, "all" | "configureEach" | "each" | "forEach");
         c.all |= each && (ctx.configurations || chain == format!("configurations.{name}"));
@@ -1942,10 +2042,10 @@ impl Scanner<'_> {
             "buildscript" => c.buildscript = true,
             "resolutionStrategy" => c.resolution = true,
             "eachDependency" => {
-                self.each_dependency(a, b, c.all, line);
+                self.each_dependency(a, b, c.all);
                 return;
             }
-            "allprojects" | "subprojects" | "configure" => {
+            "allprojects" | "subprojects" | "configure" | "project" => {
                 let body: Vec<&Tok> = self
                     .toks
                     .get(a..b)
@@ -1981,135 +2081,29 @@ impl Scanner<'_> {
         self.sometimes.get(i).copied().unwrap_or(true)
     }
 
-    fn force(&mut self, args: &[Vec<Tok>], ctx: Ctx, line: u32, i: usize) {
-        // It decides only where it always holds.
-        if self.is_sometimes(i) || !ctx.all {
+    /// A forced version decides only where it always holds: any other is a
+    /// module reason.
+    fn force(&mut self, args: &[Vec<Tok>], ctx: Ctx, i: usize) {
+        let known = |a: &Vec<Tok>| {
+            let text = self.literal(a).and_then(|s| s.value);
+            text.is_some_and(|t| t.split(':').count() == 3)
+        };
+        if self.is_sometimes(i) || !ctx.all || !args.iter().all(known) {
             self.out.reasons.insert("computed_config".into());
-            return;
-        }
-        for a in args {
-            let Some(s) = self.literal(a) else {
-                self.out.reasons.insert("computed_config".into());
-                continue;
-            };
-            let parts: Vec<&str> = s.value.as_deref().unwrap_or("").split(':').collect();
-            if let [g, n, v] = parts.as_slice() {
-                self.out.forces.push(Force {
-                    group: Some((*g).to_string()),
-                    name: Some((*n).to_string()),
-                    version: (*v).to_string(),
-                    line,
-                });
-            } else {
-                self.out.reasons.insert("computed_config".into());
-            }
         }
     }
 
     /// `eachDependency { if (<literal predicate>) useVersion("v") }`. Any
     /// other shape is a module reason (`computed_config`).
-    fn each_dependency(&mut self, a: usize, b: usize, all: bool, _line: u32) {
-        let mut found = false;
-        let mut k = a;
-        while k < b {
-            let Some(t) = self.tok(k) else {
-                break;
-            };
-            if t.is_id("useVersion") {
-                found = true;
-                let line = t.line;
-                let v = self
-                    .tok(k + 2)
-                    .filter(|x| x.kind == Kind::Str && !x.text.contains('$'))
-                    .map(|x| x.text.clone())
-                    .or_else(|| {
-                        self.tok(k + 1)
-                            .filter(|x| x.kind == Kind::Str && !x.text.contains('$'))
-                            .map(|x| x.text.clone())
-                    });
-                // The nearest `if (...)` before it, within the block.
-                let mut cond: Option<(usize, usize)> = None;
-                let mut q = k;
-                while q > a {
-                    q -= 1;
-                    if self.tok(q).is_some_and(|x| x.is_id("if"))
-                        && self.tok(q + 1).is_some_and(|x| x.is_p('('))
-                    {
-                        // A rule inside another condition may not hold.
-                        let holds = all && !self.is_sometimes(q);
-                        if let Some(c) = self.close(q + 1).filter(|_| holds) {
-                            if c < k {
-                                cond = Some((q + 2, c));
-                            }
-                        }
-                        break;
-                    }
-                }
-                let pred = cond.and_then(|(x, y)| self.predicate(x, y));
-                match (v, pred) {
-                    (Some(v), Some((g, n))) if g.is_some() || n.is_some() => {
-                        self.out.forces.push(Force {
-                            group: g,
-                            name: n,
-                            version: v,
-                            line,
-                        });
-                    }
-                    _ => {
-                        self.out.reasons.insert("computed_config".into());
-                    }
-                }
-            }
-            k += 1;
-        }
-        if !found {
+    fn each_dependency(&mut self, a: usize, b: usize, all: bool) {
+        let rules = each_dependency(&self.toks, &self.m, a, b);
+        let known = rules.is_some_and(|rules| {
+            !rules.is_empty()
+                && (rules.iter()).all(|r| !r.partly && self.literal(&r.version).is_some())
+        });
+        if !known || !all || self.is_sometimes(a) {
             self.out.reasons.insert("computed_config".into());
         }
-    }
-
-    /// `requested.group == "g" && requested.name == "a"` (any receiver
-    /// before `requested`). `None` for anything else.
-    fn predicate(&self, a: usize, b: usize) -> Option<(Option<String>, Option<String>)> {
-        let toks = self.toks.get(a..b)?;
-        let mut g = None;
-        let mut n = None;
-        // Split on `&&`.
-        let mut terms: Vec<Vec<&Tok>> = vec![Vec::new()];
-        let mut k = 0;
-        while let Some(t) = toks.get(k) {
-            if t.is_p('&') && toks.get(k + 1).is_some_and(|x| x.is_p('&')) {
-                terms.push(Vec::new());
-                k += 2;
-                continue;
-            }
-            if let Some(last) = terms.last_mut() {
-                last.push(t);
-            }
-            k += 1;
-        }
-        for term in terms {
-            let eq = term.windows(2).position(|w| {
-                w.first().is_some_and(|x| x.is_p('=')) && w.get(1).is_some_and(|x| x.is_p('='))
-            })?;
-            let lhs: String = term.get(..eq)?.iter().map(|t| t.text.as_str()).collect();
-            let rhs = term.get(eq + 2..)?;
-            let [lit] = rhs else {
-                return None;
-            };
-            if lit.kind != Kind::Str || lit.text.contains('$') {
-                return None;
-            }
-            let field = lhs
-                .rsplit("requested.")
-                .next()
-                .filter(|_| lhs.contains("requested."))?;
-            match field {
-                "group" | "module.group" => g = Some(lit.text.clone()),
-                "name" | "module.name" => n = Some(lit.text.clone()),
-                _ => return None,
-            }
-        }
-        Some((g, n))
     }
 
     /// A string argument with templates expanded.
@@ -2213,13 +2207,33 @@ impl Scanner<'_> {
             .trim_end_matches("!!")
             .trim();
         // property("x") / project.property("x") / extra["x"] / findProperty("x")
-        let key: String = if let Some(q) = e.find(['"', '\'']) {
+        let named = ["roperty", "extra", "ext", "properties"]
+            .iter()
+            .any(|k| e.contains(k));
+        let key: String = if let Some(entry) = of_a_map(e) {
+            entry
+        } else if let Some(q) = e.find(['"', '\'']) {
+            if !named {
+                return None;
+            }
             let rest = e.get(q + 1..)?;
             let end = rest.find(['"', '\''])?;
             rest.get(..end)?.to_string()
         } else {
             e.strip_prefix("project.").unwrap_or(e).to_string()
         };
+        // What another script may have given another value.
+        let said = self.env.said;
+        let inherits = !self.vars.contains_key(&key);
+        let any = key.split_once('.').map(|(map, _)| format!("{map}.*"));
+        if any.is_some_and(|any| self.open.contains(&any))
+            || self.open.contains(&key)
+            || said.is_some_and(|s| {
+                s.elsewhere.contains(&key) || (inherits && s.inherited.contains(&key))
+            })
+        {
+            return None;
+        }
         if let Some((v, line)) = self.vars.get(&key) {
             let (x, mut h, bad) = self.expand(v, true, depth + 1);
             if bad.is_some() {
@@ -2300,6 +2314,7 @@ impl Scanner<'_> {
                 match target {
                     Some(t) => self.out.decls.push(Decl {
                         sometimes: false,
+                        buildscript: ctx.buildscript,
                         new: true,
                         name: match &t {
                             PlatformTarget::Project(p) => format!("project{p}"),
@@ -2329,6 +2344,7 @@ impl Scanner<'_> {
             let v = self.with_closure(v, closure);
             self.out.decls.push(Decl {
                 sometimes: false,
+                buildscript: ctx.buildscript,
                 new: true,
                 name,
                 config: config.to_string(),
@@ -2355,6 +2371,7 @@ impl Scanner<'_> {
             let v = self.with_closure(v, closure);
             self.out.decls.push(Decl {
                 sometimes: false,
+                buildscript: ctx.buildscript,
                 new: true,
                 name,
                 config: config.to_string(),
@@ -2723,6 +2740,10 @@ impl Scanner<'_> {
         let Some(first) = args.first() else {
             return Vec::new();
         };
+        // `"g:a:" + v`
+        if let Some(text) = concatenated(first) {
+            return self.notation(&[vec![text]]);
+        }
         // "g:a:v"
         if let [t] = first.as_slice() {
             if t.kind == Kind::Str {

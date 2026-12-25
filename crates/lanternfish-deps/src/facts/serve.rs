@@ -1662,6 +1662,10 @@ mod tests {
             ),
             (
                 "constraints { implementation('org.acme:a') { version { reject '1.6' } } }",
+                "outside",
+            ),
+            (
+                "constraints { implementation('org.acme:a') { version { reject x } } }",
                 "unknown",
             ),
             ("api('org.acme:a:1.5!!')", "outside"),

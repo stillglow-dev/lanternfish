@@ -8,7 +8,8 @@
 
 use std::collections::BTreeSet;
 
-use super::gradle::{Kind, NO_MATCH, Tok, logical_end, matching};
+use super::gradle::{Kind, NO_MATCH, Tok, call_args, logical_end, matching};
+use super::gradle_scripts::{Extends, chain_start, is_kept};
 use crate::model::Scope;
 use crate::version::{Together, WAYS};
 
@@ -28,25 +29,28 @@ const BRANCHES: &[&str] = &[
     "withId",
     "withPlugin",
     "withType",
+    "doFirst",
+    "doLast",
 ];
 
 /// For each token, whether a condition decides if it is run: it is in the
 /// block or the statement of a branch, or behind a `return`.
 pub(crate) fn conditions(toks: &[Tok], m: &[usize]) -> Vec<bool> {
     let mut out = vec![false; toks.len()];
-    // For each open block, whether it is a branch, and whether something in
-    // it may already have left it.
-    let mut open: Vec<(bool, bool)> = vec![(false, false)];
+    // For each open block, whether it is a branch, whether something in it may
+    // already have left it, and whether that leaves the block around it too.
+    let mut open: Vec<(bool, bool, bool)> = vec![(false, false, false)];
     let mut until = 0;
     for (i, t) in toks.iter().enumerate() {
         if t.is_p('{') {
-            let sometimes = open.last().is_some_and(|(b, r)| *b || *r) || i < until;
-            open.push((sometimes || is_branch(toks, m, i), false));
+            let sometimes = open.last().is_some_and(|(b, r, _)| *b || *r) || i < until;
+            let branch = sometimes || is_branch(toks, m, i);
+            open.push((branch, false, is_statement(toks, m, i)));
         } else if t.is_p('}') {
             if open.len() > 1 {
                 let ended = open.pop();
                 // To leave a branch is to leave what it is in.
-                if let (Some((true, true)), Some(outer)) = (ended, open.last_mut()) {
+                if let (Some((true, true, true)), Some(outer)) = (ended, open.last_mut()) {
                     outer.1 = true;
                 }
             }
@@ -56,7 +60,7 @@ pub(crate) fn conditions(toks: &[Tok], m: &[usize]) -> Vec<bool> {
             }
         }
         // `if (x) strictly("1.5")`: a branch without a block.
-        let head_ends = t.is_id("else") || (t.is_p(')') && is_branch(toks, m, i + 1));
+        let head_ends = t.is_id("else") || (t.is_p(')') && is_head(toks, m, i));
         let next = toks.get(i + 1);
         if head_ends && i + 1 >= until && next.is_some_and(|n| !n.is_p('{') && !n.is_id("if")) {
             until = logical_end(toks, m, i + 1, false);
@@ -66,29 +70,65 @@ pub(crate) fn conditions(toks: &[Tok], m: &[usize]) -> Vec<bool> {
             .and_then(|k| toks.get(k))
             .is_some_and(|p| ['?', '&', '|', ':'].iter().any(|c| p.is_p(*c)));
         if let Some(o) = out.get_mut(i) {
-            *o = i < until || by_operator || open.last().is_some_and(|(b, r)| *b || *r);
+            *o = i < until || by_operator || open.last().is_some_and(|(b, r, _)| *b || *r);
         }
     }
     out
 }
 
-/// Whether the block that opens at `open` is that of a branch: `if (x) {`,
-/// `else {`, and `x -> {` of a `when`.
+/// Whether the `)` at `end` ends the head of a branch, whose statement may
+/// have no block.
+fn is_head(toks: &[Tok], m: &[usize], end: usize) -> bool {
+    let open = m.get(end).copied().filter(|o| *o != NO_MATCH);
+    let callee = open.and_then(|o| toks.get(o.checked_sub(1)?));
+    callee.is_some_and(|t| t.is_id("if") || t.is_id("for") || t.is_id("while"))
+}
+
+/// Whether the block that opens at `open` is that of a statement, and no
+/// closure or function, which a `return` leaves alone.
+fn is_statement(toks: &[Tok], m: &[usize], open: usize) -> bool {
+    const STATEMENTS: &[&str] = &[
+        "if", "else", "when", "switch", "for", "while", "try", "catch",
+    ];
+    let Some(last) = open.checked_sub(1) else {
+        return false;
+    };
+    let name = match toks.get(last) {
+        Some(t) if t.is_p('>') => return true,
+        Some(t) if t.is_p(')') => (m.get(last).copied())
+            .filter(|o| *o != NO_MATCH)
+            .and_then(|o| o.checked_sub(1)),
+        _ => Some(last),
+    };
+    name.and_then(|k| toks.get(k))
+        .is_some_and(|t| STATEMENTS.contains(&t.text.as_str()))
+}
+
+/// Whether the block that opens at `open` may not run: `if (x) {`, `else {`,
+/// `x -> {` of a `when`, `x?.run {`, `x && f {`, and the body of a function or
+/// a closure that is only kept.
 fn is_branch(toks: &[Tok], m: &[usize], open: usize) -> bool {
     let Some(last) = open.checked_sub(1) else {
         return false;
     };
     let callee = match toks.get(last) {
-        Some(t) if t.is_p('>') => return true,
+        Some(t) if t.is_p('>') || t.is_p('=') => return true,
         Some(t) if t.is_p(')') => match m.get(last) {
             Some(&o) if o != NO_MATCH => o.checked_sub(1),
             _ => None,
         },
         _ => Some(last),
     };
-    callee
-        .and_then(|k| toks.get(k))
-        .is_some_and(|t| t.kind == Kind::Ident && BRANCHES.contains(&t.text.as_str()))
+    let named = callee.and_then(|k| toks.get(k).map(|t| (k, t)));
+    let Some((k, name)) = named.filter(|(_, t)| t.kind == Kind::Ident) else {
+        return false;
+    };
+    if BRANCHES.contains(&name.text.as_str()) || is_kept(toks, m, open) {
+        return true;
+    }
+    let (start, safe) = chain_start(toks, m, k);
+    let before = start.checked_sub(1).and_then(|k| toks.get(k));
+    safe || before.is_some_and(|p| ['?', '&', '|', ':'].iter().any(|c| p.is_p(*c)))
 }
 
 /// One call of a closure that has to do with the version.
@@ -121,7 +161,8 @@ pub(crate) fn closure_rules(toks: &[Tok]) -> Vec<Rule> {
     if !toks.iter().any(|t| key(t).is_some()) {
         return Vec::new();
     }
-    let sometimes = conditions(toks, &matching(toks));
+    let m = &matching(toks)[..];
+    let sometimes = conditions(toks, m);
     let mut out = Vec::new();
     for (i, t) in toks.iter().enumerate() {
         let Some(key) = key(t) else {
@@ -140,6 +181,7 @@ pub(crate) fn closure_rules(toks: &[Tok]) -> Vec<Rule> {
             })
         };
         let known = match (key, value.filter(|v| alone(v))) {
+            ("reject", _) => rejected(toks, m, i).unwrap_or_else(|| "?".to_string()),
             ("force", Some(v)) if v.is_id("false") || v.is_id("true") => v.text.clone(),
             ("force", _) => "?".to_string(),
             (_, Some(v)) if v.kind == Kind::Str && !v.text.contains('$') => v.text.clone(),
@@ -156,6 +198,27 @@ pub(crate) fn closure_rules(toks: &[Tok]) -> Vec<Rule> {
         });
     }
     out
+}
+
+/// The versions of `reject("1.6", "1.7")` as `1.6,1.7`, and `+` for
+/// `rejectAll()`. `None`: they are not all literals.
+fn rejected(toks: &[Tok], m: &[usize], i: usize) -> Option<String> {
+    let name = toks.get(i)?;
+    let (args, end) = call_args(toks, m, i)?;
+    // `reject("1.6").also { ... }` is no more than that either.
+    let ends = toks
+        .get(end)
+        .is_none_or(|t| t.line > name.line || [')', '}', ';', ','].iter().any(|c| t.is_p(*c)));
+    if name.is_id("rejectAll") {
+        return (args.is_empty() && ends).then(|| "+".to_string());
+    }
+    let texts: Option<Vec<&str>> = (args.iter())
+        .map(|a| match &a[..] {
+            [t] if t.kind == Kind::Str && !t.text.contains(['$', ',']) => Some(&t.text[..]),
+            _ => None,
+        })
+        .collect();
+    texts.filter(|t| !t.is_empty() && ends).map(|t| t.join(","))
 }
 
 /// The version of one declaration, as its rules leave it.
@@ -304,89 +367,297 @@ pub(crate) fn ways(own: Option<&str>, rules: &[Rule]) -> Option<Vec<Rich>> {
     Some(all)
 }
 
-/// The classpaths of a project that a configuration is part of. Those of the
-/// Java plugins are known; what any other configuration is part of is not.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Paths {
-    Known(u8),
-    Other(String),
+/// The classpaths that a configuration is a part of: those of the Java
+/// plugins, and by name those of the build's own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Paths {
+    known: u16,
+    /// Those it may be a part of.
+    maybe: u16,
+    /// Those that have it through the test fixtures of the project, beside
+    /// what they say themselves.
+    through: u16,
+    named: Vec<String>,
+    /// Whether any other may have it too, but that of the build script.
+    open: bool,
 }
 
-const COMPILE: u8 = 1;
-const RUNTIME: u8 = 2;
-const TEST_COMPILE: u8 = 4;
-const TEST_RUNTIME: u8 = 8;
-const PROCESSOR: u8 = 16;
-const BUILDSCRIPT: u8 = 32;
+/// One classpath.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Classpath {
+    Known(u16),
+    /// By name, and whether a plugin may make it a part of others.
+    Named(String, bool),
+}
 
-impl Paths {
-    /// `place` names the source set of a `dependencies` block that is not the
-    /// project's own.
-    pub(crate) fn of(config: &str, buildscript: bool, place: Option<&str>) -> Paths {
-        if buildscript {
-            return Paths::Known(BUILDSCRIPT);
-        }
-        if let Some(place) = place {
-            return Paths::Other(format!("{place}.{config}"));
-        }
-        Paths::Known(match config {
-            "api" | "implementation" | "compile" => COMPILE | RUNTIME | TEST_COMPILE | TEST_RUNTIME,
-            "compileOnly" | "compileOnlyApi" => COMPILE,
-            "runtimeOnly" | "runtime" => RUNTIME | TEST_RUNTIME,
-            "testImplementation" | "testCompile" => TEST_COMPILE | TEST_RUNTIME,
-            "testCompileOnly" => TEST_COMPILE,
-            "testRuntimeOnly" | "testRuntime" => TEST_RUNTIME,
-            "annotationProcessor" => PROCESSOR,
-            other => return Paths::Other(other.to_string()),
-        })
+impl Classpath {
+    pub(crate) const COMPILE: Classpath = Classpath::Known(COMPILE);
+    pub(crate) const RUNTIME: Classpath = Classpath::Known(RUNTIME);
+    pub(crate) const TEST_COMPILE: Classpath = Classpath::Known(TEST_COMPILE);
+    pub(crate) const TEST_RUNTIME: Classpath = Classpath::Known(TEST_RUNTIME);
+
+    pub(crate) fn is_of_the_build_script(&self) -> bool {
+        *self == Classpath::Known(BUILDSCRIPT)
+    }
+}
+
+const COMPILE: u16 = 1;
+const RUNTIME: u16 = 2;
+const TEST_COMPILE: u16 = 4;
+const TEST_RUNTIME: u16 = 8;
+const PROCESSOR: u16 = 16;
+const TEST_PROCESSOR: u16 = 32;
+const BUILDSCRIPT: u16 = 64;
+const FIXTURES_COMPILE: u16 = 128;
+const FIXTURES_RUNTIME: u16 = 256;
+
+/// The classpaths of a configuration that a Java plugin makes: those it is a
+/// part of, and those that have it through the project's own artifacts.
+fn of_java(config: &str) -> Option<(u16, u16)> {
+    const MAIN: u16 = COMPILE | RUNTIME | TEST_COMPILE | TEST_RUNTIME;
+    const FIXTURES: u16 = FIXTURES_COMPILE | FIXTURES_RUNTIME;
+    const TESTS: u16 = TEST_COMPILE | TEST_RUNTIME;
+    Some(match config {
+        "api" | "implementation" | "compile" => (MAIN, FIXTURES),
+        "compileOnly" => (COMPILE, 0),
+        "compileOnlyApi" => (COMPILE, FIXTURES),
+        "runtimeOnly" | "runtime" => (RUNTIME | TEST_RUNTIME, FIXTURES_RUNTIME),
+        "testImplementation" | "testCompile" => (TESTS, 0),
+        "testCompileOnly" | "testCompileClasspath" => (TEST_COMPILE, 0),
+        "testRuntimeOnly" | "testRuntime" | "testRuntimeClasspath" => (TEST_RUNTIME, 0),
+        "annotationProcessor" => (PROCESSOR, 0),
+        "testAnnotationProcessor" => (TEST_PROCESSOR, 0),
+        "compileClasspath" => (COMPILE, 0),
+        "runtimeClasspath" => (RUNTIME, 0),
+        "testFixturesApi" => (FIXTURES, TESTS),
+        "testFixturesImplementation" => (FIXTURES, TEST_RUNTIME),
+        "testFixturesCompileOnly" | "testFixturesCompileClasspath" => (FIXTURES_COMPILE, 0),
+        "testFixturesCompileOnlyApi" => (FIXTURES_COMPILE, TEST_COMPILE),
+        "testFixturesRuntimeOnly" => (FIXTURES_RUNTIME, TEST_RUNTIME),
+        "testFixturesRuntimeClasspath" => (FIXTURES_RUNTIME, 0),
+        _ => return None,
+    })
+}
+
+/// Configurations that stand for themselves: those of tools.
+fn is_of_a_tool(config: &str) -> bool {
+    const TOOLS: &[&str] = &[
+        "checkstyle",
+        "pmd",
+        "codenarc",
+        "spotbugs",
+        "ktlint",
+        "detektPlugins",
+    ];
+    let named = |prefix: &str| {
+        (config.strip_prefix(prefix))
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_lowercase()))
+    };
+    TOOLS.contains(&config) || named("kapt") || named("ksp") || named("jacoco")
+}
+
+/// Which configuration is a part of which, for one project.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Configurations {
+    of: Extends,
+}
+
+/// Most steps from one configuration to those that extend it.
+const MAX_EXTENDS: usize = 64;
+
+impl Configurations {
+    /// Add what a script says. Beside what a script of the project itself
+    /// says, nothing is certain.
+    pub(crate) fn add(&mut self, more: &Extends, certain: bool) {
+        let pairs =
+            (more.pairs.iter()).map(|(a, b, some)| (a.clone(), b.clone(), *some || !certain));
+        self.of.pairs.extend(pairs);
+        self.of.made.extend(more.made.iter().cloned());
+        self.of.sets.extend(more.sets.iter().cloned());
+        self.of.unread |= more.unread;
     }
 
-    /// Whether what is declared for `self` counts in all classpaths that a
-    /// dependency of `scope` is for; `None`: in some of them.
-    pub(crate) fn counts_for(&self, scope: Scope) -> Option<bool> {
+    /// The classpaths of the source set that `config` belongs to.
+    fn of_a_set(&self, config: &str) -> Option<Vec<String>> {
+        const PARTS: &[(&str, bool, bool)] = &[
+            ("Implementation", true, true),
+            ("CompileOnlyApi", true, false),
+            ("CompileOnly", true, false),
+            ("RuntimeOnly", false, true),
+            ("CompileClasspath", true, false),
+            ("RuntimeClasspath", false, true),
+            ("AnnotationProcessor", false, false),
+            ("Api", true, true),
+        ];
+        let (set, compile, runtime) = PARTS
+            .iter()
+            .find_map(|(part, c, r)| Some((config.strip_suffix(part)?, *c, *r)))?;
+        if !self.of.sets.contains(set) {
+            return None;
+        }
+        let mut out = Vec::new();
+        if compile {
+            out.push(format!("{set}CompileClasspath"));
+        }
+        if runtime {
+            out.push(format!("{set}RuntimeClasspath"));
+        }
+        if out.is_empty() {
+            out.push(config.to_string());
+        }
+        Some(out)
+    }
+
+    fn alone(&self, config: &str) -> Paths {
+        if let Some((known, maybe)) = of_java(config) {
+            let through = config.starts_with("testFixtures");
+            return Paths {
+                known,
+                maybe,
+                through: if through { maybe } else { 0 },
+                ..Paths::default()
+            };
+        }
+        if let Some(named) = self.of_a_set(config) {
+            return Paths {
+                named,
+                ..Paths::default()
+            };
+        }
+        Paths {
+            named: vec![config.to_string()],
+            open: !self.of.made.contains(config) && !is_of_a_tool(config),
+            ..Paths::default()
+        }
+    }
+
+    /// The classpaths that have what is declared for `config`. `place` names
+    /// the source set of a `dependencies` block that is not the project's own.
+    pub(crate) fn paths(&self, config: &str, buildscript: bool, place: Option<&str>) -> Paths {
+        if buildscript {
+            return Paths::buildscript();
+        }
+        if let Some(place) = place {
+            return Paths {
+                named: vec![format!("{place}.{config}")],
+                open: true,
+                ..Paths::default()
+            };
+        }
+        let mut out = self.alone(config);
+        out.open |= self.of.unread;
+        // Those that extend it, and those that extend them.
+        let mut seen = vec![(config.to_string(), true)];
+        let mut next = 0;
+        while let Some((sup, certain)) = seen.get(next).cloned() {
+            next += 1;
+            for (sub, of, sometimes) in &self.of.pairs {
+                let certain = certain && !sometimes;
+                let known = |(name, c): &(String, bool)| name == sub && (*c || !certain);
+                if *of != sup || seen.iter().any(known) {
+                    continue;
+                }
+                if seen.len() == MAX_EXTENDS {
+                    out.open = true;
+                    return out;
+                }
+                seen.push((sub.clone(), certain));
+                let more = self.alone(sub);
+                out.maybe |= more.maybe;
+                out.through |= more.through;
+                if certain {
+                    out.known |= more.known;
+                    out.named.extend(more.named);
+                    out.open |= more.open;
+                } else {
+                    out.maybe |= more.known;
+                    out.open |= more.open || !more.named.is_empty();
+                }
+            }
+        }
+        out.named.sort();
+        out.named.dedup();
+        out
+    }
+
+    /// The classpath of the name, for a rule that is for one configuration
+    /// only. It says nothing of those that extend it.
+    pub(crate) fn only(&self, config: &str) -> Paths {
+        let known = if config.ends_with("Classpath") || config.ends_with("nnotationProcessor") {
+            of_java(config).map_or(0, |(known, _)| known)
+        } else {
+            0
+        };
+        Paths {
+            known,
+            named: vec![config.to_string()],
+            ..Paths::default()
+        }
+    }
+}
+
+impl Paths {
+    pub(crate) fn buildscript() -> Paths {
+        Paths {
+            known: BUILDSCRIPT,
+            ..Paths::default()
+        }
+    }
+
+    /// The classpaths that a dependency of `scope` declared for `self` is
+    /// meant for.
+    pub(crate) fn meant_by(&self, scope: Scope) -> Vec<Classpath> {
+        const TESTS: u16 = TEST_COMPILE | TEST_RUNTIME | FIXTURES_COMPILE | FIXTURES_RUNTIME;
         let of = match scope {
             Scope::Compile => COMPILE | RUNTIME,
             Scope::Provided => COMPILE,
             Scope::Runtime => RUNTIME,
-            Scope::Test => TEST_COMPILE | TEST_RUNTIME,
-            _ => return Some(true),
+            Scope::Test => TESTS,
+            Scope::Build => PROCESSOR | TEST_PROCESSOR | BUILDSCRIPT,
+            _ => 0,
         };
-        match self {
-            Paths::Known(set) if set & of == of => Some(true),
-            Paths::Known(set) if set & of == 0 => Some(false),
-            Paths::Known(_) => None,
-            Paths::Other(_) => Some(true),
-        }
+        let own = |c: &Classpath| match c {
+            Classpath::Known(bit) => of == 0 || of & bit != 0,
+            Classpath::Named(..) => true,
+        };
+        self.each().into_iter().filter(own).collect()
     }
 
     /// Each classpath of its own.
-    fn each(&self) -> Vec<Paths> {
-        match self {
-            Paths::Known(set) => (0..8)
-                .map(|bit| 1 << bit)
-                .filter(|bit| set & bit != 0)
-                .map(Paths::Known)
-                .collect(),
-            other => vec![other.clone()],
-        }
+    pub(crate) fn each(&self) -> Vec<Classpath> {
+        let known = (0..16)
+            .map(|bit| 1 << bit)
+            .filter(|bit| (self.known | self.through) & bit != 0)
+            .map(Classpath::Known);
+        let named = self
+            .named
+            .iter()
+            .map(|name| Classpath::Named(name.clone(), self.open));
+        known.chain(named).collect()
     }
 
     /// Whether what is declared for `self` is in the classpath `one`; `None`
     /// where that is not known.
-    fn has(&self, one: &Paths) -> Option<bool> {
-        match (self, one) {
-            (Paths::Known(set), Paths::Known(bit)) => Some(set & bit != 0),
-            // The build script has a world of its own.
-            (Paths::Known(BUILDSCRIPT), _) | (_, Paths::Known(BUILDSCRIPT)) => Some(false),
-            (Paths::Other(a), Paths::Other(b)) if a == b => Some(true),
-            _ => None,
+    pub(crate) fn has(&self, one: &Classpath) -> Option<bool> {
+        let (certain, possible) = match one {
+            Classpath::Known(BUILDSCRIPT) => (self.known & BUILDSCRIPT != 0, false),
+            Classpath::Known(bit) => (self.known & bit != 0, self.maybe & bit != 0 || self.open),
+            Classpath::Named(name, open) => (
+                self.named.contains(name),
+                (self.open || *open) && self.known & BUILDSCRIPT == 0,
+            ),
+        };
+        match (certain, possible) {
+            (true, _) => Some(true),
+            (false, true) => None,
+            (false, false) => Some(false),
         }
     }
 }
 
 /// What one statement of a build says of the version of a package.
-#[derive(Debug, Clone)]
-pub(super) struct Stated {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stated {
     /// `None`: no version.
     pub raw: Option<String>,
     /// `None`: everywhere but in the build script.
@@ -397,10 +668,16 @@ pub(super) struct Stated {
 }
 
 impl Stated {
-    fn has(&self, one: &Paths) -> Option<bool> {
+    /// Whether it can be what brings the package into the classpath `one`.
+    fn may_bring(&self, one: &Classpath) -> bool {
+        let through = |on: &Paths| matches!(one, Classpath::Known(bit) if on.through & bit != 0);
+        self.has(one) == Some(true) || self.on.as_ref().is_some_and(through)
+    }
+
+    pub(crate) fn has(&self, one: &Classpath) -> Option<bool> {
         match &self.on {
             Some(on) => on.has(one),
-            None => Some(*one != Paths::Known(BUILDSCRIPT)),
+            None => Some(*one != Classpath::Known(BUILDSCRIPT)),
         }
     }
 }
@@ -430,7 +707,7 @@ pub(super) fn together(stated: &[Stated]) -> Option<Vec<Together>> {
         }
         distinct.push(s);
     }
-    let mut paths: Vec<Paths> = Vec::new();
+    let mut paths: Vec<Classpath> = Vec::new();
     for s in distinct.iter().filter(|s| s.dependency) {
         for one in s.on.iter().flat_map(Paths::each) {
             if !paths.contains(&one) {
@@ -449,7 +726,7 @@ pub(super) fn together(stated: &[Stated]) -> Option<Vec<Together>> {
         let first: Vec<Option<&Stated>> = if brought {
             vec![None]
         } else {
-            let alone = |s: &&&Stated| s.dependency && s.has(one) == Some(true);
+            let alone = |s: &&&Stated| s.dependency && s.may_bring(one);
             distinct.iter().filter(alone).map(|s| Some(*s)).collect()
         };
         for first in first {
