@@ -446,6 +446,22 @@ bash "$GATE" --plan HEAD >&- 2>"$TMP/out"
 check "a plan that cannot be printed: --plan fails" 1 $? "$(cat "$TMP/out")" "the plan could not be printed"
 git checkout -q main
 
+# A change to a crate runs the tests of all that depend on it, however far away.
+git checkout -q -b chain main
+for c in low mid top apart; do
+  mkdir -p "crates/toy-$c/src" && : >"crates/toy-$c/src/lib.rs"
+  printf '[package]\nname = "toy-%s"\nversion = "0.0.0"\nedition = "2021"\n[dependencies]\n' "$c" >"crates/toy-$c/Cargo.toml"
+done
+echo 'toy-low = { path = "../toy-low" }' >>crates/toy-mid/Cargo.toml
+echo 'toy-mid = { path = "../toy-mid" }' >>crates/toy-top/Cargo.toml
+git add . && git commit -q -m chain
+git checkout -q -b link
+echo "// l" >crates/toy-low/src/l.rs
+git add . && git commit -q -m link
+out="$(LF_GATE_BASE=chain plan)"
+has "a change to a crate tests what depends on it, directly or not" "$out" "^  tests: -p lanternfish-daemon -p toy-low -p toy-mid -p toy-top$"
+git checkout -q main
+
 # The Linux tier is advised for sync code (R57), and only in --plan.
 git checkout -q -b sync main
 echo "// s" >crates/lanternfish-daemon/src/sync.rs
@@ -692,6 +708,17 @@ TOML
     echo "ok   and does not count as the day's full gate"
   else
     echo "FAIL a stale-ok full pass refreshed last-full"
+    FAILS=$((FAILS + 1))
+  fi
+
+  # A full pass against another base than main.
+  git branch -q -f elsewhere main
+  LF_GATE_BASE=elsewhere run --full main
+  check "a full gate against another base passes and names it" 0 "$rc" "$out" "^GATE PASS .*; base elsewhere@"
+  if cmp -s "$LF_GATE_DIR/last-full" "$LF_GATE_DIR/last-full.kept"; then
+    echo "ok   and does not count as the day's full gate"
+  else
+    echo "FAIL a full pass against another base refreshed last-full"
     FAILS=$((FAILS + 1))
   fi
 

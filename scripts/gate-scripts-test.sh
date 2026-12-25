@@ -235,7 +235,8 @@ SH
 sed 's/c: out/d: out/; s/echo c >>/echo d >>/' scripts/c-test.sh >scripts/d-test.sh
 sed 's/c: out/e: out/; s/echo c >>/: >"$REC\/e.started"; echo e >>/' scripts/c-test.sh >scripts/e-test.sh
 # A step's toy: a process with children of each kind, however deep.
-echo '[ "$MODE" != tty ] || cat /dev/tty || exit
+echo 'echo "${GIT_ATTR_NOSYSTEM:-}" >"$REC/paths.attr"
+[ "$MODE" != tty ] || cat /dev/tty || exit
 [ "${DEEP_IN:-}" != paths ] || python3 -I "$TMP/deep.py"' >scripts/check-no-local-paths.sh
 git add . && git commit -q -m base
 export TMP
@@ -337,6 +338,7 @@ cargo() {
       [ -z "$(command cat)" ] || { echo "clippy: reads what the gate was given to read"; return 1; }
       command env >"$REC/step.env"
       declare -F >"$REC/step.functions"
+      [ "$MODE" != moves ] || command git branch -q -f main other
       [ "$MODE" != where ] || (cd "$(command git rev-parse --git-common-dir)" && pwd -P) >"$REC/repository"
       # What a step can do to the tree; its working directory is the worktree.
       case "$MODE" in
@@ -875,6 +877,16 @@ PY
   gate where
   truth "... a worktree of the same clone is no other clone" "$([ "$rc" = 0 ] && ! grep -q 'made anew' <<<"$out"; echo $?)" "$out"
   cd "$TMP/repo" || exit 1
+  truth "the path check does not go by the machine's git attributes" "$([ "$(cat "$REC/paths.attr")" = 1 ]; echo $?)"
+
+  # ---- main moves while the gate runs
+  git checkout -q -b other main && git commit -q --allow-empty -m "another lane"
+  git checkout -q -b mine main && git commit -q --allow-empty -m "this lane"
+  gate moves
+  git branch -q -f main "$head"
+  truth "main moves on during the run: the verdict says so" \
+    "$([ "$rc" = 0 ] && grep -q "^GATE PASS .*; main moved to $(git rev-parse --short other) during the run: merge main and gate again\]" <<<"$out"; echo $?)" "$out"
+  git checkout -q main
   truth "(all of one commit)" "$([ "$(git rev-parse HEAD)" = "$head" ]; echo $?)"
   for v in 08 -1 day; do
     LF_GATE_FULL_EVERY_H=$v gate pass
