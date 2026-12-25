@@ -13931,6 +13931,65 @@ n = "2"
         }
     }
 
+    /// The same for the tools of a program for the browser, which .NET 6 is the
+    /// first to have in the list.
+    #[test]
+    fn an_own_package_of_tools_for_the_browser_is_for_an_older_framework_too() {
+        const PACK: &str = "microsoft.net.sdk.webassembly.pack - ?";
+        const RUN: &str = "microsoft.netcore.app.runtime.mono.browser-wasm - ?";
+        const FIVE: &str = "microsoft.netcore.app.runtime.browser-wasm - ?";
+        const WASM: &str = "Microsoft.NET.Sdk.BlazorWebAssembly";
+        for (sdk, tfm, own, want) in [
+            (WASM, "net5.0", "Include", &[PACK, FIVE][..]),
+            (
+                "Microsoft.NET.Sdk.WebAssembly",
+                "net5.0",
+                "Include",
+                &[PACK, FIVE],
+            ),
+            (WASM, "netcoreapp3.1", "Include", &[PACK]),
+            (WASM, "netcoreapp3.0", "Include", &[PACK]),
+            (WASM, "netstandard2.1", "Include", &[PACK]),
+            // One row for all of them.
+            (WASM, "net5.0;net8.0", "Include", &[PACK, FIVE, RUN]),
+            // Restore takes it for none of these.
+            (
+                WASM,
+                "netstandard2.0",
+                "Include",
+                &["netstandard.library -"],
+            ),
+            (
+                WASM,
+                "netcoreapp2.1",
+                "Include",
+                &["microsoft.netcore.app -"],
+            ),
+            (
+                WASM,
+                "net472",
+                "Include",
+                &["microsoft.netframework.referenceassemblies - ?"],
+            ),
+            ("Microsoft.NET.Sdk", "net5.0", "Include", &[]),
+            ("Microsoft.NET.Sdk.Web", "net5.0", "Include", &[]),
+            (WASM, "net5.0", "Update", &[FIVE]),
+        ] {
+            let text = format!(
+                "<Project Sdk=\"{sdk}\"><PropertyGroup><TargetFrameworks>{tfm}</TargetFrameworks><PublishTrimmed>false</PublishTrimmed></PropertyGroup><ItemGroup><KnownWebAssemblySdkPack {own}=\"Microsoft.NET.Sdk.WebAssembly.Pack\" TargetFramework=\"net5.0\" WebAssemblySdkPackVersion=\"8.0.0\"/></ItemGroup></Project>"
+            );
+            let (mut rows, hides) = read(&[("App.csproj", &text)], "App.csproj");
+            rows.sort();
+            let mut want = want.to_vec();
+            want.sort_unstable();
+            assert_eq!(
+                (rows, hides),
+                (want.iter().map(|r| r.to_string()).collect(), false),
+                "{text}"
+            );
+        }
+    }
+
     /// A web project is a program for the browser in the build for it.
     #[test]
     fn a_web_project_that_is_also_built_for_the_browser_has_its_packages() {

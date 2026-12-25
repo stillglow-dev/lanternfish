@@ -612,6 +612,15 @@ impl<'f> Eval<'f> {
                 let name = "Microsoft.NETCore.App.Runtime.Mono.browser-wasm";
                 self.add_download(name, Vec::new(), runtime);
             }
+            // The list of the SDK begins with .NET 6, and the repository can
+            // have an entry for an older framework.
+            let older =
+                |t: &Target| t.core(3) || (t.kind == Kind::Standard && t.version >= (2, 1, 0));
+            let own = wasm && self.known.more.contains("knownwebassemblysdkpack");
+            if own && from_6.is_none() && targets.any(older).is_some() {
+                let name = "Microsoft.NET.Sdk.WebAssembly.Pack";
+                self.add_implicit(name, Vec::new(), false, true);
+            }
             if from_5.is_some() {
                 let name = "Microsoft.NETCore.App.Runtime.browser-wasm";
                 self.add_download(name, Vec::new(), false);
