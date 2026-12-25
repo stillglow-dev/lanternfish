@@ -2765,6 +2765,12 @@ fn a_patch_in_the_configuration_is_not_compared() {
         let other = "[resolver]\nincompatible-rust-versions = \"allow\"";
         assert_eq!(of(path, other), AGREES, "{path}");
         assert_eq!(of(path, "[build]\njobs = 1"), AGREES, "{path}");
+        // These take the place of crates. Cargo 1.100 fails if it is no list of
+        // texts, and if a folder is not there.
+        for paths in ["[paths]", "paths = \"x\"", "paths = [1]", "paths = [\"x\"]"] {
+            assert_eq!(of(path, paths), NOT_COMPARED, "{path} {paths}");
+        }
+        assert_eq!(of(path, "paths = []"), AGREES, "{path}");
     }
     assert_eq!(of("p/x/.cargo/config.toml", patch), AGREES);
     assert_eq!(of("q/.cargo/config.toml", patch), AGREES);

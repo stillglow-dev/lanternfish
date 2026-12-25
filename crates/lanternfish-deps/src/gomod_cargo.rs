@@ -1900,7 +1900,9 @@ mod cargo {
     /// read: also when `.cargo` itself is a link or a submodule, whose files
     /// are not in the tree. It holds for all that lies below them. What decides
     /// is a `[patch]`, an `include` of a file that can have one, and a
-    /// `resolver.lockfile-path`, which names another lockfile.
+    /// `resolver.lockfile-path`, which names another lockfile. And `paths`: a
+    /// folder in it takes the place of a crate, and Cargo fails if one is not
+    /// there or if it is no list.
     fn configured_patches(input: &ParseInput<'_>) -> Starts {
         let there = OnceCell::new();
         let includes = |f: &SourceFile, all: &Value| {
@@ -1913,7 +1915,9 @@ mod cargo {
             let table = text.and_then(|t| toml::parse(t, input.limits.max_nesting).ok());
             table.is_none_or(|t| {
                 let resolver = t.table("resolver");
+                let no_paths = |v: &Value| matches!(v, Value::Array(all) if all.is_empty());
                 t.get("patch").is_some()
+                    || t.get("paths").is_some_and(|v| !no_paths(v))
                     || t.get("include").is_some_and(|all| includes(f, all))
                     || resolver.is_some_and(|r| r.get("lockfile-path").is_some())
             })

@@ -37,6 +37,10 @@
 //! `omit`, and the older settings that say the same, make every version of npm
 //! install less than the lockfile has ([`Omits`]), and so do some that are not
 //! about a kind of dependency ([`Whole`]).
+//!
+//! `${X?}` is a variable that need not be there. npm 11 and 12 know that form,
+//! and npm 10 takes it for text. What the project tells npm with one is asked of
+//! each of them ([`Npm::says`]).
 
 use std::collections::HashMap;
 
@@ -253,7 +257,7 @@ fn can_be_production(only: Option<&str>) -> bool {
 }
 
 /// Settings with which npm installs less, whatever is asked for in which way.
-/// Each was tried with npm 10.9.11, 11.21.3 and 12.2.3.
+/// `location` counts only as `global`. Each was tried with npm 10.9.11, 11.21.3 and 12.2.3.
 #[derive(Debug, Default)]
 struct Whole<'t> {
     /// With any of these it installs nothing.
@@ -313,9 +317,29 @@ impl<'t> Whole<'t> {
     }
 }
 
+/// What npm finds in the place of `${X?}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Optional {
+    /// npm 11 and 12: the value of the variable, which is not known.
+    Set,
+    /// The same without the variable: as if the setting had no value.
+    Unset,
+    /// npm 10: this text.
+    Text,
+}
+
+/// How far the versions of npm agree on a question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Says {
+    No,
+    /// It is so for some of them.
+    ByVersion,
+    Yes,
+}
+
 /// What the `.npmrc` of a project sets.
 #[derive(Debug, Default)]
-struct Settings<'t> {
+pub(super) struct Settings<'t> {
     omits: Omits<'t>,
     whole: Whole<'t>,
     allow_git: Option<Allow>,
@@ -334,10 +358,12 @@ struct Settings<'t> {
     scopes: HashMap<&'t str, Option<Place<'t>>>,
     /// `replace-registry-host`.
     replaces: Option<Option<&'t str>>,
+    /// The settings with a value with which every version of npm fails.
+    fails: Vec<&'t str>,
 }
 
 impl<'t> Settings<'t> {
-    fn read(text: &'t str) -> Self {
+    fn read(text: &'t str, optional: Optional) -> Self {
         let mut out = Settings::default();
         for line in text.split(['\n', '\r']) {
             step(line.len() + 1);
@@ -347,7 +373,14 @@ impl<'t> Settings<'t> {
             }
             let (key, value) = line.split_once('=').unwrap_or((line, "true"));
             let is_odd = is_json(value);
-            let value = plain(value);
+            let value = match plain(value) {
+                None if is_optional(value) => match optional {
+                    Optional::Set => None,
+                    Optional::Unset => Some("undefined"),
+                    Optional::Text => Some(value.trim()),
+                },
+                value => value,
+            };
             // What follows a section is in it, but not if the line starts with
             // a space. JavaScript has other spaces than ASCII, and ends a line
             // at some of them.
@@ -380,6 +413,11 @@ impl<'t> Settings<'t> {
                 continue;
             }
             let value = value.map(str::trim);
+            if let Some(fails) = fails_with(key, value) {
+                // Of two the last one counts here as well.
+                out.fails.retain(|other| *other != key);
+                out.fails.extend(fails.then_some(key));
+            }
             // Of two the last one counts. One that is not understood allows
             // nothing.
             let allow = || match value {
@@ -406,8 +444,74 @@ impl<'t> Settings<'t> {
                 }
             }
         }
+        out.unclear = !out.fails.is_empty();
         out
     }
+
+    /// Whether npm can leave out what is needed only by a dependency of this
+    /// kind.
+    fn omits(&self, kind: EdgeKind) -> bool {
+        let omits = &self.omits;
+        omits.all()
+            || self.whole.is_nothing()
+            || match kind {
+                EdgeKind::Dev => omits.dev(),
+                EdgeKind::Optional => omits.optional(),
+                EdgeKind::Peer | EdgeKind::OptionalPeer => omits.peer(),
+                EdgeKind::NotStated => omits.dev() || omits.optional() || omits.peer(),
+                EdgeKind::Normal => false,
+            }
+    }
+
+    /// Whether npm leaves out something that is asked for in one of these ways, or
+    /// installs only for a part of a workspace, or stops because it finds none.
+    pub(super) fn leaves_out(&self, kinds: &[EdgeKind], has_members: bool) -> bool {
+        self.whole.leaves_out(has_members) || kinds.iter().any(|kind| self.omits(*kind))
+    }
+
+    /// Whether npm installs nothing, whatever is asked for.
+    pub(super) fn installs_nothing(&self) -> bool {
+        self.whole.is_nothing()
+    }
+
+    /// Whether npm only says how it is used, and looks at nothing else.
+    pub(super) fn shows_usage(&self) -> bool {
+        self.whole.usage.can_be_on()
+    }
+
+    /// Whether npm can take no peer for needed (`legacy-peer-deps`).
+    pub(super) fn ignores_peers(&self) -> bool {
+        self.whole.legacy_peer_deps.can_be_on()
+    }
+
+    /// Whether npm can copy a folder that is asked for by its path, and not link
+    /// it (`install-links`).
+    pub(super) fn copies_folders(&self) -> bool {
+        self.whole.install_links.can_be_on()
+    }
+}
+
+/// Whether every version of npm fails with this value; `None` for a setting that
+/// is not looked at here. Each was tried with npm 10.9.11, 11.21.3 and 12.2.3.
+/// `None` for the value: the environment decides on it.
+fn fails_with(key: &str, value: Option<&str>) -> Option<bool> {
+    Some(match key {
+        // It takes these for no text.
+        "cache" | "prefix" | "user-agent" => matches!(value, Some("true" | "false" | "null")),
+        "cafile" | "logs-dir" => value == Some("true"),
+        // Without a scheme it is no address.
+        "registry" => value.is_some_and(|v| !v.contains(':')),
+        // These have to be for one registry (`//host/:_authToken`).
+        "_auth" | "_authToken" | "_password" | "username" => value != Some("") && !is_off(value),
+        _ => return None,
+    })
+}
+
+/// Whether a value is a variable that need not be there, and nothing else.
+fn is_optional(value: &str) -> bool {
+    let name = value.trim().strip_prefix("${");
+    let name = name.and_then(|v| v.strip_suffix("?}"));
+    name.is_some_and(|name| !name.is_empty() && !name.contains(['$', '{', '}', '\\']))
 }
 
 fn is_printed(b: u8) -> bool {
@@ -415,15 +519,24 @@ fn is_printed(b: u8) -> bool {
 }
 
 /// What else is read here, besides the registries of scopes.
-const OTHERS: [&str; 8] = [
+const OTHERS: [&str; 17] = [
+    "_auth",
+    "_authToken",
+    "_password",
     "allow-git",
     "allow-remote",
+    "cache",
+    "cafile",
     "engine-strict",
     "extension-file",
+    "logs-dir",
+    "prefix",
     "registry",
     "replace-registry-host",
     "strict-allow-scripts",
     "strict-npmrc",
+    "user-agent",
+    "username",
 ];
 
 /// Whether npm can read a value as a number, a list or an object: what stands in
@@ -507,6 +620,9 @@ fn leaves_out_new(range: &str) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct Npm<'t> {
     settings: Settings<'t>,
+    /// The other two ways to read them ([`Optional`]), if a value is a variable
+    /// that need not be there.
+    others: Vec<Settings<'t>>,
     /// Whether npm 12 and later are left out.
     pub(crate) is_older: bool,
 }
@@ -531,12 +647,30 @@ impl<'t> Npm<'t> {
                 unclear: true,
                 ..Settings::default()
             },
-            Npmrc::Text(text) => Settings::read(text),
+            Npmrc::Text(text) => Settings::read(text, Optional::Set),
+        };
+        let others = match npmrc {
+            Npmrc::Text(text) if text.contains("?}") => [Optional::Unset, Optional::Text]
+                .map(|optional| Settings::read(text, optional))
+                .into(),
+            _ => Vec::new(),
         };
         let by_engines = engines.by_engines && settings.engine_strict && !engines.has_dev_engines;
         Npm {
             is_older: engines.by_dev_engines || by_engines,
             settings,
+            others,
+        }
+    }
+
+    /// Whether something is so with the settings of the project, for all
+    /// versions of npm or for some.
+    pub(super) fn says(&self, is: impl Fn(&Settings<'t>) -> bool) -> Says {
+        let mut others = self.others.iter().map(&is);
+        match is(&self.settings) {
+            first if others.any(|other| other != first) => Says::ByVersion,
+            true => Says::Yes,
+            false => Says::No,
         }
     }
 
@@ -548,7 +682,7 @@ impl<'t> Npm<'t> {
 
     /// Whether there is a `.npmrc` of which it is not known what it sets.
     fn is_unclear(&self) -> bool {
-        self.settings.unclear
+        self.settings.unclear || self.others.iter().any(|s| s.unclear)
     }
 
     /// Whether a version of npm refuses to install, whatever the packages are.
@@ -556,38 +690,6 @@ impl<'t> Npm<'t> {
     pub(super) fn is_strict(&self, has_scripts: bool) -> bool {
         (self.settings.strict_scripts && has_scripts)
             || (self.settings.strict_npmrc && !self.is_older)
-    }
-
-    /// Whether npm can leave out what is needed only by a dependency of this
-    /// kind.
-    pub(super) fn omits(&self, kind: EdgeKind) -> bool {
-        let omits = &self.settings.omits;
-        omits.all()
-            || self.settings.whole.is_nothing()
-            || match kind {
-                EdgeKind::Dev => omits.dev(),
-                EdgeKind::Optional => omits.optional(),
-                EdgeKind::Peer | EdgeKind::OptionalPeer => omits.peer(),
-                EdgeKind::NotStated => omits.dev() || omits.optional() || omits.peer(),
-                EdgeKind::Normal => false,
-            }
-    }
-
-    /// Whether npm installs only for a part of a workspace, or stops because it
-    /// finds none.
-    pub(super) fn installs_less(&self, has_members: bool) -> bool {
-        self.settings.whole.leaves_out(has_members)
-    }
-
-    /// Whether npm can take no peer for needed (`legacy-peer-deps`).
-    pub(super) fn ignores_peers(&self) -> bool {
-        self.settings.whole.legacy_peer_deps.can_be_on()
-    }
-
-    /// Whether npm can copy a folder that is asked for by its path, and not link
-    /// it (`install-links`).
-    pub(super) fn copies_folders(&self) -> bool {
-        self.settings.whole.install_links.can_be_on()
     }
 
     /// Whether every version of npm fetches a package.
@@ -844,7 +946,7 @@ mod tests {
         };
         let of = |n: usize| {
             let text = text(n);
-            let read = steps_of(|| drop(Settings::read(&text)));
+            let read = steps_of(|| drop(Settings::read(&text, Optional::Set)));
             assert!(read < 2 * text.len() as u64, "{read}");
             let npm = Npm::of(Engines::default(), Npmrc::Text(&text));
             let fetched = steps_of(|| assert!(npm.fetches(package)));
@@ -866,7 +968,7 @@ mod tests {
     /// is not taken for one that sets nothing. Tried with npm 12.2.3.
     #[test]
     fn a_line_that_npm_can_read_otherwise_leaves_all_settings_open() {
-        let is_unclear = |text: &str| Settings::read(text).unclear;
+        let is_unclear = |text: &str| Settings::read(text, Optional::Set).unclear;
         for text in [
             // A section, or a key if there is a space before it.
             "[x]\nallow-git=all",
@@ -916,11 +1018,15 @@ mod tests {
                 (EdgeKind::Peer, "peer"),
                 (EdgeKind::Normal, "all"),
             ];
-            let out = kinds.iter().filter(|(kind, _)| npm.omits(*kind));
+            let out = kinds.iter().filter(|(kind, _)| npm.settings.omits(*kind));
             let out: Vec<&str> = out.map(|(_, name)| *name).collect();
-            assert_eq!(npm.omits(EdgeKind::NotStated), !out.is_empty(), "{text}");
-            let peer = npm.omits(EdgeKind::Peer);
-            assert_eq!(npm.omits(EdgeKind::OptionalPeer), peer, "{text}");
+            assert_eq!(
+                npm.settings.omits(EdgeKind::NotStated),
+                !out.is_empty(),
+                "{text}"
+            );
+            let peer = npm.settings.omits(EdgeKind::Peer);
+            assert_eq!(npm.settings.omits(EdgeKind::OptionalPeer), peer, "{text}");
             out.join(" ")
         };
         let all = "dev optional peer all";
@@ -1017,7 +1123,7 @@ mod tests {
                 (EdgeKind::Peer, "peer"),
                 (EdgeKind::Normal, "all"),
             ];
-            let out = kinds.iter().filter(|(kind, _)| npm.omits(*kind));
+            let out = kinds.iter().filter(|(kind, _)| npm.settings.omits(*kind));
             let out: Vec<&str> = out.map(|(_, name)| *name).collect();
             match npm.is_unclear() {
                 true => "unclear".to_string(),
@@ -1089,8 +1195,12 @@ mod tests {
         let of = |text: &str| {
             let npm = Npm::of(Engines::default(), Npmrc::Text(text));
             assert!(!npm.is_unclear(), "{text}");
-            let is_less = |has_members| npm.installs_less(has_members);
-            (npm.omits(EdgeKind::Normal), is_less(false), is_less(true))
+            let is_less = |has_members| npm.settings.leaves_out(&[], has_members);
+            (
+                npm.settings.omits(EdgeKind::Normal),
+                is_less(false),
+                is_less(true),
+            )
         };
         let (none, all) = ((false, false, false), (true, false, false));
         for key in ["dry-run", "package-lock-only", "global", "usage"] {
@@ -1139,14 +1249,127 @@ mod tests {
         }
     }
 
+    /// npm 10 does not know `${X?}` and takes it for text. For npm 11 and 12 it is
+    /// the value of the variable, and without it as if the setting was not there.
+    /// Each was tried with npm 10.9.11, 11.21.3 and 12.2.3, without the variable.
+    #[test]
+    fn a_variable_that_need_not_be_there_divides_the_versions() {
+        let of = |text: &str, kind| {
+            let npm = Npm::of(Engines::default(), Npmrc::Text(text));
+            assert!(!npm.is_unclear(), "{text}");
+            npm.says(|s| s.leaves_out(&[kind], false))
+        };
+        let (dev, normal) = (EdgeKind::Dev, EdgeKind::Normal);
+        for (text, kind, says) in [
+            ("usage=${X?}", normal, Says::ByVersion),
+            ("dry-run=${X?}", normal, Says::ByVersion),
+            ("package-lock-only=${X?}", normal, Says::ByVersion),
+            ("production=${X?}", dev, Says::ByVersion),
+            ("production=${X?}", normal, Says::No),
+            // With the variable npm 11 and 12 can leave something out.
+            ("omit=${X?}", dev, Says::ByVersion),
+            ("location=${X?}", normal, Says::ByVersion),
+            // The text brings back for npm 10 what the others leave out.
+            ("omit=dev\ndev=${X?}", dev, Says::ByVersion),
+            // The last one counts.
+            ("usage=${X?}\nusage=true", normal, Says::Yes),
+            ("usage=${X?}\nusage=false", normal, Says::No),
+            ("usage=true\nusage=${X?}", normal, Says::ByVersion),
+            // One of these is enough for all.
+            ("usage=${X?}\ndry-run=true", normal, Says::Yes),
+            // A text around it is not empty without it, and no other form is one.
+            ("usage=a${X?}", normal, Says::Yes),
+            ("usage=${X}", normal, Says::Yes),
+            ("usage=${?}", normal, Says::Yes),
+            ("usage=${X?}${Y?}", normal, Says::Yes),
+            ("fetch-retries=${X?}", normal, Says::No),
+        ] {
+            assert_eq!(of(text, kind), says, "{text:?}");
+        }
+        let of = |text: &'static str| Npm::of(Engines::default(), Npmrc::Text(text));
+        let copies = |text| of(text).says(Settings::copies_folders);
+        assert_eq!(copies("install-links=${X?}"), Says::ByVersion);
+        assert_eq!(copies("install-links=true"), Says::Yes);
+        assert_eq!(copies(""), Says::No);
+        let ignores = |text| of(text).says(Settings::ignores_peers);
+        assert_eq!(ignores("legacy-peer-deps=${X?}"), Says::ByVersion);
+    }
+
+    /// Every version of npm fails with these. Each was tried with npm 10.9.11,
+    /// 11.21.3 and 12.2.3.
+    #[test]
+    fn a_value_that_npm_cannot_use_is_unclear() {
+        let is_unclear = |text: &str| {
+            let is_unclear = Npm::of(Engines::default(), Npmrc::Text(text)).is_unclear();
+            assert_eq!(
+                is_unclear,
+                Npm::of(Engines::default(), Npmrc::Text(text)).has_extension_file()
+            );
+            is_unclear
+        };
+        for text in [
+            "cache=false",
+            "cache=null",
+            "cache=true",
+            "cache",
+            "cache[]=x",
+            "cache=x\ncache=false",
+            "prefix=null",
+            "prefix=false",
+            "prefix=true",
+            "prefix[]=x",
+            "user-agent=null",
+            "cafile=true",
+            "logs-dir=true",
+            "registry=true",
+            "registry=null",
+            "registry=",
+            "registry=x",
+            "registry",
+            "registry=registry.npmjs.org/",
+            // Without the variable, and for npm 10 always.
+            "registry=${X?}",
+            "_auth=x",
+            "_authToken=${X}",
+            "_password=x",
+            "username=x",
+            "cache=false\nprefix=x\nregistry=https://registry.npmjs.org/",
+        ] {
+            assert!(is_unclear(text), "{text:?}");
+        }
+        for text in [
+            "cache=x",
+            "cache=",
+            "cache=undefined",
+            "cache=/tmp/x",
+            "cache=${X}",
+            "cache=${X?}",
+            "cache=false\ncache=x",
+            "prefix=x",
+            "prefix=null\nprefix=x",
+            "user-agent=x",
+            "cafile=null",
+            "cafile=x",
+            "logs-dir=false",
+            "registry=true\nregistry=https://registry.npmjs.org/",
+            "registry=${X}",
+            "_auth=",
+            "_authToken=false",
+            "//registry.npmjs.org/:_authToken=x",
+            "@s:registry=true",
+        ] {
+            assert!(!is_unclear(text), "{text:?}");
+        }
+    }
+
     #[test]
     fn peers_and_copies_of_folders_go_by_yes_and_no() {
         for key in ["legacy-peer-deps", "install-links"] {
             let of = |text: String| {
                 let npm = Npm::of(Engines::default(), Npmrc::Text(&text));
                 match key {
-                    "install-links" => npm.copies_folders(),
-                    _ => npm.ignores_peers(),
+                    "install-links" => npm.settings.copies_folders(),
+                    _ => npm.settings.ignores_peers(),
                 }
             };
             for value in ["", "=", "=true", "=0", "=yes", "=${X}", "[]=false"] {
@@ -1278,7 +1501,11 @@ mod tests {
             ("Allow-Git=all", None),
             ("allow-git : all", None),
         ] {
-            assert_eq!(Settings::read(text).allow_git, allow, "{text}");
+            assert_eq!(
+                Settings::read(text, Optional::Set).allow_git,
+                allow,
+                "{text}"
+            );
         }
         for (text, has) in [
             ("extension-file=x.cjs", true),
@@ -1288,7 +1515,11 @@ mod tests {
             ("extension-file=false", false),
             ("", false),
         ] {
-            assert_eq!(Settings::read(text).extension_file, has, "{text}");
+            assert_eq!(
+                Settings::read(text, Optional::Set).extension_file,
+                has,
+                "{text}"
+            );
         }
     }
 

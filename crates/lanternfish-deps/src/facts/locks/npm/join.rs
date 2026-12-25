@@ -99,9 +99,11 @@
 //! | a `.npmrc` there that cannot be read (a link, too large, not UTF-8), or has a line that npm can take for something else | partial for all, as if it named an `extension-file` |
 //! | `strict-allow-scripts` in it | npm 11 and 12 refuse a package with an install script that is not approved: partial for all with the same reason if any entry has such a script, approved or not. A folder that is asked for by its path counts by its own `package.json`, also for `prepare`, and for a `binding.gyp` that npm builds by itself |
 //! | `omit`, `include`, `production`, `only`, `optional`, `also`, `dev` in it | npm installs less than the lockfile has: partial for all with a reason of its own if something is asked for in a way that is left out |
-//! | `dry-run`, `package-lock-only`, `global`, `location`, `usage`, `workspaces`, `workspace` in it | npm installs nothing, or for a part of the workspace: partial for all with the same reason |
-//! | `legacy-peer-deps` in it | npm 11 and 12 leave out what is there for peers alone, and npm 10 does if the project has peers of its own: partial for all if there is such a package, with that reason if every version leaves it out, and else with that for the versions of npm |
-//! | `install-links` in it | npm 11 and 12 copy a folder that is asked for by its path, without what it needs for its development: partial for all with the reason for the versions of npm if a folder has such a dependency |
+//! | `dry-run`, `package-lock-only`, `global`, `location`, `usage`, `workspaces`, `workspace` in it | npm installs nothing, or for a part of the workspace: partial for all with the same reason, also if npm 12 would not fetch a package |
+//! | `legacy-peer-deps` in it | npm 11 and 12 leave out what is there for peers alone, and npm 10 does if the project has peers of its own, or with `install-links` a folder that it copies: partial for all if there is such a package, with that reason if every version leaves it out, and else with that for the versions of npm |
+//! | `install-links` in it | npm copies a folder that is asked for by its path, without what it needs for its development. npm 11 and 12 keep the link of the lockfile, and install all, if the path starts with `./` or `../` and stays in the project. Partial for all if a folder has such a dependency: with that reason if every version copies it, and else with that for the versions of npm. The same if it needs another version than the project and the lockfile has that in the folder: `npm ci` refuses the lockfile for a copy, so it is not compared if every version makes one. And with the reason for the versions of npm if it asks for another folder, which npm 10 does not find from the copy |
+//! | `${X?}` for one of these | npm 11 and 12 take it for a variable that need not be there, npm 10 for text: partial for all with the reason for the versions of npm if they do not install the same |
+//! | a value with which every version of npm fails: `true`, `false` or `null` for `cache`, `prefix` or `user-agent`, `true` for `cafile` or `logs-dir`, a `registry` that is no address, an `_auth`, `_authToken`, `_password` or `username` that is not for one registry | partial for all |
 //! | `strict-npmrc` in it | npm 12 refuses a setting that it does not know: partial for all with that reason |
 //! | `npm-shrinkwrap.json` | npm 12 does not read it: partial for all with that reason, unless the same bytes are in a `package-lock.json` beside it |
 //! | `devEngines.packageManager`, and `engines.npm` with `engine-strict` in `.npmrc` | if they leave out npm 12, what only that refuses does not count: see [`super::config`] |
@@ -137,7 +139,7 @@ use super::super::join::{
 };
 use super::super::{LockModule, LockOccurrence, LockStart, StartKind, StartsReason, StartsState};
 use super::address::Repository;
-use super::config::{Fetched, Npm};
+use super::config::{Fetched, Npm, Says, Settings};
 use super::*;
 use crate::globs::{UsedUp, Work};
 use crate::js::{Spec, classify_spec, name_and_range, npm_alias};
@@ -295,7 +297,7 @@ pub(crate) fn occurrence<'m>(
             true => StartsState::Read,
             false => NOT_COMPARED,
         };
-        if rest.only_older {
+        if rest.only_older && rest.npm.says(Settings::shows_usage) != Says::Yes {
             state = state.first(BY_VERSION);
         }
         // Of one that was not read, [`Join::edges`] says so.
@@ -386,10 +388,10 @@ pub(crate) fn occurrence<'m>(
         let starts = found.iter().flat_map(|m| &m.starts);
         // What every version leaves out goes before what some do.
         state = state.first(match join.omitted(rest.npm, has_members) {
-            StartsState::Read => join
-                .copied(rest.npm, folders)
-                .first(join.without_peers(rest.npm, starts.clone())),
-            omitted => omitted,
+            OMITTED => OMITTED,
+            by_version_or_read => by_version_or_read
+                .first(join.copied(rest.npm, manifests.len()))
+                .first(join.without_peers(rest.npm, !folders.is_empty(), starts.clone())),
         });
         state = state.first(join.reached(starts.map(|s| s.entry).collect()));
         let best = join.best();
@@ -668,8 +670,15 @@ impl<'t, 'b> Join<'t, 'b> {
     /// Whether every version of npm fetches all that the lockfile has. If not,
     /// `npm ci` fails for all that share it.
     fn fetched(&self, npm: &Npm<'_>) -> StartsState {
+        if npm.says(Settings::shows_usage) == Says::Yes {
+            return StartsState::Read;
+        }
         if npm.is_strict(self.beside.has_scripts) {
             return BY_VERSION;
+        }
+        // It asks for no archive then.
+        if npm.says(Settings::installs_nothing) == Says::Yes {
+            return StartsState::Read;
         }
         let entries = &self.graph.entries;
         // By which name each is asked for, and whether the project or a member
@@ -706,25 +715,42 @@ impl<'t, 'b> Join<'t, 'b> {
     /// need the same one, so that it is installed, is not looked at. Version 1
     /// does not state in which way.
     fn omitted(&self, npm: &Npm<'_>, has_members: bool) -> StartsState {
+        const ALL: [EdgeKind; 6] = [
+            EdgeKind::Normal,
+            EdgeKind::Dev,
+            EdgeKind::Optional,
+            EdgeKind::Peer,
+            EdgeKind::OptionalPeer,
+            EdgeKind::NotStated,
+        ];
         let edges = self.graph.edges.iter().map(|e| e.kind);
         let not_stated = self.beside.written.iter().map(|_| EdgeKind::NotStated);
-        let mut all = edges.chain(not_stated);
-        match npm.installs_less(has_members) || all.any(|kind| npm.omits(kind)) {
-            true => OMITTED,
-            false => StartsState::Read,
+        let asked: Vec<EdgeKind> = edges.chain(not_stated).collect();
+        let kinds: Vec<EdgeKind> = ALL.into_iter().filter(|k| asked.contains(k)).collect();
+        // Some install nothing, and others leave out something else.
+        if npm.says(Settings::installs_nothing) == Says::ByVersion {
+            return BY_VERSION;
+        }
+        match npm.says(|s| s.leaves_out(&kinds, has_members)) {
+            Says::Yes => OMITTED,
+            Says::ByVersion => BY_VERSION,
+            Says::No => StartsState::Read,
         }
     }
 
     /// Whether npm installs what is there for peers alone. With `legacy-peer-deps`
     /// npm 11 and 12 leave that out. npm 10 goes by the marks of the lockfile,
-    /// and finds those out again only if the project itself has changed: it has
-    /// then if it has peers. `starts`: where the modules start.
+    /// and finds those out again only if the tree is not that of the lockfile: the
+    /// project has peers, or it copies a folder that the lockfile has as a link.
+    /// `starts`: where the modules start.
     fn without_peers<'s>(
         &self,
         npm: &Npm<'_>,
+        has_folders: bool,
         starts: impl Iterator<Item = &'s LockStart>,
     ) -> StartsState {
-        if !npm.ignores_peers() {
+        let ignored = npm.says(Settings::ignores_peers);
+        if ignored == Says::No {
             return StartsState::Read;
         }
         let is_peer = |kind| matches!(kind, EdgeKind::Peer | EdgeKind::OptionalPeer);
@@ -736,21 +762,155 @@ impl<'t, 'b> Join<'t, 'b> {
             return StartsState::Read;
         }
         let mut own = self.packages.iter().filter(|p| p.dir.is_empty());
-        match own.any(|p| p.declared.iter().any(|d| d.kind == EdgeKind::Peer)) {
+        let has_peers = own.any(|p| p.declared.iter().any(|d| d.kind == EdgeKind::Peer));
+        let copies = has_folders && npm.says(Settings::copies_folders) == Says::Yes;
+        match ignored == Says::Yes && (has_peers || copies) {
             true => OMITTED,
             false => BY_VERSION,
         }
     }
 
-    /// Whether every version of npm installs what `folders` need for their
-    /// development, which are asked for by their path. npm 11 and 12 do not if
-    /// they copy a folder.
-    fn copied(&self, npm: &Npm<'_>, folders: &[Package<'_>]) -> StartsState {
-        let mut declared = folders.iter().flat_map(|p| &p.declared);
-        match npm.copies_folders() && declared.any(|d| d.kind == EdgeKind::Dev) {
-            true => BY_VERSION,
-            false => StartsState::Read,
+    /// Whether every version of npm installs what the folders need that are asked
+    /// for by their path and are no members: the packages from `first` on. With
+    /// `install-links` npm copies them into `node_modules`, and leaves out what
+    /// they need for their development. npm 11 and 12 keep the link if the path
+    /// starts with `./` or `../` and stays in the project ([`Self::links`]).
+    ///
+    /// What the lockfile has installed in the folder itself is not found from the
+    /// copy: `npm ci` refuses the lockfile. The same if the copy has a peer that
+    /// who asks for it has in another version ([`Self::clashes`]). And npm 10 looks for a folder that a
+    /// copy asks for from where the copy is.
+    fn copied(&self, npm: &Npm<'_>, first: usize) -> StartsState {
+        let copies = npm.says(Settings::copies_folders);
+        let folders = self.packages.iter().zip(&self.entries).skip(first);
+        let mut state = StartsState::Read;
+        if copies == Says::No || first >= self.packages.len() {
+            return state;
         }
+        let asked = self.asked_for_folders();
+        let mut refused = self.needs_own_copy();
+        refused.extend(self.clashes(&asked));
+        for (p, entry) in folders {
+            let by = match copies == Says::Yes && self.links(&p.dir, &asked) == Some(false) {
+                true => [OMITTED, NOT_COMPARED],
+                false => [BY_VERSION, BY_VERSION],
+            };
+            let needs = |is: &dyn Fn(&Declared<'_>) -> bool| p.declared.iter().any(is);
+            if needs(&|d| d.kind == EdgeKind::Dev) {
+                state = state.first(by[0]);
+            }
+            if entry.is_some_and(|n| refused.contains(&n)) {
+                state = state.first(by[1]);
+            }
+            // It finds one that the project asks for as well: that is there too.
+            let is_lost = |d: &Declared<'_>| match asked_by(d.spec) {
+                Spec::Path(_, path) => {
+                    let mut who = asked.get(&led_to(&p.dir, path)).into_iter().flatten();
+                    !who.any(|(i, _)| self.packages[*i].dir.is_empty())
+                }
+                _ => false,
+            };
+            if needs(&|d| d.kind != EdgeKind::Dev && is_lost(d)) {
+                state = state.first(BY_VERSION);
+            }
+        }
+        state
+    }
+
+    /// Who asks for which folder, and whether npm 11 and 12 can keep a link for
+    /// that: by the folder, the place of who asks in `packages`.
+    fn asked_for_folders(&self) -> HashMap<String, Vec<(usize, bool)>> {
+        let mut out: HashMap<String, Vec<(usize, bool)>> = HashMap::new();
+        for (i, p) in self.packages.iter().enumerate() {
+            for d in &p.declared {
+                let Spec::Path(_, path) = asked_by(d.spec) else {
+                    continue;
+                };
+                let to = led_to(&p.dir, path);
+                let is_near = ["file:./", "file:../"]
+                    .iter()
+                    .any(|s| d.spec.starts_with(s));
+                let is_inside = to.split('/').next() != Some("..");
+                out.entry(to).or_default().push((i, is_near && is_inside));
+            }
+        }
+        out
+    }
+
+    /// Whether npm 11 and 12 link a folder with `install-links`. `None`: it rests
+    /// on who comes first. The project does; without it all members have to agree.
+    fn links(&self, dir: &str, asked: &HashMap<String, Vec<(usize, bool)>>) -> Option<bool> {
+        let asked = asked.get(dir)?;
+        let of_project = |(i, _): &&(usize, bool)| self.packages[*i].dir.is_empty();
+        if let Some((_, links)) = asked.iter().find(of_project) {
+            return Some(*links);
+        }
+        let entry = |i: usize| self.entries[i];
+        let is_member = |i: usize| {
+            let known = entry(i).and_then(|n| self.members.get(&n));
+            known.is_some_and(|(_, is_in)| *is_in)
+        };
+        let (_, first) = asked.first()?;
+        let agree = asked.iter().all(|(i, l)| l == first && is_member(*i));
+        agree.then_some(*first)
+    }
+
+    /// The folders with a peer that a member or a folder that asks for them has in
+    /// another version. From the folder itself that does not show, but the copy is
+    /// beside what who asks for it has.
+    fn clashes(&self, asked: &HashMap<String, Vec<(usize, bool)>>) -> Vec<u32> {
+        /// The most pairs of a peer and of who asks for its folder. Beyond them
+        /// each folder counts as one that clashes.
+        const MAX_PAIRS: usize = 100_000;
+        let name = |n: u32| self.graph.entries[n as usize].name.as_str();
+        let mut has: HashMap<(u32, &str), Option<u32>> = HashMap::new();
+        for e in &self.graph.edges {
+            let one = has
+                .entry((e.parent, name(e.child)))
+                .or_insert(Some(e.child));
+            *one = one.filter(|child| *child == e.child);
+        }
+        let by_entry = self.entries.iter().zip(self.packages);
+        let folders: HashMap<u32, &Vec<(usize, bool)>> = by_entry
+            .filter_map(|(n, p)| Some(((*n)?, asked.get(&p.dir)?)))
+            .collect();
+        let mut pairs = 0;
+        let mut out = Vec::new();
+        for e in self.graph.edges.iter().filter(|e| e.kind == EdgeKind::Peer) {
+            let Some(who) = folders.get(&e.parent) else {
+                continue;
+            };
+            pairs += who.len();
+            let is_other = |(i, _): &(usize, bool)| {
+                let own = self.entries[*i].and_then(|n| has.get(&(n, name(e.child))));
+                own.is_some_and(|own| *own != Some(e.child))
+            };
+            if pairs > MAX_PAIRS || who.iter().any(is_other) {
+                out.push(e.parent);
+            }
+        }
+        out
+    }
+
+    /// The packages of the repository that need, not for their development alone,
+    /// what is installed in their own folder.
+    fn needs_own_copy(&self) -> HashSet<u32> {
+        let places = &self.beside.places;
+        let mut within: HashMap<u32, Folder> = HashMap::new();
+        for (folder, above) in places.installed() {
+            if let Slot::Entry(n) = places.slot(folder) {
+                within.insert(n, above);
+            }
+        }
+        let of: HashMap<u32, Folder> = (self.entries.iter().zip(self.packages))
+            .filter_map(|(n, p)| Some(((*n)?, places.find(&p.dir)?)))
+            .collect();
+        let edges = self.graph.edges.iter().filter(|e| e.kind != EdgeKind::Dev);
+        let own = edges.filter(|e| {
+            let folder = of.get(&e.parent);
+            folder.is_some() && folder == within.get(&e.child)
+        });
+        own.map(|e| e.parent).collect()
     }
 
     /// What is installed in the folder of a package of the repository that names

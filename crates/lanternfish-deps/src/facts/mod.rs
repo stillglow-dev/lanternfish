@@ -131,8 +131,10 @@ use crate::version::{Scheme, Version};
 /// compiler to native code or the tools for the browser that a repository gives
 /// a framework for which the SDK has none, and `EffectiveAnalysisLevel` counts
 /// for the analyzer of a single file. 39: those rules and the join by the rules of
-/// version 8 of [`locks::LOCK_VERSION`], which was made beside 24 to 35 and wrote
-/// 24.
+/// version 9 of [`locks::LOCK_VERSION`] (8 was made beside 24 to 35 and wrote 24);
+/// what Rush sets is noted on every package below a `rush.json` that is not read,
+/// and a `.npmrc` that is not read can name hooks of pnpm; and
+/// `AnalysisLevelPrefix` counts for the analyzer of a single file.
 /// 20, 22, 23, 26 to 34 and 36 to 38 are left out: other changes that are not in
 /// here can have them.
 /// Raise it with every change of these rules: only facts of the same version

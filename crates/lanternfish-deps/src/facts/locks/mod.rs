@@ -55,7 +55,9 @@ use crate::model::{Ecosystem, ModuleIdx};
 /// 8: npm, `legacy-peer-deps`, copies of folders, settings that install nothing
 /// or a part, and values as npm reads them; Cargo, a folder in the place of a
 /// configuration or of a file that it includes.
-pub const LOCK_VERSION: &str = "8";
+/// 9: npm, copies of folders by how their path is written, a variable that need
+/// not be there, and values that npm cannot use; Cargo, `paths`.
+pub const LOCK_VERSION: &str = "9";
 
 /// Limits on hostile lockfiles. They apply per lockfile or per snapshot and
 /// never per corpus, so one repository cannot use up another's. The byte,
@@ -1000,13 +1002,13 @@ pub enum StartsReason {
     /// read `npm-shrinkwrap.json`, and does not fetch from a git repository or
     /// from outside the registry unless it is told to; older versions do. Or
     /// the project has a strict setting that only newer ones know, or one for
-    /// peers or folders that they go by in another way. All that can be compared
+    /// peers or folders, or a variable, that they go by in another way. All that can be compared
     /// agrees.
     DependsOnNpmVersion,
     /// npm: the `.npmrc` of the project says that dependencies for development,
     /// optional ones or peers are not installed (`omit`, `production`,
-    /// `legacy-peer-deps`), and something asks for such a one, or that nothing is
-    /// installed or only a part of the workspace. All that can be compared
+    /// `legacy-peer-deps`, `install-links`), and something asks for such a one, or
+    /// that nothing is installed or only a part of the workspace. All that can be compared
     /// agrees, and npm installs less than the lockfile has.
     OmittedBySettings,
     /// npm: the module reaches a package through a version 1 lockfile, which

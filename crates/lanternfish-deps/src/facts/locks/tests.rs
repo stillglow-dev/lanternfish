@@ -914,11 +914,24 @@ fn empty_graph(path: &std::path::Path) {
     crate::store::write(path, &corpus, &resolved, &[]).expect("write");
 }
 
+/// Tests that run in one process do not share a folder, whatever they call it.
+#[test]
+fn every_test_folder_is_another_one() {
+    let (a, b) = (TempDir::new("same"), TempDir::new("same"));
+    assert_ne!(a.0, b.0);
+    drop(a);
+    assert!(b.0.is_dir());
+}
+
 struct TempDir(std::path::PathBuf);
 
 impl TempDir {
+    /// Each call has a folder of its own: tests can share a process and a name.
     fn new(name: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("lf-locks-{name}-{}", std::process::id()));
+        static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = std::process::id();
+        let p = std::env::temp_dir().join(format!("lf-locks-{name}-{id}-{n}"));
         std::fs::create_dir_all(&p).expect("create");
         TempDir(p)
     }
@@ -1111,7 +1124,8 @@ fn only_the_value_this_version_writes_means_lock_facts() {
         ("5", false),
         ("6", false),
         ("7", false),
-        ("9", false),
+        ("8", false),
+        ("10", false),
         ("", false),
         (LOCK_VERSION, true),
     ] {

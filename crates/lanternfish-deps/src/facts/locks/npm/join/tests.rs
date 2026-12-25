@@ -5862,6 +5862,76 @@ fn an_npmrc_that_was_not_read_is_not_absent() {
     assert_eq!(of(Some(b"\xef\xbb\xbf# for npm\n"), &[]), StartsState::Read);
 }
 
+/// What is there and not read of pnpm and Rush leaves an npm lockfile as it is, and
+/// a `.npmrc` that is not read does not, whatever Rush says: npm reads that alone.
+#[test]
+fn the_files_of_other_tools_that_are_not_read_leave_a_lockfile_of_npm() {
+    let own = r#""dependencies":{"x":"1"}"#;
+    let of = |npmrc: Option<&str>, unread: &[&str]| {
+        let lock = v3(&[
+            &format!(r#""":{{{own}}}"#),
+            r#""node_modules/x":{"version":"1.0.0","resolved":"https://registry.npmjs.org/x/-/x-1.0.0.tgz"}"#,
+        ]);
+        let manifest = format!(r#"{{"packageManager":"npm@10.9.0",{own}}}"#);
+        let mut files = vec![
+            ("a/package.json", &manifest[..]),
+            ("a/package-lock.json", &lock),
+        ];
+        files.extend(npmrc.map(|text| ("a/.npmrc", text)));
+        let files: Vec<SourceFile> = files
+            .into_iter()
+            .map(|(path, text)| SourceFile {
+                path: path.into(),
+                blob_oid: path.into(),
+                kind: crate::parser::FileKind::Manifest,
+                bytes: text.into(),
+            })
+            .collect();
+        let unread: Vec<String> = unread.iter().map(|p| (*p).to_string()).collect();
+        let out = crate::EcosystemParser::parse(
+            &crate::js::JsParser,
+            &crate::ParseInput {
+                snapshot: &crate::SnapshotId {
+                    repo_id: "acme/app".into(),
+                    ref_name: "refs/heads/main".into(),
+                    commit: "c1".into(),
+                },
+                files: &files,
+                unread: &unread,
+                gitlinks: &[],
+                symlinks: &[],
+                superproject_url: "https://example.test/x.git",
+                limits: &Limits::DEFAULT,
+            },
+        );
+        let hooks = out.diagnostics.iter();
+        let hooks = hooks.filter(|d| d.message == crate::model::not_in_full::HOOKS);
+        (out.locks[0].modules[0].state, hooks.count())
+    };
+    const RUSH: [&str; 2] = ["rush.json", "common/config/rush/.pnpmfile.cjs"];
+    const HERE: [&str; 2] = ["a/.pnpmfile.cjs", "a/.pnpmfile.mjs"];
+    let agrees = StartsState::Read;
+    assert_eq!(of(None, &[]), (agrees, 0));
+    assert_eq!(of(None, &HERE), (agrees, 0));
+    assert_eq!(of(None, &RUSH), (agrees, 1));
+    assert_eq!(of(None, &["a/.npmrc"]), (super::NOT_COMPARED, 0));
+    let both = [RUSH[0], RUSH[1], "a/.npmrc"];
+    assert_eq!(of(None, &both), (super::NOT_COMPARED, 1));
+    // The settings of npm count as they do without those files.
+    for (npmrc, state) in [
+        ("dry-run=true", OMITTED_STATE),
+        ("usage=${X?}", super::BY_VERSION),
+        ("pnpmfile=x.cjs", agrees),
+        ("cache=false", super::NOT_COMPARED),
+    ] {
+        assert_eq!(of(Some(npmrc), &[]), (state, 0), "{npmrc}");
+        assert_eq!(of(Some(npmrc), &HERE), (state, 0), "{npmrc}");
+        assert_eq!(of(Some(npmrc), &RUSH), (state, 1), "{npmrc}");
+    }
+}
+
+const OMITTED_STATE: StartsState = super::OMITTED;
+
 /// A long `devEngines` and a long `.npmrc` are gone through once, however many
 /// members the workspace has.
 #[test]
@@ -6232,9 +6302,10 @@ fn what_only_peers_lead_to_is_not_read_if_npm_ignores_them() {
     assert_eq!(of(LEGACY, both), V1_AGREES);
 }
 
-/// With `install-links` npm 11 and 12 copy a folder that is asked for by its
-/// path, without what it needs for its development. npm 10 installs that. Tried
-/// with npm 10.9.11, 11.21.3 and 12.2.3.
+/// With `install-links` npm copies a folder that is asked for by its path, without
+/// what it needs for its development. npm 11 and 12 keep the link, and install all,
+/// if the path starts with `./` or `../` and stays in the project. Tried with npm
+/// 10.9.11, 11.21.3 and 12.2.3, each on the lockfile of each.
 #[test]
 fn a_folder_that_is_copied_comes_without_what_is_for_its_development() {
     let of = |npmrc: &str, root: &str, section: &str| {
@@ -6243,16 +6314,324 @@ fn a_folder_that_is_copied_comes_without_what_is_for_its_development() {
         beside_an_npmrc(npmrc, root, &["y"], &files).state("package.json")
     };
     let folder = r#""dependencies":{"g":"file:g"}"#;
+    let near = r#""dependencies":{"g":"file:./g"}"#;
     let member = r#""workspaces":["g"],"dependencies":{"g":"1"}"#;
     let (dev, normal) = ("devDependencies", "dependencies");
     for (npmrc, root, section, state) in [
         ("", folder, dev, "read"),
-        ("install-links=true", folder, dev, BY_NPM),
+        ("install-links=true", folder, dev, OMITTED),
+        ("install-links=true", near, dev, BY_NPM),
+        ("install-links=${X?}", folder, dev, BY_NPM),
         ("install-links=false", folder, dev, "read"),
         ("install-links=true", folder, normal, "read"),
+        ("install-links=true", near, normal, "read"),
         ("install-links=true", member, dev, "read"),
     ] {
         assert_eq!(of(npmrc, root, section), state, "{npmrc} {root} {section}");
+    }
+    // Any other way to write the path is that of a copy.
+    for path in ["./g", "file:g/", "file:x/../g", "file:/g"] {
+        let root = format!(r#""dependencies":{{"g":"{path}"}}"#);
+        assert_ne!(of("install-links=true", &root, dev), BY_NPM, "{path}");
+    }
+    let nearer = r#""dependencies":{"g":"file:././g"}"#;
+    assert_eq!(of("install-links=true", nearer, dev), BY_NPM);
+}
+
+/// Who asks for a folder decides on the link: the project if it does, else the
+/// members. The same runs of npm.
+#[test]
+fn the_project_goes_first_where_several_ask_for_a_folder() {
+    let g = r#"{"name":"g","version":"1.0.0","devDependencies":{"y":"1"}}"#;
+    let of = |of_root: &str, more: &[(&str, &str)]| {
+        let mut files = vec![("g/package.json", g)];
+        files.extend(more);
+        // A project that declares nothing itself is read whatever holds.
+        let got = beside_an_npmrc("install-links=true", of_root, &["y"], &files);
+        got.state("a/package.json")
+    };
+    let asks = |name: &str| {
+        format!(r#"{{"name":"{name}","version":"1.0.0","dependencies":{{"g":"file:../g"}}}}"#)
+    };
+    let (a, b) = (asks("a"), asks("b"));
+    let members = r#""workspaces":["a","b"]"#;
+    let both = [("a/package.json", &a[..]), ("b/package.json", &b)];
+    assert_eq!(of(members, &both), BY_NPM);
+    let too = |path: &str| format!(r#"{members},"dependencies":{{"g":"{path}"}}"#);
+    assert_eq!(of(&too("file:g"), &both), OMITTED);
+    assert_eq!(of(&too("file:./g"), &both), BY_NPM);
+    // Without the project the members have to agree.
+    let far = a.replace("file:../g", "../g");
+    let mixed = [("a/package.json", &far[..]), ("b/package.json", &b)];
+    assert_eq!(of(members, &mixed), BY_NPM);
+    let far_too = b.replace("file:../g", "../g");
+    let far = [("a/package.json", &far[..]), ("b/package.json", &far_too)];
+    assert_eq!(of(members, &far), OMITTED);
+}
+
+/// A link to a folder outside the project is not kept, however its path is
+/// written. Tried with npm 10.9.11, 11.21.3 and 12.2.3.
+#[test]
+fn a_folder_outside_the_project_is_copied_by_every_version() {
+    let own = r#""dependencies":{"g":"file:../g","y":"1"}"#;
+    let g = r#"{"name":"g","version":"1.0.0","devDependencies":{"y":"1"}}"#;
+    let of = |npmrc: &str| {
+        let lock = v3(&[
+            &format!(r#""":{{{own}}}"#),
+            &format!(r#""../g":{g}"#),
+            r#""../node_modules/y":{"version":"1.0.0","resolved":"https://registry.npmjs.org/y/-/y-1.0.0.tgz"}"#,
+            r#""node_modules/g":{"resolved":"../g","link":true}"#,
+            r#""node_modules/y":{"version":"1.0.0","resolved":"https://registry.npmjs.org/y/-/y-1.0.0.tgz"}"#,
+        ]);
+        join_as_it_is(&[
+            ("p/package.json", &format!("{{{own}}}")),
+            ("p/package-lock.json", &lock),
+            ("g/package.json", g),
+            ("p/.npmrc", npmrc),
+        ])
+        .state("p/package.json")
+    };
+    assert_eq!(of("install-links=false"), "read");
+    assert_eq!(of("install-links=true"), OMITTED);
+}
+
+/// The lockfile has in the folder itself what the project has in another version.
+/// `npm ci` does not find that for a copy, and refuses the lockfile. Tried with npm
+/// 10.9.11, 11.21.3 and 12.2.3, each on the lockfile of each.
+#[test]
+fn a_copy_of_a_folder_needs_a_version_of_its_own() {
+    let of = |npmrc: &str, path: &str, section: &str, is_nested: bool| {
+        let own = format!(r#""dependencies":{{"g":"{path}","ms":"2.0.0"}}"#);
+        let wants = if is_nested { "^2.1.0" } else { "2.0.0" };
+        let g = format!(r#"{{"name":"g","version":"1.0.0","{section}":{{"ms":"{wants}"}}}}"#);
+        let ms = |at: &str, version: &str| {
+            format!(
+                r#""{at}node_modules/ms":{{"version":"{version}","resolved":"https://registry.npmjs.org/ms/-/ms-{version}.tgz"}}"#
+            )
+        };
+        let mut packages = vec![
+            format!(r#""":{{{own}}}"#),
+            format!(r#""g":{g}"#),
+            r#""node_modules/g":{"resolved":"g","link":true}"#.to_string(),
+            ms("", "2.0.0"),
+        ];
+        packages.extend(is_nested.then(|| ms("g/", "2.1.3")));
+        let packages: Vec<&str> = packages.iter().map(String::as_str).collect();
+        join_as_it_is(&[
+            ("package.json", &format!("{{{own}}}")),
+            ("package-lock.json", &v3(&packages)),
+            ("g/package.json", &g),
+            (".npmrc", npmrc),
+        ])
+        .state("package.json")
+    };
+    let links = "install-links=true";
+    let normal = "dependencies";
+    for (npmrc, path, section, is_nested, state) in [
+        ("", "file:./g", normal, true, "read"),
+        (links, "file:./g", normal, true, BY_NPM),
+        (links, "file:g", normal, true, NOT_COMPARED),
+        (links, "file:g", "optionalDependencies", true, NOT_COMPARED),
+        (links, "file:./g", normal, false, "read"),
+        (links, "file:g", normal, false, "read"),
+        // It is not installed at all.
+        (links, "file:g", "devDependencies", true, OMITTED),
+        (links, "file:./g", "devDependencies", true, BY_NPM),
+        ("install-links=${X?}", "file:g", normal, true, BY_NPM),
+    ] {
+        let got = of(npmrc, path, section, is_nested);
+        assert_eq!(got, state, "{npmrc} {path} {section} {is_nested}");
+    }
+}
+
+/// The copy of a folder is beside what who asks for it has, and `npm ci` refuses a
+/// peer that is there in another version. Tried with npm 10.9.11, 11.21.3 and
+/// 12.2.3.
+#[test]
+fn a_copy_of_a_folder_can_clash_with_who_asks_for_it() {
+    let of = |npmrc: &str, peer: &str, of_member: &str| {
+        let own = r#""workspaces":["m"]"#;
+        let m = format!(
+            r#"{{"name":"m","version":"1.0.0","dependencies":{{"g":"file:../g","ms":"{of_member}"}}}}"#
+        );
+        let g =
+            format!(r#"{{"name":"g","version":"1.0.0","peerDependencies":{{"{peer}":"2.1.3"}}}}"#);
+        let package = |at: &str, name: &str, version: &str| {
+            format!(
+                r#""{at}node_modules/{name}":{{"version":"{version}","resolved":"https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"}}"#
+            )
+        };
+        let mut packages = vec![
+            format!(r#""":{{{own}}}"#),
+            format!(r#""m":{m}"#),
+            format!(r#""g":{g}"#),
+            r#""node_modules/m":{"resolved":"m","link":true}"#.to_string(),
+            r#""node_modules/g":{"resolved":"g","link":true}"#.to_string(),
+            package("", peer, "2.1.3"),
+        ];
+        packages.extend((of_member != "2.1.3").then(|| package("m/", "ms", of_member)));
+        packages.extend((peer != "ms" && of_member == "2.1.3").then(|| package("", "ms", "2.1.3")));
+        let packages: Vec<&str> = packages.iter().map(String::as_str).collect();
+        join_as_it_is(&[
+            ("package.json", &format!("{{{own}}}")),
+            ("package-lock.json", &v3(&packages)),
+            ("m/package.json", &m),
+            ("g/package.json", &g),
+            (".npmrc", npmrc),
+        ])
+        .state("m/package.json")
+    };
+    let links = "install-links=true";
+    assert_eq!(of("", "ms", "2.0.0"), "read");
+    assert_eq!(of(links, "ms", "2.0.0"), BY_NPM);
+    assert_eq!(of(links, "ms", "2.1.3"), "read");
+    assert_eq!(of(links, "other", "2.0.0"), "read");
+}
+
+/// Many members can ask for one folder with many peers. Not all pairs are looked
+/// at, and the lockfile is not read then.
+#[test]
+fn the_pairs_of_who_asks_for_a_folder_and_its_peers_are_capped() {
+    let of = |members: usize| {
+        let names: Vec<String> = (0..300).map(|i| format!("p{i}")).collect();
+        let peers: Vec<String> = names.iter().map(|n| format!(r#""{n}":"1""#)).collect();
+        let g = format!(
+            r#"{{"name":"g","version":"1.0.0","peerDependencies":{{{}}}}}"#,
+            peers.join(",")
+        );
+        let member = |i| {
+            format!(r#"{{"name":"m{i}","version":"1.0.0","dependencies":{{"g":"file:../g"}}}}"#)
+        };
+        let mut more = vec![("g/package.json".to_string(), g)];
+        more.extend((0..members).map(|i| (format!("m{i}/package.json"), member(i))));
+        let more: Vec<(&str, &str)> = more.iter().map(|(p, t)| (&p[..], &t[..])).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let root = r#""workspaces":["m*"]"#;
+        beside_an_npmrc("install-links=true", root, &names, &more).state("m0/package.json")
+    };
+    assert_eq!(of(300), "read");
+    assert_eq!(of(340), BY_NPM);
+}
+
+/// npm 10 looks for a folder that a copy asks for from where the copy is, and
+/// fails if the project does not ask for it too.
+#[test]
+fn a_copy_that_asks_for_a_folder_is_not_read() {
+    let of = |npmrc: &str, root: &str| {
+        let g = r#"{"name":"g","version":"1.0.0","dependencies":{"h":"file:../h"}}"#;
+        let h = r#"{"name":"h","version":"1.0.0","dependencies":{"y":"1"}}"#;
+        let files = [("g/package.json", g), ("h/package.json", h)];
+        beside_an_npmrc(npmrc, root, &["y"], &files).state("package.json")
+    };
+    for path in ["file:g", "file:./g"] {
+        let root = format!(r#""dependencies":{{"g":"{path}"}}"#);
+        assert_eq!(of("", &root), "read", "{path}");
+        assert_eq!(of("install-links=true", &root), BY_NPM, "{path}");
+        let root = format!(r#""dependencies":{{"g":"{path}","h":"file:h"}}"#);
+        assert_eq!(of("install-links=true", &root), "read", "{path}");
+    }
+}
+
+/// Where all versions of npm do the same, the reason is not that they differ. Tried
+/// with npm 10.9.11, 11.21.3 and 12.2.3.
+#[test]
+fn what_every_version_leaves_out_does_not_depend_on_the_version() {
+    // A copy is another tree than the one of the lockfile, so npm 10 finds out
+    // again who is there for peers alone.
+    let peer = |npmrc: &str, path: &str| {
+        let g = r#"{"name":"g","version":"1.0.0","peerDependencies":{"y":"1"}}"#;
+        let root = format!(r#""dependencies":{{"g":"{path}"}}"#);
+        beside_an_npmrc(npmrc, &root, &["y"], &[("g/package.json", g)]).state("package.json")
+    };
+    let both = "legacy-peer-deps=true\ninstall-links=true";
+    for path in ["file:g", "file:./g"] {
+        assert_eq!(peer("legacy-peer-deps=true", path), BY_NPM, "{path}");
+        assert_eq!(peer("install-links=true", path), "read", "{path}");
+        assert_eq!(peer(both, path), OMITTED, "{path}");
+    }
+    let one = "legacy-peer-deps=${X?}\ninstall-links=true";
+    assert_eq!(peer(one, "file:g"), BY_NPM);
+    let one = "legacy-peer-deps=true\ninstall-links=${X?}";
+    assert_eq!(peer(one, "file:g"), BY_NPM);
+
+    // npm 12 does not fetch from there, and with some settings nobody does.
+    let tar = "https://host.example/y.tgz";
+    let own = format!(r#""dependencies":{{"y":"{tar}"}}"#);
+    let of = |name: &str, npmrc: &str, mark: &str| {
+        let y = format!(r#""node_modules/y":{{"version":"1.0.0","resolved":"{tar}"{mark}}}"#);
+        join_as_it_is(&[
+            ("package.json", &format!("{{{own}}}")),
+            (name, &v3(&[&format!(r#""":{{{own}}}"#), &y])),
+            (".npmrc", npmrc),
+        ])
+        .state("package.json")
+    };
+    let (lock, older) = ("package-lock.json", "npm-shrinkwrap.json");
+    let script = r#","hasInstallScript":true"#;
+    for (name, npmrc, mark, state) in [
+        (lock, "", "", BY_NPM),
+        (lock, "dry-run=true", "", OMITTED),
+        (lock, "package-lock-only=true", "", OMITTED),
+        (lock, "global=true", "", OMITTED),
+        (lock, "usage=true", "", OMITTED),
+        (lock, "dry-run=false", "", BY_NPM),
+        (lock, "dry-run=${X?}", "", BY_NPM),
+        (lock, "omit=optional", "", BY_NPM),
+        // It looks at the settings and at the scripts first.
+        (lock, "dry-run=true\nstrict-npmrc=true", "", BY_NPM),
+        (lock, "usage=true\nstrict-npmrc=true", "", OMITTED),
+        (
+            lock,
+            "dry-run=true\nstrict-allow-scripts=true",
+            script,
+            BY_NPM,
+        ),
+        (
+            lock,
+            "usage=true\nstrict-allow-scripts=true",
+            script,
+            OMITTED,
+        ),
+        (older, "dry-run=true", "", BY_NPM),
+        (older, "usage=true", "", OMITTED),
+        (older, "usage=${X?}", "", BY_NPM),
+    ] {
+        assert_eq!(of(name, npmrc, mark), state, "{name} {npmrc:?} {mark}");
+    }
+}
+
+/// A setting that only npm 10 takes for given, and values that no version can use.
+#[test]
+fn a_value_that_npm_reads_in_another_way_is_not_read() {
+    let of = |npmrc: &str| {
+        let own = r#""dependencies":{"y":"1"}"#;
+        beside_an_npmrc(npmrc, own, &["y"], &[]).state("package.json")
+    };
+    for (npmrc, state) in [
+        ("usage=${X?}", BY_NPM),
+        ("dry-run=${X?}", BY_NPM),
+        ("usage=${X}", OMITTED),
+        ("production=${X?}", "read"),
+        ("usage=true\nproduction=${X?}", OMITTED),
+        ("registry=${X?}", NOT_COMPARED),
+        ("cache=false", NOT_COMPARED),
+        ("prefix=null", NOT_COMPARED),
+        ("registry=true", NOT_COMPARED),
+        ("cache=x\nprefix=x", "read"),
+        ("registry=https://registry.npmjs.org/", "read"),
+    ] {
+        assert_eq!(of(npmrc), state, "{npmrc}");
+    }
+    let own = r#""devDependencies":{"y":"1"}"#;
+    for (npmrc, state) in [
+        ("production=${X?}", BY_NPM),
+        ("production=${X}", OMITTED),
+        // Without the variable npm 10 installs nothing, and the others all but this.
+        ("usage=${X?}\nproduction=true", BY_NPM),
+        ("omit=dev\ndev=${X?}", BY_NPM),
+    ] {
+        let got = beside_an_npmrc(npmrc, own, &["y"], &[]);
+        assert_eq!(got.state("package.json"), state, "{npmrc}");
     }
 }
 
