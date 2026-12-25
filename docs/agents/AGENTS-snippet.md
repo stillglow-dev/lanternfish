@@ -18,7 +18,8 @@ may read. Its tools are read-only.
   tell the user what was not searched. The concise text shows the same facts as
   `complete: false …` and `skipped: …` lines at the end. Files indexed by path only
   (binary, too large, LFS, excluded) are listed in `skipped[]` with a count and leave
-  `complete` true, so "no match" does not cover their content. A match in a file whose
+  `complete` true, so "no match" does not cover their content. An old index gives no
+  counts, only a `skipped_hint`: `glob` then lists these files. A match in a file whose
   path is not UTF-8 (`non_utf8_path`), or no match under a ref glob when some refs
   have names that cannot be stored (`refs_unnameable`), makes the answer
   `complete: false`.
@@ -32,11 +33,11 @@ may read. Its tools are read-only.
   you can read calls X, on the refs searched". Say "on every branch and tag that is
   indexed and that you can see" only after a search with `"refs": ["refs/**"]`: refs
   left out by policy or a cap are not reported, even when `complete` is true. Without
-  `refs`, say "on the default branches". `index_lag_s` above zero (`index lag: …` in
-  the concise text) means that the newest commits were not searched: search again
-  without `snapshot`, or say so. `null` means that the server does not track the lag.
-  The concise text has no lag line for 0 or for `null`: a missing line does not mean
-  that the index is current.
+  `refs`, `search_code` and `glob` cover only the default branches: say so. `where_else`
+  then covers every indexed ref that you can see. `index_lag_s` above zero (`index lag:
+  …` in the concise text) means that the newest commits were not searched: search again
+  without `snapshot`, or say so. `null` means that the lag is not tracked. The concise
+  text has no line for 0 or `null`, so a missing line does not mean "up to date".
 - A row or file marked `text_lossy: true` shows bytes that are not valid UTF-8
   as U+FFFD. Search compares bytes, so do not search for text copied across that
   character: use the part before or after it.

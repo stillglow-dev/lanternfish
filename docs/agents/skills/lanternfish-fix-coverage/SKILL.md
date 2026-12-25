@@ -167,4 +167,4 @@ Above the table, give the count of each state, the `snapshot`, `index_lag_s` if 
 
 ## Other repositories
 
-The old code may be copied elsewhere. Send call `search` once more for each old text, without `scope` and `snapshot`. Run the whole recipe on each repository with a hit. If you narrow this call (`scope`, `refs`), it covers only that part. If the search was cut or short, say "not fully searched", never "no hit". With no hit, say "no hit in a repository that you can read, on the refs searched", never "no other repository has it".
+The old code may be copied elsewhere. Send call `search` once more for each old text, without `scope` and `snapshot`. Run the whole recipe on each repository with a hit. If you narrow this call (`scope`, `refs`), it covers only that part. If the search was cut or short, say "not fully searched", never "no hit". With no hit, say "no hit in a repository that you can read, on the refs searched", never "no other repository has it". Say with it what the search did not read: the newest commits, if `index_lag_s` is above zero (if it is `null`, the lag is not known), and the text of files stored by path only.

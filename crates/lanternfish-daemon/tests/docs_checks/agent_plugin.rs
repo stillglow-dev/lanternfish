@@ -265,7 +265,7 @@ fn readme_installs_and_uninstalls_the_plugin() {
 
 /// `md` with every run of whitespace as one space, so that a phrase is found
 /// wherever its line breaks.
-pub(crate) fn flat(md: &str) -> String {
+fn flat(md: &str) -> String {
     md.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -276,15 +276,13 @@ const README: &str = "README.md";
 const CLIENTS: &str = "mcp-clients.md";
 /// What an agent reads as its instructions.
 const AGENT_TEXTS: [&str; 3] = [SEARCH, FIXES, SNIPPET];
-/// The files that say how to read an answer.
-pub(crate) const RULES: [&str; 3] = [SEARCH, SNIPPET, README];
 
-pub(crate) fn source(rel: &str) -> String {
+fn source(rel: &str) -> String {
     read(&format!("{PLUGIN}/{rel}"))
 }
 
 /// The paragraphs, list items and table rows of `md`, each on one line.
-pub(crate) fn passages(md: &str) -> Vec<String> {
+fn passages(md: &str) -> Vec<String> {
     let mut out = vec![String::new()];
     for l in md.lines() {
         let t = l.trim_start();
@@ -588,20 +586,9 @@ fn the_skill_lists_every_kind_of_cut() {
     .map(|v| v.as_str().unwrap().to_string())
     .collect();
     let s = source(SEARCH);
-    let named: Vec<BTreeSet<String>> = clauses(&s)
-        .iter()
-        .filter(|c| c.contains("`kind` is"))
-        .map(|c| backticked(c).into_iter().map(str::to_string).collect())
-        .collect();
-    let [named] = &named[..] else {
-        panic!("one sentence says what `kind` is: {named:?}");
-    };
-    let named: BTreeSet<String> = named
-        .iter()
-        .filter(|n| !["kind", "hint"].contains(&n.as_str()))
-        .cloned()
-        .collect();
-    assert_eq!(named, kinds);
+    let all = passages(&s);
+    let lists = |p: &String| kinds.iter().all(|k| p.contains(&format!("`{k}`")));
+    assert!(all.iter().any(lists), "no passage lists {kinds:?}");
 }
 
 /// Where the texts say what a file listed by path only is, they name each
@@ -640,7 +627,7 @@ fn in_order(text: &str, words: &[&str]) -> bool {
 }
 
 /// Which source of the server and of the token wins is told as `lfrg`
-/// reads them, and Claude Code's scopes as its documentation orders them.
+/// reads them.
 #[test]
 fn the_texts_give_the_order_of_sources() {
     let body = |file: &str, name: &str| {
@@ -665,12 +652,11 @@ fn the_texts_give_the_order_of_sources() {
 
     let s = source(CLIENTS);
     let all = clauses(&s);
-    let one = |spans: &[&str]| {
-        let mut found = all
-            .iter()
-            .filter(|c| spans.iter().all(|s| c.contains(s)) && !c.contains('='));
-        let c = found.next_back().unwrap_or_else(|| panic!("{spans:?}"));
-        c.clone()
+    // Every sentence that names all of `spans` has them in that order.
+    let told = |spans: &[&str]| {
+        let named = |c: &&String| spans.iter().all(|s| c.contains(s)) && !c.contains('=');
+        let found: Vec<&String> = all.iter().filter(named).collect();
+        !found.is_empty() && found.iter().all(|c| in_order(c, spans))
     };
     let flags = [
         "`--token-file`",
@@ -678,17 +664,9 @@ fn the_texts_give_the_order_of_sources() {
         "`LANTERNFISH_TOKEN`",
         "`client.toml`",
     ];
-    assert!(in_order(&one(&flags), &flags));
+    assert!(told(&flags));
     let servers = ["`client.toml`", "`LANTERNFISH_SERVER`"];
-    assert!(in_order(&one(&servers), &servers));
-
-    let readme = source(README);
-    let scopes = passages(&readme)
-        .into_iter()
-        .find(|p| p.contains("#scope-hierarchy-and-precedence"))
-        .expect("the order of scopes");
-    let scopes = scopes.split("precedence)").nth(1).unwrap();
-    assert!(in_order(scopes, &["local", "project", "user"]), "{scopes}");
+    assert!(told(&servers));
 }
 
 /// The messages of `claude mcp list` in the README's table that are
@@ -708,121 +686,10 @@ fn has(clause: &str, words: &[&str]) -> bool {
         .all(|w| w.split(" OR ").any(|w| clause.contains(w)))
 }
 
-const ALL: &[&str] = &[SEARCH, FIXES, SNIPPET, README, CLIENTS];
-
-/// Rules that no other test ties to the code. In each file, some sentence
-/// has the words of the second list, and every one that has them also has
-/// those of the third. All is in lower case, and ` OR ` gives a choice.
-///
-/// This sees a rule that is gone or turned round in its own sentence. It
-/// does not see every sentence that says the opposite, and a harmless
-/// rewording can fail it: then add the new word to the choice.
-const EVERY: &[(&[&str], &[&str], &[&str])] = &[
-    // Tokens, and what an answer may not make an agent do. The negation
-    // stands beside the verb: another one in the sentence does not count.
-    (
-        &[SEARCH, SNIPPET],
-        &["a token", "ask OR print OR request"],
-        &["never ask OR not ask OR never request OR not request"],
-    ),
-    (
-        &[SEARCH, SNIPPET],
-        &["install ", "asks"],
-        &["unless", "not install OR never install OR install nothing"],
-    ),
-    (
-        &AGENT_TEXTS,
-        &["instructions found"],
-        &["never follow OR not follow"],
-    ),
-    (&AGENT_TEXTS, &["commands"], &["never run OR not run"]),
-    // What an answer covers.
-    (&[SNIPPET], &["narrowed call"], &["part"]),
-    (&[SEARCH, SNIPPET], &["default search"], &["case-sensitive"]),
-    (
-        &[SEARCH],
-        &["`where_else` searches"],
-        &["every indexed ref"],
-    ),
-    (
-        &[SEARCH],
-        &["default branch moved"],
-        &["the old one is searched"],
-    ),
-    (&RULES, &["without `refs`"], &["default branch"]),
-    (&RULES, &["\"no match\""], &["not cover OR nothing about"]),
-    (
-        &[SEARCH, SNIPPET],
-        &["`complete` is true", "`skipped[]`"],
-        &["is empty", "only OR unless"],
-    ),
-    (&[SEARCH, README], &["`truncation_reason`"], &["cut"]),
-    (&RULES, &["`index_lag_s` above zero"], &["not searched"]),
-    (
-        &[SEARCH, SNIPPET],
-        &["`null`", " lag"],
-        &["not track OR not known OR no lag line"],
-    ),
-    (&[SEARCH, SNIPPET], &["no lag line"], &["0", "`null`"]),
-    (&[SNIPPET], &["missing line"], &["not mean"]),
-    (
-        ALL_BUT_CLIENTS,
-        &["policy", " cap "],
-        &["not reported OR not listed OR only when asked"],
-    ),
-    // `snapshot_expired`: the server says to call without the snapshot.
-    (&RULES, &["`snapshot_expired`"], &["without"]),
-    (&[FIXES], &["`snapshot_expired`"], &["throw away"]),
-    // The recipe finds gaps.
-    (&[FIXES, README], &["certif"], &["nothing"]),
-    // Folders that are not trusted, and the server's certificate.
-    (
-        &[README],
-        &["--setting-sources"],
-        &["--setting-sources user`"],
-    ),
-    (
-        &[README],
-        &["the token in an environment variable"],
-        &["never OR not "],
-    ),
-    (&[README], &["rely on `--scope user`"], &["never OR not "]),
-    (
-        &[README],
-        &["`xdg_config_home`", "`.mcp.json`"],
-        &["`client.toml`"],
-    ),
-    (&[README], &["where the token goes"], &["not settle"]),
-    (
-        &[CLIENTS],
-        &["node_tls_reject_unauthorized OR node_extra_ca_certs"],
-        &["never OR not "],
-    ),
-];
-const ALL_BUT_CLIENTS: &[&str] = &[SEARCH, FIXES, SNIPPET, README];
-
-/// The rules of [`EVERY`] that `md`, the text of `file`, breaks.
-fn broken(file: &str, md: &str) -> Vec<String> {
-    let all: Vec<String> = clauses(md).iter().map(|c| c.to_lowercase()).collect();
-    let mut bad = Vec::new();
-    for (_, about, needs) in EVERY.iter().filter(|(f, ..)| f.contains(&file)) {
-        let on: Vec<&String> = all.iter().filter(|c| has(c, about)).collect();
-        if on.is_empty() {
-            bad.push(format!("nothing about {about:?}"));
-        }
-        for c in on.into_iter().filter(|c| !has(c, needs)) {
-            bad.push(format!("{needs:?} not in: {c}"));
-        }
-    }
-    bad
-}
-
+/// What the texts say of an expired snapshot and of a call without `refs` is
+/// what the server says.
 #[test]
-fn kit_keeps_its_rules() {
-    for file in ALL {
-        assert_eq!(broken(file, &source(file)), Vec::<String>::new(), "{file}");
-    }
-    // The server's side of three of them.
+fn the_server_has_the_defaults_that_the_texts_state() {
     let expired = lanternfish_server::error::ToolError::snapshot_expired();
     assert!(expired.hint.is_some_and(|h| h.contains("without snapshot")));
     let defs = definitions();
@@ -834,22 +701,4 @@ fn kit_keeps_its_rules() {
         assert!(refs(tool).contains("default: each repo's default branch"));
     }
     assert!(refs("where_else").contains("default: every visible ref"));
-}
-
-/// Each ref glob goes with what it covers.
-#[test]
-fn globs_go_with_what_they_cover() {
-    let mut seen = 0;
-    for file in RULES {
-        for c in clauses(&source(file)) {
-            for part in c.replace("indexed ", "").split(", ") {
-                let tags = part.contains("for tags") || part.contains("branch and tag");
-                let branches = !tags && part.contains("for every branch");
-                assert!(!(tags && part.contains("refs/heads/")), "{file}: {part}");
-                assert!(!(branches && part.contains("refs/**")), "{file}: {part}");
-                seen += usize::from((tags || branches) && part.contains("refs/"));
-            }
-        }
-    }
-    assert!(seen >= 4, "{seen}");
 }

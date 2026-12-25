@@ -62,6 +62,8 @@ With `XDG_CONFIG_HOME` set, `lfrg` reads `$XDG_CONFIG_HOME/lanternfish/client.to
 
 `lfrg` keeps the token off the command line, and any agent can start it, because it reads `client.toml` and not your shell. The environment variables `LANTERNFISH_SERVER` and `LANTERNFISH_TOKEN_FILE` (or `LANTERNFISH_TOKEN`) do the same, but an agent started from an IDE or a desktop app does not see what you exported in a shell, and then `lfrg mcp` stops with `no server`. A token in an environment variable can also be read by every program the agent starts, so prefer the file ([why](README.md#in-a-folder-you-do-not-trust)). Where both are set, `--server` and `--token-file` win, then `LANTERNFISH_TOKEN_FILE` and `LANTERNFISH_TOKEN`, then `client.toml`; for the server, `client.toml` comes before `LANTERNFISH_SERVER`.
 
+**Name the server in `client.toml`, also when the token comes from elsewhere.** The server that `lfrg` uses is the one that gets the token. If `client.toml` names none, whatever sets `LANTERNFISH_SERVER` chooses it: in Claude Code, the `env` of a project's settings can, and `lfrg` then sends a token from a variable or from a file like the one above to that server ([more](README.md#in-a-folder-you-do-not-trust)).
+
 ## With a static token, as a header
 
 Only for a client that cannot run `lfrg`. **Keep the token out of files you commit.** Here it is read from the token file above; the header shows in the process list while the command runs. Claude Code:

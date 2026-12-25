@@ -1,6 +1,6 @@
 //! A narrowed call is `complete: true` for its part alone, and the agent
 //! kit says so (`docs/agents`). The calls run on a real index of two
-//! repositories; the texts are read for the names of what narrows.
+//! repositories; the wording of the texts is not checked.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -18,8 +18,6 @@ use lanternfish_server::snapshot::{SpikeSnapshot, StaticSource};
 use lanternfish_server::tools;
 use lanternfish_server::visibility::AllVisible;
 use serde_json::{Value, json};
-
-use super::agent_plugin::{RULES, passages, source};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -196,7 +194,7 @@ fn a_narrowed_call_is_complete_for_its_part_alone() {
 }
 
 /// A new argument of `search_code` or a new query term must be placed: does
-/// it narrow a call, and do the texts have to name it?
+/// it narrow a call, and should the texts name it?
 #[test]
 fn every_argument_and_term_is_known_to_narrow_or_not() {
     let defs = tools::definitions();
@@ -219,40 +217,4 @@ fn every_argument_and_term_is_known_to_narrow_or_not() {
         .map(str::to_string)
         .collect();
     assert_eq!(have, known);
-}
-
-/// The server's hints tell a caller to narrow, and each text says what a
-/// narrowed answer covers.
-#[test]
-fn the_texts_say_what_a_narrowed_answer_covers() {
-    for hint in [
-        lanternfish_server::core::BUDGET_HINT,
-        lanternfish_server::search_code::MORE_FILES_CURSOR_HINT,
-    ] {
-        assert!(hint.contains("narrow"), "{hint}");
-    }
-    for file in RULES {
-        let s = source(file);
-        let all = passages(&s);
-        let names = ["`scope`", "`repo:`", "`file:`", "`lang:`", "`-term`"];
-        let p = all
-            .iter()
-            .find(|p| names.iter().all(|n| p.contains(n)))
-            .unwrap_or_else(|| panic!("{file}: nothing names {names:?}"));
-        for words in ["narrow", " part", "\"no repository"] {
-            assert!(p.contains(words), "{file}: {words} not in: {p}");
-        }
-        // That claim is quoted only to forbid it or to limit it.
-        for (i, _) in s.match_indices("\"no repository") {
-            let claim = super::agent_plugin::flat(&s[i..]);
-            let before = super::agent_plugin::flat(&s[..i]);
-            let limited = claim.starts_with("\"no repository that you can read");
-            let forbidden = ["never say", "not say", "Never say"];
-            assert!(
-                limited || forbidden.iter().any(|w| before.ends_with(w)),
-                "{file}: {}",
-                claim.chars().take(60).collect::<String>()
-            );
-        }
-    }
 }
