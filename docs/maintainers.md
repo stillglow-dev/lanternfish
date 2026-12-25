@@ -23,14 +23,17 @@ reason, and never waits, when the disk is too full.
 
 `GATE PASS` needs proof. The plan is sealed with its digest when it is made,
 and a plan that does not fit its seal is refused. Every step it demands must
-have ended well; tests must have run, in a command that names every planned
-crate; every test program must have come to its end, so that a test that calls
-`exit(0)` hides no other; and every planned script test file must have run
-exactly once. Anything else is `GATE FAIL` with the reason. The counts come from the output of the
-step in question alone, so what a test prints is never read as the gate's or
-nextest's own words. A pass whose verdict cannot be stored, as on a full disk,
-is `GATE BLOCKED`. A run that has begun removes the older verdict of its
-commit, so a pass never outlasts a later run that failed or was stopped.
+have ended well: with the exit code 0, which the step's own process wrote down as
+its last act, and under the eyes of its guard. A step whose process was gone before
+that has failed, whatever exit code is left. Tests must have run, in a command that
+names every planned crate, and none may be counted as failed; every test program
+must have come to its end, so that a test that calls `exit(0)` hides no other;
+and every planned script test file must have run exactly once. Anything else is
+`GATE FAIL` with the reason. The counts come from the output of the step in
+question alone, so what a test prints is never read as the gate's or nextest's
+own words. A pass whose verdict cannot be stored, as on a full disk, is
+`GATE BLOCKED`. A run that has begun removes the older verdict of its commit, so a
+pass never outlasts a later run that failed or was stopped.
 
 A test that finds a tool or a variable missing and returns has passed for
 nextest. The gate finds these by what they print (`skipped: ...`, `skip ...`;

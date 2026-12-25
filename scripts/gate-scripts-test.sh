@@ -215,7 +215,7 @@ printf 'b: no newline at the end'
 SH
 cat >scripts/c-test.sh <<'SH'
 echo c >>"$REC/ran"
-mktemp -d >>"$REC/left" # and nobody removes it
+mktemp -d "$TMPDIR/left.XXXXXX" >>"$REC/left" # and nobody removes it (macOS's mktemp goes by TMPDIR only when told)
 echo "build dir: ${CARGO_BUILD_BUILD_DIR:-}${CARGO_TARGET_DIR:-}" >"$REC/build-dir"
 if [ "$MODE" = count ]; then
   # How many of c, d and e run at once, as each of them sees it.
@@ -327,6 +327,12 @@ cargo() {
     "clippy --workspace")
       [ "${DEEP_IN:-}" != clippy ] || python3 -I "$TMP/deep.py"
       [ "$MODE" != tty ] || { command cat /dev/tty; return; }
+      case "$MODE" in # ends with a failure, that of the step's shell gets lost, or not
+        lost_exec) builtin exec true ;;
+        lost_exit) exit 0 ;;
+        lost_command) command true; return 5 ;;
+        told) builtin kill -TERM 0; command sleep 0.2; return 0 ;; # to the step's own process group
+      esac
       echo "clippy: words of its own"
       [ -z "$(command cat)" ] || { echo "clippy: reads what the gate was given to read"; return 1; }
       command env >"$REC/step.env"
@@ -389,6 +395,7 @@ cargo() {
           echo '     Summary [   0.310s] 8 tests run: 7 passed, 1 failed'
           return 100
           ;;
+        fails_well) ran 8 1; echo '     Summary [   0.310s] 8 tests run: 7 passed, 1 failed' ;; # and exit code 0
         short_summary) ran 8; echo '     Summary [   0.310s] 7 tests run: 7 passed' ;;
         early_summary) ran 8; echo '     Summary [   0.310s] 7/8 tests run: 7 passed' ;;
         short_start) ran 8 | sed 's/Starting 8/Starting 9/'; echo '     Summary [   0.310s] 8 tests run: 8 passed' ;;
@@ -416,7 +423,11 @@ cargo() {
     "test --doc")
       echo '   Doc-tests a'
       echo 'running 1 test'
-      [ "$MODE" = docexit ] || echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured'
+      case "$MODE" in
+        docexit) ;;
+        docfails_well) echo 'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured' ;; # and exit code 0
+        *) echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured' ;;
+      esac
       ;;
   esac
 }
@@ -464,14 +475,27 @@ python3() {
   command python3 "$@"
 }
 # In the mode "altered" the list of the files is another after the plan is made.
+# In the mode "lost_wait" the step LOSE ends with 9, and the gate hears 0; in the
+# mode "unguarded" the guard of clippy ends before it has begun.
 wait() {
+  local rc
   [ "$MODE" != altered ] || SCRIPT_TESTS=scripts/c-test.sh
   builtin wait "$@"
+  rc=$?
+  if [ "$MODE" = lost_wait ] && [ "${name:-}" = "$LOSE" ]; then
+    echo 9 >"$STEPS/ended"
+    return 0
+  fi
+  return "$rc"
 }
 # What each guard is told: the gate, the step, its limit and its grace.
 env() {
-  [ "${1:-} ${3:-}" != "python3 -c" ] || echo "${@:5:4}" >>"$REC/guards"
-  builtin exec env "$@"
+  if [ "${1:-} ${3:-}" = "python3 -c" ]; then
+    echo "${@:5:4}" >>"$REC/guards"
+    [ "$MODE ${name:-}" != "unguarded clippy" ] || exit 1
+    builtin exec env "$@" # the gate's own child is the guard
+  fi
+  command env "$@" # a step: its shell has to outlive it
 }
 # On a machine under load a process lives on for a moment after its KILL.
 kill() {
@@ -569,9 +593,9 @@ start_stop() { # [MODE]: starts a gate whose files run until they are stopped
   set +m
   await "$REC/hung.pid"
 }
-await() { # FILE: waits until it holds something
+await() { # FILE: waits until it holds something; on a busy machine that takes a while
   local n
-  for n in $(seq 1 200); do
+  for n in $(seq 1 1200); do
     [ ! -s "$1" ] || break
     sleep 0.1
   done
@@ -609,10 +633,35 @@ part_proof() {
   no_outcome none test-count
   no_outcome silent test-count
   no_outcome cargonone test-count
-  no_outcome idle script-count
+  # A failed test that is counted is no pass, whatever the exit code of its step.
+  no_outcome fails_well test-count
+  no_outcome docfails_well test-count
   no_outcome fewer script-count
   no_outcome twice script-count
   no_outcome other script-count
+  # The step's shell is gone before it could say how the command ended: the exit
+  # code 0 that is left is not the command's.
+  lost() { # MODE, step, why
+    gate "$1"
+    truth "an exit code 0 that is not the command's (mode $1): GATE FAIL names the step $2" \
+      "$([ "$rc" = 1 ] && grep -q "^GATE FAIL [0-9a-f]*: $2 \[" <<<"$out" && grep -q "^  FAIL  $2$" <<<"$out" &&
+        grep -q "^    its exit code 0 does not count: $3" <<<"$out"; echo $?)" "exit $rc, $out"
+  }
+  # Every step: those of cargo, a function, the runner of the script tests, programs.
+  for m in lost_exec lost_exit; do lost "$m" clippy "its shell ended with 0 and did not say"; done
+  lost idle script-tests "its shell ended with 0 and did not say"
+  for s in config fmt build test doctest paths licences; do LOSE="$s" lost lost_wait "$s" "its shell ended with 0 and says that the command ended with 9"; done
+  lost unguarded clippy "it ended with 0, and no guard watched over it"
+  # Told to stop, a command that ends with 0 all the same has not ended well.
+  gate told
+  truth "a step that got TERM and ends with 0: GATE FAIL names the step" \
+    "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: clippy \[' <<<"$out"; echo $?)" "exit $rc, $out"
+  # bash 3.2 puts a program that is started with `command` in the place of a job's
+  # shell, but not in the place of one in parentheses.
+  gate lost_command
+  truth "a function that calls \`command\` goes on after it, and its own exit code counts" \
+    "$([ "$rc" = 1 ] && grep -q '^== clippy: exit 5$' "$(sed -n 's/^gate: .*, log \(.*\.log\)$/\1/p' <<<"$out")" &&
+      grep -q '^GATE FAIL [0-9a-f]*: clippy \[' <<<"$out"; echo $?)" "exit $rc, $out"
   # What a test prints is not the gate's, nextest's, cargo's or the runner's word.
   no_outcome imitate test-count
   has_not() { truth "$1" "$(! grep -q "$2" <<<"$out"; echo $?)" "$out"; }
@@ -1041,11 +1090,13 @@ part_deep() {
     START=(env)
     await "$FOREIGN"
     truth "(the step $1 runs, with all its processes)" "$([ "$(noted | wc -l)" -ge 6 ]; echo $?)" "$(ls "$REC"; cat "$TMP/out")"
+    # A process deaf to TERM gets its KILL after 10 s. A slow machine needs some
+    # more for the rest, but less than the 20 s that the step's first process has.
     began=$SECONDS
     kill -"$2" "$GATE_PID"
     wait_gate 40
     truth "$2 to the gate in the step $1${3:+ ($3)}: it stops" \
-      "$([ "$rc" = $([ "$2" = KILL ] && echo 137 || echo 130) ] && [ $((SECONDS - began)) -lt "$([ -n "${3:-}" ] && echo 16 || echo 9)" ]; echo $?)" "exit $rc after $((SECONDS - began)) s, $out"
+      "$([ "$rc" = $([ "$2" = KILL ] && echo 137 || echo 130) ] && [ $((SECONDS - began)) -lt "$([ -n "${3:-}" ] && echo 20 || echo 9)" ]; echo $?)" "exit $rc after $((SECONDS - began)) s, $out"
     # (The watcher of the disk sees that a killed gate is gone when it looks again.)
     [ "$2" != KILL ] || rm -f "$REC"/watcher.pid* "$REC"/sleeper.pid*
     gone "... and nothing of the step is left, however deep" "$([ "$2" = KILL ] && echo 5 || echo 0)"
@@ -1326,15 +1377,17 @@ PY
   START=(env)
   for v in $names BLESS OTHER_BLESS LANTERNFISH_NEW_ONE CLIPPY_CONF_DIR CLIPPY_ARGS PYTHONOPTIMIZE PYTHONPATH GIT_EXEC_PATH \
     GIT_LITERAL_PATHSPECS GIT_ATTR_SOURCE GIT_EXTERNAL_DIFF NEXTEST_TEST_THREADS RUSTC_WORKSPACE_WRAPPER CDPATH ENV GREP_OPTIONS \
-    LD_AUDIT DYLD_INSERT_LIBRARIES; do
+    LD_AUDIT; do
     # shellcheck disable=SC2086,SC2116
     case " $(echo $keep) " in *" $v "*) ;; *) START+=("$v=/nowhere") ;; esac
   done
+  # A library that is there: macOS starts no program with one that is missing.
+  START+=("DYLD_INSERT_LIBRARIES=/usr/lib/libSystem.B.dylib")
   gate pass
   START=(env)
   truth "no variable that the tests read, and none that rewrites what they expect, reaches a step" \
-    "$([ "$rc" = 0 ] && [ -s "$REC/step.env" ] && ! grep '=/nowhere$' "$REC/step.env" >/dev/null; echo $?)" "$out
-$(grep '=/nowhere$' "$REC/step.env")"
+    "$([ "$rc" = 0 ] && [ -s "$REC/step.env" ] && ! grep -e '=/nowhere$' -e '^DYLD_INSERT_LIBRARIES=' "$REC/step.env" >/dev/null; echo $?)" "$out
+$(grep -e '=/nowhere$' -e '^DYLD_INSERT_LIBRARIES=' "$REC/step.env")"
   truth "... and the gate says which it was given" "$(grep -q "^gate: the caller's variables that do not reach the checks: .*LANTERNFISH_BLESS" <<<"$out"; echo $?)" "$out"
   START=(env GIT_CONFIG_GLOBAL="$TMP/none" GIT_SSL_CAINFO=x CARGO_HOME="$HOME/.cargo" CARGO_NET_RETRY=3 LANTERNFISH_DATA=/data)
   gate pass
@@ -1410,6 +1463,10 @@ part_config() {
   sed -n '/^check_config() {$/,/^}$/p' "$GATE" >"$TMP/check"
   truth "the check is where this test expects it" "$(grep -q '^PYCONFIG$' "$TMP/check"; echo $?)"
   source "$TMP/check"
+  # With the PATH that the gate gives it: the caller's may have cargo and no cargo-fmt.
+  sed -n '/^for d in .*\.cargo\/bin/,/^export PATH$/p' "$GATE" >"$TMP/path"
+  truth "... and so is the gate's PATH" "$(grep -q '^export PATH$' "$TMP/path"; echo $?)"
+  source "$TMP/path"
   unset CARGO_BUILD_TARGET RUSTFLAGS
   local root made="$TMP/made" v
   root="$(cd "$(dirname "$GATE")/.." && pwd)"
@@ -1558,13 +1615,14 @@ GATE, STEP, ME = 100, 200, 150
 text = open(sys.argv[1]).read().split("\nGUARD='\n", 1)[1].split("\n'\n", 1)[0]
 head, found, _ = text.partition("\nbegan = looked = ")
 assert found
+MARK = ":%d.1766600000.123:" % GATE  # as the gate makes them
 
 
 class World:  # the guard's names, before its main loop
     def __init__(self, table, step_first=True):
         self.now, self.sent, self.tables = 0.0, [], None
         self.t = table
-        sys.argv = ["-c", str(GATE), str(STEP), "0", "20", "/none", ":m:"]
+        sys.argv = ["-c", str(GATE), str(STEP), "0", "20", "/none", MARK]
         self.g = {}
         exec(head, self.g)
         real = self.g["os"]
@@ -1610,6 +1668,27 @@ def check(name, got, want):
 def ids(procs):
     return sorted(procs)
 
+
+good = MARK
+for MARK in ("", ":", ":m:", ":100:", ":100..:", ":100.1766600000.1:", ":100.17.123:", ":101.1766600000.123:", good + "x", good[:-1], good + "\n"):
+    try:
+        World(BASE)
+        got = "taken"
+    except SystemExit as e:
+        got = "refused" if e.code else "ended well"
+    check("a mark that the gate does not make, %r" % MARK, got, "refused")
+MARK = good
+
+# The table itself, of this machine: it is only read.
+import os
+w = World(BASE)
+real = {k: getattr(os, k) for k in dir(os)}
+me, uid = os.getpid(), os.getuid()
+for user, seen in (uid, True), (uid + 1, False):
+    space = {}
+    w.g["os"] = types.SimpleNamespace(**{**real, "getuid": lambda: user})
+    exec(head[head.index("def table"):head.index("known = {}")], w.g, space)
+    check("a process of the user %s own is in the table" % ("of its" if seen else "that is not its"), me in space["table"](), seen)
 
 w = World({**BASE, STEP: row("2", GATE, STEP), 201: row("4", STEP, STEP), 202: row("4", 1, 202, True), 900: row("4", 1, 900)})
 check("the step, its child and what has the mark", ids(w.g["look"](True)), [STEP, 201, 202])

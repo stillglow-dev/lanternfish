@@ -639,8 +639,10 @@ TOML
   run --full HEAD
   check "(a test that fails: GATE FAIL)" 1 "$rc" "$out" "^GATE FAIL [0-9a-f]*: test \["
   git worktree add -q --detach "$TMP/beside" main
-  (cd "$TMP/beside" && sleep 1 && CARGO_TARGET_DIR="$LF_GATE_DIR/target" CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
-    cargo test --workspace >/dev/null 2>&1) || { echo "FAIL (the other checkout is built)"; FAILS=$((FAILS + 1)); }
+  # (With the gate's PATH: the caller's may have cargo and no rustdoc.)
+  sed -n '/^for d in .*\.cargo\/bin/,/^export PATH$/p' "$GATE" >"$TMP/path"
+  (cd "$TMP/beside" && . "$TMP/path" && sleep 1 && CARGO_TARGET_DIR="$LF_GATE_DIR/target" CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+    cargo test --workspace >"$TMP/out" 2>&1) || { echo "FAIL (the other checkout is built)"; sed 's/^/    /' "$TMP/out"; FAILS=$((FAILS + 1)); }
   run --full HEAD
   check "a build of another checkout in the gate's target directory is not tested in place of the commit" 1 "$rc" "$out" "^GATE FAIL [0-9a-f]*: test \["
   has "... and the gate says why it builds anew" "$out" "^gate: the build cache is not as a gate left it"

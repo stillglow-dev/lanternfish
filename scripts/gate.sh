@@ -39,13 +39,14 @@
 # skipped when clippy fails.
 #
 # A pass needs proof: the plan is, by its seal, the one that was made; each
-# step that it demands ended well; tests ran, in a command that names every
-# planned crate; every planned script test file ran once; no configuration of
-# nextest or cargo hides a test (check_config, which also names what the
-# manifests leave out on purpose); and the verdict is stored. What cannot be
-# read never counts as nothing to do, and what a test prints never counts as
-# the gate's own words: each step writes to a file of its own, which the log
-# gets when the step has ended.
+# step that it demands ended well, by its own record of that too; tests ran, in a
+# command that names every planned crate, and none is counted as failed; every
+# planned script test file ran once; no configuration of nextest or cargo hides
+# a test (check_config, which also names what the manifests leave out on
+# purpose); and the verdict is stored. What cannot be read never counts as
+# nothing to do, and what a test prints never counts as the gate's own words:
+# each step writes to a file of its own, which the log gets when the step has
+# ended.
 #
 # A pass is of the commit, and of nothing else: every file is compared with the
 # commit after the checkout and before the verdict (prove_tree); cargo runs with
@@ -880,15 +881,19 @@ stop_watch() {
 # process group, of one of these; and, as the guard looks every two seconds, a
 # process that was one of these at any look. A process is known by its id and
 # its start, so an id that the system has given to another is not signalled.
+# Only processes of the gate's own user are looked at.
 # Only a process that shed all three, its environment, its group and its
 # parents, between two looks gets away. macOS has no /proc: ps tells the same,
 # but may hide the environment of the system's own programs.
 MARK=":$$.$(date +%s).$RANDOM$RANDOM:"
 GUARD='
-import os, signal, subprocess, sys, time
+import os, re, signal, subprocess, sys, time
 
 gate, step, limit, grace = (int(a) for a in sys.argv[1:5])
 steps, mark = sys.argv[5], sys.argv[6].encode()
+# A shorter one could be in the environment or the arguments of anybody.
+if not re.fullmatch(rb":%d\.[0-9]{10,}\.[0-9]{2,10}:" % gate, mark):
+    sys.exit("== the guard of the step refuses the mark %r: it is not one that this gate makes" % sys.argv[6])
 PROC = os.path.exists("/proc/self/stat")
 
 
@@ -897,7 +902,7 @@ def ps(*args):
                           stderr=subprocess.DEVNULL).stdout.splitlines()
 
 
-def table():  # every process: id -> (start, parent, group, dead, marked)
+def table():  # every process of this user: id -> (start, parent, group, dead, marked)
     out = {}
     if PROC:
         for d in os.listdir("/proc"):
@@ -906,20 +911,24 @@ def table():  # every process: id -> (start, parent, group, dead, marked)
             try:
                 with open("/proc/%s/stat" % d, "rb") as f:
                     s = f.read().rpartition(b")")[2].split()
+                with open("/proc/%s/status" % d, "rb") as f:
+                    user = int(re.search(rb"^Uid:\s+(\d+)", f.read(), re.M)[1])
             except OSError:  # it has just ended
+                continue
+            if user != os.getuid():
                 continue
             try:
                 with open("/proc/%s/environ" % d, "rb") as f:
                     marked = mark in f.read()
-            except OSError:  # of another user, or just ended
+            except OSError:  # not to be read, or just ended
                 marked = False
             out[int(d)] = (s[19], int(s[1]), int(s[2]), s[0] in b"ZX", marked)
         return out
     marked = {l.split()[0] for l in ps("-axEww", "-o", "pid=,command=") if mark in l and l.split()}
-    for l in ps("-axo", "pid=,ppid=,pgid=,stat=,lstart="):
-        s = l.split(None, 4)
-        if len(s) == 5:
-            out[int(s[0])] = (s[4], int(s[1]), int(s[2]), s[3][:1] == b"Z", s[0] in marked)
+    for l in ps("-axo", "pid=,ppid=,pgid=,ruid=,stat=,lstart="):
+        s = l.split(None, 5)
+        if len(s) == 6 and int(s[3]) == os.getuid():
+            out[int(s[0])] = (s[5], int(s[1]), int(s[2]), s[4][:1] == b"Z", s[0] in marked)
     return out
 
 
@@ -1020,6 +1029,7 @@ def end(grace):
 
 began = looked = time.monotonic()
 look(True)
+open(steps + "/guarded", "w").close()  # run() asks for it
 halted = set()
 while os.path.exists(steps + "/go") and os.getppid() == gate:
     time.sleep(0.05)
@@ -1044,22 +1054,42 @@ end(grace if os.getppid() == gate else 1)
 '
 ON_STOP='trap "" INT TERM HUP; exit 130'
 # Runs a command as described above; its output goes where the caller says.
+# An exit code 0 counts only with the job's own word for it: the last thing that
+# the job's shell does is to write down how the command ended. (The runner of the
+# script tests, which takes the shell's place, does the same.) Without that the
+# shell was gone before the command had ended, or before what follows it, and the
+# 0 is of something else. Nor does it count when no guard watched.
+# Told to stop, the job's shell stays until the command has ended: the guard waits
+# for the job's first process, and a runner of tests needs that time to end them.
+# What was told to stop has not ended well.
+RECORD="" # the file for that word
+LOST=""   # why the last run() did not believe a 0
 run() { # SECONDS it may take (0: any), SECONDS it has to end after TERM, COMMAND...
   local rc limit="$1" grace="$2" stopped=""
   shift 2
-  : >"$STEPS/go" || return 1
+  LOST=""
+  RECORD="$STEPS/ended"
+  rm -f "$RECORD" "$STEPS/guarded" && : >"$STEPS/go" || return 1
   # A signal must not come between a start and the note of its process id.
   trap 'stopped=1' INT TERM HUP
   # Under -m a background job gets a process group of its own.
   set -m
   # With TTIN and TTOU ignored, one that reads the terminal gets an error; else
   # it would be stopped, and the gate would wait for it for ever.
-  {
+  # In parentheses, not braces: bash 3.2 puts a program that is started with
+  # `command`, by whatever function, in the place of the shell of a job in braces.
+  # What follows is then never run, and the job ends with that program's exit code.
+  (
     trap '' TTIN TTOU
     export GATE_RUN_MARK="${GATE_RUN_MARK:-}$MARK"
-    [ "$(type -t "$1")" != file ] || builtin exec "$@"
+    told=""
+    trap 'told=1' INT TERM HUP
     "$@"
-  } </dev/null &
+    rc=$?
+    [ -z "$told" ] || [ "$rc" -ne 0 ] || rc=143
+    echo "$rc" >"$RECORD"
+    exit "$rc"
+  ) </dev/null &
   STEP_PID=$!
   # env: always the program, and a child of this shell.
   env python3 -I -c "$GUARD" $$ "$STEP_PID" "$limit" "$grace" "$STEPS" "$MARK" </dev/null >>"$LOG" 2>&1 &
@@ -1073,6 +1103,13 @@ run() { # SECONDS it may take (0: any), SECONDS it has to end after TERM, COMMAN
   rm -f "$STEPS/go"
   ended "$GUARD_PID"
   STEP_PID="" GUARD_PID=""
+  if [ "$rc" -eq 0 ]; then
+    case "$(cat "$RECORD" 2>/dev/null)" in
+      0) [ -e "$STEPS/guarded" ] || LOST="it ended with 0, and no guard watched over it" rc=1 ;;
+      "") LOST="its shell ended with 0 and did not say how the command ended" rc=1 ;;
+      *) LOST="its shell ended with 0 and says that the command ended with $(cat "$RECORD")" rc=1 ;;
+    esac
+  fi
   return "$rc"
 }
 mine() { # PID: is it (still) a child of this gate?
@@ -1562,14 +1599,11 @@ cargo_step() { # nothing|more|any, NAME, COMMAND...
   return "$rc"
 }
 then_note() { # nothing|more|any, COMMAND...
-  local rc may="$1" told=""
+  local rc may="$1"
   shift
-  # Told to stop, it stays until the command has ended: the guard waits for the
-  # step's first process, and a runner of tests needs that time to end them.
-  trap 'told=1' INT TERM HUP
   "$@"
   rc=$?
-  [ -n "$told" ] || cache "$may"
+  [ -n "$told" ] || cache "$may" # (told: see run)
   return "$rc"
 }
 BUILDING=1
@@ -1609,12 +1643,13 @@ step() {
   rc=$?
   cat "$out" >>"$LOG"
   : >"$out.logged"
-  echo "== $name: exit $rc" >>"$LOG"
+  echo "== $name: exit $rc${LOST:+ ($LOST)}" >>"$LOG"
   if [ "$rc" -eq 0 ]; then
     echo "  ok    $name"
     GOOD="$GOOD $name"
   else
     echo "  FAIL  $name"
+    [ -z "$LOST" ] || echo "    its exit code 0 does not count: $LOST"
     FAILED="$FAILED $name"
   fi
   return "$rc"
@@ -1639,13 +1674,13 @@ run_script_tests() {
   # A test that builds must not build in the gate's cache.
   unset CARGO_BUILD_BUILD_DIR CARGO_TARGET_DIR
   # exec: the step's first process, which the guard waits for, is the runner.
-  exec python3 -I - "$$" "$SCRIPT_S" "$SCRIPT_JOBS" "$STEPS/script-files" "$@" <<'PYSCRIPTS'
+  exec python3 -I - "$$" "$SCRIPT_S" "$SCRIPT_JOBS" "$STEPS/script-files" "$RECORD" "$@" <<'PYSCRIPTS'
 import os, re, signal, subprocess, sys, tempfile, time
 
 os.setpgid(0, 0)
 # The gate's id comes from the gate: one killed before this line is not the
 # parent any more.
-gate, limit, report, files = int(sys.argv[1]), int(sys.argv[2]), sys.argv[4], sys.argv[5:]
+gate, limit, report, record, files = int(sys.argv[1]), int(sys.argv[2]), sys.argv[4], sys.argv[5], sys.argv[6:]
 try:
     cpus = len(os.sched_getaffinity(0))
 except AttributeError:  # macOS
@@ -1757,7 +1792,10 @@ failed = [f for i, f in enumerate(files) if ended.get(i, ("",))[0] != "exit 0"]
 say("--- %d files, %d at a time, %d s" % (len(files), jobs, time.monotonic() - began))
 if failed:
     say("--- failed: " + " ".join(failed))
-sys.exit(1 if failed or not files else 0)
+code = 1 if failed or told or not files else 0
+with open(record, "w") as out:  # as the shell of another step does: see run
+    out.write("%d\n" % code)
+sys.exit(code)
 PYSCRIPTS
 }
 
@@ -2067,8 +2105,8 @@ step licences python3 -I scripts/third-party-licenses.py --check
 # variable, are found by what they say, and go to $STEPS/skipped, a line for each,
 # with those of the script tests.
 #
-# Succeeds when the test step says how many tests it ran, that is not none, and
-# all of the above holds.
+# Succeeds when the test step says how many tests it ran, that is not none, no test
+# or doctest failed, whatever the exit code of its step, and all of the above holds.
 count_tests() {
   python3 -I - "$RUNNER" "$STEPS" "$SLOW_SAY" "$DEFERRED" <<'PYCOUNTS'
 import re, sys
@@ -2188,7 +2226,7 @@ if programs and tests and tests != "tests not counted":
 elif programs:
     say += "; deferred to the full gate and not counted here: %s (tests not counted)" % programs
 print(say)
-sys.exit(0 if ran and not wrong and (summary or not nextest) else 1)
+sys.exit(0 if ran and not failed and not wrong and (summary or not nextest) else 1)
 PYCOUNTS
 }
 COUNTS="$(count_tests)" && GOOD="$GOOD test-count"
