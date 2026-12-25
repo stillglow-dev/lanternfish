@@ -45,8 +45,11 @@ use crate::model::{Ecosystem, ModuleIdx};
 /// with, checksums and copies that came along; Cargo, the version of a package
 /// has to be the one in its entry. 5: npm, what npm 12 does not read or fetch
 /// ([`StartsReason::DependsOnNpmVersion`]); Cargo, a new member without
-/// dependencies, and features of a patch.
-pub const LOCK_VERSION: &str = "5";
+/// dependencies, and features of a patch. 6: npm, a `.npmrc` that was not read
+/// or not surely understood, strict settings, and addresses that are not plain;
+/// Cargo, features below a patch, and a configuration that leads to another
+/// one.
+pub const LOCK_VERSION: &str = "6";
 
 /// Limits on hostile lockfiles. They apply per lockfile or per snapshot and
 /// never per corpus, so one repository cannot use up another's. The byte,
@@ -989,16 +992,18 @@ pub enum StartsReason {
     OptionalNotRecorded,
     /// npm: the versions of npm do not agree on the lockfile. npm 12 does not
     /// read `npm-shrinkwrap.json`, and does not fetch from a git repository or
-    /// from outside the registry unless it is told to; older versions do. All
-    /// that can be compared agrees.
+    /// from outside the registry unless it is told to; older versions do. Or
+    /// the project has a strict setting that only newer ones know. All that can
+    /// be compared agrees.
     DependsOnNpmVersion,
     /// npm: the module reaches a package through a version 1 lockfile, which
     /// does not say which peers a package needs. So one that is missing
     /// cannot be seen. All that can be compared agrees.
     PeersNotRecorded,
-    /// Cargo: a crate from outside the repository is used, and a `Cargo.lock`
-    /// does not say for which of its features it was made. Others can need
-    /// more packages. All that can be compared agrees.
+    /// Cargo: a crate from outside the repository is used, or a package of the
+    /// repository of which such a crate can turn features on through a patch.
+    /// A `Cargo.lock` does not say for which features it was made. Others can
+    /// need more packages. All that can be compared agrees.
     FeaturesNotRecorded,
 }
 

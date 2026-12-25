@@ -101,6 +101,9 @@ struct Beside<'t> {
     /// refuses one in a file of version 2 or 3, and older versions pass over
     /// it.
     is_changed: bool,
+    /// Whether an entry other than the project has a script for its
+    /// installation.
+    has_scripts: bool,
     /// Whether something was skipped of which it is not known who needs it.
     lost: bool,
     /// For version 1, what each entry has. `None` for the later versions.
@@ -217,6 +220,7 @@ fn read_document<'t>(
             has_lone_checksum: false,
             has_wrong_checksum: false,
             is_changed: false,
+            has_scripts: false,
             lost,
             written: (version == "1").then(Vec::new),
             folders: Vec::new(),
@@ -410,6 +414,8 @@ impl<'t> Reader<'t, '_> {
         if is_set("extraneous") {
             self.beside.extraneous.insert(n);
         }
+        self.beside.has_scripts |=
+            folder != ROOT && truth(fields, "hasInstallScript") != Some(false);
         if is_set("inBundle") || is_set("bundled") {
             self.in_bundle.insert(n);
         }

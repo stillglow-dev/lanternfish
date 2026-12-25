@@ -22,15 +22,36 @@
 //! Only the `.npmrc` beside the lockfile counts. Those of members are ignored,
 //! and what a user or the environment sets is not in the repository. An
 //! address can hold credentials: it is only compared.
+//!
+//! Settings are read only from lines that surely mean to npm what they mean
+//! here. If there is one that does not, or the file cannot be read, nothing is
+//! known of any setting ([`Npm::is_unclear`]): it is not taken for one that is
+//! not there. The same for an address: one that npm would write in another way
+//! is taken for none that is known ([`Place::of`]).
+//!
+//! `strict-allow-scripts` makes npm 11 and 12 refuse a package with a script for
+//! its installation that nobody approved, and `strict-npmrc` makes npm 12 refuse
+//! a setting it does not know. Neither what is approved nor what each version
+//! knows is looked at.
 
 use std::collections::HashMap;
 
 use serde_json::Value;
 
 use super::semver::Meaning;
+use crate::work::step;
 
 /// The first version of npm with other rules.
 const NEW: u64 = 12;
+
+/// The most entries of `devEngines.packageManager` that are looked at, as many
+/// as candidates for a declaration ([`super::LockCaps::candidates`]).
+const MAX_TOOLS: usize = 64;
+
+/// The longest address that is taken apart, as long as the longest path in a
+/// lockfile ([`super::LockCaps::key_bytes`]). Two of the settings are compared
+/// for each package.
+const MAX_ADDRESS: usize = 4 * 1024;
 
 const NPMJS: Place<'static> = Place {
     scheme: "https",
@@ -47,6 +68,26 @@ enum Allow {
     None,
 }
 
+/// The `.npmrc` beside a `package.json`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Npmrc<'t> {
+    Absent,
+    /// It is there: a link, too large, or not UTF-8. npm goes by it all the
+    /// same.
+    Unread,
+    Text(&'t str),
+}
+
+impl<'t> Npmrc<'t> {
+    /// npm passes over a byte order mark, as over any space.
+    pub(crate) fn of(bytes: &'t [u8]) -> Self {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Npmrc::Text(text.strip_prefix('\u{feff}').unwrap_or(text)),
+            Err(_) => Npmrc::Unread,
+        }
+    }
+}
+
 /// What the `.npmrc` of a project sets.
 #[derive(Debug, Default)]
 struct Settings<'t> {
@@ -54,6 +95,11 @@ struct Settings<'t> {
     allow_remote: Option<Allow>,
     engine_strict: bool,
     extension_file: bool,
+    strict_scripts: bool,
+    strict_npmrc: bool,
+    /// Whether it is not sure what npm finds in the file. Then nothing else
+    /// here counts.
+    unclear: bool,
     /// `None` within: it is not known which one. Each address is taken apart
     /// here, once for all packages.
     registry: Option<Option<Place<'t>>>,
@@ -67,20 +113,22 @@ impl<'t> Settings<'t> {
     fn read(text: &'t str) -> Self {
         let mut out = Settings::default();
         for line in text.split(['\n', '\r']) {
-            let line = line.trim();
+            step(line.len() + 1);
+            let line = line.trim_ascii();
             if line.is_empty() || line.starts_with([';', '#']) {
                 continue;
-            }
-            // What follows is in a section, and npm takes no setting from one.
-            if line.starts_with('[') && line.ends_with(']') {
-                break;
             }
             let (key, value) = match line.split_once('=') {
                 Some((key, value)) => (key, plain(value)),
                 None => (line, Some("true")),
             };
-            let Some(key) = plain(key) else {
-                continue;
+            // What follows a section is in it, but not if the line starts with
+            // a space. JavaScript has other spaces than ASCII, and ends a line
+            // at some of them.
+            let is_clear = !line.starts_with('[') && line.bytes().all(is_printed);
+            let Some(key) = plain(key).filter(|key| is_clear && !is_list(key)) else {
+                out.unclear = true;
+                return out;
             };
             // Of two the last one counts. One that is not understood allows
             // nothing.
@@ -95,6 +143,8 @@ impl<'t> Settings<'t> {
                 "engine-strict" => out.engine_strict = value == Some("true"),
                 // Also one that is empty or not there: npm 12 refuses it.
                 "extension-file" => out.extension_file = !matches!(value, Some("null" | "false")),
+                "strict-allow-scripts" => out.strict_scripts = value != Some("false"),
+                "strict-npmrc" => out.strict_npmrc = value != Some("false"),
                 "registry" => out.registry = Some(value.and_then(Place::of)),
                 "replace-registry-host" => out.replaces = Some(value),
                 key => {
@@ -106,6 +156,28 @@ impl<'t> Settings<'t> {
         }
         out
     }
+}
+
+fn is_printed(b: u8) -> bool {
+    matches!(b, b'\t' | b' '..=b'~')
+}
+
+/// Whether a key adds to the list of a setting that is read here. None of them
+/// is a list, and npm does not pass over that: `extension-file[]=` makes npm 12
+/// refuse the lockfile.
+fn is_list(key: &str) -> bool {
+    let read = [
+        "allow-git",
+        "allow-remote",
+        "engine-strict",
+        "extension-file",
+        "registry",
+        "replace-registry-host",
+        "strict-allow-scripts",
+        "strict-npmrc",
+    ];
+    key.strip_suffix("[]")
+        .is_some_and(|key| read.contains(&key) || key.ends_with(":registry"))
 }
 
 /// A key or a value without its quotes and what is said after it. `None`: it
@@ -144,12 +216,16 @@ impl Engines {
 }
 
 /// Whether `devEngines.packageManager` stops npm 12: no entry agrees with it,
-/// and the last one says that this is an error.
+/// and the last one says that this is an error. Of too many none is looked at,
+/// and npm 12 counts.
 fn stops_new(wanted: &Value) -> bool {
     let all = match wanted {
         Value::Array(all) => all.as_slice(),
         one => std::slice::from_ref(one),
     };
+    if all.len() > MAX_TOOLS {
+        return false;
+    }
     let on_fail = all.last().and_then(|last| last.get("onFail"));
     let is_error = match on_fail {
         None => true,
@@ -157,6 +233,7 @@ fn stops_new(wanted: &Value) -> bool {
     };
     let is_npm = |tool: &Value| tool.get("name").and_then(Value::as_str) == Some("npm");
     let leaves_out = |tool: &Value| {
+        step(1);
         let version = tool.get("version").and_then(Value::as_str);
         is_npm(tool) && version.is_some_and(leaves_out_new)
     };
@@ -188,9 +265,15 @@ pub(super) struct Fetched<'t> {
 }
 
 impl<'t> Npm<'t> {
-    /// `npmrc`: the text of the file beside the `package.json`.
-    pub(crate) fn of(engines: Engines, npmrc: Option<&'t str>) -> Self {
-        let settings = npmrc.map(Settings::read).unwrap_or_default();
+    pub(crate) fn of(engines: Engines, npmrc: Npmrc<'t>) -> Self {
+        let settings = match npmrc {
+            Npmrc::Absent => Settings::default(),
+            Npmrc::Unread => Settings {
+                unclear: true,
+                ..Settings::default()
+            },
+            Npmrc::Text(text) => Settings::read(text),
+        };
         let by_engines = engines.by_engines && settings.engine_strict && !engines.has_dev_engines;
         Npm {
             is_older: engines.by_dev_engines || by_engines,
@@ -198,9 +281,22 @@ impl<'t> Npm<'t> {
         }
     }
 
-    /// Whether `.npmrc` names a file with which npm 12 changes packages.
+    /// Whether `.npmrc` names a file with which npm 12 changes packages, or can
+    /// name one.
     pub(crate) fn has_extension_file(&self) -> bool {
-        self.settings.extension_file
+        self.settings.extension_file || self.is_unclear()
+    }
+
+    /// Whether there is a `.npmrc` of which it is not known what it sets.
+    fn is_unclear(&self) -> bool {
+        self.settings.unclear
+    }
+
+    /// Whether a version of npm refuses to install, whatever the packages are.
+    /// `has_scripts`: whether one of them has a script for its installation.
+    pub(super) fn is_strict(&self, has_scripts: bool) -> bool {
+        (self.settings.strict_scripts && has_scripts)
+            || (self.settings.strict_npmrc && !self.is_older)
     }
 
     /// Whether every version of npm fetches a package.
@@ -231,7 +327,11 @@ impl<'t> Npm<'t> {
         let replaced = match self.settings.replaces {
             None | Some(Some("npmjs")) => address.host.eq_ignore_ascii_case("registry.npmjs.org"),
             Some(Some("always")) => true,
-            Some(Some(host)) => address.host.eq_ignore_ascii_case(host),
+            // npm has the host of the address in lower case, and this as it is.
+            Some(Some(host)) => {
+                address.host.eq_ignore_ascii_case(host)
+                    && !host.bytes().any(|b| b.is_ascii_uppercase())
+            }
             Some(None) => false,
         };
         let registry = self.settings.registry.unwrap_or(Some(NPMJS));
@@ -245,7 +345,9 @@ impl<'t> Npm<'t> {
             // The path of an address is kept below that of the registry.
             return registry.is_some_and(|r| r.is_same_host(&target) && target.is_above(r.path));
         }
-        address.is_same_host(&target) && target.is_above(address.path)
+        // An address that is the folder itself is not below it.
+        let own = target.path.strip_suffix('/').unwrap_or(target.path);
+        address.is_same_host(&target) && target.is_above(address.path) && address.path != own
     }
 }
 
@@ -261,7 +363,15 @@ enum Way {
 impl Way {
     fn of(address: &str) -> Self {
         let Some(place) = Place::of(address) else {
-            return Way::Git;
+            // npm can read one that is not plain as either.
+            let scheme = address.split(':').next().unwrap_or(address);
+            let is_web = ["https", "http"]
+                .iter()
+                .any(|s| scheme.eq_ignore_ascii_case(s));
+            return match is_web || !is_plain(address) {
+                true => Way::Either,
+                false => Way::Git,
+            };
         };
         let host = place.host.strip_prefix("www.").unwrap_or(place.host);
         let is = |name: &str| host.eq_ignore_ascii_case(name);
@@ -285,6 +395,13 @@ impl Way {
     }
 }
 
+/// Whether an address has nothing that is written in another way before it is
+/// used, such as a backslash, which stands for `/`.
+fn is_plain(address: &str) -> bool {
+    let is_kept = |b: u8| matches!(b, b'!'..=b'~') && b != b'\\';
+    address.len() <= MAX_ADDRESS && address.bytes().all(is_kept)
+}
+
 /// The parts of an `https:` or `http:` address.
 #[derive(Debug, Clone, Copy)]
 struct Place<'t> {
@@ -295,16 +412,36 @@ struct Place<'t> {
 }
 
 impl<'t> Place<'t> {
+    /// `None` also for one that JavaScript's `URL` changes, but for upper case
+    /// in the host: with `.` or `..` in the path, or with a host that is not
+    /// plain.
     fn of(address: &'t str) -> Option<Self> {
+        step(address.len().min(MAX_ADDRESS));
+        if !is_plain(address) {
+            return None;
+        }
         let (scheme, rest) = address.split_once("://")?;
         if !["https", "http"].contains(&scheme) {
             return None;
         }
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let (host, path) = rest.split_at(end);
+        let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+        let (name, port) = host.split_once(':').unwrap_or((host, "0"));
+        let is_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+        let is_host = !name.is_empty() && name.bytes().all(is_name);
+        let is_port = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+        // `%2e` is a dot as well.
+        let is_dots = |part: &str| {
+            let part = part.to_ascii_lowercase().replace("%2e", ".");
+            [".", ".."].contains(&part.as_str())
+        };
+        if !is_host || !is_port || path.split(['/', '?', '#']).any(is_dots) {
+            return None;
+        }
         Some(Place {
             scheme,
-            host: host.rsplit_once('@').map_or(host, |(_, host)| host),
+            host,
             path: path.strip_prefix('/').unwrap_or(path),
         })
     }
@@ -326,10 +463,11 @@ impl<'t> Place<'t> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::work::steps_of;
 
     fn older(manifest: &str, npmrc: &str) -> bool {
         let manifest = serde_json::from_str(manifest).unwrap();
-        Npm::of(Engines::of(&manifest), Some(npmrc)).is_older
+        Npm::of(Engines::of(&manifest), Npmrc::Text(npmrc)).is_older
     }
 
     /// Each was tried with npm 10.9.11, 11.21.3 and 12.2.3.
@@ -357,6 +495,9 @@ mod tests {
                 false,
             ),
             (r#"{"name":"npm","version":"<=12"}"#, false),
+            (r#"{"name":"npm","version":"<=11.99.0"}"#, true),
+            (r#"{"name":"npm","version":"<=12.0.0"}"#, false),
+            (r#"{"name":"npm","version":"12.0.0"}"#, false),
             (r#"{"name":"npm","version":">=10"}"#, false),
             (r#"{"name":"npm","version":"^11 || >=13"}"#, false),
             (r#"{"name":"npm"}"#, false),
@@ -374,6 +515,185 @@ mod tests {
         assert!(!older(both, "engine-strict=true"));
     }
 
+    /// npm looks at all of them, and here only so many are.
+    #[test]
+    fn too_many_entries_of_dev_engines_settle_nothing() {
+        let of = |n: usize| {
+            let one = r#"{"name":"npm","version":"<12"}"#;
+            let all = vec![one; n].join(",");
+            let manifest = format!(r#"{{"devEngines":{{"packageManager":[{all}]}}}}"#);
+            let manifest = serde_json::from_str(&manifest).unwrap();
+            let mut settled = false;
+            let steps = steps_of(|| settled = Engines::of(&manifest).by_dev_engines);
+            (settled, steps)
+        };
+        assert_eq!(of(MAX_TOOLS), (true, MAX_TOOLS as u64));
+        assert_eq!(of(MAX_TOOLS + 1), (false, 0));
+        assert_eq!(of(5000), (false, 0));
+    }
+
+    /// Each line is read once, and so is each address in it. What is set is
+    /// looked up for a package, however many scopes there are, and compared
+    /// with it up to a length.
+    #[test]
+    fn an_npmrc_takes_steps_as_it_is_long() {
+        let text = |n: usize| -> String {
+            let line = |i| format!("@s{i:05}:registry=https://h{i:05}.example/npm/\n");
+            (0..n).map(line).collect()
+        };
+        let package = Fetched {
+            address: "https://h00001.example/npm/@s00001/a/-/a-1.0.0.tgz",
+            name: "@s00001/a",
+            by_range: true,
+            by_root: false,
+        };
+        let of = |n: usize| {
+            let text = text(n);
+            let read = steps_of(|| drop(Settings::read(&text)));
+            assert!(read < 2 * text.len() as u64, "{read}");
+            let npm = Npm::of(Engines::default(), Npmrc::Text(&text));
+            let fetched = steps_of(|| assert!(npm.fetches(package)));
+            (read, fetched)
+        };
+        let (few, many) = (of(100), of(1600));
+        // One more for what follows the last line.
+        assert_eq!((16 * (few.0 - 1) + 1, few.1), many);
+        // A long address is no address.
+        let long = |n: usize| format!("https://h.example/{}", "a".repeat(n - 18));
+        assert!(Place::of(&long(MAX_ADDRESS)).is_some());
+        assert!(Place::of(&long(MAX_ADDRESS + 1)).is_none());
+        let long = long(100 * MAX_ADDRESS);
+        let steps = steps_of(|| assert!(Place::of(&long).is_none()));
+        assert_eq!(steps, MAX_ADDRESS as u64);
+    }
+
+    /// npm finds other settings in such a file than are read here, or none. It
+    /// is not taken for one that sets nothing. Tried with npm 12.2.3.
+    #[test]
+    fn a_line_that_npm_can_read_otherwise_leaves_all_settings_open() {
+        let is_unclear = |text: &str| Settings::read(text).unclear;
+        for text in [
+            // A section, or a key if there is a space before it.
+            "[x]\nallow-git=all",
+            " [x]\nextension-file=x.cjs",
+            "[extension-file]",
+            // A list of one.
+            "extension-file[]=",
+            "extension-file[] = x.cjs",
+            "registry[]=https://other.example/",
+            "@s:registry[]=https://other.example/",
+            // The environment can make it any other key.
+            "${X}-file=x.cjs",
+            "extension\\-file=x.cjs",
+            // JavaScript has these for spaces, or ends a line there.
+            "\u{a0}extension-file=x.cjs",
+            "\u{b}extension-file=x.cjs",
+            "\u{85}allow-git=all",
+            "allow-git=all\u{2028}",
+            "\u{feff}extension-file=x.cjs",
+        ] {
+            assert!(is_unclear(text), "{text:?}");
+            let npm = Npm::of(Engines::default(), Npmrc::Text(text));
+            assert!(npm.has_extension_file(), "{text:?}");
+        }
+        for text in [
+            "",
+            "# f\u{fc}r npm\n; \u{2028}\n\t# x",
+            "\tallow-git\t=\tall",
+            // Lists of other settings, and what only the environment knows.
+            "public-hoist-pattern[]=*x*\nomit[]=dev",
+            "//registry.npmjs.org/:_authToken=${TOKEN}",
+        ] {
+            assert!(!is_unclear(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn strict_settings_make_a_version_of_npm_refuse() {
+        let is_strict = |text: &str, engines: &str, has_scripts: bool| {
+            let engines = serde_json::from_str(engines).unwrap();
+            Npm::of(Engines::of(&engines), Npmrc::Text(text)).is_strict(has_scripts)
+        };
+        let older = r#"{"devEngines":{"packageManager":{"name":"npm","version":"<12"}}}"#;
+        for (text, scripts, by_any, by_older) in [
+            ("", true, false, false),
+            ("strict-allow-scripts=true", true, true, true),
+            ("strict-allow-scripts", true, true, true),
+            ("strict-allow-scripts=true", false, false, false),
+            ("strict-allow-scripts=false", true, false, false),
+            ("strict-npmrc=true", false, true, false),
+            ("strict-npmrc=false", false, false, false),
+        ] {
+            assert_eq!(is_strict(text, "{}", scripts), by_any, "{text}");
+            assert_eq!(is_strict(text, older, scripts), by_older, "{text}");
+        }
+    }
+
+    /// What JavaScript's `URL` changes before npm compares it is not known to be
+    /// in the registry.
+    #[test]
+    fn an_address_that_is_not_plain_is_in_no_registry() {
+        let is_in = |npmrc: &str, address: &str| {
+            Npm::of(Engines::default(), Npmrc::Text(npmrc)).fetches(Fetched {
+                address,
+                name: "a",
+                by_range: true,
+                by_root: false,
+            })
+        };
+        let other = "registry=https://other.example/npm/";
+        for address in [
+            "https://other.example/npm/a/-/a-1.0.0.tgz",
+            "https://u:p@other.example/npm/a..b/a-1.0.0.tgz",
+        ] {
+            assert!(is_in(other, address), "{address}");
+        }
+        for address in [
+            "https://other.example/npm/../a/-/a-1.0.0.tgz",
+            "https://other.example/npm/%2e%2E/a/-/a-1.0.0.tgz",
+            "https://other.example/npm/./a/-/a-1.0.0.tgz",
+            "https://other.example/npm/x\\..\\..\\a-1.0.0.tgz",
+            "https://m.example\\@other.example/npm/a-1.0.0.tgz",
+            "https://other.example/npm/\ta-1.0.0.tgz",
+            "https://other.example:/npm/a-1.0.0.tgz",
+            // The folder itself.
+            "https://other.example/npm",
+        ] {
+            assert!(!is_in(other, address), "{address}");
+        }
+        let above = "registry=https://h.example/x/..";
+        assert!(!is_in(above, "https://h.example/x/../a.tgz"));
+        assert!(!is_in(
+            "registry=https://h%2eexample/",
+            "https://h%2eexample/a.tgz"
+        ));
+        assert!(!is_in("registry=https:///npm/", "https:///npm/a.tgz"));
+        for host in ["h.example:", "h.example:x"] {
+            let registry = format!("registry=https://{host}/");
+            assert!(
+                !is_in(&registry, &format!("https://{host}/a.tgz")),
+                "{host}"
+            );
+        }
+    }
+
+    /// The host of a repository can be asked for it in two ways, and both have
+    /// to be allowed.
+    #[test]
+    fn what_can_be_fetched_in_two_ways_needs_both() {
+        let of = |npmrc: &str| {
+            Npm::of(Engines::default(), Npmrc::Text(npmrc)).fetches(Fetched {
+                address: "https://github.com/o/r",
+                name: "r",
+                by_range: false,
+                by_root: false,
+            })
+        };
+        assert!(!of("allow-git=all"));
+        assert!(!of("allow-remote=all"));
+        assert!(of("allow-git=all\nallow-remote=all"));
+    }
+
     #[test]
     fn an_npmrc_is_read_as_npm_does() {
         for (text, allow) in [
@@ -387,7 +707,6 @@ mod tests {
             ("allow-git=all\nallow-git=none", Some(Allow::None)),
             ("allow-git=${GIT}", Some(Allow::None)),
             ("allow-git", Some(Allow::None)),
-            ("[x]\nallow-git=all", None),
             ("# allow-git=all", None),
             ("; allow-git=all", None),
             ("allow_git=all", None),
@@ -432,13 +751,37 @@ mod tests {
             ("@t:registry=https://other.example/npm/", other, false),
             ("replace-registry-host=always", other, true),
             ("replace-registry-host=other.example", other, true),
+            // npm compares it with a host in lower case.
+            ("replace-registry-host=OTHER.example", other, false),
+            // The registry in use takes the place of npm's own one, and the
+            // address is then held to that of the scope.
+            (
+                "registry=https://m.example/npm/\n@s:registry=https://m.example/npm/",
+                npmjs,
+                true,
+            ),
+            (
+                "registry=https://m.example/npm/\n@s:registry=https://m.example/",
+                npmjs,
+                true,
+            ),
+            (
+                "registry=https://m.example/npm/\n@s:registry=https://m.example/own/",
+                npmjs,
+                false,
+            ),
+            (
+                "registry=https://m.example/npm/\n@s:registry=https://o.example/npm/",
+                npmjs,
+                false,
+            ),
             ("replace-registry-host=never", other, false),
             ("replace-registry-host=never", npmjs, true),
             ("allow-remote=all", other, true),
             ("allow-git=all", other, false),
         ] {
             let of = |by_range| {
-                Npm::of(Engines::default(), Some(npmrc)).fetches(Fetched {
+                Npm::of(Engines::default(), Npmrc::Text(npmrc)).fetches(Fetched {
                     address,
                     name: "@s/a",
                     by_range,
@@ -453,7 +796,12 @@ mod tests {
 
     #[test]
     fn an_address_is_fetched_as_npm_reads_it() {
+        let long = format!("https://h.example/{}", "a".repeat(MAX_ADDRESS));
         for (address, way) in [
+            (&long[..], Way::Either),
+            ("HTTPS://host.example/o/r.tgz", Way::Either),
+            ("https://host.example/o/../r.tgz", Way::Either),
+            ("host.example\\o:r", Way::Either),
             ("git+ssh://git@github.com/o/r.git#0123", Way::Git),
             ("git+https://host.example/o/r.git", Way::Git),
             ("git@host.example:o/r.git", Way::Git),

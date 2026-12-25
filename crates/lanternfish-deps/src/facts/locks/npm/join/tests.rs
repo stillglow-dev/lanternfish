@@ -4,7 +4,7 @@
 use super::*;
 use crate::facts::locks::LockContent;
 use crate::facts::locks::npm::address::BYTES_READ;
-use crate::facts::locks::npm::config::Engines;
+use crate::facts::locks::npm::config::{Engines, Npmrc};
 use crate::facts::locks::tests::{Joined, join as join_as_it_is};
 
 const STALE: &str = "partial stale_lockfile";
@@ -86,7 +86,7 @@ fn alone(file: &SourceFile, project: Manifest<'_>, caps: &LockCaps) -> LockOccur
         members_known: true,
         is_changed: false,
         only_older: false,
-        npm: &Npm::of(Engines::default(), Some(FROM_EVERYWHERE)),
+        npm: &Npm::of(Engines::default(), Npmrc::Text(FROM_EVERYWHERE)),
         work: &work,
     };
     occurrence(file, &[project], rest, |_| None, &Limits::DEFAULT, caps)
@@ -3542,7 +3542,7 @@ fn an_override_that_is_not_compared_for_want_of_steps_is_said() {
             optional_peer: true,
         };
         let work = RefCell::new(Work::new(steps));
-        let npm = Npm::of(Engines::default(), Some(FROM_EVERYWHERE));
+        let npm = Npm::of(Engines::default(), Npmrc::Text(FROM_EVERYWHERE));
         let rest = Rest {
             only_older: false,
             npm: &npm,
@@ -5636,6 +5636,250 @@ fn an_extension_file_in_an_npmrc_leaves_a_lockfile_in_doubt() {
     assert_eq!(by_version("", "extension-file=x.cjs", X, Y), NOT_COMPARED);
     assert_eq!(by_version("", "extension-file=", X, Y), NOT_COMPARED);
     assert_eq!(by_version("", "extension-file=null", X, Y), "read");
+}
+
+/// What a `.npmrc` sets counts also where it cannot be read: too large, a link,
+/// or not UTF-8. npm 12.2.3 goes by it all the same.
+#[test]
+fn an_npmrc_that_was_not_read_is_not_absent() {
+    let own = r#""dependencies":{"x":"1"}"#;
+    let lock = v3(&[
+        &format!(r#""":{{{own}}}"#),
+        &format!(
+            r#""node_modules/x":{{"version":"1.0.0","resolved":"{}"}}"#,
+            X[1]
+        ),
+    ]);
+    let manifest = format!("{{{own}}}");
+    let of = |npmrc: Option<&[u8]>, unread: &[&str]| {
+        let mut files = vec![
+            ("package.json", manifest.as_bytes()),
+            ("package-lock.json", lock.as_bytes()),
+        ];
+        files.extend(npmrc.map(|bytes| (".npmrc", bytes)));
+        let files: Vec<SourceFile> = files
+            .into_iter()
+            .map(|(path, bytes)| SourceFile {
+                path: path.into(),
+                blob_oid: path.into(),
+                kind: crate::parser::FileKind::Manifest,
+                bytes: bytes.into(),
+            })
+            .collect();
+        let unread: Vec<String> = unread.iter().map(|p| (*p).to_string()).collect();
+        let out = crate::EcosystemParser::parse(
+            &crate::js::JsParser,
+            &crate::ParseInput {
+                snapshot: &crate::SnapshotId {
+                    repo_id: "acme/app".into(),
+                    ref_name: "refs/heads/main".into(),
+                    commit: "c1".into(),
+                },
+                files: &files,
+                unread: &unread,
+                gitlinks: &[],
+                symlinks: &[],
+                superproject_url: "https://example.test/x.git",
+                limits: &Limits::DEFAULT,
+            },
+        );
+        out.locks[0].modules[0].state
+    };
+    assert_eq!(of(None, &[]), StartsState::Read);
+    assert_eq!(of(None, &["p/.npmrc"]), StartsState::Read);
+    assert_eq!(of(None, &[".npmrc"]), super::NOT_COMPARED);
+    assert_eq!(of(Some(b"# for npm\n"), &[]), StartsState::Read);
+    assert_eq!(of(Some(b"# f\xfcr npm\n"), &[]), super::NOT_COMPARED);
+    let marked = b"\xef\xbb\xbfextension-file=x.cjs\n";
+    assert_eq!(of(Some(marked), &[]), super::NOT_COMPARED);
+    assert_eq!(of(Some(b"\xef\xbb\xbf# for npm\n"), &[]), StartsState::Read);
+}
+
+/// A long `devEngines` and a long `.npmrc` are gone through once, however many
+/// members the workspace has.
+#[test]
+fn a_long_manifest_and_npmrc_take_linear_time() {
+    let of = |n: usize| {
+        let tools = vec![r#"{"name":"npm","version":"11"}"#; n].join(",");
+        let own = r#""workspaces":["p/*"],"dependencies":{"x":"1"}"#;
+        let root = format!(r#"{{{own},"devEngines":{{"packageManager":[{tools}]}}}}"#);
+        let scope = |i| format!("@s{i}:registry=https://h{i}.example/npm/\n");
+        let npmrc: String = (0..n).map(scope).collect();
+        let mut packages = vec![
+            format!(r#""":{{{own}}}"#),
+            format!(
+                r#""node_modules/x":{{"version":"1.0.0","resolved":"{}"}}"#,
+                X[1]
+            ),
+        ];
+        let mut files = vec![("package.json".to_string(), root)];
+        for m in (0..n / 4).map(|i| format!("m{i}")) {
+            let own = format!(r#""name":"{m}","version":"1.0.0""#);
+            packages.push(format!(
+                r#""node_modules/{m}":{{"resolved":"p/{m}","link":true}}"#
+            ));
+            packages.push(format!(r#""p/{m}":{{{own}}}"#));
+            files.push((format!("p/{m}/package.json"), format!("{{{own}}}")));
+        }
+        let packages: Vec<&str> = packages.iter().map(String::as_str).collect();
+        files.push(("package-lock.json".into(), v3(&packages)));
+        files.push((".npmrc".into(), npmrc));
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&p[..], &t[..])).collect();
+        let once = || {
+            let start = std::time::Instant::now();
+            assert_eq!(join_as_it_is(&files).state("package.json"), "read");
+            start.elapsed()
+        };
+        // The faster one, so that a pause of the machine does not count.
+        once().min(once())
+    };
+    let (few, many) = (of(1000), of(8000));
+    assert!(many < 24 * few, "{few:?} and {many:?}");
+}
+
+/// A link and a file that is too large are among those that were not read.
+#[test]
+fn an_npmrc_in_the_tree_that_is_not_given_is_noted() {
+    let entry = |mode, path: &str| lanternfish_core::TreeEntry {
+        mode,
+        oid: "0".into(),
+        size: Some(1),
+        path: path.as_bytes().to_vec(),
+    };
+    let entries = [
+        entry(lanternfish_core::EntryMode::Symlink, ".npmrc"),
+        entry(lanternfish_core::EntryMode::Regular, "a/.npmrc"),
+        entry(lanternfish_core::EntryMode::Regular, "b/.npmrc"),
+    ];
+    let group = crate::ParserGroup::Js;
+    let found = crate::parser::unread_manifests(group, &entries, ["b/.npmrc"]);
+    assert_eq!(found, [".npmrc", "a/.npmrc"]);
+}
+
+/// With `strict-allow-scripts` npm 11 and 12 refuse a package with an install
+/// script that is not approved, and npm 10 installs it. What is approved is not
+/// looked at. The scripts of the project itself need nobody's leave.
+#[test]
+fn an_install_script_counts_where_each_has_to_be_approved() {
+    let of = |npmrc: &str, root: &str, x: &str| {
+        let own = r#""dependencies":{"x":"1"}"#;
+        let lock = v3(&[
+            &format!(r#""":{{{own}{root}}}"#),
+            &format!(
+                r#""node_modules/x":{{"version":"1.0.0","resolved":"{}"{x}}}"#,
+                X[1]
+            ),
+        ]);
+        join_as_it_is(&[
+            ("package.json", &format!("{{{own}}}")),
+            ("package-lock.json", &lock),
+            (".npmrc", npmrc),
+        ])
+        .state("package.json")
+    };
+    let mark = r#","hasInstallScript":true"#;
+    let strict = "strict-allow-scripts=true";
+    assert_eq!(of(strict, "", mark), BY_NPM);
+    assert_eq!(of(strict, "", ""), "read");
+    assert_eq!(of(strict, mark, ""), "read");
+    assert_eq!(of(strict, "", r#","hasInstallScript":false"#), "read");
+    assert_eq!(of("", "", mark), "read");
+    assert_eq!(of("strict-npmrc=true", "", ""), BY_NPM);
+}
+
+/// Whether npm fetches a package goes by all who ask for it, by whether one of
+/// them is the project or a member, and by the name of its folder.
+#[test]
+fn what_is_fetched_goes_by_who_asks_for_it() {
+    let own = |needs: &str| format!(r#""dependencies":{{{needs}}}"#);
+    let of = |npmrc: &str, root: &str, packages: &[&str], files: &[(&str, &str)]| {
+        let first = format!(r#""":{{{}}}"#, own(root));
+        let mut all = vec![&first[..]];
+        all.extend(packages);
+        let (manifest, lock) = (format!("{{{}}}", own(root)), v3(&all));
+        let mut given = vec![
+            ("package.json", &manifest[..]),
+            ("package-lock.json", &lock),
+            (".npmrc", npmrc),
+        ];
+        given.extend(files);
+        join_as_it_is(&given).state("package.json")
+    };
+    // One asks by a range and the other by the address of the same package.
+    let y = format!(
+        r#""node_modules/y":{{"version":"1.0.0","resolved":"{}"}}"#,
+        Y[1]
+    );
+    let x = |y: &str| {
+        format!(
+            r#""node_modules/x":{{"version":"1.0.0","resolved":"{}","dependencies":{{"y":"{y}"}}}}"#,
+            X[1]
+        )
+    };
+    let needs = r#""x":"1","y":"1""#;
+    assert_eq!(of("", needs, &[&x("1"), &y], &[]), "read");
+    assert_eq!(of("", needs, &[&x(Y[1]), &y], &[]), BY_NPM);
+
+    // `root` is for the project and its members, and not for another folder.
+    let url = "https://h.example/z.tgz";
+    let z = format!(r#""node_modules/z":{{"version":"1.0.0","resolved":"{url}"}}"#);
+    let f = own(&format!(r#""z":"{url}""#));
+    let folder = [
+        r#""node_modules/f":{"resolved":"f","link":true}"#.to_string(),
+        format!(r#""f":{{"name":"f","version":"1.0.0",{f}}}"#),
+        z,
+    ];
+    let folder: Vec<&str> = folder.iter().map(String::as_str).collect();
+    let manifest = format!(r#"{{"name":"f","version":"1.0.0",{f}}}"#);
+    let files = [("f/package.json", &manifest[..])];
+    let state = |npmrc: &str| of(npmrc, r#""f":"file:f""#, &folder, &files);
+    assert_eq!(state("allow-remote=all"), "read");
+    assert_eq!(state("allow-remote=root"), BY_NPM);
+
+    // The scope of an alias is that of its own name.
+    let alias = |name: &str| {
+        let needs = format!(r#""{name}":"npm:@s/a@1""#);
+        let a = format!(
+            r#""node_modules/{name}":{{"name":"@s/a","version":"1.0.0","resolved":"https://registry.npmjs.org/@s/a/-/a-1.0.0.tgz"}}"#
+        );
+        of("@s:registry=https://o.example/", &needs, &[&a], &[])
+    };
+    assert_eq!(alias("b"), "read");
+    assert_eq!(alias("@s/b"), BY_NPM);
+}
+
+/// That a package is missing comes before that npm 12 does not fetch another
+/// one: no version of npm takes the lockfile then.
+#[test]
+fn a_lockfile_with_a_gap_does_not_go_by_the_version_of_npm() {
+    let lock = |more: &str| {
+        v3(&[
+            r#""":{"workspaces":["p/*"]}"#,
+            r#""node_modules/m":{"resolved":"p/m","link":true}"#,
+            r#""node_modules/n":{"resolved":"p/n","link":true}"#,
+            r#""p/m":{"name":"m","version":"1.0.0","dependencies":{"x":"1"}}"#,
+            r#""p/n":{"name":"n","version":"1.0.0","dependencies":{"y":"1"}}"#,
+            r#""node_modules/x":{"version":"1.0.0","resolved":"https://mirror.example/x/-/x-1.0.0.tgz"}"#,
+            &format!(
+                r#""node_modules/y":{{"version":"1.0.0","resolved":"{}"{more}}}"#,
+                Y[1]
+            ),
+        ])
+    };
+    let of = |more: &str| {
+        let member = |name: &str, needs: &str| {
+            format!(r#"{{"name":"{name}","version":"1.0.0","dependencies":{{"{needs}":"1"}}}}"#)
+        };
+        join_as_it_is(&[
+            ("package.json", r#"{"workspaces":["p/*"]}"#),
+            ("package-lock.json", &lock(more)),
+            ("p/m/package.json", &member("m", "x")),
+            ("p/n/package.json", &member("n", "y")),
+        ])
+        .state("p/m/package.json")
+    };
+    assert_eq!(of(""), BY_NPM);
+    assert_eq!(of(r#","dependencies":{"gone":"1"}"#), NOT_COMPARED);
 }
 
 /// What came along is in the archive of another package, so a name that nobody

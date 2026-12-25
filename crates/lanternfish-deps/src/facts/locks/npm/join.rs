@@ -96,6 +96,9 @@
 //! | `packageExtensions`, `patchedDependencies`, `.npm-extension.cjs` and `.npm-extension.mjs` | npm 12 goes by them, and notes them in a lockfile of version 4, which is not read. It refuses versions 2 and 3 if the root has `packageExtensions`, whatever is in it, or one of the files, and if the root or a member has `patchedDependencies` with something in it: partial for all. The first and the files it ignores in a member. The same for the marks of these in a lockfile |
 //! | `extension-file` in the `.npmrc` beside the lockfile | npm 12 refuses versions 2 and 3 then, whether the file is there or not: partial for all |
 //! | `allow-git`, `allow-remote`, `registry`, `@scope:registry`, `replace-registry-host` in the same `.npmrc` | whether npm 12 fetches what is from git or from an address outside the registry: partial for all with a reason of its own if not |
+//! | a `.npmrc` there that cannot be read (a link, too large, not UTF-8), or has a line that npm can take for something else | partial for all, as if it named an `extension-file` |
+//! | `strict-allow-scripts` in it | npm 11 and 12 refuse a package with an install script that is not approved: partial for all with the same reason if any entry has such a script, approved or not |
+//! | `strict-npmrc` in it | npm 12 refuses a setting that it does not know: partial for all with that reason |
 //! | `npm-shrinkwrap.json` | npm 12 does not read it: partial for all with that reason, unless the same bytes are in a `package-lock.json` beside it |
 //! | `devEngines.packageManager`, and `engines.npm` with `engine-strict` in `.npmrc` | if they leave out npm 12, what only that refuses does not count: see [`super::config`] |
 //! | a folder that was a member or was asked for by its path, and is not any more | out of date, but partial if something still asks for its name, for then npm keeps it, or if it is marked as `extraneous`: npm 10 keeps that entry and npm 11 does not |
@@ -646,26 +649,30 @@ impl<'t, 'b> Join<'t, 'b> {
     /// Whether every version of npm fetches all that the lockfile has. If not,
     /// `npm ci` fails for all that share it.
     fn fetched(&self, npm: &Npm<'_>) -> StartsState {
+        if npm.is_strict(self.beside.has_scripts) {
+            return BY_VERSION;
+        }
         let entries = &self.graph.entries;
-        // By which name each is asked for, and whether that is by something
-        // else than a range, and by the project or a member.
-        let mut asked: Vec<(Option<&str>, bool, bool)> = vec![(None, false, false); entries.len()];
+        // By which name each is asked for, and whether the project or a member
+        // does.
+        let mut asked: Vec<(Option<&str>, bool)> = vec![(None, false); entries.len()];
         for a in &self.beside.asked {
-            let (name, by_other, by_root) = &mut asked[a.child as usize];
+            let (name, by_root) = &mut asked[a.child as usize];
             *name = Some(a.name);
-            *by_other |= !matches!(asked_by(a.spec), Spec::Range(_) | Spec::Npm(_));
             *by_root |= self.members.get(&a.parent).is_some_and(|(_, is_in)| *is_in);
         }
         let mut all = entries.iter().zip(&self.beside.addresses).zip(asked);
-        let is_fetched = all.all(|((e, address), (name, by_other, by_root))| {
+        let is_fetched = all.all(|((e, address), (name, by_root))| {
             let (Some(address), false) = (address.text, e.source == EntrySource::Local) else {
                 return true;
             };
             npm.fetches(Fetched {
                 address,
                 name: name.unwrap_or(&e.name),
-                // Version 1 does not state what the project asks for.
-                by_range: !by_other && e.source == EntrySource::Registry,
+                // One that is asked for by its address is not from a registry:
+                // see [`Reader::address`]. Version 1 does not state what the
+                // project asks for.
+                by_range: e.source == EntrySource::Registry,
                 by_root,
             })
         });
