@@ -58,10 +58,13 @@ use crate::version::{Scheme, Version};
 /// to a declaration, and what cannot be compared is `lock_unchecked`. 7: of
 /// several Gradle minimums the one that Gradle takes is the highest (`1.2.3`
 /// over `1.2-4`), a declared Gradle version is a minimum for what is published
-/// too, and `strictly`, `reject` and `force` are kept with it. Bump it
+/// too, and `strictly`, `reject` and `force` are kept with it. 8: Gradle keeps
+/// a release over a snapshot of its numbers (`1.5` over `1.5-1-SNAPSHOT`), and
+/// a catalog's `reject` list and `rejectAll`, and what the closure of
+/// `platform(...)` and the like says, are kept with the version. Bump it
 /// with every change of these rules: only facts of the same version are
 /// served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "7";
+pub const RESOLVER_VERSION: &str = "8";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

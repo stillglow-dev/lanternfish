@@ -3271,3 +3271,151 @@ fn gradle_closures_and_enforced_platforms_keep_their_version_rules() {
         }
     }
 }
+
+/// A catalog names what it rejects in a list, or rejects everything.
+#[test]
+fn a_catalog_keeps_what_it_rejects() {
+    let cases = [
+        (
+            r#"{ require = "1.5", reject = ["1.7"] }"#,
+            "require=1.5;reject=1.7",
+        ),
+        (
+            r#"{ strictly = "[1,2)", prefer = "1.5", reject = ["1.7", "1.8"] }"#,
+            "strictly=[1,2);prefer=1.5;reject=1.7,1.8",
+        ),
+        (
+            r#"{ strictly = "1.5", rejectAll = true }"#,
+            "strictly=1.5;reject=+",
+        ),
+        (
+            r#"{ require = "1.5", rejectAll = true }"#,
+            "require=1.5;reject=+",
+        ),
+        (r#"{ require = "1.5", rejectAll = false }"#, "1.5"),
+        (r#"{ require = "1.5", reject = [] }"#, "1.5"),
+        (
+            r#"{ require = "1.5", reject = [17] }"#,
+            "require=1.5;reject=?",
+        ),
+        (
+            r#"{ require = "1.5", reject = "1.7" }"#,
+            "require=1.5;reject=1.7",
+        ),
+    ];
+    let long = format!(
+        "{{ require = \"1.5\", reject = [{}] }}",
+        "\"1.7\",".repeat(200)
+    );
+    let long = (long.as_str(), "require=1.5;reject=?");
+    for (version, want) in cases.into_iter().chain([long]) {
+        let toml = format!(
+            "[versions]\nv = {version}\n[libraries]\n\
+             own = {{ module = \"g:own\", version = {version} }}\n\
+             shared = {{ module = \"g:shared\", version.ref = \"v\" }}\n"
+        );
+        let out = run(&[
+            ("gradle/libs.versions.toml", toml.as_str()),
+            (
+                "build.gradle.kts",
+                "plugins { id(\"java-library\") }\ndependencies {\n  \
+                 implementation(libs.own)\n  implementation(libs.shared)\n}\n",
+            ),
+        ]);
+        for name in ["g:own", "g:shared"] {
+            let d = one(&out, "build.gradle.kts", name);
+            assert_eq!(raw(d), Some(want), "{name} {version}");
+        }
+    }
+}
+
+/// A closure of `platform(...)` and the like says as much of the version as
+/// one of the configuration does.
+#[test]
+fn a_closure_inside_the_notation_counts() {
+    let strict = "{ version { strictly(\"1.5\") } }";
+    for (notation, want) in [
+        (format!("platform(\"g:a:1.5\") {strict}"), "strictly=1.5"),
+        (format!("platform(\"g:a:1.4\") {strict}"), "strictly=1.5"),
+        (format!("platform(\"g:a\") {strict}"), "strictly=1.5"),
+        (format!("platform(libs.a) {strict}"), "strictly=1.5"),
+        (
+            format!("testFixtures(\"g:a:1.5\") {strict}"),
+            "strictly=1.5",
+        ),
+        (
+            format!("enforcedPlatform(\"g:a:1.4\") {strict}"),
+            "strictly=1.5",
+        ),
+        (
+            "platform(\"g:a:1.5\") { version { reject(\"1.7\") } }".into(),
+            "require=1.5;reject=1.7",
+        ),
+        (
+            "platform(\"g:a:1.5\") { version { rejectAll() } }".into(),
+            "require=1.5;reject=?",
+        ),
+        // The closure runs after the version was made strict.
+        (
+            "enforcedPlatform(\"g:a:1.5\") { version { require(\"1.6\") } }".into(),
+            "1.6",
+        ),
+        (
+            "enforcedPlatform(\"g:a:1.5\") { version { reject(\"1.7\") } }".into(),
+            "force=1.5;reject=1.7",
+        ),
+        (
+            "enforcedPlatform(\"g:a:1.5\") { exclude(group = \"x\") }".into(),
+            "force=1.5",
+        ),
+        ("platform(\"g:a:1.5\") { because(\"x\") }".into(), "1.5"),
+    ] {
+        for (file, line) in [
+            ("build.gradle.kts", format!("implementation({notation})")),
+            ("build.gradle", format!("implementation({notation})")),
+            ("build.gradle", format!("implementation {notation}")),
+        ] {
+            let text =
+                format!("plugins {{ id(\"java-library\") }}\ndependencies {{\n  {line}\n}}\n");
+            let out = run(&[
+                (
+                    "gradle/libs.versions.toml",
+                    "[libraries]\na = { module = \"g:a\", version = \"1.4\" }\n",
+                ),
+                (file, text.as_str()),
+            ]);
+            assert_eq!(raw(one(&out, file, "g:a")), Some(want), "{file} {line}");
+        }
+    }
+}
+
+/// Only what is written out is taken: a value that is computed is not known.
+#[test]
+fn a_computed_part_of_a_version_rule_is_not_known() {
+    for (closure, want) in [
+        ("isForce = true", "force=1.5"),
+        ("isForce = false", "1.5"),
+        ("isForce = pinned", "force=?"),
+        ("isForce = !pinned", "force=?"),
+        ("isForce = true && pinned", "force=?"),
+        ("isForce = false || pinned", "force=?"),
+        ("isForce = true\n    because(\"x\")", "force=1.5"),
+        ("version { strictly(\"$v\") }", "strictly=?"),
+        ("version { strictly(\"1.${minor}\") }", "strictly=?"),
+        ("version { strictly(\"1.\" + minor) }", "strictly=?"),
+        ("version { strictly(\"1.5\".trim()) }", "strictly=?"),
+        ("version { rejectAll() }", "require=1.5;reject=?"),
+        (
+            "version { reject(\"1.6\", \"1.7\") }",
+            "require=1.5;reject=1.6",
+        ),
+    ] {
+        let text = format!(
+            "plugins {{ id(\"java-library\") }}\ndependencies {{\n  \
+             implementation(\"g:a:1.5\") {{ {closure} }}\n}}\n"
+        );
+        let out = run(&[("build.gradle.kts", text.as_str())]);
+        let d = one(&out, "build.gradle.kts", "g:a");
+        assert_eq!(raw(d), Some(want), "{closure}");
+    }
+}

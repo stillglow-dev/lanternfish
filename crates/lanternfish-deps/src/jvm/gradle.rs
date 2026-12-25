@@ -1952,7 +1952,7 @@ fn rich_raw(parts: &[(&str, &str)]) -> String {
 
 /// What the closure of a declaration says of its version, beside the one in
 /// the notation: `{ version { strictly("1.5"); reject("1.6") } }` and
-/// `{ isForce = true }`. A value that is no literal is kept as `?`.
+/// `{ isForce = true }`. A value that is not one literal is kept as `?`.
 fn closure_version(args: &[Vec<Tok>], own: Option<&str>) -> Vec<(&'static str, String)> {
     let closures = args
         .iter()
@@ -1976,9 +1976,17 @@ fn closure_version(args: &[Vec<Tok>], own: Option<&str>) -> Vec<(&'static str, S
                 .iter()
                 .skip(i + 1)
                 .filter(|t| !t.is_p('(') && !t.is_p('='));
-            let value = match (key, after.next()) {
+            let value = after.next();
+            // Nothing is done with the value: `"1." + x`, `true && x`.
+            let alone = |v: &Tok| {
+                after.clone().next().is_none_or(|t| match t.kind {
+                    Kind::Punct => [')', '}', ';', ','].iter().any(|c| t.is_p(*c)),
+                    _ => t.line > v.line,
+                })
+            };
+            let value = match (key, value.filter(|v| alone(v))) {
                 ("force", Some(v)) if v.is_id("false") => continue,
-                ("force", _) => own.unwrap_or("?").to_string(),
+                ("force", Some(v)) if v.is_id("true") => own.unwrap_or("?").to_string(),
                 (_, Some(v)) if v.kind == Kind::Str && !v.text.contains('$') => v.text.clone(),
                 _ => "?".to_string(),
             };
@@ -2025,6 +2033,32 @@ fn with_closure(version: Option<Versioned>, args: &[Vec<Tok>]) -> Option<Version
     })
 }
 
+/// Longest list of rejected versions that is kept as it is written.
+const MAX_REJECTED_LEN: usize = 256;
+
+/// What a version of a catalog rejects: `reject = ["1.6", "1.7"]` as
+/// `1.6,1.7`, and `rejectAll = true` as `+`, which is every version.
+fn rejected(v: &toml::Value) -> Option<String> {
+    let all = match v.get("rejectAll") {
+        None => false,
+        Some(toml::Value::Other(b)) => b != "false",
+        Some(_) => true,
+    };
+    if all {
+        return Some("+".to_string());
+    }
+    match v.get("reject")? {
+        toml::Value::Array(list) if list.is_empty() => None,
+        toml::Value::Array(list) => {
+            let texts: Vec<&str> = list.iter().map(|r| r.as_str().unwrap_or("?")).collect();
+            // Every library that refers to the version has a copy of it.
+            let long = texts.iter().map(|t| t.len() + 1).sum::<usize>() > MAX_REJECTED_LEN;
+            Some(if long { "?".into() } else { texts.join(",") })
+        }
+        one => Some(one.as_str().unwrap_or("?").to_string()),
+    }
+}
+
 fn rich_version(v: &toml::Value, versions: &HashMap<String, Versioned>) -> Option<Versioned> {
     match v {
         toml::Value::Str(s) => {
@@ -2038,11 +2072,13 @@ fn rich_version(v: &toml::Value, versions: &HashMap<String, Versioned>) -> Optio
                     reason: Some(format!("version.ref {r:?} is not in [versions]")),
                 }));
             }
-            let parts: Vec<(&str, &str)> = ["strictly", "require", "prefer", "reject"]
+            let rejected = rejected(v);
+            let mut parts: Vec<(&str, &str)> = ["strictly", "require", "prefer"]
                 .iter()
                 .filter_map(|k| Some((*k, v.get(k)?.as_str()?)))
                 .collect();
-            let principal = parts.iter().find(|(k, _)| *k != "reject")?.1;
+            let principal = parts.first()?.1;
+            parts.extend(rejected.as_deref().map(|r| ("reject", r)));
             let raw = rich_raw(&parts);
             let (_, reason) = version_constraint(principal);
             Some(Versioned { raw, reason })
@@ -2739,6 +2775,22 @@ impl<'a> Gradle<'a> {
             }
             Some(split_commas(e.get(2..close)?))
         };
+        // The closure of the call itself: `platform("g:a:1.5") { ... }`.
+        let own_closure = || -> Option<Vec<Vec<Tok>>> {
+            let close = *matching(e).get(1).filter(|close| **close != NO_MATCH)?;
+            let after = e.get(close + 1..)?;
+            after.first()?.is_p('{').then(|| vec![after.to_vec()])
+        };
+        let with_own_closure = |added: &mut [(Notation, Scope)]| {
+            let Some(closure) = own_closure() else {
+                return;
+            };
+            for (n, _) in added {
+                if let Notation::Coord { version, .. } = n {
+                    *version = with_closure(version.take(), &closure);
+                }
+            }
+        };
         if head.kind == Kind::Str {
             if e.len() > 1 {
                 out.push((self.computed(e), scope));
@@ -2767,11 +2819,14 @@ impl<'a> Gradle<'a> {
                             v.raw = format!("force={}", v.raw);
                         }
                     }
+                    with_own_closure(out.get_mut(from..).unwrap_or_default());
                 }
             }
             "testFixtures" | "variantOf" => {
                 if let Some(inner) = call_inner().and_then(|a| a.into_iter().next()) {
+                    let from = out.len();
                     self.interpret(p, &inner, scope, depth + 1, out, notes);
+                    with_own_closure(out.get_mut(from..).unwrap_or_default());
                 }
             }
             "project" if e.get(1).is_some_and(|t| t.is_p('(')) => {
