@@ -12,6 +12,7 @@
 //! peers either, and nothing finds that out.
 
 mod address;
+pub(crate) mod config;
 pub mod join;
 mod json;
 mod places;
@@ -37,6 +38,16 @@ use crate::parser::Limits;
 /// does not go on to another package: `/node_modules/` and a name. A longer
 /// name has no entry anywhere.
 const BELOW_KEY: usize = "/node_modules/".len() + 512;
+
+/// The marks that npm 12 leaves where it has changed a package: on the project
+/// a checksum of the rules, and on a package what was done to it.
+const CHANGED: [&str; 5] = [
+    "packageExtensionsHash",
+    "npmExtensionHash",
+    "packageExtensionsApplied",
+    "npmExtensionApplied",
+    "patched",
+];
 
 /// Read one lockfile. A version without a fixture in the tests is not read.
 pub fn read(bytes: &[u8], limits: &Limits, caps: &LockCaps) -> LockGraph {
@@ -80,6 +91,19 @@ struct Beside<'t> {
     /// Whether npm finds something missing that it looks for when it installs,
     /// or a link that leads nowhere. It refuses the lockfile then.
     is_refused: bool,
+    /// Whether a package of a registry has a checksum and no address. npm asks
+    /// the registry for the version then, and refuses the whole file if the
+    /// checksum is that of another one.
+    has_lone_checksum: bool,
+    /// Whether two packages have one checksum, so that one of the two is wrong.
+    has_wrong_checksum: bool,
+    /// Whether an entry has a mark of a package that npm 12 has changed. It
+    /// refuses one in a file of version 2 or 3, and older versions pass over
+    /// it.
+    is_changed: bool,
+    /// Whether an entry other than the project has a script for its
+    /// installation.
+    has_scripts: bool,
     /// Whether something was skipped of which it is not known who needs it.
     lost: bool,
     /// For version 1, what each entry has. `None` for the later versions.
@@ -193,6 +217,10 @@ fn read_document<'t>(
             extraneous: HashSet::new(),
             peer_can_come: HashSet::new(),
             is_refused: false,
+            has_lone_checksum: false,
+            has_wrong_checksum: false,
+            is_changed: false,
+            has_scripts: false,
             lost,
             written: (version == "1").then(Vec::new),
             folders: Vec::new(),
@@ -386,6 +414,8 @@ impl<'t> Reader<'t, '_> {
         if is_set("extraneous") {
             self.beside.extraneous.insert(n);
         }
+        self.beside.has_scripts |=
+            folder != ROOT && truth(fields, "hasInstallScript") != Some(false);
         if is_set("inBundle") || is_set("bundled") {
             self.in_bundle.insert(n);
         }
@@ -446,6 +476,18 @@ impl<'t> Reader<'t, '_> {
         self.beside.places.is_locked_above(folder) || self.brings(s)
     }
 
+    /// Whether `child` came along and states a name that is neither that of its
+    /// folder nor one that is asked for by an alias. What came along is in the
+    /// archive of another package, and npm does not go by the name.
+    fn has_another_name(&self, s: &Stated<'_>, child: u32) -> bool {
+        if !(self.in_bundle.contains(&child) || self.brings(s)) {
+            return false;
+        }
+        let stated = &self.draft.entries[child as usize].name;
+        let is_it = |name: &str| normalize_name(Ecosystem::Npm, name) == *stated;
+        !is_it(s.name) && !alias(s.spec).is_some_and(|(name, _)| is_it(name))
+    }
+
     /// Whether the parent brings a copy along, and `child` is not that one but
     /// one further up. If the parent came along itself, its copy can lie where
     /// the package had it that brought both.
@@ -494,6 +536,8 @@ impl<'t> Reader<'t, '_> {
                 Some(Package::Entry { entry, address }) => {
                     let n = self.push(folder, entry, address)?;
                     if let Value::Object(fields) = &m.value {
+                        let is_set = |key: &&str| truth(fields, key) != Some(false);
+                        self.beside.is_changed |= CHANGED.iter().any(is_set);
                         if name.is_none() {
                             let key = &m.key;
                             self.beside.own.insert(folder, Own { key, fields });
@@ -569,7 +613,9 @@ impl<'t> Reader<'t, '_> {
             None if source != EntrySource::Registry => String::new(),
             _ => return None,
         };
-        let address = Address::of(resolved, source, raw.unwrap_or_default(), &version);
+        let checksum = text(o, "integrity").flatten();
+        let raw = raw.unwrap_or_default();
+        let address = Address::of(resolved, checksum, source, raw, &version);
         Some(Package::Entry {
             entry: LockEntry {
                 name,
@@ -738,7 +784,8 @@ impl<'t> Reader<'t, '_> {
             EntrySource::Registry => text(o, "resolved").flatten(),
             _ => Some(stated),
         };
-        let address = Address::of(address, source, name, version);
+        let checksum = text(o, "integrity").flatten();
+        let address = Address::of(address, checksum, source, name, version);
         let name = normalize_name(Ecosystem::Npm, name);
         if name_error(Ecosystem::Npm, &name).is_some() {
             return None;
@@ -755,8 +802,27 @@ impl<'t> Reader<'t, '_> {
 
     // ------------------------------------------------------------- edges
 
+    /// The entries that have the checksum of another package or version. At
+    /// most one of them can be right.
+    fn note_checksums(&mut self) {
+        let mut seen: HashMap<&str, u32> = HashMap::new();
+        for (n, a) in (0u32..).zip(&self.beside.addresses) {
+            let Some(checksum) = a.checksum else {
+                continue;
+            };
+            self.beside.has_lone_checksum |= a.text.is_none();
+            let first = *seen.entry(checksum).or_insert(n);
+            let [a, b] = [first, n].map(|n| &self.draft.entries[n as usize]);
+            if (&a.name, &a.version) != (&b.name, &b.version) {
+                self.beside.has_wrong_checksum = true;
+                self.draft.losses.lose_entries(LockReason::AddressMismatch);
+            }
+        }
+    }
+
     /// Find the target of every stated dependency.
     fn edges(&mut self) {
+        self.note_checksums();
         self.beside.places.finish();
         self.find_bundlers();
         let names: HashSet<String> = self.draft.entries.iter().map(|e| e.name.clone()).collect();
@@ -765,6 +831,7 @@ impl<'t> Reader<'t, '_> {
         // The optional ones that are not there.
         let mut without: Vec<(u32, &str)> = Vec::new();
         let mut absent: HashSet<&str> = HashSet::new();
+        let mut renamed: HashSet<u32> = HashSet::new();
         let stated = std::mem::take(&mut self.stated);
         for s in &stated {
             let landing = if over_cap {
@@ -777,6 +844,9 @@ impl<'t> Reader<'t, '_> {
             match landing {
                 Landing::At(Slot::Entry(child)) => {
                     self.address(child, s.spec);
+                    if self.has_another_name(s, child) {
+                        renamed.insert(child);
+                    }
                     self.beside.asked.push(Asked {
                         parent: s.parent,
                         child,
@@ -863,6 +933,7 @@ impl<'t> Reader<'t, '_> {
             Tells::Nothing => e.source == EntrySource::Registry,
         });
         self.beside.unconfirmed = unconfirmed.map(|((n, _), _)| n).collect();
+        self.beside.unconfirmed.extend(renamed);
         without.retain(|(_, name)| absent.contains(name));
         // Another dependency of the same name decides for a peer.
         let is_peer = |k| matches!(k, EdgeKind::Peer | EdgeKind::OptionalPeer);

@@ -44,6 +44,9 @@ pub(super) struct Address<'t> {
     /// Of a package that is not from a registry [`Tells::Same`]: there is
     /// nothing else to hold it to.
     pub(super) tells: Tells,
+    /// The checksum of a package of a registry. npm takes what has it from its
+    /// cache, whatever name and version the entry has.
+    pub(super) checksum: Option<&'t str>,
     /// Whether the version is in it, as in those of registries. If not the
     /// version can have been changed by hand. npm then takes the package for
     /// the one that it was, and leaves it.
@@ -53,12 +56,15 @@ pub(super) struct Address<'t> {
 
 impl<'t> Address<'t> {
     /// `name` as written: `JSONStream` and `jsonstream` are two packages.
+    /// `checksum`: the `integrity` of the entry.
     pub(super) fn of(
         text: Option<&'t str>,
+        checksum: Option<&'t str>,
         source: EntrySource,
         name: &str,
         version: &str,
     ) -> Self {
+        let checksum = checksum.filter(|c| !c.trim().is_empty() && source == EntrySource::Registry);
         let tells = match text {
             Some(text) if source == EntrySource::Registry => tells(text, name, version),
             _ => Tells::Same,
@@ -67,6 +73,7 @@ impl<'t> Address<'t> {
             text,
             bare: text.map(without_fragment),
             tells,
+            checksum,
             has_version: text.is_none_or(|text| {
                 note(text);
                 text.contains(version)

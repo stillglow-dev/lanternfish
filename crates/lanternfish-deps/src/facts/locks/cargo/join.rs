@@ -13,11 +13,9 @@
 //! package asks for, all of it and nothing else. Whatever is not proven gives
 //! `partial` with a reason. Only a module that declares nothing is read
 //! whatever the others say: it has nothing indirect. That holds for a new
-//! member too, which has no entry yet: Cargo refuses the lockfile with
-//! `--locked` until it has added one, but `read` says that the list of the
-//! module's packages is whole, and that is so of an empty one. The entry leads
-//! to nothing and nobody asks for it, so the state of the other modules does
-//! not change.
+//! member too, which has no entry yet. But Cargo refuses the lockfile with
+//! `--locked` until it has added one, so it is out of date for the others,
+//! whatever the new member declares.
 //!
 //! A `Cargo.lock` does not say for which features it was made. If a manifest
 //! asks for others of a crate, that crate can need more packages, and nothing
@@ -25,7 +23,11 @@
 //! a git repository, itself or through packages of this repository, is never
 //! read: at best it is partial with a reason of its own
 //! ([`StartsReason::FeaturesNotRecorded`]), and what the lockfile has is
-//! there. Features of packages of this repository are compared.
+//! there. Features of packages of this repository are compared. But a crate from
+//! elsewhere can turn some on through a `[patch]`, also of what the patched
+//! package needs. So beside a patch with a package of this repository, a module
+//! that reaches one whose dependencies go by its features is not read either
+//! ([`open_choices`]).
 //!
 //! An entry can need a package that the lockfile does not have or that was
 //! skipped. The modules that reach such an entry are partial.
@@ -47,10 +49,10 @@
 //! | `features`, `default-features = false`, `[features]` with `name/feature` | compared for packages of the repository; any other makes the module partial, also without them: see above |
 //! | `base` | partial: it stands for a path in Cargo's configuration |
 //! | `[workspace]`: `members`, `exclude`, `package.workspace` | compared; partial if they cannot be told |
-//! | `[patch]` | compared with what the lockfile uses and with its list of unused ones; partial for a source or a patch from a registry |
+//! | `[patch]` | compared with what the lockfile uses and with its list of unused ones, which has to be given by them; partial for a source or a patch from a registry |
 //! | `[replace]` | partial |
-//! | `[patch]` in `.cargo/config.toml` at or above the lockfile, or a `.cargo` there that is a link or a submodule | partial |
-//! | `package.version` | not compared: only the number in the entry is out of date. It counts where a range or a patch asks for it, and partial if a range of the package has several locked versions to choose from |
+//! | `[patch]`, `include` or `resolver.lockfile-path` in `.cargo/config.toml` at or above the lockfile, one that cannot be read, or a `.cargo` there that is a link or a submodule | partial |
+//! | `package.version` | compared: Cargo refuses the lockfile with `--locked` if the entry has another number. That of a package that only a patch leads to counts where something asks for it, and is partial if a range of the package has several locked versions to choose from |
 //! | `package.name` | compared |
 //! | `resolver`, `rust-version`, `[profile]`, `[lints]`, `links`, `paths` and `[source]` in the configuration | do not decide on whether a lockfile is accepted |
 
@@ -201,13 +203,14 @@ pub(crate) fn occurrence(
             let edges = graph.edges.iter().map(|e| (e.parent, e.child));
             leading_to(graph.entries.len(), edges, b.gaps.iter().copied())
         });
-        let mut lookup = beside.map(|b| Lookup::new(graph, b, covered, caps));
+        let open = open_choices(covered);
+        let mut lookup = beside.map(|b| Lookup::new(graph, b, covered, &open, caps));
         let states = lookup.as_mut().map(|l| {
             let packages = l.packages();
             States {
                 whole: l.whole(&packages),
                 packages,
-                has_features: reach_elsewhere(covered),
+                has_features: reach_elsewhere(covered, &open),
                 lacks: lacks.unwrap_or_default(),
             }
         });
@@ -235,21 +238,30 @@ struct States {
     lacks: Vec<bool>,
 }
 
-/// Whether each package reaches a crate from elsewhere, itself or through
-/// packages of the repository. A patch in the place of such a crate counts as
-/// one if what it needs goes by its features: others can turn them on.
-fn reach_elsewhere(covered: &Covered<'_>) -> Vec<bool> {
+/// Whether features that nothing here states can change what each package
+/// needs. A crate from elsewhere asks for features of its own, and only a patch
+/// leads from one to a package of the repository. Which one it asks for then,
+/// and what that turns on below it, depends on what others ask of the crate. A
+/// package that may be a member or not asks for some as well. So if there is
+/// either, that goes for each package that has a choice. All features of a
+/// member are locked, so none has one.
+fn open_choices(covered: &Covered<'_>) -> Vec<bool> {
+    let packages = &covered.packages;
+    let is_open = covered.patches.iter().any(|p| matches!(p.by, By::Path(_)))
+        || packages.iter().any(|p| p.held == Held::Unsure);
+    let is_open = |p: &Package<'_>| is_open && p.has_choices;
+    packages.iter().map(is_open).collect()
+}
+
+/// Whether what each package reaches goes by features that are not stated: it
+/// reaches a crate from elsewhere, or one of `open`, itself or through packages
+/// of the repository.
+fn reach_elsewhere(covered: &Covered<'_>, open: &[bool]) -> Vec<bool> {
     let packages = &covered.packages;
     let mut out = vec![false; packages.len()];
     let mut users: Vec<Vec<usize>> = vec![Vec::new(); packages.len()];
-    let mut next: Vec<usize> = Vec::new();
-    for p in &covered.patches {
-        if let By::Path(i) = p.by
-            && packages[i].has_choices
-        {
-            next.push(i);
-        }
-    }
+    let all = open.iter().enumerate();
+    let mut next: Vec<usize> = all.filter(|(_, open)| **open).map(|(i, _)| i).collect();
     for (i, p) in packages.iter().enumerate() {
         for d in &p.declared {
             match d.wants {
@@ -291,6 +303,8 @@ struct Lookup<'g> {
     /// Those that a patch leads to: the crate's name, and the source in
     /// which it is patched.
     patched: HashMap<u32, (&'g str, &'g str)>,
+    /// The unused ones that a patch gives, each by where its version stands.
+    given: HashSet<Place<'g>>,
     /// The entries by the number of their name.
     named: HashMap<u32, Vec<u32>>,
     /// The names of the entries as numbers.
@@ -301,6 +315,8 @@ struct Lookup<'g> {
     children: HashMap<(u32, u32), Vec<u32>>,
     /// The numbers of those names.
     listed: HashMap<u32, Vec<u32>>,
+    /// See [`open_choices`].
+    open: &'g [bool],
 }
 
 /// What the lockfile has to say on one declaration.
@@ -328,6 +344,7 @@ impl<'g> Lookup<'g> {
         graph: &'g LockGraph,
         beside: &'g Beside<'g>,
         covered: &'g Covered<'g>,
+        open: &'g [bool],
         caps: &'g LockCaps,
     ) -> Self {
         let mut names: HashMap<&str, u32> = HashMap::new();
@@ -362,6 +379,7 @@ impl<'g> Lookup<'g> {
             .iter()
             .map(|s| Some(source(&mut texts, (*s)?, beside.versioned)))
             .collect();
+        let own = own_entries(graph, covered, caps);
         let mut out = Lookup {
             graph,
             caps,
@@ -371,13 +389,15 @@ impl<'g> Lookup<'g> {
             versioned: beside.versioned,
             sources,
             beside,
-            own: own_entries(graph, covered, caps),
+            open,
+            own,
             covered,
             names,
             declared: HashMap::new(),
             children,
             listed,
             patched: HashMap::new(),
+            given: HashSet::new(),
             named,
         };
         for p in &covered.patches {
@@ -415,7 +435,10 @@ impl<'g> Lookup<'g> {
     /// The state of each package by its own manifest.
     fn packages(&mut self) -> Vec<StartsState> {
         let covered = self.covered;
-        let of = |(i, p)| self.package(i, p);
+        let of = |(i, p)| match self.package(i, p) {
+            STALE if self.open[i] => NOT_COMPARED,
+            state => state,
+        };
         covered.packages.iter().enumerate().map(of).collect()
     }
 
@@ -512,14 +535,41 @@ impl<'g> Lookup<'g> {
             Held::IfUsed => own.is_some(),
             Held::Unsure => false,
         })
-        .fold(rest, |whole, (_, state)| {
+        .fold(rest, |whole, ((p, own), state)| {
+            let whole = whole.first(self.version_of(p, *own));
             whole.first(match state {
+                // Cargo adds an entry for it, whatever it declares.
+                StartsState::Read if own.is_none() && p.name.is_some() => self.without_entry(),
                 StartsState::Read => StartsState::Read,
                 StartsState::NoOwnEntry => STALE,
                 StartsState::Partial(StartsReason::StaleLockfile) => STALE,
                 _ => NOT_COMPARED,
             })
         })
+    }
+
+    /// What it says that a package which declares nothing has no entry: it is
+    /// new, unless an entry was not read.
+    fn without_entry(&self) -> StartsState {
+        match self.graph.status().entries_state() {
+            LockState::Read => STALE,
+            _ => NOT_COMPARED,
+        }
+    }
+
+    /// Whether the entry of a package has the version of its manifest. If not,
+    /// Cargo refuses the file with `--locked`, and whoever needs the package
+    /// has it in another version than is listed. What a patch leads to is
+    /// looked at in [`Lookup::patch`].
+    fn version_of(&self, p: &Package<'_>, own: Option<u32>) -> StartsState {
+        let entry = own.and_then(|n| self.graph.entries.get(n as usize));
+        match (entry, p.version) {
+            _ if p.held != Held::Always => StartsState::Read,
+            (None, _) => StartsState::Read,
+            (Some(e), version) if e.version == version.unwrap_or("0.0.0") => StartsState::Read,
+            (_, Some(_)) => STALE,
+            (_, None) => NOT_COMPARED,
+        }
     }
 
     /// What else decides on the content: the patches, and packages of the
@@ -530,11 +580,23 @@ impl<'g> Lookup<'g> {
         if !covered.all_known || covered.has_replace {
             state = NOT_COMPARED;
         }
+        let mut are_known = covered.all_known;
         for p in &covered.patches {
-            state = state.first(self.patch(p));
+            let found = self.patch(p);
+            are_known &= found != NOT_COMPARED;
+            state = state.first(found);
         }
-        // What is not accounted for can belong to one that was not read.
-        let all_known = covered.all_known && covered.packages.iter().all(|p| p.known);
+        // Cargo drops one from the list as soon as nothing gives it any more.
+        let beside = self.beside;
+        let mut unused = beside.unused.values().flatten();
+        if unused.any(|u| !self.given.contains(&Place(u.version))) {
+            state = state.first(if are_known { STALE } else { NOT_COMPARED });
+        }
+        // What is not accounted for can belong to one that was not read, or be
+        // what a feature brings in that is not stated here.
+        let all_known = covered.all_known
+            && covered.packages.iter().all(|p| p.known)
+            && !self.open.contains(&true);
         let held: HashSet<u32> = self.own.iter().flatten().copied().collect();
         for (n, e) in self.graph.entries.iter().enumerate() {
             let is_known =
@@ -619,17 +681,25 @@ impl<'g> Lookup<'g> {
                 if version.len() > self.caps.version_bytes {
                     return NOT_COMPARED;
                 }
+                let is_this = |u: &&Unused<'_>| u.source.is_none() && u.version == version;
+                let is_given = self.give(unused.iter().filter(is_this));
                 if used.is_some_and(|e| e.version != version) {
                     // The new one can be a version that nobody asks for.
                     return NOT_COMPARED;
                 }
-                let is_this = |u: &Unused<'_>| u.source.is_none() && u.version == version;
-                if used.is_none() && !unused.iter().any(is_this) {
+                if !is_given && used.is_none() {
                     return STALE;
                 }
             }
             By::Other(from) => {
                 let from = asked(&mut self.texts, from, self.versioned);
+                let mut given: Vec<&'g Unused<'g>> = Vec::new();
+                for u in unused {
+                    let at = u.source;
+                    let at = at.map(|at| source(&mut self.texts, at, self.versioned));
+                    given.extend(is_same(from, at).then_some(u));
+                }
+                let is_given = self.give(given);
                 if let Some(e) = used {
                     match p
                         .range
@@ -639,11 +709,7 @@ impl<'g> Lookup<'g> {
                         Some(Some(false)) => return STALE,
                         Some(None) => return NOT_COMPARED,
                     }
-                } else if !unused.iter().any(|u| {
-                    let at = u.source;
-                    let at = at.map(|at| source(&mut self.texts, at, self.versioned));
-                    is_same(from, at)
-                }) {
+                } else if !is_given {
                     return STALE;
                 }
             }
@@ -666,6 +732,16 @@ impl<'g> Lookup<'g> {
         } else {
             StartsState::Read
         }
+    }
+
+    /// Note the unused ones that a patch gives. Whether there are any.
+    fn give(&mut self, unused: impl IntoIterator<Item = &'g Unused<'g>>) -> bool {
+        let mut any = false;
+        for u in unused {
+            self.given.insert(Place(u.version));
+            any = true;
+        }
+        any
     }
 
     /// Whether an entry is from the source that a patch is for, whatever

@@ -258,10 +258,15 @@ pub(crate) fn snapshot_from_files(snapshot: &SnapshotId, spec: &[(&str, &str)]) 
             .collect();
         files.sort_by(|a, b| a.path.cmp(&b.path));
         files_read.insert(parser.group(), files.len());
+        let extensions = paths.iter().filter(|p| {
+            let name = parser::basename(p);
+            parser.group() == ParserGroup::Js && js::NPM_EXTENSIONS.contains(&name)
+        });
+        let unread: Vec<String> = extensions.map(|p| (*p).to_string()).collect();
         let mut out = parser.parse(&ParseInput {
             snapshot,
             files: &files,
-            unread: &[],
+            unread: &unread,
             gitlinks: &[],
             symlinks: &[],
             superproject_url: "https://example.test/x.git",

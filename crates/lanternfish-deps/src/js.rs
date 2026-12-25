@@ -54,6 +54,7 @@ use std::rc::Rc;
 use serde_json::Value;
 
 use crate::facts::locks::join::{cut_files, not_parsed};
+use crate::facts::locks::npm::config::{Engines, Npm, Npmrc};
 use crate::facts::locks::npm::join as npm_join;
 use crate::facts::locks::{EdgeKind, LockCaps, LockFormat};
 use crate::folders::{Folders, Starts, from_folder};
@@ -86,7 +87,8 @@ impl EcosystemParser for JsParser {
     fn detect(&self, paths: &[&str]) -> Vec<FileRequest> {
         let mut found = detect_by_basename(paths, |b| match b {
             "package.json" | "pnpm-workspace.yaml" | ".yarnrc.yml" => Some(FileKind::Manifest),
-            // Only looked at for whether pnpm runs hooks.
+            // Only looked at for whether pnpm runs hooks, and for what npm may
+            // fetch.
             ".npmrc" => Some(FileKind::Manifest),
             b if PNPMFILES.contains(&b) => Some(FileKind::Manifest),
             "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "yarn.lock" => {
@@ -118,6 +120,11 @@ impl EcosystemParser for JsParser {
 
 /// The files with the hooks of pnpm, which can change every dependency.
 pub(crate) const PNPMFILES: [&str; 3] = [".pnpmfile.cjs", ".pnpmfile.mjs", "pnpmfile.js"];
+
+/// The files with which npm 12 changes what packages ask for. It looks for
+/// them beside the `package.json` of the project. Not read: that one is there
+/// is enough.
+pub(crate) const NPM_EXTENSIONS: [&str; 2] = [".npm-extension.cjs", ".npm-extension.mjs"];
 
 /// The lockfiles of bun, whose content is not read.
 const BUN_LOCKS: [&str; 2] = ["bun.lock", "bun.lockb"];
@@ -175,8 +182,9 @@ struct Pkg {
     version: Option<String>,
     private: bool,
     package_manager: Option<String>,
-    /// The tools that `devEngines.packageManager` allows.
-    dev_engines: Vec<String>,
+    /// The tools that `devEngines.packageManager` allows, each once; `None` for
+    /// one that is not known.
+    dev_engines: Vec<Option<BuildSystem>>,
     /// `workspaces` globs, if the field is present.
     workspaces: Option<Vec<String>>,
     /// Whether `workspaces` has something that is no glob.
@@ -186,6 +194,12 @@ struct Pkg {
     overrides: Vec<npm_join::Override>,
     /// Whether it names packages that it brings along.
     bundles: bool,
+    /// Whether it has `packageExtensions`, also empty ones.
+    extends_packages: bool,
+    /// Whether its `patchedDependencies` name something.
+    patches: bool,
+    /// What it says of the versions of npm.
+    npm: Engines,
     deps: Vec<Decl>,
     /// A key of a section, or a section, is there twice. The last one counts,
     /// but not for bun.
@@ -902,11 +916,17 @@ impl<'a> Extractor<'a> {
             Some(one) => std::slice::from_ref(one),
             None => &[],
         };
-        let dev_engines = dev_engines
-            .iter()
-            .filter_map(|tool| tool.get("name")?.as_str())
-            .map(str::to_string)
-            .collect();
+        // Each of them once: the list can be long, and many packages can have
+        // the same root.
+        let mut tools: Vec<Option<BuildSystem>> = Vec::new();
+        for name in dev_engines.iter().filter_map(|t| t.get("name")?.as_str()) {
+            crate::work::step(1);
+            let is_name = !name.contains('@');
+            let tool = manager_named(&format!("{name}@")).filter(|_| is_name);
+            if !tools.contains(&tool) {
+                tools.push(tool);
+            }
+        }
         let mut overrides = Vec::new();
         if let Some(rules) = v.get("overrides") {
             read_overrides(rules, None, &v, &mut HashMap::new(), &mut overrides);
@@ -919,6 +939,12 @@ impl<'a> Extractor<'a> {
                 Value::Array(names) => !names.is_empty(),
                 _ => true,
             });
+        let patches = match v.get("patchedDependencies") {
+            None | Some(Value::Null | Value::Bool(_) | Value::Number(_)) => false,
+            Some(Value::String(s)) => !s.is_empty(),
+            Some(Value::Array(all)) => !all.is_empty(),
+            Some(Value::Object(all)) => !all.is_empty(),
+        };
         // npm up to version 6 takes a bundled package that is in no section as
         // one more of the `dependencies`. Later versions do not install it.
         let bundled = ["bundleDependencies", "bundledDependencies"]
@@ -1017,6 +1043,9 @@ impl<'a> Extractor<'a> {
         Some(Pkg {
             overrides,
             bundles,
+            extends_packages: v.get("packageExtensions").is_some(),
+            patches,
+            npm: Engines::of(&v),
             workspaces_unclear,
             config,
             changes,
@@ -1030,7 +1059,7 @@ impl<'a> Extractor<'a> {
             version: str_field("version"),
             private,
             package_manager: str_field("packageManager"),
-            dev_engines,
+            dev_engines: tools,
             workspaces,
             optional_peers,
             deps,
@@ -2220,9 +2249,26 @@ impl<'a> Extractor<'a> {
             }
         }
         let package = |p, dir: &str| declare(p, dir, in_full(p));
+        // Of a folder with that name npm says that it cannot read the file.
+        let away = self.input.gitlinks.iter().map(|g| &g.path);
+        let extended: HashSet<&str> = (self.input.unread.iter().chain(away))
+            .filter(|p| NPM_EXTENSIONS.contains(&basename(p)))
+            .map(|p| dirname(p))
+            .collect();
+        // One that is there counts, whether it was read or not: a link, one that
+        // is too large.
+        let is_npmrc = |path: &str| basename(path) == ".npmrc";
+        let unread = self.input.unread.iter().filter(|p| is_npmrc(p));
+        let read = files.iter().filter(|f| is_npmrc(&f.path));
+        let npmrcs: HashMap<&str, Npmrc<'_>> = unread
+            .map(|p| (dirname(p), Npmrc::Unread))
+            .chain(read.map(|f| (dirname(&f.path), Npmrc::of(&f.bytes))))
+            .collect();
         let midx = |i: usize| ModuleIdx(u32::try_from(i).unwrap_or(u32::MAX));
         for (dir, locks) in &given {
-            for (file, tool, _) in locks {
+            let npmrc = npmrcs.get(dir).copied().unwrap_or(Npmrc::Absent);
+            let npm = Npm::of(by_dir.get(dir).map(|p| p.npm).unwrap_or_default(), npmrc);
+            for (file, tool, shrinkwrap) in locks {
                 let Some(src) = files.get(*file) else {
                     continue;
                 };
@@ -2236,7 +2282,16 @@ impl<'a> Extractor<'a> {
                 let occurrence = if format == LockFormat::Npm {
                     let mut members_known = !doubted.contains(dir) && !hidden.contains(*dir);
                     let mut manifests: Vec<npm_join::Manifest<'_>> = Vec::new();
+                    let mut is_changed = extended.contains(dir) || npm.has_extension_file();
+                    // npm 12 installs from the other file, if there is one.
+                    let mut others = locks
+                        .iter()
+                        .filter(|(_, tool, shrinkwrap)| *tool == BuildSystem::Npm && !shrinkwrap);
+                    let is_copied = others
+                        .any(|(other, ..)| files.get(*other).is_some_and(|f| f.bytes == src.bytes));
                     for (i, p) in of {
+                        // npm refuses patches in a member.
+                        is_changed |= p.patches;
                         let in_force = !matches!(found.get(i), Some(Workspace::Unknown(_)));
                         members_known &= in_force;
                         manifests.push(npm_join::Manifest {
@@ -2251,6 +2306,10 @@ impl<'a> Extractor<'a> {
                     let rest = npm_join::Rest {
                         overrides: root.map_or(&[], |p| &p.overrides),
                         members_known: members_known && root.is_some(),
+                        is_changed: is_changed
+                            || root.is_some_and(|p| p.extends_packages || p.patches),
+                        only_older: *shrinkwrap && !is_copied && !npm.is_older,
+                        npm: &npm,
                         work: &left,
                     };
                     let other = |rel: &str| {
@@ -3480,7 +3539,7 @@ fn manager_of(
     // the files are from.
     let other = root.is_some_and(|p| {
         let mut engines = p.dev_engines.iter();
-        p.package_manager.is_none() && engines.any(|t| manager_named(&format!("{t}@")) != Some(of))
+        p.package_manager.is_none() && engines.any(|tool| *tool != Some(of))
     });
     let word = match of {
         _ if other || !(known || one) => Word::Unknown,
@@ -3536,7 +3595,7 @@ fn other_tool_folders<'p>(pkgs: &'p [Pkg], files: &'p [SourceFile]) -> HashSet<&
         let uses_npm = match named {
             Some(tool) => tool == "npm",
             None if p.dev_engines.is_empty() => continue,
-            None => p.dev_engines.iter().any(|t| t == "npm"),
+            None => p.dev_engines.contains(&Some(BuildSystem::Npm)),
         };
         if uses_npm {
             other.remove(p.dir.as_str());

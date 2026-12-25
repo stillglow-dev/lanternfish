@@ -41,8 +41,16 @@ use crate::model::{Ecosystem, ModuleIdx};
 /// ([`super::store::has_lock_facts`]). 2: npm ranges are read by the steps of
 /// npm, and an address that names another version or package than its entry
 /// makes the entries partial. 3: Cargo's own order decides on its
-/// pre-releases, which were in doubt.
-pub const LOCK_VERSION: &str = "3";
+/// pre-releases, which were in doubt. 4: npm, what npm 12 changes packages
+/// with, checksums and copies that came along; Cargo, the version of a package
+/// has to be the one in its entry. 5: npm, what npm 12 does not read or fetch
+/// ([`StartsReason::DependsOnNpmVersion`]); Cargo, a new member without
+/// dependencies, and features of a patch. 6: npm, a `.npmrc` that was not read
+/// or not surely understood, strict settings, and addresses that are not plain;
+/// Cargo, features below a patch, and a configuration that leads to another
+/// one. 7: that beside the version order and the names of 3, which 4 to 6 were
+/// made without.
+pub const LOCK_VERSION: &str = "7";
 
 /// Limits on hostile lockfiles. They apply per lockfile or per snapshot and
 /// never per corpus, so one repository cannot use up another's. The byte,
@@ -244,7 +252,8 @@ pub enum LockReason {
     Dangling,
     /// The address of an entry names another package or another version than
     /// the entry. What is installed is what is at the address, so it is not
-    /// known which of the two is right.
+    /// known which of the two is right. Or two packages have one checksum, so
+    /// that one of them is another one than is stated.
     AddressMismatch,
     /// Edges only: the file that states yarn's `resolutions` could not be
     /// read.
@@ -966,7 +975,9 @@ pub enum StartsReason {
     PackageMissing,
     /// npm: the module reaches a package whose address names another version or
     /// package than its entry, or has a form that does not tell. npm installs
-    /// what is at the address.
+    /// what is at the address. Or a package has a checksum and no address, two
+    /// have one checksum, or one that came in the archive of another has a name
+    /// that nobody asks for.
     VersionNotConfirmed,
     /// npm: a package needs a peer that is not installed. npm can have been
     /// told to leave peers out, and installs it once it is not. Or an optional
@@ -980,19 +991,26 @@ pub enum StartsReason {
     /// can lose it when it locks again beside a `node_modules`. All that is
     /// there agrees.
     OptionalNotRecorded,
+    /// npm: the versions of npm do not agree on the lockfile. npm 12 does not
+    /// read `npm-shrinkwrap.json`, and does not fetch from a git repository or
+    /// from outside the registry unless it is told to; older versions do. Or
+    /// the project has a strict setting that only newer ones know. All that can
+    /// be compared agrees.
+    DependsOnNpmVersion,
     /// npm: the module reaches a package through a version 1 lockfile, which
     /// does not say which peers a package needs. So one that is missing
     /// cannot be seen. All that can be compared agrees.
     PeersNotRecorded,
-    /// Cargo: a crate from outside the repository is used, and a `Cargo.lock`
-    /// does not say for which of its features it was made. Others can need
-    /// more packages. All that can be compared agrees.
+    /// Cargo: a crate from outside the repository is used, or a package of the
+    /// repository of which such a crate can turn features on through a patch.
+    /// A `Cargo.lock` does not say for which features it was made. Others can
+    /// need more packages. All that can be compared agrees.
     FeaturesNotRecorded,
 }
 
 impl StartsReason {
     /// Every reason, in order of precedence.
-    pub const ALL: [StartsReason; 10] = [
+    pub const ALL: [StartsReason; 11] = [
         StartsReason::ManifestNotRead,
         StartsReason::StaleLockfile,
         StartsReason::DeclarationNotCompared,
@@ -1001,6 +1019,7 @@ impl StartsReason {
         StartsReason::PeerNotInstalled,
         StartsReason::PackageNotReached,
         StartsReason::OptionalNotRecorded,
+        StartsReason::DependsOnNpmVersion,
         StartsReason::PeersNotRecorded,
         StartsReason::FeaturesNotRecorded,
     ];
@@ -1016,6 +1035,7 @@ impl StartsReason {
             StartsReason::PeerNotInstalled => "peer_not_installed",
             StartsReason::PackageNotReached => "package_not_reached",
             StartsReason::OptionalNotRecorded => "optional_not_recorded",
+            StartsReason::DependsOnNpmVersion => "depends_on_npm_version",
             StartsReason::PeersNotRecorded => "peers_not_recorded",
             StartsReason::FeaturesNotRecorded => "features_not_recorded",
         }
@@ -1077,9 +1097,10 @@ impl StartsState {
             StartsState::Partial(StartsReason::PeerNotInstalled) => 7,
             StartsState::Partial(StartsReason::PackageNotReached) => 8,
             StartsState::Partial(StartsReason::OptionalNotRecorded) => 9,
-            StartsState::Partial(StartsReason::PeersNotRecorded) => 10,
-            StartsState::Partial(StartsReason::FeaturesNotRecorded) => 11,
-            StartsState::Read => 12,
+            StartsState::Partial(StartsReason::DependsOnNpmVersion) => 10,
+            StartsState::Partial(StartsReason::PeersNotRecorded) => 11,
+            StartsState::Partial(StartsReason::FeaturesNotRecorded) => 12,
+            StartsState::Read => 13,
         };
         if rank(other) < rank(self) {
             other

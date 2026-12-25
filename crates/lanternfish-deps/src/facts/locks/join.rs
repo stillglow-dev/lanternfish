@@ -395,6 +395,26 @@ mod tests {
         assert_eq!(of(cost - 1), (None, None));
     }
 
+    /// The same for the ranges of npm, for a long version too.
+    #[test]
+    fn a_long_text_counts_for_more_than_one_in_npm() {
+        let caps = LockCaps {
+            comparisons: 4,
+            ..LockCaps::DEFAULT
+        };
+        let long = format!(">=1{}", " >=1".repeat(40));
+        let version = format!("2.0.0+{}", "a".repeat(160));
+        assert_eq!([1 + (163 + 5) / 64, 1 + (1 + 166) / 64], [3, 3]);
+        assert_eq!([long.len(), version.len()], [163, 166]);
+        for (range, v) in [(&long[..], "2.0.0"), ("2", &version[..])] {
+            let mut all = Ranges::new(Ecosystem::Npm, 1, &caps);
+            assert_eq!(all.satisfied(range, v), Some(true));
+            // One is left of the four, and then none.
+            assert_eq!(all.satisfied("1", "1.0.0"), Some(true));
+            assert_eq!(all.satisfied("1", "1.1.0"), None);
+        }
+    }
+
     /// The blanks around a text are no part of it, and take nothing.
     #[test]
     fn blanks_around_a_text_do_not_count() {

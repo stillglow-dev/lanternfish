@@ -43,13 +43,26 @@
 //! 9. No address names another package or version than its entry, and those of
 //!    all that the module reaches name both ([`super::address`]).
 //!
+//!    Two packages do not have one checksum, and none has a checksum without an
+//!    address: npm refuses the file if that is of another version. What came in
+//!    the archive of another package has a name that is asked for.
+//! 10. The project has nothing with which npm 12 changes packages, and the file
+//!     has no mark of that: npm 12 refuses it then. No member that has
+//!     `bundleDependencies` has a copy in its own folder: `npm ci` leaves those
+//!     out ([`Join::in_bundling_members`]).
+//!
+//! 11. Every version of npm reads the file and fetches what it has. npm 12 does
+//!     not read `npm-shrinkwrap.json`, and by default refuses what is from git or
+//!     from an address outside the registry in use ([`Join::fetched`],
+//!     [`super::config`]). This one has a reason of its own.
+//!
 //! And two that `npm ci` does not check, but without which the list changes when
 //! npm locks again:
 //!
-//! 10. The module reaches nothing that is there for optional peers alone or is
+//! 12. The module reaches nothing that is there for optional peers alone or is
 //!     marked as `extraneous`. npm 11 drops such a copy and npm 10 keeps it. Who
 //!     does not reach it keeps its packages ([`Join::for_optional_peers`]).
-//! 11. Something leads to every entry ([`Join::reached`]).
+//! 13. Something leads to every entry ([`Join::reached`]).
 //!
 //! Whatever is not checked, or not surely understood, gives `partial` with the
 //! reason `declaration_not_compared`. Only a module that declares nothing is
@@ -78,7 +91,16 @@
 //! | a package from an address, that another one asks for by a range | its version is compared; partial if it is not known, as in version 1 |
 //! | an address of a registry package (`resolved`) with another name or version than the entry | partial for all, and the entries of the lockfile too: npm installs what is at the address. With the `integrity` of the version that is stated it refuses that, or installs the stated one if its cache has it |
 //! | such an address in a form that is not known | partial for the modules that reach the package: nothing confirms the version |
-//! | `integrity` | not compared: what it belongs to cannot be told without the archive. If it is wrong `npm ci` refuses the lockfile |
+//! | `integrity` | what it belongs to cannot be told without the archive. If it is wrong `npm ci` refuses the lockfile. So partial for all if an entry of a registry has one and no address, or if two packages have the same one. Beside an address of the version stated it is taken for right |
+//! | a package that came in the archive of another one, under a name that nobody asks for | partial for the modules that reach it. That its version is another one than in the archive does not show |
+//! | `packageExtensions`, `patchedDependencies`, `.npm-extension.cjs` and `.npm-extension.mjs` | npm 12 goes by them, and notes them in a lockfile of version 4, which is not read. It refuses versions 2 and 3 if the root has `packageExtensions`, whatever is in it, or one of the files, and if the root or a member has `patchedDependencies` with something in it: partial for all. The first and the files it ignores in a member. The same for the marks of these in a lockfile |
+//! | `extension-file` in the `.npmrc` beside the lockfile | npm 12 refuses versions 2 and 3 then, whether the file is there or not: partial for all |
+//! | `allow-git`, `allow-remote`, `registry`, `@scope:registry`, `replace-registry-host` in the same `.npmrc` | whether npm 12 fetches what is from git or from an address outside the registry: partial for all with a reason of its own if not |
+//! | a `.npmrc` there that cannot be read (a link, too large, not UTF-8), or has a line that npm can take for something else | partial for all, as if it named an `extension-file` |
+//! | `strict-allow-scripts` in it | npm 11 and 12 refuse a package with an install script that is not approved: partial for all with the same reason if any entry has such a script, approved or not |
+//! | `strict-npmrc` in it | npm 12 refuses a setting that it does not know: partial for all with that reason |
+//! | `npm-shrinkwrap.json` | npm 12 does not read it: partial for all with that reason, unless the same bytes are in a `package-lock.json` beside it |
+//! | `devEngines.packageManager`, and `engines.npm` with `engine-strict` in `.npmrc` | if they leave out npm 12, what only that refuses does not count: see [`super::config`] |
 //! | a folder that was a member or was asked for by its path, and is not any more | out of date, but partial if something still asks for its name, for then npm keeps it, or if it is marked as `extraneous`: npm 10 keeps that entry and npm 11 does not |
 //! | `file:` to a folder | compared, and its own `package.json`; partial if that was not read or has changed, and for version 1 |
 //! | `file:` to an archive, or a folder that was installed as a copy | partial: what it holds is not read |
@@ -94,14 +116,15 @@
 //! | `overrides` of another package, `resolutions` | npm does not read them |
 //! | `name` | compared for members; a folder is found by its path |
 //! | `version` | compared where another package of the repository asks for it; partial if one of a registry does |
-//! | `bundleDependencies` of a package of the repository | does not decide on what a lockfile holds, but for `overrides`: see there. A name that is in no section counts as declared for version 1 only |
-//! | `engines`, `os`, `cpu`, `devEngines` for the runtime | do not decide on what a lockfile holds |
+//! | `bundleDependencies` of a package of the repository | does not decide on what a lockfile holds, but for `overrides`: see there. What is in the folder of a member that has some is partial for who reaches it: `npm ci` does not install that. A name that is in no section counts as declared for version 1 only |
+//! | other `engines`, `os`, `cpu`, `devEngines` for the runtime | do not decide on what a lockfile holds |
 //! | `packageManager`, `devEngines.packageManager` | another tool than npm: this lockfile is not in force |
 //!
-//! `.npmrc` is not read. It can say how peers and folders are installed. A
-//! lockfile that was written with peers can be used with a `legacy-peer-deps`
-//! that was set since: npm then installs less than is listed. What is read is
-//! what the lockfile has, so there are packages too many and none too few.
+//! Nothing else in `.npmrc` counts. It can say how peers and folders are
+//! installed. A lockfile that was written with peers can be used with a
+//! `legacy-peer-deps` that was set since: npm then installs less than is
+//! listed. What is read is what the lockfile has, so there are packages too
+//! many and none too few.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::hash_map::Entry;
@@ -112,6 +135,7 @@ use super::super::join::{
 };
 use super::super::{LockModule, LockOccurrence, LockStart, StartKind, StartsReason, StartsState};
 use super::address::Repository;
+use super::config::{Fetched, Npm};
 use super::*;
 use crate::globs::{UsedUp, Work};
 use crate::js::{Spec, classify_spec, name_and_range, npm_alias};
@@ -132,6 +156,9 @@ const NO_OPTIONAL: StartsState = StartsState::Partial(StartsReason::OptionalNotR
 
 /// The address of a package does not confirm its version.
 const NOT_CONFIRMED: StartsState = StartsState::Partial(StartsReason::VersionNotConfirmed);
+
+/// Some versions of npm install from the lockfile and others do not.
+const BY_VERSION: StartsState = StartsState::Partial(StartsReason::DependsOnNpmVersion);
 
 /// The lockfile does not say which peers a package needs.
 const NO_WORD_OF_PEERS: StartsState = StartsState::Partial(StartsReason::PeersNotRecorded);
@@ -222,6 +249,15 @@ pub(crate) struct Rest<'m> {
     pub(crate) overrides: &'m [Override],
     /// Whether the members of the workspace are known.
     pub(crate) members_known: bool,
+    /// Whether the project has `packageExtensions`, `patchedDependencies` or a
+    /// `.npm-extension` file, which npm 12 goes by and older versions do not
+    /// know. npm 12 has a version of the lockfile of its own for that, and
+    /// refuses the ones that are read here.
+    pub(crate) is_changed: bool,
+    /// Whether npm 12 does not read this file, and older versions do.
+    pub(crate) only_older: bool,
+    /// What the project says of the npm that installs it.
+    pub(crate) npm: &'m Npm<'m>,
     /// The steps that all lockfiles of a snapshot share. Comparing the
     /// overrides takes some.
     pub(crate) work: &'m RefCell<Work>,
@@ -247,10 +283,14 @@ pub(crate) fn occurrence<'m>(
         let mut keys: Vec<&str> = beside.own.values().map(|o| o.key).collect();
         keys.sort_unstable();
         keys.retain(|k| !known.contains(k));
-        let mut state = match rest.members_known {
+        let is_changed = rest.is_changed || beside.is_changed;
+        let mut state = match rest.members_known && !is_changed {
             true => StartsState::Read,
             false => NOT_COMPARED,
         };
+        if rest.only_older {
+            state = state.first(BY_VERSION);
+        }
         // Of one that was not read, [`Join::edges`] says so.
         packages.extend(keys.into_iter().filter_map(other));
         if beside.written.is_some() {
@@ -325,10 +365,12 @@ pub(crate) fn occurrence<'m>(
         // npm can refuse the whole file for that: the checksum of one of the two
         // is there, and which one npm has seen decides.
         let addresses = &join.beside.addresses;
-        if addresses.iter().any(|a| a.tells == Tells::Another) {
+        let is_another = addresses.iter().any(|a| a.tells == Tells::Another);
+        if is_another || join.beside.has_wrong_checksum || join.beside.has_lone_checksum {
             state = state.first(NOT_CONFIRMED);
         }
         state = state.first(join.edges(rest));
+        state = state.first(join.fetched(rest.npm));
         let starts = found.iter().flat_map(|m| &m.starts);
         state = state.first(join.reached(starts.map(|s| s.entry).collect()));
         let best = join.best();
@@ -340,7 +382,7 @@ pub(crate) fn occurrence<'m>(
             } else if !p.declared.is_empty() {
                 let own = out.starts.iter().map(|s| best[s.entry as usize]);
                 out.state = own.fold(out.state.first(state), StartsState::first);
-                if out.state == StartsState::Read && !is_whole {
+                if matches!(out.state, StartsState::Read | BY_VERSION) && !is_whole {
                     out.state = NOT_COMPARED;
                 }
             }
@@ -584,6 +626,7 @@ impl<'t, 'b> Join<'t, 'b> {
         };
         let mut out = vec![of_all; n];
         for (gaps, state) in [
+            (&self.in_bundling_members(), NOT_COMPARED),
             (&self.for_optional_peers(), NOT_COMPARED),
             (&self.beside.extraneous, NOT_COMPARED),
             (&self.beside.gaps, MISSING),
@@ -598,6 +641,65 @@ impl<'t, 'b> Join<'t, 'b> {
             let lacks = leading_to(n, edges, gaps.iter().copied());
             for (best, _) in out.iter_mut().zip(lacks).filter(|(_, lacks)| *lacks) {
                 *best = best.first(state);
+            }
+        }
+        out
+    }
+
+    /// Whether every version of npm fetches all that the lockfile has. If not,
+    /// `npm ci` fails for all that share it.
+    fn fetched(&self, npm: &Npm<'_>) -> StartsState {
+        if npm.is_strict(self.beside.has_scripts) {
+            return BY_VERSION;
+        }
+        let entries = &self.graph.entries;
+        // By which name each is asked for, and whether the project or a member
+        // does.
+        let mut asked: Vec<(Option<&str>, bool)> = vec![(None, false); entries.len()];
+        for a in &self.beside.asked {
+            let (name, by_root) = &mut asked[a.child as usize];
+            *name = Some(a.name);
+            *by_root |= self.members.get(&a.parent).is_some_and(|(_, is_in)| *is_in);
+        }
+        let mut all = entries.iter().zip(&self.beside.addresses).zip(asked);
+        let is_fetched = all.all(|((e, address), (name, by_root))| {
+            let (Some(address), false) = (address.text, e.source == EntrySource::Local) else {
+                return true;
+            };
+            npm.fetches(Fetched {
+                address,
+                name: name.unwrap_or(&e.name),
+                // One that is asked for by its address is not from a registry:
+                // see [`Reader::address`]. Version 1 does not state what the
+                // project asks for.
+                by_range: e.source == EntrySource::Registry,
+                by_root,
+            })
+        });
+        match is_fetched {
+            true => StartsState::Read,
+            false => BY_VERSION,
+        }
+    }
+
+    /// What is installed in the folder of a package of the repository that names
+    /// packages it brings along, and is not the project. npm takes such a copy
+    /// for one that came with the package, and `npm ci` does not install it.
+    fn in_bundling_members(&self) -> HashSet<u32> {
+        let places = &self.beside.places;
+        let bundling = self.packages.iter();
+        let bundling = bundling.filter(|p| p.bundles && !p.dir.is_empty());
+        let mut within: HashSet<Folder> = bundling.filter_map(|p| places.find(&p.dir)).collect();
+        let mut out = HashSet::new();
+        if within.is_empty() {
+            return out;
+        }
+        for (folder, above) in places.installed() {
+            if within.contains(&above) {
+                within.insert(folder);
+                if let Slot::Entry(n) = places.slot(folder) {
+                    out.insert(n);
+                }
             }
         }
         out

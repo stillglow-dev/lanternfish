@@ -253,6 +253,17 @@ impl Range {
         Ok((!all.is_empty()).then_some(Range(all)))
     }
 
+    /// Whether it takes no version from `major` on, but for pre-releases of
+    /// `major` itself.
+    pub(in super::super) fn ends_before(&self, major: u64) -> bool {
+        let is_below = |(op, than): &(Op, Version)| match op {
+            Op::Less => than.numbers <= [major, 0, 0],
+            Op::AtMost | Op::Equal => than.numbers < [major, 0, 0],
+            Op::Greater | Op::AtLeast => false,
+        };
+        self.0.iter().all(|all| all.iter().any(is_below))
+    }
+
     pub(in super::super) fn has(&self, v: &Version) -> bool {
         let holds = |(op, than): &(Op, Version)| {
             let order = v.cmp(than);
