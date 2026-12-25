@@ -13834,6 +13834,89 @@ n = "2"
                 "PublishSingleFile=true;EffectiveAnalysisLevel=8.0",
                 NO,
             ),
+            // So can the prefix, which goes before a level without a word or a
+            // `-` of its own, and after `EffectiveAnalysisLevel`.
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=4.0",
+                None,
+            ),
+            (
+                "A.vbproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=None",
+                None,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=8.0",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=latest",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=$(Nope)",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=4.0;AnalysisLevel=8.0",
+                NO,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=none;AnalysisLevel=8.0",
+                NO,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=8.0;AnalysisLevel=4.0",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=4.0;AnalysisLevel=8.0-all",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=8.0;AnalysisLevel=4.0-all",
+                NO,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=none;AnalysisLevel=latest",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=preview;AnalysisLevel=none",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=8.0;AnalysisLevel=none",
+                NO,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=4.0;EffectiveAnalysisLevel=8.0",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=none;EffectiveAnalysisLevel=8.0;AnalysisLevel=8.0",
+                NO,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevelPrefix=x;AnalysisLevel=8.0",
+                None,
+            ),
+            ("A.csproj", "IsTrimmable=true;AnalysisLevelPrefix=none", ROW),
             ("A.csproj", "IsTrimmable=true;AnalysisLevel=none", ROW),
             ("A.csproj", "AnalysisLevel=latest", NO),
             // Each other cause, and the switch over all of them.
@@ -13861,9 +13944,11 @@ n = "2"
         }
         // No SDK that is looked at has .NET 7 for its latest.
         for (tfm, want) in [("net7.0", NO), ("net9.0", None), ("net7.0;net8.0", None)] {
-            let body = elements("PublishSingleFile=true;EffectiveAnalysisLevel=4.0");
-            let body = format!("<TargetFrameworks>{tfm}</TargetFrameworks>{body}");
-            assert_eq!(row("A.csproj", &body, ""), want, "{body}");
+            for level in ["EffectiveAnalysisLevel=4.0", "AnalysisLevelPrefix=none"] {
+                let body = elements(&format!("PublishSingleFile=true;{level}"));
+                let body = format!("<TargetFrameworks>{tfm}</TargetFrameworks>{body}");
+                assert_eq!(row("A.csproj", &body, ""), want, "{body}");
+            }
         }
         // Without its value the switch has the default, not `false`.
         for (body, want) in [
@@ -13898,6 +13983,12 @@ n = "2"
             (
                 format!(
                     "<PublishSingleFile>true</PublishSingleFile><AnalysisLevel>8.0</AnalysisLevel><EffectiveAnalysisLevel {IF}>4.0</EffectiveAnalysisLevel>"
+                ),
+                None,
+            ),
+            (
+                format!(
+                    "<PublishSingleFile>true</PublishSingleFile><AnalysisLevel>8.0</AnalysisLevel><AnalysisLevelPrefix {IF}>4.0</AnalysisLevelPrefix>"
                 ),
                 None,
             ),

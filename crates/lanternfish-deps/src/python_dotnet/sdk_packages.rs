@@ -437,8 +437,11 @@ impl<'f> Eval<'f> {
 
     /// Whether the SDK gives the analyzers for .NET their defaults: it does
     /// for C# and Visual Basic, unless the level of the analysis is below 5.
-    /// That is `AnalysisLevel`, or `EffectiveAnalysisLevel` where the first is a
-    /// number or not given.
+    /// The words `latest` and `preview`, then `none`, in `AnalysisLevel` or in
+    /// `AnalysisLevelPrefix` go first, then `EffectiveAnalysisLevel`, then the
+    /// number in the prefix, then that in `AnalysisLevel`. The last two are meant
+    /// for the SDK alone, but a project can set them. It makes a prefix of its own
+    /// of a level with a `-`.
     fn analyzed(&self, cx: &NetCx<'f>, targets: &Targets) -> Option<bool> {
         let of = |f: &SourceFile| ends_with_any(&f.path, &[".csproj", ".vbproj"]);
         if !self.project.is_some_and(of) {
@@ -449,30 +452,64 @@ impl<'f> Eval<'f> {
         // oldest that is looked at.
         let latest = targets.unknown || targets.any(|t| t.core(8)).is_some();
         // What is given for a property, each kind once: there can be many.
-        let number = |v: &str| (!v.is_empty()).then(|| from_5(v));
-        let word = |v: &String| {
-            let v = v.split('-').next().unwrap_or("").to_ascii_lowercase();
-            match v.as_str() {
-                "latest" | "preview" => Ok(true),
-                "none" => Ok(false),
-                v => Err(number(v)),
-            }
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Level {
+            Unset,
+            Newest,
+            None,
+            /// Whether it is 5 or more, if it is a number.
+            Number(Option<bool>),
+        }
+        let of = |v: &str| match v.to_ascii_lowercase().as_str() {
+            "" => Level::Unset,
+            "latest" | "preview" => Level::Newest,
+            "none" => Level::None,
+            v => Level::Number(from_5(v)),
+        };
+        // The level, and whether it has a prefix of its own.
+        let own = |v: &String| match v.split_once('-') {
+            Some((prefix, _)) => (of(prefix), true),
+            None => (of(v), false),
         };
         let levels = self.each(cx, "analysislevel");
-        let levels: BTreeSet<_> = levels.iter().map(word).collect();
-        let set = self.each(cx, "effectiveanalysislevel");
-        let set: BTreeSet<_> = set.iter().map(|v| number(v)).collect();
-        let of = |level: &Result<bool, Option<Option<bool>>>, set: &Option<Option<bool>>| match (
-            level, set,
-        ) {
-            (Ok(on), _) => Some(*on),
-            (Err(None), None) => Some(true),
-            (Err(Some(on)), None) | (Err(Some(_)), Some(on)) => *on,
-            (Err(None), Some(on)) => on.filter(|on| *on || !latest),
+        let levels: BTreeSet<_> = levels.iter().map(own).collect();
+        let kinds = |name: &str| -> BTreeSet<Level> {
+            let all = self.each(cx, name);
+            all.iter().map(|v| of(v)).collect()
         };
-        let mut all = levels
-            .iter()
-            .flat_map(|l| set.iter().map(move |e| of(l, e)));
+        let (prefixes, set) = (
+            kinds("analysislevelprefix"),
+            kinds("effectiveanalysislevel"),
+        );
+        let on = |(level, has_own): (Level, bool), prefix: Level, set: Level| {
+            let prefix = if has_own { level } else { prefix };
+            let words = [level, prefix];
+            let on = if words.contains(&Level::Newest) {
+                Some(true)
+            } else if words.contains(&Level::None) {
+                Some(false)
+            } else {
+                match [set, prefix, level]
+                    .into_iter()
+                    .find(|l| *l != Level::Unset)
+                {
+                    None => Some(true),
+                    Some(Level::Number(on)) => on,
+                    // A word is no number.
+                    Some(_) => None,
+                }
+            };
+            // The SDK can take `latest` where the project gives no level.
+            on.filter(|on| *on || level != Level::Unset || !latest)
+        };
+        let mut all = levels.iter().flat_map(|l| {
+            let set = &set;
+            let of_prefix = move |p: &Level| {
+                let p = *p;
+                set.iter().map(move |e| on(*l, p, *e))
+            };
+            prefixes.iter().flat_map(of_prefix)
+        });
         let first = all.next()?;
         all.all(|l| l == first).then_some(first)?
     }
