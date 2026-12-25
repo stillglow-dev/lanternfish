@@ -3469,7 +3469,18 @@ fn an_answer_over_an_older_graph_says_to_rebuild_it() {
         .chain([("lf_deps_impact", json!({"repo": "k/healthy"}))])
     {
         let a = ask(&core, tool, args.clone());
-        assert_eq!(reasons(&a), ["dep_graph_outdated"], "{tool}: {a}");
+        // An answer that shows build facts also says that it does without.
+        let facts = matches!(
+            tool,
+            "lf_deps_dependents"
+                | "lf_deps_dependencies"
+                | "lf_deps_build_facts"
+                | "lf_deps_resolved_versions"
+        );
+        let mut said = reasons(&a);
+        said.sort();
+        let want = ["build_facts_not_computed", "dep_graph_outdated"];
+        assert_eq!(said, want[usize::from(!facts)..], "{tool}: {a}");
         let new = core_on(f, &f.graph, &["k/healthy"], Arm::Deps);
         assert!(reasons(&ask(&new, tool, args.clone())).is_empty(), "{tool}");
         let frozen = core_on(f, &old, &["k/healthy"], Arm::Deps1);

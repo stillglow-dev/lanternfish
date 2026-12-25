@@ -1189,12 +1189,12 @@ lock-version = "2.1"
         let (v, k, check) = build_of(files, name);
         assert_eq!((v.as_deref(), k), (Some(want), ValueKind::Exact), "{name}");
         // It is not compared with what a registry has.
-        let range = crate::version::parse_range(Ecosystem::Pypi, ">=1").unwrap();
+        let range = crate::version::Asked::parse(Ecosystem::Pypi, ">=1").unwrap();
         let bucket = super::serve::bucket(
-            Ecosystem::Pypi,
             "exact",
             v.as_deref(),
             super::serve::Settles::AsStated,
+            crate::version::Rules::Ecosystem,
             &range,
         );
         let own = want.contains(" @ ");
@@ -1492,4 +1492,24 @@ fn places_and_replaces_are_looked_up_in_linear_time() {
     };
     let (one, two) = (time(3000), time(6000));
     assert!(two < one * 4, "{one:?}, then {two:?}");
+}
+
+/// `===1.0` takes the version with that text. `1.0.0` is the same version by
+/// PEP 440 and another text, and the lockfile may have changed the text.
+#[test]
+fn a_python_text_equality_is_checked_by_the_text() {
+    use super::eco::{compare, decl_value};
+    let check = |raw: &str, locked: &str| {
+        compare(
+            Ecosystem::Pypi,
+            &decl_value(Ecosystem::Pypi, Some(raw), false),
+            locked,
+        )
+    };
+    assert_eq!(check("===1.0", "1.0"), Some(CheckKind::Agree));
+    assert_eq!(check("===1.0RC1", "1.0rc1"), Some(CheckKind::Agree));
+    assert_eq!(check("===1.0", "1.0.0"), None);
+    assert_eq!(check("===1.0", "1.0+cpu"), None);
+    assert_eq!(check("===1.0", "1.1"), Some(CheckKind::LockOutsideDeclared));
+    assert_eq!(check("==1.0", "1.0.0"), Some(CheckKind::Agree));
 }

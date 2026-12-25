@@ -4958,6 +4958,28 @@ fn the_two_readers_of_npm_ranges_do_not_contradict_each_other() {
     assert!(both > 50, "{both}");
 }
 
+/// Neither reader settles a range that ends above the largest number of npm,
+/// nor tells apart two numbers that are one to it.
+#[test]
+fn both_readers_of_npm_ranges_leave_the_largest_numbers_open() {
+    use crate::facts::locks::npm::semver::{Meaning, Version};
+    use crate::version::parse_range;
+    for text in [
+        "^9007199254740991.0.0",
+        "~1.9007199254740991.0",
+        ">9007199254740991",
+        "1.0.0 || ^9007199254740991.0.0",
+        ">2.0.0 <1.0.0 ^9007199254740991.0.0",
+    ] {
+        assert!(parse_range(Ecosystem::Npm, text).is_none(), "{text}");
+        assert!(matches!(Meaning::of(text), Meaning::Unclear), "{text}");
+    }
+    let (one, other) = ("1.0.0-9007199254740992", "1.0.0-9007199254740993");
+    let read = |v| crate::version::Version::parse(Ecosystem::Npm, v).unwrap();
+    assert_eq!(read(one).order(&read(other)), None);
+    assert!(Version::parse(one).is_none() && Version::parse(other).is_none());
+}
+
 /// `#semver:*` of a git address leaves pre-releases out as well.
 #[test]
 fn a_star_after_a_git_address_takes_no_prerelease() {

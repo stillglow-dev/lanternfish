@@ -463,9 +463,10 @@ fn sel(label: &str, v: &Value) -> String {
 fn build_facts(r: &Value, out: &mut Vec<String>) {
     if r["computed"] == Value::Bool(false) {
         out.push(format!(
-            "{}@{}: build facts not_computed (the graph predates them)",
+            "{}@{}: build facts not_computed ({})",
             s(r, "repo"),
-            short_ref(s(r, "ref"))
+            short_ref(s(r, "ref")),
+            s(r, "not_computed")
         ));
     } else {
         out.push(format!(
@@ -577,7 +578,10 @@ fn resolved_versions(r: &Value, out: &mut Vec<String>) {
     }
     head.push_str(&hidden(&r["hidden"]));
     if r["computed"] == Value::Bool(false) {
-        head.push_str(" (build facts not_computed: graph values)");
+        head.push_str(&format!(
+            " (build facts not_computed, graph values: {})",
+            s(r, "not_computed")
+        ));
     }
     out.push(head);
     let vs: Vec<String> = rows(&r["versions"])

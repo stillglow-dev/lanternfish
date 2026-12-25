@@ -496,9 +496,9 @@ pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
         }
     }
     // An npm or Cargo lockfile that is a link, or whose path is not UTF-8,
-    // has no note: its own row says so. Without build facts there are no
-    // lockfile tables.
-    if super::store::has_build_facts(conn) && super::store::has_lock_facts(conn) {
+    // has no note: its own row says so, also when the build facts are of
+    // another version. Without any there are no lockfile tables.
+    if super::store::has_fact_tables(conn) && super::store::has_lock_facts(conn) {
         let mut st = conn.prepare_cached(
             "SELECT path FROM bf_lockfile
               WHERE snapshot_id = ?1 AND entries_reason IN ('symlink', 'not_utf8')",
@@ -563,7 +563,7 @@ fn module_unread(
     if whole {
         return Ok(None);
     }
-    Ok(Some(gap_of(conn, shared, m, &files, notes, facts)?))
+    Ok(Some(gap_of(conn, shared, m, &files, notes)?))
 }
 
 /// Whether `m` has a lockfile no parser reads.
@@ -582,7 +582,6 @@ fn gap_of(
     m: &Module,
     files: &BTreeMap<String, FileRows>,
     notes: &Notes,
-    facts: bool,
 ) -> Result<Gap> {
     // These say what they list completely or not at all; a file that does
     // not is not a lockfile the reader could search.
@@ -595,7 +594,7 @@ fn gap_of(
         return Ok(Gap::Locked);
     }
     let read = matches!(m.ecosystem, Ecosystem::Pypi | Ecosystem::Nuget);
-    let row: Option<(String, String)> = if facts {
+    let row: Option<(String, String)> = if super::store::has_fact_tables(conn) {
         conn.prepare_cached("SELECT inputs, reasons FROM bf_module WHERE module_id = ?1")?
             .query_row(params![m.id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?
@@ -1022,6 +1021,18 @@ mod tests {
         assert_eq!(of(&["h/hidden"]).modules, 2);
         assert_eq!(of(&["h/a"]), Unread::default());
         assert_eq!(of(&["h/a", "h/hidden"]).repos, 1);
+        // Build facts of another version take nothing from what is disclosed.
+        conn.execute_batch("UPDATE meta SET value = '5' WHERE key = 'bf_resolver_version'")
+            .unwrap();
+        assert!(!super::super::store::has_build_facts(&conn));
+        assert_eq!(of(&["h/hidden"]).modules, 2);
+        assert_eq!((of(&["h/a"]).modules, of(&["h/a"]).locked), (1, 0));
+        conn.execute_batch("UPDATE meta SET value = '0' WHERE key = 'bf_lock_version'")
+            .unwrap();
+        assert_eq!(of(&["h/hidden"]).modules, 1);
+        let current = "UPDATE meta SET value = ?1 WHERE key = 'bf_resolver_version'";
+        conn.execute(current, [super::super::RESOLVER_VERSION])
+            .unwrap();
         // The table of another version can have other columns, so it is not
         // looked at.
         conn.execute_batch(
@@ -1030,6 +1041,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(of(&["h/hidden"]), Unread::default());
+    }
+
+    /// A lockfile that no parser reads is said to be one over a graph of
+    /// another version too, and never called "no lockfile".
+    #[test]
+    fn an_unread_lockfile_is_one_in_a_graph_of_another_version() {
+        let app = r#"{"name": "app", "version": "1.0.0", "dependencies": {"x": "^1"}}"#;
+        let conn =
+            super::super::tests::graph(&[("h/a", "refs/heads/main", vec![("package.json", app)])]);
+        // As a build from a mirror with a `bun.lock` has it.
+        let sql = "UPDATE bf_module SET reasons = '[\"lock_unparsed bun.lock\"]'";
+        assert_eq!(conn.execute(sql, []).unwrap(), 1);
+        let of = |f: fn(&Connection, &Query<'_>, &Visible) -> Result<Unread>| {
+            f(&conn, &Query::default(), &Visible::All).unwrap()
+        };
+        let now = (of(unread), of(unread_locks));
+        assert_eq!((now.0.locked, now.1.locked), (1, 1));
+        conn.execute_batch("UPDATE meta SET value = '5' WHERE key = 'bf_resolver_version'")
+            .unwrap();
+        assert_eq!((of(unread), of(unread_locks)), now);
     }
 
     /// Only a note the file itself decides says that it was not read.

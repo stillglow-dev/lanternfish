@@ -1422,6 +1422,9 @@ fn read_nuget_lock(out: &mut Vec<NugetLockEntry>, f: &SourceFile, text: &str) {
 /// published version that is not below it.
 pub const LOWEST_APPLICABLE: &str = "nuget_lowest_applicable";
 
+/// The note of a Python `===`: it takes the version with exactly this text.
+pub const TEXT_EQUALITY: &str = "pypi_text_equality";
+
 /// A declaration's value: `(value, kind, reason, notes)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclValue {
@@ -1610,7 +1613,11 @@ pub fn decl_value(eco: Ecosystem, raw: Option<&str>, go_exact: bool) -> DeclValu
                 if let Some(v) = spec.strip_prefix(op) {
                     let v = v.trim();
                     if !v.contains(',') && !v.contains('*') && !v.is_empty() {
-                        return exact(v);
+                        let mut d = exact(v);
+                        if op == "===" {
+                            d.notes.push(TEXT_EQUALITY.into());
+                        }
+                        return d;
                     }
                 }
             }
@@ -1627,6 +1634,12 @@ pub fn compare(eco: Ecosystem, decl: &DeclValue, locked: &str) -> Option<CheckKi
     let lv = Version::parse(eco, locked)?;
     if decl.kind == ValueKind::Exact {
         let order = is_wanted(&Version::parse(eco, v)?, &lv)?;
+        // `===1.0` does not take `1.0.0`, and a lockfile need not keep the
+        // text of the version it names.
+        let by_text = decl.notes.iter().any(|n| n == TEXT_EQUALITY);
+        if by_text && order == Ordering::Equal && !v.eq_ignore_ascii_case(locked.trim()) {
+            return None;
+        }
         return Some(if order == Ordering::Equal {
             CheckKind::Agree
         } else if eco == Ecosystem::Nuget && order == Ordering::Greater {

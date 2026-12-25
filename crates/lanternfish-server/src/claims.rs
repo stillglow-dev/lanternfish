@@ -62,7 +62,7 @@ use lanternfish_deps::query::{
     self, DependenciesOut, EdgeOut, Filters, IMPACT_DEFAULT_SCOPES, ImpactOut, Visible, cite,
     parse_coordinate,
 };
-use lanternfish_deps::version::parse_query_range;
+use lanternfish_deps::version::Asked;
 use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1456,8 +1456,10 @@ impl Call<'_> {
     }
 
     fn unmodelled(model: &facts::SnapshotModel, deps: &DependenciesOut) -> Option<String> {
-        if !model.computed {
-            return Some("the graph has no build-fact model to check completeness".into());
+        if let Some(why) = model.not_computed {
+            return Some(format!(
+                "the graph has no build-fact model to check completeness ({why})"
+            ));
         }
         if let Some(m) = model.module_reasons.first() {
             return Some(format!(
@@ -1608,7 +1610,7 @@ impl Call<'_> {
         };
         let range = match range {
             None => None,
-            Some(r) => match parse_query_range(c.ecosystem, r) {
+            Some(r) => match Asked::parse(c.ecosystem, r) {
                 Some(rr) => Some((r.to_string(), rr)),
                 None => return Ok(invalid_v("malformed version range")),
             },
@@ -1653,7 +1655,7 @@ impl Call<'_> {
             .collect();
         let mut held: Option<V> = None;
         if via != "transitive" && !direct.is_empty() {
-            match direct_verdict(&direct, want, range.as_ref(), c.ecosystem, &at, &cs) {
+            match direct_verdict(&direct, want, range.as_ref(), &at, &cs) {
                 // No row found is in the range, or has the exposure, but
                 // one that was not read may: a declaration in a file that
                 // gave no module, or (any route) an indirect copy.
@@ -1664,6 +1666,12 @@ impl Call<'_> {
                     }
                 }
                 DirectV::Done(v) => return Ok(v),
+                // The fact is not looked at, not missing.
+                DirectV::Hold(v)
+                    if v.code == "no_fact" && !model.computed && self.outdated()? =>
+                {
+                    held = Some(V::unv("model_incomplete", OUTDATED).ev(v.evidence));
+                }
                 DirectV::Hold(v) => held = Some(v),
             }
         }
@@ -1727,7 +1735,7 @@ impl Call<'_> {
                 }
                 Some((rs, rr)) => {
                     if let Some(r) = &e.resolved
-                        && r.bucket(c.ecosystem, rr) == "inside"
+                        && r.bucket(rr) == "inside"
                     {
                         return Ok(V::sup(
                             "path",
@@ -1852,7 +1860,7 @@ impl Call<'_> {
         let Ok(c) = parse_coordinate(&s.coordinate) else {
             return Ok(invalid_v("malformed coordinate"));
         };
-        let Some(range) = parse_query_range(c.ecosystem, &s.range) else {
+        let Some(range) = Asked::parse(c.ecosystem, &s.range) else {
             return Ok(invalid_v("malformed version range"));
         };
         let all = match s.quantifier.as_deref() {
@@ -1884,6 +1892,9 @@ impl Call<'_> {
                 "cap",
                 "the repo has more build facts than one claim reads",
             ));
+        }
+        if let Some(why) = out.not_computed {
+            return Ok(V::unv("model_incomplete", why));
         }
         if out.results.is_empty() {
             return Ok(V::unv(
@@ -1941,7 +1952,7 @@ impl Call<'_> {
         let rows: Vec<(&facts::FactOut, &'static str)> = out
             .results
             .iter()
-            .map(|f| (f, f.build.bucket(c.ecosystem, &range)))
+            .map(|f| (f, f.build.bucket(&range)))
             .collect();
         let values: Vec<Value> = rows
             .iter()
@@ -2472,7 +2483,7 @@ pub(crate) fn check_dep_coordinate(s: &str) -> Result<(), &'static str> {
     let (craw, range) = split_range(s);
     let c = parse_coordinate(craw).map_err(|_| "malformed coordinate")?;
     match range {
-        Some(r) if parse_query_range(c.ecosystem, r).is_none() => Err("malformed version range"),
+        Some(r) if Asked::parse(c.ecosystem, r).is_none() => Err("malformed version range"),
         _ => Ok(()),
     }
 }
@@ -2597,8 +2608,7 @@ enum DirectV {
 fn direct_verdict(
     direct: &[&EdgeOut],
     want: &str,
-    range: Option<&(String, lanternfish_deps::version::Range)>,
-    eco: lanternfish_deps::Ecosystem,
+    range: Option<&(String, Asked)>,
     at: &str,
     cs: &str,
 ) -> DirectV {
@@ -2657,12 +2667,7 @@ fn direct_verdict(
     };
     let buckets: Vec<(&EdgeOut, &str)> = cands
         .iter()
-        .map(|e| {
-            (
-                *e,
-                e.resolved.as_ref().map_or("no_fact", |r| r.bucket(eco, rr)),
-            )
-        })
+        .map(|e| (*e, e.resolved.as_ref().map_or("no_fact", |r| r.bucket(rr))))
         .collect();
     if let Some((e, _)) = buckets.iter().find(|(_, b)| *b == "inside") {
         return DirectV::Done(

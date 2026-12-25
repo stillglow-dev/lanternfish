@@ -918,23 +918,45 @@ pub fn write_corpus(
 /// An older one lacks notes on files that were not read, so its answers can
 /// look whole when they are not.
 pub fn is_current(conn: &Connection) -> bool {
-    conn.query_row(
-        "SELECT value FROM meta WHERE key = 'bf_resolver_version'",
-        [],
-        |r| r.get::<_, String>(0),
-    )
-    .is_ok_and(|v| v == super::RESOLVER_VERSION)
+    build_facts_missing(conn).is_none()
 }
 
-/// Whether a graph carries build facts (`meta.bf_resolver_version`). A
-/// graph without them answers every build-fact field `not_computed`.
-pub fn has_build_facts(conn: &Connection) -> bool {
-    conn.query_row(
+/// Why a graph without `meta.bf_resolver_version` has no build facts.
+pub const NO_BUILD_FACTS: &str =
+    "the graph was built without build facts: build it again with lanternfish-deps build";
+
+/// Why the build facts of another version are not used.
+pub const OTHER_BUILD_FACTS: &str = "the graph's build facts are of another version of \
+     lanternfish-deps, whose rules differ: build it again with lanternfish-deps build";
+
+/// Why a graph has no build facts to answer from, or `None` when it has them:
+/// `meta.bf_resolver_version` is the version whose rules this program
+/// applies. What other rules gave is not mixed with its answers. This depends
+/// on the graph alone, never on who asks. Every build-fact field is then
+/// `not_computed`.
+pub fn build_facts_missing(conn: &Connection) -> Option<&'static str> {
+    let version = conn.query_row(
         "SELECT value FROM meta WHERE key = 'bf_resolver_version'",
         [],
         |r| r.get::<_, String>(0),
-    )
-    .is_ok()
+    );
+    match version {
+        Ok(v) if v == super::RESOLVER_VERSION => None,
+        Err(rusqlite::Error::QueryReturnedNoRows) => Some(NO_BUILD_FACTS),
+        _ => Some(OTHER_BUILD_FACTS),
+    }
+}
+
+/// Whether a graph has build facts of this version ([`build_facts_missing`]).
+pub fn has_build_facts(conn: &Connection) -> bool {
+    build_facts_missing(conn).is_none()
+}
+
+/// Whether a graph has the tables of build facts, of any version. Facts of
+/// another version still show that a lockfile is there which was not read.
+/// They prove nothing whole, and no value is taken from them.
+pub fn has_fact_tables(conn: &Connection) -> bool {
+    build_facts_missing(conn) != Some(NO_BUILD_FACTS)
 }
 
 /// Whether a graph carries usable lock tables: `meta.bf_lock_version` has

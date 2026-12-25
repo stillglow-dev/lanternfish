@@ -23,7 +23,7 @@ use serde::Serialize;
 
 use crate::model::{Coordinate, Ecosystem, Scope, canonical_git_url};
 use crate::resolve::ForkClusters;
-use crate::version::{Range, Version, parse_query_range, parse_range};
+use crate::version::{Asked, Rules};
 
 /// What a caller may see. `All` is the CLI default; an MCP server passes
 /// the caller's grants, as repos or as `(repo, ref)` pairs (`VR(P)`).
@@ -768,6 +768,11 @@ impl EdgeOut {
     }
 }
 
+/// The `compat_note` of every edge of a graph whose build facts are not of
+/// this version.
+pub const COMPAT_NOT_COMPUTED: &str =
+    "compared by the rules of another version of lanternfish-deps: build the graph again";
+
 pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<Vec<EdgeOut>> {
     let mut groups: BTreeMap<(i64, String, String), Vec<&DepRow>> = BTreeMap::new();
     for r in rows {
@@ -778,6 +783,7 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
     }
     let mut out = Vec::with_capacity(groups.len());
     let forks = Forks::new(conn, vis);
+    let computed = crate::facts::store::has_build_facts(conn);
     for g in groups.into_values() {
         let first = g[0];
         let mut scopes: Vec<String> = g.iter().map(|r| r.scope.clone()).collect();
@@ -813,26 +819,30 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
         // The stored verdict of an ambiguous row compares with its best
         // candidate over the whole corpus, which `vis` may hide (D18):
         // compare again with the best visible one.
-        let verdicts: Vec<(&DepRow, String, Option<String>)> =
-            if rep.res_kind == "ambiguous" && !matches!(vis, Visible::All) {
-                let eco: Ecosystem = rep.ecosystem.parse().map_err(anyhow::Error::msg)?;
-                let published = visible.first().and_then(|c| c.version.as_deref());
-                g.iter()
-                    .map(|r| {
-                        let (c, note) = crate::version::compat(
-                            eco,
-                            r.constraint_raw.as_deref(),
-                            r.locked.as_deref(),
-                            published,
-                        );
-                        (*r, c.as_str().to_string(), note)
-                    })
-                    .collect()
-            } else {
-                g.iter()
-                    .map(|r| (*r, r.compat.clone(), r.compat_note.clone()))
-                    .collect()
-            };
+        let verdicts: Vec<(&DepRow, String, Option<String>)> = if !computed {
+            // Stored by the rules of another version, as the build facts.
+            let note = Some(COMPAT_NOT_COMPUTED.to_string());
+            vec![(rep, "unknown".to_string(), note)]
+        } else if rep.res_kind == "ambiguous" && !matches!(vis, Visible::All) {
+            let eco: Ecosystem = rep.ecosystem.parse().map_err(anyhow::Error::msg)?;
+            let published = visible.first().and_then(|c| c.version.as_deref());
+            g.iter()
+                .map(|r| {
+                    let (c, note) = crate::version::compat(
+                        eco,
+                        Rules::of(eco, &r.manifest_path),
+                        r.constraint_raw.as_deref(),
+                        r.locked.as_deref(),
+                        published,
+                    );
+                    (*r, c.as_str().to_string(), note)
+                })
+                .collect()
+        } else {
+            g.iter()
+                .map(|r| (*r, r.compat.clone(), r.compat_note.clone()))
+                .collect()
+        };
         // Compat: prefer a locked comparison, then a declared one.
         let visible_target = matches!(
             resolution.kind.as_str(),
@@ -1062,11 +1072,12 @@ pub fn dependents(
     let eco = coordinate.ecosystem;
     let range = match version_range {
         Some(r) => Some(
-            parse_query_range(eco, r)
+            Asked::parse(eco, r)
                 .ok_or_else(|| anyhow::anyhow!("cannot parse {r:?} as a {eco} version range"))?,
         ),
         None => None,
     };
+    let computed = crate::facts::store::has_build_facts(conn);
     let rows: Vec<DepRow> = dep_rows(
         conn,
         "d.ecosystem = ?1 AND d.name = ?2",
@@ -1098,12 +1109,12 @@ pub fn dependents(
         }
         if let Some(range) = &range {
             let m = match &e.resolved {
-                Some(r) => match r.bucket(eco, range) {
+                Some(r) => match r.bucket(range) {
                     "inside" => Some(true),
                     "outside" => Some(false),
                     _ => None,
                 },
-                None => version_match(eco, range, &e),
+                None => version_match(eco, range, &e, computed),
             };
             match m {
                 Some(true) => {}
@@ -1144,18 +1155,6 @@ pub fn dependents(
     })
 }
 
-/// What a declared constraint allows the build to install. A bare version in
-/// a Gradle build is a minimum; in a `pom.xml` it is the version.
-fn declared_range(eco: Ecosystem, manifest: &str, value: &str) -> Option<Range> {
-    if eco == Ecosystem::Maven
-        && is_gradle(manifest)
-        && let Some(v) = Version::parse(eco, value)
-    {
-        return Some(Range::at_least(v));
-    }
-    parse_range(eco, value)
-}
-
 /// Whether a manifest is a Gradle build file.
 pub(crate) fn is_gradle(manifest: &str) -> bool {
     manifest.ends_with(".gradle") || manifest.ends_with(".gradle.kts")
@@ -1163,7 +1162,8 @@ pub(crate) fn is_gradle(manifest: &str) -> bool {
 
 /// Whether an edge without a build fact is in the range. `None`: nothing in
 /// it says so, and something in it could not be compared.
-fn version_match(eco: Ecosystem, range: &Range, e: &EdgeOut) -> Option<bool> {
+fn version_match(eco: Ecosystem, range: &Asked, e: &EdgeOut, computed: bool) -> Option<bool> {
+    let rules = Rules::of(eco, &e.module);
     let any = |answers: Vec<Option<bool>>| {
         if answers.contains(&Some(true)) {
             Some(true)
@@ -1174,11 +1174,25 @@ fn version_match(eco: Ecosystem, range: &Range, e: &EdgeOut) -> Option<bool> {
         }
     };
     if !e.locked.is_empty() {
-        let place = |l: &VersionFact| range.place(&Version::parse(eco, &l.value)?);
+        let place = |l: &VersionFact| range.version(rules, &l.value);
         return any(e.locked.iter().map(place).collect());
     }
-    let meets = |d: &VersionFact| Some(declared_range(eco, &e.module, &d.value)?.intersects(range));
+    if !computed && can_replace(eco) {
+        return None;
+    }
+    let meets = |d: &VersionFact| match d.parsed {
+        // What the build makes of it needs evaluation.
+        Some(false) => None,
+        _ => range.meets(rules, &d.value),
+    };
     any(e.declared.iter().map(meets).collect())
+}
+
+/// Whether something else in a manifest can replace what a dependency asks
+/// for: npm's overrides, Cargo's patches, Go's `replace` lines. Only the build
+/// facts know of them.
+pub(crate) fn can_replace(eco: Ecosystem) -> bool {
+    matches!(eco, Ecosystem::Npm | Ecosystem::Cargo | Ecosystem::Go)
 }
 
 /// A diagnostic, cited.
@@ -3525,6 +3539,17 @@ mod tests {
         rows: &[(&str, DepSource)],
         range: &str,
     ) -> Option<bool> {
+        let conn = one_edge(eco, manifest, coordinate, rows);
+        filtered_in(&conn, coordinate, range)
+    }
+
+    /// The graph of one repository whose only edge has these rows.
+    fn one_edge(
+        eco: Ecosystem,
+        manifest: &str,
+        coordinate: &str,
+        rows: &[(&str, DepSource)],
+    ) -> Connection {
         let mut app = Repo::new("h/app");
         let m = app.module(eco, manifest, ModuleRole::Primary);
         for (value, source) in rows {
@@ -3556,8 +3581,12 @@ mod tests {
         let resolved = resolve::resolve(&mut corpus);
         let mut conn = Connection::open_in_memory().unwrap();
         store::write_conn(&mut conn, &corpus, &resolved, &[]).unwrap();
+        conn
+    }
+
+    fn filtered_in(conn: &Connection, coordinate: &str, range: &str) -> Option<bool> {
         let c = parse_coordinate(coordinate).unwrap();
-        let out = dependents(&conn, &c, Some(range), &Filters::default(), &Visible::All).unwrap();
+        let out = dependents(conn, &c, Some(range), &Filters::default(), &Visible::All).unwrap();
         match &out.results[..] {
             [] => {
                 assert_eq!(out.hidden.filtered, 1);
@@ -3592,8 +3621,174 @@ mod tests {
             filtered(Ecosystem::Maven, manifest, "maven:g:a", &rows, range)
         };
         assert_eq!(of("build.gradle.kts", "[1.6,2)"), Some(true));
-        assert_eq!(of("build.gradle.kts", "[1.0,1.5)"), Some(false));
+        assert_eq!(of("build.gradle.kts", "[1.0,1.4)"), Some(false));
+        // Gradle takes `1.5.0-rc` over `1.5`, and Maven has it in the range.
+        assert_eq!(of("build.gradle.kts", "[1.0,1.5)"), None);
         assert_eq!(of("pom.xml", "[1.6,2)"), Some(false));
         assert_eq!(of("pom.xml", "[1.5,2)"), Some(true));
+    }
+
+    /// Where the orders of Maven and Gradle disagree, the filter cannot tell.
+    #[test]
+    fn a_gradle_build_is_filtered_by_both_orders() {
+        let of = |manifest: &str, source: DepSource, range: &str| {
+            let rows = [("1.0.0.SP1", DepSource::Declared), ("1.0.0.SP1", source)];
+            filtered(Ecosystem::Maven, manifest, "maven:g:a", &rows, range)
+        };
+        for source in [DepSource::Declared, DepSource::Locked] {
+            assert_eq!(of("build.gradle", source, "(,1.0.0]"), None);
+            assert_eq!(of("build.gradle", source, "(,0.9]"), Some(false));
+            assert_eq!(of("build.gradle", source, "[0.9,2)"), Some(true));
+            assert_eq!(of("pom.xml", source, "(,1.0.0]"), Some(false));
+        }
+    }
+
+    /// A declared range is read as its manifest is, not as a question: npm
+    /// has no commas, and a pom's bare version is that version.
+    #[test]
+    fn a_declared_range_is_read_by_the_grammar_of_the_manifest() {
+        let of = |eco, manifest: &str, declared: &str, range: &str| {
+            let coordinate = format!("{}:g:a", eco);
+            let coordinate = match eco {
+                Ecosystem::Maven => coordinate.as_str(),
+                _ => "npm:x",
+            };
+            let rows = [(declared, DepSource::Declared)];
+            filtered(eco, manifest, coordinate, &rows, range)
+        };
+        let npm = Ecosystem::Npm;
+        assert_eq!(
+            of(npm, "package.json", ">=2.0.0 <3.0.0", "^1.0.0"),
+            Some(false)
+        );
+        assert_eq!(of(npm, "package.json", ">=2.0.0, <3.0.0", "^1.0.0"), None);
+        assert_eq!(of(npm, "package.json", ">=1.0.0, <3.0.0", "^1.0.0"), None);
+        let maven = Ecosystem::Maven;
+        assert_eq!(of(maven, "pom.xml", "[2.0,3.0)", "[1.0,2.0)"), Some(false));
+        assert_eq!(
+            of(maven, "pom.xml", "[2.0,3.0),[1.0,2.0)", "[1.0,2.0)"),
+            None
+        );
+    }
+
+    /// A version that only an evaluation of the build can tell is not said to
+    /// be in a range or outside of it; one from a lockfile is.
+    #[test]
+    fn a_declaration_that_needs_evaluation_is_not_filtered() {
+        for (eco, manifest, c, value, range) in [
+            (Ecosystem::Maven, "pom.xml", "maven:g:a", "1.0", "[2.0,)"),
+            (
+                Ecosystem::Maven,
+                "build.gradle",
+                "maven:g:a",
+                "3.0",
+                "[1.0,2.0)",
+            ),
+            (Ecosystem::Nuget, "App.csproj", "nuget:x", "[1.0]", "[2.0,)"),
+        ] {
+            for (source, then) in [
+                (DepSource::Declared, None),
+                (DepSource::Locked, Some(false)),
+            ] {
+                let value = match source {
+                    DepSource::Locked => value.trim_matches(['[', ']']),
+                    _ => value,
+                };
+                let rows = [(value, DepSource::Declared), (value, source)];
+                let conn = one_edge(eco, manifest, c, &rows);
+                conn.execute_batch("DELETE FROM bf_fact").unwrap();
+                assert_eq!(filtered_in(&conn, c, range), Some(false), "{manifest}");
+                conn.execute_batch("UPDATE dependency SET constraint_parsed = 0")
+                    .unwrap();
+                assert_eq!(filtered_in(&conn, c, range), then, "{manifest} {source:?}");
+            }
+        }
+    }
+
+    /// Without build facts nobody knows of an override or a patch, and what
+    /// was compared by other rules is not repeated.
+    #[test]
+    fn a_graph_of_another_version_settles_less() {
+        let (declared, locked) = (DepSource::Declared, DepSource::Locked);
+        for (eco, manifest, c, rows, now, then) in [
+            (
+                Ecosystem::Npm,
+                "package.json",
+                "npm:x",
+                [("2.0.0", declared)],
+                Some(false),
+                None,
+            ),
+            (
+                Ecosystem::Cargo,
+                "Cargo.toml",
+                "cargo:x",
+                [("=2.0.0", declared)],
+                Some(false),
+                None,
+            ),
+            (
+                Ecosystem::Go,
+                "go.mod",
+                "go:example.com/x",
+                [("v2.0.0", declared)],
+                Some(false),
+                None,
+            ),
+            (
+                Ecosystem::Npm,
+                "package.json",
+                "npm:x",
+                [("2.0.0", locked)],
+                Some(false),
+                Some(false),
+            ),
+            (
+                Ecosystem::Pypi,
+                "setup.py",
+                "pypi:x",
+                [("==2.0.0", declared)],
+                Some(false),
+                Some(false),
+            ),
+        ] {
+            let conn = one_edge(eco, manifest, c, &rows);
+            // A lone lockfile row is transitive: count it too.
+            let asked = |conn: &Connection| {
+                let range = if eco == Ecosystem::Pypi {
+                    "<2"
+                } else {
+                    "^1.0.0"
+                };
+                let f = Filters {
+                    include_transitive: true,
+                    ..Filters::default()
+                };
+                let c = parse_coordinate(c).unwrap();
+                let out = dependents(conn, &c, Some(range), &f, &Visible::All).unwrap();
+                out.results
+                    .first()
+                    .map_or(Some(false), |e| (!e.version_unknown).then_some(true))
+            };
+            assert_eq!(asked(&conn), now, "{c} {rows:?}");
+            conn.execute_batch("UPDATE meta SET value = '5' WHERE key = 'bf_resolver_version'")
+                .unwrap();
+            assert_eq!(asked(&conn), then, "{c} {rows:?}");
+        }
+        let conn = graph();
+        let of = |vis: &Visible| {
+            let c = parse_coordinate("npm:lib").unwrap();
+            let out = dependents(&conn, &c, None, &Filters::default(), vis).unwrap();
+            let app = out.results.into_iter().find(|e| e.repo == "h/app").unwrap();
+            (app.compat, app.compat_note)
+        };
+        let some = Visible::Only(["h/app".to_string(), "h/lib".to_string()].into());
+        assert_eq!(of(&Visible::All).0, "outside");
+        conn.execute_batch("UPDATE meta SET value = '5' WHERE key = 'bf_resolver_version'")
+            .unwrap();
+        for vis in [&Visible::All, &some] {
+            let want = ("unknown".to_string(), Some(COMPAT_NOT_COMPUTED.to_string()));
+            assert_eq!(of(vis), want);
+        }
     }
 }

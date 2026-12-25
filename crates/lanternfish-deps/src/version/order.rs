@@ -9,7 +9,7 @@
 //! | `Cargo` | SemVer 2.0, item 11 | the `semver` crate (`cmp_precedence`) |
 //! | `Go` | SemVer 2.0, item 11, `v1` and `v1.2` allowed | `golang.org/x/mod/semver` |
 //! | `Pypi` | PEP 440 | `packaging` |
-//! | `Maven` | `ComparableVersion` | Maven 3.9 |
+//! | `Maven` | `ComparableVersion`; in ranges also `GenericVersion` | Maven 3.9 |
 //! | `Gradle` | `StaticVersionComparator` | Gradle 8 |
 //! | `Nuget` | four numbers, labels without case | `NuGet.Versioning` |
 //! | `Bazel` | Bzlmod's version format | Bazel's documentation |
@@ -19,6 +19,9 @@
 //! callers report as "cannot tell". Nothing is approximated, no part is
 //! dropped and no number is cut: numbers are kept as digits. All inputs are
 //! untrusted; nothing here panics, and the length of a text bounds all work.
+//!
+//! These orders are partial: sort nothing by them. [`TagRank`] is total, for
+//! names that only have to be ranked.
 
 use std::cmp::Ordering;
 
@@ -149,7 +152,7 @@ pub struct Version(pub(super) Kind);
 pub(super) enum Kind {
     Semver(Semver),
     Pep440(Pep440),
-    Maven(Vec<Item>),
+    Maven(Maven),
     Gradle(Vec<String>),
     Nuget(Nuget),
     Bazel(Bazel),
@@ -170,7 +173,7 @@ impl Version {
         Some(Version(match scheme {
             Scheme::Npm | Scheme::Cargo | Scheme::Go => Kind::Semver(Semver::read(scheme, s)?),
             Scheme::Pypi => Kind::Pep440(Pep440::read(s)?),
-            Scheme::Maven => Kind::Maven(read_maven(s)?),
+            Scheme::Maven => Kind::Maven(Maven::read(s)?),
             Scheme::Gradle => Kind::Gradle(read_gradle(s)?),
             Scheme::Nuget => Kind::Nuget(Nuget::read(s)?),
             Scheme::Bazel => Kind::Bazel(Bazel::read(s)?),
@@ -181,13 +184,26 @@ impl Version {
     /// ecosystems, or the rule contradicts itself on them.
     pub fn order(&self, other: &Version) -> Option<Ordering> {
         match (&self.0, &other.0) {
-            (Kind::Semver(a), Kind::Semver(b)) => Some(a.order(b)),
+            (Kind::Semver(a), Kind::Semver(b)) => a.order(b),
             (Kind::Pep440(a), Kind::Pep440(b)) => Some(a.order(b)),
-            (Kind::Maven(a), Kind::Maven(b)) => maven_order(a, b),
+            (Kind::Maven(a), Kind::Maven(b)) => maven_order(&a.items, &b.items),
             (Kind::Gradle(a), Kind::Gradle(b)) => gradle_order(a, b),
             (Kind::Nuget(a), Kind::Nuget(b)) => Some(a.order(b)),
             (Kind::Bazel(a), Kind::Bazel(b)) => Some(a.order(b)),
             _ => None,
+        }
+    }
+
+    /// The order of two versions as the ends of a range need it: Maven's
+    /// resolver judges ranges by an order of its own, and `None` is also said
+    /// where that one differs.
+    pub(super) fn order_in_ranges(&self, other: &Version) -> Option<Ordering> {
+        let order = self.order(other)?;
+        match (&self.0, &other.0) {
+            (Kind::Maven(a), Kind::Maven(b)) => {
+                (order == tokens_order(&a.tokens, &b.tokens)).then_some(order)
+            }
+            _ => Some(order),
         }
     }
 
@@ -197,7 +213,7 @@ impl Version {
             Kind::Semver(v) => !v.pre.is_empty(),
             Kind::Pep440(v) => v.is_prerelease(),
             // Below what it would be without its qualifiers.
-            Kind::Maven(v) => {
+            Kind::Maven(Maven { items: v, .. }) => {
                 let numbers = v.iter().take_while(|i| matches!(i, Item::Num(_))).count();
                 sign(v.get(numbers..).unwrap_or_default()) == Ordering::Less
             }
@@ -231,12 +247,17 @@ pub(super) struct Semver {
     pub(super) pre: Vec<String>,
     /// Go's `+incompatible`: a major version above 1 on a path without it.
     pub(super) incompatible: bool,
+    /// npm: numbers in the pre-release are compared as JavaScript does.
+    pub(super) npm: bool,
 }
+
+/// `Number.MAX_SAFE_INTEGER`.
+const NPM_MAX: &str = "9007199254740991";
 
 /// The largest number a scheme takes.
 fn semver_max(scheme: Scheme) -> Option<&'static str> {
     match scheme {
-        Scheme::Npm => Some("9007199254740991"),
+        Scheme::Npm => Some(NPM_MAX),
         Scheme::Cargo => Some("18446744073709551615"),
         _ => None,
     }
@@ -283,6 +304,7 @@ impl Semver {
             core: [next(), next(), next()],
             pre,
             incompatible: false,
+            npm: false,
         }
     }
 
@@ -308,14 +330,29 @@ impl Semver {
         }
         Some(Semver {
             incompatible: build == Some("incompatible"),
+            npm: scheme == Scheme::Npm,
             ..Semver::new(nums, pre)
         })
     }
 
-    pub(super) fn order(&self, other: &Semver) -> Ordering {
-        self.core
+    /// Whether every number is one that npm reads.
+    pub(super) fn is_safe_for_npm(&self) -> bool {
+        self.core.iter().all(|n| n.at_most(NPM_MAX))
+    }
+
+    /// `None`: npm takes two numbers of the pre-release for one.
+    pub(super) fn order(&self, other: &Semver) -> Option<Ordering> {
+        let order = self
+            .core
             .cmp(&other.core)
-            .then_with(|| semver_pre_order(&self.pre, &other.pre))
+            .then_with(|| semver_pre_order(&self.pre, &other.pre));
+        let same_double = |(x, y): (&String, &String)| {
+            is_digits(x) && is_digits(y) && x.parse::<f64>().ok() == y.parse::<f64>().ok()
+        };
+        let differs = self.pre.iter().zip(&other.pre).find(|(x, y)| x != y);
+        let unsure =
+            (self.npm || other.npm) && self.core == other.core && differs.is_some_and(same_double);
+        (!unsure).then_some(order)
     }
 }
 
@@ -510,6 +547,146 @@ impl Pep440 {
 // ---------------------------------------------------------------------------
 // Maven
 // ---------------------------------------------------------------------------
+
+/// A version as the two rules of Maven read it. `ComparableVersion` is the
+/// documented one, and the version's order. `GenericVersion` of Maven's
+/// resolver decides which version a range takes. They differ on versions such
+/// as `3.SP-1`: see [`Version::order_in_ranges`].
+#[derive(Debug, Clone)]
+pub(super) struct Maven {
+    items: Vec<Item>,
+    tokens: Vec<Token>,
+}
+
+impl Maven {
+    fn read(s: &str) -> Option<Maven> {
+        Some(Maven {
+            items: read_maven(s)?,
+            tokens: read_tokens(&s.to_ascii_lowercase())?,
+        })
+    }
+}
+
+/// An item of a `GenericVersion`, in the order of its kinds.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Token {
+    /// A known qualifier: below zero before the release, above it after.
+    Word(i8),
+    Text(String),
+    Num(Num),
+}
+
+impl Token {
+    fn read(s: &str, digits: bool, digit_follows: bool) -> Token {
+        if digits {
+            return Num::read(s).map_or_else(|| Token::Num(Num::zero()), Token::Num);
+        }
+        Token::Word(match s {
+            "a" if digit_follows => -5,
+            "b" if digit_follows => -4,
+            "m" if digit_follows => -3,
+            "alpha" => -5,
+            "beta" => -4,
+            "milestone" => -3,
+            "cr" | "rc" => -2,
+            "snapshot" => -1,
+            "ga" | "final" | "release" => 0,
+            "sp" => 1,
+            _ => return Token::Text(s.to_string()),
+        })
+    }
+
+    fn is_number(&self) -> bool {
+        matches!(self, Token::Num(_))
+    }
+
+    /// Against nothing at all.
+    fn sign(&self) -> Ordering {
+        match self {
+            Token::Word(n) => n.cmp(&0),
+            Token::Text(_) => Ordering::Greater,
+            Token::Num(n) if n.is_zero() => Ordering::Equal,
+            Token::Num(_) => Ordering::Greater,
+        }
+    }
+}
+
+/// Parts end at `.`, `-`, `_` and between digits and letters; an empty one is
+/// a zero.
+fn read_tokens(s: &str) -> Option<Vec<Token>> {
+    let bytes = s.as_bytes();
+    let mut tokens = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let rest = bytes.get(at..).unwrap_or_default();
+        let digits = rest.first().is_some_and(u8::is_ascii_digit);
+        let len = rest
+            .iter()
+            .take_while(|b| !matches!(b, b'.' | b'-' | b'_') && b.is_ascii_digit() == digits)
+            .count();
+        let next = rest.get(len);
+        let text = s.get(at..at + len)?;
+        at += len + usize::from(next.is_some_and(|b| matches!(b, b'.' | b'-' | b'_')));
+        // At the end these are the lowest and the highest version there is.
+        if at >= bytes.len() && matches!(text, "min" | "max") {
+            return None;
+        }
+        let digit_follows = next.is_some_and(u8::is_ascii_digit);
+        tokens.push(Token::read(text, digits || len == 0, digit_follows));
+    }
+    // What says nothing goes from the end of each run of numbers or words.
+    let mut run_end = tokens.len();
+    for i in (1..tokens.len()).rev() {
+        let (Some(token), Some(before)) = (tokens.get(i), tokens.get(i - 1)) else {
+            break;
+        };
+        let last = tokens
+            .get(i + 1)
+            .is_none_or(|t| t.is_number() != token.is_number());
+        if last {
+            run_end = i;
+        }
+        let whole_run = i + 1 == tokens.len() || before.is_number() == token.is_number();
+        if run_end == i && whole_run && token.sign() == Ordering::Equal {
+            tokens.remove(i);
+            run_end = i - 1;
+        }
+    }
+    Some(tokens)
+}
+
+fn tokens_order(a: &[Token], b: &[Token]) -> Ordering {
+    // Where one of the two has nothing to compare with.
+    let rest = |t: &[Token], from: usize, number: Option<bool>| {
+        t.iter()
+            .skip(from)
+            .filter(|t| number.is_none_or(|n| n == t.is_number()))
+            .map(Token::sign)
+            .find(|o| *o != Ordering::Equal)
+            .unwrap_or(Ordering::Equal)
+    };
+    let mut number = true;
+    for i in 0.. {
+        let (x, y) = match (a.get(i), b.get(i)) {
+            (None, None) => break,
+            (None, Some(_)) => return rest(b, i, None).reverse(),
+            (Some(_), None) => return rest(a, i, None),
+            (Some(x), Some(y)) => (x, y),
+        };
+        if x.is_number() != y.is_number() {
+            return if x.is_number() == number {
+                rest(a, i, Some(number))
+            } else {
+                rest(b, i, Some(number)).reverse()
+            };
+        }
+        if x != y {
+            return x.cmp(y);
+        }
+        number = x.is_number();
+    }
+    Ordering::Equal
+}
 
 /// An item of a `ComparableVersion`.
 #[derive(Debug, Clone)]
@@ -888,5 +1065,81 @@ impl Bazel {
     fn order(&self, other: &Bazel) -> Ordering {
         identifiers_order(&self.release, &other.release)
             .then_with(|| semver_pre_order(&self.pre, &other.pre))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tags
+// ---------------------------------------------------------------------------
+
+/// The place of a tag among tags of any ecosystem, to rank by and nothing
+/// else. It is a total order, unlike that of [`Version`]: a list of parts is
+/// compared part by part, and what a part can be has one order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TagRank(Vec<TagPart>);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum TagPart {
+    /// `alpha`, `beta`, `milestone`, `rc`, `snapshot`.
+    Before(u8),
+    /// The end of the tag: `1.0-rc1`, `1.0`, `1.0-sp1`, `1.0.1`.
+    End,
+    /// `sp` and any other word.
+    After(u8, String),
+    /// A number that is not of the release: `1.0-1`.
+    Revision(Num),
+    Num(Num),
+}
+
+impl TagRank {
+    /// Read a tag that is a version, with or without `v`.
+    pub fn read(tag: &str) -> Option<TagRank> {
+        let s = tag.strip_prefix('v').unwrap_or(tag);
+        if s.len() > MAX_LEN || !s.starts_with(|c: char| c.is_ascii_digit()) || !s.is_ascii() {
+            return None;
+        }
+        let s = s.to_ascii_lowercase();
+        let mut parts = Vec::new();
+        // How many parts are numbers of the release, and whether it goes on.
+        let (mut release, mut in_release) = (0, true);
+        for piece in s.split_inclusive(|c: char| !c.is_ascii_alphanumeric()) {
+            let mut rest = piece.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+            let ends = rest.len() < piece.len() && !piece.ends_with('.');
+            while let Some(first) = rest.chars().next() {
+                let digits = first.is_ascii_digit();
+                let end = rest
+                    .find(|c: char| c.is_ascii_digit() != digits)
+                    .unwrap_or(rest.len());
+                let (text, tail) = rest.split_at(end);
+                rest = tail;
+                let digit_follows = !tail.is_empty();
+                in_release &= digits;
+                parts.push(match text {
+                    _ if in_release => TagPart::Num(Num::read(text)?),
+                    _ if digits => TagPart::Revision(Num::read(text)?),
+                    "ga" | "final" | "release" => continue,
+                    "a" if digit_follows => TagPart::Before(0),
+                    "b" if digit_follows => TagPart::Before(1),
+                    "m" if digit_follows => TagPart::Before(2),
+                    "cr" => TagPart::Before(3),
+                    _ => match qualifier_rank(text) {
+                        rank @ 0..5 => TagPart::Before(rank),
+                        rank => TagPart::After(rank, text.to_string()),
+                    },
+                });
+                if in_release {
+                    release = parts.len();
+                }
+            }
+            in_release &= !ends;
+        }
+        // `1.0` is `1`.
+        while release > 1 && matches!(parts.get(release - 1), Some(TagPart::Num(n)) if n.is_zero())
+        {
+            release -= 1;
+            parts.remove(release);
+        }
+        parts.push(TagPart::End);
+        Some(TagRank(parts))
     }
 }

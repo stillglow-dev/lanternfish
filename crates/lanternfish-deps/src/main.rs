@@ -466,6 +466,9 @@ fn audit_cites(
 
 fn run_query(db: PathBuf, common: Common, q: Query) -> Result<()> {
     let conn = store::open_read_only(&db)?;
+    if let Some(why) = lanternfish_deps::facts::store::build_facts_missing(&conn) {
+        eprintln!("build facts not_computed: {why}");
+    }
     let vis = parse_visible(&common.visible)?;
     let scopes = common
         .scopes

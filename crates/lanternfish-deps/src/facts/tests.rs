@@ -312,6 +312,40 @@ fn selector_non_blocking_unknown_continues_with_a_note() {
     assert_eq!(s.notes, ["unknown_platform org.x:src1:1.0"]);
 }
 
+/// The highest minimum does not depend on the order in which they are found,
+/// also where Gradle's rule does not order two of them (`RC` and `rc`).
+#[test]
+fn the_highest_minimum_is_the_same_in_every_order() {
+    let of = |values: &[&str]| {
+        let texts: Vec<String> = values.iter().map(|v| format!(">={v}")).collect();
+        let cands = texts.iter().map(|v| cand(0, 0, v, ValueKind::Range));
+        let f = managed_fact(cands.collect(), Combine::MaxLowerBound);
+        let s = select_all(&[local_src(0)], &f, Slot::Build).expect("exists");
+        s.value.expect("a value")
+    };
+    for (values, want) in [
+        (
+            ["1.0-RC-5", "1.0-rc-2", "1.0-RC-7"],
+            ">=1.0-RC-7, >=1.0-rc-2",
+        ),
+        (["1.0-RC-5", "1.0-rc-2", "1.0"], ">=1.0"),
+        (["1.0.0.SP1", "1.0.0", "0.9"], ">=1.0.0"),
+        (["1.0", "latest", "0.9"], ">=1.0, >=latest"),
+    ] {
+        let [a, b, c] = values;
+        for turned in [
+            [a, b, c],
+            [a, c, b],
+            [b, a, c],
+            [b, c, a],
+            [c, a, b],
+            [c, b, a],
+        ] {
+            assert_eq!(of(&turned), want, "{turned:?}");
+        }
+    }
+}
+
 #[test]
 fn selector_known_silent_source_is_skipped_and_walk_can_end() {
     let sources = vec![
