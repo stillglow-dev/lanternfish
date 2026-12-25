@@ -1031,6 +1031,8 @@ struct Facts {
     elsewhere: Vec<(On, Vec<Spread>)>,
     /// The conditions of the script that something stands behind.
     conds: Vec<cond::Cond>,
+    /// A settings script that has something for the projects of the build.
+    for_projects: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2524,6 +2526,16 @@ impl Scanner<'_> {
             i += 1;
         }
         if self.settings {
+            let mut all = self.toks.iter();
+            self.f.for_projects = all.any(|t| {
+                let words = [
+                    "allprojects",
+                    "beforeProject",
+                    "projectsLoaded",
+                    "subprojects",
+                ];
+                words.iter().any(|w| t.is_id(w))
+            });
             let named = self.toks.iter().filter(|t| t.is_id("includeBuild"));
             self.f.include_unread = named.count() > self.f.included;
             self.f.managed_unread = self.managed() > self.f.managed_builds.len();
@@ -4292,6 +4304,13 @@ struct Gradle<'a> {
     unsure: std::cell::RefCell<Option<String>>,
     /// The declaration that is read.
     from: std::cell::RefCell<Site>,
+    /// Whether a project has a plugin, by its script and the id.
+    has: std::cell::RefCell<HashMap<(usize, String), Option<bool>>>,
+    /// By build root: the projects with a script that applies plugins to others.
+    appliers: HashMap<String, Vec<(usize, usize)>>,
+    /// The builds with something that can apply plugins to any project of them;
+    /// `None` before that is known.
+    opaque: Option<HashSet<String>>,
     /// What gives the names of variables their values.
     places: given::Places,
     /// The scripts that are noted as not read in full.
@@ -6223,6 +6242,9 @@ fn load<'a>(
         cap_hit: std::cell::Cell::new(false),
         unsure: std::cell::RefCell::new(None),
         from: std::cell::RefCell::default(),
+        has: std::cell::RefCell::default(),
+        appliers: HashMap::new(),
+        opaque: None,
         places: given::Places::default(),
         noted: HashSet::new(),
         moved_to: HashMap::new(),
@@ -6536,6 +6558,7 @@ fn load<'a>(
     g.index_values(&found.reach, logic.into_iter());
     g.link(&found, input.symlinks, input.gitlinks, out);
     g.index_publishers();
+    g.index_plugins();
     (g, lockfiles)
 }
 

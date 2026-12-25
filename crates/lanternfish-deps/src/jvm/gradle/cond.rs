@@ -7,7 +7,8 @@
 //! other condition it stays, and says that it may not be there.
 //!
 //! What counts as a condition is listed: the branches of `if`, `when` and
-//! `switch`, a `while`, a `catch`, a block that is called with `?.`, a function or a kept
+//! `switch`, a `while`, a `catch`, a block that is called with `?.`, one that
+//! waits for a plugin (`withPlugin`, `withId`, `withType`), a function or a kept
 //! closure that nothing calls for sure, and what is behind a `return` or a
 //! `continue` that such a condition decides. A loop over something else than
 //! projects is none: that its list is empty is not said.
@@ -17,11 +18,12 @@
 
 use super::places::is_control;
 use super::rule::View;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use super::gradle_reach::Named;
 use super::{
-    Block, Gradle, Kind, NO_MATCH, On, Placed, Project, RawGradleDep, Scanner, Spread, Targets,
-    Tok, logical_end, plain_str, stmt_start,
+    Applied, Block, Gradle, Kind, NO_MATCH, On, Placed, Project, RawGradleDep, Scanner, Spread,
+    Targets, Tok, logical_end, plain_str, stmt_start,
 };
 use crate::work::step;
 
@@ -56,6 +58,11 @@ pub(super) enum Cond {
         of: Targets,
         path: bool,
         test: Test,
+    },
+    /// A project of `of` has the plugin.
+    Has {
+        of: Targets,
+        plugin: String,
     },
     /// The build has the project of this path: `findProject(":x")?.let {`.
     There(String),
@@ -310,6 +317,48 @@ fn strings(e: &[Tok]) -> Option<Vec<String>> {
         }
     }
     Some(out)
+}
+
+/// A plugin by the name of its class.
+fn plugin_of_class(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "ApplicationPlugin" => "application",
+        "BasePlugin" => "base",
+        "GroovyPlugin" => "groovy",
+        "IvyPublishPlugin" => "ivy-publish",
+        "JavaBasePlugin" => "java-base",
+        "JavaLibraryPlugin" => "java-library",
+        "JavaPlatformPlugin" => "java-platform",
+        "JavaPlugin" => "java",
+        "MavenPublishPlugin" => "maven-publish",
+        "ScalaPlugin" => "scala",
+        "WarPlugin" => "war",
+        _ => return None,
+    })
+}
+
+/// The plugins that one applies, itself included; `None` for one of which that
+/// is not known.
+pub(super) fn brings(id: &str) -> Option<&'static [&'static str]> {
+    Some(match id {
+        "base" => &["base"],
+        "java-base" => &["java-base", "base"],
+        "java" => &["java", "java-base", "base"],
+        "java-library" => &["java-library", "java", "java-base", "base"],
+        "java-platform" => &["java-platform", "base"],
+        "application" => &["application", "java", "java-base", "base"],
+        "groovy" => &["groovy", "java", "java-base", "base"],
+        "scala" => &["scala", "java", "java-base", "base"],
+        "war" => &["war", "java", "java-base", "base"],
+        "maven-publish" => &["maven-publish"],
+        "ivy-publish" => &["ivy-publish"],
+        "idea" => &["idea"],
+        "eclipse" => &["eclipse"],
+        "signing" => &["signing"],
+        "wrapper" => &["wrapper"],
+        "org.jetbrains.kotlin.jvm" => &["org.jetbrains.kotlin.jvm", "java", "java-base", "base"],
+        _ => return None,
+    })
 }
 
 impl Scanner<'_> {
@@ -663,6 +712,12 @@ impl Scanner<'_> {
             "while" | "catch" | "ifPresent" => return self.gate(i + 1, end, Cond::Open),
             w if shares && late.contains(&w) => return self.gate(i + 1, end, Cond::Open),
             "for" if self.breaks(i, end) => return self.gate(i + 1, end, Cond::Open),
+            "withPlugin" | "withId" | "withType" => {
+                if let Some(cond) = self.waits(i, blocks) {
+                    self.gate(i + 1, end, cond);
+                }
+                return;
+            }
             _ => {}
         }
         // `x?.let {`: also when that is further up in the chain.
@@ -779,6 +834,65 @@ impl Scanner<'_> {
         let params = args.filter(|t| t.kind == Kind::Ident);
         let params = params.map(|t| t.text.clone()).collect();
         Some((name.text.clone(), params, first != word))
+    }
+
+    /// The condition of a block that waits for a plugin; `None` when it is
+    /// something else of that name (`tasks.withType(X) { ... }`).
+    fn waits(&self, i: usize, blocks: &[Block]) -> Option<Cond> {
+        let v = self.view();
+        let last = i.checked_sub(1)?;
+        let (word, args) = match v.p(last, ')') {
+            true => {
+                let open = v.pair(last).filter(|&o| o < last)?;
+                let word = match v.p(open.checked_sub(1)?, '>') {
+                    // `withType<JavaPlugin>() {`.
+                    true => (open.saturating_sub(super::MAX_TYPE)..open)
+                        .rev()
+                        .find(|&k| v.id(k, "withType"))?,
+                    false => open - 1,
+                };
+                let args = match word + 1 == open {
+                    true => self.toks.get(open + 1..last)?,
+                    false => self.toks.get(word + 2..open - 1)?,
+                };
+                (word, args)
+            }
+            // `withType<JavaPlugin> {`; `withId('x', { ... })` has a comma.
+            false if v.p(last, '>') => {
+                let from = last.saturating_sub(super::MAX_TYPE);
+                let word = (from..last).rev().find(|&k| v.id(k, "withType"))?;
+                (word, self.toks.get(word + 2..last)?)
+            }
+            false => return None,
+        };
+        let dot = word.checked_sub(1).filter(|&d| v.p(d, '.'))?;
+        let holder = dot.checked_sub(1)?;
+        if !["plugins", "pluginManager"].iter().any(|w| v.id(holder, w)) {
+            return None;
+        }
+        let plugin = match args {
+            [s] if s.kind == Kind::Str => plain_str(s),
+            [c, ..] if c.kind == Kind::Ident && v.id(word, "withType") => {
+                plugin_of_class(&c.text).map(str::to_string)
+            }
+            _ => None,
+        };
+        let of = match holder.checked_sub(1).filter(|&d| v.p(d, '.')) {
+            None => self.context(blocks),
+            Some(d) => match self.before(d) {
+                Some((from, end)) => match self.toks.get(from..end)? {
+                    [p] if p.is_id("project") && self.bound("project", blocks).is_none() => {
+                        self.context(blocks)
+                    }
+                    e => self.projects_of(e, blocks),
+                },
+                None => None,
+            },
+        };
+        Some(match (plugin, of) {
+            (Some(plugin), Some(of)) => Cond::Has { of, plugin },
+            _ => Cond::Open,
+        })
     }
 
     /// The projects whose names a word in `blocks` has, without a project in
@@ -1180,6 +1294,10 @@ impl Gradle<'_> {
             }
             // One that has no script need not be there.
             Cond::There(path) => self.named(of.runs, Some(path)).map(|_| true),
+            Cond::Has { of: which, plugin } => {
+                let p = self.asked(which, to, of)?;
+                self.has_plugin(p, plugin)
+            }
         }
     }
 
@@ -1225,5 +1343,147 @@ impl Gradle<'_> {
             true => whole,
             false => whole.rsplit(':').next()?.to_string(),
         })
+    }
+
+    /// Whether the project `p` has the plugin `id`.
+    fn has_plugin(&self, p: &Project, id: &str) -> Option<bool> {
+        self.opaque.as_ref()?;
+        let key = (p.script, id.to_string());
+        if let Some(had) = self.has.borrow().get(&key) {
+            return *had;
+        }
+        // One that waits for another one in turn is not followed.
+        self.has.borrow_mut().insert(key.clone(), None);
+        let has = self.look_for(p, id);
+        self.has.borrow_mut().insert(key, has);
+        has
+    }
+
+    fn look_for(&self, p: &Project, id: &str) -> Option<bool> {
+        let mut all = true;
+        let is = |found: &str| found == id || brings(found).is_some_and(|b| b.contains(&id));
+        let scripts = std::iter::once(p.script).chain(p.conventions.iter().copied());
+        for s in scripts {
+            let f = self.scripts.get(s).map(|s| &s.facts)?;
+            let sure = !p.maybe.contains(&s);
+            all &= f.apply_from.is_empty();
+            for u in &f.uses {
+                step(1);
+                if !matches!(u.on, On::Own) {
+                    continue;
+                }
+                let of = Asked {
+                    row: Some(p),
+                    runs: p,
+                };
+                let runs = self.holds(s, &u.conds, &[], of);
+                if runs == Some(false) {
+                    continue;
+                }
+                match self.plugin_id(p, &u.named) {
+                    Some(found) => {
+                        if is(&found) && sure && runs == Some(true) {
+                            return Some(true);
+                        }
+                        let own = self.conventions.contains_key(&found);
+                        all &= !is(&found) && (own || brings(&found).is_some());
+                    }
+                    None => all = false,
+                }
+            }
+        }
+        // What the scripts of others give it.
+        for &(q, s) in self.appliers.get(&p.root).into_iter().flatten() {
+            let (Some(from), Some(f)) =
+                (self.projects.get(q), self.scripts.get(s).map(|s| &s.facts))
+            else {
+                continue;
+            };
+            for u in &f.uses {
+                step(1);
+                let sp = match &u.on {
+                    On::Own => continue,
+                    On::Spread(sp) => sp.clone(),
+                    On::Project(path) => Spread::one(path.clone()),
+                    On::Others => {
+                        all = false;
+                        continue;
+                    }
+                };
+                if self.excluded(from, p, &sp).is_some() {
+                    continue;
+                }
+                let of = Asked {
+                    row: Some(p),
+                    runs: from,
+                };
+                let runs = self.holds(s, &u.conds, std::slice::from_ref(&sp), of);
+                if runs == Some(false) {
+                    continue;
+                }
+                let sure = runs == Some(true) && !self.may_exclude(from, p, &sp);
+                match self.plugin_id(from, &u.named) {
+                    Some(found) => {
+                        if is(&found) && sure {
+                            return Some(true);
+                        }
+                        let own = self.conventions.contains_key(&found);
+                        all &= !is(&found) && (own || brings(&found).is_some());
+                    }
+                    None => all = false,
+                }
+            }
+        }
+        let read = p.placed == Placed::Known && !self.noted.contains(&p.script);
+        let opaque = self.opaque.as_ref().is_none_or(|o| o.contains(&p.root));
+        (all && read && !opaque).then_some(false)
+    }
+
+    /// The id of the plugin that the script of `p` names.
+    fn plugin_id(&self, p: &Project, named: &Named) -> Option<String> {
+        match named {
+            Named::Id(id) => Some(id.clone()),
+            Named::Alias(catalog, alias) => {
+                let c = self.catalog(p, catalog.as_deref().unwrap_or("libs"))?;
+                Some(c.plugins.get(&super::alias_key(alias))?.id.clone())
+            }
+            Named::Class(name) => plugin_of_class(name).map(str::to_string),
+            Named::Computed => None,
+        }
+    }
+
+    /// Fill what [`Self::has_plugin`] asks for.
+    pub(super) fn index_plugins(&mut self) {
+        let mut opaque: HashSet<String> = HashSet::new();
+        for (root, &s) in &self.settings {
+            let f = self.scripts.get(s).map(|s| &s.facts);
+            if f.is_none_or(|f| !f.uses.is_empty() || !f.apply_from.is_empty() || f.for_projects) {
+                opaque.insert(root.clone());
+            }
+        }
+        let mut appliers: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        for (q, p) in self.projects.iter().enumerate() {
+            for s in std::iter::once(p.script).chain(p.conventions.iter().copied()) {
+                step(1);
+                let Some(f) = self.scripts.get(s).map(|s| &s.facts) else {
+                    continue;
+                };
+                // One that is not known can apply more, also to others.
+                let known = |u: &Applied| {
+                    step(1);
+                    self.plugin_id(p, &u.named).is_some_and(|id| {
+                        brings(&id).is_some() || self.conventions.contains_key(&id)
+                    })
+                };
+                if !f.apply_from.is_empty() || !f.uses.iter().all(known) {
+                    opaque.insert(p.root.clone());
+                }
+                if f.uses.iter().any(|u| !matches!(u.on, On::Own)) {
+                    appliers.entry(p.root.clone()).or_default().push((q, s));
+                }
+            }
+        }
+        self.appliers = appliers;
+        self.opaque = Some(opaque);
     }
 }

@@ -255,7 +255,11 @@ const OUTSIDE: &[Form] = &[
     ("ext.f = {\n    @\n}\next.f()", true, false),
     ("['a'].each { n -> @ }", true, false),
     ("listOf(\"a\").forEach { n ->\n    @\n}", false, true),
-    ("plugins.withId(\"java\") { @ }", true, true),
+    (
+        "pluginManager.apply(\"java\"); plugins.withId(\"java\") { @ }",
+        true,
+        true,
+    ),
     ("project.with { @ }", true, false),
 ];
 
@@ -579,7 +583,7 @@ mod nested {
         "def f = { @ }\nf()",
         "ext.f = { @ }\next.f()",
         "[1].each { @ }",
-        "plugins.withId('java') { @ }",
+        "apply plugin: 'java'; plugins.withId('java') { @ }",
         "project.with { @ }",
         "some { thing { @ } }",
     ];

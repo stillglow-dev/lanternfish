@@ -318,6 +318,10 @@ fn what_a_condition_that_is_not_read_decides_is_marked() {
         ("subprojects.each { name -> if (name == 'b') { D } }", ".?"),
         ("tasks.x { if (name == 'r') { D } }", ".?"),
         ("things.each { if (it.name == 'r') { D } }", ".?"),
+        (
+            "apply plugin: 'y.z'\nsubprojects { pluginManager.withPlugin('x') { if (name == 'b') { D } } }",
+            "a/c? a? b?",
+        ),
         // It is not said which of the two loops the name is of.
         (
             "subprojects.each { p -> subprojects.each { q -> if (p.name == 'b') { q.D } } }",
@@ -483,4 +487,124 @@ fn a_condition_has_its_bounds() {
     };
     let (one, four) = (steps(200), steps(800));
     assert!(four < 6 * one, "{one} {four}");
+}
+
+/// A block that waits for a plugin runs for the projects that have it.
+#[test]
+fn a_block_that_waits_for_a_plugin_is_for_those_that_have_it() {
+    let java = "project(':a') { apply plugin: 'java-library' }\n";
+    let block = "subprojects { plugins.withId('java') { D } }";
+    for (root, want) in [
+        (block.to_string(), ""),
+        (format!("{java}{block}"), "a"),
+        (format!("{block}\n{java}"), "a"),
+        (
+            format!("{java}subprojects {{ p -> p.plugins.withId('java') {{ p.D }} }}"),
+            "a",
+        ),
+        (
+            format!("{java}subprojects {{ pluginManager.withPlugin('java') {{ D }} }}"),
+            "a",
+        ),
+        (
+            format!("{java}subprojects {{ plugins.withType(JavaPlugin) {{ D }} }}"),
+            "a",
+        ),
+        (
+            format!("{java}subprojects {{ project.plugins.withType(JavaBasePlugin) {{ D }} }}"),
+            "a",
+        ),
+        (
+            format!("{java}subprojects {{ plugins.withId('groovy') {{ D }} }}"),
+            "",
+        ),
+        (format!("{java}plugins.withId('java') {{ D }}"), ""),
+        (
+            format!("{java}project(':a').plugins.withId('java') {{ D }}"),
+            ".",
+        ),
+        // A script that is not read in full can have more plugins.
+        (
+            format!("{java}rootProject.plugins.withId('java') {{ D }}"),
+            ".?",
+        ),
+        (
+            format!("{java}subprojects.each {{ p -> p.plugins.withId('java') {{ p.D }} }}"),
+            "a",
+        ),
+        // Only one of them has it for sure.
+        (
+            format!("{java}project(':b') {{ if (x) {{ apply plugin: 'java' }} }}\n{block}"),
+            "a b?",
+        ),
+        (
+            format!("{java}subprojects {{ if (name == 'b') {{ apply plugin: 'java' }} }}\n{block}"),
+            "a b",
+        ),
+        // One that is not known can bring it.
+        (
+            format!("{java}project(':b') {{ apply plugin: 'y.z' }}\n{block}"),
+            "a a/c? b?",
+        ),
+        (
+            format!("{java}apply from: 'more.gradle'\n{block}"),
+            "a a/c? b?",
+        ),
+        (
+            format!("{java}subprojects {{ plugins.withId(\"$x\") {{ D }} }}"),
+            "a/c? a? b?",
+        ),
+        (
+            format!("{java}subprojects {{ plugins.withType(Some) {{ D }} }}"),
+            "a/c? a? b?",
+        ),
+        (
+            format!("{java}subprojects {{ plugins.withId('y.z') {{ D }} }}"),
+            "",
+        ),
+        // Something else of that name.
+        (
+            "subprojects { tasks.withType(Test) { D } }".to_string(),
+            "a a/c b",
+        ),
+    ] {
+        assert_eq!(groovy(&root.replace('D', D)), want, "{root}");
+    }
+    for (root, want) in [
+        ("subprojects { plugins.withType<JavaPlugin> { D } }", "a"),
+        ("subprojects { plugins.withType<JavaPlugin>() { D } }", "a"),
+        ("subprojects { plugins.withId(\"java\") { D } }", "a"),
+    ] {
+        let java = "project(\":a\") { apply(plugin = \"org.jetbrains.kotlin.jvm\") }\n";
+        assert_eq!(
+            kotlin(&format!("{java}{}", root.replace('D', KD))),
+            want,
+            "{root}"
+        );
+    }
+}
+
+/// The plugins of a project are also those of its own script and of the
+/// convention scripts that it applies.
+#[test]
+fn a_plugin_of_a_script_counts_for_a_block_that_waits() {
+    let of = |b: &str, c: &str, settings: &str| {
+        let root = format!("subprojects {{ plugins.withId('java') {{ {D} }} }}");
+        let mut files = build(false, settings, &root, "");
+        files[4].1 = b.into();
+        files.push(("buildSrc/src/main/groovy/c.gradle".into(), c.into()));
+        rows(&read(&files))
+    };
+    assert_eq!(of("plugins { id 'java' }", "", ""), "b");
+    assert_eq!(of("plugins { id 'application' }", "", ""), "b");
+    assert_eq!(of("plugins { id 'maven-publish' }", "", ""), "");
+    assert_eq!(of("plugins { id 'java' apply false }", "", ""), "");
+    assert_eq!(of("plugins { id 'c' }", "apply plugin: 'java'", ""), "b");
+    assert_eq!(of("plugins { id 'c' }", "apply plugin: 'base'", ""), "");
+    assert_eq!(
+        of("if (x) { apply plugin: 'c' }", "apply plugin: 'java'", ""),
+        "b?"
+    );
+    let all = "gradle.allprojects { apply plugin: 'java' }";
+    assert_eq!(of("", "", all), "a/c? a? b?");
 }

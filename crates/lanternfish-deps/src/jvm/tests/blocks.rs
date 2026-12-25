@@ -392,7 +392,10 @@ fn only_a_source_set_makes_a_dependency_one_of_the_tests() {
         ("configure(testProjects) { D }", Compile),
         ("testProjects.forEach { D }", Compile),
         ("testProject.D", Compile),
-        ("plugins.withId(\"java-test-fixtures\") { D }", Compile),
+        (
+            "plugins { id(\"java-test-fixtures\") }\nplugins.withId(\"java-test-fixtures\") { D }",
+            Compile,
+        ),
         ("if (hasTests) { D }", Compile),
         ("if (\"test\" in name) { D }", Compile),
         (
