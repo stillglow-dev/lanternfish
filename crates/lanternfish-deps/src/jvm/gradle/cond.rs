@@ -1218,10 +1218,7 @@ fn compared(e: &[Tok]) -> Option<(&[Tok], Sign, &[Tok])> {
             k += 1;
             continue;
         };
-        // `a == b == c`, `a === b`.
-        if found.is_some() || p(k + n, '=') {
-            return None;
-        }
+        // Of several the last one: what is before it is no name then.
         found = Some((e.get(..k)?, sign, e.get(k + n..)?));
         k += n;
     }
@@ -1393,7 +1390,6 @@ impl Gradle<'_> {
         for s in scripts {
             let f = self.scripts.get(s).map(|s| &s.facts)?;
             let sure = !p.maybe.contains(&s);
-            all &= f.apply_from.is_empty();
             for u in &f.uses {
                 step(1);
                 if !matches!(u.on, On::Own) {
@@ -1488,6 +1484,7 @@ impl Gradle<'_> {
                 opaque.insert(root.clone());
             }
         }
+        let mut declares: HashSet<String> = HashSet::new();
         let mut appliers: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
         for (q, p) in self.projects.iter().enumerate() {
             for s in std::iter::once(p.script).chain(p.conventions.iter().copied()) {
@@ -1505,12 +1502,16 @@ impl Gradle<'_> {
                 if !f.apply_from.is_empty() || !f.uses.iter().all(known) {
                     opaque.insert(p.root.clone());
                 }
+                if !f.pubs.is_empty() {
+                    declares.insert(p.root.clone());
+                }
                 if f.uses.iter().any(|u| !matches!(u.on, On::Own)) {
                     appliers.entry(p.root.clone()).or_default().push((q, s));
                 }
             }
         }
         self.appliers = appliers;
+        self.declares = declares;
         self.opaque = Some(opaque);
     }
 }

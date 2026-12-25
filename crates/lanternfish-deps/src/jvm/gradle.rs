@@ -32,6 +32,7 @@ pub(in crate::jvm) mod known;
 mod layout;
 mod names;
 mod places;
+mod pubs;
 pub(in crate::jvm) mod rule;
 mod unread;
 mod values;
@@ -973,6 +974,11 @@ struct Facts {
     archives_name: Option<(Val, u32)>,
     /// A `publishing {}` / `mavenPublishing {}` block.
     publishing_block: bool,
+    /// The publications that it declares, and whether there are more of them.
+    pubs: Vec<pubs::Declared>,
+    /// The names that it gives archives.
+    archives: Vec<pubs::Declared>,
+    pubs_over: bool,
     /// The projects of the publishing blocks inside `allprojects {}` /
     /// `subprojects {}` / `configure(...) {}`, of each block.
     all_publishing: Vec<Spread>,
@@ -1174,6 +1180,8 @@ struct PubSignal {
     /// Every path that reaches it is one that a filter of the projects, which
     /// is not read, may leave it out of.
     by_filter: bool,
+    /// It is only one since its script stands for projects that have none.
+    stands: bool,
 }
 
 /// The branch condition under which script facts `f` apply plugin `id`,
@@ -2545,6 +2553,11 @@ impl Scanner<'_> {
             }
             if t.kind == Kind::Ident && !self.settings {
                 self.gate_word(i, &blocks);
+                if t.is_id("MavenPublication") {
+                    self.publication(i, &blocks);
+                } else if t.is_id("archivesName") || t.is_id("archivesBaseName") {
+                    self.archives(i, &blocks);
+                }
             }
             let base_pd = blocks.last().map_or(0, |b| b.pd);
             if i >= skip_until && pd == base_pd && stmt_start(self.toks, i) {
@@ -4262,6 +4275,25 @@ struct Project {
 }
 
 impl Project {
+    /// One of which nothing is known.
+    fn none() -> Project {
+        Project {
+            script: given::NO_SCRIPT,
+            dir: String::new(),
+            root: String::new(),
+            path: String::new(),
+            name: String::new(),
+            role: ModuleRole::Primary,
+            module: None,
+            placed: Placed::Below,
+            others: Vec::new(),
+            named: false,
+            names_read: false,
+            conventions: Vec::new(),
+            maybe: HashSet::new(),
+        }
+    }
+
     /// Its folder, or that of its build when it is moved out of that: what
     /// the build has for all counts there.
     fn top_dir(&self) -> &str {
@@ -4340,6 +4372,10 @@ struct Gradle<'a> {
     /// The builds with something that can apply plugins to any project of them;
     /// `None` before that is known.
     opaque: Option<HashSet<String>>,
+    /// The builds of which a script declares a publication.
+    declares: HashSet<String>,
+    /// How many more publications are looked at, for all projects together.
+    looks: std::cell::Cell<usize>,
     /// What gives the names of variables their values.
     places: given::Places,
     /// The scripts that are noted as not read in full.
@@ -5388,7 +5424,8 @@ impl<'a> Gradle<'a> {
     /// Effective group / version for `p`, with the reason a value could
     /// not be found when a computed one was in the way.
     /// Each says also when it can be another one.
-    fn coordinate_of(&self, p: &Project) -> Coord {
+    /// `named`: with what a publication of its script says of itself.
+    fn coordinate_of(&self, p: &Project, named: bool) -> Coord {
         let mut notes = Vec::new();
         let root = self.root_project(&p.root);
         let conventions = &p.conventions;
@@ -5417,7 +5454,7 @@ impl<'a> Gradle<'a> {
         let not_root = root.is_some_and(|r| r.script != p.script);
 
         let mut gc = vec![
-            of(p.script, |f| f.pub_group.as_ref()),
+            of(p.script, |f| f.pub_group.as_ref()).filter(|_| named),
             of(p.script, |f| f.group.as_ref()),
         ];
         gc.extend(of_conventions(|f| f.group.as_ref()));
@@ -5432,7 +5469,7 @@ impl<'a> Gradle<'a> {
         }
 
         let mut vc = vec![
-            of(p.script, |f| f.pub_version.as_ref()),
+            of(p.script, |f| f.pub_version.as_ref()).filter(|_| named),
             of(p.script, |f| f.version.as_ref()),
         ];
         vc.extend(of_conventions(|f| f.version.as_ref()));
@@ -5519,7 +5556,10 @@ impl<'a> Gradle<'a> {
                 crate::work::step(1);
                 let f = self.scripts.get(s).map(|s| &s.facts);
                 let any = f.is_some_and(|f| {
-                    !f.all_publishing.is_empty() || !f.all_applied_filters.is_empty()
+                    let away = |d: &pubs::Declared| !d.to.is_empty() || d.for_unknown;
+                    !f.all_publishing.is_empty()
+                        || !f.all_applied_filters.is_empty()
+                        || f.pubs.iter().chain(&f.archives).any(away)
                 });
                 if any {
                     out.entry(p.root.clone()).or_default().push((q, s));
@@ -5561,6 +5601,8 @@ impl<'a> Gradle<'a> {
         let mut open: Vec<Option<String>> = Vec::new();
         let mut filtered: Vec<String> = Vec::new();
         let mut app = false;
+        // A path that is not only there since its script stands for others.
+        let mut own = false;
         let applied = |s: usize| {
             let by = self.places.applies.get(s).into_iter().flatten();
             std::iter::once(s).chain(by.copied())
@@ -5584,7 +5626,9 @@ impl<'a> Gradle<'a> {
             reached.extend(self.conventions_cond(s, None));
         }
         for (s, cond) in &reached {
-            paths.extend(self.direct_publishing(p, *s, cond));
+            let direct = self.direct_publishing(p, *s, cond);
+            own |= !direct.is_empty();
+            paths.extend(direct);
             app |= self
                 .own_plugin_ids(p, *s)
                 .iter()
@@ -5612,6 +5656,7 @@ impl<'a> Gradle<'a> {
                 }
                 continue;
             }
+            own |= self.excluded(at, p, sp).is_none();
             let paths = match self.may_exclude(at, p, sp) {
                 true => &mut open,
                 false => &mut paths,
@@ -5641,6 +5686,7 @@ impl<'a> Gradle<'a> {
         if paths.iter().any(Option::is_none) {
             return PubSignal {
                 publish: true,
+                stands: !own,
                 app,
                 reason: None,
                 by_filter,
@@ -5651,6 +5697,7 @@ impl<'a> Gradle<'a> {
             filtered.dedup();
             return PubSignal {
                 publish: false,
+                stands: false,
                 app,
                 reason: filtered.first().cloned(),
                 by_filter: false,
@@ -5668,6 +5715,7 @@ impl<'a> Gradle<'a> {
                 Some((true, _)) => {
                     return PubSignal {
                         publish: true,
+                        stands: !own,
                         app,
                         reason: None,
                         by_filter: false,
@@ -5680,6 +5728,7 @@ impl<'a> Gradle<'a> {
         if !unknown {
             return PubSignal {
                 publish: false,
+                stands: false,
                 app,
                 reason: Some(falses.join("; ")),
                 by_filter: false,
@@ -5688,6 +5737,7 @@ impl<'a> Gradle<'a> {
         if looks_unpublished(&p.name) {
             return PubSignal {
                 publish: false,
+                stands: false,
                 app,
                 reason: Some(format!(
                     "publishing is applied only under `if ({})`, which is not evaluated, \
@@ -5700,6 +5750,7 @@ impl<'a> Gradle<'a> {
         }
         PubSignal {
             publish: true,
+            stands: !own,
             app,
             reason: None,
             by_filter: false,
@@ -6274,6 +6325,8 @@ fn load<'a>(
         has: std::cell::RefCell::default(),
         appliers: HashMap::new(),
         opaque: None,
+        declares: HashSet::new(),
+        looks: std::cell::Cell::new(MAX_LOOKS),
         places: given::Places::default(),
         noted: HashSet::new(),
         moved_to: HashMap::new(),
@@ -6842,6 +6895,35 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             build_publishes.insert(p.root.as_str());
         }
     }
+    // What is published for projects that have no script here.
+    let mut bare: Vec<(Project, Vec<pubs::Found>)> = Vec::new();
+    for root in g
+        .publishers
+        .keys()
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let all = g.bare(root).into_iter();
+        // Its script stands for all of them when no other project has one.
+        let alone = g.projects.iter().filter(|q| q.root == *root).count() < 2;
+        for p in all {
+            let (found, held) = g.found(&p);
+            if found.is_empty() && !held && !alone && g.publishing_signal(&p).publish {
+                let of = g.coordinate_of(&p, false);
+                let group = of.group.filter(|_| !of.unsure);
+                let group = group.unwrap_or_else(|| computed_name::ANY.into());
+                if let Some(sc) = g.root_project(root).and_then(|r| g.scripts.get(r.script)) {
+                    out.diag(
+                        sc.file.at(None),
+                        Severity::Info,
+                        DiagCode::UnevaluatedExpression,
+                        computed_name::note(&format!("{group}:{}", p.name)),
+                    );
+                }
+            }
+            bare.push((p, found));
+        }
+    }
+    bare.retain(|(_, all)| !all.is_empty());
     let mut published: HashMap<usize, Coordinate> = HashMap::new();
     let mut by_coord: HashMap<Coordinate, ModuleIdx> = HashMap::new();
     for (i, p) in g.projects.iter().enumerate() {
@@ -6853,7 +6935,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             version,
             notes,
             unsure,
-        } = g.coordinate_of(p);
+        } = g.coordinate_of(p, true);
         let (artifact, exact, artifact_at, computed) = g.artifact_of(p);
         let multi = g
             .projects
@@ -6867,11 +6949,41 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             continue;
         }
         let sig = signals.get(i).cloned().unwrap_or(PubSignal {
+            stands: false,
             publish: true,
             app: false,
             reason: None,
             by_filter: false,
         });
+        let (found, held) = g.found(p);
+        let some = found.iter().any(|f| f.sure);
+        // The script publishes others in the place of its own project.
+        if sig.stands && bare.iter().any(|(q, _)| q.root == p.root) {
+            continue;
+        }
+        if found.is_empty() && (held || (sig.publish && g.has_none(p))) {
+            out.diag(
+                sc.file.at(None),
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                format!(
+                    "project {}: no publication that a script declares is one of it; no publication",
+                    p.path
+                ),
+            );
+            continue;
+        }
+        if some || (sig.publish && !found.is_empty()) {
+            let of = g.coordinate_of(p, false);
+            let mut names = publish(out, &g, p, module, &of, &found, sig.by_filter);
+            for coord in &names {
+                by_coord.entry(coord.clone()).or_insert(module);
+            }
+            if !names.is_empty() {
+                published.insert(i, names.swap_remove(0));
+            }
+            continue;
+        }
         if sig.by_filter {
             out.diag(
                 sc.file.at(None),
@@ -6978,6 +7090,20 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             // cites its build file without a line).
             provenance: artifact_at.unwrap_or_else(|| sc.file.at(None)),
         });
+    }
+
+    for (p, found) in &bare {
+        let giver = |f: &pubs::Found| {
+            let of = g.places.of_script.get(&f.script);
+            g.projects.get(*of?)?.module
+        };
+        let Some(module) = found.iter().find_map(giver) else {
+            continue;
+        };
+        let of = g.coordinate_of(p, false);
+        for coord in publish(out, &g, p, module, &of, found, false) {
+            by_coord.entry(coord).or_insert(module);
+        }
     }
 
     // Dependencies.
@@ -7405,11 +7531,107 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
     }
 }
 
+/// Give `module` the publications `found` of the project `p`, whose own names are
+/// `of`: those that are certain, or all of them when none is. The others have a
+/// note, and so has each whose name is not known. `by_filter`: a filter decides
+/// whether there is one. A project with a script here, which is not the root of
+/// others, has its own name for a guess when the name of none is known.
+fn publish(
+    out: &mut Out<'_>,
+    g: &Gradle<'_>,
+    p: &Project,
+    module: ModuleIdx,
+    of: &Coord,
+    found: &[pubs::Found],
+    by_filter: bool,
+) -> Vec<Coordinate> {
+    let some = found.iter().any(|f| f.sure);
+    let bare = p.module.is_none();
+    let below = |q: &Project| q.root == p.root && q.dir != p.dir;
+    let mut guess = !bare
+        && found.iter().all(|f| f.artifact.is_none() && !f.lost)
+        && !(p.path == ":" && g.projects.iter().any(below));
+    let mut names: Vec<Coordinate> = Vec::new();
+    for f in found {
+        let Some(sc) = g.scripts.get(f.script) else {
+            continue;
+        };
+        // The project that has the note: that of the script, for one without.
+        let own = g.scripts.get(p.script).unwrap_or(sc);
+        let note = |out: &mut Out<'_>, text: String| {
+            let code = DiagCode::UnevaluatedExpression;
+            out.diag(own.file.at(None), Severity::Info, code, text);
+        };
+        let group = f.group.as_ref().or(of.group.as_ref());
+        let group = group.filter(|_| !f.lost && (f.group.is_some() || !of.unsure));
+        let known = |s: Option<&String>| {
+            let s = s.filter(|s| maven_id_part(s));
+            s.map_or(computed_name::ANY, String::as_str).to_string()
+        };
+        let name = format!("{}:{}", known(group), known(f.artifact.as_ref()));
+        let sure = f.sure || !(some || bare);
+        let artifact = match &f.artifact {
+            None if std::mem::take(&mut guess) => {
+                note(out, computed_name::note(&name));
+                Some(&p.name)
+            }
+            own => own.as_ref(),
+        };
+        let (Some(group), Some(artifact), true) = (group, artifact, sure) else {
+            note(out, computed_name::note(&name));
+            continue;
+        };
+        if !(maven_id_part(group) && maven_id_part(artifact)) {
+            let what = format!("({group:?}:{artifact:?})");
+            let path = &p.path;
+            note(
+                out,
+                format!("project {path} has no valid Maven coordinate {what}; no publication"),
+            );
+            continue;
+        }
+        if f.guess && f.artifact.is_some() {
+            let group = known(Some(group));
+            note(
+                out,
+                computed_name::note(&format!("{group}:{}", computed_name::ANY)),
+            );
+            if bare {
+                continue;
+            }
+        }
+        let coord = maven_coord(group, artifact);
+        if names.contains(&coord) {
+            continue;
+        }
+        if !f.sure {
+            note(
+                out,
+                match by_filter {
+                    true => crate::model::publish_unknown::note(&p.path),
+                    false => crate::model::publish_unknown::by_condition(&p.path),
+                },
+            );
+        }
+        let named = *artifact == p.name;
+        let line = named.then(|| g.name_provenance(p)).flatten();
+        out.publication(Publication {
+            module,
+            coordinate: coord.clone(),
+            version: f.version.clone().or_else(|| of.version.clone()),
+            confidence: Confidence::Inferred,
+            provenance: line.unwrap_or_else(|| at(sc.file, f.line)),
+        });
+        names.push(coord);
+    }
+    names
+}
+
 /// The project that the conditions of `d` are asked for, when its row is one of
 /// `p`. `by`: `p` is one of those that it is for, and does not only keep it.
 fn asked<'g>(p: &'g Project, runs: &'g Project, d: &RawGradleDep, by: bool) -> cond::Asked<'g> {
     cond::Asked {
-        row: Some(p).filter(|_| by || d.to.is_empty()),
+        row: (by || d.to.is_empty()).then_some(p),
         runs,
     }
 }

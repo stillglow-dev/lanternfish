@@ -6,6 +6,7 @@ use crate::model::{BuildSystem, Confidence, ModuleRole, SnapshotId};
 
 mod blocks;
 mod conditions;
+mod publications;
 
 fn snap(repo: &str) -> SnapshotId {
     SnapshotId {

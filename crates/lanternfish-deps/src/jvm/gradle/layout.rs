@@ -356,6 +356,18 @@ impl Layout {
         self.dirs.contains_key(path)
     }
 
+    /// The projects that a statement names which always runs, but for those that
+    /// another one can move.
+    pub(super) fn sure_paths(&self) -> impl Iterator<Item = &str> {
+        let all = self.dirs.keys().filter(|p| {
+            step(1);
+            !self.gated_in.contains(*p) && !self.unsure(p)
+        });
+        let mut all: Vec<&str> = all.map(String::as_str).collect();
+        all.sort_unstable();
+        all.into_iter()
+    }
+
     /// Whether a statement that always runs names a project below `path`.
     pub(super) fn has_below(&self, path: &str) -> bool {
         self.parents.contains(path)

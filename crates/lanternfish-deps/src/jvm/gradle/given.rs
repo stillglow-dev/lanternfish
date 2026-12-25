@@ -170,7 +170,7 @@ struct Strays {
 }
 
 /// Stands for the script of a project that has none, see [`Gradle::below`].
-const NO_SCRIPT: usize = usize::MAX;
+pub(super) const NO_SCRIPT: usize = usize::MAX;
 
 /// Two folders, that of the project and that of its root, are left out when
 /// they are asked for.

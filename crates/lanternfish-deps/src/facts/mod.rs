@@ -205,8 +205,10 @@ use crate::version::{Scheme, Version};
 /// 54: a declaration behind a condition is one of the projects for which that
 /// holds, and marked where it is not read, in Gradle and in MSBuild; so are the
 /// rows of a convention script that is applied behind one, and a block that waits
-/// for a plugin is for the projects that have it. The join of lockfiles goes by
-/// the rules of version 11. 52 and 53 were given
+/// for a plugin is for the projects that have it; and the publications that a
+/// Gradle script declares are read one by one, with their names, also for
+/// projects without a script. The join of lockfiles goes by the rules of
+/// version 11. 52 and 53 were given
 /// to changes made beside this one.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
