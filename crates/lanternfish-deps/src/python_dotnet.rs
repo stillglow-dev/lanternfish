@@ -13897,6 +13897,40 @@ n = "2"
         }
     }
 
+    /// An entry of the repository in the list of compilers to native code gives
+    /// one to a framework for which the SDK has none.
+    #[test]
+    fn an_own_compiler_to_native_code_is_for_an_older_framework_too() {
+        const OPEN: [&str; 4] = [
+            "!",
+            "microsoft.dotnet.ilcompiler - ?",
+            "microsoft.net.illink.analyzers - ?",
+            "microsoft.net.illink.tasks - ?",
+        ];
+        let own = "Include=\"Microsoft.DotNet.ILCompiler\" TargetFramework=\"net6.0\" ILCompilerPackVersion=\"7.0.20\"";
+        for (tfm, aot, item, want) in [
+            ("net6.0", "true", own, &OPEN[..]),
+            ("net5.0", "true", own, &OPEN),
+            ("netcoreapp3.0", "true", own, &OPEN),
+            ("net6.0;net8.0", "true", own, &OPEN),
+            // Restore fails for these, also with an entry for them.
+            ("netcoreapp2.1", "true", own, &["microsoft.netcore.app -"]),
+            ("netstandard2.0", "true", own, &["netstandard.library -"]),
+            ("net6.0", "false", own, &[]),
+            // Without an entry of its own restore fails.
+            ("net6.0", "true", "Update=\"X\"", &OPEN[2..]),
+        ] {
+            let text = format!(
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFrameworks>{tfm}</TargetFrameworks><PublishAot>{aot}</PublishAot></PropertyGroup><ItemGroup><KnownILCompilerPack {item}/></ItemGroup></Project>"
+            );
+            let (mut rows, hides) = read(&[("App.csproj", &text)], "App.csproj");
+            if hides {
+                rows.insert(0, "!".into());
+            }
+            assert_eq!(rows, want, "{text}");
+        }
+    }
+
     /// A web project is a program for the browser in the build for it.
     #[test]
     fn a_web_project_that_is_also_built_for_the_browser_has_its_packages() {

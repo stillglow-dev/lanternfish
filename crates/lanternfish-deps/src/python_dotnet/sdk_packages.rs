@@ -573,9 +573,12 @@ impl<'f> Eval<'f> {
                 self.add_implicit("Microsoft.NET.ILLink.Analyzers", Vec::new(), false, true);
             }
         }
-        if aot != Some(false)
-            && let Some(all) = targets.any(|t| t.core(7))
-        {
+        // An entry of the repository can be for a framework before .NET 7,
+        // where the SDK has none and restore fails.
+        let own = self.known.more.contains("knownilcompilerpack");
+        let here = |t: &Target| t.core(7) || (own && t.core(3));
+        if aot != Some(false) && targets.any(here).is_some() {
+            let all = targets.any(|t| t.core(7)) == Some(true);
             let sure = packs && all && aot.is_some();
             let sure = sure && self.known.whole(&["knownilcompilerpack"]);
             self.add_implicit("Microsoft.DotNet.ILCompiler", Vec::new(), sure, true);
