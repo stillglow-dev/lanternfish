@@ -661,11 +661,15 @@ open(a["--out"], "w").write("".join(
     # Stands in for python3 on PATH and stops the script's time-limit helper
     # at one point of one brew call: writes the file `at`, waits for `go`.
     #   started  the brew has just been started
-    #   waiting  the helper is inside a wait for the brew
+    #   waiting  the helper is inside a wait for the brew: at the call that
+    #            this Python waits with (before 3.15 waitpid, in a loop; from
+    #            3.15 a pidfd or a kqueue, where the system has one)
+    #   reaping  the same, at waitpid: Popen holds its lock there. From 3.15
+    #            that loop is what is left without a pidfd and a kqueue
     #   forked   the brew's process is there, with the signal handling the
     #            helper gives it, but has no session of its own yet
     STOPPING_PYTHON = r"""#!%s -I
-import os, runpy, subprocess, sys, time
+import os, runpy, select, subprocess, sys, time
 if not (len(sys.argv) > 2 and sys.argv[2].endswith("/tlimit.py") and os.environ["STOP_CALL"] in sys.argv):
     os.execv(sys.executable, [sys.executable] + sys.argv[1:])
 sys.argv = sys.argv[2:]
@@ -688,13 +692,22 @@ elif os.environ["STOP_AT"] == "forked":
             "os.setsid()\nos.execv(sys.argv[1], sys.argv[1:])"
     subprocess.Popen = lambda cmd, start_new_session: popen([sys.executable, "-I", "-c", first] + cmd)
 else:
-    waitpid, stopped = os.waitpid, []
-    def stopping_waitpid(pid, flags):
-        if not stopped:
-            stopped.append(1)
-            stop()
-        return waitpid(pid, flags)
-    os.waitpid = stopping_waitpid
+    stopped = []
+    def stopping(module, name):
+        call = getattr(module, name, None)
+        def stopping_call(*a):
+            if not stopped:
+                stopped.append(1)
+                stop()
+            return call(*a)
+        if call:
+            setattr(module, name, stopping_call)
+    stopping(os, "waitpid")
+    if os.environ["STOP_AT"] == "waiting":
+        stopping(os, "pidfd_open")
+        stopping(select, "kqueue")
+    else:
+        subprocess._CAN_USE_PIDFD_OPEN = subprocess._CAN_USE_KQUEUE = False
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
 
@@ -811,6 +824,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_a_signal_while_the_helper_waits_does_not_lock_it(self):
         self.stopped_helper("waiting")
+
+    def test_a_signal_while_the_helper_collects_the_brew_does_not_lock_it(self):
+        self.stopped_helper("reaping")
 
     def test_a_signal_to_the_script_alone_ends_it(self):
         import os
