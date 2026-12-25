@@ -35,7 +35,8 @@
 //! ## Lockfile scopes
 //!
 //! A locked package takes the scope of the module's matching declared
-//! dependency. A transitive-only package takes the best scope that reaches it
+//! dependency, but for a build requirement: no lockfile is for the environment
+//! of the build. A transitive-only package takes the best scope that reaches it
 //! from the declared roots (or, in `uv.lock`, from the project's own entry),
 //! with `compile` downgraded to `runtime`; anything unreachable is `dev`.
 //!
@@ -272,12 +273,13 @@ impl<'l> Out<'l> {
             d.provenance.line,
             // Two projects can have the same name.
             match (&d.constraint, &d.target) {
-                // One package from several places: the constraint is the same.
+                // One package from several places: the constraint names them
+                // all, and the target is one of them.
                 (Some(c), Resolution::Unresolved { reason }) if has_place(&c.raw) => {
-                    Some(reason.clone())
+                    Some(format!("{}\n{reason}", c.raw))
                 }
                 (Some(c), Resolution::InternalResolved { module }) if has_place(&c.raw) => {
-                    Some(format!("module {}", module.0))
+                    Some(format!("{}\nmodule {}", c.raw, module.0))
                 }
                 (Some(c), _) => Some(c.raw.clone()),
                 (None, Resolution::InternalResolved { .. }) => Some(d.raw_name.clone()),
@@ -467,9 +469,32 @@ fn nuget_range_ok(spec: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pep508 {
     name: String,
+    /// The extras that are asked for, normalized.
+    extras: Vec<String>,
     spec: Option<String>,
     url: Option<String>,
     marker: Option<String>,
+}
+
+/// The entries of a list of extras, without its brackets.
+fn extras_in(list: &str) -> impl Iterator<Item = &str> {
+    list.split(',').map(str::trim).filter(|e| !e.is_empty())
+}
+
+/// The extras in the raw name of a row (`versioneer[toml]`): those that a build
+/// requirement asks for, and of them those that the entry of a lockfile has.
+pub(crate) fn extras_of(raw_name: &str) -> impl Iterator<Item = &str> {
+    let list = raw_name.split_once('[').map_or("", |(_, l)| l);
+    extras_in(list.trim_end_matches(']'))
+}
+
+/// `name` with `extras`, for [`extras_of`].
+fn with_extras<'e>(name: &str, extras: impl IntoIterator<Item = &'e String>) -> String {
+    let list: Vec<&str> = extras.into_iter().map(String::as_str).collect();
+    match list.is_empty() {
+        true => name.to_string(),
+        false => format!("{name}[{}]", list.join(",")),
+    }
 }
 
 /// Split `name [extras] (spec | @ url) ; marker`. `None` if there is no
@@ -486,8 +511,10 @@ fn parse_pep508(s: &str) -> Option<Pep508> {
         .unwrap_or(s.len());
     let name = s[..end].to_string();
     let mut rest = s[end..].trim_start();
+    let mut extras = Vec::new();
     if let Some(r) = rest.strip_prefix('[') {
         let close = r.find(']')?;
+        extras = extras_in(&r[..close]).map(norm_py).collect();
         rest = r[close + 1..].trim_start();
     }
     if let Some(r) = rest.strip_prefix('@') {
@@ -502,6 +529,7 @@ fn parse_pep508(s: &str) -> Option<Pep508> {
         }
         return Some(Pep508 {
             name,
+            extras,
             spec: None,
             url: Some(url.to_string()),
             marker: marker.filter(|m| !m.is_empty()).map(str::to_string),
@@ -521,6 +549,7 @@ fn parse_pep508(s: &str) -> Option<Pep508> {
     }
     Some(Pep508 {
         name,
+        extras,
         spec: (!spec.is_empty()).then(|| spec.to_string()),
         url: None,
         marker: marker.filter(|m| !m.is_empty()).map(str::to_string),
@@ -536,12 +565,14 @@ fn parse_pep508(s: &str) -> Option<Pep508> {
 struct RawDep {
     /// As spelled; empty for a bare path/URL entry with no known name.
     name: String,
+    /// The extras that are asked for, normalized.
+    extras: Vec<String>,
     spec: Option<String>,
     url: Option<String>,
     /// Local path, relative to the declaring file's directory.
     path: Option<String>,
-    /// The constraint with the places that `[tool.uv.sources]` names, when
-    /// it takes the package from elsewhere than a registry.
+    /// The constraint with the places that `[tool.uv.sources]` or a list of
+    /// Poetry names, when they take the package from elsewhere than a registry.
     sourced: Option<String>,
     /// `sourced` names more than one place, or a registry too.
     several: bool,
@@ -558,6 +589,7 @@ impl RawDep {
     fn new(name: &str, scope: Scope, line: u32) -> Self {
         RawDep {
             name: name.to_string(),
+            extras: Vec::new(),
             spec: None,
             url: None,
             path: None,
@@ -596,9 +628,11 @@ impl RawDep {
         if s.more || !fits {
             said.push(UNSAID);
         }
+        // An entry of Poetry has a version or a place.
+        let bound = if self.poetry { "" } else { spec };
         let mut texts: Vec<String> = said
             .iter()
-            .map(|p| format!("{spec} @ {p}").trim().to_string())
+            .map(|p| format!("{bound} @ {p}").trim().to_string())
             .collect();
         if s.otherwise {
             texts.push(if spec.is_empty() { "*" } else { spec }.to_string());
@@ -635,6 +669,7 @@ impl RawDep {
     fn from_pep508(r: Pep508, scope: Scope, line: u32) -> Self {
         RawDep {
             name: r.name,
+            extras: r.extras,
             spec: r.spec,
             url: r.url,
             path: None,
@@ -956,6 +991,22 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
         let Some(info) = dir_modules.get(dir) else {
             continue;
         };
+        // The extras that the build requirements ask for: no lockfile has them
+        // for their own sake. Each entry of the package repeats those it has;
+        // one that is not kept here counts as not listed.
+        let mut asked: HashMap<String, BTreeSet<String>> = HashMap::new();
+        if !d.locks.is_empty() {
+            let rows = out.o.dependencies.iter();
+            for x in rows.filter(|x| x.module == info.idx && x.scope == Scope::Build) {
+                let extras = extras_of(&x.raw_name).filter(|e| e.len() <= MAX_EXTRA);
+                let all = asked.entry(x.coordinate.name.clone()).or_default();
+                for e in extras {
+                    if all.len() < MAX_EXTRAS {
+                        all.insert(e.to_string());
+                    }
+                }
+            }
+        }
         for f in &d.locks {
             let Some(text) = text_of(f, out) else {
                 continue;
@@ -967,6 +1018,8 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
                 .dependencies
                 .iter()
                 .filter(|x| x.module == info.idx && x.source == DepSource::Declared)
+                // A build has an environment of its own, which is not locked.
+                .filter(|x| x.scope != Scope::Build)
             {
                 declared
                     .entry(x.coordinate.name.clone())
@@ -984,7 +1037,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
             } else {
                 poetry_packages(&root)
             };
-            emit_lock(out, f, info, &pkgs, &declared, &dir_modules);
+            emit_lock(out, f, info, &pkgs, &declared, &asked, &dir_modules);
         }
     }
 }
@@ -1039,6 +1092,10 @@ const MAX_PLACE: usize = 300;
 /// [`SOURCES_PER_BYTE`] times the bytes of its pyproject.toml files.
 const MIN_SOURCES_ROOM: usize = 1 << 20;
 const SOURCES_PER_BYTE: usize = 4;
+/// Most extras of one build requirement that are looked for in a lockfile, and
+/// most bytes of one.
+const MAX_EXTRAS: usize = 16;
+const MAX_EXTRA: usize = 64;
 /// Stands for a place that is not said.
 const UNSAID: &str = "...";
 
@@ -1052,6 +1109,24 @@ enum UvPlace {
 }
 
 impl UvPlace {
+    /// The place that an entry of `[tool.uv.sources]` or of a Poetry
+    /// dependency names; `None` for a registry.
+    fn of(entry: &toml_lite::Value) -> Option<UvPlace> {
+        let text = |k: &str| entry.get(k).and_then(|x| x.as_str());
+        let git = text("git").map(|git| {
+            let rev = ["rev", "tag", "branch"].iter().find_map(|k| text(k));
+            let rev = rev.map(|r| format!("@{r}")).unwrap_or_default();
+            format!("git+{git}{rev}")
+        });
+        let short = |s: String| match s.char_indices().nth(MAX_PLACE) {
+            Some((at, _)) => format!("{}...", &s[..at]),
+            None => s,
+        };
+        let url = git.or_else(|| text("url").map(str::to_string));
+        let path = || text("path").map(|p| UvPlace::Path(short(p.into())));
+        url.map(|u| UvPlace::Url(short(u))).or_else(path)
+    }
+
     fn text(&self) -> &str {
         match self {
             UvPlace::Url(s) | UvPlace::Path(s) => s,
@@ -1068,6 +1143,18 @@ struct UvSource {
     more: bool,
     /// It is taken from a registry too, or from the workspace.
     otherwise: bool,
+}
+
+impl UvSource {
+    /// One more place; `None` for a registry.
+    fn take(&mut self, place: Option<UvPlace>) {
+        match place {
+            None => self.otherwise = true,
+            Some(p) if self.places.contains(&p) => {}
+            Some(_) if self.places.len() == MAX_SOURCES => self.more = true,
+            Some(p) => self.places.push(p),
+        }
+    }
 }
 
 /// `[tool.uv.sources]` of one pyproject.toml, and the members it hands them
@@ -1095,29 +1182,7 @@ impl UvSources {
                     .iter()
                     .any(|k| text(k).is_some());
                 always |= !limited;
-                let git = text("git").map(|git| {
-                    let rev = ["rev", "tag", "branch"].iter().find_map(|k| text(k));
-                    let rev = rev.map(|r| format!("@{r}")).unwrap_or_default();
-                    format!("git+{git}{rev}")
-                });
-                let short = |s: String| match s.char_indices().nth(MAX_PLACE) {
-                    Some((at, _)) => format!("{}...", &s[..at]),
-                    None => s,
-                };
-                let url = git.or_else(|| text("url").map(str::to_string));
-                let path = || text("path").map(|p| UvPlace::Path(short(p.into())));
-                let Some(place) = url.map(|u| UvPlace::Url(short(u))).or_else(path) else {
-                    s.otherwise = true;
-                    continue;
-                };
-                if s.places.contains(&place) {
-                    continue;
-                }
-                if s.places.len() == MAX_SOURCES {
-                    s.more = true;
-                    continue;
-                }
-                s.places.push(place);
+                s.take(UvPlace::of(entry));
             }
             s.otherwise |= !always;
             out.of.insert(norm_py(name), s);
@@ -1223,6 +1288,40 @@ fn apply_uv_sources(
             }
         }
     }
+}
+
+/// What requirements say of a version, with the line of the first, by
+/// normalized name.
+pub(crate) type ByName = BTreeMap<String, (String, u32)>;
+
+/// The `override-dependencies` of uv in a pyproject.toml, those of one package
+/// joined by `||`, and whether it is the root of a workspace: uv reads those of
+/// the root only. `None`: neither is there.
+pub(crate) fn uv_overrides(pyproject: &str) -> Option<(ByName, bool)> {
+    let (root, _) = toml_lite::parse(pyproject, Limits::DEFAULT.max_nesting);
+    let uv = root.path(&["tool", "uv"])?;
+    let list = uv.get("override-dependencies").and_then(|v| v.as_arr());
+    let mut all = ByName::new();
+    for v in list.unwrap_or(&[]) {
+        let Some(r) = v.as_str().and_then(parse_pep508) else {
+            continue;
+        };
+        let what = match r.url {
+            Some(url) => format!("@ {url}"),
+            None => r.spec.unwrap_or_else(|| "*".into()),
+        };
+        // Two for one package have markers.
+        let of = all.entry(norm_py(&r.name));
+        let (said, _) = of
+            .and_modify(|(said, _)| *said = format!("{said} || {what}"))
+            .or_insert((what, v.line()));
+        // Every requirement of the package repeats it.
+        if said.len() > MAX_PLACE {
+            *said = format!("@ {UNSAID}");
+        }
+    }
+    let workspace = uv.get("workspace").is_some();
+    (workspace || !all.is_empty()).then_some((all, workspace))
 }
 
 /// Whether a setup.py or setup.cfg says what a `dynamic` pyproject.toml
@@ -1427,6 +1526,11 @@ fn emit_py_dep(
     // git dependency (matched against corpus clone URLs in phase 2, like
     // npm git specs), anything else is unresolved, never pypi external.
     let mut target = Resolution::Pending;
+    // What a build requirement asks for is compared with what a lockfile has.
+    let raw_name = match d.scope {
+        Scope::Build => with_extras(&d.name, &d.extras),
+        _ => d.name.clone(),
+    };
     let c = if let Some(url) = &d.url {
         target = Resolution::Unresolved {
             reason: direct_url_reason(url),
@@ -1464,7 +1568,7 @@ fn emit_py_dep(
         published: None,
         module: info.idx,
         coordinate: coord,
-        raw_name: d.name.clone(),
+        raw_name,
         constraint,
         locked_version,
         scope: d.scope,
@@ -1481,7 +1585,8 @@ fn direct_url_reason(url: &str) -> String {
         // `git+https://host/o/r.git@ref#egg=x` -> the repository URL.
         let rest = rest.split(['#', '?']).next().unwrap_or(rest);
         let repo = match rest.rsplit_once('@') {
-            Some((r, rev)) if !rev.contains('/') && r.contains("://") => r,
+            // `git@host:o/r.git@ref` has a second `@`.
+            Some((r, rev)) if !rev.contains('/') && (r.contains("://") || r.contains('@')) => r,
             _ => rest,
         };
         return format!("git dependency: {repo}");
@@ -2369,7 +2474,9 @@ fn dependency_group(
 }
 
 /// A Poetry dependency table: `name = "^1.2"`, `name = { version, optional,
-/// path, git, url }`, or an array of those (multiple-constraint form).
+/// path, git, url }`, or an array of those (multiple-constraint form). An
+/// array gives a row for each version, or, when one of them is a place, a row
+/// for each place that says all of them.
 fn poetry_table(
     out: &mut Out<'_>,
     f: &SourceFile,
@@ -2384,36 +2491,77 @@ fn poetry_table(
         if name.eq_ignore_ascii_case("python") {
             continue;
         }
-        let mut d = RawDep::new(name, scope, val.line());
-        d.poetry = true;
-        let spec_tbl = match val {
-            toml_lite::Value::Arr(items, _) => items.first(),
-            other => Some(other),
-        };
-        match spec_tbl {
-            Some(toml_lite::Value::Str(s, _)) => d.spec = Some(s.clone()),
-            Some(t @ toml_lite::Value::Table(..)) => {
-                d.spec = t
-                    .get("version")
-                    .and_then(|x| x.as_str())
-                    .map(str::to_string);
-                if t.get("optional").is_some_and(|x| x.is_true()) {
-                    d.scope = Scope::Optional.max(scope);
+        let one = |v: Option<&toml_lite::Value>, out: &mut Out<'_>| {
+            let mut d = RawDep::new(name, scope, val.line());
+            d.poetry = true;
+            match v {
+                Some(toml_lite::Value::Str(s, _)) => d.spec = Some(s.clone()),
+                Some(t @ toml_lite::Value::Table(..)) => {
+                    let text = |k: &str| t.get(k).and_then(|x| x.as_str()).map(str::to_string);
+                    d.spec = text("version");
+                    if t.get("optional").is_some_and(|x| x.is_true()) {
+                        d.scope = Scope::Optional.max(scope);
+                    }
+                    d.path = text("path");
+                    d.url = text("git").or_else(|| text("url"));
+                    let extras = t.get("extras").and_then(|x| x.as_arr()).unwrap_or(&[]);
+                    d.extras = extras
+                        .iter()
+                        .filter_map(|x| x.as_str())
+                        .map(norm_py)
+                        .collect();
                 }
-                d.path = t.get("path").and_then(|x| x.as_str()).map(str::to_string);
-                d.url = t
-                    .get("git")
-                    .or_else(|| t.get("url"))
-                    .and_then(|x| x.as_str())
-                    .map(str::to_string);
+                _ => out.info(
+                    f.at(Some(val.line())),
+                    DiagCode::ParseError,
+                    format!("unrecognized Poetry dependency value for {name}"),
+                ),
             }
-            _ => out.info(
-                f.at(Some(val.line())),
-                DiagCode::ParseError,
-                format!("unrecognized Poetry dependency value for {name}"),
-            ),
+            d
+        };
+        let items = match val {
+            toml_lite::Value::Arr(items, _) => items.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        if items.len() < 2 {
+            deps.push(one(items.first(), out));
+            continue;
         }
-        deps.push(d);
+        // Which entry counts is decided by platform and version of Python.
+        let rows: Vec<RawDep> = items.iter().map(|v| one(Some(v), out)).collect();
+        let mut s = UvSource::default();
+        items.iter().for_each(|v| s.take(UvPlace::of(v)));
+        if s.places.is_empty() {
+            deps.extend(rows);
+            continue;
+        }
+        let bounds = items
+            .iter()
+            .zip(&rows)
+            .filter(|(v, _)| UvPlace::of(v).is_none());
+        let bounds: Vec<&str> = bounds
+            .map(|(_, d)| d.spec.as_deref().unwrap_or("*"))
+            .collect();
+        let spec = (!bounds.is_empty()).then(|| bounds.join(" || "));
+        let Some(first) = rows.into_iter().min_by_key(|d| d.scope) else {
+            continue;
+        };
+        let all = RawDep {
+            spec,
+            url: None,
+            path: None,
+            ..first
+        };
+        // There are at most as many copies as entries, and few of them.
+        let mut room = usize::MAX;
+        all.take_places(&s, &str::to_string, &mut room, deps);
+        if s.more {
+            out.info(
+                f.at(Some(val.line())),
+                DiagCode::UnevaluatedExpression,
+                not_in_full::SOURCES,
+            );
+        }
     }
 }
 
@@ -3059,6 +3207,38 @@ struct LockPkg {
     category: Option<String>,
     /// uv: a member of the workspace that the lockfile is for.
     member: bool,
+    extras: LockExtras,
+}
+
+/// What a lockfile says of the extras of a package.
+#[derive(Debug, Clone)]
+enum LockExtras {
+    /// Those whose packages it lists.
+    Listed(HashSet<String>),
+    /// Each that pulls in something, with the packages; `None`: one of these
+    /// is asked for with an extra of its own.
+    Known(HashMap<String, Option<Vec<String>>>),
+}
+
+impl Default for LockExtras {
+    fn default() -> Self {
+        LockExtras::Listed(HashSet::new())
+    }
+}
+
+impl LockExtras {
+    /// Whether the packages that `extra` pulls in are among those of the
+    /// lockfile.
+    fn listed(&self, extra: &str, by_name: &HashMap<&str, Vec<usize>>) -> bool {
+        match self {
+            LockExtras::Listed(all) => all.contains(extra),
+            LockExtras::Known(all) => match all.get(extra) {
+                None => true,
+                Some(None) => false,
+                Some(Some(needs)) => needs.iter().all(|n| by_name.contains_key(n.as_str())),
+            },
+        }
+    }
 }
 
 /// Stands for a source of a kind that is not known.
@@ -3086,6 +3266,7 @@ fn uv_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
     let members = root.path(&["manifest", "members"]);
     let members = members.and_then(|v| v.as_arr()).unwrap_or(&[]).iter();
     let members: HashSet<String> = members.filter_map(|m| m.as_str()).map(norm_py).collect();
+    let asked = uv_extras(root);
     let mut out = Vec::new();
     for p in root.get("package").and_then(|v| v.as_arr()).unwrap_or(&[]) {
         let Some(n) = p.get("name") else { continue };
@@ -3118,6 +3299,7 @@ fn uv_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
             elsewhere,
             member: members.contains(&norm_py(raw)),
             deps: names(p.get("dependencies")),
+            extras: LockExtras::Listed(asked.get(&norm_py(raw)).cloned().unwrap_or_default()),
             ..LockPkg::default()
         };
         for (_, arr) in p
@@ -3140,8 +3322,39 @@ fn uv_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
     out
 }
 
+/// The extras, by package, whose packages a `uv.lock` lists: it has them for
+/// one that is asked for, and an extra that pulls in nothing (for the versions
+/// of Python it is for) is only among the requirements of a member. One that is
+/// asked for under a marker may not have been looked at.
+fn uv_extras(root: &toml_lite::Value) -> HashMap<String, HashSet<String>> {
+    let mut all: HashMap<String, HashSet<String>> = HashMap::new();
+    for p in root.get("package").and_then(|v| v.as_arr()).unwrap_or(&[]) {
+        let name = |v: &toml_lite::Value| v.get("name").and_then(|n| n.as_str()).map(norm_py);
+        let own = table_of(p, &["optional-dependencies"]);
+        if let (Some(n), false) = (name(p), own.is_empty()) {
+            let extras = own.iter().map(|(e, _)| norm_py(e));
+            all.entry(n).or_default().extend(extras);
+        }
+        let dev = table_of(p, &["metadata", "requires-dev"]).iter();
+        let lists = p.path(&["metadata", "requires-dist"]).into_iter();
+        for r in lists.chain(dev.map(|(_, v)| v)) {
+            for r in r.as_arr().unwrap_or(&[]) {
+                let extras = r.get("extras").and_then(|e| e.as_arr());
+                if let (Some(n), Some(extras), None) = (name(r), extras, r.get("marker")) {
+                    let extras = extras.iter().filter_map(|e| e.as_str()).map(norm_py);
+                    all.entry(n).or_default().extend(extras);
+                }
+            }
+        }
+    }
+    all
+}
+
 fn poetry_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
     let mut out = Vec::new();
+    // Poetry lists the extras of every package from its first version of the
+    // format on, but for those that pull in nothing.
+    let lists_extras = root.path(&["metadata", "lock-version"]).is_some();
     for p in root.get("package").and_then(|v| v.as_arr()).unwrap_or(&[]) {
         let Some(n) = p.get("name") else { continue };
         let Some(raw) = n.as_str() else { continue };
@@ -3189,10 +3402,31 @@ fn poetry_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
                 .get("category")
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
+            extras: match lists_extras {
+                true => LockExtras::Known(
+                    table_of(p, &["extras"])
+                        .iter()
+                        .map(|(e, needs)| (norm_py(e), poetry_extra(needs)))
+                        .collect(),
+                ),
+                false => LockExtras::default(),
+            },
             ..LockPkg::default()
         });
     }
     out
+}
+
+/// The packages of an extra in a `poetry.lock` (`["tomli (>=1) ; marker"]`);
+/// `None` when they are not all known.
+fn poetry_extra(needs: &toml_lite::Value) -> Option<Vec<String>> {
+    let needs = needs.as_arr()?.iter().map(|n| {
+        let n = n.as_str()?;
+        let end = n.find(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)));
+        let (name, rest) = n.split_at(end.unwrap_or(n.len()));
+        (!name.is_empty() && !rest.trim_start().starts_with('[')).then(|| norm_py(name))
+    });
+    needs.collect()
 }
 
 fn emit_lock(
@@ -3201,6 +3435,7 @@ fn emit_lock(
     info: &PyModuleInfo,
     pkgs: &[LockPkg],
     declared: &HashMap<String, Scope>,
+    asked: &HashMap<String, BTreeSet<String>>,
     dir_modules: &HashMap<String, PyModuleInfo>,
 ) {
     let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -3306,7 +3541,14 @@ fn emit_lock(
             published: None,
             module: info.idx,
             coordinate: Coordinate::new(Ecosystem::Pypi, &p.raw_name),
-            raw_name: p.raw_name.clone(),
+            raw_name: with_extras(
+                &p.raw_name,
+                asked
+                    .get(&p.name)
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| p.extras.listed(e, &by_name)),
+            ),
             constraint: None,
             locked_version,
             scope,
@@ -8327,10 +8569,14 @@ pytest = "^8"
         );
         let g = one(&o, Ecosystem::Pypi, "gitdep", DepSource::Declared);
         assert!(!g.constraint.as_ref().unwrap().parsed);
+        // Each entry of a list, all at the line that has the name.
+        let multi = dep(&o, Ecosystem::Pypi, "multi");
+        let bounds: Vec<_> = multi.iter().map(|d| d.constraint.clone()).collect();
         assert_eq!(
-            one(&o, Ecosystem::Pypi, "multi", DepSource::Declared).constraint,
-            Some(constraint("<2", true))
+            bounds,
+            [Some(constraint("<2", true)), Some(constraint(">=2", true))]
         );
+        assert!(multi.iter().all(|d| d.provenance.line == Some(13)));
         assert_eq!(
             one(&o, Ecosystem::Pypi, "black", DepSource::Declared).scope,
             Scope::Dev
@@ -9176,6 +9422,74 @@ source = { registry = "https://pypi.org/simple" }
         assert!(dep(&o, Ecosystem::Pypi, "flask").is_empty());
         // Declared and locked are separate rows.
         assert_eq!(dep(&o, Ecosystem::Pypi, "click").len(), 2);
+    }
+
+    /// A fifth place is not kept: the ones that are say that there is another,
+    /// and the file is not read in full.
+    #[test]
+    fn a_place_too_many_is_told() {
+        let places = |n: usize| -> String {
+            let one = |i| format!("{{ git = \"https://h.invalid/p{i}\", python = \"3.{i}\" }}");
+            (0..n).map(one).collect::<Vec<_>>().join(", ")
+        };
+        let uv = |n| {
+            let places = places(n).replace("python = \"", "marker = \"python_version == '");
+            let places = places.replace("\" }", "'\" }");
+            format!(
+                "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n[tool.uv.sources]\nleft = [{places}]\n"
+            )
+        };
+        let poetry = |n| format!("[tool.poetry.dependencies]\nleft = [{}]\n", places(n));
+        for (n, more) in [(4, false), (5, true), (6, true)] {
+            for (text, copies) in [(uv(n), 5), (poetry(n), 4)] {
+                let o = run(&[file("pyproject.toml", &text)]);
+                let rows = dep(&o, Ecosystem::Pypi, "left");
+                assert_eq!(rows.len(), copies, "{text}");
+                for d in rows {
+                    let raw = &d.constraint.as_ref().unwrap().raw;
+                    assert!(raw.contains("@ git+https://h.invalid/p3"), "{raw}");
+                    assert!(!raw.contains("/p4"), "{raw}");
+                    let said = raw.split(" || ").any(|p| p.ends_with("@ ..."));
+                    assert_eq!(said, more, "{raw}");
+                }
+                let notes = o.diagnostics.iter();
+                let noted = notes.filter(|d| d.message == not_in_full::SOURCES).count();
+                assert_eq!(noted, usize::from(more), "{:?}", o.diagnostics);
+            }
+        }
+    }
+
+    /// The entries of a lockfile do not each repeat a long list of extras.
+    #[test]
+    fn many_extras_of_a_build_requirement_are_not_repeated() {
+        let extras: Vec<String> = (0..500).map(|i| format!("x{i}")).collect();
+        let long = "y".repeat(500);
+        let py = format!(
+            "[build-system]\nrequires = [\"left[{},{long}]\"]\n[project]\nname = \"app\"\ndependencies = [\"left\"]\n",
+            extras.join(",")
+        );
+        let lists: Vec<String> = extras.iter().map(|e| format!("{e} = []")).collect();
+        let lock = format!(
+            "version = 1\n[[package]]\nname = \"left\"\nversion = \"1\"\nsource = {{ registry = \"r\" }}\n[package.optional-dependencies]\n{}\n{long} = []\n",
+            lists.join("\n")
+        );
+        let o = run(&[file("pyproject.toml", &py), file("uv.lock", &lock)]);
+        let left = one(&o, Ecosystem::Pypi, "left", DepSource::Locked);
+        assert_eq!(extras_of(&left.raw_name).count(), MAX_EXTRAS);
+        assert!(!left.raw_name.contains('y'), "{}", left.raw_name);
+    }
+
+    /// The places of a requirement are not taken for a range that is not
+    /// understood.
+    #[test]
+    fn a_requirement_with_places_is_not_noted_as_unreadable() {
+        let uv = "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n[tool.uv.sources]\nleft = [{ git = \"https://h.invalid/left\", marker = \"sys_platform == 'linux'\" }, { index = \"cpu\", marker = \"sys_platform == 'win32'\" }]\n";
+        let poetry = "[tool.poetry.dependencies]\nleft = [{ version = \"^1\", python = \"<3.10\" }, { git = \"https://h.invalid/left\", python = \">=3.10\" }]\n";
+        for text in [uv, poetry] {
+            let o = run(&[file("pyproject.toml", text)]);
+            assert_eq!(dep(&o, Ecosystem::Pypi, "left").len(), 2, "{text}");
+            assert_eq!(o.diagnostics, [], "{text}");
+        }
     }
 
     #[test]
@@ -10026,6 +10340,46 @@ n = "2"
         ]);
         assert_eq!(o.modules.len(), 4);
         assert_eq!(pubs(&o), ["nuget:tool"]);
+    }
+
+    /// A lockfile can give a project the name of its file, which is not that of
+    /// its package.
+    #[test]
+    fn a_locked_project_is_known_by_the_name_of_its_file() {
+        let project = |id: &str, uses: &str| {
+            let uses = match uses.is_empty() {
+                true => String::new(),
+                false => format!("<ProjectReference Include=\"..\\{uses}\\{uses}.csproj\" />"),
+            };
+            format!(
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><PackageId>{id}</PackageId></PropertyGroup><ItemGroup>{uses}</ItemGroup></Project>"
+            )
+        };
+        for (near, deep) in [("near", "deep"), ("acme.near", "acme.deep")] {
+            let lock = format!(
+                "{{\"version\": 1, \"dependencies\": {{\"net8.0\": {{\n\"{near}\": {{\"type\": \"Project\"}},\n\"{deep}\": {{\"type\": \"Project\"}}\n}}}}}}"
+            );
+            let o = run(&[
+                file("App/App.csproj", &project("Acme.App", "Near")),
+                file("App/packages.lock.json", &lock),
+                file("Near/Near.csproj", &project("Acme.Near", "Deep")),
+                file("Deep/Deep.csproj", &project("Acme.Deep", "")),
+            ]);
+            let locked: Vec<_> = o
+                .dependencies
+                .iter()
+                .filter(|d| d.source == DepSource::Locked)
+                .map(|d| (d.coordinate.name.as_str(), &d.target))
+                .collect();
+            let of = |p: &str| {
+                let at = o.modules.iter().position(|m| m.manifest_path == p);
+                ModuleIdx(u32::try_from(at.unwrap()).unwrap())
+            };
+            // `Near` has the row of the project file.
+            let module = of("Deep/Deep.csproj");
+            let want = Resolution::InternalResolved { module };
+            assert_eq!(locked, [("acme.deep", &want)], "{lock}");
+        }
     }
 
     #[test]

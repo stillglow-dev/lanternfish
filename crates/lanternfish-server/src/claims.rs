@@ -1661,7 +1661,14 @@ impl Call<'_> {
             .collect();
         let mut held: Option<V> = None;
         if via != "transitive" && !direct.is_empty() {
-            match direct_verdict(&direct, want, range.as_ref(), c.ecosystem, &at, &cs) {
+            match direct_verdict(
+                &direct,
+                (want, scope),
+                range.as_ref(),
+                c.ecosystem,
+                &at,
+                &cs,
+            ) {
                 // No row found is in the range, or has the exposure, but
                 // one that was not read may: a declaration in a file that
                 // gave no module, or (any route) an indirect copy.
@@ -2613,7 +2620,7 @@ enum DirectV {
 
 fn direct_verdict(
     direct: &[&EdgeOut],
-    want: &str,
+    (want, scope): (&str, &str),
     range: Option<&(String, lanternfish_deps::version::Range)>,
     eco: lanternfish_deps::Ecosystem,
     at: &str,
@@ -2674,11 +2681,11 @@ fn direct_verdict(
     };
     let buckets: Vec<(&EdgeOut, &str)> = cands
         .iter()
-        .map(|e| {
-            (
-                *e,
-                e.resolved.as_ref().map_or("no_fact", |r| r.bucket(eco, rr)),
-            )
+        .flat_map(|e| {
+            // The project itself is installed for its development too.
+            let dev = |s: &str| scope == "dev" && matches!(s, "compile" | "runtime");
+            let found = e.buckets(eco, rr, |s| scope_ok(scope, s) || dev(s));
+            found.into_iter().map(|b| (*e, b.unwrap_or("no_fact")))
         })
         .collect();
     if let Some((e, _)) = buckets.iter().find(|(_, b)| *b == "inside") {

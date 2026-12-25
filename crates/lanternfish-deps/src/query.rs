@@ -760,9 +760,32 @@ pub struct EdgeOut {
     /// that supplied it. Absent when the edge has no build fact.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved: Option<crate::facts::serve::ResolvedOut>,
+    /// Python: the value of each requirement, with its scope, when there is
+    /// more than one or a lockfile has another scope: a build has an
+    /// environment of its own, and a marker chooses between two on one line.
+    /// Empty: `resolved` is all there is.
+    #[serde(skip)]
+    pub by_scope: Vec<(String, crate::facts::serve::ResolvedOut)>,
 }
 
 impl EdgeOut {
+    /// Where what is built in a scope that `wanted` takes lies against
+    /// `range` ([`crate::facts::serve::ResolvedOut::bucket`]), one for each
+    /// value; `None` for no value.
+    pub fn buckets(
+        &self,
+        eco: Ecosystem,
+        range: &crate::version::Range,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Vec<Option<&'static str>> {
+        if self.by_scope.is_empty() {
+            return vec![self.resolved.as_ref().map(|r| r.bucket(eco, range))];
+        }
+        let of = self.by_scope.iter().filter(|(s, _)| wanted(s));
+        let all: Vec<_> = of.map(|(_, r)| Some(r.bucket(eco, range))).collect();
+        if all.is_empty() { vec![None] } else { all }
+    }
+
     fn best_scope(&self) -> u8 {
         self.scopes.first().map_or(11, |s| scope_rank(s))
     }
@@ -886,6 +909,10 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
                 }
             }
         }
+        let by_scope = match first.ecosystem == Ecosystem::Pypi.as_str() {
+            true => values_by_scope(conn, &g, vis)?,
+            false => Vec::new(),
+        };
         out.push(EdgeOut {
             repo: first.repo.clone(),
             module: first.manifest_path.clone(),
@@ -910,7 +937,38 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
             exposure_note: exposure_note.map(str::to_string),
             pin,
             resolved,
+            by_scope,
         });
+    }
+    Ok(out)
+}
+
+/// [`EdgeOut::by_scope`] of the rows `g` of one Python package in one module.
+fn values_by_scope(
+    conn: &Connection,
+    g: &[&DepRow],
+    vis: &Visible,
+) -> Result<Vec<(String, crate::facts::serve::ResolvedOut)>> {
+    let (locked, declared): (Vec<&DepRow>, Vec<&DepRow>) =
+        g.iter().copied().partition(|r| r.source == "locked");
+    let build = |r: &&DepRow| r.scope == "build";
+    if declared.is_empty() || (declared.len() == 1 && !(build(&declared[0]) && !locked.is_empty()))
+    {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for r in &declared {
+        out.extend(crate::facts::serve::row_values(
+            conn,
+            r.id,
+            vis,
+            usize::MAX,
+        )?);
+    }
+    // Beside build requirements only, the lockfile speaks for the others.
+    if !out.is_empty() && declared.iter().all(build) {
+        let value = |r: &&DepRow| (r.scope.clone(), crate::facts::serve::graph_value(r));
+        out.extend(locked.iter().map(value));
     }
     Ok(out)
 }
@@ -1098,13 +1156,17 @@ pub fn dependents(
             continue;
         }
         if let Some(range) = &range {
-            let m = match &e.resolved {
-                Some(r) => match r.bucket(eco, range) {
-                    "inside" => Some(true),
-                    "outside" => Some(false),
-                    _ => None,
-                },
-                None => version_match(eco, range, &e),
+            let m = if e.resolved.is_none() {
+                version_match(eco, range, &e)
+            } else {
+                let wanted = |s: &str| f.scope_ok(&[s.to_string()]);
+                let found = e.buckets(eco, range, wanted);
+                if found.contains(&Some("inside")) {
+                    Some(true)
+                } else {
+                    let out = found.iter().all(|b| *b == Some("outside"));
+                    out.then_some(false)
+                }
             };
             match m {
                 Some(true) => {}

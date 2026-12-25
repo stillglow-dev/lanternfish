@@ -512,7 +512,9 @@ pub struct Dependency {
     pub module: ModuleIdx,
     /// The normalized target.
     pub coordinate: Coordinate,
-    /// The target as spelled in the file.
+    /// The target as spelled in the file. For Python with the extras that a
+    /// build requirement asks for (`versioneer[toml]`), normalized, and in a
+    /// lockfile with those of them that it has the packages of.
     pub raw_name: String,
     /// Declared constraint, if any.
     pub constraint: Option<Constraint>,

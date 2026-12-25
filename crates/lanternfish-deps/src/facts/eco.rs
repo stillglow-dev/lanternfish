@@ -191,6 +191,20 @@ pub struct LockEvidence {
     pub listed: Option<bool>,
 }
 
+/// `[tool.uv] override-dependencies` of one pyproject.toml: uv installs what
+/// they say, whatever a requirement says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UvOverrides {
+    /// The pyproject.toml.
+    pub path: String,
+    /// Its blob.
+    pub blob_oid: String,
+    /// It is the root of a workspace, so they are for its members too.
+    pub workspace: bool,
+    /// Normalized name to what they say of the version, and the line.
+    pub of: BTreeMap<String, (String, u32)>,
+}
+
 /// What the lockfile ecosystems' facts need beyond the parser rows: one
 /// snapshot's raw-file summaries, independent of the snapshot's identity
 /// (so cacheable by blob set).
@@ -205,6 +219,9 @@ pub struct EcoInput {
     pub go: Vec<GoMod>,
     /// npm overrides / resolutions.
     pub npm_overrides: Vec<NpmOverride>,
+    /// The pyproject.toml files with overrides of uv, or the root of a
+    /// workspace, by folder.
+    pub uv: BTreeMap<String, UvOverrides>,
     /// Cargo patches.
     pub cargo_patches: Vec<CargoPatch>,
     /// Cargo workspaces: `(root dir, members globs, exclude globs)`.
@@ -382,6 +399,17 @@ impl EcoInput {
                 }
                 "package.json" => read_npm_overrides(&mut out.npm_overrides, f, text),
                 "pnpm-workspace.yaml" => read_pnpm_overrides(&mut out.npm_overrides, f, text),
+                "pyproject.toml" => {
+                    if let Some((of, workspace)) = crate::python_dotnet::uv_overrides(text) {
+                        let overrides = UvOverrides {
+                            path: f.path.clone(),
+                            blob_oid: f.blob_oid.clone(),
+                            workspace,
+                            of,
+                        };
+                        out.uv.insert(dirname(&f.path).to_string(), overrides);
+                    }
+                }
                 "Cargo.toml" => {
                     read_cargo_patches(&mut out.cargo_patches, f, text);
                     if let Ok(t) = crate::gomod_cargo::toml::parse(text, 64) {
@@ -438,6 +466,7 @@ impl EcoInput {
         self.unparsed.extend(other.unparsed);
         self.go.extend(other.go);
         self.npm_overrides.extend(other.npm_overrides);
+        self.uv.extend(other.uv);
         self.cargo_patches.extend(other.cargo_patches);
         self.cargo_workspaces.extend(other.cargo_workspaces);
         self.nuget_locks.extend(other.nuget_locks);
@@ -1988,6 +2017,16 @@ fn module_facts(
         }
     }
 
+    // uv: the overrides of the project, and of the nearest root of a workspace
+    // above it. That the project is a member is not looked at: an override too
+    // many only leaves more versions open.
+    let above = crate::parser::ups(dirname(&m.path)).filter_map(|d| eco.uv.get(d));
+    let above = above.filter(|_| !m.path.is_empty()).find(|o| o.workspace);
+    let uv_files: Vec<&UvOverrides> = match e == Ecosystem::Pypi {
+        true => eco.uv.get(&m.path).into_iter().chain(above).collect(),
+        false => Vec::new(),
+    };
+
     // Go: directive kind, replace, exclude, go.sum.
     let (go_own, go_work) = if e == Ecosystem::Go {
         go_files(eco, m)
@@ -2444,6 +2483,39 @@ fn module_facts(
                     ));
                     add_input(&o.path, &o.blob_oid);
                 }
+            }
+        }
+        if e == Ecosystem::Pypi && !py_req {
+            for o in &uv_files {
+                // One that says the same changes nothing.
+                let found = o.of.get(name);
+                let Some((said, line)) = found.filter(|(said, _)| raw != Some(said)) else {
+                    continue;
+                };
+                notes.insert(format!("uv_override {said}"));
+                let at = Cite::new(snapshot, &o.path, Some(*line), &o.blob_oid);
+                hops.push(Hop::noted("override", at, said.clone()));
+                add_input(&o.path, &o.blob_oid);
+                // Without a lockfile either of the two may be what is built:
+                // an override can have a marker, and pip knows none.
+                let before = match &build {
+                    Some((_, "lockfile", ..)) => continue,
+                    Some((v, ..)) => v.value.clone(),
+                    None if dv.kind == ValueKind::Unresolved => continue,
+                    None => Some(raw.map_or("*", str::trim).to_string()),
+                };
+                let all = before.map(|b| format!("{b} || {said}"));
+                let all = all.unwrap_or_else(|| format!("@ {said}"));
+                let bv = match has_place(&all) {
+                    true => unresolved("non_registry_spec", &all),
+                    false => DeclValue {
+                        value: Some(all),
+                        kind: ValueKind::Range,
+                        reason: None,
+                        notes: Vec::new(),
+                    },
+                };
+                build = Some((bv, "override", hops.clone(), SEQ_SELF));
             }
         }
         if e == Ecosystem::Cargo {

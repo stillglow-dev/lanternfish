@@ -24,8 +24,9 @@
 //!
 //! **Build requirements.** No lockfile of Python records what a package of
 //! `[build-system] requires` pulls in, unless it lists the package for another
-//! reason, and no file says whether it pulls in anything. A module that lacks
-//! nothing else is no unread one: [`Unread::build`] names the packages.
+//! reason, with the extras that the build asks for, and no file says whether it
+//! pulls in anything. A module that lacks nothing else is no unread one:
+//! [`Unread::build`] names the packages.
 //!
 //! **Files without a module.** A manifest that does not parse and a
 //! lockfile no manifest claims give no module, only a parser note. Each
@@ -50,7 +51,9 @@ use crate::model::{
     Ecosystem, ModuleRole, computed_name, normalize_name, not_in_full, unclaimed_lock,
 };
 use crate::parser::{basename, classify_role, dirname, ups};
-use crate::python_dotnet::{is_dotnet_file, is_msbuild_project, is_requirements, py_module_dir};
+use crate::python_dotnet::{
+    extras_of, is_dotnet_file, is_msbuild_project, is_requirements, py_module_dir,
+};
 use crate::query::{self, Visible};
 use crate::work::step;
 
@@ -279,7 +282,8 @@ pub(super) struct Notes {
     unnamed: Files,
     /// Files that may declare a dependency elsewhere or by code
     /// ([`not_in_full`]). A lockfile does not settle what they add: it can be
-    /// for another configuration, or older.
+    /// for another configuration, or older. No lockfile has the
+    /// `setup_requires` of a setup.py either.
     pub(super) open: Files,
 }
 
@@ -474,7 +478,8 @@ pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
     let mut n = Notes::default();
     let mut st = conn.prepare_cached(
         "SELECT DISTINCT path, code, message LIKE 'package id % needs evaluation',
-                substr(message, 1, length(?6)) = ?6 FROM diagnostic
+                substr(message, 1, length(?6)) = ?6
+                 OR message LIKE 'setup(setup_requires=%' FROM diagnostic
           WHERE snapshot_id = ?1
             AND ((code = 'unevaluated-expression'
                   AND substr(message, 1, length(?7)) != ?7)
@@ -777,7 +782,7 @@ fn file_rows(conn: &Connection, m: &Module) -> Result<BTreeMap<String, FileRows>
 /// snapshot, whose packages the lockfile lists instead of itself.
 ///
 /// `None`: it does not. Else the build requirements of a Python project that it
-/// does not list; it has no place for them.
+/// does not list, or not with each extra; it has no place for them.
 fn covers(
     conn: &Connection,
     shared: &Shared<'_>,
@@ -791,7 +796,11 @@ fn covers(
           WHERE module_id = ?1 AND source != 'locked'
             AND NOT (res_via = 'parser' AND constraint_raw IS NULL
                      AND res_kind = 'internal-resolved')
-            AND name NOT IN (SELECT name FROM dependency WHERE module_id = ?1 AND path = ?2)",
+            AND (name NOT IN (SELECT name FROM dependency WHERE module_id = ?1 AND path = ?2)
+                 OR (ecosystem = 'pypi' AND scope = 'build' AND raw_name LIKE '%[%'))",
+    )?;
+    let mut entry = conn.prepare_cached(
+        "SELECT raw_name FROM dependency WHERE module_id = ?1 AND path = ?2 AND name = ?3",
     )?;
     let missing: Vec<(String, String, String, bool)> = st
         .query_map(params![m.id, lock], |r| {
@@ -811,7 +820,19 @@ fn covers(
         if !(python && build) {
             return Ok(None);
         }
-        unlisted.insert(name);
+        // The entries of one package all have the same extras.
+        let listed: Option<String> = entry
+            .query_row(params![m.id, lock, name], |r| r.get(0))
+            .optional()?;
+        let Some(listed) = listed else {
+            unlisted.insert(name);
+            continue;
+        };
+        let has: HashSet<&str> = extras_of(&listed).collect();
+        let lacks: Vec<&str> = extras_of(&raw).filter(|e| !has.contains(e)).collect();
+        if !lacks.is_empty() {
+            unlisted.insert(format!("{name}[{}]", lacks.join(",")));
+        }
     }
     Ok(Some(unlisted))
 }

@@ -95,8 +95,11 @@ use crate::version::{Scheme, Version};
 /// `Pipfile` is noted. That was made beside 13 to 15 and wrote 13. 17: a Python
 /// package that uv takes from several places has a row for each, or a note; the
 /// value that a `replace` gives an `// indirect` requirement is in its row; and
-/// a package that a lockfile takes from a folder has a row.
-pub const RESOLVER_VERSION: &str = "17";
+/// a package that a lockfile takes from a folder has a row. 18: each of two
+/// requirements on one line has a row for each place, and so has each entry of a
+/// list of Poetry; a build requirement keeps its extras and gives a locked
+/// package no scope; and an override of uv is noted.
+pub const RESOLVER_VERSION: &str = "18";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

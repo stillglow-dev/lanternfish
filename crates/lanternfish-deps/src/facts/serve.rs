@@ -269,28 +269,41 @@ fn visible_reasons(reasons: Vec<String>, sources: &[Source], vis: &Visible) -> V
 /// facts, the row has no fact (bazel, gitlink, a transitive lock row, ...)
 /// or the fact does not exist for the caller.
 pub fn edge_resolved(conn: &Connection, dep_id: i64, vis: &Visible) -> Result<Option<ResolvedOut>> {
+    Ok(row_values(conn, dep_id, vis, 1)?.pop().map(|(_, r)| r))
+}
+
+/// The values of the first `max` build facts of the dependency row `dep_id`,
+/// each with its scope. Two requirements on one line have one row for both.
+pub(crate) fn row_values(
+    conn: &Connection,
+    dep_id: i64,
+    vis: &Visible,
+    max: usize,
+) -> Result<Vec<(String, ResolvedOut)>> {
     if !super::store::has_build_facts(conn) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let row: Option<(i64, i64)> = conn
+    let max = i64::try_from(max).unwrap_or(i64::MAX);
+    let ids: Vec<(i64, i64, String)> = conn
         .prepare_cached(
-            "SELECT id, module_id FROM bf_fact WHERE dependency_id = ?1
-              ORDER BY condition IS NOT NULL, condition, id LIMIT 1",
+            "SELECT id, module_id, scope FROM bf_fact WHERE dependency_id = ?1
+              ORDER BY condition IS NOT NULL, condition, id LIMIT ?2",
         )?
-        .query_row(params![dep_id], |r| Ok((r.get(0)?, r.get(1)?)))
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            e => Err(e),
-        })?;
-    let Some((fid, mid)) = row else {
-        return Ok(None);
-    };
-    let Some(fact) = super::store::read_fact(conn, fid)? else {
-        return Ok(None);
-    };
-    let sources = super::store::read_sources(conn, mid)?;
-    Ok(view(&fact, &sources, vis).map(|v| ResolvedOut::of(&v.build, v.settles)))
+        .query_map(params![dep_id, max], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for (fid, mid, scope) in ids {
+        let Some(fact) = super::store::read_fact(conn, fid)? else {
+            continue;
+        };
+        let sources = super::store::read_sources(conn, mid)?;
+        if let Some(v) = view(&fact, &sources, vis) {
+            out.push((scope, ResolvedOut::of(&v.build, v.settles)));
+        }
+    }
+    Ok(out)
 }
 
 impl SelOut {
@@ -350,6 +363,20 @@ pub(super) fn bucket(
     match vr {
         Some(vr) if vr.within(range) => "inside",
         Some(vr) if !vr.intersects(range) => "outside",
+        // Alternatives that are no one range: where each of them lies.
+        None if eco == Ecosystem::Pypi && kind != "exact" && v.contains("||") => {
+            let mut all = v.split("||").map(|p| match parse_range(eco, p) {
+                Some(p) if p.within(range) => "inside",
+                Some(p) if !p.intersects(range) => "outside",
+                _ => "maybe",
+            });
+            let first = all.next().unwrap_or("maybe");
+            if all.all(|b| b == first) {
+                first
+            } else {
+                "maybe"
+            }
+        }
         _ => "maybe",
     }
 }
@@ -941,7 +968,7 @@ fn bucket_rank(b: Option<&str>) -> u8 {
 
 /// The graph's own value of a dependency row with no build fact: locked,
 /// else the declared constraint as a range.
-fn graph_value(r: &query::DepRow) -> ResolvedOut {
+pub(crate) fn graph_value(r: &query::DepRow) -> ResolvedOut {
     let c = Some(cite(&r.repo, &r.ref_name, &r.path, r.line));
     match (&r.locked, &r.constraint_raw) {
         (Some(l), _) if !l.is_empty() => ResolvedOut {
