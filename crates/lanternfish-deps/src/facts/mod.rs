@@ -135,11 +135,31 @@ use crate::version::{Scheme, Version};
 /// what Rush sets is noted on every package below a `rush.json` that is not read,
 /// and a `.npmrc` that is not read can name hooks of pnpm; and
 /// `AnalysisLevelPrefix` counts for the analyzer of a single file.
-/// 20, 22, 23, 26 to 34 and 36 to 38 are left out: other changes that are not in
+/// 20: a Maven package that a chain writes in two ways is not certain when
+/// one is in a profile, when it is a dependency, or when a parent is not here
+/// and the name has a property; the import of a BOM in a profile counts; and a
+/// Gradle project has the values of the folders that the settings give its
+/// parents. 22: a script counts for each build that can have its folder, and so
+/// does an `include` in a loop; what a root script gives others after it has
+/// one of them evaluated is not certain there; a row for projects that have
+/// no script has the value of these; and a Maven dependency whose name has a
+/// property is not certain below a parent that is not here, and is below one
+/// of the corpus that writes no other entry for it. That was made beside 21
+/// and wrote 20. 34: a variable of a Gradle script has the value of the
+/// project of the script, also in a block for another one; of two Maven
+/// dependencies for one file none is certain, also when only the type or the
+/// classifier is written in two ways; neither is a dependency of a plugin
+/// that another place gives another version; and a managed entry without a
+/// version hides what stands behind it. 40: the rules of 34, which were made
+/// beside 20 to 39, together with those of 39.
+/// 21, 23, 26 to 33 and 36 to 38 are left out: other changes that are not in
 /// here can have them.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "39";
+pub const RESOLVER_VERSION: &str = "40";
+
+/// The reason of a value that another entry for the same package can change.
+pub const DECLARED_TWICE: &str = "declared_twice";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;
@@ -499,6 +519,7 @@ impl Source {
             reason: Some(self.unknown_reason()),
             hops: vec![Hop::new(self.hop_role(), self.cite.clone())],
             needs: Vec::new(),
+            unless: Vec::new(),
             scope: None,
         }
     }
@@ -529,6 +550,12 @@ pub struct Candidate {
     /// candidate applies only when every one of them is the publisher in
     /// use.
     pub needs: Vec<(u32, u32)>,
+    /// The publishers that together can give the fact another value: where
+    /// every one of them is the publisher in use, the value is unresolved
+    /// (`declared_twice`). One that is not visible changes nothing, as if it
+    /// were not there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unless: Vec<(u32, u32)>,
     /// The scope the supplying entry gives (a Maven managed entry's
     /// `<scope>`), when it can differ from candidate to candidate: the
     /// caller sees the selected candidate's, never a hidden one's.
@@ -756,10 +783,10 @@ impl<'a> Walk<'a> {
                             ok = false;
                             break;
                         };
-                        return vec![Outcome::Value(
-                            ns.unknown_candidate(Slot::Build, ns.seq),
-                            notes,
-                        )];
+                        let mut unknown = ns.unknown_candidate(Slot::Build, ns.seq);
+                        // The scope is what the entry itself says.
+                        unknown.scope = c.scope;
+                        return vec![Outcome::Value(unknown, notes)];
                     }
                     match world.get(ni).copied().flatten() {
                         Some(t) if t == ntie => {}
@@ -780,9 +807,39 @@ impl<'a> Walk<'a> {
                         None => return self.branch(i, ni, &nel, world, notes, lower),
                     }
                 }
-                if ok {
-                    applicable.push(c);
+                if !ok {
+                    continue;
                 }
+                let mut twice = !c.unless.is_empty();
+                for &(nseq, ntie) in &c.unless {
+                    let ni = self.idx(nseq);
+                    let nel = ni.and_then(|ni| self.elig.get(ni)).cloned();
+                    let (Some(ni), Some(nel)) = (ni, nel.filter(|e| e.contains(&ntie))) else {
+                        twice = false;
+                        break;
+                    };
+                    match world.get(ni).copied().flatten() {
+                        Some(t) if t == ntie => {}
+                        Some(_) => {
+                            twice = false;
+                            break;
+                        }
+                        None if nel.len() == 1 => {
+                            if let Some(w) = world.get_mut(ni) {
+                                *w = Some(ntie);
+                            }
+                        }
+                        None => return self.branch(i, ni, &nel, world, notes, lower),
+                    }
+                }
+                if twice {
+                    let mut c = c.clone();
+                    c.value = None;
+                    c.kind = ValueKind::Unresolved;
+                    c.reason = Some(DECLARED_TWICE.into());
+                    return vec![Outcome::Value(c, notes)];
+                }
+                applicable.push(c);
             }
             for n in &s.notes {
                 if n != CAP_SENTINEL && n != PUBLISHER_CAP {
@@ -934,6 +991,7 @@ fn max_lower_bound(cs: &[&Candidate]) -> Candidate {
             reason: Some("no_version".into()),
             hops,
             needs: Vec::new(),
+            unless: Vec::new(),
             scope: None,
         };
     };

@@ -33,7 +33,7 @@ mod values;
 #[cfg(test)]
 pub(in crate::jvm) use given::MAX_GIVEN;
 pub(in crate::jvm) use layout::sets_folder;
-use layout::{Layout, Placed};
+use layout::{At, Layout, Placed};
 pub(in crate::jvm) use places::is_control;
 pub(in crate::jvm) use rule::is_keyword;
 #[cfg(test)]
@@ -583,6 +583,9 @@ struct RawGradleDep {
     /// Declared inside `allprojects {}` / `subprojects {}` /
     /// `configure(<subprojects|allprojects>...) {}`.
     spread: Option<Spread>,
+    /// Declared for one project that is not that of the script, or need not
+    /// be: `project(":x") { ... }`. Its path, when that is known.
+    others: Option<Option<String>>,
     /// What a `version { ... }` in its closure says.
     rich: Option<Rich>,
 }
@@ -688,6 +691,9 @@ fn rich_of(toks: &[Tok], m: &[usize], open: usize) -> Option<Rich> {
 struct Spread {
     /// The declaring project itself too (`allprojects`).
     with_self: bool,
+    /// Those of the root, whatever project the script is of:
+    /// `rootProject.allprojects`.
+    of_root: bool,
     /// Projects a `configure(... .filter { ... })` predicate rules out.
     excl: Vec<Excl>,
 }
@@ -697,22 +703,26 @@ struct Spread {
 /// them (filtered or not). Any other `configure(...)` argument is opaque.
 fn spread_of(blocks: &[Block]) -> Option<Spread> {
     let b = blocks.iter().rev().find(|b| match b.name.as_str() {
-        "allprojects" | "subprojects" => true,
+        "allprojects" | "subprojects" => b.of.is_none(),
         // `x.configure { ... }` is for `x`, a task or the like.
-        "configure" => !b.head.is_empty(),
+        "configure" => !b.head.is_empty() && b.of.is_none(),
         _ => false,
     })?;
-    let over = match b.name.as_str() {
-        "configure" => b.head.first().map(|t| t.text.as_str())?,
-        n => n,
-    };
-    let with_self = match over {
-        "allprojects" => true,
+    fn over(b: &Block) -> Option<&str> {
+        match b.name.as_str() {
+            "configure" => b.head.first().map(|t| t.text.as_str()),
+            n => Some(n),
+        }
+    }
+    let with_self = match over(b)? {
+        // Not in one that leaves it out.
+        "allprojects" => !blocks.iter().any(|b| over(b) == Some("subprojects")),
         "subprojects" => false,
         _ => return None,
     };
     Some(Spread {
         with_self,
+        of_root: b.of_root,
         excl: filter_exclusions(&b.head),
     })
 }
@@ -767,6 +777,8 @@ struct Facts {
     locals: HashSet<String>,
     /// How certain the value of a variable is.
     values: rule::Values,
+    /// The blocks that are for other projects than the code around them.
+    foreign: values::Nested,
     group: Option<(Val, u32)>,
     version: Option<(Val, u32)>,
     all_group: Option<(Val, u32)>,
@@ -843,7 +855,16 @@ struct Block {
     /// The parenthesized head of an `if (...)` / `configure(...)` block
     /// (capped), for conditional and filtered applications.
     head: Vec<Tok>,
+    /// The projects that it is for, when it is a function that takes one and
+    /// runs its code as that: `project(":x").with {`, or one for those below
+    /// another project: `project(":x").allprojects {`.
+    of: Option<On>,
+    /// See [`Spread::of_root`].
+    of_root: bool,
 }
+
+/// Functions that run a closure as what they are called on, or are given.
+const RUN_AS: &[&str] = &["apply", "run", "tap", "with"];
 
 /// Most tokens of the type of a variable.
 const MAX_TYPE: usize = 16;
@@ -1061,9 +1082,9 @@ fn branch_cond(blocks: &[Block]) -> Option<String> {
         })
 }
 
-/// The exclusions of a `configure(<x>.filter { <predicate> })` head. Only
-/// a top-level conjunction is read; any `||` makes the filter opaque (no
-/// exclusions).
+/// The exclusions of a `configure(<x>.filter { <predicate> })` head, or of
+/// one with the `findAll` of Groovy. Only a top-level conjunction is read; any
+/// `||` makes the filter opaque (no exclusions).
 fn filter_exclusions(head: &[Tok]) -> Vec<Excl> {
     // What is behind the cap can be an `||`.
     if head.len() >= MAX_HEAD_TOKS {
@@ -1071,7 +1092,7 @@ fn filter_exclusions(head: &[Tok]) -> Vec<Excl> {
     }
     let Some(f) = head
         .windows(2)
-        .position(|w| w[0].is_id("filter") && w[1].is_p('{'))
+        .position(|w| (w[0].is_id("filter") || w[0].is_id("findAll")) && w[1].is_p('{'))
     else {
         return Vec::new();
     };
@@ -1301,6 +1322,8 @@ fn block_info(toks: &[Tok], m: &[usize], i: usize, pd: usize, blocks: &[Block]) 
         pd,
         test_set,
         head,
+        of: None,
+        of_root: false,
     }
 }
 
@@ -1365,6 +1388,7 @@ fn stmt_start(toks: &[Tok], i: usize) -> bool {
 struct Scanner<'t> {
     toks: &'t [Tok],
     m: &'t [usize],
+    kotlin: bool,
     settings: bool,
     f: Facts,
     /// The current statement sits where `group` / `version` do not name
@@ -1382,6 +1406,7 @@ impl Scanner<'_> {
         let all = |with_self| {
             On::Spread(Spread {
                 with_self,
+                of_root: false,
                 excl: Vec::new(),
             })
         };
@@ -1425,32 +1450,95 @@ impl Scanner<'_> {
                 _ => {}
             }
         }
-        for b in blocks.iter().rev() {
-            match b.name.as_str() {
-                "allprojects" => return all(true),
-                "subprojects" => return all(false),
-                "configure" if !b.head.is_empty() => {
-                    return spread_of(std::slice::from_ref(b)).map_or(On::Others, On::Spread);
+        let mut around = blocks.iter().rev();
+        around.find_map(|b| self.others_of(b)).unwrap_or(On::Own)
+    }
+
+    /// The projects that the block at `i`, of a function in [`RUN_AS`], is
+    /// for, when they can be others than that of the code around it.
+    fn run_as(&self, i: usize, blocks: &[Block]) -> Option<On> {
+        let close = i
+            .checked_sub(1)
+            .filter(|&c| self.tok(c).is_some_and(|t| t.is_p(')')));
+        let open = close.and_then(|c| self.m.get(c).copied().filter(|&o| o < c));
+        let word = open.unwrap_or(i).checked_sub(1)?;
+        // `with(project(":x")) {`.
+        let args = open.zip(close).and_then(|(o, c)| self.toks.get(o + 1..c));
+        if let Some(args) = args.filter(|a| !a.is_empty()) {
+            const PROJECTS: &[&str] = &["parent", "project", "rootProject", "subprojects"];
+            crate::work::step(args.len().min(MAX_HEAD_TOKS));
+            let named = |t: &Tok| t.kind == Kind::Ident && PROJECTS.contains(&t.text.as_str());
+            return match args {
+                [p, o, s, c] if p.is_id("project") && o.is_p('(') && c.is_p(')') => {
+                    Some(match s.kind == Kind::Str && !s.text.contains('$') {
+                        true => On::Project(s.text.clone()),
+                        false => On::Others,
+                    })
                 }
-                "project" => {
-                    return match &b.label {
-                        Some(l) if !l.contains('$') => On::Project(l.clone()),
-                        _ => On::Others,
-                    };
+                [p] if p.is_id("rootProject") => Some(On::Project(":".into())),
+                [p] if p.is_id("project") => None,
+                _ => {
+                    let mut args = args.iter().take(MAX_HEAD_TOKS);
+                    args.any(named).then_some(On::Others)
                 }
-                "beforeProject" | "afterProject" | "beforeEvaluate" => return On::Others,
-                // These get the build, and in the script of a project a name
-                // is still one of that project.
-                "projectsLoaded" | "projectsEvaluated" if self.settings => return On::Others,
-                _ => {}
-            }
-            match b.label.as_deref() {
-                Some("allprojects") => return all(true),
-                Some("subprojects" | "childProjects") => return all(false),
-                _ => {}
-            }
+            };
         }
-        On::Own
+        match self.on(word, &[]) {
+            On::Project(path) => Some(On::Project(path)),
+            On::Own => {
+                // `p.with {`: any variable can be a project. In a
+                // `dependencies` block it is none.
+                let of = word.checked_sub(2).and_then(|k| self.tok(k));
+                let of = of.filter(|t| {
+                    let own = ["ext", "extra", "project", "this"].contains(&t.text.as_str());
+                    t.kind == Kind::Ident && !own
+                });
+                let linked = word > 0 && self.tok(word - 1).is_some_and(|t| t.is_p('.'));
+                let inside = blocks.iter().any(|b| b.name == "dependencies");
+                (of.is_some() && linked && !inside).then_some(On::Others)
+            }
+            // One of several: `childProjects.a.with {`.
+            _ => Some(On::Others),
+        }
+    }
+
+    /// The projects that the block `b` is for, when it is one for others than
+    /// that around it.
+    fn others_of(&self, b: &Block) -> Option<On> {
+        let all = |with_self| {
+            On::Spread(Spread {
+                with_self,
+                of_root: false,
+                excl: Vec::new(),
+            })
+        };
+        if b.of.is_some() {
+            return b.of.clone();
+        }
+        match b.name.as_str() {
+            "allprojects" => return Some(all(true)),
+            "subprojects" => return Some(all(false)),
+            "configure" if !b.head.is_empty() => {
+                let of = spread_of(std::slice::from_ref(b));
+                return Some(of.map_or(On::Others, On::Spread));
+            }
+            "project" => {
+                return Some(match &b.label {
+                    Some(l) if !l.contains('$') => On::Project(l.clone()),
+                    _ => On::Others,
+                });
+            }
+            "beforeProject" | "afterProject" | "beforeEvaluate" => return Some(On::Others),
+            // These get the build, and in the script of a project a name
+            // is still one of that project.
+            "projectsLoaded" | "projectsEvaluated" if self.settings => return Some(On::Others),
+            _ => {}
+        }
+        match b.label.as_deref() {
+            Some("allprojects") => Some(all(true)),
+            Some("subprojects" | "childProjects") => Some(all(false)),
+            _ => None,
+        }
     }
 
     fn run(mut self, max_nesting: usize) -> Facts {
@@ -1476,7 +1564,33 @@ impl Scanner<'_> {
                 } else if t.is_p(')') || t.is_p(']') {
                     pd = pd.saturating_sub(1);
                 } else if t.is_p('{') {
-                    let b = block_info(self.toks, self.m, i, pd, &blocks);
+                    let mut b = block_info(self.toks, self.m, i, pd, &blocks);
+                    match b.name.as_str() {
+                        // Groovy leaves the names in it to the script.
+                        "afterEvaluate" if self.kotlin => b.of = self.run_as(i, &blocks),
+                        w if RUN_AS.contains(&w) => b.of = self.run_as(i, &blocks),
+                        "allprojects" | "subprojects" => match self.on(i - 1, &blocks) {
+                            // In one for all of them it is for those too.
+                            On::Own | On::Spread(_) => {}
+                            On::Project(p) if p == ":" => b.of_root = true,
+                            _ => b.of = Some(On::Others),
+                        },
+                        // The `subprojects` in the brackets are those of the
+                        // project that the block around is for.
+                        "configure" if !b.head.is_empty() => {
+                            let mut around = blocks.iter().rev();
+                            match around.find_map(|x| self.others_of(x)) {
+                                Some(On::Project(p)) if p != ":" => b.of = Some(On::Others),
+                                Some(On::Others) => b.of = Some(On::Others),
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    if self.others_of(&b).is_some() {
+                        let end = self.m.get(i).copied().filter(|&c| c != NO_MATCH);
+                        self.f.foreign.add(i, end.unwrap_or(self.toks.len()));
+                    }
                     if b.name == "dependencies" && !self.settings {
                         self.elsewhere(i - 1, &blocks);
                     }
@@ -1585,6 +1699,15 @@ impl Scanner<'_> {
         })
     }
 
+    /// See [`RawGradleDep::others`].
+    fn for_others(&self, i: usize, blocks: &[Block]) -> Option<Option<String>> {
+        match self.on(i, blocks) {
+            On::Others => Some(None),
+            On::Project(path) => Some(Some(path)),
+            _ => None,
+        }
+    }
+
     /// Note that what is declared at `i` is for other projects, if it is.
     fn elsewhere(&mut self, i: usize, blocks: &[Block]) {
         let on = self.on(i, blocks);
@@ -1612,7 +1735,8 @@ impl Scanner<'_> {
         if inner_name == "dependencies" {
             let buildscript = any("buildscript");
             let test_set = inner.is_some_and(|b| b.test_set);
-            return self.dep_statement(i, buildscript, test_set, spread_of(blocks));
+            let others = self.for_others(i, blocks);
+            return self.dep_statement(i, buildscript, test_set, (spread_of(blocks), others));
         }
         // The Spring plugin's `dependencyManagement { imports { mavenBom x } }`
         // is `platform(x)`.
@@ -1643,6 +1767,7 @@ impl Scanner<'_> {
                     at: i,
                     bound: Vec::new(),
                     spread: spread_of(blocks),
+                    others: self.for_others(i, blocks),
                     rich: None,
                 });
             }
@@ -1671,6 +1796,7 @@ impl Scanner<'_> {
                 at: i,
                 bound: Vec::new(),
                 spread: spread_of(blocks),
+                others: self.for_others(i, blocks),
                 rich: None,
             });
             return Some(end);
@@ -2051,7 +2177,7 @@ impl Scanner<'_> {
         i: usize,
         buildscript: bool,
         test_set: bool,
-        spread: Option<Spread>,
+        (spread, others): (Option<Spread>, Option<Option<String>>),
     ) -> Option<usize> {
         let t = self.tok(i)?.clone();
         // `def v = '1'`: a variable like one outside.
@@ -2154,6 +2280,7 @@ impl Scanner<'_> {
                 at: i,
                 bound: Vec::new(),
                 spread,
+                others,
                 rich,
             });
         }
@@ -2404,6 +2531,7 @@ fn scan(toks: &[Tok], m: &[usize], kotlin: bool, settings: bool, max_nesting: us
     Scanner {
         toks,
         m,
+        kotlin,
         settings,
         f: Facts {
             package,
@@ -2432,7 +2560,7 @@ fn read(
         facts.values = rule::Values::of_others(&v, true);
         facts.layout = Layout::of(&v);
     } else {
-        facts.values = rule::Values::of(&v, &facts.vars);
+        facts.values = rule::Values::of(&v, &facts.vars, &facts.foreign);
         facts.values.bind_all(&mut facts.deps);
     }
     let of = match settings {
@@ -3093,6 +3221,8 @@ struct Project {
     module: Option<ModuleIdx>,
     /// How well `root` and `path` are known.
     placed: Placed,
+    /// Other builds that can have a project in its folder; `None`: any.
+    others: Vec<Option<String>>,
     /// The convention scripts whose rows are the project's, in whatever way
     /// they are applied to it, nearest first.
     conventions: Vec<usize>,
@@ -3109,6 +3239,20 @@ impl Project {
     }
 }
 
+/// Where the declaration stands whose values are asked for.
+#[derive(Debug, Clone, Default)]
+struct Site {
+    /// Its script, when it is not that of the project.
+    script: Option<usize>,
+    /// The parameters around it that it is made with.
+    bound: Vec<String>,
+    /// Its first token.
+    at: Option<usize>,
+    /// The project that its script is run for. The block around it can be for
+    /// another one.
+    runs: Option<usize>,
+}
+
 struct Gradle<'a> {
     limits: &'a crate::parser::Limits,
     scripts: Vec<Script<'a>>,
@@ -3116,6 +3260,8 @@ struct Gradle<'a> {
     conventions: HashMap<String, usize>,
     /// By script: the convention scripts it applies itself, with their ids.
     applied_scripts: Vec<Vec<(usize, String)>>,
+    /// Each script with one of these.
+    applied_by: HashSet<(usize, usize)>,
     script_plugins: HashMap<String, usize>,
     props: HashMap<String, HashMap<String, String>>,
     /// Dir -> its `gradle.properties` and the line of each key.
@@ -3144,9 +3290,8 @@ struct Gradle<'a> {
     /// The variable that the value being resolved is made with and that can
     /// have another one (see [`values`]).
     unsure: std::cell::RefCell<Option<String>>,
-    /// The script of the declaration that is read, when it is not that of
-    /// the project, the parameters around it, and its first token.
-    from: std::cell::RefCell<(Option<usize>, Vec<String>, Option<usize>)>,
+    /// The declaration that is read.
+    from: std::cell::RefCell<Site>,
     /// What gives the names of variables their values.
     places: given::Places,
     /// The scripts that are noted as not read in full.
@@ -3163,6 +3308,17 @@ struct Gradle<'a> {
     by_accessor: HashMap<(String, String), Vec<usize>>,
     /// (build root, loose leaf name) -> projects.
     by_leaf: HashMap<(String, String), Vec<usize>>,
+}
+
+/// The path from the root that `path` is in the script of `from`.
+fn absolute(from: &Project, path: &str) -> String {
+    if path.starts_with(':') {
+        path.to_string()
+    } else if from.path == ":" {
+        format!(":{path}")
+    } else {
+        format!("{}:{path}", from.path)
+    }
 }
 
 /// `dir` equals `anc` or lies under it.
@@ -3309,7 +3465,24 @@ impl<'a> Gradle<'a> {
     }
 
     fn catalog(&self, p: &Project, name: &str) -> Option<&Catalog> {
-        self.catalog_near(p.top_dir(), name)
+        self.catalog_of(p, name).0
+    }
+
+    /// The catalog `name` of `p`, and whether it can be another one. Gradle
+    /// takes that of the folder of the settings. One in a folder below is of
+    /// a build that is run there, if at all.
+    fn catalog_of(&self, p: &Project, name: &str) -> (Option<&Catalog>, bool) {
+        let at = |d: &str| self.catalog_at.get(d)?.get(name).copied();
+        let near = ups(p.top_dir()).find_map(|d| Some((d, at(d)?)));
+        let Some((dir, near)) = near else {
+            return (None, false);
+        };
+        let inner = dir != p.root && under(dir, &p.root);
+        let layout = self.layout(&p.root).filter(|_| inner);
+        let named = p.placed == Placed::Known && layout.is_some_and(|l| l.has(&p.path));
+        let own = at(&p.root).filter(|_| named);
+        let all = |i: usize| self.catalogs.get(i);
+        (all(own.unwrap_or(near)), layout.is_some() && own.is_none())
     }
 
     /// The catalog `name` of the nearest folder at or above `dir` that has
@@ -3330,7 +3503,8 @@ impl<'a> Gradle<'a> {
     ) -> bool {
         let of = |root: Option<String>| self.catalog_changes.get(&root);
         let mut all = [Some(p.root.clone()), None].into_iter().filter_map(of);
-        !self.catalog_changes.is_empty() && all.any(|c| c.has(name, table, alias))
+        self.catalog_of(p, name).1
+            || (!self.catalog_changes.is_empty() && all.any(|c| c.has(name, table, alias)))
     }
 
     /// The version `v` of the entry `alias` of a catalog, and whether the
@@ -3506,9 +3680,10 @@ impl<'a> Gradle<'a> {
 
     /// [`Gradle::resolve_val`] of a value that the script `s` has.
     fn resolve_val_of(&self, p: &Project, s: usize, v: &Val) -> Result<String, String> {
-        let before = self
-            .from
-            .replace(((s != p.script).then_some(s), Vec::new(), None));
+        let before = self.from.replace(Site {
+            script: (s != p.script).then_some(s),
+            ..Site::default()
+        });
         let value = self.resolve_val(p, v);
         self.from.replace(before);
         value
@@ -3547,13 +3722,7 @@ impl<'a> Gradle<'a> {
     }
 
     fn find_project(&self, from: &Project, path: &str) -> Option<usize> {
-        let path = if path.starts_with(':') {
-            path.to_string()
-        } else if from.path == ":" {
-            format!(":{path}")
-        } else {
-            format!("{}:{path}", from.path)
-        };
+        let path = absolute(from, path);
         if let Some(&i) = self.by_path.get(&(from.root.clone(), path.clone())) {
             return Some(i);
         }
@@ -3568,6 +3737,13 @@ impl<'a> Gradle<'a> {
         }
     }
 
+    /// The project `path` of `from`, when it has a script and is no other one.
+    fn named(&self, from: &Project, path: Option<&str>) -> Option<&Project> {
+        let path = path.filter(|p| !self.is_loose(from, p))?;
+        let all = self.projects.get(self.find_project(from, path)?);
+        all.filter(|p| p.placed == Placed::Known)
+    }
+
     /// Whether the project `path` of `from` can be another one than
     /// [`Self::find_project`] gives.
     fn is_loose(&self, from: &Project, path: &str) -> bool {
@@ -3575,9 +3751,13 @@ impl<'a> Gradle<'a> {
         let relative = !path.starts_with(':') && from.placed != Placed::Known;
         let at = self.find_project(from, path);
         let at = at.and_then(|i| self.projects.get(i));
+        // The settings can give it another folder than that of the script.
+        let place = self.at_path(&from.root, &absolute(from, path));
         relative
             || from.placed == Placed::Lost
             || (unread && at.is_none_or(|p| p.placed != Placed::Known))
+            || place.loose
+            || at.is_some_and(|p| p.dir != place.dir)
     }
 
     /// Interpret one argument expression of a dependency declaration.
@@ -4836,6 +5016,7 @@ fn load<'a>(
         settings: BTreeMap::new(),
         conventions: HashMap::new(),
         applied_scripts: Vec::new(),
+        applied_by: HashSet::new(),
         script_plugins: HashMap::new(),
         props: HashMap::new(),
         prop_lines: HashMap::new(),
@@ -4851,7 +5032,7 @@ fn load<'a>(
         budget: std::cell::Cell::new(EXPANSION_BUDGET),
         cap_hit: std::cell::Cell::new(false),
         unsure: std::cell::RefCell::new(None),
-        from: std::cell::RefCell::new((None, Vec::new(), None)),
+        from: std::cell::RefCell::default(),
         places: given::Places::default(),
         noted: HashSet::new(),
         moved_to: HashMap::new(),
@@ -5042,7 +5223,12 @@ fn load<'a>(
             continue;
         };
         let dir = dirname(&sc.file.path).to_string();
-        let (root, placed_at, placed) = g.place(&layouts, &dir);
+        let layout::Place {
+            root,
+            path: placed_at,
+            placed,
+            others,
+        } = g.place(&layouts, &dir);
         let settings = g.settings_facts(&root);
         let rel = if root.is_empty() {
             dir.clone()
@@ -5104,6 +5290,7 @@ fn load<'a>(
             role,
             module: None,
             placed,
+            others,
             conventions: Vec::new(),
         });
     }
@@ -5133,6 +5320,9 @@ pub(crate) struct Judge<'a> {
     g: Gradle<'a>,
     /// The project of each build script, by path.
     of: HashMap<&'a str, usize>,
+    /// By script and first token: the declarations for another project, with
+    /// its path (see [`RawGradleDep::others`]).
+    others: HashMap<(usize, usize), Option<String>>,
 }
 
 /// What a name in a build script stands for.
@@ -5158,7 +5348,15 @@ impl<'a> Judge<'a> {
         let of = scripts
             .filter_map(|(i, p)| Some((g.scripts.get(p.script)?.file.path.as_str(), i)))
             .collect();
-        Judge { g, of }
+        let mut others = HashMap::new();
+        for (i, s) in g.scripts.iter().enumerate() {
+            for d in &s.facts.deps {
+                if let Some(path) = &d.others {
+                    others.insert((i, d.at), path.clone());
+                }
+            }
+        }
+        Judge { g, of, others }
     }
 
     /// Whether `script` is the build script of a project.
@@ -5182,8 +5380,18 @@ impl<'a> Judge<'a> {
         let bound: Vec<String> = bound.map(str::to_string).collect();
         g.budget.set(EXPANSION_BUDGET);
         g.cap_hit.set(false);
-        let before = g.from.replace((None, bound, Some(at)));
-        let (value, doubt) = g.with_doubt(|| g.resolve_expr(g.here(p), expr, 0));
+        let before = g.from.replace(Site {
+            script: Some(p.script),
+            bound,
+            at: Some(at),
+            runs: self.of.get(script).copied(),
+        });
+        // What is declared for another project has the values of that.
+        let other = self.others.get(&(p.script, at));
+        let any = other.map(|_| g.below(g.root_project(&p.root).unwrap_or(p)));
+        let of = other.and_then(|path| g.named(p, path.as_deref()));
+        let of = of.or(any.as_ref()).unwrap_or(p);
+        let (value, doubt) = g.with_doubt(|| g.resolve_expr(g.here(of), expr, 0));
         g.from.replace(before);
         match value.filter(|_| !g.cap_hit.get()) {
             Some(_) if doubt.is_some() => Judged::Doubtful,
@@ -5210,7 +5418,8 @@ impl<'a> Judge<'a> {
         let project = project.and_then(|&i| self.g.projects.get(i));
         for d in ups(project.map_or(dir, Project::top_dir)) {
             for (name, i) in self.g.catalog_at.get(d).into_iter().flatten() {
-                if let Some(c) = self.g.catalogs.get(*i) {
+                let of = project.and_then(|p| self.g.catalog(p, name));
+                if let Some(c) = of.or_else(|| self.g.catalogs.get(*i)) {
                     out.entry(name.as_str()).or_insert(c.path.as_str());
                 }
             }
@@ -5236,7 +5445,9 @@ impl<'a> Judge<'a> {
             Entry::Plugin(a) => c.plugins.get(a)?.via.as_deref(),
             Entry::Bundle(_) => None,
         });
-        self.g.catalog_changed(p, catalog, table, alias)
+        // It is not known which build, and so which catalog.
+        p.placed == Placed::Lost
+            || self.g.catalog_changed(p, catalog, table, alias)
             || via.is_some_and(|v| self.g.catalog_changed(p, catalog, Table::Versions, v))
     }
 }
@@ -5457,7 +5668,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 .map(|(root, i)| (root.as_str(), *i)),
         )
         .collect();
-    for p in &g.projects {
+    for (i, p) in g.projects.iter().enumerate() {
         let (Some(module), Some(sc)) = (p.module, g.scripts.get(p.script)) else {
             continue;
         };
@@ -5602,6 +5813,8 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             });
         // The first declaration of a package that can be another one.
         let mut unsure: Option<Provenance> = None;
+        let below = g.below(p);
+        let any = g.below(root.unwrap_or(p));
         for (d, f, k) in own.chain(inherited) {
             crate::work::step(1);
             // Its rows are over the cap, which is said once.
@@ -5609,7 +5822,26 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 continue;
             }
             let of_other = (k != p.script).then_some(k);
-            g.from.replace((of_other, d.bound.clone(), Some(d.at)));
+            // A block for the projects below, which has its row here.
+            let for_below = d.spread.as_ref().is_some_and(|s| !s.with_self);
+            let for_below = for_below && root.is_none_or(|r| r.script != k);
+            let of_root = d.spread.as_ref().is_some_and(|s| s.of_root);
+            let of = match (&d.others, for_below) {
+                (Some(path), _) => g.named(p, path.as_deref()).unwrap_or(&any),
+                _ if of_root && !is_root && k == p.script => &any,
+                (None, true) => &below,
+                (None, false) => p,
+            };
+            g.from.replace(Site {
+                script: Some(k),
+                bound: d.bound.clone(),
+                at: Some(d.at),
+                // A block of the root script is run with that.
+                runs: match root.filter(|r| r.script == k) {
+                    Some(_) => g.root_of.get(&p.root).copied(),
+                    None => Some(i),
+                },
+            });
             let scope = config_scope(&d.config, d.buildscript, d.test_set);
             let mut ns: Vec<(Notation, Scope)> = Vec::new();
             let mut notes: Vec<(DiagCode, String)> = Vec::new();
@@ -5626,7 +5858,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 matches!(a.as_slice(), [k, sep, ..] if k.kind == Kind::Ident && (sep.is_p(':') || sep.is_p('=')))
             });
             if is_map {
-                if let Some(n) = g.map_notation(p, &d.args) {
+                if let Some(n) = g.map_notation(of, &d.args) {
                     ns.push((n, scope));
                 }
             } else {
@@ -5635,7 +5867,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                     if a.first().is_some_and(|t| t.is_p('{')) {
                         continue;
                     }
-                    g.interpret(p, a, scope, 0, &mut ns, &mut notes);
+                    g.interpret(of, a, scope, 0, &mut ns, &mut notes);
                 }
             }
             for (n, _) in &mut ns {
@@ -5696,7 +5928,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 emit(out, &g, module, &n, s, f, d.line, &published, &by_coord, v);
             }
         }
-        g.from.replace((None, Vec::new(), None));
+        g.from.take();
         // One note says it of the whole script.
         if let Some(at) = unsure.filter(|_| !g.noted.contains(&p.script)) {
             out.diag(

@@ -36,8 +36,9 @@ pub(in crate::jvm) struct Values {
     /// it is always that.
     pub(super) away: HashMap<String, Option<String>>,
     /// Given to every other project, by a block over all that the script
-    /// always runs: the plain string, when it is always that.
-    pub(super) spread: HashMap<String, Option<String>>,
+    /// always runs: where it does so first, and the plain string, when it is
+    /// always that.
+    pub(super) spread: HashMap<String, (usize, Option<String>)>,
     /// Given that of another project in others: `subprojects { ext.x =
     /// rootProject.x }`.
     pub(super) copied: HashSet<String>,
@@ -53,8 +54,13 @@ pub(in crate::jvm) struct Values {
     pub(super) opaque: bool,
     /// The same for projects that may be others.
     pub(super) opaque_away: bool,
-    /// Has other projects evaluated before the end of the script.
-    pub(super) turns: bool,
+    /// Has other projects evaluated before the end of the script: from where
+    /// on. In a block it is where the outermost one starts, since a block
+    /// over projects gets to the next one after it.
+    pub(super) turns: Option<usize>,
+    /// Has one evaluated by `x.evaluate()`, which does not see to the projects
+    /// above that one.
+    pub(super) jumps: bool,
     /// The lines with an `apply` that may be for other projects, and those
     /// with one that need not run.
     pub(super) apply_away: HashSet<u32>,
@@ -72,6 +78,47 @@ pub(in crate::jvm) struct Values {
     /// By name of [`EACH`]: where the script first gives its own project a
     /// value, and the plain string, when it is always that.
     pub(super) each: HashMap<String, (usize, Option<String>)>,
+    /// By name: where a variable of the script is first given its value. One
+    /// that is given another later is in `many`.
+    pub(super) made: HashMap<String, Made>,
+}
+
+/// Where a variable is given its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Made {
+    /// The `=` or the `by` before the value.
+    pub(super) at: usize,
+    /// The block for other projects that this is in, see [`Nested`].
+    pub(super) block: Option<usize>,
+}
+
+/// Blocks that can stand in each other, in the order of their first tokens.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Nested {
+    /// The first and the last token, and the block around it.
+    all: Vec<(usize, usize, Option<usize>)>,
+}
+
+impl Nested {
+    /// Add the block from `from` to `to`, which is behind all others or in
+    /// them.
+    pub(super) fn add(&mut self, from: usize, to: usize) {
+        let around = self.around(from);
+        self.all.push((from, to, around));
+    }
+
+    /// The innermost block that the token `at` is in.
+    pub(super) fn around(&self, at: usize) -> Option<usize> {
+        let mut k = self.all.partition_point(|b| b.0 <= at).checked_sub(1);
+        while let Some((_, to, around)) = k.and_then(|k| self.all.get(k)) {
+            step(1);
+            if at <= *to {
+                break;
+            }
+            k = *around;
+        }
+        k
+    }
 }
 
 /// The variable that `a.b` starts with.
@@ -333,7 +380,8 @@ impl Values {
         }
     }
 
-    pub(super) fn of(v: &View<'_>, vars: &HashMap<String, Val>) -> Self {
+    /// `foreign`: the blocks for other projects.
+    pub(super) fn of(v: &View<'_>, vars: &HashMap<String, Val>, foreign: &Nested) -> Self {
         let mut out = Values::default();
         out.declarations(v);
         let code = Code::new(v, &out);
@@ -467,6 +515,15 @@ impl Values {
                 let here = declaration(v, set.at) || (!now.method && out.declares(name, Some(i)));
                 here && !out.is_extra(v, set.at)
             };
+            // Also `val x: String by project`. One that is no variable of the
+            // script is not asked for.
+            if set.plain && !now.extra {
+                let made = out.made.entry(name.to_string());
+                made.or_insert_with(|| Made {
+                    at: i,
+                    block: foreign.around(i),
+                });
+            }
             // `def x; ext { x = 1 }` gives the variable a value.
             let hidden = set.plain && now.extra && !v.kotlin && !now.method;
             if hidden && out.declares(name, Some(i)) {
@@ -504,7 +561,7 @@ impl Values {
             if away {
                 let value = set.value.filter(|_| !set.adds).map(str::to_string);
                 if now.spread && !set.away {
-                    merge(&mut out.spread, name, value.clone());
+                    merge_from(&mut out.spread, name, i, value.clone());
                 }
                 merge(&mut out.away, name, value);
                 if let Some(of) = set.of {
@@ -516,12 +573,8 @@ impl Values {
                 merge(&mut out.away, name, None);
             }
         }
-        // What another project does first can come before the rest of this
-        // script.
-        out.turns = v.toks.iter().any(|t| {
-            step(1);
-            t.is_id("evaluationDependsOn") || t.is_id("evaluationDependsOnChildren")
-        });
+        out.turns = turns(v);
+        out.jumps = (0..v.toks.len()).any(|i| evaluates(v, i));
         out
     }
 
@@ -532,6 +585,8 @@ impl Values {
         let mut out = Values::default();
         out.declarations(v);
         let code = Code::new(v, &out);
+        out.turns = turns(v);
+        out.jumps = (0..v.toks.len()).any(|i| evaluates(v, i));
         let mut open: Vec<Block> = Vec::new();
         let mut now = Block {
             shadowed: shadows(v),
@@ -670,7 +725,7 @@ impl Values {
         }
         if now.away {
             if command && now.spread {
-                merge(&mut self.spread, name, value.map(str::to_string));
+                merge_from(&mut self.spread, name, i, value.map(str::to_string));
             }
             if command {
                 merge(&mut self.away, name, value.map(str::to_string));
@@ -780,6 +835,50 @@ pub(super) fn merge(all: &mut HashMap<String, Option<String>>, name: &str, value
             all.insert(name.to_string(), value);
         }
     }
+}
+
+/// The same with the place `at` of the first.
+fn merge_from(
+    all: &mut HashMap<String, (usize, Option<String>)>,
+    name: &str,
+    at: usize,
+    value: Option<String>,
+) {
+    let (_, v) = all
+        .entry(name.to_string())
+        .or_insert_with(|| (at, value.clone()));
+    if *v != value {
+        *v = None;
+    }
+}
+
+/// Whether `x.evaluate()` is at `i`.
+fn evaluates(v: &View<'_>, i: usize) -> bool {
+    step(1);
+    v.id(i, "evaluate") && i > 0 && v.p(i - 1, '.') && v.p(i + 1, '(')
+}
+
+/// See [`Values::turns`]. What another project does first can come before the
+/// rest of the script.
+fn turns(v: &View<'_>) -> Option<usize> {
+    let mut deep = 0usize;
+    let mut start = 0usize;
+    for (i, t) in v.toks.iter().enumerate() {
+        step(1);
+        if t.is_p('{') {
+            start = if deep == 0 { i } else { start };
+            deep += 1;
+        } else if t.is_p('}') {
+            deep = deep.saturating_sub(1);
+        }
+        if evaluates(v, i)
+            || t.is_id("evaluationDependsOn")
+            || t.is_id("evaluationDependsOnChildren")
+        {
+            return Some(if deep == 0 { i } else { start });
+        }
+    }
+    None
 }
 
 /// Whether the word at `i` is what an assignment gives a value.
@@ -1449,6 +1548,11 @@ fn declared(v: &View<'_>, at: usize) -> usize {
     for _ in 0..16 {
         step(1);
         let Some(b) = k.checked_sub(1) else { break };
+        // A type goes on in the next line only inside of its brackets.
+        let same = v.toks.get(b).map(|t| t.line) == v.toks.get(k).map(|t| t.line);
+        if !(same || v.p(b, '<') || v.p(b, ',')) {
+            break;
+        }
         if v.p(b, ':') {
             let val = b > 1 && ["val", "var"].iter().any(|w| v.id(b - 2, w));
             return if val { b - 1 } else { at };

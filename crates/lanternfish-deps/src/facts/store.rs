@@ -80,6 +80,7 @@ CREATE TABLE bf_candidate(
   reason TEXT,
   needs TEXT NOT NULL,              -- JSON [[seq, tie]]
   scope TEXT,                       -- the supplying entry's own scope (managed); NULL: the fact's
+  unless TEXT,                      -- JSON [[seq, tie]]; NULL: none
   PRIMARY KEY(fact_id, n)
 );
 CREATE TABLE bf_hop(
@@ -270,8 +271,8 @@ pub fn write_module(
     )?;
     let mut ins_cand = conn.prepare_cached(
         "INSERT INTO bf_candidate(fact_id, slot, rank, tie, n, value, kind, source, reason, needs,
-           scope)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+           scope, unless)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?;
     let mut ins_hop = conn.prepare_cached(
         "INSERT INTO bf_hop(fact_id, n, seq, role, repo_id, ref_name, path, line, blob_oid, note)
@@ -311,7 +312,11 @@ pub fn write_module(
                 c.source,
                 c.reason,
                 json(&c.needs)?,
-                c.scope.as_ref().map(kebab)
+                c.scope.as_ref().map(kebab),
+                match c.unless.is_empty() {
+                    true => None,
+                    false => Some(json(&c.unless)?),
+                }
             ])?;
             for (k, h) in c.hops.iter().enumerate() {
                 ins_hop.execute(params![
@@ -509,16 +514,16 @@ pub fn read_fact(conn: &Connection, fact_id: i64) -> Result<Option<Fact>> {
     else {
         return Ok(None);
     };
-    // A graph written before candidates carried a scope has no such
-    // column: read NULL (the fact's scope) instead.
+    // A graph written before candidates carried a scope and `unless` has no
+    // such columns: read NULL (the fact's scope, and none) instead.
     let mut qc = conn
         .prepare_cached(
-            "SELECT n, slot, rank, tie, value, kind, source, reason, needs, scope
+            "SELECT n, slot, rank, tie, value, kind, source, reason, needs, scope, unless
                FROM bf_candidate WHERE fact_id = ?1 ORDER BY n",
         )
         .or_else(|_| {
             conn.prepare_cached(
-                "SELECT n, slot, rank, tie, value, kind, source, reason, needs, NULL
+                "SELECT n, slot, rank, tie, value, kind, source, reason, needs, NULL, NULL
                    FROM bf_candidate WHERE fact_id = ?1 ORDER BY n",
             )
         })?;
@@ -559,11 +564,12 @@ pub fn read_fact(conn: &Connection, fact_id: i64) -> Result<Option<Fact>> {
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, String>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut candidates = Vec::with_capacity(cands.len());
-    for (n, slot, rank, tie, value, kind, source, reason, needs, cscope) in cands {
+    for (n, slot, rank, tie, value, kind, source, reason, needs, cscope, unless) in cands {
         candidates.push(Candidate {
             slot: enum_of::<Slot>(&slot)?,
             rank,
@@ -574,6 +580,11 @@ pub fn read_fact(conn: &Connection, fact_id: i64) -> Result<Option<Fact>> {
             reason,
             hops: hops_by_n.remove(&n).unwrap_or_default(),
             needs: parse(&needs)?,
+            unless: unless
+                .as_deref()
+                .map(parse)
+                .transpose()?
+                .unwrap_or_default(),
             scope: cscope.as_deref().map(enum_of::<Scope>).transpose()?,
         });
     }

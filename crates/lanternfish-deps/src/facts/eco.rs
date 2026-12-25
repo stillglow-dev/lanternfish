@@ -2634,6 +2634,7 @@ fn module_facts(
                     reason: None,
                     hops: vec![Hop::new("declares", c.clone())],
                     needs: Vec::new(),
+                    unless: Vec::new(),
                     scope: None,
                 };
                 facts.push(Fact {
@@ -2748,6 +2749,7 @@ fn make_fact(
         reason: v.reason.clone(),
         hops: hops.into_iter().take(super::MAX_HOPS).collect(),
         needs: Vec::new(),
+        unless: Vec::new(),
         scope: None,
     };
     let mut candidates = vec![cand(Slot::Declared, SEQ_SELF, dv, label, hops.to_vec())];
@@ -2814,6 +2816,7 @@ fn lock_only_fact(
             reason: bv.reason.clone(),
             hops,
             needs: Vec::new(),
+            unless: Vec::new(),
             scope: None,
         }],
         notes: notes.into_iter().collect(),
