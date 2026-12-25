@@ -13548,6 +13548,17 @@ n = "2"
             ),
             ("Left/1.0.0", ten.into(), &["!", "left 1.0.0"]),
             (
+                SDK,
+                format!("{}<NETStandardImplicitPackageVersion>$(Nope)</NETStandardImplicitPackageVersion>", one("netstandard2.0")),
+                &["netstandard.library -"],
+            ),
+            // SDK 8 takes the compiler all the same, and later ones do not.
+            (
+                SDK,
+                format!("{}<PublishAot>true</PublishAot><EnableRuntimePackDownload>false</EnableRuntimePackDownload>", one("net8.0")),
+                &["!", "microsoft.dotnet.ilcompiler - ?", "microsoft.net.illink.tasks - ?"],
+            ),
+            (
                 "Microsoft.Build.NoTargets/3.7.134",
                 ten.into(),
                 &["microsoft.build.notargets 3.7.134"],
@@ -13738,6 +13749,23 @@ n = "2"
                 ROW,
             ),
             ("A.csproj", "PublishSingleFile=true;AnalysisLevel=x", None),
+            // A property that nobody sets is no value.
+            (
+                "A.csproj",
+                "PublishSingleFile=true;AnalysisLevel=$(Nope)",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;EnableSingleFileAnalyzer=$(Nope)",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "IsTrimmable=true;EnableRuntimePackDownload=$(Nope)",
+                ROW,
+            ),
+            ("A.csproj", "IsTrimmable=$(Nope)", NO),
             // The level that comes of it can be set too. `latest` and `none`
             // go before it. Without an `AnalysisLevel` the SDK for the
             // framework takes `latest`, and the newer ones the framework.
@@ -13965,6 +13993,23 @@ n = "2"
                 "<KnownFrameworkReference Update=\"My\" TargetingPackName=\"My.Ref\"/>",
                 false,
             ),
+            (
+                "<KnownFrameworkReference Include=\"My\" TargetingPackName=\"My.App.Ref\"/>",
+                true,
+            ),
+            // Restore looks for this one too: it is none of the SDK.
+            (
+                "<KnownFrameworkReference Include=\"My\" TargetingPackName=\"Microsoft.My.App.Ref\"/>",
+                true,
+            ),
+            (
+                "<KnownFrameworkReference Include=\"My\" TargetingPackName=\"Microsoft.WindowsDesktop.App.Ref\"/>",
+                false,
+            ),
+            (
+                "<KnownFrameworkReference Include=\"My\" TargetingPackName=\"microsoft.aspnetcore.app.ref\"/>",
+                false,
+            ),
         ] {
             let text = format!(
                 "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup><ItemGroup>{item}</ItemGroup></Project>"
@@ -14078,6 +14123,8 @@ n = "2"
         const PACK: &str = "microsoft.net.sdk.webassembly.pack - ?";
         const RUN: &str = "microsoft.netcore.app.runtime.mono.browser-wasm - ?";
         const RELOAD: &str = "microsoft.dotnet.hotreload.webassembly.browser - ?";
+        const FIVE: &str = "microsoft.netcore.app.runtime.browser-wasm - ?";
+        const OLD: [&str; 2] = ["microsoft.net.illink.analyzers - ?", TRIM];
         for (sdk, body, want) in [
             (WEB, "net9.0|net9.0-browser", &[TRIM, PACK, RUN][..]),
             (WEB, "net8.0|net8.0-browser", &[TRIM, PACK, RUN]),
@@ -14098,6 +14145,16 @@ n = "2"
                 "net9.0|net9.0-browser;UseMonoRuntime=false",
                 &["!", TRIM, PACK, RUN],
             ),
+            // The platform can have a version.
+            (WEB, "net8.0|net8.0-browser1.0", &[TRIM, PACK, RUN]),
+            (WEB, "net9.0-browser1.0|net9.0", &[TRIM, PACK, RUN]),
+            // Also where it is built for nothing else it is left open.
+            (WEB, "net8.0-browser", &[TRIM, PACK, RUN]),
+            (WEB, "net8.0-browser|net9.0-browser", &[TRIM, PACK, RUN]),
+            // What is built for the server has none of them. (Restore does not
+            // take .NET 5 for the browser in a web project.)
+            (WEB, "net6.0|net5.0-browser", &[OLD[0], OLD[1], FIVE]),
+            (WEB, "net5.0|net6.0-browser", &[OLD[0], OLD[1], PACK, RUN]),
             (WEB, "net9.0|net8.0", &[]),
             ("Microsoft.NET.Sdk", "net9.0|net9.0-browser", &[]),
             ("Microsoft.NET.Sdk.Razor", "net9.0|net9.0-browser", &[]),
@@ -14415,6 +14472,28 @@ n = "2"
                 "TargetFramework=net5.0-windows10.0.22621.0;WindowsSdkPackageVersion=10.0.22621.31",
                 &["microsoft.windows.sdk.net.ref 10.0.22621.31"],
             ),
+            // No SDK knows this version, and the package is named.
+            (
+                "TargetFramework=net8.0-windows10.0.99999.0;WindowsSdkPackageVersion=10.0.19041.31",
+                &["microsoft.windows.sdk.net.ref 10.0.19041.31"],
+            ),
+            // A property that nobody sets gives no version.
+            (
+                "TargetFramework=net8.0-windows10.0.19041.0;WindowsSdkPackageVersion=$(Nope)",
+                SURE,
+            ),
+            (
+                "TargetFramework=net8.0-windows10.0.99999.0;WindowsSdkPackageVersion=$(Nope)",
+                OPEN,
+            ),
+            (
+                "TargetFramework=net5.0;TargetPlatformIdentifier=Windows;TargetPlatformVersion=10.0.19041.0",
+                OPEN,
+            ),
+            (
+                "TargetFramework=netcoreapp3.1;TargetPlatformIdentifier=Windows;TargetPlatformVersion=10.0.19041.0",
+                &[],
+            ),
             // Only a target framework for Windows can have it by this.
             (
                 "TargetFramework=net8.0;IncludeWindowsSDKRefFrameworkReferences=true",
@@ -14447,6 +14526,32 @@ n = "2"
         ] {
             let body = elements(body);
             assert_eq!(of_sdk_with("Microsoft.NET.Sdk", &body, &[]), want, "{body}");
+        }
+    }
+
+    /// A version of the package that only one configuration gives: without it
+    /// restore takes none for a version of Windows that the SDK does not know.
+    #[test]
+    fn a_version_of_the_windows_sdk_under_a_condition_leaves_it_open() {
+        const IF: &str = "Condition=\"'$(Configuration)' == 'Release'\"";
+        for (tfm, want) in [
+            (
+                "net8.0-windows10.0.99999.0",
+                "microsoft.windows.sdk.net.ref 10.0.19041.31 ?",
+            ),
+            (
+                "net5.0-windows10.0.22621.0",
+                "microsoft.windows.sdk.net.ref 10.0.19041.31 ?",
+            ),
+        ] {
+            let body = format!(
+                "<TargetFramework>{tfm}</TargetFramework><WindowsSdkPackageVersion {IF}>10.0.19041.31</WindowsSdkPackageVersion>"
+            );
+            assert_eq!(
+                of_sdk_with("Microsoft.NET.Sdk", &body, &[]),
+                [want],
+                "{body}"
+            );
         }
     }
 
@@ -14983,6 +15088,15 @@ n = "2"
                 "b/X.razor",
                 &set("RequiresAspNetWebAssets=true"),
                 YES,
+            ),
+            // Then it rests on the frameworks that the project names itself.
+            (
+                WEB,
+                "net10.0",
+                "a/",
+                "b/X.razor",
+                &set("RequiresAspNetWebAssets=true;DisableImplicitFrameworkReferences=true"),
+                None,
             ),
         ] {
             let project = format!("{at}A.csproj");

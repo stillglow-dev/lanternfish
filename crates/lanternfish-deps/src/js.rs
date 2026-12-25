@@ -7624,6 +7624,35 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
         assert_eq!(named_row(&files, "m/package.json", "a"), "b");
     }
 
+    /// Before the release of 11.0.0 pnpm stopped reading the overrides of the
+    /// manifest: the alphas read them and the betas do not, as a run of
+    /// 11.0.0-alpha.0 to 11.0.0-rc.5 shows. The workspace file has none here.
+    #[test]
+    fn the_overrides_of_the_manifest_are_open_for_pnpm_11_before_its_release() {
+        for set in [
+            r#""pnpm": {"overrides": {"a": "npm:b@1.0.0"}}"#,
+            r#""resolutions": {"a": "npm:b@1.0.0"}"#,
+        ] {
+            for (version, want) in [
+                ("10.34.10", "b"),
+                ("11.0.0-alpha.0", "a ?"),
+                ("11.0.0-alpha.16", "a ?"),
+                ("11.0.0-beta.0", "a ?"),
+                ("11.0.0-rc.5", "a ?"),
+                ("11.0.0", "a"),
+            ] {
+                let top = format!(r#"{{"packageManager": "pnpm@{version}", {set}}}"#);
+                let files = [
+                    ("package.json", top.as_str()),
+                    ("pnpm-workspace.yaml", "packages: ['m']\n"),
+                    ("m/package.json", r#"{"dependencies": {"a": "1.0.0"}}"#),
+                ];
+                let row = named_row(&files, "m/package.json", "a");
+                assert_eq!(row, want, "{version} {set}");
+            }
+        }
+    }
+
     /// Two overrides that do not agree.
     #[test]
     fn two_overrides_of_one_package_are_not_certain() {

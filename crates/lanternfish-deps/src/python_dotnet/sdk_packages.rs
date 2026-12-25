@@ -150,10 +150,12 @@ impl Known {
             self.fewer.insert(kind.to_string());
         }
         if adds && kind == KNOWN_FRAMEWORK {
-            let of_sdk = |name: &str| {
-                let name = name.trim().to_ascii_lowercase();
-                name.starts_with("microsoft.") && name.ends_with(".app.ref")
-            };
+            const OF_SDK: [&str; 3] = [
+                "Microsoft.NETCore.App.Ref",
+                "Microsoft.AspNetCore.App.Ref",
+                "Microsoft.WindowsDesktop.App.Ref",
+            ];
+            let of_sdk = |name: &str| OF_SDK.iter().any(|n| n.eq_ignore_ascii_case(name.trim()));
             self.framework |= item_meta(doc, it, "targetingpackname").is_some_and(|n| !of_sdk(n));
         }
     }
