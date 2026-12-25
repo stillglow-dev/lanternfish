@@ -7,6 +7,8 @@ use crate::facts::{FactsInput, ModuleFacts, Role, Slot, resolve_corpus, select_a
 use crate::model::SnapshotId;
 use crate::parser::{FileKind, Limits, SourceFile};
 
+mod merged;
+
 type Files<'f> = Vec<(&'f str, String)>;
 
 /// The certain version of `name` in the script or POM `path`, by the rows.

@@ -1010,6 +1010,19 @@ impl<'a> MavenCorpus<'a> {
         Some((g, a, v))
     }
 
+    /// The first POM of the snapshot `si` that is `g:a` at exactly `v`.
+    fn local_pom(&self, si: usize, g: &str, a: &str, v: &str) -> Option<PomRef> {
+        let all = self.by_ga.get(&(g.to_string(), a.to_string()))?;
+        // They are in the order of the snapshots.
+        let from = all.partition_point(|(s, _, _)| *s < si);
+        let mut own = all.iter().skip(from).take_while(|(s, _, _)| *s == si);
+        let found = own.find(|(_, _, has)| {
+            crate::work::step(1);
+            has.as_deref() == Some(v)
+        });
+        found.map(|(s, p, _)| (*s, *p))
+    }
+
     /// Snapshots other than `not_si` that publish `g:a` at exactly `v`,
     /// sorted by `(repo, ref)`, one POM per snapshot, at most
     /// [`MAX_PUBLISHERS`] (hidden ones included: [`MAX_TIES`] applies per
@@ -1089,7 +1102,8 @@ impl<'a> MavenCorpus<'a> {
             under: None,
             notes: Vec::new(),
         });
-        b.expand(0, r, None, Vec::new(), Vec::new(), 0, &mut Vec::new());
+        let none = (Vec::new(), Vec::new(), None);
+        b.expand(0, r, None, none, 0, &mut Vec::new());
         Some(b.facts())
     }
 }
@@ -1164,6 +1178,8 @@ struct Unit {
     import_hops: Vec<Hop>,
     /// The module itself (profiles and own deps apply).
     is_module: bool,
+    /// Why it need not count: a profile imports it or another version of it.
+    gate: Option<String>,
 }
 
 /// Managed (and plugin-managed) candidates by (namespace, name, management
@@ -1182,6 +1198,90 @@ struct Vague {
 /// Most entries with a name that is not known that are compared with the
 /// others. With more, no other is certain.
 const MAX_VAGUE: usize = 32;
+
+/// Name and variant of an entry.
+type Named = (String, String);
+
+/// The entries of one name in the POMs of a chain, which are added the
+/// nearest first. Maven merges the entries of a parent and a child as they
+/// are written, and of two for one name the last counts, which can be that of
+/// the parent.
+#[derive(Default)]
+struct Twice {
+    seen: HashMap<Named, Written>,
+    /// As they are written: what a nearer POM has replaces the same further
+    /// up.
+    settled: HashSet<Named>,
+    /// Those of the POM that is read now.
+    own: Vec<Named>,
+}
+
+/// The entries of one name.
+struct Written {
+    /// How the first one is written, and its version.
+    name: String,
+    version: Option<String>,
+    /// Another one is written in another way.
+    names: bool,
+    /// Another one has another version.
+    versions: bool,
+    /// The sources of all.
+    seqs: Vec<u32>,
+}
+
+impl Twice {
+    /// `gated`: it is in a profile that can be active.
+    fn add(&mut self, name: String, e: &Entry, seq: u32, gated: bool) {
+        let raw = (e.raw_name(), e.variant());
+        if self.settled.contains(&raw) {
+            return;
+        }
+        let of = self.seen.entry((name, raw.1.clone()));
+        let of = of.or_insert_with(|| Written {
+            name: raw.0.clone(),
+            version: e.version.clone(),
+            names: false,
+            versions: false,
+            seqs: Vec::new(),
+        });
+        of.names |= of.name != raw.0;
+        of.versions |= of.version != e.version;
+        if of.seqs.last() != Some(&seq) {
+            of.seqs.push(seq);
+        }
+        if !gated {
+            self.own.push(raw);
+        }
+    }
+
+    fn end_of_pom(&mut self) {
+        self.settled.extend(self.own.drain(..));
+    }
+
+    /// The names that are written in two ways, with other versions, and the
+    /// sources of their entries.
+    fn clashes(self) -> impl Iterator<Item = (Named, Vec<u32>)> {
+        let all = self.seen.into_iter().filter(|(_, x)| x.names && x.versions);
+        all.map(|(name, x)| (name, x.seqs))
+    }
+}
+
+/// The entries `of` the POM `p` and of its profiles that can be active, and
+/// whether each is of a profile.
+fn with_profiles<'p>(
+    p: &'p Pom,
+    of: impl Fn(&'p Section) -> &'p [Entry] + Copy + 'p,
+) -> impl Iterator<Item = (&'p Entry, bool)> {
+    let more = p.profiles.iter().filter(|(_, _, s)| s.activation);
+    let more = more.flat_map(move |(_, _, s)| of(s).iter().map(|e| (e, true)));
+    of(&p.main).iter().map(|e| (e, false)).chain(more)
+}
+
+/// Whether a property is in the name of `e`.
+fn is_computed(e: &Entry) -> bool {
+    let of = [&e.group, &e.artifact].into_iter().flatten();
+    of.into_iter().any(|s| s.contains("${"))
+}
 
 struct Builder<'c, 'a> {
     c: &'c MavenCorpus<'a>,
@@ -1320,20 +1420,22 @@ impl Builder<'_, '_> {
     /// Resolve the chain starting at `start` (whose source `start_seq`
     /// already exists), then its imports, recursively. `ancestry` holds the
     /// `(snapshot, pom)`s of every enclosing unit, for cross-repo cycles.
-    #[allow(clippy::too_many_arguments)]
+    /// `at`: the unit's `under`, `import_hops` and `gate`. Whether all of it
+    /// was read, as far as every principal sees it: what is not can manage
+    /// what a later import does.
     fn expand(
         &mut self,
         start_seq: u32,
         start: PomRef,
         tag: Option<(u32, u32)>,
-        under: Vec<(u32, u32)>,
-        import_hops: Vec<Hop>,
+        at: (Vec<(u32, u32)>, Vec<Hop>, Option<String>),
         depth: usize,
         ancestry: &mut Vec<PomRef>,
-    ) {
+    ) -> bool {
+        let (under, import_hops, gate) = at;
         if depth > self.c.limits.max_indirection {
             self.reasons.insert("bom_depth_cap".into());
-            return;
+            return false;
         }
         ancestry.push(start);
         let paths = self.chain_paths(start_seq, start, tag, &under, ancestry);
@@ -1344,6 +1446,7 @@ impl Builder<'_, '_> {
             paths: paths.clone(),
             import_hops: import_hops.clone(),
             is_module,
+            gate: gate.clone(),
         });
 
         // Imports per path, ordered by (link depth, link seq, import index).
@@ -1357,6 +1460,7 @@ impl Builder<'_, '_> {
             Vec<(u32, u32)>,
             Cite,
             PomRef,
+            Option<String>,
         );
         let mut descs: Vec<Desc> = Vec::new();
         for path in &paths {
@@ -1365,12 +1469,18 @@ impl Builder<'_, '_> {
             // nearest link's import of a BOM discards farther ones. Paths
             // share their prefixes, so a link's nearer links are the same on
             // every path that holds it.
-            let mut path_descs: Vec<(Desc, String)> = Vec::new();
+            let mut path_descs: Vec<(Desc, String, bool)> = Vec::new();
             for (d, link) in path.links.iter().enumerate() {
                 let Some(p) = self.c.pom(link.pom) else {
                     continue;
                 };
-                for (k, e) in p.main.managed.iter().enumerate() {
+                // What a profile imports that can be active comes behind the
+                // imports of its POM.
+                let main = p.main.managed.iter().map(|e| (e, None));
+                let more = p.profiles.iter().filter(|(_, _, s)| s.activation);
+                let more = more.flat_map(|(id, _, s)| s.managed.iter().map(move |e| (e, Some(id))));
+                for (k, (e, profile)) in main.chain(more).enumerate() {
+                    crate::work::step(1);
                     let Some(si) = e.scope.as_deref() else {
                         continue;
                     };
@@ -1388,6 +1498,10 @@ impl Builder<'_, '_> {
                         .as_deref()
                         .map(|v| self.interp(v, path, d, start, &[]))
                         .unwrap_or_default();
+                    let parts = [&si, &gi, &ai, &vi].into_iter();
+                    let part = parts.flat_map(|i| &i.dependent).next().cloned();
+                    let by = profile.cloned().or(part);
+                    let by = by.map(|id| by_profile(&id));
                     let mut need: BTreeSet<(u32, u32)> = BTreeSet::new();
                     need.extend(si.consulted.iter().copied());
                     need.extend(gi.consulted.iter().copied());
@@ -1422,18 +1536,49 @@ impl Builder<'_, '_> {
                     path_descs.push((
                         (
                             d, link.seq, k, gi.value, ai.value, vi.value, full_under, cite,
-                            link.pom,
+                            link.pom, by,
                         ),
                         key,
+                        profile.is_some(),
                     ));
                 }
             }
-            path_descs.sort_by_key(|(x, _)| (x.0, x.1, x.2));
-            let mut keys: HashSet<String> = HashSet::new();
-            for (x, key) in path_descs {
-                if keys.insert(key) {
-                    descs.push(x);
+            path_descs.sort_by_key(|(x, _, _)| (x.0, x.1, x.2));
+            // An import in a profile replaces that of the same BOM in its POM
+            // and further up, when it is active: both count then. One of each
+            // of two versions is enough.
+            let mut nearer: HashMap<String, Vec<Desc>> = HashMap::new();
+            for (x, key, _) in path_descs.iter().filter(|(_, _, p)| *p) {
+                let all = nearer.entry(key.clone()).or_default();
+                if all.len() < 2 && all.iter().all(|y| y.5 != x.5) {
+                    all.push(x.clone());
                 }
+            }
+            let mut keys: HashSet<String> = HashSet::new();
+            let mut gated: HashSet<(String, String)> = HashSet::new();
+            for (mut x, key, profile) in path_descs {
+                if profile {
+                    // One that replaces another is behind that.
+                    if !keys.contains(&key) && gated.insert((key, x.5.clone())) {
+                        descs.push(x);
+                    }
+                    continue;
+                }
+                if !keys.insert(key.clone()) {
+                    continue;
+                }
+                let other = nearer.get(&key).into_iter().flatten();
+                let other = other.filter(|y| y.0 <= x.0 && y.5 != x.5);
+                let other: Vec<Desc> = other.cloned().collect();
+                if let Some(y) = other.first().filter(|_| x.9.is_none()) {
+                    x.9 = y.9.clone();
+                }
+                let (d, k) = (x.0, x.2);
+                descs.push(x);
+                descs.extend(other.into_iter().filter(|y| y.0 == d).map(|mut y| {
+                    y.2 = k;
+                    y
+                }));
             }
         }
         descs.sort_by_key(|x| (x.0, x.1, x.2));
@@ -1442,7 +1587,11 @@ impl Builder<'_, '_> {
         // Owners whose budget ran out in this unit: one sentinel each (it
         // blocks, so later imports of that owner are shadowed anyway).
         let mut spent: HashSet<Option<(u32, u32)>> = HashSet::new();
-        for (_, lseq, k, g, a, v, bunder, cite, importer) in descs {
+        let local = |p: &ChainPath| p.links.iter().all(|l| l.tag.is_none());
+        let mut whole = !paths.iter().any(|p| local(p) && p.end == End::Capped);
+        for (_, lseq, k, g, a, v, bunder, cite, importer, by) in descs {
+            let cut = || (!whole).then(|| "not_read_in_full".to_string());
+            let by = gate.clone().or(by).or_else(cut);
             if !seen.insert((lseq, k, bunder.clone(), g.clone(), a.clone(), v.clone())) {
                 continue;
             }
@@ -1473,13 +1622,7 @@ impl Builder<'_, '_> {
                 format!("{g}:{a}:{v}"),
             ));
             // A BOM in the importer's own snapshot at the requested version.
-            let local = self.c.snap(importer.0).and_then(|s| {
-                s.poms.iter().enumerate().find_map(|(pi, _)| {
-                    let (lg, la, lv) = self.c.local_gav((importer.0, pi))?;
-                    (lg == g && la == a && lv.as_deref() == Some(v.as_str()))
-                        .then_some((importer.0, pi))
-                })
-            });
+            let local = self.c.local_pom(importer.0, &g, &a, &v);
             let notes = |p: Option<&Pom>| -> Vec<String> {
                 if p.is_some_and(Pom::has_profile_content) {
                     vec![format!("profiles_ignored {g}:{a}:{v}")]
@@ -1490,6 +1633,7 @@ impl Builder<'_, '_> {
             if let Some(lr) = local {
                 if ancestry.contains(&lr) {
                     self.reasons.insert("bom_cycle".into());
+                    whole = false;
                     continue;
                 }
                 self.sources.push(Source {
@@ -1505,7 +1649,7 @@ impl Builder<'_, '_> {
                     notes: notes(self.c.pom(lr)),
                 });
                 self.note_input(lr);
-                self.expand(seq, lr, None, bunder, hops, depth + 1, ancestry);
+                whole &= self.expand(seq, lr, None, (bunder, hops, by), depth + 1, ancestry);
                 continue;
             }
             let (pubs, more) = if v.contains("${") || v.is_empty() {
@@ -1548,10 +1692,12 @@ impl Builder<'_, '_> {
                 if let Some(c) = self.cite(pr, self.c.pom(pr).map(|p| p.line)) {
                     h2.push(Hop::new("bom", c));
                 }
-                self.expand(seq, pr, Some((seq, t)), u2, h2, depth + 1, ancestry);
+                let at = (u2, h2, by.clone());
+                self.expand(seq, pr, Some((seq, t)), at, depth + 1, ancestry);
             }
         }
         ancestry.pop();
+        whole
     }
 
     /// Every chain path from `start`, allocating parent sources.
@@ -1943,17 +2089,15 @@ impl Builder<'_, '_> {
                     .iter()
                     .filter_map(|(d, l)| Some((*d, *l, self.c.pom(l.pom)?)))
             };
-            let computed = |e: &Entry| {
-                let of = [&e.group, &e.artifact].into_iter().flatten();
-                of.into_iter().any(|s| s.contains("${"))
-            };
-            if !poms().any(|(_, _, p)| p.main.managed.iter().any(computed)) {
+            let any = |p: &Pom| with_profiles(p, |s| &s.managed).any(|(e, _)| is_computed(e));
+            if !poms().any(|(_, _, p)| any(p)) {
                 continue;
             }
-            type First = (String, Option<String>, Vec<u32>);
-            let mut written: HashMap<(String, String), First> = HashMap::new();
+            // Nothing says how a parent of another repository writes a name.
+            let away = path.end != End::Root || path.links.iter().any(|l| l.tag.is_some());
+            let mut written = Twice::default();
             for (d, link, p) in poms() {
-                for e in &p.main.managed {
+                for (e, gated) in with_profiles(p, |s| &s.managed) {
                     crate::work::step(1);
                     let (Some(g), Some(a), Some(_)) = (&e.group, &e.artifact, &e.version) else {
                         continue;
@@ -1973,16 +2117,17 @@ impl Builder<'_, '_> {
                         });
                         continue;
                     };
-                    let key = (format!("{g}:{a}"), e.variant());
-                    let new = || (e.raw_name(), e.version.clone(), Vec::new());
-                    let first = written.entry(key.clone()).or_insert_with(new);
-                    first.2.push(link.seq);
-                    if first.0 != e.raw_name() && first.1 != e.version {
-                        let (name, variant) = key;
-                        let all = first.2.iter();
-                        clash.extend(all.map(|s| (name.clone(), variant.clone(), *s)));
+                    let name = format!("{g}:{a}");
+                    if away && is_computed(e) {
+                        clash.push((name.clone(), e.variant(), link.seq));
                     }
+                    written.add(name, e, link.seq, gated);
                 }
+                written.end_of_pom();
+            }
+            for ((name, variant), seqs) in written.clashes() {
+                let all = seqs.into_iter();
+                clash.extend(all.map(|s| (name.clone(), variant.clone(), s)));
             }
         }
         for (name, variant, seq) in clash {
@@ -2017,6 +2162,32 @@ impl Builder<'_, '_> {
                 }
             }
         }
+    }
+
+    /// The dependencies that the POMs of the module write in two ways, with
+    /// other versions.
+    fn declared_twice(&self, units: &[Unit]) -> HashSet<Named> {
+        let mut written = Twice::default();
+        let unit = units.iter().find(|u| u.is_module);
+        let Some((unit, path)) = unit.and_then(|u| Some((u, u.paths.first()?))) else {
+            return HashSet::new();
+        };
+        let local = path.links.iter().take_while(|l| l.tag.is_none());
+        let poms: Vec<&Pom> = local.filter_map(|l| self.c.pom(l.pom)).collect();
+        let any = |p: &Pom| with_profiles(p, |s| &s.deps).any(|(e, _)| is_computed(e));
+        if !poms.iter().any(|p| any(p)) {
+            return HashSet::new();
+        }
+        for (d, p) in poms.into_iter().enumerate() {
+            for (e, gated) in with_profiles(p, |s| &s.deps) {
+                crate::work::step(1);
+                if let Some((name, true)) = self.name_of(e, path, d, unit, &[], &[]) {
+                    written.add(name, e, 0, gated);
+                }
+            }
+            written.end_of_pom();
+        }
+        written.clashes().map(|(name, _)| name).collect()
     }
 
     /// Turn an interpolated version into a candidate.
@@ -2193,7 +2364,11 @@ impl Builder<'_, '_> {
                             {
                                 continue;
                             }
-                            let extra: &[Prop] = &sec.properties;
+                            // A child stands above the profile of a parent.
+                            let extra: &[Prop] = match unit.is_module && d == 0 {
+                                true => &sec.properties,
+                                false => &[],
+                            };
                             let scope = match plugin {
                                 true => Scope::BuildPlugin,
                                 false => self.scope_of(e, path, d, unit, extra, &own_l),
@@ -2272,7 +2447,8 @@ impl Builder<'_, '_> {
                                     At::Managed
                                 };
                                 let mut overrides = overrides;
-                                if let Some(why) = gated(at, e).filter(|_| name_ok) {
+                                let why = gated(at, e).or_else(|| unit.gate.clone());
+                                if let Some(why) = why.filter(|_| name_ok) {
                                     depends(&mut cands, &why);
                                     depends_too(&mut overrides, &why, d == 0);
                                 }
@@ -2438,8 +2614,24 @@ impl Builder<'_, '_> {
                 }
             }
         }
+        let twice = self.declared_twice(&units);
+        // The profiles of the module that import a BOM.
+        let of_module = self.c.pom(module);
+        let importing: HashSet<String> = of_module
+            .into_iter()
+            .flat_map(|p| &p.profiles)
+            .filter(|(_, _, s)| {
+                let mut scopes = s.managed.iter().filter_map(|e| e.scope.as_deref());
+                scopes.any(|s| s == "import" || s.contains("${"))
+            })
+            .map(|(id, _, _)| id.clone())
+            .collect();
         let mut facts: Vec<Fact> = Vec::new();
         for ((name, _, cond, _, plugin, variant), (mut f, scoped)) in folded {
+            let is_twice = !plugin && twice.contains(&(name.clone(), variant.clone()));
+            if is_twice {
+                depends(&mut f.candidates, "declared_twice");
+            }
             // A declared version wins for the direct dependency (management
             // applies to versionless and transitive ones). Otherwise the
             // unconditional management, plus the profile's own for a
@@ -2460,6 +2652,16 @@ impl Builder<'_, '_> {
                 }
             }
             f.candidates = overlay(extra, base);
+            if is_twice {
+                depends(&mut f.candidates, "declared_twice");
+            }
+            let profile = cond.as_deref().and_then(|c| c.strip_prefix("profile:"));
+            if let Some(id) = profile.filter(|id| importing.contains(*id)) {
+                let of_bom = f.candidates.iter_mut().filter(|c| c.source == "bom");
+                for c in of_bom {
+                    depends(std::slice::from_mut(c), &by_profile(id));
+                }
+            }
             // A managed `<scope>` applies to a dependency that states none.
             if scoped {
                 for c in &mut f.candidates {
