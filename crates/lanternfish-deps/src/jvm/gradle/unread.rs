@@ -1065,7 +1065,9 @@ impl<'g> Scopes<'g> {
             g.conventions
                 .values()
                 .filter_map(|&c| g.scripts.get(c))
-                .map(|s| dirname(&s.file.path)),
+                .map(|s| s.file.path.as_str())
+                .chain(files.settings_plugins.iter().map(|(path, _)| *path))
+                .map(dirname),
         );
         let unread: BTreeSet<String> = g
             .included

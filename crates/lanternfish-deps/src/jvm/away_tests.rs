@@ -2193,3 +2193,100 @@ fn a_helper_of_a_build_that_is_not_there_is_noted() {
     let own = [("x/settings.gradle", gone[1]), ("x/build.gradle", JAVA)];
     assert!(run("", &both, &own).is_empty());
 }
+
+/// A link that has nothing to do with the logic counts only where a script
+/// makes folders of sources that are not known, not where it reads the usual
+/// ones.
+#[test]
+fn a_script_that_reads_its_sources_is_whole() {
+    let run = |file: &str, script: &str| {
+        let path = format!("buildSrc/{file}");
+        let files = [
+            (path.as_str(), script),
+            ("buildSrc/src/main/java/A.java", PLAIN),
+            ("build.gradle", OWN),
+        ];
+        !notes(&files, &["website/themes/x".to_string()], &[]).is_empty()
+    };
+    for script in [
+        "sourceSets.test.runtimeClasspath",
+        "println sourceSets.main.output.classesDirs.asPath",
+        "println sourceSets['test'].runtimeClasspath",
+        "println project.sourceSets.main.allSource",
+        "println sourceSets.getByName('main').output",
+        "sourceSets { main { java.srcDir 'src/main/gen' } }",
+        "sourceSets { test { java.srcDir 'x' }\nintegrationTest { java.srcDir 'src/it' } }",
+        "sourceSets { create('integrationTest') { java { srcDir 'src/it' } } }",
+        "sourceSets.create('functionalTest')",
+        "sourceSets { named('main') { resources.srcDir 'src/main/x' } }",
+        "sourceSets.all { println it.name }",
+        "sourceSets { }",
+    ] {
+        assert!(!run("build.gradle", script), "{script}");
+    }
+    for script in [
+        "sourceSets { extra }",
+        "sourceSets { main { }\nextra { } }",
+        "sourceSets { create('extra') }",
+        "sourceSets.create('extra')",
+        "sourceSets.register(name)",
+        "sourceSets.extra.output",
+        "sourceSets[n].output",
+        "sourceSets { names.each { create(it) } }",
+        "sourceSets { \"$n\" { } }",
+        "add(sourceSets)",
+        "def s = sourceSets\ns.create('extra')",
+        "sourceSets { test { }\nall { create('extra') } }",
+    ] {
+        assert!(run("build.gradle", script), "{script}");
+    }
+    for script in [
+        "val go = tasks.register<JavaExec>(\"go\") { classpath = sourceSets.test.get().runtimeClasspath }",
+        "tasks.jar { from(sourceSets.main.get().output) }",
+        "tasks.jar { from(sourceSets[\"main\"].output) }",
+        "tasks.jar { from(sourceSets.named(\"main\").map { it.output }) }",
+        "sourceSets { val functionalTest by creating { } }",
+        "val functionalTest by sourceSets.creating",
+    ] {
+        assert!(!run("build.gradle.kts", script), "{script}");
+    }
+    for script in [
+        "sourceSets { val extra by creating { } }",
+        "val extra by sourceSets.creating",
+        "val extra by sourceSets.registering { }",
+    ] {
+        assert!(run("build.gradle.kts", script), "{script}");
+    }
+}
+
+/// A build that has only plugins for settings, which are scripts, is read: it
+/// is no library with something in it that is not known.
+#[test]
+fn a_build_of_settings_plugins_is_read() {
+    let settings = "pluginManagement { includeBuild 'build-logic' }\n";
+    let run = |more: &[(&str, &str)]| {
+        let mut files = vec![
+            ("settings.gradle", settings),
+            ("build.gradle", OWN),
+            ("build-logic/settings.gradle", "includeBuild 'settings'\n"),
+            ("build-logic/build.gradle", MAKES),
+            ("build-logic/src/main/groovy/org.ex.own.gradle", JAVA),
+            ("build-logic/settings/settings.gradle", ""),
+            ("build-logic/settings/build.gradle", MAKES),
+        ];
+        files.extend(more);
+        notes(&files, &[], &[])
+    };
+    let script = "build-logic/settings/src/main/groovy/repositories.settings.gradle";
+    assert!(run(&[(script, "")]).is_empty());
+    let calls = [
+        (script, ""),
+        (
+            "a/build.gradle",
+            "plugins { id 'org.ex.own' }\nHide.on(project)\n",
+        ),
+    ];
+    assert!(run(&calls).is_empty());
+    // Without a script nothing says what it has.
+    assert_eq!(run(&calls[1..]), ["a/build.gradle", "build.gradle"]);
+}

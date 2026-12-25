@@ -180,7 +180,9 @@ use crate::version::{Scheme, Version};
 /// project that a closure is given and hands on. 28 to 35 were given to changes
 /// made beside this one. New in 42: what the .NET SDK adds to a project has a
 /// source of its own, and an imported BOM gives a Maven plugin no version;
-/// and a helper of an included build that is not in the repository is noted.
+/// and a helper of an included build that is not in the repository is noted, but no
+/// link beside logic that only reads its sources, nor what is made with a build
+/// that has settings plugins alone.
 /// 21, 23, 26 to 33, 36 to 38 and 41 are left out: other changes that are not in
 /// here can have them.
 /// Raise it with every change of these rules: only facts of the same version

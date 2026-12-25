@@ -901,7 +901,7 @@ impl<'g> Builds<'g> {
             let makes = kind == Some(ScriptKind::Build)
                 && (in_src(dir) || makes_plugins(&s.facts, &reach.words));
             let said = Said {
-                anywhere: lost || (makes && reach.words.contains("sourceSets")),
+                anywhere: lost || (makes && reach.strange.sets),
                 // Sources of the logic that are not read, even when they are
                 // there.
                 away: makes && reach.strange.sources,

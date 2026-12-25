@@ -428,7 +428,7 @@ impl Layout {
 }
 
 /// Whether `t` is a string without a variable.
-fn is_plain(t: &Tok) -> bool {
+pub(super) fn is_plain(t: &Tok) -> bool {
     t.kind == Kind::Str && !(t.interp && t.text.contains('$'))
 }
 

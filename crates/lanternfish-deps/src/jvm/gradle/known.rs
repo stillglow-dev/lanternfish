@@ -20,6 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
+use super::layout::is_plain;
 use super::rule::{HARMLESS, Of, View, is_configuration, is_keyword};
 use super::{Kind, Tok, gradle_reach, lex, matching};
 use crate::folders::is_in;
@@ -34,6 +35,9 @@ pub(in crate::jvm) struct Strange {
     pub(in crate::jvm) calls: bool,
     /// It names folders of sources that are not those that are read.
     pub(in crate::jvm) sources: bool,
+    /// It can have sources beside `src/main` and those of a test: it makes a
+    /// set of them, or says so in a way that is not read.
+    pub(in crate::jvm) sets: bool,
 }
 
 /// With one of these words a plugin can give its projects functions of any
@@ -356,6 +360,7 @@ pub(in crate::jvm) fn strange(v: &View<'_>, of: Of<'_>) -> Strange {
     let found = names(v, claims, &own, script, 0);
     Strange {
         sources: sources(v),
+        sets: makes_sets(v),
         ..found
     }
 }
@@ -371,6 +376,7 @@ fn names(
         names: true,
         calls: true,
         sources: false,
+        sets: false,
     };
     let mut found = Strange::default();
     // The line of an `import`.
@@ -471,6 +477,7 @@ fn templates(v: &View<'_>, s: &str, own: &HashSet<&str>, script: Script, deep: u
         names: true,
         calls: true,
         sources: false,
+        sets: false,
     };
     let mut found = Strange::default();
     let mut rest = s;
@@ -837,6 +844,97 @@ fn sources(v: &View<'_>) -> bool {
         }
     }
     false
+}
+
+/// Whether the set of sources `name` is that of the logic, or of a test.
+fn is_usual_set(name: &str) -> bool {
+    name == "main" || name.starts_with("test") || name.contains("Test")
+}
+
+/// Whether a script can make a set of sources beside `main` and those of a
+/// test. To read one of these, `sourceSets.test.runtimeClasspath`, makes none.
+fn makes_sets(v: &View<'_>) -> bool {
+    let all = v.toks.iter().enumerate();
+    all.filter(|(_, t)| t.is_id("sourceSets")).any(|(i, _)| {
+        step(1);
+        let k = i + 1;
+        if v.p(k, '{') {
+            let end = v.pair(k).unwrap_or(v.toks.len());
+            return !has_usual_sets(v, k + 1, end);
+        }
+        if v.p(k, '[') {
+            let name = v.toks.get(k + 1).filter(|_| v.p(k + 2, ']'));
+            return !name.is_some_and(|t| is_plain(t) && is_usual_set(&t.text));
+        }
+        // `checkstyle { sourceSets = [sourceSets.main] }`.
+        let given = v.p(k, '=') && !v.p(k + 1, '=');
+        !given && !(v.p(k, '.') && is_usual(v, k + 1))
+    })
+}
+
+/// Whether each statement between `k` and `end`, in `sourceSets { }`, is
+/// about a set that is a usual one.
+fn has_usual_sets(v: &View<'_>, mut k: usize, end: usize) -> bool {
+    while k < end {
+        step(1);
+        if v.p(k, ';') {
+            k += 1;
+            continue;
+        }
+        if !is_usual(v, k) {
+            return false;
+        }
+        // The rest of the statement: to its block, or to the end of the line.
+        let line = v.toks.get(k).map(|t| t.line);
+        while k < end && v.toks.get(k).map(|t| t.line) == line && !v.p(k, ';') {
+            step(1);
+            let block = v.p(k, '{');
+            if block || v.p(k, '(') || v.p(k, '[') {
+                k = v.pair(k).filter(|&c| c > k).unwrap_or(end);
+            }
+            k += 1;
+            if block {
+                break;
+            }
+        }
+    }
+    true
+}
+
+/// Whether what starts at `k`, behind `sourceSets.` or in its block, is about
+/// a set that is a usual one.
+fn is_usual(v: &View<'_>, k: usize) -> bool {
+    const MAKES: &[&str] = &["create", "maybeCreate", "register"];
+    const FINDS: &[&str] = &["findByName", "getAt", "getByName", "named"];
+    const BY: &[&str] = &["creating", "existing", "getting", "registering"];
+    const EACH: &[&str] = &["all", "configureEach", "each", "forEach"];
+    let Some(t) = v.toks.get(k) else { return false };
+    let is = |all: &[&str]| t.kind == Kind::Ident && all.contains(&t.text.as_str());
+    // `val x by creating`, `val x by sourceSets.creating`.
+    if v.id(k, "val") && v.id(k + 2, "by") {
+        return v.toks.get(k + 1).is_some_and(|t| is_usual_set(&t.text));
+    }
+    if is(BY) {
+        let name = k.checked_sub(4).filter(|&n| v.id(n + 1, "by"));
+        return name.is_some_and(|n| is_usual_set(&v.toks[n].text));
+    }
+    if is(MAKES) || is(FINDS) {
+        // `named("main")`, `create 'x'`, `create<T>("x")`.
+        let from = call(v, k).unwrap_or(k) + 1;
+        let whole = !v.p(from + 1, '+') && !v.p(from + 1, '.');
+        let name = v.toks.get(from).filter(|_| whole);
+        return name.is_some_and(|t| is_plain(t) && is_usual_set(&t.text));
+    }
+    if is(EACH) {
+        let end = call(v, k).and_then(|o| v.pair(o));
+        let of = end.and_then(|end| v.toks.get(k..end));
+        return of.is_some_and(|of| {
+            step(of.len());
+            let mut makes = MAKES.iter().chain(BY);
+            !makes.any(|w| of.iter().any(|t| t.is_id(w)))
+        });
+    }
+    (t.kind == Kind::Ident || is_plain(t)) && is_usual_set(&t.text)
 }
 
 /// Whether the folders that are named at `i` are others than `src/main`, or
