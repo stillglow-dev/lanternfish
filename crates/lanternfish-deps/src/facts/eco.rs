@@ -27,7 +27,10 @@ use crate::model::{
     DepSource, Dependency, Diagnostic, Ecosystem, Module, Resolution, SnapshotId, unknown_lock,
 };
 use crate::parser::{FileKind, NeverIndexContent, ParseOutput, SourceFile};
-use crate::python_dotnet::{LEFT_OUT_BY_MARKER, has_place, is_left_out, left_out_reason};
+use crate::python_dotnet::{
+    LEFT_OUT_BY_MARKER, has_place, has_row_per_scope, is_left_out, is_one_of, left_out_reason,
+    locked_reason, without_doubt,
+};
 use crate::version::{Version, is_wanted, parse_range};
 
 /// The ecosystems this pass covers.
@@ -2380,9 +2383,10 @@ fn module_facts(
         let mut build: Option<(DeclValue, &str, Vec<Hop>, u32)> = None;
         match pick {
             Pick::One(i) => {
-                used[i] = true;
                 let l = locks[i];
-                let lv = lockv[i].clone();
+                used[i] |= !apart(l, d);
+                // What asks for it is there, and so is this.
+                let lv = without_doubt(&lockv[i]).to_string();
                 if self_v.contains(&lv) {
                     notes.insert("lock_self_resolves_to_entry".into());
                 }
@@ -2402,17 +2406,7 @@ fn module_facts(
                 {
                     notes.insert("lock_from_compiled_requirements".into());
                 }
-                build = Some((
-                    DeclValue {
-                        value: Some(lv),
-                        kind: ValueKind::Exact,
-                        reason: None,
-                        notes: Vec::new(),
-                    },
-                    "lockfile",
-                    bh,
-                    SEQ_LOCK,
-                ));
+                build = Some((locked_value(lv), "lockfile", bh, SEQ_LOCK));
             }
             Pick::Many(is) => {
                 // Several locked versions fit (uv / poetry marker forks, a
@@ -2421,9 +2415,10 @@ fn module_facts(
                 let mut vs: Vec<String> = Vec::new();
                 let mut bh = hops.clone();
                 for &i in &is {
-                    used[i] = true;
                     let l = locks[i];
-                    vs.push(lockv[i].clone());
+                    used[i] |= !apart(l, d);
+                    let of = without_doubt(&lockv[i]).split(" || ");
+                    vs.extend(of.map(str::to_string));
                     bh.push(Hop::new("lock", cite(&l.provenance)));
                 }
                 vs.sort();
@@ -2588,12 +2583,7 @@ fn module_facts(
         let bv = match lv.is_empty() {
             // A project that is built with this one.
             true => unresolved("lock_without_version", ""),
-            false => DeclValue {
-                value: Some(lv),
-                kind: ValueKind::Exact,
-                reason: None,
-                notes: Vec::new(),
-            },
+            false => locked_value(lv),
         };
         let declared_elsewhere = decls.iter().any(|d| d.coordinate.name == l.coordinate.name);
         let mut notes = BTreeSet::new();
@@ -2727,6 +2717,34 @@ enum Pick {
     Many(Vec<usize>),
 }
 
+/// The value of an entry of a lockfile.
+fn locked_value(version: String) -> DeclValue {
+    if let Some(why) = locked_reason(&version) {
+        return unresolved(why, &version);
+    }
+    let kind = match is_one_of(&version) {
+        true => ValueKind::Range,
+        false => ValueKind::Exact,
+    };
+    DeclValue {
+        value: Some(version),
+        kind,
+        reason: None,
+        notes: Vec::new(),
+    }
+}
+
+/// Whether the locked row `l` is there for another scope than `d` asks in: it
+/// says something of its own then.
+fn apart(l: &Dependency, d: &Dependency) -> bool {
+    use crate::model::Scope;
+    let kind = |s: Scope| match s {
+        Scope::Compile => Scope::Runtime,
+        s => s,
+    };
+    has_row_per_scope(l) && kind(l.scope) != kind(d.scope)
+}
+
 /// Which unused lock rows of the same name belong to declaration `d`.
 fn pick_lock(
     e: Ecosystem,
@@ -2755,12 +2773,32 @@ fn pick_lock(
             // one that is installed, also beside one that fits.
             let placed = |i: usize| e == Ecosystem::Pypi && has_place(&lockv[i]);
             let fit = |c| matches!(c, Some(CheckKind::Agree | CheckKind::LockWithinRange));
-            let fits = match checks.iter().any(|(_, c)| fit(*c)) {
-                true => with(&|i, c| fit(c) || placed(i)),
-                // None is certain to fit: each that could not be compared
-                // may be the one.
-                false => with(&|_, c| c.is_none()),
+            let among = |own: bool| {
+                let here = |i: usize| {
+                    !(own && apart(locks[i], d))
+                        && !(e == Ecosystem::Pypi
+                            && locked_reason(&lockv[i]) == Some(LEFT_OUT_BY_MARKER))
+                };
+                match checks.iter().any(|(i, c)| here(*i) && fit(*c)) {
+                    true => with(&|i, c| here(i) && (fit(c) || placed(i))),
+                    // None is certain to fit: each that could not be compared
+                    // may be the one.
+                    false => with(&|i, c| here(i) && c.is_none()),
+                }
             };
+            // Each version that is there in the scope of `d`, for some version
+            // of Python, may be the one; without any, those of other scopes.
+            let mut fits = among(true);
+            if fits.is_empty() {
+                fits = among(false);
+            }
+            if cands.iter().any(|i| has_row_per_scope(locks[*i])) {
+                return match fits.as_slice() {
+                    [] => Pick::One(cands[0]),
+                    [i] => Pick::One(*i),
+                    _ => Pick::Many(fits),
+                };
+            }
             let same_scope: Vec<usize> = fits
                 .iter()
                 .copied()
@@ -2774,9 +2812,8 @@ fn pick_lock(
                     Pick::One(cands[0])
                 }
                 (_, _) => {
-                    let mut v = fits;
-                    v.sort_unstable();
-                    Pick::Many(v)
+                    fits.sort_unstable();
+                    Pick::Many(fits)
                 }
             }
         }

@@ -5,7 +5,8 @@
 //! ">=3.11"` is installed by no tool: uv, Poetry and pip drop it. Only what a
 //! marker says of the version of Python is looked at. The rest of it (the
 //! platform, an extra) counts as true, and so does what is not understood, so
-//! that the answer is "left out" only when it is certain.
+//! that the answer is "left out" only when it is certain. A lockfile needs the
+//! rest too: [`crate::python_env`] looks at all of a marker.
 
 use std::collections::HashMap;
 
@@ -95,13 +96,13 @@ impl Pythons {
 
 /// A version of Python.
 #[derive(Debug)]
-struct Python {
+pub(crate) struct Python {
     minor: Version,
     full: Version,
 }
 
 impl Python {
-    fn read((major, minor, patch): (u32, u32, u32)) -> Option<Python> {
+    pub(crate) fn read((major, minor, patch): (u32, u32, u32)) -> Option<Python> {
         let version = |text: String| Version::parse(Ecosystem::Pypi, &text);
         Some(Python {
             minor: version(format!("{major}.{minor}"))?,
@@ -109,8 +110,13 @@ impl Python {
         })
     }
 
-    fn is_in(&self, range: &Range) -> bool {
+    pub(crate) fn is_in(&self, range: &Range) -> bool {
         range.admits(&self.full) != Some(false)
+    }
+
+    /// Whether `range` has it, or with `full` not set its minor version.
+    pub(crate) fn meets(&self, full: bool, range: &Range) -> Option<bool> {
+        range.admits(if full { &self.full } else { &self.minor })
     }
 }
 
@@ -120,7 +126,7 @@ fn ends(major: u32, minor: u32) -> [(u32, u32, u32); 2] {
 }
 
 /// Versions of Python that real projects tell apart.
-fn usual() -> impl Iterator<Item = (u32, u32, u32)> {
+pub(crate) fn usual() -> impl Iterator<Item = (u32, u32, u32)> {
     let three = (0..=LAST_MINOR).map(|m| (3, m));
     let all = [(2, 6), (2, 7)].into_iter().chain(three).chain([(4, 0)]);
     all.flat_map(|(major, minor)| ends(major, minor))
@@ -128,7 +134,7 @@ fn usual() -> impl Iterator<Item = (u32, u32, u32)> {
 
 /// The versions that `text` names, and those beside them. With [`usual`] one of
 /// them is in every set that `text` can describe, when that is not empty.
-fn named(text: &str) -> impl Iterator<Item = (u32, u32, u32)> {
+pub(crate) fn named(text: &str) -> impl Iterator<Item = (u32, u32, u32)> {
     let words = text.split(|c: char| !(c.is_ascii_digit() || c == '.'));
     words.flat_map(|word| {
         let mut n = word.split('.').map(|n| n.parse::<u32>().ok());
@@ -148,23 +154,85 @@ fn named(text: &str) -> impl Iterator<Item = (u32, u32, u32)> {
     })
 }
 
-/// What a marker says of the version of Python.
+/// What a marker says.
 #[derive(Debug, PartialEq)]
-enum Marker {
+pub(crate) enum Marker {
     All(Vec<Marker>),
     Any(Vec<Marker>),
     /// `python_version`, or with `true` `python_full_version`.
     Python(bool, Range),
+    /// Of the platform or the implementation of Python.
+    Place(Key, Test, String),
+    /// That this extra is asked for, or with `false` that it is not.
+    Extra(bool, String),
     /// Of something else, or not understood.
     Other,
 }
 
+/// What of a platform, or of an implementation of Python, a marker names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Key {
+    Sys,
+    System,
+    Os,
+    Machine,
+    Implementation,
+    ImplementationName,
+}
+
+/// How a marker compares a value with its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Test {
+    Is,
+    IsNot,
+    /// The text has the value in it.
+    In,
+    NotIn,
+    /// The value has the text in it.
+    Has,
+    HasNot,
+}
+
+impl Key {
+    fn read(name: &str) -> Option<Key> {
+        Some(match name {
+            "sys_platform" | "sys.platform" => Key::Sys,
+            "platform_system" => Key::System,
+            "os_name" | "os.name" => Key::Os,
+            "platform_machine" | "platform.machine" => Key::Machine,
+            "platform_python_implementation"
+            | "platform.python_implementation"
+            | "python_implementation" => Key::Implementation,
+            "implementation_name" => Key::ImplementationName,
+            _ => return None,
+        })
+    }
+}
+
 impl Marker {
+    /// A comparison of texts.
+    fn of_text(name: &str, op: &str, value: &str) -> Marker {
+        let test = match op {
+            "==" | "===" => Test::Is,
+            "!=" => Test::IsNot,
+            "in" => Test::In,
+            "not" => Test::NotIn,
+            _ => return Marker::Other,
+        };
+        match (Key::read(name), test) {
+            (Some(key), _) => Marker::Place(key, test, value.to_string()),
+            (None, Test::Is | Test::IsNot) if name == "extra" => {
+                Marker::Extra(test == Test::Is, value.to_string())
+            }
+            _ => Marker::Other,
+        }
+    }
+
     fn is_of_python(&self) -> bool {
         match self {
             Marker::All(of) | Marker::Any(of) => of.iter().any(Marker::is_of_python),
             Marker::Python(..) => true,
-            Marker::Other => false,
+            Marker::Place(..) | Marker::Extra(..) | Marker::Other => false,
         }
     }
 
@@ -172,10 +240,8 @@ impl Marker {
         match self {
             Marker::All(of) => of.iter().all(|m| m.may_hold(v)),
             Marker::Any(of) => of.iter().any(|m| m.may_hold(v)),
-            Marker::Python(is_full, range) => {
-                range.admits(if *is_full { &v.full } else { &v.minor }) != Some(false)
-            }
-            Marker::Other => true,
+            Marker::Python(full, range) => v.meets(*full, range) != Some(false),
+            Marker::Place(..) | Marker::Extra(..) | Marker::Other => true,
         }
     }
 }
@@ -187,12 +253,12 @@ enum Side<'t> {
     Name(&'t str),
 }
 
-struct Reader<'t> {
+pub(crate) struct Reader<'t> {
     rest: &'t str,
 }
 
 impl<'t> Reader<'t> {
-    fn read(text: &'t str) -> Option<Marker> {
+    pub(crate) fn read(text: &'t str) -> Option<Marker> {
         let mut r = Reader { rest: text };
         let all = r.any(0)?;
         r.rest.trim().is_empty().then_some(all)
@@ -241,6 +307,11 @@ impl<'t> Reader<'t> {
         let right = self.side()?;
         let (name, op, value) = match (left, right) {
             (Side::Name(n), Side::Text(v)) => (n, op, v),
+            (Side::Text(v), Side::Name(n)) if matches!(op, "in" | "not") => {
+                let test = if op == "in" { Test::Has } else { Test::HasNot };
+                let place = Key::read(n).map(|key| Marker::Place(key, test, v.to_string()));
+                return Some(place.unwrap_or(Marker::Other));
+            }
             (Side::Text(v), Side::Name(n)) => {
                 let turned = match op {
                     "<" => ">",
@@ -257,7 +328,7 @@ impl<'t> Reader<'t> {
         let full = match name {
             "python_version" => false,
             "python_full_version" => true,
-            _ => return Some(Marker::Other),
+            _ => return Some(Marker::of_text(name, op, value)),
         };
         // `in` compares texts.
         let range = match op {

@@ -34,16 +34,16 @@
 //!
 //! ## Lockfile scopes
 //!
-//! A locked package takes the scope of the module's matching declared
-//! dependency, but for a build requirement: no lockfile is for the environment
-//! of the build. A transitive-only package takes the best scope that reaches it
-//! from the declared roots (or, in `uv.lock`, from the project's own entry),
-//! with `compile` downgraded to `runtime`; anything unreachable is `dev`.
-//! What another package needs at run time is `runtime` whatever the module
-//! declares it for, and what only the other members of a uv workspace need has
-//! the scope that they need it in. Each version of a package has a scope of its
-//! own: the one that a `uv.lock` names, that of the groups of an entry in a
-//! `poetry.lock`, or, in an older one, of the requirements whose bound has it.
+//! An entry of a `uv.lock` or `poetry.lock` has a row for each scope that needs
+//! it on some version of Python and platform of the project
+//! (`python_scopes`): what the project, its extras and its groups ask for, each
+//! with all that comes along. What the project itself needs to run is `compile`
+//! and what comes along with that `runtime`; what only the other members of a uv
+//! workspace need has the scope that they need it in. The entry of the project
+//! in a `uv.lock` says what it asks for; for a `poetry.lock`, and for what that
+//! entry lacks, the manifests do. A build has an environment of its own, which
+//! no lockfile is for. An entry that nothing known needs is `dev`, and one that
+//! is needed on no version of Python and platform says that it is not installed.
 //!
 //! ## NuGet modules
 //!
@@ -66,7 +66,7 @@
 //! does not publish. A versionless `PackageReference` takes its version from the
 //! central `PackageVersion` (`source = central-package`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::globs::{MAX_STEPS, Selection, Work, part_matches, parts};
 use crate::members::{Members, Syntax, Workspace};
@@ -79,8 +79,12 @@ use crate::parser::{
     EcosystemParser, FileKind, FileRequest, Limits, ParseInput, ParseOutput, ParserGroup,
     SourceFile, basename, classify_role, dirname, ups,
 };
+use crate::python_env::{Conditions, Envs};
 use crate::python_marker::Pythons;
-use crate::version::{Range, Version, parse_range};
+use crate::python_scopes::{
+    Entry, Groups, MAIN, Need, Start, Use, conflict_item, group_scope, uses,
+};
+use crate::version::parse_range;
 use crate::work::step;
 
 /// Python + NuGet extractor.
@@ -199,7 +203,7 @@ type DepKey = (
     String,
     Option<u32>,
     Option<String>,
-    Option<String>,
+    Option<(Scope, String)>,
 );
 type DiagKey = (String, Option<u32>, DiagCode, String);
 
@@ -293,9 +297,14 @@ impl<'l> Out<'l> {
                 (None, Resolution::InternalResolved { .. }) => Some(d.raw_name.clone()),
                 (None, _) => None,
             },
-            // The raw name of a build requirement has its extras.
-            (d.coordinate.ecosystem == Ecosystem::Pypi && d.scope == Scope::Build)
-                .then(|| d.raw_name.clone()),
+            // The raw name of a build requirement has its extras, and an entry
+            // of a lockfile has a row for each scope.
+            match d.scope {
+                _ if d.coordinate.ecosystem != Ecosystem::Pypi => None,
+                Scope::Build => Some((Scope::Build, d.raw_name.clone())),
+                scope if has_row_per_scope(&d) => Some((scope, String::new())),
+                _ => None,
+            },
         );
         if let Some(&i) = self.deps.get(&key) {
             if let Some(cur) = self.o.dependencies.get_mut(i) {
@@ -594,6 +603,9 @@ struct RawDep {
     /// Python that the project leaves out, or [`NOT_IN_PROJECT`].
     left_out: Option<String>,
     marker: Option<String>,
+    /// Poetry: what an entry is limited to, as a marker and as a range of
+    /// versions of Python; `marker` is the first of these.
+    limits: Option<(Option<String>, Option<String>)>,
     /// The group of `[project]` ([`MAIN`]), `[dependency-groups]` or Poetry
     /// that it is written in: both have a say in what is in one of them.
     group: Option<String>,
@@ -619,6 +631,7 @@ impl RawDep {
             held: false,
             left_out: None,
             marker: None,
+            limits: None,
             group: None,
             scope,
             line,
@@ -705,6 +718,7 @@ impl RawDep {
             held: false,
             left_out: None,
             marker: r.marker,
+            limits: None,
             group: None,
             scope,
             line,
@@ -754,20 +768,56 @@ pub(crate) fn is_left_out(constraint: &str) -> bool {
     constraint.ends_with(NOT_IN_PROJECT) || !has_place(constraint) && constraint.contains("; ")
 }
 
+/// Stands after the version of an entry of a lockfile that no version of Python
+/// and no platform of the project gets.
+const NOWHERE: &str = "not installed";
+
+/// Stands after the version of an entry of an older `poetry.lock` that may be
+/// there or not: the lockfile does not say. Of several that may be there each
+/// has all of the versions (`1.0 || 2.0`).
+const PERHAPS: &str = "or none";
+
+/// The reason of a version that is [`PERHAPS`] there.
+pub(crate) const NOT_SAID: &str = "locked_version_not_said";
+
+/// Why a locked version has no certain value.
+pub(crate) fn locked_reason(version: &str) -> Option<&'static str> {
+    let is = |what: &str| {
+        version
+            .strip_suffix(what)
+            .is_some_and(|v| v.ends_with("; "))
+    };
+    if is(NOWHERE) {
+        return Some(LEFT_OUT_BY_MARKER);
+    }
+    is(PERHAPS).then_some(NOT_SAID)
+}
+
+/// The version of an entry that is [`PERHAPS`] there.
+pub(crate) fn without_doubt(version: &str) -> &str {
+    let version_of = version.strip_suffix(PERHAPS);
+    version_of
+        .and_then(|v| v.strip_suffix("; "))
+        .unwrap_or(version)
+}
+
+/// Whether a locked version is one of several, of which one is there.
+pub(crate) fn is_one_of(version: &str) -> bool {
+    version.contains(" || ")
+}
+
+/// Whether the row is one of a `uv.lock` or `poetry.lock`, which has one for
+/// each scope that an entry is there for.
+pub(crate) fn has_row_per_scope(d: &Dependency) -> bool {
+    d.source == DepSource::Locked
+        && matches!(basename(&d.provenance.path), "uv.lock" | "poetry.lock")
+}
+
 /// The reason of a requirement that no version of Python the project is for
-/// has.
+/// has, and of an entry of a lockfile that is [`NOWHERE`].
 pub(crate) const LEFT_OUT_BY_MARKER: &str = "marker_left_out";
 /// The reason of one that is [`NOT_IN_PROJECT`].
 pub(crate) const NOT_IN_PROJECT_CODE: &str = "not_in_project";
-
-/// Scope of a dependency group / Poetry group by its name.
-fn group_scope(group: &str) -> Scope {
-    if group.to_ascii_lowercase().contains("test") {
-        Scope::Test
-    } else {
-        Scope::Dev
-    }
-}
 
 /// Scope of a requirements file from its path: test paths -> test,
 /// dev/docs/lint/CI -> dev, else compile.
@@ -1080,7 +1130,6 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
     }
 
     // Lockfiles last, so they can borrow the declared scopes.
-    let markers = markers_of(&pending);
     for (dir, d) in &drafts {
         let Some(info) = dir_modules.get(dir) else {
             continue;
@@ -1105,25 +1154,44 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
             let Some(text) = text_of(f, out) else {
                 continue;
             };
-            let rows = out.o.dependencies.iter();
-            let declared: Vec<Asked> = rows
-                .filter(|x| x.module == info.idx && x.source == DepSource::Declared)
-                // A build has an environment of its own, which is not locked.
-                .filter(|x| x.scope != Scope::Build)
-                .filter_map(|x| Asked::of(x, &markers))
-                .collect();
             let (root, errs) = toml_lite::parse(text, out.limits.max_nesting);
             report_toml_errors(out, f, &errs);
             if let Some((line, version)) = unknown_py_lock(&f.path, &root) {
                 out.unknown_lock(f, line, &version);
                 continue;
             }
-            let pkgs = if basename(&f.path) == "uv.lock" {
-                uv_packages(&root)
-            } else {
-                poetry_packages(&root)
+            let mut conditions = Conditions::new();
+            let poetry = basename(&f.path) == "poetry.lock";
+            let (pkgs, entries) = match poetry {
+                false => uv_packages(&root, &mut conditions),
+                true => poetry_packages(&root, &mut conditions),
             };
-            emit_lock(out, f, info, &pkgs, &declared, &asked, &dir_modules);
+            let of = pending.iter().filter(|(i, _)| i.idx == info.idx);
+            let written = of.flat_map(|(_, decls)| decls);
+            let mut declared: Vec<Asked> = written
+                .flat_map(|(_, deps)| deps)
+                .filter_map(|d| Asked::of(d, &mut conditions))
+                .collect();
+            let rows = out.o.dependencies.iter();
+            let rows = rows.filter(|x| x.module == info.idx && x.source == DepSource::Declared);
+            let in_list = |x: &&Dependency| is_requirements(&x.provenance.path);
+            declared.extend(rows.filter(in_list).map(Asked::of_row));
+            let python = match poetry {
+                false => root.get("requires-python"),
+                true => root.path(&["metadata", "python-versions"]),
+            };
+            // uv: the platforms that the project is limited to.
+            let limits = root.get("supported-markers").and_then(|m| m.as_arr());
+            let limits = limits.unwrap_or(&[]).iter().filter_map(|m| m.as_str());
+            let limits: Vec<usize> = limits.map(|m| conditions.add(Some(m), None)).collect();
+            let lock = Lock {
+                pkgs,
+                entries,
+                envs: Envs::new(python.and_then(|p| p.as_str()), &limits, conditions),
+                conflicts: uv_conflicts(&root),
+                poetry,
+            };
+            emit_lock(out, f, info, lock, &declared, &asked, &dir_modules);
         }
     }
 }
@@ -2800,9 +2868,6 @@ fn parse_pyproject(
     (pep, poetry)
 }
 
-/// The group of the packages that a project itself needs, and of its extras.
-const MAIN: &str = "main";
-
 /// The tables of Poetry that name packages of a project, by the normalized
 /// name of their group.
 fn poetry_groups(poetry: &toml_lite::Value) -> impl Iterator<Item = (String, &toml_lite::Value)> {
@@ -3009,6 +3074,11 @@ fn poetry_table(
                     let (markers, python) = (text("markers"), text("python"));
                     let limits = [markers, python, text("platform")];
                     d.marker = limits.into_iter().flatten().next().map(str::to_string);
+                    let on = text("platform").map(|p| format!("sys_platform == '{p}'"));
+                    d.limits = Some((
+                        markers.map(str::to_string).or(on),
+                        python.map(str::to_string),
+                    ));
                     if pythons.leave_out(markers, python) {
                         let python = python.map(|p| format!("python {p}"));
                         let all = markers.map(str::to_string).into_iter().chain(python);
@@ -3707,113 +3777,66 @@ fn setup_requires_list(
 #[derive(Debug, Clone, Default)]
 struct LockPkg {
     raw_name: String,
-    /// Normalized.
-    name: String,
-    version: Option<String>,
     line: u32,
     /// A local project (editable/virtual/directory), e.g. `.`.
     local: Option<String>,
     /// Where it comes from, when that is not a registry: a URL (`git+` before
     /// one of git), or the path of an archive.
     elsewhere: Option<String>,
-    deps: Vec<Need>,
-    optional: Vec<Need>,
-    dev: Vec<(Scope, Need)>,
-    /// Poetry: the groups that it is locked for (`category` before 1.5).
-    groups: Option<Vec<String>>,
-    /// Poetry: only an extra of the project needs it.
-    extra: bool,
     /// uv: a member of the workspace that the lockfile is for.
     member: bool,
     extras: LockExtras,
 }
 
-/// A package that another one needs, and of its entries in the lockfile those
-/// that can be meant.
-#[derive(Debug, Clone, Default)]
-struct Need {
-    /// Normalized.
-    name: String,
-    /// uv: the version of the entry, when there are several.
-    version: Option<String>,
-    /// Poetry: the range of each requirement. Empty, or with one that is not
-    /// understood: every entry.
-    bounds: Vec<Option<Range>>,
-    /// The marker that it is needed under.
-    marker: Option<String>,
-}
-
-impl Need {
-    /// Whether the entry `p` of its name can be the one.
-    fn may_be(&self, p: &LockPkg) -> bool {
-        if self.version.is_some() && p.version.is_some() {
-            return self.version == p.version;
-        }
-        let version = p.version.as_deref();
-        let Some(version) = version.and_then(|v| Version::parse(Ecosystem::Pypi, v)) else {
-            return true;
-        };
-        let admits = |r: &Option<Range>| {
-            let r = r.as_ref();
-            r.is_none_or(|r| r.admits(&version) != Some(false))
-        };
-        self.bounds.is_empty() || self.bounds.iter().any(admits)
-    }
-}
-
 /// What the manifests of a module ask for, for the scopes of its lockfile.
 struct Asked {
     scope: Scope,
+    /// The group of Poetry that it is in.
+    group: Option<String>,
     need: Need,
 }
 
 impl Asked {
-    /// `None` for a requirement that no version of Python of the project has.
-    fn of(d: &Dependency, markers: &Markers) -> Option<Asked> {
-        let raw = d.constraint.as_ref().map(|c| c.raw.as_str());
-        let why = raw.and_then(left_out_reason);
-        if why == Some(LEFT_OUT_BY_MARKER) {
+    /// `None` for a requirement that no version of Python of the project has,
+    /// or that is for the environment of the build, which is not locked.
+    fn of(d: &RawDep, conditions: &mut Conditions) -> Option<Asked> {
+        let other = d.left_out.as_deref().is_some_and(|w| w != NOT_IN_PROJECT);
+        if other || d.pin || d.scope == Scope::Build || d.name.is_empty() {
             return None;
         }
-        let bound = raw.filter(|r| why.is_none() && !has_place(r));
-        let need = Need {
-            name: d.coordinate.name.clone(),
-            version: None,
-            bounds: vec![bound.and_then(|b| parse_range(Ecosystem::Pypi, b))],
-            marker: markers
-                .get(&(d.module, d.coordinate.name.clone(), d.scope))
-                .cloned()
-                .flatten(),
+        let placed = d.url.is_some() || d.path.is_some() || d.sourced.is_some();
+        let bound = d
+            .spec
+            .as_deref()
+            .filter(|_| !placed && d.left_out.is_none());
+        let when = match &d.limits {
+            Some((markers, python)) => conditions.add(markers.as_deref(), python.as_deref()),
+            None => conditions.add(d.marker.as_deref(), None),
         };
         Some(Asked {
             scope: d.scope,
-            need,
+            group: d.group.clone().filter(|g| g != MAIN),
+            need: Need {
+                name: norm_py(&d.name),
+                bound: bound.and_then(|b| parse_range(Ecosystem::Pypi, b)),
+                when,
+                extras: d.extras.iter().map(|e| norm_py(e)).collect(),
+                ..Need::default()
+            },
         })
     }
-}
 
-/// The marker of a package in one scope of a module, when each requirement for
-/// it there has one.
-type Markers = HashMap<(ModuleIdx, String, Scope), Option<String>>;
-
-fn markers_of(pending: &[(PyModuleInfo, Vec<FileDeps<'_>>)]) -> Markers {
-    let mut all = Markers::new();
-    for (info, decls) in pending {
-        let deps = decls.iter().flat_map(|(_, deps)| deps);
-        for d in deps.filter(|d| d.left_out.is_none()) {
-            let key = (info.idx, norm_py(&d.name), d.scope);
-            let of = all.entry(key).or_insert_with(|| d.marker.clone());
-            if *of != d.marker {
-                *of = None;
-            }
+    /// Of a requirements file only the name counts.
+    fn of_row(d: &Dependency) -> Asked {
+        Asked {
+            scope: d.scope,
+            group: None,
+            need: Need {
+                name: d.coordinate.name.clone(),
+                ..Need::default()
+            },
         }
     }
-    all
-}
-
-/// Whether what has this scope is there when the project runs.
-fn runs(s: Scope) -> bool {
-    matches!(s, Scope::Compile | Scope::Runtime)
 }
 
 /// What a lockfile says of the extras of a package.
@@ -3861,15 +3884,18 @@ fn norm_py(s: &str) -> String {
     Coordinate::new(Ecosystem::Pypi, s).name
 }
 
-fn uv_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
-    let names = |v: Option<&toml_lite::Value>| -> Vec<Need> {
+/// The packages of a `uv.lock`: what the answer says of each, and what the
+/// search for its scopes reads.
+fn uv_packages(root: &toml_lite::Value, conditions: &mut Conditions) -> (Vec<LockPkg>, Vec<Entry>) {
+    let mut names = |v: Option<&toml_lite::Value>| -> Vec<Need> {
         let one = |d: &toml_lite::Value| {
             let text = |k: &str| d.get(k).and_then(|x| x.as_str());
             Some(Need {
                 name: norm_py(text("name")?),
                 version: text("version").map(str::to_string),
-                bounds: Vec::new(),
-                marker: text("marker").map(str::to_string),
+                when: conditions.add(text("marker"), None),
+                extras: names_in(d.get("extra")),
+                ..Need::default()
             })
         };
         let all = v.and_then(|v| v.as_arr()).unwrap_or(&[]).iter();
@@ -3879,7 +3905,7 @@ fn uv_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
     let members = members.and_then(|v| v.as_arr()).unwrap_or(&[]).iter();
     let members: HashSet<String> = members.filter_map(|m| m.as_str()).map(norm_py).collect();
     let asked = uv_extras(root);
-    let mut out = Vec::new();
+    let (mut out, mut entries) = (Vec::new(), Vec::new());
     for p in root.get("package").and_then(|v| v.as_arr()).unwrap_or(&[]) {
         let Some(n) = p.get("name") else { continue };
         let Some(raw) = n.as_str() else { continue };
@@ -3899,39 +3925,49 @@ fn uv_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
                     .into(),
             }
         });
-        let mut pkg = LockPkg {
+        out.push(LockPkg {
             raw_name: raw.to_string(),
+            line: n.line(),
+            local,
+            elsewhere,
+            member: members.contains(&norm_py(raw)),
+            extras: LockExtras::Listed(asked.get(&norm_py(raw)).cloned().unwrap_or_default()),
+        });
+        let mut lists = |key: &str| -> Vec<(String, Vec<Need>)> {
+            let all = table_of(p, &[key]).iter();
+            all.map(|(k, v)| (norm_py(k), names(Some(v)))).collect()
+        };
+        let optional = lists("optional-dependencies");
+        let dev = lists("dev-dependencies");
+        entries.push(Entry {
             name: norm_py(raw),
             version: p
                 .get("version")
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
-            line: n.line(),
-            local,
-            elsewhere,
-            member: members.contains(&norm_py(raw)),
             deps: names(p.get("dependencies")),
-            extras: LockExtras::Listed(asked.get(&norm_py(raw)).cloned().unwrap_or_default()),
-            ..LockPkg::default()
-        };
-        for (_, arr) in p
-            .get("optional-dependencies")
-            .and_then(|v| v.as_table())
-            .unwrap_or(&[])
-        {
-            pkg.optional.extend(names(Some(arr)));
-        }
-        for (g, arr) in p
-            .get("dev-dependencies")
-            .and_then(|v| v.as_table())
-            .unwrap_or(&[])
-        {
-            let s = group_scope(g);
-            pkg.dev.extend(names(Some(arr)).into_iter().map(|n| (s, n)));
-        }
-        out.push(pkg);
+            optional,
+            dev,
+            ..Entry::default()
+        });
     }
-    out
+    (out, entries)
+}
+
+/// The sets of extras and groups in conflict of a `uv.lock`.
+fn uv_conflicts(root: &toml_lite::Value) -> Vec<Vec<String>> {
+    let item = |v: &toml_lite::Value| {
+        let text = |k: &str| v.get(k).and_then(|x| x.as_str());
+        let package = norm_py(text("package")?);
+        let of = |kind: &str| Some(conflict_item(kind, &package, &norm_py(text(kind)?)));
+        of("extra").or_else(|| of("group"))
+    };
+    let sets = root
+        .get("conflicts")
+        .and_then(|c| c.as_arr())
+        .unwrap_or(&[]);
+    let sets = sets.iter().map(|s| s.as_arr().unwrap_or(&[]));
+    sets.map(|s| s.iter().filter_map(item).collect()).collect()
 }
 
 /// The extras, by package, whose packages a `uv.lock` lists: it has them for
@@ -3962,13 +3998,15 @@ fn uv_extras(root: &toml_lite::Value) -> HashMap<String, HashSet<String>> {
     all
 }
 
-fn poetry_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
-    let mut out = Vec::new();
+/// [`uv_packages`] of a `poetry.lock`.
+fn poetry_packages(
+    root: &toml_lite::Value,
+    conditions: &mut Conditions,
+) -> (Vec<LockPkg>, Vec<Entry>) {
+    let (mut out, mut entries) = (Vec::new(), Vec::new());
     // Poetry lists the extras of every package from its first version of the
     // format on, but for those that pull in nothing.
     let lists_extras = root.path(&["metadata", "lock-version"]).is_some();
-    let python = root.path(&["metadata", "python-versions"]);
-    let mut pythons = Pythons::new(python.and_then(|v| v.as_str()));
     for p in root.get("package").and_then(|v| v.as_arr()).unwrap_or(&[]) {
         let Some(n) = p.get("name") else { continue };
         let Some(raw) = n.as_str() else { continue };
@@ -3996,20 +4034,9 @@ fn poetry_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
         });
         out.push(LockPkg {
             raw_name: raw.to_string(),
-            name: norm_py(raw),
-            version: p
-                .get("version")
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
             line: n.line(),
             local,
             elsewhere,
-            deps: table_of(p, &["dependencies"])
-                .iter()
-                .filter_map(|(k, v)| poetry_need(k, v, &mut pythons))
-                .collect(),
-            groups: poetry_locked_for(p, &mut pythons),
-            extra: p.get("optional").is_some_and(|v| v.is_true()),
             extras: match lists_extras {
                 true => LockExtras::Known(
                     table_of(p, &["extras"])
@@ -4019,51 +4046,81 @@ fn poetry_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
                 ),
                 false => LockExtras::default(),
             },
-            ..LockPkg::default()
+            member: false,
+        });
+        let extras = table_of(p, &["extras"]).iter();
+        entries.push(Entry {
+            name: norm_py(raw),
+            version: p
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            deps: table_of(p, &["dependencies"])
+                .iter()
+                .flat_map(|(k, v)| poetry_needs(k, v, conditions))
+                .collect(),
+            extras: lists_extras.then(|| {
+                extras
+                    .map(|(e, needs)| (norm_py(e), poetry_extra_names(needs)))
+                    .collect()
+            }),
+            groups: locked_groups(p, conditions),
+            python: conditions.add(None, p.get("python-versions").and_then(|v| v.as_str())),
+            extra: p.get("optional").is_some_and(|v| v.is_true()),
+            ..Entry::default()
         });
     }
-    out
+    (out, entries)
 }
 
 /// The groups that an entry of a `poetry.lock` is for. One that no version of
 /// Python of the project needs it in is listed too, with the marker `<empty>`.
-fn poetry_locked_for(p: &toml_lite::Value, pythons: &mut Pythons) -> Option<Vec<String>> {
+fn locked_groups(p: &toml_lite::Value, conditions: &mut Conditions) -> Groups {
     let Some(groups) = p.get("groups").and_then(|g| g.as_arr()) else {
-        let category = p.get("category").and_then(|v| v.as_str())?;
-        return Some(vec![norm_py(category)]);
+        let category = p.get("category").and_then(|v| v.as_str());
+        return category.map_or(Groups::Unsaid, |c| Groups::Category(c == MAIN));
     };
     let markers = p.get("markers");
     let one = markers.and_then(|m| m.as_str());
-    let mut there = |g: &&str| {
-        let marker = one.or_else(|| markers?.get(g)?.as_str());
-        marker != Some("<empty>") && !pythons.leave_out(marker, None)
-    };
     let groups = groups.iter().filter_map(|g| g.as_str());
-    Some(groups.filter(|g| there(g)).map(norm_py).collect())
+    let said = groups.map(|g| {
+        let marker = one.or_else(|| markers?.get(g)?.as_str());
+        (norm_py(g), conditions.add(marker, None))
+    });
+    Groups::Said(said.collect())
 }
 
-/// What a package of a `poetry.lock` needs of `name`; `None` when it needs it
-/// for versions of Python only that the project leaves out.
-fn poetry_need(name: &str, val: &toml_lite::Value, pythons: &mut Pythons) -> Option<Need> {
-    let mut bounds = Vec::new();
-    let mut markers = Vec::new();
-    for v in poetry_items(val) {
+/// What a package of a `poetry.lock` needs of `name`.
+fn poetry_needs(name: &str, val: &toml_lite::Value, conditions: &mut Conditions) -> Vec<Need> {
+    let one = |v: &toml_lite::Value| {
         let text = |k: &str| v.get(k).and_then(|x| x.as_str());
-        if pythons.leave_out(text("markers"), text("python")) {
-            continue;
-        }
         let bound = v.as_str().or_else(|| text("version"));
-        bounds.push(bound.and_then(|b| parse_range(Ecosystem::Pypi, b)));
-        markers.push(text("markers"));
-    }
-    let marker = markers.first().copied().flatten();
-    let marker = marker.filter(|m| markers.iter().all(|o| *o == Some(m)));
-    (!bounds.is_empty()).then(|| Need {
-        name: norm_py(name),
-        version: None,
-        bounds,
-        marker: marker.map(str::to_string),
-    })
+        Need {
+            name: norm_py(name),
+            version: None,
+            bound: bound.and_then(|b| parse_range(Ecosystem::Pypi, b)),
+            when: conditions.add(text("markers"), text("python")),
+            extras: names_in(v.get("extras")),
+            optional: v.get("optional").is_some_and(|o| o.is_true()),
+        }
+    };
+    poetry_items(val).iter().map(one).collect()
+}
+
+/// A list of names, normalized.
+fn names_in(list: Option<&toml_lite::Value>) -> Vec<String> {
+    let all = list.and_then(|e| e.as_arr()).unwrap_or(&[]).iter();
+    all.filter_map(|e| e.as_str()).map(norm_py).collect()
+}
+
+/// The names in an extra of a `poetry.lock`.
+fn poetry_extra_names(needs: &toml_lite::Value) -> Vec<String> {
+    let needs = needs.as_arr().unwrap_or(&[]).iter();
+    let name = |n: &str| {
+        let end = n.find(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)));
+        norm_py(&n[..end.unwrap_or(n.len())])
+    };
+    needs.filter_map(|n| n.as_str()).map(name).collect()
 }
 
 /// The packages of an extra in a `poetry.lock` (`["tomli (>=1) ; marker"]`);
@@ -4078,218 +4135,133 @@ fn poetry_extra(needs: &toml_lite::Value) -> Option<Vec<String>> {
     needs.collect()
 }
 
-/// The entries of a lockfile by what needs them.
-struct LockGraph<'p> {
-    pkgs: &'p [LockPkg],
-    by_name: HashMap<&'p str, Vec<usize>>,
-    /// Steps that are left for a search, and whether one had too few.
-    budget: usize,
-    cut: bool,
+/// What the project, its extras and its groups ask for, and the other members
+/// of its workspace. An entry of a `uv.lock` for the project itself says it with
+/// the version; what that does not have is asked for by the manifests alone.
+fn lock_starts<'p>(
+    pkgs: &[LockPkg],
+    entries: &'p [Entry],
+    root: &[bool],
+    declared: &'p [Asked],
+) -> Vec<Start<'p>> {
+    let mut starts = Vec::new();
+    let mut has: HashSet<(bool, Scope, &str)> = HashSet::new();
+    let run = |s: Scope| match s {
+        Scope::Compile => Scope::Runtime,
+        s => s,
+    };
+    for ((pkg, p), root) in pkgs.iter().zip(entries).zip(root) {
+        if !root && !pkg.member {
+            continue;
+        }
+        let mut add = |scope: Scope, needs: &'p [Need], item: Option<String>| {
+            if *root {
+                has.extend(needs.iter().map(|n| (true, run(scope), n.name.as_str())));
+            }
+            starts.push(Start {
+                scope,
+                needs: needs.iter().collect(),
+                own: *root,
+                group: None,
+                item,
+            });
+        };
+        let main = if *root {
+            Scope::Compile
+        } else {
+            Scope::Runtime
+        };
+        add(main, &p.deps, None);
+        for (e, needs) in &p.optional {
+            let item = conflict_item("extra", &p.name, e);
+            add(Scope::Optional, needs, Some(item));
+        }
+        for (g, needs) in &p.dev {
+            let item = conflict_item("group", &p.name, g);
+            add(group_scope(g), needs, Some(item));
+        }
+    }
+    for a in declared {
+        if !has.contains(&(true, run(a.scope), a.need.name.as_str())) {
+            starts.push(Start {
+                scope: a.scope,
+                needs: vec![&a.need],
+                own: true,
+                group: a.group.clone(),
+                item: None,
+            });
+        }
+    }
+    starts
 }
 
-impl<'p> LockGraph<'p> {
-    fn new(pkgs: &'p [LockPkg]) -> Self {
-        let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (i, p) in pkgs.iter().enumerate() {
-            by_name.entry(p.name.as_str()).or_default().push(i);
-        }
-        LockGraph {
-            pkgs,
-            by_name,
-            budget: 0,
-            cut: false,
-        }
-    }
-
-    /// Begin a search.
-    fn refill(&mut self) {
-        self.budget = self.pkgs.len().saturating_mul(12).saturating_add(1024);
-    }
-
-    /// Take `n` steps; `false` when they are not left.
-    fn spend(&mut self, n: usize) -> bool {
-        step(n);
-        self.budget = self.budget.saturating_sub(n);
-        self.cut |= self.budget == 0;
-        self.budget > 0
-    }
-
-    fn entries(&self, name: &str) -> &[usize] {
-        self.by_name.get(name).map_or(&[], Vec::as_slice)
-    }
-
-    /// The entries that `need` can mean. Of one entry only the name counts:
-    /// the lockfile can be older than what asks for it. `None`: no steps are
-    /// left.
-    fn meant(&mut self, need: &Need) -> Option<Vec<usize>> {
-        let n = self.entries(&need.name).len();
-        // A list of bounds is compared with each entry; a few are one step.
-        let all = n.saturating_mul(need.bounds.len());
-        step(all);
-        let each = 1 + all / 8;
-        if !self.spend(each) {
-            return None;
-        }
-        let all = self.entries(&need.name);
-        let may_be = |i: &&usize| n == 1 || need.may_be(&self.pkgs[**i]);
-        Some(all.iter().filter(may_be).copied().collect())
-    }
-
-    /// The best scope that comes to each entry from `first`. With `sure` only
-    /// by a way that is certain to be there: not by a need that can mean
-    /// several entries, nor by two with another marker each, which may have no
-    /// platform in common.
-    fn reach(&mut self, first: &[(Scope, &'p Need)], sure: bool) -> Vec<Option<Scope>> {
-        self.refill();
-        let pkgs = self.pkgs;
-        // With the marker of the way there.
-        let mut best: Vec<Option<(Scope, Option<&str>)>> = vec![None; pkgs.len()];
-        let mut queue: VecDeque<(Scope, Option<&str>, &Need)> =
-            first.iter().map(|(s, n)| (*s, None, *n)).collect();
-        while let Some((s, before, need)) = queue.pop_front() {
-            let Some(meant) = self.meant(need) else {
-                break;
-            };
-            let marker = need.marker.as_deref().filter(|_| sure);
-            let apart = before.is_some() && marker.is_some() && before != marker;
-            if sure && (meant.len() > 1 || apart) {
-                continue;
-            }
-            let marker = before.or(marker);
-            for i in meant {
-                // One without a marker is better than one with.
-                let better =
-                    |(b, m): (Scope, Option<&str>)| (s, marker.is_some()) < (b, m.is_some());
-                if best[i].is_none_or(better) {
-                    best[i] = Some((s, marker));
-                    queue.extend(pkgs[i].deps.iter().map(|d| (s, marker, d)));
-                }
-            }
-        }
-        best.into_iter().map(|b| b.map(|(s, _)| s)).collect()
-    }
-
-    /// The scope of each entry, from what the manifests and the entry of the
-    /// project itself (`own`) ask for, and the `others` of its workspace.
-    fn scopes(
-        &mut self,
-        declared: &'p [Asked],
-        own: &[(Scope, &'p Need)],
-        others: &[(Scope, &'p Need)],
-    ) -> Vec<Scope> {
-        let mut named: HashMap<&str, Scope> = HashMap::new();
-        for a in declared {
-            let s = named.entry(a.need.name.as_str()).or_insert(a.scope);
-            *s = (*s).min(a.scope);
-        }
-        // In order: what the search does not come to depends on where it
-        // starts. The entry of the project says which of several it means.
-        let mut first: Vec<(Scope, &'p Need)> = declared
-            .iter()
-            .filter(|a| own.is_empty() || self.entries(&a.need.name).len() < 2)
-            .map(|a| (a.scope, &a.need))
-            .collect();
-        first.sort_by(|a, b| (&a.1.name, a.0).cmp(&(&b.1.name, b.0)));
-        first.extend(own);
-        // Where the project itself asks for one of several.
-        self.refill();
-        let mut direct: Vec<Option<Scope>> = vec![None; self.pkgs.len()];
-        for (s, need) in &first {
-            for i in self.meant(need).unwrap_or_default() {
-                direct[i] = Some(direct[i].map_or(*s, |d| d.min(*s)));
-            }
-        }
-        first.extend(others);
-        let best = self.reach(&first, false);
-        // Without the groups of an entry, what comes to it by a way that is not
-        // certain to be there may be needed by the development only.
-        let plain = self.pkgs.iter().any(|p| p.groups.is_none());
-        let (sure, other) = match plain {
-            true => {
-                // One that is cut short only finds less to be certain.
-                let cut = self.cut;
-                let sure = self.reach(&first, true);
-                self.cut = cut;
-                first.retain(|(s, _)| !runs(*s) && *s != Scope::Optional);
-                (sure, self.reach(&first, false))
-            }
-            false => (best.clone(), best.clone()),
-        };
-        let mut out = Vec::with_capacity(self.pkgs.len());
-        for (i, p) in self.pkgs.iter().enumerate() {
-            let one = self.entries(&p.name).len() == 1;
-            let said = match one {
-                true => named.get(p.name.as_str()).copied(),
-                false => direct[i],
-            };
-            let found = match (best[i], sure[i], other[i]) {
-                (Some(b), s, Some(o)) if runs(b) && !s.is_some_and(runs) => Some(o),
-                (b, ..) => b,
-            };
-            let in_run = |s: Scope| {
-                if said.is_some_and(runs) {
-                    said
-                } else {
-                    Some(s)
-                }
-            };
-            let main = p.groups.as_ref().map(|g| g.iter().any(|g| g == MAIN));
-            let scope = match (main, found) {
-                (Some(true), _) if said == Some(Scope::Optional) => said,
-                (Some(true), _) if p.extra => in_run(Scope::Optional),
-                (Some(true), _) => in_run(Scope::Runtime),
-                (Some(false), _) => {
-                    let known = said
-                        .or(found)
-                        .filter(|s| !runs(*s) && *s != Scope::Optional);
-                    let groups = p.groups.iter().flatten().map(|g| group_scope(g));
-                    known.or_else(|| groups.min())
-                }
-                (None, Some(s)) if runs(s) => in_run(Scope::Runtime),
-                (None, found) if one => said.or(found),
-                (None, found) => found,
-            };
-            out.push(scope.unwrap_or(Scope::Dev));
-        }
-        out
-    }
+/// A lockfile as it is read.
+struct Lock {
+    pkgs: Vec<LockPkg>,
+    /// Of each of `pkgs`, for the search.
+    entries: Vec<Entry>,
+    envs: Envs,
+    /// uv: the extras and groups of which only one can be there, by the names
+    /// that they have in a marker.
+    conflicts: Vec<Vec<String>>,
+    poetry: bool,
 }
 
 fn emit_lock(
     out: &mut Out<'_>,
     f: &SourceFile,
     info: &PyModuleInfo,
-    pkgs: &[LockPkg],
+    lock: Lock,
     declared: &[Asked],
     asked: &HashMap<String, BTreeSet<String>>,
     dir_modules: &HashMap<String, PyModuleInfo>,
 ) {
-    let mut graph = LockGraph::new(pkgs);
-    let is_root = |p: &LockPkg| {
-        p.local.as_deref() == Some(".") || info.name.as_deref() == Some(p.name.as_str())
-    };
-    // What the project needs, and what the others of its workspace do.
-    let mut own: Vec<(Scope, &Need)> = Vec::new();
-    let mut others: Vec<(Scope, &Need)> = Vec::new();
-    for p in pkgs {
-        let (to, main) = match (is_root(p), p.member) {
-            (true, _) => (&mut own, Scope::Compile),
-            (false, true) => (&mut others, Scope::Runtime),
-            (false, false) => continue,
-        };
-        to.extend(p.deps.iter().map(|n| (main, n)));
-        to.extend(p.optional.iter().map(|n| (Scope::Optional, n)));
-        to.extend(p.dev.iter().map(|(s, n)| (*s, n)));
+    let (pkgs, entries) = (&lock.pkgs, &lock.entries);
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, p) in entries.iter().enumerate() {
+        by_name.entry(p.name.as_str()).or_default().push(i);
     }
-    let scopes = graph.scopes(declared, &own, &others);
-    if graph.cut {
+    let is_root = |(pkg, p): (&LockPkg, &Entry)| {
+        pkg.local.as_deref() == Some(".") || info.name.as_deref() == Some(p.name.as_str())
+    };
+    let root: Vec<bool> = pkgs.iter().zip(entries).map(is_root).collect();
+    let starts = lock_starts(pkgs, entries, &root, declared);
+    let (used, cut) = uses(
+        entries,
+        &by_name,
+        &root,
+        &starts,
+        lock.envs,
+        &lock.conflicts,
+        lock.poetry,
+    );
+    if cut {
         out.warn(
             f.at(None),
             DiagCode::CountCap,
             "lock graph traversal budget exhausted",
         );
     }
-    let by_name = &graph.by_name;
+    // Of an entry that may be there or another one of its name: these versions.
+    let mut one_of: Vec<Option<String>> = vec![None; entries.len()];
+    for all in by_name.values().filter(|all| all.len() > 1) {
+        let is_open = |i: &&usize| matches!(&used[**i], Use::In(s) if s.values().any(|c| !c));
+        let open: Vec<usize> = all.iter().filter(is_open).copied().collect();
+        let versions: BTreeSet<&str> = open
+            .iter()
+            .filter(|i| pkgs[**i].elsewhere.is_none())
+            .filter_map(|i| entries[*i].version.as_deref())
+            .collect();
+        // The rows of one file have few versions of a package.
+        if versions.len() == open.len() && (2..=MAX_VERSIONS).contains(&open.len()) {
+            let versions: Vec<&str> = versions.into_iter().collect();
+            let text = versions.join(" || ");
+            for i in open {
+                one_of[i] = Some(text.clone());
+            }
+        }
+    }
+    let by_name = &by_name;
     // The projects of this snapshot that the module declares have a row that
     // says where they are.
     let rows = out.o.dependencies.iter();
@@ -4298,23 +4270,24 @@ fn emit_lock(
         .filter(|d| matches!(d.target, Resolution::InternalResolved { .. }))
         .map(|d| d.coordinate.name.clone())
         .collect();
-    let needed: HashSet<&str> = pkgs
+    let needed: HashSet<&str> = entries
         .iter()
         .flat_map(|p| {
-            let dev = p.dev.iter().map(|(_, n)| n);
-            let all = p.deps.iter().chain(&p.optional).chain(dev);
+            let more = p.optional.iter().chain(&p.dev).flat_map(|(_, needs)| needs);
+            let all = p.deps.iter().chain(more);
             all.map(|n| n.name.as_str()).filter(|n| *n != p.name)
         })
         .collect();
-    for (p, scope) in pkgs.iter().zip(scopes) {
-        if is_root(p) || p.name.is_empty() {
+    for (i, (p, used)) in pkgs.iter().zip(used).enumerate() {
+        let Entry { name, version, .. } = &entries[i];
+        if root[i] || name.is_empty() {
             continue;
         }
         // uv lists every member of a workspace, also one that nothing uses.
-        let unused = p.member && !needed.contains(p.name.as_str());
+        let unused = p.member && !needed.contains(name.as_str());
         // Beside a second entry of the name, that row does not say it all.
-        let only = by_name.get(p.name.as_str()).is_none_or(|v| v.len() < 2);
-        if p.local.is_some() && (unused || only && known.contains(&p.name)) {
+        let only = by_name.get(name.as_str()).is_none_or(|v| v.len() < 2);
+        if p.local.is_some() && (unused || only && known.contains(name)) {
             continue;
         }
         // The version of what is at a URL or a path says nothing of the
@@ -4324,9 +4297,9 @@ fn emit_lock(
             dir_modules.get(&dir).filter(|m| m.idx != info.idx)
         });
         let (locked_version, target) = match p.local.as_ref().or(p.elsewhere.as_ref()) {
-            None => (p.version.clone(), Resolution::Pending),
+            None => (version.clone(), Resolution::Pending),
             Some(at) => {
-                let version = p.version.as_deref().unwrap_or_default();
+                let version = version.as_deref().unwrap_or_default();
                 let reason = match at.contains("://") || at.starts_with("git+") {
                     true => direct_url_reason(at),
                     false => format!("local path dependency: {at}"),
@@ -4339,25 +4312,51 @@ fn emit_lock(
                 (Some(version), target)
             }
         };
-        out.dep(Dependency {
+        let qualified = |why: &str| {
+            let version = locked_version.as_deref().unwrap_or_default();
+            Some(format!("{version}; {why}").trim().to_string())
+        };
+        let rows: Vec<(Scope, Option<String>)> = match used {
+            Use::In(scopes) => {
+                let version = |certain: bool| match (certain, &one_of[i]) {
+                    (true, _) => locked_version.clone(),
+                    (false, None) => qualified(PERHAPS),
+                    (false, one_of) => one_of.clone(),
+                };
+                scopes
+                    .into_iter()
+                    .map(|(s, certain)| (s, version(certain)))
+                    .collect()
+            }
+            Use::Unknown => vec![(Scope::Dev, locked_version)],
+            Use::Nowhere => vec![(Scope::Dev, qualified(NOWHERE))],
+        };
+        let row = Dependency {
             published: None,
             module: info.idx,
             coordinate: Coordinate::new(Ecosystem::Pypi, &p.raw_name),
             raw_name: with_extras(
                 &p.raw_name,
                 asked
-                    .get(&p.name)
+                    .get(name)
                     .into_iter()
                     .flatten()
                     .filter(|e| p.extras.listed(e, by_name)),
             ),
             constraint: None,
-            locked_version,
-            scope,
+            locked_version: None,
+            scope: Scope::Dev,
             source: DepSource::Locked,
             target,
             provenance: f.at(Some(p.line)),
-        });
+        };
+        for (scope, locked_version) in rows {
+            out.dep(Dependency {
+                scope,
+                locked_version,
+                ..row.clone()
+            });
+        }
     }
 }
 
@@ -10133,28 +10132,390 @@ not a requirement !!
     /// the order of a hash map.
     #[test]
     fn a_large_lock_has_the_same_scopes_each_time() {
-        let declared: Vec<String> = (0..40).map(|i| format!("\"d{i}\"")).collect();
-        let py = format!(
-            "[project]\nname = \"app\"\ndependencies = [{}]\n",
-            declared.join(",")
-        );
+        // Each of the packages may need every version of `left`.
+        let n = 700;
         let mut lock = String::from("version = 1\n");
-        for i in 0..40 {
-            let deps: String = (0..60)
-                .map(|k| format!("{{ name = \"x{i}-{k}\" }},"))
-                .collect();
+        for i in 0..n {
             lock += &format!(
-                "[[package]]\nname = \"d{i}\"\nversion = \"1.0\"\ndependencies = [{deps}]\n\
-                 [[package]]\nname = \"x{i}-59\"\nversion = \"1.0\"\n"
+                "[[package]]\nname = \"left\"\nversion = \"{i}\"\n[[package]]\nname = \"p{i}\"\nversion = \"1\"\ndependencies = [{{ name = \"left\" }}]\n"
             );
         }
+        let declared: Vec<String> = (0..n).map(|i| format!("\"p{i}\"")).collect();
+        let py = format!(
+            "[project]\nname = \"app\"\ndependencies = [{}]\n[dependency-groups]\ndev = [\"p1\"]\n",
+            declared.join(",")
+        );
         let all = || run(&[file("pyproject.toml", &py), file("uv.lock", &lock)]);
         let first = all();
         let capped = |d: &Diagnostic| d.code == DiagCode::CountCap;
         assert!(first.diagnostics.iter().any(capped));
-        for _ in 0..16 {
+        // What was not looked at may be there in every scope.
+        let locked = locked_rows(&first);
+        for row in [
+            "left 0 runtime",
+            "left 0 dev",
+            "left 699 runtime",
+            "left 699 dev",
+        ] {
+            assert!(locked.contains(&row.to_string()), "{row}");
+        }
+        for _ in 0..4 {
             assert!(all() == first);
         }
+    }
+
+    /// The rows of a lockfile, each as its name, version and scope.
+    fn locked_rows(o: &ParseOutput) -> Vec<String> {
+        let rows = o.dependencies.iter();
+        let mut all: Vec<String> = rows
+            .filter(|d| d.source == DepSource::Locked)
+            .map(|d| {
+                let version = d.locked_version.as_deref().unwrap_or_default();
+                let scope = format!("{:?}", d.scope).to_lowercase();
+                format!("{} {version} {scope}", d.coordinate.name)
+            })
+            .collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// Two sets of groups in conflict: what one of each set brings, and what no
+    /// choice does.
+    #[test]
+    fn groups_in_conflict_are_looked_at_in_pairs() {
+        let group = |g: &str| format!("extra == 'group-3-app-{g}'");
+        let need = |name: &str, all: &[&str]| {
+            let marker: Vec<String> = all.iter().map(|g| group(g)).collect();
+            format!(
+                "{{ name = \"{name}\", marker = \"{}\" }}",
+                marker.join(" and ")
+            )
+        };
+        let lock = |more: usize| {
+            let mut groups: Vec<String> = ["a", "b", "c", "d"].map(str::to_string).into();
+            groups.extend((0..more).map(|i| format!("g{i}")));
+            let sets = |a: &str, b: &str| {
+                format!(
+                    "[{{ package = \"app\", group = \"{a}\" }}, {{ package = \"app\", group = \"{b}\" }}]"
+                )
+            };
+            let mut text = format!(
+                "version = 1\nrequires-python = \">=3.11\"\nconflicts = [{}, {}]\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = {{ virtual = \".\" }}\ndependencies = [{{ name = \"tool\" }}]\n[package.dev-dependencies]\n",
+                sets("a", "b"),
+                sets("c", "d")
+            );
+            for g in &groups {
+                text += &format!("{g} = [{{ name = \"of-{g}\" }}]\n");
+            }
+            let mut needs = vec![
+                need("never", &["a", "b"]),
+                need("pair", &["a", "d"]),
+                need("one", &["b"]),
+                "{ name = \"none\", marker = \"extra != 'group-3-app-a'\" }".to_string(),
+            ];
+            needs.extend(groups.iter().skip(4).map(|g| need("one", &[g])));
+            text += &format!(
+                "[[package]]\nname = \"tool\"\nversion = \"1\"\ndependencies = [{}]\n",
+                needs.join(", ")
+            );
+            for name in ["never", "pair", "one", "none"] {
+                text += &format!("[[package]]\nname = \"{name}\"\nversion = \"1\"\n");
+            }
+            text
+        };
+        let py = "[project]\nname = \"app\"\ndependencies = [\"tool\"]\n";
+        let of = |more: usize| {
+            locked_rows(&run(&[
+                file("pyproject.toml", py),
+                file("uv.lock", &lock(more)),
+            ]))
+        };
+        let want = [
+            "never 1; not installed dev",
+            "none 1 runtime",
+            "one 1 dev",
+            "pair 1 dev",
+            "tool 1 compile",
+        ];
+        assert_eq!(of(0), want);
+        assert_eq!(of(13), want);
+        // Too many to look at each: any of them may be there.
+        let any = [
+            "never 1 runtime",
+            "none 1 runtime",
+            "one 1 runtime",
+            "pair 1 runtime",
+            "tool 1 compile",
+        ];
+        assert_eq!(of(14), any);
+    }
+
+    /// What is followed from an entry of a `uv.lock`, and what is not.
+    #[test]
+    fn only_the_extras_that_are_asked_for_are_followed() {
+        let py = "[project]\nname = \"app\"\ndependencies = [\"tool[a]\"]\n[dependency-groups]\ndev = [\"plugin\"]\n[tool.uv.workspace]\nmembers = [\"m\"]\n";
+        let member = "[project]\nname = \"m\"\ndependencies = [\"left\"]\n";
+        let lock = r#"
+version = 1
+requires-python = ">=3.11"
+[manifest]
+members = ["app", "m"]
+[[package]]
+name = "app"
+version = "0"
+source = { virtual = "." }
+dependencies = [{ name = "tool", extra = ["a"] }]
+[package.dev-dependencies]
+dev = [{ name = "plugin" }]
+[[package]]
+name = "m"
+version = "0"
+source = { virtual = "m" }
+dependencies = [{ name = "left" }]
+[[package]]
+name = "tool"
+version = "1"
+[package.optional-dependencies]
+a = [{ name = "of-a" }]
+b = [{ name = "of-b" }]
+[[package]]
+name = "plugin"
+version = "1"
+dependencies = [{ name = "app" }]
+[[package]]
+name = "of-a"
+version = "1"
+[[package]]
+name = "of-b"
+version = "1"
+[[package]]
+name = "left"
+version = "1"
+"#;
+        let files = [
+            file("pyproject.toml", py),
+            file("m/pyproject.toml", member),
+            file("uv.lock", lock),
+        ];
+        // The plugin needs the project, and so all that this needs.
+        let want = [
+            "left 1 runtime",
+            "of-a 1 dev",
+            "of-a 1 runtime",
+            "of-b 1; not installed dev",
+            "plugin 1 dev",
+            "tool 1 compile",
+            "tool 1 dev",
+        ];
+        assert_eq!(locked_rows(&run(&files)), want);
+    }
+
+    /// What a `poetry.lock` says of an entry itself, in each of its formats.
+    #[test]
+    fn a_poetry_lock_says_what_its_entries_are_for() {
+        let project = |main: &str, more: &str| {
+            format!(
+                "[tool.poetry]\nname = \"app\"\n[tool.poetry.dependencies]\npython = \"^3.11\"\n{main}\n{more}\n"
+            )
+        };
+        let of = |py: &str, entries: &[(&str, &str)], format: &str| {
+            let entry = |(name, more): &(&str, &str)| {
+                format!("[[package]]\nname = \"{name}\"\nversion = \"1.0\"\n{more}\n")
+            };
+            let entries: String = entries.iter().map(entry).collect();
+            let lock = format!(
+                "{entries}[metadata]\nlock-version = \"{format}\"\npython-versions = \"^3.11\"\n"
+            );
+            locked_rows(&run(&[
+                file("pyproject.toml", py),
+                file("poetry.lock", &lock),
+            ]))
+        };
+        let web = "groups = [\"main\"]\nmarkers = \"extra == \\\"web\\\"\"";
+        let some = "groups = [\"main\"]\nmarkers = \"python_version < \\\"3.12\\\" or extra == \\\"web\\\"\"";
+        let both = "groups = [\"main\", \"dev\", \"tests\"]\nmarkers = {dev = \"python_version < \\\"3.10\\\"\"}";
+        // The manifest is not needed for it.
+        let bare = project("", "");
+        let entries = [
+            ("a", web),
+            ("b", some),
+            ("c", both),
+            ("d", "groups = [\"main\"]\nmarkers = \"<empty>\""),
+            ("e", "optional = true\ngroups = [\"main\"]"),
+        ];
+        let want = [
+            "a 1.0 optional",
+            "b 1.0 runtime",
+            "c 1.0 runtime",
+            "c 1.0 test",
+            "d 1.0; not installed dev",
+            "e 1.0 optional",
+        ];
+        assert_eq!(of(&bare, &entries, "2.1"), want);
+        // Before 1.5 there is one word, and it is `main` for a package of both.
+        let two = project(
+            "a = \"*\"",
+            "[tool.poetry.group.test.dependencies]\nb = \"*\"\nc = \"*\"",
+        );
+        let entries = [
+            (
+                "a",
+                "category = \"main\"\n[package.dependencies]\nc = \"*\"",
+            ),
+            ("b", "category = \"dev\""),
+            ("c", "category = \"main\""),
+            ("d", "category = \"main\""),
+            ("e", "category = \"main\"\noptional = true"),
+            ("f", "category = \"dev\""),
+        ];
+        let want = [
+            "a 1.0 compile",
+            "b 1.0 test",
+            "c 1.0 runtime",
+            "c 1.0 test",
+            "d 1.0 runtime",
+            "e 1.0 optional",
+            "f 1.0 dev",
+        ];
+        assert_eq!(of(&two, &entries, "1.1"), want);
+        // It is for the development, whatever the manifest says now.
+        let moved = project("b = \"*\"", "");
+        assert_eq!(of(&moved, &entries[1..2], "1.1"), ["b 1.0 dev"]);
+        // Without either the manifest says it.
+        let entries = [("a", "optional = true"), ("b", ""), ("z", "")];
+        let py = project(
+            "a = {version = \"*\", optional = true}",
+            "[tool.poetry.group.dev.dependencies]\nb = \"*\"",
+        );
+        assert_eq!(
+            of(&py, &entries, "2.0"),
+            ["a 1.0 optional", "b 1.0 dev", "z 1.0 dev"]
+        );
+        assert_eq!(of(&bare, &entries[..1], "2.0"), ["a 1.0 optional"]);
+    }
+
+    /// The first `poetry.lock` format does not list the extras of a package: any
+    /// may turn on what is optional.
+    #[test]
+    fn an_early_poetry_lock_leaves_open_what_an_extra_needs() {
+        let of = |tool: &str, format: &str| {
+            let py = format!(
+                "[tool.poetry]\nname = \"app\"\n[tool.poetry.dependencies]\npython = \"^3.11\"\ntool = {tool}\n"
+            );
+            let lock = format!(
+                "[[package]]\nname = \"left\"\nversion = \"1.0\"\n[[package]]\nname = \"tool\"\nversion = \"1.0\"\n[package.dependencies]\nleft = {{version = \"*\", optional = true}}\n[metadata]\n{format}python-versions = \"^3.11\"\n"
+            );
+            let files = [file("pyproject.toml", &py), file("poetry.lock", &lock)];
+            locked_rows(&run(&files)).remove(0)
+        };
+        let with = "{version = \"*\", extras = [\"x\"]}";
+        let new = "lock-version = \"2.0\"\n";
+        assert_eq!(of(with, ""), "left 1.0 runtime");
+        assert_eq!(of(with, new), "left 1.0; not installed dev");
+        assert_eq!(of("\"*\"", ""), "left 1.0; not installed dev");
+    }
+
+    /// An older `poetry.lock` does not say which of two versions is for which
+    /// version of Python: Poetry takes the highest that all requirements there
+    /// admit, and that is for this version of Python.
+    #[test]
+    fn poetry_takes_the_highest_version_that_is_admitted() {
+        let of = |py: &str, tool: &str, new: &str| {
+            let lock = format!(
+                "[[package]]\nname = \"left\"\nversion = \"1.0\"\n[[package]]\nname = \"left\"\nversion = \"2.0\"\n{new}\n[[package]]\nname = \"tool\"\nversion = \"1.0\"\n[package.dependencies]\n{tool}\n[metadata]\nlock-version = \"2.0\"\npython-versions = \"^3.11\"\n"
+            );
+            let py = format!(
+                "[tool.poetry]\nname = \"app\"\n[tool.poetry.dependencies]\npython = \"^3.11\"\n{py}\n"
+            );
+            let mut rows = locked_rows(&run(&[
+                file("pyproject.toml", &py),
+                file("poetry.lock", &lock),
+            ]));
+            // The rows of `odd` count where the project does not ask for it.
+            let odd = !py.contains("odd");
+            rows.retain(|r| r.starts_with("left") || odd && r.starts_with("odd"));
+            rows
+        };
+        let all = "left = \"*\"\ntool = \"*\"";
+        let old = "1.0; not installed dev";
+        assert_eq!(
+            of(all, "", ""),
+            [format!("left {old}"), "left 2.0 compile".into()]
+        );
+        assert_eq!(
+            of(all, "left = \"<2\"", ""),
+            ["left 1.0 compile", "left 2.0; not installed dev"]
+        );
+        assert_eq!(
+            of(all, "left = {version = \"<2\", python = \"<3.12\"}", ""),
+            ["left 1.0 compile", "left 2.0 compile"]
+        );
+        assert_eq!(
+            of(all, "", "python-versions = \">=3.13\""),
+            ["left 1.0 compile", "left 2.0 compile"]
+        );
+        // None will do: the lockfile is older than what asks for it.
+        let open = ["left 1.0 || 2.0 compile", "left 1.0 || 2.0 compile"];
+        assert_eq!(of("left = \">=3\"", "", ""), open);
+        // The highest of one refuses the highest of the other, and which of
+        // them stays depends on the one that Poetry looks at first.
+        let odd = "[package.dependencies]\nodd = \"<2\"\n[[package]]\nname = \"odd\"\nversion = \"1.0\"\n[[package]]\nname = \"odd\"\nversion = \"2.0\"";
+        assert_eq!(of("left = \"*\"\nodd = \"*\"", "", odd), open);
+        // With one version of what refuses it that is certain.
+        assert_eq!(
+            of("left = \">=2\"\nodd = \"*\"", "", odd),
+            ["left 1.0; not installed dev", "left 2.0 compile"]
+        );
+        // An extra comes with the project, and a group also without it.
+        let web = "left = {version = \"<2\", optional = true}\ntool = \"*\"\n[tool.poetry.extras]\nweb = [\"left\"]";
+        assert_eq!(
+            of(web, "left = \"*\"", ""),
+            ["left 1.0 optional", "left 2.0 runtime"]
+        );
+        let web = "left = {version = \"*\", optional = true}\ntool = \"*\"\n[tool.poetry.extras]\nweb = [\"left\"]";
+        assert_eq!(
+            of(web, "left = \"<2\"", ""),
+            [
+                "left 1.0 optional",
+                "left 1.0 runtime",
+                "left 2.0; not installed dev"
+            ]
+        );
+        // What only the highest of another one asks for is taken after it.
+        assert_eq!(
+            of("left = \"*\"", "", odd),
+            [
+                "left 1.0; not installed dev",
+                "left 2.0 compile",
+                "odd 1.0 runtime",
+                "odd 2.0; not installed dev"
+            ]
+        );
+        // The project asks for it on one version of Python, and gets another
+        // one there than the tool on the others.
+        let part = "left = {version = \"<2\", python = \"<3.12\"}\ntool = \"*\"";
+        assert_eq!(
+            of(part, "left = \"*\"", ""),
+            ["left 1.0 compile", "left 2.0 runtime"]
+        );
+        // Its requirement admits both, and the other one is for another Python.
+        let any = part.replace("version = \"<2\"", "version = \"*\"");
+        let each = "left = [{version = \"<2\", python = \"<3.12\"}, {version = \">=2\", python = \">=3.12\"}]";
+        assert_eq!(of(&any, each, ""), ["left 1.0 compile", "left 2.0 runtime"]);
+        let part = part.replace("python = \"<3.12\"", "platform = \"win32\"");
+        assert_eq!(
+            of(&part, "left = \"*\"", ""),
+            ["left 1.0 compile", "left 2.0 runtime"]
+        );
+        // One that no version of Python of the project has, beside a lockfile
+        // that is older than this.
+        let gone = "left = {version = \"*\", python = \"<3.11\"}";
+        assert_eq!(of(gone, "", ""), ["left 1.0 dev", "left 2.0 dev"]);
+        let dev = "tool = \"*\"\n[tool.poetry.group.dev.dependencies]\nleft = \"*\"";
+        assert_eq!(
+            of(dev, "left = \"<2\"", ""),
+            ["left 1.0 dev", "left 1.0 runtime", "left 2.0 dev"]
+        );
     }
 
     #[test]
@@ -10304,6 +10665,175 @@ source = { registry = "https://pypi.org/simple" }
         };
         let (few, many) = (steps(400), steps(1600));
         assert!(many < few * 6, "{few} {many}");
+    }
+
+    /// The version of each of a row of packages depends on that of the one
+    /// before. A long row is not followed to its end, and the rest left open.
+    #[test]
+    fn a_long_row_of_choices_is_left_open() {
+        let last = |n: usize| {
+            let mut lock = String::new();
+            for i in 0..n {
+                lock += &format!(
+                    "[[package]]\nname = \"p{i}\"\nversion = \"1.0\"\n[package.dependencies]\np{} = \"<2\"\n[[package]]\nname = \"p{i}\"\nversion = \"2.0\"\n",
+                    i + 1
+                );
+            }
+            lock += "[metadata]\nlock-version = \"2.0\"\npython-versions = \"^3.11\"\n";
+            let py = "[tool.poetry]\nname = \"app\"\n[tool.poetry.dependencies]\npython = \"^3.11\"\np0 = \"<2\"\n";
+            let files = [file("pyproject.toml", py), file("poetry.lock", &lock)];
+            let mut rows = locked_rows(&run(&files));
+            rows.retain(|r| r.starts_with(&format!("p{} ", n - 1)));
+            rows
+        };
+        assert_eq!(last(6), ["p5 1.0 runtime", "p5 2.0; not installed dev"]);
+        let open = ["p39 1.0; or none runtime", "p39 2.0; not installed dev"];
+        assert_eq!(last(40), open);
+    }
+
+    /// Each group is installed alone, with the project, and with all others.
+    #[test]
+    fn a_group_can_have_another_version_beside_others() {
+        let entries: String = ["1.0", "2.0", "3.0"]
+            .map(|v| format!("[[package]]\nname = \"left\"\nversion = \"{v}\"\n"))
+            .concat();
+        let lock = entries + "[metadata]\nlock-version = \"2.0\"\npython-versions = \"^3.11\"\n";
+        let py = "[tool.poetry]\nname = \"app\"\n[tool.poetry.dependencies]\npython = \"^3.11\"\nleft = \"<3\"\n[tool.poetry.group.dev.dependencies]\nleft = \"*\"\n[tool.poetry.group.test.dependencies]\nleft = \"<2\"\n";
+        let rows = locked_rows(&run(&[
+            file("pyproject.toml", py),
+            file("poetry.lock", &lock),
+        ]));
+        let want = [
+            "left 1.0 dev",
+            "left 1.0 test",
+            "left 2.0 compile",
+            "left 2.0 dev",
+            "left 3.0 dev",
+        ];
+        assert_eq!(rows, want);
+    }
+
+    /// Many groups, each with a choice between versions, and many rounds of it.
+    #[test]
+    fn many_groups_and_choices_take_few_steps() {
+        let steps = |n: usize, groups: usize| {
+            let mut lock = String::new();
+            for i in 0..n {
+                let next = i + 1;
+                lock += &format!(
+                    "[[package]]\nname = \"p{i}\"\nversion = \"2\"\n[package.dependencies]\np{next} = \"<2\"\n[[package]]\nname = \"p{i}\"\nversion = \"1\"\n[package.dependencies]\np{next} = \"*\"\n"
+                );
+            }
+            lock += "[metadata]\nlock-version = \"2.0\"\n";
+            let group = |g: usize| {
+                format!(
+                    "[tool.poetry.group.g{g}.dependencies]\np{g} = \"*\"\np{} = \"*\"\n",
+                    g + 1
+                )
+            };
+            let py: String = (0..groups).map(group).collect();
+            let files = [file("pyproject.toml", &py), file("poetry.lock", &lock)];
+            crate::work::steps_of(|| {
+                run(&files);
+            })
+        };
+        let (few, many) = (steps(300, 12), steps(1200, 12));
+        assert!(many < few * 6, "{few} {many}");
+        assert!(steps(1200, 200) < many * 2);
+    }
+
+    /// Each search is small, and there are very many of them: one for each two
+    /// groups. What is left out then may be there.
+    #[test]
+    fn many_searches_have_an_end_together() {
+        let groups: Vec<String> = (0..16).map(|g| format!("g{g}")).collect();
+        let sets: Vec<String> = groups
+            .iter()
+            .map(|g| format!("[{{ package = \"app\", group = \"{g}\" }}]"))
+            .collect();
+        let needs: Vec<String> = (0..600).map(|i| format!("{{ name = \"p{i}\" }}")).collect();
+        let mut lock = format!(
+            "version = 1\nconflicts = [{}]\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = {{ virtual = \".\" }}\ndependencies = [{}]\n[package.dev-dependencies]\n",
+            sets.join(", "),
+            needs.join(", ")
+        );
+        for g in &groups {
+            lock += &format!("{g} = [{{ name = \"p0\" }}]\n");
+        }
+        // Only all of the groups together bring it.
+        let all: Vec<String> = groups
+            .iter()
+            .map(|g| format!("extra == 'group-3-app-{g}'"))
+            .collect();
+        for i in 0..600 {
+            let marker = all.join(" and ");
+            let odd = format!(", {{ name = \"odd\", marker = \"{marker}\" }}");
+            let odd = if i == 0 { odd.as_str() } else { "" };
+            lock += &format!(
+                "[[package]]\nname = \"p{i}\"\nversion = \"1\"\ndependencies = [{{ name = \"left\" }}{odd}]\n"
+            );
+        }
+        for i in 0..60 {
+            lock += &format!("[[package]]\nname = \"left\"\nversion = \"{i}\"\n");
+        }
+        lock += "[[package]]\nname = \"odd\"\nversion = \"1\"\n";
+        let py = "[project]\nname = \"app\"\n";
+        let files = [file("pyproject.toml", py), file("uv.lock", &lock)];
+        let mut out = None;
+        let steps = crate::work::steps_of(|| out = Some(run(&files)));
+        let out = out.unwrap();
+        let capped = |d: &Diagnostic| d.code == DiagCode::CountCap;
+        assert!(out.diagnostics.iter().any(capped));
+        assert!(locked_rows(&out).contains(&"odd 1 runtime".to_string()));
+        assert!(steps < 4_000_000, "{steps}");
+    }
+
+    /// Long markers, each to be read again for every group in conflict.
+    #[test]
+    fn long_markers_and_many_groups_in_conflict_take_few_steps() {
+        let steps = |n: usize| {
+            let groups: Vec<String> = (0..16).map(|g| format!("g{g}")).collect();
+            let sets: Vec<String> = groups
+                .iter()
+                .map(|g| format!("[{{ package = \"app\", group = \"{g}\" }}]"))
+                .collect();
+            let mut lock = format!(
+                "version = 1\nrequires-python = \">=3.8\"\nconflicts = [{}]\n[[package]]\nname = \"app\"\nversion = \"0\"\nsource = {{ virtual = \".\" }}\ndependencies = [{{ name = \"p0\" }}]\n[package.dev-dependencies]\n",
+                sets.join(", ")
+            );
+            for g in &groups {
+                lock += &format!("{g} = [{{ name = \"p0\" }}]\n");
+            }
+            let part = |i: usize| {
+                let g = &groups[i % 16];
+                format!(
+                    "(python_full_version < '3.{}.{}' and platform_machine == 'm{}' and extra == 'group-3-app-{g}')",
+                    8 + i % 6,
+                    i % 11,
+                    i % 40
+                )
+            };
+            for i in 0..n {
+                let parts: Vec<String> = (i..i + 100).map(part).collect();
+                lock += &format!(
+                    "[[package]]\nname = \"p{i}\"\nversion = \"1\"\ndependencies = [{{ name = \"p{}\" }}, {{ name = \"p{}\", marker = \"{}\" }}]\n",
+                    i + 1,
+                    i + 2,
+                    parts.join(" or ")
+                );
+            }
+            let py = "[project]\nname = \"app\"\ndependencies = [\"p0\"]\n";
+            let files = [file("pyproject.toml", py), file("uv.lock", &lock)];
+            (
+                lock.len() as u64,
+                crate::work::steps_of(|| {
+                    run(&files);
+                }),
+            )
+        };
+        let ((_, few), (len, many)) = (steps(50), steps(400));
+        assert!(many < few * 16, "{few} {many}");
+        assert!(many < len * 400, "{len} {many}");
     }
 
     /// The entries of a lockfile do not each repeat a long list of extras.

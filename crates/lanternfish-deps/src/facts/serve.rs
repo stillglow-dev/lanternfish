@@ -24,7 +24,9 @@ use serde::Serialize;
 use super::eco::LOWEST_APPLICABLE;
 use super::{Fact, Selection, Slot, Source, select};
 use crate::model::{Coordinate, Ecosystem, Scope};
-use crate::python_dotnet::{LEFT_OUT_BY_MARKER, NOT_IN_PROJECT_CODE};
+use crate::python_dotnet::{
+    LEFT_OUT_BY_MARKER, NOT_IN_PROJECT_CODE, NOT_SAID, is_one_of, locked_reason,
+};
 use crate::query::{self, EdgeOut, Visible, cite, scope_rank};
 use crate::version::{Range, Version, parse_query_range, parse_range};
 
@@ -174,6 +176,12 @@ impl ResolvedOut {
     /// project leaves out: no version is missing.
     pub fn is_left_out(&self) -> bool {
         has_code(self.reason.as_deref(), LEFT_OUT_BY_MARKER)
+    }
+
+    /// Whether it is that of a lockfile which does not say that it is there.
+    pub(crate) fn is_not_said(&self) -> bool {
+        self.source == "locked" && self.kind == "range"
+            || has_code(self.reason.as_deref(), NOT_SAID)
     }
 
     /// Whether every tool installs something for the requirement.
@@ -1014,10 +1022,26 @@ fn bucket_rank(b: Option<&str>) -> u8 {
 /// else the declared constraint as a range.
 pub(crate) fn graph_value(r: &query::DepRow) -> ResolvedOut {
     let c = Some(cite(&r.repo, &r.ref_name, &r.path, r.line));
+    let of_python = r.ecosystem == Ecosystem::Pypi.as_str();
+    let why = r.locked.as_deref().filter(|_| of_python);
+    let why = why.and_then(|l| Some(format!("{} {l}", locked_reason(l)?)));
     match (&r.locked, &r.constraint_raw) {
+        _ if why.is_some() => ResolvedOut {
+            value: None,
+            kind: "unresolved".into(),
+            source: "locked".into(),
+            reason: why,
+            cite: c,
+            notes: Vec::new(),
+            settles: Settles::AsStated,
+        },
         (Some(l), _) if !l.is_empty() => ResolvedOut {
             value: Some(l.clone()),
-            kind: "exact".into(),
+            kind: if of_python && is_one_of(l) {
+                "range".into()
+            } else {
+                "exact".into()
+            },
             source: "locked".into(),
             reason: None,
             cite: c,

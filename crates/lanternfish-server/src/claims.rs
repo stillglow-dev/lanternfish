@@ -1656,11 +1656,19 @@ impl Call<'_> {
             .collect();
         let at = short(&t.id, &t.ref_name);
         // What a lockfile says of a scope is not what the project declares: the
-        // package can be there at run time for another one.
-        let own_only = via == "direct" && c.ecosystem == lanternfish_deps::Ecosystem::Pypi;
-        let scopes_of = |e: &EdgeOut| match own_only && !e.declared.is_empty() {
-            true => e.declared.iter().map(|f| f.scope.clone()).collect(),
-            false => e.scopes.clone(),
+        // package can be there at run time for another one. Nor is it there in
+        // the scope of an entry that nothing installs.
+        let python = c.ecosystem == lanternfish_deps::Ecosystem::Pypi;
+        let own_only = via == "direct" && python;
+        let scopes_of = |e: &EdgeOut| -> Vec<String> {
+            if !python || (own_only && e.declared.is_empty()) {
+                return e.scopes.clone();
+            }
+            let mut all: Vec<String> = e.declared.iter().map(|f| f.scope.clone()).collect();
+            if !own_only {
+                all.extend(e.locked_scopes().map(str::to_string));
+            }
+            all
         };
         let in_scope = |e: &EdgeOut| scopes_of(e).iter().any(|x| scope_ok(scope, x));
         let direct: Vec<&EdgeOut> = edges
@@ -1679,27 +1687,12 @@ impl Call<'_> {
                 &cs,
             );
             let settled = matches!(&verdict, DirectV::Done(v) if v.verdict == "supported");
-            // A lockfile can have another version of it for a package that needs
-            // it too.
-            let mut unsure = None;
             if let (true, "any", "any", None) = (!settled, via, want, &range) {
-                // Or it is there for such a package only.
-                let there = |e: &&&EdgeOut| e.in_lock.iter().any(|(s, _)| built_in(scope, s));
+                // It is there for another package that needs it.
+                let there = |e: &&&EdgeOut| e.is_locked(|s| built_in(scope, s));
                 if let Some(e) = direct.iter().find(there) {
                     let why = format!("{at} pins {cs} in a lockfile (transitive)");
                     return Ok(V::sup("path", why).ev(edge_cites(e)));
-                }
-            }
-            if let (true, "any", "any", Some((rs, rr))) = (!settled, via, want, &range) {
-                for e in &direct {
-                    let found = e.buckets_in_lock(c.ecosystem, rr, |s| built_in(scope, s));
-                    if found.contains(&Some("inside")) {
-                        let why = format!("{at} pins {cs} inside {rs} in a lockfile");
-                        return Ok(V::sup("path", why).ev(edge_cites(e)));
-                    }
-                    if found.iter().any(|b| *b != Some("outside")) {
-                        unsure = Some(e);
-                    }
                 }
             }
             match verdict {
@@ -1707,10 +1700,6 @@ impl Call<'_> {
                 // one that was not read may: a declaration in a file that
                 // gave no module, or (any route) an indirect copy.
                 DirectV::Done(v) if matches!(v.code, "fact_outside" | "exposure_mismatch") => {
-                    if let Some(e) = unsure {
-                        let why = format!("a version of {cs} in a lockfile of {at} is not settled");
-                        return Ok(V::unv("fact_maybe", why).ev(edge_cites(e)));
-                    }
                     match self.indirect_gap(
                         t,
                         &vis,
@@ -1773,12 +1762,12 @@ impl Call<'_> {
         }
         // Transitive: a lockfile pin, then a walk from the publisher. What a
         // Python project needs to run is there for its development too.
-        let python = c.ecosystem == lanternfish_deps::Ecosystem::Pypi;
-        let for_dev = |e: &EdgeOut| python && e.scopes.iter().any(|x| built_in(scope, x));
+        let for_dev = |e: &EdgeOut| python && scopes_of(e).iter().any(|x| built_in(scope, x));
         let pins: Vec<&EdgeOut> = edges
             .iter()
             .copied()
             .filter(|e| e.transitive && (in_scope(e) || for_dev(e)))
+            .filter(|e| !python || e.is_locked(|s| built_in(scope, s)))
             .collect();
         if let Some(e) = pins.first()
             && want == "any"
@@ -2733,10 +2722,13 @@ fn direct_verdict(
         );
     }
     let Some((rs, rr)) = range else {
-        let Some(e) = cands
-            .iter()
-            .find(|e| !e.is_left_out(|s| scope_ok(scope, s)))
-        else {
+        let python = eco == lanternfish_deps::Ecosystem::Pypi;
+        let asked = |e: &EdgeOut| {
+            let here = e.declared.iter().any(|f| scope_ok(scope, &f.scope));
+            (here || !python) && !e.is_left_out(|s| scope_ok(scope, s))
+        };
+        let locked = |e: &EdgeOut| python && !own_only && e.is_locked(|s| built_in(scope, s));
+        let Some(e) = cands.iter().find(|e| asked(e) || locked(e)) else {
             return DirectV::Hold(
                 V::unv(
                     "fact_unresolved",
@@ -2758,15 +2750,11 @@ fn direct_verdict(
         .iter()
         .flat_map(|e| {
             let left_out = e.is_left_out(|s| scope_ok(scope, s));
-            // Beside a requirement that nothing installs, the lockfile says
-            // what is there.
-            let locked = match left_out && !own_only {
-                true => e.buckets_in_lock(eco, rr, |s| built_in(scope, s)),
-                false => Vec::new(),
-            };
-            let mut found = match locked.is_empty() {
+            // For what is there the lockfile has a word for each scope, and for
+            // what is declared each requirement.
+            let mut found = match own_only {
                 true => e.buckets(eco, rr, |s| built_in(scope, s)),
-                false => locked,
+                false => e.buckets_there(eco, rr, |s| built_in(scope, s)),
             };
             if left_out && own_only {
                 // What another scope installs is not what this one asks for.
@@ -2777,6 +2765,11 @@ fn direct_verdict(
         })
         .collect();
     if let Some((e, _)) = buckets.iter().find(|(_, b)| *b == "inside") {
+        if !e.declared.is_empty() && !e.declared.iter().any(|f| scope_ok(scope, &f.scope)) {
+            // It is there for another package that needs it.
+            let why = format!("{at} pins {cs} inside {rs} in a lockfile");
+            return DirectV::Done(V::sup("path", why).ev(edge_cites(e)));
+        }
         return DirectV::Done(
             V::sup("edge", format!("{at} declares {cs}, built inside {rs}"))
                 .ev(edge_cites(e))

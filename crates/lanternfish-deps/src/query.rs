@@ -803,8 +803,57 @@ impl EdgeOut {
         range: &crate::version::Range,
         wanted: impl Fn(&str) -> bool,
     ) -> Vec<Option<&'static str>> {
-        let of = self.in_lock.iter().filter(|(s, _)| wanted(s));
-        of.map(|(_, r)| Some(r.bucket(eco, range))).collect()
+        let bucket = |r: &crate::facts::serve::ResolvedOut| match r.bucket(eco, range) {
+            // One of them may not be there at all.
+            "inside" if r.is_not_said() => "maybe",
+            found => found,
+        };
+        self.locked_in(wanted).map(|r| Some(bucket(r))).collect()
+    }
+
+    /// The versions of the lockfile that are installed in a scope which
+    /// `wanted` takes.
+    fn locked_in(
+        &self,
+        wanted: impl Fn(&str) -> bool,
+    ) -> impl Iterator<Item = &crate::facts::serve::ResolvedOut> {
+        let of = self.in_lock.iter().filter(move |(s, _)| wanted(s));
+        of.map(|(_, r)| r).filter(|r| !r.is_left_out())
+    }
+
+    /// Whether a lockfile has it for certain in a scope that `wanted` takes.
+    pub fn is_locked(&self, wanted: impl Fn(&str) -> bool) -> bool {
+        self.locked_in(wanted).any(|r| !r.is_not_said())
+    }
+
+    /// The scopes that it may be installed in for a lockfile.
+    pub fn locked_scopes(&self) -> impl Iterator<Item = &str> {
+        let of = self.in_lock.iter().filter(|(_, r)| !r.is_left_out());
+        of.map(|(s, _)| s.as_str())
+    }
+
+    /// Where all that is there in a scope which `wanted` takes lies against
+    /// `range`. A lockfile has a row for each version and scope: beside these a
+    /// requirement counts only when no lockfile is for it.
+    pub fn buckets_there(
+        &self,
+        eco: Ecosystem,
+        range: &crate::version::Range,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Vec<Option<&'static str>> {
+        let mut found = self.buckets_in_lock(eco, range, &wanted);
+        if found.is_empty() {
+            return self.buckets(eco, range, wanted);
+        }
+        let one = match (self.by_scope.as_slice(), self.declared.as_slice()) {
+            ([], [d]) => self.resolved.as_ref().filter(|_| wanted(&d.scope)),
+            _ => None,
+        };
+        let several = self.by_scope.iter().filter(|(s, _)| wanted(s));
+        let own = several.map(|(_, r)| r).chain(one);
+        let own = own.filter(|r| r.source != "lockfile" && r.may_be_built());
+        found.extend(own.map(|r| Some(r.bucket(eco, range))));
+        found
     }
 
     /// Whether each requirement of the module in a scope that `wanted` takes is
@@ -1017,13 +1066,7 @@ fn values_by_scope(
         return Ok(Vec::new());
     }
     let ids = declared.iter().map(|r| r.id);
-    let mut out = crate::facts::serve::row_values(conn, declared[0].module_id, ids, vis)?;
-    // Beside build requirements only, the lockfile speaks for the others.
-    if !out.is_empty() && declared.iter().all(build) {
-        let value = |r: &&DepRow| (r.scope.clone(), crate::facts::serve::graph_value(r));
-        out.extend(locked.iter().map(value));
-    }
-    Ok(out)
+    crate::facts::serve::row_values(conn, declared[0].module_id, ids, vis)
 }
 
 /// The published-form verdict of an edge from the verdicts of its rows (one
@@ -1213,8 +1256,7 @@ pub fn dependents(
                 version_match(eco, range, &e)
             } else {
                 let wanted = |s: &str| f.scope_ok(&[s.to_string()]);
-                let mut found = e.buckets(eco, range, wanted);
-                found.extend(e.buckets_in_lock(eco, range, wanted));
+                let found = e.buckets_there(eco, range, wanted);
                 if found.contains(&Some("inside")) {
                     Some(true)
                 } else {
