@@ -7,7 +7,14 @@
 //! - every metric, log event and `lanternfish-daemon` subcommand the guide
 //!   (and the unit and image) name exists in the daemon;
 //! - every test the threat model cites as evidence exists in the
-//!   workspace.
+//!   workspace;
+//! - the Claude Code plugin's manifests and skills (`agent_plugin`), and what
+//!   the server answers to a narrowed search (`agent_narrowing`).
+
+#[path = "docs_checks/agent_narrowing.rs"]
+mod agent_narrowing;
+#[path = "docs_checks/agent_plugin.rs"]
+mod agent_plugin;
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;

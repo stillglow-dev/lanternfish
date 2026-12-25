@@ -1,0 +1,15 @@
+{
+  "name": "lanternfish",
+  "description": "The lanternfish agent kit, from the lanternfish repository",
+  "owner": {
+    "name": "stillglow",
+    "url": "https://lanternfish.io"
+  },
+  "plugins": [
+    {
+      "name": "lanternfish",
+      "source": "./docs/agents",
+      "description": "Code search across your organisation's repositories and branches, through your own lfrg"
+    }
+  ]
+}
