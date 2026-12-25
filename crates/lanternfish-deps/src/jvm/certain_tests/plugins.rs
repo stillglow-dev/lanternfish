@@ -430,3 +430,83 @@ fn a_processor_with_a_property_in_its_name_is_certain() {
         .replace("<path>", "<path combine.self=\"remove\">");
     assert_eq!(both(&files, POM), None);
 }
+
+/// An import brings the `<dependencyManagement>` of a BOM and nothing of its
+/// `<pluginManagement>`, nor of that of its parent, and a BOM that is not here
+/// is not what a plugin has its version from. A parent is another matter.
+#[test]
+fn a_bom_gives_a_plugin_no_version() {
+    let bare = build("", &plug("", ""));
+    let has_plugin = build(&plug("3", ""), "");
+    let imports = |id: &str| manages(&import(id));
+    let up = |id: &str| {
+        format!(
+            "<parent><groupId>g</groupId><artifactId>{id}</artifactId><version>1</version></parent>"
+        )
+    };
+    let reason = |files: &Files<'_>| -> (Option<String>, String) {
+        let all = facts_of(files);
+        let m = all.iter().find(|m| m.manifest_path == POM).expect("one");
+        let mut of = m.facts.iter().filter(|f| f.name == LEFT);
+        let f = of.next().expect("the plugin");
+        assert!(of.next().is_none());
+        let v = select_all(&m.sources, f, Slot::Build).expect("a slot");
+        (v.value, v.reason.unwrap_or_default())
+    };
+    let none = reason(&poms(&[("r", bare.clone())]));
+    assert_eq!(none.0, None);
+    let app = imports("b1") + &bare;
+    for (what, files) in [
+        (
+            "its own",
+            poms(&[("r", app.clone()), ("b1", has_plugin.clone())]),
+        ),
+        (
+            "of its parent",
+            poms(&[
+                ("r", app.clone()),
+                ("b1", up("p")),
+                ("p", has_plugin.clone()),
+            ]),
+        ),
+        (
+            "of a BOM in it",
+            poms(&[
+                ("r", app.clone()),
+                ("b1", imports("b2")),
+                ("b2", has_plugin.clone()),
+            ]),
+        ),
+        (
+            "of its profile",
+            poms(&[("r", app.clone()), ("b1", on(&has_plugin))]),
+        ),
+        (
+            "of the BOM of a parent",
+            poms(&[
+                ("r", up("p") + &bare),
+                ("p", imports("b1")),
+                ("b1", has_plugin.clone()),
+            ]),
+        ),
+        ("not here", poms(&[("r", app.clone())])),
+        (
+            "its parent is not here",
+            poms(&[("r", app.clone()), ("b1", up("gone"))]),
+        ),
+    ] {
+        assert_eq!(reason(&files), none, "{what}");
+    }
+    // Its own and that of a parent count beside a BOM.
+    let own = imports("b1") + &build(&plug("2", ""), &plug("", ""));
+    let files = poms(&[("r", own), ("b1", has_plugin.clone())]);
+    assert_eq!(reason(&files).0.as_deref(), Some("2"));
+    let files = poms(&[("r", up("b1") + &app), ("b1", has_plugin)]);
+    assert_eq!(reason(&files).0.as_deref(), Some("3"));
+    let files = poms(&[("r", up("gone") + &app)]);
+    assert!(
+        reason(&files).1.starts_with("external_parent"),
+        "{:?}",
+        reason(&files)
+    );
+}

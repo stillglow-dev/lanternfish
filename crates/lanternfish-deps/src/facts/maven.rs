@@ -48,14 +48,15 @@
 //!   chain are direct facts of the module (note `inherited`, no
 //!   `declared_at`) unless a nearer link declares the same key.
 //! - **Plugins**: `build-plugin` facts for declared versions, versionless
-//!   ones from `pluginManagement` of the parent chain.
+//!   ones from `pluginManagement` of the parent chain. An imported BOM has
+//!   no part in them ([`super::PLUGIN`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{
     CAP_SENTINEL, Candidate, Cite, Combine, DECLARED_TWICE, Fact, Hop, MAX_HOPS, MAX_PUBLISHERS,
-    MAX_SOURCES, MAX_SOURCES_TOTAL, MAX_WORLDS, ModuleFacts, PUBLISHER_CAP, Publisher, Role, Slot,
-    Source, SourceKind, ValueKind,
+    MAX_SOURCES, MAX_SOURCES_TOTAL, MAX_WORLDS, ModuleFacts, PLUGIN, PUBLISHER_CAP, Publisher,
+    Role, Slot, Source, SourceKind, ValueKind,
 };
 use crate::jvm::tools::{
     ToolOf, Used, build_classpath, clashes, files_of, has_other_spelling, spelled,
@@ -2896,6 +2897,9 @@ impl Builder<'_, '_> {
                         let plugins = sec.plugin_managed.iter();
                         for (at, e) in own.chain(plugins.map(|e| (At::PluginManaged, e))) {
                             let plugin = at == At::PluginManaged;
+                            if plugin && !unit.is_module {
+                                break;
+                            }
                             // An entry without a version is one too.
                             if (plugin && e.version.is_none()) || main.contains(&entry_key(at, e)) {
                                 continue;
@@ -2956,6 +2960,10 @@ impl Builder<'_, '_> {
                         };
                         for (plugin, list) in [(false, &sec.managed), (true, &sec.plugin_managed)] {
                             for (nth, e) in list.iter().enumerate() {
+                                // An import brings no plugins.
+                                if plugin && !unit.is_module {
+                                    break;
+                                }
                                 // One that is not handed down gives no version,
                                 // which the plugin of the child has to say.
                                 let is_kept = match plugin && cond.is_none() {
@@ -3169,7 +3177,7 @@ impl Builder<'_, '_> {
                                 }
                                 let mut notes = Vec::new();
                                 if plugin {
-                                    notes.push("plugin".to_string());
+                                    notes.push(PLUGIN.to_string());
                                 }
                                 if !own_decl {
                                     notes.push("inherited".to_string());
@@ -3272,7 +3280,7 @@ impl Builder<'_, '_> {
         );
         let mut folded: BTreeMap<FoldKey, (Fact, bool, Vec<Above>)> = BTreeMap::new();
         for (f, (variant, scoped, above, entry)) in direct {
-            let plugin = f.notes.iter().any(|n| n == "plugin");
+            let plugin = f.notes.iter().any(|n| n == PLUGIN);
             let key = (
                 f.name.clone(),
                 f.scope,

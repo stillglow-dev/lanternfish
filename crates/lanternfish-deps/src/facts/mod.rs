@@ -179,12 +179,17 @@ use crate::version::{Scheme, Version};
 /// an included build, for one beside a plugin with `apply false`, and for a
 /// project that a closure is given and hands on. 28 to 35 were given to changes
 /// made beside this one. New in 42: what the .NET SDK adds to a project has a
-/// source of its own.
+/// source of its own, and an imported BOM gives a Maven plugin no version.
 /// 21, 23, 26 to 33, 36 to 38 and 41 are left out: other changes that are not in
 /// here can have them.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
 pub const RESOLVER_VERSION: &str = "42";
+
+/// The note on the fact of a Maven plugin. An import brings the
+/// `<dependencyManagement>` of a BOM only, so no BOM, here or not, has a say in
+/// the version of one.
+pub const PLUGIN: &str = "plugin";
 
 /// The reason of a value that another entry for the same package can change.
 pub const DECLARED_TWICE: &str = "declared_twice";
@@ -715,6 +720,8 @@ struct Walk<'a> {
     by_seq: std::collections::HashMap<u32, usize>,
     worlds: usize,
     capped: bool,
+    /// The fact is that of a [`PLUGIN`].
+    plugin: bool,
 }
 
 impl<'a> Walk<'a> {
@@ -755,6 +762,10 @@ impl<'a> Walk<'a> {
             let Some(s) = self.sources.get(i) else {
                 break;
             };
+            // The parents come before every import.
+            if self.plugin && s.kind == SourceKind::Bom {
+                break;
+            }
             if !self.active(i, world) {
                 i += 1;
                 continue;
@@ -1163,6 +1174,7 @@ pub fn select(
         by_seq,
         worlds: 1,
         capped: false,
+        plugin: fact.notes.iter().any(|n| n == PLUGIN),
     };
     let mut world = vec![None; owned.len()];
     let outcomes = w.walk(0, &mut world, Vec::new(), Vec::new());
