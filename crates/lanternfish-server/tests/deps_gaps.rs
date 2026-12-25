@@ -3630,6 +3630,18 @@ fn an_unread_workspace_root_is_told_for_a_member() {
             }
         }
     }
+    // Only a Python project has such a root.
+    let go = "module h.test/m\n\ngo 1.22\n\nrequire h.test/left v1.0.0\n";
+    let files = [("pyproject.toml", broken.as_str()), ("libs/go/go.mod", go)];
+    let dir = fixture_dir();
+    let f = build(&dir, vec![repo(&dir, "r/go", &files)]);
+    let core = core_on(&f, &f.graph, &["r/go"], Arm::Full);
+    for indirect in [false, true] {
+        let args =
+            json!({"repo": "r/go", "module": "libs/go/go.mod", "include_lock_only": indirect});
+        let a = ask(&core, "lf_deps_build_facts", args);
+        assert!(reasons(&a).is_empty(), "{a}");
+    }
 }
 
 /// What the build requirements of a Python project pull in is in no lockfile:
@@ -3658,7 +3670,7 @@ fn build_requirements_are_told_by_name() {
     let both = lock(&["left", "deep", "hatchling", "hatch-vcs"]);
     let (built, only) = (format!("{BUILT}{PROJECT}"), format!("{BUILT}{EMPTY}"));
     let dynamic = format!("{BUILT}{DYNAMIC}");
-    let cases: [(&str, Texts<'_>, &[&str], bool); 8] = [
+    let cases: [(&str, Texts<'_>, &[&str], bool); 9] = [
         (
             "b/locked",
             vec![("pyproject.toml", &built), ("uv.lock", &left)],
@@ -3674,6 +3686,17 @@ fn build_requirements_are_told_by_name() {
         (
             "b/listed",
             vec![("pyproject.toml", &built), ("uv.lock", &both)],
+            &[],
+            false,
+        ),
+        // One lockfile that lists them is enough.
+        (
+            "b/two-locks",
+            vec![
+                ("pyproject.toml", &built),
+                ("poetry.lock", &both),
+                ("uv.lock", &left),
+            ],
             &[],
             false,
         ),
@@ -3763,6 +3786,14 @@ fn build_requirements_are_told_by_name() {
         for (tool, args) in direct(id, c) {
             let a = ask(&core, tool, args);
             assert!(hint(&a, REASON).is_none(), "{id} {tool}: {a}");
+        }
+        // What a project needs to be built is not passed on to who uses it.
+        if !missing {
+            let subject = json!({"publication": "pypi:app", "dependency": "pypi:zebra"});
+            let claim = json!({"kind": "exposes", "repo": id, "subject": subject});
+            let a = ask(&core, "verify_claims", json!({"claims": [claim]}));
+            let code = &a["ok"]["results"][0]["reason_code"];
+            assert_eq!(code, &json!("not_exposed"), "{id}: {a}");
         }
         // A claim on every version of a package waits for them, one on what
         // the project uses when it runs does not.
@@ -3922,6 +3953,7 @@ source = { directory = "../deep" }
 name = "idle"
 version = "0.1.0"
 source = { editable = "idle" }
+dependencies = [{ name = "idle", extra = ["x"] }]
 
 [[package]]
 name = "near"
@@ -4043,6 +4075,9 @@ lock-version = "2.1"
         assert!(rows("deep", false).is_empty(), "{id}");
         let near = rows("near", false);
         assert_eq!(near.len(), 1, "{id}: {near:?}");
+        // The lockfile adds nothing to what the project file says of it.
+        let lock = near[0].to_string().contains("packages.lock.json");
+        assert!(!lock, "{id}: {near:?}");
         assert!(rows("idle", true).is_empty(), "{id}");
         // Its version is not that of the package a registry has.
         for range in ["0.1.0", "9.0.0"] {
@@ -4055,6 +4090,43 @@ lock-version = "2.1"
             let (verdict, why) = in_range(&core, id, &c, &range, more);
             assert_eq!(verdict, "unverifiable", "{id} {range}: {why}");
         }
+    }
+    // The lockfile can give a project the name of its file or of its package;
+    // it is one project, and none is its own dependency. Of two projects with
+    // one name it is not known which it is.
+    let named = |id: &str| {
+        let id = format!("<PropertyGroup><PackageId>{id}</PackageId></PropertyGroup>");
+        csproj("").replace("<ItemGroup>", &format!("{id}<ItemGroup>"))
+    };
+    let (acme, twin) = (named("Acme.Near"), named("Deep"));
+    let net = net.replace(
+        "\"net8.0\": {",
+        "\"net8.0\": {\"app\": {\"type\": \"Project\"},",
+    );
+    let files = [
+        ("App/App.csproj", net_app.as_str()),
+        ("App/packages.lock.json", &net),
+        ("Near/Near.csproj", &acme),
+        ("Deep/Deep.csproj", &net_deep),
+        ("Other/Other.csproj", &twin),
+    ];
+    let dir = fixture_dir();
+    let two = build(&dir, vec![repo(&dir, "l/named", &files)]);
+    let core = core_on(&two, &two.graph, &["l/named"], Arm::Full);
+    for (name, want) in [
+        ("acme.near", Some("internal-resolved")),
+        ("near", None),
+        ("app", None),
+        ("deep", Some("unresolved")),
+    ] {
+        let args = json!({"coordinate": format!("nuget:{name}"), "include_transitive": true});
+        let a = ask(&core, "lf_deps_dependents", args);
+        let rows = a["ok"]["results"]["results"].as_array().unwrap();
+        let kinds: Vec<_> = rows
+            .iter()
+            .map(|r| r["resolution"]["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, Vec::from_iter(want), "{name}: {a}");
     }
     // Every package of the lockfile is known, also the one that is elsewhere.
     let core = core_on(&f, &f.graph, &["l/uv-gone"], Arm::Full);

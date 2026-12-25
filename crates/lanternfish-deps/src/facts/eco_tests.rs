@@ -1187,6 +1187,12 @@ fn a_uv_source_is_part_of_the_requirement() {
             ">=1 @ git+https://h.test/o/left || >=1",
             Some("git dependency: https://h.test/o/left"),
         ),
+        // One place under two markers is one.
+        (
+            "left = [\n  { git = \"https://h.test/o/left\", marker = \"sys_platform == 'win32'\" },\n  { git = \"https://h.test/o/left\", marker = \"sys_platform == 'linux'\" },\n]",
+            ">=1 @ git+https://h.test/o/left || >=1",
+            Some("git dependency: https://h.test/o/left"),
+        ),
         // These say nothing of another place.
         ("left = { index = \"cpu\" }", ">=1", None),
         ("left = { workspace = true }", ">=1", None),

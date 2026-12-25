@@ -508,6 +508,16 @@ fn gap_specs() -> Vec<RepoSpec> {
             "g/uv",
             vec![("pyproject.toml", PY.into()), ("uv.lock", UV.into())],
         ),
+        one(
+            "g/uv-build",
+            vec![
+                (
+                    "pyproject.toml",
+                    format!("[build-system]\nrequires = [\"hatchling\"]\n\n{PY}"),
+                ),
+                ("uv.lock", UV.into()),
+            ],
+        ),
         (
             "g/hidden-lock",
             "main",
@@ -659,6 +669,7 @@ fn a_scope_says_which_lockfiles_it_does_not_rest_on() {
         ("deps_of_repo", "g/pdm", Some("pypi 1")),
         ("deps_of_repo", "g/uv-new", Some("pypi 1")),
         ("deps_of_repo", "g/uv", None),
+        ("deps_of_repo", "g/uv-build", None),
         ("deps_of_repo", "g/npm-no-lock", None),
         ("deps_of_repo", "g/hidden-lock@refs/heads/main", None),
         ("deps_of_repo", "g/hidden-lock", Some("npm 1")),

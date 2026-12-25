@@ -127,7 +127,9 @@ fn bears_on(module: &str, e: Ecosystem, path: &str) -> bool {
 /// workspace, whose `[tool.uv.sources]` say where packages come from.
 fn unread_bears_on(module: &str, e: Ecosystem, path: &str) -> bool {
     let folder = match declares(module) {
-        Some(e) => home(e, module),
+        Some(Ecosystem::Pypi) => home(e, module),
+        // A module of another kind has no such root.
+        Some(_) => "",
         None => module.trim_end_matches('/'),
     };
     bears_on(module, e, path) || uv_roots_above(folder).any(|root| root == path)
