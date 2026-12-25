@@ -271,6 +271,12 @@ impl<'f> Eval<'f> {
         }
     }
 
+    /// Whether the target frameworks are not known, or not all of them.
+    pub(super) fn without_target(&self, cx: &NetCx<'f>) -> bool {
+        let targets = self.targets(cx);
+        targets.unknown || targets.all.is_empty()
+    }
+
     /// The packages that the SDK adds once the project was evaluated, and
     /// the note on those whose name is not known.
     pub(super) fn take_implicit(&mut self, cx: &NetCx<'f>, out: &mut Out<'_>) {
@@ -329,6 +335,10 @@ impl<'f> Eval<'f> {
                 self.add_implicit(name, Vec::new(), sure, true);
                 let name = "Microsoft.NETCore.App.Runtime.Mono.browser-wasm";
                 self.add_download(name, Vec::new(), sure);
+            }
+            if targets.any(|t| t.core(5) && !t.core(6)).is_some() {
+                let name = "Microsoft.NETCore.App.Runtime.browser-wasm";
+                self.add_download(name, Vec::new(), false);
             }
             let reload = self.switch("wasmenablehotreload", None);
             if reload != Some(false) && targets.any(|t| t.core(10)).is_some() {
@@ -394,7 +404,12 @@ impl<'f> Eval<'f> {
         let device =
             |t: &Target| !t.platform.is_empty() && t.core(5) && !t.platform.starts_with("windows");
         unnamed |= targets.any(device).is_some();
-        let kits = ["usemaui", "usemauicore", "usemauiessentials", "isaspirehost"];
+        let kits = [
+            "usemaui",
+            "usemauicore",
+            "usemauiessentials",
+            "isaspirehost",
+        ];
         unnamed |= kits.iter().any(|n| self.on(n) != Some(false));
         if unnamed {
             let code = DiagCode::UnevaluatedExpression;
@@ -446,7 +461,10 @@ impl<'f> Eval<'f> {
         };
         let given = self.given(cx, "mstestversion");
         let version = if given.is_empty() { version } else { given };
-        for (name, sure) in [("MSTest.TestFramework", sure), ("MSTest.TestAdapter", false)] {
+        for (name, sure) in [
+            ("MSTest.TestFramework", sure),
+            ("MSTest.TestAdapter", false),
+        ] {
             self.add_of_sdk(name, version.clone(), sure);
         }
     }

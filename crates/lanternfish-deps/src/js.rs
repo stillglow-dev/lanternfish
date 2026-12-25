@@ -70,6 +70,9 @@ use crate::parser::{
 };
 use crate::work::Budget;
 
+mod rush;
+pub(crate) use rush::is_file as is_rush_file;
+
 /// npm / pnpm / yarn / bun extractor.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct JsParser;
@@ -102,6 +105,13 @@ impl EcosystemParser for JsParser {
             path: (*p).to_string(),
             kind: FileKind::Lockfile,
         }));
+        // The hooks among them are asked for above when pnpm has the name too.
+        let rush = paths.iter().filter(|p| is_rush_file(p));
+        let rush = rush.filter(|p| !PNPMFILES.contains(&basename(p)));
+        found.extend(rush.map(|p| FileRequest {
+            path: (*p).to_string(),
+            kind: FileKind::Manifest,
+        }));
         found
     }
 
@@ -123,7 +133,9 @@ pub(crate) const PNPMFILES: [&str; 3] = [".pnpmfile.cjs", ".pnpmfile.mjs", "pnpm
 /// there and not read leaves them in doubt.
 pub(crate) fn decides(path: &str) -> bool {
     let name = basename(path);
-    matches!(name, "package.json" | "pnpm-workspace.yaml") || PNPMFILES.contains(&name)
+    matches!(name, "package.json" | "pnpm-workspace.yaml")
+        || PNPMFILES.contains(&name)
+        || is_rush_file(path)
 }
 
 /// The lockfiles of bun, whose content is not read.
@@ -328,7 +340,7 @@ type Override = (String, Option<String>, Option<u32>);
 enum Field {
     /// `overrides` of a `package.json`: npm and bun.
     Overrides,
-    /// `resolutions` of a `package.json`: yarn, pnpm and bun.
+    /// `resolutions` of a `package.json`: yarn, pnpm up to version 10 and bun.
     Resolutions,
     /// `pnpm.overrides` of a `package.json`: pnpm up to version 10.
     PnpmOld,
@@ -708,6 +720,10 @@ impl<'a> Extractor<'a> {
                 hooks.insert(dirname(&f.path).to_string());
                 continue;
             }
+            // Read below, as they allow comments.
+            if is_rush_file(&f.path) {
+                continue;
+            }
             let Some(text) = self.text_of(i, f) else {
                 continue;
             };
@@ -753,7 +769,11 @@ impl<'a> Extractor<'a> {
             }
         }
 
-        self.link(&pkgs, &workspaces, &yarnrcs, &locks, &hooks, &bun);
+        let unread = self.input.unread.iter();
+        let unread = unread.filter(|p| PNPMFILES.contains(&basename(p)));
+        hooks.extend(unread.map(|p| dirname(p).to_string()));
+        let rush = self.read_rush();
+        self.link(&pkgs, &workspaces, &yarnrcs, &locks, &hooks, &bun, &rush);
         self.out
     }
 
@@ -1402,6 +1422,7 @@ impl<'a> Extractor<'a> {
     // Linking: modules, workspaces, publications, dependencies, locks
     // -----------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     fn link(
         &mut self,
         pkgs: &[Pkg],
@@ -1410,6 +1431,7 @@ impl<'a> Extractor<'a> {
         locks: &BTreeMap<String, Vec<Lock>>,
         hooks: &HashSet<String>,
         bun: &HashSet<String>,
+        rush: &rush::Rush,
     ) {
         let by_dir: HashMap<&str, usize> = pkgs
             .iter()
@@ -1688,6 +1710,7 @@ impl<'a> Extractor<'a> {
             let manager = manager_at(root_dir);
             // Why the package of a row is not certain.
             let mut unsure: BTreeSet<&str> = BTreeSet::new();
+            unsure.extend(rush.notes(&p.dir, p.name.as_deref()));
             let all_roots = || place.into_iter().flat_map(Place::all);
             if all_roots().any(|root| {
                 let of = manager_at(root);
@@ -2926,8 +2949,8 @@ impl Overrides<'_> {
             (BuildSystem::Bun, _) => Some(matches!(f, Field::Overrides | Field::Resolutions)),
             (BuildSystem::Pnpm, Field::Overrides) => Some(false),
             // Later versions have it in the `pnpm-workspace.yaml` only.
-            (BuildSystem::Pnpm, Field::PnpmOld) => major.map(|m| m < 11),
-            (BuildSystem::Pnpm, _) => Some(true),
+            (BuildSystem::Pnpm, Field::PnpmOld | Field::Resolutions) => major.map(|m| m < 11),
+            (BuildSystem::Pnpm, Field::PnpmFile) => Some(true),
             _ => None,
         }
     }
