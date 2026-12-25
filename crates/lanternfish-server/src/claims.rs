@@ -1654,12 +1654,25 @@ impl Call<'_> {
             .copied()
             .filter(|e| !e.transitive && e.role == "primary" && in_scope(e))
             .collect();
+        // One that the module may not have in the scope settles nothing, either
+        // way.
+        let unknown = direct.iter().copied().find(|e| e.some_unknown());
+        let sure = |e: &&EdgeOut| e.sure_scopes().iter().any(|x| scope_ok(scope, x));
+        let direct: Vec<&EdgeOut> = direct.into_iter().filter(sure).collect();
         let mut held: Option<V> = None;
+        if via != "transitive"
+            && let Some(e) = unknown
+        {
+            held = Some(use_unknown_v(&at, &cs).ev(edge_cites(e)));
+        }
         if via != "transitive" && !direct.is_empty() {
             match direct_verdict(&direct, want, range.as_ref(), &at, &cs) {
                 // No row found is in the range, or has the exposure, but
                 // one that was not read may: a declaration in a file that
                 // gave no module, or (any route) an indirect copy.
+                DirectV::Done(v)
+                    if matches!(v.code, "fact_outside" | "exposure_mismatch")
+                        && unknown.is_some() => {}
                 DirectV::Done(v) if matches!(v.code, "fact_outside" | "exposure_mismatch") => {
                     match self.indirect_gap(t, &vis, c.ecosystem, None, via == "any")? {
                         Some(gap) => held = Some(gap.ev(v.evidence)),
@@ -2095,6 +2108,10 @@ impl Call<'_> {
             .iter()
             .find(|p| same_coordinate(&p.coordinate, &c))
         {
+            if p.publish_unknown {
+                let why = format!("whether {} of {at} is published needs evaluation", p.module);
+                return Ok(V::unv("model_incomplete", why).ev([p.cite.clone()]));
+            }
             return Ok(V::sup(
                 "published",
                 format!("{at} publishes {cs} from {}", p.module),
@@ -2215,7 +2232,11 @@ impl Call<'_> {
             .iter()
             .filter(|e| !e.transitive && same_coordinate(&e.coordinate, &dc) && !only_baseline(e))
             .collect();
-        if let Some(e) = declared.iter().find(|e| e.module == module) {
+        let own = declared.iter().find(|e| e.module == module);
+        if let Some(e) = own.filter(|e| e.use_unknown) {
+            return Ok(use_unknown_v(&at, &ds).ev(edge_cites(e)));
+        }
+        if let Some(e) = own {
             let v = match exposure_meets(&e.exposure, want, true) {
                 Meets::Yes => V::sup("exposed", format!("{ps} passes {ds} on as {}", e.exposure)),
                 Meets::No => V::con(
@@ -2636,6 +2657,13 @@ enum DirectV {
     Hold(V),
 }
 
+fn use_unknown_v(at: &str, cs: &str) -> V {
+    V::unv(
+        "model_incomplete",
+        format!("whether the module of {at} that names {cs} has it needs evaluation"),
+    )
+}
+
 fn direct_verdict(
     direct: &[&EdgeOut],
     want: &str,
@@ -2691,8 +2719,11 @@ fn direct_verdict(
             V::sup(
                 "edge",
                 match of_sdk(e) {
-                    true => format!("the .NET SDK adds {cs} to {at} ({})", e.scopes.join("/")),
-                    false => format!("{at} declares {cs} ({})", e.scopes.join("/")),
+                    true => format!(
+                        "the .NET SDK adds {cs} to {at} ({})",
+                        e.sure_scopes().join("/")
+                    ),
+                    false => format!("{at} declares {cs} ({})", e.sure_scopes().join("/")),
                 },
             )
             .ev(edge_cites(e))
@@ -2763,6 +2794,11 @@ fn route_verdict(r: &ImpactOut, cs: &str, at: &str, want: &str, scope: &str) -> 
         )
         .ev([hops[0].cite.clone(), last.cite.clone()])
         .acc(all_cites);
+    }
+    if let Some(h) = hops.iter().find(|h| h.use_unknown) {
+        return use_unknown_v(&h.from, &h.coordinate)
+            .ev([hops[0].cite.clone(), h.cite.clone(), last.cite.clone()])
+            .acc(all_cites);
     }
     if !scope_ok(scope, &hops[0].scope) {
         return V::unv(

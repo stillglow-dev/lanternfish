@@ -2222,10 +2222,802 @@ fun local() { val shadow = "nope" }
     assert_eq!(on("build.gradle.kts", "junit:junit"), 0);
     assert_eq!(on("build.gradle.kts", "org.all:everywhere"), 1);
     assert_eq!(on("build.gradle.kts", "org.root:own"), 1);
-    // An opaque `configure(...)` target keeps the row on the root.
+    // An opaque `configure(...)` target keeps the row on the root, marked.
     assert_eq!(on("build.gradle.kts", "org.opaque:target"), 1);
+    assert!(one(&out, "build.gradle.kts", "org.opaque:target").use_unknown);
     assert_eq!(on("kx-io/build.gradle.kts", "org.opaque:target"), 0);
     assert_robust(&spec);
+}
+
+/// The same when a function of the settings makes the projects, as in
+/// kotlinx.coroutines: the filter goes by their names, and these are known.
+#[test]
+fn a_filter_counts_for_projects_that_a_function_of_the_settings_makes() {
+    let settings = r#"rootProject.name = "kx"
+fun module(path: String) {
+    val i = path.lastIndexOf("/")
+    val name = path.substring(i + 1)
+    include(name)
+    project(":$name").projectDir = file(path)
+}
+include("kx-core")
+module("test-utils")
+module("kx-bom")
+module("integration/kx-io")
+if (JavaVersion.current().isJava11Compatible()) {
+    module("ui/kx-fx")
+}
+"#;
+    let files = |settings: &str| {
+        run(&[
+            ("settings.gradle.kts", settings),
+            (
+                "build.gradle.kts",
+                r#"allprojects { group = "org.kx" }
+configure(subprojects.filter { !sourceless.contains(it.name) && it.name != testUtils }) {
+    dependencies { add("testImplementation", project(":$testUtils")) }
+}
+configure(subprojects.filter { !sourceless.contains(it.name) && it.name != coreModule }) {
+    dependencies { add("api", project(":$coreModule")) }
+}
+"#,
+            ),
+            (
+                "buildSrc/src/main/kotlin/Projects.kt",
+                "val coreModule = \"kx-core\"\nval testUtils = \"test-utils\"\nval sourceless = setOf(\"kx\", \"kx-bom\")\n",
+            ),
+            ("kx-core/build.gradle.kts", "\n"),
+            ("test-utils/build.gradle.kts", "\n"),
+            ("kx-bom/build.gradle.kts", "\n"),
+            ("integration/kx-io/build.gradle.kts", "\n"),
+            ("ui/kx-fx/build.gradle.kts", "\n"),
+        ])
+    };
+    let on = |out: &ParseOutput, dir: &str| {
+        let manifest = format!("{dir}/build.gradle.kts");
+        ["org.kx:kx-core", "org.kx:test-utils"].map(|c| deps(out, &manifest, c).len())
+    };
+    let out = files(settings);
+    for (dir, want) in [
+        ("kx-core", [0, 1]),
+        ("test-utils", [1, 0]),
+        ("kx-bom", [0, 0]),
+        ("integration/kx-io", [1, 1]),
+        ("ui/kx-fx", [1, 1]),
+    ] {
+        assert_eq!(on(&out, dir), want, "{dir}");
+    }
+    // One that does something else too is not read: then no project is known
+    // to be out of the filter.
+    let more = settings.replace("file(path)\n", "file(path)\n    println(name)\n");
+    let unread = files(&more);
+    assert_eq!(on(&unread, "kx-bom"), [1, 1]);
+    // The rows say so, and those that are read do not.
+    assert_eq!([&out, &unread].map(by_filter), [0, 2]);
+}
+
+/// A filter that is not read may let any project through, one with the name of
+/// a test project too: its publication stays, and is told as open.
+#[test]
+fn a_publication_that_a_filter_leaves_open_stays_and_says_so() {
+    // The names, and those that are noted as open.
+    let run = |over: &str, body: &str| -> (Vec<String>, Vec<String>) {
+        let root = format!("allprojects {{ group = \"g\" }}\nconfigure({over}) {{ {body} }}\n");
+        let out = run(&[
+            ("settings.gradle.kts", "include(\"a\", \"it-tests\")\n"),
+            ("build.gradle.kts", &root),
+            ("a/build.gradle.kts", "\n"),
+            ("it-tests/build.gradle.kts", "\n"),
+        ]);
+        assert!(pubs(&out).iter().all(|p| p.2 == Confidence::Inferred));
+        let note = crate::model::publish_unknown::note(":");
+        let said = out.diagnostics.iter();
+        let said = said.filter_map(|d| d.message.strip_prefix(note.as_str()));
+        let said = said.map(|p| format!("g:{p}")).collect();
+        (pubs(&out).into_iter().map(|p| p.0).collect(), said)
+    };
+    let both: &[&str] = &["g:a", "g:it-tests"];
+    let none: &[&str] = &[];
+    for body in [
+        "apply(plugin = \"maven-publish\")",
+        "publishing { }",
+        // The one that is open does not hide the one that is certain.
+        "apply(plugin = \"maven-publish\"); publishing { }",
+    ] {
+        for (over, want, open) in [
+            ("subprojects", both, none),
+            ("subprojects.filter { it.name != \"x\" }", both, none),
+            ("subprojects.filter { it.name != \"a\" }", &both[1..], none),
+            ("subprojects.filter { it.name in some }", both, both),
+            (
+                "subprojects.filter { it.name !in listOf(\"b\") }",
+                both,
+                both,
+            ),
+            (
+                "subprojects.filter { it.name != \"a\" && it.name !in listOf(\"b\") }",
+                &both[1..],
+                &both[1..],
+            ),
+            ("some", both, both),
+        ] {
+            let (all, said) = run(over, body);
+            assert_eq!(
+                (all.as_slice(), said.as_slice()),
+                (&own(want)[..], &own(open)[..]),
+                "{over} {body}"
+            );
+        }
+    }
+    // Under an `if` too, the filter is no reason to leave a project out that
+    // the condition does not.
+    let (all, _) = run("some", "if (q) { apply(plugin = \"maven-publish\") }");
+    assert_eq!(all, ["g:a"]);
+}
+
+fn own(of: &[&str]) -> Vec<String> {
+    of.iter().map(|s| s.to_string()).collect()
+}
+
+/// Two blocks publish: each project that one of them may let through.
+#[test]
+fn two_filters_that_publish_leave_out_what_both_leave_out_only() {
+    let run = |one: &str, two: &str| -> Vec<String> {
+        let block = |over: &str| format!("configure({over}) {{ publishing {{ }} }}\n");
+        let root = format!(
+            "allprojects {{ group = \"g\" }}\n{}{}",
+            block(one),
+            block(two)
+        );
+        let out = run(&[
+            ("settings.gradle.kts", "include(\"a\", \"b\")\n"),
+            ("build.gradle.kts", &root),
+            ("a/build.gradle.kts", "\n"),
+            ("b/build.gradle.kts", "\n"),
+        ]);
+        let open = |d: &&Diagnostic| d.message.starts_with(crate::model::publish_unknown::PREFIX);
+        let open = out.diagnostics.iter().filter(open).count();
+        let mut all: Vec<String> = pubs(&out).into_iter().map(|p| p.0).collect();
+        all.push(open.to_string());
+        all
+    };
+    let not = |n: &str| format!("subprojects.filter {{ it.name != \"{n}\" }}");
+    let open = "subprojects.filter { q }";
+    for (one, two, want) in [
+        (not("a"), not("b"), "g:a g:b 0"),
+        (not("a"), not("a"), "g:b 0"),
+        (not("a"), "subprojects".into(), "g:a g:b 0"),
+        ("subprojects".into(), not("a"), "g:a g:b 0"),
+        ("subprojects".into(), open.into(), "g:a g:b 0"),
+        (open.into(), "subprojects".into(), "g:a g:b 0"),
+        (not("a"), open.into(), "g:a g:b 1"),
+        (open.into(), not("a"), "g:a g:b 1"),
+    ] {
+        assert_eq!(run(&one, &two).join(" "), want, "{one}, {two}");
+    }
+}
+
+/// Of more blocks than are read, one may publish any project.
+#[test]
+fn a_publishing_block_over_the_cap_may_publish_any_project() {
+    let run = |blocks: usize| {
+        let one = "configure(subprojects.filter { it.name != \"a\" }) { publishing { } }\n";
+        let root = format!("allprojects {{ group = \"g\" }}\n{}", one.repeat(blocks));
+        let out = run(&[
+            ("settings.gradle.kts", "include(\"a\", \"b\")\n"),
+            ("build.gradle.kts", &root),
+            ("a/build.gradle.kts", "\n"),
+            ("b/build.gradle.kts", "\n"),
+        ]);
+        pubs(&out).len()
+    };
+    assert_eq!([run(1), run(64), run(65)], [1, 1, 2]);
+}
+
+/// The coordinate that a script gives itself is exact, and whether it is
+/// published at all may not be.
+#[test]
+fn a_publication_that_a_filter_leaves_open_is_not_exact() {
+    let run = |over: &str| {
+        let root = format!("configure({over}) {{ apply(plugin = \"maven-publish\") }}\n");
+        let own = "mavenPublishing { coordinates(\"g\", \"x\", \"1\") }\n";
+        let own = format!("if (q) {{ {own} }}\n");
+        let out = run(&[
+            ("settings.gradle.kts", "include(\"a\")\n"),
+            ("build.gradle.kts", &root),
+            ("a/build.gradle.kts", &own),
+        ]);
+        pubs(&out)[0].2
+    };
+    assert_eq!(run("subprojects"), Confidence::Exact);
+    assert_eq!(run("some"), Confidence::Inferred);
+}
+
+/// How many declarations are noted as ones that a filter decides.
+fn by_filter(out: &ParseOutput) -> usize {
+    let of = |d: &&Diagnostic| d.message.contains("a filter of the projects decides it");
+    out.diagnostics.iter().filter(of).count()
+}
+
+/// A block for the projects that a filter lets through. One that is not read
+/// can leave each of them out, so no row that it gives is certain.
+#[test]
+fn a_row_that_a_filter_decides_is_not_certain() {
+    const PLAIN: &str = "include(\"a\", \"b\")\n";
+    const LOOP: &str = "include(\"a\", \"b\")\nfor (n in all) project(n).projectDir = file(n)\n";
+    let run = |settings: &str, over: &str| -> (usize, usize) {
+        let root = format!(
+            "configure({over}) {{\n    dependencies {{\n        add(\"api\", \"g:v:1\")\n        add(\"api\", \"g:n\")\n        add(\"api\", project(\":b\"))\n    }}\n}}\n"
+        );
+        let out = run(&[
+            ("settings.gradle.kts", settings),
+            ("build.gradle.kts", &root),
+            (
+                "buildSrc/src/main/kotlin/P.kt",
+                "val it_is = \"a\"\nval no = \"x\"\nval has = setOf(\"a\")\nval not = setOf(\"x\", no)\nval part = setOf(\"x\", other())\nval more = setOf(\"x\", gone)\nval sum = setOf(\"x\") + has\n",
+            ),
+            ("a/build.gradle.kts", "\n"),
+            ("b/build.gradle.kts", "\n"),
+        ]);
+        let a = module(&out, "a/build.gradle.kts");
+        let rows: Vec<&Dependency> = out.dependencies.iter().filter(|d| d.module == a).collect();
+        let open = |d: &&&Dependency| d.constraint.as_ref().is_some_and(|c| !c.parsed);
+        let open = rows.iter().filter(open).count();
+        // Each is marked for the tools.
+        let marked = rows.iter().filter(|d| d.use_unknown).count();
+        assert_eq!(marked, 3 * open, "{over}");
+        // The one with a version says it itself, the two others by a note.
+        let notes = by_filter(&out);
+        assert!(
+            [(0, 0), (1, 4)].contains(&(open, notes)) || rows.is_empty(),
+            "{over}: {open} {notes} {:#?}",
+            out.diagnostics
+        );
+        (rows.len(), open)
+    };
+    for (over, plain, by_loop) in [
+        ("subprojects", (3, 0), (3, 0)),
+        ("allprojects", (3, 0), (3, 0)),
+        // These are read; the name of a project counts.
+        ("subprojects.filter { it.name != \"x\" }", (3, 0), (3, 1)),
+        ("subprojects.filter { it.name != \"a\" }", (0, 0), (3, 1)),
+        ("subprojects.filter { it.name != it_is }", (0, 0), (3, 1)),
+        ("subprojects.filter { it.name != no }", (3, 0), (3, 1)),
+        ("subprojects.filter { it.name !in has }", (0, 0), (3, 1)),
+        ("subprojects.filter { it.name !in not }", (3, 0), (3, 1)),
+        (
+            "subprojects.filter { !not.contains(it.name) && it.name != no }",
+            (3, 0),
+            (3, 1),
+        ),
+        // A name or a part of a list that is not known.
+        ("subprojects.filter { it.name != gone }", (3, 1), (3, 1)),
+        ("subprojects.filter { it.name !in gone }", (3, 1), (3, 1)),
+        ("subprojects.filter { it.name !in part }", (3, 1), (3, 1)),
+        ("subprojects.filter { it.name !in more }", (3, 1), (3, 1)),
+        ("subprojects.filter { it.name !in sum }", (3, 1), (3, 1)),
+        // The filter turned round.
+        ("subprojects.filter { it.name == \"x\" }", (3, 1), (3, 1)),
+        ("subprojects.filter { it.name in not }", (3, 1), (3, 1)),
+        (
+            "subprojects.filter { not.contains(it.name) }",
+            (3, 1),
+            (3, 1),
+        ),
+        ("subprojects.filterNot { it.name != \"x\" }", (3, 1), (3, 1)),
+        // Others that are not read.
+        (
+            "subprojects.filter { it.name != \"x\" || q }",
+            (3, 1),
+            (3, 1),
+        ),
+        (
+            "subprojects.filter { it.name != \"x\" && q }",
+            (3, 1),
+            (3, 1),
+        ),
+        ("subprojects.filter { it.path != \":x\" }", (3, 1), (3, 1)),
+        (
+            "subprojects.filter { it.name != \"x\" }.filter { q }",
+            (3, 1),
+            (3, 1),
+        ),
+        (
+            "subprojects.filter { it.name != \"a\" }.filter { q }",
+            (0, 0),
+            (3, 1),
+        ),
+        // As Groovy has it.
+        ("subprojects.findAll { it.name != \"x\" }", (3, 0), (3, 1)),
+        ("subprojects.findAll { it.name != \"a\" }", (0, 0), (3, 1)),
+        ("subprojects.findAll { q }", (3, 1), (3, 1)),
+        ("subprojects - project(\":x\")", (3, 0), (3, 1)),
+        ("subprojects - project(\":a\")", (0, 0), (3, 1)),
+        (
+            "subprojects - project(\":x\") - project(\"a\")",
+            (0, 0),
+            (3, 1),
+        ),
+        ("subprojects - project(\":$x\")", (3, 1), (3, 1)),
+        ("subprojects - listOf(project(\":a\"))", (3, 1), (3, 1)),
+    ] {
+        assert_eq!(run(PLAIN, over), plain, "{over}");
+        assert_eq!(run(LOOP, over), by_loop, "{over}, by a loop");
+    }
+}
+
+/// `allprojects` has the root too, and a filter counts for it.
+#[test]
+fn a_filter_counts_for_the_root_of_all_projects() {
+    let run = |name: &str| {
+        let root = format!(
+            "configure(allprojects.filter {{ it.name != \"{name}\" }}) {{\n    dependencies {{ add(\"api\", \"g:v:1\") }}\n}}\n"
+        );
+        let out = run(&[
+            (
+                "settings.gradle.kts",
+                "rootProject.name = \"r\"\ninclude(\"a\")\n",
+            ),
+            ("build.gradle.kts", &root),
+            ("a/build.gradle.kts", "\n"),
+        ]);
+        ["build.gradle.kts", "a/build.gradle.kts"].map(|m| deps(&out, m, "g:v").len())
+    };
+    assert_eq!([run("r"), run("a"), run("x")], [[0, 1], [1, 0], [1, 1]]);
+}
+
+/// The rows of `g:v` by the folder of the project, with `?` for one that is
+/// marked, and how many declarations are noted as open.
+fn given(spec: &[(&str, &str)]) -> (String, usize) {
+    let out = run(spec);
+    let mut all: Vec<String> = Vec::new();
+    for d in out
+        .dependencies
+        .iter()
+        .filter(|d| d.coordinate.name == "g:v")
+    {
+        let at = &out.modules[d.module.0 as usize].path;
+        let at = if at.is_empty() { "." } else { at };
+        assert_eq!(
+            d.use_unknown,
+            d.constraint.as_ref().is_some_and(|c| !c.parsed)
+        );
+        all.push(format!("{at}{}", if d.use_unknown { "?" } else { "" }));
+    }
+    all.sort_by(|a, b| a.trim_end_matches('?').cmp(b.trim_end_matches('?')));
+    (all.join(" "), by_filter(&out))
+}
+
+const DEP: &str = "dependencies { add(\"api\", \"g:v:1\") }";
+
+/// The projects of `configure(x)` are not known when `x` is not read: the root
+/// script keeps the rows, and they are not certain.
+#[test]
+fn a_receiver_that_is_not_read_gives_no_project_a_certain_row() {
+    let run = |root: &str| {
+        given(&[
+            ("settings.gradle.kts", "include(\"a\", \"b\")\n"),
+            ("build.gradle.kts", root),
+            ("a/build.gradle.kts", "\n"),
+            ("b/build.gradle.kts", "\n"),
+        ])
+        .0
+    };
+    let any = ".?";
+    for (head, want) in [
+        ("val x = subprojects.filter { q }\nconfigure(x)", any),
+        ("configure(listOf(project(\":a\")))", any),
+        ("configure(project(\":a\"))", "."),
+        ("configure(rootProject)", "."),
+        ("rootProject.configure(x)", any),
+        ("subprojects { configure(x)", any),
+        // Something else than projects.
+        ("extensions.configure(X::class)", "."),
+        ("tasks.configure(x)", "."),
+        ("subprojects { tasks.y.configure", "a b"),
+        ("x.configure", "."),
+        ("configure<X>", "."),
+        // An inner one that is read counts.
+        ("configure(x) { subprojects", "a? b?"),
+    ] {
+        let close = "}".repeat(head.matches(" { ").count() - usize::from(head.contains("{ q }")));
+        let root = format!("{head} {{ {DEP} }}{close}\n");
+        assert_eq!(run(&root), want, "{root}");
+    }
+}
+
+/// `subprojects` in a block for `project(":x")` are those of that project.
+#[test]
+fn the_subprojects_of_another_project_are_those_below_it() {
+    let run = |settings: &str, root: &str| {
+        given(&[
+            ("settings.gradle.kts", settings),
+            ("build.gradle.kts", root),
+            ("x/build.gradle.kts", "\n"),
+            ("x/a/build.gradle.kts", "\n"),
+            ("x/a/b/build.gradle.kts", "\n"),
+            ("xa/build.gradle.kts", "\n"),
+        ])
+        .0
+    };
+    let plain = "include(\"x:a:b\", \"xa\")\n";
+    for (block, want) in [
+        ("subprojects { D }", "x x/a x/a/b xa"),
+        ("project(\":x\") { subprojects { D } }", "x/a x/a/b"),
+        ("project(\"x\") { subprojects { D } }", "x/a x/a/b"),
+        ("project(\":x\") { allprojects { D } }", "x x/a x/a/b"),
+        (
+            "project(\":x\") { configure(subprojects) { D } }",
+            "x/a x/a/b",
+        ),
+        (
+            "project(\":x\") { configure(subprojects.filter { it.name != \"a\" }) { D } }",
+            "x/a/b",
+        ),
+        ("project(\":x\").subprojects { D }", "x/a x/a/b"),
+        ("project(\":x\").allprojects { D }", "x x/a x/a/b"),
+        ("project(\":x:a\") { subprojects { D } }", "x/a/b"),
+        ("project(\":\") { subprojects { D } }", "x x/a x/a/b xa"),
+        ("rootProject.subprojects { D }", "x x/a x/a/b xa"),
+        ("rootProject.allprojects { D }", ". x x/a x/a/b xa"),
+        ("project.subprojects { D }", "x x/a x/a/b xa"),
+        // None of the projects: the root has it as one that is open.
+        ("project(\":xa\") { subprojects { D } }", ".?"),
+        // Which project it is is not known.
+        (
+            "project(\":$x\") { subprojects { D } }",
+            "x? x/a? x/a/b? xa?",
+        ),
+        ("project(x) { subprojects { D } }", "x? x/a? x/a/b? xa?"),
+        ("project(\":$x\").subprojects { D }", "x? x/a? x/a/b? xa?"),
+        ("parent.subprojects { D }", "x? x/a? x/a/b? xa?"),
+        ("it.project.subprojects { D }", "x? x/a? x/a/b? xa?"),
+        ("subprojects { subprojects { D } }", "x? x/a? x/a/b? xa?"),
+    ] {
+        assert_eq!(run(plain, &block.replace('D', DEP)), want, "{block}");
+    }
+    // The projects are not known.
+    let moves = format!("{plain}for (n in all) project(n).projectDir = file(n)\n");
+    let block = format!("project(\":x\") {{ subprojects {{ {DEP} }} }}");
+    assert_eq!(run(&moves, &block), "x? x/a? x/a/b? xa?");
+}
+
+/// The path of a project that has `test` in it names no source set.
+#[test]
+fn the_subprojects_of_a_test_project_have_their_own_scope() {
+    let root = format!("project(\":it-tests\") {{ subprojects {{ {DEP} }} }}\n");
+    let out = run(&[
+        ("settings.gradle.kts", "include(\"it-tests:a\")\n"),
+        ("build.gradle.kts", &root),
+        ("it-tests/a/build.gradle.kts", "\n"),
+    ]);
+    let d = one(&out, "it-tests/a/build.gradle.kts", "g:v");
+    assert_eq!(d.scope, Scope::Compile);
+}
+
+/// A plugin that is applied there reaches the same projects.
+#[test]
+fn a_plugin_for_the_subprojects_of_another_project_reaches_those_only() {
+    let run = |of: &str| {
+        let root = format!(
+            "allprojects {{ group = \"g\" }}\nproject(\":x\") {{ {of} {{ apply(plugin = \"conv\"); apply(plugin = \"maven-publish\") }} }}\n"
+        );
+        let spec = [
+            ("settings.gradle.kts", "include(\"x:a\", \"y\")\n"),
+            ("build.gradle.kts", root.as_str()),
+            ("buildSrc/src/main/kotlin/conv.gradle.kts", DEP),
+            ("x/build.gradle.kts", "\n"),
+            ("x/a/build.gradle.kts", "\n"),
+            ("y/build.gradle.kts", "\n"),
+        ];
+        let all = pubs(&super::tests::run(&spec));
+        let all: Vec<String> = all.into_iter().map(|p| p.0).collect();
+        (given(&spec).0, all.join(" "))
+    };
+    let want = |a: &str, b: &str| (a.to_string(), b.to_string());
+    assert_eq!(run("subprojects"), want("x/a", "g:a"));
+    assert_eq!(run("allprojects"), want("x x/a", "g:a g:x"));
+}
+
+/// The projects that a head takes out are read only when each term is
+/// `- project("...")`; and when it leaves none, no project has a certain row.
+#[test]
+fn a_head_that_takes_projects_out_is_read_as_a_whole() {
+    let run = |head: &str| {
+        let root = format!("configure({head}) {{ {DEP} }}\n");
+        given(&[
+            (
+                "settings.gradle.kts",
+                "rootProject.name = \"r\"\ninclude(\"a\", \"b\")\n",
+            ),
+            ("build.gradle.kts", &root),
+            ("a/build.gradle.kts", "\n"),
+            ("b/build.gradle.kts", "\n"),
+        ])
+        .0
+    };
+    for (head, want) in [
+        ("subprojects - project(\":a\")", "b"),
+        ("subprojects - project(\":a\") - project(\":b\")", ".?"),
+        ("allprojects - project(\":a\") - project(\":b\")", "."),
+        ("allprojects - project(\":\") - project(\":b\")", "a"),
+        (
+            "subprojects.filter { it.name != \"a\" && it.name != \"b\" }",
+            ".?",
+        ),
+        ("subprojects + project(\":a\")", "a? b?"),
+        ("subprojects * project(\":a\")", "a? b?"),
+        ("subprojects - project(\":a\") + project(\":a\")", "a? b?"),
+        ("subprojects - rootProject(\":a\")", "a? b?"),
+        ("subprojects - project(\":a\").subprojects", "a? b?"),
+    ] {
+        assert_eq!(run(head), want, "{head}");
+    }
+}
+
+/// What is behind the cap of a head can turn the filter round.
+#[test]
+fn a_filter_over_the_cap_of_the_head_rules_nothing_out() {
+    let run = |terms: usize, last: &str| {
+        // Seven tokens each: `it.name != "x" &&`.
+        let more = "it.name != \"x\" && ".repeat(terms);
+        let root = format!(
+            "configure(subprojects.filter {{ it.name != \"a\" && {more}{last} }}) {{ {DEP} }}\n"
+        );
+        given(&[
+            ("settings.gradle.kts", "include(\"a\", \"b\")\n"),
+            ("build.gradle.kts", &root),
+            ("a/build.gradle.kts", "\n"),
+            ("b/build.gradle.kts", "\n"),
+        ])
+        .0
+    };
+    assert_eq!(run(8, "it.name != \"y\""), "b");
+    assert_eq!(run(8, "it.name != \"y\" || q"), "a? b?");
+    assert_eq!(run(80, "it.name != \"y\""), "a? b?");
+    assert_eq!(run(80, "it.name != \"y\" || q"), "a? b?");
+}
+
+/// A name is that of each project that has it.
+#[test]
+fn a_filter_rules_out_each_project_of_the_name() {
+    let run = |head: &str| {
+        let root = format!("configure({head}) {{ {DEP} }}\n");
+        given(&[
+            ("settings.gradle.kts", "include(\"x:a\", \"y:a\")\n"),
+            ("build.gradle.kts", &root),
+            ("x/build.gradle.kts", "\n"),
+            ("x/a/build.gradle.kts", "\n"),
+            ("y/build.gradle.kts", "\n"),
+            ("y/a/build.gradle.kts", "\n"),
+        ])
+        .0
+    };
+    assert_eq!(run("subprojects.filter { it.name != \"a\" }"), "x y");
+    assert_eq!(run("subprojects - project(\":x:a\")"), "x y y/a");
+}
+
+/// A settings script that gives its projects other names, in a way that is not
+/// read: no name is known, so a filter by name rules none out and lets none in
+/// for certain. The settings say so.
+#[test]
+fn a_name_that_the_settings_may_change_is_not_known() {
+    let run = |settings: &str, root: &str| {
+        let spec = [
+            ("settings.gradle.kts", settings),
+            ("build.gradle.kts", root),
+            ("a/build.gradle.kts", "\n"),
+            ("b/build.gradle.kts", "\n"),
+        ];
+        let out = super::tests::run(&spec);
+        let told = |d: &&Diagnostic| {
+            d.message.contains("may give projects other names")
+                && d.provenance.path == "settings.gradle.kts"
+                && d.provenance.line.is_some()
+        };
+        let told = out.diagnostics.iter().filter(told).count();
+        assert!(told < 2);
+        format!("{} {told}", given(&spec).0)
+    };
+    let top = "rootProject.name = \"r\"\ninclude(\"a\", \"b\")\n";
+    let by_name = format!("configure(subprojects.filter {{ it.name != \"a\" }}) {{ {DEP} }}\n");
+    let by_path = format!("configure(subprojects - project(\":a\")) {{ {DEP} }}\n");
+    let all = format!("subprojects {{ {DEP} }}\n");
+    for (line, name, path) in [
+        ("", "b 0", "b 0"),
+        // These are read.
+        ("project(\":b\").name = \"c\"", "b 0", "b 0"),
+        ("project(\":b\").name = \"a\"", ".? 0", "a 0"),
+        ("project(\":a\").name = \"c\"", "a b 0", "b 0"),
+        (
+            "for (p in rootProject.children) p.name = \"x-${p.name}\"",
+            "a? b? 1",
+            "a? b? 1",
+        ),
+        (
+            "rootProject.children.forEach { it.name = \"x-\" + it.name }",
+            "a? b? 1",
+            "a? b? 1",
+        ),
+        (
+            "rootProject.children.forEach { p -> p.setName(\"x\") }",
+            "a? b? 1",
+            "a? b? 1",
+        ),
+        ("project(\":a\").setName(\"c\")", "a? b? 1", "a? b? 1"),
+        ("findProject(\":a\")?.name = \"c\"", "a? b? 1", "a? b? 1"),
+        ("findProject(\":a\")!!.name = \"c\"", "a? b? 1", "a? b? 1"),
+        ("project(\":a\").name = \"x-$y\"", "a? b? 1", "a? b? 1"),
+        ("project(\":a\").name = \"x-\" + y", "a? b? 1", "a? b? 1"),
+        ("if (q) project(\":a\").name = \"c\"", "a? b? 1", "a? b? 1"),
+        (
+            "if (q) { project(\":a\").name = \"c\" }",
+            "a? b? 1",
+            "a? b? 1",
+        ),
+        (
+            "if (q) f() else project(\":a\").name = \"c\"",
+            "a? b? 1",
+            "a? b? 1",
+        ),
+        (
+            "if (q) return\nproject(\":a\").name = \"c\"",
+            "a? b? 1",
+            "a? b? 1",
+        ),
+        ("p.setProperty(\"name\", \"c\")", "a? b? 1", "a? b? 1"),
+        ("p[\"name\"] = \"c\"", "a? b? 1", "a? b? 1"),
+        ("println(\"name\")", "b 0", "b 0"),
+        (
+            "project(\":a\").apply { name = \"c\" }",
+            "a? b? 1",
+            "a? b? 1",
+        ),
+        (
+            "with(project(\":a\")) { name = \"c\" }",
+            "a? b? 1",
+            "a? b? 1",
+        ),
+        // The name that it has.
+        ("findProject(\":a\")?.name = \"a\"", "b 0", "b 0"),
+        ("if (q) project(\"x:a\").name = \"a\"", "b 0", "b 0"),
+        (
+            "findProject(\":a\")?.name = \"a\" + x",
+            "a? b? 1",
+            "a? b? 1",
+        ),
+        ("findProject(\":$a\")?.name = \"$a\"", "a? b? 1", "a? b? 1"),
+        ("f(\":a\").name = \"a\"", "a? b? 1", "a? b? 1"),
+        // Names of other things, and that of the root.
+        ("rootProject.setName(\"s\")", "b 0", "b 0"),
+        ("rootProject.apply { name = \"s\" }", "b 0", "b 0"),
+        ("if (rootProject.name == \"r\") println()", "b 0", "b 0"),
+        ("val name = \"c\"", "b 0", "b 0"),
+        ("var name = \"c\"\nname = \"d\"", "b 0", "b 0"),
+        (
+            "var name = \"c\"\nif (q) {\n    name = \"d\"\n}",
+            "b 0",
+            "b 0",
+        ),
+        ("pluginManagement { x { name = \"c\" } }", "b 0", "b 0"),
+        ("f(name = \"c\")", "b 0", "b 0"),
+        ("f(x, name = \"c\")", "b 0", "b 0"),
+        (
+            "pluginManagement { repositories { maven { name = \"c\"; url = uri(\"u\") } } }",
+            "b 0",
+            "b 0",
+        ),
+        (
+            "dependencyResolutionManagement { repositories { mavenCentral().name = \"c\"; maven { setName(\"d\") } } }",
+            "b 0",
+            "b 0",
+        ),
+        ("includeBuild(\"c\") { name = \"d\" }", "b 0", "b 0"),
+    ] {
+        let settings = format!("{top}{line}\n");
+        assert_eq!(run(&settings, &by_name), name, "{line}");
+        assert_eq!(run(&settings, &by_path), path, "{line}");
+        let told = &name[name.len() - 1..];
+        assert_eq!(run(&settings, &all), format!("a b {told}"), "{line}");
+    }
+}
+
+/// A project that has another name has another path, and those below it do not.
+#[test]
+fn a_path_is_that_of_the_new_name() {
+    let run = |root: &str| {
+        given(&[
+            (
+                "settings.gradle.kts",
+                "include(\"a:b\", \"c\")\nproject(\":a\").name = \"z\"\n",
+            ),
+            ("build.gradle.kts", &root.replace('D', DEP)),
+            ("a/build.gradle.kts", "\n"),
+            ("a/b/build.gradle.kts", "\n"),
+            ("c/build.gradle.kts", "\n"),
+        ])
+        .0
+    };
+    assert_eq!(
+        run("configure(subprojects - project(\":z\")) { D }"),
+        "a/b c"
+    );
+    assert_eq!(
+        run("configure(subprojects - project(\":a:b\")) { D }"),
+        "a c"
+    );
+    assert_eq!(run("project(\":z\") { subprojects { D } }"), "a/b");
+    assert_eq!(run("project(\":z\") { allprojects { D } }"), "a a/b");
+}
+
+/// Another script that the settings run may do the same.
+#[test]
+fn a_name_that_an_applied_script_may_change_is_not_known() {
+    let run = |other: &str| {
+        let root = format!("configure(subprojects.filter {{ it.name != \"a\" }}) {{ {DEP} }}\n");
+        given(&[
+            (
+                "settings.gradle",
+                "include 'a', 'b'\napply from: 'more.gradle'\n",
+            ),
+            ("more.gradle", other),
+            ("build.gradle.kts", &root),
+            ("a/build.gradle.kts", "\n"),
+            ("b/build.gradle.kts", "\n"),
+        ])
+        .0
+    };
+    assert_eq!(run("println 'x'\n"), "b");
+    assert_eq!(
+        run("rootProject.children.each { it.name = 'x' }\n"),
+        "a? b?"
+    );
+    assert_eq!(
+        run("rootProject.children.each { it.setName 'x' }\n"),
+        "a? b?"
+    );
+}
+
+/// What a project publishes has its name.
+#[test]
+fn an_artifact_of_a_name_that_is_not_known_is_a_guess() {
+    let run = |line: &str| {
+        let out = run(&[
+            ("settings.gradle.kts", &format!("include(\"a\")\n{line}\n")),
+            ("build.gradle.kts", "allprojects { group = \"g\" }\n"),
+            ("a/build.gradle.kts", "plugins { `maven-publish` }\n"),
+        ]);
+        let guess = crate::model::computed_name::note("g:*");
+        out.diagnostics
+            .iter()
+            .filter(|d| d.message == guess)
+            .count()
+    };
+    assert_eq!(run(""), 0);
+    assert_eq!(
+        run("rootProject.children.forEach { it.name = \"x-${it.name}\" }"),
+        1
+    );
+}
+
+/// The name of a root project that the settings do not give is that of the
+/// folder of the checkout.
+#[test]
+fn the_name_of_the_root_is_known_when_the_settings_give_it() {
+    let run = |settings: &str| {
+        let root = format!("configure(allprojects.filter {{ it.name != \"r\" }}) {{ {DEP} }}\n");
+        given(&[
+            ("settings.gradle.kts", settings),
+            ("build.gradle.kts", &root),
+            ("a/build.gradle.kts", "\n"),
+        ])
+        .0
+    };
+    assert_eq!(run("rootProject.name = \"r\"\ninclude(\"a\")\n"), "a");
+    assert_eq!(run("rootProject.name = \"s\"\ninclude(\"a\")\n"), ". a");
+    assert_eq!(run("rootProject.name = q\ninclude(\"a\")\n"), ".? a");
+    assert_eq!(run("rootProject.setName(\"r\")\ninclude(\"a\")\n"), ".? a");
+    assert_eq!(run("include(\"a\")\n"), ".? a");
 }
 
 #[test]

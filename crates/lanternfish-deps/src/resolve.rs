@@ -643,6 +643,7 @@ mod tests {
 
     fn dep(m: u32, c: &Coordinate, constraint: &str, source: DepSource) -> Dependency {
         Dependency {
+            use_unknown: false,
             published: None,
             module: ModuleIdx(m),
             coordinate: c.clone(),

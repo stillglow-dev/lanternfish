@@ -140,6 +140,9 @@ pub struct ResolvedOut {
     rules: Rules,
 }
 
+/// The note on the version of a dependency that the module may not have.
+pub const USE_UNKNOWN: &str = "use_unknown";
+
 /// How far a `build` value settles which version is installed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Settles {
@@ -822,6 +825,14 @@ pub struct RvRow {
     pub bucket: Option<String>,
 }
 
+impl RvRow {
+    /// Whether the module may not have the dependency in this scope at all
+    /// ([`EdgeOut::use_unknown_scopes`]).
+    fn use_unknown(&self) -> bool {
+        self.build.notes.iter().any(|n| n == USE_UNKNOWN)
+    }
+}
+
 /// Counts per bucket.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct Buckets {
@@ -903,6 +914,9 @@ pub struct RvOut {
     pub repos: Option<Buckets>,
     /// Distinct repos over every row.
     pub total_repos: usize,
+    /// Those of them of which no row is a use for certain.
+    #[serde(skip_serializing_if = "query::is_zero")]
+    pub total_repos_use_unknown: usize,
     /// Distinct build values, by bucket with a range, most rows first (at
     /// most 50).
     pub versions: Vec<VersionGroup>,
@@ -910,6 +924,9 @@ pub struct RvOut {
     pub versions_total: usize,
     /// Rows in `results` before the limit.
     pub total: usize,
+    /// Those of them that are not a use for certain (the note `use_unknown`).
+    #[serde(skip_serializing_if = "query::is_zero")]
+    pub total_use_unknown: usize,
     /// Whether `results` was cut at the limit.
     pub truncated: bool,
     /// What the defaults left out.
@@ -1035,6 +1052,8 @@ pub fn resolved_versions(
     // (row, module role) of every candidate row after visibility.
     let mut rows: Vec<RvRow> = Vec::new();
     let mut with_fact: HashSet<i64> = HashSet::new();
+    // The declared values of these facts, by scope.
+    let mut fact_vals: HashSet<(i64, String, Option<String>)> = HashSet::new();
     let keep = |row: RvRow, mrole: &str, hidden: &mut RvHidden, rows: &mut Vec<RvRow>| {
         if !rf.include_nonprimary && mrole != "primary" {
             hidden.nonprimary += 1;
@@ -1092,6 +1111,13 @@ pub fn resolved_versions(
             // in place, exactly as when that publisher is absent and the
             // fact was never stored.
             with_fact.insert(mid);
+            // What a platform manages is no use. A lower bound of Gradle is
+            // written `>=1`.
+            if matches!(frole.as_str(), "direct" | "lock_only") {
+                let value = v.declared.as_ref().unwrap_or(&v.build).value.as_deref();
+                let value = value.map(|v| v.strip_prefix(">=").unwrap_or(v).to_string());
+                fact_vals.insert((mid, fscope.clone(), value));
+            }
             let rules = Rules::of(eco, &manifest);
             keep(
                 RvRow {
@@ -1113,15 +1139,28 @@ pub fn resolved_versions(
     // Dependency rows with no build fact in their module (bazel, gitlinks,
     // npm transitive lock rows, a graph without facts).
     let mut seen_graph: HashSet<(i64, String, Option<String>)> = HashSet::new();
-    for r in query::dep_rows(
+    let mut graph_rows = query::dep_rows(
         conn,
         "d.ecosystem = ?1 AND d.name = ?2",
         &[&eco.as_str(), &coordinate.name],
-    )? {
-        if with_fact.contains(&r.module_id) || !in_refs(&r.repo, &r.ref_name) {
+    )?;
+    // Of two alike, the one that is certain stays.
+    graph_rows.sort_by_key(|r| r.use_unknown);
+    for r in graph_rows {
+        // A fact says nothing of another scope that the module may use it in,
+        // or of another version.
+        let known = with_fact.contains(&r.module_id) && !r.use_unknown;
+        if known || !in_refs(&r.repo, &r.ref_name) {
             continue;
         }
-        let val = graph_value(eco, &r, computed);
+        let mut val = graph_value(eco, &r, computed);
+        if fact_vals.contains(&(r.module_id, r.scope.clone(), val.value.clone())) {
+            continue;
+        }
+        if r.use_unknown {
+            val.settles = Settles::Replaced;
+            val.notes.push(USE_UNKNOWN.into());
+        }
         if !seen_graph.insert((r.module_id, r.scope.clone(), val.value.clone())) {
             continue;
         }
@@ -1147,7 +1186,10 @@ pub fn resolved_versions(
     // version for transitive uses that differs from the declared one).
     let mut direct_vals: HashMap<(String, String, String), HashSet<Option<String>>> =
         HashMap::new();
-    for r in rows.iter().filter(|r| r.role != "managed") {
+    for r in rows
+        .iter()
+        .filter(|r| r.role != "managed" && !r.use_unknown())
+    {
         direct_vals
             .entry((r.repo.clone(), r.ref_name.clone(), r.module.clone()))
             .or_default()
@@ -1176,11 +1218,11 @@ pub fn resolved_versions(
             row.bucket = None;
         }
     }
-    let total_repos = rows
-        .iter()
-        .map(|r| r.repo.as_str())
-        .collect::<BTreeSet<_>>()
-        .len();
+    let repos_of = |all: &mut dyn Iterator<Item = &RvRow>| -> usize {
+        all.map(|r| r.repo.as_str()).collect::<BTreeSet<_>>().len()
+    };
+    let total_repos = repos_of(&mut rows.iter());
+    let sure = repos_of(&mut rows.iter().filter(|r| !r.use_unknown()));
     // Version groups.
     type Key = (String, String, Option<String>);
     let mut groups: BTreeMap<Key, (usize, BTreeSet<String>)> = BTreeMap::new();
@@ -1254,6 +1296,7 @@ pub fn resolved_versions(
             .then_with(|| scope_rank(&a.scope).cmp(&scope_rank(&b.scope)))
     });
     let total = results.len();
+    let total_use_unknown = results.iter().filter(|r| r.use_unknown()).count();
     let unresolved_total = unresolved.len();
     let unresolved_at = unresolved
         .iter()
@@ -1319,9 +1362,11 @@ pub fn resolved_versions(
         rows: range.as_ref().map(|_| counts),
         repos,
         total_repos,
+        total_repos_use_unknown: total_repos - sure,
         versions,
         versions_total,
         total,
+        total_use_unknown,
         truncated: total > rf.limit || unresolved_total > rf.limit,
         hidden,
         results,

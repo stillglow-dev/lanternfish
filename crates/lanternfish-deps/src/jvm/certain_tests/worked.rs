@@ -185,12 +185,13 @@ fn a_block_for_a_computed_path_is_noted_for_all() {
 /// `allprojects` of a project is not that of the build.
 #[test]
 fn a_block_for_the_projects_below_another_one_is_for_these() {
-    for block in [
-        "project(':b').allprojects { X }",
-        "project(':b') { allprojects { X } }",
-        "project(':b').subprojects { X }",
-        "project(':b') { configure(allprojects) { X } }",
-        "project(':b').with { configure(subprojects) { X } }",
+    // None is below `:b`, and the root script then keeps the row.
+    for (block, at) in [
+        ("project(':b').allprojects { X }", "b"),
+        ("project(':b') { allprojects { X } }", "b"),
+        ("project(':b').subprojects { X }", ""),
+        ("project(':b') { configure(allprojects) { X } }", "b"),
+        ("project(':b').with { configure(subprojects) { X } }", ""),
     ] {
         let files = build(&block.replace('X', API_VA), "");
         let out = parse_all(
@@ -202,8 +203,13 @@ fn a_block_for_the_projects_below_another_one_is_for_these() {
         );
         let of = |d: &crate::model::Dependency| out.modules[d.module.0 as usize].path.clone();
         let rows: Vec<_> = out.dependencies.iter().map(of).collect();
-        assert_eq!(rows, [""], "{block}");
-        assert_eq!(row(&files, "build.gradle", LEFT), None, "{block}");
+        assert_eq!(rows, [at], "{block}");
+        // The value is that of `:b`.
+        let (script, want) = match at {
+            "" => ("build.gradle", None),
+            _ => ("b/build.gradle", Some("3")),
+        };
+        assert_eq!(row(&files, script, LEFT).as_deref(), want, "{block}");
     }
     // From a project, `rootProject.allprojects` is for the ones beside it too.
     for (block, want) in [

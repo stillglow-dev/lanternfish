@@ -1917,6 +1917,7 @@ impl<'a> Extractor<'a> {
                 if self.admit(p.file) {
                     if let Some(src) = self.src(p.file) {
                         self.out.dependencies.push(Dependency {
+                            use_unknown: false,
                             published: None,
                             module: midx,
                             coordinate: coordinate.clone(),
@@ -1935,6 +1936,7 @@ impl<'a> Extractor<'a> {
                     if self.admit(e.file) {
                         if let Some(src) = self.src(e.file) {
                             self.out.dependencies.push(Dependency {
+                                use_unknown: false,
                                 published: None,
                                 module: midx,
                                 coordinate: coordinate.clone(),
@@ -1980,6 +1982,7 @@ impl<'a> Extractor<'a> {
                 if self.admit(l.file()) {
                     if let Some(src) = self.src(l.file()) {
                         self.out.dependencies.push(Dependency {
+                            use_unknown: false,
                             published: None,
                             module: midx,
                             coordinate,
@@ -2023,6 +2026,7 @@ impl<'a> Extractor<'a> {
                 }
                 if let Some(src) = self.src(file) {
                     self.out.dependencies.push(Dependency {
+                        use_unknown: false,
                         published: None,
                         module: ModuleIdx(u32::try_from(at).unwrap_or(u32::MAX)),
                         coordinate: Coordinate::new(Ecosystem::Npm, name),

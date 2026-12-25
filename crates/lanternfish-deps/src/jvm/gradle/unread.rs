@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::given::target_of;
 use super::{
-    Applied, Facts, Gradle, On, Out, Placed, Project, ScriptKind, Spread, alias_key, away,
+    Applied, Excl, Facts, Gradle, On, Out, Placed, Project, ScriptKind, Spread, alias_key, away,
     basename, dirname, gradle_reach, join, logic_dir, script_kind,
 };
 use crate::folders::Starts;
@@ -892,7 +892,11 @@ fn used_scripts(script: usize, applies: &[Vec<usize>]) -> (Vec<usize>, bool) {
 fn here(u: &Applied) -> bool {
     match &u.on {
         On::Own => true,
-        On::Spread(s) => s.with_self,
+        // `project(":x") { allprojects { ... } }` has no root project.
+        On::Spread(s) => {
+            let outside = |e: &Excl| matches!(e, Excl::Outside { .. });
+            s.with_self && !s.excl.iter().any(outside)
+        }
         On::Project(p) => p == ":",
         On::Others => false,
     }
@@ -903,8 +907,9 @@ fn here(u: &Applied) -> bool {
 fn distinct(list: &mut Vec<FromRoot<'_>>) {
     static ALL: Spread = Spread {
         of_root: false,
-        with_self: false,
+        with_self: true,
         excl: Vec::new(),
+        open: true,
     };
     let mut filters = 0usize;
     let mut scripts = 0usize;

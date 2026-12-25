@@ -1399,6 +1399,7 @@ fn emit_py_dep(
             return;
         }
         out.dep(Dependency {
+            use_unknown: false,
             published: None,
             module: info.idx,
             coordinate: coord,
@@ -1461,6 +1462,7 @@ fn emit_py_dep(
         (false, _) => (DepSource::Declared, c, None),
     };
     out.dep(Dependency {
+        use_unknown: false,
         published: None,
         module: info.idx,
         coordinate: coord,
@@ -3265,6 +3267,7 @@ fn emit_lock(
             }
         };
         out.dep(Dependency {
+            use_unknown: false,
             published: None,
             module: info.idx,
             coordinate: Coordinate::new(Ecosystem::Pypi, &p.raw_name),
@@ -6629,6 +6632,7 @@ fn run_dotnet(files: &[&SourceFile], away: HashSet<String>, over: Vec<String>, o
                     .attr("developmentdependency")
                     .is_some_and(|v| v.eq_ignore_ascii_case("true"));
                 out.dep(Dependency {
+                    use_unknown: false,
                     published: None,
                     module: idx,
                     coordinate: Coordinate::new(Ecosystem::Nuget, id),
@@ -6771,6 +6775,7 @@ fn emit_project_deps(
             d.scope
         };
         out.dep(Dependency {
+            use_unknown: false,
             published: Some(gate(crate::nuget_published::package_verdict(
                 &d.pack,
                 &r.assets,
@@ -6798,6 +6803,7 @@ fn emit_project_deps(
         }
         let constraint = package_version(out, r, versions, sure);
         out.dep(Dependency {
+            use_unknown: false,
             published: None,
             module: idx,
             coordinate: Coordinate::new(Ecosystem::Nuget, &r.include),
@@ -6882,6 +6888,7 @@ fn emit_project_deps(
             _ => None,
         };
         out.dep(Dependency {
+            use_unknown: false,
             published: Some(gate(crate::nuget_published::project_verdict(
                 &d.pack,
                 &r.assets,
@@ -6958,6 +6965,7 @@ fn emit_nuget_lock(out: &mut Out<'_>, f: &SourceFile, idx: ModuleIdx, scope: Sco
                 continue;
             }
             out.dep(Dependency {
+                use_unknown: false,
                 published: None,
                 module: idx,
                 coordinate: Coordinate::new(Ecosystem::Nuget, id),

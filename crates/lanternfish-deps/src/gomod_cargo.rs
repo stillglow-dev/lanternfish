@@ -984,6 +984,7 @@ mod go {
                 // `// indirect`: a transitive requirement, flagged so phase 2
                 // marks it lock_only (no direct edge for impact()).
                 cx.add_dependency(Dependency {
+                    use_unknown: false,
                     published: None,
                     module: midx,
                     coordinate: Coordinate::new(Ecosystem::Go, &req.path),
@@ -1007,6 +1008,7 @@ mod go {
                     // go.work is never published): a consumer of this module
                     // resolves the original path, never the replacement.
                     cx.add_dependency(Dependency {
+                        use_unknown: false,
                         published: Some(Published::unchecked(why::NOT_PUBLISHED, Vec::new())),
                         module: midx,
                         coordinate: Coordinate::new(Ecosystem::Go, &r.new),
@@ -1776,6 +1778,7 @@ mod cargo {
                                     },
                                 );
                                 cx.add_dependency(Dependency {
+                                    use_unknown: false,
                                     published: unpublished.clone(),
                                     module: midx,
                                     coordinate: Coordinate::new(Ecosystem::Cargo, &e.key),
@@ -1850,6 +1853,7 @@ mod cargo {
                             .then(|| Published::unchecked(why::COMPUTED_CONFIG, Vec::new()))
                     });
                     cx.add_dependency(Dependency {
+                        use_unknown: false,
                         published,
                         module: midx,
                         coordinate: Coordinate::new(Ecosystem::Cargo, real),
@@ -2597,6 +2601,7 @@ mod cargo {
                     .copied()
                     .unwrap_or(Scope::Compile);
                 cx.add_dependency(Dependency {
+                    use_unknown: false,
                     published: None,
                     module: midx,
                     coordinate: Coordinate::new(Ecosystem::Cargo, target_pkg.name),

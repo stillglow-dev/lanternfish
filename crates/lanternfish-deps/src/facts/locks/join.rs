@@ -82,6 +82,7 @@ pub(crate) struct Place<'t>(pub(crate) &'t str);
 
 impl PartialEq for Place<'_> {
     fn eq(&self, other: &Self) -> bool {
+        crate::work::step(1);
         std::ptr::eq(self.0, other.0)
     }
 }

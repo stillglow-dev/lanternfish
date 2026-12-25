@@ -631,6 +631,7 @@ fn extract(
             provenance: at_header,
         });
         out.dependencies.push(Dependency {
+            use_unknown: false,
             published: None,
             module,
             coordinate,

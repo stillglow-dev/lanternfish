@@ -187,11 +187,18 @@ use crate::version::{Scheme, Version};
 /// `java { args("x") }`, `format("x")`); and an autoinstaller of Rush is not noted
 /// beside a `rush.json` that is not read. The join of lockfiles goes by the rules
 /// of version 10.
-/// 21, 23, 26 to 33, 36 to 38 and 41 are left out: other changes that are not in
-/// here can have them.
+/// 51: the rules of 42 together with those of a line that was made beside 20 to
+/// 42 and had two numbers of its own. Its 33: a row that a filter of the
+/// projects may leave out is marked, and a function of the Gradle settings that
+/// makes a project from its folder is followed. Its 41: the mark is also set
+/// where the receiver of a `configure` is not read, or where the settings give
+/// projects other names; a publication that a filter leaves open stays, with a
+/// note; and `subprojects` in a block for another project are those of that
+/// project. 21, 23, 26 to 32, 36 to 38 and 43 to 50 are left out: other changes
+/// that are not in here can have them.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "42";
+pub const RESOLVER_VERSION: &str = "51";
 
 /// The note on the fact of a Maven plugin. An import brings the
 /// `<dependencyManagement>` of a BOM only, so no BOM, here or not, has a say in

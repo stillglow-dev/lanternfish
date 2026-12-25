@@ -143,6 +143,11 @@ CREATE TABLE published_if_not_dev(
   how TEXT,
   why TEXT
 );
+-- The rows of which it is not known whether the module has them at all
+-- (`Dependency::use_unknown`). Additive: a graph without it has none marked.
+CREATE TABLE use_unknown(
+  dependency_id INTEGER PRIMARY KEY REFERENCES dependency(id)
+);
 CREATE TABLE dep_candidate(
   dependency_id INTEGER NOT NULL REFERENCES dependency(id),
   rank INTEGER NOT NULL,
@@ -657,6 +662,10 @@ fn write_rows(
                     d.published.as_ref().and_then(|p| p.why.as_deref()),
                 ])?;
                 let dep_id = tx.last_insert_rowid();
+                if d.use_unknown {
+                    tx.prepare_cached("INSERT INTO use_unknown(dependency_id) VALUES (?1)")?
+                        .execute(params![dep_id])?;
+                }
                 for b in d.published.iter().flat_map(|p| &p.basis) {
                     ins_basis
                         .execute(params![dep_id, b.repo_id, b.ref_name, b.path, b.blob_oid])?;
@@ -751,6 +760,15 @@ pub fn has_fork_refs(conn: &Connection) -> rusqlite::Result<bool> {
 pub fn has_nuget_dev(conn: &Connection) -> rusqlite::Result<bool> {
     conn.prepare_cached(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'published_if_not_dev'",
+    )?
+    .exists([])
+}
+
+/// Whether `conn`'s graph says which rows may not be used at all (graphs built
+/// before that do not).
+pub fn has_use_unknown(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'use_unknown'",
     )?
     .exists([])
 }

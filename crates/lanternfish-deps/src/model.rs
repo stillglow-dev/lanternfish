@@ -564,6 +564,11 @@ pub struct Dependency {
     /// reach a published artifact (test, dev, build, build-plugin, other).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published: Option<Published>,
+    /// Whether the module has this dependency at all needs evaluation: a
+    /// filter that is not read may leave the module out. No tool takes such a
+    /// row for a use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_unknown: bool,
 }
 
 /// Whether a published artifact keeps a source-declared dependency.
@@ -944,6 +949,17 @@ pub mod computed_name {
     pub fn note(name: &str) -> String {
         let name = if name.len() > MAX { ANY } else { name };
         format!("{PREFIX}{name}")
+    }
+}
+
+/// The note on a project of which it is not known whether it is published.
+pub mod publish_unknown {
+    /// How the note starts.
+    pub const PREFIX: &str = "whether published not known: ";
+
+    /// The note on the project `path`.
+    pub fn note(path: &str) -> String {
+        format!("{PREFIX}a filter of the projects decides it for {path}")
     }
 }
 

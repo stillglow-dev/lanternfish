@@ -1137,6 +1137,8 @@ impl Gradle<'_> {
                 _ => Placed::Below,
             },
             others: p.others.clone(),
+            named: false,
+            names_read: p.names_read,
             conventions: Vec::new(),
         }
     }

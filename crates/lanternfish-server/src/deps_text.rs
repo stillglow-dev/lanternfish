@@ -163,6 +163,24 @@ fn pin(p: &Value) -> String {
     out
 }
 
+/// ` (3 use_unknown)`: how many of a count are not certain.
+fn open_of(v: &Value, k: &str) -> String {
+    match n(v, k) {
+        0 => String::new(),
+        k => format!(" ({k} use_unknown)"),
+    }
+}
+
+/// `use_unknown`, or with the scopes when it is not so for each of `all`.
+fn use_unknown(v: &Value, all: usize) -> Option<String> {
+    let scopes = strs(&v["use_unknown_scopes"]);
+    let whole = v["use_unknown"] == Value::Bool(true);
+    if whole && (scopes.is_empty() || scopes.len() == all) {
+        return Some("use_unknown".into());
+    }
+    (!scopes.is_empty()).then(|| format!("use_unknown({})", scopes.join(",")))
+}
+
 /// One edge (`EdgeOut`). `coord`: print the coordinate (dependencies) or
 /// not (dependents, where it is the header).
 fn edge(e: &Value, coord: bool) -> String {
@@ -211,6 +229,7 @@ fn edge(e: &Value, coord: bool) -> String {
     if let Some(r) = e.get("resolved").filter(|r| !r.is_null()) {
         out.push(format!("→ {}", value(r)));
     }
+    out.extend(use_unknown(e, strs(&e["scopes"]).len()));
     if e["version_unknown"] == Value::Bool(true) {
         out.push("version_unknown".into());
     }
@@ -276,12 +295,14 @@ fn dependents(r: &Value, out: &mut Vec<String>) {
         .map(|x| format!(" range {x}"))
         .unwrap_or_default();
     out.push(format!(
-        "{}{range}: publisher {} {}; {} edges in {} repos{}",
+        "{}{range}: publisher {} {}; {} edges{} in {} repos{}{}",
         s(r, "coordinate"),
         s(p, "status"),
         pubs.join(", "),
         n(r, "total"),
+        open_of(r, "total_use_unknown"),
         n(r, "total_repos"),
+        open_of(r, "total_repos_use_unknown"),
         hidden(&r["hidden"])
     ));
     for e in rows(&r["results"]) {
@@ -291,9 +312,10 @@ fn dependents(r: &Value, out: &mut Vec<String>) {
 
 fn dependencies(r: &Value, out: &mut Vec<String>) {
     out.push(format!(
-        "{}: {} edges ({}){}",
+        "{}: {} edges{} ({}){}",
         s(r, "repo"),
         n(r, "total"),
+        open_of(r, "total_use_unknown"),
         counts(&r["by_kind"]),
         hidden(&r["hidden"])
     ));
@@ -330,11 +352,16 @@ fn publishes(r: &Value, out: &mut Vec<String>) {
             .map(|v| format!(" {v}"))
             .unwrap_or_default();
         out.push(format!(
-            "{}{v} {} ({}) dependents {}",
+            "{}{v} {} ({}){} dependents {}{}",
             s(p, "coordinate"),
             s(p, "cite"),
             s(p, "confidence"),
-            n(p, "dependent_repos")
+            match p["publish_unknown"] == Value::Bool(true) {
+                true => " publish_unknown",
+                false => "",
+            },
+            n(p, "dependent_repos"),
+            open_of(p, "dependent_repos_use_unknown")
         ));
     }
     for m in rows(&r["non_publishing"]) {
@@ -350,12 +377,13 @@ fn publishes(r: &Value, out: &mut Vec<String>) {
 
 fn resolve(r: &Value, out: &mut Vec<String>) {
     out.push(format!(
-        "{}: {} (match {} {}); dependent repos {}",
+        "{}: {} (match {} {}); dependent repos {}{}",
         s(r, "coordinate"),
         s(r, "status"),
         s(r, "match"),
         s(r, "matched"),
-        n(r, "dependent_repos")
+        n(r, "dependent_repos"),
+        open_of(r, "dependent_repos_use_unknown")
     ));
     for c in rows(&r["candidates"]) {
         let v = c
@@ -392,6 +420,7 @@ fn hop(h: &Value) -> String {
         format!("{}{}", s(h, "scope"), of_sdk(h)),
         s(h, "cite").to_string(),
     ];
+    out.extend(use_unknown(h, 1));
     if let Some(r) = h.get("resolved").filter(|r| !r.is_null()) {
         out.push(format!("→ {}", value(r)));
     }
@@ -417,9 +446,10 @@ fn hop(h: &Value) -> String {
 fn impact(r: &Value, out: &mut Vec<String>) {
     let cyc = strs(&r["cycles_through"]);
     out.push(format!(
-        "{}: {} dependents (scopes {}; max_depth {}{}){}",
+        "{}: {} dependents{} (scopes {}; max_depth {}{}){}",
         s(r, "repo"),
         n(r, "total"),
+        open_of(r, "total_use_unknown"),
         strs(&r["scopes"]).join(","),
         n(r, "max_depth"),
         if r["depth_capped"] == Value::Bool(true) {
@@ -439,11 +469,20 @@ fn impact(r: &Value, out: &mut Vec<String>) {
         } else {
             ""
         };
+        let unknown = if x["use_unknown"] == Value::Bool(true) {
+            " use_unknown"
+        } else {
+            ""
+        };
         out.push(format!(
-            "depth {} {} ({} coordinates) path {}{amb}",
+            "depth {} {} ({} coordinates{}) path {}{amb}{unknown}",
             n(x, "depth"),
             s(x, "repo"),
             n(x, "edges"),
+            match n(x, "edges_use_unknown") {
+                0 => String::new(),
+                k => format!(", {k} use_unknown"),
+            },
             s(x, "path_form")
         ));
         for h in rows(&x["path"]) {
@@ -454,7 +493,11 @@ fn impact(r: &Value, out: &mut Vec<String>) {
     if !ex.is_empty() {
         let list: Vec<String> = ex
             .iter()
-            .map(|e| format!("{} ({})", s(e, "repo"), strs(&e["scopes"]).join(",")))
+            .map(|e| {
+                let scopes = strs(&e["scopes"]);
+                let open = use_unknown(e, 0).map_or_else(String::new, |u| format!(" {u}"));
+                format!("{} ({}{open})", s(e, "repo"), scopes.join(","))
+            })
             .collect();
         out.push(format!(
             "only through other scopes ({}): {}",
@@ -583,6 +626,11 @@ fn resolved_versions(r: &Value, out: &mut Vec<String>) {
         ));
     } else {
         head.push_str(&format!(": {} repos", n(r, "total_repos")));
+    }
+    head.push_str(&open_of(r, "total_repos_use_unknown"));
+    let open = n(r, "total_use_unknown");
+    if open > 0 {
+        head.push_str(&format!("; {open} rows use_unknown"));
     }
     head.push_str(&hidden(&r["hidden"]));
     if r["computed"] == Value::Bool(false) {
