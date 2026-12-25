@@ -1499,3 +1499,28 @@ fn the_places_of_many_requirements_are_bounded() {
     assert_eq!(read(1, 4, 10).2, 0);
     assert_eq!(read(1, 5, 10).2, 1);
 }
+
+/// Two folders of the repository that a package comes from are two targets,
+/// although the requirement says the same of both.
+#[test]
+fn two_folders_of_one_package_are_two_targets() {
+    let app = "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n\n[tool.uv.sources]\nleft = [\n  { path = \"a\", marker = \"sys_platform == 'win32'\" },\n  { path = \"b\", marker = \"sys_platform != 'win32'\" },\n]\n";
+    let left = "[project]\nname = \"left\"\nversion = \"1.0\"\n";
+    let files = [
+        ("pyproject.toml", app),
+        ("a/pyproject.toml", left),
+        ("b/pyproject.toml", left),
+    ];
+    let s = crate::snapshot_from_files(&snap(), &files);
+    let folders: std::collections::BTreeSet<&str> = s
+        .output
+        .dependencies
+        .iter()
+        .filter_map(|d| match &d.target {
+            Resolution::InternalResolved { module } => Some(module.0 as usize),
+            _ => None,
+        })
+        .map(|m| s.output.modules[m].path.as_str())
+        .collect();
+    assert_eq!(folders, std::collections::BTreeSet::from(["a", "b"]));
+}

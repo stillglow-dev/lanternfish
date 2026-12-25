@@ -794,9 +794,10 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
         let mut locked = Vec::new();
         for r in &g {
             if r.source == "locked" || r.source == "gitlink" {
-                if let Some(v) = &r.locked {
-                    locked.push(fact(r, v.clone(), None));
-                }
+                // One without a version is cited all the same.
+                let value = r.locked.as_ref().or(r.constraint_raw.as_ref());
+                let value = value.cloned().unwrap_or_else(|| "(none)".into());
+                locked.push(fact(r, value, None));
             } else {
                 let value = r.constraint_raw.clone().unwrap_or_else(|| "(none)".into());
                 declared.push(fact(r, value, r.constraint_parsed));

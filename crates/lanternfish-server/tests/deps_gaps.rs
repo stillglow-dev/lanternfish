@@ -4121,6 +4121,10 @@ lock-version = "2.1"
     ] {
         let args = json!({"coordinate": format!("nuget:{name}"), "include_transitive": true});
         let a = ask(&core, "lf_deps_dependents", args);
+        let lock = a["ok"]["results"]
+            .to_string()
+            .contains("packages.lock.json");
+        assert_eq!(lock, name == "deep", "{name}: {a}");
         let rows = a["ok"]["results"]["results"].as_array().unwrap();
         let kinds: Vec<_> = rows
             .iter()
@@ -4128,6 +4132,15 @@ lock-version = "2.1"
             .collect();
         assert_eq!(kinds, Vec::from_iter(want), "{name}: {a}");
     }
+    // NuGet's lockfile gives a project no version, and that is said.
+    let core = core_on(&f, &f.graph, &["l/net"], Arm::Full);
+    let args = json!({"coordinate": "nuget:deep"});
+    let a = ask(&core, "lf_deps_resolved_versions", args);
+    let rows = a["ok"]["results"]["unresolved"].to_string();
+    assert!(rows.contains("lock_without_version"), "{a}");
+    // `Near` has no lockfile of its own.
+    let want = ["indirect_not_read", "unresolved_version"];
+    assert_eq!(reasons(&a), want, "{a}");
     // Every package of the lockfile is known, also the one that is elsewhere.
     let core = core_on(&f, &f.graph, &["l/uv-gone"], Arm::Full);
     let args = json!({"coordinate": "pypi:deep", "include_transitive": true});
@@ -4180,5 +4193,35 @@ fn a_locked_fork_from_a_folder_is_not_left_out() {
         let locked = a["ok"]["results"]["results"][0]["locked"].to_string();
         assert!(locked.contains("\"1.17.0\""), "{id}: {a}");
         assert!(locked.contains("\"3.0.0 @ ../left\""), "{id}: {a}");
+    }
+}
+
+/// Where uv takes a package from git on some platforms only, the others have
+/// that of the registry: the repository that publishes it has a dependent too.
+#[test]
+fn a_registry_beside_a_git_source_is_a_source_too() {
+    let dir = fixture_dir();
+    let app = "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n\n[tool.uv.sources]\nleft = { git = \"https://h.invalid/y_fork.git\", marker = \"sys_platform == 'win32'\" }\n";
+    let all = app.replace(", marker = \"sys_platform == 'win32'\"", "");
+    let left = "[project]\nname = \"left\"\nversion = \"3.0\"\n";
+    let made = [
+        ("y/some", app),
+        ("y/all", &all),
+        ("y/left", left),
+        ("y/fork", "[project]\nname = \"fork\"\n"),
+    ];
+    let made = made.map(|(id, text)| repo(&dir, id, &[("pyproject.toml", text)]));
+    let f = build(&dir, made.to_vec());
+    let seen = ["y/some", "y/all", "y/left", "y/fork"];
+    let core = core_on(&f, &f.graph, &seen, Arm::Full);
+    for (publisher, want) in [
+        ("y/left", vec!["y/some"]),
+        ("y/fork", vec!["y/all", "y/some"]),
+    ] {
+        let a = ask(&core, "lf_deps_impact", json!({"repo": publisher}));
+        let rows = a["ok"]["results"]["results"].as_array().unwrap();
+        let mut found: Vec<_> = rows.iter().map(|r| r["repo"].as_str().unwrap()).collect();
+        found.sort_unstable();
+        assert_eq!(found, want, "{publisher}: {a}");
     }
 }
