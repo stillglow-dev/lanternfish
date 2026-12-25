@@ -621,8 +621,7 @@ impl Sites<'_> {
                 let [key, value] = &args[..] else {
                     return;
                 };
-                let known = path.last() != Some(&"set") || shared;
-                if let ([key], true) = (&key[..], known && key.first().is_some_and(is_text)) {
+                if let ([key], true) = (&key[..], key.first().is_some_and(is_text)) {
                     let mut name = path[..path.len() - 1].to_vec();
                     name.push(&key.text);
                     sites.push((name.join("."), val_of(value), end));
@@ -829,8 +828,7 @@ pub(crate) fn vars(toks: &[Tok], m: &[usize], sometimes: &[bool]) -> Vars {
                 *values = Values::default();
             }
             values.add(&site.val, site.line);
-            // `x = 1` for an `x` of another script changes it at most.
-            values.certain |= !site.sometimes && (site.bound || known.contains(head));
+            values.certain |= !site.sometimes;
         }
     }
     out

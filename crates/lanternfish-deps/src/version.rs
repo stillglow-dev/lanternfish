@@ -1248,6 +1248,11 @@ impl<'a> Part<'a> {
     }
 }
 
+/// Whether a version text of a Gradle build is a strict range.
+pub(crate) fn is_strict_range(raw: &str) -> bool {
+    Part::read(raw).is_strict_range()
+}
+
 /// Whether `1.6,1.7` rejects `published`. `None`: that is not known, as with
 /// `1.+` and `?`.
 fn is_rejected(list: &str, published: &str) -> Option<bool> {

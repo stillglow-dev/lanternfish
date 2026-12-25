@@ -1782,6 +1782,7 @@ fn a_gradle_fact_has_no_variable_that_can_change() {
             open.clone(),
         ),
         ("", "", "def v = '1.4'\nv = '1.7'", "", known("1.7")),
+        ("", "", "def v = '1.4'\nif (x) v = '1.4'", "", known("1.4")),
         ("", "", "if (x) ext.v = '1.7'", "v=1.4", open.clone()),
         ("", "", "", "v=1.4", known("1.4")),
         ("", "", "def w = '1.4'\ndef v = w", "", known("1.4")),

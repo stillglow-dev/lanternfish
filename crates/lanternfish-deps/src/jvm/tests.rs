@@ -3403,6 +3403,17 @@ fn a_script_says_more_of_a_package_than_its_rows() {
             "  implementation 'g:a'\n  constraints { implementation 'g:a:1.5!!' }".into(),
             &["1.5!! ? "],
         ),
+        // An enforced platform is as strict, and yields to what is forced.
+        (
+            "  implementation enforcedPlatform('g:a:1.5')\n  api 'g:a:1.7'".into(),
+            &["1.7 & strictly=1.5 ? "],
+        ),
+        (
+            "  implementation enforcedPlatform('g:a:1.5')\n}\nconfigurations.all {\n  \
+             resolutionStrategy.force 'g:a:1.4'\n}\nif (y) {"
+                .into(),
+            &["force=1.4 & strictly=1.5 ? "],
+        ),
         (
             "  implementation 'g:a:1.4'\n  api 'g:a:1.5!!'".into(),
             &["1.4 & 1.5!! ? "],
@@ -3742,6 +3753,8 @@ fn a_script_applied_by_any_known_path_is_read() {
         ("\"https://example.com/gradle/pins.EXT\"", false),
         ("\"/gradle/pins.EXT\"", false),
         ("\"$home/gradle/pins.EXT\"", false),
+        ("file(\"/../gradle/pins.EXT\")", false),
+        ("rootProject.file(\"/gradle/pins.EXT\")", false),
         ("tools.file(\"../gradle/pins.EXT\")", false),
         ("find(\"../gradle/pins.EXT\")", false),
         ("\"../../gradle/pins.EXT\"", false),
@@ -3791,6 +3804,23 @@ fn applied_scripts_are_followed_from_one_to_the_next() {
             (path, FORCE_5),
         ];
         assert_eq!(read(&files), [want], "{path}");
+    }
+    // Under a condition each of them is.
+    for (first, second, want) in [
+        ("", "", "1.4 & force=1.5 ? "),
+        ("if (x) ", "", "1.4 ? force=1.5"),
+        ("", "if (x) ", "1.4 ? force=1.5"),
+    ] {
+        let app = app(&format!(
+            "{first}apply from: \"$rootDir/gradle/pins.gradle\""
+        ));
+        let pins = format!("{second}apply from: \"$rootDir/gradle/deep.gradle\"\n");
+        let files = [
+            ("app/build.gradle", app.as_str()),
+            ("gradle/pins.gradle", pins.as_str()),
+            ("gradle/deep.gradle", FORCE_5),
+        ];
+        assert_eq!(read(&files), [want], "{first} {second}");
     }
     // Two that apply each other.
     let round = [
@@ -3977,6 +4007,12 @@ fn a_variable_has_each_value_that_it_can_have() {
             "def v = '1.4'\nfor (i in [1]) { v = '1.7' }",
             "1.4 | 1.7",
         ),
+        (
+            ".gradle",
+            "def v = '1.4'\nfor (i in x) v = '1.7'",
+            "1.4 | 1.7",
+        ),
+        (".gradle", "def v = '1.4'\nwhile (x) v = '1.7'", "1.4 | 1.7"),
         (
             ".gradle",
             "def v = '1.4'\nafterEvaluate { v = '1.7' }",
@@ -4256,6 +4292,13 @@ fn a_variable_can_come_from_another_script() {
         ("ext.v = '1.4'", "", "if (x) ext.v = '1.5'", "", "1.5 | 1.4"),
         ("subprojects { ext.v = '1.4' }", "", "", "", "1.4"),
         (
+            "ext.v = '1.4'\nproject(':lib') { ext.v = '1.7' }",
+            "",
+            "",
+            "",
+            "1.7 | 1.4",
+        ),
+        (
             "subprojects { ext.v = '1.4' }",
             "",
             "ext.v = '1.5'",
@@ -4269,6 +4312,13 @@ fn a_variable_can_come_from_another_script() {
             &format!("ext.v = '1.4'\n{apply}"),
             "",
             "1.4 | 1.7",
+        ),
+        (
+            "ext.v = '1.4'",
+            "ext.v = '1.7'",
+            &format!("if (x) {{ {apply} }}"),
+            "",
+            "1.7 | 1.4",
         ),
         (
             "",
@@ -4327,6 +4377,21 @@ fn a_variable_can_come_from_another_script() {
     ] {
         assert_eq!(around(files).as_deref(), Some(want), "{files:?}");
     }
+    // A project's own property is assigned without a name before it, and a
+    // version in some block is that of something else.
+    for (app, props, want) in [
+        ("v = '1.7'", "v=1.4", "1.7"),
+        ("if (x) v = '1.7'", "v=1.4", "1.7 | 1.4"),
+    ] {
+        assert_eq!(value("", "", app, props).as_deref(), Some(want), "{app}");
+    }
+    let text = "publishing { version = '1.7' }\nsubprojects { version = '1.7' }\n\
+                dependencies { implementation \"g:a:$version\" }\n";
+    let files = [
+        ("gradle.properties", "version=1.4\n"),
+        ("build.gradle", text),
+    ];
+    assert_eq!(raw(one(&run(&files), "build.gradle", "g:a")), Some("1.4"));
     // The root project by name.
     for of in ["rootProject.ext.v", "rootProject.v", "rootProject.ext['v']"] {
         let app = format!("ext.v = '1.6'\ndependencies {{ implementation \"g:a:${{{of}}}\" }}\n");
@@ -4368,10 +4433,14 @@ fn a_configuration_counts_where_another_extends_it() {
         (
             "",
             "testFixturesImplementation",
-            &["1.4 ? ", "1.4 ? 1.7", "1.7 ? 1.4"],
+            &["1.4 ? ", "1.4 ? 1.7", "1.7 ? ", "1.7 ? 1.4"],
         ),
-        ("", "testFixturesApi", &["1.4 ? ", "1.4 ? 1.7", "1.7 ? 1.4"]),
-        ("", "testFixturesCompileOnly", &["1.4 ? ", "1.7 ? 1.4"]),
+        (
+            "",
+            "testFixturesApi",
+            &["1.4 ? ", "1.4 ? 1.7", "1.7 ? ", "1.7 ? 1.4"],
+        ),
+        ("", "testFixturesCompileOnly", &["1.4 ? ", "1.7 ? "]),
         ("", "madeByAPlugin", &["1.4 ? 1.7", "1.7 ? 1.4"]),
         ("configurations { mine }", "mine", &["1.4 ? ", "1.7 ? "]),
         (
@@ -4435,6 +4504,11 @@ fn a_configuration_counts_where_another_extends_it() {
             &["1.4 & 1.7 ? ", "1.7 ? "],
         ),
         (
+            "configurations { mine\n other }\nif (x) { configurations.other.extendsFrom(configurations.mine) }",
+            "mine",
+            &["1.4 ? 1.7", "1.7 ? 1.4"],
+        ),
+        (
             "configurations { mine }\nconfigurations.implementation.extendsFrom(pick())",
             "mine",
             &["1.4 ? 1.7", "1.7 ? 1.4"],
@@ -4462,6 +4536,54 @@ fn a_configuration_counts_where_another_extends_it() {
         want.sort_unstable();
         assert_eq!(got, want, "{scripts} {config}");
     }
+    // The fixtures have the `api` of the module, and all of it when they run.
+    let plugins = "plugins {\n  id 'java-library'\n  id 'java-test-fixtures'\n}\n";
+    for (deps, want) in [
+        (
+            "api 'g:a:1.4'\n  implementation 'g:a:1.7'",
+            &["1.4 & 1.7 ? ", "1.4 ? ", "1.4 ? 1.7", "1.7 ? 1.4"][..],
+        ),
+        (
+            "implementation 'g:a:1.4'\n  compileOnly 'g:a:1.7'",
+            &["1.4 & 1.7 ? ", "1.4 ? "],
+        ),
+        // A strict range binds the project that states it alone.
+        (
+            "testFixturesApi 'g:a:[1.4,2.0)!!'",
+            &["[1.4,2.0)!! ? ", " ? [1.4,2.0)!!"],
+        ),
+    ] {
+        let text = format!("{plugins}dependencies {{\n  {deps}\n}}\n");
+        let mut got = said(&[("build.gradle", &text)], "build.gradle");
+        got.sort();
+        let mut want = want.to_vec();
+        want.sort_unstable();
+        assert_eq!(got, want, "{deps}");
+    }
+    let text = "dependencies {\n  compileOnly 'g:a:1.4'\n  testImplementation 'g:a:1.7'\n}\n";
+    let got = said(&[("build.gradle", text)], "build.gradle");
+    assert_eq!(got, ["1.4 ? ", "1.7 ? "]);
+    // A script that may be applied says of the configurations what may hold.
+    for (apply, want) in [
+        ("apply from: 'pins.gradle'", &["1.4 & 1.7 ? ", "1.7 ? "][..]),
+        (
+            "if (x) { apply from: 'pins.gradle' }",
+            &["1.4 ? 1.7", "1.7 ? "],
+        ),
+    ] {
+        let text = format!(
+            "configurations {{ mine }}\n{apply}\ndependencies {{\n  \
+             implementation 'g:a:1.4'\n  mine 'g:a:1.7'\n}}\n"
+        );
+        let files = [
+            ("build.gradle", text.as_str()),
+            (
+                "pins.gradle",
+                "configurations.implementation.extendsFrom configurations.mine\n",
+            ),
+        ];
+        assert_eq!(said(&files, "build.gradle"), want, "{apply}");
+    }
     // The tests have what the fixtures of the project ask for, and no more.
     let text = "dependencies {\n  testFixturesApi 'g:a:1.4'\n  testRuntimeOnly 'g:a:1.7'\n}\n";
     let got = said(&[("build.gradle", text)], "build.gradle");
@@ -4481,6 +4603,13 @@ fn the_rules_of_a_strategy_are_followed_where_they_are_literal() {
     let any = &["1.4 ? force=?"][..];
     let none = &[][..];
     for (rules, want) in [
+        (each("if (d.requested.name == 'a' || d.requested.name == 'b' && d.requested.group == 'h') d.useVersion '1.5'"), any),
+        (
+            each("if (d.requested.name == 'a') { d.useVersion('1.5') }")
+                + "\n"
+                + &all("dependencySubstitution { }"),
+            &["1.4 & force=1.5 ? force=?"],
+        ),
         (each("if (d.requested.group == 'g' && d.requested.name == 'a') { d.useVersion('1.5') }"), yes),
         (each("if (d.requested.group == 'g' && d.requested.name == 'a') d.useVersion '1.5'"), yes),
         (each("if (d.requested.name == 'a') { d.useVersion('1.5'); d.because('x') }"), yes),

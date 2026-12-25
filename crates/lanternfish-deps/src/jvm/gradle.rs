@@ -2965,7 +2965,7 @@ fn in_snapshot(dir: &str, text: &str) -> Option<String> {
     if let Some(rest) = text.strip_prefix(SNAPSHOT) {
         return (!rest.contains(SNAPSHOT)).then(|| super::normalize_path(rest))?;
     }
-    if text.starts_with('/') || text.contains(':') || text.contains(SNAPSHOT) {
+    if text.starts_with('/') {
         return None;
     }
     join(dir, text)
@@ -4008,6 +4008,8 @@ impl<'a> Gradle<'a> {
                 Some(r.sometimes || !certain)
             };
             let f = &sc.facts;
+            out.configurations.fixtures |= f.applied.iter().any(|id| id == "java-test-fixtures")
+                || f.deps.iter().any(|d| d.config.starts_with("testFixtures"));
             let other = r.script != p.script;
             let of = if r.cross.is_some() {
                 &f.vars.cross

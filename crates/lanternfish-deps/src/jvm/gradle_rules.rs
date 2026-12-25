@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 use super::gradle::{Kind, NO_MATCH, Tok, call_args, logical_end, matching};
 use super::gradle_scripts::{Extends, chain_start, is_kept};
 use crate::model::Scope;
-use crate::version::{Together, WAYS};
+use crate::version::{Together, WAYS, is_strict_range};
 
 /// Callees whose block runs only sometimes, or once per element.
 const BRANCHES: &[&str] = &[
@@ -204,13 +204,9 @@ pub(crate) fn closure_rules(toks: &[Tok]) -> Vec<Rule> {
 /// `rejectAll()`. `None`: they are not all literals.
 fn rejected(toks: &[Tok], m: &[usize], i: usize) -> Option<String> {
     let name = toks.get(i)?;
-    let (args, end) = call_args(toks, m, i)?;
-    // `reject("1.6").also { ... }` is no more than that either.
-    let ends = toks
-        .get(end)
-        .is_none_or(|t| t.line > name.line || [')', '}', ';', ','].iter().any(|c| t.is_p(*c)));
+    let (args, _) = call_args(toks, m, i)?;
     if name.is_id("rejectAll") {
-        return (args.is_empty() && ends).then(|| "+".to_string());
+        return args.is_empty().then(|| "+".to_string());
     }
     let texts: Option<Vec<&str>> = (args.iter())
         .map(|a| match &a[..] {
@@ -218,7 +214,7 @@ fn rejected(toks: &[Tok], m: &[usize], i: usize) -> Option<String> {
             _ => None,
         })
         .collect();
-    texts.filter(|t| !t.is_empty() && ends).map(|t| t.join(","))
+    texts.filter(|t| !t.is_empty()).map(|t| t.join(","))
 }
 
 /// The version of one declaration, as its rules leave it.
@@ -374,8 +370,8 @@ pub(crate) struct Paths {
     known: u16,
     /// Those it may be a part of.
     maybe: u16,
-    /// Those that have it through the test fixtures of the project, beside
-    /// what they say themselves.
+    /// Those that have it through the project itself or its test fixtures,
+    /// beside what they say themselves.
     through: u16,
     named: Vec<String>,
     /// Whether any other may have it too, but that of the build script.
@@ -418,7 +414,8 @@ fn of_java(config: &str) -> Option<(u16, u16)> {
     const FIXTURES: u16 = FIXTURES_COMPILE | FIXTURES_RUNTIME;
     const TESTS: u16 = TEST_COMPILE | TEST_RUNTIME;
     Some(match config {
-        "api" | "implementation" | "compile" => (MAIN, FIXTURES),
+        "api" => (MAIN, FIXTURES),
+        "implementation" | "compile" => (MAIN, FIXTURES_RUNTIME),
         "compileOnly" => (COMPILE, 0),
         "compileOnlyApi" => (COMPILE, FIXTURES),
         "runtimeOnly" | "runtime" => (RUNTIME | TEST_RUNTIME, FIXTURES_RUNTIME),
@@ -465,6 +462,8 @@ pub(crate) struct Configurations {
     made: BTreeSet<String>,
     sets: BTreeSet<String>,
     unread: bool,
+    /// Whether the project has test fixtures.
+    pub fixtures: bool,
 }
 
 /// Most steps from one configuration to those that extend it.
@@ -516,7 +515,9 @@ impl Configurations {
 
     fn alone(&self, config: &str) -> Paths {
         if let Some((known, maybe)) = of_java(config) {
-            let through = config.starts_with("testFixtures");
+            // The fixtures have what the module itself needs, and its tests
+            // what the fixtures need.
+            let through = self.fixtures || config.starts_with("testFixtures");
             return Paths {
                 known,
                 maybe,
@@ -742,7 +743,12 @@ pub(super) fn together(stated: &[Stated]) -> Option<Vec<Together>> {
                 of.filter_map(|s| s.raw.clone()).collect()
             };
             let mut all = texts(&certain);
-            all.extend(first.and_then(|s| s.raw.clone()));
+            // A strict range binds only the project that states it.
+            let binds = |s: &&Stated| {
+                let range = |raw: &String| raw.split(WAYS).any(is_strict_range);
+                s.has(one) == Some(true) || !s.raw.as_ref().is_some_and(range)
+            };
+            all.extend(first.filter(binds).and_then(|s| s.raw.clone()));
             let maybe: BTreeSet<String> = texts(&possible).difference(&all).cloned().collect();
             let way = Together {
                 all: all.into_iter().collect(),
