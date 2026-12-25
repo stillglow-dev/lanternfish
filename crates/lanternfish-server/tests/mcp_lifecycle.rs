@@ -203,11 +203,10 @@ fn request(
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
-    s.write_all(req.as_bytes()).unwrap();
-    // A server that refuses early (413) may close before the whole body is
-    // written, and the peer then resets the connection: what arrived counts if
-    // it is whole.
-    let _ = s.write_all(body);
+    // One write: a server that refuses by the head alone may close before a
+    // second one arrives, and that resets the connection. One that refuses early
+    // (413) may close before all is written: what arrived counts if it is whole.
+    let _ = s.write_all(&[req.as_bytes(), body].concat());
     let (head, body) =
         whole::read(&mut s, method).unwrap_or_else(|e| panic!("{method} {path}: {e}"));
     let mut lines = head.split("\r\n");
