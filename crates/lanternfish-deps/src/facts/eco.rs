@@ -1670,7 +1670,11 @@ const SEQ_SELF: u32 = 1;
 fn is_decl(d: &Dependency) -> bool {
     matches!(
         d.source,
-        DepSource::Declared | DepSource::CentralPackage | DepSource::WorkspaceInherited
+        DepSource::Declared
+            | DepSource::CentralPackage
+            | DepSource::WorkspaceInherited
+            | DepSource::Sdk
+            | DepSource::SdkBaseline
     )
 }
 
@@ -1679,6 +1683,7 @@ fn source_label(d: &Dependency) -> &'static str {
         DepSource::CentralPackage => "cpm",
         DepSource::WorkspaceInherited => "workspace",
         DepSource::VersionCatalog => "catalog",
+        DepSource::Sdk | DepSource::SdkBaseline => d.source.as_str(),
         _ => "declared",
     }
 }
@@ -2440,6 +2445,9 @@ fn module_facts(
                     // A workspace / path link: the build uses the member
                     // itself, which no lock entry pins.
                     CheckKind::Agree
+                } else if d.source == DepSource::SdkBaseline {
+                    // A lockfile lists what is used.
+                    CheckKind::NoLock
                 } else if covered && !py_req {
                     CheckKind::LockMissing
                 } else if !unparsed_cover.is_empty() {

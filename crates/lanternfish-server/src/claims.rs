@@ -58,6 +58,7 @@ use lanternfish_deps::Coordinate;
 use lanternfish_deps::Scope as DepScope;
 use lanternfish_deps::facts::serve as facts;
 use lanternfish_deps::facts::{indirect, manifests};
+use lanternfish_deps::model::{DepSource, SDK_BASELINE, is_of_sdk};
 use lanternfish_deps::query::{
     self, DependenciesOut, EdgeOut, Filters, IMPACT_DEFAULT_SCOPES, ImpactOut, Visible, cite,
     parse_coordinate,
@@ -1644,7 +1645,7 @@ impl Call<'_> {
         let edges: Vec<&EdgeOut> = deps
             .results
             .iter()
-            .filter(|e| same_coordinate(&e.coordinate, &c))
+            .filter(|e| same_coordinate(&e.coordinate, &c) && !only_baseline(e))
             .collect();
         let at = short(&t.id, &t.ref_name);
         let in_scope = |e: &EdgeOut| e.scopes.iter().any(|x| scope_ok(scope, x));
@@ -1896,7 +1897,7 @@ impl Call<'_> {
         if let Some(why) = out.not_computed {
             return Ok(V::unv("model_incomplete", why));
         }
-        if out.results.is_empty() {
+        if out.results.iter().all(|f| f.build.source == SDK_BASELINE) {
             return Ok(V::unv(
                 "no_fact",
                 format!("no build fact for {cs} in {at}; check depends_on"),
@@ -1949,16 +1950,22 @@ impl Call<'_> {
             let (code, why) = gap.clone().unwrap_or_default();
             V::unv(code, why)
         };
+        // Nothing is built with what is only downloaded to compare with.
         let rows: Vec<(&facts::FactOut, &'static str)> = out
             .results
             .iter()
+            .filter(|f| f.build.source != SDK_BASELINE)
             .map(|f| (f, f.build.bucket(&range)))
             .collect();
         let values: Vec<Value> = rows
             .iter()
             .take(MAX_VALUES)
             .map(|(f, b)| {
-                json!({"module": f.module, "value": f.build.value, "kind": f.build.kind, "bucket": b})
+                let mut v = json!({"module": f.module, "value": f.build.value, "kind": f.build.kind, "bucket": b});
+                if is_of_sdk(&f.build.source) {
+                    v["source"] = json!(f.build.source);
+                }
+                v
             })
             .collect();
         let q = json!({"values": values, "more": rows.len().saturating_sub(MAX_VALUES)});
@@ -2206,7 +2213,7 @@ impl Call<'_> {
         let declared: Vec<&EdgeOut> = deps
             .results
             .iter()
-            .filter(|e| !e.transitive && same_coordinate(&e.coordinate, &dc))
+            .filter(|e| !e.transitive && same_coordinate(&e.coordinate, &dc) && !only_baseline(e))
             .collect();
         if let Some(e) = declared.iter().find(|e| e.module == module) {
             let v = match exposure_meets(&e.exposure, want, true) {
@@ -2575,6 +2582,30 @@ fn edge_cites(e: &EdgeOut) -> Vec<String> {
     v
 }
 
+/// Whether all that is known of the edge is the earlier release that package
+/// validation downloads: the module does not use that.
+fn only_baseline(e: &EdgeOut) -> bool {
+    let mut all = e.declared.iter().chain(&e.locked).peekable();
+    all.peek().is_some() && all.all(|f| f.source == SDK_BASELINE)
+}
+
+/// Whether no file writes the dependency: the .NET SDK adds it.
+fn of_sdk(e: &EdgeOut) -> bool {
+    !e.declared.is_empty()
+        && e.declared
+            .iter()
+            .all(|f| f.source == DepSource::Sdk.as_str())
+}
+
+/// The qualifiers of a direct edge.
+fn direct_q(e: &EdgeOut) -> Value {
+    let mut q = json!({"exposure": e.exposure, "via": "direct"});
+    if of_sdk(e) {
+        q["source"] = json!(DepSource::Sdk.as_str());
+    }
+    q
+}
+
 enum Meets {
     Yes,
     No,
@@ -2659,10 +2690,13 @@ fn direct_verdict(
         return DirectV::Done(
             V::sup(
                 "edge",
-                format!("{at} declares {cs} ({})", e.scopes.join("/")),
+                match of_sdk(e) {
+                    true => format!("the .NET SDK adds {cs} to {at} ({})", e.scopes.join("/")),
+                    false => format!("{at} declares {cs} ({})", e.scopes.join("/")),
+                },
             )
             .ev(edge_cites(e))
-            .q(json!({"exposure": e.exposure, "via": "direct"})),
+            .q(direct_q(e)),
         );
     };
     let buckets: Vec<(&EdgeOut, &str)> = cands
@@ -2673,7 +2707,7 @@ fn direct_verdict(
         return DirectV::Done(
             V::sup("edge", format!("{at} declares {cs}, built inside {rs}"))
                 .ev(edge_cites(e))
-                .q(json!({"exposure": e.exposure, "via": "direct"})),
+                .q(direct_q(e)),
         );
     }
     if buckets.iter().all(|(_, b)| *b == "outside") {

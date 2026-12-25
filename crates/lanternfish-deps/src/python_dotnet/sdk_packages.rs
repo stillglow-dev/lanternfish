@@ -892,6 +892,9 @@ impl<'f> Eval<'f> {
         let versions: Vec<String> = versions.iter().map(|v| format!("[{v}]")).collect();
         for name in names {
             self.add_download(&name, versions.clone(), sure);
+            if let Some(it) = self.tools.last_mut() {
+                it.baseline = true;
+            }
         }
     }
 

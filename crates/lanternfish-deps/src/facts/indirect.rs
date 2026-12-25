@@ -741,7 +741,7 @@ fn covers(
 ) -> Result<bool> {
     let mut st = conn.prepare_cached(
         "SELECT DISTINCT path, name, raw_name FROM dependency
-          WHERE module_id = ?1 AND source != 'locked'
+          WHERE module_id = ?1 AND source NOT IN ('locked', 'sdk-baseline')
             AND NOT (res_via = 'parser' AND constraint_raw IS NULL
                      AND res_kind = 'internal-resolved')
             AND name NOT IN (SELECT name FROM dependency WHERE module_id = ?1 AND path = ?2)",

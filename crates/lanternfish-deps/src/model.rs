@@ -450,7 +450,24 @@ pub enum DepSource {
     /// A `.gitmodules` entry paired with the tree's gitlink at its `path`:
     /// a direct, exact pin of another repo's commit (not a transitive pin).
     Gitlink,
+    /// No file writes it: the .NET SDK, or a project SDK that is a package,
+    /// adds it to the project. Its row has the project file and no line.
+    Sdk,
+    /// The same of the earlier release that the package validation of the .NET
+    /// SDK downloads to compare the package of the project with. It is no
+    /// reference: nothing is built with it.
+    SdkBaseline,
 }
+
+/// Whether the source of a stored row is one of those that no file writes.
+pub fn is_of_sdk(source: &str) -> bool {
+    [DepSource::Sdk, DepSource::SdkBaseline]
+        .iter()
+        .any(|s| s.as_str() == source)
+}
+
+/// [`DepSource::SdkBaseline`] as it is stored.
+pub const SDK_BASELINE: &str = "sdk-baseline";
 
 impl DepSource {
     /// A transitive pin rather than a direct declaration: lockfile entries
@@ -458,6 +475,22 @@ impl DepSource {
     /// the same (module, coordinate) such a row is `lock_only`.
     pub fn is_pin(self) -> bool {
         matches!(self, DepSource::Locked | DepSource::Indirect)
+    }
+
+    /// As it is stored and served.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DepSource::Declared => "declared",
+            DepSource::Locked => "locked",
+            DepSource::VersionCatalog => "version-catalog",
+            DepSource::BomManaged => "bom-managed",
+            DepSource::CentralPackage => "central-package",
+            DepSource::WorkspaceInherited => "workspace-inherited",
+            DepSource::Indirect => "indirect",
+            DepSource::Gitlink => "gitlink",
+            DepSource::Sdk => "sdk",
+            DepSource::SdkBaseline => SDK_BASELINE,
+        }
     }
 }
 

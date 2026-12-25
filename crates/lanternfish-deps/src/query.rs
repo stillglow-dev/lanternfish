@@ -21,7 +21,7 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 
-use crate::model::{Coordinate, Ecosystem, Scope, canonical_git_url};
+use crate::model::{Coordinate, Ecosystem, Scope, canonical_git_url, is_of_sdk};
 use crate::resolve::ForkClusters;
 use crate::version::{Asked, Rules};
 
@@ -678,7 +678,8 @@ fn external() -> ResolutionOut {
 pub struct VersionFact {
     /// Constraint text or locked version.
     pub value: String,
-    /// declared | locked | version-catalog | bom-managed | central-package | workspace-inherited.
+    /// declared | locked | version-catalog | bom-managed | central-package | workspace-inherited |
+    /// sdk | sdk-baseline.
     pub source: String,
     /// Scope of this fact.
     pub scope: String,
@@ -1872,6 +1873,10 @@ pub struct HopOut {
     pub kind: String,
     /// Scope of that edge.
     pub scope: String,
+    /// `sdk` or `sdk-baseline` ([`VersionFact::source`]): no file writes the
+    /// dependency.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// The dependency fact.
     pub cite: String,
     /// Whether `from`'s published artifact keeps this dependency (omitted
@@ -2012,6 +2017,8 @@ struct Edge {
     published: Option<PubVerdict>,
     /// The dependency row.
     dep_id: i64,
+    /// See [`HopOut::source`].
+    source: Option<String>,
 }
 
 /// Deepest `impact` traversal honoured; larger requests are clamped.
@@ -2042,7 +2049,7 @@ pub fn impact(
         "SELECT e.src_repo, e.dst_repo, e.scope, e.role, e.lock_only, e.via_ambiguous,
                 d.ecosystem, d.name, s.ref_name, d.path, d.line, d.id,
                 d.module_id, CASE WHEN e.via_ambiguous = 0 THEN d.res_module_id END,
-                {cols}
+                {cols}, d.source
            FROM repo_edge e JOIN dependency d ON d.id = e.dependency_id
            JOIN snapshot s ON s.id = d.snapshot_id"
     ))?;
@@ -2070,6 +2077,7 @@ pub fn impact(
                 r.get::<_, Option<String>>(15)?,
                 r.get::<_, Option<String>>(16)?,
             ),
+            r.get::<_, String>(17)?,
         ))
     })? {
         let (
@@ -2088,6 +2096,7 @@ pub fn impact(
             src_module,
             dst_module,
             stored,
+            source,
         ) = r?;
         if lock_only
             || src == dst
@@ -2125,6 +2134,7 @@ pub fn impact(
             dst_module,
             published,
             dep_id,
+            source: Some(source).filter(|s| is_of_sdk(s)),
         });
     }
     // Deterministic witness choice: best scope, then an unambiguous fact,
@@ -2245,6 +2255,7 @@ pub fn impact(
                             coordinate: e.coordinate.clone(),
                             kind: edge_kind(e.coordinate.split(':').next().unwrap_or("")).into(),
                             scope: e.scope.clone(),
+                            source: e.source.clone(),
                             cite: e.cite.clone(),
                             published_form: e.published.as_ref().map(|p| p.form.clone()),
                             published_how: e.published.as_ref().and_then(|p| p.how.clone()),

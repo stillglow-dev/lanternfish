@@ -178,7 +178,8 @@ use crate::version::{Scheme, Version};
 /// itself), and one is made for a helper of a library that the logic takes from
 /// an included build, for one beside a plugin with `apply false`, and for a
 /// project that a closure is given and hands on. 28 to 35 were given to changes
-/// made beside this one.
+/// made beside this one. New in 42: what the .NET SDK adds to a project has a
+/// source of its own.
 /// 21, 23, 26 to 33, 36 to 38 and 41 are left out: other changes that are not in
 /// here can have them.
 /// Raise it with every change of these rules: only facts of the same version

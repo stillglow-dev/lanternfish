@@ -79,6 +79,8 @@ pub struct Failure {
     pub cite: String,
     /// The row's name (and raw name, when it differs).
     pub name: String,
+    /// `source` of a dependency row.
+    pub source: Option<String>,
     /// The cited line's text (trimmed, at most 160 chars), when it exists.
     pub text: Option<String>,
 }
@@ -159,19 +161,20 @@ struct Row {
     blob_oid: String,
     name: Option<String>,
     raw_name: Option<String>,
+    source: Option<String>,
 }
 
 const ROWS: &str = "
 SELECT 'publication', p.ecosystem, m.build_system, s.repo_id, s.ref_name, p.path, p.line,
-       p.blob_oid, p.name, NULL
+       p.blob_oid, p.name, NULL, NULL
   FROM publication p JOIN module m ON m.id = p.module_id JOIN snapshot s ON s.id = p.snapshot_id
 UNION ALL
 SELECT 'dependency', d.ecosystem, m.build_system, s.repo_id, s.ref_name, d.path, d.line,
-       d.blob_oid, d.name, d.raw_name
+       d.blob_oid, d.name, d.raw_name, d.source
   FROM dependency d JOIN module m ON m.id = d.module_id JOIN snapshot s ON s.id = d.snapshot_id
 UNION ALL
 SELECT 'module', m.ecosystem, m.build_system, s.repo_id, s.ref_name, m.cite_path, m.line,
-       m.blob_oid, m.name, NULL
+       m.blob_oid, m.name, NULL, NULL
   FROM module m JOIN snapshot s ON s.id = m.snapshot_id
 ORDER BY 4, 8";
 
@@ -197,6 +200,7 @@ pub fn audit(conn: &Connection, manifest: &Manifest) -> Result<Audit> {
                 blob_oid: r.get(7)?,
                 name: r.get(8)?,
                 raw_name: r.get(9)?,
+                source: r.get(10)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -276,6 +280,7 @@ pub fn audit(conn: &Connection, manifest: &Manifest) -> Result<Audit> {
             kind,
             cite: crate::query::cite(&r.repo, &r.ref_name, &r.path, r.line),
             name,
+            source: r.source,
             text,
         });
     }

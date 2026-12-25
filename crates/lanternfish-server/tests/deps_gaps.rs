@@ -3070,6 +3070,125 @@ fn the_core_library_of_fsharp_is_a_dependency() {
     }
 }
 
+/// What the .NET SDK adds says so in every answer, as text and as JSON, and a
+/// package that is only downloaded to compare with is not one that is used.
+#[test]
+fn what_the_sdk_adds_says_so() {
+    let dir = fixture_dir();
+    let named = |id: &str, more: &str| {
+        format!(
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><PackageId>{id}</PackageId><Version>2.0.0</Version>{more}</PropertyGroup></Project>"#
+        )
+    };
+    let baseline = "<EnablePackageValidation>true</EnablePackageValidation><PackageValidationBaselineVersion>1.0.0</PackageValidationBaselineVersion>";
+    let old =
+        format!("{baseline}<PackageValidationBaselineName>Old</PackageValidationBaselineName>");
+    const OWN: &str = r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="Left" Version="1.0.0"/></ItemGroup></Project>"#;
+    let core = |v: &str| {
+        format!(
+            r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Update="FSharp.Core" Version="{v}"/></ItemGroup></Project>"#
+        )
+    };
+    let b = build(
+        &dir,
+        vec![
+            repo(
+                &dir,
+                "z/core",
+                &[("FSharp.Core.csproj", &named("FSharp.Core", ""))],
+            ),
+            repo(&dir, "z/old", &[("Old.csproj", &named("Old", ""))]),
+            repo(&dir, "z/fs", &[("App.fsproj", &core("9.0.1"))]),
+            repo(&dir, "z/base", &[("New.csproj", &named("New", &old))]),
+            repo(&dir, "z/own", &[("Own.csproj", OWN)]),
+        ],
+    );
+    let core = core_on(&b, &b.graph, &["z/*"], Arm::Deps);
+    let said = |a: &Value, source: &str| {
+        assert!(a["err"].is_null(), "{a}");
+        let json = a["ok"]
+            .to_string()
+            .contains(&format!("\"source\":\"{source}\""));
+        let text = a["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("via {source}"));
+        assert_eq!(json, text, "{a}");
+        json
+    };
+    for (r, c, source) in [
+        ("z/fs", "nuget:fsharp.core", "sdk"),
+        ("z/base", "nuget:old", "sdk-baseline"),
+    ] {
+        let all = [
+            ("lf_deps_dependents", json!({"coordinate": c})),
+            ("lf_deps_dependencies", json!({"repo": r})),
+            ("lf_deps_build_facts", json!({"repo": r})),
+            ("lf_deps_resolved_versions", json!({"coordinate": c})),
+            (
+                "lf_deps_impact",
+                json!({"repo": if r == "z/fs" { "z/core" } else { "z/old" }}),
+            ),
+        ];
+        for (tool, args) in all {
+            let a = ask(&core, tool, args);
+            assert!(said(&a, source), "{tool} {a}");
+            // The project file, and no line.
+            let file = if r == "z/fs" {
+                "App.fsproj"
+            } else {
+                "New.csproj"
+            };
+            let cite = format!("{r}@main:{file}");
+            let text = a["text"].as_str().unwrap();
+            assert!(
+                text.contains(&cite) && !text.contains(&format!("{cite}#L")),
+                "{a}"
+            );
+        }
+    }
+    // What a file writes does not.
+    let a = ask(&core, "lf_deps_dependencies", json!({"repo": "z/own"}));
+    assert!(!said(&a, "sdk") && !said(&a, "sdk-baseline"), "{a}");
+
+    let claim = |kind: &str, repo: &str, subject: Value| {
+        let claims = json!({"claims": [{"kind": kind, "repo": repo, "subject": subject}]});
+        let a = ask(&core, "verify_claims", claims);
+        let r = &a["ok"]["results"][0];
+        (
+            r["verdict"].as_str().unwrap_or_default().to_string(),
+            r.clone(),
+            a.clone(),
+        )
+    };
+    let (verdict, r, a) = claim(
+        "depends_on",
+        "z/fs",
+        json!({"coordinate": "nuget:fsharp.core", "via": "direct"}),
+    );
+    assert_eq!(verdict, "supported", "{a}");
+    assert_eq!(r["qualifiers"]["source"], json!("sdk"), "{a}");
+    assert!(a["text"].as_str().unwrap().contains(".NET SDK adds"), "{a}");
+    let in_range = |repo: &str, c: &str| {
+        let subject = json!({"coordinate": c, "range": "[0.1,10)", "include_lock_only": false});
+        claim("resolved_version_in_range", repo, subject)
+    };
+    let (_, r, a) = in_range("z/fs", "nuget:fsharp.core");
+    assert_eq!(r["qualifiers"]["values"][0]["source"], json!("sdk"), "{a}");
+    // The earlier release is not what the project is built with.
+    for via in ["direct", "any"] {
+        let subject = json!({"coordinate": "nuget:old", "via": via, "scope": "all"});
+        let (verdict, _, a) = claim("depends_on", "z/base", subject);
+        assert_ne!(verdict, "supported", "{a}");
+    }
+    let (verdict, r, a) = in_range("z/base", "nuget:old");
+    assert_eq!(
+        (verdict.as_str(), &r["reason_code"]),
+        ("unverifiable", &json!("no_fact")),
+        "{a}"
+    );
+}
+
 /// What a repository publishes does not rest on the names of others, nor on
 /// what a module that publishes nothing inherits.
 #[test]

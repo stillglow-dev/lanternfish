@@ -324,6 +324,8 @@ fn source_rank(s: DepSource) -> u8 {
         DepSource::WorkspaceInherited => 5,
         DepSource::Indirect => 6,
         DepSource::Gitlink => 7,
+        DepSource::Sdk => 8,
+        DepSource::SdkBaseline => 9,
     }
 }
 

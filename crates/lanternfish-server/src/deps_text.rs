@@ -78,6 +78,14 @@ fn value(v: &Value) -> String {
     out
 }
 
+/// Where a dependency is from that no file writes: ` via sdk`.
+fn of_sdk(v: &Value) -> String {
+    match s(v, "source") {
+        src if lanternfish_deps::model::is_of_sdk(src) => format!(" via {src}"),
+        _ => String::new(),
+    }
+}
+
 fn dedup(mut v: Vec<String>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     v.retain(|x| seen.insert(x.clone()));
@@ -185,7 +193,7 @@ fn edge(e: &Value, coord: bool) -> String {
     let decl = dedup(
         rows(&e["declared"])
             .iter()
-            .map(|f| s(f, "value").to_string())
+            .map(|f| format!("{}{}", s(f, "value"), of_sdk(f)))
             .collect(),
     );
     if !decl.is_empty() && s(e, "kind") != "gitlink" {
@@ -381,7 +389,7 @@ fn hop(h: &Value) -> String {
     let mut out = vec![
         format!("{} → {}", s(h, "from"), s(h, "to")),
         s(h, "coordinate").to_string(),
-        s(h, "scope").to_string(),
+        format!("{}{}", s(h, "scope"), of_sdk(h)),
         s(h, "cite").to_string(),
     ];
     if let Some(r) = h.get("resolved").filter(|r| !r.is_null()) {

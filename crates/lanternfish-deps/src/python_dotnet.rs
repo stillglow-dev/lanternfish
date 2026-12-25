@@ -3348,6 +3348,8 @@ struct Item<'f> {
     global: bool,
     /// The SDK adds it, with a version that only the SDK knows.
     of_sdk: bool,
+    /// And it is the earlier release that package validation downloads.
+    baseline: bool,
     /// And not where the project has a reference of its own.
     implicit: bool,
 }
@@ -3502,6 +3504,15 @@ impl Item<'_> {
     fn prov(&self) -> Provenance {
         // No line names what the SDK adds.
         self.file.at((!self.of_sdk).then_some(self.line))
+    }
+
+    /// Where its row is from; `written` for one that a file has.
+    fn source(&self, written: DepSource) -> DepSource {
+        match (self.of_sdk, self.baseline) {
+            (_, true) => DepSource::SdkBaseline,
+            (true, false) => DepSource::Sdk,
+            (false, false) => written,
+        }
     }
 
     /// `PrivateAssets` has `all`: nothing of it reaches a user of the package.
@@ -4879,6 +4890,7 @@ impl<'f> Eval<'f> {
             assets_open: false,
             global: false,
             of_sdk: true,
+            baseline: false,
             implicit: false,
         });
     }
@@ -5439,6 +5451,7 @@ impl<'f> Eval<'f> {
             assets_open: false,
             global: false,
             of_sdk: false,
+            baseline: false,
             implicit: false,
         });
     }
@@ -6015,6 +6028,7 @@ impl<'f> Eval<'f> {
                 assets_open,
                 global: false,
                 of_sdk: false,
+                baseline: false,
                 implicit: false,
             };
             match kind {
@@ -6736,10 +6750,10 @@ fn emit_project_deps(
         if computed(out, r) {
             continue;
         }
-        let source = match *central && any_of(all).is_some() {
+        let source = r.source(match *central && any_of(all).is_some() {
             true => DepSource::CentralPackage,
             false => DepSource::Declared,
-        };
+        });
         if any_of(all).is_none() {
             let msg = match r.of_sdk {
                 true => format!("the version of {} is that of the SDK in use", r.include),
@@ -6777,7 +6791,7 @@ fn emit_project_deps(
     let globals = refs.globals.iter();
     let globals = globals.map(|(r, v)| (r, &v.all, v.sure, DepSource::CentralPackage));
     let tools = refs.tools.iter();
-    let tools = tools.map(|r| (r, &r.version, !r.open, DepSource::Declared));
+    let tools = tools.map(|r| (r, &r.version, !r.open, r.source(DepSource::Declared)));
     for (r, versions, sure, source) in globals.chain(tools) {
         if computed(out, r) {
             continue;
