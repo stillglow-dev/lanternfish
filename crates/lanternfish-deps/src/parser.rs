@@ -190,8 +190,9 @@ pub struct ParseInput<'a> {
 }
 
 /// The manifests with these names (or Cargo's own configuration or npm's, or
-/// the files of code with which npm changes packages, which no parser asks for)
-/// of a tree that are not among those given to a parser: too large, past a budget, not
+/// what no parser asks for: the files of code with which npm changes packages or
+/// for which it builds one, and beside a configuration of Cargo all that it can
+/// include) of a tree that are not among those given to a parser: too large, past a budget, not
 /// in the mirror, a link, or at a path that is not UTF-8 (written as in
 /// [`symlinks`]). The tool reads them all the same, and one can be the
 /// workspace of the packages below it, or a member of the one above.
@@ -201,19 +202,25 @@ pub fn unread_manifests<'p>(
     given: impl IntoIterator<Item = &'p str>,
 ) -> Vec<String> {
     let given: HashSet<&str> = given.into_iter().collect();
+    let is_config =
+        |e: &TreeEntry| crate::gomod_cargo::is_cargo_config(&String::from_utf8_lossy(&e.path));
+    let can_include = group == ParserGroup::GoCargo && entries.iter().any(is_config);
     entries
         .iter()
         .filter(|e| e.mode != EntryMode::Gitlink)
         .map(|e| String::from_utf8_lossy(&e.path))
         .filter(|p| match group {
             ParserGroup::GoCargo => {
-                basename(p) == "Cargo.toml" || crate::gomod_cargo::is_cargo_config(p)
+                basename(p) == "Cargo.toml"
+                    || crate::gomod_cargo::is_cargo_config(p)
+                    || (can_include && crate::gomod_cargo::can_be_included(p))
             }
             ParserGroup::Js => {
                 matches!(
                     basename(p),
                     "package.json" | "pnpm-workspace.yaml" | ".npmrc"
                 ) || crate::js::NPM_EXTENSIONS.contains(&basename(p))
+                    || basename(p) == crate::js::BINDING_GYP
             }
             _ => false,
         })

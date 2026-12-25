@@ -97,7 +97,8 @@
 //! | `extension-file` in the `.npmrc` beside the lockfile | npm 12 refuses versions 2 and 3 then, whether the file is there or not: partial for all |
 //! | `allow-git`, `allow-remote`, `registry`, `@scope:registry`, `replace-registry-host` in the same `.npmrc` | whether npm 12 fetches what is from git or from an address outside the registry: partial for all with a reason of its own if not |
 //! | a `.npmrc` there that cannot be read (a link, too large, not UTF-8), or has a line that npm can take for something else | partial for all, as if it named an `extension-file` |
-//! | `strict-allow-scripts` in it | npm 11 and 12 refuse a package with an install script that is not approved: partial for all with the same reason if any entry has such a script, approved or not |
+//! | `strict-allow-scripts` in it | npm 11 and 12 refuse a package with an install script that is not approved: partial for all with the same reason if any entry has such a script, approved or not. A folder that is asked for by its path counts by its own `package.json`, also for `prepare`, and for a `binding.gyp` that npm builds by itself |
+//! | `omit`, `include`, `production`, `only`, `optional`, `also`, `dev` in it | npm installs less than the lockfile has: partial for all with a reason of its own if something is asked for in a way that is left out |
 //! | `strict-npmrc` in it | npm 12 refuses a setting that it does not know: partial for all with that reason |
 //! | `npm-shrinkwrap.json` | npm 12 does not read it: partial for all with that reason, unless the same bytes are in a `package-lock.json` beside it |
 //! | `devEngines.packageManager`, and `engines.npm` with `engine-strict` in `.npmrc` | if they leave out npm 12, what only that refuses does not count: see [`super::config`] |
@@ -160,6 +161,9 @@ const NOT_CONFIRMED: StartsState = StartsState::Partial(StartsReason::VersionNot
 /// Some versions of npm install from the lockfile and others do not.
 const BY_VERSION: StartsState = StartsState::Partial(StartsReason::DependsOnNpmVersion);
 
+/// The project tells npm to install less than the lockfile has.
+const OMITTED: StartsState = StartsState::Partial(StartsReason::OmittedBySettings);
+
 /// The lockfile does not say which peers a package needs.
 const NO_WORD_OF_PEERS: StartsState = StartsState::Partial(StartsReason::PeersNotRecorded);
 
@@ -187,6 +191,8 @@ pub(crate) struct Package<'m> {
     pub(crate) in_full: bool,
     /// Whether it has `bundleDependencies`.
     pub(crate) bundles: bool,
+    /// Whether it has something to run where it is installed from its folder.
+    pub(crate) has_scripts: bool,
     pub(crate) declared: Vec<Declared<'m>>,
     /// What only `bundleDependencies` names. npm 6, which writes version 1
     /// files, takes it for declared; later versions do not install it.
@@ -370,7 +376,11 @@ pub(crate) fn occurrence<'m>(
             state = state.first(NOT_CONFIRMED);
         }
         state = state.first(join.edges(rest));
+        // npm looks into the folder, whatever the lockfile says of it. What a
+        // member runs needs nobody's leave.
+        join.beside.has_scripts |= packages[manifests.len()..].iter().any(|p| p.has_scripts);
         state = state.first(join.fetched(rest.npm));
+        state = state.first(join.omitted(rest.npm));
         let starts = found.iter().flat_map(|m| &m.starts);
         state = state.first(join.reached(starts.map(|s| s.entry).collect()));
         let best = join.best();
@@ -382,7 +392,7 @@ pub(crate) fn occurrence<'m>(
             } else if !p.declared.is_empty() {
                 let own = out.starts.iter().map(|s| best[s.entry as usize]);
                 out.state = own.fold(out.state.first(state), StartsState::first);
-                if matches!(out.state, StartsState::Read | BY_VERSION) && !is_whole {
+                if matches!(out.state, StartsState::Read | BY_VERSION | OMITTED) && !is_whole {
                     out.state = NOT_COMPARED;
                 }
             }
@@ -679,6 +689,21 @@ impl<'t, 'b> Join<'t, 'b> {
         match is_fetched {
             true => StartsState::Read,
             false => BY_VERSION,
+        }
+    }
+
+    /// Whether npm installs all that the lockfile has. It can leave out only
+    /// what something asks for in the way that is left out. That other packages
+    /// need the same one, so that it is installed, is not looked at. Version 1
+    /// does not state in which way.
+    fn omitted(&self, npm: &Npm<'_>) -> StartsState {
+        let edges = self.graph.edges.iter().map(|e| e.kind);
+        let declared = self.packages.iter().flat_map(|p| &p.declared);
+        let not_stated = self.beside.written.iter().map(|_| EdgeKind::NotStated);
+        let mut all = edges.chain(declared.map(|d| d.kind)).chain(not_stated);
+        match all.any(|kind| npm.omits(kind)) {
+            true => OMITTED,
+            false => StartsState::Read,
         }
     }
 

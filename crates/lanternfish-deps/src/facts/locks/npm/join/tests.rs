@@ -72,6 +72,7 @@ fn project(declared: Vec<Declared<'_>>) -> Manifest<'_> {
             version: None,
             in_full: true,
             bundles: false,
+            has_scripts: false,
             declared,
             only_bundled: Vec::new(),
         },
@@ -1867,6 +1868,7 @@ fn a_member_counts_by_its_own_name() {
             version: Some("1.0.0"),
             in_full: true,
             bundles: false,
+            has_scripts: false,
             declared: Vec::new(),
             only_bundled: Vec::new(),
         };
@@ -4476,6 +4478,8 @@ fn dev_engines_count_for_the_lockfile_and_for_an_alias() {
     assert_eq!(run(r#"{"name":"npm"}"#), (false, 1));
     assert_eq!(run("[]"), (false, 1));
     assert_eq!(run(r#"{"name":"yarn"}"#), (true, 0));
+    // No tool has such a name: the version stands in a field of its own.
+    assert_eq!(run(r#"{"name":"npm@10"}"#), (true, 0));
     // `packageManager` goes first.
     let named = r#""packageManager":"npm@10.9.0","#;
     assert_eq!(of(named, r#"{"name":"yarn"}"#), (false, 1));
@@ -5922,8 +5926,152 @@ fn an_install_script_counts_where_each_has_to_be_approved() {
     assert_eq!(of(strict, "", ""), "read");
     assert_eq!(of(strict, mark, ""), "read");
     assert_eq!(of(strict, "", r#","hasInstallScript":false"#), "read");
+    // npm does not write this, and it can mean that there is one.
+    assert_eq!(of(strict, "", r#","hasInstallScript":1"#), BY_NPM);
     assert_eq!(of("", "", mark), "read");
     assert_eq!(of("strict-npmrc=true", "", ""), BY_NPM);
+}
+
+/// npm 11 and 12 look into a folder that is asked for by its path, and the
+/// lockfile does not say all that they find: `prepare` and a `binding.gyp` have
+/// no mark in it. Each was tried with npm 10.9.11, 11.21.3 and 12.2.3.
+#[test]
+fn what_a_folder_runs_counts_where_each_has_to_be_approved() {
+    let of = |npmrc: &str, is_member: bool, fields: &str, has_gyp: bool| {
+        let own = match is_member {
+            true => r#""workspaces":["f"],"dependencies":{"f":"file:f"}"#,
+            false => r#""dependencies":{"f":"file:f"}"#,
+        };
+        let lock = v3(&[
+            &format!(r#""":{{{own}}}"#),
+            r#""node_modules/f":{"resolved":"f","link":true}"#,
+            r#""f":{"name":"f","version":"1.0.0"}"#,
+        ]);
+        let gyp = if has_gyp { "f" } else { "g" };
+        join_as_it_is(&[
+            ("package.json", &format!("{{{own}}}")),
+            ("package-lock.json", &lock),
+            (".npmrc", npmrc),
+            (
+                "f/package.json",
+                &format!(r#"{{"name":"f","version":"1.0.0"{fields}}}"#),
+            ),
+            (&format!("{gyp}/binding.gyp"), "{}"),
+        ])
+        .state("package.json")
+    };
+    let strict = "strict-allow-scripts=true";
+    let script = |name: &str, text: &str| format!(r#","scripts":{{"{name}":"{text}"}}"#);
+    for name in ["prepare", "preinstall", "install", "postinstall"] {
+        let runs = script(name, "true");
+        assert_eq!(of(strict, false, &runs, false), BY_NPM, "{name}");
+        assert_eq!(of("", false, &runs, false), "read", "{name}");
+        // It is the workspace's own.
+        assert_eq!(of(strict, true, &runs, true), "read", "{name}");
+        let empty = script(name, "");
+        assert_eq!(of(strict, false, &empty, false), "read", "{name}");
+    }
+    let other = script("prepublish", "true");
+    assert_eq!(of(strict, false, &other, false), "read");
+    assert_eq!(of(strict, false, "", false), "read");
+    assert_eq!(of(strict, false, "", true), BY_NPM);
+    assert_eq!(of("", false, "", true), "read");
+    assert_eq!(of(strict, false, r#","gypfile":false"#, true), "read");
+    assert_eq!(of(strict, false, r#","gypfile":true"#, true), BY_NPM);
+}
+
+/// The settings of the project that make npm install less than is listed. They
+/// count if something is asked for in the way that is left out, by whomever.
+#[test]
+fn what_the_settings_leave_out_is_not_read() {
+    const OMITTED: &str = "partial omitted_by_settings";
+    let of = |npmrc: &str, section: &str, below: &str| {
+        let own = format!(r#""{section}":{{"x":"1"}}"#);
+        let lock = v3(&[
+            &format!(r#""":{{{own}}}"#),
+            &format!(
+                r#""node_modules/x":{{"version":"1.0.0","resolved":"{}","{below}":{{"y":"1"}}}}"#,
+                X[1]
+            ),
+            &format!(
+                r#""node_modules/y":{{"version":"1.0.0","resolved":"{}"}}"#,
+                Y[1]
+            ),
+        ]);
+        join_as_it_is(&[
+            ("package.json", &format!("{{{own}}}")),
+            ("package-lock.json", &lock),
+            (".npmrc", npmrc),
+            // Only the one of the project counts.
+            ("p/.npmrc", "omit=dev\nomit[]=optional\nomit[]=peer"),
+        ])
+        .state("package.json")
+    };
+    let (normal, dev) = ("dependencies", "devDependencies");
+    let (optional, peer) = ("optionalDependencies", "peerDependencies");
+    for (npmrc, section, below, state) in [
+        ("", dev, optional, "read"),
+        ("omit=dev", dev, normal, OMITTED),
+        ("production=true", dev, normal, OMITTED),
+        ("omit=dev\ninclude=dev", dev, normal, "read"),
+        ("production=false", dev, normal, "read"),
+        ("omit=dev", normal, optional, "read"),
+        ("omit[]=optional", normal, optional, OMITTED),
+        ("omit[]=optional", optional, normal, OMITTED),
+        ("omit[]=optional", dev, normal, "read"),
+        ("omit=peer", normal, peer, OMITTED),
+        ("omit=peer", dev, optional, "read"),
+        ("omit", normal, normal, OMITTED),
+        // What npm 12 refuses goes first.
+        ("omit=dev\nstrict-npmrc=true", dev, normal, BY_NPM),
+    ] {
+        assert_eq!(
+            of(npmrc, section, below),
+            state,
+            "{npmrc:?} {section} {below}"
+        );
+    }
+    // Version 1 does not say in which way something is asked for below the
+    // project. It is never read, and a reason that comes first shows.
+    let own = r#""dependencies":{"x":"1"}"#;
+    let old = v1(&[&format!(
+        r#""x":{{"version":"1.0.0","resolved":"{}"}}"#,
+        X[1]
+    )]);
+    let of = |npmrc: &str| {
+        join_as_it_is(&[
+            ("package.json", &format!("{{{own}}}")),
+            ("package-lock.json", &old),
+            (".npmrc", npmrc),
+        ])
+        .state("package.json")
+    };
+    assert_eq!(of(""), "partial peers_not_recorded");
+    assert_eq!(of("omit[]=optional"), OMITTED);
+    // One that needs nothing has nothing to leave out.
+    let empty = v3(&[r#""":{}"#]);
+    let files = [
+        ("package.json", "{}"),
+        ("package-lock.json", &empty[..]),
+        (".npmrc", "omit"),
+    ];
+    assert_eq!(join_as_it_is(&files).state("package.json"), "read");
+}
+
+/// `:443` in an address is the same as nothing. Tried with npm 12.2.3.
+#[test]
+fn the_port_of_the_scheme_need_not_be_written() {
+    let at = |host: &str, name: &str| format!("https://{host}/{name}/-/{name}-1.0.0.tgz");
+    let state = |npmrc: &str, host: &str| {
+        let (x, y) = (at(host, "x"), at(host, "y"));
+        by_version("", npmrc, ["1", &x], ["1", &y])
+    };
+    let mirror = "registry=https://mirror.example:443/";
+    assert_eq!(state(mirror, "mirror.example"), "read");
+    assert_eq!(state(mirror, "mirror.example:443"), "read");
+    assert_eq!(state(mirror, "mirror.example:8443"), BY_NPM);
+    let plain = "registry=https://mirror.example/";
+    assert_eq!(state(plain, "mirror.example:443"), "read");
 }
 
 /// Whether npm fetches a package goes by all who ask for it, by whether one of

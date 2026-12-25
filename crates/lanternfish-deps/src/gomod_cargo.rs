@@ -115,6 +115,14 @@ impl EcosystemParser for GoCargoParser {
     }
 }
 
+/// Whether the configuration of Cargo can `include` a file with this name. On a
+/// file system that knows no case it finds one that is written otherwise too.
+pub(crate) fn can_be_included(path: &str) -> bool {
+    let end = path.len().checked_sub(".toml".len());
+    let end = end.and_then(|at| path.as_bytes().get(at..));
+    end.is_some_and(|end| end.eq_ignore_ascii_case(b".toml"))
+}
+
 /// Whether this is a file in which Cargo looks for its configuration.
 pub(crate) fn is_cargo_config(path: &str) -> bool {
     matches!(basename(path), "config.toml" | "config") && basename(dirname(path)) == ".cargo"
@@ -1091,6 +1099,7 @@ pub fn cargo_req_ok(req: &str) -> bool {
 
 mod cargo {
     use super::toml::{self, Table, Value};
+    use std::cell::OnceCell;
     use std::rc::Rc;
 
     use super::*;
@@ -1880,12 +1889,19 @@ mod cargo {
     /// is a `[patch]`, an `include` of a file that can have one, and a
     /// `resolver.lockfile-path`, which names another lockfile.
     fn configured_patches(input: &ParseInput<'_>) -> Starts {
+        let there = OnceCell::new();
+        let includes = |f: &SourceFile, all: &Value| {
+            let Value::Array(all) = all else { return true };
+            let there = || there.get_or_init(|| There::of(input));
+            !all.iter().all(|one| passes_over(&f.path, one, there))
+        };
         let decides = |f: &&SourceFile| {
             let text = std::str::from_utf8(&f.bytes).ok();
             let table = text.and_then(|t| toml::parse(t, input.limits.max_nesting).ok());
             table.is_none_or(|t| {
                 let resolver = t.table("resolver");
-                ["patch", "include"].iter().any(|k| t.get(k).is_some())
+                t.get("patch").is_some()
+                    || t.get("include").is_some_and(|all| includes(f, all))
                     || resolver.is_some_and(|r| r.get("lockfile-path").is_some())
             })
         };
@@ -1897,6 +1913,57 @@ mod cargo {
         let away = away.filter(|p| basename(p) == ".cargo");
         let folders = paths.map(|p| dirname(p)).chain(away.map(|p| &p[..]));
         Starts::new(folders.map(|p| dirname(p).to_string()))
+    }
+
+    /// What a path in the configuration of Cargo can lead to, in lower case.
+    struct There {
+        files: HashSet<String>,
+        /// Links and submodules: what lies below them is not known.
+        away: HashSet<String>,
+    }
+
+    impl There {
+        fn of(input: &ParseInput<'_>) -> Self {
+            let files = input.files.iter().map(|f| &f.path).chain(input.unread);
+            let away = input.symlinks.iter();
+            let away = away.chain(input.gitlinks.iter().map(|g| &g.path));
+            There {
+                files: files.map(|p| p.to_lowercase()).collect(),
+                away: away.map(|p| p.to_lowercase()).collect(),
+            }
+        }
+
+        /// Whether nothing can be at a path of the repository.
+        fn has_none_at(&self, path: &str) -> bool {
+            let path = path.to_lowercase();
+            let mut above = path.match_indices('/').map(|(at, _)| &path[..at]);
+            !self.files.contains(&path)
+                && !self.away.contains(&path)
+                && !above.any(|folder| self.away.contains(folder))
+        }
+    }
+
+    /// Whether Cargo passes over an entry of `include` in the configuration at
+    /// `config`: it is `optional`, and there is no such file. Tried with Cargo
+    /// 1.100. What it does not take for a path, and one that leads out of the
+    /// repository, is not passed over.
+    fn passes_over<'t>(config: &str, one: &Value, there: impl Fn() -> &'t There) -> bool {
+        /// Longer than any path that a system opens.
+        const MAX_PATH: usize = 4096;
+        /// The most folders on the way that are looked at.
+        const MAX_FOLDERS: usize = 64;
+        let Value::Table(one) = one else { return false };
+        let (Some(Value::Str(path)), Some(Value::Bool(true))) =
+            (one.get("path"), one.get("optional"))
+        else {
+            return false;
+        };
+        let is_plain = path.len() <= MAX_PATH
+            && path.ends_with(".toml")
+            && path.trim() == path
+            && !path.contains(['\\', '{', '}', '\0']);
+        let at = is_plain.then(|| join_rel(dirname(config), path)).flatten();
+        at.is_some_and(|at| at.matches('/').count() <= MAX_FOLDERS && there().has_none_at(&at))
     }
 
     /// Fill [`ParseOutput::locks`]: every `Cargo.lock`, and under each the

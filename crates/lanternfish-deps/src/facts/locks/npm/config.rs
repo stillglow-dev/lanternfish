@@ -33,11 +33,15 @@
 //! its installation that nobody approved, and `strict-npmrc` makes npm 12 refuse
 //! a setting it does not know. Neither what is approved nor what each version
 //! knows is looked at.
+//!
+//! `omit`, and the older settings that say the same, make every version of npm
+//! install less than the lockfile has ([`Omits`]).
 
 use std::collections::HashMap;
 
 use serde_json::Value;
 
+use super::super::EdgeKind;
 use super::semver::Meaning;
 use crate::work::step;
 
@@ -88,9 +92,120 @@ impl<'t> Npmrc<'t> {
     }
 }
 
+/// A setting that is a list of `dev`, `optional` and `peer`. `key=` gives it
+/// one value, which the next one replaces, and `key[]=` adds to it; after that
+/// `key=` adds too. npm passes over any other value.
+#[derive(Debug, Default)]
+struct Kinds {
+    is_list: bool,
+    dev: bool,
+    optional: bool,
+    peer: bool,
+    /// The environment decides on a value.
+    unclear: bool,
+    /// Its one value is `true`, or it has none. npm then installs nothing.
+    is_true: bool,
+}
+
+impl Kinds {
+    fn add(&mut self, to_list: bool, value: Option<&str>) {
+        if to_list {
+            self.is_list = true;
+            self.is_true = false;
+        } else if !self.is_list {
+            *self = Kinds::default();
+        }
+        match value {
+            Some("dev") => self.dev = true,
+            Some("optional") => self.optional = true,
+            Some("peer") => self.peer = true,
+            Some("true") => self.is_true = !self.is_list,
+            Some(_) => {}
+            None => self.unclear = true,
+        }
+    }
+}
+
+/// What npm does not install, though the lockfile has it: `buildOmitList` in
+/// the definitions of `@npmcli/config`. Each form was tried with npm 10.9.11
+/// and 12.2.3. A value that is not understood leaves out what it can, and
+/// brings nothing back.
+#[derive(Debug, Default)]
+struct Omits<'t> {
+    omit: Kinds,
+    /// What is in both is installed.
+    include: Kinds,
+    /// `None` within: the environment decides on it.
+    production: Option<Option<&'t str>>,
+    only: Option<Option<&'t str>>,
+    optional: Option<Option<&'t str>>,
+    also: Option<Option<&'t str>>,
+    dev: Option<Option<&'t str>>,
+    /// Whether one of the first two is given as a list. npm takes any list for
+    /// `production`.
+    by_list: bool,
+}
+
+impl<'t> Omits<'t> {
+    /// Whether the key is one of these.
+    fn set(&mut self, key: &str, value: Option<&'t str>) -> bool {
+        match key {
+            "omit" => self.omit.add(false, value),
+            "omit[]" => self.omit.add(true, value),
+            "include" => self.include.add(false, value),
+            "include[]" => self.include.add(true, value),
+            "production" => self.production = Some(value),
+            "only" => self.only = Some(value),
+            "optional" => self.optional = Some(value),
+            "also" => self.also = Some(value),
+            "dev" => self.dev = Some(value),
+            "production[]" => self.by_list = true,
+            "only[]" => self.by_list |= !is_other_than_production(value),
+            _ => return false,
+        }
+        true
+    }
+
+    fn dev(&self) -> bool {
+        let by_production = match self.production {
+            Some(value) => !matches!(value, Some("false" | "null")),
+            None => false,
+        };
+        let by_only = self.only.is_some_and(|v| !is_other_than_production(v));
+        let is_out = self.omit.dev || self.omit.unclear;
+        let is_out = is_out || self.by_list || by_production || by_only;
+        let is_back = self.include.dev
+            || self.production == Some(Some("false"))
+            || matches!(self.also, Some(Some(also)) if also.starts_with("dev"))
+            || matches!(self.dev, Some(Some(dev)) if !["false", "null"].contains(&dev));
+        is_out && !is_back
+    }
+
+    fn optional(&self) -> bool {
+        let by_optional = matches!(self.optional, Some(None | Some("false")));
+        let is_back = self.include.optional || self.optional == Some(Some("true"));
+        (self.omit.optional || self.omit.unclear || by_optional) && !is_back
+    }
+
+    fn peer(&self) -> bool {
+        (self.omit.peer || self.omit.unclear) && !self.include.peer
+    }
+
+    /// Whether npm leaves everything out.
+    fn all(&self) -> bool {
+        self.omit.is_true || self.include.is_true
+    }
+}
+
+/// Whether `only` surely says something else than `prod` and `production`.
+fn is_other_than_production(only: Option<&str>) -> bool {
+    !matches!(only, None | Some("prod" | "production"))
+}
+
 /// What the `.npmrc` of a project sets.
 #[derive(Debug, Default)]
 struct Settings<'t> {
+    omits: Omits<'t>,
     allow_git: Option<Allow>,
     allow_remote: Option<Allow>,
     engine_strict: bool,
@@ -130,6 +245,9 @@ impl<'t> Settings<'t> {
                 out.unclear = true;
                 return out;
             };
+            if out.omits.set(key, value) {
+                continue;
+            }
             // Of two the last one counts. One that is not understood allows
             // nothing.
             let allow = || match value {
@@ -299,6 +417,20 @@ impl<'t> Npm<'t> {
             || (self.settings.strict_npmrc && !self.is_older)
     }
 
+    /// Whether npm can leave out what is needed only by a dependency of this
+    /// kind.
+    pub(super) fn omits(&self, kind: EdgeKind) -> bool {
+        let omits = &self.settings.omits;
+        omits.all()
+            || match kind {
+                EdgeKind::Dev => omits.dev(),
+                EdgeKind::Optional => omits.optional(),
+                EdgeKind::Peer | EdgeKind::OptionalPeer => omits.peer(),
+                EdgeKind::NotStated => omits.dev() || omits.optional() || omits.peer(),
+                EdgeKind::Normal => false,
+            }
+    }
+
     /// Whether every version of npm fetches a package.
     pub(super) fn fetches(&self, p: Fetched<'_>) -> bool {
         let is_allowed = |allow: Option<Allow>| match allow {
@@ -406,7 +538,8 @@ fn is_plain(address: &str) -> bool {
 #[derive(Debug, Clone, Copy)]
 struct Place<'t> {
     scheme: &'t str,
-    /// With the port, and without a user.
+    /// With the port, if that is another one than the scheme has by itself,
+    /// and without a user.
     host: &'t str,
     path: &'t str,
 }
@@ -439,6 +572,9 @@ impl<'t> Place<'t> {
         if !is_host || !is_port || path.split(['/', '?', '#']).any(is_dots) {
             return None;
         }
+        let own_port = if scheme == "https" { "443" } else { "80" };
+        let is_own = port.trim_start_matches('0') == own_port;
+        let host = if is_own { name } else { host };
         Some(Place {
             scheme,
             host,
@@ -608,6 +744,109 @@ mod tests {
         }
     }
 
+    /// Each was tried with npm 10.9.11 and 12.2.3, but for those with a peer
+    /// and those that the environment decides on.
+    #[test]
+    fn what_npm_leaves_out_goes_by_all_settings_for_it() {
+        let of = |text: &str| {
+            let npm = Npm::of(Engines::default(), Npmrc::Text(text));
+            assert!(!npm.is_unclear(), "{text}");
+            let kinds = [
+                (EdgeKind::Dev, "dev"),
+                (EdgeKind::Optional, "optional"),
+                (EdgeKind::Peer, "peer"),
+                (EdgeKind::Normal, "all"),
+            ];
+            let out = kinds.iter().filter(|(kind, _)| npm.omits(*kind));
+            let out: Vec<&str> = out.map(|(_, name)| *name).collect();
+            assert_eq!(npm.omits(EdgeKind::NotStated), !out.is_empty(), "{text}");
+            let peer = npm.omits(EdgeKind::Peer);
+            assert_eq!(npm.omits(EdgeKind::OptionalPeer), peer, "{text}");
+            out.join(" ")
+        };
+        let all = "dev optional peer all";
+        for (text, out) in [
+            ("", ""),
+            ("omit=dev", "dev"),
+            ("omit = \"dev\"", "dev"),
+            ("omit=dev ; why", "dev"),
+            ("omit[]=optional", "optional"),
+            ("omit=peer", "peer"),
+            ("omit[]=dev\nomit[]=optional", "dev optional"),
+            // The last one counts, unless it is a list by then.
+            ("omit=dev\nomit=optional", "optional"),
+            ("omit=dev\nomit=bogus", ""),
+            ("omit=dev\nomit=null", ""),
+            ("omit=dev\nomit[]=optional", "dev optional"),
+            ("omit[]=dev\nomit=optional", "dev optional"),
+            ("omit[]=dev\nomit=null", "dev"),
+            // None of these is a kind.
+            ("omit=", ""),
+            ("omit=Dev", ""),
+            ("omit=dev,optional", ""),
+            ("omit=false", ""),
+            ("no-omit=dev", ""),
+            // npm installs nothing at all then.
+            ("omit", all),
+            ("omit=true", all),
+            ("omit=true\ninclude=dev", all),
+            ("omit=dev\ninclude", all),
+            ("omit[]=true", ""),
+            ("omit=true\nomit[]=dev", "dev"),
+            // What is in both is installed.
+            ("omit=dev\ninclude=dev", ""),
+            ("include[]=dev\nomit=dev", ""),
+            ("omit=dev\ninclude=dev\ninclude=optional", "dev"),
+            ("omit=dev\ninclude=null", "dev"),
+            ("omit=dev\ninclude=${X}", "dev"),
+            ("omit=peer\ninclude=peer", ""),
+            ("production=true", "dev"),
+            ("production", "dev"),
+            ("production=", "dev"),
+            ("production=0", "dev"),
+            ("production=yes", "dev"),
+            ("production=${X}", "dev"),
+            ("production[]=false", "dev"),
+            ("production=false", ""),
+            ("production=null", ""),
+            ("production=true\nproduction=null", ""),
+            ("production=true\ninclude=dev", ""),
+            ("omit=dev\nproduction=false", ""),
+            ("omit=dev\nproduction=null", "dev"),
+            ("omit=dev\nno-production=true", "dev"),
+            ("only=prod", "dev"),
+            ("only=production", "dev"),
+            ("only[]=prod", "dev"),
+            ("only[]=dev", ""),
+            ("only=dev", ""),
+            ("only", ""),
+            ("only=prod\nonly=null", ""),
+            ("only=prod\ninclude=dev", ""),
+            ("optional=false", "optional"),
+            ("optional=no", ""),
+            ("optional", ""),
+            ("optional=false\ninclude=optional", ""),
+            ("optional=false\noptional=true", ""),
+            ("omit=optional\noptional=true", ""),
+            ("omit=optional\noptional=yes", "optional"),
+            ("omit=dev\nalso=dev", ""),
+            ("production=true\nalso=development", ""),
+            ("omit=dev\nalso", "dev"),
+            ("omit=dev\nalso=xdev", "dev"),
+            ("omit=dev\ndev=true", ""),
+            ("omit=dev\ndev=", ""),
+            ("omit=dev\ndev=false", "dev"),
+            ("dev=false", ""),
+            // The environment can say any of them.
+            ("omit=${X}", "dev optional peer"),
+            ("omit=${X}\ninclude=dev", "optional peer"),
+            ("only=${X}", "dev"),
+            ("optional=${X}", "optional"),
+        ] {
+            assert_eq!(of(text), out, "{text:?}");
+        }
+    }
+
     #[test]
     fn strict_settings_make_a_version_of_npm_refuse() {
         let is_strict = |text: &str, engines: &str, has_scripts: bool| {
@@ -622,6 +861,12 @@ mod tests {
             ("strict-allow-scripts=true", false, false, false),
             ("strict-allow-scripts=false", true, false, false),
             ("strict-npmrc=true", false, true, false),
+            // npm takes any other text for yes, and the environment is not
+            // known.
+            ("strict-allow-scripts=yes", true, true, true),
+            ("strict-allow-scripts=${X}", true, true, true),
+            ("strict-npmrc=yes", false, true, false),
+            ("strict-npmrc=${X}", false, true, false),
             ("strict-npmrc=false", false, false, false),
         ] {
             assert_eq!(is_strict(text, "{}", scripts), by_any, "{text}");
@@ -740,6 +985,28 @@ mod tests {
             ("registry=https://other.example/npm", other, true),
             ("registry=https://user@OTHER.example/", other, true),
             ("registry=https://other.example/n", other, false),
+            // The port that the scheme has by itself.
+            ("registry=https://other.example:443/npm/", other, true),
+            ("registry=https://other.example:0443/npm/", other, true),
+            ("registry=https://other.example:80/npm/", other, false),
+            ("registry=https://other.example:4430/npm/", other, false),
+            ("registry=http://other.example:443/npm/", other, false),
+            ("@s:registry=https://other.example:443/npm/", other, true),
+            (
+                "registry=https://other.example/npm/",
+                "https://other.example:443/npm/@s/a/-/a-1.0.0.tgz",
+                true,
+            ),
+            (
+                "registry=http://other.example/npm/",
+                "http://other.example:80/npm/@s/a/-/a-1.0.0.tgz",
+                true,
+            ),
+            (
+                "",
+                "https://registry.npmjs.org:443/@s/a/-/a-1.0.0.tgz",
+                true,
+            ),
             ("registry=http://other.example/npm/", other, false),
             ("registry=https://other.example/npm/", npmjs, true),
             ("registry=${REGISTRY}", npmjs, true),
@@ -807,6 +1074,7 @@ mod tests {
             ("git@host.example:o/r.git", Way::Git),
             ("github:o/r", Way::Git),
             ("https://github.com/o/r", Way::Either),
+            ("https://github.com:443/o/r", Way::Either),
             ("https://github.com/o/r/tree/main", Way::Either),
             ("https://github.com/o/r/archive/x.tar.gz", Way::Remote),
             (

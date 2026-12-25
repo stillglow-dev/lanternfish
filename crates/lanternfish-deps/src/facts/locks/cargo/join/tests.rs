@@ -2771,6 +2771,181 @@ fn a_patch_in_the_configuration_is_not_compared() {
     assert_eq!(of("p/config.toml", patch), AGREES);
 }
 
+/// Cargo passes over a file that a configuration includes with `optional` and
+/// that is not there. Each was tried with Cargo 1.100.
+#[test]
+fn an_optional_include_of_a_file_that_is_not_there_decides_on_nothing() {
+    let a = registry("a 1.2.0");
+    let text = lock(&[("app 0.1.0", &["a"]), (&a, &[])]);
+    let manifest = app(NEEDS_A);
+    let of = |config: &str, other: &str| {
+        join(&[
+            ("p/Cargo.toml", &manifest[..]),
+            ("p/Cargo.lock", &text),
+            ("p/.cargo/config.toml", config),
+            (other, "[patch.crates-io]\na = { path = \"a\" }"),
+        ])
+        .state("p/Cargo.toml")
+    };
+    let one = |path: &str| format!("include = [{{ path = \"{path}\", optional = true }}]");
+    for path in [
+        "gone.toml",
+        "../gone.toml",
+        "./x//gone.toml",
+        "../../gone.toml",
+    ] {
+        assert_eq!(of(&one(path), "p/other.toml"), AGREES, "{path}");
+    }
+    assert_eq!(of("include = []", "p/other.toml"), AGREES);
+    let long = "[[include]]\npath = \"gone.toml\"\noptional = true";
+    assert_eq!(of(long, "p/other.toml"), AGREES);
+    // It is there, also under a name that only some file systems take for it.
+    for (path, there) in [
+        ("more.toml", "p/.cargo/more.toml"),
+        ("more.toml", "p/.cargo/More.TOML"),
+        ("../more.toml", "p/more.toml"),
+        ("../../x/../more.toml", "more.toml"),
+        ("../Cargo.toml", "p/other.toml"),
+    ] {
+        assert_eq!(of(&one(path), there), NOT_COMPARED, "{path}");
+    }
+    // It lies outside the repository, or Cargo refuses it.
+    for path in [
+        "../../../x.toml",
+        "/x.toml",
+        "x.txt",
+        "",
+        "{x}.toml",
+        " x.toml",
+    ] {
+        assert_eq!(of(&one(path), "p/other.toml"), NOT_COMPARED, "{path:?}");
+    }
+    // `p` and `.cargo` are on the way too.
+    let deep = |n: usize| one(&("x/".repeat(n) + "x.toml"));
+    assert_eq!(of(&deep(62), "p/other.toml"), AGREES);
+    assert_eq!(of(&deep(63), "p/other.toml"), NOT_COMPARED);
+    let long = "x".repeat(4096) + ".toml";
+    assert_eq!(of(&one(&long), "p/other.toml"), NOT_COMPARED);
+    for config in [
+        "include = [\"gone.toml\"]",
+        "include = \"gone.toml\"",
+        "include = { path = \"gone.toml\", optional = true }",
+        "include = [{ path = \"gone.toml\" }]",
+        "include = [{ path = \"gone.toml\", optional = false }]",
+        "include = [{ path = \"gone.toml\", optional = \"true\" }]",
+        "include = [{ path = \"a.toml\", optional = true }, \"b.toml\"]",
+        "include = [{ path = \"a.toml\", optional = true }]\n[patch.crates-io]",
+    ] {
+        assert_eq!(of(config, "p/other.toml"), NOT_COMPARED, "{config}");
+    }
+}
+
+/// What lies behind a link or in a submodule is not known.
+#[test]
+fn an_optional_include_can_be_behind_a_link_or_in_a_submodule() {
+    let a = registry("a 1.2.0");
+    let text = lock(&[("app 0.1.0", &["a"]), (&a, &[])]);
+    let manifest = app(NEEDS_A);
+    let config = "include = [{ path = \"../conf/more.toml\", optional = true }]";
+    let file = |path: &str, text: &str| crate::SourceFile {
+        path: path.into(),
+        blob_oid: path.into(),
+        kind: crate::parser::FileKind::Manifest,
+        bytes: text.into(),
+    };
+    let files = [
+        file(".cargo/config.toml", config),
+        file("Cargo.lock", &text),
+        file("Cargo.toml", &manifest),
+    ];
+    let of = |link: &str, submodule: &str, unread: &str| {
+        let out = crate::EcosystemParser::parse(
+            &crate::gomod_cargo::GoCargoParser,
+            &crate::ParseInput {
+                snapshot: &crate::SnapshotId {
+                    repo_id: "acme/app".into(),
+                    ref_name: "refs/heads/main".into(),
+                    commit: "c1".into(),
+                },
+                files: &files,
+                unread: &[unread.to_string()],
+                gitlinks: &[crate::parser::Gitlink {
+                    path: submodule.into(),
+                    commit: "c2".into(),
+                }],
+                symlinks: &[link.to_string()],
+                superproject_url: "https://example.test/x.git",
+                limits: &crate::Limits::DEFAULT,
+            },
+        );
+        out.locks[0].modules[0].state
+    };
+    let agrees = StartsState::Partial(StartsReason::FeaturesNotRecorded);
+    let doubt = StartsState::Partial(StartsReason::DeclarationNotCompared);
+    assert_eq!(of("x", "y", "z.toml"), agrees);
+    assert_eq!(of("conf", "y", "z.toml"), doubt);
+    assert_eq!(of("conf/more.toml", "y", "z.toml"), doubt);
+    assert_eq!(of("x", "conf", "z.toml"), doubt);
+    assert_eq!(of("x", "y", "conf/more.toml"), doubt);
+}
+
+/// The files that a configuration can include are noted, and only beside one.
+#[test]
+fn what_a_configuration_can_include_is_noted() {
+    let found = |paths: &[&str]| {
+        let entries: Vec<lanternfish_core::TreeEntry> = paths
+            .iter()
+            .map(|path| lanternfish_core::TreeEntry {
+                mode: lanternfish_core::EntryMode::Regular,
+                oid: "0".into(),
+                size: Some(1),
+                path: path.as_bytes().to_vec(),
+            })
+            .collect();
+        crate::parser::unread_manifests(crate::ParserGroup::GoCargo, &entries, ["Cargo.toml"])
+    };
+    assert!(found(&["Cargo.toml", "a.toml", "b/c.TOML", "toml"]).is_empty());
+    let beside = [
+        ".cargo/config.toml",
+        "Cargo.toml",
+        "a.toml",
+        "b/c.TOML",
+        "toml",
+    ];
+    assert_eq!(found(&beside), [".cargo/config.toml", "a.toml", "b/c.TOML"]);
+}
+
+/// Cargo locks a member with all its features, so nothing that a patch leads to
+/// can turn on more of them.
+#[test]
+fn the_choices_of_a_member_are_not_open_beside_a_patch() {
+    // Where `n` and `o` are: members, or beside the workspace.
+    let of = |at: &str| {
+        let text = lock(&[("m 0.1.0", &["n"]), ("n 0.1.0", &["o"]), ("o 0.1.0", &[])])
+            + "\n[[patch.unused]]\nname = \"b\"\nversion = \"1.1.0\"\n";
+        let ws = "[workspace]\nmembers = [\"*\"]\n\
+                  [patch.crates-io]\nb = { path = \"../fork\" }\n";
+        let package = |name: &str, needs: &str| {
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n{needs}\n")
+        };
+        let needs = format!("n = {{ path = \"../../{at}n\", features = [\"o\"] }}");
+        join(&[
+            ("w/Cargo.toml", ws),
+            ("w/Cargo.lock", &text),
+            ("w/m/Cargo.toml", &package("m", &needs)),
+            (
+                &format!("{at}n/Cargo.toml"),
+                &package("n", "o = { path = \"../o\", optional = true }"),
+            ),
+            (&format!("{at}o/Cargo.toml"), &package("o", "")),
+            ("fork/Cargo.toml", FORK),
+        ])
+        .state("w/m/Cargo.toml")
+    };
+    assert_eq!(of("w/"), "read");
+    assert_eq!(of(""), AGREES);
+}
+
 // ------------------------------------------------- members and their steps
 
 /// A glob can name a folder whose manifest is not one: it was not read, or it

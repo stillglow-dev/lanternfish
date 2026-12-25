@@ -258,11 +258,16 @@ pub(crate) fn snapshot_from_files(snapshot: &SnapshotId, spec: &[(&str, &str)]) 
             .collect();
         files.sort_by(|a, b| a.path.cmp(&b.path));
         files_read.insert(parser.group(), files.len());
-        let extensions = paths.iter().filter(|p| {
-            let name = parser::basename(p);
-            parser.group() == ParserGroup::Js && js::NPM_EXTENSIONS.contains(&name)
+        // What no parser asks for.
+        let entries = paths.iter().map(|p| TreeEntry {
+            mode: lanternfish_core::EntryMode::Regular,
+            oid: "0".into(),
+            size: Some(1),
+            path: p.as_bytes().to_vec(),
         });
-        let unread: Vec<String> = extensions.map(|p| (*p).to_string()).collect();
+        let entries: Vec<TreeEntry> = entries.collect();
+        let given = files.iter().map(|f| &f.path[..]);
+        let unread = parser::unread_manifests(parser.group(), &entries, given);
         let mut out = parser.parse(&ParseInput {
             snapshot,
             files: &files,

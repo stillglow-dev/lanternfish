@@ -126,6 +126,10 @@ pub(crate) const PNPMFILES: [&str; 3] = [".pnpmfile.cjs", ".pnpmfile.mjs", "pnpm
 /// is enough.
 pub(crate) const NPM_EXTENSIONS: [&str; 2] = [".npm-extension.cjs", ".npm-extension.mjs"];
 
+/// A file for which npm builds a package that has no script for that. No parser
+/// asks for it either.
+pub(crate) const BINDING_GYP: &str = "binding.gyp";
+
 /// The lockfiles of bun, whose content is not read.
 const BUN_LOCKS: [&str; 2] = ["bun.lock", "bun.lockb"];
 
@@ -198,6 +202,11 @@ struct Pkg {
     extends_packages: bool,
     /// Whether its `patchedDependencies` name something.
     patches: bool,
+    /// Whether it has a script that npm runs where it installs it from its
+    /// folder.
+    has_scripts: bool,
+    /// Whether npm builds it if it has a [`BINDING_GYP`].
+    builds_gyp: bool,
     /// What it says of the versions of npm.
     npm: Engines,
     deps: Vec<Decl>,
@@ -945,6 +954,10 @@ impl<'a> Extractor<'a> {
             Some(Value::Array(all)) => !all.is_empty(),
             Some(Value::Object(all)) => !all.is_empty(),
         };
+        let runs = |name: &str| {
+            let script = v.get("scripts").and_then(|s| s.get(name));
+            script.is_some_and(|s| !matches!(s, Value::Null) && s.as_str() != Some(""))
+        };
         // npm up to version 6 takes a bundled package that is in no section as
         // one more of the `dependencies`. Later versions do not install it.
         let bundled = ["bundleDependencies", "bundledDependencies"]
@@ -1045,6 +1058,12 @@ impl<'a> Extractor<'a> {
             bundles,
             extends_packages: v.get("packageExtensions").is_some(),
             patches,
+            has_scripts: ["preinstall", "install", "postinstall", "prepare"]
+                .iter()
+                .any(|name| runs(name)),
+            builds_gyp: v.get("gypfile") != Some(&Value::Bool(false))
+                && !runs("preinstall")
+                && !runs("install"),
             npm: Engines::of(&v),
             workspaces_unclear,
             config,
@@ -2233,7 +2252,15 @@ impl<'a> Extractor<'a> {
 
         let cut = cut_files(&self.out.diagnostics);
         let in_full = |p: &Pkg| files.get(p.file).is_some_and(|f| !cut.contains(&f.path));
-        fn declare<'p>(p: &'p Pkg, dir: &str, in_full: bool) -> npm_join::Package<'p> {
+        let is_gyp = |path: &&String| basename(path) == BINDING_GYP;
+        let gyps = self.input.unread.iter().filter(is_gyp);
+        let gyps: HashSet<&str> = gyps.map(|path| dirname(path)).collect();
+        fn declare<'p>(
+            p: &'p Pkg,
+            dir: &str,
+            in_full: bool,
+            has_gyp: bool,
+        ) -> npm_join::Package<'p> {
             let of = |only_bundled: bool| {
                 let deps = p.deps.iter().filter(|d| d.only_bundled == only_bundled);
                 deps.map(|d| declared(p, d)).collect()
@@ -2244,11 +2271,13 @@ impl<'a> Extractor<'a> {
                 version: p.version.as_deref(),
                 in_full,
                 bundles: p.bundles,
+                has_scripts: p.has_scripts || (has_gyp && p.builds_gyp),
                 declared: of(false),
                 only_bundled: of(true),
             }
         }
-        let package = |p, dir: &str| declare(p, dir, in_full(p));
+        let has_gyp = |p: &Pkg| gyps.contains(p.dir.as_str());
+        let package = |p, dir: &str| declare(p, dir, in_full(p), has_gyp(p));
         // Of a folder with that name npm says that it cannot read the file.
         let away = self.input.gitlinks.iter().map(|g| &g.path);
         let extended: HashSet<&str> = (self.input.unread.iter().chain(away))

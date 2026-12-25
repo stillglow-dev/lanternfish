@@ -49,7 +49,9 @@ use crate::model::{Ecosystem, ModuleIdx};
 /// or not surely understood, strict settings, and addresses that are not plain;
 /// Cargo, features below a patch, and a configuration that leads to another
 /// one. 7: that beside the version order and the names of 3, which 4 to 6 were
-/// made without.
+/// made without; npm, settings that leave packages out
+/// ([`StartsReason::OmittedBySettings`]), scripts of a folder, and a port that
+/// need not be written; Cargo, an `include` of a file that need not be there.
 pub const LOCK_VERSION: &str = "7";
 
 /// Limits on hostile lockfiles. They apply per lockfile or per snapshot and
@@ -997,6 +999,11 @@ pub enum StartsReason {
     /// the project has a strict setting that only newer ones know. All that can
     /// be compared agrees.
     DependsOnNpmVersion,
+    /// npm: the `.npmrc` of the project says that dependencies for development,
+    /// optional ones or peers are not installed (`omit`, `production`), and
+    /// something asks for such a one. All that can be compared agrees, and npm
+    /// installs less than the lockfile has.
+    OmittedBySettings,
     /// npm: the module reaches a package through a version 1 lockfile, which
     /// does not say which peers a package needs. So one that is missing
     /// cannot be seen. All that can be compared agrees.
@@ -1010,7 +1017,7 @@ pub enum StartsReason {
 
 impl StartsReason {
     /// Every reason, in order of precedence.
-    pub const ALL: [StartsReason; 11] = [
+    pub const ALL: [StartsReason; 12] = [
         StartsReason::ManifestNotRead,
         StartsReason::StaleLockfile,
         StartsReason::DeclarationNotCompared,
@@ -1020,6 +1027,7 @@ impl StartsReason {
         StartsReason::PackageNotReached,
         StartsReason::OptionalNotRecorded,
         StartsReason::DependsOnNpmVersion,
+        StartsReason::OmittedBySettings,
         StartsReason::PeersNotRecorded,
         StartsReason::FeaturesNotRecorded,
     ];
@@ -1036,6 +1044,7 @@ impl StartsReason {
             StartsReason::PackageNotReached => "package_not_reached",
             StartsReason::OptionalNotRecorded => "optional_not_recorded",
             StartsReason::DependsOnNpmVersion => "depends_on_npm_version",
+            StartsReason::OmittedBySettings => "omitted_by_settings",
             StartsReason::PeersNotRecorded => "peers_not_recorded",
             StartsReason::FeaturesNotRecorded => "features_not_recorded",
         }
@@ -1098,9 +1107,10 @@ impl StartsState {
             StartsState::Partial(StartsReason::PackageNotReached) => 8,
             StartsState::Partial(StartsReason::OptionalNotRecorded) => 9,
             StartsState::Partial(StartsReason::DependsOnNpmVersion) => 10,
-            StartsState::Partial(StartsReason::PeersNotRecorded) => 11,
-            StartsState::Partial(StartsReason::FeaturesNotRecorded) => 12,
-            StartsState::Read => 13,
+            StartsState::Partial(StartsReason::OmittedBySettings) => 11,
+            StartsState::Partial(StartsReason::PeersNotRecorded) => 12,
+            StartsState::Partial(StartsReason::FeaturesNotRecorded) => 13,
+            StartsState::Read => 14,
         };
         if rank(other) < rank(self) {
             other
