@@ -1195,7 +1195,6 @@ fn a_uv_source_is_part_of_the_requirement() {
         ),
         // These say nothing of another place.
         ("left = { index = \"cpu\" }", ">=1", None),
-        ("left = { workspace = true }", ">=1", None),
         ("other = { git = \"https://h.test/o/left\" }", ">=1", None),
     ] {
         let d = of(sources);
@@ -1207,6 +1206,10 @@ fn a_uv_source_is_part_of_the_requirement() {
             (t, _) => panic!("{sources}: {t:?}"),
         }
     }
+    // The member is not here, and uv takes it whatever its version is.
+    let d = of("left = { workspace = true }");
+    assert_eq!(d.constraint.unwrap().raw, ">=1 @ workspace");
+    assert_eq!(d.target, Resolution::Pending);
     let d = of("left = { path = \"../left\", editable = true }");
     assert_eq!(d.constraint.unwrap().raw, ">=1 @ ../left");
     assert!(matches!(d.target, Resolution::Unresolved { .. }));
@@ -1238,16 +1241,60 @@ fn the_sources_of_a_uv_workspace_are_those_of_its_members() {
     };
     let raw = |dir: &str| row(dir, "left").constraint.as_ref().unwrap().raw.clone();
     assert_eq!(raw("packages/a"), ">=1 @ git+https://h.test/o/left");
-    for dir in ["packages/own", "packages/out", "tools/b"] {
+    for dir in ["packages/out", "tools/b"] {
         assert_eq!(raw(dir), ">=1", "{dir}");
     }
-    // A project of the snapshot is found, and keeps its range.
+    // uv has one `left` for the whole workspace, so that of the other members
+    // counts for this one as well.
+    let both = ">=1 || >=1 @ git+https://h.test/o/left";
+    assert_eq!(raw("packages/own"), both);
+    // A project of the snapshot is found.
     let near = row("packages/a", "near");
     assert!(
         matches!(near.target, Resolution::InternalResolved { .. }),
         "{near:?}"
     );
-    assert_eq!(near.constraint.as_ref().unwrap().raw, ">=2");
+    assert_eq!(near.constraint.as_ref().unwrap().raw, ">=2 @ vendor/near");
+}
+
+/// uv takes what is in the folder, whatever version it is: the bound of the
+/// requirement holds only where the project says a version that is in it.
+#[test]
+fn a_bound_on_a_project_of_the_snapshot_is_held_to_its_version() {
+    let path = "left = { path = \"libs/left\" }\n";
+    let member = "left = { workspace = true }\n\n[tool.uv.workspace]\nmembers = [\"libs/*\"]\n";
+    for (bound, version, holds) in [
+        ("<2", "version = \"1.5\"", true),
+        ("<2", "version = \"3.5\"", false),
+        ("<2", "dynamic = [\"version\"]", false),
+        ("", "version = \"3.5\"", true),
+    ] {
+        for (sources, at) in [(path, "libs/left"), (member, "/libs/left")] {
+            let app = format!(
+                "[project]\nname = \"app\"\ndependencies = [\"left{bound}\"]\n\n[tool.uv.sources]\n{sources}"
+            );
+            let left = format!("[project]\nname = \"left\"\n{version}\n");
+            let files = [
+                ("pyproject.toml", app.as_str()),
+                ("libs/left/pyproject.toml", &left),
+            ];
+            let s = crate::snapshot_from_files(&snap(), &files);
+            let mut rows = s.output.dependencies.iter();
+            let d = rows.next().unwrap();
+            assert!(rows.next().is_none());
+            assert!(
+                matches!(d.target, Resolution::InternalResolved { .. }),
+                "{d:?}"
+            );
+            let raw = d.constraint.as_ref().map(|c| c.raw.clone());
+            let want = match (bound.is_empty(), holds) {
+                (true, _) => None,
+                (_, true) => Some(bound.to_string()),
+                _ => Some(format!("{bound} @ {at}")),
+            };
+            assert_eq!(raw, want, "{version} {sources}");
+        }
+    }
 }
 
 /// Of two locked versions of one package the one that cannot be compared is
@@ -1523,4 +1570,56 @@ fn two_folders_of_one_package_are_two_targets() {
         .map(|m| s.output.modules[m].path.as_str())
         .collect();
     assert_eq!(folders, std::collections::BTreeSet::from(["a", "b"]));
+}
+
+/// A requirement for versions of Python that the project leaves out has no
+/// value, and none is missing in the lockfile.
+#[test]
+fn what_no_python_installs_is_not_missing_in_a_lockfile() {
+    let py = |requires: &str| {
+        format!(
+            "[project]\nname = \"app\"\nrequires-python = \"{requires}\"\ndependencies = [\"left<2; python_version < '3.10'\", \"right\"]\n"
+        )
+    };
+    let lock = "version = 1\n\n[[package]]\nname = \"right\"\nversion = \"1.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n";
+    for (requires, value, check) in [
+        (">=3.11", None, CheckKind::NoLock),
+        (">=3.9", Some("<2"), CheckKind::LockMissing),
+    ] {
+        let py = py(requires);
+        let found = build_of(&[("pyproject.toml", &py), ("uv.lock", lock)], "left");
+        assert_eq!(found.0.as_deref(), value, "{requires}");
+        assert_eq!(found.2, check, "{requires}");
+    }
+}
+
+/// Nor is what only a table of Poetry names, wherever it comes from.
+#[test]
+fn what_poetry_may_leave_out_is_not_missing_in_a_lockfile() {
+    let lock =
+        "[[package]]\nname = \"right\"\nversion = \"1.0\"\n\n[metadata]\nlock-version = \"2.1\"\n";
+    for entry in ["\"^1\"", "{ git = \"https://h.test/o/left\" }"] {
+        for (list, check) in [
+            ("[\"right\"]", CheckKind::NoLock),
+            ("[]", CheckKind::LockMissing),
+        ] {
+            let py = format!(
+                "[project]\nname = \"app\"\ndependencies = {list}\n\n[tool.poetry.dependencies]\nleft = {entry}\nright = \"*\"\n"
+            );
+            let found = build_of(&[("pyproject.toml", &py), ("poetry.lock", lock)], "left");
+            assert_eq!(found.2, check, "{entry} {list}");
+        }
+    }
+}
+
+/// An override that says what the requirement says changes nothing.
+#[test]
+fn an_override_that_says_the_same_is_no_other_version() {
+    for (said, value) in [(">=1", ">=1"), (">=2", ">=1 || >=2")] {
+        let py = format!(
+            "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n\n[tool.uv]\noverride-dependencies = [\"left{said}\"]\n"
+        );
+        let (found, ..) = build_of(&[("pyproject.toml", &py)], "left");
+        assert_eq!(found.as_deref(), Some(value));
+    }
 }

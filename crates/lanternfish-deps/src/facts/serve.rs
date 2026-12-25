@@ -18,12 +18,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Result, bail};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use super::eco::LOWEST_APPLICABLE;
 use super::{Fact, Selection, Slot, Source, select};
 use crate::model::{Coordinate, Ecosystem, Scope};
+use crate::python_dotnet::{LEFT_OUT_BY_MARKER, NOT_IN_PROJECT_CODE};
 use crate::query::{self, EdgeOut, Visible, cite, scope_rank};
 use crate::version::{Range, Version, parse_query_range, parse_range};
 
@@ -109,6 +110,11 @@ impl SelOut {
     }
 }
 
+/// Whether a reason, which has what it is about after its code, is `code`.
+fn has_code(reason: Option<&str>, code: &str) -> bool {
+    reason.and_then(|r| r.split_whitespace().next()) == Some(code)
+}
+
 /// The selected `build` value of an edge, compact (design §6.3).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ResolvedOut {
@@ -164,6 +170,17 @@ impl Settles {
 }
 
 impl ResolvedOut {
+    /// Whether it is that of a requirement for versions of Python which the
+    /// project leaves out: no version is missing.
+    pub fn is_left_out(&self) -> bool {
+        has_code(self.reason.as_deref(), LEFT_OUT_BY_MARKER)
+    }
+
+    /// Whether every tool installs something for the requirement.
+    pub(crate) fn may_be_built(&self) -> bool {
+        !self.is_left_out() && !has_code(self.reason.as_deref(), NOT_IN_PROJECT_CODE)
+    }
+
     fn of(s: &Selection, settles: Settles) -> Self {
         ResolvedOut {
             settles,
@@ -269,44 +286,71 @@ fn visible_reasons(reasons: Vec<String>, sources: &[Source], vis: &Visible) -> V
 /// facts, the row has no fact (bazel, gitlink, a transitive lock row, ...)
 /// or the fact does not exist for the caller.
 pub fn edge_resolved(conn: &Connection, dep_id: i64, vis: &Visible) -> Result<Option<ResolvedOut>> {
-    Ok(row_values(conn, dep_id, vis, 1)?.pop().map(|(_, r)| r))
+    if !super::store::has_build_facts(conn) {
+        return Ok(None);
+    }
+    // Two requirements on one line can have one row for both: one that no
+    // version of Python has comes last.
+    let id: Option<(i64, i64)> = conn
+        .prepare_cached(
+            "SELECT id, module_id FROM bf_fact f WHERE dependency_id = ?1
+              ORDER BY condition IS NOT NULL, condition,
+                       EXISTS (SELECT 1 FROM bf_candidate c
+                                WHERE c.fact_id = f.id AND c.slot = 'build'
+                                  AND substr(c.reason, 1, length(?2)) = ?2), id LIMIT 1",
+        )?
+        .query_row(params![dep_id, LEFT_OUT_BY_MARKER], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    let Some((fid, mid)) = id else {
+        return Ok(None);
+    };
+    let Some(fact) = super::store::read_fact(conn, fid)? else {
+        return Ok(None);
+    };
+    let sources = super::store::read_sources(conn, mid)?;
+    Ok(view(&fact, &sources, vis).map(|v| ResolvedOut::of(&v.build, v.settles)))
 }
 
-/// The values of the first `max` build facts of the dependency row `dep_id`,
-/// each with its scope. Two requirements on one line have one row for both.
+/// The values of the build facts of the dependency rows `ids`, all of the
+/// module `module_id`, each with its scope and without its line. Two
+/// requirements on one line can have one row for both.
 pub(crate) fn row_values(
     conn: &Connection,
-    dep_id: i64,
+    module_id: i64,
+    ids: impl IntoIterator<Item = i64>,
     vis: &Visible,
-    max: usize,
 ) -> Result<Vec<(String, ResolvedOut)>> {
     if !super::store::has_build_facts(conn) {
         return Ok(Vec::new());
     }
-    let max = i64::try_from(max).unwrap_or(i64::MAX);
-    let ids: Vec<(i64, i64, String)> = conn
-        .prepare_cached(
-            "SELECT id, module_id, scope FROM bf_fact WHERE dependency_id = ?1
-              ORDER BY condition IS NOT NULL, condition, id LIMIT ?2",
-        )?
-        .query_map(params![dep_id, max], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let sources = super::store::read_sources(conn, module_id)?;
+    // Rows of one file that follow each other are read together.
+    let mut runs: Vec<(i64, i64)> = Vec::new();
+    for id in ids {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == id => *last = id,
+            _ => runs.push((id, id)),
+        }
+    }
     let mut out = Vec::new();
-    for (fid, mid, scope) in ids {
-        let Some(fact) = super::store::read_fact(conn, fid)? else {
-            continue;
-        };
-        let sources = super::store::read_sources(conn, mid)?;
-        if let Some(v) = view(&fact, &sources, vis) {
-            out.push((scope, ResolvedOut::of(&v.build, v.settles)));
+    for run in runs {
+        for (scope, fact) in super::store::read_values(conn, run)? {
+            if let Some(v) = view(&fact, &sources, vis) {
+                out.push((scope, ResolvedOut::of(&v.build, v.settles)));
+            }
         }
     }
     Ok(out)
 }
 
 impl SelOut {
+    /// [`ResolvedOut::is_left_out`].
+    pub fn is_left_out(&self) -> bool {
+        has_code(self.reason.as_deref(), LEFT_OUT_BY_MARKER)
+    }
+
     /// Where the value lies against a range: `inside`, `outside`, `maybe`
     /// or `unresolved`.
     pub fn bucket(&self, eco: Ecosystem, range: &Range) -> &'static str {
@@ -584,7 +628,7 @@ pub fn build_facts(
                         || ff.module.as_deref() == Some(r.module_path.as_str()))
             })
             .collect();
-        out.pins = query::fold(conn, &rows, vis)?;
+        out.pins = query::fold(conn, &rows, vis, false)?;
     }
     if !out.computed {
         return Ok(out);
@@ -1260,6 +1304,7 @@ pub fn resolved_versions(
     let unresolved_total = unresolved.len();
     let unresolved_at = unresolved
         .iter()
+        .filter(|r| !r.build.is_left_out())
         .map(|r| {
             (
                 r.repo.clone(),

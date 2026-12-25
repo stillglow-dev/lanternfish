@@ -800,6 +800,10 @@ pub enum DiagCode {
     ExcludedByConfig,
     /// A manifest that is a symbolic link. Links are not followed.
     Symlink,
+    /// Nothing is missing: a Python project is a member of the uv workspace
+    /// whose root is in the folder that the message is. One further up has no
+    /// say in it.
+    WorkspaceRoot,
 }
 
 /// Messages of the [`Severity::Info`] notes on a lockfile no manifest

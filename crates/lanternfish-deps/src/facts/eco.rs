@@ -27,7 +27,7 @@ use crate::model::{
     DepSource, Dependency, Diagnostic, Ecosystem, Module, Resolution, SnapshotId, unknown_lock,
 };
 use crate::parser::{FileKind, NeverIndexContent, ParseOutput, SourceFile};
-use crate::python_dotnet::has_place;
+use crate::python_dotnet::{has_place, is_left_out, left_out_reason};
 use crate::version::{Version, is_wanted, parse_range};
 
 /// The ecosystems this pass covers.
@@ -1617,6 +1617,10 @@ pub fn decl_value(eco: Ecosystem, raw: Option<&str>, go_exact: bool) -> DeclValu
             }
         }
         Ecosystem::Pypi => {
+            // No tool installs it, or not every one.
+            if let Some(why) = left_out_reason(raw) {
+                return unresolved(why, raw);
+            }
             let spec = raw.split(';').next().unwrap_or(raw).trim();
             if has_place(spec) || spec.starts_with('@') || spec.contains("://") {
                 return unresolved("non_registry_spec", spec);
@@ -2454,7 +2458,7 @@ fn module_facts(
                     // A workspace / path link: the build uses the member
                     // itself, which no lock entry pins.
                     CheckKind::Agree
-                } else if covered && !py_req {
+                } else if covered && !py_req && !raw.is_some_and(is_left_out) {
                     CheckKind::LockMissing
                 } else if !unparsed_cover.is_empty() {
                     CheckKind::LockUnparsed

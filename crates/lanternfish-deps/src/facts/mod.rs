@@ -98,8 +98,11 @@ use crate::version::{Scheme, Version};
 /// a package that a lockfile takes from a folder has a row. 18: each of two
 /// requirements on one line has a row for each place, and so has each entry of a
 /// list of Poetry; a build requirement keeps its extras and gives a locked
-/// package no scope; and an override of uv is noted.
-pub const RESOLVER_VERSION: &str = "18";
+/// package no scope; and an override of uv is noted. 26: one entry of Poetry is
+/// read as a list of them, its place counts for `[project]` too, a requirement
+/// for versions of Python that the project leaves out has no value, and a source
+/// of uv can be the workspace or a URL of an override.
+pub const RESOLVER_VERSION: &str = "26";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

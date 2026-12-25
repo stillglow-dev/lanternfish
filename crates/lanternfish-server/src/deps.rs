@@ -1903,7 +1903,7 @@ pub(crate) fn graph(
             })?;
             incomplete |= !short.is_empty();
             skipped.extend(short);
-            if out.unresolved_total > 0 {
+            if !out.unresolved_at.is_empty() {
                 incomplete = true;
                 skipped.extend(unresolved_skips(&out.unresolved_at));
             }

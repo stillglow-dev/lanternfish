@@ -1661,18 +1661,39 @@ impl Call<'_> {
             .collect();
         let mut held: Option<V> = None;
         if via != "transitive" && !direct.is_empty() {
-            match direct_verdict(
+            let verdict = direct_verdict(
                 &direct,
                 (want, scope),
                 range.as_ref(),
                 c.ecosystem,
                 &at,
                 &cs,
-            ) {
+            );
+            let settled = matches!(&verdict, DirectV::Done(v) if v.verdict == "supported");
+            // A lockfile can have another version of it for a package that needs
+            // it too.
+            let mut unsure = None;
+            if let (true, "any", "any", Some((rs, rr))) = (!settled, via, want, &range) {
+                for e in &direct {
+                    let found = e.buckets_in_lock(c.ecosystem, rr, |s| built_in(scope, s));
+                    if found.contains(&Some("inside")) {
+                        let why = format!("{at} pins {cs} inside {rs} in a lockfile");
+                        return Ok(V::sup("path", why).ev(edge_cites(e)));
+                    }
+                    if found.iter().any(|b| *b != Some("outside")) {
+                        unsure = Some(e);
+                    }
+                }
+            }
+            match verdict {
                 // No row found is in the range, or has the exposure, but
                 // one that was not read may: a declaration in a file that
                 // gave no module, or (any route) an indirect copy.
                 DirectV::Done(v) if matches!(v.code, "fact_outside" | "exposure_mismatch") => {
+                    if let Some(e) = unsure {
+                        let why = format!("a version of {cs} in a lockfile of {at} is not settled");
+                        return Ok(V::unv("fact_maybe", why).ev(edge_cites(e)));
+                    }
                     match self.indirect_gap(
                         t,
                         &vis,
@@ -1960,9 +1981,13 @@ impl Call<'_> {
             let (code, why) = gap.clone().unwrap_or_default();
             V::unv(code, why)
         };
+        // Beside another one, a requirement for versions of Python that the
+        // project leaves out says nothing.
+        let some = out.results.iter().any(|f| !f.build.is_left_out());
         let rows: Vec<(&facts::FactOut, &'static str)> = out
             .results
             .iter()
+            .filter(|f| !some || !f.build.is_left_out())
             .map(|f| (f, f.build.bucket(c.ecosystem, &range)))
             .collect();
         let values: Vec<Value> = rows
@@ -2618,6 +2643,12 @@ enum DirectV {
     Hold(V),
 }
 
+/// Whether what has the scope `s` is there in `scope`: the project itself is
+/// installed for its development too.
+fn built_in(scope: &str, s: &str) -> bool {
+    scope_ok(scope, s) || (scope == "dev" && matches!(s, "compile" | "runtime"))
+}
+
 fn direct_verdict(
     direct: &[&EdgeOut],
     (want, scope): (&str, &str),
@@ -2669,7 +2700,15 @@ fn direct_verdict(
         );
     }
     let Some((rs, rr)) = range else {
-        let e = cands[0];
+        let Some(e) = cands.iter().find(|e| !e.is_left_out()) else {
+            return DirectV::Hold(
+                V::unv(
+                    "fact_unresolved",
+                    format!("{at} declares {cs}, but may not install it for that"),
+                )
+                .ev(edge_cites(cands[0])),
+            );
+        };
         return DirectV::Done(
             V::sup(
                 "edge",
@@ -2682,9 +2721,7 @@ fn direct_verdict(
     let buckets: Vec<(&EdgeOut, &str)> = cands
         .iter()
         .flat_map(|e| {
-            // The project itself is installed for its development too.
-            let dev = |s: &str| scope == "dev" && matches!(s, "compile" | "runtime");
-            let found = e.buckets(eco, rr, |s| scope_ok(scope, s) || dev(s));
+            let found = e.buckets(eco, rr, |s| built_in(scope, s));
             found.into_iter().map(|b| (*e, b.unwrap_or("no_fact")))
         })
         .collect();

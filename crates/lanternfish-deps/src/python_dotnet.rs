@@ -74,6 +74,7 @@ use crate::parser::{
     EcosystemParser, FileKind, FileRequest, Limits, ParseInput, ParseOutput, ParserGroup,
     SourceFile, basename, classify_role, dirname, ups,
 };
+use crate::python_marker::Pythons;
 use crate::work::step;
 
 /// Python + NuGet extractor.
@@ -192,6 +193,7 @@ type DepKey = (
     String,
     Option<u32>,
     Option<String>,
+    Option<String>,
 );
 type DiagKey = (String, Option<u32>, DiagCode, String);
 
@@ -285,6 +287,9 @@ impl<'l> Out<'l> {
                 (None, Resolution::InternalResolved { .. }) => Some(d.raw_name.clone()),
                 (None, _) => None,
             },
+            // The raw name of a build requirement has its extras.
+            (d.coordinate.ecosystem == Ecosystem::Pypi && d.scope == Scope::Build)
+                .then(|| d.raw_name.clone()),
         );
         if let Some(&i) = self.deps.get(&key) {
             if let Some(cur) = self.o.dependencies.get_mut(i) {
@@ -576,6 +581,16 @@ struct RawDep {
     sourced: Option<String>,
     /// `sourced` names more than one place, or a registry too.
     several: bool,
+    /// The tool holds the package at its place to the bound: Poetry does, and
+    /// uv takes what is there, whatever its version.
+    held: bool,
+    /// Why no tool, or not every one, installs it: the marker, for versions of
+    /// Python that the project leaves out, or [`NOT_IN_PROJECT`].
+    left_out: Option<String>,
+    marker: Option<String>,
+    /// The group of `[project]` ([`MAIN`]), `[dependency-groups]` or Poetry
+    /// that it is written in: both have a say in what is in one of them.
+    group: Option<String>,
     scope: Scope,
     line: u32,
     /// Poetry constraint grammar.
@@ -595,6 +610,10 @@ impl RawDep {
             path: None,
             sourced: None,
             several: false,
+            held: false,
+            left_out: None,
+            marker: None,
+            group: None,
             scope,
             line,
             poetry: false,
@@ -654,6 +673,8 @@ impl RawDep {
         // project of the repository is left out of some: it comes last.
         all.extend(s.places.iter().filter_map(|p| match p {
             UvPlace::Url(u) => Some(row(Some(u.clone()), None)),
+            // Its project is not known: it is looked for by the name.
+            UvPlace::Member => Some(row(None, None)),
             UvPlace::Path(_) => None,
         }));
         if s.otherwise {
@@ -661,7 +682,7 @@ impl RawDep {
         }
         all.extend(s.places.iter().filter_map(|p| match p {
             UvPlace::Path(p) => Some(row(None, Some(from(p)))),
-            UvPlace::Url(_) => None,
+            UvPlace::Url(_) | UvPlace::Member => None,
         }));
         true
     }
@@ -675,13 +696,54 @@ impl RawDep {
             path: None,
             sourced: None,
             several: false,
+            held: false,
+            left_out: None,
+            marker: r.marker,
+            group: None,
             scope,
             line,
             poetry: false,
             pin: false,
         }
     }
+
+    /// The constraint of a requirement without a place, as [`Self::left_out`]
+    /// qualifies it.
+    fn bound(&self) -> Option<Constraint> {
+        let spec = self.spec.as_deref();
+        match &self.left_out {
+            Some(why) => Some(constraint(
+                &format!("{}; {why}", spec.unwrap_or("*")),
+                false,
+            )),
+            None => spec.map(|s| constraint(s, pep440_ok(s, self.poetry))),
+        }
+    }
 }
+
+/// Why a package that only the tables of Poetry name may not be installed:
+/// from version 2 on Poetry takes the packages from `[project]` where that
+/// lists them, and older ones do not read it.
+const NOT_IN_PROJECT: &str = "not in [project]";
+
+/// The reason in a constraint that [`RawDep::bound`] made, as a code.
+pub(crate) fn left_out_reason(constraint: &str) -> Option<&'static str> {
+    if constraint.ends_with(NOT_IN_PROJECT) {
+        return Some(NOT_IN_PROJECT_CODE);
+    }
+    is_left_out(constraint).then_some(LEFT_OUT_BY_MARKER)
+}
+
+/// Whether a constraint is one that [`left_out_reason`] is about.
+pub(crate) fn is_left_out(constraint: &str) -> bool {
+    constraint.ends_with(NOT_IN_PROJECT) || !has_place(constraint) && constraint.contains("; ")
+}
+
+/// The reason of a requirement that no version of Python the project is for
+/// has.
+pub(crate) const LEFT_OUT_BY_MARKER: &str = "marker_left_out";
+/// The reason of one that is [`NOT_IN_PROJECT`].
+pub(crate) const NOT_IN_PROJECT_CODE: &str = "not_in_project";
 
 /// Scope of a dependency group / Poetry group by its name.
 fn group_scope(group: &str) -> Scope {
@@ -775,11 +837,28 @@ struct PyFacts {
     name: Option<(String, Option<u32>)>,
     version: Option<String>,
     deps: Vec<RawDep>,
+    /// The versions of Python it is for.
+    python: Option<String>,
+}
+
+impl PyFacts {
+    /// Mark the requirements that no version of Python of this project has. A
+    /// build is not of the project's own environment.
+    fn leave_out(&mut self) {
+        let mut pythons = Pythons::new(self.python.as_deref());
+        for d in self.deps.iter_mut().filter(|d| d.scope != Scope::Build) {
+            if pythons.leave_out(d.marker.as_deref(), None) {
+                d.left_out = d.marker.clone();
+                // No tool looks at the place either.
+                d.url = None;
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
 enum ReqEntry {
-    Dep(RawDep),
+    Dep(Box<RawDep>),
     Include {
         target: String,
         constraint: bool,
@@ -795,6 +874,7 @@ struct PyModuleInfo {
     idx: ModuleIdx,
     /// Normalized name.
     name: Option<String>,
+    version: Option<String>,
 }
 
 fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
@@ -826,6 +906,11 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
     let mut pending: Vec<(PyModuleInfo, Vec<FileDeps<'_>>)> = Vec::new();
     let mut sources: HashMap<String, UvSources> = HashMap::new();
     let mut found: Vec<(&SourceFile, u32, Workspace<'_>)> = Vec::new();
+    // What the places of all requirements may take.
+    let bytes = drafts.values().filter_map(|d| d.pyproject);
+    let bytes: usize = bytes.map(|f| f.bytes.len()).sum();
+    let mut room = bytes.saturating_mul(SOURCES_PER_BYTE);
+    room = room.saturating_add(MIN_SOURCES_ROOM);
     for (dir, d) in &drafts {
         let mut names: Vec<NameFact<'_>> = Vec::new();
         let mut decls: Vec<FileDeps<'_>> = Vec::new();
@@ -837,7 +922,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
                 sources.extend(UvSources::of(text, out.limits).map(|s| (dir.clone(), s)));
                 let (project, poetry) = {
                     let setup = setup_declares(text, d, out.limits);
-                    parse_pyproject(f, text, setup, &read, out)
+                    parse_pyproject(f, text, setup, &read, &mut room, out)
                 };
                 for (facts, conf) in [(project, Confidence::Exact), (poetry, Confidence::Exact)] {
                     if let Some((n, line)) = facts.name.clone() {
@@ -920,6 +1005,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
         }
         let info = PyModuleInfo {
             idx,
+            version: name.as_ref().and_then(|n| n.version.clone()),
             name: name.map(|n| Coordinate::new(Ecosystem::Pypi, &n.name).name),
         };
         dir_modules.insert(dir.clone(), info.clone());
@@ -927,13 +1013,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
     }
 
     note_python_members(found, files, symlinks, out);
-    if !sources.is_empty() {
-        let read = drafts.values().filter_map(|d| d.pyproject);
-        let bytes: usize = read.map(|f| f.bytes.len()).sum();
-        let room = bytes.saturating_mul(SOURCES_PER_BYTE);
-        let room = room.saturating_add(MIN_SOURCES_ROOM);
-        apply_uv_sources(&sources, &mut pending, room, out);
-    }
+    apply_uv_sources(&sources, &mut pending, &mut room, out);
 
     // Phase 2: declared dependencies (path deps resolve against phase 1).
     for (info, decls) in &pending {
@@ -1104,8 +1184,29 @@ const UNSAID: &str = "...";
 enum UvPlace {
     /// A URL (`git+` before one of git).
     Url(String),
-    /// A local path, relative to the file that says it.
+    /// A local path, relative to the file that says it; from the root of the
+    /// repository with a `/`.
     Path(String),
+    /// A member of the workspace, by its name. [`apply_uv_sources`] makes a
+    /// path of it.
+    Member,
+}
+
+/// At most [`MAX_PLACE`] characters of a place.
+fn short_place(s: String) -> String {
+    match s.char_indices().nth(MAX_PLACE) {
+        Some((at, _)) => format!("{}...", &s[..at]),
+        None => s,
+    }
+}
+
+/// `git+` and the URL `git` at `rev`. The `@` in a revision (`left@1.2`) is
+/// written as in a URL, so that the last one of the text is before it.
+fn at_revision(git: &str, rev: Option<&str>) -> String {
+    match rev {
+        Some(rev) => format!("git+{git}@{}", rev.replace('@', "%40")),
+        None => format!("git+{git}"),
+    }
 }
 
 impl UvPlace {
@@ -1115,33 +1216,42 @@ impl UvPlace {
         let text = |k: &str| entry.get(k).and_then(|x| x.as_str());
         let git = text("git").map(|git| {
             let rev = ["rev", "tag", "branch"].iter().find_map(|k| text(k));
-            let rev = rev.map(|r| format!("@{r}")).unwrap_or_default();
-            format!("git+{git}{rev}")
+            at_revision(git, rev)
         });
-        let short = |s: String| match s.char_indices().nth(MAX_PLACE) {
-            Some((at, _)) => format!("{}...", &s[..at]),
-            None => s,
-        };
         let url = git.or_else(|| text("url").map(str::to_string));
-        let path = || text("path").map(|p| UvPlace::Path(short(p.into())));
-        url.map(|u| UvPlace::Url(short(u))).or_else(path)
+        // Poetry has two names for the path of an archive, and a folder below
+        // that of a project.
+        let path = || {
+            let p = text("path").or_else(|| text("file"))?;
+            Some(UvPlace::Path(short_place(match text("subdirectory") {
+                Some(sub) => format!("{}/{sub}", p.trim_end_matches('/')),
+                None => p.into(),
+            })))
+        };
+        let member = || {
+            let is = entry.get("workspace").is_some_and(|w| w.is_true());
+            is.then_some(UvPlace::Member)
+        };
+        let url = url.map(|u| UvPlace::Url(short_place(u)));
+        url.or_else(path).or_else(member)
     }
 
     fn text(&self) -> &str {
         match self {
             UvPlace::Url(s) | UvPlace::Path(s) => s,
+            UvPlace::Member => "workspace",
         }
     }
 }
 
-/// Where uv takes a package from, when that is not only a registry.
-#[derive(Debug, Default)]
+/// Where uv or Poetry takes a package from, when that is not only a registry.
+#[derive(Debug, Default, Clone)]
 struct UvSource {
     /// The first [`MAX_SOURCES`] places.
     places: Vec<UvPlace>,
     /// There are others.
     more: bool,
-    /// It is taken from a registry too, or from the workspace.
+    /// It is taken from a registry too.
     otherwise: bool,
 }
 
@@ -1166,6 +1276,14 @@ struct UvSources {
     of: HashMap<String, UvSource>,
     /// The members of its workspace, when it is the root of one.
     members: Option<Vec<String>>,
+    /// What `override-dependencies` takes from a URL, for a package without a
+    /// source. Only those of the root count.
+    overrides: HashMap<String, UvSource>,
+    /// The same of `constraint-dependencies`.
+    constraints: HashMap<String, UvSource>,
+    /// The packages that `override-dependencies` names: what it says stands
+    /// for every requirement, with its marker and the source of the root.
+    overridden: HashSet<String>,
 }
 
 impl UvSources {
@@ -1173,11 +1291,17 @@ impl UvSources {
         let (root, _) = toml_lite::parse(pyproject, limits.max_nesting);
         let uv = root.path(&["tool", "uv"])?;
         let mut out = UvSources::default();
+        let python = root.path(&["project", "requires-python"]);
+        let mut pythons = Pythons::new(python.and_then(|p| p.as_str()));
         for (name, v) in table_of(uv, &["sources"]) {
             let mut s = UvSource::default();
             let mut always = false;
             for entry in v.as_arr().unwrap_or(std::slice::from_ref(v)) {
                 let text = |k: &str| entry.get(k).and_then(|x| x.as_str());
+                // One for other versions of Python is of no build.
+                if pythons.leave_out(text("marker"), None) {
+                    continue;
+                }
                 let limited = ["marker", "extra", "group"]
                     .iter()
                     .any(|k| text(k).is_some());
@@ -1186,6 +1310,23 @@ impl UvSources {
             }
             s.otherwise |= !always;
             out.of.insert(norm_py(name), s);
+        }
+        for (list, of) in [
+            ("override-dependencies", &mut out.overrides),
+            ("constraint-dependencies", &mut out.constraints),
+        ] {
+            for v in uv.get(list).and_then(|v| v.as_arr()).unwrap_or(&[]) {
+                let Some(r) = v.as_str().and_then(parse_pep508) else {
+                    continue;
+                };
+                if list == "override-dependencies" {
+                    out.overridden.insert(norm_py(&r.name));
+                }
+                let Some(url) = r.url else { continue };
+                let s: &mut UvSource = of.entry(norm_py(&r.name)).or_default();
+                s.take(Some(UvPlace::Url(short_place(url))));
+                s.otherwise |= r.marker.is_some();
+            }
         }
         out.members = uv.path(&["workspace", "members"]).map(|members| {
             let items = |v: Option<&toml_lite::Value>| -> Vec<String> {
@@ -1200,7 +1341,9 @@ impl UvSources {
             all.extend(out.iter().map(|e| format!("!{e}")));
             all
         });
-        (!out.of.is_empty() || out.members.is_some()).then_some(out)
+        let places = [&out.of, &out.overrides, &out.constraints];
+        let any = places.iter().any(|p| !p.is_empty()) || !out.overridden.is_empty();
+        (any || out.members.is_some()).then_some(out)
     }
 }
 
@@ -1214,7 +1357,7 @@ impl UvSources {
 fn apply_uv_sources(
     sources: &HashMap<String, UvSources>,
     pending: &mut [(PyModuleInfo, Vec<FileDeps<'_>>)],
-    mut room: usize,
+    room: &mut usize,
     out: &mut Out<'_>,
 ) {
     let max = out.limits.max_facts_per_file;
@@ -1226,10 +1369,17 @@ fn apply_uv_sources(
         })
         .collect();
     let mut work = Work::new(MAX_STEPS);
-    for (_, decls) in pending {
-        let Some(dir) = decls.first().map(|(f, _)| py_module_dir(&f.path)) else {
+    let mut all_above: Vec<Option<&str>> = Vec::with_capacity(pending.len());
+    // The members of each workspace by name, for a source that says no more.
+    let named = |s: &UvSources| s.of.values().any(|s| s.places.contains(&UvPlace::Member));
+    let named = sources.values().any(named);
+    let mut members: HashMap<(&str, String), String> = HashMap::new();
+    for (info, decls) in pending.iter() {
+        let Some((first, _)) = decls.first() else {
+            all_above.push(None);
             continue;
         };
+        let dir = py_module_dir(&first.path);
         let own = sources.get(dir);
         // The nearest workspace above is the only one that counts. One whose
         // members were not all compared may have this one.
@@ -1243,26 +1393,78 @@ fn apply_uv_sources(
                 true => dir,
                 false => dir.get(root.len() + 1..).unwrap_or_default(),
             };
-            roots[root]
-                .selects(rel, &parts(rel), &mut work)
-                .unwrap_or(true)
+            let selects = roots[root].selects(rel, &parts(rel), &mut work);
+            // No file is above the first folder.
+            if matches!(selects, Ok(true))
+                && !root.is_empty()
+                && basename(&first.path) == "pyproject.toml"
+            {
+                out.info(first.at(None), DiagCode::WorkspaceRoot, *root);
+            }
+            selects.unwrap_or(true)
         });
+        let root = above.or((roots.contains_key(dir)).then_some(dir));
+        if let (true, Some(root), Some(name)) = (named, root, &info.name) {
+            members.insert((root, name.clone()), dir.to_string());
+        }
+        all_above.push(above);
+    }
+    if sources.is_empty() {
+        return share_places(pending, all_above, room, out);
+    }
+    for ((_, decls), above) in pending.iter_mut().zip(&all_above) {
+        let Some(dir) = decls.first().map(|(f, _)| py_module_dir(&f.path)) else {
+            continue;
+        };
+        let own = sources.get(dir);
         let theirs = above.and_then(|root| Some((root, sources.get(root)?)));
+        // The project that has a say in what all of the workspace takes.
+        let top = theirs.map(|(_, s)| s).or(own);
+        let top_dir = above.unwrap_or(dir);
         for (f, deps) in decls.iter_mut() {
             let mut unsaid: Option<u32> = None;
             let mut all = Vec::with_capacity(deps.len());
-            for (i, d) in std::mem::take(deps).into_iter().enumerate() {
+            for (i, mut d) in std::mem::take(deps).into_iter().enumerate() {
                 let name = norm_py(&d.name);
+                // A build has none of the two.
+                let top = top.filter(|_| d.scope != Scope::Build);
+                let overridden = top.is_some_and(|t| t.overridden.contains(&name));
+                if overridden && !d.poetry {
+                    d.left_out = None;
+                    d.url = None;
+                }
+                // A source counts before a URL, also one of an override; beside
+                // an override only that of the root does.
+                let own = own.filter(|_| !(overridden && theirs.is_some()));
                 let found = match own.and_then(|s| s.of.get(&name)) {
                     Some(s) => Some((None, s)),
-                    None => theirs.and_then(|(r, t)| Some((Some(r), t.of.get(&name)?))),
+                    None => theirs
+                        .and_then(|(r, t)| Some((Some(r), t.of.get(&name)?)))
+                        .or_else(|| Some((None, top?.overrides.get(&name)?)))
+                        .or_else(|| Some((None, top?.constraints.get(&name)?))),
                 };
                 let found = found.filter(|(_, s)| !s.places.is_empty());
-                let own_place = d.poetry || d.url.is_some() || d.path.is_some();
-                let (Some((root, s)), false, true) = (found, own_place, i <= max) else {
+                let settled = d.poetry || d.path.is_some() || d.left_out.is_some();
+                let (Some((root, s)), false, true) = (found, settled, i <= max) else {
                     all.push(d);
                     continue;
                 };
+                let mut changed = None;
+                let member = s.places.iter().position(|p| *p == UvPlace::Member);
+                if let Some(i) = member
+                    && let Some(dir) = members.get(&(top_dir, name))
+                {
+                    let s = changed.get_or_insert_with(|| s.clone());
+                    s.places[i] = UvPlace::Path(format!("/{dir}"));
+                }
+                // Where the source does not count, the URL of the requirement
+                // does.
+                if let (Some(url), true) = (&d.url, s.otherwise) {
+                    let s = changed.get_or_insert_with(|| s.clone());
+                    s.otherwise = false;
+                    s.take(Some(UvPlace::Url(short_place(url.clone()))));
+                }
+                let s = changed.as_ref().unwrap_or(s);
                 if s.more {
                     unsaid.get_or_insert(d.line);
                 }
@@ -1274,11 +1476,91 @@ fn apply_uv_sources(
                         None => format!("{}{p}", "../".repeat(parts(dir).len())),
                     },
                 };
-                if !d.take_places(s, &from, &mut room, &mut all) {
+                if !d.take_places(s, &from, room, &mut all) {
                     unsaid.get_or_insert(d.line);
                 }
             }
             *deps = all;
+            if let Some(line) = unsaid {
+                out.info(
+                    f.at(Some(line)),
+                    DiagCode::UnevaluatedExpression,
+                    not_in_full::SOURCES,
+                );
+            }
+        }
+    }
+    share_places(pending, all_above, room, out);
+}
+
+/// Say at each requirement without a place those that another requirement of
+/// the same package has, in the same project or, with uv, in the same
+/// workspace: one environment has the package once. A build has an environment
+/// of its own. `above` has the folder of the root of the workspace of each.
+fn share_places(
+    pending: &mut [(PyModuleInfo, Vec<FileDeps<'_>>)],
+    above: Vec<Option<&str>>,
+    room: &mut usize,
+    out: &mut Out<'_>,
+) {
+    let of_project = |d: &RawDep| d.scope != Scope::Build && d.left_out.is_none();
+    let mut places: HashMap<(&str, String), UvSource> = HashMap::new();
+    for ((_, decls), above) in pending.iter().zip(&above) {
+        for (f, deps) in decls {
+            let dir = dirname(&f.path);
+            let key = above.unwrap_or(dir);
+            for d in deps.iter().filter(|d| of_project(d) && !d.name.is_empty()) {
+                let place = match (&d.url, &d.path) {
+                    (Some(url), _) => UvPlace::Url(short_place(url.clone())),
+                    (None, Some(p)) => match join_norm(dir, strip_extras(p)) {
+                        Some(p) => UvPlace::Path(short_place(format!("/{p}"))),
+                        None => UvPlace::Url(UNSAID.into()),
+                    },
+                    _ => continue,
+                };
+                let all = places.entry((key, norm_py(&d.name))).or_default();
+                all.take(Some(place));
+            }
+        }
+    }
+    if places.is_empty() {
+        return;
+    }
+    // The keys are of the paths of the files, which stay.
+    for ((_, decls), above) in pending.iter_mut().zip(&above) {
+        for (f, deps) in decls {
+            let key = above.unwrap_or(dirname(&f.path));
+            let mut unsaid: Option<u32> = None;
+            for d in deps.iter_mut().filter(|d| of_project(d)) {
+                if d.url.is_some() || d.path.is_some() || d.sourced.is_some() {
+                    continue;
+                }
+                let Some(s) = places.get(&(key, norm_py(&d.name))) else {
+                    continue;
+                };
+                let spec = d.spec.as_deref().unwrap_or_default();
+                let bound = if d.poetry { "" } else { spec };
+                let said: usize = s.places.iter().map(|p| p.text().len()).sum();
+                let need = said + (s.places.len() + 1) * (spec.len() + " @  || ".len());
+                let fits = need <= *room;
+                *room -= need.min(*room);
+                let mut said: Vec<&str> = s.places.iter().map(UvPlace::text).collect();
+                if !fits {
+                    said.clear();
+                }
+                if s.more || !fits {
+                    said.push(UNSAID);
+                    unsaid.get_or_insert(d.line);
+                }
+                let own = if spec.is_empty() { "*" } else { spec };
+                let texts = said
+                    .iter()
+                    .map(|p| format!("{bound} @ {p}").trim().to_string());
+                // Its own bound first: another requirement has the places.
+                let texts: Vec<String> = [own.to_string()].into_iter().chain(texts).collect();
+                d.sourced = Some(texts.join(" || "));
+                d.several = true;
+            }
             if let Some(line) = unsaid {
                 out.info(
                     f.at(Some(line)),
@@ -1451,13 +1733,11 @@ fn emit_py_dep(
 ) {
     let prov = f.at(Some(d.line));
     let mut coord = Coordinate::new(Ecosystem::Pypi, &d.name);
-    let spec_constraint = d
-        .spec
-        .as_deref()
-        .map(|s| constraint(s, pep440_ok(s, d.poetry)));
+    let spec_constraint = d.bound();
     let sourced = d.sourced.as_deref().map(|s| constraint(s, false));
     if let Some(p) = &d.path {
         let dir = dirname(&f.path);
+        let mut version: Option<&str> = None;
         let target = match join_norm(dir, strip_extras(p)) {
             None => Resolution::Unresolved {
                 reason: "local path escapes the repository".into(),
@@ -1468,6 +1748,7 @@ fn emit_py_dep(
                     if let Some(n) = &m.name {
                         coord = Coordinate::new(Ecosystem::Pypi, n);
                     }
+                    version = m.version.as_deref();
                     Resolution::InternalResolved { module: m.idx }
                 }
                 None => {
@@ -1486,8 +1767,19 @@ fn emit_py_dep(
         };
         // What is published keeps the range, and a project of this snapshot
         // says itself where it is, unless it is one of several places.
+        // The bound says nothing of that project where the tool does not look
+        // at it, unless the version it gives is in it.
         let constraint = match target {
-            Resolution::InternalResolved { .. } if !d.several => spec_constraint,
+            Resolution::InternalResolved { .. } if !d.several => {
+                let holds = |c: &Constraint| {
+                    let v = crate::version::Version::parse(Ecosystem::Pypi, version?)?;
+                    crate::version::parse_range(Ecosystem::Pypi, &c.raw)?.admits(&v)
+                };
+                spec_constraint.and_then(|c| match holds(&c).unwrap_or(d.held) {
+                    true => Some(c),
+                    false => sourced.or(Some(c)),
+                })
+            }
             _ => sourced.or(spec_constraint),
         };
         if coord.name.is_empty() {
@@ -1547,7 +1839,7 @@ fn emit_py_dep(
         sourced.or(spec_constraint)
     };
     if let Some(c) = &c {
-        if !c.parsed && d.url.is_none() && d.sourced.is_none() {
+        if !c.parsed && d.url.is_none() && d.sourced.is_none() && d.left_out.is_none() {
             out.info(
                 prov.clone(),
                 DiagCode::ParseError,
@@ -1584,10 +1876,15 @@ fn direct_url_reason(url: &str) -> String {
     if let Some(rest) = u.strip_prefix("git+") {
         // `git+https://host/o/r.git@ref#egg=x` -> the repository URL.
         let rest = rest.split(['#', '?']).next().unwrap_or(rest);
-        let repo = match rest.rsplit_once('@') {
-            // `git@host:o/r.git@ref` has a second `@`.
-            Some((r, rev)) if !rev.contains('/') && (r.contains("://") || r.contains('@')) => r,
-            _ => rest,
+        // The revision, which can be `feat/x`, follows the last `@` of the
+        // path; the one before the host (`git@host:o/r.git`) names a user.
+        let path = match rest.split_once("://") {
+            Some((scheme, r)) => scheme.len() + 3 + r.find('/').unwrap_or(r.len()),
+            None => rest.find(':').map_or(0, |i| i + 1),
+        };
+        let repo = match rest[path..].rfind('@') {
+            Some(i) => &rest[..path + i],
+            None => rest,
         };
         return format!("git dependency: {repo}");
     }
@@ -1696,7 +1993,7 @@ fn emit_requirements(
             ReqEntry::Dep(d) => {
                 let d = RawDep {
                     scope: d.scope.max(scope),
-                    ..d.clone()
+                    ..RawDep::clone(d)
                 };
                 emit_py_dep(out, f, info, &d, dir_modules);
             }
@@ -1956,7 +2253,9 @@ fn parse_requirement_line(
         None => s,
     };
     if let Some(r) = parse_pep508(s) {
-        return Some(ReqEntry::Dep(RawDep::from_pep508(r, scope, lineno)));
+        return Some(ReqEntry::Dep(Box::new(RawDep::from_pep508(
+            r, scope, lineno,
+        ))));
     }
     if is_url(s) || looks_like_path(s) {
         return path_or_url_entry(s, lineno, scope, &prov, out);
@@ -1981,7 +2280,7 @@ fn path_or_url_entry(
         if let Some(name) = egg_name(t) {
             let mut d = RawDep::new(name, scope, lineno);
             d.url = Some(t.to_string());
-            return Some(ReqEntry::Dep(d));
+            return Some(ReqEntry::Dep(Box::new(d)));
         }
         out.info(
             prov.clone(),
@@ -1994,7 +2293,7 @@ fn path_or_url_entry(
     let p = p.strip_prefix("//").unwrap_or(p);
     let mut d = RawDep::new("", scope, lineno);
     d.path = Some(p.to_string());
-    Some(ReqEntry::Dep(d))
+    Some(ReqEntry::Dep(Box::new(d)))
 }
 
 /// Requirement strings from a TOML array.
@@ -2055,7 +2354,7 @@ fn requirement(
             if d.name.is_empty() {
                 d.name = egg_name(t).unwrap_or("").to_string();
             }
-            deps.push(d);
+            deps.push(*d);
         }
         return;
     }
@@ -2132,7 +2431,8 @@ fn tool_tables(out: &mut Out<'_>, f: &SourceFile, tool: &toml_lite::Value, deps:
         let mut lists = |t: &toml_lite::Value, scope| {
             let platforms = table_of(t, &["target"]).iter().map(|(_, t)| t);
             for t in std::iter::once(t).chain(platforms) {
-                poetry_table(out, f, t.get("pypi-dependencies"), scope, deps);
+                let mut any = Pythons::default();
+                poetry_table(out, f, t.get("pypi-dependencies"), scope, &mut any, deps);
             }
         };
         lists(pixi, Scope::Compile);
@@ -2282,6 +2582,7 @@ fn parse_pyproject(
     text: &str,
     setup: bool,
     read: &HashSet<&str>,
+    room: &mut usize,
     out: &mut Out<'_>,
 ) -> (PyFacts, PyFacts) {
     let (root, errs) = toml_lite::parse(text, out.limits.max_nesting);
@@ -2305,6 +2606,8 @@ fn parse_pyproject(
                 ),
             }
         }
+        let python = project.get("requires-python").and_then(|v| v.as_str());
+        pep.python = python.map(str::to_string);
         pep.version = project
             .get("version")
             .and_then(|v| v.as_str())
@@ -2323,6 +2626,9 @@ fn parse_pyproject(
             for (_, arr) in extras {
                 pep508_array(out, f, Some(arr), Scope::Optional, &mut pep.deps);
             }
+        }
+        for d in &mut pep.deps {
+            d.group = Some(MAIN.into());
         }
     }
     if let Some(groups) = root.get("dependency-groups").and_then(|v| v.as_table()) {
@@ -2374,40 +2680,145 @@ fn parse_pyproject(
             .get("version")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        poetry_table(
-            out,
-            f,
-            tp.get("dependencies"),
-            Scope::Compile,
-            &mut poetry.deps,
-        );
-        poetry_table(
-            out,
-            f,
-            tp.get("dev-dependencies"),
-            Scope::Dev,
-            &mut poetry.deps,
-        );
-        poetry_table(
-            out,
-            f,
-            tp.get("requires-plugins"),
-            Scope::Build,
-            &mut poetry.deps,
-        );
-        if let Some(groups) = tp.get("group").and_then(|v| v.as_table()) {
-            for (g, gv) in groups {
-                poetry_table(
-                    out,
-                    f,
-                    gv.get("dependencies"),
-                    group_scope(g),
-                    &mut poetry.deps,
-                );
+        let python = tp.path(&["dependencies", "python"]);
+        let python = python.and_then(|v| v.as_str()).map(str::to_string);
+        poetry.python = python.or_else(|| pep.python.clone());
+        let mut pythons = Pythons::new(poetry.python.as_deref());
+        for (group, table) in poetry_groups(tp) {
+            let scope = match group.as_str() {
+                MAIN => Scope::Compile,
+                name => group_scope(name),
+            };
+            let from = poetry.deps.len();
+            poetry_table(out, f, Some(table), scope, &mut pythons, &mut poetry.deps);
+            for d in &mut poetry.deps[from..] {
+                d.group = Some(group.clone());
+            }
+        }
+        let dynamic = root.path(&["project", "dynamic"]);
+        let dynamic = dynamic.and_then(|v| v.as_arr()).unwrap_or(&[]).iter();
+        let mixed = dynamic
+            .filter_map(|v| v.as_str())
+            .any(|k| matches!(k, "dependencies" | "optional-dependencies"));
+        not_in_project(&pep.deps, mixed, &mut poetry.deps);
+        let plugins = tp.get("requires-plugins");
+        let mut any = Pythons::default();
+        poetry_table(out, f, plugins, Scope::Build, &mut any, &mut poetry.deps);
+        pep.leave_out();
+        take_poetry_places(out, f, tp, room, &mut pep.deps);
+    } else {
+        pep.leave_out();
+    }
+    (pep, poetry)
+}
+
+/// The group of the packages that a project itself needs, and of its extras.
+const MAIN: &str = "main";
+
+/// The tables of Poetry that name packages of a project, by the normalized
+/// name of their group.
+fn poetry_groups(poetry: &toml_lite::Value) -> impl Iterator<Item = (String, &toml_lite::Value)> {
+    let own = |key: &str, group: &str| Some((group.to_string(), poetry.get(key)?));
+    let groups = table_of(poetry, &["group"]).iter();
+    let groups = groups.filter_map(|(g, v)| Some((norm_py(g), v.get("dependencies")?)));
+    own("dependencies", MAIN)
+        .into_iter()
+        .chain(own("dev-dependencies", "dev"))
+        .chain(groups)
+}
+
+/// Mark the requirements in the tables of Poetry that its version 2 does not
+/// install: where the same group has a list in `[project]` or
+/// `[dependency-groups]` (`listed`), that list names the packages, and the
+/// table only says more of them. With `mixed`, `[project]` leaves its
+/// requirements or its extras to the table.
+fn not_in_project(listed: &[RawDep], mixed: bool, deps: &mut [RawDep]) {
+    // With each name, whether every requirement for it has a marker.
+    let mut names: HashMap<&str, HashMap<String, bool>> = HashMap::new();
+    let (mut needed, mut optional) = (false, false);
+    for d in listed {
+        let Some(group) = d.group.as_deref() else {
+            continue;
+        };
+        let limited = names.entry(group).or_default().entry(norm_py(&d.name));
+        *limited.or_insert(true) &= d.marker.is_some();
+        if group == MAIN {
+            needed |= d.scope != Scope::Optional;
+            optional |= d.scope == Scope::Optional;
+        }
+    }
+    for d in deps {
+        let group = d.group.as_deref().unwrap_or_default();
+        let Some(listed) = names.get(group) else {
+            continue;
+        };
+        let rest = match d.scope {
+            Scope::Optional => needed && !optional,
+            _ => optional && !needed,
+        };
+        let left = group == MAIN && mixed && rest;
+        // One with a condition may have none in common with those listed.
+        let counts = match listed.get(&norm_py(&d.name)) {
+            Some(limited) => !(*limited && d.marker.is_some()),
+            None => left,
+        };
+        if !counts && d.left_out.is_none() {
+            d.left_out = Some(NOT_IN_PROJECT.into());
+            if let Some(places) = &mut d.sourced {
+                places.push_str("; ");
+                places.push_str(NOT_IN_PROJECT);
             }
         }
     }
-    (pep, poetry)
+}
+
+/// Give the requirements of `[project]` and `[dependency-groups]` the places
+/// that the table of the same group in `poetry` has for them, as
+/// [`apply_uv_sources`] does.
+fn take_poetry_places(
+    out: &mut Out<'_>,
+    f: &SourceFile,
+    poetry: &toml_lite::Value,
+    room: &mut usize,
+    deps: &mut Vec<RawDep>,
+) {
+    let mut places: HashMap<String, HashMap<String, UvSource>> = HashMap::new();
+    for (group, table) in poetry_groups(poetry) {
+        let of = places.entry(group).or_default();
+        for (name, val) in table.as_table().unwrap_or(&[]) {
+            let s: &mut UvSource = of.entry(norm_py(name)).or_default();
+            poetry_items(val)
+                .iter()
+                .for_each(|v| s.take(UvPlace::of(v)));
+        }
+    }
+    let mut unsaid: Option<u32> = None;
+    for d in std::mem::take(deps) {
+        let of = d.group.as_ref().and_then(|g| places.get(g));
+        let s = of.and_then(|of| of.get(&norm_py(&d.name)));
+        let settled = d.url.is_some() || d.left_out.is_some();
+        let Some(s) = s.filter(|s| !s.places.is_empty() && !settled) else {
+            deps.push(d);
+            continue;
+        };
+        let line = d.line;
+        let d = RawDep { held: true, ..d };
+        if !d.take_places(s, &str::to_string, room, deps) || s.more {
+            unsaid.get_or_insert(line);
+        }
+    }
+    if let Some(line) = unsaid {
+        out.info(
+            f.at(Some(line)),
+            DiagCode::UnevaluatedExpression,
+            not_in_full::SOURCES,
+        );
+    }
+}
+
+/// The entries of one package in a table of Poetry: a list, or one.
+fn poetry_items(val: &toml_lite::Value) -> &[toml_lite::Value] {
+    val.as_arr().unwrap_or(std::slice::from_ref(val))
 }
 
 /// PEP 735: strings and `{include-group = "..."}`, cycle-safe.
@@ -2458,7 +2869,10 @@ fn dependency_group(
     for it in items {
         if let Some(s) = it.as_str() {
             match parse_pep508(s) {
-                Some(r) => deps.push(RawDep::from_pep508(r, scope, it.line())),
+                Some(r) => deps.push(RawDep {
+                    group: Some(norm.clone()),
+                    ..RawDep::from_pep508(r, scope, it.line())
+                }),
                 None => out.warn(
                     f.at(Some(it.line())),
                     DiagCode::ParseError,
@@ -2474,14 +2888,16 @@ fn dependency_group(
 }
 
 /// A Poetry dependency table: `name = "^1.2"`, `name = { version, optional,
-/// path, git, url }`, or an array of those (multiple-constraint form). An
-/// array gives a row for each version, or, when one of them is a place, a row
-/// for each place that says all of them.
+/// path, git, url }`, or an array of those (multiple-constraint form). It gives
+/// a row for each version, or, when one of the entries is a place, a row for
+/// each place that says all of them. An entry for versions of Python that
+/// `pythons` does not have is told by a row of its own.
 fn poetry_table(
     out: &mut Out<'_>,
     f: &SourceFile,
     v: Option<&toml_lite::Value>,
     scope: Scope,
+    pythons: &mut Pythons,
     deps: &mut Vec<RawDep>,
 ) {
     let Some(entries) = v.and_then(|v| v.as_table()) else {
@@ -2491,19 +2907,25 @@ fn poetry_table(
         if name.eq_ignore_ascii_case("python") {
             continue;
         }
-        let one = |v: Option<&toml_lite::Value>, out: &mut Out<'_>| {
+        let mut one = |v: Option<&toml_lite::Value>, out: &mut Out<'_>| {
             let mut d = RawDep::new(name, scope, val.line());
             d.poetry = true;
             match v {
                 Some(toml_lite::Value::Str(s, _)) => d.spec = Some(s.clone()),
                 Some(t @ toml_lite::Value::Table(..)) => {
-                    let text = |k: &str| t.get(k).and_then(|x| x.as_str()).map(str::to_string);
-                    d.spec = text("version");
+                    let text = |k: &str| t.get(k).and_then(|x| x.as_str());
+                    d.spec = text("version").map(str::to_string);
                     if t.get("optional").is_some_and(|x| x.is_true()) {
                         d.scope = Scope::Optional.max(scope);
                     }
-                    d.path = text("path");
-                    d.url = text("git").or_else(|| text("url"));
+                    let (markers, python) = (text("markers"), text("python"));
+                    let limits = [markers, python, text("platform")];
+                    d.marker = limits.into_iter().flatten().next().map(str::to_string);
+                    if pythons.leave_out(markers, python) {
+                        let python = python.map(|p| format!("python {p}"));
+                        let all = markers.map(str::to_string).into_iter().chain(python);
+                        d.left_out = Some(all.collect::<Vec<_>>().join(" and "));
+                    }
                     let extras = t.get("extras").and_then(|x| x.as_arr()).unwrap_or(&[]);
                     d.extras = extras
                         .iter()
@@ -2519,39 +2941,37 @@ fn poetry_table(
             }
             d
         };
-        let items = match val {
-            toml_lite::Value::Arr(items, _) => items.as_slice(),
-            other => std::slice::from_ref(other),
-        };
-        if items.len() < 2 {
-            deps.push(one(items.first(), out));
+        let items = poetry_items(val);
+        if items.is_empty() {
+            deps.push(one(None, out));
             continue;
         }
         // Which entry counts is decided by platform and version of Python.
-        let rows: Vec<RawDep> = items.iter().map(|v| one(Some(v), out)).collect();
         let mut s = UvSource::default();
-        items.iter().for_each(|v| s.take(UvPlace::of(v)));
+        let mut rows: Vec<RawDep> = Vec::with_capacity(items.len());
+        let mut bounds: Vec<String> = Vec::new();
+        for v in items {
+            let d = one(Some(v), out);
+            if d.left_out.is_some() {
+                deps.push(d);
+                continue;
+            }
+            let place = UvPlace::of(v);
+            if place.is_none() {
+                bounds.push(d.spec.clone().unwrap_or_else(|| "*".into()));
+            }
+            s.take(place);
+            rows.push(d);
+        }
         if s.places.is_empty() {
             deps.extend(rows);
             continue;
         }
-        let bounds = items
-            .iter()
-            .zip(&rows)
-            .filter(|(v, _)| UvPlace::of(v).is_none());
-        let bounds: Vec<&str> = bounds
-            .map(|(_, d)| d.spec.as_deref().unwrap_or("*"))
-            .collect();
         let spec = (!bounds.is_empty()).then(|| bounds.join(" || "));
         let Some(first) = rows.into_iter().min_by_key(|d| d.scope) else {
             continue;
         };
-        let all = RawDep {
-            spec,
-            url: None,
-            path: None,
-            ..first
-        };
+        let all = RawDep { spec, ..first };
         // There are at most as many copies as entries, and few of them.
         let mut room = usize::MAX;
         all.take_places(&s, &str::to_string, &mut room, deps);
@@ -2699,6 +3119,7 @@ fn parse_setup_cfg(f: &SourceFile, text: &str, read: &HashSet<&str>, out: &mut O
                         facts.version = Some(v.clone());
                     }
                 }
+                ("options", "python_requires") => facts.python = Some(v.clone()),
                 // `[metadata]` is that of pbr.
                 ("options", "install_requires") | ("metadata", "requires_dist") => {
                     add(out, v, *line, Scope::Compile, &mut facts.deps)
@@ -2717,6 +3138,7 @@ fn parse_setup_cfg(f: &SourceFile, text: &str, read: &HashSet<&str>, out: &mut O
             }
         }
     }
+    facts.leave_out();
     facts
 }
 
@@ -3089,6 +3511,11 @@ fn parse_setup_py(
                             "setup(name=...) is not a string literal",
                         ),
                     },
+                    "python_requires" => {
+                        facts.python = literal_run(&toks, i + 2)
+                            .filter(|(_, j)| is_punct(&toks, *j, b',') || is_punct(&toks, *j, b')'))
+                            .map(|(v, _)| v);
+                    }
                     "install_requires" => {
                         setup_requires_list(&toks, i + 2, line, f, out, &mut facts.deps);
                     }
@@ -3119,6 +3546,7 @@ fn parse_setup_py(
         };
         out.info(f.at(None), DiagCode::UnevaluatedExpression, msg);
     }
+    facts.leave_out();
     facts
 }
 
@@ -3375,8 +3803,7 @@ fn poetry_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
                 Some("legacy") => None,
                 Some("git") => {
                     let rev = text("resolved_reference").or(text("reference"));
-                    let rev = rev.map(|r| format!("@{r}")).unwrap_or_default();
-                    Some(format!("git+{url}{rev}"))
+                    Some(at_revision(url, rev))
                 }
                 _ => Some(url.to_string()),
             }
@@ -8574,7 +9001,10 @@ pytest = "^8"
         let bounds: Vec<_> = multi.iter().map(|d| d.constraint.clone()).collect();
         assert_eq!(
             bounds,
-            [Some(constraint("<2", true)), Some(constraint(">=2", true))]
+            [
+                Some(constraint("<2; python <3.8", false)),
+                Some(constraint(">=2", true))
+            ]
         );
         assert!(multi.iter().all(|d| d.provenance.line == Some(13)));
         assert_eq!(

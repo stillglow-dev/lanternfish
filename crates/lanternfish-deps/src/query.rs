@@ -22,6 +22,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 
 use crate::model::{Coordinate, Ecosystem, Scope, canonical_git_url};
+use crate::python_dotnet::{has_place, is_left_out};
 use crate::resolve::ForkClusters;
 use crate::version::{Range, Version, parse_query_range, parse_range};
 
@@ -763,9 +764,14 @@ pub struct EdgeOut {
     /// Python: the value of each requirement, with its scope, when there is
     /// more than one or a lockfile has another scope: a build has an
     /// environment of its own, and a marker chooses between two on one line.
-    /// Empty: `resolved` is all there is.
+    /// Empty: `resolved` is all there is, or no range is asked for.
     #[serde(skip)]
     pub by_scope: Vec<(String, crate::facts::serve::ResolvedOut)>,
+    /// Python, when a range is asked for: every version of the lockfile, also
+    /// one that only another package needs, or another version of Python than
+    /// that of the requirement.
+    #[serde(skip)]
+    pub in_lock: Vec<(String, crate::facts::serve::ResolvedOut)>,
 }
 
 impl EdgeOut {
@@ -781,9 +787,33 @@ impl EdgeOut {
         if self.by_scope.is_empty() {
             return vec![self.resolved.as_ref().map(|r| r.bucket(eco, range))];
         }
-        let of = self.by_scope.iter().filter(|(s, _)| wanted(s));
+        let of: Vec<_> = self.by_scope.iter().filter(|(s, _)| wanted(s)).collect();
+        // Beside another requirement, one that no version of Python has says
+        // nothing.
+        let some = of.iter().any(|(_, r)| !r.is_left_out());
+        let of = of.iter().filter(|(_, r)| !some || !r.is_left_out());
         let all: Vec<_> = of.map(|(_, r)| Some(r.bucket(eco, range))).collect();
         if all.is_empty() { vec![None] } else { all }
+    }
+
+    /// [`Self::buckets`] of the versions in [`Self::in_lock`].
+    pub fn buckets_in_lock(
+        &self,
+        eco: Ecosystem,
+        range: &crate::version::Range,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Vec<Option<&'static str>> {
+        let of = self.in_lock.iter().filter(|(s, _)| wanted(s));
+        of.map(|(_, r)| Some(r.bucket(eco, range))).collect()
+    }
+
+    /// Whether each requirement of the module is for versions of Python that
+    /// its project leaves out, so that nothing installs the package for it.
+    pub fn is_left_out(&self) -> bool {
+        match self.by_scope.is_empty() {
+            true => self.resolved.as_ref().is_some_and(|r| !r.may_be_built()),
+            false => self.by_scope.iter().all(|(_, r)| !r.may_be_built()),
+        }
     }
 
     fn best_scope(&self) -> u8 {
@@ -791,7 +821,14 @@ impl EdgeOut {
     }
 }
 
-pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<Vec<EdgeOut>> {
+/// The rows `rows`, folded by module and coordinate. Only with `values` do the
+/// edges have what [`EdgeOut::buckets`] compares with a range.
+pub(crate) fn fold(
+    conn: &Connection,
+    rows: &[DepRow],
+    vis: &Visible,
+    values: bool,
+) -> Result<Vec<EdgeOut>> {
     let mut groups: BTreeMap<(i64, String, String), Vec<&DepRow>> = BTreeMap::new();
     for r in rows {
         groups
@@ -828,9 +865,19 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
         }
         // The resolution of the most specific (non-locked) fact; locked rows
         // resolve the same coordinate the same way.
+        // Of several requirements for a Python package, one that says where it
+        // comes from counts first, and one that is left out last.
+        let rank = |r: &&&DepRow| match r.constraint_raw.as_deref() {
+            Some(c) if r.ecosystem == Ecosystem::Pypi.as_str() => {
+                let own = c.split(" || ").next().unwrap_or_default();
+                2 * u8::from(is_left_out(c)) + u8::from(!has_place(own))
+            }
+            _ => 1,
+        };
         let rep = g
             .iter()
-            .find(|r| r.source != "locked")
+            .filter(|r| r.source != "locked")
+            .min_by_key(rank)
             .copied()
             .unwrap_or(first);
         let (resolution, visible) = masked_resolution(conn, rep, vis, &forks)?;
@@ -909,9 +956,14 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
                 }
             }
         }
-        let by_scope = match first.ecosystem == Ecosystem::Pypi.as_str() {
-            true => values_by_scope(conn, &g, vis)?,
-            false => Vec::new(),
+        let (by_scope, in_lock) = match values && first.ecosystem == Ecosystem::Pypi.as_str() {
+            // Without a build fact of its own the edge is compared by its rows.
+            true if resolved.is_some() => {
+                let locked = g.iter().filter(|r| r.source == "locked");
+                let value = |r: &&DepRow| (r.scope.clone(), crate::facts::serve::graph_value(r));
+                (values_by_scope(conn, &g, vis)?, locked.map(value).collect())
+            }
+            _ => Default::default(),
         };
         out.push(EdgeOut {
             repo: first.repo.clone(),
@@ -938,6 +990,7 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
             pin,
             resolved,
             by_scope,
+            in_lock,
         });
     }
     Ok(out)
@@ -956,15 +1009,8 @@ fn values_by_scope(
     {
         return Ok(Vec::new());
     }
-    let mut out = Vec::new();
-    for r in &declared {
-        out.extend(crate::facts::serve::row_values(
-            conn,
-            r.id,
-            vis,
-            usize::MAX,
-        )?);
-    }
+    let ids = declared.iter().map(|r| r.id);
+    let mut out = crate::facts::serve::row_values(conn, declared[0].module_id, ids, vis)?;
     // Beside build requirements only, the lockfile speaks for the others.
     if !out.is_empty() && declared.iter().all(build) {
         let value = |r: &&DepRow| (r.scope.clone(), crate::facts::serve::graph_value(r));
@@ -1142,7 +1188,7 @@ pub fn dependents(
         .collect();
     let mut hidden = Hidden::default();
     let mut kept = Vec::new();
-    for mut e in fold(conn, &rows, vis)? {
+    for mut e in fold(conn, &rows, vis, range.is_some())? {
         if !f.include_nonprimary && e.role != "primary" {
             hidden.nonprimary += 1;
             continue;
@@ -1160,7 +1206,8 @@ pub fn dependents(
                 version_match(eco, range, &e)
             } else {
                 let wanted = |s: &str| f.scope_ok(&[s.to_string()]);
-                let found = e.buckets(eco, range, wanted);
+                let mut found = e.buckets(eco, range, wanted);
+                found.extend(e.buckets_in_lock(eco, range, wanted));
                 if found.contains(&Some("inside")) {
                     Some(true)
                 } else {
@@ -1302,7 +1349,7 @@ pub fn dependencies(
     let mut hidden = Hidden::default();
     let mut kept = Vec::new();
     let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
-    for e in fold(conn, &rows, vis)? {
+    for e in fold(conn, &rows, vis, true)? {
         if !f.include_nonprimary && e.role != "primary" {
             hidden.nonprimary += 1;
             continue;

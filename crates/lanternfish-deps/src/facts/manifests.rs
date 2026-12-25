@@ -138,9 +138,31 @@ fn unread_bears_on(module: &str, e: Ecosystem, path: &str) -> bool {
 /// The manifests that `vis` sees and any of `queries` covers which were
 /// not read in full.
 pub fn unread(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Result<UnreadManifests> {
-    scan(conn, queries, vis, (declares, unread_bears_on), |sid, _| {
-        Ok(read_notes(conn, sid)?.cut.all)
-    })
+    scan(
+        conn,
+        queries,
+        vis,
+        (declares, unread_bears_on),
+        |sid, queries| {
+            let notes = read_notes(conn, sid)?;
+            // A root that was read leaves nothing to say to one above it.
+            let settled = |module: &str, path: &str| {
+                let folder = match declares(module) {
+                    Some(_) => home(Ecosystem::Pypi, module),
+                    None => module.trim_end_matches('/'),
+                };
+                !bears_on(module, Ecosystem::Pypi, path)
+                    && !notes.uv_roots(folder).any(|root| root == path)
+            };
+            let all = notes.cut.all.iter().filter(|p| {
+                basename(p) != "pyproject.toml"
+                    || !queries
+                        .iter()
+                        .all(|q| q.module.is_some_and(|m| settled(m, p)))
+            });
+            Ok(all.cloned().collect())
+        },
+    )
 }
 
 /// The manifests that `vis` sees and any of `queries` covers which declare

@@ -33,6 +33,7 @@ mod nuget_published;
 pub mod parser;
 pub mod published;
 pub mod python_dotnet;
+mod python_marker;
 pub mod query;
 pub mod resolve;
 pub mod stats;

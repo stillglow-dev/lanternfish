@@ -285,6 +285,20 @@ pub(super) struct Notes {
     /// for another configuration, or older. No lockfile has the
     /// `setup_requires` of a setup.py either.
     pub(super) open: Files,
+    /// The folders of the Python projects that are members of a uv workspace
+    /// whose root is not the first folder, with that of the root
+    /// ([`DiagCode::WorkspaceRoot`](crate::model::DiagCode::WorkspaceRoot)).
+    roots: HashMap<String, String>,
+}
+
+impl Notes {
+    /// The places above the Python project in `folder` where a pyproject.toml
+    /// can say where its packages come from: not those above the root of its
+    /// workspace, when that was read.
+    pub(super) fn uv_roots(&self, folder: &str) -> impl Iterator<Item = String> {
+        let root = self.roots.get(folder);
+        uv_roots_above(folder).take_while(move |p| root.is_none_or(|r| dirname(p) != r))
+    }
 }
 
 /// What one file of a module contributes.
@@ -523,6 +537,16 @@ pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
             n.cut.insert(path);
         }
     }
+    let mut st = conn.prepare_cached(
+        "SELECT path, message FROM diagnostic
+          WHERE snapshot_id = ?1 AND code = 'workspace-root'",
+    )?;
+    for r in st.query_map(params![snapshot], |r| {
+        Ok((r.get::<_, String>(0)?, r.get(1)?))
+    })? {
+        let (path, root) = r?;
+        n.roots.insert(dirname(&path).to_string(), root);
+    }
     // An npm or Cargo lockfile that is a link, or whose path is not UTF-8,
     // has no note: its own row says so. Without build facts there are no
     // lockfile tables.
@@ -566,7 +590,7 @@ fn module_unread(
 ) -> Result<Option<Gap>> {
     // One above that was not read can take the packages of `m` from elsewhere.
     let root_cut =
-        || m.ecosystem == Ecosystem::Pypi && uv_roots_above(&m.path).any(|p| notes.cut.has(&p));
+        || m.ecosystem == Ecosystem::Pypi && notes.uv_roots(&m.path).any(|p| notes.cut.has(&p));
     let cut = notes.cut.any_of(m) || notes.open.any_of(m) || root_cut();
     let computed = notes.computed.any_of(m);
     let any_row = || -> Result<bool> {
@@ -796,6 +820,8 @@ fn covers(
           WHERE module_id = ?1 AND source != 'locked'
             AND NOT (res_via = 'parser' AND constraint_raw IS NULL
                      AND res_kind = 'internal-resolved')
+            -- No tool installs what is for other versions of Python.
+            AND NOT (ecosystem = 'pypi' AND COALESCE(constraint_raw, '') LIKE '%; %')
             AND (name NOT IN (SELECT name FROM dependency WHERE module_id = ?1 AND path = ?2)
                  OR (ecosystem = 'pypi' AND scope = 'build' AND raw_name LIKE '%[%'))",
     )?;

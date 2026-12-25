@@ -4624,6 +4624,29 @@ fn every_entry_of_a_poetry_dependency_is_told() {
     }
 }
 
+/// The entries of one package can differ in `optional`: it is there when one of
+/// them is not.
+#[test]
+fn a_poetry_dependency_is_optional_when_each_entry_is() {
+    let dir = fixture_dir();
+    let app = |more: &str| {
+        format!(
+            "[tool.poetry]\nname = \"app\"\n\n[tool.poetry.dependencies]\nleft = [{{ url = \"https://h.invalid/l.whl\", optional = true, platform = \"linux\" }}, {{ version = \"^1\", platform = \"win32\"{more} }}]\n"
+        )
+    };
+    let (some, all) = (app(""), app(", optional = true"));
+    let made = [("z/some", &some), ("z/all", &all)];
+    let made = made.map(|(id, t)| repo(&dir, id, &[("pyproject.toml", t)]));
+    let f = build(&dir, made.into());
+    for (id, scope) in [("z/some", "compile"), ("z/all", "optional")] {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let args = json!({"coordinate": "pypi:left"});
+        let a = ask(&core, "lf_deps_dependents", args);
+        let row = &a["ok"]["results"]["results"][0];
+        assert_eq!(row["scopes"], json!([scope]), "{a}");
+    }
+}
+
 /// uv installs what `override-dependencies` says instead of what a requirement
 /// says. A lockfile has the outcome; without one it is not settled.
 #[test]
@@ -4696,4 +4719,980 @@ fn an_override_of_uv_is_told_without_a_lockfile() {
             assert_eq!(verdict, *want, "{id} {range}: {why}");
         }
     }
+}
+
+/// The repositories that `lf_deps_impact` lists for `publisher`.
+fn dependents_of(core: &Core, publisher: &str) -> Vec<String> {
+    let args = json!({"repo": publisher, "include_test": true, "include_other": true});
+    let a = ask(core, "lf_deps_impact", args);
+    assert!(reasons(&a).is_empty(), "{a}");
+    let rows = a["ok"]["results"]["results"].as_array().unwrap().iter();
+    let mut all: Vec<_> = rows
+        .map(|r| r["repo"].as_str().unwrap().to_string())
+        .collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+const LEFT_PROJECT: &str = "[project]\nname = \"left\"\nversion = \"3.0\"\n";
+
+/// One entry of Poetry is read as a list of them is: in each form it leads to
+/// the repository or the project that it names.
+#[test]
+fn one_entry_of_poetry_gives_its_place_like_a_list() {
+    let dir = fixture_dir();
+    const URL: &str = "https://h.invalid/p_left.git";
+    let app = |entry: &str| {
+        format!(
+            "[tool.poetry]\nname = \"app\"\nversion = \"1\"\n\n[tool.poetry.dependencies]\npython = \">=3.9\"\n{entry}\n"
+        )
+    };
+    let git = |more: &str| format!("left = {{ git = \"{URL}\"{more} }}");
+    // The entry, what is told of it, and whether it is the git repository.
+    let cases: Vec<(&str, String, String, bool)> = vec![
+        ("p/plain", git(""), format!("@ git+{URL}"), true),
+        (
+            "p/branch",
+            git(", branch = \"feat/x\""),
+            format!("@ git+{URL}@feat/x"),
+            true,
+        ),
+        (
+            "p/tag",
+            git(", tag = \"left@1.2\""),
+            format!("@ git+{URL}@left%401.2"),
+            true,
+        ),
+        (
+            "p/limited",
+            git(", platform = \"linux\", extras = [\"toml\"]"),
+            format!("@ git+{URL}"),
+            true,
+        ),
+        (
+            "p/table",
+            format!("[tool.poetry.dependencies.left]\ngit = \"{URL}\"\nrev = \"abc\""),
+            format!("@ git+{URL}@abc"),
+            true,
+        ),
+        (
+            "p/of-one",
+            format!("left = [{{ git = \"{URL}\" }}]"),
+            format!("@ git+{URL}"),
+            true,
+        ),
+        (
+            "p/group",
+            format!("[tool.poetry.group.dev.dependencies]\nleft = {{ git = \"{URL}\" }}"),
+            format!("@ git+{URL}"),
+            true,
+        ),
+        (
+            "p/ssh",
+            "left = { git = \"ssh://git@h.invalid/p_left.git\", branch = \"feat/x\" }".into(),
+            "@ git+ssh://git@h.invalid/p_left.git@feat/x".into(),
+            true,
+        ),
+        (
+            "p/url",
+            "left = { url = \"https://h.invalid/left-1.0.whl\" }".into(),
+            "@ https://h.invalid/left-1.0.whl".into(),
+            false,
+        ),
+        (
+            "p/file",
+            "left = { file = \"dist/left-1.0.whl\" }".into(),
+            "@ dist/left-1.0.whl".into(),
+            false,
+        ),
+        (
+            "p/path",
+            "left = { path = \"libs/left\" }".into(),
+            "(none)".into(),
+            false,
+        ),
+        (
+            "p/below",
+            "left = { path = \"libs/\", subdirectory = \"left\" }".into(),
+            "(none)".into(),
+            false,
+        ),
+        ("p/version", "left = \"^1\"".into(), "^1".into(), false),
+    ];
+    let mut made = vec![repo(&dir, "p/left", &[("pyproject.toml", LEFT_PROJECT)])];
+    let texts: Vec<_> = cases.iter().map(|(_, e, ..)| app(e)).collect();
+    for ((id, ..), text) in cases.iter().zip(&texts) {
+        let files = [
+            ("pyproject.toml", text.as_str()),
+            ("libs/left/pyproject.toml", LEFT_PROJECT),
+        ];
+        made.push(repo(&dir, id, &files));
+    }
+    let f = build(&dir, made);
+    for (id, _, want, from_git) in &cases {
+        let core = core_on(&f, &f.graph, &[id, "p/left"], Arm::Full);
+        assert_eq!(
+            &told(&core, "pypi:left", "declared"),
+            std::slice::from_ref(want),
+            "{id}"
+        );
+        let found = dependents_of(&core, "p/left");
+        assert_eq!(
+            found.contains(&id.to_string()),
+            *from_git,
+            "{id}: {found:?}"
+        );
+        // Only the plain version is one of the registry.
+        let (verdict, why) = depends(&core, id, "pypi:left@>=1,<2", "all");
+        let plain = *id == "p/version";
+        let want = if plain { "supported" } else { "unverifiable" };
+        assert_eq!(verdict, want, "{id}: {why}");
+        let a = ask(&core, "lf_deps_dependencies", json!({"repo": id}));
+        let hidden = &a["ok"]["results"]["hidden"]["internal"];
+        // A version is looked for by the name, here in the same repository.
+        let internal = ["p/path", "p/below", "p/version"].contains(id);
+        assert_eq!(hidden, &json!(u64::from(internal)), "{id}: {a}");
+    }
+}
+
+/// `git+URL@rev`: a revision can have a `/`, and the `@` before a host is none.
+#[test]
+fn a_git_revision_with_a_slash_leads_to_its_repository() {
+    let dir = fixture_dir();
+    let direct =
+        |url: &str| format!("[project]\nname = \"app\"\ndependencies = [\"left @ {url}\"]\n");
+    let source = |entry: &str| {
+        format!(
+            "[project]\nname = \"app\"\ndependencies = [\"left\"]\n\n[tool.uv.sources]\nleft = {{ {entry} }}\n"
+        )
+    };
+    let http = "git = \"https://h.invalid/b_left.git\"";
+    let texts = [
+        ("b/none", direct("git+https://h.invalid/b_left.git")),
+        ("b/plain", direct("git+https://h.invalid/b_left.git@main")),
+        ("b/slash", direct("git+https://h.invalid/b_left.git@feat/x")),
+        (
+            "b/user",
+            direct("git+https://me@h.invalid/b_left.git@feat/x#subdirectory=a/b"),
+        ),
+        ("b/user-only", direct("git+ssh://git@h.invalid/b_left.git")),
+        ("b/ssh", direct("git+ssh://git@h.invalid/b_left.git@feat/x")),
+        ("b/uv", source(&format!("{http}, branch = \"feat/x\""))),
+        ("b/uv-tag", source(&format!("{http}, tag = \"left@1.0/x\""))),
+        ("b/scp", source("git = \"git@h.invalid:b_left.git\"")),
+        (
+            "b/scp-rev",
+            source("git = \"git@h.invalid:b_left.git\", rev = \"feat/x\""),
+        ),
+    ];
+    let mut made = vec![repo(&dir, "b/left", &[("pyproject.toml", LEFT_PROJECT)])];
+    made.extend(
+        texts
+            .iter()
+            .map(|(id, t)| repo(&dir, id, &[("pyproject.toml", t)])),
+    );
+    let line = "-e git+https://h.invalid/b_left.git@feat/x#egg=left\n";
+    made.push(repo(&dir, "b/pip", &[("requirements.txt", line)]));
+    let f = build(&dir, made);
+    let core = core_on(&f, &f.graph, &["b/*"], Arm::Full);
+    let mut want: Vec<_> = texts.iter().map(|(id, _)| id.to_string()).collect();
+    want.push("b/pip".into());
+    want.sort_unstable();
+    assert_eq!(dependents_of(&core, "b/left"), want);
+}
+
+/// Poetry takes a package that `[project]` or `[dependency-groups]` lists from
+/// the place that its own table of the same group names.
+#[test]
+fn a_place_in_poetrys_table_is_that_of_the_project_too() {
+    let dir = fixture_dir();
+    let git = "left = { git = \"https://h.invalid/j_left.git\" }";
+    let path = "left = { path = \"libs/left\" }";
+    let main = "[tool.poetry.dependencies]\n";
+    let of = |project: &str, table: &str| {
+        format!("[project]\nname = \"app\"\nversion = \"1\"\n{project}\n\n{table}\n")
+    };
+    let one = "dependencies = [\"left>=1\"]";
+    let extra = "\n[project.optional-dependencies]\nx = [\"left>=1\"]";
+    let group = "\n[dependency-groups]\ndev = [\"left>=1\"]\nall = [{ include-group = \"dev\" }]";
+    let dev = format!("[tool.poetry.group.Dev.dependencies]\n{git}");
+    let old = format!("[tool.poetry.dev-dependencies]\n{git}");
+    let at = "@ git+https://h.invalid/j_left.git";
+    let both = format!(">=1 {at}");
+    // The values that are told, and whether the bound alone is one of them.
+    let cases = [
+        ("j/git", of(one, &format!("{main}{git}")), vec![at, &both]),
+        (
+            "j/extra",
+            of(extra, &format!("{main}{git}")),
+            vec![at, &both],
+        ),
+        ("j/group", of(group, &dev), vec![at, &both]),
+        ("j/dev", of(group, &old), vec![at, &both]),
+        // The version of the project is in the bound.
+        (
+            "j/path",
+            of(one, &format!("{main}{path}")),
+            vec!["(none)", ">=1"],
+        ),
+        // Poetry holds the project to the bound, whatever its version is.
+        (
+            "j/dynamic",
+            of(one, &format!("{main}{}", path.replace("/left", "/dynamic"))),
+            vec!["(none)", ">=1"],
+        ),
+        // Another entry says nothing of the place.
+        (
+            "j/version",
+            of(one, &format!("{main}left = \"^1\"")),
+            vec![">=1", "^1"],
+        ),
+    ];
+    let dynamic = LEFT_PROJECT.replace("version = \"3.0\"", "dynamic = [\"version\"]");
+    let mut made = vec![repo(&dir, "j/left", &[("pyproject.toml", LEFT_PROJECT)])];
+    for (id, text, _) in &cases {
+        let files = [
+            ("pyproject.toml", text.as_str()),
+            ("libs/left/pyproject.toml", LEFT_PROJECT),
+            ("libs/dynamic/pyproject.toml", &dynamic),
+        ];
+        made.push(repo(&dir, id, &files));
+    }
+    let f = build(&dir, made);
+    for (id, _, want) in &cases {
+        let core = core_on(&f, &f.graph, &[id, "j/left"], Arm::Full);
+        let mut found = told(&core, "pypi:left", "declared");
+        found.dedup();
+        let mut want_sorted = want.clone();
+        want_sorted.sort_unstable();
+        found.sort_unstable();
+        assert_eq!(found, want_sorted, "{id}");
+        let placed = want.contains(&at);
+        let (verdict, why) = depends(&core, id, "pypi:left@>=1", "all");
+        let want = if placed { "unverifiable" } else { "supported" };
+        assert_eq!(verdict, want, "{id}: {why}");
+        let found = dependents_of(&core, "j/left");
+        assert_eq!(found.contains(&id.to_string()), placed, "{id}: {found:?}");
+    }
+}
+
+/// From version 2 on Poetry installs what `[project]` lists, and its own table
+/// only says more of that; an older one reads the table alone. A package that
+/// only the table names is told, and not taken for certain.
+#[test]
+fn a_package_that_only_poetrys_table_names_is_not_certain() {
+    let dir = fixture_dir();
+    let of = |project: &str, tables: &str| {
+        format!("[project]\nname = \"app\"\nversion = \"1\"\n{project}\n\n{tables}\n")
+    };
+    let table = "[tool.poetry.dependencies]\nleft = \"^1\"";
+    let optional = "[tool.poetry.dependencies]\nleft = { version = \"^1\", optional = true }";
+    let git = "[tool.poetry.dependencies]\nleft = { git = \"https://h.invalid/o_left.git\" }";
+    let dev = "[tool.poetry.group.dev.dependencies]\nleft = \"^1\"";
+    let limited = "[tool.poetry.dependencies]\nleft = { version = \"^1\", platform = \"win32\" }";
+    let right = "dependencies = [\"right\"]";
+    let extras = "[project.optional-dependencies]\nx = [\"right\"]";
+    let dynamic = "dynamic = [\"dependencies\"]";
+    let cases = [
+        ("o/listed", of(right, table), false),
+        ("o/extras", of(extras, table), false),
+        ("o/git", of(right, git), false),
+        (
+            "o/group",
+            of("[dependency-groups]\ndev = [\"right\"]", dev),
+            false,
+        ),
+        // The two are for different platforms.
+        (
+            "o/apart",
+            of(
+                "dependencies = [\"left>=2; sys_platform == 'linux'\"]",
+                limited,
+            ),
+            false,
+        ),
+        // The project leaves some of them to the table.
+        (
+            "o/dynamic",
+            of(&format!("{dynamic}\n{extras}"), table),
+            true,
+        ),
+        (
+            "o/dynamic-listed",
+            of(&format!("{dynamic}\n{right}"), table),
+            false,
+        ),
+        (
+            "o/dynamic-extra",
+            of(
+                &format!("dynamic = [\"optional-dependencies\"]\n{right}"),
+                optional,
+            ),
+            true,
+        ),
+        // Nothing is listed there, or not in this group.
+        ("o/empty", of("dependencies = []", table), true),
+        ("o/other-group", of(right, dev), true),
+        ("o/both", of("dependencies = [\"left\"]", table), true),
+        (
+            "o/both-limited",
+            of("dependencies = [\"left\"]", limited),
+            true,
+        ),
+    ];
+    let mut made = vec![repo(&dir, "o/left", &[("pyproject.toml", LEFT_PROJECT)])];
+    made.extend(
+        cases
+            .iter()
+            .map(|(id, t, _)| repo(&dir, id, &[("pyproject.toml", t)])),
+    );
+    let f = build(&dir, made);
+    for (id, _, certain) in &cases {
+        let core = core_on(&f, &f.graph, &[id, "o/left"], Arm::Full);
+        // It has its row in each case.
+        let args = json!({"coordinate": "pypi:left"});
+        assert_eq!(rows(&ask(&core, "lf_deps_dependents", args)), 1, "{id}");
+        let want = if *certain {
+            "supported"
+        } else {
+            "unverifiable"
+        };
+        for c in ["pypi:left", "pypi:left@>=1,<2"] {
+            let (verdict, why) = depends(&core, id, c, "all");
+            // A bound of `[project]` beside it is another one.
+            if *id == "o/apart" && c == "pypi:left" {
+                assert_eq!(verdict, "supported", "{id} {c}: {why}");
+                continue;
+            }
+            assert_eq!(verdict, want, "{id} {c}: {why}");
+        }
+        let said = told(&core, "pypi:left", "declared").join(" ");
+        assert_eq!(said.contains("not in [project]"), !certain, "{id}: {said}");
+    }
+}
+
+/// `numpy` locked at three versions, for as many versions of Python: each is
+/// used, also when the requirement fits only two of them or one.
+#[test]
+fn every_locked_version_of_a_package_is_found() {
+    let dir = fixture_dir();
+    let entry = |name: &str, version: &str, more: &str| {
+        format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\nsource = {{ registry = \"https://pypi.org/simple\" }}\n{more}\n"
+        )
+    };
+    let lock = |last: &str| {
+        let needs = "dependencies = [{ name = \"numpy\" }]";
+        let versions = ["2.0.2", "2.2.6"].map(|v| entry("numpy", v, "")).concat();
+        format!(
+            "version = 1\n\n{versions}{last}{}",
+            entry("mid", "1.0", needs)
+        )
+    };
+    let app = |bound: &str| {
+        format!(
+            "[project]\nname = \"app\"\nrequires-python = \">=3.9\"\ndependencies = [\"numpy{bound}\", \"mid\"]\n"
+        )
+    };
+    let two = app(">=2.1; python_version >= '3.10'");
+    let one = app(">=2.3; python_version >= '3.11'");
+    let plain = lock(&entry("numpy", "2.3.5", ""));
+    let fork = "[[package]]\nname = \"numpy\"\nversion = \"9.0\"\nsource = { git = \"https://h.invalid/n#a\" }\n\n";
+    let forked = lock(&format!("{}{fork}", entry("numpy", "2.3.5", "")));
+    let cases = [
+        ("n/two", &two, &plain),
+        ("n/one", &one, &plain),
+        ("n/fork", &one, &forked),
+    ];
+    let made = cases
+        .iter()
+        .map(|(id, app, lock)| repo(&dir, id, &[("pyproject.toml", app), ("uv.lock", lock)]));
+    let f = build(&dir, made.collect());
+    for (id, ..) in &cases {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let who = |range: &str| {
+            let args = json!({"coordinate": "pypi:numpy", "version_range": range});
+            let a = ask(&core, "lf_deps_dependents", args);
+            assert!(reasons(&a).is_empty(), "{a}");
+            rows(&a)
+        };
+        for v in ["2.0.2", "2.2.6", "2.3.5"] {
+            // The lockfile has it for certain.
+            let c = format!("pypi:numpy@=={v}");
+            assert_eq!(depends(&core, id, &c, "runtime").0, "supported", "{id} {v}");
+            assert_eq!(who(&format!("=={v}")), 1, "{id} {v}");
+        }
+        // The one from git can be any version.
+        let fork = *id == "n/fork";
+        assert_eq!(who("==1.0"), u64::from(fork), "{id}");
+        let claim = |c: &str| depends(&core, id, c, "runtime").0;
+        assert_eq!(claim("pypi:numpy@==2.0.2"), "supported", "{id}");
+        let none = if fork { "unverifiable" } else { "contradicted" };
+        assert_eq!(claim("pypi:numpy@==1.0"), none, "{id}");
+    }
+    // The requirement itself is met by the last one alone.
+    let core = core_on(&f, &f.graph, &["n/one"], Arm::Full);
+    let subject = json!({"coordinate": "pypi:numpy@==2.0.2", "via": "direct"});
+    let claim = json!({"kind": "depends_on", "repo": "n/one", "subject": subject});
+    let a = ask(&core, "verify_claims", json!({"claims": [claim]}));
+    assert_eq!(
+        a["ok"]["results"][0]["verdict"],
+        json!("contradicted"),
+        "{a}"
+    );
+}
+
+/// A requirements file is not what the lockfile beside it is for, so that the
+/// same requirement in both files can have two versions.
+#[test]
+fn a_requirement_in_two_files_has_the_version_of_each() {
+    let dir = fixture_dir();
+    let app = "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n";
+    let lock = "version = 1\n\n[[package]]\nname = \"left\"\nversion = \"1.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n";
+    let files = [
+        ("pyproject.toml", app),
+        ("uv.lock", lock),
+        ("requirements.txt", "left>=1\n"),
+    ];
+    let one = repo(&dir, "f/one", &files[..2]);
+    // Here only another package has the one of the lockfile, which is from git.
+    let compiled = "# This file was autogenerated by uv via the following command:\n#    uv pip compile requirements.in\nleft==1.0\n    # via -r requirements.in\n";
+    let git = lock.replace(
+        "registry = \"https://pypi.org/simple\"",
+        "git = \"https://h.invalid/f#a\"",
+    );
+    let pinned = [
+        ("pyproject.toml", "[project]\nname = \"app\"\n"),
+        ("uv.lock", git.as_str()),
+        ("requirements.txt", compiled),
+    ];
+    let two = repo(&dir, "f/two", &files);
+    let f = build(&dir, vec![one, two, repo(&dir, "f/git", &pinned)]);
+    let core = core_on(&f, &f.graph, &["f/git"], Arm::Full);
+    let (verdict, why) = depends(&core, "f/git", "pypi:left@==2.0", "all");
+    assert_eq!(
+        (verdict.as_str(), why.as_str()),
+        ("unverifiable", "fact_maybe")
+    );
+    for (id, want) in [("f/one", 0), ("f/two", 1)] {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let args = json!({"coordinate": "pypi:left", "version_range": "==2.0"});
+        let a = ask(&core, "lf_deps_dependents", args);
+        assert_eq!(rows(&a), want, "{id}: {a}");
+    }
+}
+
+/// Two requirements on one line, of which the first is on another line too: the
+/// second is not lost.
+#[test]
+fn a_second_bound_on_a_line_is_not_lost_beside_the_first_elsewhere() {
+    let dir = fixture_dir();
+    let app = "[project]\nname = \"app\"\ndependencies = [\n  \"left<2\",\n  \"left<2\", \"left>=3; sys_platform == 'win32'\",\n]\n";
+    // Between two rows of the package there is one of another.
+    let between = "left<2\nright==9.0\nleft<3\n";
+    let made = vec![
+        repo(&dir, "h/two", &[("pyproject.toml", app)]),
+        repo(&dir, "h/between", &[("requirements.txt", between)]),
+    ];
+    let f = build(&dir, made);
+    let core = core_on(&f, &f.graph, &["h/between"], Arm::Full);
+    for (range, want) in [("==9.0", 0), ("==2.0", 1)] {
+        let args = json!({"coordinate": "pypi:left", "version_range": range});
+        let a = ask(&core, "lf_deps_dependents", args);
+        assert_eq!(rows(&a), want, "{range}: {a}");
+    }
+    let core = core_on(&f, &f.graph, &["h/two"], Arm::Full);
+    assert_eq!(told(&core, "pypi:left", "declared"), ["<2", "<2", ">=3"]);
+    for (range, want) in [("<2", 1), ("==3.0", 1), ("==2.0", 0)] {
+        let args = json!({"coordinate": "pypi:left", "version_range": range});
+        let a = ask(&core, "lf_deps_dependents", args);
+        assert_eq!(rows(&a), want, "{range}: {a}");
+    }
+}
+
+/// Two build requirements for one package on one line, of which the second asks
+/// for an extra.
+#[test]
+fn an_extra_beside_the_bare_name_on_one_line_is_told() {
+    let dir = fixture_dir();
+    let app = |requires: &str| {
+        format!(
+            "[build-system]\nrequires = [{requires}]\n\n[project]\nname = \"app\"\nversion = \"1\"\n\n[dependency-groups]\ndev = [\"left\"]\n"
+        )
+    };
+    // The lockfile has each of these, and the guide says how many are looked
+    // for: one that is over is told.
+    let many: Vec<String> = (0..17).map(|i| format!("e{i:02}")).collect();
+    let long = "x".repeat(65);
+    let long_told = format!("left[{long}]");
+    let listed = many.iter().chain([&long]);
+    let listed: String = listed
+        .map(|e| format!("{e} = [{{ name = \"right\" }}]\n"))
+        .collect();
+    let lock = "version = 1\n\n[[package]]\nname = \"left\"\nversion = \"1.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n";
+    let with_extras = format!("{lock}\n[package.optional-dependencies]\n{listed}");
+    let cases = [
+        (
+            "q/after",
+            app("\"left\", \"left[toml]\""),
+            Some("left[toml]"),
+        ),
+        (
+            "q/before",
+            app("\"left[toml]\", \"left\""),
+            Some("left[toml]"),
+        ),
+        (
+            "q/two",
+            app("\"left[a]\", \"left[b]\""),
+            Some("left[a], left[b]"),
+        ),
+        ("q/none", app("\"left\", \"left\""), None),
+        (
+            "q/many",
+            app(&format!("\"left[{}]\"", many.join(","))),
+            Some("left[e16]"),
+        ),
+        (
+            "q/long",
+            app(&format!("\"left[{long}]\"")),
+            Some(&long_told),
+        ),
+    ];
+    let made = cases.iter().map(|(id, app, _)| {
+        let lock = match ["q/many", "q/long"].contains(id) {
+            true => with_extras.as_str(),
+            false => lock,
+        };
+        repo(&dir, id, &[("pyproject.toml", app), ("uv.lock", lock)])
+    });
+    let f = build(&dir, made.collect());
+    for (id, _, want) in &cases {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let args = json!({"coordinate": "pypi:deep", "include_transitive": true});
+        let a = ask(&core, "lf_deps_dependents", args);
+        let said = hint(&a, "build_requirements_not_read");
+        assert_eq!(said.is_some(), want.is_some(), "{id}: {a}");
+        assert_eq!(a["ok"]["complete"], json!(want.is_none()), "{id}: {a}");
+        if let (Some(said), Some(names)) = (said, want) {
+            assert!(said.contains(&format!("({names})")), "{id}: {said}");
+        }
+    }
+}
+
+/// No tool installs what is for versions of Python that the project leaves out.
+#[test]
+fn a_bound_for_other_versions_of_python_is_not_supported() {
+    let dir = fixture_dir();
+    let two = "\"left<2; python_version < '3.10'\", \"left>=2; python_version >= '3.10'\"";
+    let project = |python: &str, deps: &str| {
+        format!("[project]\nname = \"app\"\n{python}\ndependencies = [{deps}]\n")
+    };
+    let since = "requires-python = \">=3.11\"";
+    let poetry = "[tool.poetry]\nname = \"app\"\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\nleft = [{ version = \"<2\", python = \"<3.10\" }, { version = \">=2\", python = \">=3.10\" }]\n";
+    let markers = "[tool.poetry]\nname = \"app\"\n\n[tool.poetry.dependencies]\npython = \"^3.11\"\nleft = [{ version = \"<2\", markers = \"python_version < '3.10'\" }, { version = \">=2\", markers = \"python_version >= '3.10'\" }]\n";
+    let table = poetry.replace("python = \"^3.11\"\n", "");
+    let table = format!("[project]\nname = \"app\"\n{since}\n\n{table}");
+    let git = "git = \"https://h.invalid/w_left.git\"";
+    let place = poetry.replace("version = \"<2\"", git);
+    let list = "left<2; python_version < '3.10'\n    left>=2; python_version >= '3.10'";
+    let cfg = format!(
+        "[metadata]\nname = app\n\n[options]\npython_requires = >=3.11\ninstall_requires =\n    {list}\n"
+    );
+    let setup = format!(
+        "from setuptools import setup\nsetup(name=\"app\", python_requires=\">=3.11\", install_requires=[{two}])\n"
+    );
+    let cases: Vec<(&str, &str, String, bool)> = vec![
+        ("w/project", "pyproject.toml", project(since, two), true),
+        ("w/poetry", "pyproject.toml", poetry.into(), true),
+        ("w/markers", "pyproject.toml", markers.into(), true),
+        // The project says the versions of Python for the table too.
+        ("w/table", "pyproject.toml", table, true),
+        // The place is for older versions only.
+        ("w/place", "pyproject.toml", place, true),
+        ("w/cfg", "setup.cfg", cfg, true),
+        ("w/setup", "setup.py", setup, true),
+        // Both can be installed here.
+        ("w/any", "pyproject.toml", project("", two), false),
+        (
+            "w/older",
+            "pyproject.toml",
+            project("requires-python = \">=3.9\"", two),
+            false,
+        ),
+    ];
+    let mut made: Vec<_> = cases
+        .iter()
+        .map(|(id, path, text, _)| repo(&dir, id, &[(path, text)]))
+        .collect();
+    let only = project(since, "\"left<2; python_version < '3.10'\"");
+    made.push(repo(&dir, "w/only", &[("pyproject.toml", &only)]));
+    let url = "left @ git+https://h.invalid/w_left.git ; python_version < '3.10'";
+    let url = project(since, &format!("\"{url}\""));
+    made.push(repo(&dir, "w/url", &[("pyproject.toml", &url)]));
+    let locked = "version = 1\n\n[[package]]\nname = \"right\"\nversion = \"1.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n";
+    let with = project(since, "\"left<2; python_version < '3.10'\", \"right\"");
+    let files = [("pyproject.toml", with.as_str()), ("uv.lock", locked)];
+    made.push(repo(&dir, "w/locked", &files));
+    let build_only = format!(
+        "[build-system]\nrequires = [\"left<2; python_version < '3.10'\"]\n\n{}",
+        project(since, "")
+    );
+    made.push(repo(&dir, "w/build", &[("pyproject.toml", &build_only)]));
+    let lib = [("pyproject.toml", "[project]\nname = \"lib\"\n")];
+    made.push(repo(&dir, "w/left", &lib));
+    let f = build(&dir, made);
+    // No version of Python has the place.
+    let core = core_on(&f, &f.graph, &["w/place", "w/left"], Arm::Full);
+    assert!(dependents_of(&core, "w/left").is_empty());
+    for (id, .., out) in &cases {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let (verdict, why) = depends(&core, id, "pypi:left@<2", "all");
+        let want = if *out { "unverifiable" } else { "supported" };
+        assert_ne!(verdict == "supported", *out, "{id} {want}: {why}");
+        assert_eq!(depends(&core, id, "pypi:left@>=2", "all").0, "supported");
+        assert_eq!(depends(&core, id, "pypi:left", "all").0, "supported");
+        // Beside the other one it says nothing of the versions in use.
+        let direct = json!({"include_lock_only": false});
+        let (verdict, why) = in_range(&core, id, "pypi:left", ">=2", direct);
+        let every = if *out { "supported" } else { "contradicted" };
+        // A setup.cfg or a setup.py alone is not known in full.
+        assert_eq!(verdict, every, "{id}: {why}");
+        let args = json!({"coordinate": "pypi:left", "version_range": "==1.0"});
+        let a = ask(&core, "lf_deps_dependents", args);
+        assert_eq!(rows(&a), u64::from(!out), "{id}: {a}");
+        // The value that is shown is that of the other one.
+        let a = ask(
+            &core,
+            "lf_deps_dependents",
+            json!({"coordinate": "pypi:left"}),
+        );
+        let value = &a["ok"]["results"]["results"][0]["resolved"]["value"];
+        assert_eq!(value, &json!(if *out { ">=2" } else { "<2" }), "{id}: {a}");
+        let args = json!({"coordinate": "pypi:left", "range": ">=2", "include_lock_only": false});
+        let a = ask(&core, "lf_deps_resolved_versions", args);
+        assert!(reasons(&a).is_empty(), "{id}: {a}");
+    }
+    // Nothing else asks for it: no version is said, and no use of it.
+    for id in ["w/only", "w/url"] {
+        let core = core_on(&f, &f.graph, &[id, "w/left"], Arm::Full);
+        for c in ["pypi:left", "pypi:left@<2", "pypi:left@>=2"] {
+            assert_eq!(depends(&core, id, c, "all").0, "unverifiable", "{id} {c}");
+        }
+        assert!(dependents_of(&core, "w/left").is_empty(), "{id}");
+    }
+    let core = core_on(&f, &f.graph, &["w/only"], Arm::Full);
+    let args = json!({"coordinate": "pypi:left", "version_range": "==1.0"});
+    let a = ask(&core, "lf_deps_dependents", args);
+    assert_eq!(
+        a["ok"]["results"]["results"][0]["version_unknown"],
+        json!(true)
+    );
+    // A lockfile without it still lists every package.
+    let core = core_on(&f, &f.graph, &["w/locked"], Arm::Full);
+    let args = json!({"coordinate": "pypi:deep", "include_transitive": true});
+    let a = ask(&core, "lf_deps_dependents", args);
+    assert!(reasons(&a).is_empty(), "{a}");
+    // What builds the project can be another Python.
+    let core = core_on(&f, &f.graph, &["w/build"], Arm::Full);
+    assert_eq!(
+        depends(&core, "w/build", "pypi:left@<2", "build").0,
+        "supported"
+    );
+}
+
+/// A pyproject.toml that was not read has no say in a member of a workspace
+/// whose root is nearer; it has one where no root takes the project in.
+#[test]
+fn an_unread_file_above_the_root_of_a_workspace_is_not_told() {
+    let dir = fixture_dir();
+    let member = "[project]\nname = \"m\"\ndependencies = [\"left==1.0\"]\n";
+    let root = |members: &str| {
+        format!("[project]\nname = \"root\"\n\n[tool.uv.workspace]\nmembers = [\"{members}\"]\n")
+    };
+    let lock = "version = 1\n\n[[package]]\nname = \"left\"\nversion = \"1.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n";
+    const BROKEN: &str = "[tool.uv.sources\n";
+    let (takes, leaves) = (root("libs/*"), root("apps/*"));
+    let at = "sub/libs/a/pyproject.toml";
+    let cases = [
+        ("y/above", "pyproject.toml", &takes, true),
+        // It is between the two, or no member.
+        ("y/between", "sub/libs/pyproject.toml", &takes, false),
+        ("y/not-in", "pyproject.toml", &leaves, false),
+    ];
+    let made = cases.iter().map(|(id, broken, root, _)| {
+        let files = [
+            (*broken, BROKEN),
+            ("sub/pyproject.toml", root.as_str()),
+            (at, member),
+            ("sub/libs/a/uv.lock", lock),
+        ];
+        repo(&dir, id, &files)
+    });
+    let f = build(&dir, made.collect());
+    for (id, broken, _, settled) in &cases {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        for module in ["sub/libs/a", "sub/libs/a/", at] {
+            for indirect in [false, true] {
+                let args = json!({"repo": id, "module": module, "include_lock_only": indirect});
+                let a = ask(&core, "lf_deps_build_facts", args);
+                assert_eq!(reasons(&a).is_empty(), *settled, "{id} {module}: {a}");
+                let more = json!({"module": module, "include_lock_only": indirect});
+                let (verdict, why) = in_range(&core, id, "pypi:left", "==1.0", more);
+                let want = if *settled {
+                    "supported"
+                } else {
+                    "unverifiable"
+                };
+                assert_eq!(verdict, want, "{id} {module}: {why}");
+            }
+        }
+        // A question about the repository names the file all the same, and so
+        // does one about the folder it is in.
+        for args in [json!({"repo": id}), json!({"repo": id, "module": broken})] {
+            let a = ask(&core, "lf_deps_build_facts", args);
+            assert!(
+                hint(&a, "manifest_not_read").unwrap().contains(broken),
+                "{a}"
+            );
+        }
+    }
+}
+
+/// uv and Poetry have one version of a package in an environment: the place
+/// that one requirement names is that of the others too.
+#[test]
+fn a_place_of_one_requirement_is_told_at_the_others() {
+    let dir = fixture_dir();
+    let lib = LEFT_PROJECT.replace("left", "lib");
+    let git = "left @ git+https://h.invalid/t_left.git";
+    let deps = |list: &str, more: &str| {
+        format!("[project]\nname = \"app\"\ndependencies = [{list}]\n\n{more}\n")
+    };
+    let dev = "[dependency-groups]\ndev = [\"left>=2\"]";
+    let poetry = "[tool.poetry]\nname = \"app\"\n\n[tool.poetry.dependencies]\nleft = \"^1\"\n\n[tool.poetry.group.dev.dependencies]\nleft = { git = \"https://h.invalid/t_left.git\" }\n";
+    let workspace = "[tool.uv.workspace]\nmembers = [\"libs/*\"]\n";
+    let own = "[tool.uv.sources]\nleft = { git = \"https://h.invalid/t_left.git\" }\n";
+    let a = deps("\"left\"", own);
+    let b = deps("\"left>=2\"", "");
+    let root = deps("", workspace);
+    let one = |text: String| vec![("pyproject.toml", text)];
+    type Case<'t> = (&'t str, Vec<(&'t str, String)>, bool);
+    let cases: Vec<Case<'_>> = vec![
+        ("t/group", one(deps(&format!("\"{git}\""), dev)), true),
+        ("t/poetry", one(poetry.into()), true),
+        (
+            "t/members",
+            vec![
+                ("pyproject.toml", root),
+                ("libs/a/pyproject.toml", a.clone()),
+                ("libs/b/pyproject.toml", b.clone()),
+            ],
+            true,
+        ),
+        // These have nothing in common.
+        (
+            "t/apart",
+            vec![("a/pyproject.toml", a), ("b/pyproject.toml", b)],
+            false,
+        ),
+        (
+            "t/build",
+            one(format!(
+                "[build-system]\nrequires = [\"{git}\"]\n\n{}",
+                deps("\"left>=2\"", "")
+            )),
+            false,
+        ),
+    ];
+    let mut made = vec![repo(&dir, "t/left", &[("pyproject.toml", &lib)])];
+    for (id, files, _) in &cases {
+        let files: Vec<_> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        made.push(repo(&dir, id, &files));
+    }
+    let f = build(&dir, made);
+    for (id, _, shared) in &cases {
+        let core = core_on(&f, &f.graph, &[id, "t/left"], Arm::Full);
+        let c = match *id == "t/poetry" {
+            true => "pypi:left@>=1,<2",
+            false => "pypi:left@>=2",
+        };
+        let (verdict, why) = depends(&core, id, c, "all");
+        let want = if *shared { "unverifiable" } else { "supported" };
+        assert_eq!(verdict, want, "{id}: {why}");
+        // The edge leads to the repository of the place, whichever is first.
+        let a = ask(&core, "lf_deps_dependencies", json!({"repo": id}));
+        assert!(a.to_string().contains("t/left"), "{id}: {a}");
+        if *id != "t/build" {
+            assert_eq!(dependents_of(&core, "t/left"), [*id], "{id}");
+        }
+        if *id == "t/poetry" {
+            let place = "@ git+https://h.invalid/t_left.git";
+            let both = format!("^1 || {place}");
+            assert_eq!(told(&core, "pypi:left", "declared"), [place, &both]);
+        }
+    }
+}
+
+/// `override-dependencies` and `constraint-dependencies` of uv can name a place
+/// too, and a source counts before both.
+#[test]
+fn a_place_in_an_override_of_uv_is_told() {
+    let dir = fixture_dir();
+    let project = |uv: &str| {
+        format!(
+            "[project]\nname = \"app\"\nrequires-python = \">=3.11\"\ndependencies = [\"left>=1\"]\n\n[tool.uv]\n{uv}\n"
+        )
+    };
+    let at = "left @ git+https://h.invalid/u_left.git";
+    let other = "[tool.uv.sources]\nleft = { git = \"https://h.invalid/u_other.git\" }";
+    let index = "[tool.uv.sources]\nleft = { index = \"own\" }";
+    let texts = [
+        (
+            "u/override",
+            project(&format!("override-dependencies = [\"{at}\"]")),
+            vec!["u/left"],
+            ">=1 @ git+https://h.invalid/u_left.git",
+        ),
+        (
+            "u/some",
+            project(&format!(
+                "override-dependencies = [\"{at} ; sys_platform == 'linux'\"]"
+            )),
+            vec!["u/left"],
+            ">=1 @ git+https://h.invalid/u_left.git || >=1",
+        ),
+        (
+            "u/constraint",
+            project(&format!("constraint-dependencies = [\"{at}\"]")),
+            vec!["u/left"],
+            ">=1 @ git+https://h.invalid/u_left.git",
+        ),
+        (
+            "u/source",
+            project(&format!("override-dependencies = [\"{at}\"]\n{other}")),
+            vec!["u/other"],
+            ">=1 @ git+https://h.invalid/u_other.git",
+        ),
+        ("u/index", project(index), vec![], ">=1"),
+        // Of the two sources one is for no Python of the project.
+        (
+            "u/older",
+            project(
+                "[tool.uv.sources]\nleft = [{ git = \"https://h.invalid/u_left.git\", marker = \"python_version < '3.10'\" }, { git = \"https://h.invalid/u_other.git\", marker = \"python_version >= '3.10'\" }]",
+            ),
+            vec!["u/other"],
+            ">=1 @ git+https://h.invalid/u_other.git || >=1",
+        ),
+        // A build has an environment of its own, without the overrides.
+        (
+            "u/build",
+            format!(
+                "[build-system]\nrequires = [\"left>=1\"]\n\n[tool.uv]\noverride-dependencies = [\"{at}\"]\n"
+            ),
+            vec![],
+            ">=1",
+        ),
+        (
+            "u/url",
+            project("override-dependencies = [\"left<3\"]").replace("left>=1", at),
+            vec![],
+            "(none)",
+        ),
+        (
+            "u/bound",
+            project("override-dependencies = [\"left<3\"]"),
+            vec![],
+            ">=1",
+        ),
+    ];
+    // Under other names, so that only a place leads to one of the two.
+    let [first, second] = ["lib", "other"].map(|n| LEFT_PROJECT.replace("left", n));
+    let mut made = vec![
+        repo(&dir, "u/left", &[("pyproject.toml", &first)]),
+        repo(&dir, "u/other", &[("pyproject.toml", &second)]),
+    ];
+    made.extend(
+        texts
+            .iter()
+            .map(|(id, t, ..)| repo(&dir, id, &[("pyproject.toml", t)])),
+    );
+    // The root decides for its members, also over a source of theirs when the
+    // override has one there; and an override brings back what a marker left out.
+    let member = "[project]\nname = \"m\"\nrequires-python = \">=3.11\"\ndependencies = [\"left>=1; python_version < '3.10'\"]\n";
+    let root = |uv: &str| {
+        format!(
+            "{}\n[tool.uv.workspace]\nmembers = [\"libs/*\"]\n",
+            project(uv).replace("\"left>=1\"", "")
+        )
+    };
+    let own = format!("{member}\n[tool.uv.sources]\nleft = {{ path = \"../left\" }}\n");
+    let over = root(&format!("override-dependencies = [\"left\"]\n{other}"));
+    let gone = root(other);
+    // An override without a place takes the package from the registry.
+    let plain = root("override-dependencies = [\"left\"]");
+    let elsewhere = format!(
+        "{}\n[tool.uv.sources]\nleft = {{ git = \"https://h.invalid/u_left.git\" }}\n",
+        member.replace("; python_version < '3.10'", "")
+    );
+    let members = [
+        ("u/root", &over, member, vec!["u/other"]),
+        ("u/root-own", &over, own.as_str(), vec!["u/other"]),
+        ("u/root-none", &gone, member, vec![]),
+        ("u/root-plain", &plain, elsewhere.as_str(), vec![]),
+        ("u/root-same", &gone, elsewhere.as_str(), vec!["u/left"]),
+    ];
+    for (id, root, m, _) in &members {
+        let files = [
+            ("pyproject.toml", root.as_str()),
+            ("libs/m/pyproject.toml", m),
+        ];
+        made.push(repo(&dir, id, &files));
+    }
+    let f = build(&dir, made);
+    let wants = texts.iter().map(|(id, _, w, _)| (id, w));
+    for (id, want) in wants.chain(members.iter().map(|(id, .., w)| (id, w))) {
+        let core = core_on(&f, &f.graph, &[id, "u/left", "u/other"], Arm::Full);
+        for publisher in ["u/left", "u/other"] {
+            let found = dependents_of(&core, publisher);
+            assert_eq!(
+                !found.is_empty(),
+                want.contains(&publisher),
+                "{id} {publisher}"
+            );
+        }
+    }
+    for (id, _, _, said) in &texts {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let mut all = told(&core, "pypi:left", "declared");
+        all.dedup();
+        assert_eq!(all, [*said], "{id}");
+    }
+}
+
+/// A source of uv counts before the URL of the requirement itself; where it is
+/// for some platforms only, both are told.
+#[test]
+fn a_source_of_uv_counts_before_the_url_of_the_requirement() {
+    let dir = fixture_dir();
+    let app = |more: &str| {
+        format!(
+            "[project]\nname = \"app\"\ndependencies = [\"left @ git+https://h.invalid/k_left.git\"]\n\n[tool.uv.sources]\nleft = {{ git = \"https://h.invalid/k_other.git\"{more} }}\n"
+        )
+    };
+    let (all, some) = (app(""), app(", marker = \"sys_platform == 'linux'\""));
+    let [first, second] = ["lib", "other"].map(|n| LEFT_PROJECT.replace("left", n));
+    let f = build(
+        &dir,
+        vec![
+            repo(&dir, "k/left", &[("pyproject.toml", &first)]),
+            repo(&dir, "k/other", &[("pyproject.toml", &second)]),
+            repo(&dir, "k/all", &[("pyproject.toml", &all)]),
+            repo(&dir, "k/some", &[("pyproject.toml", &some)]),
+        ],
+    );
+    let core = core_on(&f, &f.graph, &["k/*"], Arm::Full);
+    assert_eq!(dependents_of(&core, "k/left"), ["k/some"]);
+    assert_eq!(dependents_of(&core, "k/other"), ["k/all", "k/some"]);
 }
