@@ -34,6 +34,13 @@
 //! under the lock only, so never beneath a builder that still writes: that
 //! one is reported at every try, and its files stay where they can be seen.
 //!
+//! No depth and no number of files left behind keeps this from ending: it goes
+//! down with few open directories and no recursion ([`Walk`]), and a stop ends
+//! it between two files. What it removed until then is gone; the rest has the
+//! lock beside it still, and the next start goes on with it, with the setting
+//! on or off. (One call is not cut short: to unlink a very large file, or to
+//! sync the directory, may take the system a while.)
+//!
 //! `restore`, and the index role with the setting off ([`remove_unused`]),
 //! remove all of it: nothing reads it then, it is derived from source code,
 //! and the graph can always be built again.
@@ -60,6 +67,26 @@
 //!
 //! In a marked directory only the names above are removed. Anything else is
 //! somebody's and stays, as does everything below a mount.
+//!
+//! # Where a builder writes
+//!
+//! All of the above goes by open directories, so that a folder that takes the
+//! place of `deps/` or `build/` is not touched. A builder that uses a library
+//! which wants a path cannot do so: SQLite makes a path absolute and resolves
+//! links by their text, so neither `/proc/self/fd/<n>/` (Linux only) nor a
+//! working directory helps. What helps on Linux and macOS alike is that the
+//! file is there before the library looks for it: [`BuildInput::new_file`]
+//! makes it through the open directory, under a name that is in no other folder,
+//! and the library opens it without the right to make one. If the path leads
+//! elsewhere by then, there is no such file, and the build fails with nothing
+//! written. Once it is open, a swap changes nothing: it is written through its
+//! descriptor, and published through the open directory.
+//!
+//! That holds only for a builder that keeps to it, and makes no second file by
+//! path: no journal, WAL or temporary file on disk. What stays open is a program
+//! of this user that reads the new name and puts a file of that name into the
+//! folder it swaps in: that file would be written to. Such a program can write
+//! to the file itself just as well.
 
 use std::cell::Cell;
 use std::ffi::{CStr, CString, OsStr};
@@ -132,8 +159,12 @@ pub struct BuildLimits {
 pub struct BuildInput<'a> {
     /// The manifest copy of the generation the build is for.
     pub manifest: &'a Manifest,
-    /// An empty directory for the builder alone, removed after the build.
+    /// An empty directory for the builder alone, removed after the build. By
+    /// the time it is used, the path may lead elsewhere: a file is made with
+    /// [`BuildInput::new_file`], or in `out`.
     pub out_dir: &'a Path,
+    /// The same directory, open.
+    pub out: &'a File,
     pub rule: &'a NameRule,
     pub limits: &'a BuildLimits,
     /// Set when the daemon stops: the builder returns soon after, with an
@@ -144,6 +175,26 @@ pub struct BuildInput<'a> {
     /// stdin): if the process outlives the daemon, no other build starts
     /// and nothing is removed beneath it.
     pub lock: &'a File,
+}
+
+impl BuildInput<'_> {
+    /// A new empty file in `out`, open, and its path, for a library that takes
+    /// only a path, as SQLite does. The library must open it as a file that is
+    /// there and never make one (`SQLITE_OPEN_READWRITE` without
+    /// `SQLITE_OPEN_CREATE`), once, before it writes, and must make no file
+    /// beside it (`journal_mode` and `temp_store` `MEMORY`). See "Where a
+    /// builder writes" in the [module's documentation](self).
+    pub fn new_file(&self) -> Result<(File, PathBuf)> {
+        let of = look_in(self.out, self.out_dir)?.id.1;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        // A name that no other folder has, by the inode and the time.
+        let name = format!("out-{of:x}-{:x}", now.unwrap_or_default().as_nanos());
+        let new = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+        let p = self.out_dir.join(&name);
+        let f = open_at(self.out, &CString::new(name)?, new)
+            .with_context(|| format!("creating {}", p.display()))?;
+        Ok((f, p))
+    }
 }
 
 /// Reads the repositories of a manifest and writes a graph.
@@ -347,6 +398,8 @@ struct Look {
     /// How many names it has.
     names: u64,
     len: u64,
+    /// Its bytes on disk, in units of 512.
+    blocks: u64,
 }
 
 impl From<std::fs::Metadata> for Look {
@@ -358,6 +411,7 @@ impl From<std::fs::Metadata> for Look {
             uid: m.uid(),
             names: m.nlink(),
             len: m.len(),
+            blocks: m.blocks(),
         }
     }
 }
@@ -762,12 +816,26 @@ const NO_ATIME: c_int = 0;
 /// Names in the open directory `dir`: none if it is empty, and no more than
 /// `most`. An error is never taken for the end of the list.
 fn names_in(dir: &File, most: usize, flags: c_int) -> std::io::Result<Vec<CString>> {
-    // Opened again: the list has a position of its own.
-    let list = open_at(dir, c".", DIRECTORY | flags)?;
-    sys("list", c".", || read_names(list, most))
+    list_in(dir, most, flags, &AtomicBool::new(false))
 }
 
-fn read_names(list: File, most: usize) -> std::io::Result<Vec<CString>> {
+/// All names in the open directory `dir`; an error once `stop` is set.
+fn all_names_in(dir: &File, stop: &AtomicBool) -> std::io::Result<Vec<CString>> {
+    list_in(dir, usize::MAX, 0, stop)
+}
+
+fn list_in(
+    dir: &File,
+    most: usize,
+    flags: c_int,
+    stop: &AtomicBool,
+) -> std::io::Result<Vec<CString>> {
+    // Opened again: the list has a position of its own.
+    let list = open_at(dir, c".", DIRECTORY | flags)?;
+    sys("list", c".", || read_names(list, most, stop))
+}
+
+fn read_names(list: File, most: usize, stop: &AtomicBool) -> std::io::Result<Vec<CString>> {
     let mut names = Vec::new();
     // SAFETY: the stream owns the descriptor that `into_raw_fd` gives up, or
     // it is closed here; it is used by this thread alone and closed once. An
@@ -784,6 +852,10 @@ fn read_names(list: File, most: usize) -> std::io::Result<Vec<CString>> {
         }
         let mut end = Ok(());
         while names.len() < most {
+            if stop.load(Ordering::SeqCst) {
+                end = Err(std::io::Error::other("stopped"));
+                break;
+            }
             #[cfg(target_os = "linux")]
             let errno = libc::__errno_location();
             #[cfg(not(target_os = "linux"))]
@@ -840,6 +912,7 @@ fn look_at(dir: &File, name: &CStr) -> std::io::Result<Look> {
         uid: st.st_uid,
         names: st.st_nlink as u64,
         len: st.st_size as u64,
+        blocks: st.st_blocks as u64,
     })
 }
 
@@ -915,46 +988,240 @@ fn open_dir(p: &Path) -> std::io::Result<File> {
     sys("open", p, || o.open(p))
 }
 
+/// How many of the deepest folders of a [`Walk`] are open.
+const OPEN_LAST: usize = 8;
+/// How many more are, at most: places to start from on the way back up.
+const OPEN_HALVES: usize = 16;
+
+/// A way down through the folders below an open directory and up again, with no
+/// recursion and at most [`OPEN_LAST`] + [`OPEN_HALVES`] of them open, however
+/// deep it goes.
+///
+/// It never goes by a path, nor by `..`: that leads to wherever a folder was
+/// moved. A folder that was closed on the way down is opened again from one
+/// above it that is still open (`top` always is), name by name, no link
+/// followed; and each must be the same as before, or it is not gone into. So
+/// what a folder is swapped for is never entered in its place.
+struct Walk<'a> {
+    top: &'a File,
+    /// Where the deepest folder is, for errors only.
+    at: PathBuf,
+    levels: Vec<Level>,
+    stop: &'a AtomicBool,
+}
+
+/// One folder on the way.
+struct Level {
+    /// In the folder above.
+    name: CString,
+    /// [`Look::id`]
+    id: (u64, u64),
+    dir: Option<File>,
+    /// The names in it that are still to be seen.
+    rest: std::vec::IntoIter<CString>,
+    /// Something in it could not be done.
+    failed: bool,
+}
+
+impl<'a> Walk<'a> {
+    /// From the open directory `top`, which is at `at`.
+    fn new(top: &'a File, at: &Path, stop: &'a AtomicBool) -> Walk<'a> {
+        Walk {
+            top,
+            at: at.to_path_buf(),
+            levels: Vec::new(),
+            stop,
+        }
+    }
+
+    fn path_of(&self, name: &CStr) -> PathBuf {
+        self.at.join(OsStr::from_bytes(name.to_bytes()))
+    }
+
+    /// The deepest folder, open. If it cannot be opened again, the walk is back
+    /// in the last folder above that can, and the rest below that is left out.
+    fn dir(&mut self) -> Result<&File> {
+        let Some(last) = self.levels.len().checked_sub(1) else {
+            return Ok(self.top);
+        };
+        if self.levels[last].dir.is_none() {
+            self.open_again(last)?;
+        }
+        self.levels[last].dir.as_ref().context("not open")
+    }
+
+    /// Open the folder `last` again. The one halfway stays open too: then the
+    /// way back up from a depth of n opens about n log n folders, not n². With
+    /// too many of those, of ways down that were left since, it starts anew.
+    fn open_again(&mut self, last: usize) -> Result<()> {
+        if self.levels.iter().filter(|l| l.dir.is_some()).count() >= OPEN_HALVES {
+            self.levels.iter_mut().for_each(|l| l.dir = None);
+        }
+        let above = self.levels[..last].iter().rposition(|l| l.dir.is_some());
+        let first = above.map_or(0, |i| i + 1);
+        let half = first + (last - first) / 2;
+        for i in first..=last {
+            match self.open_level(i) {
+                Ok(d) => self.levels[i].dir = Some(d),
+                Err(e) => {
+                    let name = self.levels[i].name.clone();
+                    for _ in self.levels.drain(i..) {
+                        self.at.pop();
+                    }
+                    let p = self.path_of(&name);
+                    return Err(e).with_context(|| format!("opening {} again", p.display()));
+                }
+            }
+            if let Some(out) = i.checked_sub(OPEN_LAST)
+                && out >= first
+                && out != half
+            {
+                self.levels[out].dir = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn open_level(&self, i: usize) -> Result<File> {
+        go_on(self.stop)?;
+        let above = match i.checked_sub(1) {
+            Some(i) => self.levels[i].dir.as_ref().context("not open")?,
+            None => self.top,
+        };
+        let l = &self.levels[i];
+        let d = open_at(above, &l.name, DIRECTORY)?;
+        ensure!(
+            look_in(&d, l.name.as_c_str())?.id == l.id,
+            "it was replaced meanwhile"
+        );
+        Ok(d)
+    }
+
+    /// Go into the folder `name` of the deepest one, open as `dir`.
+    fn enter(&mut self, name: CString, dir: File) -> Result<()> {
+        let at = || format!("listing {}", self.path_of(&name).display());
+        let id = look_in(&dir, name.as_c_str()).with_context(at)?.id;
+        let rest = all_names_in(&dir, self.stop).with_context(at)?.into_iter();
+        self.at.push(OsStr::from_bytes(name.to_bytes()));
+        self.levels.push(Level {
+            name,
+            id,
+            dir: Some(dir),
+            rest,
+            failed: false,
+        });
+        if let Some(out) = self.levels.len().checked_sub(1 + OPEN_LAST) {
+            self.levels[out].dir = None;
+        }
+        Ok(())
+    }
+
+    /// The next name in the deepest folder.
+    fn next(&mut self) -> Option<CString> {
+        self.levels.last_mut()?.rest.next()
+    }
+
+    /// Go back up from the deepest folder: its name, and whether all in it could
+    /// be done. `None` at the top.
+    fn leave(&mut self) -> Option<(CString, bool)> {
+        let l = self.levels.pop()?;
+        self.at.pop();
+        Some((l.name, !l.failed))
+    }
+
+    /// Something in the deepest folder could not be done.
+    fn fail(&mut self) {
+        if let Some(l) = self.levels.last_mut() {
+            l.failed = true;
+        }
+    }
+}
+
+/// An error once `stop` is set.
+fn go_on(stop: &AtomicBool) -> Result<()> {
+    ensure!(
+        !stop.load(Ordering::SeqCst),
+        "lanternfish stops: the next start goes on with it"
+    );
+    Ok(())
+}
+
 /// Remove `p`, an entry of the open directory `dir`, whatever it is; a link
 /// itself, never what it names, and nothing below a mount point. Goes on
 /// past what cannot be removed and gives the first error. Nothing there is
-/// fine.
+/// fine. A `stop` ends it before the next entry: what is gone by then is gone,
+/// and the next removal takes the rest.
 ///
 /// Every list and every removal is relative to an open directory, so a
-/// directory swapped for another or for a link meanwhile leads nowhere else.
-fn remove_at(dir: &File, p: &Path) -> Result<()> {
-    step("remove", p);
-    let name = last_name(p)?;
-    let rmdir = || unlink_at(dir, &name, libc::AT_REMOVEDIR);
-    let mut r = match unlink_at(dir, &name, 0) {
+/// directory swapped for another or for a link meanwhile leads nowhere else
+/// ([`Walk`]).
+fn remove_at(dir: &File, p: &Path, stop: &AtomicBool) -> Result<()> {
+    let mut walk = Walk::new(dir, p.parent().unwrap_or(p), stop);
+    let mut start = Some(last_name(p)?);
+    let mut first = Ok(());
+    loop {
+        go_on(stop)?;
+        let done = match start.take().or_else(|| walk.next()) {
+            Some(name) => remove_or_enter(&mut walk, name),
+            None => match walk.leave() {
+                Some((name, true)) => remove_emptied(&mut walk, &name),
+                // Told already; it keeps the folder above, too.
+                Some((_, false)) => {
+                    walk.fail();
+                    Ok(())
+                }
+                None => return first,
+            },
+        };
+        if done.is_err() {
+            walk.fail();
+            first = first.and(done);
+        }
+    }
+}
+
+/// Remove `name` from the deepest folder of `walk`, or go into it if it is a
+/// directory with something in it.
+fn remove_or_enter(walk: &mut Walk<'_>, name: CString) -> Result<()> {
+    step("remove", Path::new(OsStr::from_bytes(name.to_bytes())));
+    let dir = walk.dir()?;
+    let r = match unlink_at(dir, &name, 0) {
         // How Linux and macOS refuse a directory.
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EISDIR | libc::EPERM)) => match rmdir() {
-            Err(d) if d.kind() == ErrorKind::NotADirectory => Err(e),
-            r => r,
-        },
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EISDIR | libc::EPERM)) => {
+            match unlink_at(dir, &name, libc::AT_REMOVEDIR) {
+                Err(d) if d.kind() == ErrorKind::NotADirectory => Err(e),
+                r => r,
+            }
+        }
         r => r,
     };
-    if r.as_ref()
+    if !r
+        .as_ref()
         .is_err_and(|e| e.kind() == ErrorKind::DirectoryNotEmpty)
     {
-        private_at(dir, &name);
-        let sub =
-            open_at(dir, &name, DIRECTORY).with_context(|| format!("opening {}", p.display()))?;
-        let names = names_in(&sub, usize::MAX, 0);
-        let mut below = Ok(());
-        for n in names.with_context(|| format!("listing {}", p.display()))? {
-            below = below.and(remove_at(&sub, &p.join(OsStr::from_bytes(n.to_bytes()))));
-        }
-        below?;
-        r = rmdir();
+        return removed(r, || walk.path_of(&name));
     }
+    private_at(dir, &name);
+    let sub = open_at(dir, &name, DIRECTORY)
+        .with_context(|| format!("opening {}", walk.path_of(&name).display()))?;
+    walk.enter(name, sub)
+}
+
+/// Remove the directory `name`, which [`Walk::leave`] left empty.
+fn remove_emptied(walk: &mut Walk<'_>, name: &CStr) -> Result<()> {
+    let r = unlink_at(walk.dir()?, name, libc::AT_REMOVEDIR);
+    removed(r, || walk.path_of(name))
+}
+
+/// What the removal `r` of `p` says.
+fn removed(r: std::io::Result<()>, p: impl Fn() -> PathBuf) -> Result<()> {
     match r {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         // The kernel says so of a mount point before it looks into it.
         Err(e) if e.kind() == ErrorKind::ResourceBusy => {
-            Err(e).with_context(|| format!("{} is a mount point: unmount it", p.display()))
+            Err(e).with_context(|| format!("{} is a mount point: unmount it", p().display()))
         }
-        r => r.with_context(|| format!("removing {}", p.display())),
+        r => r.with_context(|| format!("removing {}", p().display())),
     }
 }
 
@@ -1000,14 +1267,20 @@ fn no_scratch(name: &str) -> bool {
 
 /// Remove what the program makes in `dir`, which is `held`, less what `stays`;
 /// one error names all that could not be removed. Gives the names of what is
-/// not the program's.
-fn clear(held: &Held, dir: &Path, stays: &dyn Fn(&str) -> bool) -> Result<Vec<String>> {
+/// not the program's. An error once `stop` is set ([`remove_at`]).
+fn clear(
+    held: &Held,
+    dir: &Path,
+    stays: &dyn Fn(&str) -> bool,
+    stop: &AtomicBool,
+) -> Result<Vec<String>> {
     let (ours, others) = entries(&held.dir, dir, stays)?;
-    let failed: Vec<String> = ours
-        .iter()
-        .filter_map(|p| remove_at(&held.dir, p).err())
-        .map(|e| format!("{e:#}"))
-        .collect();
+    let mut failed = Vec::new();
+    for p in &ours {
+        let done = remove_at(&held.dir, p, stop);
+        go_on(stop)?;
+        failed.extend(done.err().map(|e| format!("{e:#}")));
+    }
     ensure!(failed.is_empty(), "{}", failed.join("; "));
     Ok(others)
 }
@@ -1055,7 +1328,8 @@ pub(crate) fn is_left(dir: &Path) -> bool {
 /// Remove `dir` (`data_dir/deps`) durably, if it carries the program's
 /// mark: what the program makes in it, the mark, and then the directory.
 /// What else is in it stays and is named in the log; a mount point stays,
-/// empty. Refused while a builder holds the lock.
+/// empty. Refused while a builder holds the lock. A `stop` ends it between two
+/// entries; the mark is there then, by which the next start goes on.
 pub(crate) fn remove_dir(dir: &Path, stop: &AtomicBool) -> Result<()> {
     let Some(data) =
         data_dir(dir).with_context(|| format!("opening the parent of {}", dir.display()))?
@@ -1069,7 +1343,7 @@ pub(crate) fn remove_dir(dir: &Path, stop: &AtomicBool) -> Result<()> {
     };
     private(&held.dir, dir)?;
     end_mark(&held, dir, euid, stop)?;
-    let others = clear(&held, dir, &kept(None))?;
+    let others = clear(&held, dir, &kept(None), stop)?;
     log_others(dir, &others);
     // Only then may the mark go.
     sync_open(&held.dir, dir)?;
@@ -1088,7 +1362,8 @@ pub(crate) fn remove_dir(dir: &Path, stop: &AtomicBool) -> Result<()> {
         }
     };
     if !moved {
-        remove_at(&held.dir, &lock)?;
+        // All else is gone: a stop does not leave this one file.
+        remove_at(&held.dir, &lock, &AtomicBool::new(false))?;
     }
     sync_open(&held.dir, dir)?;
     match moved {
@@ -1160,11 +1435,12 @@ fn remove_empty(data: &File, dir: &Path, held: Option<&Held>) -> Result<()> {
 /// a build, of another process too, whose sync failed, and after a power loss
 /// the one before it would be back and name the older graph. What is no graph
 /// goes first, for the sync may fail for want of the room it takes.
-fn sweep(held: &Held, dir: &Path, cur: Option<&Current>) -> Result<Vec<String>> {
+fn sweep(held: &Held, dir: &Path, cur: Option<&Current>, stop: &AtomicBool) -> Result<Vec<String>> {
     // What fails here is tried again below, and told there.
-    let _ = clear(held, dir, &no_scratch);
+    let _ = clear(held, dir, &no_scratch, stop);
+    go_on(stop)?;
     sync_open(&held.dir, dir)?;
-    clear(held, dir, &kept(cur))
+    clear(held, dir, &kept(cur), stop)
 }
 
 /// The bytes that the next `run` of the index role frees on the file system
@@ -1173,53 +1449,67 @@ fn sweep(held: &Held, dir: &Path, cur: Option<&Current>) -> Result<Vec<String>> 
 /// that somebody still has open comes back later, so this is an upper bound.
 pub fn bytes_run_removes(cfg: &Config) -> Result<u64> {
     let (dir, euid) = (cfg.deps_dir(), Ids::current().euid);
-    let meta = std::fs::symlink_metadata(&dir)?;
     let index = std::fs::metadata(cfg.index_dir())?;
-    if meta.dev() != index.dev() {
-        return Ok(0);
-    }
+    let never = AtomicBool::new(false);
     // Refused while a builder writes: nothing goes beneath it.
-    let Some(held) = take(open_dir(&dir), &dir, euid, &AtomicBool::new(false))? else {
+    let Some(held) = take(open_dir(&dir), &dir, euid, &never)? else {
         return Ok(0);
     };
+    if look_in(&held.dir, dir.as_path())?.id.0 != index.dev() {
+        return Ok(0);
+    }
     let cur = match cfg.deps.enabled {
         true => current_in(&held.dir, &dir)?,
         false => None,
     };
     let keep = kept(cur.as_ref());
-    let mount = mount_id(&dir)?;
-    let ours = entries(&held.dir, &dir, &keep)?.0;
-    let bytes = ours.iter().map(|p| tree_bytes(p, euid, &mount));
-    Ok(bytes.map(|b| b.unwrap_or(0)).sum())
-}
-
-/// The bytes on disk that go with `p`: of files with one name, in
-/// directories this user owns, all of it on the mount `mount`.
-fn tree_bytes(p: &Path, euid: u32, mount: &str) -> Result<u64> {
-    let m = std::fs::symlink_metadata(p)?;
-    let file = m.is_file() && m.nlink() == 1;
-    if !(file || m.is_dir() && m.uid() == euid) || mount_id(p)? != mount {
-        return Ok(0);
-    }
+    let mount = mount_of(&held.dir)?;
     let mut sum = 0;
-    if file {
-        sum = m.blocks() * 512;
-    } else {
-        for e in std::fs::read_dir(p)? {
-            sum += tree_bytes(&e?.path(), euid, mount).unwrap_or(0);
-        }
+    for p in entries(&held.dir, &dir, &keep)?.0 {
+        sum += tree_bytes(&held.dir, &p, euid, &mount).unwrap_or(0);
     }
     Ok(sum)
 }
 
-/// What tells the mount of the file or directory `p` from others: its file
+/// The bytes on disk that go with `p`, an entry of the open directory `dir`: of
+/// files with one name, in directories this user owns, all of it on the mount
+/// `mount`. What cannot be opened counts nothing. An error if a folder is
+/// replaced meanwhile: then nobody knows what goes.
+fn tree_bytes(dir: &File, p: &Path, euid: u32, mount: &str) -> Result<u64> {
+    let never = AtomicBool::new(false);
+    let mut walk = Walk::new(dir, p.parent().unwrap_or(p), &never);
+    let mut start = Some(last_name(p)?);
+    let mut sum = 0;
+    loop {
+        let Some(name) = start.take().or_else(|| walk.next()) else {
+            if walk.leave().is_none() {
+                return Ok(sum);
+            }
+            continue;
+        };
+        let goes = |l: &Look| l.is_file && l.names == 1 || l.is_dir && l.uid == euid;
+        let dir = walk.dir()?;
+        let open = || open_at(dir, &name, libc::O_RDONLY);
+        let Ok(Some(f)) = open_if(look_at(dir, &name), name.as_c_str(), goes, open) else {
+            continue;
+        };
+        if mount_of(&f).ok().as_deref() != Some(mount) {
+            continue;
+        }
+        match look_in(&f, name.as_c_str()) {
+            Ok(l) if l.is_file => sum += l.blocks * 512,
+            Ok(_) => {
+                let _ = walk.enter(name, f);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// What tells the mount of the open file or directory `f` from others: its file
 /// system and, on Linux, the mount itself (one file system may be mounted
 /// twice).
-fn mount_id(p: &Path) -> Result<String> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(p)?;
+fn mount_of(f: &File) -> Result<String> {
     let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd()));
     let info = info.unwrap_or_default();
     let id = info.lines().find(|l| l.starts_with("mnt_id:"));
@@ -1585,14 +1875,14 @@ impl Host {
         }
         let held = take_or_make(dir, Ids::current().euid, stop)?;
         let mut cur = current_in(&held.dir, dir)?;
-        let others = sweep(&held, dir, cur.as_ref())?;
+        let others = sweep(&held, dir, cur.as_ref(), stop)?;
         if !self.checked.load(Ordering::SeqCst) {
             log_others(dir, &others);
             if let Some(c) = &cur
                 && !self.intact(&held, c, stop)?
             {
                 log::event(LogLevel::Error, "index", "deps_graph_damaged", &[]);
-                sweep(&held, dir, None)?;
+                sweep(&held, dir, None, stop)?;
                 cur = None;
             }
             self.checked.store(true, Ordering::SeqCst);
@@ -1631,6 +1921,7 @@ impl Host {
         let clear = Clear {
             held: &held,
             dir,
+            stop,
             unsure: Cell::new(false),
         };
         let out = dir.join(OUT_DIR);
@@ -1653,6 +1944,7 @@ impl Host {
         let built = self.builder.build(&BuildInput {
             manifest: &manifest,
             out_dir: &out,
+            out: &out_dir,
             rule: &self.rule,
             limits: &self.limits,
             stop,
@@ -1676,19 +1968,23 @@ impl Host {
 struct Clear<'a> {
     held: &'a Held,
     dir: &'a Path,
+    /// Then the next start removes them.
+    stop: &'a AtomicBool,
     /// See [`publish`]: then no graph goes until a later wake-up has synced.
     unsure: Cell<bool>,
 }
 
 impl Drop for Clear<'_> {
     fn drop(&mut self) {
-        let Clear { held, dir, unsure } = self;
-        let done = match unsure.get() {
-            true => clear(held, dir, &no_scratch),
+        let (held, dir, stop) = (self.held, self.dir, self.stop);
+        let done = match self.unsure.get() {
+            true => clear(held, dir, &no_scratch, stop),
             // Without knowing which graph is in use, none goes.
-            false => current_in(&held.dir, dir).and_then(|c| sweep(held, dir, c.as_ref())),
+            false => current_in(&held.dir, dir).and_then(|c| sweep(held, dir, c.as_ref(), stop)),
         };
-        if let Err(e) = done {
+        if let Err(e) = done
+            && !stop.load(Ordering::SeqCst)
+        {
             log_not_removed(&e);
         }
     }
@@ -1878,6 +2174,10 @@ pub fn remove_unused(dir: &Path, timing: &Timing, signal: &Signal) {
         let Err(e) = remove_dir(dir, &signal.stop) else {
             return;
         };
+        // Not a failure: the next start goes on with it.
+        if signal.stop.load(Ordering::SeqCst) {
+            return;
+        }
         log_not_removed(&e);
         failures = failures.saturating_add(1);
         signal.published();
@@ -2746,8 +3046,9 @@ mod tests {
         std::fs::write(dir.join("build/out"), vec![1; 1 << 20]).unwrap();
         let sparse = File::create(dir.join("build/sparse")).unwrap();
         sparse.set_len(1 << 30).unwrap();
-        let mount = mount_id(dir).unwrap();
-        let bytes = |euid| tree_bytes(&dir.join("build"), euid, &mount).unwrap() >> 20;
+        let open = open_dir(dir).unwrap();
+        let mount = mount_of(&open).unwrap();
+        let bytes = |euid| tree_bytes(&open, &dir.join("build"), euid, &mount).unwrap() >> 20;
         assert_eq!(bytes(euid), 1);
         assert_eq!(bytes(euid + 1), 0);
     }
@@ -4842,6 +5143,8 @@ mod tests {
         for f in ["CURRENT.tmp", "graph-7.db", "build/more/x"] {
             std::fs::write(dir.join(f), "left").unwrap();
         }
+        // Deeper than there are folders open at a time.
+        std::fs::create_dir_all(folder(&dir.join("build"), OPEN_LAST + 2)).unwrap();
         let _ = std::fs::hard_link(dir.join(LOCK_FILE), dir.join(MARK_TMP));
     }
 
@@ -5101,5 +5404,365 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- the way down through what a build left
+
+    /// The folder `depth` levels below `top`.
+    fn folder(top: &Path, depth: usize) -> PathBuf {
+        (0..depth).fold(top.to_path_buf(), |p, _| p.join("d"))
+    }
+
+    /// `build/` of `dir`, which gets the mark: `depth` folders one in the other,
+    /// each with files on both sides of the next one's name.
+    fn deep(dir: &Path, depth: usize) {
+        std::fs::create_dir_all(folder(&dir.join("build"), depth)).unwrap();
+        for n in 0..=depth {
+            for f in ["a", "x"] {
+                std::fs::write(folder(&dir.join("build"), n).join(f), "left").unwrap();
+            }
+        }
+        mark(dir);
+    }
+
+    /// `f` with only `free` more descriptors to open, on a thread with a stack of
+    /// 256 KiB. The limit is one of the whole process ([`alone`]).
+    fn confined<T: Send + 'static>(free: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let run = move || {
+            // SAFETY: both calls only read or write `limit`.
+            #[allow(unsafe_code)]
+            unsafe {
+                let mut limit = std::mem::zeroed::<libc::rlimit>();
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+                limit.rlim_cur = 128;
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+            }
+            let mut all = Vec::new();
+            while let Ok(f) = File::open("/dev/null") {
+                all.push(f);
+            }
+            all.truncate(all.len() - free);
+            f()
+        };
+        let small = std::thread::Builder::new().stack_size(256 << 10);
+        small.spawn(run).unwrap().join().unwrap()
+    }
+
+    /// However deep the folders are that a build left, they are counted and
+    /// removed with a small stack and a fixed number of descriptors.
+    #[test]
+    fn no_depth_keeps_the_rest_of_a_build() {
+        if !alone("no_depth_keeps_the_rest_of_a_build") {
+            return;
+        }
+        // On macOS the time of one `mkdirat` or `unlinkat` grows with the depth:
+        // 3,000 folders take a minute to make and remove, and 12,000 more than half an hour.
+        const DEPTH: usize = if cfg!(target_os = "macos") {
+            1_200
+        } else {
+            12_000
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = host_config(tmp.path());
+        let dir = cfg.deps_dir();
+        std::fs::create_dir_all(cfg.index_dir()).unwrap();
+        let chain = |comb: bool| {
+            drop(make(&dir).unwrap());
+            let mut at = make_dir_at(&open_dir(&dir).unwrap(), c"build").unwrap();
+            for n in 0..DEPTH {
+                if n % (DEPTH / 12) == 0 {
+                    let new = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+                    let mut f = open_at(&at, c"file", new).unwrap();
+                    f.write_all(&[1; 64 << 10]).unwrap();
+                }
+                if comb && n % (DEPTH / 6) == 0 {
+                    // A side way, longer than what stays open.
+                    let mut side = make_dir_at(&at, c"side").unwrap();
+                    for _ in 0..3 * OPEN_LAST {
+                        side = make_dir_at(&side, c"d").unwrap();
+                    }
+                }
+                at = make_dir_at(&at, c"d").unwrap();
+            }
+        };
+        // The walk's own, and: `deps/`, its lock, `data_dir`, the folder that is
+        // opened, its list, the mount.
+        let free = OPEN_LAST + OPEN_HALVES + 6;
+        chain(true);
+        let c = cfg.clone();
+        let (bytes, out, took) = confined(free, move || {
+            let started = Instant::now();
+            let bytes = bytes_run_removes(&c).unwrap();
+            let out = wake(&builds(&c));
+            (bytes, out, started.elapsed())
+        });
+        eprintln!("{DEPTH} folders: {took:?}");
+        assert!(bytes >= 12 * (64 << 10), "{bytes}");
+        assert_eq!(out, Outcome::NoGeneration);
+        assert_eq!(names(&dir), [LOCK_FILE]);
+        chain(false);
+        let d = dir.clone();
+        confined(free, move || remove_dir(&d).unwrap());
+        assert!(!dir.exists());
+    }
+
+    /// A stop at any call of a clean-up ends it after a few more, however much
+    /// there is left; the mark stays beside what is left, and the next start
+    /// removes it, with the setting on or off.
+    #[test]
+    fn a_stop_ends_a_clean_up_and_the_next_start_finishes_it() {
+        const FILES: usize = 120;
+        /// A removal has this many calls after the last entry, a wake-up less.
+        const FEW: usize = 24;
+        type Act = fn(&Config, &AtomicBool) -> bool;
+        let acts: [(&str, Act); 2] = [
+            ("a removal", |cfg, stop| {
+                super::remove_dir(&cfg.deps_dir(), stop).is_err()
+            }),
+            ("a wake-up", |cfg, stop| {
+                let out = builds(cfg).run_once(&Mutex::default(), stop);
+                assert!(matches!(out, Outcome::Stopped | Outcome::NoGeneration));
+                out == Outcome::Stopped
+            }),
+        ];
+        for (what, act) in acts {
+            let mut stopped = 0;
+            for n in 0.. {
+                let tmp = tempfile::tempdir().unwrap();
+                let cfg = host_config(tmp.path());
+                let dir = cfg.deps_dir();
+                deep(&dir, OPEN_LAST + 2);
+                for f in 0..FILES {
+                    std::fs::write(dir.join(format!("build/f{f}")), "").unwrap();
+                }
+                let stop = std::sync::Arc::new(AtomicBool::new(false));
+                let calls = std::rc::Rc::new(Cell::new(0));
+                let (s, c) = (stop.clone(), calls.clone());
+                let hook = on_call(move |_, moment| {
+                    if moment == Moment::Before {
+                        s.fetch_or(c.get() == n, Ordering::SeqCst);
+                        c.set(c.get() + 1);
+                    }
+                    None
+                });
+                let ended = act(&cfg, &stop);
+                drop(hook);
+                if calls.get() <= n {
+                    assert!(!ended && n > FILES + FEW, "{what}: {n}");
+                    break;
+                }
+                stopped += usize::from(ended);
+                let more = calls.get() - n;
+                assert!(more <= FEW, "{what}, call {n}: {more} more");
+                let left = names(&dir);
+                assert!(
+                    left.is_empty() || left.iter().any(|f| f == LOCK_FILE),
+                    "{what}, call {n}: no mark beside {left:?}"
+                );
+                // The next start.
+                if n % 2 == 0 {
+                    assert_eq!(wake(&builds(&cfg)), Outcome::NoGeneration);
+                    assert_eq!(names(&dir), [LOCK_FILE], "{what}, call {n}");
+                } else {
+                    remove_dir(&dir).unwrap();
+                    assert!(names(tmp.path()).is_empty(), "{what}, call {n}");
+                }
+            }
+            assert!(stopped > FILES, "{what}: {stopped}");
+        }
+    }
+
+    /// A long list is not read to its end after a stop.
+    #[test]
+    fn a_stop_ends_a_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("x"), "").unwrap();
+        let dir = open_dir(tmp.path()).unwrap();
+        assert_eq!(all_names_in(&dir, &GO_ON).unwrap().len(), 1);
+        assert!(all_names_in(&dir, &AtomicBool::new(true)).is_err());
+    }
+
+    /// A removal that is killed at any call, not only at a step, leaves the mark
+    /// beside what is left, and the next start ends it.
+    #[test]
+    fn a_removal_killed_at_any_call_is_finished() {
+        for n in 0.. {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = host_config(tmp.path());
+            let dir = with_graph(&cfg);
+            deep(&dir, OPEN_LAST + 2);
+            let mut left = n;
+            let hook = on_call(move |call, moment| {
+                // How often a lock is tried is chance.
+                if moment == Moment::Before && !call.starts_with("lock") {
+                    assert!(left > 0, "killed at: {call}");
+                    left -= 1;
+                }
+                None
+            });
+            let killed = catch_unwind(AssertUnwindSafe(|| remove_dir(&dir).unwrap())).is_err();
+            drop(hook);
+            let left = names(&dir);
+            assert!(
+                left.is_empty() || left.iter().any(|f| f == LOCK_FILE),
+                "call {n}: no mark beside {left:?}"
+            );
+            if n % 2 == 0 {
+                assert_eq!(wake(&builds(&cfg)), Outcome::NoGeneration);
+                let ours = names(&dir);
+                let known = [LOCK_FILE, CURRENT_FILE, "graph-1.db"];
+                assert!(ours.iter().all(|f| known.contains(&&**f)), "{n}: {ours:?}");
+            }
+            remove_dir(&dir).unwrap();
+            assert!(names(tmp.path()).is_empty(), "call {n}");
+            if !killed {
+                assert!(n > 100, "{n}");
+                break;
+            }
+        }
+    }
+
+    /// All that is at and below `p`, with the time stamps.
+    fn all_below(p: &Path) -> Vec<String> {
+        let mut all = vec![format!("{}: {:?}", p.display(), stamps(p))];
+        for n in names(p) {
+            let q = p.join(n);
+            if std::fs::symlink_metadata(&q).unwrap().is_dir() {
+                all.extend(all_below(&q));
+            }
+        }
+        all
+    }
+
+    /// A folder that was closed on the way down and has another in its place on
+    /// the way up: that one is not entered, whatever it is, and the walk goes on
+    /// above it.
+    #[test]
+    fn a_folder_in_the_place_of_one_on_the_way_is_not_entered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let deps = tmp.path().join("deps");
+        deep(&deps, 2 * OPEN_LAST);
+        let top = open_dir(&deps).unwrap();
+        for with in ["itself", "a folder", "a link", "nothing"] {
+            let mut walk = Walk::new(&top, &deps, &GO_ON);
+            for n in 0..=2 * OPEN_LAST {
+                let name = if n == 0 { c"build" } else { c"d" };
+                let d = open_at(walk.dir().unwrap(), name, DIRECTORY).unwrap();
+                walk.enter(name.to_owned(), d).unwrap();
+                let open = walk.levels.iter().filter(|l| l.dir.is_some()).count();
+                assert_eq!(open, (n + 1).min(OPEN_LAST));
+            }
+            // Back up to the first that is closed; `build/d/d` is above it.
+            for _ in 0..OPEN_LAST {
+                assert!(walk.dir().is_ok());
+                walk.leave().unwrap();
+            }
+            let (ours, aside) = (folder(&deps.join("build"), 2), tmp.path().join("aside"));
+            std::fs::rename(&ours, &aside).unwrap();
+            match with {
+                "itself" => std::fs::rename(&aside, &ours).unwrap(),
+                "a folder" => std::fs::create_dir_all(folder(&ours, 2 * OPEN_LAST)).unwrap(),
+                "a link" => std::os::unix::fs::symlink(&aside, &ours).unwrap(),
+                _ => {}
+            }
+            let again = walk.dir().map(drop);
+            assert_eq!(again.is_ok(), with == "itself", "{with}: {again:?}");
+            if with != "itself" {
+                assert_eq!(walk.at, deps.join("build/d"), "{with}");
+                assert!(walk.dir().is_ok(), "{with}");
+                let _ = std::fs::remove_file(&ours);
+                let _ = std::fs::remove_dir_all(&ours);
+                std::fs::rename(&aside, &ours).unwrap();
+            }
+        }
+    }
+
+    /// `f` once for every call that it makes and for folders at the top, in the
+    /// middle and at the bottom of what a build left (0 is `deps/` itself): at
+    /// that call the folder moves away, and a link, a folder of others or nothing
+    /// takes its place. `f` gets the config and the call; `theirs`, which has all
+    /// the names of ours, never changes.
+    fn swapped(f: impl Fn(&Config, &str)) {
+        const DEPTH: usize = OPEN_LAST + 4;
+        for level in [0, 1, 5, DEPTH] {
+            for with in ["a link", "a folder", "nothing"] {
+                for n in 0.. {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let cfg = host_config(&tmp.path().join("data"));
+                    let dir = cfg.deps_dir();
+                    std::fs::create_dir_all(cfg.index_dir()).unwrap();
+                    deep(&dir, DEPTH);
+                    let theirs = tmp.path().join("theirs");
+                    deep(&theirs, DEPTH);
+                    let at = |top: &Path| match level {
+                        0 => top.to_path_buf(),
+                        l => folder(&top.join("build"), l - 1),
+                    };
+                    let big = folder(&theirs.join("build"), DEPTH).join("big");
+                    std::fs::write(big, vec![1; 1 << 20]).unwrap();
+                    let before = all_below(&theirs);
+                    let (ours, aside) = (at(&dir), tmp.path().join("aside"));
+                    let (to, o) = (at(&theirs), ours.clone());
+                    let calls = std::rc::Rc::new(Cell::new(0));
+                    let c = calls.clone();
+                    let hook = on_call(move |_, moment| {
+                        if moment == Moment::Before {
+                            // It may be gone by then.
+                            if c.get() == n && std::fs::rename(&o, &aside).is_ok() {
+                                match with {
+                                    "a link" => std::os::unix::fs::symlink(&to, &o).unwrap(),
+                                    "a folder" => std::fs::rename(&to, &o).unwrap(),
+                                    _ => {}
+                                }
+                            }
+                            c.set(c.get() + 1);
+                        }
+                        None
+                    });
+                    let what = format!("level {level}, {with}, call {n}");
+                    f(&cfg, &what);
+                    drop(hook);
+                    if with != "a folder" {
+                        assert_eq!(all_below(&theirs), before, "{what}");
+                    }
+                    if calls.get() <= n {
+                        assert!(n > 30, "{what}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A folder that is swapped at any call of a removal: what the link names
+    /// stays, and the next removal takes what is left in `deps/`.
+    #[test]
+    fn a_swap_at_any_call_leads_a_removal_nowhere_else() {
+        swapped(|cfg, what| {
+            let dir = cfg.deps_dir();
+            let _ = remove_dir(&dir);
+            // A `deps/` that is swapped is no longer ours; all else is.
+            let hook = ON_CALL.take();
+            if !what.starts_with("level 0") {
+                remove_dir(&dir).unwrap_or_else(|e| panic!("{what}: {e:#}"));
+                assert!(!dir.exists(), "{what}: {:?}", names(&dir));
+            }
+            ON_CALL.set(hook);
+        });
+    }
+
+    /// Nor does it lead the count of what goes: whatever is swapped, the large
+    /// file of others is not counted. (A folder that is moved into `deps/` goes
+    /// with it.)
+    #[test]
+    fn a_swap_at_any_call_leads_the_count_nowhere_else() {
+        swapped(|cfg, what| {
+            let bytes = bytes_run_removes(cfg).unwrap_or(0);
+            // (Before the first call `deps/` is not open yet: then it is that one.)
+            let known = what.starts_with("level 0") && !what.ends_with("call 0");
+            if !what.contains("a folder") || known {
+                assert!(bytes < 1 << 20, "{what}: {bytes}");
+            }
+        });
     }
 }

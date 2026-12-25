@@ -16,7 +16,7 @@
 //! disk that ignores case gets, as on macOS. Each test says which it is
 //! about, and gets it on every disk.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -395,8 +395,17 @@ fn a_fetch_killed_with_its_ref_locks_leaves_nothing_behind() {
 /// The same at the stall limit and at the deadline.
 #[test]
 fn a_fetch_killed_at_the_stall_limit_or_the_deadline_leaves_nothing_behind() {
+    killed_at_a_time_limit(Refs::Files);
+}
+
+#[test]
+fn a_fetch_killed_at_the_stall_limit_or_the_deadline_leaves_nothing_in_a_reftable_mirror() {
+    killed_at_a_time_limit(Refs::Table);
+}
+
+fn killed_at_a_time_limit(refs: Refs) {
     for stall in [true, false] {
-        let mut x = Fix::new(Refs::Files);
+        let mut x = Fix::new(refs);
         x.r.advance(MAIN);
         let limit = Duration::from_secs(5);
         if stall {
@@ -444,6 +453,51 @@ fn a_killed_fetch_into_a_reftable_mirror_leaves_nothing_behind() {
     assert_eq!(tables(), before);
     drop(l);
     x.next_run(&[MAIN]);
+}
+
+/// A mirror that began with files and was converted, by `git refs migrate`
+/// or, where that fails, by a new mirror in its place: what a killed fetch
+/// leaves goes there too. Each round says which of the two it took: only a
+/// new mirror is another directory, and only it follows a reported failure.
+#[test]
+fn a_killed_fetch_into_a_converted_mirror_leaves_nothing_behind() {
+    for fail_migrate in [false, true] {
+        let mut x = Fix::new(Refs::Files);
+        x.r.advance(MAIN);
+        let l = x.f.lock(&x.m).unwrap();
+        assert_eq!(x.fetch(&[MAIN]).unwrap(), FetchOutcome::Done);
+        x.refs = Refs::Table;
+        x.f.faults = x.refs.faults();
+        x.f.faults.fail_migrate = fail_migrate;
+        let failed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let to = failed.clone();
+        x.f.cfg.on_ref_format_failure = Some(super::RefFormatLog(std::sync::Arc::new(
+            move |_: &Path, step: &str, why: &str| {
+                to.lock().unwrap().push((step.to_owned(), why.to_owned()));
+            },
+        )));
+        let before = std::fs::metadata(&x.m.dir).unwrap().ino();
+        assert!(x.f.ensure_lossless_refs(&x.m).unwrap());
+        x.check_format();
+        let failed = std::mem::take(&mut *failed.lock().unwrap());
+        let steps: Vec<_> = failed.iter().map(|(step, _)| step.as_str()).collect();
+        let want: &[&str] = if fail_migrate { &["migrate"] } else { &[] };
+        assert_eq!(steps, want, "{failed:?}");
+        let after = std::fs::metadata(&x.m.dir).unwrap().ino();
+        assert_eq!(after != before, fail_migrate, "a new mirror");
+
+        let old = x.f.local_tips(&x.m).unwrap();
+        x.r.advance(MAIN);
+        x.killed_over_cap(&[MAIN], r#"[ -e "$L.lock" ] || rm "$H/reached""#);
+        assert_eq!(
+            x.stop.left(),
+            x.stop.kept(&[&x.main_lock()]),
+            "fail_migrate {fail_migrate}"
+        );
+        assert_eq!(x.f.local_tips(&x.m).unwrap(), old);
+        drop(l);
+        x.next_run(&[MAIN]);
+    }
 }
 
 /// Another process holds the lock of the whole stack. Git waits for it and is

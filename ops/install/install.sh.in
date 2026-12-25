@@ -423,7 +423,22 @@ lanternfish-quickstart"
   lf_exit 0
 }
 
-lf_say() { printf 'lanternfish-install: %s\n' "$*"; lf_closed; }
+# Every message of this script goes out through here (as printf's arguments),
+# in a subshell. The bash of macOS (3.2) keeps text that it could not write (a
+# full disk, a closed terminal) and writes it with its next output, wherever
+# that goes: into a file, or into the value of a $(...). In a subshell it is
+# lost with the subshell. A signal does not cut the message short, and
+# a reader that has ended is noted (lf_closed).
+lf_put() {
+  (
+    trap ':' INT TERM HUP
+    trap 'exit 141' PIPE
+    printf "$@"
+    :
+  )
+  [ "$?" != 141 ] || lf_pipe=1
+}
+lf_say() { lf_put 'lanternfish-install: %s\n' "$*"; lf_closed; }
 # After a message: when it could not be written because the reader of the
 # output has ended (install.sh | head), the script stops, and cleans up.
 # A signal to the process group ends the reader too, and can come here a
@@ -451,7 +466,7 @@ lf_die() {
     lf_stays
     [ -z "$lf_stays" ] || lf_m="${lf_m%.}. $lf_stays"
   fi
-  printf 'lanternfish-install: error: %s\n' "$lf_m" >&2
+  lf_put 'lanternfish-install: error: %s\n' "$lf_m" >&2
   lf_closed
   lf_btag='' lf_in_build=0 lf_built=0
   lf_exit 1
@@ -1546,17 +1561,17 @@ lf_said_interrupted() {
   lf_aft=${lf_after:+. $lf_after}
   case "${lf_phase:-prepare}:$lf_now" in
     prepare:)
-      printf 'lanternfish-install: interrupted (%s): nothing was installed and nothing was started%s\n' "$lf_sig" "$lf_aft" >&2 ;;
+      lf_put 'lanternfish-install: interrupted (%s): nothing was installed and nothing was started%s\n' "$lf_sig" "$lf_aft" >&2 ;;
     prepare:*)
-      printf 'lanternfish-install: interrupted (%s) before the files were installed; in place: %s. Nothing was started. Run this installer again to continue%s\n' "$lf_sig" "$lf_now" "$lf_aft" >&2 ;;
+      lf_put 'lanternfish-install: interrupted (%s) before the files were installed; in place: %s. Nothing was started. Run this installer again to continue%s\n' "$lf_sig" "$lf_now" "$lf_aft" >&2 ;;
     install:)
-      printf 'lanternfish-install: interrupted (%s) while installing, before anything was in place; nothing was started. Run this installer again to continue%s\n' "$lf_sig" "$lf_aft" >&2 ;;
+      lf_put 'lanternfish-install: interrupted (%s) while installing, before anything was in place; nothing was started. Run this installer again to continue%s\n' "$lf_sig" "$lf_aft" >&2 ;;
     install:*)
-      printf 'lanternfish-install: interrupted (%s) while installing; in place: %s. Nothing was started. Run this installer again to continue%s\n' "$lf_sig" "$lf_now" "$lf_aft" >&2 ;;
+      lf_put 'lanternfish-install: interrupted (%s) while installing; in place: %s. Nothing was started. Run this installer again to continue%s\n' "$lf_sig" "$lf_now" "$lf_aft" >&2 ;;
     up:*)
-      printf 'lanternfish-install: interrupted (%s) while the quick start was starting; installed: %s. The quick start may be partly started (lanternfish-quickstart status shows it): run this installer again to continue%s\n' "$lf_sig" "${lf_now:-what an earlier run put in place}" "$lf_aft" >&2 ;;
+      lf_put 'lanternfish-install: interrupted (%s) while the quick start was starting; installed: %s. The quick start may be partly started (lanternfish-quickstart status shows it): run this installer again to continue%s\n' "$lf_sig" "${lf_now:-what an earlier run put in place}" "$lf_aft" >&2 ;;
     *)
-      printf 'lanternfish-install: interrupted (%s)\n' "$lf_sig" >&2 ;;
+      lf_put 'lanternfish-install: interrupted (%s)\n' "$lf_sig" >&2 ;;
   esac
 }
 
@@ -1697,7 +1712,7 @@ lf_cleanup() {
   # removed, if it is still untagged.
   lf_rm_built
   if [ -n "${lf_dk_cap:-}" ] && [ -e "$lf_tmp/dk.cut" ]; then
-    printf 'lanternfish-install: docker did not answer within %s s during the cleanup, or a signal stopped it, so the cleanup ended early: what is said above to be removed or left may not be so; docker image ls --all and docker ps --all show what is in Docker\n' "$lf_dk_cap" >&2
+    lf_put 'lanternfish-install: docker did not answer within %s s during the cleanup, or a signal stopped it, so the cleanup ended early: what is said above to be removed or left may not be so; docker image ls --all and docker ps --all show what is in Docker\n' "$lf_dk_cap" >&2
   fi
   lf_dk_cap=''
   # No docker from here: a further signal is ignored, by rm too.
@@ -2068,7 +2083,7 @@ lf_run_up() {
   if [ "$lf_rc" != 0 ]; then
     lf_stays=''
     [ "${lf_built:-0}" != 1 ] || lf_stays
-    printf 'lanternfish-install: error: the quick start did not start (exit %s; its message is above). Everything is installed: fix what it says, then run: lanternfish-quickstart %s (or this installer again)%s\n' "$lf_rc" "$lf_up_args" "${lf_stays:+. $lf_stays}" >&2
+    lf_put 'lanternfish-install: error: the quick start did not start (exit %s; its message is above). Everything is installed: fix what it says, then run: lanternfish-quickstart %s (or this installer again)%s\n' "$lf_rc" "$lf_up_args" "${lf_stays:+. $lf_stays}" >&2
     lf_closed
     lf_exit "$lf_rc"
   fi
@@ -2124,9 +2139,9 @@ LF_EOF
     if [ -n "$lf_left" ]; then
       printf '%s\n' "$lf_left" | sed 1d | sort -u | while IFS= read -r lf_p; do
         if [ "$lf_p" = lanternfish-quickstart ]; then
-          printf 'lanternfish-install: the quick start is still set up: its containers, index and sign-in token are in Docker. Remove it first: lanternfish-quickstart destroy --yes\n' >&2
+          lf_put 'lanternfish-install: the quick start is still set up: its containers, index and sign-in token are in Docker. Remove it first: lanternfish-quickstart destroy --yes\n' >&2
         else
-          printf 'lanternfish-install: the quick start %s is still set up. Remove it first: LF_PROJECT=%s lanternfish-quickstart destroy --yes\n' "$(lf_clean "$lf_p")" "$(lf_clean "$lf_p")" >&2
+          lf_put 'lanternfish-install: the quick start %s is still set up. Remove it first: LF_PROJECT=%s lanternfish-quickstart destroy --yes\n' "$(lf_clean "$lf_p")" "$(lf_clean "$lf_p")" >&2
         fi
       done
       lf_die "a quick start is still set up, so nothing was removed. Destroy it as said above (that deletes its index), then run --uninstall again"

@@ -312,7 +312,9 @@ fn served_after_kill(index: &Path) -> Option<Manifest> {
 /// branches, deletes and force-pushes, and alice's grant is toggled across
 /// restarts. Half the kills are timed off the index role's phase events
 /// (so they land inside `update` and `compact`, widened by the index
-/// crate's test pause), the rest at random times. After every kill:
+/// crate's test pause), the rest at random times. When none of these runs
+/// published a compaction, one more is killed after it did. After every
+/// kill:
 /// - `CURRENT` opens, its manifest copy checks out and its occurrences
 ///   equal a walk of it (a consistent generation, never a torn one);
 /// - every served commit is one the pusher wrote to that ref, never newer
@@ -379,7 +381,14 @@ fn kill_9_anywhere_serves_old_or_new() {
     let (mut landed_in_write, mut granted) = (0usize, true);
     let (mut inside_write, mut inside_compact, mut compactions) = (0usize, 0usize, 0usize);
     let (mut before_index, mut kept_old, mut moved_new) = (0usize, 0usize, 0usize);
-    for k in 0..kills {
+    // On a slow machine every one of these kills can come before a
+    // compaction is published. Then one more round pushes until it sees one
+    // published, for three minutes at most, and kills after it.
+    for k in 0..=kills {
+        let extra = k == kills;
+        if extra && compactions >= 1 {
+            break;
+        }
         // Toggle alice's grant on some restarts: a restart never widens.
         if k % 5 == 4 {
             granted = !granted;
@@ -408,6 +417,17 @@ fn kill_9_anywhere_serves_old_or_new() {
             .flatten()
             .map(|r| r.generation);
         match k % 4 {
+            _ if extra => {
+                for _ in 0..60 {
+                    let hit = d.wait_event(0, Duration::from_secs(3), |v| {
+                        v["event"] == "generation_published" && v["kind"] == "compacted"
+                    });
+                    if hit.is_some() {
+                        break;
+                    }
+                    push(&mut rng, &mut seq, &mut n);
+                }
+            }
             0 | 2 => {
                 // Off a phase event of the index role, plus jitter.
                 let hit = d.wait_event(0, Duration::from_secs(20), |v| {
@@ -556,10 +576,11 @@ fn kill_9_anywhere_serves_old_or_new() {
     assert!(hits(&q, BOB, "lft_").iter().all(|(r, _)| r == "plain/pub"));
     d.kill9_group();
     eprintln!(
-        "{kills} kills: {landed_in_write} timed off index writes, {inside_write} inside a write \
+        "{} kills: {landed_in_write} timed off index writes, {inside_write} inside a write \
          ({inside_compact} inside a compaction), {before_index} before any index write; \
          {kept_old} left the old generation, {moved_new} a new one; {compactions} compactions \
-         published"
+         published",
+        kept_old + moved_new
     );
     assert!(
         kept_old >= 1 && moved_new >= 1,

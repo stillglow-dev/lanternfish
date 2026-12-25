@@ -597,7 +597,9 @@ load_archive() {
     got="$(shasum -a 256 <"$copy" | awk '{print $1}')"
   fi
   [[ "$got" == "$want" ]] || { rm -rf "$tmp"; die "$f does not match its sha256 in IMAGE-SHA256SUMS; it was not loaded. Fetch it again"; }
-  say "== loading $IMAGE from $f (checksum matches IMAGE-SHA256SUMS; compare that file with the published sums, this script cannot)"
+  # In a subshell: this function runs as a condition, so a failed write does
+  # not end the script, and bash 3.2 would add the text to the next $(...).
+  (say "== loading $IMAGE from $f (checksum matches IMAGE-SHA256SUMS; compare that file with the published sums, this script cannot)")
   docker load -i "$copy" >/dev/null || { rm -rf "$tmp"; die "docker load of $f failed"; }
   rm -rf "$tmp"
   docker image inspect "$IMAGE" >/dev/null 2>&1 || die "$f loaded, but not as $IMAGE; set LF_IMAGE to the tag it holds"
