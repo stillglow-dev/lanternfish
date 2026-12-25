@@ -1449,8 +1449,8 @@ own_builds || not_the_commit "could not clear the build cache in $CARGO_TARGET_D
 # Not looked at: what the tests and nextest write (tmp/, nextest/) and cargo's
 # note of the compiler. The programs directly in debug/ are compared by content,
 # as macOS copies them there at each call of cargo.
-cache() { # nothing|more|any|done
-  [ ! -s "$STEPS/foreign" ] || return 0
+cache() { # nothing|more|any|done; succeeds when it is so
+  [ ! -e "$STEPS/foreign" ] || return 1
   python3 -I - "$1" "$CARGO_TARGET_DIR" "$STEPS/cache.json" "$BUILT" >"$STEPS/cache.out" 2>&1 <<'PYCACHE' ||
 import fcntl, glob, hashlib, json, os, sys
 
@@ -1510,7 +1510,10 @@ if may == "done":
     open(mark, "w").close()
 PYCACHE
     { tail -n 1 "$STEPS/cache.out" | grep . || echo "it could not be looked at"; } >"$STEPS/foreign"
-  [ ! -s "$STEPS/cache.out" ] || { echo "== cache ($1):" && cat "$STEPS/cache.out"; } >>"$LOG"
+  [ ! -s "$STEPS/cache.out" ] || {
+    { echo "== cache ($1):" && cat "$STEPS/cache.out"; } >>"$LOG"
+    return 1
+  }
 }
 MAY=nothing # what the step that runs may do there
 # A step that calls cargo. What it left is noted as soon as cargo has ended, still
@@ -1525,7 +1528,7 @@ cargo_step() { # nothing|more|any, NAME, COMMAND...
   step "$@"
   rc=$?
   MAY=nothing
-  if [ ! -s "$STEPS/foreign" ] && grep -q '^ *Blocking waiting for file lock on .*directory' "$STEPS/$1.out" 2>/dev/null; then
+  if [ ! -e "$STEPS/foreign" ] && grep -q '^ *Blocking waiting for file lock on .*directory' "$STEPS/$1.out" 2>/dev/null; then
     echo "another build ran in it when the step $1 began" >"$STEPS/foreign"
   fi
   return "$rc"
@@ -2192,7 +2195,7 @@ crates_ran && GOOD="$GOOD test-crates"
 # they ran was built from it.
 if prove_tree end >"$STEPS/tree.out" 2>&1; then
   GOOD="$GOOD tree"
-  cache done
+  cache done && GOOD="$GOOD cache"
 elif distrust_tree; [ ! -e "$LOW" ]; then
   FAILED="$FAILED tree"
   TIER="$TIER; not the commit's: $(cat "$STEPS/tree.wrong" 2>/dev/null || echo "not known, it could not be compared")"
@@ -2200,7 +2203,7 @@ elif distrust_tree; [ ! -e "$LOW" ]; then
   grep '^  ' "$STEPS/tree.out"
 fi
 BUILDING=""
-if [ ! -e "$STEPS/foreign" ]; then GOOD="$GOOD cache"; elif [ ! -e "$LOW" ]; then
+if [ -e "$STEPS/foreign" ] && [ ! -e "$LOW" ]; then
   FAILED="$FAILED cache"
   TIER="$TIER; the build cache is not known to be the gate's own: $(cat "$STEPS/foreign")"
   echo "  FAIL  cache"

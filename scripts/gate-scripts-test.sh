@@ -216,7 +216,7 @@ SH
 cat >scripts/c-test.sh <<'SH'
 echo c >>"$REC/ran"
 mktemp -d >>"$REC/left" # and nobody removes it
-echo "build dir: ${CARGO_BUILD_BUILD_DIR:-}" >"$REC/build-dir"
+echo "build dir: ${CARGO_BUILD_BUILD_DIR:-}${CARGO_TARGET_DIR:-}" >"$REC/build-dir"
 if [ "$MODE" = count ]; then
   # How many of c, d and e run at once, as each of them sees it.
   : >"$REC/in.$$"

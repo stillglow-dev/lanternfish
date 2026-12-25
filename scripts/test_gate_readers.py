@@ -67,6 +67,9 @@ SCRIPTS = {
 }
 
 
+TEST_FILE = re.compile(r"test_.*\.py|test-.*\.sh|.*-test\.sh")
+
+
 def git(*args, cwd=ROOT):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout
 
@@ -145,6 +148,33 @@ class Plan:
         line = {k: v for k, _, v in (l.strip().partition(": ") for l in out.splitlines())}
         return line["gate"], line["tests"], line["test files"].split()
 
+    def recheck(self):
+        """the same of a commit that passed, once main has a new document"""
+        self.git("checkout", "-q", "-B", "passed", "main")
+        (self.tree / "crates/lanternfish-server/src/new.rs").write_text("\n")
+        self.git("add", "-A", "-f")
+        self.git("commit", "-q", "-m", "passed")
+        passed = git("rev-parse", "HEAD", cwd=self.tree).strip()
+        gate = Path(self.env["LF_GATE_DIR"])
+        for d in ("results", "proof"):
+            (gate / d).mkdir(exist_ok=True)
+        (gate / "results" / passed).write_text("GATE PASS x [full: --full was given]\n")
+        files = " ".join(f for f in tracked("eval", "ops", "scripts") if TEST_FILE.fullmatch(os.path.basename(f)))
+        (gate / "proof" / passed).write_text(
+            "tree=%s\nbase=main\nbase_tip=x\nlint=1\ntests=--workspace\nscripts=%s\nslow=\nallowed=\nend=1\n" % (passed, files))
+        self.git("branch", "-f", "before", "main")
+        self.git("checkout", "-q", "main")
+        (self.tree / "docs/new.md").write_text("new\n")
+        self.git("add", "-A", "-f")
+        self.git("commit", "-q", "-m", "a document")
+        self.git("checkout", "-q", "passed")
+        self.git("merge", "-q", "--no-edit", "main")
+        out = subprocess.run(["bash", str(self.tree / "scripts/gate.sh"), "--plan"], cwd=self.tree, env=self.env,
+                             check=True, capture_output=True, text=True).stdout
+        self.git("branch", "-f", "main", "before")
+        line = {k: v for k, _, v in (l.strip().partition(": ") for l in out.splitlines())}
+        return line["gate"], line["tests"], line["test files"].split()
+
 
 class Readers(unittest.TestCase):
     @classmethod
@@ -206,7 +236,7 @@ class Readers(unittest.TestCase):
 
     def test_script_tests(self):
         tests = [f for f in tracked("eval", "ops", "scripts")
-                 if re.fullmatch(r"test_.*\.py|test-.*\.sh|.*-test\.sh", os.path.basename(f))]
+                 if TEST_FILE.fullmatch(os.path.basename(f))]
         # What each script says, without its comments.
         text = {f: "\n".join(l for l in read(f).splitlines() if not l.lstrip().startswith("#"))
                 for f in tracked("eval", "ops", "scripts") if not f.endswith((".md", ".allow"))}
@@ -233,6 +263,12 @@ class Readers(unittest.TestCase):
 
         self.assertFalse(unnamed, "these, or scripts that they run, name documents or crates: say in SCRIPTS in "
                          "scripts/test_gate_readers.py what they read there")
+
+    def test_a_docs_recheck_runs_what_reads_documents(self):
+        _, tests, files = self.plan("docs/some/new-file")
+        tier, again, files_again = self.gate.recheck()
+        self.assertRegex(tier, "^docs re-check of ")
+        self.assertEqual((tests.split(), files), (again.split(), files_again))
 
     def test_the_rest_is_a_full_gate(self):
         for path in ("Cargo.toml", "rust-toolchain.toml", "fixtures/golden.json", "corpus/tiers/new.toml",

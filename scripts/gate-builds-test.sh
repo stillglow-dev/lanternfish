@@ -113,6 +113,7 @@ wrong_word() {
 export RUNNER="$TMP/runner"
 cat >"$RUNNER" <<'MOCK'
 foreign() {
+  [ -z "${INSTEAD:-}" ] || { eval "$INSTEAD"; return; }
   (
     cd "$TMP/beside" && touch crates/*/src/*.rs crates/*/tests/*.rs && command sleep 0.1 &&
       CARGO_TARGET_DIR="$LF_GATE_DIR/target" CARGO_BUILD_BUILD_DIR="$LF_GATE_DIR/target" CARGO_INCREMENTAL=0 \
@@ -170,6 +171,12 @@ part_build() {
   built_after 7 "after the tests are built, before they run"
   built_after 9 "after the tests, before the doctests"
   built_after 11 "after the last build"
+  # The program that the tests start has no name of its own for each build.
+  rm -f "$TMP/calls" "$TMP/at"
+  INSTEAD='printf "#!/bin/sh\necho right\n" >"$TMP/right"; chmod 755 "$TMP/right"
+    command cp "$TMP/right" "$TMP/new" && command mv "$TMP/new" "$LF_GATE_DIR/target/debug/lanternfish-toy"' \
+    AT=7 gate --full HEAD
+  noticed "a program that the tests start is replaced after the build"
 }
 part_run() {
   # While the tests run: one waits until the other checkout is built. It is told
@@ -205,6 +212,22 @@ RS
   gate --full HEAD
   wait
   noticed "another checkout is built in the gate's directory while the tests run"
+
+  # The gate is stopped after that.
+  rm -f "$TMP/built" "$TMP/running" "$TMP/calls"
+  bash "$RUNNER" --full HEAD >"$TMP/out" 2>&1 </dev/null &
+  G=$!
+  for _ in $(seq 1 1200); do
+    [ ! -e "$TMP/running" ] && kill -0 "$G" 2>/dev/null || break
+    sleep 0.05
+  done
+  eval "$(sed -n '/^foreign() {$/,/^}$/p' "$RUNNER")"
+  foreign
+  kill -TERM "$G"
+  wait "$G"
+  truth "a gate that is stopped after another build leaves no mark that its builds are a gate's" \
+    "$([ "$?" = 130 ] && [ -e "$TMP/running" ] && grep -q Finished "$TMP/foreign" && [ ! -e "$LF_GATE_DIR/target/.gate-built" ]; echo $?)" \
+    "$(cat "$TMP/out" "$TMP/foreign")"
 
   # The gate's script is written anew in place while it runs, with lines that a
   # shell would run from wherever it reads on.
