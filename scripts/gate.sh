@@ -1259,16 +1259,57 @@ if [ -e "$WT/.git" ] && [ -n "$WT_OF" ] && [ "$WT_OF" != "$REPO" ]; then
   echo "gate: the worktree $WT is that of $WT_OF: made anew"
   rm -rf "${WT:?}"
 fi
+# No hook of the caller's runs there: one could change files, or give them another
+# time (git-restore-mtime).
 if [ -e "$WT/.git" ]; then
-  git -C "$WT" checkout -q --detach -f "$SHA"
+  git -c core.hooksPath=/dev/null -C "$WT" checkout -q --detach -f "$SHA"
 else
   git worktree prune
-  git worktree add -q --detach "$WT" "$SHA"
+  git -c core.hooksPath=/dev/null worktree add -q --detach "$WT" "$SHA"
 fi && git -C "$WT" clean -qffdx && [ "$(repository "$WT")" = "$REPO" ] || { # -ff: a repository that a test left there too
   echo "GATE FAIL $SHORT: could not check the commit out in $WT" >&2
   exit 1
 }
 cd "$WT" || exit 1
+
+# ---- cargo sees what changed
+# cargo builds a crate anew when a file of it is younger than its build. Whatever
+# wrote the checkout could have set that time, so it is no proof, and the gate sets
+# it by the content alone: what has the content that it had in the run before keeps
+# the time that it was given then; all else, a directory too, gets the time of now.
+# Without the record of that nothing in the build cache counts.
+BUILT="$GATE_DIR/target/.gate-built"
+set_times() {
+  python3 -I - "$SHA" "$GATE_DIR/times.json" <<'PYTIMES'
+import json, os, subprocess, sys, time
+commit, record = sys.argv[1:]
+try:
+    with open(record) as f:
+        was = json.load(f)
+except (OSError, ValueError):
+    was = None
+now, times = time.time_ns(), {}
+for line in subprocess.run(("git", "ls-tree", "-r", "-t", "-z", "--full-tree", commit),
+                           check=True, stdout=subprocess.PIPE).stdout.split(b"\0"):
+    if line:
+        meta, name = line.split(b"\t", 1)
+        name, what = os.fsdecode(name), meta.decode()
+        had = (was or {}).get(name)
+        times[name] = [what, had[1] if had and had[0] == what else now]
+# The record first: were this killed in between, the next run sets the rest.
+with open(record + ".new", "w") as f:
+    json.dump(times, f)
+os.replace(record + ".new", record)
+for name, (_, t) in times.items():
+    if os.path.lexists(name) and os.lstat(name).st_mtime_ns != t:
+        os.utime(name, ns=(t, t), follow_symlinks=False)
+sys.exit(1 if was is None else 0)
+PYTIMES
+}
+set_times || rm -f "$BUILT"
+# git keeps the times too, and would not check the next commit out over a file that
+# is marked assume-unchanged and has another.
+git update-index -q --really-refresh >/dev/null 2>&1 || :
 
 export CARGO_TARGET_DIR="$GATE_DIR/target" CARGO_BUILD_BUILD_DIR="$GATE_DIR/target"
 # Empty: whatever cargo's configuration names, no program stands before rustc.
@@ -1462,6 +1503,10 @@ prove_tree start >"$STEPS/tree.out" 2>&1 || {
 shut_out() {
   local f
   for f in clippy rustfmt; do
+    # One that is there and empty stays as it is: clippy checks all crates anew
+    # when its settings are younger than what it did.
+    [ ! -e "$GATE_DIR/$f.toml" ] && [ ! -L "$GATE_DIR/$f.toml" ] && [ ! -L "$GATE_DIR/.$f.toml" ] &&
+      [ -f "$GATE_DIR/.$f.toml" ] && [ ! -s "$GATE_DIR/.$f.toml" ] && continue
     rm -rf "${GATE_DIR:?}/$f.toml" "$GATE_DIR/.$f.toml" && : >"$GATE_DIR/.$f.toml" || return 1
   done
 }
@@ -1474,7 +1519,6 @@ shut_out || not_the_commit "could not write the empty settings of clippy and rus
 # one. A run that ends in order marks the time. When a build is younger than that
 # mark, or than now, or there is no mark, the workspace's crates are built anew;
 # those of the registry stay.
-BUILT="$GATE_DIR/target/.gate-built"
 builds() { # [find's tests]: when cargo began each build, in either layout of its directory
   find "$CARGO_TARGET_DIR" -maxdepth 6 -path "$CARGO_TARGET_DIR/tmp" -prune -o -name invoked.timestamp "$@" -print
 }

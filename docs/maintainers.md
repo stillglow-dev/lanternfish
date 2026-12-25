@@ -81,7 +81,10 @@ A pass is of the commit and of nothing else:
   and attributes in the repository's `info/attributes`.
 - **The build cache.** Cargo does not tell two checkouts that share a target
   directory apart. When something other than a gate has built in the gate's, or a
-  gate was killed there, the workspace's crates are built anew. A build there
+  gate was killed there, the workspace's crates are built anew. Cargo goes by the
+  times of the files, so the gate sets these itself: a file whose content is that
+  of the run before keeps its time, any other gets the time of now. No hook of
+  git's runs in the gate's checkout. A build there
   while a gate runs is `GATE FAIL` (`cache`): the gate notes what is in the
   directory after each step, and what it finds before the next must be the same.
   A test must not build in the gate's target directory either.

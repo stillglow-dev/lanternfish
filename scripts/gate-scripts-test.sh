@@ -1279,14 +1279,15 @@ part_tree() {
     truth "... and the next run tests the commit" "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: script-tests \[' <<<"$out"; echo $?)" "$out"
   done
   git reset -q --hard "$head"
-  printf '#!/bin/sh\necho x >>eval/test_a.py\necho x >more\n' >.git/hooks/post-checkout
+  printf '#!/bin/sh\necho x >>eval/test_a.py\necho x >more\necho >"%s/.git/hook-ran"\n' "$PWD" >.git/hooks/post-checkout
   chmod +x .git/hooks/post-checkout
   for v in "a new worktree" "the worktree of a run before"; do
     gate pass
-    truth "a hook that changes the checkout, in $v: GATE FAIL" \
-      "$([ "$rc" = 1 ] && grep -q '^GATE FAIL .*: tree: .* is not the commit: eval/test_a.py; ' <<<"$out"; echo $?)" "$out"
-    git checkout -q --detach "$head~1" 2>/dev/null
-    git checkout -q -f main
+    truth "a hook that would change the checkout, in $v: it does not run" \
+      "$([ "$rc" = 0 ] && [ ! -e .git/hook-ran ]; echo $?)" "$out"
+    [ "$v" = "a new worktree" ] || continue
+    git -c core.hooksPath=/dev/null checkout -q --detach "$head~1" && gate pass # so that the next has something to check out
+    git -c core.hooksPath=/dev/null checkout -q -f main
   done
   rm .git/hooks/post-checkout
   git checkout -q -f main && git clean -qfd
@@ -1310,23 +1311,45 @@ part_tree() {
   # (The toys have no crate, so all builds count as the workspace's; gate-test.sh
   # has real ones.)
   build() { mkdir -p "$f" && : >"$f/invoked.timestamp"; }
+  mark() { : >"$LF_GATE_DIR/target/.gate-built"; }
   for v in .fingerprint/a-1 build/a/1/fingerprint; do # older and newer cargo
     f="$LF_GATE_DIR/target/debug/$v"
     build
     rm -f "$LF_GATE_DIR/target/.gate-built"
     cached "a build cache without the gate's mark ($v)" go
-    build && sleep 0.1 && : >"$LF_GATE_DIR/target/.gate-built"
+    build && sleep 0.1 && mark
     cached "a build that is older than the mark" stay
     build
     cached "a build that is younger than the mark" go
-    build && sleep 0.1 && : >"$LF_GATE_DIR/target/.gate-built"
+    build && sleep 0.1 && mark
     touch -t 203801010000 "$LF_GATE_DIR/target/.gate-built"
     cached "a mark that is younger than now" go
   done
-  mkdir -p "$LF_GATE_DIR/target/debug/other" && : >"$LF_GATE_DIR/target/.gate-built"
+  for v in "" "{"; do
+    build && sleep 0.1 && mark
+    if [ -n "$v" ]; then echo "$v" >"$LF_GATE_DIR/times.json"; else rm "$LF_GATE_DIR/times.json"; fi
+    cached "a record of the files' times that is $([ -n "$v" ] && echo cut short || echo not there)" go
+  done
+  # The times are the gate's own: by content, whatever the checkout says.
+  gate pass
+  touch -t 202001010000 "$LF_GATE_DIR/wt/eval/test_a.py" "$LF_GATE_DIR/wt/eval"
+  gate pass
+  truth "a file whose time is not the gate's gets that one back" \
+    "$([ "$rc" = 0 ] && [ -z "$(find "$LF_GATE_DIR/wt/eval" ! -newermt 2020-01-02)" ]; echo $?)" "$(ls -la "$LF_GATE_DIR/wt/eval") $out"
+  # The settings that shut out others keep their time, or clippy would do all anew.
+  touch -t 202001010000 "$LF_GATE_DIR/.clippy.toml" "$LF_GATE_DIR/.rustfmt.toml"
+  gate pass
+  truth "the empty settings of clippy and rustfmt are not written anew" \
+    "$([ "$rc" = 0 ] && [ -z "$(find "$LF_GATE_DIR/.clippy.toml" "$LF_GATE_DIR/.rustfmt.toml" -newermt 2020-01-02)" ]; echo $?)" "$out"
+  echo x >"$LF_GATE_DIR/.clippy.toml" && rm "$LF_GATE_DIR/.rustfmt.toml" && ln -s nowhere "$LF_GATE_DIR/.rustfmt.toml" && : >"$LF_GATE_DIR/clippy.toml"
+  gate pass
+  truth "... but what is not empty, or a link, or comes before them, goes" \
+    "$([ "$rc" = 0 ] && [ ! -s "$LF_GATE_DIR/.clippy.toml" ] && [ -f "$LF_GATE_DIR/.rustfmt.toml" ] && [ ! -L "$LF_GATE_DIR/.rustfmt.toml" ] &&
+      [ ! -e "$LF_GATE_DIR/clippy.toml" ]; echo $?)" "$(ls -la "$LF_GATE_DIR") $out"
+  mkdir -p "$LF_GATE_DIR/target/debug/other" && mark
   gate pass
   truth "a build cache in which no build is known goes" "$([ "$rc" = 0 ] && [ ! -e "$LF_GATE_DIR/target/debug" ]; echo $?)" "$out"
-  build && sleep 0.1 && : >"$LF_GATE_DIR/target/.gate-built"
+  build && sleep 0.1 && mark
   gate tree_edit
   truth "a run whose tree was changed leaves no mark" "$([ "$rc" = 1 ] && [ ! -e "$LF_GATE_DIR/target/.gate-built" ]; echo $?)" "$out"
 

@@ -12,7 +12,7 @@ for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
 os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "$@"
 fi
 set -uo pipefail
-PARTS="clippy build run blocked exits clones"
+PARTS="clippy build run blocked exits clones times"
 PART="${2:-}"
 case "${1:-}" in
   "") ;;
@@ -301,6 +301,35 @@ MOCK
   gate --full HEAD
   truth "with it, a test that ends its program has not passed" \
     "$([ "$rc" = 1 ] && grep -q '^  no proof: lanternfish-toy::exits b passed, but its program ended before the test did$' <<<"$out"; echo $?)" "$out"
+}
+part_times() {
+  # Files older than the last build, whatever writes them so: cargo alone would take
+  # the build of main for the commit's. First a hook, as of git-restore-mtime, then
+  # something in the gate's own checkout that no setting for hooks turns off.
+  local old='find crates Cargo.toml Cargo.lock -exec touch -t 202001010000 {} +'
+  printf '#!/bin/sh\n%s\n' "$old" >.git/hooks/post-checkout
+  chmod +x .git/hooks/post-checkout
+  cat >"$TMP/times" <<'MOCK'
+git() {
+  command git "$@" || return
+  case " $* " in *" checkout "* | *" worktree add "*) (cd "$LF_GATE_DIR/wt" && eval "$OLD") ;; esac
+}
+source "$SCRIPT" "$@"
+MOCK
+  export OLD="$old"
+  for RUNNER in "$GATE" "$TMP/times"; do
+    [ "$RUNNER" = "$GATE" ] || rm .git/hooks/post-checkout
+    rm -rf "$LF_GATE_DIR/target" # the last build is to be main's
+    git checkout -q main
+    gate --full main
+    truth "(main passes)" "$([ "$rc" = 0 ]; echo $?)" "$out"
+    git branch -q -D wrong 2>/dev/null
+    git worktree remove --force "$TMP/beside" 2>/dev/null
+    wrong_word
+    gate --full HEAD
+    truth "a commit whose files look older than the last build is built ($([ "$RUNNER" = "$GATE" ] && echo a hook || echo no hook)): GATE FAIL" \
+      "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: test \[' <<<"$out"; echo $?)" "$out"
+  done
 }
 part_clones() {
   RUNNER="$GATE"
