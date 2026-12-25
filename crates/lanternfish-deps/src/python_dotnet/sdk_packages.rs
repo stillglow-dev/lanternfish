@@ -434,23 +434,45 @@ impl<'f> Eval<'f> {
     }
 
     /// Whether the SDK gives the analyzers for .NET their defaults: it does
-    /// for C# and Visual Basic, unless `AnalysisLevel` is below 5.
-    fn analyzed(&self, cx: &NetCx<'f>) -> Option<bool> {
+    /// for C# and Visual Basic, unless the level of the analysis is below 5.
+    /// That is `AnalysisLevel`, or `EffectiveAnalysisLevel` where the first is a
+    /// number or not given.
+    fn analyzed(&self, cx: &NetCx<'f>, targets: &Targets) -> Option<bool> {
         let of = |f: &SourceFile| ends_with_any(&f.path, &[".csproj", ".vbproj"]);
         if !self.project.is_some_and(of) {
             return Some(false);
         }
-        let level = |v: &String| {
+        let from_5 = |v: &str| Some(v.split('.').next()?.parse::<u32>().ok()? >= 5);
+        // Each SDK takes `latest` for its own framework, and SDK 8 is the
+        // oldest that is looked at.
+        let latest = targets.unknown || targets.any(|t| t.core(8)).is_some();
+        // What is given for a property, each kind once: there can be many.
+        let number = |v: &str| (!v.is_empty()).then(|| from_5(v));
+        let word = |v: &String| {
             let v = v.split('-').next().unwrap_or("").to_ascii_lowercase();
             match v.as_str() {
-                "" | "latest" | "preview" => Some(true),
-                "none" => Some(false),
-                v => v.split('.').next()?.parse::<u32>().ok().map(|n| n >= 5),
+                "latest" | "preview" => Ok(true),
+                "none" => Ok(false),
+                v => Err(number(v)),
             }
         };
-        let all: Vec<_> = self.each(cx, "analysislevel").iter().map(level).collect();
-        let first = *all.first()?;
-        all.iter().all(|l| *l == first).then_some(first)?
+        let levels = self.each(cx, "analysislevel");
+        let levels: BTreeSet<_> = levels.iter().map(word).collect();
+        let set = self.each(cx, "effectiveanalysislevel");
+        let set: BTreeSet<_> = set.iter().map(|v| number(v)).collect();
+        let of = |level: &Result<bool, Option<Option<bool>>>, set: &Option<Option<bool>>| match (
+            level, set,
+        ) {
+            (Ok(on), _) => Some(*on),
+            (Err(None), None) => Some(true),
+            (Err(Some(on)), None) | (Err(Some(_)), Some(on)) => *on,
+            (Err(None), Some(on)) => on.filter(|on| *on || !latest),
+        };
+        let mut all = levels
+            .iter()
+            .flat_map(|l| set.iter().map(move |e| of(l, e)));
+        let first = all.next()?;
+        all.all(|l| l == first).then_some(first)?
     }
 
     /// Whether the property `name` may have a value.
@@ -534,7 +556,7 @@ impl<'f> Eval<'f> {
 
         // The analyzers and tools for trimming, single files and AOT.
         let aot = self.on("publishaot");
-        let single = and(self.on("publishsinglefile"), self.analyzed(cx));
+        let single = and(self.on("publishsinglefile"), self.analyzed(cx, &targets));
         let single = self.on_or("enablesinglefileanalyzer", single);
         let names = [
             "isaotcompatible",

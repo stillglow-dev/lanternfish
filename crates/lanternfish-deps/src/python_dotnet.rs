@@ -13738,6 +13738,74 @@ n = "2"
                 ROW,
             ),
             ("A.csproj", "PublishSingleFile=true;AnalysisLevel=x", None),
+            // The level that comes of it can be set too. `latest` and `none`
+            // go before it. Without an `AnalysisLevel` the SDK for the
+            // framework takes `latest`, and the newer ones the framework.
+            (
+                "A.csproj",
+                "PublishSingleFile=true;EffectiveAnalysisLevel=4.0",
+                None,
+            ),
+            (
+                "A.vbproj",
+                "PublishSingleFile=true;EffectiveAnalysisLevel=4.0",
+                None,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;EffectiveAnalysisLevel=5.0",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;EffectiveAnalysisLevel=4.0;AnalysisLevel=8.0",
+                NO,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;EffectiveAnalysisLevel=4;AnalysisLevel=8-all",
+                NO,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;EffectiveAnalysisLevel=8.0;AnalysisLevel=4.0",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;EffectiveAnalysisLevel=8.0;AnalysisLevel=none",
+                NO,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;EffectiveAnalysisLevel=4.0;AnalysisLevel=latest",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;EffectiveAnalysisLevel=4.0;AnalysisLevel=preview-all",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;EffectiveAnalysisLevel=latest",
+                None,
+            ),
+            (
+                "A.csproj",
+                "PublishSingleFile=true;EffectiveAnalysisLevel=$(Nope)",
+                ROW,
+            ),
+            (
+                "A.csproj",
+                "IsTrimmable=true;EffectiveAnalysisLevel=4.0",
+                ROW,
+            ),
+            (
+                "A.fsproj",
+                "PublishSingleFile=true;EffectiveAnalysisLevel=8.0",
+                NO,
+            ),
             ("A.csproj", "IsTrimmable=true;AnalysisLevel=none", ROW),
             ("A.csproj", "AnalysisLevel=latest", NO),
             // Each other cause, and the switch over all of them.
@@ -13762,6 +13830,12 @@ n = "2"
         ] {
             let body = elements(&format!("TargetFramework=net8.0;{body}"));
             assert_eq!(row(file, &body, ""), want, "{file} {body}");
+        }
+        // No SDK that is looked at has .NET 7 for its latest.
+        for (tfm, want) in [("net7.0", NO), ("net9.0", None), ("net7.0;net8.0", None)] {
+            let body = elements("PublishSingleFile=true;EffectiveAnalysisLevel=4.0");
+            let body = format!("<TargetFrameworks>{tfm}</TargetFrameworks>{body}");
+            assert_eq!(row("A.csproj", &body, ""), want, "{body}");
         }
         // Without its value the switch has the default, not `false`.
         for (body, want) in [
@@ -13792,6 +13866,12 @@ n = "2"
                     "<PublishSingleFile>true</PublishSingleFile><AnalysisLevel {IF}>latest</AnalysisLevel>"
                 ),
                 ROW,
+            ),
+            (
+                format!(
+                    "<PublishSingleFile>true</PublishSingleFile><AnalysisLevel>8.0</AnalysisLevel><EffectiveAnalysisLevel {IF}>4.0</EffectiveAnalysisLevel>"
+                ),
+                None,
             ),
         ] {
             let body = format!("<TargetFramework>net8.0</TargetFramework>{body}");

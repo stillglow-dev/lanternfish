@@ -129,7 +129,8 @@ use crate::version::{Scheme, Version};
 /// of a `Directory.Build.targets` make no note. That was made beside 18 to 24,
 /// and wrote 18, 21 and 25 for its parts. 35: all of these together, and the
 /// compiler to native code or the tools for the browser that a repository gives
-/// a framework for which the SDK has none.
+/// a framework for which the SDK has none, and `EffectiveAnalysisLevel` counts
+/// for the analyzer of a single file.
 /// 20, 22, 23 and 26 to 34 are left out: other changes that are not in here can
 /// have them.
 /// Raise it with every change of these rules: only facts of the same version
