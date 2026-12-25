@@ -209,8 +209,10 @@ impl Version {
 
     /// Which of two versions wins where both are asked for: [`Self::order`],
     /// but for Gradle, which compares their bases first and calls `1.2.3`
-    /// higher than `1.2-4`. `None` also where it asks for the status of the
-    /// module, which `-SNAPSHOT` changes.
+    /// higher than `1.2-4`. Of a release and a snapshot with the same base,
+    /// `1.5` and `1.5-1-SNAPSHOT`, it keeps the release. `None` also where it
+    /// asks for the status of the module, which `-SNAPSHOT` changes, and where
+    /// it keeps the one that it meets first: `1.5` and `1.05`.
     pub fn wins_over(&self, other: &Version) -> Option<Ordering> {
         let (Kind::Gradle(a), Kind::Gradle(b)) = (&self.0, &other.0) else {
             return self.order(other);
@@ -219,13 +221,26 @@ impl Version {
         if bases != Ordering::Equal {
             return Some(bases);
         }
+        if a.base() != b.base() {
+            return None;
+        }
+        if a.is_snapshot_of(b) {
+            return Some(Ordering::Less);
+        }
+        if b.is_snapshot_of(a) {
+            return Some(Ordering::Greater);
+        }
         let order = gradle_order(&a.parts, &b.parts)?;
-        let snapshot = |v: &Gradle| {
-            let last = v.parts.last();
-            last.is_some_and(|p| p.eq_ignore_ascii_case("snapshot"))
-        };
-        let by_status = snapshot(a) != snapshot(b) && a.is_qualified() && b.is_qualified();
+        if order == Ordering::Equal && a.text != b.text {
+            return None;
+        }
+        let by_status = a.is_snapshot() != b.is_snapshot() && a.is_qualified() && b.is_qualified();
         (order == Ordering::Equal || !by_status).then_some(order)
+    }
+
+    /// Whether this is a snapshot that Gradle gives up for the release `v`.
+    pub(super) fn is_snapshot_of(&self, v: &Version) -> bool {
+        matches!((&self.0, &v.0), (Kind::Gradle(a), Kind::Gradle(b)) if a.is_snapshot_of(b))
     }
 
     /// The numbers a Maven version starts with, the ones that a `.` parts.
@@ -944,6 +959,7 @@ fn maven_order(a: &[Item], b: &[Item]) -> Option<Ordering> {
 /// digits and letters. `1.2.3-rc-1` has the base `1.2.3`.
 #[derive(Debug, Clone)]
 pub(super) struct Gradle {
+    text: String,
     parts: Vec<String>,
     base: usize,
 }
@@ -955,6 +971,16 @@ impl Gradle {
 
     fn is_qualified(&self) -> bool {
         self.base < self.parts.len()
+    }
+
+    /// Gradle goes by the end of the text and by its case.
+    fn is_snapshot(&self) -> bool {
+        self.text.ends_with("SNAPSHOT")
+    }
+
+    /// `1.5-1-SNAPSHOT` of `1.5`.
+    fn is_snapshot_of(&self, v: &Gradle) -> bool {
+        self.is_snapshot() && self.is_qualified() && !v.is_qualified() && self.base() == v.base()
     }
 }
 
@@ -994,7 +1020,11 @@ fn read_gradle(s: &str) -> Option<Gradle> {
     // Gradle takes a number that is too long for 64 bits for a text.
     let long = |p: &String| is_digits(p) && p.len() > 18;
     let base = base.unwrap_or(parts.len());
-    (!parts.iter().any(long)).then_some(Gradle { parts, base })
+    (!parts.iter().any(long)).then(|| Gradle {
+        text: s.to_string(),
+        parts,
+        base,
+    })
 }
 
 fn gradle_order(a: &[String], b: &[String]) -> Option<Ordering> {

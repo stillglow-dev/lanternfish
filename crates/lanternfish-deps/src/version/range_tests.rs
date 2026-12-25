@@ -660,7 +660,8 @@ fn the_manifest_says_whose_rules_apply() {
     assert_eq!(of("a/pom.xml"), Rules::Ecosystem);
     assert_eq!(of("a/build.gradle.kts"), Rules::Gradle);
     assert_eq!(of("settings.gradle"), Rules::Gradle);
-    assert_eq!(of("deps.unknown"), Rules::Gradle);
+    assert_eq!(of("gradle/deps.gradle"), Rules::Gradle);
+    assert_eq!(of("deps.unknown"), Rules::Either);
     assert_eq!(Rules::of(Ecosystem::Npm, "package.json"), Rules::Ecosystem);
 }
 
@@ -788,6 +789,18 @@ fn a_gradle_minimum_may_lose_to_a_prerelease_of_more_numbers() {
         // Of a range Gradle takes `1-7`, and of two versions never.
         ("(,1.2.3)", "[1.2.5,2)", None),
         ("(,0.9]", "[1.2.5,2)", Some(false)),
+        // One number of a range counts, and all of a version in brackets.
+        ("(,1.2]", "[1.3.1,2)", None),
+        ("[1.2,)", "[1.3.1,2)", None),
+        ("(,1.2]", "[1.3.1]", Some(false)),
+        ("[1.2,)", "[1.3.1]", Some(true)),
+        ("(,1.3.1]", "[1.3.1]", None),
+        ("(,0.9]", "[1.2,2),[3,4)", None),
+        // One part of a union may have all of them, and only all parts none.
+        ("(,1.0],[2.0,)", "3.0", Some(true)),
+        ("(,1.0],[2.0,)", "1.5", None),
+        ("[0.5,0.9],[2.0,3.0]", "1.5", None),
+        ("[0.5,0.9],[1.0,1.2]", "1.5", Some(false)),
         ("(,1.2.3)", "]1.2.5,2)", None),
         ("(,0.9]", "]1.2.5,2)", Some(false)),
         ("[0.9,)", "]1.2.5,2)", Some(true)),
@@ -824,6 +837,15 @@ fn gradle_compares_the_bases_of_two_versions_first() {
             "{high} {low}"
         );
     }
+    // Of a release and a snapshot of its numbers, the release.
+    let less = Some(std::cmp::Ordering::Less);
+    assert_eq!(winner("1.5-1-SNAPSHOT", "1.5"), less);
+    assert_eq!(winner("1.5", "1.5-1-SNAPSHOT").map(|o| o.reverse()), less);
+    assert_eq!(winner("1.5", "1.5-1-snapshot"), less);
+    // Equal but for their text: the one that comes first.
+    assert_eq!(winner("1.5", "1.05"), None);
+    assert_eq!(winner("1.5-1", "1.5_1"), None);
+    assert_eq!(winner("1.5-1", "1.05"), None);
     // The status of the module decides, and nothing here knows it.
     assert_eq!(winner("1.5-SNAPSHOT", "1.5-alpha"), None);
 }
@@ -853,6 +875,18 @@ fn compat_of_a_gradle_version_is_that_of_a_minimum() {
         ("2.1-1", "2.1.0-alpha", Unknown),
         // The two rules of Maven differ on it.
         ("1.2.3", "1.2-4", Unknown),
+        // Between a release and a snapshot of its numbers Gradle keeps the
+        // release, also where the snapshot is the higher one.
+        ("1.5", "1.5-1-SNAPSHOT", Outside),
+        ("1.5", "1.5-1.SNAPSHOT", Outside),
+        ("1.5", "1.5-1", Satisfies),
+        ("1.5", "1.6-SNAPSHOT", Satisfies),
+        ("1.5-1", "1.5-2-SNAPSHOT", Unknown),
+        ("1.5-1-snapshot", "1.5-1-snapshot-1-SNAPSHOT", Unknown),
+        ("1.5-1-xSNAPSHOT", "1.5-1-0", Unknown),
+        // Neither is above the other: Gradle keeps the one it meets first.
+        ("1.5", "1.05", Unknown),
+        ("1.5-1", "1.5_1", Unknown),
         ("1.5!!", "1.5", Satisfies),
         ("1.5!!", "1.6", Outside),
         ("strictly=1.5", "1.6", Outside),
@@ -863,7 +897,32 @@ fn compat_of_a_gradle_version_is_that_of_a_minimum() {
         ("force=1.5", "1.5", Satisfies),
         ("[1.0,2.0)", "1.6", Satisfies),
         ("[1.0,2.0)", "2.1", Outside),
-        ("[1.5]", "1.6", Outside),
+        // An open upper end leaves out all that starts with its text.
+        ("[1.0,2.0)", "2.0-SNAPSHOT", Outside),
+        ("[1.0,2.0)", "2.0-rc-1", Outside),
+        ("[1.0,2.0]", "2.0-SNAPSHOT", Satisfies),
+        ("[1.0,2.0)", "1.9-SNAPSHOT", Satisfies),
+        ("(,2.0)", "2.0-SNAPSHOT", Outside),
+        ("strictly=[1.0,2.0)", "2.0-SNAPSHOT", Outside),
+        ("[1.0,2.0)!!", "2.0-SNAPSHOT", Outside),
+        // One version in brackets is a minimum, and strict only by `strictly`.
+        ("[1.5]", "1.6", Satisfies),
+        ("[1.5,1.5]", "1.6", Satisfies),
+        ("[1.5]", "1.4", Outside),
+        ("[1.5]", "1.5", Satisfies),
+        ("strictly=[1.5]", "1.6", Outside),
+        // Gradle has no unions, and no such ends.
+        ("[1.0,2.0),[3.0,4.0)", "2.5", Unknown),
+        ("[1.0,2.0),[3.0,4.0)", "1.5", Unknown),
+        ("[,1.5]", "1.6", Unknown),
+        ("[1.5,]", "1.4", Unknown),
+        // A strict version is that text.
+        ("strictly=2.1", "2.01", Outside),
+        ("strictly=2.1", "2.1.0", Outside),
+        ("2.1!!", "2.01", Outside),
+        ("force=2.1", "2.01", Outside),
+        ("strictly=2.1", "${v}", Unknown),
+        ("strictly=2.+", "2.1", Unknown),
         ("require=1.5;reject=1.6", "1.6", Unknown),
         ("strictly=[1,2);reject=1.6", "1.6", Unknown),
         ("prefer=1.5", "1.6", Unknown),
@@ -873,6 +932,43 @@ fn compat_of_a_gradle_version_is_that_of_a_minimum() {
     ] {
         assert_eq!(of(declared, published), want, "{declared} {published}");
     }
+}
+
+/// Where Maven takes what Gradle refuses, or the other way round, a file that
+/// does not say which of them reads it settles nothing.
+#[test]
+fn compat_is_unknown_where_the_tool_decides_and_is_not_known() {
+    use Compat::{Outside, Satisfies, Unknown};
+    for (declared, published, maven, gradle, either) in [
+        ("[1.0,2.0)", "2.0-SNAPSHOT", Satisfies, Outside, Unknown),
+        ("[1.0,2.0)", "2.1", Outside, Outside, Outside),
+        ("[1.0,2.0)", "1.7", Satisfies, Satisfies, Satisfies),
+        ("[1.5]", "1.6", Outside, Satisfies, Unknown),
+        ("[1.5]", "1.5", Satisfies, Satisfies, Satisfies),
+        ("[1.5]", "1.4", Outside, Outside, Outside),
+        ("[1.0,2.0),[3.0,4.0)", "1.5", Satisfies, Unknown, Unknown),
+        ("1.5", "1.5-1-SNAPSHOT", Outside, Outside, Unknown),
+        ("1.5", "1.6", Outside, Satisfies, Satisfies),
+    ] {
+        for (rules, want) in [
+            (Rules::Ecosystem, maven),
+            (Rules::Gradle, gradle),
+            (Rules::Either, either),
+        ] {
+            let got = compat(
+                Ecosystem::Maven,
+                rules,
+                Some(declared),
+                None,
+                Some(published),
+            );
+            assert_eq!(got.0, want, "{rules:?} {declared} {published}");
+        }
+    }
+    // A lock names one version, and its text is that version.
+    let locked = |rules| compat(Ecosystem::Maven, rules, None, Some("2.1"), Some("2.01")).0;
+    assert_eq!(locked(Rules::Ecosystem), Satisfies);
+    assert_eq!(locked(Rules::Gradle), Unknown);
 }
 
 #[test]
