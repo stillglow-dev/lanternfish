@@ -37,6 +37,8 @@ pub(super) struct Reach {
     pub(super) applies: Vec<(u32, Target)>,
     /// Every word of it.
     pub(super) words: HashSet<String>,
+    /// What matters when some of the build logic is away.
+    pub(super) strange: super::gradle::away::Strange,
 }
 
 /// How a script or a class names a plugin that it applies.
@@ -700,6 +702,7 @@ pub(super) fn of_script(toks: &[Tok], m: &[usize], kotlin: bool, of: rule::Of<'_
             .chain(applies_a_value(toks, m))
             .collect(),
         words: words(toks, m, kotlin),
+        strange: super::gradle::away::strange(&rule::View { toks, m, kotlin }, of),
     }
 }
 

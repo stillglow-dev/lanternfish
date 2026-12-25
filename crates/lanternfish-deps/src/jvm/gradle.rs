@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{Out, at, dep, gradle_reach, join, maven_coord, toml, version_constraint};
 
+pub(in crate::jvm) mod away;
 mod given;
 mod places;
 pub(in crate::jvm) mod rule;
@@ -741,6 +742,13 @@ struct Facts {
     included: usize,
     /// An `includeBuild` that was not.
     include_unread: bool,
+    /// It names projects in a way that is not read.
+    names_unread: bool,
+    /// The same of the folder of a project.
+    places_unread: bool,
+    /// How many `include` and places of projects were read.
+    named: usize,
+    placed: usize,
     /// The line that gives a project a build file under another name than
     /// those of [`script_kind`].
     build_file: Option<u32>,
@@ -1455,6 +1463,26 @@ impl Scanner<'_> {
         if self.settings {
             let named = self.toks.iter().filter(|t| t.is_id("includeBuild"));
             self.f.include_unread = named.count() > self.f.included;
+            let count = |of: &dyn Fn(usize, &Tok) -> bool| {
+                let all = self.toks.iter().enumerate();
+                all.filter(|(i, t)| of(*i, t)).count()
+            };
+            // Not the `include` of a set of files.
+            let member = |i: usize| {
+                i > 1 && self.toks[i - 1].is_p('.') && !self.toks[i - 2].is_id("settings")
+            };
+            let names = count(&|i, t| t.is_id("include") && !member(i));
+            let sets = |i: usize| {
+                self.tok(i + 1).is_some_and(|t| t.is_p('='))
+                    && !self.tok(i + 2).is_some_and(|t| t.is_p('='))
+            };
+            let places = count(&|i, t| {
+                t.is_id("setProjectDir")
+                    || t.is_id("includeFlat")
+                    || (t.is_id("projectDir") && sets(i))
+            });
+            self.f.names_unread = names > self.f.named;
+            self.f.places_unread = places > self.f.placed;
             self.f.build_file = self.build_file();
         }
         // After the nesting cap.
@@ -1665,6 +1693,7 @@ impl Scanner<'_> {
         let t = self.tok(i)?.clone();
         if t.is_id("include") {
             let (args, end) = call_args(self.toks, self.m, i)?;
+            let notes = self.f.notes.len();
             for a in args {
                 match a.as_slice() {
                     [s] if s.kind == Kind::Str && !s.text.contains('$') => {
@@ -1681,10 +1710,13 @@ impl Scanner<'_> {
                     )),
                 }
             }
+            self.f.named += usize::from(self.f.notes.len() == notes);
             return Some(end);
         }
         if t.is_id("includeFlat") {
             let (args, end) = call_args(self.toks, self.m, i)?;
+            let before = self.f.include_flat.len();
+            let all = args.len();
             for a in args {
                 if let [s] = a.as_slice()
                     && s.kind == Kind::Str
@@ -1693,6 +1725,7 @@ impl Scanner<'_> {
                     self.f.include_flat.push((format!(":{}", s.text), s.line));
                 }
             }
+            self.f.placed += usize::from(self.f.include_flat.len() == before + all);
             return Some(end);
         }
         if t.is_id("includeBuild") {
@@ -1743,7 +1776,12 @@ impl Scanner<'_> {
             };
             match (prop.text.as_str(), strs.as_slice()) {
                 ("name", [s]) => self.f.renames.push((path, s.text.clone(), s.line)),
-                ("projectDir", [.., s]) => self.f.project_dirs.push((path, s.text.clone())),
+                ("projectDir", [.., s]) => {
+                    let read = included_path(rhs);
+                    self.f.placed += usize::from(read.is_some());
+                    let dir = read.unwrap_or(s.text.clone());
+                    self.f.project_dirs.push((path, dir));
+                }
                 (p, _) => self.f.notes.push((
                     t.line,
                     format!("project({path}).{p} = {} needs evaluation", text_of(rhs)),

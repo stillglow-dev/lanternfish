@@ -97,8 +97,11 @@ use crate::version::{Scheme, Version};
 /// npm's and Cargo's are, and so is a submodule at a path that is not UTF-8.
 /// 18: so are a Gradle plugin whose sources can be in a link or a submodule
 /// below `buildSrc` or an included build, and a project of `includeFlat` that
-/// is one; a submodule whose path has a U+FFFD of its own has its edge.
-pub const RESOLVER_VERSION: &str = "18";
+/// is one; a submodule whose path has a U+FFFD of its own has its edge. 19:
+/// one rule for Gradle build logic of which any part is in a link or a
+/// submodule notes every script that can use it, whatever version a plugin
+/// has there, and so does a `buildSrc` with other folders of sources.
+pub const RESOLVER_VERSION: &str = "19";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

@@ -960,8 +960,18 @@ mod tests {
         assert!(none.is_empty() && notes.is_empty(), "{notes:?}");
 
         // A workspace can have a member in it all the same.
-        let paths: Vec<String> = gitlinks(&named).into_iter().map(|g| g.path).collect();
-        assert_eq!(paths, ["vendor/go.mod", "\u{FFFD}/go.mod"]);
+        // Two paths that read the same are told apart.
+        let same = entry(EntryMode::Gitlink, "\u{FFFD}/go.mod", 0);
+        let links = gitlinks(&[&named[..], &[same]].concat());
+        let links: Vec<_> = links.iter().map(|g| (g.path.as_str(), g.is_text)).collect();
+        assert_eq!(
+            links,
+            [
+                ("vendor/go.mod", true),
+                ("\u{FFFD}/go.mod", false),
+                ("\u{FFFD}/go.mod", true)
+            ]
+        );
 
         let mut with_link = entries.clone();
         with_link.push(TreeEntry {

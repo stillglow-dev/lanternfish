@@ -1701,6 +1701,34 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Not("build.gradle"),
     ),
+    // Whatever is away, wherever the logic is, and however it is used.
+    (
+        "k/gradle-included-nested",
+        LEFT,
+        &[
+            ("settings.gradle", "includeBuild 'build-logic'\n"),
+            (
+                "build.gradle",
+                "plugins { id 'org.ex.own' version '1.0' }\n",
+            ),
+            ("build-logic/settings.gradle", "includeBuild '../base'\n"),
+            ("build-logic/build.gradle", PLUGINS.1),
+            ("build-logic/src/main/java/A.java", "class A {}\n"),
+            ("base/build.gradle", PLUGINS.1),
+            ("base/src", SUBMODULE),
+        ],
+        Not("build.gradle"),
+    ),
+    gradle!(
+        "k/gradle-buildsrc-helper",
+        Not("build.gradle"),
+        "org.ex.Helper.deps(project)\n",
+        PLUGINS,
+        (
+            "buildSrc/src/main/java/org/ex",
+            "link:../../../../../../secret-target"
+        )
+    ),
     gradle!(
         "k/gradle-buildsrc-src-unused",
         Healthy,

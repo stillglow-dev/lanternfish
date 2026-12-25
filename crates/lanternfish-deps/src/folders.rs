@@ -21,6 +21,7 @@ pub(crate) fn from_folder<'p>(folder: &str, path: &'p str) -> &'p str {
 
 /// The order: a path, then all below it, then the next.
 fn order(a: &str, b: &str) -> Ordering {
+    crate::work::step(a.len().min(b.len()));
     let differs = a.bytes().zip(b.bytes()).find(|(x, y)| x != y);
     match differs {
         None => a.len().cmp(&b.len()),
