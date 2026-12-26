@@ -325,7 +325,10 @@ PY
   python3 -I "$W/server.py" "$W/www" "$W/ca/cert.pem" "$W/ca/key.pem" 0 "$W/port" 30 2>"$W/server.log" &
   SRV_PID=$!
   release
-  for _ in $(seq 1 100); do [[ -s "$W/port" ]] && break; sleep 0.1; done
+  for _ in $(seq 1 100); do
+    [[ ! -s "$W/port" ]] && kill -0 "$SRV_PID" 2>/dev/null || break # it has ended: nothing to wait for
+    sleep 0.1
+  done
   [[ -s "$W/port" ]] || { cat "$W/server.log" >&2; die "the local HTTPS server did not start"; }
   PORT="$(cat "$W/port")"
   printf 'cacert = "%s"\n' "$W/ca/trust.pem" >"$W/curlrc"
