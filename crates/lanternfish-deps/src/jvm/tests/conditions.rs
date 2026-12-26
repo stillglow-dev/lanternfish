@@ -511,6 +511,9 @@ fn a_condition_on_a_name_that_is_not_known_is_not_read() {
     let renamed = "project(':a').name = 'b'";
     assert_eq!(of(renamed, by_name), "a b");
     assert_eq!(of(renamed, by_path), "a/c? a? b?");
+    // The path that a script names it by has that name.
+    let own = "if (project(':b').name == 'b') { D }";
+    assert_eq!(of("project(':a:c').name = 'd'", own), ".");
     let any = "rootProject.children.each { it.name = x }";
     assert_eq!(of(any, by_name), "a/c? a? b?");
     assert_eq!(of(any, by_path), "a/c? a? b?");
@@ -520,7 +523,7 @@ fn a_condition_on_a_name_that_is_not_known_is_not_read() {
     assert_eq!(rows(&read(&files)), ".?");
     files[1].1 = "if (rootProject.name == 'r') { D }".replace('D', D);
     assert_eq!(rows(&read(&files)), ".?");
-    // Of projects without a script it is not said for which ones it holds.
+    // One without a script has the row in the module of the script with the block.
     let mut files = build(
         false,
         "",
@@ -528,7 +531,7 @@ fn a_condition_on_a_name_that_is_not_known_is_not_read() {
         "",
     );
     files.retain(|(p, _)| !p.contains('/'));
-    assert_eq!(rows(&read(&files)), ".?");
+    assert_eq!(rows(&read(&files)), ".");
 }
 
 /// The row says why, and what holds for no project is not dropped without a
@@ -907,4 +910,214 @@ fn a_block_over_a_list_of_one_is_one_for_that_project() {
             ),
         ],
     );
+}
+
+/// What a filter of projects, a loop and a block in a block go over.
+#[test]
+fn what_a_condition_is_asked_for_has_to_be_known() {
+    check(
+        false,
+        &[
+            // Of a project that is not known they are not known either.
+            (
+                "configure(project(q).subprojects.findAll { it.path != ':b' }) { D }",
+                "a/c? a? b?",
+            ),
+            (
+                "configure(project(':a').subprojects.findAll { it.name == 'c' }) { D }",
+                "a/c",
+            ),
+            (
+                "configure(project(':a').subprojects.findAll { it.name == 'x' }) { D }",
+                "",
+            ),
+            (
+                "configure([project(':a')].findAll { it.name == 'a' }) { D }",
+                "a",
+            ),
+            (
+                "configure([project(':a')].findAll { it.name == 'b' }) { D }",
+                "",
+            ),
+            // The project of the block has it too.
+            (
+                "subprojects { if (name == 'a') { allprojects.each { it.D } } }",
+                "a/c? a? b?",
+            ),
+            // The filter around can leave out the one that has it.
+            (
+                "configure(subprojects.findAll { q }) { if (name == 'a') { rootProject.subprojects { D } } }",
+                "a/c? a? b?",
+            ),
+        ],
+    );
+    check(
+        true,
+        &[
+            // Each turn of a loop has a variable of its own.
+            (
+                "for (p in subprojects) { p.afterEvaluate { p.D } }",
+                "a a/c b",
+            ),
+            // A label that is no function ends there, and not behind that.
+            (
+                "subprojects lit@{ if (name == \"a\") return@lit }\nsubprojects { D }",
+                "a a/c b",
+            ),
+        ],
+    );
+}
+
+/// With more than so many conditions, branches or brackets nothing is certain, and
+/// no row goes to a project for certain that has none.
+#[test]
+fn conditions_behind_the_limits_are_not_read() {
+    let nested = |n: usize| {
+        let open: String = (0..n).map(|k| format!("if (name != 'z{k}') {{ ")).collect();
+        let last = "if (name == 'b') { } else { D }";
+        format!("subprojects {{ {open}{last}{} }}", " }".repeat(n))
+    };
+    let labels = |n: usize, falls: bool| {
+        let ends = if falls { "" } else { "break\n" };
+        let all: String = (0..n)
+            .map(|k| format!("case 'z{k}': println(1)\n{ends}"))
+            .collect();
+        format!("subprojects {{ switch (name) {{ {all}case 'b': D\n }} }}")
+    };
+    let brackets = |n: usize| {
+        let (open, close) = ("(".repeat(n), ")".repeat(n));
+        format!("subprojects {{ if ({open}name == 'b'{close}) {{ D }} }}")
+    };
+    let long = |n: usize| {
+        let more = "println(1)\n".repeat(n);
+        format!("for (p in subprojects) {{ {more}p.D }}")
+    };
+    let open = "a/c? a? b?";
+    for (root, want) in [
+        (nested(20), "a a/c"),
+        (nested(47), open),
+        (nested(60), open),
+        (labels(20, false), "b"),
+        (labels(40, false), open),
+        (labels(5, true), "b"),
+        (labels(12, true), open),
+        (brackets(5), "b"),
+        (brackets(12), open),
+        (long(20), "a a/c b"),
+        (long(400), open),
+    ] {
+        check(false, &[(&root, want)]);
+    }
+    let when = |n: usize| {
+        let all: String = (0..n).map(|k| format!("\"z{k}\" -> {{ }}\n")).collect();
+        format!("subprojects {{ when (name) {{ {all}\"b\" -> {{ D }}\n }} }}")
+    };
+    check(true, &[(&when(20), "b"), (&when(40), open)]);
+    // So many projects are asked for a block in a block.
+    let many = |n: usize| {
+        let root = "subprojects { if (name == 'a') { rootProject.subprojects { D } } }";
+        let mut files = build(false, "", &root.replace('D', D), "");
+        let more: String = (0..n).map(|k| format!("include 'p{k}'\n")).collect();
+        files[0].1.push_str(&more);
+        rows(&read(&files))
+    };
+    assert_eq!(many(20), "a a/c b");
+    assert_eq!(many(300), open);
+}
+
+/// A project without a script can be the one for which a condition holds.
+#[test]
+fn a_condition_can_hold_for_a_project_without_a_script() {
+    let root = "subprojects { if (name == 'a') { rootProject.subprojects { D } } }";
+    let mut files = build(false, "", &root.replace('D', D), "");
+    files.retain(|(p, _)| !p.starts_with("a/"));
+    assert_eq!(rows(&read(&files)), "b");
+}
+
+/// Whether a project has a plugin is known when each script is that says so.
+#[test]
+fn a_plugin_behind_what_is_not_followed_may_be_there() {
+    let with = |root: &str, own: &str, more: &[(String, String)]| {
+        let waits = "subprojects { plugins.withId('java') { D } }".replace('D', D);
+        let mut files = build(false, "", &format!("{waits}\n{root}"), own);
+        files.extend(more.iter().cloned());
+        rows(&read(&files))
+    };
+    let two = |c: &str, plugin: &str| {
+        let text = format!("subprojects {{ apply plugin: {plugin} }}\n");
+        let own = ("two.gradle".into(), text);
+        with(&format!("{c}apply from: 'two.gradle'"), "", &[own])
+    };
+    for plugin in ["'java'", "JavaPlugin"] {
+        assert_eq!(two("", plugin), "a a/c b", "{plugin}");
+        assert_eq!(two("if (q) ", plugin), "a/c? a? b?", "{plugin}");
+    }
+    let chain = |n: usize| {
+        let apply = |k: usize| format!("apply from: rootProject.file('s{k}.gradle')\n");
+        let all = (0..n).map(|k| {
+            let last = "apply plugin: 'java'\n".to_string();
+            (
+                format!("s{k}.gradle"),
+                if k + 1 < n { apply(k + 1) } else { last },
+            )
+        });
+        with("", &apply(0), &all.collect::<Vec<_>>())
+    };
+    assert_eq!(chain(5), "a");
+    // One time for certain is enough.
+    let apply = "apply from: rootProject.file('s0.gradle')";
+    let java = (
+        "s0.gradle".to_string(),
+        "apply plugin: 'java'\n".to_string(),
+    );
+    let own = format!("if (q) {{ {apply} }}\n{apply}");
+    assert_eq!(with("", &own, &[java]), "a");
+    assert_eq!(chain(12), "a?");
+}
+
+/// A project whose place is not known need not be below the one that has it.
+#[test]
+fn a_block_in_a_block_needs_the_place_of_a_project() {
+    let of = |more: &str| {
+        let root = "allprojects { if (name == 'a') { subprojects { D } } }";
+        rows(&read(&build(false, more, &root.replace('D', D), "")))
+    };
+    assert_eq!(of(""), "a/c");
+    let moved = "for (n in [':a:c']) { project(n).projectDir = file(q) }";
+    assert_eq!(of(moved), "a/c? a? b?");
+}
+
+/// The project that a condition holds for need not be one of the block around.
+#[test]
+fn a_project_that_may_not_be_in_the_block_around_does_not_settle_it() {
+    let of = |moved: &str| {
+        let own = "subprojects { plugins.withId('java') { rootProject.subprojects { D } } }";
+        let more = format!("include 'a:d'\n{moved}");
+        let mut files = build(false, &more, "", &own.replace('D', D));
+        files[3].1 = "apply plugin: 'java'\n".into();
+        files.push(("a/d/build.gradle".into(), String::new()));
+        rows(&read(&files))
+    };
+    assert_eq!(of(""), "a a/c a/d b");
+    assert_eq!(
+        of("project(':a:c').projectDir = file(q)"),
+        "a/c? a/d? a? b?"
+    );
+}
+
+/// A script names a project by its path, and settings that are not read in full can
+/// have given it another name.
+#[test]
+fn the_name_of_another_project_can_be_a_given_one() {
+    let of = |more: &str, root: &str| {
+        let files = build(false, more, &root.replace('D', D), "");
+        rows(&read(&files))
+    };
+    let named = "rootProject.children.each { it.name = \"x-${it.name}\" }\n";
+    let is = "if (project(':a').name == 'a') { D }";
+    assert_eq!(of("", is), ".");
+    assert_eq!(of(named, is), ".?");
+    let each = format!("subprojects {{ {is} }}");
+    assert_eq!(of("", &each), "a a/c b");
+    assert_eq!(of(named, &each), "a/c? a? b?");
 }

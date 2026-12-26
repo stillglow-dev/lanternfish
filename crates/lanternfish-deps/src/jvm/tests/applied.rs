@@ -52,10 +52,28 @@ fn a_script_applied_in_a_block_is_for_its_projects() {
         ("subprojects { if (name == 'a') P; }", "a=g:a"),
         ("subprojects { if (x) { P; } }", "a/c=g:c? a=g:a? b=g:b?"),
         (
-            "subprojects { apply plugin: 'maven-publish'\n plugins.withId('maven-publish') { P; } }",
+            "subprojects { apply plugin: 'maven-publish'\n pluginManager.withPlugin('maven-publish') { P; } }",
             "a/c=g:c a=g:a b=g:b",
         ),
-        ("subprojects { plugins.withId('java') { P; } }", ""),
+        (
+            "subprojects { pluginManager.withPlugin('java') { P; } }",
+            "",
+        ),
+        // Up to Gradle 8 it is applied to the root project.
+        (
+            "subprojects { apply plugin: 'maven-publish'\n plugins.withId('maven-publish') { P; } }",
+            "a/c=g:c? a=g:a? b=g:b? ~g:r",
+        ),
+        ("subprojects { plugins.withId('java') { P; } }", "~g:r"),
+        (
+            "subprojects { afterEvaluate { P; } }",
+            "a/c=g:c? a=g:a? b=g:b? ~g:r",
+        ),
+        (
+            "subprojects { afterEvaluate { project.P; } }",
+            "a/c=g:c a=g:a b=g:b",
+        ),
+        ("project(':a').afterEvaluate { P; }", ".=g:r"),
         // One that applies the other, in a block and as a block.
         (
             "subprojects { apply from: \"$rootDir/two.gradle\" }",
@@ -473,6 +491,22 @@ fn the_plugin_for_plugins_publishes_by_itself() {
             "a=g:a?",
         ),
         ("", &with("M;").replace("'my.x'", "q"), "a=g:a ~*:*"),
+        // Whether they are published by themselves can be open.
+        (
+            "",
+            &with("M;if (q) { gradlePlugin.automatedPublishing = false }"),
+            &format!("a=g:a? a={marker}?"),
+        ),
+        (
+            "",
+            &with("M;gradlePlugin.automatedPublishing = q"),
+            &format!("a=g:a? a={marker}?"),
+        ),
+        (
+            "",
+            &with("M;gradlePlugin.automatedPublishing = true"),
+            &format!("a=g:a a={marker}"),
+        ),
     ]);
 }
 
@@ -504,7 +538,8 @@ fn a_group_of_the_root_is_not_that_of_the_others() {
     let unread = format!("{own}{version}\napply plugin: 'y.z'");
     assert_eq!(of(&unread, &[]), "a/c=g:c a=g:a ~*:a ~*:c");
     let away = format!("{own}{version}\nproject(':a').group = q");
-    assert_eq!(of(&away, &[]), "a/c=g:c a=g:a ~*:a ~*:c");
+    // That of the other one is known.
+    assert_eq!(of(&away, &[]), "a/c=r.a:c a=g:a ~*:a");
     // Code of the build that hands it on, to the projects that use some.
     for code in [
         "class C { void apply(Project p) { p.setProperty(\"group\", p.getRootProject().findProperty(\"group\")) } }",
@@ -520,4 +555,48 @@ fn a_group_of_the_root_is_not_that_of_the_others() {
         files.push(("buildSrc/src/main/groovy/C.groovy".into(), code.into()));
         assert_eq!(super::publications::of(&files), "a=g:a", "{code}");
     }
+}
+
+/// That a script is not applied to one project says nothing of the others.
+#[test]
+fn a_script_that_is_not_applied_says_nothing_of_others() {
+    let root = "allprojects { group = 'g'; version = '1' }\nproject(':b') { if (name == 'q') { apply from: rootProject.file('each.gradle') } }";
+    let own = "apply plugin: 'maven-publish'\napply plugin: 'y.z'";
+    let mut files = build(false, "", root, own);
+    let each = format!("subprojects {{ {} }}\n", PUB.replace('X', ""));
+    files.push(("each.gradle".into(), each));
+    assert_eq!(of(&files), "a=g:a?");
+}
+
+/// What stands in the closure of `afterEvaluate` in a block for others: a bare `apply`
+/// is for the root project up to Gradle 8, and so is then what needs its plugin.
+#[test]
+fn a_late_plugin_can_be_one_of_the_root_project() {
+    let with = |body: &str| {
+        let root = format!("allprojects {{ group = 'g' }}\nsubprojects {{ {body} }}");
+        of(&build(false, "", &root, ""))
+    };
+    let p = "publishing { publications { m(MavenPublication) { } } }";
+    let plugin = "apply plugin: 'maven-publish'";
+    let every = "a/c=g:c a=g:a b=g:b";
+    assert_eq!(
+        with(&format!("afterEvaluate {{ {plugin}\n {p} }}")),
+        "a/c=g:c? a=g:a? b=g:b? ~g:r"
+    );
+    let own = format!("afterEvaluate {{ project.{plugin}\n {p} }}");
+    assert_eq!(with(&own), every);
+    assert_eq!(with(&format!("{plugin}\n afterEvaluate {{ {p} }}")), every);
+    // Another plugin does not matter to it, and neither does one that is there.
+    let java = format!("{plugin}\n afterEvaluate {{ apply plugin: 'java'\n {p} }}");
+    assert_eq!(with(&java), every);
+    let twice = format!("{plugin}\n afterEvaluate {{ {plugin}\n {p} }}");
+    assert_eq!(with(&twice), "a/c=g:c a=g:a b=g:b ~g:r");
+    // Kotlin has no such method.
+    let kotlin = "subprojects { afterEvaluate { P; } }";
+    let kotlin = applied(
+        true,
+        &kotlin.replace("P;", "apply(from = \"$rootDir/pub.gradle\")\n"),
+        "",
+    );
+    assert_eq!(kotlin, every);
 }

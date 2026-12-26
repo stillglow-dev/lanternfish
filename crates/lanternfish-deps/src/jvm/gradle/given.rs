@@ -294,6 +294,8 @@ enum Got<'g> {
     Of(String, Here<'g>),
     /// Of a property file.
     Text(&'g str),
+    /// One that was worked out.
+    Own(String),
     /// One that was not seen.
     Unknown,
 }
@@ -306,6 +308,7 @@ impl Got<'_> {
                 (!(*interp && text.contains('$'))).then_some(text)
             }
             Got::Text(t) => Some(t),
+            Got::Own(t) => Some(t.as_str()),
             _ => None,
         }
     }
@@ -927,6 +930,14 @@ impl Gradle<'_> {
                 self.projects.get(at)?
             }
         };
+        let part = super::Part::of(name).filter(|_| u.how != How::Own);
+        if let Some(part) = part {
+            // A variable of the code has the name, and its value was not seen.
+            if u.how == How::Name && f.values.declares(key, here.at) {
+                return found.pop();
+            }
+            return self.coordinate(here, start, part, u.other).or(found.pop());
+        }
         let root = start.root.as_str();
         let mut levels = self.up(start);
         // Of a project whose path is not known, the root is above it and any
@@ -1092,6 +1103,37 @@ impl Gradle<'_> {
         found.into_iter().nth(known.unwrap_or(0))
     }
 
+    /// The group or the version of `start`, as the code in `here` sees it.
+    fn coordinate<'g>(
+        &'g self,
+        here: Here<'g>,
+        start: &'g Project,
+        part: super::Part,
+        other: bool,
+    ) -> Option<Got<'g>> {
+        let name = part.word();
+        let until = here.at.map(|at| (here.runs, here.script, at));
+        let mut has = self.has_there(start, part, until);
+        // Code that runs later sees what is there then.
+        if here.top && self.from.borrow().lazy {
+            let end = self.has_there(start, part, None);
+            has.sure &= end.sure && end.value == has.value;
+        }
+        if !has.sure || other && !has.given {
+            self.doubt(name);
+        }
+        // An extra property of the name can be meant.
+        let extra = self.givers(start, name).into_iter().any(|(var, _)| {
+            step(1);
+            let by = self.scripts.get(var.by).map(|s| &s.facts);
+            by.is_some_and(|f| f.values.extra.contains(name) || f.vars.contains_key(name))
+        });
+        if extra {
+            self.doubt(name);
+        }
+        has.value.map(Got::Own)
+    }
+
     /// What the script `s` gives the property `name` of every other project.
     fn spread_of(&self, s: usize, name: &str) -> Option<&(usize, Option<String>)> {
         self.scripts.get(s)?.facts.values.spread.get(name)
@@ -1099,7 +1141,7 @@ impl Gradle<'_> {
 
     /// Whether the root script of `r` may have projects evaluated before it
     /// gets to the token `at`, itself or by what it applies.
-    fn turns_before(&self, r: &Project, at: usize) -> bool {
+    pub(super) fn turns_before(&self, r: &Project, at: usize) -> bool {
         let of = self.scripts.get(r.script).map(|s| &s.facts.values);
         let own = of.and_then(|v| v.turns).is_some_and(|t| t < at);
         let any = |root: Option<String>| self.places.away.get(&root).is_some_and(|a| a.turns);
@@ -1111,7 +1153,7 @@ impl Gradle<'_> {
 
     /// Whether a script can have a project of the build `root` evaluated before
     /// those above it.
-    fn jumps(&self, root: &str) -> bool {
+    pub(super) fn jumps(&self, root: &str) -> bool {
         let of = |r: Option<String>| self.places.away.get(&r).is_some_and(|a| a.jumps);
         of(None) || of(Some(root.to_string()))
     }
@@ -1252,6 +1294,7 @@ impl Gradle<'_> {
         };
         match got {
             Got::Text(t) => Some(t.to_string()),
+            Got::Own(t) => Some(t),
             Got::Unknown => None,
             Got::Of(expr, at) => self.resolve_expr(at, &expr, depth + 1),
             Got::Val(Val::Lit { text, interp }, at) => {

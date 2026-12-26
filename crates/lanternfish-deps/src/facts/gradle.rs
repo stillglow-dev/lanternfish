@@ -1588,6 +1588,9 @@ struct Ctx {
     constraints: bool,
     buildscript: bool,
     resolution: bool,
+    /// In the `dependencyManagement` of the Spring plugin, whose entries give a
+    /// version and are no use.
+    managed: bool,
 }
 
 const NOT_CONFIG: &[&str] = &[
@@ -1919,8 +1922,9 @@ impl Scanner<'_> {
         match name {
             "dependencies" => {
                 c.deps = true;
-                c.constraints = false;
+                c.constraints = ctx.managed;
             }
+            "dependencyManagement" => c.managed = true,
             "constraints" if ctx.deps => c.constraints = true,
             "buildscript" => c.buildscript = true,
             "resolutionStrategy" => c.resolution = true,
@@ -2282,7 +2286,10 @@ impl Scanner<'_> {
             self.out.cross_project = true;
             return;
         }
-        let scope = config_scope(config, ctx.buildscript, false);
+        let scope = match ctx.managed {
+            true => Scope::Compile,
+            false => config_scope(config, ctx.buildscript, false),
+        };
         let rich = closure
             .map(|(a, b)| self.rich_closure(a, b))
             .unwrap_or_default();

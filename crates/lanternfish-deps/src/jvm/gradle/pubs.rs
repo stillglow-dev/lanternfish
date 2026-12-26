@@ -23,14 +23,14 @@ use crate::work::step;
 const MAX_PUBS: usize = 64;
 
 /// Most projects without a script that are looked at for them, in one build.
-const MAX_BARE: usize = 2_000;
+pub(super) const MAX_BARE: usize = 2_000;
 
 /// Most calls in a row behind a function that gives publications.
 const MAX_CHAIN: usize = 8;
 
 /// Whether what is in the block is of the same thing as what is around it.
 fn is_passed(b: &Block) -> bool {
-    const SAME: &[&str] = &["also", "each", "forEach", "let", "run"];
+    const SAME: &[&str] = &["afterEvaluate", "also", "each", "forEach", "let", "run"];
     is_control(&b.name) || SAME.contains(&b.name.as_str())
 }
 
@@ -63,8 +63,12 @@ pub(super) struct Declared {
     pub(super) changes: bool,
     /// It runs when the project is read (`afterEvaluate`).
     late: bool,
+    /// It is made when something asks for it: `register`.
+    lazy: bool,
     /// It is a name of the archives, and no publication.
     archives: bool,
+    /// The id of the plugin that the project registers there.
+    marker: Option<super::gradle_reach::Named>,
 }
 
 impl Declared {
@@ -97,7 +101,10 @@ pub(super) struct Found {
     pub(super) doubt: bool,
     /// `None`: it is not known.
     pub(super) artifact: Option<String>,
+    /// `None`: that of the project, unless `open`.
     pub(super) version: Option<String>,
+    /// It gives itself a version that is not known.
+    pub(super) open: bool,
     /// The name is that of the project, which can have another one.
     pub(super) guess: bool,
     /// It says its `artifactId` itself.
@@ -130,7 +137,10 @@ impl Found {
             // A block that need not run leaves the name open: it is a guess.
             let same = self.artifact == new.artifact;
             self.guess = new.guess || !(sure || same);
-            self.artifact.clone_from(&new.artifact);
+            // For a guess the one that is known is better than none.
+            if sure || new.artifact.is_some() {
+                self.artifact.clone_from(&new.artifact);
+            }
             (self.script, self.line) = (new.script, new.line);
         } else if fresh && self.artifact.as_deref() != own {
             self.guess = true;
@@ -143,7 +153,13 @@ impl Found {
         } else if fresh {
             self.doubt |= self.group.is_some();
         }
-        self.version = new.version.clone().or(self.version.take());
+        if new.open || new.version.is_some() {
+            let same = !new.open && !self.open && new.version == self.version;
+            self.open = new.open || !(sure || same);
+            self.version.clone_from(&new.version);
+        } else if fresh {
+            self.open |= self.version.is_some();
+        }
         self.says |= new.says;
     }
 }
@@ -265,11 +281,13 @@ impl Scanner<'_> {
             return;
         };
         let (called, line) = (called.text.clone(), called.line);
-        let around = blocks.iter().rev().find(|b| !is_control(&b.name));
+        let passes = |b: &&Block| is_control(&b.name) || b.name == "afterEvaluate";
+        let around = blocks.iter().rev().find(|b| !passes(b));
         let member = word > 1 && p(word - 1, '.');
         let named = member && self.toks[word - 2].is_id("publications");
         let inside = !member && around.is_some_and(|b| b.name == "publications");
-        if !(named || inside) || is_control(&called) || called == "publications" {
+        let other = ["afterEvaluate", "publications"].contains(&called.as_str());
+        if !(named || inside) || is_control(&called) || other {
             return;
         }
         let finds = FINDS.contains(&called.as_str());
@@ -301,11 +319,7 @@ impl Scanner<'_> {
         blocks: &[Block],
     ) {
         let p = |k: usize, c: char| self.tok(k).is_some_and(|t| t.is_p(c));
-        let to = blocks.iter().enumerate().rev().find_map(|(k, b)| {
-            let on = b.name == "publishing" || b.name == "publications";
-            let word = self.callee(b.at).filter(|_| on)?;
-            self.receiver(word, blocks.get(..k)?)
-        });
+        let to = self.publishing_of(blocks);
         let to = to.unwrap_or_else(|| self.targets(blocks));
         let mut found = Declared {
             at: word,
@@ -323,7 +337,9 @@ impl Scanner<'_> {
             version: Named::Its,
             changes,
             late: is_late(blocks),
+            lazy: self.is_lazy(word, blocks),
             archives: false,
+            marker: None,
         };
         // `withType<MavenPublication>().configureEach {`, `.matching { ... }.all {`.
         for _ in 0..MAX_CHAIN {
@@ -357,10 +373,237 @@ impl Scanner<'_> {
         if found.says_nothing() && changes && found.name.is_none() {
             return;
         }
-        match self.f.pubs.len() {
-            0..MAX_PUBS => self.f.pubs.push(found),
+        self.keep(found);
+    }
+
+    fn keep(&mut self, found: Declared) {
+        // Perhaps it is one of the project of the script: see `whose_apply`.
+        let either = found.conds.iter().any(|c| self.eithers.contains(c));
+        let own = either.then(|| {
+            self.f.conds.push(super::cond::Cond::Open);
+            Declared {
+                to: Vec::new(),
+                for_unknown: false,
+                names: super::Names::Script,
+                conds: vec![self.f.conds.len() - 1],
+                ..found.clone()
+            }
+        });
+        for found in std::iter::once(found).chain(own) {
+            match self.f.pubs.len() {
+                0..MAX_PUBS => self.f.pubs.push(found),
+                _ => self.f.pubs_over = true,
+            }
+        }
+    }
+
+    /// Keep the name that the word at `i` gives a publication outside of the block of
+    /// it: `publications.x.artifactId = 'z'`, `publications { x.version = '2' }`.
+    pub(super) fn dotted(&mut self, i: usize, blocks: &[Block]) {
+        const WORDS: &[&str] = &[
+            "artifactId",
+            "groupId",
+            "version",
+            "setArtifactId",
+            "setGroupId",
+            "setVersion",
+        ];
+        let v = super::rule::View {
+            toks: self.toks,
+            m: self.m,
+            kotlin: self.kotlin,
+        };
+        let word = v.text(i);
+        if !WORDS.contains(&word) || i == 0 || !v.p(i - 1, '.') {
+            return;
+        }
+        let value = if v.p(i + 1, '=') && !v.p(i + 2, '=') {
+            let end = logical_end(self.toks, self.m, i + 2, true);
+            self.toks.get(i + 2..end)
+        } else if v.p(i + 1, '(') {
+            v.pair(i + 1).and_then(|c| self.toks.get(i + 2..c))
+        } else {
+            None
+        };
+        let first = v.chain_start(i);
+        let starts = v.begins(first) || first > 0 && v.after_head(first - 1);
+        let Some(value) = value.filter(|v| !v.is_empty() && starts) else {
+            return;
+        };
+        step(i - first);
+        let holder = (first..i).find(|&k| v.id(k, "publications"));
+        let inside = || {
+            let around = blocks.iter().rev().find(|b| !is_passed(b));
+            around.is_some_and(|b| b.name == "publications")
+        };
+        // Where the way to the publication starts.
+        let from = match holder {
+            Some(k) => k + 1,
+            None if inside() => first,
+            None => return,
+        };
+        let way = self.toks.get(from..i - 1).unwrap_or(&[]);
+        let all_of = |t: &[super::Tok]| t.iter().any(|t| t.is_p('*'));
+        let (name, some) = match way {
+            [n] if holder.is_none() && n.kind == Kind::Ident => {
+                // The parameter of a block over them is seen to by that.
+                let own = blocks.last().is_some_and(|b| {
+                    let named = self.parameters(b.at);
+                    n.is_id("it") || named.1 == Some(n.text.as_str())
+                });
+                if own {
+                    return;
+                }
+                (Some(n.text.clone()), false)
+            }
+            [dot, n] if dot.is_p('.') && n.kind == Kind::Ident => (Some(n.text.clone()), false),
+            [o, s, c, ..] if o.is_p('[') && c.is_p(']') => {
+                let name = super::plain_str(s);
+                let some = name.is_none();
+                (name, some)
+            }
+            [dot, f, o, s, ..]
+                if dot.is_p('.') && o.is_p('(') && BY_NAME.contains(&f.text.as_str()) =>
+            {
+                let name = super::plain_str(s);
+                let some = name.is_none();
+                (name, some)
+            }
+            way => (None, !all_of(way)),
+        };
+        let publishing = (first..i).find(|&k| v.id(k, "publishing")).or(holder);
+        let to = publishing.and_then(|k| self.receiver(k, blocks));
+        let to = to.or_else(|| self.publishing_of(blocks));
+        let to = to.unwrap_or_else(|| self.targets(blocks));
+        let line = self.toks[i].line;
+        let given = match some {
+            true => Named::Open,
+            false => Named::Given(super::value_of(value), line),
+        };
+        let mut found = Declared {
+            at: i,
+            line,
+            name,
+            for_unknown: matches!(to, Targets::Unknown),
+            names: self.names(blocks, &to),
+            to: match to {
+                Targets::These(all) => all,
+                _ => Vec::new(),
+            },
+            conds: self.conds(i),
+            group: Named::Its,
+            artifact: Named::Its,
+            version: Named::Its,
+            changes: true,
+            late: is_late(blocks),
+            lazy: false,
+            archives: false,
+            marker: None,
+        };
+        *match word.trim_start_matches("set").to_lowercase().as_str() {
+            "artifactid" => &mut found.artifact,
+            "groupid" => &mut found.group,
+            _ => &mut found.version,
+        } = given;
+        self.keep(found);
+    }
+
+    /// What is said at `at` of the projects that `blocks` are for.
+    fn said(&self, at: usize, blocks: &[Block]) -> Declared {
+        let to = self.targets(blocks);
+        Declared {
+            at,
+            line: self.toks.get(at).map_or(1, |t| t.line),
+            name: None,
+            for_unknown: matches!(to, Targets::Unknown),
+            names: self.names(blocks, &to),
+            to: match to {
+                Targets::These(all) => all,
+                _ => Vec::new(),
+            },
+            conds: self.conds(at),
+            group: Named::Its,
+            artifact: Named::Its,
+            version: Named::Its,
+            changes: false,
+            late: is_late(blocks),
+            lazy: false,
+            archives: false,
+            marker: None,
+        }
+    }
+
+    /// Keep the plugin `id` that the block at `i` registers.
+    pub(super) fn marker(&mut self, i: usize, id: super::gradle_reach::Named, blocks: &[Block]) {
+        let found = Declared {
+            marker: Some(id),
+            ..self.said(i, blocks)
+        };
+        match self.f.markers.len() {
+            0..MAX_PUBS => self.f.markers.push(found),
             _ => self.f.pubs_over = true,
         }
+    }
+
+    /// Keep that the word at `i` says whether the plugins of a project are published
+    /// by themselves: `gradlePlugin { automatedPublishing = false }`.
+    pub(super) fn automated(&mut self, i: usize, blocks: &[Block]) {
+        const WORDS: &[&str] = &[
+            "automatedPublishing",
+            "isAutomatedPublishing",
+            "setAutomatedPublishing",
+        ];
+        let is = |k: usize, w: &str| self.tok(k).is_some_and(|t| t.is_id(w));
+        let p = |k: usize, c: char| self.tok(k).is_some_and(|t| t.is_p(c));
+        if !WORDS.iter().any(|w| is(i, w)) {
+            return;
+        }
+        // Where the value is: `= false`, `.set(false)`, `(false)`.
+        let at = match i + 1 {
+            k if p(k, '=') || p(k, '(') => k + 1,
+            k if p(k, '.') && is(k + 1, "set") => k + 3,
+            k => k,
+        };
+        let whole = super::logical_end(self.toks, self.m, i, true) <= at + 2;
+        if is(at, "true") && whole {
+            return;
+        }
+        let mut found = self.said(i, blocks);
+        // Any other value may be `true`.
+        if !(is(at, "false") && whole) {
+            self.f.conds.push(super::cond::Cond::Open);
+            found.conds.push(self.f.conds.len() - 1);
+        }
+        match self.f.no_markers.len() {
+            0..MAX_PUBS => self.f.no_markers.push(found),
+            _ => self.f.pubs_over = true,
+        }
+    }
+
+    /// The projects whose `publishing` or `publications` one of `blocks` is called
+    /// on: `project(":x").publishing { ... }`.
+    fn publishing_of(&self, blocks: &[Block]) -> Option<Targets> {
+        blocks.iter().enumerate().rev().find_map(|(k, b)| {
+            let on = b.name == "publishing" || b.name == "publications";
+            let word = self.callee(b.at).filter(|_| on)?;
+            self.receiver(word, blocks.get(..k)?)
+        })
+    }
+
+    /// Whether the call at `word` runs its block only when something asks for what
+    /// it gives.
+    fn is_lazy(&self, word: usize, blocks: &[Block]) -> bool {
+        const LAZY: &[&str] = &[
+            "register",
+            "registering",
+            "named",
+            "existing",
+            "configureEach",
+        ];
+        let called = self
+            .tok(word)
+            .is_some_and(|t| LAZY.contains(&t.text.as_str()));
+        called || blocks.iter().any(|b| LAZY.contains(&b.name.as_str()))
     }
 
     /// Keep the name that the statement at `i` gives the archives:
@@ -401,7 +644,9 @@ impl Scanner<'_> {
             version: Named::Its,
             changes: true,
             late: is_late(blocks),
+            lazy: true,
             archives: true,
+            marker: None,
         };
         match self.f.archives.len() {
             0..MAX_PUBS => self.f.archives.push(found),
@@ -481,7 +726,7 @@ impl Scanner<'_> {
             };
             *set = match k < branch || inner {
                 true => Named::Open,
-                false => Named::Given(val_of(value), t.line),
+                false => Named::Given(super::value_of(value), t.line),
             };
             k += 1;
         }
@@ -507,7 +752,7 @@ impl Gradle<'_> {
         let start = |mut new: Found, each: &[Found]| {
             // Its own block runs after these.
             let block = new.clone();
-            (new.says, new.lost, new.doubt) = (false, false, false);
+            (new.says, new.lost, new.doubt, new.open) = (false, false, false, false);
             (new.group, new.version) = (None, None);
             (new.artifact, new.guess) = (Some(p.name.clone()), own.is_none());
             for e in each {
@@ -555,7 +800,7 @@ impl Gradle<'_> {
             }
         }
         for new in of_plugin {
-            if !out.iter().any(|f| f.name == new.name) {
+            if !out.iter().any(|f| f.name.is_some() && f.name == new.name) {
                 out.push(start(new, &each));
             }
         }
@@ -586,6 +831,7 @@ impl Gradle<'_> {
             doubt: false,
             artifact: Some(p.name.clone()),
             version: None,
+            open: false,
             guess: !(p.named && p.placed == Placed::Known),
             says: false,
             sure: true,
@@ -615,41 +861,51 @@ impl Gradle<'_> {
             }
             out
         };
-        let (Some(publishes), Some(makes)) = (any(&publishes), any(super::cond::MARKS)) else {
-            return Vec::new();
-        };
-        if !(publishes && makes) {
+        let (publishes, makes) = (any(&publishes), any(super::cond::MARKS));
+        if publishes == Some(false) || makes == Some(false) {
             return Vec::new();
         }
-        let scripts = self.scripts_for(p).into_iter();
-        let scripts = scripts.filter(|(from, ..)| super::runs::is_same(from, p));
-        let scripts = scripts.filter_map(|(_, s, sure)| Some((s, sure, self.scripts.get(s)?)));
-        let scripts: Vec<_> = scripts.collect();
-        if scripts.iter().any(|(.., sc)| sc.facts.no_markers) {
+        let known = publishes.is_some() && makes.is_some();
+        let (off, _, _) = self.declared(p, |f| &f.no_markers);
+        if known && off.iter().any(|(.., sure)| *sure) {
             return Vec::new();
         }
-        let one = |name: Option<String>| self.plain(p, name);
+        let (markers, _, _) = self.declared(p, |f| &f.markers);
+        // A plugin that is not known need not make any.
+        if !known && markers.is_empty() {
+            return Vec::new();
+        }
+        let sure = known && off.is_empty();
         // A property names it for the plugins that read that.
-        let mut main = one(Some("pluginMaven".into()));
+        let mut main = self.plain(p, Some("pluginMaven".into()));
+        main.sure = sure;
+        // One without a script here has the publication of the script that says so.
+        if p.script == super::given::NO_SCRIPT {
+            let by = markers.first().map(|(_, s, d, _)| (*s, d.line));
+            let root = || self.root_project(&p.root).map(|r| (r.script, 1));
+            if let Some((s, line)) = by.or_else(root) {
+                (main.script, main.line) = (s, line);
+            }
+        }
         if let Some(name) = self.prop(p, &["POM_ARTIFACT_ID"], true) {
             (main.artifact, main.says, main.guess) = (Some(name), true, false);
         }
         let mut out = vec![main];
-        for (s, sure, sc) in scripts {
-            for id in sc.facts.markers.iter().take(MAX_PUBS) {
-                step(1);
-                let id = self.plugin_id(p, id).filter(|id| !id.contains('$'));
-                out.push(Found {
-                    lost: id.is_none(),
-                    artifact: id.as_ref().map(|id| format!("{id}.gradle.plugin")),
-                    group: id,
-                    guess: false,
-                    says: true,
-                    sure,
-                    script: s,
-                    ..one(None)
-                });
-            }
+        for (from, s, d, always) in markers {
+            step(1);
+            let Some(id) = &d.marker else { continue };
+            let id = self.plugin_id(from, id).filter(|id| !id.contains('$'));
+            out.push(Found {
+                lost: id.is_none(),
+                artifact: id.as_ref().map(|id| format!("{id}.gradle.plugin")),
+                group: id,
+                guess: false,
+                says: true,
+                sure: sure && always,
+                script: s,
+                line: d.line,
+                ..self.plain(p, None)
+            });
         }
         out
     }
@@ -735,6 +991,8 @@ impl Gradle<'_> {
                 .map_or_else(Vec::new, |s| bound(&s.facts, d)),
             at: Some(d.at),
             runs: self.places.of_script.get(&from.script).copied(),
+            lazy: d.lazy,
+            gives: None,
         });
         // The name of the archives need not be the one that is written.
         let open = std::cell::Cell::new(false);
@@ -764,7 +1022,7 @@ impl Gradle<'_> {
                             })
                         }
                         Some(false) => of.map(|p| p.name.clone()),
-                        None => self.resolve_val(of?, v).ok(),
+                        None => self.read(of?, v),
                     });
                     let text = text.filter(|t| doubt.is_none() && !t.is_empty())?;
                     Some(Some(text))
@@ -796,6 +1054,7 @@ impl Gradle<'_> {
                 None => None,
             },
             group: group.flatten(),
+            open: version.is_none(),
             version: version.flatten(),
             sure,
             script: s,
@@ -805,7 +1064,12 @@ impl Gradle<'_> {
 
     /// The value `v` with the names of the projects in it: `of`, and the root;
     /// `plain` is what `name` alone is. `None` when it has one that is not known.
-    fn with_names(&self, of: Option<&Project>, v: &Val, plain: Option<&str>) -> Option<Val> {
+    pub(super) fn with_names(
+        &self,
+        of: Option<&Project>,
+        v: &Val,
+        plain: Option<&str>,
+    ) -> Option<Val> {
         let Val::Lit { text, interp: true } = v else {
             return Some(v.clone());
         };

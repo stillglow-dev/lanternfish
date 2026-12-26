@@ -25,7 +25,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::{Out, at, dep, gradle_reach, join, maven_coord, toml, version_constraint};
 
 mod away;
+mod bare;
 mod cond;
+pub(super) mod coords;
 mod given;
 mod helper;
 pub(in crate::jvm) mod known;
@@ -37,6 +39,8 @@ pub(in crate::jvm) mod rule;
 mod runs;
 mod unread;
 mod values;
+use coords::Part;
+pub(super) use coords::sets_of_code;
 #[cfg(test)]
 pub(in crate::jvm) use given::MAX_GIVEN;
 pub(in crate::jvm) use layout::sets_folder;
@@ -453,6 +457,28 @@ fn text_of(toks: &[Tok]) -> String {
     s
 }
 
+/// [`val_of`], in which a text that is not read keeps its words apart, so that it can
+/// be read as a chain: `property("x") as String`.
+fn value_of(toks: &[Tok]) -> Val {
+    match val_of(toks) {
+        Val::Computed(text) if toks.len() <= MAX_NOTATION => {
+            let near = toks.windows(2).any(|w| {
+                w[0].kind == Kind::Ident && w[1].kind == Kind::Ident
+                    || w[0].is_p(')') && w[1].kind == Kind::Ident
+            });
+            if !near {
+                return Val::Computed(text);
+            }
+            let words: Vec<String> = toks
+                .iter()
+                .map(|t| text_of(std::slice::from_ref(t)))
+                .collect();
+            Val::Computed(words.join(" "))
+        }
+        v => v,
+    }
+}
+
 /// Split on top-level commas.
 pub(crate) fn split_commas(toks: &[Tok]) -> Vec<Vec<Tok>> {
     let mut out = Vec::new();
@@ -563,6 +589,13 @@ pub(in crate::jvm) enum Val {
     Ref(String),
     /// Anything else, kept as text for the diagnostic.
     Computed(String),
+}
+
+impl Val {
+    /// Whether it is a text without any name in it.
+    fn is_plain(&self) -> bool {
+        matches!(self, Val::Lit { text, interp } if !(*interp && text.contains('$')))
+    }
 }
 
 fn val_of(toks: &[Tok]) -> Val {
@@ -943,6 +976,8 @@ fn one_project(args: &[Tok]) -> Option<On> {
 /// One application of a plugin, in whatever form it is written.
 #[derive(Debug, Clone)]
 struct Applied {
+    /// Its first token.
+    at: usize,
     named: gradle_reach::Named,
     line: u32,
     on: On,
@@ -971,13 +1006,18 @@ struct Facts {
     /// It applies something that a variable names.
     by_value: bool,
     /// The plugins that its `gradlePlugin` block registers: their ids.
-    markers: Vec<gradle_reach::Named>,
+    markers: Vec<pubs::Declared>,
     /// It says that these are not published by themselves, or can say so.
-    no_markers: bool,
+    no_markers: Vec<pubs::Declared>,
     /// A `publications` block has something that is not read.
     pubs_unread: bool,
-    /// It gives a group to something that it names, which can be a project.
-    group_away: bool,
+    /// What gives projects a group or a version, and whether there is more.
+    sets: Vec<coords::Sets>,
+    sets_over: bool,
+    /// Which of the two a settings script gives projects.
+    code_sets: Vec<Part>,
+    /// The blocks that run later than what is around them, and when.
+    lates: Vec<(usize, usize, coords::When)>,
     vars: HashMap<String, Val>,
     /// Those of `vars` that are no property of the project: only the script
     /// itself sees them.
@@ -986,10 +1026,6 @@ struct Facts {
     values: rule::Values,
     /// The blocks that are for other projects than the code around them.
     foreign: values::Nested,
-    group: Option<(Val, u32)>,
-    version: Option<(Val, u32)>,
-    all_group: Option<(Val, u32)>,
-    all_version: Option<(Val, u32)>,
     pub_group: Option<(Val, u32)>,
     pub_artifact: Option<(Val, u32)>,
     pub_version: Option<(Val, u32)>,
@@ -1323,41 +1359,6 @@ const NOT_CONFIGS: &[&str] = &[
 
 fn is_transparent(name: &str) -> bool {
     TRANSPARENT.contains(&name)
-}
-
-/// Blocks whose receiver is an element of a container (a task, a source
-/// set, a configuration), not the project, although they are transparent
-/// for dependency scoping: a `group` / `version` written inside one is the
-/// element's (a task group such as `"Verification"`), never the project's
-/// coordinate.
-const ELEMENT_SCOPES: &[&str] = &[
-    "configureEach",
-    "withType",
-    "all",
-    "each",
-    "forEach",
-    "forEachIndexed",
-    "matching",
-];
-
-/// Whether a `group = ...` / `version = ...` statement inside `blocks`
-/// assigns the coordinate of a project: no enclosing block configures a
-/// container element, and every enclosing `configure(...)` names projects
-/// (`configure(subprojects.filter { ... })`, `configure(javaProjects)`), not
-/// a task (`configure(checkstyleMain)`).
-fn coord_scope_ok(blocks: &[Block]) -> bool {
-    blocks.iter().all(|b| {
-        if ELEMENT_SCOPES.contains(&b.name.as_str()) {
-            return false;
-        }
-        if b.name == "configure" {
-            return b
-                .head
-                .iter()
-                .any(|t| t.kind == Kind::Ident && t.text.to_ascii_lowercase().contains("project"));
-        }
-        true
-    })
 }
 
 /// The condition of the innermost enclosing `if` / `else` / `when` branch,
@@ -1923,13 +1924,12 @@ struct Scanner<'t> {
     held: HashSet<String>,
     /// What the conditions up to here are for.
     gates: Vec<cond::Gate>,
+    /// Those of [`Facts::conds`] of [`Scanner::gate_for_plugin`].
+    eithers: Vec<usize>,
     /// What they are in a block for projects inside another one.
     turned: Vec<cond::Turned>,
     known: cond::Known,
     f: Facts,
-    /// The current statement sits where `group` / `version` do not name
-    /// the project's coordinate (see [`coord_scope_ok`]).
-    not_coord_scope: bool,
 }
 
 impl Scanner<'_> {
@@ -2527,15 +2527,36 @@ impl Scanner<'_> {
         let mut applied = applied.into_iter().peekable();
         let froms = gradle_reach::applied_scripts(self.toks, self.m, self.kotlin);
         let mut froms = froms.into_iter().peekable();
+        let mut markers = gradle_reach::registrations(self.toks, self.m);
+        markers.sort_by_key(|x| x.0);
+        let mut markers = markers.into_iter().peekable();
         let mut blocks: Vec<Block> = Vec::new();
         let mut pd = 0usize;
         let mut skip_until = 0usize;
         let mut i = 0usize;
         while let Some(t) = self.toks.get(i) {
-            while let Some((_, line, named)) = applied.next_if(|a| a.0 <= i) {
-                let on = self.on(i, &blocks);
-                let conds = self.conds(i);
+            while let Some((at, line, named)) = applied.next_if(|a| a.0 <= i) {
+                let mut on = self.on(i, &blocks);
+                let mut conds = self.conds(i);
+                let whose = self.whose_apply(at, &blocks);
+                if whose == Some(runs::Whose::Script) {
+                    on = On::Own;
+                }
+                if whose == Some(runs::Whose::Either) && !matches!(on, On::Own) {
+                    self.gate_for_plugin(at, &named, &blocks);
+                    self.f.conds.push(cond::Cond::Open);
+                    conds.push(self.f.conds.len() - 1);
+                    self.f.uses.push(Applied {
+                        at,
+                        named: named.clone(),
+                        line,
+                        on: On::Own,
+                        block: false,
+                        conds: conds.clone(),
+                    });
+                }
                 self.f.uses.push(Applied {
+                    at,
                     named,
                     line,
                     on,
@@ -2546,6 +2567,11 @@ impl Scanner<'_> {
             while let Some((at, _, target)) = froms.next_if(|a| a.0 <= i) {
                 if !self.settings {
                     self.applies_script(at, target, &blocks);
+                }
+            }
+            while let Some((_, id, _)) = markers.next_if(|a| a.0 <= i) {
+                if !self.settings {
+                    self.marker(i, id, &blocks);
                 }
             }
             if t.kind == Kind::Punct {
@@ -2653,6 +2679,9 @@ impl Scanner<'_> {
                         }
                     }
                     blocks.push(b);
+                    if !self.settings {
+                        self.late_block(i, &blocks);
+                    }
                 } else if t.is_p('}') {
                     if let Some(b) = blocks.pop() {
                         pd = b.pd;
@@ -2663,6 +2692,11 @@ impl Scanner<'_> {
             }
             if t.kind == Kind::Ident && !self.settings {
                 self.gate_word(i, &blocks);
+                if self.sets(i, &blocks) {
+                    self.restored(i);
+                }
+                self.dotted(i, &blocks);
+                self.automated(i, &blocks);
                 if t.is_id("MavenPublication") {
                     self.publication(i, &blocks);
                 } else if t.is_id("archivesName") || t.is_id("archivesBaseName") {
@@ -2694,7 +2728,8 @@ impl Scanner<'_> {
             self.f.build_file = self.build_file();
         }
         // After the nesting cap.
-        self.f.uses.extend(applied.map(|(_, line, named)| Applied {
+        self.f.uses.extend(applied.map(|(at, line, named)| Applied {
+            at,
             named,
             line,
             on: On::Others,
@@ -2868,10 +2903,12 @@ impl Scanner<'_> {
             return Some(end);
         }
         if let Some((a, to)) = self.applies(i, blocks) {
+            let either = self.whose_apply(a, blocks) == Some(runs::Whose::Either);
             let before = self.f.applied.len();
             let end = self.apply_statement(a);
             let added = self.f.applied.get(before..).unwrap_or(&[]).to_vec();
-            if let Some(c) = branch_cond(blocks) {
+            let cond = either.then(|| "the version of Gradle".to_string());
+            if let Some(c) = cond.or_else(|| branch_cond(blocks)) {
                 self.f
                     .cond_applied
                     .extend(added.iter().map(|id| (id.clone(), c.clone())));
@@ -2881,10 +2918,15 @@ impl Scanner<'_> {
             // literal name or a literal name set); what is not read of the
             // filter makes it a condition.
             if !matches!(to, Targets::Own) {
-                for id in &added {
+                // Perhaps it is for the project of the script.
+                for id in added.iter().filter(|_| !either) {
                     *self.f.applied_away.entry(id.clone()).or_default() += 1;
                 }
-                let conds = self.conds(i);
+                let mut conds = self.conds(i);
+                if either {
+                    self.f.conds.push(cond::Cond::Open);
+                    conds.push(self.f.conds.len() - 1);
+                }
                 for of in to.list() {
                     let all = added.iter();
                     let all = all.map(|id| (id.clone(), of.clone(), conds.clone()));
@@ -2907,8 +2949,7 @@ impl Scanner<'_> {
         if !(top || all || ext || publishing || inner_name == "base") {
             return None;
         }
-        self.not_coord_scope = !coord_scope_ok(blocks);
-        self.assignment(h, top, all, ext, publishing, inner_name == "base")
+        self.assignment(h, top, ext, publishing, inner_name == "base")
     }
 
     /// The `apply` of the statement at `i`, when it applies a plugin or a
@@ -3227,6 +3268,7 @@ impl Scanner<'_> {
                 self.f.off.push(Named::Id(id));
             } else if own && !managed {
                 self.f.uses.push(Applied {
+                    at: i,
                     named: Named::Id(id),
                     line: t.line,
                     on: On::Own,
@@ -3262,6 +3304,7 @@ impl Scanner<'_> {
             self.f.off.push(named);
         } else if own {
             self.f.uses.push(Applied {
+                at: i,
                 named,
                 line: t.line,
                 on: On::Own,
@@ -3384,6 +3427,16 @@ impl Scanner<'_> {
             }
             _ => return None,
         };
+        // The Spring plugin's `dependencyManagement { dependencies { dependency 'g:x:1'
+        // } }` gives `g:x` a version where something uses it, and uses nothing.
+        if blocks.iter().any(|b| b.name == "dependencyManagement") {
+            // With what is in its closure: `dependencySet(...) { entry 'x' }`.
+            let open = (i..=end).find(|&k| self.tok(k).is_some_and(|t| t.is_p('{')));
+            let close = open.and_then(|k| self.close(k));
+            let end = close.map_or(end, |c| end.max(c + 1));
+            self.f.claims.push((i, end));
+            return Some(end);
+        }
         for a in &mut args {
             let value = match a.as_slice() {
                 [n] if n.kind == Kind::Ident => self.f.notations.get(&n.text).cloned(),
@@ -3438,7 +3491,6 @@ impl Scanner<'_> {
         &mut self,
         h: usize,
         top: bool,
-        all: bool,
         ext: bool,
         publishing: bool,
         base: bool,
@@ -3589,7 +3641,7 @@ impl Scanner<'_> {
             k += 2;
             let close = self.m.get(k).copied().filter(|&c| c != NO_MATCH && c > k)?;
             let v = val_of(self.toks.get(k + 1..close)?);
-            self.set_field(&name, v, t.line, top, all, ext, publishing, base);
+            self.set_field(&name, v, t.line, top, ext, publishing, base);
             return Some(close + 1);
         } else if self
             .tok(k)
@@ -3608,7 +3660,7 @@ impl Scanner<'_> {
             self.f.locals.remove(&name);
             self.var(&name, &rhs);
         } else {
-            self.set_field(&name, val_of(&rhs), t.line, top, all, ext, publishing, base);
+            self.set_field(&name, val_of(&rhs), t.line, top, ext, publishing, base);
         }
         Some(end)
     }
@@ -3620,23 +3672,14 @@ impl Scanner<'_> {
         v: Val,
         line: u32,
         top: bool,
-        all: bool,
         ext: bool,
         publishing: bool,
         base: bool,
     ) {
-        // A task's or another element's `group` / `version` (`tasks.withType<T>()
-        // .configureEach { group = "Verification" }`, `configure(checkstyleMain)
-        // { ... }`) is not the project's coordinate.
-        if self.not_coord_scope && matches!(name, "group" | "version") && (top || all) {
-            return;
-        }
         let f = &mut self.f;
         let slot = match name {
-            "group" if top => &mut f.group,
-            "version" if top => &mut f.version,
-            "group" if all => &mut f.all_group,
-            "version" if all => &mut f.all_version,
+            // Those of the project: see [`coords`].
+            "group" | "version" if top => return,
             "groupId" if publishing => &mut f.pub_group,
             "artifactId" if publishing => &mut f.pub_artifact,
             "version" if publishing => &mut f.pub_version,
@@ -3672,19 +3715,6 @@ impl Scanner<'_> {
     }
 }
 
-/// Whether a script gives something else than the project that it is run for a
-/// group: `project(":x").group = y`, `p.setGroup(y)`.
-fn gives_group(toks: &[Tok]) -> bool {
-    let p = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
-    toks.iter().enumerate().any(|(i, t)| {
-        crate::work::step(1);
-        let own = |w: &str| i > 1 && toks[i - 2].is_id(w) && !(i > 2 && p(i - 3, '.'));
-        let away = i > 1 && p(i - 1, '.') && !own("project") && !own("this");
-        t.is_id("setGroup") && p(i + 1, '(')
-            || t.is_id("group") && away && p(i + 1, '=') && !p(i + 2, '=')
-    })
-}
-
 fn scan(toks: &[Tok], m: &[usize], kotlin: bool, settings: bool, max_nesting: usize) -> Facts {
     let package = ident_chain(toks.get(1..).unwrap_or(&[])).join(".");
     let package = (kotlin && toks.first().is_some_and(|t| t.is_id("package"))).then_some(package);
@@ -3696,28 +3726,14 @@ fn scan(toks: &[Tok], m: &[usize], kotlin: bool, settings: bool, max_nesting: us
         held: holders(toks, m),
         lists: lists(toks, m),
         gates: Vec::new(),
+        eithers: Vec::new(),
         turned: Vec::new(),
         known: cond::Known::of(&rule::View { toks, m, kotlin }),
         f: Facts {
             package,
             by_value: !gradle_reach::applies_a_value(toks, m).is_empty(),
-            markers: gradle_reach::registered(toks, m)
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect(),
-            no_markers: toks.iter().any(|t| {
-                [
-                    "automatedPublishing",
-                    "isAutomatedPublishing",
-                    "setAutomatedPublishing",
-                ]
-                .iter()
-                .any(|w| t.is_id(w))
-            }),
-            group_away: gives_group(toks),
             ..Facts::default()
         },
-        not_coord_scope: false,
     }
     .run(max_nesting)
 }
@@ -3739,6 +3755,7 @@ fn read(
     if settings {
         facts.values = rule::Values::of_others(&v, true);
         facts.layout = Layout::of(&v);
+        facts.code_sets = sets_of_code(&v);
     } else {
         facts.values = rule::Values::of(&v, &facts.vars, &facts.foreign);
         facts.values.bind_all(&mut facts.deps);
@@ -4457,10 +4474,20 @@ struct Site {
     /// The project that its script is run for. The block around it can be for
     /// another one.
     runs: Option<usize>,
+    /// It need not run where it stands, but some time before the end.
+    lazy: bool,
+    /// The path of the project that the value is given to.
+    gives: Option<String>,
 }
 
 /// See [`Gradle::has`].
 type PluginOf = (String, String, usize, String);
+
+/// See [`Gradle::events`].
+type EventsOf = (String, String, usize, coords::Part);
+
+/// See [`Gradle::applied_at`]: a project and a convention script.
+type ConventionOf = (String, String, usize, usize);
 
 struct Gradle<'a> {
     limits: &'a crate::parser::Limits,
@@ -4535,6 +4562,27 @@ struct Gradle<'a> {
     /// projects the group of the root; `None`: any build.
     code_publishes: HashSet<Option<String>>,
     hands_group: HashSet<Option<String>>,
+    /// The same for their version.
+    hands_version: HashSet<Option<String>>,
+    /// The builds of which other code than a script gives projects a group or a
+    /// version: a plugin class, or a settings script.
+    code_sets: HashSet<(Option<String>, coords::Part)>,
+    settings_set: HashSet<(Option<String>, coords::Part)>,
+    /// The builds in which a project can be evaluated out of its turn.
+    turning: HashSet<String>,
+    /// By build root, path and script of a project: see [`Self::has_there`].
+    events: std::cell::RefCell<HashMap<EventsOf, std::rc::Rc<coords::Events>>>,
+    /// By script: those of [`Facts::uses`] that can name a convention script that
+    /// says something.
+    own_uses: Vec<Vec<usize>>,
+    /// The scripts of which these are not all.
+    many_uses: HashSet<usize>,
+    /// See [`Gradle::applied_at`].
+    applied_at: std::cell::RefCell<HashMap<ConventionOf, Option<(usize, usize)>>>,
+    /// How deep a value is being made with others, and how many more statements
+    /// are looked at for that.
+    deep: std::cell::Cell<usize>,
+    reads: std::cell::Cell<usize>,
     /// How many more publications are looked at, for all projects together.
     looks: std::cell::Cell<usize>,
     /// What gives the names of variables their values.
@@ -4622,6 +4670,11 @@ struct Coord {
     unsure: bool,
     /// It is that of the root project, which Gradle does not hand on: a guess.
     guess: bool,
+    /// It is the group that Gradle gives a project which nothing gives one.
+    usual: bool,
+    /// A project that names this one can be given its name: it is certain, or no
+    /// script gives another one.
+    settled: bool,
 }
 
 /// Why a row is not certain when a filter of the projects that is not read, or
@@ -4968,17 +5021,6 @@ impl<'a> Gradle<'a> {
             bad.push(EXPANSION_CAP.to_string());
         }
         (out, bad)
-    }
-
-    /// [`Gradle::resolve_val`] of a value that the script `s` has.
-    fn resolve_val_of(&self, p: &Project, s: usize, v: &Val) -> Result<String, String> {
-        let before = self.from.replace(Site {
-            script: (s != p.script).then_some(s),
-            ..Site::default()
-        });
-        let value = self.resolve_val(p, v);
-        self.from.replace(before);
-        value
     }
 
     fn resolve_val(&self, p: &Project, v: &Val) -> Result<String, String> {
@@ -5590,97 +5632,81 @@ impl<'a> Gradle<'a> {
     /// `named`: with what a publication of its script says of itself.
     fn coordinate_of(&self, p: &Project, named: bool) -> Coord {
         let mut notes = Vec::new();
-        let root = self.root_project(&p.root);
-        let conventions = &p.conventions;
-
-        let mut pick = |label: &str, cands: Vec<Option<(usize, &(Val, u32))>>| -> Option<String> {
-            for (s, v) in cands.into_iter().flatten() {
-                match self.resolve_val_of(p, s, &v.0) {
-                    Ok(s) if !s.is_empty() => return Some(s),
-                    Ok(_) => {}
-                    Err(e) => {
-                        if label == "group" {
-                            if let Some(g) = self.name_rule_group(p, &v.0) {
-                                return Some(g);
-                            }
-                        }
-                        notes.push(format!("{label} of {}: {e}", p.path));
-                    }
-                }
-            }
-            None
+        let facts = self
+            .scripts
+            .get(p.script)
+            .map(|s| &s.facts)
+            .filter(|_| named);
+        let group = self.has(p, Part::Group);
+        let mut usual = group.sure && !group.given;
+        let given = group.given && !(group.code || group.likely);
+        let rule = || {
+            let own = self.set_values(p, Part::Group);
+            own.into_iter().find_map(|v| self.name_rule_group(p, v))
         };
-        type Slot = fn(&Facts) -> Option<&(Val, u32)>;
-        let of = |s: usize, slot: Slot| Some((s, slot(&self.scripts.get(s)?.facts)?));
-        let of_conventions = |slot: Slot| conventions.iter().map(move |&c| of(c, slot));
-        let at_root = root.map_or(usize::MAX, |r| r.script);
-        let not_root = root.is_some_and(|r| r.script != p.script);
-
-        let mut gc = vec![
-            of(p.script, |f| f.pub_group.as_ref()).filter(|_| named),
-            of(p.script, |f| f.group.as_ref()),
-        ];
-        gc.extend(of_conventions(|f| f.group.as_ref()));
-        gc.push(of(at_root, |f| f.all_group.as_ref()));
-        // It has one that is not known: a note says so.
-        let given = gc.iter().flatten().next().is_some();
-        let (mut group, mut of_group) = self.with_doubt(|| pick("group", gc));
-        if group.is_none() {
-            group = self.prop(p, &["GROUP", "group"], false);
+        let (mut group, mut unsure) = match group.sure {
+            true => (group.value, false),
+            false => match rule() {
+                Some(g) => (Some(g), false),
+                None => {
+                    // One that a variable leaves open is a name with a doubt.
+                    if group.given && group.by.is_none() {
+                        notes.push(format!("group of {}: it needs evaluation", p.path));
+                    }
+                    (group.value, true)
+                }
+            },
+        };
+        // What the publication says comes first.
+        if let Some((v, _)) = facts.and_then(|f| f.pub_group.as_ref()) {
+            usual = false;
+            match self.with_doubt(|| self.read(p, v)) {
+                (Some(g), doubt) if !g.is_empty() => (group, unsure) = (Some(g), doubt.is_some()),
+                _ => match self.name_rule_group(p, v) {
+                    Some(g) => (group, unsure) = (Some(g), false),
+                    None => {
+                        notes.push(format!("group of {}: it needs evaluation", p.path));
+                        unsure = true;
+                    }
+                },
+            }
         }
-        let mut guess = false;
-        if group.is_none() && not_root {
-            let of_root = vec![of(at_root, |f| f.group.as_ref())];
-            (group, of_group) = self.with_doubt(|| pick("group", of_root));
-            // Gradle hands nothing on: this is a guess, unless code does it.
-            if group.is_some() && !given && !self.is_handed(p) {
-                match self.default_group(p) {
-                    Some(own) => (group, of_group) = (Some(own), None),
-                    None => (guess, of_group) = (true, Some("group".into())),
+        let mut has = self.has(p, Part::Version);
+        if let Some((v, _)) = facts.and_then(|f| f.pub_version.as_ref()) {
+            let (value, by) = self.with_doubt(|| self.read(p, v));
+            has = coords::Has {
+                sure: value.is_some() && by.is_none(),
+                value,
+                given: true,
+                by,
+                ..coords::Has::default()
+            };
+        }
+        let mut version = has.value;
+        if !has.sure && has.given {
+            match has.by.filter(|_| version.is_some()) {
+                Some(by) => {
+                    notes.push(format!(
+                        "version of {}: {by} can have another value",
+                        p.path
+                    ));
+                }
+                None => {
+                    version = None;
+                    notes.push(format!("version of {}: needs evaluation", p.path));
                 }
             }
         }
-
-        let mut vc = vec![
-            of(p.script, |f| f.pub_version.as_ref()).filter(|_| named),
-            of(p.script, |f| f.version.as_ref()),
-        ];
-        vc.extend(of_conventions(|f| f.version.as_ref()));
-        vc.push(of(at_root, |f| f.all_version.as_ref()));
-        let (mut version, mut of_version) = self.with_doubt(|| pick("version", vc));
-        if version.is_none() {
-            version = self.prop(p, &["VERSION_NAME", "version"], false);
-        }
-        if version.is_none() && not_root {
-            let of_root = vec![of(at_root, |f| f.version.as_ref())];
-            (version, of_version) = self.with_doubt(|| pick("version", of_root));
-        }
-        if let Some(v) = of_version {
-            notes.push(format!("version of {}: {v} can have another value", p.path));
-        }
+        let some = group.is_some();
         Coord {
+            settled: !(unsure && given),
+            guess: unsure && some,
+            usual,
             group,
-            version,
+            version: version.filter(|v| !v.is_empty()),
             notes,
-            unsure: of_group.is_some(),
-            guess,
+            unsure: unsure && some,
         }
-    }
-
-    /// Whether the code of the build gives `p` the group of the root project: some
-    /// of it does so, and `p` has a plugin that can be one of that.
-    fn is_handed(&self, p: &Project) -> bool {
-        let builds = [None, Some(p.root.clone())];
-        let mut scripts = std::iter::once(p.script).chain(p.conventions.iter().copied());
-        builds.iter().any(|b| self.hands_group.contains(b))
-            && scripts.any(|s| {
-                let uses = self.scripts.get(s).map(|s| s.facts.uses.as_slice());
-                uses.unwrap_or(&[]).iter().any(|u| {
-                    crate::work::step(1);
-                    let id = self.plugin_id(p, &u.named);
-                    id.is_none_or(|id| cond::brings(&id).is_none())
-                })
-            })
     }
 
     /// The group that Gradle gives a project which nothing gives one: the name of
@@ -5690,19 +5716,11 @@ impl<'a> Gradle<'a> {
         let read = self.opaque.as_ref().is_some_and(|o| !o.contains(&p.root));
         let plain = self.renamed.get(&p.root).is_none_or(HashMap::is_empty);
         let known = read && plain && root.named && root.path == ":" && p.names_read;
-        if !known || p.placed != Placed::Known || self.noted.contains(&p.script) {
+        if !known || p.placed != Placed::Known || self.noted.contains(&p.script) || p.path == ":" {
             return None;
         }
-        // One that is given in a way that is not read.
-        let all = self.scripts_for(p);
-        let gives = |s: usize| self.scripts.get(s).is_none_or(|s| s.facts.group_away);
-        let own = |s: usize| self.scripts.get(s).is_some_and(|s| s.facts.group.is_some());
         let above = p.path.rsplit_once(':').map(|(up, _)| up)?;
-        let any = p.path == ":"
-            || all
-                .iter()
-                .any(|(from, s, _)| gives(*s) || own(*s) && runs::is_same(from, p));
-        (!any && !gives(root.script)).then(|| format!("{}{}", root.name, above.replace(':', ".")))
+        Some(format!("{}{}", root.name, above.replace(':', ".")))
     }
 
     /// A computed group that names exactly one build-logic name rule
@@ -6539,6 +6557,16 @@ fn load<'a>(
         opaque: None,
         code_publishes: HashSet::new(),
         hands_group: HashSet::new(),
+        hands_version: HashSet::new(),
+        code_sets: HashSet::new(),
+        settings_set: HashSet::new(),
+        turning: HashSet::new(),
+        events: std::cell::RefCell::default(),
+        own_uses: Vec::new(),
+        many_uses: HashSet::new(),
+        applied_at: std::cell::RefCell::default(),
+        deep: std::cell::Cell::new(0),
+        reads: std::cell::Cell::new(coords::MAX_READS),
         looks: std::cell::Cell::new(MAX_LOOKS),
         places: given::Places::default(),
         noted: HashSet::new(),
@@ -6704,10 +6732,25 @@ fn load<'a>(
             at.insert(name, i);
         }
     }
+    let of_settings = g.settings.iter().filter_map(|(root, &s)| {
+        let f = &g.scripts.get(s)?.facts;
+        Some((Some(root.clone()), &f.code_sets))
+    });
+    let plugins = found.settings_plugins.iter();
+    let plugins = plugins.map(|(path, f)| (g.serves(path), &f.code_sets));
+    let all = of_settings.chain(plugins);
+    let all = all.flat_map(|(of, parts)| parts.iter().map(move |part| (of.clone(), *part)));
+    g.settings_set = all.collect();
     for l in &found.logic {
         let of = g.serves(&format!("{}/src", l.dir));
         if l.of.publishes {
             g.code_publishes.insert(of.clone());
+        }
+        for part in &l.of.sets {
+            g.code_sets.insert((of.clone(), *part));
+        }
+        if l.of.hands_version {
+            g.hands_version.insert(of.clone());
         }
         if l.of.hands_group {
             g.hands_group.insert(of);
@@ -6861,6 +6904,7 @@ fn load<'a>(
     let logic: Vec<_> = logic.chain(plugins).collect();
     g.index_values(&found.reach, logic.into_iter());
     g.link(&found, input.symlinks, input.gitlinks, out);
+    g.index_turns();
     g.index_runs();
     g.index_publishers();
     g.index_plugins();
@@ -6910,13 +6954,19 @@ impl<'a> Judge<'a> {
             .collect();
         let given = Reached::new(&g);
         let given = &given;
-        let far = |i: &usize| given.of(&g, *i).any(|(_, _, _, at, _, _)| at != *i);
+        let far = |i: &usize| {
+            given.bare.contains_key(i) || given.of(&g, *i).any(|(_, _, _, at, _, _)| at != *i)
+        };
         let reached = (0..g.projects.len()).filter(far).collect();
         let mut away = HashSet::new();
         for (i, p) in g.projects.iter().enumerate() {
             let deps = g.scripts.get(p.script).map_or(&[][..], |s| &s.facts.deps);
             for (n, d) in deps.iter().enumerate() {
                 crate::work::step(1);
+                if given.is_bare.contains(&(i, p.script, n)) {
+                    away.insert((p.script, d.at));
+                    continue;
+                }
                 let own = d.to.iter().any(|sp| match sp.only() {
                     Some(path) => given.one(&g, p, path) == Some(i),
                     None => g.excluded(p, p, sp).is_none() && !g.may_exclude(p, p, sp),
@@ -6998,6 +7048,8 @@ impl<'a> Judge<'a> {
             bound,
             at: Some(at),
             runs: self.of.get(script).copied(),
+            lazy: false,
+            gives: None,
         });
         // What is declared for another project has the values of that.
         let other = self.others.get(&(p.script, at));
@@ -7164,6 +7216,8 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             version,
             notes,
             unsure,
+            usual,
+            settled,
             ..
         } = g.coordinate_of(p, true);
         let (artifact, exact, artifact_at, computed) = g.artifact_of(p);
@@ -7172,7 +7226,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             .iter()
             .any(|q| q.root == p.root && q.dir != p.dir);
         let is_root = p.path == ":";
-        if let Some(gr) = &group {
+        if let Some(gr) = group.as_ref().filter(|_| settled) {
             published.insert(i, maven_coord(gr, &artifact));
         }
         if p.role != ModuleRole::Primary {
@@ -7205,10 +7259,8 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             );
             continue;
         }
-        let group = match group {
-            None if sig.publish || !found.is_empty() => g.default_group(p),
-            group => group,
-        };
+        // It says nothing of a project that nothing publishes.
+        let group = group.filter(|_| !usual || sig.publish || !found.is_empty());
         // A root with projects below it publishes nothing by itself, unless it
         // says so.
         if is_root && multi && !some {
@@ -7231,8 +7283,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             continue;
         }
         if some || (sig.publish && !found.is_empty()) {
-            let mut of = g.coordinate_of(p, false);
-            of.group = of.group.or_else(|| g.default_group(p));
+            let of = g.coordinate_of(p, false);
             let mut names = publish(out, &g, p, module, &of, &found, sig.by_filter);
             for coord in &names {
                 by_coord.entry(coord.clone()).or_insert(module);
@@ -7282,7 +7333,9 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             continue;
         }
         // Of a project without a group, the module has the project's name.
-        if computed || unsure || (group.is_none() && artifact != p.name) {
+        // Another note says it of a group that stands in for one that is not read.
+        let fallback = group.is_some() && notes.iter().any(|n| n.starts_with("group of"));
+        if computed || unsure && !fallback || (group.is_none() && artifact != p.name) {
             let known = if computed {
                 computed_name::ANY
             } else {
@@ -7335,7 +7388,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 format!("{n}; published as {coord} through a fallback group, which may be wrong"),
             );
         }
-        for n in notes.iter().filter(|n| n.ends_with("another value")) {
+        for n in notes.iter().filter(|n| n.starts_with("version of ")) {
             out.diag(
                 sc.file.at(None),
                 Severity::Info,
@@ -7370,8 +7423,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
         let Some(module) = found.iter().find_map(giver).or_else(root) else {
             continue;
         };
-        let mut of = g.coordinate_of(p, false);
-        of.group = of.group.or_else(|| g.default_group(p));
+        let of = g.coordinate_of(p, false);
         for coord in publish(out, &g, p, module, &of, found, false) {
             by_coord.entry(coord).or_insert(module);
         }
@@ -7528,19 +7580,36 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
         sources.extend(conventions.filter_map(|&c| Some((c, g.scripts.get(c)?))));
         let own = sources.iter().flat_map(|&(k, s)| {
             let all = s.facts.deps.iter().enumerate();
+            let all = all.filter(move |(n, _)| !given.is_bare.contains(&(i, k, *n)));
             all.filter_map(move |(n, d)| match given.kept(i, k, n, d) {
                 Kept::No => None,
-                Kept::Sure => Some((d, s.file, k, i, None, false)),
-                Kept::Unsure => Some((d, s.file, k, i, None, true)),
+                Kept::Sure => Some((d, s.file, k, i, None, false, None)),
+                Kept::Unsure => Some((d, s.file, k, i, None, true, None)),
             })
         });
         let reached = given.of(&g, i);
+        let reached = reached.map(|(d, f, k, q, by, open)| (d, f, k, q, by, open, None));
+        // Those of projects that have no script here.
+        let bare_ones = g.bare_of(&p.root);
+        let bare_rows = given.bare.get(&i).into_iter().flatten();
+        let bare_rows = bare_rows.filter_map(|r| {
+            let s = g.scripts.get(r.script)?;
+            Some((
+                s.facts.deps.get(r.n)?,
+                s.file,
+                r.script,
+                i,
+                None,
+                !r.sure,
+                Some(r),
+            ))
+        });
         // The first declaration of a package that can be another one.
         let mut unsure: Option<Provenance> = None;
         let below = g.below(p);
         let any = g.below(root.unwrap_or(p));
         // `whose`: the project whose script it is.
-        for (d, f, k, whose, by, open) in own.chain(reached) {
+        for (d, f, k, whose, by, open, row) in own.chain(reached).chain(bare_rows) {
             crate::work::step(1);
             // Its rows are over the cap, which is said once.
             if out.is_capped(&f.path) {
@@ -7567,10 +7636,14 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 continue;
             };
             // `None`: a condition that is not read decides on it.
-            let runs = g.runs(k, d, asked(p, from, d, by.is_some()));
+            let runs = match row {
+                // It was asked for that.
+                Some(_) => Some(true),
+                None => g.runs(k, d, asked(p, from, d, by.is_some())),
+            };
             // A convention script that the project need not have.
             let runs = match runs {
-                Some(true) if whose == i && p.maybe.contains(&k) => None,
+                Some(true) if row.is_none() && whose == i && p.maybe.contains(&k) => None,
                 runs => runs,
             };
             if !d.conds.is_empty() {
@@ -7581,8 +7654,10 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 continue;
             }
             let of_other = (k != p.script).then_some(k);
+            let bare = row.and_then(|r| bare_ones.get(r.of?));
             let of = match (&d.names, by.is_some()) {
                 (Names::Script, _) => from,
+                (Names::Its, _) if bare.is_some() => bare.unwrap_or(p),
                 (Names::Of(path), true) => g.named(from, path.as_deref()).unwrap_or(&any),
                 (Names::Its, true) => p,
                 // It stays here, as no project that it is for has a script.
@@ -7600,6 +7675,8 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 at: Some(d.at),
                 // A block of another script is run with that.
                 runs: Some(whose),
+                lazy: false,
+                gives: None,
             });
             let scope = config_scope(&d.config, d.buildscript, d.test_set);
             let mut ns: Vec<(Notation, Scope)> = Vec::new();
@@ -7632,6 +7709,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             let filtered = open || d.for_unknown || runs.is_none();
             let by_what = match runs {
                 None => cond::BY_CONDITION,
+                _ if row.is_some() && !d.conds.is_empty() => cond::BY_CONDITION,
                 Some(_) => BY_FILTER,
             };
             for (n, _) in &mut ns {
@@ -7806,7 +7884,8 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
 /// `of`: those that are certain, or all of them when none is. The others have a
 /// note, and so has each whose name is not known. `by_filter`: a filter decides
 /// whether there is one. A project with a script here, which is not the root of
-/// others, has its own name for a guess when the name of none is known.
+/// others, has its own name for a guess when the name of none is known. The
+/// names.
 fn publish(
     out: &mut Out<'_>,
     g: &Gradle<'_>,
@@ -7823,6 +7902,7 @@ fn publish(
         && found.iter().all(|f| f.artifact.is_none() && !f.lost)
         && !(p.path == ":" && g.projects.iter().any(below));
     let mut names: Vec<Coordinate> = Vec::new();
+    let mut noted: Vec<String> = Vec::new();
     for f in found {
         let Some(sc) = g.scripts.get(f.script) else {
             continue;
@@ -7889,12 +7969,26 @@ fn publish(
                 },
             );
         }
+        let version = match f.open {
+            true => None,
+            false => f.version.clone().or_else(|| of.version.clone()),
+        };
+        // Said once for the project.
+        let open = format!("version of {}: needs evaluation", p.path);
+        let notes = of.notes.iter().filter(|n| n.starts_with("version of "));
+        let notes = notes.filter(|_| !f.open && f.version.is_none()).cloned();
+        for text in notes.chain(f.open.then_some(open)) {
+            if !noted.contains(&text) {
+                note(out, text.clone());
+                noted.push(text);
+            }
+        }
         let named = *artifact == p.name;
         let line = named.then(|| g.name_provenance(p)).flatten();
         out.publication(Publication {
             module,
             coordinate: coord.clone(),
-            version: f.version.clone().or_else(|| of.version.clone()),
+            version,
             confidence: Confidence::Inferred,
             provenance: line.unwrap_or_else(|| at(sc.file, f.line)),
         });
@@ -7954,6 +8048,10 @@ struct Reached {
     over: HashSet<Giver>,
     /// The scripts that several projects have, which do the same to others.
     shared: HashSet<usize>,
+    /// By project: the declarations of its scripts that only projects without a
+    /// script have, for which it keeps the row; and those by script and place.
+    bare: HashMap<usize, Vec<bare::Row>>,
+    is_bare: HashSet<(usize, usize, usize)>,
 }
 
 /// The projects of the builds, so that those below one are found at once.
@@ -8094,6 +8192,7 @@ impl Reached {
                 }
             }
         }
+        out.add_bare(g, &all);
         out
     }
 

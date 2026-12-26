@@ -356,6 +356,13 @@ impl Layout {
         self.dirs.contains_key(path)
     }
 
+    /// Whether every project that the settings can have is among
+    /// [`Self::sure_paths`].
+    pub(super) fn names_all(&self) -> bool {
+        let read = self.unread.is_none() && self.renames.is_none();
+        read && !self.include_any && self.includes.is_empty() && self.maybe.is_empty()
+    }
+
     /// The projects that a statement names which always runs, but for those that
     /// another one can move.
     pub(super) fn sure_paths(&self) -> impl Iterator<Item = &str> {

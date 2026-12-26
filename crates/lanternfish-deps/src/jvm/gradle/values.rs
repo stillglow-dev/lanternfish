@@ -768,6 +768,12 @@ impl Values {
         all.len() >= MAX_DECLARED || all.iter().any(|&(from, to)| from <= at && at <= to)
     }
 
+    /// The words of `text` that are parameters around the token `at`.
+    pub(super) fn bound_in(&self, text: &str, at: usize) -> Vec<String> {
+        let words = idents_of(text).filter(|w| self.binds(w, at));
+        words.map(str::to_string).collect()
+    }
+
     /// Say of each declaration which of the names it is made with are those
     /// of a parameter around it. Both are in the order of the script.
     pub(super) fn bind_all(&self, deps: &mut [RawGradleDep]) {

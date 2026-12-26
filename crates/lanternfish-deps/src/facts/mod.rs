@@ -217,9 +217,17 @@ use crate::version::{Scheme, Version};
 /// plugins publishes a marker for each; a plugin without a publication and a group
 /// of the root project give no certain name; and in MSBuild a condition on the one
 /// framework of a project is read. 55 is left out.
+/// 59: the group and the version of a Gradle project are those of the last
+/// statement that Gradle runs for it, and not known where that is not read or its
+/// place is open; the version of the root is not handed on; each plugin that a
+/// project registers has its marker, also in a block for another project; a name
+/// of a publication that is worked out is never a part of it, and one that is
+/// given outside of its block counts; what only projects without a script use has
+/// a row; and `dependencyManagement` of the Spring plugin is no use. 57 and 58 are
+/// left out.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "56";
+pub const RESOLVER_VERSION: &str = "59";
 
 /// The note on the fact of a Maven plugin. An import brings the
 /// `<dependencyManagement>` of a BOM only, so no BOM, here or not, has a say in

@@ -144,6 +144,20 @@ fn value<'t>(toks: &'t [Tok], m: &[usize], i: usize) -> &'t [Tok] {
     toks.get(i..k.min(toks.len())).unwrap_or(&[])
 }
 
+/// The class in the `<X>()` that starts at `i`.
+fn typed(toks: &[Tok], i: usize) -> Option<Named> {
+    let p = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
+    if !p(i, '<') {
+        return None;
+    }
+    let all = toks.get(i + 1..)?.iter().take(MAX_ARGS);
+    let len = all.take_while(|t| t.kind == Kind::Ident || t.is_p('.'));
+    let end = i + 1 + len.count();
+    let ends = p(end, '>') && p(end + 1, '(') && p(end + 2, ')');
+    let last = toks.get(end - 1).filter(|t| ends && t.kind == Kind::Ident);
+    last.map(|t| Named::Class(t.text.clone()))
+}
+
 /// Every plugin that code applies: `apply plugin: x`, `apply(plugin = x)`,
 /// `apply(mapOf("plugin" to x))`, `apply { plugin(x) }`,
 /// `pluginManager.apply(x)`, `plugins.apply(x)`, and `apply(x)` in a block
@@ -209,6 +223,11 @@ pub(super) fn plugins(toks: &[Tok], m: &[usize]) -> Vec<(usize, u32, Named)> {
         let called = before.is_some_and(|b| b.is_p('.'));
         let of_manager = called && manager(i - 1);
         let Some(next) = toks.get(i + 1) else { break };
+        // `apply<X>()` of Kotlin.
+        if let Some(class) = typed(toks, i + 1) {
+            out.push((i, t.line, class));
+            continue;
+        }
         let (args, start) = if next.is_p('(') || next.is_p('{') {
             let Some(c) = m.get(i + 1).copied().filter(|&c| c != NO_MATCH && c > i) else {
                 continue;
@@ -239,6 +258,19 @@ pub(super) fn plugins(toks: &[Tok], m: &[usize]) -> Vec<(usize, u32, Named)> {
                 break;
             }
             if a.text != "plugin" || a.kind == Kind::Punct {
+                // `type: X` names a class in another way.
+                let of = a.is_id("type") && ['(', ':', '='].iter().any(|&c| p(at + 1, c));
+                let v = if of { value(toks, m, at + 2) } else { &[] };
+                if let Some(n) = named(v) {
+                    found = true;
+                    out.push((i, a.line, n));
+                }
+                continue;
+            }
+            // `plugin<X>()`.
+            if let Some(class) = typed(toks, at + 1) {
+                found = true;
+                out.push((i, a.line, class));
                 continue;
             }
             let Some(sep) = toks.get(at + 1) else { break };
@@ -275,9 +307,15 @@ pub(super) fn plugins(toks: &[Tok], m: &[usize]) -> Vec<(usize, u32, Named)> {
 /// and the simple name of the class, when it is a literal. A block that gives
 /// an id and no class can be a later change of one: its class is not known.
 pub(super) fn registered(toks: &[Tok], m: &[usize]) -> Vec<(Named, Option<String>)> {
+    let all = registrations(toks, m).into_iter();
+    all.map(|(_, id, class)| (id, class)).collect()
+}
+
+/// The same, each with the first bracket of its block.
+pub(super) fn registrations(toks: &[Tok], m: &[usize]) -> Vec<(usize, Named, Option<String>)> {
     let mut out = Vec::new();
     // `(id, class)` of every open block.
-    type Frame = (Option<Named>, Option<Option<String>>);
+    type Frame = (Option<Named>, Option<Option<String>>, usize);
     let mut open: Vec<Frame> = Vec::new();
     // How many blocks are open from the one of a person on.
     let mut people = 0usize;
@@ -287,14 +325,16 @@ pub(super) fn registered(toks: &[Tok], m: &[usize]) -> Vec<(Named, Option<String
             // `developer { id = ... }` of a POM is a person.
             let person = i.checked_sub(1).and_then(|k| toks.get(k));
             people += usize::from(people > 0 || person.is_some_and(|p| p.is_id("developer")));
-            open.push((None, None));
+            open.push((None, None, i));
         } else if t.is_p('}') {
             let of_person = people > 0;
             people = people.saturating_sub(1);
             match open.pop() {
                 _ if of_person => {}
-                Some((id, Some(class))) => out.push((id.unwrap_or(Named::Computed), class)),
-                Some((Some(id), None)) => out.push((id, None)),
+                Some((id, Some(class), at)) => {
+                    out.push((at, id.unwrap_or(Named::Computed), class));
+                }
+                Some((Some(id), None, at)) => out.push((at, id, None)),
                 _ => {}
             }
         }
@@ -840,6 +880,10 @@ pub(super) struct Source {
     pub(super) publishes: bool,
     /// It gives a project the group of the root project.
     pub(super) hands_group: bool,
+    /// The same for the version.
+    pub(super) hands_version: bool,
+    /// What of the two it gives a project, whatever the value.
+    pub(super) sets: Vec<super::gradle::coords::Part>,
 }
 
 /// What a source file defines.
@@ -856,10 +900,10 @@ pub(super) struct Definition {
     pub(super) words: HashSet<String>,
 }
 
-/// Whether the code gives a project the group of the root project:
-/// `project.group = rootProject.group`, `setGroup(...)`, or by the name of the
-/// property: `project.setProperty("group", ...)`.
-fn hands_group(toks: &[Tok], m: &[usize]) -> bool {
+/// Whether the code gives a project the group of the root project, or its version
+/// (`word`, and `setter`): `project.group = rootProject.group`, `setGroup(...)`, or
+/// by the name of the property: `project.setProperty("group", ...)`.
+fn hands(toks: &[Tok], m: &[usize], word: &str, setter: &str) -> bool {
     let v = rule::View {
         toks,
         m,
@@ -871,13 +915,13 @@ fn hands_group(toks: &[Tok], m: &[usize]) -> bool {
     if !any(&is_root) {
         return false;
     }
-    let named = |t: &Tok| t.kind == Kind::Str && t.text == "group";
+    let named = |t: &Tok| t.kind == Kind::Str && t.text == word;
     if any(&named) && any(&|t| t.is_id("setProperty")) {
         return true;
     }
     toks.iter().enumerate().any(|(i, t)| {
-        let sets = t.is_id("group") && v.p(i + 1, '=') && !v.p(i + 2, '=');
-        if !(sets || t.is_id("setGroup") && v.p(i + 1, '(')) {
+        let sets = t.is_id(word) && v.p(i + 1, '=') && !v.p(i + 2, '=');
+        if !(sets || t.is_id(setter) && v.p(i + 1, '(')) {
             return false;
         }
         let value = super::gradle::command(toks, m, i + 1 + usize::from(sets), MAX_ARGS);
@@ -931,7 +975,9 @@ pub(super) fn of_source(src: &str, kotlin: bool, max_nesting: usize) -> Source {
         },
         defines,
         publishes: toks.iter().any(|t| t.is_id("MavenPublication")),
-        hands_group: hands_group(&toks, &m),
+        hands_group: hands(&toks, &m, "group", "setGroup"),
+        hands_version: hands(&toks, &m, "version", "setVersion"),
+        sets: super::gradle::sets_of_code(&v),
         catalogs: toks.iter().any(|t| {
             [
                 "VersionCatalogBuilder",
@@ -1419,7 +1465,12 @@ mod tests {
             ("apply plugin: name", vec![Named::Computed]),
             // A class: its name is a word of the script.
             ("apply plugin: org.ex.MyPlugin", vec![class("MyPlugin")]),
-            ("apply<MyPlugin>()", vec![]),
+            ("apply<MyPlugin>()", vec![class("MyPlugin")]),
+            ("apply<org.ex.K1>()", vec![class("K1")]),
+            ("apply { plugin<MyPlugin>() }", vec![class("MyPlugin")]),
+            ("apply type: MyPlugin", vec![class("MyPlugin")]),
+            ("apply<MyPlugin> { }", vec![]),
+            ("x.apply<MyPlugin>(y)", vec![]),
             (
                 "plugins.apply(MyPlugin::class.java)",
                 vec![class("MyPlugin")],

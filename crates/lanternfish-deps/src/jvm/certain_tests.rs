@@ -353,7 +353,7 @@ fn the_version_of_a_project_is_known_when_one_place_gives_it() {
             "version=5\n",
             "",
             "dependencies { api \"org.ex:left:$version\" }\nversion = '4'\n",
-            None,
+            Some("5"),
         ),
         (
             "va=1\n",
@@ -383,13 +383,13 @@ fn the_version_of_a_project_is_known_when_one_place_gives_it() {
             "va=1\n",
             "",
             "version = '3'\nversion = '4'\ndependencies { api \"org.ex:left:$version\" }\n",
-            None,
+            Some("4"),
         ),
         (
             "version=5\n",
             "",
             "version = '3'\nversion = '4'\ndependencies { api \"org.ex:left:$version\" }\n",
-            None,
+            Some("4"),
         ),
         (
             "va=1\n",
@@ -431,25 +431,25 @@ fn the_version_of_a_project_is_known_when_one_place_gives_it() {
             "va=1\n",
             "subprojects.each { it.version = '6' }",
             "dependencies { api \"org.ex:left:$version\" }\n",
-            None,
+            Some("6"),
         ),
         (
             "va=1\n",
             "allprojects { version = '6' }",
             "version = '4'\ndependencies { api \"org.ex:left:$version\" }\n",
-            None,
+            Some("4"),
         ),
         (
             "va=1\n",
             "subprojects { setVersion('6') }",
             "dependencies { api \"org.ex:left:$version\" }\n",
-            None,
+            Some("6"),
         ),
         (
             "version=5\n",
             "subprojects.each { it.setVersion('6') }",
             "dependencies { api \"org.ex:left:$version\" }\n",
-            None,
+            Some("6"),
         ),
         (
             "version=5\n",
@@ -461,7 +461,7 @@ fn the_version_of_a_project_is_known_when_one_place_gives_it() {
             "version=5\n",
             "",
             "apply from: rootProject.file('v.gradle')\ndependencies { api \"org.ex:left:$version\" }\n",
-            None,
+            Some("4"),
         ),
         (
             "va=1\n",
@@ -473,7 +473,7 @@ fn the_version_of_a_project_is_known_when_one_place_gives_it() {
             "va=1\n",
             "project(':b').version = '6'",
             "dependencies { api \"org.ex:left:${project(':b').version}\" }\n",
-            None,
+            Some("6"),
         ),
     ] {
         let mut files = gradle(root, a, "");
@@ -679,13 +679,13 @@ fn a_kotlin_name_is_certain_when_one_place_gives_it() {
             "version=5\n",
             "",
             "dependencies { api(\"org.ex:left:$version\") }\nversion = \"4\"\n",
-            None,
+            Some("5"),
         ),
         (
             "version=5\n",
             "subprojects.forEach { it.version = \"6\" }",
             "dependencies { api(\"org.ex:left:$version\") }\n",
-            None,
+            Some("6"),
         ),
         (
             "",
@@ -709,7 +709,7 @@ fn a_kotlin_name_is_certain_when_one_place_gives_it() {
             "",
             "",
             "version = \"3\"\nversion = \"4\"\ndependencies { api(\"org.ex:left:$version\") }\n",
-            None,
+            Some("4"),
         ),
         (
             "va=1\n",
@@ -1350,7 +1350,8 @@ fn a_convention_script_can_give_the_version() {
     };
     const USES: &str = "dependencies { api \"org.ex:left:$version\" }\n";
     assert_eq!(run(USES).as_deref(), Some("5"));
-    assert_eq!(run(&format!("plugins {{ id 'conv' }}\n{USES}")), None);
+    let first = run(&format!("plugins {{ id 'conv' }}\n{USES}"));
+    assert_eq!(first.as_deref(), Some("4"));
 }
 
 /// A build in a folder has its own catalog.
@@ -1803,11 +1804,14 @@ fn a_shared_value_counts_when_its_statement_always_runs() {
     for (s, want) in [
         ("allprojects { version = '2' }", Some("2")),
         ("allprojects { version '2' }", Some("2")),
-        ("allprojects { if (it.name == 'b') version = '2' }", None),
-        ("allprojects { if (it.name == 'b') version '2' }", None),
+        (
+            "allprojects { if (it.name == 'b') version = '2' }",
+            Some("1"),
+        ),
+        ("allprojects { if (it.name == 'b') version '2' }", Some("1")),
         (
             "allprojects { if (it.name == 'a') return\nversion = '2' }",
-            None,
+            Some("1"),
         ),
     ] {
         let mut files = gradle(s, uses, "");

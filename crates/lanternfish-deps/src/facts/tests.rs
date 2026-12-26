@@ -1331,6 +1331,29 @@ fn gradle_requirement_is_a_lower_bound_without_lock() {
     );
 }
 
+/// The Spring plugin's `dependencyManagement` gives a version where something uses
+/// the package, and declares no use.
+#[test]
+fn gradle_managed_version_is_no_direct_dependency() {
+    let script = "apply plugin: 'java-library'\ndependencyManagement { dependencies { dependency 'org.ex:codec:1.2' } }\ndependencies { implementation 'org.ex:other:1' }\n";
+    let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", vec![("build.gradle", script)])];
+    let m = gradle_facts(&spec, "g", "build.gradle");
+    let all: Vec<(&str, Role)> = m.facts.iter().map(|f| (&f.name[..], f.role)).collect();
+    assert_eq!(
+        all,
+        [
+            ("org.ex:codec", Role::Constraint),
+            ("org.ex:other", Role::Direct)
+        ]
+    );
+    // It counts for a use that has none of its own.
+    let uses = script.replace("org.ex:other:1", "org.ex:codec");
+    let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", vec![("build.gradle", &uses)])];
+    let m = gradle_facts(&spec, "g", "build.gradle");
+    let s = build(&m, gfact(&m, "org.ex:codec", Role::Direct));
+    assert_eq!(s.value.as_deref(), Some(">=1.2"));
+}
+
 #[test]
 fn gradle_force_and_lock_make_it_exact() {
     let forced = format!(

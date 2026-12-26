@@ -198,6 +198,8 @@ pub(super) struct Function {
     from: usize,
     to: usize,
     params: Vec<String>,
+    /// It is one of a project: `fun Project.f()`, or has none in front of it.
+    project: bool,
 }
 
 /// What is known of a script before its conditions are read.
@@ -212,6 +214,14 @@ pub(super) struct Known {
 }
 
 impl Known {
+    /// Whether the block at `i` is that of a function, or a closure that is kept;
+    /// and then whether the names in it can be those of a project.
+    pub(super) fn function_at(&self, i: usize) -> Option<bool> {
+        step(self.functions.len());
+        let found = self.functions.iter().find(|f| f.from == i);
+        found.map(|f| f.project)
+    }
+
     pub(super) fn of(v: &View<'_>) -> Self {
         let mut out = Known::default();
         // By open brace, whether it is that of an `if` or the like.
@@ -483,15 +493,14 @@ impl Scanner<'_> {
         end.filter(|&c| c != NO_MATCH).unwrap_or(self.toks.len())
     }
 
-    fn gate(&mut self, from: usize, to: usize, cond: Cond) {
+    pub(super) fn gate(&mut self, from: usize, to: usize, cond: Cond) {
         if cond == Cond::Known(true) || from >= to {
             return;
         }
         let n = self.f.conds.len();
         if self.gates.len() >= MAX_GATES {
-            // Nothing is known in here.
+            // Nothing is known in here. The last one starts before this one.
             if let Some(last) = self.gates.last_mut() {
-                last.from = last.from.min(from);
                 last.to = last.to.max(to);
                 if self.f.conds.last() != Some(&Cond::Open) {
                     self.f.conds.push(Cond::Open);
@@ -562,7 +571,7 @@ impl Scanner<'_> {
         let [sp] = all.as_slice() else {
             return None;
         };
-        if sp.open || !sp.excl.is_empty() || sp.only().is_some() {
+        if sp.open {
             return None;
         }
         let mut around = blocks.to_vec();
@@ -941,6 +950,7 @@ impl Scanner<'_> {
         let end = self.end_of(Some(i));
         self.pass(i);
         if let Some((name, params, project)) = self.function(i) {
+            let of_project = !project || self.extends_project(i);
             // A function of a plugin class and the like is called by others.
             let called = blocks.is_empty() && !project && params.is_empty();
             if !(called && self.known.called.contains(&name)) {
@@ -954,6 +964,7 @@ impl Scanner<'_> {
                 from: i,
                 to: end,
                 params,
+                project: of_project,
             });
             return;
         }
@@ -1075,7 +1086,9 @@ impl Scanner<'_> {
                     && before.line == name.line
                     && (before.kind == Kind::Ident
                         && !super::is_keyword(&before.text)
-                        && !["return", "in", "new"].iter().any(|w| before.is_id(w))
+                        && !["return", "in", "new", "task"]
+                            .iter()
+                            .any(|w| before.is_id(w))
                         || before.is_id("def")
                         || before.is_id("void"))
             }
@@ -1089,6 +1102,17 @@ impl Scanner<'_> {
         let params = args.filter(|t| t.kind == Kind::Ident);
         let params = params.map(|t| t.text.clone()).collect();
         Some((name.text.clone(), params, first != word))
+    }
+
+    /// Whether the function whose block is at `i` is one of `Project`, and not of
+    /// another type: `fun Test.f() {`.
+    fn extends_project(&self, i: usize) -> bool {
+        let first = i.saturating_sub(super::MAX_HEAD_TOKS);
+        let fun = (first..i).rev().find(|&k| self.toks[k].is_id("fun"));
+        let head = fun.and_then(|k| self.toks.get(k..i)).unwrap_or(&[]);
+        step(head.len());
+        let mut head = head.iter().take_while(|t| !t.is_p('('));
+        head.any(|t| t.is_id("Project"))
     }
 
     /// Whether `name` is the parameter of a function that `at` is in.
@@ -1620,8 +1644,7 @@ impl Gradle<'_> {
             return self.root_project(&of.runs.root).filter(|r| r.path == ":");
         }
         if one.is_some() {
-            let read = of.runs.path == ":" || of.runs.placed == Placed::Known;
-            return self.named(of.runs, one).filter(|_| read);
+            return self.named(of.runs, one);
         }
         match which {
             Targets::Own => Some(of.runs),
@@ -1642,9 +1665,10 @@ impl Gradle<'_> {
                 }
             };
         }
-        let plain = self.renamed.get(&from.root).is_none_or(|r| r.is_empty());
+        // A script names a project by the path that it has in the end, so the last part
+        // of that is its name, also when the settings give it one.
         let placed = from.placed == Placed::Known || at.starts_with(':');
-        if !(plain && from.names_read && placed) {
+        if !(from.names_read && placed) {
             return None;
         }
         let whole = super::absolute(from, at);
@@ -1756,24 +1780,24 @@ impl Gradle<'_> {
         all.any(|(from, s, _)| {
             let uses = self.scripts.get(s).map(|s| s.facts.uses.as_slice());
             let at = self.itself.get(&s).map_or(&[][..], Vec::as_slice);
-            at.len() >= MAX_ITSELF
-                || at.iter().any(|&n| {
-                    step(1);
-                    let Some(u) = uses.and_then(|all| all.get(n)) else {
-                        return false;
-                    };
-                    let for_it = match &u.on {
-                        On::Own => super::runs::is_same(from, p),
-                        On::Spread(sp) => self.excluded(from, p, sp).is_none(),
-                        On::Project(path) => {
-                            let one = Spread::one(path.clone());
-                            self.excluded(from, p, &one).is_none()
-                        }
-                        On::Others => true,
-                    };
-                    let id = self.plugin_id(from, &u.named);
-                    for_it && (code || id.as_deref().is_some_and(by_itself))
-                })
+            // Behind the cap a project is one of which it is not known.
+            at.iter().any(|&n| {
+                step(1);
+                let Some(u) = uses.and_then(|all| all.get(n)) else {
+                    return false;
+                };
+                let for_it = match &u.on {
+                    On::Own => super::runs::is_same(from, p),
+                    On::Spread(sp) => self.excluded(from, p, sp).is_none(),
+                    On::Project(path) => {
+                        let one = Spread::one(path.clone());
+                        self.excluded(from, p, &one).is_none()
+                    }
+                    On::Others => true,
+                };
+                let id = self.plugin_id(from, &u.named);
+                for_it && (code || id.as_deref().is_some_and(by_itself))
+            })
         })
     }
 

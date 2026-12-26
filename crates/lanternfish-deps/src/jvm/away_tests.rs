@@ -968,7 +968,7 @@ fn logic_that_is_away_is_noted_where_it_can_be_used() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     // A stored graph is only rebuilt under another version. Who changes what
     // is noted raises it, and then writes both numbers here.
-    assert_eq!((crate::facts::RESOLVER_VERSION, all), ("56", 83));
+    assert_eq!((crate::facts::RESOLVER_VERSION, all), ("59", 83));
 }
 
 /// What a Kotlin script can call without an import when `buildSrc` has it. Of
