@@ -15,7 +15,9 @@
 //!   knows there is more, and `hidden` counts for what a default filter
 //!   left out.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -57,34 +59,6 @@ impl Visible {
             Visible::Refs(s) => s.contains(&(repo.to_string(), ref_name.to_string())),
         }
     }
-}
-
-/// Whether the publisher `repo` that dependency row `dep_id` resolves to is
-/// visible: per `(repo, ref)` of its publishing snapshot (the cross-repo
-/// target module, or the row's `dep_candidate` entries for an ambiguous
-/// row) when visibility is per ref, else per repo. A target with no
-/// recorded publishing snapshot (a git URL with no publication) falls back
-/// to the repo.
-fn target_visible(conn: &Connection, dep_id: i64, repo: &str, vis: &Visible) -> Result<bool> {
-    if !matches!(vis, Visible::Refs(_)) {
-        return Ok(vis.sees(repo));
-    }
-    let mut st = conn.prepare_cached(
-        "SELECT s.ref_name FROM dependency d LEFT JOIN module m ON m.id = d.res_module_id
-           LEFT JOIN snapshot s ON s.id = m.snapshot_id
-          WHERE d.id = ?1 AND d.res_kind = 'cross-repo' AND d.res_repo_id = ?2
-         UNION ALL
-         SELECT s.ref_name FROM dep_candidate c LEFT JOIN module m ON m.id = c.module_id
-           LEFT JOIN snapshot s ON s.id = m.snapshot_id
-          WHERE c.dependency_id = ?1 AND c.repo_id = ?2",
-    )?;
-    let refs: Vec<Option<String>> = st
-        .query_map(params![dep_id, repo], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    if refs.is_empty() || refs.iter().any(Option::is_none) {
-        return Ok(vis.sees(repo));
-    }
-    Ok(refs.iter().flatten().any(|rf| vis.sees_ref(repo, rf)))
 }
 
 /// `repo@ref:path#Lline`.
@@ -157,6 +131,7 @@ pub(crate) struct DepRow {
     pub(crate) source: String,
     pub(crate) lock_only: bool,
     pub(crate) res_kind: String,
+    pub(crate) res_via: String,
     pub(crate) res_repo: Option<String>,
     pub(crate) res_manifest: Option<String>,
     pub(crate) res_reason: Option<String>,
@@ -172,7 +147,7 @@ const DEP_SELECT: &str =
     "SELECT d.id, s.repo_id, s.ref_name, m.id, m.manifest_path, m.name, m.role,
     d.ecosystem, d.name, d.constraint_raw, d.constraint_parsed, d.locked_version, d.scope, d.source,
     d.lock_only, d.res_kind, d.res_repo_id, d.res_manifest_path, d.res_reason, d.compat,
-    d.compat_note, d.path, d.line, m.path";
+    d.compat_note, d.path, d.line, m.path, d.res_via";
 const DEP_FROM: &str =
     "FROM dependency d JOIN module m ON m.id = d.module_id JOIN snapshot s ON s.id = d.snapshot_id";
 
@@ -291,10 +266,28 @@ fn settle_dev(conn: &Connection, dep_id: i64, vis: &Visible) -> Result<Option<Pu
     let Some(pending) = pending else {
         return Ok(None);
     };
-    let (kind, res_module): (String, Option<i64>) = conn
-        .prepare_cached("SELECT res_kind, res_module_id FROM dependency WHERE id = ?1")?
-        .query_row(params![dep_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let (kind, res_module, of): (String, Option<i64>, _) = conn
+        .prepare_cached(
+            "SELECT d.res_kind, d.res_module_id, s.repo_id, d.ecosystem, d.name, d.res_via,
+                    d.res_repo_id
+               FROM dependency d JOIN snapshot s ON s.id = d.snapshot_id WHERE d.id = ?1",
+        )?
+        .query_row(params![dep_id], |r| {
+            let of = Crossing {
+                repo: r.get(2)?,
+                ecosystem: r.get(3)?,
+                name: r.get(4)?,
+                via: r.get(5)?,
+                res_repo: r.get(6)?,
+            };
+            Ok((r.get(0)?, r.get(1)?, of))
+        })?;
     let modules: Vec<i64> = match kind.as_str() {
+        "cross-repo" | "ambiguous" if !matches!(vis, Visible::All) => Targets::new(conn, vis)
+            .unranked(&of)?
+            .iter()
+            .filter_map(|t| t.publisher.as_ref().map(|p| p.module))
+            .collect(),
         "internal-resolved" | "cross-repo" => res_module.into_iter().collect(),
         "ambiguous" => conn
             .prepare_cached(
@@ -367,7 +360,8 @@ fn dep_row(r: &Row<'_>) -> rusqlite::Result<DepRow> {
         path: r.get(21)?,
         line: r.get(22)?,
         module_path: r.get(23)?,
-        published: (r.get(24)?, r.get(25)?, r.get(26)?),
+        res_via: r.get(24)?,
+        published: (r.get(25)?, r.get(26)?, r.get(27)?),
     })
 }
 
@@ -508,16 +502,9 @@ impl<'a> Forks<'a> {
     }
 }
 
-/// The visible candidates of row `dep_id`, best first. With `forks`,
-/// `is_fork` and the order follow the caller's fork view (non-fork
-/// upstream, exact, repo id, as [`crate::resolve::rank_candidates`]);
-/// without it (a caller that only counts them) they are as stored.
-fn candidates_of(
-    conn: &Connection,
-    dep_id: i64,
-    vis: &Visible,
-    forks: Option<&Forks>,
-) -> Result<Vec<CandidateOut>> {
+/// The stored candidates of row `dep_id`, best first, for a caller who sees
+/// every ref.
+fn stored_candidates(conn: &Connection, dep_id: i64) -> Result<Vec<CandidateOut>> {
     // Each candidate cites the publication of the dependency's coordinate in
     // the candidate module (the first one, if a module repeats it).
     let mut st = conn.prepare_cached(
@@ -525,59 +512,181 @@ fn candidates_of(
                 (SELECT s.ref_name || char(31) || p.path || char(31) || IFNULL(p.line, '')
                    FROM publication p JOIN snapshot s ON s.id = p.snapshot_id
                   WHERE p.module_id = c.module_id AND p.ecosystem = d.ecosystem AND p.name = d.name
-                  ORDER BY p.id LIMIT 1),
-                (SELECT s.ref_name FROM module m JOIN snapshot s ON s.id = m.snapshot_id
-                  WHERE m.id = c.module_id)
+                  ORDER BY p.id LIMIT 1)
            FROM dep_candidate c JOIN dependency d ON d.id = c.dependency_id
           WHERE c.dependency_id = ?1 ORDER BY c.rank",
     )?;
     let rows = st.query_map(params![dep_id], |r| {
         let repo: String = r.get(0)?;
-        let publisher_ref: Option<String> = r.get(6)?;
-        let seen = match &publisher_ref {
-            Some(rf) => vis.sees_ref(&repo, rf),
-            None => vis.sees(&repo),
-        };
         let at: Option<String> = r.get(5)?;
         let cite = at.and_then(|a| {
             let mut it = a.split('\u{1f}');
             let (ref_name, path, line) = (it.next()?, it.next()?, it.next()?);
             Some(cite(&repo, ref_name, path, line.parse().ok()))
         });
-        Ok((
-            seen,
-            CandidateOut {
-                repo,
-                manifest_path: r.get(1)?,
-                version: r.get(2)?,
-                confidence: r.get(3)?,
-                is_fork: r.get(4)?,
-                cite,
-            },
-        ))
+        Ok(CandidateOut {
+            repo,
+            manifest_path: r.get(1)?,
+            version: r.get(2)?,
+            confidence: r.get(3)?,
+            is_fork: r.get(4)?,
+            cite,
+        })
     })?;
-    let mut out: Vec<CandidateOut> = rows
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .filter_map(|(seen, c)| seen.then_some(c))
-        .collect();
-    // Only with two or more visible candidates are `is_fork` and the order
-    // shown; stored ambiguity depends on hidden publishers, so a smaller
-    // answer must not cost a fork view either (R44: no timing class).
-    if let Some(forks) = forks.filter(|_| out.len() > 1) {
-        let fc = forks.get()?;
-        for c in &mut out {
-            c.is_fork = fc.is_fork(&c.repo);
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// What a dependency row says about where it comes from: its repo and
+/// coordinate, and the stored `res_{via,repo_id}`.
+struct Crossing {
+    repo: String,
+    ecosystem: String,
+    name: String,
+    via: String,
+    res_repo: Option<String>,
+}
+
+/// An indexed publication the caller sees.
+struct Publisher {
+    repo: String,
+    default_ref: bool,
+    module: i64,
+    manifest_path: String,
+    version: Option<String>,
+    confidence: String,
+    cite: String,
+}
+
+/// A repo that a dependency of another one comes from.
+struct Target {
+    repo: String,
+    is_fork: bool,
+    /// What it publishes the coordinate with. `None`: the row names the repo
+    /// by its URL, and no ref the caller sees publishes the coordinate.
+    publisher: Option<Rc<Publisher>>,
+}
+
+/// Who publishes one coordinate, in the order of the graph.
+type Publishers = Rc<Vec<Rc<Publisher>>>;
+
+/// Where dependencies on other repos come from, for a caller who does not see
+/// every ref, within one answer.
+///
+/// The build stores one publisher for each repo and row, chosen over every
+/// ref. The caller may not see that one and yet see another ref of the repo
+/// that publishes the same. So the choice of [`crate::resolve`] (steps 2 and
+/// 4) is made again here, among the publications the caller sees.
+struct Targets<'a> {
+    conn: &'a Connection,
+    vis: &'a Visible,
+    forks: Forks<'a>,
+    /// By ecosystem and name.
+    publishers: RefCell<HashMap<(String, String), Publishers>>,
+}
+
+impl<'a> Targets<'a> {
+    fn new(conn: &'a Connection, vis: &'a Visible) -> Self {
+        Targets {
+            conn,
+            vis,
+            forks: Forks::new(conn, vis),
+            publishers: RefCell::default(),
         }
-        // Stable: equal keys keep the stored order.
-        out.sort_by(|a, b| {
-            a.is_fork
-                .cmp(&b.is_fork)
-                .then_with(|| (a.confidence != "exact").cmp(&(b.confidence != "exact")))
-                .then_with(|| a.repo.cmp(&b.repo))
-        });
     }
-    Ok(out)
+
+    /// Who publishes a coordinate, as far as the caller sees.
+    fn publishers(&self, ecosystem: &str, name: &str) -> Result<Publishers> {
+        let key = (ecosystem.to_string(), name.to_string());
+        if let Some(p) = self.publishers.borrow().get(&key) {
+            return Ok(p.clone());
+        }
+        // A graph without the refs of each repo knows no default branch.
+        let default = match crate::store::has_fork_refs(self.conn)? {
+            true => "(SELECT f.default_branch FROM fork_repo f WHERE f.repo_id = s.repo_id)",
+            false => "NULL",
+        };
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT s.repo_id, s.ref_name, {default}, p.module_id, m.manifest_path, p.version,
+                    p.confidence, p.path, p.line
+               FROM publication p JOIN module m ON m.id = p.module_id
+               JOIN snapshot s ON s.id = p.snapshot_id
+              WHERE p.ecosystem = ?1 AND p.name = ?2 AND p.indexed = 1 ORDER BY p.id"
+        ))?;
+        let mut all = Vec::new();
+        let mut rows = st.query(params![ecosystem, name])?;
+        while let Some(r) = rows.next()? {
+            let (repo, ref_name): (String, String) = (r.get(0)?, r.get(1)?);
+            if !self.vis.sees_ref(&repo, &ref_name) {
+                continue;
+            }
+            let default: Option<String> = r.get(2)?;
+            let path: String = r.get(7)?;
+            all.push(Rc::new(Publisher {
+                default_ref: default.as_deref() == Some(ref_name.as_str()),
+                module: r.get(3)?,
+                manifest_path: r.get(4)?,
+                version: r.get(5)?,
+                confidence: r.get(6)?,
+                cite: cite(&repo, &ref_name, &path, r.get(8)?),
+                repo,
+            }));
+        }
+        let all = Rc::new(all);
+        self.publishers.borrow_mut().insert(key, all.clone());
+        Ok(all)
+    }
+
+    /// The repos that a `cross-repo` or `ambiguous` row comes from, by repo
+    /// id. None: to the caller it is external.
+    fn unranked(&self, of: &Crossing) -> Result<Vec<Target>> {
+        let all = self.publishers(&of.ecosystem, &of.name)?;
+        let target = |repo: &str, publisher: Option<&Rc<Publisher>>| Target {
+            repo: repo.to_string(),
+            is_fork: false,
+            publisher: publisher.cloned(),
+        };
+        if of.via == "git-url" {
+            let repo = of.res_repo.as_deref().filter(|r| self.vis.sees(r));
+            let of_url = |r| target(r, all.iter().find(|p| p.repo == r));
+            return Ok(repo.map(of_url).into_iter().collect());
+        }
+        // Other refs of the row's own repo are not a source.
+        let mut best: BTreeMap<&str, &Rc<Publisher>> = BTreeMap::new();
+        for p in all.iter().filter(|p| p.repo != of.repo) {
+            let key = |p: &Publisher| {
+                let path = p.manifest_path.clone();
+                (!p.default_ref, p.confidence != "exact", path.len(), path)
+            };
+            let old = best.entry(p.repo.as_str()).or_insert(p);
+            if key(p) < key(old) {
+                *old = p;
+            }
+        }
+        Ok(best.into_iter().map(|(r, p)| target(r, Some(p))).collect())
+    }
+
+    /// [`Targets::unranked`], best first (non-fork upstream, exact, repo id,
+    /// as [`crate::resolve::rank_candidates`]).
+    fn of(&self, of: &Crossing) -> Result<Vec<Target>> {
+        let mut out = self.unranked(of)?;
+        // Only with two or more visible ones are `is_fork` and the order
+        // shown; stored ambiguity depends on hidden publishers, so a smaller
+        // answer must not cost a fork view either (R44: no timing class).
+        if out.len() > 1 {
+            let fc = self.forks.get()?;
+            for t in &mut out {
+                t.is_fork = fc.is_fork(&t.repo);
+            }
+            let inferred = |t: &Target| {
+                let p = t.publisher.as_ref();
+                p.is_some_and(|p| p.confidence != "exact")
+            };
+            out.sort_by(|a, b| {
+                (a.is_fork, inferred(a), &a.repo).cmp(&(b.is_fork, inferred(b), &b.repo))
+            });
+        }
+        Ok(out)
+    }
 }
 
 /// How an edge resolved, after visibility masking.
@@ -599,83 +708,73 @@ pub struct ResolutionOut {
     pub candidates: Vec<CandidateOut>,
 }
 
-/// The row's resolution as `vis` sees it, and for an ambiguous row its
-/// visible candidates (best first; empty for other kinds).
+/// The resolution of row `r` and its verdict against the published version, as
+/// the caller of `targets` sees them.
 fn masked_resolution(
-    conn: &Connection,
     r: &DepRow,
-    vis: &Visible,
-    forks: &Forks,
-) -> Result<(ResolutionOut, Vec<CandidateOut>)> {
-    let mut visible = Vec::new();
+    targets: &Targets,
+) -> Result<(ResolutionOut, String, Option<String>)> {
+    let all = matches!(targets.vis, Visible::All);
     let gitlink = r.ecosystem == Ecosystem::GitSubmodule.as_str();
-    let mut out = ResolutionOut {
-        kind: r.res_kind.clone(),
-        repo: r.res_repo.clone(),
-        manifest_path: r.res_manifest.clone().filter(|m| !m.is_empty()),
-        reason: r
-            .res_reason
-            .clone()
-            .filter(|_| r.res_kind == "unresolved" || (r.res_kind == "external" && gitlink)),
-        candidates: Vec::new(),
-    };
-    match r.res_kind.as_str() {
-        "cross-repo" => {
-            let seen = match r.res_repo.as_deref() {
-                Some(x) => target_visible(conn, r.id, x, vis)?,
-                None => false,
-            };
-            if !seen {
-                out = external();
-                // A submodule of a repo the caller cannot see reads exactly like
-                // one of a repo outside the corpus (D18).
-                if gitlink {
-                    out.reason = Some(crate::gitlink::NO_CORPUS_REPO.into());
-                }
-            }
-        }
-        "ambiguous" => {
-            let c = candidates_of(conn, r.id, vis, Some(forks))?;
-            match c.len() {
-                0 => out = external(),
-                1 => {
-                    out.kind = "cross-repo".into();
-                    out.repo = Some(c[0].repo.clone());
-                    out.manifest_path = Some(c[0].manifest_path.clone());
-                }
-                _ => out.candidates = c.clone(),
-            }
-            visible = c;
-        }
-        _ => {}
+    if all || !matches!(r.res_kind.as_str(), "cross-repo" | "ambiguous") {
+        let out = ResolutionOut {
+            kind: r.res_kind.clone(),
+            repo: r.res_repo.clone(),
+            manifest_path: r.res_manifest.clone().filter(|m| !m.is_empty()),
+            reason: r
+                .res_reason
+                .clone()
+                .filter(|_| r.res_kind == "unresolved" || (r.res_kind == "external" && gitlink)),
+            candidates: match r.res_kind.as_str() {
+                "ambiguous" => stored_candidates(targets.conn, r.id)?,
+                _ => Vec::new(),
+            },
+        };
+        return Ok((out, r.compat.clone(), r.compat_note.clone()));
     }
-    Ok((out, visible))
-}
-
-/// The verdict of row `r` for `vis`, from its [`masked_resolution`]. The stored
-/// one compares with the row's best candidate over the whole corpus, which
-/// `vis` may hide (D18): then it is compared again with the best visible one,
-/// and with none there is no verdict.
-fn masked_compat(
-    r: &DepRow,
-    of: &ResolutionOut,
-    visible: &[CandidateOut],
-    vis: &Visible,
-) -> Result<(String, Option<String>)> {
-    let published = match r.res_kind.as_str() {
-        _ if matches!(vis, Visible::All) => return Ok((r.compat.clone(), r.compat_note.clone())),
-        "ambiguous" => visible.first().and_then(|c| c.version.as_deref()),
-        "cross-repo" if of.kind == "external" => None,
-        _ => return Ok((r.compat.clone(), r.compat_note.clone())),
-    };
-    let eco: Ecosystem = r.ecosystem.parse().map_err(anyhow::Error::msg)?;
+    let of = targets.of(&Crossing {
+        repo: r.repo.clone(),
+        ecosystem: r.ecosystem.clone(),
+        name: r.name.clone(),
+        via: r.res_via.clone(),
+        res_repo: r.res_repo.clone(),
+    })?;
+    // The stored verdict compares with the row's best publisher over every
+    // ref (D18): compare again with the best one the caller sees.
+    let best = of.first().and_then(|t| t.publisher.as_ref());
     let (compat, note) = crate::version::compat(
-        eco,
+        r.ecosystem.parse().map_err(anyhow::Error::msg)?,
         r.constraint_raw.as_deref(),
         r.locked.as_deref(),
-        published,
+        best.and_then(|p| p.version.as_deref()),
     );
-    Ok((compat.as_str().to_string(), note))
+    let mut out = external();
+    match of.as_slice() {
+        // A submodule of a repo the caller cannot see reads exactly like one
+        // of a repo outside the corpus (D18).
+        [] => out.reason = gitlink.then(|| crate::gitlink::NO_CORPUS_REPO.into()),
+        [one] => {
+            out.kind = "cross-repo".into();
+            out.repo = Some(one.repo.clone());
+            out.manifest_path = one.publisher.as_ref().map(|p| p.manifest_path.clone());
+        }
+        many => {
+            out.kind = "ambiguous".into();
+            let shown = |t: &Target| {
+                let p = t.publisher.as_ref()?;
+                Some(CandidateOut {
+                    repo: t.repo.clone(),
+                    manifest_path: p.manifest_path.clone(),
+                    version: p.version.clone(),
+                    confidence: p.confidence.clone(),
+                    is_fork: t.is_fork,
+                    cite: Some(p.cite.clone()),
+                })
+            };
+            out.candidates = many.iter().filter_map(shown).collect();
+        }
+    }
+    Ok((out, compat.as_str().to_string(), note))
 }
 
 fn external() -> ResolutionOut {
@@ -792,7 +891,7 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
             .push(r);
     }
     let mut out = Vec::with_capacity(groups.len());
-    let forks = Forks::new(conn, vis);
+    let targets = Targets::new(conn, vis);
     for g in groups.into_values() {
         let first = g[0];
         let mut scopes: Vec<String> = g.iter().map(|r| r.scope.clone()).collect();
@@ -824,20 +923,18 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
             .find(|r| r.source != "locked")
             .copied()
             .unwrap_or(first);
-        let (resolution, visible) = masked_resolution(conn, rep, vis, &forks)?;
+        let (resolution, compat, note) = masked_resolution(rep, &targets)?;
         // Each row's own verdict, as the caller sees its publisher: another row
         // of the group can come from one that `vis` hides (D18).
+        let mut own = Some((compat, note));
         let mut verdicts: Vec<(&DepRow, String, Option<String>)> = Vec::with_capacity(g.len());
         for r in &g {
-            let (compat, note) = if r.id == rep.id {
-                masked_compat(r, &resolution, &visible, vis)?
-            } else {
-                match r.res_kind.as_str() {
-                    "cross-repo" | "ambiguous" if !matches!(vis, Visible::All) => {
-                        let (of, visible) = masked_resolution(conn, r, vis, &forks)?;
-                        masked_compat(r, &of, &visible, vis)?
-                    }
-                    _ => (r.compat.clone(), r.compat_note.clone()),
+            let (compat, note) = match own.take_if(|_| r.id == rep.id) {
+                Some(own) => own,
+                None if matches!(vis, Visible::All) => (r.compat.clone(), r.compat_note.clone()),
+                None => {
+                    let (_, compat, note) = masked_resolution(r, &targets)?;
+                    (compat, note)
                 }
             };
             verdicts.push((*r, compat, note));
@@ -1536,51 +1633,52 @@ pub fn publishes(
 }
 
 /// (ecosystem, name) -> visible repos with a non-transitive edge to it, of
-/// those that to the caller come from another repo: they see a repo and ref
-/// that the row, stored as cross-repo or ambiguous, resolves to. If not, it is
-/// external to them. By git URL the repo itself is enough: it need not publish
-/// the name, and so it is where the publishing ref is not known.
+/// those that to the caller come from another repo: they see a ref of one that
+/// publishes the name. If not, it is external to them. By git URL the repo
+/// itself is enough: it need not publish the name.
 ///
-/// Each row brings its publishers with it, so there is no look-up for each.
+/// The publishers are read once, so there is no look-up for each row.
 fn dependent_repos_by_coordinate(
     conn: &Connection,
     vis: &Visible,
 ) -> Result<HashMap<(String, String), BTreeSet<String>>> {
+    let mut publishers: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
     let mut st = conn.prepare(
-        "SELECT d.ecosystem, d.name, s.repo_id, s.ref_name, d.res_repo_id,
-                CASE WHEN d.res_via <> 'git-url' THEN ps.ref_name END
+        "SELECT p.ecosystem, p.name, s.repo_id, s.ref_name
+           FROM publication p JOIN snapshot s ON s.id = p.snapshot_id WHERE p.indexed = 1",
+    )?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let (repo, ref_name): (String, String) = (r.get(2)?, r.get(3)?);
+        if vis.sees_ref(&repo, &ref_name) {
+            let of = publishers.entry((r.get(0)?, r.get(1)?)).or_default();
+            of.insert(repo);
+        }
+    }
+    let mut st = conn.prepare(
+        "SELECT d.ecosystem, d.name, s.repo_id, s.ref_name, d.res_repo_id, d.res_via
            FROM dependency d
            JOIN snapshot s ON s.id = d.snapshot_id JOIN module m ON m.id = d.module_id
-           LEFT JOIN module pm ON pm.id = d.res_module_id
-           LEFT JOIN snapshot ps ON ps.id = pm.snapshot_id
-          WHERE d.res_kind = 'cross-repo' AND d.lock_only = 0 AND m.role = 'primary'
-         UNION ALL
-         SELECT d.ecosystem, d.name, s.repo_id, s.ref_name, c.repo_id, ps.ref_name
-           FROM dep_candidate c JOIN dependency d ON d.id = c.dependency_id
-           JOIN snapshot s ON s.id = d.snapshot_id JOIN module m ON m.id = d.module_id
-           LEFT JOIN module pm ON pm.id = c.module_id
-           LEFT JOIN snapshot ps ON ps.id = pm.snapshot_id
-          WHERE d.res_kind = 'ambiguous' AND d.lock_only = 0 AND m.role = 'primary'",
+          WHERE d.res_kind IN ('cross-repo', 'ambiguous') AND d.lock_only = 0
+            AND m.role = 'primary'",
     )?;
     let mut out: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
-    for r in st.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<String>>(5)?,
-        ))
-    })? {
-        let (e, n, repo, ref_name, from, from_ref) = r?;
-        let seen = match (&from, &from_ref) {
-            (Some(from), Some(rf)) => vis.sees_ref(from, rf),
-            (Some(from), None) => vis.sees(from),
-            (None, _) => matches!(vis, Visible::All),
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let (repo, ref_name): (String, String) = (r.get(2)?, r.get(3)?);
+        if !vis.sees_ref(&repo, &ref_name) {
+            continue;
+        }
+        let of = (r.get(0)?, r.get(1)?);
+        let (from, via): (Option<String>, String) = (r.get(4)?, r.get(5)?);
+        let seen = match via.as_str() {
+            "git-url" => from.is_some_and(|from| vis.sees(&from)),
+            _ => publishers
+                .get(&of)
+                .is_some_and(|p| p.iter().any(|p| *p != repo)),
         };
-        if seen && vis.sees_ref(&repo, &ref_name) {
-            out.entry((e, n)).or_default().insert(repo);
+        if seen {
+            out.entry(of).or_default().insert(repo);
         }
     }
     Ok(out)
@@ -2046,10 +2144,12 @@ pub fn impact(
         "SELECT e.src_repo, e.dst_repo, e.scope, e.role, e.lock_only, e.via_ambiguous,
                 d.ecosystem, d.name, s.ref_name, d.path, d.line, d.id,
                 d.module_id, CASE WHEN e.via_ambiguous = 0 THEN d.res_module_id END,
-                {cols}
+                {cols}, d.res_via, d.res_repo_id
            FROM repo_edge e JOIN dependency d ON d.id = e.dependency_id
            JOIN snapshot s ON s.id = d.snapshot_id"
     ))?;
+    let all = matches!(vis, Visible::All);
+    let targets = Targets::new(conn, vis);
     let mut rev: HashMap<String, Vec<Edge>> = HashMap::new();
     // dst -> (src, scope) for edges dropped only because of their scope.
     let mut unfollowed: HashMap<String, Vec<(String, String)>> = HashMap::new();
@@ -2074,6 +2174,7 @@ pub fn impact(
                 r.get::<_, Option<String>>(15)?,
                 r.get::<_, Option<String>>(16)?,
             ),
+            (r.get::<_, String>(17)?, r.get::<_, Option<String>>(18)?),
         ))
     })? {
         let (
@@ -2092,33 +2193,43 @@ pub fn impact(
             src_module,
             dst_module,
             stored,
+            (via, res_repo),
         ) = r?;
         if lock_only
             || src == dst
             || !vis.sees_ref(&src, &ref_name)
             || (!f.include_nonprimary && role != "primary")
-            || !target_visible(conn, dep_id, &dst, vis)?
         {
             continue;
         }
         // An ambiguous fact with one visible candidate is a plain edge to
-        // the caller, as `dependencies` shows it (D18).
-        let via_ambiguous = amb
-            && (matches!(vis, Visible::All) || candidates_of(conn, dep_id, vis, None)?.len() > 1);
+        // the caller, as `dependencies` shows it (D18). The publisher in `dst`
+        // is that of a ref the caller sees.
+        let (via_ambiguous, dst_module) = if all {
+            let of = match dst_module {
+                None if amb => stored_candidate_module(conn, dep_id, &dst)?,
+                of => of,
+            };
+            (amb, of)
+        } else {
+            let of = targets.unranked(&Crossing {
+                repo: src.clone(),
+                ecosystem: eco.clone(),
+                name: name.clone(),
+                via,
+                res_repo,
+            })?;
+            let Some(to) = of.iter().find(|t| t.repo == dst) else {
+                continue;
+            };
+            (of.len() > 1, to.publisher.as_ref().map(|p| p.module))
+        };
         if !scope_names.contains(&scope) {
             unfollowed.entry(dst).or_default().push((src, scope));
             continue;
         }
         let cite = cite(&src, &ref_name, &path, line);
         let published = masked_published(conn, dep_id, &scope, &stored, vis)?;
-        // The publisher in `dst` of a fact that is stored as ambiguous, also
-        // when it is a plain edge to the caller: its best-ranked candidate
-        // module there whose snapshot the caller may see.
-        let dst_module = match dst_module {
-            Some(m) => Some(m),
-            None if amb => visible_candidate_module(conn, dep_id, &dst, vis)?,
-            None => None,
-        };
         rev.entry(dst.clone()).or_default().push(Edge {
             src,
             dst,
@@ -2354,26 +2465,15 @@ pub fn impact(
     })
 }
 
-/// The best-ranked `dep_candidate` module of row `dep_id` in `repo` whose
-/// snapshot `vis` may see.
-fn visible_candidate_module(
-    conn: &Connection,
-    dep_id: i64,
-    repo: &str,
-    vis: &Visible,
-) -> Result<Option<i64>> {
+/// The best-ranked `dep_candidate` module of row `dep_id` in `repo`.
+fn stored_candidate_module(conn: &Connection, dep_id: i64, repo: &str) -> Result<Option<i64>> {
     let mut st = conn.prepare_cached(
-        "SELECT c.module_id, s.ref_name FROM dep_candidate c
-           JOIN module m ON m.id = c.module_id JOIN snapshot s ON s.id = m.snapshot_id
-          WHERE c.dependency_id = ?1 AND c.repo_id = ?2 ORDER BY c.rank",
+        "SELECT module_id FROM dep_candidate
+          WHERE dependency_id = ?1 AND repo_id = ?2 AND module_id IS NOT NULL
+          ORDER BY rank LIMIT 1",
     )?;
-    let rows: Vec<(i64, String)> = st
-        .query_map(params![dep_id, repo], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(rows
-        .into_iter()
-        .find(|(_, rf)| vis.sees_ref(repo, rf))
-        .map(|(m, _)| m))
+    let of = st.query_row(params![dep_id, repo], |r| r.get(0));
+    Ok(of.optional()?)
 }
 
 /// The link of hop `e` given the module `publisher` that published the
@@ -2918,24 +3018,222 @@ mod tests {
         // Repo-level grants see both refs.
         let repos = all_queries(&full, &only(&["h/lib", "h/app"]));
         assert!(repos.contains("9.9.9") && repos.contains("h/app@private"));
-        // The publisher on another visible ref does not stand in for an
-        // invisible default branch: app@main's edge to lib is masked.
+        // A publisher whose default branch the caller cannot see publishes
+        // from the refs they do see, as if it had no others.
+        let seen = [("h/app", "refs/heads/main"), ("h/lib", "refs/heads/secret")];
         let no_lib_main = Visible::Refs(
-            [("h/app", "refs/heads/main"), ("h/lib", "refs/heads/secret")]
-                .iter()
+            seen.iter()
                 .map(|(r, f)| (r.to_string(), f.to_string()))
                 .collect(),
         );
-        let deps = dependencies(&full, "h/app", &Filters::default(), &no_lib_main).unwrap();
-        assert!(
-            deps.results.iter().all(|e| e.resolution.kind == "external"),
-            "{:?}",
-            deps.results
+        let deps = |g| dependencies(g, "h/app", &Filters::default(), &no_lib_main).unwrap();
+        let lib = &deps(&full).results[0];
+        assert_eq!(lib.coordinate, "npm:lib");
+        assert_eq!(lib.resolution.repo.as_deref(), Some("h/lib"));
+        assert_eq!(
+            format!("{:?}", deps(&full)),
+            format!("{:?}", deps(&ref_graph(&seen)))
         );
     }
 
     /// Of two rows for one package the verdict is that of a publisher that the
     /// caller sees, whichever row comes first and whatever the other one is.
+    /// Where a dependency comes from is chosen among the refs the caller sees,
+    /// by name and by git URL: the answers are those of a graph with these only.
+    #[test]
+    fn a_dependency_comes_from_the_refs_that_are_seen() {
+        let (main, next) = ("refs/heads/main", "refs/heads/next");
+        // The same paths as on `next`: only the order of the refs decides.
+        let rel = "refs/heads/rel";
+        let build = |keep: &dyn Fn(&str, &str) -> bool| {
+            let mut snaps: Vec<(&'static str, &str, ParseOutput)> = Vec::new();
+            for (id, rf, names) in [
+                ("h/lib", main, &[("lib/package.json", "lib", "1.0.0")][..]),
+                (
+                    "h/lib",
+                    next,
+                    &[
+                        ("other/lib/package.json", "lib", "2.0.0"),
+                        ("package.json", "late", "2.0.0"),
+                    ],
+                ),
+                (
+                    "h/lib",
+                    rel,
+                    &[
+                        ("other/lib/package.json", "lib", "4.0.0"),
+                        ("package.json", "late", "odd one"),
+                    ],
+                ),
+                ("h/two", main, &[("package.json", "two", "1.0.0")]),
+                (
+                    "h/two",
+                    next,
+                    &[
+                        ("package.json", "lib", "3.0.0"),
+                        ("late/package.json", "late", "odd two"),
+                    ],
+                ),
+            ] {
+                let mut r = Repo::new(id);
+                for (path, name, version) in names {
+                    let m = r.module(Ecosystem::Npm, path, ModuleRole::Primary);
+                    r.publish(m, &format!("npm:{name}"), Some(version));
+                    // The way goes on through the module that publishes it.
+                    let of = ["npm:base", "npm:two"][usize::from(id == "h/lib")];
+                    r.depend(m, of, "^1", Scope::Compile, DepSource::Declared);
+                }
+                snaps.push((id, rf, r.out));
+            }
+            let mut base = Repo::new("h/base");
+            let m = base.module(Ecosystem::Npm, "package.json", ModuleRole::Primary);
+            base.publish(m, "npm:base", Some("1.0.0"));
+            snaps.push(("h/base", main, base.out));
+            for (id, url) in [("h/app", None), ("h/git", Some("https://h/lib.git"))] {
+                let mut r = Repo::new(id);
+                let m = r.module(Ecosystem::Npm, "package.json", ModuleRole::Primary);
+                for name in ["npm:lib", "npm:late", "npm:nobody"] {
+                    r.depend(m, name, "^1", Scope::Compile, DepSource::Declared);
+                    if let Some(url) = url {
+                        r.out.dependencies.last_mut().unwrap().target = Resolution::Unresolved {
+                            reason: format!("git dependency: {url}"),
+                        };
+                    }
+                }
+                snaps.push((id, main, r.out));
+            }
+            snaps.retain(|(id, rf, _)| keep(id, rf));
+            let mut repos: Vec<RepoMeta> = Vec::new();
+            for (id, rf, _) in &snaps {
+                if repos.last().is_none_or(|r| r.repo_id != *id) {
+                    repos.push(RepoMeta {
+                        repo_id: id.to_string(),
+                        clone_url: format!("https://{id}.git"),
+                        ref_commits: Vec::new(),
+                        ref_names: Vec::new(),
+                        default_branch: main.into(),
+                        history: Default::default(),
+                    });
+                }
+                let r = repos.last_mut().unwrap();
+                r.ref_commits.push(format!("c-{id}-{rf}"));
+                r.ref_names.push(rf.to_string());
+            }
+            let snapshots = snaps.into_iter().map(|(id, rf, output)| SnapshotResult {
+                snapshot: SnapshotId {
+                    repo_id: id.into(),
+                    ref_name: rf.into(),
+                    commit: format!("c-{id}-{rf}"),
+                },
+                files_read: BTreeMap::new(),
+                bytes_read: 0,
+                output,
+                facts: Default::default(),
+            });
+            let mut corpus = Corpus {
+                repos,
+                snapshots: snapshots.collect(),
+                repos_without_default_ref: vec![],
+                history_unavailable: vec![],
+            };
+            let resolved = resolve::resolve(&mut corpus);
+            let mut conn = Connection::open_in_memory().unwrap();
+            store::write_conn(&mut conn, &corpus, &resolved, &[]).unwrap();
+            conn
+        };
+        let f = Filters::default();
+        let ask = |conn: &Connection, vis: &Visible| {
+            let mut out = Vec::new();
+            for repo in ["h/app", "h/git", "h/lib", "h/two", "h/base"] {
+                let d = dependencies(conn, repo, &f, vis);
+                let p = publishes(conn, repo, &f, vis);
+                let i = impact(conn, repo, &IMPACT_DEFAULT_SCOPES, 9, &f, vis);
+                let json = |x: Result<String>| x.unwrap_or_else(|e| e.to_string());
+                out.push(json(d.map(|x| serde_json::to_string_pretty(&x).unwrap())));
+                out.push(json(p.map(|x| serde_json::to_string_pretty(&x).unwrap())));
+                out.push(json(i.map(|x| serde_json::to_string_pretty(&x).unwrap())));
+            }
+            for name in ["npm:lib", "npm:late", "npm:two", "npm:base", "npm:nobody"] {
+                let c = parse_coordinate(name).unwrap();
+                let d = dependents(conn, &c, None, &f, vis).unwrap();
+                out.push(serde_json::to_string_pretty(&d).unwrap());
+            }
+            out
+        };
+        let full = build(&|_, _| true);
+        let refs = [
+            ("h/lib", main),
+            ("h/lib", next),
+            ("h/lib", rel),
+            ("h/two", main),
+            ("h/two", next),
+        ];
+        let others = [("h/base", main), ("h/app", main), ("h/git", main)];
+        let (mut crossing, mut ambiguous) = (0, 0);
+        // Versions that are none are quoted as they are written.
+        let mut quoted: BTreeSet<&str> = BTreeSet::new();
+        // What `lib` publishes, by the refs of it that are seen.
+        let mut chosen: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+        for hidden in 0u32..1 << refs.len() {
+            let mut seen = others.to_vec();
+            let shown = refs.iter().enumerate();
+            seen.extend(
+                shown
+                    .filter(|(i, _)| hidden & (1 << i) == 0)
+                    .map(|(_, r)| *r),
+            );
+            let of = |(id, rf): &(&str, &str)| (id.to_string(), rf.to_string());
+            let vis = Visible::Refs(seen.iter().map(of).collect());
+            let want = ask(&build(&|id, rf| seen.contains(&(id, rf))), &Visible::All);
+            for (got, want) in ask(&full, &vis).iter().zip(&want) {
+                assert_eq!(got, want, "hidden {hidden:05b}");
+            }
+            for repo in ["h/app", "h/git"] {
+                for e in dependencies(&full, repo, &f, &vis).unwrap().results {
+                    let r = &e.resolution;
+                    let of = |c: &CandidateOut| c.repo == "h/lib";
+                    let version = r
+                        .candidates
+                        .iter()
+                        .find(|c| of(c))
+                        .map(|c| c.version.clone());
+                    for odd in ["odd one", "odd two"] {
+                        let of = format!("{odd:?} is not a plain version");
+                        if e.compat_note.as_ref().is_some_and(|n| n.contains(&of)) {
+                            quoted.insert(odd);
+                        }
+                    }
+                    let note = e.compat_note.filter(|_| r.repo.as_deref() == Some("h/lib"));
+                    let said = version.flatten().or(note);
+                    let said = said.map(|v| {
+                        v.split(' ')
+                            .rfind(|v| v.ends_with(".0.0"))
+                            .map(str::to_string)
+                    });
+                    if let Some(v) = said.flatten() {
+                        let of = format!("{repo} {} {v}", e.coordinate);
+                        chosen.entry(!hidden & 0b111).or_default().insert(of);
+                    }
+                }
+            }
+            let all = want.join("\n");
+            crossing += usize::from(all.contains("\"cross-repo\""));
+            ambiguous += usize::from(all.contains("\"ambiguous\""));
+        }
+        // Both kinds are there, so the comparison is not an empty one.
+        assert!(crossing > 8 && ambiguous > 4, "{crossing} {ambiguous}");
+        assert_eq!(quoted.len(), 2, "{quoted:?}");
+        // Of several refs seen it is the default branch, else the first one,
+        // whatever is hidden: one version for each name.
+        for (seen, lib) in [(0b111, "1.0.0"), (0b110, "2.0.0"), (0b100, "4.0.0")] {
+            let of: Vec<&str> = chosen[&seen]
+                .iter()
+                .filter_map(|c| c.strip_prefix("h/app npm:lib "))
+                .collect();
+            assert_eq!(of, [lib], "{seen:03b}");
+        }
+    }
+
     #[test]
     fn the_verdict_of_each_row_is_that_of_its_own_visible_publisher() {
         let main = "refs/heads/main";
