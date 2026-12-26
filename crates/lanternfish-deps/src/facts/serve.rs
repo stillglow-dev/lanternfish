@@ -26,22 +26,6 @@ use crate::model::{Coordinate, Ecosystem, Scope};
 use crate::query::{self, EdgeOut, Visible, cite, scope_rank};
 use crate::version::{Bound, Interval, Range, Version, parse_query_range, parse_range};
 
-/// Module reasons whose cause can lie in another snapshot's content (a
-/// corpus parent or BOM): shown to a restricted caller only when every
-/// publisher of the module's sources is visible, so they are a function of
-/// visible snapshots (otherwise they are left out; design §15).
-/// `bom_cap` / `source_cap` / `managed_cap` are budgeted per owner and
-/// reported here only for the module's own content (a publisher's shows
-/// through its cap sentinels and notes, in the worlds that use it), so they
-/// are not listed. `corpus_cap` (the module-wide memory ceiling) is shown
-/// to everyone: an incomplete answer is never silent.
-const CORPUS_REASONS: [&str; 4] = [
-    "bom_cycle",
-    "bom_depth_cap",
-    "parent_cycle",
-    "parent_depth_cap",
-];
-
 /// One cited step of a value's chain.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct HopCite {
@@ -192,32 +176,20 @@ impl<'c> Sources<'c> {
     }
 }
 
-/// Whether every publisher of every source is visible (or the caller sees
-/// everything): then the module's corpus-dependent reasons are what the
-/// corpus of visible snapshots alone would give.
-fn all_publishers_visible(sources: &[Source], vis: &Visible) -> bool {
-    matches!(vis, Visible::All)
-        || sources.iter().all(|s| {
-            s.publishers
-                .iter()
-                .all(|p| vis.sees_ref(&p.repo_id, &p.ref_name))
-        })
-}
-
-/// The module reasons a caller may see.
+/// The module reasons a caller may see. `bom_cap` / `source_cap` /
+/// `managed_cap` are budgeted per owner and reported here only for the module's
+/// own content (a publisher's shows through its cap sentinels and notes, in the
+/// worlds that use it). `corpus_cap` (the module-wide memory ceiling) is shown to
+/// everyone: an incomplete answer is never silent.
 pub(super) fn visible_reasons(
     reasons: Vec<String>,
     sources: &[Source],
     vis: &Visible,
 ) -> Vec<String> {
     let sees = |repo: &str, ref_name: &str| vis.sees_ref(repo, ref_name);
-    let told = reasons.into_iter();
-    let told = told.filter(|r| super::is_told(r, sources, &sees));
-    if all_publishers_visible(sources, vis) {
-        return told.collect();
-    }
-    told.filter(|r| !CORPUS_REASONS.contains(&r.as_str()))
-        .collect()
+    let seen = super::Seen::new(sources, &sees);
+    let told: BTreeSet<String> = reasons.into_iter().filter_map(|r| seen.told(r)).collect();
+    told.into_iter().collect()
 }
 
 /// The selected `build` value of dependency row `dep_id` for `vis`, from

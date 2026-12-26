@@ -800,6 +800,14 @@ impl Builder<'_, '_> {
         u32::try_from(self.sources.len()).ok()
     }
 
+    /// One of [`super::WAY_REASONS`], under the publisher `by`.
+    fn reason_under(&mut self, reason: &str, by: Option<(u32, u32)>) {
+        self.reasons.insert(match by {
+            Some((seq, tie)) => format!("{reason} {seq}:{tie}"),
+            None => reason.to_string(),
+        });
+    }
+
     /// Count one followed import against `owner`.
     fn take_import(&mut self, owner: Option<(u32, u32)>) -> bool {
         let b = self.budgets.entry(owner).or_insert((0, 0));
@@ -885,7 +893,7 @@ impl Builder<'_, '_> {
         ancestry: &mut Vec<PomRef>,
     ) {
         if depth > self.c.limits.max_indirection {
-            self.reasons.insert("bom_depth_cap".into());
+            self.reason_under("bom_depth_cap", under_of(&under));
             return;
         }
         ancestry.push(start);
@@ -1073,7 +1081,7 @@ impl Builder<'_, '_> {
             };
             if let Some(lr) = local {
                 if ancestry.contains(&lr) {
-                    self.reasons.insert("bom_cycle".into());
+                    self.reason_under("bom_cycle", under_of(&bunder));
                     continue;
                 }
                 self.sources.push(Source {
@@ -1122,7 +1130,7 @@ impl Builder<'_, '_> {
             for (t0, pr) in pub_poms.into_iter().enumerate() {
                 let t = u32::try_from(t0 + 1).unwrap_or(u32::MAX);
                 if ancestry.contains(&pr) {
-                    self.reasons.insert("bom_cycle".into());
+                    self.reason_under("bom_cycle", Some((seq, t)));
                     continue;
                 }
                 self.note_input(pr);
@@ -1227,7 +1235,7 @@ impl Builder<'_, '_> {
                 continue;
             };
             if links.len() > self.c.limits.max_indirection {
-                self.reasons.insert("parent_depth_cap".into());
+                self.reason_under("parent_depth_cap", under_of(&cur_under));
                 done.push(ChainPath {
                     links,
                     end: End::Capped,
@@ -1265,7 +1273,7 @@ impl Builder<'_, '_> {
             };
             if let Some(lp) = self.c.local_parent(last.pom) {
                 if links.iter().any(|l| l.pom == lp) || ancestry.contains(&lp) {
-                    self.reasons.insert("parent_cycle".into());
+                    self.reason_under("parent_cycle", under_of(&cur_under));
                     done.push(ChainPath {
                         links,
                         end: End::Capped,
@@ -1361,7 +1369,7 @@ impl Builder<'_, '_> {
             for (t0, (pr_ref, _)) in pubs.into_iter().enumerate() {
                 let t = u32::try_from(t0 + 1).unwrap_or(u32::MAX);
                 if links.iter().any(|l| l.pom == pr_ref) || ancestry.contains(&pr_ref) {
-                    self.reasons.insert("parent_cycle".into());
+                    self.reason_under("parent_cycle", Some((seq, t)));
                     done.push(ChainPath {
                         links: links.clone(),
                         end: End::Capped,

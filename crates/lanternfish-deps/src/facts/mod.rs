@@ -65,7 +65,8 @@ use crate::version::Version;
 /// parent imports is there only with the publisher of both. 12: that too many
 /// publish something is told of what the caller sees named. 13: what a
 /// profile changes is there only with the parents that lead to its property.
-pub const RESOLVER_VERSION: &str = "13";
+/// 14: a cycle and a chain that is too long are told to who sees all of it.
+pub const RESOLVER_VERSION: &str = "14";
 
 /// The note of a rule that applies to a name only because a platform lists
 /// that name.
@@ -91,6 +92,16 @@ pub const TWICE: &str = "import_twice";
 /// [`Fact::notes`] marker, with a `seq:tie`: the fact is there only with one of
 /// the publishers that it names so, and what they are nested under.
 const GIVEN_BY: &str = "given_by ";
+/// Module reasons whose cause can lie in what parents and BOMs of other
+/// repositories write. Each stands with the publisher that it is under
+/// (`bom_cycle 3:1`, by `seq:tie`), if any, and is told to who sees that one and
+/// all that it is nested under ([`Seen::told`]).
+const WAY_REASONS: [&str; 4] = [
+    "bom_cycle",
+    "bom_depth_cap",
+    "parent_cycle",
+    "parent_depth_cap",
+];
 /// Ceiling on sources per module, all publishers together. Per-publisher
 /// budgets ([`MAX_SOURCES`]) come first; this one is the memory bound and
 /// is reported as `corpus_cap`.
@@ -983,20 +994,12 @@ fn on_a_seen_way<'a>(
     true
 }
 
-/// Whether `reason` is told: that something has more publishers than are read
-/// (`tie_cap g:a:v`) only where the module itself names it, or a publisher
-/// that the caller sees, with all on the way to it.
-pub(crate) fn is_told(
-    reason: &str,
-    sources: &[Source],
-    visible: &dyn Fn(&str, &str) -> bool,
-) -> bool {
-    if !reason.starts_with("tie_cap ") {
-        return true;
-    }
-    let seen: std::collections::HashMap<u32, (&Source, Vec<u32>)> = sources
-        .iter()
-        .map(|s| {
+/// The sources of a module with the publishers that a caller sees.
+pub(crate) struct Seen<'a>(std::collections::HashMap<u32, (&'a Source, Vec<u32>)>);
+
+impl<'a> Seen<'a> {
+    pub(crate) fn new(sources: &'a [Source], visible: &dyn Fn(&str, &str) -> bool) -> Self {
+        let of = |s: &'a Source| {
             let all = s.publishers.iter().zip(1u32..);
             let ties = all.filter(|(p, _)| visible(&p.repo_id, &p.ref_name));
             let ties = match s.local {
@@ -1004,12 +1007,35 @@ pub(crate) fn is_told(
                 false => ties.map(|(_, t)| t).collect(),
             };
             (s.seq, (s, ties))
-        })
-        .collect();
-    let at = |seq: u32| seen.get(&seq).map(|(s, ties)| (*s, ties.as_slice()));
-    sources
-        .iter()
-        .any(|s| s.is_capped() && s.unknown_reason() == reason && on_a_seen_way(&at, s.under))
+        };
+        Seen(sources.iter().map(of).collect())
+    }
+
+    fn way(&self, from: Option<(u32, u32)>) -> bool {
+        let at = |seq: u32| self.0.get(&seq).map(|(s, ties)| (*s, ties.as_slice()));
+        on_a_seen_way(&at, from)
+    }
+
+    /// The module reason `reason` as it is told, if it is: that something has
+    /// more publishers than are read (`tie_cap g:a:v`) only where the module
+    /// itself names it, or a publisher that the caller sees, with all on the way
+    /// to it; and so those of [`WAY_REASONS`].
+    pub(crate) fn told(&self, reason: String) -> Option<String> {
+        if reason.starts_with("tie_cap ") {
+            let mut capped = self.0.values().map(|(s, _)| s).filter(|s| s.is_capped());
+            let named = capped.any(|s| s.unknown_reason() == reason && self.way(s.under));
+            return named.then_some(reason);
+        }
+        let Some((name, at)) = reason.split_once(' ') else {
+            return Some(reason);
+        };
+        if !WAY_REASONS.contains(&name) {
+            return Some(reason);
+        }
+        let (seq, tie) = at.split_once(':')?;
+        let from = (seq.parse().ok()?, tie.parse().ok()?);
+        self.way(Some(from)).then(|| name.to_string())
+    }
 }
 
 /// The candidates that need one publisher of a parent, for each of them that

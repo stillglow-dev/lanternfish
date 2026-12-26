@@ -59,17 +59,8 @@ fn told(spec: &[Spec<'_>], sees: &dyn Fn(&str, &str) -> bool) -> Told {
     }
 }
 
-/// `visible_reasons` tells these only to who sees every publisher of the module,
-/// so [`both`] does not compare them where one of them is missing.
-const WITHHELD: [&str; 4] = [
-    "bom_cycle",
-    "bom_depth_cap",
-    "parent_cycle",
-    "parent_depth_cap",
-];
-
 /// What who does not see the `hidden` places is told: the same with them and
-/// without, but for [`WITHHELD`]. No marker of the selector is in it.
+/// without. No marker of the selector is in it.
 fn both(spec: &[Spec<'_>], hidden: &dyn Fn(&str, &str) -> bool, of: &str) -> Told {
     let some = told(spec, &|r, f| !hidden(r, f));
     let absent: Vec<Spec<'_>> = spec
@@ -77,9 +68,7 @@ fn both(spec: &[Spec<'_>], hidden: &dyn Fn(&str, &str) -> bool, of: &str) -> Tol
         .filter(|(r, f, _)| !hidden(r, f))
         .cloned()
         .collect();
-    let mut without = told(&absent, &|_, _| true);
-    let open = |r: &String| WITHHELD.contains(&r.as_str()) && !some.reasons.contains(r);
-    without.reasons.retain(|r| !open(r));
+    let without = told(&absent, &|_, _| true);
     assert_eq!(some, without, "hidden != absent: {of}");
     for line in some.facts.iter().chain(&some.reasons) {
         let mark = ["unless ", "given_by ", "publisher_cap", "cap_sentinel"]
@@ -563,6 +552,47 @@ fn a_profile_is_answered_alike_whatever_a_parent_not_seen_has() {
             assert_eq!(answers[0], answers[1], "{n}, profile {own}");
             assert_eq!(answers[0], answers[2], "{n}, profile {own}");
             assert!(answers[0].has("x:a "), "{n}: {:#?}", answers[0]);
+        }
+    }
+}
+
+/// A cycle or a chain that is too long is told to who sees all POMs of it, and
+/// to nobody else, whatever other publisher of the module they do not see.
+#[test]
+fn a_cycle_is_told_to_who_sees_all_of_it() {
+    let list = managed(&import("one", "1"));
+    let app = pom_at("app", Some(("p", "")), &list);
+    let parent = pom_at("p", None, "");
+    let one = pom_at("one", None, &managed(&import("two", "1")));
+    let two = pom_at("two", None, &managed(&import("one", "1")));
+    let round = pom_at("app", Some(("a", "")), "");
+    let (a, b) = (
+        pom_at("a", Some(("b", "")), ""),
+        pom_at("b", Some(("a", "")), ""),
+    );
+    for (app, others, reason) in [
+        (&app, [("one", &one), ("two", &two)], "bom_cycle"),
+        (&round, [("a", &a), ("b", &b)], "parent_cycle"),
+    ] {
+        let mut spec: Vec<Spec<'_>> = vec![
+            ("app", MAIN, vec![("pom.xml", app.as_str())]),
+            ("p", MAIN, vec![("pom.xml", parent.as_str())]),
+        ];
+        for (id, text) in others {
+            spec.push((id, MAIN, vec![("pom.xml", text.as_str())]));
+            // Another publisher of the same, which no cycle needs.
+            spec.push((id, NEXT, vec![("pom.xml", text.as_str())]));
+        }
+        let ids = ["p", others[0].0, others[1].0];
+        for hidden in 0u32..1 << 6 {
+            let not = |r: &str, f: &str| {
+                let at = ids.iter().position(|id| *id == r);
+                at.is_some_and(|i| hidden & (1 << (2 * i + usize::from(f == NEXT))) != 0)
+            };
+            let some = both(&spec, &not, &format!("{reason}, without {hidden:b}"));
+            let seen = |id: &str| !not(id, MAIN) || !not(id, NEXT);
+            let whole = seen(ids[1]) && seen(ids[2]);
+            assert_eq!(some.reasons == [reason], whole, "{hidden:b}: {some:#?}");
         }
     }
 }
