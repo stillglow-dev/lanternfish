@@ -19,7 +19,10 @@
 //! buffer, which it can have once in each round trip. So a few connections
 //! at a time, whose clients have taken the first part of a large reply, get
 //! the buffer the kernel finds right, as many as [`WIDE_BYTES`] allows. When
-//! all of these are taken, a large reply is slower and nothing else.
+//! all of these are taken, a large reply is slower and nothing else. What
+//! counts is what the client's machine took, so a client that reads nothing
+//! can have one of them as well, for as long as its connection may live and
+//! the idle timeout after that.
 //!
 //! `TCP_USER_TIMEOUT` would not do: it exists on Linux only, and a closed
 //! socket that waits for it counts against no limit.
@@ -130,10 +133,10 @@ fn held(s: &TcpStream) -> usize {
     }
     #[cfg(target_vendor = "apple")]
     {
-        // After a reset, macOS goes on giving the number of before. The
-        // first byte of the connection's data is its state, 0 when closed.
-        let state = option(s, libc::IPPROTO_TCP, libc::TCP_CONNECTION_INFO);
-        if state.is_none_or(|v| v[0].to_ne_bytes()[0] == 0) {
+        // After a reset, macOS goes on giving the number of before. Only
+        // that state counts as none: a connection that either side is
+        // closing still has to deliver what it holds.
+        if state(s).is_none_or(|state| state == CLOSED) {
             return 0;
         }
         option(s, libc::SOL_SOCKET, libc::SO_NWRITE).map_or(0, |v| v[0] as usize)
@@ -143,6 +146,17 @@ fn held(s: &TcpStream) -> usize {
         let _ = s;
         0
     }
+}
+
+/// `TCPS_CLOSED` of macOS.
+#[cfg(target_vendor = "apple")]
+const CLOSED: u8 = 0;
+
+/// The TCP state, the first byte of what macOS tells of a connection.
+#[cfg(target_vendor = "apple")]
+fn state(s: &TcpStream) -> Option<u8> {
+    let v = option(s, libc::IPPROTO_TCP, libc::TCP_CONNECTION_INFO)?;
+    Some(v[0].to_ne_bytes()[0])
 }
 
 /// The start of what the kernel answers for `name`; `None`: an error.
@@ -465,6 +479,40 @@ mod tests {
         while held(s) > 0 {
             assert!(Instant::now() < until, "{} bytes", held(s));
             tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A connection that is being closed, by whichever side first, keeps its
+    /// place until its client has read all of it.
+    #[tokio::test]
+    async fn a_closing_connection_keeps_its_place_until_it_is_read() {
+        // Who ends its side, in order, and the state of macOS after it:
+        // FIN_WAIT_1, CLOSING, LAST_ACK.
+        for (ends, state_then) in [("s", 6), ("sc", 7), ("cs", 8)] {
+            let (mut a, mut a_client, _listener) = pair(&Arc::new(Semaphore::new(0))).await;
+            let places = Arc::new(Semaphore::new(1));
+            a.open.as_mut().unwrap().1 = places.clone().try_acquire_owned().unwrap();
+            let unread = fill(&mut a).await;
+            for end in ends.chars() {
+                match end {
+                    's' => a.shutdown().await.unwrap(),
+                    _ => a_client.shutdown().await.unwrap(),
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let s = &a.open.as_ref().unwrap().0;
+            #[cfg(target_vendor = "apple")]
+            assert_eq!(state(s), Some(state_then), "{ends}");
+            #[cfg(not(target_vendor = "apple"))]
+            let _: u8 = state_then;
+            assert!(held(s) > 0, "{ends}");
+            drop(a);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(places.available_permits(), 0, "{ends}");
+            read(&mut a_client, unread).await;
+            assert_eq!(a_client.read(&mut [0]).await.unwrap(), 0, "{ends}");
+            let free = tokio::time::timeout(Duration::from_secs(10), places.acquire()).await;
+            assert!(free.is_ok(), "{ends}");
         }
     }
 
