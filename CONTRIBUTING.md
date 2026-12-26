@@ -56,7 +56,7 @@ The threat model is in
   `export LANTERNFISH_RG=/usr/bin/rg LANTERNFISH_GREP=/usr/bin/grep`.
 - **cargo-nextest 0.9.152.** `cargo install cargo-nextest --locked
   --version 0.9.152`. The per-crate command below uses it. `scripts/gate.sh`
-  also uses it when it is there, and says so when it is not.
+  uses it when it is there, says so when it is not, and refuses any other version.
 
 `bash scripts/cloud-setup.sh` sets up a throwaway Debian or Ubuntu machine
 (it runs `sudo apt-get` and writes to `/opt/homebrew/bin`): do not run it

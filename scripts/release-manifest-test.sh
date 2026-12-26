@@ -482,12 +482,15 @@ nosig "other namespace"
 listed "release@lanternfish.io namespaces=\"lanternfish-release,lanternfish-installer\" $T1 throwaway"
 # An agent holding the listed key, reachable through SSH_AUTH_SOCK: a .pub
 # is still refused (ssh-keygen -Y sign would sign with the agent's key).
-AGENT_OUT="$(ssh-agent -a "$TMP/a.sock" -s </dev/null)" && eval "$AGENT_OUT" >/dev/null
-trap '[ -n "${SSH_AGENT_PID:-}" ] && kill "$SSH_AGENT_PID" 2>/dev/null; rm -rf "$TMP"' EXIT
+# Its socket has a directory of its own in /tmp: the path of a socket is
+# about 100 characters at most, and $TMP may be longer.
+AGENT_DIR="$(mktemp -d /tmp/lf-agent.XXXXXX)" || exit 1
+trap '[ -n "${SSH_AGENT_PID:-}" ] && kill "$SSH_AGENT_PID" 2>/dev/null; rm -rf "$TMP" "$AGENT_DIR"' EXIT
+AGENT_OUT="$(ssh-agent -a "$AGENT_DIR/a.sock" -s </dev/null)" && eval "$AGENT_OUT" >/dev/null
 unset SSH_AUTH_SOCK
-SSH_AUTH_SOCK="$TMP/a.sock" ssh-add -q "$K/k1" </dev/null 2>/dev/null
-truth "the test's own agent holds the throwaway key" "$(SSH_AUTH_SOCK="$TMP/a.sock" ssh-add -l 2>/dev/null | grep -q throwaway-listed; echo $?)"
-out="$(SSH_AUTH_SOCK="$TMP/a.sock" bash "$TMP/tree/scripts/release-sign.sh" --key "$K/k1.pub" "$TMP/m" 2>&1 </dev/null)"; rc=$?
+SSH_AUTH_SOCK="$AGENT_DIR/a.sock" ssh-add -q "$K/k1" </dev/null 2>/dev/null
+truth "the test's own agent holds the throwaway key" "$(SSH_AUTH_SOCK="$AGENT_DIR/a.sock" ssh-add -l 2>/dev/null | grep -q throwaway-listed; echo $?)"
+out="$(SSH_AUTH_SOCK="$AGENT_DIR/a.sock" bash "$TMP/tree/scripts/release-sign.sh" --key "$K/k1.pub" "$TMP/m" 2>&1 </dev/null)"; rc=$?
 check "sign refuses: a .pub key with an agent holding its private half" 2 "$rc" "$out" "private key"
 nosig "agent"
 tsign --key "$K/k1b" "$TMP/m"
