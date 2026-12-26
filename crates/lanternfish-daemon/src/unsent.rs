@@ -327,8 +327,9 @@ mod tests {
 
     const LARGE: usize = 32 << 20;
 
-    /// An accepted connection, with `wide` places, and its client.
-    async fn pair(wide: &Arc<Semaphore>) -> (Accepted, TcpStream) {
+    /// An accepted connection, with `wide` places, its client, and the
+    /// listener's end of the stop signal: without it the listener is gone.
+    async fn pair(wide: &Arc<Semaphore>) -> (Accepted, TcpStream, watch::Sender<bool>) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let c = TcpSocket::new_v4().unwrap();
         c.set_recv_buffer_size(4096).unwrap();
@@ -336,10 +337,11 @@ mod tests {
         let place = Arc::new(Semaphore::new(1)).acquire_owned().await.unwrap();
         let (s, _) = l.accept().await.unwrap();
         let rest = Duration::from_secs(20);
-        let stops = watch::channel(false).1;
+        let (listener, stops) = watch::channel(false);
         (
             Accepted::new(s, place, rest, stops, wide.clone()).unwrap(),
             c,
+            listener,
         )
     }
 
@@ -353,6 +355,16 @@ mod tests {
             }
         }
         all
+    }
+
+    /// What the server's side holds of `unread` bytes. macOS makes a
+    /// client's buffer larger than it asks for, so there the socket is asked.
+    fn waiting(s: &Accepted, unread: usize) -> usize {
+        if cfg!(target_vendor = "apple") {
+            held(&s.open.as_ref().unwrap().0)
+        } else {
+            unread
+        }
     }
 
     async fn read(c: &mut TcpStream, bytes: usize) {
@@ -370,9 +382,10 @@ mod tests {
     #[tokio::test]
     async fn few_connections_are_wide_and_only_for_clients_that_read() {
         let wide = Arc::new(Semaphore::new(1));
-        let (mut a, mut a_client) = pair(&wide).await;
+        let (mut a, mut a_client, _listener) = pair(&wide).await;
         let unread = fill(&mut a).await;
-        assert!(unread <= SEND_BUFFER && a.wide.is_none(), "{unread}");
+        let waits = waiting(&a, unread);
+        assert!(waits <= SEND_BUFFER && a.wide.is_none(), "{waits}");
 
         let more = 2 * WIDE_AFTER;
         let (wrote, ()) = tokio::join!(
@@ -388,17 +401,18 @@ mod tests {
             assert!(widen(&a.open.as_ref().unwrap().0).is_err());
             return;
         }
-        let waits = unread + wrote - more;
+        let waits = waiting(&a, unread + wrote - more);
         assert!(waits > SEND_BUFFER, "{waits}");
 
         // The place is taken.
-        let (mut b, mut b_client) = pair(&wide).await;
+        let (mut b, mut b_client, _listener) = pair(&wide).await;
         let (_, ()) = tokio::join!(
             async { b.write_all(&vec![0; more]).await.unwrap() },
             read(&mut b_client, more)
         );
         assert!(b.wide.is_none());
-        let waits = fill(&mut b).await;
+        let unread_b = fill(&mut b).await;
+        let waits = waiting(&b, unread_b);
         assert!(waits <= SEND_BUFFER, "{waits}");
 
         // A request that comes before all of the reply has left changes
@@ -417,7 +431,8 @@ mod tests {
         a.read_exact(&mut one).await.unwrap();
         assert!(a.wide.is_none() && wide.available_permits() == 1);
         let unread = fill(&mut a).await;
-        assert!(unread <= SEND_BUFFER, "{unread}");
+        let waits = waiting(&a, unread);
+        assert!(waits <= SEND_BUFFER, "{waits}");
     }
 
     /// A wide connection that the server closes keeps its wide place until
@@ -425,7 +440,7 @@ mod tests {
     #[tokio::test]
     async fn a_closed_wide_connection_keeps_its_place_until_it_is_read() {
         let wide = Arc::new(Semaphore::new(1));
-        let (mut a, mut a_client) = pair(&wide).await;
+        let (mut a, mut a_client, _listener) = pair(&wide).await;
         let part = 2 * WIDE_AFTER;
         let (_, ()) = tokio::join!(
             async { a.write_all(&vec![0; part]).await.unwrap() },

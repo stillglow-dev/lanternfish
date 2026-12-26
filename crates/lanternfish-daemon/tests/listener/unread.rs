@@ -9,8 +9,13 @@ use tokio::net::TcpSocket;
 
 /// More than the kernel may hold of one connection.
 const LARGE: usize = 1 << 20;
-/// The kernel takes all of it at once.
-const SMALL: usize = 150 << 10;
+/// The kernel takes all of it at once, and more than the client's side
+/// holds: that is up to some 520 KiB on macOS, whatever the client asks for.
+const SMALL: usize = if cfg!(target_vendor = "apple") {
+    600 << 10
+} else {
+    150 << 10
+};
 
 struct Body(
     Vec<u8>,
