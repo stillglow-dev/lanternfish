@@ -3605,6 +3605,86 @@ mod tests {
         assert!(r.candidates.is_empty());
     }
 
+    /// How many repositories depend on a package that several others publish:
+    /// the number itself, for who sees all of them, some, and one publisher.
+    #[test]
+    fn a_dependency_with_several_publishers_is_counted_for_each_repository() {
+        const PUBLISHERS: [&str; 3] = ["h/p1", "h/p2", "h/p3"];
+        const ALL: [&str; 6] = ["h/p1", "h/p2", "h/p3", "h/a", "h/b", "h/c"];
+        let main = "refs/heads/main";
+        let build = |keep: &[&str]| {
+            let mut corpus = Corpus::default();
+            for id in ALL.into_iter().filter(|id| keep.contains(id)) {
+                let mut r = Repo::new(id);
+                // Two modules of `h/a` depend on it: still one repository.
+                let files = ["package.json", "more/package.json"];
+                for file in &files[..if id == "h/a" { 2 } else { 1 }] {
+                    let m = r.module(Ecosystem::Npm, file, ModuleRole::Primary);
+                    if PUBLISHERS.contains(&id) {
+                        r.publish(m, "npm:dup", Some("1.0.0"));
+                    } else {
+                        r.depend(m, "npm:dup", "^1", Scope::Compile, DepSource::Declared);
+                    }
+                }
+                let commit = format!("c-{id}");
+                corpus.repos.push(RepoMeta {
+                    repo_id: id.to_string(),
+                    clone_url: format!("https://{id}.git"),
+                    ref_commits: vec![commit.clone()],
+                    ref_names: vec![main.into()],
+                    default_branch: main.into(),
+                    history: Default::default(),
+                });
+                corpus.snapshots.push(SnapshotResult {
+                    snapshot: SnapshotId {
+                        repo_id: id.into(),
+                        ref_name: main.into(),
+                        commit,
+                    },
+                    files_read: BTreeMap::new(),
+                    bytes_read: 0,
+                    output: r.out,
+                    facts: Default::default(),
+                });
+            }
+            let resolved = resolve::resolve(&mut corpus);
+            let mut conn = Connection::open_in_memory().unwrap();
+            store::write_conn(&mut conn, &corpus, &resolved, &[]).unwrap();
+            conn
+        };
+        let f = Filters::default();
+        let full = build(&ALL);
+        let stored: i64 = full
+            .query_row(
+                "SELECT COUNT(*) FROM dependency WHERE res_kind = 'ambiguous'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 4);
+        for (seen, kind, count) in [
+            (&ALL[..], "ambiguous", 3),
+            (&["h/p1", "h/p2", "h/a", "h/b"][..], "ambiguous", 2),
+            (&["h/p1", "h/a"][..], "cross-repo", 1),
+        ] {
+            let refs = seen.iter().map(|id| (id.to_string(), main.to_string()));
+            let mut asked = vec![(&full, only(seen)), (&full, Visible::Refs(refs.collect()))];
+            // The same number from a graph of what is seen and no more.
+            let alone = build(seen);
+            asked.push((&alone, Visible::All));
+            for (conn, vis) in &asked {
+                let a = dependencies(conn, "h/a", &f, vis).unwrap();
+                assert_eq!(a.results[0].resolution.kind, kind, "{seen:?}");
+                for id in PUBLISHERS.iter().filter(|id| seen.contains(id)) {
+                    let p = publishes(conn, id, &f, vis).unwrap();
+                    assert_eq!(p.results.len(), 1, "{id} {seen:?}");
+                    let n = p.results[0].dependent_repos;
+                    assert_eq!(n, count, "dependents of {id}, seen: {seen:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn impact_is_transitive_cycle_safe_and_capped() {
         let conn = graph();
