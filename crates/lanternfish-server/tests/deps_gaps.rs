@@ -7812,6 +7812,77 @@ fn an_optional_package_without_an_extra_depends_on_poetry() {
     ]);
 }
 
+/// Poetry 1.8 goes from an extra by the names of packages, and Poetry 2 where
+/// the markers on the way are met. What one of them installs is not certain, for
+/// the rows, the claims and the declaration.
+#[test]
+fn the_markers_on_the_way_of_an_extra_depend_on_poetry() {
+    let on = |name: &str, platform: &str| {
+        format!("{name} = {{version = \"*\", markers = \"sys_platform == '{platform}'\"}}\n")
+    };
+    let optional = |name: &str, needs: &str| {
+        poetry_entry(name, "1.0", &format!("[package.dependencies]\n{needs}"))
+            .replace("optional = false", "optional = true")
+    };
+    // `b` has `mid` on each platform, and `a`, which is of the extra, on Windows.
+    let lock = |left_on: &str, more: &str| {
+        optional("a", &on("mid", "win32"))
+            + &optional("b", "mid = \"*\"\n")
+            + &optional("left", "")
+            + &optional("mid", &on("left", left_on))
+            + more
+            + "[extras]\nx = [\"a\"]\n\n"
+            + POETRY_END
+    };
+    let main = "a = {version = \"*\", optional = true}\nb = {version = \"*\", optional = true}";
+    let extra = "[tool.poetry.extras]\nx = [\"a\"]\n";
+    let app = poetry_app(main, extra);
+    let itself = format!("{main}\nleft = {{version = \"*\", optional = true}}");
+    let itself = poetry_app(&itself, extra);
+    let files =
+        |app: &str, lock: String| vec![("pyproject.toml", app.to_string()), ("poetry.lock", lock)];
+    let by: &[&str] = &["1.0; Poetry version decides optional"];
+    let open = vec![
+        ("any", "pypi:left@==1.0", "all", "unverifiable"),
+        ("any", "pypi:left@==1.0", "runtime", "unverifiable"),
+        ("any", "pypi:mid@==1.0", "runtime", "supported"),
+        ("any", "pypi:left@>=2", "runtime", "contradicted"),
+        ("direct", "pypi:left@==1.0", "runtime", "unverifiable"),
+    ];
+    let two = poetry_entry("two", "1.0", "") + &poetry_entry("two", "2.0", "");
+    check_locked(&[
+        Locked {
+            id: "w/apart",
+            files: files(&app, lock("linux", "")),
+            has: vec![("left", by), ("mid", &["1.0 optional"])],
+            says: open[..3].to_vec(),
+        },
+        // Several versions of something else change nothing.
+        Locked {
+            id: "w/two",
+            files: files(&app, lock("linux", &two)),
+            has: vec![("left", by), ("mid", &["1.0 optional"])],
+            says: open[..3].to_vec(),
+        },
+        // The project names it as well, and no extra has it.
+        Locked {
+            id: "w/named",
+            files: files(&itself, lock("linux", "")),
+            has: vec![("left", by)],
+            says: open,
+        },
+        Locked {
+            id: "w/together",
+            files: files(&itself, lock("win32", "")),
+            has: vec![("left", &["1.0 optional"])],
+            says: vec![
+                ("any", "pypi:left@==1.0", "runtime", "supported"),
+                ("direct", "pypi:left@==1.0", "runtime", "supported"),
+            ],
+        },
+    ]);
+}
+
 /// The notes that build facts have on each row of `c`: with its version and
 /// scope, whether one says that the project declares another version.
 fn other_versions(core: &Core, repo: &str, c: &str) -> Vec<String> {
@@ -8445,13 +8516,13 @@ fn a_declaration_says_what_the_rows_of_its_lockfile_say() {
             named_twice,
             poetry_entry("left", "1.0", "") + "[extras]\nx = [\"left\"]\n\n" + POETRY_END,
             "pypi:left",
-            &["1.0 optional", "1.0; or none dev"],
+            &["1.0 dev", "1.0 optional"],
             &[
+                "1.0 dev ",
                 "1.0 optional ",
-                "locked_version_not_said 1.0; or none dev ",
                 "marker_left_out *; python_version < '3' dev ",
             ],
-            ["supported", "supported", "unverifiable"],
+            ["supported", "supported", "supported"],
         ),
         (
             "s/forks",
@@ -8483,9 +8554,14 @@ fn a_declaration_says_what_the_rows_of_its_lockfile_say() {
         for (scope, want) in ["all", "runtime", "dev"].iter().zip(says) {
             let any = depends(&core, id, &exact, scope).0;
             assert_eq!(any, *want, "{id} {scope}");
-            // The declaration stands where the lockfile has no row for it.
+            // The declaration stands where the lockfile has no row for it, and one
+            // for no version of Python supports nothing itself.
+            let want = match (*id, *scope) {
+                ("s/named", "dev") => "unverifiable",
+                _ => want,
+            };
             if *id != "s/groups" {
-                assert_eq!(declares(&core, id, &exact, scope).0, *want, "{id} {scope}");
+                assert_eq!(declares(&core, id, &exact, scope).0, want, "{id} {scope}");
             }
         }
     }

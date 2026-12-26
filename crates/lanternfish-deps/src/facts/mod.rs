@@ -119,7 +119,12 @@ use crate::version::{Scheme, Version};
 /// optional, the version of the tool decides; a declaration says of a locked
 /// version what the rows of the lockfile say; and a pin of a requirements file
 /// that differs from the lockfile is noted again. 53 and 54 were taken beside it.
-pub const RESOLVER_VERSION: &str = "55";
+/// 58: what an extra of a `poetry.lock` without groups brings is told apart for
+/// each version of Poetry, by names or by the markers on the way; what a group
+/// needs too is not there at run time for that; and past any limit on the
+/// comparisons of a lockfile what rests on them is not certain. 56 and 57 were
+/// taken beside it.
+pub const RESOLVER_VERSION: &str = "58";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

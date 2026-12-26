@@ -1638,4 +1638,47 @@ fn versions_in_doubt_keep_what_is_said_of_them() {
         of(["1.0; uv version decides", "2.0; or none"]),
         "1.0 || 2.0; or none"
     );
+    assert_eq!(
+        of(["1.0; Poetry version decides", "2.0; or none"]),
+        "1.0 || 2.0; or none"
+    );
+}
+
+/// A declaration that can get a version from git for certain, or one that only
+/// some versions of uv install, has both as its value. When neither is certain it
+/// has none.
+#[test]
+fn a_version_in_doubt_beside_a_certain_one_takes_nothing_from_it() {
+    const BY_UV: &str =
+        "sys_platform == 'darwin' and platform_release >= '9' and platform_release < '20'";
+    const PYPI: &str = "registry = \"https://pypi.org/simple\"";
+    const GIT: &str = "git = \"https://h.test/o/left?rev=main#0123abc\"";
+    let entry = |name: &str, version: &str, source: &str, more: &str| {
+        format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\nsource = {{ {source} }}\n{more}\n"
+        )
+    };
+    let of = |on: &str| {
+        let need = |version: &str, source: &str, on: &str| {
+            format!(
+                "{{ name = \"left\", version = \"{version}\", source = {{ {source} }}, marker = \"{on}\" }}"
+            )
+        };
+        let old = need("1.0", GIT, &format!("python_full_version < '3.12'{on}"));
+        let new = format!("python_full_version >= '3.12' and {BY_UV}");
+        let needs = format!("dependencies = [{old}, {}]\n", need("2.0", PYPI, &new));
+        let lock = "version = 1\nrequires-python = \">=3.11\"\n\n".to_string()
+            + &entry("app", "0", "virtual = \".\"", &needs)
+            + &entry("left", "1.0", GIT, "")
+            + &entry("left", "2.0", PYPI, "");
+        let py = "[project]\nname = \"app\"\nversion = \"0\"\nrequires-python = \">=3.11\"\ndependencies = [\"left\"]\n";
+        build_of(&[("pyproject.toml", py), ("uv.lock", &lock)], "left").0
+    };
+    let both = of("");
+    assert!(
+        both.as_deref()
+            .is_some_and(|v| v.contains("1.0 @ git+") && v.contains("2.0")),
+        "{both:?}"
+    );
+    assert_eq!(of(&format!(" and {BY_UV}")), None);
 }

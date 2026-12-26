@@ -3912,6 +3912,8 @@ struct Asked {
     lone: bool,
     /// The group of Poetry that it is in.
     group: Option<String>,
+    /// It is in a table of Poetry, which Poetry 1 reads too.
+    poetry: bool,
     need: Need,
 }
 
@@ -3936,6 +3938,7 @@ impl Asked {
             scope: d.scope,
             lone: d.lone,
             group: d.group.clone().filter(|g| g != MAIN),
+            poetry: d.poetry,
             need: Need {
                 name: norm_py(&d.name),
                 bound: bound.and_then(|b| parse_range(Ecosystem::Pypi, b)),
@@ -3952,6 +3955,7 @@ impl Asked {
             scope: d.scope,
             lone: false,
             group: None,
+            poetry: false,
             need: Need {
                 name: d.coordinate.name.clone(),
                 ..Need::default()
@@ -4299,6 +4303,7 @@ fn lock_starts<'p>(
                 group: None,
                 extras: None,
                 item,
+                poetry: false,
             });
         };
         let main = if *root {
@@ -4325,6 +4330,7 @@ fn lock_starts<'p>(
                 group: a.group.clone(),
                 extras: extras_with(a, extras),
                 item: None,
+                poetry: a.poetry,
             });
         }
     }
@@ -10857,7 +10863,7 @@ source = { registry = "https://pypi.org/simple" }
         )
     }
 
-    /// Poetry 1 looks at one entry of each name for what comes along with an
+    /// Poetry 1 looks at the last entry of each name for what comes along with an
     /// extra, and Poetry 2 at the one that is there.
     #[test]
     fn what_one_entry_of_an_extra_needs_is_not_certain() {
@@ -10880,9 +10886,9 @@ source = { registry = "https://pypi.org/simple" }
             [
                 "a 1.0 optional",
                 "a 2.0 optional",
-                "b 1.0; or none optional",
+                "b 1.0; Poetry version decides optional",
                 "c 1.0 optional",
-                "d 1.0; or none optional"
+                "d 1.0; Poetry version decides optional"
             ]
         );
         // Also where a group needs it too, and the entry is not an optional one.
@@ -10892,9 +10898,12 @@ source = { registry = "https://pypi.org/simple" }
             "name = \"d\"\nversion = \"1.0\"\noptional = false",
         );
         let group = poetry_rows(main, &more, &said);
-        assert_eq!(group[4..], ["d 1.0 dev", "d 1.0; or none optional"]);
+        let by_version = "d 1.0; Poetry version decides optional";
+        assert_eq!(group[4..], ["d 1.0 dev", by_version]);
         let both = poetry_rows(main, extra, &lock("b = \"*\""));
         assert!(both.contains(&"d 1.0 optional".to_string()), "{both:?}");
+        let c = "c 1.0; Poetry version decides optional";
+        assert!(both.contains(&c.to_string()), "{both:?}");
         // What the project needs too is there.
         let run = format!("{main}\nd = \"*\"");
         let run = poetry_rows(&run, extra, &lock(""));
@@ -11219,7 +11228,10 @@ source = { registry = "https://pypi.org/simple" }
         let rows = poetry_rows(first, &more, &(deep + "[extras]\nx = [\"left\"]\n"));
         assert_eq!(
             rows[4..],
-            ["more 1.0; or none dev", "more 1.0; or none optional"]
+            [
+                "more 1.0; Poetry version decides optional",
+                "more 1.0; or none dev"
+            ]
         );
         assert_eq!(of(main.split('\n').next().unwrap(), "", ""), optional);
     }
@@ -11361,12 +11373,12 @@ source = { registry = "https://pypi.org/simple" }
                 "web 1.0 compile"
             ]
         );
-        // With several versions of a package that is not certain.
+        // Several versions of another package change nothing.
         let two = of(
             &need("left", &on_win),
             &[("odd", "1.0", ""), ("odd", "2.0", "")],
         );
-        assert_eq!(two[2], "left 1.0; or none optional");
+        assert_eq!(two[2], "left 1.0; Poetry version decides optional");
         // What no name leads to stays out.
         let none = rows_of_poetry(
             py,
@@ -11378,6 +11390,505 @@ source = { registry = "https://pypi.org/simple" }
             "[extras]\nx = [\"a\"]\n",
         );
         assert_eq!(none[2], "left 1.0; not installed optional");
+    }
+
+    /// Which versions of Poetry come from an extra to `left` when `b`, which is
+    /// optional too, has what is on the way: 1.8 goes from name to name, and 2
+    /// where the markers are met. The rows are what 1.8.5, 2.0.1, 2.1.4, 2.2.1,
+    /// 2.3.4 and 2.5.3 install.
+    #[test]
+    fn the_way_of_an_extra_is_told_apart_for_each_poetry() {
+        const WIN: &str = "markers = \"sys_platform == 'win32'\"";
+        const LINUX: &str = "markers = \"sys_platform == 'linux'\"";
+        const OLD: &str = "python = \"<3.12\"";
+        const NEW: &str = "python = \">=3.12\"";
+        const S: &str = "optional = true, markers = \"extra == 's'\"";
+        const YES: &str = "left 1.0 optional";
+        const BY: &str = "left 1.0; Poetry version decides optional";
+        const NOT: &str = "left 1.0; not installed optional";
+        const NEVER: &str = "left 1.0; not installed dev";
+        const B: &str = "b = {version = \"*\", optional = true}";
+        const X: &str = "x = [\"a\"]";
+        let need = |name: &str, on: &str| match on {
+            "" => format!("{name} = \"*\"\n"),
+            on => format!("{name} = {{version = \"*\", {on}}}\n"),
+        };
+        let mid = |on: &str| need("mid", on);
+        let left = |on: &str| need("left", on);
+        // The needs of `a`, `b` and the versions of `mid`, what `b` is for, the
+        // extras, the tables after them, and the rows of `left`.
+        let check = |a: &str,
+                     b: &str,
+                     mids: &[&str],
+                     (own, x, more): (&str, &str, &str),
+                     want: &[&str]| {
+            let optional =
+                |needs: &str| format!("optional = true\n[package.dependencies]\n{needs}");
+            let versions = ["1.0", "2.0"];
+            let texts: Vec<String> = [a, b].iter().chain(mids).map(|n| optional(n)).collect();
+            let mut all = vec![
+                ("a", "1.0", texts[0].as_str()),
+                ("b", "1.0", texts[1].as_str()),
+            ];
+            // Its extra `s` needs `left`.
+            let more_mids = texts[2..].iter().map(|t| match t.contains("extra ==") {
+                true => format!("{t}[package.extras]\ns = [\"left\"]"),
+                false => t.clone(),
+            });
+            let more_mids: Vec<String> = more_mids.collect();
+            all.push(("left", "1.0", "optional = true"));
+            all.extend(
+                more_mids
+                    .iter()
+                    .zip(versions)
+                    .map(|(t, v)| ("mid", v, t.as_str())),
+            );
+            let py = format!(
+                "a = {{version = \"*\", optional = true}}\n{own}\n[tool.poetry.extras]\n{x}\n{more}\n"
+            );
+            let mut rows = rows_of_poetry(&py, &all, &format!("[extras]\n{x}\n"));
+            rows.retain(|r| r.starts_with("left"));
+            assert_eq!(rows, want, "{a} {b} {mids:?} {own} {x} {more}");
+        };
+        let lone = (B, X, "");
+        // The markers on the way exclude each other, of platforms and versions.
+        check(&mid(WIN), &mid(""), &[&left(LINUX)], lone, &[BY]);
+        check(&mid(OLD), &mid(""), &[&left(NEW)], lone, &[BY]);
+        // They do not, or `mid` is there for the extra on all of them.
+        check(&mid(WIN), &mid(""), &[&left("")], lone, &[YES]);
+        check(&mid(""), &mid(""), &[&left(LINUX)], lone, &[YES]);
+        // `b` has `left` itself: from `mid` Poetry 2 comes to it only where that
+        // needs it.
+        check(
+            &mid(WIN),
+            &(mid("") + &left("")),
+            &[&left(LINUX)],
+            lone,
+            &[BY],
+        );
+        check(&mid(WIN), &left(LINUX), &[&left(WIN)], lone, &[YES]);
+        check(&left(WIN), &left(LINUX), &[""], lone, &[YES]);
+        // Nothing has it where a name leads to it, or no name does.
+        check(&mid(WIN), &mid(WIN), &[&left(LINUX)], lone, &[NEVER]);
+        check("", &left(""), &[""], lone, &[NOT]);
+        // Another extra has the way for all.
+        let two = "x = [\"a\"]\ny = [\"b\"]";
+        check(&mid(WIN), &mid(""), &[&left(LINUX)], (B, two, ""), &[YES]);
+        // A marker that names the extra of `b`: 1.8 has `b` always, and 2 with it.
+        let marked = "b = {version = \"*\", optional = true, markers = \"extra == 'y'\"}";
+        check(
+            &mid(WIN),
+            &mid(""),
+            &[&left(LINUX)],
+            (marked, two, ""),
+            &[YES],
+        );
+        check(&mid(WIN), &mid(""), &[&left(LINUX)], (marked, X, ""), &[BY]);
+        // Without it 2 never has `b`: what `a` needs on its way is not there.
+        check(&left(WIN), &left(LINUX), &[""], (marked, X, ""), &[YES]);
+        // A group has `b` where its marker is met: with it `left` is there.
+        let dev = |on: &str| format!("[tool.poetry.group.dev.dependencies]\n{}", need("b", on));
+        let row = "left 1.0 dev";
+        check(
+            &mid(WIN),
+            &mid(""),
+            &[&left(LINUX)],
+            (B, X, &dev(LINUX)),
+            &[row, BY],
+        );
+        check(
+            &mid(WIN),
+            &mid(""),
+            &[&left(LINUX)],
+            ("", X, &dev("")),
+            &[row],
+        );
+        // The extra of `mid` that `b` asks for has `left`.
+        let with_s = "mid = {version = \"*\", extras = [\"s\"]}\n";
+        check(&mid(WIN), with_s, &[&left(S)], lone, &[YES]);
+        let on_linux = left(S).replace("extra ==", "sys_platform == 'linux' and extra ==");
+        check(&mid(WIN), with_s, &[&on_linux], lone, &[BY]);
+        check(&mid(""), &left(""), &[&left(S)], lone, &[BY]);
+        // Of two versions of `mid` 1.8 reads the last one, and 2 the one that is
+        // there.
+        let forks = format!("mid = [{{version = \"<2\", {OLD}}}, {{version = \">=2\", {NEW}}}]\n");
+        check(
+            &mid(""),
+            &forks,
+            &[&left(""), ""],
+            lone,
+            &["left 1.0; Poetry version decides optional"],
+        );
+        check(&mid(""), &forks, &["", &left("")], lone, &[YES]);
+        check(&mid(WIN), &forks, &["", &left(LINUX)], lone, &[BY]);
+        check(&mid(WIN), &forks, &[&left(LINUX), ""], lone, &[NOT]);
+        // Around in a circle.
+        let around = left(LINUX) + &need("b", "");
+        check(&mid(WIN), &mid(""), &[&around], lone, &[BY]);
+        // What the project has anyway is no matter of the version.
+        let main = format!("{B}\nleft = \"*\"");
+        check(
+            &mid(""),
+            &forks,
+            &[&left(""), ""],
+            (&main, X, ""),
+            &["left 1.0 compile", YES],
+        );
+        check(
+            &mid(WIN),
+            &mid(""),
+            &[&left(LINUX)],
+            (&main, X, ""),
+            &["left 1.0 compile"],
+        );
+        // `a` is for Linux, and `b` has it on Windows. Where it is not known
+        // whether it needs `left` there, 2 may come to it.
+        for (on, want) in [
+            ("sys_platform == 'win32'", YES),
+            (
+                "sys_platform == 'win32' and python_version in '3.11 3.12'",
+                "left 1.0; or none optional",
+            ),
+            ("sys_platform == 'darwin'", BY),
+        ] {
+            let a = format!(
+                "optional = true\n[package.dependencies]\n{}",
+                left(&format!("markers = \"{on}\""))
+            );
+            let b = format!(
+                "optional = true\n[package.dependencies]\n{}{}",
+                need("a", WIN),
+                left("")
+            );
+            let py = format!(
+                "a = {{version = \"*\", optional = true, {LINUX}}}\n{B}\n[tool.poetry.extras]\n{X}\n"
+            );
+            let all = [
+                ("a", "1.0", a.as_str()),
+                ("b", "1.0", &b),
+                ("left", "1.0", "optional = true"),
+            ];
+            let rows = rows_of_poetry(&py, &all, &format!("[extras]\n{X}\n"));
+            assert_eq!(rows[2], want, "{on}");
+        }
+    }
+
+    /// The same where what is on the way has an extra, comes from the project, or
+    /// is there in one of several versions.
+    #[test]
+    fn the_way_of_an_extra_goes_by_what_is_there() {
+        const WIN: &str = "sys_platform == 'win32'";
+        const LINUX: &str = "sys_platform == 'linux'";
+        let need = |name: &str, on: &str| match on {
+            "" => format!("{name} = \"*\"\n"),
+            on => format!("{name} = {{version = \"*\", markers = \"{on}\"}}\n"),
+        };
+        // The main table without `a` and `b`, the entries as name, version and
+        // needs, and what is said of the last one.
+        let of = |main: &str, more: &str, entries: &[(&str, &str, String)]| {
+            let texts: Vec<String> = entries
+                .iter()
+                .map(|(_, _, needs)| {
+                    let of_s = needs.contains("extra ==");
+                    let extras = if of_s {
+                        "[package.extras]\ns = [\"left\"]"
+                    } else {
+                        ""
+                    };
+                    format!("optional = true\n[package.dependencies]\n{needs}{extras}")
+                })
+                .collect();
+            let all = entries.iter().zip(&texts);
+            let all: Vec<_> = all.map(|((n, v, _), t)| (*n, *v, t.as_str())).collect();
+            let py = format!("{main}\n[tool.poetry.extras]\nx = [\"a\"]\n{more}\n");
+            let mut rows = rows_of_poetry(&py, &all, "[extras]\nx = [\"a\"]\n");
+            let last = entries.last().unwrap().0;
+            rows.retain(|r| r.starts_with(&format!("{last} ")));
+            rows
+        };
+        let optional = |name: &str| format!("{name} = {{version = \"*\", optional = true}}\n");
+        let both = optional("a") + &optional("b");
+        let by = "left 1.0; Poetry version decides optional";
+        let open = "left 1.0; or none optional";
+        let none = String::new;
+        // `p` has its extra on Linux alone, and that needs `left` on Windows.
+        let on_s = format!(
+            "left = {{version = \"*\", optional = true, markers = \"{WIN} and extra == 's'\"}}\n"
+        );
+        let with_s = format!("p = {{version = \"*\", extras = [\"s\"], markers = \"{LINUX}\"}}\n");
+        let entries = [
+            ("a", "1.0", need("p", "")),
+            ("b", "1.0", with_s + &need("left", WIN)),
+            ("p", "1.0", on_s),
+            ("left", "1.0", none()),
+        ];
+        assert_eq!(of(&both, "", &entries), [by]);
+        // The project has `a` on Linux, and the extra never has it.
+        let never = "a = {version = \"*\", optional = true, markers = \"python_version < '3.9'\"}\nweb = \"*\"\n";
+        let entries = [("web", "1.0", need("a", LINUX)), ("a", "1.0", none())];
+        assert_eq!(of(never, "", &entries), ["a 1.0 runtime"]);
+        // `b` has the marker of an extra that nothing has: 1.8 has it always.
+        let marked = format!(
+            "a = {{version = \"*\", optional = true, markers = \"{LINUX}\"}}\nb = {{version = \"*\", optional = true, markers = \"extra == 'y'\"}}\n"
+        );
+        let entries = [
+            ("a", "1.0", need("left", WIN)),
+            ("b", "1.0", need("a", WIN)),
+            ("left", "1.0", none()),
+        ];
+        assert_eq!(of(&marked, "", &entries), [open]);
+        // The older `mid` needs `left` on Windows too. With a group another
+        // version can be there than without.
+        let dev = "[tool.poetry.group.dev.dependencies]\nweb = \"*\"";
+        let entries = [
+            ("a", "1.0", need("mid", WIN)),
+            ("b", "1.0", need("left", "")),
+            ("mid", "1.0", need("left", "")),
+            ("mid", "2.0", need("left", LINUX)),
+            ("web", "1.0", none()),
+            ("left", "1.0", none()),
+        ];
+        assert_eq!(of(&both, "", &entries), [by]);
+        assert_eq!(of(&both, dev, &entries), [open]);
+        // Only one of two versions of `z` has it, and which is there is not said.
+        let entries = [
+            ("a", "1.0", need("mid", WIN)),
+            ("b", "1.0", need("mid", "") + "z = \"9\"\n"),
+            ("mid", "1.0", none()),
+            ("mid", "1.1", need("left", "python_version < '3.9'")),
+            ("z", "1.0", need("left", "")),
+            ("z", "2.0", none()),
+            ("left", "1.0", none()),
+        ];
+        assert_eq!(of(&both, "", &entries), [open]);
+        // The project names `left` on Windows, and on Linux `b` has it: it is
+        // there without the extra, which comes to it by name.
+        let named = optional("a") + &optional("b") + &need("left", WIN);
+        let entries = [
+            ("a", "1.0", need("b", WIN)),
+            ("b", "1.0", need("left", LINUX)),
+            ("left", "1.0", none()),
+        ];
+        assert_eq!(of(&named, "", &entries), ["left 1.0 compile"]);
+        // The extra never has `a` itself, and the older one that `b` has needs one
+        // of two versions: not even for Poetry 2 is it said which.
+        let never = "a = {version = \"*\", optional = true, markers = \"python_version < '3.9'\"}\n"
+            .to_string() + &optional("b");
+        let forks = "a = [{version = \"<2\", python = \"<3.12\"}, {version = \">=2\", python = \">=3.12\"}]\n";
+        let entries = [
+            ("a", "1.0", "z = \"9\"\n".to_string()),
+            ("a", "2.0", none()),
+            ("b", "1.0", forks.to_string()),
+            ("z", "1.0", none()),
+            ("z", "2.0", none()),
+        ];
+        assert_eq!(of(&never, "", &entries), ["z 1.0 || 2.0 optional"; 2]);
+        // With the marker of an extra Poetry 1 has another version than Poetry 2.
+        let marked =
+            "web = \"*\"\na = {version = \"*\", optional = true, markers = \"extra == 'x'\"}\n";
+        let entries = [
+            ("a", "1.0", "left = \"<2\"\n".to_string()),
+            ("web", "1.0", need("left", "")),
+            ("left", "1.0", none()),
+            ("left", "2.0", none()),
+        ];
+        let runtime: Vec<String> = of(marked, "", &entries);
+        assert!(
+            runtime.contains(&"left 1.0 || 2.0 runtime".to_string()),
+            "{runtime:?}"
+        );
+    }
+
+    /// What an extra and a group need has the word of the project in a lockfile
+    /// before 1.5, and no Poetry installs it without them.
+    #[test]
+    fn a_category_does_not_say_that_the_project_needs_it() {
+        let of = |category: &str, group: &str| {
+            let mid = format!("category = \"{category}\"\noptional = false");
+            let py = format!(
+                "a = {{version = \"*\", optional = true}}\n[tool.poetry.extras]\nx = [\"a\"]\n[tool.poetry.group.dev.dependencies]\n{group}\n"
+            );
+            let a = "category = \"main\"\noptional = true\n[package.dependencies]\nmid = \"*\"";
+            let mut rows = rows_of_poetry(
+                &py,
+                &[("a", "1.0", a), ("mid", "1.0", &mid)],
+                "[extras]\nx = [\"a\"]\n",
+            );
+            rows.retain(|r| r.starts_with("mid"));
+            rows
+        };
+        for category in ["main", "dev"] {
+            let both = ["mid 1.0 dev", "mid 1.0 optional"];
+            assert_eq!(of(category, "mid = \"*\""), both, "{category}");
+        }
+        // One that nothing known needs is believed.
+        let py = "[tool.poetry.group.dev.dependencies]\n";
+        for (category, want) in [("main", "mid 1.0 runtime"), ("dev", "mid 1.0 dev")] {
+            let mid = format!("category = \"{category}\"\noptional = false");
+            assert_eq!(rows_of_poetry(py, &[("mid", "1.0", &mid)], ""), [want]);
+        }
+    }
+
+    /// What the project or a group names is not optional, also under a marker that
+    /// is not met where something else has it. All that it needs there comes along
+    /// without an extra, as with Poetry 1.8.5 to 2.5.3.
+    #[test]
+    fn what_is_named_under_a_marker_is_there_where_something_has_it() {
+        const WIN: &str = "markers = \"sys_platform == 'win32'\"";
+        const LINUX: &str = "markers = \"sys_platform == 'linux'\"";
+        let of = |main: &str, group: &str, a: &str, more: &str| {
+            let py = format!(
+                "b = {{version = \"*\", optional = true}}\n{main}\n[tool.poetry.extras]\nx = [\"b\"]\n[tool.poetry.group.dev.dependencies]\n{group}\n"
+            );
+            let b = format!("optional = true\n[package.dependencies]\na = \"*\"\n{more}");
+            let a = format!("[package.dependencies]\n{a}\n[package.extras]\ns = [\"left\"]");
+            let all = [
+                ("a", "1.0", a.as_str()),
+                ("b", "1.0", &b),
+                ("left", "1.0", ""),
+            ];
+            let mut rows = rows_of_poetry(&py, &all, "[extras]\nx = [\"b\"]\n");
+            rows.retain(|r| r.starts_with("left"));
+            rows
+        };
+        let named = format!("a = {{version = \"*\", {WIN}}}");
+        let left = |on: &str| format!("left = {{version = \"*\", {on}}}");
+        // `b`, which nobody asked for, has `a` on Linux too.
+        let extra = "left 1.0 optional";
+        assert_eq!(of("", &named, &left(LINUX), ""), ["left 1.0 dev", extra]);
+        assert_eq!(
+            of(&named, "", &left(LINUX), ""),
+            [extra, "left 1.0 runtime"]
+        );
+        // The marker is one that is not known, or only `a` with an extra has it.
+        let odd = "markers = \"sys_platform == 'linux' and python_version in '3.11 3.12'\"";
+        let open = "left 1.0; or none dev";
+        assert_eq!(of("", &named, &left(odd), ""), [extra, open]);
+        let of_s = left("optional = true, markers = \"extra == 's'\"");
+        let with_s = "a = {version = \"*\", extras = [\"s\"]}";
+        let bare = "b = {version = \"*\", optional = true}\n";
+        let py = format!(
+            "{bare}[tool.poetry.extras]\nx = [\"b\"]\n[tool.poetry.group.dev.dependencies]\n{named}\n"
+        );
+        let a = format!("[package.dependencies]\n{of_s}\n[package.extras]\ns = [\"left\"]");
+        let b = format!("optional = true\n[package.dependencies]\n{with_s}");
+        let all = [
+            ("a", "1.0", a.as_str()),
+            ("b", "1.0", &b),
+            ("left", "1.0", ""),
+        ];
+        let rows = rows_of_poetry(&py, &all, "[extras]\nx = [\"b\"]\n");
+        assert_eq!(rows[rows.len() - 2..], [extra, open]);
+        // Named with an extra it is another package than the one without.
+        let other = named.replace("version", "extras = [\"t\"], version");
+        assert_eq!(of("", &other, &left(LINUX), ""), [extra, open]);
+        // An extra of what it needs comes along.
+        let a = "[package.dependencies]\np = {version = \"*\", extras = [\"s\"]}";
+        let p = format!("[package.dependencies]\n{of_s}\n[package.extras]\ns = [\"left\"]");
+        let b = "optional = true\n[package.dependencies]\na = {version = \"*\", markers = \"sys_platform == 'linux'\"}";
+        let all = [
+            ("a", "1.0", a),
+            ("b", "1.0", b),
+            ("p", "1.0", p.as_str()),
+            ("left", "1.0", ""),
+        ];
+        let never = named.replace("win32", "win32' and sys_platform != 'win32");
+        let py = py.replace(&named, &never);
+        let rows = rows_of_poetry(&py, &all, "[extras]\nx = [\"b\"]\n");
+        assert_eq!(rows[3..5], ["left 1.0 dev", extra]);
+        // A version that the group does not take is not its own.
+        let old = named.replace("\"*\"", "\">=2\"");
+        assert_eq!(of("", &old, &left(LINUX), ""), [extra, open]);
+    }
+
+    /// In a lockfile with groups a package can have a marker that is not the one
+    /// of the way to it. Each Poetry installs it then, though not on the same
+    /// platforms.
+    #[test]
+    fn a_marker_of_a_lockfile_beside_the_way_is_no_matter_of_the_version() {
+        const WIN: &str = "sys_platform == 'win32'";
+        let of = |marker: &str, more: &[(&str, &str, &str)]| {
+            let main = "groups = [\"main\"]";
+            let a = format!(
+                "{main}\n[package.dependencies]\nleft = {{version = \"*\", markers = \"{WIN}\"}}"
+            );
+            let left = format!("{main}\nmarkers = \"{marker}\"");
+            let mut all = vec![("a", "1.0", a.as_str()), ("left", "1.0", &left)];
+            all.extend(more);
+            let mut rows = rows_of_poetry("a = \"*\"\n", &all, "");
+            rows.retain(|r| r.starts_with("left"));
+            rows
+        };
+        assert_eq!(of(WIN, &[]), ["left 1.0 runtime"]);
+        assert_eq!(of("sys_platform == 'linux'", &[]), ["left 1.0 runtime"]);
+        // Also where the project asks for what has it with an extra.
+        let groups = "groups = [\"main\"]";
+        let a = format!(
+            "{groups}\n[package.dependencies]\nleft = {{version = \"*\", markers = \"{WIN}\"}}"
+        );
+        let left = format!("{groups}\nmarkers = \"sys_platform == 'linux'\"");
+        let py = "a = {version = \"*\", extras = [\"t\"]}\n";
+        let rows = rows_of_poetry(py, &[("a", "1.0", &a), ("left", "1.0", &left)], "");
+        assert_eq!(rows, ["a 1.0 compile", "left 1.0 runtime"]);
+        // Or the project names it under a marker that is not met, and something
+        // optional has it there.
+        let main = "groups = [\"main\"]";
+        let b = format!("optional = true\n{main}\n[package.dependencies]\nleft = \"*\"");
+        let left = format!("{main}\nmarkers = \"sys_platform == 'linux'\"");
+        let never = "markers = \"python_version < '3.9'\"";
+        for (named, want) in [
+            (
+                format!("left = {{version = \"*\", {never}}}"),
+                "left 1.0 runtime",
+            ),
+            (String::new(), "left 1.0; Poetry version decides runtime"),
+        ] {
+            let py = format!("b = {{version = \"*\", optional = true}}\n{named}\n");
+            let rows = rows_of_poetry(&py, &[("b", "1.0", &b), ("left", "1.0", &left)], "");
+            assert!(rows.contains(&want.to_string()), "{rows:?}");
+        }
+        // Among several versions of a package that is not looked at.
+        let two = [("z", "1.0", main), ("z", "2.0", main)];
+        let by = "left 1.0; Poetry version decides runtime";
+        assert_eq!(of("sys_platform == 'linux'", &two), [by]);
+    }
+
+    /// Poetry 1.8 reads the last entry of a name for a lockfile with groups too,
+    /// and does not come to what only another one needs.
+    #[test]
+    fn what_one_entry_of_an_extra_needs_depends_on_poetry_with_groups_too() {
+        const POETRY: &str = "[tool.poetry]\nname = \"app\"\n[tool.poetry.dependencies]\npython = \"^3.11\"\na = [{version = \"<2\", python = \"<3.12\", optional = true}, {version = \">=2\", python = \">=3.12\", optional = true}]\n[tool.poetry.extras]\nx = [\"a\"]\n";
+        const PROJECT: &str = "[project]\nname = \"app\"\nrequires-python = \">=3.11,<4\"\n[project.optional-dependencies]\nx = [\"a<2 ; python_version < '3.12'\", \"a>=2 ; python_version >= '3.12'\"]\n";
+        let of = |py: &str, last: &str| {
+            let on = |marker: &str| {
+                format!(
+                    "optional = true\ngroups = [\"main\"]\nmarkers = \"{marker} and extra == \\\"x\\\"\"\n"
+                )
+            };
+            let old = on("python_version == \\\"3.11\\\"") + "[package.dependencies]\nleft = \"*\"";
+            let new =
+                on("python_version >= \\\"3.12\\\"") + &format!("[package.dependencies]\n{last}");
+            let left = on("python_version == \\\"3.11\\\"");
+            let entry = |name: &str, version: &str, more: &str| {
+                format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n{more}\n")
+            };
+            let lock = entry("a", "1.0", &old)
+                + &entry("a", "2.0", &new)
+                + &entry("left", "1.0", &left)
+                + "[extras]\nx = [\"a\"]\n[metadata]\nlock-version = \"2.1\"\npython-versions = \"^3.11\"\n";
+            let files = [file("pyproject.toml", py), file("poetry.lock", &lock)];
+            let mut rows = locked_rows(&run(&files));
+            rows.retain(|r| r.starts_with("left"));
+            rows
+        };
+        let certain = ["left 1.0 optional"];
+        assert_eq!(
+            of(POETRY, ""),
+            ["left 1.0; Poetry version decides optional"]
+        );
+        assert_eq!(of(POETRY, "left = \"*\""), certain);
+        // Poetry 1 does not read a project without its table.
+        assert_eq!(of(PROJECT, ""), certain);
     }
 
     /// A package of an extra that a group has too can be in a lockfile with
@@ -11492,6 +12003,24 @@ source = { registry = "https://pypi.org/simple" }
             "",
         );
         assert_eq!(rows[..2], ["p0 1.0 compile", "p0 2.0 compile"]);
+    }
+
+    /// The same along a longer row, from its end on: each version that is left out
+    /// leaves out the one that needs it. No Poetry from 1.8.5 to 2.5.3 installs
+    /// the first of them.
+    #[test]
+    fn a_row_of_versions_that_cannot_be_met_is_followed_to_its_start() {
+        let need = |i: usize| format!("[package.dependencies]\np{i} = \">=2\"");
+        let needs = [need(1), need(2), need(3)];
+        let mut all = Vec::new();
+        for (name, need) in ["p0", "p1", "p2"].into_iter().zip(&needs) {
+            all.extend([(name, "1.0", ""), (name, "2.0", need.as_str())]);
+        }
+        all.extend([("p3", "1.0", ""), ("p3", "2.0", "")]);
+        let rows = rows_of_poetry("p0 = \"*\"\np3 = \"<2\"\n", &all, "");
+        assert_eq!(rows[..2], ["p0 1.0 compile", "p0 2.0; not installed dev"]);
+        let left = "p1 1.0; not installed dev";
+        assert!(rows.contains(&left.to_string()), "{rows:?}");
     }
 
     /// A bound under a marker that is not known does not refuse a version, and so
