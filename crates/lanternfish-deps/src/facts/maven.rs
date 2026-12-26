@@ -1881,17 +1881,19 @@ impl Builder<'_, '_> {
                     }
                 }
             }
+            let of_profile = extra.len();
             let managed = overlay(extra, base);
             // What a parent lists without a version has the managed one only
             // where that parent is.
             if !ways.is_empty() {
+                // `overlay` keeps each of the others once.
+                let once = managed.iter().enumerate().filter(|(i, c)| {
+                    *i >= of_profile || !managed.iter().take(*i).any(|other| other == *c)
+                });
+                let with: Vec<_> = once.map(|(_, c)| (c, self.stands_on(c))).collect();
                 for w in &ways {
-                    for c in managed.iter().filter(|c| w.goes_with(c)) {
-                        let c = w.to(c);
-                        if !f.candidates.contains(&c) {
-                            f.candidates.push(c);
-                        }
-                    }
+                    let fits = with.iter().filter(|(_, on)| w.goes_with(on));
+                    f.candidates.extend(fits.map(|(c, _)| w.to(c)));
                 }
                 facts.push(f);
                 continue;
@@ -2007,16 +2009,32 @@ impl Builder<'_, '_> {
         }
     }
 
+    /// The publishers that `c` comes from or needs, with those that these are
+    /// nested under: by the source, the ties.
+    fn stands_on(&self, c: &Candidate) -> BTreeMap<u32, BTreeSet<u32>> {
+        let mut out: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        for from in std::iter::once((c.rank, c.tie)).chain(c.needs.iter().copied()) {
+            let mut next = Some(from);
+            while let Some((seq, tie)) = next {
+                if !out.entry(seq).or_default().insert(tie) {
+                    break;
+                }
+                next = self.sources.get(seq as usize).and_then(|s| s.under);
+            }
+        }
+        out
+    }
+
     /// A managed fact's stored scope, from content every principal sees:
-    /// the first local candidate with no `needs`, else `compile`. The
-    /// caller is shown the selected candidate's own scope.
+    /// the first local entry, whatever its version needs, else `compile`. The
+    /// caller is shown the selected candidate's own scope, and this one where
+    /// the answer has none.
     fn fact_scope(&self, cands: &[Candidate]) -> Scope {
         cands
             .iter()
             .filter(|c| {
                 c.slot == Slot::Build
                     && c.tie == 0
-                    && c.needs.is_empty()
                     && self
                         .sources
                         .get(c.rank as usize)
@@ -2136,19 +2154,21 @@ struct Way {
 }
 
 impl Way {
-    /// Not where the candidate comes from another publisher of a parent that
-    /// is on this way: only one of them is the parent.
-    fn goes_with(&self, c: &Candidate) -> bool {
-        self.on.iter().all(|(s, t)| *s != c.rank || *t == c.tie)
+    /// Not where a candidate that stands on these publishers has another one
+    /// of a parent that is on this way: only one of them is the parent.
+    fn goes_with(&self, on: &BTreeMap<u32, BTreeSet<u32>>) -> bool {
+        let other = |(s, t): &(u32, u32)| on.get(s).is_some_and(|all| all.iter().any(|o| o != t));
+        !self.on.iter().any(other)
     }
 
     /// The managed candidate `c`, for what stands at the end of this way.
     fn to(&self, c: &Candidate) -> Candidate {
         let mut c = c.clone();
         c.hops.splice(0..0, self.hops.iter().cloned());
-        let more = self.on.iter().filter(|n| !c.needs.contains(n));
-        let more: Vec<(u32, u32)> = more.copied().collect();
-        c.needs.splice(0..0, more);
+        // The way first and in its order.
+        let more = std::mem::replace(&mut c.needs, self.on.clone());
+        c.needs
+            .extend(more.into_iter().filter(|n| !self.on.contains(n)));
         if self.scoped {
             c.scope = None;
         }

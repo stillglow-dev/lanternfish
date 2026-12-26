@@ -56,8 +56,10 @@ use crate::version::Version;
 /// where a parent in another repository or a profile decides which one stays.
 /// 7: a dependency that a parent lists without a version is there only with
 /// that parent. 8: a Gradle rule for a group shows what a platform lists only
-/// with that platform.
-pub const RESOLVER_VERSION: &str = "8";
+/// with that platform. 9: what a parent lists without a version is kept once
+/// for each publisher of that parent, and names the way to it also where the
+/// version is not known.
+pub const RESOLVER_VERSION: &str = "9";
 
 /// The note of a rule that applies to a name only because a platform lists
 /// that name.
@@ -661,6 +663,20 @@ impl<'a> Walk<'a> {
                     None => return self.branch(i, i, &el, world, notes, lower),
                 }
             };
+            // Before the candidates: these notes are there whatever one needs.
+            // A walk that comes back here adds them again, and they are told
+            // once.
+            for n in &s.notes {
+                if n != CAP_SENTINEL && n != PUBLISHER_CAP && n != TWICE {
+                    notes.push(n.clone());
+                }
+            }
+            if let Some(p) = (tie as usize)
+                .checked_sub(1)
+                .and_then(|k| s.publishers.get(k))
+            {
+                notes.extend(p.notes.iter().cloned());
+            }
             let here: Vec<&'a Candidate> = self
                 .cands
                 .iter()
@@ -683,10 +699,12 @@ impl<'a> Walk<'a> {
                             ok = false;
                             break;
                         };
-                        return vec![Outcome::Value(
-                            ns.unknown_candidate(Slot::Build, ns.seq),
-                            notes,
-                        )];
+                        let mut unknown = ns.unknown_candidate(Slot::Build, ns.seq);
+                        // What the entry says itself, and the way to who
+                        // lists it, do not hang on that source.
+                        unknown.scope = c.scope;
+                        unknown.hops.splice(0..0, listed_by(c).iter().cloned());
+                        return vec![Outcome::Value(unknown, notes)];
                     }
                     match world.get(ni).copied().flatten() {
                         Some(t) if t == ntie => {}
@@ -710,17 +728,6 @@ impl<'a> Walk<'a> {
                 if ok {
                     applicable.push(c);
                 }
-            }
-            for n in &s.notes {
-                if n != CAP_SENTINEL && n != PUBLISHER_CAP && n != TWICE {
-                    notes.push(n.clone());
-                }
-            }
-            if let Some(p) = (tie as usize)
-                .checked_sub(1)
-                .and_then(|k| s.publishers.get(k))
-            {
-                notes.extend(p.notes.iter().cloned());
             }
             if !applicable.is_empty() {
                 let lowering = self.combine == Combine::MaxLowerBound;
@@ -852,6 +859,17 @@ fn max_lower_bound(cs: &[&Candidate]) -> Candidate {
     }
     out.hops = hops;
     out
+}
+
+/// The way to the parent that lists what `c` gives a version from elsewhere,
+/// with the line that lists it. Empty where the line has a version itself: then
+/// that line is the source.
+fn listed_by(c: &Candidate) -> &[Hop] {
+    let to = c.hops.iter().rposition(|h| h.role == "inherited");
+    match to.filter(|_| c.source != "inherited") {
+        Some(n) => c.hops.get(..=n).unwrap_or_default(),
+        None => &[],
+    }
 }
 
 fn to_selection(c: &Candidate, notes: Vec<String>) -> Selection {
@@ -1046,12 +1064,14 @@ fn select_if(
         .collect();
     sels.sort_by(|a, b| a.hops.cmp(&b.hops));
     let first = sels.first()?.clone();
+    // One that says no scope has that of the fact.
+    let scope = |s: &Selection| s.scope.unwrap_or(fact.scope);
     let agree = sels.iter().all(|s| {
         s.value == first.value
             && s.kind == first.kind
             && s.reason == first.reason
             && s.source == first.source
-            && s.scope == first.scope
+            && scope(s) == scope(&first)
     });
     if agree {
         let mut out = first;

@@ -502,6 +502,49 @@ const APP9: &str = r#"<project>
 </project>
 "#;
 
+/// Its parent is known nowhere, and its own BOM has a parent that bob does not
+/// see: the scopes are those that the BOM's entries say.
+const APP10: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.ex</groupId>
+    <artifactId>gone</artifactId>
+    <version>1.0</version>
+    <relativePath/>
+  </parent>
+  <groupId>org.ex</groupId>
+  <artifactId>app10</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <modules><module>own</module></modules>
+  <dependencyManagement>
+    <dependencies>
+      <dependency><groupId>org.ex</groupId><artifactId>own-bom</artifactId><version>1.0</version><type>pom</type><scope>import</scope></dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+const APP10_BOM: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.ex</groupId>
+    <artifactId>grand</artifactId>
+    <version>1.0</version>
+    <relativePath/>
+  </parent>
+  <groupId>org.ex</groupId>
+  <artifactId>own-bom</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency><groupId>org.own</groupId><artifactId>e1</artifactId><version>${e.version}</version><scope>runtime</scope></dependency>
+      <dependency><groupId>org.own</groupId><artifactId>e2</artifactId><version>1.0</version><scope>runtime</scope></dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+
 const GAPP: &str = r#"plugins {
     id 'java-library'
 }
@@ -871,6 +914,11 @@ const CORPUS: &[(&str, &str, &[Branch])] = &[
     ("m/upper", "main", &[("main", &[("pom.xml", UPPER)])]),
     ("m/middle", "main", &[("main", &[("pom.xml", MIDDLE)])]),
     ("m/app8", "main", &[("main", &[("pom.xml", APP8)])]),
+    (
+        "m/app10",
+        "main",
+        &[("main", &[("pom.xml", APP10), ("own/pom.xml", APP10_BOM)])],
+    ),
     ("m/app9", "main", &[("main", &[("pom.xml", APP9)])]),
     ("m/gapp", "main", &[("main", &[("build.gradle", GAPP)])]),
     ("m/gbom", "main", &[("main", &[("pom.xml", GBOM)])]),
@@ -1487,6 +1535,29 @@ fn battery() -> Vec<(&'static str, Value)> {
             base.push(("verify_claims", json!({"claims": claims})));
         }
     }
+    for scope in ["runtime", "compile"] {
+        for limit in [1, 50] {
+            let mut of = vec![(
+                "lf_deps_build_facts",
+                json!({"repo": "m/app10", "scope": scope, "limit": limit}),
+            )];
+            for c in ["maven:org.own:e1", "maven:org.own:e2"] {
+                of.push((
+                    "lf_deps_build_facts",
+                    json!({"repo": "m/app10", "coordinate": c, "scope": scope, "limit": limit}),
+                ));
+                of.push((
+                    "lf_deps_resolved_versions",
+                    json!({"coordinate": c, "scope": scope, "limit": limit}),
+                ));
+            }
+            base.extend(of);
+        }
+    }
+    let subject = json!({"coordinate": "maven:org.own:e1", "range": "[1.0,9.0)"});
+    let kinds = ["resolved_version_in_range", "depends_on"];
+    let claims = kinds.map(|k| json!({"kind": k, "repo": "m/app10", "subject": subject}));
+    base.push(("verify_claims", json!({"claims": claims})));
     let mut v = Vec::with_capacity(base.len() * 2);
     for (t, a) in base {
         let mut d = a.clone();
@@ -1782,6 +1853,26 @@ fn what_a_parent_lists_is_a_row_for_who_sees_the_parent() {
     assert_eq!(listed("alice", "m/app9"), of(&[1, 2, 3, 5]));
     assert_eq!(listed("bob", "m/app8"), of(&[]));
     assert_eq!(listed("bob", "m/app9"), of(&[5]));
+}
+
+/// A scope is found by who does not see the parent of the BOM as well.
+#[test]
+fn a_scope_filter_finds_the_entry_of_an_own_bom() {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[("alice", &["m/*"]), ("bob", BOB)]);
+    for who in ["alice", "bob"] {
+        for (scope, first, total) in [
+            ("runtime", Some("maven:org.own:e1"), 2),
+            ("compile", None, 0),
+        ] {
+            let args = json!({"repo": "m/app10", "module": "pom.xml", "scope": scope, "limit": 1});
+            let all = answer(&a, &Principal::user(who), "lf_deps_build_facts", &args);
+            let out = &all["ok"]["results"];
+            assert_eq!(out["total"], json!(total), "{who} {scope}: {all}");
+            let row = &out["results"][0]["coordinate"];
+            assert_eq!(row.as_str(), first, "{who} {scope}: {all}");
+        }
+    }
 }
 
 /// A rule for a group shows what a platform lists to who sees the platform.
