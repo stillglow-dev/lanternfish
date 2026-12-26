@@ -718,7 +718,7 @@ pub fn concise(tool: &str, r: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meta::line_tests::assert_one_line_each;
+    use crate::meta::line_tests::{assert_one_line_each, assert_one_line_each_led};
     use serde_json::json;
 
     /// Left as they are: read as fixed words only, or cut or written as
@@ -843,7 +843,12 @@ mod tests {
     #[test]
     fn every_value_of_every_tool_stays_on_its_line() {
         for (tool, r) in samples() {
-            assert_one_line_each(tool, &r, SKIP, |r| concise(tool, r));
+            // A module's name is the line over its facts.
+            let modules: &[&str] = match r["results"][0].get("module") {
+                Some(_) if tool == "lf_deps_build_facts" => &["m1", "m2"],
+                _ => &[],
+            };
+            assert_one_line_each_led(tool, &r, SKIP, modules, |r| concise(tool, r));
         }
     }
 

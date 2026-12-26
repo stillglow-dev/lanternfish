@@ -1482,7 +1482,13 @@ mod tests {
                 .copied()
                 .chain((tool == "list_tree").then_some("kind"))
                 .collect();
-            crate::meta::line_tests::assert_one_line_each(tool, &env, &skip, |e| concise(tool, e));
+            // A listed path starts its line.
+            let paths: &[&str] = match tool {
+                "list_tree" => &["d/sub", "d/x.bin"],
+                _ => &[],
+            };
+            let text = |e: &Value| concise(tool, e);
+            crate::meta::line_tests::assert_one_line_each_led(tool, &env, &skip, paths, text);
         }
     }
 

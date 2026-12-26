@@ -1100,6 +1100,20 @@ pub(crate) mod line_tests {
         skip: &[&str],
         render: impl Fn(&Value) -> String,
     ) {
+        assert_one_line_each_led(what, sample, skip, &[], render);
+    }
+
+    /// [`assert_one_line_each`] of a text where the values `leading`, names
+    /// from a repository, start a line of their own ([`leading_name`]). An
+    /// end that makes such a name read as a row (`repo@ref:`) has the name's
+    /// first character written out too, and no other line changes for it.
+    pub(crate) fn assert_one_line_each_led(
+        what: &str,
+        sample: &Value,
+        skip: &[&str],
+        leading: &[&str],
+        render: impl Fn(&Value) -> String,
+    ) {
         let (plain, n) = append(sample, MARK, None, skip);
         assert!(n > 0, "{what}");
         for i in 0..n {
@@ -1108,6 +1122,13 @@ pub(crate) mod line_tests {
         }
         assert_known_starts(what, sample, skip, &render);
         let plain = render(&plain);
+        let leads = |l: &str| {
+            leading
+                .iter()
+                .any(|n| l.strip_prefix(n).is_some_and(|l| l.starts_with(MARK)))
+        };
+        let led = plain.lines().filter(|l| leads(l)).count();
+        assert_eq!(led, leading.len(), "{what}: lines that start with a name");
         for (end, shown) in endings() {
             let got = render(&append(sample, &end, None, skip).0);
             let at: String = end.chars().take(4).collect();
@@ -1116,10 +1137,19 @@ pub(crate) mod line_tests {
                 plain.lines().count(),
                 "{what}: lines with {at:?}"
             );
-            assert!(
-                got == plain.replace(MARK, &shown),
-                "{what}: text with {at:?}"
-            );
+            let as_row = end.contains("@main:");
+            let want: Vec<String> = plain
+                .split('\n')
+                .map(|l| {
+                    let mut want = l.replace(MARK, &shown);
+                    if as_row && leads(l) {
+                        let first = want.remove(0);
+                        want.insert_str(0, &format!("U+{:04X}", first as u32));
+                    }
+                    want
+                })
+                .collect();
+            assert!(got == want.join("\n"), "{what}: text with {at:?}");
         }
     }
 
