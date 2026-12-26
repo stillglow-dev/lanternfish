@@ -104,7 +104,7 @@ fn reached(own: Vec<Builds>, applies: &[Vec<usize>]) -> Vec<Builds> {
 
 /// By script: whether `own` holds for it or for one that it applies, itself
 /// or through others.
-fn or_applied(own: Vec<bool>, applies: &[Vec<usize>]) -> Vec<bool> {
+pub(super) fn or_applied(own: Vec<bool>, applies: &[Vec<usize>]) -> Vec<bool> {
     let mut by: Vec<Vec<usize>> = vec![Vec::new(); own.len()];
     for (i, to) in applies.iter().enumerate() {
         for &t in to {
@@ -137,6 +137,10 @@ pub(super) struct Places {
     away: HashMap<Option<String>, Away>,
     /// By script: those it applies by path.
     pub(super) applies: Vec<Vec<usize>>,
+    /// By script: the script of each of [`super::Facts::froms`], when it is here.
+    pub(super) froms: Vec<Vec<Option<usize>>>,
+    /// The scripts by path.
+    pub(super) script_at: HashMap<String, usize>,
     /// By name: the convention scripts that give it a value.
     conventions: HashMap<String, HashSet<usize>>,
     /// The convention scripts that set names which are not known.
@@ -392,6 +396,8 @@ impl Gradle<'_> {
                 }
             }
             places.applies.push(all);
+            places.froms.push(self.scripts_applied(&at, i));
+            places.script_at.insert(path.to_string(), i);
             let applied = script_kind(path) != Some(ScriptKind::Build);
             let gives = |k: usize| applied && values.each.contains_key(EACH[k]);
             places.each.push(std::array::from_fn(gives));

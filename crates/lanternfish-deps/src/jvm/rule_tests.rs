@@ -2566,7 +2566,7 @@ fn a_script_that_the_root_applies_can_publish() {
             ("settings.gradle", "include 'svc', 'other'\n"),
             ("gradle.properties", "GROUP=org.ex\n"),
             ("build.gradle", root),
-            ("pub.gradle", "publishing { }\n"),
+            ("pub.gradle", "subprojects { publishing { } }\n"),
             ("svc/build.gradle", ""),
             ("other/build.gradle", "plugins { id 'maven-publish' }\n"),
         ]

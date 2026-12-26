@@ -42,6 +42,19 @@ const MAX_BRANCHES: usize = 32;
 /// Most gates that a place can stand in. With more nothing is known there.
 const MAX_GATES: usize = 48;
 
+/// Most plugins of a script of which each is asked whether it publishes.
+pub(super) const MAX_ITSELF: usize = 64;
+
+/// The plugins that make publications of the plugins of a project.
+pub(super) const MARKS: &[&str] = &[
+    "java-gradle-plugin",
+    "com.gradle.plugin-publish",
+    "kotlin-dsl",
+];
+
+/// Most projects of a build whose conditions are asked for a block in a block.
+const MAX_AROUND: usize = 256;
+
 /// Most tokens of a loop in which a `break` is looked for.
 const MAX_LOOP: usize = 1024;
 
@@ -66,6 +79,31 @@ pub(super) enum Cond {
     },
     /// The build has the project of this path: `findProject(":x")?.let {`.
     There(String),
+    /// It holds for one of the projects of the block around that the one that is
+    /// asked for can be reached from: `subprojects { if (c) subprojects { ... } }`.
+    Some {
+        around: Spread,
+        from: From,
+        cond: Box<Cond>,
+    },
+}
+
+/// From which of the projects of a block around a block in it reaches one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum From {
+    /// From each: `rootProject.subprojects { ... }`.
+    Any,
+    /// From those above it, and with `true` from itself.
+    Above(bool),
+}
+
+/// What the conditions around a block for projects are for the tokens in it.
+#[derive(Debug, Clone)]
+pub(super) struct Turned {
+    from: usize,
+    to: usize,
+    /// The place of a condition, and of that for the block.
+    conds: Vec<(usize, usize)>,
 }
 
 /// What a name is compared with.
@@ -93,6 +131,47 @@ impl Test {
 }
 
 impl Cond {
+    /// The projects of a block that it asks about, when these are one set of
+    /// several; `Err` when there are more sets.
+    fn loops(&self) -> Result<Option<&Spread>, ()> {
+        step(1);
+        match self {
+            Cond::Known(_) | Cond::Open | Cond::There(_) | Cond::Some { .. } => Ok(None),
+            Cond::Not(c) => c.loops(),
+            Cond::All(all) | Cond::Any(all) => {
+                let mut found = None;
+                for c in all {
+                    match (found, c.loops()?) {
+                        (_, None) => {}
+                        (None, of) => found = of,
+                        (Some(a), Some(b)) if a == b => {}
+                        _ => return Err(()),
+                    }
+                }
+                Ok(found)
+            }
+            Cond::Is { of, .. } | Cond::Has { of, .. } => match of {
+                Targets::These(all) => match all.as_slice() {
+                    [one] => Ok(Some(one).filter(|s| s.only().is_none())),
+                    _ => Err(()),
+                },
+                _ => Ok(None),
+            },
+        }
+    }
+
+    /// Whether a part of it is not understood.
+    fn is_open(&self) -> bool {
+        step(1);
+        match self {
+            Cond::Open => true,
+            Cond::Not(c) => c.is_open(),
+            Cond::Some { cond, .. } => cond.is_open(),
+            Cond::All(all) | Cond::Any(all) => all.iter().any(Cond::is_open),
+            _ => false,
+        }
+    }
+
     fn not(self) -> Cond {
         match self {
             Cond::Known(b) => Cond::Known(!b),
@@ -203,7 +282,7 @@ fn declares(v: &View<'_>, i: usize) -> bool {
 
 /// The end (exclusive) of the statement at `from`, which can be a block or an
 /// `if` with all its branches.
-fn statement_end(v: &View<'_>, mut from: usize) -> Option<usize> {
+pub(super) fn statement_end(v: &View<'_>, mut from: usize) -> Option<usize> {
     // The `if`s that can still have an `else`.
     let mut ifs = 0usize;
     for _ in 0..2 * MAX_BRANCHES {
@@ -337,6 +416,7 @@ fn plugin_of_class(name: &str) -> Option<&'static str> {
         "GroovyPlugin" => "groovy",
         "IvyPublishPlugin" => "ivy-publish",
         "JavaBasePlugin" => "java-base",
+        "JavaGradlePluginPlugin" => "java-gradle-plugin",
         "JavaLibraryPlugin" => "java-library",
         "JavaPlatformPlugin" => "java-platform",
         "JavaPlugin" => "java",
@@ -362,6 +442,18 @@ pub(super) fn brings(id: &str) -> Option<&'static [&'static str]> {
         "war" => &["war", "java", "java-base", "base"],
         "maven-publish" => &["maven-publish"],
         "ivy-publish" => &["ivy-publish"],
+        "java-gradle-plugin" => &[
+            "java-gradle-plugin",
+            "java-library",
+            "java",
+            "java-base",
+            "base",
+        ],
+        "checkstyle" => &["checkstyle"],
+        "codenarc" => &["codenarc"],
+        "jacoco" => &["jacoco"],
+        "pmd" => &["pmd"],
+        "distribution" => &["distribution", "base"],
         "idea" => &["idea"],
         "eclipse" => &["eclipse"],
         "signing" => &["signing"],
@@ -369,6 +461,11 @@ pub(super) fn brings(id: &str) -> Option<&'static [&'static str]> {
         "org.jetbrains.kotlin.jvm" => &["org.jetbrains.kotlin.jvm", "java", "java-base", "base"],
         _ => return None,
     })
+}
+
+/// Whether the plugin makes a publication of the project by itself.
+fn by_itself(id: &str) -> bool {
+    super::PUBLISH_PLUGINS.contains(&id) && !["maven-publish", "ivy-publish"].contains(&id)
 }
 
 impl Scanner<'_> {
@@ -411,7 +508,144 @@ impl Scanner<'_> {
     pub(super) fn conds(&self, i: usize) -> Vec<usize> {
         step(self.gates.len());
         let all = self.gates.iter().filter(|g| g.from <= i && i < g.to);
-        all.map(|g| g.cond).collect()
+        let mut all: Vec<usize> = all.map(|g| g.cond).collect();
+        for t in self.turned.iter().filter(|t| t.from <= i && i < t.to) {
+            step(1 + all.len() * t.conds.len());
+            for c in &mut all {
+                *c = t.conds.iter().find(|(of, _)| of == c).map_or(*c, |t| t.1);
+            }
+        }
+        all
+    }
+
+    /// The filter of the projects of the `configure` block `b` at `i`, when this is
+    /// one that is read as a condition: `configure(subprojects.findAll { it.path !=
+    /// ":x" })`, also with a variable for them. Then `b` is one for all of them.
+    pub(super) fn picks(&self, i: usize, b: &mut Block, blocks: &[Block]) -> Option<Cond> {
+        let v = self.view();
+        if b.name != "configure" || self.settings {
+            return None;
+        }
+        let close = i.checked_sub(1).filter(|&c| v.p(c, ')'))?;
+        let mut from = v.pair(close).filter(|&o| o < close)? + 1;
+        let mut to = close;
+        // `configure(project.x)`, `configure(x)`.
+        let own = ["project", "rootProject", "ext"];
+        let first = from
+            + if v.p(from + 1, '.') && own.iter().any(|w| v.id(from, w)) {
+                2
+            } else {
+                0
+            };
+        if first + 1 == to
+            && let Some(&(f, t)) = v.toks.get(first).and_then(|t| self.lists.get(&t.text))
+        {
+            (from, to) = (f, t);
+        }
+        let last = to.checked_sub(1).filter(|&c| v.p(c, '}'))?;
+        let open = v.pair(last).filter(|&o| from + 1 < o && o < last)?;
+        let word = open - 1;
+        if !(v.id(word, "findAll") || v.id(word, "filter")) || !v.p(word - 1, '.') {
+            return None;
+        }
+        let of = self.toks.get(from..word - 1)?;
+        // Such a filter says itself why it leaves one out.
+        let head = self.toks.get(from..to)?;
+        if !super::filter_exclusions(head).1 {
+            return None;
+        }
+        let Targets::These(all) = self.listed(of, blocks, 0)? else {
+            return None;
+        };
+        let [sp] = all.as_slice() else {
+            return None;
+        };
+        if sp.open || !sp.excl.is_empty() || sp.only().is_some() {
+            return None;
+        }
+        let mut around = blocks.to_vec();
+        around.push(Block {
+            name: "each".into(),
+            label: None,
+            pd: 0,
+            test_set: false,
+            head: Vec::new(),
+            of: None,
+            whose: super::Of::Here,
+            spread: None,
+            listed: None,
+            on: None,
+            over: all.clone(),
+            at: open,
+        });
+        let arrow = (open + 1..last.min(open + 5)).find(|&k| v.p(k, '-') && v.p(k + 1, '>'));
+        let from = arrow.map_or(open + 1, |k| k + 2);
+        let cond = self.condition(self.toks.get(from..last)?, &around);
+        if cond.is_open() {
+            return None;
+        }
+        b.spread = Some(sp.clone());
+        b.head = of.to_vec();
+        Some(cond)
+    }
+
+    /// Note the filter of the projects of the block at `i`.
+    pub(super) fn pick(&mut self, i: usize, cond: Cond) {
+        let end = self.end_of(Some(i));
+        self.gate(i + 1, end, cond);
+    }
+
+    /// From which projects of a block around the block `b` for `s` starts.
+    fn starts(&self, b: &Block, s: &Spread, blocks: &[Block]) -> From {
+        let outer = blocks.iter().rev().find_map(|x| self.run_for(x));
+        match outer {
+            Some(On::Spread(_)) if !s.of_root && b.whose == super::Of::Here => {
+                From::Above(b.with_self() == Some(true))
+            }
+            _ => From::Any,
+        }
+    }
+
+    /// Note what the conditions that the block at `i` is behind are in it, when
+    /// it is one for projects inside one for others: `b` in `blocks`.
+    pub(super) fn turn(&mut self, i: usize, b: &Block, blocks: &[Block]) {
+        self.turned.retain(|t| t.to > i);
+        let inner = match (self.run_for(b), b.over.as_slice()) {
+            (Some(On::Others), _) | (None, []) => return,
+            (Some(On::Own), _) => return,
+            (Some(On::Project(_)), _) => From::Any,
+            (Some(On::Spread(s)), _) => self.starts(b, &s, blocks),
+            (None, [s, ..]) => self.starts(b, s, blocks),
+        };
+        let named = matches!(self.run_for(b), Some(On::Spread(_)));
+        let above = matches!(inner, From::Above(_));
+        // What a loop in a block goes over starts from the project of that.
+        let unclear = above && !named;
+        let active: Vec<usize> = self.conds(i);
+        let mut conds = Vec::new();
+        for c in active {
+            let Some(cond) = self.f.conds.get(c) else {
+                continue;
+            };
+            let new = match cond.loops() {
+                Ok(None) => continue,
+                Ok(Some(around)) if !unclear => Cond::Some {
+                    around: around.clone(),
+                    from: inner,
+                    cond: Box::new(cond.clone()),
+                },
+                _ => Cond::Open,
+            };
+            self.f.conds.push(new);
+            conds.push((c, self.f.conds.len() - 1));
+        }
+        if !conds.is_empty() {
+            self.turned.push(Turned {
+                from: i + 1,
+                to: self.end_of(Some(i)),
+                conds,
+            });
+        }
     }
 
     /// Forget the gates that end before `i`.
@@ -1318,11 +1552,60 @@ impl Gradle<'_> {
             }
             // One that has no script need not be there.
             Cond::There(path) => self.named(of.runs, Some(path)).map(|_| true),
+            Cond::Some { around, from, cond } => self.some_holds((around, *from, cond), of),
             Cond::Has { of: which, plugin } => {
                 let p = self.asked(which, to, of)?;
                 self.has_plugin(p, plugin)
             }
         }
+    }
+
+    /// Whether `cond` holds for one of the projects of `around` that the row is
+    /// reached from.
+    fn some_holds(
+        &self,
+        (around, by, cond): (&Spread, From, &Cond),
+        of: Asked<'_>,
+    ) -> Option<bool> {
+        let root = &of.runs.root;
+        let bare = self.bare_of(root);
+        let all = self.projects.iter().filter(|q| q.root == *root);
+        let all = all.chain(bare.iter());
+        // It is asked for each row.
+        if self.projects.len() + bare.len() > MAX_AROUND {
+            return None;
+        }
+        let row = match by {
+            From::Any => None,
+            From::Above(itself) => Some((of.row?, itself)),
+        };
+        let mut out = Some(false);
+        for q in all {
+            step(1);
+            if let Some((p, itself)) = row {
+                if p.placed != Placed::Known || q.placed != Placed::Known {
+                    out = None;
+                    continue;
+                }
+                if !super::is_in(&p.path, &q.path, itself) {
+                    continue;
+                }
+            }
+            if self.excluded(of.runs, q, around).is_some() {
+                continue;
+            }
+            let of = Asked {
+                row: Some(q),
+                runs: of.runs,
+            };
+            let sure = !self.may_exclude(of.runs, q, around);
+            match self.cond_holds(cond, std::slice::from_ref(around), of) {
+                Some(true) if sure => return Some(true),
+                Some(false) => {}
+                _ => out = None,
+            }
+        }
+        out
     }
 
     /// The one of `which` that the row is of.
@@ -1370,9 +1653,9 @@ impl Gradle<'_> {
     }
 
     /// Whether the project `p` has the plugin `id`.
-    fn has_plugin(&self, p: &Project, id: &str) -> Option<bool> {
+    pub(super) fn has_plugin(&self, p: &Project, id: &str) -> Option<bool> {
         self.opaque.as_ref()?;
-        let key = (p.script, id.to_string());
+        let key = (p.root.clone(), p.path.clone(), p.script, id.to_string());
         if let Some(had) = self.has.borrow().get(&key) {
             return *had;
         }
@@ -1386,10 +1669,12 @@ impl Gradle<'_> {
     fn look_for(&self, p: &Project, id: &str) -> Option<bool> {
         let mut all = true;
         let is = |found: &str| found == id || brings(found).is_some_and(|b| b.contains(&id));
-        let scripts = std::iter::once(p.script).chain(p.conventions.iter().copied());
-        for s in scripts {
+        if self.runs_for(p).over {
+            return None;
+        }
+        let own = self.scripts_for(p).into_iter();
+        for (_, s, sure) in own.filter(|(from, ..)| super::runs::is_same(from, p)) {
             let f = self.scripts.get(s).map(|s| &s.facts)?;
-            let sure = !p.maybe.contains(&s);
             for u in &f.uses {
                 step(1);
                 if !matches!(u.on, On::Own) {
@@ -1416,10 +1701,8 @@ impl Gradle<'_> {
             }
         }
         // What the scripts of others give it.
-        for &(q, s) in self.appliers.get(&p.root).into_iter().flatten() {
-            let (Some(from), Some(f)) =
-                (self.projects.get(q), self.scripts.get(s).map(|s| &s.facts))
-            else {
+        for (from, s, always) in self.scripts_for(p) {
+            let Some(f) = self.scripts.get(s).map(|s| &s.facts) else {
                 continue;
             };
             for u in &f.uses {
@@ -1444,7 +1727,7 @@ impl Gradle<'_> {
                 if runs == Some(false) {
                     continue;
                 }
-                let sure = runs == Some(true) && !self.may_exclude(from, p, &sp);
+                let sure = always && runs == Some(true) && !self.may_exclude(from, p, &sp);
                 match self.plugin_id(from, &u.named) {
                     Some(found) => {
                         if is(&found) && sure {
@@ -1462,8 +1745,38 @@ impl Gradle<'_> {
         (all && read && !opaque).then_some(false)
     }
 
+    /// Whether `p` has a plugin that makes a publication by itself, or can have
+    /// one of the code of the build, when that makes some.
+    pub(super) fn publishes_itself(&self, p: &Project) -> bool {
+        let builds = [None, Some(p.root.clone())];
+        let code = builds.iter().any(|b| self.code_publishes.contains(b));
+        let mut all = self.scripts_for(p).into_iter();
+        all.any(|(from, s, _)| {
+            let uses = self.scripts.get(s).map(|s| s.facts.uses.as_slice());
+            let at = self.itself.get(&s).map_or(&[][..], Vec::as_slice);
+            at.len() >= MAX_ITSELF
+                || at.iter().any(|&n| {
+                    step(1);
+                    let Some(u) = uses.and_then(|all| all.get(n)) else {
+                        return false;
+                    };
+                    let for_it = match &u.on {
+                        On::Own => super::runs::is_same(from, p),
+                        On::Spread(sp) => self.excluded(from, p, sp).is_none(),
+                        On::Project(path) => {
+                            let one = Spread::one(path.clone());
+                            self.excluded(from, p, &one).is_none()
+                        }
+                        On::Others => true,
+                    };
+                    let id = self.plugin_id(from, &u.named);
+                    for_it && (code || id.as_deref().is_some_and(by_itself))
+                })
+        })
+    }
+
     /// The id of the plugin that the script of `p` names.
-    fn plugin_id(&self, p: &Project, named: &Named) -> Option<String> {
+    pub(super) fn plugin_id(&self, p: &Project, named: &Named) -> Option<String> {
         match named {
             Named::Id(id) => Some(id.clone()),
             Named::Alias(catalog, alias) => {
@@ -1485,9 +1798,14 @@ impl Gradle<'_> {
             }
         }
         let mut declares: HashSet<String> = HashSet::new();
-        let mut appliers: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-        for (q, p) in self.projects.iter().enumerate() {
-            for s in std::iter::once(p.script).chain(p.conventions.iter().copied()) {
+        let mut marking: HashSet<String> = HashSet::new();
+        let mut itself: HashMap<usize, Vec<usize>> = HashMap::new();
+        // Each script is looked at once for each build.
+        let mut seen: HashSet<(&str, usize)> = HashSet::new();
+        for p in &self.projects {
+            let own = p.conventions.iter().copied().chain([p.script]);
+            let mut all: Vec<usize> = own.filter(|&s| seen.insert((&p.root, s))).collect();
+            while let Some(s) = all.pop() {
                 step(1);
                 let Some(f) = self.scripts.get(s).map(|s| &s.facts) else {
                     continue;
@@ -1499,19 +1817,32 @@ impl Gradle<'_> {
                         brings(&id).is_some() || self.conventions.contains_key(&id)
                     })
                 };
-                if !f.apply_from.is_empty() || !f.uses.iter().all(known) {
+                let next = self.places.froms.get(s).into_iter().flatten();
+                let here = next.clone().all(Option::is_some) && !f.by_value;
+                if !here || !f.uses.iter().all(known) {
                     opaque.insert(p.root.clone());
+                }
+                let ids = |u: &Applied| self.plugin_id(p, &u.named);
+                let marks = |u: &Applied| ids(u).is_some_and(|id| MARKS.contains(&&*id));
+                if f.uses.iter().any(marks) {
+                    marking.insert(p.root.clone());
+                }
+                let all_uses = f.uses.iter().enumerate();
+                let asked =
+                    all_uses.filter(|(_, u)| ids(u).is_none_or(|id| by_itself(&id)) || !known(u));
+                let asked: Vec<usize> = asked.map(|(n, _)| n).take(MAX_ITSELF).collect();
+                if !asked.is_empty() {
+                    itself.entry(s).or_insert(asked);
                 }
                 if !f.pubs.is_empty() {
                     declares.insert(p.root.clone());
                 }
-                if f.uses.iter().any(|u| !matches!(u.on, On::Own)) {
-                    appliers.entry(p.root.clone()).or_default().push((q, s));
-                }
+                all.extend(next.flatten().filter(|s| seen.insert((&p.root, **s))));
             }
         }
-        self.appliers = appliers;
         self.declares = declares;
+        self.itself = itself;
+        self.marks = marking;
         self.opaque = Some(opaque);
     }
 }

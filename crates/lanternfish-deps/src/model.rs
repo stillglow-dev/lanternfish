@@ -966,6 +966,12 @@ pub mod publish_unknown {
     pub fn by_condition(path: &str) -> String {
         format!("{PREFIX}a condition decides it for {path}")
     }
+
+    /// The same where the project has a plugin that publishes, and nothing that
+    /// is read says what.
+    pub fn undeclared(path: &str) -> String {
+        format!("{PREFIX}no script that is read declares a publication of {path}")
+    }
 }
 
 /// A note about a file the graph could not fully understand.

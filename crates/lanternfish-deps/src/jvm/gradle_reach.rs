@@ -401,6 +401,16 @@ const MAX_ARGS: usize = 512;
 /// `kotlin`: `x.apply { ... }` is a function of the language there, unless `x`
 /// is a project.
 fn applies(toks: &[Tok], m: &[usize], kotlin: bool) -> Vec<(u32, Target)> {
+    let all = applied_scripts(toks, m, kotlin).into_iter();
+    all.map(|(_, line, target)| (line, target)).collect()
+}
+
+/// The same with the place of the word `apply` of each.
+pub(super) fn applied_scripts(
+    toks: &[Tok],
+    m: &[usize],
+    kotlin: bool,
+) -> Vec<(usize, u32, Target)> {
     let mut out = Vec::new();
     for (i, t) in toks.iter().enumerate().filter(|(_, t)| t.is_id("apply")) {
         let Some(next) = toks.get(i + 1) else { break };
@@ -434,7 +444,7 @@ fn applies(toks: &[Tok], m: &[usize], kotlin: bool) -> Vec<(u32, Target)> {
         else {
             // Too long to look at in full: it can hold one.
             if long {
-                out.push((t.line, Target::Unknown));
+                out.push((i, t.line, Target::Unknown));
             }
             continue;
         };
@@ -460,7 +470,7 @@ fn applies(toks: &[Tok], m: &[usize], kotlin: bool) -> Vec<(u32, Target)> {
             false
         });
         let expr = expr.get(..end.unwrap_or(expr.len())).unwrap_or(&[]);
-        out.push((t.line, target(expr)));
+        out.push((i, t.line, target(expr)));
     }
     out
 }
@@ -716,7 +726,7 @@ pub(super) fn of_script(toks: &[Tok], m: &[usize], kotlin: bool, of: rule::Of<'_
 }
 
 /// `apply(options)`: a map that can name a plugin or a script.
-fn applies_a_value(toks: &[Tok], m: &[usize]) -> Vec<(u32, Target)> {
+pub(super) fn applies_a_value(toks: &[Tok], m: &[usize]) -> Vec<(u32, Target)> {
     let mut out = Vec::new();
     for (i, t) in toks.iter().enumerate().filter(|(_, t)| t.is_id("apply")) {
         step(1);
@@ -826,6 +836,10 @@ pub(super) struct Source {
     pub(super) catalogs: bool,
     /// It can move the projects of a build to other folders.
     pub(super) moves: bool,
+    /// It makes publications for Maven.
+    pub(super) publishes: bool,
+    /// It gives a project the group of the root project.
+    pub(super) hands_group: bool,
 }
 
 /// What a source file defines.
@@ -840,6 +854,35 @@ pub(super) struct Definition {
     pub(super) adds: bool,
     pub(super) plugins: Vec<Named>,
     pub(super) words: HashSet<String>,
+}
+
+/// Whether the code gives a project the group of the root project:
+/// `project.group = rootProject.group`, `setGroup(...)`, or by the name of the
+/// property: `project.setProperty("group", ...)`.
+fn hands_group(toks: &[Tok], m: &[usize]) -> bool {
+    let v = rule::View {
+        toks,
+        m,
+        kotlin: false,
+    };
+    let is_root = |t: &Tok| t.is_id("rootProject") || t.is_id("getRootProject");
+    let any = |test: &dyn Fn(&Tok) -> bool| toks.iter().any(test);
+    step(toks.len());
+    if !any(&is_root) {
+        return false;
+    }
+    let named = |t: &Tok| t.kind == Kind::Str && t.text == "group";
+    if any(&named) && any(&|t| t.is_id("setProperty")) {
+        return true;
+    }
+    toks.iter().enumerate().any(|(i, t)| {
+        let sets = t.is_id("group") && v.p(i + 1, '=') && !v.p(i + 2, '=');
+        if !(sets || t.is_id("setGroup") && v.p(i + 1, '(')) {
+            return false;
+        }
+        let value = super::gradle::command(toks, m, i + 1 + usize::from(sets), MAX_ARGS);
+        value.iter().any(is_root)
+    })
 }
 
 pub(super) fn of_source(src: &str, kotlin: bool, max_nesting: usize) -> Source {
@@ -887,6 +930,8 @@ pub(super) fn of_source(src: &str, kotlin: bool, max_nesting: usize) -> Source {
             false => adds(&toks, &m),
         },
         defines,
+        publishes: toks.iter().any(|t| t.is_id("MavenPublication")),
+        hands_group: hands_group(&toks, &m),
         catalogs: toks.iter().any(|t| {
             [
                 "VersionCatalogBuilder",

@@ -8,7 +8,7 @@ const M: &str = "apply plugin: 'maven-publish'\n";
 
 /// The publications by name, with the folder of the module: with `?` when it is
 /// not known whether it is one. Then the names that are noted as not known.
-fn of(files: &[(String, String)]) -> String {
+pub(super) fn of(files: &[(String, String)]) -> String {
     let out = read(files);
     let open = |m: &Module| {
         let mut all = out.diagnostics.iter();
@@ -50,7 +50,7 @@ fn groovy(root: &str, a: &str) -> String {
     ))
 }
 
-fn check(cases: &[(&str, &str, &str)]) {
+pub(super) fn check(cases: &[(&str, &str, &str)]) {
     let mut wrong = Vec::new();
     for (root, a, want) in cases {
         let of = groovy(root, a);
@@ -96,7 +96,7 @@ fn a_root_project_that_publishes_itself_is_found_or_noted() {
         (
             "if (name == 'x') { M;publishing { publications { m(MavenPublication) } } }",
             "",
-            "~g:r",
+            "",
         ),
         // Nothing says that it does.
         ("", "", "a/c=g:c a=g:a b=g:b"),
@@ -146,11 +146,8 @@ fn a_shared_block_names_the_publication_of_each_project() {
             "a/c=g:r-x a=g:r-x b=g:r-x",
         ),
         // The name of the publication, one that is not known, and a branch.
-        (
-            "artifactId = \"x-$name\"",
-            "a/c=g:c a=g:a b=g:b ~g:* ~g:* ~g:*",
-        ),
-        ("artifactId = name", "a/c=g:c a=g:a b=g:b ~g:* ~g:* ~g:*"),
+        ("artifactId = \"x-$name\"", "a/c=g:x-m a=g:x-m b=g:x-m"),
+        ("artifactId = name", "a/c=g:m a=g:m b=g:m"),
         (
             "artifactId = \"x-$y\"",
             "a/c=g:c a=g:a b=g:b ~g:* ~g:* ~g:*",
@@ -215,7 +212,7 @@ fn a_shared_block_names_the_publication_of_each_project() {
         (
             "",
             "M;publishing { publications { m(MavenPublication) { artifactId = 'x' }\n if (y) { m(MavenPublication) { artifactId = 'z' } } } }",
-            "a=g:a ~g:*",
+            "a=g:z ~g:*",
         ),
         // What the script of the project says comes last.
         (
@@ -233,7 +230,7 @@ fn a_shared_block_names_the_publication_of_each_project() {
         (
             "",
             "M;publishing { publications { m(MavenPublication)\n withType(MavenPublication) { artifactId = 'x' } } }",
-            "a=g:a ~g:*",
+            "a=g:x",
         ),
         (
             "",
@@ -267,12 +264,12 @@ fn a_shared_block_names_the_publication_of_each_project() {
         (
             "subprojects { M; }",
             "publishing { publications { m(MavenPublication) } }\nproject(':b') { dependencies { more() } }",
-            "a=g:a b=g:b",
+            "a=g:a b=g:b?",
         ),
         (
             "subprojects { M; }\napply plugin: 'y.z'",
             "publishing { publications { m(MavenPublication) } }",
-            "a/c=g:c a=g:a b=g:b",
+            "a/c=g:c? a=g:a b=g:b?",
         ),
         // A name of the archives.
         (
@@ -396,7 +393,7 @@ fn a_kotlin_script_declares_a_publication_in_the_same_way() {
         ("create<MavenPublication>(\"m\")", "a=g:a"),
         (
             "create<MavenPublication>(\"m\") { artifactId = \"$name-x\" }",
-            "a=g:a ~g:*",
+            "a=g:m-x",
         ),
         (
             "create<MavenPublication>(\"m\") { artifactId = \"${rootProject.name.lowercase()}-x\" }",
@@ -404,7 +401,7 @@ fn a_kotlin_script_declares_a_publication_in_the_same_way() {
         ),
         (
             "create<MavenPublication>(\"m\"); withType<MavenPublication>().configureEach { artifactId = \"x\" }",
-            "a=g:a ~g:*",
+            "a=g:x",
         ),
     ] {
         let root = format!(
@@ -458,8 +455,8 @@ fn a_plugin_that_reaches_no_project_with_a_script_counts_for_the_script() {
         super::publications::of(&files)
     };
     let all = "subprojects { M; }";
-    assert_eq!(of(all, false), ".=g:r");
-    assert_eq!(of(all, true), "b=g:b ~g:a ~g:c");
+    assert_eq!(of(all, false), ".=g:r?");
+    assert_eq!(of(all, true), "b=g:b? ~g:a ~g:c");
     // None of those with a script is one that the block is for, and the one that
     // it is for has no publication, as far as this is read.
     assert_eq!(of("project(':a') { M; }", true), "~g:a");

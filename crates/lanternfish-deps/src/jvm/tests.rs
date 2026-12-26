@@ -4,6 +4,7 @@
 use super::*;
 use crate::model::{BuildSystem, Confidence, ModuleRole, SnapshotId};
 
+mod applied;
 mod blocks;
 mod conditions;
 mod publications;
@@ -2087,10 +2088,10 @@ fn conditional_publishing_is_settled_by_the_settings_helper() {
     assert_eq!(
         names,
         [
-            "org.jf:jf-api",
-            "org.jf:jf-computed",
-            "org.jf:jf-engine",
-            "org.jf:jf-positional"
+            "jf:jf-api",
+            "jf:jf-computed",
+            "jf:jf-engine",
+            "jf:jf-positional"
         ]
     );
     for p in [":documentation", ":platform-tests"] {
@@ -2107,11 +2108,7 @@ fn conditional_publishing_is_settled_by_the_settings_helper() {
         );
     }
     // Unpublished projects keep their in-repo links.
-    let d = one(
-        &out,
-        "documentation/documentation.gradle.kts",
-        "org.jf:jf-api",
-    );
+    let d = one(&out, "documentation/documentation.gradle.kts", "jf:jf-api");
     assert!(matches!(d.target, Resolution::InternalResolved { .. }));
     assert_robust(&conditional_publishing_repo());
 }
@@ -2146,10 +2143,7 @@ fn unsettled_conditions_fall_back_to_the_project_name() {
         ),
     ]);
     let names: Vec<String> = pubs(&out).into_iter().map(|p| p.0).collect();
-    assert_eq!(
-        names,
-        ["io.c:direct-benchmarks", "io.c:lib", "io.c:lib-test"]
-    );
+    assert_eq!(names, ["c:direct-benchmarks", "c:lib", "c:lib-test"]);
     assert!(has_diag(
         &out,
         DiagCode::UnevaluatedExpression,
@@ -2339,13 +2333,9 @@ fn a_publication_that_a_filter_leaves_open_stays_and_says_so() {
             ("subprojects.filter { it.name != \"x\" }", both, none),
             ("subprojects.filter { it.name != \"a\" }", &both[1..], none),
             ("subprojects.filter { it.name in some }", both, both),
+            ("subprojects.filter { it.name !in q }", both, both),
             (
-                "subprojects.filter { it.name !in listOf(\"b\") }",
-                both,
-                both,
-            ),
-            (
-                "subprojects.filter { it.name != \"a\" && it.name !in listOf(\"b\") }",
+                "subprojects.filter { it.name != \"a\" && it.name !in q }",
                 &both[1..],
                 &both[1..],
             ),
@@ -2373,7 +2363,8 @@ fn own(of: &[&str]) -> Vec<String> {
 #[test]
 fn two_filters_that_publish_leave_out_what_both_leave_out_only() {
     let run = |one: &str, two: &str| -> Vec<String> {
-        let block = |over: &str| format!("configure({over}) {{ publishing {{ }} }}\n");
+        let make = "publications { create<MavenPublication>(\"m\") }";
+        let block = |over: &str| format!("configure({over}) {{ publishing {{ {make} }} }}\n");
         let root = format!(
             "allprojects {{ group = \"g\" }}\n{}{}",
             block(one),
@@ -2445,7 +2436,10 @@ fn a_publication_that_a_filter_leaves_open_is_not_exact() {
 
 /// How many declarations are noted as ones that a filter decides.
 fn by_filter(out: &ParseOutput) -> usize {
-    let of = |d: &&Diagnostic| d.message.contains("a filter of the projects decides it");
+    // A filter can be read as a condition.
+    let by = ["a filter of the projects", "a condition"];
+    let by = by.map(|by| format!("needs evaluation: {by} decides it"));
+    let of = |d: &&Diagnostic| by.iter().any(|by| d.message.contains(by.as_str()));
     out.diagnostics.iter().filter(of).count()
 }
 
@@ -2507,7 +2501,7 @@ fn a_row_that_a_filter_decides_is_not_certain() {
         ("subprojects.filter { it.name !in more }", (3, 1), (3, 1)),
         ("subprojects.filter { it.name !in sum }", (3, 1), (3, 1)),
         // The filter turned round.
-        ("subprojects.filter { it.name == \"x\" }", (3, 1), (3, 1)),
+        ("subprojects.filter { it.name == \"x\" }", (0, 0), (3, 1)),
         ("subprojects.filter { it.name in not }", (3, 1), (3, 1)),
         (
             "subprojects.filter { not.contains(it.name) }",
@@ -2526,7 +2520,7 @@ fn a_row_that_a_filter_decides_is_not_certain() {
             (3, 1),
             (3, 1),
         ),
-        ("subprojects.filter { it.path != \":x\" }", (3, 1), (3, 1)),
+        ("subprojects.filter { it.path != \":x\" }", (3, 0), (3, 1)),
         (
             "subprojects.filter { it.name != \"x\" }.filter { q }",
             (3, 1),
@@ -2615,7 +2609,26 @@ fn a_receiver_that_is_not_read_gives_no_project_a_certain_row() {
     };
     let any = ".?";
     for (head, want) in [
-        ("val x = subprojects.filter { q }\nconfigure(x)", any),
+        ("val x = subprojects.filter { q }\nconfigure(x)", "a? b?"),
+        (
+            "val x = subprojects.filter { it.name != \"a\" }\nconfigure(x)",
+            "b",
+        ),
+        (
+            "val x = subprojects.filter { it.name.endsWith(\"b\") }\nconfigure(x)",
+            "b",
+        ),
+        ("val x = listOf(project(\":a\"))\nconfigure(x)", "a"),
+        // One that is given twice, or is changed.
+        (
+            "var x = listOf(project(\":a\"))\nx = subprojects\nconfigure(x)",
+            any,
+        ),
+        (
+            "val x = listOf(project(\":a\"))\nx.add(y)\nconfigure(x)",
+            any,
+        ),
+        ("if (q) { x = subprojects }\nconfigure(x)", any),
         ("configure(listOf(project(\":a\")))", "a"),
         ("configure(project(\":a\"))", "a"),
         ("configure(rootProject)", "."),
@@ -2630,7 +2643,8 @@ fn a_receiver_that_is_not_read_gives_no_project_a_certain_row() {
         // An inner one that is read counts.
         ("configure(x) { subprojects", "a? b?"),
     ] {
-        let close = "}".repeat(head.matches(" { ").count() - usize::from(head.contains("{ q }")));
+        let own = usize::from(head.contains("filter {") || head.contains("if (q)"));
+        let close = "}".repeat(head.matches(" { ").count() - own);
         let root = format!("{head} {{ {DEP} }}{close}\n");
         assert_eq!(run(&root), want, "{root}");
     }

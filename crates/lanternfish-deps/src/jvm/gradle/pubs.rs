@@ -25,6 +25,21 @@ const MAX_PUBS: usize = 64;
 /// Most projects without a script that are looked at for them, in one build.
 const MAX_BARE: usize = 2_000;
 
+/// Most calls in a row behind a function that gives publications.
+const MAX_CHAIN: usize = 8;
+
+/// Whether what is in the block is of the same thing as what is around it.
+fn is_passed(b: &Block) -> bool {
+    const SAME: &[&str] = &["also", "each", "forEach", "let", "run"];
+    is_control(&b.name) || SAME.contains(&b.name.as_str())
+}
+
+/// Whether what is in `blocks` runs when the project is read.
+fn is_late(blocks: &[Block]) -> bool {
+    let late = ["afterEvaluate", "projectsEvaluated"];
+    blocks.iter().any(|b| late.contains(&b.name.as_str()))
+}
+
 /// One publication, or what changes others.
 #[derive(Debug, Clone)]
 pub(super) struct Declared {
@@ -43,8 +58,20 @@ pub(super) struct Declared {
     pub(super) group: Named,
     pub(super) artifact: Named,
     pub(super) version: Named,
-    /// It makes none, and gives a name to those that are there.
+    /// It makes none, and gives a name to those that are there: to the one with
+    /// its name, or to all.
     pub(super) changes: bool,
+    /// It runs when the project is read (`afterEvaluate`).
+    late: bool,
+    /// It is a name of the archives, and no publication.
+    archives: bool,
+}
+
+impl Declared {
+    fn says_nothing(&self) -> bool {
+        let set = [&self.group, &self.artifact, &self.version];
+        set.iter().all(|n| matches!(n, Named::Its))
+    }
 }
 
 /// A part of the name of a publication.
@@ -66,6 +93,8 @@ pub(super) struct Found {
     pub(super) group: Option<String>,
     /// It gives itself a group that is not known.
     pub(super) lost: bool,
+    /// Its group is one of two: a guess.
+    pub(super) doubt: bool,
     /// `None`: it is not known.
     pub(super) artifact: Option<String>,
     pub(super) version: Option<String>,
@@ -85,30 +114,67 @@ pub(super) struct Found {
 type Said<'g> = (&'g Project, usize, &'g Declared, bool);
 
 impl Found {
-    /// Take what a later block of the same publication says.
-    fn change(&mut self, new: Found) {
-        let both = self.sure && new.sure;
+    /// Take what a later block says of the same publication; `own`: the name of
+    /// the project, when it is known; `sure`: whether that block runs when there
+    /// is one.
+    fn change(&mut self, new: &Found, own: Option<&str>, makes: bool, sure: bool) {
+        // Of one that need not be there nothing counts for certain when the later
+        // block can make it.
+        let fresh = makes && !self.sure;
         if new.says {
-            self.guess = new.guess;
-            // One that need not run leaves the name open.
+            // A block that need not run leaves the name open: it is a guess.
             let same = self.artifact == new.artifact;
-            self.artifact = new.artifact.filter(|_| both || same);
+            self.guess = new.guess || !(sure || same);
+            self.artifact.clone_from(&new.artifact);
             (self.script, self.line) = (new.script, new.line);
-        } else if new.artifact.is_none() {
-            self.artifact = None;
+        } else if fresh && self.artifact.as_deref() != own {
+            self.guess = true;
         }
-        self.lost |= new.lost;
-        if new.group.is_some() && new.group != self.group {
-            if !both {
-                self.artifact = None;
-            }
-            self.group = new.group;
+        if new.lost || new.group.is_some() {
+            let same = !new.lost && !self.lost && new.group == self.group;
+            self.lost = new.lost;
+            self.doubt = !same && !sure || same && self.doubt;
+            self.group.clone_from(&new.group);
+        } else if fresh {
+            self.doubt |= self.group.is_some();
         }
-        self.version = new.version.or(self.version.take());
+        self.version = new.version.clone().or(self.version.take());
         self.says |= new.says;
-        self.sure |= new.sure;
+        self.sure |= sure && makes;
     }
 }
+
+/// What a script says of the publications that a project has.
+#[derive(Debug, Default)]
+pub(super) struct Has {
+    pub(super) all: Vec<Found>,
+    /// There are some whose condition does not hold for the project.
+    pub(super) held: bool,
+    /// There can be more of them.
+    pub(super) over: bool,
+}
+
+/// The functions that give publications which are there.
+const FINDS: &[&str] = &[
+    "all",
+    "configureEach",
+    "each",
+    "existing",
+    "findByName",
+    "forEach",
+    "getAt",
+    "getByName",
+    "getting",
+    "matching",
+    "named",
+    "withType",
+];
+
+/// Those of them that name one.
+const BY_NAME: &[&str] = &["existing", "findByName", "getAt", "getByName", "named"];
+
+/// Those that leave some out.
+const FILTERS: &[&str] = &["filter", "findAll", "matching"];
 
 impl Scanner<'_> {
     /// Keep the publication that the word `MavenPublication` at `i` is a part of.
@@ -141,32 +207,96 @@ impl Scanner<'_> {
         };
         let (called, line) = (called.text.clone(), called.line);
         // In a `publications` block, or behind that word.
-        let around = blocks.iter().rev().find(|b| !is_control(&b.name));
+        let around = blocks.iter().rev().find(|b| !is_passed(b));
         let named = word > 1 && p(word - 1, '.') && self.toks[word - 2].is_id("publications");
         if !(named || around.is_some_and(|b| b.name == "publications" || b.name == "container")) {
+            // One that is made in another way.
+            let makes = [
+                "create",
+                "creating",
+                "maybeCreate",
+                "register",
+                "registering",
+            ];
+            self.f.pubs_unread |= makes.contains(&called.as_str());
             return;
         }
-        const FINDS: &[&str] = &[
-            "all",
-            "configureEach",
-            "existing",
-            "findByName",
-            "getByName",
-            "getting",
-            "matching",
-            "named",
-            "withType",
-        ];
         let changes = FINDS.contains(&called.as_str());
         const MAKES: &[&str] = &["create", "maybeCreate", "register"];
-        let name = match MAKES.contains(&called.as_str()) {
-            true => self.toks.get(word..close).and_then(|all| {
-                let s = all.iter().find(|t| t.kind == Kind::Str)?;
-                super::plain_str(s)
-            }),
-            false => (!changes && !["creating", "registering"].contains(&called.as_str()))
-                .then(|| called.clone()),
+        let text = || {
+            let all = self.toks.get(word..close)?;
+            super::plain_str(all.iter().find(|t| t.kind == Kind::Str)?)
         };
+        // `val x by creating(MavenPublication::class) {`.
+        let by = || {
+            let name = word
+                .checked_sub(2)
+                .filter(|_| self.toks[word - 1].is_id("by"))?;
+            self.tok(name).map(|t| t.text.clone())
+        };
+        let name = match called.as_str() {
+            c if MAKES.contains(&c) || BY_NAME.contains(&c) => text(),
+            "creating" | "registering" | "getting" => by(),
+            _ => (!changes).then(|| called.clone()),
+        };
+        // One of those that are there, and it is not known which.
+        let some = name.is_none() && (BY_NAME.contains(&called.as_str()) || called == "getting");
+        self.declare(word, close + 1, line, (name, changes, some), blocks);
+    }
+
+    /// Keep what the block at `i` says of publications that are there without the
+    /// word `MavenPublication`: `publications { x { ... } }`, `all { ... }`.
+    pub(super) fn changed(&mut self, i: usize, blocks: &[Block]) {
+        let p = |k: usize, c: char| self.tok(k).is_some_and(|t| t.is_p(c));
+        let Some(word) = self.callee(i).filter(|&w| w < i) else {
+            return;
+        };
+        let head = self.toks.get(word..i).unwrap_or(&[]);
+        crate::work::step(head.len().min(super::MAX_HEAD_TOKS));
+        let of_type = |t: &super::Tok| t.is_id("MavenPublication") || t.is_id("IvyPublication");
+        if head.len() > super::MAX_HEAD_TOKS || head.iter().any(of_type) {
+            return;
+        }
+        let Some(called) = self.tok(word).filter(|t| t.kind == Kind::Ident) else {
+            return;
+        };
+        let (called, line) = (called.text.clone(), called.line);
+        let around = blocks.iter().rev().find(|b| !is_control(&b.name));
+        let member = word > 1 && p(word - 1, '.');
+        let named = member && self.toks[word - 2].is_id("publications");
+        let inside = !member && around.is_some_and(|b| b.name == "publications");
+        if !(named || inside) || is_control(&called) || called == "publications" {
+            return;
+        }
+        let finds = FINDS.contains(&called.as_str());
+        let name = match BY_NAME.contains(&called.as_str()) {
+            true => head
+                .iter()
+                .find(|t| t.kind == Kind::Str)
+                .and_then(super::plain_str),
+            false => (!finds).then(|| called.clone()),
+        };
+        // `x { ... }` is a function in Kotlin.
+        if !finds && (self.kotlin || word + 1 != i) {
+            self.f.pubs_unread |= inside;
+            return;
+        }
+        let some = name.is_none() && BY_NAME.contains(&called.as_str());
+        self.declare(word, i, line, (name, true, some), blocks);
+    }
+
+    /// Keep the publication that is made or changed by the word at `word`, whose
+    /// call ends before `open`. `what`: its name, whether it changes one that is
+    /// there, and whether it is not known which.
+    fn declare(
+        &mut self,
+        word: usize,
+        mut open: usize,
+        line: u32,
+        (name, changes, mut some): (Option<String>, bool, bool),
+        blocks: &[Block],
+    ) {
+        let p = |k: usize, c: char| self.tok(k).is_some_and(|t| t.is_p(c));
         let to = blocks.iter().enumerate().rev().find_map(|(k, b)| {
             let on = b.name == "publishing" || b.name == "publications";
             let word = self.callee(b.at).filter(|_| on)?;
@@ -183,24 +313,44 @@ impl Scanner<'_> {
                 Targets::These(all) => all,
                 _ => Vec::new(),
             },
-            conds: self.conds(i),
+            conds: self.conds(open.max(word + 1) - 1),
             group: Named::Its,
             artifact: Named::Its,
             version: Named::Its,
             changes,
+            late: is_late(blocks),
+            archives: false,
         };
-        // `withType<MavenPublication>().configureEach {`.
-        let mut open = close + 1;
-        for _ in 0..4 {
-            if p(open, '.') && self.tok(open + 1).is_some_and(|t| t.kind == Kind::Ident) {
-                open += 2;
+        // `withType<MavenPublication>().configureEach {`, `.matching { ... }.all {`.
+        for _ in 0..MAX_CHAIN {
+            let Some(next) = self
+                .tok(open + 1)
+                .filter(|t| p(open, '.') && t.kind == Kind::Ident)
+            else {
+                break;
+            };
+            let filter = FILTERS.contains(&next.text.as_str());
+            some |= filter;
+            open += 2;
+            for bracket in ['(', '{'] {
+                let close = self.m.get(open).copied().filter(|&c| c > open);
+                if p(open, bracket) && (bracket == '(' || filter) {
+                    open = close.map_or(open, |c| c.saturating_add(1));
+                }
             }
         }
         if p(open, '{') {
             self.names_in(open, &mut found);
         }
-        let set = [&found.group, &found.artifact];
-        if changes && set.iter().all(|n| matches!(n, Named::Its)) {
+        let parts = [&mut found.group, &mut found.artifact, &mut found.version];
+        for part in parts
+            .into_iter()
+            .filter(|n| some && !matches!(n, Named::Its))
+        {
+            *part = Named::Open;
+        }
+        // One that is named is there, whatever is said of it.
+        if found.says_nothing() && changes && found.name.is_none() {
             return;
         }
         match self.f.pubs.len() {
@@ -246,6 +396,8 @@ impl Scanner<'_> {
             },
             version: Named::Its,
             changes: true,
+            late: is_late(blocks),
+            archives: true,
         };
         match self.f.archives.len() {
             0..MAX_PUBS => self.f.archives.push(found),
@@ -261,6 +413,7 @@ impl Scanner<'_> {
             kotlin: self.kotlin,
         };
         let end = v.pair(open).unwrap_or(self.toks.len());
+        let mine = self.parameters(open).1;
         // The end of the branch, and of a block that is about something else.
         let (mut branch, mut other) = (0usize, 0usize);
         let mut k = open + 1;
@@ -280,7 +433,8 @@ impl Scanner<'_> {
                     false => other = close,
                 }
             } else if t.is_id("if") {
-                branch = branch.max(logical_end(self.toks, self.m, k, false));
+                let whole = super::cond::statement_end(&v, k);
+                branch = branch.max(whole.unwrap_or(end));
             }
             let set = match t.text.as_str() {
                 "artifactId" | "setArtifactId" => &mut found.artifact,
@@ -293,6 +447,7 @@ impl Scanner<'_> {
             };
             let first = match k.checked_sub(2).filter(|_| v.p(k - 1, '.')) {
                 Some(o) if v.id(o, "it") || v.id(o, "this") => o,
+                Some(o) if mine.is_some_and(|w| v.id(o, w)) => o,
                 Some(_) => {
                     k += 1;
                     continue;
@@ -327,31 +482,165 @@ impl Scanner<'_> {
 }
 
 impl Gradle<'_> {
-    /// The publications that scripts declare for `p`, and whether there are some
-    /// whose condition does not hold for it.
-    pub(super) fn found(&self, p: &Project) -> (Vec<Found>, bool) {
-        let (all, held, over) = self.declared(p, |f| &f.pubs);
-        let mut open = over;
+    /// The publications that scripts declare for `p`, and those that the plugin
+    /// for plugins makes.
+    pub(super) fn found(&self, p: &Project) -> Has {
+        let (mut all, held, over) = self.declared(p, |f| &f.pubs);
+        // What waits for the end of the project comes last.
+        all.sort_by_key(|(_, _, d, _)| d.late);
+        // A script of it makes some in a way that is not read.
+        let own = self.scripts_for(p).into_iter();
+        let mut own = own.filter(|(from, ..)| super::runs::is_same(from, p));
+        let unread = |s: usize| self.scripts.get(s).is_some_and(|s| s.facts.pubs_unread);
+        let mut more = own.any(|(_, s, _)| unread(s));
+        let own = Some(p.name.as_str()).filter(|_| p.named);
         let mut out: Vec<Found> = Vec::new();
-        for (from, s, d, sure) in all {
-            if d.changes {
-                open = true;
-                continue;
+        // What counts for each publication from there on.
+        let mut each: Vec<Found> = Vec::new();
+        let start = |mut new: Found, each: &[Found]| {
+            // Its own block runs after these.
+            let block = new.clone();
+            (new.says, new.lost, new.doubt) = (false, false, false);
+            (new.group, new.version) = (None, None);
+            (new.artifact, new.guess) = (Some(p.name.clone()), own.is_none());
+            for e in each {
+                new.change(e, own, false, e.sure);
             }
+            new.change(&block, own, false, true);
+            new
+        };
+        // One is there that nothing which is read makes.
+        let mut unsaid = false;
+        let of_plugin = self.of_plugin(p);
+        for (from, s, d, sure) in all {
             let new = self.named_of(p, from, s, d, sure);
+            // One of the plugin that is changed before the others are looked at.
+            let is = |f: &&Found| f.name.is_some() && f.name == new.name;
+            if d.changes
+                && let Some(one) = of_plugin.iter().find(is)
+                && !out.iter().any(|f| f.name == new.name)
+            {
+                out.push(start(one.clone(), &each));
+            }
             // The same one again: what the last block says counts.
             let same = |f: &&mut Found| f.name.is_some() && f.name == new.name;
-            match out.iter_mut().find(same) {
-                Some(have) => have.change(new),
-                None => out.push(new),
+            match (out.iter_mut().find(same), d.changes) {
+                (Some(have), changes) => {
+                    have.change(&new, own, !changes, new.sure);
+                    have.sure |= new.sure;
+                }
+                (None, false) => out.push(start(new, &each)),
+                // One that a plugin makes, or that is not read; there can be more.
+                (None, true) if new.name.is_some() && d.says_nothing() => unsaid = true,
+                (None, true) if new.name.is_some() => {
+                    let says = new.says;
+                    let mut new = start(new, &each);
+                    new.guess |= !says;
+                    out.push(new);
+                    more = true;
+                }
+                (None, true) => {
+                    for have in &mut out {
+                        have.change(&new, own, false, new.sure);
+                    }
+                    each.push(new);
+                }
             }
         }
-        if open {
-            for f in &mut out {
+        for new in of_plugin {
+            if !out.iter().any(|f| f.name == new.name) {
+                out.push(start(new, &each));
+            }
+        }
+        if more && !out.is_empty() && out.iter().all(|f| f.guess || f.artifact.as_deref() != own) {
+            let mut one = self.plain(p, None);
+            one.guess = true;
+            out.push(one);
+        }
+        for f in &mut out {
+            // Of a group that is not known the package can be any.
+            if over || f.lost {
                 f.artifact = None;
             }
         }
-        (out, held)
+        Has {
+            all: out,
+            held,
+            over: over || unsaid || more,
+        }
+    }
+
+    /// The publication `name` of `p` that says nothing of itself.
+    fn plain(&self, p: &Project, name: Option<String>) -> Found {
+        Found {
+            name,
+            group: None,
+            lost: false,
+            doubt: false,
+            artifact: Some(p.name.clone()),
+            version: None,
+            guess: !(p.named && p.placed == Placed::Known),
+            says: false,
+            sure: true,
+            script: p.script,
+            line: 1,
+        }
+    }
+
+    /// The publications that `java-gradle-plugin` makes for `p` when that has it
+    /// and is published: that of the project, and for each plugin one by the id
+    /// of that, which Gradle finds it by.
+    fn of_plugin(&self, p: &Project) -> Vec<Found> {
+        let publishes = ["maven-publish", "com.gradle.plugin-publish"];
+        let has = |id: &str| self.has_plugin(p, id);
+        if !self.marks.contains(&p.root) {
+            return Vec::new();
+        }
+        let any = |all: &[&str]| {
+            let all = all.iter().map(|id| has(id));
+            all.fold(Some(false), |a, b| match (a, b) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            })
+        };
+        let (Some(publishes), Some(makes)) = (any(&publishes), any(super::cond::MARKS)) else {
+            return Vec::new();
+        };
+        if !(publishes && makes) {
+            return Vec::new();
+        }
+        let scripts = self.scripts_for(p).into_iter();
+        let scripts = scripts.filter(|(from, ..)| super::runs::is_same(from, p));
+        let scripts = scripts.filter_map(|(_, s, sure)| Some((s, sure, self.scripts.get(s)?)));
+        let scripts: Vec<_> = scripts.collect();
+        if scripts.iter().any(|(.., sc)| sc.facts.no_markers) {
+            return Vec::new();
+        }
+        let one = |name: Option<String>| self.plain(p, name);
+        // A property names it for the plugins that read that.
+        let mut main = one(Some("pluginMaven".into()));
+        if let Some(name) = self.prop(p, &["POM_ARTIFACT_ID"], true) {
+            (main.artifact, main.says, main.guess) = (Some(name), true, false);
+        }
+        let mut out = vec![main];
+        for (s, sure, sc) in scripts {
+            for id in sc.facts.markers.iter().take(MAX_PUBS) {
+                step(1);
+                let id = self.plugin_id(p, id).filter(|id| !id.contains('$'));
+                out.push(Found {
+                    lost: id.is_none(),
+                    artifact: id.as_ref().map(|id| format!("{id}.gradle.plugin")),
+                    group: id,
+                    guess: false,
+                    says: true,
+                    sure,
+                    script: s,
+                    ..one(None)
+                });
+            }
+        }
+        out
     }
 
     /// What `of` has in the scripts that count for `p`, in the order in which
@@ -365,22 +654,19 @@ impl Gradle<'_> {
     ) -> (Vec<Said<'g>>, bool, bool) {
         let mut out = Vec::new();
         let (mut held, mut over) = (false, false);
-        let own = self.places.applies.get(p.script).into_iter().flatten();
-        let own = std::iter::once(p.script).chain(own.copied());
-        let own = own.chain(p.conventions.iter().copied());
-        let mut own: Vec<(&Project, usize)> = own.map(|s| (p, s)).collect();
-        // The convention scripts run before the rest of the script.
-        own.rotate_right(p.conventions.len());
-        let given = self.publishers.get(&p.root).into_iter().flatten();
-        let given = given.filter_map(|&(q, s)| Some((self.projects.get(q)?, s)));
-        let mut seen: HashSet<(usize, usize, usize)> = HashSet::new();
-        // A block for others runs before the scripts of these.
-        for (from, s) in given.chain(own) {
+        let runs = self.runs_for(p);
+        over |= runs.over;
+        held |= runs.held;
+        let mut seen: HashSet<(usize, usize, String)> = HashSet::new();
+        for r in &runs.all {
+            let (s, Some(from)) = (r.script, self.run_of(p, r)) else {
+                continue;
+            };
             let Some(f) = self.scripts.get(s).map(|s| &s.facts) else {
                 continue;
             };
             over |= f.pubs_over;
-            for (n, d) in of(f).iter().enumerate() {
+            for (n, d) in of(f).iter().enumerate().filter(|(_, d)| r.has(d.at)) {
                 step(1);
                 // Of more than these it is not known whose they are.
                 let left = self.looks.get();
@@ -388,8 +674,8 @@ impl Gradle<'_> {
                     return (Vec::new(), false, true);
                 }
                 self.looks.set(left - 1);
-                let own = std::ptr::eq(from, p);
-                let mut sure = !(d.for_unknown || own && p.maybe.contains(&s));
+                let own = r.is_own();
+                let mut sure = r.sure && !d.for_unknown;
                 if !d.to.is_empty() {
                     let hits = |sp: &&Spread| self.excluded(from, p, sp).is_none();
                     let mut hit = d.to.iter().filter(hits).peekable();
@@ -412,7 +698,7 @@ impl Gradle<'_> {
                     Some(true) => {}
                     None => sure = false,
                 }
-                if seen.insert((s, n, from.script)) {
+                if seen.insert((s, n, from.path.clone())) {
                     out.push((from, s, d, sure));
                 }
             }
@@ -448,8 +734,15 @@ impl Gradle<'_> {
                 Named::Open => None,
                 Named::Given(v, _) => {
                     // `name` alone is that of the publication.
-                    let plain = d.changes && !matches!(d.artifact, Named::Its) && d.name.is_none();
-                    let v = &self.with_names(of, v, plain)?;
+                    let own = match d.archives {
+                        true => of.filter(|p| p.named).map(|p| p.name.as_str()),
+                        false => d.name.as_deref(),
+                    };
+                    let is_own = matches!(v, Val::Ref(r) if r == "name") && !d.archives;
+                    if is_own {
+                        return own.map(|n| Some(n.to_string()));
+                    }
+                    let v = &self.with_names(of, v, own)?;
                     let (text, doubt) = self.with_doubt(|| match by_name(v) {
                         Some(true) => {
                             let own = self.resolve_val(of?, v).ok();
@@ -484,12 +777,12 @@ impl Gradle<'_> {
             name: d.name.clone(),
             says,
             lost: group.is_none(),
+            doubt: false,
             guess: own && !named || open.get(),
-            // Of a group that is not known the package can be any.
-            artifact: match (&group, artifact) {
-                (Some(_), Some(Some(a))) => Some(a),
-                (Some(_), Some(None)) => Some(p.name.clone()),
-                _ => None,
+            artifact: match artifact {
+                Some(Some(a)) => Some(a),
+                Some(None) => Some(p.name.clone()),
+                None => None,
             },
             group: group.flatten(),
             version: version.flatten(),
@@ -499,10 +792,9 @@ impl Gradle<'_> {
         }
     }
 
-    /// The value `v` with the names of the projects in it: `of`, which `name`
-    /// alone is too when it is `plain`, and the root. `None` when it has one that is
-    /// not known.
-    fn with_names(&self, of: Option<&Project>, v: &Val, plain: bool) -> Option<Val> {
+    /// The value `v` with the names of the projects in it: `of`, and the root;
+    /// `plain` is what `name` alone is. `None` when it has one that is not known.
+    fn with_names(&self, of: Option<&Project>, v: &Val, plain: Option<&str>) -> Option<Val> {
         let Val::Lit { text, interp: true } = v else {
             return Some(v.clone());
         };
@@ -529,18 +821,19 @@ impl Gradle<'_> {
             let bare = low.iter().find_map(|l| expr.trim().strip_suffix(l));
             let whose = match bare.unwrap_or(expr.trim()) {
                 "project.name" => Some(of),
-                "name" if plain => Some(of),
                 "rootProject.name" => Some(of.and_then(|p| self.root_project(&p.root))),
                 _ => None,
             };
-            match whose {
-                Some(p) => {
-                    let name = &p.filter(|p| p.named)?.name;
-                    match bare {
-                        Some(_) => out.push_str(&name.to_lowercase()),
-                        None => out.push_str(name),
-                    }
-                }
+            let name = match (whose, plain) {
+                (Some(p), _) => Some(p.filter(|p| p.named)?.name.as_str()),
+                (None, plain) if bare.unwrap_or(expr.trim()) == "name" => Some(plain?),
+                _ => None,
+            };
+            match name {
+                Some(name) => match bare {
+                    Some(_) => out.push_str(&name.to_lowercase()),
+                    None => out.push_str(name),
+                },
                 None if rest.starts_with('{') => out.push_str(&format!("${{{expr}}}")),
                 None => out.push_str(&format!("${expr}")),
             }
@@ -569,20 +862,30 @@ impl Gradle<'_> {
         }
     }
 
-    /// Whether `p`, which has a plugin that publishes, is known to publish nothing:
-    /// all of its build is read, some script there declares a publication, and
-    /// none is for `p`.
-    pub(super) fn has_none(&self, p: &Project) -> bool {
+    /// Whether `p`, for which no publication was found, is known to have none: all
+    /// of its build is read, and so is each block for publications of it. `held`:
+    /// one is read whose condition does not hold for it; then what the plugins do
+    /// that are not known does not count.
+    pub(super) fn has_none(&self, p: &Project, held: bool) -> bool {
         let read = |o: &HashSet<String>| !o.contains(&p.root);
-        let all = std::iter::once(p.script).chain(p.conventions.iter().copied());
-        let block = |s: usize| {
+        let unread = |s: usize| {
             let f = self.scripts.get(s).map(|s| &s.facts);
-            f.is_some_and(|f| f.publishing_block)
+            f.is_none_or(|f| f.pubs_unread || f.pubs_over)
         };
-        self.opaque.as_ref().is_some_and(read)
-            && !self.noted.contains(&p.script)
-            && !all.into_iter().any(block)
-            && self.declares.contains(&p.root)
+        let read = self.opaque.as_ref().is_some_and(read) && !self.noted.contains(&p.script);
+        let read = read && self.declares.contains(&p.root);
+        (held || read) && !self.scripts_for(p).iter().any(|(_, s, _)| unread(*s))
+    }
+
+    /// [`Self::bare`], kept for each build.
+    pub(super) fn bare_of(&self, root: &str) -> std::rc::Rc<Vec<Project>> {
+        if let Some(had) = self.bares.borrow().get(root) {
+            return std::rc::Rc::clone(had);
+        }
+        let all = std::rc::Rc::new(self.bare(root));
+        let kept = std::rc::Rc::clone(&all);
+        self.bares.borrow_mut().insert(root.to_string(), kept);
+        all
     }
 
     /// The projects of the build `root` that have no script here, when the

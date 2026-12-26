@@ -137,6 +137,137 @@ fn a_condition_on_a_project_gives_the_row_to_those_for_which_it_holds() {
     check(false, &cases);
 }
 
+/// `A` in the first branch, and `D` in the other one, however the lines are.
+#[test]
+fn an_else_on_the_same_line_has_the_other_condition() {
+    const A: &str = "dependencies { implementation 'g:a:1' }";
+    let of = |text: &str| {
+        let text = text.replace("A;", A).replace("D;", D);
+        let out = read(&build(false, "", &format!("subprojects {{ {text} }}"), ""));
+        let one = |name: &str| {
+            let rows = out
+                .dependencies
+                .iter()
+                .filter(|d| d.coordinate.name == name);
+            let rows = rows.map(|d| (out.modules[d.module.0 as usize].path.clone(), d.use_unknown));
+            let mut rows: Vec<String> = rows
+                .map(|(at, open)| format!("{at}{}", if open { "?" } else { "" }))
+                .collect();
+            rows.sort();
+            rows.join(" ")
+        };
+        assert!(!has_diag(
+            &out,
+            DiagCode::UnevaluatedExpression,
+            "holds for no project"
+        ));
+        format!("{} | {}", one("g:a"), one("g:v"))
+    };
+    for (text, want) in [
+        ("if (name == 'b') A; else D;", "b | a a/c"),
+        ("if (name == 'b') A;; else D;", "b | a a/c"),
+        ("if (name == 'b') A;\n else D;", "b | a a/c"),
+        ("if (name == 'b')\n A;\nelse\n D;", "b | a a/c"),
+        ("if (name == 'b') { A; } else D;", "b | a a/c"),
+        ("if (name == 'b') A; else { D; }", "b | a a/c"),
+        ("if (name == 'b') A; else if (name == 'a') D;", "b | a"),
+        (
+            "if (name == 'b') A; else if (name == 'a') println(1) else D;",
+            "b | a/c",
+        ),
+        ("if (name != 'b') if (name == 'a') A; else D;", "a | a/c"),
+        (
+            "if (name != 'b') if (name == 'a') A; else println(1) else D;",
+            "a | b",
+        ),
+        (
+            "if (name == 'b') println(1 ? 2 : 3) else if (path == ':a') A; else D;",
+            "a | a/c",
+        ),
+        ("if (x) A; else D;", "a/c? a? b? | a/c? a? b?"),
+        // What follows is not one of the branches.
+        ("if (name == 'b') A;\n D;", "b | a a/c b"),
+    ] {
+        assert_eq!(of(text), want, "{text}");
+    }
+    // The `else` of a value is its own.
+    let kotlin_of = |text: &str| kotlin(&text.replace("D;", KD));
+    for (text, want) in [
+        (
+            "subprojects { if (name == \"b\") println(if (x) 1 else 2) else D; }",
+            "a a/c",
+        ),
+        (
+            "subprojects { if (name == \"b\") y = if (x) 1 else 2 else D; }",
+            "a a/c",
+        ),
+        (
+            "subprojects { val y = if (x) 1 else 2; if (name == \"b\") D; else println(1) }",
+            "b",
+        ),
+    ] {
+        assert_eq!(kotlin_of(text), want, "{text}");
+    }
+}
+
+/// A block for projects in one for others runs when the condition around it
+/// holds for one of the projects that it is reached from.
+#[test]
+fn a_loop_in_a_loop_has_the_condition_of_the_outer_one() {
+    check(
+        false,
+        &[
+            ("if (project.name != 'a') subprojects { D }", "a a/c b"),
+            ("if (project.name == 'a') subprojects { D }", ""),
+            // From each of the others all are reached.
+            (
+                "subprojects { if (project.name != 'a') rootProject.subprojects { D } }",
+                "a a/c b",
+            ),
+            (
+                "subprojects { if (project.name == 'q') rootProject.subprojects { D } }",
+                "",
+            ),
+            (
+                "rootProject.subprojects { if (name != 'a') { rootProject.subprojects { D } } }",
+                "a a/c b",
+            ),
+            (
+                "subprojects.each { s -> if (s.name != 'a') { subprojects.each { t -> t.D } } }",
+                "a a/c b",
+            ),
+            (
+                "subprojects { if (name == 'b') { project(':a') { D } } }",
+                "a",
+            ),
+            // Those below, and itself.
+            (
+                "allprojects { if (name != 'r') allprojects { D } }",
+                "a a/c b",
+            ),
+            (
+                "allprojects { if (name == 'a') allprojects { D } }",
+                "a a/c",
+            ),
+            ("allprojects { if (name == 'a') subprojects { D } }", "a/c"),
+            ("subprojects { if (name != 'a') subprojects { D } }", ""),
+            // The inner one has conditions of its own.
+            (
+                "subprojects { if (name == 'b') { rootProject.subprojects { if (name == 'a') { D } } } }",
+                "a",
+            ),
+            (
+                "subprojects { if (x) { rootProject.subprojects { D } } }",
+                "a/c? a? b?",
+            ),
+            (
+                "subprojects { if (x || name == 'b') { rootProject.subprojects { D } } }",
+                "a a/c b",
+            ),
+        ],
+    );
+}
+
 #[test]
 fn a_condition_of_a_kotlin_script_is_read_in_the_same_way() {
     let cases = [
@@ -348,7 +479,7 @@ fn what_a_condition_that_is_not_read_decides_is_marked() {
         ),
         (
             "subprojects { if (name == 'b') { project(':a') { D } } }",
-            "a?",
+            "a",
         ),
         ("project(\":$x\") { if (name == 'b') { D } }", ".?"),
     ];
@@ -677,7 +808,7 @@ fn a_computed_project_does_not_leave_a_sure_row_with_the_root() {
             ("def f = { p -> p.D }\nf(project(':a'))", ""),
             ("def f = { it.D }\nsubprojects.each(f)", ""),
             ("ext.f = { D }", ""),
-            ("def all = [project(':a')]\nall.each { it.D }", ".?"),
+            ("def all = [project(':a')]\nall.each { it.D }", "a"),
             (
                 "def all = ['a'].collect { project(it) }\nall.each { it.D }",
                 ".?",
