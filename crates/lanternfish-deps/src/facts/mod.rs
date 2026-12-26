@@ -132,8 +132,9 @@ use crate::version::{Scheme, Version};
 /// only a Poetry installs that goes by the groups of the lockfile is not certain;
 /// and an entry from a URL, a repository or a path is there for what names it. 72
 /// was taken beside it. 75: where nothing names such a place the highest version
-/// is there, wherever it is from; and each entry of a list with a place in it
-/// counts under its own marker. 74 was taken beside it.
+/// is there, wherever it is from; each entry of a list with a place in it counts
+/// under its own marker; and a version that is open since the limit of steps was
+/// reached says so. 74 was taken beside it.
 pub const RESOLVER_VERSION: &str = "75";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.

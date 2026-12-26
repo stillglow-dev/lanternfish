@@ -812,14 +812,18 @@ const PERHAPS: &str = "or none";
 /// The same with what is before it.
 pub(crate) const OR_NONE: &str = "; or none";
 
+/// The same where the limit of steps was reached before it was found which
+/// version of Poetry installs it.
+const PAST_LIMIT: &str = "or none, limit of steps reached";
+
 /// Stand after the version of an entry that one version of Poetry, or of uv,
 /// installs and another one does not: the lockfile does not say which of them
 /// reads it.
 const BY_POETRY: &str = "Poetry version decides";
 const BY_UV: &str = "uv version decides";
 
-/// The reason of a version that is [`PERHAPS`] there, [`BY_POETRY`] or
-/// [`BY_UV`].
+/// The reason of a version that is [`PERHAPS`] or [`PAST_LIMIT`] there,
+/// [`BY_POETRY`] or [`BY_UV`].
 pub(crate) const NOT_SAID: &str = "locked_version_not_said";
 
 /// Why a locked version has no certain value.
@@ -832,7 +836,7 @@ pub(crate) fn locked_reason(version: &str) -> Option<&'static str> {
     if is(NOWHERE) {
         return Some(LEFT_OUT_BY_MARKER);
     }
-    [PERHAPS, BY_POETRY, BY_UV]
+    [PERHAPS, PAST_LIMIT, BY_POETRY, BY_UV]
         .into_iter()
         .any(is)
         .then_some(NOT_SAID)
@@ -4703,6 +4707,7 @@ fn emit_lock(
                     Certainty::Certain => locked_version.clone(),
                     Certainty::ByTool if lock.poetry => qualified(BY_POETRY),
                     Certainty::ByTool => qualified(BY_UV),
+                    Certainty::PastLimit => qualified(PAST_LIMIT),
                     Certainty::Open => match one_of.get(&(i, scope)) {
                         None => qualified(PERHAPS),
                         all => all.cloned(),
@@ -13099,7 +13104,8 @@ source = { registry = "https://pypi.org/simple" }
     }
 
     /// To choose the versions of a lockfile with groups again takes a limited number
-    /// of steps. Past these it is not said which Poetry installs a version.
+    /// of steps. Past these it is not said which Poetry installs a version, and the
+    /// row says why.
     #[test]
     fn choosing_the_versions_of_a_large_lockfile_again_is_limited() {
         let of = |n: usize| {
@@ -13144,7 +13150,10 @@ source = { registry = "https://pypi.org/simple" }
             all
         };
         assert_eq!(of(30), want(by));
-        assert_eq!(of(4000), want("z 2.0; or none"));
+        let limit = "z 2.0; or none, limit of steps reached";
+        assert_eq!(of(4000), want(limit));
+        assert_eq!(locked_reason(limit), Some(NOT_SAID));
+        assert_eq!(bare_version(limit), "z 2.0");
     }
 
     /// Of several entries of a package Poetry 1.8 goes from an extra by the names

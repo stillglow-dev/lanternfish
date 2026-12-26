@@ -142,6 +142,9 @@ pub(crate) enum Certainty {
     /// Another version may be there in its place, as the lockfile does not say
     /// which is.
     Open,
+    /// So it is since the limit of steps for choosing the versions again was
+    /// reached.
+    PastLimit,
     Certain,
 }
 
@@ -196,6 +199,9 @@ impl Use {
         let scopes: BTreeSet<Scope> = one.keys().chain(two.keys()).copied().collect();
         let how = |scope: Scope| match (one.get(&scope), two.get(&scope)) {
             (Some(one), Some(two)) if one == two => *one,
+            (Some(Certainty::PastLimit), _) | (_, Some(Certainty::PastLimit)) => {
+                Certainty::PastLimit
+            }
             (Some(Certainty::Open), None | Some(Certainty::Certain))
             | (None | Some(Certainty::Certain), Some(Certainty::Open)) => Certainty::Open,
             _ => Certainty::ByTool,
@@ -2302,7 +2308,7 @@ fn uses_of_poetry<'p>(
             let (left, all) = not_taken_again(search, &wanted, kind, certain, &mut again_chosen);
             let how_left = match all {
                 true => Certainty::ByTool,
-                false => Certainty::Open,
+                false => Certainty::PastLimit,
             };
             for i in left {
                 let all = scopes[i].iter_mut().filter(|(s, _)| of_kind(s));
@@ -2344,7 +2350,7 @@ mod tests {
     /// of them do it.
     #[test]
     fn what_versions_of_poetry_differ_in_is_not_certain() {
-        use Certainty::{ByTool, Certain, Open};
+        use Certainty::{ByTool, Certain, Open, PastLimit};
         let of = |all: &[(Scope, Certainty)]| Use::In(all.iter().copied().collect());
         let run = |how: Certainty| of(&[(Scope::Runtime, how)]);
         let project = |how: Certainty| of(&[(Scope::Compile, how)]);
@@ -2359,6 +2365,12 @@ mod tests {
             (run(Open), run(Certain), run(Open)),
             (run(ByTool), run(Certain), run(ByTool)),
             (run(ByTool), run(Open), run(ByTool)),
+            // That the limit was reached is said whatever the others do.
+            (run(PastLimit), run(PastLimit), run(PastLimit)),
+            (run(PastLimit), nowhere.clone(), run(PastLimit)),
+            (run(PastLimit), run(Certain), run(PastLimit)),
+            (run(PastLimit), run(Open), run(PastLimit)),
+            (run(PastLimit), run(ByTool), run(PastLimit)),
             // What the project asks for itself is there at run time.
             (run(Certain), project(Certain), project(Certain)),
             (project(Open), run(Certain), project(Open)),
