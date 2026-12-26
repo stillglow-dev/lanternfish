@@ -57,6 +57,7 @@
 # or a refused setup. Not part of the gate (it needs Docker for --try and
 # containers); its Docker-free self-test is ops/install/clean-machine-test.sh.
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 export LC_ALL=C
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 STEPS="$ROOT/ops/install/clean-machine-steps.sh"

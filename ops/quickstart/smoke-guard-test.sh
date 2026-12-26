@@ -11,6 +11,7 @@
 # removed (unless another project's, with its destroy event) or a tag that
 # was there before moved; no event stream.
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 export LC_ALL=C
 HERE="$(cd "$(dirname "$0")" && pwd -P)"
 GUARD="$HERE/smoke_guard.py"

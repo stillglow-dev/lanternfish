@@ -132,6 +132,7 @@
 # Network: localhost and the project's Docker network only, apart from the
 # image build itself (base image pull, cargo fetch, apt-get).
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 export LC_ALL=C
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"

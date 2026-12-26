@@ -19,6 +19,7 @@ fi
 bash -c 'yes | head -n 1 >/dev/null; [ "${PIPESTATUS[0]}" = 141 ]' 2>/dev/null ||
   { echo "${0##*/}: SIGPIPE is ignored, so would be every gate this test starts" >&2; exit 1; }
 set -uo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 
 # Under a git hook GIT_DIR is set, and this test would make its commits in
 # the caller's repository.
@@ -1139,6 +1140,31 @@ printf '/%s/someone/x\n' Users >p.txt && git add p.txt
 out="$(bash "$PATHS" 2>&1)"
 check "the path check finds a path" 1 $? "$out" "^p.txt:1:"
 git rm -q -f p.txt
+
+# ---- CDPATH of the caller's: `cd scripts` goes elsewhere, and says where
+git checkout -q -f main
+git checkout -q -b cdpath
+cp "$GATE" scripts/gate.sh
+git add . && git commit -q -m "the gate"
+mkdir -p "$TMP/elsewhere/scripts"
+for v in "$TMP/elsewhere" "$PWD" "."; do
+  out="$(CDPATH="$v" bash scripts/gate.sh --plan HEAD 2>&1)"
+  check "with CDPATH=${v#"$TMP/"} the gate still makes its plan" 0 $? "$out" "^gate: "
+  hasnt "... and knows itself as the commit's" "$out" "not the commit's"
+done
+git checkout -q -f main
+# The same in every script that asks a cd where it is.
+(
+  cd "$(dirname "$GATE")/.." || exit
+  git grep -lE '\$\(cd ' -- '*.sh' '*.sh.in' | while IFS= read -r f; do
+    awk '/CDPATH/ && !/^ *#/ { ok = 1 } /\$\(cd / && !ok { bad = 1 } END { exit !bad }' "$f" && echo "$f"
+    echo "$f" >>"$TMP/cd.seen"
+  done
+) >"$TMP/cd.bad"
+if [ ! -s "$TMP/cd.bad" ] && [ "$(grep -c . "$TMP/cd.seen")" -gt 20 ]; then echo "ok   no script of the repository goes by the caller's CDPATH"; else
+  echo "FAIL these use cd in a command substitution with the caller's CDPATH: $(cat "$TMP/cd.bad")"
+  FAILS=$((FAILS + 1))
+fi
 
 # ---- the real tree: every program the script and the nextest config name
 # exists, so a rename fails here with its reason, not inside nextest.

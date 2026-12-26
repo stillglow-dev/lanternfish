@@ -4,6 +4,7 @@
 # apt-get, make, the Rust tools and git's clone are stand-ins, and it all runs
 # in a throwaway directory.
 set -uo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 
 # Under a git hook GIT_DIR is set.
 # shellcheck disable=SC2046

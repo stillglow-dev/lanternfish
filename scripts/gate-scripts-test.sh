@@ -19,6 +19,7 @@ for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
 os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "$@"
 fi
 set -uo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 # The parts have nothing in common and mostly wait, so without an argument they
 # run side by side, each as a run of this script of its own (--part NAME), and
 # their output follows one after another.

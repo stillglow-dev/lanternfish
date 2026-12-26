@@ -19,6 +19,7 @@ fi
 bash -c 'yes | head -n 1 >/dev/null; [ "${PIPESTATUS[0]}" = 141 ]' 2>/dev/null ||
   { echo "${0##*/}: SIGPIPE is ignored, so would be every gate this test starts" >&2; exit 1; }
 set -eu
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 GATE="$(cd "$(dirname "$0")" && pwd)/gate.sh"
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars 2>/dev/null)

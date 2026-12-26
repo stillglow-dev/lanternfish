@@ -12,6 +12,7 @@ for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
 os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "$@"
 fi
 set -uo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 PARTS="clippy build run blocked quiet verbose progress exits clones times tools"
 PART="${2:-}"
 case "${1:-}" in

@@ -154,6 +154,7 @@ umask g-w,o-w
 unset $(git rev-parse --local-env-vars 2>/dev/null)
 # A replacement (git replace) would show another commit under the same id.
 export GIT_NO_REPLACE_OBJECTS=1
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/${BASH_SOURCE[0]##*/}"
 SELF_ID="$(git hash-object --no-filters "$SELF")" # now: the file may change while the gate runs
 

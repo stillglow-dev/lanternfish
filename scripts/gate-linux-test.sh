@@ -24,6 +24,7 @@ fi
 bash -c 'yes | head -n 1 >/dev/null; [ "${PIPESTATUS[0]}" = 141 ]' 2>/dev/null ||
   { echo "${0##*/}: SIGPIPE is ignored, so would be every gate this test starts" >&2; exit 1; }
 set -uo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 
 # Under a git hook GIT_DIR is set, and this test would make its commits in
 # the caller's repository.
