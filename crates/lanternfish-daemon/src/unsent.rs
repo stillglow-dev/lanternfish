@@ -48,7 +48,8 @@ pub const SEND_BUFFER: usize = 416 << 10;
 pub const WIDE_BYTES: usize = 128 << 20;
 
 /// How much of a reply the kernel took over before the connection may be
-/// wide: the client has read more than half of it by then.
+/// wide: the client's machine has more than half of it by then, whether the
+/// client itself has read that or not.
 const WIDE_AFTER: usize = 2 * SEND_BUFFER;
 
 /// The buffer of a wide connection where the kernel does not choose it.
@@ -121,34 +122,47 @@ fn set(s: &TcpStream, option: libc::c_int, to: usize) -> io::Result<()> {
 /// Bytes the kernel holds that `s` has to send or that its peer has not
 /// acknowledged. None after a reset. A system that cannot tell counts as
 /// none: the connection is closed as usual.
-#[allow(unsafe_code)]
 fn held(s: &TcpStream) -> usize {
     #[cfg(target_os = "linux")]
-    const WHAT: (libc::c_int, usize) = (libc::SO_MEMINFO, libc::SK_MEMINFO_WMEM_QUEUED as usize);
-    #[cfg(target_vendor = "apple")]
-    const WHAT: (libc::c_int, usize) = (libc::SO_NWRITE, 0);
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
     {
-        let mut v = [0u32; 16];
-        let mut len = size_of_val(&v) as libc::socklen_t;
-        // SAFETY: the descriptor is open while `s` lives; the kernel writes
-        // at most `len` bytes to `v`, which any bytes are valid for.
-        let r = unsafe {
-            libc::getsockopt(
-                s.as_raw_fd(),
-                libc::SOL_SOCKET,
-                WHAT.0,
-                v.as_mut_ptr().cast(),
-                &raw mut len,
-            )
-        };
-        if r == 0 { v[WHAT.1] as usize } else { 0 }
+        let v = option(s, libc::SOL_SOCKET, libc::SO_MEMINFO);
+        v.map_or(0, |v| v[libc::SK_MEMINFO_WMEM_QUEUED as usize] as usize)
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        // After a reset, macOS goes on giving the number of before. The
+        // first byte of the connection's data is its state, 0 when closed.
+        let state = option(s, libc::IPPROTO_TCP, libc::TCP_CONNECTION_INFO);
+        if state.is_none_or(|v| v[0].to_ne_bytes()[0] == 0) {
+            return 0;
+        }
+        option(s, libc::SOL_SOCKET, libc::SO_NWRITE).map_or(0, |v| v[0] as usize)
     }
     #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     {
         let _ = s;
         0
     }
+}
+
+/// The start of what the kernel answers for `name`; `None`: an error.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[allow(unsafe_code)]
+fn option(s: &TcpStream, level: libc::c_int, name: libc::c_int) -> Option<[u32; 16]> {
+    let mut v = [0u32; 16];
+    let mut len = size_of_val(&v) as libc::socklen_t;
+    // SAFETY: the descriptor is open while `s` lives; the kernel writes at
+    // most `len` bytes to `v`, which any bytes are valid for.
+    let r = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            level,
+            name,
+            v.as_mut_ptr().cast(),
+            &raw mut len,
+        )
+    };
+    (r == 0).then_some(v)
 }
 
 /// An accepted connection and its place among `max_connections`, which is
@@ -376,8 +390,8 @@ mod tests {
         }
     }
 
-    /// A client that reads gets a wide connection while there is a place,
-    /// until its next request; one that does not read gets none, and
+    /// A client that takes much gets a wide connection while there is a
+    /// place, until its next request; one that takes little gets none, and
     /// without a place the buffer stays small.
     #[tokio::test]
     async fn few_connections_are_wide_and_only_for_clients_that_read() {
@@ -430,9 +444,28 @@ mod tests {
         a_client.write_all(b"x").await.unwrap();
         a.read_exact(&mut one).await.unwrap();
         assert!(a.wide.is_none() && wide.available_permits() == 1);
+        // The client's side may take enough by now for the next reply to be
+        // wide too. Without a place it shows that the buffer is small again.
+        let _taken = wide.try_acquire().unwrap();
         let unread = fill(&mut a).await;
         let waits = waiting(&a, unread);
         assert!(waits <= SEND_BUFFER, "{waits}");
+    }
+
+    /// Nothing is held for a client that went away without reading.
+    #[tokio::test]
+    async fn a_reset_connection_holds_nothing() {
+        let (mut a, mut a_client, _listener) = pair(&Arc::new(Semaphore::new(0))).await;
+        fill(&mut a).await;
+        read(&mut a_client, 1).await;
+        let s = &a.open.as_ref().unwrap().0;
+        assert!(held(s) > 0);
+        drop(a_client);
+        let until = Instant::now() + Duration::from_secs(10);
+        while held(s) > 0 {
+            assert!(Instant::now() < until, "{} bytes", held(s));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// A wide connection that the server closes keeps its wide place until
