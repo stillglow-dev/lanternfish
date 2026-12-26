@@ -228,6 +228,57 @@ impl Target {
         Some((kind, version))
     }
 
+    /// Whether a project for it can use what is made for `other`, as NuGet has it
+    /// (`IsTargetFrameworkCompatible`). `None`: a form that is not read.
+    fn can_use(&self, other: &Target) -> Option<bool> {
+        let odd = |t: &Target| t.kind == Kind::Other || !(t.platform.is_empty() || t.core(5));
+        if odd(self) || odd(other) {
+            return None;
+        }
+        let standard = match (self.kind, self.version) {
+            (Kind::Core, (1, ..)) => (1, 6, 0),
+            (Kind::Core, (2, ..)) => (2, 0, 0),
+            (Kind::Core, _) => (2, 1, 0),
+            (Kind::Framework, (4, 6, 1..) | (4, 7.., _)) => (2, 0, 0),
+            (Kind::Framework, (4, 6, _)) => (1, 3, 0),
+            (Kind::Framework, (4, 5, 1..)) => (1, 2, 0),
+            (Kind::Framework, (4, 5, _)) => (1, 1, 0),
+            (Kind::Framework, _) => (0, 0, 0),
+            (_, version) => version,
+        };
+        let most = match self.kind == other.kind {
+            true => self.version,
+            false if other.kind == Kind::Standard => standard,
+            false => return Some(false),
+        };
+        if other.version > most {
+            return Some(false);
+        }
+        // `windows10.0.19041.0`: the name and the version of the platform.
+        let parts = |t: &Target| -> Option<(String, Vec<u32>)> {
+            let digit = t.platform.find(|c: char| c.is_ascii_digit());
+            let (name, version) = t.platform.split_at(digit.unwrap_or(t.platform.len()));
+            let numbers = version.split('.').filter(|p| !p.is_empty());
+            let numbers: Option<Vec<u32>> = numbers.map(|p| p.parse().ok()).collect();
+            let mut numbers = numbers.filter(|n| n.len() <= 4)?;
+            numbers.resize(4, 0);
+            Some((name.to_string(), numbers))
+        };
+        if other.platform.is_empty() {
+            return Some(true);
+        }
+        if self.platform.is_empty() {
+            return Some(false);
+        }
+        let ((mine, version), (its, least)) = (parts(self)?, parts(other)?);
+        match mine == its {
+            true => Some(version >= least),
+            // One of them can use what is made for another one.
+            false if mine == "maccatalyst" => None,
+            false => Some(false),
+        }
+    }
+
     fn core(&self, from: u32) -> bool {
         self.kind == Kind::Core && self.version.0 >= from
     }
@@ -279,6 +330,16 @@ impl Target {
             Kind::Other => false,
         }
     }
+}
+
+/// What `IsTargetFrameworkCompatible(name, other)` of MSBuild gives.
+pub(super) fn is_compatible(name: &str, other: &str) -> Option<bool> {
+    let of = |s: &str| Target::of(&s.to_ascii_lowercase());
+    // Before the project has one.
+    if name.is_empty() {
+        return (of(other).kind != Kind::Other).then_some(false);
+    }
+    of(name).can_use(&of(other))
 }
 
 /// The target frameworks of a project.
@@ -933,5 +994,108 @@ impl<'f> Eval<'f> {
     fn add_download(&mut self, name: &str, version: Vec<String>, sure: bool) {
         self.add_of_sdk(name, version, sure);
         self.tools.extend(self.package_refs.pop());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_compatible;
+
+    /// What `[MSBuild]::IsTargetFrameworkCompatible` of SDK 8.0 and 10.0 gives.
+    #[test]
+    fn a_framework_can_use_what_nuget_says() {
+        let all = [
+            "net10.0",
+            "net8.0",
+            "net5.0",
+            "netcoreapp3.1",
+            "netcoreapp3.0",
+            "netcoreapp2.1",
+            "netcoreapp2.0",
+            "netcoreapp1.0",
+            "netstandard2.1",
+            "netstandard2.0",
+            "netstandard1.6",
+            "netstandard1.3",
+            "netstandard1.2",
+            "netstandard1.1",
+            "netstandard1.0",
+            "net48",
+            "net472",
+            "net461",
+            "net46",
+            "net451",
+            "net45",
+            "net40",
+            "net20",
+        ];
+        // From each on, all that it can use.
+        for (name, want) in [
+            (
+                "net8.0",
+                "net8.0 net5.0 netcoreapp3.1 netcoreapp3.0 netcoreapp2.1 netcoreapp2.0 netcoreapp1.0 netstandard2.1 netstandard2.0 netstandard1.6 netstandard1.3 netstandard1.2 netstandard1.1 netstandard1.0",
+            ),
+            (
+                "NETCOREAPP2.1",
+                "netcoreapp2.1 netcoreapp2.0 netcoreapp1.0 netstandard2.0 netstandard1.6 netstandard1.3 netstandard1.2 netstandard1.1 netstandard1.0",
+            ),
+            (
+                "netcoreapp1.0",
+                "netcoreapp1.0 netstandard1.6 netstandard1.3 netstandard1.2 netstandard1.1 netstandard1.0",
+            ),
+            (
+                "netstandard2.0",
+                "netstandard2.0 netstandard1.6 netstandard1.3 netstandard1.2 netstandard1.1 netstandard1.0",
+            ),
+            (
+                "net472",
+                "netstandard2.0 netstandard1.6 netstandard1.3 netstandard1.2 netstandard1.1 netstandard1.0 net472 net461 net46 net451 net45 net40 net20",
+            ),
+            (
+                "net46",
+                "netstandard1.3 netstandard1.2 netstandard1.1 netstandard1.0 net46 net451 net45 net40 net20",
+            ),
+            (
+                "net451",
+                "netstandard1.2 netstandard1.1 netstandard1.0 net451 net45 net40 net20",
+            ),
+            ("net45", "netstandard1.1 netstandard1.0 net45 net40 net20"),
+            ("net40", "net40 net20"),
+            ("", ""),
+        ] {
+            let can = all
+                .iter()
+                .filter(|other| is_compatible(name, other) == Some(true));
+            let can: Vec<&str> = can.copied().collect();
+            assert_eq!(can.join(" "), want, "{name}");
+            assert!(all.iter().all(|other| is_compatible(name, other).is_some()));
+        }
+        for (name, other, want) in [
+            ("net8.0", "net8", Some(true)),
+            ("net8.0", "net8.0-windows", Some(false)),
+            ("net8.0-windows", "net8.0", Some(true)),
+            ("net8.0-windows", "net6.0-windows", Some(true)),
+            ("net8.0-windows", "net8.0-android", Some(false)),
+            ("net8.0-windows", "net8.0-windows7.0", Some(false)),
+            (
+                "net8.0-windows10.0.19041.0",
+                "net8.0-windows10.0.17763.0",
+                Some(true),
+            ),
+            (
+                "net8.0-windows10.0.17763.0",
+                "net8.0-windows10.0.19041.0",
+                Some(false),
+            ),
+            ("net5.0-windows", "netcoreapp3.1", Some(true)),
+            ("net8.0-maccatalyst", "net8.0-ios", None),
+            ("net8.0", "uap10.0", None),
+            ("uap10.0", "netstandard1.0", None),
+            ("net40-client", "net40", None),
+            ("", "foo", None),
+            ("net8.0 ", "net8.0", None),
+        ] {
+            assert_eq!(is_compatible(name, other), want, "{name} {other}");
+        }
     }
 }

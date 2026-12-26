@@ -3953,6 +3953,15 @@ struct Eval<'f> {
     /// too. A build for each of them has its name as the value of that,
     /// whatever a file says.
     inner: Option<Prop<'f>>,
+    /// The project gives `TargetFramework` a value, and is built for one alone:
+    /// before that it has none.
+    one_framework: bool,
+    /// Read it once more, with that.
+    again: bool,
+    /// A condition asked for it before it had one.
+    early: std::cell::Cell<bool>,
+    /// An import that was not followed came after its value.
+    framework_open: bool,
     /// The kinds of items with a version in an `ItemDefinitionGroup`.
     defaults: HashSet<String>,
     /// The file that is evaluated.
@@ -4554,6 +4563,9 @@ impl<'f> Eval<'f> {
                     Some(p) => Some(p.value.clone()),
                 };
             }
+            if name.eq_ignore_ascii_case("targetframework") {
+                return self.framework();
+            }
             cond_prop(&self.props, &cx.defined, self.blind, name)
         };
         let prop = |name: &str| value(name).filter(|v| cx.spend_text(v.len()));
@@ -4633,6 +4645,36 @@ impl<'f> Eval<'f> {
         }
     }
 
+    /// An import was not followed: see [`Self::blind`].
+    fn lose_sight(&mut self) {
+        self.blind = true;
+        self.framework_open = true;
+    }
+
+    /// The value of `TargetFramework` at this place, when the project is built for
+    /// one framework and it is known. A build for one of several has it from the
+    /// start, and what comes after an import that was not followed can be another
+    /// one.
+    fn framework(&self) -> Option<String> {
+        let blank = |p: &Prop<'_>| p.value.trim().is_empty() && p.alts.is_empty();
+        let several = self
+            .props
+            .get("targetframeworks")
+            .is_some_and(|p| !blank(p));
+        if self.inner.is_some() || several {
+            return None;
+        }
+        match self.props.get("targetframework") {
+            Some(p) if p.unresolved || p.uncertain || self.framework_open => None,
+            Some(p) => Some(p.value.clone()),
+            None if self.one_framework && !self.blind => Some(String::new()),
+            None => {
+                self.early.set(true);
+                None
+            }
+        }
+    }
+
     fn set_builtin(&mut self, name: &str, value: String) {
         self.props.insert(
             name.to_string(),
@@ -4678,6 +4720,9 @@ impl<'f> Eval<'f> {
         self.late |= self.finished && sdk_packages::counts_early(name);
         if varies(name) || values.iter().any(|v| v.len() > MAX_VALUE) {
             values = vec![format!("$({name})")];
+        }
+        if certain && name == "targetframework" {
+            self.framework_open = false;
         }
         if certain && values.len() == 1 {
             let value = values.remove(0);
@@ -4761,7 +4806,7 @@ impl<'f> Eval<'f> {
                         sure = false;
                     }
                     There::Away => {
-                        self.blind = true;
+                        self.lose_sight();
                         let code = DiagCode::UnevaluatedExpression;
                         out.info(project.at(None), code, not_in_full::IMPORT);
                     }
@@ -4773,7 +4818,7 @@ impl<'f> Eval<'f> {
             found.extend(here.files);
             sure &= here.sure;
             if let Some(gap) = here.gap {
-                self.blind = true;
+                self.lose_sight();
                 out.info(at.clone(), DiagCode::UnevaluatedExpression, gap.msg);
             }
         }
@@ -5006,7 +5051,7 @@ impl<'f> Eval<'f> {
             There::File(p) => self.eval_file(cx, &p, 1, unsure, groups, out),
             There::OtherCase(p) => self.eval_file(cx, &p, 1, true, groups, out),
             There::Away => {
-                self.blind = true;
+                self.lose_sight();
                 let code = DiagCode::UnevaluatedExpression;
                 out.info(f.at(None), code, not_in_full::IMPORT);
             }
@@ -5117,7 +5162,7 @@ impl<'f> Eval<'f> {
         out: &mut Out<'_>,
     ) {
         let Some((f, doc)) = cx.docs.get(path) else {
-            self.blind = true;
+            self.lose_sight();
             out.carry(path, true);
             return;
         };
@@ -5131,7 +5176,7 @@ impl<'f> Eval<'f> {
         // After one that may have applied, this one may be left out.
         let unsure = unsure || last.times > 1;
         if last.times > MAX_VISITS {
-            self.blind = true;
+            self.lose_sight();
             out.info(
                 f.at(None),
                 DiagCode::UnevaluatedExpression,
@@ -5278,7 +5323,7 @@ impl<'f> Eval<'f> {
                     match toolset_file(proj, sdk) {
                         Some(_) if sdk.is_some() && self.form != Form::Imports => {
                             // The shared files were read before all others.
-                            self.blind = true;
+                            self.lose_sight();
                             let code = DiagCode::UnevaluatedExpression;
                             out.info(f.at(Some(child.line)), code, not_in_full::IMPORT);
                         }
@@ -5344,7 +5389,9 @@ impl<'f> Eval<'f> {
                         true if asks && gap.msg.ends_with(OUTSIDE) => continue,
                         true => not_in_full::IMPORT.into(),
                     };
-                    self.blind |= !is_toolset(proj) && gap.open;
+                    if !is_toolset(proj) && gap.open {
+                        self.lose_sight();
+                    }
                     out.info(f.at(Some(child.line)), DiagCode::UnevaluatedExpression, msg);
                 }
                 "itemdefinitiongroup" => {
@@ -5506,7 +5553,9 @@ impl<'f> Eval<'f> {
         }
         // Its files are in the package. They can set any property, and add
         // packages.
-        self.blind |= !shipped;
+        if !shipped {
+            self.lose_sight();
+        }
         if name.eq_ignore_ascii_case("MSTest.Sdk") {
             let version = version.map(|v| interp_all(v, &self.props).0);
             self.mstest = Some((version.unwrap_or_default(), !conditional));
@@ -5750,7 +5799,7 @@ impl<'f> Eval<'f> {
         }
         found.sort_by(|a, b| (&a.0.path, a.1).cmp(&(&b.0.path, b.1)));
         for (file, line) in found {
-            self.blind = true;
+            self.lose_sight();
             let code = DiagCode::UnevaluatedExpression;
             out.info(file.at(Some(line)), code, not_in_full::IMPORT);
         }
@@ -6283,6 +6332,7 @@ fn evaluate<'f>(
     cx: &NetCx<'f>,
     f: &'f SourceFile,
     inner: Option<Prop<'f>>,
+    one_framework: bool,
     out: &mut Out<'_>,
 ) -> Eval<'f> {
     let dir = dirname(&f.path);
@@ -6300,12 +6350,13 @@ fn evaluate<'f>(
             .map(|(_, d)| sdk_packages::Sdks::of(d))
             .unwrap_or_default(),
         inner,
+        one_framework,
         ..Eval::default()
     };
     // MSBuild takes the nearest one for each command line.
     let options = ups(dir).find_map(|d| cx.options.get(d));
     if options.is_some_and(|sets| *sets) {
-        ev.blind = true;
+        ev.lose_sight();
         let code = DiagCode::UnevaluatedExpression;
         out.info(f.at(None), code, not_in_full::OPTIONS);
     }
@@ -6348,6 +6399,15 @@ fn evaluate<'f>(
         ev.inner = Some(all.clone());
         return ev;
     }
+    // Once more, now that it is known to have one.
+    let given = |n: &str| ev.props.get(n).filter(|p| p.file.is_some());
+    ev.again = ev.early.get()
+        && !one_framework
+        && given("targetframework").is_some()
+        && given("targetframeworks").is_none();
+    if ev.again {
+        return ev;
+    }
     ev.note_hooks(out);
     ev.items(cx, &groups);
     ev.settle(false);
@@ -6360,15 +6420,18 @@ fn evaluate<'f>(
 fn eval_project<'f>(cx: &NetCx<'f>, f: &'f SourceFile, out: &mut Out<'_>) -> ProjDraft<'f> {
     let stem = stem_of(&f.path);
     let notes = out.o.diagnostics.len();
-    let mut ev = evaluate(cx, f, None, out);
+    let mut ev = evaluate(cx, f, None, false, out);
     if let Some(all) = ev.inner.take() {
         out.undo_notes(notes);
-        ev = evaluate(cx, f, Some(all), out);
+        ev = evaluate(cx, f, Some(all), false, out);
+    } else if ev.again {
+        out.undo_notes(notes);
+        ev = evaluate(cx, f, None, true, out);
     }
     let cut = !cx.spend(0);
     if cut {
         // What was not evaluated can change all of it.
-        ev.blind = true;
+        ev.lose_sight();
         ev.open_all();
         out.info(
             f.at(None),
@@ -7209,6 +7272,28 @@ mod msbuild_cond {
         known.then(|| if holds { "True" } else { "False" }.to_string())
     }
 
+    /// `[MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net6.0')`.
+    fn compatible(expr: &str, prop: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        let (class, call) = expr.split_once("::")?;
+        let (method, args) = call.trim().strip_suffix(')')?.split_once('(')?;
+        let is = |s: &str, name: &str| s.trim().eq_ignore_ascii_case(name);
+        if !is(class, "[MSBuild]") || !is(method, "IsTargetFrameworkCompatible") {
+            return None;
+        }
+        let value = |a: &&str| {
+            let a = a.trim();
+            let quoted = |q: char| a.strip_prefix(q)?.strip_suffix(q);
+            let text = ['\'', '"', '`'].into_iter().find_map(quoted);
+            // A bare one is a property.
+            let text = text.or_else(|| Some(a).filter(|a| a.starts_with("$(")))?;
+            subst(text, prop)
+        };
+        let args: Option<Vec<String>> = super::split_args(args)?.iter().map(value).collect();
+        let [target, other] = <[String; 2]>::try_from(args?).ok()?;
+        let holds = super::sdk_packages::is_compatible(&target, &other)?;
+        Some(if holds { "True" } else { "False" }.to_string())
+    }
+
     /// Substitute `$(Name)` in `s`; `None` if anything is not understood or
     /// the property is undecided.
     fn subst(s: &str, prop: &dyn Fn(&str) -> Option<String>) -> Option<String> {
@@ -7227,7 +7312,7 @@ mod msbuild_cond {
             }
             out.push_str(&match is_name(name) {
                 true => prop(name)?,
-                false => member(name, prop)?,
+                false => member(name, prop).or_else(|| compatible(name, prop))?,
             });
             rest = &after[end + 1..];
         }
@@ -10123,17 +10208,16 @@ n = "2"
         assert_eq!(g.provenance.path, "src/Gen/Gen.csproj");
         assert_eq!(g.provenance.line, Some(3));
 
-        // One row per PackageReference: each TFM condition keeps its citation.
+        // Of two references with a condition, the one for its framework.
         let nj: Vec<_> = dep(&o, Ecosystem::Nuget, "Newtonsoft.Json");
-        assert_eq!(nj.len(), 2, "one row per reference: {nj:#?}");
+        assert_eq!(nj.len(), 1, "that of its framework: {nj:#?}");
         for d in &nj {
             assert_eq!(d.source, DepSource::CentralPackage);
-            // Not every build has the row.
-            assert_eq!(d.constraint, Some(constraint("13.0.4", false)));
+            assert_eq!(d.constraint, Some(constraint("13.0.4", true)));
             assert_eq!(d.provenance.path, "src/Lib/Lib.csproj");
         }
         let lines: Vec<_> = nj.iter().map(|d| d.provenance.line).collect();
-        assert_eq!(lines, [Some(7), Some(8)]);
+        assert_eq!(lines, [Some(7)]);
         assert!(dep(&o, Ecosystem::Nuget, "Commented.Out").is_empty());
         let ex = one(&o, Ecosystem::Nuget, "explicit.pkg", DepSource::Declared);
         assert_eq!(ex.constraint, Some(constraint("[1.0,2.0)", true)));
@@ -12065,6 +12149,129 @@ n = "2"
                 ("Directory.Packages.props", "<Project/>"),
             ];
             assert_eq!(marked(&files, "A.csproj"), want, "{body}");
+        }
+    }
+
+    /// A condition on the framework of a project that is built for one: read where
+    /// MSBuild has given it its value, and marked where an import that is not
+    /// followed can give it another one. What is wanted is what SDK 8.0 and 10.0
+    /// have.
+    #[test]
+    fn a_condition_on_the_one_framework_of_a_project_is_read_at_its_place() {
+        const EIGHT: &str = "'$(TargetFramework)' == 'net8.0'";
+        const SET: &str =
+            "<PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>";
+        const LOST: &str = "<Import Project=\"$(Gone)/x.props\"/>";
+        let item = |c: &str| {
+            format!(
+                "<ItemGroup><PackageReference Include=\"X\" Version=\"1\" Condition=\"{c}\"/></ItemGroup>"
+            )
+        };
+        let by_property = |c: &str| {
+            format!(
+                "<PropertyGroup Condition=\"{c}\"><P>yes</P></PropertyGroup><PropertyGroup><P Condition=\"'$(P)' == ''\">no</P></PropertyGroup>{}",
+                item("'$(P)' == 'yes'")
+            )
+        };
+        let run = |above: &str, body: &str| -> String {
+            let sdk = format!("<Project Sdk=\"Microsoft.NET.Sdk\">{body}</Project>");
+            let above = format!("<Project>{above}</Project>");
+            let out = run(&[
+                file("Directory.Build.props", &above),
+                file("a/A.csproj", &sdk),
+            ]);
+            let rows = out.dependencies.iter().filter(|d| d.coordinate.name == "x");
+            let rows = rows.map(|d| if d.use_unknown { "x ?" } else { "x" });
+            rows.collect::<Vec<_>>().join(" ")
+        };
+        let compatible = |t: &str| {
+            format!("$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', '{t}'))")
+        };
+        for (condition, want) in [
+            (EIGHT.to_string(), "x"),
+            ("'$(TargetFramework)' != 'net8.0'".into(), ""),
+            ("'$(TargetFramework)' != 'net6.0'".into(), "x"),
+            ("$(TargetFramework.StartsWith('net8'))".into(), "x"),
+            ("$(TargetFramework.StartsWith('net6'))".into(), ""),
+            (compatible("net6.0"), "x"),
+            (compatible("netstandard2.1"), "x"),
+            (compatible("net10.0"), ""),
+            (format!("!{}", compatible("net472")), "x"),
+            (format!("{} == 'true'", compatible("net6.0")), "x"),
+            (
+                compatible("net6.0").replace("'$(TargetFramework)'", "$(TargetFramework)"),
+                "x",
+            ),
+            // Not one that is read.
+            (compatible("uap10.0"), "x ?"),
+            (compatible("$(Gone)"), "x ?"),
+            (
+                compatible("net6.0").replace("Compatible(", "Compatible('a', "),
+                "x ?",
+            ),
+            (compatible("net6.0").replace("MSBuild", "Other"), "x ?"),
+            ("'$(TargetFramework)' == '$(Gone)'".into(), "x ?"),
+        ] {
+            assert_eq!(
+                run("", &format!("{SET}{}", item(&condition))),
+                want,
+                "{condition}"
+            );
+            let property = format!("{SET}{}", by_property(&condition));
+            assert_eq!(run("", &property), want, "{condition}, by a property");
+        }
+        let (own, property) = (item(EIGHT), by_property(EIGHT));
+        for (above, body, want) in [
+            // Items are read when every property has its last value, and the
+            // properties one after the other.
+            ("", format!("{own}{SET}"), "x"),
+            ("", format!("{property}{SET}"), ""),
+            (own.as_str(), SET.to_string(), "x"),
+            (property.as_str(), SET.to_string(), ""),
+            (SET, own.clone(), "x"),
+            (SET, property.clone(), "x"),
+            (
+                &by_property("'$(TargetFramework)' == ''"),
+                SET.to_string(),
+                "x",
+            ),
+            // An import that is not followed.
+            ("", format!("{SET}{own}{LOST}"), "x ?"),
+            ("", format!("{SET}{property}{LOST}"), "x"),
+            ("", format!("{SET}{LOST}{property}"), "x ?"),
+            ("", format!("{LOST}{SET}{own}"), "x"),
+            ("", format!("{LOST}{property}{SET}"), "x ?"),
+            // One that need not be the value, or is given by nothing here.
+            (
+                "",
+                format!(
+                    "{SET}{}{own}",
+                    SET.replace("k>net8.0", "k Condition=\"'$(Q)' == '1'\">net6.0")
+                ),
+                "x ?",
+            ),
+            ("", own.clone(), "x ?"),
+            (
+                "",
+                format!("{}{own}", SET.replace("net8.0", "$(Gone)")),
+                "x ?",
+            ),
+            // With a list it is that of each build, from the start.
+            (
+                property.as_str(),
+                "<PropertyGroup><TargetFrameworks>net6.0;net8.0</TargetFrameworks></PropertyGroup>"
+                    .into(),
+                "x ?",
+            ),
+            (
+                "",
+                format!(
+                    "{SET}<PropertyGroup><TargetFrameworks>net6.0;net7.0</TargetFrameworks></PropertyGroup>{own}"
+                ),
+                "x ?",
+            ),
+        ] {
+            assert_eq!(run(above, &body), want, "{above} | {body}");
         }
     }
 
