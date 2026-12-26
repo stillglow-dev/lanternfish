@@ -9,6 +9,11 @@
 # defaults, and SIGPIPE and SIGXFSZ, which python ignores (the list of
 # DFL in ops/install/install-test.sh).
 if [ -z "${LF_TEST_TERM_DFL:-}" ]; then
+  # The caller's settings of the gate do not count here: as if there were one of
+  # each, and all wrong. The test sets what it needs itself.
+  for v in $(sed -n 's/^#   \(LF_GATE_[A-Z_]*\) .*/\1/p' "$(dirname "$0")/gate.sh"); do export "$v=0"; done
+  # Apple's python3 gives such to all that it starts, as to this test below.
+  export CPATH=/nowhere LIBRARY_PATH=/nowhere
   LF_TEST_TERM_DFL=1 exec python3 -I -c 'import os, signal, sys
 for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
     signal.signal(getattr(signal, s), signal.SIG_DFL)
@@ -20,6 +25,7 @@ bash -c 'yes | head -n 1 >/dev/null; [ "${PIPESTATUS[0]}" = 141 ]' 2>/dev/null |
   { echo "${0##*/}: SIGPIPE is ignored, so would be every gate this test starts" >&2; exit 1; }
 set -uo pipefail
 unset CDPATH # with it, cd can go elsewhere, and prints where it went
+for v in $(compgen -e); do case "$v" in LF_GATE_*) unset "$v" ;; esac; done
 
 # Under a git hook GIT_DIR is set, and this test would make its commits in
 # the caller's repository.
@@ -27,6 +33,9 @@ unset CDPATH # with it, cd can go elsewhere, and prints where it went
 unset $(git rev-parse --local-env-vars 2>/dev/null)
 
 GATE="$(cd "$(dirname "$0")" && pwd)/gate.sh"
+# Nor what the gate names in its verdict for the build of the crates in C.
+eval "$(sed -n '/^builds_with() {/,/^}$/p' "$GATE")"
+for v in $(compgen -e); do ! builds_with "$v" || unset "$v"; done
 TMP="$(mktemp -d)" || exit 1
 [ -d "$TMP" ] || exit 1
 # Stopped, it ends its own runs and waits for them first: they write there. A
@@ -46,7 +55,7 @@ check() { # name, wanted exit, got exit, output, pattern the output must hold
 }
 
 # The gate of this test must not inherit the state of the gate running it.
-unset CARGO_TARGET_DIR LF_GATE_BASE
+unset CARGO_TARGET_DIR
 # Named in the verdict when set, which is compared here.
 unset LANTERNFISH_GIT LANTERNFISH_RG LANTERNFISH_GREP LANTERNFISH_ZOEKT_BIN LANTERNFISH_ZOEKT_RE2_BIN \
   LANTERNFISH_REQUIRE_ZOEKT LANTERNFISH_REQUIRE_ZOEKT_RE2
@@ -484,12 +493,15 @@ for c in low mid top apart; do
 done
 echo 'toy-low = { path = "../toy-low" }' >>crates/toy-mid/Cargo.toml
 echo 'toy-mid = { path = "../toy-mid" }' >>crates/toy-top/Cargo.toml
+# (One that comes before what it depends on, however the crates are sorted.)
+mkdir -p crates/toy-early/src && : >crates/toy-early/src/lib.rs
+printf '[package]\nname = "toy-early"\nversion = "0.0.0"\nedition = "2021"\n[dependencies]\ntoy-top = { path = "../toy-top" }\n' >crates/toy-early/Cargo.toml
 git add . && git commit -q -m chain
 git checkout -q -b link
 echo "// l" >crates/toy-low/src/l.rs
 git add . && git commit -q -m link
 out="$(LF_GATE_BASE=chain plan)"
-has "a change to a crate tests what depends on it, directly or not" "$out" "^  tests: -p lanternfish-daemon -p toy-low -p toy-mid -p toy-top$"
+has "a change to a crate tests what depends on it, directly or not" "$out" "^  tests: -p lanternfish-daemon -p toy-early -p toy-low -p toy-mid -p toy-top$"
 git checkout -q main
 
 # The Linux tier is advised for sync code (R57), and only in --plan.
@@ -597,6 +609,42 @@ git add . && git commit -q -m "lane doc"
 out="$(plan)"
 has "a commit of the lane's own after X is a normal run" "$out" "^gate: scoped: "
 git reset -q --hard HEAD~1
+
+# main moves by a document that is in a crate, whose tests can read it.
+MAIN_WAS="$(git rev-parse main)"
+git checkout -q main
+echo n >crates/lanternfish-server/notes.md
+git add . && git commit -q -m "a crate's document"
+git checkout -q lane2
+git merge -q --no-edit main
+out="$(plan)"
+has "main moved by a document in a crate's directory: a normal run" "$out" "^gate: scoped: "
+git reset -q --hard HEAD~1
+git branch -q -f main "$MAIN_WAS"
+
+# What X ran of the script tests counts as what it ran of the crates does.
+git checkout -q -b lane3 main
+echo "// y" >crates/lanternfish-daemon/src/y3.rs
+echo 'exit 0' >scripts/c-test.sh
+git add . && git commit -q -m lane3
+X3="$(git rev-parse HEAD)"
+echo "GATE PASS x [scoped: lanternfish-daemon; scripts] (then)" >"$LF_GATE_DIR/results/$X3"
+git checkout -q main
+echo d3 >docs/d3.md
+git add . && git commit -q -m doc3
+git checkout -q lane3
+git merge -q --no-edit main
+for v in "scripts/a-test.sh scripts/c-test.sh" "scripts/a-test.sh" ""; do
+  printf 'tree=%s\nbase=main\nbase_tip=x\nlint=1\ntests=--workspace\nscripts=%s\nslow=\nend=1\n' "$X3" "$v" >"$LF_GATE_DIR/proof/$X3"
+  if [ "$v" = "scripts/a-test.sh scripts/c-test.sh" ]; then
+    has "a pass that ran this commit's script tests is proof" "$(plan)" "^gate: docs re-check of "
+  else
+    has "a pass that ran of this commit's script tests only '$v' is no proof" "$(plan)" "^gate: scoped: "
+  fi
+done
+rm "$LF_GATE_DIR/results/$X3" "$LF_GATE_DIR/proof/$X3"
+git checkout -q lane2
+git branch -q -f main "$MAIN_WAS"
 
 # main moves by code: the merge brings a file outside docs/.
 git checkout -q main
@@ -707,6 +755,15 @@ TOML
   has "... and the gate says why it builds anew" "$out" "^gate: the build cache is not as a gate left it"
   run --full main
   hasnt "after a run of the gate's own nothing is built anew" "$out" "the build cache is not as a gate left it"
+
+  # Clippy looks at the tests too, and at a crate's own (cfg(test)).
+  git checkout -q -b lints main
+  mkdir -p crates/lanternfish-server/tests
+  printf '#[test]\nfn t() {\n    let v = vec![1];\n    assert!(v.len() != 0);\n}\n' >crates/lanternfish-server/tests/lints.rs
+  git add . && git commit -q -m lints
+  run --full HEAD
+  check "a warning of clippy's in a test alone: GATE FAIL" 1 "$rc" "$out" "^GATE FAIL [0-9a-f]*: clippy \["
+  git checkout -q main
 
   # Settings of clippy and rustfmt above the worktree and in the home directory.
   git checkout -q -b settings main

@@ -9,6 +9,11 @@
 # defaults, and SIGPIPE and SIGXFSZ, which python ignores (the list of
 # DFL in ops/install/install-test.sh).
 if [ -z "${LF_TEST_TERM_DFL:-}" ]; then
+  # The caller's settings of the gate do not count here: as if there were one of
+  # each, and all wrong. The test sets what it needs itself.
+  for v in $(sed -n 's/^#   \(LF_GATE_[A-Z_]*\) .*/\1/p' "$(dirname "$0")/gate.sh"); do export "$v=0"; done
+  # Apple's python3 gives such to all that it starts, as to this test below.
+  export CPATH=/nowhere LIBRARY_PATH=/nowhere
   LF_TEST_TERM_DFL=1 exec python3 -I -c 'import os, signal, sys
 for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
     signal.signal(getattr(signal, s), signal.SIG_DFL)
@@ -20,7 +25,11 @@ bash -c 'yes | head -n 1 >/dev/null; [ "${PIPESTATUS[0]}" = 141 ]' 2>/dev/null |
   { echo "${0##*/}: SIGPIPE is ignored, so would be every gate this test starts" >&2; exit 1; }
 set -eu
 unset CDPATH # with it, cd can go elsewhere, and prints where it went
+for v in $(compgen -e); do case "$v" in LF_GATE_*) unset "$v" ;; esac; done
 GATE="$(cd "$(dirname "$0")" && pwd)/gate.sh"
+# Nor what the gate names in its verdict for the build of the crates in C.
+eval "$(sed -n '/^builds_with() {/,/^}$/p' "$GATE")"
+for v in $(compgen -e); do ! builds_with "$v" || unset "$v"; done
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars 2>/dev/null)
 tmp="$(mktemp -d)"

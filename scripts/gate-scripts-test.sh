@@ -13,6 +13,11 @@
 # INT, TERM, HUP and QUIT at their defaults, whatever the caller ignores, as
 # in gate-test.sh: the signals sent here must arrive.
 if [ -z "${LF_TEST_TERM_DFL:-}" ]; then
+  # The caller's settings of the gate do not count here: as if there were one of
+  # each, and all wrong. The test sets what it needs itself.
+  for v in $(sed -n 's/^#   \(LF_GATE_[A-Z_]*\) .*/\1/p' "$(dirname "$0")/gate.sh"); do export "$v=0"; done
+  # Apple's python3 gives such to all that it starts, as to this test below.
+  export CPATH=/nowhere LIBRARY_PATH=/nowhere
   LF_TEST_TERM_DFL=1 exec python3 -I -c 'import os, signal, sys
 for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
   signal.signal(getattr(signal, s), signal.SIG_DFL)
@@ -20,6 +25,7 @@ os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "$@"
 fi
 set -uo pipefail
 unset CDPATH # with it, cd can go elsewhere, and prints where it went
+for v in $(compgen -e); do case "$v" in LF_GATE_*) unset "$v" ;; esac; done
 # The parts have nothing in common and mostly wait, so without an argument they
 # run side by side, each as a run of this script of its own (--part NAME), and
 # their output follows one after another.
@@ -91,7 +97,7 @@ truth() { # name, condition result (0 = ok), what to show when it fails
   fi
 }
 
-unset CARGO_TARGET_DIR LF_GATE_SCRIPT_JOBS LF_GATE_SCRIPT_S
+unset CARGO_TARGET_DIR
 # Named in the verdict when set, which is compared here.
 unset LANTERNFISH_GIT LANTERNFISH_RG LANTERNFISH_GREP LANTERNFISH_ZOEKT_BIN LANTERNFISH_ZOEKT_RE2_BIN \
   LANTERNFISH_REQUIRE_ZOEKT LANTERNFISH_REQUIRE_ZOEKT_RE2
