@@ -33,9 +33,16 @@
 //! - **Management key**: `groupId:artifactId` plus a non-default `type` /
 //!   `classifier` (a `test-jar` entry never manages the jar); such a managed
 //!   fact's condition names the variant (`type:test-jar`).
-//! - **Imports**: inheritance merges dependencyManagement before imports
-//!   are processed, so a nearer link's import of a BOM (by
-//!   `g:a:classifier`) discards a farther link's import of the same BOM.
+//! - **Imports**: inheritance merges dependencyManagement before imports are
+//!   processed and before properties are filled in, so an entry of a nearer
+//!   link discards a farther link's import with the same key as it is written
+//!   (`g:a:type:classifier`). One key twice in one POM: with any management in
+//!   a parent the last entry stays, in the place of the first; with none all
+//!   stay in the POM itself, and the first counts for its children. Where a
+//!   parent in another repository or management in a profile decides that, or
+//!   a profile of the POM or of a nearer one has the key too, the answer is
+//!   `declared_twice g:a`, and not one of the versions. A `<scope>` that is a
+//!   property is not read as an import.
 //! - **Inheritance**: `<dependencies>` and `<build><plugins>` of the parent
 //!   chain are direct facts of the module (note `inherited`, no
 //!   `declared_at`) unless a nearer link declares the same key.
@@ -86,6 +93,29 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Whether it is a BOM import.
+    fn is_import(&self) -> bool {
+        let kind = self.kind.as_deref().unwrap_or("");
+        self.scope.as_deref() == Some("import") && (kind == "pom" || kind.contains("${"))
+    }
+
+    /// Maven's management key, with the properties not filled in. An empty
+    /// `<classifier>` is not the same as none.
+    fn key_as_written(&self) -> String {
+        let of = |s: &Option<String>| s.clone().unwrap_or_default();
+        let kind = self.kind.as_deref().unwrap_or("jar");
+        let mut key = format!("{}:{}:{kind}", of(&self.group), of(&self.artifact));
+        if let Some(c) = &self.classifier {
+            key = format!("{key}:{c}");
+        }
+        key
+    }
+
+    /// What makes one of two entries with one key differ from the other.
+    fn told(&self) -> (Option<&str>, bool) {
+        (self.version.as_deref(), self.is_import())
+    }
+
     /// The non-default part of Maven's management key
     /// (`groupId:artifactId:type[:classifier]`): empty for a plain jar.
     fn variant(&self) -> String {
@@ -201,6 +231,7 @@ impl Pom {
 }
 
 fn entry(e: &xml::Element, default_group: Option<&str>) -> Entry {
+    let as_written = |name: &str| e.child(name).map(|c| c.text.trim().to_string());
     Entry {
         group: e
             .text_of("groupId")
@@ -210,8 +241,8 @@ fn entry(e: &xml::Element, default_group: Option<&str>) -> Entry {
         version: e.text_of("version").map(str::to_string),
         scope: e.text_of("scope").map(str::to_string),
         optional: e.text_of("optional") == Some("true"),
-        kind: e.text_of("type").map(str::to_string),
-        classifier: e.text_of("classifier").map(str::to_string),
+        kind: as_written("type"),
+        classifier: as_written("classifier"),
         line: e.child("artifactId").map_or(e.line, |a| a.line),
     }
 }
@@ -846,88 +877,108 @@ impl Builder<'_, '_> {
             Vec<(u32, u32)>,
             Cite,
             PomRef,
+            // It stands for two, of which it is not known which one counts.
+            bool,
         );
         let mut descs: Vec<Desc> = Vec::new();
         for path in &paths {
             // Inheritance merges dependencyManagement by key
-            // (`g:a:pom:classifier`) before imports are processed: the
-            // nearest link's import of a BOM discards farther ones. Paths
-            // share their prefixes, so a link's nearer links are the same on
-            // every path that holds it.
-            let mut path_descs: Vec<(Desc, String)> = Vec::new();
+            // (`g:a:type:classifier`) as it is written, before properties
+            // are filled in and imports are processed: an entry of the
+            // nearest link discards farther ones. Paths share their
+            // prefixes, so a link's nearer links are the same on every path
+            // that holds it.
+            let mut nearer: HashSet<String> = HashSet::new();
+            let mut in_profiles: HashMap<String, Vec<&Entry>> = HashMap::new();
             for (d, link) in path.links.iter().enumerate() {
                 let Some(p) = self.c.pom(link.pom) else {
                     continue;
                 };
-                for (k, e) in p.main.managed.iter().enumerate() {
-                    if e.scope.as_deref().map(str::trim) != Some("import") {
-                        continue;
-                    }
-                    let (Some(g), Some(a)) = (&e.group, &e.artifact) else {
-                        continue;
-                    };
-                    let gi = self.interp(g, path, d, start, &[]);
-                    let ai = self.interp(a, path, d, start, &[]);
-                    let vi = e
-                        .version
-                        .as_deref()
-                        .map(|v| self.interp(v, path, d, start, &[]))
-                        .unwrap_or_default();
-                    let mut need: BTreeSet<(u32, u32)> = BTreeSet::new();
-                    need.extend(gi.consulted.iter().copied());
-                    need.extend(ai.consulted.iter().copied());
-                    need.extend(vi.consulted.iter().copied());
-                    // Implied by the importing link being active.
-                    let mut full_under: Vec<(u32, u32)> = under.clone();
-                    if let Some(t) = link.tag {
-                        full_under.push(t);
-                    }
-                    for n in need {
-                        if !full_under.contains(&n) && Some(n) != tag {
-                            full_under.push(n);
-                        }
-                    }
-                    if let Some(t) = tag {
-                        if !full_under.contains(&t) {
-                            full_under.push(t);
-                        }
-                    }
-                    full_under.sort();
-                    full_under.dedup();
-                    let Some(cite) = self.cite(link.pom, Some(e.line)) else {
-                        continue;
-                    };
-                    if gi.blocked.is_some() || ai.blocked.is_some() || vi.blocked.is_some() {
-                        // The chain's unknown parent blocks before any import.
-                        continue;
-                    }
-                    let classifier = e.classifier.as_deref().map(str::trim).unwrap_or("");
-                    let key = format!("{}:{}:{classifier}", gi.value.trim(), ai.value.trim());
-                    path_descs.push((
-                        (
-                            d, link.seq, k, gi.value, ai.value, vi.value, full_under, cite,
-                            link.pom,
-                        ),
-                        key,
-                    ));
+                // Implied by the importing link being active.
+                let here: BTreeSet<(u32, u32)> =
+                    under.iter().copied().chain(tag).chain(link.tag).collect();
+                for e in p.profiles.iter().flat_map(|(_, _, s)| &s.managed) {
+                    in_profiles.entry(e.key_as_written()).or_default().push(e);
                 }
-            }
-            path_descs.sort_by_key(|(x, _)| (x.0, x.1, x.2));
-            let mut keys: HashSet<String> = HashSet::new();
-            for (x, key) in path_descs {
-                if keys.insert(key) {
-                    descs.push(x);
+                let mut all: BTreeMap<String, Vec<(usize, &Entry)>> = BTreeMap::new();
+                for (k, e) in p.main.managed.iter().enumerate() {
+                    all.entry(e.key_as_written()).or_default().push((k, e));
+                }
+                all.retain(|key, _| nearer.insert(key.clone()));
+                for (key, of) in all {
+                    if !of.iter().any(|(_, e)| e.is_import()) {
+                        continue;
+                    }
+                    let (kept, open) = self.kept(path, d, of);
+                    // An entry of a profile takes the place of this one.
+                    let other = |p: &&Entry| kept.iter().any(|(_, e)| e.told() != p.told());
+                    let twice = open || in_profiles.get(&key).is_some_and(|l| l.iter().any(other));
+                    for (n, (k, e)) in kept.into_iter().enumerate() {
+                        let (Some(g), Some(a)) = (&e.group, &e.artifact) else {
+                            continue;
+                        };
+                        let Some(cite) = self.cite(link.pom, Some(e.line)) else {
+                            continue;
+                        };
+                        if twice && n == 0 {
+                            descs.push((
+                                d,
+                                link.seq,
+                                k,
+                                g.trim().to_string(),
+                                a.trim().to_string(),
+                                String::new(),
+                                here.iter().copied().collect(),
+                                cite.clone(),
+                                link.pom,
+                                true,
+                            ));
+                        }
+                        if !e.is_import() {
+                            continue;
+                        }
+                        let gi = self.interp(g, path, d, start, &[]);
+                        let ai = self.interp(a, path, d, start, &[]);
+                        let vi = e
+                            .version
+                            .as_deref()
+                            .map(|v| self.interp(v, path, d, start, &[]))
+                            .unwrap_or_default();
+                        if gi.blocked.is_some() || ai.blocked.is_some() || vi.blocked.is_some() {
+                            // The chain's unknown parent blocks before any import.
+                            continue;
+                        }
+                        let mut need = here.clone();
+                        for x in [&gi, &ai, &vi] {
+                            need.extend(x.consulted.iter().copied());
+                        }
+                        let full_under: Vec<(u32, u32)> = need.into_iter().collect();
+                        descs.push((
+                            d, link.seq, k, gi.value, ai.value, vi.value, full_under, cite,
+                            link.pom, false,
+                        ));
+                    }
                 }
             }
         }
-        descs.sort_by_key(|x| (x.0, x.1, x.2));
-        type Seen = (u32, usize, Vec<(u32, u32)>, String, String, String);
+        // What stands for two comes before them.
+        descs.sort_by_key(|x| (x.0, x.1, x.2, !x.9));
+        type Seen = (u32, usize, Vec<(u32, u32)>, String, String, String, bool);
         let mut seen: HashSet<Seen> = HashSet::new();
         // Owners whose budget ran out in this unit: one sentinel each (it
         // blocks, so later imports of that owner are shadowed anyway).
         let mut spent: HashSet<Option<(u32, u32)>> = HashSet::new();
-        for (_, lseq, k, g, a, v, bunder, cite, importer) in descs {
-            if !seen.insert((lseq, k, bunder.clone(), g.clone(), a.clone(), v.clone())) {
+        for (_, lseq, k, g, a, v, bunder, cite, importer, twice) in descs {
+            let same = (
+                lseq,
+                k,
+                bunder.clone(),
+                g.clone(),
+                a.clone(),
+                v.clone(),
+                twice,
+            );
+            if !seen.insert(same) {
                 continue;
             }
             let owner = under_of(&bunder);
@@ -950,6 +1001,21 @@ impl Builder<'_, '_> {
                 );
                 continue;
             };
+            if twice {
+                self.sources.push(Source {
+                    seq,
+                    kind: SourceKind::Bom,
+                    blocking: true,
+                    local: false,
+                    ga: Some(format!("{g}:{a}")),
+                    version: None,
+                    cite,
+                    publishers: Vec::new(),
+                    under: owner,
+                    notes: vec![super::TWICE.into()],
+                });
+                continue;
+            }
             let mut hops = import_hops.clone();
             hops.push(Hop::noted(
                 "bom_import",
@@ -1036,6 +1102,51 @@ impl Builder<'_, '_> {
             }
         }
         ancestry.pop();
+    }
+
+    /// Which of the entries `of` with one key in link `d` count, each with the
+    /// place it takes, as Maven merges them. Any management in a parent leaves
+    /// the last, in the place of the first; with none the first counts for a
+    /// child, and all do in the POM that the unit starts at. `true`: it is not
+    /// known which, and all are kept.
+    fn kept<'e>(
+        &self,
+        path: &ChainPath,
+        d: usize,
+        of: Vec<(usize, &'e Entry)>,
+    ) -> (Vec<(usize, &'e Entry)>, bool) {
+        let (Some(&first), Some(&last)) = (of.first(), of.last()) else {
+            return (of, false);
+        };
+        if of.iter().all(|(_, e)| e.told() == first.1.told()) {
+            return (vec![first], false);
+        }
+        match self.managed_above(path, d) {
+            Some(true) => (vec![(first.0, last.1)], false),
+            Some(false) if d > 0 => (vec![first], false),
+            Some(false) => (of, false),
+            None => (of, true),
+        }
+    }
+
+    /// Whether a parent of link `d` has any management. `None`: that depends on
+    /// a parent in another repository, which not everybody may read, or on a
+    /// profile. A profile of link `d` itself is merged into it in the same way,
+    /// so it decides as a parent does.
+    fn managed_above(&self, path: &ChainPath, d: usize) -> Option<bool> {
+        let here = path.links.get(d)?.pom.0;
+        let mut open = false;
+        for (n, link) in path.links.iter().enumerate().skip(d) {
+            if link.pom.0 != here {
+                return None;
+            }
+            let p = self.c.pom(link.pom)?;
+            if n > d && !p.main.managed.is_empty() {
+                return Some(true);
+            }
+            open |= p.profiles.iter().any(|(_, _, s)| !s.managed.is_empty());
+        }
+        (path.end == End::Root && !open).then_some(false)
     }
 
     /// Every chain path from `start`, allocating parent sources.
@@ -1563,7 +1674,7 @@ impl Builder<'_, '_> {
                         let profs = if cond.is_none() { profs } else { &[] };
                         for (plugin, list) in [(false, &sec.managed), (true, &sec.plugin_managed)] {
                             for e in list {
-                                if e.scope.as_deref().map(str::trim) == Some("import") {
+                                if e.is_import() {
                                     continue;
                                 }
                                 let Some((name, name_ok)) =
