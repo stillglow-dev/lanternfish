@@ -1924,7 +1924,7 @@ mod tests {
                 super::super::store::OTHER_BUILD_FACTS,
             ),
             (
-                "UPDATE meta SET value = '70' WHERE key = 'bf_resolver_version'",
+                "UPDATE meta SET value = '700' WHERE key = 'bf_resolver_version'",
                 super::super::store::OTHER_BUILD_FACTS,
             ),
             (

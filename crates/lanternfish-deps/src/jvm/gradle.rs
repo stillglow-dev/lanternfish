@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::gradle_forms::{Cond, Does, Holds, Of, Step, is_known_member, steps};
-use super::gradle_layout::{Found, Layout, Projects, layout, script_of_settings};
+use super::gradle_layout::{Dir, Found, Layout, Projects, layout};
 use super::gradle_receivers::{
     OF_THE_BUILD, Over, Place, Pred, Reader, Spread, Text, Thing, Which,
 };
@@ -471,6 +471,8 @@ struct RawGradleDep {
     /// Declared inside `allprojects {}` / `subprojects {}` /
     /// `configure(<subprojects|allprojects>...) {}`.
     spread: Option<Spread>,
+    /// What the project whose script it is has to meet: `if (name == "x") {`.
+    given: Vec<Pred>,
 }
 
 /// What a `resolutionStrategy` says.
@@ -494,6 +496,8 @@ struct Strategy {
     spread: Option<Spread>,
     /// The projects of the block that it is in, where it is for another one.
     run_for: Option<Spread>,
+    /// What the project whose script it is has to meet.
+    given: Vec<Pred>,
 }
 
 #[derive(Debug, Clone)]
@@ -523,6 +527,7 @@ impl Strategy {
             late: false,
             spread: None,
             run_for: None,
+            given: Vec::new(),
         }
     }
 }
@@ -1393,6 +1398,7 @@ impl Scanner<'_> {
                 }),
                 spread: place.spread.clone(),
                 run_for: self.reader.run_for(&place),
+                given: self.reader.has_to_meet(),
             });
         }
     }
@@ -2180,6 +2186,7 @@ impl Scanner<'_> {
                         .or_else(|| test_set.then(|| "test".to_string()))
                 }),
                 spread: whose.spread.clone(),
+                given: self.reader.has_to_meet(),
             }
         });
         Some((dep, end))
@@ -2453,9 +2460,8 @@ fn scan(src: &str, kotlin: bool, kind: ScriptKind, max_nesting: usize) -> Facts 
         groups: groups(&toks, &m),
         enforces: toks.iter().any(is_enforcing),
         enforces_by_name: enforces_by_name(&toks),
-        // Settings can apply one that is a plugin.
-        layout: if settings || kind == ScriptKind::ScriptPlugin {
-            layout(&toks, &m, &sometimes, kotlin)
+        layout: if settings {
+            layout(&toks, kotlin)
         } else {
             Layout::default()
         },
@@ -3123,8 +3129,35 @@ struct Project {
     /// Whether it is known where it is. One that is not can be that of any
     /// script whose project is not known.
     placed: bool,
+    /// Whether it is only one of the project that its settings may have.
+    perhaps: bool,
+    /// Its script is that of another project too, which comes before it.
+    again: Option<Again>,
     /// Catalog name -> index of the catalog that serves this project.
     catalogs: HashMap<String, usize>,
+}
+
+/// Most other builds that a project is read for.
+const MAX_BUILDS: usize = 4;
+
+/// A project of settings that are not the nearest ones above its folder.
+struct Claim {
+    /// The folders of those settings.
+    roots: Vec<String>,
+    /// The nearest ones have it too.
+    shared: bool,
+    /// These settings can have it, and its own can be all that there are.
+    perhaps: bool,
+}
+
+/// The project of a script that is one of another build too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Again {
+    /// It is the root project of the build that its own settings make. What
+    /// that says of it does not count in the other one.
+    Root,
+    /// Two builds include it, and the rows of the script are for both.
+    Beside,
 }
 
 /// A script that has a say in a project.
@@ -3167,10 +3200,18 @@ type Pick = (String, usize, usize);
 #[derive(Default)]
 struct Memo {
     /// The script of the project.
-    of: Option<usize>,
+    of: Option<(usize, String)>,
     reach: std::rc::Rc<Reach>,
     /// By the script that reads the variable, and its name.
     values: HashMap<(usize, String), std::rc::Rc<Values>>,
+}
+
+impl Memo {
+    /// Whether it is of `p`. A script can be that of a project in two builds.
+    fn is_of(&self, p: &Project) -> bool {
+        let of = self.of.as_ref();
+        of.is_some_and(|(script, root)| *script == p.script && *root == p.root)
+    }
 }
 
 /// A version that a build puts in the place of others.
@@ -3359,6 +3400,8 @@ impl Pin {
 pub(crate) struct Said {
     /// The path of the project in its build, where that is certain.
     pub at: Option<String>,
+    /// The folder of the settings that have it.
+    pub root: Option<String>,
     /// By `group:artifact`.
     pub stated: BTreeMap<String, Vec<Stated>>,
     pub pins: Pins,
@@ -3424,6 +3467,8 @@ struct Gradle<'a> {
     projects: Vec<Project>,
     /// Build root -> what its settings say of the projects.
     layouts: BTreeMap<String, Projects>,
+    /// The folders of projects that other settings have than the nearest ones.
+    claims: BTreeMap<String, Claim>,
     /// Some plugin of settings gives projects names or folders.
     settings_unread: bool,
     /// (build root, path) -> a project without a script.
@@ -3649,12 +3694,19 @@ fn in_snapshot(dir: &str, text: &str) -> Option<String> {
 
 impl<'a> Gradle<'a> {
     fn build_root(&self, dir: &str) -> String {
-        self.settings
-            .keys()
-            .filter(|s| under(dir, s))
-            .max_by_key(|s| s.len())
-            .cloned()
-            .unwrap_or_default()
+        let nearest = self.nearest_settings(dir).unwrap_or_default();
+        // Settings elsewhere can have the project that it is in.
+        let mut above = (!self.claims.is_empty()).then_some(dir);
+        while let Some(d) = above.filter(|d| d.len() >= nearest.len() && under(d, &nearest)) {
+            // What is below one that has a build of its own is a part of that.
+            let claim = self.claims.get(d).filter(|claim| !claim.shared);
+            let claim = claim.filter(|_| d == dir || !self.is_a_root_too(d));
+            if let Some(root) = claim.and_then(|claim| claim.roots.first()) {
+                return root.clone();
+            }
+            above = Some(d).filter(|d| !d.is_empty()).map(dirname);
+        }
+        nearest
     }
 
     fn settings_facts(&self, root: &str) -> Option<&Facts> {
@@ -3711,6 +3763,13 @@ impl<'a> Gradle<'a> {
             if p.bare {
                 continue;
             }
+            if p.again == Some(Again::Beside) {
+                continue;
+            }
+            if p.again == Some(Again::Root) {
+                self.root_of.insert(p.dir.clone(), i);
+                continue;
+            }
             self.root_of.entry(p.dir.clone()).or_insert(i);
             let mut names = vec![p.name.clone()];
             if basename(&p.dir) != p.name {
@@ -3732,23 +3791,143 @@ impl<'a> Gradle<'a> {
 
     /// Read which projects the settings of each build make, with what the
     /// scripts say that they apply.
-    fn read_layouts(&mut self) {
+    fn read_layouts(&mut self, build_scripts: &[usize]) {
+        let folder = |s: &usize| Some(dirname(&self.scripts.get(*s)?.file.path).to_string());
+        let folders: BTreeSet<String> = build_scripts.iter().filter_map(folder).collect();
+        let applied: std::cell::RefCell<HashMap<usize, std::rc::Rc<Layout>>> = Default::default();
         for (root, script) in &self.settings {
             let Some(sc) = self.scripts.get(*script) else {
                 continue;
             };
-            let mut of = sc.facts.layout.clone();
-            for a in sc.facts.apply_from.iter().filter(|a| a.spread.is_none()) {
-                let file = script_of_settings(&a.from).and_then(|path| join(root, &path));
-                let applied = file.and_then(|file| self.by_file.get(&file));
-                let applied = applied.and_then(|s| self.scripts.get(*s));
-                of.applies(applied.map(|s| &s.facts.layout));
-            }
+            // What a script says is only read where settings apply it, and once.
+            let get = |path: &str| {
+                let script = *self.by_file.get(&join(root, path)?)?;
+                if let Some(known) = applied.borrow().get(&script) {
+                    return Some(known.clone());
+                }
+                let of = self.scripts.get(script)?;
+                let kotlin = of.file.path.ends_with(".kts");
+                let toks = lex(of.text, kotlin, self.limits.max_nesting);
+                let of = std::rc::Rc::new(layout(&toks, kotlin));
+                applied.borrow_mut().insert(script, of.clone());
+                Some(of)
+            };
+            let mut of = sc.facts.layout.whole(&get);
             if self.settings_unread {
-                of.applies(None);
+                of.is_open();
             }
-            self.layouts.insert(root.clone(), of.projects(root));
+            self.layouts
+                .insert(root.clone(), of.projects(root, &folders));
         }
+        self.find_claims();
+    }
+
+    /// Take the scripts for those of projects that the settings say are theirs:
+    /// `project(":x").buildFileName = "y.gradle"`.
+    fn name_scripts(&self, build_scripts: &mut Vec<usize>) {
+        let known: HashSet<usize> = build_scripts.iter().copied().collect();
+        // Those of the names that Gradle looks for else.
+        let mut unused: HashSet<String> = HashSet::new();
+        let mut more: Vec<usize> = Vec::new();
+        for of in self.layouts.values() {
+            for one in &of.all {
+                let (Dir::Is(dir), Some(name)) = (&one.dir, &one.script) else {
+                    continue;
+                };
+                let Some(path) = join(dir, name).filter(|path| dirname(path) == dir) else {
+                    continue;
+                };
+                if let Some(script) = self.by_file.get(&path) {
+                    more.extend(Some(*script).filter(|s| !known.contains(s)));
+                    let others = ["build.gradle", "build.gradle.kts"].iter();
+                    unused.extend(others.filter(|n| *n != name).filter_map(|n| join(dir, n)));
+                }
+            }
+        }
+        if more.is_empty() {
+            return;
+        }
+        let path = |s: &usize| self.scripts.get(*s).map_or("", |s| s.file.path.as_str());
+        build_scripts.retain(|s| !unused.contains(path(s)));
+        more.sort_unstable();
+        more.dedup();
+        build_scripts.extend(more);
+        // As they stand in the snapshot.
+        build_scripts.sort_unstable();
+    }
+
+    /// Find the folders of projects that are not below the settings that
+    /// include them, or that have settings of their own on the way.
+    fn find_claims(&mut self) {
+        let mut claims: BTreeMap<String, Claim> = BTreeMap::new();
+        // Those with settings of their own and no projects in them, by the
+        // folder of the next settings above.
+        let mut alone: HashMap<String, Vec<&String>> = HashMap::new();
+        for (dir, _) in self.layouts.iter().filter(|(_, of)| of.all.is_empty()) {
+            let near = Some(dir).filter(|dir| !dir.is_empty());
+            if let Some(near) = near.and_then(|dir| self.nearest_settings(dirname(dir))) {
+                alone.entry(near).or_default().push(dir);
+            }
+        }
+        for (root, of) in &self.layouts {
+            let (known, starts) = of.folders();
+            let starts: Vec<&str> = starts.collect();
+            let path = |dir: &str| {
+                let rel = dir.strip_prefix(root.as_str()).unwrap_or(dir);
+                format!(":{}", rel.trim_start_matches('/').replace('/', ":"))
+            };
+            // One of them in a folder that is not known.
+            let others = alone.get(root).into_iter().flatten().filter(|dir| {
+                let placed = || starts.iter().any(|starts| dir.starts_with(starts));
+                placed() || of.may_include(&path(dir))
+            });
+            let others = others.copied();
+            let known: BTreeSet<String> = known.map(str::to_string).collect();
+            let all: BTreeSet<String> = known.iter().chain(others).cloned().collect();
+            for dir in &all {
+                let nearest = self.nearest_settings(dir);
+                if nearest.as_ref() == Some(root) {
+                    continue;
+                }
+                // Other settings have it too. Those of a project of this build
+                // yield to it.
+                let other = nearest.filter(|near| !all.contains(near));
+                let other = other.and_then(|near| self.layouts.get(&near));
+                let shared = other.is_some_and(|of| of.has(dir));
+                let perhaps = !known.contains(dir);
+                let claim = claims.entry(dir.clone()).or_insert(Claim {
+                    roots: Vec::new(),
+                    shared,
+                    perhaps,
+                });
+                claim.perhaps |= perhaps;
+                claim.roots.push(root.clone());
+            }
+        }
+        self.claims = claims;
+    }
+
+    /// Whether the project in the folder `dir`, which other settings have, is
+    /// the root project of some that it has settings for itself.
+    fn is_a_root_too(&self, dir: &str) -> bool {
+        let claimed = self.claims.get(dir).is_some_and(|claim| !claim.shared);
+        let own = self.layouts.get(dir).filter(|_| claimed);
+        own.is_some_and(|of| {
+            let (mut known, mut starts) = of.folders();
+            starts.next().is_some() || known.any(|of| !self.claims.contains_key(of))
+        })
+    }
+
+    /// The folder of the settings that are nearest above `dir`.
+    fn nearest_settings(&self, dir: &str) -> Option<String> {
+        let mut above = Some(dir);
+        while let Some(d) = above {
+            if self.settings.contains_key(d) {
+                return Some(d.to_string());
+            }
+            above = Some(d).filter(|d| !d.is_empty()).map(dirname);
+        }
+        None
     }
 
     /// Add the projects that have no script of their own: those that the
@@ -3827,7 +4006,8 @@ impl<'a> Gradle<'a> {
                 module: None,
                 bare: true,
                 placed,
-
+                perhaps: false,
+                again: None,
                 catalogs: HashMap::new(),
             });
             self.scripts.push(Script {
@@ -3856,6 +4036,8 @@ impl<'a> Gradle<'a> {
             }
             d = dirname(&d).to_string();
             if !under(&d, root) {
+                // One beside the settings that have it.
+                out.extend(self.props.get(root).filter(|_| !under(dir, root)));
                 break;
             }
         }
@@ -4117,12 +4299,19 @@ impl<'a> Gradle<'a> {
             Pred::PathIn(all) => any(all.iter().map(|t| is(t, path))),
             Pred::NameStarts(t) => name.map(|name| name.starts_with(t.as_str())),
             Pred::NameEnds(t) => name.map(|name| name.ends_with(t.as_str())),
+            Pred::NameHas(t) => name.map(|name| name.contains(t.as_str())),
             Pred::Not(one) => self.meets(p, one).map(|m| !m),
             // All of them hold where none does not.
             Pred::All(all) => any(all.iter().map(|c| self.meets(p, c).map(|m| !m))).map(|m| !m),
             Pred::One(all) => any(all.iter().map(|c| self.meets(p, c))),
             Pred::Unknown => None,
         }
+    }
+
+    /// Whether what a script says under these conditions can count where it is
+    /// run for `q`.
+    fn runs_in(&self, q: &Project, given: &[Pred]) -> bool {
+        given.iter().all(|cond| self.meets(q, cond) != Some(false))
     }
 
     /// The convention plugins of the build that `by` may name, and whether it
@@ -4337,7 +4526,7 @@ impl<'a> Gradle<'a> {
     /// The scripts that have a say in `p`.
     fn reach_of(&self, p: &Project) -> std::rc::Rc<Reach> {
         let memo = self.memo_of(p);
-        if memo.borrow().of == Some(p.script) {
+        if memo.borrow().is_of(p) {
             return memo.borrow().reach.clone();
         }
         // A path can have a variable in it. While the scripts are looked for,
@@ -4348,7 +4537,7 @@ impl<'a> Gradle<'a> {
             sometimes: false,
         };
         memo.replace(Memo {
-            of: Some(p.script),
+            of: Some((p.script, p.root.clone())),
             reach: std::rc::Rc::new(Reach {
                 scripts: vec![own],
                 unread: false,
@@ -4420,7 +4609,7 @@ impl<'a> Gradle<'a> {
             unread,
         });
         memo.replace(Memo {
-            of: Some(p.script),
+            of: Some((p.script, p.root.clone())),
             reach: reach.clone(),
             values: HashMap::new(),
         });
@@ -5280,9 +5469,10 @@ impl<'a> Gradle<'a> {
         }
         // From one to the next that depends on it.
         let mut passes = self.passes.clone();
-        if !found.is_empty() {
-            found.append(&mut of_any);
-        }
+        let build = |i: &usize| self.projects.get(*i).map(|p| p.build.as_str());
+        let with: HashSet<Option<&str>> = found.iter().map(build).collect();
+        of_any.retain(|i| with.contains(&build(i)));
+        found.append(&mut of_any);
         while let Some(i) = found.pop() {
             if let Some(one) = passes.get_mut(i).filter(|one| !**one) {
                 *one = true;
@@ -5390,7 +5580,7 @@ impl<'a> Gradle<'a> {
         let mut out = Said::default();
         let mut deps: Vec<(usize, &RawGradleDep, bool, bool)> = Vec::new();
         let mut strategies: Vec<(usize, &Strategy, bool)> = Vec::new();
-        let mut unread = reach.unread;
+        let mut unread = reach.unread || p.perhaps;
         // Where anything can hold, whatever the package is.
         let mut open: Vec<Option<Paths>> = Vec::new();
         let mut platforms: Vec<(Paths, Vec<String>)> = Vec::new();
@@ -5403,6 +5593,7 @@ impl<'a> Gradle<'a> {
                 let certain = self.is_for(q, p, spread.as_ref())?;
                 Some(r.sometimes || !certain)
             };
+            let runs = |given: &[Pred]| self.runs_in(q, given);
             let f = &sc.facts;
             let of_plugins = (f.plugged.iter()).filter(|a| self.manages(p, &a.by));
             let of_plugins = of_plugins.map(|a| &a.spread);
@@ -5440,7 +5631,8 @@ impl<'a> Gradle<'a> {
                 (&f.deps, of_deps, true),
                 (&f.constraints, of_constraints, false),
             ] {
-                for d in of.into_iter().filter_map(|k| all.get(k)) {
+                let of = of.into_iter().filter_map(|k| all.get(k));
+                for d in of.filter(|d| runs(&d.given)) {
                     if let Some(sometimes) = counts(&d.spread) {
                         deps.push((r.script, d, dependency, sometimes));
                     }
@@ -5449,6 +5641,7 @@ impl<'a> Gradle<'a> {
             for s in of_strategies
                 .into_iter()
                 .filter_map(|k| f.strategies.get(k))
+                .filter(|s| runs(&s.given))
             {
                 let run = s
                     .run_for
@@ -5553,7 +5746,11 @@ impl<'a> Gradle<'a> {
                 let passed_on = match self.depends_on(p, &n) {
                     Some(Some(target)) => self.passes.get(target) == Some(&true),
                     Some(None) => false,
-                    None => self.passes.contains(&true),
+                    // One of its own build.
+                    None => {
+                        let mut all = self.projects.iter().zip(&self.passes);
+                        all.any(|(q, passes)| *passes && q.build == p.build)
+                    }
                 };
                 if passed_on {
                     reached(on);
@@ -6932,6 +7129,7 @@ fn read<'a>(
         catalogs: Vec::new(),
         projects: Vec::new(),
         layouts: BTreeMap::new(),
+        claims: BTreeMap::new(),
         settings_unread: false,
         bare_at: HashMap::new(),
         bare_accessors: HashMap::new(),
@@ -6998,9 +7196,7 @@ fn read<'a>(
             if !g.settings_unread && (b.ends_with(".gradle") || b.ends_with(".gradle.kts")) {
                 let kotlin = b.ends_with(".kts");
                 let toks = lex(text, kotlin, limits.max_nesting);
-                let m = matching(&toks);
-                let sometimes = vec![true; toks.len()];
-                g.settings_unread = layout(&toks, &m, &sometimes, kotlin).changes();
+                g.settings_unread = layout(&toks, kotlin).changes();
             }
             continue;
         };
@@ -7056,107 +7252,153 @@ fn read<'a>(
     }
 
     // Projects.
-    g.read_layouts();
+    g.read_layouts(&build_scripts);
+    g.name_scripts(&mut build_scripts);
     for &s in &build_scripts {
         let Some(sc) = g.scripts.get(s) else {
             continue;
         };
         let dir = dirname(&sc.file.path).to_string();
-        let root = g.build_root(&dir);
-        let settings = g.settings_facts(&root);
-        let rel = if root.is_empty() {
-            dir.clone()
-        } else {
-            dir.strip_prefix(&root)
-                .unwrap_or("")
-                .trim_start_matches('/')
-                .to_string()
-        };
-        let folder = if rel.is_empty() {
-            ":".to_string()
-        } else {
-            format!(":{}", rel.replace('/', ":"))
-        };
-        let layout = g.layouts.get(&root);
-        let found = layout.map(|l| l.of(&dir, &folder));
-        let guess = layout.and_then(|l| l.guess(&dir));
-        let included = guess.map(|one| one.by.clone());
-        let path = included
-            .or_else(|| {
-                let st = settings?;
-                st.project_dirs.iter().find_map(|(p, d)| {
-                    (join(&root, d).as_deref() == Some(dir.as_str())).then(|| p.clone())
-                })
-            })
-            .unwrap_or(folder);
-        let name = settings
-            .and_then(|st| {
-                st.renames
-                    .iter()
-                    .find_map(|(p, n, _)| (*p == path).then(|| n.clone()))
-            })
-            .or_else(|| {
-                (path == ":")
-                    .then(|| {
-                        settings.and_then(|st| match &st.root_name {
-                            Some(Val::Lit { text, .. }) => Some(text.clone()),
-                            _ => None,
-                        })
+        let nearest = g.build_root(&dir);
+        let claimed = g
+            .claims
+            .get(&dir)
+            .into_iter()
+            .flat_map(|claim| &claim.roots);
+        let mut roots = vec![nearest.clone()];
+        roots.extend(
+            claimed
+                .filter(|root| **root != nearest)
+                .take(MAX_BUILDS)
+                .cloned(),
+        );
+        for (k, root) in roots.into_iter().enumerate() {
+            let settings = g.settings_facts(&root);
+            let rel = if root.is_empty() {
+                dir.clone()
+            } else if !under(&dir, &root) {
+                // Beside the settings that have it.
+                basename(&dir).to_string()
+            } else {
+                dir.strip_prefix(&root)
+                    .unwrap_or("")
+                    .trim_start_matches('/')
+                    .to_string()
+            };
+            let folder = if rel.is_empty() {
+                ":".to_string()
+            } else {
+                format!(":{}", rel.replace('/', ":"))
+            };
+            let layout = g.layouts.get(&root);
+            let found = layout.map(|l| l.of(&dir, &folder));
+            let guess = layout.and_then(|l| l.guess(&dir));
+            let included = guess.map(|one| one.by.clone());
+            let path = included
+                .or_else(|| {
+                    let st = settings?;
+                    st.project_dirs.iter().find_map(|(p, d)| {
+                        (join(&root, d).as_deref() == Some(dir.as_str())).then(|| p.clone())
                     })
-                    .flatten()
-            })
-            .unwrap_or_else(|| basename(&dir).to_string());
-        let mut role = classify_role(&sc.file.path);
-        if role == ModuleRole::Primary
-            && (g.included.iter().any(|inc| under(&dir, inc)) || basename(&root) == "buildSrc")
-        {
-            role = ModuleRole::BuildLogic;
-        }
-        // Without settings it is not known which projects there are.
-        let at = match &found {
-            _ if path == ":" => Some(path.clone()),
-            Some(Found::One(one)) => one.at.clone(),
-            Some(Found::Folder) => Some(path.clone()),
-            Some(Found::Unknown) | None => None,
-        };
-        let guess = guess.and_then(|one| one.at.clone());
-        let looks_like = guess.as_ref().filter(|at| *at != ":");
-        let looks_like = looks_like.and_then(|at| Some(at.rsplit(':').next()?.to_string()));
-        let called = match &at {
-            Some(at) if at == ":" => g.layouts.get(&root).and_then(|l| {
-                // One that has no name has that of its folder, which is known
-                // of each but that of the snapshot.
-                let folder = Some(basename(&dir)).filter(|b| !b.is_empty() && !l.root_unread);
-                l.root.clone().or(folder.map(str::to_string))
-            }),
-            Some(at) => at.rsplit(':').next().map(str::to_string),
-            None => None,
-        };
-        let mut build = root.clone();
-        let mut above = Some(dir.as_str()).filter(|d| !d.is_empty());
-        while let Some(d) = above.filter(|d| under(d, &root) && *d != root) {
-            if basename(d) == "buildSrc" || g.included.iter().any(|inc| inc == d) {
-                build = d.to_string();
-                break;
+                })
+                .unwrap_or(folder);
+            let name = settings
+                .and_then(|st| {
+                    st.renames
+                        .iter()
+                        .find_map(|(p, n, _)| (*p == path).then(|| n.clone()))
+                })
+                .or_else(|| {
+                    (path == ":")
+                        .then(|| {
+                            settings.and_then(|st| match &st.root_name {
+                                Some(Val::Lit { text, .. }) => Some(text.clone()),
+                                _ => None,
+                            })
+                        })
+                        .flatten()
+                })
+                .unwrap_or_else(|| basename(&dir).to_string());
+            let mut role = classify_role(&sc.file.path);
+            if role == ModuleRole::Primary
+                && (g.included.iter().any(|inc| under(&dir, inc)) || basename(&root) == "buildSrc")
+            {
+                role = ModuleRole::BuildLogic;
             }
-            above = Some(dirname(d)).filter(|d| !d.is_empty());
+            // Without settings it is not known which projects there are.
+            let at = match &found {
+                _ if path == ":" => Some(path.clone()),
+                Some(Found::One(one)) => one.at.clone(),
+                Some(Found::Folder) => Some(path.clone()),
+                Some(Found::Unknown) | None => None,
+            };
+            let guess = guess.and_then(|one| one.at.clone());
+            let looks_like = guess.as_ref().filter(|at| *at != ":");
+            let looks_like = looks_like.and_then(|at| Some(at.rsplit(':').next()?.to_string()));
+            let called = match &at {
+                Some(at) if at == ":" => g.layouts.get(&root).and_then(|l| {
+                    // One that has no name has that of its folder, which is known
+                    // of each but that of the snapshot.
+                    let folder = Some(basename(&dir)).filter(|b| !b.is_empty() && !l.root_unread);
+                    l.root.clone().or(folder.map(str::to_string))
+                }),
+                Some(at) => at.rsplit(':').next().map(str::to_string),
+                None => None,
+            };
+            let mut build = root.clone();
+            let mut above = Some(dir.as_str()).filter(|d| !d.is_empty());
+            let perhaps = g.claims.get(&dir).is_some_and(|claim| claim.perhaps);
+            while let Some(d) = above.filter(|d| under(d, &root) && *d != root) {
+                if basename(d) == "buildSrc" || g.included.iter().any(|inc| inc == d) {
+                    build = d.to_string();
+                    break;
+                }
+                above = Some(dirname(d)).filter(|d| !d.is_empty());
+            }
+            g.projects.push(Project {
+                script: s,
+                dir: dir.clone(),
+                build,
+                known: at.is_some(),
+                at: at.or(guess).unwrap_or_else(|| path.clone()),
+                root,
+                path,
+                name: called.clone().or(looks_like).unwrap_or(name),
+                called,
+                role,
+                module: None,
+                bare: false,
+                placed: true,
+                perhaps,
+                again: (k > 0).then_some(Again::Beside),
+                catalogs: HashMap::new(),
+            });
         }
-        g.projects.push(Project {
-            script: s,
-            dir,
-            build,
-            known: at.is_some(),
-            at: at.or(guess).unwrap_or_else(|| path.clone()),
-            root,
-            path,
-            name: called.clone().or(looks_like).unwrap_or(name),
-            called,
-            role,
-            module: None,
-            bare: false,
-            placed: true,
-            catalogs: HashMap::new(),
-        });
+        let of = g.projects.iter().rev().find(|p| p.again.is_none());
+        let Some(p) = of.filter(|p| p.dir != p.root) else {
+            continue;
+        };
+        if g.is_a_root_too(&p.dir) {
+            let top = ":".to_string();
+            g.projects.push(Project {
+                script: s,
+                dir: p.dir.clone(),
+                root: p.dir.clone(),
+                build: p.dir.clone(),
+                path: top.clone(),
+                at: top,
+                known: true,
+                name: p.name.clone(),
+                called: None,
+                role: p.role,
+                module: None,
+                bare: false,
+                placed: true,
+                perhaps: false,
+                again: Some(Again::Root),
+                catalogs: HashMap::new(),
+            });
+        }
     }
 
     g.index_projects();
@@ -7178,11 +7420,12 @@ pub(crate) fn said(
     // The projects of one parent inherit the same.
     let mut inherited: HashMap<usize, std::sync::Arc<BTreeSet<String>>> = HashMap::new();
     let mut out = BTreeMap::new();
-    for p in g.projects.iter().filter(|p| !p.bare) {
+    for p in g.projects.iter().filter(|p| !p.bare && p.again.is_none()) {
         let Some(sc) = g.scripts.get(p.script) else {
             continue;
         };
         let mut said = g.said(p, &mut left);
+        said.root = Some(p.root.clone());
         said.at = p.known.then(|| p.at.clone());
         let parents = g.parents(p);
         if let Some(nearest) = parents.first() {
@@ -7220,7 +7463,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
 
     // Modules.
     for i in 0..g.projects.len() {
-        let Some(p) = g.projects.get(i).filter(|p| !p.bare) else {
+        let Some(p) = g.projects.get(i).filter(|p| !p.bare && p.again.is_none()) else {
             continue;
         };
         let Some(sc) = g.scripts.get(p.script) else {
@@ -7398,21 +7641,45 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
     let mut beside_left = MAX_BESIDE;
     let mut others_left = MAX_BESIDE;
     let plugins: HashSet<usize> = g.conventions.values().copied().collect();
-    // Whether no script is found that looks like that of a project which a
-    // block names. It is then for each that it can be.
+    // Whether no script is found that looks like that of one of the projects
+    // which a block names. It is then for each that it can be.
     let lost: std::cell::RefCell<HashMap<*const Spread, bool>> = Default::default();
     let is_lost = |q: &Project, sp: &Spread| {
         let key = std::ptr::from_ref(sp);
         if let Some(known) = lost.borrow().get(&key) {
             return *known;
         }
-        let looks = |p: &Project| !p.bare && g.seems_to_cover(Some(q), p, sp).is_some();
-        let is = matches!(sp.over, Over::Only(_))
-            && g.spend(g.projects.len())
-            && !g.projects.iter().any(looks);
+        let of_one = |path: &String| Spread {
+            over: Over::Only(vec![path.clone()]),
+            only: Vec::new(),
+            ..sp.clone()
+        };
+        let is = match &sp.over {
+            Over::Only(paths) => paths.iter().map(of_one).any(|sp| {
+                let looks = |p: &Project| !p.bare && g.seems_to_cover(Some(q), p, &sp).is_some();
+                g.spend(g.projects.len()) && !g.projects.iter().any(looks)
+            }),
+            _ => false,
+        };
         lost.borrow_mut().insert(key, is);
         is
     };
+    // Script -> what its project is in other builds.
+    let mut beside: HashMap<usize, Vec<usize>> = HashMap::new();
+    // Script -> the root project that it is of too.
+    let mut root_too: HashMap<usize, &Project> = HashMap::new();
+    // Build root -> how many scripts of projects it has.
+    let mut of_root: HashMap<&str, usize> = HashMap::new();
+    for (i, p) in g.projects.iter().enumerate() {
+        match p.again {
+            Some(Again::Beside) => beside.entry(p.script).or_default().push(i),
+            Some(Again::Root) => {
+                root_too.insert(p.script, p);
+            }
+            None => {}
+        }
+        *of_root.entry(&p.root).or_default() += usize::from(p.module.is_some());
+    }
     // Whether a block for others in one of them reaches any project.
     let reached: std::cell::RefCell<HashMap<*const Spread, bool>> = Default::default();
     for p in &g.projects {
@@ -7519,15 +7786,22 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
         // those of the other projects. Each project keeps the blocks that
         // include itself, and those that reach no project found in the build
         // (never dropped for want of one).
-        let root = g.root_project(&p.root).filter(|r| r.script != p.script);
+        // The same project in other builds.
+        let same = beside.get(&p.script).into_iter().flatten();
+        let beside: Vec<&Project> = same.filter_map(|i| g.projects.get(*i)).collect();
+        let as_root = root_too.get(&p.script).copied();
         let reaches_other = |sp: &Spread| {
+            // What it says as the root project of a build of its own is for the
+            // projects of that.
+            let by = |of: &Project, q: &Project| g.seems_to_cover(Some(of), q, sp).is_some();
             g.projects.iter().any(|q| {
                 q.script != p.script
-                    && q.module.is_some()
-                    && g.seems_to_cover(Some(p), q, sp).is_some()
+                    && (q.module.is_some() || q.again == Some(Again::Beside))
+                    && (by(p, q) || as_root.is_some_and(|root| by(root, q)))
             })
         };
-        // What a project without a script gets from this one stands here.
+        // What a project without a script gets from this one stands here, and
+        // what it may get where no other project gets that.
         let bare_of: std::cell::RefCell<HashMap<*const Spread, bool>> = Default::default();
         let reaches_bare = |sp: &Spread| {
             let key = std::ptr::from_ref(sp);
@@ -7536,7 +7810,8 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             }
             let named = |v: &&Project| v.bare && v.name != SOME;
             let reaches = g.spend(g.projects.len())
-                && (g.projects.iter().filter(named)).any(|v| g.covers(Some(p), v, sp).is_some());
+                && (g.projects.iter().filter(named))
+                    .any(|v| g.covers(Some(p), v, sp).is_some_and(|known| known));
             bare_of.borrow_mut().insert(key, reaches);
             reaches
         };
@@ -7569,88 +7844,108 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                     })
             })
         };
-        let from = |q: &Project, d: &RawGradleDep| {
+        let from = |q: &Project, p: &Project, d: &RawGradleDep| {
             let covered = |sp: &Spread| {
                 sp.over != Over::Any
                     && (g.seems_to_cover(Some(q), p, sp).is_some()
                         || (!p.known && is_lost(q, sp) && g.covers(Some(q), p, sp).is_some()))
             };
-            d.spread.as_ref().is_some_and(covered)
+            g.runs_in(q, &d.given) && d.spread.as_ref().is_some_and(covered)
         };
+        let runs = |given: &[Pred]| g.runs_in(p, given);
         let own = sources
             .iter()
             .filter_map(|&s| Some((s, g.scripts.get(s)?)))
             .flat_map(|(i, s)| {
                 (s.facts.deps.iter())
-                    .filter(move |d| for_own(i, &d.spread))
-                    .map(move |d| (i, d, s.file))
+                    .filter(move |d| runs(&d.given) && for_own(i, &d.spread))
+                    .map(move |d| (i, p, d, s.file))
             });
-        let inherited = root
-            .and_then(|r| Some((r, g.scripts.get(r.script)?)))
-            .into_iter()
-            .flat_map(|(r, rs)| {
-                (rs.facts.deps.iter())
-                    .filter(move |d| from(r, d))
-                    .map(move |d| (r.script, d, rs.file))
-            });
-        let mut of_others: Vec<(usize, &RawGradleDep, &SourceFile)> = Vec::new();
-        for crosser in g.crossers.get(&p.root).into_iter().flatten() {
-            let q = g.projects.get(crosser.project);
-            let Some(q) = q.filter(|q| q.script != p.script) else {
-                continue;
-            };
-            // Its own script, and the convention plugins that it gets.
-            let own = (q.path != ":").then_some(q.script);
-            let gets = (crosser.scripts.iter().map(|(s, _)| *s)).filter(|s| plugins.contains(s));
-            let scripts = own.into_iter().chain(gets);
-            let of = |s: usize| Some((s, g.scripts.get(s)?));
-            let scripts: Vec<(usize, &Script<'_>)> = scripts.filter_map(of).collect();
-            let count = |s: &Script<'_>| s.facts.for_others[0].len();
-            let more = scripts.iter().map(|(_, s)| count(s)).sum();
-            let Some(left) = others_left.checked_sub(more) else {
-                out.diag(
+        let mut inherited: Vec<(usize, &Project, &RawGradleDep, &SourceFile)> = Vec::new();
+        let mut of_others: Vec<(usize, &Project, &RawGradleDep, &SourceFile)> = Vec::new();
+        for p in beside.iter().copied().chain([p]) {
+            let root = g.root_project(&p.root).filter(|r| r.script != p.script);
+            if let Some((r, rs)) = root.and_then(|r| Some((r, g.scripts.get(r.script)?))) {
+                let deps = rs.facts.deps.iter().filter(|d| from(r, p, d));
+                inherited.extend(deps.map(|d| (r.script, r, d, rs.file)));
+            }
+            for crosser in g.crossers.get(&p.root).into_iter().flatten() {
+                let q = g.projects.get(crosser.project);
+                let Some(q) = q.filter(|q| q.script != p.script) else {
+                    continue;
+                };
+                // Its own script, and the convention plugins that it gets.
+                let own = (q.path != ":").then_some(q.script);
+                let gets =
+                    (crosser.scripts.iter().map(|(s, _)| *s)).filter(|s| plugins.contains(s));
+                let scripts = own.into_iter().chain(gets);
+                let of = |s: usize| Some((s, g.scripts.get(s)?));
+                let scripts: Vec<(usize, &Script<'_>)> = scripts.filter_map(of).collect();
+                let count = |s: &Script<'_>| s.facts.for_others[0].len();
+                let more = scripts.iter().map(|(_, s)| count(s)).sum();
+                let Some(left) = others_left.checked_sub(more) else {
+                    out.diag(
                     sc.file.at(None),
                     Severity::Warn,
                     DiagCode::CountCap,
                     "too many blocks for other projects; some of their dependencies are left out"
                         .to_string(),
                 );
-                break;
-            };
-            others_left = left;
-            for (script, qs) in scripts {
-                let [deps, _, _] = &qs.facts.for_others;
-                let deps = deps.iter().filter_map(|k| qs.facts.deps.get(*k));
-                of_others.extend(deps.filter(|d| from(q, d)).map(|d| (script, d, qs.file)));
+                    break;
+                };
+                others_left = left;
+                for (script, qs) in scripts {
+                    let [deps, _, _] = &qs.facts.for_others;
+                    let deps = deps.iter().filter_map(|k| qs.facts.deps.get(*k));
+                    of_others.extend(
+                        deps.filter(|d| from(q, p, d))
+                            .map(|d| (script, q, d, qs.file)),
+                    );
+                }
             }
         }
         // A plugin that several projects get says the same once.
-        // The projects without a script whose rows are kept here.
-        let mut bare: Vec<&Project> = Vec::new();
+        // The projects without a script whose rows are kept here, and what the
+        // project is in other builds.
+        let mut bare: Vec<&Project> = beside.clone();
         let mut bare_known: HashSet<usize> = HashSet::new();
         let mut bare_unread = false;
         let mut last_spread: Option<&Spread> = None;
-        let mut astray = false;
+        // The packages of which it is not known that this project, or one
+        // without a script whose rows are kept here, has them.
         let mut unplaced: BTreeSet<String> = BTreeSet::new();
+        let mut placed: BTreeSet<String> = BTreeSet::new();
+        let reaches_any_other = of_root.get(p.root.as_str()).is_some_and(|n| *n > 1);
+        let has_settings = g.layouts.contains_key(&p.root);
+        let is_placed = |q: &Project, sp: &Spread| {
+            // One that can be that of a script counts there.
+            let at_home =
+                |v: &Project| v.bare && v.placed && g.covers(Some(q), v, sp) == Some(true);
+            let here = |p: &Project| g.covers(Some(q), p, sp) == Some(true);
+            // What is not known to be for another project is for the one whose
+            // script it is, unless that is there to say something of others.
+            let of_itself = sp.over == Over::Any
+                && !(q.path == ":" && q.script == p.script && reaches_any_other);
+            of_itself
+                || (!p.perhaps && (here(p) || beside.iter().any(|t| here(t))))
+                || (q.script == p.script
+                    && (!has_settings
+                        || (g.spend(g.projects.len()) && g.projects.iter().any(at_home))))
+        };
+        let mut last_placed: Option<(*const Spread, bool)> = None;
         let mut said_once: HashSet<*const RawGradleDep> = HashSet::new();
         let mut named: BTreeSet<String> = BTreeSet::new();
         let all = own.chain(inherited).chain(of_others);
-        for (script, d, f) in all.filter(|(_, d, _)| said_once.insert(std::ptr::from_ref(*d))) {
+        for (script, q, d, f) in all.filter(|(_, _, d, _)| said_once.insert(std::ptr::from_ref(*d)))
+        {
             // Of what other scripts say for others nothing is kept here.
             let here = d.spread.as_ref().filter(|sp| sp.over != Over::Any);
             let here = here.filter(|_| sources.contains(&script));
             if let Some(sp) = here.filter(|sp| last_spread.replace(*sp) != Some(*sp)) {
                 // Too many of them to look at each.
                 bare_unread |= !g.spend(g.projects.len());
-                astray = false;
                 let own = g.seems_to_cover(Some(p), p, sp).is_some();
                 for v in g.projects.iter().filter(|_| !bare_unread) {
-                    // It is kept here for want of the project that it is for.
-                    astray |= !own
-                        && !v.bare
-                        && v.script != p.script
-                        && !v.known
-                        && g.covers(Some(p), v, sp).is_some();
                     if !v.bare || g.covers(Some(p), v, sp).is_none() {
                         continue;
                     }
@@ -7663,7 +7958,17 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                     }
                 }
             }
-            let astray = astray && here.is_some();
+            let holds = |cond: &Pred| g.meets(q, cond) == Some(true);
+            let is_known = match (&d.spread, last_placed) {
+                _ if !d.given.iter().all(holds) => false,
+                (None, _) => true,
+                (Some(sp), Some((last, known))) if std::ptr::eq(last, sp) => known,
+                (Some(sp), _) => {
+                    let known = is_placed(q, sp);
+                    last_placed = Some((sp, known));
+                    known
+                }
+            };
             g.at.set(Some(script));
             let scope = config_scope(&d.config, d.buildscript, d.test_set);
             let mut notes: Vec<(DiagCode, String)> = Vec::new();
@@ -7701,7 +8006,8 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             };
             for (n, s) in ns {
                 let package = coordinate(&n).map(|(g, a, _)| maven_coord(&g, &a).name);
-                unplaced.extend(package.clone().filter(|_| astray));
+                let of = if is_known { &mut placed } else { &mut unplaced };
+                of.extend(package.clone());
                 named.extend(package);
                 // Platform rows keep today's verdict (`not_computed`).
                 let v = verdict.clone().filter(|_| s != Scope::Import);
@@ -7714,7 +8020,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             }
             continue;
         }
-        for name in &unplaced {
+        for name in unplaced.difference(&placed) {
             out.together(module, name.clone(), vec![Together::unknown()]);
             named.remove(name);
         }

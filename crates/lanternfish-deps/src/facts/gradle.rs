@@ -469,6 +469,17 @@ impl GradleSnapshot {
                 limits,
             },
         );
+        // The settings can give the script of a project another name.
+        for (f, text) in &texts {
+            if s.said.contains_key(&f.path) && s.plugin_scripts.contains(&f.path) {
+                s.plugin_scripts.retain(|path| *path != f.path);
+                s.scripts.push(Text {
+                    path: f.path.clone(),
+                    blob_oid: f.blob_oid.clone(),
+                    text: (*text).to_string(),
+                });
+            }
+        }
         for t in s.scripts.iter().chain(&s.settings) {
             s.blobs.insert(t.path.clone(), t.blob_oid.clone());
         }
@@ -479,9 +490,13 @@ impl GradleSnapshot {
         s
     }
 
-    /// The build root of `path`: the nearest ancestor holding a settings
-    /// script, else the snapshot root.
+    /// The build root of `path`: the folder of the settings that have the
+    /// project, or the nearest ancestor holding a settings script, else the
+    /// snapshot root.
     fn root_of(&self, path: &str) -> String {
+        if let Some(root) = self.said.get(path).and_then(|said| said.root.clone()) {
+            return root;
+        }
         let dir = dirname(path);
         self.roots
             .iter()
@@ -502,11 +517,7 @@ impl GradleSnapshot {
         };
         let path_of = |s: &Text| self.said.get(&s.path).and_then(|said| said.at.as_deref());
         let of = project_dir(root, path);
-        let is = |s: &&Text| {
-            dirname(&s.path) == of
-                && script_kind(&s.path) == Some(ScriptKind::Build)
-                && path_of(s).is_none()
-        };
+        let is = |s: &&Text| dirname(&s.path) == of && path_of(s).is_none();
         let mut of_build = self
             .scripts
             .iter()

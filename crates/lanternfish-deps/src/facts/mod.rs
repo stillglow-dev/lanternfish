@@ -80,10 +80,13 @@ use crate::version::{Scheme, Version};
 /// Gradle build has the name, the path and the folder that its settings give it
 /// (`jvm/gradle_layout.rs`), and what goes by one that is not known is open; a
 /// text with a value in it is compared as Groovy or Kotlin does it; and projects
-/// without a script count beside those with one. Bump it
+/// without a script count beside those with one. 70: loops and functions of
+/// settings are followed, a project beside its settings or with some of its own
+/// goes by the build that includes it, one of two builds by both, and a row that
+/// rests on a project that is not known is open. Bump it
 /// with every change of these rules: only facts of the same version are
 /// served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "57";
+pub const RESOLVER_VERSION: &str = "70";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

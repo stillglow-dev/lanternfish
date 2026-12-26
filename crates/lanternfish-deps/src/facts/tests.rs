@@ -3409,3 +3409,49 @@ fn a_platform_of_the_build_is_found_by_its_settings() {
     let none = format!("{include}project(':bom').name = 'z'\n");
     assert_eq!(value(&none).as_deref(), Some(">=1.4"));
 }
+
+/// A project that is not below its settings, or has some of its own, has the
+/// forced version of the build that includes it, and so does one whose script
+/// has another name.
+#[test]
+fn a_project_is_one_of_the_build_that_includes_it() {
+    let app = "dependencies {\n  implementation 'g:a:1.4'\n}\n";
+    let root = "subprojects { configurations.all { resolutionStrategy.force 'g:a:1.5' } }\n";
+    let value = |settings: &str, script: &str, more: &[(&str, &str)]| {
+        let mut files = vec![
+            ("main/settings.gradle", settings),
+            ("main/build.gradle", root),
+            (script, app),
+        ];
+        files.extend_from_slice(more);
+        let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", files)];
+        let m = gradle_facts(&spec, "g", script);
+        build(&m, gfact(&m, "g:a", Role::Direct)).value
+    };
+    let beside = "include 'dep'\nproject(':dep').projectDir = file('../node/dep')\n";
+    let own = [("main/dep/settings.gradle", "")];
+    let named = "include 'dep'\nproject(':dep').buildFileName = 'x.gradle'\n";
+    for (settings, script, more) in [
+        ("include 'dep'\n", "main/dep/build.gradle", &[][..]),
+        ("include 'dep'\n", "main/dep/build.gradle", &own),
+        (beside, "node/dep/build.gradle", &[]),
+        ("includeFlat 'dep'\n", "dep/build.gradle", &[]),
+        (named, "main/dep/x.gradle", &[]),
+    ] {
+        let value = value(settings, script, more);
+        assert_eq!(value.as_deref(), Some("1.5"), "{settings} {script}");
+    }
+    // Each script has its facts once, whatever its name is.
+    let files = [
+        (
+            "settings.gradle",
+            "include 'dep', 'b'\nproject(':dep').buildFileName = 'x.gradle'\n",
+        ),
+        ("dep/x.gradle", app),
+        ("b/build.gradle", app),
+    ];
+    let g = GradleSnapshot::from_files(&snap("g", "main"), &self::files(&files), &Limits::DEFAULT);
+    let all = g.resolve(None, &Limits::DEFAULT);
+    let paths: Vec<&str> = all.iter().map(|m| m.manifest_path.as_str()).collect();
+    assert_eq!(paths, ["b/build.gradle", "dep/x.gradle"]);
+}

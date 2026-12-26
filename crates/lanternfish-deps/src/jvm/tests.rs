@@ -5307,7 +5307,9 @@ fn a_filter_of_projects_is_read_or_open() {
         ("x && y", MAYBE),
         ("x || y", MAYBE),
         ("(x || it.name == 'app') && it.name != 'lib'", YES),
-        ("it.name.contains('app')", MAYBE),
+        ("it.name.contains('ap')", YES),
+        ("it.name.contains('lib')", NO),
+        ("!it.name.contains('app')", NO),
         ("it.name == 'lib' || it.name == 'app'", YES),
         ("it.name == 'lib' || it.name == 'x'", NO),
         ("it.name == 'lib' || x", MAYBE),
@@ -7779,9 +7781,8 @@ fn a_project_is_told_from_the_others() {
         ("app/build.gradle", ""),
         ("lib/build.gradle", ""),
     ];
-    // `:app:z` has no script, and may be one of them: that is said here.
-    let all = ["app/build.gradle", "build.gradle", "lib/build.gradle"];
-    assert_eq!(modules_with(&files, "g:c"), all);
+    let both = ["app/build.gradle", "lib/build.gradle"];
+    assert_eq!(modules_with(&files, "g:c"), both);
     // In Kotlin brackets on a line of their own are no arguments.
     let text = format!(
         "{APP_ROW}configurations {{\n val mine by configurations.getting\n (artifacts) {{ archives(x) }}\n}}\n"
@@ -7811,8 +7812,13 @@ fn a_project_has_the_name_that_its_settings_give_it() {
     let rule = FORCE_5.trim_end();
     let moved = "include 'core', 'lib'\nproject(':core').projectDir = file('modules/my-core')\n";
     let renamed = "include 'my', 'lib'\nproject(':my').name = 'core'\n";
-    let looped = "include 'core', 'lib'\nrootProject.children.each { it.name = 'r-' + it.name }\n";
+    let looped = "include 'core', 'lib'\nrootProject.children.each { it.name = x + it.name }\n";
+    let read = "include 'core', 'lib'\nrootProject.children.each { it.name = 'r-' + it.name }\n";
     for (settings, folder, cond, want) in [
+        (read, "core", "name == 'core'", NO),
+        (read, "core", "name == 'r-core'", MAYBE),
+        (read, "core", "path == ':r-core'", MAYBE),
+        (read, "core", "name.startsWith('core')", NO),
         (moved, "modules/my-core", "name == 'core'", MAYBE),
         (moved, "modules/my-core", "name == 'my-core'", NO),
         (moved, "modules/my-core", "project.name == 'core'", MAYBE),
@@ -7875,6 +7881,8 @@ fn a_project_has_the_name_that_its_settings_give_it() {
             MAYBE,
         ),
         (looped, "core", "project(':r-core')", MAYBE),
+        (read, "core", "project(':r-core')", YES),
+        (read, "core", "project(':r-lib')", NO),
         (looped, "core", "subprojects", YES),
         // Whatever its name is, it is not the root project.
         (looped, "core", "project(':')", NO),
@@ -7930,10 +7938,12 @@ fn the_root_project_can_have_a_name_that_is_not_known() {
         ("settings.rootProject.name = 'root'", "name == 'x'", NO),
         ("rootProject.setName('root')", "name == 'x'", NO),
         ("rootProject.with { name = 'root' }", "name == 'x'", NO),
-        ("rootProject.name = 'ro' + 'ot'", "name == 'x'", MAYBE),
+        ("rootProject.name = 'ro' + 'ot'", "name == 'x'", NO),
+        ("rootProject.name = 'ro' + y", "name == 'x'", MAYBE),
         ("rootProject.name = \"$x\"", "name == 'x'", MAYBE),
         ("if (x) rootProject.name = 'root'", "name == 'x'", MAYBE),
-        ("def p = rootProject\np.name = 'root'", "name == 'x'", MAYBE),
+        ("def p = rootProject\np.name = 'root'", "name == 'x'", NO),
+        ("def p = y\np.name = 'root'", "name == 'x'", MAYBE),
         ("", "name == 'x'", MAYBE),
         ("", "path == ':x'", NO),
         ("", "path == ':'", MAYBE),
@@ -8579,4 +8589,396 @@ fn a_platform_in_a_folder_that_is_not_known_may_be_passed_on() {
     assert_eq!(lib(":w"), NO);
     // There is no such project, and one of that name is another.
     assert_eq!(lib(":q:w"), ANY);
+}
+
+/// The scripts whose modules have a row of `g:c`, with a `?` where it is not
+/// known that the project has it.
+fn rows_of_c(files: &[(&str, &str)]) -> Vec<String> {
+    let out = run(files);
+    let mut all: Vec<String> = Vec::new();
+    for d in out
+        .dependencies
+        .iter()
+        .filter(|d| d.coordinate.name == "g:c")
+    {
+        let of = |t: &&(ModuleIdx, String, Vec<crate::version::Together>)| {
+            t.0 == d.module && t.1 == "g:c"
+        };
+        let open = out
+            .together
+            .iter()
+            .find(of)
+            .is_some_and(|t| t.2 == [crate::version::Together::unknown()]);
+        let path = &out.modules[d.module.0 as usize].manifest_path;
+        all.push(format!("{path}{}", if open { "?" } else { "" }));
+    }
+    all.sort();
+    all
+}
+
+/// The files of a build, with an empty script in each of `folders`.
+fn with_scripts<'t>(files: &[(&'t str, &'t str)], scripts: &[&'t str]) -> Vec<(&'t str, &'t str)> {
+    let more = scripts.iter().map(|path| (*path, ""));
+    files.iter().copied().chain(more).collect()
+}
+
+/// A row that rests on what is not known is marked, and one that is known not
+/// to be for a project is not listed there. By Gradle 7.6, 8.14 and 9.2.
+#[test]
+fn a_row_that_may_be_of_another_project_is_marked() {
+    let dep = "dependencies { api 'g:c:1' }";
+    let settings = "include 'x-bom'\n['a','b'].each { include \"x-$it\"; project(\":x-$it\").projectDir = file(\"mods/x-$it\") }\n";
+    let bom = [
+        "mods/x-a/build.gradle",
+        "mods/x-b/build.gradle",
+        "x-bom/build.gradle",
+    ];
+    let rows = |settings: &str, root: &str| {
+        let files = [("settings.gradle", settings), ("build.gradle", root)];
+        rows_of_c(&with_scripts(&files, &bom))
+    };
+    let both = ["mods/x-a/build.gradle", "mods/x-b/build.gradle"];
+    let of = |cond: &str| format!("subprojects {{ if ({cond}) {{ {dep} }} }}\n");
+    for cond in [
+        "name != 'x-bom'",
+        "!name.contains('bom')",
+        "!(name in ['x-bom', 'z'])",
+        "project.name != 'x-bom'",
+        "!name.endsWith('bom')",
+    ] {
+        assert_eq!(rows(settings, &of(cond)), both, "{cond}");
+    }
+    // Beside a list that is not known the name stands as it is written.
+    let computed = settings.replace("['a','b']", "y");
+    let open = ["mods/x-a/build.gradle?", "mods/x-b/build.gradle?"];
+    assert_eq!(rows(&computed, &of("name != 'x-bom'")), open);
+    // What goes by more than the name may leave out any of them.
+    let each = [
+        "mods/x-a/build.gradle?",
+        "mods/x-b/build.gradle?",
+        "x-bom/build.gradle?",
+    ];
+    for cond in [
+        "file('src').exists()",
+        "project.file('src').exists()",
+        "plugins.hasPlugin('java')",
+        "name =~ 'x'",
+        "parent.name == 'x'",
+        &["name != 'y'"; 60].join(" && "),
+    ] {
+        assert_eq!(rows(settings, &of(cond)), each, "{cond}");
+    }
+    let half = of("name != 'x-bom' && y.parent.z");
+    assert_eq!(rows(settings, &half), each[..2]);
+    // One that is the same for all of them leaves out none.
+    let all = [
+        "mods/x-a/build.gradle",
+        "mods/x-b/build.gradle",
+        "x-bom/build.gradle",
+    ];
+    for cond in [
+        "JavaVersion.current().isJava8()",
+        "y",
+        "y.project.name != 'x-bom'",
+        "y.parent.name == 'x'",
+        "project.hasProperty('y')",
+    ] {
+        assert_eq!(rows(settings, &of(cond)), all, "{cond}");
+    }
+    // A condition in the `dependencies` too, and one with a name for each.
+    let inner = "subprojects { dependencies { if (name != 'x-bom') { api 'g:c:1' } } }\n";
+    assert_eq!(rows(settings, inner), both);
+    let inner =
+        "subprojects { p -> if (p.file('src').exists()) { p.dependencies { api 'g:c:1' } } }\n";
+    assert_eq!(rows(settings, inner), each);
+    // Neither has a name of the script anything to do with the project.
+    let own = format!("def file = y\nsubprojects {{ if (file) {{ {dep} }} }}\n");
+    assert_eq!(rows(settings, &own), all);
+    let own = "subprojects { p -> y.each { file -> if (z(p, file)) { p.dependencies { api 'g:c:1' } } } }\n";
+    assert_eq!(rows(settings, own), all);
+    // Each block is looked at for itself.
+    let next = format!(
+        "subprojects {{ if (file('x').exists()) {{ dependencies {{ api 'g:b:1' }} }}\n {dep} }}\n"
+    );
+    assert_eq!(rows(settings, &next), all);
+    // `else` is for the others.
+    let other = format!("subprojects {{ if (name == 'x-bom') {{ }} else {{ {dep} }} }}\n");
+    assert_eq!(rows(settings, &other), both);
+    let some =
+        format!("configure(subprojects.findAll {{ it.file('src').exists() }}) {{ {dep} }}\n");
+    assert_eq!(rows(settings, &some), each);
+    // Of a list that is not read it is not known whether it has any of them, but
+    // where there is only one project.
+    let list = format!("configure(y) {{ {dep} }}\n");
+    assert_eq!(rows(settings, &list), ["build.gradle?"]);
+    assert_eq!(rows_of_c(&[("build.gradle", &list)]), ["build.gradle"]);
+    // Of a project that is not found.
+    let lost = format!("project(':z') {{ {dep} }}\n");
+    assert_eq!(
+        rows("include y\nproject(\":$y\").projectDir = file(y)\n", &lost),
+        [
+            "build.gradle?",
+            "mods/x-a/build.gradle?",
+            "mods/x-b/build.gradle?",
+            "x-bom/build.gradle?",
+        ]
+    );
+}
+
+/// A condition on the name of the project in its own script is worked out. By
+/// Gradle 7.6, 8.14 and 9.2.
+#[test]
+fn a_condition_on_the_own_name_is_worked_out() {
+    let app = |settings: &str, cond: &str| {
+        let row = format!("if ({cond}) {{ dependencies {{ api 'g:c:1' }} }}\n");
+        let files = [
+            ("settings.gradle", settings),
+            ("build.gradle", ""),
+            ("app/build.gradle", &row),
+        ];
+        rows_of_c(&files)
+    };
+    let include = "include 'app'\n";
+    let none: [&str; 0] = [];
+    for (cond, want) in [
+        ("name == 'app'", &["app/build.gradle"][..]),
+        ("project.name == 'app'", &["app/build.gradle"]),
+        ("path == ':app'", &["app/build.gradle"]),
+        ("name == 'x'", &none),
+        ("project.name != 'app'", &none),
+        ("path in [':x', ':y']", &none),
+        ("name.startsWith('x')", &none),
+        ("y", &["app/build.gradle"]),
+    ] {
+        assert_eq!(app(include, cond), want, "{cond}");
+    }
+    let unnamed = "include 'app'\nproject(':app').name = y\n";
+    assert_eq!(app(unnamed, "name == 'x'"), ["app/build.gradle?"]);
+    // A rule goes by it as well, and so does what `else` has.
+    let rule = |cond: &str| {
+        let text = format!("{APP_ROW}if ({cond}) {{ {} }}\n", FORCE_5.trim_end());
+        let files = [
+            ("settings.gradle", include),
+            ("build.gradle", ""),
+            ("app/build.gradle", &text),
+        ];
+        said(&files, "app/build.gradle")
+    };
+    assert_eq!(
+        (rule("name == 'app'"), rule("name == 'x'")),
+        (strings(MAYBE), strings(NO))
+    );
+    let other = "if (name == 'app') { } else { dependencies { api 'g:c:1' } }\n";
+    let files = [("settings.gradle", include), ("app/build.gradle", other)];
+    assert!(rows_of_c(&files).is_empty());
+}
+
+/// A project that is not below its settings, or has some of its own, goes by
+/// the scripts of the build that includes it. By Gradle 7.6, 8.14 and 9.2.
+#[test]
+fn a_project_beside_its_settings_has_the_rules_of_its_build() {
+    let force = format!(
+        "subprojects {{ {} }}\nproject(':dep') {{ dependencies {{ api 'g:c:1' }} }}\n",
+        FORCE_5.trim_end()
+    );
+    let of = |settings: &str, script: &str, more: &[(&str, &str)]| {
+        let mut files = vec![
+            ("main/settings.gradle", settings),
+            ("main/build.gradle", force.as_str()),
+            (script, APP_ROW),
+        ];
+        files.extend_from_slice(more);
+        (said(&files, script), rows_of_c(&files))
+    };
+    let known = |script: &str| (strings(YES), vec![script.to_string()]);
+    let beside = "include 'dep'\nproject(':dep').projectDir = file('../node/dep')\n";
+    assert_eq!(
+        of(beside, "node/dep/build.gradle", &[]),
+        known("node/dep/build.gradle")
+    );
+    assert_eq!(
+        of("includeFlat 'dep'\n", "dep/build.gradle", &[]),
+        known("dep/build.gradle")
+    );
+    // With settings of its own, that have no projects or some.
+    let own = ("main/dep/settings.gradle", "rootProject.name = 'dep'\n");
+    let script = "main/dep/build.gradle";
+    assert_eq!(of("include 'dep'\n", script, &[own]), known(script));
+    let own = ("main/dep/settings.gradle", "include 'sub'\n");
+    let sub = ("main/dep/sub/build.gradle", APP_ROW);
+    assert_eq!(of("include 'dep'\n", script, &[own, sub]), known(script));
+    let both = "include 'dep', 'dep:sub'\n";
+    assert_eq!(of(both, script, &[own, sub]), known(script));
+    // What its script says of the projects of its own build is for those.
+    let text = format!("{APP_ROW}subprojects {{ {} }}\n", FORCE_5.trim_end());
+    let files = [
+        ("settings.gradle", "include 'dep'\n"),
+        ("build.gradle", ""),
+        ("dep/settings.gradle", "include 'sub'\n"),
+        ("dep/build.gradle", text.as_str()),
+        ("dep/sub/build.gradle", APP_ROW),
+    ];
+    assert_eq!(said(&files, "dep/sub/build.gradle"), YES);
+    assert_eq!(said(&files, "dep/build.gradle"), NO);
+    let mut files = files;
+    files[3].1 = "subprojects { dependencies { api 'g:c:1' } }\n";
+    assert_eq!(rows_of_c(&files), ["dep/sub/build.gradle"]);
+    // The properties of the root project count for it.
+    let files = [
+        ("main/settings.gradle", beside),
+        ("main/gradle.properties", "v=1.7\n"),
+        ("main/build.gradle", ""),
+        ("node/dep/build.gradle", "dependencies { api \"g:a:$v\" }\n"),
+    ];
+    let out = run(&files);
+    assert_eq!(raw(one(&out, "node/dep/build.gradle", "g:a")), Some("1.7"));
+}
+
+/// A project that two builds have goes by both of them, where they differ it
+/// is not known. By Gradle 7.6, 8.14 and 9.2, one build after the other.
+#[test]
+fn a_project_of_two_builds_goes_by_both() {
+    let rule = format!("subprojects {{ {} }}\n", FORCE_5.trim_end());
+    let row = "subprojects { dependencies { api 'g:c:1' } }\n";
+    let shared = "include 'dep'\nproject(':dep').projectDir = file('../a/dep')\n";
+    let of = |a: &str, b: &str| {
+        let files = [
+            ("a/settings.gradle", "include 'dep'\n"),
+            ("a/build.gradle", a),
+            ("a/dep/build.gradle", APP_ROW),
+            ("b/settings.gradle", shared),
+            ("b/build.gradle", b),
+        ];
+        (said(&files, "a/dep/build.gradle"), rows_of_c(&files))
+    };
+    let row_of = vec!["a/dep/build.gradle".to_string()];
+    assert_eq!(of("", ""), (strings(NO), vec![]));
+    assert_eq!(of(&rule, &rule), (strings(YES), vec![]));
+    let differ = ["1.4 & force=1.5 ? ", "1.4 ? "];
+    assert_eq!(of(&rule, ""), (strings(&differ), vec![]));
+    let other = ["1.4 ? ", "1.4 & force=1.5 ? "];
+    assert_eq!(of("", &rule), (strings(&other), vec![]));
+    assert_eq!(of(row, "").1, row_of);
+    assert_eq!(of("", row).1, row_of);
+}
+
+/// One with settings of its own, in a folder that the settings above can put a
+/// project in, may be one of theirs.
+#[test]
+fn a_project_with_settings_can_be_one_of_others() {
+    let of = |settings: &str| {
+        let root = format!(
+            "subprojects {{ {}\n dependencies {{ api 'g:c:1' }} }}\n",
+            FORCE_5.trim_end()
+        );
+        let files = [
+            ("settings.gradle", settings),
+            ("build.gradle", root.as_str()),
+            ("m/x/settings.gradle", ""),
+            ("m/x/build.gradle", APP_ROW),
+        ];
+        (said(&files, "m/x/build.gradle"), rows_of_c(&files))
+    };
+    let open = (
+        strings(&["1.4 ? force=1.5 & force=?"]),
+        vec!["m/x/build.gradle?".to_string()],
+    );
+    let alone = (strings(NO), vec!["build.gradle".to_string()]);
+    assert_eq!(of("include \"m:$y\"\n").1, open.1);
+    assert_eq!(of("include \"m:$y\"\n").0, ["1.4 & force=1.5 ? force=?"]);
+    assert_eq!(
+        of("include y\nproject(\":$y\").projectDir = file(\"m/$y\")\n").1,
+        open.1
+    );
+    assert_eq!(of("include 'a'\n"), alone);
+    assert_eq!(of("include \"n:$y\"\n"), alone);
+}
+
+/// The settings can give the script of a project another name. By Gradle 7.6,
+/// 8.14 and 9.2.
+#[test]
+fn a_script_can_have_the_name_that_the_settings_give_it() {
+    let settings = "include 'core', 'lib'\nrootProject.children.each { it.name = 'x-' + it.name\n it.buildFileName = \"${it.name}.gradle\" }\n";
+    let root = "project(':x-core') { configurations.all { resolutionStrategy.force 'g:a:1.5' } }\n";
+    let files = [
+        ("settings.gradle", settings),
+        ("build.gradle", root),
+        ("core/x-core.gradle", APP_ROW),
+        ("core/build.gradle", "dependencies { api 'g:c:1' }\n"),
+        ("lib/x-lib.gradle", APP_ROW),
+        ("lib/other.gradle", "dependencies { api 'g:c:1' }\n"),
+    ];
+    assert_eq!(said(&files, "core/x-core.gradle"), YES);
+    assert_eq!(said(&files, "lib/x-lib.gradle"), NO);
+    assert!(rows_of_c(&files).is_empty());
+    let out = run(&files);
+    let mut scripts: Vec<&str> = out
+        .modules
+        .iter()
+        .map(|m| m.manifest_path.as_str())
+        .collect();
+    scripts.sort_unstable();
+    assert_eq!(
+        scripts,
+        ["build.gradle", "core/x-core.gradle", "lib/x-lib.gradle"]
+    );
+    // There is no such file, and the one that there is stays.
+    let files = [
+        (
+            "settings.gradle",
+            "include 'core'\nproject(':core').buildFileName = 'no.gradle'\n",
+        ),
+        ("core/build.gradle", APP_ROW),
+    ];
+    assert_eq!(deps(&run(&files), "core/build.gradle", "g:a").len(), 1);
+}
+
+/// Scripts that settings apply, and functions that stand above of what they
+/// change, give projects their folders. By Gradle 7.6, 8.14 and 9.2.
+#[test]
+fn a_rule_finds_a_project_that_a_script_or_a_function_moves() {
+    let root = format!("project(':core') {{ {} }}\n", FORCE_5.trim_end());
+    let renamed = format!("project(':q-core') {{ {} }}\n", FORCE_5.trim_end());
+    let moved = "rootProject.children.each { it.projectDir = file(\"mods/$it.name\") }\n";
+    let applied = format!("apply from: 'inc.gradle'\n{moved}");
+    let above = "def nm(p) { p.name = 'q-' + p.name }\ninclude 'core', 'lib'\nrootProject.children.each { nm(it) }\n";
+    for (settings, root, folder) in [
+        (applied.as_str(), &root, "mods/core"),
+        (above, &renamed, "core"),
+    ] {
+        let script = format!("{folder}/build.gradle");
+        let lib = script.replace("core", "lib");
+        let files = [
+            ("settings.gradle", settings),
+            ("inc.gradle", "include 'core', 'lib'\n"),
+            ("build.gradle", root.as_str()),
+            (&script, APP_ROW),
+            (&lib, APP_ROW),
+        ];
+        assert_eq!(said(&files, &script), YES, "{settings}");
+        assert_eq!(said(&files, &lib), NO, "{settings}");
+    }
+}
+
+/// An enforced platform reaches only projects of the same build.
+#[test]
+fn a_platform_stays_in_its_build() {
+    let files = [
+        ("a/settings.gradle", "include 'x'\n"),
+        (
+            "a/x/build.gradle",
+            "dependencies { api enforcedPlatform('g:p:1') }\n",
+        ),
+        ("b/settings.gradle", "include 'y'\n"),
+        (
+            "b/y/build.gradle",
+            "dependencies { api 'g:a:1.4'\n api project(':no') }\n",
+        ),
+        (
+            "a/z/build.gradle",
+            "dependencies { api 'g:a:1.4'\n api project(':no') }\n",
+        ),
+    ];
+    assert_eq!(said(&files, "b/y/build.gradle"), NO);
+    assert_eq!(said(&files, "a/z/build.gradle"), ["1.4 ? force=?"]);
 }
