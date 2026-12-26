@@ -2107,7 +2107,15 @@ mod tests {
             (BLAME, &blame, skip.to_vec()),
             (READ_COMMIT, &read, skip.to_vec()),
         ] {
-            crate::meta::line_tests::assert_one_line_each(tool, r, &skip, |r| concise(tool, r));
+            crate::meta::line_tests::assert_one_line_each(tool, r, &skip, |r| {
+                let t = concise(tool, r);
+                // In blame a tab ends the name, so one in it is written out.
+                if tool == BLAME {
+                    t.replace("U+0009", "\t")
+                } else {
+                    t
+                }
+            });
         }
         blame["commits"]["c1"]["author"]["name"] = json!("Ann\nB\tC");
         let t = concise(BLAME, &blame);
