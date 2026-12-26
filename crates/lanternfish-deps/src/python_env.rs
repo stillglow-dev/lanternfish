@@ -237,6 +237,8 @@ pub(crate) struct Extras<'t> {
     pub(crate) off: Rc<HashSet<String>>,
     /// Any other; `None`: that is not known.
     pub(crate) rest: Option<bool>,
+    /// Each can be there or not, and what a marker says of it is met.
+    pub(crate) either: bool,
 }
 
 impl Extras<'_> {
@@ -247,6 +249,7 @@ impl Extras<'_> {
             on: Vec::new(),
             off: Rc::default(),
             rest: None,
+            either: false,
         }
     }
 
@@ -995,6 +998,7 @@ impl Envs {
             Condition::Python(at) => known(&self.ranges, *at),
             Condition::Implementation(at) => known(&self.implementations, *at),
             Condition::Place(at) => known(&self.tests, *at),
+            Condition::Extra(..) if extras.either => when(Some(true)),
             Condition::Extra(on, name) => when(extras.has(name).map(|has| has == *on)),
             Condition::Other => when(None),
             Condition::Unread => self.unread.clone(),
@@ -1027,6 +1031,7 @@ mod tests {
         on: Vec::new(),
         off: Rc::default(),
         rest: None,
+        either: false,
     };
 
     /// Whether some environment may meet all of `markers`, and some does.
@@ -1850,6 +1855,7 @@ mod tests {
             on,
             off: off.clone(),
             rest,
+            either: false,
         };
         let both = "extra == 'a' and extra == 'b'";
         for (marker, extras, want) in [
