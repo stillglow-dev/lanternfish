@@ -289,7 +289,7 @@ if [[ "$MODE" == local ]]; then
   { cat "$SYS_CA"; echo; cat "$W/ca/cert.pem"; } >"$W/ca/trust.pem" || die "cannot make the trust file"
   say "trust file: the roots of $SYS_CA and the throwaway certificate"
   cat >"$W/server.py" <<'PY'
-import functools, http.server, os, signal, ssl, sys
+import functools, http.server, os, signal, socketserver, ssl, sys
 signal.signal(signal.SIGUSR1, lambda *a: os._exit(0))  # bash reports a child that a signal ended
 root, cert, key, port, portfile, limit = sys.argv[1:7]
 # The loop that accepts connections waits for no client: one that says
@@ -307,7 +307,13 @@ class H(http.server.SimpleHTTPRequestHandler):
         pass
     def list_directory(self, path):
         self.send_error(404)
-srv = http.server.ThreadingHTTPServer(("127.0.0.1", int(port)), functools.partial(H, directory=root))
+# http.server looks up the name of its address, which can take longer than the
+# wait for the port. No name is used here.
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+srv = Server(("127.0.0.1", int(port)), functools.partial(H, directory=root))
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
@@ -320,7 +326,7 @@ PY
   SRV_PID=$!
   release
   for _ in $(seq 1 100); do [[ -s "$W/port" ]] && break; sleep 0.1; done
-  [[ -s "$W/port" ]] || die "the local HTTPS server did not start"
+  [[ -s "$W/port" ]] || { cat "$W/server.log" >&2; die "the local HTTPS server did not start"; }
   PORT="$(cat "$W/port")"
   printf 'cacert = "%s"\n' "$W/ca/trust.pem" >"$W/curlrc"
   export HOMEBREW_CURLRC="$W/curlrc"

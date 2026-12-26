@@ -164,14 +164,20 @@ chmod 644 "$W/ca/key.pem"  # read by the server container's user; thrown away wi
 
 # server.py ROOT CERT KEY PORT PORTFILE: HTTPS on 127.0.0.1, files only.
 cat >"$W/server.py" <<'EOF'
-import functools, http.server, ssl, sys
+import functools, http.server, socketserver, ssl, sys
 root, cert, key, port, portfile = sys.argv[1:6]
 class H(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a):
         pass
     def list_directory(self, path):
         self.send_error(404)
-srv = http.server.ThreadingHTTPServer(("127.0.0.1", int(port)), functools.partial(H, directory=root))
+# http.server looks up the name of its address, which can take longer than the
+# wait for the port. No name is used here.
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+srv = Server(("127.0.0.1", int(port)), functools.partial(H, directory=root))
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)

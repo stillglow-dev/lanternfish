@@ -601,6 +601,34 @@ open(a["--out"], "w").write("".join(
                 "half a request": connect(b"GET /small HTTP/1.1\r\nHost: x\r\n", tls=True),
                 "reads nothing": connect(b"GET /big HTTP/1.1\r\n\r\n", tls=True)}
 
+    def test_no_local_server_looks_up_a_name_as_it_starts(self):
+        # Such a lookup can take longer than the scripts wait for the port.
+        import select, subprocess
+        d = self.d / "names"
+        d.mkdir()
+        for cmd in ("ecparam -name prime256v1 -genkey -noout -out key.pem",
+                    "req -x509 -new -key key.pem -out cert.pem -days 2 -subj /CN=127.0.0.1"):
+            subprocess.run(["openssl", *cmd.split()], cwd=d, check=True, capture_output=True)
+        no_names = ("import os, socket\n"
+                    "def lookup(*a):\n"
+                    "    os.write(1, b'a name was looked up\\n')\n"
+                    "    os._exit(1)\n"
+                    "socket.getfqdn = socket.gethostbyaddr = socket.getnameinfo = lookup\n")
+        for path, args in (("ops/release/homebrew-check.sh", ["0", "/dev/stdout", "30"]),
+                           ("ops/install/clean-machine.sh", ["0", "/dev/stdout"]),
+                           ("ops/install/install-test.sh", ["log"])):
+            with self.subTest(script=path):
+                codes = re.findall(r"(?ms)<<'(PY|EOF)'\n((?:(?!^\1$).)*?ThreadingHTTPServer.*?)^\1$",
+                                   (ROOT / path).read_text())
+                self.assertEqual(len(codes), 1)
+                p = subprocess.Popen([sys.executable, "-I", "-c", no_names + codes[0][1], ".", "cert.pem", "key.pem", *args],
+                                     cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.addCleanup(p.stdout.close)
+                self.addCleanup(p.wait)
+                self.addCleanup(p.kill)
+                self.assertTrue(select.select([p.stdout], [], [], 60)[0], "no port")
+                self.assertRegex(p.stdout.readline().decode(), r"^[0-9]+$")
+
     def test_the_server_serves_beside_clients_that_keep_it_waiting_and_drops_them(self):
         import os, socket, time
         p, port, get = self.server(3)
