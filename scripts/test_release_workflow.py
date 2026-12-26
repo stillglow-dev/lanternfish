@@ -344,6 +344,11 @@ case "$1" in
     ca="$(sed -n 's/^cacert = "\(.*\)"$/\1/p' "$HOMEBREW_CURLRC")"; cp "$ca" "$FAKE/cacert-used"
     name="${@: -1}"; f="$P/Homebrew/Library/Taps/${name%/*/*}/homebrew-${name#*/}"; f="${f%/lfrg}"
     mkdir -p "$f/Formula"; touch "$f/Formula/lfrg.rb"
+    if [[ -n "${FAKE_STRAY:-}" ]]; then  # connections that stay open and do not finish their handshake
+      port="$(sed -n 's#.*https://127.0.0.1:\([0-9]*\)/.*#\1#p' "$f/Formula/lfrg.rb" | head -1)"
+      exec 8<>"/dev/tcp/127.0.0.1/$port" 9<>"/dev/tcp/127.0.0.1/$port" || exit 1
+      printf '\026\003\001' >&9; echo "stray connections" >> "$FAKE/calls"
+    fi
     for url in $(grep -o 'https://[^"]*' "$f/Formula/lfrg.rb"); do
       curl --config "$HOMEBREW_CURLRC" -fsS -o /dev/null "$url" || { echo "fake brew: cannot fetch $url" >&2; exit 1; }
     done
@@ -533,6 +538,121 @@ open(a["--out"], "w").write("".join(
         self.assertTrue(urls, r.stdout)
         for u in urls:
             self.assertRegex(u, r"^https://127\.0\.0\.1:[0-9]+/v0\.0\.0/")
+
+    def test_a_client_that_says_nothing_does_not_hold_up_the_install(self):
+        r = self.local(env={"FAKE_STRAY": "1", "LF_BREW_TIMEOUT": "20"})
+        self.assertEqual(r.returncode, 0, self.out(r))
+        self.assertIn("stray connections", (self.fake / "calls").read_text())
+
+    def server(self, limit):
+        """The script's HTTPS server alone, with a time limit of its own.
+        Returns the process, its port and get(name)."""
+        import http.client, os, ssl, subprocess, time
+        s = HB_SCRIPT.read_text()
+        code = re.search(r"""(?ms)^  cat >"\$W/server\.py" <<'PY'\n(.*?)^PY$""", s).group(1)
+        d = self.d / "server"
+        (d / "www").mkdir(parents=True)
+        (d / "server.py").write_text(code)
+        (d / "www" / "small").write_bytes(b"small")
+        with open(d / "www" / "big", "wb") as f:
+            f.truncate(32 << 20)
+        for cmd in ("ecparam -name prime256v1 -genkey -noout -out key.pem",
+                    "req -x509 -new -key key.pem -out cert.pem -days 2 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1"):
+            subprocess.run(["openssl", *cmd.split()], cwd=d, check=True, capture_output=True)
+        with open(d / "log", "wb") as log:
+            p = subprocess.Popen([sys.executable, "-I", "server.py", "www", "cert.pem", "key.pem", "0", "port", str(limit)],
+                                 cwd=d, stderr=log)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        for _ in range(600):
+            if (d / "port").exists() and (d / "port").read_text().endswith("\n"):
+                break
+            self.assertIsNone(p.poll(), (d / "log").read_text())
+            time.sleep(0.05)
+        port = int((d / "port").read_text())
+        self.tls = ssl.create_default_context(cafile=str(d / "cert.pem"))
+        def get(name):
+            c = http.client.HTTPSConnection("127.0.0.1", port, timeout=15, context=self.tls)
+            try:
+                c.request("GET", "/" + name)
+                return c.getresponse().read()
+            finally:
+                c.close()
+        self.assertEqual(get("small"), b"small")
+        return p, port, get
+
+    def bad_clients(self, port):
+        """One open connection of each kind that keeps a server waiting."""
+        import socket
+        def connect(first=b"", tls=False):
+            s = socket.socket()
+            self.addCleanup(s.close)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s.settimeout(15)
+            s.connect(("127.0.0.1", port))
+            if tls:
+                s = self.tls.wrap_socket(s, server_hostname="127.0.0.1")
+                self.addCleanup(s.close)
+            s.sendall(first)
+            return s
+        return {"silent": connect(), "half a handshake": connect(b"\x16\x03\x01"),
+                "silent after the handshake": connect(tls=True),
+                "half a request line": connect(b"GET /sm", tls=True),
+                "half a request": connect(b"GET /small HTTP/1.1\r\nHost: x\r\n", tls=True),
+                "reads nothing": connect(b"GET /big HTTP/1.1\r\n\r\n", tls=True)}
+
+    def test_the_server_serves_beside_clients_that_keep_it_waiting_and_drops_them(self):
+        import os, socket, time
+        p, port, get = self.server(3)
+        bad = self.bad_clients(port)
+        self.assertEqual(get("small"), b"small")
+        self.assertEqual(len(get("big")), 32 << 20)
+        # This one goes on reading nothing: a byte sent to a server that has
+        # closed is refused.
+        s = bad.pop("reads nothing")
+        with self.subTest(client="reads nothing"), socket.socket(fileno=os.dup(s.fileno())) as raw:
+            end = time.monotonic() + 15
+            with self.assertRaises(ConnectionError, msg="still connected"):
+                while time.monotonic() < end:
+                    raw.send(b"\0")
+                    time.sleep(0.1)
+        for name, s in bad.items():
+            with self.subTest(client=name):
+                try:
+                    self.assertEqual(s.recv(1), b"")
+                except socket.timeout:
+                    self.fail("still connected")
+                except OSError:  # a reset, or an end without TLS's goodbye
+                    pass
+        self.assertIsNone(p.poll())
+        self.assertEqual(get("small"), b"small")
+        given = re.search(r'(?m)^  python3 -I "\$W/server\.py" .* 0 "\$W/port" ([0-9]+) 2>', HB_SCRIPT.read_text())
+        self.assertTrue(given and 10 <= int(given.group(1)) <= 60, "the script gives the server no fit time limit")
+
+    def test_the_server_outlives_resets_and_many_idle_connections(self):
+        import socket, struct
+        p, port, get = self.server(60)
+        with self.assertRaises(OSError, msg="listens on more than 127.0.0.1"):
+            socket.create_connection(("127.0.0.2", port), timeout=2)
+        for tls in (False, True) * 10:
+            s = socket.create_connection(("127.0.0.1", port), timeout=15)
+            if tls:
+                s = self.tls.wrap_socket(s, server_hostname="127.0.0.1")
+                s.sendall(b"GET /big HTTP/1.1\r\n\r\n")
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            s.close()  # a reset
+        for _ in range(100):
+            self.addCleanup(socket.create_connection(("127.0.0.1", port), timeout=15).close)
+        self.assertEqual(get("small"), b"small")
+        self.assertIsNone(p.poll())
+
+    def test_the_server_ends_at_once_with_connections_open(self):
+        import signal
+        p, port, get = self.server(300)
+        self.bad_clients(port)
+        self.assertEqual(get("small"), b"small")  # so the others have their threads
+        p.send_signal(signal.SIGUSR1)
+        self.assertEqual(p.wait(timeout=15), 0)
 
     def test_failures_fail_the_script_and_the_pipe(self):
         cases = [
