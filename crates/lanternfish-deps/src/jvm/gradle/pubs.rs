@@ -114,6 +114,11 @@ pub(super) struct Found {
 type Said<'g> = (&'g Project, usize, &'g Declared, bool);
 
 impl Found {
+    /// Whether the project has it for certain, by this name.
+    pub(super) fn is_settled(&self) -> bool {
+        self.sure && !(self.guess || self.doubt || self.lost)
+    }
+
     /// Take what a later block says of the same publication; `own`: the name of
     /// the project, when it is known; `sure`: whether that block runs when there
     /// is one.
@@ -133,7 +138,7 @@ impl Found {
         if new.lost || new.group.is_some() {
             let same = !new.lost && !self.lost && new.group == self.group;
             self.lost = new.lost;
-            self.doubt = !same && !sure || same && self.doubt;
+            self.doubt = !sure && (!same || self.doubt);
             self.group.clone_from(&new.group);
         } else if fresh {
             self.doubt |= self.group.is_some();

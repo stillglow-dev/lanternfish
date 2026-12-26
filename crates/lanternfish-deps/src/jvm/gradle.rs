@@ -7844,6 +7844,14 @@ fn publish(
         let guess_name = f.guess || f.artifact.is_none();
         let name = known(group, guessed);
         let name = format!("{name}:{}", known(f.artifact.as_ref(), guess_name));
+        // One that need not be there and has the name of one that is says nothing.
+        let again = |o: &pubs::Found| {
+            crate::work::step(1);
+            o.is_settled() && (&o.group, &o.artifact) == (&f.group, &f.artifact)
+        };
+        if !f.sure && !f.lost && f.artifact.is_some() && found.iter().any(again) {
+            continue;
+        }
         let sure = f.sure || !(some || bare);
         let artifact = match &f.artifact {
             None if std::mem::take(&mut guess) => Some(&p.name),

@@ -185,6 +185,18 @@ fn what_a_module_says_of_a_shared_publication_wins() {
             &a("groupId = 'k'"),
             "a/c=h:x-c? a=k:x-a b=h:x-b? ~k:*",
         ),
+        // The same group again, and said for certain now.
+        (
+            &all,
+            &a("groupId = 'h'\n artifactId = 'y'"),
+            "a/c=h:x-c? a=h:y b=h:x-b?",
+        ),
+        // Another one with the name of one that is certain.
+        (
+            "",
+            "M;publishing { publications { m(MavenPublication) } }\nif (x) { publishing { publications { n(MavenPublication) } } }",
+            "a=g:a",
+        ),
         // By its name alone, which says that it is there.
         (
             &all,
@@ -207,6 +219,27 @@ fn what_a_module_says_of_a_shared_publication_wins() {
             "subprojects { M;afterEvaluate { publishing { publications { m(MavenPublication) { artifactId = 'z' } } } } }",
             &a("artifactId = 'own-a'"),
             "a/c=g:z a=g:z b=g:z",
+        ),
+    ]);
+    // One that both branches make, with a group in one of them.
+    let one = |body: &str| {
+        format!("publishing {{ publications {{ m(MavenPublication) {{ {body} }} }} }}")
+    };
+    let either = format!(
+        "subprojects {{ M;if (x) {{ {} }} else {{ {} }} }}",
+        one("groupId = 'h'"),
+        one("")
+    );
+    check(&[
+        (
+            &either,
+            &a("groupId = 'h'"),
+            "a/c=h:c? a=h:a b=h:b? ~*:b ~*:c",
+        ),
+        (
+            &either,
+            &a("groupId = 'k'"),
+            "a/c=h:c? a=k:a b=h:b? ~*:b ~*:c",
         ),
     ]);
     let kotlin = |a: &str| {
