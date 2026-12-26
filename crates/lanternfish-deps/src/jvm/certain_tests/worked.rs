@@ -155,15 +155,29 @@ fn a_function_can_run_its_block_as_another_project() {
         assert_eq!(of.as_deref(), want, "{block}");
     }
     let each = |inner: &str| root(&format!("subprojects.each {{ p -> {inner} }}"));
-    assert_eq!(each(&format!("p.with {{ {API_VA} }}")), None);
-    for form in [
-        "childProjects.a.with { X }",
-        "subprojects.findAll { it.name == 'a' }.each { p -> p.with { X } }",
-        "subprojects.findAll { it.name == 'a' }.each { it.tap { X } }",
-        "[project(':a')].each { q -> q.with { X } }",
-        "def q = project(':a')\nq.with { X }",
+    // Each has its own there.
+    let with = format!("subprojects.each {{ p -> p.with {{ {API_VA} }} }}");
+    assert_eq!(row_a(&with).as_deref(), Some("2"));
+    assert_eq!(
+        row(&build(&with, ""), "b/build.gradle", LEFT).as_deref(),
+        Some("3")
+    );
+    // The first and the last one are not read.
+    for (form, want) in [
+        ("childProjects.a.with { X }", None),
+        (
+            "subprojects.findAll { it.name == 'a' }.each { p -> p.with { X } }",
+            Some("2"),
+        ),
+        (
+            "subprojects.findAll { it.name == 'a' }.each { it.tap { X } }",
+            Some("2"),
+        ),
+        ("[project(':a')].each { q -> q.with { X } }", Some("2")),
+        ("def q = project(':a')\nq.with { X }", None),
     ] {
-        assert_eq!(root(&form.replace('X', API_VA)), None, "{form}");
+        let of = root(&form.replace('X', API_VA));
+        assert_eq!(of.as_deref(), want, "{form}");
     }
     let list = "dependencies { libs.with { api \"org.ex:left:$va\" } }";
     assert_eq!(root(list).as_deref(), Some("1"));

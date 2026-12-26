@@ -476,6 +476,30 @@ pub(super) fn applied_scripts(
             None
         };
         let args = args.unwrap_or(&[]);
+        if next.is_p('{') {
+            // `apply { from(x); from(y) }`, and not what a block in it applies.
+            let mut k = 0usize;
+            while let Some(a) = args.get(k) {
+                step(1);
+                if a.is_p('{') || a.is_p('(') {
+                    // What is in it is left out at once.
+                    k = close(i + 2 + k).map_or(args.len(), |c| c - i - 1);
+                    continue;
+                }
+                let called = k.checked_sub(1).and_then(|k| args.get(k));
+                let own = !called.is_some_and(|c| c.is_p('.'));
+                if own && a.is_id("from") && args.get(k + 1).is_some() {
+                    let open = args[k + 1].is_p('(').then_some(i + 3 + k);
+                    let expr = match open {
+                        Some(o) => close(o).and_then(|c| toks.get(o + 1..c)),
+                        None => Some(super::gradle::command(toks, m, i + 3 + k, MAX_ARGS)),
+                    };
+                    out.push((i, t.line, expr.map_or(Target::Unknown, target)));
+                }
+                k += 1;
+            }
+            continue;
+        }
         let long = args.len() > MAX_ARGS;
         let args = args.get(..args.len().min(MAX_ARGS)).unwrap_or(&[]);
         let Some(f) = args

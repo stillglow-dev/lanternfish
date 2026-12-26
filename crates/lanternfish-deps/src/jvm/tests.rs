@@ -9,7 +9,12 @@ mod bare;
 mod blocks;
 mod conditions;
 mod coords;
+mod found;
+mod holders;
+mod later;
+mod limits;
 mod publications;
+mod said;
 
 fn snap(repo: &str) -> SnapshotId {
     SnapshotId {

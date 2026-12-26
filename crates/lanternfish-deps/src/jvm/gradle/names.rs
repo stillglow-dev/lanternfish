@@ -9,6 +9,7 @@
 use super::rule::{View, assigns};
 use super::{Kind, logical_end, values};
 use crate::work::step;
+use std::cmp::Ordering;
 
 /// The statements of a settings script that give projects other names.
 #[derive(Debug, Default)]
@@ -165,4 +166,27 @@ fn is_read(v: &View<'_>, i: usize) -> bool {
         && v.id(i, "name")
         && plain(i + 2)
         && logical_end(v.toks, v.m, i + 2, false) == i + 3
+}
+
+/// Which of two projects of a build Gradle configures first, by their paths: the one
+/// that is less deep, and then by each part of the path, first without a look at
+/// small and capital letters. Gradle 7.6, 8.14 and 9.2 all do it like this.
+pub(super) fn by_turn(a: &str, b: &str) -> Ordering {
+    let parts = |p: &'_ str| -> usize { p.trim_start_matches(':').split(':').count() };
+    let deep = |p: &str| if p == ":" { 0 } else { parts(p) };
+    let small = |s: &str| -> Vec<char> {
+        let one = |c: char| c.to_uppercase().next().unwrap_or(c);
+        let two = |c: char| c.to_lowercase().next().unwrap_or(c);
+        s.chars().map(|c| two(one(c))).collect()
+    };
+    let part = |(x, y): (&str, &str)| {
+        step(1);
+        match x == y {
+            true => Ordering::Equal,
+            false => small(x).cmp(&small(y)).then_with(|| x.cmp(y)),
+        }
+    };
+    let (x, y) = (a.split(':'), b.split(':'));
+    let first = x.zip(y).map(part).find(|o| o.is_ne());
+    deep(a).cmp(&deep(b)).then(first.unwrap_or(Ordering::Equal))
 }

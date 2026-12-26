@@ -225,9 +225,15 @@ use crate::version::{Scheme, Version};
 /// given outside of its block counts; what only projects without a script use has
 /// a row; and `dependencyManagement` of the Spring plugin is no use. 57 and 58 are
 /// left out.
+/// 74: what a block that runs later applies, calls or sets in a Gradle script counts
+/// from there on only; projects are taken in the order of Gradle; each build uses its
+/// own convention plugin of an id; every project applies its own script of a name,
+/// however many there are; the publications of a project are read by each way that
+/// leads to them; and a form that is not read, or more of something than is looked at,
+/// leaves a name, a group or a version open. 60 to 73 are left out.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "59";
+pub const RESOLVER_VERSION: &str = "74";
 
 /// The note on the fact of a Maven plugin. An import brings the
 /// `<dependencyManagement>` of a BOM only, so no BOM, here or not, has a say in

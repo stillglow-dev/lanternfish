@@ -104,7 +104,8 @@ fn reached(own: Vec<Builds>, applies: &[Vec<usize>]) -> Vec<Builds> {
 
 /// By script: whether `own` holds for it or for one that it applies, itself
 /// or through others.
-pub(super) fn or_applied(own: Vec<bool>, applies: &[Vec<usize>]) -> Vec<bool> {
+pub(super) fn or_applied(mut own: Vec<bool>, applies: &[Vec<usize>]) -> Vec<bool> {
+    own.resize(own.len().max(applies.len()), false);
     let mut by: Vec<Vec<usize>> = vec![Vec::new(); own.len()];
     for (i, to) in applies.iter().enumerate() {
         for &t in to {
@@ -364,6 +365,33 @@ pub(super) fn target_of(
 }
 
 impl Gradle<'_> {
+    /// What each script applies (`applies`), with every script that can be meant where one
+    /// from the folder of each project is. Behind the scripts there is a place for each
+    /// name of these, so that the list grows with the scripts alone.
+    fn with_near(&self, applies: &[Vec<usize>]) -> Vec<Vec<usize>> {
+        let mut out = applies.to_vec();
+        let mut by_name: HashMap<&str, usize> = HashMap::new();
+        for (i, s) in self.scripts.iter().enumerate() {
+            let own = script_kind(&s.file.path) == Some(ScriptKind::Build);
+            for a in s.facts.froms.iter().filter(|a| !own || a.is_away()) {
+                step(1);
+                if let gradle_reach::Target::Near(path) = &a.target {
+                    let next = self.scripts.len() + by_name.len();
+                    let at = *by_name.entry(super::basename(path)).or_insert(next);
+                    out[i].push(at);
+                }
+            }
+        }
+        out.resize(self.scripts.len() + by_name.len(), Vec::new());
+        for (i, s) in self.scripts.iter().enumerate() {
+            step(1);
+            if let Some(&at) = by_name.get(super::basename(&s.file.path)) {
+                out[at].push(i);
+            }
+        }
+        out
+    }
+
     /// Fill [`Gradle::places`]. `reach`: what each script applies.
     pub(super) fn index_values(
         &mut self,
@@ -411,10 +439,11 @@ impl Gradle<'_> {
             .iter()
             .map(|s| s.facts.values.turns.is_some())
             .collect();
-        let turns = or_applied(own, &places.applies);
+        let with_near = self.with_near(&places.applies);
+        let turns = or_applied(own, &with_near);
         let by_applied = |to: &Vec<usize>| to.iter().any(|&t| turns.get(t) == Some(&true));
-        places.turned = places.applies.iter().map(by_applied).collect();
-        let conventions = self.conventions.values().copied();
+        places.turned = with_near.iter().map(by_applied).collect();
+        let conventions = self.conventions.scripts();
         places.turning = conventions
             .filter(|&c| turns.get(c) == Some(&true))
             .collect();
@@ -474,7 +503,7 @@ impl Gradle<'_> {
             away.turns |= values.turns.is_some();
             away.jumps |= values.jumps;
         }
-        let conventions: HashSet<usize> = self.conventions.values().copied().collect();
+        let conventions: HashSet<usize> = self.conventions.scripts().collect();
         for c in conventions {
             let Some(given) = places.given.get(c) else {
                 continue;
@@ -674,7 +703,7 @@ impl Gradle<'_> {
         let mut open = vec![false; self.scripts.len()];
         let mut left = MAX_GIVEN;
         let mut used: HashSet<usize> = edges.iter().flatten().map(|e| e.0).collect();
-        used.extend(self.conventions.values());
+        used.extend(self.conventions.scripts());
         used.extend(elsewhere);
         for first in 0..self.scripts.len() {
             // `(script, whether what it applies is done)`.
@@ -1112,14 +1141,19 @@ impl Gradle<'_> {
         other: bool,
     ) -> Option<Got<'g>> {
         let name = part.word();
-        let until = here.at.map(|at| (here.runs, here.script, at));
+        let until = here.at.map(|at| super::coords::Reader {
+            runs: here.runs,
+            script: here.script,
+            at,
+            other: !super::runs::is_same(start, here.project),
+        });
         let mut has = self.has_there(start, part, until);
         // Code that runs later sees what is there then.
         if here.top && self.from.borrow().lazy {
             let end = self.has_there(start, part, None);
             has.sure &= end.sure && end.value == has.value;
         }
-        if !has.sure || other && !has.given {
+        if !has.sure || other && !has.given || self.from.borrow().vague {
             self.doubt(name);
         }
         // An extra property of the name can be meant.

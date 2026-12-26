@@ -107,6 +107,19 @@ impl Nested {
         self.all.push((from, to, around));
     }
 
+    /// Whether some block has both `a` and `b` in it.
+    pub(super) fn both(&self, a: usize, b: usize) -> bool {
+        let mut k = self.around(a);
+        while let Some((from, to, around)) = k.and_then(|k| self.all.get(k)) {
+            step(1);
+            if *from <= b && b <= *to {
+                return true;
+            }
+            k = *around;
+        }
+        false
+    }
+
     /// The innermost block that the token `at` is in.
     pub(super) fn around(&self, at: usize) -> Option<usize> {
         let mut k = self.all.partition_point(|b| b.0 <= at).checked_sub(1);

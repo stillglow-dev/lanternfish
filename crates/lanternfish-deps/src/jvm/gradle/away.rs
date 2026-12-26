@@ -589,8 +589,7 @@ fn uses(g: &Gradle<'_>, files: &Files<'_>, applies: &[Vec<usize>]) -> Vec<Uses> 
             out.plugin |= applied;
             out.bare |= applied && !pinned;
             let here = !pinned || id.is_none_or(|id| known.makes(id));
-            let script =
-                |id: &str| g.conventions.contains_key(id) || known.for_settings.contains_key(id);
+            let script = |id: &str| g.conventions.has(id) || known.for_settings.contains_key(id);
             out.class |= applied && here && !id.is_some_and(script);
             // A script that is a plugin of settings has names of its own.
             let settings = script_kind(&s.file.path) == Some(ScriptKind::Settings);
@@ -645,9 +644,9 @@ struct Known<'g> {
 
 impl<'g> Known<'g> {
     fn new(g: &'g Gradle<'_>, files: &'g Files<'_>) -> Self {
-        let mut ids: HashSet<&str> = g.conventions.keys().map(String::as_str).collect();
+        let mut ids: HashSet<&str> = g.conventions.ids().collect();
         let mut any = false;
-        let own = g.conventions.values().filter_map(|&s| g.scripts.get(s));
+        let own = g.conventions.scripts().filter_map(|s| g.scripts.get(s));
         let own = own.map(|s| s.file.path.as_str());
         let sets = own.chain(files.settings_plugins.iter().map(|(p, _)| *p));
         let sets = sets.filter_map(|p| files.reach.get(p)).any(|r| {

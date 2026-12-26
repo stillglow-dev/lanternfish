@@ -86,6 +86,7 @@ impl Gradle<'_> {
         let of = Asked {
             row: Some(p),
             runs: from,
+            turn: None,
         };
         match self.runs(k, d, of) {
             Some(true) if !sure => None,
@@ -96,8 +97,7 @@ impl Gradle<'_> {
     /// Whether [`Gradle::bare_of`] has every project of the build `root` that has
     /// no script.
     fn knows_all(&self, root: &str) -> bool {
-        self.layout(root).is_none_or(Layout::names_all)
-            && self.bare_of(root).len() < super::pubs::MAX_BARE
+        self.layout(root).is_none_or(Layout::names_all) && !self.has_more_bare(root)
     }
 }
 
@@ -261,6 +261,7 @@ impl Reached {
                             let of = Asked {
                                 row: Some(p),
                                 runs: p,
+                                turn: None,
                             };
                             g.runs(script, d, of)
                         }

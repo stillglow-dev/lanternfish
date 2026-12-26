@@ -9,7 +9,7 @@ const P: &str =
     "apply plugin: 'maven-publish'\npublishing { publications { m(MavenPublication) { BODY } } }\n";
 
 /// A build of `:a`, `:a:c` and `:b`, in which each script publishes.
-fn files(root: &str, own: &str) -> Vec<(String, String)> {
+pub(super) fn files(root: &str, own: &str) -> Vec<(String, String)> {
     let script = |more: &str| format!("{}{more}\n", P.replace("BODY", ""));
     let all = [
         (
@@ -25,7 +25,7 @@ fn files(root: &str, own: &str) -> Vec<(String, String)> {
 }
 
 /// The publications by folder, and the names that are not known.
-fn of(files: &[(String, String)]) -> String {
+pub(super) fn of(files: &[(String, String)]) -> String {
     let spec: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&p[..], &t[..])).collect();
     let out = run(&spec);
     let notes = |m: &Module, start: &str| -> Vec<String> {

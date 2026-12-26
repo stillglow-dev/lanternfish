@@ -91,7 +91,6 @@ enum Plugin {
 
 /// Finds what a [`Named`] plugin is.
 struct Plugins<'g> {
-    scripts: &'g HashMap<String, usize>,
     /// Id by alias, over every catalog: for the build logic, whose catalogs
     /// its settings can take from anywhere.
     aliases: HashMap<&'g str, &'g str>,
@@ -109,7 +108,6 @@ struct Plugins<'g> {
 impl<'g> Plugins<'g> {
     fn new(g: &'g Gradle<'_>, files: &Files<'_>) -> Self {
         let mut p = Plugins {
-            scripts: &g.conventions,
             aliases: HashMap::new(),
             versioned: HashSet::new(),
             registered: HashMap::new(),
@@ -187,9 +185,13 @@ impl<'g> Plugins<'g> {
                 _ => Plugin::Computed,
             };
         };
-        if let Some(&s) = self.scripts.get(id) {
-            Plugin::Script(s)
-        } else if let Some(&r) = self.registered.get(id) {
+        match g.convention_near(dir, id) {
+            Ok(Some(s)) => return Plugin::Script(s),
+            Ok(None) => {}
+            // One of several, and nothing says which.
+            Err(()) => return Plugin::Computed,
+        }
+        if let Some(&r) = self.registered.get(id) {
             Plugin::Registered(r)
         } else if gradle_reach::is_core_plugin(id) || (self.versioned.contains(id) && !self.any_id)
         {
@@ -337,6 +339,9 @@ impl Gradle<'_> {
         let by = by.flat_map(|(i, all)| all.iter().map(move |(s, _)| (i, *s)));
         self.applied_by = by.collect();
         self.noted = found.notes.iter().map(|n| n.0).collect();
+        // That a script which is applied declares more says nothing of the names here.
+        let of_others = found.notes.iter().filter(|n| n.2 == not_in_full::APPLIED);
+        self.misses = of_others.map(|n| n.0).collect();
         for (s, line, msg) in found.notes {
             if let Some(sc) = self.scripts.get(s) {
                 out.diag(
@@ -430,7 +435,7 @@ impl Gradle<'_> {
 
         // Anything local that a plugin named by an expression could be.
         let local = links.node();
-        for &c in self.conventions.values() {
+        for c in self.conventions.scripts() {
             links.link(local, c, Is::Declares, Is::Adds, CODE);
         }
         // A class that no script registers: it can have any id.
@@ -770,6 +775,7 @@ impl Gradle<'_> {
                 let of = Asked {
                     row: Some(p),
                     runs: p,
+                    turn: None,
                 };
                 self.holds(s, &u.by.conds, to, of)
             };
@@ -793,6 +799,7 @@ impl Gradle<'_> {
                     let of = Asked {
                         row: Some(p),
                         runs: root,
+                        turn: None,
                     };
                     let to = std::slice::from_ref(r.spread);
                     let runs = self.holds(root.script, r.conds, to, of);
@@ -1157,8 +1164,8 @@ impl<'g> Scopes<'g> {
         // Where classes are read, a build without any has scripts at least.
         let scripts = all_ups(
             g.conventions
-                .values()
-                .filter_map(|&c| g.scripts.get(c))
+                .scripts()
+                .filter_map(|c| g.scripts.get(c))
                 .map(|s| s.file.path.as_str())
                 .chain(files.settings_plugins.iter().map(|(path, _)| *path))
                 .map(dirname),
