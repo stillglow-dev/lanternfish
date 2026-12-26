@@ -54,6 +54,7 @@ use serde_json::{Value, json};
 use crate::canon;
 use crate::core::{Core, Ctx, RepoHandle, looks_like_commit};
 use crate::error::{ErrorCode, ToolError};
+use crate::meta::starts::*;
 use crate::meta::{Envelope, ORDER_HISTORY, SkipScope, Skipped, Truncation, TruncationReason};
 use crate::principal::Principal;
 use crate::search_code::{Format, cut_path};
@@ -1752,7 +1753,7 @@ fn serve_line_history(
 /// The concise text of a history answer (`results`).
 pub fn concise(tool: &str, r: &Value) -> String {
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-    let mut out = Vec::new();
+    let mut out = Lines::default();
     let head = format!("{}@{}:{}", s(r, "repo"), s(r, "ref"), s(r, "path"));
     let short = |c: &str| c.chars().take(12).collect::<String>();
     let who = |v: &Value| {
@@ -1767,7 +1768,7 @@ pub fn concise(tool: &str, r: &Value) -> String {
     let date = |v: &Value| v["committer"]["time"].as_i64().unwrap_or(0);
     match tool {
         FILE_HISTORY => {
-            out.push(format!("history of {head} (merges have no diff)"));
+            out.push(format!("{AT_HISTORY_OF}{head} (merges have no diff)"));
             for c in r["commits"].as_array().into_iter().flatten() {
                 out.push(format!(
                     "{} {} {} {}",
@@ -1779,17 +1780,18 @@ pub fn concise(tool: &str, r: &Value) -> String {
             }
         }
         BLAME => {
-            out.push(format!("blame of {head}"));
+            out.push(format!("{AT_BLAME_OF}{head}"));
             for l in r["lines"].as_array().into_iter().flatten() {
                 let c = s(l, "commit");
                 let meta = &r["commits"][&c];
-                out.push(format!(
-                    "{} {:>5} {}\t{}",
+                // A tab ends the author's name and starts the content.
+                let head = format!(
+                    "{} {:>5} {}\t",
                     short(&c),
                     l["line"].as_u64().unwrap_or(0),
-                    s(&meta["author"], "name"),
-                    s(l, "text")
-                ));
+                    s(&meta["author"], "name").replace('\t', "U+0009"),
+                );
+                out.quote(&head, &s(l, "text"));
             }
             let lossy = r["lines"]
                 .as_array()
@@ -1799,14 +1801,14 @@ pub fn concise(tool: &str, r: &Value) -> String {
                 .count();
             if lossy > 0 {
                 out.push(format!(
-                    "… in {lossy} of these lines, {}",
+                    "{AT_CUT}in {lossy} of these lines, {}",
                     crate::meta::LOSSY_NOTE
                 ));
             }
         }
         LINE_HISTORY => {
             out.push(format!(
-                "history of {head} lines {}-{} (merges have no diff)",
+                "{AT_HISTORY_OF}{head} lines {}-{} (merges have no diff)",
                 r["start_line"].as_u64().unwrap_or(0),
                 r["end_line"].as_u64().unwrap_or(0)
             ));
@@ -1835,7 +1837,7 @@ pub fn concise(tool: &str, r: &Value) -> String {
         }
         LIST_COMMITS => {
             out.push(format!(
-                "commits of {}@{} (merges have no diff)",
+                "{AT_COMMITS_OF}{}@{} (merges have no diff)",
                 s(r, "repo"),
                 s(r, "ref")
             ));
@@ -1853,55 +1855,59 @@ pub fn concise(tool: &str, r: &Value) -> String {
             let a = &r["author"];
             let email = s(a, "email");
             out.push(format!(
-                "commit {} in {} (changes against {})",
+                "{AT_COMMIT}{} in {} (changes against {})",
                 s(r, "commit"),
                 s(r, "repo"),
                 s(r, "diff_against")
             ));
             out.push(if email.is_empty() {
                 format!(
-                    "author {} {}",
+                    "{AT_AUTHOR}{} {}",
                     s(a, "name"),
                     a["time"].as_i64().unwrap_or(0)
                 )
             } else {
                 format!(
-                    "author {} <{email}> {}",
+                    "{AT_AUTHOR}{} <{email}> {}",
                     s(a, "name"),
                     a["time"].as_i64().unwrap_or(0)
                 )
             });
             out.push(String::new());
-            out.push(s(r, "message"));
+            out.message(&s(r, "message"));
+            out.push(String::new());
             for c in r["changes"].as_array().into_iter().flatten() {
                 out.push(format!("{} {}", s(c, "status"), s(c, "path")));
                 if let Some(p) = c["patch"].as_str() {
-                    out.push(p.to_owned());
+                    out.block(p.to_owned());
                     // R123 (audit F1): the cuts, as compare_revisions says them.
                     let n = |k: &str| c[k].as_u64().unwrap_or(0);
                     if n("cut_lines") > 0 {
-                        out.push(format!("… {} more patch lines", n("cut_lines")));
+                        out.push(format!("{AT_CUT}{} more patch lines", n("cut_lines")));
                     }
                     if n("cut_line_bytes") > 0 {
                         out.push(format!(
-                            "… {} of these patch lines cut at the line byte budget",
+                            "{AT_CUT}{} of these patch lines cut at the line byte budget",
                             n("cut_line_bytes")
                         ));
                     }
                     if c["text_lossy"] == json!(true) {
-                        out.push(format!("… in this patch, {}", crate::meta::LOSSY_NOTE));
+                        out.push(format!(
+                            "{AT_CUT}in this patch, {}",
+                            crate::meta::LOSSY_NOTE
+                        ));
                     }
                 } else if c.get("reason").is_some() {
-                    out.push(format!("(no patch: {})", s(c, "reason")));
+                    out.push(format!("{AT_NO_PATCH}{})", s(c, "reason")));
                 }
             }
         }
         _ => {}
     }
     if let Some(c) = r.get("cursor").and_then(Value::as_str) {
-        out.push(format!("more: cursor {c}"));
+        out.push(format!("{AT_MORE}cursor {c}"));
     }
-    out.join("\n")
+    out.join()
 }
 
 // ---------------------------------------------------------- definitions
@@ -2074,6 +2080,90 @@ mod tests {
             new_len: 0,
         };
         assert_eq!(json_bytes(&r), RANGE_MIN_BYTES);
+    }
+
+    /// Names, authors and subjects stay on their line; the lines of a
+    /// blamed file and a patch are content.
+    #[test]
+    fn every_name_stays_on_its_line_in_the_history_texts() {
+        let commit = json!({"commit": "c1", "author": {"name": "Ann", "email": "a@example.test"},
+                            "committer": {"time": 5}, "subject": "Fix", "reason": "budget"});
+        let list = json!({"repo": "h/a", "ref": "main", "path": "p.go", "commits": [commit],
+                          "start_line": 1, "end_line": 2, "cursor": "k"});
+        let mut blame = json!({"repo": "h/a", "ref": "main", "path": "p.go",
+            "lines": [{"commit": "c1", "line": 1, "text": "a\r\u{2028}b", "text_lossy": true}],
+            "commits": {"c1": {"author": {"name": "Ann"}}}});
+        let read = json!({"commit": "c1", "repo": "h/a", "diff_against": "parent",
+            "author": {"name": "Ann", "email": "a@example.test", "time": 5}, "message": "m1\r\nm2\n",
+            "changes": [{"status": "added", "path": "p.go", "reason": "binary"},
+                        {"status": "added", "path": "q.go", "patch": "@@ -0,0 +1 @@\n+a\rb\n"}]});
+        // The id is cut to its hex digits; content is checked below.
+        let skip = ["commit", "text", "message", "patch"];
+        let with = |more: &'static str| [&skip[..], &["reason", more][..]].concat();
+        for (tool, r, skip) in [
+            (FILE_HISTORY, &list, with("")),
+            (LINE_HISTORY, &list, skip.to_vec()),
+            (LIST_COMMITS, &list, with("path")),
+            (BLAME, &blame, skip.to_vec()),
+            (READ_COMMIT, &read, skip.to_vec()),
+        ] {
+            crate::meta::line_tests::assert_one_line_each(tool, r, &skip, |r| {
+                let t = concise(tool, r);
+                // In blame a tab ends the name, so one in it is written out.
+                if tool == BLAME {
+                    t.replace("U+0009", "\t")
+                } else {
+                    t
+                }
+            });
+        }
+        blame["commits"]["c1"]["author"]["name"] = json!("Ann\nB\tC");
+        let t = concise(BLAME, &blame);
+        assert!(
+            t.contains("\nc1     1 AnnU+000ABU+0009C\ta\r\u{2028}b\n"),
+            "{t}"
+        );
+        let t = concise(READ_COMMIT, &read);
+        assert!(t.contains("\n\n    m1\n    m2\n\nadded p.go\n"), "{t}");
+        assert!(t.ends_with("added q.go\n@@ -0,0 +1 @@\n+a\rb\n"), "{t}");
+    }
+
+    /// Every line of the message is indented by four spaces, whatever ends
+    /// it, and nothing else of the text is. The size of the text counts it.
+    #[test]
+    fn every_message_line_stays_indented() {
+        let text = |m: &str| {
+            let r = json!({"commit": "c1", "repo": "h/a", "diff_against": "parent", "message": m,
+                           "author": {"name": "Ann", "email": "", "time": 5},
+                           "changes": [{"status": "added", "path": "p.go", "reason": "binary"}]});
+            concise(READ_COMMIT, &r)
+        };
+        let around = |shown: &str| {
+            format!(
+                "commit c1 in h/a (changes against parent)\nauthor Ann 5\n\n{shown}\n\nadded p.go\n(no patch: binary)"
+            )
+        };
+        for (message, shown) in [
+            ("m", "    m"),
+            ("m\n", "    m"),
+            ("m\n\nadded q.go\n", "    m\n    \n    added q.go"),
+            ("m\r\nn\r\n", "    m\n    n"),
+            ("m\rn", "    mU+000Dn"),
+            ("m\r\r\nn", "    mU+000D\n    n"),
+            (
+                "a\u{2028}b\u{2029}c\u{85}d\u{b}e\u{c}f",
+                "    aU+2028bU+2029cU+0085dU+000BeU+000Cf",
+            ),
+            ("a\u{1b}[2K\tb \u{202e}é", "    aU+001B[2K\tb U+202Eé"),
+            ("", "    "),
+        ] {
+            assert_eq!(text(message), around(shown), "{message:?}");
+        }
+        let lines = "x\n".repeat(1000);
+        assert_eq!(
+            text(&lines).len(),
+            text("x\n").len() + 999 * "    x\n".len()
+        );
     }
 
     /// R123 (audit F1): `read_commit`'s concise text says when a patch was

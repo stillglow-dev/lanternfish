@@ -1435,6 +1435,24 @@ pub(crate) fn reason(
 mod tests {
     use super::*;
 
+    /// The concise cap holds for the text as shown, where a control
+    /// character takes six bytes.
+    #[test]
+    fn cap_measures_the_text_as_shown() {
+        let tool = "lf_deps_dependencies";
+        let row = json!({"coordinate": format!("npm:{}", "\u{7f}".repeat(60)), "scopes": [],
+                         "role": "primary", "resolution": {"kind": "external"},
+                         "declared": [{"cite": "h/a@main:p#L1", "value": "1"}]});
+        let mut v = json!({"repo": "h/a", "truncated": false, "results": vec![row; 200]});
+        let shown = crate::deps_text::concise(tool, &v);
+        assert!(shown.len() > MAX_CONCISE_BYTES);
+        assert!(shown.replace("U+007F", "x").len() < MAX_CONCISE_BYTES);
+        assert!(cap_results(&mut v, &["results"], Some(tool), CAPS));
+        assert!(crate::deps_text::concise(tool, &v).len() <= MAX_CONCISE_BYTES);
+        assert_eq!(v["truncated"], json!(true));
+        assert!(!v["results"].as_array().unwrap().is_empty());
+    }
+
     #[test]
     fn cap_cuts_the_longest_list_and_flags_it() {
         let big: Vec<Value> = (0..5000)

@@ -65,6 +65,7 @@ use crate::claims::{Call, check_dep_coordinate, path_only_counts};
 use crate::core::{Core, Ctx, Scope};
 use crate::deps::DepsDb;
 use crate::error::{ErrorCode, ToolError};
+use crate::meta::starts::{AT_UNKNOWN, AT_WITHIN};
 use crate::meta::{Envelope, SkipScope, Skipped, Truncation, TruncationReason};
 use crate::principal::Principal;
 use crate::program::{CNode, Filter, FilterGroup, Program};
@@ -1725,7 +1726,7 @@ pub fn concise(results: &Value) -> String {
     };
     let n = |k: &str| results.get(k).and_then(Value::as_u64).unwrap_or(0);
     let mut out = vec![format!(
-        "within {}: {} matched, {} unknown, of {} ({})",
+        "{AT_WITHIN}{}: {} matched, {} unknown, of {} ({})",
         st(results, "within"),
         n("matched_total"),
         n("unknown_total"),
@@ -1737,12 +1738,12 @@ pub fn concise(results: &Value) -> String {
     }
     let unknown = rows("unknown");
     if !unknown.is_empty() {
-        out.push("? unknown (neither in nor out):".into());
+        out.push(format!("{AT_UNKNOWN}(neither in nor out):"));
         for r in unknown {
             out.push(row_line(&r));
         }
     }
-    out.join("\n")
+    crate::meta::join_lines(&out)
 }
 
 #[cfg(test)]
@@ -1852,6 +1853,42 @@ mod tests {
             canonical_json(&a),
             r#"{"a":{"c":"x","d":[1,{"y":3,"z":2}]},"b":1}"#
         );
+    }
+
+    #[test]
+    fn every_value_stays_on_its_line() {
+        let r = json!({"within": "repos", "within_rule": "default branches", "matched_total": 2,
+            "matched": [
+                {"repo": "h/a", "ref": "refs/heads/main",
+                 "terms": {"A": {"holds": true, "files": 1, "why": "w",
+                                 "first": "h/b@main:p#L1: x", "text_lossy": true}}},
+                {"repo": "h/c", "refs": ["refs/heads/x", "refs/heads/y"], "refs_more": 2,
+                 "files": 1, "why": "w", "first": "h/b@x:q#L1: y"}],
+            "unknown": ["h/d"]});
+        crate::meta::line_tests::assert_one_line_each("sets", &r, &[], concise);
+    }
+
+    /// The concise cap holds for the text as shown, where a control
+    /// character takes six bytes.
+    #[test]
+    fn the_cap_measures_the_text_as_shown() {
+        let h = Head {
+            within: Within::Repo,
+            universe: 1,
+            matched_total: 1,
+            unknown_total: 0,
+            query_note: None,
+        };
+        let row = (
+            0u8,
+            json!({"repo": "h/a", "ref": "main", "first": "\u{7f}".repeat(100)}),
+        );
+        let page = vec![row; 100];
+        let shown = concise(&results_value(&h, &page, None));
+        assert!(shown.len() > MAX_CONCISE_BYTES);
+        assert!(shown.replace("U+007F", "x").len() < MAX_CONCISE_BYTES);
+        assert!(over_cap(&h, &page, true));
+        assert!(!over_cap(&h, &page, false) && !over_cap(&h, &page[..10], true));
     }
 
     #[test]

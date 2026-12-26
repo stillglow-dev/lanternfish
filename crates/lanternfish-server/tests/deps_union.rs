@@ -2031,3 +2031,45 @@ fn a_size_cut_names_max_depth_where_the_answer_names_every_cut() {
     told("union", &v, true);
     told("union, frozen", &served(Arm::Deps1Union), false);
 }
+
+/// Section B's cap holds for the text as shown, where a control character
+/// takes six bytes: rows are cut from the end and the totals stay exact.
+#[test]
+fn section_b_is_cut_by_the_text_as_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let odd = "\u{7f}".repeat(100);
+    let files = (0..36)
+        .map(|i| {
+            let p = leak(format!("conf/c{i:02}.properties"));
+            (p, format!("dep=org.odd:many:1.0.{i} {odd}\n"))
+        })
+        .chain([("pom.xml", pom("org.c", "consumer", &[("org.odd", "many")]))])
+        .collect();
+    let m = make_corpus(
+        &dir.path().join("mirrors"),
+        "unionodd",
+        vec![("h/odd", "main", vec![("main", files)])],
+    );
+    let c = open(&side(&m, dir.path()), Arm::Deps1Union);
+    let args = json!({"coordinate": "maven:org.odd:many"});
+    let got = answer(&c, "alice", "lf_deps_dependents", &args);
+    let b = &got["ok"]["results"]["text_candidates"];
+    assert_eq!(b["total_files"], json!(36), "{got}");
+    let text = got["text"].as_str().unwrap();
+    assert!(!text.contains("text truncated"), "{text}");
+    let body = text.split("\ncomplete: false").next().unwrap();
+    let sec_b = &body[body.find("-- text matches").unwrap()..];
+    assert!(sec_b.contains("U+007F"), "{sec_b}");
+    assert!(
+        sec_b.len() <= deps_union::SECTION_B_CAPS.concise,
+        "{}",
+        sec_b.len()
+    );
+    assert_eq!(b["truncated"], json!(true));
+    let shown = b["rows"].as_array().unwrap().len();
+    assert!(shown > 0 && shown < 36, "{shown}");
+    // All 36 rows would have fitted without the escapes.
+    let raw = sec_b.replace("U+007F", "x").len();
+    assert!(36 * raw / shown < deps_union::SECTION_B_CAPS.concise);
+    assert_eq!(got["ok"]["truncation_reason"]["kind"], json!("cap"));
+}

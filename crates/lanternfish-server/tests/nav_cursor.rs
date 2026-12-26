@@ -614,3 +614,68 @@ fn outline_pages_pass_error_mode() {
     assert_eq!(got, 40);
     assert!(pages > 1);
 }
+
+/// Paths of control characters, six bytes each as shown: every page's text
+/// is within its cap, uncut, and the pages hold every row once.
+#[test]
+fn pages_are_cut_by_the_text_as_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let odd = "\u{7f}".repeat(120);
+    let files = (0..60)
+        .map(|i| -> (&'static str, String) {
+            let p = format!("{odd}{i:02}.go").into_boxed_str();
+            (Box::leak(p), "package p\n\nfunc oddName() {}\n".into())
+        })
+        .collect();
+    let specs = vec![("h/acme/odd", "main", vec![("main", files)])];
+    let m = make_corpus(&dir.path().join("mirrors"), "navodd", specs);
+    let nb = NavBuild::in_process();
+    let scheme = nb.scheme();
+    let idx = dir.path().join("idx");
+    std::fs::create_dir_all(&idx).unwrap();
+    SpikeEngine::legacy_d2()
+        .with_nav(nb)
+        .index(&m, &idx)
+        .unwrap();
+    let snap = SpikeSnapshot::open(&m, &idx, 1)
+        .unwrap()
+        .with_nav(scheme)
+        .unwrap();
+    let c = Core::with_config(
+        Arc::new(StaticSource::new(Arc::new(snap))),
+        vis(),
+        Arc::new(ManualClock::fixed()),
+        CoreConfig {
+            toolset: Toolset::new(Arm::Default, None)
+                .unwrap()
+                .with_nav(true)
+                .unwrap(),
+            ..Default::default()
+        },
+    );
+    let mut args = json!({"symbol": "oddName", "limit": 200});
+    let mut paths = Vec::new();
+    for page in 1.. {
+        let v = call(&c, "alice", "lf_nav_references", &args);
+        let (r, text) = (&ok(&v)["results"], v["text"].as_str().unwrap());
+        assert!(!text.contains("text truncated"), "page {page}");
+        let body = text.split("\ncursor: ").next().unwrap();
+        assert!(
+            body.len() <= lanternfish_server::nav_text::MAX_CONCISE_BYTES,
+            "{}",
+            body.len()
+        );
+        for row in r["results"].as_array().unwrap() {
+            paths.push(row["path"].as_str().unwrap().to_string());
+        }
+        let Some(cursor) = r.get("cursor").and_then(Value::as_str) else {
+            assert!(page > 1, "one page: the case is gone");
+            break;
+        };
+        args["cursor"] = json!(cursor);
+    }
+    assert_eq!(paths.len(), 60);
+    paths.sort();
+    paths.dedup();
+    assert_eq!(paths.len(), 60);
+}
