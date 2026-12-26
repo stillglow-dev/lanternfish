@@ -398,18 +398,25 @@ pub fn resolve(corpus: &mut Corpus) -> Resolved {
                     annot.via = Via::GitUrl;
                     match by_url.get(&url).map(|&ri| corpus.repos[ri].repo_id.clone()) {
                         Some(repo) => {
-                            let publisher = pubs.and_then(|c| c.iter().find(|c| c.repo_id == repo));
+                            // A repo that names itself by URL: only what the
+                            // snapshot publishes itself makes it internal.
+                            let itself = repo == snap_repo;
+                            let publisher = pubs.and_then(|c| {
+                                c.iter()
+                                    .filter(|c| c.repo_id == repo)
+                                    .find(|c| !itself || c.snap == si)
+                            });
                             if let Some(p) = publisher {
                                 annot.candidates = vec![p.clone()];
                             }
-                            if repo == snap_repo {
-                                // A repo depending on itself by URL.
+                            if itself {
                                 match publisher {
                                     Some(p) => {
                                         annot.internal_module = Some(p.module);
                                         Some(Resolution::InternalResolved { module: p.module })
                                     }
-                                    None => None,
+                                    None => matches!(d.target, Resolution::Pending)
+                                        .then_some(Resolution::External),
                                 }
                             } else {
                                 Some(Resolution::CrossRepo {
@@ -958,6 +965,56 @@ mod tests {
         assert_eq!(deps[4].target, Resolution::External);
         assert_eq!(r.indexed[1], [false]);
         assert_eq!(r.suppressed_by_role.get("invalid-name"), Some(&1));
+    }
+
+    /// Two refs of a repo that names itself by URL. Only the one that
+    /// publishes the crate has it as a module of its own; the other one does
+    /// not get a module, nor a version, of the first.
+    #[test]
+    fn a_repo_that_names_itself_has_only_the_modules_of_its_snapshot() {
+        let lib = Coordinate::new(Ecosystem::Cargo, "lib");
+        let by_url = || {
+            let mut d = dep(0, &lib, "git+https://h/app.git", DepSource::Declared);
+            d.constraint.as_mut().unwrap().parsed = false;
+            d
+        };
+        let with = ParseOutput {
+            modules: vec![
+                module(Ecosystem::Cargo, "Cargo.toml", ModuleRole::Primary),
+                module(Ecosystem::Cargo, "lib/Cargo.toml", ModuleRole::Primary),
+            ],
+            publications: vec![publication(1, &lib, "4.0.0", Confidence::Exact)],
+            dependencies: vec![by_url()],
+            ..ParseOutput::default()
+        };
+        let without = ParseOutput {
+            modules: vec![module(Ecosystem::Cargo, "Cargo.toml", ModuleRole::Primary)],
+            dependencies: vec![by_url()],
+            ..ParseOutput::default()
+        };
+        for first in [true, false] {
+            let mut other = snap("h/app", with.clone());
+            other.snapshot.ref_name = "refs/heads/other".into();
+            let main = snap("h/app", without.clone());
+            let snapshots = match first {
+                true => vec![other, main],
+                false => vec![main, other],
+            };
+            let mut corpus = Corpus {
+                repos: vec![meta("h/app", &["1"])],
+                snapshots,
+                repos_without_default_ref: vec![],
+                history_unavailable: vec![],
+            };
+            let r = resolve(&mut corpus);
+            let (o, m) = if first { (0, 1) } else { (1, 0) };
+            let target = |s: usize| &corpus.snapshots[s].output.dependencies[0].target;
+            let module = ModuleIdx(1);
+            assert_eq!(*target(o), Resolution::InternalResolved { module });
+            assert_eq!(*target(m), Resolution::External);
+            assert_eq!(r.annots[m][0].internal_module, None);
+            assert!(r.annots[m][0].candidates.is_empty());
+        }
     }
 
     #[test]

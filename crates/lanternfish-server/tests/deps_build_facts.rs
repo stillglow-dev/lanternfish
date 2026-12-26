@@ -800,6 +800,32 @@ const GL_REG_NPM: &str = r#"{
 }
 "#;
 
+/// Names its own repository by URL, for what another branch publishes.
+const SELF_CARGO: &str = r#"[package]
+name = "selfuser"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+sf = { git = "https://h.invalid/m_self.git" }
+"#;
+const SELF_NPM: &str = r#"{
+  "name": "selfuser",
+  "version": "0.1.0",
+  "dependencies": { "sn": "git+https://h.invalid/m_self.git" }
+}
+"#;
+const SELF_OTHER_CARGO: &str = r#"[package]
+name = "sf"
+version = "4.4.47"
+edition = "2024"
+"#;
+const SELF_OTHER_NPM: &str = r#"{
+  "name": "sn",
+  "version": "4.4.47"
+}
+"#;
+
 /// A Kotlin-DSL shorthand dependency (a graph row with no direct build
 /// fact) next to a platform that manages the same coordinate.
 const KAPP: &str = r#"plugins {
@@ -931,6 +957,23 @@ const CORPUS: &[(&str, &str, &[Branch])] = &[
             &[("Cargo.toml", GL_REG_CARGO), ("package.json", GL_REG_NPM)],
         )],
     ),
+    (
+        "m/self",
+        "main",
+        &[
+            (
+                "main",
+                &[("Cargo.toml", SELF_CARGO), ("package.json", SELF_NPM)],
+            ),
+            (
+                "selfrel",
+                &[
+                    ("Cargo.toml", SELF_OTHER_CARGO),
+                    ("package.json", SELF_OTHER_NPM),
+                ],
+            ),
+        ],
+    ),
     ("m/kbom", "main", &[("main", &[("pom.xml", KBOM)])]),
     ("m/kapp", "main", &[("main", &[("build.gradle.kts", KAPP)])]),
     (
@@ -1014,19 +1057,24 @@ const BOB_TAINT: &[&str] = &[
     "m/upper",
 ];
 
-/// carol: only bom-a's rel2 branch, fork1 and sup's pinrel branch hidden.
+/// carol: only bom-a's rel2 branch, fork1, sup's pinrel branch and self's
+/// selfrel branch hidden.
 const CAROL: &[&str] = &[
     "m/*",
     "!m/bom-a@refs/heads/rel2",
     "!m/fork1",
     "!m/sup@refs/heads/pinrel",
+    "!m/self@refs/heads/selfrel",
 ];
 fn carol_sees(repo: &str, rf: &str) -> bool {
     !((repo == "m/bom-a" && rf == "refs/heads/rel2")
         || repo == "m/fork1"
-        || (repo == "m/sup" && rf == "refs/heads/pinrel"))
+        || (repo == "m/sup" && rf == "refs/heads/pinrel")
+        || (repo == "m/self" && rf == "refs/heads/selfrel"))
 }
-const CAROL_TAINT: &[&str] = &["2.2.22", "4.4.41", "m/fork1", "rel2", "pinrel"];
+const CAROL_TAINT: &[&str] = &[
+    "2.2.22", "4.4.41", "m/fork1", "rel2", "pinrel", "selfrel", "4.4.47",
+];
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -1324,6 +1372,10 @@ fn battery() -> Vec<(&'static str, Value)> {
             json!({"repo": r, "include_lock_only": true, "include_nonprimary": true}),
         ));
         base.push(("lf_deps_dependencies", json!({"repo": r})));
+        base.push((
+            "lf_deps_dependencies",
+            json!({"repo": r, "include_internal": true}),
+        ));
         base.push(("lf_deps_publishes", json!({"repo": r})));
         base.push(("lf_deps_impact", json!({"repo": r, "include_test": true})));
     }
@@ -1363,6 +1415,8 @@ fn battery() -> Vec<(&'static str, Value)> {
         "maven:org.ln:three",
         "cargo:gl",
         "npm:gn",
+        "cargo:sf",
+        "npm:sn",
         "maven:org.up:l1",
         "maven:org.up:l2",
         "maven:org.up:l3",
@@ -1799,5 +1853,22 @@ fn a_git_url_of_a_hidden_repo_is_not_a_dependent() {
         let text = all["text"].as_str().unwrap();
         let said = text.matches(&format!(") dependents {count}")).count();
         assert_eq!(said, 2, "{who}: {text}");
+    }
+}
+
+/// What only another branch publishes is no module of this one, whoever asks.
+#[test]
+fn a_repo_that_names_itself_has_no_module_of_another_branch() {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[("alice", &["m/*"]), ("carol", CAROL)]);
+    for who in ["alice", "carol"] {
+        let args = json!({"repo": "m/self", "include_internal": true});
+        let all = answer(&a, &Principal::user(who), "lf_deps_dependencies", &args);
+        let body = all["ok"]["results"].to_string();
+        for c in ["cargo:sf", "npm:sn"] {
+            assert!(body.contains(c), "{who} {c}: {all}");
+        }
+        assert!(!body.contains("internal-resolved"), "{who}: {all}");
+        assert!(!body.contains("4.4.47"), "{who}: {all}");
     }
 }
