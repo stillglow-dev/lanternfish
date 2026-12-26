@@ -1815,7 +1815,6 @@ fn file_values_stay_on_their_line_in_every_tools_text() {
     for (tool, args) in calls {
         let a = answer(&c, &p, tool, &args);
         let text = a["text"].as_str().unwrap();
-        eprintln!("### {tool}\n{text}");
         let raw = |s: &str| {
             ['\u{202e}', '\u{2028}', '\u{1b}']
                 .iter()
@@ -1823,7 +1822,7 @@ fn file_values_stay_on_their_line_in_every_tools_text() {
                 || s.lines().any(|l| l.trim_start().starts_with("h/zz"))
         };
         if a["ok"].is_null() || raw(text) || !text.contains("U+") {
-            wrong.push(tool);
+            wrong.push(format!("{tool}: {text}"));
         }
         // The structured content is not touched: no escape in it.
         assert!(!a["ok"]["results"].to_string().contains("U+"), "{tool}");
