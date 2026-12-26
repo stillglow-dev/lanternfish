@@ -8,13 +8,18 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use lanternfish_core::Engine;
+use lanternfish_core::{Engine, Manifest, RepoEntry};
 use lanternfish_index::SpikeEngine;
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
+use lanternfish_server::history::HistoryConfig;
 use lanternfish_server::principal::Principal;
 use lanternfish_server::snapshot::{SpikeSnapshot, StaticSource};
 use lanternfish_server::tools::{self, MAX_TEXT_BYTES, ToolOutput};
@@ -182,6 +187,102 @@ fn a_page_cut_to_its_text_keeps_the_limits() {
     assert!(over.is_empty(), "{}", over.join("\n"));
 }
 
+/// A server whose caller sees every repository of `m`, with this history
+/// configuration and time enough for many git calls.
+fn searching(m: &Manifest, idx: &Path, history: HistoryConfig) -> Core {
+    m.validate().unwrap();
+    if !idx.exists() {
+        std::fs::create_dir_all(idx).unwrap();
+        SpikeEngine::legacy_d2().index(m, idx).unwrap();
+    }
+    let clock = Arc::new(ManualClock::fixed());
+    let vis = RefSetVisibility::from_rules([("bob", &["fixtures/*"][..])], clock.now()).unwrap();
+    let wall = Some(Duration::from_secs(100));
+    Core::with_config(
+        Arc::new(StaticSource::new(Arc::new(
+            SpikeSnapshot::open(m, idx, 1).unwrap(),
+        ))),
+        Arc::new(vis),
+        clock,
+        CoreConfig {
+            toolset: Toolset::default().with_history(true).unwrap(),
+            budgets: Budgets {
+                wall_interactive: wall,
+                wall_batch: wall,
+                ..Default::default()
+            },
+            history,
+            ..Default::default()
+        },
+    )
+}
+
+/// `n` repositories named `fixtures/<name><number><pad>` over the mirror of
+/// `g`, with `main` at `tip`.
+fn copies(g: &Repo, tip: &str, name: &str, n: usize, pad: &str) -> Vec<RepoEntry> {
+    let one = g.manifest(tip).repos.remove(0);
+    (0..n)
+        .map(|r| RepoEntry {
+            repo_id: format!("fixtures/{name}{r:02}{pad}"),
+            ..one.clone()
+        })
+        .collect()
+}
+
+fn commit_search(format: &str) -> Value {
+    json!({"query": "type:commit", "syntax": "zoekt", "k": 200, "response_format": format})
+}
+
+/// Every page of a commit search, following the cursor. None has its text
+/// cut.
+fn search_pages(core: &Core, format: &str) -> Vec<ToolOutput> {
+    let mut args = commit_search(format);
+    let mut pages = Vec::new();
+    loop {
+        assert!(pages.len() < 100, "{format}: no progress");
+        let out = output(core, "search_code", &args);
+        assert!(out.text.len() <= MAX_TEXT_BYTES, "{format}");
+        assert!(
+            !out.text.contains("text truncated"),
+            "{format}: page {}",
+            pages.len()
+        );
+        let next = cursor(&out.structured).map(str::to_owned);
+        pages.push(out);
+        match next {
+            Some(c) => args["cursor"] = json!(c),
+            None => return pages,
+        }
+    }
+}
+
+/// How often `what` is in the texts of `pages`.
+fn seen(pages: &[ToolOutput], what: &str) -> usize {
+    pages.iter().map(|p| p.text.matches(what).count()).sum()
+}
+
+/// The commits the pages count as left out for `reason`, in entries whose
+/// hint holds `hint`. A concise text names each entry and its count.
+fn left_out(pages: &[ToolOutput], format: &str, reason: &str, hint: &str) -> u64 {
+    let mut all = 0;
+    for p in pages {
+        for e in p.structured["skipped"].as_array().unwrap() {
+            let of_hint = e["suggested"]["hint"].as_str().unwrap().contains(hint);
+            if e["reason"] != reason || !of_hint {
+                continue;
+            }
+            let n = e["count"].as_u64().unwrap();
+            let repo = e["scope"]["repo"].as_str().unwrap();
+            if format == "concise" {
+                let line = format!("skipped: {reason} {repo} ({n}); ");
+                assert!(p.text.contains(&line), "{line}");
+            }
+            all += n;
+        }
+    }
+    all
+}
+
 /// Many repositories over one mirror, each with commits that cannot be
 /// read between those that can: a page keeps room for the entries that say
 /// so, which it learns of while it fills.
@@ -207,50 +308,134 @@ fn a_commit_search_keeps_room_for_what_it_could_not_read() {
         tip = g.commit(&tree, &[tip], PLAIN, &subject, 2 * i + 2);
     }
     let mut m = g.manifest(&tip);
-    let one = m.repos.remove(0);
-    for r in 0..REPOS {
-        let mut repo = one.clone();
-        repo.repo_id = format!("fixtures/r{r:02}-{}", "n".repeat(150));
-        m.repos.push(repo);
-    }
-    m.validate().unwrap();
-    let idx = g.dir.path().join("many");
-    std::fs::create_dir_all(&idx).unwrap();
-    SpikeEngine::legacy_d2().index(&m, &idx).unwrap();
-    let clock = Arc::new(ManualClock::fixed());
-    let vis = RefSetVisibility::from_rules([("bob", &["fixtures/*"][..])], clock.now()).unwrap();
-    let core = Core::with_config(
-        Arc::new(StaticSource::new(Arc::new(
-            SpikeSnapshot::open(&m, &idx, 1).unwrap(),
-        ))),
-        Arc::new(vis),
-        clock,
-        CoreConfig {
-            toolset: Toolset::default().with_history(true).unwrap(),
-            ..Default::default()
-        },
-    );
+    m.repos = copies(&g, &tip, "r", REPOS, &"n".repeat(150));
+    let core = searching(&m, &g.dir.path().join("many"), HistoryConfig::default());
     for format in ["concise", "detailed"] {
-        let mut args = json!({"query": "type:commit", "syntax": "zoekt", "k": 200,
-                              "response_format": format});
-        let mut texts = Vec::new();
-        loop {
-            assert!(texts.len() < 100, "{format}: no progress");
-            let out = output(&core, "search_code", &args);
-            assert!(!out.text.contains("text truncated"), "{format}");
-            texts.push(out.text);
-            match cursor(&out.structured) {
-                Some(c) => args["cursor"] = json!(c),
-                None => break,
-            }
-        }
-        assert!(texts.len() > 2, "{format}: {} pages", texts.len());
-        assert!(texts[0].contains("history_unavailable"), "{format}");
-        let all = texts.concat();
+        let pages = search_pages(&core, format);
+        assert!(pages.len() > 2, "{format}: {} pages", pages.len());
         for i in 0..DEEP {
-            let seen = all.matches(&format!("c{i:02}. ")).count();
-            assert_eq!(seen, REPOS, "{format}: {i}");
+            assert_eq!(seen(&pages, &format!("c{i:02}. ")), REPOS, "{format}: {i}");
         }
+        let n = left_out(&pages, format, "history_unavailable", "");
+        assert_eq!(n, (REPOS * DEEP) as u64, "{format}");
+    }
+}
+
+/// The same for commits too large to read, whose entry takes the place of
+/// the shorter one for a repository that goes on.
+#[test]
+fn a_commit_search_keeps_room_for_what_was_too_large() {
+    const REPOS: usize = 40;
+    const DEEP: usize = 4;
+    let g = Repo::new();
+    let tree = g.file("f", "x\n");
+    let large = "m".repeat(70_000);
+    let mut tip = g.commit(&tree, &[], PLAIN, "first\n", 0);
+    for i in 0..DEEP {
+        tip = g.commit(&tree, &[tip], PLAIN, &large, 2 * i + 1);
+        let subject = format!("c{i:02}. {}\n", "s".repeat(300));
+        tip = g.commit(&tree, &[tip], PLAIN, &subject, 2 * i + 2);
+    }
+    let mut m = g.manifest(&tip);
+    m.repos = copies(&g, &tip, "r", REPOS, "");
+    let history = HistoryConfig {
+        max_output_bytes: 60_000,
+        ..Default::default()
+    };
+    let core = searching(&m, &g.dir.path().join("many"), history);
+    for format in ["concise", "detailed"] {
+        let pages = search_pages(&core, format);
+        assert!(pages.len() > 1, "{format}: one page");
+        for i in 0..DEEP {
+            assert_eq!(seen(&pages, &format!("c{i:02}. ")), REPOS, "{format}: {i}");
+        }
+        let n = left_out(&pages, format, "budget", "exceeds the server byte limit");
+        assert_eq!(n, (REPOS * DEEP) as u64, "{format}");
+    }
+}
+
+/// Repositories whose commits cannot be read at all, which a page learns
+/// after its first 128 rows: they are named, every row of the other one is
+/// shown once, and the names have their room also where those rows nearly
+/// fill the text.
+#[test]
+fn a_commit_search_keeps_room_for_repositories_that_stop() {
+    /// The commits a page reads at once.
+    const BATCH: usize = 128;
+    const OLDER: usize = 20;
+    const STOPPED: usize = 40;
+    let old = Repo::new();
+    let old_tip = old.commit(&old.file("f", "x\n"), &[], PLAIN, "old\n", 10 * OLDER - 5);
+    let git = old.dir.path().join("git");
+    let body = format!(
+        "#!/bin/sh\nold=; batch=\nfor a in \"$@\"; do case \"$a\" in\n\
+         *'{}'*) old=1;;\n--batch) batch=1;;\nesac; done\n\
+         if [ -n \"$old\" ] && [ -n \"$batch\" ]; then /bin/cat >/dev/null; exit 1; fi\n\
+         exec '{}' \"$@\"\n",
+        old.git_dir.display(),
+        lanternfish_core::git::git_binary().display()
+    );
+    std::fs::write(&git, body).unwrap();
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // The newest 128 commits of `new` come before those of the others, and
+    // its other ones after them. With `works`, every commit can be read.
+    let cores = |subject: usize| {
+        let g = Repo::new();
+        let tree = g.file("f", "x\n");
+        let mut at: Vec<String> = Vec::new();
+        for i in 0..OLDER + BATCH {
+            let text = format!("c{i:03}. {}\n", "s".repeat(subject));
+            at = vec![g.commit(&tree, &at, PLAIN, &text, 10 * i)];
+        }
+        let mut m = g.manifest(&at[0]);
+        m.repos = copies(&g, &at[0], "new", 1, "");
+        m.repos.extend(copies(&old, &old_tip, "old", STOPPED, ""));
+        let idx = g.dir.path().join("many");
+        let works = searching(&m, &idx, HistoryConfig::default());
+        let stops = HistoryConfig {
+            git: Some(git.clone()),
+            ..Default::default()
+        };
+        let stops = searching(&m, &idx, stops);
+        (g, works, stops)
+    };
+    let check = |core: &Core, format: &str| -> Vec<ToolOutput> {
+        let pages = search_pages(core, format);
+        for i in 0..OLDER + BATCH {
+            assert_eq!(seen(&pages, &format!("c{i:03}. ")), 1, "{format}: {i}");
+        }
+        let last = pages.last().unwrap();
+        let named = last.structured["skipped"].as_array().unwrap().iter();
+        let named: BTreeSet<&str> = named
+            .filter(|e| e["reason"] == "history_unavailable")
+            .map(|e| e["scope"]["repo"].as_str().unwrap())
+            .collect();
+        assert_eq!(named.len(), STOPPED, "{format}");
+        for repo in named {
+            assert!(repo.starts_with("fixtures/old"), "{format}: {repo}");
+            assert!(last.text.contains(repo), "{format}: {repo}");
+        }
+        assert_eq!(last.structured["complete"], false, "{format}");
+        pages
+    };
+
+    // Short rows: one page has rows from before and after the stop.
+    let (_g, _, stops) = cores(50);
+    assert_eq!(check(&stops, "concise").len(), 1);
+    check(&stops, "detailed");
+
+    // Rows that leave a text of 128 of them some 400 bytes of its room.
+    const GUESS: usize = 200;
+    let (_g, works, _) = cores(GUESS);
+    let mut args = commit_search("concise");
+    args["k"] = json!(BATCH);
+    let first = output(&works, "search_code", &args);
+    assert_eq!(first.structured["results"].as_array().unwrap().len(), BATCH);
+    let more = (MAX_TEXT_BYTES - 400 - first.text.len()) / BATCH;
+    for subject in GUESS + more - 1..=GUESS + more + 1 {
+        let (_g, _, stops) = cores(subject);
+        assert!(check(&stops, "concise").len() > 1, "{subject}");
     }
 }
 
