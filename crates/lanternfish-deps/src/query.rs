@@ -3110,8 +3110,6 @@ mod tests {
         );
     }
 
-    /// Of two rows for one package the verdict is that of a publisher that the
-    /// caller sees, whichever row comes first and whatever the other one is.
     /// Where a dependency comes from is chosen among the refs the caller sees,
     /// by name and by git URL: the answers are those of a graph with these only.
     #[test]
@@ -3308,6 +3306,8 @@ mod tests {
         }
     }
 
+    /// Of two rows for one package the verdict is that of a publisher that the
+    /// caller sees, whichever row comes first and whatever the other one is.
     #[test]
     fn the_verdict_of_each_row_is_that_of_its_own_visible_publisher() {
         let main = "refs/heads/main";

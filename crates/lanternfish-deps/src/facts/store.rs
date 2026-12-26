@@ -450,25 +450,10 @@ pub fn read_fact(conn: &Connection, fact_id: i64) -> Result<Option<Fact>> {
     else {
         return Ok(None);
     };
-    // A graph written before candidates carried a scope, or what leads to a
-    // profile's property, has no such column: read NULL instead.
-    let mut qc = conn
-        .prepare_cached(
-            "SELECT n, slot, rank, tie, value, kind, source, reason, needs, scope, over
-               FROM bf_candidate WHERE fact_id = ?1 ORDER BY n",
-        )
-        .or_else(|_| {
-            conn.prepare_cached(
-                "SELECT n, slot, rank, tie, value, kind, source, reason, needs, scope, NULL
-                   FROM bf_candidate WHERE fact_id = ?1 ORDER BY n",
-            )
-        })
-        .or_else(|_| {
-            conn.prepare_cached(
-                "SELECT n, slot, rank, tie, value, kind, source, reason, needs, NULL, NULL
-                   FROM bf_candidate WHERE fact_id = ?1 ORDER BY n",
-            )
-        })?;
+    let mut qc = conn.prepare_cached(
+        "SELECT n, slot, rank, tie, value, kind, source, reason, needs, scope, over
+           FROM bf_candidate WHERE fact_id = ?1 ORDER BY n",
+    )?;
     let mut qh = conn.prepare_cached(
         "SELECT n, role, repo_id, ref_name, path, line, blob_oid, note
            FROM bf_hop WHERE fact_id = ?1 ORDER BY n, seq",
