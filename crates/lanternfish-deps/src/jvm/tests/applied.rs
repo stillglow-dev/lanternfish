@@ -346,6 +346,24 @@ fn a_publication_that_only_a_name_tells_of_is_there() {
     ]);
 }
 
+/// A dependency on a project with several publications is one on the one with its
+/// name.
+#[test]
+fn a_project_is_named_by_the_publication_with_its_name() {
+    let two = "publishing { publications { n(MavenPublication) { artifactId = 'a-all' }\n m(MavenPublication) } }";
+    let root = "allprojects { group = 'g'; version = '1' }\nproject(':b') { dependencies { implementation project(':a') } }";
+    let files = build(
+        false,
+        "",
+        root,
+        &format!("apply plugin: 'maven-publish'\n{two}"),
+    );
+    assert_eq!(of(&files), "a=g:a a=g:a-all");
+    let out = super::blocks::read(&files);
+    let names = out.dependencies.iter().map(|d| d.coordinate.name.as_str());
+    assert_eq!(names.collect::<Vec<_>>(), ["g:a"]);
+}
+
 /// A plugin that only makes it possible to publish does not publish: without a
 /// publication the name is none that is certain.
 #[test]

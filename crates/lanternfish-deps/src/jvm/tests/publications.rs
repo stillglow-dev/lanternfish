@@ -165,12 +165,14 @@ fn a_shared_block_names_the_publication_of_each_project() {
             "a/c=g:c a=g:a b=g:b ~g:* ~g:* ~g:*",
         ),
         ("groupId = y", "~*:* ~*:* ~*:*"),
-        // In a block in it: Gradle takes that of the publication here.
+        // In the block of its POM, and in one in that.
+        ("pom { artifactId = 'x' }", "a/c=g:x a=g:x b=g:x"),
+        ("pom { groupId = 'h'\n name = 'x' }", "a/c=h:c a=h:a b=h:b"),
         (
-            "pom { artifactId = 'x' }",
+            "pom { y { artifactId = 'x' } }",
             "a/c=g:c a=g:a b=g:b ~g:* ~g:* ~g:*",
         ),
-        ("pom { version = '2' }", "a/c=g:c a=g:a b=g:b"),
+        ("pom { version = '2' }", "a/c=g:c@2 a=g:a@2 b=g:b@2"),
         ("pom { name = 'x' }", "a/c=g:c a=g:a b=g:b"),
         ("println(artifactId)", "a/c=g:c a=g:a b=g:b"),
     ] {

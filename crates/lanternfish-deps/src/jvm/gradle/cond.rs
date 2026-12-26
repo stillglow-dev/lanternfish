@@ -545,7 +545,9 @@ impl Scanner<'_> {
         let last = to.checked_sub(1).filter(|&c| v.p(c, '}'))?;
         let open = v.pair(last).filter(|&o| from + 1 < o && o < last)?;
         let word = open - 1;
-        if !(v.id(word, "findAll") || v.id(word, "filter")) || !v.p(word - 1, '.') {
+        let turned = v.id(word, "filterNot");
+        let filter = turned || v.id(word, "findAll") || v.id(word, "filter");
+        if !filter || !v.p(word - 1, '.') {
             return None;
         }
         let of = self.toks.get(from..word - 1)?;
@@ -586,7 +588,7 @@ impl Scanner<'_> {
         }
         b.spread = Some(sp.clone());
         b.head = of.to_vec();
-        Some(cond)
+        Some(if turned { cond.not() } else { cond })
     }
 
     /// Note the filter of the projects of the block at `i`.

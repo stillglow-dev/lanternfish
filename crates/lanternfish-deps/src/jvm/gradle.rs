@@ -7238,7 +7238,10 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 by_coord.entry(coord.clone()).or_insert(module);
             }
             if !names.is_empty() {
-                published.insert(i, names.swap_remove(0));
+                // Of several, the one with the name of the project is meant by it.
+                let own = |c: &Coordinate| c.name.rsplit(':').next() == Some(p.name.as_str());
+                let main = names.iter().position(own).unwrap_or(0);
+                published.insert(i, names.swap_remove(main));
             }
             continue;
         }

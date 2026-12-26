@@ -415,6 +415,7 @@ impl Scanner<'_> {
         let mine = self.parameters(open).1;
         // The end of the branch, and of a block that is about something else.
         let (mut branch, mut other) = (0usize, 0usize);
+
         let mut k = open + 1;
         while k < end {
             step(1);
@@ -429,6 +430,8 @@ impl Scanner<'_> {
                 let close = v.pair(k).unwrap_or(end);
                 match is_control(word) || word == "afterEvaluate" {
                     true => branch = branch.max(close),
+                    // The names in it are those of the publication.
+                    false if word == "pom" => {}
                     false => other = close,
                 }
             } else if t.is_id("if") {

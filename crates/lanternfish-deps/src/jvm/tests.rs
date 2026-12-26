@@ -2508,7 +2508,8 @@ fn a_row_that_a_filter_decides_is_not_certain() {
             (3, 1),
             (3, 1),
         ),
-        ("subprojects.filterNot { it.name != \"x\" }", (3, 1), (3, 1)),
+        ("subprojects.filterNot { it.name != \"x\" }", (0, 0), (3, 1)),
+        ("subprojects.filterNot { it.name == \"x\" }", (3, 0), (3, 1)),
         // Others that are not read.
         (
             "subprojects.filter { it.name != \"x\" || q }",
