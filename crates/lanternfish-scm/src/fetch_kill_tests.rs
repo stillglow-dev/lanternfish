@@ -529,6 +529,64 @@ fn a_reftable_lock_that_git_waited_for_stays() {
     }
 }
 
+/// What git has on disk while it compacts the tables, which it does by itself
+/// after it has added one: the lock of the stack is gone, or taken again, and
+/// each table it compacts is locked. The names are git's, and that of the
+/// table it has just added is new (`$NEW`, beside the `$OLD` one).
+const COMPACTS: &str = r#"
+    OLD=$(cd "$M/reftable" && ls *.ref | head -n 1); NEW=0x000000000002-0x000000000002-0badcafe.ref
+    lock() { : >"$M/reftable/$1.lock"; printf 'pid %s\n' "$2" >"$M/reftable/$1~pid.lock"; }
+"#;
+
+/// The fault: a fetch killed while git compacted a reftable left the locks of
+/// the tables, with its process id beside them, and the next run refused the
+/// mirror for 120 s.
+#[test]
+fn a_fetch_killed_while_it_compacts_a_reftable_leaves_nothing_behind() {
+    let x = Fix::new(Refs::Table);
+    x.r.advance(MAIN);
+    let l = x.f.lock(&x.m).unwrap();
+    x.killed_over_cap(
+        &[MAIN],
+        &format!("{COMPACTS}\nlock \"$NEW\" $PPID; lock \"$OLD\" $PPID"),
+    );
+    assert_eq!(x.stop.left(), x.stop.kept(&[&x.main_lock()]));
+    drop(l);
+    x.next_run(&[MAIN]);
+}
+
+/// Of the locks of tables only those with exactly that git's process id go.
+/// Another process's stays: one with another id beside it, with none, or with
+/// an empty file; and one that was there before the fetch, whatever is beside
+/// it, since that git did not take it.
+#[test]
+fn locks_of_tables_that_others_compact_stay() {
+    let x = Fix::new(Refs::Table);
+    x.r.advance(MAIN);
+    let _l = x.f.lock(&x.m).unwrap();
+    for name in ["before.ref.lock", "before-pid.ref~pid.lock"] {
+        std::fs::write(x.m.dir.join("reftable").join(name), "").unwrap();
+    }
+    x.killed_over_cap(
+        &[MAIN],
+        &format!(
+            r#"{COMPACTS}
+            lock "$NEW" $PPID; lock "$OLD" 1; lock other.ref "${{PPID}}0"
+            lock none.ref 1; rm "$M/reftable/none.ref~pid.lock"
+            lock empty.ref 1; : >"$M/reftable/empty.ref~pid.lock"
+            lock before.ref $PPID; lock before-pid.ref $PPID"#
+        ),
+    );
+    let left = x.stop.left();
+    let has = |name: &str| left.contains(&format!("reftable/{name}.ref.lock"));
+    for name in ["other", "none", "empty", "before", "before-pid"] {
+        assert!(has(name), "{name}: {left:?}");
+    }
+    let tables = left.iter().filter(|n| n.starts_with("reftable/0x"));
+    assert_eq!(tables.count(), 1, "the old one, not the new: {left:?}");
+    assert!(!left.iter().any(|n| n.contains("0badcafe")), "{left:?}");
+}
+
 /// In a reftable mirror too only this fetch's lock goes: another process's
 /// lock of a table (it compacts them), of `HEAD` or of `packed-refs` stays.
 #[test]
