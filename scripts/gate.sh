@@ -229,6 +229,32 @@ passes_on() { # NAME: does this variable reach the run?
       ;;
   esac
 }
+# What the build of the crates in C goes by: the caller's choice, as the tools
+# above. These are the variables that the build scripts of the locked crates read,
+# the crates that help them (cc, pkg-config, vcpkg, and cmake) and the compilers;
+# many also with a target or a host in the name, in whatever form
+# (CFLAGS_x86_64-unknown-linux-gnu, HOST_CC, X86_64_..._OPENSSL_DIR).
+# gate-scripts-test.sh reads the scripts and fails on a variable that is not here.
+builds_with() { # NAME: could it change what the crates in C are built to?
+  local name="${1#HOST_}"
+  name="${name#TARGET_}"
+  case "$name" in
+    CC | CC_* | CXX | CXX_* | AR | AR_* | RANLIB | RANLIB_* | LD | NM | ML | ML_* | NVCC | NVCC_*) ;;
+    CFLAGS | CFLAGS_* | CXXFLAGS | CXXFLAGS_* | CPPFLAGS | CPPFLAGS_* | LDFLAGS | LDFLAGS_*) ;;
+    ARFLAGS | ARFLAGS_* | RANLIBFLAGS | RANLIBFLAGS_* | ASFLAGS | ASFLAGS_*) ;;
+    CXXSTDLIB* | CRATE_CC_* | CROSS_COMPILE) ;;
+    SDKROOT | DEVELOPER_DIR | TOOLCHAINS | *_DEPLOYMENT_TARGET | RC_DEBUG_*) ;;
+    CPATH | *_INCLUDE_PATH | LIBRARY_PATH | COMPILER_PATH | LD_RUN_PATH | GCC_* | CCC_* | CLANG_* | LIBCLANG_* | BINDGEN_*) ;;
+    SOURCE_DATE_EPOCH | ZERO_AR_DATE | DEPENDENCIES_OUTPUT | SUNPRO_DEPENDENCIES) ;;
+    INCLUDE | EXTERNAL_INCLUDE | LIB | LIBPATH | CL | _CL_ | VC*INSTALLDIR | VCToolsInstallDir | VSCMD_*) ;;
+    EM_* | EMCC_* | EMCMAKE* | EMMAKE* | WASI_* | WASM_* | ZIG_* | PAUTHTEST_*) ;;
+    PKG_CONFIG | PKG_CONFIG_* | *_NO_PKG_CONFIG | SYSROOT | CMAKE | CMAKE_* | VCPKG_ROOT | VCPKGRS_* | NO_VCPKG | *_NO_VCPKG) ;;
+    *_STATIC | *_DYNAMIC | *_LIB_DIR | *_INCLUDE_DIR | *OPENSSL_DIR | DEP_*) ;;
+    SQLITE_* | SQLITE3_* | LIBSQLITE3_* | SQLCIPHER_* | ZSTD_* | BLAKE3_* | RING_* | PERL_EXECUTABLE) ;;
+    LIBC_* | WIND_RELEASE_ID | PORTABLE_ATOMIC_* | TREE_SITTER_* | COUNT_INSTRUCTIONS_TEST) ;;
+    *) return 1 ;;
+  esac
+}
 DROPPED=""
 for v in $(env | sed -E -n 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p'); do
   passes_on "$v" && continue
@@ -719,10 +745,13 @@ compute_plan() {
   [ "$STALE_OK" -eq 1 ] && is_stale && NOTE="$NOTE; stale-ok: lacks $BASE_BRANCH's tip"
   # What is allowed and changes what a pass means.
   local tools="" own
-  # (The second line: for the C of the crates. The same in cargo's configuration
-  # is named by check_config.)
-  for v in $TOOL_VARS \
-    CC CXX AR CFLAGS CXXFLAGS CPPFLAGS LDFLAGS; do [ -z "${!v:-}" ] || tools="$tools $v"; done
+  for v in $TOOL_VARS; do [ -z "${!v:-}" ] || tools="$tools $v"; done
+  # By the names in the environment, as the build has them: some are none that the
+  # shell knows. An empty one counts, as it can stand before another. (The same in
+  # cargo's configuration is named by check_config.)
+  while IFS= read -r v; do
+    ! builds_with "$v" || tools="$tools $v"
+  done < <(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_.-]*\)=.*/\1/p' | LC_ALL=C sort -u)
   [ -z "$tools" ] || NOTE="$NOTE; the caller sets$tools"
   OWN_GATE="" # the commit's gate, which must be this one for the pass to prove anything later
   own="$(git rev-parse --verify --quiet "$SHA:scripts/gate.sh")" && OWN_GATE="$own" &&
@@ -1293,6 +1322,20 @@ check_out || {
   exit 1
 }
 cd "$WT" || exit 1
+
+# ---- the tools of the toolchain that the commit names, and no others
+# On PATH stands rustup's stand-in for each, or whatever else has the name: a
+# script in its place could add a setting that leaves tests out, and give the right
+# version all the same. So the directory of the toolchain itself comes first.
+# cargo looks for its subcommands in the bin directory of its home before PATH,
+# unless PATH has that too: so it is put there, at the end. check_config refuses
+# when a tool is still another, or the toolchain is not rustup's own copy.
+own_tools() {
+  local at home="${CARGO_HOME:-$HOME/.cargo}/bin"
+  at="$(rustc --print sysroot)" && [ -n "$at" ] && PATH="$at/bin:$PATH"
+  case ":$PATH:" in *":$home:"*) ;; *) PATH="$PATH:$home" ;; esac
+}
+own_tools
 
 # ---- cargo sees what changed
 # cargo builds a crate anew when a file of it is younger than its build. Whatever
@@ -1880,7 +1923,8 @@ PYSCRIPTS
 # crate. The environment: see the head of the script.)
 check_config() {
   python3 -I - <<'PYCONFIG'
-import json, os, re, subprocess, sys
+import json, os, re, shutil, subprocess, sys
+from pathlib import PurePath
 
 failed = False
 
@@ -1922,9 +1966,9 @@ def leaves(value, path=()):  # the path of each setting, without the places in l
 
 version = out("rustc", "--version").strip()
 print("  toolchain: " + version)
-# The one that the commit names, and each tool from it: a directory's override in
-# rustup, or another program of the name on PATH or in cargo's home, would check
-# something else, or nothing.
+# The one that the commit names, as rustup keeps it, and each tool from it: a
+# directory's override in rustup, or another program of the name on PATH or in
+# cargo's home, would check something else, or nothing, whatever version it says.
 try:
     with open("rust-toolchain.toml", encoding="utf-8") as text:
         pin = re.search(r"""^\s*channel\s*=\s*["'](\d+\.\d+\.\d+)["']""", text.read(), re.M)
@@ -1932,12 +1976,20 @@ except FileNotFoundError:
     pin = None
 if pin and version.split()[1:2] != [pin[1]]:
     refuse("the toolchain is not the %s of rust-toolchain.toml" % pin[1])
-BIN = out("rustc", "--print", "sysroot").strip() + "/bin/"
-for cmd, own in ((("cargo",), "cargo"), (("cargo", "clippy"), "cargo-clippy"), (("cargo", "fmt"), "rustfmt"),
-                 (("rustdoc",), "rustdoc")):
-    got, want = out(*cmd, "--version").strip(), out(BIN + own, "--version").strip()
-    if got != want:
-        refuse("`%s` is not that of the toolchain: it says %r, not %r" % (" ".join(cmd), got, want))
+sysroot = os.path.realpath(out("rustc", "--print", "sysroot").strip())
+BIN = sysroot + "/bin/"
+kept = os.path.realpath(os.path.join(os.environ.get("RUSTUP_HOME") or os.environ["HOME"] + "/.rustup", "toolchains"))
+if os.path.dirname(sysroot) != kept or pin and not os.path.basename(sysroot).startswith(pin[1] + "-"):
+    refuse("the toolchain %s is not rustup's own%s in %s" % (sysroot, " " + pin[1] if pin else "", kept))
+# Where cargo looks for a subcommand: see own_tools.
+dirs = os.environ["PATH"].split(os.pathsep)
+home = PurePath(os.path.abspath(os.environ.get("CARGO_HOME") or os.environ["HOME"] + "/.cargo")) / "bin"
+if home not in map(PurePath, dirs):
+    dirs.insert(0, str(home))
+for tool in ("cargo", "rustc", "rustdoc", "rustfmt", "cargo-fmt", "cargo-clippy", "clippy-driver"):
+    found = shutil.which(tool, path=os.pathsep.join(dirs))
+    if not found or os.path.realpath(found) != BIN + tool:
+        refuse("`%s` is not that of the toolchain: it is %s, not %s" % (tool, found, BIN + tool))
 
 # ---- cargo's configuration files: the commit's, the user's, and any between
 QUIET = {"net", "http", "registry", "registries", "source", "credential-alias", "term",

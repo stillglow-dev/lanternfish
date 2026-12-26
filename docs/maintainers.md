@@ -92,8 +92,14 @@ A pass is of the commit and of nothing else:
   step `config` lets through jobs, target directories, linkers and the network,
   switches off `rustc-wrapper`, and refuses what could turn a failure into a pass
   (other flags than the linker's, `[env]`, `rustdoc`, debug assertions, ...). It
-  also refuses tools that are not those of the toolchain that the commit names,
-  and attributes in the repository's `info/attributes`.
+  also refuses attributes in the repository's `info/attributes`.
+- **The toolchain.** cargo, rustc, clippy, rustfmt and rustdoc are run from the
+  directory in which rustup keeps the toolchain that the commit names
+  (`$RUSTUP_HOME/toolchains`), not through what stands before them on `PATH` or in
+  cargo's home: a script there could leave tests out and give the right version.
+  The step `config` refuses any other program of these names, a toolchain that
+  rustup does not keep there, and a link to one. cargo-nextest is not part of the
+  toolchain; the gate knows it only by the version that it gives.
 - **The build cache.** Cargo does not tell two checkouts that share a target
   directory apart. When something other than a gate has built in the gate's, or a
   gate was killed there, the workspace's crates are built anew. Cargo goes by the
@@ -113,11 +119,14 @@ A pass is of the commit and of nothing else:
 What is allowed but changes what a pass means is named in the verdict:
 
 - `LANTERNFISH_GIT`, `_RG`, `_GREP`, `_ZOEKT_BIN` and the like, `CC`, `CFLAGS` and
-  their like, and the linker flags, build profiles and crate sources of the
-  machine's cargo configuration, and a `scripts/gate.sh` that is not the commit's.
-  Such a pass proves nothing later: it is neither the day's full gate nor the
-  ground of a docs re-check. So where one of these is always set, every gate is a
-  full one: leave it unset, and have the tool where the tests look by themselves.
+  every other variable that the build of the crates in C goes by, also with a
+  target in its name and also when it is empty (`CFLAGS_x86_64_unknown_linux_gnu`,
+  `LIBSQLITE3_FLAGS`, `PKG_CONFIG_PATH`; `builds_with` in the script), and the
+  linker flags, build profiles and crate sources of the machine's cargo
+  configuration, and a `scripts/gate.sh` that is not the commit's. Such a pass
+  proves nothing later: it is neither the day's full gate nor the ground of a docs
+  re-check. So where one of these is always set, every gate is a full one: leave
+  it unset, and have the tool where the tests look by themselves.
 - Tests that skipped themselves. Such a pass does count, and a docs re-check
   that stands on it says so again.
 

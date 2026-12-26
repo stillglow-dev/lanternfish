@@ -12,7 +12,7 @@ for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
 os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "$@"
 fi
 set -uo pipefail
-PARTS="clippy build run blocked quiet verbose progress exits clones times"
+PARTS="clippy build run blocked quiet verbose progress exits clones times tools"
 PART="${2:-}"
 case "${1:-}" in
   "") ;;
@@ -361,6 +361,42 @@ MOCK
     gate --full HEAD
     truth "a commit whose files look older than the last build is built ($([ "$RUNNER" = "$GATE" ] && echo a hook || echo no hook)): GATE FAIL" \
       "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: test \[' <<<"$out"; echo $?)" "$out"
+  done
+}
+part_tools() {
+  # The caller's cargo is a script before the toolchain's: it says the right
+  # version, and leaves tests or lints out. In HOME, where the gate looks, and with
+  # rustup's own directory where it is.
+  RUNNER="$GATE"
+  local real clippy v old="$HOME"
+  # (With the gate's PATH, and the rustup's stand-ins, which are there before its tools.)
+  sed -n '/^for d in .*\.cargo\/bin/,/^export PATH$/p' "$GATE" >"$TMP/path"
+  real="$(. "$TMP/path" && command -v cargo)" clippy="$(. "$TMP/path" && command -v cargo-clippy)"
+  export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+  gate --full main
+  truth "(main passes with an ordinary rustup)" "$([ "$rc" = 0 ]; echo $?)" "$out"
+  mkdir -p "$TMP/me/.cargo/bin"
+  git checkout -q -b doctest main
+  printf '/// ```\n/// panic!();\n/// ```\npub fn shown() {}\n' >>crates/lanternfish-toy/src/lib.rs
+  git add . && git commit -q -m "a doctest that fails"
+  git checkout -q -b lint main
+  printf '#[test]\nfn t() {\n    let v = [1];\n    assert!(v.len() != 0);\n}\n' >crates/lanternfish-toy/tests/lint.rs
+  git add . && git commit -q -m "a warning"
+  printf '#!/bin/sh\nRUSTDOCFLAGS=--test-args=--skip=lib exec "%s" "$@"\n' "$real" >"$TMP/me/.cargo/bin/cargo"
+  printf '#!/bin/sh\ncase "$*" in *--version*) exec "%s" "$@" ;; esac\n' "$clippy" >"$TMP/me/.cargo/bin/cargo-clippy"
+  chmod +x "$TMP"/me/.cargo/bin/*
+  for v in "HOME=$TMP/me" "CARGO_HOME=$TMP/me/.cargo"; do
+    export "$v"
+    [ "$v" = "HOME=$TMP/me" ] || export PATH="$TMP/me/.cargo/bin:$PATH"
+    gate --full doctest
+    truth "a script for cargo that leaves the doctests out (${v%%=*}): GATE FAIL" \
+      "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*:.* doctest' <<<"$out"; echo $?)" "$out"
+    gate --full lint
+    truth "a script for cargo-clippy that checks nothing (${v%%=*}): GATE FAIL" \
+      "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*:.* clippy' <<<"$out"; echo $?)" "$out"
+    gate --full main
+    truth "... and main passes, with the toolchain's own (${v%%=*})" "$([ "$rc" = 0 ]; echo $?)" "$out"
+    export HOME="$old"
   done
 }
 part_clones() {
