@@ -956,12 +956,13 @@ impl GradleSnapshot {
         }
 
         // Managed facts: platform entries and force rules.
+        let full = parsed.forces.iter().filter_map(|fr| {
+            let (g, a) = (fr.group.as_ref()?, fr.name.as_ref()?);
+            Some(format!("{g}:{a}"))
+        });
+        let forced: BTreeSet<String> = full.collect();
         let mut managed: BTreeSet<String> = platform_cands.keys().cloned().collect();
-        for fr in &parsed.forces {
-            if let (Some(g), Some(a)) = (&fr.group, &fr.name) {
-                managed.insert(format!("{g}:{a}"));
-            }
-        }
+        managed.extend(forced.iter().cloned());
         // Budgeted per owner (the script's own content, or one platform
         // publisher), as for Maven: a hidden platform's entries never push
         // a visible one's out.
@@ -1122,8 +1123,12 @@ impl GradleSnapshot {
             }
             // Force.
             if let Some(seq) = force_seq {
+                // A rule for more than one name tells of none of them: what
+                // only a platform lists is there only with that platform.
+                let listed = *role == Role::Managed && !forced.contains(name);
                 for fr in &parsed.forces {
                     if fr.matches(name) {
+                        let at = self.cite(&script.path, Some(fr.line), &script.blob_oid);
                         let mut both = slots(Candidate {
                             slot: Slot::Declared,
                             rank: seq,
@@ -1132,10 +1137,10 @@ impl GradleSnapshot {
                             kind: ValueKind::Exact,
                             source: "force".into(),
                             reason: None,
-                            hops: vec![Hop::new(
-                                "force",
-                                self.cite(&script.path, Some(fr.line), &script.blob_oid),
-                            )],
+                            hops: vec![match listed {
+                                true => Hop::noted("force", at, super::LISTED),
+                                false => Hop::new("force", at),
+                            }],
                             needs: Vec::new(),
                             scope: None,
                         });

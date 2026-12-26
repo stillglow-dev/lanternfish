@@ -3198,3 +3198,60 @@ fn maven_what_a_parent_lists_without_a_version_needs_that_parent() {
         assert!(s.hops.iter().any(|h| h.at.repo_id == "top"), "{s:?}");
     }
 }
+
+/// A rule for a whole group applies to what a platform lists, and tells of
+/// it only to who sees that platform.
+#[test]
+fn gradle_a_rule_for_a_group_does_not_tell_what_a_platform_lists() {
+    let app = |test: &str| {
+        format!(
+            r#"
+dependencies {{
+    implementation(platform("org.example:platform:3.2.0"))
+    implementation("org.example:own:0.1")
+}}
+configurations.all {{
+    resolutionStrategy.eachDependency {{
+        if ({test}) {{
+            useVersion("7.0")
+        }}
+    }}
+}}
+"#
+        )
+    };
+    let group = "requested.group == \"org.example\"";
+    let name = "requested.name == \"io\"";
+    // A rule that gives the whole name tells of it by itself.
+    let both = format!("{group} && {name}");
+    for (test, itself) in [(group, false), (name, false), (both.as_str(), true)] {
+        let app = app(test);
+        let bom = |r| (r, "refs/tags/v3.2.0", vec![("pom.xml", BOM_320)]);
+        let all: Vec<Spec<'_>> = vec![
+            (
+                "g",
+                "refs/heads/main",
+                vec![("build.gradle.kts", app.as_str())],
+            ),
+            bom("bom"),
+            bom("fork"),
+        ];
+        let full = gradle_facts(&all, "g", "build.gradle.kts");
+        for hidden in [&[][..], &["bom"], &["fork"], &["bom", "fork"]] {
+            let seen = rendered(&full, &|r, _| !hidden.contains(&r));
+            let spec: Vec<Spec<'_>> = all
+                .iter()
+                .filter(|s| !hidden.contains(&s.0))
+                .cloned()
+                .collect();
+            let part = gradle_facts(&spec, "g", "build.gradle.kts");
+            assert_eq!(seen, rendered(&part, &|_, _| true), "{test} {hidden:?}");
+            let io = seen
+                .iter()
+                .find(|(k, _)| k.starts_with("org.example:io Managed"));
+            assert_eq!(io.is_some(), itself || hidden.len() < 2, "{test} {seen:#?}");
+            assert!(io.is_none_or(|(_, v)| v.contains("7.0")), "{io:?}");
+            assert!(seen.keys().any(|k| k.starts_with("org.example:own Direct")));
+        }
+    }
+}

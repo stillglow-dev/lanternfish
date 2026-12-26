@@ -55,8 +55,13 @@ use crate::version::Version;
 /// counts as in Maven, by its key as it is written, and is `declared_twice`
 /// where a parent in another repository or a profile decides which one stays.
 /// 7: a dependency that a parent lists without a version is there only with
-/// that parent.
-pub const RESOLVER_VERSION: &str = "7";
+/// that parent. 8: a Gradle rule for a group shows what a platform lists only
+/// with that platform.
+pub const RESOLVER_VERSION: &str = "8";
+
+/// The note of a rule that applies to a name only because a platform lists
+/// that name.
+const LISTED: &str = "applies to a listed name";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;
@@ -935,8 +940,14 @@ pub fn select(
     // Existence: some candidate's own publisher (and the publishers it is
     // nested under) is visible.
     // A direct fact (declared in the module's own file) always exists.
+    // A rule that applies to what something else lists does not count.
+    let rule = |c: &Candidate| {
+        c.hops
+            .iter()
+            .any(|h| h.role == "force" && h.note.as_deref() == Some(LISTED))
+    };
     let exists = fact.declared_at.is_some()
-        || cands.iter().any(|c| {
+        || cands.iter().filter(|c| !rule(c)).any(|c| {
             let Some(&i) = by_seq.get(&c.rank) else {
                 return false;
             };

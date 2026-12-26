@@ -531,6 +531,42 @@ const KBOM: &str = r#"<project>
 </project>
 "#;
 
+const GBOM: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ex</groupId>
+  <artifactId>gbom</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.gx</groupId>
+        <artifactId>listed</artifactId>
+        <version>3.3.73</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+
+/// A rule for a group that only the platform has a name of.
+const GRULE: &str = r#"plugins {
+    id 'java-library'
+}
+
+dependencies {
+    implementation platform('org.ex:gbom:1.0')
+}
+
+configurations.all {
+    resolutionStrategy.eachDependency { details ->
+        if (details.requested.group == 'org.gx') {
+            details.useVersion('3.4.0')
+        }
+    }
+}
+"#;
+
 /// A Kotlin-DSL shorthand dependency (a graph row with no direct build
 /// fact) next to a platform that manages the same coordinate.
 const KAPP: &str = r#"plugins {
@@ -578,6 +614,8 @@ const CORPUS: &[(&str, &str, &[Branch])] = &[
     ("m/app8", "main", &[("main", &[("pom.xml", APP8)])]),
     ("m/app9", "main", &[("main", &[("pom.xml", APP9)])]),
     ("m/gapp", "main", &[("main", &[("build.gradle", GAPP)])]),
+    ("m/gbom", "main", &[("main", &[("pom.xml", GBOM)])]),
+    ("m/grule", "main", &[("main", &[("build.gradle", GRULE)])]),
     ("m/kbom", "main", &[("main", &[("pom.xml", KBOM)])]),
     ("m/kapp", "main", &[("main", &[("build.gradle.kts", KAPP)])]),
     (
@@ -611,13 +649,22 @@ const BOB: &[&str] = &[
     "!m/parent",
     "!m/cyc",
     "!m/kbom",
+    "!m/gbom",
     "!m/grand",
     "!m/upper",
 ];
 fn bob_sees(repo: &str, _rf: &str) -> bool {
     !matches!(
         repo,
-        "m/bom-a" | "m/bom-c" | "m/fork2" | "m/parent" | "m/cyc" | "m/kbom" | "m/grand" | "m/upper"
+        "m/bom-a"
+            | "m/bom-c"
+            | "m/fork2"
+            | "m/parent"
+            | "m/cyc"
+            | "m/kbom"
+            | "m/gbom"
+            | "m/grand"
+            | "m/upper"
     )
 }
 const BOB_TAINT: &[&str] = &[
@@ -636,6 +683,9 @@ const BOB_TAINT: &[&str] = &[
     "rel2",
     "9.9.91",
     "m/kbom",
+    "m/gbom",
+    "3.3.73",
+    "org.gx:listed",
     "m/grand",
     "m/upper",
 ];
@@ -981,6 +1031,7 @@ fn battery() -> Vec<(&'static str, Value)> {
         "maven:org.ex:bom-a",
         "maven:org.ex:bom-f",
         "maven:org.ex:nope",
+        "maven:org.gx:listed",
         "maven:org.up:l1",
         "maven:org.up:l2",
         "maven:org.up:l3",
@@ -1346,4 +1397,17 @@ fn what_a_parent_lists_is_a_row_for_who_sees_the_parent() {
     assert_eq!(listed("alice", "m/app9"), of(&[1, 2, 3, 5]));
     assert_eq!(listed("bob", "m/app8"), of(&[]));
     assert_eq!(listed("bob", "m/app9"), of(&[5]));
+}
+
+/// A rule for a group shows what a platform lists to who sees the platform.
+#[test]
+fn a_rule_for_a_group_is_a_row_for_who_sees_the_platform() {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[("alice", &["m/*"]), ("bob", BOB)]);
+    for (who, there) in [("alice", true), ("bob", false)] {
+        let args = json!({"repo": "m/grule"});
+        let all = answer(&a, &Principal::user(who), "lf_deps_build_facts", &args);
+        let row = all["ok"].to_string().contains("maven:org.gx:listed");
+        assert_eq!(row, there, "{who}: {all}");
+    }
 }
