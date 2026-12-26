@@ -2,7 +2,7 @@
 """The gate's scoped plan runs every test that reads what the change touches.
 
 Most tests read their own crate, and the plan follows the crates' dependencies.
-This looks in the sources for the others: tests of a crate that read files
+This looks in the sources, as far as words show it, for the others: tests of a crate that read files
 outside it, and script tests that read documents or crates. Each is named here
 with what it reads, and the plan of a change there must have it. A test that is
 new, or reads more than is said here, fails until it is named, and then until the
@@ -82,19 +82,38 @@ def read(path):
     return (ROOT / path).read_text(encoding="utf-8", errors="replace")
 
 
+UP = r'\.\./|/\.\.|"\.\."|\bancestors\(|\bparent\(|\bpop\('  # goes up from a directory
+# What the compiler reads is found by included().
+UNREAD = re.compile(r'include(?:_str|_bytes)?!\s*\(\s*"[^"]*"')
+HERE = r'CARGO_(?:MANIFEST|WORKSPACE)_DIR"|\bcurrent_dir\(\)'  # the crate's; a test starts in it
+
+
 def leaves_crate(text):
-    """Does this source go up from its crate's directory?"""
-    for m in re.finditer(r'(?:CARGO_MANIFEST_DIR|CARGO_WORKSPACE_DIR)"', text):
-        near = text[m.end():m.end() + 240].split(";")[0]
-        if re.search(r"\.\./|/\.\.|ancestors\(|parent\(|\bpop\(", near):
-            return True
-    # Without the crate's directory: a test starts in it.
-    return bool(re.search(r'(?:read_to_string|read_dir|File::open|fs::read|read)\(\s*"\.\./', text))
+    """Does this source go up from its crate's directory, or ask for the repository's?
+
+    It reads words, not Rust: see "What it does not see" in docs/maintainers.md.
+    """
+    def goes_up(name, near):
+        return any(re.search(UP, text[m.end():m.end() + near].split(";")[0]) for m in re.finditer(name, text))
+
+    if goes_up(HERE, 240) or "--show-toplevel" in text:
+        return True
+    # Through a name that the directory was given: a variable, a constant, a function.
+    named = re.findall(r"\b(?:let(?: mut)?|const|static) (\w{2,})\b[^;=]*=[^;]*?(?:%s)" % HERE, text)
+    named += re.findall(r"\bfn (\w{2,})\([^)]*\)[^{;]*\{[^;}]*?(?:%s)" % HERE, text)
+    if any(goes_up(r"\b%s\b" % n, 40) for n in named):
+        return True
+    # Without the directory, as a test starts in it: a path to a part of the
+    # repository or to a document at its top, a path up that is opened or given to a
+    # program, or two directories up and no more.
+    return bool(re.search(r'"(?:\.\./)+(?:(?:%s)[/"]|[A-Z][A-Z-]+\.md")' % "|".join(AREAS), UNREAD.sub("", text))
+                or re.search(r'\b(?:current_dir|read_to_string|read_dir|open|read|args?)\(\s*&?\[?"\.\.[/"]', text)
+                or re.search(r'\b(?:new|from|join|push)\(\s*"\.\./\.\./?"|"\.\."\)\s*\.join\(\s*"\.\."', text))
 
 
 def literals(text):
     """The parts of the repository that string literals name."""
-    found = set(re.findall(r'"(?:/\.\./\.\./|(?:\.\./)+)?(%s)(?=[/"])' % "|".join(AREAS), text))
+    found = set(re.findall(r'(?:"|\.\./)(%s)(?=[/"])' % "|".join(AREAS), text))
     if re.search(r'(?:\bread|root\(\)\.join)\(\s*"[A-Z][A-Z-]+\.md"', text):
         found.add("md")
     return found
@@ -107,6 +126,19 @@ def included(path, text):
         to = os.path.normpath(os.path.join(os.path.dirname(path), m[1]))
         if not to.startswith(crate):
             yield to
+
+
+def names_script(text, script):
+    """Does this script name that one? One without a suffix, with its directory."""
+    name = os.path.basename(script)
+    if "." not in name:
+        name = "/".join(script.split("/")[-2:])
+    return bool(re.search(r"(?<![\w.-])%s(?![\w.-])" % re.escape(name), text))
+
+
+def names_area(text, area):
+    """Does this script name a file there, or the directory: in a path, alone in quotes, or for cd?"""
+    return bool(re.search(r"""\b%s/|/%s\b|["']%s["']|\bcd %s\b""" % ((area,) * 4), text))
 
 
 class Plan:
@@ -200,6 +232,14 @@ class Readers(unittest.TestCase):
                         "%s, and the plan of a change to %s leaves its tests out (READERS in scripts/gate.sh): %s, %s"
                         % (why, path, tier, tests))
 
+    def test_the_ways_a_script_names_a_file(self):
+        for text in ("cat docs/x", 'cat "$ROOT/docs"', "(ROOT / 'docs').iterdir()", "cd docs && ls"):
+            self.assertTrue(names_area(text, "docs"), text)
+        self.assertFalse(names_area("the docs say", "docs"))
+        self.assertTrue(names_script('. "$HERE/lib.sh"', "ops/x/lib.sh"))
+        self.assertTrue(names_script('. "$ROOT/ops/x/lib"', "ops/x/lib"))
+        self.assertFalse(names_script("a lib of its own", "ops/x/lib"))
+
     def test_what_is_named_here_exists(self):
         for f in list(LEAVE) + list(SCRIPTS):
             self.assertTrue((ROOT / f).is_file(), "%s is named in this test and does not exist" % f)
@@ -235,14 +275,41 @@ class Readers(unittest.TestCase):
                           "%s reads every crate" % f)
         self.assertEqual(seen, set(LEAVE), "LEAVE in this test names a file that stays in its crate")
 
+    def test_the_ways_out_of_a_crate(self):
+        ways = {
+            "one path": 'read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/x.md"))',
+            "join": 'fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("docs/x.md"))',
+            "a neighbour": 'Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("lanternfish-core")',
+            "a variable": 'let dir = env!("CARGO_MANIFEST_DIR"); let x = 1; read(format!("{dir}/../../docs/x.md"))',
+            "a variable's parent": 'let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")); let up = dir.parent();',
+            "a constant": 'const DIR: &str = env!("CARGO_MANIFEST_DIR"); fn t() { Path::new(DIR).ancestors().nth(2); }',
+            "a function": 'fn here() -> PathBuf { env!("CARGO_MANIFEST_DIR").into() } use a::b; fn t() { here().join("../x"); }',
+            "two joins of any path": 'let p = start(); p.join("..").join("..")',
+            "a join of both": 'start().join("../..")',
+            "a program's argument": 'Command::new("cat").arg("../../docs/x.md")',
+            "one of many": 'Command::new("ls").args(["../.."])',
+            "a path that is only named": 'let p = "../../ops/x"; open(p)',
+            "a document at the top": 'let p = "../../README.md"; open(p)',
+            "a program's directory": 'Command::new("ls").current_dir("..")',
+            "the current directory": 'std::env::current_dir().unwrap().parent()',
+            "the current directory, named": 'let cwd = current_dir().unwrap(); let up = cwd.join("../../docs");',
+            "git": 'Command::new("git").args(["rev-parse", "--show-toplevel"])',
+        }
+        for way, text in ways.items():
+            self.assertTrue(leaves_crate(text), way)
+        for text in ('Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/x")', 'let p = "../lib/index.js"; link(p)',
+                     'include_str!("../../../docs/x.md")',  # see included()
+                     'let dir = env!("CARGO_MANIFEST_DIR"); read(dir); let up = tmp.parent();'):
+            self.assertFalse(leaves_crate(text), text)
+        self.assertEqual(literals('format!("{dir}/../../docs/x") + "ops/y" + "/../../eval/z"'), {"docs", "ops", "eval"})
+
     def test_script_tests(self):
         tests = [f for f in tracked("eval", "ops", "scripts")
                  if TEST_FILE.fullmatch(os.path.basename(f))]
         # What each script says, without its comments.
         text = {f: "\n".join(l for l in read(f).splitlines() if not l.lstrip().startswith("#"))
                 for f in tracked("eval", "ops", "scripts") if not f.endswith((".md", ".allow"))}
-        calls = {f: {g for g in text if g != f and g not in tests and "." in os.path.basename(g)
-                     and re.search(r"(?<![\w.-])%s(?![\w.-])" % re.escape(os.path.basename(g)), text[f])} for f in text}
+        calls = {f: {g for g in text if g != f and g not in tests and names_script(text[f], g)} for f in text}
         unnamed = []
         for f in tests:
             reach, todo = set(), [f]
@@ -251,7 +318,7 @@ class Readers(unittest.TestCase):
                 if g not in reach:
                     reach.add(g)
                     todo += calls[g]
-            named = {a for g in reach for a in ("docs", "crates") if re.search(r"\b%s/|/%s\b" % (a, a), text[g])}
+            named = {a for g in reach for a in ("docs", "crates") if names_area(text[g], a)}
             if named and f not in SCRIPTS:
                 unnamed.append("%s (%s/)" % (f, "/, ".join(sorted(named))))
             for area in SCRIPTS.get(f, "").split():
