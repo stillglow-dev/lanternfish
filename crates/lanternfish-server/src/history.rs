@@ -55,7 +55,9 @@ use crate::canon;
 use crate::core::{Core, Ctx, RepoHandle, looks_like_commit};
 use crate::error::{ErrorCode, ToolError};
 use crate::meta::starts::*;
-use crate::meta::{Envelope, ORDER_HISTORY, SkipScope, Skipped, Truncation, TruncationReason};
+use crate::meta::{
+    Envelope, Lines, ORDER_HISTORY, SkipScope, Skipped, Truncation, TruncationReason,
+};
 use crate::principal::Principal;
 use crate::search_code::{Format, cut_path};
 use crate::visibility::RefHandle;
