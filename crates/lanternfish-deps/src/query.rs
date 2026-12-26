@@ -652,6 +652,32 @@ fn masked_resolution(
     Ok((out, visible))
 }
 
+/// The verdict of row `r` for `vis`, from its [`masked_resolution`]. The stored
+/// one compares with the row's best candidate over the whole corpus, which
+/// `vis` may hide (D18): then it is compared again with the best visible one,
+/// and with none there is no verdict.
+fn masked_compat(
+    r: &DepRow,
+    of: &ResolutionOut,
+    visible: &[CandidateOut],
+    vis: &Visible,
+) -> Result<(String, Option<String>)> {
+    let published = match r.res_kind.as_str() {
+        _ if matches!(vis, Visible::All) => return Ok((r.compat.clone(), r.compat_note.clone())),
+        "ambiguous" => visible.first().and_then(|c| c.version.as_deref()),
+        "cross-repo" if of.kind == "external" => None,
+        _ => return Ok((r.compat.clone(), r.compat_note.clone())),
+    };
+    let eco: Ecosystem = r.ecosystem.parse().map_err(anyhow::Error::msg)?;
+    let (compat, note) = crate::version::compat(
+        eco,
+        r.constraint_raw.as_deref(),
+        r.locked.as_deref(),
+        published,
+    );
+    Ok((compat.as_str().to_string(), note))
+}
+
 fn external() -> ResolutionOut {
     ResolutionOut {
         kind: "external".into(),
@@ -799,29 +825,23 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
             .copied()
             .unwrap_or(first);
         let (resolution, visible) = masked_resolution(conn, rep, vis, &forks)?;
-        // The stored verdict of an ambiguous row compares with its best
-        // candidate over the whole corpus, which `vis` may hide (D18):
-        // compare again with the best visible one.
-        let verdicts: Vec<(&DepRow, String, Option<String>)> =
-            if rep.res_kind == "ambiguous" && !matches!(vis, Visible::All) {
-                let eco: Ecosystem = rep.ecosystem.parse().map_err(anyhow::Error::msg)?;
-                let published = visible.first().and_then(|c| c.version.as_deref());
-                g.iter()
-                    .map(|r| {
-                        let (c, note) = crate::version::compat(
-                            eco,
-                            r.constraint_raw.as_deref(),
-                            r.locked.as_deref(),
-                            published,
-                        );
-                        (*r, c.as_str().to_string(), note)
-                    })
-                    .collect()
+        // Each row's own verdict, as the caller sees its publisher: another row
+        // of the group can come from one that `vis` hides (D18).
+        let mut verdicts: Vec<(&DepRow, String, Option<String>)> = Vec::with_capacity(g.len());
+        for r in &g {
+            let (compat, note) = if r.id == rep.id {
+                masked_compat(r, &resolution, &visible, vis)?
             } else {
-                g.iter()
-                    .map(|r| (*r, r.compat.clone(), r.compat_note.clone()))
-                    .collect()
+                match r.res_kind.as_str() {
+                    "cross-repo" | "ambiguous" if !matches!(vis, Visible::All) => {
+                        let (of, visible) = masked_resolution(conn, r, vis, &forks)?;
+                        masked_compat(r, &of, &visible, vis)?
+                    }
+                    _ => (r.compat.clone(), r.compat_note.clone()),
+                }
             };
+            verdicts.push((*r, compat, note));
+        }
         // Compat: prefer a locked comparison, then a declared one.
         let visible_target = matches!(
             resolution.kind.as_str(),
@@ -2917,6 +2937,123 @@ mod tests {
             "{:?}",
             deps.results
         );
+    }
+
+    /// Of two rows for one package the verdict is that of a publisher that the
+    /// caller sees, whichever row comes first and whatever the other one is.
+    #[test]
+    fn the_verdict_of_each_row_is_that_of_its_own_visible_publisher() {
+        let main = "refs/heads/main";
+        // `own`: an example in the repository has the name too. `publishers`: how
+        // many others do.
+        let build = |own: bool, publishers: usize, own_first: bool, keep: &dyn Fn(&str) -> bool| {
+            let mut app = Repo::new("h/app");
+            let m = app.module(Ecosystem::Npm, "package.json", ModuleRole::Primary);
+            let lib = app.module(Ecosystem::Npm, "lib/package.json", ModuleRole::Example);
+            if own {
+                app.publish(lib, "npm:lib", Some("1.0.0"));
+            }
+            let rows = [("^1", own), ("^2", false)];
+            let rows = if own_first { rows } else { [rows[1], rows[0]] };
+            for (constraint, internal) in rows {
+                app.depend(
+                    m,
+                    "npm:lib",
+                    constraint,
+                    Scope::Compile,
+                    DepSource::Declared,
+                );
+                if internal {
+                    let row = app.out.dependencies.last_mut().unwrap();
+                    row.target = Resolution::InternalResolved {
+                        module: ModuleIdx(lib),
+                    };
+                }
+            }
+            app.depend(m, "npm:lib", "5.0.0", Scope::Compile, DepSource::Locked);
+            let mut repos = vec![app];
+            for (id, version) in [("h/one", "3.3.3"), ("h/two", "2.2.2")]
+                .into_iter()
+                .take(publishers)
+                .filter(|(id, _)| keep(id))
+            {
+                let mut r = Repo::new(id);
+                let m = r.module(Ecosystem::Npm, "package.json", ModuleRole::Primary);
+                r.publish(m, "npm:lib", Some(version));
+                repos.push(r);
+            }
+            let mut corpus = Corpus {
+                repos: repos
+                    .iter()
+                    .map(|r| RepoMeta {
+                        repo_id: r.id.into(),
+                        clone_url: format!("https://{}.git", r.id),
+                        ref_commits: vec![format!("c-{}", r.id)],
+                        ref_names: vec![main.into()],
+                        default_branch: main.into(),
+                        history: Default::default(),
+                    })
+                    .collect(),
+                snapshots: repos
+                    .into_iter()
+                    .map(|r| SnapshotResult {
+                        snapshot: SnapshotId {
+                            repo_id: r.id.into(),
+                            ref_name: main.into(),
+                            commit: format!("c-{}", r.id),
+                        },
+                        files_read: BTreeMap::new(),
+                        bytes_read: 0,
+                        output: r.out,
+                        facts: Default::default(),
+                    })
+                    .collect(),
+                repos_without_default_ref: vec![],
+                history_unavailable: vec![],
+            };
+            let resolved = resolve::resolve(&mut corpus);
+            let mut conn = Connection::open_in_memory().unwrap();
+            store::write_conn(&mut conn, &corpus, &resolved, &[]).unwrap();
+            conn
+        };
+        let f = Filters {
+            include_internal: true,
+            ..Filters::default()
+        };
+        let lib = parse_coordinate("npm:lib").unwrap();
+        let ask = |conn: &Connection, vis: &Visible| {
+            let deps = dependencies(conn, "h/app", &f, vis).unwrap();
+            let users = dependents(conn, &lib, None, &f, vis).unwrap();
+            let all = (deps.results, users.results);
+            serde_json::to_string_pretty(&all).unwrap()
+        };
+        let mut told = 0;
+        for own in [true, false] {
+            for publishers in 1..3 {
+                for own_first in [true, false] {
+                    let full = build(own, publishers, own_first, &|_| true);
+                    for hidden in [&["h/one", "h/two"][..], &["h/one"], &["h/two"], &[]] {
+                        let seen = |id: &str| !hidden.contains(&id);
+                        let ids = ["h/app", "h/one", "h/two"]
+                            .into_iter()
+                            .filter(|id| seen(id));
+                        let refs = ids.clone().map(|id| (id.to_string(), main.to_string()));
+                        let part = build(own, publishers, own_first, &seen);
+                        let want = ask(&part, &Visible::All);
+                        told += usize::from(want.contains("compat_note"));
+                        for vis in [
+                            Visible::Refs(refs.collect()),
+                            Visible::Only(ids.map(str::to_string).collect()),
+                        ] {
+                            let case = format!("{own} {publishers} {own_first} {hidden:?} {vis:?}");
+                            assert_eq!(ask(&full, &vis), want, "{case}");
+                        }
+                    }
+                }
+            }
+        }
+        // Verdicts are told at all, so the comparison is not an empty one.
+        assert!(told > 8, "{told}");
     }
 
     fn only(repos: &[&str]) -> Visible {
