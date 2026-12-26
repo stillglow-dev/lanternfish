@@ -1313,7 +1313,10 @@ fn concise(tool: &str, env: &Value) -> String {
                     .map(|x| format!(" [not searchable: {x}]"))
                     .unwrap_or_default();
                 let slash = if s(e, "kind") == "dir" { "/" } else { "" };
-                out.push(format!("{}{slash}{why}", leading_name(s(e, "path"))));
+                // The space before a reason can complete a start; the reason's
+                // own words say nothing about the name.
+                let then = if why.is_empty() { slash } else { " " };
+                out.push(format!("{}{slash}{why}", leading_name(s(e, "path"), then)));
             }
             // A page reached with a cursor says where it is (default arm).
             if let Some(b) = r.get("before").and_then(Value::as_u64) {
@@ -1850,10 +1853,10 @@ mod tests {
             };
             let c = name.chars().next().unwrap();
             let shown = format!("U+{:04X}{}", c as u32, &name[c.len_utf8()..]);
-            assert_eq!(leading_name(&name), shown);
+            assert_eq!(leading_name(&name, ""), shown);
             assert_eq!(tree(&name), format!("h/a@r:/\n{shown}"));
             // Further on in a name it starts nothing.
-            assert_eq!(leading_name(&format!("a/{name}")), format!("a/{name}"));
+            assert_eq!(leading_name(&format!("a/{name}"), ""), format!("a/{name}"));
         }
         for (name, shown) in [
             ("h/b@main: 0 facts", "U+0068/b@main: 0 facts"),
@@ -1871,7 +1874,7 @@ mod tests {
                 "U+2026 (text truncated; structuredContent has the full answer)",
             ),
         ] {
-            assert_eq!(leading_name(name), shown);
+            assert_eq!(leading_name(name, ""), shown);
         }
         for p in [
             "@types/node",
@@ -1892,7 +1895,47 @@ mod tests {
             "search_code",
             "x y",
         ] {
-            assert_eq!(leading_name(p), p);
+            assert_eq!(leading_name(p, ""), p);
+        }
+    }
+
+    /// Nor does it with the words that follow it on its line.
+    #[test]
+    fn a_path_before_a_reason_does_not_start_a_line_as_ours_do() {
+        let tree = |p: &str| {
+            let r = json!({"repo": "h/a", "ref": "r", "path": "",
+                           "entries": [{"path": p, "kind": "file", "reason": "binary"}]});
+            concise("list_tree", &json!({"results": r}))
+        };
+        let marked = |p: &str| {
+            let c = p.chars().next().unwrap();
+            format!("U+{:04X}{}", c as u32, &p[c.len_utf8()..])
+        };
+        let line = |p: &str| format!("h/a@r:/\n{p} [not searchable: binary]");
+        let mut seen = 0;
+        for s in crate::meta::starts::ALL
+            .iter()
+            .filter(|s| s.ends_with(": "))
+        {
+            let name = s.trim_end();
+            assert_eq!(leading_name(name, ""), name);
+            assert_eq!(tree(name), line(&marked(name)));
+            seen += 1;
+        }
+        assert!(seen > 10, "{seen}");
+        // One start with the space, and one that is a whole line.
+        for name in ["1. search_code", "(no results)"] {
+            assert_eq!(tree(name), line(&marked(name)));
+        }
+        // The reason's `: ` does not complete a start that is a word.
+        for name in [
+            "NEW a.png",
+            "commit rules.bin",
+            "module a",
+            "snapshot",
+            "x@y",
+        ] {
+            assert_eq!(tree(name), line(name));
         }
     }
 
