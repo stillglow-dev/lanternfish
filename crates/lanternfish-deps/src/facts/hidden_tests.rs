@@ -221,6 +221,156 @@ fn a_bom_that_a_foreign_parent_imports_is_there_only_with_that_parent() {
     }
 }
 
+/// Which of two imports counts does not rest on a name that a hidden parent
+/// gives: they are not one BOM where they are not written alike.
+#[test]
+fn a_hidden_parent_does_not_discard_an_import() {
+    let two = managed(&(import("${n}", "9") + &import("q", "1")));
+    let app = pom_at("app", Some(("p", "")), &two);
+    let p = pom_at("p", None, "<properties><n>q</n></properties>");
+    let q = pom_at("q", None, &managed(&entry("a", "<version>1</version>")));
+    let spec: Vec<Spec<'_>> = vec![
+        ("app", MAIN, vec![("pom.xml", app.as_str())]),
+        ("p", MAIN, vec![("pom.xml", p.as_str())]),
+        ("q", MAIN, vec![("pom.xml", q.as_str())]),
+    ];
+    for (hidden, reason) in [
+        (true, "external_parent g:p:1"),
+        (false, "external_bom g:q:9"),
+    ] {
+        let some = both(&spec, &|r, _| hidden && r == "p", "the name");
+        let a = some.facts.iter().find(|f| f.starts_with("x:a Managed"));
+        assert!(a.is_some_and(|f| f.contains(reason)), "{some:#?}");
+    }
+}
+
+/// Of one BOM twice in a POM a parent decides which one counts, by whether it
+/// has any management. Where that parent is in another repository the answer is
+/// that it is not known, whoever sees it. In a parent between, the nearer
+/// import counts, also where its version is not known.
+#[test]
+fn an_import_twice_is_not_decided_by_a_parent_of_another_repository() {
+    let q = |v: &str, name: &str| {
+        let body = managed(&entry(name, &format!("<version>{v}</version>")));
+        pom_at("q", None, &body).replace(
+            "<artifactId>q</artifactId><version>1</version>",
+            &format!("<artifactId>q</artifactId><version>{v}</version>"),
+        )
+    };
+    let (one, two) = (q("1", "a"), q("2", "b"));
+    let other = managed(&entry("z", "<version>1</version>"));
+    let value = "<properties><v>2</v></properties>";
+    let near = managed(&import("q", "${v}"));
+    let far = managed(&import("q", "1"));
+    let app = pom_at("app", Some(("mid", "")), &near);
+    let mid = pom_at("mid", Some(("p", "")), &far);
+    let same = managed(&(import("q", "2") + &import("q", "1")));
+    let same = pom_at("app", Some(("p", "")), &same);
+    let open = managed(&(import("q", "${v}") + &import("q", "1")));
+    let open = pom_at("app", Some(("p", "")), &open);
+    for (app, twice) in [(&app, false), (&same, true), (&open, true)] {
+        for (first, second) in [("", other.as_str()), (other.as_str(), ""), ("", "")] {
+            let first = pom_at("p", None, &format!("{value}{first}"));
+            let second = pom_at("p", None, &format!("{value}{second}"));
+            let spec: Vec<Spec<'_>> = vec![
+                ("app", MAIN, vec![("pom.xml", app.as_str())]),
+                ("mid", MAIN, vec![("pom.xml", mid.as_str())]),
+                ("p", MAIN, vec![("pom.xml", first.as_str())]),
+                ("p", NEXT, vec![("pom.xml", second.as_str())]),
+                ("q", MAIN, vec![("pom.xml", one.as_str())]),
+                ("q", NEXT, vec![("pom.xml", two.as_str())]),
+            ];
+            for hidden in [&[][..], &[MAIN], &[NEXT], &[MAIN, NEXT]] {
+                let of = format!("twice {twice}, without {hidden:?}");
+                let some = both(&spec, &|r, f| r == "p" && hidden.contains(&f), &of);
+                let about = |name: &str| -> Vec<&String> {
+                    let of = some.facts.iter().filter(|f| f.starts_with(name));
+                    of.collect()
+                };
+                let (a, b) = (about("x:a Managed"), about("x:b Managed"));
+                if !twice {
+                    assert!(a.is_empty(), "{of}: {some:#?}");
+                    assert_eq!(b.is_empty(), hidden.len() == 2, "{of}: {some:#?}");
+                    assert!(
+                        b.iter().all(|f| f.contains("\"value\":\"2\"")),
+                        "{of}: {b:?}"
+                    );
+                    continue;
+                }
+                assert!(!a.is_empty(), "{of}: {some:#?}");
+                let reason = match hidden.len() {
+                    2 => "external_parent g:p:1",
+                    _ => "declared_twice g:q",
+                };
+                for f in a.iter().chain(&b) {
+                    assert!(f.contains(reason), "{of}: {f}");
+                }
+            }
+        }
+    }
+}
+
+/// That too many publish a parent or a BOM is told where the module names it,
+/// or a publisher that the caller sees; and nobody else learns that name.
+#[test]
+fn a_cap_is_told_to_who_sees_what_names_it() {
+    let q = pom_at("q", None, "");
+    let refs: Vec<String> = (0..=MAX_PUBLISHERS)
+        .map(|i| format!("refs/heads/q{i:02}"))
+        .collect();
+    let imported = managed(&import("q", "1"));
+    let by = [true];
+    for by_import in by {
+        let names = |id: &str| match by_import {
+            true => pom_at(id, None, &imported),
+            false => pom_at(id, Some(("q", "")), ""),
+        };
+        let (own, by_p) = (names("app"), names("p"));
+        let app = pom_at("app", Some(("p", "")), "");
+        let plain = pom_at("p", None, "");
+        let of = |app: &str, two: &str, hidden: &[&str]| {
+            let mut spec: Vec<Spec<'_>> = vec![
+                ("app", MAIN, vec![("pom.xml", app)]),
+                ("one", MAIN, vec![("pom.xml", by_p.as_str())]),
+                ("two", MAIN, vec![("pom.xml", two)]),
+            ];
+            for rf in &refs {
+                spec.push(("q", rf.as_str(), vec![("pom.xml", q.as_str())]));
+            }
+            let what = format!("import {by_import}, without {hidden:?}");
+            let some = both(&spec, &|r, _| hidden.contains(&r), &what);
+            some.reasons.contains(&"tie_cap g:q:1".to_string())
+        };
+        // The module itself.
+        assert!(of(&own, &plain, &[]));
+        assert!(of(&own, &plain, &["one", "two"]));
+        // A parent: seen, hidden, and one of two that name it.
+        assert!(of(&app, &plain, &[]));
+        assert!(of(&app, &plain, &["two"]));
+        assert!(!of(&app, &plain, &["one"]));
+        assert!(of(&app, &by_p, &["one"]));
+        assert!(of(&app, &by_p, &["two"]));
+        assert!(!of(&app, &by_p, &["one", "two"]));
+    }
+    // The version that the module names comes from a property of its parent.
+    let app = pom_at("app", Some(("p", "")), &managed(&import("q", "${v}")));
+    let p = pom_at("p", None, "<properties><v>1</v></properties>");
+    let mut spec: Vec<Spec<'_>> = vec![
+        ("app", MAIN, vec![("pom.xml", app.as_str())]),
+        ("one", MAIN, vec![("pom.xml", p.as_str())]),
+        ("two", MAIN, vec![("pom.xml", p.as_str())]),
+    ];
+    for rf in &refs {
+        spec.push(("q", rf.as_str(), vec![("pom.xml", q.as_str())]));
+    }
+    for hidden in [&[][..], &["one"], &["two"], &["one", "two"]] {
+        let what = format!("a property, without {hidden:?}");
+        let some = both(&spec, &|r, _| hidden.contains(&r), &what);
+        let told = some.reasons.contains(&"tie_cap g:q:1".to_string());
+        assert_eq!(told, hidden.len() < 2, "{what}: {some:#?}");
+    }
+}
+
 /// Two parents that the caller sees name each other, and another publisher of
 /// the first is hidden or not there: the facts are the same.
 #[test]

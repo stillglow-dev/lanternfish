@@ -210,12 +210,13 @@ pub(super) fn visible_reasons(
     sources: &[Source],
     vis: &Visible,
 ) -> Vec<String> {
+    let sees = |repo: &str, ref_name: &str| vis.sees_ref(repo, ref_name);
+    let told = reasons.into_iter();
+    let told = told.filter(|r| super::is_told(r, sources, &sees));
     if all_publishers_visible(sources, vis) {
-        return reasons;
+        return told.collect();
     }
-    reasons
-        .into_iter()
-        .filter(|r| !CORPUS_REASONS.contains(&r.as_str()))
+    told.filter(|r| !CORPUS_REASONS.contains(&r.as_str()))
         .collect()
 }
 

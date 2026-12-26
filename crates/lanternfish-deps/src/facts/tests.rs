@@ -3400,6 +3400,8 @@ fn maven_the_scope_import_of_an_entry_that_is_no_bom_is_told() {
     }
 }
 
+// ------------------------------------------- imports of one BOM twice
+
 /// Two publishers of a parent that give a dependency the same scope, one in
 /// words and one by saying nothing, do not contradict each other.
 #[test]

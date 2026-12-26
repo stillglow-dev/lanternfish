@@ -62,8 +62,9 @@ use crate::version::Version;
 /// another branch. That is in the dependency rows, not in the build facts, so
 /// this is the version of both, and what serves a graph of another version
 /// refuses it ([`crate::store::open_current`]). 11: a BOM that a parent's own
-/// parent imports is there only with the publisher of both.
-pub const RESOLVER_VERSION: &str = "11";
+/// parent imports is there only with the publisher of both. 12: that too many publish
+/// something is told of what the caller sees named.
+pub const RESOLVER_VERSION: &str = "12";
 
 /// The note of a rule that applies to a name only because a platform lists
 /// that name.
@@ -384,7 +385,17 @@ pub struct Source {
     pub notes: Vec<String>,
 }
 
+/// Whether `note` is for the selector and is not to be shown.
+fn is_marker(note: &str) -> bool {
+    note == CAP_SENTINEL || note == PUBLISHER_CAP || note == TWICE
+}
+
 impl Source {
+    /// Whether it has more than [`MAX_PUBLISHERS`] publishers.
+    fn is_capped(&self) -> bool {
+        self.notes.iter().any(|n| n == PUBLISHER_CAP)
+    }
+
     /// `external_bom g:a:V` / `external_parent g:a:V` / ...
     pub fn unknown_reason(&self) -> String {
         let mut s = if self.notes.iter().any(|n| n == CAP_SENTINEL) {
@@ -645,10 +656,8 @@ impl<'a> Walk<'a> {
                     Some(t) => t,
                     None if el.is_empty() => {
                         if s.blocking {
-                            return vec![Outcome::Value(
-                                s.unknown_candidate(Slot::Build, s.seq),
-                                notes,
-                            )];
+                            let unknown = s.unknown_candidate(Slot::Build, s.seq);
+                            return vec![Outcome::Value(unknown, notes)];
                         }
                         notes.push(format!(
                             "unknown_{}",
@@ -671,7 +680,7 @@ impl<'a> Walk<'a> {
             // A walk that comes back here adds them again, and they are told
             // once.
             for n in &s.notes {
-                if n != CAP_SENTINEL && n != PUBLISHER_CAP && n != TWICE {
+                if !is_marker(n) {
                     notes.push(n.clone());
                 }
             }
@@ -925,6 +934,56 @@ pub fn select_given(
     select_if(sources, fact, slot, false, visible)
 }
 
+/// Whether the caller sees the publisher `from` and all that it is nested
+/// under. `at` gives a source with its visible ties.
+fn on_a_seen_way<'a>(
+    at: &dyn Fn(u32) -> Option<(&'a Source, &'a [u32])>,
+    from: Option<(u32, u32)>,
+) -> bool {
+    let mut cur = from;
+    let mut guard = 0;
+    while let Some((seq, tie)) = cur {
+        guard += 1;
+        let Some((s, seen)) = at(seq).filter(|_| guard <= MAX_SOURCES) else {
+            return false;
+        };
+        if !seen.contains(&tie) {
+            return false;
+        }
+        cur = s.under;
+    }
+    true
+}
+
+/// Whether `reason` is told: that something has more publishers than are read
+/// (`tie_cap g:a:v`) only where the module itself names it, or a publisher
+/// that the caller sees, with all on the way to it.
+pub(crate) fn is_told(
+    reason: &str,
+    sources: &[Source],
+    visible: &dyn Fn(&str, &str) -> bool,
+) -> bool {
+    if !reason.starts_with("tie_cap ") {
+        return true;
+    }
+    let seen: std::collections::HashMap<u32, (&Source, Vec<u32>)> = sources
+        .iter()
+        .map(|s| {
+            let all = s.publishers.iter().zip(1u32..);
+            let ties = all.filter(|(p, _)| visible(&p.repo_id, &p.ref_name));
+            let ties = match s.local {
+                true => vec![0],
+                false => ties.map(|(_, t)| t).collect(),
+            };
+            (s.seq, (s, ties))
+        })
+        .collect();
+    let at = |seq: u32| seen.get(&seq).map(|(s, ties)| (*s, ties.as_slice()));
+    sources
+        .iter()
+        .any(|s| s.is_capped() && s.unknown_reason() == reason && on_a_seen_way(&at, s.under))
+}
+
 /// `declared`: the slot exists without a candidate too.
 fn select_if(
     sources: &[Source],
@@ -956,11 +1015,10 @@ fn select_if(
         .collect();
     let mut elig: Vec<Vec<u32>> = Vec::with_capacity(owned.len());
     for (s, el) in owned.iter_mut().zip(&seen) {
-        let capped = !s.local
-            && (el.len() > MAX_TIES
-                || (s.notes.iter().any(|n| n == PUBLISHER_CAP) && !s.publishers.is_empty()));
+        let capped =
+            !s.local && (el.len() > MAX_TIES || (s.is_capped() && !s.publishers.is_empty()));
         if capped {
-            if !s.notes.iter().any(|n| n == PUBLISHER_CAP) {
+            if !s.is_capped() {
                 s.notes.push(PUBLISHER_CAP.into());
             }
             elig.push(Vec::new());
@@ -990,35 +1048,12 @@ fn select_if(
             .iter()
             .any(|h| h.role == "force" && h.note.as_deref() == Some(LISTED))
     };
-    let exists = declared
-        || cands.iter().filter(|c| !rule(c)).any(|c| {
-            let Some(&i) = by_seq.get(&c.rank) else {
-                return false;
-            };
-            let Some(el) = seen.get(i) else {
-                return false;
-            };
-            if !el.contains(&c.tie) {
-                return false;
-            }
-            let mut cur = owned.get(i).and_then(|s| s.under);
-            let mut guard = 0;
-            while let Some((pseq, ptie)) = cur {
-                guard += 1;
-                if guard > MAX_SOURCES {
-                    return false;
-                }
-                let Some(&pi) = by_seq.get(&pseq) else {
-                    return false;
-                };
-                if !seen.get(pi).is_some_and(|e| e.contains(&ptie)) {
-                    return false;
-                }
-                cur = owned.get(pi).and_then(|s| s.under);
-            }
-            true
-        });
-    if !exists {
+    let at = |seq: u32| {
+        let i = by_seq.get(&seq).copied()?;
+        Some((owned.get(i)?, seen.get(i)?.as_slice()))
+    };
+    let there = |c: &&Candidate| on_a_seen_way(&at, Some((c.rank, c.tie)));
+    if !declared && !cands.iter().filter(|c| !rule(c)).any(there) {
         return None;
     }
 
