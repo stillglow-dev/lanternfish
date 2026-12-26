@@ -365,6 +365,12 @@ fn build(
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
+    let by_url = lanternfish_deps::resolve::repos_by_url(&corpus.repos);
+    let most = by_url.values().map(Vec::len).max().unwrap_or(0);
+    eprintln!(
+        "clone URLs: {}, at most {most} repos with one",
+        by_url.len()
+    );
     let pins = lanternfish_deps::facts::pins::compute(&manifest, &corpus);
     eprintln!("pins: {} (target, commit) pairs", pins.len());
     store::write_with(&out, &corpus, &resolved, &meta, Some(&pins))?;

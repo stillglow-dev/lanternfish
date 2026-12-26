@@ -280,6 +280,20 @@ fn git_spec_url(eco: Ecosystem, target: &Resolution, constraint: Option<&str>) -
     ))
 }
 
+/// The repos by canonical clone URL, each list in the order of `repos`. Several
+/// can have the same one: servers on one host that differ in the scheme or the
+/// port, or a manifest that names a repo twice. No URL is not one.
+pub fn repos_by_url(repos: &[crate::RepoMeta]) -> HashMap<String, Vec<usize>> {
+    let mut out: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, r) in repos.iter().enumerate() {
+        let url = canonical_git_url(&r.clone_url);
+        if !url.is_empty() {
+            out.entry(url).or_default().push(i);
+        }
+    }
+    out
+}
+
 /// Run phase 2 over the corpus, rewriting every `Pending` row.
 pub fn resolve(corpus: &mut Corpus) -> Resolved {
     let forks = ForkClusters::detect(&corpus.repos);
@@ -336,12 +350,22 @@ pub fn resolve(corpus: &mut Corpus) -> Resolved {
         indexed.push(flags);
     }
 
-    let by_url: HashMap<String, usize> = corpus
-        .repos
+    // Of several repos with one URL a row holds the first one; for a query it
+    // stands for all of them (`repo_same_url`, [`crate::query`]). Only a repo
+    // that names itself is meant alone.
+    let by_url = repos_by_url(&corpus.repos);
+    let own_url: HashMap<String, String> = by_url
         .iter()
-        .enumerate()
-        .map(|(i, r)| (canonical_git_url(&r.clone_url), i))
+        .flat_map(|(url, of)| of.iter().map(move |&i| (i, url)))
+        .map(|(i, url)| (corpus.repos[i].repo_id.clone(), url.clone()))
         .collect();
+    let repo_of = |repos: &[crate::RepoMeta], from: &str, url: &str| -> Option<String> {
+        if own_url.get(from).is_some_and(|own| own == url) {
+            return Some(from.to_string());
+        }
+        let first = by_url.get(url)?.first()?;
+        Some(repos.get(*first)?.repo_id.clone())
+    };
 
     // 2. Rewrite every row.
     let mut annots = Vec::with_capacity(corpus.snapshots.len());
@@ -372,7 +396,7 @@ pub fn resolve(corpus: &mut Corpus) -> Resolved {
             if d.coordinate.ecosystem == Ecosystem::GitSubmodule {
                 let t =
                     resolve_gitlink(&d.target, &d.coordinate.name, &snap_repo, &mut annot, |u| {
-                        by_url.get(u).map(|&ri| corpus.repos[ri].repo_id.clone())
+                        repo_of(&corpus.repos, &snap_repo, u)
                     });
                 corpus.snapshots[si].output.dependencies[di].target = t;
                 out.push(annot);
@@ -396,7 +420,7 @@ pub fn resolve(corpus: &mut Corpus) -> Resolved {
                 }
                 (_, Some(url)) => {
                     annot.via = Via::GitUrl;
-                    match by_url.get(&url).map(|&ri| corpus.repos[ri].repo_id.clone()) {
+                    match repo_of(&corpus.repos, &snap_repo, &url) {
                         Some(repo) => {
                             // A repo that names itself by URL: only what the
                             // snapshot publishes itself makes it internal.

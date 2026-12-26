@@ -39,6 +39,12 @@ CREATE TABLE repo(
   fork_cluster INTEGER,          -- index into fork clusters, NULL if none
   is_fork INTEGER NOT NULL       -- 1 = non-upstream member of a cluster
 );
+-- The repos that have the clone URL of another one, by its canonical form: the
+-- same number for the same URL. A row resolved by URL (`res_via` = git-url)
+-- names one of them and stands for all. Additive: without the table each repo
+-- stands for itself.
+CREATE TABLE repo_same_url(repo_id TEXT PRIMARY KEY, url INTEGER NOT NULL);
+CREATE INDEX repo_same_url_url ON repo_same_url(url, repo_id);
 CREATE TABLE snapshot(
   id INTEGER PRIMARY KEY,
   repo_id TEXT NOT NULL REFERENCES repo(repo_id),
@@ -281,6 +287,17 @@ pub fn write_conn(
                 cluster,
                 resolved.forks.is_fork(&r.repo_id)
             ])?;
+        }
+        let mut shared: Vec<Vec<usize>> = crate::resolve::repos_by_url(&corpus.repos)
+            .into_values()
+            .filter(|of| of.len() > 1)
+            .collect();
+        shared.sort();
+        let mut ins_url = tx.prepare("INSERT INTO repo_same_url(repo_id, url) VALUES (?1, ?2)")?;
+        for (n, of) in shared.iter().enumerate() {
+            for r in of.iter().filter_map(|&i| corpus.repos.get(i)) {
+                ins_url.execute(params![r.repo_id, n as i64])?;
+            }
         }
         let mut ins_fc =
             tx.prepare("INSERT INTO fork_cluster(cluster, rank, repo_id) VALUES (?1, ?2, ?3)")?;
@@ -613,6 +630,14 @@ pub fn open_current(path: &Path) -> Result<Connection> {
 pub fn has_fork_refs(conn: &Connection) -> rusqlite::Result<bool> {
     conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fork_ref'")?
         .exists([])
+}
+
+/// Whether `conn`'s graph says which repos have the same clone URL.
+pub fn has_same_url(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'repo_same_url'",
+    )?
+    .exists([])
 }
 
 /// Whether `conn`'s graph carries the NuGet development-dependency tables

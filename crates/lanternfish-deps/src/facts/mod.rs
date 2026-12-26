@@ -70,8 +70,9 @@ use crate::version::Version;
 /// 15: more ways through the publishers of parents are read, and where they
 /// are cut is told. 16: the managed entries of one publisher have their own
 /// room, whatever others have. 17: the candidates of one source stay
-/// in the order in which they are written.
-pub const RESOLVER_VERSION: &str = "17";
+/// in the order in which they are written. 18: a dependency by URL comes from
+/// every repository that has the URL (in the dependency rows, as 10).
+pub const RESOLVER_VERSION: &str = "18";
 
 /// The note of a rule that applies to a name only because a platform lists
 /// that name.
