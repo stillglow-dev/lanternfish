@@ -480,7 +480,7 @@ pub(crate) fn compare_revisions_paged(
     p: &Principal,
     a: &CompareArgs,
     cancel: &CancelToken,
-    text_args: Option<&Value>,
+    text_args: Option<&serde_json::Value>,
 ) -> Result<Envelope<CompareOut>, ToolError> {
     // Syntax first, before any lease: the same answer for every principal.
     let digest = checked_digest(a)?;

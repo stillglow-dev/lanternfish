@@ -469,7 +469,7 @@ impl Request {
             None => (core.begin_history(p, self.args.snapshot.as_deref())?, None),
         };
         let chain = ctx.history_chain.as_ref().ok_or_else(ToolError::internal)?;
-        self.serve(core, p, tool, cancel, &ctx, resume)
+        self.serve(core, p, tool, cancel, &ctx, resume, text_args)
             .inspect_err(|e| {
                 if e.code == ErrorCode::Cancelled {
                     return;
@@ -482,6 +482,7 @@ impl Request {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn serve(
         &self,
         core: &Core,
@@ -490,6 +491,7 @@ impl Request {
         cancel: &CancelToken,
         ctx: &Ctx,
         resume: Option<Frontier>,
+        text_args: Option<&Value>,
     ) -> Result<(Value, Continuation), ToolError> {
         let none = |v: Value| (v, Continuation::default());
         let note = self.query_note();

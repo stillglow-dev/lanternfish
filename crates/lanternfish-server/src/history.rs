@@ -44,7 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lanternfish_core::git::history::{
-    CommitKey, CommitMeta, HistoryError, HistoryWalker, Ident, Limits, MergeSides, Oid, SpawnHook,
+    CommitMeta, HistoryError, HistoryWalker, Ident, Limits, MergeSides, Oid, SpawnHook,
     redact_ident, redact_message, subject_of,
 };
 use serde::de::DeserializeOwned;

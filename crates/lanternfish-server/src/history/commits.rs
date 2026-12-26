@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::admission::CancelToken;
 use crate::compare::{self, COMPARE_DEFAULT_K, CompareArgs};
+use lanternfish_core::git::history::spill::TimedOid;
 
 /// `list_commits`.
 pub const LIST_COMMITS: &str = "list_commits";
@@ -614,7 +615,7 @@ fn serve_list_page(
     let mut unparsed = 0u64;
     let mut capped = false;
     // Where the walk stood after each row, for a page that ends there.
-    let mut after_row: Vec<(usize, CommitKey, u64)> = Vec::new();
+    let mut after_row: Vec<(usize, TimedOid, u64)> = Vec::new();
     let total = run.len();
     let bound = start.saturating_add(LIST_WALK_COMMITS).min(total);
     'walk: while consumed < bound {
@@ -714,7 +715,7 @@ fn serve_list_page(
     }
     budget |= deadline;
     let mut more = deadline || consumed < total;
-    let budget_entry = |last: Option<&CommitKey>| {
+    let budget_entry = |last: Option<&TimedOid>| {
         let mut entry = Skipped::new(
             "budget",
             SkipScope { repo: Some(scope.0.clone()), ref_name: Some(scope.1.clone()) },
