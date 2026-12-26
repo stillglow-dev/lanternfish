@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests of scripts/gate.sh with real builds of small crates, in a throwaway
 # repository: another build in the gate's build cache while the gate runs is
-# noticed at any moment, a test that ends its program hides no other, and a
+# noticed at any moment, whatever the caller's settings for cargo's output, a test that ends its program hides no other, and a
 # second clone that shares the gate directory is measured against its own main.
 # The parts have nothing in common and run side by side.
 # INT, TERM, HUP and QUIT at their defaults, as in gate-test.sh.
@@ -12,7 +12,7 @@ for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
 os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "$@"
 fi
 set -uo pipefail
-PARTS="clippy build run blocked exits clones times"
+PARTS="clippy build run blocked quiet verbose progress exits clones times"
 PART="${2:-}"
 case "${1:-}" in
   "") ;;
@@ -251,30 +251,62 @@ open(sys.argv[1], "r+").write("echo words of the edit; \n" * 20000)' "$TMP/edite
     "$([ "$rc" = 0 ] && ! grep -q 'words of the edit' <<<"$out" && [ "$(tail -n 1 <<<"$out" | cut -c1-9)" = "GATE PASS" ] &&
       grep -q 'words of the edit' "$TMP/edited.sh"; echo $?)" "$(head -c 4000 <<<"$out")"
 }
-part_blocked() {
-  # The other build holds cargo's lock when a step of the gate begins to build,
-  # and when it has ended.
-  gate --full main
-  wrong_word
-  locked() { # NAME, the call of `cache` after which it takes the lock, "shut" or "wait": what the gate finds
-    rm -f "$TMP/calls" "$TMP/locked"
-    cat >"$TMP/locker" <<'PY'
+# The other build holds cargo's lock when a step of the gate begins to build, or
+# when it has ended.
+locked() { # NAME, the call of `cache` after which it takes the lock, "shut" or "wait": what the gate finds
+  rm -f "$TMP/calls" "$TMP/locked"
+  cat >"$TMP/locker" <<'PY'
 import fcntl, glob, os, sys, time
 files = [open(n) for n in glob.glob(sys.argv[1] + "/debug/.cargo*lock")]
 assert files
 for f in files:
-    fcntl.flock(f, fcntl.LOCK_EX)
+  fcntl.flock(f, fcntl.LOCK_EX)
 open(sys.argv[2], "w").close()
 time.sleep(3)
 PY
-    sed 's/^        foreign <\/dev\/null$/        command python3 -I "$TMP\/locker" "$LF_GATE_DIR\/target" "$TMP\/locked" >\/dev\/null 2>\&1 \& until [ -e "$TMP\/locked" ]; do command sleep 0.05; done/' "$RUNNER" >"$TMP/runner2"
-    RUNNER="$TMP/runner2" AT="$2" gate --full HEAD
-    truth "(the lock was taken)" "$([ -e "$TMP/locked" ]; echo $?)" "$out"
-    noticed "$1"
-    truth "... with the reason" "$(grep -q "the gate's own: $3" <<<"$out"; echo $?)" "$out"
-  }
+  sed 's/^        foreign <\/dev\/null$/        command python3 -I "$TMP\/locker" "$LF_GATE_DIR\/target" "$TMP\/locked" >\/dev\/null 2>\&1 \& until [ -e "$TMP\/locked" ]; do command sleep 0.05; done/' "$RUNNER" >"$TMP/runner2"
+  RUNNER="$TMP/runner2" AT="$2" gate --full HEAD
+  truth "(the lock was taken)" "$([ -e "$TMP/locked" ]; echo $?)" "$out"
+  noticed "$1"
+  truth "... with the reason" "$(grep -q "the gate's own: $3" <<<"$out"; echo $?)" "$out"
+}
+part_blocked() {
+  gate --full main
+  wrong_word
   locked "cargo has to wait for another build" 4 "another build ran in it when the step clippy began"
   locked "another build runs when a step has ended" 2 "another build runs in it"
+}
+# A setting for what cargo prints, wherever the caller has it: the counts are read
+# as without it, and another build is noticed.
+printed() { # NAME, a line of cargo's configuration, the variable that says the same
+  local where
+  wrong_word
+  mkdir "$TMP/home" "$TMP/.cargo"
+  for where in "cargo's home" "a file above the worktree" "the environment"; do
+    case "$where" in
+      cargo*) printf '[term]\n%s\n' "$2" >"$TMP/home/config.toml" && export CARGO_HOME="$TMP/home" ;;
+      a*) printf '[term]\n%s\n' "$2" >"$TMP/.cargo/config.toml" ;;
+      the*) export "${3?}" ;;
+    esac
+    gate --full main
+    truth "$1 in $where: main passes, with the right counts" \
+      "$([ "$rc" = 0 ] && grep -qx '  tests: 3 passed, 0 failed, 0 ignored or left out' <<<"$out"; echo $?)" "$out"
+    locked "$1 in $where, and cargo has to wait for another build" 4 "another build ran in it when the step clippy began"
+    unset CARGO_HOME "${3%%=*}"
+    : >"$TMP/.cargo/config.toml"
+  done
+}
+part_quiet() { printed "quiet" 'quiet = true' CARGO_TERM_QUIET=true; }
+part_verbose() { printed "verbose" 'verbose = true' CARGO_TERM_VERBOSE=true; }
+part_progress() {
+  printed "progress = always" 'progress = { when = "always", width = 40 }' CARGO_TERM_PROGRESS_WHEN=always
+  # nextest's own settings, of the user and of the caller.
+  mkdir -p "$TMP/xdg/nextest"
+  printf '[ui]\nshow-progress = "none"\nstatus-level = "none"\nfinal-status-level = "none"\n' >"$TMP/xdg/nextest/config.toml"
+  XDG_CONFIG_HOME="$TMP/xdg" NEXTEST_STATUS_LEVEL=none NEXTEST_SHOW_PROGRESS=none NEXTEST_MESSAGE_FORMAT=libtest-json NEXTEST_VERBOSE=1 \
+    gate --full main
+  truth "settings of nextest in the user's configuration and in the environment: main passes, with the right counts" \
+    "$([ "$rc" = 0 ] && grep -q '^  tests: 3 passed, 0 failed, 0 ignored' <<<"$out"; echo $?)" "$out"
 }
 part_exits() {
   # A test that ends its program, with the real cargo and without nextest.

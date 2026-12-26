@@ -18,8 +18,9 @@ checks that read them. Anything else, and at least one run a day, is the
 full gate: the three checks of CONTRIBUTING.md (format, lint, tests),
 the test files under `ops/` and `scripts/`, the local-path check and the licence check.
 `scripts/gate.sh --plan` says what a commit would run, `--full` asks for
-everything, and `--status` shows who holds the gate. It stops with a
-reason, and never waits, when the disk is too full.
+everything, and `--status` shows who holds the gate. An option may stand before
+the commit or after it; one that the gate does not know, and a second commit, are
+refused. It stops with a reason, and never waits, when the disk is too full.
 
 `GATE PASS` needs proof. The plan is sealed with its digest when it is made,
 and a plan that does not fit its seal is refused. Every step it demands must
@@ -50,6 +51,12 @@ false`, `doctest = false` and `harness = false`, test files that are no target,
 targets that need a feature, crates outside the workspace, and the toolchain.
 To allow another setting, add it to `check_config` in the script.
 
+A file that is named like a test and is not run is refused too, wherever it is:
+`test_app.py`, `b_test.sh` or `x-test.bash`, also among a crate's fixtures. Only
+`test_*.py`, `test-*.sh` and `*-test.sh` under `eval/`, `ops/` and `scripts/` are
+run. Give a fixture another name (`app_sample.py`), or, where a crate's test needs
+that very name, let the test write the file to a temporary directory.
+
 A pass is of the commit and of nothing else:
 
 - **The tree.** After the checkout and before the verdict the gate compares its
@@ -72,6 +79,14 @@ A pass is of the commit and of nothing else:
   given. A new variable that a test reads begins with `LANTERNFISH_` or `LF_`,
   or is added to `passes_on` in the script; `gate-scripts-test.sh` fails on one
   that would reach the run.
+- **What cargo and nextest print.** The gate reads it, for the counts and for
+  cargo's word that another build held its lock. So it sets every setting of
+  cargo's `[term]` table itself (`quiet`, `verbose`, `color`, `hyperlinks`,
+  `unicode`, `progress.when`, `progress.width`, `progress.term-integration`), which
+  comes before any configuration file. The step `config` refuses another setting
+  in that table, and `term.progress` given as a single word, which no variable
+  overrules. nextest reads no configuration of the user's, and no `NEXTEST_*`
+  variable of the caller's reaches it.
 - **Files above the worktree.** Settings of clippy and rustfmt there, or in the
   home directory, are shut out. Of cargo's configuration outside the commit, the
   step `config` lets through jobs, target directories, linkers and the network,
@@ -88,16 +103,23 @@ A pass is of the commit and of nothing else:
   while a gate runs is `GATE FAIL` (`cache`): the gate notes what is in the
   directory after each step, and what it finds before the next must be the same.
   A test must not build in the gate's target directory either.
+- **The worktree.** One that cannot be used, as after a run that was killed in
+  git (`index.lock`) or a directory without its `.git`, is made anew. Only the
+  gate that holds the lock uses it.
 - **The clone.** Clones on one machine share the gate's directory, its lock and
   its build cache, but each has a `main` of its own. The worktree is made anew
   for another clone, and a full pass counts as the day's only in its own.
 
 What is allowed but changes what a pass means is named in the verdict:
-`LANTERNFISH_GIT`, `_RG`, `_GREP`, `_ZOEKT_BIN` and the like, linker flags,
-build profiles and crate sources of the machine's cargo configuration, tests
-that skipped themselves, and a `scripts/gate.sh` that is not the commit's.
-Such a pass proves nothing later: it is neither the day's full gate nor the
-ground of a docs re-check.
+
+- `LANTERNFISH_GIT`, `_RG`, `_GREP`, `_ZOEKT_BIN` and the like, `CC`, `CFLAGS` and
+  their like, and the linker flags, build profiles and crate sources of the
+  machine's cargo configuration, and a `scripts/gate.sh` that is not the commit's.
+  Such a pass proves nothing later: it is neither the day's full gate nor the
+  ground of a docs re-check. So where one of these is always set, every gate is a
+  full one: leave it unset, and have the tool where the tests look by themselves.
+- Tests that skipped themselves. Such a pass does count, and a docs re-check
+  that stands on it says so again.
 
 Each step writes to a file of its own, which the log names and gets when the
 step has ended. A step cannot read the terminal. When a step ends, or the gate
@@ -144,6 +166,25 @@ A scoped gate follows the crates' dependencies, and the tables `READERS` and
 `SCRIPT_READERS` in the script name the tests that read files outside their own
 crate. `scripts/test_gate_readers.py` looks for such tests and fails on one that
 the plan leaves out: name it there, and in the table.
+
+What it does not see: it reads words, not programs. It finds a path that goes up
+from the crate's directory or the current one, also through a variable, a constant
+or a function of the same file, `include!` and its like, an argument or a directory
+of a program that is started, and `git rev-parse --show-toplevel`. It does not find
+a path that comes from a function of another file or crate, that is put together
+from parts far from each other, or that a started program finds by itself; nor a
+script that is named only by a variable. So a scoped pass says of itself `no
+other test ran`, and means the tests that the plan names, no more. What it misses
+waits for the day's full gate.
+
+Other limits of the gate:
+
+- A feature that one crate turns on in another is on in a build of the whole
+  workspace, and may be off in a scoped run, or the other way round.
+- A `build.rs` that reads a file outside its crate and does not say so with
+  `cargo:rerun-if-changed` is not run again when only that file changes.
+- A script test whose name is not one of the patterns above and does not look like
+  a test to the gate, as `foo-tests.sh`, is neither run nor refused.
 
 Add tests for what you change. A bug fix comes with a test that failed
 before the fix.

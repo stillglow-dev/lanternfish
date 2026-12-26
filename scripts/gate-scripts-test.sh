@@ -476,6 +476,11 @@ python3() {
   [ "$MODE" != empty ] || [ "$2" != -c ] || return 0
   command python3 "$@"
 }
+# In the mode "nocheckout" git makes no worktree and checks nothing out.
+git() {
+  case "$MODE $*" in "nocheckout "*" checkout "* | "nocheckout "*" worktree add "*) return 1 ;; esac
+  command git "$@"
+}
 # In the mode "altered" the list of the files is another after the plan is made.
 # In the mode "lost_wait" the step LOSE ends with 9, and the gate hears 0; in the
 # mode "unguarded" the guard of clippy ends before it has begun.
@@ -664,6 +669,11 @@ part_proof() {
   truth "a function that calls \`command\` goes on after it, and its own exit code counts" \
     "$([ "$rc" = 1 ] && grep -q '^== clippy: exit 5$' "$(sed -n 's/^gate: .*, log \(.*\.log\)$/\1/p' <<<"$out")" &&
       grep -q '^GATE FAIL [0-9a-f]*: clippy \[' <<<"$out"; echo $?)" "exit $rc, $out"
+  # (A newer bash does the same with both, so the words are looked at too.)
+  local job
+  job="$(sed -n '/^run() {/,/^}$/p' "$GATE" | sed -n '/^  set -m$/,/^  STEP_PID=/p' | grep -v '^  #' | tr -d '\n')"
+  truth "... and the job of a step is in parentheses" \
+    "$(grep -q '^  set -m  (  .*  ) </dev/null &  STEP_PID=\$!$' <<<"$job"; echo $?)" "$job"
   # What a test prints is not the gate's, nextest's, cargo's or the runner's word.
   no_outcome imitate test-count
   has_not() { truth "$1" "$(! grep -q "$2" <<<"$out"; echo $?)" "$out"; }
@@ -1148,11 +1158,24 @@ part_faults() {
   head="$(git rev-parse HEAD)"
   gate pass
   truth "(a pass is on record)" "$([ "$rc" = 0 ] && [ -s "$LF_GATE_DIR/results/$head" ] && [ -s "$LF_GATE_DIR/proof/$head" ]; echo $?)" "$out"
-  rm -rf "$LF_GATE_DIR/wt/.git" && echo broken >"$LF_GATE_DIR/wt/.git"
-  gate pass
-  truth "a worktree that is broken: GATE FAIL" "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: could not check the commit out' <<<"$out"; echo $?)" "$out"
+  gate nocheckout
+  truth "a commit that cannot be checked out: GATE FAIL" "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: could not check the commit out' <<<"$out"; echo $?)" "$out"
   truth "... and no older pass is on record" "$([ ! -e "$LF_GATE_DIR/results/$head" ] && [ ! -e "$LF_GATE_DIR/proof/$head" ]; echo $?)"
-  rm -rf "$LF_GATE_DIR/wt"
+
+  # ---- what a killed run left in the worktree does not stop the next one
+  local left wt="$LF_GATE_DIR/wt"
+  gate pass
+  for left in index.lock HEAD.lock "no .git" "a .git of nothing" "a file in its place" locked; do
+    case "$left" in
+      *.lock) : >"$(git -C "$wt" rev-parse --absolute-git-dir)/$left" ;;
+      no*) mv "$wt/.git" "$TMP/old.git" ;;
+      "a .git"*) echo broken >"$wt/.git" ;;
+      "a file"*) mv "$wt" "$TMP/old.wt" && : >"$wt" ;;
+      locked) git worktree lock "$wt" && mv "$wt" "$TMP/older.wt" ;; # as one is while git makes it
+    esac
+    gate pass
+    truth "a worktree with $left: made anew, GATE PASS" "$([ "$rc" = 0 ] && [ -e "$wt/.git" ]; echo $?)" "$out"
+  done
 
   # ---- a step that reads the terminal
   START=(python3 -I -c 'import os, pty, sys
@@ -1294,6 +1317,7 @@ part_tree() {
   printf '#!/bin/sh\necho x >>eval/test_a.py\necho x >more\necho >"%s/.git/hook-ran"\n' "$PWD" >.git/hooks/post-checkout
   chmod +x .git/hooks/post-checkout
   for v in "a new worktree" "the worktree of a run before"; do
+    [ "$v" != "a new worktree" ] || mv "$LF_GATE_DIR/wt" "$TMP/used.wt"
     gate pass
     truth "a hook that would change the checkout, in $v: it does not run" \
       "$([ "$rc" = 0 ] && [ ! -e .git/hook-ran ]; echo $?)" "$out"
@@ -1358,6 +1382,16 @@ part_tree() {
   truth "... but what is not empty, or a link, or comes before them, goes" \
     "$([ "$rc" = 0 ] && [ ! -s "$LF_GATE_DIR/.clippy.toml" ] && [ -f "$LF_GATE_DIR/.rustfmt.toml" ] && [ ! -L "$LF_GATE_DIR/.rustfmt.toml" ] &&
       [ ! -e "$LF_GATE_DIR/clippy.toml" ]; echo $?)" "$(ls -la "$LF_GATE_DIR") $out"
+  # Each alone, or the other of the same tool would have it written anew.
+  local other
+  for v in .clippy.toml clippy.toml .rustfmt.toml rustfmt.toml; do
+    other="$(sed 's/clippy/RUSTFMT/; s/rustfmt/clippy/; s/RUSTFMT/rustfmt/' <<<"$v")"
+    echo x >"$LF_GATE_DIR/$v"
+    ln -sfn nowhere "$LF_GATE_DIR/$other"
+    gate pass
+    truth "... also $v alone, with content, and $other alone, a link" \
+      "$([ "$rc" = 0 ] && [ ! -s "$LF_GATE_DIR/$v" ] && [ ! -L "$LF_GATE_DIR/$other" ]; echo $?)" "$(ls -la "$LF_GATE_DIR") $out"
+  done
   mkdir -p "$LF_GATE_DIR/target/debug/other" && mark
   gate pass
   truth "a build cache in which no build is known goes" "$([ "$rc" = 0 ] && [ ! -e "$LF_GATE_DIR/target/debug" ]; echo $?)" "$out"
@@ -1411,7 +1445,7 @@ PY
   done
   START=(env)
   for v in $names BLESS OTHER_BLESS LANTERNFISH_NEW_ONE CLIPPY_CONF_DIR CLIPPY_ARGS PYTHONOPTIMIZE PYTHONPATH GIT_EXEC_PATH \
-    GIT_LITERAL_PATHSPECS GIT_ATTR_SOURCE GIT_EXTERNAL_DIFF NEXTEST_TEST_THREADS RUSTC_WORKSPACE_WRAPPER CDPATH ENV GREP_OPTIONS \
+    CARGO_TERM_QUIET CARGO_TERM_PROGRESS_WHEN FORCE_COLOR CLICOLOR_FORCE GIT_LITERAL_PATHSPECS GIT_ATTR_SOURCE GIT_EXTERNAL_DIFF NEXTEST_TEST_THREADS RUSTC_WORKSPACE_WRAPPER CDPATH ENV GREP_OPTIONS \
     LD_AUDIT; do
     # shellcheck disable=SC2086,SC2116
     case " $(echo $keep) " in *" $v "*) ;; *) START+=("$v=/nowhere") ;; esac
@@ -1440,25 +1474,46 @@ $(grep -e '=/nowhere$' -e '^DYLD_INSERT_LIBRARIES=' "$REC/step.env")"
   gate pass
   START=(env)
   truth "... and so are flags for the C compiler" "$([ "$rc" = 0 ] && grep -q '^GATE PASS .*; the caller sets CFLAGS\]' <<<"$out"; echo $?)" "$out"
-  START=(env LANTERNFISH_RG=/x/rg LANTERNFISH_REQUIRE_ZOEKT=1)
+  # Such a pass is of the commit with those tools, and serves no later run.
+  serves() { # does the last run's pass count as the day's, and as the ground of a re-check?
+    [ "$rc" = 0 ] && [ -e "$LF_GATE_DIR/last-full" ] && [ -e "$LF_GATE_DIR/proof/$head" ]
+  }
+  serves_not() { [ "$rc" = 0 ] && [ ! -e "$LF_GATE_DIR/last-full" ] && [ ! -e "$LF_GATE_DIR/proof/$head" ]; }
   gate pass
-  START=(env)
-  truth "... and in the record beside the pass" "$(grep -qx 'allowed=the caller sets LANTERNFISH_RG LANTERNFISH_REQUIRE_ZOEKT' "$LF_GATE_DIR/proof/$head"; echo $?)"
+  truth "(a pass with nothing of the caller's is the day's full pass and the proof of a docs re-check)" "$(serves; echo $?)" "$out"
+  rm "$LF_GATE_DIR/last-full"
+  for v in LANTERNFISH_GIT=/x/git CC=cc; do
+    START=(env "$v")
+    gate pass
+    START=(env)
+    truth "... one with $v is neither" "$(serves_not; echo $?)" "$out"
+  done
+  mkdir "$TMP/.cargo" && printf '[profile.dev]\nopt-level = 1\n' >"$TMP/.cargo/config.toml"
+  gate pass
+  : >"$TMP/.cargo/config.toml"
+  truth "... nor is one with settings of cargo from outside the commit" \
+    "$(serves_not && grep -q '^GATE PASS .*sets profile.dev.opt-level\]' <<<"$out"; echo $?)" "$out"
 
   # Functions of the caller's, in place of programs: the gate itself, and not
   # with the toys' stand-ins, which would be such functions too. No crate is
   # there to build, so clippy and the tests fail; cargo as a function would pass.
-  for v in exported BASH_ENV; do
+  # (The last: a commit found by words that hold an option is no option.)
+  git commit -q --allow-empty -m "x --plan y"
+  for v in exported BASH_ENV named; do
     (
+      ref=HEAD
+      [ "$v" != named ] || ref="HEAD^{/x --plan y}"
       cargo() { case "$1 $2" in "nextest --version") echo 'cargo-nextest 0.9.152' ;; "nextest run") echo '     Summary [   0.310s] 8 tests run: 8 passed' ;; esac; }
-      if [ "$v" = exported ]; then export -f cargo; else declare -f cargo >"$TMP/env.sh" && export BASH_ENV="$TMP/env.sh"; fi
-      MODE=pass bash "$GATE" --full HEAD >"$TMP/out" 2>&1
+      if [ "$v" != BASH_ENV ]; then export -f cargo; else declare -f cargo >"$TMP/env.sh" && export BASH_ENV="$TMP/env.sh"; fi
+      MODE=pass bash "$GATE" --full "$ref" >"$TMP/out" 2>&1
     )
     rc=$?
     out="$(cat "$TMP/out")"
     truth "a function cargo of the caller's ($v) does not stand in for cargo" \
       "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*:.* clippy' <<<"$out"; echo $?)" "$out"
   done
+
+  git reset -q --hard "$head"
 
   # ---- the path check does not go by the user's attributes
   git checkout -q -b paths main
@@ -1508,6 +1563,8 @@ part_config() {
   sed -n '/^for d in .*\.cargo\/bin/,/^export PATH$/p' "$GATE" >"$TMP/path"
   truth "... and so is the gate's PATH" "$(grep -q '^export PATH$' "$TMP/path"; echo $?)"
   source "$TMP/path"
+  # And with what the gate sets for cargo's output.
+  eval "$(sed -n '/^export CARGO_TERM_/p' "$GATE")"
   unset CARGO_BUILD_TARGET RUSTFLAGS
   local root made="$TMP/made" v
   root="$(cd "$(dirname "$GATE")/.." && pwd)"
@@ -1592,6 +1649,9 @@ part_config() {
   above "no debug assertions" refused "$no profile.test.debug-assertions:" '[profile.test]\ndebug-assertions = false'
   above "an optimised build" passes "$yes profile.dev.opt-level$" '[profile.dev]\nopt-level = 1'
   above "another source of crates" passes "$yes source.x.directory$" '[source.x]\ndirectory = "/x"'
+  above "settings for the output that the gate sets itself" passes "" '[term]\nquiet = true\nverbose = true\ncolor = "always"\nhyperlinks = true\nunicode = true\nprogress = { when = "always", width = 9, term-integration = true }'
+  above "one that it does not know" refused "refused: .* term.new: the gate has no value of its own" '[term]\nnew = true'
+  above "one that no variable overrules" refused "refused: .* term.progress: the gate has no value of its own" '[term]\nprogress = "always"'
   above "a crate in place of another" refused "$no paths:" 'paths = ["/x"]'
   above "a runner" refused "refused: .* target.x.runner:" '[target.x]\nrunner = "true"'
   mkdir "$TMP/.cargo" && printf '[net]\nretry = 5\n[build]\njobs = 2\ntarget-dir = "/x"\nrustc-wrapper = "x"\n[target.x]\nlinker = "x"\n' >"$TMP/.cargo/config.toml"
@@ -1640,7 +1700,7 @@ part_config() {
   config "a workspace that is not the commit's" refused "refused: the workspace is that of "
 
   # what looks like a test and is not run
-  for v in scripts/test_b.sh scripts/b_test.sh scripts/b_test.py scripts/test-b.py scripts/test.sh ops/x/tests.b.sh \
+  for v in scripts/test_b.sh scripts/b_test.sh scripts/b_test.py scripts/test-b.py scripts/test.sh scripts/x-test.bash scripts/x-test.zsh ops/x/tests.b.sh \
     docs/b-test.sh crates/a/test_b.py b-test.sh; do
     mkdir -p "$(dirname "$v")" && echo 'exit 1' >"$v"
     config "$v" refused "refused: $v looks like a test and is not run"
@@ -1657,6 +1717,12 @@ part_config() {
   mkdir "$TMP/out-there/src" && : >"$TMP/out-there/src/lib.rs"
   ln -s ../../../../out-there/src/lib.rs crates/a/src/far.rs
   config "a link that leaves the commit" refused "refused: crates/a/src/far.rs is a link to .*, outside the commit"
+  # A directory beside it whose name begins as its own does.
+  cp -R "$TMP/out-there" "$made-beside"
+  ln -s ../../../../made-beside/src/lib.rs crates/a/src/far.rs
+  config "a link to a directory of a like name beside it" refused "refused: crates/a/src/far.rs is a link to .*, outside the commit"
+  printf '[dependencies]\nc = { path = "../../../made-beside" }\n' >>crates/a/Cargo.toml
+  config "a crate from there" refused "refused: a takes c from .*, outside the commit"
   ln -s lib.rs crates/a/src/near.rs
   config "a link that stays in it" passes ""
   printf '[dependencies]\nc = { path = "../../../out-there" }\n' >>crates/a/Cargo.toml
@@ -1666,6 +1732,15 @@ part_config() {
   cargo generate-lockfile --offline 2>"$TMP/out"
   truth "(a lock file with a crate in place of another)" "$?" "$(cat "$TMP/out")"
   config "a crate from outside in place of another" refused "refused: c is that of .*, outside the commit"
+  # The older way. The one that is replaced has to be there, so it has a source here.
+  mkdir -p "$TMP/vendor" "$TMP/.cargo" && cp -R "$TMP/out-there" "$TMP/vendor/c" && echo '{"files":{}}' >"$TMP/vendor/c/.cargo-checksum.json"
+  printf '[source.crates-io]\nreplace-with = "here"\n[source.here]\ndirectory = "%s"\n' "$TMP/vendor" >"$TMP/.cargo/config.toml"
+  printf '[dependencies]\nc = "0.0.0"\n' >>crates/a/Cargo.toml
+  printf '[replace]\n"c:0.0.0" = { path = "../out-there" }\n' >>Cargo.toml
+  cargo generate-lockfile --offline 2>"$TMP/out"
+  truth "(a lock file with [replace])" "$?" "$(cat "$TMP/out")"
+  config "... with [replace]" refused "refused: c is that of .*, outside the commit"
+  : >"$TMP/.cargo/config.toml"
 
   export LANTERNFISH_FUZZ_CASES=1
   config "a setting of the caller's for the tests" passes "note: the caller sets, for the tests, .*LANTERNFISH_FUZZ_CASES"

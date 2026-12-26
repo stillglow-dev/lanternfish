@@ -27,7 +27,8 @@
 #                                     the tests of each changed crate, of every
 #                                     crate that depends on it, and of those and
 #                                     the script test files that read the sources
-#                                     of all (READERS below)
+#                                     of all (READERS below, as far as
+#                                     scripts/test_gate_readers.py sees them)
 #   anything else (Cargo.toml,        the full gate: fmt, clippy, every
 #   Cargo.lock, the toolchain,        workspace test, every eval/ops/scripts
 #   fixtures/, ...), or --full        test file, the path and licence checks
@@ -136,14 +137,11 @@ set -uo pipefail
 # A function that the caller exported, or that BASH_ENV made, would stand in for
 # a program that the gate runs. (A shell that reads this file with `source` has
 # its own on purpose, and --plan gives no verdict.)
-case " $* " in
-  *" --plan "*) ;;
-  *)
-    if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-      for v in $(compgen -A function); do unset -f "$v"; done
-    fi
-    ;;
-esac
+v=""
+for a in "$@"; do [ "$a" != --plan ] || v=plan; done
+if [ -z "$v" ] && [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  for v in $(compgen -A function); do unset -f "$v"; done
+fi
 
 # Tests make temp directories with the caller's umask. Under 0002 (Ubuntu's
 # default) they are group-writable, and the product refuses secrets and git
@@ -210,9 +208,9 @@ export PATH
 # test write down what it got as what it wants, and pass; others make a test
 # smaller. Kept: where the tools live, how they reach the network, who commits,
 # and what changes no test. TOOL_VARS choose the programs that the tests run, or
-# ask for more tests: kept, and named in the verdict. A variable that a test
-# reads and that has none of these prefixes is added here (gate-scripts-test.sh
-# looks for one).
+# ask for more tests: kept, and named in the verdict, and the pass is then no proof
+# for a later run. A variable that a test reads and that has none of these prefixes
+# is added here (gate-scripts-test.sh looks for one).
 TOOL_VARS="LANTERNFISH_GIT LANTERNFISH_RG LANTERNFISH_GREP LANTERNFISH_ZOEKT_BIN LANTERNFISH_ZOEKT_RE2_BIN
   LANTERNFISH_REQUIRE_ZOEKT LANTERNFISH_REQUIRE_ZOEKT_RE2"
 passes_on() { # NAME: does this variable reach the run?
@@ -223,6 +221,7 @@ passes_on() { # NAME: does this variable reach the run?
     GIT_SSL_* | GIT_SSH* | GIT_HTTP_* | GIT_PROXY_* | GIT_CONFIG_GLOBAL | GIT_CONFIG_SYSTEM | GIT_CONFIG_NOSYSTEM) ;;
     LF_GATE_* | LANTERNFISH_DATA | LANTERNFISH_MIN_FREE_GB) ;;
     __CARGO* | CARGO* | RUST* | NEXTEST* | CLIPPY_* | PYTHON* | GIT_*) return 1 ;;
+    FORCE_COLOR | CLICOLOR | CLICOLOR_FORCE) return 1 ;; # python's unittest goes by the first
     BASH_ENV | ENV | CDPATH | GREP_OPTIONS | LD_PRELOAD | LD_AUDIT | DYLD_INSERT_LIBRARIES) return 1 ;;
     LANTERNFISH_* | LF_* | SB_* | R142A_* | T0_* | *BLESS*)
       # shellcheck disable=SC2086,SC2116
@@ -248,6 +247,12 @@ holder() {
 
 mkdir -p "$GATE_DIR/logs" "$GATE_DIR/results"
 
+usage() {
+  [ -z "${1:-}" ] || echo "gate: $1" >&2
+  sed -n '2,8p' "$SELF" >&2
+  exit 2
+}
+case "${1:-}" in --status | --clean) [ $# -eq 1 ] || usage "$1 takes nothing else: ${*:2}" ;; esac
 case "${1:-}" in
   --status)
     if [ -d "$LOCK" ]; then echo "gate: held by $(holder)"; else echo "gate: free"; fi
@@ -282,21 +287,21 @@ case "${1:-}" in
     ;;
 esac
 
-while :; do
-  case "${1:-}" in
+# An option counts wherever it stands, also after the commit.
+REF=""
+for a in "$@"; do
+  case "$a" in
     --full) FORCE_FULL=1 ;;
     --plan) PLAN_ONLY=1 ;;
     --stale-ok) STALE_OK=1 ;;
-    -*)
-      sed -n '2,8p' "$0" >&2
-      exit 2
+    -*) usage "no such option here: $a" ;;
+    *)
+      [ -z "$REF" ] || usage "one commit at a time: $REF, $a"
+      REF="$a"
       ;;
-    *) break ;;
   esac
-  shift
 done
-
-REF="${1:-HEAD}"
+REF="${REF:-HEAD}"
 SHA="$(git rev-parse --verify --quiet "$REF^{commit}")" || {
   echo "gate: no such commit: $REF" >&2
   exit 2
@@ -369,6 +374,8 @@ proof_covers() { # X
   # Nor one of a gate that was not the commit's own: it says nothing of the
   # commit by the commit's rules.
   [ "$(proof_get "$pf" gate)" = "$(git rev-parse --verify --quiet "$1:scripts/gate.sh")" ] || return 1
+  # Nor one with tools, flags or settings that the caller chose.
+  case "$(proof_get "$pf" allowed)" in *"the caller sets"* | *"cargo's configuration"*) return 1 ;; esac
   [ "$(proof_get "$pf" base)" = "$BASE_BRANCH" ] || return 1
   [ "$(proof_get "$pf" lint)" = 1 ] || return 1
   covers "$(proof_get "$pf" tests)" "$TEST_ARGS" || return 1
@@ -720,11 +727,12 @@ compute_plan() {
   OWN_GATE="" # the commit's gate, which must be this one for the pass to prove anything later
   own="$(git rev-parse --verify --quiet "$SHA:scripts/gate.sh")" && OWN_GATE="$own" &&
     [ "$SELF_ID" != "$own" ] && NOTE="$NOTE; scripts/gate.sh is not the commit's, so this pass is no proof for a later run"
-  # The pass that a docs re-check stands on had its own.
+  # The pass that a docs re-check stands on had tests that skipped themselves.
   [ -z "$RECHECK_ALLOWED" ] || NOTE="$NOTE; $RECHECK_OF passed with: $RECHECK_ALLOWED"
   # What a later docs re-check may rely on: the plan before any note.
   PROOF_LINT="$LINT" PROOF_TESTS="$TEST_ARGS" PROOF_SCRIPTS="$SCRIPT_TESTS" PROOF_SLOW="$SLOW_NAMES"
-  PROOF_ALLOWED="${tools:+the caller sets$tools}"
+  PROOF_ALLOWED=""
+  CHOSEN="$tools" # by the caller, and not by the commit: such a pass is no proof later
   TIER="$TIER$NOTE"
   # The steps of which each must end well: see step().
   case "$LINT" in
@@ -1266,12 +1274,21 @@ if [ -e "$WT/.git" ] && [ -n "$WT_OF" ] && [ "$WT_OF" != "$REPO" ]; then
 fi
 # No hook of the caller's runs there: one could change files, or give them another
 # time (git-restore-mtime).
-if [ -e "$WT/.git" ]; then
-  git -c core.hooksPath=/dev/null -C "$WT" checkout -q --detach -f "$SHA"
-else
-  git worktree prune
-  git -c core.hooksPath=/dev/null worktree add -q --detach "$WT" "$SHA"
-fi && git -C "$WT" clean -qffdx && [ "$(repository "$WT")" = "$REPO" ] || { # -ff: a repository that a test left there too
+check_out() {
+  if [ -e "$WT/.git" ]; then
+    git -c core.hooksPath=/dev/null -C "$WT" checkout -q --detach -f "$SHA"
+  else
+    git worktree prune
+    git -c core.hooksPath=/dev/null worktree add -q -f -f --detach "$WT" "$SHA" # -f -f: one that was killed in this is locked
+  fi && git -C "$WT" clean -qffdx && [ "$(repository "$WT")" = "$REPO" ] # -ff: a repository that a test left there too
+}
+# What a killed run left there, as git's index.lock or a directory without its .git,
+# would stop every later run. The gate's lock is held, so the worktree is nobody
+# else's: it is made anew, once.
+check_out || {
+  echo "gate: the worktree $WT cannot be used: made anew"
+  rm -rf "${WT:?}" && check_out
+} || {
   echo "GATE FAIL $SHORT: could not check the commit out in $WT" >&2
   exit 1
 }
@@ -1321,8 +1338,14 @@ export CARGO_TARGET_DIR="$GATE_DIR/target" CARGO_BUILD_BUILD_DIR="$GATE_DIR/targ
 # (cargo clippy sets the second for itself.)
 export RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER=""
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-# No colour codes in the log the counts are read from.
-export CARGO_TERM_COLOR=never NO_COLOR=1
+# What cargo and nextest print is read: the counts, and that cargo had to wait for
+# another build. So every setting of cargo's [term] table has its value here, which
+# comes before that of any configuration file; the caller's own variables are gone
+# (passes_on). check_config refuses a setting of that table that is not named here.
+# nextest goes by these too, and by no configuration of the user's (NEXTEST_ALL).
+export CARGO_TERM_QUIET=false CARGO_TERM_VERBOSE=false CARGO_TERM_COLOR=never NO_COLOR=1
+export CARGO_TERM_HYPERLINKS=false CARGO_TERM_UNICODE=false
+export CARGO_TERM_PROGRESS_WHEN=never CARGO_TERM_PROGRESS_WIDTH=80 CARGO_TERM_PROGRESS_TERM_INTEGRATION=false
 export LANTERNFISH_DATA="${LANTERNFISH_DATA:-$HOME/lanternfish-data}"
 export LANTERNFISH_MIN_FREE_GB="${LANTERNFISH_MIN_FREE_GB:-2}"
 
@@ -1924,6 +1947,8 @@ for path in sorted(set(leaves(conf))):
     name = "cargo's configuration sets " + ".".join(path)
     if path[:1] == ("alias",) and path[1:2] in (("nextest",), ("clippy",), ("fmt",)):
         refuse(name + ": the gate's own command would be another")
+    elif path[:1] == ("term",) and "_".join(("CARGO",) + path).upper().replace("-", "_") not in os.environ:
+        refuse(name + ": the gate has no value of its own for it, and reads what cargo prints")
     elif path[:2] == ("build", "target") or "runner" in path[1:]:
         refuse(name + ": the tests would not run, or not as built for this machine")
     elif path and path[0] not in QUIET and path[-1] not in ("linker", "ar") and path[:2] not in (
@@ -2090,7 +2115,7 @@ grep '^  ' "$STEPS/config.out" 2>/dev/null
 SAY_MORE="$(sed -n 's/^  for the verdict: //p' "$STEPS/config.out" 2>/dev/null)"
 if [ -n "$SAY_MORE" ]; then
   TIER="$TIER; $SAY_MORE"
-  PROOF_ALLOWED="${PROOF_ALLOWED:+$PROOF_ALLOWED, }$SAY_MORE"
+  CHOSEN="$CHOSEN $SAY_MORE"
 fi
 
 CLIPPY_OK=1
@@ -2324,7 +2349,7 @@ if [ -s "$STEPS/skipped" ] || [ -s "$STEPS/script-files.skips" ]; then
   m="$(awk '{ n += $1 } END { print n + 0 }' "$STEPS/script-files.skips" 2>/dev/null)"
   SKIPPED="skipped themselves: ${n:-0} tests, ${m:-0} checks of the script tests"
   TIER="$TIER; $SKIPPED"
-  PROOF_ALLOWED="${PROOF_ALLOWED:+$PROOF_ALLOWED, }$SKIPPED"
+  PROOF_ALLOWED="$SKIPPED"
   { echo "== $SKIPPED" && cat "$STEPS/skipped" "$STEPS/script-files.skips"; } >>"$LOG" 2>/dev/null
 fi
 
@@ -2387,6 +2412,8 @@ else
     ! git merge-base --is-ancestor "$SHA" "$NOW_TIP"; then
     TIER="$TIER; $BASE_BRANCH moved to $(git rev-parse --short "$NOW_TIP") during the run: merge $BASE_BRANCH and gate again"
   fi
+  # Which tests read what the change touches is known only as far as READERS says.
+  case "$TIER" in full:*) ;; *) TIER="$TIER; no other test ran" ;; esac
   VERDICT="GATE PASS $SHORT [$TIER]"
 fi
 
@@ -2404,7 +2431,7 @@ if ! { printf '%s\n' "$VERDICT" >"$GATE_DIR/verdict.$$"; } 2>/dev/null ||
     echo "gate: the verdict could not be stored in $GATE_DIR/results" >&2
   fi
 fi
-if [ "$RC" -eq 0 ] && { [ -z "$OWN_GATE" ] || [ "$OWN_GATE" = "$SELF_ID" ]; }; then
+if [ "$RC" -eq 0 ] && [ -z "$CHOSEN" ] && { [ -z "$OWN_GATE" ] || [ "$OWN_GATE" = "$SELF_ID" ]; }; then
   if [ -z "$RECHECK_OF" ] && [ "$PASS_STALE" -eq 0 ]; then
     printf 'tree=%s\ngate=%s\nbase=%s\nbase_tip=%s\nlint=%s\ntests=%s\nscripts=%s\nslow=%s\nallowed=%s\nend=1\n' \
       "$SHA" "$OWN_GATE" "$BASE_BRANCH" "$BASE_TIP" "$PROOF_LINT" "$PROOF_TESTS" "$PROOF_SCRIPTS" "$PROOF_SLOW" "$PROOF_ALLOWED" \

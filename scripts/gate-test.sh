@@ -89,6 +89,30 @@ fi
 out="$(bash "$GATE" --plan "$LANE" 2>&1)"
 check "--plan of a stale commit still answers" 0 $? "$out" "^gate: "
 
+# An option counts after the commit too, and what is no option is refused.
+out="$(bash "$GATE" "$LANE" --plan 2>&1)"
+check "--plan after the commit makes a plan" 0 $? "$out" "^gate: "
+out="$(bash "$GATE" "$LANE" --plan --full 2>&1)"
+check "... and --full after both a full one" 0 $? "$out" "^gate: full: --full was given"
+mkdir -p "$LF_GATE_DIR/target" && : >"$LF_GATE_DIR/target/kept"
+refused() { # the reason, the gate's arguments
+  out="$(bash "$GATE" "${@:2}" 2>&1)"
+  check "refused, with the usage: ${*:2}" 2 $? "$out" "^gate: $1"
+  grep -q 'gate.sh --plan' <<<"$out" || { echo "FAIL ... no usage"; FAILS=$((FAILS + 1)); }
+}
+refused "no such option here: --ful" HEAD --ful
+refused "no such option here: --status" HEAD --status
+refused "no such option here: --clean" --full --clean
+refused "one commit at a time: HEAD, main" HEAD main
+refused "--clean takes nothing else: --plan" --clean --plan
+refused "--status takes nothing else: HEAD" --status HEAD
+if [ -e "$LF_GATE_DIR/target/kept" ] && [ ! -e "$LF_GATE_DIR/lock" ] && [ ! -e "$LF_GATE_DIR/wt" ]; then
+  echo "ok   none of these ran a gate, or deleted the build cache"
+else
+  echo "FAIL one of these ran a gate, or deleted the build cache"
+  FAILS=$((FAILS + 1))
+fi
+
 # The runs below get past the check and then fail, quickly, because the
 # throwaway repository has no workspace to build. Only "not stale" is tested.
 bash "$GATE" --stale-ok "$LANE" >"$TMP/out" 2>&1
@@ -96,10 +120,15 @@ rc=$?
 out="$(cat "$TMP/out")"
 check "--stale-ok gates it as it is" 1 "$rc" "$out" "^GATE FAIL "
 
-bash "$GATE" --full main >"$TMP/out" 2>&1
+bash "$GATE" "$LANE" --stale-ok >"$TMP/out" 2>&1
 rc=$?
 out="$(cat "$TMP/out")"
-check "main's own tip is not stale" 1 "$rc" "$out" "^GATE FAIL "
+check "... also after the commit" 1 "$rc" "$out" "^GATE FAIL "
+
+bash "$GATE" main --full >"$TMP/out" 2>&1
+rc=$?
+out="$(cat "$TMP/out")"
+check "main's own tip is not stale, and --full after the commit counts" 1 "$rc" "$out" "^GATE FAIL .*\[full: --full was given"
 
 bash "$GATE" --full main~1 >"$TMP/out" 2>&1
 rc=$?
@@ -517,9 +546,17 @@ proof main "-p lanternfish-daemon" "" 1 "$(git rev-parse main)"
 out="$(plan)"
 has "a pass whose record names another tree, or none, is no proof" "$out" "^gate: scoped: "
 proof main "-p lanternfish-daemon"
-sed -i.bak 's/^end=/allowed=the caller sets X\nend=/' "$LF_GATE_DIR/proof/$X" && rm "$LF_GATE_DIR/proof/$X.bak"
-out="$(plan)"
-has "what a pass was allowed is said again by its docs re-check" "$out" "^gate: docs re-check of .* passed with: the caller sets X"
+allow() { # what the record of the pass says was allowed
+  proof main "-p lanternfish-daemon"
+  { sed '$d' "$LF_GATE_DIR/proof/$X" && printf 'allowed=%s\nend=1\n' "$1"; } >"$TMP/proof" && cp "$TMP/proof" "$LF_GATE_DIR/proof/$X"
+  out="$(plan)"
+}
+allow "skipped themselves: 2 tests"
+has "tests that skipped themselves in a pass are named again by its docs re-check" "$out" "^gate: docs re-check of .* passed with: skipped themselves: 2 tests"
+for v in "the caller sets X" "cargo's configuration outside the commit sets x"; do
+  allow "$v, more"
+  has "a pass whose record says '$v' is no proof" "$out" "^gate: scoped: "
+done
 proof main "-p lanternfish-daemon"
 sed -i.bak 's/^base=main/gate=another\nbase=main/' "$LF_GATE_DIR/proof/$X" && rm "$LF_GATE_DIR/proof/$X.bak"
 out="$(plan)"
@@ -599,6 +636,7 @@ if cargo nextest --version >/dev/null 2>&1; then
   rm -f "$LF_GATE_DIR/last-full"
   run --full main
   check "a full gate of main's tip passes in the toy workspace" 0 "$rc" "$out" "^GATE PASS .*\[full: "
+  hasnt "... and does not speak of tests that did not run" "$out" "no other test ran"
   if [ -f "$LF_GATE_DIR/last-full" ]; then echo "ok   it counts as the day's full gate"; else
     echo "FAIL a full pass of main's tip did not record last-full"
     FAILS=$((FAILS + 1))
@@ -784,7 +822,7 @@ TOML
   git add . && git commit -q -m deferlane
   run HEAD
   check "a scoped run that defers a slow program passes" 0 "$rc" "$out" \
-    "^GATE PASS .*slow set deferred to full: sb_import_differential (1 program, 2 tests)\]"
+    "^GATE PASS .*slow set deferred to full: sb_import_differential (1 program, 2 tests); no other test ran\]"
   has "its count line says what was deferred apart from what was ignored" "$out" \
     "^  tests: 2 passed, 0 failed, 1 ignored or left out; deferred to the full gate and not counted here: 2 tests (1 program)$"
 
@@ -814,7 +852,7 @@ TOML
     FAILS=$((FAILS + 1))
   fi
   check "a listing that hangs: the run still passes" 0 "$rc" "$out" \
-    "^GATE PASS .*slow set deferred to full: sb_import_differential (1 program)\]"
+    "^GATE PASS .*slow set deferred to full: sb_import_differential (1 program); no other test ran\]"
   has "and says the tests were not counted" "$out" \
     "not counted here: 1 program (tests not counted)$"
   if [ "$took" -lt 120 ]; then echo "ok   and within the bound (${took} s)"; else
