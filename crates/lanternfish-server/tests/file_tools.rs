@@ -2759,3 +2759,122 @@ fn glob_names_the_k_cut_under_a_cap_cut() {
     assert_eq!(ok(&v)["truncation_reason"]["kind"], "cap", "{v}");
     assert!(ok(&v)["truncation_reason"].get("also").is_none(), "{v}");
 }
+
+/// Paths with a line break, or a character that hides or reorders text,
+/// stay on their row's line; the structured content holds them as they are,
+/// and what a line shows leads back to the file.
+#[test]
+fn odd_paths_stay_on_their_line_and_can_be_asked_for() {
+    const ODD: &[&str] = &[
+        "a\nh/raw@main:b.txt",
+        "d\u{2028}e/c.txt",
+        "r\u{202e}s.txt",
+        "snapshot: lfs1.x",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let raw: Vec<&[u8]> = ODD.iter().map(|p| p.as_bytes()).collect();
+    let (snap, _, blob) = raw_path_corpus(dir.path(), &raw);
+    let c = all_visible(&snap);
+    for (tool, args, rows) in [
+        ("glob", json!({"pattern": "**"}), 5),
+        ("search_code", json!({"query": "RAWMARK"}), 4),
+        (
+            "search_code",
+            json!({"query": "RAWMARK", "mode": "files"}),
+            4,
+        ),
+        // The blob it was asked for is not repeated.
+        ("where_else", json!({"target": {"blob": blob}}), 4),
+        ("list_tree", json!({"repo": "h/raw"}), 6),
+        ("read_file", json!({"repo": "h/raw", "path": ODD[1]}), 2),
+    ] {
+        let a = call(&c, "alice", tool, &args);
+        assert!(!ok(&a)["results"].to_string().contains("U+"), "{tool}: {a}");
+        let text = a["text"].as_str().unwrap();
+        assert_eq!(text.lines().count(), rows + 1, "{tool}:\n{text}");
+        let ours: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("snapshot: "))
+            .collect();
+        assert_eq!(ours.len(), 1, "{tool}:\n{text}");
+        assert!(!text.contains(['\u{2028}', '\u{202e}']), "{tool}:\n{text}");
+        assert!(text.contains("U+"), "{tool}:\n{text}");
+    }
+    // As the agent guide says: the character for its escape, or `?` for a
+    // control character, which no path argument takes.
+    for p in &ODD[1..] {
+        let a = call(
+            &c,
+            "alice",
+            "read_file",
+            &json!({"repo": "h/raw", "path": p}),
+        );
+        assert_eq!(ok(&a)["results"]["path"], json!(p));
+    }
+    let a = call(
+        &c,
+        "alice",
+        "read_file",
+        &json!({"repo": "h/raw", "path": ODD[0]}),
+    );
+    assert!(a.get("err").is_some(), "{a}");
+    let a = call(
+        &c,
+        "alice",
+        "glob",
+        &json!({"pattern": "a?h/raw@main:b.txt"}),
+    );
+    assert_eq!(ok(&a)["results"][0]["path"], json!(ODD[0]));
+}
+
+/// Long paths of control characters, six bytes each as shown: a page of
+/// `list_tree` and `search_code` ends where its text does, so the pages
+/// hold every file once and no text is cut.
+#[test]
+fn pages_of_odd_paths_hold_every_file_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<String> = (0..150)
+        .map(|i| format!("{}{i:03}.txt", "\u{7f}".repeat(80)))
+        .collect();
+    let raw: Vec<&[u8]> = paths.iter().map(|p| p.as_bytes()).collect();
+    let (snap, _, _) = raw_path_corpus(dir.path(), &raw);
+    let c = all_visible(&snap);
+    for (tool, args, others) in [
+        ("list_tree", json!({"repo": "h/raw"}), 1),
+        ("search_code", json!({"query": "RAWMARK", "k": 1000}), 0),
+        (
+            "search_code",
+            json!({"query": "RAWMARK", "mode": "files", "k": 1000}),
+            0,
+        ),
+    ] {
+        let mut ask = args.clone();
+        let (mut got, mut shown) = (Vec::new(), 0);
+        for page in 1.. {
+            assert!(page < 20, "{tool}: no end");
+            let a = call(&c, "alice", tool, &ask);
+            let (env, text) = (ok(&a), a["text"].as_str().unwrap());
+            assert!(!text.contains("text truncated"), "{tool} page {page}");
+            let rows = env["results"].get("entries").unwrap_or(&env["results"]);
+            for r in rows.as_array().unwrap() {
+                got.push(r["path"].as_str().unwrap().to_string());
+            }
+            shown += text.lines().filter(|l| l.contains("U+007F")).count();
+            let cursor = env["results"].get("cursor").or_else(|| env.get("cursor"));
+            let Some(cursor) = cursor.and_then(Value::as_str) else {
+                assert!(page > 1, "{tool}: one page, the case is gone");
+                break;
+            };
+            ask["cursor"] = json!(cursor);
+        }
+        assert_eq!(got.len(), paths.len() + others, "{tool} {args}");
+        assert_eq!(shown, paths.len(), "{tool} {args}: rows in the texts");
+        got.sort();
+        got.dedup();
+        assert_eq!(
+            got.len(),
+            paths.len() + others,
+            "{tool} {args}: a file twice"
+        );
+    }
+}
