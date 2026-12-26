@@ -592,7 +592,10 @@ pub fn build_facts(
                 declared,
                 consumer: v.consumer.as_ref().map(SelOut::of),
                 declared_at: fact.declared_at.as_ref().map(super::Cite::render),
-                notes: fact.notes.clone(),
+                notes: {
+                    let shown = fact.notes.iter().filter(|n| !super::is_marker(n));
+                    shown.cloned().collect()
+                },
                 published_form,
                 exposure,
             },

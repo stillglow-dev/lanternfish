@@ -62,9 +62,10 @@ use crate::version::Version;
 /// another branch. That is in the dependency rows, not in the build facts, so
 /// this is the version of both, and what serves a graph of another version
 /// refuses it ([`crate::store::open_current`]). 11: a BOM that a parent's own
-/// parent imports is there only with the publisher of both. 12: that too many publish
-/// something is told of what the caller sees named.
-pub const RESOLVER_VERSION: &str = "12";
+/// parent imports is there only with the publisher of both. 12: that too many
+/// publish something is told of what the caller sees named. 13: what a
+/// profile changes is there only with the parents that lead to its property.
+pub const RESOLVER_VERSION: &str = "13";
 
 /// The note of a rule that applies to a name only because a platform lists
 /// that name.
@@ -87,6 +88,9 @@ pub const CAP_SENTINEL: &str = "cap_sentinel";
 /// [`Source::notes`] marker: one BOM is imported twice in a POM, and it is not
 /// known which one counts. The source stands for both, as an unknown source.
 pub const TWICE: &str = "import_twice";
+/// [`Fact::notes`] marker, with a `seq:tie`: the fact is there only with one of
+/// the publishers that it names so, and what they are nested under.
+const GIVEN_BY: &str = "given_by ";
 /// Ceiling on sources per module, all publishers together. Per-publisher
 /// budgets ([`MAX_SOURCES`]) come first; this one is the memory bound and
 /// is reported as `corpus_cap`.
@@ -386,8 +390,24 @@ pub struct Source {
 }
 
 /// Whether `note` is for the selector and is not to be shown.
-fn is_marker(note: &str) -> bool {
-    note == CAP_SENTINEL || note == PUBLISHER_CAP || note == TWICE
+pub(crate) fn is_marker(note: &str) -> bool {
+    [CAP_SENTINEL, PUBLISHER_CAP, TWICE].contains(&note) || note.starts_with(GIVEN_BY)
+}
+
+/// The publishers that [`GIVEN_BY`] markers name.
+fn givers(notes: &[String]) -> impl Iterator<Item = (u32, u32)> + '_ {
+    notes.iter().filter_map(|n| {
+        let (seq, tie) = n.strip_prefix(GIVEN_BY)?.split_once(':')?;
+        Some((seq.parse().ok()?, tie.parse().ok()?))
+    })
+}
+
+/// The [`GIVEN_BY`] markers of a fact with these ways to it, each by its
+/// innermost publisher. None when one is there for everybody.
+fn given_by(ways: impl IntoIterator<Item = Option<(u32, u32)>>) -> Vec<String> {
+    let ways: Option<BTreeSet<(u32, u32)>> = ways.into_iter().collect();
+    let of = |(seq, tie): (u32, u32)| format!("{GIVEN_BY}{seq}:{tie}");
+    ways.into_iter().flatten().map(of).collect()
 }
 
 impl Source {
@@ -444,6 +464,7 @@ impl Source {
             hops: vec![Hop::new(self.hop_role(), self.cite.clone())],
             needs: Vec::new(),
             scope: None,
+            over: None,
         }
     }
 }
@@ -478,6 +499,12 @@ pub struct Candidate {
     /// caller sees the selected candidate's, never a hidden one's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<Scope>,
+    /// For what a profile gives: the publishers `(seq, tie)` that lead to its
+    /// property. For who does not see one of them the candidate is not there.
+    /// For who sees them it replaces what the same POM gives without a
+    /// profile, where that needs all of them too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<Vec<(u32, u32)>>,
 }
 
 /// How a fact's candidates combine (design §2: `kind` encodes the
@@ -849,6 +876,7 @@ fn max_lower_bound(cs: &[&Candidate]) -> Candidate {
             hops,
             needs: Vec::new(),
             scope: None,
+            over: None,
         };
     };
     let mut parts: Vec<String> = Vec::new();
@@ -1052,6 +1080,25 @@ fn select_if(
         let i = by_seq.get(&seq).copied()?;
         Some((owned.get(i)?, seen.get(i)?.as_slice()))
     };
+    // What a profile gives is there with all that leads to its property, and
+    // replaces the rest only then.
+    let seen_over = |c: &&Candidate| {
+        let mut over = c.over.iter().flatten();
+        over.all(|t| on_a_seen_way(&at, Some(*t)))
+    };
+    let mut cands: Vec<&Candidate> = cands.into_iter().filter(seen_over).collect();
+    let tops: BTreeSet<_> = cands
+        .iter()
+        .filter_map(|c| Some((c.rank, c.tie, c.over.as_ref()?)))
+        .collect();
+    cands.retain(|c| {
+        let mut tops = tops.iter().filter(|t| (t.0, t.1) == (c.rank, c.tie));
+        c.over.is_some() || !tops.any(|t| t.2.iter().all(|n| c.needs.contains(n)))
+    });
+    let mut given = givers(&fact.notes).peekable();
+    if given.peek().is_some() && !given.any(|t| on_a_seen_way(&at, Some(t))) {
+        return None;
+    }
     let there = |c: &&Candidate| on_a_seen_way(&at, Some((c.rank, c.tie)));
     if !declared && !cands.iter().filter(|c| !rule(c)).any(there) {
         return None;

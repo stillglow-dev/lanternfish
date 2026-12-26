@@ -732,6 +732,39 @@ struct Builder<'c, 'a> {
     inputs: BTreeSet<(String, String, String, String)>,
 }
 
+/// Cross-repo publishers, as `(seq, tie)`.
+type Tags = BTreeSet<(u32, u32)>;
+
+/// Where a property was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hit {
+    /// In the POM the unit starts at, or its `maven.config`.
+    Start,
+    /// In the profile.
+    Profile,
+    /// In this link of the chain.
+    Link(usize),
+}
+
+/// A candidate of a managed entry.
+#[derive(Debug, Clone)]
+struct Held {
+    c: Candidate,
+    /// For an entry whose value a profile changes: the publishers it takes
+    /// for that ([`Builder::uses_profile`]).
+    by: Tags,
+}
+
+impl Held {
+    fn all(cands: Vec<Candidate>, by: &Tags) -> impl Iterator<Item = Held> + '_ {
+        cands.into_iter().map(|c| Held { c, by: by.clone() })
+    }
+}
+
+/// An entry's candidates under a profile: the condition, the candidates and
+/// [`Held::by`].
+type Override = (String, Vec<Candidate>, Tags);
+
 /// An interpolated string with its provenance.
 #[derive(Debug, Clone, Default)]
 struct Interped {
@@ -1393,7 +1426,7 @@ impl Builder<'_, '_> {
                 };
                 let name = after.get(..end).unwrap_or("").to_string();
                 match self.lookup(&name, path, cfg, unit_start, extra, &mut out) {
-                    Some(v) => {
+                    Some((v, _)) => {
                         next.push_str(&v);
                         changed = true;
                     }
@@ -1422,6 +1455,12 @@ impl Builder<'_, '_> {
         out
     }
 
+    /// `maven.config` as it applies to a unit that starts at `start`.
+    fn config_of(&self, start: PomRef) -> Option<&MavenConfig> {
+        let p = self.c.pom(start)?;
+        self.c.snap(start.0)?.config_for(&p.path)
+    }
+
     fn lookup(
         &self,
         name: &str,
@@ -1430,7 +1469,7 @@ impl Builder<'_, '_> {
         unit_start: PomRef,
         extra: &[(String, String, u32)],
         out: &mut Interped,
-    ) -> Option<String> {
+    ) -> Option<(String, Hit)> {
         let start_snap = self.c.snap(unit_start.0)?;
         // User properties (`-D` in maven.config) beat the model.
         if let Some(c) = cfg {
@@ -1440,7 +1479,7 @@ impl Builder<'_, '_> {
                     Cite::new(&start_snap.snapshot, &c.path, Some(*line), &c.blob_oid),
                     format!("{name}={v}"),
                 ));
-                return Some(v.clone());
+                return Some((v.clone(), Hit::Start));
             }
         }
         // Built-ins of the unit's start POM.
@@ -1475,7 +1514,7 @@ impl Builder<'_, '_> {
                     Cite::new(&start_snap.snapshot, &me.path, Some(pr.line), &me.blob_oid),
                     format!("{name}={v}"),
                 ));
-                return Some(v);
+                return Some((v, Hit::Start));
             }
         }
         if matches!(bare, "groupId" | "artifactId" | "version")
@@ -1487,7 +1526,7 @@ impl Builder<'_, '_> {
                     Cite::new(&start_snap.snapshot, &me.path, Some(line), &me.blob_oid),
                     format!("{name}={v}"),
                 ));
-                return Some(v);
+                return Some((v, Hit::Start));
             }
         }
         // Profile properties of the module.
@@ -1497,10 +1536,10 @@ impl Builder<'_, '_> {
                 Cite::new(&start_snap.snapshot, &me.path, Some(*line), &me.blob_oid),
                 format!("{name}={v}"),
             ));
-            return Some(v.clone());
+            return Some((v.clone(), Hit::Profile));
         }
         // The chain, child first.
-        for link in &path.links {
+        for (i, link) in path.links.iter().enumerate() {
             if let Some(t) = link.tag {
                 out.consulted.insert(t);
             }
@@ -1512,11 +1551,43 @@ impl Builder<'_, '_> {
                     out.hops
                         .push(Hop::noted("property", c, format!("{name}={v}")));
                 }
-                return Some(v.clone());
+                return Some((v.clone(), Hit::Link(i)));
             }
         }
         if let End::Unknown(seq) = path.end {
             out.blocked = Some(seq);
+        }
+        None
+    }
+
+    /// Whether the version `s`, written in `path`, comes to a property of the
+    /// profile with `props`, and then the publishers it takes to get there:
+    /// a property between them that a corpus parent defines leads on only for
+    /// who sees that parent.
+    fn uses_profile(&self, s: &str, path: &ChainPath, props: &[Prop]) -> Option<Tags> {
+        let start = path.links.first()?.pom;
+        let cfg = self.config_of(start);
+        // By how many links it takes, the fewest first.
+        let mut texts: BTreeMap<usize, Vec<String>> = BTreeMap::from([(0, vec![s.to_string()])]);
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some((links, of)) = texts.pop_first() {
+            for name in of.iter().flat_map(|t| references(t)) {
+                if !seen.insert(name.to_string()) {
+                    continue;
+                }
+                let mut unused = Interped::default();
+                let found = self.lookup(name, path, cfg, start, props, &mut unused);
+                let (v, takes) = match found {
+                    None => continue,
+                    Some((_, Hit::Profile)) => {
+                        let first = path.links.iter().take(links);
+                        return Some(first.filter_map(|l| l.tag).collect());
+                    }
+                    Some((v, Hit::Start)) => (v, links),
+                    Some((v, Hit::Link(i))) => (v, links.max(i + 1)),
+                };
+                texts.entry(takes).or_default().push(v);
+            }
         }
         None
     }
@@ -1600,6 +1671,7 @@ impl Builder<'_, '_> {
                 hops: hops.clone(),
                 needs: needs.clone(),
                 scope: None,
+                over: None,
             })
             .collect()
     }
@@ -1622,9 +1694,10 @@ impl Builder<'_, '_> {
         // Managed (and plugin-managed) candidates by (namespace, name,
         // management variant, condition).
         type Key = (bool, String, String, Option<String>);
-        let mut managed: BTreeMap<Key, (Scope, Vec<Candidate>)> = BTreeMap::new();
+        let mut managed: BTreeMap<Key, Vec<Held>> = BTreeMap::new();
         // (fact, management variant, whether the entry states its scope)
-        let mut direct: Vec<(Fact, String, bool, Option<Way>)> = Vec::new();
+        type Declared = (Fact, String, bool, Option<Way>, Option<(u32, u32)>);
+        let mut direct: Vec<Declared> = Vec::new();
         let units = std::mem::take(&mut self.units);
         let module = self.module;
         // The module's profiles that override properties: their values
@@ -1716,21 +1789,20 @@ impl Builder<'_, '_> {
                                 let mut overrides = overrides;
                                 for c in cands
                                     .iter_mut()
-                                    .chain(overrides.iter_mut().flat_map(|(_, o)| o.iter_mut()))
+                                    .chain(overrides.iter_mut().flat_map(|(_, o, _)| o.iter_mut()))
                                 {
                                     c.scope = Some(scope);
                                 }
+                                let key = |cond| (plugin, name.clone(), variant.clone(), cond);
                                 managed
-                                    .entry((plugin, name.clone(), variant.clone(), cond.clone()))
-                                    .or_insert((scope, Vec::new()))
-                                    .1
-                                    .extend(cands);
-                                for (pc, oc) in overrides {
+                                    .entry(key(cond.clone()))
+                                    .or_default()
+                                    .extend(Held::all(cands, &Tags::new()));
+                                for (pc, oc, by) in overrides {
                                     managed
-                                        .entry((plugin, name.clone(), variant.clone(), Some(pc)))
-                                        .or_insert((scope, Vec::new()))
-                                        .1
-                                        .extend(oc);
+                                        .entry(key(Some(pc)))
+                                        .or_default()
+                                        .extend(Held::all(oc, &by));
                                 }
                             }
                         }
@@ -1823,9 +1895,15 @@ impl Builder<'_, '_> {
                                     variant.clone(),
                                     scoped,
                                     way,
+                                    None,
                                 ));
-                                for (pc, oc) in overrides {
-                                    direct.push((mk(Some(pc), oc), variant.clone(), scoped, None));
+                                for (pc, mut oc, by) in overrides {
+                                    for c in &mut oc {
+                                        c.over = Some(by.iter().copied().collect());
+                                    }
+                                    let by = by.last().copied();
+                                    let f = mk(Some(pc), oc);
+                                    direct.push((f, variant.clone(), scoped, None, by));
                                 }
                             }
                         }
@@ -1836,8 +1914,9 @@ impl Builder<'_, '_> {
         // Direct facts declared once per path: fold identical ones (same
         // name, scope, condition, line, variant), merging candidates.
         type FoldKey = (String, Scope, Option<String>, Option<u32>, bool, String);
-        let mut folded: BTreeMap<FoldKey, (Fact, bool, Vec<Way>)> = BTreeMap::new();
-        for (f, variant, scoped, way) in direct {
+        type Folded = (Fact, bool, Vec<Way>, Vec<Option<(u32, u32)>>);
+        let mut folded: BTreeMap<FoldKey, Folded> = BTreeMap::new();
+        for (f, variant, scoped, way, by) in direct {
             let plugin = f.notes.iter().any(|n| n == "plugin");
             let key = (
                 f.name.clone(),
@@ -1848,7 +1927,8 @@ impl Builder<'_, '_> {
                 variant,
             );
             match folded.get_mut(&key) {
-                Some((g, _, ways)) => {
+                Some((g, _, ways, all_by)) => {
+                    all_by.push(by);
                     for c in f.candidates {
                         if !g.candidates.contains(&c) {
                             g.candidates.push(c);
@@ -1857,12 +1937,13 @@ impl Builder<'_, '_> {
                     ways.extend(way.filter(|w| !ways.contains(w)));
                 }
                 None => {
-                    folded.insert(key, (f, scoped, way.into_iter().collect()));
+                    folded.insert(key, (f, scoped, way.into_iter().collect(), vec![by]));
                 }
             }
         }
         let mut facts: Vec<Fact> = Vec::new();
-        for ((name, _, cond, _, plugin, variant), (mut f, scoped, ways)) in folded {
+        for ((name, _, cond, _, plugin, variant), (mut f, scoped, ways, by)) in folded {
+            f.notes.extend(super::given_by(by));
             // A declared version wins for the direct dependency (management
             // applies to versionless and transitive ones). Otherwise the
             // unconditional management, plus the profile's own for a
@@ -1871,9 +1952,9 @@ impl Builder<'_, '_> {
                 facts.push(f);
                 continue;
             }
-            let mut extra: Vec<Candidate> = Vec::new();
-            let mut base: Vec<Candidate> = Vec::new();
-            for ((mp, mname, mvar, mcond), (_, cands)) in &managed {
+            let mut extra: Vec<Held> = Vec::new();
+            let mut base: Vec<Held> = Vec::new();
+            for ((mp, mname, mvar, mcond), cands) in &managed {
                 if *mp == plugin && *mname == name && *mvar == variant {
                     if mcond.is_none() {
                         base.extend(cands.iter().cloned());
@@ -1914,14 +1995,14 @@ impl Builder<'_, '_> {
         // `managed_cap` on what owned it.
         let mut n_managed = 0usize;
         let mut per_owner: HashMap<Option<(u32, u32)>, usize> = HashMap::new();
-        for ((plugin, name, variant, cond), (_, cands)) in &managed {
+        for ((plugin, name, variant, cond), cands) in &managed {
             if *plugin {
                 continue;
             }
             let owners: BTreeSet<Option<(u32, u32)>> = cands
                 .iter()
-                .filter(|c| c.slot == Slot::Build)
-                .map(|c| self.owner_of(c))
+                .filter(|h| h.c.slot == Slot::Build)
+                .map(|h| self.owner_of(&h.c))
                 .collect();
             let open: Vec<Option<(u32, u32)>> = owners
                 .iter()
@@ -1943,15 +2024,23 @@ impl Builder<'_, '_> {
                 *per_owner.entry(o).or_insert(0) += 1;
             }
             let scope = self.fact_scope(cands);
-            let mut cands = cands.clone();
-            if cond.is_some() {
+            let mut notes = Vec::new();
+            let cands = if cond.is_some() {
                 // A profile's managed entry sits on top of the unconditional
-                // management (and replaces it within the same POM).
-                if let Some((_, base)) = managed.get(&(false, name.clone(), variant.clone(), None))
-                {
-                    cands = overlay(cands, base.clone());
-                }
-            }
+                // management (and replaces it within the same POM). Only the
+                // profile's own makes it a fact.
+                notes = super::given_by(cands.iter().map(|h| {
+                    let own = (h.c.rank, h.c.tie);
+                    let deepest = h.by.last().copied().map_or(own, |by| by.max(own));
+                    let source = self.sources.get(deepest.0 as usize);
+                    let always = source.is_some_and(|s| s.local && s.under.is_none());
+                    (!always).then_some(deepest)
+                }));
+                let base = managed.get(&(false, name.clone(), variant.clone(), None));
+                overlay(cands.clone(), base.cloned().unwrap_or_default())
+            } else {
+                cands.iter().map(|h| h.c.clone()).collect()
+            };
             facts.push(Fact {
                 ecosystem: Ecosystem::Maven,
                 name: name.clone(),
@@ -1962,7 +2051,7 @@ impl Builder<'_, '_> {
                 combine: Combine::First,
                 declared_at: None,
                 candidates: cands,
-                notes: Vec::new(),
+                notes,
             });
         }
         for f in &mut facts {
@@ -2027,22 +2116,22 @@ impl Builder<'_, '_> {
     }
 
     /// A managed fact's stored scope, from content every principal sees:
-    /// the first local entry, whatever its version needs, else `compile`. The
-    /// caller is shown the selected candidate's own scope, and this one where
-    /// the answer has none.
-    fn fact_scope(&self, cands: &[Candidate]) -> Scope {
+    /// the first local entry, else `compile`. The caller is shown the
+    /// selected candidate's own scope.
+    fn fact_scope(&self, cands: &[Held]) -> Scope {
         cands
             .iter()
-            .filter(|c| {
-                c.slot == Slot::Build
-                    && c.tie == 0
+            .filter(|h| {
+                h.c.slot == Slot::Build
+                    && h.c.tie == 0
+                    && h.by.is_empty()
                     && self
                         .sources
-                        .get(c.rank as usize)
+                        .get(h.c.rank as usize)
                         .is_some_and(|s| s.local && s.under.is_none())
             })
-            .min_by_key(|c| c.rank)
-            .and_then(|c| c.scope)
+            .min_by_key(|h| h.c.rank)
+            .and_then(|h| h.c.scope)
             .unwrap_or(Scope::Compile)
     }
 
@@ -2051,6 +2140,10 @@ impl Builder<'_, '_> {
     /// that profile's candidates (`profile:<id>`). When such a profile may
     /// be active without `-P` the default value is not the build's:
     /// `profile_dependent <id>`.
+    ///
+    /// Two equal values are no change only when no corpus parent has a part
+    /// in them beyond those the entry is read from: for who does not see that
+    /// parent they are not equal, and the rest must not depend on that.
     #[allow(clippy::too_many_arguments)]
     fn version_cands(
         &self,
@@ -2065,22 +2158,34 @@ impl Builder<'_, '_> {
         hops: Vec<Hop>,
         own: &[(u32, u32)],
         profs: &[(String, Vec<Prop>, bool)],
-    ) -> (Vec<Candidate>, Vec<(String, Vec<Candidate>)>) {
+    ) -> (Vec<Candidate>, Vec<Override>) {
         let vi = self.interp_in(v, path, d, unit, extra);
         let mut base = self.candidate(rank, tie, source, &vi, hops.clone(), own);
         let mut overrides = Vec::new();
         let mut dependent: Option<&str> = None;
         if v.contains("${") {
+            let mut near: Tags = own.iter().copied().collect();
+            near.extend(path.links.iter().take(d + 1).filter_map(|l| l.tag));
+            let settled = |x: &Interped| x.blocked.is_none() && x.consulted.is_subset(&near);
             for (id, props, auto) in profs {
+                let Some(by) = self.uses_profile(v, path, props) else {
+                    continue;
+                };
                 let pv = self.interp_in(v, path, d, unit, props);
-                if pv.value == vi.value && pv.missing == vi.missing {
+                let same = pv.value == vi.value && pv.missing == vi.missing;
+                if same && settled(&vi) && settled(&pv) {
                     continue;
                 }
                 overrides.push((
                     format!("profile:{id}"),
                     self.candidate(rank, tie, source, &pv, hops.clone(), own),
+                    by.difference(&own.iter().copied().collect())
+                        .copied()
+                        .collect(),
                 ));
-                if *auto && dependent.is_none() {
+                let further = |t: &(u32, u32)| !near.contains(t) && !vi.consulted.contains(t);
+                let same = same && !pv.consulted.iter().any(further);
+                if *auto && !same && dependent.is_none() {
                     dependent = Some(id);
                 }
             }
@@ -2179,16 +2284,32 @@ impl Way {
 
 /// `top` over `base`: a base candidate from a source (`rank`, `tie`) that
 /// `top` already supplies is replaced (a profile entry replaces the same
-/// key of its own POM).
-fn overlay(top: Vec<Candidate>, base: Vec<Candidate>) -> Vec<Candidate> {
-    let mut out = top;
-    let have: HashSet<(Slot, u32, u32)> = out.iter().map(|c| (c.slot, c.rank, c.tie)).collect();
-    for c in base {
+/// key of its own POM). Where parents lead to what `top` has, that depends on
+/// who asks, so both are kept ([`Candidate::over`]).
+fn overlay(top: Vec<Held>, base: Vec<Held>) -> Vec<Candidate> {
+    let mut have: HashSet<(Slot, u32, u32)> = HashSet::new();
+    let mut out: Vec<Candidate> = Vec::new();
+    for Held { mut c, by } in top {
+        if by.is_empty() {
+            have.insert((c.slot, c.rank, c.tie));
+        }
+        c.over = Some(by.into_iter().collect());
+        out.push(c);
+    }
+    for Held { c, .. } in base {
         if !have.contains(&(c.slot, c.rank, c.tie)) && !out.contains(&c) {
             out.push(c);
         }
     }
     out
+}
+
+/// The names in the `${name}`s of `s`.
+fn references(s: &str) -> impl Iterator<Item = &str> {
+    s.split("${")
+        .skip(1)
+        .filter_map(|x| x.split_once('}'))
+        .map(|(name, _)| name)
 }
 
 fn under_of(u: &[(u32, u32)]) -> Option<(u32, u32)> {
@@ -2213,6 +2334,7 @@ fn unresolved_name(rank: u32, tie: u32, hops: Vec<Hop>) -> Vec<Candidate> {
             hops: hops.clone(),
             needs: Vec::new(),
             scope: None,
+            over: None,
         })
         .collect()
 }

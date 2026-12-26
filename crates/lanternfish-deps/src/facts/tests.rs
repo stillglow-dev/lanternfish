@@ -206,6 +206,7 @@ fn cand(rank: u32, tie: u32, v: &str, kind: ValueKind) -> Candidate {
         )],
         needs: Vec::new(),
         scope: None,
+        over: None,
     }
 }
 

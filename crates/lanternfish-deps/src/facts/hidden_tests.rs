@@ -371,6 +371,138 @@ fn a_cap_is_told_to_who_sees_what_names_it() {
     }
 }
 
+// ------------------------------------------------------------ profiles
+
+fn profile(rest: &str) -> String {
+    format!("<profiles><profile><id>X</id>{rest}</profile></profiles>\n")
+}
+
+fn property(name: &str, v: &str) -> String {
+    format!("<properties><{name}>{v}</{name}></properties>\n")
+}
+
+/// `app` with this in it and `g:p:1` as its parent, and the repositories that
+/// publish that: for who does not see `hidden`, and for all.
+fn with_parents(app: &str, parents: &[(&str, &str)]) -> (Told, Told) {
+    let app = pom_at("app", Some(("p", "")), app);
+    let texts: Vec<(&str, String)> = parents
+        .iter()
+        .map(|(repo, body)| (*repo, pom_at("p", None, body)))
+        .collect();
+    let mut spec: Vec<Spec<'_>> = vec![("app", MAIN, vec![("pom.xml", app.as_str())])];
+    for (repo, text) in &texts {
+        spec.push((*repo, MAIN, vec![("pom.xml", text.as_str())]));
+    }
+    let some = both(&spec, &|r, _| r == "hidden", "profiles");
+    (some, both(&spec, &|_, _| false, "nothing"))
+}
+
+/// What a profile changes is a fact of its own: that it changes something can
+/// rest on a hidden parent, and so can that it does not.
+#[test]
+fn a_hidden_parent_does_not_change_the_facts_of_a_profile() {
+    let under = |t: &Told| t.facts.iter().any(|f| f.contains("profile:X"));
+    let uses = entry("a", "<version>${v}</version>");
+    // The hidden parent gives the property the value of the profile.
+    let app = listing(&uses) + &profile(&property("v", "1"));
+    let (some, _) = with_parents(&app, &[("hidden", &property("v", "1"))]);
+    assert!(under(&some), "{some:#?}");
+    // So for what the module manages.
+    let app = managed(&uses) + &profile(&property("v", "1"));
+    let (some, _) = with_parents(&app, &[("hidden", &property("v", "1"))]);
+    assert!(under(&some), "{some:#?}");
+    // It leads from the version to the property of the profile.
+    let app = listing(&uses) + &profile(&property("w", "2"));
+    let leads = property("v", "${w}");
+    let (some, all) = with_parents(&app, &[("hidden", &leads)]);
+    assert!(!under(&some), "{some:#?}");
+    assert!(under(&all), "{all:#?}");
+    // It manages the module's own name through the property.
+    let app = managed(&entry("a", "<version>7</version>")) + &profile(&property("v", "2"));
+    let secret = property("v", "1") + &managed(&uses);
+    let (some, all) = with_parents(&app, &[("hidden", &secret)]);
+    assert!(!under(&some), "{some:#?}");
+    assert!(under(&all), "{all:#?}");
+    // How the fact is known to be there is not told.
+    assert!(
+        !all.facts.iter().any(|f| f.contains("given_by")),
+        "{all:#?}"
+    );
+}
+
+/// The value under a profile rests on a parent that the default value does
+/// not need, and comes to the same with it.
+#[test]
+fn a_value_that_depends_on_a_profile_does_not_tell_of_a_hidden_parent() {
+    let auto = "<activation><activeByDefault>true</activeByDefault></activation>";
+    let app = property("v", "1")
+        + &listing(&entry("a", "<version>${v}</version>"))
+        + &profile(&(auto.to_string() + &property("v", "${w}")));
+    let (some, _) = with_parents(&app, &[("hidden", &property("w", "1"))]);
+    let says = |f: &String| f.contains("profile_dependent X");
+    assert!(some.facts.iter().any(says), "{some:#?}");
+}
+
+/// One parent leads to the profile's property, another one has a value of its
+/// own: under the profile that value is still there.
+#[test]
+fn a_profile_replaces_only_what_it_changes() {
+    let app = managed(&entry("a", "<version>${v}</version>")) + &profile(&property("w", "2"));
+    let (one, two) = (property("v", "${w}"), property("v", "2"));
+    let (some, _) = with_parents(&app, &[("seen-1", &one), ("seen-2", &two)]);
+    let of = |f: &&String| f.contains("profile:X");
+    let under: Vec<&String> = some.facts.iter().filter(of).collect();
+    assert!(!under.is_empty(), "{some:#?}");
+    assert!(
+        under.iter().all(|f| f.contains("\"value\":\"2\"")),
+        "{under:#?}"
+    );
+}
+
+/// The profile gives a package a version itself, and a parent leads another
+/// entry of the package to a property of the profile: that entry is under the
+/// profile only for who sees the parent.
+#[test]
+fn what_a_profile_gives_stands_without_what_a_hidden_parent_leads_to() {
+    let version = |v: &str| format!("<version>{v}</version>");
+    let test = |v: &str| version(v) + "<scope>test</scope>";
+    let sets = "<properties><w>2</w></properties>";
+    let own = |v: &str| profile(&(sets.to_string() + &managed(&entry("a", &version(v)))));
+    let led = entry("a", &test("${v}"));
+    let uses = listing(&entry("a", ""));
+    for (app, value) in [
+        (managed(&led) + &own("7"), "7"),
+        (managed(&led) + &uses + &own("7"), "7"),
+        (managed(&led) + &own("${w}"), "2"),
+        // Another entry leads there by itself.
+        (
+            managed(&(led.clone() + &entry("a", &version("${w}")))) + &profile(sets),
+            "2",
+        ),
+        (
+            managed(&(entry("a", &version("${w}")) + &led)) + &profile(sets),
+            "2",
+        ),
+    ] {
+        let leads = property("v", "${w}");
+        let (some, _) = with_parents(&app, &[("hidden", &leads)]);
+        let under: Vec<&String> = some
+            .facts
+            .iter()
+            .filter(|f| f.contains("Managed") && f.contains("profile:X"))
+            .collect();
+        assert!(!under.is_empty(), "{app}: {some:#?}");
+        let value = format!("\"value\":\"{value}\"");
+        assert!(
+            under.iter().all(|f| f.contains(&value)),
+            "{app}: {under:#?}"
+        );
+        // Another one that is seen leads nowhere.
+        with_parents(&app, &[("hidden", &leads), ("seen", &property("v", "3"))]);
+        with_parents(&app, &[("hidden", &property("v", "3")), ("seen", &leads)]);
+    }
+}
+
 /// Two parents that the caller sees name each other, and another publisher of
 /// the first is hidden or not there: the facts are the same.
 #[test]
@@ -396,4 +528,41 @@ fn a_cycle_beside_a_hidden_publisher_does_not_change_the_facts() {
         all.reasons.contains(&"parent_cycle".to_string()),
         "{all:#?}"
     );
+}
+
+/// A profile and a parent that is not seen give the same property: the answer is
+/// the one without that parent, whatever value it has.
+#[test]
+fn a_profile_is_answered_alike_whatever_a_parent_not_seen_has() {
+    let profile = |v: &str| {
+        format!(
+            "<profiles><profile><id>x</id><properties><v>{v}</v></properties></profile></profiles>"
+        )
+    };
+    let uses = [
+        managed(&entry("a", "<version>${v}</version>")),
+        "<dependencies><dependency><groupId>x</groupId><artifactId>a</artifactId><version>${v}</version></dependency></dependencies>".to_string(),
+        "<build><plugins><plugin><groupId>x</groupId><artifactId>a</artifactId><version>${v}</version></plugin></plugins></build>".to_string(),
+    ];
+    for (n, uses) in uses.iter().enumerate() {
+        for own in ["1", "2"] {
+            let app = pom_at("app", Some(("p", "")), &format!("{uses}{}", profile(own)));
+            let answers = ["1", "2", "3"].map(|v| {
+                let p = format!("<properties><v>{v}</v></properties>");
+                let p = pom_at("p", None, &p);
+                let spec: Vec<Spec<'_>> = vec![
+                    ("app", MAIN, vec![("pom.xml", app.as_str())]),
+                    ("p", MAIN, vec![("pom.xml", p.as_str())]),
+                ];
+                both(
+                    &spec,
+                    &|r, _| r == "p",
+                    &format!("{n}, profile {own}, parent {v}"),
+                )
+            });
+            assert_eq!(answers[0], answers[1], "{n}, profile {own}");
+            assert_eq!(answers[0], answers[2], "{n}, profile {own}");
+            assert!(answers[0].has("x:a "), "{n}: {:#?}", answers[0]);
+        }
+    }
 }

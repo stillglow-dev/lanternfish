@@ -636,6 +636,7 @@ impl GradleSnapshot {
                     hops,
                     needs: Vec::new(),
                     scope: None,
+                    over: None,
                 };
                 if let Some(val) = &v.value {
                     self_versions
@@ -720,6 +721,7 @@ impl GradleSnapshot {
                                 hops,
                                 needs: Vec::new(),
                                 scope: None,
+                                over: None,
                             });
                     }
                 }
@@ -812,6 +814,7 @@ impl GradleSnapshot {
                                     hops,
                                     needs: Vec::new(),
                                     scope: None,
+                                    over: None,
                                 });
                         }
                         // The BOM's own corpus parents / imports are unknown
@@ -888,6 +891,7 @@ impl GradleSnapshot {
                     hops,
                     needs: Vec::new(),
                     scope: None,
+                    over: None,
                 }
             };
             let unresolved = |reason: String, hops: Vec<Hop>| Candidate {
@@ -901,6 +905,7 @@ impl GradleSnapshot {
                 hops,
                 needs: Vec::new(),
                 scope: None,
+                over: None,
             };
             for name in &kdefault {
                 let x = name
@@ -1114,6 +1119,7 @@ impl GradleSnapshot {
                         hops: vec![Hop::noted("lock", lock_cite(ll), ll.confs.join(","))],
                         needs: Vec::new(),
                         scope: None,
+                        over: None,
                     });
                 }
             }
@@ -1143,6 +1149,7 @@ impl GradleSnapshot {
                             }],
                             needs: Vec::new(),
                             scope: None,
+                            over: None,
                         });
                         cands.append(&mut both);
                     }
