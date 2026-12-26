@@ -516,10 +516,12 @@ pub(crate) fn compare_revisions_paged(
         cancel,
         &|r| r,
         &PageHead::default(),
-        fits.as_ref()
-            .map(|f| f as &dyn Fn(&Envelope<CompareOut>) -> bool),
+        fits.as_ref().map(|f| f as PageFits<'_>),
     )
 }
+
+/// Does the text of this page fit?
+pub(crate) type PageFits<'a> = &'a dyn Fn(&Envelope<CompareOut>) -> bool;
 
 /// Why the budget left out a row's patch.
 #[derive(Clone, Copy)]
@@ -548,8 +550,8 @@ pub(crate) struct PageHead {
 /// revisions (a commit the history walker proved usable and its first
 /// parent, or the empty tree for a root). `wrap` makes the stored resume
 /// record from this page's own (the identity for `compare_revisions`).
-/// `fits`, where the page is shown as text: does the text of this page
-/// fit? Trailing rows are left to the next page until it does.
+/// `fits`, where the page is shown as text: trailing rows are left to the
+/// next page until its text does.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn page(
     core: &Core,
@@ -563,7 +565,7 @@ pub(crate) fn page(
     cancel: &CancelToken,
     wrap: &dyn Fn(String) -> String,
     beside: &PageHead,
-    fits: Option<&dyn Fn(&Envelope<CompareOut>) -> bool>,
+    fits: Option<PageFits<'_>>,
 ) -> Result<Envelope<CompareOut>, ToolError> {
     let glob = a.path_glob.as_deref().map(canon::path_glob).transpose()?;
     let k = a.k.unwrap_or(COMPARE_DEFAULT_K);

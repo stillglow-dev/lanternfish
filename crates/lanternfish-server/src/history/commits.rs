@@ -1029,7 +1029,7 @@ pub fn read_commit(
             cancel,
             &wrap,
             head,
-            fit_text.then_some(&fits as &dyn Fn(&Envelope<compare::CompareOut>) -> bool),
+            fit_text.then_some(&fits as compare::PageFits<'_>),
         )
     };
     let full = head(&message);
