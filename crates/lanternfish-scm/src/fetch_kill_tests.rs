@@ -3,7 +3,8 @@
 //! No test here depends on the moment of a kill. Git is stopped with its
 //! ref locks taken and not yet renamed: the `reference-transaction` hook
 //! runs at exactly that point ("prepared"), and [`Stop`] installs one that
-//! sleeps there. The hook is a member of git's process group, as every
+//! sleeps there, or where the refs are in place and every lock is gone
+//! ("committed"). The hook is a member of git's process group, as every
 //! helper is.
 //!
 //! Whether a killed git's ref locks go depends on its version: from 2.54 on
@@ -115,6 +116,9 @@ impl Stop {
     pub(crate) const OVER_CAP: &str =
         r#"head -c 4194304 /dev/zero >"$M/objects/pack/tmp_idx_Hook01""#;
 
+    /// Git's own commands come first on a hook's `PATH`.
+    const LIST_REFS: &str = r#"git --git-dir="$M" for-each-ref --format='%(refname)' >"$H/refs""#;
+
     /// Starts a helper that a kill of git's process group does not reach: it
     /// has a session of its own before the script goes on. It ends with the
     /// test's directory, or after a minute.
@@ -133,8 +137,8 @@ impl Stop {
                  L=\"$M/refs/heads/main\"\n\
                  [ ! -d \"$M/reftable\" ] || L=\"$M/reftable/tables.list\"\n\
                  [ \"$1\" = aborted ] && [ -e \"$H/aborted\" ] && . \"$H/aborted\"\n\
-                 [ \"$1\" = prepared ] && [ -e \"$H/armed\" ] || exit 0\n\
-                 mv \"$H/armed\" \"$H/run\"\n: >\"$H/reached\"\n\
+                 [ -e \"$H/armed-$1\" ] || exit 0\n\
+                 mv \"$H/armed-$1\" \"$H/run\"\n: >\"$H/reached\"\n\
                  find \"$M\" -name '*~pid.lock' -exec grep -qx \"pid $PPID\" {{}} \\; -print | grep -q . && : >\"$H/named\"\n\
                  . \"$H/run\"\nexec sleep 60\n",
                 dir.display(),
@@ -160,11 +164,35 @@ impl Stop {
     /// script it writes to `$H/aborted` runs when git has given the
     /// transaction up and let its locks go.
     pub(crate) fn arm(&self, script: &str) {
-        for old in ["reached", "named"] {
+        self.arm_at("prepared", script);
+    }
+
+    /// The same, but the transaction stops when it is through: the refs are
+    /// in place and git holds no lock, whatever its version.
+    pub(crate) fn arm_after_the_refs(&self, script: &str) {
+        self.arm_at("committed", &format!("{}\n{script}", Self::LIST_REFS));
+    }
+
+    fn arm_at(&self, state: &str, script: &str) {
+        for old in [
+            "reached",
+            "named",
+            "refs",
+            "armed-prepared",
+            "armed-committed",
+        ] {
             let _ = std::fs::remove_file(self.dir.join(old));
         }
+        let armed = self.dir.join(format!("armed-{state}"));
         std::fs::write(self.dir.join("armed.new"), format!("{script}\n")).unwrap();
-        std::fs::rename(self.dir.join("armed.new"), self.dir.join("armed")).unwrap();
+        std::fs::rename(self.dir.join("armed.new"), armed).unwrap();
+    }
+
+    /// The refs the mirror had when git was stopped behind them
+    /// ([`Stop::arm_after_the_refs`]).
+    pub(crate) fn refs(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(self.dir.join("refs")).unwrap();
+        text.lines().map(str::to_owned).collect()
     }
 
     /// Git was stopped with its locks taken since the last [`Stop::arm`].
