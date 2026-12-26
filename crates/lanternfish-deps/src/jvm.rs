@@ -17,11 +17,13 @@
 
 pub(crate) mod gradle;
 pub(crate) mod gradle_forms;
+mod gradle_guards;
 mod gradle_layout;
 mod gradle_published;
 pub(crate) mod gradle_receivers;
 pub(crate) mod gradle_rules;
 pub(crate) mod gradle_scripts;
+mod gradle_tree;
 mod gradle_unroll;
 mod maven;
 pub(crate) mod toml;
@@ -411,5 +413,7 @@ pub(crate) fn join(dir: &str, rel: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
+mod settings_tests;
 #[cfg(test)]
 mod tests;

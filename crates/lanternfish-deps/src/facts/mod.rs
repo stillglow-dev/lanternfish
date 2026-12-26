@@ -83,10 +83,13 @@ use crate::version::{Scheme, Version};
 /// without a script count beside those with one. 70: loops and functions of
 /// settings are followed, a project beside its settings or with some of its own
 /// goes by the build that includes it, one of two builds by both, and a row that
-/// rests on a project that is not known is open. Bump it
+/// rests on a project that is not known is open. 72: settings are run by a
+/// closed list of forms, and what is not on it leaves open what it can change;
+/// lists of projects, conditions in one another, and what leaves a block early
+/// say which projects a row or a rule is for. Bump it
 /// with every change of these rules: only facts of the same version are
 /// served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "70";
+pub const RESOLVER_VERSION: &str = "72";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

@@ -1,6 +1,8 @@
 //! Fixture tests for the JVM parser group: small inline repos, one per
 //! construct family, plus robustness checks and an ignored T0 run.
 
+mod blocks;
+
 use super::*;
 use crate::model::{BuildSystem, Confidence, ModuleRole, SnapshotId};
 
@@ -2223,9 +2225,9 @@ fun local() { val shadow = "nope" }
     assert_eq!(on("build.gradle.kts", "junit:junit"), 0);
     assert_eq!(on("build.gradle.kts", "org.all:everywhere"), 1);
     assert_eq!(on("build.gradle.kts", "org.root:own"), 1);
-    // An opaque `configure(...)` target keeps the row on the root.
+    // An opaque `configure(...)` target can be any of them.
     assert_eq!(on("build.gradle.kts", "org.opaque:target"), 1);
-    assert_eq!(on("kx-io/build.gradle.kts", "org.opaque:target"), 0);
+    assert_eq!(on("kx-io/build.gradle.kts", "org.opaque:target"), 1);
     // One that names its projects puts the row on them.
     for (m, want) in [("kx-core/", 1), ("kx-io/", 1), ("kx-bom/", 0), ("", 0)] {
         let manifest = format!("{m}build.gradle.kts");
@@ -3957,7 +3959,8 @@ fn a_block_for_other_projects_reaches_those_it_names() {
             "configure(subprojects.filter { it.name != \"app\" || y })",
             Some(MAYBE),
         ),
-        ("configure(subprojects - project(\":app\"))", Some(MAYBE)),
+        ("configure(subprojects - project(\":app\"))", None),
+        ("configure(subprojects - project(y))", Some(MAYBE)),
         ("configure(javaProjects)", Some(MAYBE)),
         // The closure of `each` leaves the names in it to the script.
         ("subprojects.each", None),
@@ -5142,7 +5145,7 @@ fn a_rule_counts_for_the_projects_that_it_is_called_on() {
         ),
         (
             format!("configure(subprojects - project(':lib')) {{ {rule} }}"),
-            MAYBE,
+            YES,
             NO,
         ),
         (
@@ -8012,7 +8015,7 @@ fn a_dependency_goes_to_the_project_of_the_name() {
         "modules/my-core/build.gradle",
     ];
     assert_eq!(rows(open, &block), all);
-    // A folder that looks like that of the project is taken for it.
+    // A folder that looks like that of the project need not be it.
     let files = [
         (
             "settings.gradle",
@@ -8025,7 +8028,8 @@ fn a_dependency_goes_to_the_project_of_the_name() {
         ("core/build.gradle", ""),
         ("lib/build.gradle", ""),
     ];
-    assert_eq!(modules_with(&files, "g:c"), ["core/build.gradle"]);
+    let both = ["core/build.gradle", "lib/build.gradle"];
+    assert_eq!(modules_with(&files, "g:c"), both);
     // By its path too, and where it stands its version is not known.
     let block = format!("project(':core') {{ {dep} }}");
     assert_eq!(rows(open, &block), all);
@@ -8694,8 +8698,12 @@ fn a_row_that_may_be_of_another_project_is_marked() {
     // Neither has a name of the script anything to do with the project.
     let own = format!("def file = y\nsubprojects {{ if (file) {{ {dep} }} }}\n");
     assert_eq!(rows(settings, &own), all);
-    let own = "subprojects { p -> y.each { file -> if (z(p, file)) { p.dependencies { api 'g:c:1' } } } }\n";
+    let own =
+        "subprojects { p -> y.each { file -> if (z(file)) { p.dependencies { api 'g:c:1' } } } }\n";
     assert_eq!(rows(settings, own), all);
+    // What gets the project can go by it.
+    let own = "subprojects { p -> y.each { file -> if (z(p, file)) { p.dependencies { api 'g:c:1' } } } }\n";
+    assert_eq!(rows(settings, own), each);
     // Each block is looked at for itself.
     let next = format!(
         "subprojects {{ if (file('x').exists()) {{ dependencies {{ api 'g:b:1' }} }}\n {dep} }}\n"
@@ -8707,10 +8715,18 @@ fn a_row_that_may_be_of_another_project_is_marked() {
     let some =
         format!("configure(subprojects.findAll {{ it.file('src').exists() }}) {{ {dep} }}\n");
     assert_eq!(rows(settings, &some), each);
-    // Of a list that is not read it is not known whether it has any of them, but
+    // Of a list that is not read it is not known which of them it has, but
     // where there is only one project.
     let list = format!("configure(y) {{ {dep} }}\n");
-    assert_eq!(rows(settings, &list), ["build.gradle?"]);
+    assert_eq!(
+        rows(settings, &list),
+        [
+            "build.gradle?",
+            "mods/x-a/build.gradle?",
+            "mods/x-b/build.gradle?",
+            "x-bom/build.gradle?"
+        ]
+    );
     assert_eq!(rows_of_c(&[("build.gradle", &list)]), ["build.gradle"]);
     // Of a project that is not found.
     let lost = format!("project(':z') {{ {dep} }}\n");

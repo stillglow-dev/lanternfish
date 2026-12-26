@@ -100,11 +100,15 @@ pub(super) fn chain_start(toks: &[Tok], m: &[usize], end: usize) -> (usize, bool
         };
         // The brackets of a call and of its closure.
         while is(k, ')') || is(k, ']') || is(k, '}') {
-            let start = m.get(k).copied().filter(|o| *o != NO_MATCH && *o > 0);
+            let start = m.get(k).copied().filter(|o| *o != NO_MATCH);
             let Some(start) = start else {
                 return (at, safe);
             };
             at = start;
+            // `["a"].each {` is all that there is before it.
+            if start == 0 {
+                return (at, safe);
+            }
             // On a line of its own a bracket that is no block starts something
             // new.
             let line = toks.get(start).map_or(0, |t| t.line);

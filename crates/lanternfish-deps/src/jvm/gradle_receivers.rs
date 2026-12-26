@@ -15,9 +15,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use super::gradle::{Kind, NO_MATCH, Tok, logical_end, split_commas, stmt_start};
+use super::gradle::{Kind, NO_MATCH, Tok, lex, logical_end, split_commas, stmt_start};
 use super::gradle_forms::runs_once;
+use super::gradle_guards::{Branches, Guard, Mark};
 use super::gradle_scripts::{before_types, chain_start, is_kept};
 
 /// Which projects of the build a statement is for.
@@ -30,7 +32,7 @@ pub(super) struct Spread {
     /// Counted from the root project, whichever script it is in.
     pub of_root: bool,
     /// What each of them has to meet.
-    pub only: Vec<Pred>,
+    pub only: Vec<Rc<Pred>>,
     /// It may leave out others too.
     pub partly: bool,
     /// It may be for the project of the script instead.
@@ -90,11 +92,24 @@ pub(super) enum Pred {
     NameStarts(String),
     NameEnds(String),
     NameHas(String),
-    Not(Box<Pred>),
-    All(Vec<Pred>),
+    Not(Rc<Pred>),
+    All(Rc<Vec<Pred>>),
     One(Vec<Pred>),
+    /// It is looked first if a project is there: `if (findProject(":x"))`.
+    IfThere,
     /// More than is read.
     Unknown,
+}
+
+impl Pred {
+    /// Whether [`Pred::IfThere`] is one of what has to hold.
+    pub(super) fn looks_first(&self) -> bool {
+        match self {
+            Pred::IfThere => true,
+            Pred::All(all) => all.iter().any(Pred::looks_first),
+            _ => false,
+        }
+    }
 }
 
 /// A text, or the constant that has it.
@@ -198,7 +213,7 @@ pub(super) enum Thing {
 
 /// What names without a receiver are read from in a block.
 #[derive(Debug, Clone)]
-enum Names {
+pub(super) enum Names {
     /// What they are around the block.
     Around,
     /// This, and for what it does not have, what is around.
@@ -240,22 +255,31 @@ pub(super) struct Meaning {
     /// Where the block opens.
     pub open: usize,
     /// The name of what it is called on: `all` of `configurations.all {`.
-    name: String,
-    names: Names,
+    pub name: String,
+    pub names: Names,
     /// What `it` is, where the closure has no parameters.
-    it: Option<Thing>,
+    pub it: Option<Thing>,
     /// The parameters of the closure or the function.
-    named: Vec<(String, Thing)>,
+    pub named: Vec<(String, Thing)>,
     /// A closure or a function, and no block of a statement.
-    closure: bool,
+    pub closure: bool,
+    /// The body of a function, or a closure that is only kept.
+    pub function: bool,
     /// The body of a class.
     class: bool,
     /// It surely runs, once for each of what it is run on.
     pub once: bool,
     /// It is the closure of a rule, which is read as a whole, or in one.
-    rule: bool,
+    pub rule: bool,
     /// What the project of the script has to meet for it to run.
-    given: Option<Pred>,
+    pub given: Option<Pred>,
+    /// What decides if it is run, where that is a condition.
+    pub guard: Option<Guard>,
+    /// What holds in it from one token to another.
+    pub marks: Vec<Mark>,
+    /// The name of the project that it is called on, where that is one:
+    /// `p.dependencies {`.
+    pub on: Option<String>,
 }
 
 /// Closures of rules.
@@ -268,6 +292,26 @@ const RULES: &[&str] = &[
 ];
 
 impl Meaning {
+    /// What is no block, and means what is around it.
+    pub(super) fn mark(at: usize) -> Meaning {
+        Meaning {
+            open: at,
+            name: String::new(),
+            names: Names::Around,
+            it: None,
+            named: Vec::new(),
+            closure: false,
+            function: false,
+            class: false,
+            once: true,
+            rule: false,
+            given: None,
+            guard: None,
+            marks: Vec::new(),
+            on: None,
+        }
+    }
+
     fn receiver(&self) -> Option<&Thing> {
         match &self.names {
             Names::Around => None,
@@ -279,6 +323,9 @@ impl Meaning {
 /// Longest chain that is read, in tokens, and how deep one goes into another.
 const MAX_CHAIN: usize = 256;
 const MAX_DEPTH: usize = 6;
+
+/// Most projects that one block is kept for by their paths.
+const MAX_PATHS: usize = 256;
 
 /// Most configurations that one rule is kept for by their names.
 const MAX_NAMES: usize = 8;
@@ -648,9 +695,11 @@ fn property_of(getter: &str) -> Option<String> {
 }
 
 pub(super) struct Reader<'t> {
-    toks: &'t [Tok],
-    m: &'t [usize],
-    kotlin: bool,
+    pub toks: &'t [Tok],
+    pub m: &'t [usize],
+    pub kotlin: bool,
+    /// The same of `ext.x = ...` and of what is set in `ext { ... }`.
+    extra: HashMap<&'t str, Option<(usize, usize)>>,
     /// Variables with one value: where that starts, and where it ends.
     named: HashMap<&'t str, Option<(usize, usize)>>,
     /// Where the script first declares each, with any value or none, by the
@@ -670,11 +719,17 @@ pub(super) struct Reader<'t> {
     /// The bodies of `fun Project.pin() = ...`, and what is `this` in them.
     bodies: Vec<Body>,
     /// The token that is read.
-    at: Cell<usize>,
+    pub at: Cell<usize>,
     /// The open blocks, outermost first.
     pub open: Vec<Meaning>,
+    /// What holds in the script itself from one token to another.
+    pub marks: Vec<Mark>,
+    /// The conditions of what is to come.
+    pub branches: Branches,
     /// How many of them count, while the value of a variable is read.
     within: Cell<Option<usize>>,
+    /// Only so many of the open blocks count for the time being.
+    pub(super) upto: Cell<Option<usize>>,
     /// What the variables stand for that were read.
     values: RefCell<HashMap<String, Thing>>,
 }
@@ -699,6 +754,7 @@ impl<'t> Reader<'t> {
     pub(super) fn new(toks: &'t [Tok], m: &'t [usize], kotlin: bool) -> Reader<'t> {
         let mut named: HashMap<&str, Option<(usize, usize)>> = HashMap::new();
         let mut longer: HashSet<&str> = HashSet::new();
+        let mut extra: HashMap<&str, Option<(usize, usize)>> = HashMap::new();
         let mut declared: HashMap<&str, HashMap<Option<usize>, usize>> = HashMap::new();
         // The open brackets, blocks among them.
         let mut open: Vec<usize> = Vec::new();
@@ -710,6 +766,14 @@ impl<'t> Reader<'t> {
                 open.push(i);
             } else if (t.is_p('}') || t.is_p(')')) && m.get(i).is_some_and(|o| *o != NO_MATCH) {
                 open.pop();
+            }
+            if let Some((name, from)) = extra_at(toks, m, i, open.last().copied()) {
+                let near = toks.get(..from + MAX_CHAIN + 2).unwrap_or(toks);
+                let value = (from, logical_end(near, m, from, false));
+                extra
+                    .entry(name)
+                    .and_modify(|v| *v = None)
+                    .or_insert(Some(value));
             }
             if t.kind != Kind::Ident || before.is_some_and(|p| p.is_p('.')) {
                 continue;
@@ -771,6 +835,7 @@ impl<'t> Reader<'t> {
             toks,
             m,
             kotlin,
+            extra,
             named,
             declared,
             longer,
@@ -781,7 +846,10 @@ impl<'t> Reader<'t> {
             bodies: if kotlin { bodies(toks, m) } else { Vec::new() },
             at: Cell::new(0),
             open: Vec::new(),
+            marks: Vec::new(),
+            branches: Branches::default(),
             within: Cell::new(None),
+            upto: Cell::new(None),
             values: RefCell::default(),
         }
     }
@@ -792,21 +860,42 @@ impl<'t> Reader<'t> {
         self.named.get(name).filter(|_| self.within.get().is_none())
     }
 
+    /// The same of `ext`.
+    fn extra_of(&self, name: &str) -> Option<&Option<(usize, usize)>> {
+        self.extra.get(name).filter(|_| self.within.get().is_none())
+    }
+
     fn blocks(&self) -> &[Meaning] {
-        let all = self.within.get().unwrap_or(self.open.len());
+        let all = self.within.get().or(self.upto.get());
+        let all = all.unwrap_or(self.open.len());
         self.open.get(..all).unwrap_or(&self.open)
     }
 
-    fn tok(&self, k: usize) -> Option<&'t Tok> {
+    /// All that gives names a meaning at the token that is read, the innermost
+    /// first: the open blocks, and what holds in them.
+    pub(super) fn meanings(&self) -> impl Iterator<Item = &Meaning> {
+        let at = self.at.get();
+        // In the value of a variable it is that of another place.
+        let here = self.within.get().is_none();
+        let holds = move |mark: &&Mark| here && at < mark.until;
+        let of_blocks = self.blocks().iter().rev().flat_map(move |block| {
+            let marks = block.marks.iter().rev().filter(holds).map(|mark| &mark.of);
+            marks.chain([block])
+        });
+        let marks = self.marks.iter().rev().filter(holds);
+        of_blocks.chain(marks.map(|mark| &mark.of))
+    }
+
+    pub(super) fn tok(&self, k: usize) -> Option<&'t Tok> {
         self.toks.get(k)
     }
 
-    fn is(&self, k: usize, c: char) -> bool {
+    pub(super) fn is(&self, k: usize, c: char) -> bool {
         self.tok(k).is_some_and(|t| t.is_p(c))
     }
 
     /// The bracket that closes the one that opens at `k`.
-    fn close(&self, k: usize) -> Option<usize> {
+    pub(super) fn close(&self, k: usize) -> Option<usize> {
         self.m.get(k).copied().filter(|c| *c != NO_MATCH && *c > k)
     }
 
@@ -816,7 +905,11 @@ impl<'t> Reader<'t> {
     /// bracket before it is at `bracket`.
     pub(super) fn enter(&mut self, i: usize, bracket: Option<usize>) {
         self.at.set(i);
+        let guard = self.guard_at(i);
         let mut found = self.meaning(i, bracket);
+        if let Some(guard) = guard {
+            self.narrow(&guard, &mut found);
+        }
         let given = found.it.clone().unwrap_or_default();
         let (mut names, taken_apart) = self.parameters(i);
         if let Some(head) = self.lambda(i) {
@@ -848,6 +941,16 @@ impl<'t> Reader<'t> {
             };
             let things = things.into_iter().chain(std::iter::repeat(Thing::Unknown));
             found.named.extend(names.into_iter().zip(things));
+        }
+        if found.name == "for" && self.ends_early(i) {
+            // It goes by the order of the projects which of them it comes to.
+            for (_, thing) in &mut found.named {
+                if let Thing::Project(place) = thing
+                    && let Some(spread) = &mut place.spread
+                {
+                    spread.only.push(Rc::new(Pred::Unknown));
+                }
+            }
         }
         self.open.push(found);
     }
@@ -950,11 +1053,15 @@ impl<'t> Reader<'t> {
             it: None,
             named: Vec::new(),
             closure: true,
+            function: false,
             class: self.is_class(i),
             // One alone, as that of a declaration.
             once: i == 0,
             rule: self.blocks().last().is_some_and(|b| b.rule),
             given: None,
+            guard: None,
+            marks: Vec::new(),
+            on: None,
         };
         if out.rule {
             (out.names, out.it) = (Names::Of(Thing::Other), Some(Thing::Other));
@@ -972,6 +1079,7 @@ impl<'t> Reader<'t> {
         // The function that has the block for its body.
         if i > 0 && is_kept(self.toks, self.m, i) {
             self.of_a_function(last, &mut out);
+            out.function = true;
             return out;
         }
         let Some((name, args)) = self.callee(i, bracket) else {
@@ -981,6 +1089,13 @@ impl<'t> Reader<'t> {
         let text = self.tok(name).map_or("", |t| t.text.as_str());
         out.name = text.to_string();
         let (start, _) = chain_start(self.toks, self.m, name);
+        let of_the_block = |t: &&Tok| t.is_id("project") || t.is_id("this");
+        if start < name
+            && !(name == start + 2 && self.tok(start).as_ref().is_some_and(of_the_block))
+        {
+            let one = self.tok(start).filter(|_| name == start + 2);
+            out.on = Some(one.map_or_else(String::new, |t| t.text.clone()));
+        }
         if NO_CLOSURE.contains(&text) && start == name {
             // `for (p in subprojects) {`
             if let Some((a, b)) = args.filter(|_| text == "for") {
@@ -988,7 +1103,6 @@ impl<'t> Reader<'t> {
             }
             (out.names, out.closure) = (Names::Around, false);
             out.once = ["try", "finally", "synchronized"].contains(&text);
-            self.of_a_condition(i, text, args, &mut out);
             return out;
         }
         set(self.given(start, name, args, i), &mut out);
@@ -1157,6 +1271,11 @@ impl<'t> Reader<'t> {
                 with_it(Thing::Other).runs(false)
             }
             // Of the plugins, the tasks and the like.
+            call if matches!(on, Some(Thing::Other))
+                && (EACH.contains(&call) || FILTERS.contains(&call)) =>
+            {
+                with_it(Thing::Other).runs(known)
+            }
             _ if matches!(on, Some(Thing::Other)) => on_it(Thing::Other).runs(known),
             _ if matches!(on, Some(Thing::Plugins(_))) => on_it(Thing::Other).runs(false),
             call if EACH.contains(&call) || FILTERS.contains(&call) => {
@@ -1223,6 +1342,26 @@ impl<'t> Reader<'t> {
         seen(None) || self.open.iter().any(|b| seen(Some(b.open)))
     }
 
+    /// Where a variable of the script is declared, where that is in a block that
+    /// opens at `from` or behind it and is around the token that is read.
+    pub(super) fn declared_after(&self, name: &str, from: usize) -> Option<usize> {
+        let all = self.declared.get(name)?;
+        let blocks = self
+            .open
+            .iter()
+            .filter(|b| b.open >= from)
+            .map(|b| Some(b.open));
+        let script = (from == 0).then_some(None);
+        let mut found = blocks.chain(script).filter_map(|block| all.get(&block));
+        found.find(|at| **at < self.at.get()).copied()
+    }
+
+    /// Where the only value of a variable is.
+    pub(super) fn one_value(&self, name: &str) -> Option<(usize, usize)> {
+        let value = self.named.get(name).copied().flatten();
+        value.filter(|_| !self.longer.contains(name))
+    }
+
     /// Whether the script itself declares `name`, as a variable, a function or
     /// a parameter of a block that is open.
     pub(super) fn is_declared(&self, name: &str) -> bool {
@@ -1235,102 +1374,13 @@ impl<'t> Reader<'t> {
         self.kept.contains(name) || self.brought.contains(name)
     }
 
-    /// The block of `if (name == "x") {` in one for several projects is for
-    /// those that meet the condition, and that of `else {` for the others.
-    /// Where the condition asks for more of the project than is read, it may
-    /// leave out any of them.
-    fn of_a_condition(
-        &self,
-        open: usize,
-        text: &str,
-        args: Option<(usize, usize)>,
-        out: &mut Meaning,
-    ) {
-        let (args, holds) = match text {
-            "if" => (args, true),
-            "else" => (self.condition_before(open), false),
-            _ => return,
-        };
-        let Some(toks) = args.and_then(|(a, b)| self.toks.get(a..b)) else {
-            return;
-        };
-        // The project that the condition asks for its name.
-        let closure = self.blocks().iter().rev().find(|b| b.closure);
-        let own = match closure.map(|b| &b.names) {
-            // In the script itself, outside of any block.
-            None => Some(Place::own()),
-            Some(Names::Of(Thing::Project(p) | Thing::Dependencies(p) | Thing::Constraints(p))) => {
-                Some(p.clone())
-            }
-            Some(_) => None,
-        };
-        match self.asked(toks, own.as_ref()) {
-            Some((place, name, pred)) => {
-                let pred = if holds {
-                    pred
-                } else {
-                    Pred::Not(Box::new(pred))
-                };
-                let Some(spread) = place.spread.clone() else {
-                    out.given = Some(pred);
-                    return;
-                };
-                let mut only = spread.only.clone();
-                only.push(pred);
-                let narrowed = Place {
-                    spread: Some(Spread { only, ..spread }),
-                    ..place.clone()
-                };
-                if own.as_ref() == Some(&place) {
-                    out.names = Names::Of(match closure.map(|b| &b.names) {
-                        Some(Names::Of(Thing::Dependencies(_))) => {
-                            Thing::Dependencies(narrowed.clone())
-                        }
-                        Some(Names::Of(Thing::Constraints(_))) => {
-                            Thing::Constraints(narrowed.clone())
-                        }
-                        _ => Thing::Project(narrowed.clone()),
-                    });
-                }
-                let named = name.map(|name| (name, Thing::Project(narrowed)));
-                out.named.extend(named);
-            }
-            None => {
-                // It goes by something of the project that is not read.
-                let more = |place: &Place| {
-                    let mut place = place.clone();
-                    if let Some(spread) = &mut place.spread {
-                        spread.only.push(Pred::Unknown);
-                    }
-                    place
-                };
-                for (name, place) in self.asks_of(toks, own.as_ref()) {
-                    if place.spread.is_none() {
-                        continue;
-                    }
-                    let narrowed = more(&place);
-                    match name {
-                        Some(name) => out.named.push((name, Thing::Project(narrowed))),
-                        None => {
-                            out.names = Names::Of(match closure.map(|b| &b.names) {
-                                Some(Names::Of(Thing::Dependencies(_))) => {
-                                    Thing::Dependencies(narrowed)
-                                }
-                                Some(Names::Of(Thing::Constraints(_))) => {
-                                    Thing::Constraints(narrowed)
-                                }
-                                _ => Thing::Project(narrowed),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// The projects that a condition asks something which can be another thing
     /// for each of them, with the names it has for them.
-    fn asks_of(&self, toks: &[Tok], own: Option<&Place>) -> Vec<(Option<String>, Place)> {
+    pub(super) fn asks_of(
+        &self,
+        toks: &[Tok],
+        own: Option<&Place>,
+    ) -> Vec<(Option<String>, Place)> {
         const ASKS: &[&str] = &[
             "name",
             "path",
@@ -1345,8 +1395,35 @@ impl<'t> Reader<'t> {
             "sourceSets",
             "tasks",
             "components",
+            "group",
+            "depth",
+            "description",
+            "displayName",
+            "layout",
+            "buildDir",
+            "extensions",
+            "configurations",
+            "allprojects",
+            "getName",
+            "getPath",
+            "getProjectDir",
+            "toString",
+        ];
+        // What is the same for each project, or as good as that.
+        const SHARED: &[&str] = &[
+            "hasProperty",
+            "findProperty",
+            "property",
+            "rootProject",
+            "rootDir",
+            "gradle",
+            "logger",
+            "providers",
+            "version",
         ];
         let mut out: Vec<(Option<String>, Place)> = Vec::new();
+        let all = with_templates(toks, self.kotlin);
+        let toks = all.as_deref().unwrap_or(toks);
         for (k, t) in toks.iter().enumerate() {
             let is = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
             let asks = |k: usize| {
@@ -1355,7 +1432,12 @@ impl<'t> Reader<'t> {
             if t.kind != Kind::Ident || (k > 0 && is(k - 1, '.')) {
                 continue;
             }
-            let one = if is(k + 1, '.') && asks(k + 2) && !asks(k) {
+            let shared = |k: usize| {
+                (toks.get(k)).is_some_and(|t| t.kind == Kind::Ident && SHARED.contains(&&*t.text))
+            };
+            // `it.x`, and `it?.x`.
+            let next = k + 1 + usize::from(is(k + 1, '?'));
+            let one = if is(next, '.') && !shared(next + 1) && self.is_one(&t.text, own) {
                 let of_the_block = ["project", "this"].contains(&t.text.as_str());
                 let place = match of_the_block {
                     true => own.cloned(),
@@ -1364,6 +1446,14 @@ impl<'t> Reader<'t> {
                 place.map(|place| ((!of_the_block).then(|| t.text.clone()), place))
             } else if asks(k) && !self.is_declared(&t.text) {
                 own.map(|place| (None, place.clone()))
+            } else if !is(k + 1, '.') && !is(k + 1, '(') && self.is_one(&t.text, own) {
+                // It is compared, or handed on.
+                let of_the_block = ["project", "this"].contains(&t.text.as_str());
+                let place = match of_the_block {
+                    true => own.cloned(),
+                    false => self.project_named(&t.text),
+                };
+                place.map(|place| ((!of_the_block).then(|| t.text.clone()), place))
             } else {
                 None
             };
@@ -1375,7 +1465,7 @@ impl<'t> Reader<'t> {
     }
 
     /// The project that a name of the script stands for.
-    fn project_named(&self, name: &str) -> Option<Place> {
+    pub(super) fn project_named(&self, name: &str) -> Option<Place> {
         let part = Part {
             name,
             args: None,
@@ -1389,10 +1479,16 @@ impl<'t> Reader<'t> {
 
     /// The project that a condition asks for its name or path, what it is called
     /// there, and what it has to meet. `None`: that is not read.
-    fn asked(&self, toks: &[Tok], own: Option<&Place>) -> Option<(Place, Option<String>, Pred)> {
+    pub(super) fn asked(
+        &self,
+        toks: &[Tok],
+        own: Option<&Place>,
+    ) -> Option<(Place, Option<String>, Pred)> {
         if toks.len() > MAX_CHAIN || self.has_own_calls(toks) {
             return None;
         }
+        let by_path = self.by_paths(toks, own);
+        let toks = by_path.as_deref().unwrap_or(toks);
         let mut whose: Option<(Place, Option<String>)> = None;
         let mut plain: Vec<Tok> = Vec::new();
         let mut k = 0;
@@ -1441,23 +1537,127 @@ impl<'t> Reader<'t> {
         (pred != Pred::Unknown).then_some((place, name, pred))
     }
 
+    /// `toks` with `it == project(":x")` as `it.path == ":x"`. `None`: there is
+    /// none, or it is not read.
+    fn by_paths(&self, toks: &[Tok], own: Option<&Place>) -> Option<Vec<Tok>> {
+        let is = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
+        let mut out: Vec<Tok> = Vec::new();
+        let mut found = false;
+        let mut k = 0;
+        while let Some(t) = toks.get(k) {
+            let compares = (is(k + 1, '=') || is(k + 1, '!')) && is(k + 2, '=');
+            let within = toks.get(k + 1).is_some_and(|t| t.is_id("in"));
+            let first = k.checked_sub(1).is_none_or(|k| !is(k, '.'));
+            if !(first && t.kind == Kind::Ident && (compares || within))
+                || !self.is_one(&t.text, own)
+            {
+                out.push(t.clone());
+                k += 1;
+                continue;
+            }
+            // Up to the next operator.
+            let from = k + 1 + if within { 1 } else { 2 };
+            let mut end = from;
+            let mut depth = 0usize;
+            while let Some(t) = toks.get(end) {
+                if ['(', '[', '{'].iter().any(|c| t.is_p(*c)) {
+                    depth += 1;
+                } else if [')', ']', '}'].iter().any(|c| t.is_p(*c)) {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                } else if depth == 0 && (t.is_p('&') || t.is_p('|')) {
+                    break;
+                }
+                end += 1;
+            }
+            let paths = self.paths_said(toks.get(from..end)?)?;
+            let like = |kind: Kind, text: &str| Tok {
+                kind,
+                text: text.to_string(),
+                line: t.line,
+                interp: false,
+            };
+            out.push(t.clone());
+            out.extend([like(Kind::Punct, "."), like(Kind::Ident, "path")]);
+            out.extend_from_slice(toks.get(k + 1..from)?);
+            match &paths[..] {
+                [one] if !within => out.push(like(Kind::Str, one)),
+                all if within => {
+                    out.push(like(Kind::Punct, "["));
+                    for path in all {
+                        out.extend([like(Kind::Str, path), like(Kind::Punct, ",")]);
+                    }
+                    out.pop();
+                    out.push(like(Kind::Punct, "]"));
+                }
+                _ => return None,
+            }
+            found = true;
+            k = end;
+        }
+        found.then_some(out)
+    }
+
+    /// Whether `name` is one project of those that a block is run for.
+    fn is_one(&self, name: &str, own: Option<&Place>) -> bool {
+        if ["project", "this"].contains(&name) {
+            return own.is_some();
+        }
+        let parameter = |b: &Meaning| {
+            b.named.iter().any(|(n, _)| n == name) || (name == "it" && b.it.is_some())
+        };
+        self.meanings().any(parameter) && self.project_named(name).is_some()
+    }
+
+    /// The paths of the projects that `toks` names, which are tokens of the
+    /// script: `project(":x")`, `rootProject`, `[project(":x")]`, a variable.
+    fn paths_said(&self, toks: &[Tok]) -> Option<Vec<String>> {
+        let of_name = |name: &Tok| {
+            let part = Part {
+                name: &name.text,
+                args: None,
+                closure: None,
+            };
+            paths_of(&self.base(&part, 1)).filter(|_| !self.longer.contains(&*name.text))
+        };
+        let one = |toks: &[Tok]| match toks {
+            [name] if name.is_id("rootProject") && !self.is_shadowed("rootProject") => {
+                Some(":".to_string())
+            }
+            [name] if name.kind == Kind::Ident => match &of_name(name)?[..] {
+                [path] => Some(path.clone()),
+                _ => None,
+            },
+            [call, open, path, close]
+                if call.is_id("project") && open.is_p('(') && close.is_p(')') =>
+            {
+                plain(path).filter(|path| path.starts_with(':'))
+            }
+            _ => None,
+        };
+        match toks {
+            [open, inner @ .., close] if open.is_p('[') && close.is_p(']') => {
+                split_commas(inner).iter().map(|e| one(e)).collect()
+            }
+            [make, open, inner @ .., close]
+                if (make.is_id("listOf") || make.is_id("setOf"))
+                    && open.is_p('(')
+                    && close.is_p(')') =>
+            {
+                split_commas(inner).iter().map(|e| one(e)).collect()
+            }
+            // A list of them.
+            [name] if name.kind == Kind::Ident && !name.is_id("rootProject") => of_name(name),
+            toks => Some(vec![one(toks)?]),
+        }
+    }
+
     /// What the project of the script has to meet for the token that is read to
     /// be run.
     pub(super) fn has_to_meet(&self) -> Vec<Pred> {
-        self.open.iter().filter_map(|b| b.given.clone()).collect()
-    }
-
-    /// The condition of the `if` whose `else {` opens at `open`.
-    fn condition_before(&self, open: usize) -> Option<(usize, usize)> {
-        let end = open.checked_sub(2).filter(|k| self.is(*k, '}'))?;
-        let close = self
-            .m
-            .get(end)?
-            .checked_sub(1)
-            .filter(|k| self.is(*k, ')'))?;
-        let start = self.m.get(close).copied().filter(|o| *o < close)?;
-        self.tok(start.checked_sub(1)?).filter(|t| t.is_id("if"))?;
-        Some((start + 1, close))
+        self.meanings().filter_map(|b| b.given.clone()).collect()
     }
 
     /// `pred` with the texts of the script's own variables. A name that the
@@ -1482,19 +1682,36 @@ impl<'t> Reader<'t> {
             Pred::Name(t) => text(t).map_or(Pred::Unknown, Pred::Name),
             Pred::Path(t) => text(t).map_or(Pred::Unknown, Pred::Path),
             Pred::NameIn(Ok(of)) => all(of).map_or(Pred::Unknown, |of| Pred::NameIn(Ok(of))),
+            Pred::NameIn(Err(set)) if self.texts_of(&set).is_some() => {
+                let all = self.texts_of(&set).unwrap_or_default();
+                Pred::NameIn(Ok(all.into_iter().map(Text::Is).collect()))
+            }
             Pred::NameIn(Err(set))
                 if self.is_declared(&set) || self.named.contains_key(&set[..]) =>
             {
                 Pred::Unknown
             }
             Pred::PathIn(of) => all(of).map_or(Pred::Unknown, Pred::PathIn),
-            Pred::Not(one) => match self.known_texts(*one) {
+            Pred::Not(one) => match self.known_texts((*one).clone()) {
                 Pred::Unknown => Pred::Unknown,
-                one => Pred::Not(Box::new(one)),
+                one => Pred::Not(Rc::new(one)),
             },
-            Pred::All(of) => Pred::All(each(of)),
+            Pred::All(of) => Pred::All(Rc::new(each((*of).clone()))),
             Pred::One(of) => Pred::One(each(of)),
             other => other,
+        }
+    }
+
+    /// The texts of the list that a variable of the script is.
+    fn texts_of(&self, name: &str) -> Option<Vec<String>> {
+        let part = Part {
+            name,
+            args: None,
+            closure: None,
+        };
+        match self.base(&part, 1) {
+            Thing::Texts(all) if !self.longer.contains(name) => Some(all),
+            _ => None,
         }
     }
 
@@ -1678,17 +1895,15 @@ impl<'t> Reader<'t> {
                 body => break body,
             }
         };
-        let blocks = self.blocks();
-        let outside = body.map_or(blocks.len(), |body| {
-            blocks.partition_point(|b| b.open < body.from)
-        });
-        let (outer, inner) = blocks.split_at(outside);
+        // Those that are in the body come before it.
+        let from = body.map_or(0, |body| body.from);
+        let within = move |of: &&Meaning| of.open >= from;
+        let inner = self.meanings().take_while(within);
+        let outer = self.meanings().skip_while(within);
         inner
-            .iter()
-            .rev()
             .filter_map(Meaning::receiver)
             .chain(body.map(|body| &body.this))
-            .chain(outer.iter().rev().filter_map(Meaning::receiver))
+            .chain(outer.filter_map(Meaning::receiver))
     }
 
     /// What names without a receiver are read from first, where it is one that
@@ -1958,6 +2173,18 @@ impl<'t> Reader<'t> {
                 let of = self.blocks().iter().rev().find(|b| b.name == label);
                 of.and_then(Meaning::receiver).cloned().unwrap_or_default()
             }
+            Some(t) if t.is_id("ext") || t.is_id("extra") => {
+                match self.after_ext(a, b).filter(|_| !self.is_declared(&t.text)) {
+                    Some((name, end)) => {
+                        k = end;
+                        self.extra_value(name, depth)
+                    }
+                    None => {
+                        let part = self.part(&mut k);
+                        self.base(&part, depth)
+                    }
+                }
+            }
             Some(t)
                 if t.kind == Kind::Ident
                     || (depth == 0
@@ -1971,9 +2198,26 @@ impl<'t> Reader<'t> {
         while k < b {
             // `subprojects - project(":x")`
             if self.is(k, '-') {
-                return partly(thing);
+                let less = paths_of(&self.read(k + 1, b, depth + 1));
+                return match (thing, less) {
+                    (Thing::Project(mut place), Some(paths)) if place.spread.is_some() => {
+                        if let Some(spread) = &mut place.spread {
+                            let paths = paths.into_iter().map(Text::Is).collect();
+                            spread
+                                .only
+                                .push(Rc::new(Pred::Not(Rc::new(Pred::PathIn(paths)))));
+                        }
+                        Thing::Project(place)
+                    }
+                    (thing, _) => partly(thing),
+                };
             }
             if self.is(k, '+') {
+                let more = paths_of(&self.read(k + 1, b, depth + 1));
+                if let Some((mut paths, more)) = paths_of(&thing).zip(more) {
+                    paths.extend(more);
+                    return Thing::Project(Place::of(Spread::of(Over::Only(paths))));
+                }
                 return match thing {
                     Thing::Project(_) => Thing::Project(Place::any()),
                     thing => partly(thing),
@@ -2003,10 +2247,33 @@ impl<'t> Reader<'t> {
             }
             k = dot + 1;
             thing = self.starred(thing, dot - 1);
+            // `ext.x`, `project.x`, `rootProject.ext.x`, `extra["x"]`
+            let of_project = matches!(thing, Thing::Project(_));
+            let after = self.after_ext(k, b).filter(|_| of_project);
+            if let Some((name, end)) = after {
+                thing = self.extra_value(name, depth);
+                k = end;
+                continue;
+            }
             let part = self.part(&mut k);
             thing = self.step(Some(&thing), part.name, part.args, part.closure);
         }
         thing
+    }
+
+    /// The property of `ext` that is named at `k`, with or without `ext`, and
+    /// where that ends.
+    fn after_ext(&self, k: usize, b: usize) -> Option<(&'t str, usize)> {
+        let word = |k: usize| self.tok(k).filter(|t| is_word(t) && k < b);
+        let is_ext = word(k).is_some_and(|t| t.is_id("ext") || t.is_id("extra"));
+        let (name, end) = match () {
+            () if is_ext && self.is(k + 1, '.') => (k + 2, k + 3),
+            () if is_ext && self.is(k + 1, '[') && self.is(k + 3, ']') => (k + 2, k + 4),
+            () => (k, k + 1),
+        };
+        let name = word(name)?.text.as_str();
+        let is_call = self.is(end, '(') && end < b;
+        (!is_call && self.extra_of(name).is_some()).then_some((name, end))
     }
 
     /// The part of a chain whose name is at `k`, which moves on behind it.
@@ -2108,7 +2375,7 @@ impl<'t> Reader<'t> {
     fn base(&self, part: &Part<'_>, depth: usize) -> Thing {
         if part.args.is_none() {
             // The parameters of the blocks around it.
-            for b in self.blocks().iter().rev() {
+            for b in self.meanings() {
                 if let Some((_, thing)) = b.named.iter().find(|(n, _)| n == part.name) {
                     return thing.clone();
                 }
@@ -2162,9 +2429,20 @@ impl<'t> Reader<'t> {
         match self.value_of(part.name) {
             Some(Some((a, b))) if part.args.is_none() => self.variable(part.name, *a, *b, depth),
             Some(_) => Thing::Unknown,
+            None if part.args.is_none() && self.extra_of(part.name).is_some() => {
+                self.extra_value(part.name, depth)
+            }
             None if NO_MEANING.contains(&part.name) => Thing::Other,
             // Of a class like `Pins.of(it)` it is not known what it does.
             None => Thing::Unknown,
+        }
+    }
+
+    /// The value of `ext.name`.
+    fn extra_value(&self, name: &str, depth: usize) -> Thing {
+        match self.extra_of(name) {
+            Some(Some((a, b))) => self.variable(name, *a, *b, depth),
+            _ => Thing::Unknown,
         }
     }
 
@@ -2187,6 +2465,10 @@ impl<'t> Reader<'t> {
             .is_some_and(|t| t.is_id("by"))
         {
             return match self.tok(a) {
+                Some(t) if t.is_id("extra") && self.is(a + 1, '(') => {
+                    let end = self.close(a + 1).filter(|end| *end <= b);
+                    end.map_or(Thing::Unknown, |end| self.read(a + 2, end, depth + 1))
+                }
                 Some(t) if t.is_id("configurations") => {
                     Thing::Configuration(self.place(), Which::One(name.to_string()))
                 }
@@ -2235,10 +2517,68 @@ impl<'t> Reader<'t> {
         if let Some(one) = self.tok(a).filter(|_| b == a + 1).and_then(plain) {
             return Some(vec![one]);
         }
-        match self.read(a, b, 1) {
-            Thing::Texts(all) if all.len() <= MAX_NAMES => Some(all),
-            _ => None,
+        let all = match self.read(a, b, 1) {
+            Thing::Texts(all) => Some(all),
+            _ => self.filled(a, b),
+        };
+        all.filter(|all| all.len() <= MAX_PATHS)
+    }
+
+    /// The texts that `":$it"` and `":" + it` are, where `it` is one of some.
+    fn filled(&self, a: usize, b: usize) -> Option<Vec<String>> {
+        let mut of: Option<(String, Vec<String>)> = None;
+        let mut parts: Vec<Option<String>> = Vec::new();
+        let mut add = |name: &str| -> Option<()> {
+            if let Some((known, _)) = &of {
+                return (known == name).then_some(());
+            }
+            let part = Part {
+                name,
+                args: None,
+                closure: None,
+            };
+            let Thing::Texts(all) = self.base(&part, 1) else {
+                return None;
+            };
+            of = Some((name.to_string(), all));
+            Some(())
+        };
+        for (k, t) in self.toks.get(a..b)?.iter().enumerate() {
+            if k % 2 == 1 {
+                if !t.is_p('+') {
+                    return None;
+                }
+                continue;
+            }
+            if t.kind == Kind::Ident {
+                add(&t.text)?;
+                parts.push(None);
+                continue;
+            }
+            if t.kind != Kind::Str {
+                return None;
+            }
+            let mut rest = t.text.as_str();
+            while let Some((before, after)) = rest.split_once('$').filter(|_| t.interp) {
+                parts.push(Some(before.to_string()));
+                let inner = after.strip_prefix('{').and_then(|t| t.split_once('}'));
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                let end = after.find(|c| !word(c)).unwrap_or(after.len());
+                let (name, more) = inner.unwrap_or_else(|| after.split_at(end));
+                // `$it.x` is another value.
+                let whole = !name.is_empty() && name.chars().all(word) && !more.starts_with('.');
+                add(whole.then_some(name)?)?;
+                parts.push(None);
+                rest = more;
+            }
+            parts.push(Some(rest.to_string()));
         }
+        let (_, all) = of?;
+        let one = |value: &String| -> String {
+            let parts = parts.iter().map(|part| part.as_ref().unwrap_or(value));
+            parts.map(String::as_str).collect()
+        };
+        Some(all.iter().map(one).collect())
     }
 
     /// `on.name(args) { closure }`.
@@ -2286,7 +2626,17 @@ impl<'t> Reader<'t> {
                         .map_or(Pred::Unknown, |(a, b)| self.predicate(a, b));
                     let mut place = place.clone();
                     match &mut place.spread {
-                        Some(spread) => spread.only.push(pred),
+                        Some(spread) => spread.only.push(Rc::new(pred)),
+                        None => place = Place::any(),
+                    }
+                    Thing::Project(place)
+                }
+                "filterNot" if closure.is_some() => {
+                    let pred = closure.map_or(Pred::Unknown, |(a, b)| self.predicate(a, b));
+                    let mut place = place.clone();
+                    match &mut place.spread {
+                        Some(spread) if pred == Pred::Unknown => spread.only.push(Rc::new(pred)),
+                        Some(spread) => spread.only.push(Rc::new(Pred::Not(Rc::new(pred)))),
                         None => place = Place::any(),
                     }
                     Thing::Project(place)
@@ -2692,6 +3042,80 @@ fn bodies(toks: &[Tok], m: &[usize]) -> Vec<Body> {
     out
 }
 
+/// The paths of projects, where each of them is known whichever script it is
+/// said in.
+fn paths_of(thing: &Thing) -> Option<Vec<String>> {
+    let Thing::Project(place) = thing else {
+        return None;
+    };
+    let (paths, _) = place.paths()?;
+    let known = paths.iter().all(|path| path.starts_with(':'));
+    known.then(|| paths.to_vec())
+}
+
+/// `toks`, and behind them those that their texts have the values of:
+/// `"$name-x"`, `"${it.path}"`. `None`: there are none.
+fn with_templates(toks: &[Tok], kotlin: bool) -> Option<Vec<Tok>> {
+    let is_one = |t: &&Tok| t.kind == Kind::Str && t.interp && t.text.contains('$');
+    toks.iter().find(is_one)?;
+    let mut out = toks.to_vec();
+    for t in toks.iter().filter(is_one) {
+        let mut rest = t.text.as_str();
+        while let Some(at) = rest.find('$') {
+            rest = rest.get(at + 1..).unwrap_or_default();
+            let (from, end) = match rest.strip_prefix('{') {
+                Some(_) => (1, rest.find('}')),
+                None => {
+                    let of_name =
+                        |c: char| c.is_alphanumeric() || c == '_' || (c == '.' && !kotlin);
+                    (0, rest.find(|c| !of_name(c)))
+                }
+            };
+            out.extend(lex(";", kotlin, 1));
+            let of = rest.get(from..end.unwrap_or(rest.len()));
+            out.extend(lex(of.unwrap_or_default(), kotlin, MAX_CHAIN));
+        }
+    }
+    Some(out)
+}
+
+/// The property of `ext` that is given a value at `i`, and where that starts:
+/// `ext.x = y`, `ext { x = y }`, `extra["x"] = y`, `val x by extra(y)`.
+/// `around`: the innermost open bracket.
+fn extra_at<'t>(
+    toks: &'t [Tok],
+    m: &[usize],
+    i: usize,
+    around: Option<usize>,
+) -> Option<(&'t str, usize)> {
+    let tok = |k: usize| toks.get(k);
+    let is = |k: usize, c: char| tok(k).is_some_and(|t| t.is_p(c));
+    let ext = |k: usize| tok(k).is_some_and(|t| t.is_id("ext") || t.is_id("extra"));
+    let sets = |k: usize| is(k, '=') && !is(k + 1, '=') && !is(k + 1, '~');
+    let name = |k: usize| tok(k).filter(|t| is_word(t)).map(|t| t.text.as_str());
+    if ext(i) && is(i + 1, '.') && sets(i + 3) {
+        return Some((name(i + 2)?, i + 4));
+    }
+    if ext(i) && is(i + 1, '[') && is(i + 3, ']') && sets(i + 4) {
+        return Some((name(i + 2)?, i + 5));
+    }
+    // `ext.set("x", y)`
+    let by_set = is(i + 1, '.') && tok(i + 2).is_some_and(|t| t.is_id("set")) && is(i + 3, '(');
+    if ext(i) && by_set && is(i + 5, ',') {
+        return Some((name(i + 4)?, i + 6));
+    }
+    if ext(i) && i >= 2 && tok(i - 1).is_some_and(|t| t.is_id("by")) && is(i + 1, '(') {
+        let close = m.get(i + 1).copied().filter(|c| *c != NO_MATCH)?;
+        // It ends with the bracket.
+        return (close > i + 2)
+            .then_some(())
+            .and(Some((name(i - 2)?, i + 2)));
+    }
+    let in_ext = around.filter(|open| is(*open, '{'))?.checked_sub(1)?;
+    let starts = stmt_start(toks, i) && tok(i)?.kind == Kind::Ident;
+    (ext(in_ext) && starts && sets(i + 1)).then_some((name(i)?, i + 2))
+}
+
 /// The project a statement is for that is called on `thing`.
 fn place_of(thing: &Thing) -> Option<Place> {
     match thing {
@@ -2860,7 +3284,7 @@ fn condition(toks: &[Tok], it: &str, depth: usize) -> Pred {
     let all_of = split_twice(toks, '&');
     if all_of.len() > 1 {
         let all = all_of.iter().map(|t| condition(t, it, depth + 1));
-        return Pred::All(all.collect());
+        return Pred::All(Rc::new(all.collect()));
     }
     let inner = |toks: &[Tok]| -> Option<Vec<Tok>> {
         is_group(toks).then(|| toks.get(1..toks.len() - 1).unwrap_or_default().to_vec())
@@ -2870,7 +3294,7 @@ fn condition(toks: &[Tok], it: &str, depth: usize) -> Pred {
     }
     let not = |p: Pred| match p {
         Pred::Unknown => Pred::Unknown,
-        p => Pred::Not(Box::new(p)),
+        p => Pred::Not(Rc::new(p)),
     };
     // `!x.contains(it.name)`, `!(...)`: all that follows is one term.
     if let [bang, rest @ ..] = toks
