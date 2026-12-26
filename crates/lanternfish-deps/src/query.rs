@@ -1515,13 +1515,15 @@ pub fn publishes(
     })
 }
 
-/// (ecosystem, name) -> visible repos with a non-transitive edge to it.
+/// (ecosystem, name) -> visible repos with a non-transitive edge to it, of
+/// those that to the caller come from another repo ([`comes_from_a_repo`]).
 fn dependent_repos_by_coordinate(
     conn: &Connection,
     vis: &Visible,
 ) -> Result<HashMap<(String, String), BTreeSet<String>>> {
     let mut st = conn.prepare(
-        "SELECT DISTINCT d.ecosystem, d.name, s.repo_id, s.ref_name FROM dependency d
+        "SELECT d.ecosystem, d.name, s.repo_id, s.ref_name, d.id, d.res_repo_id, d.res_via
+           FROM dependency d
            JOIN snapshot s ON s.id = d.snapshot_id JOIN module m ON m.id = d.module_id
           WHERE d.res_kind IN ('cross-repo', 'ambiguous') AND d.lock_only = 0 AND m.role = 'primary'",
     )?;
@@ -1532,14 +1534,41 @@ fn dependent_repos_by_coordinate(
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, String>(6)?,
         ))
     })? {
-        let (e, n, repo, ref_name) = r?;
-        if vis.sees_ref(&repo, &ref_name) {
-            out.entry((e, n)).or_default().insert(repo);
+        let (e, n, repo, ref_name, dep_id, from, via) = r?;
+        if !vis.sees_ref(&repo, &ref_name) {
+            continue;
+        }
+        let users = out.entry((e, n)).or_default();
+        if !users.contains(&repo)
+            && comes_from_a_repo(conn, dep_id, from.as_deref(), via == "git-url", vis)?
+        {
+            users.insert(repo);
         }
     }
     Ok(out)
+}
+
+/// Whether the caller sees a repo that row `dep_id`, stored as cross-repo
+/// (from `from`) or ambiguous, comes from. If not, it is external to them.
+/// By git URL the repo itself is enough: it need not publish the name.
+fn comes_from_a_repo(
+    conn: &Connection,
+    dep_id: i64,
+    from: Option<&str>,
+    git_url: bool,
+    vis: &Visible,
+) -> Result<bool> {
+    match from {
+        _ if matches!(vis, Visible::All) => Ok(true),
+        Some(repo) if git_url => Ok(vis.sees(repo)),
+        Some(repo) => target_visible(conn, dep_id, repo, vis),
+        None => Ok(!candidates_of(conn, dep_id, vis, None)?.is_empty()),
+    }
 }
 
 /// Visible repos with a non-transitive edge from a primary module to

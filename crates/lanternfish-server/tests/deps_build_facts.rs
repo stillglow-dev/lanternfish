@@ -748,6 +748,58 @@ const LN_FORK3: &str = r#"<project>
 </project>
 "#;
 
+/// A crate and a package that two repositories publish.
+const GL_CARGO: &str = r#"[package]
+name = "gl"
+version = "1.0.0"
+edition = "2024"
+"#;
+const GL_NPM: &str = r#"{
+  "name": "gn",
+  "version": "1.0.0"
+}
+"#;
+const GL_SRC_CARGO: &str = r#"[package]
+name = "gl"
+version = "5.5.51"
+edition = "2024"
+"#;
+const GL_SRC_NPM: &str = r#"{
+  "name": "gn",
+  "version": "5.5.51"
+}
+"#;
+/// Takes both from one of the two, by its URL.
+const GL_GIT_CARGO: &str = r#"[package]
+name = "gluser"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gl = { git = "https://h.invalid/m_gl-src.git" }
+"#;
+const GL_GIT_NPM: &str = r#"{
+  "name": "gnuser",
+  "version": "0.1.0",
+  "dependencies": { "gn": "git+https://h.invalid/m_gl-src.git" }
+}
+"#;
+/// Takes both by name.
+const GL_REG_CARGO: &str = r#"[package]
+name = "glreg"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gl = "1.0"
+"#;
+const GL_REG_NPM: &str = r#"{
+  "name": "gnreg",
+  "version": "0.1.0",
+  "dependencies": { "gn": "^1.0.0" }
+}
+"#;
+
 /// A Kotlin-DSL shorthand dependency (a graph row with no direct build
 /// fact) next to a platform that manages the same coordinate.
 const KAPP: &str = r#"plugins {
@@ -847,6 +899,38 @@ const CORPUS: &[(&str, &str, &[Branch])] = &[
             ],
         )],
     ),
+    (
+        "m/gl-pub",
+        "main",
+        &[(
+            "main",
+            &[("Cargo.toml", GL_CARGO), ("package.json", GL_NPM)],
+        )],
+    ),
+    (
+        "m/gl-src",
+        "main",
+        &[(
+            "main",
+            &[("Cargo.toml", GL_SRC_CARGO), ("package.json", GL_SRC_NPM)],
+        )],
+    ),
+    (
+        "m/gl-git",
+        "main",
+        &[(
+            "main",
+            &[("Cargo.toml", GL_GIT_CARGO), ("package.json", GL_GIT_NPM)],
+        )],
+    ),
+    (
+        "m/gl-reg",
+        "main",
+        &[(
+            "main",
+            &[("Cargo.toml", GL_REG_CARGO), ("package.json", GL_REG_NPM)],
+        )],
+    ),
     ("m/kbom", "main", &[("main", &[("pom.xml", KBOM)])]),
     ("m/kapp", "main", &[("main", &[("build.gradle.kts", KAPP)])]),
     (
@@ -882,6 +966,7 @@ const BOB: &[&str] = &[
     "!m/kbom",
     "!m/gbom",
     "!m/ln-forks",
+    "!m/gl-src",
     "!m/grand",
     "!m/upper",
 ];
@@ -896,6 +981,7 @@ fn bob_sees(repo: &str, _rf: &str) -> bool {
             | "m/kbom"
             | "m/gbom"
             | "m/ln-forks"
+            | "m/gl-src"
             | "m/grand"
             | "m/upper"
     )
@@ -918,6 +1004,8 @@ const BOB_TAINT: &[&str] = &[
     "m/kbom",
     "m/gbom",
     "3.3.73",
+    "m/gl-src",
+    "5.5.51",
     "m/ln-forks",
     "6.6.61",
     "3.3.74",
@@ -1273,6 +1361,8 @@ fn battery() -> Vec<(&'static str, Value)> {
         "maven:org.ln:one",
         "maven:org.ln:two",
         "maven:org.ln:three",
+        "cargo:gl",
+        "npm:gn",
         "maven:org.up:l1",
         "maven:org.up:l2",
         "maven:org.up:l3",
@@ -1688,5 +1778,26 @@ fn a_link_is_the_same_word_with_a_hidden_publisher() {
             assert_eq!(row["path"][1]["link"], json!(link), "{who} {user}: {row}");
             assert_eq!(row["via_ambiguous"], json!(ambiguous), "{who}: {row}");
         }
+    }
+}
+
+/// A dependency by the git URL of a repository that the caller does not see
+/// is not counted for who publishes the same name: in the number and in the
+/// text.
+#[test]
+fn a_git_url_of_a_hidden_repo_is_not_a_dependent() {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[("alice", &["m/*"]), ("bob", BOB)]);
+    for (who, count) in [("alice", 2), ("bob", 1)] {
+        let args = json!({"repo": "m/gl-pub"});
+        let all = answer(&a, &Principal::user(who), "lf_deps_publishes", &args);
+        let rows = all["ok"]["results"]["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{who}: {all}");
+        for r in rows {
+            assert_eq!(r["dependent_repos"], json!(count), "{who}: {all}");
+        }
+        let text = all["text"].as_str().unwrap();
+        let said = text.matches(&format!(") dependents {count}")).count();
+        assert_eq!(said, 2, "{who}: {text}");
     }
 }
