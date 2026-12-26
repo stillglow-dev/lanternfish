@@ -21,6 +21,9 @@ pub(crate) const MAIN: &str = "main";
 const MAX_CONFLICTS: usize = 16;
 /// Most rounds in which the version of an older `poetry.lock` is chosen.
 const MAX_ROUNDS: usize = 8;
+/// Most steps for each entry and need of a lockfile with groups, beside those that
+/// a small one may take, to choose its versions again.
+const AGAIN_STEPS: usize = 8;
 
 /// A package that another one needs, and of its entries in the lockfile those
 /// that can be meant.
@@ -380,6 +383,8 @@ struct Search<'p> {
     cut: bool,
     /// An extra brings the extras of its own package that it names.
     own: bool,
+    /// Only what needs one of these names is followed: [`Self::to_several`].
+    only: Option<HashSet<&'p str>>,
     /// How often each package is needed with some extras, by [`extras_of`].
     with_extras: HashMap<(&'p str, BTreeSet<&'p str>), usize>,
 }
@@ -522,6 +527,11 @@ impl<'p> Search<'p> {
                 }
             };
             for need in needs {
+                let only = self.only.as_ref();
+                if only.is_some_and(|o| !o.contains(need.name.as_str())) {
+                    step(1);
+                    continue;
+                }
                 let meant = self.meant(need);
                 let cost = self.envs.cost(need.when, extras);
                 if !self.spend(1 + meant.len() + cost) {
@@ -596,6 +606,28 @@ impl<'p> Search<'p> {
                 queue.extend(asked_by.remove(name).into_iter().flatten());
             }
         }
+    }
+
+    /// The names with several entries, and those of what leads to one: nothing
+    /// else has a say in which of them is there.
+    fn to_several(&self) -> HashSet<&'p str> {
+        let pkgs = self.pkgs;
+        let mut asked_by: HashMap<&str, Vec<&'p str>> = HashMap::new();
+        for p in pkgs {
+            step(1 + p.deps.len());
+            for need in &p.deps {
+                asked_by.entry(&need.name).or_default().push(&p.name);
+            }
+        }
+        let several = pkgs.iter().map(|p| p.name.as_str());
+        let mut queue: Vec<&str> = several.filter(|n| self.entries(n).len() > 1).collect();
+        let mut all = HashSet::new();
+        while let Some(name) = queue.pop() {
+            if all.insert(name) {
+                queue.extend(asked_by.remove(name).into_iter().flatten());
+            }
+        }
+        all
     }
 
     /// Without markers, versions and what an extra turns on: whether there is
@@ -1088,6 +1120,7 @@ pub(crate) fn uses<'p>(
         total: size * 512 + (1 << 20),
         cut: false,
         own: false,
+        only: None,
         with_extras: HashMap::new(),
     };
     if poetry {
@@ -1321,6 +1354,7 @@ struct Way<'p> {
 }
 
 /// What a project of Poetry asks for.
+#[derive(Clone)]
 struct Wanted<'p> {
     run: Vec<&'p Need>,
     /// By extra.
@@ -1713,34 +1747,51 @@ fn chosen_again<'p>(
     (0..search.pkgs.len()).map(how).collect()
 }
 
-/// Whether a Poetry that goes by what the packages of a lockfile need, and not by
-/// the groups in it, can take each entry for `kind`. So it is said of one that
-/// nothing leads to: what needs it is not known.
-fn taken_again<'p>(
+/// Of the entries that are `certain` for `kind`, those that a Poetry which goes by
+/// what the packages of a lockfile need, and not by the groups in it, does not
+/// take, and whether all ways were looked at. It is not said of one that nothing
+/// leads to: what needs it is not known.
+fn not_taken_again<'p>(
     search: &mut Search<'p>,
     wanted: &Wanted<'p>,
     kind: Scope,
-    choose: &mut dyn FnMut(&mut Search<'p>, &[&'p Need]) -> Rc<Choice>,
-) -> Vec<bool> {
+    certain: Vec<usize>,
+    chosen: &mut HashMap<Vec<*const Need>, Rc<Choice>>,
+) -> (Vec<usize>, bool) {
     let extras = of_poetry();
     let named = search.wide(&wanted.of_kind(kind));
-    let mut taken: Vec<bool> = named.into_iter().map(|named| !named).collect();
+    let mut left: Vec<usize> = certain.into_iter().filter(|i| named[*i]).collect();
+    // What is said of the project itself and of its extras is without a group.
+    let mut wanted = wanted.clone();
+    if matches!(kind, Scope::Runtime | Scope::Optional) {
+        wanted.groups.clear();
+    }
     let ways = wanted.ways(kind, true).into_iter();
-    // `poetry install --only main` is what is said of the project itself.
-    for way in ways.filter(|w| w.decides || kind != Scope::Runtime) {
-        for with in &way.with {
-            let choice = choose(search, with);
-            let found = search.reach(&way.from, &extras, Some(&choice.allowed));
-            for (i, taken) in taken.iter_mut().enumerate() {
-                *taken |= found.has(i);
-            }
+    let ways = ways.filter(|w| w.decides || kind == Scope::Optional);
+    let least = search
+        .total
+        .saturating_sub(search.size * AGAIN_STEPS + (1 << 18));
+    for (from, with) in
+        ways.flat_map(|w| w.with.into_iter().map(move |with| (w.from.clone(), with)))
+    {
+        if left.is_empty() {
+            break;
         }
+        if search.cut || search.total <= least {
+            return (left, false);
+        }
+        let mut key: Vec<_> = with.iter().map(|n| std::ptr::from_ref(*n)).collect();
+        key.sort_unstable();
+        let choice = chosen.entry(key).or_insert_with(|| {
+            search.only = Some(search.to_several());
+            let choice = Rc::new(search.chosen(&with, &extras));
+            search.only = None;
+            choice
+        });
+        let found = search.reach(&from, &extras, Some(&choice.allowed));
+        left.retain(|i| !found.has(*i));
     }
-    // Without steps nothing is known.
-    match search.cut {
-        true => vec![true; taken.len()],
-        false => taken,
-    }
+    (left, !search.cut)
 }
 
 /// Mark what is there for each scope. The answer has the entries that only an
@@ -1798,6 +1849,7 @@ fn uses_of_poetry<'p>(
     let by_name = by_last_entry(search, &wanted.of_extras());
     let one_each = search.by_name.values().all(|all| all.len() == 1);
     let mut chosen: HashMap<Vec<*const Need>, Rc<Choice>> = HashMap::new();
+    let mut again_chosen = HashMap::new();
     let mut choose = |search: &mut Search<'p>, with: &[&'p Need]| -> Rc<Choice> {
         let mut key: Vec<_> = with.iter().map(|n| std::ptr::from_ref(*n)).collect();
         key.sort_unstable();
@@ -2055,14 +2107,21 @@ fn uses_of_poetry<'p>(
         if !one_each && pkgs.iter().any(said) {
             // With several versions of a package it can take another one than the
             // groups say.
-            let taken = taken_again(search, &wanted, kind, &mut choose);
-            for (i, _) in taken.iter().enumerate().filter(|(_, taken)| !**taken) {
-                let of_kind = scopes[i].iter_mut().filter(|(s, _)| kind_of(**s) == kind);
-                for (_, how) in
-                    of_kind.filter(|(_, how)| **how == Certainty::Certain && said(&pkgs[i]))
-                {
-                    *how = Certainty::ByTool;
-                }
+            let of_kind = |s: &Scope| kind_of(*s) == kind;
+            let certain = |i: &usize| {
+                let mut all = scopes[*i].iter().filter(|(s, _)| of_kind(s));
+                said(&pkgs[*i]) && all.any(|(_, how)| *how == Certainty::Certain)
+            };
+            let certain = (0..pkgs.len()).filter(certain).collect();
+            let (left, all) = not_taken_again(search, &wanted, kind, certain, &mut again_chosen);
+            let how_left = match all {
+                true => Certainty::ByTool,
+                false => Certainty::Open,
+            };
+            for i in left {
+                let all = scopes[i].iter_mut().filter(|(s, _)| of_kind(s));
+                all.filter(|(_, how)| **how == Certainty::Certain)
+                    .for_each(|(_, how)| *how = how_left);
             }
         }
         if let Some(by_needs) = by_needs {

@@ -12390,6 +12390,55 @@ source = { registry = "https://pypi.org/simple" }
         assert_eq!(of("", &all), ["e 1.0 runtime", "e 3.0 runtime"]);
     }
 
+    /// To choose the versions of a lockfile with groups again takes a limited number
+    /// of steps. Past these it is not said which Poetry installs a version.
+    #[test]
+    fn choosing_the_versions_of_a_large_lockfile_again_is_limited() {
+        let of = |n: usize| {
+            let groups: Vec<String> = (0..15).map(|g| format!("g{g}")).collect();
+            let mut py = String::from("[tool.poetry.dependencies]\nz = \"<2\"\np0 = \"*\"\n");
+            for (i, g) in groups.iter().enumerate() {
+                let first = i * n / 15;
+                py += &format!(
+                    "[tool.poetry.group.{g}.dependencies]\nz = \"<2\"\np{first} = \"*\"\n"
+                );
+            }
+            // One long circle, and one of its packages needs `z`.
+            let word = format!("groups = [\"main\", \"{}\"]", groups.join("\", \""));
+            let entry = |name: &str, version: &str, needs: &str| {
+                format!(
+                    "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n{word}\n[package.dependencies]\n{needs}\n"
+                )
+            };
+            let mut lock = entry("z", "1.0", "") + &entry("z", "2.0", "");
+            for i in 0..n {
+                let z = if i == n / 2 { "z = \"*\"" } else { "" };
+                lock += &entry(
+                    &format!("p{i}"),
+                    "1.0",
+                    &format!("p{} = \"*\"\n{z}", (i + 1) % n),
+                );
+            }
+            lock += "[metadata]\nlock-version = \"2.1\"\n";
+            let mut rows = locked_rows(&run(&[
+                file("pyproject.toml", &py),
+                file("poetry.lock", &lock),
+            ]));
+            rows.retain(|r| !r.starts_with('p') || r.contains(';'));
+            rows
+        };
+        let by = "z 2.0; Poetry version decides";
+        let both = ["z 1.0 compile", "z 1.0 dev"].map(str::to_string);
+        let want = |dev: &str| {
+            let two = [format!("{by} runtime"), format!("{dev} dev")];
+            let mut all = [both.clone(), two].concat();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(of(30), want(by));
+        assert_eq!(of(4000), want("z 2.0; or none"));
+    }
+
     /// Of several entries of a package Poetry 1.8 goes from an extra by the names
     /// that the last one lists, and Poetry 2 by those of the one that is there.
     #[test]
