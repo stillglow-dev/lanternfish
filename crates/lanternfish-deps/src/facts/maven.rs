@@ -53,8 +53,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{
     CAP_SENTINEL, Candidate, Cite, Combine, Fact, Hop, MAX_HOPS, MAX_PUBLISHERS, MAX_SOURCES,
-    MAX_SOURCES_TOTAL, MAX_WORLDS, ModuleFacts, PUBLISHER_CAP, Publisher, Role, Slot, Source,
-    SourceKind, ValueKind,
+    MAX_SOURCES_TOTAL, MAX_WAY_ENTRIES, MAX_WAYS, MAX_WORLDS, ModuleFacts, PUBLISHER_CAP,
+    Publisher, Role, Slot, Source, SourceKind, ValueKind,
 };
 use crate::jvm::{join, version_constraint, xml};
 use crate::model::{Ecosystem, Scope, SnapshotId};
@@ -223,6 +223,15 @@ impl Pom {
             .as_ref()
             .map(|(v, _)| v.as_str())
             .or(self.parent.as_ref().and_then(|p| p.version.as_deref()))
+    }
+
+    /// How many entries it has, in all sections.
+    fn entries(&self) -> usize {
+        let of =
+            |s: &Section| s.managed.len() + s.deps.len() + s.plugins.len() + s.plugin_managed.len();
+        self.profiles
+            .iter()
+            .fold(of(&self.main), |n, (_, _, s)| n + of(s))
     }
 
     fn has_profile_content(&self) -> bool {
@@ -627,6 +636,7 @@ impl<'a> MavenCorpus<'a> {
             reasons: BTreeSet::new(),
             budgets: HashMap::new(),
             sentinels: 0,
+            more_ways: (0, 0),
             inputs: BTreeSet::new(),
         };
         b.sources.push(Source {
@@ -729,6 +739,8 @@ struct Builder<'c, 'a> {
     /// followed and sources allocated.
     budgets: HashMap<Option<(u32, u32)>, (usize, usize)>,
     sentinels: usize,
+    /// Ways read above [`MAX_WORLDS`] of a chain, and the entries on them.
+    more_ways: (usize, usize),
     inputs: BTreeSet<(String, String, String, String)>,
 }
 
@@ -1191,6 +1203,16 @@ impl Builder<'_, '_> {
         (path.end == End::Root && !open).then_some(false)
     }
 
+    /// Whether another way than the first [`MAX_WORLDS`] of a chain is read: so
+    /// many are in the whole module, with so many entries on them.
+    fn one_more_way(&mut self, links: &[Link]) -> bool {
+        let pom = |l: &Link| self.c.pom(l.pom).map_or(0, Pom::entries);
+        let entries: usize = links.iter().map(pom).sum();
+        self.more_ways.0 += 1;
+        self.more_ways.1 = self.more_ways.1.saturating_add(entries);
+        self.more_ways.0 <= MAX_WAYS && self.more_ways.1 <= MAX_WAY_ENTRIES
+    }
+
     /// Every chain path from `start`, allocating parent sources.
     fn chain_paths(
         &mut self,
@@ -1210,7 +1232,8 @@ impl Builder<'_, '_> {
         self.note_input(start);
         let mut todo: Vec<Pending> = vec![(vec![first], under.to_vec())];
         while let Some((links, cur_under)) = todo.pop() {
-            if done.len() + todo.len() >= MAX_WORLDS {
+            if done.len() + todo.len() >= MAX_WORLDS && !self.one_more_way(&links) {
+                self.reasons.insert("corpus_cap".into());
                 done.push(ChainPath {
                     links,
                     end: End::Capped,

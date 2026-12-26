@@ -308,8 +308,7 @@ fn a_cap_is_told_to_who_sees_what_names_it() {
         .map(|i| format!("refs/heads/q{i:02}"))
         .collect();
     let imported = managed(&import("q", "1"));
-    let by = [true];
-    for by_import in by {
+    for by_import in [true, false] {
         let names = |id: &str| match by_import {
             true => pom_at(id, None, &imported),
             false => pom_at(id, Some(("q", "")), ""),
@@ -593,6 +592,45 @@ fn a_cycle_is_told_to_who_sees_all_of_it() {
             let seen = |id: &str| !not(id, MAIN) || !not(id, NEXT);
             let whole = seen(ids[1]) && seen(ids[2]);
             assert_eq!(some.reasons == [reason], whole, "{hidden:b}: {some:#?}");
+        }
+    }
+}
+
+/// Of many publishers of a parent and of its parent those that are not seen take
+/// no place from the others.
+#[test]
+fn publishers_that_are_not_seen_take_no_way_from_others() {
+    let refs =
+        |n: usize| -> Vec<String> { (10..10 + n).map(|i| format!("refs/tags/{i}")).collect() };
+    let v = "<properties><v>1</v></properties>";
+    let app = "<dependencies><dependency><groupId>x</groupId><artifactId>a</artifactId><version>${v}</version></dependency></dependencies>";
+    let app = pom_at("app", Some(("near", "")), app);
+    let (near, far) = (
+        pom_at("near", Some(("far", "")), ""),
+        pom_at("far", None, v),
+    );
+    let all = refs(18);
+    let mut spec: Vec<Spec<'_>> = vec![("app", MAIN, vec![("pom.xml", app.as_str())])];
+    for rf in &all {
+        spec.push(("near", rf.as_str(), vec![("pom.xml", near.as_str())]));
+        spec.push(("far", rf.as_str(), vec![("pom.xml", far.as_str())]));
+    }
+    let gone = |of: &std::ops::Range<usize>, rf: &str| all[of.clone()].iter().any(|x| x == rf);
+    for n in [0..0, 0..1, 0..2, 0..16, 2..18, 9..18, 17..18, 0..18] {
+        for f in [0..0, 0..1, 0..16, 2..18, 17..18, 0..18] {
+            let not = |r: &str, rf: &str| match r {
+                "near" => gone(&n, rf),
+                "far" => gone(&f, rf),
+                _ => false,
+            };
+            let some = both(&spec, &not, &format!("without near {n:?} and far {f:?}"));
+            if n == (2..18) && f == (2..18) {
+                let one = some.facts.iter().find(|l| l.starts_with("x:a "));
+                assert!(
+                    one.is_some_and(|l| l.contains("\"value\":\"1\"")),
+                    "{some:#?}"
+                );
+            }
         }
     }
 }

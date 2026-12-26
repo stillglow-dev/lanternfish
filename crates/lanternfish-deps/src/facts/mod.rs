@@ -66,7 +66,9 @@ use crate::version::Version;
 /// publish something is told of what the caller sees named. 13: what a
 /// profile changes is there only with the parents that lead to its property.
 /// 14: a cycle and a chain that is too long are told to who sees all of it.
-pub const RESOLVER_VERSION: &str = "14";
+/// 15: more ways through the publishers of parents are read, and where they
+/// are cut is told.
+pub const RESOLVER_VERSION: &str = "15";
 
 /// The note of a rule that applies to a name only because a platform lists
 /// that name.
@@ -109,6 +111,12 @@ pub const MAX_SOURCES_TOTAL: usize = 2048;
 /// Publisher choices the selector explores per fact before it gives up
 /// with `tie_cap` (the bounded stand-in for the query-time recompute).
 pub const MAX_WORLDS: usize = 64;
+/// Ways through the publishers of parents that one module reads above
+/// [`MAX_WORLDS`] of a chain. How many of them an answer takes is counted at the
+/// question. More are a `corpus_cap`.
+pub const MAX_WAYS: usize = 1024;
+/// The entries of the POMs on those ways, all together. More are a `corpus_cap`.
+pub const MAX_WAY_ENTRIES: usize = 200_000;
 /// Sources allocated per budget owner (design §8): the module's own
 /// content, or the subtree read from one cross-repo publisher. A hidden
 /// publisher's subtree can thus never use up a visible one's budget.
