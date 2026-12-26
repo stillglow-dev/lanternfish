@@ -21,10 +21,10 @@ use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
 use lanternfish_server::history::HistoryConfig;
 use lanternfish_server::principal::Principal;
-use lanternfish_server::snapshot::{SpikeSnapshot, StaticSource};
+use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
 use lanternfish_server::tools::{self, MAX_TEXT_BYTES, ToolOutput};
 use lanternfish_server::toolset::{Arm, Toolset};
-use lanternfish_server::visibility::RefSetVisibility;
+use lanternfish_server::visibility::{RefSetVisibility, Visibility, VisibleView};
 use serde_json::{Value, json};
 
 #[path = "support/raw_repo.rs"]
@@ -190,19 +190,34 @@ fn a_page_cut_to_its_text_keeps_the_limits() {
 /// A server whose caller sees every repository of `m`, with this history
 /// configuration and time enough for many git calls.
 fn searching(m: &Manifest, idx: &Path, history: HistoryConfig) -> Core {
+    searching_as(m, idx, history, Arc::new(sees_all()))
+}
+
+/// The caller `bob` sees every repository.
+fn sees_all() -> RefSetVisibility {
+    let now = ManualClock::fixed().now();
+    RefSetVisibility::from_rules([("bob", &["fixtures/*"][..])], now).unwrap()
+}
+
+/// [`searching`] with this visibility.
+fn searching_as(
+    m: &Manifest,
+    idx: &Path,
+    history: HistoryConfig,
+    vis: Arc<dyn Visibility>,
+) -> Core {
     m.validate().unwrap();
     if !idx.exists() {
         std::fs::create_dir_all(idx).unwrap();
         SpikeEngine::legacy_d2().index(m, idx).unwrap();
     }
     let clock = Arc::new(ManualClock::fixed());
-    let vis = RefSetVisibility::from_rules([("bob", &["fixtures/*"][..])], clock.now()).unwrap();
     let wall = Some(Duration::from_secs(100));
     Core::with_config(
         Arc::new(StaticSource::new(Arc::new(
             SpikeSnapshot::open(m, idx, 1).unwrap(),
         ))),
-        Arc::new(vis),
+        vis,
         clock,
         CoreConfig {
             toolset: Toolset::default().with_history(true).unwrap(),
@@ -437,6 +452,70 @@ fn a_commit_search_keeps_room_for_repositories_that_stop() {
         let (_g, _, stops) = cores(subject);
         assert!(check(&stops, "concise").len() > 1, "{subject}");
     }
+}
+
+/// [`sees_all`], where the last fetch of `fixtures/other00` failed.
+#[derive(Debug)]
+struct OtherFailed;
+
+impl Visibility for OtherFailed {
+    fn view(&self, p: &Principal, snap: &dyn IndexSnapshot) -> anyhow::Result<VisibleView> {
+        let other = snap.repo_by_id("fixtures/other00").unwrap();
+        let since = std::time::SystemTime::UNIX_EPOCH;
+        let view = sees_all().view(p, snap)?;
+        Ok(view.with_sync_errors(snap, vec![(other, since)]))
+    }
+}
+
+/// A commit search tells of the state of the repositories it searched. One
+/// that only a commit's subject names is not among them: it adds no entry,
+/// and so takes no room that the page did not count.
+#[test]
+fn a_subject_does_not_bring_another_repository_into_the_answer() {
+    let g = Repo::new();
+    let tree = g.file("f", "x\n");
+    let mut at: Vec<String> = Vec::new();
+    for i in 0..4 {
+        let subject = format!("fixtures/other00@main:x {i}\n");
+        at = vec![g.commit(&tree, &at, PLAIN, &subject, i)];
+    }
+    let mut m = g.manifest(&at[0]);
+    m.repos = copies(&g, &at[0], "one", 1, "");
+    m.repos.extend(copies(&g, &at[0], "other", 1, ""));
+    let idx = g.dir.path().join("many");
+    let core = searching_as(&m, &idx, HistoryConfig::default(), Arc::new(OtherFailed));
+    // How many pages, and how many of them have the entry.
+    let entries = |more: Value| -> (usize, usize) {
+        let mut args = commit_search("concise");
+        args["k"] = json!(2);
+        for (key, value) in more.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        let (mut pages, mut with) = (0, 0);
+        loop {
+            let v = output(&core, "search_code", &args).structured;
+            pages += 1;
+            assert!(v.to_string().contains("fixtures/other00@main:x"), "{v}");
+            let skipped = v["skipped"].as_array().unwrap();
+            let named = skipped
+                .iter()
+                .any(|e| e["reason"] == "sync_error" && e["scope"]["repo"] == "fixtures/other00");
+            with += usize::from(named);
+            match cursor(&v) {
+                Some(c) => args["cursor"] = json!(c),
+                None => {
+                    assert_eq!(v["complete"], !named, "{v}");
+                    return (pages, with);
+                }
+            }
+        }
+    };
+    // Searched itself, its state is told on every page.
+    assert_eq!(entries(json!({})), (4, 4));
+    let only = json!({"scope": {"repos": ["fixtures/one00"]}});
+    assert_eq!(entries(only), (2, 0));
+    let only = json!({"query": "type:commit repo:one00"});
+    assert_eq!(entries(only), (2, 0));
 }
 
 /// The evaluation arms cut a long `read_file` text where they always did,

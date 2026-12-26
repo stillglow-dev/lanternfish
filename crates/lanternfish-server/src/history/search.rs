@@ -985,8 +985,17 @@ impl Request {
         };
         // R130 review HIGH 1: the overflow is judged over the exact list
         // `Envelope` capped, the view's disclosures included.
-        let (mut env, uncapped) =
-            Envelope::of_uncapped(ctx, why.is_none() && skipped.is_empty(), why, skipped, rows);
+        // It is made without the rows, as the header they were counted with:
+        // the searched repositories are in scope already, and a repository
+        // that a commit's subject names is not part of this answer.
+        let (mut env, uncapped) = Envelope::of_uncapped(
+            ctx,
+            why.is_none() && skipped.is_empty(),
+            why,
+            skipped,
+            Vec::<Value>::new(),
+        );
+        env.results = rows;
         env.order = ORDER_HISTORY;
         env.query_note = note;
         let continuation = with_overflow(continuation, &uncapped, &env.skipped);
