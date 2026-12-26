@@ -289,28 +289,44 @@ if [[ "$MODE" == local ]]; then
   { cat "$SYS_CA"; echo; cat "$W/ca/cert.pem"; } >"$W/ca/trust.pem" || die "cannot make the trust file"
   say "trust file: the roots of $SYS_CA and the throwaway certificate"
   cat >"$W/server.py" <<'PY'
-import functools, http.server, os, signal, ssl, sys
+import functools, http.server, os, signal, socketserver, ssl, sys
 signal.signal(signal.SIGUSR1, lambda *a: os._exit(0))  # bash reports a child that a signal ended
-root, cert, key, port, portfile = sys.argv[1:6]
+root, cert, key, port, portfile, limit = sys.argv[1:7]
+# The loop that accepts connections waits for no client: one that says
+# nothing would block every other. The handshake is made in the connection's
+# own thread, and a client that keeps the server waiting for LIMIT seconds, for
+# the handshake, for more of its request or to read the answer, is dropped.
+# These threads are daemons and do not keep the process alive.
 class H(http.server.SimpleHTTPRequestHandler):
+    timeout = float(limit)
+    def setup(self):
+        self.request.settimeout(self.timeout)
+        self.request.do_handshake()
+        super().setup()
     def log_message(self, *a):
         pass
     def list_directory(self, path):
         self.send_error(404)
-srv = http.server.ThreadingHTTPServer(("127.0.0.1", int(port)), functools.partial(H, directory=root))
+# http.server looks up the name of its address, which can take longer than the
+# wait for the port. No name is used here.
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+srv = Server(("127.0.0.1", int(port)), functools.partial(H, directory=root))
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
-srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
 with open(portfile, "w") as f:
     f.write("%d\n" % srv.server_address[1])
 srv.serve_forever()
 PY
   hold
-  python3 -I "$W/server.py" "$W/www" "$W/ca/cert.pem" "$W/ca/key.pem" 0 "$W/port" 2>"$W/server.log" &
+  python3 -I "$W/server.py" "$W/www" "$W/ca/cert.pem" "$W/ca/key.pem" 0 "$W/port" 30 2>"$W/server.log" &
   SRV_PID=$!
   release
   for _ in $(seq 1 100); do [[ -s "$W/port" ]] && break; sleep 0.1; done
-  [[ -s "$W/port" ]] || die "the local HTTPS server did not start"
+  [[ -s "$W/port" ]] || { cat "$W/server.log" >&2; die "the local HTTPS server did not start"; }
   PORT="$(cat "$W/port")"
   printf 'cacert = "%s"\n' "$W/ca/trust.pem" >"$W/curlrc"
   export HOMEBREW_CURLRC="$W/curlrc"

@@ -324,7 +324,7 @@ touch "$TMP/www/slow/lanternfish-$V-aarch64-unknown-linux-gnu.tar.gz.slow"
 
 # --- the HTTPS server ----------------------------------------------------------
 cat >"$TMP/srv.py" <<'EOF'
-import http.server, os, ssl, sys, time
+import http.server, os, socketserver, ssl, sys, time
 root, cert, key, log = sys.argv[1:5]
 class H(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *a, **k):
@@ -346,7 +346,13 @@ class H(http.server.SimpleHTTPRequestHandler):
         return super().do_GET()
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
-s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+# http.server looks up the name of its address, which can take longer than the
+# wait for the port. No name is used here.
+class Server(http.server.ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+s = Server(("127.0.0.1", 0), H)
 s.socket = ctx.wrap_socket(s.socket, server_side=True)
 print(s.server_address[1], flush=True)
 s.serve_forever()
