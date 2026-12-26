@@ -76,10 +76,14 @@ use crate::version::{Scheme, Version};
 /// (`jvm/gradle_forms.rs`), each branch of it counts for the packages that come
 /// to it, projects without a script go by the rules for them, and an enforced
 /// platform, Spring's dependency management and the projects of builds that are
-/// run together leave the versions that they can reach open. Bump it
+/// run together leave the versions that they can reach open. 57: a project of a
+/// Gradle build has the name, the path and the folder that its settings give it
+/// (`jvm/gradle_layout.rs`), and what goes by one that is not known is open; a
+/// text with a value in it is compared as Groovy or Kotlin does it; and projects
+/// without a script count beside those with one. Bump it
 /// with every change of these rules: only facts of the same version are
 /// served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "53";
+pub const RESOLVER_VERSION: &str = "57";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

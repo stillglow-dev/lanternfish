@@ -3380,3 +3380,32 @@ fn kotlin_shorthand_outside_the_family_or_without_kgp_is_unresolved() {
         (Some("2.0.0"), ValueKind::Exact)
     );
 }
+
+/// The project of a platform is where the settings put it.
+#[test]
+fn a_platform_of_the_build_is_found_by_its_settings() {
+    let bom = |v: &str| format!("dependencies {{ constraints {{ api 'g:a:{v}' }} }}\n");
+    let (one, other) = (bom("1.7"), bom("1.9"));
+    let app = "dependencies {\n  implementation 'g:a:1.4'\n  implementation platform(project(':bom'))\n}\n";
+    let value = |settings: &str| {
+        let files = vec![
+            ("settings.gradle", settings),
+            ("app/build.gradle", app),
+            ("bom/build.gradle", other.as_str()),
+            ("x/build.gradle", one.as_str()),
+        ];
+        let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", files)];
+        let m = gradle_facts(&spec, "g", "app/build.gradle");
+        build(&m, gfact(&m, "g:a", Role::Direct)).value
+    };
+    let include = "include 'app', 'bom'\n";
+    assert_eq!(value(include).as_deref(), Some(">=1.9"));
+    let moved = format!("{include}project(':bom').projectDir = file('x')\n");
+    assert_eq!(value(&moved).as_deref(), Some(">=1.7"));
+    let renamed =
+        "include 'app', 'bom', 'x'\nproject(':bom').name = 'z'\nproject(':x').name = 'bom'\n";
+    assert_eq!(value(renamed).as_deref(), Some(">=1.7"));
+    // There is none of that path, and the one in its folder is another.
+    let none = format!("{include}project(':bom').name = 'z'\n");
+    assert_eq!(value(&none).as_deref(), Some(">=1.4"));
+}

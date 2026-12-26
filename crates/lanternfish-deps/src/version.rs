@@ -1707,6 +1707,14 @@ pub fn compat(
     if rules == Rules::Ecosystem || own.0 == Compat::Unknown {
         return own;
     }
+    // Which version of a range is forced goes by all that there are.
+    let forced = declared.filter(|c| c.starts_with("force="));
+    let several = matches!(forced.and_then(Takes::read), Some(Takes::Between(_)));
+    if several && own.0 == Compat::Satisfies {
+        let raw = declared.unwrap_or_default();
+        let note = format!("declared {raw}: one of several; published@HEAD {published}");
+        return (Compat::Unknown, Some(note));
+    }
     let as_maven = || {
         let maven = Rules::Ecosystem;
         compat_by(ecosystem, scheme, maven, constraint, locked, published).0

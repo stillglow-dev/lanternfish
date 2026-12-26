@@ -515,6 +515,11 @@ fn always() -> Arc<Cond> {
     Arc::new(Cond::All(Vec::new()))
 }
 
+/// The one that never does.
+fn never() -> Cond {
+    Cond::One(Vec::new())
+}
+
 fn not(cond: &Arc<Cond>) -> Arc<Cond> {
     Arc::new(Cond::Not(cond.clone()))
 }
@@ -557,6 +562,17 @@ pub(crate) fn steps(
         "all",
     ];
     if OWN.iter().any(|name| declared(name)) {
+        return None;
+    }
+    // A function of the script that has the name of a known one.
+    let calls = |k: usize| toks.get(k + 1).is_some_and(|t| t.is_p('('));
+    let own = |k: usize| {
+        toks.get(k).is_some_and(|t| {
+            let known = READS.contains(&t.text.as_str());
+            t.kind == Kind::Ident && known && calls(k) && declared(&t.text)
+        })
+    };
+    if (a..b).any(own) {
         return None;
     }
     let mut names = HashMap::new();
@@ -1304,16 +1320,22 @@ impl Closure<'_> {
             Alias::Name => Some(Cond::Name(is)),
             _ => None,
         };
-        let module = |t: &Tok| t.kind == Kind::Str && t.interp && self.is_module(&t.text);
-        let equal = |lhs: &[Tok], rhs: &[Tok]| -> Option<Cond> {
+        // `exact`: by `equals` and what goes by it. In Groovy a text with a
+        // value in it is no `String` then, and equal to none.
+        let equal = |lhs: &[Tok], rhs: &[Tok], exact: bool| -> Option<Cond> {
             let one = |a: &[Tok], b: &[Tok]| {
                 let [text] = b else {
                     return None;
                 };
-                let text = Is::Text(plain(text)?);
+                let text = plain(text)?;
                 match a {
-                    [t] if module(t) => Some(Cond::Module(text)),
-                    a => on(self.field(a)?, text),
+                    [t] if is_filled(t) => {
+                        if (exact && !self.kotlin) || self.never_is(&t.text, &text) {
+                            return Some(never());
+                        }
+                        self.filled(&t.text, text)
+                    }
+                    a => on(self.field(a)?, Is::Text(text)),
                 }
             };
             one(lhs, rhs).or_else(|| one(rhs, lhs))
@@ -1333,7 +1355,7 @@ impl Closure<'_> {
             let each = split_commas(inner).into_iter().map(|e| match &e[..] {
                 [text] => {
                     plain(text)?;
-                    equal(lhs, std::slice::from_ref(text)).map(Arc::new)
+                    equal(lhs, std::slice::from_ref(text), true).map(Arc::new)
                 }
                 _ => None,
             });
@@ -1347,9 +1369,15 @@ impl Closure<'_> {
                     && lhs.get(lhs.len() - 2).is_some_and(|t| t.is_p('.')) =>
             {
                 let (call, on_what) = (lhs.last()?, lhs.get(..lhs.len() - 2)?);
+                if call.is_id("equals") {
+                    return equal(on_what, std::slice::from_ref(text), true);
+                }
+                // `["g:a"].contains("${requested.group}:${requested.name}")`
+                if call.is_id("contains") && is_filled(text) {
+                    return among(std::slice::from_ref(text), on_what);
+                }
                 let text = plain(text)?;
                 let is = match call.text.as_str() {
-                    "equals" => return equal(on_what, toks.get(toks.len() - 2..toks.len() - 1)?),
                     "startsWith" => Is::Starts(text),
                     "endsWith" => Is::Ends(text),
                     "contains" => Is::Has(text),
@@ -1374,24 +1402,92 @@ impl Closure<'_> {
                 }
                 let eq = toks.iter().position(|t| t.is_p('=') || t.is_p('!'))?;
                 let rhs = toks.get(eq + 2..).filter(|_| toks[eq + 1].is_p('='))?;
-                let of = equal(toks.get(..eq)?, rhs)?;
+                let of = equal(toks.get(..eq)?, rhs, false)?;
                 Some(if toks[eq].is_p('!') { not(of) } else { of })
             }
         }
     }
 
-    /// Whether a text is `${requested.group}:${requested.name}`.
-    fn is_module(&self, text: &str) -> bool {
-        let part = |t: &str| {
-            let t = t.strip_prefix('$')?;
-            let t = t
-                .strip_prefix('{')
-                .and_then(|t| t.strip_suffix('}'))
-                .unwrap_or(t);
-            self.field(&lex(t, self.kotlin, 4))
+    /// That the text `of`, which has values in it, is `text`: it can be the
+    /// group, the name, or `${requested.group}:${requested.name}`.
+    fn filled(&self, of: &str, text: String) -> Option<Cond> {
+        let parts = self.parts(of)?;
+        let field = |part: &Part| match part {
+            Part::Value(value) => self.field(&lex(value, self.kotlin, 4)),
+            Part::Text(_) => None,
         };
-        text.split_once(':')
-            .is_some_and(|(g, n)| part(g) == Some(Alias::Group) && part(n) == Some(Alias::Name))
+        match &parts[..] {
+            [one] => match field(one)? {
+                Alias::Group => Some(Cond::Group(Is::Text(text))),
+                Alias::Name => Some(Cond::Name(Is::Text(text))),
+                _ => None,
+            },
+            [group, Part::Text(colon), name] if colon == ":" => {
+                let is = field(group) == Some(Alias::Group) && field(name) == Some(Alias::Name);
+                is.then_some(Cond::Module(Is::Text(text)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the text `of` can not come to be `text`, as what stands around
+    /// its values is not in that.
+    fn never_is(&self, of: &str, text: &str) -> bool {
+        let Some(parts) = self.parts(of) else {
+            return false;
+        };
+        let mut rest = text;
+        for part in &parts {
+            if let Part::Text(part) = part {
+                match rest.split_once(part.as_str()) {
+                    Some((_, after)) => rest = after,
+                    None => return true,
+                }
+            }
+        }
+        false
+    }
+
+    /// The parts of a text: what it says itself and its values. `None`: they
+    /// cannot be told apart.
+    fn parts(&self, of: &str) -> Option<Vec<Part>> {
+        let mut out: Vec<Part> = Vec::new();
+        let mut rest = of;
+        while let Some((before, after)) = rest.split_once('$') {
+            if !before.is_empty() {
+                out.push(Part::Text(before.to_string()));
+            }
+            let value = if let Some(inner) = after.strip_prefix('{') {
+                let (value, more) = inner.split_once('}')?;
+                if value.contains(['{', '"', '\'']) {
+                    return None;
+                }
+                rest = more;
+                value
+            } else {
+                // `$a.b` is one value in Groovy. The lexer has told the dot of
+                // Kotlin's apart.
+                let word = |c: char| c.is_alphanumeric() || c == '_';
+                let mut end = after.find(|c| !word(c)).unwrap_or(after.len());
+                while !self.kotlin
+                    && let Some(more) = after.get(end..).and_then(|t| t.strip_prefix('.'))
+                    && more.starts_with(|c: char| c.is_alphabetic() || c == '_')
+                {
+                    end = after.len() - more.len() + more.find(|c| !word(c)).unwrap_or(more.len());
+                }
+                let (value, more) = after.split_at(end);
+                rest = more;
+                value
+            };
+            if value.is_empty() {
+                return None;
+            }
+            out.push(Part::Value(value.to_string()));
+        }
+        if !rest.is_empty() {
+            out.push(Part::Text(rest.to_string()));
+        }
+        Some(out)
     }
 
     // ------------------------------------------------------------ rules
@@ -1563,6 +1659,18 @@ impl Closure<'_> {
         self.out = inner.out;
         Some(end + 1)
     }
+}
+
+/// A part of a text with values in it.
+enum Part {
+    Text(String),
+    /// The expression whose value is there.
+    Value(String),
+}
+
+/// Whether something is filled in into a text.
+fn is_filled(t: &Tok) -> bool {
+    t.kind == Kind::Str && t.interp && t.text.contains('$')
 }
 
 /// The package that `"g:a:1.5"` or `libs.x.get().toString()` names.

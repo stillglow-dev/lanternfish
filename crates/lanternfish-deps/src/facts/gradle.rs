@@ -491,6 +491,29 @@ impl GradleSnapshot {
             .unwrap_or_default()
     }
 
+    /// The script of the project that `path` names in that of the project `at`,
+    /// whose folder is `dir`. The settings say where it is; else it is in the
+    /// folder of its path, unless that is the one of another.
+    fn script_of(&self, root: &str, dir: &str, at: Option<&str>, path: &str) -> Option<&Text> {
+        let at = at.or((dir == root).then_some(":"));
+        let whole = match (path.starts_with(':'), at) {
+            (false, Some(at)) => format!("{}:{path}", at.trim_end_matches(':')),
+            _ => path.to_string(),
+        };
+        let path_of = |s: &Text| self.said.get(&s.path).and_then(|said| said.at.as_deref());
+        let of = project_dir(root, path);
+        let is = |s: &&Text| {
+            dirname(&s.path) == of
+                && script_kind(&s.path) == Some(ScriptKind::Build)
+                && path_of(s).is_none()
+        };
+        let mut of_build = self
+            .scripts
+            .iter()
+            .filter(|s| self.root_of(&s.path) == root);
+        (of_build.find(|s| path_of(s) == Some(&whole))).or_else(|| self.scripts.iter().find(is))
+    }
+
     fn cite(&self, path: &str, line: Option<u32>, blob: &str) -> Cite {
         Cite::new(&self.snapshot, path, line, blob)
     }
@@ -755,10 +778,7 @@ impl GradleSnapshot {
             }
             match &p.target {
                 PlatformTarget::Project(proj) => {
-                    let pdir = project_dir(&root, proj);
-                    let bom = self.scripts.iter().find(|s| {
-                        dirname(&s.path) == pdir && script_kind(&s.path) == Some(ScriptKind::Build)
-                    });
+                    let bom = self.script_of(&root, &dir, said.at.as_deref(), proj);
                     sources.push(Source {
                         seq,
                         kind,

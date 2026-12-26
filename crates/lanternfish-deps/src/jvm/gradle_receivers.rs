@@ -657,6 +657,8 @@ pub(super) struct Reader<'t> {
     longer: HashSet<&'t str>,
     /// The functions of the script, and the closures that are kept in it.
     pub kept: HashSet<&'t str>,
+    /// Functions that it imports. What they do is not known.
+    brought: HashSet<&'t str>,
     /// How often each name of one stands anywhere but in a call of it.
     handed: HashMap<&'t str, usize>,
     /// The first plugin that a block applies which makes the configurations of
@@ -770,6 +772,7 @@ impl<'t> Reader<'t> {
             declared,
             longer,
             kept,
+            brought: (0..toks.len()).filter_map(|i| imported(toks, i)).collect(),
             handed,
             of_java: of_java(toks, m),
             bodies: if kotlin { bodies(toks, m) } else { Vec::new() },
@@ -1220,7 +1223,12 @@ impl<'t> Reader<'t> {
     /// a parameter of a block that is open.
     pub(super) fn is_declared(&self, name: &str) -> bool {
         let parameter = |b: &Meaning| b.named.iter().any(|(n, _)| n == name);
-        self.is_variable(name) || self.kept.contains(name) || self.open.iter().any(parameter)
+        self.is_variable(name) || self.is_own(name) || self.open.iter().any(parameter)
+    }
+
+    /// Whether a function that the script has or imports is called `name`.
+    pub(super) fn is_own(&self, name: &str) -> bool {
+        self.kept.contains(name) || self.brought.contains(name)
     }
 
     /// The block of `if (name == "x") {` in one for several projects is for
@@ -1240,7 +1248,7 @@ impl<'t> Reader<'t> {
         let Some(toks) = args.and_then(|(a, b)| self.toks.get(a..b)) else {
             return;
         };
-        if toks.len() > MAX_CHAIN {
+        if toks.len() > MAX_CHAIN || self.has_own_calls(toks) {
             return;
         }
         // The project that the condition asks for its name.
@@ -1270,11 +1278,11 @@ impl<'t> Reader<'t> {
                     .is_some_and(|t| t.is_id("name") || t.is_id("path"))
             };
             let first = t.kind == Kind::Ident && !(k > 0 && is(k - 1, '.'));
-            let (place, name) = if first && member(k) && !self.is_declared(&t.text) {
-                (own.clone(), None)
+            let (place, name, at) = if first && member(k) && !self.is_declared(&t.text) {
+                (own.clone(), None, k)
             } else if first && is(k + 1, '.') && member(k + 2) {
                 let named = !["project", "this"].contains(&t.text.as_str());
-                (of(&t.text), named.then(|| t.text.clone()))
+                (of(&t.text), named.then(|| t.text.clone()), k + 2)
             } else {
                 plain.push(t.clone());
                 k += 1;
@@ -1295,9 +1303,8 @@ impl<'t> Reader<'t> {
                 ..t.clone()
             };
             plain.extend([like(Kind::Ident, "it"), like(Kind::Punct, ".")]);
-            k += if member(k) && !is(k + 1, '.') { 0 } else { 2 };
-            plain.extend(toks.get(k).cloned());
-            k += 1;
+            plain.extend(toks.get(at).cloned());
+            k = at + 1;
         }
         let Some((place, name)) = whose else {
             return;
@@ -2003,7 +2010,9 @@ impl<'t> Reader<'t> {
             ("this", _) if self.blocks().iter().any(|b| b.class) => return Thing::Unknown,
             ("this", _) => return Thing::Project(Place::own()),
             ("delegate", _) => return self.delegate(),
-            ("listOf" | "setOf" | "listOfNotNull", Some((a, b))) => return self.list(a, b, depth),
+            ("listOf" | "setOf" | "listOfNotNull", Some((a, b))) if !self.is_own(part.name) => {
+                return self.list(a, b, depth);
+            }
             ("gradle", None) if !self.is_shadowed("gradle") => return Thing::Build,
             ("resolutionStrategy", _) => {
                 return match self.strategy(false) {
@@ -2324,7 +2333,19 @@ impl<'t> Reader<'t> {
         if body.is_empty() || body.len() > MAX_CHAIN {
             return Pred::Unknown;
         }
+        if self.has_own_calls(body) {
+            return Pred::Unknown;
+        }
         self.known_texts(condition(body, it, 0))
+    }
+
+    /// Whether something is called in `toks` that the script itself declares.
+    fn has_own_calls(&self, toks: &[Tok]) -> bool {
+        toks.windows(2).any(|w| {
+            matches!(w, [name, open] if open.is_p('(')
+                && name.kind == Kind::Ident
+ && self.is_own(name.text.as_str()))
+        })
     }
 }
 
@@ -2372,7 +2393,7 @@ fn kept<'t>(toks: &'t [Tok], m: &[usize]) -> (HashSet<&'t str>, HashMap<&'t str,
     for (i, t) in toks.iter().enumerate() {
         let before = i.checked_sub(1).and_then(|k| toks.get(k));
         if t.is_id("fun") {
-            // `fun Project.pin(`, `fun <T> pin(`
+            // `fun Project.pin(, `fun <T> pin(`
             let open = (i + 1..i + 24).find(|k| is(*k, '('));
             let name = open.and_then(|k| toks.get(k.checked_sub(1)?));
             kept.extend(name.map(|t| t.text.as_str()));
@@ -2402,6 +2423,23 @@ fn kept<'t>(toks: &'t [Tok], m: &[usize]) -> (HashSet<&'t str>, HashMap<&'t str,
         }
     }
     (kept, handed)
+}
+
+/// The function that the `import` at `i` brings in, unless it is one of
+/// Kotlin, Java or Gradle.
+fn imported(toks: &[Tok], i: usize) -> Option<&str> {
+    let line = toks.get(i).filter(|t| t.is_id("import"))?.line;
+    let rest = toks.get(i + 1..)?;
+    let of = rest.iter().take_while(|t| t.line == line && !t.is_p(';'));
+    if of.clone().any(|t| t.is_p('*')) {
+        return None;
+    }
+    let mut names = of.filter(|t| t.kind == Kind::Ident && !t.is_id("static"));
+    let first = names.next()?;
+    let known = ["kotlin", "java", "javax", "groovy"].contains(&first.text.as_str())
+        || rest.get(2).is_some_and(|t| t.is_id("gradle"));
+    let last = names.last().filter(|_| !known)?;
+    (last.text.starts_with(char::is_lowercase)).then_some(last.text.as_str())
 }
 
 /// `toks` without the brackets around all of them.
