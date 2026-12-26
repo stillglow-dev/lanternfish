@@ -3477,6 +3477,85 @@ fn maven_what_a_parent_lists_is_kept_once_for_each_publisher() {
     }
 }
 
+/// A parent at more places than are told apart, all of which list a package
+/// alike: the version that the module itself manages stands. If they do not
+/// agree, that there are too many is told.
+#[test]
+fn maven_many_parents_that_list_the_same_are_as_one() {
+    let main = "refs/heads/main";
+    let refs: Vec<String> = (0..64).map(|i| format!("refs/heads/r{i:02}")).collect();
+    let app = pom_of(
+        "mid",
+        "app",
+        &managing_all(&left_with("<version>1</version>")),
+    );
+    let lists = |more: &str| listing(&left_with(more));
+    let top = pom_of("", "top", &lists(""));
+    // `all`: how many places. `odd`: what the last one has in its place. `up`:
+    // the parent above the many lists it.
+    let of = |all: usize, odd: Option<&str>, up: bool, hidden: &dyn Fn(&str) -> bool| {
+        let (above, body) = if up {
+            ("top", String::new())
+        } else {
+            ("", lists(""))
+        };
+        let one = pom_of(above, "mid", &body);
+        let odd = odd.map(|body| pom_of(above, "mid", body));
+        let mut spec: Vec<Spec<'_>> = vec![
+            ("app", main, vec![("pom.xml", app.as_str())]),
+            ("top", main, vec![("pom.xml", top.as_str())]),
+        ];
+        for (i, rf) in refs.iter().take(all).enumerate() {
+            let text = odd.as_ref().filter(|_| i + 1 == all).unwrap_or(&one);
+            spec.push(("mid", rf.as_str(), vec![("pom.xml", text.as_str())]));
+        }
+        let hide = |r: &str, rf: &str| r == "mid" && hidden(rf);
+        let seen = assert_hidden_equals_absent(&spec, "app", main, "pom.xml", &hide);
+        let m = module_facts(&maven_snaps(&spec), "app", main, "pom.xml");
+        let f = m
+            .facts
+            .iter()
+            .find(|f| f.name == "x:left" && f.role == Role::Direct);
+        let s = select(&m.sources, f?, Slot::Build, &|r, rf| !hide(r, rf));
+        assert_eq!(
+            s.is_some(),
+            seen.keys().any(|k| k.starts_with("x:left Direct "))
+        );
+        s
+    };
+    let nobody = |_: &str| false;
+    for up in [false, true] {
+        for all in [1, 16, 17, 64] {
+            let s = of(all, None, up, &nobody).expect("it is listed");
+            assert_eq!(s.value.as_deref(), Some("1"), "{all} {up}: {s:?}");
+            // Each of the places is cited, as for a few.
+            let places = |s: &Selection| {
+                let own = s.hops.iter().map(|h| h.at.render());
+                let all: BTreeSet<String> = own.chain(s.also.iter().cloned()).collect();
+                all.iter().filter(|c| c.starts_with("mid@")).count()
+            };
+            assert!(places(&s) >= all, "{all} {up}: {s:?}");
+            // As many again, and more, that are not seen.
+            let half = |rf: &str| {
+                refs.iter()
+                    .position(|r| r == rf)
+                    .is_some_and(|i| i % 3 == 0)
+            };
+            let s = of(all, None, up, &half);
+            assert_eq!(s.and_then(|s| s.value).is_some(), all > 1, "{all} {up}");
+        }
+    }
+    // One of them does not list it, or gives it another scope.
+    for odd in ["", &lists("<scope>test</scope>")] {
+        let s = of(17, Some(odd), false, &nobody).expect("it is listed");
+        assert_eq!(s.reason.as_deref(), Some("tie_cap g:mid:1"), "{s:?}");
+        // Without that one the others agree.
+        let last = |rf: &str| rf == refs[17];
+        let s = of(18, Some(odd), false, &last).expect("it is listed");
+        assert_eq!(s.value.as_deref(), Some("1"), "{s:?}");
+    }
+}
+
 /// A rule for a whole group applies to what a platform lists, and tells of
 /// it only to who sees that platform.
 #[test]

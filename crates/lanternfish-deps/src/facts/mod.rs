@@ -26,7 +26,7 @@ pub mod sample;
 pub mod serve;
 pub mod store;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -1012,6 +1012,77 @@ pub(crate) fn is_told(
         .any(|s| s.is_capped() && s.unknown_reason() == reason && on_a_seen_way(&at, s.under))
 }
 
+/// The candidates that need one publisher of a parent, for each of them that
+/// the caller sees.
+type Alike<'a> = Vec<Vec<&'a Candidate>>;
+
+/// A parent with more visible publishers than are told apart ([`MAX_TIES`]) all
+/// of which list the fact, and give it the same answer from a source before
+/// that parent: its index, and the candidates by publisher, in the same order.
+/// `cut`: the sources of which not all publishers are stored.
+fn alike<'a>(
+    sources: &[Source],
+    seen: &[Vec<u32>],
+    cut: &[bool],
+    cands: &[&'a Candidate],
+) -> Option<(usize, Alike<'a>)> {
+    let at = |seq: u32| sources.iter().position(|s| s.seq == seq);
+    // Another publisher on the way, by its place: its number is not the same
+    // under each publisher of the parent.
+    let place = |(seq, tie): (u32, u32)| {
+        let s = sources.get(at(seq)?)?;
+        let p = s.publishers.get((tie as usize).checked_sub(1)?)?;
+        Some((&s.ga, &s.version, &p.repo_id, &p.ref_name))
+    };
+    let many = sources.iter().zip(seen).enumerate();
+    let mut many =
+        many.filter(|(i, (s, el))| !s.local && el.len() > MAX_TIES && cut.get(*i) == Some(&false));
+    many.find_map(|(i, (s, el))| {
+        let mut of: BTreeMap<u32, Vec<&'a Candidate>> = BTreeMap::new();
+        for c in cands {
+            for (_, tie) in c.needs.iter().filter(|(seq, _)| *seq == s.seq) {
+                of.entry(*tie).or_default().push(*c);
+            }
+        }
+        let of: Option<Alike<'a>> = el.iter().map(|t| of.remove(t)).collect();
+        let of = of?;
+        let first = of.first()?;
+        let same = |a: &Candidate, b: &Candidate| {
+            let others = |c: &Candidate| -> Option<Vec<_>> {
+                let more = c.needs.iter().filter(|(seq, _)| *seq != s.seq);
+                more.map(|n| place(*n)).collect()
+            };
+            (
+                a.rank, a.tie, &a.value, a.kind, &a.source, &a.reason, a.scope,
+            ) == (
+                b.rank, b.tie, &b.value, b.kind, &b.source, &b.reason, b.scope,
+            ) && others(a).is_some_and(|x| Some(x) == others(b))
+        };
+        let listed = |c: &Candidate| c.hops.iter().any(|h| h.role == "inherited");
+        let near = |c: &Candidate| at(c.rank).is_some_and(|r| r < i);
+        let all = of.iter().all(|other| {
+            other.len() == first.len() && other.iter().zip(first).all(|(a, b)| same(a, b))
+        });
+        (all && first.iter().all(|c| listed(c) && near(c))).then_some((i, of))
+    })
+}
+
+/// What walks with the first publisher of `of` came to, for each of them.
+/// `None` if one ended elsewhere.
+fn for_each_alike(outcomes: Vec<Outcome>, of: &Alike<'_>) -> Option<Vec<Outcome>> {
+    let mut out = Vec::new();
+    for o in outcomes {
+        let Outcome::Value(c, notes) = o else {
+            return None;
+        };
+        let k = of.first()?.iter().position(|x| **x == c)?;
+        for all in of {
+            out.push(Outcome::Value((*all.get(k)?).clone(), notes.clone()));
+        }
+    }
+    Some(out)
+}
+
 /// `declared`: the slot exists without a candidate too.
 fn select_if(
     sources: &[Source],
@@ -1041,6 +1112,8 @@ fn select_if(
             }
         })
         .collect();
+    // Not all of these are stored, whoever asks.
+    let cut: Vec<bool> = owned.iter().map(Source::is_capped).collect();
     let mut elig: Vec<Vec<u32>> = Vec::with_capacity(owned.len());
     for (s, el) in owned.iter_mut().zip(&seen) {
         let capped =
@@ -1104,18 +1177,30 @@ fn select_if(
         return None;
     }
 
-    let mut w = Walk {
-        sources: &owned,
-        cands,
-        combine: fact.combine,
-        elig,
-        by_seq,
-        worlds: 1,
-        capped: false,
+    let walked = |elig: Vec<Vec<u32>>| {
+        let mut w = Walk {
+            sources: &owned,
+            cands: cands.clone(),
+            combine: fact.combine,
+            elig,
+            by_seq: by_seq.clone(),
+            worlds: 1,
+            capped: false,
+        };
+        let mut world = vec![None; owned.len()];
+        let outcomes = w.walk(0, &mut world, Vec::new(), Vec::new());
+        (outcomes, w.capped)
     };
-    let mut world = vec![None; owned.len()];
-    let outcomes = w.walk(0, &mut world, Vec::new(), Vec::new());
-    if w.capped {
+    // One walk stands for all publishers of a parent that list the fact alike.
+    let alike = alike(&owned, &seen, &cut, &cands).and_then(|(i, of)| {
+        let mut one = elig.clone();
+        *one.get_mut(i)? = seen.get(i)?.iter().take(1).copied().collect();
+        let (outcomes, capped) = walked(one);
+        let all = for_each_alike(outcomes, &of).filter(|_| !capped)?;
+        Some((all, capped))
+    });
+    let (outcomes, capped) = alike.unwrap_or_else(|| walked(elig));
+    if capped {
         return Some(Selection {
             value: None,
             kind: ValueKind::Unresolved,
