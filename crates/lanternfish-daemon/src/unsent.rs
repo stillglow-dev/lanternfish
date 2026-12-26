@@ -124,7 +124,8 @@ fn set(s: &TcpStream, option: libc::c_int, to: usize) -> io::Result<()> {
 
 /// Bytes the kernel holds that `s` has to send or that its peer has not
 /// acknowledged. None after a reset. A system that cannot tell counts as
-/// none: the connection is closed as usual.
+/// none, and so does a read that fails, on macOS also that of the state: the
+/// connection is closed as usual, and its place is free.
 fn held(s: &TcpStream) -> usize {
     #[cfg(target_os = "linux")]
     {
