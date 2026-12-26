@@ -1176,7 +1176,7 @@ fn maven_hostile_inputs_are_bounded() {
 
 use super::gradle::GradleSnapshot;
 
-fn gradle_facts(spec: &[Spec<'_>], repo: &str, path: &str) -> ModuleFacts {
+pub(super) fn gradle_facts(spec: &[Spec<'_>], repo: &str, path: &str) -> ModuleFacts {
     let msnaps = maven_snaps(spec);
     let mc = MavenCorpus::new(&msnaps, &Limits::DEFAULT);
     let si = spec.iter().position(|(r, _, _)| *r == repo).expect("repo");

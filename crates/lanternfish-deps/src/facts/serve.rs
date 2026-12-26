@@ -179,8 +179,9 @@ impl<'c> Sources<'c> {
 /// The module reasons a caller may see. `bom_cap` / `source_cap` /
 /// `managed_cap` are budgeted per owner and reported here only for the module's
 /// own content (a publisher's shows through its cap sentinels and notes, in the
-/// worlds that use it). `corpus_cap` (the module-wide memory ceiling) is shown to
-/// everyone: an incomplete answer is never silent.
+/// worlds that use it). `corpus_cap` (the module-wide ceiling on sources and on
+/// ways through parents) is shown to everyone: an incomplete answer is never
+/// silent.
 pub(super) fn visible_reasons(
     reasons: Vec<String>,
     sources: &[Source],
@@ -581,16 +582,43 @@ pub fn build_facts(
             .then_with(|| scope_rank(&a.scope).cmp(&scope_rank(&b.scope)))
             .then_with(|| a.condition.cmp(&b.condition))
     });
+    // Modules asked for that have no fact here: what a cap left out can be
+    // what was asked for.
+    let with_facts: HashSet<i64> = kept.iter().map(|(mid, _)| *mid).collect();
+    let mut without: Vec<(i64, String)> = Vec::new();
+    let mut st = conn.prepare_cached(
+        "SELECT m.id, m.manifest_path, m.path, m.role
+           FROM module m JOIN bf_module b ON b.module_id = m.id
+          WHERE m.snapshot_id = ?1 AND b.reasons != '[]' ORDER BY m.id",
+    )?;
+    let mut rows = st.query(params![sid])?;
+    while let Some(r) = rows.next()? {
+        let (mid, manifest, path): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let primary = r.get::<_, String>(3)? == "primary";
+        if !with_facts.contains(&mid)
+            && module_ok(&manifest, &path)
+            && (ff.module.is_some() || ff.include_nonprimary || primary)
+        {
+            without.push((mid, manifest));
+        }
+    }
     out.total = kept.len();
     out.truncated = kept.len() > ff.limit;
     kept.truncate(ff.limit);
-    let mut mods: BTreeMap<String, i64> = BTreeMap::new();
+    // By manifest: the module, and whether it has a fact in the answer.
+    let mut mods: BTreeMap<String, (i64, bool)> = BTreeMap::new();
     for (mid, f) in &kept {
-        mods.entry(f.module.clone()).or_insert(*mid);
+        mods.entry(f.module.clone()).or_insert((*mid, true));
     }
-    for (module, mid) in mods {
+    for (mid, module) in without {
+        mods.entry(module).or_insert((mid, false));
+    }
+    for (module, (mid, has_fact)) in mods {
         let reasons = super::store::read_reasons(conn, mid)?;
-        let reasons = visible_reasons(reasons, src.get(mid)?, vis);
+        let mut reasons = visible_reasons(reasons, src.get(mid)?, vis);
+        if !has_fact {
+            reasons.retain(|r| is_cap_reason(r));
+        }
         if !reasons.is_empty() {
             out.module_reasons.push(ModuleReasons { module, reasons });
         }

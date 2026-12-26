@@ -655,3 +655,56 @@ fn kotlin_shorthand_fact_joins_its_graph_row() {
         assert_eq!(rows, 1, "{name}");
     }
 }
+
+/// A module that a cap left without any fact is named with that cap in its build
+/// facts, and the command that lists versions says that its answer is cut short.
+#[test]
+fn a_module_without_a_fact_still_names_its_cap() {
+    use lanternfish_deps::facts::serve::{FactFilters, build_facts};
+    let pom = |id: &str, more: &str| {
+        format!(
+            "<project><groupId>g</groupId><artifactId>{id}</artifactId><version>1</version>{more}</project>"
+        )
+    };
+    // More publishers of its parent than are read.
+    let up = "<parent><groupId>g</groupId><artifactId>up</artifactId><version>1</version><relativePath/></parent>";
+    let names: Vec<String> = (0..70).map(|i| format!("h/up{i:02}")).collect();
+    let app = ("h/app", vec![("pom.xml", pom("app", up))]);
+    let mut repos: Vec<RepoSpec<'_>> = vec![app];
+    repos.extend(
+        names
+            .iter()
+            .map(|n| (n.as_str(), vec![("pom.xml", pom("up", ""))])),
+    );
+    let dir = std::env::temp_dir().join(format!("lf-names-its-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, repos, capped) in [("few", &repos[..2], false), ("many", &repos[..], true)] {
+        let conn = graph(repos);
+        let ff = FactFilters {
+            module: None,
+            coordinate: None,
+            scopes: Vec::new(),
+            include_lock_only: false,
+            include_nonprimary: false,
+            limit: 100,
+        };
+        let out = build_facts(&conn, "h/app", MAIN, &ff, &Visible::All).unwrap();
+        assert!(out.results.is_empty(), "{name}: {out:?}");
+        let said = format!("{:?}", out.module_reasons);
+        assert_eq!(said.contains("tie_cap g:up:1"), capped, "{name}: {said}");
+        let path = dir.join(format!("{name}.db"));
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lanternfish-deps"))
+            .args(["query", "--db"])
+            .arg(&path)
+            .args(["resolved-versions", "maven:x:any"])
+            .output()
+            .unwrap();
+        assert!(ran.status.success(), "{name}: {ran:?}");
+        let out: serde_json::Value = serde_json::from_slice(&ran.stdout).unwrap();
+        assert_eq!(out["complete"] == false, capped, "{name}: {out}");
+        assert_eq!(out["cut_short"].is_array(), capped, "{name}: {out}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

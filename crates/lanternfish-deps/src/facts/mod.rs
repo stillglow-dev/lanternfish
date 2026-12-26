@@ -67,8 +67,9 @@ use crate::version::Version;
 /// profile changes is there only with the parents that lead to its property.
 /// 14: a cycle and a chain that is too long are told to who sees all of it.
 /// 15: more ways through the publishers of parents are read, and where they
-/// are cut is told.
-pub const RESOLVER_VERSION: &str = "15";
+/// are cut is told. 16: the managed entries of one publisher have their own
+/// room, whatever others have.
+pub const RESOLVER_VERSION: &str = "16";
 
 /// The note of a rule that applies to a name only because a platform lists
 /// that name.

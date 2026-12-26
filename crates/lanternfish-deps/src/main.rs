@@ -569,13 +569,33 @@ fn run_query(db: PathBuf, common: Common, q: Query) -> Result<()> {
                 by_repo,
                 limit: f.limit,
             };
-            serde_json::to_string_pretty(&lanternfish_deps::facts::serve::resolved_versions(
-                &conn, &c, &rf, &vis,
-            )?)?
+            let out = lanternfish_deps::facts::serve::resolved_versions(&conn, &c, &rf, &vis)?;
+            let cut = |(repo, r, why): &(String, String, String)| serde_json::json!({"repo": repo, "ref": r, "reason": why});
+            let cut_short: Vec<_> = out.capped_at.iter().map(cut).collect();
+            let complete = (!cut_short.is_empty()).then_some(false);
+            serde_json::to_string_pretty(&Versions {
+                out,
+                complete,
+                cut_short,
+            })?
         }
     };
     println!("{json}");
     Ok(())
+}
+
+/// The answer of `resolved-versions`. Without `cut_short` a caller could take
+/// it for complete.
+#[derive(Serialize)]
+struct Versions {
+    #[serde(flatten)]
+    out: lanternfish_deps::facts::serve::RvOut,
+    /// `false` where a cap cut something short.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    complete: Option<bool>,
+    /// Modules whose facts a cap cut short: the coordinate may be there too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cut_short: Vec<serde_json::Value>,
 }
 
 /// `--visible` entries: repo ids (every ref) or `repo@refs/...` pairs (D18);

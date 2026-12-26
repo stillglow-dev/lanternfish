@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use super::serve::visible_reasons;
-use super::tests::{Spec, listing, maven_snaps, module_facts};
+use super::tests::{Spec, gradle_facts, listing, maven_snaps, module_facts};
 use super::*;
 use crate::query::Visible;
 
@@ -28,6 +28,11 @@ impl Told {
 /// The module `pom.xml` of `app` for who sees these places.
 fn told(spec: &[Spec<'_>], sees: &dyn Fn(&str, &str) -> bool) -> Told {
     let m = module_facts(&maven_snaps(spec), "app", MAIN, "pom.xml");
+    told_of(&m, spec, sees)
+}
+
+/// The same of the module `m`.
+fn told_of(m: &ModuleFacts, spec: &[Spec<'_>], sees: &dyn Fn(&str, &str) -> bool) -> Told {
     let refs: HashSet<(String, String)> = spec
         .iter()
         .filter(|(r, f, _)| sees(r, f))
@@ -632,5 +637,132 @@ fn publishers_that_are_not_seen_take_no_way_from_others() {
                 );
             }
         }
+    }
+}
+
+// ------------------------------------------------- the room of a publisher
+
+/// Nine publishers with as many entries as one may have, all under names that
+/// come first.
+fn full_publishers(name: &str) -> Vec<(String, String)> {
+    let of = |i: usize| {
+        let one = |e: usize| {
+            let at = format!("<artifactId>h{i}e{e}</artifactId><version>1</version>");
+            format!("<dependency><groupId>a</groupId>{at}</dependency>")
+        };
+        let all: String = (0..maven::MAX_MANAGED_FACTS).map(one).collect();
+        (format!("full{i}"), pom_at(name, None, &managed(&all)))
+    };
+    (0..9).map(of).collect()
+}
+
+const PLATFORM: &str =
+    "plugins { id 'java-library' }\ndependencies {\n  api platform('g:up:1')\n}\n";
+
+/// `app` as a Maven and as a Gradle module.
+fn both_modules(spec: &[Spec<'_>]) -> [ModuleFacts; 2] {
+    [
+        module_facts(&maven_snaps(spec), "app", MAIN, "pom.xml"),
+        gradle_facts(spec, "app", "build.gradle"),
+    ]
+}
+
+/// However much the publishers of its parent have, the managed entries of a
+/// module's own content are there, and nothing is cut.
+#[test]
+fn publishers_do_not_push_out_what_a_module_manages() {
+    let own = entry("own", "<version>1</version>") + &entry("too", "<version>2</version>");
+    let app = pom_at("app", Some(("up", "")), &managed(&own));
+    let full = full_publishers("up");
+    let mut spec: Vec<Spec<'_>> = vec![("app", MAIN, vec![("pom.xml", app.as_str())])];
+    for (r, text) in &full {
+        spec.push((r, MAIN, vec![("pom.xml", text.as_str())]));
+    }
+    let some = both(&spec, &|r, _| r.starts_with("full"), "all of them");
+    let all = told(&spec, &|_, _| true);
+    for told in [&some, &all] {
+        assert!(told.has("x:own Managed") && told.has("x:too Managed"));
+        assert!(told.reasons.is_empty(), "{:?}", told.reasons);
+    }
+}
+
+/// The same for what a Gradle script forces, and its platforms.
+#[test]
+fn publishers_do_not_push_out_what_a_script_forces() {
+    let app =
+        format!("{PLATFORM}configurations.all {{ resolutionStrategy {{ force 'x:own:1' }} }}\n");
+    let full = full_publishers("up");
+    let mut spec: Vec<Spec<'_>> = vec![("app", MAIN, vec![("build.gradle", app.as_str())])];
+    let alone = told_of(
+        &gradle_facts(&spec, "app", "build.gradle"),
+        &spec,
+        &|_, _| true,
+    );
+    for (r, text) in &full {
+        spec.push((r, MAIN, vec![("pom.xml", text.as_str())]));
+    }
+    let m = gradle_facts(&spec, "app", "build.gradle");
+    let some = told_of(&m, &spec, &|r, _| r == "app");
+    assert_eq!(some, alone);
+    let all = told_of(&m, &spec, &|_, _| true);
+    for told in [&some, &all] {
+        assert!(told.has("x:own Managed"));
+        assert!(!told.reasons.contains(&"corpus_cap".to_string()));
+    }
+}
+
+/// What a parent or platform that is seen manages stays, whatever its other
+/// publishers have, and no cap is named.
+#[test]
+fn what_a_seen_parent_manages_stays_whatever_others_have() {
+    let app = pom_at("app", Some(("up", "")), "");
+    let seen = pom_at("up", None, &managed(&entry("from", "<version>4</version>")));
+    let full = full_publishers("up");
+    let files = vec![("pom.xml", app.as_str()), ("build.gradle", PLATFORM)];
+    let mut spec: Vec<Spec<'_>> = vec![
+        ("app", MAIN, files),
+        ("seen", MAIN, vec![("pom.xml", seen.as_str())]),
+    ];
+    let alone = both_modules(&spec).map(|m| told_of(&m, &spec, &|_, _| true));
+    for (r, text) in &full {
+        spec.push((r, MAIN, vec![("pom.xml", text.as_str())]));
+    }
+    for (m, alone) in both_modules(&spec).iter().zip(alone) {
+        assert!(alone.has("x:from Managed"), "{alone:?}");
+        let some = told_of(m, &spec, &|r, _| r == "app" || r == "seen");
+        assert_eq!(some, alone);
+        let first = told_of(m, &spec, &|r, _| r == "app" || r == "full0");
+        let last = told_of(m, &spec, &|r, _| r == "app" || r == "full8");
+        assert!(first.has("a:h0e0 Managed") && last.has("a:h8e8191 Managed"));
+    }
+}
+
+/// What a publisher has past its own limit is left out, whether or not another
+/// one lists the same name.
+#[test]
+fn an_entry_past_the_limit_is_left_out_whoever_else_lists_it() {
+    let app = pom_at("app", Some(("up", "")), "");
+    let one = |e: usize| entry(&format!("e{e:05}"), "<version>1</version>");
+    let most = maven::MAX_MANAGED_FACTS;
+    let all: String = (0..=most).map(one).collect();
+    let seen = pom_at("up", None, &managed(&all));
+    let last = pom_at("up", None, &managed(&one(most)));
+    let files = vec![("pom.xml", app.as_str()), ("build.gradle", PLATFORM)];
+    let mut spec: Vec<Spec<'_>> = vec![
+        ("app", MAIN, files),
+        ("seen", MAIN, vec![("pom.xml", seen.as_str())]),
+    ];
+    let alone = both_modules(&spec).map(|m| told_of(&m, &spec, &|_, _| true));
+    spec.push(("other", MAIN, vec![("pom.xml", last.as_str())]));
+    let name = |e: usize| format!("x:e{e:05} Managed");
+    for (m, alone) in both_modules(&spec).iter().zip(alone) {
+        assert!(alone.has(&name(most - 1)) && !alone.has(&name(most)));
+        let some = told_of(m, &spec, &|r, _| r != "other");
+        assert!(
+            some == alone,
+            "the last entry is there: {}",
+            some.has(&name(most))
+        );
+        assert!(told_of(m, &spec, &|r, _| r != "seen").has(&name(most)));
     }
 }

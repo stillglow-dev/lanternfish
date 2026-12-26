@@ -49,6 +49,7 @@
 //! - **Plugins**: `build-plugin` facts for declared versions, versionless
 //!   ones from `pluginManagement` of the parent chain.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::{
@@ -60,12 +61,10 @@ use crate::jvm::{join, version_constraint, xml};
 use crate::model::{Ecosystem, Scope, SnapshotId};
 use crate::parser::{Limits, SourceFile, basename, dirname};
 
-/// Most managed facts per module (spring-boot-dependencies alone manages
-/// about a thousand coordinates); the rest is a module reason.
+/// Most managed facts for the module's own content and for each publisher
+/// (spring-boot-dependencies alone manages about a thousand coordinates). There
+/// is no total for a module: one publisher would take the room of another.
 pub const MAX_MANAGED_FACTS: usize = 8192;
-/// Most managed facts per module, every owner together (memory bound,
-/// reported as `corpus_cap`).
-pub const MAX_MANAGED_TOTAL: usize = 65536;
 /// Most BOM imports followed per module, across nesting (design §8).
 pub const MAX_BOM_IMPORTS: usize = 256;
 /// Longest interpolated string.
@@ -2024,7 +2023,6 @@ impl Builder<'_, '_> {
         // or the publisher a candidate comes from): a hidden BOM's entries
         // never push a visible one's out. A dropped fact shows as
         // `managed_cap` on what owned it.
-        let mut n_managed = 0usize;
         let mut per_owner: HashMap<Option<(u32, u32)>, usize> = HashMap::new();
         for ((plugin, name, variant, cond), cands) in &managed {
             if *plugin {
@@ -2035,25 +2033,27 @@ impl Builder<'_, '_> {
                 .filter(|h| h.c.slot == Slot::Build)
                 .map(|h| self.owner_of(&h.c))
                 .collect();
-            let open: Vec<Option<(u32, u32)>> = owners
-                .iter()
-                .copied()
-                .filter(|o| per_owner.get(o).copied().unwrap_or(0) < MAX_MANAGED_FACTS)
-                .collect();
-            if open.is_empty() {
-                for o in &owners {
-                    self.note_managed_cap(*o);
-                }
-                continue;
+            // Each owner by itself: whether another lists the name too decides
+            // nothing for it.
+            let (open, full): (Vec<_>, Vec<_>) = owners
+                .into_iter()
+                .partition(|o| per_owner.get(o).copied().unwrap_or(0) < MAX_MANAGED_FACTS);
+            for o in &full {
+                self.note_managed_cap(*o);
             }
-            n_managed += 1;
-            if n_managed > MAX_MANAGED_TOTAL {
-                self.reasons.insert("corpus_cap".into());
-                break;
+            if open.is_empty() {
+                continue;
             }
             for o in open {
                 *per_owner.entry(o).or_insert(0) += 1;
             }
+            let mut cands = Cow::Borrowed(cands);
+            if !full.is_empty() {
+                cands
+                    .to_mut()
+                    .retain(|h| !full.contains(&self.owner_of(&h.c)));
+            }
+            let cands = &*cands;
             let scope = self.fact_scope(cands);
             let mut notes = Vec::new();
             let cands = if cond.is_some() {

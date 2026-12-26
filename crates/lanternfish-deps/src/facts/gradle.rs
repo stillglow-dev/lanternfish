@@ -971,47 +971,36 @@ impl GradleSnapshot {
         // Budgeted per owner (the script's own content, or one platform
         // publisher), as for Maven: a hidden platform's entries never push
         // a visible one's out.
-        let mut n = 0usize;
         let mut per_owner: BTreeMap<Option<(u32, u32)>, usize> = BTreeMap::new();
+        // Names past the limit of an owner: it does not manage them here.
+        let mut past: BTreeSet<(String, Option<(u32, u32)>)> = BTreeSet::new();
         for name in managed {
-            let owners: BTreeSet<Option<(u32, u32)>> = platform_cands
-                .get(&name)
-                .map(|cs| {
-                    cs.iter()
-                        .map(|c| (c.tie > 0).then_some((c.rank, c.tie)))
-                        .collect()
-                })
-                .unwrap_or_else(|| [None].into_iter().collect());
-            let open: Vec<Option<(u32, u32)>> = owners
-                .iter()
-                .copied()
-                .filter(|o| per_owner.get(o).copied().unwrap_or(0) < MAX_GRADLE_FACTS)
+            let cands = platform_cands.get(&name).into_iter().flatten();
+            let mut owners: BTreeSet<Option<(u32, u32)>> = cands
+                .map(|c| (c.tie > 0).then_some((c.rank, c.tie)))
                 .collect();
-            if open.is_empty() {
-                for o in owners {
-                    match o {
-                        None => {
-                            reasons.insert("managed_cap".into());
-                        }
-                        Some((seq, tie)) => {
-                            if let Some(p) = sources
-                                .iter_mut()
-                                .find(|s| s.seq == seq)
-                                .and_then(|s| s.publishers.get_mut((tie as usize).checked_sub(1)?))
-                            {
-                                if !p.notes.iter().any(|x| x == "managed_cap") {
-                                    p.notes.push("managed_cap".into());
-                                }
-                            }
-                        }
+            if forced.contains(&name) {
+                owners.insert(None);
+            }
+            let (open, full): (Vec<_>, Vec<_>) = owners
+                .into_iter()
+                .partition(|o| per_owner.get(o).copied().unwrap_or(0) < MAX_GRADLE_FACTS);
+            for o in full {
+                past.insert((name.clone(), o));
+                let Some((seq, tie)) = o else {
+                    reasons.insert("managed_cap".into());
+                    continue;
+                };
+                let of = sources.iter_mut().find(|s| s.seq == seq);
+                let at = (tie as usize).checked_sub(1);
+                if let Some(p) = of.and_then(|s| s.publishers.get_mut(at?)) {
+                    if !p.notes.iter().any(|x| x == "managed_cap") {
+                        p.notes.push("managed_cap".into());
                     }
                 }
-                continue;
             }
-            n += 1;
-            if n > super::maven::MAX_MANAGED_TOTAL {
-                reasons.insert("corpus_cap".into());
-                break;
+            if open.is_empty() {
+                continue;
             }
             for o in open {
                 *per_owner.entry(o).or_insert(0) += 1;
@@ -1163,6 +1152,10 @@ impl GradleSnapshot {
                 }
             }
             for c in platform_cands.get(name).into_iter().flatten() {
+                let owner = (c.tie > 0).then_some((c.rank, c.tie));
+                if *role == Role::Managed && past.contains(&(name.clone(), owner)) {
+                    continue;
+                }
                 cands.extend(slots(c.clone()));
             }
             if *role == Role::Direct {
