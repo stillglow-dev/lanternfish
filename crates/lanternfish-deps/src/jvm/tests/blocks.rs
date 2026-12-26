@@ -1233,3 +1233,28 @@ fn what_leaves_one_case_says_nothing_of_the_next_one() {
         .collect();
     check(false, &cases);
 }
+
+/// A path that is included again after a call that is not read is that of a
+/// project which is known from there on.
+#[test]
+fn a_path_that_is_included_again_is_known() {
+    let of = |settings: &str| {
+        rows_of_c(&[
+            ("settings.gradle", settings),
+            (
+                "build.gradle",
+                "configure(subprojects - findProject(':b')) { dependencies { api 'g:c:1' } }\n",
+            ),
+            (
+                "inc.gradle",
+                "include 'a', 'b'\nproject(':a').projectDir = file('here/a')\n",
+            ),
+            ("here/a/build.gradle", ""),
+            ("b/build.gradle", ""),
+        ])
+    };
+    let again = "x(settings)\napply from: 'inc.gradle'\n";
+    assert_eq!(of(&again.repeat(2)), ["here/a/build.gradle"]);
+    let open = ["b/build.gradle?", "here/a/build.gradle?"];
+    assert_eq!(of("apply from: 'inc.gradle'\nx(settings)\n"), open);
+}
