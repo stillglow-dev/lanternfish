@@ -71,8 +71,10 @@ use crate::version::Version;
 /// are cut is told. 16: the managed entries of one publisher have their own
 /// room, whatever others have. 17: the candidates of one source stay
 /// in the order in which they are written. 18: a dependency by URL comes from
-/// every repository that has the URL (in the dependency rows, as 10).
-pub const RESOLVER_VERSION: &str = "18";
+/// every repository that has the URL (in the dependency rows, as 10). 19: how a
+/// submodule's pin relates to a ref follows from this ref alone, and a ref that
+/// cannot be read is marked itself (in the rows of the pins).
+pub const RESOLVER_VERSION: &str = "19";
 
 /// The note of a rule that applies to a name only because a platform lists
 /// that name.

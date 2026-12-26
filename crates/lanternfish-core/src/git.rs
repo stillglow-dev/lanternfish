@@ -592,10 +592,90 @@ impl GitRepo {
         }
     }
 
+    /// How the commits `refs` and `pins` (full commit ids) relate, each by its
+    /// own history of at most `max` commits. The histories are read together.
+    /// Where git ends that, or it is not to be relied on
+    /// ([`GitRepo::history`]), they are read in two halves, and so on down to
+    /// single ones: so what is said of a commit is what its own history says,
+    /// whatever others are asked about with it.
+    pub fn ways_between(&self, refs: &[&str], pins: &[&str], max: usize) -> Ways {
+        let all: Vec<&str> = refs.iter().chain(pins).copied().collect();
+        let mut trouble = None;
+        let valid = all.iter().copied().filter(|id| self.check_oid(id).is_ok());
+        let there: Vec<Option<bool>> = match self.commits_among(&valid.collect::<Vec<_>>()) {
+            Ok(there) => all.iter().map(|id| Some(there.contains(*id))).collect(),
+            Err(_) => {
+                let mut is = |id: &&str| match self.is_commit(id) {
+                    Ok(is) => Some(is),
+                    Err(e) => {
+                        trouble.get_or_insert(e);
+                        None
+                    }
+                };
+                all.iter().map(&mut is).collect()
+            }
+        };
+        let mut out = Ways {
+            of_refs: Leads::none(refs.len(), pins.len()),
+            of_pins: Leads::none(pins.len(), refs.len()),
+            pins: there[refs.len()..].to_vec(),
+            trouble: None,
+        };
+        let read: Vec<usize> = (0..all.len()).filter(|n| there[*n] == Some(true)).collect();
+        let mut failed = HashSet::new();
+        let mut todo: Vec<_> = std::iter::once(0..read.len()).collect();
+        while let Some(part) = todo.pop() {
+            let of = &read[part.clone()];
+            let ids: Vec<&str> = of.iter().map(|n| all[*n]).collect();
+            match self.read_history(&ids, max, &failed) {
+                Ok(history) => {
+                    let (r, p) = ids.split_at(of.partition_point(|n| *n < refs.len()));
+                    out.of_refs.put(&of[..r.len()], 0, &history.leads(r, pins));
+                    out.of_pins
+                        .put(&of[r.len()..], refs.len(), &history.leads(p, refs));
+                }
+                Err(e) if ids.len() == 1 => {
+                    // What leads to this one can only fail as well if the commits
+                    // are the reason. It may still be read where git was out of
+                    // time or memory, or did not start.
+                    if of_the_commits(&e) {
+                        failed.extend(id_bytes(ids[0]));
+                    }
+                    trouble.get_or_insert(e);
+                }
+                Err(_) => {
+                    let half = part.start + part.len() / 2;
+                    todo.push(half..part.end);
+                    todo.push(part.start..half);
+                }
+            }
+        }
+        out.trouble = trouble.map(|e| e.to_string());
+        out
+    }
+
     /// Every commit that `tips` (full commit ids) lead to, with its parents,
-    /// read by one `rev-list --parents`. An error if any of them cannot be read,
-    /// or if there are more than [`MAX_HISTORY`].
+    /// read by one `rev-list --parents`. A commit that the mirror does not have
+    /// is a gap: it is named and leads nowhere ([`Leads::is_whole`]). An error if
+    /// a commit is there and cannot be read, or if there are more than
+    /// [`MAX_HISTORY`].
+    ///
+    /// The history has to be that of the objects themselves, so nothing else may
+    /// say what the parents of a commit are: replace refs and grafts are off as
+    /// for every git process here, and the commit-graph file is off too, which
+    /// can name commits that the mirror no longer has.
     pub fn history(&self, tips: &[&str]) -> Result<History> {
+        self.read_history(tips, MAX_HISTORY, &HashSet::new())
+    }
+
+    /// The same with at most `max` commits. It ends as soon as it meets one of
+    /// `failed`, commits whose own history cannot be read.
+    fn read_history(
+        &self,
+        tips: &[&str],
+        max: usize,
+        failed: &HashSet<[u8; 32]>,
+    ) -> Result<History> {
         for oid in tips {
             self.check_oid(oid)?;
         }
@@ -604,7 +684,8 @@ impl GitRepo {
             return Ok(history);
         }
         let mut cmd = self.command();
-        cmd.args(["rev-list", "--parents", "--stdin"])
+        cmd.args(["-c", "core.commitGraph=false"])
+            .args(["rev-list", "--parents", "--missing=allow-any", "--stdin"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         let child = self.spawn(&mut cmd)?;
@@ -614,14 +695,52 @@ impl GitRepo {
         drop(stdin);
         let stdout = BufReader::new(child.take_stdout().expect("piped stdout"));
         history
-            .read(stdout, self.algo.hex_len(), MAX_HISTORY)
-            .map_err(|e| child.cause(e))?;
+            .read(stdout, self.algo.hex_len(), max, failed)
+            .map_err(|e| match e {
+                // Given up here, with git still at work.
+                Error::Invalid(_) | Error::GitLimit { .. } => e,
+                e => child.cause(e),
+            })?;
         // Nothing of it counts unless git says that it is all.
         let (status, stderr) = child.finish()?;
-        succeeded(&cmd, status, &stderr)?;
+        succeeded(&cmd, status, &stderr).map_err(|e| match status.code() {
+            Some(_) => Error::Invalid(e.to_string()),
+            None => e,
+        })?;
         sent?;
-        history.leads_from(tips)?;
+        history.add_tips(tips)?;
+        // Git also goes past a commit that it has and cannot make out, and it
+        // takes an id for what it first met it as: a commit for no commit if
+        // another one names its tree as a parent. That can depend on what is read
+        // together. That the mirror has nothing by an id does not.
+        if !history.unread.is_empty() {
+            let gaps: HashSet<u32> = history.unread.iter().copied().collect();
+            let named = history.numbers.iter().filter(|(_, n)| gaps.contains(n));
+            self.has_none_of(&named.map(|(id, _)| *id).collect::<Vec<_>>())?;
+        }
         Ok(history)
+    }
+
+    /// An error if the repo has an object of any type by one of `ids`.
+    fn has_none_of(&self, ids: &[[u8; 32]]) -> Result<()> {
+        let mut cmd = self.command();
+        cmd.args(["cat-file", "--batch-check=%(objectname)"]);
+        let hex = |id: &[u8; 32]| -> String {
+            let id = &id[..self.algo.hex_len() / 2];
+            id.iter().map(|b| format!("{b:02x}")).collect()
+        };
+        let input: String = ids.iter().map(|id| hex(id) + "\n").collect();
+        let out = run(cmd, Some(input.into_bytes()), self.limits)?;
+        let out = String::from_utf8_lossy(&out);
+        let mut lines = out.lines();
+        for id in ids {
+            let id = hex(id);
+            let none = format!("{id} missing");
+            if lines.next() != Some(none.as_str()) {
+                return Err(Error::Invalid(format!("commit {id} cannot be read")));
+            }
+        }
+        Ok(())
     }
 
     /// Commits reachable from `tip` and not from `base`
@@ -640,9 +759,36 @@ impl GitRepo {
     }
 }
 
-/// Most commits that [`GitRepo::history`] holds, for the memory: about 80 bytes
-/// for each, while its table grows somewhat more.
-pub const MAX_HISTORY: usize = 3_500_000;
+/// Most commits of one history that is held ([`GitRepo::history`]), for the
+/// memory: about 100 bytes for each.
+pub const MAX_HISTORY: usize = 7_000_000;
+
+/// Whether a history was given up for its commits, so that it always is: git
+/// refused one of them, or there are too many.
+fn of_the_commits(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Invalid(_)
+            | Error::GitLimit {
+                kind: LimitKind::Size,
+                ..
+            }
+    )
+}
+
+/// How some refs and pins relate ([`GitRepo::ways_between`]).
+#[derive(Debug)]
+pub struct Ways {
+    /// Of each ref, which of the pins it leads to.
+    pub of_refs: Leads,
+    /// Of each pin, which of the refs it leads to.
+    pub of_pins: Leads,
+    /// Of each pin, whether the mirror has it as a commit; `None` if git does not
+    /// say.
+    pub pins: Vec<Option<bool>>,
+    /// The first reason why a history could not be read, if git gave one.
+    pub trouble: Option<String>,
+}
 
 /// Commits and their parents in memory ([`GitRepo::history`]), for questions
 /// about many pairs of them.
@@ -653,6 +799,8 @@ pub struct History {
     /// Of each commit, where its parents are in `parents`.
     of: Vec<std::ops::Range<usize>>,
     parents: Vec<u32>,
+    /// The gaps: commits that are named and were not read.
+    unread: Vec<u32>,
 }
 
 /// Some commits of one [`History`].
@@ -674,14 +822,74 @@ impl CommitSet {
     }
 }
 
+/// Where some commits of a [`History`] lead ([`History::leads`]).
+#[derive(Debug)]
+pub struct Leads {
+    /// For each of the commits a bit for each of those asked about.
+    to: Vec<u64>,
+    /// Words of `to` for one commit.
+    words: usize,
+    len: Vec<u64>,
+    whole: Vec<bool>,
+}
+
+impl Leads {
+    /// `from` commits of which nothing is known, for `to` others.
+    fn none(from: usize, to: usize) -> Leads {
+        let words = to.div_ceil(64);
+        Leads {
+            to: vec![0; words * from],
+            words,
+            len: vec![0; from],
+            whole: vec![false; from],
+        }
+    }
+
+    /// Puts what is known of some commits in their place: `at`, less `first`.
+    fn put(&mut self, at: &[usize], first: usize, of: &Leads) {
+        for (n, at) in at.iter().map(|at| at - first).enumerate() {
+            let words = &of.to[n * self.words..][..self.words];
+            self.to[at * self.words..][..self.words].copy_from_slice(words);
+            self.len[at] = of.len[n];
+            self.whole[at] = of.whole[n];
+        }
+    }
+
+    /// Whether the history of the `from`th commit was read and has no gap. With a
+    /// gap it can lead to more than is said here; if it was not read, nothing is
+    /// said.
+    pub fn is_whole(&self, from: usize) -> bool {
+        self.whole[from]
+    }
+
+    /// Whether the `from`th commit leads to the `to`th of those asked about, or
+    /// is it.
+    pub fn has(&self, from: usize, to: usize) -> bool {
+        (self.to[from * self.words + to / 64] >> (to % 64)) & 1 == 1
+    }
+
+    /// How many commits the `from`th leads to, itself among them, as far as they
+    /// are known.
+    pub fn len(&self, from: usize) -> u64 {
+        self.len[from]
+    }
+}
+
 impl History {
-    /// Lines of `<commit> <parent>...`, with ids of `hex` digits: each commit
-    /// that is named has to have a line of its own, and there are at most `max`.
-    fn read(&mut self, mut lines: impl BufRead, hex: usize, max: usize) -> Result<()> {
+    /// Lines of `<commit> <parent>...`, with ids of `hex` digits. A commit that is
+    /// named and has no line of its own is a gap. An error if there are more than
+    /// `max`, or two parents for each, or if one of them has `failed`.
+    fn read(
+        &mut self,
+        mut lines: impl BufRead,
+        hex: usize,
+        max: usize,
+        failed: &HashSet<[u8; 32]>,
+    ) -> Result<()> {
         let bad = || Error::Git("bad rev-list output".into());
         let id = |id: &str| id_bytes(id).filter(|_| id.len() == hex).ok_or_else(bad);
         let mut line = String::new();
-        let mut read = 0;
+        let mut read: Vec<bool> = Vec::new();
         loop {
             line.clear();
             if lines.read_line(&mut line)? == 0 {
@@ -691,30 +899,42 @@ impl History {
                 return Err(bad());
             }
             let mut ids = line.split_whitespace();
-            let commit = self.number(id(ids.next().ok_or_else(bad)?)?)?;
+            let commit = id(ids.next().ok_or_else(bad)?)?;
+            if failed.contains(&commit) {
+                return Err(Error::Invalid("leads to a failed commit".into()));
+            }
+            let commit = self.number(commit)?;
             let from = self.parents.len();
             for p in ids {
                 let p = self.number(id(p)?)?;
                 self.parents.push(p);
             }
             self.of[commit as usize] = from..self.parents.len();
-            read += 1;
+            read.resize(self.of.len(), false);
+            read[commit as usize] = true;
             if self.of.len() > max || self.parents.len() > max.saturating_mul(2) {
-                return Err(Error::Git("too many commits".into()));
+                return Err(Error::GitLimit {
+                    git_dir: None,
+                    kind: LimitKind::Size,
+                });
             }
         }
-        if read != self.of.len() {
-            return Err(bad());
-        }
+        let gaps = (0..).zip(&read).filter(|(_, read)| !**read);
+        self.unread = gaps.map(|(n, _)| n).collect();
         Ok(())
     }
 
-    /// An error unless each of `tips` was read.
-    fn leads_from(&self, tips: &[&str]) -> Result<()> {
-        match tips.iter().find(|t| self.find(t).is_none()) {
-            Some(t) => Err(Error::Git(format!("git rev-list left out {t}"))),
-            None => Ok(()),
+    /// Each of `tips` that has no line is a gap too.
+    fn add_tips(&mut self, tips: &[&str]) -> Result<()> {
+        for t in tips {
+            let id = id_bytes(t).ok_or_else(|| Error::Git(format!("bad object id {t:?}")))?;
+            let before = self.of.len();
+            let n = self.number(id)?;
+            if self.of.len() > before {
+                self.unread.push(n);
+            }
         }
+        Ok(())
     }
 
     fn number(&mut self, id: [u8; 32]) -> Result<u32> {
@@ -750,6 +970,86 @@ impl History {
     /// Whether `set` has commit `id`.
     pub fn has(&self, set: &CommitSet, id: &str) -> bool {
         self.find(id).is_some_and(|n| set.has[n as usize])
+    }
+
+    /// The commits, each before those it leads to.
+    fn order(&self) -> Vec<u32> {
+        let mut children = vec![0u32; self.of.len()];
+        for p in &self.parents {
+            children[*p as usize] += 1;
+        }
+        let mut order: Vec<u32> = (0..children.len() as u32)
+            .filter(|n| children[*n as usize] == 0)
+            .collect();
+        let mut at = 0;
+        while let Some(&n) = order.get(at) {
+            at += 1;
+            for &p in &self.parents[self.of[n as usize].clone()] {
+                children[p as usize] -= 1;
+                if children[p as usize] == 0 {
+                    order.push(p);
+                }
+            }
+        }
+        order
+    }
+
+    /// For each of `from`: which of `to` it leads to, and how many commits. The
+    /// history is gone through once for 64 of `from`, so that many refs cost
+    /// little.
+    pub fn leads(&self, from: &[&str], to: &[&str]) -> Leads {
+        let words = to.len().div_ceil(64);
+        let mut out = Leads {
+            to: vec![0; words * from.len()],
+            words,
+            len: Vec::with_capacity(from.len()),
+            whole: Vec::with_capacity(from.len()),
+        };
+        if from.is_empty() {
+            return out;
+        }
+        let to: Vec<Option<u32>> = to.iter().map(|id| self.find(id)).collect();
+        let order = self.order();
+        // Of each commit, which of the 64 lead to it.
+        let mut by = vec![0u64; self.of.len()];
+        for (block, from) in from.chunks(64).enumerate() {
+            by.fill(0);
+            for (bit, id) in from.iter().enumerate() {
+                if let Some(n) = self.find(id) {
+                    by[n as usize] |= 1 << bit;
+                }
+            }
+            let mut len = [0u64; 64];
+            for &n in &order {
+                let bits = by[n as usize];
+                if bits == 0 {
+                    continue;
+                }
+                for (bit, len) in len.iter_mut().enumerate() {
+                    *len += (bits >> bit) & 1;
+                }
+                for &p in &self.parents[self.of[n as usize].clone()] {
+                    by[p as usize] |= bits;
+                }
+            }
+            out.len.extend(&len[..from.len()]);
+            let gaps = self
+                .unread
+                .iter()
+                .fold(0u64, |all, n| all | by[*n as usize]);
+            let whole =
+                |(bit, id): (usize, &&str)| self.find(id).is_some() && (gaps >> bit) & 1 == 0;
+            out.whole.extend(from.iter().enumerate().map(whole));
+            for (n, id) in to.iter().enumerate() {
+                let mut bits = id.map_or(0, |id| by[id as usize]);
+                while bits != 0 {
+                    let one = block * 64 + bits.trailing_zeros() as usize;
+                    out.to[one * words + n / 64] |= 1 << (n % 64);
+                    bits &= bits - 1;
+                }
+            }
+        }
+        out
     }
 }
 
@@ -1094,6 +1394,16 @@ mod tests {
         let tips: Vec<&str> = all.iter().map(String::as_str).collect();
         let every_pair = || {
             let history = repo.history(&tips).unwrap();
+            // More than 64, which are gone through together.
+            let from = tips.repeat(3);
+            let leads = history.leads(&from, &from);
+            for (n, a) in from.iter().enumerate() {
+                let up = history.ancestors(a);
+                assert_eq!((leads.len(n), leads.is_whole(n)), (up.len(), true), "{a}");
+                for (m, b) in from.iter().enumerate() {
+                    assert_eq!(leads.has(n, m), history.has(&up, b), "{b} {a}");
+                }
+            }
             let mut related = 0;
             for a in &tips {
                 let up = history.ancestors(a);
@@ -1123,32 +1433,222 @@ mod tests {
         // In a shallow mirror the history ends where it does for git.
         std::fs::write(d.path().join("shallow"), format!("{}\n", tips[13])).unwrap();
         assert!(every_pair() < whole);
-        // A parent that is not there is an error, not a shorter history.
+        // A parent that is not there is a gap, not a shorter history.
         let above = commit(40, &[&commit(39, &[&absent])]);
-        assert!(repo.history(&[&above]).is_err());
+        let leads = repo
+            .history(&[&above])
+            .unwrap()
+            .leads(&[&above], &[&absent]);
+        assert!(!leads.is_whole(0) && leads.has(0, 0));
         assert!(repo.history(&["--all"]).is_err());
         assert!(repo.history(&[]).is_ok());
     }
 
-    /// Output that ends early is an error wherever it ends; so are too many
-    /// commits.
+    /// What is said of a commit is what its own history says, whatever others are
+    /// asked about with it: some with a gap, some that git cannot read, some with
+    /// too many commits, and some that use an id as another kind of object.
+    #[test]
+    fn a_history_that_cannot_be_read_changes_no_other() {
+        let d = tempfile::tempdir().unwrap();
+        let mut init = hardened_git();
+        init.args(["init", "-q", "--bare"]).arg(d.path());
+        assert!(init.status().unwrap().success());
+        let repo = GitRepo::open(d.path()).unwrap();
+        let put = |args: &[&str], text: &str| {
+            let mut cmd = repo.command();
+            cmd.args(args);
+            let out = run(cmd, Some(text.into()), ChildLimits::INDEX).unwrap();
+            String::from_utf8(out).unwrap().trim().to_string()
+        };
+        // `head` is what stands before the author.
+        let raw = |head: &str, n: usize| {
+            let who = format!("t <t@example.test> {n} +0000");
+            let args = [
+                "hash-object",
+                "-t",
+                "commit",
+                "-w",
+                "--literally",
+                "--stdin",
+            ];
+            put(
+                &args,
+                &format!("{head}author {who}\ncommitter {who}\n\nx\n"),
+            )
+        };
+        let blob = put(&["hash-object", "-w", "--stdin"], "x");
+        let trees = ["f", "g"].map(|f| put(&["mktree"], &format!("100644 blob {blob}\t{f}\n")));
+        let commit = |tree: &str, n: usize, parents: &[&str]| {
+            let up: String = parents.iter().map(|p| format!("parent {p}\n")).collect();
+            raw(&format!("tree {tree}\n{up}"), n)
+        };
+        let tree = trees[0].as_str();
+        let row = |from: usize, len: usize, first: &[&str]| {
+            let mut row = vec![commit(tree, from, first)];
+            for n in 1..len {
+                row.push(commit(tree, from + n, &[&row[n - 1]]));
+            }
+            row
+        };
+        let absent = "ab".repeat(20);
+        let (a, b) = (row(100, 10, &[]), row(200, 10, &[]));
+        let long = row(300, 14, &[&a[1]]);
+        let torn = row(400, 6, &[&absent]);
+        let mixed = commit(tree, 500, &[&torn[5], &a[3]]);
+        // Odd, and git reads them.
+        let odd = raw(&format!("tree {tree}\nparent {}\npx y\n", a[2]), 501);
+        let odd = commit(tree, 502, &[&odd]);
+        let capital = commit(tree, 503, &[&a[4].to_uppercase()]);
+        // A usual commit, and one that names its tree as a parent.
+        let usual = commit(&trees[1], 504, &[&a[5]]);
+        let crossed = commit(tree, 505, &[&a[5], &trees[1]]);
+        // What is no commit in truth, and what is no object.
+        let broken = commit(tree, 506, &[&raw("tree zz\n", 507)]);
+        let cut_short = commit(tree, 508, &[&a[1]]);
+        let on_cut = commit(tree, 509, &[&cut_short]);
+        let (dir, file) = cut_short.split_at(2);
+        let file = d.path().join("objects").join(dir).join(file);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, "no object").unwrap();
+
+        // What git says of each when it is asked for this one alone.
+        let alone = |ids: &[&str], max: usize| -> HashMap<String, Option<History>> {
+            let own = |id: &&str| {
+                let there = repo.is_commit(id).unwrap_or(false);
+                let own = repo.read_history(&[*id], max, &HashSet::new());
+                (id.to_string(), own.ok().filter(|_| there))
+            };
+            ids.iter().map(own).collect()
+        };
+        // For each of `refs` and `pins`, whether its history is whole and how many
+        // commits it has, which has to be the same as alone.
+        let whole = |own: &HashMap<String, Option<History>>, refs: &[&str], pins: &[&str], max| {
+            let ways = repo.ways_between(refs, pins, max);
+            let mut whole = Vec::new();
+            for (leads, from, to) in [(&ways.of_refs, refs, pins), (&ways.of_pins, pins, refs)] {
+                for (n, id) in from.iter().enumerate() {
+                    let up = own[*id].as_ref().map(|h| (h, h.ancestors(id)));
+                    let len = up.as_ref().map_or(0, |(_, up)| up.len());
+                    let no_gap = up.as_ref().is_some_and(|(h, _)| h.unread.is_empty());
+                    let said = (leads.is_whole(n), leads.len(n));
+                    assert_eq!(said, (no_gap, len), "{id} in {refs:?} {pins:?} {max}");
+                    for (m, t) in to.iter().enumerate() {
+                        let has = up.as_ref().is_some_and(|(h, up)| h.has(up, t));
+                        assert_eq!(leads.has(n, m), has, "{id} {t} {max}");
+                    }
+                    whole.push(said);
+                }
+            }
+            whole
+        };
+        let all: [(&str, (bool, u64)); 17] = [
+            (&a[9], (true, 10)),
+            (&b[9], (true, 10)),
+            (&a[3], (true, 4)),
+            (&long[13], (true, 16)),
+            (&torn[5], (false, 7)),
+            (&torn[1], (false, 3)),
+            (&mixed, (false, 12)),
+            (&odd, (true, 5)),
+            (&capital, (true, 6)),
+            (&usual, (true, 7)),
+            (&crossed, (false, 0)),
+            (&broken, (false, 0)),
+            (&on_cut, (false, 0)),
+            (&cut_short, (false, 0)),
+            (&absent, (false, 0)),
+            (tree, (false, 0)),
+            ("zz", (false, 0)),
+        ];
+        let ids = all.map(|(id, _)| id);
+        let own = alone(&ids, MAX_HISTORY);
+        for (id, said) in all {
+            for other in ids {
+                let two = whole(&own, &[id], &[other], MAX_HISTORY);
+                assert_eq!(two[0], said, "{id} {other}");
+            }
+        }
+        let said = all.map(|(_, said)| said);
+        let mut back = ids;
+        back.reverse();
+        assert_eq!(whole(&own, &ids, &back, MAX_HISTORY)[..ids.len()], said);
+        assert_eq!(whole(&own, &back, &ids, MAX_HISTORY)[ids.len()..], said);
+        // Together they are over the bound; alone one is, or none.
+        for max in [12, 20] {
+            let mut said = said;
+            if max == 12 {
+                said[3] = (false, 0);
+            }
+            let own = alone(&ids, max);
+            assert_eq!(whole(&own, &ids, &back, max)[..ids.len()], said);
+            assert_eq!(whole(&own, &back, &ids, max)[ids.len()..], said);
+        }
+
+        // Which failures are those of the commits, and so of all that lead to them.
+        let failure = |id: &str, max: usize| {
+            let own = repo.read_history(&[id], max, &HashSet::new());
+            own.unwrap_err()
+        };
+        for (id, max) in [
+            (&crossed, MAX_HISTORY),
+            (&broken, MAX_HISTORY),
+            (&on_cut, MAX_HISTORY),
+            (&long[13], 12),
+        ] {
+            assert!(of_the_commits(&failure(id, max)), "{id}");
+        }
+        for kind in [LimitKind::Time, LimitKind::Memory] {
+            let git_dir = None;
+            assert!(!of_the_commits(&Error::GitLimit { git_dir, kind }));
+        }
+        assert!(!of_the_commits(&Error::Git("spawn git".into())));
+
+        // The commit-graph file still has a commit that is gone.
+        let mut cmd = repo.command();
+        cmd.args(["update-ref", "refs/heads/main", &b[9]]);
+        repo.run(cmd).unwrap();
+        let mut cmd = repo.command();
+        cmd.args(["commit-graph", "write", "--reachable"]);
+        repo.run(cmd).unwrap();
+        assert!(d.path().join("objects/info/commit-graph").is_file());
+        let (dir, file) = b[4].split_at(2);
+        std::fs::remove_file(d.path().join("objects").join(dir).join(file)).unwrap();
+        let two = [b[9].as_str(), &b[3]];
+        let two = whole(&alone(&two, MAX_HISTORY), &two, &[], MAX_HISTORY);
+        assert_eq!(two, [(false, 6), (true, 4)]);
+    }
+
+    /// Output that ends early is an error or has a gap, wherever it ends.
     #[test]
     fn a_history_that_ends_early_is_none() {
         let id = |n: u8| format!("{n:02x}").repeat(20);
         let (a, b, c) = (id(1), id(2), id(3));
         let text = format!("{a} {b} {c}\n{b} {c}\n{c}\n");
-        let read = |text: &str, max: usize| History::default().read(text.as_bytes(), 40, max);
+        let none = HashSet::new();
+        let read = |text: &str| {
+            let mut history = History::default();
+            let read = history.read(text.as_bytes(), 40, 3, &none);
+            read.is_ok() && history.unread.is_empty()
+        };
         for end in 1..text.len() {
-            assert!(read(&text[..end], 3).is_err(), "ends at {end}");
+            assert!(!read(&text[..end]), "ends at {end}");
         }
-        assert!(read(&text, 3).is_ok());
-        assert!(read(&text, 2).is_err());
+        assert!(read(&text));
+        let of = |max: usize, failed: &str| {
+            let failed = HashSet::from([id_bytes(failed).unwrap()]);
+            History::default().read(text.as_bytes(), 40, max, &failed)
+        };
+        assert!(of(3, &id(4)).is_ok());
+        assert!(of(3, &c).is_err());
+        assert!(of(2, &id(4)).is_err());
         // What came is whole by itself, and yet a commit asked for is not there.
         let mut history = History::default();
-        history.read(text.as_bytes(), 40, 3).unwrap();
-        assert!(history.leads_from(&[&b, &a]).is_ok());
-        assert!(history.leads_from(&[&a, &id(4)]).is_err());
-        assert!(History::default().leads_from(&[&a]).is_err());
+        history.read(text.as_bytes(), 40, 3, &none).unwrap();
+        history.add_tips(&[&b, &a]).unwrap();
+        assert!(history.unread.is_empty());
+        history.add_tips(&[&a, &id(4), &id(4)]).unwrap();
+        assert_eq!(history.unread, [3]);
+        assert!(!history.leads(&[&id(4)], &[]).is_whole(0));
     }
 
     /// R160: the first executable `git` in an absolute `PATH` entry;
