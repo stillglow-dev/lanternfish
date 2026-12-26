@@ -375,10 +375,14 @@ fn mutant_fall_through(
 // ------------------------------------------------------------ property test
 
 /// A small deterministic PRNG (no new dependency).
-struct Lcg(u64);
+pub(super) struct Lcg(u64);
 
 impl Lcg {
-    fn next(&mut self) -> u64 {
+    pub(super) fn new(seed: u64) -> Self {
+        Lcg(seed)
+    }
+
+    pub(super) fn next(&mut self) -> u64 {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -386,7 +390,7 @@ impl Lcg {
         self.0 >> 33
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         if n == 0 { 0 } else { self.next() % n }
     }
 }
@@ -3553,6 +3557,52 @@ fn maven_many_parents_that_list_the_same_are_as_one() {
         let last = |rf: &str| rf == refs[17];
         let s = of(18, Some(odd), false, &last).expect("it is listed");
         assert_eq!(s.value.as_deref(), Some("1"), "{s:?}");
+    }
+}
+
+/// The same where the version comes from a parent above those many: without that
+/// one it is not known, whether the places name one property or two, and whatever
+/// those are.
+#[test]
+fn maven_many_parents_that_list_the_same_do_not_tell_of_one_above() {
+    let main = "refs/heads/main";
+    let refs: Vec<String> = (0..18).map(|i| format!("refs/heads/r{i:02}")).collect();
+    let app = pom_of(
+        "mid",
+        "app",
+        &managing_all(&left_with("<version>${v}</version>")),
+    );
+    let mid = |name: &str| {
+        let body = format!("<properties><v>${{{name}}}</v></properties>");
+        pom_of("top", "mid", &(body + &listing(&left_with(""))))
+    };
+    let (one, other) = (mid("one"), mid("other"));
+    let top = |a: &str, b: &str| {
+        let body = format!("<properties><one>{a}</one><other>{b}</other></properties>");
+        pom_of("", "top", &body)
+    };
+    for (a, b) in [("1", "1"), ("1", "2"), ("2", "1")] {
+        let (first, second) = (top(a, b), top("3", "3"));
+        for two in [false, true] {
+            let mut spec: Vec<Spec<'_>> = vec![
+                ("app", main, vec![("pom.xml", app.as_str())]),
+                ("top", main, vec![("pom.xml", first.as_str())]),
+                ("top", "refs/heads/next", vec![("pom.xml", second.as_str())]),
+            ];
+            for (i, rf) in refs.iter().enumerate() {
+                let text = if two && i % 2 == 1 { &other } else { &one };
+                spec.push(("mid", rf.as_str(), vec![("pom.xml", text.as_str())]));
+            }
+            for hidden in 0u32..1 << 3 {
+                let hide = |r: &str, rf: &str| match r {
+                    "top" => hidden & if rf == main { 1 } else { 2 } != 0,
+                    // 16 places are left.
+                    "mid" => hidden & 4 != 0 && refs[..2].iter().any(|r| r == rf),
+                    _ => false,
+                };
+                assert_hidden_equals_absent(&spec, "app", main, "pom.xml", &hide);
+            }
+        }
     }
 }
 

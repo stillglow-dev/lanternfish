@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use super::serve::visible_reasons;
-use super::tests::{Spec, gradle_facts, listing, maven_snaps, module_facts};
+use super::tests::{Lcg, Spec, gradle_facts, listing, maven_snaps, module_facts};
 use super::*;
 use crate::query::Visible;
 
@@ -496,6 +496,256 @@ fn what_a_profile_gives_stands_without_what_a_hidden_parent_leads_to() {
     }
 }
 
+/// Two entries of one package come to the same version, one of them through a
+/// parent. Which one is told, with its scope and its line, is the same whatever
+/// other publisher of that parent is not seen: also for entries on one line, in
+/// an own list, under a profile and in a BOM.
+#[test]
+fn the_first_of_two_equal_entries_is_told_beside_a_parent_not_seen() {
+    let version = |v: &str| format!("<version>{v}</version>");
+    let led = entry("a", &version("${v}"));
+    let own = entry("a", &(version("2") + "<scope>test</scope>"));
+    let plain = entry("a", &version("2"));
+    let one_line = |of: String| of.replace('\n', "");
+    let sets = "<properties><w>2</w></properties>";
+    let mut apps = Vec::new();
+    for (one, two) in [(&led, &own), (&own, &led), (&led, &plain), (&plain, &led)] {
+        let both = one.clone() + two;
+        apps.push(managed(&both));
+        apps.push(managed(&one_line(both.clone())));
+        apps.push(managed(&both) + &listing(&entry("a", "")));
+        apps.push(listing(&one_line(both.clone())));
+        apps.push(profile(&managed(&both)));
+        // The profile leads to the value of the one, and has the other.
+        apps.push(managed(one) + &profile(&(sets.to_string() + &managed(two))));
+        apps.push(managed(&both) + &profile(sets));
+    }
+    for (n, app) in apps.iter().enumerate() {
+        for seen in ["2", "${w}"] {
+            for other in ["1", "2", "3", "${w}"] {
+                let (seen, other) = (property("v", seen), property("v", other));
+                // The one that is not seen comes first, or last.
+                let app = pom_at("app", Some(("p", "")), app);
+                let (p, q) = (pom_at("p", None, &seen), pom_at("p", None, &other));
+                for not in ["a-hidden", "z-hidden"] {
+                    let spec: Vec<Spec<'_>> = vec![
+                        ("app", MAIN, vec![("pom.xml", app.as_str())]),
+                        (not, MAIN, vec![("pom.xml", q.as_str())]),
+                        ("m-seen", MAIN, vec![("pom.xml", p.as_str())]),
+                    ];
+                    let of = format!("{n}, {not}, {seen} {other}");
+                    let some = both(&spec, &|r, _| r == not, &of);
+                    assert!(some.has("x:a "), "{of}: {some:#?}");
+                }
+            }
+        }
+    }
+    // In a BOM whose parent is at two places.
+    for (one, two) in [(&led, &own), (&own, &led)] {
+        let app = pom_at("app", None, &managed(&import("q", "1")));
+        let bom = pom_at("q", Some(("p", "")), &managed(&(one.clone() + two)));
+        let (p, q) = (
+            pom_at("p", None, &property("v", "2")),
+            pom_at("p", None, &property("v", "1")),
+        );
+        let spec: Vec<Spec<'_>> = vec![
+            ("app", MAIN, vec![("pom.xml", app.as_str())]),
+            ("bom", MAIN, vec![("pom.xml", bom.as_str())]),
+            ("a-hidden", MAIN, vec![("pom.xml", q.as_str())]),
+            ("m-seen", MAIN, vec![("pom.xml", p.as_str())]),
+        ];
+        let some = both(&spec, &|r, _| r == "a-hidden", "a BOM");
+        assert!(some.has("x:a Managed"), "{some:#?}");
+    }
+}
+
+/// `g:<id>:<version>` with properties, imports, entries and dependencies from
+/// few names, so that they meet. The parents and imports it can have lead
+/// further on and never back. With `profiles`, `app` has one or two.
+fn random_pom(r: &mut Lcg, id: &str, version: &str, profiles: bool) -> String {
+    let pick = |r: &mut Lcg, of: &[&str]| of[r.below(of.len() as u64) as usize].to_string();
+    let parents: &[&str] = match id {
+        "app" => &["p", "p", "p", "s", ""],
+        "p" => &["s", "s", "t", ""],
+        "s" | "q" => &["t", "t", ""],
+        _ => &[""],
+    };
+    let imports: &[&str] = match id {
+        "app" | "p" | "s" => &["q", "q", "r", "${n}"],
+        "q" | "t" => &["r", "r", "${n}"],
+        _ => &[],
+    };
+    let mut body = String::from("<properties>");
+    for (name, values) in [("v", ["1", "2", "${w}"]), ("w", ["1", "2", "2"])] {
+        if r.below(3) == 0 {
+            body += &format!("<{name}>{}</{name}>", pick(r, &values));
+        }
+    }
+    // `r` alone where `q` would lead back.
+    if r.below(3) == 0 {
+        let to = if matches!(id, "q" | "r" | "t") {
+            "r"
+        } else {
+            "q"
+        };
+        body += &format!("<n>{to}</n>");
+    }
+    body += "</properties>\n";
+    let versions = ["1", "2", "${v}", "${w}"];
+    let mut own = String::new();
+    if !imports.is_empty() {
+        for _ in 0..r.below(4) {
+            own += &import(&pick(r, imports), &pick(r, &versions));
+        }
+    }
+    for _ in 0..r.below(3) {
+        let scope = pick(r, &["", "<scope>test</scope>"]);
+        let rest = format!("<version>{}</version>{scope}", pick(r, &versions));
+        own += &entry(&pick(r, &["a", "b", "c"]), &rest);
+    }
+    body += &managed(&own);
+    if matches!(id, "app" | "p" | "s") {
+        let mut uses = String::new();
+        for _ in 0..r.below(3) {
+            let rest = pick(
+                r,
+                &["", "", "<version>1</version>", "<version>${v}</version>"],
+            );
+            uses += &entry(&pick(r, &["a", "b", "c"]), &rest);
+        }
+        body += &listing(&uses);
+    }
+    if profiles && id == "app" {
+        let mut all = String::new();
+        for name in ["X", "Y"].iter().take(1 + r.below(2) as usize) {
+            let auto = "<activation><activeByDefault>true</activeByDefault></activation>";
+            all += &format!(
+                "<profile><id>{name}</id>{}<properties>",
+                pick(r, &["", auto])
+            );
+            for property in ["v", "w"] {
+                if r.below(2) == 0 {
+                    let v = pick(r, &["1", "2", "${w}"]);
+                    all += &format!("<{property}>{v}</{property}>");
+                }
+            }
+            all += "</properties>";
+            if r.below(3) == 0 {
+                let rest = format!("<version>{}</version>", pick(r, &versions));
+                all += &managed(&entry(&pick(r, &["a", "b"]), &rest));
+            }
+            all += "</profile>\n";
+        }
+        body += &format!("<profiles>{all}</profiles>\n");
+    }
+    let parent = pick(r, parents);
+    let parent = (!parent.is_empty()).then_some((parent.as_str(), ""));
+    let has = format!("<artifactId>{id}</artifactId><version>1</version>\n");
+    let is = format!("<artifactId>{id}</artifactId><version>{version}</version>\n");
+    pom_at(id, parent, &body).replace(&has, &is)
+}
+
+/// Made-up parents and BOMs of other repositories: what a caller is told is
+/// the same with those they do not see and without. `LF_HIDDEN_WORLDS` says how
+/// many worlds, `LF_HIDDEN_FIRST` from which on; `LF_HIDDEN_ROWS` names a file
+/// for what who sees everything is told.
+#[test]
+fn random_imports_of_hidden_parents_equal_absent_ones() {
+    random_worlds(false);
+}
+
+/// The same with profiles whose properties meet those of the parents.
+#[test]
+fn random_profiles_with_hidden_parents_equal_absent_ones() {
+    random_worlds(true);
+}
+
+fn random_worlds(profiles: bool) {
+    use std::fmt::Write as _;
+    let worlds = std::env::var("LF_HIDDEN_WORLDS").ok();
+    let worlds: u64 = worlds.and_then(|n| n.parse().ok()).unwrap_or(300);
+    let first = std::env::var("LF_HIDDEN_FIRST").ok();
+    let first: u64 = first.and_then(|n| n.parse().ok()).unwrap_or(0);
+    let ids = [
+        ("p", "1"),
+        ("s", "1"),
+        ("t", "1"),
+        ("q", "1"),
+        ("q", "2"),
+        ("r", "1"),
+        ("r", "2"),
+    ];
+    let (mut wrong, mut compared, mut facts) = (Vec::new(), 0u64, 0usize);
+    let mut rows = String::new();
+    for world in first..first + worlds {
+        let mut r = Lcg::new(world.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let app = random_pom(&mut r, "app", "1", profiles);
+        let mut texts: Vec<(String, &str, String)> = Vec::new();
+        for (id, version) in ids {
+            for i in 0..r.below(3) {
+                let at = if r.below(3) == 0 { NEXT } else { MAIN };
+                let text = random_pom(&mut r, id, version, profiles);
+                texts.push((format!("{id}{version}-{i}"), at, text));
+            }
+        }
+        let mut spec: Vec<Spec<'_>> = vec![("app", MAIN, vec![("pom.xml", app.as_str())])];
+        for (repo, at, text) in &texts {
+            spec.push((repo.as_str(), *at, vec![("pom.xml", text.as_str())]));
+        }
+        let all = told(&spec, &|_, _| true);
+        facts += all.facts.len();
+        for line in all.facts.iter().chain(&all.reasons) {
+            writeln!(rows, "{world} {line}").unwrap();
+        }
+        for _ in 0..4 {
+            let hidden = r.next();
+            let hide = |repo: &str, _: &str| {
+                let i = texts.iter().position(|t| t.0 == repo);
+                i.is_some_and(|i| (hidden >> i) & 1 == 1)
+            };
+            let some = told(&spec, &|r, f| !hide(r, f));
+            let absent: Vec<Spec<'_>> = spec
+                .iter()
+                .filter(|(r, f, _)| !hide(r, f))
+                .cloned()
+                .collect();
+            let without = told(&absent, &|_, _| true);
+            compared += 1;
+            if some != without {
+                let gone: Vec<&str> = spec.iter().map(|s| s.0).filter(|r| hide(r, "")).collect();
+                wrong.push((texts.len(), world, gone.join(" "), some, without));
+            }
+        }
+    }
+    writeln!(rows, "END {worlds} worlds").unwrap();
+    if let Ok(file) = std::env::var("LF_HIDDEN_ROWS") {
+        let file = if profiles { file + ".profiles" } else { file };
+        std::fs::write(file, rows).unwrap();
+    }
+    println!(
+        "RANDOM (profiles: {profiles}): {worlds} worlds, {facts} facts, {compared} comparisons, {} differ",
+        wrong.len()
+    );
+    assert!(facts as u64 > worlds, "too few facts to say anything");
+    wrong.sort_by_key(|w| w.0);
+    if let Some((_, world, gone, some, without)) = wrong.first() {
+        let less = |a: &Told, b: &Told| {
+            let of = a.facts.iter().chain(&a.reasons);
+            let not = |f: &&String| !b.facts.contains(f) && !b.reasons.contains(f);
+            of.filter(not).cloned().collect::<Vec<_>>()
+        };
+        for (of, world, gone, ..) in &wrong {
+            println!("WORLD {world}, {of} places, without {gone}");
+        }
+        panic!(
+            "{} of {compared} differ; world {world} without {gone}:\nhidden {:#?}\nabsent {:#?}",
+            wrong.len(),
+            less(some, without),
+            less(without, some)
+        );
+    }
+}
+
 /// Two parents that the caller sees name each other, and another publisher of
 /// the first is hidden or not there: the facts are the same.
 #[test]
@@ -764,5 +1014,46 @@ fn an_entry_past_the_limit_is_left_out_whoever_else_lists_it() {
             some.has(&name(most))
         );
         assert!(told_of(m, &spec, &|r, _| r != "seen").has(&name(most)));
+    }
+}
+
+/// A parent has two entries for one package, and the version of one of them, or
+/// of both, comes from a parent above it: where that one is not seen, the two are
+/// told as they are without it.
+#[test]
+fn two_entries_of_one_package_are_told_without_a_parent_not_seen() {
+    let version = |v: &str| format!("<version>{v}</version>");
+    let test = |v: &str| version(v) + "<scope>test</scope>";
+    let list = "<dependencies><dependency><groupId>x</groupId><artifactId>a</artifactId></dependency></dependencies>";
+    let app = pom_at("app", Some(("up", "")), list);
+    let above = "<properties><v>1</v><w>2</w></properties>";
+    let top = pom_at("top", None, above);
+    for (first, second) in [
+        (version("1"), test("${w}")),
+        (test("${w}"), version("1")),
+        (version("${v}"), test("${w}")),
+        // The first one has the higher version.
+        (test("${w}"), version("${v}")),
+        (version("${w}"), test("${v}")),
+        (version("1"), test("2")),
+    ] {
+        let up = managed(&(entry("a", &first) + &entry("a", &second)));
+        let up = pom_at("up", Some(("top", "")), &up);
+        let spec: Vec<Spec<'_>> = vec![
+            ("app", MAIN, vec![("pom.xml", app.as_str())]),
+            ("up", MAIN, vec![("pom.xml", up.as_str())]),
+            ("up", NEXT, vec![("pom.xml", up.as_str())]),
+            ("top", MAIN, vec![("pom.xml", top.as_str())]),
+            ("top", NEXT, vec![("pom.xml", top.as_str())]),
+        ];
+        for hidden in 0u32..1 << 4 {
+            let not = |r: &str, f: &str| {
+                let at = ["up", "top"].iter().position(|id| *id == r);
+                at.is_some_and(|i| hidden & (1 << (2 * i + usize::from(f == NEXT))) != 0)
+            };
+            let of = format!("{first} and {second}, without {hidden:04b}");
+            let some = both(&spec, &not, &of);
+            assert!(some.has("x:a "), "{of}: {some:#?}");
+        }
     }
 }

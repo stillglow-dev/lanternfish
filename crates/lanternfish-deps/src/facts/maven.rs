@@ -764,11 +764,21 @@ struct Held {
     /// For an entry whose value a profile changes: the publishers it takes
     /// for that ([`Builder::uses_profile`]).
     by: Tags,
+    /// The place of the entry in its POM: the section, and in its list.
+    place: (usize, usize),
 }
 
 impl Held {
-    fn all(cands: Vec<Candidate>, by: &Tags) -> impl Iterator<Item = Held> + '_ {
-        cands.into_iter().map(|c| Held { c, by: by.clone() })
+    fn all(
+        cands: Vec<Candidate>,
+        by: &Tags,
+        place: (usize, usize),
+    ) -> impl Iterator<Item = Held> + '_ {
+        cands.into_iter().map(move |c| Held {
+            c,
+            by: by.clone(),
+            place,
+        })
     }
 }
 
@@ -1727,7 +1737,9 @@ impl Builder<'_, '_> {
         let mut managed: BTreeMap<Key, Vec<Held>> = BTreeMap::new();
         // (fact, management variant, whether the entry states its scope)
         type Declared = (Fact, String, bool, Option<Way>, Option<(u32, u32)>);
-        let mut direct: Vec<Declared> = Vec::new();
+        // Each with its place: the link, the section, and in its list.
+        type Placed = ((usize, usize, usize), Declared);
+        let mut direct: Vec<Placed> = Vec::new();
         let units = std::mem::take(&mut self.units);
         let module = self.module;
         // The module's profiles that override properties: their values
@@ -1774,10 +1786,10 @@ impl Builder<'_, '_> {
                     // of its own).
                     let profs: &[(String, Vec<Prop>, bool)] =
                         if unit.is_module { &mprofiles } else { &[] };
-                    for (cond, sec, extra) in sections {
+                    for (nth, (cond, sec, extra)) in sections.into_iter().enumerate() {
                         let profs = if cond.is_none() { profs } else { &[] };
                         for (plugin, list) in [(false, &sec.managed), (true, &sec.plugin_managed)] {
-                            for e in list {
+                            for (k, e) in list.iter().enumerate() {
                                 if e.is_import() {
                                     continue;
                                 }
@@ -1827,12 +1839,13 @@ impl Builder<'_, '_> {
                                 managed
                                     .entry(key(cond.clone()))
                                     .or_default()
-                                    .extend(Held::all(cands, &Tags::new()));
+                                    .extend(Held::all(cands, &Tags::new(), (nth, k)));
                                 for (pc, oc, by) in overrides {
-                                    managed
-                                        .entry(key(Some(pc)))
-                                        .or_default()
-                                        .extend(Held::all(oc, &by));
+                                    managed.entry(key(Some(pc))).or_default().extend(Held::all(
+                                        oc,
+                                        &by,
+                                        (nth, k),
+                                    ));
                                 }
                             }
                         }
@@ -1846,7 +1859,7 @@ impl Builder<'_, '_> {
                             continue;
                         }
                         for (plugin, list) in [(false, &sec.deps), (true, &sec.plugins)] {
-                            for e in list {
+                            for (k, e) in list.iter().enumerate() {
                                 let Some((name, name_ok)) =
                                     self.name_of(e, path, d, unit, extra, &own_l)
                                 else {
@@ -1920,20 +1933,19 @@ impl Builder<'_, '_> {
                                     }
                                 };
                                 let scoped = plugin || e.scope.is_some();
-                                direct.push((
-                                    mk(cond.clone(), cands),
-                                    variant.clone(),
-                                    scoped,
-                                    way,
-                                    None,
-                                ));
+                                let own = mk(cond.clone(), cands);
+                                let own = (own, variant.clone(), scoped, way, None);
+                                direct.push(((d, nth, k), own));
                                 for (pc, mut oc, by) in overrides {
                                     for c in &mut oc {
                                         c.over = Some(by.iter().copied().collect());
                                     }
                                     let by = by.last().copied();
                                     let f = mk(Some(pc), oc);
-                                    direct.push((f, variant.clone(), scoped, None, by));
+                                    direct.push((
+                                        (d, nth, k),
+                                        (f, variant.clone(), scoped, None, by),
+                                    ));
                                 }
                             }
                         }
@@ -1941,12 +1953,18 @@ impl Builder<'_, '_> {
                 }
             }
         }
+        // By their places, not by the way on which they were met first: that can
+        // be the way through a parent that a caller does not see.
+        for of in managed.values_mut() {
+            of.sort_by_key(|h| h.place);
+        }
+        direct.sort_by_key(|(place, _)| *place);
         // Direct facts declared once per path: fold identical ones (same
         // name, scope, condition, line, variant), merging candidates.
         type FoldKey = (String, Scope, Option<String>, Option<u32>, bool, String);
         type Folded = (Fact, bool, Vec<Way>, Vec<Option<(u32, u32)>>);
         let mut folded: BTreeMap<FoldKey, Folded> = BTreeMap::new();
-        for (f, variant, scoped, way, by) in direct {
+        for (_, (f, variant, scoped, way, by)) in direct {
             let plugin = f.notes.iter().any(|n| n == "plugin");
             let key = (
                 f.name.clone(),
@@ -2086,11 +2104,7 @@ impl Builder<'_, '_> {
             });
         }
         for f in &mut facts {
-            f.candidates.sort_by(|a, b| {
-                (a.slot, a.rank, a.tie, &a.value, &a.needs)
-                    .cmp(&(b.slot, b.rank, b.tie, &b.value, &b.needs))
-            });
-            f.candidates.dedup();
+            super::in_order(&mut f.candidates);
         }
         ModuleFacts {
             snapshot: snap,
@@ -2320,7 +2334,7 @@ impl Way {
 fn overlay(top: Vec<Held>, base: Vec<Held>) -> Vec<Candidate> {
     let mut have: HashSet<(Slot, u32, u32)> = HashSet::new();
     let mut out: Vec<Candidate> = Vec::new();
-    for Held { mut c, by } in top {
+    for Held { mut c, by, .. } in top {
         if by.is_empty() {
             have.insert((c.slot, c.rank, c.tie));
         }

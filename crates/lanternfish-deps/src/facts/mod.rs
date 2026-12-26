@@ -26,6 +26,7 @@ pub mod sample;
 pub mod serve;
 pub mod store;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -68,8 +69,9 @@ use crate::version::Version;
 /// 14: a cycle and a chain that is too long are told to who sees all of it.
 /// 15: more ways through the publishers of parents are read, and where they
 /// are cut is told. 16: the managed entries of one publisher have their own
-/// room, whatever others have.
-pub const RESOLVER_VERSION: &str = "16";
+/// room, whatever others have. 17: the candidates of one source stay
+/// in the order in which they are written.
+pub const RESOLVER_VERSION: &str = "17";
 
 /// The note of a rule that applies to a name only because a platform lists
 /// that name.
@@ -743,28 +745,31 @@ impl<'a> Walk<'a> {
                 .copied()
                 .filter(|c| c.rank == s.seq && c.tie == tie)
                 .collect();
-            let mut applicable: Vec<&'a Candidate> = Vec::new();
+            // One that needs a source of which no publisher is eligible is in
+            // its place as it is when that source is absent.
+            let mut applicable: Vec<Cow<'a, Candidate>> = Vec::new();
             for c in here {
                 let mut ok = true;
+                let mut open: Option<Candidate> = None;
                 for &(nseq, ntie) in &c.needs {
                     let Some(ni) = self.idx(nseq) else {
                         ok = false;
                         break;
                     };
+                    // What is nested under the unknown source is not there.
+                    if open.is_some() && !self.active(ni, world) {
+                        continue;
+                    }
                     let nel = self.elig.get(ni).cloned().unwrap_or_default();
                     if nel.is_empty() {
-                        // Computed from an unknown source: answer as the
-                        // resolver does when that source is absent.
+                        // Computed from a source that is not known, here for
+                        // its many publishers. The first one is named.
                         let Some(ns) = self.sources.get(ni) else {
                             ok = false;
                             break;
                         };
-                        let mut unknown = ns.unknown_candidate(Slot::Build, ns.seq);
-                        // What the entry says itself, and the way to who
-                        // lists it, do not hang on that source.
-                        unknown.scope = c.scope;
-                        unknown.hops.splice(0..0, listed_by(c).iter().cloned());
-                        return vec![Outcome::Value(unknown, notes)];
+                        open.get_or_insert_with(|| unknown_of(c, ns));
+                        continue;
                     }
                     match world.get(ni).copied().flatten() {
                         Some(t) if t == ntie => {}
@@ -785,25 +790,27 @@ impl<'a> Walk<'a> {
                         None => return self.branch(i, ni, &nel, world, notes, lower),
                     }
                 }
-                if ok {
-                    applicable.push(c);
+                match open {
+                    Some(open) if ok => applicable.push(Cow::Owned(open)),
+                    None if ok => applicable.push(Cow::Borrowed(c)),
+                    _ => {}
                 }
             }
             if !applicable.is_empty() {
+                // By the values that are told, never by one that is not.
+                applicable.sort_by(|a, b| a.value.cmp(&b.value));
                 let lowering = self.combine == Combine::MaxLowerBound;
-                let decisive: Vec<&'a Candidate> = applicable
+                let range = |c: &Candidate| lowering && c.kind == ValueKind::Range;
+                let decisive: Vec<&Candidate> = applicable
                     .iter()
-                    .copied()
-                    .filter(|c| !(lowering && c.kind == ValueKind::Range))
+                    .map(|c| &**c)
+                    .filter(|c| !range(c))
                     .collect();
-                if lowering {
-                    lower.extend(
-                        applicable
-                            .iter()
-                            .copied()
-                            .filter(|c| c.kind == ValueKind::Range),
-                    );
-                }
+                // One that is not known is no range.
+                lower.extend(applicable.iter().filter_map(|c| match c {
+                    Cow::Borrowed(c) if range(c) => Some(*c),
+                    _ => None,
+                }));
                 if let Some(&c) = decisive.first() {
                     let same = decisive
                         .iter()
@@ -853,6 +860,66 @@ impl<'a> Walk<'a> {
         }
         out
     }
+}
+
+/// `c` as it is without the publishers that are not seen. None: it is not there,
+/// as another publisher of something it needs is seen. `at`: a source and its
+/// publishers that are seen.
+fn as_told<'c, 's>(
+    c: &'c Candidate,
+    at: &dyn Fn(u32) -> Option<(&'s Source, &'s [u32])>,
+) -> Option<Cow<'c, Candidate>> {
+    let mut unknown: Option<&Source> = None;
+    let mut needs = Vec::new();
+    for &(seq, tie) in &c.needs {
+        let (s, seen) = at(seq)?;
+        // What is nested under the unknown source is not there.
+        if unknown.is_some() && !on_a_seen_way(at, s.under) {
+            continue;
+        }
+        if seen.is_empty() {
+            unknown.get_or_insert(s);
+        } else if seen.contains(&tie) {
+            needs.push((seq, tie));
+        } else {
+            return None;
+        }
+    }
+    let Some(s) = unknown else {
+        return Some(Cow::Borrowed(c));
+    };
+    Some(Cow::Owned(Candidate {
+        needs,
+        ..unknown_of(c, s)
+    }))
+}
+
+/// What `c` is where `s`, which it needs, is not known: as the resolver has it
+/// when that source is absent. What the entry says itself, and the way to who
+/// lists it, do not hang on that source.
+fn unknown_of(c: &Candidate, s: &Source) -> Candidate {
+    let mut unknown = s.unknown_candidate(c.slot, c.rank);
+    unknown.tie = c.tie;
+    unknown.scope = c.scope;
+    unknown.over.clone_from(&c.over);
+    unknown.hops.splice(0..0, listed_by(c).iter().cloned());
+    unknown
+}
+
+/// The candidates by slot and source, each once. Those of one source stay in
+/// the order given, which has to be that in which they are written: an order by
+/// their values, or by the parents that lead to them, would tell of what a
+/// caller does not see.
+fn in_order(cands: &mut Vec<Candidate>) {
+    let mut all: Vec<(usize, Candidate)> = std::mem::take(cands).into_iter().enumerate().collect();
+    // Equal ones next to each other, the first of them first.
+    all.sort_by(|(_, a), (_, b)| {
+        (a.slot, a.rank, a.tie, &a.value, &a.needs)
+            .cmp(&(b.slot, b.rank, b.tie, &b.value, &b.needs))
+    });
+    all.dedup_by(|b, a| a.1 == b.1);
+    all.sort_by_key(|(at, c)| (c.slot, c.rank, c.tie, *at));
+    cands.extend(all.into_iter().map(|(_, c)| c));
 }
 
 /// `>=max` over range candidates whose value is `>=v` (or a bare version);
@@ -1079,6 +1146,9 @@ fn alike<'a>(
                 of.entry(*tie).or_default().push(*c);
             }
         }
+        for c in of.values_mut() {
+            c.sort_by(|a, b| a.value.cmp(&b.value));
+        }
         let of: Option<Alike<'a>> = el.iter().map(|t| of.remove(t)).collect();
         let of = of?;
         let first = of.first()?;
@@ -1211,6 +1281,23 @@ fn select_if(
     if !declared && !cands.iter().filter(|c| !rule(c)).any(there) {
         return None;
     }
+
+    // From here on only what there is without the publishers that are not seen:
+    // how candidates compare must not tell of any other.
+    let mut told: Vec<Cow<'_, Candidate>> = Vec::with_capacity(cands.len());
+    let mut open: Vec<Candidate> = Vec::new();
+    for c in cands.into_iter().filter(there) {
+        match as_told(c, &at) {
+            Some(Cow::Owned(c)) if open.contains(&c) => {}
+            Some(Cow::Owned(c)) => {
+                open.push(c.clone());
+                told.push(Cow::Owned(c));
+            }
+            Some(c) => told.push(c),
+            None => {}
+        }
+    }
+    let cands: Vec<&Candidate> = told.iter().map(|c| &**c).collect();
 
     let walked = |elig: Vec<Vec<u32>>| {
         let mut w = Walk {

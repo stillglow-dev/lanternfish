@@ -1180,10 +1180,7 @@ impl GradleSnapshot {
         }
         let mut facts: Vec<Fact> = facts.into_values().collect();
         for f in &mut facts {
-            f.candidates.sort_by(|a, b| {
-                (a.slot, a.rank, a.tie, &a.value).cmp(&(b.slot, b.rank, b.tie, &b.value))
-            });
-            f.candidates.dedup();
+            super::in_order(&mut f.candidates);
             f.notes.sort();
             f.notes.dedup();
         }
