@@ -12627,6 +12627,10 @@ source = { registry = "https://pypi.org/simple" }
             "URL; or none compile",
         ];
         assert_eq!(sorted(rows), want);
+        // Also where it does not admit the version from the place.
+        let other = "left = {version = \"!=2.0\", markers = \"python_version >= '3.12'\"}\n";
+        let rows = left_of_two("3.0", true, &format!("{other}{DEV}{URL}"), "");
+        assert_eq!(sorted(rows), ["3.0 compile", "3.0; or none dev", "URL dev"]);
         // One without a marker does not count more than a place with one.
         let place = marked.replace("version = \"*\"", "url = \"URL\"");
         let rows = left_of_two("3.0", true, &format!("{place}{DEV}{ANY}"), "");
