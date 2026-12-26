@@ -1536,16 +1536,31 @@ pub fn publishes(
 }
 
 /// (ecosystem, name) -> visible repos with a non-transitive edge to it, of
-/// those that to the caller come from another repo ([`comes_from_a_repo`]).
+/// those that to the caller come from another repo: they see a repo and ref
+/// that the row, stored as cross-repo or ambiguous, resolves to. If not, it is
+/// external to them. By git URL the repo itself is enough: it need not publish
+/// the name, and so it is where the publishing ref is not known.
+///
+/// Each row brings its publishers with it, so there is no look-up for each.
 fn dependent_repos_by_coordinate(
     conn: &Connection,
     vis: &Visible,
 ) -> Result<HashMap<(String, String), BTreeSet<String>>> {
     let mut st = conn.prepare(
-        "SELECT d.ecosystem, d.name, s.repo_id, s.ref_name, d.id, d.res_repo_id, d.res_via
+        "SELECT d.ecosystem, d.name, s.repo_id, s.ref_name, d.res_repo_id,
+                CASE WHEN d.res_via <> 'git-url' THEN ps.ref_name END
            FROM dependency d
            JOIN snapshot s ON s.id = d.snapshot_id JOIN module m ON m.id = d.module_id
-          WHERE d.res_kind IN ('cross-repo', 'ambiguous') AND d.lock_only = 0 AND m.role = 'primary'",
+           LEFT JOIN module pm ON pm.id = d.res_module_id
+           LEFT JOIN snapshot ps ON ps.id = pm.snapshot_id
+          WHERE d.res_kind = 'cross-repo' AND d.lock_only = 0 AND m.role = 'primary'
+         UNION ALL
+         SELECT d.ecosystem, d.name, s.repo_id, s.ref_name, c.repo_id, ps.ref_name
+           FROM dep_candidate c JOIN dependency d ON d.id = c.dependency_id
+           JOIN snapshot s ON s.id = d.snapshot_id JOIN module m ON m.id = d.module_id
+           LEFT JOIN module pm ON pm.id = c.module_id
+           LEFT JOIN snapshot ps ON ps.id = pm.snapshot_id
+          WHERE d.res_kind = 'ambiguous' AND d.lock_only = 0 AND m.role = 'primary'",
     )?;
     let mut out: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
     for r in st.query_map([], |r| {
@@ -1554,41 +1569,21 @@ fn dependent_repos_by_coordinate(
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
-            r.get::<_, i64>(4)?,
+            r.get::<_, Option<String>>(4)?,
             r.get::<_, Option<String>>(5)?,
-            r.get::<_, String>(6)?,
         ))
     })? {
-        let (e, n, repo, ref_name, dep_id, from, via) = r?;
-        if !vis.sees_ref(&repo, &ref_name) {
-            continue;
-        }
-        let users = out.entry((e, n)).or_default();
-        if !users.contains(&repo)
-            && comes_from_a_repo(conn, dep_id, from.as_deref(), via == "git-url", vis)?
-        {
-            users.insert(repo);
+        let (e, n, repo, ref_name, from, from_ref) = r?;
+        let seen = match (&from, &from_ref) {
+            (Some(from), Some(rf)) => vis.sees_ref(from, rf),
+            (Some(from), None) => vis.sees(from),
+            (None, _) => matches!(vis, Visible::All),
+        };
+        if seen && vis.sees_ref(&repo, &ref_name) {
+            out.entry((e, n)).or_default().insert(repo);
         }
     }
     Ok(out)
-}
-
-/// Whether the caller sees a repo that row `dep_id`, stored as cross-repo
-/// (from `from`) or ambiguous, comes from. If not, it is external to them.
-/// By git URL the repo itself is enough: it need not publish the name.
-fn comes_from_a_repo(
-    conn: &Connection,
-    dep_id: i64,
-    from: Option<&str>,
-    git_url: bool,
-    vis: &Visible,
-) -> Result<bool> {
-    match from {
-        _ if matches!(vis, Visible::All) => Ok(true),
-        Some(repo) if git_url => Ok(vis.sees(repo)),
-        Some(repo) => target_visible(conn, dep_id, repo, vis),
-        None => Ok(!candidates_of(conn, dep_id, vis, None)?.is_empty()),
-    }
 }
 
 /// Visible repos with a non-transitive edge from a primary module to
