@@ -14,11 +14,13 @@ and collects no image sources (a release carries no Docker image: install.sh
 install tests; publishes nothing.
 """
 
+import io
 import json
 import pathlib
 import re
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -432,7 +434,7 @@ open(a["--out"], "w").write("".join(
         for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(s, signal.SIG_DFL)
 
-    def run_script(self, *args, env=None, pipe=False):
+    def run_script(self, *args, env=None, pipe=False, limit=120):
         import os, subprocess
         e = {"PATH": f"{self.trap}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(self.d / "realhome"),
              "TMPDIR": str(self.tmp), "LF_BREW": str(self.brew), "LF_BREW_PREFIX": str(self.fake / "prefix"), "FAKE": str(self.fake), "FAKE_V": self.V,
@@ -443,11 +445,17 @@ open(a["--out"], "w").write("".join(
         if pipe:  # the workflow's shape: bash -eo pipefail, then | tee
             cmd = ["bash", "-eo", "pipefail", "-c", 'bash "$0" "$@" 2>&1 | tee "$LOG"', str(HB_SCRIPT), *args]
             e["LOG"] = str(self.d / "log")
+        p = subprocess.Popen(cmd, env=e, start_new_session=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             preexec_fn=self.default_signals)
         try:
-            return subprocess.run(cmd, capture_output=True, text=True, env=e, timeout=120,
-                                  preexec_fn=self.default_signals)
+            out, err = p.communicate(timeout=limit)
         except subprocess.TimeoutExpired as x:
-            self.fail("the script did not end in 120 s" + self.words(x.stdout, x.stderr))
+            self.fail(f"the script did not end in {limit} s" + self.words(x.stdout, x.stderr))
+        finally:
+            if p.returncode is None:
+                self.stop(p)
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
     def local(self, **kw):
         return self.run_script("local", "--release", str(self.rel), "--tap", str(self.tap),
@@ -637,16 +645,8 @@ open(a["--out"], "w").write("".join(
                 except subprocess.TimeoutExpired as x:
                     self.fail("did not stop on SIGTERM" + self.words(x.stdout, x.stderr))
                 finally:
-                    if p.poll() is None:
-                        os.killpg(p.pid, signal.SIGKILL)
-                        self.collected(p)
+                    self.stop(p)
                 self.assertNotEqual(p.returncode, 0)
-                # stop the hung fake brew's leftovers for the next stage
-                for pid in (self.fake / "hung").read_text().split() if (self.fake / "hung").exists() else []:
-                    try:
-                        os.kill(int(pid), signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
                 calls = self.made_calls()
                 targets = [c for c in calls if re.match(r"^brew (untap|uninstall)", c)]
                 for c in targets:
@@ -751,22 +751,54 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 except BlockingIOError:
                     pass
             said.append(text)
-        ps = subprocess.run(["ps", "-A", "-o", "pid,ppid,pgid,stat,args"], capture_output=True, text=True).stdout
         return (self.words(*said) + "\n--- brew calls\n" + (self.fake / "calls").read_text() +
-                "--- processes (pid, parent, group, state)\n" + "\n".join(l for l in ps.splitlines() if str(self.d) in l))
+                "--- processes (pid, parent, group, state)\n" + "\n".join(self.running()))
+
+    def running(self):
+        """The processes that name this test's directory."""
+        import subprocess
+        # -ww: without a terminal macOS's ps cuts a line at 79 columns. A
+        # process of someone else may have a name that is no UTF-8.
+        ps = subprocess.run(["ps", "-A", "-ww", "-o", "pid,ppid,pgid,stat,args"], capture_output=True).stdout
+        return [l for l in ps.decode(errors="replace").splitlines() if str(self.d) in l]
+
+    def hung(self):
+        return [int(x) for x in (self.fake / "hung").read_text().split()] if (self.fake / "hung").exists() else []
+
+    def stop(self, p):
+        """Ends a script and all that it started. One that a failed test
+        leaves running is asked first: only the script reaches a brew that is
+        not in `hung`, which has a session of its own."""
+        import os, signal, time
+        if p.poll() is None:
+            for name in ("go", "read"):  # a fake that waits for the test goes on
+                (self.fake / name).write_text("")
+            for s in (signal.SIGTERM, signal.SIGINT, 0):  # one of them may be ignored
+                for _ in range(300 if s == 0 else 1):
+                    p.poll()
+                    try:
+                        os.killpg(p.pid, s)
+                    except (ProcessLookupError, PermissionError):
+                        break
+                    time.sleep(0.05)
+        for kill, pid in [(os.killpg, p.pid)] + [(os.kill, x) for x in self.hung()]:
+            try:
+                kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        self.collected(p)
 
     def collected(self, p, limit=10):
-        """The end of a killed script, and what it said. Something that was
-        not killed with it may still hold its output: that must not hang the
-        test."""
+        """The end of a killed script. Something that was not killed with it
+        may still hold its output: that must not hang the test."""
         import subprocess
         try:
-            return ("", "") if p.stdout.closed else p.communicate(timeout=limit)
-        except subprocess.TimeoutExpired as x:
+            if not p.stdout.closed:
+                p.communicate(timeout=limit)
+        except subprocess.TimeoutExpired:
             p.stdout.close()
             p.stderr.close()
             p.wait(timeout=limit)
-            return x.stdout, x.stderr
 
     def gone(self, pid):
         import os, time
@@ -786,7 +818,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         then requires that it ends, that nothing it started still runs or
         holds its output, and that no tap, keg or temporary file is left.
         ignored: a signal the caller ignores."""
-        import os, shutil, signal, subprocess
+        import shutil, subprocess
         e = {"PATH": f"{self.trap}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(self.d / "realhome"),
              "TMPDIR": str(self.tmp), "LF_BREW": str(self.brew), "LF_BREW_PREFIX": str(self.fake / "prefix"),
              "FAKE": str(self.fake), "FAKE_V": self.V, "LANG": "C", "LF_BREW_THROWAWAY": "1", **env}
@@ -811,14 +843,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         except subprocess.TimeoutExpired as x:
             self.fail("did not stop on the signal" + self.words(x.stdout, x.stderr))
         finally:
-            left = (self.fake / "hung").read_text().split() if (self.fake / "hung").exists() else []
-            alive = [x for x in left if not self.gone(int(x))]
-            for kill, pid in [(os.killpg, p.pid)] + [(os.kill, int(x)) for x in left]:
-                try:
-                    kill(pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-            self.collected(p)
+            alive = [] if p.returncode is None else [x for x in self.hung() if not self.gone(x)]
+            self.stop(p)
         self.assertEqual(alive, [], "still running after the end")
         self.assertNotEqual(p.returncode, 0, out + err)
         self.assertNotIn("still at", err, "said that the tap is left")
@@ -1058,10 +1084,44 @@ trap '[[ "$BASH_COMMAND" != "$SIG_BEFORE" || "$*" != *"$SIG_ARG"* || -e "$FAKE/s
         self.assertLess(time.monotonic() - t0, 25)  # at once, not after every look
         def drive(p):
             self.await_file("hanging", p)
-            self.await_file("never", p, looks=5)
+            with unittest.mock.patch.dict("os.environ", COLUMNS="79"):  # the width macOS's ps takes without a terminal
+                self.await_file("never", p, looks=5)
         with self.assertRaisesRegex(AssertionError, r"(?s)never reached the point \(never\); it still runs.*tap lf-ci/local at"
                                                     r".*brew install lf-ci/local/lfrg.*processes.*tlimit\.py 900 "):
             self.interrupted({"FAKE_HANG": "install"}, drive)
+
+    def test_a_point_reached_as_the_script_ends_counts(self):
+        class Ends:  # runs at the first look, has reached the point and ended at the second
+            returncode, stdout, stderr = None, io.BytesIO(), io.BytesIO()
+            def poll(p):
+                if looks:
+                    (self.fake / "sent").write_text("")
+                    p.returncode = 0
+                looks.append(1)
+                return p.returncode
+        looks = []
+        self.await_file("sent", Ends())
+        self.assertEqual(len(looks), 2)
+
+    def test_a_failed_wait_leaves_nothing_running(self):
+        import os, signal
+        def drive(p):
+            self.await_file("hanging", p)
+            os.killpg(p.pid, signal.SIGTERM)
+            self.await_file("at", p)  # the uninstall waits for `go`
+            self.await_file("never", p, looks=1)
+        with self.assertRaisesRegex(AssertionError, "never reached the point"):
+            self.interrupted({"FAKE_HANG": "test", "FAKE_SLOW": "uninstall"}, drive)
+        self.assertEqual(self.running(), [])
+        self.assertEqual(len(self.hung()), 2)  # the brew and its child
+        self.assertEqual([x for x in self.hung() if not self.gone(x)], [])
+        for pipe in (False, True):
+            with self.subTest(pipe=pipe):
+                (self.fake / "hung").unlink(missing_ok=True)
+                with self.assertRaisesRegex(AssertionError, r"(?s)did not end in 4 s.*its output so far"):
+                    self.local(env={"FAKE_HANG": "install"}, pipe=pipe, limit=4)
+                self.assertEqual([x for x in self.hung() if not self.gone(x)], [])
+                self.assertEqual(self.running(), [])
 
     def test_output_held_by_a_stray_process_does_not_hang_these_tests(self):
         import os, signal, subprocess, time
