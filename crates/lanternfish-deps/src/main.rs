@@ -371,9 +371,8 @@ fn build(
         "clone URLs: {}, at most {most} repos with one",
         by_url.len()
     );
-    let pins = lanternfish_deps::facts::pins::compute(&manifest, &corpus);
-    eprintln!("pins: {} (target, commit) pairs", pins.len());
-    store::write_with(&out, &corpus, &resolved, &meta, Some(&pins))?;
+    let pins = store::write_with(&out, &corpus, &resolved, &meta, Some(&manifest))?;
+    eprintln!("pins: {pins} (target, commit) pairs");
     println!("{}", serde_json::to_string_pretty(&summary)?);
     eprintln!("wrote {}", out.display());
     if let Some(p) = stats_out {

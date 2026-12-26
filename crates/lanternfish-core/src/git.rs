@@ -4,6 +4,7 @@
 //! Every lane reads mirrors through this module so that all oracles and
 //! engines see byte-identical trees and blobs.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -426,6 +427,34 @@ impl GitRepo {
         }
     }
 
+    /// Which of these ids are commits of the repo ([`GitRepo::is_commit`]), by
+    /// one git process for all.
+    pub fn commits_among(&self, oids: &[&str]) -> Result<HashSet<String>> {
+        for oid in oids {
+            self.check_oid(oid)?;
+        }
+        if oids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut cmd = self.command();
+        cmd.args(["cat-file", "--batch-check=%(objectname) %(objecttype)"]);
+        let out = run_with_input(cmd, (oids.join("\n") + "\n").as_bytes())?;
+        let out = String::from_utf8_lossy(&out);
+        let mut found = HashSet::new();
+        let mut lines = out.lines();
+        for oid in oids {
+            let line = lines.next().unwrap_or("");
+            match line.split_once(' ') {
+                Some((name, "commit")) if name == *oid => {
+                    found.insert(name.to_string());
+                }
+                Some(_) => {}
+                None => return Err(Error::Git(format!("bad cat-file output {line:?}"))),
+            }
+        }
+        Ok(found)
+    }
+
     /// Whether commit `a` is an ancestor of (or equal to) commit `b`
     /// (`merge-base --is-ancestor`). A git failure is an error, never
     /// "not an ancestor".
@@ -446,6 +475,45 @@ impl GitRepo {
         }
     }
 
+    /// Every commit that `tips` (full commit ids) lead to, with its parents,
+    /// read by one `rev-list --parents`. An error if any of them cannot be read,
+    /// or if there are more than [`MAX_HISTORY`].
+    pub fn history(&self, tips: &[&str]) -> Result<History> {
+        for oid in tips {
+            self.check_oid(oid)?;
+        }
+        let mut history = History::default();
+        if tips.is_empty() {
+            return Ok(history);
+        }
+        let mut cmd = self.command();
+        cmd.args(["rev-list", "--parents", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| Error::Git(format!("spawn git rev-list: {e}")))?;
+        // Git reads all of its input before it writes.
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let sent = stdin.write_all((tips.join("\n") + "\n").as_bytes());
+        drop(stdin);
+        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let read = history.read(stdout, self.algo.hex_len(), MAX_HISTORY);
+        if read.is_err() {
+            let _ = child.kill();
+        }
+        // Nothing of it counts unless git says that it is all.
+        let status = child.wait()?;
+        read?;
+        sent?;
+        if !status.success() {
+            return Err(Error::Git(format!("git rev-list failed ({status})")));
+        }
+        history.leads_from(tips)?;
+        Ok(history)
+    }
+
     /// Commits reachable from `tip` and not from `base`
     /// (`rev-list --count base..tip`).
     pub fn count_between(&self, base: &str, tip: &str) -> Result<u64> {
@@ -460,6 +528,131 @@ impl GitRepo {
             .parse()
             .map_err(|_| Error::Git("bad rev-list --count output".into()))
     }
+}
+
+/// Most commits that [`GitRepo::history`] holds, for the memory: about 80 bytes
+/// for each, while its table grows somewhat more.
+pub const MAX_HISTORY: usize = 3_500_000;
+
+/// Commits and their parents in memory ([`GitRepo::history`]), for questions
+/// about many pairs of them.
+#[derive(Debug, Default)]
+pub struct History {
+    /// The number of each commit, by its id in bytes.
+    numbers: HashMap<[u8; 32], u32>,
+    /// Of each commit, where its parents are in `parents`.
+    of: Vec<std::ops::Range<usize>>,
+    parents: Vec<u32>,
+}
+
+/// Some commits of one [`History`].
+#[derive(Debug, Clone)]
+pub struct CommitSet {
+    has: Vec<bool>,
+    len: u64,
+}
+
+impl CommitSet {
+    /// How many there are.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl History {
+    /// Lines of `<commit> <parent>...`, with ids of `hex` digits: each commit
+    /// that is named has to have a line of its own, and there are at most `max`.
+    fn read(&mut self, mut lines: impl BufRead, hex: usize, max: usize) -> Result<()> {
+        let bad = || Error::Git("bad rev-list output".into());
+        let id = |id: &str| id_bytes(id).filter(|_| id.len() == hex).ok_or_else(bad);
+        let mut line = String::new();
+        let mut read = 0;
+        loop {
+            line.clear();
+            if lines.read_line(&mut line)? == 0 {
+                break;
+            }
+            if !line.ends_with('\n') {
+                return Err(bad());
+            }
+            let mut ids = line.split_whitespace();
+            let commit = self.number(id(ids.next().ok_or_else(bad)?)?)?;
+            let from = self.parents.len();
+            for p in ids {
+                let p = self.number(id(p)?)?;
+                self.parents.push(p);
+            }
+            self.of[commit as usize] = from..self.parents.len();
+            read += 1;
+            if self.of.len() > max || self.parents.len() > max.saturating_mul(2) {
+                return Err(Error::Git("too many commits".into()));
+            }
+        }
+        if read != self.of.len() {
+            return Err(bad());
+        }
+        Ok(())
+    }
+
+    /// An error unless each of `tips` was read.
+    fn leads_from(&self, tips: &[&str]) -> Result<()> {
+        match tips.iter().find(|t| self.find(t).is_none()) {
+            Some(t) => Err(Error::Git(format!("git rev-list left out {t}"))),
+            None => Ok(()),
+        }
+    }
+
+    fn number(&mut self, id: [u8; 32]) -> Result<u32> {
+        if let Some(n) = self.numbers.get(&id) {
+            return Ok(*n);
+        }
+        let n = u32::try_from(self.of.len()).map_err(|_| Error::Git("too many commits".into()))?;
+        self.numbers.insert(id, n);
+        self.of.push(0..0);
+        Ok(n)
+    }
+
+    fn find(&self, id: &str) -> Option<u32> {
+        self.numbers.get(&id_bytes(id)?).copied()
+    }
+
+    /// Commit `id` and every commit it leads to; none if it was not read.
+    pub fn ancestors(&self, id: &str) -> CommitSet {
+        let mut set = CommitSet {
+            has: vec![false; self.of.len()],
+            len: 0,
+        };
+        let mut todo: Vec<u32> = self.find(id).into_iter().collect();
+        while let Some(n) = todo.pop() {
+            if !std::mem::replace(&mut set.has[n as usize], true) {
+                set.len += 1;
+                todo.extend(&self.parents[self.of[n as usize].clone()]);
+            }
+        }
+        set
+    }
+
+    /// Whether `set` has commit `id`.
+    pub fn has(&self, set: &CommitSet, id: &str) -> bool {
+        self.find(id).is_some_and(|n| set.has[n as usize])
+    }
+}
+
+/// A full object id in bytes, a shorter one with zeros behind it.
+fn id_bytes(id: &str) -> Option<[u8; 32]> {
+    let mut out = [0; 32];
+    if id.len() % 2 != 0 || id.len() > 64 {
+        return None;
+    }
+    for (to, two) in out.iter_mut().zip(id.as_bytes().chunks(2)) {
+        *to = u8::from_str_radix(std::str::from_utf8(two).ok()?, 16).ok()?;
+    }
+    Some(out)
 }
 
 fn run_with_input(mut cmd: Command, input: &[u8]) -> Result<Vec<u8>> {
@@ -693,6 +886,100 @@ impl Drop for BlobReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every pair of a history with merges, two roots and a commit off the
+    /// others, against git's own answers; then the same history cut short.
+    #[test]
+    fn a_history_read_once_says_what_git_says_of_each_pair() {
+        let d = tempfile::tempdir().unwrap();
+        let mut init = hardened_git();
+        init.args(["init", "-q", "--bare"]).arg(d.path());
+        assert!(init.status().unwrap().success());
+        let repo = GitRepo::open(d.path()).unwrap();
+        let put = |kind: &str, text: &str| {
+            let mut cmd = repo.command();
+            cmd.args(["hash-object", "-t", kind, "-w", "--stdin"]);
+            let out = run_with_input(cmd, text.as_bytes()).unwrap();
+            String::from_utf8(out).unwrap().trim().to_string()
+        };
+        let tree = put("tree", "");
+        let commit = |n: usize, parents: &[&str]| {
+            let up: String = parents.iter().map(|p| format!("parent {p}\n")).collect();
+            let who = format!("t <t@example.test> {n} +0000");
+            put(
+                "commit",
+                &format!("tree {tree}\n{up}author {who}\ncommitter {who}\n\nc{n}\n"),
+            )
+        };
+        let mut all: Vec<String> = Vec::new();
+        for n in 0..30usize {
+            let parents: Vec<&str> = match n {
+                0 | 7 => vec![],
+                _ if n % 5 == 0 => vec![all[n - 1].as_str(), all[n / 2].as_str()],
+                _ if n % 3 == 0 => vec![all[n - 3].as_str()],
+                _ => vec![all[n - 1].as_str()],
+            };
+            all.push(commit(n, &parents));
+        }
+        let tips: Vec<&str> = all.iter().map(String::as_str).collect();
+        let every_pair = || {
+            let history = repo.history(&tips).unwrap();
+            let mut related = 0;
+            for a in &tips {
+                let up = history.ancestors(a);
+                for b in &tips {
+                    let is = repo.is_ancestor(b, a).unwrap();
+                    assert_eq!(history.has(&up, b), is, "{b} {a}");
+                    if is {
+                        related += 1;
+                        let between = up.len() - history.ancestors(b).len();
+                        assert_eq!(between, repo.count_between(b, a).unwrap(), "{b}..{a}");
+                    }
+                }
+            }
+            related
+        };
+        let whole = every_pair();
+        // A replacement is not looked at, here as in the pairs.
+        let replace = format!("refs/replace/{}", tips[12]);
+        let mut cmd = repo.command();
+        cmd.args(["update-ref", &replace, tips[1]]);
+        run(cmd).unwrap();
+        assert_eq!(every_pair(), whole);
+        let absent = "ab".repeat(20);
+        let history = repo.history(&tips[..3]).unwrap();
+        assert!(history.ancestors(&absent).is_empty());
+        assert!(!history.has(&history.ancestors(tips[2]), &absent));
+        // In a shallow mirror the history ends where it does for git.
+        std::fs::write(d.path().join("shallow"), format!("{}\n", tips[13])).unwrap();
+        assert!(every_pair() < whole);
+        // A parent that is not there is an error, not a shorter history.
+        let above = commit(40, &[&commit(39, &[&absent])]);
+        assert!(repo.history(&[&above]).is_err());
+        assert!(repo.history(&["--all"]).is_err());
+        assert!(repo.history(&[]).is_ok());
+    }
+
+    /// Output that ends early is an error wherever it ends; so are too many
+    /// commits.
+    #[test]
+    fn a_history_that_ends_early_is_none() {
+        let id = |n: u8| format!("{n:02x}").repeat(20);
+        let (a, b, c) = (id(1), id(2), id(3));
+        let text = format!("{a} {b} {c}\n{b} {c}\n{c}\n");
+        let read = |text: &str, max: usize| History::default().read(text.as_bytes(), 40, max);
+        for end in 1..text.len() {
+            assert!(read(&text[..end], 3).is_err(), "ends at {end}");
+        }
+        assert!(read(&text, 3).is_ok());
+        assert!(read(&text, 2).is_err());
+        // What came is whole by itself, and yet a commit asked for is not there.
+        let mut history = History::default();
+        history.read(text.as_bytes(), 40, 3).unwrap();
+        assert!(history.leads_from(&[&b, &a]).is_ok());
+        assert!(history.leads_from(&[&a, &id(4)]).is_err());
+        assert!(History::default().leads_from(&[&a]).is_err());
+    }
 
     /// R160: the first executable `git` in an absolute `PATH` entry;
     /// relative and empty entries, directories named `git`, and files

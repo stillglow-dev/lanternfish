@@ -422,7 +422,9 @@ fn a_v2_graph_reads_as_not_computed() {
         )
         .unwrap();
     }
-    let conn = store::open_read_only(&path).unwrap();
+    // It is not opened as it stands, only read by the same queries.
+    assert!(store::open_read_only(&path).is_err());
+    let conn = Connection::open(&path).unwrap();
     assert!(!store::has_published_form(&conn).unwrap());
     let deps = query::dependencies(
         &conn,
@@ -693,4 +695,38 @@ fn exposure_of_a_hidden_parent_reads_like_an_absent_one() {
     assert_eq!(exposure(&without_parent, &vis), "unknown");
     let p_hidden = impact_of(&with_parent, R, &vis);
     assert!(p_hidden[0].path.iter().all(|h| h.exposure == "unknown"));
+}
+
+/// A graph of an older layout is refused with what to do about it, also where it
+/// is only read: its submodule pins are laid out otherwise, and it must not pass
+/// for a graph without pins.
+#[test]
+fn a_graph_of_an_older_schema_is_refused() {
+    let dir = std::env::temp_dir().join(format!("lf-old-schema-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for old in ["2", "3", "4", "5", "7", "9"] {
+        let path = dir.join(format!("{old}.db"));
+        let _ = std::fs::remove_file(&path);
+        let conn = graph(&[leaf(), repo_r(true, true), consumer()]);
+        conn.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+            [old],
+        )
+        .unwrap();
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        for opened in [store::open_read_only(&path), store::open_current(&path)] {
+            let why = format!("{:#}", opened.map(|_| ()).unwrap_err());
+            assert!(why.contains(&format!("graph schema {old} ")), "{why}");
+            assert!(why.contains("rebuild it"), "{why}");
+        }
+        let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lanternfish-deps"))
+            .args(["stats", "--db"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(!ran.status.success());
+        assert!(String::from_utf8_lossy(&ran.stderr).contains("rebuild it"));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -19,17 +19,17 @@ use crate::resolve::{Resolved, Via};
 /// Schema version, stored in `meta`. 2: `module.cite_path`. 3:
 /// `dependency.published_{form,how,why}` and `published_basis`
 /// (`serving-incremental.md` §7.7). 4: build-fact tables
-/// (`docs/design/build-facts.md` §5), on top of 3.
-pub const SCHEMA_VERSION: &str = "4";
+/// (`docs/design/build-facts.md` §5), on top of 3. 8: `bf_pin` by target and
+/// commit. There is no 5, 6 or 7 here.
+pub const SCHEMA_VERSION: &str = "8";
 
-/// The oldest schema [`open_read_only`] still accepts (read-only): every
-/// publishable row then reads as `unchecked` / `not_computed`.
+/// The layout before `published_form`; [`has_published_form`] tells it.
 pub const SCHEMA_VERSION_V2: &str = "2";
 
-/// Every schema [`open_read_only`] opens: each one's tables are a subset of
-/// the next. A graph without build facts reads every build-fact field as
-/// `not_computed` ([`crate::facts::store::has_build_facts`]).
-pub const READABLE_SCHEMA_VERSIONS: &[&str] = &["2", "3", "4"];
+/// Every schema [`open_read_only`] opens. In an older graph the submodule pins
+/// are of rows, not of repositories: it is refused, never read as one without
+/// pins.
+pub const READABLE_SCHEMA_VERSIONS: &[&str] = &[SCHEMA_VERSION];
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -225,33 +225,35 @@ pub fn write(
     resolved: &Resolved,
     meta: &[(&str, String)],
 ) -> Result<()> {
-    write_with(path, corpus, resolved, meta, None)
+    write_with(path, corpus, resolved, meta, None).map(|_| ())
 }
 
-/// [`write`], plus the submodule pins of [`crate::facts::pins::compute`]
-/// written in the same file before it is renamed into place.
+/// [`write`], plus the submodule pins against the mirrors of `pins`
+/// ([`crate::facts::pins::write`]) in the same file, before it is renamed into
+/// place. Gives how many pins there are.
 pub fn write_with(
     path: &Path,
     corpus: &Corpus,
     resolved: &Resolved,
     meta: &[(&str, String)],
-    pins: Option<&crate::facts::pins::Pins>,
-) -> Result<()> {
+    pins: Option<&lanternfish_core::Manifest>,
+) -> Result<usize> {
     let tmp = path.with_extension("db.tmp");
     if tmp.exists() {
         std::fs::remove_file(&tmp).with_context(|| format!("remove {}", tmp.display()))?;
     }
+    let mut n = 0;
     {
         let mut conn =
             Connection::open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
         write_conn(&mut conn, corpus, resolved, meta)?;
-        if let Some(p) = pins {
-            crate::facts::pins::write(&conn, p).context("write submodule pins")?;
+        if let Some(m) = pins {
+            n = crate::facts::pins::write(&conn, m, corpus).context("write submodule pins")?;
         }
     }
     std::fs::rename(&tmp, path)
         .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
-    Ok(())
+    Ok(n)
 }
 
 /// Write a resolved corpus into an empty connection.

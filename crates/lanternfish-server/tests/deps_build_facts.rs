@@ -1294,8 +1294,7 @@ fn build_graph(m: &Manifest, path: &Path) -> PathBuf {
     )
     .unwrap();
     let resolved = lanternfish_deps::resolve::resolve(&mut corpus);
-    let pins = lanternfish_deps::facts::pins::compute(m, &corpus);
-    lanternfish_deps::store::write_with(path, &corpus, &resolved, &[], Some(&pins)).unwrap();
+    lanternfish_deps::store::write_with(path, &corpus, &resolved, &[], Some(m)).unwrap();
     path.to_path_buf()
 }
 

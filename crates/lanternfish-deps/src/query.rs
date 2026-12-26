@@ -1032,8 +1032,8 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
         let published = chosen.map(|(v, _)| v);
         let pin = match (&resolution.repo, resolution.kind.as_str()) {
             (Some(target), "cross-repo") if first.ecosystem == Ecosystem::GitSubmodule.as_str() => {
-                match g.iter().find_map(|r| r.locked.as_ref().map(|c| (r.id, c))) {
-                    Some((id, c)) => Some(crate::facts::pins::pin_out(conn, id, target, c, vis)?),
+                match g.iter().find_map(|r| r.locked.as_ref()) {
+                    Some(c) => Some(crate::facts::pins::pin_out(conn, target, c, vis)?),
                     None => None,
                 }
             }

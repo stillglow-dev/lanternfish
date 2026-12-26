@@ -184,23 +184,42 @@ fn fixture(tag: &str) -> Fixture {
 
 /// The graph of the fixture with the library manifest refs `lib_refs`.
 fn graph(f: &Fixture, lib_refs: &[RefEntry]) -> Connection {
-    let repo = |id: &str, dir: &str, refs: &[RefEntry]| RepoEntry {
+    graph_of(f, &[(LIB, "https://example.test/lib", "lib.git", lib_refs)])
+}
+
+/// A library: its repo id, clone URL, mirror and manifest refs.
+type Lib<'a> = (&'a str, &'a str, &'a str, &'a [RefEntry]);
+
+/// The manifest of the superproject and these libraries.
+fn manifest_of(f: &Fixture, libs: &[Lib<'_>]) -> Manifest {
+    let repo = |id: &str, url: &str, dir: &str, refs: &[RefEntry]| RepoEntry {
         repo_id: id.into(),
         host: "example.test".into(),
-        clone_url: format!("https://{id}"),
+        clone_url: url.into(),
         mirror_path: f.root.join(dir),
         hash_algo: HashAlgo::Sha1,
         default_branch: "refs/heads/main".into(),
         refs: refs.to_vec(),
     };
-    let manifest = Manifest {
+    Manifest {
         format_version: 1,
         tier: "t".into(),
-        repos: vec![
-            repo(LIB, "lib.git", lib_refs),
-            repo(SUP, "super.git", &f.sup_refs),
-        ],
-    };
+        repos: {
+            let mut repos: Vec<RepoEntry> = libs
+                .iter()
+                .map(|(id, url, dir, refs)| repo(id, url, dir, refs))
+                .collect();
+            let url = format!("https://{SUP}");
+            repos.push(repo(SUP, &url, "super.git", &f.sup_refs));
+            repos.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
+            repos
+        },
+    }
+}
+
+/// The graph of the superproject and these libraries.
+fn graph_of(f: &Fixture, libs: &[Lib<'_>]) -> Connection {
+    let manifest = manifest_of(f, libs);
     let owned = lanternfish_deps::default_parsers();
     let parsers: Vec<&dyn EcosystemParser> = owned.iter().map(|p| p.as_ref()).collect();
     let mut cache = ExtractCache::default();
@@ -216,8 +235,7 @@ fn graph(f: &Fixture, lib_refs: &[RefEntry]) -> Connection {
     let resolved = resolve::resolve(&mut corpus);
     let mut conn = Connection::open_in_memory().unwrap();
     store::write_conn(&mut conn, &corpus, &resolved, &[]).unwrap();
-    let p = pins::compute(&manifest, &corpus);
-    pins::write(&conn, &p).unwrap();
+    pins::write(&conn, &manifest, &corpus).unwrap();
     conn
 }
 
@@ -381,4 +399,248 @@ fn without_pin_rows_the_answer_is_not_computed() {
         assert!(g.is_commit(bad).is_err(), "{bad}");
         assert!(g.is_ancestor(bad, bad).is_err(), "{bad}");
     }
+}
+
+/// Two repositories have the clone URL that the submodules name. A caller who
+/// sees one of them reads the pins of that one, from its own refs, as if there
+/// were no other; who sees both is told both, and no pin.
+#[test]
+fn a_pin_is_read_against_the_repository_that_is_seen() {
+    let f = fixture("urls");
+    let url = "https://example.test/lib";
+    // The copy has other refs, and lacks some of the pinned commits.
+    let copy = f.root.join("copy.git");
+    init(&copy);
+    let first = pom(&copy, "1.4.0");
+    let first = commit(&copy, 0, &[("100644", "pom.xml", &first)], None);
+    let c1 = pom(&copy, "1.4.2");
+    let c1 = commit(&copy, 1, &[("100644", "pom.xml", &c1)], Some(&first));
+    assert!(
+        f.pins.contains(&("sub-exact", c1.clone())),
+        "the same commit"
+    );
+    let own = [
+        entry(&copy, "refs/heads/main", &c1),
+        entry(&copy, "refs/tags/v7.0.0", &c1),
+    ];
+    // The copy stands before the library and the superproject, or after them.
+    for id in ["a.test/copy", "z.test/copy"] {
+        let libs: [Lib<'_>; 2] = [
+            (LIB, url, "lib.git", &f.lib_refs),
+            (id, "ssh://git@example.test:7999/lib.git", "copy.git", &own),
+        ];
+        let full = graph_of(&f, &libs);
+        for seen in [&[0usize, 1][..], &[0], &[1], &[]] {
+            let kept: Vec<Lib<'_>> = seen.iter().map(|&i| libs[i]).collect();
+            let mut refs: HashSet<(String, String)> = HashSet::new();
+            refs.extend(f.sup_refs.iter().map(|r| (SUP.into(), r.name.clone())));
+            for (id, _, _, of) in &kept {
+                refs.extend(of.iter().map(|r| (id.to_string(), r.name.clone())));
+            }
+            let vis = Visible::Refs(refs);
+            let hidden = edges(&full, &vis);
+            assert_eq!(hidden.len(), f.pins.len());
+            assert_eq!(hidden, edges(&graph_of(&f, &kept), &vis), "{id} {seen:?}");
+            let exact = pin_of(&hidden, "sub-exact");
+            let kind = ["external", "cross-repo", "ambiguous"][seen.len()];
+            assert_eq!(hidden[0].1["resolution"]["kind"], kind);
+            match seen {
+                [0] => assert_eq!(exact["exact_tag"], "refs/tags/v1.4.2"),
+                [1] => {
+                    assert_eq!(exact["exact_tag"], "refs/tags/v7.0.0");
+                    let ahead = pin_of(&hidden, "sub-ahead");
+                    assert_eq!(ahead["relation"], "not_on_visible_refs");
+                }
+                _ => assert!(exact.is_null(), "{exact:#}"),
+            }
+        }
+        // Each commit once for each repository, however many rows pin it.
+        let pairs: i64 = full
+            .query_row("SELECT COUNT(*) FROM bf_pin", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pairs as usize, 2 * f.pins.len());
+        for (id, want) in [(LIB, "in_mirror"), (id, "commit_not_in_mirror")] {
+            let ahead = &f.pins.iter().find(|p| p.0 == "sub-ahead").unwrap().1;
+            let sql = "SELECT state FROM bf_pin WHERE target_repo_id = ?1 AND commit_id = ?2";
+            let state: String = full.query_row(sql, [id, ahead], |r| r.get(0)).unwrap();
+            assert_eq!(state, want, "{id}");
+        }
+    }
+}
+
+/// A library of `len` commits in a row, with a branch and three tags, and a
+/// superproject that pins the last `pins` of them.
+fn long_fixture(tag: &str, len: usize, pins: usize) -> Fixture {
+    let root = std::env::temp_dir().join(format!("lf-pins-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let lib = root.join("lib.git");
+    init(&lib);
+    let mut row: Vec<String> = Vec::new();
+    for n in 0..len {
+        let parent = row.last().map(String::as_str);
+        row.push(commit(&lib, n as u32, &[], parent));
+    }
+    let lib_refs = vec![
+        entry(&lib, "refs/heads/main", &row[len - 1]),
+        entry(&lib, "refs/tags/v1", &row[len - 15]),
+        entry(&lib, "refs/tags/v2", &row[len - 10]),
+        entry(&lib, "refs/tags/v3", &row[len - 5]),
+    ];
+    let paths: Vec<String> = (0..pins).map(|n| format!("s{n:02}")).collect();
+    let sup = root.join("super.git");
+    init(&sup);
+    let gm: String = paths
+        .iter()
+        .map(|p| {
+            format!("[submodule \"{p}\"]\n\tpath = {p}\n\turl = https://example.test/lib.git\n")
+        })
+        .collect();
+    let gm = blob(&sup, &gm);
+    let mut files = vec![("100644", ".gitmodules", gm.as_str())];
+    let pinned = paths.iter().zip(&row[len - pins..]);
+    files.extend(pinned.map(|(p, c)| ("160000", p.as_str(), c.as_str())));
+    let s0 = commit(&sup, 0, &files, None);
+    let sup_refs = vec![entry(&sup, "refs/heads/main", &s0)];
+    Fixture {
+        root,
+        lib_refs,
+        sup_refs,
+        pins: Vec::new(),
+    }
+}
+
+/// The stored pins of a graph, a line each.
+fn rows(conn: &Connection) -> Vec<String> {
+    let sql = "SELECT p.target_repo_id || ' ' || p.commit_id || ' ' || p.state || ' '
+                      || COALESCE(r.ref_name || ' ' || r.relation || ' '
+                                  || COALESCE(r.distance, '-'), '-')
+                 FROM bf_pin p LEFT JOIN bf_pin_ref r USING (target_repo_id, commit_id)
+                ORDER BY 1";
+    let mut st = conn.prepare(sql).unwrap();
+    let rows = st.query_map([], |r| r.get(0)).unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+/// Builds the graph of `copies` repositories of one clone URL as a program of
+/// its own, with a git that writes down each start and, where it reads a
+/// history, goes on as `history` says. Gives the stored pins and the starts.
+fn build_with(f: &Fixture, copies: usize, history: &str) -> (Vec<String>, Vec<String>) {
+    use std::os::unix::fs::PermissionsExt;
+    let ids: Vec<String> = (0..copies).map(|n| format!("copy{n}.test/lib")).collect();
+    let libs: Vec<Lib<'_>> = ids
+        .iter()
+        .map(|id| {
+            let url = "https://example.test/lib";
+            (id.as_str(), url, "lib.git", f.lib_refs.as_slice())
+        })
+        .collect();
+    let manifest = f.root.join("manifest.json");
+    let json = serde_json::to_string(&manifest_of(f, &libs)).unwrap();
+    std::fs::write(&manifest, json).unwrap();
+    let (log, script) = (f.root.join("starts"), f.root.join("git"));
+    let _ = std::fs::remove_file(&log);
+    let text = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ngit='{}'\ncase \"$*\" in *' rev-list --parents '*) {history};; esac\nexec \"$git\" \"$@\"\n",
+        log.display(),
+        lanternfish_core::git::git_binary().display()
+    );
+    // Copied by another process: a file that this one had open for writing could
+    // still be so in a child of another test, and then it cannot be started.
+    let draft = f.root.join("git.draft");
+    std::fs::write(&draft, text).unwrap();
+    std::fs::set_permissions(&draft, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cp = std::process::Command::new("cp")
+        .arg(&draft)
+        .arg(&script)
+        .status();
+    assert!(cp.unwrap().success());
+    let out = f.root.join("graph.db");
+    let _ = std::fs::remove_file(&out);
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_lanternfish-deps"))
+        .env("LANTERNFISH_GIT", &script)
+        .arg("build")
+        .arg("--manifest")
+        .arg(&manifest)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let graph = Connection::open(&out).unwrap();
+    let log = std::fs::read_to_string(&log).unwrap();
+    (rows(&graph), log.lines().map(str::to_string).collect())
+}
+
+/// How often `starts` has the git command `what`.
+fn of(starts: &[String], what: &str) -> usize {
+    starts.iter().filter(|l| l.contains(what)).count()
+}
+
+/// How often a build starts git does not depend on the number of pins, and for
+/// each repository of the clone URL the history is read once.
+#[test]
+fn a_build_starts_git_as_often_for_many_pins_as_for_few() {
+    for copies in [1, 3] {
+        let build = |tag: &str, pins: usize| {
+            let (rows, starts) = build_with(&long_fixture(tag, 40, pins), copies, ":");
+            // Main contains every pin, and each tag is before, at or after it.
+            assert_eq!(rows.len(), 4 * pins * copies);
+            starts
+        };
+        let (few, many) = (build("few", 6), build("many", 30));
+        assert_eq!(few.len(), many.len(), "{copies} repositories");
+        assert_eq!(of(&many, " rev-list --parents "), copies);
+        // Nothing is asked for a pair. (Reading the repositories themselves
+        // starts a `rev-list` for each, for something else.)
+        let by_pair = (of(&many, " merge-base "), of(&many, " rev-list --count "));
+        assert_eq!(by_pair, (0, 0));
+    }
+}
+
+/// Of a history that git does not end well nothing is used, whether all of it
+/// came or not, nor of one that lacks lines: git is asked about each pair, and
+/// what is stored is the same.
+#[test]
+fn a_history_that_breaks_off_is_not_used() {
+    let f = long_fixture("broken", 40, 20);
+    let (whole, starts) = build_with(&f, 1, ":");
+    assert_eq!((whole.len(), of(&starts, " merge-base ")), (80, 0));
+    for history in [
+        "\"$git\" \"$@\"; exit 1",
+        "\"$git\" \"$@\" | /usr/bin/head -n 20; exit 1",
+        "\"$git\" \"$@\" | /usr/bin/head -n 20; exit 0",
+        "\"$git\" \"$@\" | /usr/bin/head -c 1000; kill -9 $$",
+        "exit 0",
+    ] {
+        let (rows, starts) = build_with(&f, 1, history);
+        assert_eq!(rows, whole, "{history}");
+        assert!(of(&starts, " merge-base ") > 0, "{history}");
+    }
+}
+
+/// A commit that is missing far behind the pins and the refs changes nothing of
+/// what is stored: no pair of them needs it.
+#[test]
+fn a_gap_behind_the_pins_changes_nothing() {
+    let f = long_fixture("gap", 60, 20);
+    let whole = rows(&graph(&f, &f.lib_refs));
+    assert_eq!(whole.len(), 80);
+    let first = git(
+        &f.root.join("lib.git"),
+        0,
+        &["rev-list", "--max-parents=0", &f.lib_refs[0].commit],
+        b"",
+    );
+    let (dir, file) = first.split_at(2);
+    std::fs::remove_file(f.root.join("lib.git/objects").join(dir).join(file)).unwrap();
+    let repo = lanternfish_core::GitRepo::open(f.root.join("lib.git")).unwrap();
+    assert!(!repo.is_commit(&first).unwrap());
+    let tip = f.lib_refs[0].commit.as_str();
+    assert!(repo.history(&[tip]).is_err(), "it cannot be read whole");
+    assert_eq!(rows(&graph(&f, &f.lib_refs)), whole);
 }

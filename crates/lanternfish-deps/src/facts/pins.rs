@@ -2,7 +2,7 @@
 //! §14): where a gitlink's pinned commit sits among the **manifest-pinned**
 //! refs of the submodule's own corpus repo.
 //!
-//! Build time (this module's [`compute`]) is the only place that touches
+//! Build time (this module's [`write`]) is the only place that touches
 //! git, through `lanternfish_core::git` hardened helpers only (explicit
 //! arguments, validated full commit ids, hooks off, cleared environment).
 //! For every `(target repo, pinned commit)` it stores one row per related
@@ -27,9 +27,10 @@
 //! (`commit_not_in_mirror` / `unreferenced_commit`) only to callers that
 //! see every ref of the target by grant (`Visible::All`, `Visible::Only`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
+use lanternfish_core::git::History;
 use lanternfish_core::{GitRepo, Manifest};
 use rusqlite::{Connection, params};
 use serde::Serialize;
@@ -40,6 +41,11 @@ use crate::query::{Visible, cite};
 /// Most distinct manifest-pinned commits of one target repo compared per
 /// pin. Above it the target's pins are `not_computed` (`refs_capped`).
 pub const MAX_PIN_COMMITS: usize = 4096;
+
+/// Up to this many pairs of a pin and a ref's commit, git is asked about each
+/// pair; above it the history of the target is read once. Both give the same
+/// answer: this is only about time.
+const PAIRS_BY_GIT: usize = 16;
 
 /// Most branch names listed per pin (the total is always given).
 pub const MAX_BRANCHES_LISTED: usize = 32;
@@ -107,13 +113,14 @@ pub struct PinRecord {
     pub refs: Vec<PinRef>,
 }
 
-/// Every pin of a corpus, keyed by `(target repo id, commit)`.
-pub type Pins = BTreeMap<(String, String), PinRecord>;
+/// The repos that rows by URL stand for, and the commits these rows pin: once
+/// each, however many rows and repos there are.
+type Wanted<'a> = (Vec<&'a str>, BTreeSet<&'a str>);
 
-/// The `(target repo, commit)` of every gitlink row that resolved to a
-/// corpus repo.
-pub fn wanted(corpus: &crate::Corpus) -> BTreeSet<(String, String)> {
-    let mut out = BTreeSet::new();
+/// What the gitlink rows of a corpus pin, by the clone URL that they name. Any
+/// repo with that URL can be the one that a caller sees ([`crate::query`]).
+fn wanted(corpus: &crate::Corpus) -> Vec<Wanted<'_>> {
+    let mut by_repo: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for s in &corpus.snapshots {
         for d in &s.output.dependencies {
             if d.coordinate.ecosystem != Ecosystem::GitSubmodule {
@@ -121,51 +128,107 @@ pub fn wanted(corpus: &crate::Corpus) -> BTreeSet<(String, String)> {
             }
             if let (Resolution::CrossRepo { repo_id, .. }, Some(c)) = (&d.target, &d.locked_version)
             {
-                out.insert((repo_id.clone(), c.clone()));
+                by_repo.entry(repo_id).or_default().insert(c);
             }
         }
     }
-    out
+    // A row holds the first repo of its URL.
+    let by_url = crate::resolve::repos_by_url(&corpus.repos);
+    let mut of_first: HashMap<&str, Vec<&str>> = HashMap::new();
+    for of in by_url.values() {
+        let of: Vec<&str> = of
+            .iter()
+            .filter_map(|&i| corpus.repos.get(i))
+            .map(|r| r.repo_id.as_str())
+            .collect();
+        if let Some(&first) = of.first() {
+            of_first.insert(first, of);
+        }
+    }
+    by_repo
+        .into_iter()
+        .map(|(first, commits)| {
+            let of = of_first.remove(first).unwrap_or_else(|| vec![first]);
+            (of, commits)
+        })
+        .collect()
 }
 
-/// Compute every pin of `corpus` against the manifest-pinned refs of each
-/// target repo, reading the target mirrors read-only.
-pub fn compute(manifest: &Manifest, corpus: &crate::Corpus) -> Pins {
-    let mut by_target: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (t, c) in wanted(corpus) {
-        by_target.entry(t).or_default().push(c);
-    }
-    let mut out = Pins::new();
-    for (target, commits) in by_target {
-        let entry = manifest.repos.iter().find(|r| r.repo_id == target);
-        let records = match entry {
-            Some(e) => target_pins(e, &commits),
-            None => Err(anyhow::anyhow!("target not in the manifest")),
+/// How the commits of the refs of one target relate to its pins.
+enum Related<'a> {
+    /// Git is asked about each pair.
+    ByPair(&'a GitRepo),
+    /// From the history: of each ref's commit how many commits it has, and
+    /// which pins are among them.
+    Read(History, HashMap<&'a str, (u64, HashSet<&'a str>)>),
+}
+
+impl<'a> Related<'a> {
+    /// Up to `by_git` pairs git is asked about each.
+    fn new(git: &'a GitRepo, pins: &[&'a str], refs: &[&'a str], by_git: usize) -> Self {
+        if pins.len().saturating_mul(refs.len()) <= by_git {
+            return Related::ByPair(git);
+        }
+        let tips: Vec<&str> = pins.iter().chain(refs).copied().collect();
+        // Part of the history may be damaged where no pair needs it, or it is
+        // too long to hold.
+        let Ok(history) = git.history(&tips) else {
+            return Related::ByPair(git);
         };
-        match records {
-            Ok(rs) => {
-                for (c, r) in commits.into_iter().zip(rs) {
-                    out.insert((target.clone(), c), r);
+        let of_ref = |rc: &&'a str| {
+            let all = history.ancestors(rc);
+            let has = pins.iter().filter(|c| history.has(&all, c)).copied();
+            (*rc, (all.len(), has.collect()))
+        };
+        let of_refs = refs.iter().map(of_ref).collect();
+        Related::Read(history, of_refs)
+    }
+
+    /// How the commits `refs` relate to the pin `c`, which is none of them, and
+    /// for a merged one that is tagged (`true`) its distance.
+    fn to_pin<'r>(
+        &self,
+        c: &str,
+        refs: impl Iterator<Item = (&'r str, bool)>,
+    ) -> Result<HashMap<&'r str, (Relation, Option<u64>)>> {
+        let mut out = HashMap::new();
+        match self {
+            Related::ByPair(git) => {
+                for (rc, tagged) in refs {
+                    if git.is_ancestor(rc, c)? {
+                        let distance = tagged.then(|| git.count_between(rc, c)).transpose()?;
+                        out.insert(rc, (Relation::Merged, distance));
+                    } else if git.is_ancestor(c, rc)? {
+                        out.insert(rc, (Relation::Contains, None));
+                    }
                 }
             }
-            Err(e) => {
-                eprintln!("pins: {target}: {e:#}");
-                for c in commits {
-                    out.insert(
-                        (target.clone(), c),
-                        PinRecord {
-                            state: state::NOT_COMPUTED,
-                            refs: Vec::new(),
-                        },
-                    );
+            Related::Read(history, of_refs) => {
+                let up = history.ancestors(c);
+                for (rc, tagged) in refs {
+                    let Some((len, pins)) = of_refs.get(rc) else {
+                        continue;
+                    };
+                    if history.has(&up, rc) {
+                        // Every commit of an ancestor is one of the pin.
+                        let distance = tagged.then(|| up.len() - len);
+                        out.insert(rc, (Relation::Merged, distance));
+                    } else if pins.contains(c) {
+                        out.insert(rc, (Relation::Contains, None));
+                    }
                 }
             }
         }
+        Ok(out)
     }
-    out
 }
 
-fn target_pins(e: &lanternfish_core::RepoEntry, commits: &[String]) -> Result<Vec<PinRecord>> {
+/// The records of `commits` in one target; for `by_git` see [`Related::new`].
+fn target_pins(
+    e: &lanternfish_core::RepoEntry,
+    commits: &[&str],
+    by_git: usize,
+) -> Result<Vec<PinRecord>> {
     // Distinct pinned commits, each with the manifest refs pinned at it.
     let mut at: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for r in &e.refs {
@@ -185,8 +248,15 @@ fn target_pins(e: &lanternfish_core::RepoEntry, commits: &[String]) -> Result<Ve
     let git = GitRepo::open(&e.mirror_path).context("open target mirror")?;
     let hex = git.hash_algo().hex_len();
     let ok = |c: &str| c.len() == hex && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let known: Vec<&str> = commits.iter().chain(at.keys()).copied().collect();
+    let known: Vec<&str> = known.into_iter().filter(|c| ok(c)).collect();
+    let known = git.commits_among(&known)?;
+    let is_known = |c: &&str| known.contains(*c);
+    let pins: Vec<&str> = commits.iter().copied().filter(is_known).collect();
+    let tips: Vec<&str> = at.keys().copied().filter(is_known).collect();
+    let related = Related::new(&git, &pins, &tips, by_git);
     let mut out = Vec::with_capacity(commits.len());
-    for c in commits {
+    for &c in commits {
         if !ok(c) {
             out.push(PinRecord {
                 state: state::NOT_COMPUTED,
@@ -194,35 +264,25 @@ fn target_pins(e: &lanternfish_core::RepoEntry, commits: &[String]) -> Result<Ve
             });
             continue;
         }
-        if !git.is_commit(c)? {
+        if !known.contains(c) {
             out.push(PinRecord {
                 state: state::COMMIT_NOT_IN_MIRROR,
                 refs: Vec::new(),
             });
             continue;
         }
+        let others = at
+            .iter()
+            .filter(|(rc, _)| **rc != c && known.contains(**rc));
+        let mut related = related.to_pin(
+            c,
+            others.map(|(rc, names)| (*rc, names.iter().any(|n| n.starts_with("refs/tags/")))),
+        )?;
+        related.insert(c, (Relation::PointsAt, Some(0)));
         let mut refs = Vec::new();
         for (rc, names) in &at {
-            if !ok(rc) {
+            let Some(&(rel, distance)) = related.get(rc) else {
                 continue;
-            }
-            let rel = if *rc == c.as_str() {
-                Some(Relation::PointsAt)
-            } else if !git.is_commit(rc)? {
-                None
-            } else if git.is_ancestor(rc, c)? {
-                Some(Relation::Merged)
-            } else if git.is_ancestor(c, rc)? {
-                Some(Relation::Contains)
-            } else {
-                None
-            };
-            let Some(rel) = rel else { continue };
-            let tagged = names.iter().any(|n| n.starts_with("refs/tags/"));
-            let distance = match rel {
-                Relation::PointsAt => Some(0),
-                Relation::Merged if tagged => Some(git.count_between(rc, c)?),
-                _ => None,
             };
             for n in names {
                 refs.push(PinRef {
@@ -241,48 +301,64 @@ fn target_pins(e: &lanternfish_core::RepoEntry, commits: &[String]) -> Result<Ve
     Ok(out)
 }
 
-/// Write `pins` into a graph written by [`crate::store::write_conn`]:
-/// `bf_pin` per gitlink dependency row, `bf_pin_ref` per `(target,
-/// commit, ref)`, and `meta.bf_pins`.
-pub fn write(conn: &Connection, pins: &Pins) -> Result<()> {
-    let mut ins_ref = conn.prepare(
-        "INSERT INTO bf_pin_ref(target_repo_id, commit_id, ref_name, relation, version_key, distance)
-         VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
-    )?;
-    for ((t, c), r) in pins {
-        for p in &r.refs {
-            ins_ref.execute(params![
-                t,
-                c,
-                p.ref_name,
-                p.relation.as_str(),
-                p.distance.map(|d| d as i64)
-            ])?;
+/// Compute every pin of `corpus` against the manifest-pinned refs of each repo
+/// that has the clone URL it names, reading the mirrors read-only, and write
+/// them into a graph written by [`crate::store::write_conn`]: `bf_pin` per
+/// `(target, commit)`, `bf_pin_ref` per `(target, commit, ref)`, and
+/// `meta.bf_pins`. What was computed for one target is written before the next
+/// one is read. Gives the number of `(target, commit)` pairs.
+pub fn write(conn: &Connection, manifest: &Manifest, corpus: &crate::Corpus) -> Result<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let mut pairs = 0;
+    {
+        let mut ins =
+            tx.prepare("INSERT INTO bf_pin(target_repo_id, commit_id, state) VALUES (?1, ?2, ?3)")?;
+        let mut ins_ref = tx.prepare(
+            "INSERT INTO bf_pin_ref(target_repo_id, commit_id, ref_name, relation, version_key, distance)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+        )?;
+        let entries: HashMap<&str, &lanternfish_core::RepoEntry> = manifest
+            .repos
+            .iter()
+            .map(|r| (r.repo_id.as_str(), r))
+            .collect();
+        for (targets, commits) in wanted(corpus) {
+            let commits: Vec<&str> = commits.into_iter().collect();
+            for target in targets {
+                let records = match entries.get(target) {
+                    Some(e) => target_pins(e, &commits, PAIRS_BY_GIT),
+                    None => Err(anyhow::anyhow!("target not in the manifest")),
+                };
+                let records = records.unwrap_or_else(|e| {
+                    eprintln!("pins: {target}: {e:#}");
+                    let none = PinRecord {
+                        state: state::NOT_COMPUTED,
+                        refs: Vec::new(),
+                    };
+                    vec![none; commits.len()]
+                });
+                for (c, r) in commits.iter().zip(records) {
+                    pairs += 1;
+                    ins.execute(params![target, c, r.state])?;
+                    for p in &r.refs {
+                        ins_ref.execute(params![
+                            target,
+                            c,
+                            p.ref_name,
+                            p.relation.as_str(),
+                            p.distance.map(|d| d as i64)
+                        ])?;
+                    }
+                }
+            }
         }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('bf_pins', '1')",
+            [],
+        )?;
     }
-    let mut rows = conn.prepare(
-        "SELECT id, res_repo_id, locked_version FROM dependency
-          WHERE ecosystem = ?1 AND res_kind = 'cross-repo' AND locked_version IS NOT NULL",
-    )?;
-    let deps: Vec<(i64, String, String)> = rows
-        .query_map(params![Ecosystem::GitSubmodule.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut ins = conn.prepare(
-        "INSERT INTO bf_pin(dependency_id, target_repo_id, commit_id, state) VALUES (?1, ?2, ?3, ?4)",
-    )?;
-    for (id, t, c) in deps {
-        let st = pins
-            .get(&(t.clone(), c.clone()))
-            .map_or(state::NOT_COMPUTED, |r| r.state);
-        ins.execute(params![id, t, c, st])?;
-    }
-    conn.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES ('bf_pins', '1')",
-        [],
-    )?;
-    Ok(())
+    tx.commit()?;
+    Ok(pairs)
 }
 
 /// A pin as one caller sees it.
@@ -434,16 +510,9 @@ fn by_version_asc(a: &&str, b: &&str) -> std::cmp::Ordering {
     }
 }
 
-/// The pin of gitlink dependency row `dep_id` (to `target` at `commit`) as
-/// `vis` sees it. The caller has already checked that `target` is visible
+/// The pin of a gitlink to `target` at `commit` as `vis` sees it. The caller has already checked that `target` is visible
 /// (a hidden target reads as an external submodule and gets no pin).
-pub fn pin_out(
-    conn: &Connection,
-    dep_id: i64,
-    target: &str,
-    commit: &str,
-    vis: &Visible,
-) -> Result<PinOut> {
+pub fn pin_out(conn: &Connection, target: &str, commit: &str, vis: &Visible) -> Result<PinOut> {
     let mut out = PinOut {
         commit: commit.to_string(),
         relation: state::NOT_COMPUTED.into(),
@@ -459,9 +528,10 @@ pub fn pin_out(
     if !has_pins(conn) {
         return Ok(out);
     }
-    let mut st = conn.prepare_cached("SELECT state FROM bf_pin WHERE dependency_id = ?1")?;
+    let mut st = conn
+        .prepare_cached("SELECT state FROM bf_pin WHERE target_repo_id = ?1 AND commit_id = ?2")?;
     let stored: Option<String> = st
-        .query_row(params![dep_id], |r| r.get(0))
+        .query_row(params![target, commit], |r| r.get(0))
         .map(Some)
         .or_else(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => Ok(None),
@@ -648,5 +718,91 @@ mod tests {
         assert_eq!(tag_key("refs/tags/v1.4.0").unwrap().0, [1, 4]);
         assert!(tag_key("refs/tags/nightly").is_none());
         assert!(tag_key("refs/tags/abc1.2").is_none());
+    }
+
+    /// Git asked about each pair and the history read once give the same
+    /// records: with merges, roots of their own, refs and pins at one commit,
+    /// tags and branches, a pin that is not there, a shallow mirror and a
+    /// replaced commit.
+    #[test]
+    fn both_ways_to_relate_pins_and_refs_give_the_same() {
+        use lanternfish_core::git::hardened_git;
+        let dir = std::env::temp_dir().join(format!("lf-pins-ways-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut init = hardened_git();
+        init.args(["init", "-q", "--bare"]).arg(&dir);
+        assert!(init.status().unwrap().success());
+        let git = GitRepo::open(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let mut cmd = git.command();
+            for who in ["AUTHOR", "COMMITTER"] {
+                cmd.env(format!("GIT_{who}_NAME"), "t")
+                    .env(format!("GIT_{who}_EMAIL"), "t@example.test")
+                    .env(format!("GIT_{who}_DATE"), "@1000 +0000");
+            }
+            let out = cmd.args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let tree = run(&["mktree"]);
+        let mut all: Vec<String> = Vec::new();
+        for n in 0..40usize {
+            let parents: Vec<usize> = match n {
+                0 | 11 | 30 => vec![],
+                _ if n % 7 == 0 => vec![n - 1, n / 2, n / 3],
+                _ if n % 5 == 0 => vec![n - 1, n / 2],
+                _ if n % 4 == 0 => vec![n - 3],
+                _ => vec![n - 1],
+            };
+            let text = format!("c{n}");
+            let mut args = vec!["commit-tree", &tree, "-m", &text];
+            for p in parents {
+                args.extend(["-p", all[p].as_str()]);
+            }
+            let id = run(&args);
+            all.push(id);
+        }
+        let mut refs = Vec::new();
+        for n in (0..40).step_by(3) {
+            for name in [format!("refs/tags/v{n}"), format!("refs/heads/b{n}")] {
+                if n % 2 == 0 || name.starts_with("refs/tags/") {
+                    refs.push(lanternfish_core::RefEntry {
+                        name,
+                        commit: all[n].clone(),
+                        root_tree: tree.clone(),
+                    });
+                }
+            }
+        }
+        let entry = lanternfish_core::RepoEntry {
+            repo_id: "r".into(),
+            host: "example.test".into(),
+            clone_url: "https://example.test/r".into(),
+            mirror_path: dir.clone(),
+            hash_algo: lanternfish_core::HashAlgo::Sha1,
+            default_branch: "refs/heads/b0".into(),
+            refs,
+        };
+        let absent = "ab".repeat(20);
+        let mut pins: Vec<&str> = all.iter().map(String::as_str).collect();
+        pins.push(&absent);
+        let same = || {
+            // Read whole, so the second way is not the first one again.
+            assert!(git.history(&pins[..40]).is_ok());
+            let by_pair = target_pins(&entry, &pins, usize::MAX).unwrap();
+            assert_eq!(target_pins(&entry, &pins, 0).unwrap(), by_pair);
+            by_pair
+        };
+        let whole = same();
+        for want in [Relation::PointsAt, Relation::Merged, Relation::Contains] {
+            let n = whole.iter().flat_map(|r| &r.refs);
+            assert!(n.filter(|r| r.relation == want).count() > 10, "{want:?}");
+        }
+        let replace = format!("refs/replace/{}", all[20]);
+        run(&["update-ref", &replace, &all[1]]);
+        assert_eq!(same(), whole);
+        std::fs::write(dir.join("shallow"), format!("{}\n", all[20])).unwrap();
+        assert_ne!(same(), whole);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

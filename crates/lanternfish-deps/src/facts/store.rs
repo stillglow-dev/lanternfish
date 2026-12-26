@@ -97,9 +97,9 @@ CREATE TABLE bf_lockfile(
   PRIMARY KEY(snapshot_id, path)
 );
 CREATE TABLE bf_pin(
-  dependency_id INTEGER PRIMARY KEY,
-  target_repo_id TEXT, commit_id TEXT NOT NULL,
-  state TEXT NOT NULL
+  target_repo_id TEXT NOT NULL, commit_id TEXT NOT NULL,
+  state TEXT NOT NULL,
+  PRIMARY KEY(target_repo_id, commit_id)
 );
 CREATE TABLE bf_pin_ref(
   target_repo_id TEXT NOT NULL, commit_id TEXT NOT NULL, ref_name TEXT NOT NULL,
