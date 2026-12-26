@@ -1659,10 +1659,6 @@ fn serve_line_history(
     let mut capped = false;
     // Where the page stood after each row, for a page that ends there.
     let mut after_row: Vec<(usize, u64)> = Vec::new();
-    // R123 (audit F3): rows listed without ranges, per reason.
-    let mut no_ranges: std::collections::BTreeMap<&'static str, u64> = Default::default();
-    // Rows whose ranges are more than one answer holds.
-    let mut too_many = 0u64;
     let room = b.response_bytes.saturating_sub(CURSOR_RESERVE);
     for row in rows {
         let Some(m) = &row.meta else {
@@ -1678,9 +1674,6 @@ fn serve_line_history(
             ctx.history_side_reason(&repo, parent, row.commit.as_str(), path.as_bytes())?
                 .or(row.binary_patch.then_some("binary"))
         };
-        if let Some(r) = reason.filter(|r| *r != "merge") {
-            *no_ranges.entry(r).or_default() += 1;
-        }
         // Decided from the number of ranges first, so a view that cannot
         // fit is never built; and by the row alone, so it is the same row
         // on whatever page it falls.
@@ -1713,7 +1706,6 @@ fn serve_line_history(
             break;
         }
         out.commits.push(view);
-        too_many += u64::from(over);
         served += 1;
         after_row.push((served, unparsed));
     }
@@ -1728,8 +1720,21 @@ fn serve_line_history(
         (None, Some(walk)) => walk.merge_sides(),
         (None, None) => return Err(ToolError::internal()),
     };
-    // The envelope of a page of these rows.
+    // R123 (audit F3): of the rows a page lists, those without ranges per
+    // reason, and those whose ranges are more than one answer holds.
     type NoRanges = std::collections::BTreeMap<&'static str, u64>;
+    let withheld = |rows: &[LineRow]| {
+        let (mut m, mut too_many) = (NoRanges::new(), 0u64);
+        for r in rows.iter().filter_map(|c| c.reason) {
+            match r {
+                "merge" => {}
+                "budget" => too_many += 1,
+                _ => *m.entry(r).or_default() += 1,
+            }
+        }
+        (m, too_many)
+    };
+    // The envelope of a page of these rows.
     let answer = |out, more: bool, capped: bool, unparsed: u64, rows: &(NoRanges, u64)| {
         let (no_ranges, too_many) = (&rows.0, rows.1);
         let at = || SkipScope {
@@ -1809,22 +1814,10 @@ fn serve_line_history(
             .map(|t| with_page_end(t, more, capped));
         env
     };
-    let mut no_ranges = (no_ranges, too_many);
+    let mut no_ranges = withheld(&out.commits);
     let mut one_row_cut = false;
     if let Some(args) = text_args {
         let len = out.commits.len();
-        // The withheld ranges of the first `n` rows.
-        let withheld = |n: usize| {
-            let (mut m, mut too_many) = (NoRanges::new(), 0u64);
-            for r in out.commits[..n].iter().filter_map(|c| c.reason) {
-                match r {
-                    "merge" => {}
-                    "budget" => too_many += 1,
-                    _ => *m.entry(r).or_default() += 1,
-                }
-            }
-            (m, too_many)
-        };
         let (n, whole) = crate::tools::rows_that_fit(len, |n| {
             let mut o = out.clone();
             o.commits.truncate(n);
@@ -1833,13 +1826,19 @@ fn serve_line_history(
                 answer(o, served < total, capped, unparsed, &no_ranges)
             } else {
                 o.cursor = Some(crate::search_code::cursor_placeholder());
-                answer(o, true, true, after_row[n - 1].1, &withheld(n))
+                answer(
+                    o,
+                    true,
+                    true,
+                    after_row[n - 1].1,
+                    &withheld(&out.commits[..n]),
+                )
             };
             let v = serde_json::to_value(&env);
             v.is_ok_and(|v| crate::tools::text_fits(LINE_HISTORY, args, &v))
         });
         if n < len {
-            no_ranges = withheld(n);
+            no_ranges = withheld(&out.commits[..n]);
             (served, unparsed) = after_row[n - 1];
             out.commits.truncate(n);
             capped = true;
