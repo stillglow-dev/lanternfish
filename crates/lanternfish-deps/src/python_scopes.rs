@@ -42,8 +42,8 @@ pub(crate) struct Need {
     pub(crate) extras: Vec<String>,
     /// Poetry: only an extra of the package that has it needs it.
     pub(crate) optional: bool,
-    /// Poetry: it names a URL, a repository or a path.
-    pub(crate) placed: bool,
+    /// Poetry: the URL, the repository or the path that it names.
+    pub(crate) place: Option<String>,
 }
 
 impl Need {
@@ -82,8 +82,9 @@ pub(crate) struct Entry {
     pub(crate) python: usize,
     /// Poetry: only an extra of the project needs it.
     pub(crate) extra: bool,
-    /// Poetry: it is from a URL, a repository or a path, and not from an index.
-    pub(crate) placed: bool,
+    /// Poetry: the URL, the repository or the path that it is from, when that is
+    /// not an index.
+    pub(crate) place: Option<String>,
 }
 
 /// What a `poetry.lock` says of the groups that an entry is for.
@@ -254,12 +255,27 @@ struct Reached<'p> {
     /// By node; `None` for nowhere.
     at: Vec<Option<Set>>,
     /// What asks for one of several entries, and where that is certain.
-    asked: HashMap<&'p str, Vec<(&'p Need, Set)>>,
+    asked: HashMap<&'p str, Vec<Ask<'p>>>,
     /// Where it is not known whether something is there that has a say in which
     /// of several entries is.
     doubt: Option<Set>,
-    /// Where something that names a place takes an entry.
-    placed: HashMap<usize, Set>,
+    /// What needs a package without naming a place that the lockfile has from one
+    /// too, and where it may.
+    plain: Plain<'p>,
+}
+
+/// With the place of a requirement among those of the project ([`Search::order`]);
+/// `None` for a package.
+type Plain<'p> = HashMap<&'p str, BTreeMap<Option<usize>, Set>>;
+
+/// What asks for one of several entries of a package.
+#[derive(Debug)]
+struct Ask<'p> {
+    need: &'p Need,
+    /// Where it is certain that it asks.
+    there: Set,
+    /// A package asks, and not the project, a group or an extra.
+    late: bool,
 }
 
 impl Reached<'_> {
@@ -376,6 +392,16 @@ struct Search<'p> {
     /// The names of what does not take each of several entries, or brings
     /// something along that does not.
     choosy: HashSet<&'p str>,
+    /// The names of packages with several entries, one of which has a place, and
+    /// of what the project asks for these how much it counts for Poetry 1.4: the
+    /// last one that has no marker, and more than these one that has.
+    placed: HashSet<&'p str>,
+    order: HashMap<*const Need, usize>,
+    asked: Vec<&'p Need>,
+    /// Where anything names the place of each entry, when a package has one.
+    named: Vec<Set>,
+    /// Where another entry than the one that is named may be there: of [`Choice`].
+    stray: HashMap<&'p str, Set>,
     /// Steps that are left for a search and for all of them, and whether there
     /// were too few.
     budget: usize,
@@ -418,9 +444,18 @@ impl<'p> Search<'p> {
         let all = self.entries(&need.name);
         let mut fit: Vec<usize> = Vec::new();
         if all.len() > 1 && self.spend(all.len()) {
-            // What names a place takes no entry of an index.
-            let placed = need.placed && all.iter().any(|i| self.pkgs[*i].placed);
-            let fits = |p: &Entry| (p.placed || !placed) && need.may_be(p);
+            // What names a place takes the entry from there. When there is none, it
+            // is written in another way, and may be any that is not of an index.
+            let has = |is: &dyn Fn(&Entry) -> bool| all.iter().any(|i| is(&self.pkgs[*i]));
+            let same = |p: &Entry| p.place == need.place;
+            let (named, known) = (need.place.is_some(), has(&same));
+            let placed = has(&|p| p.place.is_some());
+            let of_place = |p: &Entry| match (named, known) {
+                (true, true) => same(p),
+                (true, false) => p.place.is_some() || !placed,
+                (false, _) => true,
+            };
+            let fits = |p: &Entry| of_place(p) && need.may_be(p);
             fit.extend(all.iter().filter(|i| fits(&self.pkgs[**i])));
         }
         let none = fit.is_empty();
@@ -515,6 +550,7 @@ impl<'p> Search<'p> {
         // `None` for the project.
         let mut from: Option<(usize, Set)> = None;
         loop {
+            let late = from.is_some();
             let (needs, delta) = match from {
                 None => (first.to_vec(), self.envs.all()),
                 Some((n, delta)) => {
@@ -549,21 +585,47 @@ impl<'p> Search<'p> {
                     let doubt = out.doubt.get_or_insert_with(|| self.envs.none());
                     *doubt = doubt.or(&unsure);
                 }
+                if need.place.is_some() && self.placed.contains(need.name.as_str()) {
+                    // Several entries have the place that is named, or none has:
+                    // Poetry gets it from there then, or it is written in another way.
+                    let same = |i: &usize| self.pkgs[*i].place == need.place;
+                    if !matches!(&meant[..], [i] if same(i)) {
+                        let doubt = out.doubt.get_or_insert_with(|| self.envs.none());
+                        *doubt = doubt.or(&there);
+                    }
+                }
                 if all > 1 {
                     let asked = out.asked.entry(&need.name).or_default();
-                    asked.push((need, delta.and(&met.sure)));
+                    asked.push(Ask {
+                        need,
+                        there: delta.and(&met.sure),
+                        late,
+                    });
+                    if need.place.is_none() && self.placed.contains(need.name.as_str()) {
+                        let order = self.order.get(&std::ptr::from_ref(need)).copied();
+                        let all = out.plain.entry(&need.name).or_default();
+                        let had = all.entry(order).or_insert_with(|| self.envs.none());
+                        *had = had.or(&there);
+                    }
                 }
-                for &i in meant.iter() {
+                let stray = need.place.as_ref();
+                let stray = stray.and_then(|_| self.stray.get(need.name.as_str()));
+                let stray = stray.map(|s| s.and(&there)).filter(|s| !s.is_empty());
+                let entries = match stray {
+                    Some(_) => self.entries(&need.name),
+                    None => &meant[..],
+                };
+                for &i in entries {
+                    let there = match stray.as_ref() {
+                        Some(stray) if meant.binary_search(&i).is_err() => stray,
+                        _ => &there,
+                    };
                     let there = match allowed {
                         Some(allowed) => there.and(&allowed[i]),
                         None => there.clone(),
                     };
                     if there.is_empty() {
                         continue;
-                    }
-                    if need.placed && all > 1 {
-                        let placed = out.placed.entry(i).or_insert_with(|| self.envs.none());
-                        *placed = placed.or(&there);
                     }
                     if !self.root[i] || self.through {
                         front.add(i, &there);
@@ -822,35 +884,24 @@ impl<'p> Search<'p> {
     /// lockfile does not say. What has to be there refuses some; of the others
     /// it takes the highest, unless one of those refuses another one. Which it
     /// takes then depends on the order in which it looks at them.
-    fn chosen(&mut self, first: &[&'p Need], extras: &Extras<'_>) -> Choice {
+    fn chosen(&mut self, first: &[&'p Need], extras: &Extras<'_>) -> Choice<'p> {
         let of: Vec<usize> = self.pkgs.iter().map(|p| p.python).collect();
         let mut left: Vec<Set> = of
             .into_iter()
             .map(|python| self.envs.met(python, extras).may.clone())
             .collect();
+        self.leave_out_second(&mut left, extras);
         let several = self.by_name.iter().filter(|(_, all)| all.len() > 1);
         let mut several: Vec<(&str, &'p [usize])> =
             several.map(|(name, all)| (*name, all.as_slice())).collect();
         several.sort_unstable();
-        // An entry that is not from an index is taken only for what names its
-        // place, and then for all that needs the package.
-        let placed = |i: &&usize| self.pkgs[**i].placed;
-        let of_both = several
-            .iter()
-            .filter(|(_, all)| !all.iter().all(|i| placed(&i)));
-        let placed: Vec<usize> = of_both
-            .flat_map(|(_, all)| all.iter().filter(placed))
-            .copied()
-            .collect();
-        if !placed.is_empty() {
-            let found = self.reach(first, extras, Some(&left)).placed;
-            for i in placed {
-                left[i] = match found.get(&i) {
-                    Some(there) => left[i].and(there),
-                    None => self.envs.none(),
-                };
-            }
-        }
+        // Where something needs a package without naming a place. It takes the
+        // highest version wherever that is from, the first entry of two that are
+        // equal, unless the project, a group or an extra names a place.
+        let plain = match self.placed.is_empty() {
+            true => HashMap::new(),
+            false => self.reach(first, extras, Some(&left)).plain,
+        };
         let mut firm = Vec::new();
         let mut alone: Vec<Set> = Vec::new();
         // What is there whatever is not known.
@@ -871,7 +922,7 @@ impl<'p> Search<'p> {
             }
             let found = self.reach(first, extras, Some(&only));
             alone = only;
-            let Some(refused) = self.refused(&found) else {
+            let Some(refused) = self.refused(&found, &plain) else {
                 return self.open();
             };
             let mut changed = false;
@@ -900,6 +951,7 @@ impl<'p> Search<'p> {
         }
         let mut rest = left.clone();
         let mut open = self.envs.none();
+        let mut stray;
         let mut rounds = 0..MAX_ROUNDS;
         let (highest, found) = loop {
             if rounds.next().is_none() {
@@ -910,9 +962,14 @@ impl<'p> Search<'p> {
                 self.keep_highest(all, &mut highest, &mut open);
             }
             let found = self.reach(first, extras, Some(&highest));
-            let Some(refused) = self.refused(&found) else {
+            let Some(refused) = self.refused(&found, &plain) else {
                 return self.open();
             };
+            match self.by_order(&found, &plain, &highest) {
+                Some(all) => stray = all,
+                None => return self.open(),
+            }
+            open = stray.values().fold(open, |open, s| open.or(s));
             let mut changed = false;
             if let Some(doubt) = &found.doubt {
                 open = open.or(doubt);
@@ -937,7 +994,7 @@ impl<'p> Search<'p> {
                 .entries(name)
                 .iter()
                 .fold(self.envs.none(), |all, i| all.or(&left[*i]));
-            for (need, there) in asked {
+            for Ask { need, there, .. } in asked {
                 let there = match self.unfit.contains(&std::ptr::from_ref(*need)) {
                     true => there.clone(),
                     false => there.without(&any),
@@ -952,6 +1009,40 @@ impl<'p> Search<'p> {
             firm,
             alone,
             left,
+            stray,
+        }
+    }
+
+    /// Of two entries of one version from different places the first one is there,
+    /// but where something names the place of the second one: take that out of
+    /// `left` elsewhere.
+    fn leave_out_second(&mut self, left: &mut [Set], extras: &Extras<'_>) {
+        if self.placed.is_empty() {
+            return;
+        }
+        if self.named.is_empty() {
+            let mut named = vec![self.envs.none(); self.pkgs.len()];
+            let of_packages = self.pkgs.iter().flat_map(|p| &p.deps);
+            let all = self.asked.iter().copied().chain(of_packages);
+            let all: Vec<&Need> = all.filter(|n| n.place.is_some()).collect();
+            for need in all {
+                let there = self.envs.met(need.when, extras).may.clone();
+                for i in self.meant(need).iter() {
+                    named[*i] = named[*i].or(&there);
+                }
+            }
+            self.named = named;
+        }
+        for name in &self.placed {
+            // Where an entry before it has the version.
+            let mut before: HashMap<Option<&str>, Set> = HashMap::new();
+            for &i in &self.by_name[name] {
+                let version = self.pkgs[i].version.as_deref();
+                let had = before.entry(version).or_insert_with(|| self.envs.none());
+                let own = left[i].clone();
+                left[i] = own.without(&had.without(&self.named[i]));
+                *had = had.or(&own);
+            }
         }
     }
 
@@ -1012,27 +1103,34 @@ impl<'p> Search<'p> {
     }
 
     /// Any version may be there.
-    fn open(&self) -> Choice {
+    fn open(&self) -> Choice<'p> {
         Choice {
             allowed: vec![self.envs.all(); self.pkgs.len()],
             open: self.envs.all(),
             firm: Vec::new(),
             alone: vec![self.envs.none(); self.pkgs.len()],
             left: vec![self.envs.all(); self.pkgs.len()],
+            stray: self.placed.iter().map(|n| (*n, self.envs.all())).collect(),
         }
     }
 
     /// The entries that something which was found does not take, and where;
-    /// `None` when no steps are left.
-    fn refused(&mut self, found: &Reached<'p>) -> Option<Vec<(usize, Set)>> {
+    /// `None` when no steps are left. A package that names a place refuses no
+    /// other entry where something else needs the package without one, and the
+    /// project does not where what asks without one counts more.
+    fn refused(&mut self, found: &Reached<'p>, plain: &Plain<'p>) -> Option<Vec<(usize, Set)>> {
         let mut out: HashMap<usize, Set> = HashMap::new();
         for (name, asked) in &found.asked {
             let all = self.entries(name);
-            for (need, there) in asked {
+            for Ask { need, there, late } in asked {
                 let meant = self.meant(need);
                 if !self.spend(all.len()) {
                     return None;
                 }
+                let there = &match need.place.is_some() {
+                    true => there.without(&self.not_bound(need, *late, plain)?),
+                    false => there.clone(),
+                };
                 // Both are in order.
                 for i in all.iter().filter(|i| meant.binary_search(i).is_err()) {
                     let refused = out.entry(*i).or_insert_with(|| self.envs.none());
@@ -1042,10 +1140,74 @@ impl<'p> Search<'p> {
         }
         (!self.cut).then(|| out.into_iter().collect())
     }
+
+    /// Of what is `plain`, where it need not get the entry from the place that
+    /// `need` names: for Poetry 1.4 that goes by [`Self::order`].
+    /// `None` when no steps are left.
+    fn not_bound(&mut self, need: &Need, late: bool, plain: &Plain<'p>) -> Option<Set> {
+        let at = self.order.get(&std::ptr::from_ref(need)).copied();
+        let mut free = self.envs.none();
+        for (order, there) in plain.get(need.name.as_str()).into_iter().flatten() {
+            if !self.spend(1) {
+                return None;
+            }
+            if late || *order > at {
+                free = free.or(there);
+            }
+        }
+        Some(free)
+    }
+
+    /// By name, where the version of Poetry, and the order in which it looks at
+    /// the packages, decides between entries: something names a place, and what
+    /// need not go by it ([`Self::refused`]) gets another one as the `highest`.
+    /// `None` when no steps are left.
+    fn by_order(
+        &mut self,
+        found: &Reached<'p>,
+        plain: &Plain<'p>,
+        highest: &[Set],
+    ) -> Option<HashMap<&'p str, Set>> {
+        let mut out: HashMap<&str, Set> = HashMap::new();
+        for name in &self.placed.clone() {
+            let all = self.entries(name);
+            let asked = found.asked.get(name).into_iter().flatten();
+            for Ask { need, there, late } in asked.filter(|a| a.need.place.is_some()) {
+                let meant = self.meant(need);
+                if !self.spend(all.len()) {
+                    return None;
+                }
+                let mut open = self.envs.none();
+                let plain = there.and(&self.not_bound(need, *late, plain)?);
+                for i in all.iter().filter(|i| meant.binary_search(i).is_err()) {
+                    open = open.or(&plain.and(&highest[*i]));
+                }
+                if !open.is_empty() {
+                    let had = out.entry(name).or_insert_with(|| self.envs.none());
+                    *had = had.or(&open);
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// [`Self::reach`] for what was chosen.
+    fn reach_chosen(
+        &mut self,
+        first: &[&'p Need],
+        extras: &Extras<'_>,
+        allowed: &[Set],
+        choice: &Choice<'p>,
+    ) -> Reached<'p> {
+        self.stray.clone_from(&choice.stray);
+        let found = self.reach(first, extras, Some(allowed));
+        self.stray.clear();
+        found
+    }
 }
 
 /// Which of several versions are there.
-struct Choice {
+struct Choice<'p> {
     /// Where each entry may be.
     allowed: Vec<Set>,
     /// Where that is not certain.
@@ -1056,9 +1218,11 @@ struct Choice {
     alone: Vec<Set>,
     /// Where nothing that is there for certain refuses it.
     left: Vec<Set>,
+    /// By name, where what names a place may get another entry.
+    stray: HashMap<&'p str, Set>,
 }
 
-impl Choice {
+impl Choice<'_> {
     /// Of the environments `at` where the entry `i` was found, those where it is
     /// for certain. `firm` is what comes along whichever versions are chosen.
     fn sure(&self, i: usize, at: &Set, firm: &Reached<'_>) -> Set {
@@ -1080,7 +1244,7 @@ impl Choice {
 /// The extras as Poetry reads them in the needs of a package: an extra that is
 /// asked for turns a need on by its name, and the marker says no more of it. That
 /// of the project (`extra == 'cpu' and extra != 'cuda'`) is met with some extras.
-fn of_poetry<'t>() -> Extras<'t> {
+pub(crate) fn of_poetry<'t>() -> Extras<'t> {
     Extras {
         id: usize::MAX - 1,
         on: Vec::new(),
@@ -1116,6 +1280,11 @@ pub(crate) fn uses<'p>(
         meant: HashMap::new(),
         unfit: HashSet::new(),
         choosy: HashSet::new(),
+        placed: HashSet::new(),
+        order: HashMap::new(),
+        asked: Vec::new(),
+        named: Vec::new(),
+        stray: HashMap::new(),
         budget: 0,
         total: size * 512 + (1 << 20),
         cut: false,
@@ -1124,6 +1293,22 @@ pub(crate) fn uses<'p>(
         with_extras: HashMap::new(),
     };
     if poetry {
+        let several = pkgs.iter().filter(|p| p.place.is_some());
+        let several = several.map(|p| p.name.as_str());
+        search.placed = several.filter(|n| by_name[n].len() > 1).collect();
+        let asked = starts.iter().flat_map(|s| s.needs.iter().copied());
+        let asked = asked.filter(|n| search.placed.contains(n.name.as_str()));
+        search.asked = asked.collect();
+        let asked = search.asked.iter().enumerate();
+        // For Poetry 1.4 one with a marker counts more than any without, and one
+        // that names no place more than one that does.
+        let of = |(k, n): (usize, &&Need)| match (search.envs.is_always(n.when), &n.place) {
+            (true, _) => k,
+            (false, Some(_)) => search.asked.len(),
+            (false, None) => search.asked.len() + 1 + k,
+        };
+        let all = asked.map(|(k, n)| (std::ptr::from_ref(*n), of((k, n))));
+        search.order = all.collect();
         let first = starts.iter().flat_map(|s| s.needs.iter().copied());
         let all = first.chain(pkgs.iter().flat_map(|p| &p.deps));
         for need in all.filter(|n| !n.extras.is_empty()) {
@@ -1570,7 +1755,7 @@ fn beside_the_way<'p>(
     there: &[Set],
     several: bool,
     settled: impl Fn(usize) -> bool,
-    choose: &mut dyn FnMut(&mut Search<'p>, &[&'p Need]) -> Rc<Choice>,
+    choose: &mut dyn FnMut(&mut Search<'p>, &[&'p Need]) -> Rc<Choice<'p>>,
 ) -> Vec<Option<Certainty>> {
     let extras = of_poetry();
     let of_extras = wanted.of_extras();
@@ -1714,7 +1899,7 @@ fn chosen_again<'p>(
     wanted: &Wanted<'p>,
     kind: Scope,
     by_name: &HashSet<&'p str>,
-    choose: &mut dyn FnMut(&mut Search<'p>, &[&'p Need]) -> Rc<Choice>,
+    choose: &mut dyn FnMut(&mut Search<'p>, &[&'p Need]) -> Rc<Choice<'p>>,
 ) -> Vec<(Option<Certainty>, bool)> {
     let extras = of_poetry();
     let from = wanted.of_kind(kind);
@@ -1756,7 +1941,7 @@ fn not_taken_again<'p>(
     wanted: &Wanted<'p>,
     kind: Scope,
     certain: Vec<usize>,
-    chosen: &mut HashMap<Vec<*const Need>, Rc<Choice>>,
+    chosen: &mut HashMap<Vec<*const Need>, Rc<Choice<'p>>>,
 ) -> (Vec<usize>, bool) {
     let extras = of_poetry();
     let named = search.wide(&wanted.of_kind(kind));
@@ -1848,9 +2033,9 @@ fn uses_of_poetry<'p>(
     let several = names.any(|all| all.len() > 1 && all.iter().any(plain));
     let by_name = by_last_entry(search, &wanted.of_extras());
     let one_each = search.by_name.values().all(|all| all.len() == 1);
-    let mut chosen: HashMap<Vec<*const Need>, Rc<Choice>> = HashMap::new();
+    let mut chosen: HashMap<Vec<*const Need>, Rc<Choice<'p>>> = HashMap::new();
     let mut again_chosen = HashMap::new();
-    let mut choose = |search: &mut Search<'p>, with: &[&'p Need]| -> Rc<Choice> {
+    let mut choose = |search: &mut Search<'p>, with: &[&'p Need]| -> Rc<Choice<'p>> {
         let mut key: Vec<_> = with.iter().map(|n| std::ptr::from_ref(*n)).collect();
         key.sort_unstable();
         let known = chosen.entry(key);
@@ -1884,13 +2069,13 @@ fn uses_of_poetry<'p>(
             for with in &way.with {
                 let choice = choose(search, with);
                 let both = within(&choice.allowed, &there);
-                let found = search.reach(&way.from, &extras, Some(&both));
+                let found = search.reach_chosen(&way.from, &extras, &both, &choice);
                 let alone = within(&choice.alone, &there);
                 let firm = search.reach(&way.from, &extras, Some(&alone));
                 all.push((found, choice, firm));
             }
             for (i, here) in here.iter_mut().enumerate() {
-                let is = |(found, choice, firm): &(Reached<'p>, Rc<Choice>, Reached<'p>)| {
+                let is = |(found, choice, firm): &(Reached<'p>, Rc<Choice<'p>>, Reached<'p>)| {
                     Some(choice.is_certain(&search.envs, i, found.set(i)?, firm))
                 };
                 if all.iter().any(|a| is(a).is_some()) {
@@ -1932,8 +2117,9 @@ fn uses_of_poetry<'p>(
                 from.clear();
             }
             for from in from {
-                let left = within(&choose(search, &from).left, &there);
-                let found = search.reach(&from, &extras, Some(&left));
+                let choice = choose(search, &from);
+                let left = within(&choice.left, &there);
+                let found = search.reach_chosen(&from, &extras, &left, &choice);
                 open(&found, kind, scopes);
                 if kind == Scope::Runtime {
                     mark_direct(search, starts, &extras, &found, scopes);

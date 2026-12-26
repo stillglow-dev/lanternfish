@@ -895,6 +895,11 @@ impl Envs {
         self.conditions.has_extra(name)
     }
 
+    /// Whether the condition `at` is that of something without any.
+    pub(crate) fn is_always(&self, at: usize) -> bool {
+        matches!(&self.conditions.all[at], Condition::All(all) if all.is_empty())
+    }
+
     /// Whether the condition `at` names an extra.
     pub(crate) fn names_extra(&self, at: usize) -> bool {
         self.conditions.sizes[at].1
