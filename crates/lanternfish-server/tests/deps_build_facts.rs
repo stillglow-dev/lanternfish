@@ -588,6 +588,166 @@ dependencies {
 "#;
 const GLOCK_LOCK: &str = "# lock\norg.gy:locked:3.3.70=compileClasspath,runtimeClasspath\nempty=\n";
 
+/// Used by the three below, which publish `one`, `two` and `three`.
+const LN_LIB: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>lib</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+</project>
+"#;
+/// The module that uses `lib` publishes `one`.
+const LN_ONE: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>one</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencies>
+    <dependency><groupId>org.ln</groupId><artifactId>lib</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+"#;
+const LN_ROOT2: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>root2</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <modules>
+    <module>core</module>
+    <module>api</module>
+  </modules>
+</project>
+"#;
+const LN_CORE2: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>core2</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencies>
+    <dependency><groupId>org.ln</groupId><artifactId>lib</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+"#;
+/// Publishes `two` and uses the module that uses `lib`.
+const LN_TWO: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>two</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencies>
+    <dependency><groupId>org.ln</groupId><artifactId>core2</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+"#;
+const LN_ROOT3: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>root3</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <modules>
+    <module>core</module>
+    <module>api</module>
+  </modules>
+</project>
+"#;
+const LN_CORE3: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>core3</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencies>
+    <dependency><groupId>org.ln</groupId><artifactId>lib</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+"#;
+/// Publishes `three` and uses nothing.
+const LN_THREE: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>three</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+</project>
+"#;
+const LN_USER1: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>user1</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencies>
+    <dependency><groupId>org.ln</groupId><artifactId>one</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+"#;
+const LN_USER2: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>user2</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencies>
+    <dependency><groupId>org.ln</groupId><artifactId>two</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+"#;
+const LN_USER3: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>user3</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencies>
+    <dependency><groupId>org.ln</groupId><artifactId>three</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+"#;
+/// Another repository that publishes the same three.
+const LN_FORKS: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>forks</artifactId>
+  <version>6.6.61</version>
+  <packaging>pom</packaging>
+  <modules>
+    <module>one</module>
+    <module>two</module>
+    <module>three</module>
+  </modules>
+</project>
+"#;
+const LN_FORK1: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>one</artifactId>
+  <version>6.6.61</version>
+  <packaging>jar</packaging>
+</project>
+"#;
+const LN_FORK2: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>two</artifactId>
+  <version>6.6.61</version>
+  <packaging>jar</packaging>
+</project>
+"#;
+const LN_FORK3: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>three</artifactId>
+  <version>6.6.61</version>
+  <packaging>jar</packaging>
+</project>
+"#;
+
 /// A Kotlin-DSL shorthand dependency (a graph row with no direct build
 /// fact) next to a platform that manages the same coordinate.
 const KAPP: &str = r#"plugins {
@@ -645,6 +805,48 @@ const CORPUS: &[(&str, &str, &[Branch])] = &[
             &[("build.gradle", GLOCK), ("gradle.lockfile", GLOCK_LOCK)],
         )],
     ),
+    ("m/ln-lib", "main", &[("main", &[("pom.xml", LN_LIB)])]),
+    ("m/ln-one", "main", &[("main", &[("pom.xml", LN_ONE)])]),
+    (
+        "m/ln-two",
+        "main",
+        &[(
+            "main",
+            &[
+                ("pom.xml", LN_ROOT2),
+                ("core/pom.xml", LN_CORE2),
+                ("api/pom.xml", LN_TWO),
+            ],
+        )],
+    ),
+    (
+        "m/ln-three",
+        "main",
+        &[(
+            "main",
+            &[
+                ("pom.xml", LN_ROOT3),
+                ("core/pom.xml", LN_CORE3),
+                ("api/pom.xml", LN_THREE),
+            ],
+        )],
+    ),
+    ("m/ln-user1", "main", &[("main", &[("pom.xml", LN_USER1)])]),
+    ("m/ln-user2", "main", &[("main", &[("pom.xml", LN_USER2)])]),
+    ("m/ln-user3", "main", &[("main", &[("pom.xml", LN_USER3)])]),
+    (
+        "m/ln-forks",
+        "main",
+        &[(
+            "main",
+            &[
+                ("pom.xml", LN_FORKS),
+                ("one/pom.xml", LN_FORK1),
+                ("two/pom.xml", LN_FORK2),
+                ("three/pom.xml", LN_FORK3),
+            ],
+        )],
+    ),
     ("m/kbom", "main", &[("main", &[("pom.xml", KBOM)])]),
     ("m/kapp", "main", &[("main", &[("build.gradle.kts", KAPP)])]),
     (
@@ -679,6 +881,7 @@ const BOB: &[&str] = &[
     "!m/cyc",
     "!m/kbom",
     "!m/gbom",
+    "!m/ln-forks",
     "!m/grand",
     "!m/upper",
 ];
@@ -692,6 +895,7 @@ fn bob_sees(repo: &str, _rf: &str) -> bool {
             | "m/cyc"
             | "m/kbom"
             | "m/gbom"
+            | "m/ln-forks"
             | "m/grand"
             | "m/upper"
     )
@@ -714,6 +918,8 @@ const BOB_TAINT: &[&str] = &[
     "m/kbom",
     "m/gbom",
     "3.3.73",
+    "m/ln-forks",
+    "6.6.61",
     "3.3.74",
     "org.gx:listed",
     "m/grand",
@@ -1063,6 +1269,10 @@ fn battery() -> Vec<(&'static str, Value)> {
         "maven:org.ex:nope",
         "maven:org.gx:listed",
         "maven:org.gy:locked",
+        "maven:org.ln:lib",
+        "maven:org.ln:one",
+        "maven:org.ln:two",
+        "maven:org.ln:three",
         "maven:org.up:l1",
         "maven:org.up:l2",
         "maven:org.up:l3",
@@ -1455,5 +1665,28 @@ fn a_declared_part_is_there_for_who_sees_the_platform() {
         let row = &all["ok"]["results"]["results"][0];
         assert_eq!(row["build"]["value"], json!("3.3.70"), "{who}: {all}");
         assert_eq!(row["declared"].is_object(), there, "{who}: {all}");
+    }
+}
+
+/// How a hop links to the one before does not change with another publisher
+/// that the caller does not see.
+#[test]
+fn a_link_is_the_same_word_with_a_hidden_publisher() {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[("alice", &["m/*"]), ("bob", BOB)]);
+    for (who, ambiguous) in [("alice", true), ("bob", false)] {
+        let args = json!({"repo": "m/ln-lib"});
+        let all = answer(&a, &Principal::user(who), "lf_deps_impact", &args);
+        let rows = all["ok"]["results"]["results"].as_array().unwrap();
+        for (user, link) in [
+            ("m/ln-user1", "same_module"),
+            ("m/ln-user2", "internal"),
+            ("m/ln-user3", "unlinked"),
+        ] {
+            let row = rows.iter().find(|r| r["repo"] == json!(user));
+            let row = row.unwrap_or_else(|| panic!("{who}: no {user} in {all}"));
+            assert_eq!(row["path"][1]["link"], json!(link), "{who} {user}: {row}");
+            assert_eq!(row["via_ambiguous"], json!(ambiguous), "{who}: {row}");
+        }
     }
 }

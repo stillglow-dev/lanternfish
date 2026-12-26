@@ -2059,7 +2059,7 @@ pub fn impact(
         }
         // An ambiguous fact with one visible candidate is a plain edge to
         // the caller, as `dependencies` shows it (D18).
-        let amb = amb
+        let via_ambiguous = amb
             && (matches!(vis, Visible::All) || candidates_of(conn, dep_id, vis, None)?.len() > 1);
         if !scope_names.contains(&scope) {
             unfollowed.entry(dst).or_default().push((src, scope));
@@ -2067,7 +2067,8 @@ pub fn impact(
         }
         let cite = cite(&src, &ref_name, &path, line);
         let published = masked_published(conn, dep_id, &scope, &stored, vis)?;
-        // An ambiguous fact's publisher in `dst`: its best-ranked candidate
+        // The publisher in `dst` of a fact that is stored as ambiguous, also
+        // when it is a plain edge to the caller: its best-ranked candidate
         // module there whose snapshot the caller may see.
         let dst_module = match dst_module {
             Some(m) => Some(m),
@@ -2079,7 +2080,7 @@ pub fn impact(
             dst,
             coordinate: format!("{eco}:{name}"),
             scope,
-            via_ambiguous: amb,
+            via_ambiguous,
             cite,
             src_module,
             dst_module,
