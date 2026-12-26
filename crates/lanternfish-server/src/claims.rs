@@ -1645,7 +1645,7 @@ impl Call<'_> {
         let edges: Vec<&EdgeOut> = deps
             .results
             .iter()
-            .filter(|e| same_coordinate(&e.coordinate, &c) && !only_baseline(e))
+            .filter(|e| same_coordinate(&e.coordinate, &c) && !e.only_baseline())
             .collect();
         let at = short(&t.id, &t.ref_name);
         let in_scope = |e: &EdgeOut| e.scopes.iter().any(|x| scope_ok(scope, x));
@@ -2223,7 +2223,7 @@ impl Call<'_> {
         let declared: Vec<&EdgeOut> = deps
             .results
             .iter()
-            .filter(|e| !e.transitive && same_coordinate(&e.coordinate, &dc) && !only_baseline(e))
+            .filter(|e| !e.transitive && same_coordinate(&e.coordinate, &dc) && !e.only_baseline())
             .collect();
         let own = declared.iter().find(|e| e.module == module);
         if let Some(e) = own.filter(|e| e.use_unknown) {
@@ -2594,13 +2594,6 @@ fn edge_cites(e: &EdgeOut) -> Vec<String> {
         v.push(r);
     }
     v
-}
-
-/// Whether all that is known of the edge is the earlier release that package
-/// validation downloads: the module does not use that.
-fn only_baseline(e: &EdgeOut) -> bool {
-    let mut all = e.declared.iter().chain(&e.locked).peekable();
-    all.peek().is_some() && all.all(|f| f.source == SDK_BASELINE)
 }
 
 /// Whether no file writes the dependency: the .NET SDK adds it.

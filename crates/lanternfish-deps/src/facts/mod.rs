@@ -210,9 +210,16 @@ use crate::version::{Scheme, Version};
 /// projects without a script. The join of lockfiles goes by the rules of
 /// version 11. 52 and 53 were given
 /// to changes made beside this one.
+/// 56: a script that is applied in a block is one for the projects of that, in
+/// Gradle; an `else` on the line of its `if` has the other condition, and a block
+/// for projects inside another one that of the block around for the projects it is
+/// reached from; what a module says of a shared publication wins; the plugin for
+/// plugins publishes a marker for each; a plugin without a publication and a group
+/// of the root project give no certain name; and in MSBuild a condition on the one
+/// framework of a project is read. 55 is left out.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "54";
+pub const RESOLVER_VERSION: &str = "56";
 
 /// The note on the fact of a Maven plugin. An import brings the
 /// `<dependencyManagement>` of a BOM only, so no BOM, here or not, has a say in

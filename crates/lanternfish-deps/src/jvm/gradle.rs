@@ -4459,6 +4459,9 @@ struct Site {
     runs: Option<usize>,
 }
 
+/// See [`Gradle::has`].
+type PluginOf = (String, String, usize, String);
+
 struct Gradle<'a> {
     limits: &'a crate::parser::Limits,
     scripts: Vec<Script<'a>>,
@@ -4508,7 +4511,7 @@ struct Gradle<'a> {
     from: std::cell::RefCell<Site>,
     /// Whether a project has a plugin, by its build, its path, its script and the
     /// id: several can have no script.
-    has: std::cell::RefCell<HashMap<(String, String, usize, String), Option<bool>>>,
+    has: std::cell::RefCell<HashMap<PluginOf, Option<bool>>>,
     /// The scripts with something for other projects than their own.
     far: HashSet<usize>,
     /// Those that say something of publications, and those that apply one.
@@ -5619,6 +5622,8 @@ impl<'a> Gradle<'a> {
         ];
         gc.extend(of_conventions(|f| f.group.as_ref()));
         gc.push(of(at_root, |f| f.all_group.as_ref()));
+        // It has one that is not known: a note says so.
+        let given = gc.iter().flatten().next().is_some();
         let (mut group, mut of_group) = self.with_doubt(|| pick("group", gc));
         if group.is_none() {
             group = self.prop(p, &["GROUP", "group"], false);
@@ -5628,7 +5633,7 @@ impl<'a> Gradle<'a> {
             let of_root = vec![of(at_root, |f| f.group.as_ref())];
             (group, of_group) = self.with_doubt(|| pick("group", of_root));
             // Gradle hands nothing on: this is a guess, unless code does it.
-            if group.is_some() && !self.is_handed(p) {
+            if group.is_some() && !given && !self.is_handed(p) {
                 match self.default_group(p) {
                     Some(own) => (group, of_group) = (Some(own), None),
                     None => (guess, of_group) = (true, Some("group".into())),
@@ -5691,8 +5696,12 @@ impl<'a> Gradle<'a> {
         // One that is given in a way that is not read.
         let all = self.scripts_for(p);
         let gives = |s: usize| self.scripts.get(s).is_none_or(|s| s.facts.group_away);
+        let own = |s: usize| self.scripts.get(s).is_some_and(|s| s.facts.group.is_some());
         let above = p.path.rsplit_once(':').map(|(up, _)| up)?;
-        let any = p.path == ":" || all.iter().any(|(_, s, _)| gives(*s));
+        let any = p.path == ":"
+            || all
+                .iter()
+                .any(|(from, s, _)| gives(*s) || own(*s) && runs::is_same(from, p));
         (!any && !gives(root.script)).then(|| format!("{}{}", root.name, above.replace(':', ".")))
     }
 
@@ -7140,6 +7149,10 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
         }
     }
     bare.retain(|(_, all)| !all.is_empty());
+    for (p, _) in &bare {
+        let own = g.projects.iter().find(|q| q.root == p.root);
+        build_publishes.extend(own.map(|q| q.root.as_str()));
+    }
     let mut published: HashMap<usize, Coordinate> = HashMap::new();
     let mut by_coord: HashMap<Coordinate, ModuleIdx> = HashMap::new();
     for (i, p) in g.projects.iter().enumerate() {

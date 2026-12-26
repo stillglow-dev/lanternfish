@@ -140,7 +140,6 @@ impl Found {
         }
         self.version = new.version.clone().or(self.version.take());
         self.says |= new.says;
-        self.sure |= sure && makes;
     }
 }
 
@@ -493,7 +492,7 @@ impl Gradle<'_> {
         let mut own = own.filter(|(from, ..)| super::runs::is_same(from, p));
         let unread = |s: usize| self.scripts.get(s).is_some_and(|s| s.facts.pubs_unread);
         let mut more = own.any(|(_, s, _)| unread(s));
-        let own = Some(p.name.as_str()).filter(|_| p.named);
+        let own = p.named.then_some(p.name.as_str());
         let mut out: Vec<Found> = Vec::new();
         // What counts for each publication from there on.
         let mut each: Vec<Found> = Vec::new();
@@ -596,13 +595,17 @@ impl Gradle<'_> {
         if !self.marks.contains(&p.root) {
             return Vec::new();
         }
+        // `None`: it may have one of them.
         let any = |all: &[&str]| {
-            let all = all.iter().map(|id| has(id));
-            all.fold(Some(false), |a, b| match (a, b) {
-                (Some(true), _) | (_, Some(true)) => Some(true),
-                (Some(false), Some(false)) => Some(false),
-                _ => None,
-            })
+            let mut out = Some(false);
+            for id in all {
+                match has(id) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => out = None,
+                }
+            }
+            out
         };
         let (Some(publishes), Some(makes)) = (any(&publishes), any(super::cond::MARKS)) else {
             return Vec::new();
@@ -868,13 +871,9 @@ impl Gradle<'_> {
     /// that are not known does not count.
     pub(super) fn has_none(&self, p: &Project, held: bool) -> bool {
         let read = |o: &HashSet<String>| !o.contains(&p.root);
-        let unread = |s: usize| {
-            let f = self.scripts.get(s).map(|s| &s.facts);
-            f.is_none_or(|f| f.pubs_unread || f.pubs_over)
-        };
         let read = self.opaque.as_ref().is_some_and(read) && !self.noted.contains(&p.script);
         let read = read && self.declares.contains(&p.root);
-        (held || read) && !self.scripts_for(p).iter().any(|(_, s, _)| unread(*s))
+        held || read
     }
 
     /// [`Self::bare`], kept for each build.

@@ -792,6 +792,13 @@ pub struct EdgeOut {
 }
 
 impl EdgeOut {
+    /// Whether all that is known of it is the earlier release that package
+    /// validation compares with: the module does not use that.
+    pub fn only_baseline(&self) -> bool {
+        let mut all = self.declared.iter().chain(&self.locked).peekable();
+        all.peek().is_some() && all.all(|f| f.source == SDK_BASELINE)
+    }
+
     fn best_scope(&self) -> u8 {
         self.scopes.first().map_or(11, |s| scope_rank(s))
     }
@@ -1129,8 +1136,14 @@ pub struct DependentsOut {
     /// Those of them of which no entry is a use for certain.
     #[serde(skip_serializing_if = "is_zero")]
     pub total_repos_use_unknown: usize,
-    /// Folded (module, coordinate) entries after filters.
+    /// Folded (module, coordinate) entries after filters, but for those of
+    /// `total_baselines`.
     pub total: usize,
+    /// Entries that are only an earlier release that a package is compared with
+    /// (`sdk-baseline`). They are in none of the other numbers, as nothing is
+    /// built with one, and stand last in `results`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub total_baselines: usize,
     /// Those of them with `use_unknown`.
     #[serde(skip_serializing_if = "is_zero")]
     pub total_use_unknown: usize,
@@ -1216,8 +1229,9 @@ pub fn dependents(
     }
     kept.sort_by(|a, b| {
         let own = |e: &EdgeOut| u8::from(publisher_repos.contains(e.repo.as_str()));
-        own(a)
-            .cmp(&own(b))
+        a.only_baseline()
+            .cmp(&b.only_baseline())
+            .then_with(|| own(a).cmp(&own(b)))
             .then_with(|| a.best_scope().cmp(&b.best_scope()))
             .then_with(|| a.transitive.cmp(&b.transitive))
             .then_with(|| a.repo.cmp(&b.repo))
@@ -1226,10 +1240,12 @@ pub fn dependents(
     let repos_of = |all: &mut dyn Iterator<Item = &EdgeOut>| -> usize {
         all.map(|e| e.repo.as_str()).collect::<BTreeSet<_>>().len()
     };
-    let total_repos = repos_of(&mut kept.iter());
-    let sure = repos_of(&mut kept.iter().filter(|e| !e.use_unknown));
-    let total = kept.len();
-    let total_use_unknown = kept.iter().filter(|e| e.use_unknown).count();
+    let all = kept.len();
+    let mut used = kept.iter().filter(|e| !e.only_baseline());
+    let sure = repos_of(&mut used.clone().filter(|e| !e.use_unknown));
+    let total_use_unknown = used.clone().filter(|e| e.use_unknown).count();
+    let total = used.clone().count();
+    let total_repos = repos_of(&mut used);
     kept.truncate(f.limit);
     Ok(DependentsOut {
         coordinate: coordinate.to_string(),
@@ -1239,7 +1255,8 @@ pub fn dependents(
         total_repos_use_unknown: total_repos - sure,
         total,
         total_use_unknown,
-        truncated: total > f.limit,
+        total_baselines: all - total,
+        truncated: all > f.limit,
         hidden,
         results: kept,
     })
@@ -1680,7 +1697,8 @@ fn dependent_repos_by_coordinate(
     let mut st = conn.prepare(&format!(
         "SELECT DISTINCT d.ecosystem, d.name, s.repo_id, s.ref_name, {unknown} FROM dependency d
            JOIN snapshot s ON s.id = d.snapshot_id JOIN module m ON m.id = d.module_id
-          WHERE d.res_kind IN ('cross-repo', 'ambiguous') AND d.lock_only = 0 AND m.role = 'primary'",
+          WHERE d.res_kind IN ('cross-repo', 'ambiguous') AND d.lock_only = 0 AND m.role = 'primary'
+            AND d.source <> '{SDK_BASELINE}'",
     ))?;
     let mut out: HashMap<(String, String), Users> = HashMap::new();
     for r in st.query_map([], |r| {
@@ -1701,33 +1719,38 @@ fn dependent_repos_by_coordinate(
 }
 
 /// Visible repos with a non-transitive edge from a primary module to
-/// (`eco`, `name`), less `exclude`.
+/// (`eco`, `name`), less `exclude`. Then whether one has it only as an earlier
+/// release that a package is compared with, which is no use.
 fn dependent_repos_of(
     conn: &Connection,
     eco: &str,
     name: &str,
     exclude: &[CandidateOut],
     vis: &Visible,
-) -> Result<Users> {
+) -> Result<(Users, bool)> {
     let unknown = use_unknown_col(conn, "d")?;
     let mut st = conn.prepare_cached(&format!(
-        "SELECT DISTINCT s.repo_id, s.ref_name, {unknown} FROM dependency d JOIN snapshot s ON s.id = d.snapshot_id
+        "SELECT DISTINCT s.repo_id, s.ref_name, {unknown}, d.source = '{SDK_BASELINE}' FROM dependency d JOIN snapshot s ON s.id = d.snapshot_id
            JOIN module m ON m.id = d.module_id
           WHERE d.ecosystem = ?1 AND d.name = ?2 AND d.lock_only = 0 AND m.role = 'primary'",
     ))?;
     // D18 at (repo, ref): a dependent counts only through a visible ref.
     let rows = st
         .query_map(params![eco, name], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
-        .collect::<rusqlite::Result<Vec<(String, String, bool)>>>()?;
+        .collect::<rusqlite::Result<Vec<(String, String, bool, bool)>>>()?;
     let mut out = Users::new();
-    for (r, rf, unknown) in rows {
+    let mut compared = false;
+    for (r, rf, unknown, baseline) in rows {
         if vis.sees_ref(&r, &rf) && !exclude.iter().any(|c| c.repo == r) {
-            *out.entry(r).or_default() |= !unknown;
+            match baseline {
+                true => compared = true,
+                false => *out.entry(r).or_default() |= !unknown,
+            }
         }
     }
-    Ok(out)
+    Ok((out, compared))
 }
 
 fn resolve_status(candidates: usize, dependents: usize) -> &'static str {
@@ -1777,7 +1800,7 @@ fn resolve_clone_url(
             c.is_fork = fc.is_fork(&c.repo);
         }
     }
-    let dep_repos = dependent_repos_of(conn, eco, &coordinate.name, &candidates, vis)?;
+    let (dep_repos, _) = dependent_repos_of(conn, eco, &coordinate.name, &candidates, vis)?;
     Ok(ResolveOut {
         coordinate: coordinate.to_string(),
         matched: coordinate.to_string(),
@@ -1967,8 +1990,9 @@ pub fn resolve(conn: &Connection, coordinate: &Coordinate, vis: &Visible) -> Res
             fork_clusters.push(members);
         }
     }
-    let dep_repos = dependent_repos_of(conn, eco, &matched, &candidates, vis)?;
-    let status = resolve_status(candidates.len(), dep_repos.len());
+    let (dep_repos, compared) = dependent_repos_of(conn, eco, &matched, &candidates, vis)?;
+    // One that packages are only compared with is known here all the same.
+    let status = resolve_status(candidates.len(), dep_repos.len() + usize::from(compared));
     Ok(ResolveOut {
         coordinate: coordinate.to_string(),
         match_kind: if matched == coordinate.name {
@@ -2000,8 +2024,7 @@ pub struct HopOut {
     pub kind: String,
     /// Scope of that edge.
     pub scope: String,
-    /// `sdk` or `sdk-baseline` ([`VersionFact::source`]): no file writes the
-    /// dependency.
+    /// `sdk` ([`VersionFact::source`]): no file writes the dependency.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// The dependency fact.
@@ -2107,6 +2130,14 @@ pub struct ImpactResult {
     /// Those of them with `use_unknown`.
     #[serde(skip_serializing_if = "is_zero")]
     pub total_use_unknown: usize,
+    /// Repos outside `results` with a package that is only compared with an
+    /// earlier release of the changed repo or of a result (`sdk-baseline`):
+    /// nothing is built with that, so no such step is followed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub baselines: Vec<BaselineOut>,
+    /// Size of `baselines` before the limit cut it.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub total_baselines: usize,
     /// Whether `results` was cut at the limit.
     pub truncated: bool,
     /// Dependents exist beyond `max_depth`.
@@ -2125,6 +2156,19 @@ pub struct ImpactResult {
     pub excluded_by_scope: Vec<ExcludedOut>,
     /// Size of `excluded_by_scope` before the limit cut it.
     pub excluded_total: usize,
+}
+
+/// A repo that only compares a package with an earlier release.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BaselineOut {
+    /// The repo.
+    pub repo: String,
+    /// What it compares with.
+    pub coordinate: String,
+    /// `sdk-baseline` ([`VersionFact::source`]).
+    pub source: String,
+    /// The project.
+    pub cite: String,
 }
 
 /// A dependent that only unfollowed scopes connect.
@@ -2208,6 +2252,8 @@ pub fn impact(
     // dst -> (src, scope, use_unknown) for edges dropped only because of their
     // scope.
     let mut unfollowed: HashMap<String, Vec<(String, String, bool)>> = HashMap::new();
+    // dst -> src of those that only compare a package with an earlier release.
+    let mut compared: HashMap<String, Vec<BaselineOut>> = HashMap::new();
     for r in st.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -2258,6 +2304,15 @@ pub fn impact(
             || (!f.include_nonprimary && role != "primary")
             || !target_visible(conn, dep_id, &dst, vis)?
         {
+            continue;
+        }
+        if source == SDK_BASELINE {
+            compared.entry(dst).or_default().push(BaselineOut {
+                coordinate: format!("{eco}:{name}"),
+                cite: cite(&src, &ref_name, &path, line),
+                repo: src,
+                source,
+            });
             continue;
         }
         // An ambiguous fact with one visible candidate is a plain edge to
@@ -2529,6 +2584,12 @@ pub fn impact(
             }
         })
         .collect();
+    let compared = seen.keys().filter_map(|dst| compared.get(dst)).flatten();
+    let compared = compared.filter(|of| !seen.contains_key(&of.repo)).cloned();
+    let mut baselines: Vec<BaselineOut> = compared.collect::<BTreeSet<_>>().into_iter().collect();
+    baselines.dedup_by(|a, b| a.repo == b.repo);
+    let total_baselines = baselines.len();
+    baselines.truncate(f.limit);
     let excluded_total = excluded_by_scope.len();
     excluded_by_scope.truncate(f.limit);
     let total = results.len();
@@ -2540,6 +2601,8 @@ pub fn impact(
         max_depth,
         total,
         total_use_unknown,
+        baselines,
+        total_baselines,
         truncated: total > f.limit,
         depth_capped,
         cycles_through,
@@ -3777,33 +3840,101 @@ mod tests {
         for (value, source) in rows {
             app.depend(m, coordinate, value, Scope::Compile, *source);
         }
+        graph_of(vec![app])
+    }
+
+    /// The graph of these repositories, each with its default branch.
+    fn graph_of(all: Vec<Repo>) -> Connection {
+        let main = || "refs/heads/main".to_string();
+        let metas = all.iter().map(|r| RepoMeta {
+            repo_id: r.id.into(),
+            clone_url: format!("https://{}.git", r.id),
+            ref_commits: vec!["c".into()],
+            ref_names: vec![main()],
+            default_branch: main(),
+            history: Default::default(),
+        });
         let mut corpus = Corpus {
-            repos: vec![RepoMeta {
-                repo_id: "h/app".into(),
-                clone_url: "https://h/app.git".into(),
-                ref_commits: vec!["c".into()],
-                ref_names: vec!["refs/heads/main".into()],
-                default_branch: "refs/heads/main".into(),
-                history: Default::default(),
-            }],
-            snapshots: vec![SnapshotResult {
-                snapshot: SnapshotId {
-                    repo_id: "h/app".into(),
-                    ref_name: "refs/heads/main".into(),
-                    commit: "c".into(),
-                },
-                files_read: BTreeMap::new(),
-                bytes_read: 0,
-                output: app.out,
-                facts: Default::default(),
-            }],
+            repos: metas.collect(),
             repos_without_default_ref: vec![],
             history_unavailable: vec![],
+            ..Corpus::default()
         };
+        let snapshots = all.into_iter().map(|r| SnapshotResult {
+            snapshot: SnapshotId {
+                repo_id: r.id.into(),
+                ref_name: main(),
+                commit: "c".into(),
+            },
+            files_read: BTreeMap::new(),
+            bytes_read: 0,
+            output: r.out,
+            facts: Default::default(),
+        });
+        corpus.snapshots = snapshots.collect();
         let resolved = resolve::resolve(&mut corpus);
         let mut conn = Connection::open_in_memory().unwrap();
         store::write_conn(&mut conn, &corpus, &resolved, &[]).unwrap();
         conn
+    }
+
+    /// An earlier release that a package is only compared with: nothing counts it,
+    /// and each answer names who does so.
+    #[test]
+    fn an_earlier_release_to_compare_with_is_no_use() {
+        let uses = |id: &'static str, rows: &[(&str, DepSource)]| {
+            let mut r = Repo::new(id);
+            let m = r.module(Ecosystem::Nuget, "A.csproj", ModuleRole::Primary);
+            for (name, source) in rows {
+                r.depend(m, name, "1.0.0", Scope::Compile, *source);
+            }
+            r
+        };
+        let old = ("nuget:old", DepSource::SdkBaseline);
+        let mut lib = Repo::new("h/old");
+        let m = lib.module(Ecosystem::Nuget, "Old.csproj", ModuleRole::Primary);
+        lib.publish(m, "nuget:old", Some("2.0.0"));
+        let conn = graph_of(vec![
+            uses("h/both", &[old, ("nuget:old", DepSource::Declared)]),
+            uses("h/base", &[old, ("nuget:gone", DepSource::SdkBaseline)]),
+            lib,
+            uses("h/use", &[("nuget:old", DepSource::Declared)]),
+        ]);
+        let (c, all) = (parse_coordinate("nuget:old").unwrap(), Visible::All);
+        let f = Filters::default();
+        let out = dependents(&conn, &c, None, &f, &all).unwrap();
+        let numbers = (out.total, out.total_repos, out.total_baselines);
+        assert_eq!(numbers, (2, 2, 1));
+        let repos: Vec<&str> = out.results.iter().map(|e| e.repo.as_str()).collect();
+        assert_eq!(repos, ["h/both", "h/use", "h/base"]);
+        assert_eq!(out.publisher.dependent_repos, 2);
+        // It is there when the limit cuts others.
+        let one = Filters {
+            limit: 2,
+            ..f.clone()
+        };
+        let out = dependents(&conn, &c, None, &one, &all).unwrap();
+        assert!(out.truncated && out.total_baselines == 1);
+
+        let out = publishes(&conn, "h/old", &f, &all).unwrap();
+        assert_eq!(out.results[0].dependent_repos, 2);
+        let scopes = &IMPACT_DEFAULT_SCOPES;
+        let out = impact(&conn, "h/old", scopes, 5, &f, &all).unwrap();
+        let repos: Vec<&str> = out.results.iter().map(|r| r.repo.as_str()).collect();
+        assert_eq!((repos, out.total_baselines), (vec!["h/both", "h/use"], 1));
+        let only = &out.baselines[0];
+        let said = [&only.repo, &only.coordinate, &only.source].map(String::as_str);
+        assert_eq!(said, ["h/base", "nuget:old", "sdk-baseline"]);
+        // Who may not see the repository learns nothing of it.
+        let some = ["h/both", "h/old", "h/use"].map(|r| (r.to_string(), "refs/heads/main".into()));
+        let some = Visible::Refs(some.into_iter().collect());
+        let out = impact(&conn, "h/old", scopes, 5, &f, &some).unwrap();
+        assert_eq!((out.total_baselines, out.baselines), (0, vec![]));
+
+        // Known here, and used by none.
+        let gone = parse_coordinate("nuget:gone").unwrap();
+        let out = super::resolve(&conn, &gone, &all).unwrap();
+        assert_eq!((out.status.as_str(), out.dependent_repos), ("external", 0));
     }
 
     fn filtered_in(conn: &Connection, coordinate: &str, range: &str) -> Option<bool> {

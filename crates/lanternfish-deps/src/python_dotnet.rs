@@ -4652,8 +4652,8 @@ impl<'f> Eval<'f> {
     }
 
     /// The value of `TargetFramework` at this place, when the project is built for
-    /// one framework and it is known. A build for one of several has it from the
-    /// start, and what comes after an import that was not followed can be another
+    /// one framework and it is known. With a list of them nothing sets it here: see
+    /// [`Self::inner`]. What comes after an import that was not followed can be another
     /// one.
     fn framework(&self) -> Option<String> {
         let blank = |p: &Prop<'_>| p.value.trim().is_empty() && p.alts.is_empty();
@@ -12241,6 +12241,11 @@ n = "2"
             ("", format!("{SET}{LOST}{property}"), "x ?"),
             ("", format!("{LOST}{SET}{own}"), "x"),
             ("", format!("{LOST}{property}{SET}"), "x ?"),
+            (
+                "",
+                format!("{LOST}{}{SET}", by_property("'$(TargetFramework)' == ''")),
+                "x ?",
+            ),
             // One that need not be the value, or is given by nothing here.
             (
                 "",

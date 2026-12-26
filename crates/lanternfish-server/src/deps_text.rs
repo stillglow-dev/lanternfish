@@ -303,10 +303,18 @@ fn dependents(r: &Value, out: &mut Vec<String>) {
         open_of(r, "total_use_unknown"),
         n(r, "total_repos"),
         open_of(r, "total_repos_use_unknown"),
-        hidden(&r["hidden"])
+        compared(r, "edges") + &hidden(&r["hidden"])
     ));
     for e in rows(&r["results"]) {
         out.push(edge(e, false));
+    }
+}
+
+/// How many `what` are only an earlier release that a package is compared with.
+fn compared(r: &Value, what: &str) -> String {
+    match n(r, "total_baselines") {
+        0 => String::new(),
+        k => format!("; {k} {what} sdk-baseline, not counted"),
     }
 }
 
@@ -461,7 +469,7 @@ fn impact(r: &Value, out: &mut Vec<String>) {
             String::new()
         } else {
             format!("; cycles through {}", cyc.join(","))
-        }
+        } + &compared(r, "repos")
     ));
     for x in rows(&r["results"]) {
         let amb = if x["via_ambiguous"] == Value::Bool(true) {
@@ -488,6 +496,15 @@ fn impact(r: &Value, out: &mut Vec<String>) {
         for h in rows(&x["path"]) {
             out.push(format!("  {}", hop(h)));
         }
+    }
+    for b in rows(&r["baselines"]) {
+        out.push(format!(
+            "only compared: {} {} via {} {}",
+            s(b, "repo"),
+            s(b, "coordinate"),
+            s(b, "source"),
+            s(b, "cite")
+        ));
     }
     let ex = rows(&r["excluded_by_scope"]);
     if !ex.is_empty() {
@@ -632,10 +649,7 @@ fn resolved_versions(r: &Value, out: &mut Vec<String>) {
     if open > 0 {
         head.push_str(&format!("; {open} rows use_unknown"));
     }
-    let old = n(r, "total_baselines");
-    if old > 0 {
-        head.push_str(&format!("; {old} rows sdk-baseline, not counted"));
-    }
+    head.push_str(&compared(r, "rows"));
     head.push_str(&hidden(&r["hidden"]));
     if r["computed"] == Value::Bool(false) {
         head.push_str(&format!(

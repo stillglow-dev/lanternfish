@@ -66,6 +66,11 @@ fn a_script_applied_in_a_block_is_for_its_projects() {
             "project(':a') { apply from: \"$rootDir/each.gradle\" }",
             "a/c=g:c",
         ),
+        // For projects that a filter which is not read may leave out.
+        (
+            "configure(subprojects.findAll { it.name != 'a' && q }) { P; }",
+            "a/c=g:c? b=g:b?",
+        ),
         // For projects that are not known.
         ("configure(q) { P; }", "a/c=g:c? a=g:a? b=g:b? ~g:r"),
         // By a path from the folder of the project.
@@ -113,6 +118,15 @@ fn a_script_applied_in_a_block_is_for_its_projects() {
     }
 }
 
+/// A project without a script has it from the module of the root.
+#[test]
+fn an_applied_script_publishes_a_project_without_a_script() {
+    let root = "allprojects { group = 'g'; version = '1' }\nproject(':d') { apply from: \"$rootDir/pub.gradle\" }";
+    let mut files = build(false, "include 'd'", root, "");
+    files.push(("pub.gradle".into(), PUB.replace('X', "artifactId = 'x'")));
+    assert_eq!(of(&files), ".=g:x");
+}
+
 /// What a script declares before the one that it applies comes first.
 #[test]
 fn an_applied_script_runs_at_its_place() {
@@ -127,6 +141,8 @@ fn an_applied_script_runs_at_its_place() {
     assert_eq!(of(from), "a=g:p");
     assert_eq!(of(&format!("{from}\n{change}")), "a=g:x");
     assert_eq!(of(&format!("{from}\napply from: 'over.gradle'")), "a=g:x");
+    let before = "apply plugin: 'maven-publish'\npublishing { publications { n(MavenPublication) { artifactId = 'n' } } }";
+    assert_eq!(of(&format!("{before}\n{from}")), "a=g:n a=g:p");
     let twice = "publishing { publications { m(MavenPublication) { artifactId = 'x' } } }";
     let own = format!("apply plugin: 'maven-publish'\n{twice}\n{from}");
     assert_eq!(of(&own), "a=g:p");

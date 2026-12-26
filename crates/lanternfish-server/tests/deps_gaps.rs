@@ -2393,8 +2393,10 @@ fn reasons(a: &Value) -> Vec<String> {
 }
 
 /// The number of rows `lf_deps_dependents` has for `c`.
+/// The rows of an answer, with those that are only compared with.
 fn rows(a: &Value) -> u64 {
-    a["ok"]["results"]["total"].as_u64().unwrap()
+    let out = &a["ok"]["results"];
+    out["total"].as_u64().unwrap() + out["total_baselines"].as_u64().unwrap_or(0)
 }
 
 fn fixture() -> &'static Built {
@@ -3114,6 +3116,11 @@ fn what_the_sdk_adds_says_so() {
                 &[("New.csproj", &uses("Left")), ("packages.lock.json", LOCK)],
             ),
             repo(&dir, "z/both", &[("New.csproj", &uses("Old"))]),
+            repo(
+                &dir,
+                "z/gone",
+                &[("New.csproj", &named("New", &old.replace("Old<", "Gone<")))],
+            ),
         ],
     );
     let core = core_on(&b, &b.graph, &["z/*"], Arm::Deps);
@@ -3198,6 +3205,37 @@ fn what_the_sdk_adds_says_so() {
         let text = a["text"].as_str().unwrap();
         assert!(text.contains("; 3 rows sdk-baseline, not counted"), "{a}");
     }
+    // Nothing is built with it: no total counts it, and no step goes over it.
+    let a = ask(
+        &core,
+        "lf_deps_dependents",
+        json!({"coordinate": "nuget:old"}),
+    );
+    let out = &a["ok"]["results"];
+    let numbers = ["total", "total_repos", "total_baselines"].map(|k| out[k].clone());
+    assert_eq!(numbers, [json!(1), json!(1), json!(2)], "{a}");
+    let repos: Vec<&Value> = out["results"].as_array().unwrap().iter().collect();
+    let repos: Vec<&str> = repos.iter().map(|e| e["repo"].as_str().unwrap()).collect();
+    assert_eq!(repos, ["z/both", "z/base", "z/lock"], "{a}");
+    assert_eq!(out["publisher"]["dependent_repos"], json!(1), "{a}");
+    let text = a["text"].as_str().unwrap();
+    assert!(text.contains("; 2 edges sdk-baseline, not counted"), "{a}");
+    let a = ask(&core, "lf_deps_impact", json!({"repo": "z/old"}));
+    let out = &a["ok"]["results"];
+    assert_eq!([&out["total"], &out["total_baselines"]], [1, 2], "{a}");
+    assert_eq!(out["results"][0]["repo"], json!("z/both"), "{a}");
+    let text = a["text"].as_str().unwrap();
+    assert!(text.contains("; 2 repos sdk-baseline, not counted"), "{a}");
+    assert!(text.contains("only compared: z/base nuget:old via"), "{a}");
+    // One that packages are only compared with is no use, and is known.
+    let a = ask(
+        &core,
+        "lf_deps_resolve",
+        json!({"coordinate": "nuget:gone"}),
+    );
+    let out = &a["ok"]["results"];
+    assert_eq!(out["dependent_repos"], json!(0), "{a}");
+    assert_eq!(out["status"], json!("external"), "{a}");
     let a = ask(&core, "lf_deps_dependencies", json!({"repo": "z/both"}));
     let edge = &a["ok"]["results"]["results"][0];
     assert_eq!(edge["declared"].as_array().map(Vec::len), Some(2), "{a}");
@@ -4987,9 +5025,9 @@ fn a_mark_is_no_mark_of_what_stands_beside_it() {
 /// publication, or a use in the scope that is asked for.
 #[test]
 fn a_claim_is_settled_by_what_is_certain_beside_a_mark() {
-    const PUB: &str = "apply(plugin = \"maven-publish\")\n";
+    const PUB: &str = "apply(plugin = \"maven-publish\")\npublishing { publications { create<MavenPublication>(\"m\") } }\n";
     let dir = fixture_dir();
-    let root = "allprojects { group = \"g\"; version = \"1\" }\nconfigure(subprojects.filter { q }) { apply(plugin = \"maven-publish\") }\n";
+    let root = "allprojects { group = \"g\"; version = \"1\" }\nconfigure(subprojects.filter { q }) { apply(plugin = \"maven-publish\"); publishing { publications { create<MavenPublication>(\"m\") } } }\n";
     let twice = [
         ("settings.gradle.kts", "include(\"x:n\", \"y:n\")\n"),
         ("build.gradle.kts", root),
@@ -5069,11 +5107,11 @@ fn a_claim_is_settled_by_what_is_certain_beside_a_mark() {
 fn a_publication_that_a_filter_leaves_open_keeps_its_dependents() {
     for (over, sure) in [
         ("subprojects", true),
-        ("subprojects.filter { it.name !in listOf(\"b\") }", false),
+        ("subprojects.filter { it.name !in q }", false),
     ] {
         let dir = fixture_dir();
         let root = format!(
-            "allprojects {{\n    group = \"g\"\n    version = \"1\"\n}}\nconfigure({over}) {{ apply(plugin = \"maven-publish\") }}\n"
+            "allprojects {{\n    group = \"g\"\n    version = \"1\"\n}}\nconfigure({over}) {{ apply(plugin = \"maven-publish\"); publishing {{ publications {{ create<MavenPublication>(\"m\") }} }} }}\n"
         );
         let kit = [
             ("settings.gradle.kts", "include(\"kit-tests\", \"b\")\n"),
