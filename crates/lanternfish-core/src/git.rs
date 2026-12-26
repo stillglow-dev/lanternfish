@@ -1042,7 +1042,8 @@ mod tests {
         assert!(stopped.count() > 0);
     }
 
-    /// A read of a blob has a deadline too.
+    /// A read of a blob has a deadline too. Git is stopped before it is
+    /// asked, so it cannot answer in time on any machine.
     #[test]
     fn a_blob_that_takes_too_long_is_a_limit() {
         let d = tempfile::tempdir().unwrap();
@@ -1050,14 +1051,16 @@ mod tests {
         nested(&dir, 0);
         let mut cmd = git_cmd(&dir);
         cmd.args(["hash-object", "-w", "--stdin"]);
-        let out = run(cmd, Some(vec![0; 100 << 20]), ChildLimits::INDEX).unwrap();
+        let out = run(cmd, Some(b"x\n".to_vec()), ChildLimits::INDEX).unwrap();
         let id = String::from_utf8(out).unwrap().trim().to_owned();
         let limits = ChildLimits {
-            time: std::time::Duration::from_millis(1),
+            time: std::time::Duration::from_millis(100),
             ..ChildLimits::INDEX
         };
         let repo = GitRepo::open(&dir).unwrap().with_limits(limits);
-        match repo.blob_reader().unwrap().read(&id) {
+        let mut reader = repo.blob_reader().unwrap();
+        reader.child.suspend();
+        match reader.read(&id) {
             Err(Error::GitLimit { kind, .. }) => assert_eq!(kind, LimitKind::Time),
             other => panic!("{:?}", other.map(|b| b.map(|b| b.len()))),
         }

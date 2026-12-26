@@ -263,6 +263,16 @@ impl GitChild {
         })
     }
 
+    /// Stop the child without ending it: from here on it answers nothing.
+    #[cfg(test)]
+    #[allow(unsafe_code)]
+    pub(super) fn suspend(&self) {
+        let pid = self.watched.child().id() as libc::pid_t;
+        // SAFETY: a signal to our own child, which is not reaped while its
+        // `Child` was not waited for, so the pid is still its own.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    }
+
     /// The child's stdin, if piped and not yet taken.
     pub fn take_stdin(&self) -> Option<ChildStdin> {
         self.watched.child().stdin.take()
