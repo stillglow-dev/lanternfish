@@ -443,8 +443,11 @@ open(a["--out"], "w").write("".join(
         if pipe:  # the workflow's shape: bash -eo pipefail, then | tee
             cmd = ["bash", "-eo", "pipefail", "-c", 'bash "$0" "$@" 2>&1 | tee "$LOG"', str(HB_SCRIPT), *args]
             e["LOG"] = str(self.d / "log")
-        return subprocess.run(cmd, capture_output=True, text=True, env=e, timeout=120,
-                              preexec_fn=self.default_signals)
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, env=e, timeout=120,
+                                  preexec_fn=self.default_signals)
+        except subprocess.TimeoutExpired as x:
+            self.fail("the script did not end in 120 s" + self.words(x.stdout, x.stderr))
 
     def local(self, **kw):
         return self.run_script("local", "--release", str(self.rel), "--tap", str(self.tap),
@@ -614,7 +617,7 @@ open(a["--out"], "w").write("".join(
         self.assertIn("would not untap", r.stderr)
 
     def test_an_interrupt_at_each_stage_undoes_only_what_this_run_made(self):
-        import os, signal, subprocess, time
+        import os, signal, subprocess
         for stage, made_tap, installed in (("list", False, False), ("install", True, True), ("test", True, True)):
             with self.subTest(stage=stage):
                 for f in ("calls", "hanging", "hung", "listn"):
@@ -627,17 +630,16 @@ open(a["--out"], "w").write("".join(
                                       "--tap-commit", self.commit, "--version", self.V], env=e, start_new_session=True,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                      preexec_fn=self.default_signals)
-                for _ in range(300):
-                    if (self.fake / "hanging").exists():
-                        break
-                    time.sleep(0.1)
-                self.assertTrue((self.fake / "hanging").exists(), "never reached the stage")
-                os.killpg(p.pid, signal.SIGTERM)
                 try:
-                    out, err = p.communicate(timeout=60)
-                except subprocess.TimeoutExpired:
-                    os.killpg(p.pid, signal.SIGKILL)
-                    self.fail("did not stop on SIGTERM")
+                    self.await_file("hanging", p)
+                    os.killpg(p.pid, signal.SIGTERM)
+                    p.communicate(timeout=60)
+                except subprocess.TimeoutExpired as x:
+                    self.fail("did not stop on SIGTERM" + self.words(x.stdout, x.stderr))
+                finally:
+                    if p.poll() is None:
+                        os.killpg(p.pid, signal.SIGKILL)
+                        self.collected(p)
                 self.assertNotEqual(p.returncode, 0)
                 # stop the hung fake brew's leftovers for the next stage
                 for pid in (self.fake / "hung").read_text().split() if (self.fake / "hung").exists() else []:
@@ -715,25 +717,56 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         (self.trap / name).write_text(text)
         (self.trap / name).chmod(0o755)
 
-    def await_file(self, name):
+    @staticmethod
+    def words(out, err):
+        """What a script said, for the message of a failure."""
+        text = [t.decode(errors="replace") if isinstance(t, bytes) else t or "" for t in (out, err)]
+        return "\n--- its output so far\n%s\n--- its errors so far\n%s" % tuple(text)
+
+    def await_file(self, name, p, looks=600):
+        """Waits until the script p has reached a point. When it ends before
+        that, or does not get there, the failure says what it did."""
         import time
-        for _ in range(600):
+        for _ in range(looks):
+            ended = p.poll() is not None  # looked at first: it may reach the point and end
             if (self.fake / name).exists():
                 return
+            if ended:
+                self.fail(f"ended with {p.returncode} before the point ({name})" + self.so_far(p))
             time.sleep(0.05)
-        self.fail(f"never reached the point ({name})")
+        self.fail(f"never reached the point ({name}); it still runs" + self.so_far(p))
+
+    def so_far(self, p):
+        """The output of a script that may still run, the brew calls it made
+        and the processes of this test."""
+        import os, subprocess
+        said = []
+        for f in (p.stdout, p.stderr):
+            text = b""
+            if not f.closed:
+                os.set_blocking(f.fileno(), False)
+                try:
+                    while part := os.read(f.fileno(), 65536):
+                        text += part
+                except BlockingIOError:
+                    pass
+            said.append(text)
+        ps = subprocess.run(["ps", "-A", "-o", "pid,ppid,pgid,stat,args"], capture_output=True, text=True).stdout
+        return (self.words(*said) + "\n--- brew calls\n" + (self.fake / "calls").read_text() +
+                "--- processes (pid, parent, group, state)\n" + "\n".join(l for l in ps.splitlines() if str(self.d) in l))
 
     def collected(self, p, limit=10):
-        """The end of a killed script. Something that was not killed with it
-        may still hold its output: that must not hang the test."""
+        """The end of a killed script, and what it said. Something that was
+        not killed with it may still hold its output: that must not hang the
+        test."""
         import subprocess
         try:
-            if not p.stdout.closed:
-                p.communicate(timeout=limit)
-        except subprocess.TimeoutExpired:
+            return ("", "") if p.stdout.closed else p.communicate(timeout=limit)
+        except subprocess.TimeoutExpired as x:
             p.stdout.close()
             p.stderr.close()
             p.wait(timeout=limit)
+            return x.stdout, x.stderr
 
     def gone(self, pid):
         import os, time
@@ -775,8 +808,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             drive(p)
             out, err = ("", "") if p.stdout.closed else p.communicate(timeout=60)
             p.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            self.fail("did not stop on the signal")
+        except subprocess.TimeoutExpired as x:
+            self.fail("did not stop on the signal" + self.words(x.stdout, x.stderr))
         finally:
             left = (self.fake / "hung").read_text().split() if (self.fake / "hung").exists() else []
             alive = [x for x in left if not self.gone(int(x))]
@@ -806,8 +839,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             for sig, rc in self.signals():
                 with self.subTest(call=call, sig=sig):
                     def drive(p):
-                        self.await_file("at")
-                        self.await_file("hanging")
+                        self.await_file("at", p)
+                        self.await_file("hanging", p)
                         os.killpg(p.pid, sig)
                         time.sleep(0.3)  # the helper takes the signal at this point
                         # Nothing is undone while the helper and its brew are there.
@@ -833,7 +866,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         for sig, rc in self.signals():
             with self.subTest(sig=sig):
                 def drive(p):
-                    self.await_file("hanging")
+                    self.await_file("hanging", p)
                     os.kill(p.pid, sig)
                 self.assertEqual(self.interrupted({"FAKE_HANG": "install"}, drive), rc)
 
@@ -854,9 +887,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         for sig, rc in self.signals():
             with self.subTest(sig=sig):
                 def drive(p):
-                    self.await_file("hanging")
+                    self.await_file("hanging", p)
                     os.killpg(p.pid, sig)
-                    self.await_file("at")
+                    self.await_file("at", p)
                     os.killpg(p.pid, sig)
                     time.sleep(0.3)
                     (self.fake / "go").write_text("")
@@ -871,9 +904,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 with self.subTest(call=call, sig=sig):
                     def drive(p):
-                        self.await_file("hanging")
+                        self.await_file("hanging", p)
                         os.kill(p.pid, signal.SIGTERM)
-                        self.await_file("at")
+                        self.await_file("at", p)
                         os.killpg(p.pid, sig)
                         time.sleep(0.3)
                         (self.fake / "go").write_text("")
@@ -881,7 +914,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_a_time_limit_holds_when_nobody_reads_the_output(self):
         def drive(p):
-            self.await_file("hanging")
+            self.await_file("hanging", p)
             p.stdout.close()
             p.stderr.close()
         rc = self.interrupted({"FAKE_HANG": "install", "LF_BREW_TIMEOUT": "3"}, drive)
@@ -890,7 +923,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     def test_a_cleanup_with_nobody_to_read_its_words_goes_on(self):
         # The keg stays and is spoken of; the tap must go all the same.
         def drive(p):
-            self.await_file("hanging")
+            self.await_file("hanging", p)
             p.stdout.close()
             p.stderr.close()
             p.terminate()
@@ -929,7 +962,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         for sig, rc in self.signals():
             with self.subTest(sig=sig):
                 def drive(p):
-                    self.await_file("hanging")
+                    self.await_file("hanging", p)
                     os.kill(p.pid, sig)
                 self.assertEqual(self.interrupted({"FAKE_HANG": "install"}, drive), rc)
 
@@ -941,7 +974,7 @@ exec {sys.executable} "$@"
 """)
         self.shim("sleep", '#!/bin/sh\n[ "$1" != 0.1 ] || set -- 0.001\nexec /bin/sleep "$@"\n')  # the 60 s, shorter
         def drive(p):
-            self.await_file("hanging")
+            self.await_file("hanging", p)
             os.kill(p.pid, signal.SIGTERM)
         self.assertEqual(self.interrupted({"FAKE_HANG": "install"}, drive), 143)
 
@@ -958,14 +991,14 @@ exec {sys.executable} "$@"
                 for f in ("reading", "read"):
                     (self.fake / f).unlink(missing_ok=True)
                 def drive(p):
-                    self.await_file("reading")
+                    self.await_file("reading", p)
                     os.kill(p.pid, signal.SIGSTOP)
                     os.waitpid(p.pid, os.WUNTRACED)
                     for s in (first, second):
                         os.kill(p.pid, getattr(signal, "SIG" + s))
                     os.kill(p.pid, signal.SIGCONT)
                     (self.fake / "read").write_text("")
-                    self.await_file("at")  # the uninstall runs
+                    self.await_file("at", p)  # the uninstall runs
                     time.sleep(0.3)
                     self.assertEqual(self.undo_calls(), ["brew uninstall --force lfrg"])
                     (self.fake / "go").write_text("")
@@ -980,7 +1013,7 @@ exec {sys.executable} "$@"
                                       ("local", "HUP", signal.SIGTERM, 143), ("local", "INT", signal.SIGTERM, 143)):
             with self.subTest(mode=mode, ignored=name):
                 def drive(p):
-                    self.await_file("hanging")
+                    self.await_file("hanging", p)
                     os.killpg(p.pid, getattr(signal, "SIG" + name))  # the run goes on
                     time.sleep(0.5)
                     self.assertEqual(self.undo_calls(), [])
@@ -1002,19 +1035,33 @@ trap '[[ "$BASH_COMMAND" != "$SIG_BEFORE" || "$*" != *"$SIG_ARG"* || -e "$FAKE/s
             for sig, rc in self.signals():
                 with self.subTest(before=before, sig=sig):
                     got = self.interrupted({"BASH_ENV": str(env), "SIG_BEFORE": before, "SIG_ARG": arg, "READY": ready,
-                                            "SIG": sig.name[3:], "FAKE_HANG": "install"}, lambda p: self.await_file("sent"))
+                                            "SIG": sig.name[3:], "FAKE_HANG": "install"}, lambda p: self.await_file("sent", p))
                     self.assertEqual(got, rc)
 
     def test_a_brew_that_is_stopped_can_tidy_up_first(self):
         import os, signal
         def drive(p):
-            self.await_file("hanging")
+            self.await_file("hanging", p)
             if not limit:
                 os.killpg(p.pid, signal.SIGTERM)
         for limit, rc in (({}, 143), ({"LF_BREW_TIMEOUT": "3"}, 124)):
             with self.subTest(limit=limit):
                 self.assertEqual(self.interrupted({"FAKE_HANG": "install", "FAKE_TIDY": "1", **limit}, drive), rc)
                 self.assertTrue((self.fake / "tidied").exists(), "killed without a chance to tidy up")
+
+    def test_a_point_that_is_not_reached_is_reported_with_what_the_script_did(self):
+        import time
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(AssertionError, r"(?s)ended with 1 before the point \(hanging\).*so far.*tap lf-ci/local at"
+                                                    r".*fake brew: install fails.*brew untap lf-ci/local"):
+            self.interrupted({"FAKE_FAIL": "install", "FAKE_HANG": "test"}, lambda p: self.await_file("hanging", p))
+        self.assertLess(time.monotonic() - t0, 25)  # at once, not after every look
+        def drive(p):
+            self.await_file("hanging", p)
+            self.await_file("never", p, looks=5)
+        with self.assertRaisesRegex(AssertionError, r"(?s)never reached the point \(never\); it still runs.*tap lf-ci/local at"
+                                                    r".*brew install lf-ci/local/lfrg.*processes.*tlimit\.py 900 "):
+            self.interrupted({"FAKE_HANG": "install"}, drive)
 
     def test_output_held_by_a_stray_process_does_not_hang_these_tests(self):
         import os, signal, subprocess, time
