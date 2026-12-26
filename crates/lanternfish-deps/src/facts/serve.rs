@@ -21,7 +21,7 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
-use super::{Fact, Selection, Slot, Source, select};
+use super::{Fact, Selection, Slot, Source, select, select_given};
 use crate::model::{Coordinate, Ecosystem, Scope};
 use crate::query::{self, EdgeOut, Visible, cite, scope_rank};
 use crate::version::{Bound, Interval, Range, Version, parse_query_range, parse_range};
@@ -158,18 +158,10 @@ struct Viewed {
 
 fn view(fact: &Fact, sources: &[Source], vis: &Visible) -> Option<Viewed> {
     let seen = |r: &str, f: &str| vis.sees_ref(r, f);
-    let has = |slot: Slot| fact.candidates.iter().any(|c| c.slot == slot);
     let build = select(sources, fact, Slot::Build, &seen)?;
-    let declared = if has(Slot::Declared) {
-        select(sources, fact, Slot::Declared, &seen)
-    } else {
-        None
-    };
-    let consumer = if has(Slot::Consumer) {
-        select(sources, fact, Slot::Consumer, &seen)
-    } else {
-        None
-    };
+    // Only what the caller sees decides whether the fact has these slots.
+    let declared = select_given(sources, fact, Slot::Declared, &seen);
+    let consumer = select_given(sources, fact, Slot::Consumer, &seen);
     Some(Viewed {
         build,
         declared,

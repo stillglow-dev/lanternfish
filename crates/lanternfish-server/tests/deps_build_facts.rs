@@ -544,6 +544,11 @@ const GBOM: &str = r#"<project>
         <artifactId>listed</artifactId>
         <version>3.3.73</version>
       </dependency>
+      <dependency>
+        <groupId>org.gy</groupId>
+        <artifactId>locked</artifactId>
+        <version>3.3.74</version>
+      </dependency>
     </dependencies>
   </dependencyManagement>
 </project>
@@ -566,6 +571,22 @@ configurations.all {
     }
 }
 "#;
+
+/// A dependency without a version that the platform lists too, and its lock.
+const GLOCK: &str = r#"plugins {
+    id 'java-library'
+}
+
+dependencyLocking {
+    lockAllConfigurations()
+}
+
+dependencies {
+    implementation platform('org.ex:gbom:1.0')
+    implementation 'org.gy:locked'
+}
+"#;
+const GLOCK_LOCK: &str = "# lock\norg.gy:locked:3.3.70=compileClasspath,runtimeClasspath\nempty=\n";
 
 /// A Kotlin-DSL shorthand dependency (a graph row with no direct build
 /// fact) next to a platform that manages the same coordinate.
@@ -616,6 +637,14 @@ const CORPUS: &[(&str, &str, &[Branch])] = &[
     ("m/gapp", "main", &[("main", &[("build.gradle", GAPP)])]),
     ("m/gbom", "main", &[("main", &[("pom.xml", GBOM)])]),
     ("m/grule", "main", &[("main", &[("build.gradle", GRULE)])]),
+    (
+        "m/glock",
+        "main",
+        &[(
+            "main",
+            &[("build.gradle", GLOCK), ("gradle.lockfile", GLOCK_LOCK)],
+        )],
+    ),
     ("m/kbom", "main", &[("main", &[("pom.xml", KBOM)])]),
     ("m/kapp", "main", &[("main", &[("build.gradle.kts", KAPP)])]),
     (
@@ -685,6 +714,7 @@ const BOB_TAINT: &[&str] = &[
     "m/kbom",
     "m/gbom",
     "3.3.73",
+    "3.3.74",
     "org.gx:listed",
     "m/grand",
     "m/upper",
@@ -1032,6 +1062,7 @@ fn battery() -> Vec<(&'static str, Value)> {
         "maven:org.ex:bom-f",
         "maven:org.ex:nope",
         "maven:org.gx:listed",
+        "maven:org.gy:locked",
         "maven:org.up:l1",
         "maven:org.up:l2",
         "maven:org.up:l3",
@@ -1409,5 +1440,20 @@ fn a_rule_for_a_group_is_a_row_for_who_sees_the_platform() {
         let all = answer(&a, &Principal::user(who), "lf_deps_build_facts", &args);
         let row = all["ok"].to_string().contains("maven:org.gx:listed");
         assert_eq!(row, there, "{who}: {all}");
+    }
+}
+
+/// The declared part of a locked dependency is there for who sees the
+/// platform that gives it, and for nobody else.
+#[test]
+fn a_declared_part_is_there_for_who_sees_the_platform() {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[("alice", &["m/*"]), ("bob", BOB)]);
+    for (who, there) in [("alice", true), ("bob", false)] {
+        let args = json!({"repo": "m/glock", "coordinate": "maven:org.gy:locked"});
+        let all = answer(&a, &Principal::user(who), "lf_deps_build_facts", &args);
+        let row = &all["ok"]["results"]["results"][0];
+        assert_eq!(row["build"]["value"], json!("3.3.70"), "{who}: {all}");
+        assert_eq!(row["declared"].is_object(), there, "{who}: {all}");
     }
 }

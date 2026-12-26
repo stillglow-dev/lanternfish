@@ -889,6 +889,28 @@ pub fn select(
     slot: Slot,
     visible: &dyn Fn(&str, &str) -> bool,
 ) -> Option<Selection> {
+    select_if(sources, fact, slot, fact.declared_at.is_some(), visible)
+}
+
+/// As [`select`], for a slot that not every fact has: `None` also for a
+/// declared fact when nothing the caller sees gives it that slot.
+pub fn select_given(
+    sources: &[Source],
+    fact: &Fact,
+    slot: Slot,
+    visible: &dyn Fn(&str, &str) -> bool,
+) -> Option<Selection> {
+    select_if(sources, fact, slot, false, visible)
+}
+
+/// `declared`: the slot exists without a candidate too.
+fn select_if(
+    sources: &[Source],
+    fact: &Fact,
+    slot: Slot,
+    declared: bool,
+    visible: &dyn Fn(&str, &str) -> bool,
+) -> Option<Selection> {
     let mut sorted: Vec<&Source> = sources.iter().collect();
     sorted.sort_by_key(|s| s.seq);
     let mut owned: Vec<Source> = sorted.into_iter().cloned().collect();
@@ -946,7 +968,7 @@ pub fn select(
             .iter()
             .any(|h| h.role == "force" && h.note.as_deref() == Some(LISTED))
     };
-    let exists = fact.declared_at.is_some()
+    let exists = declared
         || cands.iter().filter(|c| !rule(c)).any(|c| {
             let Some(&i) = by_seq.get(&c.rank) else {
                 return false;
