@@ -579,6 +579,34 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// What is to be said of a graph that was built with other rules than those
+/// of this program ([`crate::facts::RESOLVER_VERSION`]), or that does not say
+/// with which. `None` for one with the same rules.
+pub fn other_rules(conn: &Connection) -> Result<Option<String>> {
+    let mut st = conn.prepare("SELECT value FROM meta WHERE key = 'bf_resolver_version'")?;
+    let of = st.query_map([], |r| r.get::<_, String>(0))?.next();
+    let own = crate::facts::RESOLVER_VERSION;
+    let of = match of.transpose()? {
+        Some(v) if v == own => return Ok(None),
+        Some(v) => format!("with version {v} of the rules"),
+        None => "without a version of the rules".to_string(),
+    };
+    Ok(Some(format!(
+        "this graph was built {of}, and this program has version {own}; \
+         run `lanternfish-deps build` again"
+    )))
+}
+
+/// [`open_read_only`], for what serves the graph: one that was built with
+/// other rules is refused ([`other_rules`]).
+pub fn open_current(path: &Path) -> Result<Connection> {
+    let conn = open_read_only(path)?;
+    if let Some(why) = other_rules(&conn)? {
+        anyhow::bail!("{}: {why}", path.display());
+    }
+    Ok(conn)
+}
+
 /// Whether `conn`'s graph carries the per-ref fork-rank inputs (R44;
 /// graphs built before them do not, and then a scoped caller gets no fork
 /// ranking at all).

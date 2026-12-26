@@ -392,8 +392,18 @@ fn built_at() -> String {
     format!("unix:{secs}")
 }
 
-fn write_stats(db: &std::path::Path, out: Option<PathBuf>) -> Result<()> {
+/// Open a graph. One that was built with other rules is read all the same, with
+/// a warning.
+fn open_graph(db: &std::path::Path) -> Result<rusqlite::Connection> {
     let conn = store::open_read_only(db)?;
+    if let Some(why) = store::other_rules(&conn)? {
+        eprintln!("warning: {}: {why}", db.display());
+    }
+    Ok(conn)
+}
+
+fn write_stats(db: &std::path::Path, out: Option<PathBuf>) -> Result<()> {
+    let conn = open_graph(db)?;
     let md = stats::markdown(&conn)?;
     match out {
         Some(p) => {
@@ -411,7 +421,7 @@ fn audit_cites(
     json: Option<PathBuf>,
     show: usize,
 ) -> Result<()> {
-    let conn = store::open_read_only(db)?;
+    let conn = open_graph(db)?;
     let m = Manifest::load(manifest)
         .with_context(|| format!("load manifest {}", manifest.display()))?;
     let a = lanternfish_deps::audit::audit(&conn, &m)?;
@@ -448,7 +458,7 @@ fn audit_cites(
 }
 
 fn run_query(db: PathBuf, common: Common, q: Query) -> Result<()> {
-    let conn = store::open_read_only(&db)?;
+    let conn = open_graph(&db)?;
     let vis = parse_visible(&common.visible)?;
     let scopes = common
         .scopes
@@ -653,7 +663,7 @@ fn main() -> Result<()> {
             seed,
             out,
         } => {
-            let conn = store::open_read_only(&db)?;
+            let conn = open_graph(&db)?;
             let m = Manifest::load(&manifest)
                 .with_context(|| format!("load {}", manifest.display()))?;
             std::fs::create_dir_all(&out)?;

@@ -455,6 +455,74 @@ fn a_v2_graph_reads_as_not_computed() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A graph that was built with other rules is refused by what serves it, and
+/// read with a warning by the command line tool.
+#[test]
+fn a_graph_of_other_rules_is_refused_or_warned_of() {
+    let dir = std::env::temp_dir().join(format!("lf-other-rules-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let conn = graph(&[leaf(), repo_r(true, true), consumer()]);
+    let own = lanternfish_deps::facts::RESOLVER_VERSION;
+    for (name, edit, says) in [
+        ("right", "", None),
+        (
+            "older",
+            "UPDATE meta SET value = '5'",
+            Some("with version 5 of the rules"),
+        ),
+        (
+            "newer",
+            "UPDATE meta SET value = '900'",
+            Some("with version 900 of the rules"),
+        ),
+        (
+            "missing",
+            "DELETE FROM meta",
+            Some("without a version of the rules"),
+        ),
+    ] {
+        let path = dir.join(format!("{name}.db"));
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        if !edit.is_empty() {
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(&format!("{edit} WHERE key = 'bf_resolver_version'"))
+                .unwrap();
+        }
+        let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lanternfish-deps"))
+            .arg("stats")
+            .arg("--db")
+            .arg(&path)
+            .output()
+            .unwrap();
+        let warned = String::from_utf8(ran.stderr).unwrap();
+        assert!(ran.status.success(), "{name}: {warned}");
+        assert!(!ran.stdout.is_empty(), "{name}");
+        // Readable all the same.
+        store::open_read_only(&path).unwrap();
+        let served = store::open_current(&path).map(|_| ());
+        let Some(says) = says else {
+            served.unwrap();
+            assert_eq!(warned, "", "{name}");
+            continue;
+        };
+        for text in [format!("{:#}", served.unwrap_err()), warned] {
+            assert!(text.contains(says), "{name}: {text}");
+            assert!(
+                text.contains(&format!("this program has version {own}")),
+                "{name}: {text}"
+            );
+            assert!(
+                text.contains("run `lanternfish-deps build` again"),
+                "{name}: {text}"
+            );
+        }
+    }
+    drop(conn);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 // ------------------------------------------------- exposure (build-facts §3)
 //
 // The full transitive-21 chain (build-facts §9c "aggregate drop"):

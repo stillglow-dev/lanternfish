@@ -269,6 +269,37 @@ fn call(s: &Server, id: u64, method: &str, params: Value) -> Value {
     s.handle_line(&line).unwrap()
 }
 
+/// A dependency graph that was built with other rules, or that names none, is
+/// refused when the server is opened.
+#[test]
+fn a_graph_of_other_rules_is_refused() {
+    let fx = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let own = lanternfish_deps::facts::RESOLVER_VERSION;
+    let open = |version: Option<&str>| {
+        let graph = dir.path().join("graph.db");
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut corpus = lanternfish_deps::Corpus::default();
+        let resolved = lanternfish_deps::resolve::resolve(&mut corpus);
+        lanternfish_deps::store::write_conn(&mut conn, &corpus, &resolved, &[]).unwrap();
+        conn.execute_batch("DELETE FROM meta WHERE key = 'bf_resolver_version'")
+            .unwrap();
+        if let Some(v) = version {
+            conn.execute("INSERT INTO meta VALUES ('bf_resolver_version', ?1)", [v])
+                .unwrap();
+        }
+        let _ = std::fs::remove_file(&graph);
+        conn.execute("VACUUM INTO ?1", [graph.to_str().unwrap()])
+            .unwrap();
+        Server::open(&fx.manifest_path, &fx.index_dir, Some(&graph)).map(|s| s.has_deps())
+    };
+    assert!(open(Some(own)).unwrap());
+    for version in [Some("5"), Some("900"), None] {
+        let e = format!("{:#}", open(version).unwrap_err());
+        assert!(e.contains("run `lanternfish-deps build` again"), "{e}");
+    }
+}
+
 #[test]
 fn protocol_surface_without_deps() {
     let fx = setup();

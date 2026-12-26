@@ -234,3 +234,9 @@ documents `order: "rank"` whatever `--rank-enabled` is; the operation's
 false` refuses it. Not
 served on a route. A daemon deployment prints its own with `lanternfish-daemon openapi
 --config <file>`.
+
+A graph given with `--deps-db` must be built by a `lanternfish-deps` with the
+same version of the rules. The server and `lanternfish-mcp` refuse any other
+when they start, and say so: run `lanternfish-deps build` again after an
+upgrade that changes the rules. The `lanternfish-deps` tool itself warns and
+reads it.

@@ -58,8 +58,11 @@ use crate::version::Version;
 /// that parent. 8: a Gradle rule for a group shows what a platform lists only
 /// with that platform. 9: what a parent lists without a version is kept once
 /// for each publisher of that parent, and names the way to it also where the
-/// version is not known.
-pub const RESOLVER_VERSION: &str = "9";
+/// version is not known. 10: a repository that names itself has no module of
+/// another branch. That is in the dependency rows, not in the build facts, so
+/// this is the version of both, and what serves a graph of another version
+/// refuses it ([`crate::store::open_current`]).
+pub const RESOLVER_VERSION: &str = "10";
 
 /// The note of a rule that applies to a name only because a platform lists
 /// that name.

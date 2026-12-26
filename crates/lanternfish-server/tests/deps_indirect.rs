@@ -1417,31 +1417,32 @@ fn resolved_versions_counts_the_refs_in_scope() {
     );
 }
 
-/// A graph with no build facts (an older build) cannot say that a go.mod
-/// or a Gradle lockfile is whole, so it does not.
+/// A graph with no build facts cannot say that a go.mod or a Gradle lockfile
+/// is whole, so it does not. An older build is refused when it is opened, so
+/// here the facts go away under a graph that is open already.
 #[test]
 fn a_graph_without_build_facts_fails_closed() {
     let f = fixture();
     let old = f.dir.join("old.db");
-    std::fs::copy(&f.full.graph, &old).unwrap();
-    let conn = rusqlite::Connection::open(&old).unwrap();
-    let bf: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'bf\\_%' ESCAPE '\\'")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    assert!(!bf.is_empty());
-    for t in bf {
-        conn.execute_batch(&format!("DROP TABLE {t};")).unwrap();
-    }
-    conn.execute_batch(
-        "DELETE FROM meta WHERE key = 'bf_resolver_version';
-         UPDATE meta SET value = '3' WHERE key = 'schema_version';",
-    )
-    .unwrap();
-    drop(conn);
+    let without = || {
+        let conn = rusqlite::Connection::open(&old).unwrap();
+        let bf: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'bf\\_%' ESCAPE '\\'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(!bf.is_empty());
+        for t in bf {
+            conn.execute_batch(&format!("DROP TABLE {t};")).unwrap();
+        }
+        conn.execute_batch(
+            "DELETE FROM meta WHERE key = 'bf_resolver_version';
+             UPDATE meta SET value = '3' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+    };
     for (repo, c, want) in [
         ("n/npm", "npm:deep", Some((1, 1))),
         ("n/go", "go:example.com/deep", Some((1, 0))),
@@ -1452,7 +1453,9 @@ fn a_graph_without_build_facts_fails_closed() {
         let vis =
             RefSetVisibility::from_rules([("u", &[rule.as_str()][..])], ManualClock::fixed().now())
                 .unwrap();
+        std::fs::copy(&f.full.graph, &old).unwrap();
         let core = core_on(&f.full, &old, Arc::new(vis), Arm::Deps);
+        without();
         for (tool, args) in asking(repo, c) {
             let a = answer(&core, "u", tool, &args);
             match want {
@@ -1460,6 +1463,37 @@ fn a_graph_without_build_facts_fails_closed() {
                 None => assert_complete(&a),
             }
         }
+    }
+}
+
+/// A graph that was built with other rules, older or newer, or that names
+/// none, is not served.
+#[test]
+fn a_graph_of_other_rules_is_not_served() {
+    let f = fixture();
+    let own = lanternfish_deps::facts::RESOLVER_VERSION;
+    assert!(DepsDb::open(&f.full.graph).is_ok());
+    let copy = f.dir.join("other-rules.db");
+    for (edit, says) in [
+        ("UPDATE meta SET value = '5'", "with version 5 of the rules"),
+        (
+            "UPDATE meta SET value = '900'",
+            "with version 900 of the rules",
+        ),
+        ("DELETE FROM meta", "without a version of the rules"),
+    ] {
+        std::fs::copy(&f.full.graph, &copy).unwrap();
+        let conn = rusqlite::Connection::open(&copy).unwrap();
+        conn.execute_batch(&format!("{edit} WHERE key = 'bf_resolver_version'"))
+            .unwrap();
+        drop(conn);
+        let e = format!("{:#}", DepsDb::open(&copy).unwrap_err());
+        assert!(e.contains(says), "{e}");
+        assert!(
+            e.contains(&format!("this program has version {own}")),
+            "{e}"
+        );
+        assert!(e.contains("run `lanternfish-deps build` again"), "{e}");
     }
 }
 
