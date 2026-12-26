@@ -59,7 +59,8 @@
 //!   the caller's batch in-flight cap ([`crate::admission::InFlight`]) is
 //!   `429` with `{"Error": "overloaded: …"}` (the transport adds
 //!   `Retry-After`), after the request is checked and before any index
-//!   work.
+//!   work. So is a search whose results or reply find no room in the memory
+//!   that all callers share, once the search has begun.
 
 use std::time::Duration;
 
@@ -69,7 +70,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::admission::{CancelToken, Class, ClockRun, Stop};
-use crate::core::{Core, RunOpts, SearchOutcome};
+use crate::core::{Core, RunOpts, SearchOutcome, Taken};
 use crate::error::{ErrorCode, ToolError};
 use crate::meta::{
     SkipScope, Skipped, Truncation, finish_skipped, is_informational, with_view_disclosures,
@@ -290,6 +291,8 @@ pub struct ApiReply {
     pub outcome: LogOutcome,
     /// The request's logged arguments (`null` when the body did not parse).
     pub log_args: Value,
+    /// The shared room `body` takes, given back when it was sent.
+    pub taken: Taken,
 }
 
 #[derive(Serialize)]
@@ -320,22 +323,49 @@ struct ZFile<'a> {
     repository: &'a str,
     branches: [&'a str; 1],
     version: &'a str,
-    line_matches: Vec<ZLine>,
+    line_matches: Vec<ZLine<'a>>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
-struct ZLine {
-    line: String,
+struct ZLine<'a> {
+    line: Base64<'a>,
     line_number: u64,
     /// `NumContextLines` > 0 only (absent otherwise, so a reply without
     /// context is byte for byte as before): base64 of the lines before.
     #[serde(skip_serializing_if = "Option::is_none")]
-    before: Option<String>,
+    before: Option<Base64<'a>>,
     /// As `before`, for the lines after.
     #[serde(skip_serializing_if = "Option::is_none")]
-    after: Option<String>,
+    after: Option<Base64<'a>>,
     file_name: bool,
+}
+
+/// Bytes, and a `\n` when it is a line without its own, that become base64
+/// as the reply is written: the reply is the only copy of them.
+#[derive(Clone, Copy)]
+struct Base64<'a> {
+    bytes: &'a [u8],
+    newline: bool,
+}
+
+impl Base64<'_> {
+    /// Bytes of the base64.
+    fn len(self) -> usize {
+        (self.bytes.len() + usize::from(self.newline)).div_ceil(3) * 4
+    }
+}
+
+impl Serialize for Base64<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if !self.newline {
+            return s.serialize_str(&base64(self.bytes));
+        }
+        let mut b = Vec::with_capacity(self.bytes.len() + 1);
+        b.extend_from_slice(self.bytes);
+        b.push(b'\n');
+        s.serialize_str(&base64(&b))
+    }
 }
 
 /// Standard base64 with padding.
@@ -382,6 +412,7 @@ fn error_reply(e: &ToolError, log_args: Value) -> ApiReply {
         body: serde_json::to_vec(&json!({"Error": msg})).unwrap_or_default(),
         outcome: LogOutcome::error(e.code),
         log_args,
+        taken: Taken::default(),
     }
 }
 
@@ -516,6 +547,7 @@ pub fn api_search_with(
             k,
             class: Class::Batch,
             line_text: true,
+            shown: None,
             cancel,
             per_repo_limit: None,
             post: None,
@@ -555,55 +587,106 @@ struct Shape {
     context: usize,
 }
 
-/// The base64 `Before` and `After` of each matching line of each group,
-/// as Zoekt fills them (`index/contentprovider.go`): the `n` whole lines
-/// before and after the line, clipped at the file's ends, other matching
-/// lines included, each as the file's own bytes and a `\n`, like `Line`. Read from the group's own document, the
-/// content its lines were verified against, after ACL. `Err(stop)` when
-/// the deadline or a cancel came first; an unreadable document is an
-/// error, never missing context.
-type Windows = Vec<Vec<(String, String)>>;
+/// The `Before` and `After` of each matching line of each group, as Zoekt
+/// fills them (`index/contentprovider.go`): the `n` whole lines before and
+/// after the line, clipped at the file's ends, other matching lines
+/// included, each as the file's own bytes and a `\n`, like `Line`. They are
+/// parts of the group's own document, the content its lines were verified
+/// against, after ACL. `Err(stop)` when the deadline or a cancel came
+/// first; an unreadable document is an error, never missing context.
+type Windows<'a> = Vec<Vec<(Base64<'a>, Base64<'a>)>>;
 
-fn context_windows(
-    ctx: &crate::core::Ctx,
+/// Why there are no [`Windows`].
+enum Short {
+    Stop(Stop),
+    /// More than the room for them.
+    Room,
+}
+
+/// The most the fixed part of a line of the reply takes, and of a file.
+const LINE_BYTES: usize = 64;
+const FILE_BYTES: usize = 256;
+/// What `Before` and `After` add to a line's fixed part, and take in memory.
+const CONTEXT_BYTES: usize = 32 + std::mem::size_of::<(Base64<'_>, Base64<'_>)>();
+
+/// The bytes of line `n` of `g` as the reply has them.
+fn own_line<'a>(g: &'a crate::core::Group, n: u64, text: &'a str) -> Base64<'a> {
+    Base64 {
+        bytes: g.raw_line(n).unwrap_or(text.as_bytes()),
+        newline: true,
+    }
+}
+
+/// About how much of the reply `groups` are, without context: a file's
+/// lines, its own bytes, are repeated at every place it stands at.
+fn reply_bytes(ctx: &crate::core::Ctx, groups: &[crate::core::Group]) -> usize {
+    groups
+        .iter()
+        .map(|g| {
+            let (repo, rf) = ctx.ref_name(&g.rf);
+            let lines: usize = g
+                .lines
+                .iter()
+                .map(|(n, t)| LINE_BYTES + own_line(g, n, t).len())
+                .sum();
+            // Escaped, a name can be six times as long.
+            let names: usize = [repo, rf, &g.path]
+                .iter()
+                .map(|n| serde_json::to_vec(n).map_or(0, |v| v.len()))
+                .sum();
+            FILE_BYTES + names + lines
+        })
+        .fold(0, usize::saturating_add)
+}
+
+fn context_windows<'a>(
+    ctx: &'a crate::core::Ctx,
     groups: &[crate::core::Group],
     n: usize,
+    mut room: usize,
     cancel: &CancelToken,
-) -> Result<Result<Windows, Stop>, ToolError> {
+) -> Result<Result<Windows<'a>, Short>, ToolError> {
     // Re-reading verified (visible) files is post-ACL work: the call's
     // time budget runs again for it, as for `search_code`'s context.
     let _clock = ClockRun::start(cancel, ctx.budgets().wall(Class::Batch));
     let mut out = Vec::with_capacity(groups.len());
     for g in groups {
         if let Some(stop) = cancel.check() {
-            return Ok(Err(stop));
+            return Ok(Err(Short::Stop(stop)));
         }
         let content = ctx.doc_content(ctx.group_doc(g)?)?;
-        let lines: Vec<&[u8]> = lanternfish_core::split_lines(content)
-            .map(|(_, l)| l)
+        // Where each line starts, and where the last one ends.
+        let mut starts: Vec<usize> = lanternfish_core::split_lines(content)
+            .map(|(_, l)| l.as_ptr() as usize - content.as_ptr() as usize)
             .collect();
-        let total = lines.len();
+        let total = starts.len();
+        starts.push(content.len());
         let join = |from: usize, to: usize| {
-            let mut b = Vec::new();
-            for l in lines.get(from..to).unwrap_or_default() {
-                b.extend_from_slice(l);
-                b.push(b'\n');
+            let bytes = match from < to {
+                true => &content[starts[from]..starts[to]],
+                false => &[][..],
+            };
+            Base64 {
+                bytes,
+                // Only the last line can lack its own.
+                newline: !bytes.is_empty() && bytes.last() != Some(&b'\n'),
             }
-            base64(&b)
         };
-        out.push(
-            g.lines
-                .iter()
-                .map(|(no, _)| {
-                    // `no` is 1-based; line `no` is `lines[no - 1]`.
-                    let i = (*no as usize).saturating_sub(1).min(total);
-                    (
-                        join(i.saturating_sub(n), i),
-                        join((i + 1).min(total), (i + 1 + n).min(total)),
-                    )
-                })
-                .collect(),
-        );
+        let mut of = Vec::with_capacity(g.lines.len());
+        for (no, _) in g.lines.iter() {
+            // `no` is 1-based; line `no` is `lines[no - 1]`.
+            let i = (no as usize).saturating_sub(1).min(total);
+            let w = (
+                join(i.saturating_sub(n), i),
+                join((i + 1).min(total), (i + 1 + n).min(total)),
+            );
+            match room.checked_sub(CONTEXT_BYTES + w.0.len() + w.1.len()) {
+                Some(left) => room = left,
+                None => return Ok(Err(Short::Room)),
+            }
+            of.push(w);
+        }
+        out.push(of);
     }
     Ok(Ok(out))
 }
@@ -620,21 +703,46 @@ fn render(
     // stop of its own is a 422 whatever the context). A deadline here is
     // a `budget` stop like any other: the reply is the 422, never lines
     // without their context.
-    let mut windows: Option<Windows> = None;
-    if shape.context > 0 && matches!(o.truncation, None | Some(Truncation::KLimit)) {
-        match context_windows(ctx, &o.groups, shape.context, cancel)? {
-            Ok(w) => windows = Some(w),
-            Err(Stop::Cancelled) => return Err(ToolError::new(ErrorCode::Cancelled)),
-            Err(Stop::Deadline) => {
-                o.complete = false;
-                o.truncation = Some(Truncation::Budget);
-                o.skipped.push(Skipped::new(
-                    "budget",
-                    SkipScope::default(),
-                    "NumContextLines",
-                    CONTEXT_BUDGET_HINT.to_string(),
-                ));
-            }
+    // So is a reply past the bytes one answer may hold.
+    // Cut for want of shared room: nothing is sent, and it may fit later.
+    if o.no_room {
+        return Err(crate::admission::no_room());
+    }
+    let mut windows: Option<Windows<'_>> = None;
+    // The reply is held beside the results until it is sent.
+    let mut size = 0;
+    if matches!(o.truncation, None | Some(Truncation::KLimit)) {
+        let most = ctx.budgets().held_bytes;
+        size = reply_bytes(ctx, &o.groups);
+        let room = most.checked_sub(size);
+        let short = match room {
+            None => Some(("Q", crate::core::HELD_HINT)),
+            Some(_) if shape.context == 0 => None,
+            Some(room) => match context_windows(ctx, &o.groups, shape.context, room, cancel)? {
+                Ok(w) => {
+                    let all = w.iter().flatten();
+                    size += all
+                        .map(|(a, b)| CONTEXT_BYTES + a.len() + b.len())
+                        .sum::<usize>();
+                    windows = Some(w);
+                    None
+                }
+                Err(Short::Stop(Stop::Cancelled)) => {
+                    return Err(ToolError::new(ErrorCode::Cancelled));
+                }
+                Err(Short::Stop(Stop::Deadline)) => Some(("NumContextLines", CONTEXT_BUDGET_HINT)),
+                Err(Short::Room) => Some(("NumContextLines", crate::core::HELD_HINT)),
+            },
+        };
+        if let Some((param, hint)) = short {
+            o.complete = false;
+            o.truncation = Some(Truncation::Budget);
+            o.skipped.push(Skipped::new(
+                "budget",
+                SkipScope::default(),
+                param,
+                hint.to_string(),
+            ));
         }
     }
     // A host-level `perm_stale` disclosure is a shortfall here too (as in
@@ -712,8 +820,10 @@ fn render(
                 error: None,
             },
             log_args,
+            taken: Taken::default(),
         });
     }
+    let mut taken = ctx.take_reply(size)?;
     let mut match_count = 0u64;
     let files: Vec<ZFile<'_>> = o
         .groups
@@ -733,18 +843,14 @@ fn render(
                     .iter()
                     .enumerate()
                     .map(|(li, (n, t))| {
-                        // The file's own bytes, which base64 can carry.
-                        let l = g.raw_line(*n).unwrap_or(t.as_bytes());
-                        let mut b = Vec::with_capacity(l.len() + 1);
-                        b.extend_from_slice(l);
-                        b.push(b'\n');
                         let (before, after) = match win.and_then(|w| w.get(li)) {
-                            Some((x, y)) => (Some(x.clone()), Some(y.clone())),
+                            Some((x, y)) => (Some(*x), Some(*y)),
                             None => (None, None),
                         };
                         ZLine {
-                            line: base64(&b),
-                            line_number: *n,
+                            // The file's own bytes, which base64 can carry.
+                            line: own_line(g, n, t),
+                            line_number: n,
                             before,
                             after,
                             file_name: false,
@@ -802,13 +908,20 @@ fn render(
         },
         lanternfish,
     };
-    match serde_json::to_vec(&reply) {
-        Ok(body) => Ok(ApiReply {
-            status: 200,
-            body,
-            outcome,
-            log_args,
-        }),
+    // At once: a buffer that grows would be held twice.
+    let mut body = Vec::with_capacity(size + 1024);
+    match serde_json::to_writer(&mut body, &reply) {
+        Ok(()) => {
+            // `size` was a little more than it takes.
+            taken.keep(body.len());
+            Ok(ApiReply {
+                status: 200,
+                body,
+                outcome,
+                log_args,
+                taken,
+            })
+        }
         Err(_) => Err(ToolError::internal()),
     }
 }

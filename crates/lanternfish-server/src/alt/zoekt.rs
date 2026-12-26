@@ -716,13 +716,11 @@ impl ZoektBackend {
                 if !prog.occ_passes(&f.repository, &f.file_name) {
                     continue;
                 }
-                let mut text = Vec::new();
-                let mut raw_lines = Vec::new();
+                let mut text = crate::core::LinesBuf::default();
                 for l in &lines {
                     match l.line.as_ref().map(LineText::bytes) {
                         Some(Some(bytes)) => {
-                            let n = l.line_number;
-                            text.push((n, line_text(n, bytes, &mut raw_lines)));
+                            text.push(l.line_number, without_newline(&bytes));
                         }
                         // Missing or malformed base64: not a well-formed
                         // reply; never a row with a silently missing line.
@@ -733,6 +731,10 @@ impl ZoektBackend {
                         _ => {}
                     }
                 }
+                let Some((text, raw_lines)) = text.finish() else {
+                    eprintln!("zoekt backend: a line number or a size out of range in reply");
+                    return Err(ToolError::internal());
+                };
                 found.groups.push(Group {
                     rf,
                     path: f.file_name.clone(),
@@ -1248,13 +1250,10 @@ pub fn placeholder_may_match(size: Option<u64>, min_len: usize) -> bool {
     size.is_none_or(|s| s >= min_len as u64)
 }
 
-/// A line's text: base64-decoded, the trailing `\n` dropped (`\r` kept,
-/// contracts §3), lossy UTF-8 (`crate::core::line_text`).
-fn line_text(n: u64, mut bytes: Vec<u8>, raw_lines: &mut crate::core::RawLines) -> String {
-    if bytes.last() == Some(&b'\n') {
-        bytes.pop();
-    }
-    crate::core::line_text(n, &bytes, raw_lines)
+/// A line as base64-decoded, the trailing `\n` dropped (`\r` kept,
+/// contracts §3).
+fn without_newline(bytes: &[u8]) -> &[u8] {
+    bytes.strip_suffix(b"\n").unwrap_or(bytes)
 }
 
 /// Standard padded base64, as Go's `encoding/json` writes `[]byte`.
@@ -1615,7 +1614,7 @@ mod tests {
         assert_eq!(base64_decode("aGVsbG8K").unwrap(), b"hello\n");
         assert_eq!(base64_decode("YQ==").unwrap(), b"a");
         assert!(base64_decode("a$==").is_none());
-        assert_eq!(line_text(1, b"x\r\n".to_vec(), &mut Vec::new()), "x\r");
+        assert_eq!(without_newline(b"x\r\n"), b"x\r");
         assert!(KeepLine(NOT_INDEXED_LINES_B64[2].into()).is_not_indexed());
     }
 

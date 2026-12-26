@@ -31,7 +31,7 @@
 //!   and from the generation's stored counts without one (absence audit
 //!   A4, R114 stage B). Exact answers list path-only entries as rows.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use memchr::memmem;
@@ -39,13 +39,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::admission::{CancelToken, Class};
 use crate::canon::{self, PathGlob};
-use crate::core::{Core, Ctx, PostMatch, PostVerify, RunOpts, Scope};
+use crate::core::{Core, Ctx, PostMatch, PostVerify, RunOpts, Scope, Shown};
 use crate::error::{ErrorCode, ToolError};
 use crate::meta::{Envelope, SkipScope, Skipped, Truncation, TruncationReason};
 use crate::principal::Principal;
 use crate::program::{CNode, Filter, FilterGroup, Program};
 use crate::search_code::{
-    Format, MAX_K, ScopeArg, check_lists, path_only_skips, stored_path_only_counts,
+    Format, MAX_K, ScopeArg, check_lists, cut_path, long_paths_skip, path_only_skips,
+    stored_path_only_counts,
 };
 use crate::trees::{ItemKind, ItemVerdict, TreeItem};
 use crate::visibility::RefHandle;
@@ -143,6 +144,9 @@ pub struct WhereRow {
     pub ref_name: String,
     /// Path.
     pub path: String,
+    /// `path` is longer than any path a call can name, and cut there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub path_cut: bool,
     /// The ref's pinned commit.
     pub indexed_commit: String,
     /// Snippet: the line on which an occurrence starts.
@@ -255,6 +259,7 @@ fn row_of(ctx: &Ctx, rf: &RefHandle, path: &str, m: WhereMode) -> WhereRow {
         repo: repo.to_string(),
         ref_name: name.to_string(),
         path: path.to_string(),
+        path_cut: false,
         indexed_commit: ctx.indexed_commit(rf).to_string(),
         line: None,
         kind: None,
@@ -263,6 +268,14 @@ fn row_of(ctx: &Ctx, rf: &RefHandle, path: &str, m: WhereMode) -> WhereRow {
         matched: None,
         of: None,
     }
+}
+
+/// The row of an exact occurrence.
+fn exact_row(ctx: &Ctx, rf: &RefHandle, i: &TreeItem) -> WhereRow {
+    let mut r = row_of(ctx, rf, &i.path, WhereMode::Exact);
+    r.kind = Some(i.kind.as_str());
+    r.searchable = Some(i.verdict == ItemVerdict::Searchable);
+    r
 }
 
 /// The scope's refs in canonical `(repo, ref)` order.
@@ -276,12 +289,46 @@ fn sorted_refs<'a>(ctx: &Ctx, scope: &'a Scope) -> Vec<&'a RefHandle> {
     v
 }
 
+/// The first rows of an answer, and the number of all. A blob can stand at
+/// very many paths, so rows that will not be shown are not held.
+struct Rows {
+    order: fn(&WhereRow, &WhereRow) -> std::cmp::Ordering,
+    /// Rows asked for.
+    k: usize,
+    first: Vec<WhereRow>,
+    count: u64,
+}
+
+impl Rows {
+    fn new(mode: WhereMode, k: usize) -> Self {
+        Rows {
+            order: match mode {
+                WhereMode::Near => |a, b| b.matched.cmp(&a.matched).then_with(|| canonical(a, b)),
+                WhereMode::Exact => canonical,
+            },
+            k,
+            first: Vec::new(),
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, r: WhereRow) {
+        self.count += 1;
+        self.first.push(r);
+        if self.first.len() >= 2 * self.k.max(512) {
+            self.keep();
+        }
+    }
+
+    fn keep(&mut self) {
+        self.first.sort_by(self.order);
+        self.first.truncate(self.k);
+    }
+}
+
 /// The outcome of a tree scan.
 #[derive(Debug, Default)]
 struct Scan {
-    rows: Vec<WhereRow>,
-    /// The ref and item of each row.
-    items: Vec<(RefHandle, TreeItem)>,
     skipped: Vec<Skipped>,
     /// The listing budget cut the scan.
     cut: bool,
@@ -292,7 +339,8 @@ struct Scan {
 }
 
 /// Exact matching by tree scan (design §17.3, steps 2 and 3): every entry
-/// of the scope's visible refs whose id is `id`, in canonical order.
+/// of the scope's visible refs whose id is `id`, given to `found` in
+/// canonical order.
 /// Listings are charged to the listing budget in entries, refs in
 /// canonical order; refs past it get a `budget` skip each. A ref of a repo
 /// whose ids have another length cannot hold `id` and is not listed.
@@ -302,6 +350,7 @@ fn exact_scan(
     id: &ExactId,
     path: Option<&PathGlob>,
     cancel: &CancelToken,
+    found: &mut dyn FnMut(&RefHandle, &TreeItem) -> Result<(), ToolError>,
 ) -> Result<Scan, ToolError> {
     let budget = ctx.budgets().listing_entries;
     let mut charged = 0u64;
@@ -319,16 +368,16 @@ fn exact_scan(
             if cancel.check().is_some() {
                 return Err(ToolError::new(ErrorCode::Cancelled));
             }
-            let tree = ctx.tree(rf)?;
+            let Some(tree) = ctx.listing(rf)? else {
+                out.short = true;
+                out.skipped.push(ctx.not_listed_skip(rf, "scope"));
+                continue;
+            };
             charged = charged.saturating_add(tree.items.len() as u64);
             if charged <= budget {
                 for i in &tree.items {
                     if id.matches(i) && path.is_none_or(|g| g.matches(&i.path)) {
-                        let mut r = row_of(ctx, rf, &i.path, WhereMode::Exact);
-                        r.kind = Some(i.kind.as_str());
-                        r.searchable = Some(i.verdict == ItemVerdict::Searchable);
-                        out.rows.push(r);
-                        out.items.push((*rf, i.clone()));
+                        found(rf, i)?;
                     }
                 }
                 // Matching entries that cannot be named are counted, never
@@ -465,13 +514,16 @@ pub fn near_threshold(f: usize) -> usize {
 /// Run the core over `scope` with one formula and a post-check. Batch
 /// class (exhaustive), so budget cuts are reported per `(repo, ref)`.
 /// Files at non-UTF-8 paths that the formula and the post-check match
-/// are counted as `non_utf8_path` shortfalls (R107).
+/// are counted as `non_utf8_path` shortfalls (R107). A file has at most
+/// its first `show` lines.
+#[allow(clippy::too_many_arguments)]
 fn run_post(
     ctx: &Ctx,
     scope: &Scope,
     atoms: Vec<lanternfish_core::Query>,
     path: Option<&PathGlob>,
     post: Arc<dyn PostVerify>,
+    show: usize,
     cancel: CancelToken,
 ) -> Result<Posted, ToolError> {
     let content = if atoms.len() == 1 {
@@ -490,6 +542,10 @@ fn run_post(
             k: None,
             class: Class::Batch,
             line_text: true,
+            shown: Some(Shown {
+                lines: show,
+                ..Shown::FIRST
+            }),
             cancel: cancel.clone(),
             per_repo_limit: None,
             post: Some(post.clone()),
@@ -551,9 +607,8 @@ fn resolve_file(ctx: &Ctx, t: &FileTarget) -> Result<(RefHandle, TreeItem), Tool
     let path = canon::path(&t.path)?;
     let repo = ctx.resolve_repo(&t.repo)?;
     let rf = ctx.resolve_ref(&repo, t.ref_name.as_deref().unwrap_or("HEAD"))?;
-    let tree = ctx.tree(&rf)?;
     let (rname, refname) = ctx.ref_name(&rf);
-    let item = tree.get(path).cloned().ok_or_else(|| {
+    let item = ctx.item(&rf, path)?.ok_or_else(|| {
         ToolError::new(ErrorCode::UnknownPath)
             .detail(format!("no file {path:?} at {rname}@{refname}"))
             .hint("glob or list_tree show the paths of this ref")
@@ -629,11 +684,7 @@ pub fn where_else(
     a: &WhereArgs,
     cancel: CancelToken,
 ) -> Result<Envelope<WhereOut>, ToolError> {
-    let mut env = where_else_metered(core, p, a, cancel, &mut Meter::default())?;
-    if let Target::Snippet(s) = &a.target {
-        env.query_note = crate::meta::query_note(s);
-    }
-    Ok(env)
+    where_else_metered(core, p, a, cancel, &mut Meter::default())
 }
 
 /// [`where_else`], adding what it read to `m`.
@@ -650,12 +701,17 @@ pub(crate) fn where_else_metered(
     let all = ["refs/**".to_string()];
     let scope = ctx.scope_where(repos, Some(a.refs.as_deref().unwrap_or(&all)), &|_| true)?;
     let mut skipped = scope.skipped.clone();
+    let note = match &a.target {
+        Target::Snippet(s) => crate::meta::query_note(s),
+        _ => None,
+    };
     let mut complete = true;
     let mut budget_cut = false;
     let mut echo_blob = None;
     let mut skipped_hint = None;
 
-    let mut rows: Vec<WhereRow> = match (&a.target, c.mode) {
+    let mut rows = Rows::new(c.mode, c.k);
+    match (&a.target, c.mode) {
         (Target::Snippet(_), _) => {
             let text = c.snippet.unwrap_or_default();
             // Any file holding the snippet holds its longest line.
@@ -668,6 +724,7 @@ pub(crate) fn where_else_metered(
                 Arc::new(SnippetCheck {
                     needle: text.as_bytes().to_vec(),
                 }),
+                c.k,
                 cancel,
             )?;
             m.verified_bytes = m.verified_bytes.saturating_add(o.stats.verified_bytes);
@@ -676,15 +733,16 @@ pub(crate) fn where_else_metered(
             skipped = o.skipped;
             skipped.extend(path_only);
             skipped_hint = hint;
-            let mut v = Vec::new();
+            // Groups are in canonical order, and so are the rows.
             for g in &o.groups {
-                for (n, _) in &g.lines {
+                let show = c.k.saturating_sub(rows.first.len());
+                for (n, _) in g.lines.iter().take(show) {
                     let mut r = row_of(&ctx, &g.rf, &g.path, WhereMode::Exact);
-                    r.line = Some(*n);
-                    v.push(r);
+                    r.line = Some(n);
+                    rows.first.push(r);
                 }
+                rows.count += g.match_count;
             }
-            v
         }
         (target, mode) => {
             let (id, near_content) = match target {
@@ -713,14 +771,7 @@ pub(crate) fn where_else_metered(
                                 NearTarget::Content(b) => Some(b),
                                 NearTarget::NotVisible => {
                                     return Ok(envelope(
-                                        &ctx,
-                                        c.mode,
-                                        None,
-                                        true,
-                                        None,
-                                        skipped,
-                                        Vec::new(),
-                                        c.k,
+                                        &ctx, c.mode, None, true, None, skipped, rows, note,
                                     ));
                                 }
                                 NearTarget::Cut => {
@@ -731,8 +782,8 @@ pub(crate) fn where_else_metered(
                                         false,
                                         Some(Truncation::Budget),
                                         skipped,
-                                        Vec::new(),
-                                        c.k,
+                                        rows,
+                                        note,
                                     ));
                                 }
                             }
@@ -741,13 +792,21 @@ pub(crate) fn where_else_metered(
                     (id, content)
                 }
             };
-            let scan = exact_scan(&ctx, &scope, &id, c.path.as_ref(), &cancel)?;
-            m.listed = m.listed.saturating_add(scan.charged);
-            complete &= !scan.cut && !scan.short;
-            budget_cut |= scan.cut;
-            skipped.extend(scan.skipped);
+            let mut listed = |scan: Scan, skipped: &mut Vec<Skipped>| {
+                m.listed = m.listed.saturating_add(scan.charged);
+                complete &= !scan.cut && !scan.short;
+                budget_cut |= scan.cut;
+                skipped.extend(scan.skipped);
+            };
             match near_content {
-                None => scan.rows,
+                None => {
+                    let scan =
+                        exact_scan(&ctx, &scope, &id, c.path.as_ref(), &cancel, &mut |rf, i| {
+                            rows.push(exact_row(&ctx, rf, i));
+                            Ok(())
+                        })?;
+                    listed(scan, &mut skipped);
+                }
                 Some(content) => {
                     let fps = near_fingerprints(&content);
                     if fps.len() < NEAR_MIN_FINGERPRINTS {
@@ -775,8 +834,37 @@ pub(crate) fn where_else_metered(
                         atoms,
                         c.path.as_ref(),
                         Arc::new(check),
-                        cancel,
+                        1,
+                        cancel.clone(),
                     )?;
+                    // The groups are in the scan's order, by names.
+                    let at = |rf: &RefHandle, path: &str| {
+                        let (repo, name) = ctx.ref_name(rf);
+                        let want = (repo.as_bytes(), name.as_bytes(), path.as_bytes());
+                        o.groups.binary_search_by(|g| {
+                            let (repo, name) = ctx.ref_name(&g.rf);
+                            (repo.as_bytes(), name.as_bytes(), g.path.as_bytes()).cmp(&want)
+                        })
+                    };
+                    // The groups that are exact occurrences too.
+                    let mut exact: HashMap<usize, (&'static str, bool)> = HashMap::new();
+                    let scan =
+                        exact_scan(&ctx, &scope, &id, c.path.as_ref(), &cancel, &mut |rf, i| {
+                            if let Ok(gi) = at(rf, &i.path) {
+                                let searchable = i.verdict == ItemVerdict::Searchable;
+                                exact.insert(gi, (i.kind.as_str(), searchable));
+                                return Ok(());
+                            }
+                            // Exact occurrences the content search cannot
+                            // see (path-only, e.g. a symlink with the same
+                            // bytes) hold every fingerprint.
+                            let mut r = exact_row(&ctx, rf, i);
+                            r.matched = Some(of);
+                            r.of = Some(of);
+                            rows.push(r);
+                            Ok(())
+                        })?;
+                    listed(scan, &mut skipped);
                     m.verified_bytes = m.verified_bytes.saturating_add(o.stats.verified_bytes);
                     complete &= o.complete;
                     budget_cut |= o.truncation == Some(Truncation::Budget);
@@ -788,51 +876,34 @@ pub(crate) fn where_else_metered(
                     skipped.extend(o.skipped.into_iter().filter(|s| s.reason == "budget"));
                     skipped.extend(path_only);
                     skipped_hint = hint;
-                    let exact: BTreeMap<(String, String, String), WhereRow> = scan
-                        .rows
-                        .into_iter()
-                        .map(|r| ((r.repo.clone(), r.ref_name.clone(), r.path.clone()), r))
-                        .collect();
-                    let mut v = Vec::new();
-                    let mut seen = BTreeSet::new();
-                    for g in &o.groups {
-                        let mut r = row_of(&ctx, &g.rf, &g.path, WhereMode::Near);
-                        let key = (r.repo.clone(), r.ref_name.clone(), r.path.clone());
-                        if let Some(e) = exact.get(&key) {
-                            r = e.clone();
-                        }
+                    for (gi, g) in o.groups.iter().enumerate() {
+                        let mut r = match exact.get(&gi) {
+                            None => row_of(&ctx, &g.rf, &g.path, WhereMode::Near),
+                            Some((kind, searchable)) => {
+                                let mut r = row_of(&ctx, &g.rf, &g.path, WhereMode::Exact);
+                                r.kind = Some(kind);
+                                r.searchable = Some(*searchable);
+                                r
+                            }
+                        };
                         r.matched = Some(g.score);
                         r.of = Some(of);
-                        seen.insert(key);
-                        v.push(r);
+                        rows.push(r);
                     }
-                    // Exact occurrences the content search cannot see
-                    // (path-only, e.g. a symlink with the same bytes) hold
-                    // every fingerprint.
-                    for (key, mut r) in exact {
-                        if !seen.contains(&key) {
-                            r.matched = Some(of);
-                            r.of = Some(of);
-                            v.push(r);
-                        }
-                    }
-                    v
                 }
             }
         }
-    };
-    if c.mode == WhereMode::Near {
-        rows.sort_by(|a, b| b.matched.cmp(&a.matched).then_with(|| canonical(a, b)));
-    } else {
-        rows.sort_by(canonical);
     }
     let truncation = budget_cut.then_some(Truncation::Budget);
     let mut env = envelope(
-        &ctx, c.mode, echo_blob, complete, truncation, skipped, rows, c.k,
+        &ctx, c.mode, echo_blob, complete, truncation, skipped, rows, note,
     );
     env.skipped_hint = skipped_hint;
     Ok(env)
 }
+
+/// Places at which a near blob target is read before giving up.
+const NEAR_TARGET_READS: usize = 256;
 
 enum NearTarget {
     Content(Vec<u8>),
@@ -853,20 +924,44 @@ fn near_target(
     m: &mut Meter,
 ) -> Result<NearTarget, ToolError> {
     let everywhere = ctx.all_refs_scope(None);
-    let scan = exact_scan(ctx, &everywhere, id, None, cancel)?;
-    m.listed = m.listed.saturating_add(scan.charged);
-    let mut order: Vec<usize> = (0..scan.rows.len()).collect();
-    order.sort_by(|&a, &b| canonical(&scan.rows[a], &scan.rows[b]));
-    let mut first_err = None;
-    for i in order {
-        let (rf, item) = &scan.items[i];
+    let mut content = None;
+    let mut first_err: Option<ToolError> = None;
+    // What cannot be read: the same blob is as unreadable at its other
+    // paths, unless the content rules look at the path.
+    let mut unreadable = HashSet::new();
+    let mut reads = 0usize;
+    let scan = exact_scan(ctx, &everywhere, id, None, cancel, &mut |rf, item| {
+        let like = (ctx.repo_of(rf), item.kind.as_str(), item.verdict.reason());
+        if content.is_some() || unreadable.contains(&like) || reads > NEAR_TARGET_READS {
+            return Ok(());
+        }
+        reads += 1;
         match ctx.file_content(rf, item) {
-            Ok(content) => return Ok(NearTarget::Content(content)),
+            Ok(c) => content = Some(c),
             Err(e) if matches!(e.code, ErrorCode::NotText | ErrorCode::NotAFile) => {
+                if item.verdict.reason() != Some("unclassified") {
+                    unreadable.insert(like);
+                }
                 first_err.get_or_insert(e);
             }
             Err(e) => return Err(e),
         }
+        Ok(())
+    })?;
+    m.listed = m.listed.saturating_add(scan.charged);
+    if let Some(c) = content {
+        return Ok(NearTarget::Content(c));
+    }
+    if reads > NEAR_TARGET_READS {
+        skipped.push(Skipped::new(
+            "budget",
+            SkipScope::default(),
+            "target",
+            "the target was not text at the first places it was read; name it as a file \
+             (repo, ref, path)"
+                .to_string(),
+        ));
+        return Ok(NearTarget::Cut);
     }
     if scan.cut {
         // A cut scan that found no readable occurrence cannot tell.
@@ -887,21 +982,24 @@ fn envelope(
     blob: Option<String>,
     mut complete: bool,
     mut truncation: Option<Truncation>,
-    skipped: Vec<Skipped>,
-    mut rows: Vec<WhereRow>,
-    k: usize,
+    mut skipped: Vec<Skipped>,
+    mut rows: Rows,
+    query_note: Option<&'static str>,
 ) -> Envelope<WhereOut> {
-    let occurrence_count = rows.len() as u64;
-    let k_cut = rows.len() > k;
+    rows.keep();
+    let occurrence_count = rows.count;
+    let mut rows = rows.first;
+    let k_cut = occurrence_count > rows.len() as u64;
     if k_cut {
-        rows.truncate(k);
         complete = false;
         truncation.get_or_insert(Truncation::KLimit);
     }
     let b = ctx.budgets();
-    let mut used = 0usize;
+    let mut used = crate::meta::note_bytes(query_note);
     let mut keep = rows.len();
-    for (n, r) in rows.iter().enumerate() {
+    for (n, r) in rows.iter_mut().enumerate() {
+        // Only now: until here the whole path is part of a row's key.
+        (r.path, r.path_cut) = cut_path(&r.path);
         used += serde_json::to_vec(r).map_or(0, |v| v.len()) + 1;
         if used > b.response_bytes {
             keep = n;
@@ -915,6 +1013,14 @@ fn envelope(
         if matches!(truncation, None | Some(Truncation::KLimit)) {
             truncation = Some(Truncation::Cap);
         }
+    }
+    for r in rows.iter().filter(|r| r.path_cut) {
+        let at = SkipScope {
+            repo: Some(r.repo.clone()),
+            ref_name: Some(r.ref_name.clone()),
+        };
+        skipped.push(long_paths_skip(at, 1));
+        complete = false;
     }
     let hint = truncation.map(|t| match t {
         Truncation::KLimit => "more occurrences: raise k, or narrow scope or refs",
@@ -945,6 +1051,7 @@ fn envelope(
     );
     // R121: no occurrence anywhere in scope is an absence answer.
     env.absence(occurrence_count == 0);
+    env.query_note = query_note;
     env
 }
 

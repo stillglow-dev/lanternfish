@@ -553,6 +553,582 @@ fn isolated_repos_never_stop_the_others() {
     dd.manifest.validate().unwrap();
 }
 
+/// A tip git cannot list within its limits isolates its own repository:
+/// held at the served entry, or withheld when it never had one. The others
+/// keep being indexed, and the repository comes back with its next tip.
+#[test]
+fn a_tip_too_large_to_list_stops_no_other_repo() {
+    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = d.path();
+    let [a, b, c] = ["a", "b", "c"].map(|n| Remote::init(&root.join(format!("remotes/{n}.git"))));
+    let [ua, ub, uc] = [&a, &b, &c].map(|r| format!("file://{}", r.dir.display()));
+    let mut fx = Fx::new(
+        root,
+        &[("a", &ua, None), ("b", &ub, None), ("c", &uc, None)],
+    );
+    let a1 = a.commit(None, &[("x.txt", "lft_a_1")]);
+    a.set_ref("refs/heads/main", &a1);
+    let b1 = b.commit(None, &[("x.txt", "lft_b_1")]);
+    b.set_ref("refs/heads/main", &b1);
+    // c's first tip already is too large.
+    c.set_ref("refs/heads/main", &c.commit_too_large_to_list(None));
+    fx.sync();
+    fx.index();
+    let iso = |fx: &Fx| -> Vec<(String, &'static str, bool)> {
+        fx.ix
+            .last_isolated
+            .iter()
+            .map(|i| (i.repo_id.clone(), i.cause.as_str(), i.held))
+            .collect()
+    };
+    let withheld_c = ("plain/c".to_string(), "git_limit", false);
+    assert_eq!(iso(&fx), std::slice::from_ref(&withheld_c));
+    let served = fx.served();
+    assert!(served.repo("plain/c").is_none());
+    assert!(served.repo("plain/a").is_some() && served.repo("plain/b").is_some());
+
+    // b's next tip is: b stays at b1 while a moves on.
+    let a2 = a.commit(Some(&a1), &[("x.txt", "lft_a_2")]);
+    a.set_ref("refs/heads/main", &a2);
+    let big = b.commit_too_large_to_list(Some(&b1));
+    b.set_ref("refs/heads/main", &big);
+    fx.sync();
+    fx.index();
+    let held_b = ("plain/b".to_string(), "git_limit", true);
+    assert_eq!(iso(&fx), [held_b, withheld_c.clone()]);
+    let served = fx.served();
+    assert_eq!(served.repo("plain/a").unwrap().refs[0].commit, a2);
+    assert_eq!(served.repo("plain/b").unwrap().refs[0].commit, b1);
+
+    let b3 = b.commit(Some(&big), &[("x.txt", "lft_b_3")]);
+    b.set_ref("refs/heads/main", &b3);
+    fx.sync();
+    fx.index();
+    assert_eq!(iso(&fx), [withheld_c]);
+    assert_eq!(fx.served().repo("plain/b").unwrap().refs[0].commit, b3);
+}
+
+fn isolated(fx: &Fx) -> Vec<(&str, &'static str, bool)> {
+    let i = fx.ix.last_isolated.iter();
+    i.map(|i| (i.repo_id.as_str(), i.cause.as_str(), i.held))
+        .collect()
+}
+
+fn commit_of<'a>(m: &'a Manifest, repo: &str) -> &'a str {
+    &m.repo(repo).unwrap().refs[0].commit
+}
+
+/// `n` files, each of its own content.
+fn files(n: usize, word: &str) -> Vec<(String, String)> {
+    (0..n)
+        .map(|i| (format!("{word}{i:03}"), format!("{word} {i}\n")))
+        .collect()
+}
+
+fn commit_files(r: &Remote, parent: Option<&str>, files: &[(String, String)]) -> String {
+    let f: Vec<(&str, &str)> = files.iter().map(|(n, b)| (&**n, &**b)).collect();
+    r.commit(parent, &f)
+}
+
+/// Two repositories, `a` and `b`, with a first commit each.
+fn two(root: &Path) -> (Fx, [Remote; 2], [String; 2]) {
+    let r = ["a", "b"].map(|n| Remote::init(&root.join(format!("remotes/{n}.git"))));
+    let [ua, ub] = [&r[0], &r[1]].map(|r| format!("file://{}", r.dir.display()));
+    let fx = Fx::new(root, &[("a", &ua, None), ("b", &ub, None)]);
+    let first = [0, 1].map(|i| {
+        let c = commit_files(&r[i], None, &files(5, "first"));
+        r[i].set_ref("refs/heads/main", &c);
+        c
+    });
+    (fx, r, first)
+}
+
+/// Refs that are each small enough and together too much isolate their
+/// repository, at every start of the daemon again, and stop no other.
+#[test]
+fn refs_too_large_together_stop_no_other_repo() {
+    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (mut fx, [a, b], [a1, b1]) = two(d.path());
+    fx.ix.cfg.limits.repo.paths = 40;
+    fx.sync();
+    fx.index();
+    assert_eq!(isolated(&fx), []);
+
+    for i in 0..3 {
+        let c = commit_files(&b, None, &files(20, &format!("b{i}_")));
+        b.set_ref(&format!("refs/heads/more{i}"), &c);
+    }
+    let a2 = commit_files(&a, Some(&a1), &files(6, "second"));
+    a.set_ref("refs/heads/main", &a2);
+    fx.sync();
+    fx.index();
+    assert_eq!(isolated(&fx), [("plain/b", "git_limit", true)]);
+    let served = fx.served();
+    assert_eq!(commit_of(&served, "plain/a"), a2);
+    assert_eq!(served.repo("plain/b").unwrap().refs.len(), 1);
+    assert_eq!(commit_of(&served, "plain/b"), b1);
+
+    let limits = fx.ix.cfg.limits;
+    fx.ix = Indexer::with_free_space(icfg(&fx.cfg), Box::new(|_| Some(u64::MAX)));
+    fx.ix.cfg.limits = limits;
+    let a3 = commit_files(&a, Some(&a2), &files(7, "third"));
+    a.set_ref("refs/heads/main", &a3);
+    fx.sync();
+    fx.index();
+    assert_eq!(isolated(&fx), [("plain/b", "git_limit", true)]);
+    assert_eq!(commit_of(&fx.served(), "plain/a"), a3);
+}
+
+/// Changes an overlay has no room for wait for a full build, held at what
+/// is served, while others move on; when one is due they are in it.
+#[test]
+fn changes_too_large_for_an_overlay_get_a_new_base() {
+    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (mut fx, [a, b], [a1, b1]) = two(d.path());
+    fx.ix.cfg.limits.overlay_repo.entries = 30;
+    fx.sync();
+    fx.index();
+    let b2 = commit_files(&b, Some(&b1), &files(40, "second"));
+    b.set_ref("refs/heads/main", &b2);
+    let a2 = commit_files(&a, Some(&a1), &files(6, "second"));
+    a.set_ref("refs/heads/main", &a2);
+    fx.sync();
+    fx.index();
+    assert_eq!(isolated(&fx), [("plain/b", "waits_for_rebuild", true)]);
+    let served = fx.served();
+    assert_eq!(commit_of(&served, "plain/a"), a2);
+    assert_eq!(commit_of(&served, "plain/b"), b1);
+
+    // Due, and asked for again by another push.
+    fx.ix.cfg.compact.min_interval = Duration::ZERO;
+    let b3 = commit_files(&b, Some(&b2), &files(41, "third"));
+    b.set_ref("refs/heads/main", &b3);
+    fx.sync();
+    let r = fx.index();
+    assert!(
+        matches!(
+            r,
+            RunOutcome::Published {
+                kind: RunKind::Compacted(CompactReason::OverlayFull),
+                held: 0,
+                withheld: 0,
+                ..
+            }
+        ),
+        "{r:?}"
+    );
+    assert_eq!(commit_of(&fx.served(), "plain/b"), b3);
+    assert_converged(&mut fx, &d.path().join("fresh"), 0);
+}
+
+/// End the test when one run makes more than `most` attempts to write.
+fn bound_attempts(fx: &mut Fx, most: usize) {
+    let n = std::sync::atomic::AtomicUsize::new(0);
+    fx.ix.on_phase = Some(Box::new(move |_| {
+        let n = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(n < most, "attempt {n} of one run");
+    }));
+}
+
+/// What is served can be over the bounds of an overlay: they are lower
+/// than when it was written, or it was written without any. That stops no
+/// other repository, and drops nothing.
+#[test]
+fn a_served_overlay_over_the_bounds_stops_no_other_repo() {
+    for whole in [false, true] {
+        let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let (mut fx, [a, b], [a1, b1]) = two(d.path());
+        fx.sync();
+        fx.index();
+        let a2 = commit_files(&a, Some(&a1), &files(40, "second"));
+        a.set_ref("refs/heads/main", &a2);
+        fx.sync();
+        fx.index();
+        fx.ix.cfg.limits.overlay_repo.entries = 30;
+        if whole {
+            fx.ix.cfg.limits.overlay.entries = 30;
+        }
+        bound_attempts(&mut fx, 20);
+        let b2 = commit_files(&b, Some(&b1), &files(6, "second"));
+        b.set_ref("refs/heads/main", &b2);
+        fx.sync();
+        fx.index();
+        assert_eq!(isolated(&fx), []);
+        let served = fx.served();
+        assert_eq!(commit_of(&served, "plain/a"), a2);
+        assert_eq!(commit_of(&served, "plain/b"), b2);
+        assert_converged(&mut fx, &d.path().join("fresh"), 0);
+
+        // A change of its own waits for a full build; b's do not.
+        bound_attempts(&mut fx, 20);
+        let a3 = commit_files(&a, Some(&a2), &files(41, "third"));
+        a.set_ref("refs/heads/main", &a3);
+        let b3 = commit_files(&b, Some(&b2), &files(7, "third"));
+        b.set_ref("refs/heads/main", &b3);
+        fx.sync();
+        fx.index();
+        assert_eq!(isolated(&fx), [("plain/a", "waits_for_rebuild", true)]);
+        let served = fx.served();
+        assert_eq!(commit_of(&served, "plain/a"), a2);
+        assert_eq!(commit_of(&served, "plain/b"), b3);
+    }
+}
+
+/// Any pushes to many repositories, of sizes around every bound, with
+/// restarts, little disk space and full builds that are due or not: a run
+/// ends after few attempts, and each repository is either served as it is
+/// on its host or named with a cause that is true, at what was served.
+#[test]
+fn runs_end_and_say_what_they_left_out_whatever_is_pushed() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const REPOS: usize = 6;
+    const PATHS: usize = 40;
+    const LISTING: usize = 35;
+    let sizes = [1, 2, 9, 10, 11, 19, 20, 21, 29, 30, 31, 34, 35, 36, 40, 41];
+    let mut saw = BTreeSet::new();
+    for seed in 0..3 {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+        let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let root = d.path();
+        let names: Vec<String> = (0..REPOS).map(|i| format!("r{i}")).collect();
+        let remotes: Vec<Remote> = names
+            .iter()
+            .map(|n| Remote::init(&root.join(format!("remotes/{n}.git"))))
+            .collect();
+        let urls: Vec<String> = remotes
+            .iter()
+            .map(|r| format!("file://{}", r.dir.display()))
+            .collect();
+        let repos: Vec<_> = names
+            .iter()
+            .zip(&urls)
+            .map(|(n, u)| (n.as_str(), u.as_str(), None))
+            .collect();
+        let mut fx = Fx::new(root, &repos);
+        let free = Arc::new(AtomicU64::new(u64::MAX));
+        let start = |cfg: &Config| {
+            let f = Arc::clone(&free);
+            let get = move |_: &Path| Some(f.load(Ordering::Relaxed));
+            Indexer::with_free_space(icfg(cfg), Box::new(get))
+        };
+        fx.ix = start(&fx.cfg);
+        // Ref names to their files, as `(word, number)`.
+        let mut tips: Vec<std::collections::BTreeMap<&str, (&str, usize)>> =
+            vec![Default::default(); REPOS];
+        // Whether a wait for a full build can have begun in this process.
+        let mut waited = false;
+        for step in 0..14 {
+            for i in 0..REPOS {
+                if step > 0 && rng.random_bool(0.6) {
+                    continue;
+                }
+                let name = match step {
+                    0 => "refs/heads/main",
+                    _ => ["refs/heads/main", "refs/heads/x"][rng.random_range(0..2)],
+                };
+                let word = ["one", "two"][rng.random_range(0..2)];
+                let n = sizes[rng.random_range(0..sizes.len())];
+                let c = commit_files(&remotes[i], None, &files(n, word));
+                remotes[i].set_ref(name, &c);
+                tips[i].insert(name, (word, n));
+            }
+            if rng.random_bool(0.3) {
+                fx.ix = start(&fx.cfg);
+                waited = false;
+                saw.insert("restart".to_owned());
+            }
+            // The first generations are from before there were bounds.
+            if step >= 2 {
+                let l = &mut fx.ix.cfg.limits;
+                l.repo.paths = PATHS as u64;
+                l.repo.listing_entries = LISTING as u64;
+                l.overlay_repo.entries = 30;
+                l.overlay.entries = 60;
+                l.overlay_repo.path_bytes = 6 * 29;
+                l.overlay.path_bytes = 6 * 58;
+            }
+            let due = rng.random_bool(0.5);
+            fx.ix.cfg.compact.min_interval = Duration::from_secs(if due { 0 } else { 3600 });
+            let room = rng.random_bool(0.7);
+            free.store(if room { u64::MAX } else { 1 }, Ordering::Relaxed);
+            waited |= !(due && room);
+            fx.sync();
+            let dir = fx.index_dir();
+            let before = (step > 0).then(|| fx.served());
+            bound_attempts(&mut fx, 8 * REPOS + 2);
+            fx.index();
+            let at = format!("seed {seed} step {step}");
+            assert!(dir.join("CURRENT").exists(), "{at}");
+            let served = fx.served();
+            for i in 0..REPOS {
+                let id = format!("plain/{}", names[i]);
+                let now = served.repo(&id);
+                let out = isolated(&fx).into_iter().find(|x| x.0 == id);
+                let Some((_, cause, held)) = out else {
+                    let now = now.unwrap_or_else(|| panic!("{at}: {id} is gone unsaid"));
+                    let now: std::collections::BTreeMap<_, _> =
+                        now.refs.iter().map(|r| (&r.name, &r.commit)).collect();
+                    let host = remotes[i].refs();
+                    assert_eq!(now, host.iter().collect(), "{at}: {id} is old unsaid");
+                    continue;
+                };
+                saw.insert(format!("{cause} {held}"));
+                let was = before.as_ref().and_then(|m| m.repo(&id));
+                assert_eq!(now.is_some(), held, "{at}: {id}");
+                if held {
+                    assert_eq!(now, was, "{at}: {id}");
+                }
+                match cause {
+                    "git_limit" => {
+                        let mut words = std::collections::BTreeMap::new();
+                        for (word, n) in tips[i].values() {
+                            let most: &mut usize = words.entry(word).or_default();
+                            *most = (*most).max(*n);
+                        }
+                        let paths: usize = words.values().sum();
+                        let list = tips[i].values().map(|t| t.1).max().unwrap();
+                        assert!(paths > PATHS || list > LISTING, "{at}: {id} fits");
+                    }
+                    "waits_for_rebuild" => {
+                        assert!(waited, "{at}: {id} waits for nothing");
+                        assert!(held || was.is_none(), "{at}: {id} dropped to wait");
+                    }
+                    other => panic!("{at}: {id}: {other}"),
+                }
+            }
+            let snap = lanternfish_index::Snapshot::open(&dir, None).unwrap();
+            assert_eq!(snap.occurrences().unwrap(), walk(&served), "{at}");
+        }
+        // Nothing of this lasts once there is room.
+        fx.ix = Indexer::with_free_space(icfg(&fx.cfg), Box::new(|_| Some(u64::MAX)));
+        fx.index();
+        assert_eq!(isolated(&fx), []);
+        assert_converged(&mut fx, &root.join("fresh"), 0);
+    }
+    let want = [
+        "git_limit false",
+        "git_limit true",
+        "restart",
+        "waits_for_rebuild true",
+    ];
+    assert!(want.iter().all(|w| saw.contains(*w)), "{saw:?}");
+}
+
+/// A full build is taken to need this long for the repository `id`.
+fn build_takes(id: &str, t: Duration) {
+    let mut all = lanternfish_index::limits::TEST_BUILD_TIME.lock().unwrap();
+    all.insert(id.to_owned(), t);
+}
+
+/// The attempts of the runs since: `"build"`, `"update"`, ...
+fn attempts(fx: &mut Fx) -> std::sync::Arc<std::sync::Mutex<Vec<&'static str>>> {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let to = std::sync::Arc::clone(&seen);
+    fx.ix.on_phase = Some(Box::new(move |p| to.lock().unwrap().push(p)));
+    seen
+}
+
+/// A repository a full build takes too long for is left out of it and said;
+/// the others are built, and no later run tries it again soon, whatever is
+/// pushed to it.
+#[test]
+fn a_repo_that_takes_too_long_is_built_without() {
+    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (mut fx, [a, b], [a1, b1]) = two(d.path());
+    build_takes("plain/b", Duration::from_secs(15 * 60));
+    let seen = attempts(&mut fx);
+    fx.sync();
+    fx.index();
+    let without = [("plain/b", "build_time", false)];
+    assert_eq!(isolated(&fx), without);
+    assert_eq!(commit_of(&fx.served(), "plain/a"), a1);
+    assert!(fx.served().repo("plain/b").is_none());
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), ["build"; 2]);
+
+    let a2 = commit_files(&a, Some(&a1), &files(6, "second"));
+    a.set_ref("refs/heads/main", &a2);
+    let b2 = commit_files(&b, Some(&b1), &files(6, "second"));
+    b.set_ref("refs/heads/main", &b2);
+    fx.sync();
+    fx.index();
+    assert_eq!(isolated(&fx), without);
+    assert_eq!(commit_of(&fx.served(), "plain/a"), a2);
+    assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), ["update"]);
+
+    // After a restart it is tried again, and is there if it is fast now.
+    build_takes("plain/b", Duration::ZERO);
+    fx.ix = Indexer::with_free_space(icfg(&fx.cfg), Box::new(|_| Some(u64::MAX)));
+    fx.index();
+    assert_eq!(isolated(&fx), []);
+    assert_eq!(commit_of(&fx.served(), "plain/b"), b2);
+}
+
+/// What is served of such a repository stays while no full build has to
+/// run: its own change waits, and a compaction is put off, longer each
+/// time. Updates go on for all, it included.
+#[test]
+fn a_served_repo_that_takes_too_long_stays() {
+    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (mut fx, [a, b], [mut a1, mut b1]) = two(d.path());
+    fx.sync();
+    fx.index();
+    build_takes("plain/b", Duration::from_secs(15 * 60));
+    let seen = attempts(&mut fx);
+    fx.ix.cfg.compact.min_interval = Duration::ZERO;
+    let mut push = |fx: &mut Fx, n: usize, word: &str| {
+        for (r, tip) in [(&a, &mut a1), (&b, &mut b1)] {
+            *tip = commit_files(r, Some(tip), &files(n, word));
+            r.set_ref("refs/heads/main", tip);
+        }
+        fx.sync();
+        fx.index();
+        let phases = std::mem::take(&mut *seen.lock().unwrap());
+        (a1.clone(), b1.clone(), phases)
+    };
+    for (i, word) in ["second", "third"].into_iter().enumerate() {
+        let (a, b, phases) = push(&mut fx, 6, word);
+        let want: &[_] = if i == 0 {
+            &["update", "compact"]
+        } else {
+            &["update"]
+        };
+        assert_eq!(phases, want);
+        assert_eq!(isolated(&fx), []);
+        assert_eq!(fx.ix.compactions_over_limit(), 1);
+        let served = fx.served();
+        assert_eq!(commit_of(&served, "plain/a"), a);
+        assert_eq!(commit_of(&served, "plain/b"), b);
+    }
+    // Known to be slow: its change is not worth a full build without it.
+    let was = fx.served();
+    fx.ix.cfg.limits.overlay_repo.entries = 30;
+    b_only(&mut fx, &b, 40);
+    assert_eq!(*seen.lock().unwrap(), ["update"]);
+    assert_eq!(isolated(&fx), [("plain/b", "waits_for_rebuild", true)]);
+    assert_eq!(fx.served().repo("plain/b"), was.repo("plain/b"));
+
+    // Not known yet: tried once, and then as before.
+    fx.ix = Indexer::with_free_space(icfg(&fx.cfg), Box::new(|_| Some(u64::MAX)));
+    fx.ix.cfg.compact.min_interval = Duration::ZERO;
+    fx.ix.cfg.limits.overlay_repo.entries = 30;
+    let seen = attempts(&mut fx);
+    b_only(&mut fx, &b, 41);
+    assert_eq!(*seen.lock().unwrap(), ["update", "rebuild"]);
+    assert_eq!(isolated(&fx), [("plain/b", "build_time", true)]);
+    assert_eq!(fx.served().repo("plain/b"), was.repo("plain/b"));
+    assert_eq!(fx.served().repo("plain/a"), was.repo("plain/a"));
+
+    // No compaction was tried, so none is waiting; it would read b again.
+    assert_eq!(fx.ix.compactions_over_limit(), 0);
+    seen.lock().unwrap().clear();
+    let a4 = commit_files(&a, Some(&a1), &files(6, "fourth"));
+    a.set_ref("refs/heads/main", &a4);
+    fx.sync();
+    fx.index();
+    assert!(seen.lock().unwrap().iter().all(|p| *p == "update"));
+    assert_eq!(commit_of(&fx.served(), "plain/a"), a4);
+}
+
+/// Push `n` new files to `r` and index.
+fn b_only(fx: &mut Fx, r: &Remote, n: usize) {
+    let c = commit_files(r, None, &files(n, "large"));
+    r.set_ref("refs/heads/main", &c);
+    fx.sync();
+    fx.index();
+}
+
+/// A repository that was indexed and that a later full build refuses stays
+/// served as it is while updates do; only a full build that has to run
+/// leaves it out, and says so.
+#[test]
+fn a_repo_refused_later_is_served_until_a_full_build_must_run() {
+    let d = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (mut fx, [a, b], [a1, _]) = two(d.path());
+    let b2 = commit_files(&b, None, &files(50, "large"));
+    b.set_ref("refs/heads/main", &b2);
+    fx.sync();
+    fx.index();
+    fx.ix.cfg.limits.repo.paths = 40;
+    fx.ix.cfg.compact.min_interval = Duration::ZERO;
+    // An update large enough for a compaction, which cannot read b.
+    let a2 = commit_files(&a, Some(&a1), &files(30, "second"));
+    a.set_ref("refs/heads/main", &a2);
+    fx.sync();
+    let r = fx.index();
+    let updated = |r: &RunOutcome| {
+        matches!(
+            r,
+            RunOutcome::Published {
+                kind: RunKind::Updated,
+                withheld: 0,
+                ..
+            }
+        )
+    };
+    assert!(updated(&r), "{r:?}");
+    let both = |fx: &Fx, a: &str| {
+        let served = fx.served();
+        assert_eq!(commit_of(&served, "plain/a"), a);
+        assert_eq!(commit_of(&served, "plain/b"), b2);
+        let snap = lanternfish_index::Snapshot::open(&fx.index_dir(), None).unwrap();
+        assert_eq!(snap.occurrences().unwrap(), walk(&served));
+    };
+    both(&fx, &a2);
+
+    // The compaction is not tried again at the next push.
+    assert_eq!(fx.ix.compactions_over_limit(), 1);
+    let seen = attempts(&mut fx);
+    let a2 = commit_files(&a, Some(&a2), &files(30, "next"));
+    a.set_ref("refs/heads/main", &a2);
+    fx.sync();
+    let r = fx.index();
+    assert!(updated(&r), "{r:?}");
+    assert_eq!(*seen.lock().unwrap(), ["update"]);
+    both(&fx, &a2);
+
+    // A new tip of its own that is too large too: held at b2.
+    let b3 = commit_files(&b, Some(&b2), &files(51, "larger"));
+    b.set_ref("refs/heads/main", &b3);
+    let a3 = commit_files(&a, Some(&a2), &files(31, "third"));
+    a.set_ref("refs/heads/main", &a3);
+    fx.sync();
+    fx.index();
+    assert_eq!(isolated(&fx), [("plain/b", "git_limit", true)]);
+    both(&fx, &a3);
+
+    // An overlay with no room for a's next change: a full build, without b.
+    fx.ix.cfg.limits.overlay_repo.entries = 20;
+    let a4 = commit_files(&a, Some(&a3), &files(32, "fourth"));
+    a.set_ref("refs/heads/main", &a4);
+    fx.sync();
+    let r = fx.index();
+    assert!(
+        matches!(
+            r,
+            RunOutcome::Published {
+                kind: RunKind::Compacted(CompactReason::OverlayFull),
+                held: 0,
+                withheld: 1,
+                ..
+            }
+        ),
+        "{r:?}"
+    );
+    assert_eq!(isolated(&fx), [("plain/b", "git_limit", false)]);
+    let served = fx.served();
+    assert_eq!(commit_of(&served, "plain/a"), a4);
+    assert!(served.repo("plain/b").is_none());
+
+    // And it is back with a tip that can be read.
+    let b4 = commit_files(&b, Some(&b3), &files(5, "small"));
+    b.set_ref("refs/heads/main", &b4);
+    fx.sync();
+    fx.index();
+    assert_eq!(isolated(&fx), []);
+    assert_eq!(commit_of(&fx.served(), "plain/b"), b4);
+}
+
 /// The compaction decision (design §3.4) and its wiring: an update whose
 /// overlay crosses the ratio compacts when the interval allows; never
 /// before `min_interval`; never without disk headroom.

@@ -253,6 +253,16 @@ pub fn with_view_disclosures(mut entries: Vec<Skipped>, ctx: &crate::core::Ctx) 
         }
         // D37: refs of this answer served past the bound behind the store.
         for (repo, refs) in &p.ref_stale {
+            // Held for good or for long: the hold says what helps.
+            let over = p
+                .held_repos
+                .get(repo)
+                .is_some_and(|h| h.why == crate::visibility::HeldWhy::IndexLimit);
+            let then = if over {
+                "the repository is held"
+            } else {
+                "retry later"
+            };
             for (name, age) in refs.iter().filter(|(n, _)| ctx.ref_in_scope(repo, n)) {
                 entries.push(Skipped::new(
                     "ref_stale",
@@ -266,13 +276,13 @@ pub fn with_view_disclosures(mut entries: Vec<Skipped>, ctx: &crate::core::Ctx) 
                             "served behind what lanternfish fetched (a newer commit, or the ref's \
                              deletion): when that was fetched is not known (not recorded, or stamped \
                              ahead of this server's clock), so it counts as past the {} s bound; \
-                             retry later",
+                             {then}",
                             p.lag_bound_s
                         )
                     } else {
                         format!(
                             "served behind what lanternfish fetched (a newer commit, or the ref's \
-                             deletion): that was fetched {age} s ago, past the {} s bound; retry later",
+                             deletion): that was fetched {age} s ago, past the {} s bound; {then}",
                             p.lag_bound_s
                         )
                     },
@@ -505,6 +515,12 @@ pub(crate) const QUERY_NOTE: &str = "the query holds U+FFFD, the character that 
 pub fn query_note(text: &str) -> Option<&'static str> {
     text.contains(char::REPLACEMENT_CHARACTER)
         .then_some(QUERY_NOTE)
+}
+
+/// What a `query_note` adds to an answer: its key and text as JSON. The
+/// tools count it against their size limits like a row.
+pub(crate) fn note_bytes(note: Option<&str>) -> usize {
+    note.map_or(0, |n| n.len() + r#","query_note":"""#.len())
 }
 
 /// [`query_note`] of every string value in `v`.

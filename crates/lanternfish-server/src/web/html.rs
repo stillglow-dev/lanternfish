@@ -170,6 +170,11 @@ impl Html {
         self
     }
 
+    /// Bytes written so far.
+    pub fn written(&self) -> usize {
+        self.buf.len()
+    }
+
     /// The page.
     pub fn finish(self) -> String {
         self.buf

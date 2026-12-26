@@ -140,6 +140,53 @@ pub trait OccExpander {
     fn occurrences(&mut self, doc: DocId, out: &mut Vec<Occ>) -> Result<()>;
 }
 
+/// A place of a doc: where it stands.
+pub type Place = (Occ, DocId);
+
+/// The places of a set of docs on a set of refs, and of no other ref
+/// ([`IndexSnapshot::places`]).
+pub trait Places {
+    /// The next place, in canonical order ([`IndexSnapshot::group_order_key`]).
+    fn next(&mut self) -> Result<Option<Place>>;
+    /// The refs with more places than [`Places::next`] gave so far, in
+    /// canonical order.
+    fn rest(&mut self) -> Result<Vec<u32>>;
+    /// Every place of one of the docs, in no particular order, until `f`
+    /// answers false (then so does this).
+    fn of_doc(&mut self, doc: DocId, f: &mut dyn FnMut(Occ) -> Result<bool>) -> Result<bool>;
+}
+
+/// [`IndexSnapshot::places`] made of [`IndexSnapshot::expander`]: it holds
+/// every place, so it is for the small snapshots of tests.
+struct HeldPlaces {
+    /// Canonical order.
+    all: Vec<Place>,
+    at: usize,
+}
+
+impl Places for HeldPlaces {
+    fn next(&mut self) -> Result<Option<Place>> {
+        let p = self.all.get(self.at).copied();
+        self.at += usize::from(p.is_some());
+        Ok(p)
+    }
+
+    fn rest(&mut self) -> Result<Vec<u32>> {
+        let mut v: Vec<u32> = self.all[self.at..].iter().map(|(o, _)| o.ref_id).collect();
+        v.dedup();
+        Ok(v)
+    }
+
+    fn of_doc(&mut self, doc: DocId, f: &mut dyn FnMut(Occ) -> Result<bool>) -> Result<bool> {
+        for (o, d) in &self.all {
+            if *d == doc && !f(*o)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// One immutable, published state of the index. Holding an `Arc` pins it
 /// (its mmaps stay valid). See the module docs.
 pub trait IndexSnapshot: Send + Sync + fmt::Debug + 'static {
@@ -172,8 +219,41 @@ pub trait IndexSnapshot: Send + Sync + fmt::Debug + 'static {
     fn content_len(&self, doc: DocId) -> Result<u64> {
         Ok(self.content(doc)?.len() as u64)
     }
-    /// An occurrence expander.
+    /// An occurrence expander. It holds every occurrence of a doc, on
+    /// refs nobody asked for too: a request uses [`IndexSnapshot::places`].
     fn expander(&self) -> Result<Box<dyn OccExpander + '_>>;
+    /// The places of `docs` on `refs`, as a stream. A snapshot that serves
+    /// requests holds no list of them: one doc can have very many places.
+    /// The default does hold them.
+    fn places(&self, docs: &RoaringBitmap, refs: &RoaringBitmap) -> Result<Box<dyn Places + '_>> {
+        let mut ex = self.expander()?;
+        let mut buf = Vec::new();
+        let mut all = Vec::new();
+        for d in docs {
+            buf.clear();
+            ex.occurrences(d, &mut buf)?;
+            for &o in buf.iter().filter(|o| refs.contains(o.ref_id)) {
+                all.push((self.group_order_key(o)?, (o, d)));
+            }
+        }
+        all.sort_unstable();
+        Ok(Box::new(HeldPlaces {
+            all: all.into_iter().map(|(_, p)| p).collect(),
+            at: 0,
+        }))
+    }
+    /// How many repos hold `doc` on a live ref, whoever may see them.
+    /// **Internal**: read only by a ranked run under `open` whose table
+    /// has a duplicate term.
+    fn repo_count(&self, doc: DocId) -> Result<u64> {
+        let mut buf = Vec::new();
+        self.expander()?.occurrences(doc, &mut buf)?;
+        let repos: RoaringBitmap = buf
+            .iter()
+            .map(|o| self.refs()[o.ref_id as usize].repo)
+            .collect();
+        Ok(repos.len())
+    }
     /// The path string of a path id.
     fn path(&self, path_id: u32) -> Result<&str>;
     /// Canonical order key `(ref rank, path rank)`: comparing keys compares
@@ -301,6 +381,24 @@ impl OccExpander for SpikeExpander<'_> {
                 .map(|&(ref_id, path_id)| Occ { ref_id, path_id }),
         );
         Ok(())
+    }
+}
+
+impl Places for lanternfish_index::places::Places<'_> {
+    fn next(&mut self) -> Result<Option<Place>> {
+        Ok(self
+            .next()?
+            .map(|(ref_id, path_id, doc)| (Occ { ref_id, path_id }, doc)))
+    }
+
+    fn rest(&mut self) -> Result<Vec<u32>> {
+        self.rest()
+    }
+
+    fn of_doc(&mut self, doc: DocId, f: &mut dyn FnMut(Occ) -> Result<bool>) -> Result<bool> {
+        lanternfish_index::places::Places::of_doc(self, doc, &mut |ref_id, path_id| {
+            f(Occ { ref_id, path_id })
+        })
     }
 }
 
@@ -709,6 +807,20 @@ impl IndexSnapshot for SpikeSnapshot {
             ex: self.g.expander()?,
             buf: Vec::new(),
         }))
+    }
+
+    fn places(&self, docs: &RoaringBitmap, refs: &RoaringBitmap) -> Result<Box<dyn Places + '_>> {
+        Ok(Box::new(self.g.places(docs, refs)?))
+    }
+
+    fn repo_count(&self, doc: DocId) -> Result<u64> {
+        let repos: RoaringBitmap = self
+            .g
+            .refs_of_doc(doc)?
+            .iter()
+            .map(|s| self.refs[s as usize].repo)
+            .collect();
+        Ok(repos.len())
     }
 
     fn path(&self, path_id: u32) -> Result<&str> {

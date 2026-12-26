@@ -917,6 +917,112 @@ fn format_mismatch_rebuilds_and_answers_not_ready_meanwhile() {
     drop(serve);
 }
 
+/// A repository over a limit of the index: the log names it, the status
+/// counts it, and a caller who can read it is told that it is held, with no
+/// advice to retry. Another caller is told nothing. The next start, with
+/// the limit out of the way, indexes it.
+#[test]
+fn a_repo_over_a_limit_of_the_index_is_said_to_its_readers_only() {
+    let _serial = common::serial();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let s = stand(dir.path(), &["alpha", "beta"]);
+    s.write_config(&["alpha"], 0.05);
+    let slow = [(
+        lanternfish_index::limits::TEST_BUILD_TIME_ENV,
+        "plain/alpha=900".to_string(),
+    )];
+    let mut d = spawn(&s.config, &slow);
+    let q = d.wait_query(Duration::from_secs(120));
+    let ops = d.wait_ops(Duration::from_secs(10));
+    for (event, field, want) in [
+        ("repo_build_time", "retry_in_s", json!(3600)),
+        ("repo_isolated", "cause", json!("build_time")),
+    ] {
+        let found = d.wait_event(0, Duration::from_secs(30), |v| {
+            v["event"] == event && v["repo"] == "plain/alpha" && v[field] == want
+        });
+        assert!(found.is_some(), "{event}: {}", d.log.lock().unwrap());
+    }
+    let (_, b) = common::request(&ops, "GET", "/readyz", None, b"");
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["index"]["withheld_repos"], 1, "{v}");
+    assert_eq!(v["index"]["isolated_by_cause"], json!({"build_time": 1}));
+    assert_eq!(v["index"]["compactions_over_limit"], 0);
+    assert!(!String::from_utf8(b).unwrap().contains("alpha"));
+
+    let ask = |who: &str, args: Value| tool(&q, who, "search_code", args).1;
+    let all = json!({"query": "lft_"});
+    let named = |repo: &str| json!({"query": "lft_", "scope": {"repos": [repo]}});
+    eventually(Duration::from_secs(30), "alpha is held", || {
+        let v = ask(ALICE, all.clone());
+        let held = v["skipped"].as_array()?.iter().any(|x| {
+            let hint = x["suggested"]["hint"].as_str().unwrap_or_default();
+            x["reason"] == "repo_held"
+                && x["scope"]["repo"] == "plain/alpha"
+                && hint.contains("limit on what one repository may cost the index")
+                && !hint.contains("retry")
+        });
+        held.then_some(())
+    });
+    for args in [all.clone(), named("plain/alpha")] {
+        let v = ask(ALICE, args);
+        assert_eq!(v["complete"], false, "{v}");
+        assert!(!v.to_string().contains("ref_not_indexed"), "{v}");
+    }
+    // Bob reads neither: alpha is as absent as a repository that is not.
+    let v = ask(BOB, all);
+    assert!(!v.to_string().contains("alpha"), "{v}");
+    assert!(!v.to_string().contains("repo_held"), "{v}");
+    let (hidden, absent) = (
+        ask(BOB, named("plain/alpha")),
+        ask(BOB, named("plain/nosuch")),
+    );
+    let as_absent = norm(&hidden, "plain/alpha", "plain/nosuch");
+    assert_eq!(as_absent, norm(&absent, "plain/alpha", "plain/nosuch"));
+    drop(d);
+
+    // From here on a served ref is said to be behind at once.
+    let config = std::fs::read_to_string(&s.config).unwrap();
+    let bound = "watch_current_s = 1\nindex_lag_bound_s = 0\n";
+    let config = config.replace("watch_current_s = 1\n", bound);
+    assert!(config.contains(bound));
+    std::fs::write(&s.config, config).unwrap();
+    let (mut d, q) = start(&s);
+    wait_hits(&q, ALICE, "lft_alpha_seed", 1);
+    let ask = |who: &str| tool(&q, who, "search_code", json!({"query": "lft_"})).1;
+    eventually(Duration::from_secs(30), "nothing is held", || {
+        (!ask(ALICE).to_string().contains("repo_held")).then_some(())
+    });
+
+    // Served, and its next tip is over a limit: nothing is published, and
+    // it is said all the same. What is served still answers.
+    let r = &s.remotes["alpha"];
+    let main = r.refs()["refs/heads/main"].clone();
+    r.set_ref("refs/heads/main", &r.commit_too_large_to_list(Some(&main)));
+    let found = d.wait_event(0, Duration::from_secs(60), |v| {
+        v["event"] == "repo_isolated"
+            && v["repo"] == "plain/alpha"
+            && v["cause"] == "git_limit"
+            && v["held"] == true
+    });
+    assert!(found.is_some(), "{}", d.log.lock().unwrap());
+    let v = eventually(Duration::from_secs(30), "alpha is held", || {
+        let v = ask(ALICE);
+        let skipped = v["skipped"].as_array()?;
+        let held = skipped.iter().any(|x| x["reason"] == "repo_held");
+        held.then_some(v)
+    });
+    let skipped = v["skipped"].to_string();
+    assert!(skipped.contains("serves its last indexed content"), "{v}");
+    assert!(skipped.contains("ref_stale"), "{v}");
+    assert!(!skipped.contains("retry"), "{v}");
+    wait_hits(&q, ALICE, "lft_alpha_seed", 1);
+    let v = ask(BOB);
+    assert!(!v.to_string().contains("alpha"), "{v}");
+    assert!(!v.to_string().contains("repo_held"), "{v}");
+    drop(d);
+}
+
 /// `v` with the per-call fields (`snapshot`, `generation`, `perm_as_of`)
 /// blanked and every `from` string replaced by `to`, as JSON text.
 fn norm(v: &Value, from: &str, to: &str) -> String {

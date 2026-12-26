@@ -411,6 +411,10 @@ pub struct IndexStatus {
     pub failing_reason: Option<&'static str>,
     pub held_repos: u64,
     pub withheld_repos: u64,
+    /// Both together, by cause (`repo_isolated` in the log names them).
+    pub isolated_by_cause: BTreeMap<&'static str, u64>,
+    /// Compactions in a row that a repository over a limit stopped.
+    pub compactions_over_limit: u32,
     pub runs_total: u64,
     pub failures_total: u64,
     /// Runs that published nothing because the index lock was busy (a
@@ -510,6 +514,8 @@ async fn readyz(State(st): State<OpsState>, h: HeaderMap) -> Response {
             "index_failing_reason": i.failing_reason,
             "held_repos": i.held_repos,
             "withheld_repos": i.withheld_repos,
+            "isolated_by_cause": i.isolated_by_cause,
+            "compactions_over_limit": i.compactions_over_limit,
         })),
         "content_rules": st.src.content_rules_status().map(|c| json!({
             "served": {

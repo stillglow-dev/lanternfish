@@ -930,6 +930,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "libc",
  "regex",
  "regex-syntax",
  "serde",

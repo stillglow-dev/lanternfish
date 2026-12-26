@@ -10,10 +10,10 @@ use std::sync::{Arc, OnceLock};
 
 use lanternfish_core::{Engine, Manifest, fixtures};
 use lanternfish_index::SpikeEngine;
-use lanternfish_server::admission::CancelToken;
+use lanternfish_server::admission::{CancelToken, Class};
 use lanternfish_server::alt::{AltBackend, BackendPlan, CatalogOnly, SearchBackend};
 use lanternfish_server::clock::{Clock, ManualClock};
-use lanternfish_server::core::{Core, CoreConfig};
+use lanternfish_server::core::{Core, CoreConfig, RunOpts};
 use lanternfish_server::principal::Principal;
 use lanternfish_server::search_code::{SearchCodeArgs, compile};
 use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
@@ -97,6 +97,28 @@ pub fn plan(core: &Core, args: &Value) -> BackendPlan {
     ctx.backend_plan(&c.program, &scope, c.class)
         .expect("an alt core")
         .unwrap()
+}
+
+/// A line's number and its own bytes.
+pub type RawLine = (u64, Vec<u8>);
+
+/// The own bytes of the altered lines that a query finds in one file: of
+/// the search's groups, and the first line of its tally.
+pub fn raw_lines(core: &Core, query: &str) -> (Vec<RawLine>, RawLine) {
+    let a: SearchCodeArgs = serde_json::from_value(json!({"query": query})).unwrap();
+    let c = compile(&a).unwrap();
+    let ctx = core.begin(&Principal::user("alice"), None).unwrap();
+    let scope = ctx.scope_where(None, None, &|_| true).unwrap();
+    let o = ctx.run(&c.program, &scope, &RunOpts::new(Some(5))).unwrap();
+    assert_eq!(o.groups.len(), 1);
+    let raw = o.groups[0].raw_lines.iter();
+    let raw = raw.map(|(n, l)| (n, l.to_vec())).collect();
+    let o = ctx
+        .tally(&c.program, &scope, Class::Batch, CancelToken::new())
+        .unwrap();
+    assert_eq!(o.tally.len(), 1);
+    let (_, n, first) = o.tally[0].first.clone();
+    (raw, (n, first))
 }
 
 /// Replace the per-call tokens (`snapshot`, cursors) by placeholders, in

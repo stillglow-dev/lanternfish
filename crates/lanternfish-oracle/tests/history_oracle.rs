@@ -171,7 +171,7 @@ fn agree(f: &HistoryFixture, git_dir: &Path) -> String {
                 let c = &wb.commits[&y.commit];
                 assert_eq!(x.commit, y.commit.as_str());
                 assert_eq!((x.orig_line, x.final_line), (y.orig_line, y.final_line));
-                assert_eq!(x.filename, y.orig_path);
+                assert_eq!(x.filename[..], y.orig_path[..]);
                 assert_eq!(x.text, y.text);
                 assert_eq!(x.author, c.author.name.as_bytes());
                 assert_eq!(x.author_mail, format!("<{}>", c.author.email).as_bytes());

@@ -40,6 +40,18 @@ pub const MESSAGE_MAX_BYTES: usize = 64 << 10;
 /// The hint of a `read_commit` answer whose message was cut (P21).
 pub const MESSAGE_CUT_HINT: &str =
     "the commit message is longer than 64 KiB: message_cut marks it, and the rest is not served";
+/// The hint of a `read_commit` answer whose message was cut because its
+/// JSON form is much longer than its text (control characters).
+pub const MESSAGE_FIT_HINT: &str = "the commit message takes more than its share of one answer: \
+     message_cut marks it, and the rest is not served";
+/// The hint when the message made room for a patch.
+pub const MESSAGE_ROOM_HINT: &str = "the commit message is cut to leave room for a patch: \
+     message_cut marks it; repeat without patch for more of it";
+/// What a message keeps, by its size in JSON, when it makes room for a
+/// patch.
+const MESSAGE_ROOM_BYTES: usize = 4 << 10;
+/// Most parents one row of `list_commits`, or `read_commit`, names.
+pub const PARENTS_MAX: usize = 100;
 /// Commits whose metadata is read per `cat-file --batch` while filtering.
 const META_BATCH: usize = 512;
 /// Most bytes of an `author` pattern.
@@ -120,8 +132,14 @@ pub struct ListRow {
     /// The commit and its metadata.
     #[serde(flatten)]
     pub commit: CommitRow,
-    /// Parent ids, in order.
+    /// Parent ids, in order: the first [`PARENTS_MAX`].
     pub parents: Vec<String>,
+    /// How many parents the commit has, when `parents` is cut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_count: Option<u64>,
+    /// `parents` was cut at [`PARENTS_MAX`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub parents_cut: bool,
 }
 
 /// A `list_commits` page.
@@ -325,6 +343,36 @@ impl CommitFilter {
             .as_ref()
             .is_none_or(|pattern| pattern.is_match(&author_text(meta, show_emails)))
     }
+}
+
+/// The full number of parents, when more than [`PARENTS_MAX`].
+fn cut_parent_count(n: usize) -> Option<u64> {
+    (n > PARENTS_MAX).then_some(n as u64)
+}
+
+/// The hint of `n` listed commits whose parents were cut.
+fn parents_hint(n: u64) -> String {
+    format!(
+        "{n} listed commits have more than {PARENTS_MAX} parents: parents_cut marks them, \
+         parent_count is the full number; git rev-list --parents in a clone lists them all"
+    )
+}
+
+/// [`cut`] by the size of `s` in JSON: the longest prefix that takes at
+/// most `max` bytes there.
+fn cut_json(s: &str, max: usize) -> (String, bool) {
+    let mut used = 0;
+    for (i, c) in s.char_indices() {
+        used += match c {
+            '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+            c if c < ' ' => 6,
+            c => c.len_utf8(),
+        };
+        if used > max {
+            return (s[..i].to_owned(), true);
+        }
+    }
+    (s.to_owned(), false)
 }
 
 // --------------------------------------------------------- list_commits
@@ -555,11 +603,13 @@ fn serve_list_page(
         out.before = Some(rows_before);
     }
     let b = ctx.budgets();
-    let mut used = 0usize;
+    let note = a.author.as_deref().and_then(crate::meta::query_note);
+    let mut used = crate::meta::note_bytes(note);
     let mut consumed = start;
     let mut deadline = matches!(run, PageRun::Pending);
     let mut unparsed = 0u64;
     let mut capped = false;
+    let mut parents_cut = 0u64;
     let total = run.len();
     let bound = start.saturating_add(LIST_WALK_COMMITS).min(total);
     'walk: while consumed < bound {
@@ -623,13 +673,21 @@ fn serve_list_page(
                         }
                         let row = ListRow {
                             commit: commit_row(&key.id, &m, cfg.show_emails, b.line_bytes),
-                            parents: m.parents.iter().map(|p| p.as_str().to_owned()).collect(),
+                            parents: m
+                                .parents
+                                .iter()
+                                .take(PARENTS_MAX)
+                                .map(|p| p.as_str().to_owned())
+                                .collect(),
+                            parent_count: cut_parent_count(m.parents.len()),
+                            parents_cut: m.parents.len() > PARENTS_MAX,
                         };
-                        used += serde_json::to_vec(&row).map_or(usize::MAX / 2, |v| v.len()) + 1;
+                        used += json_bytes(&row);
                         if used + CURSOR_RESERVE > b.response_bytes && !out.commits.is_empty() {
                             capped = true;
                             break 'walk;
                         }
+                        parents_cut += u64::from(row.parents_cut);
                         out.commits.push(row);
                     }
                     Some(_) => {}
@@ -666,7 +724,7 @@ fn serve_list_page(
     } else {
         slot.take();
     }
-    let cut = budget.then(|| {
+    let mut cut = budget.then(|| {
         let mut entry = Skipped::new(
             "budget",
             SkipScope { repo: Some(scope.0.clone()), ref_name: Some(scope.1.clone()) },
@@ -676,16 +734,28 @@ fn serve_list_page(
         entry.walked_until = last.as_ref().map(|key| key.time);
         entry
     });
-    Ok(finish(
-        ctx,
-        scope,
-        more,
-        capped,
-        unparsed,
-        cut,
-        Vec::new(),
-        out,
-    ))
+    let mut extra = Vec::new();
+    if parents_cut > 0 {
+        let hint = parents_hint(parents_cut);
+        // One entry per reason and scope is kept, with the first hint: a
+        // page short in both ways says both in one.
+        match &mut cut {
+            Some(e) => {
+                e.count = Some(parents_cut);
+                e.suggested.hint = format!("{}; {hint}", e.suggested.hint);
+            }
+            None => {
+                let at = SkipScope {
+                    repo: Some(scope.0.clone()),
+                    ref_name: Some(scope.1.clone()),
+                };
+                let mut e = Skipped::new("budget", at, "", hint);
+                e.count = Some(parents_cut);
+                extra.push(e);
+            }
+        }
+    }
+    Ok(finish(ctx, scope, more, capped, unparsed, cut, extra, out))
 }
 
 // ---------------------------------------------------------- read_commit
@@ -754,7 +824,7 @@ pub fn read_commit(
             };
         }
     };
-    let head = ctx.history_revision(&repo, &w, &u)?;
+    let head_rev = ctx.history_revision(&repo, &w, &u)?;
     let (base, against) = match parents.first() {
         Some(p0) => (
             ctx.history_revision(&repo, &w, p0)?,
@@ -791,46 +861,104 @@ pub fn read_commit(
         })
         .unwrap_or_default()
     };
-    let env = compare::page(
-        core,
-        p,
-        &ctx,
-        (READ_COMMIT, digest),
-        resume.as_ref().map(|r| r.page.as_str()),
-        &ca,
-        repo_name.clone(),
-        (&base, &head),
-        cancel,
-        &wrap,
-    )?;
     let b = ctx.budgets();
     let message = if cfg.show_emails {
         meta.message.clone()
     } else {
         redact_message(&meta.message)
     };
-    let (message, message_cut) = cut(&message, MESSAGE_MAX_BYTES);
+    let (message, over_text) = cut(&message, MESSAGE_MAX_BYTES);
+    // At most half the answer, by its size in JSON. Text without control
+    // characters at most doubles there, so it stays whole.
+    let (mut message, mut over_json) = cut_json(&message, b.response_bytes / 2);
+    let shown: Vec<_> = parents
+        .iter()
+        .take(PARENTS_MAX)
+        .map(|p| p.id().as_str())
+        .collect();
+    let author = person(&meta.author, cfg.show_emails, b.line_bytes);
+    let committer = person(&meta.committer, cfg.show_emails, b.line_bytes);
+    let parent_count = cut_parent_count(parents.len());
+    let head = |message: &str| compare::PageHead {
+        bytes: json_bytes(&(&shown, &author, &committer, message)).saturating_sub(COMMIT_ALLOWANCE),
+        skipped: parent_count
+            .map(|_| {
+                let at = SkipScope {
+                    repo: Some(repo_name.clone()),
+                    ref_name: Some(id.clone()),
+                };
+                let mut e = Skipped::new("budget", at, "", parents_hint(1));
+                e.count = Some(1);
+                e
+            })
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let page = |head: &compare::PageHead| {
+        compare::page(
+            core,
+            p,
+            &ctx,
+            (READ_COMMIT, digest),
+            resume.as_ref().map(|r| r.page.as_str()),
+            &ca,
+            repo_name.clone(),
+            (&base, &head_rev),
+            cancel,
+            &wrap,
+            head,
+        )
+    };
+    let full = head(&message);
+    let mut env = page(&full)?;
+    let mut made_room = false;
+    if full.crowded.get() {
+        // The first patch fits an answer but not beside this message, and
+        // no argument names one file: the message gives way.
+        let (less, _) = cut_json(&message, MESSAGE_ROOM_BYTES);
+        let short = head(&less);
+        let again = page(&short)?;
+        if !short.crowded.get() {
+            env = again;
+            message = less;
+            over_json = true;
+            made_room = true;
+        }
+    }
+    let message_cut = over_text || over_json;
     let c = env.results;
     let mut results = json!({
         "repo": c.repo,
         "commit": id,
-        "parents": parents.iter().map(|p| p.id().as_str()).collect::<Vec<_>>(),
-        "author": person(&meta.author, cfg.show_emails, b.line_bytes),
-        "committer": person(&meta.committer, cfg.show_emails, b.line_bytes),
+        "parents": shown,
+        "author": author,
+        "committer": committer,
         "message": message,
         "diff_against": against,
         "base": c.base.commit,
         "change_count": c.change_count,
         "changes": c.changes,
     });
+    if let Some(n) = parent_count {
+        results["parent_count"] = json!(n);
+        results["parents_cut"] = json!(true);
+    }
     // A cut message makes the answer partial (never silently): complete is
     // false, and when nothing else cut the page the reason is the cap.
     let mut truncation_reason = env.truncation_reason;
     if message_cut {
         results["message_cut"] = json!(true);
+        let hint = if made_room {
+            MESSAGE_ROOM_HINT
+        } else if over_json {
+            MESSAGE_FIT_HINT
+        } else {
+            MESSAGE_CUT_HINT
+        };
         truncation_reason = Some(match truncation_reason {
             Some(t) => t.and(Truncation::Cap, true),
-            None => TruncationReason::new(Truncation::Cap, MESSAGE_CUT_HINT),
+            None => TruncationReason::new(Truncation::Cap, hint),
         });
     }
     if let Some(cur) = c.cursor {
@@ -856,4 +984,27 @@ pub fn read_commit(
         cursor: env.cursor,
         results,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The size [`cut_json`] counts is the size the answer has.
+    #[test]
+    fn cut_json_counts_as_the_serializer_writes() {
+        let all: String = (0..0x180)
+            .filter_map(char::from_u32)
+            .chain(['\u{1f600}'])
+            .collect();
+        let quoted = |s: &str| serde_json::to_string(s).unwrap().len() - 2;
+        let full = quoted(&all);
+        assert_eq!(cut_json(&all, full), (all.clone(), false));
+        for max in 0..full {
+            let (s, was) = cut_json(&all, max);
+            assert!(was && quoted(&s) <= max, "{max}");
+            let next = all[s.len()..].chars().next().unwrap();
+            assert!(quoted(&format!("{s}{next}")) > max, "{max}");
+        }
+    }
 }
