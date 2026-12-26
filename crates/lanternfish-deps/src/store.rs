@@ -20,7 +20,8 @@ use crate::resolve::{Resolved, Via};
 /// `dependency.published_{form,how,why}` and `published_basis`
 /// (`serving-incremental.md` §7.7). 4: build-fact tables
 /// (`docs/design/build-facts.md` §5), on top of 3. 8: `bf_pin` by target and
-/// commit. There is no 5, 6 or 7 here.
+/// commit, and what could not be read for the fork ranking. There is no 5, 6
+/// or 7 here.
 pub const SCHEMA_VERSION: &str = "8";
 
 /// The layout before `published_form`; [`has_published_form`] tells it.
@@ -161,10 +162,12 @@ CREATE TABLE fork_cluster(cluster INTEGER NOT NULL, rank INTEGER NOT NULL, repo_
 -- The fork-rank inputs per pinned ref (R44), so the clusters can be
 -- recomputed over the refs one caller sees: `fork_cluster` and the
 -- `is_fork` columns are the answer for a caller who sees every ref.
+-- `root_unread`, `tag_unread`: git could not read the way to the root, the tag.
 CREATE TABLE fork_repo(repo_id TEXT PRIMARY KEY, default_branch TEXT NOT NULL,
-  first_parent_root TEXT);
+  first_parent_root TEXT, root_unread INTEGER NOT NULL);
 CREATE TABLE fork_ref(repo_id TEXT NOT NULL, seq INTEGER NOT NULL, ref_name TEXT NOT NULL,
-  commit_id TEXT NOT NULL, tag_time INTEGER, PRIMARY KEY(repo_id, seq));
+  commit_id TEXT NOT NULL, tag_time INTEGER, tag_unread INTEGER NOT NULL,
+  PRIMARY KEY(repo_id, seq));
 CREATE INDEX dependency_coord ON dependency(ecosystem, name);
 CREATE INDEX dependency_module ON dependency(module_id);
 CREATE INDEX dependency_snapshot ON dependency(snapshot_id);
@@ -310,16 +313,17 @@ pub fn write_conn(
         }
 
         let mut ins_fr = tx.prepare(
-            "INSERT INTO fork_repo(repo_id, default_branch, first_parent_root) VALUES (?1, ?2, ?3)",
+            "INSERT INTO fork_repo(repo_id, default_branch, first_parent_root, root_unread) VALUES (?1, ?2, ?3, ?4)",
         )?;
         let mut ins_fref = tx.prepare(
-            "INSERT INTO fork_ref(repo_id, seq, ref_name, commit_id, tag_time) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO fork_ref(repo_id, seq, ref_name, commit_id, tag_time, tag_unread) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         for r in &corpus.repos {
             ins_fr.execute(params![
                 r.repo_id,
                 r.default_branch,
-                r.history.first_parent_root
+                r.history.first_parent_root,
+                r.history.root_unread
             ])?;
             for (i, (name, commit)) in r.ref_names.iter().zip(&r.ref_commits).enumerate() {
                 ins_fref.execute(params![
@@ -327,7 +331,8 @@ pub fn write_conn(
                     i as i64,
                     name,
                     commit,
-                    r.history.tag_times.get(name)
+                    r.history.tag_times.get(name),
+                    r.history.tags_unread.contains(name)
                 ])?;
             }
         }

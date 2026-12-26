@@ -71,11 +71,17 @@ fn value(v: &Value) -> String {
     if let Some(r) = v.get("reason").and_then(Value::as_str) {
         out.push_str(&format!(" ({r})"));
     }
-    let notes = strs(&v["notes"]);
-    if !notes.is_empty() {
-        out.push_str(&format!(" [{}]", notes.join("; ")));
-    }
+    out.push_str(&notes(v));
     out
+}
+
+/// The machine notes of `v` in brackets, or nothing.
+fn notes(v: &Value) -> String {
+    let notes = strs(&v["notes"]);
+    if notes.is_empty() {
+        return String::new();
+    }
+    format!(" [{}]", notes.join("; "))
 }
 
 fn dedup(mut v: Vec<String>) -> Vec<String> {
@@ -148,10 +154,7 @@ fn pin(p: &Value) -> String {
     for tp in rows(&p["tag_publications"]) {
         out.push_str(&format!(" = {}", tp.to_string().trim_matches('"')));
     }
-    let notes = strs(&p["notes"]);
-    if !notes.is_empty() {
-        out.push_str(&format!(" [{}]", notes.join("; ")));
-    }
+    out.push_str(&notes(p));
     out
 }
 
@@ -226,6 +229,7 @@ fn edge(e: &Value, coord: bool) -> String {
             if let Some(x) = res.get("reason").and_then(Value::as_str) {
                 r.push_str(&format!(" ({x})"));
             }
+            r.push_str(&notes(res));
             out.push(r);
         }
     }
@@ -268,10 +272,11 @@ fn dependents(r: &Value, out: &mut Vec<String>) {
         .map(|x| format!(" range {x}"))
         .unwrap_or_default();
     out.push(format!(
-        "{}{range}: publisher {} {}; {} edges in {} repos{}",
+        "{}{range}: publisher {} {}{}; {} edges in {} repos{}",
         s(r, "coordinate"),
         s(p, "status"),
         pubs.join(", "),
+        notes(p),
         n(r, "total"),
         n(r, "total_repos"),
         hidden(&r["hidden"])
@@ -342,12 +347,13 @@ fn publishes(r: &Value, out: &mut Vec<String>) {
 
 fn resolve(r: &Value, out: &mut Vec<String>) {
     out.push(format!(
-        "{}: {} (match {} {}); dependent repos {}",
+        "{}: {} (match {} {}); dependent repos {}{}",
         s(r, "coordinate"),
         s(r, "status"),
         s(r, "match"),
         s(r, "matched"),
-        n(r, "dependent_repos")
+        n(r, "dependent_repos"),
+        notes(r)
     ));
     for c in rows(&r["candidates"]) {
         let v = c

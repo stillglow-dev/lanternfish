@@ -396,6 +396,37 @@ pub struct CandidateOut {
     pub cite: Option<String>,
 }
 
+/// In a note: the caller sees a tag of a candidate or of its cluster, or any
+/// default branch, that git could not read. So another one may be the upstream.
+const FORK_RANK_INCOMPLETE: &str = "fork_rank_incomplete";
+
+/// The fork clusters that one caller sees, and which of the refs that they see
+/// could not be read.
+#[derive(Debug, Default)]
+pub(crate) struct ForkView {
+    clusters: ForkClusters,
+    /// Repos with such a tag.
+    unread: HashSet<String>,
+    /// There is such a default branch. Its repo can belong to any cluster.
+    root_unread: bool,
+}
+
+impl ForkView {
+    /// The notes for an answer that shows these repos as candidates.
+    fn notes<'c>(&self, shown: impl IntoIterator<Item = &'c str>) -> Vec<String> {
+        let open = |repo: &str| match self.clusters.cluster_of(repo) {
+            Some(c) => {
+                let mut of = self.clusters.clusters[c].iter();
+                of.any(|r| self.unread.contains(r))
+            }
+            None => self.unread.contains(repo),
+        };
+        let open = shown.into_iter().any(|r| self.root_unread || open(r));
+        let note = open.then(|| FORK_RANK_INCOMPLETE.to_string());
+        note.into_iter().collect()
+    }
+}
+
 /// The fork clusters as `vis` sees them (R44): recomputed by
 /// [`ForkClusters::detect`] over only the pinned refs `vis` admits, so a
 /// ref the caller cannot see never moves the upstream, `is_fork` or a
@@ -403,7 +434,7 @@ pub struct CandidateOut {
 /// computation over every ref. A graph without the per-ref inputs
 /// ([`crate::store::has_fork_refs`]) gives a scoped caller no clusters at
 /// all: no candidate is a fork and candidates rank by confidence and id.
-pub(crate) fn fork_view(conn: &Connection, vis: &Visible) -> Result<ForkClusters> {
+pub(crate) fn fork_view(conn: &Connection, vis: &Visible) -> Result<ForkView> {
     if matches!(vis, Visible::All) {
         let mut st = conn
             .prepare_cached("SELECT cluster, repo_id FROM fork_cluster ORDER BY cluster, rank")?;
@@ -412,28 +443,42 @@ pub(crate) fn fork_view(conn: &Connection, vis: &Visible) -> Result<ForkClusters
             let (c, repo) = r?;
             clusters.entry(c).or_default().push(repo);
         }
-        return Ok(ForkClusters::from_clusters(
-            clusters.into_values().collect(),
-        ));
+        let mut unread = HashSet::new();
+        let mut root_unread = false;
+        if crate::store::has_fork_refs(conn)? {
+            let of = "SELECT DISTINCT repo_id FROM fork_ref WHERE tag_unread";
+            let mut st = conn.prepare_cached(of)?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            unread = rows.collect::<rusqlite::Result<_>>()?;
+            let any = "SELECT EXISTS (SELECT 1 FROM fork_repo WHERE root_unread)";
+            root_unread = conn.query_row(any, [], |r| r.get(0))?;
+        }
+        return Ok(ForkView {
+            clusters: ForkClusters::from_clusters(clusters.into_values().collect()),
+            unread,
+            root_unread,
+        });
     }
     if !crate::store::has_fork_refs(conn)? {
         // TODO(R44): this is silent: a scoped caller on a graph built
         // before R44 is not told that fork ranking is off. Disclose it
         // (an envelope note) or refuse such graphs for scoped callers.
-        return Ok(ForkClusters::default());
+        return Ok(ForkView::default());
     }
     let mut metas: BTreeMap<String, crate::RepoMeta> = BTreeMap::new();
     let mut st = conn.prepare_cached(
-        "SELECT repo_id, default_branch, first_parent_root FROM fork_repo ORDER BY repo_id",
+        "SELECT repo_id, default_branch, first_parent_root, root_unread FROM fork_repo
+          ORDER BY repo_id",
     )?;
     for r in st.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, Option<String>>(2)?,
+            r.get::<_, bool>(3)?,
         ))
     })? {
-        let (repo, default_branch, root) = r?;
+        let (repo, default_branch, root, root_unread) = r?;
         metas.insert(
             repo.clone(),
             crate::RepoMeta {
@@ -444,13 +489,15 @@ pub(crate) fn fork_view(conn: &Connection, vis: &Visible) -> Result<ForkClusters
                 default_branch,
                 history: crate::History {
                     first_parent_root: root,
+                    root_unread,
                     ..crate::History::default()
                 },
             },
         );
     }
     let mut st = conn.prepare_cached(
-        "SELECT repo_id, ref_name, commit_id, tag_time FROM fork_ref ORDER BY repo_id, seq",
+        "SELECT repo_id, ref_name, commit_id, tag_time, tag_unread FROM fork_ref
+          ORDER BY repo_id, seq",
     )?;
     for r in st.query_map([], |r| {
         Ok((
@@ -458,12 +505,16 @@ pub(crate) fn fork_view(conn: &Connection, vis: &Visible) -> Result<ForkClusters
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, Option<i64>>(3)?,
+            r.get::<_, bool>(4)?,
         ))
     })? {
-        let (repo, name, commit, time) = r?;
+        let (repo, name, commit, time, unread) = r?;
         if let Some(m) = metas.get_mut(&repo) {
             if let Some(t) = time {
                 m.history.tag_times.insert(name.clone(), t);
+            }
+            if unread {
+                m.history.tags_unread.insert(name.clone());
             }
             m.ref_names.push(name);
             m.ref_commits.push(commit);
@@ -473,7 +524,13 @@ pub(crate) fn fork_view(conn: &Connection, vis: &Visible) -> Result<ForkClusters
         .values()
         .filter_map(|m| m.visible(|n| vis.sees_ref(&m.repo_id, n)))
         .collect();
-    Ok(ForkClusters::detect(&visible))
+    let unread = visible.iter().filter(|m| !m.history.tags_unread.is_empty());
+    let unread = unread.map(|m| m.repo_id.clone());
+    Ok(ForkView {
+        unread: unread.collect(),
+        root_unread: visible.iter().any(|m| m.history.root_unread),
+        clusters: ForkClusters::detect(&visible),
+    })
 }
 
 /// [`fork_view`], computed at most once per answer and only when a row
@@ -481,7 +538,7 @@ pub(crate) fn fork_view(conn: &Connection, vis: &Visible) -> Result<ForkClusters
 pub(crate) struct Forks<'a> {
     conn: &'a Connection,
     vis: &'a Visible,
-    cell: std::cell::OnceCell<ForkClusters>,
+    cell: std::cell::OnceCell<ForkView>,
 }
 
 impl<'a> Forks<'a> {
@@ -493,7 +550,7 @@ impl<'a> Forks<'a> {
         }
     }
 
-    fn get(&self) -> Result<&ForkClusters> {
+    fn get(&self) -> Result<&ForkView> {
         if let Some(f) = self.cell.get() {
             return Ok(f);
         }
@@ -674,6 +731,14 @@ impl<'a> Targets<'a> {
         Ok(all)
     }
 
+    /// The notes for these candidates of a row.
+    fn notes(&self, of: &[CandidateOut]) -> Result<Vec<String>> {
+        if of.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self.forks.get()?.notes(of.iter().map(|c| c.repo.as_str())))
+    }
+
     /// The repos that a `cross-repo` or `ambiguous` row comes from, by repo
     /// id. None: to the caller it is external.
     fn unranked(&self, of: &Crossing) -> Result<Vec<Target>> {
@@ -720,7 +785,7 @@ impl<'a> Targets<'a> {
         if out.len() > 1 {
             let fc = self.forks.get()?;
             for t in &mut out {
-                t.is_fork = fc.is_fork(&t.repo);
+                t.is_fork = fc.clusters.is_fork(&t.repo);
             }
             let inferred = |t: &Target| {
                 let p = t.publisher.as_ref();
@@ -751,6 +816,9 @@ pub struct ResolutionOut {
     /// Ambiguous publishers, best first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<CandidateOut>,
+    /// Machine notes (`fork_rank_incomplete`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// The resolution of row `r` and its verdict against the published version, as
@@ -763,7 +831,7 @@ fn masked_resolution(
         || targets.as_stored(&r.res_via, r.res_repo.as_deref())?;
     let gitlink = r.ecosystem == Ecosystem::GitSubmodule.as_str();
     if stored {
-        let out = ResolutionOut {
+        let mut out = ResolutionOut {
             kind: r.res_kind.clone(),
             repo: r.res_repo.clone(),
             manifest_path: r.res_manifest.clone().filter(|m| !m.is_empty()),
@@ -775,7 +843,9 @@ fn masked_resolution(
                 "ambiguous" => stored_candidates(targets.conn, r.id)?,
                 _ => Vec::new(),
             },
+            notes: Vec::new(),
         };
+        out.notes = targets.notes(&out.candidates)?;
         return Ok((out, r.compat.clone(), r.compat_note.clone()));
     }
     let of = targets.of(&Crossing {
@@ -828,6 +898,7 @@ fn masked_resolution(
                 }
             };
             out.candidates = many.iter().map(shown).collect();
+            out.notes = targets.notes(&out.candidates)?;
         }
     }
     Ok((out, compat.as_str().to_string(), note))
@@ -840,6 +911,7 @@ fn external() -> ResolutionOut {
         manifest_path: None,
         reason: None,
         candidates: Vec::new(),
+        notes: Vec::new(),
     }
 }
 
@@ -1813,11 +1885,13 @@ fn resolve_clone_url(
         .collect();
     // `is_fork` as the caller's fork view has it, not as stored (R44).
     let mut candidates = candidates;
+    let mut notes = Vec::new();
     if !candidates.is_empty() {
         let fc = fork_view(conn, vis)?;
         for c in &mut candidates {
-            c.is_fork = fc.is_fork(&c.repo);
+            c.is_fork = fc.clusters.is_fork(&c.repo);
         }
+        notes = fc.notes(candidates.iter().map(|c| c.repo.as_str()));
     }
     let dep_repos = dependent_repos_of(conn, eco, &coordinate.name, &candidates, vis)?;
     Ok(ResolveOut {
@@ -1829,6 +1903,7 @@ fn resolve_clone_url(
         fork_clusters: Vec::new(),
         non_source_copies: Vec::new(),
         dependent_repos: dep_repos.len(),
+        notes,
     })
 }
 
@@ -1866,6 +1941,9 @@ pub struct ResolveOut {
     pub non_source_copies: Vec<CopyOut>,
     /// Visible repos that depend on it (non-transitive, primary modules).
     pub dependent_repos: usize,
+    /// Machine notes (`fork_rank_incomplete`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// Which repo (and module) is the source of `coordinate`. A Go package path
@@ -1964,7 +2042,7 @@ pub fn resolve(conn: &Connection, coordinate: &Coordinate, vis: &Visible) -> Res
             continue;
         }
         // The caller's fork view, not the stored corpus-wide one (R44).
-        let fc = forks.get()?;
+        let fc = &forks.get()?.clusters;
         let is_fork = fc.is_fork(&repo);
         if let Some(cl) = fc.cluster_of(&repo) {
             clusters.insert(cl);
@@ -1995,7 +2073,7 @@ pub fn resolve(conn: &Connection, coordinate: &Coordinate, vis: &Visible) -> Res
     });
     let mut fork_clusters = Vec::new();
     for cl in clusters {
-        let members: Vec<String> = forks.get()?.clusters[cl]
+        let members: Vec<String> = forks.get()?.clusters.clusters[cl]
             .iter()
             .filter(|r| vis.sees(r))
             .cloned()
@@ -2006,6 +2084,10 @@ pub fn resolve(conn: &Connection, coordinate: &Coordinate, vis: &Visible) -> Res
     }
     let dep_repos = dependent_repos_of(conn, eco, &matched, &candidates, vis)?;
     let status = resolve_status(candidates.len(), dep_repos.len());
+    let notes = match candidates.as_slice() {
+        [] => Vec::new(),
+        some => forks.get()?.notes(some.iter().map(|c| c.repo.as_str())),
+    };
     Ok(ResolveOut {
         coordinate: coordinate.to_string(),
         match_kind: if matched == coordinate.name {
@@ -2020,6 +2102,7 @@ pub fn resolve(conn: &Connection, coordinate: &Coordinate, vis: &Visible) -> Res
         fork_clusters,
         non_source_copies: copies,
         dependent_repos: dep_repos.len(),
+        notes,
     })
 }
 
