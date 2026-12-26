@@ -114,8 +114,12 @@ use crate::version::{Scheme, Version};
 /// group or an extra brings may be there at run time; a release of a platform
 /// tells environments apart; the `environments` of uv count for what is
 /// declared; and the note on another version is for another version only. 44 to
-/// 51 were taken beside it.
-pub const RESOLVER_VERSION: &str = "52";
+/// 51 were taken beside it. 55: where versions of uv compare a release or the
+/// name of a platform differently, or versions of Poetry differ on what is
+/// optional, the version of the tool decides; a declaration says of a locked
+/// version what the rows of the lockfile say; and a pin of a requirements file
+/// that differs from the lockfile is noted again. 53 and 54 were taken beside it.
+pub const RESOLVER_VERSION: &str = "55";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

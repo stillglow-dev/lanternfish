@@ -6018,12 +6018,14 @@ fn each_locked_version_has_a_scope_of_its_own() {
         + &end("1.1");
     let cases = [
         ("q/groups", poetry, "poetry.lock", new("\"test\""), false),
+        // Poetry from 2.3 on installs both versions with the project, and 1.8 to
+        // 2.2 the one that it asks for.
         (
             "q/both",
             poetry,
             "poetry.lock",
             new("\"main\", \"test\""),
-            true,
+            false,
         ),
         (
             "q/bounds",
@@ -6074,7 +6076,7 @@ fn each_locked_version_has_a_scope_of_its_own() {
             poetry,
             "poetry.lock",
             limited("\"python_version < '3.12'\""),
-            true,
+            false,
         ),
         ("q/category", poetry, "poetry.lock", category, false),
     ];
@@ -7522,7 +7524,9 @@ fn a_marker_on_a_release_leaves_both_versions() {
             says: vec![],
         });
     }
-    // uv has: it compares texts, and the version of CPython is that of Python.
+    // uv has: it compares texts, but from 0.12.16 on releases of macOS as
+    // versions, and the version of CPython is that of Python.
+    let by_uv: &[&str] = &["1.0; uv version decides runtime"];
     let uv = |marker: &str| {
         uv_app(
             ">=3.11",
@@ -7544,7 +7548,7 @@ fn a_marker_on_a_release_leaves_both_versions() {
         (
             "r/uv-order",
             "platform_release >= '6' and platform_release < '20'",
-            not,
+            by_uv,
         ),
         (
             "r/uv-same",
@@ -7785,8 +7789,8 @@ fn an_optional_package_without_an_extra_depends_on_poetry() {
             id: "p/new",
             files: files(app, &new),
             has: vec![
-                ("solo", &["1.0; depends on Poetry runtime"]),
-                ("left", &["1.0; depends on Poetry runtime"]),
+                ("solo", &["1.0; Poetry version decides runtime"]),
+                ("left", &["1.0; Poetry version decides runtime"]),
                 ("web", &["1.0 compile"]),
             ],
             says: vec![
@@ -8228,4 +8232,374 @@ fn an_override_of_uv_counts_for_its_folder_and_not_beside_a_lockfile() {
         };
         assert_eq!(value, &json!(said), "{id}: {a}");
     }
+}
+
+/// uv before 0.12.16 compares a release of macOS as a text, and later ones as a
+/// version. The lockfile does not say which of them installs it.
+#[test]
+fn a_release_that_versions_of_uv_compare_differently_is_not_certain() {
+    const PUBSUB: &str = "platform_release >= '9' and platform_release < '20'";
+    let lock = |marker: &str| {
+        let own = format!("dependencies = [{}]", uv_need("left", "", marker));
+        uv_app(">=3.11", "", &own)
+            + &uv_entry(
+                "left",
+                "1.0",
+                &format!("dependencies = [{}]", uv_need("more", "", "")),
+            )
+            + &uv_entry("more", "3.0", "")
+    };
+    let files = |marker: &str| {
+        vec![
+            (
+                "pyproject.toml",
+                app(">=3.11", &format!("\"left<2; {marker}\""), ""),
+            ),
+            ("uv.lock", lock(marker)),
+        ]
+    };
+    let mac = format!("{PUBSUB} and sys_platform == 'darwin'");
+    let linux = format!("{PUBSUB} and sys_platform == 'linux'");
+    let case = |id, marker: &str, left, more, says| Locked {
+        id,
+        files: files(marker),
+        has: vec![("left", left), ("more", more)],
+        says,
+    };
+    let open = || {
+        vec![
+            (
+                "any",
+                "pypi:left@==1.0",
+                "runtime",
+                "unverifiable fact_maybe",
+            ),
+            ("direct", "pypi:left@==1.0", "runtime", "unverifiable"),
+            ("any", "pypi:more@==3.0", "runtime", "unverifiable"),
+            ("any", "pypi:left@>=2", "runtime", "contradicted"),
+        ]
+    };
+    let left: &[&str] = &["1.0; uv version decides compile"];
+    let more: &[&str] = &["3.0; uv version decides runtime"];
+    check_locked(&[
+        case("v/any", PUBSUB, left, more, open()),
+        case("v/mac", &mac, left, more, open()),
+        case(
+            "v/linux",
+            &linux,
+            &["1.0; not installed dev"],
+            &["3.0; not installed dev"],
+            vec![],
+        ),
+        case(
+            "v/one",
+            "platform_release >= '9'",
+            &["1.0 compile"],
+            &["3.0 runtime"],
+            vec![("any", "pypi:left@==1.0", "runtime", "supported")],
+        ),
+        // Before 0.11.22 the name of a platform had an order too.
+        case("v/name", "sys_platform > 'darwin'", left, more, open()),
+    ]);
+    let dir = fixture_dir();
+    let of = files(&mac);
+    let of: Vec<(&str, &str)> = of.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    // Another version for each Python, and none of them for certain.
+    let needs = [("1.0", OLD), ("2.0", NEW)]
+        .map(|(v, python)| uv_need("left", v, &format!("{python} and {mac}")))
+        .join(", ");
+    let forks = uv_app(">=3.11", "", &format!("dependencies = [{needs}]"))
+        + &uv_entry("left", "1.0", "")
+        + &uv_entry("left", "2.0", "");
+    let any = app(">=3.11", &format!("\"left; {mac}\""), "");
+    let made = vec![
+        repo(&dir, "v/range", &of),
+        repo(
+            &dir,
+            "v/forks",
+            &[("pyproject.toml", &any), ("uv.lock", &forks)],
+        ),
+    ];
+    let f = build(&dir, made);
+    let core = core_on(&f, &f.graph, &["v/forks"], Arm::Full);
+    assert_eq!(
+        notes_of(&core, "v/forks", "pypi:left"),
+        [
+            "locked_version_not_said 1.0 || 2.0; uv version decides compile lock_multi_version marker"
+        ]
+    );
+    let direct = |c: &str| declares(&core, "v/forks", c, "runtime").0;
+    assert_eq!(direct("pypi:left@==1.0"), "unverifiable");
+    assert_eq!(direct("pypi:left@>=3"), "contradicted");
+    let core = core_on(&f, &f.graph, &["v/range"], Arm::Full);
+    let says = |range: &str| in_range(&core, "v/range", "pypi:left", range, json!({})).0;
+    assert_eq!(
+        (says("==1.0"), says(">=2")),
+        ("unverifiable".into(), "unverifiable".into())
+    );
+}
+
+/// The notes of the build facts of `c` as `value scope notes`.
+fn notes_of(core: &Core, repo: &str, c: &str) -> Vec<String> {
+    let args = json!({"repo": repo, "coordinate": c, "include_lock_only": true});
+    let a = ask(core, "lf_deps_build_facts", args);
+    let rows = a["ok"]["results"]["results"].as_array();
+    let rows = rows.unwrap_or_else(|| panic!("{a}")).iter();
+    let mut all: Vec<String> = rows
+        .map(|r| {
+            let b = &r["build"];
+            let value = b["value"].as_str().or(b["reason"].as_str());
+            let notes = r["notes"].as_array().into_iter().flatten();
+            let notes: Vec<_> = notes.filter_map(|n| n.as_str()).collect();
+            let value = value.unwrap_or("?");
+            format!(
+                "{value} {} {}",
+                r["scope"].as_str().unwrap(),
+                notes.join(" ")
+            )
+        })
+        .collect();
+    all.sort_unstable();
+    all
+}
+
+/// A declaration has the value of the rows of the lockfile, with what these say
+/// of it, and the note on several versions only where there are several.
+#[test]
+fn a_declaration_says_what_the_rows_of_its_lockfile_say() {
+    let dir = fixture_dir();
+    let entry = |name: &str, version: &str, more: &str| {
+        poetry_entry(name, version, "")
+            .replace("python-versions", &format!("{more}\npython-versions"))
+    };
+    let new = POETRY_END.replace("\"2.0\"", "\"2.1\"");
+    // For an extra that is not there, and again for the development.
+    let twice = poetry_app(
+        "left = {version = \"*\", optional = true}",
+        "[tool.poetry.extras]\nx = [\"left\"]\n\n[tool.poetry.group.dev.dependencies]\nleft = \"*\"\n",
+    );
+    // Optional, and of no extra.
+    let lone = poetry_app("solo = {version = \"*\", optional = true}", "");
+    let both = poetry_app(
+        "solo = {version = \"*\", optional = true}",
+        "[tool.poetry.group.dev.dependencies]\nsolo = \"*\"\n",
+    );
+    let named_twice = twice.replace(
+        "left = \"*\"\n",
+        "left = {version = \"*\", markers = \"python_version < '3'\"}\n",
+    );
+    let forks = "left = [{version = \"<2\", markers = \"python_version < '3.12'\"}, {version = \">=2\", markers = \"python_version >= '3.12'\"}]";
+    let old_and_new = poetry_entry("left", "1.0", "") + &poetry_entry("left", "2.0", "");
+    let cases = [
+        (
+            "s/twice",
+            twice.clone(),
+            poetry_entry("left", "1.0", "") + "[extras]\nx = [\"left\"]\n\n" + POETRY_END,
+            "pypi:left",
+            &["1.0 dev", "1.0 optional"][..],
+            &["1.0 dev ", "1.0 optional "][..],
+            ["supported", "supported", "supported"],
+        ),
+        (
+            "s/lone",
+            lone,
+            entry("solo", "1.0", "groups = [\"main\"]")
+                .replace("optional = false", "optional = true")
+                + &new,
+            "pypi:solo",
+            &["1.0; Poetry version decides runtime"],
+            &[
+                "locked_version_not_said 1.0; Poetry version decides optional ",
+                "locked_version_not_said 1.0; Poetry version decides runtime ",
+            ],
+            ["unverifiable", "unverifiable", "unverifiable"],
+        ),
+        (
+            "s/both",
+            both,
+            entry("solo", "1.0", "groups = [\"main\", \"dev\"]") + &new,
+            "pypi:solo",
+            &["1.0 dev", "1.0; Poetry version decides runtime"],
+            &[
+                "1.0 dev ",
+                "locked_version_not_said 1.0; Poetry version decides optional ",
+                "locked_version_not_said 1.0; Poetry version decides runtime ",
+            ],
+            ["supported", "unverifiable", "supported"],
+        ),
+        // Only groups have it: one version, though each has a row.
+        (
+            "s/groups",
+            poetry_app(
+                "solo = {version = \"*\", optional = true}",
+                "[tool.poetry.group.dev.dependencies]\nsolo = \"*\"\n\n[tool.poetry.group.test.dependencies]\nsolo = \"*\"\n",
+            ),
+            entry("solo", "1.0", "groups = [\"dev\", \"test\"]") + &new,
+            "pypi:solo",
+            &["1.0 dev", "1.0 test"],
+            &["1.0 dev ", "1.0 optional ", "1.0 test "],
+            ["supported", "unverifiable", "supported"],
+        ),
+        (
+            "s/named",
+            named_twice,
+            poetry_entry("left", "1.0", "") + "[extras]\nx = [\"left\"]\n\n" + POETRY_END,
+            "pypi:left",
+            &["1.0 optional", "1.0; or none dev"],
+            &[
+                "1.0 optional ",
+                "locked_version_not_said 1.0; or none dev ",
+                "marker_left_out *; python_version < '3' dev ",
+            ],
+            ["supported", "supported", "unverifiable"],
+        ),
+        (
+            "s/forks",
+            poetry_app(
+                forks,
+                "[tool.poetry.group.dev.dependencies]\nleft = \"*\"\n",
+            ),
+            old_and_new + POETRY_END,
+            "pypi:left",
+            &["1.0 compile", "1.0 dev", "2.0 compile", "2.0 dev"],
+            &[
+                "1.0 compile ",
+                "1.0 || 2.0 dev lock_multi_version",
+                "2.0 compile ",
+            ],
+            ["supported", "supported", "supported"],
+        ),
+    ];
+    let made = cases.iter().map(|(id, app, lock, ..)| {
+        repo(&dir, id, &[("pyproject.toml", app), ("poetry.lock", lock)])
+    });
+    let f = build(&dir, made.collect());
+    for (id, _, _, c, rows, facts, says) in &cases {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        assert_eq!(locked(&core, c), *rows, "{id}");
+        assert_eq!(notes_of(&core, id, c), *facts, "{id}");
+        // A claim about a scope, and one about what is declared for it.
+        let exact = format!("{c}@==1.0");
+        for (scope, want) in ["all", "runtime", "dev"].iter().zip(says) {
+            let any = depends(&core, id, &exact, scope).0;
+            assert_eq!(any, *want, "{id} {scope}");
+            // The declaration stands where the lockfile has no row for it.
+            if *id != "s/groups" {
+                assert_eq!(declares(&core, id, &exact, scope).0, *want, "{id} {scope}");
+            }
+        }
+    }
+}
+
+/// The version that a requirements file pins is one that the project declares,
+/// and the lockfile beside it can have another one.
+#[test]
+fn a_pin_that_differs_from_the_lockfile_is_told_at_its_row() {
+    let dir = fixture_dir();
+    let two = uv_app(
+        ">=3.11",
+        "",
+        &format!("dependencies = [{}]", uv_need("web", "", "")),
+    ) + &uv_entry(
+        "web",
+        "1.0",
+        &format!("dependencies = [{}]", uv_need("left", "", "")),
+    ) + &uv_entry("left", "2.0", "");
+    let py = app(">=3.11", "\"web\"", "");
+    let cases = [
+        ("q/other", "left==1.0\n", true),
+        ("q/same", "left==2.0\n", false),
+        // The same version in other words.
+        ("q/zeros", "left==2.0.0\n", false),
+        ("q/any", "left\n", false),
+        ("q/range", "left>=1\n", false),
+        ("q/older", "left<2\n", true),
+        (
+            "q/one-of",
+            "left==1.0; python_version < '3.12'\nleft==2.0; python_version >= '3.12'\n",
+            false,
+        ),
+        (
+            "q/none-of",
+            "left==1.0; python_version < '3.12'\nleft==3.0; python_version >= '3.12'\n",
+            true,
+        ),
+        // pip reads the file for a Python that the project is not for, too.
+        ("q/left-out", "left==1.0; python_version < '3.9'\n", true),
+        (
+            "q/place",
+            "left @ https://example.com/left-1.0.tar.gz\n",
+            false,
+        ),
+        ("q/web", "web==0.9\n", false),
+        ("q/dev", "web==1.0\n", true),
+        ("q/dev-same", "left==2.0\n", false),
+        ("q/dev-other", "left==3.0\n", true),
+        ("q/own", "left==1.0\n", true),
+        ("q/own-same", "left==2.0\n", false),
+        ("q/own-any", "left\n", false),
+        ("q/own-web", "web==1.0\n", false),
+    ];
+    // The project gets another version for the development.
+    let dev = app(
+        ">=3.11",
+        "\"web\"",
+        "[dependency-groups]\ndev = [\"left<2\"]",
+    );
+    let own = format!(
+        "dependencies = [{}]\n\n[package.dev-dependencies]\ndev = [{}]",
+        uv_need("web", "", ""),
+        uv_need("left", "1.0", "")
+    );
+    let three = uv_app(">=3.11", "", &own)
+        + &uv_entry(
+            "web",
+            "1.0",
+            &format!("dependencies = [{}]", uv_need("left", "2.0", "")),
+        )
+        + &uv_entry("left", "1.0", "")
+        + &uv_entry("left", "2.0", "");
+    // Or the same one, which has a row for each scope.
+    let own = dev.replace("left<2", "left");
+    let one = two.replace(
+        "\n[[package]]\nname = \"web\"",
+        &format!(
+            "\n[package.dev-dependencies]\ndev = [{}]\n\n[[package]]\nname = \"web\"",
+            uv_need("left", "", "")
+        ),
+    );
+    assert_ne!(one, two);
+    let made = cases.iter().map(|(id, pins, _)| {
+        let (py, lock) = match id.split('-').next() {
+            Some("q/dev") => (&dev, &three),
+            Some("q/own") => (&own, &one),
+            _ => (&py, &two),
+        };
+        let files = [
+            ("pyproject.toml", py.as_str()),
+            ("requirements.txt", *pins),
+            ("uv.lock", lock.as_str()),
+        ];
+        repo(&dir, id, &files)
+    });
+    let f = build(&dir, made.collect());
+    let mut wrong = Vec::new();
+    for (id, pins, want) in &cases {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let args = json!({"repo": id, "coordinate": "pypi:left", "include_lock_only": true});
+        let a = ask(&core, "lf_deps_build_facts", args);
+        let rows = a["ok"]["results"]["results"].as_array().unwrap().iter();
+        let locked: Vec<bool> = rows
+            .filter(|r| r["role"] == "lock_only" && r["build"]["value"] == "2.0")
+            .map(|r| {
+                r["notes"]
+                    .to_string()
+                    .contains("declared_name_other_version")
+            })
+            .collect();
+        if locked != [*want] {
+            wrong.push(format!("{id} {pins}: {locked:?} {a}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

@@ -2,7 +2,7 @@
 //! §9a, §9c), run through the real parsers.
 
 use super::agreement::snapshot_report;
-use super::eco::resolve_snapshot;
+use super::eco::{all_in_doubt, resolve_snapshot};
 use super::{CheckKind, Fact, ModuleFacts, Role, Slot, ValueKind};
 use crate::model::{Ecosystem, Resolution, SnapshotId};
 
@@ -1622,4 +1622,20 @@ fn an_override_that_says_the_same_is_no_other_version() {
         let (found, ..) = build_of(&[("pyproject.toml", &py)], "left");
         assert_eq!(found.as_deref(), Some(value));
     }
+}
+
+/// Several rows of a lockfile that are not certain say it in the same words when
+/// these are the same for all of them.
+#[test]
+fn versions_in_doubt_keep_what_is_said_of_them() {
+    let all = ["1.0".to_string(), "2.0".to_string()];
+    let of = |rows: [&str; 2]| all_in_doubt(&all, rows.into_iter());
+    assert_eq!(
+        of(["1.0; uv version decides", "2.0; uv version decides"]),
+        "1.0 || 2.0; uv version decides"
+    );
+    assert_eq!(
+        of(["1.0; uv version decides", "2.0; or none"]),
+        "1.0 || 2.0; or none"
+    );
 }

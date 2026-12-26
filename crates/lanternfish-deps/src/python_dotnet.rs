@@ -780,12 +780,17 @@ const NOWHERE: &str = "not installed";
 /// there or not: the lockfile does not say. Of several that may be there each
 /// has all of the versions (`1.0 || 2.0`).
 const PERHAPS: &str = "or none";
+/// The same with what is before it.
+pub(crate) const OR_NONE: &str = "; or none";
 
-/// Stands after the version of an entry that one version of Poetry installs and
-/// another one does not: the lockfile does not say which of them reads it.
-const BY_POETRY: &str = "depends on Poetry";
+/// Stand after the version of an entry that one version of Poetry, or of uv,
+/// installs and another one does not: the lockfile does not say which of them
+/// reads it.
+const BY_POETRY: &str = "Poetry version decides";
+const BY_UV: &str = "uv version decides";
 
-/// The reason of a version that is [`PERHAPS`] there, or [`BY_POETRY`].
+/// The reason of a version that is [`PERHAPS`] there, [`BY_POETRY`] or
+/// [`BY_UV`].
 pub(crate) const NOT_SAID: &str = "locked_version_not_said";
 
 /// Why a locked version has no certain value.
@@ -798,16 +803,18 @@ pub(crate) fn locked_reason(version: &str) -> Option<&'static str> {
     if is(NOWHERE) {
         return Some(LEFT_OUT_BY_MARKER);
     }
-    (is(PERHAPS) || is(BY_POETRY)).then_some(NOT_SAID)
+    [PERHAPS, BY_POETRY, BY_UV]
+        .into_iter()
+        .any(is)
+        .then_some(NOT_SAID)
 }
 
-/// The version of an entry that is [`PERHAPS`] there, or [`BY_POETRY`].
+/// The version of an entry that has the reason [`NOT_SAID`].
 pub(crate) fn without_doubt(version: &str) -> &str {
-    let version_of = version.strip_suffix(PERHAPS);
-    let version_of = version_of.or(version.strip_suffix(BY_POETRY));
-    version_of
-        .and_then(|v| v.strip_suffix("; "))
-        .unwrap_or(version)
+    match locked_reason(version) == Some(NOT_SAID) {
+        true => bare_version(version),
+        false => version,
+    }
 }
 
 /// A locked version without what is said of it.
@@ -4468,7 +4475,8 @@ fn emit_lock(
             Use::In(scopes) => {
                 let version = |scope: Scope, there: Certainty| match there {
                     Certainty::Certain => locked_version.clone(),
-                    Certainty::ByPoetry => qualified(BY_POETRY),
+                    Certainty::ByTool if lock.poetry => qualified(BY_POETRY),
+                    Certainty::ByTool => qualified(BY_UV),
                     Certainty::Open => match one_of.get(&(i, scope)) {
                         None => qualified(PERHAPS),
                         all => all.cloned(),
@@ -10504,7 +10512,7 @@ version = "1"
             "c 1.0 runtime",
             "c 1.0 test",
             "d 1.0; not installed dev",
-            "e 1.0; depends on Poetry runtime",
+            "e 1.0; Poetry version decides runtime",
         ];
         assert_eq!(of(&bare, &entries, "2.1"), want);
         // Before 1.5 there is one word, and it is `main` for a package of both.
@@ -11234,7 +11242,7 @@ source = { registry = "https://pypi.org/simple" }
         assert_eq!(of("groups = [\"main\"]\nmarkers = \"<empty>\""), not);
         assert_eq!(
             of("groups = [\"main\"]"),
-            ["solo 1.0; depends on Poetry runtime"]
+            ["solo 1.0; Poetry version decides runtime"]
         );
     }
 
@@ -11284,6 +11292,300 @@ source = { registry = "https://pypi.org/simple" }
             "left 3.0 dev",
         ];
         assert_eq!(rows, want);
+    }
+
+    /// The rows for a project of Poetry and its lockfile, each entry with what
+    /// it says after its version.
+    fn rows_of_poetry(py: &str, entries: &[(&str, &str, &str)], end: &str) -> Vec<String> {
+        let mut lock = String::new();
+        for (name, version, more) in entries {
+            lock += &format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n{more}\n");
+        }
+        let v = if lock.contains("groups = ") {
+            "2.1"
+        } else {
+            "2.0"
+        };
+        lock += &format!("{end}[metadata]\nlock-version = \"{v}\"\npython-versions = \"^3.11\"\n");
+        let py = format!(
+            "[tool.poetry]\nname = \"app\"\n[tool.poetry.dependencies]\npython = \"^3.11\"\n{py}"
+        );
+        locked_rows(&run(&[
+            file("pyproject.toml", &py),
+            file("poetry.lock", &lock),
+        ]))
+    }
+
+    /// What an extra brings goes by the names of packages: with it Poetry
+    /// installs an optional package that another optional one needs, also where
+    /// the extra itself does not lead to it.
+    #[test]
+    fn an_extra_installs_what_another_optional_package_needs() {
+        let win = "markers = \"sys_platform == 'win32'\"";
+        let py = "web = \"*\"\nb = {version = \"*\", optional = true}\na = {version = \"*\", optional = true, markers = \"sys_platform == 'linux'\"}\n[tool.poetry.extras]\nx = [\"a\"]\n";
+        let need = |what: &str, on: &str| {
+            format!("optional = true\n[package.dependencies]\n{what} = {{version = \"*\"{on}}}")
+        };
+        let on_win = format!(", {win}");
+        let of = |b: &str, more: &[(&str, &str, &str)]| {
+            let a = need("left", &on_win);
+            let mut all = vec![("a", "1.0", a.as_str()), ("b", "1.0", b)];
+            let left = need("more", "");
+            all.extend([
+                ("left", "1.0", left.as_str()),
+                ("more", "1.0", "optional = true"),
+            ]);
+            all.push(("web", "1.0", ""));
+            all.extend(more);
+            rows_of_poetry(py, &all, "[extras]\nx = [\"a\"]\n")
+        };
+        // `b` has `a` on Windows, and with the extra it is installed there.
+        assert_eq!(
+            of(&need("a", &on_win), &[]),
+            [
+                "a 1.0 optional",
+                "b 1.0; not installed optional",
+                "left 1.0 optional",
+                "more 1.0 optional",
+                "web 1.0 compile"
+            ]
+        );
+        // Without `a` there, Poetry 1.8 alone goes from it to `left`.
+        assert_eq!(
+            of(&need("left", &on_win), &[]),
+            [
+                "a 1.0 optional",
+                "b 1.0; not installed optional",
+                "left 1.0; Poetry version decides optional",
+                "more 1.0; Poetry version decides optional",
+                "web 1.0 compile"
+            ]
+        );
+        // With several versions of a package that is not certain.
+        let two = of(
+            &need("left", &on_win),
+            &[("odd", "1.0", ""), ("odd", "2.0", "")],
+        );
+        assert_eq!(two[2], "left 1.0; or none optional");
+        // What no name leads to stays out.
+        let none = rows_of_poetry(
+            py,
+            &[
+                ("a", "1.0", "optional = true"),
+                ("b", "1.0", &need("left", "")),
+                ("left", "1.0", "optional = true"),
+            ],
+            "[extras]\nx = [\"a\"]\n",
+        );
+        assert_eq!(none[2], "left 1.0; not installed optional");
+    }
+
+    /// A package of an extra that a group has too can be in a lockfile with
+    /// groups as if the project itself needed it. Poetry from 2.3 on installs it
+    /// then, and 1.8 to 2.2 do not.
+    #[test]
+    fn a_package_of_an_extra_and_a_group_depends_on_the_version_of_poetry() {
+        let of = |main: &str, group: &str, groups: &str| {
+            let py = format!(
+                "{main}\n[tool.poetry.extras]\nx = [\"left\"]\n[tool.poetry.group.dev.dependencies]\n{group}\n"
+            );
+            let left = format!("{groups}\n[package.dependencies]\nsub = \"*\"");
+            let all = [("left", "1.0", left.as_str()), ("sub", "1.0", groups)];
+            rows_of_poetry(&py, &all, "[extras]\nx = [\"left\"]\n")
+        };
+        let optional = "left = {version = \"*\", optional = true}";
+        let both = "groups = [\"main\", \"dev\"]";
+        assert_eq!(
+            of(optional, "left = \"*\"", both),
+            [
+                "left 1.0 dev",
+                "left 1.0 optional",
+                "left 1.0; Poetry version decides runtime",
+                "sub 1.0 dev",
+                "sub 1.0 optional",
+                "sub 1.0; Poetry version decides runtime"
+            ]
+        );
+        // With the marker of the extra it is not there without it.
+        let marked = format!("{both}\nmarkers = {{main = \"extra == \\\"x\\\"\"}}");
+        assert_eq!(
+            of(optional, "left = \"*\"", &marked),
+            [
+                "left 1.0 dev",
+                "left 1.0 optional",
+                "sub 1.0 dev",
+                "sub 1.0 optional"
+            ]
+        );
+        // What the project needs as well is there with every version.
+        let with = format!("{optional}\nsub = \"*\"");
+        assert!(of(&with, "left = \"*\"", both).contains(&"sub 1.0 compile".to_string()));
+        // The markers on the way to it are never met together.
+        let mac = "left = {version = \"*\", markers = \"sys_platform == 'darwin'\"}";
+        let left = "groups = [\"main\"]\nmarkers = \"sys_platform == 'darwin'\"\n[package.dependencies]\nsub = {version = \"*\", markers = \"sys_platform == 'linux'\"}";
+        let py = format!("{mac}\n[tool.poetry.group.dev.dependencies]\nsub = \"*\"\n");
+        assert_eq!(
+            rows_of_poetry(&py, &[("left", "1.0", left), ("sub", "1.0", both)], ""),
+            [
+                "left 1.0 compile",
+                "sub 1.0 dev",
+                "sub 1.0; Poetry version decides runtime"
+            ]
+        );
+        // Nothing that is known needs it: the lockfile is believed.
+        let older = of("", "", both);
+        assert!(older.contains(&"left 1.0 runtime".to_string()), "{older:?}");
+    }
+
+    /// A version that needs another one than can be there is not there, and so
+    /// the one beside it is certain, as with Poetry 1.8 to 2.5.
+    #[test]
+    fn a_version_whose_needs_cannot_be_met_leaves_the_other_certain() {
+        let two = "p2 = [{version = \"<2\", markers = \"python_version < '3.12'\"}, {version = \">=2\", markers = \"python_version >= '3.12'\"}]\n";
+        let needs = |what: &str| format!("[package.dependencies]\np2 = {what}");
+        let of = |need: &str| {
+            let need = needs(need);
+            let all = [
+                ("p0", "1.0", ""),
+                ("p0", "2.0", need.as_str()),
+                ("p2", "1.0", ""),
+                ("p2", "3.0", ""),
+            ];
+            let rows = rows_of_poetry(&format!("p0 = \"*\"\n{two}"), &all, "");
+            rows[..rows.len() - 2].to_vec()
+        };
+        assert_eq!(of("\"<2\""), ["p0 1.0 compile", "p0 2.0 compile"]);
+        // Met everywhere: the highest one.
+        assert_eq!(of("\"*\""), ["p0 1.0; not installed dev", "p0 2.0 compile"]);
+        // None of the versions in the lockfile fits: it is older than this.
+        let unfit = ["p0 1.0 || 2.0 compile"; 2];
+        assert_eq!(of("\"9\""), unfit);
+        // A marker that is not known does not leave one out.
+        let odd = of("{version = \"<2\", markers = \"python_version in '3.12 3.13'\"}");
+        assert_eq!(odd, ["p0 1.0 || 2.0 compile"; 2]);
+        // One that only an extra of the package needs does not either.
+        let extra = of("{version = \"<2\", optional = true}");
+        assert_eq!(extra, ["p0 1.0; not installed dev", "p0 2.0 compile"]);
+        // None of several that it could be is left.
+        let need = needs("\">=2\"");
+        let all = [
+            ("p0", "1.0", ""),
+            ("p0", "2.0", need.as_str()),
+            ("p2", "1.0", ""),
+            ("p2", "2.0", ""),
+            ("p2", "3.0", ""),
+        ];
+        let rows = rows_of_poetry("p0 = \"*\"\np2 = \"<2\"\n", &all, "");
+        assert_eq!(rows[..2], ["p0 1.0 compile", "p0 2.0; not installed dev"]);
+        // Along a row of packages.
+        let first = needs("\"<2\"");
+        let rows = rows_of_poetry(
+            &format!("p0 = \"*\"\n{two}"),
+            &[
+                ("p0", "1.0", ""),
+                ("p0", "2.0", "[package.dependencies]\np1 = \">=2\""),
+                ("p1", "1.0", ""),
+                ("p1", "2.0", &first),
+                ("p2", "1.0", ""),
+                ("p2", "3.0", ""),
+            ],
+            "",
+        );
+        assert_eq!(rows[..2], ["p0 1.0 compile", "p0 2.0 compile"]);
+    }
+
+    /// A bound under a marker that is not known does not refuse a version, and so
+    /// what needs that version may be there.
+    #[test]
+    fn a_bound_that_may_not_count_refuses_nothing() {
+        let odd = "[package.dependencies]\nx = {version = \"<2\", markers = \"python_version in '3.11 3.12'\"}";
+        let all = [
+            ("old", "1.0", odd),
+            ("x", "1.0", ""),
+            ("x", "2.0", ""),
+            ("y", "1.0", ""),
+            ("y", "2.0", "[package.dependencies]\nx = \">=2\""),
+        ];
+        let py = "old = \"*\"\nx = \"*\"\ny = \"*\"\n";
+        assert_eq!(
+            rows_of_poetry(py, &all, "")[1..],
+            [
+                "x 1.0 || 2.0 compile",
+                "x 1.0 || 2.0 compile",
+                "y 1.0 || 2.0 compile",
+                "y 1.0 || 2.0 compile"
+            ]
+        );
+    }
+
+    /// With many groups not each of their combinations is looked at: a version
+    /// that nothing refuses may be there, and one that the project refuses not.
+    #[test]
+    fn with_many_groups_a_version_that_is_refused_is_not_there() {
+        let entries = [
+            ("left", "1.0", ""),
+            ("left", "2.0", ""),
+            ("left", "3.0", ""),
+            ("tool", "1.0", ""),
+            ("web", "1.0", "[package.dependencies]\nleft = \"*\""),
+        ];
+        let groups: String = ["dev", "docs", "test"]
+            .map(|g| format!("[tool.poetry.group.{g}.dependencies]\ntool = \"*\"\n"))
+            .concat();
+        let py = format!("left = \"<3\"\nweb = \"*\"\n{groups}");
+        let rows = rows_of_poetry(&py, &entries, "");
+        assert_eq!(
+            rows[..3],
+            [
+                "left 1.0; or none compile",
+                "left 2.0 compile",
+                "left 3.0; not installed dev"
+            ]
+        );
+    }
+
+    /// What rests on one of very many releases is not certain for Poetry either.
+    #[test]
+    fn a_package_for_one_of_very_many_releases_is_not_certain() {
+        let on =
+            |i: usize| format!("{{version = \"*\", markers = \"platform_release >= '{i}.0'\"}}");
+        for (n, want) in [(3, "left 1.0 compile"), (90, "left 1.0; or none compile")] {
+            let more: String = (0..n).map(|i| format!("m{i} = {}\n", on(i + 10))).collect();
+            let py = format!("left = {}\n{more}", on(9));
+            for two in [&[][..], &[("two", "1.0", ""), ("two", "2.0", "")]] {
+                let mut all = vec![("left", "1.0", "")];
+                all.extend(two);
+                let py = if two.is_empty() {
+                    py.clone()
+                } else {
+                    format!("{py}two = \"*\"\n")
+                };
+                assert_eq!(rows_of_poetry(&py, &all, "")[0], want, "{n} {two:?}");
+            }
+        }
+    }
+
+    /// Something that only one of two possible versions brings is not certain,
+    /// though which version of it that is does not depend on them.
+    #[test]
+    fn what_one_of_two_versions_brings_is_not_certain() {
+        let py = "p0 = \"*\"\np1 = \"*\"\np2 = {version = \"*\", optional = true}\n[tool.poetry.extras]\nx = [\"p2\"]\n";
+        let all = [
+            ("p0", "1.0", ""),
+            (
+                "p0",
+                "2.0",
+                "[package.dependencies]\np1 = \"<2\"\np2 = \"*\"",
+            ),
+            ("p1", "1.0", ""),
+            ("p1", "2.0", ""),
+            ("p2", "2.0", ""),
+        ];
+        let rows = rows_of_poetry(py, &all, "[extras]\nx = [\"p2\"]\n");
+        assert_eq!(
+            rows[rows.len() - 2..],
+            ["p2 2.0 optional", "p2 2.0; or none runtime"]
+        );
     }
 
     /// Many groups, each with a choice between versions, and many rounds of it.

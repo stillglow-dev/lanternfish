@@ -28,8 +28,8 @@ use crate::model::{
 };
 use crate::parser::{FileKind, NeverIndexContent, ParseOutput, SourceFile};
 use crate::python_dotnet::{
-    LEFT_OUT_BY_MARKER, bare_version, has_place, has_row_per_scope, is_left_out, is_one_of,
-    left_out_reason, locked_reason, without_doubt,
+    LEFT_OUT_BY_MARKER, OR_NONE, bare_version, has_place, has_row_per_scope, is_left_out,
+    is_one_of, left_out_reason, locked_reason, without_doubt,
 };
 use crate::version::{Version, is_wanted, parse_range};
 
@@ -2096,6 +2096,8 @@ fn module_facts(
     let mut facts = Vec::new();
     // The versions in the lockfiles that the declarations of a name get.
     let mut selected: HashMap<&str, HashSet<&str>> = HashMap::new();
+    // What requirements files ask for: no `uv.lock` or `poetry.lock` is for them.
+    let mut beside: HashMap<&str, Vec<DeclValue>> = HashMap::new();
 
     for d in &decls {
         let name = d.coordinate.name.as_str();
@@ -2243,6 +2245,18 @@ fn module_facts(
             notes.insert(n.clone());
         }
 
+        // Python requirements files are not covered by poetry.lock /
+        // uv.lock: only rows of the same file (a pip-compile output) lock
+        // them, and an exact `==` there is itself the pin.
+        let py_req = e == Ecosystem::Pypi
+            && !matches!(
+                basename(&d.provenance.path),
+                "pyproject.toml" | "setup.cfg" | "setup.py"
+            );
+        if py_req && !raw.is_some_and(is_left_out) {
+            beside.entry(name).or_default().push(dv.clone());
+        }
+
         if is_pin {
             notes.insert("requirements_pin".into());
             facts.push(make_fact(
@@ -2280,14 +2294,6 @@ fn module_facts(
             ));
             continue;
         }
-        // Python requirements files are not covered by poetry.lock /
-        // uv.lock: only rows of the same file (a pip-compile output) lock
-        // them, and an exact `==` there is itself the pin.
-        let py_req = e == Ecosystem::Pypi
-            && !matches!(
-                basename(&d.provenance.path),
-                "pyproject.toml" | "setup.cfg" | "setup.py"
-            );
         if py_req
             && dv.kind == ValueKind::Exact
             && !locks
@@ -2396,8 +2402,7 @@ fn module_facts(
             Pick::One(i) => {
                 let l = locks[i];
                 used[i] |= !apart(l, d);
-                // What asks for it is there, and so is this.
-                let lv = without_doubt(&lockv[i]).to_string();
+                let lv = lockv[i].clone();
                 if self_v.contains(&lv) {
                     notes.insert("lock_self_resolves_to_entry".into());
                 }
@@ -2408,7 +2413,7 @@ fn module_facts(
                         CheckKind::LockUnchecked
                     }
                 } else {
-                    compare(e, &dv, &lv).unwrap_or(CheckKind::LockUnchecked)
+                    compare(e, &dv, without_doubt(&lv)).unwrap_or(CheckKind::LockUnchecked)
                 };
                 let mut bh = hops.clone();
                 bh.push(Hop::new("lock", cite(&l.provenance)));
@@ -2434,7 +2439,10 @@ fn module_facts(
                 }
                 vs.sort();
                 vs.dedup();
-                notes.insert("lock_multi_version".into());
+                // One version can have a row for each of two scopes.
+                if vs.len() > 1 {
+                    notes.insert("lock_multi_version".into());
+                }
                 let all_in = vs
                     .iter()
                     .map(|v| compare(e, &dv, v))
@@ -2451,17 +2459,18 @@ fn module_facts(
                 } else {
                     ValueKind::Range
                 };
-                build = Some((
-                    DeclValue {
+                // One that is there for certain is enough.
+                let mut doubts = is.iter().map(|&i| locked_reason(&lockv[i]).is_some());
+                let value = match doubts.all(|d| d) {
+                    true => locked_value(all_in_doubt(&vs, is.iter().map(|&i| &*lockv[i]))),
+                    false => DeclValue {
                         value: Some(vs.join(" || ")),
                         kind: k,
                         reason: None,
                         notes: Vec::new(),
                     },
-                    "lockfile",
-                    bh,
-                    SEQ_LOCK,
-                ));
+                };
+                build = Some((value, "lockfile", bh, SEQ_LOCK));
             }
             Pick::None => {
                 check = if internal {
@@ -2596,11 +2605,23 @@ fn module_facts(
             true => unresolved("lock_without_version", ""),
             false => locked_value(lv),
         };
-        // Beside a declaration for which the lockfile has a version, one that is
-        // another one.
-        let other = selected
-            .get(l.coordinate.name.as_str())
-            .is_some_and(|s| versions_of(e, &lockv[i]).all(|v| !s.contains(v)));
+        // Beside a declaration for which the lockfile has a version, or that is
+        // for a version itself, one that is another one.
+        let name = l.coordinate.name.as_str();
+        let (got, asked) = (selected.get(name), beside.get(name));
+        let is_other = |v: &str| {
+            let of = |d: &DeclValue| (d.kind, compare(e, d, v));
+            let asked: Vec<_> = asked.into_iter().flatten().map(of).collect();
+            let left_out = |c: &Option<CheckKind>| *c == Some(CheckKind::LockOutsideDeclared);
+            // Where every file asks for another one that is said, also when the
+            // project itself gets this one.
+            if !asked.is_empty() && asked.iter().all(|(_, c)| left_out(c)) {
+                return true;
+            }
+            let same = (ValueKind::Exact, Some(CheckKind::Agree));
+            got.is_some_and(|got| !got.contains(v)) && !asked.contains(&same)
+        };
+        let other = versions_of(e, &lockv[i]).all(is_other);
         let mut notes = BTreeSet::new();
         if other {
             notes.insert("declared_name_other_version".to_string());
@@ -2740,6 +2761,15 @@ fn versions_of(e: Ecosystem, locked: &str) -> impl Iterator<Item = &str> {
     version.split(if python { " || " } else { "\0" })
 }
 
+/// The versions `all` of the rows `locked` of a lockfile, none of which is
+/// there for certain, with what is said of them.
+pub(super) fn all_in_doubt<'t>(all: &[String], locked: impl Iterator<Item = &'t str>) -> String {
+    let doubt = |v: &'t str| &v[bare_version(v).len()..];
+    let doubts: BTreeSet<&str> = locked.map(doubt).collect();
+    let one = doubts.first().filter(|_| doubts.len() == 1);
+    format!("{}{}", all.join(" || "), one.unwrap_or(&OR_NONE))
+}
+
 /// The value of an entry of a lockfile.
 fn locked_value(version: String) -> DeclValue {
     if let Some(why) = locked_reason(&version) {
@@ -2796,9 +2826,9 @@ fn pick_lock(
             // one that is installed, also beside one that fits.
             let placed = |i: usize| e == Ecosystem::Pypi && has_place(&lockv[i]);
             let fit = |c| matches!(c, Some(CheckKind::Agree | CheckKind::LockWithinRange));
-            let among = |own: bool| {
+            let among = |near: &dyn Fn(usize) -> bool| {
                 let here = |i: usize| {
-                    !(own && apart(locks[i], d))
+                    near(i)
                         && !(e == Ecosystem::Pypi
                             && locked_reason(&lockv[i]) == Some(LEFT_OUT_BY_MARKER))
                 };
@@ -2810,10 +2840,16 @@ fn pick_lock(
                 }
             };
             // Each version that is there in the scope of `d`, for some version
-            // of Python, may be the one; without any, those of other scopes.
-            let mut fits = among(true);
+            // of Python, may be the one; without any, those of other scopes, for
+            // what the project runs with first those that it runs with.
+            use crate::model::Scope;
+            let runs = |s: Scope| matches!(s, Scope::Compile | Scope::Runtime | Scope::Optional);
+            let mut fits = among(&|i| !apart(locks[i], d));
             if fits.is_empty() {
-                fits = among(false);
+                fits = among(&|i| runs(locks[i].scope) == runs(d.scope));
+            }
+            if fits.is_empty() {
+                fits = among(&|_| true);
             }
             if cands.iter().any(|i| has_row_per_scope(locks[*i])) {
                 return match fits.as_slice() {

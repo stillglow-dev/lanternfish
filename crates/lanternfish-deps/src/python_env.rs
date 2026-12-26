@@ -9,6 +9,11 @@
 //! in which these comparisons can end. What is not known (a platform with a name
 //! that is not listed here, a comparison that is not understood) is in the wider
 //! of two sets and not in the other.
+//!
+//! Versions of uv compare differently ([`Rule`]), and no lockfile says which one
+//! installs it: its `revision` tells at most which one wrote it, and an older uv
+//! reads it too. So each rule has environments of its own, and what is certain
+//! is there with every rule ([`Envs::told_in`]).
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -24,13 +29,16 @@ const MAX_MARKER: usize = 1 << 16;
 /// With more comparisons than these, those of the version of Python, or of the
 /// platform, are not looked at.
 const MAX_PYTHONS: usize = 128;
-const MAX_PLACES: usize = 64;
-/// The same for those of the release, or of the version, of a platform.
-const MAX_KERNELS: usize = 16;
+const MAX_PLACES: usize = 256;
+/// The same for those of the release, or of the version, of a platform. A
+/// project with all of `pyobjc` has some 20.
+const MAX_KERNELS: usize = 64;
 /// Most texts that are looked for in one of them.
 const MAX_PARTS: usize = 3;
-/// Most environments that are told apart.
+/// Most environments that are told apart, and most with the releases and
+/// versions of the platforms.
 const MAX_ENVS: usize = 2048;
+const MAX_ALL_ENVS: usize = 1 << 14;
 
 /// Some of the environments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,13 +328,13 @@ fn known(key: Key, text: &str) -> bool {
     match key {
         Key::Sys => platforms.any(|p| p.0 == Some(text)),
         Key::System => platforms.any(|p| p.1 == Some(text)),
-        Key::Os => matches!(text, "posix" | "nt" | "java"),
         Key::Machine => platforms.any(|p| p.3.contains(&Some(text))),
         Key::Implementation => {
             text == "Jython" || IMPLEMENTATIONS.iter().flatten().any(|i| i.0 == text)
         }
         Key::ImplementationName => IMPLEMENTATIONS.iter().flatten().any(|i| i.1 == text),
-        Key::Release | Key::Version | Key::ImplementationVersion => false,
+        // Every place has a name for its kind of system.
+        Key::Os | Key::Release | Key::Version | Key::ImplementationVersion => false,
     }
 }
 
@@ -349,7 +357,11 @@ impl Place {
         })
     }
 
-    fn meets(&self, key: Key, test: Test, text: &str) -> Option<bool> {
+    fn is_darwin(&self) -> bool {
+        self.sys == Some("darwin")
+    }
+
+    fn meets(&self, key: Key, test: Test, text: &str, rule: Rule) -> Option<bool> {
         let value = match key {
             Key::Sys => self.sys,
             Key::System => self.system,
@@ -359,6 +371,12 @@ impl Place {
             Key::ImplementationName => self.implementation.map(|i| i.1),
             Key::Release | Key::Version | Key::ImplementationVersion => None,
         };
+        let test = match test {
+            // A name has no order.
+            Test::Below | Test::Above if rule != Rule::Texts => return Some(false),
+            Test::AtMost | Test::AtLeast if rule != Rule::Texts => Test::Is,
+            test => test,
+        };
         Some(match (test, value) {
             (Test::Is, Some(v)) => v == text,
             (Test::IsNot, Some(v)) => v != text,
@@ -366,7 +384,7 @@ impl Place {
             (Test::NotIn, Some(v)) => !text.contains(v),
             (Test::Has, Some(v)) => v.contains(text),
             (Test::HasNot, Some(v)) => !v.contains(text),
-            // By the order of the texts, as uv does it.
+            // By the order of the texts.
             (Test::Below, Some(v)) => v < text,
             (Test::AtMost, Some(v)) => v <= text,
             (Test::Above, Some(v)) => v > text,
@@ -378,17 +396,67 @@ impl Place {
     }
 }
 
+/// How a tool compares what is not a version of Python.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    /// uv before 0.11.22: everything by the order of the texts.
+    Texts,
+    /// uv from 0.11.22 on: only a release and a version of a platform have an
+    /// order, that of the texts. For anything else `<=` is `==`, and nothing
+    /// meets `<`.
+    Names,
+    /// uv from 0.12.16 on: on macOS a release is a version, where the marker
+    /// has one.
+    Releases,
+    /// Poetry: every release is a version, and nothing else has an order.
+    Poetry,
+}
+
+const RULES_OF_UV: [Rule; 3] = [Rule::Texts, Rule::Names, Rule::Releases];
+
+/// The digits that a release starts with: `6.5.0` of `6.5.0-13-generic`. Both
+/// tools leave the rest out.
+fn plain_version(text: &str) -> &str {
+    let end = text.find(|c: char| !(c.is_ascii_digit() || c == '.'));
+    text[..end.unwrap_or(text.len())].trim_end_matches('.')
+}
+
+/// The range of releases that `test` with `text` is for, where the rule
+/// compares versions; `None` where it compares texts.
+fn releases_of(test: Test, text: &str, rule: Rule) -> Option<Range> {
+    let op = match test {
+        Test::Is => "==",
+        Test::IsNot => "!=",
+        Test::Below => "<",
+        Test::AtMost => "<=",
+        Test::Above => ">",
+        Test::AtLeast => ">=",
+        _ => return None,
+    };
+    let text = text.trim();
+    let every = text
+        .strip_suffix(".*")
+        .filter(|_| matches!(test, Test::Is | Test::IsNot));
+    let version = every.unwrap_or(text);
+    if rule != Rule::Poetry {
+        Version::parse(Ecosystem::Pypi, version)?;
+    }
+    let plain = plain_version(version);
+    Version::parse(Ecosystem::Pypi, plain)?;
+    let all = if every.is_some() { ".*" } else { "" };
+    parse_range(Ecosystem::Pypi, &format!("{op}{plain}{all}"))
+}
+
 /// How each of some comparisons of one text that cannot be listed ends; `None`
 /// where that is not known.
 type Ends = Vec<Option<bool>>;
 
-/// Each way in which `tests` of the release, or of the version, of a platform
-/// can end together. Without any there is one.
-fn ends_of(tests: &[&(Key, Test, String)], poetry: bool) -> Vec<Ends> {
+/// Each way in which `tests` of the release (or with `false` of the version) of
+/// a platform can end together. Without any there is one.
+fn ends_of(tests: &[&(Key, Test, String)], release: bool, rule: Rule, darwin: bool) -> Vec<Ends> {
     if tests.is_empty() || tests.len() > MAX_KERNELS {
         return vec![vec![None; tests.len()]];
     }
-    step(tests.len() * tests.len());
     let is_part = |t: Test| matches!(t, Test::In | Test::NotIn | Test::Has | Test::HasNot);
     let not = |t: Test| matches!(t, Test::NotIn | Test::HasNot);
     // What is looked for in it, or it in what, can be there or not.
@@ -401,42 +469,51 @@ fn ends_of(tests: &[&(Key, Test, String)], poetry: bool) -> Vec<Ends> {
     }
     let known_parts = parts.len() <= MAX_PARTS;
     let ways = if known_parts { 1 << parts.len() } else { 1 };
-    // Poetry compares releases as versions, and all other texts are texts.
-    let as_version = |key: Key| poetry && key == Key::Release;
+    let as_versions = release && (rule == Rule::Poetry || rule == Rule::Releases && darwin);
     let ranges: Vec<Option<Range>> = tests
         .iter()
-        .map(|(key, test, text)| {
-            let op = match test {
-                Test::Is => "==",
-                Test::IsNot => "!=",
-                Test::Below => "<",
-                Test::AtMost => "<=",
-                Test::Above => ">",
-                Test::AtLeast => ">=",
-                _ => return None,
-            };
-            Version::parse(Ecosystem::Pypi, text).filter(|_| as_version(*key))?;
-            parse_range(Ecosystem::Pypi, &format!("{op}{text}"))
-        })
+        .filter(|_| as_versions)
+        .map(|(_, test, text)| releases_of(*test, text, rule))
         .collect();
-    // Before all of the texts, each of them, and right after it.
-    let mut values: Vec<String> = vec![String::new(), "0".into()];
-    for (key, _, text) in tests.iter().filter(|t| !is_part(t.1)) {
-        let after = if as_version(*key) { ".0.0.1" } else { "\u{1}" };
-        values.extend([text.clone(), format!("{text}{after}")]);
+    // Before all of the texts, each of them, and right after it. Those that are
+    // not one of the texts stand for many.
+    let mut values: Vec<(String, bool)> = vec![(String::new(), false), ("0".into(), false)];
+    for (_, _, text) in tests.iter().filter(|t| !is_part(t.1)) {
+        values.extend([(text.clone(), true), (format!("{text}\u{1}"), false)]);
+        if as_versions {
+            let plain = plain_version(text.trim());
+            // The same version with up to three numbers, as real ones have.
+            let zeros = ["", ".0", ".0.0"].into_iter();
+            let all = zeros.map(|zeros| (format!("{plain}{zeros}"), true));
+            values.extend(all.filter(|(v, _)| v == plain || v.matches('.').count() < 3));
+            values.push((format!("{plain}.0.0.1"), false));
+        }
     }
+    step(values.len() * ways * tests.len());
+    let mut seen: HashSet<Ends> = HashSet::new();
     let mut out: Vec<Ends> = Vec::new();
-    for value in &values {
+    for (value, is_one) in &values {
         let version = Version::parse(Ecosystem::Pypi, value);
+        // A release that is compared as a version is one.
+        if as_versions && version.is_none() {
+            continue;
+        }
         for way in 0..ways {
-            let end = |(i, (key, test, text)): (usize, &&(Key, Test, String))| {
+            let end = |(i, (_, test, text)): (usize, &&(Key, Test, String))| {
                 if is_part(*test) {
                     let has = matches!(test, Test::Has | Test::HasNot);
+                    if *is_one {
+                        let there = match has {
+                            true => value.contains(text.as_str()),
+                            false => text.contains(value.as_str()),
+                        };
+                        return Some(there != not(*test));
+                    }
                     let at = parts.iter().position(|p| *p == (has, text.as_str()))?;
                     return known_parts.then_some((way >> at & 1 == 1) != not(*test));
                 }
-                if as_version(*key) {
-                    return ranges[i].as_ref()?.admits(version.as_ref()?);
+                if let Some(Some(range)) = ranges.get(i) {
+                    return range.admits(version.as_ref()?);
                 }
                 Some(match test {
                     Test::Is => value == text,
@@ -448,9 +525,7 @@ fn ends_of(tests: &[&(Key, Test, String)], poetry: bool) -> Vec<Ends> {
                 })
             };
             let ends: Ends = tests.iter().enumerate().map(end).collect();
-            // Poetry installs nothing where the release is no version.
-            let unread = version.is_none() && tests.iter().any(|t| as_version(t.0));
-            if !unread && !out.contains(&ends) {
+            if seen.insert(ends.clone()) {
                 out.push(ends);
             }
         }
@@ -458,22 +533,20 @@ fn ends_of(tests: &[&(Key, Test, String)], poetry: bool) -> Vec<Ends> {
     out
 }
 
-/// How `tests` end for each release and version of a platform.
-fn kernels_of(tests: &[(Key, Test, String)], poetry: bool) -> Vec<Ends> {
+/// How `tests` end for each release and version of a platform; empty when there
+/// are more than `most` ways.
+fn kernels_of(tests: &[(Key, Test, String)], most: usize, rule: Rule, darwin: bool) -> Vec<Ends> {
     let of = |key: Key| -> Vec<usize> {
         let all = tests.iter().enumerate();
         all.filter(|(_, t)| t.0 == key).map(|(i, _)| i).collect()
     };
-    let ends = |at: &[usize]| {
+    let ends = |at: &[usize], release: bool| {
         let of: Vec<_> = at.iter().map(|i| &tests[*i]).collect();
-        ends_of(&of, poetry)
+        ends_of(&of, release, rule, darwin)
     };
     let (releases, versions) = (of(Key::Release), of(Key::Version));
-    if releases.is_empty() && versions.is_empty() {
-        return Vec::new();
-    }
-    let (by_release, by_version) = (ends(&releases), ends(&versions));
-    if (by_release.len() * by_version.len()).saturating_mul(tests.len()) > MAX_ENVS * MAX_PLACES {
+    let (by_release, by_version) = (ends(&releases, true), ends(&versions, false));
+    if by_release.len() * by_version.len() > most {
         return Vec::new();
     }
     step(by_release.len() * by_version.len() * tests.len());
@@ -490,16 +563,188 @@ fn kernels_of(tests: &[(Key, Test, String)], poetry: bool) -> Vec<Ends> {
     out
 }
 
+/// A platform with an implementation of Python, a release and a version, as far
+/// as the comparisons of a lockfile tell it from others.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Host {
+    /// How each of [`Conditions::tests`] ends.
+    ends: Ends,
+    /// Whether Python is CPython, where that is asked for.
+    cpython: bool,
+}
+
+/// The hosts by `rule`; empty when there are more than `most`. Without `kernels`
+/// nothing is known of releases and versions.
+fn hosts_of(conditions: &Conditions, rule: Rule, most: usize, kernels: bool) -> Vec<Host> {
+    let tests = &conditions.tests;
+    let some = tests.iter().any(|t| is_of_kernel(t.0));
+    let [others, darwins] = [false, true].map(|darwin| match some && kernels {
+        true => kernels_of(tests, most, rule, darwin),
+        false => vec![vec![None; tests.len()]],
+    });
+    if others.is_empty() || darwins.is_empty() {
+        return Vec::new();
+    }
+    let mut seen: HashSet<Host> = HashSet::new();
+    let mut out = Vec::new();
+    let mut kinds = HashSet::new();
+    for p in Place::all() {
+        step(tests.len());
+        let ends = tests.iter().map(|(k, t, v)| p.meets(*k, *t, v, rule));
+        let place = Host {
+            ends: ends.collect(),
+            cpython: conditions.of_implementation && p.is_cpython(),
+        };
+        if !kinds.insert((place.clone(), some && p.is_darwin())) {
+            continue;
+        }
+        for kernel in if p.is_darwin() { &darwins } else { &others } {
+            if out.len() >= most {
+                return Vec::new();
+            }
+            step(1);
+            let mut host = place.clone();
+            for (i, end) in kernel.iter().enumerate() {
+                if is_of_kernel(tests[i].0) {
+                    host.ends[i] = *end;
+                }
+            }
+            if seen.insert(host.clone()) {
+                out.push(host);
+            }
+        }
+    }
+    out
+}
+
+/// The hosts for one way to compare. When how some comparisons of a release or
+/// version end is not known, there is a second world where all of these fail:
+/// what is there in that one is there however they end.
+#[derive(Debug)]
+struct World {
+    /// Numbers the rules that differ for the lockfile.
+    rule: usize,
+    hosts: Vec<Host>,
+    /// Whether all is known, or taken to fail.
+    firm: bool,
+}
+
+/// Whether how a comparison ends is not known without the hosts.
+fn is_of_kernel(key: Key) -> bool {
+    matches!(key, Key::Release | Key::Version)
+}
+
+/// `w`, where all that is not known of releases and versions fails.
+fn firm_of(w: &World, tests: &[(Key, Test, String)]) -> World {
+    let mut seen = HashSet::new();
+    let mut hosts = w.hosts.clone();
+    for h in &mut hosts {
+        for (i, (key, ..)) in tests.iter().enumerate() {
+            if is_of_kernel(*key) {
+                h.ends[i] = Some(h.ends[i] == Some(true));
+            }
+        }
+    }
+    hosts.retain(|h| seen.insert(h.clone()));
+    World {
+        rule: w.rule,
+        hosts,
+        firm: true,
+    }
+}
+
+/// The worlds of a lockfile; none when its platforms are not told apart.
+fn worlds_of(conditions: &Conditions, pythons: usize) -> Vec<World> {
+    let tests = &conditions.tests;
+    // One host of which nothing is known.
+    let unknown = || {
+        if !tests.iter().any(|t| is_of_kernel(t.0)) {
+            return Vec::new();
+        }
+        let any = World {
+            rule: 0,
+            hosts: vec![Host {
+                ends: vec![None; tests.len()],
+                cpython: false,
+            }],
+            firm: false,
+        };
+        let firm = firm_of(&any, tests);
+        vec![any, firm]
+    };
+    if tests.len() > MAX_PLACES {
+        return unknown();
+    }
+    // The rules differ in the order of values alone, and in what is equal to a
+    // release.
+    let differs = |(key, test, _): &(Key, Test, String)| test.is_of_order() || *key == Key::Release;
+    let rules = match (conditions.poetry, tests.iter().any(differs)) {
+        (true, _) => &[Rule::Poetry][..],
+        (_, true) => &RULES_OF_UV,
+        (_, false) => &RULES_OF_UV[2..],
+    };
+    let make = |kernels: bool| {
+        let mut worlds: Vec<World> = Vec::new();
+        for rule in rules {
+            let hosts = hosts_of(conditions, *rule, MAX_ALL_ENVS / pythons.max(1), kernels);
+            let known = |w: &World| {
+                w.hosts.len() == hosts.len() && {
+                    let had: HashSet<&Host> = w.hosts.iter().collect();
+                    hosts.iter().all(|h| had.contains(h))
+                }
+            };
+            if !worlds.iter().any(known) {
+                worlds.push(World {
+                    rule: worlds.len(),
+                    hosts,
+                    firm: true,
+                });
+            }
+        }
+        let mut firm = Vec::new();
+        for w in &mut worlds {
+            let open = |(i, end): (usize, &Option<bool>)| end.is_none() && is_of_kernel(tests[i].0);
+            w.firm = !w.hosts.iter().any(|h| h.ends.iter().enumerate().any(open));
+            if !w.firm {
+                firm.push(firm_of(w, tests));
+            }
+        }
+        worlds.extend(firm);
+        worlds
+    };
+    let size = |w: &[World]| w.iter().map(|w| w.hosts.len()).sum::<usize>() * pythons.max(1);
+    let all = make(true);
+    if !all.iter().any(|w| w.hosts.is_empty()) && size(&all) <= MAX_ALL_ENVS {
+        return all;
+    }
+    let few = make(false);
+    match size(&few) <= MAX_ENVS {
+        true => few,
+        false => unknown(),
+    }
+}
+
+/// In which of the [`World`]s something is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Told {
+    /// Whichever version of the tool compares.
+    Always,
+    /// With some versions of the tool, and not with others.
+    ByVersion,
+    /// That is not known.
+    Perhaps,
+}
+
 /// The environments, and what is known of each condition.
 #[derive(Debug)]
 pub(crate) struct Envs {
     conditions: Conditions,
     /// One of each kind; empty when they are not told apart.
     pythons: Vec<Python>,
-    places: Vec<Place>,
-    /// How the comparisons of [`Conditions::tests`] with the release and the
-    /// version of the platform end; the others have `None`.
-    kernels: Vec<Ends>,
+    hosts: Vec<Host>,
+    /// The environments of each world, when there are several: its rule, and
+    /// whether all is known in it.
+    worlds: Vec<(usize, bool, Set)>,
     /// All that the lockfile is for.
     every: Set,
     /// By comparison.
@@ -522,7 +767,7 @@ impl Envs {
             "" => None,
             text => parse_range(Ecosystem::Pypi, text),
         };
-        let (ranges, tests) = (&conditions.ranges, &conditions.tests);
+        let ranges = &conditions.ranges;
         let mut pythons = Vec::new();
         if ranges.len() <= MAX_PYTHONS {
             let mut kinds = HashSet::new();
@@ -539,63 +784,44 @@ impl Envs {
                 }
             }
         }
-        let mut places = Vec::new();
-        if tests.len() <= MAX_PLACES {
-            let mut kinds = HashSet::new();
-            for p in Place::all() {
-                step(tests.len());
-                let kind: Vec<_> = tests.iter().map(|(k, t, v)| p.meets(*k, *t, v)).collect();
-                let kind = (kind, conditions.of_implementation && p.is_cpython());
-                if kinds.insert(kind) {
-                    places.push(p);
-                }
-            }
-        }
-        if pythons.len() * places.len() > MAX_ENVS {
-            places.clear();
-        }
-        let mut kernels = match tests.len() <= MAX_PLACES {
-            true => kernels_of(tests, conditions.poetry),
-            false => Vec::new(),
-        };
-        if pythons.len().max(1) * places.len().max(1) * kernels.len() > MAX_ENVS {
-            kernels.clear();
-        }
+        let worlds = worlds_of(&conditions, pythons.len());
+        let hosts = worlds.iter().flat_map(|w| w.hosts.iter().cloned());
         let mut envs = Envs {
+            hosts: hosts.collect(),
             conditions,
             pythons,
-            places,
-            kernels,
+            worlds: Vec::new(),
             every: Set(Box::default()),
             ranges: Vec::new(),
             tests: Vec::new(),
             implementations: Vec::new(),
             met: HashMap::new(),
         };
-        envs.every = envs.set(|_, _, _| true);
+        if worlds.len() > 1 {
+            let mut from = 0;
+            for w in &worlds {
+                let here = from..from + w.hosts.len();
+                from = here.end;
+                let set = envs.set_by(|_, h| here.contains(&h));
+                envs.worlds.push((w.rule, w.firm, set));
+            }
+        }
+        envs.every = envs.set(|_, _| true);
         // Without environments that are told apart nothing is known of them.
         let ranges = envs.conditions.ranges.iter();
         let ranges = ranges.filter(|_| !envs.pythons.is_empty());
         envs.ranges = ranges
-            .map(|(full, r)| envs.told(|p, _, _| p?.meets(*full, r)))
+            .map(|(full, r)| envs.told(|p, _| p?.meets(*full, r)))
             .collect();
-        let tests = envs.conditions.tests.iter().enumerate();
-        let told_apart = !envs.places.is_empty() || !envs.kernels.is_empty();
-        let tests = tests.filter(|_| told_apart);
-        envs.tests = tests
-            .map(|(i, (key, test, text))| match key {
-                Key::Release | Key::Version => envs.told(|_, _, k| *k?.get(i)?),
-                _ => envs.told(|_, q, _| q?.meets(*key, *test, text)),
-            })
-            .collect();
+        let tests = 0..envs.conditions.tests.len();
+        let tests = tests.filter(|_| !envs.hosts.is_empty());
+        envs.tests = tests.map(|i| envs.told(|_, h| *h?.ends.get(i)?)).collect();
         if envs.conditions.of_implementation {
             let ranges = envs.conditions.ranges.iter();
-            let of = |r: &Range, p: Option<&Python>, q: Option<&Place>| {
-                q.filter(|q| q.is_cpython()).and(p)?.meets(true, r)
+            let of = |r: &Range, p: Option<&Python>, h: Option<&Host>| {
+                h.filter(|h| h.cpython).and(p)?.meets(true, r)
             };
-            envs.implementations = ranges
-                .map(|(_, r)| envs.told(|p, q, _| of(r, p, q)))
-                .collect();
+            envs.implementations = ranges.map(|(_, r)| envs.told(|p, h| of(r, p, h))).collect();
         }
         if !limits.is_empty() {
             let any = Extras::any();
@@ -624,7 +850,23 @@ impl Envs {
     }
 
     fn len(&self) -> usize {
-        self.pythons.len().max(1) * self.places.len().max(1) * self.kernels.len().max(1)
+        self.pythons.len().max(1) * self.hosts.len().max(1)
+    }
+
+    /// In which worlds one of the environments `at` is.
+    pub(crate) fn told_in(&self, at: &Set) -> Told {
+        let is = |rule: usize, firm: bool| {
+            let mut all = self.worlds.iter().filter(|w| w.0 == rule);
+            all.any(|w| (w.1 || !firm) && !w.2.and(at).is_empty())
+        };
+        let rules = self.worlds.iter().map(|w| w.0 + 1).max().unwrap_or(0);
+        if (0..rules).all(|r| is(r, true)) {
+            return Told::Always;
+        }
+        match (0..rules).any(|r| is(r, false) && !is(r, true)) {
+            true => Told::Perhaps,
+            false => Told::ByVersion,
+        }
     }
 
     pub(crate) fn none(&self) -> Set {
@@ -635,18 +877,21 @@ impl Envs {
         self.every.clone()
     }
 
-    fn set(&self, has: impl Fn(Option<&Python>, Option<&Place>, Option<&Ends>) -> bool) -> Set {
+    fn set(&self, has: impl Fn(Option<&Python>, Option<&Host>) -> bool) -> Set {
+        self.set_by(|p, h| has(self.pythons.get(p), self.hosts.get(h)))
+    }
+
+    /// The same by the places in the two lists.
+    fn set_by(&self, has: impl Fn(usize, usize) -> bool) -> Set {
         step(self.len());
         let mut words = vec![0u64; self.words()];
         let mut at = 0;
         for p in 0..self.pythons.len().max(1) {
-            for q in 0..self.places.len().max(1) {
-                for k in 0..self.kernels.len().max(1) {
-                    if has(self.pythons.get(p), self.places.get(q), self.kernels.get(k)) {
-                        words[at / 64] |= 1 << (at % 64);
-                    }
-                    at += 1;
+            for h in 0..self.hosts.len().max(1) {
+                if has(p, h) {
+                    words[at / 64] |= 1 << (at % 64);
                 }
+                at += 1;
             }
         }
         Set(words.into())
@@ -677,13 +922,10 @@ impl Envs {
     }
 
     /// The environments for which `has` says so, or does not know.
-    fn told(
-        &self,
-        has: impl Fn(Option<&Python>, Option<&Place>, Option<&Ends>) -> Option<bool>,
-    ) -> Met {
+    fn told(&self, has: impl Fn(Option<&Python>, Option<&Host>) -> Option<bool>) -> Met {
         Met {
-            may: self.set(|p, q, k| has(p, q, k) != Some(false)),
-            sure: self.set(|p, q, k| has(p, q, k) == Some(true)),
+            may: self.set(|p, h| has(p, h) != Some(false)),
+            sure: self.set(|p, h| has(p, h) == Some(true)),
         }
     }
 
@@ -895,12 +1137,6 @@ mod tests {
                 &["platform_release == '6'", "platform_release != '7'"],
                 (true, true),
             ),
-            // By the text, '20' is before '6'.
-            (
-                ">=3.9",
-                &["platform_release >= '6'", "platform_release < '20'"],
-                (false, false),
-            ),
             (
                 ">=3.9",
                 &["platform_release >= '6'", "platform_version < '6'"],
@@ -982,6 +1218,21 @@ mod tests {
                 (true, true),
             ),
             (">=3.9", &["sys_platform == 'plan9'"], (true, false)),
+            // A platform without a name here is none of those that have one.
+            (
+                ">=3.9",
+                &[
+                    "sys_platform != 'linux' and sys_platform != 'darwin' and sys_platform != 'win32'",
+                    "sys_platform != 'cygwin' and sys_platform != 'emscripten'",
+                    "sys_platform != 'android' and sys_platform != 'ios'",
+                ],
+                (true, true),
+            ),
+            (
+                ">=3.9",
+                &["platform_python_implementation != 'Jython'"],
+                (true, true),
+            ),
             (
                 ">=3.9",
                 &["sys_platform == 'plan9'", "os_name == 'nt'"],
@@ -997,6 +1248,300 @@ mod tests {
                 want,
                 "{requires} {markers:?}"
             );
+        }
+    }
+
+    /// Whether an environment that meets all of `markers` is there with each
+    /// version of the tool.
+    fn told(poetry: bool, markers: &[&str]) -> &'static str {
+        let mut conditions = Conditions::new(poetry);
+        let at: Vec<usize> = markers
+            .iter()
+            .map(|m| conditions.add(Some(m), None))
+            .collect();
+        let mut envs = Envs::new(Some(">=3.11"), &[], conditions);
+        let mut met = envs.all();
+        for at in at {
+            met = met.and(&envs.met(at, &NONE()).may);
+        }
+        match envs.told_in(&met) {
+            _ if met.is_empty() => "never",
+            Told::Always => "always",
+            Told::ByVersion => "by version",
+            Told::Perhaps => "perhaps",
+        }
+    }
+
+    /// As uv 0.11.21, 0.12.15 and 0.12.16 install it with releases of Linux,
+    /// macOS and Windows, and Poetry 1.8 to 2.5.
+    #[test]
+    fn each_version_of_uv_compares_in_its_own_way() {
+        const LINUX: &str = "sys_platform == 'linux'";
+        const MAC: &str = "sys_platform == 'darwin'";
+        const WINDOWS: &str = "sys_platform == 'win32'";
+        for (markers, uv, poetry) in [
+            // By the text '20' is before '9'; as versions 9 to 19 are between.
+            (
+                &["platform_release >= '9' and platform_release < '20'"][..],
+                "by version",
+                "always",
+            ),
+            (
+                &["'9' <= platform_release", "'20' > platform_release"],
+                "by version",
+                "always",
+            ),
+            (
+                &["platform_release >= '9'", "platform_release < '20'", MAC],
+                "by version",
+                "always",
+            ),
+            (
+                &["platform_release >= '9'", "platform_release < '20'", LINUX],
+                "never",
+                "always",
+            ),
+            (
+                &[
+                    "platform_release >= '9'",
+                    "platform_release < '20'",
+                    WINDOWS,
+                ],
+                "never",
+                "always",
+            ),
+            // The other way round.
+            (
+                &["platform_release > '20'", "platform_release < '9'", MAC],
+                "by version",
+                "never",
+            ),
+            (
+                &["platform_release > '20'", "platform_release < '9'"],
+                "always",
+                "never",
+            ),
+            (
+                &["platform_release >= '9'", "platform_release < '9'"],
+                "never",
+                "never",
+            ),
+            (
+                &["platform_release <= '9'", "platform_release >= '9'", MAC],
+                "always",
+                "always",
+            ),
+            (
+                &["platform_release > '9'", "platform_release <= '9'", MAC],
+                "never",
+                "never",
+            ),
+            // `20` is `20.0.0` for a version alone.
+            (
+                &[
+                    "platform_release == '20'",
+                    "platform_release == '20.0.0'",
+                    MAC,
+                ],
+                "by version",
+                "always",
+            ),
+            (
+                &[
+                    "platform_release == '20'",
+                    "platform_release != '20.0.0'",
+                    MAC,
+                ],
+                "by version",
+                "never",
+            ),
+            (
+                &[
+                    "platform_release == '23.*'",
+                    "platform_release > '23.1'",
+                    MAC,
+                ],
+                "by version",
+                "always",
+            ),
+            (
+                &[
+                    "platform_release != '23.*'",
+                    "platform_release == '23.5'",
+                    MAC,
+                ],
+                "by version",
+                "never",
+            ),
+            // What is no version is a text for uv. Poetry reads no such lockfile.
+            (
+                &["platform_release < 'abc'", "platform_release > '9'", MAC],
+                "always",
+                "",
+            ),
+            (
+                &[
+                    "platform_release >= '9.0-generic'",
+                    "platform_release < '20.0-generic'",
+                    MAC,
+                ],
+                "never",
+                "",
+            ),
+            (&["platform_release > 'abc'", LINUX], "always", ""),
+            (&["platform_release > 'abc'", MAC], "by version", ""),
+            // Without what stands after the release.
+            (
+                &[
+                    "platform_release >= '9.0-1'",
+                    "platform_release < '20.0-1'",
+                    MAC,
+                ],
+                "by version",
+                "always",
+            ),
+            // `in` looks for a text.
+            (
+                &[
+                    "platform_release in '9.8.0 20.0.0'",
+                    "platform_release == '21'",
+                ],
+                "never",
+                "never",
+            ),
+            (
+                &[
+                    "platform_release not in '9.8.0 20.0.0'",
+                    "platform_release == '9.8.0'",
+                ],
+                "never",
+                "never",
+            ),
+            (
+                &[
+                    "'20.0.0' in platform_release",
+                    "platform_release == '20'",
+                    MAC,
+                ],
+                "by version",
+                "always",
+            ),
+            // The version of a platform is never one.
+            (
+                &["platform_version >= '9' and platform_version < '20'", MAC],
+                "never",
+                "never",
+            ),
+            (
+                &["platform_version >= '20' and platform_version < '9'", MAC],
+                "always",
+                "never",
+            ),
+            // Names had an order in uv before 0.11.22, and have none in Poetry.
+            (&["sys_platform > 'darwin'"], "by version", "never"),
+            (&["sys_platform >= 'darwin'"], "always", "never"),
+            (&["sys_platform >= 'darwin'", LINUX], "by version", "never"),
+            (&["sys_platform <= 'linux'", LINUX], "always", "never"),
+            (&["'linux' > sys_platform", MAC], "by version", "never"),
+            (&["os_name < 'posix'"], "by version", "never"),
+            (&["platform_machine <= 'arm64'", MAC], "always", "never"),
+            (&["platform_system < 'Linux'"], "by version", "never"),
+            (&["implementation_name > 'cpython'"], "by version", "never"),
+            (&[LINUX, MAC], "never", "never"),
+            // Before all others there is a text, and a version.
+            (&["platform_release < '!'", LINUX], "always", ""),
+            (&["platform_release < '2'", MAC], "always", "always"),
+            // An implementation that is known, and that no place has.
+            (
+                &["platform_python_implementation == 'Jython'"],
+                "never",
+                "never",
+            ),
+            (&["os_name == 'java'"], "never", "never"),
+            (
+                &["platform_python_implementation == 'Stackless'"],
+                "always",
+                "always",
+            ),
+        ] {
+            assert_eq!(told(false, markers), uv, "uv: {markers:?}");
+            if !poetry.is_empty() {
+                assert_eq!(told(true, markers), poetry, "Poetry: {markers:?}");
+            }
+        }
+    }
+
+    /// With very many releases it is not known which are met together, and that
+    /// is said. The bounds of a real project are told apart.
+    #[test]
+    fn many_releases_are_told_apart_or_not_certain() {
+        let with = |n: usize, more: &[&str]| {
+            let mut all: Vec<String> = (0..n)
+                .map(|i| format!("sys_platform == 'win32' or platform_release != '7.{i}'"))
+                .collect();
+            all.extend(more.iter().map(|m| m.to_string()));
+            all
+        };
+        for poetry in [false, true] {
+            for n in [
+                0,
+                15,
+                16,
+                17,
+                40,
+                MAX_KERNELS - 2,
+                MAX_KERNELS - 1,
+                200,
+                MAX_PLACES + 1,
+            ] {
+                let told = |more: &[&str]| {
+                    let all = with(n, more);
+                    told(poetry, &all.iter().map(String::as_str).collect::<Vec<_>>())
+                };
+                let known = n + 2 <= MAX_KERNELS;
+                let mac = "sys_platform == 'darwin' and";
+                let pubsub = format!("{mac} platform_release >= '9.0' and platform_release < '18'");
+                let want = match (known, poetry) {
+                    (true, true) => "always",
+                    (true, false) => "by version",
+                    (false, _) => "perhaps",
+                };
+                assert_eq!(told(&[&pubsub]), want, "{n}");
+                let both = told(&["platform_release < '7'", "platform_release > '7'"]);
+                assert_eq!(both, if known { "never" } else { "perhaps" }, "{n}");
+                if known || n == 0 {
+                    assert_eq!(told(&[]), "always", "{n}");
+                }
+            }
+        }
+        // The same for texts that a release has in it.
+        let has = |c: char| format!("'{c}' in platform_release");
+        for (all, want) in [("abc", "never"), ("abcd", "perhaps")] {
+            let mut all: Vec<String> = all.chars().map(has).collect();
+            all.push("'a' not in platform_release".into());
+            let all: Vec<&str> = all.iter().map(String::as_str).collect();
+            assert_eq!(told(false, &all), want);
+        }
+        // And for a release beside very many versions of Python and platforms.
+        for (n, want) in [(1, "always"), (MAX_PYTHONS - 2, "perhaps")] {
+            let any = |of: String| format!("{of} or platform_release > '9'");
+            let mut all: Vec<String> = (0..n)
+                .map(|i| any(format!("python_full_version != '3.12.{i}'")))
+                .collect();
+            for (.., machines) in PLATFORMS {
+                let machines = machines.iter().flatten();
+                all.extend(machines.map(|m| any(format!("platform_machine != '{m}'"))));
+            }
+            for (sys, ..) in PLATFORMS.iter().filter(|_| n > 1) {
+                let sys = sys.unwrap_or("?");
+                all.push(any(format!("sys_platform != '{sys}'")));
+            }
+            for (name, _) in IMPLEMENTATIONS.iter().flatten() {
+                all.push(any(format!("platform_python_implementation != '{name}'")));
+            }
+            all.push("platform_release > '9'".into());
+            let all: Vec<&str> = all.iter().map(String::as_str).collect();
+            assert_eq!(told(false, &all), want, "{n}");
         }
     }
 
@@ -1058,6 +1603,27 @@ mod tests {
         assert_eq!(all.without(&linux).or(&linux), all);
     }
 
+    /// Very many releases, versions and platforms beside each other take few
+    /// steps too.
+    #[test]
+    fn many_releases_and_versions_take_few_steps() {
+        for n in [20, 60, 100, 3000] {
+            let steps = crate::work::steps_of(|| {
+                let mut conditions = Conditions::new(false);
+                for i in 0..n {
+                    for of in ["release", "version"] {
+                        conditions.add(Some(&format!("platform_{of} < '{i}.1'")), None);
+                        conditions.add(Some(&format!("'{i}x' in platform_{of}")), None);
+                    }
+                    conditions.add(Some(&format!("platform_machine > '{i}'")), None);
+                    conditions.add(Some(&format!("python_full_version < '3.12.{i}'")), None);
+                }
+                Envs::new(Some(">=3.11"), &[], conditions);
+            });
+            assert!(steps < 3_000_000, "{n}: {steps}");
+        }
+    }
+
     /// A lockfile with very many markers is read in few steps, and what is not
     /// told apart may be there.
     #[test]
@@ -1073,7 +1639,7 @@ mod tests {
                 let new = conditions.add(Some("python_version >= '3.12'"), None);
                 let mut envs = Envs::new(Some(">=3.11"), &[], conditions);
                 let both = envs.met(old, &NONE()).may.and(&envs.met(new, &NONE()).may);
-                assert_eq!(both.is_empty(), n < MAX_PLACES, "{n}");
+                assert_eq!(both.is_empty(), n < MAX_PYTHONS, "{n}");
             })
         };
         // Many releases beside each other are not told apart either.

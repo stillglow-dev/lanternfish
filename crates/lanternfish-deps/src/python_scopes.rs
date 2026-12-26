@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use crate::model::{Ecosystem, Scope};
-use crate::python_env::{Envs, Extras, Set};
+use crate::python_env::{Envs, Extras, Set, Told};
 use crate::version::{Range, Version};
 use crate::work::step;
 
@@ -123,8 +123,8 @@ pub(crate) fn group_scope(group: &str) -> Scope {
 /// How certain it is that an entry is there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Certainty {
-    /// The version of Poetry that reads the lockfile decides.
-    ByPoetry,
+    /// The version of the tool that reads the lockfile decides.
+    ByTool,
     /// Another version may be there in its place, as the lockfile does not say
     /// which is.
     Open,
@@ -151,6 +151,16 @@ fn kind_of(s: Scope) -> Scope {
     match s {
         Scope::Compile => Scope::Runtime,
         s => s,
+    }
+}
+
+/// How certain it is that what is in the environments `at` is there, whichever
+/// version of the tool reads their markers.
+fn how_in(envs: &Envs, at: &Set) -> Certainty {
+    match envs.told_in(at) {
+        Told::Always => Certainty::Certain,
+        Told::ByVersion => Certainty::ByTool,
+        Told::Perhaps => Certainty::Open,
     }
 }
 
@@ -422,6 +432,31 @@ impl<'p> Search<'p> {
         seen
     }
 
+    /// Of `found`, where each entry is that the names in `first` lead to by the
+    /// names of what they need, whatever the markers and versions of that.
+    fn brought(&mut self, first: &[&'p Need], found: &Reached<'p>) -> Vec<Set> {
+        let mut at = vec![self.envs.none(); self.pkgs.len()];
+        let mut todo: Vec<(&'p str, Set)> = Vec::new();
+        todo.extend(first.iter().map(|n| (n.name.as_str(), self.envs.all())));
+        let pkgs = self.pkgs;
+        self.budget = self.size * 64 + (1 << 14);
+        while let Some((name, from)) = todo.pop() {
+            for &i in self.entries(name) {
+                let Some(there) = found.set(i) else { continue };
+                let new = from.and(there).without(&at[i]);
+                if new.is_empty() {
+                    continue;
+                }
+                if !self.spend(1 + pkgs[i].deps.len()) {
+                    return at;
+                }
+                at[i] = at[i].or(&new);
+                todo.extend(pkgs[i].deps.iter().map(|d| (d.name.as_str(), new.clone())));
+            }
+        }
+        at
+    }
+
     /// Which of several versions Poetry installs with `first` where its
     /// lockfile does not say. What has to be there refuses some; of the others
     /// it takes the highest, unless one of those refuses another one. Which it
@@ -437,6 +472,7 @@ impl<'p> Search<'p> {
             several.map(|(name, all)| (*name, all.as_slice())).collect();
         several.sort_unstable();
         let mut firm = Vec::new();
+        let mut alone: Vec<Set> = Vec::new();
         // What is there whatever is not known.
         let mut known: Option<Vec<Option<Set>>> = None;
         let mut doubt = self.envs.none();
@@ -454,6 +490,7 @@ impl<'p> Search<'p> {
                 }
             }
             let found = self.reach(first, extras, Some(&only));
+            alone = only;
             let Some(refused) = self.refused(&found) else {
                 return self.open();
             };
@@ -461,6 +498,10 @@ impl<'p> Search<'p> {
             for (i, refused) in refused {
                 changed |= !left[i].and(&refused).is_empty();
                 left[i] = left[i].without(&refused);
+            }
+            match self.leave_out_unmet(&several, &mut left, extras) {
+                Some(more) => changed |= more,
+                None => return self.open(),
             }
             doubt = found.doubt.map_or(doubt.clone(), |d| d.or(&doubt));
             known.get_or_insert_with(|| found.at.clone());
@@ -529,8 +570,44 @@ impl<'p> Search<'p> {
             allowed,
             open,
             firm,
+            alone,
             left,
         }
+    }
+
+    /// Of several entries of a name, one that needs what none of the entries in
+    /// `left` is cannot be there: take it out of `left`, and say whether there
+    /// was any. `None` when no steps are left.
+    fn leave_out_unmet(
+        &mut self,
+        several: &[(&str, &'p [usize])],
+        left: &mut [Set],
+        extras: &Extras<'_>,
+    ) -> Option<bool> {
+        let pkgs = self.pkgs;
+        let mut changed = false;
+        for &i in several.iter().flat_map(|(_, all)| *all) {
+            for need in pkgs[i].deps.iter().filter(|d| !d.optional) {
+                let meant = self.meant(need);
+                if meant.is_empty() {
+                    continue;
+                }
+                let cost = self.envs.cost(need.when, extras);
+                if !self.spend(1 + meant.len() + cost) {
+                    return None;
+                }
+                let any = meant
+                    .iter()
+                    .fold(self.envs.none(), |all, i| all.or(&left[*i]));
+                let sure = &self.envs.met(need.when, extras).sure;
+                let unmet = left[i].and(sure).without(&any);
+                if !unmet.is_empty() {
+                    left[i] = left[i].without(&unmet);
+                    changed = true;
+                }
+            }
+        }
+        Some(changed)
     }
 
     /// Leave of the entries `all` of one name in `of` the highest version for
@@ -560,6 +637,7 @@ impl<'p> Search<'p> {
             allowed: vec![self.envs.all(); self.pkgs.len()],
             open: self.envs.all(),
             firm: Vec::new(),
+            alone: vec![self.envs.none(); self.pkgs.len()],
             left: vec![self.envs.all(); self.pkgs.len()],
         }
     }
@@ -594,16 +672,23 @@ struct Choice {
     open: Set,
     /// Where an entry is there whichever versions are chosen.
     firm: Vec<Option<Set>>,
+    /// Where an entry is the only one of its name that can be there.
+    alone: Vec<Set>,
     /// Where nothing that is there for certain refuses it.
     left: Vec<Set>,
 }
 
 impl Choice {
     /// Whether the entry `i` is there for certain in one of the environments
-    /// `at` where it was found.
-    fn is_certain(&self, i: usize, at: &Set) -> bool {
-        let firm = self.firm.get(i).and_then(Option::as_ref);
-        !at.without(&self.open).is_empty() || firm.is_some_and(|f| !f.and(at).is_empty())
+    /// `at` where it was found. `firm` is what comes along whichever versions
+    /// are chosen.
+    fn is_certain(&self, envs: &Envs, i: usize, at: &Set, firm: &Reached<'_>) -> bool {
+        let mut sure = at.without(&self.open);
+        let known = self.firm.get(i).and_then(Option::as_ref);
+        if let (Some(known), Some(firm)) = (known, firm.set(i)) {
+            sure = sure.or(&known.and(at).and(firm));
+        }
+        !sure.is_empty() && envs.told_in(&sure) == Told::Always
     }
 }
 
@@ -759,7 +844,7 @@ fn uses_of_uv<'p>(
     for &kind in &kinds {
         search.through = of_group(kind);
         let found = search.reach(&needs(&together, kind), &none, None);
-        mark(&found, kind, None, scopes);
+        mark(&search.envs, &found, kind, scopes);
         if kind == Scope::Runtime {
             mark_direct(search, starts, &none, &found, scopes);
         }
@@ -776,12 +861,14 @@ fn uses_of_uv<'p>(
         search.through = of_group(kind);
         let found = search.reach(&start.needs, &on, None);
         search.through = false;
-        mark(&found, kind, None, scopes);
+        mark(&search.envs, &found, kind, scopes);
         // What the project needs can have another version beside it.
         let beside = search.reach(&run, &on, None);
         for (i, s) in scopes.iter_mut().enumerate() {
-            if beside.has(i) && !s.contains_key(&Scope::Runtime) {
-                s.insert(kind, Certainty::Certain);
+            if let Some(there) = beside.set(i)
+                && !s.contains_key(&Scope::Runtime)
+            {
+                add(s, kind, how_in(&search.envs, there));
             }
         }
     }
@@ -804,24 +891,20 @@ fn uses_of_uv<'p>(
             all.extend(start.needs.iter().chain(&second.needs));
             let found = search.reach(&all, &on, None);
             for (i, s) in scopes.iter_mut().enumerate() {
-                if s.is_empty() && found.has(i) {
-                    s.insert(kind_of(start.scope), Certainty::Certain);
+                if let Some(there) = found.set(i).filter(|_| s.is_empty()) {
+                    s.insert(kind_of(start.scope), how_in(&search.envs, there));
                 }
             }
         }
     }
 }
 
-/// Add `scope` to each entry that was found, and whether it is there for
-/// certain.
-fn mark(found: &Reached<'_>, scope: Scope, choice: Option<&Choice>, scopes: &mut [Scopes]) {
+/// Add `scope` to each entry that was found, and how certain it is that it is
+/// there.
+fn mark(envs: &Envs, found: &Reached<'_>, scope: Scope, scopes: &mut [Scopes]) {
     for (i, s) in scopes.iter_mut().enumerate() {
         if let Some(there) = found.set(i) {
-            let how = match choice.is_none_or(|c| c.is_certain(i, there)) {
-                true => Certainty::Certain,
-                false => Certainty::Open,
-            };
-            add(s, scope, how);
+            add(s, scope, how_in(envs, there));
         }
     }
 }
@@ -1075,6 +1158,11 @@ fn uses_of_poetry<'p>(
     let several = names.any(|all| all.len() > 1 && all.iter().any(plain));
     let of_extras = all_of(&wanted.extras.iter().map(Vec::as_slice).collect::<Vec<_>>());
     let by_every = by_every_entry(search, &of_extras);
+    let by_any: HashSet<&str> = {
+        let there = search.wide(&of_extras);
+        let all = pkgs.iter().zip(there).filter(|(_, there)| *there);
+        all.map(|(p, _)| p.name.as_str()).collect()
+    };
     let mut chosen: HashMap<Vec<*const Need>, Rc<Choice>> = HashMap::new();
     let mut choose = |search: &mut Search<'p>, with: &[&'p Need]| -> Rc<Choice> {
         let mut key: Vec<_> = with.iter().map(|n| std::ptr::from_ref(*n)).collect();
@@ -1097,7 +1185,7 @@ fn uses_of_poetry<'p>(
         for way in wanted.ways(kind, several) {
             if !several {
                 let found = search.reach(&way.from, &extras, Some(&there));
-                mark(&found, kind, None, scopes);
+                mark(&search.envs, &found, kind, scopes);
                 if kind == Scope::Runtime {
                     mark_direct(search, starts, &extras, &found, scopes);
                 }
@@ -1109,11 +1197,13 @@ fn uses_of_poetry<'p>(
                 let choice = choose(search, with);
                 let both = within(&choice.allowed, &there);
                 let found = search.reach(&way.from, &extras, Some(&both));
-                all.push((found, choice));
+                let alone = within(&choice.alone, &there);
+                let firm = search.reach(&way.from, &extras, Some(&alone));
+                all.push((found, choice, firm));
             }
             for (i, here) in here.iter_mut().enumerate() {
-                let is = |(found, choice): &(Reached<'p>, Rc<Choice>)| {
-                    Some(choice.is_certain(i, found.set(i)?))
+                let is = |(found, choice, firm): &(Reached<'p>, Rc<Choice>, Reached<'p>)| {
+                    Some(choice.is_certain(&search.envs, i, found.set(i)?, firm))
                 };
                 if all.iter().any(|a| is(a).is_some()) {
                     let certain = way.decides && all.iter().all(|a| is(a) == Some(true));
@@ -1131,7 +1221,7 @@ fn uses_of_poetry<'p>(
                 }
             }
             if kind == Scope::Runtime {
-                for (found, _) in &all {
+                for (found, ..) in &all {
                     mark_direct(search, starts, &extras, found, scopes);
                 }
             }
@@ -1188,12 +1278,44 @@ fn uses_of_poetry<'p>(
                 add(s, kind, Certainty::Open);
             }
         }
+        if kind == Scope::Optional && !pkgs.iter().any(said) {
+            // What an extra brings goes by names, and an entry that is there for
+            // another optional package is installed with it.
+            let with = all_of(&[&wanted.run, &wanted.optional]);
+            let there = match several {
+                true => within(&choose(search, &with).allowed, &there),
+                false => there.clone(),
+            };
+            let found = search.reach(&with, &extras, Some(&there));
+            let named = search.brought(&of_extras, &found);
+            for (i, s) in scopes.iter_mut().enumerate() {
+                let name = pkgs[i].name.as_str();
+                if !pkgs[i].extra || s.contains_key(&kind) || !found.has(i) {
+                    continue;
+                }
+                let how = match (by_every.contains(name), !named[i].is_empty()) {
+                    _ if several && by_any.contains(name) => Certainty::Open,
+                    (true, true) => how_in(&search.envs, &named[i]),
+                    // Poetry 1.8 also follows what is not there.
+                    (true, false) => Certainty::ByTool,
+                    (false, _) => continue,
+                };
+                add(s, kind, how);
+            }
+        }
         if kind == Scope::Optional && !wanted.lone.is_empty() {
             let found = search.reach(&wanted.lone, &extras, None);
             for (i, never) in never.iter_mut().enumerate() {
                 *never = found.has(i);
             }
         }
+        // What the project or something optional names, or what these bring. The
+        // lockfile can have it for the project itself without a marker, where
+        // only an extra leads to it, or no environment.
+        let named = match kind == Scope::Runtime && pkgs.iter().any(said) {
+            true => search.wide(&all_of(&[&wanted.run, &wanted.optional])),
+            false => vec![false; pkgs.len()],
+        };
         // The lockfile knows better than what was found.
         for (i, p) in pkgs.iter().enumerate() {
             let run = scopes[i].contains_key(&Scope::Runtime);
@@ -1212,11 +1334,11 @@ fn uses_of_poetry<'p>(
                     missing && none && (kind == Scope::Dev || *main && !(run && p.extra))
                 }
             };
-            // An optional package that no extra has is installed by a Poetry
-            // that goes by the groups in the lockfile, from version 2 on. One
-            // that chooses the versions again does not install it.
-            let how = match p.extra && kind == Scope::Runtime {
-                true => Certainty::ByPoetry,
+            // A Poetry that goes by the groups in the lockfile installs it, from
+            // version 2.3 on. One that chooses the versions again does not,
+            // unless something needs it that is not known here.
+            let how = match (p.extra || named[i]) && kind == Scope::Runtime {
+                true => Certainty::ByTool,
                 false => Certainty::Certain,
             };
             if add {

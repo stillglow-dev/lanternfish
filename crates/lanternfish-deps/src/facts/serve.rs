@@ -373,7 +373,8 @@ impl ResolvedOut {
     pub fn bucket(&self, eco: Ecosystem, range: &Range) -> &'static str {
         let found = bucket(eco, &self.kind, self.value.as_deref(), self.settles, range);
         let locked = self.reason.as_deref().and_then(version_in_reason);
-        match locked.map(|v| bucket(eco, "exact", Some(v), Settles::AsStated, range)) {
+        let kind = |v| if is_one_of(v) { "range" } else { "exact" };
+        match locked.map(|v| bucket(eco, kind(v), Some(v), Settles::AsStated, range)) {
             Some("outside") if found == "unresolved" => "outside",
             Some("inside" | "maybe") if self.is_not_said() => "maybe",
             _ => found,
