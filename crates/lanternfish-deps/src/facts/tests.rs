@@ -2090,6 +2090,396 @@ fn maven_child_bom_import_discards_the_parents_import_of_the_same_bom() {
     );
 }
 
+// ------------------------------------------- imports of one BOM twice
+
+/// Which imports of a BOM count, as Maven 3.9.9, 3.9.12 and 3.10.2 answered
+/// (the three alike). First the POMs: `app`, its parent `p`, and so on, with
+/// `^p` for the parent, `v=1` for a property, `q:1` for an import, `z!1` for
+/// another managed entry, `[]` for an empty section, `_` for a space, `own:`
+/// for a group that is written as a property, `pom!` for a managed POM that
+/// is not imported. `on:` is in a profile that is active by default, `off:` in
+/// one that is not; `,empty` has an empty classifier, `,kind` a type that is a
+/// property, `,none` no type. Then what is managed in the end; `-` where the build ends.
+const IMPORTED_TWICE: &[(&str, &str)] = &[
+    ("app ^p q:${v} q:1 / p v=1", "one:1 both:1"),
+    ("app ^p q:1 q:${v} / p v=1", "one:1 both:1"),
+    ("app ^p q:${v} q:1 / p v=2", "two:2 both:2 one:1"),
+    ("app ^p q:1 q:${v} / p v=2", "one:1 both:1 two:2"),
+    ("app ^p q:${v} q:1 / p ", "-"),
+    ("app ^p q:1 q:${v} / p ", "-"),
+    ("app ^p ${n}:2 q:1 / p n=q", "two:2 both:2 one:1"),
+    ("app ^p q:1 ${n}:2 / p n=q", "one:1 both:1 two:2"),
+    ("app ^p q:2 r:1 q:1 / p n=q", "two:2 both:2 r:1 one:1"),
+    ("app ^p q:${v} q:1 / p v=1 z!1", "z:1 one:1 both:1"),
+    ("app ^p q:1 q:${v} / p v=1 z!1", "z:1 one:1 both:1"),
+    ("app ^p q:${v} q:1 / p v=2 z!1", "z:1 one:1 both:1"),
+    ("app ^p q:1 q:${v} / p v=2 z!1", "z:1 two:2 both:2"),
+    ("app ^p q:${v} q:1 / p z!1", "z:1 one:1 both:1"),
+    ("app ^p q:1 q:${v} / p z!1", "-"),
+    ("app ^p ${n}:2 q:1 / p n=q z!1", "z:1 two:2 both:2 one:1"),
+    ("app ^p q:1 ${n}:2 / p n=q z!1", "z:1 one:1 both:1 two:2"),
+    ("app ^p q:2 r:1 q:1 / p n=q z!1", "z:1 one:1 both:1 r:1"),
+    ("app q:2 q:1", "two:2 both:2 one:1"),
+    ("app q:1 q:2", "one:1 both:1 two:2"),
+    ("app ^p q:${v} / p ^t q:1 / t v=1", "one:1 both:1"),
+    ("app ^p q:1 / p ^t q:${v} / t v=1", "one:1 both:1"),
+    ("app ^p q:${v} / p ^t q:1 / t v=2", "two:2 both:2"),
+    ("app ^p q:1 / p ^t q:${v} / t v=2", "one:1 both:1"),
+    ("app ^p q:${v} / p ^t q:1 / t ", "-"),
+    ("app ^p q:1 / p ^t q:${v} / t ", "one:1 both:1"),
+    ("app ^p ${n}:2 / p ^t q:1 / t n=q", "two:2 both:2 one:1"),
+    ("app ^p q:2 / p ^t ${n}:1 / t n=q", "two:2 both:2 one:1"),
+    ("app ^p ${n}:2 / p ^t ${n}:1 / t n=q", "two:2 both:2"),
+    ("app ^p q:${v} q:1 / p v=2 q:3", "one:1 both:1"),
+    ("app ^p q:2 q:1 / p q:1 r:1", "one:1 both:1 r:1"),
+    ("app ^p / p q:2 r:1 q:1", "two:2 both:2 r:1"),
+    ("app ^p z!1 / p q:2 r:1 q:1", "z:1 two:2 both:2 r:1"),
+    ("app ^p / p ^t q:2 r:1 q:1 / t z!1", "z:1 one:1 both:1 r:1"),
+    ("app ^s / p q:2 r:1 q:1 / s ^p", "two:2 both:2 r:1"),
+    ("app ^p q:1 / p q:2 r:1 q:1", "one:1 both:1 r:1"),
+    ("app ^p q:2 q:1 / p ^t / t z!1", "z:1 one:1 both:1"),
+    ("app ^p q:2 q:1 / p []", "two:2 both:2 one:1"),
+    ("app ^p pom!q:7 / p q:1", "q:7"),
+    ("app ^p q:2 / p _q_:1", "two:2 both:2"),
+    ("app ^p own:q:2 / p q:1", "two:2 both:2 one:1"),
+    ("app q:2 r:1 q:1 q:2", "two:2 both:2 r:1 one:1"),
+    ("app ^p q:2 q:1 r:1 q:2 / p z!1", "z:1 two:2 both:2 r:1"),
+    ("app ^p q:2 q:1 / p on:z!1", "z:1 one:1 both:1"),
+    ("app ^p q:2 q:1 / p off:z!1", "two:2 both:2 one:1"),
+    ("app q:2 q:1 on:z!1", "z:1 one:1 both:1"),
+    ("app q:2 q:1 off:z!1", "two:2 both:2 one:1"),
+    ("app q:2 on:q:1", "one:1 both:1"),
+    ("app q:2 r:1 q:1 on:q:2", "two:2 both:2 r:1"),
+    ("app on:q:2 on:q:1", "one:1 both:1"),
+    ("app z!1 on:q:2 on:q:1", "z:1 one:1 both:1"),
+    ("app ^p on:q:2 on:q:1 / p z!1", "z:1 one:1 both:1"),
+    ("app ^p q:1 / p on:q:2", "one:1 both:1"),
+    ("app ^p / p q:2 r:1 q:1 on:z!1", "z:1 one:1 both:1 r:1"),
+    ("app b:1 / b q:2 q:1", "two:2 both:2 one:1"),
+    ("app b:1 / b ^p q:2 q:1 / p z!1", "z:1 one:1 both:1"),
+    ("app q:1 b:1 / b q:2", "one:1 both:1 two:2"),
+    ("app b:1 q:1 / b q:2", "two:2 both:2 one:1"),
+    ("app q:2 q:1 b:1 / b ^p / p z!1", "two:2 both:2 one:1 z:1"),
+    ("app ^p q:2,empty / p q:1", "two:2 both:2 one:1"),
+    ("app ^p q:2 q:1,empty / p z!1", "z:1 two:2 both:2 one:1"),
+    ("app ^p t=pom q:2,kind / p q:1", "two:2 both:2 one:1"),
+    ("app ^p q:2,none / p q:1", "q:2 one:1 both:1"),
+    ("app q:${project.version} q:2", "one:1 both:1 two:2"),
+    (
+        "app ^p q:${project.version} q:2 / p z!1",
+        "z:1 two:2 both:2",
+    ),
+    ("app ^p revision=2 q:${revision} / p q:1", "two:2 both:2"),
+    (
+        "app ^p revision=2 / p revision=1 q:${revision} q:1",
+        "two:2 both:2",
+    ),
+    ("app ^p q:${v} r:1 q:2 / p q:1", "two:2 both:2 r:1"),
+];
+
+fn imported_twice_pom(id: &str, words: &str) -> String {
+    let (mut above, mut props) = ("", String::new());
+    let mut lists: [Option<String>; 3] = [None, None, None];
+    for word in words.split_whitespace() {
+        let (at, word) = match (word.strip_prefix("on:"), word.strip_prefix("off:")) {
+            (Some(word), _) => (1, word),
+            (_, Some(word)) => (2, word),
+            _ => (0, word),
+        };
+        if let Some(parent) = word.strip_prefix('^') {
+            above = parent;
+        } else if let Some((name, value)) = word.split_once('=') {
+            props += &format!("<{name}>{value}</{name}>");
+        } else {
+            let list = lists[at].get_or_insert_default();
+            if word == "[]" {
+                continue;
+            }
+            let (group, word) = match word.strip_prefix("own:") {
+                Some(word) => ("${project.groupId}", word),
+                None => ("g", word),
+            };
+            let word = word.replace('_', " ");
+            let (word, odd) = word.split_once(',').unwrap_or((&word, ""));
+            let import = "<scope>import</scope>";
+            let (group, word, more) = if let Some(pom) = word.strip_prefix("pom!") {
+                (group, pom.to_string(), "<type>pom</type>".to_string())
+            } else if word.contains('!') {
+                ("x", word.replace('!', ":"), String::new())
+            } else {
+                let kind = match odd {
+                    "none" => "",
+                    "kind" => "<type>${t}</type>",
+                    "empty" => "<type>pom</type><classifier></classifier>",
+                    _ => "<type>pom</type>",
+                };
+                (group, word.to_string(), format!("{kind}{import}"))
+            };
+            let (name, version) = word.split_once(':').expect("a version");
+            *list += &format!(
+                "<dependency><groupId>{group}</groupId><artifactId>{name}</artifactId><version>{version}</version>{more}</dependency>\n"
+            );
+        }
+    }
+    let [list, on, off] = lists.map(|l| l.map(|l| managing_all(&l)).unwrap_or_default());
+    let profile = |list: &str, on: bool| match list {
+        "" => String::new(),
+        _ => format!(
+            "<profile><id>is-{on}</id><activation><activeByDefault>{on}</activeByDefault></activation>{list}</profile>"
+        ),
+    };
+    let profiles = profile(&on, true) + &profile(&off, false);
+    pom_of(
+        above,
+        id,
+        &format!("<properties>{props}</properties>\n{list}<profiles>{profiles}</profiles>"),
+    )
+}
+
+/// Where Maven has a version ours is that one, or it is not known; and where
+/// it has none we have none. With all parents in one repository it is known.
+#[test]
+fn maven_imports_of_one_bom_count_as_in_maven() {
+    let main = "refs/heads/main";
+    let bom = |version: &str, id: &str, own: &str| {
+        let both = if id == "r" { "r" } else { version };
+        let list = format!(
+            "<dependency><groupId>x</groupId><artifactId>{own}</artifactId><version>{version}</version></dependency><dependency><groupId>x</groupId><artifactId>both</artifactId><version>{both}</version></dependency>"
+        );
+        let from = format!("<artifactId>{id}</artifactId><version>1</version>");
+        let to = format!("<artifactId>{id}</artifactId><version>{version}</version>");
+        pom_of("", id, &managing_all(&list)).replace(&from, &to)
+    };
+    let boms = [
+        ("q1", bom("1", "q", "one")),
+        ("q2", bom("2", "q", "two")),
+        ("r1", bom("1", "r", "r")),
+    ];
+    let mut bad = Vec::new();
+    for together in [true, false] {
+        for (poms, maven) in IMPORTED_TWICE {
+            let texts: Vec<(&str, String, String)> = poms
+                .split(" / ")
+                .map(|p| {
+                    let (id, words) = p.split_once(' ').unwrap_or((p, ""));
+                    let path = match (id, together) {
+                        ("app", _) | (_, false) => "pom.xml".to_string(),
+                        _ => format!("{id}/pom.xml"),
+                    };
+                    (id, path, imported_twice_pom(id, words))
+                })
+                .collect();
+            let mut spec: Vec<Spec<'_>> = Vec::new();
+            for (id, path, text) in &texts {
+                match spec.first_mut() {
+                    Some(app) if together => app.2.push((path.as_str(), text.as_str())),
+                    _ => spec.push((*id, main, vec![(path.as_str(), text.as_str())])),
+                }
+            }
+            for (repo, text) in &boms {
+                spec.push((*repo, main, vec![("pom.xml", text.as_str())]));
+            }
+            let m = module_facts(&maven_snaps(&spec), "app", main, "pom.xml");
+            for name in ["one", "two", "both", "r", "z"] {
+                let full = format!("x:{name}");
+                let f = m
+                    .facts
+                    .iter()
+                    .find(|f| f.name == full && f.role == Role::Managed && f.condition.is_none());
+                let ours = f.map(|f| build(&m, f));
+                let want = maven
+                    .split(' ')
+                    .find_map(|w| w.strip_prefix(name)?.strip_prefix(':'));
+                let what = match (&ours, want) {
+                    _ if *maven == "-" => match ours.as_ref().map(|s| s.value.is_some()) {
+                        Some(true) => "certain, and the build ends",
+                        _ => continue,
+                    },
+                    (None, None) => continue,
+                    (None, Some(_)) => "missing",
+                    (Some(s), _) if s.value.is_none() => "not known",
+                    (Some(s), _) if s.value.as_deref() == want => continue,
+                    _ => "WRONG",
+                };
+                let got = ours.map(|s| s.value.or(s.reason));
+                let line = format!(
+                    "TWICE {what}: together {together}, {poms}: {full} Maven {want:?} ours {got:?}"
+                );
+                eprintln!("{line}");
+                // What only a profile has is no fact without a condition.
+                let profile = poms.contains("on:") || poms.contains("off:");
+                let open = profile && what != "WRONG";
+                if what == "WRONG"
+                    || !open && (what == "missing" || (together && what == "not known"))
+                {
+                    bad.push(line);
+                }
+            }
+        }
+    }
+    eprintln!("TWICE END");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+fn managing_all(list: &str) -> String {
+    format!("<dependencyManagement><dependencies>{list}</dependencies></dependencyManagement>")
+}
+
+fn pom_of(parent: &str, id: &str, body: &str) -> String {
+    let parent = match parent {
+        "" => String::new(),
+        p => format!(
+            "<parent><groupId>g</groupId><artifactId>{p}</artifactId><version>1</version><relativePath/></parent>"
+        ),
+    };
+    format!(
+        "<project>\n{parent}\n<groupId>g</groupId><artifactId>{id}</artifactId><version>1</version>\n{body}\n</project>"
+    )
+}
+
+/// The app and its parents, each in a repository of its own, and two versions
+/// of the BOM `q` that both list `x:both`.
+fn imported_twice_apart(poms: &str) -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = poms
+        .split(" / ")
+        .map(|p| p.split_once(' ').unwrap_or((p, "")))
+        .map(|(id, words)| (id.to_string(), imported_twice_pom(id, words)))
+        .collect();
+    for (id, v) in [("q", "1"), ("q", "2"), ("r", "1")] {
+        let entry = |a: &str| {
+            format!(
+                "<dependency><groupId>x</groupId><artifactId>{a}</artifactId><version>{v}</version></dependency>"
+            )
+        };
+        let list = managing_all(&(entry("both") + &entry(&format!("{id}{v}"))));
+        let pom = pom_of("", id, &list).replace(
+            &format!("<artifactId>{id}</artifactId><version>1</version>"),
+            &format!("<artifactId>{id}</artifactId><version>{v}</version>"),
+        );
+        all.push((format!("{id}{v}"), pom));
+    }
+    all
+}
+
+/// Whatever parents a caller may not read, one or more, the answer is the one
+/// of a corpus without them; and an import twice is not decided by them.
+#[test]
+fn maven_an_import_twice_is_the_same_with_a_parent_not_readable_or_absent() {
+    let main = "refs/heads/main";
+    let mut bad = Vec::new();
+    for (poms, _) in IMPORTED_TWICE {
+        let all = imported_twice_apart(poms);
+        let spec: Vec<Spec<'_>> = all
+            .iter()
+            .map(|(id, text)| (id.as_str(), main, vec![("pom.xml", text.as_str())]))
+            .collect();
+        let others: Vec<&str> = spec.iter().map(|s| s.0).filter(|id| *id != "app").collect();
+        let full = module_facts(&maven_snaps(&spec), "app", main, "pom.xml");
+        for set in 1u32..1 << others.len() {
+            let not: Vec<&str> = (0..others.len())
+                .filter(|i| set & (1 << i) != 0)
+                .map(|i| others[i])
+                .collect();
+            let seen = rendered(&full, &|r, _| !not.contains(&r));
+            let mut rest = spec.clone();
+            rest.retain(|s| !not.contains(&s.0));
+            let absent = module_facts(&maven_snaps(&rest), "app", main, "pom.xml");
+            let absent = rendered(&absent, &|_, _| true);
+            if seen != absent {
+                let line =
+                    format!("APART {poms}, not readable {not:?}: {seen:#?} absent {absent:#?}");
+                eprintln!("{line}");
+                bad.push(format!("{poms}, not readable {not:?}"));
+            }
+        }
+    }
+    eprintln!("APART END");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Two parents of one name and version of which only one has management: which
+/// import stays is not known, and it is said so, whoever reads which of them.
+#[test]
+fn maven_an_import_twice_is_not_decided_by_a_parent_in_another_repository() {
+    let app = imported_twice_pom("app", "^p q:2 q:1");
+    let (plain, managing) = (imported_twice_pom("p", ""), imported_twice_pom("p", "z!1"));
+    let boms = imported_twice_apart("app");
+    let (main, next) = ("refs/heads/main", "refs/heads/next");
+    for (first, second) in [(&plain, &managing), (&managing, &plain), (&plain, &plain)] {
+        let mut spec: Vec<Spec<'_>> = vec![
+            ("app", main, vec![("pom.xml", app.as_str())]),
+            ("p", main, vec![("pom.xml", first.as_str())]),
+            ("p", next, vec![("pom.xml", second.as_str())]),
+        ];
+        for (id, text) in boms.iter().skip(1) {
+            spec.push((id.as_str(), main, vec![("pom.xml", text.as_str())]));
+        }
+        for hidden in [&[][..], &[main], &[next], &[main, next]] {
+            let not = |r: &str, f: &str| r == "p" && hidden.contains(&f);
+            let seen = assert_hidden_equals_absent(&spec, "app", main, "pom.xml", &not);
+            let both = seen.iter().find(|(k, _)| k.starts_with("x:both Managed"));
+            let (_, both) = both.expect("the name is listed by both");
+            let reason = match hidden.len() {
+                2 => "external_parent g:p:1",
+                _ => "declared_twice g:q",
+            };
+            assert!(both.contains(reason), "without {hidden:?}: {both}");
+            assert!(!both.contains("import_twice"), "{both}");
+        }
+    }
+}
+
+/// Management that only a profile has, of the POM or of its parent, may leave
+/// the last import or not: neither version is said. Management in the main part
+/// of a parent leaves the last one whatever the profile does.
+#[test]
+fn maven_an_import_twice_is_not_decided_by_a_profile() {
+    let main = "refs/heads/main";
+    let entry = "<dependency><groupId>x</groupId><artifactId>z</artifactId><version>1</version></dependency>";
+    let boms = imported_twice_apart("app");
+    let with = |pom: String, on: &str, list: &str| {
+        let none = "<profiles></profiles>";
+        assert!(pom.contains(none));
+        let one = format!("<profiles><profile><id>one</id>{on}{list}</profile></profiles>");
+        pom.replace(none, &one)
+    };
+    let active = "<activation><activeByDefault>true</activeByDefault></activation>";
+    let list = managing_all(entry);
+    let empty = managing_all("");
+    let two = "^p q:2 q:1";
+    for (app, p, list, on, want) in [
+        (true, "", &list, active, None),
+        (false, "", &list, active, None),
+        (true, "", &list, "", None),
+        (false, "", &list, "", None),
+        (true, "", &empty, active, Some("2")),
+        (false, "", &empty, active, Some("2")),
+        (true, "z!1", &list, active, Some("1")),
+        (false, "z!1", &list, active, Some("1")),
+    ] {
+        let (mut a, mut b) = (imported_twice_pom("app", two), imported_twice_pom("p", p));
+        match app {
+            true => a = with(a, on, list),
+            false => b = with(b, on, list),
+        }
+        let mut spec: Vec<Spec<'_>> = vec![(
+            "app",
+            main,
+            vec![("pom.xml", a.as_str()), ("p/pom.xml", b.as_str())],
+        )];
+        for (id, text) in boms.iter().skip(1) {
+            spec.push((id.as_str(), main, vec![("pom.xml", text.as_str())]));
+        }
+        let m = module_facts(&maven_snaps(&spec), "app", main, "pom.xml");
+        let s = build(&m, fact(&m, "x:both", Role::Managed));
+        let of = format!("in the POM itself {app}, parent {p:?}, {on:?}: {s:?}");
+        assert_eq!(s.value.as_deref(), want, "{of}");
+        if want.is_none() {
+            assert_eq!(s.reason.as_deref(), Some("declared_twice g:q"), "{of}");
+        }
+    }
+}
+
 #[test]
 fn maven_management_keys_on_type_and_classifier() {
     let parent = r#"<project>

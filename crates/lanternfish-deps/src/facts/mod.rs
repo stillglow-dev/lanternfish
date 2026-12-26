@@ -51,8 +51,10 @@ use crate::version::Version;
 /// ones, and a candidate carries its own scope. 5 (agent-tools §5): a
 /// Gradle `kotlin("x")` is a fact (`>=V`, or the `coreLibrariesVersion` /
 /// Kotlin plugin default), and the Gradle and NuGet published-form rules
-/// change which rows are `confirmed` / `differs`.
-pub const RESOLVER_VERSION: &str = "5";
+/// change which rows are `confirmed` / `differs`. 6: one BOM imported twice
+/// counts as in Maven, by its key as it is written, and is `declared_twice`
+/// where a parent in another repository or a profile decides which one stays.
+pub const RESOLVER_VERSION: &str = "6";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;
@@ -68,6 +70,9 @@ pub const PUBLISHER_CAP: &str = "publisher_cap";
 /// [`Source::notes`] marker: a placeholder for content a cap kept the
 /// resolver from reading; it answers `source_cap` as an unknown source.
 pub const CAP_SENTINEL: &str = "cap_sentinel";
+/// [`Source::notes`] marker: one BOM is imported twice in a POM, and it is not
+/// known which one counts. The source stands for both, as an unknown source.
+pub const TWICE: &str = "import_twice";
 /// Ceiling on sources per module, all publishers together. Per-publisher
 /// budgets ([`MAX_SOURCES`]) come first; this one is the memory bound and
 /// is reported as `corpus_cap`.
@@ -373,6 +378,8 @@ impl Source {
             "source_cap".to_string()
         } else if self.notes.iter().any(|n| n == PUBLISHER_CAP) {
             "tie_cap".to_string()
+        } else if self.notes.iter().any(|n| n == TWICE) {
+            "declared_twice".to_string()
         } else {
             self.kind.unknown_reason().to_string()
         };
@@ -698,7 +705,7 @@ impl<'a> Walk<'a> {
                 }
             }
             for n in &s.notes {
-                if n != CAP_SENTINEL && n != PUBLISHER_CAP {
+                if n != CAP_SENTINEL && n != PUBLISHER_CAP && n != TWICE {
                     notes.push(n.clone());
                 }
             }
