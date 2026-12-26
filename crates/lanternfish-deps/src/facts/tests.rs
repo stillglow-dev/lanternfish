@@ -3080,3 +3080,121 @@ fn kotlin_shorthand_outside_the_family_or_without_kgp_is_unresolved() {
         (Some("2.0.0"), ValueKind::Exact)
     );
 }
+
+/// A dependency or a plugin that a parent lists without a version is there
+/// only with that parent and the POMs between, whatever gives the version,
+/// and a parent that is not seen changes nothing of what the others bring.
+#[test]
+fn maven_what_a_parent_lists_without_a_version_needs_that_parent() {
+    let entry = |rest: &str| {
+        format!("<dependency><groupId>x</groupId><artifactId>left</artifactId>{rest}</dependency>")
+    };
+    let as_plugin = |all: String| all.replace("dependency>", "plugin>");
+    let using = |all: &str| format!("<dependencies>{all}</dependencies>");
+    let plugins = |all: &str| {
+        let all = as_plugin(all.to_string());
+        format!("<build><plugins>{all}</plugins></build>")
+    };
+    let managing = |v: &str| {
+        let version = format!("<version>{v}</version>");
+        let own = entry(&format!("{version}<scope>runtime</scope>"));
+        let plugin = as_plugin(entry(&version));
+        format!(
+            "<dependencyManagement><dependencies>{own}</dependencies></dependencyManagement><build><pluginManagement><plugins>{plugin}</plugins></pluginManagement></build>"
+        )
+    };
+    let pom = |parent: &str, id: &str, body: &str| {
+        let above = match parent {
+            "" => String::new(),
+            p => format!(
+                "<parent><groupId>g</groupId><artifactId>{p}</artifactId><version>1</version><relativePath/></parent>"
+            ),
+        };
+        format!(
+            "<project>{above}<groupId>g</groupId><artifactId>{id}</artifactId><version>1</version>{body}</project>"
+        )
+    };
+    let none = using(&entry(""));
+    let compile = using(&entry("<scope>compile</scope>"));
+    let test = using(&entry("<scope>test</scope>"));
+    let versioned = using(&entry("<version>2</version>"));
+    let plugin = plugins(&entry(""));
+    let managed = managing("3");
+    // What `mid`, `top` above it and the fork of `mid` say, and whether each
+    // lists it.
+    type Said<'a> = [(&'a str, bool); 3];
+    let mut cases: Vec<Said<'_>> = Vec::new();
+    for lists in [&none, &compile, &test, &plugin] {
+        let (is, no) = ((lists.as_str(), true), ("", false));
+        let other = match lists == &none {
+            true => (compile.as_str(), true),
+            false => (none.as_str(), true),
+        };
+        cases.extend([
+            [is, no, no],
+            [no, is, no],
+            [no, no, is],
+            [is, is, no],
+            [is, no, is],
+            [is, no, other],
+            [is, other, no],
+            [no, is, other],
+            [(versioned.as_str(), true), no, is],
+            [is, no, (versioned.as_str(), true)],
+            [no, (managed.as_str(), false), is],
+            [(managed.as_str(), false), is, no],
+            [is, no, (managed.as_str(), false)],
+        ]);
+    }
+    let names = ["mid", "top", "fork"];
+    let main = "refs/heads/main";
+    let by_app = managing("1");
+    for own in [true, false] {
+        let app = pom("mid", "app", if own { &by_app } else { "" });
+        for said in &cases {
+            let [mid, top, fork] = said;
+            let poms = [
+                pom("top", "mid", mid.0),
+                pom("", "top", top.0),
+                pom("top", "mid", fork.0),
+            ];
+            let mut spec: Vec<Spec<'_>> = vec![("app", main, vec![("pom.xml", app.as_str())])];
+            for (name, text) in names.iter().zip(&poms) {
+                spec.push((*name, main, vec![("pom.xml", text.as_str())]));
+            }
+            for hidden in 0..8usize {
+                let is_hidden = |i: usize| (hidden >> i) & 1 == 1;
+                let hide = |r: &str, _: &str| {
+                    let at = names.iter().position(|n| *n == r);
+                    at.is_some_and(is_hidden)
+                };
+                let seen = assert_hidden_equals_absent(&spec, "app", main, "pom.xml", &hide);
+                let from =
+                    |i: usize, lists: bool| !is_hidden(i) && (lists || (top.1 && !is_hidden(1)));
+                let there = seen.keys().any(|k| k.starts_with("x:left Direct "));
+                if own {
+                    let want = from(0, mid.1) || from(2, fork.1);
+                    assert_eq!(there, want, "{said:?} without {hidden:03b}: {seen:#?}");
+                }
+            }
+        }
+    }
+    // Who sees the parent sees the row, with the version of the module.
+    let app = pom("mid", "app", &managing("1"));
+    for lists in [&none, &test, &plugin] {
+        let (mid, top) = (pom("top", "mid", ""), pom("", "top", lists));
+        let spec: Vec<Spec<'_>> = vec![
+            ("app", main, vec![("pom.xml", app.as_str())]),
+            ("mid", main, vec![("pom.xml", mid.as_str())]),
+            ("top", main, vec![("pom.xml", top.as_str())]),
+        ];
+        let m = module_facts(&maven_snaps(&spec), "app", main, "pom.xml");
+        let s = build(&m, fact(&m, "x:left", Role::Direct));
+        assert_eq!(
+            (s.value.as_deref(), s.kind),
+            (Some("1"), ValueKind::Exact),
+            "{s:?}"
+        );
+        assert!(s.hops.iter().any(|h| h.at.repo_id == "top"), "{s:?}");
+    }
+}

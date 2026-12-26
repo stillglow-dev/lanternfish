@@ -1623,7 +1623,7 @@ impl Builder<'_, '_> {
         type Key = (bool, String, String, Option<String>);
         let mut managed: BTreeMap<Key, (Scope, Vec<Candidate>)> = BTreeMap::new();
         // (fact, management variant, whether the entry states its scope)
-        let mut direct: Vec<(Fact, String, bool)> = Vec::new();
+        let mut direct: Vec<(Fact, String, bool, Option<Way>)> = Vec::new();
         let units = std::mem::take(&mut self.units);
         let module = self.module;
         // The module's profiles that override properties: their values
@@ -1768,6 +1768,15 @@ impl Builder<'_, '_> {
                                     h.push(Hop::new("inherited", at.clone()));
                                     (rank, tie, "inherited", h)
                                 };
+                                let way =
+                                    (!own_decl && name_ok && e.version.is_none()).then(|| {
+                                        let links = path.links.iter().take(d + 1);
+                                        Way {
+                                            hops: hops.clone(),
+                                            on: links.filter_map(|l| l.tag).collect(),
+                                            scoped: plugin || e.scope.is_some(),
+                                        }
+                                    });
                                 let (cands, overrides) = match (&e.version, name_ok) {
                                     (_, false) => (unresolved_name(r0, t0, hops), Vec::new()),
                                     (Some(v), true) => self.version_cands(
@@ -1808,9 +1817,14 @@ impl Builder<'_, '_> {
                                     }
                                 };
                                 let scoped = plugin || e.scope.is_some();
-                                direct.push((mk(cond.clone(), cands), variant.clone(), scoped));
+                                direct.push((
+                                    mk(cond.clone(), cands),
+                                    variant.clone(),
+                                    scoped,
+                                    way,
+                                ));
                                 for (pc, oc) in overrides {
-                                    direct.push((mk(Some(pc), oc), variant.clone(), scoped));
+                                    direct.push((mk(Some(pc), oc), variant.clone(), scoped, None));
                                 }
                             }
                         }
@@ -1821,8 +1835,8 @@ impl Builder<'_, '_> {
         // Direct facts declared once per path: fold identical ones (same
         // name, scope, condition, line, variant), merging candidates.
         type FoldKey = (String, Scope, Option<String>, Option<u32>, bool, String);
-        let mut folded: BTreeMap<FoldKey, (Fact, bool)> = BTreeMap::new();
-        for (f, variant, scoped) in direct {
+        let mut folded: BTreeMap<FoldKey, (Fact, bool, Vec<Way>)> = BTreeMap::new();
+        for (f, variant, scoped, way) in direct {
             let plugin = f.notes.iter().any(|n| n == "plugin");
             let key = (
                 f.name.clone(),
@@ -1833,25 +1847,26 @@ impl Builder<'_, '_> {
                 variant,
             );
             match folded.get_mut(&key) {
-                Some((g, _)) => {
+                Some((g, _, ways)) => {
                     for c in f.candidates {
                         if !g.candidates.contains(&c) {
                             g.candidates.push(c);
                         }
                     }
+                    ways.extend(way.filter(|w| !ways.contains(w)));
                 }
                 None => {
-                    folded.insert(key, (f, scoped));
+                    folded.insert(key, (f, scoped, way.into_iter().collect()));
                 }
             }
         }
         let mut facts: Vec<Fact> = Vec::new();
-        for ((name, _, cond, _, plugin, variant), (mut f, scoped)) in folded {
+        for ((name, _, cond, _, plugin, variant), (mut f, scoped, ways)) in folded {
             // A declared version wins for the direct dependency (management
             // applies to versionless and transitive ones). Otherwise the
             // unconditional management, plus the profile's own for a
             // profile fact.
-            if !f.candidates.is_empty() {
+            if !f.candidates.is_empty() && ways.is_empty() {
                 facts.push(f);
                 continue;
             }
@@ -1866,7 +1881,22 @@ impl Builder<'_, '_> {
                     }
                 }
             }
-            f.candidates = overlay(extra, base);
+            let managed = overlay(extra, base);
+            // What a parent lists without a version has the managed one only
+            // where that parent is.
+            if !ways.is_empty() {
+                for w in &ways {
+                    for c in managed.iter().filter(|c| w.goes_with(c)) {
+                        let c = w.to(c);
+                        if !f.candidates.contains(&c) {
+                            f.candidates.push(c);
+                        }
+                    }
+                }
+                facts.push(f);
+                continue;
+            }
+            f.candidates = managed;
             // A managed `<scope>` applies to a dependency that states none.
             if scoped {
                 for c in &mut f.candidates {
@@ -2091,6 +2121,38 @@ impl Builder<'_, '_> {
         } else {
             Some((format!("{}:{}", g.trim(), a.trim()), false))
         }
+    }
+}
+
+/// The way to a parent that lists a dependency without a version.
+#[derive(Clone, PartialEq)]
+struct Way {
+    /// From the module to the line in the parent.
+    hops: Vec<Hop>,
+    /// The parents of other repositories on it, `(seq, tie)`.
+    on: Vec<(u32, u32)>,
+    /// The line states a scope, so a managed one does not apply.
+    scoped: bool,
+}
+
+impl Way {
+    /// Not where the candidate comes from another publisher of a parent that
+    /// is on this way: only one of them is the parent.
+    fn goes_with(&self, c: &Candidate) -> bool {
+        self.on.iter().all(|(s, t)| *s != c.rank || *t == c.tie)
+    }
+
+    /// The managed candidate `c`, for what stands at the end of this way.
+    fn to(&self, c: &Candidate) -> Candidate {
+        let mut c = c.clone();
+        c.hops.splice(0..0, self.hops.iter().cloned());
+        let more = self.on.iter().filter(|n| !c.needs.contains(n));
+        let more: Vec<(u32, u32)> = more.copied().collect();
+        c.needs.splice(0..0, more);
+        if self.scoped {
+            c.scope = None;
+        }
+        c
     }
 }
 

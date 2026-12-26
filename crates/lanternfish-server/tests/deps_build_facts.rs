@@ -383,6 +383,125 @@ const APP7: &str = r#"<project>
 </project>
 "#;
 
+/// POMs that list what only the module has a version for.
+const GRAND: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ex</groupId>
+  <artifactId>grand</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencies>
+    <dependency><groupId>org.up</groupId><artifactId>l1</artifactId><scope>runtime</scope></dependency>
+    <dependency><groupId>org.up</groupId><artifactId>l2</artifactId></dependency>
+  </dependencies>
+  <build>
+    <plugins>
+      <plugin><groupId>org.up</groupId><artifactId>l3</artifactId></plugin>
+    </plugins>
+  </build>
+</project>
+"#;
+
+/// Lists one more, below `grand`.
+const UPPER: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.ex</groupId>
+    <artifactId>grand</artifactId>
+    <version>1.0</version>
+    <relativePath/>
+  </parent>
+  <groupId>org.ex</groupId>
+  <artifactId>upper</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencies>
+    <dependency><groupId>org.up</groupId><artifactId>l4</artifactId></dependency>
+  </dependencies>
+</project>
+"#;
+
+/// As `UPPER`, and bob sees it.
+const MIDDLE: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.ex</groupId>
+    <artifactId>grand</artifactId>
+    <version>1.0</version>
+    <relativePath/>
+  </parent>
+  <groupId>org.ex</groupId>
+  <artifactId>middle</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencies>
+    <dependency><groupId>org.up</groupId><artifactId>l5</artifactId></dependency>
+  </dependencies>
+</project>
+"#;
+
+/// Has a version for all that the parents list.
+const APP8: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.ex</groupId>
+    <artifactId>upper</artifactId>
+    <version>1.0</version>
+    <relativePath/>
+  </parent>
+  <groupId>org.ex</groupId>
+  <artifactId>app8</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency><groupId>org.up</groupId><artifactId>l1</artifactId><version>8.8.81</version></dependency>
+      <dependency><groupId>org.up</groupId><artifactId>l2</artifactId><version>8.8.82</version></dependency>
+      <dependency><groupId>org.up</groupId><artifactId>l4</artifactId><version>8.8.84</version></dependency>
+      <dependency><groupId>org.up</groupId><artifactId>l5</artifactId><version>8.8.85</version></dependency>
+    </dependencies>
+  </dependencyManagement>
+  <build>
+    <pluginManagement>
+      <plugins>
+        <plugin><groupId>org.up</groupId><artifactId>l3</artifactId><version>8.8.83</version></plugin>
+      </plugins>
+    </pluginManagement>
+  </build>
+</project>
+"#;
+
+/// As `APP8`, with a parent that bob sees.
+const APP9: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.ex</groupId>
+    <artifactId>middle</artifactId>
+    <version>1.0</version>
+    <relativePath/>
+  </parent>
+  <groupId>org.ex</groupId>
+  <artifactId>app9</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency><groupId>org.up</groupId><artifactId>l1</artifactId><version>8.8.81</version></dependency>
+      <dependency><groupId>org.up</groupId><artifactId>l2</artifactId><version>8.8.82</version></dependency>
+      <dependency><groupId>org.up</groupId><artifactId>l4</artifactId><version>8.8.84</version></dependency>
+      <dependency><groupId>org.up</groupId><artifactId>l5</artifactId><version>8.8.85</version></dependency>
+    </dependencies>
+  </dependencyManagement>
+  <build>
+    <pluginManagement>
+      <plugins>
+        <plugin><groupId>org.up</groupId><artifactId>l3</artifactId><version>8.8.83</version></plugin>
+      </plugins>
+    </pluginManagement>
+  </build>
+</project>
+"#;
+
 const GAPP: &str = r#"plugins {
     id 'java-library'
 }
@@ -453,6 +572,11 @@ const CORPUS: &[(&str, &str, &[Branch])] = &[
     ("m/app5", "main", &[("main", &[("pom.xml", APP5)])]),
     ("m/app6", "main", &[("main", &[("pom.xml", APP6)])]),
     ("m/app7", "main", &[("main", &[("pom.xml", APP7)])]),
+    ("m/grand", "main", &[("main", &[("pom.xml", GRAND)])]),
+    ("m/upper", "main", &[("main", &[("pom.xml", UPPER)])]),
+    ("m/middle", "main", &[("main", &[("pom.xml", MIDDLE)])]),
+    ("m/app8", "main", &[("main", &[("pom.xml", APP8)])]),
+    ("m/app9", "main", &[("main", &[("pom.xml", APP9)])]),
     ("m/gapp", "main", &[("main", &[("build.gradle", GAPP)])]),
     ("m/kbom", "main", &[("main", &[("pom.xml", KBOM)])]),
     ("m/kapp", "main", &[("main", &[("build.gradle.kts", KAPP)])]),
@@ -487,11 +611,13 @@ const BOB: &[&str] = &[
     "!m/parent",
     "!m/cyc",
     "!m/kbom",
+    "!m/grand",
+    "!m/upper",
 ];
 fn bob_sees(repo: &str, _rf: &str) -> bool {
     !matches!(
         repo,
-        "m/bom-a" | "m/bom-c" | "m/fork2" | "m/parent" | "m/cyc" | "m/kbom"
+        "m/bom-a" | "m/bom-c" | "m/fork2" | "m/parent" | "m/cyc" | "m/kbom" | "m/grand" | "m/upper"
     )
 }
 const BOB_TAINT: &[&str] = &[
@@ -510,6 +636,8 @@ const BOB_TAINT: &[&str] = &[
     "rel2",
     "9.9.91",
     "m/kbom",
+    "m/grand",
+    "m/upper",
 ];
 
 /// carol: only bom-a's rel2 branch, fork1 and sup's pinrel branch hidden.
@@ -853,6 +981,11 @@ fn battery() -> Vec<(&'static str, Value)> {
         "maven:org.ex:bom-a",
         "maven:org.ex:bom-f",
         "maven:org.ex:nope",
+        "maven:org.up:l1",
+        "maven:org.up:l2",
+        "maven:org.up:l3",
+        "maven:org.up:l4",
+        "maven:org.up:l5",
         "maven:org.jetbrains.kotlin:kotlin-stdlib",
     ] {
         base.push(("lf_deps_dependents", json!({"coordinate": c})));
@@ -909,6 +1042,14 @@ fn battery() -> Vec<(&'static str, Value)> {
         ),
     ] {
         base.push((t, a));
+    }
+    for repo in ["m/app8", "m/app9"] {
+        for n in 1..=5 {
+            let subject = json!({"coordinate": format!("maven:org.up:l{n}"), "range": "[1.0,9.0)"});
+            let kinds = ["resolved_version_in_range", "depends_on"];
+            let claims = kinds.map(|k| json!({"kind": k, "repo": repo, "subject": subject}));
+            base.push(("verify_claims", json!({"claims": claims})));
+        }
     }
     let mut v = Vec::with_capacity(base.len() * 2);
     for (t, a) in base {
@@ -1180,4 +1321,29 @@ fn values_for_restricted_principals() {
     // Carol sees the rest.
     let (v, _, _) = x_of(&a, "carol", "m/app2");
     assert_eq!(v, json!("1.1.11"));
+}
+
+/// What a parent lists without a version is a row for who sees that parent
+/// and the POMs between, and for nobody else.
+#[test]
+fn what_a_parent_lists_is_a_row_for_who_sees_the_parent() {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[("alice", &["m/*"]), ("bob", BOB)]);
+    let listed = |who: &str, repo: &str| -> Vec<String> {
+        let args = json!({"repo": repo, "limit": 200});
+        let all = answer(&a, &Principal::user(who), "lf_deps_build_facts", &args);
+        let rows = all["ok"]["results"]["results"].as_array().unwrap().clone();
+        let direct = rows.iter().filter(|r| r["role"] == json!("direct"));
+        let mut names: Vec<String> = direct
+            .map(|r| r["coordinate"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    let of =
+        |all: &[u32]| -> Vec<String> { all.iter().map(|n| format!("maven:org.up:l{n}")).collect() };
+    assert_eq!(listed("alice", "m/app8"), of(&[1, 2, 3, 4]));
+    assert_eq!(listed("alice", "m/app9"), of(&[1, 2, 3, 5]));
+    assert_eq!(listed("bob", "m/app8"), of(&[]));
+    assert_eq!(listed("bob", "m/app9"), of(&[5]));
 }

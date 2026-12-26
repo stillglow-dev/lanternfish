@@ -54,7 +54,9 @@ use crate::version::Version;
 /// change which rows are `confirmed` / `differs`. 6: one BOM imported twice
 /// counts as in Maven, by its key as it is written, and is `declared_twice`
 /// where a parent in another repository or a profile decides which one stays.
-pub const RESOLVER_VERSION: &str = "6";
+/// 7: a dependency that a parent lists without a version is there only with
+/// that parent.
+pub const RESOLVER_VERSION: &str = "7";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;
@@ -919,7 +921,16 @@ pub fn select(
     }
     let by_seq: std::collections::HashMap<u32, usize> =
         owned.iter().enumerate().map(|(i, s)| (s.seq, i)).collect();
-    let cands: Vec<&Candidate> = fact.candidates.iter().filter(|c| c.slot == slot).collect();
+    // What a parent brings is there only with every POM on the way to it,
+    // also when something nearer gives the version.
+    let is_there = |c: &&Candidate| {
+        let to = c.hops.iter().rposition(|h| h.role == "inherited");
+        let way = c.hops.iter().take(to.map_or(0, |n| n + 1));
+        way.map(|h| &h.at)
+            .all(|at| visible(&at.repo_id, &at.ref_name))
+    };
+    let cands = fact.candidates.iter().filter(|c| c.slot == slot);
+    let cands: Vec<&Candidate> = cands.filter(is_there).collect();
 
     // Existence: some candidate's own publisher (and the publishers it is
     // nested under) is visible.
