@@ -2609,7 +2609,7 @@ async fn serve_main(
         None => None,
     };
     if let Some(o) = &cfg.ops {
-        let ol = tokio::net::TcpListener::bind(o.listen).await?;
+        let ol = listen::bind(o.listen)?;
         log::event(
             LogLevel::Info,
             "serve",
@@ -2732,7 +2732,7 @@ async fn serve_main(
             ],
         );
     }
-    let l = tokio::net::TcpListener::bind(cfg.serve.listen).await?;
+    let l = listen::bind(cfg.serve.listen)?;
     let query_addr = l.local_addr()?.to_string();
     log::event(
         LogLevel::Info,

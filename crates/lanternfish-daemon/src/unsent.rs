@@ -27,8 +27,8 @@
 //! `TCP_USER_TIMEOUT` would not do: it exists on Linux only, and a closed
 //! socket that waits for it counts against no limit.
 //!
-//! Only what is sent is bounded here, not what the kernel holds of requests
-//! that the server has not read yet.
+//! What the kernel holds of requests that the server has not read yet is
+//! bounded where it listens ([`crate::listen::bind`]).
 
 use std::io;
 use std::os::fd::AsRawFd;

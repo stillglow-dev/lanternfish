@@ -35,8 +35,12 @@
 //! - **Unread replies**: the kernel holds a fixed amount per connection at
 //!   most, and a closed connection keeps its permit until the client has
 //!   that or `idle_timeout` passed ([`crate::unsent`]).
+//! - **Requests not read yet**: the kernel holds a small fixed amount per
+//!   connection, accepted or still in the backlog ([`bind`]).
 
 use std::future::Future;
+use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -52,7 +56,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{Semaphore, watch};
 use tokio::time::{Instant, Sleep};
 use tokio_rustls::TlsAcceptor;
@@ -73,12 +77,55 @@ pub struct Limits {
     pub max_connection_age: Duration,
 }
 
+/// The receive buffer of a connection: about the most Linux holds of what a
+/// client has sent and the server has not read, its own cost included [T].
+/// Linux starts a connection with as much, but would let it grow to several
+/// megabytes. macOS holds more, see [`bind`].
+pub const RECEIVE_BUFFER: usize = 128 << 10;
+
+/// Connections that may wait to be accepted, as many as with
+/// `TcpListener::bind`.
+const BACKLOG: u32 = 128;
+
+/// A listening socket with bounded receive buffers; only [`bind`] makes one.
+#[derive(Debug)]
+pub struct Bound(TcpListener);
+
+impl Bound {
+    /// The address it listens on.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+}
+
+/// Listen on `addr`, with a receive buffer of [`RECEIVE_BUFFER`] for each
+/// connection.
+///
+/// The size is set here and not at the accept: connections inherit it, so it
+/// holds for one that still waits in the backlog, and the window a client is
+/// offered is scaled for it from the first packet on (tcp(7): it has to be
+/// set before `listen`). It also turns off the kernel's own sizing.
+pub fn bind(addr: SocketAddr) -> io::Result<Bound> {
+    let s = if addr.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    s.set_reuseaddr(true)?;
+    // Linux takes twice what it is asked for. macOS takes what it is asked
+    // for, and lets a full buffer grow by some 16 segments at a time: little
+    // on a network, a few hundred KiB on the loopback interface.
+    s.set_recv_buffer_size((RECEIVE_BUFFER / 2) as u32)?;
+    s.bind(addr)?;
+    s.listen(BACKLOG).map(Bound)
+}
+
 /// One listener: where it accepts, what it serves, how.
 #[derive(Debug)]
 pub struct Listener {
     /// For logs (`query`, `ops`).
     pub name: &'static str,
-    pub tcp: TcpListener,
+    pub tcp: Bound,
     pub app: Router,
     pub limits: Limits,
     pub tls: Option<Arc<rustls::ServerConfig>>,
@@ -90,7 +137,7 @@ pub struct Listener {
 pub async fn serve(l: Listener, shutdown: impl Future<Output = ()> + Send) {
     let Listener {
         name,
-        tcp,
+        tcp: Bound(tcp),
         app,
         limits,
         tls,
@@ -400,5 +447,121 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleIo<S> {
 
     fn is_write_vectored(&self) -> bool {
         self.inner.is_write_vectored()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    /// Listeners on IPv4 and IPv6. A machine without IPv6 leaves that one out
+    /// and says so; under CI it has to be there.
+    fn listeners() -> Vec<Bound> {
+        let mut all = vec![bind("127.0.0.1:0".parse().unwrap()).unwrap()];
+        match bind("[::1]:0".parse().unwrap()) {
+            Ok(l) => all.push(l),
+            Err(e) if std::env::var_os("CI").is_some() => panic!("no listener on ::1: {e}"),
+            Err(e) => eprintln!("not tested over IPv6, no listener on ::1: {e}"),
+        }
+        all
+    }
+
+    /// A client that holds little of what it has to send.
+    async fn connect(to: SocketAddr) -> TcpStream {
+        let s = if to.is_ipv4() {
+            TcpSocket::new_v4().unwrap()
+        } else {
+            TcpSocket::new_v6().unwrap()
+        };
+        s.set_send_buffer_size(4096).unwrap();
+        s.connect(to).await.unwrap()
+    }
+
+    /// The largest window the peer of `s` can ever offer it: the scale it
+    /// announced with its first packet, and a field of 16 bits.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[allow(unsafe_code)]
+    fn largest_window(s: &TcpStream) -> usize {
+        use std::os::fd::AsRawFd;
+        // The start of `tcp_info`, or of `tcp_connection_info`.
+        #[cfg(target_os = "linux")]
+        let (option, scale) = (libc::TCP_INFO, |v: [u8; 8]| v[6] & 0xf);
+        #[cfg(target_vendor = "apple")]
+        let (option, scale) = (libc::TCP_CONNECTION_INFO, |v: [u8; 8]| v[1]);
+        let mut v = [0u8; 8];
+        let mut len = size_of_val(&v) as libc::socklen_t;
+        // SAFETY: the descriptor is open while `s` lives; the kernel writes
+        // at most `len` bytes to `v`, which any bytes are valid for.
+        let r = unsafe {
+            libc::getsockopt(
+                s.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                option,
+                v.as_mut_ptr().cast(),
+                &raw mut len,
+            )
+        };
+        assert_eq!((r, len), (0, 8));
+        65_535 << scale(v)
+    }
+
+    /// No client is offered a window of megabytes, whether its connection is
+    /// accepted or waits. (macOS never announces a scale below 3.)
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[tokio::test]
+    async fn the_window_a_client_is_offered_is_small() {
+        for l in listeners() {
+            let to = l.local_addr().unwrap();
+            let c = connect(to).await;
+            assert!(largest_window(&c) <= 65_535 << 3, "{to} waiting");
+            let _s = l.0.accept().await.unwrap();
+            assert!(largest_window(&c) <= 65_535 << 3, "{to}");
+        }
+    }
+
+    /// Send until the kernel takes no more for a while: how much it took.
+    async fn fill(c: &mut TcpStream) -> usize {
+        let mut all = 0;
+        while let Ok(n) =
+            tokio::time::timeout(Duration::from_millis(500), c.write(&[b'x'; 4096])).await
+        {
+            all += n.unwrap();
+            assert!(all < 64 << 20);
+        }
+        all
+    }
+
+    /// What the server does not read stays small: of a connection that
+    /// waits, and of one whose requests were read quickly before.
+    #[tokio::test]
+    async fn the_kernel_holds_little_of_what_is_not_read() {
+        // The segments of the loopback interface are large, and macOS adds
+        // some of them to a full buffer.
+        let most = if cfg!(target_os = "linux") { 2 } else { 6 } * RECEIVE_BUFFER;
+        for l in listeners() {
+            let to = l.local_addr().unwrap();
+            let mut c = connect(to).await;
+            let waits = fill(&mut c).await;
+            assert!(waits <= most, "{to}: {waits} waiting");
+
+            let (mut s, _) = l.0.accept().await.unwrap();
+            let more = 8 << 20;
+            let mut buf = vec![0; 64 << 10];
+            let part = vec![b'x'; more];
+            let read = async {
+                let mut left = waits + more;
+                while left > 0 {
+                    let n = s.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    left -= n;
+                }
+            };
+            let (sent, ()) = tokio::join!(c.write_all(&part), read);
+            sent.unwrap();
+            let unread = fill(&mut c).await;
+            assert!(unread <= most, "{to}: {unread}");
+        }
     }
 }

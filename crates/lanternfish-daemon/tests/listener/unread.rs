@@ -80,7 +80,7 @@ async fn stays_until_read<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, gone: &At
 async fn the_kernel_holds_little_of_an_unread_reply() {
     let l = limits(16, 20_000, 20_000, 20_000);
     for ip in ["127.0.0.1:0", "[::1]:0"] {
-        let tcp = match tokio::net::TcpListener::bind(ip).await {
+        let tcp = match listen::bind(ip.parse().unwrap()) {
             Ok(t) => t,
             // A machine without IPv6.
             Err(_) if ip.starts_with('[') => continue,
