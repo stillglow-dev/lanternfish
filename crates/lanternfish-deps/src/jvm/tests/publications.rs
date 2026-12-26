@@ -168,6 +168,9 @@ fn a_shared_block_names_the_publication_of_each_project() {
         // In the block of its POM, and in one in that.
         ("pom { artifactId = 'x' }", "a/c=g:x a=g:x b=g:x"),
         ("pom { groupId = 'h'\n name = 'x' }", "a/c=h:c a=h:a b=h:b"),
+        // What follows such a block, or a branch, is not in it.
+        ("y { z = 1 }\n artifactId = 'x'", "a/c=g:x a=g:x b=g:x"),
+        ("if (y) { z = 1 }\n artifactId = 'x'", "a/c=g:x a=g:x b=g:x"),
         (
             "pom { y { artifactId = 'x' } }",
             "a/c=g:c a=g:a b=g:b ~g:* ~g:* ~g:*",
