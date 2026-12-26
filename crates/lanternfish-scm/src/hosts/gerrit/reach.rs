@@ -63,6 +63,11 @@ impl Budget {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| unavailable())?;
+        // Stopped by it, git fails, and the hold is `unavailable`.
+        let _ = lanternfish_core::git::child::limit_memory(
+            &child,
+            lanternfish_core::git::child::ChildLimits::INDEX.memory,
+        );
         #[cfg(test)]
         LAST_CHILD.with(|pid| pid.set(child.id()));
         let mut stdin = child.stdin.take().expect("piped stdin");

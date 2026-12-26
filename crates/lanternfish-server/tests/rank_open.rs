@@ -206,6 +206,7 @@ fn scored(core: &Core, who: &str, args: &Value, profile: Profile) -> Vec<(String
                 k: None,
                 class: c.class,
                 line_text: false,
+                shown: None,
                 cancel: CancelToken::new(),
                 per_repo_limit: None,
                 post: None,

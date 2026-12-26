@@ -46,9 +46,10 @@ use lanternfish_server::core::{Core, CoreConfig};
 use lanternfish_server::deps::DepsDb;
 use lanternfish_server::principal::Principal;
 use lanternfish_server::sets;
-use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
+use lanternfish_server::snapshot::{IndexSnapshot, RepoInfo, SpikeSnapshot, StaticSource};
 use lanternfish_server::tools;
 use lanternfish_server::toolset::{Arm, Toolset};
+use lanternfish_server::trees::{MirrorTrees, NotListed, TreeListing, TreeSource};
 use lanternfish_server::visibility::{AllVisible, RefSetVisibility, Visibility};
 use serde_json::{Value, json};
 
@@ -1471,6 +1472,90 @@ fn t0_matches_rg_sets() {
             }
         }
     }
+}
+
+/// Trees of `h/plain` are too large to list.
+#[derive(Debug, Default)]
+struct PlainTooLarge(MirrorTrees);
+
+impl TreeSource for PlainTooLarge {
+    fn list(
+        &self,
+        repo: &RepoInfo,
+        tree: &str,
+        rules: &lanternfish_core::SkipRules,
+        indexed: &dyn Fn(&str) -> bool,
+    ) -> anyhow::Result<Arc<TreeListing>> {
+        if repo.id == "h/plain" {
+            return Err(NotListed("test").into());
+        }
+        self.0.list(repo, tree, rules, indexed)
+    }
+    fn read_blob(&self, repo: &RepoInfo, oid: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        self.0.read_blob(repo, oid)
+    }
+    fn contains(
+        &self,
+        repo: &RepoInfo,
+        commit: &str,
+        tips: &[&str],
+        cancel: &lanternfish_server::admission::CancelToken,
+    ) -> anyhow::Result<Vec<Option<bool>>> {
+        self.0.contains(repo, commit, tips, cancel)
+    }
+}
+
+/// A set and a claim that need the listing of a tree too large for one are
+/// unknown there for `budget`; the other repositories are settled.
+#[test]
+fn a_tree_too_large_to_list_leaves_only_its_own_row_open() {
+    let side = &sc().full;
+    let core = Core::with_config(
+        Arc::new(StaticSource::new(side.snap.clone())),
+        Arc::new(AllVisible::new(t0())),
+        Arc::new(ManualClock::fixed()),
+        CoreConfig {
+            toolset: Toolset::new(Arm::Full, Some(DepsDb::open(&side.graph).unwrap())).unwrap(),
+            trees: Some(Arc::new(PlainTooLarge::default())),
+            ..Default::default()
+        },
+    );
+    let a = json!({"terms": {"A": {"path": "**/pom.xml"}}, "expr": "NOT A"});
+    let (want, got) = (
+        answer(&alice_core(Budgets::default()), "u", &a),
+        answer(&core, "u", &a),
+    );
+    let (want, env) = (ok(&want), ok(&got));
+    assert_eq!(want["complete"], json!(true), "{want}");
+    assert_eq!(env["complete"], json!(false), "{env}");
+    let budget: Vec<&Value> = env["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["reason"] == json!("budget"))
+        .map(|s| &s["scope"]["repo"])
+        .collect();
+    assert_eq!(budget, vec![&json!("h/plain")], "{env}");
+
+    let none = json!({"query": "NoSuchThingAnywhere"});
+    let claims: Vec<Value> = ["h/lib", "h/plain"]
+        .iter()
+        .map(|r| json!({"repo": r, "kind": "contains", "subject": none}))
+        .collect();
+    let a = json!({"claims": claims});
+    let v = tools::call(
+        &core,
+        &Principal::user("u"),
+        "verify_claims",
+        &a,
+        CancelToken::new(),
+    )
+    .map_err(|e| e.to_json())
+    .unwrap();
+    let r = &v.structured["results"];
+    eprintln!("{r}");
+    assert_eq!(r[0]["verdict"], json!("contradicted"), "{r}");
+    assert_eq!(r[1]["reason_code"], json!("budget"), "{r}");
 }
 
 /// Dep checks are charged to the call's graph budget: once it is spent,

@@ -20,6 +20,15 @@ pub enum Error {
     /// A git subprocess failed or produced unparseable output.
     #[error("git error: {0}")]
     Git(String),
+    /// A git subprocess was stopped by its memory, time or output bound
+    /// ([`crate::git::child`]): what it was asked is not known.
+    #[error("git stopped at its {} limit", kind.as_str())]
+    GitLimit {
+        /// The repository it read, if one was selected.
+        git_dir: Option<PathBuf>,
+        /// The bound.
+        kind: crate::git::child::LimitKind,
+    },
     /// Input violated a contract (bad id, bad manifest, bad query, ...).
     #[error("invalid: {0}")]
     Invalid(String),

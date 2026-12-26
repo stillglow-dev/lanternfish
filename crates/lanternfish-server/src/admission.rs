@@ -6,13 +6,14 @@
 //! each principal's running tool calls per [`Class`] and refuses one over
 //! its class's cap with `overloaded` (HTTP 429, retryable), at once and
 //! before any index work. Nothing is ever queued. The refusal is a function
-//! of the caller's own running calls only: there is no global pool (§8.1's
-//! pools and queueing are not built). The slot is a guard ([`Slot`]) held
-//! by the thread that runs the call, so it is released when the work ends
-//! on every path (answer, error, panic, deadline), and a client that hangs
-//! up keeps its slot until the cancelled work has actually stopped. The
-//! web UI's calls are counted apart from the same principal's agent calls
-//! ([`Surface`]), with the same caps.
+//! of the caller's own running calls only: §8.1's pools of calls and
+//! queueing are not built. (What the results of large searches take in
+//! memory does come from a room that all share: `core/room.rs`.) The slot
+//! is a guard ([`Slot`]) held by the thread that runs the call, so it is
+//! released when the work ends on every path (answer, error, panic,
+//! deadline), and a client that hangs up keeps its slot until the cancelled
+//! work has actually stopped. The web UI's calls are counted apart from the
+//! same principal's agent calls ([`Surface`]), with the same caps.
 //!
 //! **Budgets are post-ACL only** (§5.2, §8.2). Candidate and verification
 //! bytes count only documents in V = C ∩ VB(P) ∩ scope, in canonical order,
@@ -306,6 +307,35 @@ pub fn overloaded(class: Class, cap: u32) -> ToolError {
     }
 }
 
+/// The refusal of a reply that finds no room beside those that wait to be
+/// read. The call ran.
+pub(crate) fn reply_without_room() -> ToolError {
+    ToolError {
+        retry_after_ms: Some(RETRY_AFTER_MS),
+        ..ToolError::new(ErrorCode::Overloaded)
+            .detail(
+                "the call ran, but there was no room for its reply beside your replies that \
+                 wait to be read and the other large results the server holds",
+            )
+            .hint("read or close the replies you have open, then retry")
+    }
+}
+
+/// The refusal of a search whose first result alone finds no room among
+/// what is held already: by other searches, or by replies that wait, the
+/// caller's own too. It says nothing of who holds how much.
+pub(crate) fn no_room() -> ToolError {
+    ToolError {
+        retry_after_ms: Some(RETRY_AFTER_MS),
+        ..ToolError::new(ErrorCode::Overloaded)
+            .detail(
+                "the server is busy with other large searches or with replies that wait to be \
+                 read, yours included; there was no room for the results",
+            )
+            .hint("read or close the replies you have open and retry, or narrow the search")
+    }
+}
+
 /// Byte budgets (§8.2). Every number is **[T]** (to be tuned on Linux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budgets {
@@ -339,6 +369,27 @@ pub struct Budgets {
     /// `budget` entries in `skipped[]` for the files not classified. The
     /// cut point is a function of the visible groups only.
     pub nav_occurrences: u64,
+    /// Bytes of results one search holds in memory (each file with its
+    /// path, the text of each matching document once). A search for the
+    /// first k is far below it; an exhaustive one that passes it is cut in
+    /// its own order, with a `budget` entry per `(repo, ref)`. The cut is a
+    /// function of the visible matches only.
+    pub held_bytes: usize,
+    /// How much of `held_bytes` a search holds without asking: enough for
+    /// the default `k` and one more, each file with all the lines that fit
+    /// in an answer (`response_bytes`). A larger `k`, a later page, an
+    /// exhaustive search and `/api/search` can need more. Also how much of
+    /// one caller's replies, all together, may wait to be sent for free.
+    pub held_free_bytes: usize,
+    /// Bytes past `held_free_bytes`, of the results of all searches of the
+    /// server and of all replies that wait; one caller has at most half. A search that finds no room
+    /// within 5 s is cut at its own part, with `budget` entries.
+    /// `usize::MAX`: not counted.
+    pub held_shared_bytes: usize,
+    /// Places (files on refs) looked at after a stop, to count what was
+    /// not searched. A ref whose count is not known by then has a `budget`
+    /// entry without one.
+    pub counted_places: u64,
     /// Wall-time budget of one interactive tool call's post-ACL work
     /// (§8.1: 10 s). `None`: no server default (a caller's `MaxWallTime`
     /// still applies).
@@ -362,6 +413,10 @@ impl Default for Budgets {
             listing_entries: 4_000_000,
             graph_units: 40_000_000,
             nav_occurrences: 500_000,
+            held_bytes: 256 << 20,
+            held_free_bytes: 16 << 20,
+            held_shared_bytes: 1 << 30,
+            counted_places: 4_000_000,
             wall_interactive: Some(Duration::from_secs(10)),
             wall_batch: Some(Duration::from_secs(100)),
         }
@@ -378,6 +433,9 @@ impl Budgets {
             verify_bytes_interactive: u64::MAX,
             verify_bytes_batch: u64::MAX,
             graph_units: u64::MAX,
+            held_bytes: usize::MAX,
+            held_shared_bytes: usize::MAX,
+            counted_places: u64::MAX,
             wall_interactive: None,
             wall_batch: None,
             ..Budgets::default()
@@ -506,10 +564,15 @@ impl BudgetProfile {
 /// **The budget clock runs post-ACL only.** A budget is a [`Duration`], not
 /// an instant: it runs only between [`CancelToken::start_clock_within`]
 /// and [`CancelToken::pause_clock`], which the core calls around the work
-/// on V = C ∩ VB(P) ∩ scope, once V and its keyed occurrences are known.
-/// Planning and candidate expansion read postings and occurrences of
+/// on V = C ∩ VB(P) ∩ scope, once V is known and the tree nodes that lead
+/// to it are marked. Planning and marking read postings and tree entries of
 /// content the principal cannot see, so a clock running through them would
 /// turn their timing into a server-measured status bit (200 vs `budget`).
+/// Reading the places of V in scope comes after, on the clock: it touches
+/// visible content only. The exception: ranked order and `per_repo_limit`
+/// ask for every place of one document at once, which reads the links above
+/// that document again, each at most once in a run while they are kept,
+/// hidden ones too.
 /// A tool that runs several searches under one token (one call of
 /// `verify_claims`, `search_sets`, `where_else`, ...) spends one budget
 /// across them, but the clock is paused while each later search plans.
@@ -984,6 +1047,14 @@ mod tests {
             interactive: NonZeroU32::new(i).unwrap(),
             batch: NonZeroU32::new(b).unwrap(),
         })
+    }
+
+    #[test]
+    fn what_one_search_may_hold_and_count() {
+        let b = Budgets::default();
+        assert_eq!((b.held_bytes, b.counted_places), (256 << 20, 4_000_000));
+        let b = Budgets::parity();
+        assert_eq!((b.held_bytes, b.counted_places), (usize::MAX, u64::MAX));
     }
 
     #[test]

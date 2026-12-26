@@ -39,6 +39,7 @@ pub mod version;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};
+use lanternfish_core::git::child::{self, ChildLimits};
 use lanternfish_core::{GitRepo, Manifest, RefEntry, RepoEntry};
 
 pub use model::{
@@ -701,11 +702,13 @@ fn is_hex_oid(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Most bytes read from one git command here **[T]**: a line per root
+/// commit, or per tag of one call.
+const MAX_GIT_OUTPUT: u64 = 64 << 20;
+
 fn git_stdout(mut cmd: std::process::Command) -> Result<String> {
-    let out = cmd
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .context("spawn git")?;
+    let out =
+        child::output(&mut cmd, None, ChildLimits::INDEX, MAX_GIT_OUTPUT).context("run git")?;
     if !out.status.success() {
         anyhow::bail!(
             "git failed ({}): {}",

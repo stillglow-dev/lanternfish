@@ -31,7 +31,7 @@ use std::time::{Duration, SystemTime};
 use rand::RngCore;
 
 use crate::clock::Clock;
-use crate::principal::Principal;
+use crate::principal::{Principal, PrincipalId};
 use crate::web::url::{b64url, b64url_decode};
 
 /// The default [`Limits::pending_per_browser`] **[T]**.
@@ -428,6 +428,16 @@ impl Store {
             principal: s.principal.clone(),
             csrf: s.csrf,
         })
+    }
+
+    /// Whose live session this is. Not a use of it: `last_seen` stays, and
+    /// nothing is authenticated.
+    pub(crate) fn who(&self, id: &str) -> Option<PrincipalId> {
+        let now = self.clock.now();
+        lock(&self.sessions)
+            .get(&key(id))
+            .filter(|s| !self.expired(s, now))
+            .map(|s| s.principal.id.clone())
     }
 
     /// End a session.
@@ -862,7 +872,9 @@ mod tests {
         let id = s
             .create(Secret::new("t"), Principal::user("alice"))
             .unwrap();
+        assert_eq!(s.who(&id), Some(PrincipalId::new("alice")));
         c.advance(Duration::from_secs(8 * 3600));
+        assert_eq!(s.who(&id), None, "8 h idle");
         assert!(s.lookup(&id).is_none(), "8 h idle");
     }
 

@@ -951,7 +951,7 @@ fn rev_in_the_query_is_the_refs_parameter() {
     let ex = |a: Value| {
         let a: SearchCodeArgs = serde_json::from_value(a).unwrap();
         serde_json::to_value(
-            explain_query(&core, &Principal::user("alice"), &a)
+            explain_query(&core, &Principal::user("alice"), &a, &CancelToken::new())
                 .unwrap()
                 .results,
         )

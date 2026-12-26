@@ -1355,11 +1355,12 @@ fn every_read_field_is_shown_or_listed() {
     bc.as_object_mut().unwrap().remove("commit");
     bc.as_object_mut().unwrap().remove("subject_cut");
     bc["boundary"] = json!(true);
-    bc["previous"] = json!({"commit": "prevA", "path": "ppathA"});
+    bc["previous"] = json!({"commit": "prevA", "path": "ppathA", "path_cut": true});
     let bl = full_env(
         json!({"repo": "repoA", "ref": "refs/heads/refA", "path": "pathA",
         "indexed_commit": "tipA", "total_lines": 111, "start_line": 3, "end_line": 3,
         "lines": [{"line": 3, "commit": "commitB", "orig_line": 112, "orig_path": "opathA",
+                   "orig_path_cut": true,
                    "text": "textA", "cut": true, "text_lossy": true}],
         "commits": {"commitB": bc}}),
     );
@@ -1912,7 +1913,7 @@ fn full_commits() -> Value {
     let row = |c: char, p: char, tag: &str| {
         json!({"commit": hex(c), "parents": [hex(p)], "author": full_person(&format!("a{tag}")),
                "committer": full_person(&format!("c{tag}")), "subject": format!("subj{tag}"),
-               "subject_cut": true})
+               "subject_cut": true, "parent_count": 103, "parents_cut": true})
     };
     full_env(
         json!({"repo": "repoA", "ref": "refs/heads/refA", "path": "pathA",
@@ -1927,7 +1928,7 @@ fn full_commits() -> Value {
 fn full_commit() -> Value {
     let mut e = full_env(
         json!({"repo": "repoA", "commit": hex('1'), "parents": [hex('2')],
-        "author": full_person("a"), "committer": full_person("c"), "message": "msgA\nbodyA",
+        "parent_count": 102, "parents_cut": true, "author": full_person("a"), "committer": full_person("c"), "message": "msgA\nbodyA",
         "message_cut": true, "diff_against": "parent", "base": hex('2'), "change_count": 107,
         "changes": [
             {"path": "pathA", "status": "modified", "kind": "file", "old_mode": "100644",
@@ -2001,8 +2002,15 @@ fn commit_pages_read_fields_are_shown_or_listed() {
     let tip = |v: &mut Value| v["results"]["indexed_commit"] = json!(hex('7'));
     let row = |v: &mut Value| v["results"]["commits"][0]["commit"] = json!(hex('8'));
     let parent = |v: &mut Value| v["results"]["commits"][0]["parents"][0] = json!(hex('9'));
-    let changes: [Change<'_>; 4] = [
+    // The mark and the full number come together.
+    let whole = |v: &mut Value| {
+        let row = v["results"]["commits"][0].as_object_mut().unwrap();
+        row.remove("parent_count");
+        row.remove("parents_cut");
+    };
+    let changes: [Change<'_>; 5] = [
         ("budget_profile", &budget_parity),
+        ("results.commits[].parents_cut", &whole),
         ("results.indexed_commit", &tip),
         ("results.commits[].commit", &row),
         ("results.commits[].parents[]", &parent),
@@ -2036,8 +2044,14 @@ fn commit_pages_read_fields_are_shown_or_listed() {
     let old_blob = |v: &mut Value| v["results"]["changes"][0]["old_blob"] = json!(hex('8'));
     let new_blob = |v: &mut Value| v["results"]["changes"][0]["new_blob"] = json!(hex('9'));
     let reason = |v: &mut Value| v["results"]["changes"][1]["reason"] = json!("file_too_large");
-    let dchanges: [Change<'_>; 6] = [
+    let dwhole = |v: &mut Value| {
+        let r = v["results"].as_object_mut().unwrap();
+        r.remove("parent_count");
+        r.remove("parents_cut");
+    };
+    let dchanges: [Change<'_>; 7] = [
         ("budget_profile", &budget_parity),
+        ("results.parents_cut", &dwhole),
         ("results.parents[]", &base),
         ("results.base", &base),
         ("results.changes[].old_blob", &old_blob),
@@ -2396,4 +2410,82 @@ fn commit_pages_show_the_call_they_sent() {
     );
     assert_eq!(st, 400);
     assert!(!t.contains("<details class=\"call\""), "{t}");
+}
+
+/// A row whose ranges the tool withheld for size says so in words, and an
+/// earlier path it cut is marked and links to no comparison: the path
+/// names another file, or none.
+#[test]
+fn what_the_tool_cut_is_said_in_words_and_not_linked() {
+    let a = asset_paths();
+    let commit = |c: &str| {
+        json!({"commit": c, "subject": "s", "author": full_person("a"),
+               "committer": full_person("c")})
+    };
+    let env = full_env;
+    let mut row = commit(&hex('1'));
+    row["ranges"] = json!(null);
+    row["reason"] = json!("budget");
+    let v = env(
+        json!({"repo": "repoA", "ref": "refs/heads/refA", "path": "pathA",
+        "indexed_commit": hex('1'), "start_line": 7, "end_line": 8, "merges": "no diff",
+        "commits": [row]}),
+    );
+    let p = HistoryParams {
+        repo: Some("repoA".into()),
+        path: Some("pathA".into()),
+        lines: Some("7-8".into()),
+        ..Default::default()
+    };
+    let (st, t) = render_history(&p, Outcome::Ok(&v), &a, None);
+    assert_eq!(st, 200, "{t}");
+    assert!(
+        t.contains("not shown: more line ranges than one answer holds"),
+        "{t}"
+    );
+
+    let blame = |cut: bool, altered: bool| {
+        let (new, old) = (hex('1'), hex('2'));
+        let mut c = commit(&new);
+        c.as_object_mut().unwrap().remove("commit");
+        c["boundary"] = json!(false);
+        c["previous"] = json!({"commit": old, "path": "older"});
+        let mut l = json!({"line": 1, "commit": new, "orig_line": 1, "orig_path": "old",
+                           "text": "t"});
+        if cut {
+            l["orig_path_cut"] = json!(true);
+            c["previous"]["path_cut"] = json!(true);
+        }
+        if altered {
+            l["orig_path_lossy"] = json!(true);
+            c["previous"]["path_lossy"] = json!(true);
+        }
+        let v = env(
+            json!({"repo": "repoA", "ref": "refs/heads/refA", "path": "pathA",
+            "indexed_commit": new, "total_lines": 1, "start_line": 1, "end_line": 1,
+            "lines": [l], "commits": {new.clone(): c}}),
+        );
+        let p = BlameParams {
+            repo: Some("repoA".into()),
+            path: Some("pathA".into()),
+            ..Default::default()
+        };
+        let (st, t) = render_blame(&p, Outcome::Ok(&v), 500, &a, None);
+        assert_eq!(st, 200, "{t}");
+        t
+    };
+    // A path that is cut, altered or both is marked for each, and names no
+    // file: no link.
+    for (cut, altered) in [(false, false), (true, false), (false, true), (true, true)] {
+        let t = blame(cut, altered);
+        assert_eq!(t.contains(">Compare</a>"), !cut && !altered, "{t}");
+        assert_eq!(t.contains("(path cut)"), cut, "{t}");
+        assert_eq!(t.contains("path not valid UTF-8"), altered, "{t}");
+        // The title of the line's first cell, too.
+        let at = t.find("title=\"line 1 in ").unwrap() + 7;
+        let title = &t[at..at + t[at..].find('"').unwrap()];
+        assert!(title.contains(" at old"), "{title}");
+        assert_eq!(title.contains("(path cut)"), cut, "{title}");
+        assert_eq!(title.contains("not valid UTF-8"), altered, "{title}");
+    }
 }

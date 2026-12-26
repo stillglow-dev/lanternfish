@@ -825,6 +825,7 @@ fn r2_run(
         k: None,
         class: cp.class,
         line_text: true,
+        shown: None,
         cancel: CancelToken::new(),
         per_repo_limit: None,
         post: None,
@@ -842,8 +843,8 @@ fn r2_run(
             (
                 format!("{repo}@{rf}:{}", g.path),
                 g.score,
-                g.lines.clone(),
-                g.spans.clone(),
+                g.lines.iter().map(|(n, t)| (n, t.to_string())).collect(),
+                g.spans.as_ref().map(|s| s.iter().collect()),
             )
         })
         .collect()

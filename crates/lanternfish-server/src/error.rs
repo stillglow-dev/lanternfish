@@ -77,10 +77,15 @@ pub enum ErrorCode {
     /// what is visible: a hidden ref answers `unknown_ref`, like an
     /// absent one. `detail` says how far behind, or the policy reason.
     RefNotIndexed,
-    /// The caller already has its cap of running calls of this request's
-    /// class (design §8.1, D46 item 1). Retryable (HTTP 429,
-    /// `retry_after_ms`); nothing was run, nothing is queued. Depends only
-    /// on the caller's own running calls.
+    /// The call cannot be served now. Retryable (HTTP 429), nothing is
+    /// queued, and `detail` says which cause it is:
+    /// - the caller already has its cap of running calls of this request's
+    ///   class (design §8.1, D46 item 1): nothing was run, and it depends
+    ///   only on the caller's own running calls;
+    /// - another page of the same history chain is still running;
+    /// - a large search, or a reply, found no room in the memory that all
+    ///   callers share ([`crate::core`]): the search ran in part, or the
+    ///   call ran and its reply was not sent.
     Overloaded,
     /// An answer that would be incomplete, refused because the call (or
     /// the deployment) asked for `on_incomplete: "error"` (R92, design

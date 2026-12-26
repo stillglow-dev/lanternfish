@@ -14,6 +14,8 @@
 //!   no generation; `snapshot` replaced by `true`; the principal hash is
 //!   the keyed BLAKE3 and differs under another key; `log_full` once.
 
+#[path = "support/corpus.rs"]
+mod corpus;
 #[path = "support/fixture_dir.rs"]
 mod fixture_dirs;
 
@@ -137,8 +139,14 @@ impl TreeSource for NoNonUtf8 {
     fn read_blob(&self, repo: &RepoInfo, oid: &str) -> anyhow::Result<Option<Vec<u8>>> {
         self.0.read_blob(repo, oid)
     }
-    fn contains(&self, repo: &RepoInfo, commit: &str, tips: &[&str]) -> anyhow::Result<Vec<bool>> {
-        self.0.contains(repo, commit, tips)
+    fn contains(
+        &self,
+        repo: &RepoInfo,
+        commit: &str,
+        tips: &[&str],
+        cancel: &lanternfish_server::admission::CancelToken,
+    ) -> anyhow::Result<Vec<Option<bool>>> {
+        self.0.contains(repo, commit, tips, cancel)
     }
 }
 
@@ -2435,4 +2443,105 @@ fn unnameable_refs_make_a_no_match_answer_short() {
         assert_eq!(a.status, 200, "{va}");
         assert_eq!(a.body, b.body);
     }
+}
+
+/// A reply past the bytes one answer may hold is the `budget` 422: the
+/// files, their lines (repeated at every place) and their context.
+#[test]
+fn a_reply_that_is_too_large_is_the_budget_422() {
+    let q = "case:no content:\"e\" -repo:^fixtures/edge$";
+    let run = |held_bytes: usize, n: usize| {
+        let core = core(Budgets {
+            held_bytes,
+            ..Budgets::default()
+        });
+        let opts = json!({"NumContextLines": n});
+        let (r, v) = api(&core, "alice", &json!({"Q": q, "Opts": opts}));
+        if r.status != 200 {
+            assert_eq!(r.status, 422, "{v}");
+            assert_eq!(v["Lanternfish"]["truncation"], "budget", "{v}");
+            assert!(v.get("Result").is_none(), "{v}");
+            assert!(v.to_string().contains("one answer can hold"), "{v}");
+        }
+        (r.status, r.body.len())
+    };
+    let (status, plain) = run(usize::MAX, 0);
+    assert_eq!(status, 200);
+    let (status, wide) = run(usize::MAX, 5);
+    assert_eq!(status, 200);
+    assert!(wide > 2 * plain, "{plain} {wide}");
+    // Room for the reply, not for its context.
+    assert_eq!(run(2 * plain, 0).0, 200);
+    assert_eq!(run(2 * plain, 5).0, 422);
+}
+
+/// Context that ends in a last line without a newline has one all the same,
+/// as `Line` has.
+#[test]
+fn context_at_the_end_of_a_file_without_a_newline() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = vec![("f.txt", "first\nneedle\nlast".to_string())];
+    let m = corpus::make_corpus(
+        dir.path(),
+        "t",
+        vec![("h/r", "main", vec![("main", files)])],
+    );
+    let snap = corpus::build_index(&m, &dir.path().join("idx"));
+    let clock = Arc::new(ManualClock::fixed());
+    let core = Core::new(
+        Arc::new(StaticSource::new(snap)),
+        Arc::new(AllVisible::new(clock.now())),
+        clock,
+    );
+    let body = json!({"Q": "needle", "Opts": {"NumContextLines": 3}});
+    let (_, v) = api(&core, "a", &body);
+    let line = &v["Result"]["Files"][0]["LineMatches"][0];
+    let of = |k: &str| b64_decode(line[k].as_str().unwrap());
+    assert_eq!(of("Before"), b"first\n");
+    assert_eq!(of("After"), b"last\n");
+}
+
+/// The files fit in memory, where they share their text; the reply, which
+/// repeats it for each, does not.
+#[test]
+fn a_reply_that_repeats_one_file_very_often_is_the_budget_422() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "needle in a line of some length\n".repeat(300);
+    let files: Vec<(&'static str, String)> = (0..60)
+        .map(|i| (&*format!("d{i}/f.txt").leak(), text.clone()))
+        .collect();
+    let specs = vec![("h/r", "main", vec![("main", files)])];
+    let m = corpus::make_corpus(dir.path(), "t", specs);
+    let snap = corpus::build_index(&m, &dir.path().join("idx"));
+    let run = |held_bytes: usize| {
+        let clock = Arc::new(ManualClock::fixed());
+        let core = Core::with_config(
+            Arc::new(StaticSource::new(snap.clone())),
+            Arc::new(AllVisible::new(clock.now())),
+            clock,
+            CoreConfig {
+                budgets: Budgets {
+                    held_bytes,
+                    ..Budgets::default()
+                },
+                ..Default::default()
+            },
+        );
+        let search = core.begin(&Principal::user("a"), None).unwrap();
+        let scope = search.scope_where(None, None, &|_| true).unwrap();
+        let args = serde_json::from_value(json!({"query": "needle"})).unwrap();
+        let program = lanternfish_server::search_code::compile(&args)
+            .unwrap()
+            .program;
+        let opts = lanternfish_server::core::RunOpts::new(None);
+        let whole = search.run(&program, &scope, &opts).unwrap().complete;
+        (
+            whole,
+            api(&core, "a", &json!({"Q": "needle", "Opts": {}}))
+                .0
+                .status,
+        )
+    };
+    assert_eq!(run(256 << 20), (true, 200));
+    assert_eq!(run(200_000), (true, 422));
 }
