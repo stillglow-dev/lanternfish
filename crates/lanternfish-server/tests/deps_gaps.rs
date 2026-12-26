@@ -7883,6 +7883,111 @@ fn the_markers_on_the_way_of_an_extra_depend_on_poetry() {
     ]);
 }
 
+/// Whether one of its scopes has a version can depend on Poetry. When another
+/// scope has that version for certain and no row names another one, the claim that
+/// every build has it is supported, and the one about the scope stays open.
+#[test]
+fn an_open_scope_leaves_the_version_of_every_build_certain() {
+    let dir = fixture_dir();
+    // `dask` names an extra of its own, which Poetry from 2.1 on follows.
+    let dask = poetry_entry(
+        "dask",
+        "1.0",
+        "[package.dependencies]\nleft = {version = \"*\", optional = true}\n[package.extras]\nall = [\"dask[array]\"]\narray = [\"left\"]\n",
+    );
+    let left = poetry_entry("left", "1.0", "");
+    let main = "dask = {version = \"*\", extras = [\"all\"]}";
+    let dev = |of: &str| format!("[tool.poetry.group.dev.dependencies]\nleft = {of}\n");
+    let app = |id: &str, more: &str, lock: String| {
+        let files = [
+            ("pyproject.toml", poetry_app(main, more)),
+            ("poetry.lock", lock + POETRY_END),
+        ];
+        let files: Vec<_> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        repo(&dir, id, &files)
+    };
+    let two = dask.clone() + &left + &poetry_entry("left", "2.0", "");
+    let dask_and_left = dask.clone() + &left;
+    let app_of_uv = |deps: &str| self::app(">=3.11", deps, "[dependency-groups]\ndev = [\"left\"]");
+    let mut made = vec![
+        app("v/beside", &dev("\"*\""), dask.clone() + &left),
+        app("v/alone", "", dask.clone() + &left),
+        app("v/two", &dev("\"<2\""), two),
+        app("v/url", &dev("\"*\""), {
+            let source =
+                "[package.source]\ntype = \"url\"\nurl = \"https://h.invalid/left-1.0.tar.gz\"\n";
+            dask + &poetry_entry("left", "1.0", source)
+        }),
+    ];
+    // What versions of uv differ in is as it was.
+    let marker = "platform_release >= '9' and platform_release < '20'";
+    let own = format!(
+        "dependencies = [{}]\n[package.dev-dependencies]\ndev = [{}]\n",
+        uv_need("left", "", marker),
+        uv_need("left", "", "")
+    );
+    let lock = uv_app(">=3.11", "", &own) + &uv_entry("left", "1.0", "");
+    let project = app_of_uv(&format!("\"left; {marker}\""));
+    made.push(repo(
+        &dir,
+        "v/uv",
+        &[("pyproject.toml", &project), ("uv.lock", &lock)],
+    ));
+    // Nor is it said of a module that is not read in full.
+    let part = poetry_app(main, &dev("\"*\""))
+        + "[project]\nname = \"app\"\ndynamic = [\"dependencies\"]\n";
+    let lock = dask_and_left + POETRY_END;
+    made.push(repo(
+        &dir,
+        "v/part",
+        &[
+            ("pyproject.toml", &part),
+            ("poetry.lock", &lock),
+            (
+                "setup.py",
+                "from setuptools import setup\nsetup(install_requires=read())\n",
+            ),
+        ],
+    ));
+    let f = build(&dir, made);
+    let check = |id: &str, rows: &[&str], says: &[(&str, &str)], scopes: [&str; 2]| {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        assert_eq!(locked(&core, "pypi:left"), rows, "{id}");
+        for (range, want) in says {
+            let (verdict, why) = in_range(&core, id, "pypi:left", range, json!({}));
+            assert_eq!(verdict, *want, "{id} {range}: {why}");
+        }
+        for (scope, want) in ["runtime", "dev"].iter().zip(scopes) {
+            let (verdict, code) = depends(&core, id, "pypi:left@==1.0", scope);
+            assert_eq!(verdict, want, "{id} {scope}: {code}");
+        }
+    };
+    let by = "1.0; Poetry version decides runtime";
+    let (yes, open, no) = ("supported", "unverifiable", "contradicted");
+    let one = [("==1.0", yes), (">=1", yes), ("==2.0", no)];
+    check("v/beside", &["1.0 dev", by], &one, [open, yes]);
+    // Without a row that is certain nothing says that there is a build of it.
+    let alone = [("==1.0", open), (">=1", open)];
+    check("v/alone", &[by], &alone, [open, open]);
+    // A row that names another version, or a place, keeps it open.
+    let core = core_on(&f, &f.graph, &["v/two"], Arm::Full);
+    let rows = locked(&core, "pypi:left");
+    assert!(rows.contains(&"1.0 dev".to_string()), "{rows:?}");
+    assert!(rows.iter().any(|r| r.starts_with("2.0; ")), "{rows:?}");
+    let (verdict, why) = in_range(&core, "v/two", "pypi:left", "==1.0", json!({}));
+    assert_ne!(verdict, yes, "{why}");
+    for id in ["v/url", "v/uv", "v/part"] {
+        let core = core_on(&f, &f.graph, &[id], Arm::Full);
+        let (verdict, why) = in_range(&core, id, "pypi:left", "==1.0", json!({}));
+        assert_eq!(verdict, open, "{id}: {why}");
+    }
+    let core = core_on(&f, &f.graph, &["v/uv"], Arm::Full);
+    let rows = locked(&core, "pypi:left");
+    assert_eq!(rows, ["1.0 dev", "1.0; uv version decides compile"]);
+    let core = core_on(&f, &f.graph, &["v/part"], Arm::Full);
+    assert_eq!(locked(&core, "pypi:left"), ["1.0 dev", by]);
+}
+
 /// The notes that build facts have on each row of `c`: with its version and
 /// scope, whether one says that the project declares another version.
 fn other_versions(core: &Core, repo: &str, c: &str) -> Vec<String> {

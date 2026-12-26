@@ -42,25 +42,50 @@ const MAX_PARTS: usize = 3;
 const MAX_ENVS: usize = 2048;
 const MAX_ALL_ENVS: usize = 1 << 14;
 
-/// Some of the environments.
+/// Some of the environments. Most lockfiles tell few apart, and a search has very
+/// many of these: a small one has no memory of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Set(Box<[u64]>);
+pub(crate) enum Set {
+    Few(u64),
+    Many(Box<[u64]>),
+}
 
 impl Set {
+    fn of(words: Vec<u64>) -> Set {
+        match words.as_slice() {
+            [one] => Set::Few(*one),
+            _ => Set::Many(words.into()),
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.iter().all(|w| *w == 0)
+        match self {
+            Set::Few(w) => *w == 0,
+            Set::Many(all) => all.iter().all(|w| *w == 0),
+        }
+    }
+
+    /// The sets of one lockfile have one length.
+    fn with(&self, o: &Set, f: impl Fn(u64, u64) -> u64) -> Set {
+        match (self, o) {
+            (Set::Few(a), Set::Few(b)) => Set::Few(f(*a, *b)),
+            (Set::Many(a), Set::Many(b)) => {
+                Set::Many(a.iter().zip(b).map(|(a, b)| f(*a, *b)).collect())
+            }
+            _ => unreachable!("sets of two lockfiles"),
+        }
     }
 
     pub(crate) fn and(&self, o: &Set) -> Set {
-        Set(self.0.iter().zip(&o.0).map(|(a, b)| a & b).collect())
+        self.with(o, |a, b| a & b)
     }
 
     pub(crate) fn or(&self, o: &Set) -> Set {
-        Set(self.0.iter().zip(&o.0).map(|(a, b)| a | b).collect())
+        self.with(o, |a, b| a | b)
     }
 
     pub(crate) fn without(&self, o: &Set) -> Set {
-        Set(self.0.iter().zip(&o.0).map(|(a, b)| a & !b).collect())
+        self.with(o, |a, b| a & !b)
     }
 }
 
@@ -806,7 +831,7 @@ impl Envs {
         let all_read = few && !conditions.unread;
         let worlds = worlds_of(&conditions, pythons.len(), all_read);
         let hosts = worlds.iter().flat_map(|w| w.hosts.iter().cloned());
-        let none = Set(Box::default());
+        let none = Set::of(Vec::new());
         let mut envs = Envs {
             hosts: hosts.collect(),
             conditions,
@@ -906,7 +931,7 @@ impl Envs {
     }
 
     pub(crate) fn none(&self) -> Set {
-        Set(vec![0; self.words()].into())
+        Set::of(vec![0; self.words()])
     }
 
     pub(crate) fn all(&self) -> Set {
@@ -930,7 +955,7 @@ impl Envs {
                 at += 1;
             }
         }
-        Set(words.into())
+        Set::of(words)
     }
 
     /// The steps that [`Self::met`] takes: none for what is known.

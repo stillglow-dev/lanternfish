@@ -2036,6 +2036,14 @@ impl Call<'_> {
             .collect();
         let first_of = |b: &str| rows.iter().find(|(_, x)| *x == b).map(|(f, _)| *f);
         let rs = &s.range;
+        // A `poetry.lock` can leave open whether one of its scopes has a version.
+        // When another one has it for certain and no row names another version,
+        // what is built is that one.
+        let one_version = first_of("inside").is_some_and(|f| {
+            let version = f.build.version_in_poetry_lock();
+            let same = |r: &facts::FactOut| r.build.version_in_poetry_lock() == version;
+            version.is_some() && rows.iter().all(|(r, _)| same(r))
+        });
         let v = if all {
             if let Some(f) = first_of("outside") {
                 V::con(
@@ -2047,14 +2055,14 @@ impl Call<'_> {
                     ),
                 )
                 .ev(chain(f))
-            } else if rows.iter().all(|(_, b)| *b == "inside") && capped {
+            } else if (one_version || rows.iter().all(|(_, b)| *b == "inside")) && capped {
                 gap_v()
-            } else if rows.iter().all(|(_, b)| *b == "inside") {
+            } else if one_version || rows.iter().all(|(_, b)| *b == "inside") {
                 V::sup(
                     "fact_inside",
                     format!("every build of {cs} in {at} is inside {rs}"),
                 )
-                .ev(chain(rows[0].0))
+                .ev(chain(first_of("inside").unwrap_or(rows[0].0)))
             } else if let Some(f) = first_of("maybe") {
                 V::unv(
                     "fact_maybe",

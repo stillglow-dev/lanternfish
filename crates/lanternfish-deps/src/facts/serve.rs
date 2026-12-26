@@ -364,6 +364,20 @@ impl SelOut {
     pub fn bucket(&self, eco: Ecosystem, range: &Range) -> &'static str {
         bucket(eco, &self.kind, self.value.as_deref(), self.settles, range)
     }
+
+    /// The version that an entry of a `poetry.lock` has, also when it is not said
+    /// whether the entry is installed.
+    pub fn version_in_poetry_lock(&self) -> Option<&str> {
+        let at = self.chain.last()?.cite.rsplit_once("#L")?.0;
+        if at.rsplit(['/', ':']).next() != Some("poetry.lock") {
+            return None;
+        }
+        match &self.reason {
+            Some(why) if has_code(Some(why), NOT_SAID) => version_in_reason(why),
+            Some(_) => None,
+            None => self.value.as_deref().filter(|_| self.kind == "exact"),
+        }
+    }
 }
 
 impl ResolvedOut {

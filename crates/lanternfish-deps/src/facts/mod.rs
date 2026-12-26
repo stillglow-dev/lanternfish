@@ -127,8 +127,12 @@ use crate::version::{Scheme, Version};
 /// again goes by the marker of its extra, a version that the lockfile has twice
 /// has one answer, a category does not say that something is installed, and what
 /// only a Poetry installs that chooses the versions again has a row. 59 to 70
-/// were taken beside it.
-pub const RESOLVER_VERSION: &str = "71";
+/// were taken beside it. 73: the extras of its own package that an extra of a
+/// `poetry.lock` names are followed, as Poetry from 2.1 on does; a version that
+/// only a Poetry installs that goes by the groups of the lockfile is not certain;
+/// and an entry from a URL, a repository or a path is there for what names it. 72
+/// was taken beside it.
+pub const RESOLVER_VERSION: &str = "73";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

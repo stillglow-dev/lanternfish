@@ -39,6 +39,8 @@ pub(crate) struct Need {
     pub(crate) extras: Vec<String>,
     /// Poetry: only an extra of the package that has it needs it.
     pub(crate) optional: bool,
+    /// Poetry: it names a URL, a repository or a path.
+    pub(crate) placed: bool,
 }
 
 impl Need {
@@ -70,11 +72,15 @@ pub(crate) struct Entry {
     /// Poetry: the names in `deps` that each extra turns on. `None`: the
     /// lockfile does not say.
     pub(crate) extras: Option<HashMap<String, Vec<String>>>,
+    /// Poetry: the other extras of the package that each extra names.
+    pub(crate) own: HashMap<String, Vec<String>>,
     pub(crate) groups: Groups,
     /// Poetry: the versions of Python that it is for, as a condition.
     pub(crate) python: usize,
     /// Poetry: only an extra of the project needs it.
     pub(crate) extra: bool,
+    /// Poetry: it is from a URL, a repository or a path, and not from an index.
+    pub(crate) placed: bool,
 }
 
 /// What a `poetry.lock` says of the groups that an entry is for.
@@ -166,6 +172,34 @@ impl Use {
     }
 }
 
+impl Use {
+    /// What an entry is there for when versions of Poetry differ: `self` with some
+    /// of them and `other` with the rest.
+    fn or_by(self, other: Use) -> Use {
+        let (mut one, mut two) = match (self, other) {
+            (Use::In(one), Use::In(two)) => (one, two),
+            (Use::In(only), _) | (_, Use::In(only)) => (only, Scopes::new()),
+            (nowhere, _) => return nowhere,
+        };
+        // What the project asks for itself is there at run time.
+        if one.contains_key(&Scope::Compile) || two.contains_key(&Scope::Compile) {
+            for of in [&mut one, &mut two] {
+                if let Some(how) = of.remove(&Scope::Runtime) {
+                    of.insert(Scope::Compile, how);
+                }
+            }
+        }
+        let scopes: BTreeSet<Scope> = one.keys().chain(two.keys()).copied().collect();
+        let how = |scope: Scope| match (one.get(&scope), two.get(&scope)) {
+            (Some(one), Some(two)) if one == two => *one,
+            (Some(Certainty::Open), None | Some(Certainty::Certain))
+            | (None | Some(Certainty::Certain), Some(Certainty::Open)) => Certainty::Open,
+            _ => Certainty::ByTool,
+        };
+        Use::In(scopes.into_iter().map(|s| (s, how(s))).collect())
+    }
+}
+
 /// Of the entries `all` of one package give those that are the same for `same`
 /// one answer: what installs the version installs it whichever of them it takes.
 pub(crate) fn agree<K: Eq + Hash>(all: &[usize], used: &mut [Use], same: impl Fn(usize) -> K) {
@@ -221,6 +255,8 @@ struct Reached<'p> {
     /// Where it is not known whether something is there that has a say in which
     /// of several entries is.
     doubt: Option<Set>,
+    /// Where something that names a place takes an entry.
+    placed: HashMap<usize, Set>,
 }
 
 impl Reached<'_> {
@@ -230,6 +266,42 @@ impl Reached<'_> {
 
     fn set(&self, i: usize) -> Option<&Set> {
         self.at.get(i)?.as_ref()
+    }
+}
+
+/// Where a search came to, and what it has to look at yet, by node.
+#[derive(Default)]
+struct Front {
+    at: Vec<Option<Set>>,
+    todo: Vec<Option<Set>>,
+    queue: VecDeque<usize>,
+}
+
+impl Front {
+    /// The node `n` in the environments `there`.
+    fn add(&mut self, n: usize, there: &Set) {
+        if self.at.len() <= n {
+            self.at.resize(n + 1, None);
+            self.todo.resize(n + 1, None);
+        }
+        let new = match &self.at[n] {
+            Some(had) => there.without(had),
+            None => there.clone(),
+        };
+        if new.is_empty() {
+            return;
+        }
+        if self.todo[n].is_none() {
+            self.queue.push_back(n);
+        }
+        for all in [&mut self.at[n], &mut self.todo[n]] {
+            *all = Some(all.as_ref().map_or_else(|| new.clone(), |s| s.or(&new)));
+        }
+    }
+
+    fn next(&mut self) -> Option<(usize, Set)> {
+        let n = self.queue.pop_front()?;
+        Some((n, self.todo[n].take()?))
     }
 }
 
@@ -291,6 +363,9 @@ struct Search<'p> {
     /// An entry, and past them an entry with an extra.
     nodes: Vec<(usize, Option<&'p str>)>,
     with_extra: HashMap<(usize, &'p str), usize>,
+    /// Of an entry that something is needed of with an extra: the places of the
+    /// optional ones among what it needs, by name.
+    optional: HashMap<usize, HashMap<&'p str, Vec<usize>>>,
     /// The entries that a need can mean, by its address.
     meant: HashMap<*const Need, Rc<[usize]>>,
     /// Those that none of several entries fits.
@@ -303,6 +378,15 @@ struct Search<'p> {
     budget: usize,
     total: usize,
     cut: bool,
+    /// An extra brings the extras of its own package that it names.
+    own: bool,
+    /// How often each package is needed with some extras, by [`extras_of`].
+    with_extras: HashMap<(&'p str, BTreeSet<&'p str>), usize>,
+}
+
+/// The name of what `need` needs, and with which extras.
+fn extras_of(need: &Need) -> (&str, BTreeSet<&str>) {
+    (&need.name, need.extras.iter().map(String::as_str).collect())
 }
 
 impl<'p> Search<'p> {
@@ -329,7 +413,10 @@ impl<'p> Search<'p> {
         let all = self.entries(&need.name);
         let mut fit: Vec<usize> = Vec::new();
         if all.len() > 1 && self.spend(all.len()) {
-            fit.extend(all.iter().filter(|i| need.may_be(&self.pkgs[**i])));
+            // What names a place takes no entry of an index.
+            let placed = need.placed && all.iter().any(|i| self.pkgs[*i].placed);
+            let fits = |p: &Entry| (p.placed || !placed) && need.may_be(p);
+            fit.extend(all.iter().filter(|i| fits(&self.pkgs[**i])));
         }
         let none = fit.is_empty();
         let fit: Rc<[usize]> = if none { all.into() } else { fit.into() };
@@ -340,8 +427,46 @@ impl<'p> Search<'p> {
         fit
     }
 
+    /// The node of the entry `i` with `extra`.
+    fn node(&mut self, i: usize, extra: &'p str) -> usize {
+        let next = self.nodes.len();
+        let n = *self.with_extra.entry((i, extra)).or_insert(next);
+        if n == next {
+            self.nodes.push((i, Some(extra)));
+        }
+        n
+    }
+
+    /// The nodes of the extras that the one of the node `n` names. Poetry does
+    /// not look at the marker that it names them under.
+    fn own_extras(&mut self, n: usize) -> Vec<usize> {
+        let (i, extra) = self.nodes[n];
+        let pkgs = self.pkgs;
+        let own = extra.filter(|_| self.own).and_then(|e| pkgs[i].own.get(e));
+        let own = own.into_iter().flatten();
+        own.map(|e| self.node(i, e)).collect()
+    }
+
+    /// Whether something else needs a package with the extras that `need` has.
+    fn needed_so(&self, need: &Need) -> bool {
+        self.with_extras
+            .get(&extras_of(need))
+            .is_some_and(|n| *n > 1)
+    }
+
+    /// Whether something is needed with an extra that names others of its package.
+    fn names_own_extras(&self, starts: &[Start<'p>]) -> bool {
+        let first = starts.iter().flat_map(|s| s.needs.iter().copied());
+        let all = first.chain(self.pkgs.iter().flat_map(|p| &p.deps));
+        let mut with = all.filter(|n| !n.extras.is_empty());
+        with.any(|n| {
+            let own = |i: &usize| n.extras.iter().any(|e| self.pkgs[*i].own.contains_key(e));
+            self.entries(&n.name).iter().any(own)
+        })
+    }
+
     /// What the node `n` needs.
-    fn needs(&self, n: usize) -> Vec<&'p Need> {
+    fn needs(&mut self, n: usize) -> Vec<&'p Need> {
         let (i, extra) = self.nodes[n];
         let p = &self.pkgs[i];
         let Some(extra) = extra else {
@@ -351,15 +476,23 @@ impl<'p> Search<'p> {
         for (e, needs) in &p.optional {
             all.extend(needs.iter().filter(|_| e == extra));
         }
-        let optional = p.deps.iter().filter(|d| d.optional);
-        match &p.extras {
-            None => all.extend(optional),
-            Some(extras) => {
-                let names = extras.get(extra).into_iter().flatten();
-                let names: HashSet<&str> = names.map(String::as_str).collect();
-                all.extend(optional.filter(|d| names.contains(d.name.as_str())));
+        let Some(extras) = &p.extras else {
+            all.extend(p.deps.iter().filter(|d| d.optional));
+            return all;
+        };
+        // A package can have very many extras: its needs are looked at once.
+        let by_name = self.optional.entry(i).or_insert_with(|| {
+            let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+            step(p.deps.len());
+            for (k, d) in p.deps.iter().enumerate().filter(|(_, d)| d.optional) {
+                by_name.entry(&d.name).or_default().push(k);
             }
-        }
+            by_name
+        });
+        let names = extras.get(extra).into_iter().flatten();
+        let of = names.filter_map(|name| by_name.get(name.as_str()));
+        let of: BTreeSet<usize> = of.flatten().copied().collect();
+        all.extend(of.into_iter().map(|k| &p.deps[k]));
         all
     }
 
@@ -373,23 +506,26 @@ impl<'p> Search<'p> {
     ) -> Reached<'p> {
         self.budget = (self.size + first.len()) * 64 + (1 << 14);
         let mut out = Reached::default();
-        let mut todo: Vec<Option<Set>> = Vec::new();
-        let mut queue: VecDeque<usize> = VecDeque::new();
-        let all = self.envs.all();
+        let mut front = Front::default();
         // `None` for the project.
-        let mut from: Option<usize> = None;
+        let mut from: Option<(usize, Set)> = None;
         loop {
             let (needs, delta) = match from {
-                None => (first.to_vec(), all.clone()),
-                Some(n) => match todo[n].take() {
-                    Some(delta) => (self.needs(n), delta),
-                    None => (Vec::new(), self.envs.none()),
-                },
+                None => (first.to_vec(), self.envs.all()),
+                Some((n, delta)) => {
+                    let own = self.own_extras(n);
+                    if !self.spend(own.len()) {
+                        break;
+                    }
+                    own.into_iter().for_each(|n| front.add(n, &delta));
+                    (self.needs(n), delta)
+                }
             };
             for need in needs {
                 let meant = self.meant(need);
                 let cost = self.envs.cost(need.when, extras);
                 if !self.spend(1 + meant.len() + cost) {
+                    out.at = front.at;
                     return out;
                 }
                 let met = self.envs.met(need.when, extras);
@@ -415,47 +551,26 @@ impl<'p> Search<'p> {
                     if there.is_empty() {
                         continue;
                     }
-                    let with = need.extras.iter().map(|e| Some(e.as_str()));
-                    for extra in std::iter::once(None).chain(with) {
-                        let n = match extra {
-                            None if self.root[i] && !self.through => continue,
-                            None => i,
-                            Some(e) => {
-                                let next = self.nodes.len();
-                                let n = *self.with_extra.entry((i, e)).or_insert(next);
-                                if n == next {
-                                    self.nodes.push((i, extra));
-                                }
-                                n
-                            }
-                        };
-                        if out.at.len() <= n {
-                            out.at.resize(self.nodes.len(), None);
-                            todo.resize(self.nodes.len(), None);
-                        }
-                        let new = match &out.at[n] {
-                            Some(had) => there.without(had),
-                            None => there.clone(),
-                        };
-                        if new.is_empty() {
-                            continue;
-                        }
-                        let add = |s: &mut Option<Set>| {
-                            *s = Some(s.as_ref().map_or_else(|| new.clone(), |s| s.or(&new)));
-                        };
-                        add(&mut out.at[n]);
-                        if todo[n].is_none() {
-                            queue.push_back(n);
-                        }
-                        add(&mut todo[n]);
+                    if need.placed && all > 1 {
+                        let placed = out.placed.entry(i).or_insert_with(|| self.envs.none());
+                        *placed = placed.or(&there);
+                    }
+                    if !self.root[i] || self.through {
+                        front.add(i, &there);
+                    }
+                    for extra in &need.extras {
+                        let n = self.node(i, extra);
+                        front.add(n, &there);
                     }
                 }
             }
-            from = queue.pop_front();
+            from = front.next();
             if from.is_none() {
-                return out;
+                break;
             }
         }
+        out.at = front.at;
+        out
     }
 
     /// The names of [`Self::choosy`].
@@ -583,14 +698,29 @@ impl<'p> Search<'p> {
     ) -> Vec<Option<Set>> {
         let mut walk = Walk::new(found);
         let all = self.envs.all();
-        // With an extra it is another package, and so it is on the way.
-        for need in first.iter().filter(|n| !sure || n.extras.is_empty()) {
+        // With extras it is another package for Poetry, and only what needs it with
+        // the same ones has that.
+        for need in first {
+            if !need.extras.is_empty() && (sure || !self.needed_so(need)) {
+                continue;
+            }
             let fits = |i: &&usize| need.may_be(&self.pkgs[**i]);
-            let entries = self.entries(&need.name).iter().filter(fits);
-            entries.for_each(|i| walk.add(*i, &all));
+            for &i in self.entries(&need.name).iter().filter(fits) {
+                walk.add(i, &all);
+                for e in &need.extras {
+                    if let Some(n) = self.with_extra.get(&(i, e.as_str())) {
+                        walk.add(*n, &all);
+                    }
+                }
+            }
         }
         self.budget = self.size * 64 + (1 << 14);
         while let Some((n, new)) = walk.next() {
+            let own = self.own_extras(n);
+            if !self.spend(own.len()) {
+                return walk.at;
+            }
+            own.into_iter().for_each(|n| walk.add(n, &new));
             for need in self.needs(n) {
                 let meant = self.meant(need);
                 let cost = self.envs.cost(need.when, extras);
@@ -670,6 +800,25 @@ impl<'p> Search<'p> {
         let mut several: Vec<(&str, &'p [usize])> =
             several.map(|(name, all)| (*name, all.as_slice())).collect();
         several.sort_unstable();
+        // An entry that is not from an index is taken only for what names its
+        // place, and then for all that needs the package.
+        let placed = |i: &&usize| self.pkgs[**i].placed;
+        let of_both = several
+            .iter()
+            .filter(|(_, all)| !all.iter().all(|i| placed(&i)));
+        let placed: Vec<usize> = of_both
+            .flat_map(|(_, all)| all.iter().filter(placed))
+            .copied()
+            .collect();
+        if !placed.is_empty() {
+            let found = self.reach(first, extras, Some(&left)).placed;
+            for i in placed {
+                left[i] = match found.get(&i) {
+                    Some(there) => left[i].and(there),
+                    None => self.envs.none(),
+                };
+            }
+        }
         let mut firm = Vec::new();
         let mut alone: Vec<Set> = Vec::new();
         // What is there whatever is not known.
@@ -931,20 +1080,51 @@ pub(crate) fn uses<'p>(
         size,
         nodes: (0..pkgs.len()).map(|i| (i, None)).collect(),
         with_extra: HashMap::new(),
+        optional: HashMap::new(),
         meant: HashMap::new(),
         unfit: HashSet::new(),
         choosy: HashSet::new(),
         budget: 0,
         total: size * 512 + (1 << 20),
         cut: false,
+        own: false,
+        with_extras: HashMap::new(),
     };
+    if poetry {
+        let first = starts.iter().flat_map(|s| s.needs.iter().copied());
+        let all = first.chain(pkgs.iter().flat_map(|p| &p.deps));
+        for need in all.filter(|n| !n.extras.is_empty()) {
+            step(1 + need.extras.len());
+            *search.with_extras.entry(extras_of(need)).or_default() += 1;
+        }
+    }
+    let mut out = uses_in(&mut search, starts, conflicts, poetry);
+    // Poetry from 2.1 on follows the extras of its own package that an extra
+    // names, and an older one does not. What only one of them does is not certain.
+    if search.names_own_extras(starts) {
+        search.own = true;
+        search.total = size * 512 + (1 << 20);
+        let new = uses_in(&mut search, starts, conflicts, poetry);
+        out = out.into_iter().zip(new).map(|(a, b)| a.or_by(b)).collect();
+    }
+    (out, search.cut)
+}
+
+/// [`uses`] for one way to read the extras of a package.
+fn uses_in<'p>(
+    search: &mut Search<'p>,
+    starts: &[Start<'p>],
+    conflicts: &[Vec<String>],
+    poetry: bool,
+) -> Vec<Use> {
+    let pkgs = search.pkgs;
     let mut scopes: Vec<Scopes> = vec![Scopes::new(); pkgs.len()];
     let mut never = vec![false; pkgs.len()];
     if poetry {
         search.find_choosy();
-        never = uses_of_poetry(&mut search, starts, &mut scopes);
+        never = uses_of_poetry(search, starts, &mut scopes);
     } else {
-        uses_of_uv(&mut search, starts, conflicts, &mut scopes);
+        uses_of_uv(search, starts, conflicts, &mut scopes);
     }
     let of_kind = |kind: Scope| -> Vec<&'p Need> {
         let of = starts.iter().filter(|s| kind_of(s.scope) == kind);
@@ -977,7 +1157,7 @@ pub(crate) fn uses<'p>(
             Use::Unknown
         });
     }
-    (out, search.cut)
+    out
 }
 
 /// Whether what the lockfile says of the groups of `p` leaves `kind` open.
@@ -1533,6 +1713,36 @@ fn chosen_again<'p>(
     (0..search.pkgs.len()).map(how).collect()
 }
 
+/// Whether a Poetry that goes by what the packages of a lockfile need, and not by
+/// the groups in it, can take each entry for `kind`. So it is said of one that
+/// nothing leads to: what needs it is not known.
+fn taken_again<'p>(
+    search: &mut Search<'p>,
+    wanted: &Wanted<'p>,
+    kind: Scope,
+    choose: &mut dyn FnMut(&mut Search<'p>, &[&'p Need]) -> Rc<Choice>,
+) -> Vec<bool> {
+    let extras = of_poetry();
+    let named = search.wide(&wanted.of_kind(kind));
+    let mut taken: Vec<bool> = named.into_iter().map(|named| !named).collect();
+    let ways = wanted.ways(kind, true).into_iter();
+    // `poetry install --only main` is what is said of the project itself.
+    for way in ways.filter(|w| w.decides || kind != Scope::Runtime) {
+        for with in &way.with {
+            let choice = choose(search, with);
+            let found = search.reach(&way.from, &extras, Some(&choice.allowed));
+            for (i, taken) in taken.iter_mut().enumerate() {
+                *taken |= found.has(i);
+            }
+        }
+    }
+    // Without steps nothing is known.
+    match search.cut {
+        true => vec![true; taken.len()],
+        false => taken,
+    }
+}
+
 /// Mark what is there for each scope. The answer has the entries that only an
 /// optional package brings which no extra has: no Poetry installs these for a
 /// lockfile without groups.
@@ -1557,6 +1767,8 @@ fn uses_of_poetry<'p>(
         let mut all = Vec::with_capacity(pkgs.len());
         for p in pkgs {
             all.push(match &p.groups {
+                // The word is that of a Poetry that does not follow these extras.
+                Groups::Category(_) if search.own => search.envs.all(),
                 _ if !says(p, kind) => search.envs.none(),
                 Groups::Unsaid | Groups::Category(_) => search.envs.all(),
                 Groups::Said(groups) => {
@@ -1702,11 +1914,10 @@ fn uses_of_poetry<'p>(
                 false => Vec::new(),
             };
             for (i, s) in scopes.iter_mut().enumerate().filter(|(i, _)| named[*i]) {
-                add(
-                    s,
-                    kind,
-                    known.get(i).copied().flatten().unwrap_or(Certainty::Open),
-                );
+                match known.get(i) {
+                    Some(how) => how.iter().for_each(|how| add(s, kind, *how)),
+                    None => add(s, kind, Certainty::Open),
+                }
             }
         }
         if kind == Scope::Optional && !pkgs.iter().any(said) {
@@ -1841,6 +2052,19 @@ fn uses_of_poetry<'p>(
                 scopes[i].insert(kind, how);
             }
         }
+        if !one_each && pkgs.iter().any(said) {
+            // With several versions of a package it can take another one than the
+            // groups say.
+            let taken = taken_again(search, &wanted, kind, &mut choose);
+            for (i, _) in taken.iter().enumerate().filter(|(_, taken)| !**taken) {
+                let of_kind = scopes[i].iter_mut().filter(|(s, _)| kind_of(**s) == kind);
+                for (_, how) in
+                    of_kind.filter(|(_, how)| **how == Certainty::Certain && said(&pkgs[i]))
+                {
+                    *how = Certainty::ByTool;
+                }
+            }
+        }
         if let Some(by_needs) = by_needs {
             // It can install what the lockfile does not have for this scope.
             for (i, (how, _)) in by_needs.into_iter().enumerate() {
@@ -1870,6 +2094,40 @@ fn uses_of_poetry<'p>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What some versions of Poetry do and others do not is not certain, whichever
+    /// of them do it.
+    #[test]
+    fn what_versions_of_poetry_differ_in_is_not_certain() {
+        use Certainty::{ByTool, Certain, Open};
+        let of = |all: &[(Scope, Certainty)]| Use::In(all.iter().copied().collect());
+        let run = |how: Certainty| of(&[(Scope::Runtime, how)]);
+        let project = |how: Certainty| of(&[(Scope::Compile, how)]);
+        let nowhere = Use::Nowhere(Scope::Dev);
+        for (one, two, want) in [
+            (run(Certain), run(Certain), run(Certain)),
+            (run(Open), run(Open), run(Open)),
+            (run(ByTool), run(ByTool), run(ByTool)),
+            (run(Certain), nowhere.clone(), run(ByTool)),
+            (run(ByTool), Use::Unknown, run(ByTool)),
+            (run(Open), nowhere.clone(), run(Open)),
+            (run(Open), run(Certain), run(Open)),
+            (run(ByTool), run(Certain), run(ByTool)),
+            (run(ByTool), run(Open), run(ByTool)),
+            // What the project asks for itself is there at run time.
+            (run(Certain), project(Certain), project(Certain)),
+            (project(Open), run(Certain), project(Open)),
+            (nowhere.clone(), nowhere.clone(), nowhere),
+            (
+                run(Certain),
+                of(&[(Scope::Dev, Certain)]),
+                of(&[(Scope::Runtime, ByTool), (Scope::Dev, ByTool)]),
+            ),
+        ] {
+            assert_eq!(one.clone().or_by(two.clone()), want, "{one:?} {two:?}");
+            assert_eq!(two.clone().or_by(one.clone()), want, "{two:?} {one:?}");
+        }
+    }
 
     /// Entries of one version say together what installs it, whichever is first.
     #[test]
