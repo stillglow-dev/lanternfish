@@ -205,7 +205,11 @@ fn all_publishers_visible(sources: &[Source], vis: &Visible) -> bool {
 }
 
 /// The module reasons a caller may see.
-fn visible_reasons(reasons: Vec<String>, sources: &[Source], vis: &Visible) -> Vec<String> {
+pub(super) fn visible_reasons(
+    reasons: Vec<String>,
+    sources: &[Source],
+    vis: &Visible,
+) -> Vec<String> {
     if all_publishers_visible(sources, vis) {
         return reasons;
     }

@@ -894,9 +894,10 @@ impl Builder<'_, '_> {
                 let Some(p) = self.c.pom(link.pom) else {
                     continue;
                 };
-                // Implied by the importing link being active.
-                let here: BTreeSet<(u32, u32)> =
-                    under.iter().copied().chain(tag).chain(link.tag).collect();
+                // The parents between too: the importing link can be a POM of a
+                // corpus parent's own snapshot, which is no publisher itself.
+                let mut here: BTreeSet<(u32, u32)> = under.iter().copied().chain(tag).collect();
+                here.extend(path.links.iter().take(d + 1).filter_map(|l| l.tag));
                 for e in p.profiles.iter().flat_map(|(_, _, s)| &s.managed) {
                     in_profiles.entry(e.key_as_written()).or_default().push(e);
                 }

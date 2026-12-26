@@ -38,9 +38,9 @@ fn fxhash(p: &str, t: &str) -> u64 {
     h
 }
 
-type Spec<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>);
+pub(super) type Spec<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>);
 
-fn maven_snaps(spec: &[Spec<'_>]) -> Vec<MavenSnapshot> {
+pub(super) fn maven_snaps(spec: &[Spec<'_>]) -> Vec<MavenSnapshot> {
     spec.iter()
         .map(|(repo, rf, fs)| {
             MavenSnapshot::from_files(&snap(repo, rf), &files(fs), &Limits::DEFAULT)
@@ -48,7 +48,12 @@ fn maven_snaps(spec: &[Spec<'_>]) -> Vec<MavenSnapshot> {
         .collect()
 }
 
-fn module_facts(snaps: &[MavenSnapshot], repo: &str, rf: &str, path: &str) -> ModuleFacts {
+pub(super) fn module_facts(
+    snaps: &[MavenSnapshot],
+    repo: &str,
+    rf: &str,
+    path: &str,
+) -> ModuleFacts {
     let c = MavenCorpus::new(snaps, &Limits::DEFAULT);
     let si = snaps
         .iter()
@@ -3204,7 +3209,7 @@ fn left_with(more: &str) -> String {
     format!("<dependency><groupId>x</groupId><artifactId>left</artifactId>{more}</dependency>")
 }
 
-fn listing(all: &str) -> String {
+pub(super) fn listing(all: &str) -> String {
     format!("<dependencies>{all}</dependencies>")
 }
 

@@ -61,8 +61,9 @@ use crate::version::Version;
 /// version is not known. 10: a repository that names itself has no module of
 /// another branch. That is in the dependency rows, not in the build facts, so
 /// this is the version of both, and what serves a graph of another version
-/// refuses it ([`crate::store::open_current`]).
-pub const RESOLVER_VERSION: &str = "10";
+/// refuses it ([`crate::store::open_current`]). 11: a BOM that a parent's own
+/// parent imports is there only with the publisher of both.
+pub const RESOLVER_VERSION: &str = "11";
 
 /// The note of a rule that applies to a name only because a platform lists
 /// that name.
@@ -1224,5 +1225,7 @@ pub fn select_all(sources: &[Source], fact: &Fact, slot: Slot) -> Option<Selecti
 
 #[cfg(test)]
 mod eco_tests;
+#[cfg(test)]
+mod hidden_tests;
 #[cfg(test)]
 mod tests;
