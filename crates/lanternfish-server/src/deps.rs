@@ -2067,6 +2067,29 @@ mod tests {
         assert!(!v["results"].as_array().unwrap().is_empty());
     }
 
+    /// So does the fit of the whole text: rows go until it is served uncut,
+    /// also where the names alone, as they are, would have fitted.
+    #[test]
+    fn a_text_is_fitted_as_it_is_shown() {
+        let tool = "lf_deps_impact";
+        let args = json!({});
+        let row = |i: usize| json!({"repo": format!("h/{i}{}", "\u{7f}".repeat(60)), "depth": 1});
+        let mut results = json!({"repo": "h/a", "truncated": false,
+                                 "results": (0..200).map(row).collect::<Vec<_>>()});
+        let build = |r: &Value, _: bool, _: bool| {
+            Ok(json!({"complete": true, "results": r, "skipped": [], "snapshot": "lfs1.t"}))
+        };
+        let whole = build(&results, false, false).unwrap();
+        let shown = crate::deps_text::concise(tool, &results);
+        assert!(!crate::tools::text_fits(tool, &args, &whole));
+        assert!(shown.replace("U+007F", "x").len() < MAX_CONCISE_BYTES);
+        let env = fit_text(tool, &args, &mut results, &["results"], None, &build).unwrap();
+        assert!(crate::tools::text_fits(tool, &args, &env));
+        assert_eq!(env["results"]["truncated"], json!(true));
+        let left = env["results"]["results"].as_array().unwrap().len();
+        assert!(left > 0 && left < 200, "{left}");
+    }
+
     #[test]
     fn cap_cuts_the_longest_list_and_flags_it() {
         let big: Vec<Value> = (0..5000)

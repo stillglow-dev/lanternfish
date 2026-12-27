@@ -82,8 +82,12 @@ async fn the_kernel_holds_little_of_an_unread_reply() {
     for ip in ["127.0.0.1:0", "[::1]:0"] {
         let tcp = match listen::bind(ip.parse().unwrap()) {
             Ok(t) => t,
-            // A machine without IPv6.
-            Err(_) if ip.starts_with('[') => continue,
+            // A machine without IPv6: said in the words that the gate counts
+            // as a skipped test.
+            Err(e) if ip.starts_with('[') => {
+                eprintln!("skipped: IPv6, no listener on ::1: {e}");
+                continue;
+            }
             Err(e) => panic!("{e}"),
         };
         let (app, gone) = replies();

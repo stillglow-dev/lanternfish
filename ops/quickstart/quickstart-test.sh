@@ -330,8 +330,8 @@ calls_has "$d" 'image inspect .*dev\.lanternfish\.quickstart-tls'; check "gate: 
 d="$(new gate-up-ok)"
 run "$d" up --url https://example.invalid/r.git --port 47765
 [[ "$(cat "$d/rc")" == 0 ]]; check "gate: up with the TLS form runs" $? "$(tail -3 "$d/out")"
-l="$(grep -nE 'dev\.lanternfish\.quickstart-tls' "$d/fake/calls" | head -1 | cut -d: -f1)"
-i="$(grep -nE ' init quickstart init' "$d/fake/calls" | head -1 | cut -d: -f1)"
+l="$(grep -nE 'dev\.lanternfish\.quickstart-tls' "$d/fake/calls" | sed -n 1p | cut -d: -f1)"
+i="$(grep -nE ' init quickstart init' "$d/fake/calls" | sed -n 1p | cut -d: -f1)"
 [[ -n "$l" && -n "$i" && "$l" -lt "$i" ]]; check "gate: the label is read before init" $? "label $l init $i"
 
 # An engine that cannot answer is not taken for an image without the label.
@@ -478,7 +478,7 @@ run_in "$d" "$d" "$T/uname-Darwin" up --url "$URL" --port 47765
 EXTRA_ENV=()
 has_line "$d/out" "  browser:  $T/lfrg-open-bin/lfrg open"; check "open: macOS names lfrg open with the lfrg of the paste line" $? "$(grep -B1 -A3 '^  browser:' "$d/out")"
 has_line "$d/out" "$OPEN_TEXT"; check "open: and says what it does" $?
-grep -A3 '^  browser:' "$d/out" | tail -1 | grep -qxF "  open:     https://127.0.0.1:47765/"
+grep -A3 '^  browser:' "$d/out" | tail -1 | grep -xF "  open:     https://127.0.0.1:47765/" >/dev/null
 check "open: the https address follows it" $? "$(grep -A3 '^  browser:' "$d/out")"
 has "$d/out" "  claude mcp add lanternfish -- $T/lfrg-open-bin/lfrg mcp"; check "open: the paste line names the same lfrg" $?
 d="$(new open-linux)"
@@ -653,9 +653,9 @@ calls_has "$d" ' init quickstart init .* --tls-clients( |$)'; check "tls-clients
 calls_has "$d" ' check$| run --rm --no-deps -T .*check'; check "start: check-config runs" $?
 [[ "$(head -1 "$d/fake/token-at-up" 2>/dev/null)" == "$TOKEN2" ]]; check "start: lfrg's token file holds the new token before the containers start" $?
 [[ "$(ctoken "$d")" == "$TOKEN2" ]]; check "start: the token file holds the new token" $?
-l="$(grep -nE 'dev\.lanternfish\.quickstart-tls' "$d/fake/calls" | head -1 | cut -d: -f1)"
-i="$(grep -nE ' init quickstart init' "$d/fake/calls" | head -1 | cut -d: -f1)"
-u="$(grep -nE ' up -d ' "$d/fake/calls" | head -1 | cut -d: -f1)"
+l="$(grep -nE 'dev\.lanternfish\.quickstart-tls' "$d/fake/calls" | sed -n 1p | cut -d: -f1)"
+i="$(grep -nE ' init quickstart init' "$d/fake/calls" | sed -n 1p | cut -d: -f1)"
+u="$(grep -nE ' up -d ' "$d/fake/calls" | sed -n 1p | cut -d: -f1)"
 [[ -n "$l" && -n "$i" && -n "$u" && "$l" -lt "$i" && "$i" -lt "$u" ]]; check "start: label, then init, then compose up" $? "label $l init $i up $u"
 has "$d/out" "open https://127.0.0.1:47765/ (certificate $PIN1)"; check "start: says the https address and the pin" $? "$(tail -3 "$d/out")"
 has "$d/out" "the sign-in token is new at every start"; check "start: says the token is new at every start" $?
@@ -788,7 +788,7 @@ has "$d/out" "rotate-token prints once lfrg can be used"; check "before TLS: the
 
 # ---------------------------------------------------------------- [::1] and a held port
 
-v6_in_up() { grep -E ' up -d ' "$1/fake/calls" | sed -n "${2:-1}p" | grep -q 'compose\.v6\.yaml'; }
+v6_in_up() { grep -E ' up -d ' "$1/fake/calls" | sed -n "${2:-1}p" | grep 'compose\.v6\.yaml' >/dev/null; }
 
 d="$(new v6-yes)"
 : >"$d/fake/v6"

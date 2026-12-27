@@ -530,10 +530,10 @@ pub(crate) fn one_line(s: &str) -> Cow<'_, str> {
     })
 }
 
-/// [`one_line`] for compact JSON a reader may send back: the same characters
-/// as `\uXXXX`, so the text decodes to exactly the same value. The
-/// serializer writes such a character only inside a string, and all of them
-/// are in the BMP.
+/// [`one_line`] for a line of JSON, which a reader may send back: the same
+/// characters as `\uXXXX`, so the text decodes to exactly the same value.
+/// The serializer writes such a character only inside a string, and all of
+/// them are in the BMP.
 pub(crate) fn one_line_json(s: &str) -> Cow<'_, str> {
     escape_with(s, |out, c| {
         let _ = write!(out, "\\u{c:04x}");
@@ -647,12 +647,34 @@ pub(crate) mod starts {
     }
 }
 
+/// Is `c` a character that shows nothing and that [`one_line`] leaves as it
+/// is: a default-ignorable character of Unicode (U+200C, U+200D, U+00AD,
+/// U+FEFF, the variation selectors and others) or an interlinear annotation
+/// mark, but none that [`is_escaped`] names? `s\u{200D}napshot` looks like
+/// `snapshot`.
+fn is_unseen(c: char) -> bool {
+    let ignorable = matches!(c,
+        '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}'..='\u{1160}' | '\u{17B4}'..='\u{17B5}'
+        | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}'
+        | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}' | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}');
+    (ignorable || matches!(c, '\u{FFF9}'..='\u{FFFB}')) && !is_escaped(c)
+}
+
 /// Would a line that starts with `name` read as a line of ours: as one of
 /// [`starts`], as a numbered search to run, as a row (`repo@ref:`), or as
 /// part of the row above (an indent)? A start that is a plain word counts
 /// only before a `: ` further on, so that a file `NEW features.md` does not.
 /// The start has to be the same byte for byte: `Snapshot: x` is no start.
+/// `name` is compared as a reader sees it, without what [`is_unseen`] names.
 fn reads_as_ours(name: &str) -> bool {
+    let seen: Cow<'_, str> = if name.chars().any(is_unseen) {
+        name.chars().filter(|c| !is_unseen(*c)).collect()
+    } else {
+        Cow::Borrowed(name)
+    };
+    let name = seen.as_ref();
     let start = |s: &str| {
         let Some(head) = s.strip_suffix(' ') else {
             return name == s;
@@ -675,8 +697,8 @@ fn reads_as_ours(name: &str) -> bool {
 }
 
 /// A name from a repository that starts a line. One that would read as a
-/// line of ours has its first character written as [`one_line`] writes a
-/// character; every other name is unchanged.
+/// line of ours has its first character, seen or not, written as
+/// [`one_line`] writes a character; every other name is unchanged.
 pub(crate) fn leading_name(name: &str) -> Cow<'_, str> {
     match name.chars().next() {
         Some(c) if reads_as_ours(name) => {
@@ -1013,6 +1035,30 @@ pub(crate) mod line_tests {
     /// Stands for a value's end in the plain rendering.
     const MARK: &str = "<<end>>";
 
+    /// Characters that show nothing and that a line holds as they are.
+    pub(crate) const UNSEEN: [char; 7] = [
+        '\u{feff}',
+        '\u{200c}',
+        '\u{200d}',
+        '\u{ad}',
+        '\u{2063}',
+        '\u{fe0f}',
+        '\u{e0001}',
+    ];
+
+    /// [`is_unseen`] names the default-ignorable characters of Unicode and
+    /// the annotation marks, less those a line shows as `U+XXXX`.
+    #[test]
+    fn the_unseen_characters_are_those_of_unicode() {
+        let set = r"^[\p{Default_Ignorable_Code_Point}\x{FFF9}-\x{FFFB}]$";
+        let set = regex::Regex::new(set).unwrap();
+        for c in '\0'..=char::MAX {
+            let want = set.is_match(c.encode_utf8(&mut [0; 4])) && !is_escaped(c);
+            assert_eq!(is_unseen(c), want, "U+{:04X}", c as u32);
+        }
+        assert!(UNSEEN.into_iter().all(is_unseen));
+    }
+
     /// `(end of a value, how a line shows it)`.
     fn endings() -> Vec<(String, String)> {
         let long = "x".repeat(20_000);
@@ -1028,6 +1074,7 @@ pub(crate) mod line_tests {
             ("\u{200b}h/z", "U+200Bh/z"),
             // Unchanged, as on the web pages.
             ("\th/z é日本😀\u{200d}.", "\th/z é日本😀\u{200d}."),
+            ("\u{feff}h/\u{feff}z", "\u{feff}h/\u{feff}z"),
         ]
         .iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
@@ -1159,6 +1206,7 @@ pub(crate) mod line_tests {
         for (end, shown) in endings() {
             assert_eq!(one_line(&end), shown);
         }
+        assert_eq!(one_line_json("\u{202e}a\u{1b}"), r"\u202ea\u001b");
         for s in ["", "h/a@main:go.mod#L3 go:x/y \t→ v1.2.0", "U+000A \\n"] {
             assert!(matches!(one_line(s), Cow::Borrowed(t) if t == s));
             assert!(matches!(one_line_json(s), Cow::Borrowed(t) if t == s));

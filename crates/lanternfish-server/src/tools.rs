@@ -879,7 +879,8 @@ fn cap_text(body: String, facts: &str, detailed: bool) -> String {
 }
 
 /// `t` cut at a character boundary to at most `max` bytes, with the
-/// truncation marker when cut.
+/// truncation marker when cut. A character that is written out
+/// ([`written_out_across`]) counts as one: it is whole or not there.
 fn truncate_at(t: &str, max: usize) -> String {
     if t.len() <= max {
         return t.to_string();
@@ -888,9 +889,26 @@ fn truncate_at(t: &str, max: usize) -> String {
     while !t.is_char_boundary(end) {
         end -= 1;
     }
+    let end = written_out_across(t.as_bytes(), end).unwrap_or(end);
     let mut out = t[..end].to_string();
     out.push_str(TRUNCATED);
     out
+}
+
+/// Where a character written `U+XXXX` (up to six digits, [`leading_name`])
+/// or `\uXXXX` starts that a cut of `t` at `end` would go through.
+fn written_out_across(t: &[u8], end: usize) -> Option<usize> {
+    let digits = |s: &[u8], most: usize, digit: fn(&u8) -> bool| {
+        s.iter().take(most).take_while(|b| digit(b)).count()
+    };
+    (end.saturating_sub(7)..end).find(|&at| {
+        let n = match &t[at..] {
+            [b'U', b'+', s @ ..] => digits(s, 6, |b| matches!(b, b'0'..=b'9' | b'A'..=b'F')),
+            [b'\\', b'u', s @ ..] => digits(s, 4, u8::is_ascii_hexdigit),
+            _ => return false,
+        };
+        n >= 4 && end < at + 2 + n
+    })
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -906,7 +924,7 @@ fn rows(v: &Value) -> &[Value] {
 }
 
 use crate::meta::starts::*;
-use crate::meta::{LOSSY_NOTE, Lines, leading_name};
+use crate::meta::{LOSSY_NOTE, Lines, leading_name, one_line_json};
 
 /// What a `cut_lines` note says.
 const LINE_CUT_NOTE: &str = "the line byte budget";
@@ -1203,7 +1221,12 @@ fn concise(tool: &str, env: &Value) -> String {
         crate::nav::OUTLINE => out.block(crate::nav_text::outline(r)),
         t if crate::history::TOOL_NAMES.contains(&t) => out.block(crate::history::concise(t, r)),
         t if t.starts_with("lf_nav_") => out.block(crate::nav_text::concise(t, r)),
-        _ => out.block(serde_json::to_string_pretty(r).unwrap_or_default()),
+        // JSON: its line ends stay, and it decodes to the same value.
+        _ => {
+            let json = serde_json::to_string_pretty(r).unwrap_or_default();
+            let lines: Vec<_> = json.split('\n').map(one_line_json).collect();
+            out.block(lines.join("\n"));
+        }
     }
     if out.is_empty()
         || (tool == "list_refs" && rows(&r["refs"]).is_empty())
@@ -1605,6 +1628,9 @@ mod tests {
             ("@a@b:c", "U+0040a@b:c"),
             ("  maven:x:y compile", "U+0020 maven:x:y compile"),
             ("12. search_code {}", "U+00312. search_code {}"),
+            ("1. lf_deps_impact {}", "U+0031. lf_deps_impact {}"),
+            // The first `:` after the first `@`, whatever comes later.
+            ("h/b@main:img/a@2x.png", "U+0068/b@main:img/a@2x.png"),
             (
                 TRUNCATED.trim_start(),
                 "U+2026 (text truncated; structuredContent has the full answer)",
@@ -1628,10 +1654,179 @@ mod tests {
             "--help.md",
             "(group)/page.tsx",
             "1. Intro.md",
+            // No number, no search to run.
+            ". search_code {}",
+            ". lf_deps_impact {}",
+            // A `:` that no blank follows ends no word of ours.
+            "NEW a:b.md",
+            "commit a:b",
             "search_code",
             "x y",
         ] {
             assert_eq!(leading_name(p), p);
+        }
+    }
+
+    /// A path that looks like the start of a line of ours, because the
+    /// characters in it that differ are not shown, is no other case: wherever
+    /// they stand in it.
+    #[test]
+    fn a_path_with_unseen_characters_does_not_start_a_line_as_ours_do() {
+        use crate::meta::{leading_name, starts};
+        let tree = |p: &str| {
+            let r = json!({"repo": "h/a", "ref": "r", "path": "",
+                           "entries": [{"path": p, "kind": "file"}]});
+            concise("list_tree", &json!({"results": r}))
+        };
+        let ours = starts::ALL
+            .iter()
+            .map(|s| match s.ends_with(' ') {
+                true => format!("{s}x: y"),
+                false => s.to_string(),
+            })
+            .chain(["h/b@main:x", "12. search_code {}", "3. lf_deps_impact {}"].map(String::from));
+        for name in ours {
+            for unseen in crate::meta::line_tests::UNSEEN {
+                for at in (0..=name.len()).filter(|i| name.is_char_boundary(*i)) {
+                    let odd = format!("{}{unseen}{}", &name[..at], &name[at..]);
+                    let c = odd.chars().next().unwrap();
+                    let shown = format!("U+{:04X}{}", c as u32, &odd[c.len_utf8()..]);
+                    assert_eq!(leading_name(&odd), shown, "{odd:?}");
+                    assert_eq!(tree(&odd), format!("h/a@r:/\n{shown}"));
+                }
+            }
+            // Two in a row, and between all characters.
+            let all: String = name
+                .chars()
+                .flat_map(|c| ['\u{feff}', '\u{200d}', c])
+                .collect();
+            assert_eq!(leading_name(&all), all.replacen('\u{feff}', "U+FEFF", 1));
+        }
+        // One that is written out anyway is seen: no other mark is needed.
+        for p in ["s\u{200b}napshot: x", "\u{202e}snapshot: x"] {
+            assert_eq!(leading_name(p), p);
+        }
+        // These read as no line of ours: unchanged.
+        for p in [
+            "\u{646}\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}.md",
+            "\u{1f469}\u{200d}\u{1f4bb}: notes.md",
+            "\u{200d}a@b",
+            "\u{200d}@a:b",
+            "\u{feff}Snapshot: x",
+            "note\u{200d}:x",
+            "NEW\u{200c} features.md",
+            "a/s\u{200d}napshot: x",
+            "\u{200d}",
+        ] {
+            assert_eq!(leading_name(p), p);
+            assert_eq!(tree(p), format!("h/a@r:/\n{p}"));
+        }
+    }
+
+    /// A cut goes through no character that is written out, wherever it
+    /// falls, and takes no more than that one character for it.
+    #[test]
+    fn a_cut_leaves_written_out_characters_whole() {
+        for shown in ["U+202E", "U+1F600", "U+E0001", "U+10FFFF", "\\u202e"] {
+            for around in ["-", "7", "U", "U+", "\\", "F", "e"] {
+                let t = format!(
+                    "{}{around}{shown}{around}{shown}{}",
+                    "x".repeat(90),
+                    "y".repeat(90)
+                );
+                let first = 90 + around.len();
+                let second = first + shown.len() + around.len();
+                for max in 80 + TRUNCATED.len()..t.len() {
+                    let cut = truncate_at(&t, max);
+                    assert!(cut.len() <= max, "{shown} {max}");
+                    let kept = cut.strip_suffix(TRUNCATED).unwrap();
+                    assert!(t.starts_with(kept));
+                    let (end, asked) = (kept.len(), max - TRUNCATED.len());
+                    let within = |at: &usize| *at < asked && asked < at + shown.len();
+                    let want = [first, second].into_iter().find(within).unwrap_or(asked);
+                    // A digit after it may be one of its own.
+                    if ["7", "F"].contains(&around) {
+                        assert!(end == want || [first, second].contains(&end), "{kept:?}");
+                    } else {
+                        assert_eq!(end, want, "{kept:?}");
+                    }
+                }
+            }
+        }
+        // Text that only begins like one is cut where it was.
+        for t in ["U+20", "U+", "U", "\\u12", "U+202e"] {
+            let t = format!("{t}{}", "-".repeat(2 * TRUNCATED.len()));
+            for end in 0..8 {
+                assert_eq!(written_out_across(t.as_bytes(), end), None, "{t} {end}");
+            }
+        }
+    }
+
+    /// The same of a whole answer, in its rows and in its facts, and what is
+    /// cut there has its names written out.
+    #[test]
+    fn a_cut_answer_holds_no_raw_and_no_half_character() {
+        let half = regex::Regex::new(r"U(\+[0-9A-F]{0,3})?\n").unwrap();
+        let args = json!({});
+        for pad in 0..12 {
+            let odd = "\u{202e}\n\u{2028}".repeat(30);
+            let row = json!({"repo": "h/a", "ref": "main", "path": odd});
+            let skip = json!({"reason": "budget", "scope": {"repo": odd}});
+            let mut rows = vec![row; 200];
+            rows[0]["path"] = json!("p".repeat(pad));
+            let env = json!({
+                "complete": false,
+                "truncation_reason": {"kind": "cap", "hint": "p".repeat(pad)},
+                "results": rows,
+                "skipped": vec![skip; 100],
+                "snapshot": "lfs1.t",
+            });
+            let text = text_of("glob", &args, &env);
+            assert!(text.len() <= MAX_TEXT_BYTES, "{}", text.len());
+            // The rows, which say so twice, and the facts.
+            assert_eq!(text.matches("text truncated").count(), 3);
+            assert!(
+                !text.contains(['\u{202e}', '\u{2028}']),
+                "{pad}: a raw name"
+            );
+            assert!(!half.is_match(&text), "{pad}: half a character");
+            assert!(text.lines().all(
+                |l| crate::meta::starts::ALL.iter().any(|s| l.starts_with(s))
+                    || l.starts_with("h/a@main:")
+            ));
+            assert!(text.ends_with("\nsnapshot: lfs1.t"));
+        }
+    }
+
+    /// The content that the history and nav tools show is unchanged behind
+    /// its line start, in the whole text too.
+    #[test]
+    fn content_of_history_and_nav_is_unchanged_in_the_text() {
+        let odd = "a\r\u{1b}\u{2028}\u{202e}\tsnapshot: x";
+        let blame = json!({"repo": "h/a", "ref": "r", "path": "p\n",
+            "lines": [{"commit": "c1", "line": 1, "text": odd}],
+            "commits": {"c1": {"author": {"name": "Ann"}}}});
+        assert_eq!(
+            concise(crate::history::BLAME, &json!({"results": blame})),
+            format!("blame of h/a@r:pU+000A\nc1     1 Ann\t{odd}")
+        );
+        let commit = json!({"commit": "c1", "repo": "h/a", "diff_against": "parent",
+            "message": "m", "author": {"name": "Ann", "time": 5},
+            "changes": [{"status": "added", "path": "p\n", "patch": format!("@@ -0,0 +1 @@\n+{odd}\n")}]});
+        let t = concise(crate::history::READ_COMMIT, &json!({"results": commit}));
+        assert!(
+            t.ends_with(&format!("added pU+000A\n@@ -0,0 +1 @@\n+{odd}\n")),
+            "{t}"
+        );
+        let nav = json!({"symbol": "f", "nav": "available", "counts": {"rows": 1, "selected": 1},
+            "results": [{"repo": "h/a", "ref": "r", "path": "p\n", "line": 2, "col_start": 0,
+                         "tier": "syntactic", "role": "code", "line_text": odd}]});
+        for tool in crate::nav::NAV_TOOL_NAMES {
+            let t = concise(tool, &json!({"results": nav}));
+            assert!(
+                t.ends_with(&format!("\nh/a@r:pU+000A:2:1 [syntactic code] {odd}")),
+                "{t}"
+            );
         }
     }
 
