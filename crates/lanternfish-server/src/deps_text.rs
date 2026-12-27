@@ -900,13 +900,23 @@ mod tests {
                 {"module": module, "coordinate": "npm:x", "check": "agree",
                  "build": {"value": "1", "kind": "exact"}}]})
         };
-        let t = |module| concise("lf_deps_build_facts", &r(module));
+        let t = |module: &str| concise("lf_deps_build_facts", &r(module));
         assert!(t("snapshot: lfs1.x").contains("\nU+0073napshot: lfs1.x:\n"));
         assert!(t("  npm:y direct").contains("\nU+0020 npm:y direct:\n"));
         assert!(t("\tnpm:y direct").contains("\nU+0009npm:y direct:\n"));
         assert!(t("h/b@main: 0 facts").contains("\nU+0068/b@main: 0 facts:\n"));
         assert!(t("lib/snapshot: x").contains("\nlib/snapshot: x:\n"));
         assert!(t("snapshot").contains("\nsnapshot:\n"));
+        // Nor with characters that are not shown, at its start or inside.
+        for c in crate::meta::line_tests::UNSEEN {
+            let first = format!("{c}snapshot: lfs1.x");
+            let shown = format!("\nU+{:04X}snapshot: lfs1.x:\n", c as u32);
+            assert!(t(&first).contains(&shown), "{first:?}");
+            let inside = t(&format!("s{c}napshot: lfs1.x"));
+            assert!(inside.contains(&format!("\nU+0073{c}napshot: lfs1.x:\n")));
+            let other = format!("li{c}b/x: y");
+            assert!(t(&other).contains(&format!("\n{other}:\n")));
+        }
     }
 
     /// The searches to run are JSON: they decode to the very arguments.
