@@ -10673,3 +10673,123 @@ fn impact_tells_of_no_hidden_file() {
     assert_eq!(said(&["i/lib"]), ["computed_dependency"]);
     assert!(said(&["i/lib@refs/heads/main"]).is_empty());
 }
+
+/// `lf_deps_impact` follows git submodules, so a `.gitmodules` that was not
+/// read is told, as `lf_deps_dependents` does; one that the caller cannot see
+/// changes no byte.
+#[test]
+fn impact_tells_of_a_gitmodules_that_was_not_read() {
+    type Of<'a> = &'a [(&'a str, &'a str)];
+    let url =
+        |of: &str| format!("[submodule \"x\"]\n\tpath = x\n\turl = https://h.invalid/{of}.git\n");
+    let (lib, sup) = (url("i_lib"), url("j_sup"));
+    let large = format!("{lib}{}", "# padding\n".repeat(27_000));
+    assert!(large.len() > 256 * 1024);
+    let broken = lib.replace("\"]", "");
+    let text: Of = &[("README.md", "text\n")];
+    let with = |body| vec![(".gitmodules", body), ("x", SUBMODULE)];
+    let (read, large, broken) = (with(&lib), with(&large), with(&broken));
+    let behind = with(&sup);
+    let all: [(&str, Of); 5] = [
+        ("i/lib", text),
+        ("j/sup", &read),
+        ("k/large", &large),
+        ("l/broken", &broken),
+        ("m/behind", &behind),
+    ];
+    let made = |dir: &Path, ids: &[&str]| {
+        let of = all.iter().filter(|(id, _)| ids.contains(id));
+        build(dir, of.map(|(id, files)| repo(dir, id, files)).collect())
+    };
+    let dir = fixture_dir();
+    let f = made(&dir, &all.map(|(id, _)| id));
+    let said = |rules: &[&str], arm: Arm, tool: &str, args: Value| {
+        ask(&core_on(&f, &f.graph, rules, arm), tool, args)
+    };
+    let one = |repo: &str| json!({"repo": repo});
+
+    // Those that are read hide nothing.
+    let a = said(
+        &["i/lib", "j/sup", "m/behind"],
+        Arm::Deps,
+        "lf_deps_impact",
+        one("i/lib"),
+    );
+    assert_eq!(a["ok"]["results"]["total"], json!(2), "{a}");
+    assert!(
+        reasons(&a).is_empty() && a["ok"]["complete"] == json!(true),
+        "{a}"
+    );
+
+    // One that is not read is told with the entry of `lf_deps_dependents`,
+    // also where it can only hide who uses a dependent.
+    for hides in ["k/large", "l/broken"] {
+        for (rules, total, of) in [
+            (&["i/lib", hides][..], 0, "i_lib"),
+            (&["i/lib", "j/sup", hides], 1, "j_sup"),
+        ] {
+            let a = said(rules, Arm::Deps, "lf_deps_impact", one("i/lib"));
+            assert_eq!(a["ok"]["results"]["total"], json!(total), "{a}");
+            assert_eq!(reasons(&a), ["manifest_not_read"], "{a}");
+            assert_eq!(a["ok"]["complete"], json!(false), "{a}");
+            let file = format!("{hides}@main:.gitmodules");
+            assert!(a["text"].as_str().unwrap().contains(&file), "{a}");
+            let args = json!({"coordinate": format!("git-submodule:h.invalid/{of}")});
+            let b = said(rules, Arm::Deps, "lf_deps_dependents", args);
+            assert_eq!(a["ok"]["skipped"], b["ok"]["skipped"], "{a} {b}");
+        }
+    }
+    // The frozen arms answer as they did.
+    let a = said(&["*/*"], Arm::Deps1, "lf_deps_impact", one("i/lib"));
+    assert!(reasons(&a).is_empty(), "{a}");
+
+    // In a repository that the caller cannot see.
+    let bare = fixture_dir();
+    let few = made(&bare, &["i/lib", "j/sup"]);
+    let calls = ["i/lib", "j/sup"].map(|r| ("lf_deps_impact", one(r)));
+    assert_hidden_is_absent(&f, &few, &["i/lib", "j/sup"], &calls);
+    let a = said(
+        &["i/lib", "j/sup"],
+        Arm::Deps,
+        "lf_deps_impact",
+        one("i/lib"),
+    );
+    assert!(
+        reasons(&a).is_empty() && a["ok"]["complete"] == json!(true),
+        "{a}"
+    );
+
+    // In a ref that the caller cannot see, of a repository that it sees.
+    let build_with = |secret: Option<Of>| {
+        let dir = fixture_dir();
+        let mut user = repo(&dir, "j/user", text);
+        if let Some(files) = secret {
+            let hidden = repo(&dir, "j/hidden", files);
+            let (to, from) = (dir.join("j_user"), dir.join("j_hidden"));
+            let from = from.to_str().unwrap();
+            git(&to, &["fetch", "-q", from, "main:refs/heads/secret"]);
+            user.refs.push(RefEntry {
+                name: "refs/heads/secret".into(),
+                ..hidden.refs[0].clone()
+            });
+        }
+        let lib = repo(&dir, "i/lib", text);
+        let b = build(&dir, vec![lib, user]);
+        (dir, b)
+    };
+    let (_bare, bare) = build_with(None);
+    for files in [&large, &broken] {
+        let (_dir, f) = build_with(Some(files));
+        let main = &["i/lib", "j/user@refs/heads/main"][..];
+        assert_hidden_is_absent(&f, &bare, main, &[("lf_deps_impact", one("i/lib"))]);
+        for (rules, want) in [
+            (main, &[][..]),
+            (&["i/lib", "j/user"], &["manifest_not_read"]),
+        ] {
+            let core = core_on(&f, &f.graph, rules, Arm::Deps);
+            let a = ask(&core, "lf_deps_impact", one("i/lib"));
+            assert_eq!(reasons(&a), want, "{a}");
+            assert_eq!(a["ok"]["complete"], json!(want.is_empty()), "{a}");
+        }
+    }
+}
