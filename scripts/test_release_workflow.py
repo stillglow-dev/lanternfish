@@ -439,14 +439,14 @@ open(a["--out"], "w").write("".join(
         for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(s, signal.SIG_DFL)
 
-    def run_script(self, *args, env=None, pipe=False, limit=120):
+    def run_script(self, *args, env=None, pipe=False, limit=120, script=HB_SCRIPT):
         import os, subprocess
         e = {"PATH": f"{self.trap}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(self.d / "realhome"),
              "TMPDIR": str(self.tmp), "LF_BREW": str(self.brew), "LF_BREW_PREFIX": str(self.fake / "prefix"), "FAKE": str(self.fake), "FAKE_V": self.V,
              "LANG": "C", "LF_BREW_THROWAWAY": "1"}
         e.update(env or {})
         e = {k: v for k, v in e.items() if v is not None}
-        cmd = ["bash", str(HB_SCRIPT), *args]
+        cmd = ["bash", str(script), *args]
         if pipe:  # the workflow's shape: bash -eo pipefail, then | tee
             cmd = ["bash", "-eo", "pipefail", "-c", 'bash "$0" "$@" 2>&1 | tee "$LOG"', str(HB_SCRIPT), *args]
             e["LOG"] = str(self.d / "log")
@@ -544,13 +544,24 @@ open(a["--out"], "w").write("".join(
         self.assertEqual(r.returncode, 0, self.out(r))
         self.assertIn("stray connections", (self.fake / "calls").read_text())
 
-    def server(self, limit):
-        """The script's HTTPS server alone, with a time limit of its own.
+    # The scripts with a local HTTPS server, and how each gives it its time limit.
+    SERVERS = {
+        "ops/release/homebrew-check.sh": r'(?m)^  python3 -I "\$W/server\.py" .* 0 "\$W/port" ([0-9]+) 2>',
+        "ops/install/clean-machine.sh": r'(?m)^  python3 -I "\$W/server\.py" .* 0 "\$W/port" ([0-9]+) 2>',
+        "ops/install/install-test.sh": r'(?m)^python3 -I "\$TMP/srv\.py" .* "\$SRVLOG" ([0-9]+) >',
+    }
+
+    def server_code(self, path):
+        codes = re.findall(r"(?ms)<<'(PY|EOF)'\n((?:(?!^\1$).)*?ThreadingHTTPServer.*?)^\1$", (ROOT / path).read_text())
+        self.assertEqual(len(codes), 1)
+        return codes[0][1]
+
+    def server(self, limit, path="ops/release/homebrew-check.sh"):
+        """A script's HTTPS server alone, with a time limit of its own.
         Returns the process, its port and get(name)."""
         import http.client, os, ssl, subprocess, time
-        s = HB_SCRIPT.read_text()
-        code = re.search(r"""(?ms)^  cat >"\$W/server\.py" <<'PY'\n(.*?)^PY$""", s).group(1)
-        d = self.d / "server"
+        code = self.server_code(path)
+        d = self.d / ("server-" + pathlib.Path(path).stem)
         (d / "www").mkdir(parents=True)
         (d / "server.py").write_text(code)
         (d / "www" / "small").write_bytes(b"small")
@@ -559,9 +570,12 @@ open(a["--out"], "w").write("".join(
         for cmd in ("ecparam -name prime256v1 -genkey -noout -out key.pem",
                     "req -x509 -new -key key.pem -out cert.pem -days 2 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1"):
             subprocess.run(["openssl", *cmd.split()], cwd=d, check=True, capture_output=True)
-        with open(d / "log", "wb") as log:
-            p = subprocess.Popen([sys.executable, "-I", "server.py", "www", "cert.pem", "key.pem", "0", "port", str(limit)],
-                                 cwd=d, stderr=log)
+        # install-test.sh's prints its port, and keeps a list of the requests.
+        prints = path == "ops/install/install-test.sh"
+        with open(d / "log", "wb") as log, open(d / ("port" if prints else "printed"), "wb") as printed:
+            p = subprocess.Popen([sys.executable, "-I", "server.py", "www", "cert.pem", "key.pem",
+                                  *(["requests"] if prints else ["0", "port"]), str(limit)],
+                                 cwd=d, stdout=printed, stderr=log)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         for _ in range(600):
@@ -615,13 +629,10 @@ open(a["--out"], "w").write("".join(
                     "    os._exit(1)\n"
                     "socket.getfqdn = socket.gethostbyaddr = socket.getnameinfo = lookup\n")
         for path, args in (("ops/release/homebrew-check.sh", ["0", "/dev/stdout", "30"]),
-                           ("ops/install/clean-machine.sh", ["0", "/dev/stdout"]),
-                           ("ops/install/install-test.sh", ["log"])):
+                           ("ops/install/clean-machine.sh", ["0", "/dev/stdout", "30"]),
+                           ("ops/install/install-test.sh", ["log", "30"])):
             with self.subTest(script=path):
-                codes = re.findall(r"(?ms)<<'(PY|EOF)'\n((?:(?!^\1$).)*?ThreadingHTTPServer.*?)^\1$",
-                                   (ROOT / path).read_text())
-                self.assertEqual(len(codes), 1)
-                p = subprocess.Popen([sys.executable, "-I", "-c", no_names + codes[0][1], ".", "cert.pem", "key.pem", *args],
+                p = subprocess.Popen([sys.executable, "-I", "-c", no_names + self.server_code(path), ".", "cert.pem", "key.pem", *args],
                                      cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 self.addCleanup(p.stdout.close)
                 self.addCleanup(p.wait)
@@ -629,9 +640,14 @@ open(a["--out"], "w").write("".join(
                 self.assertTrue(select.select([p.stdout], [], [], 60)[0], "no port")
                 self.assertRegex(p.stdout.readline().decode(), r"^[0-9]+$")
 
-    def test_the_server_serves_beside_clients_that_keep_it_waiting_and_drops_them(self):
+    def test_a_server_serves_beside_clients_that_keep_it_waiting_and_drops_them(self):
+        for path in self.SERVERS:
+            with self.subTest(script=path):
+                self.serves_beside_bad_clients(path)
+
+    def serves_beside_bad_clients(self, path):
         import os, socket, time
-        p, port, get = self.server(3)
+        p, port, get = self.server(3, path)
         bad = self.bad_clients(port)
         self.assertEqual(get("small"), b"small")
         self.assertEqual(len(get("big")), 32 << 20)
@@ -654,8 +670,32 @@ open(a["--out"], "w").write("".join(
                     pass
         self.assertIsNone(p.poll())
         self.assertEqual(get("small"), b"small")
-        given = re.search(r'(?m)^  python3 -I "\$W/server\.py" .* 0 "\$W/port" ([0-9]+) 2>', HB_SCRIPT.read_text())
+        given = re.search(self.SERVERS[path], (ROOT / path).read_text())
         self.assertTrue(given and 10 <= int(given.group(1)) <= 60, "the script gives the server no fit time limit")
+
+    def test_a_server_that_has_ended_is_not_waited_for_and_its_log_is_shown(self):
+        import os, subprocess
+        self.shim("python3", f"""#!/bin/sh
+case "$2" in */server.py | */srv.py) echo "words of the server" >&2; exit 3 ;; esac
+exec {sys.executable} "$@"
+""")
+        self.shim("sleep", '#!/bin/sh\necho x >>"$FAKE/slept"\nexec /bin/sleep "$@"\n')
+        runs = {"ops/release/homebrew-check.sh": ["local", "--release", str(self.rel), "--tap", str(self.tap),
+                                                  "--tap-commit", self.commit, "--version", self.V],
+                "ops/install/clean-machine.sh": ["--release", str(self.rel), "--throwaway-key", "host"],
+                "ops/install/install-test.sh": ["--shell", "/bin/sh"]}
+        self.assertEqual(list(runs), list(self.SERVERS))
+        if os.getuid() == 0:  # the two others refuse root
+            runs = {k: v for k, v in runs.items() if k.startswith("ops/release/")}
+        for path, args in runs.items():
+            with self.subTest(script=path):
+                (self.fake / "slept").write_text("")
+                r = self.run_script(*args, script=ROOT / path)
+                self.assertNotEqual(r.returncode, 0, self.out(r))
+                self.assertIn("HTTPS server did not start", r.stderr, self.out(r))
+                self.assertIn("words of the server\n", r.stderr)
+                self.assertLess((self.fake / "slept").read_text().count("x"), 50, "it waited for the server")
+                self.assertEqual(list(self.tmp.iterdir()), [], "left files in TMPDIR")
 
     def test_the_server_outlives_resets_and_many_idle_connections(self):
         import socket, struct

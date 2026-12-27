@@ -47,6 +47,7 @@
 # Signing is scripts/release-sign.sh, with the release maintainer's key. Logic:
 # ops/release/manifest.py.
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 M="$ROOT/ops/release/manifest.py"
 usage() { sed -n '2,48p' "$0" >&2; exit 2; }

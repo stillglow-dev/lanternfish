@@ -13,12 +13,19 @@
 # INT, TERM, HUP and QUIT at their defaults, whatever the caller ignores, as
 # in gate-test.sh: the signals sent here must arrive.
 if [ -z "${LF_TEST_TERM_DFL:-}" ]; then
+  # The caller's settings of the gate do not count here: as if there were one of
+  # each, and all wrong. The test sets what it needs itself.
+  for v in $(sed -n 's/^#   \(LF_GATE_[A-Z_]*\) .*/\1/p' "$(dirname "$0")/gate.sh"); do export "$v=0"; done
+  # Apple's python3 gives such to all that it starts, as to this test below.
+  export CPATH=/nowhere LIBRARY_PATH=/nowhere
   LF_TEST_TERM_DFL=1 exec python3 -I -c 'import os, signal, sys
 for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
   signal.signal(getattr(signal, s), signal.SIG_DFL)
 os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "$@"
 fi
 set -uo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
+for v in $(compgen -e); do case "$v" in LF_GATE_*) unset "$v" ;; esac; done
 # The parts have nothing in common and mostly wait, so without an argument they
 # run side by side, each as a run of this script of its own (--part NAME), and
 # their output follows one after another.
@@ -30,6 +37,9 @@ case "${1:-} ${2:-}" in
   *) echo "usage: gate-scripts-test.sh [--part ${PARTS// /|}]" >&2; exit 2 ;;
 esac
 GATE="$(cd "$(dirname "$0")" && pwd)/gate.sh"
+# Nor what the gate names in its verdict for the build of the crates in C.
+eval "$(sed -n '/^builds_with() {/,/^}$/p' "$GATE")"
+for v in $(compgen -e); do ! builds_with "$v" || unset "$v"; done
 INSTALL_TEST="$(cd "$(dirname "$0")/.." && pwd)/ops/install/install-test.sh"
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars 2>/dev/null)
@@ -87,7 +97,7 @@ truth() { # name, condition result (0 = ok), what to show when it fails
   fi
 }
 
-unset CARGO_TARGET_DIR LF_GATE_SCRIPT_JOBS LF_GATE_SCRIPT_S
+unset CARGO_TARGET_DIR
 # Named in the verdict when set, which is compared here.
 unset LANTERNFISH_GIT LANTERNFISH_RG LANTERNFISH_GREP LANTERNFISH_ZOEKT_BIN LANTERNFISH_ZOEKT_RE2_BIN \
   LANTERNFISH_REQUIRE_ZOEKT LANTERNFISH_REQUIRE_ZOEKT_RE2
@@ -1474,6 +1484,72 @@ $(grep -e '=/nowhere$' -e '^DYLD_INSERT_LIBRARIES=' "$REC/step.env")"
   gate pass
   START=(env)
   truth "... and so are flags for the C compiler" "$([ "$rc" = 0 ] && grep -q '^GATE PASS .*; the caller sets CFLAGS\]' <<<"$out"; echo $?)" "$out"
+  # Whatever else the build of the crates in C goes by: with a target or a host in
+  # the name, in a form that is no name to the shell, and with nothing in it.
+  local host
+  host="$(rustc -vV | sed -n 's/^host: //p')"
+  chosen() { # the names, sorted
+    local a=()
+    for v in $1; do a+=("$v=${VALUE--DX=1}"); done
+    START=(env "${a[@]}")
+    gate pass
+    START=(env)
+    truth "what the caller sets for the crates in C is named in the verdict: $1" \
+      "$([ "$rc" = 0 ] && grep -q "^GATE PASS .*; the caller sets $1\]" <<<"$out" && [ ! -e "$LF_GATE_DIR/proof/$head" ]; echo $?)" "$out"
+  }
+  chosen "CC_${host//-/_} CFLAGS_${host//-/_} HOST_CC LIBSQLITE3_FLAGS SQLITE_MAX_COLUMN TARGET_CFLAGS"
+  # (bash 3.2 passes no such name on, and then the build does not see it either.)
+  if env "CFLAGS_$host=1" bash -c env | grep -q "^CFLAGS_$host="; then chosen "CFLAGS_$host"; else
+    START=(env "CFLAGS_$host=1")
+    gate pass
+    START=(env)
+    truth "a name that this shell passes on to nobody does not reach a step" "$([ "$rc" = 0 ] && ! grep -q "^CFLAGS_$host=" "$REC/step.env"; echo $?)" "$out"
+  fi
+  VALUE="" chosen "CFLAGS_${host//-/_} CRATE_CC_NO_DEFAULTS"
+  # And each that the build scripts of the locked crates read, by their sources.
+  # (Asked of the gate's own list: some of them stop Apple's git and python3.)
+  cat >"$TMP/reads.py" <<'PY'
+import json, os, re, subprocess, sys
+from pathlib import Path
+host = sys.argv[1]
+meta = json.loads(subprocess.run(["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", host],
+                                 check=True, stdout=subprocess.PIPE).stdout)
+used = {n["id"] for n in meta["resolve"]["nodes"]}
+HELP = {"cc", "pkg-config", "vcpkg", "cmake", "autocfg", "bindgen", "clang-sys"}
+# What cargo sets for a build script, or the gate keeps from it, or changes nothing.
+OWN = re.compile(r"(CARGO|RUST)\w*|OUT_DIR|TARGET|HOST|PROFILE|DEBUG|OPT_LEVEL|NUM_JOBS|PATH|LC_ALL|LOCALAPPDATA|CC_TEST_\w*")
+READ = re.compile(r"""(?:\b(?:\w*env\w*|var|var_os|defined|get_command)!?\(\s*&?(?:format!\()?|rerun-if-env-changed=)"?([^"\s\\)]+)""")
+names, scripts = set(), 0
+for p in meta["packages"]:
+    if p["id"] not in used or p["source"] is None:
+        continue
+    builds = [t["src_path"] for t in p["targets"] if "custom-build" in t["kind"]]
+    files = [Path(b) for b in builds]
+    scripts += len(files)
+    if p["name"] in HELP:
+        files += Path(p["manifest_path"]).parent.glob("src/**/*.rs")
+    for f in files:
+        text = re.sub(r"(?m)^\s*//.*$", "", f.read_text(errors="replace"))
+        text = text.split("#[cfg(test)]\nmod ")[0]
+        found = READ.findall(text) + re.findall(r'(?m)^\s*(?:pub )?(?:const|static) \w+: &(?:\'static )?str = "([A-Z0-9_]+)";', text)
+        # The lists of names that cc gives to cargo for the compiler.
+        found += re.findall(r'"([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|CPATH|INCLUDE|LIBPATH|SDKROOT|TOOLCHAINS)",', text) if p["name"] == "cc" else []
+        for n in found:
+            n = re.sub(r"\{[^}]*\}", "X", n)  # a part that is filled in
+            if re.fullmatch(r"[A-Z][A-Z0-9_]*[A-Z0-9]", n) and not re.fullmatch("X(_X)*", n) and not OWN.fullmatch(n):
+                names.add(n)
+assert scripts > 10, scripts
+print(" ".join(sorted(names)))
+PY
+  v="$(cd "$(dirname "$GATE")/.." && python3 -I "$TMP/reads.py" "$host")"
+  truth "(the build scripts of the locked crates read LIBSQLITE3_FLAGS, CC_FORCE_DISABLE, PKG_CONFIG_ALL_STATIC and SDKROOT)" \
+    "$([ "$(tr ' ' '\n' <<<"$v" | grep -cx -e LIBSQLITE3_FLAGS -e CC_FORCE_DISABLE -e PKG_CONFIG_ALL_STATIC -e SDKROOT)" = 4 ]; echo $?)" "$v"
+  local unknown="" n
+  for n in $v; do builds_with "$n" 2>/dev/null || unknown="$unknown $n"; done
+  truth "... and the gate knows each that they read" "$([ -z "$unknown" ]; echo $?)" "not in builds_with:$unknown"
+  for n in HOME USER LANG LD_LIBRARY_PATH TMPDIR ACCEPT; do
+    truth "... but $n is none of them" "$(! builds_with "$n"; echo $?)"
+  done
   # Such a pass is of the commit with those tools, and serves no later run.
   serves() { # does the last run's pass count as the day's, and as the ground of a re-check?
     [ "$rc" = 0 ] && [ -e "$LF_GATE_DIR/last-full" ] && [ -e "$LF_GATE_DIR/proof/$head" ]
@@ -1589,6 +1665,12 @@ part_config() {
       if [ -n "$3" ]; then grep -q -- "$3" <<<"$out"; else ! grep -E '^  (refused|not run|may change|note)' <<<"$out"; fi >/dev/null; echo $?)" "exit $rc, $out"
     git reset -q --hard && git clean -qfdx
   }
+  # And with the tools of the toolchain itself, as the gate has them.
+  sed -n '/^own_tools() {$/,/^}$/p' "$GATE" >"$TMP/own"
+  truth "... and so is its choice of the tools" "$(grep -q '^own_tools() {$' "$TMP/own"; echo $?)"
+  source "$TMP/own"
+  local before="$PATH"
+  own_tools
   config "nothing out of the way" passes ""
   truth "... and it names the toolchain" "$(grep -q '^  toolchain: rustc [0-9]' <<<"$out"; echo $?)" "$out"
 
@@ -1669,8 +1751,20 @@ part_config() {
     rm "$TMP/tools/$1"
   }
   tool rustc --version "rustc 1.0.0 (x)" "a toolchain that the commit does not name" "refused: the toolchain is not the "
-  tool cargo "clippy --version" "clippy 0.0.1" "a clippy that is not the toolchain's" 'refused: `cargo clippy` is not that of the toolchain'
-  tool cargo "fmt --version" "" "a rustfmt that says nothing" 'refused: `cargo fmt` is not that of the toolchain'
+  # Another program, though it says the right version, in each place where it can be.
+  for v in cargo rustc rustdoc rustfmt cargo-fmt cargo-clippy clippy-driver; do
+    tool "$v" "no such arguments" "" "a $v of the caller's before the toolchain's" "refused: \`$v\` is not that of the toolchain: it is $TMP/tools/$v, "
+  done
+  mkdir -p "$TMP/cargo-home/bin"
+  printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v cargo-clippy)" >"$TMP/cargo-home/bin/cargo-clippy" && chmod +x "$TMP/cargo-home/bin/cargo-clippy"
+  CARGO_HOME="$TMP/cargo-home" config "one in cargo's home, where cargo looks before PATH" refused \
+    "refused: \`cargo-clippy\` is not that of the toolchain: it is .*/cargo-home/bin/cargo-clippy, "
+  out="$(PATH="$before" && CARGO_HOME="$TMP/cargo-home" && export CARGO_HOME && own_tools && check_config 2>&1)" && rc=0 || rc=$?
+  truth "... but the gate puts the toolchain's before that one" "$rc" "$out"
+  # A toolchain that rustup does not keep: another directory, or a link to one.
+  RUSTUP_HOME="$TMP/no-rustup" config "a toolchain from elsewhere" refused "refused: the toolchain .* is not rustup's own 1[.0-9]* in .*/no-rustup/toolchains"
+  mkdir -p "$TMP/linked/toolchains" && ln -s "$(rustc --print sysroot)" "$TMP/linked/toolchains/"
+  RUSTUP_HOME="$TMP/linked" config "... or a link to one" refused "refused: the toolchain .* is not rustup's own"
 
   # the manifests'
   printf '[lib]\ntest = false\ndoctest = false\n' >>crates/b/Cargo.toml

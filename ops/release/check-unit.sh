@@ -9,6 +9,7 @@
 # (systemd is apt-installed into the throwaway container, which is removed)
 # and fails above the exposure limit. No booted systemd is needed.
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 IMAGE=lanternfish/daemon:smoke MAX=2.0
 while [[ $# -gt 0 ]]; do

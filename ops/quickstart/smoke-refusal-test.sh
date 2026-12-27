@@ -7,6 +7,7 @@
 # or HOME is used. A refusal must exit 2, name what it found, and make no
 # call that removes, stops, builds or records anything.
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 export LC_ALL=C
 HERE="$(cd "$(dirname "$0")" && pwd -P)"
 T="$(mktemp -d "${TMPDIR:-/tmp}/lf-smoke-refusal-test.XXXXXX")"

@@ -6,13 +6,20 @@
 # The parts have nothing in common and run side by side.
 # INT, TERM, HUP and QUIT at their defaults, as in gate-test.sh.
 if [ -z "${LF_TEST_TERM_DFL:-}" ]; then
+  # The caller's settings of the gate do not count here: as if there were one of
+  # each, and all wrong. The test sets what it needs itself.
+  for v in $(sed -n 's/^#   \(LF_GATE_[A-Z_]*\) .*/\1/p' "$(dirname "$0")/gate.sh"); do export "$v=0"; done
+  # Apple's python3 gives such to all that it starts, as to this test below.
+  export CPATH=/nowhere LIBRARY_PATH=/nowhere
   LF_TEST_TERM_DFL=1 exec python3 -I -c 'import os, signal, sys
 for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
     signal.signal(getattr(signal, s), signal.SIG_DFL)
 os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "$@"
 fi
 set -uo pipefail
-PARTS="clippy build run blocked quiet verbose progress exits clones times"
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
+for v in $(compgen -e); do case "$v" in LF_GATE_*) unset "$v" ;; esac; done
+PARTS="clippy build run blocked quiet verbose progress exits clones times tools"
 PART="${2:-}"
 case "${1:-}" in
   "") ;;
@@ -21,6 +28,9 @@ case "${1:-}" in
 esac
 [ -z "${1:-}" ] || [ -n "$PART" ] || { echo "usage: gate-builds-test.sh [--part ${PARTS// /|}]" >&2; exit 2; }
 GATE="$(cd "$(dirname "$0")" && pwd)/gate.sh"
+# Nor what the gate names in its verdict for the build of the crates in C.
+eval "$(sed -n '/^builds_with() {/,/^}$/p' "$GATE")"
+for v in $(compgen -e); do ! builds_with "$v" || unset "$v"; done
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars 2>/dev/null)
 TMP="$(mktemp -d)" || exit 1
@@ -57,7 +67,7 @@ finish() {
   [ "$FAILS" -eq 0 ] || exit 1
   exit 0
 }
-unset CARGO_TARGET_DIR LF_GATE_SCRIPT_JOBS LF_GATE_SCRIPT_S
+unset CARGO_TARGET_DIR
 unset LANTERNFISH_GIT LANTERNFISH_RG LANTERNFISH_GREP LANTERNFISH_ZOEKT_BIN LANTERNFISH_ZOEKT_RE2_BIN \
   LANTERNFISH_REQUIRE_ZOEKT LANTERNFISH_REQUIRE_ZOEKT_RE2
 export LF_GATE_DIR="$TMP/gate" LF_GATE_MIN_FREE_GB=0 LF_GATE_STOP_FREE_GB=0
@@ -361,6 +371,42 @@ MOCK
     gate --full HEAD
     truth "a commit whose files look older than the last build is built ($([ "$RUNNER" = "$GATE" ] && echo a hook || echo no hook)): GATE FAIL" \
       "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: test \[' <<<"$out"; echo $?)" "$out"
+  done
+}
+part_tools() {
+  # The caller's cargo is a script before the toolchain's: it says the right
+  # version, and leaves tests or lints out. In HOME, where the gate looks, and with
+  # rustup's own directory where it is.
+  RUNNER="$GATE"
+  local real clippy v old="$HOME"
+  # (With the gate's PATH, and the rustup's stand-ins, which are there before its tools.)
+  sed -n '/^for d in .*\.cargo\/bin/,/^export PATH$/p' "$GATE" >"$TMP/path"
+  real="$(. "$TMP/path" && command -v cargo)" clippy="$(. "$TMP/path" && command -v cargo-clippy)"
+  export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+  gate --full main
+  truth "(main passes with an ordinary rustup)" "$([ "$rc" = 0 ]; echo $?)" "$out"
+  mkdir -p "$TMP/me/.cargo/bin"
+  git checkout -q -b doctest main
+  printf '/// ```\n/// panic!();\n/// ```\npub fn shown() {}\n' >>crates/lanternfish-toy/src/lib.rs
+  git add . && git commit -q -m "a doctest that fails"
+  git checkout -q -b lint main
+  printf '#[test]\nfn t() {\n    let v = [1];\n    assert!(v.len() != 0);\n}\n' >crates/lanternfish-toy/tests/lint.rs
+  git add . && git commit -q -m "a warning"
+  printf '#!/bin/sh\nRUSTDOCFLAGS=--test-args=--skip=lib exec "%s" "$@"\n' "$real" >"$TMP/me/.cargo/bin/cargo"
+  printf '#!/bin/sh\ncase "$*" in *--version*) exec "%s" "$@" ;; esac\n' "$clippy" >"$TMP/me/.cargo/bin/cargo-clippy"
+  chmod +x "$TMP"/me/.cargo/bin/*
+  for v in "HOME=$TMP/me" "CARGO_HOME=$TMP/me/.cargo"; do
+    export "$v"
+    [ "$v" = "HOME=$TMP/me" ] || export PATH="$TMP/me/.cargo/bin:$PATH"
+    gate --full doctest
+    truth "a script for cargo that leaves the doctests out (${v%%=*}): GATE FAIL" \
+      "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*:.* doctest' <<<"$out"; echo $?)" "$out"
+    gate --full lint
+    truth "a script for cargo-clippy that checks nothing (${v%%=*}): GATE FAIL" \
+      "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*:.* clippy' <<<"$out"; echo $?)" "$out"
+    gate --full main
+    truth "... and main passes, with the toolchain's own (${v%%=*})" "$([ "$rc" = 0 ]; echo $?)" "$out"
+    export HOME="$old"
   done
 }
 part_clones() {

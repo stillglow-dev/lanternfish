@@ -1,5 +1,6 @@
 # Shared helpers for ops/e2e-gitlab. Source it; do not run it.
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 E2E_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STAND_SRC="$(cd "$E2E_DIR/../stand" && pwd)"
 LANTERNFISH_DATA="${LANTERNFISH_DATA:-$HOME/lanternfish-data}"
