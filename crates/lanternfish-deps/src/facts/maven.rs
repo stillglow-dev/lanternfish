@@ -81,6 +81,11 @@ pub const MAX_MANAGED_FACTS: usize = 8192;
 /// Most managed facts per module, every owner together (memory bound,
 /// reported as `corpus_cap`).
 pub const MAX_MANAGED_TOTAL: usize = 65536;
+/// Rows of managed facts that a snapshot can have however little text it has: what
+/// the largest public build that was measured has (`apache/camel`, 5.9 million).
+const MANAGED_ROWS: usize = 6_000_000;
+/// The same for each byte of its POMs. That build has 1.6.
+const MANAGED_ROWS_PER_BYTE: usize = 7;
 /// Most BOM imports followed per module, across nesting (design §8).
 pub const MAX_BOM_IMPORTS: usize = 256;
 /// Longest interpolated string.
@@ -803,6 +808,53 @@ pub struct MavenSnapshot {
     /// For each POM what these say for it: an index into `applied`.
     config_at: HashMap<String, usize>,
     applied: Vec<MavenConfig>,
+    /// Bytes of its different POMs.
+    text: usize,
+}
+
+/// Most rows (facts, candidates and hops) that the managed facts of a snapshot may
+/// have, when its different POMs have `bytes`. Every module has a fact for each
+/// entry of its parents, so the rows grow with the product of the two, and a text of
+/// less than a megabyte could fill a graph of many gigabytes.
+pub fn managed_rows(bytes: usize, limits: &Limits) -> usize {
+    let by_text = bytes.saturating_mul(MANAGED_ROWS_PER_BYTE);
+    by_text.max(MANAGED_ROWS).min(limits.max_managed_rows)
+}
+
+/// What is left of [`managed_rows`] while the modules of a snapshot are resolved.
+struct Room {
+    /// For what the snapshot's own POMs manage.
+    own: usize,
+    /// For what comes from other repositories. The caller may not see these, so
+    /// they never take the room of the others.
+    others: usize,
+}
+
+/// The rows of a managed fact that are the snapshot's own, and the others.
+#[derive(Clone, Copy)]
+struct Rows {
+    own: usize,
+    others: usize,
+}
+
+impl Room {
+    /// Take the room for the managed facts of one module. Those with a part that
+    /// there is no room for are left out, all of them: the answer says for which of
+    /// the two that is so.
+    fn take(&mut self, all: &[Rows]) -> (bool, bool) {
+        let own: usize = all.iter().map(|r| r.own).sum();
+        let no_own = own > self.own;
+        let left = all.iter().filter(|r| !no_own || r.own == 0);
+        let others: usize = left.map(|r| r.others).sum();
+        let no_others = others > self.others;
+        if !no_own {
+            self.own -= own;
+        }
+        if !no_others {
+            self.others -= others;
+        }
+        (no_own, no_others)
+    }
 }
 
 /// Whether `name` is what a POM says of itself and has a value for, by the
@@ -888,7 +940,9 @@ impl MavenSnapshot {
             configs: Vec::new(),
             config_at: HashMap::new(),
             applied: Vec::new(),
+            text: 0,
         };
+        let mut seen: HashSet<&str> = HashSet::new();
         for f in files {
             let Ok(text) = std::str::from_utf8(&f.bytes) else {
                 continue;
@@ -896,6 +950,9 @@ impl MavenSnapshot {
             if basename(&f.path) == "pom.xml" {
                 if let Some(p) = parse_pom(&f.path, &f.blob_oid, text, limits) {
                     s.poms.push(p);
+                    if seen.insert(&f.blob_oid) {
+                        s.text += f.bytes.len();
+                    }
                 }
             } else if wants(&f.path) && !s.configs.iter().any(|c| c.path == f.path) {
                 s.configs
@@ -1185,16 +1242,32 @@ impl<'a> MavenCorpus<'a> {
 
     /// Facts of every POM of snapshot `si`.
     pub fn resolve_snapshot(&self, si: usize) -> Vec<ModuleFacts> {
-        let Some(s) = self.snap(si) else {
-            return Vec::new();
+        self.modules_of(si).collect()
+    }
+
+    /// The same, one after the other: all of them can be more than the memory
+    /// holds. The managed facts are those there is room for ([`managed_rows`]).
+    pub fn modules_of(&self, si: usize) -> impl Iterator<Item = ModuleFacts> + '_ {
+        let (n, text) = self.snap(si).map_or((0, 0), |s| (s.poms.len(), s.text));
+        let rows = managed_rows(text, &self.limits);
+        let mut room = Room {
+            own: rows,
+            others: rows,
         };
-        (0..s.poms.len())
-            .filter_map(|pi| self.resolve_module((si, pi)))
-            .collect()
+        (0..n).filter_map(move |pi| self.resolve_within((si, pi), &mut room))
     }
 
     /// Facts of one POM.
     pub fn resolve_module(&self, r: PomRef) -> Option<ModuleFacts> {
+        let mut room = Room {
+            own: usize::MAX,
+            others: usize::MAX,
+        };
+        self.resolve_within(r, &mut room)
+    }
+
+    /// The same with the managed facts that there is `room` for.
+    fn resolve_within(&self, r: PomRef, room: &mut Room) -> Option<ModuleFacts> {
         let s = self.snap(r.0)?;
         let p = self.pom(r)?;
         let mut b = Builder {
@@ -1221,7 +1294,7 @@ impl<'a> MavenCorpus<'a> {
         });
         let none = (Vec::new(), Vec::new(), None);
         b.expand(0, r, None, none, 0, &mut Vec::new());
-        Some(b.facts())
+        Some(b.facts(room))
     }
 }
 
@@ -1301,7 +1374,8 @@ struct Unit {
 
 /// Managed (and plugin-managed) candidates by (namespace, name, management
 /// variant, condition).
-type ManagedCands = BTreeMap<(bool, String, String, Option<String>), (Scope, Vec<Candidate>)>;
+type ManagedCands = BTreeMap<ManagedKey, (Scope, Vec<Candidate>)>;
+type ManagedKey = (bool, String, String, Option<String>);
 
 /// An entry whose name is not known.
 struct Vague {
@@ -3021,26 +3095,28 @@ impl Builder<'_, '_> {
         } else {
             (value, kind)
         };
-        [Slot::Build, Slot::Declared]
-            .into_iter()
-            .map(|slot| Candidate {
-                slot,
-                rank,
-                tie,
-                value: value.clone(),
-                kind,
-                source: source.to_string(),
-                reason: reason.clone(),
-                hops: hops.clone(),
-                needs: needs.clone(),
-                unless: Vec::new(),
-                scope: None,
-            })
-            .collect()
+        let build = Candidate {
+            slot: Slot::Build,
+            rank,
+            tie,
+            value,
+            kind,
+            source: source.to_string(),
+            reason,
+            hops,
+            needs,
+            unless: Vec::new(),
+            scope: None,
+        };
+        let declared = Candidate {
+            slot: Slot::Declared,
+            ..build.clone()
+        };
+        vec![build, declared]
     }
 
     /// Build every fact from the sources and units.
-    fn facts(mut self) -> ModuleFacts {
+    fn facts(mut self, room: &mut Room) -> ModuleFacts {
         let snap = self.c.snap(self.module.0).map_or_else(
             || SnapshotId {
                 repo_id: String::new(),
@@ -3634,7 +3710,9 @@ impl Builder<'_, '_> {
         // `managed_cap` on what owned it.
         let mut n_managed = 0usize;
         let mut per_owner: HashMap<Option<(u32, u32)>, usize> = HashMap::new();
-        for ((plugin, name, variant, cond), (_, cands)) in &managed {
+        let mut kept: Vec<(&ManagedKey, &Vec<Candidate>)> = Vec::new();
+        for (key, (_, cands)) in &managed {
+            let (plugin, ..) = key;
             if *plugin {
                 continue;
             }
@@ -3661,6 +3739,30 @@ impl Builder<'_, '_> {
             }
             for o in open {
                 *per_owner.entry(o).or_insert(0) += 1;
+            }
+            kept.push((key, cands));
+        }
+        // Counted before they are made: most of the work for a module that has no
+        // room is to make them.
+        let rows: Vec<Rows> = kept
+            .iter()
+            .map(|((_, name, variant, cond), cands)| {
+                let base = cond.is_some().then(|| {
+                    let key = (false, name.clone(), variant.clone(), None);
+                    managed.get(&key).map(|(_, base)| base)
+                });
+                self.rows_of(cands.iter().chain(base.flatten().into_iter().flatten()))
+            })
+            .collect();
+        let (no_own, no_others) = room.take(&rows);
+        for (is_so, reason) in [(no_own, "managed_cap"), (no_others, "corpus_cap")] {
+            if is_so {
+                self.reasons.insert(reason.into());
+            }
+        }
+        for (((_, name, variant, cond), cands), rows) in kept.into_iter().zip(rows) {
+            if no_own && rows.own > 0 || no_others && rows.others > 0 {
+                continue;
             }
             let scope = self.fact_scope(cands);
             let mut cands = cands.clone();
@@ -3709,6 +3811,22 @@ impl Builder<'_, '_> {
             return Some((c.rank, c.tie));
         }
         self.sources.get(c.rank as usize).and_then(|s| s.under)
+    }
+
+    /// The rows of a managed fact with these candidates.
+    fn rows_of<'c>(&self, cands: impl Iterator<Item = &'c Candidate>) -> Rows {
+        let mut rows = Rows { own: 0, others: 0 };
+        for c in cands {
+            match self.owner_of(c) {
+                None => rows.own += 1 + c.hops.len(),
+                Some(_) => rows.others += 1 + c.hops.len(),
+            }
+        }
+        match rows.own {
+            0 => rows.others += 1,
+            _ => rows.own += 1,
+        }
+        rows
     }
 
     fn note_managed_cap(&mut self, owner: Option<(u32, u32)>) {

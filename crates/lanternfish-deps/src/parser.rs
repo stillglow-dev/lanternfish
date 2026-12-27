@@ -312,6 +312,12 @@ pub struct Limits {
     /// snapshot. Many of them can share a file, and a short text can stand
     /// for a long one. What is left out is noted.
     pub max_steps: usize,
+    /// Most rows that the facts of what the POMs of one snapshot manage may
+    /// have in the graph. Each module has all that its parents manage, so a
+    /// short text can make very many. What is left out is a module reason, and
+    /// a snapshot with little text has less, see
+    /// [`crate::facts::maven::managed_rows`].
+    pub max_managed_rows: usize,
 }
 
 impl Limits {
@@ -326,6 +332,7 @@ impl Limits {
         max_nesting: 64,
         max_indirection: 16,
         max_steps: 100_000_000,
+        max_managed_rows: 24_000_000,
     };
 
     /// The size cap for `kind`.

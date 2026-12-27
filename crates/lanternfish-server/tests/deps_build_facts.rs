@@ -1309,3 +1309,38 @@ fn not_computed_for_every_caller(make: fn(&Side, &str) -> Side, name: &str, comp
         assert!(!got.contains("build_facts_not_computed"), "{tool} {got}");
     }
 }
+
+/// A module whose managed facts are not all in the graph is told in `skipped[]`, also
+/// for a package without a row, and not when another module is asked for.
+#[test]
+fn managed_facts_that_are_left_out_make_the_answer_incomplete() {
+    let f = fixture();
+    let cut = changed(
+        f.full(),
+        "cut.db",
+        "UPDATE bf_module SET reasons = '[\"managed_cap\"]'
+          WHERE manifest_path = 'pom.xml' AND snapshot_id IN
+                (SELECT id FROM snapshot WHERE repo_id = 'm/app4')",
+    );
+    let (whole, cut) = (open_core(f.full()), open_core(&cut));
+    let entries = |core: &Core, repo: &str, more: Value| {
+        let mut args = json!({"repo": repo, "coordinate": "maven:org.ex:not-there"});
+        let more = more.as_object().cloned().unwrap_or_default();
+        args.as_object_mut().unwrap().extend(more);
+        let got = answer(core, &Principal::user("root"), "lf_deps_build_facts", &args);
+        assert_eq!(got["ok"]["results"]["total"], json!(0), "{got}");
+        let skipped = got["ok"]["skipped"].as_array().unwrap().clone();
+        let hint = |s: &Value| {
+            let hint = s["suggested"]["hint"].as_str();
+            hint.is_some_and(|h| h.contains("managed_cap"))
+        };
+        let n = skipped.iter().filter(|s| hint(s)).count();
+        assert!(n == 0 || got["ok"]["complete"] == json!(false), "{got}");
+        n
+    };
+    assert_eq!(entries(&whole, "m/app4", json!({})), 0);
+    assert_eq!(entries(&cut, "m/app4", json!({})), 1);
+    assert_eq!(entries(&cut, "m/app4", json!({"module": "pom.xml"})), 1);
+    assert_eq!(entries(&cut, "m/app4", json!({"module": "other"})), 0);
+    assert_eq!(entries(&cut, "m/app1", json!({})), 0);
+}

@@ -18,6 +18,7 @@ use crate::Corpus;
 use crate::facts::locks::{LockCaps, finish_occurrences};
 use crate::facts::store::{LockSink, LockStore, drop_unused_locks, write_locks};
 use crate::model::Resolution;
+use crate::parser::Limits;
 use crate::resolve::{Resolved, Via};
 
 /// Schema version, stored in `meta`. 2: `module.cite_path`. 3:
@@ -377,7 +378,8 @@ impl GraphWriter {
         meta: &[(&str, String)],
         pins: Option<&crate::facts::pins::Pins>,
     ) -> Result<()> {
-        write_rows(&self.conn, &mut self.locks, corpus, resolved, meta)?;
+        let limits = &Limits::DEFAULT;
+        write_rows(&self.conn, &mut self.locks, corpus, resolved, meta, limits)?;
         self.conn.execute_batch("COMMIT; ANALYZE;")?;
         if let Some(p) = pins {
             crate::facts::pins::write(&self.conn, p).context("write submodule pins")?;
@@ -394,9 +396,21 @@ pub fn write_conn(
     resolved: &Resolved,
     meta: &[(&str, String)],
 ) -> Result<()> {
+    write_conn_within(conn, corpus, resolved, meta, &Limits::DEFAULT)
+}
+
+/// [`write_conn`] with other limits for the build facts.
+pub fn write_conn_within(
+    conn: &mut Connection,
+    corpus: &Corpus,
+    resolved: &Resolved,
+    meta: &[(&str, String)],
+    limits: &Limits,
+) -> Result<()> {
     create_schema(conn)?;
     let tx = conn.transaction()?;
-    write_rows(&tx, &mut LockStore::default(), corpus, resolved, meta)?;
+    let locks = &mut LockStore::default();
+    write_rows(&tx, locks, corpus, resolved, meta, limits)?;
     tx.commit()?;
     conn.execute_batch("ANALYZE;")?;
     Ok(())
@@ -417,6 +431,7 @@ fn write_rows(
     corpus: &Corpus,
     resolved: &Resolved,
     meta: &[(&str, String)],
+    limits: &Limits,
 ) -> Result<()> {
     {
         let mut ins_meta = tx.prepare("INSERT INTO meta(key, value) VALUES (?1, ?2)")?;
@@ -716,7 +731,7 @@ fn write_rows(
             }
         }
         // Build facts (design build-facts §5, §7 phase 2).
-        crate::facts::store::write_corpus(tx, corpus, &snap_ids, &module_ids, &dep_ids)
+        crate::facts::store::write_corpus(tx, corpus, &snap_ids, &module_ids, &dep_ids, limits)
             .context("write build facts")?;
         let mut sink = LockSink::new(tx, locks);
         for ((s, sid), ids) in corpus.snapshots.iter().zip(&snap_ids).zip(&module_ids) {

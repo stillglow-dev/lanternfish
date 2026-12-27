@@ -972,6 +972,7 @@ pub fn write_corpus(
     snap_ids: &[i64],
     module_ids: &[Vec<i64>],
     dep_ids: &DepIds,
+    limits: &crate::parser::Limits,
 ) -> Result<BfStats> {
     let inputs: Vec<super::FactsInput> = corpus
         .snapshots
@@ -982,7 +983,6 @@ pub fn write_corpus(
             f
         })
         .collect();
-    let all = super::resolve_corpus(&inputs, &crate::parser::Limits::DEFAULT);
     let mut stats = BfStats::default();
     // Lockfile ecosystems (design §2.3-§2.7): per snapshot, joined to the
     // graph's module rows by position.
@@ -1002,33 +1002,30 @@ pub fn write_corpus(
             stats.facts += mf.facts.len() as u64;
         }
     }
-    for (si, mods) in all.iter().enumerate() {
+    super::each_module(&inputs, limits, |si, mf| {
         let (Some(s), Some(&sid), Some(ids)) = (
             corpus.snapshots.get(si),
             snap_ids.get(si),
             module_ids.get(si),
         ) else {
-            continue;
+            return Ok(());
         };
-        for mf in mods {
-            let mid = s
-                .output
-                .modules
-                .iter()
-                .position(|m| {
-                    m.ecosystem == Ecosystem::Maven && m.manifest_path == mf.manifest_path
-                })
-                .and_then(|i| ids.get(i).copied());
-            let Some(mid) = mid else {
-                stats.unmatched += 1;
-                continue;
-            };
-            let dep = |f: &Fact| row_of(dep_ids, mid, f);
-            write_module(conn, sid, mid, mf, &dep)?;
-            stats.modules += 1;
-            stats.facts += mf.facts.len() as u64;
-        }
-    }
+        let mid = s
+            .output
+            .modules
+            .iter()
+            .position(|m| m.ecosystem == Ecosystem::Maven && m.manifest_path == mf.manifest_path)
+            .and_then(|i| ids.get(i).copied());
+        let Some(mid) = mid else {
+            stats.unmatched += 1;
+            return Ok(());
+        };
+        let dep = |f: &Fact| row_of(dep_ids, mid, f);
+        write_module(conn, sid, mid, &mf, &dep)?;
+        stats.modules += 1;
+        stats.facts += mf.facts.len() as u64;
+        Ok::<(), anyhow::Error>(())
+    })?;
     Ok(stats)
 }
 

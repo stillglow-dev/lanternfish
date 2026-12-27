@@ -1866,6 +1866,10 @@ pub(crate) fn graph(
             })?;
             incomplete |= !short.is_empty();
             skipped.extend(short);
+            if !out.capped_at.is_empty() {
+                incomplete = true;
+                skipped.extend(capped_skips(&out.capped_at));
+            }
             let t = out.truncated;
             (to_value(&out)?, t, false, &["results", "pins"], owned)
         }

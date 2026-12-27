@@ -321,6 +321,8 @@ use crate::version::{Scheme, Version};
 /// 80: a publication whose call has no closing bracket gets nothing from the start of
 /// the script. And where requirements files include each other in a circle, there is
 /// no note of a chain that is too deep for a file that was read on a shorter way.
+/// And what the parents of a Maven build manage is stored for its modules up to a
+/// number of rows for the snapshot; a module without it says `managed_cap`.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
 pub const RESOLVER_VERSION: &str = "80";
@@ -1494,17 +1496,37 @@ pub fn resolve_corpus(
     inputs: &[FactsInput],
     limits: &crate::parser::Limits,
 ) -> Vec<Vec<ModuleFacts>> {
+    let mut all: Vec<Vec<ModuleFacts>> = inputs.iter().map(|_| Vec::new()).collect();
+    let found = each_module(inputs, limits, |si, m| {
+        if let Some(of) = all.get_mut(si) {
+            of.push(m);
+        }
+        Ok::<(), std::convert::Infallible>(())
+    });
+    match found {
+        Ok(()) => all,
+        Err(never) => match never {},
+    }
+}
+
+/// [`resolve_corpus`] for one module after the other, each with the index of its
+/// snapshot: the facts of a whole corpus are never held at once.
+pub fn each_module<E>(
+    inputs: &[FactsInput],
+    limits: &crate::parser::Limits,
+    mut of: impl FnMut(usize, ModuleFacts) -> Result<(), E>,
+) -> Result<(), E> {
     let msnaps: Vec<maven::MavenSnapshot> = inputs.iter().map(|i| i.maven.clone()).collect();
     let mc = maven::MavenCorpus::new(&msnaps, limits);
-    inputs
-        .iter()
-        .enumerate()
-        .map(|(si, i)| {
-            let mut v = mc.resolve_snapshot(si);
-            v.extend(i.gradle.resolve(Some((&mc, si)), limits));
-            v
-        })
-        .collect()
+    for (si, i) in inputs.iter().enumerate() {
+        for m in mc.modules_of(si) {
+            of(si, m)?;
+        }
+        for m in i.gradle.resolve(Some((&mc, si)), limits) {
+            of(si, m)?;
+        }
+    }
+    Ok(())
 }
 
 /// [`select`] with every snapshot visible.

@@ -594,6 +594,11 @@ pub struct BuildFactsOut {
     /// `git-submodule:` one is asked for.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pins: Vec<EdgeOut>,
+    /// `(repo, ref, reason)` of every module asked for whose managed facts are
+    /// not all stored, also of one without any row in `results`, so the answer
+    /// is incomplete (for `skipped[]`).
+    #[serde(skip)]
+    pub capped_at: Vec<(String, String, String)>,
 }
 
 fn role_rank(r: &str) -> u8 {
@@ -660,6 +665,7 @@ pub fn build_facts(
         results: Vec::new(),
         module_reasons: Vec::new(),
         pins: Vec::new(),
+        capped_at: Vec::new(),
     };
     let module_ok = |manifest: &str, path: &str| {
         ff.module
@@ -817,6 +823,32 @@ pub fn build_facts(
         let reasons = visible_reasons(reasons, src.get(mid)?, vis);
         if !reasons.is_empty() {
             out.module_reasons.push(ModuleReasons { module, reasons });
+        }
+    }
+    if ff
+        .coordinate
+        .as_ref()
+        .is_none_or(|c| c.ecosystem == Ecosystem::Maven)
+    {
+        let mut st = conn.prepare(
+            "SELECT b.reasons, m.manifest_path, m.path, m.role
+               FROM bf_module b JOIN module m ON m.id = b.module_id
+              WHERE b.snapshot_id = ?1 AND b.reasons != '[]' ORDER BY b.module_id",
+        )?;
+        let mut rows = st.query(params![sid])?;
+        while let Some(r) = rows.next()? {
+            let text = |i| r.get::<_, String>(i);
+            let (manifest, mpath, mrole) = (text(1)?, text(2)?, text(3)?);
+            let every = ff.module.is_some() || ff.include_nonprimary;
+            if !module_ok(&manifest, &mpath) || !every && mrole != "primary" {
+                continue;
+            }
+            let reasons: Vec<String> = serde_json::from_str(&text(0)?).unwrap_or_default();
+            let cut = reasons
+                .into_iter()
+                .filter(|r| matches!(r.as_str(), "managed_cap" | "corpus_cap"));
+            let at = |r| (repo.to_string(), ref_name.to_string(), r);
+            out.capped_at.extend(cut.map(at));
         }
     }
     out.results = kept.into_iter().map(|(_, f)| f).collect();

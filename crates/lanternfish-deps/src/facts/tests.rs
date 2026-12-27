@@ -42,7 +42,11 @@ pub(super) type Spec<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>);
 
 /// The graph over these snapshots, as a build writes it.
 pub(super) fn graph(spec: &[Spec<'_>]) -> rusqlite::Connection {
-    let limits = Limits::DEFAULT;
+    graph_within(spec, Limits::DEFAULT)
+}
+
+/// The same with these limits.
+fn graph_within(spec: &[Spec<'_>], limits: Limits) -> rusqlite::Connection {
     let mut corpus = crate::Corpus::default();
     for (repo, rf, fs) in spec {
         let (snapshot, files) = (snap(repo, rf), files(fs));
@@ -93,8 +97,8 @@ pub(super) fn graph(spec: &[Spec<'_>]) -> rusqlite::Connection {
     }
     let resolved = crate::resolve::resolve(&mut corpus);
     let mut conn = rusqlite::Connection::open_in_memory().expect("memory");
-    crate::store::write_conn(&mut conn, &corpus, &resolved, &[("tier", "test".into())])
-        .expect("graph");
+    let meta = [("tier", "test".into())];
+    crate::store::write_conn_within(&mut conn, &corpus, &resolved, &meta, &limits).expect("graph");
     conn
 }
 
@@ -4703,4 +4707,215 @@ fn a_project_is_one_of_the_build_that_includes_it() {
     let all = g.resolve(None, &Limits::DEFAULT);
     let paths: Vec<&str> = all.iter().map(|m| m.manifest_path.as_str()).collect();
     assert_eq!(paths, ["b/build.gradle", "dep/x.gradle"]);
+}
+
+// ---------------------------------------------------- What a snapshot may hold
+
+/// `<dependency>` entries `m:<name>-0` and on, each with a version.
+fn entries(name: &str, n: usize) -> String {
+    let one = |i| {
+        format!(
+            "<dependency><groupId>m</groupId><artifactId>{name}-{i}</artifactId>\
+             <version>1.{i}</version></dependency>"
+        )
+    };
+    (0..n).map(one).collect()
+}
+
+/// Three parents in a chain that manage `n` packages each, and `modules` below the
+/// last one that use one of them.
+fn chained(modules: usize, n: usize) -> Vec<(String, String)> {
+    let pom = |name: String, parent: Option<usize>, rest: String| {
+        let parent = parent.map_or(String::new(), |p| {
+            format!(
+                "<parent><groupId>g</groupId><artifactId>p{p}</artifactId><version>1</version>\
+                 <relativePath>/p{p}/pom.xml</relativePath></parent>"
+            )
+        });
+        let text = format!(
+            "<project>{parent}<groupId>g</groupId><artifactId>{name}</artifactId>\
+             <version>1</version>{rest}</project>"
+        );
+        (format!("{name}/pom.xml"), text)
+    };
+    let parents = (0..3usize).map(|p| {
+        let all = managing(&entries(&format!("a{p}"), n));
+        let rest = format!("<packaging>pom</packaging>{all}");
+        pom(format!("p{p}"), p.checked_sub(1), rest)
+    });
+    let modules = (0..modules).map(|m| {
+        let i = m % n;
+        let rest = format!(
+            "<dependencies><dependency><groupId>m</groupId><artifactId>a0-{i}</artifactId>\
+             </dependency></dependencies>"
+        );
+        pom(format!("m{m}"), Some(2), rest)
+    });
+    parents.chain(modules).collect()
+}
+
+fn within(max_managed_rows: usize) -> Limits {
+    Limits {
+        max_managed_rows,
+        ..Limits::DEFAULT
+    }
+}
+
+fn borrowed(files: &[(String, String)]) -> Vec<(&str, &str)> {
+    let all = files.iter();
+    all.map(|(p, t)| (p.as_str(), t.as_str())).collect()
+}
+
+/// The rows of the managed facts, with their candidates and hops.
+fn managed_rows_in(conn: &rusqlite::Connection) -> usize {
+    let sql = "WITH f AS (SELECT id FROM bf_fact WHERE role = 'managed')
+               SELECT (SELECT count(*) FROM f)
+                    + (SELECT count(*) FROM bf_candidate WHERE fact_id IN f)
+                    + (SELECT count(*) FROM bf_hop WHERE fact_id IN f)";
+    let n: i64 = conn.query_row(sql, [], |r| r.get(0)).expect("count");
+    usize::try_from(n).expect("a count")
+}
+
+/// By module: its reasons, and its managed and direct facts with their versions.
+type Told = BTreeMap<String, (String, Vec<String>, Vec<String>)>;
+
+fn told(conn: &rusqlite::Connection, repo: &str) -> Told {
+    let sql = "SELECT b.manifest_path, b.reasons, f.role,
+                      f.name || '=' || group_concat(coalesce(c.value, c.reason))
+                 FROM bf_module b JOIN snapshot s ON s.id = b.snapshot_id
+                 JOIN bf_fact f ON f.module_id = b.module_id
+                 JOIN bf_candidate c ON c.fact_id = f.id
+                WHERE s.repo_id = ?1 GROUP BY f.id ORDER BY f.id";
+    let mut st = conn.prepare(sql).expect("sql");
+    let mut rows = st.query([repo]).expect("rows");
+    let mut out = Told::new();
+    while let Some(r) = rows.next().expect("row") {
+        let text = |i| r.get::<_, String>(i).expect("text");
+        let of = out.entry(text(0)).or_default();
+        of.0 = text(1);
+        match text(2).as_str() {
+            "managed" => of.1.push(text(3)),
+            _ => of.2.push(text(3)),
+        }
+    }
+    out
+}
+
+/// Each module has all that its parents manage, so a short text makes very many
+/// facts. A snapshot stores them up to a limit, and a module has all of them or a
+/// reason. What it declares keeps its version.
+#[test]
+fn what_parents_manage_is_stored_up_to_a_limit() {
+    const MOST: usize = 20_000;
+    let files = chained(60, 100);
+    let spec: Vec<Spec<'_>> = vec![("h/r", "refs/heads/main", borrowed(&files))];
+    let (all, cut) = (graph(&spec), graph_within(&spec, within(MOST)));
+    assert!(managed_rows_in(&all) > 5 * MOST, "the input is too small");
+    let rows = managed_rows_in(&cut);
+    assert!(rows <= MOST, "{rows} rows");
+    assert!(rows > MOST / 2, "{rows} rows");
+    let (all, cut) = (told(&all, "h/r"), told(&cut, "h/r"));
+    let below = cut.keys().filter(|m| m.starts_with('m')).count();
+    assert_eq!(below, 60, "each has what it declares");
+    let mut open = 0;
+    for (module, (reasons, managed, direct)) in &cut {
+        let whole = &all[module];
+        assert_eq!(whole.0, "[]", "{module}");
+        assert_eq!(direct, &whole.2, "{module}");
+        match managed.is_empty() {
+            true => assert_eq!(reasons, r#"["managed_cap"]"#, "{module}"),
+            false => assert_eq!((reasons, managed), (&whole.0, &whole.1), "{module}"),
+        }
+        open += usize::from(managed.is_empty());
+    }
+    assert!((1..60).contains(&open), "{open}");
+}
+
+fn asked(name: &str) -> crate::model::Coordinate {
+    crate::model::Coordinate {
+        ecosystem: Ecosystem::Maven,
+        name: name.into(),
+    }
+}
+
+/// What is left out is told, also where the package that is asked for has no row.
+#[test]
+fn a_module_without_its_managed_facts_is_told() {
+    use super::serve::{FactFilters, RvFilters, build_facts, resolved_versions};
+    let files = chained(6, 20);
+    let spec: Vec<Spec<'_>> = vec![("h/r", "refs/heads/main", borrowed(&files))];
+    let all = &crate::query::Visible::All;
+    let cut_in = |limits: Limits, module: Option<&str>| {
+        let conn = graph_within(&spec, limits);
+        let ff = FactFilters {
+            module: module.map(str::to_string),
+            coordinate: Some(asked("m:a1-19")),
+            scopes: Vec::new(),
+            include_lock_only: false,
+            include_nonprimary: false,
+            limit: 100,
+        };
+        let one = build_facts(&conn, "h/r", "refs/heads/main", &ff, all).expect("facts");
+        let rf = RvFilters {
+            range: None,
+            outside: true,
+            refs: None,
+            scopes: Vec::new(),
+            include_lock_only: true,
+            include_nonprimary: false,
+            by_repo: false,
+            limit: 100,
+        };
+        let versions = resolved_versions(&conn, &asked("m:a1-19"), &rf, all).expect("versions");
+        let reasons = one.capped_at.iter().map(|(_, _, r)| r.as_str());
+        assert!(reasons.clone().all(|r| r == "managed_cap"));
+        (one.total, reasons.count(), versions.capped_at.len())
+    };
+    // Six modules and the two parents that have the entry.
+    assert_eq!(cut_in(Limits::DEFAULT, None), (8, 0, 0));
+    assert_eq!(cut_in(within(0), None), (0, 9, 9));
+    assert_eq!(cut_in(within(0), Some("m3/pom.xml")), (0, 1, 9));
+}
+
+/// What another repository manages never takes the room of what the POMs of the
+/// snapshot manage themselves.
+#[test]
+fn a_bom_of_another_repository_leaves_the_room_of_the_own_facts() {
+    let import = "<dependency><groupId>g</groupId><artifactId>bom</artifactId>\
+                  <version>1</version><type>pom</type><scope>import</scope></dependency>";
+    let own = managing(&format!("{}{import}", entries("own", 5)));
+    let app = format!(
+        "<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>{own}\
+         <dependencies><dependency><groupId>m</groupId><artifactId>far-1</artifactId>\
+         </dependency></dependencies></project>"
+    );
+    let bom = format!(
+        "<project><groupId>g</groupId><artifactId>bom</artifactId><version>1</version>\
+         <packaging>pom</packaging>{}</project>",
+        managing(&entries("far", 200))
+    );
+    let app: Spec<'_> = ("h/app", "refs/heads/main", vec![("pom.xml", &app)]);
+    let bom: Spec<'_> = ("h/bom", "refs/heads/main", vec![("pom.xml", &bom)]);
+    let with = graph_within(&[app.clone(), bom], within(100));
+    let without = graph_within(&[app], within(100));
+    let (with, without) = (told(&with, "h/app"), told(&without, "h/app"));
+    let (with, without) = (&with["pom.xml"], &without["pom.xml"]);
+    assert_eq!(with.1, without.1);
+    assert_eq!(with.1.len(), 5);
+    assert_eq!((&with.0[..], &without.0[..]), (r#"["corpus_cap"]"#, "[]"));
+    // The version that a dependency has from there is known.
+    assert!(with.2[0].contains("m:far-1=") && with.2[0].contains("1.1"));
+}
+
+/// Little text has room for few rows, and no text for more than the limit.
+#[test]
+fn the_room_for_managed_facts_follows_the_text() {
+    use super::maven::managed_rows;
+    let rows = |bytes| managed_rows(bytes, &Limits::DEFAULT);
+    assert_eq!(rows(0), 6_000_000);
+    assert_eq!(rows(950_000), 6_650_000);
+    // The largest public build that was measured has 5.9 million, in 3.6 MB.
+    assert!(rows(3_647_205) >= 4 * 5_893_875);
+    assert_eq!(rows(usize::MAX), 24_000_000);
+    assert_eq!(managed_rows(950_000, &within(10)), 10);
 }

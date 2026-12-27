@@ -643,6 +643,7 @@ fn group_key(
         max_nesting,
         max_indirection,
         max_steps,
+        max_managed_rows,
     } = *limits;
     for n in [max_manifest_bytes, max_lockfile_bytes, max_snapshot_bytes] {
         k.0.update(&n.to_le_bytes());
@@ -652,6 +653,7 @@ fn group_key(
     k.number(max_nesting);
     k.number(max_indirection);
     k.number(max_steps);
+    k.number(max_managed_rows);
     k.text(&format!("{group:?}"));
     k.number(files.len());
     for f in files {
@@ -1587,6 +1589,7 @@ mod tests {
             key(true, &|l| l.max_nesting += 1),
             key(true, &|l| l.max_indirection += 1),
             key(true, &|l| l.max_steps += 1),
+            key(true, &|l| l.max_managed_rows += 1),
         ];
         for (i, a) in all.iter().enumerate() {
             assert!(!all[i + 1..].contains(a), "{i}");
