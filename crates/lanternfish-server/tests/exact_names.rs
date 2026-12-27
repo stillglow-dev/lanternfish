@@ -35,7 +35,7 @@ const REPO: &str = "h/odd";
 const USER: &str = "h/user";
 /// The default branch. A ref name holds no blank, no `:` and no control
 /// character.
-const MAIN: &str = "refs/heads/m\u{2028}ai\u{200d}n\u{202e}";
+const MAIN: &str = "refs/heads/m\u{2028}a\u{feff}i\u{200d}n\u{202e}";
 
 /// Characters that show nothing and stay as they are.
 const UNSEEN: [char; 7] = [
@@ -115,6 +115,8 @@ fn by_hand() -> Names {
         "h/zz@main:c",
         " \u{2063}d",
         "ordinary",
+        // After it by the bytes of the path, before it in a tree of git.
+        "ordinary-b",
         "\u{646}\u{645}\u{200c}\u{62e}",
     ];
     Names {
@@ -152,9 +154,9 @@ impl Names {
         sorted(self.dirs.iter().map(|d| format!("{d}/{file}")))
     }
 
-    /// A directory that a path argument can name.
-    fn askable(&self) -> &str {
-        let ok = |d: &&String| !d.contains(|c: char| c.is_control()) && d.contains(": ");
+    /// A directory with `unseen` in it that a path argument can name.
+    fn askable(&self, unseen: char) -> &str {
+        let ok = |d: &&String| !d.contains(|c: char| c.is_control()) && d.contains(unseen);
         self.dirs.iter().find(ok).unwrap()
     }
 
@@ -307,16 +309,12 @@ fn table(f: &Fixture) -> Vec<Row<'_>> {
     let all = |s: &str| vec![s.to_owned(); n.dirs.len()];
     let (go, npm) = (n.paths("f.go"), n.paths("package.json"));
     let both = sorted(go.iter().chain(&npm).cloned());
+    let branch = MAIN.strip_prefix("refs/heads/").unwrap();
     let cites = |repo: &str, paths: &[String], line: &str| {
-        sorted(
-            paths
-                .iter()
-                .map(|p| format!("{repo}@m\u{2028}ai\u{200d}n\u{202e}:{p}{line}")),
-        )
+        sorted(paths.iter().map(|p| format!("{repo}@{branch}:{p}{line}")))
     };
-    let file = format!("{}/f.go", n.askable());
-    let by_file = json!({"repo": REPO, "path": file});
-    let lines = json!({"repo": REPO, "path": file, "start_line": 1, "end_line": 3});
+    // What the calls that take a path or a module ask for.
+    let asked_dirs = ['\u{200d}', '\u{feff}'].map(|c| n.askable(c));
     let titles = || sorted([n.title.clone(), "first".into()]);
     let authors = || sorted([n.author.clone(), "t".into()]);
     let needle = |mode: &str| json!({"query": "needle", "mode": mode, "k": 10_000});
@@ -367,11 +365,14 @@ fn table(f: &Fixture) -> Vec<Row<'_>> {
         ],
         (0, vec!["results/*"]),
     );
-    let glob = [("results/*/path", both.clone())];
+    let glob = [
+        ("results/*/path", both.clone()),
+        ("results/*/ref", vec![MAIN.to_owned(); both.len()]),
+    ];
     row(
         m,
         "glob",
-        json!({"pattern": "**", "k": 10_000, "scope": {"repos": [REPO]}}),
+        json!({"pattern": "**", "k": 10_000, "scope": {"repos": [REPO]}, "refs": [MAIN]}),
         &glob,
         (0, vec!["results/*"]),
     );
@@ -391,13 +392,6 @@ fn table(f: &Fixture) -> Vec<Row<'_>> {
     );
     row(
         m,
-        "read_file",
-        by_file.clone(),
-        &[("results/path", one(&file)), refs("results/ref")],
-        (1, vec!["results/lines/*"]),
-    );
-    row(
-        m,
         "list_refs",
         json!({"repo": REPO}),
         &[refs("results/refs/*/name")],
@@ -410,7 +404,7 @@ fn table(f: &Fixture) -> Vec<Row<'_>> {
         &[("results/repos/*/default_ref", vec![MAIN.to_owned(); 2])],
         (0, vec!["results/repos/*"]),
     );
-    // Its concise text is JSON; the lines of that are not counted here.
+    // Its concise text is JSON, which `check` decodes.
     row(
         m,
         "explain_query",
@@ -423,18 +417,23 @@ fn table(f: &Fixture) -> Vec<Row<'_>> {
     );
     row(
         m,
-        "where_else",
-        json!({"target": {"file": by_file}}),
-        &[("results/occurrences/*/path", go.clone())],
-        (0, vec!["results/blob", "results/occurrences/*"]),
-    );
-    row(
-        m,
         "compare_revisions",
         json!({"repo": REPO, "base": f.base, "head": MAIN}),
         &[
             ("results/changes/*/path", both.clone()),
+            ("results/base/commit", one(&f.base)),
             refs("results/head/ref"),
+        ],
+        (1, vec!["results/changes/*"]),
+    );
+    row(
+        m,
+        "compare_revisions",
+        json!({"repo": REPO, "base": MAIN, "head": f.base}),
+        &[
+            refs("results/base/ref"),
+            ("results/base/commit", one(&f.tip)),
+            ("results/head/commit", one(&f.base)),
         ],
         (1, vec!["results/changes/*"]),
     );
@@ -452,18 +451,6 @@ fn table(f: &Fixture) -> Vec<Row<'_>> {
             (2, vec!["results/results/*"]),
         );
     }
-    row(
-        m,
-        "lf_nav_outline",
-        by_file.clone(),
-        &[
-            ("results/path", one(&file)),
-            refs("results/ref"),
-            ("results/symbols/*/name", one("needle")),
-        ],
-        (2, vec!["results/symbols/*"]),
-    );
-
     let commits = [
         ("results/commits/*/subject", titles()),
         ("results/commits/*/author/name", authors()),
@@ -471,37 +458,75 @@ fn table(f: &Fixture) -> Vec<Row<'_>> {
     ];
     row(
         m,
-        "file_history",
-        by_file.clone(),
-        &commits,
-        (1, vec!["results/commits/*"]),
-    );
-    row(
-        m,
-        "line_history",
-        lines,
-        &commits,
-        (1, vec!["results/commits/*"]),
-    );
-    row(
-        m,
         "list_commits",
         json!({"repo": REPO}),
         &commits,
         (1, vec!["results/commits/*"]),
     );
-    row(
-        m,
-        "blame",
-        by_file,
-        &[
-            ("results/path", one(&file)),
-            refs("results/ref"),
-            ("results/commits/*/subject", titles()),
-            ("results/commits/*/author/name", authors()),
-        ],
-        (1, vec!["results/lines/*"]),
-    );
+    for dir in asked_dirs {
+        let file = format!("{dir}/f.go");
+        let by_file = json!({"repo": REPO, "ref": MAIN, "path": file});
+        let mut lines = by_file.clone();
+        lines["start_line"] = json!(1);
+        lines["end_line"] = json!(3);
+        row(
+            m,
+            "read_file",
+            by_file.clone(),
+            &[("results/path", one(&file)), refs("results/ref")],
+            (1, vec!["results/lines/*"]),
+        );
+        row(
+            m,
+            "where_else",
+            json!({"target": {"file": by_file}, "refs": [MAIN]}),
+            &[
+                ("results/occurrences/*/path", go.clone()),
+                ("results/occurrences/*/ref", all(MAIN)),
+            ],
+            (0, vec!["results/blob", "results/occurrences/*"]),
+        );
+        row(
+            m,
+            "lf_nav_outline",
+            by_file.clone(),
+            &[
+                ("results/path", one(&file)),
+                refs("results/ref"),
+                ("results/symbols/*/name", one("needle")),
+            ],
+            (2, vec!["results/symbols/*"]),
+        );
+
+        let mut with_path = commits.to_vec();
+        with_path.push(("results/path", one(&file)));
+        row(
+            m,
+            "file_history",
+            by_file.clone(),
+            &with_path,
+            (1, vec!["results/commits/*"]),
+        );
+        row(
+            m,
+            "line_history",
+            lines,
+            &with_path,
+            (1, vec!["results/commits/*"]),
+        );
+        row(
+            m,
+            "blame",
+            by_file.clone(),
+            &[
+                ("results/path", one(&file)),
+                refs("results/ref"),
+                ("results/commits/*/subject", titles()),
+                ("results/commits/*/author/name", authors()),
+            ],
+            (1, vec!["results/lines/*"]),
+        );
+    }
     // The head, the author, the title between two empty lines.
     row(
         m,
@@ -551,12 +576,13 @@ fn table(f: &Fixture) -> Vec<Row<'_>> {
         );
         let resolved = [
             modules("results/results/*/module"),
+            ("results/results/*/ref", all(MAIN)),
             ("results/results/*/build/cite", made.clone()),
         ];
         row(
             core,
             "lf_deps_resolved_versions",
-            dep.clone(),
+            json!({"coordinate": "npm:dep", "refs": [MAIN]}),
             &resolved,
             lines(2),
         );
@@ -581,7 +607,7 @@ fn table(f: &Fixture) -> Vec<Row<'_>> {
         c,
         "lf_deps_dependencies",
         repo.clone(),
-        &[declared(&made)],
+        &[declared(&made), modules("results/results/*/module")],
         (1, vec![rows]),
     );
     row(
@@ -615,6 +641,23 @@ fn table(f: &Fixture) -> Vec<Row<'_>> {
         ],
         (1, vec![rows, rows]),
     );
+    for dir in asked_dirs {
+        let module = one(&format!("{dir}/package.json"));
+        row(
+            c,
+            "lf_deps_build_facts",
+            json!({"repo": REPO, "ref": MAIN, "module": module[0]}),
+            &[
+                refs("results/ref"),
+                ("results/results/*/module", module.clone()),
+                (
+                    "results/results/*/build/chain/*/cite",
+                    cites(REPO, &module, "#L1"),
+                ),
+            ],
+            (1, vec![rows, rows]),
+        );
+    }
     let first = &cites(REPO, &go, "#L3")[0];
     row(
         c,
@@ -652,6 +695,15 @@ fn facts(env: &Value) -> usize {
         + env["skipped"].as_array().unwrap().len()
 }
 
+/// Is `line` the directory `path`, each character as it is or as `U+XXXX`?
+fn shows(line: &str, path: &str) -> bool {
+    let rest = path.chars().try_fold(line, |line, c| {
+        line.strip_prefix(c)
+            .or_else(|| line.strip_prefix(&format!("U+{:04X}", c as u32)))
+    });
+    rest == Some("/")
+}
+
 /// Call `r` and check the structured content and both texts.
 fn check(r: &Row) {
     let what = format!("{} {}", r.tool, r.args);
@@ -677,15 +729,25 @@ fn check(r: &Row) {
     assert_eq!(shown, detailed.structured, "{what}: the detailed text");
     assert!(!detailed.text.contains("U+"), "{what}: the detailed text");
 
-    if r.tool == "explain_query" {
-        return;
-    }
+    let shown: Vec<&str> = text.split('\n').collect();
     let rows: usize = r.lines.1.iter().map(|place| at(&v, place).len()).sum();
-    assert_eq!(
-        text.split('\n').count(),
-        r.lines.0 + rows + facts(&v),
-        "{what}:\n{text}"
-    );
+    if r.tool == "explain_query" {
+        let json = shown[..shown.len() - facts(&v)].join("\n");
+        let json: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json, v["results"], "{what}: the concise text");
+    } else {
+        let lines = r.lines.0 + rows + facts(&v);
+        assert_eq!(shown.len(), lines, "{what}:\n{text}");
+    }
+    if r.tool == "list_tree" {
+        // By the bytes of the path; every entry here is a directory.
+        let paths = at(&v, "results/entries/*/path");
+        let paths: Vec<&str> = paths.iter().map(|p| p.as_str().unwrap()).collect();
+        assert!(paths.is_sorted(), "{what}: the order of {paths:?}");
+        for (line, path) in shown[1..].iter().zip(paths) {
+            assert!(shows(line, path), "{what}: {path:?} as {line:?}");
+        }
+    }
     let raw =
         |c: char| c.is_control() && !"\n\t".contains(c) || "\u{2028}\u{2029}\u{202e}".contains(c);
     assert!(!text.contains(raw), "{what}: a raw character in {text:?}");
@@ -732,10 +794,10 @@ fn random_dir(rng: &mut ChaCha8Rng) -> Option<String> {
     named.then_some(d)
 }
 
-/// `count` directories, one that can be asked for among them, and a title
+/// `count` directories, two that can be asked for among them, and a title
 /// and an author of the same parts.
 fn random_names(rng: &mut ChaCha8Rng, count: usize) -> Names {
-    let mut dirs = BTreeSet::from(["ask: me".to_owned()]);
+    let mut dirs = BTreeSet::from(["ask: \u{200d}me", "a\u{feff}sk: me"].map(String::from));
     while dirs.len() < count {
         dirs.extend(random_dir(rng));
     }

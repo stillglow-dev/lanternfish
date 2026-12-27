@@ -924,7 +924,7 @@ fn rows(v: &Value) -> &[Value] {
 }
 
 use crate::meta::starts::*;
-use crate::meta::{LOSSY_NOTE, Lines, leading_name};
+use crate::meta::{LOSSY_NOTE, Lines, leading_name, one_line_json};
 
 /// What a `cut_lines` note says.
 const LINE_CUT_NOTE: &str = "the line byte budget";
@@ -1221,7 +1221,12 @@ fn concise(tool: &str, env: &Value) -> String {
         crate::nav::OUTLINE => out.block(crate::nav_text::outline(r)),
         t if crate::history::TOOL_NAMES.contains(&t) => out.block(crate::history::concise(t, r)),
         t if t.starts_with("lf_nav_") => out.block(crate::nav_text::concise(t, r)),
-        _ => out.block(serde_json::to_string_pretty(r).unwrap_or_default()),
+        // JSON: its line ends stay, and it decodes to the same value.
+        _ => {
+            let json = serde_json::to_string_pretty(r).unwrap_or_default();
+            let lines: Vec<_> = json.split('\n').map(one_line_json).collect();
+            out.block(lines.join("\n"));
+        }
     }
     if out.is_empty()
         || (tool == "list_refs" && rows(&r["refs"]).is_empty())

@@ -530,10 +530,10 @@ pub(crate) fn one_line(s: &str) -> Cow<'_, str> {
     })
 }
 
-/// [`one_line`] for compact JSON a reader may send back: the same characters
-/// as `\uXXXX`, so the text decodes to exactly the same value. The
-/// serializer writes such a character only inside a string, and all of them
-/// are in the BMP.
+/// [`one_line`] for a line of JSON, which a reader may send back: the same
+/// characters as `\uXXXX`, so the text decodes to exactly the same value.
+/// The serializer writes such a character only inside a string, and all of
+/// them are in the BMP.
 pub(crate) fn one_line_json(s: &str) -> Cow<'_, str> {
     escape_with(s, |out, c| {
         let _ = write!(out, "\\u{c:04x}");
