@@ -396,3 +396,47 @@ fn each_build_uses_its_own_convention_script() {
         out.diagnostics
     );
 }
+
+/// What the convention script of another build declares is no row of a project that has
+/// one of the same name in its own build, whichever way that build has it.
+#[test]
+fn a_convention_script_of_another_build_declares_nothing_here() {
+    let conv = |name: &str| format!("dependencies {{ implementation 'g:{name}:1' }}\n");
+    let uses = "plugins { id 'java'\n id 'conv' }\n";
+    let of = |logic: [&str; 2], settings: &str| {
+        let files = [
+            ("settings.gradle", format!("{settings}\ninclude 'a'\n")),
+            ("a/build.gradle", uses.into()),
+            (logic[0], conv("own")),
+            ("z/settings.gradle", "include 'b'\n".into()),
+            ("z/b/build.gradle", uses.into()),
+            (logic[1], conv("other")),
+        ];
+        let files = files.map(|(p, t)| (p.to_string(), t));
+        let out = read(&files);
+        let mut all: Vec<String> = (out.dependencies.iter())
+            .filter(|d| d.coordinate.name.starts_with("g:"))
+            .map(|d| {
+                let at = &out.modules[d.module.0 as usize].path;
+                let maybe = if d.use_unknown { "?" } else { "" };
+                format!("{at} {}{maybe}", d.coordinate.name)
+            })
+            .collect();
+        all.sort();
+        all.join(", ")
+    };
+    let src = "src/main/groovy/conv.gradle";
+    let own = [format!("buildSrc/{src}"), format!("logic/{src}")];
+    let other = format!("z/buildSrc/{src}");
+    for (own, settings) in own.iter().zip(["", "includeBuild 'logic'"]) {
+        let has = of([own, &other], settings);
+        assert_eq!(has, "a g:own, z/b g:other", "{own}");
+    }
+    // No build has the one of the root: which one it is stays open.
+    let nowhere = format!("m/{src}");
+    let has = of([&nowhere, &other], "");
+    assert!(
+        !has.contains("a g:other,") && has.contains("z/b g:other"),
+        "{has}"
+    );
+}

@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::gradle::ProjectNames;
+use super::gradle::plugins::{self, Conventions};
 use super::gradle::{
     CatLib, Catalog, ESCAPED_DOLLAR, EXPANSION_BUDGET, EXPANSION_CAP, Kind, MAX_EXPANDED_LEN,
     NO_MATCH, NOT_CONFIGS, NameRule, ScriptKind, Tok, Val, Versioned, alias_key, call_args,
@@ -1869,7 +1870,7 @@ struct Gradle<'a> {
     limits: &'a crate::parser::Limits,
     scripts: Vec<Script<'a>>,
     settings: BTreeMap<String, usize>,
-    conventions: HashMap<String, usize>,
+    conventions: Conventions,
     /// Every script but those of settings, by its path.
     by_file: HashMap<String, usize>,
     /// Build root -> the projects whose scripts configure others, with those
@@ -2132,6 +2133,17 @@ fn in_snapshot(dir: &str, text: &str) -> Option<String> {
         return None;
     }
     join(dir, text)
+}
+
+impl plugins::Builds for Gradle<'_> {
+    fn root_at(&self, dir: &str) -> String {
+        self.build_root(dir)
+    }
+
+    fn included_by(&self, root: &str) -> &[String] {
+        self.settings_facts(root)
+            .map_or(&[][..], |f| &f.include_builds)
+    }
 }
 
 impl<'a> Gradle<'a> {
@@ -2966,15 +2978,18 @@ impl<'a> Gradle<'a> {
         given.iter().all(|cond| self.meets(q, cond) != Some(false))
     }
 
-    /// The convention plugins of the build that `by` may name, and whether it
-    /// names them for certain.
-    fn plugged(&self, p: &Project, by: &PluginName) -> (Vec<usize>, bool) {
-        let one = |id: &str| {
-            (
-                self.conventions.get(id).copied().into_iter().collect(),
-                true,
-            )
-        };
+    /// The convention plugin that `id` is in the script number `script`: that of
+    /// its own build, where that is known.
+    fn convention(&self, script: usize, id: &str) -> Option<usize> {
+        let dir = dirname(&self.scripts.get(script)?.file.path);
+        let near = self.conventions.near(dir, id, self);
+        near.unwrap_or_else(|()| self.conventions.last(id))
+    }
+
+    /// The convention plugins of the build that `by` in the script number `script`
+    /// may name, and whether it names them for certain.
+    fn plugged(&self, p: &Project, script: usize, by: &PluginName) -> (Vec<usize>, bool) {
+        let one = |id: &str| (self.convention(script, id).into_iter().collect(), true);
         match by {
             PluginName::Id(id) => one(id),
             PluginName::Alias(chain) => match &chain[..] {
@@ -2988,7 +3003,7 @@ impl<'a> Gradle<'a> {
                 _ => (Vec::new(), true),
             },
             PluginName::Unread => {
-                let mut all: Vec<usize> = self.conventions.values().copied().collect();
+                let mut all: Vec<usize> = self.conventions.scripts().collect();
                 all.sort_unstable();
                 (all, false)
             }
@@ -3064,7 +3079,7 @@ impl<'a> Gradle<'a> {
                 else {
                     continue;
                 };
-                let (found, known) = self.plugged(p, &a.by);
+                let (found, known) = self.plugged(p, s, &a.by);
                 let sometimes = sometimes || a.sometimes || !certain || !known;
                 next.extend(found.into_iter().map(|c| (c, sometimes)));
             }
@@ -3237,7 +3252,7 @@ impl<'a> Gradle<'a> {
                     let Some(certain) = covered else {
                         continue;
                     };
-                    let (found, known) = self.plugged(p, &a.by);
+                    let (found, known) = self.plugged(p, s, &a.by);
                     let sometimes = sometimes || a.sometimes || !certain || !known;
                     starts.extend(found.into_iter().map(|c| (c, sometimes)));
                 }
@@ -5076,7 +5091,7 @@ impl<'a> Gradle<'a> {
                 continue;
             };
             for id in &sc.facts.applied {
-                if let Some(&c) = self.conventions.get(id) {
+                if let Some(c) = self.convention(s, id) {
                     if seen.insert(c) {
                         out.push(c);
                         frontier.push((c, d + 1));
@@ -5104,7 +5119,7 @@ impl<'a> Gradle<'a> {
                     }
                 };
                 let (all, known) = if gets {
-                    self.plugged(p, &a.by)
+                    self.plugged(p, script, &a.by)
                 } else {
                     continue;
                 };
@@ -5230,7 +5245,7 @@ fn read<'a>(
         limits,
         scripts: Vec::new(),
         settings: BTreeMap::new(),
-        conventions: HashMap::new(),
+        conventions: Conventions::default(),
         by_file: HashMap::new(),
         crossers: HashMap::new(),
         contexts: Vec::new(),
@@ -5352,7 +5367,7 @@ fn read<'a>(
                     .strip_suffix(".gradle.kts")
                     .or_else(|| b.strip_suffix(".gradle"))
                     .unwrap_or(b);
-                g.conventions.insert(stem.to_string(), idx);
+                g.conventions.add(stem.to_string(), &f.path, idx);
             }
             ScriptKind::ScriptPlugin => {}
             ScriptKind::Build => build_scripts.push(idx),
@@ -5710,7 +5725,7 @@ impl<'a> Builds<'a> {
             .collect();
         let mut beside_left = MAX_BESIDE;
         let mut others_left = MAX_BESIDE;
-        let plugins: HashSet<usize> = g.conventions.values().copied().collect();
+        let plugins: HashSet<usize> = g.conventions.scripts().collect();
         // Whether no script is found that looks like that of one of the projects
         // which a block names. It is then for each that it can be.
         let lost: std::cell::RefCell<HashMap<*const Spread, bool>> = Default::default();

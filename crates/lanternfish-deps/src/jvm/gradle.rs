@@ -37,7 +37,7 @@ pub(in crate::jvm) mod known;
 mod layout;
 mod names;
 mod places;
-mod plugins;
+pub(in crate::jvm) mod plugins;
 mod pubs;
 pub(in crate::jvm) mod reaches;
 pub(in crate::jvm) mod rule;
