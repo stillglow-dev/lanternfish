@@ -123,6 +123,8 @@ pub(crate) struct Conditions {
     all: Vec<Condition>,
     /// How many parts each has, and whether it names an extra.
     sizes: Vec<(usize, bool)>,
+    /// The extras that each names with `==`, for the few that do.
+    named: HashMap<usize, Vec<String>>,
     known: HashMap<(String, String), usize>,
     /// The comparisons of the version of Python: of the full one, or not.
     ranges: Vec<(bool, Range)>,
@@ -184,6 +186,11 @@ impl Conditions {
         }
         let all = Condition::All(both);
         self.sizes.push((size(&all), names_extra(&all)));
+        let mut names = Vec::new();
+        extras_in(&all, &mut names);
+        if !names.is_empty() {
+            self.named.insert(self.all.len(), names);
+        }
         self.all.push(all);
         self.known.insert(key, self.all.len() - 1);
         self.all.len() - 1
@@ -247,6 +254,11 @@ impl Conditions {
         }
     }
 
+    /// The extras that the condition `at` names with `==`.
+    pub(crate) fn extras_of(&self, at: usize) -> &[String] {
+        self.named.get(&at).map_or(&[], Vec::as_slice)
+    }
+
     /// Whether a condition names this extra.
     pub(crate) fn has_extra(&self, name: &str) -> bool {
         self.extras.contains(name)
@@ -264,7 +276,13 @@ pub(crate) struct Extras<'t> {
     pub(crate) rest: Option<bool>,
     /// Each can be there or not, and what a marker says of it is met.
     pub(crate) either: bool,
+    /// The same where a marker has one extra at a time, as Poetry 1.4
+    /// reads it: for that nothing meets `extra == 'a' and extra == 'b'`.
+    pub(crate) one: bool,
 }
+
+/// Most extras of a marker that are each looked at alone.
+const MAX_ALONE: usize = 16;
 
 impl Extras<'_> {
     /// Nothing is known of any extra.
@@ -275,6 +293,7 @@ impl Extras<'_> {
             off: Rc::default(),
             rest: None,
             either: false,
+            one: false,
         }
     }
 
@@ -895,6 +914,12 @@ impl Envs {
         self.conditions.has_extra(name)
     }
 
+    /// Keep nothing of the conditions that were looked at: the extras have other
+    /// numbers in the next search.
+    pub(crate) fn forget(&mut self) {
+        self.met.clear();
+    }
+
     /// Whether the condition `at` is that of something without any.
     pub(crate) fn is_always(&self, at: usize) -> bool {
         matches!(&self.conditions.all[at], Condition::All(all) if all.is_empty())
@@ -903,6 +928,11 @@ impl Envs {
     /// Whether the condition `at` names an extra.
     pub(crate) fn names_extra(&self, at: usize) -> bool {
         self.conditions.sizes[at].1
+    }
+
+    /// The extras that the condition `at` names with `==`.
+    pub(crate) fn extras_of(&self, at: usize) -> &[String] {
+        self.conditions.extras_of(at)
     }
 
     /// The size of a set.
@@ -982,9 +1012,40 @@ impl Envs {
         if let Some(met) = self.met.get(&key) {
             return met.clone();
         }
-        let met = Rc::new(self.eval(&self.conditions.all[at], extras));
+        let met = match extras.one && self.names_extra(at) {
+            true => self.eval_alone(at, extras),
+            false => self.eval(&self.conditions.all[at], extras),
+        };
+        let met = Rc::new(met);
         self.met.insert(key, met.clone());
         met
+    }
+
+    /// The environments that meet the condition `at` with one extra, whichever.
+    fn eval_alone(&self, at: usize, extras: &Extras<'_>) -> Met {
+        let names = self.conditions.extras_of(at);
+        let condition = &self.conditions.all[at];
+        if names.len() > MAX_ALONE {
+            return self.eval(condition, extras);
+        }
+        let mut all = Met {
+            may: self.none(),
+            sure: self.none(),
+        };
+        // And one that it does not name.
+        for on in names.iter().map(|n| vec![n.as_str()]).chain([Vec::new()]) {
+            let alone = Extras {
+                on,
+                rest: Some(false),
+                either: false,
+                one: false,
+                ..extras.clone()
+            };
+            let met = self.eval(condition, &alone);
+            all.may = all.may.or(&met.may);
+            all.sure = all.sure.or(&met.sure);
+        }
+        all
     }
 
     /// The environments for which `has` says so, or does not know.
@@ -1044,6 +1105,15 @@ fn names_extra(c: &Condition) -> bool {
     }
 }
 
+/// The extras that it names with `==`, each once.
+fn extras_in(c: &Condition, all: &mut Vec<String>) {
+    match c {
+        Condition::All(of) | Condition::Any(of) => of.iter().for_each(|c| extras_in(c, all)),
+        Condition::Extra(true, name) if !all.contains(name) => all.push(name.clone()),
+        _ => {}
+    }
+}
+
 /// How many parts it has.
 fn size(c: &Condition) -> usize {
     match c {
@@ -1062,6 +1132,7 @@ mod tests {
         off: Rc::default(),
         rest: None,
         either: false,
+        one: false,
     };
 
     /// Whether some environment may meet all of `markers`, and some does.
@@ -1886,6 +1957,7 @@ mod tests {
             off: off.clone(),
             rest,
             either: false,
+            one: false,
         };
         let both = "extra == 'a' and extra == 'b'";
         for (marker, extras, want) in [

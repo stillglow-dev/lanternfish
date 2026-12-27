@@ -134,8 +134,12 @@ use crate::version::{Scheme, Version};
 /// was taken beside it. 75: where nothing names such a place the highest version
 /// is there, wherever it is from; each entry of a list with a place in it counts
 /// under its own marker; and a version that is open since the limit of steps was
-/// reached says so. 74 was taken beside it.
-pub const RESOLVER_VERSION: &str = "75";
+/// reached says so. 74 was taken beside it. 77: what may be there makes no other
+/// version of a `poetry.lock` certain; the table of Poetry narrows what `[project]`
+/// lists and asks for nothing beside it; places are compared as Poetry compares
+/// them; and what only a Poetry installs that chooses among several versions again
+/// has a row. 76 was taken beside it.
+pub const RESOLVER_VERSION: &str = "77";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

@@ -1454,7 +1454,6 @@
    "c 1.0 compile",
    "c 1.0 dev",
    "d 1.0 dev",
-   "d 1.0 optional",
    "d 1.0 runtime",
    "d 1.0 test",
    "e 1.0 dev",
