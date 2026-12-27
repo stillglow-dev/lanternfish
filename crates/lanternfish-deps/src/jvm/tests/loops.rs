@@ -947,13 +947,18 @@ fn what_is_long_is_read_in_time() {
                 ("build.gradle", root.as_str()),
                 ("a/build.gradle", ""),
             ];
-            let all = (0..3).map(|_| super::timed(&files).1);
-            all.min().unwrap_or_default().as_secs_f64()
+            super::timed(&files).1.as_secs_f64()
         };
-        let (half, whole) = (time(n / 4), time(n));
         // Four times as long, with room for a machine that does more; a square
-        // would be sixteen.
-        if whole > 9.0 * half + 0.05 {
+        // would be sixteen. What else the machine does only adds to a time, so
+        // the least of some counts.
+        let (mut half, mut whole) = (f64::MAX, f64::MAX);
+        let in_step = (0..12).any(|_| {
+            half = half.min(time(n / 4));
+            whole = whole.min(time(n));
+            whole <= 9.0 * half + 0.05
+        });
+        if !in_step {
             bad.push(format!(
                 "{name}: {half:.3} s, and four times as long {whole:.3} s"
             ));
@@ -1395,4 +1400,79 @@ fn a_pattern_that_is_not_read_leaves_the_folder_open() {
     ] {
         assert_eq!(rows(files, does, "project(':a')"), [want], "{files}");
     }
+}
+
+/// A project that a variable of a loop holds is the one of that text, and a
+/// condition on it counts. By Gradle 7.6, 8.14 and 9.2.
+#[test]
+fn a_condition_on_a_project_in_a_variable_of_a_loop_counts() {
+    let of = |rest: &str| format!("['a', 'b'].each {{ n -> def p = project(\":$n\")\n {rest} }}");
+    let groovy = [
+        ("if (p.name == 'a') return\n p.@D@", "b"),
+        ("if (p.name in ['a']) return\n p.@D@", "b"),
+        ("if (p.name.startsWith('a')) return\n p.@D@", "b"),
+        ("if (p.name.endsWith('b')) return\n p.@D@", "a"),
+        ("if (p.name.contains('b')) return\n p.@D@", "a"),
+        ("if (p.path == ':a') return\n p.@D@", "b"),
+        ("if (p.path in [':a']) return\n p.@D@", "b"),
+        ("if (p.name == 'z' || p.name == 'a') return\n p.@D@", "b"),
+        ("if (p.name != 'z' && p.name != 'a') p.@D@", "b"),
+        ("if (p == project(':a')) return\n p.@D@", "b"),
+        ("if (p != project(':a')) p.@D@", "b"),
+        ("if (p.is(project(':a'))) return\n p.@D@", "a? b?"),
+        ("if (p.name =~ /^a/) return\n p.@D@", "a? b?"),
+        ("afterEvaluate { if (p.name == 'a') return\n p.@D@ }", "b"),
+        ("configure(p) { if (p.name != 'a') { @D@ } }", "b"),
+        ("configure(p) { if (name == 'a') return\n @D@ }", "b"),
+        ("p.with { if (name == 'a') return\n p.@D@ }", "b"),
+        ("p.with { if (name == 'a') return\n @D@ }", "b"),
+        (
+            "p.with { if (name == 'a' && n == 'b') return\n p.@D@ }",
+            "a b",
+        ),
+        ("def q = p\n if (q.name == 'a') return\n p.@D@", "b"),
+        ("while (p.name != 'a') { p.@D@\n break }", "b"),
+        ("if (p.hasProperty('z')) return\n p.@D@", "a b"),
+        ("if (p != null) p.@D@", "a b"),
+        ("if (!p) return\n p.@D@", "a b"),
+        ("if (p.name == 'z') project(':c-bom').@D@", ""),
+        ("if (p.name == 'a') project(':c-bom').@D@", "c-bom"),
+    ];
+    let groovy: Vec<_> = groovy.iter().map(|(c, want)| (of(c), *want)).collect();
+    let groovy: Vec<_> = groovy.iter().map(|(c, want)| (c.as_str(), *want)).collect();
+    check(false, &groovy);
+    check(
+        false,
+        &[
+            // The body of a `do` is run first.
+            (
+                "subprojects { p -> do { p.@D@ } while (p.name == 'a') }",
+                "a b c-bom",
+            ),
+            (
+                "subprojects { p -> do { z() } while (p.name == 'a')\n p.@D@ }",
+                "a b c-bom",
+            ),
+            // One that may not be there.
+            ("def p = findProject(':zz')\nif (p) p.@D@", "root?"),
+            ("def p = findProject(':zz')\nif (!p) return\np.@D@", "root?"),
+        ],
+    );
+    check(
+        true,
+        &[
+            (
+                "listOf(\"a\", \"b\").forEach { n -> val p = project(\":$n\")\n if (p.name == \"a\") return@forEach\n p.@D@ }",
+                "b",
+            ),
+            (
+                "for (n in listOf(\"a\", \"b\")) { val p = project(\":$n\")\n if (p == project(\":a\")) continue\n p.@D@ }",
+                "b",
+            ),
+            (
+                "listOf(\"a\", \"b\").forEach { n -> project(\":$n\").also { if (it.name != \"a\") it.@D@ } }",
+                "b",
+            ),
+        ],
+    );
 }

@@ -1535,7 +1535,11 @@ impl<'t> Reader<'t> {
                 || self.of_projects.contains(t.text.as_str())
             {
                 own.cloned()
-            } else if !is(k + 1, '.') && !is(k + 1, '(') && self.is_one(&t.text, own) {
+            } else if !is(k + 1, '.')
+                && !is(k + 1, '(')
+                && !is_if_there(toks, k)
+                && self.is_one(&t.text, own)
+            {
                 // It is compared, or handed on.
                 named()
             } else {
@@ -1824,7 +1828,13 @@ impl<'t> Reader<'t> {
         let parameter = |b: &Meaning| {
             b.named.iter().any(|(n, _)| n == name) || (name == "it" && b.it.is_some())
         };
-        self.meanings().any(parameter) && self.project_named(name).is_some()
+        if self.meanings().any(parameter) {
+            return self.project_named(name).is_some();
+        }
+        // `def p = project(":$n")`
+        let of = (self.is_variable(name)).then(|| self.project_named(name));
+        let spread = of.flatten().and_then(|place| place.spread);
+        spread.is_some_and(|spread| spread.turn.is_some() || spread.by.is_some())
     }
 
     /// The paths of the projects that `toks` names, which are tokens of the
@@ -3479,6 +3489,23 @@ fn at_paths(place: &Place, paths: &[String], by: By) -> Thing {
         }
         _ => Thing::Project(Place::any()),
     }
+}
+
+/// Whether the name at `k` is only asked if it is anything: `p`, `!p` and
+/// `p != null`.
+fn is_if_there(toks: &[Tok], k: usize) -> bool {
+    let is = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
+    let ends = |k: usize| k >= toks.len() || ['&', '|', ')'].iter().any(|c| is(k, *c));
+    let mut from = k;
+    while from > 0 && is(from - 1, '!') {
+        from -= 1;
+    }
+    let starts = from == 0 || ['&', '|', '('].iter().any(|c| is(from - 1, *c));
+    let compares = (is(k + 1, '=') || is(k + 1, '!')) && is(k + 2, '=');
+    let null = compares && toks.get(k + 3).is_some_and(|t| t.is_id("null"));
+    // `f(p)` is asked for something else.
+    let handed = from > 1 && is(from - 1, '(') && toks[from - 2].kind == Kind::Ident;
+    starts && !handed && ends(if null { k + 4 } else { k + 1 })
 }
 
 /// Those right below it.
