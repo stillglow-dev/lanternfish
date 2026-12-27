@@ -383,6 +383,168 @@ const APP7: &str = r#"<project>
 </project>
 "#;
 
+/// POMs that list what only the module has a version for.
+const GRAND: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ex</groupId>
+  <artifactId>grand</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencies>
+    <dependency><groupId>org.up</groupId><artifactId>l1</artifactId><scope>runtime</scope></dependency>
+    <dependency><groupId>org.up</groupId><artifactId>l2</artifactId></dependency>
+  </dependencies>
+  <build>
+    <plugins>
+      <plugin><groupId>org.up</groupId><artifactId>l3</artifactId></plugin>
+    </plugins>
+  </build>
+</project>
+"#;
+
+/// Lists one more, below `grand`.
+const UPPER: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.ex</groupId>
+    <artifactId>grand</artifactId>
+    <version>1.0</version>
+    <relativePath/>
+  </parent>
+  <groupId>org.ex</groupId>
+  <artifactId>upper</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencies>
+    <dependency><groupId>org.up</groupId><artifactId>l4</artifactId></dependency>
+  </dependencies>
+</project>
+"#;
+
+/// As `UPPER`, and bob sees it.
+const MIDDLE: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.ex</groupId>
+    <artifactId>grand</artifactId>
+    <version>1.0</version>
+    <relativePath/>
+  </parent>
+  <groupId>org.ex</groupId>
+  <artifactId>middle</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencies>
+    <dependency><groupId>org.up</groupId><artifactId>l5</artifactId></dependency>
+  </dependencies>
+</project>
+"#;
+
+/// Has a version for all that the parents list.
+const APP8: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.ex</groupId>
+    <artifactId>upper</artifactId>
+    <version>1.0</version>
+    <relativePath/>
+  </parent>
+  <groupId>org.ex</groupId>
+  <artifactId>app8</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency><groupId>org.up</groupId><artifactId>l1</artifactId><version>8.8.81</version></dependency>
+      <dependency><groupId>org.up</groupId><artifactId>l2</artifactId><version>8.8.82</version></dependency>
+      <dependency><groupId>org.up</groupId><artifactId>l4</artifactId><version>8.8.84</version></dependency>
+      <dependency><groupId>org.up</groupId><artifactId>l5</artifactId><version>8.8.85</version></dependency>
+    </dependencies>
+  </dependencyManagement>
+  <build>
+    <pluginManagement>
+      <plugins>
+        <plugin><groupId>org.up</groupId><artifactId>l3</artifactId><version>8.8.83</version></plugin>
+      </plugins>
+    </pluginManagement>
+  </build>
+</project>
+"#;
+
+/// As `APP8`, with a parent that bob sees.
+const APP9: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.ex</groupId>
+    <artifactId>middle</artifactId>
+    <version>1.0</version>
+    <relativePath/>
+  </parent>
+  <groupId>org.ex</groupId>
+  <artifactId>app9</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency><groupId>org.up</groupId><artifactId>l1</artifactId><version>8.8.81</version></dependency>
+      <dependency><groupId>org.up</groupId><artifactId>l2</artifactId><version>8.8.82</version></dependency>
+      <dependency><groupId>org.up</groupId><artifactId>l4</artifactId><version>8.8.84</version></dependency>
+      <dependency><groupId>org.up</groupId><artifactId>l5</artifactId><version>8.8.85</version></dependency>
+    </dependencies>
+  </dependencyManagement>
+  <build>
+    <pluginManagement>
+      <plugins>
+        <plugin><groupId>org.up</groupId><artifactId>l3</artifactId><version>8.8.83</version></plugin>
+      </plugins>
+    </pluginManagement>
+  </build>
+</project>
+"#;
+
+/// Its parent is known nowhere, and its own BOM has a parent that bob does not
+/// see: the scopes are those that the BOM's entries say.
+const APP10: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.ex</groupId>
+    <artifactId>gone</artifactId>
+    <version>1.0</version>
+    <relativePath/>
+  </parent>
+  <groupId>org.ex</groupId>
+  <artifactId>app10</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <modules><module>own</module></modules>
+  <dependencyManagement>
+    <dependencies>
+      <dependency><groupId>org.ex</groupId><artifactId>own-bom</artifactId><version>1.0</version><type>pom</type><scope>import</scope></dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+const APP10_BOM: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.ex</groupId>
+    <artifactId>grand</artifactId>
+    <version>1.0</version>
+    <relativePath/>
+  </parent>
+  <groupId>org.ex</groupId>
+  <artifactId>own-bom</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency><groupId>org.own</groupId><artifactId>e1</artifactId><version>${e.version}</version><scope>runtime</scope></dependency>
+      <dependency><groupId>org.own</groupId><artifactId>e2</artifactId><version>1.0</version><scope>runtime</scope></dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+
 const GAPP: &str = r#"plugins {
     id 'java-library'
 }
@@ -410,6 +572,301 @@ const KBOM: &str = r#"<project>
     </dependencies>
   </dependencyManagement>
 </project>
+"#;
+
+const GBOM: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ex</groupId>
+  <artifactId>gbom</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.gx</groupId>
+        <artifactId>listed</artifactId>
+        <version>3.3.73</version>
+      </dependency>
+      <dependency>
+        <groupId>org.gy</groupId>
+        <artifactId>locked</artifactId>
+        <version>3.3.74</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+
+/// A rule for a group that only the platform has a name of.
+const GRULE: &str = r#"plugins {
+    id 'java-library'
+}
+
+dependencies {
+    implementation platform('org.ex:gbom:1.0')
+}
+
+configurations.all {
+    resolutionStrategy.eachDependency { details ->
+        if (details.requested.group == 'org.gx') {
+            details.useVersion('3.4.0')
+        }
+    }
+}
+"#;
+
+/// A dependency without a version that the platform lists too, and its lock.
+const GLOCK: &str = r#"plugins {
+    id 'java-library'
+}
+
+dependencyLocking {
+    lockAllConfigurations()
+}
+
+dependencies {
+    implementation platform('org.ex:gbom:1.0')
+    implementation 'org.gy:locked'
+}
+"#;
+const GLOCK_LOCK: &str = "# lock\norg.gy:locked:3.3.70=compileClasspath,runtimeClasspath\nempty=\n";
+
+/// Used by the three below, which publish `one`, `two` and `three`.
+const LN_LIB: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>lib</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+</project>
+"#;
+/// The module that uses `lib` publishes `one`.
+const LN_ONE: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>one</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencies>
+    <dependency><groupId>org.ln</groupId><artifactId>lib</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+"#;
+const LN_ROOT2: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>root2</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <modules>
+    <module>core</module>
+    <module>api</module>
+  </modules>
+</project>
+"#;
+const LN_CORE2: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>core2</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencies>
+    <dependency><groupId>org.ln</groupId><artifactId>lib</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+"#;
+/// Publishes `two` and uses the module that uses `lib`.
+const LN_TWO: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>two</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencies>
+    <dependency><groupId>org.ln</groupId><artifactId>core2</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+"#;
+const LN_ROOT3: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>root3</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <modules>
+    <module>core</module>
+    <module>api</module>
+  </modules>
+</project>
+"#;
+const LN_CORE3: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>core3</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencies>
+    <dependency><groupId>org.ln</groupId><artifactId>lib</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+"#;
+/// Publishes `three` and uses nothing.
+const LN_THREE: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>three</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+</project>
+"#;
+const LN_USER1: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>user1</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencies>
+    <dependency><groupId>org.ln</groupId><artifactId>one</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+"#;
+const LN_USER2: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>user2</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencies>
+    <dependency><groupId>org.ln</groupId><artifactId>two</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+"#;
+const LN_USER3: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>user3</artifactId>
+  <version>1.0</version>
+  <packaging>jar</packaging>
+  <dependencies>
+    <dependency><groupId>org.ln</groupId><artifactId>three</artifactId><version>1.0</version></dependency>
+  </dependencies>
+</project>
+"#;
+/// Another repository that publishes the same three.
+const LN_FORKS: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>forks</artifactId>
+  <version>6.6.61</version>
+  <packaging>pom</packaging>
+  <modules>
+    <module>one</module>
+    <module>two</module>
+    <module>three</module>
+  </modules>
+</project>
+"#;
+const LN_FORK1: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>one</artifactId>
+  <version>6.6.61</version>
+  <packaging>jar</packaging>
+</project>
+"#;
+const LN_FORK2: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>two</artifactId>
+  <version>6.6.61</version>
+  <packaging>jar</packaging>
+</project>
+"#;
+const LN_FORK3: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ln</groupId>
+  <artifactId>three</artifactId>
+  <version>6.6.61</version>
+  <packaging>jar</packaging>
+</project>
+"#;
+
+/// A crate and a package that two repositories publish.
+const GL_CARGO: &str = r#"[package]
+name = "gl"
+version = "1.0.0"
+edition = "2024"
+"#;
+const GL_NPM: &str = r#"{
+  "name": "gn",
+  "version": "1.0.0"
+}
+"#;
+const GL_SRC_CARGO: &str = r#"[package]
+name = "gl"
+version = "5.5.51"
+edition = "2024"
+"#;
+const GL_SRC_NPM: &str = r#"{
+  "name": "gn",
+  "version": "5.5.51"
+}
+"#;
+/// Takes both from one of the two, by its URL.
+const GL_GIT_CARGO: &str = r#"[package]
+name = "gluser"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gl = { git = "https://h.invalid/m_gl-src.git" }
+"#;
+const GL_GIT_NPM: &str = r#"{
+  "name": "gnuser",
+  "version": "0.1.0",
+  "dependencies": { "gn": "git+https://h.invalid/m_gl-src.git" }
+}
+"#;
+/// Takes both by name.
+const GL_REG_CARGO: &str = r#"[package]
+name = "glreg"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gl = "1.0"
+"#;
+const GL_REG_NPM: &str = r#"{
+  "name": "gnreg",
+  "version": "0.1.0",
+  "dependencies": { "gn": "^1.0.0" }
+}
+"#;
+
+/// Names its own repository by URL, for what another branch publishes.
+const SELF_CARGO: &str = r#"[package]
+name = "selfuser"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+sf = { git = "https://h.invalid/m_self.git" }
+"#;
+const SELF_NPM: &str = r#"{
+  "name": "selfuser",
+  "version": "0.1.0",
+  "dependencies": { "sn": "git+https://h.invalid/m_self.git" }
+}
+"#;
+const SELF_OTHER_CARGO: &str = r#"[package]
+name = "sf"
+version = "4.4.47"
+edition = "2024"
+"#;
+const SELF_OTHER_NPM: &str = r#"{
+  "name": "sn",
+  "version": "4.4.47"
+}
 "#;
 
 /// A Kotlin-DSL shorthand dependency (a graph row with no direct build
@@ -453,7 +910,118 @@ const CORPUS: &[(&str, &str, &[Branch])] = &[
     ("m/app5", "main", &[("main", &[("pom.xml", APP5)])]),
     ("m/app6", "main", &[("main", &[("pom.xml", APP6)])]),
     ("m/app7", "main", &[("main", &[("pom.xml", APP7)])]),
+    ("m/grand", "main", &[("main", &[("pom.xml", GRAND)])]),
+    ("m/upper", "main", &[("main", &[("pom.xml", UPPER)])]),
+    ("m/middle", "main", &[("main", &[("pom.xml", MIDDLE)])]),
+    ("m/app8", "main", &[("main", &[("pom.xml", APP8)])]),
+    (
+        "m/app10",
+        "main",
+        &[("main", &[("pom.xml", APP10), ("own/pom.xml", APP10_BOM)])],
+    ),
+    ("m/app9", "main", &[("main", &[("pom.xml", APP9)])]),
     ("m/gapp", "main", &[("main", &[("build.gradle", GAPP)])]),
+    ("m/gbom", "main", &[("main", &[("pom.xml", GBOM)])]),
+    ("m/grule", "main", &[("main", &[("build.gradle", GRULE)])]),
+    (
+        "m/glock",
+        "main",
+        &[(
+            "main",
+            &[("build.gradle", GLOCK), ("gradle.lockfile", GLOCK_LOCK)],
+        )],
+    ),
+    ("m/ln-lib", "main", &[("main", &[("pom.xml", LN_LIB)])]),
+    ("m/ln-one", "main", &[("main", &[("pom.xml", LN_ONE)])]),
+    (
+        "m/ln-two",
+        "main",
+        &[(
+            "main",
+            &[
+                ("pom.xml", LN_ROOT2),
+                ("core/pom.xml", LN_CORE2),
+                ("api/pom.xml", LN_TWO),
+            ],
+        )],
+    ),
+    (
+        "m/ln-three",
+        "main",
+        &[(
+            "main",
+            &[
+                ("pom.xml", LN_ROOT3),
+                ("core/pom.xml", LN_CORE3),
+                ("api/pom.xml", LN_THREE),
+            ],
+        )],
+    ),
+    ("m/ln-user1", "main", &[("main", &[("pom.xml", LN_USER1)])]),
+    ("m/ln-user2", "main", &[("main", &[("pom.xml", LN_USER2)])]),
+    ("m/ln-user3", "main", &[("main", &[("pom.xml", LN_USER3)])]),
+    (
+        "m/ln-forks",
+        "main",
+        &[(
+            "main",
+            &[
+                ("pom.xml", LN_FORKS),
+                ("one/pom.xml", LN_FORK1),
+                ("two/pom.xml", LN_FORK2),
+                ("three/pom.xml", LN_FORK3),
+            ],
+        )],
+    ),
+    (
+        "m/gl-pub",
+        "main",
+        &[(
+            "main",
+            &[("Cargo.toml", GL_CARGO), ("package.json", GL_NPM)],
+        )],
+    ),
+    (
+        "m/gl-src",
+        "main",
+        &[(
+            "main",
+            &[("Cargo.toml", GL_SRC_CARGO), ("package.json", GL_SRC_NPM)],
+        )],
+    ),
+    (
+        "m/gl-git",
+        "main",
+        &[(
+            "main",
+            &[("Cargo.toml", GL_GIT_CARGO), ("package.json", GL_GIT_NPM)],
+        )],
+    ),
+    (
+        "m/gl-reg",
+        "main",
+        &[(
+            "main",
+            &[("Cargo.toml", GL_REG_CARGO), ("package.json", GL_REG_NPM)],
+        )],
+    ),
+    (
+        "m/self",
+        "main",
+        &[
+            (
+                "main",
+                &[("Cargo.toml", SELF_CARGO), ("package.json", SELF_NPM)],
+            ),
+            (
+                "selfrel",
+                &[
+                    ("Cargo.toml", SELF_OTHER_CARGO),
+                    ("package.json", SELF_OTHER_NPM),
+                ],
+            ),
+        ],
+    ),
     ("m/kbom", "main", &[("main", &[("pom.xml", KBOM)])]),
     ("m/kapp", "main", &[("main", &[("build.gradle.kts", KAPP)])]),
     (
@@ -487,11 +1055,26 @@ const BOB: &[&str] = &[
     "!m/parent",
     "!m/cyc",
     "!m/kbom",
+    "!m/gbom",
+    "!m/ln-forks",
+    "!m/gl-src",
+    "!m/grand",
+    "!m/upper",
 ];
 fn bob_sees(repo: &str, _rf: &str) -> bool {
     !matches!(
         repo,
-        "m/bom-a" | "m/bom-c" | "m/fork2" | "m/parent" | "m/cyc" | "m/kbom"
+        "m/bom-a"
+            | "m/bom-c"
+            | "m/fork2"
+            | "m/parent"
+            | "m/cyc"
+            | "m/kbom"
+            | "m/gbom"
+            | "m/ln-forks"
+            | "m/gl-src"
+            | "m/grand"
+            | "m/upper"
     )
 }
 const BOB_TAINT: &[&str] = &[
@@ -510,21 +1093,36 @@ const BOB_TAINT: &[&str] = &[
     "rel2",
     "9.9.91",
     "m/kbom",
+    "m/gbom",
+    "3.3.73",
+    "m/gl-src",
+    "5.5.51",
+    "m/ln-forks",
+    "6.6.61",
+    "3.3.74",
+    "org.gx:listed",
+    "m/grand",
+    "m/upper",
 ];
 
-/// carol: only bom-a's rel2 branch, fork1 and sup's pinrel branch hidden.
+/// carol: only bom-a's rel2 branch, fork1, sup's pinrel branch and self's
+/// selfrel branch hidden.
 const CAROL: &[&str] = &[
     "m/*",
     "!m/bom-a@refs/heads/rel2",
     "!m/fork1",
     "!m/sup@refs/heads/pinrel",
+    "!m/self@refs/heads/selfrel",
 ];
 fn carol_sees(repo: &str, rf: &str) -> bool {
     !((repo == "m/bom-a" && rf == "refs/heads/rel2")
         || repo == "m/fork1"
-        || (repo == "m/sup" && rf == "refs/heads/pinrel"))
+        || (repo == "m/sup" && rf == "refs/heads/pinrel")
+        || (repo == "m/self" && rf == "refs/heads/selfrel"))
 }
-const CAROL_TAINT: &[&str] = &["2.2.22", "4.4.41", "m/fork1", "rel2", "pinrel"];
+const CAROL_TAINT: &[&str] = &[
+    "2.2.22", "4.4.41", "m/fork1", "rel2", "pinrel", "selfrel", "4.4.47",
+];
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -696,8 +1294,7 @@ fn build_graph(m: &Manifest, path: &Path) -> PathBuf {
     )
     .unwrap();
     let resolved = lanternfish_deps::resolve::resolve(&mut corpus);
-    let pins = lanternfish_deps::facts::pins::compute(m, &corpus);
-    lanternfish_deps::store::write_with(path, &corpus, &resolved, &[], Some(&pins)).unwrap();
+    lanternfish_deps::store::write_with(path, &corpus, &resolved, &[], Some(m)).unwrap();
     path.to_path_buf()
 }
 
@@ -822,6 +1419,10 @@ fn battery() -> Vec<(&'static str, Value)> {
             json!({"repo": r, "include_lock_only": true, "include_nonprimary": true}),
         ));
         base.push(("lf_deps_dependencies", json!({"repo": r})));
+        base.push((
+            "lf_deps_dependencies",
+            json!({"repo": r, "include_internal": true}),
+        ));
         base.push(("lf_deps_publishes", json!({"repo": r})));
         base.push(("lf_deps_impact", json!({"repo": r, "include_test": true})));
     }
@@ -853,6 +1454,21 @@ fn battery() -> Vec<(&'static str, Value)> {
         "maven:org.ex:bom-a",
         "maven:org.ex:bom-f",
         "maven:org.ex:nope",
+        "maven:org.gx:listed",
+        "maven:org.gy:locked",
+        "maven:org.ln:lib",
+        "maven:org.ln:one",
+        "maven:org.ln:two",
+        "maven:org.ln:three",
+        "cargo:gl",
+        "npm:gn",
+        "cargo:sf",
+        "npm:sn",
+        "maven:org.up:l1",
+        "maven:org.up:l2",
+        "maven:org.up:l3",
+        "maven:org.up:l4",
+        "maven:org.up:l5",
         "maven:org.jetbrains.kotlin:kotlin-stdlib",
     ] {
         base.push(("lf_deps_dependents", json!({"coordinate": c})));
@@ -910,6 +1526,37 @@ fn battery() -> Vec<(&'static str, Value)> {
     ] {
         base.push((t, a));
     }
+    for repo in ["m/app8", "m/app9"] {
+        for n in 1..=5 {
+            let subject = json!({"coordinate": format!("maven:org.up:l{n}"), "range": "[1.0,9.0)"});
+            let kinds = ["resolved_version_in_range", "depends_on"];
+            let claims = kinds.map(|k| json!({"kind": k, "repo": repo, "subject": subject}));
+            base.push(("verify_claims", json!({"claims": claims})));
+        }
+    }
+    for scope in ["runtime", "compile"] {
+        for limit in [1, 50] {
+            let mut of = vec![(
+                "lf_deps_build_facts",
+                json!({"repo": "m/app10", "scope": scope, "limit": limit}),
+            )];
+            for c in ["maven:org.own:e1", "maven:org.own:e2"] {
+                of.push((
+                    "lf_deps_build_facts",
+                    json!({"repo": "m/app10", "coordinate": c, "scope": scope, "limit": limit}),
+                ));
+                of.push((
+                    "lf_deps_resolved_versions",
+                    json!({"coordinate": c, "scope": scope, "limit": limit}),
+                ));
+            }
+            base.extend(of);
+        }
+    }
+    let subject = json!({"coordinate": "maven:org.own:e1", "range": "[1.0,9.0)"});
+    let kinds = ["resolved_version_in_range", "depends_on"];
+    let claims = kinds.map(|k| json!({"kind": k, "repo": "m/app10", "subject": subject}));
+    base.push(("verify_claims", json!({"claims": claims})));
     let mut v = Vec::with_capacity(base.len() * 2);
     for (t, a) in base {
         let mut d = a.clone();
@@ -1180,4 +1827,138 @@ fn values_for_restricted_principals() {
     // Carol sees the rest.
     let (v, _, _) = x_of(&a, "carol", "m/app2");
     assert_eq!(v, json!("1.1.11"));
+}
+
+/// What a parent lists without a version is a row for who sees that parent
+/// and the POMs between, and for nobody else.
+#[test]
+fn what_a_parent_lists_is_a_row_for_who_sees_the_parent() {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[("alice", &["m/*"]), ("bob", BOB)]);
+    let listed = |who: &str, repo: &str| -> Vec<String> {
+        let args = json!({"repo": repo, "limit": 200});
+        let all = answer(&a, &Principal::user(who), "lf_deps_build_facts", &args);
+        let rows = all["ok"]["results"]["results"].as_array().unwrap().clone();
+        let direct = rows.iter().filter(|r| r["role"] == json!("direct"));
+        let mut names: Vec<String> = direct
+            .map(|r| r["coordinate"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    let of =
+        |all: &[u32]| -> Vec<String> { all.iter().map(|n| format!("maven:org.up:l{n}")).collect() };
+    assert_eq!(listed("alice", "m/app8"), of(&[1, 2, 3, 4]));
+    assert_eq!(listed("alice", "m/app9"), of(&[1, 2, 3, 5]));
+    assert_eq!(listed("bob", "m/app8"), of(&[]));
+    assert_eq!(listed("bob", "m/app9"), of(&[5]));
+}
+
+/// A scope is found by who does not see the parent of the BOM as well.
+#[test]
+fn a_scope_filter_finds_the_entry_of_an_own_bom() {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[("alice", &["m/*"]), ("bob", BOB)]);
+    for who in ["alice", "bob"] {
+        for (scope, first, total) in [
+            ("runtime", Some("maven:org.own:e1"), 2),
+            ("compile", None, 0),
+        ] {
+            let args = json!({"repo": "m/app10", "module": "pom.xml", "scope": scope, "limit": 1});
+            let all = answer(&a, &Principal::user(who), "lf_deps_build_facts", &args);
+            let out = &all["ok"]["results"];
+            assert_eq!(out["total"], json!(total), "{who} {scope}: {all}");
+            let row = &out["results"][0]["coordinate"];
+            assert_eq!(row.as_str(), first, "{who} {scope}: {all}");
+        }
+    }
+}
+
+/// A rule for a group shows what a platform lists to who sees the platform.
+#[test]
+fn a_rule_for_a_group_is_a_row_for_who_sees_the_platform() {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[("alice", &["m/*"]), ("bob", BOB)]);
+    for (who, there) in [("alice", true), ("bob", false)] {
+        let args = json!({"repo": "m/grule"});
+        let all = answer(&a, &Principal::user(who), "lf_deps_build_facts", &args);
+        let row = all["ok"].to_string().contains("maven:org.gx:listed");
+        assert_eq!(row, there, "{who}: {all}");
+    }
+}
+
+/// The declared part of a locked dependency is there for who sees the
+/// platform that gives it, and for nobody else.
+#[test]
+fn a_declared_part_is_there_for_who_sees_the_platform() {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[("alice", &["m/*"]), ("bob", BOB)]);
+    for (who, there) in [("alice", true), ("bob", false)] {
+        let args = json!({"repo": "m/glock", "coordinate": "maven:org.gy:locked"});
+        let all = answer(&a, &Principal::user(who), "lf_deps_build_facts", &args);
+        let row = &all["ok"]["results"]["results"][0];
+        assert_eq!(row["build"]["value"], json!("3.3.70"), "{who}: {all}");
+        assert_eq!(row["declared"].is_object(), there, "{who}: {all}");
+    }
+}
+
+/// How a hop links to the one before does not change with another publisher
+/// that the caller does not see.
+#[test]
+fn a_link_is_the_same_word_with_a_hidden_publisher() {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[("alice", &["m/*"]), ("bob", BOB)]);
+    for (who, ambiguous) in [("alice", true), ("bob", false)] {
+        let args = json!({"repo": "m/ln-lib"});
+        let all = answer(&a, &Principal::user(who), "lf_deps_impact", &args);
+        let rows = all["ok"]["results"]["results"].as_array().unwrap();
+        for (user, link) in [
+            ("m/ln-user1", "same_module"),
+            ("m/ln-user2", "internal"),
+            ("m/ln-user3", "unlinked"),
+        ] {
+            let row = rows.iter().find(|r| r["repo"] == json!(user));
+            let row = row.unwrap_or_else(|| panic!("{who}: no {user} in {all}"));
+            assert_eq!(row["path"][1]["link"], json!(link), "{who} {user}: {row}");
+            assert_eq!(row["via_ambiguous"], json!(ambiguous), "{who}: {row}");
+        }
+    }
+}
+
+/// A dependency by the git URL of a repository that the caller does not see
+/// is not counted for who publishes the same name: in the number and in the
+/// text.
+#[test]
+fn a_git_url_of_a_hidden_repo_is_not_a_dependent() {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[("alice", &["m/*"]), ("bob", BOB)]);
+    for (who, count) in [("alice", 2), ("bob", 1)] {
+        let args = json!({"repo": "m/gl-pub"});
+        let all = answer(&a, &Principal::user(who), "lf_deps_publishes", &args);
+        let rows = all["ok"]["results"]["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{who}: {all}");
+        for r in rows {
+            assert_eq!(r["dependent_repos"], json!(count), "{who}: {all}");
+        }
+        let text = all["text"].as_str().unwrap();
+        let said = text.matches(&format!(") dependents {count}")).count();
+        assert_eq!(said, 2, "{who}: {text}");
+    }
+}
+
+/// What only another branch publishes is no module of this one, whoever asks.
+#[test]
+fn a_repo_that_names_itself_has_no_module_of_another_branch() {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[("alice", &["m/*"]), ("carol", CAROL)]);
+    for who in ["alice", "carol"] {
+        let args = json!({"repo": "m/self", "include_internal": true});
+        let all = answer(&a, &Principal::user(who), "lf_deps_dependencies", &args);
+        let body = all["ok"]["results"].to_string();
+        for c in ["cargo:sf", "npm:sn"] {
+            assert!(body.contains(c), "{who} {c}: {all}");
+        }
+        assert!(!body.contains("internal-resolved"), "{who}: {all}");
+        assert!(!body.contains("4.4.47"), "{who}: {all}");
+    }
 }

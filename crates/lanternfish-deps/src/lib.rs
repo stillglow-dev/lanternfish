@@ -36,7 +36,7 @@ pub mod stats;
 pub mod store;
 pub mod version;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use lanternfish_core::git::child::{self, ChildLimits};
@@ -675,6 +675,10 @@ pub struct History {
     /// Creator time of each pinned tag, by full ref name, read from the
     /// mirror when the mirror's tag still peels to the pinned commit.
     pub tag_times: BTreeMap<String, i64>,
+    /// The way from the default branch to its root cannot be read.
+    pub root_unread: bool,
+    /// The pinned tags that git cannot read, by full ref name.
+    pub tags_unread: BTreeSet<String>,
 }
 
 impl History {
@@ -719,72 +723,120 @@ fn git_stdout(mut cmd: std::process::Command) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Read [`History`] from a bare mirror, read-only: `rev-list` and
-/// `for-each-ref` only, through the hardened git of `lanternfish_core` (cleared
+/// Read [`History`] from a bare mirror, read-only: `rev-list`, `for-each-ref`
+/// and `show-ref` only, through the hardened git of `lanternfish_core` (cleared
 /// environment, `core.hooksPath=/dev/null`, no system or global config),
 /// with explicit arguments and a validated commit id. Only the tags of
 /// `pinned` count; a mirror tag that is not pinned, or no longer peels to
 /// its pinned commit, contributes nothing (R44).
-pub fn read_history(git: &GitRepo, commit: &str, pinned: &[RefEntry]) -> Result<History> {
+///
+/// `commit` is that of the default branch. Its root and each tag follow from
+/// themselves: where git fails, only what it cannot read alone is marked, as a
+/// caller may see the rest and not that. The second value says for each of these
+/// why, for who builds the graph.
+pub fn read_history(git: &GitRepo, commit: &str, pinned: &[RefEntry]) -> (History, Vec<String>) {
+    let mut h = History::default();
+    let mut trouble = Vec::new();
+    match first_parent_root(git, commit) {
+        Ok(root) => h.first_parent_root = Some(root),
+        Err(e) => {
+            h.root_unread = true;
+            trouble.push(format!("the root of the default branch: {e:#}"));
+        }
+    }
+    let want: HashMap<&str, &str> = pinned
+        .iter()
+        .filter(|r| r.name.starts_with("refs/tags/"))
+        .map(|r| (r.name.as_str(), r.commit.as_str()))
+        .collect();
+    // Only the pinned tags are asked for, by name (a ref name holds no glob
+    // character), and only they count (R44). Git also reads what is below such a
+    // name; there is something only if the mirror no longer has the tag itself.
+    let mut names: Vec<&str> = want.keys().copied().collect();
+    names.sort_unstable();
+    let mut todo: Vec<&[&str]> = names.chunks(TAG_NAMES_PER_CALL).collect();
+    while let Some(part) = todo.pop() {
+        match tag_times(git, part, &want) {
+            Ok(times) => h.tag_times.extend(times),
+            // As for any pinned tag that the mirror no longer has: no time.
+            Err(_) if part.len() == 1 && is_gone(git, part[0]) => {}
+            Err(e) if part.len() == 1 => {
+                h.tags_unread.insert(part[0].to_string());
+                trouble.push(format!("{}: {e:#}", part[0]));
+            }
+            // Asked again in two smaller calls.
+            Err(_) => {
+                let (a, b) = part.split_at(part.len() / 2);
+                todo.extend([b, a]);
+            }
+        }
+    }
+    h.recount(pinned.iter().map(|r| r.name.as_str()));
+    (h, trouble)
+}
+
+/// The root of the first-parent chain of `commit`. The commit-graph file is off
+/// for it, as it is for the pins: it can name commits that the mirror no longer
+/// has, and which ones follows from every ref that was there.
+fn first_parent_root(git: &GitRepo, commit: &str) -> Result<String> {
     if !is_hex_oid(commit) {
         anyhow::bail!("not a commit id: {commit:?}");
     }
     let mut cmd = git.command();
-    cmd.args([
+    cmd.args(["-c", "core.commitGraph=false"]).args([
         "rev-list",
         "--first-parent",
         "--max-parents=0",
         commit,
         "--",
     ]);
-    let first_parent_root = git_stdout(cmd)?
-        .lines()
-        .map(str::trim)
-        .find(|l| is_hex_oid(l))
-        .map(str::to_string);
-    let mut h = History {
-        first_parent_root,
-        ..History::default()
-    };
-    let want: HashMap<&str, &str> = pinned
-        .iter()
-        .filter(|r| r.name.starts_with("refs/tags/"))
-        .map(|r| (r.name.as_str(), r.commit.as_str()))
-        .collect();
-    // Only the pinned tags are asked for, by exact name (a ref name holds
-    // no glob character), so unpinned tags can neither be read nor crowd a
-    // pinned one out of a line cap (R44).
-    let mut names: Vec<&str> = want.keys().copied().collect();
-    names.sort_unstable();
-    for chunk in names.chunks(TAG_NAMES_PER_CALL) {
-        let mut cmd = git.command();
-        cmd.args([
-            "for-each-ref",
-            "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(creatordate:unix)",
-            "--",
-        ]);
-        cmd.args(chunk);
-        let tags = git_stdout(cmd)?;
-        for l in tags.lines() {
-            let mut it = l.split('\0');
-            let (Some(name), Some(obj), Some(peeled), Some(time)) =
-                (it.next(), it.next(), it.next(), it.next())
-            else {
-                continue;
-            };
-            let Some(&pin) = want.get(name) else {
-                continue;
-            };
-            if pin != obj && pin != peeled {
-                continue;
-            }
-            if let Ok(t) = time.trim().parse::<i64>() {
-                h.tag_times.insert(name.to_string(), t);
-            }
+    let roots = git_stdout(cmd)?;
+    let root = roots.lines().map(str::trim).find(|l| is_hex_oid(l));
+    root.map(str::to_string).context("git names no root")
+}
+
+/// Whether the mirror surely has no ref of exactly this name: `for-each-ref`
+/// reads what is below a name too.
+fn is_gone(git: &GitRepo, name: &str) -> bool {
+    let mut cmd = git.command();
+    cmd.args(["show-ref", "--exists", name]);
+    let out = child::output(&mut cmd, None, ChildLimits::INDEX, MAX_GIT_OUTPUT);
+    out.is_ok_and(|o| o.status.code() == Some(2))
+}
+
+/// The creator times of the tags `names`, by one git process, as far as the
+/// mirror's tag is still at the commit that `want` has for it.
+fn tag_times(
+    git: &GitRepo,
+    names: &[&str],
+    want: &HashMap<&str, &str>,
+) -> Result<Vec<(String, i64)>> {
+    let mut cmd = git.command();
+    cmd.args([
+        "for-each-ref",
+        "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(creatordate:unix)",
+        "--",
+    ]);
+    cmd.args(names);
+    let mut times = Vec::new();
+    for l in git_stdout(cmd)?.lines() {
+        let mut it = l.split('\0');
+        let (Some(name), Some(obj), Some(peeled), Some(time)) =
+            (it.next(), it.next(), it.next(), it.next())
+        else {
+            continue;
+        };
+        let Some(&pin) = want.get(name) else {
+            continue;
+        };
+        if pin != obj && pin != peeled {
+            continue;
+        }
+        if let Ok(t) = time.trim().parse::<i64>() {
+            times.push((name.to_string(), t));
         }
     }
-    h.recount(pinned.iter().map(|r| r.name.as_str()));
-    Ok(h)
+    Ok(times)
 }
 
 /// What the resolver needs to know about a repo of the corpus.
@@ -821,12 +873,17 @@ impl RepoMeta {
             .iter()
             .filter_map(|&i| self.ref_commits.get(i).cloned())
             .collect();
+        let default = ref_names.contains(&self.default_branch);
         let mut history = History {
-            first_parent_root: self
+            first_parent_root: self.history.first_parent_root.clone().filter(|_| default),
+            root_unread: self.history.root_unread && default,
+            tags_unread: self
                 .history
-                .first_parent_root
-                .clone()
-                .filter(|_| ref_names.contains(&self.default_branch)),
+                .tags_unread
+                .iter()
+                .filter(|n| ref_names.contains(n))
+                .cloned()
+                .collect(),
             tag_times: self
                 .history
                 .tag_times
@@ -870,7 +927,7 @@ pub struct Corpus {
     pub snapshots: Vec<SnapshotResult>,
     /// Repos that have no pinned default branch.
     pub repos_without_default_ref: Vec<String>,
-    /// Repos whose history signals could not be read, with the reason.
+    /// What of the repos' history signals could not be read, with the reason.
     pub history_unavailable: Vec<(String, String)>,
 }
 
@@ -909,15 +966,23 @@ pub fn extract_corpus_with(
             corpus.repos_without_default_ref.push(repo.repo_id.clone());
             continue;
         };
-        match GitRepo::open(&repo.mirror_path)
-            .map_err(anyhow::Error::from)
-            .and_then(|g| read_history(&g, &rf.commit, &repo.refs))
-        {
-            Ok(h) => meta.history = h,
-            Err(e) => corpus
-                .history_unavailable
-                .push((repo.repo_id.clone(), format!("{e:#}"))),
-        }
+        let (history, trouble) = match GitRepo::open(&repo.mirror_path) {
+            Ok(g) => read_history(&g, &rf.commit, &repo.refs),
+            Err(e) => {
+                let names = repo.refs.iter().map(|r| r.name.as_str());
+                let tags = names.clone().filter(|n| n.starts_with("refs/tags/"));
+                let mut none = History {
+                    root_unread: true,
+                    tags_unread: tags.map(str::to_string).collect(),
+                    ..History::default()
+                };
+                none.recount(names);
+                (none, vec![e.to_string()])
+            }
+        };
+        meta.history = history;
+        let trouble = trouble.into_iter().map(|t| (repo.repo_id.clone(), t));
+        corpus.history_unavailable.extend(trouble);
         corpus.repos.push(meta);
         match all_refs.as_deref_mut() {
             None => corpus
@@ -1208,7 +1273,9 @@ mod tests {
         ];
 
         let repo = GitRepo::open(&dir).unwrap();
-        let h = read_history(&repo, &merge, &pinned).unwrap();
+        let (h, trouble) = read_history(&repo, &merge, &pinned);
+        assert!(trouble.is_empty(), "{trouble:?}");
+        assert!(!h.root_unread && h.tags_unread.is_empty());
         assert_eq!(h.first_parent_root.as_deref(), Some(main_root.as_str()));
         // `moved` is pinned, so it counts, but its time is unknown.
         assert_eq!((h.oldest_tag_time, h.tag_count), (Some(500), 3));
@@ -1216,12 +1283,39 @@ mod tests {
             h.tag_times.keys().collect::<Vec<_>>(),
             ["refs/tags/sub-v0", "refs/tags/v1"]
         );
-        let h = read_history(&repo, &merge, &pinned[..1]).unwrap();
+        let times = h.tag_times;
+        let (h, _) = read_history(&repo, &merge, &pinned[..1]);
         assert_eq!((h.oldest_tag_time, h.tag_count), (None, 0));
         // Only a full commit id is ever passed to git.
         for bad in ["HEAD", "--all", "", &merge[..12]] {
-            assert!(read_history(&repo, bad, &pinned).is_err(), "{bad:?}");
+            let (h, trouble) = read_history(&repo, bad, &pinned);
+            assert!(h.root_unread && h.first_parent_root.is_none(), "{bad:?}");
+            assert!(trouble[0].contains("not a commit id"), "{trouble:?}");
+            assert_eq!(h.tag_times, times, "{bad:?}");
         }
+
+        // Of more tags than one call takes, three cannot be read: only these are
+        // marked, wherever they are.
+        let gone = "ab".repeat(20);
+        let names: Vec<String> = (0..TAG_NAMES_PER_CALL + 100)
+            .map(|n| format!("refs/tags/n{n:04}"))
+            .collect();
+        let bad = [0, 77, TAG_NAMES_PER_CALL + 99];
+        let mut packed = String::new();
+        let mut pinned = Vec::new();
+        for (n, name) in names.iter().enumerate() {
+            let id = if bad.contains(&n) { &gone } else { &main_root };
+            packed.push_str(&format!("{id} {name}\n"));
+            pinned.push(pin(name, id));
+        }
+        std::fs::write(dir.join("packed-refs"), packed).unwrap();
+        let (h, trouble) = read_history(&repo, &merge, &pinned);
+        assert_eq!(h.first_parent_root.as_deref(), Some(main_root.as_str()));
+        let unread: Vec<&String> = h.tags_unread.iter().collect();
+        assert_eq!(unread, bad.map(|n| &names[n]));
+        assert_eq!(h.tag_times.len(), names.len() - bad.len());
+        assert_eq!((h.oldest_tag_time, h.tag_count), (Some(1000), names.len()));
+        assert_eq!(trouble.len(), bad.len(), "{trouble:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -133,10 +133,11 @@ impl std::fmt::Debug for DepsDb {
 }
 
 impl DepsDb {
-    /// Open a `lanternfish-deps build` output read-only.
+    /// Open a `lanternfish-deps build` output read-only. One that was built
+    /// with other rules than those of this program is refused.
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         Ok(DepsDb {
-            conn: Arc::new(Mutex::new(lanternfish_deps::store::open_read_only(path)?)),
+            conn: Arc::new(Mutex::new(lanternfish_deps::store::open_current(path)?)),
         })
     }
 

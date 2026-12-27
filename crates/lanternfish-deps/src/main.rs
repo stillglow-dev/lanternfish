@@ -365,9 +365,14 @@ fn build(
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     }
-    let pins = lanternfish_deps::facts::pins::compute(&manifest, &corpus);
-    eprintln!("pins: {} (target, commit) pairs", pins.len());
-    store::write_with(&out, &corpus, &resolved, &meta, Some(&pins))?;
+    let by_url = lanternfish_deps::resolve::repos_by_url(&corpus.repos);
+    let most = by_url.values().map(Vec::len).max().unwrap_or(0);
+    eprintln!(
+        "clone URLs: {}, at most {most} repos with one",
+        by_url.len()
+    );
+    let pins = store::write_with(&out, &corpus, &resolved, &meta, Some(&manifest))?;
+    eprintln!("pins: {pins} (target, commit) pairs");
     println!("{}", serde_json::to_string_pretty(&summary)?);
     eprintln!("wrote {}", out.display());
     if let Some(p) = stats_out {
@@ -392,8 +397,18 @@ fn built_at() -> String {
     format!("unix:{secs}")
 }
 
-fn write_stats(db: &std::path::Path, out: Option<PathBuf>) -> Result<()> {
+/// Open a graph. One that was built with other rules is read all the same, with
+/// a warning.
+fn open_graph(db: &std::path::Path) -> Result<rusqlite::Connection> {
     let conn = store::open_read_only(db)?;
+    if let Some(why) = store::other_rules(&conn)? {
+        eprintln!("warning: {}: {why}", db.display());
+    }
+    Ok(conn)
+}
+
+fn write_stats(db: &std::path::Path, out: Option<PathBuf>) -> Result<()> {
+    let conn = open_graph(db)?;
     let md = stats::markdown(&conn)?;
     match out {
         Some(p) => {
@@ -411,7 +426,7 @@ fn audit_cites(
     json: Option<PathBuf>,
     show: usize,
 ) -> Result<()> {
-    let conn = store::open_read_only(db)?;
+    let conn = open_graph(db)?;
     let m = Manifest::load(manifest)
         .with_context(|| format!("load manifest {}", manifest.display()))?;
     let a = lanternfish_deps::audit::audit(&conn, &m)?;
@@ -448,7 +463,7 @@ fn audit_cites(
 }
 
 fn run_query(db: PathBuf, common: Common, q: Query) -> Result<()> {
-    let conn = store::open_read_only(&db)?;
+    let conn = open_graph(&db)?;
     let vis = parse_visible(&common.visible)?;
     let scopes = common
         .scopes
@@ -559,13 +574,33 @@ fn run_query(db: PathBuf, common: Common, q: Query) -> Result<()> {
                 by_repo,
                 limit: f.limit,
             };
-            serde_json::to_string_pretty(&lanternfish_deps::facts::serve::resolved_versions(
-                &conn, &c, &rf, &vis,
-            )?)?
+            let out = lanternfish_deps::facts::serve::resolved_versions(&conn, &c, &rf, &vis)?;
+            let cut = |(repo, r, why): &(String, String, String)| serde_json::json!({"repo": repo, "ref": r, "reason": why});
+            let cut_short: Vec<_> = out.capped_at.iter().map(cut).collect();
+            let complete = (!cut_short.is_empty()).then_some(false);
+            serde_json::to_string_pretty(&Versions {
+                out,
+                complete,
+                cut_short,
+            })?
         }
     };
     println!("{json}");
     Ok(())
+}
+
+/// The answer of `resolved-versions`. Without `cut_short` a caller could take
+/// it for complete.
+#[derive(Serialize)]
+struct Versions {
+    #[serde(flatten)]
+    out: lanternfish_deps::facts::serve::RvOut,
+    /// `false` where a cap cut something short.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    complete: Option<bool>,
+    /// Modules whose facts a cap cut short: the coordinate may be there too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cut_short: Vec<serde_json::Value>,
 }
 
 /// `--visible` entries: repo ids (every ref) or `repo@refs/...` pairs (D18);
@@ -653,7 +688,7 @@ fn main() -> Result<()> {
             seed,
             out,
         } => {
-            let conn = store::open_read_only(&db)?;
+            let conn = open_graph(&db)?;
             let m = Manifest::load(&manifest)
                 .with_context(|| format!("load {}", manifest.display()))?;
             std::fs::create_dir_all(&out)?;
