@@ -1760,6 +1760,30 @@ pub struct PublishesOut {
     pub non_publishing: Vec<NonPublishingOut>,
 }
 
+/// The first note like `pattern` on each file of `repo`, by snapshot and path.
+/// No index has the path of a note, so they are read once for all files.
+fn notes_like(
+    conn: &Connection,
+    repo: &str,
+    pattern: &str,
+) -> Result<HashMap<(i64, String), String>> {
+    let mut st = conn.prepare(
+        "SELECT d.snapshot_id, d.path, d.message
+           FROM diagnostic d JOIN snapshot s ON s.id = d.snapshot_id
+          WHERE s.repo_id = ?1 AND d.message LIKE ?2
+          ORDER BY d.id",
+    )?;
+    let mut out = HashMap::new();
+    for r in st.query_map(params![repo, pattern], |r| {
+        Ok(((r.get(0)?, r.get(1)?), r.get(2)?))
+    })? {
+        let (at, message) = r?;
+        out.entry(at).or_insert(message);
+    }
+    crate::work::step_sql(&st);
+    Ok(out)
+}
+
 /// The package coordinates `repo` produces (primary modules only), with how
 /// many other repos use each, and the modules that produce nothing.
 pub fn publishes(
@@ -1772,38 +1796,37 @@ pub fn publishes(
         bail!("unknown repo {repo:?}");
     }
     let users = dependent_repos_by_coordinate(conn, vis)?;
+    let open = notes_like(conn, repo, &format!("{}%", publish_unknown::PREFIX))?;
     let mut st = conn.prepare(
         "SELECT p.ecosystem, p.name, p.version, p.confidence, m.manifest_path, s.ref_name, p.path, p.line,
-                EXISTS (SELECT 1 FROM diagnostic d
-                         WHERE d.snapshot_id = m.snapshot_id AND d.path = m.manifest_path
-                           AND d.message LIKE ?2)
+                m.snapshot_id
            FROM publication p JOIN module m ON m.id = p.module_id JOIN snapshot s ON s.id = p.snapshot_id
           WHERE s.repo_id = ?1 AND p.indexed = 1",
     )?;
     let mut results = st
-        .query_map(
-            params![repo, format!("{}%", publish_unknown::PREFIX)],
-            |r| {
-                let eco: String = r.get(0)?;
-                let name: String = r.get(1)?;
-                Ok((
-                    eco,
-                    name,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Option<u32>>(7)?,
-                    r.get::<_, bool>(8)?,
-                ))
-            },
-        )?
+        .query_map(params![repo], |r| {
+            let eco: String = r.get(0)?;
+            let name: String = r.get(1)?;
+            Ok((
+                eco,
+                name,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<u32>>(7)?,
+                r.get::<_, i64>(8)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
         .filter(|row| vis.sees_ref(repo, &row.5))
         .map(
-            |(eco, name, version, confidence, module, ref_name, path, line, publish_unknown)| {
+            |(eco, name, version, confidence, module, ref_name, path, line, snapshot)| {
+                let at = (snapshot, module);
+                let publish_unknown = open.contains_key(&at);
+                let (_, module) = at;
                 let of = users.get(&(eco.clone(), name.clone()));
                 let others = of.into_iter().flatten().filter(|(r, _)| r.as_str() != repo);
                 let dependent_repos = others.clone().count();
@@ -1820,6 +1843,7 @@ pub fn publishes(
             },
         )
         .collect::<Vec<_>>();
+    crate::work::step_sql(&st);
     results.sort_by(|a, b| {
         b.dependent_repos
             .cmp(&a.dependent_repos)
@@ -1828,14 +1852,11 @@ pub fn publishes(
     let total = results.len();
     results.truncate(f.limit);
 
+    let whys = notes_like(conn, repo, "%; no publication")?;
     let mut st = conn.prepare(
         "SELECT m.manifest_path, m.ecosystem, m.role,
                 (SELECT COUNT(*) FROM publication p WHERE p.module_id = m.id) AS n_pub,
-                m.name, s.ref_name, m.line, m.cite_path,
-                (SELECT d.message FROM diagnostic d
-                  WHERE d.snapshot_id = m.snapshot_id AND d.path = m.manifest_path
-                    AND d.message LIKE '%; no publication'
-                  ORDER BY d.id LIMIT 1) AS why
+                m.name, s.ref_name, m.line, m.cite_path, m.snapshot_id
            FROM module m JOIN snapshot s ON s.id = m.snapshot_id
           WHERE s.repo_id = ?1 AND m.ecosystem <> 'git-submodule'
             AND NOT EXISTS (SELECT 1 FROM publication p WHERE p.module_id = m.id AND p.indexed = 1)
@@ -1848,7 +1869,8 @@ pub fn publishes(
             let name: Option<String> = r.get(4)?;
             // The parser's own "...; no publication" diagnostic, when it
             // left one (e.g. a Gradle project with no publishing plugin).
-            let why: Option<String> = r.get(8)?;
+            let at: (i64, String) = (r.get(8)?, r.get(0)?);
+            let why = whys.get(&at);
             let reason = if role != "primary" {
                 if n_pub > 0 {
                     format!("{role} module: its publication is not indexed as a source")
@@ -1864,7 +1886,7 @@ pub fn publishes(
                  test or app project) or no static identity"
                     .to_string()
             };
-            let module: String = r.get(0)?;
+            let (_, module) = at;
             let ref_name: String = r.get(5)?;
             let cite_path: String = r.get(7)?;
             let cite = cite(repo, &ref_name, &cite_path, r.get(6)?);
@@ -1883,6 +1905,7 @@ pub fn publishes(
         .into_iter()
         .filter_map(|(seen, n)| seen.then_some(n))
         .collect::<Vec<_>>();
+    crate::work::step_sql(&st);
     let non_total = non.len();
     non.truncate(f.limit);
     Ok(PublishesOut {
@@ -4086,6 +4109,70 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         store::write_conn(&mut conn, &corpus, &resolved, &[]).unwrap();
         conn
+    }
+
+    /// Many modules with many notes each: what `publishes` reads grows with the
+    /// size of the graph, for those that publish and for those that do not.
+    #[test]
+    fn publishes_reads_the_notes_of_a_repository_once() {
+        let note = |path: &str, message: String| crate::model::Diagnostic {
+            provenance: prov(path, 1),
+            severity: crate::model::Severity::Info,
+            code: crate::model::DiagCode::UnevaluatedExpression,
+            message,
+        };
+        let conn = |n: usize, publish: bool| {
+            let mut r = Repo::new("h/many");
+            for i in 0..n {
+                let path = format!("p{i}/A.csproj");
+                let m = r.module(Ecosystem::Nuget, &path, ModuleRole::Primary);
+                if publish {
+                    r.publish(m, &format!("nuget:p{i}"), None);
+                }
+                for k in 0..20 {
+                    r.out.diagnostics.push(note(&path, format!("note {k}")));
+                }
+                if i % 3 == 0 {
+                    let open = publish_unknown::note(&path);
+                    let why = |k: usize| format!("reason {k} of {i}; no publication");
+                    let more = [open, why(1), why(2)].map(|m| note(&path, m));
+                    r.out.diagnostics.extend(more);
+                }
+            }
+            graph_of(vec![r])
+        };
+        let f = Filters {
+            limit: usize::MAX,
+            ..Filters::default()
+        };
+        for publish in [true, false] {
+            let steps = |n: usize| {
+                let conn = conn(n, publish);
+                crate::work::steps_of(|| {
+                    let out = publishes(&conn, "h/many", &f, &Visible::All).unwrap();
+                    let of = |path: &str| {
+                        path.trim_matches(|c: char| !c.is_ascii_digit())
+                            .parse::<usize>()
+                            .unwrap()
+                    };
+                    assert_eq!(
+                        (out.total, out.non_publishing_total),
+                        if publish { (n, 0) } else { (0, n) }
+                    );
+                    for p in &out.results {
+                        assert_eq!(p.publish_unknown, of(&p.module) % 3 == 0, "{p:?}");
+                    }
+                    for p in &out.non_publishing {
+                        // The first of the two.
+                        let i = of(&p.module);
+                        let first = p.reason == format!("reason 1 of {i}");
+                        assert_eq!(first, i % 3 == 0, "{p:?}");
+                    }
+                })
+            };
+            let (few, many) = (steps(40), steps(160));
+            assert!(many < 6 * few, "{publish}: {few} {many}");
+        }
     }
 
     /// An earlier release that a package is only compared with: nothing counts it,
