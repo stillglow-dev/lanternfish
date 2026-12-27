@@ -130,7 +130,7 @@ pub(crate) struct DepRow {
     pub(crate) compat_note: Option<String>,
     pub(crate) path: String,
     pub(crate) line: Option<u32>,
-    /// Stored `published_{form,how,why}` (NULL on a v2 graph).
+    /// Stored `published_{form,how,why}`.
     pub(crate) published: StoredPublished,
 }
 
@@ -145,21 +145,9 @@ const DEP_FROM: &str =
 /// Stored `published_{form,how,why}` of one row.
 pub(crate) type StoredPublished = (Option<String>, Option<String>, Option<String>);
 
-/// The `published_{form,how,why}` columns, or NULLs on a v2 graph.
-fn published_cols(conn: &Connection, alias: &str) -> Result<String> {
-    Ok(if crate::store::has_published_form(conn)? {
-        format!("{alias}.published_form, {alias}.published_how, {alias}.published_why")
-    } else {
-        "NULL, NULL, NULL".to_string()
-    })
-}
-
-/// Scopes whose rows carry a published form (`Scope::publishable`).
-fn publishable_scope(scope: &str) -> bool {
-    matches!(
-        scope,
-        "compile" | "runtime" | "provided" | "optional" | "peer" | "import"
-    )
+/// The `published_{form,how,why}` columns.
+fn published_cols(alias: &str) -> String {
+    format!("{alias}.published_form, {alias}.published_how, {alias}.published_why")
 }
 
 /// A published-form verdict as the caller sees it.
@@ -186,23 +174,14 @@ pub fn form_rank(form: &str) -> u8 {
 /// The stored verdict of dependency row `dep_id`, masked for `vis` (§7.4):
 /// for any caller but [`Visible::All`], a verdict with a basis (it rests
 /// on a POM of another snapshot) is reported exactly as a parent outside
-/// the corpus is (`unchecked` / `external_parent`). On a v2 graph every publishable row is `unchecked`
-/// / `not_computed`.
+/// the corpus is (`unchecked` / `external_parent`).
 pub(crate) fn masked_published(
     conn: &Connection,
     dep_id: i64,
-    scope: &str,
     stored: &StoredPublished,
     vis: &Visible,
 ) -> Result<Option<PubVerdict>> {
     use crate::model::published_why as why;
-    if !crate::store::has_published_form(conn)? {
-        return Ok(publishable_scope(scope).then(|| PubVerdict {
-            form: "unchecked".into(),
-            how: None,
-            why: Some(why::NOT_COMPUTED.into()),
-        }));
-    }
     let Some(form) = &stored.0 else {
         return Ok(None);
     };
@@ -226,9 +205,7 @@ pub(crate) fn masked_published(
             }));
         }
     }
-    if stored.2.as_deref() == Some(why::PACKAGE_METADATA_UNKNOWN)
-        && crate::store::has_nuget_dev(conn)?
-    {
+    if stored.2.as_deref() == Some(why::PACKAGE_METADATA_UNKNOWN) {
         if let Some(v) = settle_dev(conn, dep_id, vis)? {
             return Ok(Some(v));
         }
@@ -361,7 +338,7 @@ pub(crate) fn dep_rows(
     where_sql: &str,
     p: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<DepRow>> {
-    let cols = published_cols(conn, "d")?;
+    let cols = published_cols("d");
     let sql = format!("{DEP_SELECT}, {cols} {DEP_FROM} WHERE {where_sql} ORDER BY d.id");
     let mut st = conn.prepare(&sql)?;
     let rows = st.query_map(p, dep_row)?;
@@ -1069,7 +1046,7 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
         let mut verdicts = Vec::new();
         for pins in [false, true] {
             for r in g.iter().filter(|r| (r.source == "locked") == pins) {
-                if let Some(v) = masked_published(conn, r.id, &r.scope, &r.published, vis)? {
+                if let Some(v) = masked_published(conn, r.id, &r.published, vis)? {
                     verdicts.push((v, r.scope.as_str()));
                 }
             }
@@ -2270,7 +2247,7 @@ pub fn impact(
     // overflow-free.
     let max_depth = max_depth.min(MAX_IMPACT_DEPTH);
     let scope_names: Vec<String> = scopes.iter().map(crate::store::kebab).collect();
-    let cols = published_cols(conn, "d")?;
+    let cols = published_cols("d");
     let mut st = conn.prepare(&format!(
         "SELECT e.src_repo, e.dst_repo, e.scope, e.role, e.lock_only, e.via_ambiguous,
                 d.ecosystem, d.name, s.ref_name, d.path, d.line, d.id,
@@ -2370,7 +2347,7 @@ pub fn impact(
             continue;
         }
         let cite = cite(&src, &ref_name, &path, line);
-        let published = masked_published(conn, dep_id, &scope, &stored, vis)?;
+        let published = masked_published(conn, dep_id, &stored, vis)?;
         for (dst, via_ambiguous, dst_module) in to {
             rev.entry(dst.clone()).or_default().push(Edge {
                 src: src.clone(),
@@ -2639,7 +2616,7 @@ fn link_of(
     if start == e.src_module {
         return Ok(("same_module", None, None));
     }
-    let cols = published_cols(conn, "d")?;
+    let cols = published_cols("d");
     let mut st = conn.prepare_cached(&format!(
         "SELECT d.id, d.res_module_id, d.scope, {cols}, d.ecosystem
            FROM dependency d
@@ -2677,7 +2654,7 @@ fn link_of(
             if !scopes.contains(&scope) {
                 continue;
             }
-            let v = masked_published(conn, id, &scope, &stored, vis)?;
+            let v = masked_published(conn, id, &stored, vis)?;
             let f = v.as_ref().map_or(1, |v| form_rank(&v.form));
             let (hop_exp, _) = crate::facts::exposure::exposure(&eco, &scope, v.as_ref());
             let via = here.min(f);

@@ -1,6 +1,6 @@
 //! `published_form` end to end (`docs/design/serving-incremental.md` §7):
-//! the transitive-21 shape on a synthetic corpus, the hidden-parent leak
-//! case, and a v2 graph read as `not_computed`.
+//! the transitive-21 shape on a synthetic corpus and the hidden-parent leak
+//! case.
 //!
 //! The transitive-21 shape: a consumer depends on an aggregate artifact
 //! of repo R; the aggregate's *published* POM drops its dependency on a
@@ -398,63 +398,6 @@ fn a_hidden_parent_candidate_next_to_a_visible_one_reads_like_an_absent_one() {
     let one = graph(&[parent_copy(PARENT, "1"), user_repo(), repo_r(false, true)]);
     let (f, _) = user_answers(&one, &Visible::All);
     assert_eq!(f.as_deref(), Some("differs"));
-}
-
-#[test]
-fn a_v2_graph_reads_as_not_computed() {
-    let dir = std::env::temp_dir().join(format!("lf-published-v2-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("g.db");
-    {
-        let conn = graph(&[leaf(), repo_r(true, true), consumer()]);
-        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
-            .unwrap();
-    }
-    {
-        // Downgrade to the v2 layout: no published columns or basis table.
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "UPDATE meta SET value = '2' WHERE key = 'schema_version';
-             DROP TABLE published_basis;
-             ALTER TABLE dependency DROP COLUMN published_form;
-             ALTER TABLE dependency DROP COLUMN published_how;
-             ALTER TABLE dependency DROP COLUMN published_why;",
-        )
-        .unwrap();
-    }
-    // It is not opened as it stands, only read by the same queries.
-    assert!(store::open_read_only(&path).is_err());
-    let conn = Connection::open(&path).unwrap();
-    assert!(!store::has_published_form(&conn).unwrap());
-    let deps = query::dependencies(
-        &conn,
-        R,
-        &Filters {
-            include_internal: true,
-            ..Filters::default()
-        },
-        &Visible::All,
-    )
-    .unwrap();
-    assert!(!deps.results.is_empty());
-    for e in &deps.results {
-        if e.scopes.iter().any(|s| s == "build-plugin") {
-            assert!(e.published_form.is_none(), "{e:?}");
-            continue;
-        }
-        assert_eq!(e.published_form.as_deref(), Some("unchecked"), "{e:?}");
-        assert_eq!(e.published_why.as_deref(), Some("not_computed"));
-    }
-    let results = impact_of(&conn, LEAF, &Visible::All);
-    let r = consumer_result(&results);
-    assert_eq!(r.path_form, "unchecked");
-    assert!(
-        r.path
-            .iter()
-            .all(|h| h.published_why.as_deref() == Some("not_computed"))
-    );
-    drop(conn);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A graph that was built with other rules is refused by what serves it, and

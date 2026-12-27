@@ -24,9 +24,6 @@ use crate::resolve::{Resolved, Via};
 /// or 7 here.
 pub const SCHEMA_VERSION: &str = "8";
 
-/// The layout before `published_form`; [`has_published_form`] tells it.
-pub const SCHEMA_VERSION_V2: &str = "2";
-
 /// Every schema [`open_read_only`] opens. In an older graph the submodule pins
 /// are of rows, not of repositories: it is refused, never read as one without
 /// pins.
@@ -629,23 +626,4 @@ pub fn open_current(path: &Path) -> Result<Connection> {
         anyhow::bail!("{}: {why}", path.display());
     }
     Ok(conn)
-}
-
-/// Whether `conn`'s graph carries the NuGet development-dependency tables
-/// (agent-tools §5.2; graphs built before them do not).
-pub fn has_nuget_dev(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.prepare_cached(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'published_if_not_dev'",
-    )?
-    .exists([])
-}
-
-/// Whether `conn`'s graph carries `published_form` (schema 3 or later).
-/// A schema-2 graph reads every publishable row as `unchecked` /
-/// `not_computed`.
-pub fn has_published_form(conn: &Connection) -> rusqlite::Result<bool> {
-    let v: String = conn
-        .prepare_cached("SELECT value FROM meta WHERE key = 'schema_version'")?
-        .query_row([], |r| r.get(0))?;
-    Ok(v != SCHEMA_VERSION_V2)
 }
