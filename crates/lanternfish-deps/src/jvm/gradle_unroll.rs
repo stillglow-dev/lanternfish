@@ -1385,6 +1385,13 @@ impl Run<'_, '_> {
                         names.insert(name.to_string());
                     }
                 }
+                // And those with a script of another name.
+                let all = self.scripts.all.range(below.clone()..);
+                for path in all.map_while(|path| path.strip_prefix(&below)) {
+                    if let Some((name, _)) = path.split_once('/') {
+                        names.insert(name.to_string());
+                    }
+                }
                 let folder = |name: &String| Value::Folder(Dir::Is(format!("{below}{name}")));
                 out.known = names.iter().map(folder).map(sure).collect();
                 out.more = Some(Value::Folder(Dir::Starts(below)));

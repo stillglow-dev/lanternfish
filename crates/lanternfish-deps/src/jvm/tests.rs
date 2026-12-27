@@ -4324,7 +4324,7 @@ fn a_variable_can_come_from_another_script() {
             "",
             "",
             "",
-            "1.7 | 1.4",
+            "1.4",
         ),
         (
             "subprojects { ext.v = '1.4' }",
@@ -5884,8 +5884,8 @@ fn a_property_can_be_set_on_another_project() {
             "subprojects.each { p -> p.ext.set('v', '1.7') }",
             Some("1.7 | 1.4"),
         ),
-        ("project(':app').ext.v = '1.7'", Some("1.7 | 1.4")),
-        ("project(':app').ext['v'] = '1.7'", Some("1.7 | 1.4")),
+        ("project(':app').ext.v = '1.7'", Some("1.7")),
+        ("project(':app').ext['v'] = '1.7'", Some("1.7")),
         ("tasks.withType(X) { it.ext.v = '1.7' }", Some("1.4")),
         // Of a task.
         ("tasks.all { it.ext.v = '1.7' }", Some("1.4")),
@@ -5900,17 +5900,14 @@ fn a_property_can_be_set_on_another_project() {
         assert_eq!(raw(one(&out, "app/build.gradle", "g:a")), want, "{root}");
     }
     // It may be the project of the script itself, or not.
-    for set in [
-        "allprojects.each { it.ext.v = '1.7' }",
-        "project(':app').ext.v = '1.7'",
+    for (set, want) in [
+        ("allprojects.each { it.ext.v = '1.7' }", "1.7 | 1.4"),
+        // It is another one.
+        ("project(':app').ext.v = '1.7'", "1.4"),
     ] {
         let text = format!("{set}\ndependencies {{\n  api \"g:a:$v\"\n}}\n");
         let out = run(&[("gradle.properties", "v=1.4\n"), ("build.gradle", &text)]);
-        assert_eq!(
-            raw(one(&out, "build.gradle", "g:a")),
-            Some("1.7 | 1.4"),
-            "{set}"
-        );
+        assert_eq!(raw(one(&out, "build.gradle", "g:a")), Some(want), "{set}");
     }
 }
 

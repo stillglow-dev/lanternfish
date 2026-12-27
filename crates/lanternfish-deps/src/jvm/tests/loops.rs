@@ -355,8 +355,8 @@ fn a_condition_on_the_text_of_a_loop_counts() {
                 "['x', 'y'].each { m -> ['a', 'b'].each { n -> if (m == 'z') project(\":$n\").@D@ } }",
                 "",
             ),
-            // It is not known, or goes by the order of them. What decides for all
-            // of them alike makes no difference, as `if (x)` makes none.
+            // It is not known, or goes by the order of them. What asks for
+            // something else makes no difference, as `if (x)` makes none.
             (
                 "['a', 'b'].each { n -> if (n =~ 'a') return\n project(\":$n\").@D@ }",
                 "a? b?",
@@ -387,7 +387,31 @@ fn a_condition_on_the_text_of_a_loop_counts() {
             ),
             (
                 "['x', 'y'].each { m -> ['a', 'b'].each { n -> if (m =~ 'x') project(\":$n\").@D@ } }",
-                "a b",
+                "a? b?",
+            ),
+            ("['x', 'y'].each { m -> if (z(m)) project(':a').@D@ }", "a"),
+            // In Groovy what is run later finds the last one in the variable.
+            (
+                "for (p in subprojects) { p.afterEvaluate { p.@D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "for (p in subprojects) { if (p.name == 'a') p.afterEvaluate { p.@D@ } }",
+                "a? b? c-bom?",
+            ),
+            ("for (p in subprojects) { p.with { p.@D@ } }", "a b c-bom"),
+            (
+                "for (n in ['a', 'b']) { project(\":$n\") { afterEvaluate { if (n == 'a') return\n @D@ } } }",
+                "a? b?",
+            ),
+            (
+                "['a', 'b'].each { n -> project(\":$n\") { afterEvaluate { if (n == 'a') return\n @D@ } } }",
+                "b",
+            ),
+            // What follows a branch without a block is for all again.
+            (
+                "['a', 'b'].each { n -> switch (n) { case 'a': break\n default: project(\":$n\") { if (name == 'z') println 'x'\n plugins.withId('java') { @D@ } } } }",
+                "b",
             ),
         ],
     );
@@ -579,5 +603,167 @@ fn a_condition_counts_for_each_name_of_the_project() {
                 "a? b? c-bom?",
             ),
         ],
+    );
+}
+
+/// A property that is set for some projects is that of those, and of the ones
+/// below them.
+#[test]
+fn a_property_of_one_project_is_none_of_the_others() {
+    let row = "subprojects { dependencies { api \"g:c:$v\" } }";
+    let mut bad = Vec::new();
+    for (root, want) in [
+        (
+            "project(':a') { ext.v = '2' }\next.v = '1'\n@",
+            "a=2 a/x=2 b=1",
+        ),
+        ("project(':a').ext.v = '2'\next.v = '1'\n@", "a=2 a/x=2 b=1"),
+        (
+            "project(':a') { ext { v = '2' } }\next.v = '1'\n@",
+            "a=2 a/x=2 b=1",
+        ),
+        (
+            "project(':a') { ext.set('v', '2') }\next.v = '1'\n@",
+            "a=2 a/x=2 b=1",
+        ),
+        (
+            "project(':a') { project.ext.v = '2' }\next.v = '1'\n@",
+            "a=2 a/x=2 b=1",
+        ),
+        (
+            "ext.v = '1'\nproject(':a:x').ext.v = '2'\n@",
+            "a=1 a/x=2 b=1",
+        ),
+        (
+            "ext.v = '1'\nconfigure([project(':a'), project(':b')]) { ext.v = '2' }\n@",
+            "a=2 a/x=2 b=2",
+        ),
+        (
+            "ext.v = '1'\nsubprojects { ext.v = '2' }\nproject(':a').ext.v = '3'\n@",
+            "a=3 a/x=2 b=2",
+        ),
+        (
+            "ext.v = '1'\nallprojects { ext.v = '2' }\n@",
+            "a=2 a/x=2 b=2",
+        ),
+        // It is read before that, or set only sometimes.
+        (
+            "ext.v = '1'\n@\nproject(':a').ext.v = '2'",
+            "a=2 | 1 a/x=2 | 1 b=1",
+        ),
+        (
+            "ext.v = '1'\nif (z) project(':a').ext.v = '2'\n@",
+            "a=2 | 1 a/x=2 | 1 b=1",
+        ),
+        (
+            "ext.v = '1'\nsubprojects.find { it.name == 'a' }.ext.v = '2'\n@",
+            "a=2 | 1 a/x=2 | 1 b=2 | 1",
+        ),
+        (
+            "subprojects { ext.v = z ? '2' : '1' }\n@",
+            "a=2 | 1 a/x=2 | 1 b=2 | 1",
+        ),
+        // A variable of the script comes before all of them.
+        (
+            "def v = '1'\nproject(':a') { ext.v = '2' }\n@",
+            "a=1 a/x=1 b=1",
+        ),
+    ] {
+        let root = root.replace('@', row);
+        let files = [
+            ("settings.gradle", "include 'a', 'a:x', 'b'\n"),
+            ("build.gradle", root.as_str()),
+            ("a/build.gradle", ""),
+            ("a/x/build.gradle", ""),
+            ("b/build.gradle", ""),
+        ];
+        let out = run(&files);
+        let of = |dir: &str| {
+            let row = one(&out, &format!("{dir}/build.gradle"), "g:c");
+            format!("{dir}={}", raw(row).unwrap_or(""))
+        };
+        let is = ["a", "a/x", "b"].map(of).join(" ");
+        if is != want {
+            bad.push(format!("{root}\n  is   {is}\n  want {want}"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// A name without a receiver is read from the project that has it there, which
+/// need not be the one that the dependency is for.
+#[test]
+fn a_variable_is_read_from_the_project_that_names_are_of() {
+    let mut bad = Vec::new();
+    let set = "ext.v = '1'\nsubprojects { ext.v = '2' }\n";
+    let row = "dependencies { api \"g:c:$v\" }";
+    for (root, want) in [
+        ("subprojects.each { p -> p.@ }", "1"),
+        ("subprojects { p -> p.@ }", "2"),
+        ("project(':a').@", "1"),
+        ("project(':a') { @ }", "2"),
+        ("subprojects.each { p -> p.with { @ } }", "2"),
+        ("subprojects.each { p -> p.afterEvaluate { p.@ } }", "1"),
+        (
+            "subprojects.each { p -> p.dependencies.add('api', \"g:c:$v\") }",
+            "1",
+        ),
+        ("configure(subprojects) { p -> p.@ }", "2"),
+    ] {
+        let root = format!("{set}{}\n", root.replace('@', row));
+        let files = [
+            ("settings.gradle", "include 'a'\n"),
+            ("build.gradle", root.as_str()),
+            ("a/build.gradle", ""),
+        ];
+        let out = run(&files);
+        let is = raw(one(&out, "a/build.gradle", "g:c"));
+        if is != Some(want) {
+            bad.push(format!("{root}  is {is:?}, want {want}"));
+        }
+    }
+    let files = [
+        ("settings.gradle", "include 'a'\n"),
+        (
+            "build.gradle",
+            &format!("{set}subprojects {{ rootProject.{row} }}\n"),
+        ),
+        ("a/build.gradle", ""),
+    ];
+    assert_eq!(rows_of_c(&files), ["build.gradle?"]);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// What settings declare for projects is no row of theirs, and is told of.
+#[test]
+fn dependencies_that_settings_declare_are_told_of() {
+    for settings in [
+        "gradle.beforeProject { p -> p.dependencies { api 'g:c:1' } }",
+        "gradle.beforeProject { p -> p.afterEvaluate { p.dependencies { api 'g:c:1' } } }",
+        "gradle.allprojects { afterEvaluate { dependencies { api 'g:c:1' } } }",
+        "gradle.rootProject { subprojects { dependencies { api 'g:c:1' } } }",
+        "gradle.projectsLoaded { it.rootProject.subprojects.each { it.dependencies.add('api', 'g:c:1') } }",
+        "gradle.lifecycle.beforeProject { dependencies { api 'g:c:1' } }",
+        "gradle.beforeProject { dependencies.add('api', 'g:c:1') }",
+    ] {
+        let settings = format!("include 'a'\n{settings}\n");
+        let out = run(&[
+            ("settings.gradle", settings.as_str()),
+            ("build.gradle", ""),
+            ("a/build.gradle", ""),
+        ]);
+        let told = out.diagnostics.iter().filter(|d| {
+            d.message
+                .contains("settings declare for projects are not listed")
+                && d.provenance.line == Some(2)
+        });
+        assert_eq!(told.count(), 1, "{settings}");
+    }
+    let own = "buildscript { dependencies { classpath 'g:c:1' } }\ninclude 'a'\n";
+    let out = run(&[("settings.gradle", own), ("a/build.gradle", "")]);
+    assert!(
+        !out.diagnostics
+            .iter()
+            .any(|d| d.message.contains("settings declare"))
     );
 }

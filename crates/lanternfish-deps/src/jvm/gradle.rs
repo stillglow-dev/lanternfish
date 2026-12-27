@@ -529,6 +529,9 @@ struct RawGradleDep {
     spread: Option<Spread>,
     /// What the project whose script it is has to meet: `if (name == "x") {`.
     given: Vec<Pred>,
+    /// The names in it are those of the project whose script it is, though it is
+    /// declared for another one: `subprojects.each { p -> p.dependencies {`.
+    of_the_script: bool,
 }
 
 /// What a `resolutionStrategy` says.
@@ -1724,6 +1727,7 @@ impl Scanner<'_> {
         if self.settings {
             let of = call_args(self.toks, &self.m, name).and_then(|(args, _)| added_by(&args));
             self.unread(i, place, Which::All, of);
+            self.told_of(i);
         } else if let Some((dep, _)) = self.dep_statement(name, false, blocks, &place) {
             let into = if constraints {
                 &mut self.f.constraints
@@ -1731,6 +1735,15 @@ impl Scanner<'_> {
                 &mut self.f.deps
             };
             into.extend(dep);
+        }
+    }
+
+    /// Say that what settings declare for projects is no row of them.
+    fn told_of(&mut self, i: usize) {
+        const NOTE: &str = "the dependencies that settings declare for projects are not listed";
+        let line = self.tok(i).map_or(0, |t| t.line);
+        if !self.f.notes.iter().any(|(_, note)| note == NOTE) {
+            self.f.notes.push((line, NOTE.to_string()));
         }
     }
 
@@ -1753,6 +1766,7 @@ impl Scanner<'_> {
                     let args = call_args(self.toks, &self.m, i);
                     let of = args.and_then(|(args, _)| added_by(&args));
                     self.unread(i, place, Which::All, of);
+                    self.told_of(i);
                 }
                 return None;
             }
@@ -2232,6 +2246,14 @@ impl Scanner<'_> {
             // project.
             let of = (blocks.iter().rev()).find(|b| b.name == "dependencies");
             let of = of.filter(|b| !b.of_a_project);
+            let (names, sure) = self.reader.own_project();
+            let names = self.reader.held(names);
+            let mut given = self.reader.has_to_meet(whose);
+            // They are of each of some others, and not of the one that has it.
+            let another = names.spread.is_some() && names.spread != whose.spread;
+            if another && sure && args.iter().any(|arg| self.reader.fills_in(arg)) {
+                given.push(Pred::Unknown);
+            }
             RawGradleDep {
                 config,
                 args,
@@ -2245,7 +2267,8 @@ impl Scanner<'_> {
                         .or_else(|| test_set.then(|| "test".to_string()))
                 }),
                 spread: whose.spread.clone(),
-                given: self.reader.has_to_meet(whose),
+                given,
+                of_the_script: names.spread.is_none() && whose.spread.is_some(),
             }
         });
         Some((dep, end))
@@ -3262,6 +3285,16 @@ const MAX_PARENTS: usize = 32;
 /// snapshot.
 const MAX_STEPS: usize = 500_000;
 
+/// What a script sets of a property of one project.
+#[derive(Debug, Default)]
+struct Set {
+    values: Values,
+    /// The script sets it for some project.
+    found: bool,
+    /// It can be read before.
+    read_before: bool,
+}
+
 /// A variable with several values, how many, and the one that is meant.
 type Pick = (String, usize, usize);
 
@@ -4012,7 +4045,12 @@ impl<'a> Gradle<'a> {
                         && (of.script_unread || (of.script_open && is_like()))
                         && !parts())
             };
-            if let Some(one) = others.iter().find(can_be) {
+            let mut all = others.iter().filter(can_be);
+            if let Some(one) = all.next() {
+                let one = match all.count() {
+                    0 => (*one).to_string(),
+                    more => format!("{one}, or one of {more} others,"),
+                };
                 out.diag(
                     settings.at(None),
                     Severity::Warn,
@@ -4828,23 +4866,46 @@ impl<'a> Gradle<'a> {
         };
         let vars = |s: usize| self.scripts.get(s).map(|s| &s.facts.vars);
         let mut out = Values::default();
+        // Which project the script is one of that reads it.
+        let of_at = reach.scripts.iter().find(|r| r.script == at);
+        let of_at = of_at.and_then(|r| self.projects.get(r.cross?)).unwrap_or(p);
         if let Some(own) = vars(at) {
-            let found = add(&mut out, &own.own, false);
-            if found && !own.shared.contains_key(name) {
-                // A variable of the script alone.
-                if out.certain {
-                    return out;
+            // A variable of the script alone comes before all properties.
+            if !own.shared.contains_key(name) && add(&mut out, &own.own, false) && out.certain {
+                return out;
+            }
+            if own.each.contains_key(name) {
+                // What it gives this project comes first, and then what it
+                // gives those around it, up to the one that it is of.
+                let mut around = vec![p];
+                if of_at.script != p.script {
+                    let parents = self.parents(p).into_iter();
+                    let parents = parents.filter_map(|i| self.projects.get(i));
+                    around.extend(parents.take_while(|q| q.script != of_at.script));
+                    around.push(of_at);
                 }
+                for one in around {
+                    let given = self.given_to(one, of_at, own, name, any.as_deref(), false);
+                    out.join(&given.values);
+                    out.certain |= given.values.certain;
+                    if given.values.certain && !given.read_before {
+                        break;
+                    }
+                }
+            } else {
+                add(&mut out, &own.own, false);
             }
         }
         for r in reach.scripts.iter().filter(|r| r.script != at) {
             let Some(vars) = vars(r.script) else {
                 continue;
             };
-            if r.cross.is_none() {
+            let q = r.cross.and_then(|q| self.projects.get(q)).unwrap_or(p);
+            let given = self.given_to(p, q, vars, name, any.as_deref(), r.sometimes);
+            out.join(&given.values);
+            out.certain |= given.values.certain;
+            if r.cross.is_none() && !given.found {
                 add(&mut out, &vars.shared, r.sometimes);
-            } else {
-                add(&mut out, &vars.cross, true);
             }
         }
         if let Some(of_root) = self.of_root.get(&p.root) {
@@ -4863,10 +4924,28 @@ impl<'a> Gradle<'a> {
             if property.is_some() {
                 break;
             }
+            let Some(parent) = self.projects.get(i) else {
+                continue;
+            };
             for &(s, sometimes) in self.contexts.get(i).map_or(&[][..], Vec::as_slice) {
                 of_parents.push(s);
-                if let Some(vars) = vars(s) {
+                if let Some(vars) = vars(s)
+                    && !vars.each.contains_key(name)
+                {
                     add(&mut out, &vars.shared, sometimes);
+                }
+            }
+            // What others set for the parent.
+            for crosser in self.crossers.get(&p.root).into_iter().flatten() {
+                let Some(q) = self.projects.get(crosser.project) else {
+                    continue;
+                };
+                for &(s, sometimes) in &crosser.scripts {
+                    if let Some(vars) = vars(s) {
+                        let given = self.given_to(parent, q, vars, name, any.as_deref(), sometimes);
+                        out.join(&given.values);
+                        out.certain |= given.values.certain;
+                    }
                 }
             }
             if out.certain {
@@ -4896,6 +4975,50 @@ impl<'a> Gradle<'a> {
                 {
                     break;
                 }
+            }
+        }
+        out
+    }
+
+    /// What the assignments in a script of `q` give `p`, where some of them are
+    /// for other projects.
+    fn given_to(
+        &self,
+        p: &Project,
+        q: &Project,
+        vars: &Vars,
+        name: &str,
+        any: Option<&str>,
+        sometimes: bool,
+    ) -> Set {
+        let mut out = Set::default();
+        let mut last = 0;
+        for (name, whole) in [(Some(name), true), (any, false)] {
+            let Some(all) = name.and_then(|name| vars.each.get(name)) else {
+                continue;
+            };
+            out.found |= whole;
+            let known = self.spend(all.len());
+            for one in all {
+                let covers = match &one.to {
+                    _ if !known => Some(false),
+                    Some(spread) => self.covers(Some(q), p, spread),
+                    None => (q.script == p.script).then_some(true),
+                };
+                let Some(sure) = covers else {
+                    continue;
+                };
+                let sure = sure && !one.sometimes && !sometimes && whole;
+                // Nothing read the last one before it.
+                if sure && !one.same && (out.values.all.is_empty() || one.reads == last) {
+                    out.values = Values::default();
+                }
+                if sure && !out.values.certain {
+                    out.read_before = one.reads > 0;
+                }
+                out.values.add(&one.val, one.line);
+                out.values.certain |= sure;
+                last = one.reads;
             }
         }
         out
@@ -5634,7 +5757,8 @@ impl<'a> Gradle<'a> {
                     if self.is_enforced(p, d) {
                         found.push(i);
                     }
-                    for (n, _) in self.notations(p, d, Scope::Compile, &mut Vec::new()) {
+                    let reads = if d.of_the_script { q } else { p };
+                    for (n, _) in self.notations(reads, d, Scope::Compile, &mut Vec::new()) {
                         match self.depends_on(p, &n) {
                             Some(Some(target)) => {
                                 users.get_mut(target).into_iter().for_each(|of| of.push(i));
@@ -5758,7 +5882,7 @@ impl<'a> Gradle<'a> {
     fn said(&self, p: &Project, left: &mut usize) -> Said {
         let reach = self.reach_of(p);
         let mut out = Said::default();
-        let mut deps: Vec<(usize, &RawGradleDep, bool, bool)> = Vec::new();
+        let mut deps: Vec<(usize, &Project, &RawGradleDep, bool, bool)> = Vec::new();
         let mut strategies: Vec<(usize, &Strategy, bool)> = Vec::new();
         let mut unread = reach.unread || p.perhaps;
         // Where anything can hold, whatever the package is.
@@ -5814,7 +5938,7 @@ impl<'a> Gradle<'a> {
                 let of = of.into_iter().filter_map(|k| all.get(k));
                 for d in of.filter(|d| runs(&d.given)) {
                     if let Some(sometimes) = counts(&d.spread) {
-                        deps.push((r.script, d, dependency, sometimes));
+                        deps.push((r.script, q, d, dependency, sometimes));
                     }
                 }
             }
@@ -5892,7 +6016,7 @@ impl<'a> Gradle<'a> {
             strategies.extend(Strategy::UNREAD.iter().map(|s| (p.script, s, true)));
         }
         let mut paths: HashMap<(&str, bool, Option<&str>), Paths> = HashMap::new();
-        for (script, d, dependency, sometimes) in deps {
+        for (script, q, d, dependency, sometimes) in deps {
             self.at.set(Some(script));
             let on = paths
                 .entry((&d.config, d.buildscript, d.place.as_deref()))
@@ -5921,7 +6045,8 @@ impl<'a> Gradle<'a> {
             } else if enforced {
                 reached(on);
             }
-            for (n, _) in self.notations(p, d, Scope::Compile, &mut Vec::new()) {
+            let reads = if d.of_the_script { q } else { p };
+            for (n, _) in self.notations(reads, d, Scope::Compile, &mut Vec::new()) {
                 // What the project enforces holds for what depends on it too.
                 let passed_on = match self.depends_on(p, &n) {
                     Some(Some(target)) => self.passes.get(target) == Some(&true),
@@ -8221,7 +8346,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                     ),
                 ));
             }
-            let ns = g.notations(p, d, scope, &mut notes);
+            let ns = g.notations(if d.of_the_script { q } else { p }, d, scope, &mut notes);
             g.at.set(None);
             for (code, msg) in notes {
                 let sev = if code == DiagCode::UnevaluatedExpression {

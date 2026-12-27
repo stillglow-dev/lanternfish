@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use super::gradle::{
     Kind, NO_MATCH, Tok, Val, call_args, logical_end, split_commas, stmt_start, val_of,
 };
-use super::gradle_receivers::{BY_NAME as CALLS_BY_NAME, Reader, is_of_the_container};
+use super::gradle_receivers::{BY_NAME as CALLS_BY_NAME, Reader, Spread, is_of_the_container};
 
 // ---------------------------------------------------------------- blocks
 
@@ -213,7 +213,7 @@ pub(crate) struct Values {
 }
 
 impl Values {
-    fn add(&mut self, val: &Val, line: u32) {
+    pub(crate) fn add(&mut self, val: &Val, line: u32) {
         if self.all.iter().any(|(v, _)| v == val) {
             return;
         }
@@ -253,6 +253,23 @@ pub(crate) struct Vars {
     pub cross: HashMap<String, Values>,
     /// Properties that the script sets on the root project by name.
     pub of_root: HashMap<String, Values>,
+    /// Each assignment, in their order, of those that a block for other
+    /// projects sets.
+    pub(super) each: HashMap<String, Vec<Given>>,
+}
+
+/// One assignment of a property of some projects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Given {
+    pub val: Val,
+    pub line: u32,
+    /// `None`: the project of the script itself.
+    pub to: Option<Spread>,
+    pub sometimes: bool,
+    /// How often the script reads the name before.
+    pub reads: usize,
+    /// Another value of the same assignment: `x ? "1" : "2"`.
+    pub same: bool,
 }
 
 /// One assignment.
@@ -267,6 +284,8 @@ struct Site {
     /// A property of the project; else a variable of the script.
     shared: bool,
     cross: bool,
+    /// The projects that it is a property of.
+    spread: Option<Spread>,
     of_root: bool,
     /// `x = 1` alone: `x` must be known from elsewhere.
     bound: bool,
@@ -607,6 +626,7 @@ impl Sites<'_> {
             sometimes: sometimes || later || conditional,
             shared: false,
             cross: around.is_some_and(|o| o.cross),
+            spread: None,
             of_root: false,
             bound,
         };
@@ -627,11 +647,9 @@ impl Sites<'_> {
             .is_some_and(|t| t.is_id("ext") || t.is_id("extra"));
         let after_a_dot = before.is_some_and(|p| p.is_p('.'));
         let place = (is_ext && after_a_dot).then(|| self.reader.statement(i));
+        let place = place.flatten().and_then(|p| p.spread);
         // That of `rootProject.ext` is read from the start of the chain.
-        let of_another = place
-            .flatten()
-            .and_then(|p| p.spread)
-            .is_some_and(|s| !s.is_root());
+        let of_another = place.as_ref().is_some_and(|s| !s.is_root());
         if (before.is_some_and(|p| p.is_p('.') || named(p)) && !of_another)
             || self.open.last().is_some_and(|o| o.bracket)
         {
@@ -722,11 +740,19 @@ impl Sites<'_> {
                 continue;
             }
             // Changing a map keeps the rest of it.
-            let sometimes = name.ends_with(".*") || of_another;
+            let sometimes = name.ends_with(".*");
             self.push(&name, val, line, (i, end), sometimes, shared);
             if let Some(site) = self.found.last_mut() {
                 (site.shared, site.of_root) = (shared, of_root && shared);
                 site.cross |= of_another;
+                if shared && !of_root {
+                    let own = || self.reader.place_at(i).spread;
+                    site.spread = place.clone().filter(|_| of_another).or_else(own);
+                    site.cross |= site.spread.is_some();
+                    if site.cross && site.spread.is_none() {
+                        site.spread = Some(Spread::any());
+                    }
+                }
             }
         }
     }
@@ -911,6 +937,12 @@ pub(crate) fn vars(toks: &[Tok], m: &[usize], sometimes: &[bool], kotlin: bool) 
                 if let Some((name, _)) = again.get_key_value(t.text.as_str()) {
                     read.entry(name).or_default().push(i);
                 }
+            } else if let Some((name, _)) = again
+                .get_key_value(t.text.as_str())
+                .filter(|_| t.kind == Kind::Str)
+            {
+                // `property("x")`
+                read.entry(name).or_default().push(i);
             } else if t.kind == Kind::Str && t.text.contains('$') {
                 let word = |c: char| !(c.is_alphanumeric() || c == '_');
                 for text in t.text.split(word) {
@@ -931,6 +963,12 @@ pub(crate) fn vars(toks: &[Tok], m: &[usize], sometimes: &[bool], kotlin: bool) 
         .map(|s| s.name.split('.').next().unwrap_or_default())
         .collect();
     let mut out = Vars::default();
+    // Those that are set for some projects, by their first part.
+    let of_some: HashSet<&str> = (found.iter())
+        .filter(|s| s.cross && s.shared && !s.of_root)
+        .map(|s| s.name.split('.').next().unwrap_or_default())
+        .collect();
+    let mut written: HashMap<&str, usize> = HashMap::new();
     let mut last: HashMap<&str, usize> = HashMap::new();
     let mut before: Option<(&str, usize)> = None;
     for site in &found {
@@ -943,7 +981,32 @@ pub(crate) fn vars(toks: &[Tok], m: &[usize], sometimes: &[bool], kotlin: bool) 
             let next = at.partition_point(|i| *i < from);
             at.get(next).is_none_or(|i| *i >= site.from)
         };
-        let mut into = vec![&mut out.own];
+        let of_the_project = site.shared && !site.of_root;
+        if of_some.contains(head) {
+            // The name in the assignments is none that is read.
+            let at = read.get(head).map_or(&[][..], Vec::as_slice);
+            let own = written.entry(head).or_default();
+            let reads = at.partition_point(|i| *i < site.from).saturating_sub(*own);
+            if !same {
+                let to = at.partition_point(|i| *i < site.to);
+                *own += to - at.partition_point(|i| *i < site.from);
+            }
+            if of_the_project {
+                out.each.entry(site.name.clone()).or_default().push(Given {
+                    val: site.val.clone(),
+                    line: site.line,
+                    to: site.spread.clone(),
+                    sometimes: site.sometimes,
+                    reads,
+                    same,
+                });
+            }
+        }
+        // One of other projects is none that this script reads as its own.
+        let mut into = Vec::new();
+        if !(of_the_project && site.cross) {
+            into.push(&mut out.own);
+        }
         if site.of_root {
             into.push(&mut out.of_root);
         } else if site.cross && site.shared {

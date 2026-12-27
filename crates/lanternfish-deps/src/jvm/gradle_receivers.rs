@@ -113,6 +113,8 @@ pub(super) enum Pred {
     Among {
         yes: Vec<String>,
         open: Vec<String>,
+        /// Something else is asked for too.
+        asks: bool,
     },
     /// There is one of these projects.
     Any(Rc<Spread>),
@@ -987,7 +989,7 @@ impl<'t> Reader<'t> {
         let ends = ENDS.contains(&found.name.as_str())
             && (found.name != "all" || matches!(found.names, Names::Around));
         if found.turn && (ends || (found.name == "for" && self.ends_early(i))) {
-            found.guard = Some(Guard::open(i));
+            found.guard = Some(Guard::open(i, self.by_order(&found)));
         }
         self.open.push(found);
     }
