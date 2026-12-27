@@ -1499,7 +1499,8 @@ $(grep -e '=/nowhere$' -e '^DYLD_INSERT_LIBRARIES=' "$REC/step.env")"
   }
   chosen "CC_${host//-/_} CFLAGS_${host//-/_} HOST_CC LIBSQLITE3_FLAGS SQLITE_MAX_COLUMN TARGET_CFLAGS"
   # (bash 3.2 passes no such name on, and then the build does not see it either.)
-  if env "CFLAGS_$host=1" bash -c env | grep -q "^CFLAGS_$host="; then chosen "CFLAGS_$host"; else
+  # (No -q: grep would end at the first match, and env die of the closed pipe.)
+  if env "CFLAGS_$host=1" bash -c env | grep "^CFLAGS_$host=" >/dev/null; then chosen "CFLAGS_$host"; else
     START=(env "CFLAGS_$host=1")
     gate pass
     START=(env)

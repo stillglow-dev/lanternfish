@@ -2226,8 +2226,12 @@ suite_signals() {
       kill -TERM -- "-$n" 2>/dev/null || true
     fi
     wait "$n" && rc=0 || rc=$?
-    check "[$SH] TERM to the group, buildx's child outlives docker ($pl): the temporary name and its removal named" 143 "$rc" "$(cat "$TMP/int.out")" \
-      "may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
+    # (On macOS a stopped process can get a HUP of the system's as well when
+    # others of its group end, and a shell may take that one first.)
+    w=143 sg=TERM
+    [ "$pl:$(uname -s):$rc" != orphan:Darwin:129 ] || w=129 sg=HUP
+    check "[$SH] TERM to the group, buildx's child outlives docker ($pl): the temporary name and its removal named" "$w" "$rc" "$(cat "$TMP/int.out")" \
+      "interrupted ($sg): .* may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
     : >"$(E)/go"
     for _ in $(seq 1 600); do ls "$(E)/tags" | grep -q -- '-try\.' && break; sleep 0.1; done
     truth "[$SH] ... (and it did load: the message was true)" "$(ls "$(E)/tags" | grep -q -- '-try\.'; echo $?)"
