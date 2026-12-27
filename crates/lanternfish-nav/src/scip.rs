@@ -668,30 +668,133 @@ fn offset_in(line: &[u8], encoding: PositionEncoding, character: u32) -> Option<
     }
 }
 
+/// The line starts of a file, for many ranges of it.
+#[derive(Debug)]
+pub struct Lines<'a> {
+    content: &'a [u8],
+    /// The byte each line starts at; a file that ends in `\n` has an
+    /// empty last line, where a range may end.
+    starts: Vec<usize>,
+}
+
+impl<'a> Lines<'a> {
+    pub fn new(content: &'a [u8]) -> Lines<'a> {
+        let mut starts = vec![0];
+        starts.extend(
+            content
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| **b == b'\n')
+                .map(|(i, _)| i + 1),
+        );
+        Lines { content, starts }
+    }
+
+    /// The start of line `n` and its bytes without `\n` or `\r\n`.
+    fn line(&self, n: u32) -> Option<(usize, &'a [u8])> {
+        let start = *self.starts.get(n as usize)?;
+        let end = match self.starts.get(n as usize + 1) {
+            Some(next) => next - 1,
+            None => self.content.len(),
+        };
+        let l = &self.content[start..end];
+        Some((start, l.strip_suffix(b"\r").unwrap_or(l)))
+    }
+
+    /// The byte range of `range`, or none when it does not land exactly.
+    pub fn range(
+        &self,
+        encoding: PositionEncoding,
+        range: ScipRange,
+    ) -> Option<std::ops::Range<usize>> {
+        let (s0, sl) = self.line(range.start_line)?;
+        let (e0, el) = self.line(range.end_line)?;
+        let s = s0 + offset_in(sl, encoding, range.start_char)?;
+        let e = e0 + offset_in(el, encoding, range.end_char)?;
+        (s <= e).then_some(s..e)
+    }
+}
+
 /// The byte range of `range` in `content`, or none when it does not land
-/// exactly.
+/// exactly. For many ranges of one file, make a [`Lines`] once.
 pub fn byte_range(
     content: &[u8],
     encoding: PositionEncoding,
     range: ScipRange,
 ) -> Option<std::ops::Range<usize>> {
-    // The start of the line `n` and the line's bytes without `\n` or
-    // `\r\n`. Lines are found from the start each time: a caller with
-    // many ranges of one file sorts them or keeps its own line table.
-    let line = |n: u32| -> Option<(usize, &[u8])> {
-        let mut start = 0usize;
-        for _ in 0..n {
-            let nl = content[start..].iter().position(|b| *b == b'\n')?;
-            start += nl + 1;
-        }
-        let rest = &content[start..];
-        let end = rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
-        let l = &rest[..end];
-        Some((start, l.strip_suffix(b"\r").unwrap_or(l)))
-    };
-    let (s0, sl) = line(range.start_line)?;
-    let (e0, el) = line(range.end_line)?;
-    let s = s0 + offset_in(sl, encoding, range.start_char)?;
-    let e = e0 + offset_in(el, encoding, range.end_char)?;
-    (s <= e).then_some(s..e)
+    Lines::new(content).range(encoding, range)
+}
+
+// ----------------------------------------------------------------- binding
+
+/// One occurrence of a bound document: a byte range of the blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BoundOccurrence {
+    pub start: u32,
+    pub len: u32,
+    /// An index into [`Bound::symbols`].
+    pub symbol: u32,
+    /// [`role`] bits.
+    pub roles: u32,
+}
+
+/// A document bound to the bytes of the file it was made from: every
+/// occurrence is a byte range of that blob, so the data is true of the
+/// blob wherever it is found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bound {
+    /// The symbol strings, sorted, each once.
+    pub symbols: Vec<String>,
+    /// Sorted by range, then symbol; each once.
+    pub occurrences: Vec<BoundOccurrence>,
+    /// Sorted by symbol.
+    pub relationships: Vec<ScipSymbol>,
+}
+
+/// Why a document does not bind to a blob. Nothing of it is used: an
+/// index whose ranges do not fit the bytes was made from other bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindError {
+    /// An occurrence (its place in the document) whose range does not
+    /// land exactly in the content.
+    Range(usize),
+    /// The content is over 4 GiB.
+    TooLarge,
+}
+
+/// Bind `doc` to `content`, the bytes of the file at the document's path
+/// in the commit the index was made from.
+pub fn bind(doc: &ScipDocument, content: &[u8]) -> Result<Bound, BindError> {
+    if u32::try_from(content.len()).is_err() {
+        return Err(BindError::TooLarge);
+    }
+    let mut symbols: Vec<&str> = doc.occurrences.iter().map(|o| o.symbol.as_str()).collect();
+    symbols.sort_unstable();
+    symbols.dedup();
+    let lines = Lines::new(content);
+    let mut occurrences = Vec::with_capacity(doc.occurrences.len());
+    for (i, o) in doc.occurrences.iter().enumerate() {
+        let r = lines
+            .range(doc.encoding, o.range)
+            .ok_or(BindError::Range(i))?;
+        let symbol = symbols
+            .binary_search(&o.symbol.as_str())
+            .expect("every symbol is in the table");
+        occurrences.push(BoundOccurrence {
+            // In range: the content fits in u32.
+            start: r.start as u32,
+            len: (r.end - r.start) as u32,
+            symbol: symbol as u32,
+            roles: o.roles,
+        });
+    }
+    occurrences.sort_unstable();
+    occurrences.dedup();
+    let mut relationships = doc.symbols.clone();
+    relationships.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+    Ok(Bound {
+        symbols: symbols.into_iter().map(str::to_string).collect(),
+        occurrences,
+        relationships,
+    })
 }

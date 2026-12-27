@@ -523,3 +523,93 @@ fn a_range_becomes_bytes_only_where_it_lands_exactly() {
         None
     );
 }
+
+// ----------------------------------------------------------------- binding
+
+use lanternfish_nav::scip::{BindError, bind};
+
+fn one_doc(encoding: i64, occs: &[Vec<u8>]) -> lanternfish_nav::scip::ScipDocument {
+    read(&doc("a.go", encoding, occs), &lim())
+        .unwrap()
+        .documents
+        .remove(0)
+}
+
+#[test]
+fn a_document_binds_to_the_bytes_it_was_made_from() {
+    let content = "package a\n\nfunc é() { NewDecoder(); NewDecoder() }\n".as_bytes();
+    // UTF-16 columns: `é` is one unit, two bytes.
+    let d = one_doc(
+        2,
+        &[
+            occ(&[2, 25, 35], "s lib NewDecoder().", 0),
+            occ(&[2, 5, 6], "s a é().", i64::from(role::DEFINITION)),
+            occ(&[2, 11, 21], "s lib NewDecoder().", 0),
+            // The same occurrence twice is one.
+            occ(&[2, 11, 21], "s lib NewDecoder().", 0),
+            occ(&[0, 8, 9], "local 1", 0),
+        ],
+    );
+    let b = bind(&d, content).unwrap();
+    assert_eq!(b.symbols, ["local 1", "s a é().", "s lib NewDecoder()."]);
+    let got: Vec<_> = b
+        .occurrences
+        .iter()
+        .map(|o| {
+            let text = &content[o.start as usize..(o.start + o.len) as usize];
+            (
+                std::str::from_utf8(text).unwrap(),
+                b.symbols[o.symbol as usize].as_str(),
+                o.roles,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("a", "local 1", 0),
+            ("é", "s a é().", role::DEFINITION),
+            ("NewDecoder", "s lib NewDecoder().", 0),
+            ("NewDecoder", "s lib NewDecoder().", 0),
+        ]
+    );
+    // The same document, the same bytes: the same result.
+    assert_eq!(bind(&d, content).unwrap(), b);
+}
+
+#[test]
+fn a_document_made_from_other_bytes_does_not_bind_at_all() {
+    let d = one_doc(
+        1,
+        &[
+            occ(&[0, 0, 7], "s x.", 0),
+            occ(&[5, 0, 3], "s y.", 0),
+            occ(&[0, 8, 9], "s z.", 0),
+        ],
+    );
+    // The file has one line: the second occurrence is past its end.
+    assert_eq!(bind(&d, b"package a\n"), Err(BindError::Range(1)));
+    // A column inside a character.
+    let d = one_doc(1, &[occ(&[0, 1, 2], "s x.", 0)]);
+    assert_eq!(bind(&d, "é\n".as_bytes()), Err(BindError::Range(0)));
+    // No occurrences bind to anything, the empty file included.
+    let d = one_doc(1, &[]);
+    assert_eq!(bind(&d, b"").unwrap().occurrences, []);
+}
+
+#[test]
+fn binding_many_ranges_of_a_long_file_is_not_quadratic() {
+    // 50,000 lines and as many occurrences: a line table, not a scan per
+    // range. Bounded by time only loosely; a quadratic walk takes minutes.
+    let content: String = (0..50_000).map(|i| format!("x{i}\n")).collect();
+    let occs: Vec<Vec<u8>> = (0..50_000).map(|i| occ(&[i, 0, 1], "s x.", 0)).collect();
+    let d = one_doc(1, &occs);
+    let t = std::time::Instant::now();
+    let b = bind(&d, content.as_bytes()).unwrap();
+    assert_eq!(b.occurrences.len(), 50_000);
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t.elapsed()
+    );
+}
