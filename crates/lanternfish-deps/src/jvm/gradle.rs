@@ -1454,7 +1454,7 @@ impl Scanner<'_> {
                 }),
                 spread: place.spread.clone(),
                 run_for: self.reader.run_for(&place),
-                given: self.reader.has_to_meet(),
+                given: self.reader.has_to_meet(&place),
             });
         }
     }
@@ -2245,7 +2245,7 @@ impl Scanner<'_> {
                         .or_else(|| test_set.then(|| "test".to_string()))
                 }),
                 spread: whose.spread.clone(),
-                given: self.reader.has_to_meet(),
+                given: self.reader.has_to_meet(whose),
             }
         });
         Some((dep, end))
@@ -4481,7 +4481,10 @@ impl<'a> Gradle<'a> {
             Pred::All(all) => any(all.iter().map(|c| self.meets(p, c).map(|m| !m))).map(|m| !m),
             Pred::One(all) => any(all.iter().map(|c| self.meets(p, c))),
             Pred::IfThere => Some(true),
-            Pred::Unknown => None,
+            // Of `p` it is asked as the project whose script says it.
+            // What is not read of one is as what is the same for each of them.
+            Pred::Any(spread) => Some(self.any_of(p, spread).is_some()),
+            Pred::Among { .. } | Pred::Unknown => None,
         }
     }
 

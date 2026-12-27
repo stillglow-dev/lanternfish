@@ -17,17 +17,34 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::gradle::{Kind, Tok, logical_end, split_commas, stmt_start};
-use super::gradle_receivers::{Meaning, Names, Place, Pred, Reader, Thing};
+use super::gradle_receivers::{
+    Meaning, Names, Over, Place, Pred, Reader, Spread, Text, Thing, place_of, with_templates,
+};
+use super::gradle_tree::{Dot, Expr, Op, Piece, Stmt, parsed};
 
 /// Most conditions that one branch is held to, and most that a project has to
 /// meet.
 const MAX_CONDS: usize = 32;
 const MAX_ONLY: usize = 64;
 
+/// Most that hold in one block at a time, each up to a token of its own.
+const MAX_MARKS: usize = 96;
+
+/// Most texts of a loop that a condition is looked at for.
+const MAX_TEXTS: usize = 256;
+
+/// The longest value of a variable that is filled in, how often one goes into
+/// another, and how long a condition gets by them.
+const MAX_VALUE: usize = 256;
+const MAX_VALUES: usize = 4;
+const MAX_LONG: usize = 1024;
+
 /// A condition that has to hold, or not to.
 #[derive(Debug, Clone)]
 pub(super) enum Cond {
     Is(Rc<Vec<Tok>>, bool),
+    /// This decides, and how is not read.
+    Either(Rc<Vec<Tok>>),
     /// One that is not read.
     Open,
 }
@@ -35,21 +52,35 @@ pub(super) enum Cond {
 /// What decides if something is run.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Guard {
-    /// What the project has to meet that names without a receiver are of.
-    own: Vec<Pred>,
-    /// The same of projects by the names that they have.
-    named: Vec<(String, Pred)>,
+    /// What the element of a loop has to meet, by where the block of that
+    /// opens: a project, or a text. A closure that is run for some projects is
+    /// one too.
+    of: Vec<(usize, Pred)>,
     /// What the project of the script itself has to meet.
     given: Vec<Pred>,
-    /// Something else decides too, which is the same for each project.
+    /// Something else decides too, which is the same for each of them.
     more: bool,
+}
+
+impl Guard {
+    /// One that may leave out any element of the loop at `turn`.
+    pub(super) fn open(turn: usize) -> Guard {
+        Guard {
+            of: vec![(turn, Pred::Unknown)],
+            given: Vec::new(),
+            more: true,
+        }
+    }
 }
 
 /// What holds from one token to another, and stands in no block of its own.
 #[derive(Debug, Clone)]
 pub(super) struct Mark {
-    pub until: usize,
-    pub of: Meaning,
+    from: usize,
+    until: usize,
+    guard: Guard,
+    /// It is what a statement before it leaves.
+    rest: bool,
 }
 
 /// The conditions of the branches that are come to.
@@ -77,6 +108,7 @@ fn perhaps(pred: Pred) -> Pred {
 impl Reader<'_> {
     /// Read what the token at `i` decides for those to come.
     pub(super) fn come_to(&mut self, i: usize) {
+        self.decides = true;
         self.at.set(i);
         let marks = match self.open.last_mut() {
             Some(block) => &mut block.marks,
@@ -426,94 +458,293 @@ impl Reader<'_> {
     /// What the block that opens at `open` is run for, where a condition
     /// decides on it.
     pub(super) fn guard_at(&mut self, open: usize) -> Option<Guard> {
-        let conds = self.branches.blocks.remove(&open)?;
-        Some(self.guard(&conds))
+        if let Some(conds) = self.branches.blocks.remove(&open) {
+            return Some(self.guard(&conds));
+        }
+        self.head(open).map(|cond| self.guard(&[cond]))
+    }
+
+    /// What decides on the call at `i` in its own statement:
+    /// `name != "x" && dependencies { ... }`, `x ? a() : b()`.
+    fn head(&self, i: usize) -> Option<Cond> {
+        let operator = |k: usize| {
+            let twice = |c: char| self.is(k, c) && self.is(k + 1, c);
+            let asks = self.is(k, '?') && !self.is(k + 1, '.') && !self.kotlin;
+            twice('&') || twice('|') || asks || (self.is(k, '?') && self.is(k + 1, ':'))
+        };
+        if stmt_start(self.toks, i) {
+            return None;
+        }
+        let from = self.start_of(i);
+        let mut found = None;
+        let mut k = from;
+        while k < i {
+            if operator(k) {
+                found = Some(k);
+                break;
+            }
+            k = self.close(k).filter(|end| *end < i).unwrap_or(k) + 1;
+        }
+        let at = found?;
+        // `return x && y`, `def a = x && y`
+        let assigns = |k: &usize| self.is(*k, '=') && !self.is(k + 1, '=') && !self.is(k + 1, '~');
+        let compares = |k: usize| {
+            let before = k.checked_sub(1);
+            before.is_some_and(|b| ['=', '!', '<', '>'].iter().any(|c| self.is(b, *c)))
+        };
+        let own = (from..at).rev().find(|k| assigns(k) && !compares(*k));
+        let from = own.map_or(from, |k| k + 1);
+        let toks = Rc::new(self.toks.get(from..at)?.to_vec());
+        // What follows the first one is read where nothing else does.
+        let mut more = false;
+        let asks = self.is(at, '?') && !self.is(at + 1, ':');
+        let mut holds = self.is(at, '&') || asks;
+        let mut k = at + 2 - usize::from(asks);
+        while k < i {
+            more |= operator(k);
+            // `x ? a : b`
+            if asks && self.is(k, ':') {
+                holds = false;
+            }
+            k = self.close(k).filter(|end| *end < i).unwrap_or(k) + 1;
+        }
+        Some(match more {
+            true => Cond::Either(Rc::new(self.toks.get(from..i)?.to_vec())),
+            false => Cond::Is(toks, holds),
+        })
+    }
+
+    /// The loops and the closures around that are run for each of some, by
+    /// where they open.
+    fn turns(&self) -> Vec<usize> {
+        let turns = self.open.iter().filter(|b| b.turn);
+        turns.map(|b| b.open).collect()
     }
 
     fn guard(&self, conds: &[Cond]) -> Guard {
         let mut out = Guard::default();
-        let own = self.own_project();
         for cond in conds {
-            let Cond::Is(toks, holds) = cond else {
+            let (toks, holds) = match cond {
+                Cond::Is(toks, holds) => (toks, Some(*holds)),
+                Cond::Either(toks) => (toks, None),
                 // It may ask for anything.
-                if own
-                    .as_ref()
-                    .is_some_and(|(_, place)| place.spread.is_some())
-                {
-                    out.own.push(Pred::Unknown);
-                }
-                for name in self.names_of_projects() {
-                    out.named.push((name, Pred::Unknown));
-                }
-                out.more = true;
-                continue;
-            };
-            let place = own.as_ref().map(|(_, place)| place);
-            if toks.iter().any(|t| t.is_id("findProject")) {
-                out.given.push(Pred::IfThere);
-            }
-            let toks = &self.with_values(toks);
-            if let Some((place, name, pred)) = self.asked(toks, place) {
-                let pred = if *holds {
-                    pred
-                } else {
-                    Pred::Not(Rc::new(pred))
-                };
-                match name.filter(|name| !self.is_own_name(name)) {
-                    _ if place.spread.is_none() => out.given.push(pred),
-                    None => out.own.push(pred),
-                    Some(name) => out.named.push((name, pred)),
-                }
-                continue;
-            }
-            let asks = self.asks_of(toks, place);
-            // `name.let { if (it == "x") return }`
-            if self.has_of_a_name(toks) && place.is_some_and(|place| place.spread.is_some()) {
-                out.own.push(Pred::Unknown);
-            }
-            out.more |= asks.iter().all(|(_, place)| place.spread.is_none());
-            for (name, place) in asks {
-                if place.spread.is_none() {
+                Cond::Open => {
+                    let turns = self.turns().into_iter();
+                    out.of.extend(turns.map(|turn| (turn, Pred::Unknown)));
+                    out.more = true;
                     continue;
                 }
-                match name.filter(|name| !self.is_own_name(name)) {
-                    None => out.own.push(Pred::Unknown),
-                    Some(name) => out.named.push((name, Pred::Unknown)),
+            };
+            if toks.iter().any(|t| t.is_id("findProject")) && holds.is_some() {
+                out.given.push(Pred::IfThere);
+            }
+            let is = |pred: Pred| match holds {
+                Some(true) => pred,
+                Some(false) => Pred::Not(Rc::new(pred)),
+                None => Pred::Unknown,
+            };
+            let toks = &self.with_values(toks);
+            let (own, sure) = self.own_project();
+            let before = (out.of.len(), out.given.len());
+            // The texts that a loop goes over.
+            for (turn, pred) in self.asked_of_texts(toks) {
+                out.of.push((turn, is(pred)));
+            }
+            let mut asked: Vec<usize> = out.of[before.0..].iter().map(|(turn, _)| *turn).collect();
+            if let Some((place, pred)) = self.asked(toks, Some(&own).filter(|_| sure)) {
+                match &place.spread {
+                    None => out.given.push(is(pred)),
+                    Some(Spread {
+                        turn: Some(turn), ..
+                    }) => {
+                        asked.push(*turn);
+                        out.of.push((*turn, is(pred)));
+                    }
+                    // One that is the same each time.
+                    Some(spread) => {
+                        let mut spread = spread.clone();
+                        spread.only.push(Rc::new(is(pred)));
+                        out.given.push(Pred::Any(Rc::new(spread)));
+                    }
                 }
+            } else {
+                for place in self.asks_of(toks, Some(&own)) {
+                    match place.spread.as_ref().map(|spread| spread.turn) {
+                        // It asks its own project for something else.
+                        None => out.more = true,
+                        Some(Some(turn)) => {
+                            asked.push(turn);
+                            out.of.push((turn, Pred::Unknown));
+                        }
+                        Some(None) => out.given.push(Pred::Unknown),
+                    }
+                }
+            }
+            // What a loop hands on beside them: a place, a key, a part.
+            for turn in self.asked_beside(toks) {
+                if !asked.contains(&turn) {
+                    out.of.push((turn, Pred::Unknown));
+                }
+            }
+            out.more |= before == (out.of.len(), out.given.len());
+        }
+        out
+    }
+
+    /// The loops that `toks` asks something of which goes by the element, and is
+    /// neither the project nor the text itself: `i` of `eachWithIndex { p, i ->`,
+    /// and `it` in `name.let { ... }`.
+    fn asked_beside(&self, toks: &[Tok]) -> Vec<usize> {
+        const NAMES: &[&str] = &["name", "path", "displayName", "projectDir"];
+        let mut out = Vec::new();
+        for (name, _) in self.names_in(toks) {
+            let has = |b: &&Meaning| {
+                b.named.iter().any(|(known, _)| *known == name)
+                    || (name == "it" && b.closure && b.named.is_empty() && b.it.is_some())
+            };
+            let Some(block) = self.open.iter().rev().find(has) else {
+                continue;
+            };
+            let of = block.named.iter().find(|(known, _)| *known == name);
+            let thing = of.map(|(_, thing)| thing).or(block.it.as_ref());
+            if matches!(thing, Some(Thing::Project(_) | Thing::Texts(..))) {
+                continue;
+            }
+            if block.turn {
+                out.push(block.open);
+                continue;
+            }
+            let (own, _) = self.own_project();
+            let head = self.toks.get(self.start_of(block.open)..block.open);
+            let head = head.unwrap_or_default();
+            if head.iter().any(|t| NAMES.iter().any(|name| t.is_id(name))) {
+                let asks = self.asks_of(head, Some(&own));
+                out.extend(asks.into_iter().filter_map(|place| place.spread?.turn));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The names in `toks` that are no members, those in texts too, each once
+    /// and with whether it is only in a text.
+    fn names_in(&self, toks: &[Tok]) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = Vec::new();
+        let all = with_templates(toks, self.kotlin);
+        for (k, t) in all.as_deref().unwrap_or(toks).iter().enumerate() {
+            let member = k > 0 && all.as_deref().unwrap_or(toks)[k - 1].is_p('.');
+            if t.kind == Kind::Ident && !member && !out.iter().any(|(name, _)| *name == t.text) {
+                out.push((t.text.clone(), k >= toks.len()));
             }
         }
         out
     }
 
-    /// Whether `toks` has the parameter of a closure or a loop that is called
-    /// on the name of a project, or on something else that goes by it.
-    fn has_of_a_name(&self, toks: &[Tok]) -> bool {
-        const NAMES: &[&str] = &["name", "path", "displayName", "projectDir"];
-        let own = self.own_project().map(|(_, place)| place);
-        toks.iter().enumerate().any(|(k, t)| {
-            let member = k > 0 && toks.get(k - 1).is_some_and(|t| t.is_p('.'));
-            if t.kind != Kind::Ident || member {
-                return false;
+    /// What `toks` says of the texts of the loops that it asks.
+    fn asked_of_texts(&self, toks: &[Tok]) -> Vec<(usize, Pred)> {
+        let mut loops: Vec<(String, usize, Vec<String>)> = Vec::new();
+        for (name, _) in self.names_in(toks) {
+            if let Some(Thing::Texts(all, Some(turn))) = self.thing_named(&name) {
+                loops.push((name, turn, all));
             }
-            let has = |b: &&Meaning| {
-                b.named.iter().any(|(name, _)| *name == t.text)
-                    || (t.is_id("it") && b.closure && b.named.is_empty())
-            };
-            let Some(block) = self.open.iter().rev().find(has) else {
-                return false;
-            };
-            let of = block.named.iter().find(|(name, _)| *name == t.text);
-            if matches!(
-                of.map(|(_, thing)| thing).or(block.it.as_ref()),
-                Some(Thing::Project(_))
-            ) {
-                return false;
+        }
+        if loops.is_empty() {
+            return Vec::new();
+        }
+        let expr = condition_of(toks, self.kotlin);
+        let expr = expr.filter(|_| !self.has_own_calls(toks));
+        let constant = |name: &str, depth: usize| self.constant(name, depth);
+        let of = |(name, turn, all): &(String, usize, Vec<String>)| {
+            let (mut yes, mut open) = (Vec::new(), Vec::new());
+            for text in all {
+                let known = expr.as_ref().filter(|_| all.len() <= MAX_TEXTS);
+                let is = known.and_then(|e| {
+                    // Another name of the same loop has the same text.
+                    let of_the_loop = |other: &str| {
+                        let same = loops.iter().any(|(n, t, _)| n == other && t == turn);
+                        same.then(|| Known::Text(text.clone(), false))
+                    };
+                    let is_a_loop = |other: &str| loops.iter().any(|(n, _, _)| n == other);
+                    let names = |other: &str, depth: usize| match of_the_loop(other) {
+                        Some(text) => Some(text),
+                        None if is_a_loop(other) => None,
+                        None => constant(other, depth),
+                    };
+                    truth(&known_of(e, self.kotlin, &names, 0)?, self.kotlin)
+                });
+                match is {
+                    Some(true) => yes.push(text.clone()),
+                    Some(false) => {}
+                    None => open.push(text.clone()),
+                }
             }
-            let head = self.toks.get(self.start_of(block.open)..block.open);
-            let head = head.unwrap_or_default();
-            head.iter().any(|t| NAMES.iter().any(|name| t.is_id(name)))
-                && !self.asks_of(head, own.as_ref()).is_empty()
-        })
+            let _ = name;
+            (*turn, Pred::Among { yes, open })
+        };
+        let mut out: Vec<(usize, Pred)> = Vec::new();
+        for one in &loops {
+            if !out.iter().any(|(turn, _)| *turn == one.1) {
+                out.push(of(one));
+            }
+        }
+        out
+    }
+
+    /// The text or the texts that a variable of the script always is.
+    fn constant(&self, name: &str, depth: usize) -> Option<Known> {
+        if depth > 4 || self.is_a_parameter(name) {
+            return None;
+        }
+        let (a, b) = self.one_value(name).or_else(|| self.one_extra(name))?;
+        let e = condition_of(self.toks.get(a..b.min(a + MAX_VALUE))?, self.kotlin)?;
+        let names = |other: &str, depth: usize| match self.thing_named(other) {
+            Some(Thing::Texts(_, Some(_))) => None,
+            _ => self.constant(other, depth),
+        };
+        known_of(&e, self.kotlin, &names, depth + 1)
+    }
+
+    /// The texts that are left of those of the loop `turn` where the token that
+    /// is read is. `None`: that is not known.
+    pub(super) fn left(&self, turn: usize, texts: &[String]) -> Option<Vec<String>> {
+        let preds = self.met_by(turn);
+        let mut out = Vec::new();
+        for text in texts {
+            if holds_all(&preds, text)? {
+                out.push(text.clone());
+            }
+        }
+        Some(out)
+    }
+
+    /// Those of `texts` that `body` holds of, or what it makes of each, where
+    /// `it` is the name of the text.
+    pub(super) fn each_text(
+        &self,
+        texts: &[String],
+        it: &str,
+        body: &[Tok],
+        filters: bool,
+        not: bool,
+    ) -> Option<Vec<String>> {
+        let e = condition_of(body, self.kotlin)?;
+        let mut out = Vec::new();
+        for text in texts {
+            let names = |name: &str, depth: usize| match name == it {
+                true => Some(Known::Text(text.clone(), false)),
+                false => self.constant(name, depth),
+            };
+            let of = known_of(&e, self.kotlin, &names, 0)?;
+            if filters {
+                out.extend((truth(&of, self.kotlin)? != not).then(|| text.clone()));
+            } else if let Known::Text(of, _) = of {
+                out.push(of);
+            } else {
+                return None;
+            }
+        }
+        Some(out)
     }
 
     /// Where the statement starts that the token at `i` is in.
@@ -526,7 +757,9 @@ impl Reader<'_> {
             // From the end of a group to where it opens.
             let open = self.m.get(before).copied().filter(|open| *open < before);
             let next = open.unwrap_or(before);
-            if open.is_none() && self.tok(next).is_some_and(is_group) {
+            // Behind the parameters of a closure, or what a branch is for.
+            let arrow = self.is(next, '>') && next > 0 && self.is(next - 1, '-');
+            if arrow || (open.is_none() && self.tok(next).is_some_and(is_group)) {
                 break;
             }
             at = next;
@@ -537,164 +770,320 @@ impl Reader<'_> {
         at
     }
 
-    /// `toks` with the variables of the block that is run for each project as
-    /// their values: `def isBom = name.endsWith("-bom")`. One that has several
-    /// is as good as `name =~ x`.
+    /// `toks` with the variables of the loops around as their values:
+    /// `def isBom = name.endsWith("-bom")`. One that has several is as good as
+    /// `name =~ x`.
     fn with_values(&self, toks: &Rc<Vec<Tok>>) -> Rc<Vec<Tok>> {
-        let block = self.meanings().find(|b| b.closure);
-        let from = block.map_or(0, |b| b.open);
+        let from = self.open.iter().find(|b| b.turn || b.closure);
+        let from = from.map_or(0, |b| b.open);
+        let mut out = toks.clone();
+        // The value of one can have others in it.
+        for round in 0..=MAX_VALUES {
+            match self.with_values_once(&out, from, round < MAX_VALUES) {
+                Some(more) => out = Rc::new(more),
+                None => break,
+            }
+        }
+        out
+    }
+
+    fn with_values_once(&self, toks: &[Tok], from: usize, known: bool) -> Option<Vec<Tok>> {
         let is = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
         let own = |k: usize, t: &Tok| {
             let member = k.checked_sub(1).is_some_and(|k| is(k, '.'));
             t.kind == Kind::Ident && !member && !is(k + 1, '(')
         };
+        // Those that a text is filled in with count as they are.
+        let filled = with_templates(toks, self.kotlin);
+        let filled = filled.as_deref().and_then(|all| all.get(toks.len()..));
         let mut out: Vec<Tok> = Vec::new();
         let mut found = false;
+        let sign = |c: &str, line: u32| Tok {
+            kind: Kind::Punct,
+            text: c.to_string(),
+            line,
+            interp: false,
+        };
+        let any = |out: &mut Vec<Tok>, line: u32| {
+            let name = |text: &str| Tok {
+                kind: Kind::Ident,
+                ..sign(text, line)
+            };
+            out.extend([sign("(", line), name("name"), sign("=", line)]);
+            out.extend([sign("~", line), name("x"), sign(")", line)]);
+        };
+        for t in filled.unwrap_or_default() {
+            let of = self
+                .declared_after(&t.text, from)
+                .filter(|_| t.kind == Kind::Ident);
+            let is_done = toks.iter().any(|t| t.is_p('~'));
+            if of.is_some() && !is_done && self.asks_with(&t.text, 0) {
+                any(&mut out, t.line);
+                out.extend([sign("|", t.line), sign("|", t.line)]);
+                found = true;
+            }
+        }
         for (k, t) in toks.iter().enumerate() {
             let declared = Some(t).filter(|t| own(k, t));
             let at = declared.and_then(|t| self.declared_after(&t.text, from));
-            if at.is_none() {
+            // One that is a project stands for itself.
+            let is_one = || matches!(self.thing_named(&t.text), Some(Thing::Project(_)));
+            if at.is_none() || is_one() {
                 out.push(t.clone());
                 continue;
             }
             found = true;
-            let sign = |c: &str| Tok {
-                kind: Kind::Punct,
-                text: c.to_string(),
-                line: t.line,
-                interp: false,
-            };
             let value = self
                 .one_value(&t.text)
                 .and_then(|(a, b)| self.toks.get(a..b));
-            match value.filter(|value| value.len() <= MAX_ONLY) {
+            match value.filter(|value| known && value.len() <= MAX_VALUE) {
                 Some(value) => {
                     let chain = |t: &Tok| matches!(t.kind, Kind::Ident | Kind::Str) || t.is_p('.');
-                    let alone = value.iter().all(chain);
-                    out.extend((!alone).then(|| sign("(")));
+                    let alone = value.iter().all(chain) || is_a_list(value);
+                    out.extend((!alone).then(|| sign("(", t.line)));
                     out.extend_from_slice(value);
-                    out.extend((!alone).then(|| sign(")")));
+                    out.extend((!alone).then(|| sign(")", t.line)));
                 }
-                None => {
-                    let name = |text: &str| Tok {
-                        kind: Kind::Ident,
-                        ..sign(text)
-                    };
-                    out.extend([sign("("), name("name"), sign("=")]);
-                    out.extend([sign("~"), name("x"), sign(")")]);
-                }
+                None => any(&mut out, t.line),
+            }
+            if out.len() > MAX_LONG {
+                let mut out = Vec::new();
+                any(&mut out, t.line);
+                return Some(out);
             }
         }
-        if found { Rc::new(out) } else { toks.clone() }
+        found.then_some(out)
     }
 
-    /// The names that stand for projects here.
-    fn names_of_projects(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        for of in self.meanings() {
-            let of_it = of.it.as_ref().map(|it| ("it", it));
-            let named = of.named.iter().map(|(name, thing)| (name.as_str(), thing));
-            for (name, thing) in named.chain(of_it) {
-                let is = matches!(thing, Thing::Project(place) if place.spread.is_some());
-                if is && !out.iter().any(|known| known == name) {
-                    out.push(name.to_string());
+    /// Whether the value of a variable goes by the project or by the loop that
+    /// it is in.
+    fn asks_with(&self, name: &str, depth: usize) -> bool {
+        let Some(value) = (self.one_value(name)).and_then(|(a, b)| self.toks.get(a..b)) else {
+            return true;
+        };
+        let (own, _) = self.own_project();
+        depth > MAX_VALUES
+            || value.len() > MAX_VALUE
+            || !self.asks_of(value, Some(&own)).is_empty()
+            || self.names_in(value).iter().any(|(other, _)| {
+                matches!(self.thing_named(other), Some(Thing::Texts(_, Some(_))))
+                    || (other != name
+                        && self.declared_after(other, 0).is_some()
+                        && self.asks_with(other, depth + 1))
+            })
+    }
+
+    /// The project that names without a receiver are of, and whether that is
+    /// known of `name` itself: a configuration or a task has one too.
+    pub(super) fn own_project(&self) -> (Place, bool) {
+        let mut sure = true;
+        for block in self.meanings() {
+            let Names::Of(thing) = &block.names else {
+                continue;
+            };
+            match thing {
+                Thing::Project(place) => return (place.clone(), sure),
+                Thing::Unknown => return (Place::any(), false),
+                Thing::Dependencies(_)
+                | Thing::Constraints(_)
+                | Thing::Strategy(..)
+                | Thing::Plugins(_)
+                | Thing::Build
+                | Thing::Texts(..) => {}
+                Thing::Configurations(_)
+                | Thing::Configuration(..)
+                | Thing::Children(_)
+                | Thing::Entry(_)
+                | Thing::Apart
+                | Thing::Other => sure &= block.nameless,
+            }
+        }
+        (Place::own(), sure)
+    }
+
+    // --------------------------------------------------------- what holds
+
+    /// What decides if the token that is read is run, those of blocks and
+    /// those that hold up to some token.
+    fn guards(&self) -> impl Iterator<Item = &Guard> {
+        let at = self.at.get();
+        let holds = move |mark: &&Mark| mark.from <= at && at < mark.until;
+        let of_blocks = self.open.iter().flat_map(move |block| {
+            let marks = block.marks.iter().filter(holds).map(|mark| &mark.guard);
+            block.guard.iter().chain(marks)
+        });
+        let marks = self.marks.iter().filter(holds).map(|mark| &mark.guard);
+        marks.chain(of_blocks)
+    }
+
+    /// What the element of the loop `turn` has to meet at the token that is
+    /// read.
+    fn met_by(&self, turn: usize) -> Vec<Pred> {
+        let head = self.head(self.at.get()).map(|cond| self.guard(&[cond]));
+        let mut out: Vec<Pred> = Vec::new();
+        for guard in self.guards().chain(&head) {
+            for (_, pred) in guard.of.iter().filter(|(of, _)| *of == turn) {
+                if out.len() == MAX_ONLY {
+                    return vec![Pred::Unknown];
+                }
+                if !out.contains(pred) {
+                    out.push(pred.clone());
                 }
             }
         }
         out
     }
 
-    /// The project that names without a receiver are of, or whose dependencies
-    /// they are of. `None`: they are of something else.
-    pub(super) fn own_project(&self) -> Option<(Thing, Place)> {
-        for of in self.meanings() {
-            match &of.names {
-                Names::Around => {}
-                Names::Of(thing) => {
-                    return match thing {
-                        Thing::Project(place)
-                        | Thing::Dependencies(place)
-                        | Thing::Constraints(place) => Some((thing.clone(), place.clone())),
-                        _ => None,
-                    };
+    /// `place` with all that decides on it where the token that is read is.
+    pub(super) fn held(&self, place: Place) -> Place {
+        let mut place = place;
+        let Some(spread) = &mut place.spread else {
+            return place;
+        };
+        if let Some(turn) = spread.turn {
+            let more = self.met_by(turn).into_iter().map(Rc::new);
+            spread.only.extend(more);
+        }
+        if let Some((turn, texts)) = spread.by.take() {
+            let preds = self.met_by(turn);
+            let paths = match &mut spread.over {
+                Over::Only(paths) if spread.from.is_empty() => paths,
+                _ => &mut spread.from,
+            };
+            let mut sure = Vec::new();
+            let mut open = false;
+            let mut kept = Vec::new();
+            for (path, text) in std::mem::take(paths).into_iter().zip(&texts) {
+                match holds_all(&preds, text) {
+                    Some(false) => continue,
+                    Some(true) => sure.push(Text::Is(path.clone())),
+                    None => open = true,
+                }
+                kept.push(path);
+            }
+            // Of those that something is counted from there have to be some.
+            let none = kept.is_empty() && !texts.is_empty();
+            *paths = kept;
+            if none {
+                spread.over = Over::Only(Vec::new());
+                spread.from = Vec::new();
+            } else if open {
+                let of_a_path = matches!(&spread.over, Over::Only(_)) && spread.from.is_empty();
+                let absolute = sure
+                    .iter()
+                    .all(|t| matches!(t, Text::Is(p) if p.starts_with(':')));
+                if of_a_path && absolute {
+                    let sure = Pred::PathIn(sure);
+                    spread
+                        .only
+                        .push(Rc::new(Pred::One(vec![sure, Pred::Unknown])));
+                } else {
+                    spread.partly = true;
                 }
             }
+            spread.by = Some((turn, Vec::new()));
         }
-        Some((Thing::Project(Place::own()), Place::own()))
+        place
     }
 
-    /// Whether `name` is the same project as the one that names without a
-    /// receiver are of: `subprojects { p ->`, `p.dependencies {`.
-    fn is_own_name(&self, name: &str) -> bool {
-        for of in self.meanings() {
-            let has = of.named.iter().any(|(n, _)| n == name) || (name == "it" && of.it.is_some());
-            match &of.names {
-                Names::Of(Thing::Project(_)) if has => return true,
-                Names::Of(Thing::Dependencies(_) | Thing::Constraints(_)) if of.closure => {
-                    if let Some(on) = &of.on {
-                        return on == name;
+    /// The same of what stands for projects.
+    pub(super) fn held_thing(&self, thing: Thing) -> Thing {
+        match thing {
+            Thing::Project(p) => Thing::Project(self.held(p)),
+            Thing::Dependencies(p) => Thing::Dependencies(self.held(p)),
+            Thing::Constraints(p) => Thing::Constraints(self.held(p)),
+            Thing::Plugins(p) => Thing::Plugins(self.held(p)),
+            Thing::Configurations(p) => Thing::Configurations(self.held(p)),
+            Thing::Configuration(p, w) => Thing::Configuration(self.held(p), w),
+            Thing::Strategy(p, w) => Thing::Strategy(self.held(p), w),
+            thing => thing,
+        }
+    }
+
+    /// What has to hold for the token that is read to be run at all, where the
+    /// statement is for `place`.
+    pub(super) fn has_to_meet(&self, place: &Place) -> Vec<Pred> {
+        let head = self.head(self.at.get()).map(|cond| self.guard(&[cond]));
+        let all = || self.guards().chain(&head);
+        let mut out: Vec<Pred> = Vec::new();
+        for pred in all().flat_map(|guard| &guard.given) {
+            if out.len() == MAX_ONLY {
+                return vec![Pred::Unknown];
+            }
+            if !out.contains(pred) {
+                out.push(pred.clone());
+            }
+        }
+        // Some element of each other loop has to come to it.
+        let mut turns: Vec<usize> = all().flat_map(|g| g.of.iter().map(|(t, _)| *t)).collect();
+        turns.sort_unstable();
+        turns.dedup();
+        let spread = place.spread.as_ref();
+        let own = spread.and_then(|s| s.turn);
+        let by = spread.and_then(|s| s.by.as_ref().map(|(turn, _)| *turn));
+        let after = spread.is_some_and(|s| s.after);
+        for turn in turns
+            .into_iter()
+            .filter(|t| Some(*t) != own && Some(*t) != by)
+        {
+            let block = self.open.iter().find(|b| b.open == turn);
+            let things = block.into_iter().flat_map(|b| {
+                let names = match &b.names {
+                    Names::Of(thing) => Some(thing),
+                    Names::Around => None,
+                };
+                names
+                    .into_iter()
+                    .chain(&b.it)
+                    .chain(b.named.iter().map(|(_, t)| t))
+            });
+            let mut found = None;
+            for thing in things {
+                match thing {
+                    Thing::Texts(all, Some(of)) if *of == turn => {
+                        let preds = self.met_by(turn);
+                        // What is not read of a text is the same for each project.
+                        let none = |text: &String| holds_all(&preds, text) == Some(false);
+                        found = Some(all.iter().all(none).then(|| Pred::One(Vec::new())));
+                    }
+                    thing => {
+                        let of = place_of(thing)
+                            .filter(|p| p.spread.as_ref().is_some_and(|s| s.turn == Some(turn)));
+                        if let Some(Place {
+                            spread: Some(_), ..
+                        }) = &of
+                        {
+                            let held = of.map(|p| self.held(p)).and_then(|p| p.spread);
+                            found = held.map(|spread| Some(Pred::Any(Rc::new(spread))));
+                        }
                     }
                 }
-                Names::Of(_) if of.closure || has => return false,
-                // `afterEvaluate {` has the project around it.
-                Names::Around if has && of.closure => {
-                    let same = ["afterEvaluate", "beforeEvaluate"].contains(&of.name.as_str());
-                    return same && of.on.is_none() && self.own_project().is_some();
-                }
-                _ if has => return false,
-                _ => {}
-            }
-        }
-        false
-    }
-
-    /// Give `out` what `guard` leaves of the projects around it.
-    pub(super) fn narrow(&self, guard: &Guard, out: &mut Meaning) {
-        if !guard.own.is_empty()
-            && let Some((thing, place)) = self.own_project()
-            && place.spread.is_some()
-        {
-            let narrowed = less(&place, &guard.own);
-            for name in self.names_of_projects() {
-                if self.is_own_name(&name) {
-                    out.named.push((name, Thing::Project(narrowed.clone())));
+                if found.is_some() {
+                    break;
                 }
             }
-            out.names = Names::Of(match thing {
-                Thing::Dependencies(_) => Thing::Dependencies(narrowed),
-                Thing::Constraints(_) => Thing::Constraints(narrowed),
-                _ => Thing::Project(narrowed),
-            });
-        }
-        for (name, pred) in &guard.named {
-            let known = out.named.iter().position(|(n, _)| n == name);
-            let place = match known.and_then(|k| out.named.get(k)) {
-                Some((_, Thing::Project(place))) => Some(place.clone()),
-                _ => self.project_named(name),
-            };
-            let Some(place) = place else {
-                continue;
-            };
-            let one = Thing::Project(less(&place, std::slice::from_ref(pred)));
-            match known.and_then(|k| out.named.get_mut(k)) {
-                Some(old) => old.1 = one,
-                None => out.named.push((name.clone(), one)),
+            match found {
+                Some(None) => {}
+                // Which of them goes by the other one.
+                Some(Some(Pred::Any(_))) if after => out.push(Pred::Unknown),
+                Some(Some(pred)) => out.push(pred),
+                None => out.push(Pred::Unknown),
             }
         }
-        if !guard.given.is_empty() {
-            let mut all = guard.given.clone();
-            all.extend(out.given.take());
-            out.given = Some(Pred::All(Rc::new(all)));
-        }
-        out.guard = Some(guard.clone());
+        out
     }
 
     /// Keep what holds from here until the token `until`.
     fn mark(&mut self, conds: &[Cond], until: usize) {
         let guard = self.guard(conds);
-        let mut of = Meaning::mark(self.at.get());
-        self.narrow(&guard, &mut of);
-        self.push_mark(Mark { until, of }, self.open.len());
+        let from = self.at.get();
+        let mark = Mark {
+            from,
+            until,
+            guard,
+            rest: false,
+        };
+        self.push_mark(mark, self.open.len());
     }
 
     /// The marks of the block `level`, counted from 1; 0 is the script.
@@ -705,71 +1094,38 @@ impl Reader<'_> {
         }
     }
 
-    /// Give what `of` has already what `rest` leaves of it too.
-    fn tighten(&self, rest: &Guard, of: &mut Meaning) {
-        if let Names::Of(
-            Thing::Project(place) | Thing::Dependencies(place) | Thing::Constraints(place),
-        ) = &mut of.names
-        {
-            *place = less(place, &rest.own);
-        }
-        for (name, thing) in &mut of.named {
-            let Thing::Project(place) = thing else {
-                continue;
-            };
-            if self.is_own_name(name) {
-                *place = less(place, &rest.own);
-            }
-            for (_, pred) in rest.named.iter().filter(|(n, _)| n == name) {
-                *place = less(place, std::slice::from_ref(pred));
-            }
-        }
-        if !rest.given.is_empty() {
-            let mut all = rest.given.clone();
-            all.extend(of.given.take());
-            of.given = Some(Pred::All(Rc::new(all)));
-        }
-    }
-
     /// Put a mark in the block `level`, counted from 1; 0 is the script.
     fn push_mark(&mut self, mark: Mark, level: usize) {
-        let at = self.at.get();
         let marks = self.marks_of(level);
-        // One that holds up to the end of the block takes the place of the last
-        // one that does, of which it has all that names mean.
-        let last = marks.iter().rposition(|mark| mark.until > at);
-        let last = last
-            .and_then(|k| marks.get_mut(k))
-            .map(|last| (last.until, &mut last.of));
-        let Some((usize::MAX, old)) = last.filter(|_| mark.until == usize::MAX) else {
+        // Those that hold up to the end of the block are one.
+        let whole = |m: &Mark| m.rest && m.until == usize::MAX && m.from <= mark.from;
+        if mark.rest
+            && mark.until == usize::MAX
+            && marks.iter().filter(|m| whole(m)).count() > 1
+            && let Some(first) = marks.iter().position(whole)
+            && let Some(second) = (first + 1..marks.len()).find(|k| whole(&marks[*k]))
+        {
+            let more = marks.remove(second);
+            marks[first].from = marks[first].from.max(more.from);
+            marks[first].guard.add(more.guard);
+        }
+        if marks.len() < MAX_MARKS {
             marks.push(mark);
             return;
-        };
-        let new = mark.of;
-        if !matches!(new.names, Names::Around) {
-            old.names = new.names;
         }
-        for (name, thing) in new.named {
-            match old.named.iter_mut().find(|(known, _)| *known == name) {
-                Some(known) => known.1 = thing,
-                None => old.named.push((name, thing)),
-            }
+        // One in another without end: what holds of any may hold of all.
+        let until = marks.iter().map(|m| m.until).max().unwrap_or(mark.until);
+        let mut guard = Guard::default();
+        for one in marks.drain(..).chain([mark]) {
+            guard.add(one.guard);
         }
-        old.given = match (old.given.take(), new.given) {
-            (Some(a), Some(b)) => {
-                let mut all = match a {
-                    Pred::All(all) => Rc::unwrap_or_clone(all),
-                    a => vec![a],
-                };
-                match all.len() {
-                    0..MAX_ONLY => all.push(b),
-                    MAX_ONLY => all.push(Pred::Unknown),
-                    _ => {}
-                }
-                Some(Pred::All(Rc::new(all)))
-            }
-            (a, b) => a.or(b),
-        };
+        guard.forget();
+        self.marks_of(level).push(Mark {
+            from: 0,
+            until,
+            guard,
+            rest: false,
+        });
     }
 
     /// What follows a `return`, a `break` or a `continue` is not run where that
@@ -786,66 +1142,43 @@ impl Reader<'_> {
             (_, None) if word == "break" && b.name == "switch" => true,
             _ => LOOPS.contains(&b.name.as_str()),
         };
-        // The blocks that it leaves, the outermost of them first.
+        // The block that it leaves.
         let level = self.open.iter().rposition(is_left).map_or(0, |k| k + 1);
-        let mut guards: Vec<Guard> = Vec::new();
-        let mut more = false;
+        let mut left = Guard::default();
+        let mut always = true;
         let outer = level.checked_sub(1).and_then(|k| self.open.get(k));
+        let of_a_case = word == "break" && outer.is_some_and(|b| b.name == "switch");
         let marks = outer.map_or(&self.marks, |b| &b.marks);
-        let of_marks = |marks: &[Mark]| -> Vec<Guard> {
-            let here = marks.iter().filter(|m| m.until > i);
-            here.filter_map(|m| m.of.guard.clone()).collect()
+        let here = |marks: &[Mark]| -> Vec<Mark> {
+            let here = marks.iter().filter(|m| m.until > i && !m.rest);
+            here.cloned().collect()
         };
-        guards.extend(of_marks(marks));
+        let mut own = here(marks);
+        // The conditions of the case that is left are the first ones, and hold
+        // up to where it ends.
+        let mut until = usize::MAX;
+        if of_a_case {
+            until = own.iter().map(|m| m.until).max().unwrap_or(until);
+            if !own.is_empty() {
+                own.remove(0);
+            }
+        }
+        for mark in own {
+            always = false;
+            left.add(mark.guard);
+        }
         for block in self.open.get(level..).unwrap_or_default() {
+            always = false;
             match &block.guard {
-                Some(guard) => guards.push(guard.clone()),
+                Some(guard) => left.add(guard.clone()),
                 // A loop or a closure, which can be run or not.
-                None => more = true,
+                None => left.more = true,
             }
-            guards.extend(of_marks(&block.marks));
-        }
-        if outer.is_some_and(|b| b.name == "switch" && word == "break") {
-            // It ends the case, and what it falls through to. The conditions of
-            // the case itself are the first ones.
-            let until = marks.iter().map(|m| m.until);
-            let until = until.filter(|u| *u > i && *u != usize::MAX).max();
-            let asks = guards
-                .iter()
-                .skip(1)
-                .any(|g| !g.own.is_empty() || !g.named.is_empty() || !g.given.is_empty());
-            if let Some(until) = until.filter(|_| asks) {
-                // For all that is left of the case, and not for the branch that
-                // leaves it.
-                let end = self.end_of(i);
-                self.at.set(end);
-                // And in the blocks within it up to their ends.
-                for one in level..=self.open.len() {
-                    self.upto.set(Some(one));
-                    let guard = self.guard(&[Cond::Open]);
-                    let mut of = Meaning::mark(end);
-                    self.narrow(&guard, &mut of);
-                    self.upto.set(None);
-                    let until = if one == level { until } else { usize::MAX };
-                    self.push_mark(Mark { until, of }, one);
-                }
-                self.at.set(i);
+            for mark in here(&block.marks) {
+                left.add(mark.guard);
             }
-            return;
         }
-        let always = guards.is_empty() && !more;
-        let mut left = Guard {
-            more,
-            ..Guard::default()
-        };
-        for guard in guards {
-            left.own.extend(guard.own);
-            left.named.extend(guard.named);
-            let given = guard.given.into_iter();
-            left.given
-                .extend(given.filter(|pred| *pred != Pred::IfThere));
-            left.more |= guard.more;
-        }
+        left.given.retain(|pred| *pred != Pred::IfThere);
         // `val x = name.y ?: return`
         let elvis = (i.checked_sub(2)).filter(|k| self.is(*k, '?') && self.is(k + 1, ':'));
         if let Some(elvis) = elvis {
@@ -853,99 +1186,293 @@ impl Reader<'_> {
                 .toks
                 .get(self.start_of(elvis)..elvis)
                 .unwrap_or_default();
-            let guard = self.guard(&[Cond::Is(Rc::new(of.to_vec()), true)]);
-            let unread = |all: &[Pred]| all.iter().map(|_| Pred::Unknown).collect::<Vec<_>>();
-            left.own.extend(unread(&guard.own));
-            left.given.extend(unread(&guard.given));
-            let named = guard
-                .named
-                .into_iter()
-                .map(|(name, _)| (name, Pred::Unknown));
-            left.named.extend(named);
-        } else if always {
+            let mut guard = self.guard(&[Cond::Either(Rc::new(of.to_vec()))]);
+            guard.given.retain(|pred| *pred == Pred::Unknown);
+            left.add(guard);
+        } else if always && !of_a_case {
             // Nothing that follows is run at all.
-            match self.own_project() {
-                Some((_, place)) if place.spread.is_some() => left.own.push(Pred::Unknown),
-                Some(_) => left.given.push(Pred::Unknown),
-                None => {}
-            }
+            let turns = self.turns().into_iter();
+            left.of.extend(turns.map(|turn| (turn, Pred::Unknown)));
+            left.given.push(Pred::Unknown);
         }
-        // Behind a `break` it goes by the order of the projects too.
+        // Behind a `break` of a loop it goes by the order of the elements too.
+        let by_order = word == "break" && !of_a_case;
         let not = |all: Vec<Pred>, more: bool| {
-            if all.len() > MAX_CONDS {
+            if all.len() > MAX_CONDS || by_order {
                 return Pred::Unknown;
             }
             let not = Pred::Not(Rc::new(Pred::All(Rc::new(all))));
-            if word == "break" {
-                Pred::Unknown
-            } else if more {
-                perhaps(not)
-            } else {
-                not
-            }
+            if more { perhaps(not) } else { not }
         };
-        let mut rest = Guard::default();
-        let sides = [!left.own.is_empty(), !left.given.is_empty()];
-        let mut names: Vec<String> = left.named.iter().map(|(name, _)| name.clone()).collect();
-        names.sort_unstable();
-        names.dedup();
-        // One that goes by two projects is not told apart.
-        let more = left.more || sides.iter().filter(|s| **s).count() + names.len() > 1;
-        if sides[0] {
-            rest.own.push(not(left.own, more));
-        }
-        if sides[1] {
-            rest.given.push(not(left.given, more));
-        }
-        for name in names {
-            let of = left.named.iter().filter(|(n, _)| *n == name);
-            let of = of.map(|(_, pred)| pred.clone()).collect();
-            rest.named.push((name, not(of, more)));
-        }
-        if rest.own.is_empty() && rest.named.is_empty() && rest.given.is_empty() {
+        let mut turns: Vec<usize> = left.of.iter().map(|(turn, _)| *turn).collect();
+        turns.sort_unstable();
+        turns.dedup();
+        // One that goes by two of them is not told apart.
+        let sides = turns.len() + usize::from(!left.given.is_empty());
+        let more = left.more || sides > 1;
+        if sides == 0 {
             return;
         }
-        // Those that are in one another have what is left each for itself. The
-        // branch that leaves them ends here.
-        let end = self.end_of(i);
-        self.at.set(end);
-        let all = self.open.len();
-        for level in level..=all {
-            // What holds up to the end of the block, and what does for less:
-            // the rest of a `case`.
-            let marks = std::mem::take(self.marks_of(level));
-            let marks = marks.into_iter().filter(|mark| mark.until > end);
-            let (whole, mut parts): (Vec<Mark>, Vec<Mark>) =
-                marks.partition(|mark| mark.until == usize::MAX);
-            *self.marks_of(level) = whole;
-            let mut of = Meaning::mark(i);
-            self.upto.set(Some(level));
-            self.narrow(&rest, &mut of);
-            for part in &mut parts {
-                self.tighten(&rest, &mut part.of);
-            }
-            self.upto.set(None);
-            // It is no condition of what follows.
-            of.guard = None;
-            let until = usize::MAX;
-            self.push_mark(Mark { until, of }, level);
-            self.marks_of(level).extend(parts);
+        let mut rest = Guard::default();
+        for turn in turns {
+            let of = left.of.iter().filter(|(of, _)| *of == turn);
+            let of = of.map(|(_, pred)| pred.clone()).collect();
+            rest.of.push((turn, not(of, more)));
         }
-        self.at.set(i);
+        if !left.given.is_empty() {
+            rest.given.push(not(left.given, more));
+        }
+        // The branch that leaves ends here.
+        let mark = Mark {
+            from: self.end_of(i),
+            until,
+            guard: rest,
+            rest: true,
+        };
+        self.push_mark(mark, level);
     }
 }
 
-/// `place` with only those that meet `preds` too.
-fn less(place: &Place, preds: &[Pred]) -> Place {
-    let mut place = place.clone();
-    if let Some(spread) = &mut place.spread {
-        if spread.only.len() + preds.len() > MAX_ONLY {
-            spread.partly = true;
-        } else {
-            spread.only.extend(preds.iter().cloned().map(Rc::new));
+impl Guard {
+    /// Hold to what `more` says too.
+    fn add(&mut self, more: Guard) {
+        for one in more.of {
+            if !self.of.contains(&one) {
+                self.of.push(one);
+            }
+        }
+        for one in more.given {
+            if !self.given.contains(&one) {
+                self.given.push(one);
+            }
+        }
+        self.more |= more.more;
+        if self.of.len() + self.given.len() > MAX_ONLY {
+            self.forget();
         }
     }
-    place
+
+    /// Keep only that something decides.
+    fn forget(&mut self) {
+        let mut turns: Vec<usize> = self.of.iter().map(|(turn, _)| *turn).collect();
+        turns.sort_unstable();
+        turns.dedup();
+        self.of = turns
+            .into_iter()
+            .map(|turn| (turn, Pred::Unknown))
+            .collect();
+        if !self.given.is_empty() {
+            self.given = vec![Pred::Unknown];
+        }
+    }
+}
+
+/// Whether a value is a list that is written out: `["a"]`, `listOf("a")`.
+fn is_a_list(value: &[Tok]) -> bool {
+    let inner = match value {
+        [open, inner @ .., close] if open.is_p('[') && close.is_p(']') => inner,
+        [make, open, inner @ .., close]
+            if ["listOf", "setOf"].iter().any(|n| make.is_id(n))
+                && open.is_p('(')
+                && close.is_p(')') =>
+        {
+            inner
+        }
+        _ => return false,
+    };
+    (inner.iter()).all(|t| matches!(t.kind, Kind::Ident | Kind::Str) || t.is_p(','))
+}
+
+/// Whether a text of a loop meets `pred`. `None`: that is not known.
+fn holds(pred: &Pred, text: &str) -> Option<bool> {
+    match pred {
+        Pred::Among { yes, .. } if yes.iter().any(|t| t == text) => Some(true),
+        Pred::Among { open, .. } if open.iter().any(|t| t == text) => None,
+        Pred::Among { .. } => Some(false),
+        Pred::Not(one) => holds(one, text).map(|is| !is),
+        Pred::All(all) => holds_all(all, text),
+        Pred::One(all) => {
+            let mut known = Some(false);
+            for one in all {
+                match holds(one, text) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => known = None,
+                }
+            }
+            known
+        }
+        _ => None,
+    }
+}
+
+fn holds_all(all: &[Pred], text: &str) -> Option<bool> {
+    let mut known = Some(true);
+    for one in all {
+        match holds(one, text) {
+            Some(false) => return Some(false),
+            Some(true) => {}
+            None => known = None,
+        }
+    }
+    known
+}
+
+/// What a value of the script is, as far as a condition on texts goes.
+#[derive(Debug, Clone, PartialEq)]
+enum Known {
+    /// A text, and whether it is one of Groovy's with values in it.
+    Text(String, bool),
+    Texts(Vec<String>),
+    Flag(bool),
+    Number(i64),
+    Null,
+}
+
+/// The expression that all of `toks` is.
+fn condition_of(toks: &[Tok], kotlin: bool) -> Option<Expr> {
+    match &parsed(toks, kotlin)[..] {
+        [Stmt::Expr(e)] => Some(e.clone()),
+        _ => None,
+    }
+}
+
+fn truth(of: &Known, kotlin: bool) -> Option<bool> {
+    match of {
+        Known::Flag(is) => Some(*is),
+        // Only Groovy asks that of anything else.
+        _ if kotlin => None,
+        Known::Text(text, _) => Some(!text.is_empty()),
+        Known::Texts(all) => Some(!all.is_empty()),
+        Known::Number(n) => Some(*n != 0),
+        Known::Null => Some(false),
+    }
+}
+
+/// The value of an expression, where all that it has are texts. `names`: what a
+/// name is, by how deep one goes into another.
+fn known_of(
+    e: &Expr,
+    kotlin: bool,
+    names: &dyn Fn(&str, usize) -> Option<Known>,
+    depth: usize,
+) -> Option<Known> {
+    let of = |e: &Expr| known_of(e, kotlin, names, depth);
+    Some(match e {
+        Expr::Text(parts, filled) => {
+            let mut out = String::new();
+            for part in parts {
+                match part {
+                    Piece::Text(text) => out.push_str(text),
+                    Piece::Of(e) => match of(e)? {
+                        Known::Text(text, _) => out.push_str(&text),
+                        Known::Number(n) => out.push_str(&n.to_string()),
+                        _ => return None,
+                    },
+                }
+            }
+            Known::Text(out, *filled && !kotlin)
+        }
+        Expr::Number(n) => Known::Number(*n),
+        Expr::Flag(is) => Known::Flag(*is),
+        Expr::Null => Known::Null,
+        Expr::Name(name) => names(name, depth)?,
+        Expr::List(all) => {
+            let mut out = Vec::new();
+            for arg in all.iter() {
+                match of(&arg.value)? {
+                    Known::Text(text, false) if !arg.spread && arg.name.is_none() => out.push(text),
+                    _ => return None,
+                }
+            }
+            Known::Texts(out)
+        }
+        Expr::Not(e) => Known::Flag(!truth(&of(e)?, kotlin)?),
+        Expr::Two(Op::And | Op::Or, a, b) => {
+            let ends = matches!(e, Expr::Two(Op::Or, ..));
+            let is = |e: &Expr| of(e).and_then(|of| truth(&of, kotlin));
+            match (is(a), is(b)) {
+                (Some(is), _) | (_, Some(is)) if is == ends => Known::Flag(ends),
+                (Some(_), Some(_)) => Known::Flag(!ends),
+                _ => return None,
+            }
+        }
+        Expr::Two(op @ (Op::Is | Op::IsNot), a, b) => {
+            let is = match (of(a)?, of(b)?) {
+                (Known::Text(a, _), Known::Text(b, _)) => a == b,
+                (Known::Number(a), Known::Number(b)) => a == b,
+                (Known::Flag(a), Known::Flag(b)) => a == b,
+                (Known::Null, Known::Null) => true,
+                (Known::Null, _) | (_, Known::Null) => false,
+                _ => return None,
+            };
+            Known::Flag(is == (*op == Op::Is))
+        }
+        Expr::Two(op @ (Op::In | Op::NotIn), one, all) => {
+            let is = among(&of(all)?, &of(one)?, kotlin)?;
+            Known::Flag(is == (*op == Op::In))
+        }
+        Expr::Two(Op::Plus, a, b) => match (of(a)?, of(b)?) {
+            (Known::Text(a, _), Known::Text(b, _)) => Known::Text(a + &b, false),
+            (Known::Texts(mut a), Known::Texts(b)) => {
+                a.extend(b);
+                Known::Texts(a)
+            }
+            (Known::Texts(mut a), Known::Text(b, false)) => {
+                a.push(b);
+                Known::Texts(a)
+            }
+            _ => return None,
+        },
+        Expr::Choice(cond, a, b) => match truth(&of(cond)?, kotlin)? {
+            true => of(a)?,
+            false => of(b)?,
+        },
+        Expr::As(e, to) if to == "String" || to.starts_with("List") || to.starts_with("Set") => {
+            of(e)?
+        }
+        Expr::Call(None, name, args)
+            if kotlin && ["listOf", "setOf", "arrayOf"].contains(&name.as_str()) =>
+        {
+            of(&Expr::List(args.clone()))?
+        }
+        Expr::Call(Some((on, Dot::Plain)), name, args) => {
+            let on = of(on)?;
+            let args: Option<Vec<Known>> = args
+                .iter()
+                .map(|arg| of(&arg.value).filter(|_| arg.name.is_none() && !arg.spread))
+                .collect();
+            match (&on, name.as_str(), &args?[..]) {
+                (Known::Texts(_), "contains", [one]) => Known::Flag(among(&on, one, kotlin)?),
+                (Known::Texts(all), "isEmpty", []) => Known::Flag(all.is_empty()),
+                (Known::Texts(_), "toSet" | "toList", []) => on.clone(),
+                (Known::Text(text, _), "isEmpty", []) => Known::Flag(text.is_empty()),
+                (Known::Text(text, _), "toString", []) => Known::Text(text.clone(), false),
+                (Known::Text(a, false), "equals", [Known::Text(b, false)]) => Known::Flag(a == b),
+                (Known::Text(a, _), "startsWith", [Known::Text(b, _)]) => {
+                    Known::Flag(a.starts_with(b.as_str()))
+                }
+                (Known::Text(a, _), "endsWith", [Known::Text(b, _)]) => {
+                    Known::Flag(a.ends_with(b.as_str()))
+                }
+                (Known::Text(a, _), "contains", [Known::Text(b, _)]) => {
+                    Known::Flag(a.contains(b.as_str()))
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// Whether `one` is in the list or the text `all`.
+fn among(all: &Known, one: &Known, kotlin: bool) -> Option<bool> {
+    match (all, one) {
+        // A text with values in it is equal to no other one there.
+        (Known::Texts(all), Known::Text(one, false)) => Some(all.contains(one)),
+        (Known::Text(all, _), Known::Text(one, _)) if kotlin => Some(all.contains(one.as_str())),
+        _ => None,
+    }
 }
 
 /// The condition of a branch: whether `on` is one of what `asked` has, with

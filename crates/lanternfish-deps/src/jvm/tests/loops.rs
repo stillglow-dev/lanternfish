@@ -1,5 +1,6 @@
 //! Loops, and what decides in them, as Gradle 7.6, 8.14 and 9.2 have it.
 
+use super::blocks::{check, check_each};
 use super::{one, raw, rows_of_c, run};
 
 /// The rows of `g:c` that settings give the scripts in `mods`, as folder and
@@ -124,6 +125,16 @@ fn what_a_loop_of_settings_includes_is_not_dropped() {
             "x=2 y=2? y=1?",
         ),
         (
+            "fileTree(dir: 'mods', include: '/*/build.gradle', exclude: 'y').each { f -> @ }",
+            FILE,
+            "x=2 y=2? y=1?",
+        ),
+        (
+            "fileTree(dir: 'mods', includes: ['x/', 'y'], excludes: ['z/']).each { f -> @ }",
+            FILE,
+            "x=2 y=2? y=1?",
+        ),
+        (
             "fileTree('mods') { exclude 'y/build.gradle' }.each { f -> @ }",
             FILE,
             "x=2 y=2? y=1?",
@@ -226,4 +237,347 @@ fn a_loop_in_a_loop_over_children_leaves_the_projects_known() {
         );
         assert_eq!(raw(one(&run(&files), "a/a.gradle", "g:o")), Some("2"));
     }
+}
+
+/// A condition on what a loop goes over decides for which projects its body is,
+/// in each form of a loop and of a condition.
+#[test]
+fn a_condition_on_the_text_of_a_loop_counts() {
+    check(
+        false,
+        &[
+            (
+                "['a', 'b'].each { n -> if (n != 'a') project(\":$n\") { @D@ } }",
+                "b",
+            ),
+            (
+                "['a', 'b'].each { if (it != 'a') project(\":$it\") { @D@ } }",
+                "b",
+            ),
+            (
+                "['a', 'b'].each { n -> if (n == 'a') { println n } else project(\":$n\") { @D@ } }",
+                "b",
+            ),
+            (
+                "['a', 'b'].each { n -> if (n == 'a') return\n project(\":$n\") { @D@ } }",
+                "b",
+            ),
+            (
+                "['a', 'b'].each { n -> project(\":$n\") { if (n == 'a') return\n @D@ } }",
+                "b",
+            ),
+            (
+                "['a', 'b'].each { n -> def p = project(\":$n\"); if (n == 'a') return\n p.@D@ }",
+                "b",
+            ),
+            (
+                "['a', 'b'].each { n -> def p = \":$n\"; if (p != ':a') project(\":$n\").@D@ }",
+                "b",
+            ),
+            (
+                "['a', 'b'].each { n -> def skip = n == 'a'; if (!skip) project(\":$n\").@D@ }",
+                "b",
+            ),
+            (
+                "['a', 'b'].each { n -> n != 'a' && project(\":$n\").@D@ }",
+                "b",
+            ),
+            (
+                "['a', 'b'].each { n -> n == 'a' || project(\":$n\").@D@ }",
+                "b",
+            ),
+            (
+                "['a', 'b'].each { n -> n == 'a' ? println(n) : project(\":$n\").@D@ }",
+                "b",
+            ),
+            (
+                "['a', 'b'].each { n -> switch (n) { case 'a': break; default: project(\":$n\").@D@ } }",
+                "b",
+            ),
+            (
+                "['a', 'b', 'c-bom'].each { n -> switch (n) { case 'a': case 'b': project(\":$n\").@D@; break; default: println n } }",
+                "a b",
+            ),
+            (
+                "for (n in ['a', 'b', 'c-bom']) { if (n == 'b') continue; project(\":$n\").@D@ }",
+                "a c-bom",
+            ),
+            (
+                "for (String n : ['a', 'b']) if (n != 'a') project(\":$n\").@D@",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "def all = ['a', 'b']\nfor (n in all) { if (n.startsWith('a')) continue; project(\":$n\").@D@ }",
+                "b",
+            ),
+            (
+                "def skip = ['a']\n['a', 'b'].each { n -> if (n in skip) return\n project(\":$n\").@D@ }",
+                "b",
+            ),
+            (
+                "def skip = 'a'\n['a', 'b'].each { n -> if (n != skip) project(\":$n\").@D@ }",
+                "b",
+            ),
+            (
+                "ext.skip = ['a']\n['a', 'b'].each { n -> if (!skip.contains(n)) project(\":$n\").@D@ }",
+                "b",
+            ),
+            (
+                "['a', 'b'].each { n -> if (n.endsWith('b') && !n.isEmpty()) project(\":$n\").@D@ }",
+                "b",
+            ),
+            (
+                "['a', 'b'].findAll { it != 'a' }.each { project(\":$it\").@D@ }",
+                "b",
+            ),
+            (
+                "['a', 'b'].collect { \":$it\" }.each { p -> if (p != ':a') project(p).@D@ }",
+                "b",
+            ),
+            // It decides for others too that are named in the loop.
+            (
+                "['a', 'b'].each { n -> if (n == 'z') project(':c-bom').@D@ }",
+                "",
+            ),
+            (
+                "['a', 'b'].each { n -> if (n == 'a') project(':c-bom').@D@ }",
+                "c-bom",
+            ),
+            (
+                "['x', 'y'].each { m -> ['a', 'b'].each { n -> if (n != 'a') project(\":$n\").@D@ } }",
+                "b",
+            ),
+            (
+                "['x', 'y'].each { m -> ['a', 'b'].each { n -> if (m == 'x') project(\":$n\").@D@ } }",
+                "a b",
+            ),
+            (
+                "['x', 'y'].each { m -> ['a', 'b'].each { n -> if (m == 'z') project(\":$n\").@D@ } }",
+                "",
+            ),
+            // It is not known, or goes by the order of them. What decides for all
+            // of them alike makes no difference, as `if (x)` makes none.
+            (
+                "['a', 'b'].each { n -> if (n =~ 'a') return\n project(\":$n\").@D@ }",
+                "a? b?",
+            ),
+            (
+                "['a', 'b'].each { n -> if (x(n)) return\n project(\":$n\").@D@ }",
+                "a? b?",
+            ),
+            (
+                "['a', 'b'].each { n -> if (n == \"${z}\") return\n project(\":$n\").@D@ }",
+                "a? b?",
+            ),
+            (
+                "['a', 'b'].eachWithIndex { n, i -> if (i == 0) return\n project(\":$n\").@D@ }",
+                "a? b?",
+            ),
+            (
+                "['a', 'b'].any { n -> project(\":$n\").@D@; n == 'a' }",
+                "a? b?",
+            ),
+            (
+                "for (n in ['a', 'b', 'c-bom']) { if (n == 'b') break; project(\":$n\").@D@ }",
+                "a? b? c-bom?",
+            ),
+            (
+                "def l = ['a']\nif (z) l << 'b'\n['a', 'b'].each { n -> if (n in l) return\n project(\":$n\").@D@ }",
+                "a? b?",
+            ),
+            (
+                "['x', 'y'].each { m -> ['a', 'b'].each { n -> if (m =~ 'x') project(\":$n\").@D@ } }",
+                "a b",
+            ),
+        ],
+    );
+    check(
+        true,
+        &[
+            (
+                "listOf(\"a\", \"b\").forEach { n -> if (n == \"a\") return@forEach\n project(\":$n\") { @D@ } }",
+                "b",
+            ),
+            (
+                "listOf(\"a\", \"b\").forEach { if (it != \"a\") project(\":$it\") { @D@ } }",
+                "b",
+            ),
+            (
+                "for (n in listOf(\"a\", \"b\")) { when (n) { \"a\" -> {}\n else -> project(\":$n\") { @D@ } } }",
+                "b",
+            ),
+            (
+                "for (n in listOf(\"a\", \"b\")) { if (n == \"a\") continue\n project(\":$n\") { @D@ } }",
+                "b",
+            ),
+            (
+                "listOf(\"a\", \"b\").filter { it != \"a\" }.forEach { project(\":$it\") { @D@ } }",
+                "b",
+            ),
+            (
+                "listOf(\"a\", \"b\").filterNot { it == \"a\" }.forEach { project(\":$it\") { @D@ } }",
+                "b",
+            ),
+            (
+                "val skip = setOf(\"a\")\nlistOf(\"a\", \"b\").forEach { n -> if (n !in skip) project(\":$n\") { @D@ } }",
+                "b",
+            ),
+            (
+                "listOf(\"a\", \"b\").forEachIndexed { i, n -> if (i > 0) project(\":$n\") { @D@ } }",
+                "a? b?",
+            ),
+        ],
+    );
+}
+
+/// What leaves a block that is run later leaves that block alone, and holds for
+/// what follows in it.
+#[test]
+fn a_return_in_a_block_that_is_run_later_counts_there() {
+    check_each(
+        false,
+        &[
+            (
+                "plugins.withId('java') { if (name == 'a') return\n @D@ }",
+                "b c-bom",
+            ),
+            (
+                "plugins.withId('java') { p -> if (project.name == 'a') { return }\n @D@ }",
+                "b c-bom",
+            ),
+            (
+                "plugins.withId('java') { if (name != 'a') { @D@ } }",
+                "b c-bom",
+            ),
+            (
+                "plugins.withId('java') { if (path in [':a']) return }\n @D@",
+                "a b c-bom",
+            ),
+            (
+                "plugins.withType(JavaPlugin) { if (name.startsWith('c')) return\n @D@ }",
+                "a b",
+            ),
+            (
+                "project.plugins.withType(JavaPlugin).configureEach { if (name == 'a') return\n @D@ }",
+                "b c-bom",
+            ),
+            ("afterEvaluate { if (name == 'a') return\n @D@ }", "b c-bom"),
+            (
+                "plugins.withId('java') { if (x) return\n @D@ }",
+                "a b c-bom",
+            ),
+            (
+                "plugins.withId('java') { if (name =~ 'a') return\n @D@ }",
+                "a? b? c-bom?",
+            ),
+            // Those have a name of their own.
+            (
+                "pluginManager.withPlugin('java') { if (name == 'a') return\n @D@ }",
+                "a? b? c-bom?",
+            ),
+            (
+                "pluginManager.withPlugin('java') { if (project.name == 'a') return\n @D@ }",
+                "b c-bom",
+            ),
+            (
+                "tasks.register('x') { if (name == 'a') return\n @D@ }",
+                "a? b? c-bom?",
+            ),
+            (
+                "configurations.all { if (project.name == 'a') return\n project.@D@ }",
+                "b c-bom",
+            ),
+        ],
+    );
+    check_each(
+        true,
+        &[
+            (
+                "plugins.withId(\"java\") { if (name == \"a\") return@withId\n @D@ }",
+                "b c-bom",
+            ),
+            (
+                "plugins.withType<JavaPlugin> { if (name == \"a\") return@withType\n @D@ }",
+                "b c-bom",
+            ),
+            (
+                "pluginManager.withPlugin(\"java\") { if (project.name == \"a\") return@withPlugin\n @D@ }",
+                "b c-bom",
+            ),
+        ],
+    );
+}
+
+/// A condition holds for the project whatever name it has, and a name for
+/// whatever it goes by.
+#[test]
+fn a_condition_counts_for_each_name_of_the_project() {
+    check_each(
+        false,
+        &[
+            (
+                "switch (name) { case 'a': def q = project; q.@D@; break }",
+                "a",
+            ),
+            ("def q = project; if (name == 'a') q.@D@", "a"),
+            ("def q = it; if (name == 'a') return\n q.@D@", "b c-bom"),
+            (
+                "def isA = name == 'a'; afterEvaluate { if (isA) return\n @D@ }",
+                "b c-bom",
+            ),
+            (
+                "def m = name; def isA = m == 'a'; if (isA) return\n @D@",
+                "b c-bom",
+            ),
+            ("name != 'a' && @D@", "b c-bom"),
+            ("name != 'a' ? @D@ : null", "b c-bom"),
+            ("name == 'a' ? null : @D@", "b c-bom"),
+            ("if (name == 'a') return @D@", "a"),
+            ("if (name == 'a') return @D@\n else println 'x'", "a"),
+            ("if (name == 'a') rootProject.@D@", "root"),
+            ("if (name == 'z') rootProject.@D@", ""),
+            ("if (it.file('x').exists()) rootProject.@D@", "root"),
+        ],
+    );
+    check(
+        false,
+        &[
+            // A name without a receiver is that of the script here.
+            (
+                "subprojects.each { p -> p.dependencies { if (name == 'a') implementation 'g:c:1.4' } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "subprojects.each { p -> p.dependencies { if (p.name == 'a') implementation 'g:c:1.4' } }",
+                "a",
+            ),
+            (
+                "childProjects.each { name, p -> if (name == 'a') return\n p.@D@ }",
+                "a? b? c-bom?",
+            ),
+        ],
+    );
+    check_each(
+        true,
+        &[
+            ("val q = project; if (name == \"a\") q.@D@", "a"),
+            (
+                "val q = this; if (name == \"a\") return@subprojects\n q.@D@",
+                "b c-bom",
+            ),
+        ],
+    );
+    check(
+        true,
+        &[
+            (
+                "fun Project.isA() = name == \"a\"\nsubprojects { if (isA()) return@subprojects\n @D@ }",
+                "a? b? c-bom?",
+            ),
+            (
+                "val Project.isA get() = name == \"a\"\nsubprojects { if (isA) return@subprojects\n @D@ }",
+                "a? b? c-bom?",
+            ),
+        ],
+    );
 }

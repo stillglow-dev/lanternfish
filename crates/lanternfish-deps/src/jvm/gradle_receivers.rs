@@ -37,6 +37,14 @@ pub(super) struct Spread {
     pub partly: bool,
     /// It may be for the project of the script instead.
     pub or_own: bool,
+    /// The closure or the loop that is run for each of them, by where its block
+    /// opens. What decides in it which of them come to a statement is looked
+    /// for by this, whatever name the project has there.
+    pub turn: Option<usize>,
+    /// The loop over texts that the paths are made of, and the text of each.
+    pub by: Option<(usize, Vec<String>)>,
+    /// They are counted from the element of another loop.
+    pub after: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +73,9 @@ impl Spread {
             only: Vec::new(),
             partly: false,
             or_own: false,
+            turn: None,
+            by: None,
+            after: false,
         }
     }
 
@@ -97,6 +108,14 @@ pub(super) enum Pred {
     One(Vec<Pred>),
     /// It is looked first if a project is there: `if (findProject(":x"))`.
     IfThere,
+    /// Which texts of a loop meet it, and of which that is not known. It is
+    /// asked of no project.
+    Among {
+        yes: Vec<String>,
+        open: Vec<String>,
+    },
+    /// There is one of these projects.
+    Any(Rc<Spread>),
     /// More than is read.
     Unknown,
 }
@@ -158,6 +177,7 @@ impl Place {
                 partly: false,
                 or_own: false,
                 of_root,
+                by: None,
                 ..
             } if only.is_empty() && !self.buildscript => Some((paths, *of_root)),
             _ => None,
@@ -198,8 +218,9 @@ pub(super) enum Thing {
     /// `dependencies`
     Dependencies(Place),
     Constraints(Place),
-    /// Each of these texts, as in `["a", "b"].each { configurations[it] }`.
-    Texts(Vec<String>),
+    /// Each of these texts, as in `["a", "b"].each { configurations[it] }`, and
+    /// the loop that goes over them where it is one at a time.
+    Texts(Vec<String>, Option<usize>),
     /// A configuration of its own, that no classpath has a part in.
     Apart,
     /// Something that is known to have no meaning for versions: a task, a
@@ -271,8 +292,11 @@ pub(super) struct Meaning {
     pub once: bool,
     /// It is the closure of a rule, which is read as a whole, or in one.
     pub rule: bool,
-    /// What the project of the script has to meet for it to run.
-    pub given: Option<Pred>,
+    /// It is run for each of some projects or texts, and [`Spread::turn`] is
+    /// where it opens.
+    pub turn: bool,
+    /// What it is run on has no name of its own, as a plugin.
+    pub nameless: bool,
     /// What decides if it is run, where that is a condition.
     pub guard: Option<Guard>,
     /// What holds in it from one token to another.
@@ -292,26 +316,6 @@ const RULES: &[&str] = &[
 ];
 
 impl Meaning {
-    /// What is no block, and means what is around it.
-    pub(super) fn mark(at: usize) -> Meaning {
-        Meaning {
-            open: at,
-            name: String::new(),
-            names: Names::Around,
-            it: None,
-            named: Vec::new(),
-            closure: false,
-            function: false,
-            class: false,
-            once: true,
-            rule: false,
-            given: None,
-            guard: None,
-            marks: Vec::new(),
-            on: None,
-        }
-    }
-
     fn receiver(&self) -> Option<&Thing> {
         match &self.names {
             Names::Around => None,
@@ -355,6 +359,29 @@ const DELEGATES: &[&str] = &["with", "tap", "identity", "run", "apply"];
 
 /// Those that hand it over as `it` alone.
 const HANDS: &[&str] = &["also", "let", "takeIf", "takeUnless"];
+
+/// Those that end before the last element.
+const ENDS: &[&str] = &[
+    "any",
+    "every",
+    "none",
+    "all",
+    "find",
+    "first",
+    "firstOrNull",
+    "last",
+    "takeWhile",
+];
+
+/// Blocks whose receiver has no name, so that `name` is that of the project.
+const NAMELESS: &[&str] = &[
+    "ext",
+    "java",
+    "publishing",
+    "repositories",
+    "sourceSets",
+    "tasks",
+];
 
 /// Calls of a list or a map that hand a closure each element as `it` alone.
 pub(super) const EACH: &[&str] = &[
@@ -728,8 +755,11 @@ pub(super) struct Reader<'t> {
     pub branches: Branches,
     /// How many of them count, while the value of a variable is read.
     within: Cell<Option<usize>>,
-    /// Only so many of the open blocks count for the time being.
-    pub(super) upto: Cell<Option<usize>>,
+    /// Conditions are read too.
+    pub(super) decides: bool,
+    /// Functions and values of the script that are run on a project:
+    /// `fun Project.f()`.
+    of_projects: HashSet<&'t str>,
     /// What the variables stand for that were read.
     values: RefCell<HashMap<String, Thing>>,
 }
@@ -849,7 +879,12 @@ impl<'t> Reader<'t> {
             marks: Vec::new(),
             branches: Branches::default(),
             within: Cell::new(None),
-            upto: Cell::new(None),
+            decides: false,
+            of_projects: if kotlin {
+                of_projects(toks)
+            } else {
+                HashSet::new()
+            },
             values: RefCell::default(),
         }
     }
@@ -866,24 +901,14 @@ impl<'t> Reader<'t> {
     }
 
     fn blocks(&self) -> &[Meaning] {
-        let all = self.within.get().or(self.upto.get());
-        let all = all.unwrap_or(self.open.len());
+        let all = self.within.get().unwrap_or(self.open.len());
         self.open.get(..all).unwrap_or(&self.open)
     }
 
     /// All that gives names a meaning at the token that is read, the innermost
-    /// first: the open blocks, and what holds in them.
+    /// first.
     pub(super) fn meanings(&self) -> impl Iterator<Item = &Meaning> {
-        let at = self.at.get();
-        // In the value of a variable it is that of another place.
-        let here = self.within.get().is_none();
-        let holds = move |mark: &&Mark| here && at < mark.until;
-        let of_blocks = self.blocks().iter().rev().flat_map(move |block| {
-            let marks = block.marks.iter().rev().filter(holds).map(|mark| &mark.of);
-            marks.chain([block])
-        });
-        let marks = self.marks.iter().rev().filter(holds);
-        of_blocks.chain(marks.map(|mark| &mark.of))
+        self.blocks().iter().rev()
     }
 
     pub(super) fn tok(&self, k: usize) -> Option<&'t Tok> {
@@ -905,11 +930,9 @@ impl<'t> Reader<'t> {
     /// bracket before it is at `bracket`.
     pub(super) fn enter(&mut self, i: usize, bracket: Option<usize>) {
         self.at.set(i);
-        let guard = self.guard_at(i);
+        let guard = if self.decides { self.guard_at(i) } else { None };
         let mut found = self.meaning(i, bracket);
-        if let Some(guard) = guard {
-            self.narrow(&guard, &mut found);
-        }
+        found.guard = guard;
         let given = found.it.clone().unwrap_or_default();
         let (mut names, taken_apart) = self.parameters(i);
         if let Some(head) = self.lambda(i) {
@@ -942,15 +965,29 @@ impl<'t> Reader<'t> {
             let things = things.into_iter().chain(std::iter::repeat(Thing::Unknown));
             found.named.extend(names.into_iter().zip(things));
         }
-        if found.name == "for" && self.ends_early(i) {
-            // It goes by the order of the projects which of them it comes to.
-            for (_, thing) in &mut found.named {
-                if let Thing::Project(place) = thing
-                    && let Some(spread) = &mut place.spread
-                {
-                    spread.only.push(Rc::new(Pred::Unknown));
+        let things = found.named.iter_mut().map(|(_, thing)| thing);
+        let names = match &mut found.names {
+            Names::Of(thing) => Some(thing),
+            Names::Around => None,
+        };
+        for thing in things.chain(&mut found.it).chain(names) {
+            match thing {
+                Thing::Texts(_, turn @ None) => (*turn, found.turn) = (Some(i), true),
+                thing => {
+                    let spread = place_in(thing).and_then(|place| place.spread.as_mut());
+                    if let Some(spread) = spread.filter(|spread| spread.turn.is_none()) {
+                        (spread.turn, found.turn) = (Some(i), true);
+                    }
                 }
             }
+        }
+        // These end with the first element that something holds of, and it goes
+        // by the order of them which ones it comes to.
+        // `all {` of a container of Gradle's is run on each of them.
+        let ends = ENDS.contains(&found.name.as_str())
+            && (found.name != "all" || matches!(found.names, Names::Around));
+        if found.turn && (ends || (found.name == "for" && self.ends_early(i))) {
+            found.guard = Some(Guard::open(i));
         }
         self.open.push(found);
     }
@@ -1058,7 +1095,8 @@ impl<'t> Reader<'t> {
             // One alone, as that of a declaration.
             once: i == 0,
             rule: self.blocks().last().is_some_and(|b| b.rule),
-            given: None,
+            turn: false,
+            nameless: false,
             guard: None,
             marks: Vec::new(),
             on: None,
@@ -1106,6 +1144,14 @@ impl<'t> Reader<'t> {
             return out;
         }
         set(self.given(start, name, args, i), &mut out);
+        if matches!(out.names, Names::Of(Thing::Other)) {
+            let on = (start < name).then(|| self.read(start, self.end_of_receiver(name), 0));
+            // `withPlugin` hands on a description, which has a name.
+            out.nameless = match on {
+                Some(on) => matches!(on, Thing::Plugins(_)) && text != "withPlugin",
+                None => NAMELESS.contains(&text),
+            };
+        }
         out.rule = RULES.contains(&text);
         out
     }
@@ -1282,7 +1328,7 @@ impl<'t> Reader<'t> {
                 with_it(on.map_or(Thing::Unknown, |of| self.element(of, call, args))).runs(false)
             }
             // `all {` of a list asks something of each element.
-            "all" if matches!(on, Some(Thing::Project(_) | Thing::Texts(_))) => {
+            "all" if matches!(on, Some(Thing::Project(_) | Thing::Texts(..))) => {
                 with_it(on.unwrap_or_default()).runs(false)
             }
             call if EACH_EVER.contains(&call) || call == EACH_LATER => match on {
@@ -1298,7 +1344,7 @@ impl<'t> Reader<'t> {
             _ => match self.read(start, open, 0) {
                 // `task pin {`, `task pin(type: Copy) {`
                 Thing::Unknown if bare && self.is_after(name, "task") => on_it(Thing::Other),
-                Thing::Build | Thing::Texts(_) => on_it(Thing::Other).runs(false),
+                Thing::Build | Thing::Texts(..) => on_it(Thing::Other).runs(false),
                 Thing::Children(_) | Thing::Entry(_) | Thing::Unknown => Given::default(),
                 Thing::Other => on_it(Thing::Other).runs(known),
                 of => on_it(of),
@@ -1375,12 +1421,8 @@ impl<'t> Reader<'t> {
     }
 
     /// The projects that a condition asks something which can be another thing
-    /// for each of them, with the names it has for them.
-    pub(super) fn asks_of(
-        &self,
-        toks: &[Tok],
-        own: Option<&Place>,
-    ) -> Vec<(Option<String>, Place)> {
+    /// for each of them.
+    pub(super) fn asks_of(&self, toks: &[Tok], own: Option<&Place>) -> Vec<Place> {
         const ASKS: &[&str] = &[
             "name",
             "path",
@@ -1421,7 +1463,7 @@ impl<'t> Reader<'t> {
             "providers",
             "version",
         ];
-        let mut out: Vec<(Option<String>, Place)> = Vec::new();
+        let mut out: Vec<Place> = Vec::new();
         let all = with_templates(toks, self.kotlin);
         let toks = all.as_deref().unwrap_or(toks);
         for (k, t) in toks.iter().enumerate() {
@@ -1437,29 +1479,23 @@ impl<'t> Reader<'t> {
             };
             // `it.x`, and `it?.x`.
             let next = k + 1 + usize::from(is(k + 1, '?'));
+            let named = || match ["project", "this"].contains(&t.text.as_str()) {
+                true => own.cloned(),
+                false => self.project_named(&t.text),
+            };
             let one = if is(next, '.') && !shared(next + 1) && self.is_one(&t.text, own) {
-                let of_the_block = ["project", "this"].contains(&t.text.as_str());
-                let place = match of_the_block {
-                    true => own.cloned(),
-                    false => self.project_named(&t.text),
-                };
-                place.map(|place| ((!of_the_block).then(|| t.text.clone()), place))
-            } else if asks(k) && !self.is_declared(&t.text) {
-                own.map(|place| (None, place.clone()))
+                named()
+            } else if (asks(k) && !self.is_declared(&t.text))
+                || self.of_projects.contains(t.text.as_str())
+            {
+                own.cloned()
             } else if !is(k + 1, '.') && !is(k + 1, '(') && self.is_one(&t.text, own) {
                 // It is compared, or handed on.
-                let of_the_block = ["project", "this"].contains(&t.text.as_str());
-                let place = match of_the_block {
-                    true => own.cloned(),
-                    false => self.project_named(&t.text),
-                };
-                place.map(|place| ((!of_the_block).then(|| t.text.clone()), place))
+                named()
             } else {
                 None
             };
-            out.extend(
-                one.filter(|(_, place)| !place.spread.as_ref().is_some_and(Spread::is_root)),
-            );
+            out.extend(one.filter(|place| !place.spread.as_ref().is_some_and(Spread::is_root)));
         }
         out
     }
@@ -1477,19 +1513,43 @@ impl<'t> Reader<'t> {
         }
     }
 
-    /// The project that a condition asks for its name or path, what it is called
-    /// there, and what it has to meet. `None`: that is not read.
-    pub(super) fn asked(
-        &self,
-        toks: &[Tok],
-        own: Option<&Place>,
-    ) -> Option<(Place, Option<String>, Pred)> {
+    /// What a name stands for at the token that is read, whatever it is.
+    pub(super) fn thing_named(&self, name: &str) -> Option<Thing> {
+        let known = |b: &Meaning| {
+            b.named.iter().any(|(n, _)| n == name) || (name == "it" && b.it.is_some())
+        };
+        if !self.meanings().any(known) && !self.is_variable(name) {
+            return None;
+        }
+        let part = Part {
+            name,
+            args: None,
+            closure: None,
+        };
+        Some(self.base(&part, 1))
+    }
+
+    /// Whether a closure or a function around has a parameter of this name.
+    pub(super) fn is_a_parameter(&self, name: &str) -> bool {
+        let named = |b: &Meaning| b.named.iter().any(|(n, _)| n == name);
+        name == "it" || self.meanings().any(named)
+    }
+
+    /// Where the only value of `ext.name` is.
+    pub(super) fn one_extra(&self, name: &str) -> Option<(usize, usize)> {
+        let value = self.extra.get(name).copied().flatten();
+        value.filter(|_| !self.longer.contains(name) && !self.named.contains_key(name))
+    }
+
+    /// The project that a condition asks for its name or path, and what it has
+    /// to meet. `None`: that is not read.
+    pub(super) fn asked(&self, toks: &[Tok], own: Option<&Place>) -> Option<(Place, Pred)> {
         if toks.len() > MAX_CHAIN || self.has_own_calls(toks) {
             return None;
         }
         let by_path = self.by_paths(toks, own);
         let toks = by_path.as_deref().unwrap_or(toks);
-        let mut whose: Option<(Place, Option<String>)> = None;
+        let mut whose: Option<Place> = None;
         let mut plain: Vec<Tok> = Vec::new();
         let mut k = 0;
         while let Some(t) = toks.get(k) {
@@ -1499,18 +1559,13 @@ impl<'t> Reader<'t> {
                     .is_some_and(|t| t.is_id("name") || t.is_id("path"))
             };
             let first = t.kind == Kind::Ident && !(k > 0 && is(k - 1, '.'));
-            let (place, name, at) = if first && member(k) && !self.is_declared(&t.text) {
-                (own.cloned(), None, k)
+            let (place, at) = if first && member(k) && !self.is_declared(&t.text) {
+                (own.cloned(), k)
             } else if first && t.is_id("parent") {
                 // Which one that is goes by the project.
                 return None;
             } else if first && is(k + 1, '.') && member(k + 2) {
-                let named = !["project", "this"].contains(&t.text.as_str());
-                (
-                    self.project_named(&t.text),
-                    named.then(|| t.text.clone()),
-                    k + 2,
-                )
+                (self.project_named(&t.text), k + 2)
             } else {
                 plain.push(t.clone());
                 k += 1;
@@ -1518,9 +1573,8 @@ impl<'t> Reader<'t> {
             };
             let place = place?;
             match &whose {
-                Some((known, _)) if *known != place => return None,
-                Some((_, Some(_))) => {}
-                _ => whose = Some((place, name)),
+                Some(known) if *known != place => return None,
+                _ => whose = Some(place),
             }
             // As `it.name`.
             let like = |kind: Kind, text: &str| Tok {
@@ -1532,9 +1586,44 @@ impl<'t> Reader<'t> {
             plain.extend(toks.get(at).cloned());
             k = at + 1;
         }
-        let (place, name) = whose?;
+        let place = whose?;
+        let plain = self.with_lists(plain);
         let pred = self.known_texts(condition(&plain, "it", 0));
-        (pred != Pred::Unknown).then_some((place, name, pred))
+        (pred != Pred::Unknown).then_some((place, pred))
+    }
+
+    /// `toks` with the lists of texts that variables are written out:
+    /// `path in skipped`.
+    fn with_lists(&self, toks: Vec<Tok>) -> Vec<Tok> {
+        let is = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
+        let list = |k: usize, t: &Tok| {
+            let after = k > 0 && toks[k - 1].is_id("in");
+            let asked = is(k + 1, '.') && toks.get(k + 2).is_some_and(|t| t.is_id("contains"));
+            let first = k == 0 || !is(k - 1, '.');
+            (t.kind == Kind::Ident && first && (after || asked))
+                .then(|| self.texts_of(&t.text))
+                .flatten()
+        };
+        let mut out = Vec::with_capacity(toks.len());
+        for (k, t) in toks.iter().enumerate() {
+            let Some(all) = list(k, t) else {
+                out.push(t.clone());
+                continue;
+            };
+            let like = |kind: Kind, text: &str| Tok {
+                kind,
+                text: text.to_string(),
+                line: t.line,
+                interp: false,
+            };
+            out.push(like(Kind::Punct, "["));
+            for (k, text) in all.iter().enumerate() {
+                out.extend((k > 0).then(|| like(Kind::Punct, ",")));
+                out.push(like(Kind::Str, text));
+            }
+            out.push(like(Kind::Punct, "]"));
+        }
+        out
     }
 
     /// `toks` with `it == project(":x")` as `it.path == ":x"`. `None`: there is
@@ -1654,12 +1743,6 @@ impl<'t> Reader<'t> {
         }
     }
 
-    /// What the project of the script has to meet for the token that is read to
-    /// be run.
-    pub(super) fn has_to_meet(&self) -> Vec<Pred> {
-        self.meanings().filter_map(|b| b.given.clone()).collect()
-    }
-
     /// `pred` with the texts of the script's own variables. A name that the
     /// script gives a value that is not read says nothing.
     fn known_texts(&self, pred: Pred) -> Pred {
@@ -1710,7 +1793,7 @@ impl<'t> Reader<'t> {
             closure: None,
         };
         match self.base(&part, 1) {
-            Thing::Texts(all) if !self.longer.contains(name) => Some(all),
+            Thing::Texts(all, None) if !self.longer.contains(name) => Some(all),
             _ => None,
         }
     }
@@ -1916,7 +1999,7 @@ impl<'t> Reader<'t> {
     /// The project that is meant at the token `i` where none is named.
     pub(super) fn place_at(&self, i: usize) -> Place {
         self.at.set(i);
-        self.place()
+        self.held(self.place())
     }
 
     /// The project that is meant where none is named.
@@ -1967,8 +2050,9 @@ impl<'t> Reader<'t> {
     pub(super) fn rule(&self, i: usize) -> Option<(Place, Which)> {
         self.at.set(i);
         let (start, _) = chain_start(self.toks, self.m, i);
+        let held = |(place, which)| (self.held(place), which);
         if start == i {
-            return self.strategy(true);
+            return self.strategy(true).map(held);
         }
         if self.tok(start).is_some_and(|t| t.is_id("tasks")) && !self.is_declared("tasks") {
             return None;
@@ -2000,7 +2084,7 @@ impl<'t> Reader<'t> {
         let (place, which, strategy) = (block.receiver().and_then(of))
             .or_else(|| named.and_then(|(_, thing)| of(thing)))
             .or_else(|| block.it.as_ref().and_then(of))?;
-        Some((place, which, strategy, names))
+        Some((self.held(place), which, strategy, names))
     }
 
     /// The projects that the innermost block is run for, where a statement in
@@ -2011,7 +2095,8 @@ impl<'t> Reader<'t> {
             Thing::Project(p) => Some(p),
             _ => None,
         })?;
-        around.spread.clone().filter(|_| around != place)
+        let around = self.held(around.clone());
+        around.spread.clone().filter(|_| around != *place)
     }
 
     /// The configurations that the call named at `i` is made on, and their
@@ -2021,7 +2106,7 @@ impl<'t> Reader<'t> {
         let (start, _) = chain_start(self.toks, self.m, i);
         let on = if start == i {
             // In what is not known it is that of a configuration too.
-            self.scopes().next().cloned()?
+            self.held_thing(self.scopes().next().cloned()?)
         } else {
             self.on(start, i)
         };
@@ -2055,7 +2140,7 @@ impl<'t> Reader<'t> {
             if let Some(spread) = place.spread.as_mut().filter(|_| nested && !self.kotlin) {
                 (spread.partly, spread.or_own) = (true, true);
             }
-            return Some(place);
+            return Some(self.held(place));
         }
         place_of(&self.on(start, i))
     }
@@ -2064,7 +2149,7 @@ impl<'t> Reader<'t> {
     pub(super) fn on(&self, start: usize, i: usize) -> Thing {
         self.at.set(i);
         let end = self.end_of_receiver(i);
-        self.starred(self.read(start, end, 0), end)
+        self.held_thing(self.starred(self.read(start, end, 0), end))
     }
 
     /// The projects whose plugins the `apply` at `i` is called on:
@@ -2080,7 +2165,7 @@ impl<'t> Reader<'t> {
     /// The projects that `toks[a..b]` names, as in `to: project(":x")`.
     pub(super) fn projects(&self, a: usize, b: usize) -> Place {
         self.at.set(a);
-        place_of(&self.read(a, b, 0)).unwrap_or_else(Place::any)
+        self.held(place_of(&self.read(a, b, 0)).unwrap_or_else(Place::any))
     }
 
     /// The projects of the `dependencies` that hold the innermost block, and
@@ -2088,12 +2173,12 @@ impl<'t> Reader<'t> {
     pub(super) fn dependencies(&self) -> Place {
         for thing in self.scopes() {
             match thing {
-                Thing::Dependencies(p) | Thing::Constraints(p) => return p.clone(),
+                Thing::Dependencies(p) | Thing::Constraints(p) => return self.held(p.clone()),
                 Thing::Unknown => return Place::any(),
                 _ => {}
             }
         }
-        self.place()
+        self.held(self.place())
     }
 
     /// Each element of `thing` where `*.` stands at `k`.
@@ -2318,7 +2403,7 @@ impl<'t> Reader<'t> {
             .collect::<Option<Vec<String>>>()
             .filter(|t| !t.is_empty())
         {
-            return Thing::Texts(texts);
+            return Thing::Texts(texts, None);
         }
         let mut from = a;
         let mut k = a;
@@ -2341,6 +2426,9 @@ impl<'t> Reader<'t> {
                             partly: false,
                             of_root: root,
                             or_own: false,
+                            by: None,
+                            after: false,
+                            turn: _,
                         }),
                     buildscript: false,
                 })) if only.is_empty() && configurations.is_none() => {
@@ -2352,7 +2440,7 @@ impl<'t> Reader<'t> {
                     configurations.get_or_insert((p, Vec::new())).1.push(w);
                 }
                 Some(Thing::Project(_)) => return Thing::Project(Place::any()),
-                Some(Thing::Other | Thing::Texts(_)) => return Thing::Other,
+                Some(Thing::Other | Thing::Texts(..)) => return Thing::Other,
                 Some(_) => return Thing::Unknown,
             }
         }
@@ -2481,9 +2569,18 @@ impl<'t> Reader<'t> {
             return known.clone();
         }
         let value = self.read_variable(name, a, b, depth);
-        self.values
-            .borrow_mut()
-            .insert(name.to_string(), value.clone());
+        // What goes by the text of a loop is read anew: which ones there are
+        // left goes by where it is used.
+        let of = self.toks.get(a..b).unwrap_or_default();
+        let of_a_loop = |b: &Meaning| {
+            let texts = |thing: &Thing| matches!(thing, Thing::Texts(_, Some(_)));
+            b.it.as_ref().is_some_and(texts) || b.named.iter().any(|(_, thing)| texts(thing))
+        };
+        if of.len() < 2 || !self.blocks().iter().any(of_a_loop) {
+            self.values
+                .borrow_mut()
+                .insert(name.to_string(), value.clone());
+        }
         value
     }
 
@@ -2507,29 +2604,30 @@ impl<'t> Reader<'t> {
     }
 
     /// The texts of an argument, or each one that it can be:
-    /// `[":a", ":b"].each { project(it) }`.
-    fn texts(&self, args: Option<(usize, usize)>) -> Option<Vec<String>> {
+    /// `[":a", ":b"].each { project(it) }`. With them the loop that they go by,
+    /// and what the text of each is there.
+    fn texts(&self, args: Option<(usize, usize)>) -> Option<(Vec<String>, By)> {
         let (a, b) = args?;
         // `path: ":x"`, `path = ":x"`
         let named = self.tok(a).is_some_and(|t| t.is_id("path"))
             && (self.is(a + 1, ':') || self.is(a + 1, '='));
         let a = if named { a + 2 } else { a };
         if let Some(one) = self.tok(a).filter(|_| b == a + 1).and_then(plain) {
-            return Some(vec![one]);
+            return Some((vec![one], None));
         }
         let all = match self.read(a, b, 1) {
-            Thing::Texts(all) => Some(all),
+            Thing::Texts(all, turn) => Some((all.clone(), turn.map(|turn| (turn, all)))),
             _ => self.filled(a, b),
         };
-        all.filter(|all| all.len() <= MAX_PATHS)
+        all.filter(|(all, _)| all.len() <= MAX_PATHS)
     }
 
     /// The texts that `":$it"` and `":" + it` are, where `it` is one of some.
-    fn filled(&self, a: usize, b: usize) -> Option<Vec<String>> {
-        let mut of: Option<(String, Vec<String>)> = None;
+    fn filled(&self, a: usize, b: usize) -> Option<(Vec<String>, By)> {
+        let mut of: Option<(String, Vec<String>, Option<usize>)> = None;
         let mut parts: Vec<Option<String>> = Vec::new();
         let mut add = |name: &str| -> Option<()> {
-            if let Some((known, _)) = &of {
+            if let Some((known, _, _)) = &of {
                 return (known == name).then_some(());
             }
             let part = Part {
@@ -2537,10 +2635,10 @@ impl<'t> Reader<'t> {
                 args: None,
                 closure: None,
             };
-            let Thing::Texts(all) = self.base(&part, 1) else {
+            let Thing::Texts(all, turn) = self.base(&part, 1) else {
                 return None;
             };
-            of = Some((name.to_string(), all));
+            of = Some((name.to_string(), all, turn));
             Some(())
         };
         for (k, t) in self.toks.get(a..b)?.iter().enumerate() {
@@ -2573,12 +2671,13 @@ impl<'t> Reader<'t> {
             }
             parts.push(Some(rest.to_string()));
         }
-        let (_, all) = of?;
+        let (_, all, turn) = of?;
         let one = |value: &String| -> String {
             let parts = parts.iter().map(|part| part.as_ref().unwrap_or(value));
             parts.map(String::as_str).collect()
         };
-        Some(all.iter().map(one).collect())
+        let texts = all.iter().map(one).collect();
+        Some((texts, turn.map(|turn| (turn, all))))
     }
 
     /// `on.name(args) { closure }`.
@@ -2604,7 +2703,7 @@ impl<'t> Reader<'t> {
             Thing::Project(place) => match name {
                 "project" if args.is_none() => on.clone(),
                 "project" | "findProject" => match self.texts(args) {
-                    Some(paths) => at_paths(place, &paths),
+                    Some((paths, by)) => at_paths(place, &paths, by),
                     None => Thing::Project(Place::any()),
                 },
                 "rootProject" => Thing::Project(Place::of(Spread::root())),
@@ -2657,7 +2756,7 @@ impl<'t> Reader<'t> {
                 "first" | "last" | "find" | "single" | "firstOrNull" | "getAt" | "minus"
                 | "filterNot" => partly(on.clone()),
                 "evaluationDependsOn" => match self.texts(args) {
-                    Some(paths) => at_paths(place, &paths),
+                    Some((paths, by)) => at_paths(place, &paths, by),
                     None => Thing::Project(Place::any()),
                 },
                 name if NO_MEANING.contains(&name) => Thing::Other,
@@ -2666,8 +2765,8 @@ impl<'t> Reader<'t> {
             // `childProjects.values()`, `childProjects.x`, `childProjects["x"]`
             Thing::Children(place) => {
                 let one = |name: String| match place.paths() {
-                    _ if place.spread.is_none() => at_paths(place, &[name]),
-                    Some(([_], _)) => at_paths(place, &[name]),
+                    _ if place.spread.is_none() => at_paths(place, &[name], None),
+                    Some(([_], _)) => at_paths(place, &[name], None),
                     _ => Thing::Project(Place::any()),
                 };
                 match name {
@@ -2685,6 +2784,8 @@ impl<'t> Reader<'t> {
                 "key" => Thing::Other,
                 _ => Thing::Unknown,
             },
+            // `plugins.withType(X).configureEach {`
+            Thing::Plugins(_) if name == "withType" && closure.is_none() => on.clone(),
             Thing::Plugins(_) => Thing::Other,
             Thing::Build => match name {
                 "allprojects" | "subprojects" => Thing::Project(Place {
@@ -2714,8 +2815,13 @@ impl<'t> Reader<'t> {
                     "resolutionStrategy" => Thing::Strategy(place.clone(), Which::Some),
                     name if BY_NAME.contains(&name) => {
                         match args.map(|(a, b)| self.read(a, b, 1)) {
-                            Some(Thing::Texts(names)) if names.len() <= MAX_NAMES => {
-                                Thing::Configuration(place.clone(), Which::Each(names))
+                            Some(Thing::Texts(names, turn)) if names.len() <= MAX_NAMES => {
+                                match turn.map_or(Some(names.clone()), |t| self.left(t, &names)) {
+                                    Some(names) => {
+                                        Thing::Configuration(place.clone(), Which::Each(names))
+                                    }
+                                    None => one(None),
+                                }
                             }
                             _ => one(text()),
                         }
@@ -2752,8 +2858,12 @@ impl<'t> Reader<'t> {
                 _ => Thing::Unknown,
             },
             Thing::Strategy(..) | Thing::Apart => on.clone(),
-            Thing::Texts(_) if SAME.contains(&name) || name == "each" => on.clone(),
-            Thing::Texts(_) => Thing::Unknown,
+            Thing::Texts(_, None) if SAME.contains(&name) || name == "each" => on.clone(),
+            Thing::Texts(all, None) => {
+                let of = closure.and_then(|(a, b)| self.texts_by(all, name, a, b));
+                of.map_or(Thing::Unknown, |all| Thing::Texts(all, None))
+            }
+            Thing::Texts(..) => Thing::Unknown,
             Thing::Dependencies(place) if name == "constraints" => {
                 Thing::Constraints(place.clone())
             }
@@ -2807,8 +2917,34 @@ impl<'t> Reader<'t> {
         self.known_texts(condition(body, it, 0))
     }
 
+    /// What a call with a closure makes of a list of texts. `None`: that is not
+    /// read.
+    fn texts_by(&self, all: &[String], name: &str, a: usize, b: usize) -> Option<Vec<String>> {
+        let filters = FILTERS.contains(&name) || name == "filterNot";
+        if !filters && !["collect", "map"].contains(&name) {
+            return None;
+        }
+        let (names, _) = self.parameters(a.checked_sub(1)?);
+        let (it, from) = match &names[..] {
+            [] => ("it", a),
+            [one] => {
+                let arrow = (a..b).find(|k| self.is(*k, '-') && self.is(k + 1, '>'))?;
+                (one.as_str(), arrow + 2)
+            }
+            _ => return None,
+        };
+        let body = self
+            .toks
+            .get(from..b)
+            .filter(|body| body.len() <= MAX_CHAIN)?;
+        if self.has_own_calls(body) || all.len() > MAX_PATHS {
+            return None;
+        }
+        self.each_text(all, it, body, filters, name == "filterNot")
+    }
+
     /// Whether something is called in `toks` that the script itself declares.
-    fn has_own_calls(&self, toks: &[Tok]) -> bool {
+    pub(super) fn has_own_calls(&self, toks: &[Tok]) -> bool {
         toks.windows(2).any(|w| {
             matches!(w, [name, open] if open.is_p('(')
                 && name.kind == Kind::Ident
@@ -3055,7 +3191,7 @@ fn paths_of(thing: &Thing) -> Option<Vec<String>> {
 
 /// `toks`, and behind them those that their texts have the values of:
 /// `"$name-x"`, `"${it.path}"`. `None`: there are none.
-fn with_templates(toks: &[Tok], kotlin: bool) -> Option<Vec<Tok>> {
+pub(super) fn with_templates(toks: &[Tok], kotlin: bool) -> Option<Vec<Tok>> {
     let is_one = |t: &&Tok| t.kind == Kind::Str && t.interp && t.text.contains('$');
     toks.iter().find(is_one)?;
     let mut out = toks.to_vec();
@@ -3116,8 +3252,35 @@ fn extra_at<'t>(
     (ext(in_ext) && starts && sets(i + 1)).then_some((name(i)?, i + 2))
 }
 
+/// The place that a thing of a project has.
+fn place_in(thing: &mut Thing) -> Option<&mut Place> {
+    match thing {
+        Thing::Project(p)
+        | Thing::Plugins(p)
+        | Thing::Dependencies(p)
+        | Thing::Constraints(p)
+        | Thing::Configurations(p)
+        | Thing::Configuration(p, _)
+        | Thing::Strategy(p, _)
+        | Thing::Children(p)
+        | Thing::Entry(p) => Some(p),
+        _ => None,
+    }
+}
+
+/// The functions and the values of a script in Kotlin that are run on a
+/// project: `fun Project.f()`, `val Project.x get()`.
+fn of_projects(toks: &[Tok]) -> HashSet<&str> {
+    let word = |k: usize, all: &[&str]| toks.get(k).is_some_and(|t| all.contains(&&*t.text));
+    let of = (0..toks.len()).filter(|k| word(*k, &["fun", "val", "var"]));
+    let named = of.filter(|k| word(k + 1, &["Project"]) && word(k + 2, &["."]));
+    named
+        .filter_map(|k| toks.get(k + 3).map(|t| t.text.as_str()))
+        .collect()
+}
+
 /// The project a statement is for that is called on `thing`.
-fn place_of(thing: &Thing) -> Option<Place> {
+pub(super) fn place_of(thing: &Thing) -> Option<Place> {
     match thing {
         Thing::Project(p) | Thing::Plugins(p) | Thing::Dependencies(p) | Thing::Constraints(p) => {
             Some(p.clone())
@@ -3127,12 +3290,16 @@ fn place_of(thing: &Thing) -> Option<Place> {
     }
 }
 
+/// The loop that some texts go by, and what the text of each is there.
+type By = Option<(usize, Vec<String>)>;
+
 /// The projects at `paths`, asked of the project `place`. A path that does not
 /// start at the root counts from there.
-fn at_paths(place: &Place, paths: &[String]) -> Thing {
+fn at_paths(place: &Place, paths: &[String], by: By) -> Thing {
     let only = |paths: Vec<String>, of_root: bool| {
         Thing::Project(Place::of(Spread {
             of_root,
+            by: by.clone(),
             ..Spread::of(Over::Only(paths))
         }))
     };
@@ -3165,7 +3332,9 @@ fn parent(place: &Place) -> Thing {
     match path.rsplit_once(':') {
         // `:a` is right below the root project.
         Some(("", name)) if !name.is_empty() => Thing::Project(Place::of(Spread::root())),
-        Some((above, name)) if !name.is_empty() => at_paths(&Place::own(), &[above.to_string()]),
+        Some((above, name)) if !name.is_empty() => {
+            at_paths(&Place::own(), &[above.to_string()], None)
+        }
         // A name alone is one right below the project of the script.
         None if !path.is_empty() => Thing::Project(Place::own()),
         _ => Thing::Project(Place::any()),
@@ -3186,6 +3355,7 @@ fn below(place: &Place, over: Over) -> Thing {
                 from: paths.clone(),
                 of_root: s.of_root,
                 partly: s.partly,
+                by: s.by.clone(),
                 ..Spread::of(over)
             },
             (Over::All, over) => Spread { over, ..s.clone() },
@@ -3204,7 +3374,15 @@ fn below(place: &Place, over: Over) -> Thing {
             (Over::Any, _) => Spread::any(),
         },
     };
-    Thing::Project(Place::of(spread))
+    // It is of those that something is counted from which loop they are of.
+    let after = place.spread.as_ref();
+    let fixed = matches!(place.paths(), Some(([_], _)));
+    let after = after.is_some_and(|s| (s.turn.is_some() && !fixed) || s.after);
+    Thing::Project(Place::of(Spread {
+        turn: None,
+        after,
+        ..spread
+    }))
 }
 
 /// Some of what `thing` is, and which is not known.

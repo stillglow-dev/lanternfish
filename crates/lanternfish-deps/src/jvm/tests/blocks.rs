@@ -6,7 +6,7 @@ use super::rows_of_c;
 
 /// The projects that a script of the root gives `g:c`; `@D@` is the block with
 /// the dependency.
-fn gives(kotlin: bool, root: &str) -> String {
+pub(super) fn gives(kotlin: bool, root: &str) -> String {
     let (ext, call) = match kotlin {
         true => (".kts", "\"implementation\"(\"g:c:1.4\")"),
         false => ("", "implementation 'g:c:1.4'"),
@@ -33,7 +33,7 @@ fn gives(kotlin: bool, root: &str) -> String {
     rows.join(" ")
 }
 
-fn check(kotlin: bool, cases: &[(&str, &str)]) {
+pub(super) fn check(kotlin: bool, cases: &[(&str, &str)]) {
     let mut bad = Vec::new();
     for (root, want) in cases {
         let is = gives(kotlin, root);
@@ -45,7 +45,7 @@ fn check(kotlin: bool, cases: &[(&str, &str)]) {
 }
 
 /// The same in `subprojects { }`.
-fn check_each(kotlin: bool, cases: &[(&str, &str)]) {
+pub(super) fn check_each(kotlin: bool, cases: &[(&str, &str)]) {
     let all: Vec<String> = (cases.iter())
         .map(|(block, _)| format!("subprojects {{ {block} }}"))
         .collect();
@@ -511,7 +511,7 @@ fn what_leaves_the_block_leaves_out_the_rest() {
             ),
             (
                 "switch (it.name) { case 'a': if (path == ':b') break\n @D@ }",
-                "a?",
+                "a",
             ),
             ("if (name == 'a') return\n @D@", "b c-bom"),
             ("if (name =~ 'o') return\n @D@", "a? b? c-bom?"),
@@ -632,11 +632,11 @@ fn what_leaves_the_block_leaves_out_the_rest() {
             ),
             (
                 "switch (it.name) { case 'c-bom': if (name == 'c-bom') break\n @D@ }",
-                "c-bom?",
+                "root?",
             ),
             (
                 "switch (it.name) { case 'a': if (name == 'x') return\n @D@; break\n case 'c-bom': if (it.path == ':c-bom') break\n @D@ }",
-                "a c-bom?",
+                "a root?",
             ),
             (
                 "switch (it.name) { case 'b': if (name.size() < 3) break\n case 'c-bom': @D@ }",

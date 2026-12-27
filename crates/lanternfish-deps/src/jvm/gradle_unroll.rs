@@ -4228,7 +4228,11 @@ impl Patterns {
     fn add(&mut self, pattern: Option<&str>, not: bool) {
         let all = if not { &mut self.not } else { &mut self.all };
         // A `{` or a `[` stands for itself, as every other character does.
-        match pattern.filter(|p| !p.is_empty() && !p.ends_with('/') && !p.contains('\\')) {
+        let known = |p: &&str| !p.is_empty() && !p.contains('\\') && !p.contains("//");
+        let pattern = pattern.map(|p| p.strip_prefix('/').unwrap_or(p));
+        match pattern.filter(known) {
+            // `x/` is all that is in `x`.
+            Some(pattern) if pattern.ends_with('/') => all.push(format!("{pattern}**")),
             Some(pattern) => all.push(pattern.to_string()),
             None => self.open = true,
         }
@@ -4267,7 +4271,12 @@ impl Patterns {
     fn has(&self, path: &str) -> Option<bool> {
         let parts: Vec<&str> = path.split('/').collect();
         let is = |pattern: &String| meets(&pattern.split('/').collect::<Vec<_>>(), &parts);
-        if self.not.iter().any(is) {
+        // With a folder all that is in it is left out.
+        let not = |pattern: &String| {
+            let pattern: Vec<&str> = pattern.split('/').collect();
+            (1..=parts.len()).any(|n| meets(&pattern, &parts[..n]))
+        };
+        if self.not.iter().any(not) {
             return Some(false);
         }
         // Another pattern can take it in or leave it out.
