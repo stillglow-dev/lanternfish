@@ -41,7 +41,7 @@ done
 UNITS='"units_map":{"repo.code":"read","repo.issues":"read","repo.pulls":"read","repo.releases":"read","repo.wiki":"read"}'
 team_repos() { case "$1" in core) echo core-api shared-lib ;; web) echo web-app shared-lib ;; contractors) ;; esac; }
 for g in "${STAND_GROUPS[@]}"; do
-  id=$(api GET "/orgs/acme/teams/search?q=$g" | jq -r --arg g "$g" '.data[]? | select(.name==$g) | .id' | head -1)
+  id=$(api GET "/orgs/acme/teams/search?q=$g" | jq -r --arg g "$g" '.data[]? | select(.name==$g) | .id' | sed -n 1p)
   if [ -z "$id" ]; then
     id=$(api POST /orgs/acme/teams "{\"name\":\"$g\",\"permission\":\"read\",\"includes_all_repositories\":false,$UNITS}" | jq -r .id)
   fi

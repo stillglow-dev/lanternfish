@@ -489,7 +489,7 @@ trap '[ -n "${SSH_AGENT_PID:-}" ] && kill "$SSH_AGENT_PID" 2>/dev/null; rm -rf "
 AGENT_OUT="$(ssh-agent -a "$AGENT_DIR/a.sock" -s </dev/null)" && eval "$AGENT_OUT" >/dev/null
 unset SSH_AUTH_SOCK
 SSH_AUTH_SOCK="$AGENT_DIR/a.sock" ssh-add -q "$K/k1" </dev/null 2>/dev/null
-truth "the test's own agent holds the throwaway key" "$(SSH_AUTH_SOCK="$AGENT_DIR/a.sock" ssh-add -l 2>/dev/null | grep -q throwaway-listed; echo $?)"
+truth "the test's own agent holds the throwaway key" "$(SSH_AUTH_SOCK="$AGENT_DIR/a.sock" ssh-add -l 2>/dev/null | grep throwaway-listed >/dev/null; echo $?)"
 out="$(SSH_AUTH_SOCK="$AGENT_DIR/a.sock" bash "$TMP/tree/scripts/release-sign.sh" --key "$K/k1.pub" "$TMP/m" 2>&1 </dev/null)"; rc=$?
 check "sign refuses: a .pub key with an agent holding its private half" 2 "$rc" "$out" "private key"
 nosig "agent"

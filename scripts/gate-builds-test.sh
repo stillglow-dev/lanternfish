@@ -46,7 +46,7 @@ if [ -z "$PART" ]; then
   for p in $PARTS; do
     eval "wait \"\$RUN_$p\"" && rc=0 || rc=$?
     cat "$TMP/$p"
-    [ "$rc" = 0 ] && tail -n 1 "$TMP/$p" | grep -q "^gate-builds-test.sh: [1-9][0-9]* checks of the part $p, 0 failed$" ||
+    [ "$rc" = 0 ] && tail -n 1 "$TMP/$p" | grep "^gate-builds-test.sh: [1-9][0-9]* checks of the part $p, 0 failed$" >/dev/null ||
       BAD="$BAD $p (exit $rc)"
   done
   [ -z "$BAD" ] || { echo "gate-builds-test.sh: FAILED:$BAD"; exit 1; }

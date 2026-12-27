@@ -59,7 +59,7 @@ if [ -z "$PART" ]; then
     eval "wait \"\$RUN_$p\"" && rc=0 || rc=$?
     cat "$TMP/$p"
     # Its last line, so that a part cut short is none that passed.
-    [ "$rc" = 0 ] && tail -n 1 "$TMP/$p" | grep -q "^gate-scripts-test.sh: [1-9][0-9]* checks of the part $p, 0 failed$" ||
+    [ "$rc" = 0 ] && tail -n 1 "$TMP/$p" | grep "^gate-scripts-test.sh: [1-9][0-9]* checks of the part $p, 0 failed$" >/dev/null ||
       BAD="$BAD $p (exit $rc)"
   done
   [ -z "$BAD" ] || { echo "gate-scripts-test.sh: FAILED:$BAD"; exit 1; }
@@ -1490,7 +1490,7 @@ print(" ".join(sorted(n for n in found if not n.startswith("CARGO_"))))
 PY
   names="$(python3 -I "$TMP/names.py" "$(dirname "$GATE")/..")"
   for v in LANTERNFISH_BLESS LANTERNFISH_NAV_BLESS LANTERNFISH_STORE_VALUES_BLESS SB_GLOBS_WRITE R142A_SEEDS LANTERNFISH_FUZZ_CASES; do
-    truth "(the search finds $v)" "$(tr " " "\n" <<<"$names" | grep -qx "$v"; echo $?)" "$names"
+    truth "(the search finds $v)" "$(tr " " "\n" <<<"$names" | grep -x "$v" >/dev/null; echo $?)" "$names"
   done
   START=(env)
   for v in $names BLESS OTHER_BLESS LANTERNFISH_NEW_ONE CLIPPY_CONF_DIR CLIPPY_ARGS PYTHONOPTIMIZE PYTHONPATH GIT_EXEC_PATH \

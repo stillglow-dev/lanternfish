@@ -116,12 +116,12 @@ prepare_test_user() {
     || warn "$TEST_USER has no default toolchain; some script tests fail"
 
   # git refuses a repository another user owns unless it is named as safe.
-  if ! as_user git config --global --get-all safe.directory 2>/dev/null | grep -qxF "$checkout"; then
+  if ! as_user git config --global --get-all safe.directory 2>/dev/null | grep -xF "$checkout" >/dev/null; then
     as_user git config --global --add safe.directory "$checkout" || { no_user "git config failed for $TEST_USER"; return 0; }
   fi
 
   for t in rg ggrep; do
-    if ! as_user "$TOOL_DIR/$t" --version 2>/dev/null | grep -q "$([ "$t" = rg ] && echo ripgrep || echo 'GNU grep')"; then
+    if ! as_user "$TOOL_DIR/$t" --version 2>/dev/null | grep "$([ "$t" = rg ] && echo ripgrep || echo 'GNU grep')" >/dev/null; then
       warn "$TOOL_DIR/$t is missing or $TEST_USER cannot run it; tests that compare with it fail"
     fi
   done
@@ -218,7 +218,7 @@ link_tool() { # link_tool <name-under-$TOOL_DIR> <tool>
 if [ "$(uname -s)" = "Linux" ]; then
   SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo"
   export DEBIAN_FRONTEND=noninteractive
-  if [ -z "$(real_tool rg)" ] || ! grep --version 2>/dev/null | head -1 | grep -q 'GNU grep'; then
+  if [ -z "$(real_tool rg)" ] || ! grep --version 2>/dev/null | sed -n 1p | grep 'GNU grep' >/dev/null; then
     { $SUDO apt-get update -qq && $SUDO apt-get install -y -qq ripgrep grep; } || warn "apt-get could not install ripgrep/grep"
   fi
   if ! have ssh-keygen; then # the script tests sign with it
