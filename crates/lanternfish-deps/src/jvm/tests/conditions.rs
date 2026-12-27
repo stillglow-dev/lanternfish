@@ -1141,3 +1141,60 @@ fn the_name_of_another_project_can_be_a_given_one() {
     assert_eq!(of("", &each), "a a/c b");
     assert_eq!(of(named, &each), "a/c? a? b?");
 }
+
+/// What a package has together is compared with a range, so it has no version for
+/// certain where the row of the declaration has none, or need not be there.
+#[test]
+fn what_a_package_has_together_follows_its_rows() {
+    let of = |files: &[(&str, &str)]| {
+        let files: Vec<(String, String)> = (files.iter())
+            .map(|(p, t)| ((*p).to_string(), (*t).to_string()))
+            .collect();
+        let out = read(&files);
+        let mut all = out.together.iter().filter(|t| t.1 == "g:c");
+        let ways = all.next().expect("the package").2.clone();
+        assert!(all.next().is_none());
+        let sorted = |mut all: Vec<String>| {
+            all.sort();
+            all.join(" ")
+        };
+        let ways = ways.into_iter();
+        ways.map(|w| (sorted(w.all), sorted(w.maybe)))
+            .collect::<Vec<_>>()
+    };
+    let pair = |all: &str, maybe: &str| vec![(all.to_string(), maybe.to_string())];
+    // The settings can give the catalog another version.
+    let catalog = |settings: &str| {
+        of(&[
+            ("settings.gradle.kts", settings),
+            (
+                "gradle/libs.versions.toml",
+                "[versions]\nc = \"2\"\n[libraries]\nc = { module = \"g:c\", version.ref = \"c\" }\n",
+            ),
+            (
+                "build.gradle.kts",
+                "plugins { `java-library` }\ndependencies { api(\"g:c:1\") }\ndependencies { api(libs.c) }\n",
+            ),
+        ])
+    };
+    assert_eq!(catalog(""), pair("1 2", ""));
+    let sets = "dependencyResolutionManagement { versionCatalogs { create(\"libs\") { version(\"c\", foo()) } } }\n";
+    assert_eq!(catalog(sets), pair("", "force=?"));
+    // A script that need not be applied, beside a version that it forces.
+    let applied = |apply: &str| {
+        of(&[
+            ("settings.gradle", "include 'a'\n"),
+            (
+                "a/build.gradle",
+                &format!("plugins {{ id 'java-library' }}\n{apply}\n"),
+            ),
+            (
+                "buildSrc/src/main/groovy/conv.gradle",
+                "configurations.all { resolutionStrategy { force 'g:c:3' } }\ndependencies { api 'g:c:2' }\n",
+            ),
+        ])
+    };
+    let surely = "apply plugin: 'conv'";
+    assert_eq!(applied(surely), pair("2 force=3", ""));
+    assert_eq!(applied(&format!("if (q) {surely}")), pair("", "2 force=3"));
+}
