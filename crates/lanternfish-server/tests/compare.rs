@@ -1400,6 +1400,7 @@ impl RevisionDiff for CutDiff {
         Ok(Arc::new(TreeDiff {
             entries: self.0.diff(repo, base, head)?.entries.clone(),
             truncated: true,
+            stopped_early: false,
         }))
     }
 

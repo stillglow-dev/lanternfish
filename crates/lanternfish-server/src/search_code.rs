@@ -44,7 +44,7 @@ use serde_json::Value;
 
 use crate::admission::{CancelToken, Class, ClockRun};
 use crate::canon;
-use crate::core::{Core, Ctx, Group, RunOpts, SearchOutcome};
+use crate::core::{Core, Ctx, Group, RunOpts, SearchOutcome, Shown};
 use crate::error::{ErrorCode, ToolError};
 use crate::meta::{
     Envelope, ORDER_CANONICAL, ORDER_RANK, SkipScope, Skipped, Suggested, Truncation,
@@ -189,6 +189,12 @@ pub struct MatchRow {
     pub ref_name: String,
     /// Path.
     pub path: String,
+    /// `path` is longer than any path a call can name, and cut there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub path_cut: bool,
+    /// The whole path of a cut one, for the cursor. Never in an answer.
+    #[serde(skip)]
+    pub whole_path: Option<Box<str>>,
     /// The ref's pinned commit.
     pub indexed_commit: String,
     /// All matching lines of the file.
@@ -266,6 +272,12 @@ pub struct FileRow {
     pub ref_name: String,
     /// Path.
     pub path: String,
+    /// `path` is longer than any path a call can name, and cut there.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub path_cut: bool,
+    /// The whole path of a cut one, for the cursor. Never in an answer.
+    #[serde(skip)]
+    pub whole_path: Option<Box<str>>,
     /// The ref's pinned commit.
     pub indexed_commit: String,
     /// Matching lines in the file.
@@ -291,6 +303,48 @@ pub struct CountRow {
     pub file_count: u64,
     /// False: the counts are lower bounds (see `skipped[]`).
     pub exact: bool,
+}
+
+/// A page's only row is served whole up to this size even when the
+/// response limit is smaller [T].
+const WHOLE_ROW_BYTES: usize = 64 << 10;
+
+impl MatchRow {
+    fn whole_path(&self) -> &str {
+        self.whole_path.as_deref().unwrap_or(&self.path)
+    }
+
+    /// Keep the most lines with which the row takes at most `max` bytes
+    /// of JSON, and at least one; whether any was left out.
+    fn fit_lines(&mut self, max: usize) -> bool {
+        fn size<T: Serialize>(v: &T) -> usize {
+            serde_json::to_vec(v).map_or(0, |v| v.len()) + 1
+        }
+        let all = self.lines.len();
+        let list = |r: &MatchRow| size(&r.lines) + r.spans.as_ref().map_or(0, size);
+        // The rest of the row, and room for a longer `lines_omitted`.
+        let mut used = size(self) - list(self) + 32;
+        let mut keep = 0;
+        while keep < all {
+            used += size(&self.lines[keep]);
+            used += self.spans.as_ref().map_or(0, |s| size(&s[keep]));
+            if used > max && keep > 0 {
+                break;
+            }
+            keep += 1;
+        }
+        self.lines.truncate(keep);
+        if let Some(s) = &mut self.spans {
+            s.truncate(keep);
+        }
+        keep < all
+    }
+}
+
+impl FileRow {
+    fn whole_path(&self) -> &str {
+        self.whole_path.as_deref().unwrap_or(&self.path)
+    }
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -338,10 +392,10 @@ impl Results {
         match self {
             Results::Matches(r) => r
                 .get(i)
-                .map(|x| (x.repo.as_str(), x.ref_name.as_str(), x.path.as_str())),
+                .map(|x| (x.repo.as_str(), x.ref_name.as_str(), x.whole_path())),
             Results::Files(r) => r
                 .get(i)
-                .map(|x| (x.repo.as_str(), x.ref_name.as_str(), x.path.as_str())),
+                .map(|x| (x.repo.as_str(), x.ref_name.as_str(), x.whole_path())),
             Results::RepoCounts(_) => None,
         }
     }
@@ -1075,6 +1129,13 @@ fn answer(
         },
         class: c.class,
         line_text: c.mode == Mode::Matches,
+        // A row that takes more than this is not shown whole ([`render`]).
+        shown: Some(Shown {
+            lines: a.lines_per_file.unwrap_or(usize::MAX),
+            bytes: ctx.budgets().response_bytes.max(WHOLE_ROW_BYTES),
+            line_bytes: ctx.budgets().line_bytes,
+            after: a.context.unwrap_or(0),
+        }),
         cancel,
         per_repo_limit: c.per_repo_limit,
         post: None,
@@ -1095,7 +1156,10 @@ fn answer(
             ) <= at
         })
     };
-    let mut o = ctx.run_spans(&c.program, &scope, &opts, spans)?;
+    let mut o = match c.mode {
+        Mode::RepoCounts => ctx.tally(&c.program, &scope, c.class, opts.cancel.clone())?,
+        _ => ctx.run_spans(&c.program, &scope, &opts, spans)?,
+    };
     if let (Some(r), Some(k)) = (&resume, c.k) {
         // More rows before the cursor than the earlier pages returned (a
         // grant since the cursor was made): a run cut by `k` may hold
@@ -1118,6 +1182,8 @@ fn answer(
             } else {
                 ran.saturating_mul(2)
             });
+            // Never the results of two runs at once.
+            drop(o);
             o = ctx.run_spans(&c.program, &scope, &opts, spans)?;
         }
     }
@@ -1153,6 +1219,11 @@ fn answer(
     if let Some(b) = resume.as_ref().and_then(|r| r.budget.as_ref())
         && !repeats(b)
     {
+        // It was not the search that ended sooner: the page can be had
+        // later, with the same cursor.
+        if o.no_room {
+            return Err(crate::admission::no_room());
+        }
         // Repeating without the cursor gives the same first page, so the
         // remedy that reaches the rest is a narrower scope.
         return Err(ToolError::new(ErrorCode::SnapshotExpired)
@@ -1246,7 +1317,6 @@ fn answer(
     };
     let mut env = render(&ctx, &c, a, o, &opts.cancel, shown, fit);
     env.skipped_hint = hint;
-    env.query_note = crate::meta::query_note(&a.query);
     // R121: no row on this page nor before it is an absence answer.
     env.absence(env.results.is_empty() && before.unwrap_or(0) == 0);
     let Some(pg) = paging else {
@@ -1591,8 +1661,14 @@ pub(crate) fn path_only_skips(
             continue;
         }
         let key = ctx.tree_key(h)?;
-        let tree = match ctx.tree(h) {
-            Ok(t) => t,
+        let tree = match ctx.listing(h) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                o.complete = false;
+                o.skipped
+                    .push(unchecked_skip(at, path_only, "too many files to list"));
+                continue;
+            }
             Err(e) if e.code == ErrorCode::Internal => {
                 o.complete = false;
                 o.skipped.push(tree_unavailable_skip(at, path_only));
@@ -1751,24 +1827,33 @@ fn context_of(
     if shown.is_empty() {
         return Some(ContextLines::default());
     }
-    let tree = ctx.tree(&g.rf).ok()?;
-    let item = tree.get(&g.path)?;
-    let content = match memo.blobs.get(&item.oid) {
-        Some(c) => c.clone(),
+    // The document whose lines matched; an alt backend's may not be in the
+    // index, and is read from the mirror.
+    let held;
+    let indexed = ctx.file_doc(&g.rf, &g.path).ok().flatten();
+    let content: &[u8] = match indexed.map(|d| ctx.doc_content(d)) {
+        Some(c) => c.ok()?,
         None => {
-            let c = Arc::new(ctx.file_content(&g.rf, item).ok()?);
-            if memo.bytes + c.len() <= CONTEXT_MEMO_BYTES {
-                memo.bytes += c.len();
-                memo.blobs.insert(item.oid.clone(), c.clone());
-            }
-            c
+            let item = &ctx.item(&g.rf, &g.path).ok()??;
+            held = match memo.blobs.get(&item.oid) {
+                Some(c) => c.clone(),
+                None => {
+                    let c = Arc::new(ctx.file_content(&g.rf, item).ok()?);
+                    if memo.bytes + c.len() <= CONTEXT_MEMO_BYTES {
+                        memo.bytes += c.len();
+                        memo.blobs.insert(item.oid.clone(), c.clone());
+                    }
+                    c
+                }
+            };
+            &held
         }
     };
-    let all: Vec<&[u8]> = lanternfish_core::split_lines(&content)
+    let all: Vec<&[u8]> = lanternfish_core::split_lines(content)
         .map(|(_, l)| l)
         .collect();
     let total = all.len() as u64;
-    let matched: std::collections::BTreeSet<u64> = g.lines.iter().map(|(l, _)| *l).collect();
+    let matched: std::collections::BTreeSet<u64> = g.lines.iter().map(|(l, _)| l).collect();
     let mut want: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     let n = n as u64;
     for l in shown {
@@ -1806,6 +1891,35 @@ pub(crate) fn cut(s: &str, max: usize) -> (String, bool) {
         end -= 1;
     }
     (s[..end].to_string(), true)
+}
+
+/// A path as an answer shows it: cut at the longest path a call can name.
+/// Git bounds neither a name nor a path, and no tool could be given a
+/// longer one, so the rest is of no use to a caller; the row says that it
+/// is cut, and [`LONG_PATHS_HINT`] what to do.
+pub(crate) fn cut_path(path: &str) -> (String, bool) {
+    cut(path, lanternfish_core::glob::MAX_PATH_LEN)
+}
+
+/// A citation (`repo@ref:path#Lline`) as an answer shows it. One with a
+/// path no call can name cannot be used: it ends in `…` where it is cut.
+pub(crate) fn cut_cite(cite: String) -> String {
+    let max = lanternfish_core::glob::MAX_PATH_LEN + 1024;
+    if cite.len() <= max {
+        return cite;
+    }
+    cut(&cite, max).0 + "…"
+}
+
+/// The hint of listed paths that [`cut_path`] cut.
+const LONG_PATHS_HINT: &str = "listed paths longer than any path a call can name are cut: \
+     path_cut marks them; git ls-tree -r --name-only in a clone shows them whole";
+
+/// The `budget` entry of `n` listed paths that [`cut_path`] cut.
+pub(crate) fn long_paths_skip(at: SkipScope, n: u64) -> Skipped {
+    let mut e = Skipped::new("budget", at, "", LONG_PATHS_HINT.into());
+    e.count = Some(n);
+    e
 }
 
 /// A line's spans ([`Group::spans`]) on its shown text of `len` bytes (the
@@ -1859,7 +1973,19 @@ pub fn render(
     let mut truncation = o.truncation;
     let mut complete = o.complete;
     let mut cap_hit = false;
-    let mut used = 0usize;
+    let query_note = crate::meta::query_note(&a.query);
+    let note = crate::meta::note_bytes(query_note);
+    let mut used = note;
+    // What rows that are listed leave out, by the row's ref.
+    let mut paths_cut: BTreeMap<SkipScope, u64> = BTreeMap::new();
+    let mut lines_left: Option<(SkipScope, u64)> = None;
+    let at = |g: &Group| {
+        let (repo, rf) = ctx.ref_name(&g.rf);
+        SkipScope {
+            repo: Some(repo.to_string()),
+            ref_name: Some(rf.to_string()),
+        }
+    };
     let mut fits = |bytes: usize, first: bool| {
         let next = used + bytes + 1;
         let kept = next + fit.reserve <= b.response_bytes || (first && fit.min_one);
@@ -1873,33 +1999,42 @@ pub fn render(
             let mut rows = Vec::new();
             for g in &o.groups {
                 let (repo, rf) = ctx.ref_name(&g.rf);
-                let shown = a.lines_per_file.unwrap_or(usize::MAX).min(g.lines.len());
+                // A file with more lines than fit in the answer has the first
+                // ones only: its row is cut or left out below.
+                let asked = a.lines_per_file.map_or(u64::MAX, |n| n as u64);
+                let asked = asked.min(g.match_count);
+                let shown = g.lines.len().min(asked as usize);
                 let mut cut_lines = 0;
                 let mut text_lossy = false;
-                let lines: Vec<(u64, String)> = g.lines[..shown]
+                let lines: Vec<(u64, String)> = g
+                    .lines
                     .iter()
+                    .take(shown)
                     .map(|(n, t)| {
                         let (t, was) = cut(t, b.line_bytes);
                         cut_lines += u64::from(was);
-                        text_lossy |= g.is_lossy(*n, &t);
-                        (*n, t)
+                        text_lossy |= g.is_lossy(n, &t);
+                        (n, t)
                     })
                     .collect();
                 // The shown lines' spans, clipped at each line's cut.
                 let spans = g.spans.as_ref().map(|all| {
                     lines
                         .iter()
-                        .zip(all)
-                        .map(|((_, t), sp)| clip_spans(sp, t.len()))
+                        .zip(all.iter())
+                        .map(|((_, t), sp)| clip_spans(&sp, t.len()))
                         .collect()
                 });
-                let row = MatchRow {
+                let (path, path_cut) = cut_path(&g.path);
+                let mut row = MatchRow {
                     repo: repo.to_string(),
                     ref_name: rf.to_string(),
-                    path: g.path.clone(),
+                    path,
+                    path_cut,
+                    whole_path: path_cut.then(|| g.path.as_str().into()),
                     indexed_commit: ctx.indexed_commit(&g.rf).to_string(),
                     match_count: g.match_count,
-                    lines_omitted: g.match_count - shown as u64,
+                    lines_omitted: g.match_count - asked,
                     lines,
                     cut_lines,
                     context: Vec::new(),
@@ -1909,12 +2044,37 @@ pub fn render(
                     spans,
                     text_lossy,
                 };
-                if !fits(
-                    serde_json::to_vec(&row).map_or(0, |v| v.len()),
-                    rows.is_empty(),
-                ) {
+                let mut bytes = serde_json::to_vec(&row).map_or(0, |v| v.len());
+                // A row kept for progress alone is whole when it is of an
+                // ordinary size, whatever the limit; a larger one stops
+                // its lines where the answer is full.
+                let room = b
+                    .response_bytes
+                    .saturating_sub(fit.reserve + note + 1)
+                    .max(WHOLE_ROW_BYTES);
+                if rows.is_empty() && fit.min_one && bytes > room {
+                    if row.fit_lines(room) {
+                        // Those that were not held count too.
+                        let left = asked - row.lines.len() as u64;
+                        row.lines_omitted = g.match_count - row.lines.len() as u64;
+                        row.cut_lines = row
+                            .lines
+                            .iter()
+                            .zip(g.lines.iter())
+                            .filter(|((_, shown), (_, all))| shown.len() < all.len())
+                            .count() as u64;
+                        // About the lines that are left.
+                        row.text_lossy = row.lines.iter().any(|(n, t)| g.is_lossy(*n, t));
+                        lines_left = Some((at(g), left));
+                    }
+                    bytes = serde_json::to_vec(&row).map_or(0, |v| v.len());
+                }
+                if !fits(bytes, rows.is_empty()) {
                     cap_hit = true;
                     break;
+                }
+                if path_cut {
+                    *paths_cut.entry(at(g)).or_default() += 1;
                 }
                 rows.push(row);
             }
@@ -1967,10 +2127,13 @@ pub fn render(
             let mut rows = Vec::new();
             for g in &o.groups {
                 let (repo, rf) = ctx.ref_name(&g.rf);
+                let (path, path_cut) = cut_path(&g.path);
                 let row = FileRow {
                     repo: repo.to_string(),
                     ref_name: rf.to_string(),
-                    path: g.path.clone(),
+                    path,
+                    path_cut,
+                    whole_path: path_cut.then(|| g.path.as_str().into()),
                     indexed_commit: ctx.indexed_commit(&g.rf).to_string(),
                     match_count: g.match_count,
                     category: category(&g.path),
@@ -1981,6 +2144,9 @@ pub fn render(
                 ) {
                     cap_hit = true;
                     break;
+                }
+                if path_cut {
+                    *paths_cut.entry(at(g)).or_default() += 1;
                 }
                 rows.push(row);
             }
@@ -2003,10 +2169,10 @@ pub fn render(
                 let (repo, rf) = ctx.ref_name(h);
                 (repo.to_string(), rf.to_string())
             };
-            for g in &o.groups {
-                let r = per.entry(key(&g.rf)).or_insert_with(|| new_row(&g.rf));
-                r.match_count += g.match_count;
-                r.file_count += 1;
+            for t in &o.tally {
+                let r = per.entry(key(&t.rf)).or_insert_with(|| new_row(&t.rf));
+                r.match_count += t.lines;
+                r.file_count += t.files;
             }
             for h in &o.inexact {
                 per.entry(key(h)).or_insert_with(|| new_row(h)).exact = false;
@@ -2056,7 +2222,24 @@ pub fn render(
         ),
         None => None,
     };
-    let skipped = crate::meta::with_view_disclosures(o.skipped, ctx);
+    let mut skipped = o.skipped;
+    // Said apart from the page's own stop, which only says that there are
+    // more rows: a cut row is not whole on any page.
+    complete &= paths_cut.is_empty() && lines_left.is_none();
+    if let Some((at, n)) = lines_left {
+        let mut e = Skipped::new(
+            "budget",
+            at,
+            "lines_per_file",
+            "matching lines of the first file were left out: they are more than one answer \
+             holds (lines_omitted counts them); read_file shows the file in windows"
+                .into(),
+        );
+        e.count = Some(n);
+        skipped.push(e);
+    }
+    skipped.extend(paths_cut.into_iter().map(|(at, n)| long_paths_skip(at, n)));
+    let skipped = crate::meta::with_view_disclosures(skipped, ctx);
     Envelope {
         // A `perm_stale` disclosure is a shortfall (see `Envelope::of`).
         complete: complete && !crate::meta::has_view_shortfall(&skipped),
@@ -2088,7 +2271,7 @@ pub fn render(
         perm_source: ctx.view().perm_source(),
         skipped: finish_skipped(skipped),
         skipped_hint: None,
-        query_note: None,
+        query_note,
         before: None,
         cursor: None,
         results,
@@ -2104,6 +2287,8 @@ mod fit_tests {
             repo: "h/r".into(),
             ref_name: "refs/heads/main".into(),
             path,
+            path_cut: false,
+            whole_path: None,
             indexed_commit: "c".into(),
             match_count: 1,
             category: None,

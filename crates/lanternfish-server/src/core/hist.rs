@@ -119,7 +119,7 @@ impl Ctx {
     /// (`binary`, `file_too_large`, ...) if any present side of `path`'s
     /// change from `parent` (the empty tree for a root) to `commit` is not
     /// `Index`, or [`NOT_CHECKED`] when the change is not in the commit's
-    /// tree diff; `None` when every present side is `Index`. Both ids are
+    /// tree diff or git's limits stopped the read; `None` when every present side is `Index`. Both ids are
     /// on the ancestry of a visible tip (the walker proved them).
     pub fn history_side_reason(
         &self,
@@ -133,10 +133,16 @@ impl Ctx {
             crate::core::note_internal_cause(&e);
             crate::oplog::internal_at("hist.sides", "mirror_read")
         };
-        let tree = self.diff.commit_tree(info, commit).map_err(read)?;
+        let tree_of = |c: &str| match self.diff.commit_tree(info, c) {
+            Err(e) if crate::diff::stopped_by_limit(&e) => Ok(None),
+            r => r.map(Some).map_err(read),
+        };
         let base = match parent {
-            Some(p) => self.diff.commit_tree(info, p).map_err(read)?,
-            None => empty_tree(info.algo).to_owned(),
+            Some(p) => tree_of(p)?,
+            None => Some(empty_tree(info.algo).to_owned()),
+        };
+        let (Some(tree), Some(base)) = (tree_of(commit)?, base) else {
+            return Ok(Some(NOT_CHECKED));
         };
         let d = self.diff.diff(info, &base, &tree).map_err(read)?;
         let Some(e) = d.entries.iter().find(|e| e.path == path) else {
@@ -173,7 +179,10 @@ impl Ctx {
                 return Ok(Some(crate::trees::reason_name(r)));
             }
         }
-        let blobs = self.diff.read_blobs(info, &ids).map_err(read)?;
+        let blobs = match self.diff.read_blobs(info, &ids) {
+            Err(e) if crate::diff::stopped_by_limit(&e) => return Ok(Some(NOT_CHECKED)),
+            r => r.map_err(read)?,
+        };
         if blobs.len() != ids.len() {
             return Err(crate::oplog::internal_at("hist.sides", "mirror_read"));
         }

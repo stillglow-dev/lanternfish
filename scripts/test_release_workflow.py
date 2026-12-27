@@ -14,11 +14,13 @@ and collects no image sources (a release carries no Docker image: install.sh
 install tests; publishes nothing.
 """
 
+import io
 import json
 import pathlib
 import re
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -342,6 +344,11 @@ case "$1" in
     ca="$(sed -n 's/^cacert = "\(.*\)"$/\1/p' "$HOMEBREW_CURLRC")"; cp "$ca" "$FAKE/cacert-used"
     name="${@: -1}"; f="$P/Homebrew/Library/Taps/${name%/*/*}/homebrew-${name#*/}"; f="${f%/lfrg}"
     mkdir -p "$f/Formula"; touch "$f/Formula/lfrg.rb"
+    if [[ -n "${FAKE_STRAY:-}" ]]; then  # connections that stay open and do not finish their handshake
+      port="$(sed -n 's#.*https://127.0.0.1:\([0-9]*\)/.*#\1#p' "$f/Formula/lfrg.rb" | head -1)"
+      exec 8<>"/dev/tcp/127.0.0.1/$port" 9<>"/dev/tcp/127.0.0.1/$port" || exit 1
+      printf '\026\003\001' >&9; echo "stray connections" >> "$FAKE/calls"
+    fi
     for url in $(grep -o 'https://[^"]*' "$f/Formula/lfrg.rb"); do
       curl --config "$HOMEBREW_CURLRC" -fsS -o /dev/null "$url" || { echo "fake brew: cannot fetch $url" >&2; exit 1; }
     done
@@ -432,7 +439,7 @@ open(a["--out"], "w").write("".join(
         for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(s, signal.SIG_DFL)
 
-    def run_script(self, *args, env=None, pipe=False):
+    def run_script(self, *args, env=None, pipe=False, limit=120):
         import os, subprocess
         e = {"PATH": f"{self.trap}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(self.d / "realhome"),
              "TMPDIR": str(self.tmp), "LF_BREW": str(self.brew), "LF_BREW_PREFIX": str(self.fake / "prefix"), "FAKE": str(self.fake), "FAKE_V": self.V,
@@ -443,8 +450,17 @@ open(a["--out"], "w").write("".join(
         if pipe:  # the workflow's shape: bash -eo pipefail, then | tee
             cmd = ["bash", "-eo", "pipefail", "-c", 'bash "$0" "$@" 2>&1 | tee "$LOG"', str(HB_SCRIPT), *args]
             e["LOG"] = str(self.d / "log")
-        return subprocess.run(cmd, capture_output=True, text=True, env=e, timeout=120,
-                              preexec_fn=self.default_signals)
+        p = subprocess.Popen(cmd, env=e, start_new_session=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             preexec_fn=self.default_signals)
+        try:
+            out, err = p.communicate(timeout=limit)
+        except subprocess.TimeoutExpired as x:
+            self.fail(f"the script did not end in {limit} s" + self.words(x.stdout, x.stderr))
+        finally:
+            if p.returncode is None:
+                self.stop(p)
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
     def local(self, **kw):
         return self.run_script("local", "--release", str(self.rel), "--tap", str(self.tap),
@@ -522,6 +538,149 @@ open(a["--out"], "w").write("".join(
         self.assertTrue(urls, r.stdout)
         for u in urls:
             self.assertRegex(u, r"^https://127\.0\.0\.1:[0-9]+/v0\.0\.0/")
+
+    def test_a_client_that_says_nothing_does_not_hold_up_the_install(self):
+        r = self.local(env={"FAKE_STRAY": "1", "LF_BREW_TIMEOUT": "20"})
+        self.assertEqual(r.returncode, 0, self.out(r))
+        self.assertIn("stray connections", (self.fake / "calls").read_text())
+
+    def server(self, limit):
+        """The script's HTTPS server alone, with a time limit of its own.
+        Returns the process, its port and get(name)."""
+        import http.client, os, ssl, subprocess, time
+        s = HB_SCRIPT.read_text()
+        code = re.search(r"""(?ms)^  cat >"\$W/server\.py" <<'PY'\n(.*?)^PY$""", s).group(1)
+        d = self.d / "server"
+        (d / "www").mkdir(parents=True)
+        (d / "server.py").write_text(code)
+        (d / "www" / "small").write_bytes(b"small")
+        with open(d / "www" / "big", "wb") as f:
+            f.truncate(32 << 20)
+        for cmd in ("ecparam -name prime256v1 -genkey -noout -out key.pem",
+                    "req -x509 -new -key key.pem -out cert.pem -days 2 -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1"):
+            subprocess.run(["openssl", *cmd.split()], cwd=d, check=True, capture_output=True)
+        with open(d / "log", "wb") as log:
+            p = subprocess.Popen([sys.executable, "-I", "server.py", "www", "cert.pem", "key.pem", "0", "port", str(limit)],
+                                 cwd=d, stderr=log)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        for _ in range(600):
+            if (d / "port").exists() and (d / "port").read_text().endswith("\n"):
+                break
+            self.assertIsNone(p.poll(), (d / "log").read_text())
+            time.sleep(0.05)
+        port = int((d / "port").read_text())
+        self.tls = ssl.create_default_context(cafile=str(d / "cert.pem"))
+        def get(name):
+            c = http.client.HTTPSConnection("127.0.0.1", port, timeout=15, context=self.tls)
+            try:
+                c.request("GET", "/" + name)
+                return c.getresponse().read()
+            finally:
+                c.close()
+        self.assertEqual(get("small"), b"small")
+        return p, port, get
+
+    def bad_clients(self, port):
+        """One open connection of each kind that keeps a server waiting."""
+        import socket
+        def connect(first=b"", tls=False):
+            s = socket.socket()
+            self.addCleanup(s.close)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s.settimeout(15)
+            s.connect(("127.0.0.1", port))
+            if tls:
+                s = self.tls.wrap_socket(s, server_hostname="127.0.0.1")
+                self.addCleanup(s.close)
+            s.sendall(first)
+            return s
+        return {"silent": connect(), "half a handshake": connect(b"\x16\x03\x01"),
+                "silent after the handshake": connect(tls=True),
+                "half a request line": connect(b"GET /sm", tls=True),
+                "half a request": connect(b"GET /small HTTP/1.1\r\nHost: x\r\n", tls=True),
+                "reads nothing": connect(b"GET /big HTTP/1.1\r\n\r\n", tls=True)}
+
+    def test_no_local_server_looks_up_a_name_as_it_starts(self):
+        # Such a lookup can take longer than the scripts wait for the port.
+        import select, subprocess
+        d = self.d / "names"
+        d.mkdir()
+        for cmd in ("ecparam -name prime256v1 -genkey -noout -out key.pem",
+                    "req -x509 -new -key key.pem -out cert.pem -days 2 -subj /CN=127.0.0.1"):
+            subprocess.run(["openssl", *cmd.split()], cwd=d, check=True, capture_output=True)
+        no_names = ("import os, socket\n"
+                    "def lookup(*a):\n"
+                    "    os.write(1, b'a name was looked up\\n')\n"
+                    "    os._exit(1)\n"
+                    "socket.getfqdn = socket.gethostbyaddr = socket.getnameinfo = lookup\n")
+        for path, args in (("ops/release/homebrew-check.sh", ["0", "/dev/stdout", "30"]),
+                           ("ops/install/clean-machine.sh", ["0", "/dev/stdout"]),
+                           ("ops/install/install-test.sh", ["log"])):
+            with self.subTest(script=path):
+                codes = re.findall(r"(?ms)<<'(PY|EOF)'\n((?:(?!^\1$).)*?ThreadingHTTPServer.*?)^\1$",
+                                   (ROOT / path).read_text())
+                self.assertEqual(len(codes), 1)
+                p = subprocess.Popen([sys.executable, "-I", "-c", no_names + codes[0][1], ".", "cert.pem", "key.pem", *args],
+                                     cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.addCleanup(p.stdout.close)
+                self.addCleanup(p.wait)
+                self.addCleanup(p.kill)
+                self.assertTrue(select.select([p.stdout], [], [], 60)[0], "no port")
+                self.assertRegex(p.stdout.readline().decode(), r"^[0-9]+$")
+
+    def test_the_server_serves_beside_clients_that_keep_it_waiting_and_drops_them(self):
+        import os, socket, time
+        p, port, get = self.server(3)
+        bad = self.bad_clients(port)
+        self.assertEqual(get("small"), b"small")
+        self.assertEqual(len(get("big")), 32 << 20)
+        # This one goes on reading nothing: a byte sent to a server that has
+        # closed is refused.
+        s = bad.pop("reads nothing")
+        with self.subTest(client="reads nothing"), socket.socket(fileno=os.dup(s.fileno())) as raw:
+            end = time.monotonic() + 15
+            with self.assertRaises(ConnectionError, msg="still connected"):
+                while time.monotonic() < end:
+                    raw.send(b"\0")
+                    time.sleep(0.1)
+        for name, s in bad.items():
+            with self.subTest(client=name):
+                try:
+                    self.assertEqual(s.recv(1), b"")
+                except socket.timeout:
+                    self.fail("still connected")
+                except OSError:  # a reset, or an end without TLS's goodbye
+                    pass
+        self.assertIsNone(p.poll())
+        self.assertEqual(get("small"), b"small")
+        given = re.search(r'(?m)^  python3 -I "\$W/server\.py" .* 0 "\$W/port" ([0-9]+) 2>', HB_SCRIPT.read_text())
+        self.assertTrue(given and 10 <= int(given.group(1)) <= 60, "the script gives the server no fit time limit")
+
+    def test_the_server_outlives_resets_and_many_idle_connections(self):
+        import socket, struct
+        p, port, get = self.server(60)
+        with self.assertRaises(OSError, msg="listens on more than 127.0.0.1"):
+            socket.create_connection(("127.0.0.2", port), timeout=2)
+        for tls in (False, True) * 10:
+            s = socket.create_connection(("127.0.0.1", port), timeout=15)
+            if tls:
+                s = self.tls.wrap_socket(s, server_hostname="127.0.0.1")
+                s.sendall(b"GET /big HTTP/1.1\r\n\r\n")
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            s.close()  # a reset
+        for _ in range(100):
+            self.addCleanup(socket.create_connection(("127.0.0.1", port), timeout=15).close)
+        self.assertEqual(get("small"), b"small")
+        self.assertIsNone(p.poll())
+
+    def test_the_server_ends_at_once_with_connections_open(self):
+        import signal
+        p, port, get = self.server(300)
+        self.bad_clients(port)
+        self.assertEqual(get("small"), b"small")  # so the others have their threads
+        p.send_signal(signal.SIGUSR1)
+        self.assertEqual(p.wait(timeout=15), 0)
 
     def test_failures_fail_the_script_and_the_pipe(self):
         cases = [
@@ -614,7 +773,7 @@ open(a["--out"], "w").write("".join(
         self.assertIn("would not untap", r.stderr)
 
     def test_an_interrupt_at_each_stage_undoes_only_what_this_run_made(self):
-        import os, signal, subprocess, time
+        import os, signal, subprocess
         for stage, made_tap, installed in (("list", False, False), ("install", True, True), ("test", True, True)):
             with self.subTest(stage=stage):
                 for f in ("calls", "hanging", "hung", "listn"):
@@ -627,24 +786,15 @@ open(a["--out"], "w").write("".join(
                                       "--tap-commit", self.commit, "--version", self.V], env=e, start_new_session=True,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                      preexec_fn=self.default_signals)
-                for _ in range(300):
-                    if (self.fake / "hanging").exists():
-                        break
-                    time.sleep(0.1)
-                self.assertTrue((self.fake / "hanging").exists(), "never reached the stage")
-                os.killpg(p.pid, signal.SIGTERM)
                 try:
-                    out, err = p.communicate(timeout=60)
-                except subprocess.TimeoutExpired:
-                    os.killpg(p.pid, signal.SIGKILL)
-                    self.fail("did not stop on SIGTERM")
+                    self.await_file("hanging", p)
+                    os.killpg(p.pid, signal.SIGTERM)
+                    p.communicate(timeout=60)
+                except subprocess.TimeoutExpired as x:
+                    self.fail("did not stop on SIGTERM" + self.words(x.stdout, x.stderr))
+                finally:
+                    self.stop(p)
                 self.assertNotEqual(p.returncode, 0)
-                # stop the hung fake brew's leftovers for the next stage
-                for pid in (self.fake / "hung").read_text().split() if (self.fake / "hung").exists() else []:
-                    try:
-                        os.kill(int(pid), signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
                 calls = self.made_calls()
                 targets = [c for c in calls if re.match(r"^brew (untap|uninstall)", c)]
                 for c in targets:
@@ -715,13 +865,76 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         (self.trap / name).write_text(text)
         (self.trap / name).chmod(0o755)
 
-    def await_file(self, name):
+    @staticmethod
+    def words(out, err):
+        """What a script said, for the message of a failure."""
+        text = [t.decode(errors="replace") if isinstance(t, bytes) else t or "" for t in (out, err)]
+        return "\n--- its output so far\n%s\n--- its errors so far\n%s" % tuple(text)
+
+    def await_file(self, name, p, looks=600):
+        """Waits until the script p has reached a point. When it ends before
+        that, or does not get there, the failure says what it did."""
         import time
-        for _ in range(600):
+        for _ in range(looks):
+            ended = p.poll() is not None  # looked at first: it may reach the point and end
             if (self.fake / name).exists():
                 return
+            if ended:
+                self.fail(f"ended with {p.returncode} before the point ({name})" + self.so_far(p))
             time.sleep(0.05)
-        self.fail(f"never reached the point ({name})")
+        self.fail(f"never reached the point ({name}); it still runs" + self.so_far(p))
+
+    def so_far(self, p):
+        """The output of a script that may still run, the brew calls it made
+        and the processes of this test."""
+        import os, subprocess
+        said = []
+        for f in (p.stdout, p.stderr):
+            text = b""
+            if not f.closed:
+                os.set_blocking(f.fileno(), False)
+                try:
+                    while part := os.read(f.fileno(), 65536):
+                        text += part
+                except BlockingIOError:
+                    pass
+            said.append(text)
+        return (self.words(*said) + "\n--- brew calls\n" + (self.fake / "calls").read_text() +
+                "--- processes (pid, parent, group, state)\n" + "\n".join(self.running()))
+
+    def running(self):
+        """The processes that name this test's directory."""
+        import subprocess
+        # -ww: without a terminal macOS's ps cuts a line at 79 columns. A
+        # process of someone else may have a name that is no UTF-8.
+        ps = subprocess.run(["ps", "-A", "-ww", "-o", "pid,ppid,pgid,stat,args"], capture_output=True).stdout
+        return [l for l in ps.decode(errors="replace").splitlines() if str(self.d) in l]
+
+    def hung(self):
+        return [int(x) for x in (self.fake / "hung").read_text().split()] if (self.fake / "hung").exists() else []
+
+    def stop(self, p):
+        """Ends a script and all that it started. One that a failed test
+        leaves running is asked first: only the script reaches a brew that is
+        not in `hung`, which has a session of its own."""
+        import os, signal, time
+        if p.poll() is None:
+            for name in ("go", "read"):  # a fake that waits for the test goes on
+                (self.fake / name).write_text("")
+            for s in (signal.SIGTERM, signal.SIGINT, 0):  # one of them may be ignored
+                for _ in range(300 if s == 0 else 1):
+                    p.poll()
+                    try:
+                        os.killpg(p.pid, s)
+                    except (ProcessLookupError, PermissionError):
+                        break
+                    time.sleep(0.05)
+        for kill, pid in [(os.killpg, p.pid)] + [(os.kill, x) for x in self.hung()]:
+            try:
+                kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        self.collected(p)
 
     def collected(self, p, limit=10):
         """The end of a killed script. Something that was not killed with it
@@ -753,7 +966,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         then requires that it ends, that nothing it started still runs or
         holds its output, and that no tap, keg or temporary file is left.
         ignored: a signal the caller ignores."""
-        import os, shutil, signal, subprocess
+        import shutil, subprocess
         e = {"PATH": f"{self.trap}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(self.d / "realhome"),
              "TMPDIR": str(self.tmp), "LF_BREW": str(self.brew), "LF_BREW_PREFIX": str(self.fake / "prefix"),
              "FAKE": str(self.fake), "FAKE_V": self.V, "LANG": "C", "LF_BREW_THROWAWAY": "1", **env}
@@ -775,17 +988,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             drive(p)
             out, err = ("", "") if p.stdout.closed else p.communicate(timeout=60)
             p.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            self.fail("did not stop on the signal")
+        except subprocess.TimeoutExpired as x:
+            self.fail("did not stop on the signal" + self.words(x.stdout, x.stderr))
         finally:
-            left = (self.fake / "hung").read_text().split() if (self.fake / "hung").exists() else []
-            alive = [x for x in left if not self.gone(int(x))]
-            for kill, pid in [(os.killpg, p.pid)] + [(os.kill, int(x)) for x in left]:
-                try:
-                    kill(pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-            self.collected(p)
+            alive = [] if p.returncode is None else [x for x in self.hung() if not self.gone(x)]
+            self.stop(p)
         self.assertEqual(alive, [], "still running after the end")
         self.assertNotEqual(p.returncode, 0, out + err)
         self.assertNotIn("still at", err, "said that the tap is left")
@@ -806,8 +1013,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             for sig, rc in self.signals():
                 with self.subTest(call=call, sig=sig):
                     def drive(p):
-                        self.await_file("at")
-                        self.await_file("hanging")
+                        self.await_file("at", p)
+                        self.await_file("hanging", p)
                         os.killpg(p.pid, sig)
                         time.sleep(0.3)  # the helper takes the signal at this point
                         # Nothing is undone while the helper and its brew are there.
@@ -833,7 +1040,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         for sig, rc in self.signals():
             with self.subTest(sig=sig):
                 def drive(p):
-                    self.await_file("hanging")
+                    self.await_file("hanging", p)
                     os.kill(p.pid, sig)
                 self.assertEqual(self.interrupted({"FAKE_HANG": "install"}, drive), rc)
 
@@ -854,9 +1061,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         for sig, rc in self.signals():
             with self.subTest(sig=sig):
                 def drive(p):
-                    self.await_file("hanging")
+                    self.await_file("hanging", p)
                     os.killpg(p.pid, sig)
-                    self.await_file("at")
+                    self.await_file("at", p)
                     os.killpg(p.pid, sig)
                     time.sleep(0.3)
                     (self.fake / "go").write_text("")
@@ -871,9 +1078,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
                 with self.subTest(call=call, sig=sig):
                     def drive(p):
-                        self.await_file("hanging")
+                        self.await_file("hanging", p)
                         os.kill(p.pid, signal.SIGTERM)
-                        self.await_file("at")
+                        self.await_file("at", p)
                         os.killpg(p.pid, sig)
                         time.sleep(0.3)
                         (self.fake / "go").write_text("")
@@ -881,7 +1088,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
     def test_a_time_limit_holds_when_nobody_reads_the_output(self):
         def drive(p):
-            self.await_file("hanging")
+            self.await_file("hanging", p)
             p.stdout.close()
             p.stderr.close()
         rc = self.interrupted({"FAKE_HANG": "install", "LF_BREW_TIMEOUT": "3"}, drive)
@@ -890,7 +1097,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     def test_a_cleanup_with_nobody_to_read_its_words_goes_on(self):
         # The keg stays and is spoken of; the tap must go all the same.
         def drive(p):
-            self.await_file("hanging")
+            self.await_file("hanging", p)
             p.stdout.close()
             p.stderr.close()
             p.terminate()
@@ -929,7 +1136,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         for sig, rc in self.signals():
             with self.subTest(sig=sig):
                 def drive(p):
-                    self.await_file("hanging")
+                    self.await_file("hanging", p)
                     os.kill(p.pid, sig)
                 self.assertEqual(self.interrupted({"FAKE_HANG": "install"}, drive), rc)
 
@@ -941,7 +1148,7 @@ exec {sys.executable} "$@"
 """)
         self.shim("sleep", '#!/bin/sh\n[ "$1" != 0.1 ] || set -- 0.001\nexec /bin/sleep "$@"\n')  # the 60 s, shorter
         def drive(p):
-            self.await_file("hanging")
+            self.await_file("hanging", p)
             os.kill(p.pid, signal.SIGTERM)
         self.assertEqual(self.interrupted({"FAKE_HANG": "install"}, drive), 143)
 
@@ -958,14 +1165,14 @@ exec {sys.executable} "$@"
                 for f in ("reading", "read"):
                     (self.fake / f).unlink(missing_ok=True)
                 def drive(p):
-                    self.await_file("reading")
+                    self.await_file("reading", p)
                     os.kill(p.pid, signal.SIGSTOP)
                     os.waitpid(p.pid, os.WUNTRACED)
                     for s in (first, second):
                         os.kill(p.pid, getattr(signal, "SIG" + s))
                     os.kill(p.pid, signal.SIGCONT)
                     (self.fake / "read").write_text("")
-                    self.await_file("at")  # the uninstall runs
+                    self.await_file("at", p)  # the uninstall runs
                     time.sleep(0.3)
                     self.assertEqual(self.undo_calls(), ["brew uninstall --force lfrg"])
                     (self.fake / "go").write_text("")
@@ -980,7 +1187,7 @@ exec {sys.executable} "$@"
                                       ("local", "HUP", signal.SIGTERM, 143), ("local", "INT", signal.SIGTERM, 143)):
             with self.subTest(mode=mode, ignored=name):
                 def drive(p):
-                    self.await_file("hanging")
+                    self.await_file("hanging", p)
                     os.killpg(p.pid, getattr(signal, "SIG" + name))  # the run goes on
                     time.sleep(0.5)
                     self.assertEqual(self.undo_calls(), [])
@@ -1002,19 +1209,67 @@ trap '[[ "$BASH_COMMAND" != "$SIG_BEFORE" || "$*" != *"$SIG_ARG"* || -e "$FAKE/s
             for sig, rc in self.signals():
                 with self.subTest(before=before, sig=sig):
                     got = self.interrupted({"BASH_ENV": str(env), "SIG_BEFORE": before, "SIG_ARG": arg, "READY": ready,
-                                            "SIG": sig.name[3:], "FAKE_HANG": "install"}, lambda p: self.await_file("sent"))
+                                            "SIG": sig.name[3:], "FAKE_HANG": "install"}, lambda p: self.await_file("sent", p))
                     self.assertEqual(got, rc)
 
     def test_a_brew_that_is_stopped_can_tidy_up_first(self):
         import os, signal
         def drive(p):
-            self.await_file("hanging")
+            self.await_file("hanging", p)
             if not limit:
                 os.killpg(p.pid, signal.SIGTERM)
         for limit, rc in (({}, 143), ({"LF_BREW_TIMEOUT": "3"}, 124)):
             with self.subTest(limit=limit):
                 self.assertEqual(self.interrupted({"FAKE_HANG": "install", "FAKE_TIDY": "1", **limit}, drive), rc)
                 self.assertTrue((self.fake / "tidied").exists(), "killed without a chance to tidy up")
+
+    def test_a_point_that_is_not_reached_is_reported_with_what_the_script_did(self):
+        import time
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(AssertionError, r"(?s)ended with 1 before the point \(hanging\).*so far.*tap lf-ci/local at"
+                                                    r".*fake brew: install fails.*brew untap lf-ci/local"):
+            self.interrupted({"FAKE_FAIL": "install", "FAKE_HANG": "test"}, lambda p: self.await_file("hanging", p))
+        self.assertLess(time.monotonic() - t0, 25)  # at once, not after every look
+        def drive(p):
+            self.await_file("hanging", p)
+            with unittest.mock.patch.dict("os.environ", COLUMNS="79"):  # the width macOS's ps takes without a terminal
+                self.await_file("never", p, looks=5)
+        with self.assertRaisesRegex(AssertionError, r"(?s)never reached the point \(never\); it still runs.*tap lf-ci/local at"
+                                                    r".*brew install lf-ci/local/lfrg.*processes.*tlimit\.py 900 "):
+            self.interrupted({"FAKE_HANG": "install"}, drive)
+
+    def test_a_point_reached_as_the_script_ends_counts(self):
+        class Ends:  # runs at the first look, has reached the point and ended at the second
+            returncode, stdout, stderr = None, io.BytesIO(), io.BytesIO()
+            def poll(p):
+                if looks:
+                    (self.fake / "sent").write_text("")
+                    p.returncode = 0
+                looks.append(1)
+                return p.returncode
+        looks = []
+        self.await_file("sent", Ends())
+        self.assertEqual(len(looks), 2)
+
+    def test_a_failed_wait_leaves_nothing_running(self):
+        import os, signal
+        def drive(p):
+            self.await_file("hanging", p)
+            os.killpg(p.pid, signal.SIGTERM)
+            self.await_file("at", p)  # the uninstall waits for `go`
+            self.await_file("never", p, looks=1)
+        with self.assertRaisesRegex(AssertionError, "never reached the point"):
+            self.interrupted({"FAKE_HANG": "test", "FAKE_SLOW": "uninstall"}, drive)
+        self.assertEqual(self.running(), [])
+        self.assertEqual(len(self.hung()), 2)  # the brew and its child
+        self.assertEqual([x for x in self.hung() if not self.gone(x)], [])
+        for pipe in (False, True):
+            with self.subTest(pipe=pipe):
+                (self.fake / "hung").unlink(missing_ok=True)
+                with self.assertRaisesRegex(AssertionError, r"(?s)did not end in 4 s.*its output so far"):
+                    self.local(env={"FAKE_HANG": "install"}, pipe=pipe, limit=4)
+                self.assertEqual([x for x in self.hung() if not self.gone(x)], [])
+                self.assertEqual(self.running(), [])
 
     def test_output_held_by_a_stray_process_does_not_hang_these_tests(self):
         import os, signal, subprocess, time

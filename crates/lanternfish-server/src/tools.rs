@@ -713,9 +713,9 @@ pub fn call_as(
             &parse::<crate::list_repos::ListReposArgs>(args)?,
             &cancel,
         )?)?,
-        "explain_query" => {
-            to_value(&explain_query(core, p, &parse::<SearchCodeArgs>(args)?).map_err(nav_sym)?)?
-        }
+        "explain_query" => to_value(
+            &explain_query(core, p, &parse::<SearchCodeArgs>(args)?, &cancel).map_err(nav_sym)?,
+        )?,
         "where_else" => to_value(&where_else(core, p, &parse::<WhereArgs>(args)?, cancel)?)?,
         "compare_revisions" => {
             let a = if ui {
@@ -905,16 +905,19 @@ fn rows(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
 
-use crate::meta::LOSSY_NOTE;
+use crate::meta::starts::*;
+use crate::meta::{LOSSY_NOTE, Lines, leading_name};
 
 /// What a `cut_lines` note says.
 const LINE_CUT_NOTE: &str = "the line byte budget";
 
 /// The concise rendering of the rows: readable `repo@ref:path:line` ids.
-/// [`facts`] follow them.
+/// [`facts`] follow them. File content is shown as it is, each line after
+/// its path or number, or inside a patch; everything else is one printable
+/// line per row ([`Lines`]).
 fn concise(tool: &str, env: &Value) -> String {
     let r = &env["results"];
-    let mut out = Vec::new();
+    let mut out = Lines::default();
     match tool {
         "search_code" if env["order"] == "history" => {
             for row in rows(r) {
@@ -958,11 +961,11 @@ fn concise(tool: &str, env: &Value) -> String {
                     let mut prev: Option<u64> = None;
                     for (no, hit, text) in all {
                         if !ctx.is_empty() && prev.is_some_and(|p| no > p + 1) {
-                            out.push("--".to_string());
+                            out.push(AT_GAP.to_string());
                         }
                         prev = Some(no);
                         let sep = if hit { ':' } else { '-' };
-                        out.push(format!("{id}:{}{sep}{no}{sep} {text}", s(row, "path")));
+                        out.quote(&format!("{id}:{}{sep}{no}{sep} ", s(row, "path")), text);
                     }
                     if n(row, "context_cut_lines") > 0 {
                         out.push(format!(
@@ -973,7 +976,7 @@ fn concise(tool: &str, env: &Value) -> String {
                     }
                     if let Some(why) = row["context_cut"].as_str() {
                         out.push(format!(
-                            "… context stops here ({why}): this file and the files after it have none"
+                            "{AT_CUT}context stops here ({why}): this file and the files after it have none"
                         ));
                     }
                     if n(row, "lines_omitted") > 0 {
@@ -1049,15 +1052,15 @@ fn concise(tool: &str, env: &Value) -> String {
                     .map(|x| format!(" [not searchable: {x}]"))
                     .unwrap_or_default();
                 let slash = if s(e, "kind") == "dir" { "/" } else { "" };
-                out.push(format!("{}{slash}{why}", s(e, "path")));
+                out.push(format!("{}{slash}{why}", leading_name(s(e, "path"))));
             }
             // A page reached with a cursor says where it is (default arm).
             if let Some(b) = r.get("before").and_then(Value::as_u64) {
                 let n = rows(&r["entries"]).len() as u64;
                 out.push(if n == 0 {
-                    format!("page: no entries after the {b} on earlier pages")
+                    format!("{AT_PAGE}no entries after the {b} on earlier pages")
                 } else {
-                    format!("page: entries {}-{} of the listing", b + 1, b + n)
+                    format!("{AT_PAGE}entries {}-{} of the listing", b + 1, b + n)
                 });
             }
         }
@@ -1072,19 +1075,19 @@ fn concise(tool: &str, env: &Value) -> String {
                 n(r, "total_lines")
             ));
             for l in rows(&r["lines"]) {
-                out.push(format!("{}: {}", l[0], l[1].as_str().unwrap_or("")));
+                out.quote(&format!("{}: ", l[0]), l[1].as_str().unwrap_or(""));
             }
             if n(r, "cut_lines") > 0 {
                 out.push(format!(
-                    "… {} of these lines cut at {LINE_CUT_NOTE}",
+                    "{AT_CUT}{} of these lines cut at {LINE_CUT_NOTE}",
                     n(r, "cut_lines")
                 ));
             }
             if r["text_lossy"] == json!(true) {
-                out.push(format!("… in these lines, {LOSSY_NOTE}"));
+                out.push(format!("{AT_CUT}in these lines, {LOSSY_NOTE}"));
             }
             if let Some(next) = r.get("next_offset").and_then(Value::as_u64) {
-                out.push(format!("next_offset: {next}"));
+                out.push(format!("{AT_NEXT_OFFSET}{next}"));
             }
         }
         "list_refs" => {
@@ -1116,12 +1119,12 @@ fn concise(tool: &str, env: &Value) -> String {
                 out.push(line);
             }
             if let Some(a) = r.get("next_after").and_then(Value::as_str) {
-                out.push(format!("next_after: {a}"));
+                out.push(format!("{AT_NEXT_AFTER}{a}"));
             }
         }
         "where_else" => {
             if let Some(b) = r.get("blob").and_then(Value::as_str) {
-                out.push(format!("blob {b}"));
+                out.push(format!("{AT_BLOB}{b}"));
             }
             for row in rows(&r["occurrences"]) {
                 let line = row
@@ -1147,7 +1150,7 @@ fn concise(tool: &str, env: &Value) -> String {
                 ));
             }
             if rows(&r["occurrences"]).is_empty() {
-                out.push("(no results)".into());
+                out.push(AT_NO_RESULTS.into());
             }
         }
         "compare_revisions" => {
@@ -1178,41 +1181,42 @@ fn concise(tool: &str, env: &Value) -> String {
                     s(row, "path")
                 ));
                 if let Some(p) = row.get("patch").and_then(Value::as_str) {
-                    out.push(p.trim_end_matches('\n').to_string());
+                    out.block(p.trim_end_matches('\n').to_string());
                     if n(row, "cut_lines") > 0 {
-                        out.push(format!("… {} more patch lines", n(row, "cut_lines")));
+                        out.push(format!("{AT_CUT}{} more patch lines", n(row, "cut_lines")));
                     }
                     if n(row, "cut_line_bytes") > 0 {
                         out.push(format!(
-                            "… {} of these patch lines cut at {LINE_CUT_NOTE}",
+                            "{AT_CUT}{} of these patch lines cut at {LINE_CUT_NOTE}",
                             n(row, "cut_line_bytes")
                         ));
                     }
                     if row["text_lossy"] == json!(true) {
-                        out.push(format!("… in this patch, {LOSSY_NOTE}"));
+                        out.push(format!("{AT_CUT}in this patch, {LOSSY_NOTE}"));
                     }
                 }
             }
         }
-        t if t.starts_with("lf_deps_") => out.push(crate::deps_text::concise(t, r)),
-        crate::claims::NAME => out.push(crate::claims::concise(r)),
-        crate::sets::NAME => out.push(crate::sets::concise(r)),
-        crate::nav::OUTLINE => out.push(crate::nav_text::outline(r)),
-        t if crate::history::TOOL_NAMES.contains(&t) => out.push(crate::history::concise(t, r)),
-        t if t.starts_with("lf_nav_") => out.push(crate::nav_text::concise(t, r)),
-        _ => out.push(serde_json::to_string_pretty(r).unwrap_or_default()),
+        t if t.starts_with("lf_deps_") => out.block(crate::deps_text::concise(t, r)),
+        crate::claims::NAME => out.block(crate::claims::concise(r)),
+        crate::sets::NAME => out.block(crate::sets::concise(r)),
+        crate::nav::OUTLINE => out.block(crate::nav_text::outline(r)),
+        t if crate::history::TOOL_NAMES.contains(&t) => out.block(crate::history::concise(t, r)),
+        t if t.starts_with("lf_nav_") => out.block(crate::nav_text::concise(t, r)),
+        _ => out.block(serde_json::to_string_pretty(r).unwrap_or_default()),
     }
     if out.is_empty()
         || (tool == "list_refs" && rows(&r["refs"]).is_empty())
         || (tool == "list_repos" && rows(&r["repos"]).is_empty())
     {
-        out.push("(no results)".into());
+        out.push(AT_NO_RESULTS.into());
     }
-    out.join("\n")
+    out.join()
 }
 
 /// The envelope facts, one per line: `complete: false (…)`, each
-/// `skipped:` entry, and `snapshot:`.
+/// `skipped:` entry, and `snapshot:`. Each stays one line whatever its
+/// values hold ([`crate::meta::one_line`]).
 fn facts(env: &Value) -> String {
     let mut out = Vec::new();
     // First, so a cut text keeps it (the head of the facts survives).
@@ -1222,14 +1226,14 @@ fn facts(env: &Value) -> String {
         .or_else(|| env.get("cursor"))
         .and_then(Value::as_str);
     if let Some(c) = cursor {
-        out.push(format!("cursor: {c} (more results: pass it as cursor)"));
+        out.push(format!("{AT_CURSOR}{c} (more results: pass it as cursor)"));
     }
     if let Some(b) = env.get("before").and_then(Value::as_u64) {
         let n = rows(&env["results"]).len() as u64;
         out.push(if n == 0 {
-            format!("page: no rows after the {b} on earlier pages")
+            format!("{AT_PAGE}no rows after the {b} on earlier pages")
         } else {
-            format!("page: rows {}-{} of the answer", b + 1, b + n)
+            format!("{AT_PAGE}rows {}-{} of the answer", b + 1, b + n)
         });
     }
     if let Some(coverage) = env.get("history").and_then(Value::as_array) {
@@ -1240,14 +1244,18 @@ fn facts(env: &Value) -> String {
             .sum();
         let repos = coverage.len();
         out.push(match total {
-            Some(total) => format!("history: walked {walked} of {total} commits in {repos} repos"),
-            None => format!("history: walked {walked} commits in {repos} repos; total unavailable"),
+            Some(total) => {
+                format!("{AT_HISTORY}walked {walked} of {total} commits in {repos} repos")
+            }
+            None => {
+                format!("{AT_HISTORY}walked {walked} commits in {repos} repos; total unavailable")
+            }
         });
     }
     if env["complete"] == json!(false) {
         let why = &env["truncation_reason"];
         out.push(format!(
-            "complete: false{}",
+            "{AT_COMPLETE}false{}",
             if why.is_null() {
                 String::new()
             } else {
@@ -1277,17 +1285,17 @@ fn facts(env: &Value) -> String {
             .map(|c| format!(" ({c})"))
             .unwrap_or_default();
         out.push(format!(
-            "skipped: {}{at}{count}; {}: {}",
+            "{AT_SKIPPED}{}{at}{count}; {}: {}",
             s(sk, "reason"),
             s(&sk["suggested"], "param"),
             s(&sk["suggested"], "hint")
         ));
     }
     if let Some(h) = env.get("skipped_hint").and_then(Value::as_str) {
-        out.push(format!("note: {h}"));
+        out.push(format!("{AT_NOTE}{h}"));
     }
     if let Some(q) = env.get("query_note").and_then(Value::as_str) {
-        out.push(format!("note: {q}"));
+        out.push(format!("{AT_NOTE}{q}"));
     }
     // R123 (absence audit A5, D37): inside the lag bound the answer stays
     // complete, so the lag is the only sign that the newest commits were
@@ -1297,11 +1305,11 @@ fn facts(env: &Value) -> String {
         && lag > 0
     {
         out.push(format!(
-            "index lag: {lag} s (a change fetched {lag} s ago is not searched yet; retry for the newest commits)"
+            "{AT_INDEX_LAG}{lag} s (a change fetched {lag} s ago is not searched yet; retry for the newest commits)"
         ));
     }
-    out.push(format!("snapshot: {}", s(env, "snapshot")));
-    out.join("\n")
+    out.push(format!("{AT_SNAPSHOT}{}", s(env, "snapshot")));
+    crate::meta::join_lines(&out)
 }
 
 /// The HTTP status of a tool error (design §9.1). Invisible objects are
@@ -1374,6 +1382,289 @@ mod tests {
             true,
         );
         assert_facts(&detailed);
+    }
+
+    #[test]
+    fn every_value_of_the_facts_stays_on_its_line() {
+        let skip = |scope: Value| {
+            json!({"reason": "no_dep_graph", "scope": scope, "count": 2,
+                   "suggested": {"param": "refs", "hint": "rebuild"}})
+        };
+        let env = json!({
+            "cursor": "c1", "complete": false,
+            "truncation_reason": {"kind": "cap", "hint": "narrow", "also": ["k_limit"]},
+            "skipped": [skip(json!({"repo": "h/a", "ref": "refs/heads/main"})),
+                        skip(json!({"repo": "h/b"})), skip(json!({"ref": "refs/heads/dev"}))],
+            "skipped_hint": "sh", "query_note": "qn", "snapshot": "lfs1.t"
+        });
+        crate::meta::line_tests::assert_one_line_each("facts", &env, &[], facts);
+    }
+
+    /// `(tool, answer)`: together they print every name each tool can print.
+    /// File content is in the fields [`CONTENT`] names.
+    fn answers_with_names() -> Vec<(&'static str, Value)> {
+        let at = |v: Value| {
+            let mut o = json!({"repo": "h/a", "ref": "refs/heads/main", "path": "d/f.go"});
+            for (k, x) in v.as_object().unwrap() {
+                o[k] = x.clone();
+            }
+            o
+        };
+        vec![
+            (
+                "search_code",
+                json!({"results": [
+                    at(json!({"lines": [[3, "x"]], "context": [[1, "w"]], "context_cut": "budget",
+                              "context_cut_lines": 1, "lines_omitted": 2, "cut_lines": 1,
+                              "text_lossy": true})),
+                    at(json!({"match_count": 2})),
+                    {"repo": "h/b", "ref": "refs/heads/dev", "file_count": 1, "match_count": 2}
+                ]}),
+            ),
+            (
+                "search_code",
+                json!({"order": "history",
+                       "results": [{"repo": "h/a", "commit": "c1", "subject": "Fix"}]}),
+            ),
+            (
+                "glob",
+                json!({"results": [at(json!({"reason": "binary"}))]}),
+            ),
+            (
+                "list_tree",
+                json!({"results": at(json!({"entries": [
+                    {"path": "d/sub", "kind": "dir"},
+                    {"path": "d/x.bin", "kind": "file", "reason": "binary"}]}))}),
+            ),
+            (
+                "read_file",
+                json!({"results": at(json!({"offset": 1, "total_lines": 2, "lines": [[1, "x"]],
+                                            "cut_lines": 1, "text_lossy": true, "next_offset": 2}))}),
+            ),
+            (
+                "list_refs",
+                json!({"results": {"refs": [
+                    {"name": "refs/heads/main", "commit": "c1", "is_default": true}]}}),
+            ),
+            (
+                "list_repos",
+                json!({"results": {"next_after": "h/z", "repos": [
+                    {"repo": "h/a", "state": "ok", "default_ref": "refs/heads/main",
+                     "notes": [{"reason": "ref_stale", "ref": "refs/heads/dev"}]}]}}),
+            ),
+            (
+                "where_else",
+                json!({"results": {"blob": "b1", "occurrences": [
+                    at(json!({"match": "exact", "kind": "symlink", "searchable": false})),
+                    at(json!({"match": "near", "line": 4, "matched": 3, "of": 4}))]}}),
+            ),
+            (
+                "compare_revisions",
+                json!({"results": {"repo": "h/a", "change_count": 2,
+                    "base": {"ref": "refs/heads/main", "commit": "c1"}, "head": {"commit": "c2"},
+                    "changes": [
+                        {"status": "added", "path": "l", "kind": "symlink", "reason": "binary"},
+                        {"status": "modified", "path": "m", "kind": "file",
+                         "patch": "@@ -1 +1 @@\n-a\n+b\n", "cut_lines": 1, "cut_line_bytes": 1,
+                         "text_lossy": true}]}}),
+            ),
+        ]
+    }
+
+    /// Fields that hold file content, and words that are only compared.
+    const CONTENT: &[&str] = &["lines", "context", "patch", "order"];
+
+    #[test]
+    fn every_name_stays_on_its_line_in_every_tool() {
+        for (tool, env) in answers_with_names() {
+            let skip: Vec<&str> = CONTENT
+                .iter()
+                .copied()
+                .chain((tool == "list_tree").then_some("kind"))
+                .collect();
+            // A listed path starts its line.
+            let paths: &[&str] = match tool {
+                "list_tree" => &["d/sub", "d/x.bin"],
+                _ => &[],
+            };
+            let text = |e: &Value| concise(tool, e);
+            crate::meta::line_tests::assert_one_line_each_led(tool, &env, &skip, paths, text);
+        }
+    }
+
+    /// File content is shown as it is, behind the path or number of its
+    /// line, or behind the first column of a patch.
+    #[test]
+    fn content_is_unchanged_behind_its_line_start() {
+        let odd = "a\r\u{1b}\u{2028}\u{202e}\tsnapshot: x";
+        let row = json!({"repo": "h/a", "ref": "r", "path": "p\n", "lines": [[2, odd]],
+                         "context": [[1, odd]]});
+        assert_eq!(
+            concise("search_code", &json!({"results": [row]})),
+            format!("h/a@r:pU+000A-1- {odd}\nh/a@r:pU+000A:2: {odd}")
+        );
+        let file = json!({"repo": "h/a", "ref": "r", "path": "p\n", "offset": 1,
+                          "total_lines": 1, "lines": [[1, odd]]});
+        assert_eq!(
+            concise("read_file", &json!({"results": file})),
+            format!("h/a@r:pU+000A lines 1-1 of 1\n1: {odd}")
+        );
+        let change = json!({"repo": "h/a", "base": {"commit": "c1"}, "head": {"commit": "c2"},
+            "change_count": 1, "changes": [{"status": "added", "path": "p\n", "kind": "file",
+                                            "patch": format!("@@ -0,0 +1 @@\n+{odd}\n")}]});
+        assert_eq!(
+            concise("compare_revisions", &json!({"results": change})),
+            format!("h/a: c1 .. c2: 1 changed paths\nadded pU+000A\n@@ -0,0 +1 @@\n+{odd}")
+        );
+    }
+
+    /// The text code writes no line with a start of its own: a fixed start
+    /// is a constant of `meta::starts`.
+    #[test]
+    fn every_line_start_is_in_the_list() {
+        let own = regex::Regex::new(
+            r#"out\s*\.(?:push|insert)\(\s*(?:\d+,\s*)?(?:if [^"]*)?(?:format!\(\s*)?"([^{"][^"]*)"#,
+        )
+        .unwrap();
+        let mut seen = 0;
+        for (file, code) in [
+            ("tools.rs", include_str!("tools.rs")),
+            ("deps_text.rs", include_str!("deps_text.rs")),
+            ("deps_followup.rs", include_str!("deps_followup.rs")),
+            ("claims.rs", include_str!("claims.rs")),
+            ("sets.rs", include_str!("sets.rs")),
+            ("nav_text.rs", include_str!("nav_text.rs")),
+            ("history.rs", include_str!("history.rs")),
+        ] {
+            let code = code.split("#[cfg(test)]").next().unwrap();
+            // Functions whose `out` is a list of lines, not of a line's parts.
+            for f in code.split("\nfn ").flat_map(|c| c.split("\npub fn ")) {
+                if ![
+                    "out: &mut Vec<String>",
+                    "Lines::default()",
+                    "join_lines(&out)",
+                    "vec![HEADER",
+                ]
+                .iter()
+                .any(|x| f.contains(x))
+                {
+                    continue;
+                }
+                seen += 1;
+                if let Some(c) = own.captures(f) {
+                    panic!(
+                        "{file}: a line start that is not in meta::starts: {:?}",
+                        &c[1]
+                    );
+                }
+            }
+        }
+        assert!(seen >= 16, "{seen}: the text code moved");
+        assert!(own.is_match("out.push(format!(\n    \"total: {}\", 1));"));
+        // Written whole, or by one of the constants.
+        for whole in [TRUNCATED.trim_start(), crate::deps_followup::HEADER] {
+            assert!(
+                crate::meta::starts::ALL
+                    .iter()
+                    .any(|s| s.len() > 1 && whole.starts_with(s))
+            );
+        }
+    }
+
+    /// A path that starts a line does not read as a line of ours.
+    #[test]
+    fn a_path_does_not_start_a_line_as_ours_do() {
+        use crate::meta::{leading_name, starts};
+        let tree = |p: &str| {
+            let r = json!({"repo": "h/a", "ref": "r", "path": "",
+                           "entries": [{"path": p, "kind": "file"}]});
+            concise("list_tree", &json!({"results": r}))
+        };
+        for s in starts::ALL {
+            // As the start is followed in a line of ours; whole when it is one.
+            let name = if s.ends_with(' ') {
+                format!("{s}x: y")
+            } else {
+                s.to_string()
+            };
+            let c = name.chars().next().unwrap();
+            let shown = format!("U+{:04X}{}", c as u32, &name[c.len_utf8()..]);
+            assert_eq!(leading_name(&name), shown);
+            assert_eq!(tree(&name), format!("h/a@r:/\n{shown}"));
+            // Further on in a name it starts nothing.
+            assert_eq!(leading_name(&format!("a/{name}")), format!("a/{name}"));
+        }
+        for (name, shown) in [
+            ("h/b@main: 0 facts", "U+0068/b@main: 0 facts"),
+            ("a@b:c@d:e", "U+0061@b:c@d:e"),
+            (" x", "U+0020x"),
+            ("\tnpm:y direct", "U+0009npm:y direct"),
+            ("\u{a0}x", "U+00A0x"),
+            ("\u{2003}x", "U+2003x"),
+            ("\u{3000}x", "U+3000x"),
+            ("@a@b:c", "U+0040a@b:c"),
+            ("  maven:x:y compile", "U+0020 maven:x:y compile"),
+            ("12. search_code {}", "U+00312. search_code {}"),
+            (
+                TRUNCATED.trim_start(),
+                "U+2026 (text truncated; structuredContent has the full answer)",
+            ),
+        ] {
+            assert_eq!(leading_name(name), shown);
+        }
+        for p in [
+            "@types/node",
+            "@a:b",
+            "img/logo@2x.png",
+            "a:b@c",
+            "@a:b@c",
+            "Snapshot: x",
+            "ch 1: x.md",
+            "note:x",
+            "",
+            "NEW features.md",
+            "commit rules.md",
+            "module a",
+            "--help.md",
+            "(group)/page.tsx",
+            "1. Intro.md",
+            "search_code",
+            "x y",
+        ] {
+            assert_eq!(leading_name(p), p);
+        }
+    }
+
+    /// The size a text is checked by is the size it is sent with, and the
+    /// detailed text is the JSON of the structured content.
+    #[test]
+    fn a_text_is_measured_and_sent_as_shown() {
+        let env = |n: usize| {
+            let row =
+                json!({"repo": "h/a", "ref": "main", "path": "\u{7f}\u{2028}\u{202e}".repeat(20)});
+            json!({"complete": true, "results": vec![row; n],
+                   "skipped": [{"reason": "budget", "scope": {"repo": "\u{7f}".repeat(100)}}],
+                   "snapshot": "lfs1.t"})
+        };
+        let (concise, detailed) = (json!({}), json!({"response_format": "detailed"}));
+        let small = env(3);
+        for args in [&concise, &detailed] {
+            let text = text_of("glob", args, &small);
+            assert_eq!(text_len("glob", args, &small), text.len(), "{args}");
+        }
+        assert_eq!(
+            text_of("glob", &detailed, &small),
+            serde_json::to_string_pretty(&small).unwrap()
+        );
+        // 200 rows: under the cap as they are, over it as they are shown.
+        let big = env(200);
+        assert!(!text_fits("glob", &concise, &big));
+        let text = text_of("glob", &concise, &big);
+        assert!(text.contains("text truncated") && text.len() <= MAX_TEXT_BYTES);
+        let raw = ["U+007F", "U+2028", "U+202E"]
+            .iter()
+            .fold(super::concise("glob", &big), |t, e| t.replace(e, "xxx"));
+        assert!(raw.len() < MAX_TEXT_BYTES, "{}", raw.len());
     }
 
     #[test]

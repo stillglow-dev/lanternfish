@@ -273,6 +273,7 @@ impl RevisionDiff for CutDiff {
         Ok(Arc::new(TreeDiff {
             entries,
             truncated: true,
+            stopped_early: false,
         }))
     }
     fn commit_tree(&self, repo: &RepoInfo, commit: &str) -> anyhow::Result<String> {

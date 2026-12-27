@@ -4,11 +4,15 @@
 //! the TLS `healthcheck` probe. Small limits keep each case under a few
 //! seconds; the asserted bounds are wide because tests run in parallel.
 
+#[path = "listener/large_requests.rs"]
+mod large_requests;
 #[path = "listener/mcp_timeout.rs"]
 mod mcp_timeout;
 #[path = "../../lanternfish-server/tests/support/ticks.rs"]
 mod ticks;
 mod tls_util;
+#[path = "listener/unread.rs"]
+mod unread;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -108,7 +112,16 @@ async fn start(l: Limits, tls: Option<Arc<rustls::ServerConfig>>, st: St) -> Ser
 }
 
 async fn start_router(l: Limits, tls: Option<Arc<rustls::ServerConfig>>, app: Router) -> Server {
-    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp = listen::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    start_on(tcp, l, tls, app)
+}
+
+fn start_on(
+    tcp: listen::Bound,
+    l: Limits,
+    tls: Option<Arc<rustls::ServerConfig>>,
+    app: Router,
+) -> Server {
     let addr = tcp.local_addr().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(listen::serve(

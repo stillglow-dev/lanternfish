@@ -92,6 +92,30 @@ impl Remote {
         run(c, None)
     }
 
+    /// A commit whose listing is over the bounds of one listing in entries
+    /// and in path bytes, with names a fetch accepts.
+    pub fn commit_too_large_to_list(&self, parent: Option<&str>) -> String {
+        let mut c = self.git();
+        c.args(["hash-object", "-w", "--stdin"]);
+        let blob = run(c, Some(b"x"));
+        let mut entry = format!("100644 blob {blob}");
+        for _ in 0..7 {
+            let listing: String = (0..10)
+                .map(|i| format!("{entry}\t{i}{}\n", "n".repeat(4_000)))
+                .collect();
+            let mut c = self.git();
+            c.arg("mktree");
+            entry = format!("040000 tree {}", run(c, Some(listing.as_bytes())));
+        }
+        let tree = entry.rsplit(' ').next().unwrap();
+        let mut c = self.git();
+        c.args(["commit-tree", tree, "-m", "fixture"]);
+        if let Some(p) = parent {
+            c.args(["-p", p]);
+        }
+        run(c, None)
+    }
+
     /// An annotated tag object for `commit`.
     pub fn annotated_tag(&self, name: &str, commit: &str) -> String {
         let body = format!(

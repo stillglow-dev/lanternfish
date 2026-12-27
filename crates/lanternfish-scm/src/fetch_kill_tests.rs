@@ -3,7 +3,8 @@
 //! No test here depends on the moment of a kill. Git is stopped with its
 //! ref locks taken and not yet renamed: the `reference-transaction` hook
 //! runs at exactly that point ("prepared"), and [`Stop`] installs one that
-//! sleeps there. The hook is a member of git's process group, as every
+//! sleeps there, or where the refs are in place and every lock is gone
+//! ("committed"). The hook is a member of git's process group, as every
 //! helper is.
 //!
 //! Whether a killed git's ref locks go depends on its version: from 2.54 on
@@ -115,6 +116,9 @@ impl Stop {
     pub(crate) const OVER_CAP: &str =
         r#"head -c 4194304 /dev/zero >"$M/objects/pack/tmp_idx_Hook01""#;
 
+    /// Git's own commands come first on a hook's `PATH`.
+    const LIST_REFS: &str = r#"git --git-dir="$M" for-each-ref --format='%(refname)' >"$H/refs""#;
+
     /// Starts a helper that a kill of git's process group does not reach: it
     /// has a session of its own before the script goes on. It ends with the
     /// test's directory, or after a minute.
@@ -133,8 +137,8 @@ impl Stop {
                  L=\"$M/refs/heads/main\"\n\
                  [ ! -d \"$M/reftable\" ] || L=\"$M/reftable/tables.list\"\n\
                  [ \"$1\" = aborted ] && [ -e \"$H/aborted\" ] && . \"$H/aborted\"\n\
-                 [ \"$1\" = prepared ] && [ -e \"$H/armed\" ] || exit 0\n\
-                 mv \"$H/armed\" \"$H/run\"\n: >\"$H/reached\"\n\
+                 [ -e \"$H/armed-$1\" ] || exit 0\n\
+                 mv \"$H/armed-$1\" \"$H/run\"\n: >\"$H/reached\"\n\
                  find \"$M\" -name '*~pid.lock' -exec grep -qx \"pid $PPID\" {{}} \\; -print | grep -q . && : >\"$H/named\"\n\
                  . \"$H/run\"\nexec sleep 60\n",
                 dir.display(),
@@ -160,11 +164,35 @@ impl Stop {
     /// script it writes to `$H/aborted` runs when git has given the
     /// transaction up and let its locks go.
     pub(crate) fn arm(&self, script: &str) {
-        for old in ["reached", "named"] {
+        self.arm_at("prepared", script);
+    }
+
+    /// The same, but the transaction stops when it is through: the refs are
+    /// in place and git holds no lock, whatever its version.
+    pub(crate) fn arm_after_the_refs(&self, script: &str) {
+        self.arm_at("committed", &format!("{}\n{script}", Self::LIST_REFS));
+    }
+
+    fn arm_at(&self, state: &str, script: &str) {
+        for old in [
+            "reached",
+            "named",
+            "refs",
+            "armed-prepared",
+            "armed-committed",
+        ] {
             let _ = std::fs::remove_file(self.dir.join(old));
         }
+        let armed = self.dir.join(format!("armed-{state}"));
         std::fs::write(self.dir.join("armed.new"), format!("{script}\n")).unwrap();
-        std::fs::rename(self.dir.join("armed.new"), self.dir.join("armed")).unwrap();
+        std::fs::rename(self.dir.join("armed.new"), armed).unwrap();
+    }
+
+    /// The refs the mirror had when git was stopped behind them
+    /// ([`Stop::arm_after_the_refs`]).
+    pub(crate) fn refs(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(self.dir.join("refs")).unwrap();
+        text.lines().map(str::to_owned).collect()
     }
 
     /// Git was stopped with its locks taken since the last [`Stop::arm`].
@@ -527,6 +555,64 @@ fn a_reftable_lock_that_git_waited_for_stays() {
         }
         assert_eq!(x.stop.left(), [LOCK]);
     }
+}
+
+/// What git has on disk while it compacts the tables, which it does by itself
+/// after it has added one: the lock of the stack is gone, or taken again, and
+/// each table it compacts is locked. The names are git's, and that of the
+/// table it has just added is new (`$NEW`, beside the `$OLD` one).
+const COMPACTS: &str = r#"
+    OLD=$(cd "$M/reftable" && ls *.ref | head -n 1); NEW=0x000000000002-0x000000000002-0badcafe.ref
+    lock() { : >"$M/reftable/$1.lock"; printf 'pid %s\n' "$2" >"$M/reftable/$1~pid.lock"; }
+"#;
+
+/// The fault: a fetch killed while git compacted a reftable left the locks of
+/// the tables, with its process id beside them, and the next run refused the
+/// mirror for 120 s.
+#[test]
+fn a_fetch_killed_while_it_compacts_a_reftable_leaves_nothing_behind() {
+    let x = Fix::new(Refs::Table);
+    x.r.advance(MAIN);
+    let l = x.f.lock(&x.m).unwrap();
+    x.killed_over_cap(
+        &[MAIN],
+        &format!("{COMPACTS}\nlock \"$NEW\" $PPID; lock \"$OLD\" $PPID"),
+    );
+    assert_eq!(x.stop.left(), x.stop.kept(&[&x.main_lock()]));
+    drop(l);
+    x.next_run(&[MAIN]);
+}
+
+/// Of the locks of tables only those with exactly that git's process id go.
+/// Another process's stays: one with another id beside it, with none, or with
+/// an empty file; and one that was there before the fetch, whatever is beside
+/// it, since that git did not take it.
+#[test]
+fn locks_of_tables_that_others_compact_stay() {
+    let x = Fix::new(Refs::Table);
+    x.r.advance(MAIN);
+    let _l = x.f.lock(&x.m).unwrap();
+    for name in ["before.ref.lock", "before-pid.ref~pid.lock"] {
+        std::fs::write(x.m.dir.join("reftable").join(name), "").unwrap();
+    }
+    x.killed_over_cap(
+        &[MAIN],
+        &format!(
+            r#"{COMPACTS}
+            lock "$NEW" $PPID; lock "$OLD" 1; lock other.ref "${{PPID}}0"
+            lock none.ref 1; rm "$M/reftable/none.ref~pid.lock"
+            lock empty.ref 1; : >"$M/reftable/empty.ref~pid.lock"
+            lock before.ref $PPID; lock before-pid.ref $PPID"#
+        ),
+    );
+    let left = x.stop.left();
+    let has = |name: &str| left.contains(&format!("reftable/{name}.ref.lock"));
+    for name in ["other", "none", "empty", "before", "before-pid"] {
+        assert!(has(name), "{name}: {left:?}");
+    }
+    let tables = left.iter().filter(|n| n.starts_with("reftable/0x"));
+    assert_eq!(tables.count(), 1, "the old one, not the new: {left:?}");
+    assert!(!left.iter().any(|n| n.contains("0badcafe")), "{left:?}");
 }
 
 /// In a reftable mirror too only this fetch's lock goes: another process's

@@ -8,8 +8,14 @@
 //! `response_format: "detailed"` carry (chains, ambiguous candidates,
 //! diagnostic messages beyond the sample). Built from the post-ACL
 //! structured results only, so it can say nothing they do not.
+//!
+//! A row stays one line whatever its values hold: every line goes through
+//! [`crate::meta::one_line`].
 
 use serde_json::Value;
+
+use crate::meta::starts::*;
+use crate::meta::{join_lines, leading_name};
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
@@ -333,10 +339,10 @@ fn dependencies(r: &Value, out: &mut Vec<String>) {
     let d = &r["diagnostics"];
     let by = counts(&d["by_code"]);
     if !by.is_empty() {
-        out.push(format!("diagnostics: {by}"));
+        out.push(format!("{AT_DIAGNOSTICS}{by}"));
         for x in rows(&d["sample"]) {
             out.push(format!(
-                "  {} {} {}: {}",
+                "{AT_ROW}{} {} {}: {}",
                 s(x, "severity"),
                 s(x, "code"),
                 s(x, "cite"),
@@ -374,7 +380,7 @@ fn publishes(r: &Value, out: &mut Vec<String>) {
     }
     for m in rows(&r["non_publishing"]) {
         out.push(format!(
-            "no publication: {} {} ({}) {}",
+            "{AT_NO_PUBLICATION}{} {} ({}) {}",
             s(m, "cite"),
             s(m, "ecosystem"),
             s(m, "role"),
@@ -414,10 +420,10 @@ fn resolve(r: &Value, out: &mut Vec<String>) {
         ));
     }
     for cl in rows(&r["fork_clusters"]) {
-        out.push(format!("fork cluster: {}", strs(cl).join(", ")));
+        out.push(format!("{AT_FORK_CLUSTER}{}", strs(cl).join(", ")));
     }
     for c in rows(&r["non_source_copies"]) {
-        out.push(format!("copy: {} ({})", s(c, "cite"), s(c, "role")));
+        out.push(format!("{AT_COPY}{} ({})", s(c, "cite"), s(c, "role")));
     }
 }
 
@@ -483,7 +489,7 @@ fn impact(r: &Value, out: &mut Vec<String>) {
             ""
         };
         out.push(format!(
-            "depth {} {} ({} coordinates{}) path {}{amb}{unknown}",
+            "{AT_DEPTH}{} {} ({} coordinates{}) path {}{amb}{unknown}",
             n(x, "depth"),
             s(x, "repo"),
             n(x, "edges"),
@@ -494,12 +500,12 @@ fn impact(r: &Value, out: &mut Vec<String>) {
             s(x, "path_form")
         ));
         for h in rows(&x["path"]) {
-            out.push(format!("  {}", hop(h)));
+            out.push(format!("{AT_ROW}{}", hop(h)));
         }
     }
     for b in rows(&r["baselines"]) {
         out.push(format!(
-            "only compared: {} {} via {} {}",
+            "{AT_ONLY_COMPARED}{} {} via {} {}",
             s(b, "repo"),
             s(b, "coordinate"),
             s(b, "source"),
@@ -517,7 +523,7 @@ fn impact(r: &Value, out: &mut Vec<String>) {
             })
             .collect();
         out.push(format!(
-            "only through other scopes ({}): {}",
+            "{AT_OTHER_SCOPES}({}): {}",
             n(r, "excluded_total"),
             list.join(", ")
         ));
@@ -549,10 +555,10 @@ fn build_facts(r: &Value, out: &mut Vec<String>) {
     for f in rows(&r["results"]) {
         if s(f, "module") != module {
             module = s(f, "module");
-            out.push(format!("{module}:"));
+            out.push(format!("{}:", leading_name(module)));
         }
         let mut line = vec![format!(
-            "  {} {} {}",
+            "{AT_ROW}{} {} {}",
             s(f, "coordinate"),
             s(f, "scope"),
             s(f, "role")
@@ -591,7 +597,7 @@ fn build_facts(r: &Value, out: &mut Vec<String>) {
     }
     for m in rows(&r["module_reasons"]) {
         out.push(format!(
-            "module {}: {}",
+            "{AT_MODULE}{}: {}",
             s(m, "module"),
             strs(&m["reasons"]).join(", ")
         ));
@@ -681,16 +687,16 @@ fn resolved_versions(r: &Value, out: &mut Vec<String>) {
         } else {
             String::new()
         };
-        out.push(format!("versions: {}{tail}", vs.join(", ")));
+        out.push(format!("{AT_VERSIONS}{}{tail}", vs.join(", ")));
     }
     for x in rows(&r["results"]) {
         out.push(rv_row(x));
     }
     let un = rows(&r["unresolved"]);
     if !un.is_empty() {
-        out.push(format!("unresolved ({}):", n(r, "unresolved_total")));
+        out.push(format!("{AT_UNRESOLVED}({}):", n(r, "unresolved_total")));
         for x in un {
-            out.push(format!("  {}", rv_row(x)));
+            out.push(format!("{AT_ROW}{}", rv_row(x)));
         }
     }
 }
@@ -703,7 +709,7 @@ fn resolved_versions(r: &Value, out: &mut Vec<String>) {
 pub fn union_text(tc: &Value) -> String {
     let mut out = Vec::new();
     out.push(format!(
-        "-- text matches not in the graph (provenance: text; {} files in {} repos, {} new; {}) --",
+        "{AT_SECTION}text matches not in the graph (provenance: text; {} files in {} repos, {} new; {}) --",
         n(tc, "total_files"),
         n(tc, "total_repos"),
         n(tc, "new_repos"),
@@ -724,7 +730,7 @@ pub fn union_text(tc: &Value) -> String {
         .map(|d| format!("; depth {d} (direct text mentions only)"))
         .unwrap_or_default();
     out.push(format!(
-        "swept: {}; files: {}; refs: {}{depth}; {} patterns (search_code syntax zoekt: \
+        "{AT_SWEPT}{}; files: {}; refs: {}{depth}; {} patterns (search_code syntax zoekt: \
          structured swept.patterns); {} other matched files are cited by the graph above",
         aliases.join(", "),
         strs(&sw["file_classes"]).join(", "),
@@ -735,11 +741,11 @@ pub fn union_text(tc: &Value) -> String {
     let shown = rows(&tc["rows"]);
     for r in shown {
         out.push(format!(
-            "{} {} [{}] {}{}",
+            "{}{} [{}] {}{}",
             if r["repo_in_graph"] == Value::Bool(true) {
-                "ALSO"
+                AT_ALSO
             } else {
-                "NEW"
+                AT_NEW
             },
             s(r, "first_evidence"),
             s(r, "file_class"),
@@ -754,11 +760,11 @@ pub fn union_text(tc: &Value) -> String {
     let total = n(tc, "total_files") as usize;
     if total > shown.len() {
         out.push(format!(
-            "… {} more rows not shown (response cap); the counts above are exact",
+            "{AT_CUT}{} more rows not shown (response cap); the counts above are exact",
             total - shown.len()
         ));
     }
-    out.join("\n")
+    join_lines(&out)
 }
 
 /// The concise text of a deps tool's `results`.
@@ -774,11 +780,246 @@ pub fn concise(tool: &str, r: &Value) -> String {
         "lf_deps_resolved_versions" => resolved_versions(r, &mut out),
         _ => out.push(serde_json::to_string(r).unwrap_or_default()),
     }
+    // The two blocks below are several lines each, escaped where they are made.
+    let mut text = join_lines(&out);
     if let Some(tc) = r.get("text_candidates") {
-        out.push(union_text(tc));
+        text.push('\n');
+        text.push_str(&union_text(tc));
     }
     if let Some(fu) = r.get("follow_up") {
-        out.push(crate::deps_followup::text(fu));
+        text.push('\n');
+        text.push_str(&crate::deps_followup::text(fu));
     }
-    out.join("\n")
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta::line_tests::{assert_one_line_each, assert_one_line_each_led};
+    use serde_json::json;
+
+    /// Left as they are: read as fixed words only, or cut or written as
+    /// JSON before they are printed (`shortened_values_stay_on_their_line`).
+    const SKIP: &[&str] = &["compat", "commit", "tag_publications"];
+
+    fn val(v: &str) -> Value {
+        json!({"value": v, "kind": "range", "source": "lockfile", "reason": "why", "notes": ["n1", "n2"]})
+    }
+
+    fn a_pin() -> Value {
+        json!({"commit": "0123456789abcdef", "relation": "tagged", "exact_tag": "v1",
+               "ancestor_tag": "v0", "distance": 2, "first_containing_tag": "v2",
+               "containing_branches": ["main", "dev"], "containing_branches_total": 3,
+               "tag_publications": ["npm:t@1"], "notes": ["pn"]})
+    }
+
+    fn an_edge() -> Value {
+        json!({"coordinate": "npm:lib", "scopes": ["compile", "test"], "role": "example",
+               "transitive": true,
+               "declared": [{"cite": "h/a@main:package.json#L1", "value": "^1"}],
+               "locked": [{"value": "1.2.0"}],
+               "resolved": val("1.2.0"), "version_unknown": true,
+               "resolution": {"kind": "ambiguous", "repo": "h/r", "reason": "two",
+                              "candidates": [{"repo": "h/c1"}, {"repo": "h/c2"}]},
+               "compat": "outside", "compat_note": "major",
+               "published_form": "differs", "published_how": "shaded", "published_why": "jar",
+               "exposure": "dropped", "exposure_note": "en", "pin": a_pin()})
+    }
+
+    fn bare_edge() -> Value {
+        json!({"repo": "h/b", "module": "sub/go.mod", "role": "primary",
+               "resolution": {"kind": "external"}})
+    }
+
+    /// One answer per tool that prints every field the tool can print.
+    fn samples() -> Vec<(&'static str, Value)> {
+        // Without the coordinate, which `dependents` prints once, on top.
+        let mut dependent = an_edge();
+        dependent.as_object_mut().unwrap().remove("coordinate");
+        let candidate = json!({"repo": "h/l", "version": "1.0", "cite": "h/l@main:p#L2",
+                               "confidence": "high", "is_fork": true});
+        let row = json!({"repo": "h/a", "ref": "refs/heads/main", "module": "m", "scope": "compile",
+                         "condition": "jdk8", "role": "managed",
+                         "build": {"value": "1.0", "kind": "range", "cite": "h/a@main:pom.xml#L4"}});
+        let fact = |module: &str| {
+            json!({"module": module, "coordinate": "maven:g:a", "scope": "compile", "role": "direct",
+                   "condition": "jdk8",
+                   "build": {"value": "1", "kind": "range", "chain": [{"cite": "h/a@main:pom.xml#L9"}]},
+                   "declared": val("2"), "consumer": val("3"), "check": "conflict",
+                   "published_form": "differs", "exposure": "dropped", "notes": ["fn"]})
+        };
+        vec![
+            (
+                "lf_deps_dependents",
+                json!({"coordinate": "npm:lib", "version_range": ">=1", "total": 2, "total_repos": 2,
+                       "publisher": {"status": "resolved",
+                                     "candidates": [{"repo": "h/l", "version": "1.0"}]},
+                       "hidden": {"transitive": 3}, "results": [dependent, bare_edge()]}),
+            ),
+            (
+                "lf_deps_dependencies",
+                json!({"repo": "h/a", "total": 2, "by_kind": {"external": 1}, "hidden": {},
+                       "results": [an_edge(), bare_edge()],
+                       "diagnostics": {"by_code": {"parse": 1},
+                                       "sample": [{"severity": "warn", "code": "parse",
+                                                   "cite": "h/a@main:x", "message": "bad"}]}}),
+            ),
+            (
+                "lf_deps_publishes",
+                json!({"repo": "h/l", "total": 1, "non_publishing_total": 1,
+                       "results": [{"coordinate": "npm:lib", "version": "1.0", "cite": "h/l@main:p#L1",
+                                    "confidence": "high", "dependent_repos": 2}],
+                       "non_publishing": [{"cite": "h/l@main:q", "ecosystem": "npm",
+                                           "role": "example", "reason": "private"}]}),
+            ),
+            (
+                "lf_deps_resolve",
+                json!({"coordinate": "npm:lib", "status": "resolved", "match": "exact",
+                       "matched": "npm:lib", "dependent_repos": 1,
+                       "candidates": [candidate, {"repo": "h/k", "manifest_path": "k/pom.xml",
+                                                  "confidence": "low"}],
+                       "fork_clusters": [["h/l", "h/f"]],
+                       "non_source_copies": [{"cite": "h/v@main:p", "role": "vendored"}]}),
+            ),
+            (
+                "lf_deps_impact",
+                json!({"repo": "h/l", "total": 1, "scopes": ["compile"], "max_depth": 3,
+                       "depth_capped": true, "cycles_through": ["h/l", "h/y"],
+                       "results": [{"depth": 1, "repo": "h/a", "edges": 1, "via_ambiguous": true,
+                                    "path_form": "differs",
+                                    "path": [{"from": "h/a", "to": "h/l", "coordinate": "npm:lib",
+                                              "scope": "compile", "cite": "h/a@main:p#L3",
+                                              "resolved": val("1.0"), "published_form": "differs",
+                                              "exposure": "dropped", "link": "npm:mid",
+                                              "link_form": "differs", "link_exposure": "bundled"}]}],
+                       "baselines": [{"repo": "h/w", "coordinate": "nuget:Lib",
+                                      "source": "sdk-baseline", "cite": "h/w@main:p#L4"}],
+                       "excluded_by_scope": [{"repo": "h/e", "scopes": ["test"]}],
+                       "excluded_total": 1}),
+            ),
+            (
+                "lf_deps_build_facts",
+                json!({"repo": "h/a", "ref": "refs/heads/main", "total": 2, "hidden": {"managed": 1},
+                       "results": [fact("m1"), fact("m2")],
+                       "module_reasons": [{"module": "m3", "reasons": ["r1", "r2"]}],
+                       "pins": [an_edge()]}),
+            ),
+            (
+                "lf_deps_build_facts",
+                json!({"computed": false, "repo": "h/a", "ref": "refs/heads/main",
+                       "not_computed": "why"}),
+            ),
+            (
+                "lf_deps_resolved_versions",
+                json!({"coordinate": "npm:lib", "range": ">=2", "side": "build",
+                       "rows": {"in": 1}, "repos": {"in": 1}, "hidden": {}, "computed": false,
+                       "not_computed": "why",
+                       "versions": [{"value": "1.0", "kind": "range", "bucket": "in", "rows": 1}],
+                       "versions_total": 2, "results": [row], "unresolved": [row],
+                       "unresolved_total": 1}),
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_value_of_every_tool_stays_on_its_line() {
+        for (tool, r) in samples() {
+            // A module's name is the line over its facts.
+            let modules: &[&str] = match r["results"][0].get("module") {
+                Some(_) if tool == "lf_deps_build_facts" => &["m1", "m2"],
+                _ => &[],
+            };
+            assert_one_line_each_led(tool, &r, SKIP, modules, |r| concise(tool, r));
+        }
+    }
+
+    #[test]
+    fn text_matches_stay_on_their_line() {
+        let tc = json!({"total_files": 3, "total_repos": 2, "new_repos": 1, "complete": true,
+            "swept_in_graph": 0,
+            "swept": {"aliases": [{"alias": "lib", "kind": "name"}], "file_classes": ["npm"],
+                      "refs": "default branches", "depth": 1, "patterns": [0]},
+            "rows": [{"repo_in_graph": false, "first_evidence": "h/n@main:p#L1", "file_class": "npm",
+                      "line": "\"lib\": 1", "text_lossy": true}]});
+        assert_one_line_each("union_text", &tc, &[], union_text);
+        // Within a tool's answer, after its rows.
+        let (tool, mut r) = samples().remove(0);
+        r["text_candidates"] = tc;
+        assert_one_line_each("text_candidates", &r, SKIP, |r| concise(tool, r));
+        // A source line's own indent and line end are trimmed, not shown.
+        r["text_candidates"]["rows"][0]["line"] = json!("\t\"lib\":\t1\r\n");
+        assert!(concise(tool, &r).contains("[npm] \"lib\":\t1 (bytes"));
+    }
+
+    /// Values printed in part or as JSON, and the names of counts.
+    #[test]
+    fn shortened_values_stay_on_their_line() {
+        let mut e = an_edge();
+        e["pin"]["commit"] = json!("01234\n\u{2028}89abcdef");
+        e["pin"]["tag_publications"] = json!(["a\nb\u{2028}c", {"k\u{85}": "d\r"}]);
+        let r = json!({"repo": "h/a", "results": [e], "by_kind": {"k\nx": 1},
+                       "hidden": {"h\u{202e}": 1}, "diagnostics": {"by_code": {"c\r": 2}}});
+        let t = concise("lf_deps_dependencies", &r);
+        assert_eq!(t.lines().count(), 3, "{t}");
+        for want in [
+            "pin 01234U+000AU+202889a tagged",
+            r"= a\nbU+2028c",
+            r#"= {"kU+0085":"d\r"}"#,
+            "(kU+000Ax 1); not shown by default: hU+202E 1",
+            "diagnostics: cU+000D 2",
+        ] {
+            assert!(t.contains(want), "{want}:\n{t}");
+        }
+    }
+
+    /// A directory's name starts the line over its facts, and reads neither as
+    /// a line of ours nor as one more fact.
+    #[test]
+    fn a_module_does_not_start_a_line_as_the_facts_under_an_answer_do() {
+        let r = |module: &str| {
+            json!({"repo": "h/a", "ref": "main", "results": [
+                {"module": module, "coordinate": "npm:x", "check": "agree",
+                 "build": {"value": "1", "kind": "exact"}}]})
+        };
+        let t = |module| concise("lf_deps_build_facts", &r(module));
+        assert!(t("snapshot: lfs1.x").contains("\nU+0073napshot: lfs1.x:\n"));
+        assert!(t("  npm:y direct").contains("\nU+0020 npm:y direct:\n"));
+        assert!(t("\tnpm:y direct").contains("\nU+0009npm:y direct:\n"));
+        assert!(t("h/b@main: 0 facts").contains("\nU+0068/b@main: 0 facts:\n"));
+        assert!(t("lib/snapshot: x").contains("\nlib/snapshot: x:\n"));
+        assert!(t("snapshot").contains("\nsnapshot:\n"));
+    }
+
+    /// The searches to run are JSON: they decode to the very arguments.
+    #[test]
+    fn follow_up_searches_stay_on_their_line_and_decode_to_themselves() {
+        let args = json!({"query": "a\nb\r\u{1b}\u{7f}\u{85}\u{2028}\u{202e}\t\"\\é",
+                          "repos": ["h/x\u{2029}"]});
+        let r = json!({"repo": "h/a", "follow_up":
+            {"calls": [{"tool": "search_code", "arguments": args}], "calls_total": 1, "omitted": 0}});
+        let t = concise("lf_deps_impact", &r);
+        let lines: Vec<&str> = t.split('\n').collect();
+        assert_eq!(lines.len(), 3, "{t}");
+        let shown = lines[2].strip_prefix("1. search_code ").unwrap();
+        assert_eq!(crate::meta::one_line(shown), shown);
+        assert_eq!(serde_json::from_str::<Value>(shown).unwrap(), args);
+    }
+
+    /// An ordinary answer, byte for byte.
+    #[test]
+    fn an_ordinary_answer_is_unchanged() {
+        let (tool, r) = samples().swap_remove(1);
+        assert_eq!(
+            concise(tool, &r),
+            "h/a: 2 edges (external 1)\n\
+             h/a@main:package.json#L1 (+1 cites) npm:lib compile,test (example) transitive decl ^1 \
+             lock 1.2.0 → 1.2.0 range via lockfile (why) [n1; n2] version_unknown ambiguous h/r \
+             [h/c1,h/c2] (two) compat outside (major) published differs (shaded,jar) exposure \
+             dropped (en) pin 0123456789ab tagged v1 v0+2 first-containing v2 on main,dev (+1) = \
+             npm:t@1 [pn]\n\
+             h/b:sub/go.mod external\n\
+             diagnostics: parse 1\n  warn parse h/a@main:x: bad"
+        );
+    }
 }

@@ -123,9 +123,15 @@ impl TreeSource for Gate {
         self.inner.read_blob(repo, oid)
     }
 
-    fn contains(&self, repo: &RepoInfo, commit: &str, tips: &[&str]) -> Result<Vec<bool>> {
+    fn contains(
+        &self,
+        repo: &RepoInfo,
+        commit: &str,
+        tips: &[&str],
+        cancel: &lanternfish_server::admission::CancelToken,
+    ) -> Result<Vec<Option<bool>>> {
         self.pass();
-        self.inner.contains(repo, commit, tips)
+        self.inner.contains(repo, commit, tips, cancel)
     }
 }
 

@@ -3117,3 +3117,34 @@ fn a_removed_line_is_found_without_its_neighbours() {
     let w = r.serve(Budgets::default());
     check(&w, &fix(vec![patch(old, new, &["save.py"])]));
 }
+
+/// What the search skill says of a default branch that moved to a ref which
+/// policy leaves out: a reader with permissions per ref gets the old one,
+/// with no notice. (A reader of the whole repository gets `repo_held`:
+/// `leak_synced::a_moved_default_branch_is_followed_or_disclosed`.)
+#[test]
+fn a_default_branch_that_policy_drops_is_not_told_to_a_reader_by_ref() {
+    let mut r = Repo::default();
+    let c = r.commit(&[], &[("a.c", "int old_default;\n")]);
+    r.at("refs/heads/main", c, ByHand);
+    let w = r.serve(Budgets::default());
+    let new = "refs/heads/next".to_string();
+    w.store.repo_meta(&w.key, REPO, Some(&new));
+    w.store.drop_ref(&w.key, &new, DropReason::PolicyExcluded);
+    let names: Vec<String> = w.names.iter().cloned().chain([new.clone()]).collect();
+    w.classes(&names, &[]);
+    let ask = |args: Value| {
+        let who = Principal::user(WHO);
+        tools::call(&w.core, &who, "search_code", &args, CancelToken::new())
+            .unwrap()
+            .structured
+    };
+    let v = ask(json!({"query": "old_default"}));
+    assert_eq!(v["results"][0]["ref"], "refs/heads/main", "{v}");
+    assert_eq!(v["complete"], true, "{v}");
+    assert_eq!(v["skipped"], json!([]), "{v}");
+    // Asked for by name, it is told.
+    let v = ask(json!({"query": "old_default", "refs": [new]}));
+    assert_eq!(v["complete"], false, "{v}");
+    assert_eq!(v["skipped"][0]["reason"], "ref_not_indexed", "{v}");
+}

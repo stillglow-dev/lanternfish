@@ -171,7 +171,7 @@ fn agree(f: &HistoryFixture, git_dir: &Path) -> String {
                 let c = &wb.commits[&y.commit];
                 assert_eq!(x.commit, y.commit.as_str());
                 assert_eq!((x.orig_line, x.final_line), (y.orig_line, y.final_line));
-                assert_eq!(x.filename, y.orig_path);
+                assert_eq!(x.filename[..], y.orig_path[..]);
                 assert_eq!(x.text, y.text);
                 assert_eq!(x.author, c.author.name.as_bytes());
                 assert_eq!(x.author_mail, format!("<{}>", c.author.email).as_bytes());
@@ -256,6 +256,7 @@ fn run_with_mirror_graph(algo: HashAlgo, hidden: Hidden) {
         lanternfish_core::git::parse_git_version(std::str::from_utf8(&version.stdout).unwrap())
             .unwrap();
     if version < (2, 46) {
+        eprintln!("skipped: the rest needs git 2.46 or later");
         return;
     }
     assert_eq!(outcome, RefFetchOutcome::Done, "{hidden:?}");

@@ -38,7 +38,8 @@ To read the script before you run it, see
   ([§1.5](docs/operator-guide.md#15-from-the-quick-start-to-a-deployment))
   only if you run containers already.
 - For coding agents: [Agents](https://lanternfish.io/docs/agents.html) on the site,
-  and the instructions kit in [docs/agents/](docs/agents/).
+  and the instructions kit in [docs/agents/](docs/agents/), which is also a
+  Claude Code plugin.
 
 The quick start listens on this machine's loopback only, serves TLS with its own
 certificate, and uses one generated token that can read every repository it
@@ -70,6 +71,7 @@ and backlog, which are not published.
 | `crates/lanternfish-harness` | `lanternfish-bench`: runs engines, diffs results against the oracles, writes reports |
 | `fixtures/` | `make_fixtures.sh` (synthetic bare repos) and `golden.json` (golden queries) |
 | `corpus/tiers/` | Corpus tier definitions (`t0`, `t1`, `t1-refs`, `train`) |
+| `.claude-plugin/` | `marketplace.json`: lists `docs/agents/` as an installable Claude Code plugin |
 | `ops/` | Operator scripts: the quick start, release builds, `e2e/` and `stand/` (code-host test stands), macOS and Linux install files |
 | `docs/` | `operator-guide.md`, `reference-config.md`, `agents/`, `design/threat-model.md`, `releasing.md`, `maintainers.md` |
 

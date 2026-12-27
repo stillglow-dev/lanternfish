@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, bail, ensure};
 use lanternfish_core::HashAlgo;
 use lanternfish_core::git::GitRepo;
+use lanternfish_core::git::child::{ChildLimits, LimitKind};
 
 use crate::snapshot::RepoInfo;
 
@@ -32,8 +33,28 @@ use crate::snapshot::RepoInfo;
 /// `truncated` (the tool says `complete: false`), never cut silently.
 pub const MAX_DIFF_ENTRIES: usize = 1_000_000;
 
+/// Most path bytes one diff holds [T]: 1 M paths of 128 bytes. A path can
+/// be as long as a tree object, so the number of paths alone bounds
+/// nothing. Past it the diff is `truncated` too.
+pub const MAX_DIFF_PATH_BYTES: usize = 128 << 20;
+
 /// Most cached diffs before the cache is cleared [T].
 const DIFF_CACHE_ENTRIES: usize = 64;
+/// Most bytes ([`TreeDiff::weight`]) of cached diffs before the cache is
+/// cleared [T]. One diff can weigh more, and is then the only one kept, so
+/// that its pages do not each run git again.
+const DIFF_CACHE_BYTES: usize = 256 << 20;
+
+/// Whether a read failed because its git child was stopped by a memory,
+/// time or output limit: the answer is unknown, and git is not broken.
+pub fn stopped_by_limit(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<lanternfish_core::Error>(),
+            Some(lanternfish_core::Error::GitLimit { .. })
+        )
+    })
+}
 
 /// One side of a change.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -64,8 +85,41 @@ pub struct DiffEntry {
 pub struct TreeDiff {
     /// The changes.
     pub entries: Vec<DiffEntry>,
-    /// More than [`MAX_DIFF_ENTRIES`] changes: `entries` is a prefix.
+    /// There are more changes than `entries`, which is a prefix: the diff
+    /// passed [`MAX_DIFF_ENTRIES`], [`MAX_DIFF_PATH_BYTES`] or a limit of
+    /// git's.
     pub truncated: bool,
+    /// With `truncated`: `entries` ends before [`MAX_DIFF_ENTRIES`], and
+    /// may be empty.
+    pub stopped_early: bool,
+}
+
+impl TreeDiff {
+    /// About the memory it holds.
+    fn weight(&self) -> usize {
+        self.entries.iter().map(|e| 320 + e.path.len()).sum()
+    }
+}
+
+/// The cached diffs, and their weight.
+#[derive(Debug, Default)]
+struct DiffCache {
+    diffs: HashMap<(HashAlgo, String, String), Arc<TreeDiff>>,
+    weight: usize,
+}
+
+impl DiffCache {
+    fn insert(&mut self, key: (HashAlgo, String, String), d: Arc<TreeDiff>) {
+        let w = d.weight();
+        if self.diffs.len() >= DIFF_CACHE_ENTRIES || self.weight + w > DIFF_CACHE_BYTES {
+            self.diffs.clear();
+            self.weight = 0;
+        }
+        if let Some(old) = self.diffs.insert(key, d) {
+            self.weight -= old.weight();
+        }
+        self.weight += w;
+    }
 }
 
 /// Where tree diffs, commit trees and blob reads for diffs come from.
@@ -86,7 +140,7 @@ pub trait RevisionDiff: Send + Sync + fmt::Debug {
 #[derive(Debug, Default)]
 pub struct MirrorDiff {
     repos: Mutex<HashMap<PathBuf, GitRepo>>,
-    cache: Mutex<HashMap<(HashAlgo, String, String), Arc<TreeDiff>>>,
+    cache: Mutex<DiffCache>,
 }
 
 fn is_hex_oid(s: &str, algo: HashAlgo) -> bool {
@@ -104,7 +158,7 @@ impl MirrorDiff {
         if let Some(r) = m.get(&info.mirror) {
             return Ok(r.clone());
         }
-        let r = GitRepo::open(&info.mirror)?;
+        let r = GitRepo::open_with(&info.mirror, ChildLimits::REQUEST)?;
         ensure!(r.hash_algo() == info.algo, "mirror hash algo mismatch");
         m.insert(info.mirror.clone(), r.clone());
         Ok(r)
@@ -155,22 +209,43 @@ fn parse_record(meta: &[u8], path: Vec<u8>, algo: HashAlgo) -> Result<DiffEntry>
 /// Read `-z --raw` records from `r`, at most `cap` of them; `true` if more
 /// followed.
 pub fn parse_raw_z(r: impl Read, algo: HashAlgo, cap: usize) -> Result<(Vec<DiffEntry>, bool)> {
-    let mut r = BufReader::new(r);
     let mut out = Vec::new();
+    let more = read_raw_z(r, algo, cap, MAX_DIFF_PATH_BYTES, &mut out)?;
+    Ok((out, more))
+}
+
+/// Read `-z --raw` records from `r` into `out`: at most `cap`, with at most
+/// `path_bytes` of paths. `true` if more followed. After an error `out`
+/// holds the records before it.
+fn read_raw_z(
+    r: impl Read,
+    algo: HashAlgo,
+    cap: usize,
+    path_bytes: usize,
+    out: &mut Vec<DiffEntry>,
+) -> Result<bool> {
+    // The longest metadata: two modes, two SHA-256 ids and a status.
+    const META: u64 = 256;
+    let mut r = BufReader::new(r);
+    let mut left = path_bytes;
     let mut meta = Vec::new();
     let mut path = Vec::new();
     loop {
         meta.clear();
-        if r.read_until(0, &mut meta)? == 0 {
-            return Ok((out, false));
+        if (&mut r).take(META).read_until(0, &mut meta)? == 0 {
+            return Ok(false);
         }
         ensure!(meta.pop() == Some(0), "diff-tree: truncated record");
         path.clear();
-        r.read_until(0, &mut path)?;
+        (&mut r).take(left as u64 + 2).read_until(0, &mut path)?;
+        if path.len() > left + 1 {
+            return Ok(true);
+        }
         ensure!(path.pop() == Some(0), "diff-tree: truncated path");
         if out.len() == cap {
-            return Ok((out, true));
+            return Ok(true);
         }
+        left -= path.len();
         out.push(parse_record(&meta, path.clone(), algo)?);
     }
 }
@@ -186,6 +261,7 @@ impl RevisionDiff for MirrorDiff {
             .cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .diffs
             .get(&key)
         {
             return Ok(d.clone());
@@ -207,37 +283,55 @@ impl RevisionDiff for MirrorDiff {
             base_tree,
             head_tree,
         ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-        let mut child = cmd.spawn().context("spawn git diff-tree")?;
-        let stdout = child.stdout.take().context("stdout")?;
-        let parsed = parse_raw_z(stdout, info.algo, MAX_DIFF_ENTRIES);
-        let (mut entries, truncated) = match parsed {
-            Ok(x) => x,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
+        .stdout(Stdio::piped());
+        // Git holds the whole diff before it writes the first record, and
+        // the size of a repository does not bound it, so git's own limits
+        // matter as much as ours.
+        let child = repo.spawn(&mut cmd)?;
+        let stdout = child.take_stdout().context("stdout")?;
+        let mut entries = Vec::new();
+        let read = read_raw_z(
+            stdout,
+            info.algo,
+            MAX_DIFF_ENTRIES,
+            MAX_DIFF_PATH_BYTES,
+            &mut entries,
+        );
+        let more = matches!(read, Ok(true));
+        // The limit that stopped git, if one did.
+        let limit = match read {
+            Ok(true) => None,
+            Ok(false) => match child.finish() {
+                Ok((st, _)) => {
+                    ensure!(st.success(), "git diff-tree failed ({st})");
+                    None
+                }
+                Err(lanternfish_core::Error::GitLimit { kind, .. }) => Some(kind),
+                Err(e) => return Err(e.into()),
+            },
+            Err(e) => match child.cause(lanternfish_core::Error::Git(String::new())) {
+                lanternfish_core::Error::GitLimit { kind, .. } => Some(kind),
+                _ => return Err(e),
+            },
         };
-        if truncated {
-            let _ = child.kill();
-            let _ = child.wait();
-        } else {
-            let st = child.wait()?;
-            ensure!(st.success(), "git diff-tree failed ({st})");
-        }
+        let truncated = limit.is_some() || more;
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         ensure!(
             entries.windows(2).all(|w| w[0].path != w[1].path),
             "diff-tree: duplicate path"
         );
-        let d = Arc::new(TreeDiff { entries, truncated });
-        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        if c.len() >= DIFF_CACHE_ENTRIES {
-            c.clear();
+        let d = Arc::new(TreeDiff {
+            stopped_early: truncated && entries.len() < MAX_DIFF_ENTRIES,
+            entries,
+            truncated,
+        });
+        // Not kept after a timeout: the next try may find a faster disk.
+        if limit != Some(LimitKind::Time) {
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, d.clone());
         }
-        c.insert(key, d.clone());
         Ok(d)
     }
 
@@ -246,11 +340,18 @@ impl RevisionDiff for MirrorDiff {
         let repo = self.repo(info)?;
         let mut cmd = repo.command();
         cmd.args(["cat-file", "commit", commit])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        let out = cmd.output().context("spawn git cat-file")?;
-        ensure!(out.status.success(), "git cat-file commit failed");
-        let first = out.stdout.split(|&b| b == b'\n').next().unwrap_or(&[]);
+            .stdout(Stdio::piped());
+        let child = repo.spawn(&mut cmd)?;
+        // Only the first line: a commit can be hundreds of megabytes.
+        let mut first = Vec::new();
+        BufReader::new(child.take_stdout().context("stdout")?.take(256))
+            .read_until(b'\n', &mut first)?;
+        if first.pop() != Some(b'\n') {
+            let (st, _) = child.finish()?;
+            bail!("git cat-file commit failed ({st})");
+        }
+        drop(child);
+        let first = &first[..];
         let tree = std::str::from_utf8(first)
             .ok()
             .and_then(|l| l.strip_prefix("tree "))
@@ -269,21 +370,12 @@ impl RevisionDiff for MirrorDiff {
         cmd.args([
             "cat-file",
             "--batch-check=%(objectname) %(objecttype) %(objectsize)",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-        let mut child = cmd.spawn().context("spawn git cat-file")?;
-        let mut stdin = child.stdin.take().context("stdin")?;
+        ]);
         let input: Vec<u8> = oids
             .iter()
             .flat_map(|o| format!("{o}\n").into_bytes())
             .collect();
-        let writer = std::thread::spawn(move || stdin.write_all(&input));
-        let out = child.wait_with_output()?;
-        writer
-            .join()
-            .map_err(|_| anyhow::anyhow!("stdin writer panicked"))??;
+        let out = repo.output(&mut cmd, Some(input))?;
         ensure!(out.status.success(), "git cat-file failed");
         let text = String::from_utf8(out.stdout).context("cat-file output")?;
         let lines: Vec<&str> = text.lines().collect();
@@ -332,6 +424,99 @@ mod tests {
             v.push(0);
         }
         v
+    }
+
+    /// Paths are counted in bytes too: the record that passes the bound
+    /// and all after it are left out, and that is said.
+    #[test]
+    fn path_bytes_are_bounded_and_the_cut_is_said() {
+        let a = format!(":000000 100644 {Z} {X} A");
+        let input = raw(&[(&a, b"aaaa"), (&a, b"bbbb"), (&a, b"cccc")]);
+        for (bytes, n) in [(12, 3), (11, 2), (8, 2), (7, 1), (4, 1), (3, 0), (0, 0)] {
+            let mut out = Vec::new();
+            let more = read_raw_z(&input[..], HashAlgo::Sha1, 10, bytes, &mut out).unwrap();
+            assert_eq!((out.len(), more), (n, n < 3), "{bytes}");
+        }
+    }
+
+    /// A diff that ran out of time is said to be cut, and tried again.
+    #[test]
+    fn a_diff_stopped_by_time_is_not_kept() {
+        use lanternfish_core::git::git_cmd;
+        use std::io::Write;
+        let d = tempfile::tempdir().unwrap();
+        let mirror = d.path().join("r.git");
+        let git = |args: &[&str], input: &str| {
+            let mut c = git_cmd(&mirror);
+            c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut c = c.spawn().unwrap();
+            c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+            let out = c.wait_with_output().unwrap();
+            assert!(out.status.success(), "{args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q", "--bare"], "");
+        let empty = git(&["mktree"], "");
+        let blob = git(&["hash-object", "-w", "--stdin"], "x");
+        let mut tree = git(&["mktree"], &format!("100644 blob {blob}\tf\n"));
+        for _ in 0..3 {
+            let list: String = (0..30)
+                .map(|i| format!("040000 tree {tree}\td{i:02}\n"))
+                .collect();
+            tree = git(&["mktree"], &list);
+        }
+        let info = RepoInfo {
+            id: "r".into(),
+            default_ref: None,
+            algo: HashAlgo::Sha1,
+            mirror: mirror.clone(),
+            refs: Vec::new(),
+        };
+        let m = MirrorDiff::new();
+        let open = |time| {
+            let limits = ChildLimits {
+                time,
+                ..ChildLimits::REQUEST
+            };
+            let repo = GitRepo::open(&mirror).unwrap().with_limits(limits);
+            m.repos.lock().unwrap().insert(mirror.clone(), repo);
+        };
+        open(std::time::Duration::ZERO);
+        let cut = m.diff(&info, &empty, &tree).unwrap();
+        assert!(cut.truncated && cut.stopped_early);
+        open(ChildLimits::REQUEST.time);
+        let whole = m.diff(&info, &empty, &tree).unwrap();
+        assert!(!whole.truncated);
+        assert_eq!(whole.entries.len(), 27_000);
+    }
+
+    /// The cache is bounded by weight; one diff over the bound is kept
+    /// alone.
+    #[test]
+    fn the_cache_is_bounded_by_weight() {
+        let diff = |bytes: usize| {
+            Arc::new(TreeDiff {
+                entries: vec![DiffEntry {
+                    path: vec![b'p'; bytes],
+                    status: b'A',
+                    old: None,
+                    new: None,
+                }],
+                ..TreeDiff::default()
+            })
+        };
+        let key = |n: usize| (HashAlgo::Sha1, n.to_string(), String::new());
+        let mut c = DiffCache::default();
+        for n in 0..10 {
+            c.insert(key(n), diff(60 << 20));
+            assert!(c.weight <= DIFF_CACHE_BYTES);
+            assert!(c.diffs.contains_key(&key(n)));
+        }
+        assert!(c.diffs.len() > 1);
+        c.insert(key(99), diff(DIFF_CACHE_BYTES));
+        assert_eq!(c.diffs.len(), 1);
+        c.insert(key(99), diff(1));
+        assert_eq!(c.weight, 321);
     }
 
     #[test]

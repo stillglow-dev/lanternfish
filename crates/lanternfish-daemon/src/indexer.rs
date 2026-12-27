@@ -14,8 +14,8 @@
 //!   leaves the old generation or the new one. Startup always runs one pass,
 //!   so whatever the store moved while no indexer ran is picked up.
 
-use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Condvar, Mutex};
@@ -23,14 +23,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use lanternfish_core::git::GitRepo;
+use lanternfish_core::git::child::LimitKind;
 use lanternfish_core::manifest::{MANIFEST_FORMAT_VERSION, Manifest, RefEntry, RepoEntry};
 use lanternfish_core::{Engine, HashAlgo};
+use lanternfish_index::limits::{BuildOpts, IndexLimits, overlay_full};
 use lanternfish_index::nav::{NAV_FILE, NAV_TMP_FILE, NavBuild, NavView};
 use lanternfish_index::snapshot::{self, SnapshotRecord};
 use lanternfish_index::{SpikeEngine, manifest_fingerprint, update};
 use lanternfish_nav::{NavInfraError, NavLimits, ParseBackend, WorkerCommand, WorkerConfig};
 use lanternfish_scm::fetch::{marker_repo_key, mirror_dir};
-use lanternfish_scm::model::{RefChange, RefTip, RepoEvent, UnixMillis};
+use lanternfish_scm::model::{RefChange, RefTip, RepoEvent, RepoKey, UnixMillis};
 use lanternfish_scm::sink::{AclDelta, AclSink, RefChangeSink, RepoEventSink};
 use lanternfish_scm::store::{RepoRecord, RepoState, Store};
 
@@ -55,6 +57,14 @@ pub enum HoldCause {
     MirrorUnbound,
     /// A tip's tree could not be read from the mirror.
     TreeRead(String),
+    /// git could not read its content within the limits every git child
+    /// has (memory, time, size of a listing).
+    GitLimit,
+    /// A full build worked on it for as long as one repository may take.
+    BuildTime,
+    /// Its changes need a new base, which is not due yet (the least time
+    /// between compactions, or free disk space).
+    WaitsForRebuild,
     /// Two repos share a display `repo_id` (a rename race).
     DuplicateRepoId,
 }
@@ -66,6 +76,9 @@ impl HoldCause {
             HoldCause::DefaultBranchNotAmongRefs => "default_branch_not_among_refs",
             HoldCause::MirrorUnbound => "mirror_unbound",
             HoldCause::TreeRead(_) => "tree_read",
+            HoldCause::GitLimit => "git_limit",
+            HoldCause::BuildTime => "build_time",
+            HoldCause::WaitsForRebuild => "waits_for_rebuild",
             HoldCause::DuplicateRepoId => "duplicate_repo_id",
         }
     }
@@ -74,11 +87,35 @@ impl HoldCause {
 /// A repo left out of the store-derived state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Isolated {
+    pub key: RepoKey,
     pub repo_id: String,
     pub cause: HoldCause,
     /// `true`: its served entry was carried over unchanged (held);
     /// `false`: it is not in the manifest at all (withheld).
     pub held: bool,
+}
+
+/// The file in the index directory that names the repositories left out of
+/// the index because they are over a limit, for the serve role, which can be
+/// another process. Without it a caller is told that a repository is not
+/// indexed yet, and with it that a retry does not help.
+pub const OVER_LIMIT_FILE: &str = "over-limit.json";
+
+/// Write [`OVER_LIMIT_FILE`] in `dir`, whole or not at all.
+fn write_over_limit(dir: &Path, repos: &BTreeSet<RepoKey>) -> Result<()> {
+    let tmp = dir.join(format!("{OVER_LIMIT_FILE}.tmp"));
+    std::fs::write(&tmp, serde_json::to_vec(repos)?)?;
+    std::fs::rename(&tmp, dir.join(OVER_LIMIT_FILE))?;
+    Ok(())
+}
+
+/// The repositories [`OVER_LIMIT_FILE`] in `dir` names; none without one.
+pub fn read_over_limit(dir: &Path) -> Result<BTreeSet<RepoKey>> {
+    match std::fs::read(dir.join(OVER_LIMIT_FILE)) {
+        Ok(b) => serde_json::from_slice(&b).context(OVER_LIMIT_FILE),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(e).context(OVER_LIMIT_FILE),
+    }
 }
 
 /// The desired manifest and the repos it isolates.
@@ -103,11 +140,157 @@ impl Desired {
 #[derive(Debug, Default)]
 pub struct TreeCache {
     map: HashMap<String, String>,
+    /// Content no run takes for now.
+    refused: HashMap<Refused, Refusal>,
+    /// Repositories that took too long, by mirror. Whatever their content
+    /// is now: finding out costs the whole time again.
+    slow: HashMap<PathBuf, Slow>,
+}
+
+/// A repository that took too long.
+#[derive(Debug, Clone)]
+struct Slow {
+    /// How often in a row.
+    times: u32,
+    until: Instant,
+    /// What an update did when it ran out of time, not only a full build:
+    /// it measured new content, or what is served as well.
+    update: Option<Out>,
+}
+
+/// Longest wait after failures in a row **[T]**.
+const LONGEST_WAIT: Duration = Duration::from_secs(24 * 3600);
+
+/// `base` after the first failure, doubled after each other one in a row.
+fn growing(base: Duration, failures: u32) -> Duration {
+    base.saturating_mul(1u32 << failures.saturating_sub(1).min(16))
+        .min(LONGEST_WAIT)
+}
+
+/// Why refused content is left alone, and how long.
+#[derive(Debug, Clone)]
+struct Refusal {
+    cause: HoldCause,
+    until: Instant,
+    /// An update failed on it although it was served as it is: a run cannot
+    /// carry it over either.
+    served_too: bool,
+}
+
+impl Refusal {
+    /// A full build takes what an overlay had no room for.
+    fn passes(&self, full: bool) -> bool {
+        full && self.cause == HoldCause::WaitsForRebuild
+    }
+}
+
+/// Content an index run gave up on: its repository is isolated instead of
+/// failing every later run.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Refused {
+    /// One root tree, whichever refs have it.
+    Tree(PathBuf, String),
+    /// All of a repository's root trees together: each can be listed, and
+    /// something else in them (a file, a comparison) is over a limit.
+    Entry(PathBuf, Vec<String>),
+}
+
+fn root_trees(e: &RepoEntry) -> Vec<String> {
+    let mut t: Vec<String> = e.refs.iter().map(|r| r.root_tree.clone()).collect();
+    t.sort_unstable();
+    t.dedup();
+    t
 }
 
 impl TreeCache {
     /// Entries kept before the cache starts over **[T]**.
     pub const MAX: usize = 1 << 20;
+    /// How long refused content is left alone before it is tried again
+    /// **[T]**: a time limit can pass on a less busy machine, and a try
+    /// can cost the whole time limit.
+    pub const REFUSED_FOR: Duration = Duration::from_secs(6 * 3600);
+    /// How long a repository that took too long is left alone the first
+    /// time **[T]**; twice as long after each other time in a row.
+    pub const SLOW_FOR: Duration = Duration::from_secs(3600);
+
+    /// The repository at `mirror` took too long, in a full build or, with
+    /// `update`, in an update: how often in a row, and how long it is left
+    /// alone.
+    fn took_too_long(&mut self, mirror: &Path, update: Option<Out>) -> (u32, Duration) {
+        let now = Instant::now();
+        self.slow
+            .retain(|m, s| m == mirror || now < s.until + LONGEST_WAIT);
+        let times = self.slow.get(mirror).map_or(0, |s| s.times) + 1;
+        let wait = growing(Self::SLOW_FOR, times);
+        let s = Slow {
+            times,
+            until: now + wait,
+            update,
+        };
+        self.slow.insert(mirror.to_path_buf(), s);
+        (times, wait)
+    }
+
+    fn slow(&self, mirror: &Path) -> Option<&Slow> {
+        self.slow.get(mirror).filter(|s| Instant::now() < s.until)
+    }
+
+    /// How long full builds leave the repository at `mirror` alone, if they
+    /// do.
+    fn slow_for(&self, mirror: &Path) -> Option<Duration> {
+        let s = self.slow(mirror)?;
+        Some(s.until.saturating_duration_since(Instant::now()))
+    }
+
+    /// A full build of `repos` ended.
+    fn built(&mut self, repos: &[RepoEntry]) {
+        for r in repos {
+            self.slow.remove(&r.mirror_path);
+        }
+    }
+
+    fn refusal(&self, e: &RepoEntry) -> Option<&Refusal> {
+        if self.refused.is_empty() {
+            return None;
+        }
+        let on = |r: Refused| self.refused.get(&r).filter(|r| Instant::now() < r.until);
+        let trees = root_trees(e);
+        trees
+            .iter()
+            .find_map(|t| on(Refused::Tree(e.mirror_path.clone(), t.clone())))
+            .or_else(|| on(Refused::Entry(e.mirror_path.clone(), trees)))
+    }
+
+    /// Whether a run can carry the served entry `e` over. An update reads
+    /// nothing of an unchanged entry from git, so it can, whatever a full
+    /// build found; a full build reads all of it again.
+    fn holds(&self, e: &RepoEntry, full: bool) -> bool {
+        if let Some(s) = self.slow(&e.mirror_path)
+            && (full || s.update == Some(Out::All))
+        {
+            return false;
+        }
+        self.refusal(e)
+            .is_none_or(|r| r.passes(full) || !full && !r.served_too)
+    }
+
+    /// Why a run does not take the new content `e` for now, if it does not.
+    /// `served`: something of the repository is served, and an update takes
+    /// what is new although a full build could not take all.
+    fn cause(&self, e: &RepoEntry, full: bool, served: bool) -> Option<&HoldCause> {
+        if let Some(s) = self.slow(&e.mirror_path)
+            && (full || !served || s.update.is_some())
+        {
+            return Some(&HoldCause::BuildTime);
+        }
+        let r = self.refusal(e)?;
+        (!r.passes(full)).then_some(&r.cause)
+    }
+
+    fn refuse(&mut self, what: Refused, r: Refusal) {
+        self.refused.retain(|_, r| Instant::now() < r.until);
+        self.refused.insert(what, r);
+    }
 
     fn get(&self, algo: HashAlgo, commit: &str) -> Option<&String> {
         self.map.get(&format!("{}:{commit}", algo.as_str()))
@@ -121,6 +304,76 @@ impl TreeCache {
     }
 }
 
+/// What a run leaves out of a repository, the least first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Out {
+    /// What is new, where it needs room in an overlay.
+    Updates,
+    /// What is new: it is held at what is served.
+    New,
+    /// What is served too, where a full build would have to read it.
+    FullBuilds,
+    /// All of it.
+    All,
+}
+
+/// The repositories a run has given up on so far, by mirror. Unlike the
+/// refusals of [`TreeCache`], these last as long as the run does and hold
+/// for any content: each failed attempt adds to them, so a run ends.
+#[derive(Debug, Default)]
+struct LeftOut(BTreeMap<PathBuf, (Out, HoldCause)>);
+
+impl LeftOut {
+    /// Leave out `out` of the repository at `mirror`: false when the run
+    /// did so before, and another attempt would be the same again.
+    fn add(&mut self, mirror: &Path, out: Out, cause: HoldCause) -> bool {
+        if self.0.get(mirror).is_some_and(|(o, _)| *o >= out) {
+            return false;
+        }
+        self.0.insert(mirror.to_path_buf(), (out, cause));
+        true
+    }
+
+    /// Why what is new of `mirror` is left out, if it is.
+    fn cause(&self, mirror: &Path, full: bool) -> Option<&HoldCause> {
+        let (out, cause) = self.0.get(mirror)?;
+        (*out > Out::Updates || !full).then_some(cause)
+    }
+
+    /// Whether the run still carries over what is served of `mirror`.
+    fn holds(&self, mirror: &Path, full: bool) -> bool {
+        match self.0.get(mirror) {
+            Some((Out::All, _)) => false,
+            Some((Out::FullBuilds, _)) => !full,
+            Some((Out::Updates | Out::New, _)) | None => true,
+        }
+    }
+}
+
+/// One store read: every repository and its tips.
+type StoreView = [(RepoRecord, BTreeMap<String, RefTip>)];
+
+/// One [`Indexer::run_once`].
+struct Run {
+    /// Read once, so that pushes during the run cannot prolong it: they
+    /// wake the next one.
+    view: Vec<(RepoRecord, BTreeMap<String, RefTip>)>,
+    left_out: LeftOut,
+    /// The mirror of the repository whose changes do not fit an overlay:
+    /// the run makes a full build for it.
+    rebuild_for: Option<PathBuf>,
+}
+
+/// What the last attempt of a run was to index, and what was served then.
+#[derive(Debug, Default)]
+struct Tried {
+    /// It was a full build: then its manifest left out what a full build
+    /// cannot read.
+    full: bool,
+    manifest: Vec<RepoEntry>,
+    served: Vec<RepoEntry>,
+}
+
 /// The root trees of `commits` in the mirror at `dir`, through one hardened
 /// `cat-file --batch-check` process. Any commit that does not resolve to a
 /// tree fails the whole call (the repo is then held).
@@ -129,35 +382,24 @@ fn read_trees(repo: &GitRepo, commits: &[String]) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let mut cmd = repo.command();
-    cmd.args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd.spawn().context("spawn git cat-file")?;
+    cmd.args(["cat-file", "--batch-check=%(objectname) %(objecttype)"]);
     let mut input = String::new();
     for c in commits {
         input.push_str(c);
         input.push_str("^{tree}\n");
     }
-    let mut stdin = child.stdin.take().context("stdin")?;
-    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
-    let out = BufReader::new(child.stdout.take().context("stdout")?);
+    let out = repo
+        .output(&mut cmd, Some(input.into_bytes()))
+        .context("git cat-file")?;
+    ensure!(out.status.success(), "git cat-file failed ({})", out.status);
     let mut trees = Vec::with_capacity(commits.len());
-    for line in out.lines() {
-        let line = line.context("reading git cat-file")?;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut it = line.split(' ');
         match (it.next(), it.next(), it.next()) {
             (Some(oid), Some("tree"), None) => trees.push(oid.to_string()),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("tree of a stored tip does not resolve: {line:?}");
-            }
+            _ => bail!("tree of a stored tip does not resolve: {line:?}"),
         }
     }
-    let _ = writer.join();
-    let st = child.wait().context("git cat-file")?;
-    ensure!(st.success(), "git cat-file failed ({st})");
     ensure!(
         trees.len() == commits.len(),
         "git cat-file answered {} of {} lines",
@@ -255,7 +497,7 @@ fn repo_entry(
             root_tree: cache.get(algo, c).cloned().unwrap_or_default(),
         })
         .collect();
-    Ok(Some(RepoEntry {
+    let entry = RepoEntry {
         repo_id: rec.repo_id.clone(),
         host: rec.key.host.as_str().to_string(),
         clone_url: rec.clone_url.clone(),
@@ -263,7 +505,8 @@ fn repo_entry(
         hash_algo: algo,
         default_branch,
         refs: entries,
-    }))
+    };
+    Ok(Some(entry))
 }
 
 /// One repo's entry, nothing to index, or why it is isolated.
@@ -281,14 +524,28 @@ fn same_mirror(mirror: &Path, want: &Path, mirrors_root: &Path) -> bool {
             .is_ok_and(|rel| rel.components().count() > 0 && mirror.ends_with(rel))
 }
 
-/// The desired manifest (design §3.3): a pure function of one store read
-/// (`view`), the served manifest (`served`, for held repos) and the tree
-/// cache.
+/// The desired manifest (design §3.3) of an update: a pure function of one
+/// store read (`view`), the served manifest (`served`, for held repos) and
+/// the tree cache.
 pub fn desired_manifest(
     view: &[(RepoRecord, BTreeMap<String, RefTip>)],
     mirrors_root: &Path,
     served: Option<&Manifest>,
     cache: &mut TreeCache,
+) -> Desired {
+    let none = LeftOut::default();
+    desired_for(view, mirrors_root, served, cache, &none, false)
+}
+
+/// [`desired_manifest`] without what is `left_out`; `full`: for a full
+/// build, which leaves out a held repository it could not read.
+fn desired_for(
+    view: &StoreView,
+    mirrors_root: &Path,
+    served: Option<&Manifest>,
+    cache: &mut TreeCache,
+    left_out: &LeftOut,
+    full: bool,
 ) -> Desired {
     let mut isolated = Vec::new();
     let mut by_id: BTreeMap<String, Vec<(&RepoRecord, EntryResult)>> = BTreeMap::new();
@@ -296,7 +553,15 @@ pub fn desired_manifest(
         if !indexable_state(rec.state) {
             continue;
         }
-        let e = repo_entry(rec, tips, mirrors_root, cache);
+        let e = repo_entry(rec, tips, mirrors_root, cache).and_then(|e| {
+            let Some(entry) = &e else { return Ok(e) };
+            let served = served.is_some_and(|m| m.repo(&entry.repo_id).is_some());
+            let now = left_out.cause(&entry.mirror_path, full);
+            match now.or_else(|| cache.cause(entry, full, served)) {
+                Some(c) => Err(c.clone()),
+                None => Ok(e),
+            }
+        });
         by_id.entry(rec.repo_id.clone()).or_default().push((rec, e));
     }
     let mut repos = Vec::new();
@@ -323,16 +588,26 @@ pub fn desired_manifest(
                     .iter()
                     .find(|r| r.repo_id == id && same_mirror(&r.mirror_path, &want, mirrors_root))
             });
+            let prev = prev.cloned().map(|mut p| {
+                p.mirror_path = want;
+                p
+            });
+            // Held at its last good content, unless this very run would
+            // fail on that too: then it is withheld, so that the others
+            // are indexed.
             let held = match prev {
-                Some(p) if !repos.iter().any(|r: &RepoEntry| r.repo_id == id) => {
-                    let mut p = p.clone();
-                    p.mirror_path = want;
+                Some(p)
+                    if !repos.iter().any(|r: &RepoEntry| r.repo_id == id)
+                        && left_out.holds(&p.mirror_path, full)
+                        && cache.holds(&p, full) =>
+                {
                     repos.push(p);
                     true
                 }
                 _ => false,
             };
             isolated.push(Isolated {
+                key: rec.key.clone(),
                 repo_id: id.clone(),
                 cause,
                 held,
@@ -423,6 +698,9 @@ pub enum CompactReason {
     /// while the old generation keeps serving under its own (D42; an
     /// upgrade to the 2 MiB default does this once).
     ContentRules,
+    /// The changes of an update do not fit an overlay
+    /// ([`lanternfish_index::limits::OverlayFull`]).
+    OverlayFull,
 }
 
 impl CompactReason {
@@ -435,6 +713,7 @@ impl CompactReason {
             CompactReason::UncheckedBase => "unchecked_base",
             CompactReason::CorruptContent => "corrupt_content",
             CompactReason::ContentRules => "content_rules",
+            CompactReason::OverlayFull => "overlay_full",
         }
     }
 }
@@ -575,6 +854,8 @@ pub struct IndexerConfig {
     /// Skip runs when the index filesystem has less free space **[T]**.
     pub disk_floor_bytes: u64,
     pub compact: CompactPolicy,
+    /// What a run takes from one repository, and an overlay from all.
+    pub limits: IndexLimits,
     /// Postings memory budget for builds (`None`: the index default).
     pub memory_budget: Option<usize>,
     /// What to do with an index of another format (TM-G14).
@@ -667,6 +948,7 @@ impl IndexerConfig {
                     .map_or(d.min_interval, Duration::from_secs),
                 headroom: d.headroom,
             },
+            limits: IndexLimits::default(),
             memory_budget: None,
             on_format_mismatch: i.on_format_mismatch.unwrap_or_default(),
             nav: nav_build(i.nav.as_ref()),
@@ -733,6 +1015,20 @@ pub fn is_lock_busy(e: &anyhow::Error) -> bool {
         )
     })
 }
+
+/// The mirror git could not read within its limits, and the limit, if that
+/// is what `e` is.
+fn git_limit(e: &anyhow::Error) -> Option<(PathBuf, LimitKind)> {
+    e.chain().find_map(|c| match c.downcast_ref() {
+        Some(lanternfish_core::Error::GitLimit { git_dir, kind }) => {
+            Some((git_dir.clone()?, *kind))
+        }
+        _ => None,
+    })
+}
+
+/// How long to look for the one tree that is over a limit **[T]**.
+const FIND_TREE: Duration = Duration::from_secs(60);
 
 /// Whether `e` is a nav pool infrastructure failure (nav design §5).
 pub fn is_nav_infra(e: &anyhow::Error) -> bool {
@@ -905,6 +1201,7 @@ pub type FreeSpace = dyn Fn(&Path) -> Option<u64> + Send + Sync;
 pub struct Indexer {
     pub cfg: IndexerConfig,
     cache: TreeCache,
+    tried: Tried,
     free: Box<FreeSpace>,
     started: Instant,
     last_compact: Option<Instant>,
@@ -938,6 +1235,10 @@ pub struct Indexer {
     /// The last repair-deferred reason logged (logged again only when it
     /// changes).
     repair_deferred: Option<&'static str>,
+    /// Compactions in a row that a repository over a limit stopped, and no
+    /// other one before this.
+    over_limit_failures: u32,
+    over_limit_until: Option<Instant>,
     /// Failed content-rules rebuilds in a row; reset when the served
     /// rules match the configured ones again.
     rules_failures: u32,
@@ -986,6 +1287,7 @@ impl Indexer {
         Indexer {
             cfg,
             cache: TreeCache::default(),
+            tried: Tried::default(),
             free,
             started,
             last_compact: None,
@@ -1000,6 +1302,8 @@ impl Indexer {
             repair_failures: 0,
             repair_retry_at: None,
             repair_deferred: None,
+            over_limit_failures: 0,
+            over_limit_until: None,
             rules_failures: 0,
             rules_retry_at: None,
             rules_deferred: None,
@@ -1019,15 +1323,19 @@ impl Indexer {
 
     /// The manifest the index should answer for now.
     pub fn desired(&mut self, store: &Store) -> Result<(Desired, Option<SnapshotRecord>)> {
-        let (d, cur, _) = self.desired_and_served(store)?;
+        let view = store.index_view().context("reading the store")?;
+        let (d, cur, _) = self.desired_and_served(&view, &LeftOut::default(), false)?;
         Ok((d, cur))
     }
 
     /// [`Indexer::desired`], with the served generation's manifest copy
-    /// (`None` without a generation, or for one written before copies).
+    /// (`None` without a generation, or for one written before copies);
+    /// `full`: for a full build ([`desired_for`]).
     fn desired_and_served(
         &mut self,
-        store: &Store,
+        view: &StoreView,
+        left_out: &LeftOut,
+        full: bool,
     ) -> Result<(Desired, Option<SnapshotRecord>, Option<Manifest>)> {
         let dir = &self.cfg.index_dir;
         let cur = snapshot::read_record(dir)?;
@@ -1035,12 +1343,13 @@ impl Indexer {
             Some(rec) => snapshot::read_manifest_copy(dir, rec)?,
             None => None,
         };
-        let view = store.index_view().context("reading the store")?;
-        let d = desired_manifest(
-            &view,
+        let d = desired_for(
+            view,
             &self.cfg.mirrors_root,
             served.as_ref(),
             &mut self.cache,
+            left_out,
+            full,
         );
         Ok((d, cur, served))
     }
@@ -1056,38 +1365,208 @@ impl Indexer {
     /// neither the flip nor its time depends on whether a hidden change
     /// was pending (nav design §18.6). Outside a slot, a compaction of a
     /// nav-unavailable generation builds no nav.
+    ///
+    /// Content git cannot read within its limits isolates its repository
+    /// and the run starts over, so one repository never stops the indexing
+    /// of the others. Changes that do not fit an overlay start over as a
+    /// full build, or, while none is due, without the repository that has
+    /// the most of them.
+    ///
+    /// **It ends.** An attempt that fails starts another one only if it
+    /// leaves out more of some repository ([`Out`], four steps for each of
+    /// the repositories the run read from the store), or if it asks for a
+    /// full build, which it does again only after such a step. Any other
+    /// failure ends the run.
     pub fn run_once(&mut self, store: &Store) -> Result<RunOutcome> {
+        let mut run = Run {
+            view: store.index_view().context("reading the store")?,
+            left_out: LeftOut::default(),
+            rebuild_for: None,
+        };
+        let done = loop {
+            match self.attempt(&run) {
+                Err(e) if self.goes_on(&mut run, &e)? => {}
+                done => break done,
+            }
+        };
+        self.tell_over_limit();
+        done
+    }
+
+    /// Keep [`OVER_LIMIT_FILE`] as the last run left it. It is a hint for
+    /// callers, so a failure to write it fails no run: the next one tries
+    /// again.
+    fn tell_over_limit(&self) {
+        let dir = &self.cfg.index_dir;
+        let over = |c: &HoldCause| matches!(c, HoldCause::GitLimit | HoldCause::BuildTime);
+        let now = self.last_isolated.iter().filter(|i| over(&i.cause));
+        let now: BTreeSet<RepoKey> = now.map(|i| i.key.clone()).collect();
+        if !dir.is_dir() || read_over_limit(dir).is_ok_and(|was| was == now) {
+            return;
+        }
+        if let Err(e) = write_over_limit(dir, &now) {
+            crate::log::event(
+                crate::config::LogLevel::Warn,
+                "index",
+                "over_limit_file_failed",
+                &[("error", serde_json::Value::from(format!("{e:#}")))],
+            );
+        }
+    }
+
+    /// Whether another attempt of `run` can do better than the last, which
+    /// failed with `e`: what it does otherwise is in `run`.
+    fn goes_on(&mut self, run: &mut Run, e: &anyhow::Error) -> Result<bool> {
+        let tried = std::mem::take(&mut self.tried);
+        if let Some(o) = overlay_full(e) {
+            let changed = tried.manifest.iter().find(|r| r.repo_id == o.repo_id);
+            let Some(entry) = changed else {
+                return Ok(false);
+            };
+            // A full build would leave out this repository.
+            let slow = self.cache.slow_for(&entry.mirror_path);
+            let wait = match slow {
+                Some(wait) => Some(wait),
+                None => self.rebuild_wait()?,
+            };
+            let Some(wait) = wait else {
+                run.rebuild_for = Some(entry.mirror_path.clone());
+                return Ok(!tried.full);
+            };
+            self.cache.refuse(
+                Refused::Entry(entry.mirror_path.clone(), root_trees(entry)),
+                Refusal {
+                    cause: HoldCause::WaitsForRebuild,
+                    until: Instant::now() + wait,
+                    served_too: false,
+                },
+            );
+            let cause = HoldCause::WaitsForRebuild;
+            return Ok(run.left_out.add(&entry.mirror_path, Out::Updates, cause));
+        }
+        self.isolate_over_limit(run, &tried, e)
+    }
+
+    /// How long a full build of a changed manifest has to wait: `None` when
+    /// it may run now. The gates of a compaction, whatever the overlay.
+    fn rebuild_wait(&self) -> Result<Option<Duration>> {
+        let dir = &self.cfg.index_dir;
+        let since = self.last_compact.unwrap_or(self.started).elapsed();
+        let left = self.cfg.compact.min_interval.saturating_sub(since);
+        if !left.is_zero() {
+            return Ok(Some(left));
+        }
+        let rec = snapshot::read_record(dir)?.context("CURRENT disappeared")?;
+        let need = (base_bytes(dir, &rec) as f64 * self.cfg.compact.headroom) as u64;
+        let need = self.cfg.disk_floor_bytes.saturating_add(need);
+        let room = (self.free)(dir).is_some_and(|f| f >= need);
+        Ok((!room).then_some(self.cfg.resync))
+    }
+
+    /// If `e` is a git child stopped at a limit, or a repository over its
+    /// bounds, refuse what was read: true when the next attempt leaves out
+    /// more of it than the last did.
+    fn isolate_over_limit(
+        &mut self,
+        run: &mut Run,
+        tried: &Tried,
+        e: &anyhow::Error,
+    ) -> Result<bool> {
+        let Some((dir, kind)) = git_limit(e) else {
+            return Ok(false);
+        };
+        let Some(entry) = tried.manifest.iter().find(|r| r.mirror_path == dir) else {
+            // Content only the failed step read.
+            return Ok(false);
+        };
+        let full = tried.full;
+        let trees = root_trees(entry);
+        let served = tried.served.iter().find(|r| r.repo_id == entry.repo_id);
+        let served = served.map(root_trees).unwrap_or_default();
+        let served_too = trees == served;
+        let out = match (served_too, full) {
+            (false, _) => Out::New,
+            (true, true) => Out::FullBuilds,
+            (true, false) => Out::All,
+        };
+        // A full build made for this repository alone is not needed when
+        // it cannot take the change: what is served stays.
+        if run.rebuild_for.as_ref() == Some(&dir) {
+            run.rebuild_for = None;
+        }
+        if kind == LimitKind::BuildTime {
+            self.too_slow(entry, (!full).then_some(out));
+            return Ok(run.left_out.add(&dir, out, HoldCause::BuildTime));
+        }
+        // One tree over its limit is enough to isolate the repository,
+        // whichever refs come and go beside it. The new ones first: what
+        // was indexed before could be listed. All of them together being
+        // too large says nothing about one.
+        let over = if kind == LimitKind::Size {
+            None
+        } else {
+            let git = GitRepo::open(&dir)?;
+            let until = Instant::now() + FIND_TREE;
+            let mut order: Vec<&String> = trees.iter().collect();
+            order.sort_by_key(|t| served.binary_search(t).is_ok());
+            order
+                .into_iter()
+                .take_while(|_| Instant::now() < until)
+                .find(|t| {
+                    matches!(
+                        git.check_listing(t),
+                        Err(lanternfish_core::Error::GitLimit { .. })
+                    )
+                })
+        };
+        let refusal = Refusal {
+            cause: HoldCause::GitLimit,
+            until: Instant::now() + TreeCache::REFUSED_FOR,
+            served_too: !full && served_too,
+        };
+        let what = match over {
+            Some(t) => Refused::Tree(dir.clone(), t.clone()),
+            None => Refused::Entry(dir.clone(), trees),
+        };
+        self.cache.refuse(what, refusal);
+        Ok(run.left_out.add(&dir, out, HoldCause::GitLimit))
+    }
+
+    /// `repo` took longer than one repository may ([`Slow`]): leave it
+    /// alone for a while, and name it for the operator.
+    fn too_slow(&mut self, repo: &RepoEntry, update: Option<Out>) {
+        let (times, wait) = self.cache.took_too_long(&repo.mirror_path, update);
+        crate::log::event(
+            crate::config::LogLevel::Warn,
+            "index",
+            "repo_build_time",
+            &[
+                ("repo", serde_json::Value::from(repo.repo_id.as_str())),
+                (
+                    "limit_s",
+                    serde_json::Value::from(self.cfg.limits.build_time.as_secs()),
+                ),
+                ("failures", serde_json::Value::from(times)),
+                ("retry_in_s", serde_json::Value::from(wait.as_secs())),
+            ],
+        );
+    }
+
+    /// The bounds of a build or an update.
+    fn opts(&self) -> BuildOpts {
+        BuildOpts {
+            memory_budget: self.cfg.memory_budget,
+            limits: self.cfg.limits,
+        }
+    }
+
+    /// One attempt of [`Indexer::run_once`].
+    fn attempt(&mut self, run: &Run) -> Result<RunOutcome> {
         let started = Instant::now();
+        let rebuild = run.rebuild_for.is_some();
         self.rerun = false;
-        let (d, cur, served) = self.desired_and_served(store)?;
-        self.last_isolated = d.isolated.clone();
-        let m = d.manifest;
-        m.validate().context("desired manifest")?;
-        let fp = manifest_fingerprint(&m);
-        // Unchanged only when the served manifest copy is the desired
-        // manifest exactly. The fingerprint covers repo ids, refs and
-        // trees, not mirror paths, default branches, hosts or clone URLs:
-        // after the data directory moves (or is restored at another
-        // path) the served mirror paths no longer bind (visibility binds
-        // by exact path, E3), and a default-branch change moves the
-        // served default ref. A generation without a copy is republished
-        // with one. Either way the update reuses the base (and the
-        // overlay's docs), never a full rebuild.
-        let same_content = cur.as_ref().is_some_and(|r| r.manifest_fingerprint == fp);
-        let unchanged = same_content && served.as_ref() == Some(&m);
-        let held = d.isolated.iter().filter(|i| i.held).count();
-        let withheld = d.isolated.len() - held;
-        let unchanged_outcome = |rec: &SnapshotRecord| RunOutcome::Unchanged {
-            generation: rec.generation,
-            held,
-        };
         let dir = self.cfg.index_dir.clone();
-        // An I/O error reading the nav files fails the run (it is retried),
-        // never reads as "unavailable" (nav LOW finding 6).
-        self.nav_pending = match &cur {
-            Some(_) => self.nav_unavailable(&dir)?,
-            None => false,
-        };
+        let cur = snapshot::read_record(&dir)?;
         // Configured rules other than the served base's: a full rebuild
         // (never an update, which cannot mix rules). The served generation
         // keeps answering under its own rules until the new one publishes.
@@ -1116,14 +1595,48 @@ impl Indexer {
         // rebuild (its event, its failure handling), never as a nav slot
         // compaction under the new rules.
         let rules_due = rules_changed && rules_defer.is_none();
-        let slot = self.nav_pending && started >= self.nav_slot() && !rules_due;
+        let full = cur.is_none() || rules_due || rebuild;
+        let (d, cur, served) = self.desired_and_served(&run.view, &run.left_out, full)?;
+        self.last_isolated = d.isolated.clone();
+        self.tried = Tried {
+            full,
+            manifest: d.manifest.repos.clone(),
+            served: served.iter().flat_map(|m| m.repos.clone()).collect(),
+        };
+        let m = d.manifest;
+        m.validate().context("desired manifest")?;
+        let fp = manifest_fingerprint(&m);
+        // Unchanged only when the served manifest copy is the desired
+        // manifest exactly. The fingerprint covers repo ids, refs and
+        // trees, not mirror paths, default branches, hosts or clone URLs:
+        // after the data directory moves (or is restored at another
+        // path) the served mirror paths no longer bind (visibility binds
+        // by exact path, E3), and a default-branch change moves the
+        // served default ref. A generation without a copy is republished
+        // with one. Either way the update reuses the base (and the
+        // overlay's docs), never a full rebuild.
+        let same_content = cur.as_ref().is_some_and(|r| r.manifest_fingerprint == fp);
+        let unchanged = same_content && served.as_ref() == Some(&m);
+        let held = d.isolated.iter().filter(|i| i.held).count();
+        let withheld = d.isolated.len() - held;
+        let unchanged_outcome = |rec: &SnapshotRecord| RunOutcome::Unchanged {
+            generation: rec.generation,
+            held,
+        };
+        // An I/O error reading the nav files fails the run (it is retried),
+        // never reads as "unavailable" (nav LOW finding 6).
+        self.nav_pending = match &cur {
+            Some(_) => self.nav_unavailable(&dir)?,
+            None => false,
+        };
+        let slot = self.nav_pending && started >= self.nav_slot() && !rules_due && !rebuild;
         // A repair compaction is due even when nothing changed: a base
         // without per-document checksums (an index from before format
         // 7/8, compacted once after the upgrade), or a doc that failed its
         // checksum in the last update. The policy's interval and headroom
         // gates still apply.
-        let repair = if cur.is_some() && unchanged && !slot {
-            self.compaction(&dir)?.filter(|r| {
+        let repair = if cur.is_some() && unchanged && !slot && !rebuild {
+            self.compaction(&dir, &m)?.filter(|r| {
                 matches!(
                     r,
                     CompactReason::UncheckedBase | CompactReason::CorruptContent
@@ -1135,6 +1648,7 @@ impl Indexer {
         if let Some(rec) = &cur
             && unchanged
             && !slot
+            && !rebuild
             && repair.is_none()
             && (!rules_changed || rules_defer.is_some())
         {
@@ -1200,7 +1714,9 @@ impl Indexer {
             );
             self.phase("rebuild");
             let t = Instant::now();
-            let mut engine = SpikeEngine::legacy_d2().with_rules(self.cfg.rules.clone());
+            let mut engine = SpikeEngine::legacy_d2()
+                .with_rules(self.cfg.rules.clone())
+                .with_limits(self.cfg.limits);
             if let Some(n) = &self.cfg.nav {
                 engine = engine.with_nav(n.clone());
             }
@@ -1223,7 +1739,9 @@ impl Indexer {
                     // readers cannot defer it for long. The next run
                     // tries again.
                     self.rules_lock_busy();
-                } else {
+                } else if git_limit(&e).is_none() {
+                    // (One repository over a limit is left out, and the
+                    // rebuild goes on at once.)
                     // A real failure backs off, so the next runs are
                     // ordinary updates under the served rules meanwhile,
                     // never a rebuild attempt every round.
@@ -1232,6 +1750,7 @@ impl Indexer {
                 return Err(e);
             }
             self.last_full_build = Some(t.elapsed());
+            self.built_in_full(&m);
             self.last_compact = Some(Instant::now());
             self.corrupt_seen = false;
             self.nav_pending = self.nav_unavailable(&dir)?;
@@ -1245,9 +1764,7 @@ impl Indexer {
             };
             self.phase("compact");
             let t = Instant::now();
-            if let Err(e) =
-                update::compact_with_nav(&dir, &m, &run_rules, self.cfg.memory_budget, nav)
-            {
+            if let Err(e) = update::compact_within(&dir, &m, &run_rules, &self.opts(), nav) {
                 if is_nav_infra(&e) {
                     return Ok(RunOutcome::NavInfra {
                         error: format!("{e:#}"),
@@ -1255,12 +1772,13 @@ impl Indexer {
                 }
                 // Nothing else was due: the served generation stays, the
                 // repair backs off (it is not retried every round).
-                self.repair_failed(reason, &e);
+                self.repair_failed(reason, &m, &e);
                 let rec = cur.as_ref().context("CURRENT disappeared")?;
                 self.last_served = served_of(&m);
                 return Ok(unchanged_outcome(rec));
             }
             self.last_full_build = Some(t.elapsed());
+            self.built_in_full(&m);
             self.last_compact = Some(Instant::now());
             self.corrupt_seen = false;
             self.repair_succeeded();
@@ -1278,12 +1796,15 @@ impl Indexer {
             // With nav, a pool that cannot start publishes this first
             // generation without nav (nav design §5); a re-enable slot
             // turns it on later.
-            let mut engine = SpikeEngine::legacy_d2().with_rules(self.cfg.rules.clone());
+            let mut engine = SpikeEngine::legacy_d2()
+                .with_rules(self.cfg.rules.clone())
+                .with_limits(self.cfg.limits);
             if let Some(n) = &self.cfg.nav {
                 engine = engine.with_nav(n.clone());
             }
             engine.index(&m, &dir)?;
             self.last_full_build = Some(t.elapsed());
+            self.built_in_full(&m);
             self.last_compact = Some(Instant::now());
             self.nav_anchor = Instant::now();
             self.nav_next_slot = None;
@@ -1291,6 +1812,24 @@ impl Indexer {
             // first slot is scheduled from this run.
             self.nav_pending = self.nav_unavailable(&dir)?;
             RunKind::Built
+        } else if rebuild {
+            // As an update's: a change never turns nav on.
+            let mut engine = SpikeEngine::legacy_d2()
+                .with_rules(run_rules)
+                .with_limits(self.cfg.limits);
+            if let Some(n) = self.cfg.nav.as_ref().filter(|_| !self.nav_pending) {
+                engine = engine.with_nav(n.clone());
+            }
+            self.phase("rebuild");
+            let t = Instant::now();
+            engine.rebuild(&m, &dir)?;
+            self.last_full_build = Some(t.elapsed());
+            self.built_in_full(&m);
+            self.last_compact = Some(Instant::now());
+            self.corrupt_seen = false;
+            self.repair_succeeded();
+            self.nav_pending = self.nav_unavailable(&dir)?;
+            RunKind::Compacted(CompactReason::OverlayFull)
         } else {
             // Outside a slot a nav-unavailable generation stays so: its
             // update builds no nav (§6.5 C3) and its compaction is given
@@ -1316,7 +1855,7 @@ impl Indexer {
             };
             self.phase("update");
             let t = Instant::now();
-            match update::update_with_nav(&dir, &m, &run_rules, self.cfg.memory_budget, nav) {
+            match update::update_within(&dir, &m, &run_rules, &self.opts(), nav) {
                 Ok(r) => {
                     let st = r.context("CURRENT disappeared during the update")?;
                     if st
@@ -1331,19 +1870,14 @@ impl Indexer {
                 Err(e) => return infra(e),
             }
             self.last_update = Some(t.elapsed());
-            match self.compaction(&dir)? {
+            match self.compaction(&dir, &m)? {
                 Some(reason) => {
                     self.phase("compact");
                     let t = Instant::now();
-                    match update::compact_with_nav(
-                        &dir,
-                        &m,
-                        &run_rules,
-                        self.cfg.memory_budget,
-                        nav,
-                    ) {
+                    match update::compact_within(&dir, &m, &run_rules, &self.opts(), nav) {
                         Ok(_) => {
                             self.last_full_build = Some(t.elapsed());
+                            self.built_in_full(&m);
                             self.last_compact = Some(Instant::now());
                             self.corrupt_seen = false;
                             self.repair_succeeded();
@@ -1358,7 +1892,14 @@ impl Indexer {
                                     CompactReason::CorruptContent | CompactReason::UncheckedBase
                                 ) =>
                         {
-                            self.repair_failed(reason, &e);
+                            self.repair_failed(reason, &m, &e);
+                            RunKind::Updated
+                        }
+                        // The update holds the same content and is served.
+                        // A full build cannot read one of the repositories:
+                        // no reason to drop it while none is needed.
+                        Err(e) if git_limit(&e).is_some() => {
+                            self.compaction_over_limit(reason, &m, &e);
                             RunKind::Updated
                         }
                         Err(e) => return infra(e),
@@ -1448,7 +1989,7 @@ impl Indexer {
         } else {
             self.cfg.rules.clone()
         };
-        let r = update::compact_with_nav(dir, &served, &rules, self.cfg.memory_budget, Some(&nav));
+        let r = update::compact_within(dir, &served, &rules, &self.opts(), Some(&nav));
         // A compaction that published without nav (a respawn failed, N-R7)
         // waits a full min_interval; a failed one a resync period.
         self.nav_next_slot = Some(match &r {
@@ -1461,9 +2002,16 @@ impl Indexer {
                     error: format!("{e:#}"),
                 }));
             }
+            // The served generation stays, without nav.
+            if git_limit(&e).is_some() {
+                let wait = self.compaction_over_limit(reason, &served, &e);
+                self.nav_next_slot = Some(next_slot(slot, wait, Instant::now()));
+                return Ok(None);
+            }
             return Err(e);
         }
         self.last_full_build = Some(t.elapsed());
+        self.built_in_full(&served);
         self.last_compact = Some(Instant::now());
         self.nav_pending = self.nav_unavailable(dir)?;
         let now = snapshot::read_record(dir)?.context("CURRENT missing after publish")?;
@@ -1696,7 +2244,7 @@ impl Indexer {
     /// The compaction of an ordinary run (not a re-enable slot): the ratio
     /// reasons only. `NavUnavailable` fires at a slot alone, so a run a
     /// hidden change triggered never turns nav on (nav design §18.6).
-    fn compaction(&mut self, dir: &Path) -> Result<Option<CompactReason>> {
+    fn compaction(&mut self, dir: &Path, m: &Manifest) -> Result<Option<CompactReason>> {
         let Some(mut x) = self.compact_inputs(dir)? else {
             return Ok(None);
         };
@@ -1711,7 +2259,14 @@ impl Indexer {
                 self.note_repair_deferred("backoff_after_failure", &x);
             }
         }
-        let r = should_compact(&self.cfg.compact, &x);
+        let repair = x.corrupt_seen || x.unchecked_base;
+        let over_limit = self.over_limit_until.is_some_and(|t| Instant::now() < t);
+        // It would read a repository again that just took too long.
+        let slow = !repair
+            && m.repos
+                .iter()
+                .any(|r| self.cache.slow(&r.mirror_path).is_some());
+        let r = should_compact(&self.cfg.compact, &x).filter(|_| repair || !over_limit && !slow);
         if needs_repair
             && !backing_off
             && r.is_none()
@@ -1761,12 +2316,15 @@ impl Indexer {
 
     /// A repair compaction failed: back off (doubling from
     /// `max(min_interval, 60 s)`, at most 24 h), keep the need, warn.
-    fn repair_failed(&mut self, reason: CompactReason, e: &anyhow::Error) {
+    fn repair_failed(&mut self, reason: CompactReason, m: &Manifest, e: &anyhow::Error) {
+        if let Some((dir, LimitKind::BuildTime)) = git_limit(e)
+            && let Some(r) = m.repos.iter().find(|r| r.mirror_path == dir)
+        {
+            self.too_slow(r, None);
+        }
         self.repair_failures = self.repair_failures.saturating_add(1);
         let base = self.cfg.compact.min_interval.max(Duration::from_secs(60));
-        let delay = base
-            .saturating_mul(1u32 << (self.repair_failures - 1).min(16))
-            .min(Duration::from_secs(24 * 3600));
+        let delay = growing(base, self.repair_failures);
         self.repair_retry_at = Some(Instant::now() + delay);
         self.repair_deferred = None;
         crate::log::event(
@@ -1786,6 +2344,61 @@ impl Indexer {
         self.repair_failures = 0;
         self.repair_retry_at = None;
         self.repair_deferred = None;
+    }
+
+    /// A compaction of `m` could not read a repository within its limits:
+    /// the served generation stays. How long until the next one, which
+    /// would read that repository again.
+    fn compaction_over_limit(
+        &mut self,
+        reason: CompactReason,
+        m: &Manifest,
+        e: &anyhow::Error,
+    ) -> Duration {
+        let limit = git_limit(e);
+        let repo = limit
+            .as_ref()
+            .and_then(|(dir, _)| m.repos.iter().find(|r| r.mirror_path == *dir));
+        if let (Some(r), Some((_, LimitKind::BuildTime))) = (repo, &limit) {
+            self.too_slow(r, None);
+        }
+        self.last_compact = Some(Instant::now());
+        self.over_limit_failures = self.over_limit_failures.saturating_add(1);
+        let base = self.cfg.compact.min_interval.max(Duration::from_secs(60));
+        let delay = growing(base, self.over_limit_failures);
+        self.over_limit_until = Some(Instant::now() + delay);
+        crate::log::event(
+            crate::config::LogLevel::Warn,
+            "index",
+            "compaction_over_limit",
+            &[
+                ("reason", serde_json::Value::from(reason.as_str())),
+                (
+                    "repo",
+                    serde_json::Value::from(repo.map(|r| r.repo_id.as_str())),
+                ),
+                ("error", serde_json::Value::from(format!("{e:#}"))),
+                (
+                    "failures",
+                    serde_json::Value::from(self.over_limit_failures),
+                ),
+                ("retry_in_s", serde_json::Value::from(delay.as_secs())),
+            ],
+        );
+        delay
+    }
+
+    /// Compactions in a row that could not read a repository within its
+    /// limits (operator).
+    pub fn compactions_over_limit(&self) -> u32 {
+        self.over_limit_failures
+    }
+
+    /// A full build of `m` was published.
+    fn built_in_full(&mut self, m: &Manifest) {
+        self.cache.built(&m.repos);
+        self.over_limit_failures = 0;
+        self.over_limit_until = None;
     }
 
     /// Failed repair compactions in a row, and whether one is backing off
@@ -1849,9 +2462,7 @@ impl Indexer {
     fn rules_failed(&mut self, e: &anyhow::Error) {
         self.rules_failures = self.rules_failures.saturating_add(1);
         let base = self.cfg.compact.min_interval.max(Duration::from_secs(60));
-        let delay = base
-            .saturating_mul(1u32 << (self.rules_failures - 1).min(16))
-            .min(Duration::from_secs(24 * 3600));
+        let delay = growing(base, self.rules_failures);
         self.rules_retry_at = Some(Instant::now() + delay);
         self.rules_deferred = None;
         crate::log::event(
@@ -2199,5 +2810,426 @@ mod marker_tests {
         let m = parse_marker("index.old-1\nkept index.old-2\n", "index.old-");
         assert_eq!(m.remove, ["index.old-1"]);
         assert_eq!(m.kept.as_deref(), Some("index.old-2"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(tree: &str) -> RepoEntry {
+        RepoEntry {
+            repo_id: "a/a".into(),
+            host: "h".into(),
+            clone_url: "u".into(),
+            mirror_path: "/m".into(),
+            hash_algo: lanternfish_core::HashAlgo::Sha1,
+            default_branch: "refs/heads/main".into(),
+            refs: vec![RefEntry {
+                name: "refs/heads/main".into(),
+                commit: tree.into(),
+                root_tree: tree.into(),
+            }],
+        }
+    }
+
+    /// A repository that took too long is left alone for an hour, then two,
+    /// up to a day, whatever its content; a full build that took it ends
+    /// that.
+    #[test]
+    fn a_slow_repository_waits_longer_each_time() {
+        let mut c = TreeCache::default();
+        let e = entry("1");
+        let hour = Duration::from_secs(3600);
+        for hours in [1, 2, 4, 8, 16, 24, 24] {
+            let (_, wait) = c.took_too_long(&e.mirror_path, None);
+            assert_eq!(wait, hours * hour);
+            assert_eq!(
+                c.cause(&entry("2"), true, true),
+                Some(&HoldCause::BuildTime)
+            );
+            let left = c.slow_for(&e.mirror_path).unwrap();
+            assert!(left <= wait && left > wait - hour / 2);
+            // Its time is over: tried again, and the count goes on.
+            c.slow.get_mut(&e.mirror_path).unwrap().until = Instant::now();
+            assert_eq!(c.cause(&e, true, true), None);
+            assert_eq!(c.slow_for(&e.mirror_path), None);
+            assert!(c.holds(&e, true));
+        }
+        c.built(std::slice::from_ref(&e));
+        assert_eq!(c.took_too_long(&e.mirror_path, None).1, hour);
+    }
+
+    /// Updates take what a full build has no time for, unless nothing of it
+    /// is served (it would need a full build soon) or they had none either.
+    #[test]
+    fn who_leaves_a_slow_repository_alone() {
+        let e = entry("1");
+        let slow = Some(&HoldCause::BuildTime);
+        // `update`; new content in an update, served and not; held in one.
+        for (update, served, unserved, held) in [
+            (None, None, slow, true),
+            (Some(Out::New), slow, slow, true),
+            (Some(Out::All), slow, slow, false),
+        ] {
+            let mut c = TreeCache::default();
+            c.took_too_long(&e.mirror_path, update);
+            assert_eq!(c.cause(&e, false, true), served, "{update:?}");
+            assert_eq!(c.cause(&e, false, false), unserved, "{update:?}");
+            assert_eq!(c.holds(&e, false), held, "{update:?}");
+            assert_eq!(c.cause(&e, true, true), slow);
+            assert!(!c.holds(&e, true));
+        }
+    }
+
+    /// Each step leaves out more, so there are few of them.
+    #[test]
+    fn a_run_never_leaves_out_the_same_again() {
+        let mut l = LeftOut::default();
+        let m = Path::new("/m");
+        let holds = |l: &LeftOut| [l.holds(m, false), l.holds(m, true)];
+        assert_eq!(l.cause(m, false), None);
+        for (out, held) in [
+            (Out::Updates, [true, true]),
+            (Out::New, [true, true]),
+            (Out::FullBuilds, [true, false]),
+            (Out::All, [false, false]),
+        ] {
+            assert!(l.add(m, out, HoldCause::GitLimit));
+            assert!(!l.add(m, out, HoldCause::BuildTime));
+            assert!(!l.add(m, Out::Updates, HoldCause::BuildTime));
+            assert_eq!(holds(&l), held, "{out:?}");
+            assert_eq!(l.cause(m, false), Some(&HoldCause::GitLimit));
+            assert_eq!(l.cause(m, true).is_some(), out > Out::Updates);
+        }
+    }
+
+    /// A full build takes what an overlay had no room for.
+    #[test]
+    fn a_wait_for_a_full_build_ends_with_one() {
+        let e = entry("1");
+        let mut c = TreeCache::default();
+        c.refuse(
+            Refused::Entry(e.mirror_path.clone(), root_trees(&e)),
+            Refusal {
+                cause: HoldCause::WaitsForRebuild,
+                until: Instant::now() + Duration::from_secs(60),
+                served_too: false,
+            },
+        );
+        assert_eq!(c.cause(&e, false, true), Some(&HoldCause::WaitsForRebuild));
+        assert_eq!(c.cause(&e, true, true), None);
+        assert_eq!(c.cause(&entry("2"), false, true), None);
+        assert!(c.holds(&e, true) && c.holds(&e, false));
+    }
+
+    /// The waits and bounds a release has.
+    #[test]
+    fn release_values() {
+        let s = Duration::from_secs;
+        assert_eq!(TreeCache::MAX, 1_048_576);
+        assert_eq!(TreeCache::REFUSED_FOR, s(6 * 3600));
+        assert_eq!(TreeCache::SLOW_FOR, s(3600));
+        assert_eq!(LONGEST_WAIT, s(24 * 3600));
+        assert_eq!(FIND_TREE, s(60));
+        assert_eq!(LOCK_BUSY_RETRY, s(5));
+        let waits = [0, 1, 2, 3, 6, 60].map(|n| backoff(n).as_secs());
+        assert_eq!(waits, [5, 5, 10, 20, 160, 160]);
+        let waits = [0, 1, 2, 5, 6, u32::MAX].map(|n| growing(s(3600), n).as_secs() / 3600);
+        assert_eq!(waits, [1, 1, 2, 16, 24, 24]);
+        let c = IndexerConfig::from_config(&Config::parse(CONFIG).unwrap());
+        assert_eq!(c.limits, IndexLimits::default());
+        assert_eq!(c.disk_floor_bytes, 70 << 30);
+        assert_eq!((c.debounce, c.max_delay, c.resync), (s(2), s(10), s(300)));
+        let want = CompactPolicy {
+            overlay_doc_ratio: 0.05,
+            overlay_byte_ratio: 0.10,
+            update_cost_ratio: 0.25,
+            min_interval: s(3600),
+            headroom: 1.2,
+        };
+        assert_eq!(c.compact, want);
+    }
+
+    const CONFIG: &str = r#"
+data_dir = "/nonexistent"
+[serve]
+listen = "127.0.0.1:0"
+[auth]
+mode = "static"
+static_tokens = "/nonexistent"
+"#;
+
+    /// An indexer over an index of nothing in `dir`, with `free` bytes free.
+    fn indexer(dir: &Path, free: u64) -> Indexer {
+        let mut c = IndexerConfig::from_config(&Config::parse(CONFIG).unwrap());
+        c.index_dir = dir.join("index");
+        c.disk_floor_bytes = 0;
+        let empty = Manifest {
+            format_version: MANIFEST_FORMAT_VERSION,
+            tier: TIER.into(),
+            repos: Vec::new(),
+        };
+        SpikeEngine::legacy_d2()
+            .index(&empty, &c.index_dir)
+            .unwrap();
+        Indexer::with_free_space(c, Box::new(move |_| Some(free)))
+    }
+
+    /// When a full build may run: the interval since the last one, and room
+    /// for a second base above the floor.
+    #[test]
+    fn a_full_build_waits_for_its_interval_and_for_disk_space() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ix = indexer(d.path(), u64::MAX);
+        let hour = Duration::from_secs(3600);
+        let left = ix.rebuild_wait().unwrap().unwrap();
+        assert!(left <= hour && left > hour / 2, "{left:?}");
+        ix.cfg.compact.min_interval = Duration::ZERO;
+        assert_eq!(ix.rebuild_wait().unwrap(), None);
+        ix.last_compact = Some(Instant::now());
+        ix.cfg.compact.min_interval = hour * 2;
+        assert!(ix.rebuild_wait().unwrap().unwrap() > hour);
+
+        ix.cfg.compact.min_interval = Duration::ZERO;
+        let rec = snapshot::read_record(&ix.cfg.index_dir).unwrap().unwrap();
+        let base = base_bytes(&ix.cfg.index_dir, &rec);
+        assert!(base > 0);
+        let need = (base as f64 * 1.2) as u64;
+        for (floor, free, due) in [
+            (0, need, true),
+            (0, need - 1, false),
+            (1000, need + 1000, true),
+            (1000, need + 999, false),
+        ] {
+            ix.cfg.disk_floor_bytes = floor;
+            ix.free = Box::new(move |_| Some(free));
+            let want = (!due).then_some(ix.cfg.resync);
+            assert_eq!(ix.rebuild_wait().unwrap(), want, "{floor} {free}");
+        }
+        ix.free = Box::new(|_| None);
+        assert_eq!(ix.rebuild_wait().unwrap(), Some(ix.cfg.resync));
+    }
+
+    fn run() -> Run {
+        Run {
+            view: Vec::new(),
+            left_out: LeftOut::default(),
+            rebuild_for: None,
+        }
+    }
+
+    /// How long `e` is refused, about.
+    fn refused_for(ix: &Indexer, e: &RepoEntry) -> Option<Duration> {
+        let r = ix.cache.refusal(e)?;
+        Some(r.until.saturating_duration_since(Instant::now()))
+    }
+
+    fn about(got: Option<Duration>, want: Duration) -> bool {
+        got.is_some_and(|g| g <= want && g + Duration::from_secs(60) > want)
+    }
+
+    /// What is left out after a limit: what is new, if anything is; else
+    /// what is served, from full builds only if one failed on it.
+    #[test]
+    fn what_a_limit_leaves_out() {
+        let d = tempfile::tempdir().unwrap();
+        let (new, old) = (entry("2"), entry("1"));
+        for kind in [LimitKind::Size, LimitKind::BuildTime] {
+            for (tried, full, out, served_too) in [
+                (&new, false, Out::New, false),
+                (&new, true, Out::New, false),
+                (&old, true, Out::FullBuilds, false),
+                (&old, false, Out::All, true),
+            ] {
+                let at = format!("{kind:?} {full} {out:?}");
+                let mut ix = indexer(&d.path().join(&at), u64::MAX);
+                let mut run = run();
+                run.rebuild_for = Some(new.mirror_path.clone());
+                let fails = |ix: &mut Indexer, run: &mut Run| {
+                    ix.tried = Tried {
+                        full,
+                        manifest: vec![tried.clone()],
+                        served: vec![old.clone()],
+                    };
+                    let e = lanternfish_core::Error::GitLimit {
+                        git_dir: Some(tried.mirror_path.clone()),
+                        kind,
+                    };
+                    ix.goes_on(run, &e.into()).unwrap()
+                };
+                assert!(fails(&mut ix, &mut run), "{at}");
+                assert_eq!(run.rebuild_for, None, "{at}");
+                let (got, cause) = &run.left_out.0[&new.mirror_path].clone();
+                assert_eq!(*got, out, "{at}");
+                // The same again ends the run.
+                assert!(!fails(&mut ix, &mut run), "{at}");
+                // The next run holds what is served unless it failed on it.
+                assert_eq!(ix.cache.holds(&old, false), !served_too, "{at}");
+                if kind == LimitKind::BuildTime {
+                    assert_eq!(*cause, HoldCause::BuildTime);
+                    let left = ix.cache.slow_for(&new.mirror_path);
+                    assert!(about(left, TreeCache::SLOW_FOR * 2), "{at}: {left:?}");
+                    assert!(refused_for(&ix, tried).is_none());
+                } else {
+                    assert_eq!(*cause, HoldCause::GitLimit);
+                    assert!(about(refused_for(&ix, tried), TreeCache::REFUSED_FOR));
+                    assert_eq!(ix.cache.cause(tried, true, true), Some(cause));
+                    assert!(ix.cache.slow_for(&new.mirror_path).is_none());
+                }
+            }
+        }
+    }
+
+    /// Changes with no room in an overlay: a full build when one is due and
+    /// can take the repository, else they wait until then.
+    #[test]
+    fn what_a_full_overlay_leaves_out() {
+        let d = tempfile::tempdir().unwrap();
+        let e = entry("2");
+        let full = |ix: &mut Indexer, run: &mut Run, repo: &str| {
+            ix.tried = Tried {
+                full: false,
+                manifest: vec![e.clone()],
+                served: Vec::new(),
+            };
+            let o = lanternfish_index::limits::OverlayFull {
+                repo_id: repo.into(),
+            };
+            ix.goes_on(run, &o.into()).unwrap()
+        };
+        let hour = Duration::from_secs(3600);
+        let mut ix = indexer(d.path(), u64::MAX);
+        let mut r = run();
+        assert!(full(&mut ix, &mut r, "a/a"));
+        assert_eq!(r.rebuild_for, None);
+        assert!(about(refused_for(&ix, &e), hour));
+        assert_eq!(r.left_out.0[&e.mirror_path].0, Out::Updates);
+        assert!(!full(&mut ix, &mut r, "a/a"), "the same again");
+        assert!(!full(&mut ix, &mut run(), "a/other"), "not in the run");
+
+        ix.cfg.compact.min_interval = Duration::ZERO;
+        let mut r = run();
+        assert!(full(&mut ix, &mut r, "a/a"));
+        assert_eq!(r.rebuild_for.as_ref(), Some(&e.mirror_path));
+        assert!(r.left_out.0.is_empty());
+
+        ix.cache.took_too_long(&e.mirror_path, None);
+        ix.cache.took_too_long(&e.mirror_path, None);
+        let mut r = run();
+        assert!(full(&mut ix, &mut r, "a/a"));
+        assert_eq!(r.rebuild_for, None);
+        assert!(about(refused_for(&ix, &e), hour * 2));
+    }
+
+    /// Compactions that a repository over a limit stops come further and
+    /// further apart.
+    #[test]
+    fn a_compaction_over_a_limit_waits_longer_each_time() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ix = indexer(d.path(), u64::MAX);
+        let e = entry("1");
+        let m = Manifest {
+            format_version: MANIFEST_FORMAT_VERSION,
+            tier: TIER.into(),
+            repos: vec![e.clone()],
+        };
+        let over = |kind| -> anyhow::Error {
+            lanternfish_core::Error::GitLimit {
+                git_dir: Some(e.mirror_path.clone()),
+                kind,
+            }
+            .into()
+        };
+        let mut fails =
+            |kind| ix.compaction_over_limit(CompactReason::OverlayDocs, &m, &over(kind));
+        for hours in [1, 2, 4, 8, 16, 24, 24] {
+            assert_eq!(fails(LimitKind::Size), Duration::from_secs(hours * 3600));
+        }
+        assert_eq!(ix.cache.slow_for(&e.mirror_path), None);
+        assert_eq!(ix.compactions_over_limit(), 7);
+        ix.built_in_full(&m);
+        assert_eq!(
+            (ix.compactions_over_limit(), ix.over_limit_until),
+            (0, None)
+        );
+        ix.cfg.compact.min_interval = Duration::ZERO;
+        let wait =
+            ix.compaction_over_limit(CompactReason::OverlayDocs, &m, &over(LimitKind::BuildTime));
+        assert_eq!(wait, Duration::from_secs(60));
+        assert!(ix.cache.slow_for(&e.mirror_path).is_some());
+        ix.built_in_full(&m);
+        assert_eq!(ix.cache.slow_for(&e.mirror_path), None);
+    }
+
+    /// The names for the serve role are as the last run left them.
+    #[test]
+    fn the_file_for_the_serve_role_names_who_is_over_a_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ix = indexer(d.path(), u64::MAX);
+        let dir = ix.cfg.index_dir.clone();
+        let key = |n: &str| {
+            RepoKey::new(
+                lanternfish_scm::model::HostId::new("h").unwrap(),
+                lanternfish_scm::model::HostRepoId::new(n).unwrap(),
+            )
+        };
+        assert_eq!(read_over_limit(&dir).unwrap(), BTreeSet::new());
+        let isolated = |n: &str, cause: HoldCause| Isolated {
+            key: key(n),
+            repo_id: n.into(),
+            cause,
+            held: true,
+        };
+        ix.last_isolated = vec![
+            isolated("1", HoldCause::GitLimit),
+            isolated("2", HoldCause::BuildTime),
+            isolated("3", HoldCause::WaitsForRebuild),
+            isolated("4", HoldCause::MirrorUnbound),
+        ];
+        ix.tell_over_limit();
+        let want: BTreeSet<_> = [key("1"), key("2")].into();
+        assert_eq!(read_over_limit(&dir).unwrap(), want);
+        // Unreadable: written again.
+        std::fs::write(dir.join(OVER_LIMIT_FILE), "{").unwrap();
+        assert!(read_over_limit(&dir).is_err());
+        ix.tell_over_limit();
+        assert_eq!(read_over_limit(&dir).unwrap(), want);
+        ix.last_isolated.clear();
+        ix.tell_over_limit();
+        assert_eq!(read_over_limit(&dir).unwrap(), BTreeSet::new());
+        // No index, nothing to say beside it.
+        std::fs::remove_dir_all(&dir).unwrap();
+        ix.tell_over_limit();
+        assert!(!dir.exists());
+    }
+
+    /// What is served is held by updates although a full build could not
+    /// read it, and left out where the run itself would fail on it.
+    #[test]
+    fn refused_content_is_held_only_by_runs_that_do_not_read_it() {
+        let e = RepoEntry {
+            repo_id: "a/a".into(),
+            host: "h".into(),
+            clone_url: "u".into(),
+            mirror_path: "/m".into(),
+            hash_algo: lanternfish_core::HashAlgo::Sha1,
+            default_branch: "refs/heads/main".into(),
+            refs: Vec::new(),
+        };
+        let mut c = TreeCache::default();
+        assert!(c.holds(&e, false) && c.holds(&e, true));
+        for (served_too, update_holds) in [(false, true), (true, false)] {
+            c.refuse(
+                Refused::Entry(e.mirror_path.clone(), Vec::new()),
+                Refusal {
+                    cause: HoldCause::GitLimit,
+                    until: Instant::now() + Duration::from_secs(60),
+                    served_too,
+                },
+            );
+            assert_eq!(c.holds(&e, false), update_holds);
+            assert!(!c.holds(&e, true));
+        }
     }
 }

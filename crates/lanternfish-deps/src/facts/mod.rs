@@ -231,9 +231,13 @@ use crate::version::{Scheme, Version};
 /// however many there are; the publications of a project are read by each way that
 /// leads to them; and a form that is not read, or more of something than is looked at,
 /// leaves a name, a group or a version open. 60 to 73 are left out.
+/// 78: the rules of 74 together with those of a line that was made beside 6 to 74 and
+/// wrote 6: one BOM imported twice counts as in Maven, by its key as it is written, and
+/// is `declared_twice` where a parent in another repository or a profile decides which
+/// one stays; and an import is one of a type that can be `pom`. 75 to 77 are left out.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "74";
+pub const RESOLVER_VERSION: &str = "78";
 
 /// The note on the fact of a Maven plugin. An import brings the
 /// `<dependencyManagement>` of a BOM only, so no BOM, here or not, has a say in
@@ -257,6 +261,9 @@ pub const PUBLISHER_CAP: &str = "publisher_cap";
 /// [`Source::notes`] marker: a placeholder for content a cap kept the
 /// resolver from reading; it answers `source_cap` as an unknown source.
 pub const CAP_SENTINEL: &str = "cap_sentinel";
+/// [`Source::notes`] marker: one BOM is imported twice in a POM, and it is not
+/// known which one counts. The source stands for both, as an unknown source.
+pub const TWICE: &str = "import_twice";
 /// Ceiling on sources per module, all publishers together. Per-publisher
 /// budgets ([`MAX_SOURCES`]) come first; this one is the memory bound and
 /// is reported as `corpus_cap`.
@@ -562,6 +569,8 @@ impl Source {
             "source_cap".to_string()
         } else if self.notes.iter().any(|n| n == PUBLISHER_CAP) {
             "tie_cap".to_string()
+        } else if self.notes.iter().any(|n| n == TWICE) {
+            "declared_twice".to_string()
         } else {
             self.kind.unknown_reason().to_string()
         };
@@ -930,7 +939,7 @@ impl<'a> Walk<'a> {
                 applicable.push(c);
             }
             for n in &s.notes {
-                if n != CAP_SENTINEL && n != PUBLISHER_CAP {
+                if n != CAP_SENTINEL && n != PUBLISHER_CAP && n != TWICE {
                     notes.push(n.clone());
                 }
             }

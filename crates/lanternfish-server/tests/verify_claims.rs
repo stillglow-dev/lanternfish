@@ -45,6 +45,7 @@ use lanternfish_core::{Engine, HashAlgo, Manifest, RefEntry, RepoEntry};
 use lanternfish_deps::{EcosystemParser, ExtractCache, Limits};
 use lanternfish_index::SpikeEngine;
 use lanternfish_server::admission::{Budgets, CancelToken};
+use lanternfish_server::claims::MAX_STRUCTURED_BYTES;
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
 use lanternfish_server::deps::DepsDb;
@@ -740,6 +741,25 @@ fn hidden_and_absent_targets_answer_alike() {
     assert_eq!(result(&a)["cite_check"], json!("not_found"));
     assert_eq!(normalize(std::slice::from_ref(&a)), normalize(&[b]));
     assert_eq!(normalize(&[a]), normalize(&[d]));
+}
+
+/// A cite can name any line that matches, not only the first one.
+#[test]
+fn a_cite_may_name_a_later_matching_line() {
+    let files = vec![("f.txt", "needle\nplain\nneedle\n".to_string())];
+    let (_dir, side) = local_side(vec![("h/r", "main", vec![("main", files)])], "g.db");
+    let core = open_core(&side);
+    for (line, want) in [
+        (1, "ok"),
+        (2, "not_evidence"),
+        (3, "ok"),
+        (4, "not_evidence"),
+    ] {
+        let c = claim("h/r", "contains", json!({"query": "needle"}));
+        let c = with_cite(c, &format!("h/r@main:f.txt#L{line}"));
+        let a = answer(&core, &Principal::user("alice"), &json!({"claims": [c]}));
+        assert_eq!(result(&a)["cite_check"], json!(want), "line {line}: {a}");
+    }
 }
 
 #[test]
@@ -1910,4 +1930,50 @@ fn a_cap_over_every_budget_claim_still_names_the_budget() {
         assert_eq!(t["kind"], "cap", "{t}");
         assert_eq!(t.get("also"), also.as_ref(), "{t}");
     }
+}
+
+/// Claims cut by the budget, of which the response cap then cuts the last
+/// one only: the answer names both, the budget first.
+#[test]
+fn a_cap_beside_a_budget_claim_is_named_too() {
+    let f = fixture();
+    let budgets = Budgets {
+        verify_bytes_batch: 1,
+        ..Budgets::default()
+    };
+    let core = core_with(&f.full, Arc::new(AllVisible::new(t0())), Arm::Full, budgets);
+    let ask = |id_bytes: usize| {
+        let claims: Vec<Value> = (0..3)
+            .map(|i| {
+                let mut c = claim("h/app", "contains", json!({"query": "RetryPolicy;"}));
+                c["id"] = json!(if i == 0 {
+                    "i".repeat(id_bytes)
+                } else {
+                    i.to_string()
+                });
+                c
+            })
+            .collect();
+        let args = json!({"claims": claims, "response_format": "detailed"});
+        answer(&core, &Principal::user("alice"), &args)["ok"].clone()
+    };
+    let codes = |e: &Value| -> Vec<String> {
+        let rows = e["results"].as_array().unwrap();
+        rows.iter()
+            .map(|r| r["reason_code"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // The longest id with which the results are still whole.
+    let short = ask(1);
+    let size = serde_json::to_vec(&short["results"]).unwrap().len();
+    let most = 1 + MAX_STRUCTURED_BYTES - size;
+    let whole = ask(most);
+    assert_eq!(codes(&whole)[1..], ["budget", "budget"]);
+    assert_eq!(whole["truncation_reason"]["kind"], "budget");
+    assert_eq!(whole["truncation_reason"].get("also"), None);
+    let cut = ask(most + 1);
+    assert_eq!(codes(&cut)[1..], ["budget", "cap"]);
+    assert_eq!(cut["truncation_reason"]["kind"], "budget");
+    assert_eq!(cut["truncation_reason"]["also"], json!(["cap"]));
+    assert_eq!(cut["complete"], false);
 }

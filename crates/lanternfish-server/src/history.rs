@@ -54,9 +54,12 @@ use serde_json::{Value, json};
 use crate::canon;
 use crate::core::{Core, Ctx, RepoHandle, looks_like_commit};
 use crate::error::{ErrorCode, ToolError};
-use crate::meta::{Envelope, ORDER_HISTORY, SkipScope, Skipped, Truncation, TruncationReason};
+use crate::meta::starts::*;
+use crate::meta::{
+    Envelope, Lines, ORDER_HISTORY, SkipScope, Skipped, Truncation, TruncationReason,
+};
 use crate::principal::Principal;
-use crate::search_code::Format;
+use crate::search_code::{Format, cut_path};
 use crate::visibility::RefHandle;
 
 /// `file_history`.
@@ -87,8 +90,8 @@ pub fn check_spill_dir(dir: &std::path::Path) -> std::io::Result<()> {
 pub(crate) use commits::list_commits_with_cancel;
 pub use commits::{
     CONTENT_SEARCH_OFF, LIST_COMMITS, LIST_WALK_COMMITS, ListCommitsArgs, ListCommitsResults,
-    ListRow, MESSAGE_CUT_HINT, MESSAGE_MAX_BYTES, READ_COMMIT, ReadCommitArgs, list_commits,
-    parse_date, read_commit,
+    ListRow, MESSAGE_CUT_HINT, MESSAGE_FIT_HINT, MESSAGE_MAX_BYTES, PARENTS_MAX, READ_COMMIT,
+    ReadCommitArgs, list_commits, parse_date, read_commit,
 };
 
 /// The history tools, in `tools/list` order (appended after every other
@@ -113,6 +116,16 @@ const INTERACTIVE_WALL: Duration = Duration::from_secs(10);
 const BATCH_WALL: Duration = Duration::from_secs(100);
 /// Bytes kept free for a cursor on a page that may carry one.
 const CURSOR_RESERVE: usize = 160;
+/// How much of the commits' own data (parents, identities, message) a
+/// `read_commit` or `blame` answer carries besides `response_bytes`. Only
+/// what is over it counts against the changed files or the lines, so
+/// ordinary commits leave those as they are.
+const COMMIT_ALLOWANCE: usize = 16 << 10;
+/// The least one [`RangeView`] takes in an answer: its JSON with
+/// one-digit numbers, and the comma after it.
+const RANGE_MIN_BYTES: usize = r#"{"old_start":0,"old_len":0,"new_start":0,"new_len":0},"#.len();
+/// How a hint of a page that has a cursor ends.
+const MORE_COMMITS: &str = "more commits: pass results.cursor as cursor for the next page";
 
 /// The server instructions' history paragraph (appended when on).
 pub const INSTRUCTIONS: &str = "History (on this server):
@@ -338,6 +351,9 @@ pub struct BlameRow {
     /// The file's path in that commit, when it differs (a rename).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orig_path: Option<String>,
+    /// `orig_path` was cut: it is longer than any path a call can name.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub orig_path_cut: bool,
     /// `orig_path` is not valid UTF-8, so it is not the path's own bytes;
     /// absent otherwise.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -377,6 +393,9 @@ pub struct Previous {
     pub commit: String,
     /// The path there.
     pub path: String,
+    /// `path` was cut, as `orig_path` is.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub path_cut: bool,
     /// `path` is not valid UTF-8, so it is not the path's own bytes;
     /// absent otherwise.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -427,9 +446,10 @@ pub struct LineRow {
     #[serde(flatten)]
     pub commit: CommitRow,
     /// The line ranges it changed; `null` when a side of the file in this
-    /// commit is not searchable content (H4), with `reason`.
+    /// commit is not searchable content (H4), or when they are more than
+    /// one answer holds (`budget`), with `reason`.
     pub ranges: Option<Vec<RangeView>>,
-    /// Why `ranges` is withheld (`binary`, `file_too_large`, ...).
+    /// Why `ranges` is withheld (`binary`, `file_too_large`, `budget`, ...).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
 }
@@ -653,7 +673,8 @@ pub(crate) fn tip_ids(ctx: &Ctx, repo: &RepoHandle) -> Result<Vec<Oid>, ToolErro
 /// hidden, a tag, tree or blob, of the wrong length for the repo, or
 /// whose check passes the deadline, is the one [`unusable`] refusal (H3);
 /// a vanished mirror is the fixed transient error. `id` is lowercased
-/// first when it is spelled as a full hex id.
+/// first when it is spelled as a full hex id. A check that did not end is
+/// therefore not told from an absent id: the operator guide says so.
 pub(crate) fn prove(
     ctx: &Ctx,
     repo: &RepoHandle,
@@ -745,8 +766,8 @@ fn resolve(
 fn start_file(ctx: &Ctx, st: &Start, path: &str) -> Result<Vec<u8>, Stop> {
     match &st.at {
         At::Ref(rf) => {
-            let tree = ctx.tree(rf).map_err(Stop::Error)?;
-            let item = tree.get(path).ok_or_else(|| {
+            let item = ctx.item(rf, path).map_err(Stop::Error)?;
+            let item = item.ok_or_else(|| {
                 Stop::Error(
                     ToolError::new(ErrorCode::UnknownPath)
                         .detail(format!(
@@ -756,7 +777,7 @@ fn start_file(ctx: &Ctx, st: &Start, path: &str) -> Result<Vec<u8>, Stop> {
                         .hint("glob or list_tree show the paths of this ref"),
                 )
             })?;
-            ctx.file_content(rf, item).map_err(Stop::Error)
+            ctx.file_content(rf, &item).map_err(Stop::Error)
         }
         At::Commit(u) => {
             let entry = st
@@ -853,6 +874,22 @@ fn commit_row(id: &Oid, m: &CommitMeta, show_emails: bool, max: usize) -> Commit
         subject,
         subject_cut,
     }
+}
+
+/// An earlier path of a file, cut at the longest path a call can name:
+/// history can hold longer ones, and nothing else bounds them.
+fn earlier_path(b: &[u8]) -> (String, bool) {
+    let max = lanternfish_core::glob::MAX_PATH_LEN;
+    if b.len() <= max {
+        return (lossy(b), false);
+    }
+    // A character is at most four bytes, so this holds the whole prefix.
+    (cut_path(&lossy(&b[..b.len().min(max + 4)])).0, true)
+}
+
+/// What `v` adds to a list in the answer: its JSON and a comma.
+fn json_bytes<T: Serialize>(v: &T) -> usize {
+    serde_json::to_vec(v).map_or(usize::MAX / 2, |v| v.len()) + 1
 }
 
 fn lossy(b: &[u8]) -> String {
@@ -1112,7 +1149,9 @@ fn serve_file_history(
 /// The envelope of a page: `complete` only when nothing is left and every
 /// row parsed; a cursor page is `k_limit` (or `cap`).
 /// `extra`: entries that describe the page without making it short
-/// (`line_history`'s path-only rows). A `budget` entry makes it short.
+/// (`line_history`'s path-only rows). A `budget` entry makes it short: one
+/// in `budget` stopped the walk or a check, one in `extra` counts rows
+/// listed in part, which leaves a page's own stop as the reason.
 #[allow(clippy::too_many_arguments)]
 fn finish<T: Serialize>(
     ctx: &Ctx,
@@ -1152,16 +1191,24 @@ fn finish<T: Serialize>(
             hint: Some(hint),
             also: Vec::new(),
         })
+    } else if more {
+        let end = if capped {
+            Truncation::Cap
+        } else {
+            Truncation::KLimit
+        };
+        let in_part = skipped.iter().any(|e| e.reason == "budget");
+        Some(TruncationReason::new(end, MORE_COMMITS).and(Truncation::Budget, in_part))
     } else {
-        more.then(|| TruncationReason {
-            kind: if capped {
-                Truncation::Cap
-            } else {
-                Truncation::KLimit
-            },
-            hint: Some("more commits: pass results.cursor as cursor for the next page".to_owned()),
-            also: Vec::new(),
-        })
+        // Rows listed in part, on a page nothing else stopped.
+        skipped
+            .iter()
+            .find(|e| e.reason == "budget")
+            .map(|e| TruncationReason {
+                kind: Truncation::Budget,
+                hint: Some(e.suggested.hint.clone()),
+                also: Vec::new(),
+            })
     };
     let mut env = Envelope::of(ctx, !more && unparsed == 0 && !short, why, skipped, results);
     env.order = ORDER_HISTORY;
@@ -1280,12 +1327,19 @@ pub fn blame(
     }
     let b = ctx.budgets();
     let mut used = 0usize;
+    let mut commits_used = 0usize;
+    let mut paths_cut = 0u64;
     let mut capped = false;
     for l in &bl.lines {
         let n = u64::from(l.final_line);
         let raw = lines[(n - 1) as usize];
         let (text, was) = cut(&String::from_utf8_lossy(raw), b.line_bytes);
-        let orig_path = (l.orig_path != path.as_bytes()).then(|| lossy(&l.orig_path));
+        let (orig_path, orig_path_cut) = if *l.orig_path == *path.as_bytes() {
+            (None, false)
+        } else {
+            let (p, was) = earlier_path(&l.orig_path);
+            (Some(p), was)
+        };
         let row = BlameRow {
             line: n,
             commit: l.commit.as_str().to_owned(),
@@ -1294,47 +1348,56 @@ pub fn blame(
                 .as_deref()
                 .is_some_and(|t| lanternfish_core::is_lossy(&l.orig_path, t)),
             orig_path,
+            orig_path_cut,
             text_lossy: lanternfish_core::is_lossy(raw, &text),
             text,
             cut: was,
         };
-        used += serde_json::to_vec(&row).map_or(usize::MAX / 2, |v| v.len()) + 1;
-        // Half the response for the lines leaves the other half for the
-        // commits they name (at most one each).
-        if used > b.response_bytes / 2 && !out.lines.is_empty() {
-            capped = true;
-            break;
-        }
-        out.lines.push(row);
-    }
-    for l in &out.lines {
-        if out.commits.contains_key(&l.commit) {
-            continue;
-        }
-        let Some(c) = Oid::parse(&l.commit)
-            .ok()
-            .and_then(|id| bl.commits.get(&id))
-        else {
-            return Err(crate::oplog::internal_at("history.blame", "invariant"));
-        };
-        let (subject, _) = subject(&c.message, cfg.show_emails, b.line_bytes);
-        out.commits.insert(
-            l.commit.clone(),
-            BlameCommitView {
+        // The commit this line is the first to name comes with it.
+        let commit = if out.commits.contains_key(&row.commit) {
+            None
+        } else {
+            let Some(c) = bl.commits.get(&l.commit) else {
+                return Err(crate::oplog::internal_at("history.blame", "invariant"));
+            };
+            let (subject, _) = subject(&c.message, cfg.show_emails, b.line_bytes);
+            Some(BlameCommitView {
                 author: person(&c.author, cfg.show_emails, b.line_bytes),
                 committer: person(&c.committer, cfg.show_emails, b.line_bytes),
                 subject,
                 boundary: c.boundary,
                 previous: c.previous.as_ref().map(|(id, p)| {
-                    let path = lossy(p);
+                    let (path, path_cut) = earlier_path(p);
                     Previous {
                         commit: id.as_str().to_owned(),
                         path_lossy: lanternfish_core::is_lossy(p, &path),
                         path,
+                        path_cut,
                     }
                 }),
-            },
-        );
+            })
+        };
+        used += json_bytes(&row);
+        if let Some(c) = &commit {
+            // Its key too: the id, two quotes and a colon.
+            commits_used += row.commit.len() + 3 + json_bytes(c);
+        }
+        // The lines take at most half the response, and with the commits
+        // they name at most all of it and the allowance. The first line is
+        // always served, with its commit: every field of both is cut at a
+        // fixed length.
+        let lines_over = used > b.response_bytes / 2;
+        let all_over = used + commits_used > b.response_bytes + COMMIT_ALLOWANCE;
+        if (lines_over || all_over) && !out.lines.is_empty() {
+            capped = true;
+            break;
+        }
+        paths_cut += u64::from(orig_path_cut);
+        if let Some(c) = commit {
+            paths_cut += u64::from(c.previous.as_ref().is_some_and(|p| p.path_cut));
+            out.commits.insert(row.commit.clone(), c);
+        }
+        out.lines.push(row);
     }
     out.end_line = out.lines.last().map_or(start - 1, |l| l.line);
     let partial = capped || short;
@@ -1347,7 +1410,28 @@ pub fn blame(
         )),
         also: Vec::new(),
     });
-    let mut env = Envelope::of(&ctx, !partial, why, Vec::new(), out);
+    let mut skipped = Vec::new();
+    let why = if paths_cut > 0 {
+        let hint = format!(
+            "{paths_cut} earlier paths are longer than any path a call can name: \
+             orig_path_cut and path_cut mark them; git blame in a clone shows them whole"
+        );
+        let at = SkipScope {
+            repo: Some(repo),
+            ref_name: Some(rname),
+        };
+        let mut e = Skipped::new("budget", at, "path", hint.clone());
+        e.count = Some(paths_cut);
+        skipped.push(e);
+        Some(match why {
+            Some(t) => t.and(Truncation::Budget, true),
+            None => TruncationReason::new(Truncation::Budget, hint),
+        })
+    } else {
+        why
+    };
+    let complete = why.is_none();
+    let mut env = Envelope::of(&ctx, complete, why, skipped, out);
     env.order = ORDER_HISTORY;
     Ok(env)
 }
@@ -1495,6 +1579,9 @@ fn serve_line_history(
     let mut capped = false;
     // R123 (audit F3): rows listed without ranges, per reason.
     let mut no_ranges: std::collections::BTreeMap<&'static str, u64> = Default::default();
+    // Rows whose ranges are more than one answer holds.
+    let mut too_many = 0u64;
+    let room = b.response_bytes.saturating_sub(CURSOR_RESERVE);
     for row in rows {
         let Some(m) = &row.meta else {
             unparsed += 1;
@@ -1512,9 +1599,13 @@ fn serve_line_history(
         if let Some(r) = reason.filter(|r| *r != "merge") {
             *no_ranges.entry(r).or_default() += 1;
         }
-        let view = LineRow {
+        // Decided from the number of ranges first, so a view that cannot
+        // fit is never built; and by the row alone, so it is the same row
+        // on whatever page it falls.
+        let may_fit = row.ranges.len().saturating_mul(RANGE_MIN_BYTES) <= room;
+        let mut view = LineRow {
             commit: commit_row(&row.commit, m, cfg.show_emails, b.line_bytes),
-            ranges: reason.is_none().then(|| {
+            ranges: (reason.is_none() && may_fit).then(|| {
                 row.ranges
                     .iter()
                     .map(|r| RangeView {
@@ -1527,12 +1618,20 @@ fn serve_line_history(
             }),
             reason,
         };
-        used += serde_json::to_vec(&view).map_or(usize::MAX / 2, |v| v.len()) + 1;
+        let mut size = json_bytes(&view);
+        let over = reason.is_none() && (!may_fit || size > room);
+        if over {
+            view.ranges = None;
+            view.reason = Some("budget");
+            size = json_bytes(&view);
+        }
+        used += size;
         if used + CURSOR_RESERVE > b.response_bytes && !out.commits.is_empty() {
             capped = true;
             break;
         }
         out.commits.push(view);
+        too_many += u64::from(over);
         served += 1;
     }
     // R123 (audit F2, review M1 and M3): may the walk have missed commits
@@ -1606,6 +1705,25 @@ fn serve_line_history(
             extra.push(e);
         }
     }
+    if too_many > 0 {
+        let hint = format!(
+            "{too_many} listed commits changed more line ranges than one answer holds \
+             (reason budget); run git log -L on these lines in a clone"
+        );
+        // One entry per reason and scope is kept, with the first hint: a
+        // page short in both ways says both in one.
+        match &mut budget {
+            Some(e) => {
+                e.count = Some(e.count.unwrap_or(0) + too_many);
+                e.suggested.hint = format!("{}; {hint}", e.suggested.hint);
+            }
+            None => {
+                let mut e = Skipped::new("budget", at(), "path", hint);
+                e.count = Some(too_many);
+                extra.push(e);
+            }
+        }
+    }
     // A shortfall (design decision on R123 review M2): the rows may be
     // fewer than the commits that changed the lines.
     if sides != Some(MergeSides::None) {
@@ -1637,7 +1755,7 @@ fn serve_line_history(
 /// The concise text of a history answer (`results`).
 pub fn concise(tool: &str, r: &Value) -> String {
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-    let mut out = Vec::new();
+    let mut out = Lines::default();
     let head = format!("{}@{}:{}", s(r, "repo"), s(r, "ref"), s(r, "path"));
     let short = |c: &str| c.chars().take(12).collect::<String>();
     let who = |v: &Value| {
@@ -1652,7 +1770,7 @@ pub fn concise(tool: &str, r: &Value) -> String {
     let date = |v: &Value| v["committer"]["time"].as_i64().unwrap_or(0);
     match tool {
         FILE_HISTORY => {
-            out.push(format!("history of {head} (merges have no diff)"));
+            out.push(format!("{AT_HISTORY_OF}{head} (merges have no diff)"));
             for c in r["commits"].as_array().into_iter().flatten() {
                 out.push(format!(
                     "{} {} {} {}",
@@ -1664,17 +1782,18 @@ pub fn concise(tool: &str, r: &Value) -> String {
             }
         }
         BLAME => {
-            out.push(format!("blame of {head}"));
+            out.push(format!("{AT_BLAME_OF}{head}"));
             for l in r["lines"].as_array().into_iter().flatten() {
                 let c = s(l, "commit");
                 let meta = &r["commits"][&c];
-                out.push(format!(
-                    "{} {:>5} {}\t{}",
+                // A tab ends the author's name and starts the content.
+                let head = format!(
+                    "{} {:>5} {}\t",
                     short(&c),
                     l["line"].as_u64().unwrap_or(0),
-                    s(&meta["author"], "name"),
-                    s(l, "text")
-                ));
+                    s(&meta["author"], "name").replace('\t', "U+0009"),
+                );
+                out.quote(&head, &s(l, "text"));
             }
             let lossy = r["lines"]
                 .as_array()
@@ -1684,14 +1803,14 @@ pub fn concise(tool: &str, r: &Value) -> String {
                 .count();
             if lossy > 0 {
                 out.push(format!(
-                    "… in {lossy} of these lines, {}",
+                    "{AT_CUT}in {lossy} of these lines, {}",
                     crate::meta::LOSSY_NOTE
                 ));
             }
         }
         LINE_HISTORY => {
             out.push(format!(
-                "history of {head} lines {}-{} (merges have no diff)",
+                "{AT_HISTORY_OF}{head} lines {}-{} (merges have no diff)",
                 r["start_line"].as_u64().unwrap_or(0),
                 r["end_line"].as_u64().unwrap_or(0)
             ));
@@ -1720,7 +1839,7 @@ pub fn concise(tool: &str, r: &Value) -> String {
         }
         LIST_COMMITS => {
             out.push(format!(
-                "commits of {}@{} (merges have no diff)",
+                "{AT_COMMITS_OF}{}@{} (merges have no diff)",
                 s(r, "repo"),
                 s(r, "ref")
             ));
@@ -1738,55 +1857,59 @@ pub fn concise(tool: &str, r: &Value) -> String {
             let a = &r["author"];
             let email = s(a, "email");
             out.push(format!(
-                "commit {} in {} (changes against {})",
+                "{AT_COMMIT}{} in {} (changes against {})",
                 s(r, "commit"),
                 s(r, "repo"),
                 s(r, "diff_against")
             ));
             out.push(if email.is_empty() {
                 format!(
-                    "author {} {}",
+                    "{AT_AUTHOR}{} {}",
                     s(a, "name"),
                     a["time"].as_i64().unwrap_or(0)
                 )
             } else {
                 format!(
-                    "author {} <{email}> {}",
+                    "{AT_AUTHOR}{} <{email}> {}",
                     s(a, "name"),
                     a["time"].as_i64().unwrap_or(0)
                 )
             });
             out.push(String::new());
-            out.push(s(r, "message"));
+            out.message(&s(r, "message"));
+            out.push(String::new());
             for c in r["changes"].as_array().into_iter().flatten() {
                 out.push(format!("{} {}", s(c, "status"), s(c, "path")));
                 if let Some(p) = c["patch"].as_str() {
-                    out.push(p.to_owned());
+                    out.block(p.to_owned());
                     // R123 (audit F1): the cuts, as compare_revisions says them.
                     let n = |k: &str| c[k].as_u64().unwrap_or(0);
                     if n("cut_lines") > 0 {
-                        out.push(format!("… {} more patch lines", n("cut_lines")));
+                        out.push(format!("{AT_CUT}{} more patch lines", n("cut_lines")));
                     }
                     if n("cut_line_bytes") > 0 {
                         out.push(format!(
-                            "… {} of these patch lines cut at the line byte budget",
+                            "{AT_CUT}{} of these patch lines cut at the line byte budget",
                             n("cut_line_bytes")
                         ));
                     }
                     if c["text_lossy"] == json!(true) {
-                        out.push(format!("… in this patch, {}", crate::meta::LOSSY_NOTE));
+                        out.push(format!(
+                            "{AT_CUT}in this patch, {}",
+                            crate::meta::LOSSY_NOTE
+                        ));
                     }
                 } else if c.get("reason").is_some() {
-                    out.push(format!("(no patch: {})", s(c, "reason")));
+                    out.push(format!("{AT_NO_PATCH}{})", s(c, "reason")));
                 }
             }
         }
         _ => {}
     }
     if let Some(c) = r.get("cursor").and_then(Value::as_str) {
-        out.push(format!("more: cursor {c}"));
+        out.push(format!("{AT_MORE}cursor {c}"));
     }
-    out.join("\n")
+    out.join()
 }
 
 // ---------------------------------------------------------- definitions
@@ -1948,6 +2071,102 @@ pub fn definitions() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The count that rules a view out never rules out one that fits.
+    #[test]
+    fn a_range_takes_at_least_its_minimum() {
+        let r = RangeView {
+            old_start: 0,
+            old_len: 0,
+            new_start: 0,
+            new_len: 0,
+        };
+        assert_eq!(json_bytes(&r), RANGE_MIN_BYTES);
+    }
+
+    /// Names, authors and subjects stay on their line; the lines of a
+    /// blamed file and a patch are content.
+    #[test]
+    fn every_name_stays_on_its_line_in_the_history_texts() {
+        let commit = json!({"commit": "c1", "author": {"name": "Ann", "email": "a@example.test"},
+                            "committer": {"time": 5}, "subject": "Fix", "reason": "budget"});
+        let list = json!({"repo": "h/a", "ref": "main", "path": "p.go", "commits": [commit],
+                          "start_line": 1, "end_line": 2, "cursor": "k"});
+        let mut blame = json!({"repo": "h/a", "ref": "main", "path": "p.go",
+            "lines": [{"commit": "c1", "line": 1, "text": "a\r\u{2028}b", "text_lossy": true}],
+            "commits": {"c1": {"author": {"name": "Ann"}}}});
+        let read = json!({"commit": "c1", "repo": "h/a", "diff_against": "parent",
+            "author": {"name": "Ann", "email": "a@example.test", "time": 5}, "message": "m1\r\nm2\n",
+            "changes": [{"status": "added", "path": "p.go", "reason": "binary"},
+                        {"status": "added", "path": "q.go", "patch": "@@ -0,0 +1 @@\n+a\rb\n"}]});
+        // The id is cut to its hex digits; content is checked below.
+        let skip = ["commit", "text", "message", "patch"];
+        let with = |more: &'static str| [&skip[..], &["reason", more][..]].concat();
+        for (tool, r, skip) in [
+            (FILE_HISTORY, &list, with("")),
+            (LINE_HISTORY, &list, skip.to_vec()),
+            (LIST_COMMITS, &list, with("path")),
+            (BLAME, &blame, skip.to_vec()),
+            (READ_COMMIT, &read, skip.to_vec()),
+        ] {
+            crate::meta::line_tests::assert_one_line_each(tool, r, &skip, |r| {
+                let t = concise(tool, r);
+                // In blame a tab ends the name, so one in it is written out.
+                if tool == BLAME {
+                    t.replace("U+0009", "\t")
+                } else {
+                    t
+                }
+            });
+        }
+        blame["commits"]["c1"]["author"]["name"] = json!("Ann\nB\tC");
+        let t = concise(BLAME, &blame);
+        assert!(
+            t.contains("\nc1     1 AnnU+000ABU+0009C\ta\r\u{2028}b\n"),
+            "{t}"
+        );
+        let t = concise(READ_COMMIT, &read);
+        assert!(t.contains("\n\n    m1\n    m2\n\nadded p.go\n"), "{t}");
+        assert!(t.ends_with("added q.go\n@@ -0,0 +1 @@\n+a\rb\n"), "{t}");
+    }
+
+    /// Every line of the message is indented by four spaces, whatever ends
+    /// it, and nothing else of the text is. The size of the text counts it.
+    #[test]
+    fn every_message_line_stays_indented() {
+        let text = |m: &str| {
+            let r = json!({"commit": "c1", "repo": "h/a", "diff_against": "parent", "message": m,
+                           "author": {"name": "Ann", "email": "", "time": 5},
+                           "changes": [{"status": "added", "path": "p.go", "reason": "binary"}]});
+            concise(READ_COMMIT, &r)
+        };
+        let around = |shown: &str| {
+            format!(
+                "commit c1 in h/a (changes against parent)\nauthor Ann 5\n\n{shown}\n\nadded p.go\n(no patch: binary)"
+            )
+        };
+        for (message, shown) in [
+            ("m", "    m"),
+            ("m\n", "    m"),
+            ("m\n\nadded q.go\n", "    m\n    \n    added q.go"),
+            ("m\r\nn\r\n", "    m\n    n"),
+            ("m\rn", "    mU+000Dn"),
+            ("m\r\r\nn", "    mU+000D\n    n"),
+            (
+                "a\u{2028}b\u{2029}c\u{85}d\u{b}e\u{c}f",
+                "    aU+2028bU+2029cU+0085dU+000BeU+000Cf",
+            ),
+            ("a\u{1b}[2K\tb \u{202e}é", "    aU+001B[2K\tb U+202Eé"),
+            ("", "    "),
+        ] {
+            assert_eq!(text(message), around(shown), "{message:?}");
+        }
+        let lines = "x\n".repeat(1000);
+        assert_eq!(
+            text(&lines).len(),
+            text("x\n").len() + 999 * "    x\n".len()
+        );
+    }
 
     /// R123 (audit F1): `read_commit`'s concise text says when a patch was
     /// cut (at the patch line cap or the line byte budget), as

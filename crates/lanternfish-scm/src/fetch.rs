@@ -13,13 +13,14 @@
 //! `<dir>.staging`, a marker naming the repo key, then a rename, so a
 //! mirror either exists with its marker or not at all.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use lanternfish_core::git::child::{self, ChildLimits};
 use lanternfish_core::lease::{Lease, LeaseError};
 use lanternfish_corpus::mirror::{
     Caps, FetchArea, GitEnd, GraphArea, MirrorOptions, RefFetchOutcome,
@@ -437,8 +438,7 @@ const LOCKS_NAME_GIT: &str = "core.lockfilePid=true";
 /// The names whose lock files a fetch of `refs` (valid names) may take in the
 /// mirror at `dir`, less those that are locked already: each ref, `HEAD` when
 /// it names one of them, and a reftable stack. Never `packed-refs` (only a
-/// deletion locks it) and never a reftable's table: its compaction may be
-/// another process's.
+/// deletion locks it). A reftable's tables are not here: see [`table_locks`].
 fn absent_locks(dir: &Path, refs: &[String]) -> Vec<String> {
     let head = std::fs::read_to_string(dir.join("HEAD")).unwrap_or_default();
     let head = head.trim_end().strip_prefix("ref: ").unwrap_or_default();
@@ -453,6 +453,31 @@ fn absent_locks(dir: &Path, refs: &[String]) -> Vec<String> {
         .filter(|name| lock_and_pid(dir, name).into_iter().all(absent))
         .map(str::to_owned)
         .collect()
+}
+
+/// The tables of the reftable at `dir` that are locked, or have a pid file,
+/// each as the name [`lock_and_pid`] takes. Git compacts the tables at the end
+/// of a fetch and locks those it replaces, the one it has just added among
+/// them: their names are not known before, only which were locked already.
+/// Empty where the mirror has no reftable; `None` when it cannot be listed.
+fn table_locks(dir: &Path) -> Option<BTreeSet<String>> {
+    let entries = match std::fs::read_dir(dir.join("reftable")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(BTreeSet::new()),
+        entries => entries.ok()?,
+    };
+    let mut names = BTreeSet::new();
+    for e in entries {
+        let file = e.ok()?.file_name();
+        // Git's own names are ASCII: another one is nothing to remove.
+        let Some(file) = file.to_str() else { continue };
+        let name = file
+            .strip_suffix("~pid.lock")
+            .or_else(|| file.strip_suffix(".lock"));
+        if let Some(name) = name.filter(|n| n.ends_with(".ref")) {
+            names.insert(format!("reftable/{name}"));
+        }
+    }
+    Some(names)
 }
 
 /// The lock file of `name` and the one that says who took it.
@@ -609,6 +634,10 @@ fn recover_recreate(dir: &Path) -> Result<(), HostError> {
     }
     Ok(())
 }
+
+/// Most bytes read from a listing of the mirror's own refs **[T]**: ten
+/// million refs of a hundred bytes.
+const MAX_REFS_BYTES: u64 = 1 << 30;
 
 /// R77: a failed local git command (`update-ref`, `for-each-ref`, `init`,
 /// `refs migrate`) as a fixed, classified detail: its stderr names refs
@@ -1034,6 +1063,7 @@ impl HardenedFetcher {
         let mut fetch_options = options.clone();
         fetch_options.extra_config.insert(0, LOCKS_NAME_GIT.into());
         let locks = absent_locks(&m.dir, refs);
+        let tables_before = table_locks(&m.dir);
         #[cfg(test)]
         for (name, text) in &self.faults.locks_of_others {
             std::fs::create_dir_all(m.dir.join(name).parent().unwrap()).unwrap();
@@ -1056,7 +1086,8 @@ impl HardenedFetcher {
                 if let (Some(text), Some(log)) = (ended.slow(), &self.cfg.on_slow_end) {
                     (log.0)(&m.dir, "fetch", &text);
                 }
-                // A fetch we killed at its refs left its ref locks: removed
+                // A fetch we killed at its refs left its ref locks, and one
+                // killed after them those of the tables it compacted: removed
                 // at once, while the lease is held, or the next run would
                 // take them for a live writer's. A git that exits by itself
                 // removes its own.
@@ -1064,6 +1095,10 @@ impl HardenedFetcher {
                     && let Some(_lease) = self.held_lease(&m.dir)
                 {
                     remove_locks(&m.dir, &locks, ended.pid);
+                    if let (Some(before), Some(now)) = (tables_before, table_locks(&m.dir)) {
+                        let new: Vec<_> = now.difference(&before).cloned().collect();
+                        remove_locks(&m.dir, &new, ended.pid);
+                    }
                 }
                 (Ok(outcome), ended.how)
             }
@@ -1186,14 +1221,29 @@ impl HardenedFetcher {
         stdin: Option<&[u8]>,
     ) -> Result<Vec<u8>, HostError> {
         let mut cmd = self.cfg.git.git_in(&m.dir);
-        cmd.args(args)
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(args);
+        if matches!(args.first(), Some(&("for-each-ref" | "rev-parse"))) {
+            // A read of the repository's own objects (a tag can be any
+            // size) is bounded. The writes below are not: stopping a ref
+            // update half way is worse than waiting for it.
+            let out = child::output(&mut cmd, None, ChildLimits::INDEX, MAX_REFS_BYTES)
+                .map_err(|e| io("git", e))?;
+            if !out.status.success() {
+                return Err(git_local_failure(
+                    &format!("git {}", args[0]),
+                    out.status,
+                    &out.stderr,
+                ));
+            }
+            return Ok(out.stdout);
+        }
+        cmd.stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| io("spawn git", e))?;
         if let Some(b) = stdin {
             let mut si = child.stdin.take().expect("piped");

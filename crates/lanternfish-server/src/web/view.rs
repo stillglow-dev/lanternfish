@@ -731,6 +731,9 @@ pub struct MatchRow {
     pub ref_name: String,
     /// Path.
     pub path: String,
+    /// `path` was cut.
+    #[serde(default)]
+    pub path_cut: bool,
     /// Pinned commit.
     pub indexed_commit: String,
     /// Matching lines in the file.
@@ -808,6 +811,14 @@ pub struct NavOut {
     pub cursor: Option<String>,
 }
 
+/// Say after a shown path that it is cut. Such a path names no file, or
+/// another one: a page never links it.
+pub(crate) fn path_cut_note(h: &mut Html, cut: bool) {
+    if cut {
+        h.raw(" <span class=\"meta\">(path cut)</span>");
+    }
+}
+
 /// One nav row.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -819,6 +830,9 @@ pub struct NavRowV {
     pub ref_name: String,
     /// Path.
     pub path: String,
+    /// `path` was cut.
+    #[serde(default)]
+    pub path_cut: bool,
     /// 1-based line.
     pub line: u64,
     /// Byte offset of the occurrence in the raw line.
@@ -963,6 +977,9 @@ pub struct FileRow {
     pub ref_name: String,
     /// Path.
     pub path: String,
+    /// `path` was cut.
+    #[serde(default)]
+    pub path_cut: bool,
     /// Pinned commit.
     pub indexed_commit: String,
     /// Matching lines.
@@ -1068,6 +1085,9 @@ pub struct RefsOut {
 pub struct TreeRow {
     /// Path from the repo root.
     pub path: String,
+    /// `path` was cut.
+    #[serde(default)]
+    pub path_cut: bool,
     /// `file`, `dir`, `symlink`, `submodule` or `other`.
     pub kind: String,
     /// Blob size (files and symlinks).
@@ -1150,6 +1170,9 @@ pub struct GlobRowV {
     pub ref_name: String,
     /// Path.
     pub path: String,
+    /// `path` was cut.
+    #[serde(default)]
+    pub path_cut: bool,
     /// The ref's pinned commit.
     pub indexed_commit: String,
     /// `file`, `symlink`, `submodule` or `other`.
@@ -1441,6 +1464,9 @@ pub struct BlameRowV {
     /// The path in that commit, when it differs.
     #[serde(default)]
     pub orig_path: Option<String>,
+    /// `orig_path` was cut.
+    #[serde(default)]
+    pub orig_path_cut: bool,
     /// `orig_path` is not the path's own bytes.
     #[serde(default)]
     pub orig_path_lossy: bool,
@@ -1462,6 +1488,9 @@ pub struct PreviousV {
     pub commit: String,
     /// The path there.
     pub path: String,
+    /// `path` was cut.
+    #[serde(default)]
+    pub path_cut: bool,
     /// `path` is not the path's own bytes.
     #[serde(default)]
     pub path_lossy: bool,
@@ -2104,8 +2133,8 @@ pub fn person_message(code: &str) -> &'static str {
         "cancelled" => "The request was cancelled.",
         "not_ready" => "The server is not ready yet. Try again shortly.",
         "overloaded" => {
-            "You already have as many requests running as you may at once. Try again when one \
-             has finished."
+            "You already have as many requests running as you may at once, or the server has no \
+             room for another large answer now. Try again when one has finished."
         }
         _ => "The request could not be answered.",
     }

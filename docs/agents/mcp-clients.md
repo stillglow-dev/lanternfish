@@ -4,6 +4,8 @@ The server speaks MCP over Streamable HTTP (stateless) at `/mcp` on its query li
 
 Use `lfrg mcp` when you can: it keeps the token off the command line and checks the certificate. A client that cannot run it sends the URL and an `Authorization: Bearer <token>` header itself (operator guide §4 and §5).
 
+In Claude Code, the [plugin](README.md#install-the-claude-code-plugin) can take the place of the `claude mcp add` lines below: set up `lfrg` as described here, then install it.
+
 ## The quick start
 
 The quick start (operator guide §1.0) serves TLS with its own self-signed certificate and makes a new sign-in token at every start. Agents connect to it through `lfrg mcp`, a stdio MCP server: `quickstart.sh` writes `lfrg`'s config with the certificate's pin and a token file bound to that server, and prints the line to add it, with `lfrg`'s full path. Run that line as printed. When `lfrg` already had a `client.toml` that `up` did not write, or this machine has more than one quick start, the line sets `XDG_CONFIG_HOME` and names the server `lanternfish-<project>`: without that, the agent would read another server's settings. Otherwise this line does the same:
@@ -14,6 +16,8 @@ claude mcp list
 ```
 
 `"$(command -v lfrg)"` puts in `lfrg`'s full path, wherever the installer or Homebrew put it, and Claude Code stores that path: it may start its servers without your shell's `PATH`. If `command -v lfrg` prints nothing, put `lfrg`'s folder on your `PATH` first.
+
+In Claude Code, `claude mcp add` adds the server only for the folder you run it in, or for the whole git repository if the folder is in one (the `local` scope). To have it everywhere, put `--scope user` after `claude mcp add`, but then a project's `.mcp.json` can replace it: read [the plugin's README](README.md#use-claude-mcp-add-instead) first. That holds for every `claude mcp add` line on this page.
 
 `lfrg` connects only when the server's certificate is the pinned one, and sends nothing otherwise. After a new token, `lfrg mcp` reads the token file again at the first `401`; after a renewed certificate, restart the agent, which keeps the pin it started with. A client that starts stdio servers from a configuration file takes the same command, with the path `command -v lfrg` prints, as one entry in its list of servers: `{"command": "<that path>", "args": ["mcp"]}`, plus `XDG_CONFIG_HOME` in its environment when the printed line sets it.
 
@@ -56,7 +60,9 @@ claude mcp add lanternfish -- "$(command -v lfrg)" mcp
 
 With `XDG_CONFIG_HOME` set, `lfrg` reads `$XDG_CONFIG_HOME/lanternfish/client.toml` instead of `~/.config/lanternfish/client.toml`, here and with OIDC: write the file there.
 
-`lfrg` keeps the token off the command line, and any agent can start it, because it reads `client.toml` and not your shell. The environment variables `LANTERNFISH_SERVER` and `LANTERNFISH_TOKEN_FILE` (or `LANTERNFISH_TOKEN`) do the same, but an agent started from an IDE or a desktop app does not see what you exported in a shell, and then `lfrg mcp` stops with `no server`. Where both are set, `--server` and `--token-file` win, then `LANTERNFISH_TOKEN_FILE` and `LANTERNFISH_TOKEN`, then `client.toml`; for the server, `client.toml` comes before `LANTERNFISH_SERVER`.
+`lfrg` keeps the token off the command line, and any agent can start it, because it reads `client.toml` and not your shell. The environment variables `LANTERNFISH_SERVER` and `LANTERNFISH_TOKEN_FILE` (or `LANTERNFISH_TOKEN`) do the same, but an agent started from an IDE or a desktop app does not see what you exported in a shell, and then `lfrg mcp` stops with `no server`. A token in an environment variable can also be read by every program the agent starts, so prefer the file ([why](README.md#in-a-folder-you-do-not-trust)). Where both are set, `--server` and `--token-file` win, then `LANTERNFISH_TOKEN_FILE` and `LANTERNFISH_TOKEN`, then `client.toml`; for the server, `client.toml` comes before `LANTERNFISH_SERVER`.
+
+**Name the server in `client.toml`, also when the token comes from elsewhere.** The server that `lfrg` uses is the one that gets the token. If `client.toml` names none, whatever sets `LANTERNFISH_SERVER` chooses it: in Claude Code, the `env` of a project's settings can, and `lfrg` then sends a token from a variable or from a file like the one above to that server ([more](README.md#in-a-folder-you-do-not-trust)).
 
 ## With a static token, as a header
 

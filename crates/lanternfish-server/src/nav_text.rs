@@ -9,6 +9,9 @@
 
 use serde_json::Value;
 
+use crate::meta::Lines;
+use crate::meta::starts::*;
+
 /// Largest concise text (the deps tools' cap).
 pub const MAX_CONCISE_BYTES: usize = crate::deps::MAX_CONCISE_BYTES;
 
@@ -40,7 +43,7 @@ fn counts(v: &Value) -> String {
 pub fn concise(tool: &str, r: &Value) -> String {
     let _ = tool;
     let c = &r["counts"];
-    let mut out = Vec::new();
+    let mut out = Lines::default();
     let roles = counts(&c["by_role"]);
     out.push(format!(
         "{} occurrences of {} ({}; nav {}){}",
@@ -61,7 +64,7 @@ pub fn concise(tool: &str, r: &Value) -> String {
     let cov = &r["coverage"];
     let search = counts(&cov["files_search"]);
     out.push(format!(
-        "files: {} ({} syntactic{})",
+        "{AT_FILES}{} ({} syntactic{})",
         n(cov, "files"),
         n(cov, "files_syntactic"),
         if search.is_empty() {
@@ -73,7 +76,7 @@ pub fn concise(tool: &str, r: &Value) -> String {
     if let Some(notes) = r.get("scope_notes") {
         let t = counts(notes);
         if !t.is_empty() {
-            out.push(format!("dependency edges not searched: {t}"));
+            out.push(format!("{AT_EDGES}{t}"));
         }
     }
     let rows = r["results"].as_array().map_or(&[][..], Vec::as_slice);
@@ -83,8 +86,8 @@ pub fn concise(tool: &str, r: &Value) -> String {
             (None, Some(x)) => format!(" ({})", x.as_str().unwrap_or("")),
             _ => String::new(),
         };
-        out.push(format!(
-            "{}@{}:{}:{}:{} [{} {}{label}] {}{}{}",
+        let head = format!(
+            "{}@{}:{}:{}:{} [{} {}{label}] ",
             s(row, "repo"),
             short_ref(s(row, "ref")),
             s(row, "path"),
@@ -92,6 +95,9 @@ pub fn concise(tool: &str, r: &Value) -> String {
             n(row, "col_start") + 1,
             s(row, "tier"),
             s(row, "role"),
+        );
+        let content = format!(
+            "{}{}{}",
             s(row, "line_text"),
             if row.get("line_cut").and_then(Value::as_bool) == Some(true) {
                 " …"
@@ -103,7 +109,8 @@ pub fn concise(tool: &str, r: &Value) -> String {
             } else {
                 ""
             }
-        ));
+        );
+        out.quote(&head, &content);
     }
     // Rows on earlier pages (a page reached with a cursor, D47 item 3).
     let before = c.get("before").and_then(Value::as_u64);
@@ -111,7 +118,7 @@ pub fn concise(tool: &str, r: &Value) -> String {
         out.insert(
             2,
             format!(
-                "page: rows {}-{} of {}",
+                "{AT_PAGE}rows {}-{} of {}",
                 b + u64::from(!rows.is_empty()),
                 b + rows.len() as u64,
                 n(c, "selected")
@@ -125,19 +132,22 @@ pub fn concise(tool: &str, r: &Value) -> String {
         } else {
             "raise limit, filter roles, or narrow the scope"
         };
-        out.push(format!("… {} more rows ({how})", n(c, "selected") - shown));
+        out.push(format!(
+            "{AT_CUT}{} more rows ({how})",
+            n(c, "selected") - shown
+        ));
     }
     if n(c, "rows") == 0 {
-        out.push("(no results)".into());
+        out.push(AT_NO_RESULTS.into());
     }
-    out.join("\n")
+    out.join()
 }
 
 /// The concise text of `lf_nav_outline`'s `results`: a header naming the
 /// file, its grammar and status and the exact counts, then one
 /// `line:col kind name` line per listed definition (D47 item 1).
 pub fn outline(r: &Value) -> String {
-    let mut out = Vec::new();
+    let mut out = Lines::default();
     let grammar = r.get("grammar").and_then(Value::as_str).unwrap_or("none");
     out.push(format!(
         "{}@{}:{} (grammar {grammar}; {}; nav {})",
@@ -183,7 +193,7 @@ pub fn outline(r: &Value) -> String {
             }
         ));
     }
-    out.join("\n")
+    out.join()
 }
 
 #[cfg(test)]
@@ -195,6 +205,33 @@ mod tests {
         json!({"repo": "r", "ref": "refs/heads/main", "path": "a.go", "line": i,
                "col_start": 4, "col_end": 7, "line_text": "x".repeat(400),
                "tier": "syntactic", "role": "code", "grammar": "go"})
+    }
+
+    #[test]
+    fn every_name_stays_on_its_line_and_content_is_unchanged() {
+        use crate::meta::line_tests::assert_one_line_each;
+        let odd = "a\r\u{2028}\u{202e}\tb";
+        let row = |label: &str| {
+            json!({"repo": "h/a", "ref": "refs/heads/main", "path": "p.go", "line": 2,
+                   "col_start": 0, "tier": "syntactic", "role": "code", "line_text": odd,
+                   label: "function"})
+        };
+        let r = json!({"symbol": "foo", "nav": "available", "counts": {"rows": 2, "selected": 2},
+                       "results": [row("kind"), row("reason")]});
+        assert_one_line_each("nav", &r, &["line_text"], |r| {
+            concise("lf_nav_references", r)
+        });
+        let t = concise("lf_nav_references", &r);
+        assert!(
+            t.contains(&format!(
+                "h/a@main:p.go:2:1 [syntactic code function] {odd}"
+            )),
+            "{t}"
+        );
+        let r = json!({"repo": "h/a", "ref": "refs/heads/main", "path": "p.go", "grammar": "go",
+                       "status": "parsed", "nav": "available", "total": 1,
+                       "symbols": [{"line": 1, "col_start": 0, "kind": "function", "name": "f"}]});
+        assert_one_line_each("outline", &r, &[], outline);
     }
 
     fn results(n_rows: u64) -> Value {

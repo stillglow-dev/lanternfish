@@ -1754,3 +1754,78 @@ fn sym_refusal_is_unchanged_on_every_arm_without_nav() {
         }
     }
 }
+
+/// Values of indexed files with a line break, or a character that reorders
+/// or hides text, stay on their row's line in every tool's text; the
+/// structured content holds them as they are.
+#[test]
+fn file_values_stay_on_their_line_in_every_tools_text() {
+    const ODD: &[(&str, &str, &[Branch])] = &[
+        (
+            "h/lib",
+            "main",
+            &[(
+                "main",
+                &[(
+                    "package.json",
+                    r#"{"name": "lib", "version": "1.5.0\nh/zz row\u202e"}"#,
+                )],
+            )],
+        ),
+        (
+            "h/app",
+            "main",
+            &[(
+                "main",
+                &[(
+                    "sub\u{2028}h/package.json",
+                    r#"{"name": "app", "version": "0.1.0",
+                        "dependencies": {"lib": "^1.2.0\nh/zz row\u001b[2K"}}"#,
+                )],
+            )],
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let m = make_corpus_of(&dir.path().join("mirrors"), ODD, &[]);
+    let side = Side {
+        snap: build_index(&m, &dir.path().join("idx")),
+        graph: build_graph(&m, &dir.path().join("odd.db")),
+    };
+    let c = core(&side, Arc::new(AllVisible::new(t0())), Arm::Full);
+    let p = Principal::user("alice");
+    let claims = json!({"claims": [
+        {"id": "a", "repo": "h/app", "kind": "depends_on",
+         "subject": {"coordinate": "npm:lib", "via": "direct"}},
+        {"id": "b", "repo": "h/lib", "kind": "publishes", "subject": {"coordinate": "npm:lib"}},
+    ]});
+    let calls = [
+        ("lf_deps_dependents", json!({"coordinate": "npm:lib"})),
+        ("lf_deps_dependencies", json!({"repo": "h/app"})),
+        ("lf_deps_publishes", json!({"repo": "h/lib"})),
+        ("lf_deps_resolve", json!({"coordinate": "npm:lib"})),
+        ("lf_deps_impact", json!({"repo": "h/lib"})),
+        ("lf_deps_build_facts", json!({"repo": "h/app"})),
+        (
+            "lf_deps_resolved_versions",
+            json!({"coordinate": "npm:lib"}),
+        ),
+        ("verify_claims", claims),
+    ];
+    let mut wrong = Vec::new();
+    for (tool, args) in calls {
+        let a = answer(&c, &p, tool, &args);
+        let text = a["text"].as_str().unwrap();
+        let raw = |s: &str| {
+            ['\u{202e}', '\u{2028}', '\u{1b}']
+                .iter()
+                .any(|c| s.contains(*c))
+                || s.lines().any(|l| l.trim_start().starts_with("h/zz"))
+        };
+        if a["ok"].is_null() || raw(text) || !text.contains("U+") {
+            wrong.push(format!("{tool}: {text}"));
+        }
+        // The structured content is not touched: no escape in it.
+        assert!(!a["ok"]["results"].to_string().contains("U+"), "{tool}");
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
