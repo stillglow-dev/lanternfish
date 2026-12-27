@@ -396,7 +396,14 @@ impl Reader<'_> {
             out.push(like(")", Kind::Punct));
             out
         };
-        let too_many = cases.len() > MAX_CONDS;
+        if cases.len() > MAX_CONDS {
+            // What each of them is for is not worked out.
+            self.cap(i);
+            let cases = cases.into_iter().filter(|(from, to, _)| from < to);
+            let open = cases.map(|(from, to, _)| (from, (vec![Cond::Open], to)));
+            self.branches.others.extend(open);
+            return;
+        }
         // What none of the others asks for.
         let mut rest = vec![like("!", Kind::Punct)];
         let all: Vec<&Vec<Tok>> = cases.iter().filter_map(|(_, _, of)| of.as_ref()).collect();
@@ -423,7 +430,7 @@ impl Reader<'_> {
                 let again = open || own.iter().any(|text| texts.contains(text));
                 texts.extend(own);
                 let mut out = asked.clone();
-                if !before.is_empty() && again && !too_many {
+                if !before.is_empty() && again {
                     out = brackets(&asked);
                     out.extend([like("&", Kind::Punct), like("&", Kind::Punct)]);
                     out.push(like("!", Kind::Punct));
@@ -433,11 +440,7 @@ impl Reader<'_> {
                 out
             });
             fall.push(asked.unwrap_or_else(|| rest.clone()));
-            let cond = if too_many {
-                Cond::Open
-            } else {
-                Cond::Is(Rc::new(fall.join(&or[..])), true)
-            };
+            let cond = Cond::Is(Rc::new(fall.join(&or[..])), true);
             if from < to {
                 found.push((from, vec![cond], to));
             }
@@ -1043,6 +1046,7 @@ impl Reader<'_> {
         for guard in self.guards().chain(&head) {
             for (_, pred) in guard.of.iter().filter(|(of, _)| *of == turn) {
                 if out.len() == MAX_ONLY {
+                    self.cap(self.at.get());
                     return vec![Pred::Unknown];
                 }
                 if !out.contains(pred) {
@@ -1212,6 +1216,12 @@ impl Reader<'_> {
         self.push_mark(mark, self.open.len());
     }
 
+    /// Keep that more is said at the token `i` than is followed.
+    pub(super) fn cap(&self, i: usize) {
+        let line = self.tok(i).map_or(0, |t| t.line);
+        self.capped.set(self.capped.get().or(Some(line)));
+    }
+
     /// The marks of the block `level`, counted from 1; 0 is the script.
     fn marks_of(&mut self, level: usize) -> &mut Vec<Mark> {
         match level.checked_sub(1).and_then(|k| self.open.get_mut(k)) {
@@ -1233,8 +1243,11 @@ impl Reader<'_> {
         {
             let more = marks.remove(second);
             marks[first].from = marks[first].from.max(more.from);
-            marks[first].guard.add(more.guard);
+            if !marks[first].guard.add(more.guard) {
+                self.cap(self.at.get());
+            }
         }
+        let marks = self.marks_of(level);
         if marks.len() < MAX_MARKS {
             marks.push(mark);
             return;
@@ -1246,6 +1259,7 @@ impl Reader<'_> {
             guard.add(one.guard);
         }
         guard.forget();
+        self.cap(self.at.get());
         self.marks_of(level).push(Mark {
             from: 0,
             until,
@@ -1301,7 +1315,9 @@ impl Reader<'_> {
         for block in self.open.get(level..).unwrap_or_default() {
             always = false;
             match &block.guard {
-                Some(guard) => left.add(guard.clone()),
+                Some(guard) => {
+                    left.add(guard.clone());
+                }
                 // A loop or a closure, which can be run or not.
                 None => left.more = true,
             }
@@ -1371,8 +1387,8 @@ impl Reader<'_> {
 }
 
 impl Guard {
-    /// Hold to what `more` says too.
-    fn add(&mut self, more: Guard) {
+    /// Hold to what `more` says too. Whether all of it is kept.
+    fn add(&mut self, more: Guard) -> bool {
         for one in more.of {
             if !self.of.contains(&one) {
                 self.of.push(one);
@@ -1384,9 +1400,11 @@ impl Guard {
             }
         }
         self.more |= more.more;
-        if self.of.len() + self.given.len() > MAX_ONLY {
+        let whole = self.of.len() + self.given.len() <= MAX_ONLY;
+        if !whole {
             self.forget();
         }
+        whole
     }
 
     /// Keep only that something decides.

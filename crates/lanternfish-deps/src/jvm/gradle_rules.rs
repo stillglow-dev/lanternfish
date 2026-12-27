@@ -14,11 +14,11 @@ use super::gradle_scripts::{Extends, chain_start};
 use crate::model::Scope;
 use crate::version::{Together, WAYS, is_strict_range};
 
-/// A block that is open, or a pair of brackets.
+/// A block that is open, or a pair of brackets, `(` or `[`.
 #[derive(Clone, Copy)]
 struct Open {
-    /// Not a block: `(` or `[`.
-    bracket: bool,
+    /// Where among the open ones the innermost block is.
+    block: usize,
     /// It may not run.
     branch: bool,
     /// From where on something in it may already have left it.
@@ -43,7 +43,7 @@ pub(crate) fn conditions(toks: &[Tok], m: &[usize], kotlin: bool) -> Vec<bool> {
     let mut reader = Reader::new(toks, m, kotlin);
     let mut out = vec![false; toks.len()];
     let script = Open {
-        bracket: false,
+        block: 0,
         branch: false,
         left: usize::MAX,
         statement: false,
@@ -68,6 +68,7 @@ pub(crate) fn conditions(toks: &[Tok], m: &[usize], kotlin: bool) -> Vec<bool> {
             let is_try = i.checked_sub(1).and_then(|k| toks.get(k));
             let tried = around.tried || is_try.is_some_and(|t| t.is_id("try"));
             open.push(Open {
+                block: open.len(),
                 branch: sometimes || !once || own,
                 statement: is_statement(toks, m, i),
                 tasks,
@@ -82,7 +83,6 @@ pub(crate) fn conditions(toks: &[Tok], m: &[usize], kotlin: bool) -> Vec<bool> {
         } else if t.is_p('(') || t.is_p('[') {
             brackets.push(Some(i));
             open.push(Open {
-                bracket: true,
                 branch: sometimes,
                 ..around
             });
@@ -103,7 +103,8 @@ pub(crate) fn conditions(toks: &[Tok], m: &[usize], kotlin: bool) -> Vec<bool> {
         } else if t.is_id("return") {
             // What is given back is still run. Only the first one of a block
             // counts.
-            let block = open.iter_mut().rev().find(|o| !o.bracket);
+            let block = open.last().map_or(0, |o| o.block);
+            let block = open.get_mut(block);
             let block = block.filter(|o| o.left == usize::MAX);
             let ends = |n: &Tok| n.line > t.line || n.is_p(';') || n.is_p('}');
             let alone = toks.get(i + 1).is_none_or(ends);
@@ -116,7 +117,8 @@ pub(crate) fn conditions(toks: &[Tok], m: &[usize], kotlin: bool) -> Vec<bool> {
                 block.left = end;
             }
         } else if t.is_id("throw") && i >= until {
-            if let Some(block) = open.iter_mut().rev().find(|o| !o.bracket) {
+            let block = open.last().map_or(0, |o| o.block);
+            if let Some(block) = open.get_mut(block) {
                 block.thrown = block.thrown.min(logical_end(toks, m, i + 1, false));
             }
         } else if t.is_id("assert") {
@@ -148,9 +150,7 @@ pub(crate) fn conditions(toks: &[Tok], m: &[usize], kotlin: bool) -> Vec<bool> {
         if let Some(o) = out.get_mut(i) {
             let around = open.last().copied().unwrap_or(script);
             let left = open
-                .iter()
-                .rev()
-                .find(|o| !o.bracket)
+                .get(around.block)
                 .map_or(usize::MAX, |o| o.left.min(o.thrown));
             *o = i < until || by_operator || around.branch || i >= left || i < around.guarded;
         }

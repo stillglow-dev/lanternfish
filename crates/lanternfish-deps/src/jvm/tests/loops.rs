@@ -846,3 +846,173 @@ fn what_a_project_is_asked_to_have_is_looked_for() {
     let without = own.replace("jvm()", "js()");
     assert_eq!(rows(kotlin, &without, true), ["a/build.gradle.kts?", b]);
 }
+
+/// The time grows with the length of what is read, and not faster.
+#[test]
+fn what_is_long_is_read_in_time() {
+    let dep = "dependencies { api 'g:c:1' }";
+    let names = |n: usize| {
+        (0..n)
+            .map(|i| format!("'n{i}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let lines = |n: usize, line: &str| {
+        (0..n)
+            .map(|i| line.replace('#', &i.to_string()))
+            .collect::<String>()
+    };
+    type Of<'t> = &'t dyn Fn(usize) -> (String, String);
+    let plain = "include 'a'\n".to_string();
+    let cases: [(&str, usize, Of<'_>); 9] = [
+        ("if", 16_000, &|n| {
+            (
+                plain.clone(),
+                format!("subprojects {{ {}{dep} }}", "if (name != 'x') ".repeat(n)),
+            )
+        }),
+        ("closures", 16_000, &|n| {
+            (
+                plain.clone(),
+                format!("{}{dep}{}", "x { ".repeat(n), " }".repeat(n)),
+            )
+        }),
+        ("brackets", 16_000, &|n| {
+            (
+                plain.clone(),
+                format!("{}1{}\n{dep}", "x(".repeat(n), ")".repeat(n)),
+            )
+        }),
+        ("contains", 6_400, &|n| {
+            (
+                format!(
+                    "def l = [{}]\nl.each {{ if (l.contains(it)) include it }}\n",
+                    names(n)
+                ),
+                dep.into(),
+            )
+        }),
+        ("in", 6_400, &|n| {
+            (
+                format!(
+                    "def l = [{}]\n(l - l).each {{ include it }}\nfor (m in l) if (m in l) include m\n",
+                    names(n)
+                ),
+                dep.into(),
+            )
+        }),
+        ("put", 6_400, &|n| {
+            (
+                format!(
+                    "def m = [:]\n{}m.each {{ k, v -> include k }}\n",
+                    lines(n, "m.put('n#', 'x')\n")
+                ),
+                dep.into(),
+            )
+        }),
+        ("switch", 1_600, &|n| {
+            (
+                plain.clone(),
+                format!(
+                    "subprojects {{ switch (name) {{\n{}default: {dep} }} }}",
+                    lines(n, "case 'n#': if (x) break\n")
+                ),
+            )
+        }),
+        ("cases", 1_600, &|n| {
+            (
+                plain.clone(),
+                format!(
+                    "subprojects {{ switch (name) {{\n{}default: {dep} }} }}",
+                    lines(n, "case 'n#': a()\n")
+                ),
+            )
+        }),
+        ("returns", 8_000, &|n| {
+            (
+                plain.clone(),
+                format!(
+                    "subprojects {{\n{}{dep} }}",
+                    lines(n, "if (name == 'n#') return\n")
+                ),
+            )
+        }),
+    ];
+    let mut bad = Vec::new();
+    for (name, n, of) in cases {
+        let time = |n: usize| {
+            let (settings, root) = of(n);
+            let files = [
+                ("settings.gradle", settings.as_str()),
+                ("build.gradle", root.as_str()),
+                ("a/build.gradle", ""),
+            ];
+            let all = (0..3).map(|_| super::timed(&files).1);
+            all.min().unwrap_or_default().as_secs_f64()
+        };
+        let (half, whole) = (time(n / 4), time(n));
+        // Four times as long, with room for a machine that does more; a square
+        // would be sixteen.
+        if whole > 9.0 * half + 0.05 {
+            bad.push(format!(
+                "{name}: {half:.3} s, and four times as long {whole:.3} s"
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Where more is said than is followed, that is told and leaves the row open.
+#[test]
+fn what_is_too_long_is_told_and_open() {
+    let dep = "dependencies { api 'g:c:1' }";
+    let returns = |n: usize| {
+        (0..n)
+            .map(|i| format!("if (name == 'n{i}') return\n"))
+            .collect::<String>()
+    };
+    let cases = |n: usize| {
+        (0..n)
+            .map(|i| format!("case 'n{i}': x(); break\n"))
+            .collect::<String>()
+    };
+    let inner = |n: usize| "if (name != 'x') ".repeat(n);
+    for (root, told) in [
+        (format!("subprojects {{\n{}{dep} }}", returns(60)), false),
+        (format!("subprojects {{\n{}{dep} }}", returns(70)), true),
+        (
+            format!(
+                "subprojects {{ switch (name) {{\n{}default: {dep} }} }}",
+                cases(30)
+            ),
+            false,
+        ),
+        (
+            format!(
+                "subprojects {{ switch (name) {{\n{}default: {dep} }} }}",
+                cases(40)
+            ),
+            true,
+        ),
+        (format!("subprojects {{ {}{dep} }}", inner(60)), false),
+        (format!("subprojects {{ {}{dep} }}", inner(200)), true),
+    ] {
+        let files = [
+            ("settings.gradle", "include 'a'\n"),
+            ("build.gradle", root.as_str()),
+            ("a/build.gradle", ""),
+        ];
+        let start = &root[..80];
+        let row = if told {
+            "a/build.gradle?"
+        } else {
+            "a/build.gradle"
+        };
+        assert_eq!(rows_of_c(&files), [row], "{start}");
+        let is = run(&files)
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("than are followed"));
+        assert_eq!(is, told, "{start}");
+    }
+}

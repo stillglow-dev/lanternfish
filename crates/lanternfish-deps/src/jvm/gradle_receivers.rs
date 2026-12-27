@@ -328,6 +328,27 @@ const RULES: &[&str] = &[
 ];
 
 impl Meaning {
+    /// A block of something that is not known, and may not be run.
+    fn unread(at: usize) -> Meaning {
+        Meaning {
+            open: at,
+            name: String::new(),
+            names: Names::Of(Thing::Unknown),
+            it: Some(Thing::Unknown),
+            named: Vec::new(),
+            closure: true,
+            function: false,
+            class: false,
+            once: false,
+            rule: false,
+            turn: false,
+            nameless: false,
+            guard: None,
+            marks: Vec::new(),
+            on: None,
+        }
+    }
+
     fn receiver(&self) -> Option<&Thing> {
         match &self.names {
             Names::Around => None,
@@ -335,6 +356,9 @@ impl Meaning {
         }
     }
 }
+
+/// Most blocks in one another whose meaning is read.
+const MAX_OPEN: usize = 256;
 
 /// Longest chain that is read, in tokens, and how deep one goes into another.
 const MAX_CHAIN: usize = 256;
@@ -769,6 +793,8 @@ pub(super) struct Reader<'t> {
     within: Cell<Option<usize>>,
     /// Conditions are read too.
     pub(super) decides: bool,
+    /// Where more is said than is followed, by the first line.
+    pub(super) capped: Cell<Option<u32>>,
     /// Functions and values of the script that are run on a project:
     /// `fun Project.f()`.
     of_projects: HashSet<&'t str>,
@@ -892,6 +918,7 @@ impl<'t> Reader<'t> {
             branches: Branches::default(),
             within: Cell::new(None),
             decides: false,
+            capped: Cell::new(None),
             of_projects: if kotlin {
                 of_projects(toks)
             } else {
@@ -942,6 +969,12 @@ impl<'t> Reader<'t> {
     /// bracket before it is at `bracket`.
     pub(super) fn enter(&mut self, i: usize, bracket: Option<usize>) {
         self.at.set(i);
+        if self.open.len() >= MAX_OPEN {
+            // It is one of something that is not known.
+            self.cap(i);
+            self.open.push(Meaning::unread(i));
+            return;
+        }
         let guard = if self.decides { self.guard_at(i) } else { None };
         let mut found = self.meaning(i, bracket);
         found.guard = guard;

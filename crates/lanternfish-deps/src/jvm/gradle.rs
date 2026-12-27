@@ -1325,6 +1325,10 @@ impl Scanner<'_> {
             }
             i += 1;
         }
+        if let Some(line) = self.reader.capped.get() {
+            const NOTE: &str = "more conditions in one another or in one block than are followed; for which projects what they decide on is counts as not known";
+            self.f.notes.push((line, NOTE.into()));
+        }
         let f = &self.f;
         let deps = f.deps.iter().chain(&f.constraints).map(|d| &d.spread);
         let mut spreads = (deps.chain(f.strategies.iter().map(|s| &s.spread)))

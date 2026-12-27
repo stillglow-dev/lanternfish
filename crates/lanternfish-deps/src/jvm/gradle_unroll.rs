@@ -330,6 +330,90 @@ impl Value {
     }
 }
 
+/// The elements of a list or a map, and where each text is among them once one
+/// is asked for.
+#[derive(Debug, Clone)]
+struct Row<T> {
+    all: Vec<T>,
+    places: std::cell::OnceCell<Places>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Places {
+    /// The first place of each text.
+    of: HashMap<String, usize>,
+    /// Something in it is no plain text.
+    others: bool,
+}
+
+impl Places {
+    fn add(&mut self, text: Option<&str>, at: usize) {
+        match text {
+            Some(text) => {
+                self.of.entry(text.to_string()).or_insert(at);
+            }
+            None => self.others = true,
+        }
+    }
+}
+
+/// What can be looked for by a text.
+trait Keyed {
+    /// `None`: it is not known, or is equal to no other text.
+    fn key(&self) -> Option<&str>;
+}
+
+impl Keyed for Value {
+    fn key(&self) -> Option<&str> {
+        literal(self).filter(|_| !is_soft(self))
+    }
+}
+
+impl Keyed for (Value, Value) {
+    fn key(&self) -> Option<&str> {
+        self.0.key()
+    }
+}
+
+impl<T: Keyed> Row<T> {
+    fn new(all: Vec<T>) -> Row<T> {
+        Row {
+            all,
+            places: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn places(&self) -> &Places {
+        self.places.get_or_init(|| {
+            let mut out = Places::default();
+            for (at, one) in self.all.iter().enumerate() {
+                out.add(one.key(), at);
+            }
+            out
+        })
+    }
+
+    /// The first one with this text.
+    fn place(&self, text: &str) -> Option<usize> {
+        self.places().of.get(text).copied()
+    }
+
+    fn push(&mut self, one: T) {
+        if let Some(places) = self.places.get_mut() {
+            places.add(one.key(), self.all.len());
+        }
+        self.all.push(one);
+    }
+}
+
+impl<T> std::ops::Deref for Row<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Vec<T> {
+        &self.all
+    }
+}
+
 /// A closure or a function, and where it stands.
 #[derive(Debug, Clone)]
 struct Closure {
@@ -435,8 +519,8 @@ pub(super) struct Run<'r, 'w> {
     at: Rc<Place>,
     scopes: Vec<Scope>,
     scope: usize,
-    lists: Vec<Option<Vec<Value>>>,
-    maps: Vec<Option<Vec<(Value, Value)>>>,
+    lists: Vec<Option<Row<Value>>>,
+    maps: Vec<Option<Row<(Value, Value)>>>,
     /// Where each of them is made.
     lists_born: Vec<usize>,
     maps_born: Vec<usize>,
@@ -457,6 +541,8 @@ pub(super) struct Run<'r, 'w> {
     /// What functions give back that are being run.
     given: Vec<Vec<Value>>,
     passes: usize,
+    /// How many elements were compared one by one since the last step.
+    compared: std::cell::Cell<usize>,
     /// How many closures are made that can hold a scope.
     kept: usize,
     steps: usize,
@@ -509,6 +595,7 @@ pub(super) fn run(script: &Layout, world: &mut World<'_>, scripts: &Scripts<'_>)
         late: Vec::new(),
         called: Vec::new(),
         given: Vec::new(),
+        compared: std::cell::Cell::new(0),
         kept: 0,
         steps: MAX_STEPS,
         passes: MAX_AGAIN,
@@ -554,7 +641,9 @@ impl Run<'_, '_> {
     }
 
     fn step(&mut self) -> Done<()> {
-        self.steps = self.steps.checked_sub(1).ok_or(Stop)?;
+        // Some are as good as a step.
+        let more = self.compared.take() / 64;
+        self.steps = self.steps.checked_sub(1 + more).ok_or(Stop)?;
         if self.world.is_lost() {
             return Err(Stop);
         }
@@ -634,7 +723,7 @@ impl Run<'_, '_> {
                     self.changed.lists = self.changed.lists.min(*list);
                 }
                 of.into_iter()
-                    .flatten()
+                    .flat_map(|of| of.all)
                     .try_for_each(|v| self.hand_over(&v))
             }
             Value::Map(map) => {
@@ -643,7 +732,7 @@ impl Run<'_, '_> {
                 if of.is_some() {
                     self.changed.maps = self.changed.maps.min(*map);
                 }
-                let of = of.into_iter().flatten();
+                let of = of.into_iter().flat_map(|of| of.all);
                 of.flat_map(|(k, v)| [k, v])
                     .try_for_each(|v| self.hand_over(&v))
             }
@@ -1220,7 +1309,10 @@ impl Run<'_, '_> {
     fn parts(&mut self, of: &Value, n: usize) -> Vec<Value> {
         let known: Vec<Value> = match of {
             Value::Entry(k, v) => vec![(**k).clone(), (**v).clone()],
-            Value::List(list) => self.lists.get(*list).cloned().flatten().unwrap_or_default(),
+            Value::List(list) => match self.lists.get(*list) {
+                Some(Some(all)) => all.iter().take(n).cloned().collect(),
+                _ => Vec::new(),
+            },
             _ => Vec::new(),
         };
         let mut out: Vec<Value> = known.into_iter().take(n).collect();
@@ -1342,11 +1434,11 @@ impl Run<'_, '_> {
         let mut out = Items::default();
         match of {
             Value::List(list) => {
-                let all = self.lists.get(*list)?.clone()?;
+                let all = self.lists.get(*list)?.as_ref()?.all.clone();
                 out.known = all.into_iter().map(sure).collect();
             }
             Value::Map(map) => {
-                let all = self.maps.get(*map)?.clone()?;
+                let all = self.maps.get(*map)?.as_ref()?.all.clone();
                 let entry = |(k, v)| Value::Entry(Box::new(k), Box::new(v));
                 out.known = all.into_iter().map(entry).map(sure).collect();
             }
@@ -1569,8 +1661,8 @@ impl Run<'_, '_> {
             self.hand_over(map)?;
             return self.hand_over(&value);
         };
-        let same = |k: &Value| literal(k) == literal(&key);
-        match of.iter_mut().find(|(k, _)| same(k)) {
+        let place = literal(&key).and_then(|key| of.place(key));
+        match place.and_then(|at| of.all.get_mut(at)) {
             Some((_, old)) => *old = value,
             None => of.push((key, value)),
         }
@@ -1769,7 +1861,7 @@ impl Run<'_, '_> {
 
     fn list(&mut self, all: Vec<Value>) -> Value {
         let known = all.len() <= MAX_LIST;
-        self.lists.push(known.then_some(all));
+        self.lists.push(known.then(|| Row::new(all)));
         self.lists_born.push(self.world.region);
         Value::List(self.lists.len() - 1)
     }
@@ -1792,7 +1884,7 @@ impl Run<'_, '_> {
                 }
             }
         }
-        self.maps.push(known.then_some(out));
+        self.maps.push(known.then(|| Row::new(out)));
         self.maps_born.push(self.world.region);
         Value::Map(self.maps.len() - 1)
     }
@@ -1966,6 +2058,11 @@ impl Run<'_, '_> {
         match all {
             Value::List(list) => {
                 let all = self.lists.get(*list)?.as_ref()?;
+                if let Some(text) = one.key().filter(|_| !all.places().others) {
+                    return Some(all.place(text).is_some());
+                }
+                // What is not a text is compared with each of them.
+                self.compared.set(self.compared.get() + all.len());
                 if all.iter().any(is_soft) {
                     return None;
                 }
@@ -1982,7 +2079,7 @@ impl Run<'_, '_> {
             Value::Map(map) => {
                 let all = self.maps.get(*map)?.as_ref()?;
                 let one = literal(one)?;
-                Some(all.iter().any(|(k, _)| literal(k) == Some(one)))
+                Some(all.place(one).is_some())
             }
             _ => None,
         }
@@ -2125,7 +2222,7 @@ impl Run<'_, '_> {
         if had.is_some() {
             self.changed.lists = self.changed.lists.min(*at);
         }
-        let mut all = had.into_iter().flatten().chain([value]);
+        let mut all = had.into_iter().flat_map(|of| of.all).chain([value]);
         if all.any(|value| is_a_project(&value)) {
             if self.holds.insert(*at) {
                 self.changed.lists = self.changed.lists.min(*at);
@@ -2437,7 +2534,7 @@ impl Run<'_, '_> {
                 // The value that has this key.
                 name => match self.maps.get(*map).and_then(Option::as_ref) {
                     Some(of) => {
-                        let of = of.iter().find(|(k, _)| literal(k) == Some(name));
+                        let of = of.place(name).and_then(|at| of.get(at));
                         Some(of.map_or(Value::Null, |(_, v)| v.clone()))
                     }
                     None => None,
@@ -2516,7 +2613,7 @@ impl Run<'_, '_> {
                 let all = self.maps.get(*map).and_then(Option::as_ref);
                 let of = all.zip(literal(at));
                 of.map(|(all, at)| {
-                    let of = all.iter().find(|(k, _)| literal(k) == Some(at));
+                    let of = all.place(at).and_then(|at| all.get(at));
                     of.map_or(Value::Null, |(_, v)| v.clone())
                 })
             }
@@ -3195,6 +3292,25 @@ impl Run<'_, '_> {
     /// What is read of a list, and what changes it.
     fn of_list(&mut self, on: &Value, name: &str, args: &[Value]) -> Done<Option<Value>> {
         let kotlin = self.kotlin();
+        // These do not go through it.
+        if let Value::List(at) = on
+            && let Some(Some(all)) = self.lists.get(*at)
+        {
+            let len = all.len();
+            match (name, args) {
+                ("contains", [one]) => return Ok(self.contains(on, one).map(Value::Flag)),
+                ("size", []) => return Ok(Some(Value::Number(len as i64))),
+                ("isEmpty", []) => return Ok(Some(Value::Flag(len == 0))),
+                ("get" | "getAt", [at @ Value::Number(_)]) => {
+                    return Ok(Some(self.element(on, at)));
+                }
+                ("add", [one]) => {
+                    self.push(on, one.clone())?;
+                    return Ok(Some(Value::Flag(true)));
+                }
+                _ => {}
+            }
+        }
         let Some(items) = self.items(on) else {
             // Of one that is not known.
             return self.of_unknown(on, name, args);
@@ -3239,17 +3355,10 @@ impl Run<'_, '_> {
             }
             ("reversed", []) if kotlin => Some(self.list(all.into_iter().rev().collect())),
             ("reverse", []) if !kotlin => Some(self.list(all.into_iter().rev().collect())),
-            ("size" | "count", []) => Some(Value::Number(all.len() as i64)),
-            ("isEmpty", []) => Some(Value::Flag(all.is_empty())),
+            ("count", []) => Some(Value::Number(all.len() as i64)),
             ("isNotEmpty", []) if kotlin => Some(Value::Flag(!all.is_empty())),
             ("first" | "firstOrNull", []) => all.first().cloned(),
             ("last" | "lastOrNull", []) => all.last().cloned(),
-            ("get" | "getAt", [at @ Value::Number(_)]) => Some(self.element(on, at)),
-            ("contains", [one]) => self.contains(on, one).map(Value::Flag),
-            ("add", [_]) => {
-                self.push(on, args[0].clone())?;
-                Some(Value::Flag(true))
-            }
             ("addAll", [more @ Value::List(_)]) if self.is_sure(on) => {
                 let Some(more) = self.items(more) else {
                     return Ok(None);
@@ -3280,7 +3389,7 @@ impl Run<'_, '_> {
         if let Value::List(at) = list
             && let Some(of) = self.lists.get_mut(*at)
         {
-            *of = Some(all);
+            *of = Some(Row::new(all));
         }
     }
 
@@ -3426,6 +3535,23 @@ impl Run<'_, '_> {
 
     fn of_map(&mut self, on: &Value, name: &str, args: &[Value]) -> Done<Option<Value>> {
         let kotlin = self.kotlin();
+        // These do not go through it.
+        if let Value::Map(at) = on
+            && let Some(Some(all)) = self.maps.get(*at)
+        {
+            let len = all.len();
+            match (name, args) {
+                ("size", []) => return Ok(Some(Value::Number(len as i64))),
+                ("isEmpty", []) => return Ok(Some(Value::Flag(len == 0))),
+                ("get" | "getValue", [at]) => return Ok(Some(self.element(on, at))),
+                ("containsKey", [one]) => return Ok(self.contains(on, one).map(Value::Flag)),
+                ("put", [at, value]) => {
+                    self.put(on, at.clone(), value.clone())?;
+                    return Ok(Some(self.new_unread()));
+                }
+                _ => {}
+            }
+        }
         let Some(items) = self.items(on) else {
             return self.of_unknown(on, name, args);
         };
@@ -3448,15 +3574,7 @@ impl Run<'_, '_> {
                 self.tie(on, &of);
                 Some(of)
             }
-            ("size", []) => Some(Value::Number(all.len() as i64)),
-            ("isEmpty", []) => Some(Value::Flag(all.is_empty())),
             ("isNotEmpty", []) if kotlin => Some(Value::Flag(!all.is_empty())),
-            ("get" | "getValue", [at]) => Some(self.element(on, at)),
-            ("containsKey", [one]) => self.contains(on, one).map(Value::Flag),
-            ("put", [at, value]) => {
-                self.put(on, at.clone(), value.clone())?;
-                Some(self.new_unread())
-            }
             _ => None,
         })
     }
