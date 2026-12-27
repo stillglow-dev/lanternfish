@@ -29,6 +29,8 @@
 //! | JS/TS `import * as ns from "m"` | `m` | none | `ns` |
 //! | JS/TS `import {a as b} from "m"` | `m` | `a` | `b` |
 //! | JS/TS `import "m"` | `m` | none | [`Local::Unbound`] |
+//! | JS/TS `export {a as b} from "m"` | `m` | `a` | [`Local::Unbound`] |
+//! | JS/TS `export * from "m"` | `m` | none | [`Local::Unbound`] |
 //!
 //! A module range excludes the quotes of a string. The Go package name of
 //! an import without an alias is not in the file, so its local name is
@@ -37,9 +39,11 @@
 //! Not complete, so never a ground for "this file does not import it":
 //! a file with parse errors or an import statement of a form that is not
 //! read, more than [`MAX_IMPORTS`] imports, a grammar
-//! without import extraction (Rust, C, C++), and a JavaScript or
-//! TypeScript file that calls `require(` or `import(`, whose modules are
-//! not listed here.
+//! without import extraction (Rust, C, C++), and a file that calls a
+//! loader, whose modules are not listed here: `require(`, `import(`,
+//! `x.require(`, `createRequire(`, `requireActual(` or `importActual(`
+//! in JavaScript and TypeScript; `__import__(`, `import_module(` or
+//! `importorskip(` in Python.
 
 use tree_sitter::Node;
 
@@ -72,7 +76,7 @@ pub enum Local {
     Implicit,
     /// Every exported name of the module, unqualified.
     Wildcard,
-    /// No name (a Go blank import, a side-effect import).
+    /// No name (a Go blank import, a side-effect import, a re-export).
     Unbound,
 }
 
@@ -100,8 +104,10 @@ pub enum ImportStatus {
     Unreadable,
     /// More than [`MAX_IMPORTS`] imports.
     TooMany,
-    /// The file also loads modules in a way that is not listed
-    /// (`require(`, `import(`).
+    /// The file also loads modules in a way that is not listed: a call
+    /// of `require`, `import`, `createRequire`, `requireActual` or
+    /// `importActual` (JavaScript, TypeScript), of `__import__`,
+    /// `import_module` or `importorskip` (Python).
     Dynamic,
 }
 
@@ -285,12 +291,39 @@ impl Family {
             (Family::Python, "import_statement") => python_import(node, out),
             (Family::Python, "import_from_statement") => python_from(node, out),
             (Family::Js, "import_statement") => js_import(node, out),
+            // `export … from "m"` loads `m`. Any other export declares
+            // names of the file and is walked like the rest of it.
+            (Family::Js, "export_statement") if node.child_by_field_name("source").is_some() => {
+                js_reexport(node, out)
+            }
             (Family::Js, "call_expression") => {
-                // `require(...)` and `import(...)` load a module that is
-                // not listed. The arguments are still walked.
+                // A loader call loads a module that is not listed. The
+                // arguments are still walked.
                 if let Some(f) = node.child_by_field_name("function") {
-                    let text = &out.content[f.start_byte()..f.end_byte()];
-                    if f.kind() == "import" || (f.kind() == "identifier" && text == b"require") {
+                    let name = match f.kind() {
+                        "identifier" => Some(f),
+                        "member_expression" => f.child_by_field_name("property"),
+                        _ => None,
+                    };
+                    let loader = name.is_some_and(|n| {
+                        JS_LOADERS.contains(&&out.content[n.start_byte()..n.end_byte()])
+                    });
+                    if f.kind() == "import" || loader {
+                        out.dynamic = true;
+                    }
+                }
+                return Ok(false);
+            }
+            (Family::Python, "call") => {
+                if let Some(f) = node.child_by_field_name("function") {
+                    let name = match f.kind() {
+                        "identifier" => Some(f),
+                        "attribute" => f.child_by_field_name("attribute"),
+                        _ => None,
+                    };
+                    if name.is_some_and(|n| {
+                        PYTHON_LOADERS.contains(&&out.content[n.start_byte()..n.end_byte()])
+                    }) {
                         out.dynamic = true;
                     }
                 }
@@ -301,6 +334,21 @@ impl Family {
         .map(|()| true)
     }
 }
+
+/// Functions whose call loads a module by a name the table cannot list,
+/// called by this name alone or as a property (`module.require`,
+/// `jest.requireActual`, `vi.importActual`). `createRequire` makes a
+/// `require` under any name.
+const JS_LOADERS: [&[u8]; 4] = [
+    b"require",
+    b"createRequire",
+    b"requireActual",
+    b"importActual",
+];
+
+/// The same for Python: the built-in, `importlib.import_module` and
+/// pytest's `importorskip`, which returns the module.
+const PYTHON_LOADERS: [&[u8]; 3] = [b"__import__", b"import_module", b"importorskip"];
 
 fn go_spec(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
     let path = node.child_by_field_name("path").ok_or(Unread)?;
@@ -478,6 +526,46 @@ fn js_import(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
     } else if out.items.len() == before && out.items.len() <= MAX_IMPORTS {
         // `import {} from "m"` binds nothing.
         out.push(module.ok_or(Unread)?, None, Local::Unbound);
+    }
+    Ok(())
+}
+
+/// `export … from "m"`: one entry per name re-exported, or one for the
+/// module when the statement names none (`export * from`, `export * as
+/// ns from`, `export {} from`). The file binds none of them.
+fn js_reexport(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
+    let mut module = None;
+    let mut clause = None;
+    for (field, child) in named_children(node) {
+        match (field, child.kind()) {
+            (Some("source"), "string") => module = Some(out.unquoted(child)?),
+            (None, "export_clause") => clause = Some(child),
+            (None, "namespace_export" | "import_attribute" | "comment") => {}
+            _ => return Err(Unread),
+        }
+    }
+    let module = module.ok_or(Unread)?;
+    let before = out.items.len();
+    if let Some(clause) = clause {
+        for (_, spec) in named_children(clause) {
+            match spec.kind() {
+                "export_specifier" => {
+                    let name = spec.child_by_field_name("name").ok_or(Unread)?;
+                    // `default` is the module's default export, by its
+                    // keyword.
+                    if !matches!(name.kind(), "identifier" | "type_identifier" | "default") {
+                        // `export { "a b" as c } from`: a string name.
+                        return Err(Unread);
+                    }
+                    out.push(module, Some(span_of(name)?), Local::Unbound);
+                }
+                "comment" => {}
+                _ => return Err(Unread),
+            }
+        }
+    }
+    if out.items.len() == before && out.items.len() <= MAX_IMPORTS {
+        out.push(module, None, Local::Unbound);
     }
     Ok(())
 }

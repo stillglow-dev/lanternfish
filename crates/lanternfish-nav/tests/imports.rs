@@ -223,3 +223,85 @@ fn deterministic() {
     let src = "from x.y import z, w as v\nimport os\n";
     assert_eq!(table(Grammar::Python, src), table(Grammar::Python, src));
 }
+
+/// `export … from "m"` loads `m` as an import does, and binds no name in
+/// the file.
+#[test]
+fn a_reexport_is_listed() {
+    let src = "import d from \"mod-a\";\nexport { a, b as c } from \"mod-b\";\nexport * from './c';\nexport * as ns from \"mod-d\";\nexport {} from \"mod-e\";\nexport { default } from \"mod-f\";\n\nexport const x = d;\nexport { x as y };\n";
+    let want = [
+        "mod-a -> d",
+        "mod-b a -> <none>",
+        "mod-b b -> <none>",
+        "./c -> <none>",
+        "mod-d -> <none>",
+        "mod-e -> <none>",
+        "mod-f default -> <none>",
+    ];
+    for g in [Grammar::JavaScript, Grammar::TypeScript, Grammar::Tsx] {
+        assert_eq!(render(g, src), want, "{g:?}");
+    }
+    assert_eq!(
+        render(
+            Grammar::TypeScript,
+            "export type { T } from \"types\";\nexport { type U, v } from \"mixed\";\n"
+        ),
+        [
+            "types T -> <none>",
+            "mixed U -> <none>",
+            "mixed v -> <none>"
+        ]
+    );
+    // An export of the file's own names loads nothing, and a call inside
+    // one is still seen.
+    let t = table(Grammar::JavaScript, "export const b = require(\"b\");\n");
+    assert_eq!((t.status, t.items.len()), (ImportStatus::Dynamic, 0));
+}
+
+/// Other calls that load a module the table does not list.
+#[test]
+fn loader_calls_make_the_table_partial() {
+    for src in [
+        "import a from \"a\";\nconst b = module.require(\"b\");\n",
+        "import a from \"a\";\nconst load = createRequire(import.meta.url);\nconst b = load(\"b\");\n",
+        "import a from \"a\";\nconst b = jest.requireActual(\"b\");\n",
+        "import a from \"a\";\nconst b = await vi.importActual(\"b\");\n",
+    ] {
+        let t = table(Grammar::JavaScript, src);
+        assert_eq!(
+            (t.status, t.items.len()),
+            (ImportStatus::Dynamic, 1),
+            "{src}"
+        );
+    }
+    // Not a load: the path of a module, and a property that is not called.
+    for src in [
+        "import a from \"a\";\nconst p = require.resolve(\"b\");\n",
+        "import a from \"a\";\nconst r = module.require;\n",
+    ] {
+        assert_eq!(
+            table(Grammar::JavaScript, src).status,
+            ImportStatus::Complete,
+            "{src}"
+        );
+    }
+    for src in [
+        "import os\nm = __import__(name)\n",
+        "import importlib\nm = importlib.import_module(name)\n",
+        "from importlib import import_module\nm = import_module(\"a.b\")\n",
+        "import pytest\nm = pytest.importorskip(\"numpy\")\n",
+    ] {
+        let t = table(Grammar::Python, src);
+        assert_eq!(
+            (t.status, t.items.len()),
+            (ImportStatus::Dynamic, 1),
+            "{src}"
+        );
+    }
+    // The words alone do not.
+    let t = table(
+        Grammar::Python,
+        "import os\n# __import__(name)\ns = \"import_module(x)\"\nmy_import_module = 1\nf = os.import_module\n",
+    );
+    assert_eq!(t.status, ImportStatus::Complete);
+}
