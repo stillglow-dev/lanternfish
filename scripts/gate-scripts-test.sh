@@ -72,7 +72,15 @@ noted() { # the processes a toy noted that still run
     # By their start too: the system gives the id of a dead one to another.
     p="$(cat "$f" 2>/dev/null)"
     [ -n "$p" ] && [ "$(ps -o lstart= -p "$p" 2>/dev/null)" = "$(cat "$f.start")" ] || continue
-    case "$(ps -o stat= -p "$p" 2>/dev/null)" in "" | Z*) ;; *) echo "$p" ;; esac
+    case "$(ps -o stat= -p "$p" 2>/dev/null)" in "" | [ZX]*) ;; *) echo "$p" ;; esac
+  done
+}
+facts() { # PID...: what they are and what they do
+  local f p
+  for p; do
+    for f in "$REC"/*.pid; do [ "$(cat "$f")" != "$p" ] || echo "$p was noted as $(basename "$f" .pid)"; done
+    ps -o pid,ppid,pgid,stat,lstart,etime,wchan,args -p "$p"
+    grep -E '^(State|PPid|SigQ|SigPnd|ShdPnd|SigBlk|SigIgn|SigCgt):' "/proc/$p/status" 2>/dev/null
   done
 }
 cleanup() {
@@ -514,11 +522,29 @@ env() {
   fi
   command env "$@" # a step: its shell has to outlive it
 }
-# On a machine under load a process lives on for a moment after its KILL.
+# On a machine under load a process lives on for a moment after its KILL, and one
+# goes on for a moment after its STOP.
 kill() {
+  if [ "$MODE $1" = "nextsleep -STOP" ]; then
+    (command sleep 0.5; builtin kill "$@") >/dev/null 2>&1 &
+    return 0
+  fi
   if [ "$MODE" = slowkill ] && [ -s "$REC/sleeper.pid" ] && [ "$*" = "-KILL $(command cat "$REC/sleeper.pid")" ]; then
     (command sleep 0.5; builtin kill "$@") >/dev/null 2>&1 &
   else builtin kill "$@"; fi
+}
+# The sleep of the disk's watcher is over just when the gate has asked for it: the
+# watcher has two seconds for its next one.
+pgrep() {
+  local was n
+  [ "$MODE" = nextsleep ] || { command pgrep "$@"; return; }
+  was="$(command cat "$REC/sleeper.pid")"
+  command pgrep "$@"
+  : >"$REC/asked" # ends it
+  for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ "$(command cat "$REC/sleeper.pid")" = "$was" ] || break
+    command sleep 0.1
+  done
 }
 # A signal while a step is being started.
 set() {
@@ -541,9 +567,12 @@ df() {
     builtin printf 'x\nx 1 1 0 100%% /\n'
   else command df "$@"; fi
 }
-# The watcher of the disk notes itself and its sleep.
+# The watcher of the disk notes itself and its sleep. In the mode "nextsleep" the
+# first sleep is over, and well, when pgrep above says so.
 sleep() {
   if [ "$1" = 20 ] && [ "$MODE" = lowdisk ]; then command sleep 0.5
+  elif [ "$1 $MODE" = "20 nextsleep" ] && [ ! -e "$REC/asked" ]; then
+    bash -c 'note sleeper $$; note watcher $PPID; until [ -e "$REC/asked" ]; do sleep 0.05; done'
   elif [ "$1" = 20 ]; then bash -c 'note sleeper $$; note watcher $PPID; exec sleep 20'; else command sleep "$1"; fi
 }
 gate="$1"
@@ -584,13 +613,19 @@ all_ran() { # name: each of the five ran, once
   truth "$1" "$([ "$(LC_ALL=C sort "$REC/ran" | tr '\n' ' ')" = "a b c d e " ]; echo $?)" "$(cat "$REC/ran")"
 }
 gone() { # name, seconds it may take: no process a toy noted still runs
-  local left end=$((SECONDS + $2))
+  local left why="" n end=$((SECONDS + $2))
   while :; do
     left="$(noted)"
     [ -n "$left" ] && [ "$SECONDS" -lt "$end" ] || break
     sleep 0.2
   done
-  truth "$1" "$([ -s "$REC/child.pid" ] && [ -s "$REC/hung.pid" ] && [ -z "$left" ]; echo $?)" "left:$left"
+  # At once, while they are as they were found.
+  # shellcheck disable=SC2086
+  [ -z "$left" ] || why="$(facts $left)"
+  for n in child hung; do [ -s "$REC/$n.pid" ] || why="$why
+the toy never noted: $n"; done
+  truth "$1" "$([ -z "$why" ]; echo $?)" "left: $(echo $left)
+$why"
 }
 # A process started with SIGCHLD ignored passes that on, and then the system
 # does not keep the exit codes of its children.
@@ -1228,6 +1263,10 @@ $(grep -E '^(NEXTEST|RUST|CARGO)' "$REC/step.env")"
   gate slowkill
   truth "the sleep of the disk's watcher takes a moment to die: the gate waits for that" \
     "$([ "$rc" = 0 ] && [ -s "$REC/sleeper.pid" ] && [ -z "$(noted)" ]; echo $?)" "exit $rc, left: $(noted), $out"
+
+  gate nextsleep
+  truth "the watcher's sleep is over just when the gate ends: no next one outlives the gate" \
+    "$([ "$rc" = 0 ] && [ -e "$REC/asked" ] && [ -s "$REC/sleeper.pid" ] && [ -z "$(noted)" ]; echo $?)" "exit $rc, left: $(facts $(noted)), $out"
 
   # ---- the start of a step
   gate nogo

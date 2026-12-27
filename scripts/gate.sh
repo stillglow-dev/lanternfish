@@ -891,20 +891,27 @@ GUARD_PID=""
 ended() {
   while kill -0 "$1"; do sleep 0.05; done 2>/dev/null
 }
-# Ends the disk's watcher (its process id): itself first, so that it cannot go
-# on to stop anything; then its sleep. KILL: TERM can be ignored, by the gate's
-# caller or by cleanup(), and then is in the watcher too.
+# Ends the disk's watcher (its process id) and its sleep. The watcher is stopped
+# first, and seen to stand still, before it is asked for its children: one that
+# runs could begin its next sleep between that and its end, and nobody would know
+# of that sleep. Standing still it cannot go on to stop anything either. STOP and
+# KILL: TERM can be ignored, by the gate's caller or by cleanup(), and then is in
+# the watcher too.
 stop_watch() {
   local sleeper n=0
   [ -n "$1" ] || return 0
+  kill -STOP "$1" 2>/dev/null
+  until case "$(ps -o stat= -p "$1" 2>/dev/null)" in "" | [TZX]*) ;; *) false ;; esac; do sleep 0.05; done
   sleeper="$(pgrep -P "$1" 2>/dev/null)"
   kill -KILL "$1" 2>/dev/null
   ended "$1"
   # shellcheck disable=SC2086
   [ -z "$sleeper" ] || kill -KILL $sleeper 2>/dev/null
   # It is not the gate's child: where nobody waits for it, it stays in the table
-  # of processes, so two seconds at most.
-  while [ -n "$sleeper" ] && [ "$n" -lt 40 ] && kill -0 $sleeper 2>/dev/null; do
+  # of processes, dead. That is no reason to wait. One that has its KILL and still
+  # runs has not had its turn on a busy machine: ten seconds at most.
+  while [ -n "$sleeper" ] && [ "$n" -lt 200 ] &&
+    ps -o stat= -p "$(tr '\n' ',' <<<"$sleeper" | sed 's/,$//')" 2>/dev/null | grep '^ *[^ ZX]' >/dev/null; do
     n=$((n + 1))
     sleep 0.05
   done
