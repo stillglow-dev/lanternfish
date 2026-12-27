@@ -72,6 +72,43 @@ fn specs() -> Vec<RepoSpec> {
                 ),
                 f("rs/lib.rs", "fn main() { NewDecoder(); }\n"),
                 f("docs/notes.md", "Call NewDecoder first.\n"),
+                // Another symbol, so that the rows above stay as they are.
+                f(
+                    "java/Static.java",
+                    "import static lib.codec.Reader.Widget;\n\nclass S { void f() { Widget(); } }\n",
+                ),
+                f(
+                    "java/StaticAll.java",
+                    "import static lib.codec.Reader.*;\n\nclass T { void f() { Widget(); } }\n",
+                ),
+                f(
+                    "java/Nested.java",
+                    "import lib.codec.Reader.Widget;\n\nclass N { Widget w; }\n",
+                ),
+                f(
+                    "java/SubPackage.java",
+                    "import lib.codec.fast.Widget;\n\nclass P { Widget w; }\n",
+                ),
+                f(
+                    "js/reexport.ts",
+                    "export { Widget } from \"example.com/lib/codec\";\n",
+                ),
+                f(
+                    "js/reexport_all.js",
+                    "export * from \"example.com/lib/codec\";\nexport const w = Widget;\n",
+                ),
+                f(
+                    "js/reexport_other.js",
+                    "export * from \"other\";\nexport const w = Widget;\n",
+                ),
+                f(
+                    "js/member_require.js",
+                    "import x from \"other\";\nconst c = module.require(name);\nc.Widget();\n",
+                ),
+                f(
+                    "py/loader.py",
+                    "import importlib\n\nm = importlib.import_module(name)\nm.Widget()\n",
+                ),
             ],
         )],
     )]
@@ -251,6 +288,47 @@ fn a_member_or_a_submodule_import_counts_where_the_language_means_it() {
     assert!(labels(&v).iter().all(|(_, l)| l == "not_imported"), "{v}");
     let v = call(json!({"symbol": "NewDecoder", "from": "example.com/lib", "path": "go/uses.go"}));
     assert_eq!(labels(&v), want(&[("go/uses.go", "not_imported")]));
+}
+
+/// A static import and an import of a nested class are written with the
+/// class that holds the name: they import from that class's package too.
+#[test]
+fn a_java_static_or_nested_import_is_of_the_package_of_its_class() {
+    for from in ["lib.codec", "lib.codec.Reader"] {
+        let v = call(json!({"symbol": "Widget", "from": from, "path": "java/**"}));
+        assert_eq!(
+            labels(&v),
+            want(&[
+                ("java/Nested.java", "imported"),
+                ("java/Static.java", "imported"),
+                ("java/StaticAll.java", "imported"),
+                // `lib.codec.fast` is another package.
+                ("java/SubPackage.java", "not_imported"),
+            ]),
+            "{from}"
+        );
+    }
+    // The package above is not imported by a class two levels down.
+    let v = call(json!({"symbol": "Widget", "from": "lib", "path": "java/**"}));
+    assert!(labels(&v).iter().all(|(_, l)| l == "not_imported"), "{v}");
+}
+
+/// A re-export loads its module, and a loader call the table cannot list
+/// leaves the file unknown.
+#[test]
+fn reexports_and_loader_calls_are_not_grounds_for_not_imported() {
+    let v =
+        call(json!({"symbol": "Widget", "from": "example.com/lib/codec", "path": "{js,py}/**"}));
+    assert_eq!(
+        labels(&v),
+        want(&[
+            ("js/member_require.js", "unknown"),
+            ("js/reexport.ts", "imported"),
+            ("js/reexport_all.js", "imported"),
+            ("js/reexport_other.js", "not_imported"),
+            ("py/loader.py", "unknown"),
+        ])
+    );
 }
 
 #[test]

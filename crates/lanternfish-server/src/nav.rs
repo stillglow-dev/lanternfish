@@ -241,8 +241,9 @@ pub enum ImportLabel {
     /// is another string.
     NotImported,
     /// The file's imports are not all known: not parsed or parsed with
-    /// errors, a language without import extraction, a dynamic `require(`
-    /// or `import(`, or too many imports.
+    /// errors, a language without import extraction, a call that loads a
+    /// module by name (`require(`, `import(`, Python's `__import__(` or
+    /// `import_module(`), or too many imports.
     Unknown,
 }
 
@@ -272,9 +273,27 @@ impl ImportLabel {
 ///   the class `a.b.C`; `from a import b` loads `a.b` when it is a
 ///   module);
 /// - Python, no member: `module` is inside `from` (`import a.b.c` loads
-///   `a.b`), on a whole dotted component.
+///   `a.b`), on a whole dotted component;
+/// - Java: `module` is a class of the package `from`, or a class nested
+///   in one (`import static a.b.C.m;` and `import a.b.Outer.Inner;` are
+///   written with the class that holds the name, and import from `a.b`).
+///   The import does not say where the package ends and the class
+///   begins, so this goes by the naming convention: the component after
+///   `from` starts with an uppercase letter. `import a.b.c.D;` is of the
+///   package `a.b.c`, not of `a.b`.
 fn loads(grammar: Grammar, module: &[u8], member: Option<&[u8]>, from: &[u8]) -> bool {
     if module == from {
+        return true;
+    }
+    if grammar == Grammar::Java
+        && module.len() > from.len() + 1
+        && module.starts_with(from)
+        && module[from.len()] == b'.'
+        && std::str::from_utf8(&module[from.len() + 1..])
+            .ok()
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(char::is_uppercase)
+    {
         return true;
     }
     let dotted = matches!(grammar, Grammar::Java | Grammar::Python);
