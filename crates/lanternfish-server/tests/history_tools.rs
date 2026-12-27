@@ -5912,11 +5912,16 @@ fn a_reader_of_the_text_gets_every_file_of_a_long_message() {
             .take_while(|i| texts[0].contains(&format!("m{i:04} ")))
             .count();
         assert!((200..300).contains(&lines), "{format}: {lines}");
-        let left = message.len() - lines * 62;
+        // Each line has 62 characters and its end.
+        let left = message.len() - lines * 63;
         let note = format!("… {left} more bytes of the message (structuredContent has them)");
         assert!(texts[0].contains(&note), "{format}");
         assert!(texts.len() > 2);
-        for t in &texts[1..] {
+        // The JSON of a page with one long patch is cut before its message.
+        let is_cut = |t: &&String| format == "detailed" && t.contains("text truncated");
+        let cut = texts.iter().filter(is_cut).count();
+        assert_eq!(cut, if format == "detailed" { 2 } else { 0 });
+        for t in texts[1..].iter().filter(|t| !is_cut(t)) {
             assert!(t.contains("m0000 ") && !t.contains("m0001 "), "{format}");
             assert!(t.contains("(message on the first page)"), "{format}");
         }
@@ -5926,7 +5931,9 @@ fn a_reader_of_the_text_gets_every_file_of_a_long_message() {
             let all = texts.concat();
             for k in 0..200 {
                 let path = format!("\"path\": \"d/{k:03}\"");
-                assert_eq!(all.matches(&path).count(), 1, "{k}");
+                // A row's patch comes before its path, and this one is cut.
+                let named = usize::from(k != 100);
+                assert_eq!(all.matches(&path).count(), named, "{k}");
             }
         }
     }
@@ -5940,7 +5947,7 @@ fn assert_every_file_once(texts: &[String]) {
         .collect();
     // The long patch, and the file `l`.
     assert_eq!(cut.len(), 2);
-    assert!(cut[0].contains("\nadded d/100\n"));
+    assert!(cut[0].contains("\nA d/100\n"));
     // `l` is the last file, so no page follows its cut text.
     let one_row = |t: &String| t.contains("this page has one row and its text is cut");
     assert!(one_row(cut[0]) && !one_row(cut[1]));
@@ -5948,11 +5955,11 @@ fn assert_every_file_once(texts: &[String]) {
     let all = texts.concat();
     for k in 0..200 {
         let seen = |what: String| all.matches(&what).count();
-        assert_eq!(seen(format!("\nadded d/{k:03}\n")), 1, "{k}");
+        assert_eq!(seen(format!("\nA d/{k:03}\n")), 1, "{k}");
         assert_eq!(seen(format!("\n+<{k:03}\n")), 1, "{k}");
         assert_eq!(seen(format!("\n+{k:03}>\n")), usize::from(k != 100), "{k}");
     }
-    assert_eq!(all.matches("\nadded l\n").count(), 1);
+    assert_eq!(all.matches("\nA l\n").count(), 1);
 }
 
 /// And for the lines of a file: `blame` and `read_file` name the line after
