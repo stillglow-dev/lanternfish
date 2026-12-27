@@ -741,11 +741,9 @@ exec {sys.executable} "$@"
                     self.assertEqual(list(self.tmp.iterdir()), [], "left files in TMPDIR")
 
     def test_a_hanging_brew_is_killed_and_fails(self):
-        import time
-        t0 = time.time()
         r = self.local(env={"FAKE_HANG": "install", "LF_BREW_TIMEOUT": "3"})
         self.assertEqual(r.returncode, 124, self.out(r))
-        self.assertLess(time.time() - t0, 60)
+        self.assertLess(self.since("hanging"), 60)
         self.assertIn("TIMEOUT", r.stderr)
         # brew's child (the sleep) is killed with it
         pids = (self.fake / "hung").read_text().split()
@@ -911,18 +909,43 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         text = [t.decode(errors="replace") if isinstance(t, bytes) else t or "" for t in (out, err)]
         return "\n--- its output so far\n%s\n--- its errors so far\n%s" % tuple(text)
 
-    def await_file(self, name, p, looks=600):
+    def await_file(self, name, p, looks=1200, rounds=10):
         """Waits until the script p has reached a point. When it ends before
-        that, or does not get there, the failure says what it did."""
+        that, or does not get there, the failure says what it did.
+        A busy machine can make the script a hundred times slower: after each
+        round of looks (a minute) the wait goes on if the script did anything
+        in it. The rounds have an end for a script that goes round in a loop."""
         import time
-        for _ in range(looks):
-            ended = p.poll() is not None  # looked at first: it may reach the point and end
-            if (self.fake / name).exists():
-                return
-            if ended:
-                self.fail(f"ended with {p.returncode} before the point ({name})" + self.so_far(p))
-            time.sleep(0.05)
+        before = None
+        for _ in range(rounds):
+            for _ in range(looks):
+                ended = p.poll() is not None  # looked at first: it may reach the point and end
+                if (self.fake / name).exists():
+                    return
+                if ended:
+                    self.fail(f"ended with {p.returncode} before the point ({name})" + self.so_far(p))
+                time.sleep(0.05)
+            now = self.progress(p)
+            if now == before:
+                break
+            before = now
         self.fail(f"never reached the point ({name}); it still runs" + self.so_far(p))
+
+    def progress(self, p):
+        """What changes while a script does something: the size of its output,
+        the brew calls it made, its processes and their CPU time."""
+        import array, fcntl, termios
+        said = []
+        for f in (p.stdout, p.stderr):
+            size = array.array("i", [0])
+            if not f.closed:
+                fcntl.ioctl(f.fileno(), termios.FIONREAD, size)  # nothing is read: so_far shows it
+            said.append(size[0])
+        # Whole seconds of CPU time: macOS's ps shows hundredths, and a helper
+        # that only looks whether its child still runs uses a few of them a minute.
+        import re
+        cpu = [re.sub(r"^(\s*\d+\s+[\d:-]+)[.,]\d+", r"\1", line) for line in self.running("pid,time,args")]
+        return said, (self.fake / "calls").read_text(), cpu
 
     def so_far(self, p):
         """The output of a script that may still run, the brew calls it made
@@ -942,12 +965,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         return (self.words(*said) + "\n--- brew calls\n" + (self.fake / "calls").read_text() +
                 "--- processes (pid, parent, group, state)\n" + "\n".join(self.running()))
 
-    def running(self):
+    def running(self, columns="pid,ppid,pgid,stat,args"):
         """The processes that name this test's directory."""
         import subprocess
         # -ww: without a terminal macOS's ps cuts a line at 79 columns. A
         # process of someone else may have a name that is no UTF-8.
-        ps = subprocess.run(["ps", "-A", "-ww", "-o", "pid,ppid,pgid,stat,args"], capture_output=True).stdout
+        ps = subprocess.run(["ps", "-A", "-ww", "-o", columns], capture_output=True).stdout
         return [l for l in ps.decode(errors="replace").splitlines() if str(self.d) in l]
 
     def hung(self):
@@ -987,6 +1010,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             p.stdout.close()
             p.stderr.close()
             p.wait(timeout=limit)
+
+    def since(self, name):
+        """The seconds since a file of the fake brew was last written."""
+        import time
+        return time.time() - (self.fake / name).stat().st_mtime
 
     def gone(self, pid):
         import os, time
@@ -1264,12 +1292,15 @@ trap '[[ "$BASH_COMMAND" != "$SIG_BEFORE" || "$*" != *"$SIG_ARG"* || -e "$FAKE/s
                 self.assertTrue((self.fake / "tidied").exists(), "killed without a chance to tidy up")
 
     def test_a_point_that_is_not_reached_is_reported_with_what_the_script_did(self):
-        import time
-        t0 = time.monotonic()
+        def drive(p):
+            try:
+                self.await_file("hanging", p)
+            finally:
+                self.late = self.since("calls")  # the untap is the last that the script does
         with self.assertRaisesRegex(AssertionError, r"(?s)ended with 1 before the point \(hanging\).*so far.*tap lf-ci/local at"
                                                     r".*fake brew: install fails.*brew untap lf-ci/local"):
-            self.interrupted({"FAKE_FAIL": "install", "FAKE_HANG": "test"}, lambda p: self.await_file("hanging", p))
-        self.assertLess(time.monotonic() - t0, 25)  # at once, not after every look
+            self.interrupted({"FAKE_FAIL": "install", "FAKE_HANG": "test"}, drive)
+        self.assertLess(self.late, 25)  # at once, not after every look
         def drive(p):
             self.await_file("hanging", p)
             with unittest.mock.patch.dict("os.environ", COLUMNS="79"):  # the width macOS's ps takes without a terminal
@@ -1290,6 +1321,59 @@ trap '[[ "$BASH_COMMAND" != "$SIG_BEFORE" || "$*" != *"$SIG_ARG"* || -e "$FAKE/s
         looks = []
         self.await_file("sent", Ends())
         self.assertEqual(len(looks), 2)
+
+    def test_a_slow_script_is_waited_for_and_one_that_stands_still_is_not(self):
+        import subprocess, time
+        # One look a round: the point comes in the fifth, after a call in each.
+        looked = []
+        class Slow:
+            returncode, stdout, stderr = None, io.BytesIO(), io.BytesIO()
+            def poll(p):
+                looked.append(1)
+                with open(self.fake / "calls", "a") as f:
+                    f.write("brew call\n")
+                if len(looked) == 5:
+                    (self.fake / "sent").write_text("")
+        Slow.stdout.close()
+        Slow.stderr.close()
+        self.await_file("sent", Slow(), looks=1)
+        self.assertEqual(len(looked), 5)
+        looked.clear()
+        with self.assertRaisesRegex(AssertionError, "never reached the point"):
+            self.await_file("never", Slow(), looks=1, rounds=4)  # a loop without an end
+        self.assertEqual(len(looked), 4)
+        # Output that nobody has read yet, and CPU time, are progress; a sleep is none.
+        def seen(code):
+            p = subprocess.Popen([sys.executable, "-I", "-c", code, str(self.d)], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.addCleanup(p.communicate)
+            self.addCleanup(p.kill)
+            return p
+        p = seen("import sys\nsys.stdin.read(1)\nprint('x', flush=True)\nsys.stdin.read()")
+        self.assertEqual(self.progress(p)[0], [0, 0])
+        p.stdin.write(b"1")
+        p.stdin.flush()
+        self.comes(lambda: self.progress(p)[0] == [2, 0])
+        self.assertEqual(p.stdout.read(2), b"x\n")  # still there
+        p = seen("print('x', flush=True)\nwhile True: pass")
+        p.stdout.read(2)
+        before = self.progress(p)
+        self.comes(lambda: self.progress(p) != before)
+        p.kill()
+        p.wait()
+        p = seen("import time\nprint('x', flush=True)\ntime.sleep(300)")
+        p.stdout.read(2)
+        before = self.progress(p)
+        time.sleep(1.5)
+        self.assertEqual(self.progress(p), before)
+
+    def comes(self, true):
+        import time
+        for _ in range(1200):
+            if true():
+                return
+            time.sleep(0.05)
+        self.fail("no progress seen")
 
     def test_a_failed_wait_leaves_nothing_running(self):
         import os, signal
@@ -1323,14 +1407,12 @@ trap '[[ "$BASH_COMMAND" != "$SIG_BEFORE" || "$*" != *"$SIG_ARG"* || -e "$FAKE/s
         self.assertLess(time.monotonic() - t0, 30)
 
     def test_a_child_that_ignores_term_is_killed_and_the_call_returns(self):
-        import time
         for leader_dies in ("0", "1"):
             with self.subTest(leader_dies=leader_dies):
                 (self.fake / "hung").unlink(missing_ok=True)
-                t0 = time.time()
                 r = self.local(env={"FAKE_HANG": "install", "FAKE_STUBBORN": "1", "FAKE_LEADER_DIES": leader_dies,
                                     "LF_BREW_TIMEOUT": "2"}, pipe=True)
-                self.assertLess(time.time() - t0, 30, "the pipe stayed open")
+                self.assertLess(self.since("hanging"), 30, "the pipe stayed open")
                 self.assertNotEqual(r.returncode, 0)
                 for pid in (self.fake / "hung").read_text().split():
                     self.assertTrue(self.gone(int(pid)), "still running after the end")
