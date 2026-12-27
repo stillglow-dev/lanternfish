@@ -767,3 +767,82 @@ fn dependencies_that_settings_declare_are_told_of() {
             .any(|d| d.message.contains("settings declare"))
     );
 }
+
+/// What a project is asked to have is known where its own script says that it
+/// has it, and is open where that is not said.
+#[test]
+fn what_a_project_is_asked_to_have_is_looked_for() {
+    let rows = |root: &str, own: &str, kotlin: bool| {
+        let ext = if kotlin { ".kts" } else { "" };
+        let names = ["settings", "build", "a/build", "b/build"].map(|n| format!("{n}.gradle{ext}"));
+        let of_b = "plugins { base }\n";
+        rows_of_c(&[
+            (names[0].as_str(), "include(\"a\", \"b\")\n"),
+            (names[1].as_str(), root),
+            (names[2].as_str(), own),
+            (names[3].as_str(), of_b),
+        ])
+    };
+    let dep = "dependencies { api 'g:c:1' }";
+    let (a, b) = ("a/build.gradle", "b/build.gradle?");
+    for (cond, own, first) in [
+        (
+            "plugins.hasPlugin('java')",
+            "plugins { id 'java-library' }",
+            a,
+        ),
+        ("pluginManager.hasPlugin('java')", "apply plugin: 'war'", a),
+        (
+            "it.plugins.hasPlugin('x.y')",
+            "plugins { id 'x.y' version '1' }",
+            a,
+        ),
+        (
+            "extensions.findByName('android') != null",
+            "apply plugin: 'com.android.library'",
+            a,
+        ),
+        (
+            "extensions.findByName('publishing')",
+            "plugins { id 'maven-publish' }",
+            a,
+        ),
+        (
+            "configurations.findByName('implementation') != null",
+            "plugins { id 'java' }",
+            a,
+        ),
+        (
+            "plugins.hasPlugin('java')",
+            "if (z) apply plugin: 'java'",
+            "a/build.gradle?",
+        ),
+        (
+            "plugins.hasPlugin('war')",
+            "plugins { id 'java' }",
+            "a/build.gradle?",
+        ),
+        ("plugins.hasPlugin('java')", "", "a/build.gradle?"),
+    ] {
+        let root = format!("subprojects {{ afterEvaluate {{ if ({cond}) {{ {dep} }} }} }}\n");
+        assert_eq!(rows(&root, own, false), [first, b], "{cond} / {own}");
+        // The script of the project comes after this.
+        let root = format!("subprojects {{ if ({cond}) {{ {dep} }} }}\n");
+        assert_eq!(rows(&root, own, false), ["a/build.gradle?", b], "{cond}");
+    }
+    let not = format!(
+        "subprojects {{ afterEvaluate {{ if (!plugins.hasPlugin('java')) {{ {dep} }} }} }}\n"
+    );
+    assert_eq!(rows(&not, "plugins { id 'java' }", false), [b]);
+    let named = format!(
+        "subprojects {{ afterEvaluate {{ p ->\n def e = p.extensions.findByName('android')\n if (e != null && p.name == 'a') p.{dep} }} }}\n"
+    );
+    let own = "apply plugin: 'com.android.application'";
+    assert_eq!(rows(&named, own, false), [a]);
+    let kotlin = "subprojects { afterEvaluate { dependencies {\n val hasJvm = configurations.findByName(\"jvmMainApi\") != null\n if (this@afterEvaluate.name != \"c\") { if (hasJvm) { \"jvmMainApi\"(\"g:c:1\") } } } } }\n";
+    let own = "plugins { kotlin(\"multiplatform\") }\nkotlin { jvm() }\n";
+    let (a, b) = ("a/build.gradle.kts", "b/build.gradle.kts?");
+    assert_eq!(rows(kotlin, own, true), [a, b]);
+    let without = own.replace("jvm()", "js()");
+    assert_eq!(rows(kotlin, &without, true), ["a/build.gradle.kts?", b]);
+}

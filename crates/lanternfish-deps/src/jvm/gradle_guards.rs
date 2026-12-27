@@ -559,6 +559,8 @@ impl Reader<'_> {
             let mut asked: Vec<usize> = out.of[before.0..].iter().map(|(turn, _)| *turn).collect();
             if let Some((place, pred)) = self.asked(toks, Some(&own).filter(|_| sure)) {
                 match &place.spread {
+                    // It is asked for nothing that tells it from others.
+                    None if !names_one(&pred) => out.more = true,
                     None => out.given.push(is(pred)),
                     Some(Spread {
                         turn: Some(turn), ..
@@ -926,8 +928,7 @@ impl Reader<'_> {
                 .and_then(|(a, b)| self.toks.get(a..b));
             match value.filter(|value| known && value.len() <= MAX_VALUE) {
                 Some(value) => {
-                    let chain = |t: &Tok| matches!(t.kind, Kind::Ident | Kind::Str) || t.is_p('.');
-                    let alone = value.iter().all(chain) || is_a_list(value);
+                    let alone = is_a_chain(value) || is_a_list(value);
                     out.extend((!alone).then(|| sign("(", t.line)));
                     out.extend_from_slice(value);
                     out.extend((!alone).then(|| sign(")", t.line)));
@@ -1403,6 +1404,17 @@ impl Guard {
     }
 }
 
+/// Whether the name or the path of a project is asked for.
+fn names_one(pred: &Pred) -> bool {
+    match pred {
+        Pred::Has(..) | Pred::Unknown => false,
+        Pred::Not(one) => names_one(one),
+        Pred::All(all) => all.iter().any(names_one),
+        Pred::One(all) => all.iter().any(names_one),
+        _ => true,
+    }
+}
+
 /// Whether something else than the text of the loop is asked for.
 fn asks_more(pred: &Pred) -> bool {
     match pred {
@@ -1412,6 +1424,29 @@ fn asks_more(pred: &Pred) -> bool {
         Pred::One(all) => all.iter().any(asks_more),
         _ => true,
     }
+}
+
+/// Whether a value is one name, text or call: `a.b("x")`.
+fn is_a_chain(value: &[Tok]) -> bool {
+    let mut depth = 0usize;
+    let mut part = false;
+    for t in value {
+        if t.is_p(')') {
+            depth = depth.saturating_sub(1);
+        } else if depth > 0 {
+            depth += usize::from(t.is_p('('));
+        } else if t.is_p('(') && part {
+            depth = 1;
+        } else if part == t.is_p('.') && (!part || t.is_p('.')) {
+            part = !part && matches!(t.kind, Kind::Ident | Kind::Str);
+            if !part && !t.is_p('.') {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    part && depth == 0
 }
 
 /// Whether a value is a list that is written out: `["a"]`, `listOf("a")`.

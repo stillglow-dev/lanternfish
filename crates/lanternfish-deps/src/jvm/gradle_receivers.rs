@@ -118,6 +118,9 @@ pub(super) enum Pred {
     },
     /// There is one of these projects.
     Any(Rc<Spread>),
+    /// It has a plugin, an extension or a configuration of this name once its
+    /// own script is read. That it has none is never known.
+    Has(What, String),
     /// More than is read.
     Unknown,
 }
@@ -131,6 +134,13 @@ impl Pred {
             _ => false,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum What {
+    Plugin,
+    Extension,
+    Configuration,
 }
 
 /// A text, or the constant that has it.
@@ -1553,6 +1563,8 @@ impl<'t> Reader<'t> {
         let toks = by_path.as_deref().unwrap_or(toks);
         let mut whose: Option<Place> = None;
         let mut plain: Vec<Tok> = Vec::new();
+        // What it is asked to have, which stands for a name of its own.
+        let mut all: Vec<Pred> = Vec::new();
         let mut k = 0;
         while let Some(t) = toks.get(k) {
             let is = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
@@ -1561,8 +1573,41 @@ impl<'t> Reader<'t> {
                     .is_some_and(|t| t.is_id("name") || t.is_id("path"))
             };
             let first = t.kind == Kind::Ident && !(k > 0 && is(k - 1, '.'));
+            if let Some((end, place, has)) = Some(k)
+                .filter(|_| first)
+                .and_then(|k| self.asked_to_have(toks, k, own))
+            {
+                match &whose {
+                    Some(known) if *known != place => return None,
+                    _ => whose = Some(place),
+                }
+                let sign = |c: &str| Tok {
+                    kind: Kind::Punct,
+                    text: c.to_string(),
+                    ..t.clone()
+                };
+                let one = Tok {
+                    kind: Kind::Ident,
+                    text: format!("{HAS}{}", all.len()),
+                    ..t.clone()
+                };
+                all.push(has);
+                plain.extend([sign("("), one, sign(")")]);
+                k = end;
+                continue;
+            }
+            // `this@subprojects.name`
+            const OF_ONE: &[&str] = &["subprojects", "allprojects", "afterEvaluate", "project"];
+            let labelled = first
+                && t.is_id("this")
+                && is(k + 1, '@')
+                && (toks.get(k + 2)).is_some_and(|t| OF_ONE.contains(&t.text.as_str()))
+                && is(k + 3, '.')
+                && member(k + 4);
             let (place, at) = if first && member(k) && !self.is_declared(&t.text) {
                 (own.cloned(), k)
+            } else if labelled {
+                (own.cloned(), k + 4)
             } else if first && t.is_id("parent") {
                 // Which one that is goes by the project.
                 return None;
@@ -1590,8 +1635,54 @@ impl<'t> Reader<'t> {
         }
         let place = whose?;
         let plain = self.with_lists(plain);
-        let pred = self.known_texts(condition(&plain, "it", 0));
+        let pred = filled_in(condition(&plain, "it", 0), &all);
+        let pred = self.known_texts(pred);
         (pred != Pred::Unknown).then_some((place, pred))
+    }
+
+    /// The question at `k` if a project has something, where that ends, and
+    /// whose: `p.plugins.hasPlugin("x")`, `extensions.findByName("x") != null`.
+    /// It is only read where the script of the project is behind it.
+    fn asked_to_have(
+        &self,
+        toks: &[Tok],
+        k: usize,
+        own: Option<&Place>,
+    ) -> Option<(usize, Place, Pred)> {
+        const LATE: &[&str] = &["afterEvaluate", "projectsEvaluated"];
+        if !self.open.iter().any(|b| LATE.contains(&b.name.as_str())) {
+            return None;
+        }
+        let word = |k: usize| toks.get(k).filter(|t| t.kind == Kind::Ident);
+        let is = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
+        const HOLDERS: &[(&str, &str, What)] = &[
+            ("plugins", "hasPlugin", What::Plugin),
+            ("pluginManager", "hasPlugin", What::Plugin),
+            ("extensions", "findByName", What::Extension),
+            ("configurations", "findByName", What::Configuration),
+        ];
+        let of = |k: usize| {
+            let (holder, call) = (word(k)?, word(k + 2).filter(|_| is(k + 1, '.'))?);
+            let mut all = HOLDERS.iter();
+            all.find(|(a, b, _)| holder.is_id(a) && call.is_id(b))
+        };
+        let (at, place) = match of(k) {
+            Some(_) if !self.is_declared(&word(k)?.text) => (k, own?.clone()),
+            _ if is(k + 1, '.') => (k + 2, self.project_named(&word(k)?.text)?),
+            _ => return None,
+        };
+        let (_, _, what) = of(at)?;
+        let name = plain(toks.get(at + 4)?).filter(|_| is(at + 3, '(') && is(at + 5, ')'))?;
+        let has = Pred::Has(*what, name);
+        let end = at + 6;
+        let null = toks.get(end + 2).is_some_and(|t| t.is_id("null")) && is(end + 1, '=');
+        match () {
+            () if null && is(end, '!') => Some((end + 3, place, has)),
+            () if null && is(end, '=') => Some((end + 3, place, Pred::Not(Rc::new(has)))),
+            // Only Groovy asks if something is there by itself.
+            () if *what == What::Plugin || !self.kotlin => Some((end, place, has)),
+            () => None,
+        }
     }
 
     /// `toks` with the lists of texts that variables are written out:
@@ -3446,6 +3537,31 @@ fn is_group(toks: &[Tok]) -> bool {
     false
 }
 
+/// How the names start that stand for what a project is asked to have.
+const HAS: &str = "\u{2}";
+
+/// `pred` with what those names stand for.
+fn filled_in(pred: Pred, all: &[Pred]) -> Pred {
+    let each = |of: &[Pred]| {
+        of.iter()
+            .map(|p| filled_in(p.clone(), all))
+            .collect::<Vec<_>>()
+    };
+    match pred {
+        Pred::Name(Text::Of(name)) if name.starts_with(HAS) => {
+            let k = name.trim_start_matches(HAS).parse::<usize>().ok();
+            k.and_then(|k| all.get(k)).cloned().unwrap_or(Pred::Unknown)
+        }
+        Pred::Not(one) => match filled_in((*one).clone(), all) {
+            Pred::Unknown => Pred::Unknown,
+            one => Pred::Not(Rc::new(one)),
+        },
+        Pred::All(of) => Pred::All(Rc::new(each(&of))),
+        Pred::One(of) => Pred::One(each(&of)),
+        pred => pred,
+    }
+}
+
 fn condition(toks: &[Tok], it: &str, depth: usize) -> Pred {
     if depth > MAX_DEPTH || toks.is_empty() {
         return Pred::Unknown;
@@ -3521,6 +3637,9 @@ fn condition(toks: &[Tok], it: &str, depth: usize) -> Pred {
         (true, Err(_)) => Pred::Unknown,
     };
     match toks {
+        [one] if one.kind == Kind::Ident && one.text.starts_with(HAS) => {
+            Pred::Name(Text::Of(one.text.clone()))
+        }
         // `it.name == "x"`, `it.name != "x"`
         [a, b, c, eq, last, v] if last.is_p('=') => {
             let Some(path) = read(&[a.clone(), b.clone(), c.clone()]) else {

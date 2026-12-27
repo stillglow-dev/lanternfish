@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use super::gradle_forms::{Cond, Does, Holds, Of, Step, is_known_member, steps};
 use super::gradle_layout::{Dir, Found, Layout, Projects, layout};
 use super::gradle_receivers::{
-    OF_THE_BUILD, Over, Place, Pred, Reader, Spread, Text, Thing, Which,
+    OF_THE_BUILD, Over, Place, Pred, Reader, Spread, Text, Thing, What, Which,
 };
 use super::gradle_rules::{
     Configurations, Paths, Rich, Rule, Stated, closure_rules, conditions, together, together_of,
@@ -655,6 +655,8 @@ struct PluginUse {
 /// What one script says, before cross-file resolution.
 #[derive(Debug, Clone, Default)]
 struct Facts {
+    /// The targets that `kotlin {` has for certain: `jvm()`.
+    targets: BTreeSet<String>,
     deps: Vec<RawGradleDep>,
     /// The entries of `constraints {}`.
     constraints: Vec<RawGradleDep>,
@@ -1293,6 +1295,15 @@ impl Scanner<'_> {
                 }
                 i += 1;
                 continue;
+            }
+            let of_kotlin = blocks.last().is_some_and(|b| b.name == "kotlin");
+            if of_kotlin
+                && t.kind == Kind::Ident
+                && stmt_start(self.toks, i)
+                && !self.is_sometimes(i)
+                && self.tok(i + 1).is_some_and(Tok::is_open)
+            {
+                self.f.targets.insert(t.text.clone());
             }
             self.strategy(i, &blocks);
             self.handed_on(i);
@@ -4522,7 +4533,102 @@ impl<'a> Gradle<'a> {
             // Of `p` it is asked as the project whose script says it.
             // What is not read of one is as what is the same for each of them.
             Pred::Any(spread) => Some(self.any_of(p, spread).is_some()),
+            Pred::Has(what, name) => self.has(p, *what, name).then_some(true),
             Pred::Among { .. } | Pred::Unknown => None,
+        }
+    }
+
+    /// Whether a project surely has a plugin, an extension or a configuration
+    /// once its script is read.
+    fn has(&self, p: &Project, what: What, name: &str) -> bool {
+        const OF_JAVA: &[&str] = &[
+            "java",
+            "java-library",
+            "application",
+            "war",
+            "groovy",
+            "scala",
+            "java-gradle-plugin",
+            "org.jetbrains.kotlin.jvm",
+        ];
+        const MULTIPLATFORM: &str = "org.jetbrains.kotlin.multiplatform";
+        let short = |id: &str| id.trim_start_matches("org.gradle.").to_string();
+        let mut plugins: Vec<String> = Vec::new();
+        let mut targets = false;
+        // `jvmMainApi` is one of the target `jvm`.
+        let target = ["Main", "Test"].iter().find_map(|set| {
+            let (target, rest) = name.split_once(set)?;
+            let kinds = ["Api", "Implementation", "CompileOnly", "RuntimeOnly"];
+            kinds.contains(&rest).then_some(target)
+        });
+        let mut add = |s: usize, to: Option<&Project>| {
+            let Some(sc) = self.scripts.get(s) else {
+                return;
+            };
+            for one in sc.facts.plugged.iter().filter(|one| !one.sometimes) {
+                let counts = match (&one.spread, to) {
+                    (None, None) => true,
+                    (Some(spread), Some(q)) => self.covers(Some(q), p, spread) == Some(true),
+                    _ => false,
+                };
+                let id = match &one.by {
+                    PluginName::Id(id) => Some(id.clone()),
+                    PluginName::Alias(chain) => match &chain[..] {
+                        [catalog, _, rest @ ..] => (self.catalog(p, catalog))
+                            .and_then(|c| c.plugins.get(&alias_key(&rest.join("."))))
+                            .map(|plugin| plugin.id.clone()),
+                        _ => None,
+                    },
+                    PluginName::Unread => None,
+                };
+                plugins.extend(id.filter(|_| counts).map(|id| short(&id)));
+            }
+            targets |= to.is_none() && target.is_some_and(|t| sc.facts.targets.contains(t));
+        };
+        let own = self.projects.iter().position(|q| std::ptr::eq(q, p));
+        let own = own.and_then(|i| self.contexts.get(i));
+        for (s, sometimes) in own.into_iter().flatten() {
+            if !sometimes {
+                add(*s, None);
+            }
+        }
+        for crosser in self.crossers.get(&p.root).into_iter().flatten() {
+            let q = self.projects.get(crosser.project);
+            for (s, sometimes) in &crosser.scripts {
+                if !sometimes && self.spend(1) {
+                    add(*s, q);
+                }
+            }
+        }
+        let any = |ids: &[&str]| plugins.iter().any(|id| ids.contains(&id.as_str()));
+        let starts = |start: &str| plugins.iter().any(|id| id.starts_with(start));
+        match what {
+            What::Plugin => {
+                let name = short(name);
+                any(&[&name]) || (name == "java" && any(OF_JAVA))
+            }
+            What::Extension => match name {
+                "java" | "sourceSets" | "reporting" => any(OF_JAVA),
+                "android" => any(&[
+                    "com.android.application",
+                    "com.android.library",
+                    "com.android.test",
+                ]),
+                "kotlin" => {
+                    any(&[MULTIPLATFORM, "org.jetbrains.kotlin.jvm"])
+                        || starts("org.jetbrains.kotlin.android")
+                }
+                "publishing" => any(&["maven-publish", "ivy-publish"]),
+                "signing" | "application" | "checkstyle" | "jacoco" | "pmd" => any(&[name]),
+                _ => false,
+            },
+            What::Configuration => match target {
+                Some(_) => targets && any(&[MULTIPLATFORM]),
+                None => {
+                    let of_java = ["implementation", "compileOnly", "runtimeOnly"].contains(&name);
+                    of_java && any(OF_JAVA)
+                }
+            },
         }
     }
 
