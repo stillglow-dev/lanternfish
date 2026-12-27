@@ -670,3 +670,23 @@ fn mangled_rust_and_c_never_break_the_table() {
         assert!(t.items.len() <= MAX_IMPORTS, "{unit}");
     }
 }
+
+#[test]
+fn test_framework_loaders_make_the_table_partial() {
+    // Found by a trial on public repositories.
+    for (g, src) in [
+        (
+            Grammar::JavaScript,
+            "const real = jest.requireActual(\"m\");\n",
+        ),
+        (
+            Grammar::TypeScript,
+            "const real = await vi.importActual(\"m\");\n",
+        ),
+        (Grammar::JavaScript, "const r = createRequire(here);\n"),
+        (Grammar::JavaScript, "jest.requireMock(\"m\");\n"),
+        (Grammar::Python, "np = pytest.importorskip(\"numpy\")\n"),
+    ] {
+        assert_eq!(table(g, src).status, ImportStatus::Dynamic, "{g:?} {src}");
+    }
+}
