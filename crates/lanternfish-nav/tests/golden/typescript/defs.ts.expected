@@ -19,3 +19,4 @@ def function arrow 22:7
 def variable plain 23:5
 comment 1:1-1:45 "// Golden: every TypeScript definition f…"
 string 23:13-23:23 "\"a string\""
+imports Complete

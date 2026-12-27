@@ -7,9 +7,8 @@
 //! [`ImportStatus::Complete`] says nothing about the file, and the
 //! occurrence stays a plain name match.
 //!
-//! Like the nav record, a table holds byte ranges only and is a pure
-//! function of `(grammar, content)`. It is not part of the record
-//! encoding: the sidecar does not store it yet.
+//! The table is part of the nav record: it holds byte ranges only and is a
+//! pure function of `(grammar, content)`.
 //!
 //! One [`Import`] per name an import statement binds:
 //!
@@ -172,6 +171,11 @@ pub(crate) fn collect(
             }
         }
     }
+    // The record stores modules in file order; a tree that gave another
+    // order is not one this module understands.
+    if !out.items.is_sorted_by_key(|i| i.module.start) {
+        return ImportTable::unknown(ImportStatus::Unreadable);
+    }
     ImportTable {
         status: if out.dynamic {
             ImportStatus::Dynamic
@@ -220,7 +224,8 @@ impl Out<'_> {
 
 fn span(start: usize, end: usize) -> Result<Span, Unread> {
     match (u32::try_from(start), u32::try_from(end - start)) {
-        (Ok(start), Ok(len)) => Ok(Span { start, len }),
+        // An empty range names nothing (`import ""`).
+        (Ok(start), Ok(len)) if len > 0 => Ok(Span { start, len }),
         _ => Err(Unread),
     }
 }

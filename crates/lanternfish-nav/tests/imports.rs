@@ -3,10 +3,14 @@
 //! it does not know.
 
 use lanternfish_nav::imports::MAX_IMPORTS;
-use lanternfish_nav::{Grammar, ImportStatus, ImportTable, Local, NavLimits, extract};
+use lanternfish_nav::{Grammar, ImportStatus, ImportTable, Local, NavLimits, NavRecord, extract};
 
 fn table(g: Grammar, src: &str) -> ImportTable {
-    extract(g, src.as_bytes(), &NavLimits::default()).imports
+    let r = extract(g, src.as_bytes(), &NavLimits::default()).record;
+    // What is stored is what was extracted.
+    let stored = NavRecord::decode(&r.encode(), src.len() as u64).expect("decodes");
+    assert_eq!(stored.imports, r.imports, "{src}");
+    r.imports
 }
 
 /// `module [member] -> local`, one line per import, in file order.
@@ -162,7 +166,9 @@ fn unknown_is_said() {
         max_file_bytes: 8,
         ..NavLimits::default()
     };
-    let t = extract(Grammar::Python, b"import os\nimport sys\n", &limits).imports;
+    let t = extract(Grammar::Python, b"import os\nimport sys\n", &limits)
+        .record
+        .imports;
     assert_eq!((t.status, t.items.len()), (ImportStatus::Unreadable, 0));
     // No extraction for the grammar.
     for g in [Grammar::Rust, Grammar::C, Grammar::Cpp] {
