@@ -24,4 +24,4 @@ string 4:23-4:58 "\"a string with parse_config inside\""
 string 24:19-24:34 "r#\"raw string\"#"
 string 25:17-25:20 "'x'"
 comment 34:1-35:20 "// line comment one\n// line comment two"
-imports Unsupported
+imports Complete

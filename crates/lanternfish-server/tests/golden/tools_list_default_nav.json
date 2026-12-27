@@ -793,7 +793,7 @@
             "type": "string"
           },
           "from": {
-            "description": "a module exactly as an import statement writes it (encoding/json, java.util, lodash, a.b for Python): each row then says whether its file imports it (imported, not_imported, or unknown when the file's imports are not all readable). Nothing is resolved: a file inside the module itself, or one that spells it differently (a relative path), is not_imported",
+            "description": "a module exactly as an import statement writes it (encoding/json, java.util, lodash, a.b for Python): each row then says whether its file imports it (imported, not_imported, or unknown when the file's imports are not all readable or one is relative). A package also matches its subpaths and submodules. Nothing is resolved: a file inside the module itself needs no import and is not_imported",
             "maxLength": 256,
             "minLength": 1,
             "type": "string"
@@ -924,7 +924,7 @@
             "type": "string"
           },
           "from": {
-            "description": "a module exactly as an import statement writes it (encoding/json, java.util, lodash, a.b for Python): each row then says whether its file imports it (imported, not_imported, or unknown when the file's imports are not all readable). Nothing is resolved: a file inside the module itself, or one that spells it differently (a relative path), is not_imported",
+            "description": "a module exactly as an import statement writes it (encoding/json, java.util, lodash, a.b for Python): each row then says whether its file imports it (imported, not_imported, or unknown when the file's imports are not all readable or one is relative). A package also matches its subpaths and submodules. Nothing is resolved: a file inside the module itself needs no import and is not_imported",
             "maxLength": 256,
             "minLength": 1,
             "type": "string"

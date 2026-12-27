@@ -1070,6 +1070,7 @@ dependencies = [
  "libc",
  "rand 0.9.5",
  "rand_chacha",
+ "tempfile",
  "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-cpp",

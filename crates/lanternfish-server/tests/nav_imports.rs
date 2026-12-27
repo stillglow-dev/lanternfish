@@ -71,43 +71,96 @@ fn specs() -> Vec<RepoSpec> {
                     "import lib.codec.Reader;\n\nclass A { void f() { Reader.NewDecoder(); } }\n",
                 ),
                 f("rs/lib.rs", "fn main() { NewDecoder(); }\n"),
+                // Review cases: each of these files does load the module
+                // asked for, in its language's own terms.
+                f(
+                    "r/wild.java",
+                    "import lib.codec.*;\n\nclass W { void f() { rvSym(); } }\n",
+                ),
+                f(
+                    "r/nested.java",
+                    "import lib.codec.Reader.Inner;\n\nclass N { void f() { rvSym(); } }\n",
+                ),
+                f(
+                    "r/stat.java",
+                    "import static lib.codec.Reader.make;\n\nclass S { void f() { rvSym(); } }\n",
+                ),
+                f(
+                    "r/other.java",
+                    "import lib.codecs.Reader;\n\nclass O { void f() { rvSym(); } }\n",
+                ),
+                f("r/deep.py", "from lib.codec.fast import x\n\nrvSym()\n"),
+                f("r/star.py", "from lib import *\n\nrvSym()\n"),
+                f("r/rel.py", "from . import codec\n\nrvSym()\n"),
+                f("r/abs.py", "import libx.codec\n\nrvSym()\n"),
+                f("r/sub.js", "import m from \"lodash/map\";\nrvSym();\n"),
+                f("r/node.js", "import fs from \"node:fs\";\nrvSym();\n"),
+                f("r/rel.js", "import c from \"./codec.js\";\nrvSym();\n"),
+                f("r/reexp.js", "export * from \"lodash\";\nrvSym();\n"),
+                f("r/none.js", "import x from \"lodashx\";\nrvSym();\n"),
                 f("docs/notes.md", "Call NewDecoder first.\n"),
-                // Another symbol, so that the rows above stay as they are.
+                // Rust and C: one symbol of their own, `OpenStream`.
                 f(
-                    "java/Static.java",
-                    "import static lib.codec.Reader.Widget;\n\nclass S { void f() { Widget(); } }\n",
+                    "rs/direct.rs",
+                    "use codec::stream::OpenStream;\n\nfn f() { OpenStream(); }\n",
                 ),
                 f(
-                    "java/StaticAll.java",
-                    "import static lib.codec.Reader.*;\n\nclass T { void f() { Widget(); } }\n",
+                    "rs/group.rs",
+                    "use codec::{\n    frame::Frame, // not this one\n    stream::{self, OpenStream as Open},\n};\n\nfn f() { stream::OpenStream(); }\n",
                 ),
                 f(
-                    "java/Nested.java",
-                    "import lib.codec.Reader.Widget;\n\nclass N { Widget w; }\n",
+                    "rs/parent.rs",
+                    "use codec::stream;\n\nfn f() { stream::OpenStream(); }\n",
                 ),
                 f(
-                    "java/SubPackage.java",
-                    "import lib.codec.fast.Widget;\n\nclass P { Widget w; }\n",
+                    "rs/glob.rs",
+                    "use codec::stream::*;\n\nfn f() { OpenStream(); }\n",
+                ),
+                f("rs/global.rs", "pub use ::codec::stream::OpenStream;\n"),
+                f(
+                    "rs/crate_root.rs",
+                    "extern crate codec;\n\nfn f() { codec::stream::OpenStream(); }\n",
                 ),
                 f(
-                    "js/reexport.ts",
-                    "export { Widget } from \"example.com/lib/codec\";\n",
+                    "rs/relative.rs",
+                    "use crate::codec::stream::OpenStream;\n\nfn f() { OpenStream(); }\n",
                 ),
                 f(
-                    "js/reexport_all.js",
-                    "export * from \"example.com/lib/codec\";\nexport const w = Widget;\n",
+                    "rs/sibling.rs",
+                    "use super::stream::OpenStream;\n\nfn f() { OpenStream(); }\n",
                 ),
                 f(
-                    "js/reexport_other.js",
-                    "export * from \"other\";\nexport const w = Widget;\n",
+                    "rs/near.rs",
+                    "use codec::streams::OpenStream;\nuse codecs::stream;\n\nfn f() { OpenStream(); }\n",
+                ),
+                f("rs/none.rs", "use std::fmt;\n\nfn f() { OpenStream(); }\n"),
+                f(
+                    "rs/macro.rs",
+                    "use std::fmt;\n\nmacro_rules! bring { () => { use codec::stream::OpenStream; } }\n\nfn f() { bring!(); OpenStream(); }\n",
                 ),
                 f(
-                    "js/member_require.js",
-                    "import x from \"other\";\nconst c = module.require(name);\nc.Widget();\n",
+                    "c/uses.c",
+                    "#include \"codec/stream.h\"\n\nvoid f(void) { OpenStream(); }\n",
                 ),
                 f(
-                    "py/loader.py",
-                    "import importlib\n\nm = importlib.import_module(name)\nm.Widget()\n",
+                    "c/sys.cpp",
+                    "#include <codec/stream.h>\nusing namespace codec;\n\nvoid f() { OpenStream(); }\n",
+                ),
+                f(
+                    "c/other.c",
+                    "#include \"stream.h\"\n#include \"codec/stream.hpp\"\n\nvoid f(void) { OpenStream(); }\n",
+                ),
+                f(
+                    "c/none.c",
+                    "#include \"codec/frame.h\"\n\nvoid f(void) { OpenStream(); }\n",
+                ),
+                f(
+                    "c/macro.c",
+                    "#include <stdio.h>\n#include STREAM_H\n\nvoid f(void) { OpenStream(); }\n",
+                ),
+                f(
+                    "c/modules.cpp",
+                    "#include <cstdio>\nimport codec.stream;\n\nvoid f() { OpenStream(); }\n",
                 ),
             ],
         )],
@@ -231,8 +284,8 @@ fn rows_are_labelled_by_the_files_own_imports() {
             ("py/member.py", "not_imported"),
             ("py/none.py", "not_imported"),
             ("py/sub.py", "not_imported"),
-            // A grammar without import extraction.
-            ("rs/lib.rs", "unknown"),
+            // Every `use` was read and there is none.
+            ("rs/lib.rs", "not_imported"),
         ])
     );
     let r = &v["ok"]["results"];
@@ -250,7 +303,7 @@ fn rows_are_labelled_by_the_files_own_imports() {
     );
     // js/named.js has two occurrences, the others one each.
     assert_eq!(by["imported"], 4, "{by}");
-    assert_eq!(by["unknown"], 4, "{by}");
+    assert_eq!(by["unknown"], 3, "{by}");
     let text = v["text"].as_str().unwrap();
     assert!(text.contains("go/uses.go:5:"), "{text}");
     assert!(
@@ -259,7 +312,7 @@ fn rows_are_labelled_by_the_files_own_imports() {
         "{text}"
     );
     assert!(
-        text.contains("imports of example.com/lib/codec: imported 4, not_imported 5, unknown 4"),
+        text.contains("imports of example.com/lib/codec: imported 4, not_imported 6, unknown 3"),
         "{text}"
     );
 }
@@ -290,45 +343,123 @@ fn a_member_or_a_submodule_import_counts_where_the_language_means_it() {
     assert_eq!(labels(&v), want(&[("go/uses.go", "not_imported")]));
 }
 
-/// A static import and an import of a nested class are written with the
-/// class that holds the name: they import from that class's package too.
 #[test]
-fn a_java_static_or_nested_import_is_of_the_package_of_its_class() {
-    for from in ["lib.codec", "lib.codec.Reader"] {
-        let v = call(json!({"symbol": "Widget", "from": from, "path": "java/**"}));
-        assert_eq!(
-            labels(&v),
-            want(&[
-                ("java/Nested.java", "imported"),
-                ("java/Static.java", "imported"),
-                ("java/StaticAll.java", "imported"),
-                // `lib.codec.fast` is another package.
-                ("java/SubPackage.java", "not_imported"),
-            ]),
-            "{from}"
-        );
+fn a_rust_use_counts_for_every_module_on_its_path() {
+    let rs = |from: &str| {
+        labels(&call(
+            json!({"symbol": "OpenStream", "from": from, "path": "rs/**"}),
+        ))
+    };
+    let stream = want(&[
+        // `extern crate codec;`: `codec::stream::..` is reachable through
+        // it, and whether the file goes that way is not in its imports.
+        ("rs/crate_root.rs", "unknown"),
+        ("rs/direct.rs", "imported"),
+        ("rs/glob.rs", "imported"),
+        ("rs/global.rs", "imported"),
+        // In a group, over a comment and a line break.
+        ("rs/group.rs", "imported"),
+        // A macro in the file writes a `use`.
+        ("rs/macro.rs", "unknown"),
+        // `codec::streams` and `codecs::stream` are other modules.
+        ("rs/near.rs", "not_imported"),
+        ("rs/none.rs", "not_imported"),
+        ("rs/parent.rs", "imported"),
+        // `crate::codec::stream` is `x::codec::stream` for the crate's
+        // name `x`, never `codec::stream`.
+        ("rs/relative.rs", "not_imported"),
+        // `super::stream` is `codec::stream` in a file of `codec`: where
+        // the file is, the table does not say.
+        ("rs/sibling.rs", "unknown"),
+    ]);
+    assert_eq!(rs("codec::stream"), stream);
+    // A leading `::` is not part of the module, on either side.
+    assert_eq!(rs("::codec::stream"), stream);
+    assert_eq!(
+        rs("crate::codec::stream")
+            .into_iter()
+            .filter(|(_, l)| l == "imported")
+            .collect::<Vec<_>>(),
+        want(&[("rs/relative.rs", "imported")])
+    );
+    // The item itself, and the crate.
+    assert_eq!(
+        rs("codec::stream::OpenStream"),
+        want(&[
+            ("rs/crate_root.rs", "unknown"),
+            ("rs/direct.rs", "imported"),
+            // A glob or the parent module may bring it in.
+            ("rs/glob.rs", "unknown"),
+            ("rs/global.rs", "imported"),
+            ("rs/group.rs", "imported"),
+            ("rs/macro.rs", "unknown"),
+            ("rs/near.rs", "not_imported"),
+            ("rs/none.rs", "not_imported"),
+            ("rs/parent.rs", "unknown"),
+            ("rs/relative.rs", "not_imported"),
+            ("rs/sibling.rs", "unknown"),
+        ])
+    );
+    // Under the crate's own name, the `crate::` path may be the module.
+    assert_eq!(
+        rs("acme::codec::stream")
+            .into_iter()
+            .filter(|(_, l)| l != "not_imported")
+            .collect::<Vec<_>>(),
+        want(&[
+            ("rs/macro.rs", "unknown"),
+            ("rs/relative.rs", "unknown"),
+            ("rs/sibling.rs", "unknown"),
+        ])
+    );
+    assert_eq!(
+        rs("codec"),
+        want(&[
+            ("rs/crate_root.rs", "imported"),
+            ("rs/direct.rs", "imported"),
+            ("rs/glob.rs", "imported"),
+            ("rs/global.rs", "imported"),
+            ("rs/group.rs", "imported"),
+            ("rs/macro.rs", "unknown"),
+            ("rs/near.rs", "imported"),
+            ("rs/none.rs", "not_imported"),
+            ("rs/parent.rs", "imported"),
+            // A file of the crate `codec` itself may say `crate::`.
+            ("rs/relative.rs", "unknown"),
+            ("rs/sibling.rs", "unknown"),
+        ])
+    );
+    // Whole names only.
+    for from in ["codec::str", "cod", "codec::stream::Open", "codec::"] {
+        let got = rs(from);
+        assert!(got.iter().all(|(_, l)| l != "imported"), "{from}: {got:?}");
     }
-    // The package above is not imported by a class two levels down.
-    let v = call(json!({"symbol": "Widget", "from": "lib", "path": "java/**"}));
-    assert!(labels(&v).iter().all(|(_, l)| l == "not_imported"), "{v}");
 }
 
-/// A re-export loads its module, and a loader call the table cannot list
-/// leaves the file unknown.
 #[test]
-fn reexports_and_loader_calls_are_not_grounds_for_not_imported() {
-    let v =
-        call(json!({"symbol": "Widget", "from": "example.com/lib/codec", "path": "{js,py}/**"}));
+fn a_c_include_is_matched_on_its_path_as_written() {
+    let v = call(json!({"symbol": "OpenStream", "from": "codec/stream.h", "path": "c/**"}));
     assert_eq!(
         labels(&v),
         want(&[
-            ("js/member_require.js", "unknown"),
-            ("js/reexport.ts", "imported"),
-            ("js/reexport_all.js", "imported"),
-            ("js/reexport_other.js", "not_imported"),
-            ("py/loader.py", "unknown"),
+            // `#include STREAM_H`: a path that is not written there.
+            ("c/macro.c", "unknown"),
+            // C++ modules are not read.
+            ("c/modules.cpp", "unknown"),
+            ("c/none.c", "not_imported"),
+            // `stream.h` may be the same file, found another way.
+            ("c/other.c", "unknown"),
+            // Quotes and angle brackets alike.
+            ("c/sys.cpp", "imported"),
+            ("c/uses.c", "imported"),
         ])
     );
+    for from in ["codec", "codec/stream", "<codec/stream.h>", "stream.hpp"] {
+        let v = call(json!({"symbol": "OpenStream", "from": from, "path": "c/{uses.c,sys.cpp}"}));
+        assert!(labels(&v).iter().all(|(_, l)| l == "not_imported"), "{v}");
+    }
+    let v = call(json!({"symbol": "OpenStream", "from": "stdio.h", "path": "c/macro.c"}));
+    assert_eq!(labels(&v), want(&[("c/macro.c", "imported")]));
 }
 
 #[test]
@@ -341,15 +472,15 @@ fn the_imports_filter_is_explicit_and_counts_still_cover_every_row() {
     let c = &v["ok"]["results"]["counts"];
     assert_eq!(c["rows"], all["ok"]["results"]["counts"]["rows"]);
     assert_eq!(c["by_import"], all["ok"]["results"]["counts"]["by_import"]);
-    assert_eq!(c["selected"], 8);
-    assert_eq!(c["returned"], 8);
+    assert_eq!(c["selected"], 7);
+    assert_eq!(c["returned"], 7);
     assert!(labels(&v).iter().all(|(_, l)| l != "not_imported"), "{v}");
     assert_eq!(
         v["ok"]["results"]["imports_filter"],
         json!(["imported", "unknown"])
     );
     assert!(
-        v["text"].as_str().unwrap().contains("8 pass the filters"),
+        v["text"].as_str().unwrap().contains("7 pass the filters"),
         "{v}"
     );
 }
@@ -399,4 +530,78 @@ fn a_cursor_is_bound_to_from_and_the_filter() {
         let v = call(other.clone());
         assert!(v.get("err").is_some(), "{other}: {v}");
     }
+}
+
+#[test]
+fn a_file_that_loads_the_module_in_its_languages_terms_is_never_not_imported() {
+    let of = |from: &str, path: &str| {
+        let v = call(json!({"symbol": "rvSym", "from": from, "path": path}));
+        let l = labels(&v);
+        assert_eq!(l.len(), 1, "{from} {path}: {v}");
+        l[0].1.clone()
+    };
+    for (from, path, want) in [
+        // Java: a wildcard import of the package brings the class; an
+        // import of something inside the package or class names it.
+        ("lib.codec.Reader", "r/wild.java", "imported"),
+        ("lib.codec", "r/wild.java", "imported"),
+        ("lib.codec", "r/nested.java", "imported"),
+        ("lib.codec.Reader", "r/nested.java", "imported"),
+        ("lib.codec", "r/stat.java", "imported"),
+        ("lib.codec.Reader", "r/stat.java", "imported"),
+        ("lib.codec", "r/other.java", "not_imported"),
+        ("lib.cod", "r/wild.java", "not_imported"),
+        // Python: a from-import of a submodule loads its parents; a star
+        // import may bring a submodule.
+        ("lib.codec", "r/deep.py", "imported"),
+        ("lib", "r/deep.py", "imported"),
+        ("lib.codec", "r/star.py", "imported"),
+        ("lib.codec", "r/abs.py", "not_imported"),
+        // A relative import names a module this file cannot spell out:
+        // a miss is not known to be one.
+        ("lib.codec", "r/rel.py", "unknown"),
+        ("lodash", "r/rel.js", "unknown"),
+        ("./codec.js", "r/rel.js", "imported"),
+        // JavaScript: a subpath of a package, the node: prefix, a
+        // re-export.
+        ("lodash", "r/sub.js", "imported"),
+        ("lodash/map", "r/sub.js", "imported"),
+        ("fs", "r/node.js", "imported"),
+        ("node:fs", "r/node.js", "imported"),
+        ("lodash", "r/reexp.js", "imported"),
+        ("lodash", "r/none.js", "not_imported"),
+        ("lod", "r/sub.js", "not_imported"),
+    ] {
+        assert_eq!(of(from, path), want, "from {from} in {path}");
+    }
+}
+
+#[test]
+fn a_filtered_answer_pages_to_its_end() {
+    let a = json!({"symbol": "NewDecoder", "from": "example.com/lib/codec",
+                   "imports": ["imported", "unknown"], "limit": 3});
+    let mut seen = Vec::new();
+    let mut args = a.clone();
+    for _ in 0..10 {
+        let v = call(args.clone());
+        let r = &v["ok"]["results"];
+        for row in r["results"].as_array().unwrap() {
+            seen.push((
+                row["path"].as_str().unwrap().to_string(),
+                row["line"].as_u64().unwrap(),
+                row["col_start"].as_u64().unwrap(),
+            ));
+        }
+        match r["cursor"].as_str() {
+            Some(c) => {
+                args = a.clone();
+                args["cursor"] = json!(c);
+            }
+            None => break,
+        }
+    }
+    let n = seen.len();
+    seen.sort();
+    seen.dedup();
+    assert_eq!((n, seen.len()), (7, 7), "{seen:?}");
 }
