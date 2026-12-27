@@ -133,9 +133,10 @@ uncaptured definition, not a resolved reference. lf_nav_definitions lists \
 definitions first, lf_nav_references code first; roles filters explicitly \
 and counts always cover every row. To tell same-named symbols apart, pass \
 from, the defining module as an import statement writes it (encoding/json): \
-each row then says whether its file imports it (imported, not_imported, or \
-unknown when its imports could not all be read; nothing is resolved, so a \
-file inside that module is not_imported), and imports filters on that label. \
+each row then says whether its file imports it (imported; in_module when \
+the file looks like part of that module itself; not_imported; or unknown \
+when its imports could not all be read), and imports filters on that label: \
+keep imported, in_module and unknown to lose nothing likely. \
 Scope: repo (with ref), or \
 repos/refs/path as search_code, or deps_of_repo/dependents of a repo where \
 the server has a dependency graph.";
@@ -236,6 +237,10 @@ pub const MAX_FROM_BYTES: usize = 256;
 pub enum ImportLabel {
     /// An import statement of the file names the module.
     Imported,
+    /// No import names it, and the file's own place (its repository id
+    /// and path) ends as the module's name does: a file of the module
+    /// itself, which needs no import. A guess from names, said as one.
+    InModule,
     /// Every import of the file was read and none loads it. A file of the
     /// module itself needs no import. A Rust path written in full where
     /// it is used (`a::b::c()`) and a C header included by another header
@@ -255,8 +260,9 @@ pub enum ImportLabel {
 
 impl ImportLabel {
     /// Every label, in response order.
-    pub const ALL: [ImportLabel; 3] = [
+    pub const ALL: [ImportLabel; 4] = [
         ImportLabel::Imported,
+        ImportLabel::InModule,
         ImportLabel::NotImported,
         ImportLabel::Unknown,
     ];
@@ -265,6 +271,7 @@ impl ImportLabel {
     pub const fn name(self) -> &'static str {
         match self {
             ImportLabel::Imported => "imported",
+            ImportLabel::InModule => "in_module",
             ImportLabel::NotImported => "not_imported",
             ImportLabel::Unknown => "unknown",
         }
@@ -466,7 +473,62 @@ fn rust_import_label(t: &lanternfish_nav::ImportTable, content: &[u8], from: &[u
     }
 }
 
-/// The label of a file with nav source `src` and content `content`.
+/// Whether a file at `path` of the repository `repo` is, by its place,
+/// inside the module `from`: a file of a package uses the package's
+/// names with no import, so "no import names it" says nothing there.
+///
+/// The module's parts (split on `/`, on `.` for Java and Python, on `::`
+/// for Rust; a Go major-version part `v2` left out) are compared, from
+/// the end, with the parts of `repo/dir`, plus the file's own name
+/// without its extension where a file is a module (Python, Rust; not
+/// `__init__`, `mod`, `lib` or `main`). They agree when the last two
+/// parts do, or the only part of a one-part module. In the dotted
+/// languages `from` may also name a member of the module (a class, a
+/// function), so it is tried without its last part too.
+///
+/// Names only, and only the row's own: nothing is read or resolved. It
+/// can be wrong both ways (a vendored copy, a module whose directory is
+/// named otherwise), which is why the answer is a label of its own.
+fn in_module(grammar: Grammar, repo: &str, path: &str, from: &str) -> bool {
+    let sep = match grammar {
+        Grammar::Java | Grammar::Python => ".",
+        Grammar::Rust => "::",
+        _ => "/",
+    };
+    let major = |p: &str| {
+        grammar == Grammar::Go
+            && p.len() > 1
+            && p.starts_with('v')
+            && p[1..].bytes().all(|b| b.is_ascii_digit())
+    };
+    let module: Vec<&str> = from
+        .split(sep)
+        .filter(|p| !p.is_empty() && !major(p))
+        .collect();
+    let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+    let mut place: Vec<&str> = repo
+        .split('/')
+        .chain(dir.split('/'))
+        .filter(|p| !p.is_empty())
+        .collect();
+    if matches!(grammar, Grammar::Python | Grammar::Rust) {
+        let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+        if !matches!(stem, "__init__" | "mod" | "lib" | "main") {
+            place.push(stem);
+        }
+    }
+    let agrees = |module: &[&str]| {
+        let need = module.len().min(2);
+        need > 0
+            && place.len() >= need
+            && module[module.len() - need..] == place[place.len() - need..]
+    };
+    let member_form = matches!(grammar, Grammar::Java | Grammar::Python | Grammar::Rust);
+    agrees(&module) || (member_form && module.len() > 1 && agrees(&module[..module.len() - 1]))
+}
+
+/// The label of a file with nav source `src` and content `content`,
+/// before its place is looked at ([`in_module`]).
 ///
 /// `not_imported` is said only of a file whose every import was read,
 /// none of which loads `from` and none of which is relative: a relative
@@ -1847,6 +1909,16 @@ pub fn call_with_stop(
                 }
             }),
         };
+        // A file that no import ties to the module, in the module's own
+        // place: from the row's own repository id and path.
+        let import = match (import, &c.from, grammar) {
+            (Some(ImportLabel::NotImported), Some(from), Some(gr))
+                if in_module(gr, ctx.ref_name(&g.rf).0, &g.path, from) =>
+            {
+                Some(ImportLabel::InModule)
+            }
+            (l, _, _) => l,
+        };
         if let (Some(l), Some(by)) = (import, by_import.as_mut()) {
             *by.entry(l.name()).or_default() += occs.len() as u64;
         }
@@ -2157,10 +2229,10 @@ pub fn definitions() -> Vec<Value> {
                   "items": {"type": "string", "enum": ["definition", "code", "comment", "string", "unparsed"]},
                   "description": "keep only these roles; counts still cover every row"},
         "from": {"type": "string", "minLength": 1, "maxLength": MAX_FROM_BYTES,
-                 "description": "a module exactly as an import statement writes it (encoding/json, java.util, lodash, a.b for Python): each row then says whether its file imports it (imported, not_imported, or unknown when the file's imports are not all readable or one is relative). A package also matches its subpaths and submodules. Nothing is resolved: a file inside the module itself needs no import and is not_imported"},
+                 "description": "a module exactly as an import statement writes it (encoding/json, java.util, lodash, a.b for Python): each row then says whether its file imports it: imported; in_module (no import, but the file's repo and path end as the module's name does, so it is probably a file of the module itself, which needs none); not_imported; or unknown when the file's imports are not all readable or one is relative. A package also matches its subpaths and submodules. Nothing is resolved; in_module is a guess from names"},
         "imports": {"type": "array", "minItems": 1,
-                    "items": {"type": "string", "enum": ["imported", "not_imported", "unknown"]},
-                    "description": "with from: keep only rows with these labels; counts still cover every row. Keep unknown unless you mean to miss files whose imports could not be read"},
+                    "items": {"type": "string", "enum": ["imported", "in_module", "not_imported", "unknown"]},
+                    "description": "with from: keep only rows with these labels; counts still cover every row. Keep in_module (the definition and same-package uses are there) and unknown unless you mean to miss them"},
         "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT,
                   "description": "rows returned"},
         "snapshot": {"type": "string", "description": "snapshot token from an earlier response (pins the index state)"},
@@ -2207,7 +2279,7 @@ pub fn definitions() -> Vec<Value> {
                  definition rows. {common}\nExamples:\n\
                  {{\"symbol\": \"parseConfig\"}}\n\
                  {{\"symbol\": \"Widget\", \"repo\": \"host/acme/lib\", \"scope\": \"dependents\"}}\n\
-                 {{\"symbol\": \"NewDecoder\", \"from\": \"encoding/json\", \"imports\": [\"imported\", \"unknown\"]}}"
+                 {{\"symbol\": \"NewDecoder\", \"from\": \"encoding/json\", \"imports\": [\"imported\", \"in_module\", \"unknown\"]}}"
             ),
             "inputSchema": schema,
             "annotations": ann("Find references"),

@@ -85,8 +85,9 @@ pub fn concise(tool: &str, r: &Value) -> String {
     // "none imported" is said and not left out.
     if let (Some(from), Some(by)) = (r.get("from").and_then(Value::as_str), c.get("by_import")) {
         out.push(format!(
-            "{AT_IMPORTS}{from}: imported {}, not_imported {}, unknown {}",
+            "{AT_IMPORTS}{from}: imported {}, in_module {}, not_imported {}, unknown {}",
             n(by, "imported"),
+            n(by, "in_module"),
             n(by, "not_imported"),
             n(by, "unknown")
         ));

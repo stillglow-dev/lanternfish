@@ -98,6 +98,27 @@ fn specs() -> Vec<RepoSpec> {
                 f("r/rel.js", "import c from \"./codec.js\";\nrvSym();\n"),
                 f("r/reexp.js", "export * from \"lodash\";\nrvSym();\n"),
                 f("r/none.js", "import x from \"lodashx\";\nrvSym();\n"),
+                // Files inside the module asked for need no import of it.
+                f("lib/codec/impl.go", "package codec\n\nfunc inSym() {}\n"),
+                f(
+                    "lib/codec/sub/deep.go",
+                    "package sub\n\nfunc g() { inSym() }\n",
+                ),
+                f(
+                    "other/codec/x.go",
+                    "package codec\n\nfunc g() { inSym() }\n",
+                ),
+                f(
+                    "src/main/java/lib/codec/Same.java",
+                    "package lib.codec;\n\nclass Same { void f() { inSym(); } }\n",
+                ),
+                f(
+                    "src/main/java/lib/other/Far.java",
+                    "package lib.other;\n\nclass Far { void f() { inSym(); } }\n",
+                ),
+                f("py/lib/codec.py", "def inSym():\n    pass\n"),
+                f("py/lib/codec/__init__.py", "import os\n\ninSym()\n"),
+                f("py/lib/else.py", "import os\n\ninSym()\n"),
                 f("docs/notes.md", "Call NewDecoder first.\n"),
                 // Rust and C: one symbol of their own, `OpenStream`.
                 f(
@@ -298,6 +319,7 @@ fn rows_are_labelled_by_the_files_own_imports() {
     assert_eq!(
         by["imported"].as_u64().unwrap()
             + by["not_imported"].as_u64().unwrap()
+            + by["in_module"].as_u64().unwrap()
             + by["unknown"].as_u64().unwrap(),
         c["rows"].as_u64().unwrap()
     );
@@ -312,7 +334,9 @@ fn rows_are_labelled_by_the_files_own_imports() {
         "{text}"
     );
     assert!(
-        text.contains("imports of example.com/lib/codec: imported 4, not_imported 6, unknown 3"),
+        text.contains(
+            "imports of example.com/lib/codec: imported 4, in_module 0, not_imported 6, unknown 3"
+        ),
         "{text}"
     );
 }
@@ -604,4 +628,58 @@ fn a_filtered_answer_pages_to_its_end() {
     seen.sort();
     seen.dedup();
     assert_eq!((n, seen.len()), (7, 7), "{seen:?}");
+}
+
+#[test]
+fn a_file_inside_the_module_is_in_module_and_never_not_imported() {
+    let of = |from: &str, path: &str| {
+        let v = call(json!({"symbol": "inSym", "from": from, "path": path}));
+        let l = labels(&v);
+        assert_eq!(l.len(), 1, "{from} {path}: {v}");
+        l[0].1.clone()
+    };
+    for (from, path, want) in [
+        // Go: the directory is the package; a major-version part of the
+        // import path is not a directory.
+        ("example.com/lib/codec", "lib/codec/impl.go", "in_module"),
+        ("example.com/lib/v2/codec", "lib/codec/impl.go", "in_module"),
+        (
+            "example.com/lib/codec",
+            "lib/codec/sub/deep.go",
+            "not_imported",
+        ),
+        // Two trailing parts must agree: another codec is not this one.
+        ("example.com/lib/codec", "other/codec/x.go", "not_imported"),
+        // A one-part module agrees on its one part.
+        ("codec", "other/codec/x.go", "in_module"),
+        // Java: the package, or a class of it.
+        (
+            "lib.codec",
+            "src/main/java/lib/codec/Same.java",
+            "in_module",
+        ),
+        (
+            "lib.codec.Reader",
+            "src/main/java/lib/codec/Same.java",
+            "in_module",
+        ),
+        (
+            "lib.codec",
+            "src/main/java/lib/other/Far.java",
+            "not_imported",
+        ),
+        // Python: the module's own file, or its package's.
+        ("lib.codec", "py/lib/codec.py", "in_module"),
+        ("lib.codec", "py/lib/codec/__init__.py", "in_module"),
+        ("lib.codec.NewDecoder", "py/lib/codec.py", "in_module"),
+        ("lib.codec", "py/lib/else.py", "not_imported"),
+    ] {
+        assert_eq!(of(from, path), want, "from {from} in {path}");
+    }
+    // The label is counted, shown and filtered like the others.
+    let v = call(json!({"symbol": "inSym", "from": "lib.codec", "imports": ["in_module"]}));
+    let c = &v["ok"]["results"]["counts"];
+    assert_eq!(c["by_import"]["in_module"], 3, "{v}");
+    assert_eq!(c["selected"], 3);
+    assert!(v["text"].as_str().unwrap().contains("in_module]"), "{v}");
 }
