@@ -1291,6 +1291,7 @@ fn run_python(
             }
         }
     }
+    let work = Budget::new(out.limits.max_steps / REQUIREMENTS_STEP);
     for (dir, d) in &drafts {
         let Some(info) = dir_modules.get(dir) else {
             continue;
@@ -1318,6 +1319,7 @@ fn run_python(
                 &mut stack,
                 &parsed_reqs,
                 &mut read,
+                &work,
                 &by_path,
                 &dir_modules,
             );
@@ -2420,11 +2422,20 @@ fn strip_extras(p: &str) -> &str {
     }
 }
 
+/// The steps of [`Limits::max_steps`] that one here counts as: it is a line
+/// with `-r` that is followed.
+const REQUIREMENTS_STEP: usize = 10;
+/// The steps that a requirement takes: it has a row for each module.
+const REQUIREMENTS_ROW: usize = 10;
+
 /// The rows of the requirements file `f` for the module of `info`, and of the
 /// files that it includes. `stack` has the files on the way to it, and `read`
 /// what was read for this module: a file gives the same rows and notes when it
 /// is reached again with the same scope and at the same depth, so it is read
-/// once for these, however many ways lead to it.
+/// once for these, however many ways lead to it. Each module has its own rows,
+/// so there is an end to the `work` of all of them together: past it a file
+/// that a module has itself still gives its own lines, and says that not all
+/// that it includes were followed.
 #[allow(clippy::too_many_arguments)]
 fn emit_requirements<'r>(
     out: &mut Out<'_>,
@@ -2434,6 +2445,7 @@ fn emit_requirements<'r>(
     stack: &mut Vec<String>,
     parsed: &HashMap<String, Vec<ReqEntry>>,
     read: &mut HashSet<(Scope, usize, &'r str)>,
+    work: &Budget,
     by_path: &HashMap<&'r str, &'r SourceFile>,
     dir_modules: &HashMap<String, PyModuleInfo>,
 ) {
@@ -2443,8 +2455,25 @@ fn emit_requirements<'r>(
     let Some(entries) = parsed.get(&f.path) else {
         return;
     };
+    let own = stack.first().and_then(|p| by_path.get(p.as_str()));
+    let own = own.copied();
+    let cut = |out: &mut Out<'_>| {
+        if let Some(own) = own {
+            out.info(
+                own.at(None),
+                DiagCode::UnevaluatedExpression,
+                not_in_full::WORK,
+            );
+        }
+    };
     for e in entries {
-        step(1);
+        let more = work.spend(match e {
+            ReqEntry::Dep(_) => REQUIREMENTS_ROW,
+            ReqEntry::Include { .. } => 1,
+        });
+        if !more && stack.len() > 1 {
+            return cut(out);
+        }
         match e {
             ReqEntry::Dep(d) => {
                 let d = RawDep {
@@ -2482,6 +2511,10 @@ fn emit_requirements<'r>(
                 if stack.contains(&path) {
                     continue;
                 }
+                if !more {
+                    cut(out);
+                    continue;
+                }
                 if stack.len() > out.limits.max_indirection {
                     out.warn(
                         prov,
@@ -2502,6 +2535,7 @@ fn emit_requirements<'r>(
                     stack,
                     parsed,
                     read,
+                    work,
                     by_path,
                     dir_modules,
                 );
@@ -11750,6 +11784,62 @@ not a requirement !!
         // A way through more of them than are followed is told.
         let caps = out.diagnostics.iter();
         assert!(caps.filter(|d| d.code == DiagCode::DepthCap).count() > 0);
+    }
+
+    /// The same with each file in a folder of its own, so that each is a
+    /// module: there is an end to the work of all of them together, and one
+    /// whose files were not all followed says so.
+    #[test]
+    fn requirements_of_many_modules_have_an_end() {
+        let files = |n: usize| -> Vec<SourceFile> {
+            let text = |i: usize| {
+                let others = (0..n).filter(|j| *j != i);
+                let all: String = others
+                    .map(|j| format!("-r ../d{j}/requirements.txt\n"))
+                    .collect();
+                format!("{all}p{i}==1.{i}\n")
+            };
+            (0..n)
+                .map(|i| file(&format!("d{i}/requirements.txt"), &text(i)))
+                .collect()
+        };
+        // The modules that say so. Each other one has all rows, and these
+        // have those of their own file at least.
+        let cut = |n: usize, max_steps: usize| {
+            let files = files(n);
+            let limits = Limits {
+                max_steps,
+                ..Limits::DEFAULT
+            };
+            let mut out = None;
+            let steps = crate::work::steps_of(|| out = Some(run_with(&files, &limits)));
+            let out = out.unwrap();
+            assert_eq!(out.modules.len(), n);
+            let mut noted = 0;
+            for (i, m) in out.modules.iter().enumerate() {
+                let is = |d: &&Diagnostic| {
+                    d.message == not_in_full::WORK && d.provenance.path == m.manifest_path
+                };
+                let notes = out.diagnostics.iter().filter(is).count();
+                assert!(notes < 2, "{} {notes}", m.path);
+                noted += notes;
+                let rows = out.dependencies.iter();
+                let rows = rows.filter(|d| d.module.0 as usize == i);
+                let names: HashSet<&str> = rows.map(|d| d.coordinate.name.as_str()).collect();
+                let own = m.path.replace('d', "p");
+                assert!(names.contains(own.as_str()), "{}", m.path);
+                assert!(notes == 1 || names.len() == n, "{} {}", m.path, names.len());
+            }
+            (noted, steps)
+        };
+        assert_eq!(cut(20, Limits::DEFAULT.max_steps).0, 0);
+        let most = 1_000_000;
+        let (few, few_steps) = cut(20, most);
+        let (many, many_steps) = cut(40, most);
+        assert!(few < 20 && many > few, "{few} {many}");
+        // What is over it are the lines of the files, which are read once.
+        assert!(few_steps < 2 * most as u64, "{few_steps}");
+        assert!(many_steps < 2 * most as u64, "{many_steps}");
     }
 
     /// Two files that include a third: it has one row for each requirement,

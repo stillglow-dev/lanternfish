@@ -1918,7 +1918,8 @@ pub fn publishes(
     })
 }
 
-/// The ecosystems of what `repos` publish, over the refs that `vis` sees.
+/// The ecosystems of what `repos` publish, over the refs that `vis` sees, and
+/// git submodules: these take a repository itself, whatever it publishes.
 pub fn published_ecosystems(
     conn: &Connection,
     repos: &BTreeSet<String>,
@@ -1930,6 +1931,7 @@ pub fn published_ecosystems(
           WHERE p.indexed = 1",
     )?;
     let mut out = BTreeSet::new();
+    out.extend((!repos.is_empty()).then_some(Ecosystem::GitSubmodule));
     for r in st.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,

@@ -323,6 +323,8 @@ use crate::version::{Scheme, Version};
 /// no note of a chain that is too deep for a file that was read on a shorter way.
 /// And what the parents of a Maven build manage is stored for its modules up to a
 /// number of rows for the snapshot; a module without it says `managed_cap`.
+/// There is a limit to what the modules of a snapshot follow of requirements files,
+/// and one that is over it has a note.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
 pub const RESOLVER_VERSION: &str = "80";

@@ -309,8 +309,9 @@ pub struct Limits {
     /// Deepest property interpolation / include / parent chain.
     pub max_indirection: usize,
     /// Most steps to evaluate the MSBuild projects or npm packages of one
-    /// snapshot. Many of them can share a file, and a short text can stand
-    /// for a long one. What is left out is noted.
+    /// snapshot, or to follow its requirements files. Many of them can share
+    /// a file, and a short text can stand for a long one. What is left out is
+    /// noted.
     pub max_steps: usize,
     /// Most rows that the facts of what the POMs of one snapshot manage may
     /// have in the graph. Each module has all that its parents manage, so a
