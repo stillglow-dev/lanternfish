@@ -269,6 +269,51 @@ use crate::version::{Scheme, Version};
 /// is for. 76: what a loop of settings includes is never passed over, and a
 /// condition holds for each name that stands for the project or for the text that it
 /// asks.
+/// The third is of Python, was made beside 17 to 76 and had numbers of its own. Its
+/// 17: a Python package that uv takes from several places has a row for each, or a
+/// note; the value that a `replace` gives an `// indirect` requirement is in its row;
+/// and a package that a lockfile takes from a folder has a row. 18: each of two
+/// requirements on one line has a row for each place, and so has each entry of a list
+/// of Poetry; a build requirement keeps its extras and gives a locked package no
+/// scope; and an override of uv is noted. 26: one entry of Poetry is read as a list
+/// of them, its place counts for `[project]` too, a requirement for versions of
+/// Python that the project leaves out has no value, and a source of uv can be the
+/// workspace or a URL of an override. 37: each version of a package in a lockfile has
+/// the scope of what needs it, a uv workspace is for the versions of Python of all
+/// its projects, and a note on the place of a package has a code of its own. 35 and
+/// 36 were taken beside it. 43: a version in a `uv.lock` or `poetry.lock` has a row
+/// for each scope that needs it, on some version of Python and platform, and says so
+/// when there is none; a requirement stands for every version that it can get; and
+/// the extras of a package are followed. 38 to 42 were taken beside it. 52: a version
+/// in a `poetry.lock` without groups is certain only when it is there whichever
+/// Poetry reads the lockfile, optional packages have a say in it, and one that a
+/// group or an extra brings may be there at run time; a release of a platform tells
+/// environments apart; the `environments` of uv count for what is declared; and the
+/// note on another version is for another version only. 44 to 51 were taken beside
+/// it. 55: where versions of uv compare a release or the name of a platform
+/// differently, or versions of Poetry differ on what is optional, the version of the
+/// tool decides; a declaration says of a locked version what the rows of the lockfile
+/// say; and a pin of a requirements file that differs from the lockfile is noted
+/// again. 53 and 54 were taken beside it. 58: what an extra of a `poetry.lock`
+/// without groups brings is told apart for each version of Poetry, by names or by the
+/// markers on the way; what a group needs too is not there at run time for that; and
+/// past any limit on the comparisons of a lockfile what rests on them is not certain.
+/// 56 and 57 were taken beside it. 71: an optional package of a `poetry.lock` that is
+/// named again goes by the marker of its extra, a version that the lockfile has twice
+/// has one answer, a category does not say that something is installed, and what only
+/// a Poetry installs that chooses the versions again has a row. 59 to 70 were taken
+/// beside it. 73: the extras of its own package that an extra of a `poetry.lock`
+/// names are followed, as Poetry from 2.1 on does; a version that only a Poetry
+/// installs that goes by the groups of the lockfile is not certain; and an entry from
+/// a URL, a repository or a path is there for what names it. 72 was taken beside it.
+/// 75: where nothing names such a place the highest version is there, wherever it is
+/// from; each entry of a list with a place in it counts under its own marker; and a
+/// version that is open since the limit of steps was reached says so. 74 was taken
+/// beside it. 77: what may be there makes no other version of a `poetry.lock`
+/// certain; the table of Poetry narrows what `[project]` lists and asks for nothing
+/// beside it; places are compared as Poetry compares them; and what only a Poetry
+/// installs that chooses among several versions again has a row. 76 was taken beside
+/// it.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
 pub const RESOLVER_VERSION: &str = "78";

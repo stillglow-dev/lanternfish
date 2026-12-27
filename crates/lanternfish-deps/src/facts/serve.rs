@@ -18,12 +18,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Result, bail};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
 use super::eco::LOWEST_APPLICABLE;
 use super::{Fact, Selection, Slot, Source, select};
 use crate::model::{Coordinate, Ecosystem, SDK_BASELINE, Scope};
+use crate::python_dotnet::{
+    LEFT_OUT_BY_MARKER, NOT_IN_PROJECT_CODE, NOT_SAID, is_one_of, locked_reason, version_in_reason,
+};
 use crate::query::{self, EdgeOut, Visible, cite, scope_rank};
 use crate::version::{Asked, Rules};
 
@@ -113,6 +116,11 @@ impl SelOut {
     }
 }
 
+/// Whether a reason, which has what it is about after its code, is `code`.
+fn has_code(reason: Option<&str>, code: &str) -> bool {
+    reason.and_then(|r| r.split_whitespace().next()) == Some(code)
+}
+
 /// The selected `build` value of an edge, compact (design §6.3).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ResolvedOut {
@@ -175,6 +183,23 @@ impl Settles {
 }
 
 impl ResolvedOut {
+    /// Whether it is that of a requirement for versions of Python which the
+    /// project leaves out: no version is missing.
+    pub fn is_left_out(&self) -> bool {
+        has_code(self.reason.as_deref(), LEFT_OUT_BY_MARKER)
+    }
+
+    /// Whether it is that of a lockfile which does not say that it is there.
+    pub(crate) fn is_not_said(&self) -> bool {
+        self.source == "locked" && self.kind == "range"
+            || has_code(self.reason.as_deref(), NOT_SAID)
+    }
+
+    /// Whether every tool installs something for the requirement.
+    pub(crate) fn may_be_built(&self) -> bool {
+        !self.is_left_out() && !has_code(self.reason.as_deref(), NOT_IN_PROJECT_CODE)
+    }
+
     fn of(s: &Selection, settles: Settles, rules: Rules) -> Self {
         ResolvedOut {
             settles,
@@ -284,19 +309,22 @@ pub fn edge_resolved(conn: &Connection, dep_id: i64, vis: &Visible) -> Result<Op
     if !super::store::has_build_facts(conn) {
         return Ok(None);
     }
+    // Two requirements on one line can have one row for both: one that no
+    // version of Python has comes last.
     let row: Option<(i64, i64, String)> = conn
         .prepare_cached(
             "SELECT f.id, f.module_id, m.manifest_path
                FROM bf_fact f JOIN module m ON m.id = f.module_id
               WHERE f.dependency_id = ?1
-              ORDER BY f.condition IS NOT NULL, f.condition, f.id LIMIT 1",
+              ORDER BY f.condition IS NOT NULL, f.condition,
+                       EXISTS (SELECT 1 FROM bf_candidate c
+                                WHERE c.fact_id = f.id AND c.slot = 'build'
+                                  AND substr(c.reason, 1, length(?2)) = ?2), f.id LIMIT 1",
         )?
-        .query_row(params![dep_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            e => Err(e),
-        })?;
+        .query_row(params![dep_id, LEFT_OUT_BY_MARKER], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()?;
     let Some((fid, mid, manifest)) = row else {
         return Ok(None);
     };
@@ -308,7 +336,45 @@ pub fn edge_resolved(conn: &Connection, dep_id: i64, vis: &Visible) -> Result<Op
     Ok(view(&fact, &sources, vis).map(|v| ResolvedOut::of(&v.build, v.settles, rules)))
 }
 
+/// The values of the build facts of the dependency rows `ids`, all of the
+/// module `module_id`, each with its scope and without its line. Two
+/// requirements on one line can have one row for both.
+pub(crate) fn row_values(
+    conn: &Connection,
+    module_id: i64,
+    ids: impl IntoIterator<Item = i64>,
+    vis: &Visible,
+) -> Result<Vec<(String, ResolvedOut)>> {
+    if !super::store::has_build_facts(conn) {
+        return Ok(Vec::new());
+    }
+    let sources = super::store::read_sources(conn, module_id)?;
+    // Rows of one file that follow each other are read together.
+    let mut runs: Vec<(i64, i64)> = Vec::new();
+    for id in ids {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == id => *last = id,
+            _ => runs.push((id, id)),
+        }
+    }
+    let mut out = Vec::new();
+    for run in runs {
+        for (scope, fact) in super::store::read_values(conn, run)? {
+            if let Some(v) = view(&fact, &sources, vis) {
+                let rules = Rules::of(fact.ecosystem, "");
+                out.push((scope, ResolvedOut::of(&v.build, v.settles, rules)));
+            }
+        }
+    }
+    Ok(out)
+}
+
 impl SelOut {
+    /// [`ResolvedOut::is_left_out`].
+    pub fn is_left_out(&self) -> bool {
+        has_code(self.reason.as_deref(), LEFT_OUT_BY_MARKER)
+    }
+
     /// Where the value lies against a range: `inside`, `outside`, `maybe`
     /// or `unresolved`.
     pub fn bucket(&self, asked: &Asked) -> &'static str {
@@ -320,19 +386,52 @@ impl SelOut {
             asked,
         )
     }
+
+    /// The version that an entry of a `poetry.lock` has, also when it is not said
+    /// whether the entry is installed.
+    pub fn version_in_poetry_lock(&self) -> Option<&str> {
+        let at = self.chain.last()?.cite.rsplit_once("#L")?.0;
+        if at.rsplit(['/', ':']).next() != Some("poetry.lock") {
+            return None;
+        }
+        match &self.reason {
+            Some(why) if has_code(Some(why), NOT_SAID) => version_in_reason(why),
+            Some(_) => None,
+            None => self.value.as_deref().filter(|_| self.kind == "exact"),
+        }
+    }
 }
 
 impl ResolvedOut {
     /// Where the value lies against a range: `inside`, `outside`, `maybe`
-    /// or `unresolved`.
+    /// or `unresolved`. A version of a lockfile that may not be there is outside
+    /// all the same when the range does not have it.
     pub fn bucket(&self, asked: &Asked) -> &'static str {
-        bucket(
+        let found = bucket(
             &self.kind,
             self.value.as_deref(),
             self.settles,
             self.rules,
             asked,
-        )
+        );
+        let locked = self.reason.as_deref().and_then(version_in_reason);
+        let kind = |v| if is_one_of(v) { "range" } else { "exact" };
+        match locked.map(|v| bucket(kind(v), Some(v), Settles::AsStated, self.rules, asked)) {
+            Some("outside") if found == "unresolved" => "outside",
+            Some("inside" | "maybe") if self.is_not_said() => "maybe",
+            _ => found,
+        }
+    }
+
+    /// Whether a line of a `uv.lock` or `poetry.lock` supplied the value: these
+    /// have a row for each scope that a version is there for.
+    pub(crate) fn is_of_scopes(&self) -> bool {
+        let at = self.cite.as_deref();
+        let path = at.and_then(|c| c.rsplit_once("#L")).map(|(p, _)| p);
+        path.is_some_and(|p| {
+            let name = p.rsplit(['/', ':']).next();
+            matches!(name, Some("uv.lock" | "poetry.lock"))
+        })
     }
 }
 
@@ -358,10 +457,28 @@ pub(super) fn bucket(
         (Settles::AsStated, "exact") => asked.version(rules, v),
         (Settles::AsStated, _) => asked.constraint(rules, v),
     };
-    match place {
+    let said = |place| match place {
         Some(true) => "inside",
         Some(false) => "outside",
         None => "maybe",
+    };
+    match place {
+        // Alternatives of a Python package that are no one range: where each of
+        // them lies.
+        None if asked.is_of(Ecosystem::Pypi)
+            && settles == Settles::AsStated
+            && kind != "exact"
+            && v.contains("||") =>
+        {
+            let mut all = v.split("||").map(|p| said(asked.constraint(rules, p)));
+            let first = all.next().unwrap_or("maybe");
+            if all.all(|b| b == first) {
+                first
+            } else {
+                "maybe"
+            }
+        }
+        place => said(place),
     }
 }
 
@@ -564,7 +681,7 @@ pub fn build_facts(
                         || ff.module.as_deref() == Some(r.module_path.as_str()))
             })
             .collect();
-        out.pins = query::fold(conn, &rows, vis)?;
+        out.pins = query::fold(conn, &rows, vis, false)?;
     }
     if !out.computed {
         return Ok(out);
@@ -978,10 +1095,6 @@ fn bucket_rank(b: Option<&str>) -> u8 {
     }
 }
 
-/// The graph's own value of a dependency row with no build fact: locked,
-/// else the declared constraint as a range. Without build facts nothing says
-/// whether an override, a patch or a `replace` changes what npm, Cargo and Go
-/// are given.
 /// How a build fact writes the version `v` of a row: in Gradle `1` is a lower
 /// bound, `>=1`, and `1!!` is 1 alone.
 fn as_fact(manifest: &str, v: &str) -> String {
@@ -993,13 +1106,34 @@ fn as_fact(manifest: &str, v: &str) -> String {
     }
 }
 
-fn graph_value(eco: Ecosystem, r: &query::DepRow, computed: bool) -> ResolvedOut {
+/// The graph's own value of a dependency row with no build fact: locked,
+/// else the declared constraint as a range. Without build facts nothing says
+/// whether an override, a patch or a `replace` changes what npm, Cargo and Go
+/// are given.
+pub(crate) fn graph_value(eco: Ecosystem, r: &query::DepRow, computed: bool) -> ResolvedOut {
     let rules = Rules::of(eco, &r.manifest_path);
     let c = Some(cite(&r.repo, &r.ref_name, &r.path, r.line));
+    let of_python = r.ecosystem == Ecosystem::Pypi.as_str();
+    let why = r.locked.as_deref().filter(|_| of_python);
+    let why = why.and_then(|l| Some(format!("{} {l}", locked_reason(l)?)));
     match (&r.locked, &r.constraint_raw) {
+        _ if why.is_some() => ResolvedOut {
+            value: None,
+            kind: "unresolved".into(),
+            source: "locked".into(),
+            reason: why,
+            cite: c,
+            notes: Vec::new(),
+            settles: Settles::AsStated,
+            rules,
+        },
         (Some(l), _) if !l.is_empty() => ResolvedOut {
             value: Some(l.clone()),
-            kind: "exact".into(),
+            kind: if of_python && is_one_of(l) {
+                "range".into()
+            } else {
+                "exact".into()
+            },
             source: "locked".into(),
             reason: None,
             cite: c,
@@ -1323,6 +1457,7 @@ pub fn resolved_versions(
     let unresolved_total = unresolved.len();
     let unresolved_at = unresolved
         .iter()
+        .filter(|r| !r.build.is_left_out())
         .map(|r| {
             (
                 r.repo.clone(),
@@ -1411,6 +1546,24 @@ mod tests {
 
     fn stated(kind: &str, value: Option<&str>, range: &Asked) -> &'static str {
         bucket(kind, value, Settles::AsStated, Rules::Ecosystem, range)
+    }
+
+    /// Alternatives of Python that are no one range are each compared.
+    #[test]
+    fn alternatives_are_in_one_bucket_only_together() {
+        let py = Ecosystem::Pypi;
+        let range = r(py, ">=2");
+        for (value, want) in [
+            (">=3 || ^2 || ==2.5", "inside"),
+            ("<1 || ==1.5", "outside"),
+            (">=1 || ==3.0", "maybe"),
+            (">=1 || <3", "maybe"),
+            (">=1 || !=5", "maybe"),
+            (">=1 || what", "maybe"),
+            ("<1 || what", "maybe"),
+        ] {
+            assert_eq!(stated("range", Some(value), &range), want, "{value}");
+        }
     }
 
     #[test]

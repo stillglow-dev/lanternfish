@@ -461,7 +461,10 @@ fn a_v2_graph_reads_as_not_computed() {
         )
         .unwrap();
     }
-    let conn = store::open_read_only(&path).unwrap();
+    let why = store::open_read_only(&path).unwrap_err().to_string();
+    assert!(why.contains("build the graph again"), "{why}");
+    // Nor would it be read as one that says it.
+    let conn = Connection::open(&path).unwrap();
     assert!(!store::has_published_form(&conn).unwrap());
     let deps = query::dependencies(
         &conn,

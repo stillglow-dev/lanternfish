@@ -25,20 +25,24 @@ use crate::resolve::{Resolved, Via};
 /// (`serving-incremental.md` §7.7). 4: build-fact tables
 /// (`docs/design/build-facts.md` §5), on top of 3. 5: the lockfile tables
 /// (`bf_lock*`) with other columns than the empty ones of 4, and an index of
-/// the unresolved dependencies.
-pub const SCHEMA_VERSION: &str = "5";
+/// the unresolved dependencies. 9: what a Gradle module says of a package in
+/// all (`bf_together`), the rows and the publications of which it is not known
+/// whether the module has them, and a Python version for each scope in which the
+/// lockfile has it, which 5 has none of. 6 to 8 are left out: changes made
+/// beside this one can have them.
+pub const SCHEMA_VERSION: &str = "9";
 
-/// The oldest schema [`open_read_only`] still accepts (read-only): every
-/// publishable row then reads as `unchecked` / `not_computed`.
+/// The schema without columns for what is published: every publishable row then
+/// reads as `unchecked` / `not_computed`.
 pub const SCHEMA_VERSION_V2: &str = "2";
 
-/// Every schema [`open_read_only`] opens: each one's tables are a subset of
-/// the next, but for the lockfile tables, which are only read in a graph that
-/// has them ([`crate::facts::store::has_lock_facts`]). What an older graph
+/// Every schema [`open_read_only`] opens. An older graph does not say which of
+/// its rows are not certain, and would be read as if all were: it has to be
+/// built again. What a graph of this schema that was made by other rules
 /// answers is marked as outdated ([`crate::facts::store::is_current`]). A
 /// graph without build facts reads every build-fact field as
 /// `not_computed` ([`crate::facts::store::has_build_facts`]).
-pub const READABLE_SCHEMA_VERSIONS: &[&str] = &["2", "3", "4", "5"];
+pub const READABLE_SCHEMA_VERSIONS: &[&str] = &[SCHEMA_VERSION];
 
 /// `meta` key of the `never_index_content` globs the lockfiles were left out
 /// by, a JSON list as written (`[]`: none). A graph without the key does not
@@ -683,7 +687,7 @@ fn write_rows(
                     ])?;
                 }
                 if d.coordinate.ecosystem != crate::model::Ecosystem::GitSubmodule
-                    && !d.source.is_pin()
+                    && d.source != crate::model::DepSource::Locked
                 {
                     dep_ids
                         .entry((
@@ -742,7 +746,7 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
         .with_context(|| format!("{} is not a lanternfish-deps graph", path.display()))?;
     anyhow::ensure!(
         READABLE_SCHEMA_VERSIONS.contains(&v.as_str()),
-        "graph schema {v} is not one of {READABLE_SCHEMA_VERSIONS:?} (read-only); rebuild it"
+        "graph schema {v} is not one of {READABLE_SCHEMA_VERSIONS:?}: build the graph again"
     );
     Ok(conn)
 }

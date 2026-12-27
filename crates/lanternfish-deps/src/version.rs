@@ -1454,6 +1454,11 @@ impl Asked {
         })
     }
 
+    /// Whether it is asked for a package of `ecosystem`.
+    pub fn is_of(&self, ecosystem: Ecosystem) -> bool {
+        self.ecosystem == ecosystem
+    }
+
     /// Where one installed version lies.
     pub fn version(&self, rules: Rules, version: &str) -> Option<bool> {
         let place = self

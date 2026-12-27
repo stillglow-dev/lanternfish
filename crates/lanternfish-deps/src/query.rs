@@ -24,6 +24,7 @@ use serde::Serialize;
 use crate::model::{
     Coordinate, Ecosystem, SDK_BASELINE, Scope, canonical_git_url, is_of_sdk, publish_unknown,
 };
+use crate::python_dotnet::{has_place, is_left_out};
 use crate::resolve::ForkClusters;
 use crate::version::{Asked, Rules};
 
@@ -791,6 +792,17 @@ pub struct EdgeOut {
     /// that supplied it. Absent when the edge has no build fact.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved: Option<crate::facts::serve::ResolvedOut>,
+    /// Python: the value of each requirement, with its scope, when there is
+    /// more than one or a lockfile has another scope: a build has an
+    /// environment of its own, and a marker chooses between two on one line.
+    /// Empty: `resolved` is all there is, or no range is asked for.
+    #[serde(skip)]
+    pub by_scope: Vec<(String, crate::facts::serve::ResolvedOut)>,
+    /// Python, when a range is asked for: every version of the lockfile, also
+    /// one that only another package needs, or another version of Python than
+    /// that of the requirement.
+    #[serde(skip)]
+    pub in_lock: Vec<(String, crate::facts::serve::ResolvedOut)>,
 }
 
 impl EdgeOut {
@@ -799,6 +811,109 @@ impl EdgeOut {
     pub fn only_baseline(&self) -> bool {
         let mut all = self.declared.iter().chain(&self.locked).peekable();
         all.peek().is_some() && all.all(|f| f.source == SDK_BASELINE)
+    }
+
+    /// Where what is built in a scope that `wanted` takes lies against
+    /// `asked` ([`crate::facts::serve::ResolvedOut::bucket`]), one for each
+    /// value; `None` for no value.
+    pub fn buckets(
+        &self,
+        asked: &Asked,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Vec<Option<&'static str>> {
+        self.buckets_by(wanted, |r| r.bucket(asked))
+    }
+
+    /// [`Self::buckets`] as `bucket` tells them.
+    fn buckets_by(
+        &self,
+        wanted: impl Fn(&str) -> bool,
+        bucket: impl Fn(&crate::facts::serve::ResolvedOut) -> &'static str,
+    ) -> Vec<Option<&'static str>> {
+        if self.by_scope.is_empty() {
+            return vec![self.resolved.as_ref().map(bucket)];
+        }
+        let of: Vec<_> = self.by_scope.iter().filter(|(s, _)| wanted(s)).collect();
+        // Beside another requirement, one that no version of Python has says
+        // nothing.
+        let some = of.iter().any(|(_, r)| !r.is_left_out());
+        let of = of.iter().filter(|(_, r)| !some || !r.is_left_out());
+        let all: Vec<_> = of.map(|(_, r)| Some(bucket(r))).collect();
+        if all.is_empty() { vec![None] } else { all }
+    }
+
+    /// [`Self::buckets`] of the versions in [`Self::in_lock`].
+    pub fn buckets_in_lock(
+        &self,
+        asked: &Asked,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Vec<Option<&'static str>> {
+        let bucket = |r: &crate::facts::serve::ResolvedOut| match r.bucket(asked) {
+            // One of them may not be there at all.
+            "inside" if r.is_not_said() => "maybe",
+            found => found,
+        };
+        self.locked_in(wanted).map(|r| Some(bucket(r))).collect()
+    }
+
+    /// The versions of the lockfile that are installed in a scope which
+    /// `wanted` takes.
+    fn locked_in(
+        &self,
+        wanted: impl Fn(&str) -> bool,
+    ) -> impl Iterator<Item = &crate::facts::serve::ResolvedOut> {
+        let of = self.in_lock.iter().filter(move |(s, _)| wanted(s));
+        of.map(|(_, r)| r).filter(|r| !r.is_left_out())
+    }
+
+    /// Whether a lockfile has it for certain in a scope that `wanted` takes.
+    pub fn is_locked(&self, wanted: impl Fn(&str) -> bool) -> bool {
+        self.locked_in(wanted).any(|r| !r.is_not_said())
+    }
+
+    /// The scopes that it may be installed in for a lockfile.
+    pub fn locked_scopes(&self) -> impl Iterator<Item = &str> {
+        let of = self.in_lock.iter().filter(|(_, r)| !r.is_left_out());
+        of.map(|(s, _)| s.as_str())
+    }
+
+    /// Where all that is there in a scope which `wanted` takes lies against
+    /// `asked`. A lockfile has a row for each version and scope: beside these a
+    /// requirement counts only when no lockfile is for it.
+    pub fn buckets_there(
+        &self,
+        asked: &Asked,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Vec<Option<&'static str>> {
+        let mut found = self.buckets_in_lock(asked, &wanted);
+        if found.is_empty() {
+            // A version of a lockfile that has it for other scopes alone.
+            let elsewhere = self.in_lock.iter().any(|(_, r)| r.is_of_scopes());
+            return self.buckets_by(wanted, |r| match r.bucket(asked) {
+                "inside" if elsewhere && r.source == "lockfile" => "maybe",
+                found => found,
+            });
+        }
+        let one = match (self.by_scope.as_slice(), self.declared.as_slice()) {
+            ([], [d]) => self.resolved.as_ref().filter(|_| wanted(&d.scope)),
+            _ => None,
+        };
+        let several = self.by_scope.iter().filter(|(s, _)| wanted(s));
+        let own = several.map(|(_, r)| r).chain(one);
+        let own = own.filter(|r| r.source != "lockfile" && r.may_be_built());
+        found.extend(own.map(|r| Some(r.bucket(asked))));
+        found
+    }
+
+    /// Whether each requirement of the module in a scope that `wanted` takes is
+    /// for versions of Python that its project leaves out, so that nothing
+    /// installs the package for it.
+    pub fn is_left_out(&self, wanted: impl Fn(&str) -> bool) -> bool {
+        if self.by_scope.is_empty() {
+            return self.resolved.as_ref().is_some_and(|r| !r.may_be_built());
+        }
+        let mut of = self.by_scope.iter().filter(|(s, _)| wanted(s)).peekable();
+        of.peek().is_some() && of.all(|(_, r)| !r.may_be_built())
     }
 
     fn best_scope(&self) -> u8 {
@@ -852,7 +967,14 @@ fn compat_not_served(conn: &Connection) -> Option<&'static str> {
     })
 }
 
-pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<Vec<EdgeOut>> {
+/// The rows `rows`, folded by module and coordinate. Only with `values` do the
+/// edges have what [`EdgeOut::buckets`] compares with a range.
+pub(crate) fn fold(
+    conn: &Connection,
+    rows: &[DepRow],
+    vis: &Visible,
+    values: bool,
+) -> Result<Vec<EdgeOut>> {
     let mut groups: BTreeMap<(i64, String, String), Vec<&DepRow>> = BTreeMap::new();
     for r in rows {
         groups
@@ -882,9 +1004,10 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
         let mut locked = Vec::new();
         for r in &g {
             if r.source == "locked" || r.source == "gitlink" {
-                if let Some(v) = &r.locked {
-                    locked.push(fact(r, v.clone(), None));
-                }
+                // One without a version is cited all the same.
+                let value = r.locked.as_ref().or(r.constraint_raw.as_ref());
+                let value = value.cloned().unwrap_or_else(|| "(none)".into());
+                locked.push(fact(r, value, None));
             } else {
                 let value = r.constraint_raw.clone().unwrap_or_else(|| "(none)".into());
                 declared.push(fact(r, value, r.constraint_parsed));
@@ -894,9 +1017,19 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
         use_unknown_scopes.retain(|s| !g.iter().any(|r| r.scope == *s && !r.use_unknown));
         // The resolution of the most specific (non-locked) fact; locked rows
         // resolve the same coordinate the same way.
+        // Of several requirements for a Python package, one that says where it
+        // comes from counts first, and one that is left out last.
+        let rank = |r: &&&DepRow| match r.constraint_raw.as_deref() {
+            Some(c) if r.ecosystem == Ecosystem::Pypi.as_str() => {
+                let own = c.split(" || ").next().unwrap_or_default();
+                2 * u8::from(is_left_out(c)) + u8::from(!has_place(own))
+            }
+            _ => 1,
+        };
         let rep = g
             .iter()
-            .find(|r| r.source != "locked")
+            .filter(|r| r.source != "locked")
+            .min_by_key(rank)
             .copied()
             .unwrap_or(first);
         let (resolution, visible) = masked_resolution(conn, rep, vis, &forks)?;
@@ -1008,6 +1141,24 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
                 }
             }
         }
+        let (by_scope, in_lock) = match values && first.ecosystem == Ecosystem::Pypi.as_str() {
+            true => {
+                let locked = g.iter().filter(|r| r.source == "locked");
+                let computed = crate::facts::store::has_build_facts(conn);
+                let value = |r: &&DepRow| {
+                    let of = crate::facts::serve::graph_value(Ecosystem::Pypi, r, computed);
+                    (r.scope.clone(), of)
+                };
+                // Without a build fact of its own the edge is compared by its
+                // rows.
+                let declared = match resolved.is_some() {
+                    true => values_by_scope(conn, &g, vis)?,
+                    false => Vec::new(),
+                };
+                (declared, locked.map(value).collect())
+            }
+            false => Default::default(),
+        };
         out.push(EdgeOut {
             repo: first.repo.clone(),
             module: first.manifest_path.clone(),
@@ -1034,9 +1185,28 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
             exposure_note: exposure_note.map(str::to_string),
             pin,
             resolved,
+            by_scope,
+            in_lock,
         });
     }
     Ok(out)
+}
+
+/// [`EdgeOut::by_scope`] of the rows `g` of one Python package in one module.
+fn values_by_scope(
+    conn: &Connection,
+    g: &[&DepRow],
+    vis: &Visible,
+) -> Result<Vec<(String, crate::facts::serve::ResolvedOut)>> {
+    let (locked, declared): (Vec<&DepRow>, Vec<&DepRow>) =
+        g.iter().copied().partition(|r| r.source == "locked");
+    let build = |r: &&DepRow| r.scope == "build";
+    if declared.is_empty() || (declared.len() == 1 && !(build(&declared[0]) && !locked.is_empty()))
+    {
+        return Ok(Vec::new());
+    }
+    let ids = declared.iter().map(|r| r.id);
+    crate::facts::serve::row_values(conn, declared[0].module_id, ids, vis)
 }
 
 /// The published-form verdict of an edge from the verdicts of its rows (one
@@ -1228,7 +1398,7 @@ pub fn dependents(
         .collect();
     let mut hidden = Hidden::default();
     let mut kept = Vec::new();
-    for mut e in fold(conn, &rows, vis)? {
+    for mut e in fold(conn, &rows, vis, range.is_some())? {
         if !f.include_nonprimary && e.role != "primary" {
             hidden.nonprimary += 1;
             continue;
@@ -1243,13 +1413,17 @@ pub fn dependents(
         }
         e.ask(f);
         if let Some(range) = &range {
-            let m = match &e.resolved {
-                Some(r) => match r.bucket(range) {
-                    "inside" => Some(true),
-                    "outside" => Some(false),
-                    _ => None,
-                },
-                None => version_match(eco, range, &e, computed),
+            let m = if e.resolved.is_none() {
+                version_match(eco, range, &e, computed)
+            } else {
+                let wanted = |s: &str| f.scope_ok(&[s.to_string()]);
+                let found = e.buckets_there(range, wanted);
+                if found.contains(&Some("inside")) {
+                    Some(true)
+                } else {
+                    let out = found.iter().all(|b| *b == Some("outside"));
+                    out.then_some(false)
+                }
             };
             match m {
                 Some(true) if !e.use_unknown => {}
@@ -1399,7 +1573,7 @@ pub fn dependencies(
     let mut hidden = Hidden::default();
     let mut kept = Vec::new();
     let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
-    for mut e in fold(conn, &rows, vis)? {
+    for mut e in fold(conn, &rows, vis, true)? {
         if !f.include_nonprimary && e.role != "primary" {
             hidden.nonprimary += 1;
             continue;

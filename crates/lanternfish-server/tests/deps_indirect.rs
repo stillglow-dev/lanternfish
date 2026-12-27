@@ -300,13 +300,16 @@ enum Want {
     /// `n` places with a dependency file no module came from, and nothing
     /// else.
     Unclaimed(u64),
+    /// The `deep` row is listed, and what these build requirements pull in is
+    /// not known.
+    Built(&'static str),
 }
-use Want::{Nothing, Partial, Read, Unclaimed, Unread};
+use Want::{Built, Nothing, Partial, Read, Unclaimed, Unread};
 
 impl Want {
     fn gap(self) -> Gap {
         match self {
-            Read | Nothing => Gap::default(),
+            Read | Nothing | Built(_) => Gap::default(),
             Unread { modules, locked } => Gap {
                 locked,
                 none: modules - locked,
@@ -497,7 +500,7 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         "n/uv-build",
         "pypi:deep",
         &[("pyproject.toml", PYPROJECT_BUILT), ("uv.lock", UV_LOCK)],
-        Partial(1),
+        Built("hatchling"),
     ),
     (
         "n/uv-build-listed",
@@ -2028,6 +2031,19 @@ fn assert_gap(a: &Value, g: Gap) {
     );
 }
 
+/// `a` names these build requirements, once, and lacks nothing else.
+fn assert_built(a: &Value, names: &str) {
+    assert_eq!(a["ok"]["complete"], json!(false), "{a}");
+    let said = a["ok"]["skipped"].as_array().unwrap();
+    assert_eq!(said.len(), 1, "{a}");
+    assert_eq!(said[0]["reason"], json!("build_requirements_not_read"));
+    let hint = said[0]["suggested"]["hint"].as_str().unwrap();
+    assert!(
+        hint.contains(&format!("pyproject.toml ({names})")),
+        "{hint}"
+    );
+}
+
 fn assert_complete(a: &Value) {
     assert_eq!(a["ok"]["complete"], json!(true), "{a}");
     assert!(entries(a).is_empty(), "{a}");
@@ -2049,6 +2065,10 @@ fn case(repo: &str) {
             Nothing => {
                 assert_complete(&a);
                 assert_eq!(rows, 0, "{a}");
+            }
+            Built(names) => {
+                assert_built(&a, names);
+                assert!(rows > 0, "{a}");
             }
             _ => assert_gap(&a, want.gap()),
         }
@@ -2623,7 +2643,7 @@ fn resolved_versions_counts_the_refs_in_scope() {
     );
 }
 
-/// A graph with no build facts (an older build) cannot say that a go.mod
+/// A graph with no build facts cannot say that a go.mod
 /// or a Gradle lockfile is whole, so it does not.
 #[test]
 fn a_graph_without_build_facts_fails_closed() {
@@ -2642,11 +2662,8 @@ fn a_graph_without_build_facts_fails_closed() {
     for t in bf {
         conn.execute_batch(&format!("DROP TABLE {t};")).unwrap();
     }
-    conn.execute_batch(
-        "DELETE FROM meta WHERE key = 'bf_resolver_version';
-         UPDATE meta SET value = '3' WHERE key = 'schema_version';",
-    )
-    .unwrap();
+    conn.execute_batch("DELETE FROM meta WHERE key = 'bf_resolver_version';")
+        .unwrap();
     drop(conn);
     for (repo, c, want) in [
         ("n/npm", "npm:deep", Some((1, 1))),
@@ -3033,6 +3050,7 @@ fn dependencies_counts_the_modules_of_the_repo() {
             // Not a matter of indirect packages, and said all the same.
             ("s/gitmodules-broken", _) => assert_manifests(&a, 1),
             (_, Read | Nothing) => assert_complete(&a),
+            (_, Built(names)) => assert_built(&a, names),
             _ => assert_gap(&a, want.gap()),
         }
         for plain in [

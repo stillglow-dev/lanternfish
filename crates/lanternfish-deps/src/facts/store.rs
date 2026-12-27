@@ -621,6 +621,76 @@ pub fn read_fact(conn: &Connection, fact_id: i64) -> Result<Option<Fact>> {
     }))
 }
 
+/// The build facts of the dependency rows `first` to `last`, for their build
+/// values, each with its scope: only the candidates of that slot, without hops, and no check
+/// or role ([`CheckKind::NoLock`], [`Role::Direct`]). One look into the store
+/// for all of them, since a file can have thousands of rows for one package.
+pub(super) fn read_values(
+    conn: &Connection,
+    (first, last): (i64, i64),
+) -> Result<Vec<(String, Fact)>> {
+    let mut st = conn.prepare_cached(
+        "SELECT f.id, f.ecosystem, f.name, f.scope, f.condition, f.combine,
+                f.notes, f.decl_repo, f.decl_ref, f.decl_path, f.decl_line, f.decl_blob,
+                c.rank, c.tie, c.value, c.kind, c.source, c.reason, c.needs, c.unless
+           FROM bf_fact f JOIN bf_candidate c ON c.fact_id = f.id
+          WHERE f.dependency_id BETWEEN ?1 AND ?2 AND c.slot = 'build'
+          ORDER BY f.dependency_id, f.id, c.n",
+    )?;
+    let mut rows = st.query(params![first, last])?;
+    let mut out: Vec<(i64, String, Fact)> = Vec::new();
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        let text = |i: usize| r.get::<_, String>(i);
+        if out.last().is_none_or(|(last, ..)| *last != id) {
+            let declared_at = match r.get::<_, Option<String>>(7)? {
+                Some(repo_id) => Some(Cite {
+                    repo_id,
+                    ref_name: text(8)?,
+                    path: text(9)?,
+                    line: r.get(10)?,
+                    blob_oid: text(11)?,
+                }),
+                None => None,
+            };
+            let fact = Fact {
+                ecosystem: text(1)?
+                    .parse::<Ecosystem>()
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+                name: text(2)?,
+                scope: Scope::Compile,
+                condition: r.get(4)?,
+                role: Role::Direct,
+                check: CheckKind::NoLock,
+                combine: enum_of::<Combine>(&text(5)?)?,
+                declared_at,
+                candidates: Vec::new(),
+                notes: parse(&text(6)?)?,
+            };
+            out.push((id, text(3)?, fact));
+        }
+        if let Some((.., fact)) = out.last_mut() {
+            fact.candidates.push(Candidate {
+                slot: Slot::Build,
+                rank: r.get(12)?,
+                tie: r.get(13)?,
+                value: r.get(14)?,
+                kind: enum_of::<ValueKind>(&text(15)?)?,
+                source: text(16)?,
+                reason: r.get(17)?,
+                hops: Vec::new(),
+                needs: parse(&text(18)?)?,
+                unless: match r.get::<_, Option<String>>(19)? {
+                    Some(unless) => parse(&unless)?,
+                    None => Vec::new(),
+                },
+                scope: None,
+            });
+        }
+    }
+    Ok(out.into_iter().map(|(_, s, f)| (s, f)).collect())
+}
+
 /// The lockfile contents a build has stored so far, by blob and format.
 #[derive(Debug, Default)]
 pub struct LockStore {
@@ -875,6 +945,24 @@ pub(crate) fn read_together(
     ways.map(|w| Ok(serde_json::from_str(&w)?)).transpose()
 }
 
+/// The dependency row of `f`: that of a direct declaration, or of a
+/// requirement that is not one and whose fact says something else than the
+/// row, because it is replaced. Any other pin speaks for itself.
+fn row_of(dep_ids: &DepIds, module: i64, f: &Fact) -> Option<i64> {
+    let at = match f.role {
+        Role::Direct => f.declared_at.as_ref(),
+        Role::LockOnly => {
+            let mut all = f.candidates.iter();
+            let declared = all.find(|c| c.slot == Slot::Declared)?;
+            declared.hops.first().map(|h| &h.at)
+        }
+        _ => None,
+    }?;
+    at.line?;
+    let key = (module, at.path.clone(), f.name.clone(), at.line);
+    dep_ids.get(&key).copied()
+}
+
 /// Resolve and write the build facts of a whole corpus (design §7 phase
 /// 2), joining each module to the graph's module row by manifest path and
 /// each direct fact to its dependency row by `(module, name, line)`.
@@ -908,17 +996,7 @@ pub fn write_corpus(
                 stats.unmatched += 1;
                 continue;
             };
-            let dep = |f: &Fact| {
-                (f.role == Role::Direct)
-                    .then_some(f.declared_at.as_ref())
-                    .flatten()
-                    .filter(|c| c.line.is_some())
-                    .and_then(|c| {
-                        dep_ids
-                            .get(&(mid, c.path.clone(), f.name.clone(), c.line))
-                            .copied()
-                    })
-            };
+            let dep = |f: &Fact| row_of(dep_ids, mid, f);
             write_module(conn, sid, mid, &mf, &dep)?;
             stats.modules += 1;
             stats.facts += mf.facts.len() as u64;
@@ -945,17 +1023,7 @@ pub fn write_corpus(
                 stats.unmatched += 1;
                 continue;
             };
-            let dep = |f: &Fact| {
-                (f.role == Role::Direct)
-                    .then_some(f.declared_at.as_ref())
-                    .flatten()
-                    .filter(|c| c.line.is_some())
-                    .and_then(|c| {
-                        dep_ids
-                            .get(&(mid, c.path.clone(), f.name.clone(), c.line))
-                            .copied()
-                    })
-            };
+            let dep = |f: &Fact| row_of(dep_ids, mid, f);
             write_module(conn, sid, mid, mf, &dep)?;
             stats.modules += 1;
             stats.facts += mf.facts.len() as u64;

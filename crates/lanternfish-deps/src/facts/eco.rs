@@ -27,7 +27,10 @@ use crate::model::{
     DepSource, Dependency, Diagnostic, Ecosystem, Module, Resolution, SnapshotId, unknown_lock,
 };
 use crate::parser::{FileKind, NeverIndexContent, ParseOutput, SourceFile};
-use crate::python_dotnet::has_place;
+use crate::python_dotnet::{
+    LEFT_OUT_BY_MARKER, OR_NONE, bare_version, has_place, has_row_per_scope, is_left_out,
+    is_one_of, left_out_reason, locked_reason, without_doubt,
+};
 use crate::version::{Version, is_wanted, parse_range};
 
 /// The ecosystems this pass covers.
@@ -191,6 +194,20 @@ pub struct LockEvidence {
     pub listed: Option<bool>,
 }
 
+/// `[tool.uv] override-dependencies` of one pyproject.toml: uv installs what
+/// they say, whatever a requirement says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UvOverrides {
+    /// The pyproject.toml.
+    pub path: String,
+    /// Its blob.
+    pub blob_oid: String,
+    /// It is the root of a workspace, so they are for its members too.
+    pub workspace: bool,
+    /// Normalized name to what they say of the version, and the line.
+    pub of: BTreeMap<String, (String, u32)>,
+}
+
 /// What the lockfile ecosystems' facts need beyond the parser rows: one
 /// snapshot's raw-file summaries, independent of the snapshot's identity
 /// (so cacheable by blob set).
@@ -205,6 +222,9 @@ pub struct EcoInput {
     pub go: Vec<GoMod>,
     /// npm overrides / resolutions.
     pub npm_overrides: Vec<NpmOverride>,
+    /// The pyproject.toml files with overrides of uv, or the root of a
+    /// workspace, by folder.
+    pub uv: BTreeMap<String, UvOverrides>,
     /// Cargo patches.
     pub cargo_patches: Vec<CargoPatch>,
     /// Cargo workspaces: `(root dir, members globs, exclude globs)`.
@@ -386,6 +406,17 @@ impl EcoInput {
                 }
                 "package.json" => read_npm_overrides(&mut out.npm_overrides, f, text),
                 "pnpm-workspace.yaml" => read_pnpm_overrides(&mut out.npm_overrides, f, text),
+                "pyproject.toml" => {
+                    if let Some((of, workspace)) = crate::python_dotnet::uv_overrides(text) {
+                        let overrides = UvOverrides {
+                            path: f.path.clone(),
+                            blob_oid: f.blob_oid.clone(),
+                            workspace,
+                            of,
+                        };
+                        out.uv.insert(dirname(&f.path).to_string(), overrides);
+                    }
+                }
                 "Cargo.toml" => {
                     read_cargo_patches(&mut out.cargo_patches, f, text);
                     if let Ok(t) = crate::gomod_cargo::toml::parse(text, 64) {
@@ -442,6 +473,7 @@ impl EcoInput {
         self.unparsed.extend(other.unparsed);
         self.go.extend(other.go);
         self.npm_overrides.extend(other.npm_overrides);
+        self.uv.extend(other.uv);
         self.cargo_patches.extend(other.cargo_patches);
         self.cargo_workspaces.extend(other.cargo_workspaces);
         self.nuget_locks.extend(other.nuget_locks);
@@ -1602,6 +1634,10 @@ pub fn decl_value(eco: Ecosystem, raw: Option<&str>, go_exact: bool) -> DeclValu
             }
         }
         Ecosystem::Pypi => {
+            // No tool installs it, or not every one.
+            if let Some(why) = left_out_reason(raw) {
+                return unresolved(why, raw);
+            }
             let spec = raw.split(';').next().unwrap_or(raw).trim();
             if has_place(spec) || spec.starts_with('@') || spec.contains("://") {
                 return unresolved("non_registry_spec", spec);
@@ -2017,6 +2053,16 @@ fn module_facts(
         }
     }
 
+    // uv: the overrides of the project, and of the nearest root of a workspace
+    // above it. That the project is a member is not looked at: an override too
+    // many only leaves more versions open.
+    let above = crate::parser::ups(dirname(&m.path)).filter_map(|d| eco.uv.get(d));
+    let above = above.filter(|_| !m.path.is_empty()).find(|o| o.workspace);
+    let uv_files: Vec<&UvOverrides> = match e == Ecosystem::Pypi {
+        true => eco.uv.get(&m.path).into_iter().chain(above).collect(),
+        false => Vec::new(),
+    };
+
     // Go: directive kind, replace, exclude, go.sum.
     let (go_own, go_work) = if e == Ecosystem::Go {
         go_files(eco, m)
@@ -2077,6 +2123,10 @@ fn module_facts(
         *u = true;
     }
     let mut facts = Vec::new();
+    // The versions in the lockfiles that the declarations of a name get.
+    let mut selected: HashMap<&str, HashSet<&str>> = HashMap::new();
+    // What requirements files ask for: no `uv.lock` or `poetry.lock` is for them.
+    let mut beside: HashMap<&str, Vec<DeclValue>> = HashMap::new();
 
     for d in &decls {
         let name = d.coordinate.name.as_str();
@@ -2225,6 +2275,18 @@ fn module_facts(
             notes.insert(n.clone());
         }
 
+        // Python requirements files are not covered by poetry.lock /
+        // uv.lock: only rows of the same file (a pip-compile output) lock
+        // them, and an exact `==` there is itself the pin.
+        let py_req = e == Ecosystem::Pypi
+            && !matches!(
+                basename(&d.provenance.path),
+                "pyproject.toml" | "setup.cfg" | "setup.py"
+            );
+        if py_req && !raw.is_some_and(is_left_out) {
+            beside.entry(name).or_default().push(dv.clone());
+        }
+
         if is_pin {
             notes.insert("requirements_pin".into());
             facts.push(make_fact(
@@ -2262,14 +2324,6 @@ fn module_facts(
             ));
             continue;
         }
-        // Python requirements files are not covered by poetry.lock /
-        // uv.lock: only rows of the same file (a pip-compile output) lock
-        // them, and an exact `==` there is itself the pin.
-        let py_req = e == Ecosystem::Pypi
-            && !matches!(
-                basename(&d.provenance.path),
-                "pyproject.toml" | "setup.cfg" | "setup.py"
-            );
         if py_req
             && dv.kind == ValueKind::Exact
             && !locks
@@ -2348,8 +2402,12 @@ fn module_facts(
         // Pair with a lock row. Every lock row of the name is a candidate:
         // one package declared in several sections (dependency groups,
         // extras, dev and normal) has one lock entry.
+        // What no version of Python of the project has is there for others.
+        let no_python =
+            e == Ecosystem::Pypi && raw.and_then(left_out_reason) == Some(LEFT_OUT_BY_MARKER);
         let cands: Vec<usize> = lock_by_name
             .get(name)
+            .filter(|_| !no_python)
             .map(|v| {
                 v.iter()
                     .copied()
@@ -2359,12 +2417,21 @@ fn module_facts(
             })
             .unwrap_or_default();
         let pick = pick_lock(e, &dv, &cands, &lockv, d, &locks);
+        let picked = match &pick {
+            Pick::None => &[][..],
+            Pick::One(i) => std::slice::from_ref(i),
+            Pick::Many(is) => is,
+        };
+        if !picked.is_empty() {
+            let of = picked.iter().flat_map(|&i| versions_of(e, &lockv[i]));
+            selected.entry(name).or_default().extend(of);
+        }
         let check;
         let mut build: Option<(DeclValue, &str, Vec<Hop>, u32)> = None;
         match pick {
             Pick::One(i) => {
-                used[i] = true;
                 let l = locks[i];
+                used[i] |= !apart(l, d);
                 let lv = lockv[i].clone();
                 if self_v.contains(&lv) {
                     notes.insert("lock_self_resolves_to_entry".into());
@@ -2376,7 +2443,7 @@ fn module_facts(
                         CheckKind::LockUnchecked
                     }
                 } else {
-                    compare(e, &dv, &lv).unwrap_or(CheckKind::LockUnchecked)
+                    compare(e, &dv, without_doubt(&lv)).unwrap_or(CheckKind::LockUnchecked)
                 };
                 let mut bh = hops.clone();
                 bh.push(Hop::new("lock", cite(&l.provenance)));
@@ -2385,17 +2452,7 @@ fn module_facts(
                 {
                     notes.insert("lock_from_compiled_requirements".into());
                 }
-                build = Some((
-                    DeclValue {
-                        value: Some(lv),
-                        kind: ValueKind::Exact,
-                        reason: None,
-                        notes: Vec::new(),
-                    },
-                    "lockfile",
-                    bh,
-                    SEQ_LOCK,
-                ));
+                build = Some((locked_value(lv), "lockfile", bh, SEQ_LOCK));
             }
             Pick::Many(is) => {
                 // Several locked versions fit (uv / poetry marker forks, a
@@ -2404,14 +2461,18 @@ fn module_facts(
                 let mut vs: Vec<String> = Vec::new();
                 let mut bh = hops.clone();
                 for &i in &is {
-                    used[i] = true;
                     let l = locks[i];
-                    vs.push(lockv[i].clone());
+                    used[i] |= !apart(l, d);
+                    let of = without_doubt(&lockv[i]).split(" || ");
+                    vs.extend(of.map(str::to_string));
                     bh.push(Hop::new("lock", cite(&l.provenance)));
                 }
                 vs.sort();
                 vs.dedup();
-                notes.insert("lock_multi_version".into());
+                // One version can have a row for each of two scopes.
+                if vs.len() > 1 {
+                    notes.insert("lock_multi_version".into());
+                }
                 let all_in = vs
                     .iter()
                     .map(|v| compare(e, &dv, v))
@@ -2428,17 +2489,18 @@ fn module_facts(
                 } else {
                     ValueKind::Range
                 };
-                build = Some((
-                    DeclValue {
+                // One that is there for certain is enough.
+                let mut doubts = is.iter().map(|&i| locked_reason(&lockv[i]).is_some());
+                let value = match doubts.all(|d| d) {
+                    true => locked_value(all_in_doubt(&vs, is.iter().map(|&i| &*lockv[i]))),
+                    false => DeclValue {
                         value: Some(vs.join(" || ")),
                         kind: k,
                         reason: None,
                         notes: Vec::new(),
                     },
-                    "lockfile",
-                    bh,
-                    SEQ_LOCK,
-                ));
+                };
+                build = Some((value, "lockfile", bh, SEQ_LOCK));
             }
             Pick::None => {
                 check = if internal {
@@ -2448,7 +2510,7 @@ fn module_facts(
                 } else if d.source == DepSource::SdkBaseline {
                     // A lockfile lists what is used.
                     CheckKind::NoLock
-                } else if covered && !py_req {
+                } else if covered && !py_req && !raw.is_some_and(is_left_out) {
                     CheckKind::LockMissing
                 } else if !unparsed_cover.is_empty() {
                     CheckKind::LockUnparsed
@@ -2477,6 +2539,39 @@ fn module_facts(
                     ));
                     add_input(&o.path, &o.blob_oid);
                 }
+            }
+        }
+        if e == Ecosystem::Pypi && !py_req {
+            for o in &uv_files {
+                // One that says the same changes nothing.
+                let found = o.of.get(name);
+                let Some((said, line)) = found.filter(|(said, _)| raw != Some(said)) else {
+                    continue;
+                };
+                notes.insert(format!("uv_override {said}"));
+                let at = Cite::new(snapshot, &o.path, Some(*line), &o.blob_oid);
+                hops.push(Hop::noted("override", at, said.clone()));
+                add_input(&o.path, &o.blob_oid);
+                // Without a lockfile either of the two may be what is built:
+                // an override can have a marker, and pip knows none.
+                let before = match &build {
+                    Some((_, "lockfile", ..)) => continue,
+                    Some((v, ..)) => v.value.clone(),
+                    None if dv.kind == ValueKind::Unresolved => continue,
+                    None => Some(raw.map_or("*", str::trim).to_string()),
+                };
+                let all = before.map(|b| format!("{b} || {said}"));
+                let all = all.unwrap_or_else(|| format!("@ {said}"));
+                let bv = match has_place(&all) {
+                    true => unresolved("non_registry_spec", &all),
+                    false => DeclValue {
+                        value: Some(all),
+                        kind: ValueKind::Range,
+                        reason: None,
+                        notes: Vec::new(),
+                    },
+                };
+                build = Some((bv, "override", hops.clone(), SEQ_SELF));
             }
         }
         if e == Ecosystem::Cargo {
@@ -2538,15 +2633,30 @@ fn module_facts(
         }
         let lv = lockv[i].clone();
         let hop = Hop::new("lock", cite(&l.provenance));
-        let bv = DeclValue {
-            value: Some(lv),
-            kind: ValueKind::Exact,
-            reason: None,
-            notes: Vec::new(),
+        let bv = match lv.is_empty() {
+            // A project that is built with this one.
+            true => unresolved("lock_without_version", ""),
+            false => locked_value(lv),
         };
-        let declared_elsewhere = decls.iter().any(|d| d.coordinate.name == l.coordinate.name);
+        // Beside a declaration for which the lockfile has a version, or that is
+        // for a version itself, one that is another one.
+        let name = l.coordinate.name.as_str();
+        let (got, asked) = (selected.get(name), beside.get(name));
+        let is_other = |v: &str| {
+            let of = |d: &DeclValue| (d.kind, compare(e, d, v));
+            let asked: Vec<_> = asked.into_iter().flatten().map(of).collect();
+            let left_out = |c: &Option<CheckKind>| *c == Some(CheckKind::LockOutsideDeclared);
+            // Where every file asks for another one that is said, also when the
+            // project itself gets this one.
+            if !asked.is_empty() && asked.iter().all(|(_, c)| left_out(c)) {
+                return true;
+            }
+            let same = (ValueKind::Exact, Some(CheckKind::Agree));
+            got.is_some_and(|got| !got.contains(v)) && !asked.contains(&same)
+        };
+        let other = versions_of(e, &lockv[i]).all(is_other);
         let mut notes = BTreeSet::new();
-        if declared_elsewhere {
+        if other {
             notes.insert("declared_name_other_version".to_string());
         }
         facts.push(lock_only_fact(e, l, &bv, vec![hop], SEQ_LOCK, notes));
@@ -2677,6 +2787,51 @@ enum Pick {
     Many(Vec<usize>),
 }
 
+/// The versions that an entry of a lockfile may stand for.
+fn versions_of(e: Ecosystem, locked: &str) -> impl Iterator<Item = &str> {
+    let python = e == Ecosystem::Pypi;
+    let version = if python { bare_version(locked) } else { locked };
+    // Of the others none has several.
+    version.split(if python { " || " } else { "\0" })
+}
+
+/// The versions `all` of the rows `locked` of a lockfile, none of which is
+/// there for certain, with what is said of them.
+pub(super) fn all_in_doubt<'t>(all: &[String], locked: impl Iterator<Item = &'t str>) -> String {
+    let doubt = |v: &'t str| &v[bare_version(v).len()..];
+    let doubts: BTreeSet<&str> = locked.map(doubt).collect();
+    let one = doubts.first().filter(|_| doubts.len() == 1);
+    format!("{}{}", all.join(" || "), one.unwrap_or(&OR_NONE))
+}
+
+/// The value of an entry of a lockfile.
+fn locked_value(version: String) -> DeclValue {
+    if let Some(why) = locked_reason(&version) {
+        return unresolved(why, &version);
+    }
+    let kind = match is_one_of(&version) {
+        true => ValueKind::Range,
+        false => ValueKind::Exact,
+    };
+    DeclValue {
+        value: Some(version),
+        kind,
+        reason: None,
+        notes: Vec::new(),
+    }
+}
+
+/// Whether the locked row `l` is there for another scope than `d` asks in: it
+/// says something of its own then.
+fn apart(l: &Dependency, d: &Dependency) -> bool {
+    use crate::model::Scope;
+    let kind = |s: Scope| match s {
+        Scope::Compile => Scope::Runtime,
+        s => s,
+    };
+    has_row_per_scope(l) && kind(l.scope) != kind(d.scope)
+}
+
 /// Which unused lock rows of the same name belong to declaration `d`.
 fn pick_lock(
     e: Ecosystem,
@@ -2705,12 +2860,38 @@ fn pick_lock(
             // one that is installed, also beside one that fits.
             let placed = |i: usize| e == Ecosystem::Pypi && has_place(&lockv[i]);
             let fit = |c| matches!(c, Some(CheckKind::Agree | CheckKind::LockWithinRange));
-            let fits = match checks.iter().any(|(_, c)| fit(*c)) {
-                true => with(&|i, c| fit(c) || placed(i)),
-                // None is certain to fit: each that could not be compared
-                // may be the one.
-                false => with(&|_, c| c.is_none()),
+            let among = |near: &dyn Fn(usize) -> bool| {
+                let here = |i: usize| {
+                    near(i)
+                        && !(e == Ecosystem::Pypi
+                            && locked_reason(&lockv[i]) == Some(LEFT_OUT_BY_MARKER))
+                };
+                match checks.iter().any(|(i, c)| here(*i) && fit(*c)) {
+                    true => with(&|i, c| here(i) && (fit(c) || placed(i))),
+                    // None is certain to fit: each that could not be compared
+                    // may be the one.
+                    false => with(&|i, c| here(i) && c.is_none()),
+                }
             };
+            // Each version that is there in the scope of `d`, for some version
+            // of Python, may be the one; without any, those of other scopes, for
+            // what the project runs with first those that it runs with.
+            use crate::model::Scope;
+            let runs = |s: Scope| matches!(s, Scope::Compile | Scope::Runtime | Scope::Optional);
+            let mut fits = among(&|i| !apart(locks[i], d));
+            if fits.is_empty() {
+                fits = among(&|i| runs(locks[i].scope) == runs(d.scope));
+            }
+            if fits.is_empty() {
+                fits = among(&|_| true);
+            }
+            if cands.iter().any(|i| has_row_per_scope(locks[*i])) {
+                return match fits.as_slice() {
+                    [] => Pick::One(cands[0]),
+                    [i] => Pick::One(*i),
+                    _ => Pick::Many(fits),
+                };
+            }
             let same_scope: Vec<usize> = fits
                 .iter()
                 .copied()
@@ -2724,9 +2905,8 @@ fn pick_lock(
                     Pick::One(cands[0])
                 }
                 (_, _) => {
-                    let mut v = fits;
-                    v.sort_unstable();
-                    Pick::Many(v)
+                    fits.sort_unstable();
+                    Pick::Many(fits)
                 }
             }
         }

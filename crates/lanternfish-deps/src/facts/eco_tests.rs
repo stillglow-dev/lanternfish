@@ -2,7 +2,7 @@
 //! §9a, §9c), run through the real parsers.
 
 use super::agreement::snapshot_report;
-use super::eco::resolve_snapshot;
+use super::eco::{all_in_doubt, resolve_snapshot};
 use super::{CheckKind, Fact, ModuleFacts, Role, Slot, ValueKind};
 use crate::model::{Ecosystem, Resolution, SnapshotId};
 
@@ -1216,9 +1216,14 @@ fn a_uv_source_is_part_of_the_requirement() {
             "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n\n[tool.uv.sources]\n{sources}\n"
         );
         let s = crate::snapshot_from_files(&snap(), &[("pyproject.toml", &py)]);
-        let mut rows = s.output.dependencies.iter();
-        let d = rows.find(|d| d.coordinate.name == "left").unwrap().clone();
-        assert!(rows.next().is_none());
+        let rows = s.output.dependencies.iter();
+        let mut rows = rows.filter(|d| d.coordinate.name == "left");
+        let d = rows.next().unwrap().clone();
+        // Another place has a row of its own, which says all of them too.
+        for other in rows {
+            assert_eq!(other.constraint, d.constraint);
+            assert_ne!(other.target, d.target);
+        }
         d
     };
     for (sources, raw, reason) in [
@@ -1243,9 +1248,14 @@ fn a_uv_source_is_part_of_the_requirement() {
             ">=1 @ git+https://h.test/o/left || >=1",
             Some("git dependency: https://h.test/o/left"),
         ),
+        // One place under two markers is one.
+        (
+            "left = [\n  { git = \"https://h.test/o/left\", marker = \"sys_platform == 'win32'\" },\n  { git = \"https://h.test/o/left\", marker = \"sys_platform == 'linux'\" },\n]",
+            ">=1 @ git+https://h.test/o/left || >=1",
+            Some("git dependency: https://h.test/o/left"),
+        ),
         // These say nothing of another place.
         ("left = { index = \"cpu\" }", ">=1", None),
-        ("left = { workspace = true }", ">=1", None),
         ("other = { git = \"https://h.test/o/left\" }", ">=1", None),
     ] {
         let d = of(sources);
@@ -1257,6 +1267,10 @@ fn a_uv_source_is_part_of_the_requirement() {
             (t, _) => panic!("{sources}: {t:?}"),
         }
     }
+    // The member is not here, and uv takes it whatever its version is.
+    let d = of("left = { workspace = true }");
+    assert_eq!(d.constraint.unwrap().raw, ">=1 @ workspace");
+    assert_eq!(d.target, Resolution::Pending);
     let d = of("left = { path = \"../left\", editable = true }");
     assert_eq!(d.constraint.unwrap().raw, ">=1 @ ../left");
     assert!(matches!(d.target, Resolution::Unresolved { .. }));
@@ -1288,16 +1302,60 @@ fn the_sources_of_a_uv_workspace_are_those_of_its_members() {
     };
     let raw = |dir: &str| row(dir, "left").constraint.as_ref().unwrap().raw.clone();
     assert_eq!(raw("packages/a"), ">=1 @ git+https://h.test/o/left");
-    for dir in ["packages/own", "packages/out", "tools/b"] {
+    for dir in ["packages/out", "tools/b"] {
         assert_eq!(raw(dir), ">=1", "{dir}");
     }
-    // A project of the snapshot is found, and keeps its range.
+    // uv has one `left` for the whole workspace, so that of the other members
+    // counts for this one as well.
+    let both = ">=1 || >=1 @ git+https://h.test/o/left";
+    assert_eq!(raw("packages/own"), both);
+    // A project of the snapshot is found.
     let near = row("packages/a", "near");
     assert!(
         matches!(near.target, Resolution::InternalResolved { .. }),
         "{near:?}"
     );
-    assert_eq!(near.constraint.as_ref().unwrap().raw, ">=2");
+    assert_eq!(near.constraint.as_ref().unwrap().raw, ">=2 @ vendor/near");
+}
+
+/// uv takes what is in the folder, whatever version it is: the bound of the
+/// requirement holds only where the project says a version that is in it.
+#[test]
+fn a_bound_on_a_project_of_the_snapshot_is_held_to_its_version() {
+    let path = "left = { path = \"libs/left\" }\n";
+    let member = "left = { workspace = true }\n\n[tool.uv.workspace]\nmembers = [\"libs/*\"]\n";
+    for (bound, version, holds) in [
+        ("<2", "version = \"1.5\"", true),
+        ("<2", "version = \"3.5\"", false),
+        ("<2", "dynamic = [\"version\"]", false),
+        ("", "version = \"3.5\"", true),
+    ] {
+        for (sources, at) in [(path, "libs/left"), (member, "/libs/left")] {
+            let app = format!(
+                "[project]\nname = \"app\"\ndependencies = [\"left{bound}\"]\n\n[tool.uv.sources]\n{sources}"
+            );
+            let left = format!("[project]\nname = \"left\"\n{version}\n");
+            let files = [
+                ("pyproject.toml", app.as_str()),
+                ("libs/left/pyproject.toml", &left),
+            ];
+            let s = crate::snapshot_from_files(&snap(), &files);
+            let mut rows = s.output.dependencies.iter();
+            let d = rows.next().unwrap();
+            assert!(rows.next().is_none());
+            assert!(
+                matches!(d.target, Resolution::InternalResolved { .. }),
+                "{d:?}"
+            );
+            let raw = d.constraint.as_ref().map(|c| c.raw.clone());
+            let want = match (bound.is_empty(), holds) {
+                (true, _) => None,
+                (_, true) => Some(bound.to_string()),
+                _ => Some(format!("{bound} @ {at}")),
+            };
+            assert_eq!(raw, want, "{version} {sources}");
+        }
+    }
 }
 
 /// Of two locked versions of one package the one that cannot be compared is
@@ -1512,4 +1570,196 @@ fn a_python_text_equality_is_checked_by_the_text() {
     assert_eq!(check("===1.0", "1.0+cpu"), None);
     assert_eq!(check("===1.0", "1.1"), Some(CheckKind::LockOutsideDeclared));
     assert_eq!(check("==1.0", "1.0.0"), Some(CheckKind::Agree));
+}
+
+/// Every requirement repeats the places of its package. What that takes is
+/// bounded by the size of the files, and what is not kept is noted.
+#[test]
+fn the_places_of_many_requirements_are_bounded() {
+    let project = |requirements: usize, places: usize, long: usize| {
+        let deps: String = (0..requirements)
+            .map(|i| format!("\"left>={i}\",\n"))
+            .collect();
+        let list: Vec<String> = (0..places)
+            .map(|i| {
+                let name = format!("{i}{}", "x".repeat(long));
+                format!("{{ git = \"https://h.test/{name}\", marker = \"m\" }}")
+            })
+            .collect();
+        let list = list.join(", ");
+        format!(
+            "[project]\nname = \"app\"\ndependencies = [\n{deps}]\n\n[tool.uv.sources]\nleft = [{list}]\n"
+        )
+    };
+    let read = |requirements, places, long| {
+        let py = project(requirements, places, long);
+        let s = crate::snapshot_from_files(&snap(), &[("pyproject.toml", &py)]);
+        let rows = s.output.dependencies;
+        let raw = |d: &crate::model::Dependency| d.constraint.as_ref().unwrap().raw.clone();
+        let bytes: usize = rows.iter().map(|d| raw(d).len()).sum();
+        let place = |d| super::super::python_dotnet::has_place(&raw(d));
+        assert!(rows.iter().all(place));
+        // None of them is taken for the package of a registry.
+        let unresolved = |t: &Resolution| matches!(t, Resolution::Unresolved { .. });
+        let from: std::collections::HashSet<Option<u32>> = rows
+            .iter()
+            .filter(|d| unresolved(&d.target))
+            .map(|d| d.provenance.line)
+            .collect();
+        assert_eq!(
+            from.len(),
+            requirements,
+            "{:?}",
+            s.output.diagnostics.iter().next()
+        );
+        let notes = s.output.diagnostics.iter();
+        let noted = notes
+            .filter(|d| d.message == crate::model::not_in_full::SOURCES)
+            .count();
+        (py.len(), bytes, noted)
+    };
+    let (len, bytes, noted) = read(15_000, 4, 280);
+    assert!(bytes < (2 << 20) + 6 * len, "{bytes} of {len}");
+    assert_eq!(noted, 1);
+    // What people write is all kept.
+    assert_eq!(read(500, 2, 60).2, 0);
+    // One place more than are kept.
+    assert_eq!(read(1, 4, 10).2, 0);
+    assert_eq!(read(1, 5, 10).2, 1);
+}
+
+/// Two folders of the repository that a package comes from are two targets,
+/// although the requirement says the same of both.
+#[test]
+fn two_folders_of_one_package_are_two_targets() {
+    let app = "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n\n[tool.uv.sources]\nleft = [\n  { path = \"a\", marker = \"sys_platform == 'win32'\" },\n  { path = \"b\", marker = \"sys_platform != 'win32'\" },\n]\n";
+    let left = "[project]\nname = \"left\"\nversion = \"1.0\"\n";
+    let files = [
+        ("pyproject.toml", app),
+        ("a/pyproject.toml", left),
+        ("b/pyproject.toml", left),
+    ];
+    let s = crate::snapshot_from_files(&snap(), &files);
+    let folders: std::collections::BTreeSet<&str> = s
+        .output
+        .dependencies
+        .iter()
+        .filter_map(|d| match &d.target {
+            Resolution::InternalResolved { module } => Some(module.0 as usize),
+            _ => None,
+        })
+        .map(|m| s.output.modules[m].path.as_str())
+        .collect();
+    assert_eq!(folders, std::collections::BTreeSet::from(["a", "b"]));
+}
+
+/// A requirement for versions of Python that the project leaves out has no
+/// value, and none is missing in the lockfile.
+#[test]
+fn what_no_python_installs_is_not_missing_in_a_lockfile() {
+    let py = |requires: &str| {
+        format!(
+            "[project]\nname = \"app\"\nrequires-python = \"{requires}\"\ndependencies = [\"left<2; python_version < '3.10'\", \"right\"]\n"
+        )
+    };
+    let lock = "version = 1\n\n[[package]]\nname = \"right\"\nversion = \"1.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n";
+    for (requires, value, check) in [
+        (">=3.11", None, CheckKind::NoLock),
+        (">=3.9", Some("<2"), CheckKind::LockMissing),
+    ] {
+        let py = py(requires);
+        let found = build_of(&[("pyproject.toml", &py), ("uv.lock", lock)], "left");
+        assert_eq!(found.0.as_deref(), value, "{requires}");
+        assert_eq!(found.2, check, "{requires}");
+    }
+}
+
+/// Nor is what only a table of Poetry names, wherever it comes from.
+#[test]
+fn what_poetry_may_leave_out_is_not_missing_in_a_lockfile() {
+    let lock =
+        "[[package]]\nname = \"right\"\nversion = \"1.0\"\n\n[metadata]\nlock-version = \"2.1\"\n";
+    for entry in ["\"^1\"", "{ git = \"https://h.test/o/left\" }"] {
+        for (list, check) in [
+            ("[\"right\"]", CheckKind::NoLock),
+            ("[]", CheckKind::LockMissing),
+        ] {
+            let py = format!(
+                "[project]\nname = \"app\"\ndependencies = {list}\n\n[tool.poetry.dependencies]\nleft = {entry}\nright = \"*\"\n"
+            );
+            let found = build_of(&[("pyproject.toml", &py), ("poetry.lock", lock)], "left");
+            assert_eq!(found.2, check, "{entry} {list}");
+        }
+    }
+}
+
+/// An override that says what the requirement says changes nothing.
+#[test]
+fn an_override_that_says_the_same_is_no_other_version() {
+    for (said, value) in [(">=1", ">=1"), (">=2", ">=1 || >=2")] {
+        let py = format!(
+            "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n\n[tool.uv]\noverride-dependencies = [\"left{said}\"]\n"
+        );
+        let (found, ..) = build_of(&[("pyproject.toml", &py)], "left");
+        assert_eq!(found.as_deref(), Some(value));
+    }
+}
+
+/// Several rows of a lockfile that are not certain say it in the same words when
+/// these are the same for all of them.
+#[test]
+fn versions_in_doubt_keep_what_is_said_of_them() {
+    let all = ["1.0".to_string(), "2.0".to_string()];
+    let of = |rows: [&str; 2]| all_in_doubt(&all, rows.into_iter());
+    assert_eq!(
+        of(["1.0; uv version decides", "2.0; uv version decides"]),
+        "1.0 || 2.0; uv version decides"
+    );
+    assert_eq!(
+        of(["1.0; uv version decides", "2.0; or none"]),
+        "1.0 || 2.0; or none"
+    );
+    assert_eq!(
+        of(["1.0; Poetry version decides", "2.0; or none"]),
+        "1.0 || 2.0; or none"
+    );
+}
+
+/// A declaration that can get a version from git for certain, or one that only
+/// some versions of uv install, has both as its value. When neither is certain it
+/// has none.
+#[test]
+fn a_version_in_doubt_beside_a_certain_one_takes_nothing_from_it() {
+    const BY_UV: &str =
+        "sys_platform == 'darwin' and platform_release >= '9' and platform_release < '20'";
+    const PYPI: &str = "registry = \"https://pypi.org/simple\"";
+    const GIT: &str = "git = \"https://h.test/o/left?rev=main#0123abc\"";
+    let entry = |name: &str, version: &str, source: &str, more: &str| {
+        format!(
+            "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\nsource = {{ {source} }}\n{more}\n"
+        )
+    };
+    let of = |on: &str| {
+        let need = |version: &str, source: &str, on: &str| {
+            format!(
+                "{{ name = \"left\", version = \"{version}\", source = {{ {source} }}, marker = \"{on}\" }}"
+            )
+        };
+        let old = need("1.0", GIT, &format!("python_full_version < '3.12'{on}"));
+        let new = format!("python_full_version >= '3.12' and {BY_UV}");
+        let needs = format!("dependencies = [{old}, {}]\n", need("2.0", PYPI, &new));
+        let lock = "version = 1\nrequires-python = \">=3.11\"\n\n".to_string()
+            + &entry("app", "0", "virtual = \".\"", &needs)
+            + &entry("left", "1.0", GIT, "")
+            + &entry("left", "2.0", PYPI, "");
+        let py = "[project]\nname = \"app\"\nversion = \"0\"\nrequires-python = \">=3.11\"\ndependencies = [\"left\"]\n";
+        build_of(&[("pyproject.toml", py), ("uv.lock", &lock)], "left").0
+    };
+    let both = of("");
+    assert!(
+        both.as_deref()
+            .is_some_and(|v| v.contains("1.0 @ git+") && v.contains("2.0")),
+        "{both:?}"
+    );
+    assert_eq!(of(&format!(" and {BY_UV}")), None);
 }

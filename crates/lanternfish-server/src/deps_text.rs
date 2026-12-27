@@ -530,6 +530,17 @@ fn impact(r: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// What a row counts, where one version of a package can have several.
+fn per_scope(r: &Value) -> &'static str {
+    let python = |v: &Value| s(v, "coordinate").starts_with("pypi:");
+    match python(r) || rows(&r["results"]).iter().any(python) {
+        true => {
+            " (a version in a uv.lock or poetry.lock has one row, and counts once, for each scope)"
+        }
+        false => "",
+    }
+}
+
 fn sel(label: &str, v: &Value) -> String {
     format!("{label} {}", value(v))
 }
@@ -544,10 +555,11 @@ fn build_facts(r: &Value, out: &mut Vec<String>) {
         ));
     } else {
         out.push(format!(
-            "{}@{}: {} facts{}",
+            "{}@{}: {} facts{}{}",
             s(r, "repo"),
             short_ref(s(r, "ref")),
             n(r, "total"),
+            per_scope(r),
             hidden(&r["hidden"])
         ));
     }
@@ -650,6 +662,7 @@ fn resolved_versions(r: &Value, out: &mut Vec<String>) {
     } else {
         head.push_str(&format!(": {} repos", n(r, "total_repos")));
     }
+    head.push_str(per_scope(r));
     head.push_str(&open_of(r, "total_repos_use_unknown"));
     let open = n(r, "total_use_unknown");
     if open > 0 {

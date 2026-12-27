@@ -1057,7 +1057,7 @@ fn the_schema_refuses_a_second_row_for_the_same_thing() {
 }
 
 #[test]
-fn an_older_graph_opens_without_lock_facts_and_a_build_replaces_it() {
+fn an_older_graph_is_refused_and_a_build_replaces_it() {
     let dir = TempDir::new("older");
     let db = dir.0.join("g.db");
     {
@@ -1070,7 +1070,10 @@ fn an_older_graph_opens_without_lock_facts_and_a_build_replaces_it() {
         .expect("old graph");
     }
     {
-        let conn = crate::store::open_read_only(&db).expect("still opens");
+        let why = crate::store::open_read_only(&db).expect_err("refused");
+        assert!(why.to_string().contains("build the graph again"), "{why}");
+        // Nor would it be read as one with these facts.
+        let conn = Connection::open(&db).expect("open");
         assert!(!crate::facts::store::has_build_facts(&conn));
         assert!(!crate::facts::store::has_lock_facts(&conn));
         assert!(columns(&conn, "bf_lock").is_empty());
@@ -1105,8 +1108,18 @@ fn a_graph_says_which_schema_it_has() {
         old
     };
     assert!(crate::store::open_read_only(&db).is_ok());
-    assert_eq!(set("6"), "5");
-    assert!(crate::store::open_read_only(&db).is_err());
+    // An older one does not say what is not certain, and a newer one can say
+    // what is not read here.
+    let mut before = "9".to_string();
+    for v in ["2", "3", "4", "5", "6", "7", "8", "10"] {
+        assert_eq!(set(v), before);
+        let why = crate::store::open_read_only(&db).expect_err(v).to_string();
+        let want = format!("graph schema {v} is not one of [\"9\"]: build the graph again");
+        assert_eq!(why, want);
+        before = v.to_string();
+    }
+    set("9");
+    assert!(crate::store::open_read_only(&db).is_ok());
 }
 
 #[test]
@@ -1127,6 +1140,7 @@ fn only_the_value_this_version_writes_means_lock_facts() {
         ("8", false),
         ("9", false),
         ("10", false),
+        ("11", false),
         ("12", false),
         ("", false),
         (LOCK_VERSION, true),

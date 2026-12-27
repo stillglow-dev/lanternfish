@@ -545,7 +545,9 @@ pub struct Dependency {
     pub module: ModuleIdx,
     /// The normalized target.
     pub coordinate: Coordinate,
-    /// The target as spelled in the file.
+    /// The target as spelled in the file. For Python with the extras that a
+    /// build requirement asks for (`versioneer[toml]`), normalized, and in a
+    /// lockfile with those of them that it has the packages of.
     pub raw_name: String,
     /// Declared constraint, if any.
     pub constraint: Option<Constraint>,
@@ -836,6 +838,14 @@ pub enum DiagCode {
     ExcludedByConfig,
     /// A manifest that is a symbolic link. Links are not followed.
     Symlink,
+    /// Nothing is missing: a Python project is a member of the uv workspace
+    /// whose root is in the folder that the message is. One further up has no
+    /// say in it.
+    WorkspaceRoot,
+    /// Where a package comes from is not known, or not said in full: a local
+    /// path without a project, or a place too many. The package has its row,
+    /// and no other one is concerned.
+    PackagePlace,
 }
 
 /// Messages of the [`Severity::Info`] notes on a lockfile no manifest
@@ -918,6 +928,9 @@ pub mod not_in_full {
     /// A section that is not read, or is written in a way that is not.
     pub const SECTION: &str =
         "not read in full: it declares dependencies in a place that is not read";
+    /// uv, Poetry: a requirement of which not every source is kept
+    /// ([`DiagCode::PackagePlace`](super::DiagCode::PackagePlace)).
+    pub const SOURCES: &str = "not read in full: it takes packages from more places than are kept";
     /// npm, yarn, pnpm: `catalog:` for a package that no catalog here has.
     pub const CATALOG: &str = "not read in full: it names a catalog entry that is not here";
     /// npm, yarn, pnpm, bun: an entry of a catalog, or a specifier, that can
