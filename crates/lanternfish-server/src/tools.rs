@@ -1066,9 +1066,10 @@ pub(crate) fn text_fits(tool: &str, args: &Value, structured: &Value) -> bool {
     text_len(tool, args, structured) <= MAX_TEXT_BYTES
 }
 
-/// The bytes one more row of `tool` adds to the text of its answer.
+/// The bytes one more commit row of `tool` adds to the text of its answer.
+/// The page says that its rows are commits, or their subjects are not shown.
 pub(crate) fn row_text_len(tool: &str, args: &Value, row: &Value) -> usize {
-    let page = |rows: &[&Value]| json!({"results": rows});
+    let page = |rows: &[&Value]| json!({"order": crate::meta::ORDER_HISTORY, "results": rows});
     let len = |v: Value| match format_of(args) {
         Format::Detailed => serde_json::to_string_pretty(&v).map_or(MAX_TEXT_BYTES, |t| t.len()),
         Format::Concise => concise(tool, &v).len(),
