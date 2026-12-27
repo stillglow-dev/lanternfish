@@ -579,7 +579,7 @@ check "staged quick start: the image it loads is lanternfish/daemon:$VER" 0 0 "$
 out="$(bash "$ROOT/ops/release/quickstart-archive.sh" --stage "$ROOT" "$TMP/qsx" "1.2" 2>&1)"
 check "quickstart-archive.sh: a malformed version is refused" 1 $? "$out" "VERSION must be"
 out="$(bash "$ROOT/ops/release/quickstart-archive.sh" "$ROOT" "$TMP/qsx" "$VER" 1700000000 2>&1)"
-rc=$?; if tar --version 2>/dev/null | head -1 | grep -q '^tar (GNU tar) '; then
+rc=$?; if tar --version 2>/dev/null | sed -n 1p | grep '^tar (GNU tar) ' >/dev/null; then
   check "quickstart-archive.sh: written with GNU tar" 0 "$rc" "$(ls "$TMP/qsx")" "lanternfish-quickstart-$VER.tar.gz"
 else
   check "quickstart-archive.sh: another tar is refused, not used" 1 "$rc" "$out" "needs GNU tar"

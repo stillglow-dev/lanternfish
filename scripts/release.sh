@@ -122,6 +122,7 @@
 # runs with --network=none. A dirty tree is refused unless --allow-dirty,
 # which marks the version `-dirty`.
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$ROOT"
@@ -327,7 +328,7 @@ if [[ "$DARWIN" == 1 ]]; then
   # machine (Mach-O 64-bit, arm64).
   bash "$ROOT/ops/release/build-darwin.sh" "$PART" "$VERSION" "$COMMIT" "$SOURCE_DATE_EPOCH"
   (cd "$PART" && shasum -a 256 -c SHA256SUMS >/dev/null)
-  got="$(sed -n 's/^[[:space:]]*"target":[[:space:]]*"\([^"]*\)".*$/\1/p' "$PART/BUILDINFO.json" | head -1)"
+  got="$(sed -n 's/^[[:space:]]*"target":[[:space:]]*"\([^"]*\)".*$/\1/p' "$PART/BUILDINFO.json" | sed -n 1p)"
   [[ "$got" == "$TRIPLE" ]] || { echo "release.sh: ARCH MISMATCH: BUILDINFO.json target is '${got}', needs $TRIPLE" >&2; exit 1; }
   [[ -f "$PART/lanternfish-client-${VERSION}-${TRIPLE}.tar.gz" ]] || { echo "release.sh: no lanternfish-client-${VERSION}-${TRIPLE}.tar.gz" >&2; exit 1; }
   # mach_header_64: magic cffaedfe, cputype 0100000c (CPU_TYPE_ARM64), LE.
@@ -366,7 +367,7 @@ build_dist() { # DEST [extra buildx args...]: DEST is new or empty
 # check_arch DIR: what the build recorded and what it wrote name $PLATFORM.
 check_arch() {
   local dir="$1" got f
-  got="$(sed -n 's/^[[:space:]]*"target":[[:space:]]*"\([^"]*\)".*$/\1/p' "$dir/BUILDINFO.json" | head -1)"
+  got="$(sed -n 's/^[[:space:]]*"target":[[:space:]]*"\([^"]*\)".*$/\1/p' "$dir/BUILDINFO.json" | sed -n 1p)"
   [[ "$got" == "$TRIPLE" ]] ||
     { echo "release.sh: ARCH MISMATCH: BUILDINFO.json target is '${got}', --platform $PLATFORM needs $TRIPLE" >&2; return 1; }
   [[ -f "$dir/lanternfish-${VERSION}-${TRIPLE}.tar.gz" ]] ||

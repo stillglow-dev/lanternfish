@@ -13,6 +13,7 @@
 # (D93); the binary is refused if `codesign -v` fails. No glibc floor (no
 # glibc); BUILDINFO.json records the Mach-O minimum macOS (minos).
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 [[ $# -eq 4 ]] || { echo "build-darwin.sh: usage: build-darwin.sh OUT VERSION COMMIT SOURCE_DATE_EPOCH" >&2; exit 2; }
 OUT="$1" LF_VERSION="$2" COMMIT="$3" SOURCE_DATE_EPOCH="$4"
 [[ "$(uname -s)/$(uname -m)" == Darwin/arm64 ]] || { echo "build-darwin.sh: needs an arm64 Mac (this is $(uname -s)/$(uname -m))" >&2; exit 2; }
@@ -34,7 +35,7 @@ if LC_ALL=C grep -aqF "$HOME" "$BIN"; then
   exit 1
 fi
 codesign -v "$BIN" || { echo "build-darwin.sh: codesign -v fails on lfrg" >&2; exit 1; }
-MINOS="$(otool -l "$BIN" | awk '/LC_BUILD_VERSION/ { b = 1 } b && $1 == "minos" { print $2; exit }')"
+MINOS="$(otool -l "$BIN" | awk '/LC_BUILD_VERSION/ { b = 1 } b && !n && $1 == "minos" { print $2; n = 1 }')"
 [[ "$MINOS" =~ ^[0-9]+\.[0-9]+ ]] || { echo "build-darwin.sh: no LC_BUILD_VERSION minos in lfrg" >&2; exit 1; }
 
 # Licences: every crate lfrg links must be in THIRD-PARTY-LICENSES.md.

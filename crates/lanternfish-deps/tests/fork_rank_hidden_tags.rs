@@ -299,6 +299,13 @@ fn build(v: Variant) -> Built {
 }
 
 fn graph(m: &Manifest, all_refs: bool) -> Connection {
+    let (conn, trouble) = graph_with_trouble(m, all_refs);
+    assert!(trouble.is_empty(), "{trouble:?}");
+    conn
+}
+
+/// The graph, and of which repos some history could not be read.
+fn graph_with_trouble(m: &Manifest, all_refs: bool) -> (Connection, Vec<String>) {
     let owned = lanternfish_deps::default_parsers();
     let parsers: Vec<&dyn EcosystemParser> = owned.iter().map(|p| p.as_ref()).collect();
     let mut cache = ExtractCache::default();
@@ -311,15 +318,14 @@ fn graph(m: &Manifest, all_refs: bool) -> Connection {
         |_| {},
     )
     .unwrap();
-    assert!(
-        corpus.history_unavailable.is_empty(),
-        "{:?}",
-        corpus.history_unavailable
-    );
+    let trouble = corpus.history_unavailable.iter();
+    let trouble = trouble
+        .map(|(repo, why)| format!("{repo}: {why}"))
+        .collect();
     let resolved = resolve::resolve(&mut corpus);
     let mut conn = Connection::open_in_memory().unwrap();
     store::write_conn(&mut conn, &corpus, &resolved, &[]).unwrap();
-    conn
+    (conn, trouble)
 }
 
 /// The caller: every branch, and the shared `v1.0.0` of both forks.
@@ -627,5 +633,222 @@ fn a_hidden_default_branch_root_does_not_cluster() {
             !on_s.contains("fork_clusters") && !on_s.contains(r#""is_fork":true"#),
             "{on_s}"
         );
+    }
+}
+
+/// What is told if a ref cannot be read of which the ranking makes use.
+const NOTE: &str = "fork_rank_incomplete";
+
+/// The object `id` of `dir`, no longer there or no longer readable.
+fn damage(dir: &Path, id: &str, missing: bool) {
+    let file = dir.join("objects").join(&id[..2]).join(&id[2..]);
+    std::fs::remove_file(&file).unwrap();
+    if !missing {
+        std::fs::write(&file, b"no object").unwrap();
+    }
+}
+
+/// Commit `id` of the upstream's ref `name`.
+fn upstream_commit(b: &Built, name: &str) -> String {
+    let refs = &b.manifest.repos[2].refs;
+    refs.iter().find(|r| r.name == name).unwrap().commit.clone()
+}
+
+/// The base with one more pinned tag of the upstream, `refs/tags/other`.
+fn with_a_tag(kind: &str) -> Built {
+    let mut b = build(Variant::Base);
+    let up = b.root.join("up.git");
+    let main = upstream_commit(&b, "refs/heads/main");
+    let json = r#"{"name": "dup", "version": "3.0.0"}"#;
+    let mut id = commit(&up, Y2015, json, Some(&main));
+    let odd = |id: &str, tag: &str| {
+        let tree = git(&up, 0, &["rev-parse", &format!("{id}^{{tree}}")], b"");
+        let tag = git(&up, 0, &["rev-parse", tag], b"");
+        let who = format!("t <t@example.test> {Y2015} +0000");
+        let text = format!("tree {tree}\nparent {tag}\nauthor {who}\ncommitter {who}\n\nc\n");
+        let args = ["hash-object", "-t", "commit", "-w", "--stdin"];
+        git(&up, 0, &args, text.as_bytes())
+    };
+    if kind == "together" {
+        id = odd(&id, "refs/tags/v1.0.0");
+    }
+    if kind.contains("tag") {
+        tag(&up, Y2015, "other", &id);
+    } else {
+        git(&up, 0, &["update-ref", "refs/tags/other", &id], b"");
+    }
+    let refs = &mut b.manifest.repos[2].refs;
+    refs.push(entry(&up, "refs/tags/other", &id));
+    refs.sort_by(|a, b| a.name.cmp(&b.name));
+    if kind == "gone" {
+        git(&up, 0, &["update-ref", "-d", "refs/tags/other"], b"");
+        tag(&up, Y2015, "other/a", &id);
+        let below = odd(&id, "refs/tags/other/a");
+        git(&up, 0, &["update-ref", "refs/tags/other/b", &below], b"");
+    } else if kind != "together" {
+        let object = match kind.starts_with("tag") {
+            true => git(&up, 0, &["rev-parse", "refs/tags/other"], b""),
+            false => id,
+        };
+        damage(&up, &object, kind.ends_with("missing"));
+    }
+    b
+}
+
+/// Each tag counts by itself. One that cannot be read changes nothing for who
+/// does not see it; who sees it is told that the ranking is not certain, and the
+/// other tags count as before.
+#[test]
+fn a_tag_that_cannot_be_read_changes_only_what_is_told_of_it() {
+    let base = build(Variant::Base);
+    for all_refs in [false, true] {
+        let absent = answers(&graph(&base.manifest, all_refs), &caller());
+        for kind in [
+            "commit missing",
+            "commit corrupt",
+            "commit of a tag object missing",
+            "commit of a tag object corrupt",
+            "tag object missing",
+            "tag object corrupt",
+            "together",
+            "gone",
+        ] {
+            let b = with_a_tag(kind);
+            let (conn, trouble) = graph_with_trouble(&b.manifest, all_refs);
+            let hidden = answers(&conn, &caller());
+            for (h, a) in hidden.iter().zip(&absent) {
+                assert_eq!(h, a, "a hidden tag, {kind}, all refs: {all_refs}");
+            }
+            assert!(hidden.iter().all(|(_, a)| !a.contains(NOTE)));
+
+            let unread = !["together", "gone"].contains(&kind);
+            let named = |t: &String| t.starts_with(UP) && t.contains("refs/tags/other");
+            assert_eq!(
+                trouble.iter().filter(|t| named(t)).count(),
+                usize::from(unread)
+            );
+            assert_eq!(trouble.len(), usize::from(unread), "{trouble:?}");
+            for vis in [Visible::All, sees_everything(&b.manifest)] {
+                let (rank, _) = dup_rank(&conn, &vis);
+                let want = [(UP.to_string(), false), (FORK.to_string(), true)];
+                assert_eq!(rank, want, "{kind}");
+                for (what, answer) in answers(&conn, &vis) {
+                    let ranked = [
+                        "resolve npm:dup",
+                        "dependents npm:dup",
+                        "dependencies h/app",
+                    ];
+                    let told = unread && ranked.contains(&what.as_str());
+                    assert_eq!(answer.contains(NOTE), told, "{kind} {what}: {answer}");
+                }
+            }
+        }
+    }
+}
+
+/// A default branch whose root cannot be read takes nothing from the tags of its
+/// repository, and is told of only to who sees it.
+#[test]
+fn a_default_branch_that_cannot_be_read_changes_only_what_is_told_of_it() {
+    let made = |missing: bool| {
+        let mut b = build(Variant::Base);
+        let up = b.root.join("up.git");
+        let main = upstream_commit(&b, "refs/heads/main");
+        let json = r#"{"name": "dup", "version": "2.0.0"}"#;
+        let below = commit(&up, Y2015, json, Some(&main));
+        let top = commit(&up, Y2020, json, Some(&below));
+        git(&up, 0, &["update-ref", "refs/heads/main", &top], b"");
+        let refs = &mut b.manifest.repos[2].refs;
+        let main = refs.iter_mut().find(|r| r.name == "refs/heads/main");
+        *main.unwrap() = entry(&up, "refs/heads/main", &top);
+        if missing {
+            damage(&up, &below, true);
+        }
+        b
+    };
+    let (whole, broken) = (made(false), made(true));
+    let before = graph(&whole.manifest, true);
+    let (after, trouble) = graph_with_trouble(&broken.manifest, true);
+    assert_eq!(trouble.len(), 1, "{trouble:?}");
+    let Visible::Refs(mut refs) = caller() else {
+        unreachable!()
+    };
+    refs.remove(&(UP.to_string(), "refs/heads/main".to_string()));
+    let vis = Visible::Refs(refs);
+    let (hidden, want) = (answers(&after, &vis), answers(&before, &vis));
+    for (h, w) in hidden.iter().zip(&want) {
+        assert_eq!(h, w);
+        assert!(!h.1.contains(NOTE), "{h:?}");
+    }
+    let (rank, _) = dup_rank(&after, &vis);
+    assert_eq!(rank[0], (UP.to_string(), false));
+    for vis in [Visible::All, caller()] {
+        let told = answers(&after, &vis);
+        assert!(told[0].1.contains(NOTE), "{:?}", told[0]);
+    }
+}
+
+/// A default branch that cannot be read can belong to any group: who sees it is
+/// told so with each candidate, also of repositories that share no pinned commit
+/// with it. Who does not see it gets the answers of a graph without it.
+#[test]
+fn who_sees_a_default_branch_that_cannot_be_read_is_told_with_each_candidate() {
+    let mut b = build(Variant::Base);
+    let up = b.root.join("up.git");
+    let main = upstream_commit(&b, "refs/heads/main");
+    let json = r#"{"name": "else", "version": "2.0.0"}"#;
+    let below = commit(&up, Y2015, json, Some(&main));
+    let top = commit(&up, Y2020, json, Some(&below));
+    git(&up, 0, &["update-ref", "refs/heads/main", &top], b"");
+    b.manifest.repos[2].refs = vec![entry(&up, "refs/heads/main", &top)];
+    let mut absent = b.manifest.clone();
+    absent.repos.truncate(2);
+    damage(&up, &below, true);
+    let sees = |repos: &[&str]| {
+        let main = |r: &&str| (r.to_string(), "refs/heads/main".to_string());
+        Visible::Refs(repos.iter().map(main).collect())
+    };
+    for all_refs in [false, true] {
+        let (conn, trouble) = graph_with_trouble(&b.manifest, all_refs);
+        assert_eq!(trouble.len(), 1, "{trouble:?}");
+        for vis in [Visible::All, sees(&[FORK, UP])] {
+            let (rank, _) = dup_rank(&conn, &vis);
+            assert!(!rank.is_empty() && rank.iter().all(|(repo, _)| repo != UP));
+            let told = answers(&conn, &vis);
+            assert!(told[0].1.contains(NOTE), "{:?}", told[0]);
+        }
+        let vis = sees(&[FORK]);
+        let want = answers(&graph(&absent, all_refs), &vis);
+        for (h, w) in answers(&conn, &vis).iter().zip(&want) {
+            assert_eq!(h, w, "all refs: {all_refs}");
+            assert!(!h.1.contains(NOTE), "{h:?}");
+        }
+    }
+}
+
+/// A graph that has lost a table of the fork ranking is not answered from as one
+/// without forks: every answer that would read the table is an error, for a
+/// caller of some refs and for one who sees all. A graph of an older layout is
+/// refused when it is opened, so here the table goes away under an open graph.
+#[test]
+fn a_graph_without_a_table_of_the_ranking_is_not_answered_from() {
+    let b = build(Variant::Base);
+    for table in ["fork_ref", "fork_repo"] {
+        let conn = graph(&b.manifest, false);
+        conn.execute_batch(&format!("DROP TABLE {table};")).unwrap();
+        for vis in [caller(), Visible::All] {
+            let told = answers(&conn, &vis);
+            assert!(
+                told[0].1.starts_with("ERR ") && told[0].1.contains(table),
+                "without {table}: {:?}",
+                told[0]
+            );
+            for (what, a) in &told {
+                assert!(
+                    a.starts_with("ERR ") || !a.contains("\"candidates\""),
+                    "without {table}, {what}: {a}"
+                );
+            }
+        }
     }
 }

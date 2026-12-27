@@ -24,6 +24,8 @@ fi
 bash -c 'yes | head -n 1 >/dev/null; [ "${PIPESTATUS[0]}" = 141 ]' 2>/dev/null ||
   { echo "${0##*/}: SIGPIPE is ignored, so would be every gate this test starts" >&2; exit 1; }
 set -uo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
+for v in $(compgen -e); do case "$v" in LF_GATE_*) unset "$v" ;; esac; done
 
 # Under a git hook GIT_DIR is set, and this test would make its commits in
 # the caller's repository.
@@ -36,7 +38,10 @@ ROOT="$(cd "$HERE/.." && pwd)"
 DATA="$HERE/gate-linux-testdata"
 TMP="$(mktemp -d)" || exit 1
 [ -d "$TMP" ] || exit 1
-trap 'rm -rf "$TMP"' EXIT
+# Stopped, it ends its own runs and waits for them first: they write there. A
+# second signal does not cut that short.
+trap 'trap "" INT TERM HUP; kill $(jobs -p) 2>/dev/null || :; wait; rm -rf "$TMP"' EXIT
+trap 'trap "" INT TERM HUP; exit 143' INT TERM HUP
 FAILS=0
 
 check() { # name, wanted exit, got exit, output, pattern the output must hold
@@ -63,7 +68,7 @@ fail() { # name: a failed check that is not a pattern
 }
 
 # This test's runs must not inherit the caller's settings.
-unset LF_DOCKER LF_GATE_LINUX_GUARD_TIMEOUT LF_GATE_LINUX_TESTS_TIMEOUT LF_GATE_LINUX_JOBS
+unset LF_DOCKER
 export LF_GATE_DIR="$TMP/gate" LF_GATE_LINUX_MIN_FREE_GB=0
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
 export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid

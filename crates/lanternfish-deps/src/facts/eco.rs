@@ -2281,6 +2281,7 @@ fn module_facts(
                     hops: vec![Hop::new("declares", c.clone())],
                     needs: Vec::new(),
                     scope: None,
+                    over: None,
                 };
                 facts.push(Fact {
                     ecosystem: Ecosystem::Go,
@@ -2384,6 +2385,7 @@ fn make_fact(
         hops: hops.into_iter().take(super::MAX_HOPS).collect(),
         needs: Vec::new(),
         scope: None,
+        over: None,
     };
     let mut candidates = vec![cand(Slot::Declared, SEQ_SELF, dv, label, hops.to_vec())];
     if let Some((bv, src, bh, rank)) = build {
@@ -2450,6 +2452,7 @@ fn lock_only_fact(
             hops,
             needs: Vec::new(),
             scope: None,
+            over: None,
         }],
         notes: notes.into_iter().collect(),
     }

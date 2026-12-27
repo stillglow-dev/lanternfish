@@ -280,6 +280,20 @@ fn git_spec_url(eco: Ecosystem, target: &Resolution, constraint: Option<&str>) -
     ))
 }
 
+/// The repos by canonical clone URL, each list in the order of `repos`. Several
+/// can have the same one: servers on one host that differ in the scheme or the
+/// port, or a manifest that names a repo twice. No URL is not one.
+pub fn repos_by_url(repos: &[crate::RepoMeta]) -> HashMap<String, Vec<usize>> {
+    let mut out: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, r) in repos.iter().enumerate() {
+        let url = canonical_git_url(&r.clone_url);
+        if !url.is_empty() {
+            out.entry(url).or_default().push(i);
+        }
+    }
+    out
+}
+
 /// Run phase 2 over the corpus, rewriting every `Pending` row.
 pub fn resolve(corpus: &mut Corpus) -> Resolved {
     let forks = ForkClusters::detect(&corpus.repos);
@@ -336,12 +350,22 @@ pub fn resolve(corpus: &mut Corpus) -> Resolved {
         indexed.push(flags);
     }
 
-    let by_url: HashMap<String, usize> = corpus
-        .repos
+    // Of several repos with one URL a row holds the first one; for a query it
+    // stands for all of them (`repo_same_url`, [`crate::query`]). Only a repo
+    // that names itself is meant alone.
+    let by_url = repos_by_url(&corpus.repos);
+    let own_url: HashMap<String, String> = by_url
         .iter()
-        .enumerate()
-        .map(|(i, r)| (canonical_git_url(&r.clone_url), i))
+        .flat_map(|(url, of)| of.iter().map(move |&i| (i, url)))
+        .map(|(i, url)| (corpus.repos[i].repo_id.clone(), url.clone()))
         .collect();
+    let repo_of = |repos: &[crate::RepoMeta], from: &str, url: &str| -> Option<String> {
+        if own_url.get(from).is_some_and(|own| own == url) {
+            return Some(from.to_string());
+        }
+        let first = by_url.get(url)?.first()?;
+        Some(repos.get(*first)?.repo_id.clone())
+    };
 
     // 2. Rewrite every row.
     let mut annots = Vec::with_capacity(corpus.snapshots.len());
@@ -372,7 +396,7 @@ pub fn resolve(corpus: &mut Corpus) -> Resolved {
             if d.coordinate.ecosystem == Ecosystem::GitSubmodule {
                 let t =
                     resolve_gitlink(&d.target, &d.coordinate.name, &snap_repo, &mut annot, |u| {
-                        by_url.get(u).map(|&ri| corpus.repos[ri].repo_id.clone())
+                        repo_of(&corpus.repos, &snap_repo, u)
                     });
                 corpus.snapshots[si].output.dependencies[di].target = t;
                 out.push(annot);
@@ -396,20 +420,27 @@ pub fn resolve(corpus: &mut Corpus) -> Resolved {
                 }
                 (_, Some(url)) => {
                     annot.via = Via::GitUrl;
-                    match by_url.get(&url).map(|&ri| corpus.repos[ri].repo_id.clone()) {
+                    match repo_of(&corpus.repos, &snap_repo, &url) {
                         Some(repo) => {
-                            let publisher = pubs.and_then(|c| c.iter().find(|c| c.repo_id == repo));
+                            // A repo that names itself by URL: only what the
+                            // snapshot publishes itself makes it internal.
+                            let itself = repo == snap_repo;
+                            let publisher = pubs.and_then(|c| {
+                                c.iter()
+                                    .filter(|c| c.repo_id == repo)
+                                    .find(|c| !itself || c.snap == si)
+                            });
                             if let Some(p) = publisher {
                                 annot.candidates = vec![p.clone()];
                             }
-                            if repo == snap_repo {
-                                // A repo depending on itself by URL.
+                            if itself {
                                 match publisher {
                                     Some(p) => {
                                         annot.internal_module = Some(p.module);
                                         Some(Resolution::InternalResolved { module: p.module })
                                     }
-                                    None => None,
+                                    None => matches!(d.target, Resolution::Pending)
+                                        .then_some(Resolution::External),
                                 }
                             } else {
                                 Some(Resolution::CrossRepo {
@@ -958,6 +989,56 @@ mod tests {
         assert_eq!(deps[4].target, Resolution::External);
         assert_eq!(r.indexed[1], [false]);
         assert_eq!(r.suppressed_by_role.get("invalid-name"), Some(&1));
+    }
+
+    /// Two refs of a repo that names itself by URL. Only the one that
+    /// publishes the crate has it as a module of its own; the other one does
+    /// not get a module, nor a version, of the first.
+    #[test]
+    fn a_repo_that_names_itself_has_only_the_modules_of_its_snapshot() {
+        let lib = Coordinate::new(Ecosystem::Cargo, "lib");
+        let by_url = || {
+            let mut d = dep(0, &lib, "git+https://h/app.git", DepSource::Declared);
+            d.constraint.as_mut().unwrap().parsed = false;
+            d
+        };
+        let with = ParseOutput {
+            modules: vec![
+                module(Ecosystem::Cargo, "Cargo.toml", ModuleRole::Primary),
+                module(Ecosystem::Cargo, "lib/Cargo.toml", ModuleRole::Primary),
+            ],
+            publications: vec![publication(1, &lib, "4.0.0", Confidence::Exact)],
+            dependencies: vec![by_url()],
+            ..ParseOutput::default()
+        };
+        let without = ParseOutput {
+            modules: vec![module(Ecosystem::Cargo, "Cargo.toml", ModuleRole::Primary)],
+            dependencies: vec![by_url()],
+            ..ParseOutput::default()
+        };
+        for first in [true, false] {
+            let mut other = snap("h/app", with.clone());
+            other.snapshot.ref_name = "refs/heads/other".into();
+            let main = snap("h/app", without.clone());
+            let snapshots = match first {
+                true => vec![other, main],
+                false => vec![main, other],
+            };
+            let mut corpus = Corpus {
+                repos: vec![meta("h/app", &["1"])],
+                snapshots,
+                repos_without_default_ref: vec![],
+                history_unavailable: vec![],
+            };
+            let r = resolve(&mut corpus);
+            let (o, m) = if first { (0, 1) } else { (1, 0) };
+            let target = |s: usize| &corpus.snapshots[s].output.dependencies[0].target;
+            let module = ModuleIdx(1);
+            assert_eq!(*target(o), Resolution::InternalResolved { module });
+            assert_eq!(*target(m), Resolution::External);
+            assert_eq!(r.annots[m][0].internal_module, None);
+            assert!(r.annots[m][0].candidates.is_empty());
+        }
     }
 
     #[test]

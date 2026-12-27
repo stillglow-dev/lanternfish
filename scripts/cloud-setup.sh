@@ -110,13 +110,18 @@ prepare_test_user() {
     as_user ln -sf rustup "$TEST_HOME/.cargo/bin/$t" || { no_user "cannot link $t"; return 0; }
   done
 
+  # The one toolchain is the default too: the script tests make workspaces, and
+  # one without a rust-toolchain.toml would have none.
+  as_user "$TEST_HOME/.cargo/bin/rustup" default "${sysroot##*/}" >/dev/null 2>&1 \
+    || warn "$TEST_USER has no default toolchain; some script tests fail"
+
   # git refuses a repository another user owns unless it is named as safe.
-  if ! as_user git config --global --get-all safe.directory 2>/dev/null | grep -qxF "$checkout"; then
+  if ! as_user git config --global --get-all safe.directory 2>/dev/null | grep -xF "$checkout" >/dev/null; then
     as_user git config --global --add safe.directory "$checkout" || { no_user "git config failed for $TEST_USER"; return 0; }
   fi
 
   for t in rg ggrep; do
-    if ! as_user "$TOOL_DIR/$t" --version 2>/dev/null | grep -q "$([ "$t" = rg ] && echo ripgrep || echo 'GNU grep')"; then
+    if ! as_user "$TOOL_DIR/$t" --version 2>/dev/null | grep "$([ "$t" = rg ] && echo ripgrep || echo 'GNU grep')" >/dev/null; then
       warn "$TOOL_DIR/$t is missing or $TEST_USER cannot run it; tests that compare with it fail"
     fi
   done
@@ -189,10 +194,12 @@ if ! have rustup; then
 fi
 rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install   # reads rust-toolchain.toml (1.100.1, rustfmt, clippy)
 
-if ! have cargo-nextest; then
-  # The version the gate pins, read from where it pins it.
-  cargo install --locked cargo-nextest --version "$(sed -n 's/^NEXTEST_PIN=//p' scripts/gate.sh)"
-fi
+# The version the gate pins, read from where it pins it: it runs with no other.
+nextest_pin="$(sed -n 's/^NEXTEST_PIN=//p' scripts/gate.sh)"
+case "$(cargo-nextest nextest --version 2>/dev/null | head -n 1) " in
+  "cargo-nextest $nextest_pin "*) ;;
+  *) cargo install --locked --force cargo-nextest --version "$nextest_pin" ;;
+esac
 
 # --- Linux-only tools -------------------------------------------------------
 # lanternfish needs git >= 2.46 and defaults to the macOS Homebrew paths
@@ -211,8 +218,11 @@ link_tool() { # link_tool <name-under-$TOOL_DIR> <tool>
 if [ "$(uname -s)" = "Linux" ]; then
   SUDO=""; [ "$(id -u)" -eq 0 ] || SUDO="sudo"
   export DEBIAN_FRONTEND=noninteractive
-  if [ -z "$(real_tool rg)" ] || ! grep --version 2>/dev/null | head -1 | grep -q 'GNU grep'; then
+  if [ -z "$(real_tool rg)" ] || ! grep --version 2>/dev/null | sed -n 1p | grep 'GNU grep' >/dev/null; then
     { $SUDO apt-get update -qq && $SUDO apt-get install -y -qq ripgrep grep; } || warn "apt-get could not install ripgrep/grep"
+  fi
+  if ! have ssh-keygen; then # the script tests sign with it
+    { $SUDO apt-get update -qq && $SUDO apt-get install -y -qq openssh-client; } || warn "apt-get could not install openssh-client (ssh-keygen); script tests that sign fail"
   fi
   $SUDO mkdir -p "$TOOL_DIR" || warn "cannot create $TOOL_DIR"
   link_tool rg rg

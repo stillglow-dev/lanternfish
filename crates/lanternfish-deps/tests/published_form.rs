@@ -1,6 +1,6 @@
 //! `published_form` end to end (`docs/design/serving-incremental.md` §7):
-//! the transitive-21 shape on a synthetic corpus, the hidden-parent leak
-//! case, and a v2 graph read as `not_computed`.
+//! the transitive-21 shape on a synthetic corpus and the hidden-parent leak
+//! case.
 //!
 //! The transitive-21 shape: a consumer depends on an aggregate artifact
 //! of repo R; the aggregate's *published* POM drops its dependency on a
@@ -400,57 +400,70 @@ fn a_hidden_parent_candidate_next_to_a_visible_one_reads_like_an_absent_one() {
     assert_eq!(f.as_deref(), Some("differs"));
 }
 
+/// A graph that was built with other rules is refused by what serves it, and
+/// read with a warning by the command line tool.
 #[test]
-fn a_v2_graph_reads_as_not_computed() {
-    let dir = std::env::temp_dir().join(format!("lf-published-v2-{}", std::process::id()));
+fn a_graph_of_other_rules_is_refused_or_warned_of() {
+    let dir = std::env::temp_dir().join(format!("lf-other-rules-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("g.db");
-    {
-        let conn = graph(&[leaf(), repo_r(true, true), consumer()]);
+    let conn = graph(&[leaf(), repo_r(true, true), consumer()]);
+    let own = lanternfish_deps::facts::RESOLVER_VERSION;
+    for (name, edit, says) in [
+        ("right", "", None),
+        (
+            "older",
+            "UPDATE meta SET value = '5'",
+            Some("with version 5 of the rules"),
+        ),
+        (
+            "newer",
+            "UPDATE meta SET value = '900'",
+            Some("with version 900 of the rules"),
+        ),
+        (
+            "missing",
+            "DELETE FROM meta",
+            Some("without a version of the rules"),
+        ),
+    ] {
+        let path = dir.join(format!("{name}.db"));
         conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
             .unwrap();
-    }
-    {
-        // Downgrade to the v2 layout: no published columns or basis table.
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "UPDATE meta SET value = '2' WHERE key = 'schema_version';
-             DROP TABLE published_basis;
-             ALTER TABLE dependency DROP COLUMN published_form;
-             ALTER TABLE dependency DROP COLUMN published_how;
-             ALTER TABLE dependency DROP COLUMN published_why;",
-        )
-        .unwrap();
-    }
-    let conn = store::open_read_only(&path).unwrap();
-    assert!(!store::has_published_form(&conn).unwrap());
-    let deps = query::dependencies(
-        &conn,
-        R,
-        &Filters {
-            include_internal: true,
-            ..Filters::default()
-        },
-        &Visible::All,
-    )
-    .unwrap();
-    assert!(!deps.results.is_empty());
-    for e in &deps.results {
-        if e.scopes.iter().any(|s| s == "build-plugin") {
-            assert!(e.published_form.is_none(), "{e:?}");
-            continue;
+        if !edit.is_empty() {
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch(&format!("{edit} WHERE key = 'bf_resolver_version'"))
+                .unwrap();
         }
-        assert_eq!(e.published_form.as_deref(), Some("unchecked"), "{e:?}");
-        assert_eq!(e.published_why.as_deref(), Some("not_computed"));
+        let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lanternfish-deps"))
+            .arg("stats")
+            .arg("--db")
+            .arg(&path)
+            .output()
+            .unwrap();
+        let warned = String::from_utf8(ran.stderr).unwrap();
+        assert!(ran.status.success(), "{name}: {warned}");
+        assert!(!ran.stdout.is_empty(), "{name}");
+        // Readable all the same.
+        store::open_read_only(&path).unwrap();
+        let served = store::open_current(&path).map(|_| ());
+        let Some(says) = says else {
+            served.unwrap();
+            assert_eq!(warned, "", "{name}");
+            continue;
+        };
+        for text in [format!("{:#}", served.unwrap_err()), warned] {
+            assert!(text.contains(says), "{name}: {text}");
+            assert!(
+                text.contains(&format!("this program has version {own}")),
+                "{name}: {text}"
+            );
+            assert!(
+                text.contains("run `lanternfish-deps build` again"),
+                "{name}: {text}"
+            );
+        }
     }
-    let results = impact_of(&conn, LEAF, &Visible::All);
-    let r = consumer_result(&results);
-    assert_eq!(r.path_form, "unchecked");
-    assert!(
-        r.path
-            .iter()
-            .all(|h| h.published_why.as_deref() == Some("not_computed"))
-    );
     drop(conn);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -625,4 +638,38 @@ fn exposure_of_a_hidden_parent_reads_like_an_absent_one() {
     assert_eq!(exposure(&without_parent, &vis), "unknown");
     let p_hidden = impact_of(&with_parent, R, &vis);
     assert!(p_hidden[0].path.iter().all(|h| h.exposure == "unknown"));
+}
+
+/// A graph of an older layout is refused with what to do about it, also where it
+/// is only read: its submodule pins are laid out otherwise, and it must not pass
+/// for a graph without pins.
+#[test]
+fn a_graph_of_an_older_schema_is_refused() {
+    let dir = std::env::temp_dir().join(format!("lf-old-schema-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for old in ["2", "3", "4", "5", "7", "9"] {
+        let path = dir.join(format!("{old}.db"));
+        let _ = std::fs::remove_file(&path);
+        let conn = graph(&[leaf(), repo_r(true, true), consumer()]);
+        conn.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+            [old],
+        )
+        .unwrap();
+        conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        for opened in [store::open_read_only(&path), store::open_current(&path)] {
+            let why = format!("{:#}", opened.map(|_| ()).unwrap_err());
+            assert!(why.contains(&format!("graph schema {old} ")), "{why}");
+            assert!(why.contains("rebuild it"), "{why}");
+        }
+        let ran = std::process::Command::new(env!("CARGO_BIN_EXE_lanternfish-deps"))
+            .args(["stats", "--db"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(!ran.status.success());
+        assert!(String::from_utf8_lossy(&ran.stderr).contains("rebuild it"));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

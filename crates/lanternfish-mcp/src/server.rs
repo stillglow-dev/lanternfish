@@ -73,7 +73,7 @@ impl Server {
                 .with_context(|| format!("opening index {}", index_dir.display()))?
         };
         let deps = match deps_db {
-            Some(p) => Some(lanternfish_deps::store::open_read_only(p)?),
+            Some(p) => Some(lanternfish_deps::store::open_current(p)?),
             None => None,
         };
         Ok(Server {

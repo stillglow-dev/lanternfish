@@ -17,6 +17,7 @@
 # http://localhost:<port> is redirected to it (R159) when 127.0.0.1 was
 # printed, and anything but a page GET there is refused.
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 umask 077
 
 SMOKE=0
@@ -112,7 +113,7 @@ fi
 # --smoke: sign in as alice, search, sign out, with curl only.
 JAR="$TMP/cookies"
 fail() { echo "smoke: FAIL: $*" >&2; exit 1; }
-csrf_of() { sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -n 1; }
+csrf_of() { sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | sed -n 1p; }
 status() { curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$@"; }
 
 CSRF="$(curl -s -c "$JAR" "$URL/login?return_to=%2Fsearch%3Fq%3DHttpClient" | csrf_of)"
@@ -161,7 +162,7 @@ echo "smoke: as bob    404 not found, identical to a repo that does not exist"
 # The finder and query help (v4): alice finds the fork's file, bob does
 # not, and bob's page scoped to the hidden repo is the nonexistent one's.
 FIND="$URL/find?q=http_client"
-curl -s -b "$JAR" "$FIND" | grep -q 'alpha-fork' || fail "find: alice does not see alpha-fork"
+curl -s -b "$JAR" "$FIND" | grep 'alpha-fork' >/dev/null || fail "find: alice does not see alpha-fork"
 PAGE_B="$(curl -s -b "$BJAR" "$FIND")"
 grep -q 'src/http_client.go' <<<"$PAGE_B" || fail "find: bob sees no file"
 if grep -q 'alpha-fork' <<<"$PAGE_B"; then fail "find: bob sees alpha-fork"; fi
@@ -172,7 +173,7 @@ if ! diff <(mask alpha-fork <"$TMP/bob.html") <(mask alpha-nope <"$TMP/nope.html
 fi
 echo "smoke: find      alice sees alpha-fork, bob does not; hidden equals nonexistent"
 EX="$URL/explain?q=HttpClient&refs=refs%2F**"
-curl -s -b "$JAR" "$EX" | grep -q 'alpha-fork@' || fail "explain: alice's scope lacks alpha-fork"
+curl -s -b "$JAR" "$EX" | grep 'alpha-fork@' >/dev/null || fail "explain: alice's scope lacks alpha-fork"
 PAGE_B="$(curl -s -b "$BJAR" "$EX")"
 grep -q 'fixtures/alpha@' <<<"$PAGE_B" || fail "explain: bob has no scope"
 if grep -q 'alpha-fork' <<<"$PAGE_B"; then fail "explain: bob sees alpha-fork"; fi

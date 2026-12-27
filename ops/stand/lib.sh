@@ -1,4 +1,5 @@
 # Shared helpers for the stand scripts. Source it; do not run it.
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 STAND_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Overrides (ops/e2e sets them; the defaults are the Linux stand's):
 #   STAND_SECRETS, STAND_WORK (paths), STAND_GITEA_URL, STAND_GITLAB_URL,

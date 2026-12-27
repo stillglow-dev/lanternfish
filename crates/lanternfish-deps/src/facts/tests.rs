@@ -38,9 +38,9 @@ fn fxhash(p: &str, t: &str) -> u64 {
     h
 }
 
-type Spec<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>);
+pub(super) type Spec<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>);
 
-fn maven_snaps(spec: &[Spec<'_>]) -> Vec<MavenSnapshot> {
+pub(super) fn maven_snaps(spec: &[Spec<'_>]) -> Vec<MavenSnapshot> {
     spec.iter()
         .map(|(repo, rf, fs)| {
             MavenSnapshot::from_files(&snap(repo, rf), &files(fs), &Limits::DEFAULT)
@@ -48,7 +48,12 @@ fn maven_snaps(spec: &[Spec<'_>]) -> Vec<MavenSnapshot> {
         .collect()
 }
 
-fn module_facts(snaps: &[MavenSnapshot], repo: &str, rf: &str, path: &str) -> ModuleFacts {
+pub(super) fn module_facts(
+    snaps: &[MavenSnapshot],
+    repo: &str,
+    rf: &str,
+    path: &str,
+) -> ModuleFacts {
     let c = MavenCorpus::new(snaps, &Limits::DEFAULT);
     let si = snaps
         .iter()
@@ -201,6 +206,7 @@ fn cand(rank: u32, tie: u32, v: &str, kind: ValueKind) -> Candidate {
         )],
         needs: Vec::new(),
         scope: None,
+        over: None,
     }
 }
 
@@ -369,10 +375,14 @@ fn mutant_fall_through(
 // ------------------------------------------------------------ property test
 
 /// A small deterministic PRNG (no new dependency).
-struct Lcg(u64);
+pub(super) struct Lcg(u64);
 
 impl Lcg {
-    fn next(&mut self) -> u64 {
+    pub(super) fn new(seed: u64) -> Self {
+        Lcg(seed)
+    }
+
+    pub(super) fn next(&mut self) -> u64 {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -380,7 +390,7 @@ impl Lcg {
         self.0 >> 33
     }
 
-    fn below(&mut self, n: u64) -> u64 {
+    pub(super) fn below(&mut self, n: u64) -> u64 {
         if n == 0 { 0 } else { self.next() % n }
     }
 }
@@ -1170,7 +1180,7 @@ fn maven_hostile_inputs_are_bounded() {
 
 use super::gradle::GradleSnapshot;
 
-fn gradle_facts(spec: &[Spec<'_>], repo: &str, path: &str) -> ModuleFacts {
+pub(super) fn gradle_facts(spec: &[Spec<'_>], repo: &str, path: &str) -> ModuleFacts {
     let msnaps = maven_snaps(spec);
     let mc = MavenCorpus::new(&msnaps, &Limits::DEFAULT);
     let si = spec.iter().position(|(r, _, _)| *r == repo).expect("repo");
@@ -3079,4 +3089,576 @@ fn kotlin_shorthand_outside_the_family_or_without_kgp_is_unresolved() {
         (s.value.as_deref(), s.kind),
         (Some("2.0.0"), ValueKind::Exact)
     );
+}
+
+/// A dependency or a plugin that a parent lists without a version is there
+/// only with that parent and the POMs between, whatever gives the version,
+/// and a parent that is not seen changes nothing of what the others bring.
+#[test]
+fn maven_what_a_parent_lists_without_a_version_needs_that_parent() {
+    let entry = |rest: &str| {
+        format!("<dependency><groupId>x</groupId><artifactId>left</artifactId>{rest}</dependency>")
+    };
+    let as_plugin = |all: String| all.replace("dependency>", "plugin>");
+    let using = |all: &str| format!("<dependencies>{all}</dependencies>");
+    let plugins = |all: &str| {
+        let all = as_plugin(all.to_string());
+        format!("<build><plugins>{all}</plugins></build>")
+    };
+    let managing = |v: &str| {
+        let version = format!("<version>{v}</version>");
+        let own = entry(&format!("{version}<scope>runtime</scope>"));
+        let plugin = as_plugin(entry(&version));
+        format!(
+            "<dependencyManagement><dependencies>{own}</dependencies></dependencyManagement><build><pluginManagement><plugins>{plugin}</plugins></pluginManagement></build>"
+        )
+    };
+    let pom = |parent: &str, id: &str, body: &str| {
+        let above = match parent {
+            "" => String::new(),
+            p => format!(
+                "<parent><groupId>g</groupId><artifactId>{p}</artifactId><version>1</version><relativePath/></parent>"
+            ),
+        };
+        format!(
+            "<project>{above}<groupId>g</groupId><artifactId>{id}</artifactId><version>1</version>{body}</project>"
+        )
+    };
+    let none = using(&entry(""));
+    let compile = using(&entry("<scope>compile</scope>"));
+    let test = using(&entry("<scope>test</scope>"));
+    let versioned = using(&entry("<version>2</version>"));
+    let plugin = plugins(&entry(""));
+    let managed = managing("3");
+    // What `mid`, `top` above it and the fork of `mid` say, and whether each
+    // lists it.
+    type Said<'a> = [(&'a str, bool); 3];
+    let mut cases: Vec<Said<'_>> = Vec::new();
+    for lists in [&none, &compile, &test, &plugin] {
+        let (is, no) = ((lists.as_str(), true), ("", false));
+        let other = match lists == &none {
+            true => (compile.as_str(), true),
+            false => (none.as_str(), true),
+        };
+        cases.extend([
+            [is, no, no],
+            [no, is, no],
+            [no, no, is],
+            [is, is, no],
+            [is, no, is],
+            [is, no, other],
+            [is, other, no],
+            [no, is, other],
+            [(versioned.as_str(), true), no, is],
+            [is, no, (versioned.as_str(), true)],
+            [no, (managed.as_str(), false), is],
+            [(managed.as_str(), false), is, no],
+            [is, no, (managed.as_str(), false)],
+        ]);
+    }
+    let names = ["mid", "top", "fork"];
+    let main = "refs/heads/main";
+    let by_app = managing("1");
+    for own in [true, false] {
+        let app = pom("mid", "app", if own { &by_app } else { "" });
+        for said in &cases {
+            let [mid, top, fork] = said;
+            let poms = [
+                pom("top", "mid", mid.0),
+                pom("", "top", top.0),
+                pom("top", "mid", fork.0),
+            ];
+            let mut spec: Vec<Spec<'_>> = vec![("app", main, vec![("pom.xml", app.as_str())])];
+            for (name, text) in names.iter().zip(&poms) {
+                spec.push((*name, main, vec![("pom.xml", text.as_str())]));
+            }
+            for hidden in 0..8usize {
+                let is_hidden = |i: usize| (hidden >> i) & 1 == 1;
+                let hide = |r: &str, _: &str| {
+                    let at = names.iter().position(|n| *n == r);
+                    at.is_some_and(is_hidden)
+                };
+                let seen = assert_hidden_equals_absent(&spec, "app", main, "pom.xml", &hide);
+                let from =
+                    |i: usize, lists: bool| !is_hidden(i) && (lists || (top.1 && !is_hidden(1)));
+                let there = seen.keys().any(|k| k.starts_with("x:left Direct "));
+                if own {
+                    let want = from(0, mid.1) || from(2, fork.1);
+                    assert_eq!(there, want, "{said:?} without {hidden:03b}: {seen:#?}");
+                }
+            }
+        }
+    }
+    // Who sees the parent sees the row, with the version of the module.
+    let app = pom("mid", "app", &managing("1"));
+    for lists in [&none, &test, &plugin] {
+        let (mid, top) = (pom("top", "mid", ""), pom("", "top", lists));
+        let spec: Vec<Spec<'_>> = vec![
+            ("app", main, vec![("pom.xml", app.as_str())]),
+            ("mid", main, vec![("pom.xml", mid.as_str())]),
+            ("top", main, vec![("pom.xml", top.as_str())]),
+        ];
+        let m = module_facts(&maven_snaps(&spec), "app", main, "pom.xml");
+        let s = build(&m, fact(&m, "x:left", Role::Direct));
+        assert_eq!(
+            (s.value.as_deref(), s.kind),
+            (Some("1"), ValueKind::Exact),
+            "{s:?}"
+        );
+        assert!(s.hops.iter().any(|h| h.at.repo_id == "top"), "{s:?}");
+    }
+}
+
+/// The dependency `x:left` with `more` in it.
+fn left_with(more: &str) -> String {
+    format!("<dependency><groupId>x</groupId><artifactId>left</artifactId>{more}</dependency>")
+}
+
+pub(super) fn listing(all: &str) -> String {
+    format!("<dependencies>{all}</dependencies>")
+}
+
+/// As above, with a version that is a property, given at any level or at none:
+/// a POM that is not seen is like one that is not there, in the version, the
+/// scope, the chain and the notes. One of the parents is at two refs.
+#[test]
+fn maven_what_a_parent_lists_can_have_a_version_from_any_level() {
+    let (main, next) = ("refs/heads/main", "refs/heads/next");
+    let managed = managing_all(&left_with("<version>${v}</version><scope>runtime</scope>"));
+    let value = "<properties><v>1</v></properties>";
+    let ignored = format!(
+        "<profiles><profile><id>p</id>{}</profile></profiles>",
+        managing_all("")
+    );
+    let levels = ["app", "mid", "top", "root"];
+    // Where it is managed, where it is listed, and where the version is.
+    for (at, lists, of) in (0..3)
+        .flat_map(|at| (1..3).map(move |lists| (at, lists)))
+        .flat_map(|(at, lists)| (0..5).map(move |of| (at, lists, of)))
+    {
+        // With a version on the line itself the way is not told apart.
+        let own_line = "<version>${v}</version><scope>test</scope>";
+        for scope in ["", "<scope>test</scope>", own_line] {
+            let text = |i: usize, scope: &str| {
+                let mut body = String::new();
+                if at == i {
+                    body += &managed;
+                }
+                if lists == i {
+                    body += &listing(&left_with(scope));
+                }
+                if of == i {
+                    body += value;
+                }
+                if i == 1 {
+                    body += &ignored;
+                }
+                pom_of(levels.get(i + 1).unwrap_or(&""), levels[i], &body)
+            };
+            let texts = [
+                text(0, scope),
+                text(1, scope),
+                text(2, scope),
+                text(3, scope),
+                text(1, "<scope>compile</scope>"),
+            ];
+            let places = [
+                ("app", main),
+                ("mid", main),
+                ("top", main),
+                ("root", main),
+                ("mid", next),
+            ];
+            let spec: Vec<Spec<'_>> = places
+                .iter()
+                .zip(&texts)
+                .map(|((repo, rf), text)| (*repo, *rf, vec![("pom.xml", text.as_str())]))
+                .collect();
+            for hidden in 0..16usize {
+                let hide = |r: &str, f: &str| {
+                    let at = places.iter().position(|p| *p == (r, f));
+                    at.and_then(|i| i.checked_sub(1))
+                        .is_some_and(|i| (hidden >> i) & 1 == 1)
+                };
+                assert_hidden_equals_absent(&spec, "app", main, "pom.xml", &hide);
+            }
+        }
+    }
+}
+
+/// The same where the parent that lists it is in the repository of the module,
+/// and the version is still not known where the parents in between are seen.
+#[test]
+fn maven_what_an_own_parent_lists_names_it_whatever_is_not_known() {
+    let (main, next) = ("refs/heads/main", "refs/heads/next");
+    let own = |version: &str| {
+        let near = managing_all(&left_with("<version>${v}</version>"));
+        let near = pom_of("near", "app", &near);
+        (near, pom_of("mid", "near", &listing(&left_with(version))))
+    };
+    // With a version on the line itself the way is not told.
+    for version in ["", "<version>${v}</version>"] {
+        let (app, near) = own(version);
+        let app = app.replace(
+            "<relativePath/>",
+            "<relativePath>near/pom.xml</relativePath>",
+        );
+        for (above, more) in [
+            ("top", ""),
+            ("", ""),
+            ("", "<properties><v>1</v></properties>"),
+        ] {
+            let mid = pom_of(above, "mid", more);
+            let other = pom_of("top", "mid", "");
+            let spec: Vec<Spec<'_>> = vec![
+                (
+                    "app",
+                    main,
+                    vec![("pom.xml", app.as_str()), ("near/pom.xml", near.as_str())],
+                ),
+                ("mid", main, vec![("pom.xml", mid.as_str())]),
+                ("mid", next, vec![("pom.xml", other.as_str())]),
+            ];
+            for hidden in [&[main, next][..], &[main], &[next]] {
+                let hide = |r: &str, rf: &str| r == "mid" && hidden.contains(&rf);
+                assert_hidden_equals_absent(&spec, "app", main, "pom.xml", &hide);
+            }
+        }
+    }
+}
+
+/// The scope that is told of what an own BOM manages does not depend on a
+/// parent of that BOM that is not seen, also where the answer has no scope of
+/// its own: a parent of the module is known nowhere, and stands before the BOM.
+#[test]
+fn maven_the_scope_of_an_entry_in_an_own_bom_is_that_of_the_entry() {
+    let main = "refs/heads/main";
+    let import = "<dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>own</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement>";
+    let app = pom_of("gone", "app", import);
+    let entry = left_with("<version>${v}</version><scope>runtime</scope>");
+    let own = pom_of("top", "own", &managing_all(&entry));
+    for more in ["", "<properties><v>1</v></properties>"] {
+        let top = pom_of("", "top", more);
+        let spec: Vec<Spec<'_>> = vec![
+            (
+                "app",
+                main,
+                vec![("pom.xml", app.as_str()), ("own/pom.xml", own.as_str())],
+            ),
+            ("top", main, vec![("pom.xml", top.as_str())]),
+        ];
+        for hides in [true, false] {
+            let hide = |r: &str, _: &str| hides && r == "top";
+            assert_hidden_equals_absent(&spec, "app", main, "pom.xml", &hide);
+            let m = module_facts(&maven_snaps(&spec), "app", main, "pom.xml");
+            let f = fact(&m, "x:left", Role::Managed);
+            let s = select(&m.sources, f, Slot::Build, &|r, rf| !hide(r, rf)).expect("a row");
+            assert_eq!(s.reason.as_deref(), Some("external_parent g:gone:1"));
+            assert_eq!(s.scope.unwrap_or(f.scope), Scope::Runtime);
+        }
+    }
+}
+
+/// An entry with the scope `import` that is no BOM is a managed one like any
+/// other. Its scope is told, also where a parent that sets its version is not
+/// seen: in the module, in a parent of it, and in a BOM.
+#[test]
+fn maven_the_scope_import_of_an_entry_that_is_no_bom_is_told() {
+    let main = "refs/heads/main";
+    let import = "<dependency><groupId>g</groupId><artifactId>bom</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>";
+    let top = pom_of("", "top", "<properties><v>1</v></properties>");
+    for kind in ["", "<type>jar</type>"] {
+        let entry = left_with(&format!(
+            "<version>${{v}}</version>{kind}<scope>import</scope>"
+        ));
+        let list = managing_all(&entry);
+        let shapes = [
+            (pom_of("top", "app", &list), None),
+            (pom_of("mid", "app", ""), Some(pom_of("top", "mid", &list))),
+            (
+                pom_of("", "app", &managing_all(import)),
+                Some(pom_of("top", "bom", &list)),
+            ),
+        ];
+        for (app, seen) in &shapes {
+            let mut spec: Vec<Spec<'_>> = vec![
+                ("app", main, vec![("pom.xml", app.as_str())]),
+                ("top", main, vec![("pom.xml", top.as_str())]),
+            ];
+            if let Some(seen) = seen {
+                spec.push(("seen", main, vec![("pom.xml", seen.as_str())]));
+            }
+            let hide = |r: &str, _: &str| r == "top";
+            assert_hidden_equals_absent(&spec, "app", main, "pom.xml", &hide);
+            let m = module_facts(&maven_snaps(&spec), "app", main, "pom.xml");
+            let f = fact(&m, "x:left", Role::Managed);
+            let told = |sees: &dyn Fn(&str, &str) -> bool| {
+                let s = select(&m.sources, f, Slot::Build, sees).expect("a row");
+                (s.value, s.reason, s.scope.unwrap_or(f.scope))
+            };
+            let one = Some("1".to_string());
+            assert_eq!(told(&|_, _| true), (one, None, Scope::Import), "{app}");
+            let gone = Some("external_parent g:top:1".to_string());
+            let some = told(&|r, rf| !hide(r, rf));
+            assert_eq!(some, (None, gone, Scope::Import), "{app}");
+        }
+    }
+}
+
+// ------------------------------------------- imports of one BOM twice
+
+/// Two publishers of a parent that give a dependency the same scope, one in
+/// words and one by saying nothing, do not contradict each other.
+#[test]
+fn maven_a_scope_that_is_said_is_the_one_that_is_meant() {
+    let main = "refs/heads/main";
+    let of = |managed: &str, one: &str, other: &str| {
+        let own = left_with(&format!("<version>1</version>{managed}"));
+        let app = pom_of("mid", "app", &managing_all(&own));
+        let (one, other) = (listing(&left_with(one)), listing(&left_with(other)));
+        let (one, other) = (pom_of("", "mid", &one), pom_of("", "mid", &other));
+        let spec: Vec<Spec<'_>> = vec![
+            ("app", main, vec![("pom.xml", app.as_str())]),
+            ("one", main, vec![("pom.xml", one.as_str())]),
+            ("other", main, vec![("pom.xml", other.as_str())]),
+        ];
+        let m = module_facts(&maven_snaps(&spec), "app", main, "pom.xml");
+        let f = fact(&m, "x:left", Role::Direct);
+        let s = build(&m, f);
+        (s.value, s.reason, s.scope.unwrap_or(f.scope))
+    };
+    let compile = "<scope>compile</scope>";
+    let one = (Some("1".to_string()), None, Scope::Compile);
+    for managed in ["", compile] {
+        assert_eq!(of(managed, compile, ""), one, "{managed}");
+        assert_eq!(of(managed, "", compile), one, "{managed}");
+    }
+    // Without a scope it has the managed one, so here they do differ.
+    let (value, reason, _) = of("<scope>runtime</scope>", compile, "");
+    assert_eq!(value, None);
+    assert_eq!(reason.as_deref(), Some("ambiguous_source"));
+}
+
+/// What a parent lists goes with the management of that parent only, not with
+/// that of each other publisher of it.
+#[test]
+fn maven_what_a_parent_lists_is_kept_once_for_each_publisher() {
+    let refs: Vec<String> = (0..24).map(|i| format!("refs/heads/r{i:02}")).collect();
+    let import = "<dependency><groupId>g</groupId><artifactId>bom</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>";
+    let app = pom_of("mid", "app", "");
+    let mid = pom_of(
+        "",
+        "mid",
+        &(managing_all(import) + &listing(&left_with(""))),
+    );
+    let bom = pom_of("", "bom", &managing_all(&left_with("<version>1</version>")));
+    let count = |mids: usize, boms: usize| {
+        let mut spec: Vec<Spec<'_>> =
+            vec![("app", "refs/heads/main", vec![("pom.xml", app.as_str())])];
+        for rf in refs.iter().take(mids) {
+            spec.push(("mid", rf.as_str(), vec![("pom.xml", mid.as_str())]));
+        }
+        for rf in refs.iter().take(boms) {
+            spec.push(("bom", rf.as_str(), vec![("pom.xml", bom.as_str())]));
+        }
+        let m = module_facts(&maven_snaps(&spec), "app", "refs/heads/main", "pom.xml");
+        let f = fact(&m, "x:left", Role::Direct);
+        // Who sees one publisher of each has the version, whichever it is.
+        for (a, b) in [(0, 0), (mids - 1, 0), (0, boms - 1), (mids - 1, boms - 1)] {
+            let sees = |r: &str, rf: &str| match r {
+                "mid" => rf == refs[a],
+                "bom" => rf == refs[b],
+                _ => true,
+            };
+            let s = select(&m.sources, f, Slot::Build, &sees).expect("it is listed");
+            assert_eq!(s.value.as_deref(), Some("1"), "{a} {b}: {s:?}");
+        }
+        f.candidates.len()
+    };
+    // Two slots for each pair of a parent and a BOM.
+    for (mids, boms) in [(1, 1), (4, 2), (24, 4)] {
+        assert_eq!(count(mids, boms), 2 * mids * boms, "{mids} {boms}");
+    }
+}
+
+/// A parent at more places than are told apart, all of which list a package
+/// alike: the version that the module itself manages stands. If they do not
+/// agree, that there are too many is told.
+#[test]
+fn maven_many_parents_that_list_the_same_are_as_one() {
+    let main = "refs/heads/main";
+    let refs: Vec<String> = (0..64).map(|i| format!("refs/heads/r{i:02}")).collect();
+    let app = pom_of(
+        "mid",
+        "app",
+        &managing_all(&left_with("<version>1</version>")),
+    );
+    let lists = |more: &str| listing(&left_with(more));
+    let top = pom_of("", "top", &lists(""));
+    // `all`: how many places. `odd`: what the last one has in its place. `up`:
+    // the parent above the many lists it.
+    let of = |all: usize, odd: Option<&str>, up: bool, hidden: &dyn Fn(&str) -> bool| {
+        let (above, body) = if up {
+            ("top", String::new())
+        } else {
+            ("", lists(""))
+        };
+        let one = pom_of(above, "mid", &body);
+        let odd = odd.map(|body| pom_of(above, "mid", body));
+        let mut spec: Vec<Spec<'_>> = vec![
+            ("app", main, vec![("pom.xml", app.as_str())]),
+            ("top", main, vec![("pom.xml", top.as_str())]),
+        ];
+        for (i, rf) in refs.iter().take(all).enumerate() {
+            let text = odd.as_ref().filter(|_| i + 1 == all).unwrap_or(&one);
+            spec.push(("mid", rf.as_str(), vec![("pom.xml", text.as_str())]));
+        }
+        let hide = |r: &str, rf: &str| r == "mid" && hidden(rf);
+        let seen = assert_hidden_equals_absent(&spec, "app", main, "pom.xml", &hide);
+        let m = module_facts(&maven_snaps(&spec), "app", main, "pom.xml");
+        let f = m
+            .facts
+            .iter()
+            .find(|f| f.name == "x:left" && f.role == Role::Direct);
+        let s = select(&m.sources, f?, Slot::Build, &|r, rf| !hide(r, rf));
+        assert_eq!(
+            s.is_some(),
+            seen.keys().any(|k| k.starts_with("x:left Direct "))
+        );
+        s
+    };
+    let nobody = |_: &str| false;
+    for up in [false, true] {
+        for all in [1, 16, 17, 64] {
+            let s = of(all, None, up, &nobody).expect("it is listed");
+            assert_eq!(s.value.as_deref(), Some("1"), "{all} {up}: {s:?}");
+            // Each of the places is cited, as for a few.
+            let places = |s: &Selection| {
+                let own = s.hops.iter().map(|h| h.at.render());
+                let all: BTreeSet<String> = own.chain(s.also.iter().cloned()).collect();
+                all.iter().filter(|c| c.starts_with("mid@")).count()
+            };
+            assert!(places(&s) >= all, "{all} {up}: {s:?}");
+            // As many again, and more, that are not seen.
+            let half = |rf: &str| {
+                refs.iter()
+                    .position(|r| r == rf)
+                    .is_some_and(|i| i % 3 == 0)
+            };
+            let s = of(all, None, up, &half);
+            assert_eq!(s.and_then(|s| s.value).is_some(), all > 1, "{all} {up}");
+        }
+    }
+    // One of them does not list it, or gives it another scope.
+    for odd in ["", &lists("<scope>test</scope>")] {
+        let s = of(17, Some(odd), false, &nobody).expect("it is listed");
+        assert_eq!(s.reason.as_deref(), Some("tie_cap g:mid:1"), "{s:?}");
+        // Without that one the others agree.
+        let last = |rf: &str| rf == refs[17];
+        let s = of(18, Some(odd), false, &last).expect("it is listed");
+        assert_eq!(s.value.as_deref(), Some("1"), "{s:?}");
+    }
+}
+
+/// The same where the version comes from a parent above those many: without that
+/// one it is not known, whether the places name one property or two, and whatever
+/// those are.
+#[test]
+fn maven_many_parents_that_list_the_same_do_not_tell_of_one_above() {
+    let main = "refs/heads/main";
+    let refs: Vec<String> = (0..18).map(|i| format!("refs/heads/r{i:02}")).collect();
+    let app = pom_of(
+        "mid",
+        "app",
+        &managing_all(&left_with("<version>${v}</version>")),
+    );
+    let mid = |name: &str| {
+        let body = format!("<properties><v>${{{name}}}</v></properties>");
+        pom_of("top", "mid", &(body + &listing(&left_with(""))))
+    };
+    let (one, other) = (mid("one"), mid("other"));
+    let top = |a: &str, b: &str| {
+        let body = format!("<properties><one>{a}</one><other>{b}</other></properties>");
+        pom_of("", "top", &body)
+    };
+    for (a, b) in [("1", "1"), ("1", "2"), ("2", "1")] {
+        let (first, second) = (top(a, b), top("3", "3"));
+        for two in [false, true] {
+            let mut spec: Vec<Spec<'_>> = vec![
+                ("app", main, vec![("pom.xml", app.as_str())]),
+                ("top", main, vec![("pom.xml", first.as_str())]),
+                ("top", "refs/heads/next", vec![("pom.xml", second.as_str())]),
+            ];
+            for (i, rf) in refs.iter().enumerate() {
+                let text = if two && i % 2 == 1 { &other } else { &one };
+                spec.push(("mid", rf.as_str(), vec![("pom.xml", text.as_str())]));
+            }
+            for hidden in 0u32..1 << 3 {
+                let hide = |r: &str, rf: &str| match r {
+                    "top" => hidden & if rf == main { 1 } else { 2 } != 0,
+                    // 16 places are left.
+                    "mid" => hidden & 4 != 0 && refs[..2].iter().any(|r| r == rf),
+                    _ => false,
+                };
+                assert_hidden_equals_absent(&spec, "app", main, "pom.xml", &hide);
+            }
+        }
+    }
+}
+
+/// A rule for a whole group applies to what a platform lists, and tells of
+/// it only to who sees that platform.
+#[test]
+fn gradle_a_rule_for_a_group_does_not_tell_what_a_platform_lists() {
+    let app = |test: &str| {
+        format!(
+            r#"
+dependencies {{
+    implementation(platform("org.example:platform:3.2.0"))
+    implementation("org.example:own:0.1")
+}}
+configurations.all {{
+    resolutionStrategy.eachDependency {{
+        if ({test}) {{
+            useVersion("7.0")
+        }}
+    }}
+}}
+"#
+        )
+    };
+    let group = "requested.group == \"org.example\"";
+    let name = "requested.name == \"io\"";
+    // A rule that gives the whole name tells of it by itself.
+    let both = format!("{group} && {name}");
+    for (test, itself) in [(group, false), (name, false), (both.as_str(), true)] {
+        let app = app(test);
+        let bom = |r| (r, "refs/tags/v3.2.0", vec![("pom.xml", BOM_320)]);
+        let all: Vec<Spec<'_>> = vec![
+            (
+                "g",
+                "refs/heads/main",
+                vec![("build.gradle.kts", app.as_str())],
+            ),
+            bom("bom"),
+            bom("fork"),
+        ];
+        let full = gradle_facts(&all, "g", "build.gradle.kts");
+        for hidden in [&[][..], &["bom"], &["fork"], &["bom", "fork"]] {
+            let seen = rendered(&full, &|r, _| !hidden.contains(&r));
+            let spec: Vec<Spec<'_>> = all
+                .iter()
+                .filter(|s| !hidden.contains(&s.0))
+                .cloned()
+                .collect();
+            let part = gradle_facts(&spec, "g", "build.gradle.kts");
+            assert_eq!(seen, rendered(&part, &|_, _| true), "{test} {hidden:?}");
+            let io = seen
+                .iter()
+                .find(|(k, _)| k.starts_with("org.example:io Managed"));
+            assert_eq!(io.is_some(), itself || hidden.len() < 2, "{test} {seen:#?}");
+            assert!(io.is_none_or(|(_, v)| v.contains("7.0")), "{io:?}");
+            assert!(seen.keys().any(|k| k.starts_with("org.example:own Direct")));
+        }
+    }
 }

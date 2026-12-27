@@ -31,9 +31,11 @@
 //! - **In-flight refusals.** A call refused over its principal's cap
 //!   ([`crate::admission::InFlight`]) counts in [`CALLS`] with outcome
 //!   `overloaded` and in [`REFUSED`] by its [`Class`], and is not timed in
-//!   [`DURATION`] (it ran nothing). Which principal hit its cap is in the
-//!   query log (when on, as a keyed hash), never in a label; nor is whether
-//!   the web UI's or the agents' cap was hit, beyond `transport="ui"`.
+//!   [`DURATION`] (it ran nothing). The other calls that answer
+//!   `overloaded` count in the same places ([`REFUSED`]). Which principal
+//!   hit its cap is in the query log (when on, as a keyed hash), never in a
+//!   label; nor is whether the web UI's or the agents' cap was hit, beyond
+//!   `transport="ui"`.
 //! - **Replies not sent.** A reply that finds no room among those that wait
 //!   to be read becomes a 429 after its call was counted, with the outcome
 //!   the call had. [`REPLIES_REFUSED`] counts these, without a label.
@@ -76,8 +78,9 @@ pub const CALLS: &str = "lf_tool_calls_total";
 pub const DURATION: &str = "lf_tool_call_duration_seconds";
 /// Incomplete answers by tool and reason.
 pub const INCOMPLETE: &str = "lf_tool_incomplete_total";
-/// Calls refused over the caller's in-flight cap, and large searches
-/// refused for want of room, by tool, transport and class.
+/// Calls refused over the caller's in-flight cap, large searches refused for
+/// want of room, and pages of `list_commits` that waited too long for another
+/// page of the same listing, by tool, transport and class.
 pub const REFUSED: &str = "lf_tool_in_flight_refused_total";
 
 /// Replies to signed-in callers that were made and not sent, because the
@@ -333,7 +336,7 @@ impl ToolMetrics {
             }
         }
         s.push_str(&format!(
-            "# HELP {REFUSED} Calls refused because the caller already had its cap of running calls of the class, and large searches refused for want of room (outcome overloaded).\n\
+            "# HELP {REFUSED} Calls refused because the caller already had its cap of running calls of the class, large searches refused for want of room, and pages of list_commits that waited too long for another page of the same listing (outcome overloaded).\n\
              # TYPE {REFUSED} counter\n"
         ));
         for (ti, tool) in self.tools.iter().enumerate() {
@@ -375,9 +378,8 @@ pub struct Call<'a> {
 }
 
 impl Call<'_> {
-    /// Count a refusal of this call over its principal's in-flight cap of
-    /// `class` (its outcome, `overloaded`, is recorded by
-    /// [`Call::finish`]).
+    /// Count this call, of `class`, in [`REFUSED`] (its outcome,
+    /// `overloaded`, is recorded by [`Call::finish`]).
     pub fn refused(&self, class: Class) {
         let i = (self.tool * TRANSPORTS.len() + self.transport) * Class::ALL.len() + class.index();
         self.m.refused[i].fetch_add(1, Ordering::Relaxed);

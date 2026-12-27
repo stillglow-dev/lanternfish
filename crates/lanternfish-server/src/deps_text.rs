@@ -77,11 +77,17 @@ fn value(v: &Value) -> String {
     if let Some(r) = v.get("reason").and_then(Value::as_str) {
         out.push_str(&format!(" ({r})"));
     }
-    let notes = strs(&v["notes"]);
-    if !notes.is_empty() {
-        out.push_str(&format!(" [{}]", notes.join("; ")));
-    }
+    out.push_str(&notes(v));
     out
+}
+
+/// The machine notes of `v` in brackets, or nothing.
+fn notes(v: &Value) -> String {
+    let notes = strs(&v["notes"]);
+    if notes.is_empty() {
+        return String::new();
+    }
+    format!(" [{}]", notes.join("; "))
 }
 
 fn dedup(mut v: Vec<String>) -> Vec<String> {
@@ -154,10 +160,7 @@ fn pin(p: &Value) -> String {
     for tp in rows(&p["tag_publications"]) {
         out.push_str(&format!(" = {}", tp.to_string().trim_matches('"')));
     }
-    let notes = strs(&p["notes"]);
-    if !notes.is_empty() {
-        out.push_str(&format!(" [{}]", notes.join("; ")));
-    }
+    out.push_str(&notes(p));
     out
 }
 
@@ -232,6 +235,7 @@ fn edge(e: &Value, coord: bool) -> String {
             if let Some(x) = res.get("reason").and_then(Value::as_str) {
                 r.push_str(&format!(" ({x})"));
             }
+            r.push_str(&notes(res));
             out.push(r);
         }
     }
@@ -274,10 +278,11 @@ fn dependents(r: &Value, out: &mut Vec<String>) {
         .map(|x| format!(" range {x}"))
         .unwrap_or_default();
     out.push(format!(
-        "{}{range}: publisher {} {}; {} edges in {} repos{}",
+        "{}{range}: publisher {} {}{}; {} edges in {} repos{}",
         s(r, "coordinate"),
         s(p, "status"),
         pubs.join(", "),
+        notes(p),
         n(r, "total"),
         n(r, "total_repos"),
         hidden(&r["hidden"])
@@ -348,12 +353,13 @@ fn publishes(r: &Value, out: &mut Vec<String>) {
 
 fn resolve(r: &Value, out: &mut Vec<String>) {
     out.push(format!(
-        "{}: {} (match {} {}); dependent repos {}",
+        "{}: {} (match {} {}); dependent repos {}{}",
         s(r, "coordinate"),
         s(r, "status"),
         s(r, "match"),
         s(r, "matched"),
-        n(r, "dependent_repos")
+        n(r, "dependent_repos"),
+        notes(r)
     ));
     for c in rows(&r["candidates"]) {
         let v = c
@@ -759,6 +765,7 @@ mod tests {
         // Without the coordinate, which `dependents` prints once, on top.
         let mut dependent = an_edge();
         dependent.as_object_mut().unwrap().remove("coordinate");
+        dependent["resolution"]["notes"] = json!(["rn"]);
         let candidate = json!({"repo": "h/l", "version": "1.0", "cite": "h/l@main:p#L2",
                                "confidence": "high", "is_fork": true});
         let row = json!({"repo": "h/a", "ref": "refs/heads/main", "module": "m", "scope": "compile",
@@ -776,7 +783,8 @@ mod tests {
                 "lf_deps_dependents",
                 json!({"coordinate": "npm:lib", "version_range": ">=1", "total": 2, "total_repos": 2,
                        "publisher": {"status": "resolved",
-                                     "candidates": [{"repo": "h/l", "version": "1.0"}]},
+                                     "candidates": [{"repo": "h/l", "version": "1.0"}],
+                                     "notes": ["un"]},
                        "hidden": {"transitive": 3}, "results": [dependent, bare_edge()]}),
             ),
             (
@@ -798,7 +806,7 @@ mod tests {
             (
                 "lf_deps_resolve",
                 json!({"coordinate": "npm:lib", "status": "resolved", "match": "exact",
-                       "matched": "npm:lib", "dependent_repos": 1,
+                       "matched": "npm:lib", "dependent_repos": 1, "notes": ["vn"],
                        "candidates": [candidate, {"repo": "h/k", "manifest_path": "k/pom.xml",
                                                   "confidence": "low"}],
                        "fork_clusters": [["h/l", "h/f"]],
@@ -900,7 +908,7 @@ mod tests {
                 {"module": module, "coordinate": "npm:x", "check": "agree",
                  "build": {"value": "1", "kind": "exact"}}]})
         };
-        let t = |module| concise("lf_deps_build_facts", &r(module));
+        let t = |module: &str| concise("lf_deps_build_facts", &r(module));
         assert!(t("snapshot: lfs1.x").contains("\nU+0073napshot: lfs1.x:\n"));
         assert!(t("  npm:y direct").contains("\nU+0020 npm:y direct:\n"));
         assert!(t("\tnpm:y direct").contains("\nU+0009npm:y direct:\n"));
@@ -910,6 +918,16 @@ mod tests {
         // With the `:` of its line it would head another repository's facts.
         assert!(t("h/b@main").contains("\nU+0068/b@main:\n"));
         assert!(t("@types/node").contains("\n@types/node:\n"));
+        // Nor with characters that are not shown, at its start or inside.
+        for c in crate::meta::line_tests::UNSEEN {
+            let first = format!("{c}snapshot: lfs1.x");
+            let shown = format!("\nU+{:04X}snapshot: lfs1.x:\n", c as u32);
+            assert!(t(&first).contains(&shown), "{first:?}");
+            let inside = t(&format!("s{c}napshot: lfs1.x"));
+            assert!(inside.contains(&format!("\nU+0073{c}napshot: lfs1.x:\n")));
+            let other = format!("li{c}b/x: y");
+            assert!(t(&other).contains(&format!("\n{other}:\n")));
+        }
     }
 
     /// The searches to run are JSON: they decode to the very arguments.

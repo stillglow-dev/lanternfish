@@ -26,7 +26,8 @@ pub mod sample;
 pub mod serve;
 pub mod store;
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -54,7 +55,30 @@ use crate::version::Version;
 /// change which rows are `confirmed` / `differs`. 6: one BOM imported twice
 /// counts as in Maven, by its key as it is written, and is `declared_twice`
 /// where a parent in another repository or a profile decides which one stays.
-pub const RESOLVER_VERSION: &str = "6";
+/// 7: a dependency that a parent lists without a version is there only with
+/// that parent. 8: a Gradle rule for a group shows what a platform lists only
+/// with that platform. 9: what a parent lists without a version is kept once
+/// for each publisher of that parent, and names the way to it also where the
+/// version is not known. 10: a repository that names itself has no module of
+/// another branch. That is in the dependency rows, not in the build facts, so
+/// this is the version of both, and what serves a graph of another version
+/// refuses it ([`crate::store::open_current`]). 11: a BOM that a parent's own
+/// parent imports is there only with the publisher of both. 12: that too many
+/// publish something is told of what the caller sees named. 13: what a
+/// profile changes is there only with the parents that lead to its property.
+/// 14: a cycle and a chain that is too long are told to who sees all of it.
+/// 15: more ways through the publishers of parents are read, and where they
+/// are cut is told. 16: the managed entries of one publisher have their own
+/// room, whatever others have. 17: the candidates of one source stay
+/// in the order in which they are written. 18: a dependency by URL comes from
+/// every repository that has the URL (in the dependency rows, as 10). 19: how a
+/// submodule's pin relates to a ref follows from this ref alone, and a ref that
+/// cannot be read is marked itself (in the rows of the pins).
+pub const RESOLVER_VERSION: &str = "19";
+
+/// The note of a rule that applies to a name only because a platform lists
+/// that name.
+const LISTED: &str = "applies to a listed name";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;
@@ -73,6 +97,19 @@ pub const CAP_SENTINEL: &str = "cap_sentinel";
 /// [`Source::notes`] marker: one BOM is imported twice in a POM, and it is not
 /// known which one counts. The source stands for both, as an unknown source.
 pub const TWICE: &str = "import_twice";
+/// [`Fact::notes`] marker, with a `seq:tie`: the fact is there only with one of
+/// the publishers that it names so, and what they are nested under.
+const GIVEN_BY: &str = "given_by ";
+/// Module reasons whose cause can lie in what parents and BOMs of other
+/// repositories write. Each stands with the publisher that it is under
+/// (`bom_cycle 3:1`, by `seq:tie`), if any, and is told to who sees that one and
+/// all that it is nested under ([`Seen::told`]).
+const WAY_REASONS: [&str; 4] = [
+    "bom_cycle",
+    "bom_depth_cap",
+    "parent_cycle",
+    "parent_depth_cap",
+];
 /// Ceiling on sources per module, all publishers together. Per-publisher
 /// budgets ([`MAX_SOURCES`]) come first; this one is the memory bound and
 /// is reported as `corpus_cap`.
@@ -80,6 +117,12 @@ pub const MAX_SOURCES_TOTAL: usize = 2048;
 /// Publisher choices the selector explores per fact before it gives up
 /// with `tie_cap` (the bounded stand-in for the query-time recompute).
 pub const MAX_WORLDS: usize = 64;
+/// Ways through the publishers of parents that one module reads above
+/// [`MAX_WORLDS`] of a chain. How many of them an answer takes is counted at the
+/// question. More are a `corpus_cap`.
+pub const MAX_WAYS: usize = 1024;
+/// The entries of the POMs on those ways, all together. More are a `corpus_cap`.
+pub const MAX_WAY_ENTRIES: usize = 200_000;
 /// Sources allocated per budget owner (design §8): the module's own
 /// content, or the subtree read from one cross-repo publisher. A hidden
 /// publisher's subtree can thus never use up a visible one's budget.
@@ -371,7 +414,33 @@ pub struct Source {
     pub notes: Vec<String>,
 }
 
+/// Whether `note` is for the selector and is not to be shown.
+pub(crate) fn is_marker(note: &str) -> bool {
+    [CAP_SENTINEL, PUBLISHER_CAP, TWICE].contains(&note) || note.starts_with(GIVEN_BY)
+}
+
+/// The publishers that [`GIVEN_BY`] markers name.
+fn givers(notes: &[String]) -> impl Iterator<Item = (u32, u32)> + '_ {
+    notes.iter().filter_map(|n| {
+        let (seq, tie) = n.strip_prefix(GIVEN_BY)?.split_once(':')?;
+        Some((seq.parse().ok()?, tie.parse().ok()?))
+    })
+}
+
+/// The [`GIVEN_BY`] markers of a fact with these ways to it, each by its
+/// innermost publisher. None when one is there for everybody.
+fn given_by(ways: impl IntoIterator<Item = Option<(u32, u32)>>) -> Vec<String> {
+    let ways: Option<BTreeSet<(u32, u32)>> = ways.into_iter().collect();
+    let of = |(seq, tie): (u32, u32)| format!("{GIVEN_BY}{seq}:{tie}");
+    ways.into_iter().flatten().map(of).collect()
+}
+
 impl Source {
+    /// Whether it has more than [`MAX_PUBLISHERS`] publishers.
+    fn is_capped(&self) -> bool {
+        self.notes.iter().any(|n| n == PUBLISHER_CAP)
+    }
+
     /// `external_bom g:a:V` / `external_parent g:a:V` / ...
     pub fn unknown_reason(&self) -> String {
         let mut s = if self.notes.iter().any(|n| n == CAP_SENTINEL) {
@@ -420,6 +489,7 @@ impl Source {
             hops: vec![Hop::new(self.hop_role(), self.cite.clone())],
             needs: Vec::new(),
             scope: None,
+            over: None,
         }
     }
 }
@@ -454,6 +524,12 @@ pub struct Candidate {
     /// caller sees the selected candidate's, never a hidden one's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<Scope>,
+    /// For what a profile gives: the publishers `(seq, tie)` that lead to its
+    /// property. For who does not see one of them the candidate is not there.
+    /// For who sees them it replaces what the same POM gives without a
+    /// profile, where that needs all of them too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<Vec<(u32, u32)>>,
 }
 
 /// How a fact's candidates combine (design §2: `kind` encodes the
@@ -632,10 +708,8 @@ impl<'a> Walk<'a> {
                     Some(t) => t,
                     None if el.is_empty() => {
                         if s.blocking {
-                            return vec![Outcome::Value(
-                                s.unknown_candidate(Slot::Build, s.seq),
-                                notes,
-                            )];
+                            let unknown = s.unknown_candidate(Slot::Build, s.seq);
+                            return vec![Outcome::Value(unknown, notes)];
                         }
                         notes.push(format!(
                             "unknown_{}",
@@ -654,32 +728,51 @@ impl<'a> Walk<'a> {
                     None => return self.branch(i, i, &el, world, notes, lower),
                 }
             };
+            // Before the candidates: these notes are there whatever one needs.
+            // A walk that comes back here adds them again, and they are told
+            // once.
+            for n in &s.notes {
+                if !is_marker(n) {
+                    notes.push(n.clone());
+                }
+            }
+            if let Some(p) = (tie as usize)
+                .checked_sub(1)
+                .and_then(|k| s.publishers.get(k))
+            {
+                notes.extend(p.notes.iter().cloned());
+            }
             let here: Vec<&'a Candidate> = self
                 .cands
                 .iter()
                 .copied()
                 .filter(|c| c.rank == s.seq && c.tie == tie)
                 .collect();
-            let mut applicable: Vec<&'a Candidate> = Vec::new();
+            // One that needs a source of which no publisher is eligible is in
+            // its place as it is when that source is absent.
+            let mut applicable: Vec<Cow<'a, Candidate>> = Vec::new();
             for c in here {
                 let mut ok = true;
+                let mut open: Option<Candidate> = None;
                 for &(nseq, ntie) in &c.needs {
                     let Some(ni) = self.idx(nseq) else {
                         ok = false;
                         break;
                     };
+                    // What is nested under the unknown source is not there.
+                    if open.is_some() && !self.active(ni, world) {
+                        continue;
+                    }
                     let nel = self.elig.get(ni).cloned().unwrap_or_default();
                     if nel.is_empty() {
-                        // Computed from an unknown source: answer as the
-                        // resolver does when that source is absent.
+                        // Computed from a source that is not known, here for
+                        // its many publishers. The first one is named.
                         let Some(ns) = self.sources.get(ni) else {
                             ok = false;
                             break;
                         };
-                        return vec![Outcome::Value(
-                            ns.unknown_candidate(Slot::Build, ns.seq),
-                            notes,
-                        )];
+                        open.get_or_insert_with(|| unknown_of(c, ns));
+                        continue;
                     }
                     match world.get(ni).copied().flatten() {
                         Some(t) if t == ntie => {}
@@ -700,36 +793,27 @@ impl<'a> Walk<'a> {
                         None => return self.branch(i, ni, &nel, world, notes, lower),
                     }
                 }
-                if ok {
-                    applicable.push(c);
+                match open {
+                    Some(open) if ok => applicable.push(Cow::Owned(open)),
+                    None if ok => applicable.push(Cow::Borrowed(c)),
+                    _ => {}
                 }
-            }
-            for n in &s.notes {
-                if n != CAP_SENTINEL && n != PUBLISHER_CAP && n != TWICE {
-                    notes.push(n.clone());
-                }
-            }
-            if let Some(p) = (tie as usize)
-                .checked_sub(1)
-                .and_then(|k| s.publishers.get(k))
-            {
-                notes.extend(p.notes.iter().cloned());
             }
             if !applicable.is_empty() {
+                // By the values that are told, never by one that is not.
+                applicable.sort_by(|a, b| a.value.cmp(&b.value));
                 let lowering = self.combine == Combine::MaxLowerBound;
-                let decisive: Vec<&'a Candidate> = applicable
+                let range = |c: &Candidate| lowering && c.kind == ValueKind::Range;
+                let decisive: Vec<&Candidate> = applicable
                     .iter()
-                    .copied()
-                    .filter(|c| !(lowering && c.kind == ValueKind::Range))
+                    .map(|c| &**c)
+                    .filter(|c| !range(c))
                     .collect();
-                if lowering {
-                    lower.extend(
-                        applicable
-                            .iter()
-                            .copied()
-                            .filter(|c| c.kind == ValueKind::Range),
-                    );
-                }
+                // One that is not known is no range.
+                lower.extend(applicable.iter().filter_map(|c| match c {
+                    Cow::Borrowed(c) if range(c) => Some(*c),
+                    _ => None,
+                }));
                 if let Some(&c) = decisive.first() {
                     let same = decisive
                         .iter()
@@ -781,6 +865,66 @@ impl<'a> Walk<'a> {
     }
 }
 
+/// `c` as it is without the publishers that are not seen. None: it is not there,
+/// as another publisher of something it needs is seen. `at`: a source and its
+/// publishers that are seen.
+fn as_told<'c, 's>(
+    c: &'c Candidate,
+    at: &dyn Fn(u32) -> Option<(&'s Source, &'s [u32])>,
+) -> Option<Cow<'c, Candidate>> {
+    let mut unknown: Option<&Source> = None;
+    let mut needs = Vec::new();
+    for &(seq, tie) in &c.needs {
+        let (s, seen) = at(seq)?;
+        // What is nested under the unknown source is not there.
+        if unknown.is_some() && !on_a_seen_way(at, s.under) {
+            continue;
+        }
+        if seen.is_empty() {
+            unknown.get_or_insert(s);
+        } else if seen.contains(&tie) {
+            needs.push((seq, tie));
+        } else {
+            return None;
+        }
+    }
+    let Some(s) = unknown else {
+        return Some(Cow::Borrowed(c));
+    };
+    Some(Cow::Owned(Candidate {
+        needs,
+        ..unknown_of(c, s)
+    }))
+}
+
+/// What `c` is where `s`, which it needs, is not known: as the resolver has it
+/// when that source is absent. What the entry says itself, and the way to who
+/// lists it, do not hang on that source.
+fn unknown_of(c: &Candidate, s: &Source) -> Candidate {
+    let mut unknown = s.unknown_candidate(c.slot, c.rank);
+    unknown.tie = c.tie;
+    unknown.scope = c.scope;
+    unknown.over.clone_from(&c.over);
+    unknown.hops.splice(0..0, listed_by(c).iter().cloned());
+    unknown
+}
+
+/// The candidates by slot and source, each once. Those of one source stay in
+/// the order given, which has to be that in which they are written: an order by
+/// their values, or by the parents that lead to them, would tell of what a
+/// caller does not see.
+fn in_order(cands: &mut Vec<Candidate>) {
+    let mut all: Vec<(usize, Candidate)> = std::mem::take(cands).into_iter().enumerate().collect();
+    // Equal ones next to each other, the first of them first.
+    all.sort_by(|(_, a), (_, b)| {
+        (a.slot, a.rank, a.tie, &a.value, &a.needs)
+            .cmp(&(b.slot, b.rank, b.tie, &b.value, &b.needs))
+    });
+    all.dedup_by(|b, a| a.1 == b.1);
+    all.sort_by_key(|(at, c)| (c.slot, c.rank, c.tie, *at));
+    cands.extend(all.into_iter().map(|(_, c)| c));
+}
+
 /// `>=max` over range candidates whose value is `>=v` (or a bare version);
 /// incomparable bounds are listed, sorted.
 fn max_lower_bound(cs: &[&Candidate]) -> Candidate {
@@ -822,6 +966,7 @@ fn max_lower_bound(cs: &[&Candidate]) -> Candidate {
             hops,
             needs: Vec::new(),
             scope: None,
+            over: None,
         };
     };
     let mut parts: Vec<String> = Vec::new();
@@ -845,6 +990,17 @@ fn max_lower_bound(cs: &[&Candidate]) -> Candidate {
     }
     out.hops = hops;
     out
+}
+
+/// The way to the parent that lists what `c` gives a version from elsewhere,
+/// with the line that lists it. Empty where the line has a version itself: then
+/// that line is the source.
+fn listed_by(c: &Candidate) -> &[Hop] {
+    let to = c.hops.iter().rposition(|h| h.role == "inherited");
+    match to.filter(|_| c.source != "inherited") {
+        Some(n) => c.hops.get(..=n).unwrap_or_default(),
+        None => &[],
+    }
 }
 
 fn to_selection(c: &Candidate, notes: Vec<String>) -> Selection {
@@ -882,6 +1038,167 @@ pub fn select(
     slot: Slot,
     visible: &dyn Fn(&str, &str) -> bool,
 ) -> Option<Selection> {
+    select_if(sources, fact, slot, fact.declared_at.is_some(), visible)
+}
+
+/// As [`select`], for a slot that not every fact has: `None` also for a
+/// declared fact when nothing the caller sees gives it that slot.
+pub fn select_given(
+    sources: &[Source],
+    fact: &Fact,
+    slot: Slot,
+    visible: &dyn Fn(&str, &str) -> bool,
+) -> Option<Selection> {
+    select_if(sources, fact, slot, false, visible)
+}
+
+/// Whether the caller sees the publisher `from` and all that it is nested
+/// under. `at` gives a source with its visible ties.
+fn on_a_seen_way<'a>(
+    at: &dyn Fn(u32) -> Option<(&'a Source, &'a [u32])>,
+    from: Option<(u32, u32)>,
+) -> bool {
+    let mut cur = from;
+    let mut guard = 0;
+    while let Some((seq, tie)) = cur {
+        guard += 1;
+        let Some((s, seen)) = at(seq).filter(|_| guard <= MAX_SOURCES) else {
+            return false;
+        };
+        if !seen.contains(&tie) {
+            return false;
+        }
+        cur = s.under;
+    }
+    true
+}
+
+/// The sources of a module with the publishers that a caller sees.
+pub(crate) struct Seen<'a>(std::collections::HashMap<u32, (&'a Source, Vec<u32>)>);
+
+impl<'a> Seen<'a> {
+    pub(crate) fn new(sources: &'a [Source], visible: &dyn Fn(&str, &str) -> bool) -> Self {
+        let of = |s: &'a Source| {
+            let all = s.publishers.iter().zip(1u32..);
+            let ties = all.filter(|(p, _)| visible(&p.repo_id, &p.ref_name));
+            let ties = match s.local {
+                true => vec![0],
+                false => ties.map(|(_, t)| t).collect(),
+            };
+            (s.seq, (s, ties))
+        };
+        Seen(sources.iter().map(of).collect())
+    }
+
+    fn way(&self, from: Option<(u32, u32)>) -> bool {
+        let at = |seq: u32| self.0.get(&seq).map(|(s, ties)| (*s, ties.as_slice()));
+        on_a_seen_way(&at, from)
+    }
+
+    /// The module reason `reason` as it is told, if it is: that something has
+    /// more publishers than are read (`tie_cap g:a:v`) only where the module
+    /// itself names it, or a publisher that the caller sees, with all on the way
+    /// to it; and so those of [`WAY_REASONS`].
+    pub(crate) fn told(&self, reason: String) -> Option<String> {
+        if reason.starts_with("tie_cap ") {
+            let mut capped = self.0.values().map(|(s, _)| s).filter(|s| s.is_capped());
+            let named = capped.any(|s| s.unknown_reason() == reason && self.way(s.under));
+            return named.then_some(reason);
+        }
+        let Some((name, at)) = reason.split_once(' ') else {
+            return Some(reason);
+        };
+        if !WAY_REASONS.contains(&name) {
+            return Some(reason);
+        }
+        let (seq, tie) = at.split_once(':')?;
+        let from = (seq.parse().ok()?, tie.parse().ok()?);
+        self.way(Some(from)).then(|| name.to_string())
+    }
+}
+
+/// The candidates that need one publisher of a parent, for each of them that
+/// the caller sees.
+type Alike<'a> = Vec<Vec<&'a Candidate>>;
+
+/// A parent with more visible publishers than are told apart ([`MAX_TIES`]) all
+/// of which list the fact, and give it the same answer from a source before
+/// that parent: its index, and the candidates by publisher, in the same order.
+/// `cut`: the sources of which not all publishers are stored.
+fn alike<'a>(
+    sources: &[Source],
+    seen: &[Vec<u32>],
+    cut: &[bool],
+    cands: &[&'a Candidate],
+) -> Option<(usize, Alike<'a>)> {
+    let at = |seq: u32| sources.iter().position(|s| s.seq == seq);
+    // Another publisher on the way, by its place: its number is not the same
+    // under each publisher of the parent.
+    let place = |(seq, tie): (u32, u32)| {
+        let s = sources.get(at(seq)?)?;
+        let p = s.publishers.get((tie as usize).checked_sub(1)?)?;
+        Some((&s.ga, &s.version, &p.repo_id, &p.ref_name))
+    };
+    let many = sources.iter().zip(seen).enumerate();
+    let mut many =
+        many.filter(|(i, (s, el))| !s.local && el.len() > MAX_TIES && cut.get(*i) == Some(&false));
+    many.find_map(|(i, (s, el))| {
+        let mut of: BTreeMap<u32, Vec<&'a Candidate>> = BTreeMap::new();
+        for c in cands {
+            for (_, tie) in c.needs.iter().filter(|(seq, _)| *seq == s.seq) {
+                of.entry(*tie).or_default().push(*c);
+            }
+        }
+        for c in of.values_mut() {
+            c.sort_by(|a, b| a.value.cmp(&b.value));
+        }
+        let of: Option<Alike<'a>> = el.iter().map(|t| of.remove(t)).collect();
+        let of = of?;
+        let first = of.first()?;
+        let same = |a: &Candidate, b: &Candidate| {
+            let others = |c: &Candidate| -> Option<Vec<_>> {
+                let more = c.needs.iter().filter(|(seq, _)| *seq != s.seq);
+                more.map(|n| place(*n)).collect()
+            };
+            (
+                a.rank, a.tie, &a.value, a.kind, &a.source, &a.reason, a.scope,
+            ) == (
+                b.rank, b.tie, &b.value, b.kind, &b.source, &b.reason, b.scope,
+            ) && others(a).is_some_and(|x| Some(x) == others(b))
+        };
+        let listed = |c: &Candidate| c.hops.iter().any(|h| h.role == "inherited");
+        let near = |c: &Candidate| at(c.rank).is_some_and(|r| r < i);
+        let all = of.iter().all(|other| {
+            other.len() == first.len() && other.iter().zip(first).all(|(a, b)| same(a, b))
+        });
+        (all && first.iter().all(|c| listed(c) && near(c))).then_some((i, of))
+    })
+}
+
+/// What walks with the first publisher of `of` came to, for each of them.
+/// `None` if one ended elsewhere.
+fn for_each_alike(outcomes: Vec<Outcome>, of: &Alike<'_>) -> Option<Vec<Outcome>> {
+    let mut out = Vec::new();
+    for o in outcomes {
+        let Outcome::Value(c, notes) = o else {
+            return None;
+        };
+        let k = of.first()?.iter().position(|x| **x == c)?;
+        for all in of {
+            out.push(Outcome::Value((*all.get(k)?).clone(), notes.clone()));
+        }
+    }
+    Some(out)
+}
+
+/// `declared`: the slot exists without a candidate too.
+fn select_if(
+    sources: &[Source],
+    fact: &Fact,
+    slot: Slot,
+    declared: bool,
+    visible: &dyn Fn(&str, &str) -> bool,
+) -> Option<Selection> {
     let mut sorted: Vec<&Source> = sources.iter().collect();
     sorted.sort_by_key(|s| s.seq);
     let mut owned: Vec<Source> = sorted.into_iter().cloned().collect();
@@ -903,13 +1220,14 @@ pub fn select(
             }
         })
         .collect();
+    // Not all of these are stored, whoever asks.
+    let cut: Vec<bool> = owned.iter().map(Source::is_capped).collect();
     let mut elig: Vec<Vec<u32>> = Vec::with_capacity(owned.len());
     for (s, el) in owned.iter_mut().zip(&seen) {
-        let capped = !s.local
-            && (el.len() > MAX_TIES
-                || (s.notes.iter().any(|n| n == PUBLISHER_CAP) && !s.publishers.is_empty()));
+        let capped =
+            !s.local && (el.len() > MAX_TIES || (s.is_capped() && !s.publishers.is_empty()));
         if capped {
-            if !s.notes.iter().any(|n| n == PUBLISHER_CAP) {
+            if !s.is_capped() {
                 s.notes.push(PUBLISHER_CAP.into());
             }
             elig.push(Vec::new());
@@ -919,55 +1237,95 @@ pub fn select(
     }
     let by_seq: std::collections::HashMap<u32, usize> =
         owned.iter().enumerate().map(|(i, s)| (s.seq, i)).collect();
-    let cands: Vec<&Candidate> = fact.candidates.iter().filter(|c| c.slot == slot).collect();
+    // What a parent brings is there only with every POM on the way to it,
+    // also when something nearer gives the version.
+    let is_there = |c: &&Candidate| {
+        let to = c.hops.iter().rposition(|h| h.role == "inherited");
+        let way = c.hops.iter().take(to.map_or(0, |n| n + 1));
+        way.map(|h| &h.at)
+            .all(|at| visible(&at.repo_id, &at.ref_name))
+    };
+    let cands = fact.candidates.iter().filter(|c| c.slot == slot);
+    let cands: Vec<&Candidate> = cands.filter(is_there).collect();
 
     // Existence: some candidate's own publisher (and the publishers it is
     // nested under) is visible.
     // A direct fact (declared in the module's own file) always exists.
-    let exists = fact.declared_at.is_some()
-        || cands.iter().any(|c| {
-            let Some(&i) = by_seq.get(&c.rank) else {
-                return false;
-            };
-            let Some(el) = seen.get(i) else {
-                return false;
-            };
-            if !el.contains(&c.tie) {
-                return false;
-            }
-            let mut cur = owned.get(i).and_then(|s| s.under);
-            let mut guard = 0;
-            while let Some((pseq, ptie)) = cur {
-                guard += 1;
-                if guard > MAX_SOURCES {
-                    return false;
-                }
-                let Some(&pi) = by_seq.get(&pseq) else {
-                    return false;
-                };
-                if !seen.get(pi).is_some_and(|e| e.contains(&ptie)) {
-                    return false;
-                }
-                cur = owned.get(pi).and_then(|s| s.under);
-            }
-            true
-        });
-    if !exists {
+    // A rule that applies to what something else lists does not count.
+    let rule = |c: &Candidate| {
+        c.hops
+            .iter()
+            .any(|h| h.role == "force" && h.note.as_deref() == Some(LISTED))
+    };
+    let at = |seq: u32| {
+        let i = by_seq.get(&seq).copied()?;
+        Some((owned.get(i)?, seen.get(i)?.as_slice()))
+    };
+    // What a profile gives is there with all that leads to its property, and
+    // replaces the rest only then.
+    let seen_over = |c: &&Candidate| {
+        let mut over = c.over.iter().flatten();
+        over.all(|t| on_a_seen_way(&at, Some(*t)))
+    };
+    let mut cands: Vec<&Candidate> = cands.into_iter().filter(seen_over).collect();
+    let tops: BTreeSet<_> = cands
+        .iter()
+        .filter_map(|c| Some((c.rank, c.tie, c.over.as_ref()?)))
+        .collect();
+    cands.retain(|c| {
+        let mut tops = tops.iter().filter(|t| (t.0, t.1) == (c.rank, c.tie));
+        c.over.is_some() || !tops.any(|t| t.2.iter().all(|n| c.needs.contains(n)))
+    });
+    let mut given = givers(&fact.notes).peekable();
+    if given.peek().is_some() && !given.any(|t| on_a_seen_way(&at, Some(t))) {
+        return None;
+    }
+    let there = |c: &&Candidate| on_a_seen_way(&at, Some((c.rank, c.tie)));
+    if !declared && !cands.iter().filter(|c| !rule(c)).any(there) {
         return None;
     }
 
-    let mut w = Walk {
-        sources: &owned,
-        cands,
-        combine: fact.combine,
-        elig,
-        by_seq,
-        worlds: 1,
-        capped: false,
+    // From here on only what there is without the publishers that are not seen:
+    // how candidates compare must not tell of any other.
+    let mut told: Vec<Cow<'_, Candidate>> = Vec::with_capacity(cands.len());
+    let mut open: Vec<Candidate> = Vec::new();
+    for c in cands.into_iter().filter(there) {
+        match as_told(c, &at) {
+            Some(Cow::Owned(c)) if open.contains(&c) => {}
+            Some(Cow::Owned(c)) => {
+                open.push(c.clone());
+                told.push(Cow::Owned(c));
+            }
+            Some(c) => told.push(c),
+            None => {}
+        }
+    }
+    let cands: Vec<&Candidate> = told.iter().map(|c| &**c).collect();
+
+    let walked = |elig: Vec<Vec<u32>>| {
+        let mut w = Walk {
+            sources: &owned,
+            cands: cands.clone(),
+            combine: fact.combine,
+            elig,
+            by_seq: by_seq.clone(),
+            worlds: 1,
+            capped: false,
+        };
+        let mut world = vec![None; owned.len()];
+        let outcomes = w.walk(0, &mut world, Vec::new(), Vec::new());
+        (outcomes, w.capped)
     };
-    let mut world = vec![None; owned.len()];
-    let outcomes = w.walk(0, &mut world, Vec::new(), Vec::new());
-    if w.capped {
+    // One walk stands for all publishers of a parent that list the fact alike.
+    let alike = alike(&owned, &seen, &cut, &cands).and_then(|(i, of)| {
+        let mut one = elig.clone();
+        *one.get_mut(i)? = seen.get(i)?.iter().take(1).copied().collect();
+        let (outcomes, capped) = walked(one);
+        let all = for_each_alike(outcomes, &of).filter(|_| !capped)?;
+        Some((all, capped))
+    });
+    let (outcomes, capped) = alike.unwrap_or_else(|| walked(elig));
+    if capped {
         return Some(Selection {
             value: None,
             kind: ValueKind::Unresolved,
@@ -1002,12 +1360,14 @@ pub fn select(
         .collect();
     sels.sort_by(|a, b| a.hops.cmp(&b.hops));
     let first = sels.first()?.clone();
+    // One that says no scope has that of the fact.
+    let scope = |s: &Selection| s.scope.unwrap_or(fact.scope);
     let agree = sels.iter().all(|s| {
         s.value == first.value
             && s.kind == first.kind
             && s.reason == first.reason
             && s.source == first.source
-            && s.scope == first.scope
+            && scope(s) == scope(&first)
     });
     if agree {
         let mut out = first;
@@ -1157,5 +1517,7 @@ pub fn select_all(sources: &[Source], fact: &Fact, slot: Slot) -> Option<Selecti
 
 #[cfg(test)]
 mod eco_tests;
+#[cfg(test)]
+mod hidden_tests;
 #[cfg(test)]
 mod tests;

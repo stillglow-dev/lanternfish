@@ -21,26 +21,10 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 
-use super::{Fact, Selection, Slot, Source, select};
+use super::{Fact, Selection, Slot, Source, select, select_given};
 use crate::model::{Coordinate, Ecosystem, Scope};
 use crate::query::{self, EdgeOut, Visible, cite, scope_rank};
 use crate::version::{Bound, Interval, Range, Version, parse_query_range, parse_range};
-
-/// Module reasons whose cause can lie in another snapshot's content (a
-/// corpus parent or BOM): shown to a restricted caller only when every
-/// publisher of the module's sources is visible, so they are a function of
-/// visible snapshots (otherwise they are left out; design §15).
-/// `bom_cap` / `source_cap` / `managed_cap` are budgeted per owner and
-/// reported here only for the module's own content (a publisher's shows
-/// through its cap sentinels and notes, in the worlds that use it), so they
-/// are not listed. `corpus_cap` (the module-wide memory ceiling) is shown
-/// to everyone: an incomplete answer is never silent.
-const CORPUS_REASONS: [&str; 4] = [
-    "bom_cycle",
-    "bom_depth_cap",
-    "parent_cycle",
-    "parent_depth_cap",
-];
 
 /// One cited step of a value's chain.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -158,18 +142,10 @@ struct Viewed {
 
 fn view(fact: &Fact, sources: &[Source], vis: &Visible) -> Option<Viewed> {
     let seen = |r: &str, f: &str| vis.sees_ref(r, f);
-    let has = |slot: Slot| fact.candidates.iter().any(|c| c.slot == slot);
     let build = select(sources, fact, Slot::Build, &seen)?;
-    let declared = if has(Slot::Declared) {
-        select(sources, fact, Slot::Declared, &seen)
-    } else {
-        None
-    };
-    let consumer = if has(Slot::Consumer) {
-        select(sources, fact, Slot::Consumer, &seen)
-    } else {
-        None
-    };
+    // Only what the caller sees decides whether the fact has these slots.
+    let declared = select_given(sources, fact, Slot::Declared, &seen);
+    let consumer = select_given(sources, fact, Slot::Consumer, &seen);
     Some(Viewed {
         build,
         declared,
@@ -200,27 +176,21 @@ impl<'c> Sources<'c> {
     }
 }
 
-/// Whether every publisher of every source is visible (or the caller sees
-/// everything): then the module's corpus-dependent reasons are what the
-/// corpus of visible snapshots alone would give.
-fn all_publishers_visible(sources: &[Source], vis: &Visible) -> bool {
-    matches!(vis, Visible::All)
-        || sources.iter().all(|s| {
-            s.publishers
-                .iter()
-                .all(|p| vis.sees_ref(&p.repo_id, &p.ref_name))
-        })
-}
-
-/// The module reasons a caller may see.
-fn visible_reasons(reasons: Vec<String>, sources: &[Source], vis: &Visible) -> Vec<String> {
-    if all_publishers_visible(sources, vis) {
-        return reasons;
-    }
-    reasons
-        .into_iter()
-        .filter(|r| !CORPUS_REASONS.contains(&r.as_str()))
-        .collect()
+/// The module reasons a caller may see. `bom_cap` / `source_cap` /
+/// `managed_cap` are budgeted per owner and reported here only for the module's
+/// own content (a publisher's shows through its cap sentinels and notes, in the
+/// worlds that use it). `corpus_cap` (the module-wide ceiling on sources and on
+/// ways through parents) is shown to everyone: an incomplete answer is never
+/// silent.
+pub(super) fn visible_reasons(
+    reasons: Vec<String>,
+    sources: &[Source],
+    vis: &Visible,
+) -> Vec<String> {
+    let sees = |repo: &str, ref_name: &str| vis.sees_ref(repo, ref_name);
+    let seen = super::Seen::new(sources, &sees);
+    let told: BTreeSet<String> = reasons.into_iter().filter_map(|r| seen.told(r)).collect();
+    told.into_iter().collect()
 }
 
 /// The selected `build` value of dependency row `dep_id` for `vis`, from
@@ -437,7 +407,7 @@ fn edge_exposure(
     let Some(r) = rows.first() else {
         return Ok((None, None));
     };
-    let v = query::masked_published(conn, r.id, &r.scope, &r.published, vis)?;
+    let v = query::masked_published(conn, r.id, &r.published, vis)?;
     let (e, _) = super::exposure::exposure(&r.ecosystem, &r.scope, v.as_ref());
     Ok((v.map(|p| p.form), Some(e.to_string())))
 }
@@ -452,7 +422,7 @@ pub fn build_facts(
     ff: &FactFilters,
     vis: &Visible,
 ) -> Result<BuildFactsOut> {
-    if !vis.sees_ref(repo, ref_name) || !query::repo_exists(conn, repo)? {
+    if !vis.sees_ref(repo, ref_name) || !query::in_graph(conn, repo, vis)? {
         bail!("unknown repo {repo:?}");
     }
     let Some(sid) = snapshot_id(conn, repo, ref_name)? else {
@@ -595,7 +565,10 @@ pub fn build_facts(
                 declared,
                 consumer: v.consumer.as_ref().map(SelOut::of),
                 declared_at: fact.declared_at.as_ref().map(super::Cite::render),
-                notes: fact.notes.clone(),
+                notes: {
+                    let shown = fact.notes.iter().filter(|n| !super::is_marker(n));
+                    shown.cloned().collect()
+                },
                 published_form,
                 exposure,
             },
@@ -609,16 +582,43 @@ pub fn build_facts(
             .then_with(|| scope_rank(&a.scope).cmp(&scope_rank(&b.scope)))
             .then_with(|| a.condition.cmp(&b.condition))
     });
+    // Modules asked for that have no fact here: what a cap left out can be
+    // what was asked for.
+    let with_facts: HashSet<i64> = kept.iter().map(|(mid, _)| *mid).collect();
+    let mut without: Vec<(i64, String)> = Vec::new();
+    let mut st = conn.prepare_cached(
+        "SELECT m.id, m.manifest_path, m.path, m.role
+           FROM module m JOIN bf_module b ON b.module_id = m.id
+          WHERE m.snapshot_id = ?1 AND b.reasons != '[]' ORDER BY m.id",
+    )?;
+    let mut rows = st.query(params![sid])?;
+    while let Some(r) = rows.next()? {
+        let (mid, manifest, path): (i64, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let primary = r.get::<_, String>(3)? == "primary";
+        if !with_facts.contains(&mid)
+            && module_ok(&manifest, &path)
+            && (ff.module.is_some() || ff.include_nonprimary || primary)
+        {
+            without.push((mid, manifest));
+        }
+    }
     out.total = kept.len();
     out.truncated = kept.len() > ff.limit;
     kept.truncate(ff.limit);
-    let mut mods: BTreeMap<String, i64> = BTreeMap::new();
+    // By manifest: the module, and whether it has a fact in the answer.
+    let mut mods: BTreeMap<String, (i64, bool)> = BTreeMap::new();
     for (mid, f) in &kept {
-        mods.entry(f.module.clone()).or_insert(*mid);
+        mods.entry(f.module.clone()).or_insert((*mid, true));
     }
-    for (module, mid) in mods {
+    for (mid, module) in without {
+        mods.entry(module).or_insert((mid, false));
+    }
+    for (module, (mid, has_fact)) in mods {
         let reasons = super::store::read_reasons(conn, mid)?;
-        let reasons = visible_reasons(reasons, src.get(mid)?, vis);
+        let mut reasons = visible_reasons(reasons, src.get(mid)?, vis);
+        if !has_fact {
+            reasons.retain(|r| is_cap_reason(r));
+        }
         if !reasons.is_empty() {
             out.module_reasons.push(ModuleReasons { module, reasons });
         }
@@ -657,7 +657,7 @@ pub fn snapshot_model(
     ref_name: &str,
     vis: &Visible,
 ) -> Result<Option<SnapshotModel>> {
-    if !vis.sees_ref(repo, ref_name) || !query::repo_exists(conn, repo)? {
+    if !vis.sees_ref(repo, ref_name) || !query::in_graph(conn, repo, vis)? {
         bail!("unknown repo {repo:?}");
     }
     let Some(sid) = snapshot_id(conn, repo, ref_name)? else {

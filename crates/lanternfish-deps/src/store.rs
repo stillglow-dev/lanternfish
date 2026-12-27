@@ -19,17 +19,15 @@ use crate::resolve::{Resolved, Via};
 /// Schema version, stored in `meta`. 2: `module.cite_path`. 3:
 /// `dependency.published_{form,how,why}` and `published_basis`
 /// (`serving-incremental.md` §7.7). 4: build-fact tables
-/// (`docs/design/build-facts.md` §5), on top of 3.
-pub const SCHEMA_VERSION: &str = "4";
+/// (`docs/design/build-facts.md` §5), on top of 3. 8: `bf_pin` by target and
+/// commit, and what could not be read for the fork ranking. There is no 5, 6
+/// or 7 here.
+pub const SCHEMA_VERSION: &str = "8";
 
-/// The oldest schema [`open_read_only`] still accepts (read-only): every
-/// publishable row then reads as `unchecked` / `not_computed`.
-pub const SCHEMA_VERSION_V2: &str = "2";
-
-/// Every schema [`open_read_only`] opens: each one's tables are a subset of
-/// the next. A graph without build facts reads every build-fact field as
-/// `not_computed` ([`crate::facts::store::has_build_facts`]).
-pub const READABLE_SCHEMA_VERSIONS: &[&str] = &["2", "3", "4"];
+/// Every schema [`open_read_only`] opens. In an older graph the submodule pins
+/// are of rows, not of repositories: it is refused, never read as one without
+/// pins.
+pub const READABLE_SCHEMA_VERSIONS: &[&str] = &[SCHEMA_VERSION];
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -39,6 +37,12 @@ CREATE TABLE repo(
   fork_cluster INTEGER,          -- index into fork clusters, NULL if none
   is_fork INTEGER NOT NULL       -- 1 = non-upstream member of a cluster
 );
+-- The repos that have the clone URL of another one, by its canonical form: the
+-- same number for the same URL. A row resolved by URL (`res_via` = git-url)
+-- names one of them and stands for all. Additive: without the table each repo
+-- stands for itself.
+CREATE TABLE repo_same_url(repo_id TEXT PRIMARY KEY, url INTEGER NOT NULL);
+CREATE INDEX repo_same_url_url ON repo_same_url(url, repo_id);
 CREATE TABLE snapshot(
   id INTEGER PRIMARY KEY,
   repo_id TEXT NOT NULL REFERENCES repo(repo_id),
@@ -155,10 +159,12 @@ CREATE TABLE fork_cluster(cluster INTEGER NOT NULL, rank INTEGER NOT NULL, repo_
 -- The fork-rank inputs per pinned ref (R44), so the clusters can be
 -- recomputed over the refs one caller sees: `fork_cluster` and the
 -- `is_fork` columns are the answer for a caller who sees every ref.
+-- `root_unread`, `tag_unread`: git could not read the way to the root, the tag.
 CREATE TABLE fork_repo(repo_id TEXT PRIMARY KEY, default_branch TEXT NOT NULL,
-  first_parent_root TEXT);
+  first_parent_root TEXT, root_unread INTEGER NOT NULL);
 CREATE TABLE fork_ref(repo_id TEXT NOT NULL, seq INTEGER NOT NULL, ref_name TEXT NOT NULL,
-  commit_id TEXT NOT NULL, tag_time INTEGER, PRIMARY KEY(repo_id, seq));
+  commit_id TEXT NOT NULL, tag_time INTEGER, tag_unread INTEGER NOT NULL,
+  PRIMARY KEY(repo_id, seq));
 CREATE INDEX dependency_coord ON dependency(ecosystem, name);
 CREATE INDEX dependency_module ON dependency(module_id);
 CREATE INDEX dependency_snapshot ON dependency(snapshot_id);
@@ -219,33 +225,35 @@ pub fn write(
     resolved: &Resolved,
     meta: &[(&str, String)],
 ) -> Result<()> {
-    write_with(path, corpus, resolved, meta, None)
+    write_with(path, corpus, resolved, meta, None).map(|_| ())
 }
 
-/// [`write`], plus the submodule pins of [`crate::facts::pins::compute`]
-/// written in the same file before it is renamed into place.
+/// [`write`], plus the submodule pins against the mirrors of `pins`
+/// ([`crate::facts::pins::write`]) in the same file, before it is renamed into
+/// place. Gives how many pins there are.
 pub fn write_with(
     path: &Path,
     corpus: &Corpus,
     resolved: &Resolved,
     meta: &[(&str, String)],
-    pins: Option<&crate::facts::pins::Pins>,
-) -> Result<()> {
+    pins: Option<&lanternfish_core::Manifest>,
+) -> Result<usize> {
     let tmp = path.with_extension("db.tmp");
     if tmp.exists() {
         std::fs::remove_file(&tmp).with_context(|| format!("remove {}", tmp.display()))?;
     }
+    let mut n = 0;
     {
         let mut conn =
             Connection::open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
         write_conn(&mut conn, corpus, resolved, meta)?;
-        if let Some(p) = pins {
-            crate::facts::pins::write(&conn, p).context("write submodule pins")?;
+        if let Some(m) = pins {
+            n = crate::facts::pins::write(&conn, m, corpus).context("write submodule pins")?;
         }
     }
     std::fs::rename(&tmp, path)
         .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
-    Ok(())
+    Ok(n)
 }
 
 /// Write a resolved corpus into an empty connection.
@@ -282,6 +290,17 @@ pub fn write_conn(
                 resolved.forks.is_fork(&r.repo_id)
             ])?;
         }
+        let mut shared: Vec<Vec<usize>> = crate::resolve::repos_by_url(&corpus.repos)
+            .into_values()
+            .filter(|of| of.len() > 1)
+            .collect();
+        shared.sort();
+        let mut ins_url = tx.prepare("INSERT INTO repo_same_url(repo_id, url) VALUES (?1, ?2)")?;
+        for (n, of) in shared.iter().enumerate() {
+            for r in of.iter().filter_map(|&i| corpus.repos.get(i)) {
+                ins_url.execute(params![r.repo_id, n as i64])?;
+            }
+        }
         let mut ins_fc =
             tx.prepare("INSERT INTO fork_cluster(cluster, rank, repo_id) VALUES (?1, ?2, ?3)")?;
         for (ci, c) in resolved.forks.clusters.iter().enumerate() {
@@ -291,16 +310,17 @@ pub fn write_conn(
         }
 
         let mut ins_fr = tx.prepare(
-            "INSERT INTO fork_repo(repo_id, default_branch, first_parent_root) VALUES (?1, ?2, ?3)",
+            "INSERT INTO fork_repo(repo_id, default_branch, first_parent_root, root_unread) VALUES (?1, ?2, ?3, ?4)",
         )?;
         let mut ins_fref = tx.prepare(
-            "INSERT INTO fork_ref(repo_id, seq, ref_name, commit_id, tag_time) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO fork_ref(repo_id, seq, ref_name, commit_id, tag_time, tag_unread) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         for r in &corpus.repos {
             ins_fr.execute(params![
                 r.repo_id,
                 r.default_branch,
-                r.history.first_parent_root
+                r.history.first_parent_root,
+                r.history.root_unread
             ])?;
             for (i, (name, commit)) in r.ref_names.iter().zip(&r.ref_commits).enumerate() {
                 ins_fref.execute(params![
@@ -308,7 +328,8 @@ pub fn write_conn(
                     i as i64,
                     name,
                     commit,
-                    r.history.tag_times.get(name)
+                    r.history.tag_times.get(name),
+                    r.history.tags_unread.contains(name)
                 ])?;
             }
         }
@@ -579,29 +600,30 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Whether `conn`'s graph carries the per-ref fork-rank inputs (R44;
-/// graphs built before them do not, and then a scoped caller gets no fork
-/// ranking at all).
-pub fn has_fork_refs(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fork_ref'")?
-        .exists([])
+/// What is to be said of a graph that was built with other rules than those
+/// of this program ([`crate::facts::RESOLVER_VERSION`]), or that does not say
+/// with which. `None` for one with the same rules.
+pub fn other_rules(conn: &Connection) -> Result<Option<String>> {
+    let mut st = conn.prepare("SELECT value FROM meta WHERE key = 'bf_resolver_version'")?;
+    let of = st.query_map([], |r| r.get::<_, String>(0))?.next();
+    let own = crate::facts::RESOLVER_VERSION;
+    let of = match of.transpose()? {
+        Some(v) if v == own => return Ok(None),
+        Some(v) => format!("with version {v} of the rules"),
+        None => "without a version of the rules".to_string(),
+    };
+    Ok(Some(format!(
+        "this graph was built {of}, and this program has version {own}; \
+         run `lanternfish-deps build` again"
+    )))
 }
 
-/// Whether `conn`'s graph carries the NuGet development-dependency tables
-/// (agent-tools §5.2; graphs built before them do not).
-pub fn has_nuget_dev(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.prepare_cached(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'published_if_not_dev'",
-    )?
-    .exists([])
-}
-
-/// Whether `conn`'s graph carries `published_form` (schema 3 or later).
-/// A schema-2 graph reads every publishable row as `unchecked` /
-/// `not_computed`.
-pub fn has_published_form(conn: &Connection) -> rusqlite::Result<bool> {
-    let v: String = conn
-        .prepare_cached("SELECT value FROM meta WHERE key = 'schema_version'")?
-        .query_row([], |r| r.get(0))?;
-    Ok(v != SCHEMA_VERSION_V2)
+/// [`open_read_only`], for what serves the graph: one that was built with
+/// other rules is refused ([`other_rules`]).
+pub fn open_current(path: &Path) -> Result<Connection> {
+    let conn = open_read_only(path)?;
+    if let Some(why) = other_rules(&conn)? {
+        anyhow::bail!("{}: {why}", path.display());
+    }
+    Ok(conn)
 }

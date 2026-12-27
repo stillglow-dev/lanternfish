@@ -25,6 +25,7 @@
 #
 # Logic and details: ops/release/image-sources.py.
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 case "${1:-}" in
   list|collect) exec python3 -I "$ROOT/ops/release/image-sources.py" "$@" ;;
