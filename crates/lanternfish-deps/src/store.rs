@@ -631,22 +631,6 @@ pub fn open_current(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Whether `conn`'s graph carries the per-ref fork-rank inputs (R44;
-/// graphs built before them do not, and then a scoped caller gets no fork
-/// ranking at all).
-pub fn has_fork_refs(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fork_ref'")?
-        .exists([])
-}
-
-/// Whether `conn`'s graph says which repos have the same clone URL.
-pub fn has_same_url(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.prepare_cached(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'repo_same_url'",
-    )?
-    .exists([])
-}
-
 /// Whether `conn`'s graph carries the NuGet development-dependency tables
 /// (agent-tools §5.2; graphs built before them do not).
 pub fn has_nuget_dev(conn: &Connection) -> rusqlite::Result<bool> {
