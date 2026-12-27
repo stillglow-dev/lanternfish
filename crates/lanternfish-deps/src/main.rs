@@ -196,7 +196,7 @@ enum Query {
     BuildFacts {
         /// Manifest repo id.
         repo: String,
-        /// Full ref name (default: the repo's only snapshot, else
+        /// Full ref name (default: the repo's only visible snapshot, else
         /// `refs/heads/main` / `master`).
         #[arg(long = "ref")]
         ref_name: Option<String>,
@@ -230,12 +230,17 @@ enum Query {
     },
 }
 
-/// The ref of a repo's only snapshot, else its `main` / `master` branch.
-fn default_snapshot_ref(conn: &rusqlite::Connection, repo: &str) -> Result<String> {
-    let refs: Vec<String> = conn
+/// The ref of a repo's only snapshot, else its `main` / `master` branch. Only
+/// the snapshots that `vis` sees count and are named.
+fn default_snapshot_ref(conn: &rusqlite::Connection, repo: &str, vis: &Visible) -> Result<String> {
+    let mut refs: Vec<String> = conn
         .prepare("SELECT ref_name FROM snapshot WHERE repo_id = ?1 ORDER BY ref_name")?
         .query_map([repo], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    refs.retain(|r| vis.sees_ref(repo, r));
+    if refs.is_empty() {
+        bail!("unknown repo {repo:?}");
+    }
     if let [one] = refs.as_slice() {
         return Ok(one.clone());
     }
@@ -542,7 +547,7 @@ fn run_query(db: PathBuf, common: Common, q: Query) -> Result<()> {
         } => {
             let ref_name = match ref_name {
                 Some(r) => r,
-                None => default_snapshot_ref(&conn, &repo)?,
+                None => default_snapshot_ref(&conn, &repo, &vis)?,
             };
             let ff = lanternfish_deps::facts::serve::FactFilters {
                 module,
