@@ -877,29 +877,37 @@ pub(crate) fn dependents_gaps(
     refs: &HashSet<(String, String)>,
     vis: &Visible,
 ) -> Result<Vec<Skipped>, ToolError> {
+    let repos = BTreeSet::from([repo.to_string()]);
+    let mut out = dependents_files(conn, &repos, refs, true, vis)?;
+    out.extend(older_graph(conn));
+    Ok(out)
+}
+
+/// The files for which the repositories that depend on one of `repos`, with
+/// `refs`, may not be all. With `include_nonprimary` those of tests, examples
+/// and the like count too.
+fn dependents_files(
+    conn: &Connection,
+    repos: &BTreeSet<String>,
+    refs: &HashSet<(String, String)>,
+    include_nonprimary: bool,
+    vis: &Visible,
+) -> Result<Vec<Skipped>, ToolError> {
     let own = indirect::Query {
         refs: Some(refs),
-        include_nonprimary: true,
+        include_nonprimary,
         ..Default::default()
     };
-    let f = Filters {
-        limit: usize::MAX,
-        include_nonprimary: true,
-        include_transitive: false,
-        include_internal: false,
-        scopes: Vec::new(),
-    };
-    let published = query::publishes(conn, repo, &f, vis)
-        .map_err(|_| crate::oplog::internal_at("deps.published", "deps_store"))?;
-    let others: Vec<indirect::Query<'_>> = ecosystems_of(&published.results)
+    let others: Vec<indirect::Query<'_>> = query::published_ecosystems(conn, repos, vis)
+        .map_err(|_| crate::oplog::internal_at("deps.published", "deps_store"))?
         .into_iter()
         .map(|e| indirect::Query {
             ecosystem: Some(e),
-            include_nonprimary: true,
+            include_nonprimary,
             ..Default::default()
         })
         .collect();
-    // Its own manifests say what it publishes, those of the others who uses
+    // Their own manifests say what they publish, those of the others who uses
     // it.
     let all: Vec<indirect::Query<'_>> = std::iter::once(own).chain(others.clone()).collect();
     let mut out: Vec<Skipped> = Vec::new();
@@ -907,7 +915,6 @@ pub(crate) fn dependents_gaps(
     out.extend(name_files(conn, &[own], None, vis)?);
     out.extend(computed_files(conn, &others, vis, None)?);
     out.extend(parent_files(conn, &others, vis, None)?);
-    out.extend(older_graph(conn));
     Ok(out)
 }
 
@@ -1747,9 +1754,28 @@ pub(crate) fn graph(
             let id = ctx.repo_name(&repo).to_string();
             let vis = visible(ctx);
             from_graph = true;
-            let out = db.with(|conn| {
-                query::impact(conn, &id, &follow, depth, &f, &vis).map_err(graph_err(&id))
+            let (out, files) = db.with(|conn| {
+                let out =
+                    query::impact(conn, &id, &follow, depth, &f, &vis).map_err(graph_err(&id))?;
+                if core.toolset().arm().is_frozen_deps() {
+                    return Ok((out, Vec::new()));
+                }
+                // Whose dependents were looked for: a file that hides one of
+                // these hides those behind it too.
+                let refs: HashSet<(String, String)> = match &vis {
+                    Visible::Refs(all) => all
+                        .iter()
+                        .filter(|(r, _)| out.followed.contains(r))
+                        .cloned()
+                        .collect(),
+                    _ => return Err(crate::oplog::internal_at("deps.visible", "invariant")),
+                };
+                let files =
+                    dependents_files(conn, &out.followed, &refs, f.include_nonprimary, &vis)?;
+                Ok((out, files))
             })?;
+            incomplete |= !files.is_empty();
+            skipped.extend(files);
             // The walk never follows an indirect row, whatever the graph
             // holds, so a call that asks for them is always told.
             if f.include_transitive && !core.toolset().arm().is_frozen_deps() {

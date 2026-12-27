@@ -1918,6 +1918,33 @@ pub fn publishes(
     })
 }
 
+/// The ecosystems of what `repos` publish, over the refs that `vis` sees.
+pub fn published_ecosystems(
+    conn: &Connection,
+    repos: &BTreeSet<String>,
+    vis: &Visible,
+) -> Result<BTreeSet<Ecosystem>> {
+    let mut st = conn.prepare(
+        "SELECT DISTINCT p.ecosystem, s.repo_id, s.ref_name
+           FROM publication p JOIN snapshot s ON s.id = p.snapshot_id
+          WHERE p.indexed = 1",
+    )?;
+    let mut out = BTreeSet::new();
+    for r in st.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })? {
+        let (eco, repo, ref_name) = r?;
+        if repos.contains(&repo) && vis.sees_ref(&repo, &ref_name) {
+            out.extend(eco.parse::<Ecosystem>());
+        }
+    }
+    Ok(out)
+}
+
 /// Repos, and whether some edge of each is a use for certain.
 type Users = BTreeMap<String, bool>;
 
@@ -2389,6 +2416,11 @@ pub struct ImpactResult {
     pub excluded_by_scope: Vec<ExcludedOut>,
     /// Size of `excluded_by_scope` before the limit cut it.
     pub excluded_total: usize,
+    /// The changed repo and those within reach whose own dependents were
+    /// looked for, whatever the limit cut. No part of the answer: it says
+    /// what the answer rests on.
+    #[serde(skip)]
+    pub followed: BTreeSet<String>,
 }
 
 /// A repo that only compares a package with an earlier release.
@@ -2823,6 +2855,8 @@ pub fn impact(
     baselines.dedup_by(|a, b| a.repo == b.repo);
     let total_baselines = baselines.len();
     baselines.truncate(f.limit);
+    let followed = seen.iter().filter(|(_, s)| s.depth < max_depth);
+    let followed = followed.map(|(r, _)| r.clone()).collect();
     let excluded_total = excluded_by_scope.len();
     excluded_by_scope.truncate(f.limit);
     let total = results.len();
@@ -2842,6 +2876,7 @@ pub fn impact(
         results,
         excluded_by_scope,
         excluded_total,
+        followed,
     })
 }
 

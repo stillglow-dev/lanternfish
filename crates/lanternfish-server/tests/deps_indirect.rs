@@ -2396,8 +2396,12 @@ fn a_direct_answer_says_which_manifests_were_not_read() {
             }
             assert_direct(&a, unread, if none { 0 } else { computed_files(repo) });
         }
-        let impact = answer(&core, "u", "lf_deps_impact", &json!({"repo": repo}));
-        assert_complete(&impact);
+        // Who depends on it rests on the same files as the number of those that do.
+        let [impact, publishes] = ["lf_deps_impact", "lf_deps_publishes"]
+            .map(|tool| answer(&core, "u", tool, &json!({"repo": repo})));
+        for k in ["complete", "skipped"] {
+            assert_eq!(impact["ok"][k], publishes["ok"][k], "{impact}");
+        }
     }
 }
 
