@@ -45,14 +45,15 @@ pub(crate) struct Need {
     /// Poetry: the URL, the repository or the path that it names.
     pub(crate) place: Option<String>,
     /// Poetry: the extras of the package that its marker names. Without any of them
-    /// it is not needed.
+    /// it is not needed. In order.
     pub(crate) of_extras: Vec<String>,
 }
 
 impl Need {
     /// Whether its marker leaves it to the extra `extra` of the package.
     fn is_of(&self, extra: &str) -> bool {
-        self.of_extras.is_empty() || self.of_extras.iter().any(|e| e == extra)
+        let at = self.of_extras.binary_search_by(|e| e.as_str().cmp(extra));
+        self.of_extras.is_empty() || at.is_ok()
     }
 
     /// Whether the entry `p` of its name can be the one.
@@ -561,8 +562,11 @@ impl<'p> Search<'p> {
         let names = extras.get(extra).into_iter().flatten();
         let of = names.filter_map(|name| by_name.get(name.as_str()));
         let of: BTreeSet<usize> = of.flatten().copied().collect();
+        let listed = of.len();
         let of = of.into_iter().map(|k| &p.deps[k]);
         all.extend(of.filter(|d| d.is_of(extra)));
+        // The others were looked at too.
+        self.spend(listed.saturating_sub(all.len()));
         all
     }
 
