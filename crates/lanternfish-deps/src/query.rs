@@ -2409,7 +2409,8 @@ pub fn impact(
     // then the strongest exposure and form (parallel rows of one scope, e.g.
     // Gradle `api` and `implementation` of one coordinate: the dependency is
     // published as the strongest of them, so the strongest is a witness),
-    // then coordinate, then cite.
+    // then coordinate, then cite, then the order of the graph: two modules can
+    // have a dependency on the same line.
     let witness_form = |e: &Edge| {
         let eco = e.coordinate.split(':').next().unwrap_or("");
         let (x, _) = crate::facts::exposure::exposure(eco, &e.scope, e.published.as_ref());
@@ -2427,6 +2428,7 @@ pub fn impact(
                 .then_with(|| witness_form(b).cmp(&witness_form(a)))
                 .then_with(|| a.coordinate.cmp(&b.coordinate))
                 .then_with(|| a.cite.cmp(&b.cite))
+                .then_with(|| a.dep_id.cmp(&b.dep_id))
         });
     }
     // Forward reachability from `repo`, to name cycles.
@@ -3614,12 +3616,17 @@ mod tests {
                 out.push(text(serde_json::to_string_pretty(&p)));
                 let d = dependents(conn, &lib, None, &f, &vis).unwrap();
                 out.push(text(serde_json::to_string_pretty(&d)));
+                let i = impact(conn, "h/a", &IMPACT_DEFAULT_SCOPES, 5, &f, &vis).unwrap();
+                out.push(text(serde_json::to_string_pretty(&i)));
             }
             let r = resolve(conn, &lib, &vis).unwrap();
             out.push(serde_json::to_string_pretty(&r).unwrap());
             out
         };
         let alone = told(&build(0, 0, false));
+        // The last `impact`, that of the highest limit.
+        let all = &alone[alone.len() - 2];
+        assert!(all.contains("h/c"), "{all}");
         for others in [1, 5, 50] {
             for each in [0, 1, 20] {
                 for same in [false, true] {
