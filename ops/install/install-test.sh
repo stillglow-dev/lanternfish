@@ -372,10 +372,18 @@ touch "$TMP/www/slow/lanternfish-$V-aarch64-unknown-linux-gnu.tar.gz.slow"
 # --- the HTTPS server ----------------------------------------------------------
 cat >"$TMP/srv.py" <<'EOF'
 import http.server, os, socketserver, ssl, sys, time
-root, cert, key, log = sys.argv[1:5]
+root, cert, key, log, limit = sys.argv[1:6]
+# As in ops/release/homebrew-check.sh: the loop that accepts connections waits
+# for no client. The handshake is made in the connection's own thread, and a
+# client that keeps the server waiting for LIMIT seconds is dropped.
 class H(http.server.SimpleHTTPRequestHandler):
+    timeout = float(limit)
     def __init__(self, *a, **k):
         super().__init__(*a, directory=root, **k)
+    def setup(self):
+        self.request.settimeout(self.timeout)
+        self.request.do_handshake()
+        super().setup()
     def log_message(self, fmt, *args):
         pass
     def do_GET(self):
@@ -400,14 +408,18 @@ class Server(http.server.ThreadingHTTPServer):
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
 s = Server(("127.0.0.1", 0), H)
-s.socket = ctx.wrap_socket(s.socket, server_side=True)
+s.socket = ctx.wrap_socket(s.socket, server_side=True, do_handshake_on_connect=False)
 print(s.server_address[1], flush=True)
 s.serve_forever()
 EOF
 SRVLOG="$TMP/srv.log"
 : >"$SRVLOG"
-python3 -I "$TMP/srv.py" "$TMP/www" "$TMP/ca/cert.pem" "$TMP/ca/key.pem" "$SRVLOG" >"$TMP/srv.port" 2>"$TMP/srv.err" &
-for _ in $(seq 1 100); do [ -s "$TMP/srv.port" ] && break; sleep 0.1; done
+python3 -I "$TMP/srv.py" "$TMP/www" "$TMP/ca/cert.pem" "$TMP/ca/key.pem" "$SRVLOG" 30 >"$TMP/srv.port" 2>"$TMP/srv.err" &
+SRV=$!
+for _ in $(seq 1 100); do
+  [ ! -s "$TMP/srv.port" ] && kill -0 "$SRV" 2>/dev/null || break # it has ended: nothing to wait for
+  sleep 0.1
+done
 PORT="$(cat "$TMP/srv.port")"
 [ -n "$PORT" ] || { echo "install-test.sh: the HTTPS server did not start" >&2; cat "$TMP/srv.err" >&2; exit 1; }
 BASE="https://127.0.0.1:$PORT"
@@ -2214,8 +2226,12 @@ suite_signals() {
       kill -TERM -- "-$n" 2>/dev/null || true
     fi
     wait "$n" && rc=0 || rc=$?
-    check "[$SH] TERM to the group, buildx's child outlives docker ($pl): the temporary name and its removal named" 143 "$rc" "$(cat "$TMP/int.out")" \
-      "may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
+    # (On macOS a stopped process can get a HUP of the system's as well when
+    # others of its group end, and a shell may take that one first.)
+    w=143 sg=TERM
+    [ "$pl:$(uname -s):$rc" != orphan:Darwin:129 ] || w=129 sg=HUP
+    check "[$SH] TERM to the group, buildx's child outlives docker ($pl): the temporary name and its removal named" "$w" "$rc" "$(cat "$TMP/int.out")" \
+      "interrupted ($sg): .* may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
     : >"$(E)/go"
     for _ in $(seq 1 600); do ls "$(E)/tags" | grep -q -- '-try\.' && break; sleep 0.1; done
     truth "[$SH] ... (and it did load: the message was true)" "$(ls "$(E)/tags" | grep -q -- '-try\.'; echo $?)"

@@ -6,6 +6,7 @@
 # Run: bash ops/quickstart/quickstart-test.sh (exit 0 when every check
 # passes). BASH=/bin/bash runs the script under another bash (macOS 3.2).
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 export LC_ALL=C
 HERE="$(cd "$(dirname "$0")" && pwd -P)"
 QS="$HERE/quickstart.sh"

@@ -57,6 +57,7 @@
 # or a refused setup. Not part of the gate (it needs Docker for --try and
 # containers); its Docker-free self-test is ops/install/clean-machine-test.sh.
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 export LC_ALL=C
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 STEPS="$ROOT/ops/install/clean-machine-steps.sh"
@@ -162,11 +163,19 @@ fi
   -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1) || die2 "openssl could not make a certificate"
 chmod 644 "$W/ca/key.pem"  # read by the server container's user; thrown away with W
 
-# server.py ROOT CERT KEY PORT PORTFILE: HTTPS on 127.0.0.1, files only.
+# server.py ROOT CERT KEY PORT PORTFILE LIMIT: HTTPS on 127.0.0.1, files only.
+# As in ops/release/homebrew-check.sh: the loop that accepts connections waits
+# for no client. The handshake is made in the connection's own thread, and a
+# client that keeps the server waiting for LIMIT seconds is dropped.
 cat >"$W/server.py" <<'EOF'
 import functools, http.server, socketserver, ssl, sys
-root, cert, key, port, portfile = sys.argv[1:6]
+root, cert, key, port, portfile, limit = sys.argv[1:7]
 class H(http.server.SimpleHTTPRequestHandler):
+    timeout = float(limit)
+    def setup(self):
+        self.request.settimeout(self.timeout)
+        self.request.do_handshake()
+        super().setup()
     def log_message(self, *a):
         pass
     def list_directory(self, path):
@@ -180,7 +189,7 @@ class Server(http.server.ThreadingHTTPServer):
 srv = Server(("127.0.0.1", int(port)), functools.partial(H, directory=root))
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
-srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True, do_handshake_on_connect=False)
 with open(portfile, "w") as f:
     f.write("%d\n" % srv.server_address[1])
 srv.serve_forever()
@@ -193,10 +202,13 @@ fill() { # PORT: install.sh for https://127.0.0.1:PORT/v<V>
 
 # --- host ----------------------------------------------------------------------
 if [[ "$MODE" == host ]]; then
-  python3 -I "$W/server.py" "$www" "$W/ca/cert.pem" "$W/ca/key.pem" 0 "$W/port" &
+  python3 -I "$W/server.py" "$www" "$W/ca/cert.pem" "$W/ca/key.pem" 0 "$W/port" 30 2>"$W/server.log" &
   SRV_PID=$!
-  for _ in $(seq 1 100); do [[ -s "$W/port" ]] && break; sleep 0.1; done
-  [[ -s "$W/port" ]] || die2 "the local HTTPS server did not start"
+  for _ in $(seq 1 100); do
+    [[ ! -s "$W/port" ]] && kill -0 "$SRV_PID" 2>/dev/null || break # it has ended: nothing to wait for
+    sleep 0.1
+  done
+  [[ -s "$W/port" ]] || { cat "$W/server.log" >&2; die2 "the local HTTPS server did not start"; }
   PORT="$(cat "$W/port")"
   fill "$PORT"
   upath=/usr/bin:/bin:/usr/sbin:/sbin
@@ -273,7 +285,7 @@ if [[ -n "$PRELOAD" ]]; then
   echo "clean-machine.sh: preloaded into the nested engine: $(echo $pre_ids)"
 fi
 dk run -d --name "$N-www" --network "container:$N-engine" -v "$www:/srv:ro" -v "$W/ca:/ca:ro" \
-  -v "$W/server.py:/server.py:ro" "$PY" python3 -I /server.py /srv /ca/cert.pem /ca/key.pem 8443 /tmp/port
+  -v "$W/server.py:/server.py:ro" "$PY" python3 -I /server.py /srv /ca/cert.pem /ca/key.pem 8443 /tmp/port 30
 fill 8443
 dk run -d --name "$N-box" --platform "$PLATFORM" --network "container:$N-engine" \
   -v "$N-home:/home/tester" -v "$N-run:/run/lfcm" "$IMG" sleep infinity

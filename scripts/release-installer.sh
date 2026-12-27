@@ -28,6 +28,7 @@
 # characters; FILE exists; a placeholder is left; or `sh -n` refuses the
 # result. Exit 2 for a bad argument, 1 for a refusal.
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 TPL="$ROOT/ops/install/install.sh.in"
 VERSION="" OUT="" AS="$ROOT/ops/release/allowed_signers" BINARIES="lfrg" BINARIES_SET=0 BASE=""

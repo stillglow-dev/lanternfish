@@ -35,6 +35,7 @@
 #     -n lanternfish-release -s MANIFEST.sig < MANIFEST
 #   (and -n lanternfish-installer -s install.sh.sig < install.sh)
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 unset SSH_AUTH_SOCK SSH_AGENT_PID
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 AS="$ROOT/ops/release/allowed_signers"

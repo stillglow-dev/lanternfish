@@ -41,6 +41,7 @@
 # du; with no buildx the classic builder keeps none apart from images).
 # Anything else fails, and so does a docker command that does not answer.
 set -u
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 [ "$#" = 3 ] || { echo "usage: clean-machine-steps.sh BASE VERSION TRY" >&2; exit 2; }
 base=$1 v=$2 try=$3
 [ "$(id -u)" != 0 ] || { echo "clean-machine-steps.sh: run as a user other than root" >&2; exit 2; }

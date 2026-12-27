@@ -60,6 +60,7 @@
 # Exit 2 for a bad argument, 1 for a refusal (or release-sign.sh's own
 # exit status).
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 unset SSH_AUTH_SOCK SSH_AGENT_PID
 export LC_ALL=C
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"

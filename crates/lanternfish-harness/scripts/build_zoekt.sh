@@ -7,6 +7,7 @@
 # Fetching uses hardened git: no hooks, no global/system config, and only the
 # https protocol allowed.
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 export LC_ALL=C
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 pin="$(tr -d '[:space:]' < "$here/../ZOEKT_PIN")"

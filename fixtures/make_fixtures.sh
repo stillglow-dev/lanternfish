@@ -11,6 +11,7 @@
 # written directly. Identity, dates and config are pinned, so every object id
 # is identical on every run and machine.
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 
 OUT="${1:-${LANTERNFISH_DATA:-$HOME/lanternfish-data}/fixtures}"
 if [[ -n "${LANTERNFISH_GIT:-}" ]]; then

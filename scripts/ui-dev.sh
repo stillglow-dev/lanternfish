@@ -17,6 +17,7 @@
 # http://localhost:<port> is redirected to it (R159) when 127.0.0.1 was
 # printed, and anything but a page GET there is refused.
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 umask 077
 
 SMOKE=0

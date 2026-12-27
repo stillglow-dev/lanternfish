@@ -30,6 +30,7 @@
 #   LF_MACOS_TESTS_LOGS  directory of the logs (default
 #                        $HOME/.cache/lanternfish-macos-tests)
 set -uo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 
 PARTS="crates daemon server scripts"
 
