@@ -434,6 +434,8 @@ impl Scanner<'_> {
         };
         // `withType<MavenPublication>().configureEach {`, `.matching { ... }.all {`.
         let mut endless = false;
+        // A call without its other bracket, to which the rest of the script can belong.
+        let mut unclosed = false;
         for n in 0..=MAX_CHAIN {
             let Some(next) = self
                 .tok(open + 1)
@@ -451,16 +453,18 @@ impl Scanner<'_> {
             found.now |= NOW.contains(&next.text.as_str()) && !odd;
             open += 2;
             for bracket in ['(', '{'] {
-                let close = self.m.get(open).copied().filter(|&c| c > open);
+                let close = self.m.get(open).copied();
+                let end = close.filter(|&c| c != super::NO_MATCH && c > open);
                 // `.find { it.name == 'x' }.with {`: the last block says the names.
-                let more = some && close.is_some_and(|c| p(c.saturating_add(1), '.'));
+                let more = some && end.is_some_and(|c| p(c + 1, '.'));
                 if p(open, bracket) && (bracket == '(' || filter || more) {
-                    open = close.map_or(open, |c| c.saturating_add(1));
+                    unclosed |= end.is_none();
+                    open = end.map_or(self.toks.len(), |c| c + 1);
                 }
             }
         }
         // What a function or a closure does that it is handed is not looked for.
-        let handed = self.hands_on(word, open);
+        let handed = unclosed || self.hands_on(word, open);
         if p(open, '{') {
             self.names_in(open, &mut found);
             let end = self.m.get(open).copied().unwrap_or(usize::MAX);
