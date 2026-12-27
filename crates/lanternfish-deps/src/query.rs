@@ -1663,7 +1663,7 @@ pub fn publishes(
     let mut st = conn.prepare(
         "SELECT p.ecosystem, p.name, p.version, p.confidence, m.manifest_path, s.ref_name, p.path, p.line
            FROM publication p JOIN module m ON m.id = p.module_id JOIN snapshot s ON s.id = p.snapshot_id
-          WHERE s.repo_id = ?1 AND p.indexed = 1",
+          WHERE s.repo_id = ?1 AND p.indexed = 1 ORDER BY p.id",
     )?;
     let mut results = st
         .query_map(params![repo], |r| {
@@ -1718,7 +1718,7 @@ pub fn publishes(
            FROM module m JOIN snapshot s ON s.id = m.snapshot_id
           WHERE s.repo_id = ?1 AND m.ecosystem <> 'git-submodule'
             AND NOT EXISTS (SELECT 1 FROM publication p WHERE p.module_id = m.id AND p.indexed = 1)
-          ORDER BY CASE m.role WHEN 'primary' THEN 0 ELSE 1 END, m.manifest_path",
+          ORDER BY CASE m.role WHEN 'primary' THEN 0 ELSE 1 END, m.manifest_path, m.id",
     )?;
     let mut non = st
         .query_map(params![repo], |r| {
@@ -1976,7 +1976,7 @@ pub fn resolve(conn: &Connection, coordinate: &Coordinate, vis: &Visible) -> Res
                 p.line, p.indexed, m.role, r.fork_cluster
            FROM publication p JOIN module m ON m.id = p.module_id JOIN snapshot s ON s.id = p.snapshot_id
            JOIN repo r ON r.repo_id = s.repo_id
-          WHERE p.ecosystem = ?1 AND p.name = ?2",
+          WHERE p.ecosystem = ?1 AND p.name = ?2 ORDER BY p.id",
     )?;
     type PubRow = (
         String,
@@ -3509,6 +3509,127 @@ mod tests {
         }
         // Verdicts are told at all, so the comparison is not an empty one.
         assert!(told > 8, "{told}");
+    }
+
+    /// Rows that are equal in all that they are sorted by come in the order of
+    /// the graph, whatever other repositories it holds.
+    #[test]
+    fn equal_rows_keep_their_order_in_graphs_of_any_size() {
+        const REFS: [&str; 4] = [
+            "refs/heads/main",
+            "refs/heads/dev",
+            "refs/heads/z",
+            "refs/tags/v1",
+        ];
+        // `h/a` publishes one package on four refs, with a copy of it in a
+        // folder. `h/b` depends on it on one line of two modules, each with a
+        // package of its own, and `h/c` on one of these. `others` more
+        // repositories publish `each` packages.
+        let build = |others: usize, each: usize, same: bool| {
+            let mut corpus = Corpus::default();
+            let mut add = |id: String, refs: &[&str], out: &dyn Fn(usize) -> ParseOutput| {
+                let commits = refs.iter().map(|r| format!("{id}-{r}"));
+                corpus.repos.push(RepoMeta {
+                    repo_id: id.clone(),
+                    clone_url: format!("https://{id}.git"),
+                    ref_commits: commits.collect(),
+                    ref_names: refs.iter().map(|r| r.to_string()).collect(),
+                    default_branch: refs[0].into(),
+                    history: Default::default(),
+                });
+                for (n, r) in refs.iter().enumerate() {
+                    corpus.snapshots.push(SnapshotResult {
+                        snapshot: SnapshotId {
+                            repo_id: id.clone(),
+                            ref_name: r.to_string(),
+                            commit: format!("{id}-{r}"),
+                        },
+                        files_read: BTreeMap::new(),
+                        bytes_read: 0,
+                        output: out(n),
+                        facts: Default::default(),
+                    });
+                }
+            };
+            add("h/a".into(), &REFS, &|n| {
+                let mut r = Repo::new("h/a");
+                let m = r.module(Ecosystem::Npm, "package.json", ModuleRole::Primary);
+                r.publish(m, "npm:lib", Some(&format!("1.0.{n}")));
+                let v = r.module(Ecosystem::Npm, "v/package.json", ModuleRole::Vendored);
+                r.publish(v, "npm:lib", Some("1.0.0"));
+                r.module(Ecosystem::Npm, "w/package.json", ModuleRole::Primary);
+                r.out
+            });
+            add("h/b".into(), &REFS[..1], &|_| {
+                let mut r = Repo::new("h/b");
+                for (file, name) in [("x/package.json", "npm:x"), ("y/package.json", "npm:y")] {
+                    let m = r.module(Ecosystem::Npm, file, ModuleRole::Primary);
+                    r.publish(m, name, Some("1.0.0"));
+                    r.depend(m, "npm:lib", "^1", Scope::Compile, DepSource::Declared);
+                    let of = r.out.dependencies.last_mut().unwrap();
+                    of.provenance = prov("both.json", 7);
+                }
+                r.out
+            });
+            add("h/c".into(), &REFS[..1], &|_| {
+                let mut r = Repo::new("h/c");
+                let m = r.module(Ecosystem::Npm, "package.json", ModuleRole::Primary);
+                r.depend(m, "npm:y", "^1", Scope::Compile, DepSource::Declared);
+                r.out
+            });
+            for n in 0..others {
+                add(format!("h/o{n:03}"), &REFS[..1], &|_| {
+                    let mut r = Repo::new("h/o");
+                    let m = r.module(Ecosystem::Npm, "package.json", ModuleRole::Primary);
+                    for k in 0..each {
+                        let own = format!("npm:o{n}-{k}");
+                        r.publish(m, if same { "npm:lib" } else { &own }, Some("1.0.0"));
+                    }
+                    r.depend(m, "npm:x", "^1", Scope::Compile, DepSource::Declared);
+                    r.out
+                });
+            }
+            let resolved = resolve::resolve(&mut corpus);
+            let mut conn = Connection::open_in_memory().unwrap();
+            store::write_conn(&mut conn, &corpus, &resolved, &[]).unwrap();
+            conn
+        };
+        let mut refs: HashSet<(String, String)> = REFS
+            .iter()
+            .map(|r| ("h/a".to_string(), r.to_string()))
+            .collect();
+        refs.extend(["h/b", "h/c"].map(|id| (id.to_string(), REFS[0].to_string())));
+        let vis = Visible::Refs(refs);
+        let told = |conn: &Connection| {
+            let lib = parse_coordinate("npm:lib").unwrap();
+            let mut out = Vec::new();
+            for limit in [1, 3, 100] {
+                let f = Filters {
+                    limit,
+                    include_nonprimary: true,
+                    ..Filters::default()
+                };
+                let text = |v: serde_json::Result<String>| v.unwrap();
+                let p = publishes(conn, "h/a", &f, &vis).unwrap();
+                out.push(text(serde_json::to_string_pretty(&p)));
+                let d = dependents(conn, &lib, None, &f, &vis).unwrap();
+                out.push(text(serde_json::to_string_pretty(&d)));
+            }
+            let r = resolve(conn, &lib, &vis).unwrap();
+            out.push(serde_json::to_string_pretty(&r).unwrap());
+            out
+        };
+        let alone = told(&build(0, 0, false));
+        for others in [1, 5, 50] {
+            for each in [0, 1, 20] {
+                for same in [false, true] {
+                    let got = told(&build(others, each, same));
+                    for (n, (x, y)) in got.iter().zip(&alone).enumerate() {
+                        assert_eq!(x, y, "answer {n}, {others} others with {each}, {same}");
+                    }
+                }
+            }
+        }
     }
 
     fn only(repos: &[&str]) -> Visible {
