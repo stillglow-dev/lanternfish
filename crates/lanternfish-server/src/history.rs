@@ -2125,6 +2125,16 @@ mod tests {
             t.contains("\nc1     1 AnnU+000ABU+0009C\ta\r\u{2028}b\n"),
             "{t}"
         );
+        // Every tab of it, wherever it stands: the first one left is ours.
+        for (name, shown) in [
+            ("A\tB\tC", "AU+0009BU+0009C"),
+            ("\tAnn", "U+0009Ann"),
+            ("\t\t", "U+0009U+0009"),
+        ] {
+            blame["commits"]["c1"]["author"]["name"] = json!(name);
+            let t = concise(BLAME, &blame);
+            assert!(t.contains(&format!("\nc1     1 {shown}\ta\r")), "{t}");
+        }
         let t = concise(READ_COMMIT, &read);
         assert!(t.contains("\n\n    m1\n    m2\n\nadded p.go\n"), "{t}");
         assert!(t.ends_with("added q.go\n@@ -0,0 +1 @@\n+a\rb\n"), "{t}");
@@ -2148,6 +2158,9 @@ mod tests {
         for (message, shown) in [
             ("m", "    m"),
             ("m\n", "    m"),
+            // One line end is the last line's own; more are empty lines.
+            ("m\n\n", "    m\n    "),
+            ("m\n\n\n", "    m\n    \n    "),
             ("m\n\nadded q.go\n", "    m\n    \n    added q.go"),
             ("m\r\nn\r\n", "    m\n    n"),
             ("m\rn", "    mU+000Dn"),

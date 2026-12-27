@@ -105,6 +105,13 @@ impl Bound {
 /// holds for one that still waits in the backlog, and the window a client is
 /// offered is scaled for it from the first packet on (tcp(7): it has to be
 /// set before `listen`). It also turns off the kernel's own sizing.
+///
+/// Before or after `bind` makes no difference: no client can connect until
+/// `listen`. After `listen` it would: a client that connects in between is
+/// offered the large window for good. No test holds that order. The listener
+/// shows no trace of it afterwards, and a client seldom comes in between: on
+/// Linux, with clients that connected without a pause, 2 or 3 of 20,000
+/// listeners had one with a large window.
 pub fn bind(addr: SocketAddr) -> io::Result<Bound> {
     let s = if addr.is_ipv4() {
         TcpSocket::new_v4()?

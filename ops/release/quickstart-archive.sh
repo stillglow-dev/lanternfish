@@ -64,7 +64,7 @@ if [[ "$STAGE_ONLY" == 1 ]]; then
   exit 0
 fi
 
-tar --version 2>/dev/null | head -1 | grep -q '^tar (GNU tar) ' ||
+tar --version 2>/dev/null | sed -n 1p | grep '^tar (GNU tar) ' >/dev/null ||
   die "needs GNU tar (it runs in the pinned builder, build-inner.sh): other tars write other bytes"
 S="$(mktemp -d)"
 trap 'rm -rf "$S"' EXIT

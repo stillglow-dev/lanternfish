@@ -306,7 +306,7 @@ dcp() {
 PORT=8765 REPOS="$WORK"
 
 record "compose: $(docker compose version --short 2>/dev/null)"
-if docker compose run --help 2>/dev/null | grep -q -- '--pull'; then
+if docker compose run --help 2>/dev/null | grep -e '--pull' >/dev/null; then
   record "compose run --pull: accepted (in run --help)"
 else
   record "compose run --pull: not offered; quickstart.sh relies on pull_policy: never"
@@ -343,8 +343,8 @@ print("sha256/" + hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest())' "$
 }
 # Whether this host has the IPv6 loopback ::1.
 host_has_v6() {
-  if command -v ip >/dev/null 2>&1; then ip -6 addr show dev lo 2>/dev/null | grep -q 'inet6 ::1/128'
-  else ifconfig lo0 2>/dev/null | grep -q 'inet6 ::1 '; fi
+  if command -v ip >/dev/null 2>&1; then ip -6 addr show dev lo 2>/dev/null | grep 'inet6 ::1/128' >/dev/null
+  else ifconfig lo0 2>/dev/null | grep 'inet6 ::1 ' >/dev/null; fi
 }
 
 # ---------------------------------------------------------------- --team
@@ -377,7 +377,7 @@ team_smoke() {
     cat "$WORK/t0.out"; fail "the solo up over an unreachable URL went on"
   fi
   local SOLOPIN SOLOOPS
-  SOLOPIN="$(sed -n 's/.*; certificate: new \(sha256\/[0-9a-f]\{64\}\)$/\1/p' "$WORK/t0.out" | head -1)"
+  SOLOPIN="$(sed -n 's/.*; certificate: new \(sha256\/[0-9a-f]\{64\}\)$/\1/p' "$WORK/t0.out" | sed -n 1p)"
   [[ -n "$SOLOPIN" ]] || { cat "$WORK/t0.out"; fail "the solo up made no certificate"; }
   SOLOOPS="$(docker run --rm "${RUNL[@]}" --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
     -v "${P}_conf:/c:ro" --entrypoint /bin/cat "$IMAGE" /c/secrets/ops.token)"
@@ -476,7 +476,7 @@ assert [(x["HostIp"], x["HostPort"]) for x in b] == [("127.0.0.1", sys.argv[2])]
 
   step "T5: revoke drops a live UI session and lfrg"
   local csrf st
-  csrf="$(curl -sk -c "$WORK/jar" "$URL/login" | sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -n 1)"
+  csrf="$(curl -sk -c "$WORK/jar" "$URL/login" | sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | sed -n 1p)"
   [[ -n "$csrf" ]] || fail "no CSRF field on /login"
   st="$(printf '%s' "$TOKEN" | curl -sk -o /dev/null -w '%{http_code}' -b "$WORK/jar" -c "$WORK/jar" \
     -H "Origin: $URL" -H 'Sec-Fetch-Site: same-origin' \
@@ -566,7 +566,7 @@ step "quickstart.sh up --repos (port $PORT)"
 T0=$SECONDS
 "${QS[@]}" up --repos "$REPOS" --port "$PORT" | tee "$WORK/up.out"
 record "time from up to the first listening on the fixtures: $((SECONDS - T0)) s (includes scan, init, check-config)"
-token_of() { sed -n 's/^            \([A-Za-z0-9_-]\{43\}\)$/\1/p' "$1" | head -1; }
+token_of() { sed -n 's/^            \([A-Za-z0-9_-]\{43\}\)$/\1/p' "$1" | sed -n 1p; }
 TOKEN="$(token_of "$WORK/up.out")"
 [[ -n "$TOKEN" ]] || fail "no token in up's output (attached stdout with log driver none: F18)"
 record "token printed through run --rm with logging driver none: yes (F18)"
@@ -606,7 +606,7 @@ mcp() { # TOKEN JSON -> the response body
       -H 'Accept: application/json, text/event-stream' -d "$2"
 }
 mcp "$TOKEN" '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' |
-  grep -q '"serverInfo"' || fail "MCP initialize"
+  grep '"serverInfo"' >/dev/null || fail "MCP initialize"
 CALL="$(mcp "$TOKEN" '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_code","arguments":{"query":"HttpClient","k":50}}}')"
 python3 -I -c '
 import json, sys
@@ -679,7 +679,7 @@ every_repo_answers() { # TOKEN
   done
   fail "search: HttpClient -> '$a', CRLF_MARKER -> '$e'"
 }
-csrf_of() { sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -n 1; }
+csrf_of() { sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | sed -n 1p; }
 sign_in() { # TOKEN JAR -> 0 when signed in
   local csrf st
   csrf="$(curl -ks -c "$2" "$URL/login" | csrf_of)"
@@ -745,7 +745,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
   OPEN_PID=$!
   LINK=""
   for _ in $(seq 1 60); do
-    LINK="$(sed -n 's#^  \(http://lf-[a-z2-7]*\.localhost:[0-9]*/\.lfrg/start?code=[A-Za-z0-9_-]*\)$#\1#p' "$WORK/open.err" | head -1)"
+    LINK="$(sed -n 's#^  \(http://lf-[a-z2-7]*\.localhost:[0-9]*/\.lfrg/start?code=[A-Za-z0-9_-]*\)$#\1#p' "$WORK/open.err" | sed -n 1p)"
     [[ -z "$LINK" ]] || break
     kill -0 "$OPEN_PID" 2>/dev/null || fail "lfrg open ended: $(cat "$WORK/open.err")"
     sleep 1
@@ -1063,7 +1063,7 @@ refused_up() { # OUT ARGS...: up must refuse an index that serves nothing
   cat "$out"
   grep -q 'no configured repository could be fetched' "$out" || fail "up $*: the cause is not printed"
   grep -qF "$BAD" "$out" || fail "up $*: the failed URL is not named"
-  grep -A1 -F "$BAD" "$out" | grep -q 'fetch failed:' || fail "up $*: the reason is not the failed fetch"
+  grep -A1 -F "$BAD" "$out" | grep 'fetch failed:' >/dev/null || fail "up $*: the reason is not the failed fetch"
   ! grep -q 'LF_WAIT_S' "$out" || fail "up $*: the size of the repositories was blamed"
   ! grep -q '^ready: ' "$out" || fail "up $*: said ready"
   [[ -z "$(token_of "$out")" ]] || fail "up $*: a token was printed over nothing served"
@@ -1098,7 +1098,7 @@ every_repo_answers "$T4"
 "${QS[@]}" start >"$WORK/fa4b.out" 2>&1 || { cat "$WORK/fa4b.out"; fail "start after a partial up did not go on"; }
 cat "$WORK/fa4b.out"
 grep -q 'NOT INDEXED: 2 of 7' "$WORK/fa4b.out" || fail "start: the missing ones are not counted"
-grep -A1 -F "$BAD" "$WORK/fa4b.out" | grep -q 'fetch failed:' || fail "start: the reason for the unreachable URL is not its fetch error"
+grep -A1 -F "$BAD" "$WORK/fa4b.out" | grep 'fetch failed:' >/dev/null || fail "start: the reason for the unreachable URL is not its fetch error"
 # A first start with only the unreachable URL.
 "${QS[@]}" destroy --yes >/dev/null
 T2=$SECONDS
