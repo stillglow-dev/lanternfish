@@ -663,6 +663,11 @@ fn a_property_of_one_project_is_none_of_the_others() {
             "subprojects { ext.v = z ? '2' : '1' }\n@",
             "a=2 | 1 a/x=2 | 1 b=2 | 1",
         ),
+        // It is read between the two.
+        (
+            "subprojects { ext.v = '1' }\nsubprojects { @ }\nsubprojects { ext.v = '2' }",
+            "a=1 | 2 a/x=1 | 2 b=1 | 2",
+        ),
         // A variable of the script comes before all of them.
         (
             "def v = '1'\nproject(':a') { ext.v = '2' }\n@",
@@ -1273,6 +1278,27 @@ fn what_decides_is_told_from_what_looks_like_it() {
     );
 }
 
+/// More conditions around one another than are followed.
+#[test]
+fn more_conditions_than_are_followed_are_told() {
+    let root = |n: usize| {
+        let open: String = (0..n).map(|i| format!("if (name != 'x{i}') {{ ")).collect();
+        let dep = "dependencies { api 'g:c:1' }";
+        format!("subprojects {{ {open}{dep}{} }}\n", " }".repeat(n))
+    };
+    for (n, want) in [(60, "a/build.gradle"), (70, "a/build.gradle?")] {
+        let root = root(n);
+        let files = [
+            ("settings.gradle", "include 'a'\n"),
+            ("build.gradle", root.as_str()),
+            ("a/build.gradle", ""),
+        ];
+        assert_eq!(rows_of_c(&files), [want], "{n}");
+        let told = format!("{:?}", run(&files).diagnostics);
+        assert_eq!(told.contains("than are followed"), n > 64, "{told}");
+    }
+}
+
 /// A loop in a loop over projects.
 #[test]
 fn a_condition_on_the_outer_loop_counts_in_the_inner_one() {
@@ -1482,10 +1508,7 @@ fn a_condition_on_a_project_in_a_variable_of_a_loop_counts() {
         ("def s = p != null\n if (!(s)) return\n p.@D@", "a b"),
         ("if (p != null && p.name == 'a') return\n p.@D@", "b"),
         ("if (p == null || p.name == 'a') return\n p.@D@", "b"),
-        (
-            "if (p != null && z || p.name == 'a') return\n p.@D@",
-            "b?",
-        ),
+        ("if (p != null && z || p.name == 'a') return\n p.@D@", "b?"),
         (
             "if (p.name.length() > 1) return\n project(':c-bom').@D@",
             "c-bom?",
@@ -1499,6 +1522,10 @@ fn a_condition_on_a_project_in_a_variable_of_a_loop_counts() {
     check(
         false,
         &[
+            (
+                "['a', 'c-bom'].each { n -> def p = project(\":$n\")\n if (p.name.endsWith('m')) return\n p.@D@ }",
+                "a",
+            ),
             // The body of a `do` is run first.
             (
                 "subprojects { p -> do { p.@D@ } while (p.name == 'a') }",

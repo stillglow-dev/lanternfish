@@ -735,10 +735,7 @@ impl Reader<'_> {
         let of = |at: Option<usize>, there: bool| {
             let at = at?;
             let rest = toks.get(at + 2..).filter(|rest| !rest.is_empty())?;
-            // `a && b || c` is another thing.
-            let other = if there { '|' } else { '&' };
-            let alone = !rest.iter().any(|t| t.is_p(other));
-            (alone && self.asked_if_there(&toks[..at]) == Some(there)).then_some(rest)
+            (self.asked_if_there(&toks[..at]) == Some(there)).then_some(rest)
         };
         of(sign('&'), true)
             .or_else(|| of(sign('|'), false))
