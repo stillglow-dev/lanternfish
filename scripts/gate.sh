@@ -900,13 +900,17 @@ ended() {
 stop_watch() {
   local sleeper n=0
   [ -n "$1" ] || return 0
-  kill -STOP "$1" 2>/dev/null
-  until case "$(ps -o stat= -p "$1" 2>/dev/null)" in "" | [TZX]*) ;; *) false ;; esac; do sleep 0.05; done
+  while kill -STOP "$1" 2>/dev/null; do # again: a CONT from elsewhere may come between
+    case "$(ps -o stat= -p "$1" 2>/dev/null)" in "" | [TZX]*) break ;; esac
+    sleep 0.05
+  done
   sleeper="$(pgrep -P "$1" 2>/dev/null)"
-  kill -KILL "$1" 2>/dev/null
-  ended "$1"
+  # The sleep first: while its parent stands still, nobody waits for it, and its
+  # id is given to no other process.
   # shellcheck disable=SC2086
   [ -z "$sleeper" ] || kill -KILL $sleeper 2>/dev/null
+  kill -KILL "$1" 2>/dev/null
+  ended "$1"
   # It is not the gate's child: where nobody waits for it, it stays in the table
   # of processes, dead. That is no reason to wait. One that has its KILL and still
   # runs has not had its turn on a busy machine: ten seconds at most.
