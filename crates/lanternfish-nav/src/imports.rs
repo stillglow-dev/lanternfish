@@ -31,20 +31,80 @@
 //! | JS/TS `import "m"` | `m` | none | [`Local::Unbound`] |
 //! | JS/TS `export … from "m"` | `m` | none | [`Local::Unbound`] |
 //! | Python `from __future__ import a` | `__future__` | `a` | `a` |
+//! | Rust `use a::b::C;` | `a::b` | `C` | `C` |
+//! | Rust `use a::b as c;` | `a` | `b` | `c` |
+//! | Rust `use a;`, `extern crate a;` | `a` | none | `a` |
+//! | Rust `use a::b::*;` | `a::b` | none | [`Local::Wildcard`] |
+//! | Rust `use a::B as _;` | `a` | `B` | [`Local::Unbound`] |
+//! | Rust `use a::b::{C, D as E};` | `a::b` twice | `C`, `D` | `C`, `E` |
+//! | Rust `use a::b::{self};` | `a` | `b` | `b` |
+//! | Rust `use a::{b::C, d::*};` | `a::b`, `a::d` | `C`, none | `C`, [`Local::Wildcard`] |
+//! | C, C++ `#include "a/b.h"`, `#include <a/b.h>` | `a/b.h` | none | [`Local::Unbound`] |
 //!
 //! A module range excludes the quotes of a string. The Go package name of
 //! an import without an alias is not in the file, so its local name is
 //! [`Local::Implicit`]: a reader derives it from the path or the package.
 //!
-//! Not complete, so never a ground for "this file does not import it":
-//! a file with parse errors or an import statement of a form that is not
-//! read, more than [`MAX_IMPORTS`] imports, a grammar
-//! without import extraction (Rust, C, C++), a JavaScript or TypeScript
-//! file that uses `require`, `import(` or `importScripts`, and a Python
-//! file that uses `__import__` or `import_module`, whose modules are not
-//! listed here. A name that is not written plainly (an escape in a
-//! string, a space or a comment inside a dotted name) is a form that is
-//! not read: its bytes would not be the module's name.
+//! # Rust
+//!
+//! One import per name a use tree binds: the member is the last name of
+//! its path and the module is the path before it; a path of one name is
+//! the module, with no member. `self` in a group is the group's own path.
+//! `pub use`, a `use` in a function or a module body and `extern crate`
+//! are imports of the file like any other; `mod x;` is not one. `crate`,
+//! `self` and `super` are kept as written: nothing is resolved. A leading
+//! `::` is not part of the module.
+//!
+//! A group spells a module in pieces (`a::{b::C, d::*}` spells `a::d`
+//! as `a::` and `d`), and a range is one run of bytes. So the range of
+//! a Rust module starts where the declaration's use tree starts and ends
+//! where the module's last name ends: it holds the group's earlier items
+//! between the pieces, and blanks and comments wherever the file has
+//! them. [`rust_path`] gives the path such a range spells, and is the
+//! only way to read one. A table is `Complete` only if `rust_path` gave,
+//! for every module, the path the syntax tree has. The ranges of one
+//! group overlap, so together they are at most
+//! [`MAX_RUST_MODULE_BYTES`].
+//!
+//! What a macro expands to is not read. The table is
+//! [`ImportStatus::Dynamic`] when the file has a macro definition or a
+//! macro call with a `use` or `extern` token in it, a call of `include!`,
+//! or a macro call where items go (in the file or in a module body, as
+//! `cfg_if! { .. }` or `imports!();`). A macro call in a function body
+//! with no such token is taken not to import, and attribute macros and
+//! derives are taken not to: a `use` that only such a macro writes is
+//! not seen. A path used in full (`a::b::c()`) needs no `use` and is not
+//! an import.
+//!
+//! # C and C++
+//!
+//! The module is the path between the quotes or the angle brackets, as
+//! written; the two forms are not told apart. An include under `#if` or
+//! in a function body is listed like any other. A `using` declaration or
+//! directive loads nothing: it names what an include already declared.
+//!
+//! The table is [`ImportStatus::Dynamic`] when the file has an include
+//! whose argument is not a path (`#include MACRO`), `#import` or
+//! `#include_next`, or a line that starts as a C++ module declaration
+//! does (`import a.b;`, `import <a>;`, `export import :p;`, `module a;`:
+//! C++ modules are not read, and a header may be parsed as C). The parser does not see every spelling of
+//! a directive the language allows (the name over two lines, a comment
+//! after the `#`, `%:` and `??=`), so the content is also scanned for
+//! them: an include directive outside a comment or a string that the
+//! tree does not have as an include it read makes the table `Dynamic`.
+//! A path with a line break in it, or in a string with a prefix, is not
+//! read.
+//!
+//! # Not complete
+//!
+//! Never a ground for "this file does not import it": a file with parse
+//! errors or an import statement of a form that is not read, more than
+//! [`MAX_IMPORTS`] imports, a JavaScript or TypeScript file that uses
+//! `require`, `import(` or `importScripts`, a Python file that uses
+//! `__import__` or `import_module`, whose modules are not listed here,
+//! and the Rust and C cases above. A name that is not written plainly
+//! (an escape in a string, a space or a comment inside a dotted name) is
+//! a form that is not read: its bytes would not be the module's name.
 
 use tree_sitter::Node;
 
@@ -53,6 +113,12 @@ use crate::lang::Grammar;
 /// Most imports of one file; a file with more has no table
 /// ([`ImportStatus::TooMany`]), never a cut one.
 pub const MAX_IMPORTS: usize = 4096;
+
+/// Most bytes the module ranges of one Rust file cover together. The
+/// ranges of a group overlap, so reading them all back costs this, not
+/// the file's length; a file over it has no table
+/// ([`ImportStatus::Unreadable`]).
+pub const MAX_RUST_MODULE_BYTES: usize = 1 << 20;
 
 /// A byte range of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -105,7 +171,8 @@ pub struct Import {
 pub enum ImportStatus {
     /// Every import statement of the file is listed.
     Complete,
-    /// The grammar has no import extraction.
+    /// The grammar has no import extraction. Every grammar has one now;
+    /// the status stays for the record's encoding.
     Unsupported,
     /// The file did not parse, parsed with errors, or has an import
     /// statement of a form that is not read.
@@ -113,7 +180,8 @@ pub enum ImportStatus {
     /// More than [`MAX_IMPORTS`] imports.
     TooMany,
     /// The file also loads modules in a way that is not listed
-    /// (`require(`, `import(`).
+    /// (`require(`, `import(`, a Rust macro that can import, a C include
+    /// that is not a path, a C++ module).
     Dynamic,
 }
 
@@ -147,9 +215,9 @@ pub(crate) fn collect(
         Grammar::Java => Family::Java,
         Grammar::Python => Family::Python,
         Grammar::JavaScript | Grammar::TypeScript | Grammar::Tsx => Family::Js,
-        Grammar::Rust | Grammar::C | Grammar::Cpp => {
-            return ImportTable::unknown(ImportStatus::Unsupported);
-        }
+        Grammar::Rust => Family::Rust,
+        Grammar::C => Family::C,
+        Grammar::Cpp => Family::Cpp,
     };
     if has_errors {
         return ImportTable::unknown(ImportStatus::Unreadable);
@@ -158,6 +226,11 @@ pub(crate) fn collect(
         content,
         items: Vec::new(),
         dynamic: false,
+        rust_bytes: 0,
+        directives: match family {
+            Family::C | Family::Cpp => Directives::scan(content),
+            _ => Directives::default(),
+        },
     };
     // Iterative pre-order walk: nesting depth cannot overflow our stack.
     // An import statement is read and not descended into.
@@ -189,7 +262,7 @@ pub(crate) fn collect(
         return ImportTable::unknown(ImportStatus::Unreadable);
     }
     ImportTable {
-        status: if out.dynamic {
+        status: if out.dynamic || out.directives.any_unseen() {
             ImportStatus::Dynamic
         } else {
             ImportStatus::Complete
@@ -207,6 +280,10 @@ struct Out<'a> {
     content: &'a [u8],
     items: Vec<Import>,
     dynamic: bool,
+    /// Rust: the bytes the module ranges cover so far.
+    rust_bytes: usize,
+    /// C and C++: the include directives a scan of the content found.
+    directives: Directives,
 }
 
 impl Out<'_> {
@@ -321,6 +398,9 @@ enum Family {
     Java,
     Python,
     Js,
+    Rust,
+    C,
+    Cpp,
 }
 
 impl Family {
@@ -384,6 +464,34 @@ impl Family {
                 {
                     out.dynamic = true;
                 }
+                return Ok(false);
+            }
+            (Family::Rust, "use_declaration") => rust_use(node, out),
+            (Family::Rust, "extern_crate_declaration") => rust_extern_crate(node, out),
+            (Family::Rust, "macro_invocation" | "macro_definition") => {
+                // Not descended into: its tokens are looked at here.
+                out.dynamic |= rust_macro_can_import(node, out.content);
+                Ok(())
+            }
+            (Family::Rust, "source_file" | "declaration_list") => {
+                out.dynamic |= rust_has_item_macro(node);
+                return Ok(false);
+            }
+            (Family::C | Family::Cpp, "preproc_include") => c_include(node, out),
+            (
+                Family::C | Family::Cpp,
+                "comment" | "string_literal" | "raw_string_literal" | "char_literal"
+                | "system_lib_string",
+            ) => {
+                // A directive spelled in here is text.
+                out.directives.seen_in(node.start_byte(), node.end_byte());
+                return Ok(false);
+            }
+            (Family::C | Family::Cpp, "identifier" | "type_identifier") => {
+                // `import a.b;`, `import <a>;`, `module a;`: modules are
+                // not read, and the tree has them as plain names. A
+                // header of C++ may be parsed as C.
+                out.dynamic |= c_module_line(out.content, node.start_byte(), node.end_byte());
                 return Ok(false);
             }
             _ => return Ok(false),
@@ -579,4 +687,524 @@ fn js_import(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
         out.push(module.ok_or(Unread)?, None, Local::Unbound);
     }
     Ok(())
+}
+
+// ---- Rust ----
+
+/// One name of a path: its range.
+#[derive(Clone, Copy)]
+struct Seg {
+    start: usize,
+    end: usize,
+}
+
+/// Append the names of the path `node` to `segs`, in order. A path is
+/// names joined by `::`; `rooted` allows a leading `::`.
+fn rust_path_segs(mut node: Node<'_>, rooted: bool, segs: &mut Vec<Seg>) -> Result<(), Unread> {
+    let base = segs.len();
+    loop {
+        match node.kind() {
+            "identifier" | "crate" | "self" | "super" => {
+                segs.push(Seg {
+                    start: node.start_byte(),
+                    end: node.end_byte(),
+                });
+                break;
+            }
+            "scoped_identifier" => {
+                let name = node.child_by_field_name("name").ok_or(Unread)?;
+                if !matches!(name.kind(), "identifier" | "super") {
+                    return Err(Unread);
+                }
+                segs.push(Seg {
+                    start: name.start_byte(),
+                    end: name.end_byte(),
+                });
+                match node.child_by_field_name("path") {
+                    Some(path) => node = path,
+                    // `::a`.
+                    None if rooted => break,
+                    None => return Err(Unread),
+                }
+            }
+            // A metavariable, a type in brackets, generic arguments.
+            _ => return Err(Unread),
+        }
+    }
+    segs[base..].reverse();
+    Ok(())
+}
+
+/// The named children of `node` that are not comments.
+fn rust_children<'t>(node: Node<'t>) -> Vec<(Option<&'t str>, Node<'t>)> {
+    let mut v = named_children(node);
+    v.retain(|(_, n)| !matches!(n.kind(), "line_comment" | "block_comment"));
+    v
+}
+
+fn rust_use(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
+    let root = node.child_by_field_name("argument").ok_or(Unread)?;
+    let root_start = root.start_byte();
+    // The names of the path down to the tree at hand, and the trees still
+    // to read, each with how many of those names are its group's. No
+    // recursion: a group nests as deep as the file likes.
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut todo: Vec<(Node<'_>, Option<usize>)> = vec![(root, None)];
+    let mut expect = Vec::new();
+    let mut got = Vec::new();
+    while let Some((tree, group)) = todo.pop() {
+        segs.truncate(group.unwrap_or(0));
+        let rooted = group.is_none();
+        // What the tree binds, once `segs` is its whole path.
+        let (alias, local) = match tree.kind() {
+            "use_list" | "scoped_use_list" => {
+                let list = if tree.kind() == "use_list" {
+                    tree
+                } else {
+                    let mut list = None;
+                    for (field, child) in rust_children(tree) {
+                        match field {
+                            Some("path") => rust_path_segs(child, rooted, &mut segs)?,
+                            Some("list") if child.kind() == "use_list" => list = Some(child),
+                            _ => return Err(Unread),
+                        }
+                    }
+                    list.ok_or(Unread)?
+                };
+                let items = rust_children(list);
+                if items.is_empty() {
+                    // `use a::{};` binds nothing.
+                    if let Some(last) = segs.last() {
+                        let module = span(root_start, last.end)?;
+                        rust_push(
+                            out,
+                            &segs,
+                            module,
+                            None,
+                            Local::Unbound,
+                            &mut expect,
+                            &mut got,
+                        )?;
+                    }
+                }
+                let base = segs.len();
+                todo.extend(items.into_iter().rev().map(|(_, n)| (n, Some(base))));
+                continue;
+            }
+            "use_wildcard" => {
+                let mut paths = rust_children(tree).into_iter();
+                match (paths.next(), paths.next()) {
+                    (Some((_, path)), None) => rust_path_segs(path, rooted, &mut segs)?,
+                    (None, _) => {}
+                    _ => return Err(Unread),
+                }
+                // `use *;` names no module.
+                let last = segs.last().ok_or(Unread)?;
+                let module = span(root_start, last.end)?;
+                rust_push(
+                    out,
+                    &segs,
+                    module,
+                    None,
+                    Local::Wildcard,
+                    &mut expect,
+                    &mut got,
+                )?;
+                continue;
+            }
+            "use_as_clause" => {
+                let path = tree.child_by_field_name("path").ok_or(Unread)?;
+                let alias = tree.child_by_field_name("alias").ok_or(Unread)?;
+                if alias.kind() != "identifier" || rust_children(tree).len() != 2 {
+                    return Err(Unread);
+                }
+                (Some(alias), path)
+            }
+            _ => (None, tree),
+        };
+        // `self` alone in a group is the group's path; elsewhere a path.
+        if !(local.kind() == "self" && group.is_some()) {
+            rust_path_segs(local, rooted, &mut segs)?;
+        }
+        // `use {self};` names nothing.
+        let (Some(last), n) = (segs.last().copied(), segs.len()) else {
+            return Err(Unread);
+        };
+        let name = span(last.start, last.end)?;
+        let bound = match alias {
+            None => Local::Named(name),
+            Some(a) if &out.content[a.start_byte()..a.end_byte()] == b"_" => Local::Unbound,
+            Some(a) => Local::Named(span_of(a)?),
+        };
+        if n == 1 {
+            let module = span(root_start, last.end)?;
+            rust_push(out, &segs, module, None, bound, &mut expect, &mut got)?;
+        } else {
+            let module = span(root_start, segs[n - 2].end)?;
+            rust_push(
+                out,
+                &segs[..n - 1],
+                module,
+                Some(name),
+                bound,
+                &mut expect,
+                &mut got,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Push one Rust import whose module is the names `segs`, spelled by the
+/// range `module`: only if [`rust_path`] reads the range as those names.
+fn rust_push(
+    out: &mut Out<'_>,
+    segs: &[Seg],
+    module: Span,
+    member: Option<Span>,
+    local: Local,
+    expect: &mut Vec<u8>,
+    got: &mut Vec<u8>,
+) -> Result<(), Unread> {
+    if out.items.len() > MAX_IMPORTS {
+        // Already too many: `collect` drops them all.
+        return Ok(());
+    }
+    out.rust_bytes += module.len as usize;
+    if out.rust_bytes > MAX_RUST_MODULE_BYTES {
+        return Err(Unread);
+    }
+    expect.clear();
+    for s in segs {
+        if !expect.is_empty() {
+            expect.extend_from_slice(b"::");
+        }
+        expect.extend_from_slice(&out.content[s.start..s.end]);
+    }
+    if !rust_path(module.of(out.content), got) || got != expect {
+        return Err(Unread);
+    }
+    out.push(module, member, local);
+    Ok(())
+}
+
+fn rust_extern_crate(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
+    let name = node.child_by_field_name("name").ok_or(Unread)?;
+    if !matches!(name.kind(), "identifier" | "self") {
+        return Err(Unread);
+    }
+    let module = span_of(name)?;
+    let local = match node.child_by_field_name("alias") {
+        None => Local::Named(module),
+        Some(a) if &out.content[a.start_byte()..a.end_byte()] == b"_" => Local::Unbound,
+        Some(a) => Local::Named(span_of(a)?),
+    };
+    out.push(module, None, local);
+    Ok(())
+}
+
+/// Whether a macro definition or call can import by what is written in
+/// it: a `use` or `extern` token anywhere inside, or a call of
+/// `include!`.
+fn rust_macro_can_import(node: Node<'_>, content: &[u8]) -> bool {
+    if node.kind() == "macro_invocation" {
+        let name = match node.child_by_field_name("macro") {
+            Some(m) if m.kind() == "scoped_identifier" => m.child_by_field_name("name"),
+            m => m,
+        };
+        match name {
+            Some(n) if &content[n.start_byte()..n.end_byte()] != b"include" => {}
+            // `include!`, or a name that was not read.
+            _ => return true,
+        }
+    }
+    let mut c = node.walk();
+    loop {
+        let n = c.node();
+        // A token of the macro, whatever kind the tree gives it; not the
+        // text of a string or a comment, which is never a whole token.
+        // `include` is the name of a call nested in this one.
+        if n.child_count() == 0
+            && !matches!(
+                n.kind(),
+                "string_content" | "line_comment" | "block_comment"
+            )
+            && matches!(
+                &content[n.start_byte()..n.end_byte()],
+                b"use" | b"extern" | b"include"
+            )
+        {
+            return true;
+        }
+        if c.goto_first_child() {
+            continue;
+        }
+        loop {
+            if c.node().id() == node.id() {
+                return false;
+            }
+            if c.goto_next_sibling() {
+                break;
+            }
+            if !c.goto_parent() {
+                return false;
+            }
+        }
+    }
+}
+
+/// Whether a macro is called where items go: directly in the file or a
+/// module body. What it expands to is items of the file, not read.
+fn rust_has_item_macro(node: Node<'_>) -> bool {
+    let mut c = node.walk();
+    if !c.goto_first_child() {
+        return false;
+    }
+    loop {
+        let n = c.node();
+        let call = match n.kind() {
+            "macro_invocation" => true,
+            // `m!();` at item level.
+            "expression_statement" => n
+                .named_child(0)
+                .is_some_and(|e| e.kind() == "macro_invocation"),
+            _ => false,
+        };
+        if call {
+            return true;
+        }
+        if !c.goto_next_sibling() {
+            return false;
+        }
+    }
+}
+
+/// The path a Rust module range spells, into `out` as names joined by
+/// `::` (module doc, "Rust"): `false` if the range is not one. A group's
+/// earlier items, aliases, globs, blanks and comments are passed over,
+/// and a leading `::` is dropped.
+///
+/// This is the one reading of such a range. The extraction keeps an
+/// import only when this gives the path the syntax tree has, so a reader
+/// of a stored table gets that path or, on other bytes, `false`.
+pub fn rust_path(text: &[u8], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    // The length of `out` at each open group: its prefix.
+    let mut groups: Vec<usize> = Vec::new();
+    let mut alias = false;
+    let mut i = 0;
+    while i < text.len() {
+        match text[i] {
+            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+            b'/' => match text.get(i + 1) {
+                Some(b'/') => {
+                    i = text[i..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(text.len(), |n| i + n + 1);
+                }
+                Some(b'*') => {
+                    // Block comments nest.
+                    let mut depth = 1usize;
+                    i += 2;
+                    while depth > 0 {
+                        match (text.get(i), text.get(i + 1)) {
+                            (Some(b'/'), Some(b'*')) => (depth, i) = (depth + 1, i + 2),
+                            (Some(b'*'), Some(b'/')) => (depth, i) = (depth - 1, i + 2),
+                            (Some(_), _) => i += 1,
+                            (None, _) => return false,
+                        }
+                    }
+                }
+                _ => return false,
+            },
+            b':' => {
+                if text.get(i + 1) != Some(&b':') {
+                    return false;
+                }
+                i += 2;
+            }
+            b'{' => {
+                groups.push(out.len());
+                i += 1;
+            }
+            b'}' => {
+                if groups.pop().is_none() {
+                    return false;
+                }
+                i += 1;
+            }
+            b',' => {
+                let Some(&prefix) = groups.last() else {
+                    return false;
+                };
+                out.truncate(prefix);
+                i += 1;
+            }
+            b'*' => i += 1,
+            _ => {
+                let end = text[i..]
+                    .iter()
+                    .position(|b| b" \t\n\r/:{},*".contains(b))
+                    .map_or(text.len(), |n| i + n);
+                let name = &text[i..end];
+                i = end;
+                if alias {
+                    // The name after `as` is not part of a path.
+                    alias = false;
+                } else if name == b"as" {
+                    alias = true;
+                } else {
+                    if !out.is_empty() {
+                        out.extend_from_slice(b"::");
+                    }
+                    out.extend_from_slice(name);
+                }
+            }
+        }
+    }
+    !out.is_empty()
+}
+
+// ---- C and C++ ----
+
+fn c_include(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
+    let path = node.child_by_field_name("path").ok_or(Unread)?;
+    let (start, end) = (path.start_byte(), path.end_byte());
+    let text = &out.content[start..end];
+    let close = match path.kind() {
+        "system_lib_string" => b'>',
+        "string_literal" => b'"',
+        // `#include MACRO`, `#include PATH(x)`: a path that is not
+        // written here. The directive stays unseen, so the table is
+        // `Dynamic`.
+        _ => {
+            out.dynamic = true;
+            return Ok(());
+        }
+    };
+    let open = if close == b'>' { b'<' } else { b'"' };
+    if text.len() < 3 || text[0] != open || text[text.len() - 1] != close {
+        // `L"a.h"`, `""`.
+        return Err(Unread);
+    }
+    let inner = &text[1..text.len() - 1];
+    if inner
+        .iter()
+        .any(|&b| b == close || b == b'\n' || b == b'\r')
+    {
+        return Err(Unread);
+    }
+    out.push(span(start + 1, end - 1)?, None, Local::Unbound);
+    // The directive is read, and so is the rest of its line (a comment
+    // after the path).
+    out.directives.seen_at(node.start_byte());
+    out.directives
+        .seen_in(node.start_byte() + 1, node.end_byte());
+    Ok(())
+}
+
+/// Whether the name at `start..end` is `import` or `module` where a C++
+/// module declaration has it: first on its line, after `export` or a
+/// comment at most, and followed by a name, `<`, `"`, `:` or `;`. A
+/// variable or a field of that name is not.
+fn c_module_line(content: &[u8], start: usize, end: usize) -> bool {
+    if !matches!(&content[start..end], b"import" | b"module") {
+        return false;
+    }
+    let blank = |b: &u8| matches!(b, b' ' | b'\t' | 0x0b | 0x0c | b'\r');
+    let after = content[end..].iter().find(|b| !blank(b) && **b != b'\n');
+    if !after.is_some_and(|&b| b.is_ascii_alphabetic() || b"_<\":;".contains(&b)) {
+        return false;
+    }
+    // The line before the name, as far back as a short look goes: a
+    // longer one is not looked into, and counts.
+    let from = start.saturating_sub(256);
+    let before = &content[from..start];
+    let line = match before.iter().rposition(|&b| b == b'\n') {
+        Some(n) => &before[n + 1..],
+        None if from == 0 => before,
+        None => return true,
+    };
+    let line = line.trim_ascii();
+    line.is_empty() || line == b"export" || line.ends_with(b"*/")
+}
+
+/// The include directives a scan of the bytes finds, whatever the parser
+/// made of them: each must turn out to be an include the tree has and
+/// read, or to be inside a comment or a string.
+#[derive(Default)]
+struct Directives {
+    /// Where each starts (its `#`), ascending.
+    at: Vec<usize>,
+    seen: Vec<bool>,
+}
+
+impl Directives {
+    /// Every `#`, `%:` or `??=` followed by `include`, `include_next` or
+    /// `import`, with only blanks and line splices between and inside; or
+    /// followed by a comment, which may hide the name. Not anchored to
+    /// the start of a line: a hit too many only makes a table `Dynamic`.
+    fn scan(content: &[u8]) -> Self {
+        let mut at = Vec::new();
+        let mut i = 0;
+        while i < content.len() {
+            let intro = match content[i] {
+                b'#' => 1,
+                b'%' if content.get(i + 1) == Some(&b':') => 2,
+                b'?' if content[i..].starts_with(b"??=") => 3,
+                _ => 0,
+            };
+            if intro == 0 {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            i += intro;
+            // The directive's name: at most the longest one, joined
+            // across splices.
+            let mut name = [0u8; 13];
+            let mut n = 0;
+            loop {
+                let rest = &content[i..];
+                let splice = [&b"\\\n"[..], b"\\\r\n", b"??/\n", b"??/\r\n"]
+                    .into_iter()
+                    .find(|s| rest.starts_with(s));
+                match (splice, rest.first()) {
+                    (Some(s), _) => i += s.len(),
+                    (None, Some(b' ' | b'\t' | 0x0b | 0x0c)) if n == 0 => i += 1,
+                    (None, Some(&b)) if (b.is_ascii_alphanumeric() || b == b'_') && n < 13 => {
+                        name[n] = b;
+                        n += 1;
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let comment = n == 0 && content[i..].starts_with(b"/*");
+            if comment || matches!(&name[..n], b"include" | b"include_next" | b"import") {
+                at.push(start);
+            }
+        }
+        let seen = vec![false; at.len()];
+        Directives { at, seen }
+    }
+
+    /// The directive starting at `start` is an include that was read.
+    fn seen_at(&mut self, start: usize) {
+        if let Ok(k) = self.at.binary_search(&start) {
+            self.seen[k] = true;
+        }
+    }
+
+    /// The directives starting in `start..end` are text, not directives.
+    fn seen_in(&mut self, start: usize, end: usize) {
+        let from = self.at.partition_point(|&a| a < start);
+        let to = self.at.partition_point(|&a| a < end);
+        self.seen[from..to].fill(true);
+    }
+
+    fn any_unseen(&self) -> bool {
+        self.seen.contains(&false)
+    }
 }

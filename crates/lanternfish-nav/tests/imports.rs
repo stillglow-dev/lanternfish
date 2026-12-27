@@ -2,7 +2,7 @@
 //! bound name, per grammar, and the cases where the table must say that
 //! it does not know.
 
-use lanternfish_nav::imports::MAX_IMPORTS;
+use lanternfish_nav::imports::{MAX_IMPORTS, MAX_RUST_MODULE_BYTES, rust_path};
 use lanternfish_nav::{Grammar, ImportStatus, ImportTable, Local, NavLimits, NavRecord, extract};
 
 fn table(g: Grammar, src: &str) -> ImportTable {
@@ -122,6 +122,9 @@ fn a_file_without_imports_is_complete_and_empty() {
         (Grammar::Java, "class C {}\n"),
         (Grammar::Python, "x = 1\n"),
         (Grammar::TypeScript, "export const x = 1;\n"),
+        (Grammar::Rust, "fn f() {}\n"),
+        (Grammar::C, "int f(void) { return 0; }\n"),
+        (Grammar::Cpp, "int f() { return 0; }\n"),
     ] {
         let t = table(g, src);
         assert_eq!(
@@ -170,15 +173,6 @@ fn unknown_is_said() {
         .record
         .imports;
     assert_eq!((t.status, t.items.len()), (ImportStatus::Unreadable, 0));
-    // No extraction for the grammar.
-    for g in [Grammar::Rust, Grammar::C, Grammar::Cpp] {
-        let t = table(g, "\n");
-        assert_eq!(
-            (t.status, t.items.len()),
-            (ImportStatus::Unsupported, 0),
-            "{g:?}"
-        );
-    }
     // Too many: none, not the first MAX_IMPORTS.
     let many: String = (0..=MAX_IMPORTS)
         .map(|i| format!("import m{i}\n"))
@@ -347,4 +341,332 @@ fn a_span_outside_the_content_has_no_bytes() {
     assert_eq!(s.get(b"abc"), None);
     assert_eq!(Span { start: 1, len: 2 }.get(b"abc"), Some(&b"bc"[..]));
     assert_eq!(Span { start: 2, len: 2 }.get(b"abc"), None);
+}
+
+/// As [`render`], with the module a Rust range spells: in a group the
+/// range holds the group's earlier items, and [`rust_path`] joins the
+/// pieces.
+fn render_rust(src: &str) -> Vec<String> {
+    let t = table(Grammar::Rust, src);
+    assert_eq!(t.status, ImportStatus::Complete, "{src}");
+    rust_lines(&t, src)
+}
+
+fn rust_lines(t: &ImportTable, src: &str) -> Vec<String> {
+    let text = |s: &lanternfish_nav::imports::Span| {
+        String::from_utf8_lossy(s.of(src.as_bytes())).into_owned()
+    };
+    t.items
+        .iter()
+        .map(|i| {
+            let mut path = Vec::new();
+            assert!(rust_path(i.module.of(src.as_bytes()), &mut path), "{src}");
+            let member = i
+                .member
+                .as_ref()
+                .map_or(String::new(), |m| format!(" {}", text(m)));
+            let local = match &i.local {
+                Local::Named(s) => text(s),
+                Local::Implicit => "<implicit>".into(),
+                Local::Wildcard => "<*>".into(),
+                Local::Unbound => "<none>".into(),
+            };
+            format!("{}{member} -> {local}", String::from_utf8_lossy(&path))
+        })
+        .collect()
+}
+
+#[test]
+fn rust() {
+    let src = "use a::b::C;\nuse a::b::{C, D as E, self, f::*, g::{H, self as i}};\nuse a::b::*;\nuse a::b as c;\npub(crate) use ::x::y;\n#[macro_use]\nextern crate x;\nextern crate x as y;\nuse crate::m;\nuse self::n;\nuse super::super::o;\nuse {p, q::r};\nuse t as _;\nuse u;\nuse v::{};\nuse r#try::r#fn;\nmod z;\nmod w {\n    use k::l;\n}\nfn f() {\n    use in_fn::G;\n}\n";
+    assert_eq!(
+        render_rust(src),
+        [
+            "a::b C -> C",
+            "a::b C -> C",
+            "a::b D -> E",
+            // `self` in a group is the group's own path.
+            "a b -> b",
+            "a::b::f -> <*>",
+            "a::b::g H -> H",
+            "a::b g -> i",
+            "a::b -> <*>",
+            "a b -> c",
+            // A leading `::` is not part of the module.
+            "x y -> y",
+            "x -> x",
+            "x -> y",
+            "crate m -> m",
+            "self n -> n",
+            "super::super o -> o",
+            "p -> p",
+            "q r -> r",
+            "t -> <none>",
+            "u -> u",
+            "v -> <none>",
+            "r#try r#fn -> r#fn",
+            "k l -> l",
+            "in_fn G -> G",
+        ]
+    );
+}
+
+/// A path may be spelled with blanks and comments between its tokens:
+/// the module is the same.
+#[test]
+fn rust_paths_are_joined_across_blanks_and_comments() {
+    let src = "use a :: /* x /* nested */ */ b :: C;\nuse d::{\n    // e::F,\n    g :: H, /* i */ j\n    ::k::* , l as m,\n};\n";
+    assert_eq!(
+        render_rust(src),
+        ["a::b C -> C", "d::g H -> H", "d::j::k -> <*>", "d l -> m"]
+    );
+}
+
+/// The ranges are the ones the module doc gives: a module starts where
+/// the declaration's path starts and ends where its last piece ends.
+#[test]
+fn rust_ranges() {
+    let src = "use a::b::{C, f::*};\n";
+    let t = table(Grammar::Rust, src);
+    let raw: Vec<&str> = t
+        .items
+        .iter()
+        .map(|i| std::str::from_utf8(i.module.of(src.as_bytes())).unwrap())
+        .collect();
+    assert_eq!(raw, ["a::b", "a::b::{C, f"]);
+}
+
+/// What a macro expands to is not read: a table that may be missing an
+/// import says so, and keeps the ones it has.
+#[test]
+fn rust_macros_that_can_import_make_the_table_partial() {
+    for src in [
+        // A `use` in a macro's body or input.
+        "use a::B;\nmacro_rules! m { () => { use x::y; } }\n",
+        "use a::B;\ncfg_if! { if #[cfg(unix)] { use x::y; } }\n",
+        "use a::B;\nfn f() { m! { use q; } }\n",
+        "use a::B;\nmacro_rules! m { () => { extern crate x; } }\n",
+        // A file of items that is not this file.
+        "use a::B;\ninclude!(\"x.rs\");\n",
+        "use a::B;\nfn f() { include!(concat!(env!(\"OUT_DIR\"), \"/g.rs\")); }\n",
+        "use a::B;\nfn f() { core::include!(\"x.rs\"); }\n",
+        // A macro called where items go expands to items.
+        "use a::B;\nimports!();\n",
+        "use a::B;\nmod m {\n    prelude! {}\n}\n",
+    ] {
+        let t = table(Grammar::Rust, src);
+        assert_eq!(t.status, ImportStatus::Dynamic, "{src}");
+        assert_eq!(rust_lines(&t, src), ["a B -> B"], "{src}");
+    }
+    // A macro called in a body that names no `use`, a macro that defines
+    // none, and the words in a string or a comment do not.
+    for src in [
+        "use a::B;\nfn f() { println!(\"use x::y; include!\"); let v = vec![1]; }\n",
+        "use a::B;\nmacro_rules! double { ($e:expr) => { $e * 2 } }\n",
+        "use a::B;\n// include!(\"x.rs\"); m!();\nextern \"C\" { fn g(); }\n",
+        "use a::B;\nfn f() { include_str!(\"x.txt\"); }\n",
+    ] {
+        let t = table(Grammar::Rust, src);
+        assert_eq!(t.status, ImportStatus::Complete, "{src}");
+    }
+}
+
+#[test]
+fn rust_forms_that_are_not_read_leave_no_table() {
+    for src in [
+        "use *;\n",
+        "use <T as U>::V;\n",
+        "use a::<T>::b;\n",
+        "use a::{::b};\n",
+        "use {self};\n",
+        "use a::{$x};\n",
+    ] {
+        let t = table(Grammar::Rust, src);
+        assert_ne!(t.status, ImportStatus::Complete, "{src}");
+        assert_ne!(t.status, ImportStatus::Dynamic, "{src}");
+        assert!(t.items.is_empty(), "{src}");
+    }
+}
+
+/// A group's ranges overlap, so a long group costs its length squared to
+/// read back: over the limit there is no table.
+#[test]
+fn rust_groups_are_bounded() {
+    let group = |n: usize| {
+        let items: String = (0..n).map(|i| format!("x{i:04}::Y, ")).collect();
+        format!("use a::{{{items}}};\n")
+    };
+    let t = table(Grammar::Rust, &group(100));
+    assert_eq!((t.status, t.items.len()), (ImportStatus::Complete, 100));
+    let sum: usize = t.items.iter().map(|i| i.module.len as usize).sum();
+    assert!(sum <= MAX_RUST_MODULE_BYTES);
+    let t = table(Grammar::Rust, &group(600));
+    assert_eq!((t.status, t.items.len()), (ImportStatus::Unreadable, 0));
+    // Nesting is walked without recursion.
+    let deep = format!("use {}x{};\n", "a::{".repeat(3000), "}".repeat(3000));
+    let t = table(Grammar::Rust, &deep);
+    assert!(
+        t.items.len() <= 1 && t.items.iter().all(|i| i.module.len as usize <= deep.len()),
+        "{:?}",
+        t.status
+    );
+}
+
+/// The normal form of a module range, on its own.
+#[test]
+fn rust_path_joins_or_refuses() {
+    let path = |s: &str| {
+        let mut out = Vec::new();
+        rust_path(s.as_bytes(), &mut out).then(|| String::from_utf8(out).unwrap())
+    };
+    assert_eq!(path("a::b").as_deref(), Some("a::b"));
+    assert_eq!(path("::a::b").as_deref(), Some("a::b"));
+    assert_eq!(
+        path("a::{b::{C, D as E}, *, f::*, g").as_deref(),
+        Some("a::g")
+    );
+    assert_eq!(path("{a, b::c").as_deref(), Some("b::c"));
+    assert_eq!(path("a /* /* */ */ :: // x\n b").as_deref(), Some("a::b"));
+    for bad in ["a}", "a, b", "a:b", "a /* b", "a / b", ""] {
+        assert_eq!(path(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn c_and_cpp_includes() {
+    let src = "#include <stdio.h>\n#include \"a/b.h\"\n# include <x.h>\n#if X\n#include \"c.h\"\n#else\n#include \"d.h\" // or #include \"e.h\"\n#endif\n/* #include <commented.h> */\nconst char *s = \"#include <str.h>\";\nint f(void) {\n#include \"in.h\"\n  return 0;\n}\n#define TWO \\\n  2\n";
+    let want = [
+        "stdio.h -> <none>",
+        "a/b.h -> <none>",
+        "x.h -> <none>",
+        "c.h -> <none>",
+        "d.h -> <none>",
+        "in.h -> <none>",
+    ];
+    for g in [Grammar::C, Grammar::Cpp] {
+        assert_eq!(render(g, src), want, "{g:?}");
+    }
+    // `using` loads nothing: it renames what an include declared.
+    assert_eq!(
+        render(
+            Grammar::Cpp,
+            "#include <string>\nusing namespace std;\nusing std::string;\nusing N = std::string;\nconst char *s = R\"(#include <z>)\";\nint important = 1;\n"
+        ),
+        ["string -> <none>"]
+    );
+}
+
+/// An include that is not read, or may not have been seen, is said.
+#[test]
+fn c_includes_that_are_not_read_make_the_table_partial() {
+    for src in [
+        "#include <a.h>\n#include MACRO\n",
+        "#include <a.h>\n#include PATH(x)\n",
+        "#include <a.h>\n#import \"o.h\"\n",
+        "#include <a.h>\n#include_next <n.h>\n",
+        // The directive's name over two lines.
+        "#include <a.h>\n#in\\\nclude <s.h>\n",
+        "#include <a.h>\n#define INC #include <s.h>\n",
+    ] {
+        for g in [Grammar::C, Grammar::Cpp] {
+            let t = table(g, src);
+            assert_eq!(
+                (t.status, t.items.len()),
+                (ImportStatus::Dynamic, 1),
+                "{g:?} {src}"
+            );
+        }
+    }
+    // Other spellings: never complete, whatever the parser made of them.
+    for src in [
+        "#include <a.h>\n#\\\ninclude <s.h>\n",
+        "#include <a.h>\n# /* c */ include <s.h>\n",
+        "#include <a.h>\n%:include <d.h>\n",
+        "#include <a.h>\n??=include <t.h>\n",
+        "#include <a.h>\n#include L\"w.h\"\n",
+        "#include <a.h>\n#include \"a\\\nb.h\"\n",
+        "#include <a.h>\n#include\n",
+    ] {
+        let t = table(Grammar::C, src);
+        assert_ne!(t.status, ImportStatus::Complete, "{src}");
+    }
+}
+
+/// C++ modules are not read.
+#[test]
+fn cpp_modules_make_the_table_partial() {
+    for src in [
+        "#include <a.h>\nimport std;\n",
+        "#include <a.h>\nimport <vector>;\n",
+        "#include <a.h>\nimport \"x.h\";\n",
+        "#include <a.h>\nmodule foo;\n",
+        "#include <a.h>\nmodule;\n#include <b.h>\nexport module foo;\n",
+        "#include <a.h>\n  /* c */ import std;\n",
+    ] {
+        // A header of C++ may be parsed as C.
+        for g in [Grammar::Cpp, Grammar::C] {
+            let t = table(g, src);
+            assert_ne!(t.status, ImportStatus::Complete, "{g:?} {src}");
+        }
+    }
+    let t = table(Grammar::Cpp, "#include <a.h>\nimport std;\n");
+    assert_eq!((t.status, t.items.len()), (ImportStatus::Dynamic, 1));
+    // The words as plain names are not module declarations.
+    for src in [
+        "#include <a.h>\nint import, module;\nstruct module *m;\n",
+        "#include <a.h>\nvoid f(struct module *module) {\n  module->import = 1;\n  module = 0;\n  import(module);\n}\n",
+        "#include <a.h>\nconst char *s = \"import\";\n",
+    ] {
+        for g in [Grammar::Cpp, Grammar::C] {
+            let t = table(g, src);
+            assert_eq!(t.status, ImportStatus::Complete, "{g:?} {src}");
+        }
+    }
+}
+
+/// Hostile content: every byte of a file changed in turn, and long runs
+/// of what the readers scan for. No panic, a table that decodes against
+/// the content, and Rust modules that read back.
+#[test]
+fn mangled_rust_and_c_never_break_the_table() {
+    let rust = "use a::b::{C, D as E, self, f::*, g::{H, self as i}};\npub use ::x::y as _;\nextern crate z as w;\nmacro_rules! m { () => { use q::r; } }\nfn f() { m!(); }\n";
+    let c = "#include <a/b.h>\n#include \"c.h\" /* d */\n#if X\n# include MACRO\n#endif\nimport std;\n#in\\\nclude <e.h>\n";
+    let junk = b"{},:*/#\\\n\"<> \0\xff";
+    for (grammars, src) in [
+        (&[Grammar::Rust][..], rust),
+        (&[Grammar::C, Grammar::Cpp][..], c),
+    ] {
+        for at in 0..src.len() {
+            for &b in junk {
+                let mut bytes = src.as_bytes().to_vec();
+                bytes[at] = b;
+                for &g in grammars {
+                    let r = extract(g, &bytes, &NavLimits::default()).record;
+                    let stored =
+                        NavRecord::decode(&r.encode(), bytes.len() as u64).expect("decodes");
+                    assert_eq!(stored.imports, r.imports);
+                    if g == Grammar::Rust {
+                        let mut path = Vec::new();
+                        for i in &r.imports.items {
+                            assert!(rust_path(i.module.of(&bytes), &mut path));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (g, unit) in [
+        (Grammar::C, "# "),
+        (Grammar::C, "#\\\n"),
+        (Grammar::C, "#/*"),
+        (Grammar::C, "#include <a.h> "),
+        (Grammar::Cpp, "import x; "),
+        (Grammar::Rust, "use a::{"),
+        (Grammar::Rust, "use a::{b, c};"),
+        (Grammar::Rust, "m!{use} "),
+    ] {
+        let src = unit.repeat(20_000);
+        let t = table(g, &src);
+        assert!(t.items.len() <= MAX_IMPORTS, "{unit}");
+    }
 }

@@ -99,6 +99,69 @@ fn specs() -> Vec<RepoSpec> {
                 f("r/reexp.js", "export * from \"lodash\";\nrvSym();\n"),
                 f("r/none.js", "import x from \"lodashx\";\nrvSym();\n"),
                 f("docs/notes.md", "Call NewDecoder first.\n"),
+                // Rust and C: one symbol of their own, `OpenStream`.
+                f(
+                    "rs/direct.rs",
+                    "use codec::stream::OpenStream;\n\nfn f() { OpenStream(); }\n",
+                ),
+                f(
+                    "rs/group.rs",
+                    "use codec::{\n    frame::Frame, // not this one\n    stream::{self, OpenStream as Open},\n};\n\nfn f() { stream::OpenStream(); }\n",
+                ),
+                f(
+                    "rs/parent.rs",
+                    "use codec::stream;\n\nfn f() { stream::OpenStream(); }\n",
+                ),
+                f(
+                    "rs/glob.rs",
+                    "use codec::stream::*;\n\nfn f() { OpenStream(); }\n",
+                ),
+                f("rs/global.rs", "pub use ::codec::stream::OpenStream;\n"),
+                f(
+                    "rs/crate_root.rs",
+                    "extern crate codec;\n\nfn f() { codec::stream::OpenStream(); }\n",
+                ),
+                f(
+                    "rs/relative.rs",
+                    "use crate::codec::stream::OpenStream;\n\nfn f() { OpenStream(); }\n",
+                ),
+                f(
+                    "rs/sibling.rs",
+                    "use super::stream::OpenStream;\n\nfn f() { OpenStream(); }\n",
+                ),
+                f(
+                    "rs/near.rs",
+                    "use codec::streams::OpenStream;\nuse codecs::stream;\n\nfn f() { OpenStream(); }\n",
+                ),
+                f("rs/none.rs", "use std::fmt;\n\nfn f() { OpenStream(); }\n"),
+                f(
+                    "rs/macro.rs",
+                    "use std::fmt;\n\nmacro_rules! bring { () => { use codec::stream::OpenStream; } }\n\nfn f() { bring!(); OpenStream(); }\n",
+                ),
+                f(
+                    "c/uses.c",
+                    "#include \"codec/stream.h\"\n\nvoid f(void) { OpenStream(); }\n",
+                ),
+                f(
+                    "c/sys.cpp",
+                    "#include <codec/stream.h>\nusing namespace codec;\n\nvoid f() { OpenStream(); }\n",
+                ),
+                f(
+                    "c/other.c",
+                    "#include \"stream.h\"\n#include \"codec/stream.hpp\"\n\nvoid f(void) { OpenStream(); }\n",
+                ),
+                f(
+                    "c/none.c",
+                    "#include \"codec/frame.h\"\n\nvoid f(void) { OpenStream(); }\n",
+                ),
+                f(
+                    "c/macro.c",
+                    "#include <stdio.h>\n#include STREAM_H\n\nvoid f(void) { OpenStream(); }\n",
+                ),
+                f(
+                    "c/modules.cpp",
+                    "#include <cstdio>\nimport codec.stream;\n\nvoid f() { OpenStream(); }\n",
+                ),
             ],
         )],
     )]
@@ -221,8 +284,8 @@ fn rows_are_labelled_by_the_files_own_imports() {
             ("py/member.py", "not_imported"),
             ("py/none.py", "not_imported"),
             ("py/sub.py", "not_imported"),
-            // A grammar without import extraction.
-            ("rs/lib.rs", "unknown"),
+            // Every `use` was read and there is none.
+            ("rs/lib.rs", "not_imported"),
         ])
     );
     let r = &v["ok"]["results"];
@@ -240,7 +303,7 @@ fn rows_are_labelled_by_the_files_own_imports() {
     );
     // js/named.js has two occurrences, the others one each.
     assert_eq!(by["imported"], 4, "{by}");
-    assert_eq!(by["unknown"], 4, "{by}");
+    assert_eq!(by["unknown"], 3, "{by}");
     let text = v["text"].as_str().unwrap();
     assert!(text.contains("go/uses.go:5:"), "{text}");
     assert!(
@@ -249,7 +312,7 @@ fn rows_are_labelled_by_the_files_own_imports() {
         "{text}"
     );
     assert!(
-        text.contains("imports of example.com/lib/codec: imported 4, not_imported 5, unknown 4"),
+        text.contains("imports of example.com/lib/codec: imported 4, not_imported 6, unknown 3"),
         "{text}"
     );
 }
@@ -281,6 +344,125 @@ fn a_member_or_a_submodule_import_counts_where_the_language_means_it() {
 }
 
 #[test]
+fn a_rust_use_counts_for_every_module_on_its_path() {
+    let rs = |from: &str| {
+        labels(&call(
+            json!({"symbol": "OpenStream", "from": from, "path": "rs/**"}),
+        ))
+    };
+    let stream = want(&[
+        // `extern crate codec;`: `codec::stream::..` is reachable through
+        // it, and whether the file goes that way is not in its imports.
+        ("rs/crate_root.rs", "unknown"),
+        ("rs/direct.rs", "imported"),
+        ("rs/glob.rs", "imported"),
+        ("rs/global.rs", "imported"),
+        // In a group, over a comment and a line break.
+        ("rs/group.rs", "imported"),
+        // A macro in the file writes a `use`.
+        ("rs/macro.rs", "unknown"),
+        // `codec::streams` and `codecs::stream` are other modules.
+        ("rs/near.rs", "not_imported"),
+        ("rs/none.rs", "not_imported"),
+        ("rs/parent.rs", "imported"),
+        // `crate::codec::stream` is `x::codec::stream` for the crate's
+        // name `x`, never `codec::stream`.
+        ("rs/relative.rs", "not_imported"),
+        // `super::stream` is `codec::stream` in a file of `codec`: where
+        // the file is, the table does not say.
+        ("rs/sibling.rs", "unknown"),
+    ]);
+    assert_eq!(rs("codec::stream"), stream);
+    // A leading `::` is not part of the module, on either side.
+    assert_eq!(rs("::codec::stream"), stream);
+    assert_eq!(
+        rs("crate::codec::stream")
+            .into_iter()
+            .filter(|(_, l)| l == "imported")
+            .collect::<Vec<_>>(),
+        want(&[("rs/relative.rs", "imported")])
+    );
+    // The item itself, and the crate.
+    assert_eq!(
+        rs("codec::stream::OpenStream"),
+        want(&[
+            ("rs/crate_root.rs", "unknown"),
+            ("rs/direct.rs", "imported"),
+            // A glob or the parent module may bring it in.
+            ("rs/glob.rs", "unknown"),
+            ("rs/global.rs", "imported"),
+            ("rs/group.rs", "imported"),
+            ("rs/macro.rs", "unknown"),
+            ("rs/near.rs", "not_imported"),
+            ("rs/none.rs", "not_imported"),
+            ("rs/parent.rs", "unknown"),
+            ("rs/relative.rs", "not_imported"),
+            ("rs/sibling.rs", "unknown"),
+        ])
+    );
+    // Under the crate's own name, the `crate::` path may be the module.
+    assert_eq!(
+        rs("acme::codec::stream")
+            .into_iter()
+            .filter(|(_, l)| l != "not_imported")
+            .collect::<Vec<_>>(),
+        want(&[
+            ("rs/macro.rs", "unknown"),
+            ("rs/relative.rs", "unknown"),
+            ("rs/sibling.rs", "unknown"),
+        ])
+    );
+    assert_eq!(
+        rs("codec"),
+        want(&[
+            ("rs/crate_root.rs", "imported"),
+            ("rs/direct.rs", "imported"),
+            ("rs/glob.rs", "imported"),
+            ("rs/global.rs", "imported"),
+            ("rs/group.rs", "imported"),
+            ("rs/macro.rs", "unknown"),
+            ("rs/near.rs", "imported"),
+            ("rs/none.rs", "not_imported"),
+            ("rs/parent.rs", "imported"),
+            // A file of the crate `codec` itself may say `crate::`.
+            ("rs/relative.rs", "unknown"),
+            ("rs/sibling.rs", "unknown"),
+        ])
+    );
+    // Whole names only.
+    for from in ["codec::str", "cod", "codec::stream::Open", "codec::"] {
+        let got = rs(from);
+        assert!(got.iter().all(|(_, l)| l != "imported"), "{from}: {got:?}");
+    }
+}
+
+#[test]
+fn a_c_include_is_matched_on_its_path_as_written() {
+    let v = call(json!({"symbol": "OpenStream", "from": "codec/stream.h", "path": "c/**"}));
+    assert_eq!(
+        labels(&v),
+        want(&[
+            // `#include STREAM_H`: a path that is not written there.
+            ("c/macro.c", "unknown"),
+            // C++ modules are not read.
+            ("c/modules.cpp", "unknown"),
+            ("c/none.c", "not_imported"),
+            // `stream.h` may be the same file, found another way.
+            ("c/other.c", "unknown"),
+            // Quotes and angle brackets alike.
+            ("c/sys.cpp", "imported"),
+            ("c/uses.c", "imported"),
+        ])
+    );
+    for from in ["codec", "codec/stream", "<codec/stream.h>", "stream.hpp"] {
+        let v = call(json!({"symbol": "OpenStream", "from": from, "path": "c/{uses.c,sys.cpp}"}));
+        assert!(labels(&v).iter().all(|(_, l)| l == "not_imported"), "{v}");
+    }
+    let v = call(json!({"symbol": "OpenStream", "from": "stdio.h", "path": "c/macro.c"}));
+    assert_eq!(labels(&v), want(&[("c/macro.c", "imported")]));
+}
+
+#[test]
 fn the_imports_filter_is_explicit_and_counts_still_cover_every_row() {
     let all = call(json!({"symbol": "NewDecoder", "from": "example.com/lib/codec"}));
     let v = call(
@@ -290,15 +472,15 @@ fn the_imports_filter_is_explicit_and_counts_still_cover_every_row() {
     let c = &v["ok"]["results"]["counts"];
     assert_eq!(c["rows"], all["ok"]["results"]["counts"]["rows"]);
     assert_eq!(c["by_import"], all["ok"]["results"]["counts"]["by_import"]);
-    assert_eq!(c["selected"], 8);
-    assert_eq!(c["returned"], 8);
+    assert_eq!(c["selected"], 7);
+    assert_eq!(c["returned"], 7);
     assert!(labels(&v).iter().all(|(_, l)| l != "not_imported"), "{v}");
     assert_eq!(
         v["ok"]["results"]["imports_filter"],
         json!(["imported", "unknown"])
     );
     assert!(
-        v["text"].as_str().unwrap().contains("8 pass the filters"),
+        v["text"].as_str().unwrap().contains("7 pass the filters"),
         "{v}"
     );
 }
@@ -421,5 +603,5 @@ fn a_filtered_answer_pages_to_its_end() {
     let n = seen.len();
     seen.sort();
     seen.dedup();
-    assert_eq!((n, seen.len()), (8, 8), "{seen:?}");
+    assert_eq!((n, seen.len()), (7, 7), "{seen:?}");
 }
