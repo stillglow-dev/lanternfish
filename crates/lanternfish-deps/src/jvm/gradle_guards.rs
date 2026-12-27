@@ -503,14 +503,23 @@ impl Reader<'_> {
         };
         let own = (from..at).rev().find(|k| assigns(k) && !compares(*k));
         let from = own.map_or(from, |k| k + 1);
-        let toks = Rc::new(self.toks.get(from..at)?.to_vec());
-        // What follows the first one is read where nothing else does.
+        // All of `a && b && c()` have to hold; other operators behind the first
+        // one are not told apart.
+        let mut last = at;
         let mut more = false;
         let asks = self.is(at, '?') && !self.is(at + 1, ':');
-        let mut holds = self.is(at, '&') || asks;
+        let ands = self.is(at, '&');
+        let mut holds = ands || asks;
         let mut k = at + 2 - usize::from(asks);
         while k < i {
-            more |= operator(k);
+            if operator(k) {
+                if ands && self.is(k, '&') {
+                    last = k;
+                    k += 1;
+                } else {
+                    more = true;
+                }
+            }
             // `x ? a : b`
             if asks && self.is(k, ':') {
                 holds = false;
@@ -519,7 +528,7 @@ impl Reader<'_> {
         }
         Some(match more {
             true => Cond::Either(Rc::new(self.toks.get(from..i)?.to_vec())),
-            false => Cond::Is(toks, holds),
+            false => Cond::Is(Rc::new(self.toks.get(from..last)?.to_vec()), holds),
         })
     }
 
@@ -592,10 +601,13 @@ impl Reader<'_> {
                             asked.push(turn);
                             out.of.push((turn, Pred::Unknown));
                         }
-                        // Which one it is that is asked is not known.
+                        // Which one it is that is asked is not known, and it can
+                        // be any of those around.
                         Some(None)
                             if place.spread.as_ref().is_some_and(|s| s.over == Over::Any) =>
                         {
+                            out.of
+                                .extend(self.turns().into_iter().map(|t| (t, Pred::Unknown)));
                             out.more = true;
                         }
                         Some(None) => out.given.push(Pred::Unknown),
@@ -644,7 +656,7 @@ impl Reader<'_> {
                 plain.push(t.clone());
             }
         }
-        self.names_in(&plain).iter().any(|(name, _)| {
+        self.names_in(&plain).iter().any(|name| {
             !known(name)
                 && !name.starts_with(char::is_uppercase)
                 && !WORDS.contains(&name.as_str())
@@ -660,7 +672,7 @@ impl Reader<'_> {
         more.is_some_and(|more| {
             self.names_in(more)
                 .iter()
-                .any(|(name, _)| !self.is_declared(name) && name != "it")
+                .any(|name| !self.is_declared(name) && name != "it")
         })
     }
 
@@ -670,7 +682,7 @@ impl Reader<'_> {
     fn asked_beside(&self, toks: &[Tok]) -> Vec<usize> {
         const NAMES: &[&str] = &["name", "path", "displayName", "projectDir"];
         let mut out = Vec::new();
-        for (name, _) in self.names_in(toks) {
+        for name in self.names_in(toks) {
             let has = |b: &&Meaning| {
                 b.named.iter().any(|(known, _)| *known == name)
                     || (name == "it" && b.closure && b.named.is_empty() && b.it.is_some())
@@ -700,15 +712,14 @@ impl Reader<'_> {
         out
     }
 
-    /// The names in `toks` that are no members, those in texts too, each once
-    /// and with whether it is only in a text.
-    fn names_in(&self, toks: &[Tok]) -> Vec<(String, bool)> {
-        let mut out: Vec<(String, bool)> = Vec::new();
+    /// The names in `toks` that are no members, those in texts too, each once.
+    fn names_in(&self, toks: &[Tok]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
         let all = with_templates(toks, self.kotlin);
         for (k, t) in all.as_deref().unwrap_or(toks).iter().enumerate() {
             let member = k > 0 && all.as_deref().unwrap_or(toks)[k - 1].is_p('.');
-            if t.kind == Kind::Ident && !member && !out.iter().any(|(name, _)| *name == t.text) {
-                out.push((t.text.clone(), k >= toks.len()));
+            if t.kind == Kind::Ident && !member && !out.contains(&t.text) {
+                out.push(t.text.clone());
             }
         }
         out
@@ -717,7 +728,7 @@ impl Reader<'_> {
     /// What `toks` says of the texts of the loops that it asks.
     fn asked_of_texts(&self, toks: &[Tok]) -> Vec<(usize, Pred)> {
         let mut loops: Vec<(String, usize, Vec<String>)> = Vec::new();
-        for (name, _) in self.names_in(toks) {
+        for name in self.names_in(toks) {
             if let Some(Thing::Texts(all, Some(turn))) = self.thing_named(&name) {
                 loops.push((name, turn, all));
             }
@@ -730,7 +741,7 @@ impl Reader<'_> {
         let is_a_loop = |name: &str| loops.iter().any(|(known, _, _)| known == name);
         let asks = self.has_own_calls(toks) || self.asks_others(toks, is_a_loop);
         let constant = |name: &str, depth: usize| self.constant(name, depth);
-        let of = |(name, turn, all): &(String, usize, Vec<String>)| {
+        let of = |(_, turn, all): &(String, usize, Vec<String>)| {
             let (mut yes, mut open) = (Vec::new(), Vec::new());
             for text in all {
                 let known = expr.as_ref().filter(|_| all.len() <= MAX_TEXTS);
@@ -753,7 +764,6 @@ impl Reader<'_> {
                     None => open.push(text.clone()),
                 }
             }
-            let _ = name;
             (*turn, Pred::Among { yes, open, asks })
         };
         let mut out: Vec<(usize, Pred)> = Vec::new();
@@ -772,10 +782,7 @@ impl Reader<'_> {
         }
         let (a, b) = self.one_value(name).or_else(|| self.one_extra(name))?;
         let e = condition_of(self.toks.get(a..b.min(a + MAX_VALUE))?, self.kotlin)?;
-        let names = |other: &str, depth: usize| match self.thing_named(other) {
-            Some(Thing::Texts(_, Some(_))) => None,
-            _ => self.constant(other, depth),
-        };
+        let names = |other: &str, depth: usize| self.constant(other, depth);
         known_of(&e, self.kotlin, &names, depth + 1)
     }
 
@@ -960,7 +967,7 @@ impl Reader<'_> {
         depth > MAX_VALUES
             || value.len() > MAX_VALUE
             || !self.asks_of(value, Some(&own)).is_empty()
-            || self.names_in(value).iter().any(|(other, _)| {
+            || self.names_in(value).iter().any(|other| {
                 matches!(self.thing_named(other), Some(Thing::Texts(_, Some(_))))
                     || (other != name
                         && self.declared_after(other, 0).is_some()
