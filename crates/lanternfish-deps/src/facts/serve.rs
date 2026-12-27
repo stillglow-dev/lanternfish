@@ -422,7 +422,7 @@ pub fn build_facts(
     ff: &FactFilters,
     vis: &Visible,
 ) -> Result<BuildFactsOut> {
-    if !vis.sees_ref(repo, ref_name) || !query::repo_exists(conn, repo)? {
+    if !vis.sees_ref(repo, ref_name) || !query::in_graph(conn, repo, vis)? {
         bail!("unknown repo {repo:?}");
     }
     let Some(sid) = snapshot_id(conn, repo, ref_name)? else {
@@ -657,7 +657,7 @@ pub fn snapshot_model(
     ref_name: &str,
     vis: &Visible,
 ) -> Result<Option<SnapshotModel>> {
-    if !vis.sees_ref(repo, ref_name) || !query::repo_exists(conn, repo)? {
+    if !vis.sees_ref(repo, ref_name) || !query::in_graph(conn, repo, vis)? {
         bail!("unknown repo {repo:?}");
     }
     let Some(sid) = snapshot_id(conn, repo, ref_name)? else {

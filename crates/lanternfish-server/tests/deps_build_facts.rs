@@ -1618,6 +1618,33 @@ fn carol_reads_hidden_refs_as_absent_ones() {
     oracle_case("carol", CAROL, fixture().carol(), CAROL_TAINT);
 }
 
+/// Build facts without a ref are those of the default branch. For who does not
+/// see that branch there are none, and the answer names the refs they see; a
+/// repository of which they see nothing is an unknown one.
+#[test]
+fn build_facts_without_a_ref_name_only_refs_that_are_seen() {
+    let rules = ["m/bom-a@refs/heads/rel2", "m/self@refs/heads/main"];
+    let c = restricted_core(fixture().full(), &[("dave", &rules)]);
+    let ask = |args: Value| answer(&c, &Principal::user("dave"), "lf_deps_build_facts", &args);
+    let got = ask(json!({"repo": "m/bom-a"}));
+    assert_eq!(got["err"]["error"]["code"], "unknown_ref", "{got}");
+    assert!(got.to_string().contains("refs/heads/rel2"), "{got}");
+    assert!(!got.to_string().contains("main"), "{got}");
+    let got = ask(json!({"repo": "m/bom-a", "ref": "rel2"}));
+    assert_eq!(got["ok"]["results"]["ref"], "refs/heads/rel2", "{got}");
+    // One branch of two is seen, and it is the default.
+    let got = ask(json!({"repo": "m/self"}));
+    assert_eq!(got["ok"]["results"]["ref"], "refs/heads/main", "{got}");
+    assert!(!got.to_string().contains("selfrel"), "{got}");
+    let absent = ask(json!({"repo": "m/nope"}));
+    let hidden = ask(json!({"repo": "m/sup"}));
+    assert!(absent["err"].is_object(), "{absent}");
+    assert_eq!(
+        hidden.to_string().replace("m/sup", "m/nope"),
+        absent.to_string()
+    );
+}
+
 /// Every edge `lf_deps_dependents` lists (transitive included, every ref)
 /// is a row of `lf_deps_resolved_versions` over the same refs, for `who`.
 fn every_dependent_is_a_row(core: &Core, who: &str, coordinate: &str) {

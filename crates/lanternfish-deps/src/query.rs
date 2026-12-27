@@ -41,17 +41,8 @@ pub enum Visible {
 }
 
 impl Visible {
-    /// Whether some ref of `repo` may be shown (the repo itself is known to
-    /// the caller).
-    pub fn sees(&self, repo: &str) -> bool {
-        match self {
-            Visible::All => true,
-            Visible::Only(s) => s.contains(repo),
-            Visible::Refs(s) => s.iter().any(|(r, _)| r == repo),
-        }
-    }
-
-    /// Whether facts of `repo` at `ref_name` may be shown.
+    /// Whether facts of `repo` at `ref_name` may be shown. Of a repo as a
+    /// whole [`in_graph`] says whether an answer may name it.
     pub fn sees_ref(&self, repo: &str, ref_name: &str) -> bool {
         match self {
             Visible::All => true,
@@ -672,7 +663,15 @@ impl<'a> Targets<'a> {
         if of.is_empty() {
             of.push(repo.to_string());
         }
-        of.retain(|r| self.vis.sees(r));
+        if !matches!(self.vis, Visible::All) {
+            let mut seen = Vec::with_capacity(of.len());
+            for r in of {
+                if in_graph(self.conn, &r, self.vis)? {
+                    seen.push(r);
+                }
+            }
+            of = seen;
+        }
         let of = Rc::new(of);
         let mut by_url = self.by_url.borrow_mut();
         by_url.insert(repo.to_string(), of.clone());
@@ -1450,7 +1449,7 @@ pub fn dependencies(
     f: &Filters,
     vis: &Visible,
 ) -> Result<DependenciesOut> {
-    if !vis.sees(repo) || !repo_exists(conn, repo)? {
+    if !in_graph(conn, repo, vis)? {
         bail!("unknown repo {repo:?}");
     }
     let rows: Vec<DepRow> = dep_rows(conn, "s.repo_id = ?1", &[&repo])?
@@ -1512,10 +1511,23 @@ pub fn snapshot_refs(conn: &Connection) -> Result<HashMap<(String, String), Stri
     Ok(rows)
 }
 
-pub(crate) fn repo_exists(conn: &Connection, repo: &str) -> Result<bool> {
-    Ok(conn
-        .prepare_cached("SELECT 1 FROM snapshot WHERE repo_id = ?1")?
-        .exists(params![repo])?)
+/// Whether `repo` is in the graph for this caller: the graph was built with
+/// a ref of it that `vis` sees, read or only recorded (a graph of the default
+/// branches has the names of the other refs too). A repo of which it has only
+/// other refs is one that is not there, also for who sees it elsewhere.
+pub(crate) fn in_graph(conn: &Connection, repo: &str, vis: &Visible) -> Result<bool> {
+    let mut of = "SELECT ref_name FROM snapshot WHERE repo_id = ?1".to_string();
+    if crate::store::has_fork_refs(conn)? {
+        of += " UNION ALL SELECT ref_name FROM fork_ref WHERE repo_id = ?1";
+    }
+    let mut st = conn.prepare_cached(&of)?;
+    let mut rows = st.query(params![repo])?;
+    while let Some(r) = rows.next()? {
+        if vis.sees_ref(repo, r.get_ref(0)?.as_str()?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The stored code of [`crate::model::DiagCode::ExternalParent`].
@@ -1644,14 +1656,14 @@ pub fn publishes(
     f: &Filters,
     vis: &Visible,
 ) -> Result<PublishesOut> {
-    if !vis.sees(repo) || !repo_exists(conn, repo)? {
+    if !in_graph(conn, repo, vis)? {
         bail!("unknown repo {repo:?}");
     }
     let users = dependent_repos_by_coordinate(conn, vis)?;
     let mut st = conn.prepare(
         "SELECT p.ecosystem, p.name, p.version, p.confidence, m.manifest_path, s.ref_name, p.path, p.line
            FROM publication p JOIN module m ON m.id = p.module_id JOIN snapshot s ON s.id = p.snapshot_id
-          WHERE s.repo_id = ?1 AND p.indexed = 1",
+          WHERE s.repo_id = ?1 AND p.indexed = 1 ORDER BY p.id",
     )?;
     let mut results = st
         .query_map(params![repo], |r| {
@@ -1706,7 +1718,7 @@ pub fn publishes(
            FROM module m JOIN snapshot s ON s.id = m.snapshot_id
           WHERE s.repo_id = ?1 AND m.ecosystem <> 'git-submodule'
             AND NOT EXISTS (SELECT 1 FROM publication p WHERE p.module_id = m.id AND p.indexed = 1)
-          ORDER BY CASE m.role WHEN 'primary' THEN 0 ELSE 1 END, m.manifest_path",
+          ORDER BY CASE m.role WHEN 'primary' THEN 0 ELSE 1 END, m.manifest_path, m.id",
     )?;
     let mut non = st
         .query_map(params![repo], |r| {
@@ -1861,30 +1873,26 @@ fn resolve_clone_url(
     vis: &Visible,
 ) -> Result<ResolveOut> {
     let eco = coordinate.ecosystem.as_str();
-    let mut st =
-        conn.prepare_cached("SELECT repo_id, clone_url, is_fork FROM repo ORDER BY repo_id")?;
-    let candidates: Vec<CandidateOut> = st
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, bool>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|(repo, url, _)| vis.sees(repo) && canonical_git_url(url) == coordinate.name)
-        .map(|(repo, _, _stored)| CandidateOut {
+    let mut st = conn.prepare_cached("SELECT repo_id, clone_url FROM repo ORDER BY repo_id")?;
+    let mut candidates: Vec<CandidateOut> = Vec::new();
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let (repo, url): (String, String) = (r.get(0)?, r.get(1)?);
+        if canonical_git_url(&url) != coordinate.name
+            || !(matches!(vis, Visible::All) || in_graph(conn, &repo, vis)?)
+        {
+            continue;
+        }
+        candidates.push(CandidateOut {
             is_fork: false,
             repo,
             manifest_path: String::new(),
             version: None,
             confidence: "exact".into(),
             cite: None,
-        })
-        .collect();
+        });
+    }
     // `is_fork` as the caller's fork view has it, not as stored (R44).
-    let mut candidates = candidates;
     let mut notes = Vec::new();
     if !candidates.is_empty() {
         let fc = fork_view(conn, vis)?;
@@ -1968,7 +1976,7 @@ pub fn resolve(conn: &Connection, coordinate: &Coordinate, vis: &Visible) -> Res
                 p.line, p.indexed, m.role, r.fork_cluster
            FROM publication p JOIN module m ON m.id = p.module_id JOIN snapshot s ON s.id = p.snapshot_id
            JOIN repo r ON r.repo_id = s.repo_id
-          WHERE p.ecosystem = ?1 AND p.name = ?2",
+          WHERE p.ecosystem = ?1 AND p.name = ?2 ORDER BY p.id",
     )?;
     type PubRow = (
         String,
@@ -2073,11 +2081,8 @@ pub fn resolve(conn: &Connection, coordinate: &Coordinate, vis: &Visible) -> Res
     });
     let mut fork_clusters = Vec::new();
     for cl in clusters {
-        let members: Vec<String> = forks.get()?.clusters.clusters[cl]
-            .iter()
-            .filter(|r| vis.sees(r))
-            .cloned()
-            .collect();
+        // Of repos with a ref that the caller sees ([`fork_view`]).
+        let members = forks.get()?.clusters.clusters[cl].clone();
         if members.len() > 1 {
             fork_clusters.push(members);
         }
@@ -2276,7 +2281,7 @@ pub fn impact(
     f: &Filters,
     vis: &Visible,
 ) -> Result<ImpactResult> {
-    if !vis.sees(repo) || !repo_exists(conn, repo)? {
+    if !in_graph(conn, repo, vis)? {
         bail!("unknown repo {repo:?}");
     }
     // Caller-controlled (an MCP parameter): no witness path is longer than
@@ -2404,7 +2409,8 @@ pub fn impact(
     // then the strongest exposure and form (parallel rows of one scope, e.g.
     // Gradle `api` and `implementation` of one coordinate: the dependency is
     // published as the strongest of them, so the strongest is a witness),
-    // then coordinate, then cite.
+    // then coordinate, then cite, then the order of the graph: two modules can
+    // have a dependency on the same line.
     let witness_form = |e: &Edge| {
         let eco = e.coordinate.split(':').next().unwrap_or("");
         let (x, _) = crate::facts::exposure::exposure(eco, &e.scope, e.published.as_ref());
@@ -2422,6 +2428,7 @@ pub fn impact(
                 .then_with(|| witness_form(b).cmp(&witness_form(a)))
                 .then_with(|| a.coordinate.cmp(&b.coordinate))
                 .then_with(|| a.cite.cmp(&b.cite))
+                .then_with(|| a.dep_id.cmp(&b.dep_id))
         });
     }
     // Forward reachability from `repo`, to name cycles.
@@ -3504,6 +3511,132 @@ mod tests {
         }
         // Verdicts are told at all, so the comparison is not an empty one.
         assert!(told > 8, "{told}");
+    }
+
+    /// Rows that are equal in all that they are sorted by come in the order of
+    /// the graph, whatever other repositories it holds.
+    #[test]
+    fn equal_rows_keep_their_order_in_graphs_of_any_size() {
+        const REFS: [&str; 4] = [
+            "refs/heads/main",
+            "refs/heads/dev",
+            "refs/heads/z",
+            "refs/tags/v1",
+        ];
+        // `h/a` publishes one package on four refs, with a copy of it in a
+        // folder. `h/b` depends on it on one line of two modules, each with a
+        // package of its own, and `h/c` on one of these. `others` more
+        // repositories publish `each` packages.
+        let build = |others: usize, each: usize, same: bool| {
+            let mut corpus = Corpus::default();
+            let mut add = |id: String, refs: &[&str], out: &dyn Fn(usize) -> ParseOutput| {
+                let commits = refs.iter().map(|r| format!("{id}-{r}"));
+                corpus.repos.push(RepoMeta {
+                    repo_id: id.clone(),
+                    clone_url: format!("https://{id}.git"),
+                    ref_commits: commits.collect(),
+                    ref_names: refs.iter().map(|r| r.to_string()).collect(),
+                    default_branch: refs[0].into(),
+                    history: Default::default(),
+                });
+                for (n, r) in refs.iter().enumerate() {
+                    corpus.snapshots.push(SnapshotResult {
+                        snapshot: SnapshotId {
+                            repo_id: id.clone(),
+                            ref_name: r.to_string(),
+                            commit: format!("{id}-{r}"),
+                        },
+                        files_read: BTreeMap::new(),
+                        bytes_read: 0,
+                        output: out(n),
+                        facts: Default::default(),
+                    });
+                }
+            };
+            add("h/a".into(), &REFS, &|n| {
+                let mut r = Repo::new("h/a");
+                let m = r.module(Ecosystem::Npm, "package.json", ModuleRole::Primary);
+                r.publish(m, "npm:lib", Some(&format!("1.0.{n}")));
+                let v = r.module(Ecosystem::Npm, "v/package.json", ModuleRole::Vendored);
+                r.publish(v, "npm:lib", Some("1.0.0"));
+                r.module(Ecosystem::Npm, "w/package.json", ModuleRole::Primary);
+                r.out
+            });
+            add("h/b".into(), &REFS[..1], &|_| {
+                let mut r = Repo::new("h/b");
+                for (file, name) in [("x/package.json", "npm:x"), ("y/package.json", "npm:y")] {
+                    let m = r.module(Ecosystem::Npm, file, ModuleRole::Primary);
+                    r.publish(m, name, Some("1.0.0"));
+                    r.depend(m, "npm:lib", "^1", Scope::Compile, DepSource::Declared);
+                    let of = r.out.dependencies.last_mut().unwrap();
+                    of.provenance = prov("both.json", 7);
+                }
+                r.out
+            });
+            add("h/c".into(), &REFS[..1], &|_| {
+                let mut r = Repo::new("h/c");
+                let m = r.module(Ecosystem::Npm, "package.json", ModuleRole::Primary);
+                r.depend(m, "npm:y", "^1", Scope::Compile, DepSource::Declared);
+                r.out
+            });
+            for n in 0..others {
+                add(format!("h/o{n:03}"), &REFS[..1], &|_| {
+                    let mut r = Repo::new("h/o");
+                    let m = r.module(Ecosystem::Npm, "package.json", ModuleRole::Primary);
+                    for k in 0..each {
+                        let own = format!("npm:o{n}-{k}");
+                        r.publish(m, if same { "npm:lib" } else { &own }, Some("1.0.0"));
+                    }
+                    r.depend(m, "npm:x", "^1", Scope::Compile, DepSource::Declared);
+                    r.out
+                });
+            }
+            let resolved = resolve::resolve(&mut corpus);
+            let mut conn = Connection::open_in_memory().unwrap();
+            store::write_conn(&mut conn, &corpus, &resolved, &[]).unwrap();
+            conn
+        };
+        let mut refs: HashSet<(String, String)> = REFS
+            .iter()
+            .map(|r| ("h/a".to_string(), r.to_string()))
+            .collect();
+        refs.extend(["h/b", "h/c"].map(|id| (id.to_string(), REFS[0].to_string())));
+        let vis = Visible::Refs(refs);
+        let told = |conn: &Connection| {
+            let lib = parse_coordinate("npm:lib").unwrap();
+            let mut out = Vec::new();
+            for limit in [1, 3, 100] {
+                let f = Filters {
+                    limit,
+                    include_nonprimary: true,
+                    ..Filters::default()
+                };
+                let text = |v: serde_json::Result<String>| v.unwrap();
+                let p = publishes(conn, "h/a", &f, &vis).unwrap();
+                out.push(text(serde_json::to_string_pretty(&p)));
+                let d = dependents(conn, &lib, None, &f, &vis).unwrap();
+                out.push(text(serde_json::to_string_pretty(&d)));
+                let i = impact(conn, "h/a", &IMPACT_DEFAULT_SCOPES, 5, &f, &vis).unwrap();
+                out.push(text(serde_json::to_string_pretty(&i)));
+            }
+            let r = resolve(conn, &lib, &vis).unwrap();
+            out.push(serde_json::to_string_pretty(&r).unwrap());
+            out
+        };
+        let alone = told(&build(0, 0, false));
+        // The last `impact`, that of the highest limit.
+        let all = &alone[alone.len() - 2];
+        assert!(all.contains("h/c"), "{all}");
+        for others in [1, 5, 50] {
+            for each in [0, 1, 20] {
+                for same in [false, true] {
+                    let got = told(&build(others, each, same));
+                    for (n, (x, y)) in got.iter().zip(&alone).enumerate() {
+                        assert_eq!(x, y, "answer {n}, {others} others with {each}, {same}");
+                    }
+                }
+            }
+        }
     }
 
     fn only(repos: &[&str]) -> Visible {
