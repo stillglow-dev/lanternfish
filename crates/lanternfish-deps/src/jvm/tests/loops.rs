@@ -1513,6 +1513,7 @@ fn a_condition_on_a_project_in_a_variable_of_a_loop_counts() {
             "if (p.name.length() > 1) return\n project(':c-bom').@D@",
             "c-bom?",
         ),
+        ("if (p.name == n) project(':c-bom').@D@", "c-bom?"),
         ("if (p.name == 'z') project(':c-bom').@D@", ""),
         ("if (p.name == 'a') project(':c-bom').@D@", "c-bom"),
     ];

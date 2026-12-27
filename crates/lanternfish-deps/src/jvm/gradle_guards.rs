@@ -860,7 +860,12 @@ impl Reader<'_> {
         let expr = condition_of(toks, self.kotlin);
         let expr = expr.filter(|_| !self.has_own_calls(toks));
         let is_a_loop = |name: &str| loops.iter().any(|(known, _, _)| known == name);
-        let asks = self.has_own_calls(toks) || self.asks_others(toks, is_a_loop);
+        // So is a project that goes by one: `p.name == n`.
+        let of_a_loop = |name: &str| {
+            let spread = self.project_named(name).and_then(|place| place.spread);
+            is_a_loop(name) || spread.is_some_and(|spread| !goes_by(&spread).is_empty())
+        };
+        let asks = self.has_own_calls(toks) || self.asks_others(toks, of_a_loop);
         let constant = |name: &str, depth: usize| self.constant(name, depth);
         let of = |(_, turn, all): &(String, usize, Vec<String>)| {
             let (mut yes, mut open) = (Vec::new(), Vec::new());
