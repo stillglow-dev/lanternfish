@@ -561,21 +561,35 @@ impl Reader<'_> {
                     continue;
                 }
             };
+            let toks = &self.with_values(toks);
             let looks = |toks: &[Tok]| toks.iter().any(|t| t.is_id("findProject"));
             // `def p = findProject(":x")`, `if (p)`
             let is_found = |name: &String| {
                 let value = self.one_value(name).and_then(|(a, b)| self.toks.get(a..b));
                 value.is_some_and(looks)
             };
-            if holds.is_some() && (looks(toks) || self.names_in(toks).iter().any(is_found)) {
-                out.given.push(Pred::IfThere);
+            if holds.is_some()
+                && (looks(toks)
+                    || self.names_in(toks).iter().any(is_found)
+                    || self.asked_if_there(toks).is_some())
+            {
+                // `if (p == null)`: what comes then is run without it.
+                let there = self.asked_if_there(toks);
+                out.given
+                    .push(match there.is_some_and(|there| Some(there) != holds) {
+                        true => Pred::Not(Rc::new(Pred::IfThere)),
+                        false => Pred::IfThere,
+                    });
+                if there.is_some() {
+                    continue;
+                }
             }
             let is = |pred: Pred| match holds {
                 Some(true) => pred,
                 Some(false) => Pred::Not(Rc::new(pred)),
                 None => Pred::Unknown,
             };
-            let toks = &self.with_values(toks);
+            let toks = self.of_one_there(toks);
             let (own, sure) = self.own_project();
             let before = (out.of.len(), out.given.len());
             // The texts that a loop goes over.
@@ -631,25 +645,34 @@ impl Reader<'_> {
                 }
             } else {
                 for place in self.asks_of(toks, Some(&own)) {
-                    match place.spread.as_ref().map(goes_by) {
+                    let Some(spread) = &place.spread else {
                         // It asks its own project for its name alone, in a way that
                         // is not read, or for something else.
-                        None if sure && self.asks_the_name(toks) => out.given.push(Pred::Unknown),
-                        None => out.more = true,
-                        Some(Some(turn)) => {
-                            asked.push(turn);
-                            out.of.push((turn, Pred::Unknown));
+                        match sure && self.asks_the_name(toks) {
+                            true => out.given.push(Pred::Unknown),
+                            false => out.more = true,
+                        }
+                        continue;
+                    };
+                    let turns = goes_by(spread);
+                    match () {
+                        () if !turns.is_empty() => {
+                            asked.extend(&turns);
+                            let by = spread.by.as_ref();
+                            let open = |turn: usize| match by.filter(|(by, _)| *by == turn) {
+                                Some((_, texts)) => of_none(texts),
+                                None => Pred::Unknown,
+                            };
+                            out.of.extend(turns.iter().map(|t| (*t, open(*t))));
                         }
                         // Which one it is that is asked is not known, and it can
                         // be any of those around.
-                        Some(None)
-                            if place.spread.as_ref().is_some_and(|s| s.over == Over::Any) =>
-                        {
-                            out.of
-                                .extend(self.turns().into_iter().map(|t| (t, Pred::Unknown)));
+                        () if spread.over == Over::Any => {
+                            let turns = self.turns().into_iter();
+                            out.of.extend(turns.map(|t| (t, Pred::Unknown)));
                             out.more = true;
                         }
-                        Some(None) => out.given.push(Pred::Unknown),
+                        () => out.given.push(Pred::Unknown),
                     }
                 }
             }
@@ -662,6 +685,64 @@ impl Reader<'_> {
             out.more |= before == (out.of.len(), out.given.len());
         }
         out
+    }
+
+    /// Whether `toks` asks if a project is there and nothing else, and what it is
+    /// where there is one: `p`, `p != null`, `!(p == null)`.
+    fn asked_if_there(&self, toks: &[Tok]) -> Option<bool> {
+        let (mut toks, mut holds) = (toks, true);
+        loop {
+            match toks {
+                [not, rest @ ..] if not.is_p('!') => (toks, holds) = (rest, !holds),
+                [open, inner @ .., close] if open.is_p('(') && close.is_p(')') => {
+                    let mut depth = 0i32;
+                    let whole = inner.iter().all(|t| {
+                        depth += i32::from(t.is_p('(')) - i32::from(t.is_p(')'));
+                        depth >= 0
+                    });
+                    if !whole {
+                        return None;
+                    }
+                    toks = inner;
+                }
+                _ => break,
+            }
+        }
+        let name = match toks {
+            [name] if !self.kotlin => name,
+            [name, sign, equal, null] if equal.is_p('=') && null.is_id("null") => {
+                if sign.is_p('=') {
+                    holds = !holds;
+                } else if !sign.is_p('!') {
+                    return None;
+                }
+                name
+            }
+            _ => return None,
+        };
+        // The root project has no `parent`.
+        let is_one = name.kind == Kind::Ident && !name.is_id("parent");
+        (is_one && self.project_named(&name.text).is_some()).then_some(holds)
+    }
+
+    /// `toks` without the first part of `p != null && x` and `p == null || x`:
+    /// what is asked of one that is there.
+    fn of_one_there<'c>(&self, toks: &'c [Tok]) -> &'c [Tok] {
+        let sign = |c: char| {
+            let twice = |k: &usize| toks[*k].is_p(c) && toks.get(k + 1).is_some_and(|t| t.is_p(c));
+            (1..toks.len().min(6)).find(twice)
+        };
+        let of = |at: Option<usize>, there: bool| {
+            let at = at?;
+            let rest = toks.get(at + 2..).filter(|rest| !rest.is_empty())?;
+            // `a && b || c` is another thing.
+            let other = if there { '|' } else { '&' };
+            let alone = !rest.iter().any(|t| t.is_p(other));
+            (alone && self.asked_if_there(&toks[..at]) == Some(there)).then_some(rest)
+        };
+        of(sign('&'), true)
+            .or_else(|| of(sign('|'), false))
+            .unwrap_or(toks)
     }
 
     /// Whether the name or the path of a project is asked for in `toks`, and
@@ -745,7 +826,8 @@ impl Reader<'_> {
                 let asks = self.asks_of(head, Some(&own));
                 out.extend(
                     asks.iter()
-                        .filter_map(|place| goes_by(place.spread.as_ref()?)),
+                        .filter_map(|place| place.spread.as_ref())
+                        .flat_map(goes_by),
                 );
             }
         }
@@ -1009,6 +1091,7 @@ impl Reader<'_> {
         depth > MAX_VALUES
             || value.len() > MAX_VALUE
             || !self.asks_of(value, Some(&own)).is_empty()
+            || self.asked_if_there(value).is_some()
             || self.names_in(value).iter().any(|other| {
                 matches!(self.thing_named(other), Some(Thing::Texts(_, Some(_))))
                     || (other != name
@@ -1189,12 +1272,20 @@ impl Reader<'_> {
             if out.len() == MAX_ONLY {
                 return vec![Pred::Unknown];
             }
-            if !out.contains(pred) {
+            // The project of the script is there, whichever one is not.
+            let absent = matches!(pred, Pred::Not(one) if **one == Pred::IfThere);
+            if !out.contains(pred) && !(absent && place.spread.is_none()) {
                 out.push(pred.clone());
             }
         }
         // Some element of each other loop has to come to it.
         let mut turns: Vec<usize> = all().flat_map(|g| g.of.iter().map(|(t, _)| *t)).collect();
+        // One over nothing is not run at all.
+        let nothing = |thing: &Thing| matches!(thing, Thing::Texts(all, Some(_)) if all.is_empty());
+        let never = |b: &&Meaning| {
+            b.turn && (b.it.iter().any(nothing) || b.named.iter().any(|(_, t)| nothing(t)))
+        };
+        turns.extend(self.open.iter().filter(never).map(|b| b.open));
         turns.sort_unstable();
         turns.dedup();
         let spread = place.spread.as_ref();
@@ -1381,9 +1472,10 @@ impl Reader<'_> {
                 left.add(mark.guard);
             }
         }
-        let all = left.given.len();
-        left.given.retain(|pred| *pred != Pred::IfThere);
-        let looks_first = left.given.len() < all;
+        let absent = Pred::Not(Rc::new(Pred::IfThere));
+        let looks_first = left.given.contains(&absent);
+        let is_there = left.given.contains(&Pred::IfThere);
+        (left.given).retain(|pred| *pred != Pred::IfThere && *pred != absent);
         // `val x = name.y ?: return`
         let elvis = (i.checked_sub(2)).filter(|k| self.is(*k, '?') && self.is(k + 1, ':'));
         if let Some(elvis) = elvis {
@@ -1418,12 +1510,17 @@ impl Reader<'_> {
             .filter(|turn| self.is_said_twice(**turn, &left));
         let sides = turns.len() - twice.count() + usize::from(!left.given.is_empty());
         let more = left.more || sides > 1;
-        if sides == 0 && !looks_first {
+        if sides == 0 && !looks_first && !is_there {
             return;
         }
         let mut rest = Guard::default();
-        // `if (p == null) return` looks if it is there for what follows.
-        rest.given.extend(looks_first.then_some(Pred::IfThere));
+        // `if (p == null) return` looks if it is there for what follows, and
+        // behind `if (p != null) return` it is not.
+        if looks_first {
+            rest.given.push(Pred::IfThere);
+        } else if sides == 0 {
+            rest.given.push(absent);
+        }
         for turn in turns {
             let of = left.of.iter().filter(|(of, _)| *of == turn);
             let of = of.map(|(_, pred)| pred.clone()).collect();
@@ -1593,10 +1690,20 @@ fn holds(pred: &Pred, text: &str) -> Option<bool> {
     }
 }
 
-/// The loop that decides which projects these are.
-fn goes_by(spread: &Spread) -> Option<usize> {
+/// The loops that decide which projects these are.
+fn goes_by(spread: &Spread) -> Vec<usize> {
     let by = spread.by.as_ref().map(|(turn, _)| *turn);
-    spread.turn.or(by)
+    spread.turn.into_iter().chain(by).collect()
+}
+
+/// That it is not known which of `texts` meet a condition on the project that
+/// each of them is of.
+fn of_none(texts: &[String]) -> Pred {
+    Pred::Among {
+        yes: Vec::new(),
+        open: texts.to_vec(),
+        asks: false,
+    }
 }
 
 /// What `pred` says of the projects `paths` as a condition on `texts`, each of

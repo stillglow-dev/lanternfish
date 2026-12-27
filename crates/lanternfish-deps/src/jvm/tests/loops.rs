@@ -834,6 +834,11 @@ fn what_a_project_is_asked_to_have_is_looked_for() {
         "subprojects {{ afterEvaluate {{ if (!plugins.hasPlugin('java')) {{ {dep} }} }} }}\n"
     );
     assert_eq!(rows(&not, "plugins { id 'java' }", false), [b]);
+    let none = not.replace(
+        "!plugins.hasPlugin('java')",
+        "extensions.findByName('java') == null",
+    );
+    assert_eq!(rows(&none, "plugins { id 'java' }", false), [b]);
     let named = format!(
         "subprojects {{ afterEvaluate {{ p ->\n def e = p.extensions.findByName('android')\n if (e != null && p.name == 'a') p.{dep} }} }}\n"
     );
@@ -1229,6 +1234,14 @@ fn what_decides_is_told_from_what_looks_like_it() {
                 "def l = ['a']\nif (l.contains('b')) l << 'c-bom'\nl << 'b'\nsubprojects { if (name in l) { @D@ } }",
                 "a? b? c-bom?",
             ),
+            (
+                "['a', 'b'].each { n -> subprojects { p -> if (n == 'a') if (p.name == 'b') return\n p.@D@ } }",
+                "a b? c-bom",
+            ),
+            (
+                "subprojects { if (name != 'b') if (name == 'a') return\ndependencies.api 'g:c:1' }",
+                "b c-bom",
+            ),
         ],
     );
     // Which of two loops leaves out the project is not told apart.
@@ -1247,6 +1260,10 @@ fn what_decides_is_told_from_what_looks_like_it() {
             (
                 "val m = \"a\"\nlistOf(z).forEach { m -> listOf(\"a\", \"b\").forEach { n -> if (n != m) project(\":$n\") { @D@ } } }",
                 "a? b?",
+            ),
+            (
+                "subprojects { fun f(n: String): Triple<Map<String, List<String>>, List<String>, Set<String>>? { if (name == \"a\") return null\n return null }\n @D@ }",
+                "a b c-bom",
             ),
             (
                 "fun f(n: String): List<*>? { if (name == \"a\") return null\n return null }\n@D@",
@@ -1292,6 +1309,23 @@ fn a_condition_on_the_outer_loop_counts_in_the_inner_one() {
         ),
         (
             "subprojects { p -> p.childProjects.values().each { q -> if (p.name == 'a') q.@ } }",
+            "a/x? a? b/y? b?",
+        ),
+        (
+            "allprojects { p -> p.childProjects.values().each { q -> q.@ } }",
+            "a a/x b b/y",
+        ),
+        (
+            "allprojects { p -> if (p.name == 'a') p.childProjects.values().each { q -> q.@ } }",
+            "a/x? a? b/y? b?",
+        ),
+        ("childProjects.values().each { q -> q.@ }", "a b"),
+        (
+            "['a', 'b'].each { n -> project(\":$n\") { p -> if (p.name == 'a') p.subprojects { @ } } }",
+            "a/x?",
+        ),
+        (
+            "configure([project(':a'), project(':b')]) { p -> if (p.name == 'a') p.allprojects { @ } }",
             "a/x? a? b/y? b?",
         ),
     ] {
@@ -1340,7 +1374,7 @@ fn a_condition_on_the_name_of_a_configuration_counts() {
     ] {
         assert_eq!(is_forced(&format!("{cond} {force}")), want, "{cond}");
         let kept = format!(
-            "def k = configurations[c]\n println k.name\n {cond} k.resolutionStrategy.force 'g:c:2'"
+            "def k = configurations[c]\n k.resolutionStrategy.force 'g:z:1'\n {cond} k.resolutionStrategy.force 'g:c:2'"
         );
         assert_eq!(is_forced(&kept), want, "{cond}");
     }
@@ -1350,7 +1384,9 @@ fn a_condition_on_the_name_of_a_configuration_counts() {
 #[test]
 fn a_pattern_that_is_not_read_leaves_the_folder_open() {
     let rows = |files: &str, does: &str, root: &str| {
-        let settings = format!("include 'mods:x', 'a'\n{files}.each {{ f -> {does} }}\n");
+        let settings = format!(
+            "include 'mods:x', 'a'\ndef l = ['q/build.gradle']\nif (z) l << '*/build.gradle'\n{files}.each {{ f -> {does} }}\n"
+        );
         let root = format!("{root} {{ dependencies {{ api 'g:c:1' }} }}\n");
         rows_of_c(&[
             ("settings.gradle", settings.as_str()),
@@ -1371,7 +1407,7 @@ fn a_pattern_that_is_not_read_leaves_the_folder_open() {
             open,
         ),
         (
-            "fileTree(dir: 'mods', include: 'q/build.gradle', includes: z)",
+            "fileTree(dir: 'mods', include: 'q/build.gradle', includes: l)",
             open,
         ),
         (
@@ -1435,6 +1471,25 @@ fn a_condition_on_a_project_in_a_variable_of_a_loop_counts() {
         ("if (p.hasProperty('z')) return\n p.@D@", "a b"),
         ("if (p != null) p.@D@", "a b"),
         ("if (!p) return\n p.@D@", "a b"),
+        // It is there, and what would come without it is not known.
+        ("if (p == null) return\n p.@D@", "a b"),
+        ("if (p != null) return\n p.@D@", "a? b?"),
+        (
+            "if (p != null) { p.@D@ } else { project(':c-bom').@D@ }",
+            "a b c-bom?",
+        ),
+        ("def s = p != null\n if (!s) p.@D@", "a? b?"),
+        ("def s = p != null\n if (!(s)) return\n p.@D@", "a b"),
+        ("if (p != null && p.name == 'a') return\n p.@D@", "b"),
+        ("if (p == null || p.name == 'a') return\n p.@D@", "b"),
+        (
+            "if (p != null && z || p.name == 'a') return\n p.@D@",
+            "b?",
+        ),
+        (
+            "if (p.name.length() > 1) return\n project(':c-bom').@D@",
+            "c-bom?",
+        ),
         ("if (p.name == 'z') project(':c-bom').@D@", ""),
         ("if (p.name == 'a') project(':c-bom').@D@", "c-bom"),
     ];
@@ -1469,10 +1524,52 @@ fn a_condition_on_a_project_in_a_variable_of_a_loop_counts() {
                 "for (n in listOf(\"a\", \"b\")) { val p = project(\":$n\")\n if (p == project(\":a\")) continue\n p.@D@ }",
                 "b",
             ),
+            // Its names are those of the script: `apply` is for plugins.
+            (
+                "listOf(\"a\", \"b\").forEach { n -> project(\":$n\").apply { if (name == \"a\") return@apply\n @D@ } }",
+                "root?",
+            ),
+            (
+                "listOf(\"a\", \"b\").forEach { n -> val p = project(\":$n\")\n p.run { if (Regex(\"a.*\").matches(name)) return@run\n p.@D@ } }",
+                "a? b?",
+            ),
+            (
+                "listOf(\"a\", \"b\").filter { it == \"b\" && it.contains(\"a\") }.forEach { n -> @D@ }",
+                "",
+            ),
             (
                 "listOf(\"a\", \"b\").forEach { n -> project(\":$n\").also { if (it.name != \"a\") it.@D@ } }",
                 "b",
             ),
         ],
     );
+}
+
+/// What is put into a list of settings is found in it, once it has been asked
+/// too, and an element that is not known may be any text.
+#[test]
+fn what_a_list_of_settings_has_is_known_after_it_is_changed() {
+    for (does, root, want) in [
+        (
+            "def l = ['a', 'q']\nif (l.contains('a')) l << 'z'\nif (l.contains('z')) include 'c'",
+            "subprojects",
+            vec!["a/build.gradle", "b/build.gradle", "c/build.gradle"],
+        ),
+        (
+            "def l = [z, 'p']\nif (!l.contains('q')) project(':b').projectDir = file('a')",
+            "project(':b')",
+            vec!["b/build.gradle?"],
+        ),
+    ] {
+        let settings = format!("include 'a', 'b'\n{does}\n");
+        let root = format!("{root} {{ dependencies {{ api 'g:c:1' }} }}\n");
+        let rows = rows_of_c(&[
+            ("settings.gradle", settings.as_str()),
+            ("build.gradle", root.as_str()),
+            ("a/build.gradle", ""),
+            ("b/build.gradle", ""),
+            ("c/build.gradle", ""),
+        ]);
+        assert_eq!(rows, want, "{does}");
+    }
 }

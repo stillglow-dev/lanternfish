@@ -1194,6 +1194,8 @@ impl<'t> Reader<'t> {
             let on = (start < name).then(|| self.read(start, self.end_of_receiver(name), 0));
             // `withPlugin` hands on a description, which has a name.
             out.nameless = match on {
+                // `p.apply {` is for plugins.
+                Some(Thing::Project(_)) => text == "apply",
                 Some(on) => matches!(on, Thing::Plugins(_)) && text != "withPlugin",
                 None => NAMELESS.contains(&text),
             };
@@ -3505,7 +3507,7 @@ fn is_if_there(toks: &[Tok], k: usize) -> bool {
     let null = compares && toks.get(k + 3).is_some_and(|t| t.is_id("null"));
     // `f(p)` is asked for something else.
     let handed = from > 1 && is(from - 1, '(') && toks[from - 2].kind == Kind::Ident;
-    starts && !handed && ends(if null { k + 4 } else { k + 1 })
+    !toks[k].is_id("parent") && starts && !handed && ends(if null { k + 4 } else { k + 1 })
 }
 
 /// Those right below it.
@@ -3546,6 +3548,11 @@ fn below(place: &Place, over: Over) -> Thing {
                 partly: s.partly,
                 by: s.by.clone(),
                 ..Spread::of(over)
+            },
+            // Each but the root project is right below one of them.
+            (Over::All, Over::Children) => Spread {
+                over: Over::Subprojects,
+                ..s.clone()
             },
             (Over::All, over) => Spread { over, ..s.clone() },
             (Over::Subprojects, Over::All) => s.clone(),
