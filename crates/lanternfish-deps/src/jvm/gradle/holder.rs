@@ -329,7 +329,7 @@ impl Scanner<'_> {
                 end -= 1;
             }
             let word = match self.toks[end - 1].is_p(')') {
-                true => self.m.get(end - 1).and_then(|o| o.checked_sub(1)),
+                true => self.opens(end - 1).and_then(|o| o.checked_sub(1)),
                 false => Some(end - 1),
             };
             match word.filter(|&w| w >= from && LINKS.iter().any(|l| self.toks[w].is_id(l))) {

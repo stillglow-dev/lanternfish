@@ -342,7 +342,12 @@ impl Scanner<'_> {
         };
         // One of those that are there, and it is not known which.
         let some = name.is_none() && (BY_NAME.contains(&called.as_str()) || called == "getting");
-        self.declare(word, close + 1, (name, changes, some), of, blocks);
+        // Without its bracket the call has nothing behind it that is read.
+        let end = match close {
+            super::NO_MATCH => word + 1,
+            _ => close + 1,
+        };
+        self.declare(word, end, (name, changes, some), of, blocks);
     }
 
     /// Keep what the block at `i` says of publications that are there without the

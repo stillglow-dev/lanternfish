@@ -9,6 +9,7 @@ use crate::model::{BuildSystem, Confidence, ModuleRole, SnapshotId};
 mod applied;
 mod bare;
 mod blocks;
+mod broken;
 mod conditions;
 mod coords;
 mod found;

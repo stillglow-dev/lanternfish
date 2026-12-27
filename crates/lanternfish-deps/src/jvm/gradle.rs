@@ -2170,6 +2170,11 @@ impl Scanner<'_> {
         self.toks.get(k)
     }
 
+    /// The bracket that the one at `close` closes, when there is one.
+    fn opens(&self, close: usize) -> Option<usize> {
+        self.m.get(close).copied().filter(|&o| o < close)
+    }
+
     /// The projects that the `apply` at `i` is for, inside `blocks`.
     fn on(&self, i: usize, blocks: &[Block]) -> On {
         let all = |with_self| {
@@ -2369,7 +2374,7 @@ impl Scanner<'_> {
         let word = self.called(i).and_then(|w| w.checked_sub(2));
         let word = word.filter(|&k| self.toks[k + 1].is_p('.'));
         let word = word.and_then(|k| match self.toks[k].is_p(')') {
-            true => self.m.get(k)?.checked_sub(1),
+            true => self.opens(k)?.checked_sub(1),
             false => Some(k),
         });
         word.is_some_and(|k| OF.iter().any(|w| self.toks[k].is_id(w)))
@@ -2525,7 +2530,7 @@ impl Scanner<'_> {
                     p(k, '[') && same && ends
                 });
                 let head = |c: usize| {
-                    let open = self.m.get(c).and_then(|o| o.checked_sub(1));
+                    let open = self.opens(c).and_then(|o| o.checked_sub(1));
                     open.is_some_and(|w| is_control(&self.toks[w].text))
                 };
                 if near.is_some_and(|c| !head(c)) {
@@ -3023,7 +3028,7 @@ impl Scanner<'_> {
     fn callee(&self, i: usize) -> Option<usize> {
         let last = i.checked_sub(1)?;
         match self.tok(last)?.is_p(')') {
-            true => self.m.get(last)?.checked_sub(1),
+            true => self.opens(last)?.checked_sub(1),
             false => Some(last),
         }
     }
