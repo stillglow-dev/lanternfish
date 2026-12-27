@@ -941,7 +941,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             if not f.closed:
                 fcntl.ioctl(f.fileno(), termios.FIONREAD, size)  # nothing is read: so_far shows it
             said.append(size[0])
-        return said, (self.fake / "calls").read_text(), self.running("pid,time,args")
+        # Whole seconds of CPU time: macOS's ps shows hundredths, and a helper
+        # that only looks whether its child still runs uses a few of them a minute.
+        import re
+        cpu = [re.sub(r"^(\s*\d+\s+[\d:-]+)[.,]\d+", r"\1", line) for line in self.running("pid,time,args")]
+        return said, (self.fake / "calls").read_text(), cpu
 
     def so_far(self, p):
         """The output of a script that may still run, the brew calls it made
