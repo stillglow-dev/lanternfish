@@ -1450,7 +1450,7 @@ pub fn dependencies(
     f: &Filters,
     vis: &Visible,
 ) -> Result<DependenciesOut> {
-    if !vis.sees(repo) || !repo_exists(conn, repo)? {
+    if !in_graph(conn, repo, vis)? {
         bail!("unknown repo {repo:?}");
     }
     let rows: Vec<DepRow> = dep_rows(conn, "s.repo_id = ?1", &[&repo])?
@@ -1512,10 +1512,23 @@ pub fn snapshot_refs(conn: &Connection) -> Result<HashMap<(String, String), Stri
     Ok(rows)
 }
 
-pub(crate) fn repo_exists(conn: &Connection, repo: &str) -> Result<bool> {
-    Ok(conn
-        .prepare_cached("SELECT 1 FROM snapshot WHERE repo_id = ?1")?
-        .exists(params![repo])?)
+/// Whether `repo` is in the graph for this caller: the graph was built with
+/// a ref of it that `vis` sees, read or only recorded (a graph of the default
+/// branches has the names of the other refs too). A repo of which it has only
+/// other refs is one that is not there, also for who sees it elsewhere.
+pub(crate) fn in_graph(conn: &Connection, repo: &str, vis: &Visible) -> Result<bool> {
+    let mut of = "SELECT ref_name FROM snapshot WHERE repo_id = ?1".to_string();
+    if crate::store::has_fork_refs(conn)? {
+        of += " UNION ALL SELECT ref_name FROM fork_ref WHERE repo_id = ?1";
+    }
+    let mut st = conn.prepare_cached(&of)?;
+    let mut rows = st.query(params![repo])?;
+    while let Some(r) = rows.next()? {
+        if vis.sees_ref(repo, r.get_ref(0)?.as_str()?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The stored code of [`crate::model::DiagCode::ExternalParent`].
@@ -1644,7 +1657,7 @@ pub fn publishes(
     f: &Filters,
     vis: &Visible,
 ) -> Result<PublishesOut> {
-    if !vis.sees(repo) || !repo_exists(conn, repo)? {
+    if !in_graph(conn, repo, vis)? {
         bail!("unknown repo {repo:?}");
     }
     let users = dependent_repos_by_coordinate(conn, vis)?;
@@ -2276,7 +2289,7 @@ pub fn impact(
     f: &Filters,
     vis: &Visible,
 ) -> Result<ImpactResult> {
-    if !vis.sees(repo) || !repo_exists(conn, repo)? {
+    if !in_graph(conn, repo, vis)? {
         bail!("unknown repo {repo:?}");
     }
     // Caller-controlled (an MCP parameter): no witness path is longer than

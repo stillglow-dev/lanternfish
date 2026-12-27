@@ -23,7 +23,8 @@
 //! **Hidden equals absent.** Each case also builds a twin that redraws
 //! the graph state of the hidden refs only; every answer (claims, sets,
 //! nav, the frozen `deps1_verify` arm) must be byte-identical between the
-//! two.
+//! two. And of a repository that the graph has only hidden refs of, every
+//! tool is told what it is told of a graph without that repository.
 //!
 //! `LANTERNFISH_FUZZ_CASES` / 500 cases (default 200);
 //! `LANTERNFISH_FUZZ_SEED` replays a failure.
@@ -174,6 +175,7 @@ struct Fx {
     graph: PathBuf,
     /// Every `(repo, full ref)` of the manifest, in a fixed order.
     refs: Vec<(String, String)>,
+    m: Manifest,
 }
 
 fn fx() -> &'static Fx {
@@ -205,6 +207,7 @@ fn fx() -> &'static Fx {
             snap: Arc::new(snap),
             graph,
             refs,
+            m,
         }
     })
 }
@@ -512,9 +515,14 @@ fn repo_visible(w: &World, repo: &str) -> bool {
 fn battery(w: &World, dir: &Path, name: &str, cl: &[Value]) -> Vec<Value> {
     let g = dir.join(format!("{name}.db"));
     graph_of(w, &g);
+    answers(w, &g, cl)
+}
+
+/// The same from any graph.
+fn answers(w: &World, g: &Path, cl: &[Value]) -> Vec<Value> {
     let mut out = Vec::new();
     for arm in [Arm::Full, Arm::Deps1Verify] {
-        let c = core_of(w, &g, arm);
+        let c = core_of(w, g, arm);
         out.push(answer(&c, "verify_claims", &json!({"claims": cl})));
         out.push(answer(
             &c,
@@ -777,4 +785,78 @@ fn a_hidden_refs_graph_state_changes_no_answer() {
     });
     assert!(differs > 0, "no twin differed");
     eprintln!("twin: {cases} cases, {differs} with a hidden state redrawn");
+}
+
+/// Every `lf_deps_*` tool on every repository, ref and package.
+fn deps_calls() -> Vec<(&'static str, Value)> {
+    let mut out = Vec::new();
+    for repo in ["h/lib", "h/a", "h/b", "h/c", "h/none"] {
+        for tool in [
+            "lf_deps_dependencies",
+            "lf_deps_publishes",
+            "lf_deps_impact",
+            "lf_deps_build_facts",
+        ] {
+            out.push((tool, json!({"repo": repo})));
+        }
+        for rf in ["main", "dev"] {
+            out.push(("lf_deps_build_facts", json!({"repo": repo, "ref": rf})));
+        }
+    }
+    for c in ["npm:lib", "npm:a", "npm:b", "npm:none"] {
+        for tool in [
+            "lf_deps_dependents",
+            "lf_deps_resolve",
+            "lf_deps_resolved_versions",
+        ] {
+            out.push((tool, json!({"coordinate": c})));
+        }
+    }
+    out
+}
+
+/// The caller sees `dev` of a repository, and the graph has its `main` alone.
+/// They are told what a graph without the repository tells, and that a ref they
+/// see is not in the graph.
+#[test]
+fn a_repository_with_only_hidden_refs_in_the_graph_is_not_in_it() {
+    use rand::SeedableRng;
+    let f = fx();
+    let dir = tempfile::tempdir().unwrap();
+    for id in ["h/lib", "h/a", "h/b"] {
+        let name = id.replace('/', "-");
+        let mut old = f.m.clone();
+        let entry = old.repos.iter_mut().find(|r| r.repo_id == id).unwrap();
+        entry.refs.retain(|r| r.name == "refs/heads/main");
+        let mut none = f.m.clone();
+        none.repos.retain(|r| r.repo_id != id);
+        let old = build_graph(&old, &dir.path().join(format!("{name}-old.db")));
+        let none = build_graph(&none, &dir.path().join(format!("{name}-none.db")));
+        // Of the others every ref is seen and in both graphs.
+        let seen = |(repo, rf): &(String, String)| repo != id || rf == "refs/heads/dev";
+        let cells = f.refs.iter().map(|r| (seen(r), G::Fresh)).collect();
+        let w = World { cells };
+        let mut rng = fuzz::Rand::seed_from_u64(1);
+        let ask = |graph: &Path, cl: &[Vec<Value>]| {
+            let mut out: Vec<Value> = Vec::new();
+            for arm in [Arm::Full, Arm::Deps1Verify] {
+                let c = core_of(&w, graph, arm);
+                out.extend(deps_calls().iter().map(|(t, a)| answer(&c, t, a)));
+            }
+            cl.iter().for_each(|cl| out.extend(answers(&w, graph, cl)));
+            out
+        };
+        let draw = |_| claims(&mut rng).into_iter().map(|(c, _)| c).collect();
+        let cl: Vec<Vec<Value>> = (0..8).map(draw).collect();
+        let (got, want) = (ask(&old, &cl), ask(&none, &cl));
+        for (i, (x, y)) in normalize(&got).iter().zip(&normalize(&want)).enumerate() {
+            assert_eq!(x, y, "{id}: answer {i}");
+        }
+        assert_eq!(got.len(), want.len());
+        let c = core_of(&w, &old, Arm::Full);
+        let own = answer(&c, "lf_deps_dependencies", &json!({"repo": id}));
+        assert_eq!(own["err"]["error"]["code"], "unknown_repo", "{own}");
+        let all = answer(&c, "lf_deps_dependents", &json!({"coordinate": "npm:lib"}));
+        check_disclosure(&all, 1, id);
+    }
 }
