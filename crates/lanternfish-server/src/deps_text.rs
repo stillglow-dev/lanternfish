@@ -765,6 +765,7 @@ mod tests {
         // Without the coordinate, which `dependents` prints once, on top.
         let mut dependent = an_edge();
         dependent.as_object_mut().unwrap().remove("coordinate");
+        dependent["resolution"]["notes"] = json!(["rn"]);
         let candidate = json!({"repo": "h/l", "version": "1.0", "cite": "h/l@main:p#L2",
                                "confidence": "high", "is_fork": true});
         let row = json!({"repo": "h/a", "ref": "refs/heads/main", "module": "m", "scope": "compile",
@@ -782,7 +783,8 @@ mod tests {
                 "lf_deps_dependents",
                 json!({"coordinate": "npm:lib", "version_range": ">=1", "total": 2, "total_repos": 2,
                        "publisher": {"status": "resolved",
-                                     "candidates": [{"repo": "h/l", "version": "1.0"}]},
+                                     "candidates": [{"repo": "h/l", "version": "1.0"}],
+                                     "notes": ["un"]},
                        "hidden": {"transitive": 3}, "results": [dependent, bare_edge()]}),
             ),
             (
@@ -804,7 +806,7 @@ mod tests {
             (
                 "lf_deps_resolve",
                 json!({"coordinate": "npm:lib", "status": "resolved", "match": "exact",
-                       "matched": "npm:lib", "dependent_repos": 1,
+                       "matched": "npm:lib", "dependent_repos": 1, "notes": ["vn"],
                        "candidates": [candidate, {"repo": "h/k", "manifest_path": "k/pom.xml",
                                                   "confidence": "low"}],
                        "fork_clusters": [["h/l", "h/f"]],
