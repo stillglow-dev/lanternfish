@@ -3870,6 +3870,10 @@ impl<'a> Gradle<'a> {
         let folder = |s: &usize| Some(dirname(&self.scripts.get(*s)?.file.path).to_string());
         let folders: BTreeSet<String> = build_scripts.iter().filter_map(folder).collect();
         let applied: std::cell::RefCell<HashMap<usize, std::rc::Rc<Layout>>> = Default::default();
+        let all: BTreeSet<String> = (self.by_file.keys())
+            .chain(self.loose.keys())
+            .cloned()
+            .collect();
         for (root, script) in &self.settings {
             let Some(sc) = self.scripts.get(*script) else {
                 continue;
@@ -3909,6 +3913,7 @@ impl<'a> Gradle<'a> {
                 get: &get,
                 has: &has,
                 plugin: &plugin,
+                all: &all,
             };
             let layout = &sc.facts.layout;
             let of = layout.projects(root, &folders, &scripts, self.settings_unread);

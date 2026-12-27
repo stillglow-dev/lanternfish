@@ -207,7 +207,12 @@ pub(super) struct Scripts<'s> {
     /// The path of the one that is a plugin for settings with this name;
     /// `Some(None)`: there are several.
     pub plugin: &'s dyn Fn(&str) -> Option<Option<String>>,
+    /// The paths of all of them.
+    pub all: &'s BTreeSet<String>,
 }
+
+/// That of no snapshot.
+static NO_SCRIPTS: BTreeSet<String> = BTreeSet::new();
 
 impl Scripts<'_> {
     pub(super) fn none() -> Scripts<'static> {
@@ -215,6 +220,7 @@ impl Scripts<'_> {
             get: &|_| None,
             has: &|_| false,
             plugin: &|_| None,
+            all: &NO_SCRIPTS,
         }
     }
 }
@@ -1256,9 +1262,10 @@ impl Run<'_, '_> {
                 let any = match of {
                     // It is not the root project.
                     Value::Children(which) => Value::Project(match which {
-                        Which::Below(path) | Which::Another(path) | Which::Starts(path) => {
-                            Which::Starts(path.clone())
-                        }
+                        // Those of one that nothing that is read includes are
+                        // not included by it either.
+                        Which::Below(_) | Which::Another(_) => which.clone(),
+                        Which::Starts(path) => Which::Starts(path.clone()),
                         _ => Which::Starts(ALL.to_string()),
                     }),
                     Value::List(at) if self.holds.contains(at) => {
@@ -2394,10 +2401,15 @@ impl Run<'_, '_> {
             for (value, _) in &items.known {
                 all.push(self.member(value, Dot::Plain, name)?);
             }
-            return Ok(match items.more {
-                None => self.list(all),
-                Some(_) => self.read_of(on, name, &[]),
-            });
+            let more = match &items.more {
+                Some(value) => Some(self.member(value, Dot::Plain, name)?),
+                None => None,
+            };
+            let needs = items.known.iter().map(|(_, needs)| *needs);
+            return Ok(self.of_items(Items {
+                known: all.into_iter().zip(needs).collect(),
+                more,
+            }));
         }
         let known = match on {
             Value::Text(..) => match name {
@@ -2438,10 +2450,8 @@ impl Run<'_, '_> {
                 name if OF_A_PROJECT.contains(&name) => self.of_project(on, name, &[])?,
                 _ => None,
             },
-            Value::Children(_) => match name {
-                "size" => None,
-                _ => None,
-            },
+            Value::Children(_) => None,
+            Value::Some(_) if name == "files" => Some(on.clone()),
             Value::Settings => match self.of_the_settings(name) {
                 Some(value) => Some(value),
                 None => self.ext[0].get(name).map(|var| var.value.clone()),
@@ -2449,9 +2459,13 @@ impl Run<'_, '_> {
             Value::Build => match name {
                 "ext" | "extra" => Some(Value::Ext(true)),
                 // The projects that are made of the settings.
+                "taskGraph" | "lifecycle" | "rootProject" | "sharedServices" | "services" => {
+                    Some(Value::Apart)
+                }
+                // What is run on these is run now, and with the settings around
+                // it.
                 "startParameter" | "gradleVersion" | "gradleUserHomeDir" | "gradleHomeDir"
-                | "taskGraph" | "lifecycle" | "includedBuilds" | "parent" | "rootProject"
-                | "sharedServices" | "services" => Some(Value::Apart),
+                | "includedBuilds" | "parent" => Some(Value::Other),
                 _ => self.ext[1].get(name).map(|var| var.value.clone()),
             },
             Value::Ext(gradle) => {
@@ -2701,8 +2715,12 @@ impl Run<'_, '_> {
                 .all(|(_, needs)| *needs == Needs::Nothing)
                 && (items.more.is_none() || known)
         });
+        // `map.forEach { k, v -> }` is that of Java in Kotlin.
+        let two = closure.of.params.as_ref().map_or(0, Vec::len) == 2;
+        let apart = self.kotlin() && label == "forEach" && two;
         let flow = self.each(of, &mut |run, value| {
             let args = match index {
+                None if apart => run.parts(&value, 2),
                 None => vec![value],
                 Some(first) => {
                     let n = if counted {
@@ -2853,6 +2871,17 @@ impl Run<'_, '_> {
             Value::Text(..) => self.of_text(on, name, args),
             Value::List(_) => self.of_list(on, name, args)?,
             Value::Map(_) => self.of_map(on, name, args)?,
+            Value::Folder(_)
+                if ["eachDirRecurse", "eachFileRecurse"].contains(&name) && !self.kotlin() =>
+            {
+                match Self::closure(args).cloned() {
+                    Some(closure) => {
+                        let files = self.all_below(on, name == "eachFileRecurse");
+                        self.with_each(&files, "each", &closure)?
+                    }
+                    None => None,
+                }
+            }
             Value::Folder(dir) if ["eachDir", "eachFile"].contains(&name) && !self.kotlin() => {
                 match Self::closure(args).cloned() {
                     Some(closure) => {
@@ -2876,6 +2905,32 @@ impl Run<'_, '_> {
                 }
                 _ => None,
             },
+            // The names of what is in it.
+            Value::Folder(dir) if name == "list" && args.is_empty() => {
+                let files = Value::Files(dir.clone(), false);
+                let some = self.items(&files).unwrap_or_default();
+                let name = |(file, needs): (Value, Needs)| match &file {
+                    Value::Folder(dir) => dir.name().map(|name| (text(name), needs)),
+                    _ => None,
+                };
+                let some = Items {
+                    known: some.known.into_iter().filter_map(name).collect(),
+                    more: Some(Value::Unread(ANY)),
+                };
+                Some(self.of_items(some))
+            }
+            // Which of them it has goes by the filter.
+            Value::Folder(dir) if name == "listFiles" && !args.is_empty() => {
+                let files = Value::Files(dir.clone(), false);
+                let mut some = self.items(&files).unwrap_or_default();
+                for (_, needs) in &mut some.known {
+                    *needs = Needs::Something;
+                }
+                for arg in args {
+                    self.hand_to_others(arg, &Value::Other)?;
+                }
+                Some(self.of_items(some))
+            }
             Value::Folder(_) => self.of_folder(on, name, args),
             Value::Files(..) | Value::Children(_) | Value::Some(_) => {
                 self.of_some(on, name, args)?
@@ -3457,9 +3512,26 @@ impl Run<'_, '_> {
             for arg in args {
                 self.hand_to_others(arg, &Value::Apart)?;
             }
-            return Ok(Some(on.clone()));
+            // Which of them stay goes by patterns.
+            let mut some = self.items(on).unwrap_or_default();
+            for (_, needs) in &mut some.known {
+                *needs = Needs::Something;
+            }
+            return Ok(Some(self.of_items(some)));
         }
         if let Some(closure) = Self::closure(args).cloned() {
+            // In what order they are says nothing of which they are.
+            const SORTS: &[&str] = &[
+                "sort",
+                "toSorted",
+                "sortBy",
+                "sortedBy",
+                "sortedByDescending",
+            ];
+            if SORTS.contains(&name) {
+                self.hand_to_others(&args[0], &Value::Other)?;
+                return Ok(Some(on.clone()));
+            }
             return self.with_each(on, name, &closure);
         }
         const SAME: &[&str] = &[
@@ -3473,6 +3545,7 @@ impl Run<'_, '_> {
             "orEmpty",
             "toMutableList",
             "stream",
+            "getFiles",
         ];
         const READS: &[&str] = &["size", "isEmpty", "isNotEmpty", "count"];
         Ok(match args {
@@ -3648,7 +3721,10 @@ impl Run<'_, '_> {
         }
         if named {
             // `fileTree(dir: "x", include: "y")`
-            let known = OF_FILES.contains(&name) || HARMLESS.contains(&name);
+            if OF_FILES.contains(&name) {
+                return self.file_tree(args);
+            }
+            let known = HARMLESS.contains(&name);
             for arg in args {
                 let value = self.value(&arg.value)?;
                 self.hand_over(&value)?;
@@ -3689,6 +3765,103 @@ impl Run<'_, '_> {
         }
         self.open();
         Ok(self.new_unread())
+    }
+
+    /// `fileTree(dir: "x", include: "*/y")`
+    fn file_tree(&mut self, args: &[Arg]) -> Done<Value> {
+        let mut dir = None;
+        let mut asks = Patterns::default();
+        for arg in args {
+            let value = self.value(&arg.value)?;
+            match arg.name.as_deref() {
+                Some("dir") => dir = Some(value),
+                Some(how @ ("include" | "includes" | "exclude" | "excludes")) => {
+                    let not = how.starts_with("ex");
+                    let of = match &value {
+                        Value::List(_) => self.items(&value).filter(Items::is_known),
+                        _ => Some(Items {
+                            known: vec![(value, Needs::Nothing)],
+                            more: None,
+                        }),
+                    };
+                    let of = of.map(|of| of.known).unwrap_or_default();
+                    asks.open |= of.is_empty();
+                    for (one, _) in of {
+                        asks.add(literal(&one), not);
+                    }
+                }
+                _ => {
+                    asks.of_closure(&value);
+                    asks.open |= arg.name.is_some();
+                    self.hand_to_others(&value, &Value::Apart)?;
+                }
+            }
+        }
+        Ok(self.files_in(dir.as_ref(), &asks))
+    }
+
+    /// The files below a folder that meet `asks`. Only scripts are known, and
+    /// others can be among them.
+    fn files_in(&mut self, dir: Option<&Value>, asks: &Patterns) -> Value {
+        let folder = self.at.folder.clone();
+        let dir = dir.and_then(|dir| self.path(dir, &folder));
+        let Some(root) = dir.as_ref().and_then(Dir::whole) else {
+            return self.of_items(Items {
+                known: Vec::new(),
+                more: Some(Value::Folder(Dir::any())),
+            });
+        };
+        let below = if root.is_empty() {
+            String::new()
+        } else {
+            format!("{root}/")
+        };
+        let mut known = Vec::new();
+        let all = self.scripts.all.range(below.clone()..);
+        for path in all
+            .take(MAX_LIST)
+            .map_while(|path| path.strip_prefix(&below))
+        {
+            let needs = match asks.has(path) {
+                Some(true) => Needs::Nothing,
+                Some(false) => continue,
+                None => Needs::Something,
+            };
+            known.push((Value::Folder(Dir::Is(format!("{below}{path}"))), needs));
+        }
+        self.of_items(Items {
+            known,
+            more: Some(Value::Folder(Dir::Starts(below))),
+        })
+    }
+
+    /// The folders below one, at any depth, and with `files` the scripts too.
+    fn all_below(&mut self, on: &Value, files: bool) -> Value {
+        let scripts = self.files_in(Some(on), &Patterns::default());
+        let mut some = self.items(&scripts).unwrap_or_default();
+        let root = match on {
+            Value::Folder(dir) => dir.whole().map(str::to_string),
+            _ => None,
+        };
+        let mut folders: BTreeSet<String> = BTreeSet::new();
+        for (file, _) in &some.known {
+            let mut at = match file {
+                Value::Folder(dir) => dir.parent(),
+                _ => continue,
+            };
+            while let Some(dir) = at.whole().filter(|dir| Some(*dir) != root.as_deref()) {
+                if !folders.insert(dir.to_string()) {
+                    break;
+                }
+                at = at.parent();
+            }
+        }
+        if !files {
+            some.known.clear();
+        }
+        let folders = folders.into_iter().map(|dir| Value::Folder(Dir::Is(dir)));
+        some.known.extend(folders.map(|dir| (dir, Needs::Nothing)));
+        self.of_items(some)
     }
 
     fn is_a_block(args: &[Arg]) -> bool {
@@ -3788,18 +3961,12 @@ impl Run<'_, '_> {
             }
             ("requireNotNull" | "checkNotNull", [one, ..]) if kotlin => Some(one.clone()),
             (name, args) if OF_FILES.contains(&name) => {
+                let mut asks = Patterns::default();
                 for arg in args {
+                    asks.of_closure(arg);
                     self.hand_to_others(arg, &Value::Apart)?;
                 }
-                let dir = args.first().and_then(|dir| self.path(dir, &folder));
-                let below = match dir.as_ref().and_then(Dir::whole) {
-                    Some(dir) => Dir::Starts(dir.to_string()),
-                    None => Dir::any(),
-                };
-                Some(self.of_items(Items {
-                    known: Vec::new(),
-                    more: Some(Value::Folder(below)),
-                }))
+                Some(self.files_in(args.first(), &asks))
             }
             (name, args) if OF_OTHERS.contains(&name) => {
                 let of_plugins = name == "plugins" && self.scope_is_top();
@@ -4044,6 +4211,111 @@ impl Run<'_, '_> {
         (self.scope, self.at) = before;
         done
     }
+}
+
+/// Which files of a folder are asked for.
+#[derive(Debug, Default)]
+struct Patterns {
+    /// One of these. None: all of them.
+    all: Vec<String>,
+    /// None of these.
+    not: Vec<String>,
+    /// Something else decides too.
+    open: bool,
+}
+
+impl Patterns {
+    fn add(&mut self, pattern: Option<&str>, not: bool) {
+        let all = if not { &mut self.not } else { &mut self.all };
+        // A `{` or a `[` stands for itself, as every other character does.
+        match pattern.filter(|p| !p.is_empty() && !p.ends_with('/') && !p.contains('\\')) {
+            Some(pattern) => all.push(pattern.to_string()),
+            None => self.open = true,
+        }
+    }
+
+    /// `{ include "*/x" }`
+    fn of_closure(&mut self, value: &Value) {
+        let Value::Closure(closure) = value else {
+            return;
+        };
+        for one in closure.of.body.iter() {
+            let (args, not) = match one {
+                Stmt::Expr(Expr::Call(None, name, args)) if name == "include" => (args, false),
+                Stmt::Expr(Expr::Call(None, name, args)) if name == "exclude" => (args, true),
+                _ => {
+                    self.open = true;
+                    continue;
+                }
+            };
+            for arg in args {
+                let text = match &arg.value {
+                    Expr::Text(parts, false) if arg.name.is_none() && !arg.spread => {
+                        match &parts[..] {
+                            [Part::Text(text)] => Some(text.as_str()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                self.add(text, not);
+            }
+        }
+    }
+
+    /// Whether the file `path` is one of them. `None`: that is not known.
+    fn has(&self, path: &str) -> Option<bool> {
+        let parts: Vec<&str> = path.split('/').collect();
+        let is = |pattern: &String| meets(&pattern.split('/').collect::<Vec<_>>(), &parts);
+        if self.not.iter().any(is) {
+            return Some(false);
+        }
+        // Another pattern can take it in or leave it out.
+        (!self.open).then(|| self.all.is_empty() || self.all.iter().any(is))
+    }
+}
+
+/// Whether the parts of a path meet those of a pattern of Ant.
+fn meets(pattern: &[&str], path: &[&str]) -> bool {
+    // Which of the parts are met up to now, one more than their places.
+    let mut met = vec![false; path.len() + 1];
+    met[0] = true;
+    for one in pattern {
+        let mut next = vec![false; path.len() + 1];
+        if *one == "**" {
+            let mut any = false;
+            for (k, is) in met.iter().enumerate() {
+                any |= is;
+                next[k] = any;
+            }
+        } else {
+            for (k, part) in path.iter().enumerate() {
+                next[k + 1] = met[k] && is_like(one, part);
+            }
+        }
+        met = next;
+    }
+    met[path.len()]
+}
+
+/// Whether a name meets a pattern with `*` and `?`.
+fn is_like(pattern: &str, name: &str) -> bool {
+    let name: Vec<char> = name.chars().collect();
+    let mut met = vec![false; name.len() + 1];
+    met[0] = true;
+    for c in pattern.chars() {
+        let mut next = vec![false; name.len() + 1];
+        let mut any = false;
+        for k in 0..=name.len() {
+            any |= met[k];
+            next[k] = match c {
+                '*' => any,
+                c => k > 0 && met[k - 1] && (c == '?' || c == name[k - 1]),
+            };
+        }
+        met = next;
+    }
+    met[name.len()]
 }
 
 /// What a project has that is read.

@@ -86,10 +86,12 @@ use crate::version::{Scheme, Version};
 /// rests on a project that is not known is open. 72: settings are run by a
 /// closed list of forms, and what is not on it leaves open what it can change;
 /// lists of projects, conditions in one another, and what leaves a block early
-/// say which projects a row or a rule is for. Bump it
+/// say which projects a row or a rule is for. 76: what a loop of settings
+/// includes is never passed over, and a condition holds for each name that
+/// stands for the project or for the text that it asks. Bump it
 /// with every change of these rules: only facts of the same version are
 /// served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "72";
+pub const RESOLVER_VERSION: &str = "76";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

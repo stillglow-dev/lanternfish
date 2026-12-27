@@ -282,7 +282,11 @@ impl Dir {
                 let all: Option<Vec<String>> = all.iter().map(up).collect();
                 all.map_or_else(Dir::any, Dir::Either)
             }
-            Dir::Starts(_) => Dir::any(),
+            // What is in `x/` is below `x`.
+            Dir::Starts(dir) => match dir.rsplit_once('/') {
+                Some((up, _)) => Dir::Starts(up.to_string()),
+                None => Dir::any(),
+            },
         }
     }
 
@@ -1246,6 +1250,7 @@ pub(super) mod tests {
             get,
             has: &has,
             plugin: &|_| None,
+            all: &BTreeSet::new(),
         };
         layout(toks, kotlin).projects("", folders, &scripts, false)
     }

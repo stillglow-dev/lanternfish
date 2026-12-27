@@ -2,6 +2,7 @@
 //! construct family, plus robustness checks and an ignored T0 run.
 
 mod blocks;
+mod loops;
 
 use super::*;
 use crate::model::{BuildSystem, Confidence, ModuleRole, SnapshotId};
