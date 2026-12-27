@@ -1,6 +1,8 @@
 //! A repository is in the graph for a caller if the graph was built with a ref
 //! of it that they see. Of one that the graph has other refs of only, each
-//! query that asks for it by name says what it says of an unknown one.
+//! query is told what it is told of a graph without it: asked for by name, as
+//! the publisher of a package, as the target of a clone URL, as a parent POM
+//! and as a dependent.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -199,14 +201,16 @@ fn ask(db: &Path, visible: &[String], question: &[&str]) -> (Option<i32>, String
     )
 }
 
-/// The answers about `gone` from `db` are those from `without`, which does not
-/// have these repositories.
+/// All answers from `db` are those from `without`, which does not have the
+/// repositories `gone`.
 fn same(db: &Path, without: &Path, visible: &[String], gone: &[&str]) {
-    for q in questions().iter().filter(|q| gone.contains(&q[1])) {
-        let got = ask(db, visible, q);
-        assert_eq!(got, ask(without, visible, q), "{q:?} for {visible:?}");
-        let says = format!("Error: unknown repo {:?}\n", q[1]);
-        assert_eq!(got, (Some(1), String::new(), says), "{q:?}");
+    for q in questions() {
+        let got = ask(db, visible, &q);
+        assert_eq!(got, ask(without, visible, &q), "{q:?} for {visible:?}");
+        if gone.contains(&q[1]) {
+            let says = format!("Error: unknown repo {:?}\n", q[1]);
+            assert_eq!(got, (Some(1), String::new(), says), "{q:?}");
+        }
     }
 }
 

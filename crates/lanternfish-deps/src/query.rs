@@ -41,17 +41,8 @@ pub enum Visible {
 }
 
 impl Visible {
-    /// Whether some ref of `repo` may be shown (the repo itself is known to
-    /// the caller).
-    pub fn sees(&self, repo: &str) -> bool {
-        match self {
-            Visible::All => true,
-            Visible::Only(s) => s.contains(repo),
-            Visible::Refs(s) => s.iter().any(|(r, _)| r == repo),
-        }
-    }
-
-    /// Whether facts of `repo` at `ref_name` may be shown.
+    /// Whether facts of `repo` at `ref_name` may be shown. Of a repo as a
+    /// whole [`in_graph`] says whether an answer may name it.
     pub fn sees_ref(&self, repo: &str, ref_name: &str) -> bool {
         match self {
             Visible::All => true,
@@ -672,7 +663,15 @@ impl<'a> Targets<'a> {
         if of.is_empty() {
             of.push(repo.to_string());
         }
-        of.retain(|r| self.vis.sees(r));
+        if !matches!(self.vis, Visible::All) {
+            let mut seen = Vec::with_capacity(of.len());
+            for r in of {
+                if in_graph(self.conn, &r, self.vis)? {
+                    seen.push(r);
+                }
+            }
+            of = seen;
+        }
         let of = Rc::new(of);
         let mut by_url = self.by_url.borrow_mut();
         by_url.insert(repo.to_string(), of.clone());
@@ -1874,30 +1873,26 @@ fn resolve_clone_url(
     vis: &Visible,
 ) -> Result<ResolveOut> {
     let eco = coordinate.ecosystem.as_str();
-    let mut st =
-        conn.prepare_cached("SELECT repo_id, clone_url, is_fork FROM repo ORDER BY repo_id")?;
-    let candidates: Vec<CandidateOut> = st
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, bool>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .into_iter()
-        .filter(|(repo, url, _)| vis.sees(repo) && canonical_git_url(url) == coordinate.name)
-        .map(|(repo, _, _stored)| CandidateOut {
+    let mut st = conn.prepare_cached("SELECT repo_id, clone_url FROM repo ORDER BY repo_id")?;
+    let mut candidates: Vec<CandidateOut> = Vec::new();
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let (repo, url): (String, String) = (r.get(0)?, r.get(1)?);
+        if canonical_git_url(&url) != coordinate.name
+            || !(matches!(vis, Visible::All) || in_graph(conn, &repo, vis)?)
+        {
+            continue;
+        }
+        candidates.push(CandidateOut {
             is_fork: false,
             repo,
             manifest_path: String::new(),
             version: None,
             confidence: "exact".into(),
             cite: None,
-        })
-        .collect();
+        });
+    }
     // `is_fork` as the caller's fork view has it, not as stored (R44).
-    let mut candidates = candidates;
     let mut notes = Vec::new();
     if !candidates.is_empty() {
         let fc = fork_view(conn, vis)?;
@@ -2086,11 +2081,8 @@ pub fn resolve(conn: &Connection, coordinate: &Coordinate, vis: &Visible) -> Res
     });
     let mut fork_clusters = Vec::new();
     for cl in clusters {
-        let members: Vec<String> = forks.get()?.clusters.clusters[cl]
-            .iter()
-            .filter(|r| vis.sees(r))
-            .cloned()
-            .collect();
+        // Of repos with a ref that the caller sees ([`fork_view`]).
+        let members = forks.get()?.clusters.clusters[cl].clone();
         if members.len() > 1 {
             fork_clusters.push(members);
         }

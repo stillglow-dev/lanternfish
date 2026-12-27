@@ -803,7 +803,7 @@ fn deps_calls() -> Vec<(&'static str, Value)> {
             out.push(("lf_deps_build_facts", json!({"repo": repo, "ref": rf})));
         }
     }
-    for c in ["npm:lib", "npm:a", "npm:b", "npm:none"] {
+    for c in ["npm:lib", "npm:a", "npm:b", "git-submodule:h.invalid/h/lib"] {
         for tool in [
             "lf_deps_dependents",
             "lf_deps_resolve",
