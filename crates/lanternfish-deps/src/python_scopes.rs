@@ -539,8 +539,7 @@ impl<'p> Search<'p> {
         let (i, extra) = self.nodes[n];
         let p = &self.pkgs[i];
         let Some(extra) = extra else {
-            let all = p.deps.iter().filter(|d| !d.optional);
-            return all.filter(|d| d.of_extras.is_empty()).collect();
+            return p.deps.iter().filter(|d| !d.optional).collect();
         };
         let mut all: Vec<&Need> = Vec::new();
         for (e, needs) in &p.optional {
@@ -938,6 +937,7 @@ impl<'p> Search<'p> {
         // What is there whatever is not known.
         let mut known: Option<Vec<Option<Set>>> = None;
         let mut doubt = self.envs.none();
+        let mut unsure = self.envs.none();
         for _ in 0..MAX_ROUNDS {
             // Where only one is left it is there.
             let mut only = left.clone();
@@ -961,11 +961,12 @@ impl<'p> Search<'p> {
                 changed |= !left[i].and(&refused).is_empty();
                 left[i] = left[i].without(&refused);
             }
-            match self.leave_out_unmet(&several, &mut left, extras) {
+            match self.leave_out_unmet(&several, &mut left, &mut unsure, extras) {
                 Some(more) => changed |= more,
                 None => return self.open(),
             }
             doubt = found.doubt.map_or(doubt.clone(), |d| d.or(&doubt));
+            doubt = doubt.or(&unsure);
             known.get_or_insert_with(|| found.at.clone());
             firm = found.at;
             if !changed {
@@ -981,7 +982,7 @@ impl<'p> Search<'p> {
             }
         }
         let mut rest = left.clone();
-        let mut open = self.envs.none();
+        let mut open = unsure;
         let mut stray;
         let mut rounds = 0..MAX_ROUNDS;
         let (highest, found) = loop {
@@ -1079,11 +1080,13 @@ impl<'p> Search<'p> {
 
     /// Of several entries of a name, one that needs what none of the entries in
     /// `left` is cannot be there: take it out of `left`, and say whether there
-    /// was any. `None` when no steps are left.
+    /// was any. `None` when no steps are left. Where it names a place versions of
+    /// Poetry can have it beside another entry: that is `unsure`.
     fn leave_out_unmet(
         &mut self,
         several: &[(&str, &'p [usize])],
         left: &mut [Set],
+        unsure: &mut Set,
         extras: &Extras<'_>,
     ) -> Option<bool> {
         let pkgs = self.pkgs;
@@ -1103,7 +1106,12 @@ impl<'p> Search<'p> {
                     .fold(self.envs.none(), |all, i| all.or(&left[*i]));
                 let sure = &self.envs.met(need.when, extras).sure;
                 let unmet = left[i].and(sure).without(&any);
-                if !unmet.is_empty() {
+                if unmet.is_empty() {
+                    continue;
+                }
+                if need.place.is_some() {
+                    *unsure = unsure.or(&unmet);
+                } else {
                     left[i] = left[i].without(&unmet);
                     changed = true;
                 }

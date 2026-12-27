@@ -85,7 +85,7 @@ use crate::python_scopes::{
     Certainty, Entry, Groups, MAIN, Need, Start, Use, agree, conflict_item, group_scope, of_poetry,
     uses,
 };
-use crate::version::parse_range;
+use crate::version::{Range, Version, parse_range};
 use crate::work::step;
 
 /// Python + NuGet extractor.
@@ -1264,6 +1264,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
             let written = of.flat_map(|(_, decls)| decls);
             let written = written.flat_map(|(_, deps)| deps);
             let mut declared = Asked::of_all(dir, written, &mut conditions, poetry);
+            Asked::refuse(&mut declared, &entries);
             let rows = out.o.dependencies.iter();
             let rows = rows.filter(|x| x.module == info.idx && x.source == DepSource::Declared);
             let in_list = |x: &&Dependency| is_requirements(&x.provenance.path);
@@ -4047,8 +4048,11 @@ struct Asked {
     group: Option<String>,
     /// It is in a table of Poetry, which Poetry 1 reads too.
     poetry: bool,
-    /// Only a Poetry that does not read the lists of the project asks for it.
+    /// Only some versions of Poetry ask for it: those that do not read the lists of
+    /// the project, or, for [`Self::refuse`], those that go by the groups.
     older: bool,
+    /// Poetry: the bound of a requirement that names a place.
+    bound: Option<Range>,
     /// It is asked for only when that many before it are nowhere.
     last_of: usize,
     need: Need,
@@ -4067,10 +4071,12 @@ impl Asked {
         let place = place.and_then(|p| place_of(dir, "", &p));
         // For uv the bound is that of a requirement which may have a place.
         let placed = place.is_some() || d.sourced.is_some() && !poetry;
-        let bound = d
-            .spec
-            .as_deref()
-            .filter(|_| !placed && d.left_out.is_none());
+        let bound = d.spec.as_deref().filter(|_| d.left_out.is_none());
+        let bound = bound.and_then(|b| parse_range(Ecosystem::Pypi, b));
+        let (held, bound) = match placed {
+            true => (bound.filter(|_| poetry), None),
+            false => (None, bound),
+        };
         let when = match &d.limits {
             Some((markers, python)) => conditions.add(markers.as_deref(), python.as_deref()),
             None => conditions.add(d.marker.as_deref(), None),
@@ -4081,10 +4087,11 @@ impl Asked {
             group: d.group.clone().filter(|g| g != MAIN),
             poetry: d.poetry,
             older: d.by == AskedBy::Older,
+            bound: held,
             last_of: 0,
             need: Need {
                 name: norm_py(&d.name),
-                bound: bound.and_then(|b| parse_range(Ecosystem::Pypi, b)),
+                bound,
                 when,
                 extras: d.extras.iter().map(|e| norm_py(e)).collect(),
                 // Not the place that another requirement for it names.
@@ -4134,6 +4141,32 @@ impl Asked {
         out
     }
 
+    /// Mark those of `all` that do not admit the version which the lockfile has from
+    /// the place that they name. A Poetry that chooses the versions again leaves the
+    /// package out then, and one that goes by the groups installs it.
+    fn refuse(all: &mut [Asked], entries: &[Entry]) {
+        if all.iter().all(|a| a.bound.is_none()) {
+            return;
+        }
+        let mut versions: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+        for p in entries {
+            if let (Some(place), Some(version)) = (&p.place, &p.version) {
+                versions.entry((&p.name, place)).or_default().push(version);
+            }
+        }
+        for a in all {
+            let (Some(bound), Some(place)) = (&a.bound, &a.need.place) else {
+                continue;
+            };
+            let refuses = |v: &&str| {
+                let version = Version::parse(Ecosystem::Pypi, v);
+                version.is_some_and(|v| bound.admits(&v) == Some(false))
+            };
+            let there = versions.get(&(a.need.name.as_str(), place.as_str()));
+            a.older |= there.is_some_and(|all| all.iter().all(refuses));
+        }
+    }
+
     /// Of a requirements file only the name counts.
     fn of_row(d: &Dependency) -> Asked {
         Asked {
@@ -4142,6 +4175,7 @@ impl Asked {
             group: None,
             poetry: false,
             older: false,
+            bound: None,
             last_of: 0,
             need: Need {
                 name: d.coordinate.name.clone(),
@@ -4528,18 +4562,16 @@ fn poetry_needs(
         let text = |k: &str| v.get(k).and_then(|x| x.as_str());
         let bound = v.as_str().or_else(|| text("version"));
         let when = conditions.add(text("markers"), text("python"));
+        let of_extras = conditions.extras_of(when).iter();
+        let of_extras: Vec<String> = of_extras.map(|e| norm_py(e)).collect();
         Need {
             name: norm_py(name),
             version: None,
             bound: bound.and_then(|b| parse_range(Ecosystem::Pypi, b)),
             when,
-            of_extras: conditions
-                .extras_of(when)
-                .iter()
-                .map(|e| norm_py(e))
-                .collect(),
             extras: names_in(v.get("extras")),
-            optional: v.get("optional").is_some_and(|o| o.is_true()),
+            optional: v.get("optional").is_some_and(|o| o.is_true()) || !of_extras.is_empty(),
+            of_extras,
             place: UvPlace::of(v).and_then(|p| place_of(dir, from, &p)),
         }
     };
@@ -13160,6 +13192,7 @@ python-versions = "^3.10"
             ("../../../left", "../../../left/", true),
             ("/opt/left/", "/opt/left", true),
             ("opt/left", "/opt/left", false),
+            ("../../opt/left", "/opt/left", false),
             ("../left2", "../left", false),
             ("../Left", "../left", false),
             ("left", "../left", false),
@@ -13168,9 +13201,25 @@ python-versions = "^3.10"
             let named = format!("path = \"{path}\"");
             assert_eq!(of(&named, "directory", at), same, "{path} {at}");
         }
-        // An archive in a folder of it.
+        // A folder of an archive.
         let named = "path = \"../left.zip\", subdirectory = \"py\"";
         assert!(!of(named, "file", "../left.zip"));
+        let all = [
+            ("left", "3.0", ""),
+            (
+                "left",
+                "2.0",
+                "[package.source]\ntype = \"file\"\nurl = \"left.zip\"\nsubdirectory = \"py\"",
+            ),
+        ];
+        for (sub, how) in [(", subdirectory = \"py\"", ""), ("", "; or none")] {
+            let py = format!("left = {{path = \"left.zip\"{sub}}}\n");
+            let rows = rows_of_poetry(&py, &all, "");
+            assert!(
+                rows.contains(&format!("left 2.0 @ left.zip{how} compile")),
+                "{rows:?}"
+            );
+        }
         const GIT: &str = "https://h.invalid/x/left.git";
         for (git, at, same) in [
             (GIT, GIT, true),
@@ -13194,6 +13243,16 @@ python-versions = "^3.10"
             (
                 "ssh://git@h.invalid:22/x/left.git",
                 "ssh://git@h.invalid:22/x/left.git",
+                true,
+            ),
+            (
+                "ssh://git@h.invalid:22/x/left.git",
+                "ssh://git@h.invalid/22/x/left.git",
+                false,
+            ),
+            (
+                "ssh://git@h.invalid:x/left.git",
+                "git@h.invalid:x/left.git",
                 true,
             ),
         ] {
@@ -13327,6 +13386,94 @@ python-versions = "^3.10"
         let rows = of(both, table);
         assert!(rows.contains(&"elk 2.0 compile".into()), "{rows:?}");
         assert!(rows.contains(&"elk 2.0 optional".into()), "{rows:?}");
+    }
+
+    /// A `[project]` can leave its requirements to the table of Poetry and list the
+    /// extras itself, and a URL in it stands beside what the table says. What 2.1.4,
+    /// 2.2.1 and 2.5.3 install. Before 2.2 Poetry does not read
+    /// `[dependency-groups]`, and takes the group from the table.
+    #[test]
+    fn the_list_of_the_project_and_the_table_go_together() {
+        let of = |project: &str, lock: &str| {
+            let py =
+                format!("[project]\nname = \"app\"\nrequires-python = \">=3.11,<4.0\"\n{project}");
+            let lock = format!(
+                "{lock}[metadata]\nlock-version = \"2.1\"\npython-versions = \">=3.11,<4.0\"\n"
+            );
+            locked_rows(&run(&[
+                file("pyproject.toml", &py),
+                file("poetry.lock", &lock),
+            ]))
+        };
+        let entry = |name: &str, more: &str| {
+            format!("[[package]]\nname = \"{name}\"\nversion = \"1.0\"\n{more}\n")
+        };
+        let main = "groups = [\"main\"]";
+        let x = "optional = true\ngroups = [\"main\"]\nmarkers = \"extra == \\\"x\\\"\"";
+        let rows = of(
+            "dynamic = [\"dependencies\"]\n[project.optional-dependencies]\nx = [\"b\"]\n[tool.poetry.dependencies]\na = \"*\"\nb = {version = \"<2\", optional = true}\n",
+            &(entry("a", main) + &entry("b", x) + "[extras]\nx = [\"b\"]\n"),
+        );
+        assert_eq!(rows, ["a 1.0 compile", "b 1.0 optional"]);
+        // Only an older one takes `b` for the group.
+        let needs_b = format!("{main}\n[package.dependencies]\nb = \"*\"");
+        let rows = of(
+            "dependencies = [\"a\"]\n[dependency-groups]\ndev = [\"c\"]\n[tool.poetry.group.dev.dependencies]\nb = \"*\"\n",
+            &(entry("a", &needs_b) + &entry("b", main) + &entry("c", "groups = [\"dev\"]")),
+        );
+        let by = "b 1.0; Poetry version decides dev";
+        assert_eq!(rows, ["a 1.0 compile", "b 1.0 runtime", by, "c 1.0 dev"]);
+        // The URL stays where the table names no place.
+        let url = format!(
+            "[[package]]\nname = \"left\"\nversion = \"3.0\"\n[[package]]\nname = \"left\"\nversion = \"2.0\"\n[package.source]\ntype = \"url\"\nurl = \"{LEFT}\"\n"
+        );
+        let rows = of(
+            &format!(
+                "dependencies = [\"left @ {LEFT}\"]\n[tool.poetry.dependencies]\nleft = {{version = \"*\", markers = \"sys_platform == 'win32'\"}}\n"
+            ),
+            &url,
+        );
+        let want = [
+            format!("left 2.0 @ {LEFT} compile"),
+            "left 3.0; not installed dev".into(),
+        ];
+        assert_eq!(rows, want);
+    }
+
+    /// The marker of an extra leaves a need to it, also where the lockfile does not
+    /// say that the need is optional. What 1.4.2, 1.8.5, 2.1.4, 2.2.1 and 2.5.3 do.
+    #[test]
+    fn a_need_with_the_marker_of_an_extra_is_left_to_it() {
+        let a = "[package.dependencies]\nleft = {version = \"*\", markers = \"extra == 'fast'\"}\n[package.extras]\nfast = [\"left\"]";
+        let all = [("a", "1.0", a), ("left", "1.0", "")];
+        let rows = rows_of_poetry("a = \"*\"\n", &all, "");
+        assert_eq!(rows, ["a 1.0 compile", "left 1.0; not installed dev"]);
+        let rows = rows_of_poetry("a = {version = \"*\", extras = [\"fast\"]}\n", &all, "");
+        assert_eq!(rows, ["a 1.0 compile", "left 1.0 runtime"]);
+    }
+
+    /// Poetry 1 counts an optional package with the marker of an extra for the
+    /// versions of the project itself, and Poetry 2 does not: a version that one of
+    /// them takes is not certain, though a lockfile with groups has it.
+    #[test]
+    fn a_version_has_to_be_that_of_each_poetry() {
+        let main = "groups = [\"main\"]\nmarkers = \"extra";
+        let a =
+            format!("optional = true\n{main} == \\\"x\\\"\"\n[package.dependencies]\nhen = \"<2\"");
+        let all = [
+            ("a", "1.0", a.as_str()),
+            ("hen", "1.0", &format!("{main} == \\\"x\\\"\"")),
+            ("hen", "2.0", &format!("{main} != \\\"x\\\"\"")),
+        ];
+        let py = "hen = \"*\"\na = {version = \"*\", optional = true, markers = \"extra == 'x'\"}\n[tool.poetry.extras]\nx = [\"a\"]\n";
+        let rows = rows_of_poetry(py, &all, "[extras]\nx = [\"a\"]\n");
+        let want = [
+            "a 1.0 optional",
+            "hen 1.0 optional",
+            "hen 1.0; Poetry version decides compile",
+            "hen 2.0; Poetry version decides compile",
+        ];
+        assert_eq!(rows, want);
     }
 
     /// Every entry of a package is looked at for the extras that an extra names, and
@@ -13653,7 +13800,9 @@ python-versions = "^3.10"
     }
 
     /// Projects of Poetry with lockfiles of each format, and all rows for them. No
-    /// row says what 1.8.5, 2.0.1, 2.1.4, 2.2.1, 2.3.4 and 2.5.3 do not do.
+    /// row says what 1.8.5, 2.0.1, 2.1.4, 2.2.1, 2.3.4 and 2.5.3 do not do. The last
+    /// 19 are of lockfiles that Poetry wrote for packages of its own index, and were
+    /// compared with 1.4.2 too.
     #[test]
     fn the_scopes_of_whole_projects_are_what_poetry_installs() {
         #[derive(serde::Deserialize)]

@@ -6982,9 +6982,13 @@ fn an_optional_need_counts_only_with_its_extra() {
                         + &end.replace("2.0", "2.1"),
                 ),
             ],
-            has: vec![("left", &["1.0 dev", "2.0 dev"])],
+            // One that goes by the groups does not install it for the project.
+            has: vec![(
+                "left",
+                &["1.0 dev", "2.0 dev", "2.0; Poetry version decides compile"],
+            )],
             says: vec![
-                ("direct", "pypi:left@>=2", "runtime", "supported"),
+                ("direct", "pypi:left@>=2", "runtime", "unverifiable"),
                 ("direct", "pypi:left@<2", "runtime", "contradicted"),
             ],
         },
