@@ -1296,7 +1296,8 @@ fn run_python(
             continue;
         };
         let packaged = d.pyproject.or(d.setup_cfg).or(d.setup_py).is_some();
-        for f in &d.reqs {
+        let mut read = HashSet::new();
+        for f in d.reqs.iter().copied() {
             let mut stack = vec![f.path.clone()];
             let mut scope = requirements_scope(&f.path);
             // A requirements file that installs the packaged module itself
@@ -1316,6 +1317,7 @@ fn run_python(
                 scope,
                 &mut stack,
                 &parsed_reqs,
+                &mut read,
                 &by_path,
                 &dir_modules,
             );
@@ -2418,21 +2420,31 @@ fn strip_extras(p: &str) -> &str {
     }
 }
 
+/// The rows of the requirements file `f` for the module of `info`, and of the
+/// files that it includes. `stack` has the files on the way to it, and `read`
+/// what was read for this module: a file gives the same rows and notes when it
+/// is reached again with the same scope and at the same depth, so it is read
+/// once for these, however many ways lead to it.
 #[allow(clippy::too_many_arguments)]
-fn emit_requirements(
+fn emit_requirements<'r>(
     out: &mut Out<'_>,
-    f: &SourceFile,
+    f: &'r SourceFile,
     info: &PyModuleInfo,
     scope: Scope,
     stack: &mut Vec<String>,
     parsed: &HashMap<String, Vec<ReqEntry>>,
-    by_path: &HashMap<&str, &SourceFile>,
+    read: &mut HashSet<(Scope, usize, &'r str)>,
+    by_path: &HashMap<&'r str, &'r SourceFile>,
     dir_modules: &HashMap<String, PyModuleInfo>,
 ) {
+    if !read.insert((scope, stack.len(), &f.path)) {
+        return;
+    }
     let Some(entries) = parsed.get(&f.path) else {
         return;
     };
     for e in entries {
+        step(1);
         match e {
             ReqEntry::Dep(d) => {
                 let d = RawDep {
@@ -2482,7 +2494,17 @@ fn emit_requirements(
                     continue;
                 }
                 stack.push(path);
-                emit_requirements(out, inc, info, scope, stack, parsed, by_path, dir_modules);
+                emit_requirements(
+                    out,
+                    inc,
+                    info,
+                    scope,
+                    stack,
+                    parsed,
+                    read,
+                    by_path,
+                    dir_modules,
+                );
                 stack.pop();
             }
         }
@@ -11635,6 +11657,102 @@ not a requirement !!
             Scope::Compile
         );
         assert!(dep(&o, Ecosystem::Pypi, "httpx").is_empty());
+    }
+
+    /// Requirements files that all include each other: the work does not grow
+    /// with the number of ways through them, and each has its rows.
+    #[test]
+    fn requirements_that_include_each_other_take_few_steps() {
+        let files = |n: usize| -> Vec<SourceFile> {
+            let text = |i: usize| {
+                let others = (0..n).filter(|j| *j != i);
+                let all: String = others
+                    .map(|j| format!("-r requirements{j}.txt\n"))
+                    .collect();
+                format!("{all}p{i}==1.{i}\n")
+            };
+            (0..n)
+                .map(|i| file(&format!("requirements{i}.txt"), &text(i)))
+                .collect()
+        };
+        let steps = |n: usize| {
+            let files = files(n);
+            crate::work::steps_of(|| drop(run(&files)))
+        };
+        // The text is four times as long, and the files are in one another at
+        // twice as many depths.
+        let (few, many) = (steps(4), steps(8));
+        assert!(many < 10 * few, "{few} {many}");
+        let out = run(&files(40));
+        for i in 0..40 {
+            let rows = dep(&out, Ecosystem::Pypi, &format!("p{i}"));
+            assert_eq!(rows.len(), 1, "{i}");
+        }
+        // A way through more of them than are followed is told.
+        let caps = out.diagnostics.iter();
+        assert!(caps.filter(|d| d.code == DiagCode::DepthCap).count() > 0);
+    }
+
+    /// Two files that include a third: it has one row for each requirement,
+    /// with the strongest of the scopes that it is asked for with.
+    #[test]
+    fn a_requirements_file_that_two_include_has_its_rows_once() {
+        let files = [
+            file("app/requirements.txt", "-r a.txt\n-r b.txt\ntop==1\n"),
+            file("app/requirements/x.txt", "-r ../../lib/requirements.txt\n"),
+            file("app/requirements-dev.txt", "-r requirements.txt\ndev==1\n"),
+            file(
+                "lib/requirements.txt",
+                "-r requirements/one.txt\n-r requirements/two.txt\n",
+            ),
+            file("lib/requirements/one.txt", "-r base.txt\none==1\n"),
+            file("lib/requirements/two.txt", "-r base.txt\ntwo==1\n"),
+            file("lib/requirements/base.txt", "-r end.txt\nbase==1\n"),
+            file("lib/requirements/end.txt", "end==1\n"),
+        ];
+        let out = run(&files);
+        let mut rows: Vec<String> = out
+            .dependencies
+            .iter()
+            .map(|d| format!("{} {} {:?}", d.module.0, d.coordinate.name, d.scope))
+            .collect();
+        rows.sort();
+        let want = [
+            "0 base Compile",
+            "0 dev Dev",
+            "0 end Compile",
+            "0 one Compile",
+            "0 top Compile",
+            "0 two Compile",
+            "1 base Compile",
+            "1 end Compile",
+            "1 one Compile",
+            "1 two Compile",
+        ];
+        assert_eq!(rows, want);
+    }
+
+    /// A file that is first reached at the end of a way that is too long is
+    /// followed on a short one, also in a circle.
+    #[test]
+    fn a_requirements_file_at_the_depth_cap_is_read_again_on_a_short_way() {
+        for last in ["", "-r ../a/requirements.txt\n"] {
+            let files = [
+                ("a", "-r ../b/requirements.txt\n-r ../c/requirements.txt\n"),
+                ("b", "-r ../c/requirements.txt\n"),
+                ("c", "-r ../d/requirements.txt\n"),
+                ("d", &format!("left==1\n{last}")),
+            ]
+            .map(|(dir, text)| file(&format!("{dir}/requirements.txt"), text));
+            let tight = Limits {
+                max_indirection: 2,
+                ..Limits::DEFAULT
+            };
+            let out = run_with(&files, &tight);
+            let module = |d: &&Dependency| out.modules[d.module.0 as usize].path == "a";
+            let left = dep(&out, Ecosystem::Pypi, "left");
+            assert_eq!(left.iter().filter(|d| module(d)).count(), 1, "{last}");
+        }
     }
 
     #[test]
