@@ -73,7 +73,9 @@ fn a_parent_gives_what_is_in_the_folder_that_it_has() {
         let props = both(&with(&files, path, text), C);
         assert_eq!(props.as_deref(), Some("9"), "{path}");
         for of in [&script, &sets] {
-            assert_eq!(both(&with(of, path, text), C), None, "{path}");
+            let want = if std::ptr::eq(of, &script) { "9" } else { "7" };
+            let has = both(&with(of, path, text), C);
+            assert_eq!(has.as_deref(), Some(want), "{path}");
         }
         // What is there does not count when it has another name.
         let other = with(&script, "m/one/gradle.properties", "vb=9\n");
@@ -184,7 +186,10 @@ fn a_block_of_the_root_script_runs_before_the_scripts_of_the_projects() {
         let uses = format!("dependencies {{ api \"org.ex:left:{e}\" }}");
         for each in ["subprojects {", "configure(subprojects) {"] {
             let root = format!("{each} {uses} }}");
-            assert_eq!(of(&root, sets, "", ""), None, "{root}");
+            // What `:a` sets later is not seen by it.
+            let has = of(&root, sets, "", "");
+            let want = (!e.starts_with("${parent")).then_some("1");
+            assert_eq!(has.as_deref(), want, "{root}");
             assert_eq!(of(&root, "", "", "").as_deref(), Some("1"), "{root}");
             // A property file is read before every script.
             let nine = of(&root, "", "va=9\n", "");
@@ -272,7 +277,7 @@ fn a_folder_of_another_build_can_be_that_of_a_parent() {
         both(&files, script)
     };
     let by_code = "include 'p', 'p:c'\ndef d = 'm/one'\nproject(':p').projectDir = file(d)\n";
-    assert_eq!(of(by_code, "p/c/build.gradle"), None);
+    assert_eq!(of(by_code, "p/c/build.gradle").as_deref(), Some("9"));
     let branch = "if (false) project(':p:c').projectDir = file('x/a')\nelse project(':q:c').projectDir = file('x/a')\n";
     let two = format!("include 'p:c', 'q:c'\nproject(':q').projectDir = file('m/one')\n{branch}");
     assert_eq!(of(&two, MOVED), None);
@@ -361,9 +366,9 @@ fn a_project_with_a_guessed_name_gets_what_others_add() {
     }
     assert!(mid(by_loop, "build.gradle.kts", kotlin).0);
     let one = "project(':p:c') { dependencies { api 'org.ex:mid:1' } }\n";
-    for (moves, want) in [(by_loop, true), ("include 'x:a'", false)] {
+    for (moves, want) in [(by_loop, (true, true)), ("include 'x:a'", (false, false))] {
         let of = mid(moves, "q/build.gradle", one);
-        assert_eq!(of, (false, want), "{moves}");
+        assert_eq!(of, want, "{moves}");
     }
     // One that adds to any of them.
     let any = "rootProject.subprojects.each { it.dependencies { api 'org.ex:mid:1' } }\n";

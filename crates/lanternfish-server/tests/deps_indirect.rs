@@ -2666,7 +2666,15 @@ fn a_graph_without_build_facts_fails_closed() {
             assert!(a["text"].as_str().unwrap().contains("dep_graph_outdated"));
             match want {
                 Some((m, l)) => assert_disclosed(&a, m, l),
-                None => assert!(entries(&a).is_empty(), "{a}"),
+                // Its indirect packages are read; the build facts are missing.
+                None => {
+                    assert!(entries(&a).is_empty(), "{a}");
+                    let skipped = a["ok"]["skipped"].as_array().unwrap();
+                    let of = |r: &str| skipped.iter().filter(|s| s["reason"] == *r).count();
+                    assert_eq!(of("build_facts_not_computed"), 1, "{a}");
+                    assert_eq!(of("dep_graph_outdated"), 1, "{a}");
+                    assert_eq!(skipped.len(), 2, "{a}");
+                }
             }
         }
     }

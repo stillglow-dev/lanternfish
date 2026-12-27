@@ -329,7 +329,7 @@ impl Got<'_> {
 }
 
 /// Names that every project has and nothing sets.
-const FIXED: &[&str] = &[
+pub(super) const FIXED: &[&str] = &[
     "buildDir",
     "buildFile",
     "childProjects",

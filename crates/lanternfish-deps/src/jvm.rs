@@ -16,8 +16,17 @@
 //! and runs [`JvmCorpusParser`] instead of [`JvmParser`].
 
 pub(crate) mod gradle;
+pub(crate) mod gradle_forms;
+mod gradle_guards;
+mod gradle_layout;
 mod gradle_published;
 mod gradle_reach;
+pub(crate) mod gradle_receivers;
+pub(crate) mod gradle_rows;
+pub(crate) mod gradle_rules;
+pub(crate) mod gradle_scripts;
+mod gradle_tree;
+mod gradle_unroll;
 mod maven;
 pub(crate) mod toml;
 pub(crate) mod xml;
@@ -298,6 +307,16 @@ impl<'l> Out<'l> {
         Some(idx)
     }
 
+    /// Note what `module` says of the package `name`, all in all.
+    pub fn together(
+        &mut self,
+        module: ModuleIdx,
+        name: String,
+        together: Vec<crate::version::Together>,
+    ) {
+        self.out.together.push((module, name, together));
+    }
+
     pub fn set_parent(&mut self, m: ModuleIdx, parent: ModuleIdx) {
         if m == parent {
             return;
@@ -453,5 +472,7 @@ mod certain_tests;
 mod forms;
 #[cfg(test)]
 mod rule_tests;
+#[cfg(test)]
+mod settings_tests;
 #[cfg(test)]
 mod tests;

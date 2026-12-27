@@ -173,9 +173,11 @@ fn a_script_of_another_build_counts_where_it_is_applied() {
         all.extend(more);
         at(&all, A)
     };
-    assert_eq!(of("apply from: 'b/g.gradle'\n", &[]), None);
+    let two = of("apply from: 'b/g.gradle'\n", &[]);
+    assert_eq!(two.as_deref(), Some("2"));
     let through = ("h.gradle", "apply from: 'b/g.gradle'\n");
-    assert_eq!(of("apply from: 'h.gradle'\n", &[through]), None);
+    let two = of("apply from: 'h.gradle'\n", &[through]);
+    assert_eq!(two.as_deref(), Some("2"));
     assert_eq!(of("", &[]).as_deref(), Some("1"));
 }
 
@@ -282,10 +284,10 @@ fn a_block_for_one_project_has_the_values_of_that() {
     assert_eq!(row(&there, A, LEFT).as_deref(), Some("4"));
     assert_eq!(fact(&there, "build.gradle", LEFT), None);
     assert_eq!(of(&block("project(':b')"), &[four, (A, "")]), None);
-    // Which project it is is not known: it can be the root itself, with 7.
+    // It is the root itself, with 7.
     let away = block("project(path)");
-    assert_eq!(of(&away, &[]), None);
-    assert_eq!(of(&away, &[four]), None);
+    assert_eq!(of(&away, &[]).as_deref(), Some("7"));
+    assert_eq!(of(&away, &[four]).as_deref(), Some("7"));
     assert_eq!(of(&block("project(':')"), &[]).as_deref(), Some("7"));
 }
 
@@ -765,7 +767,10 @@ fn the_build_logic_has_no_rows_of_the_root_script() {
         ("build.gradle", below.to_string()),
         ("buildSrc/build.gradle", String::new()),
     ];
-    assert_eq!(row_of(&files.to_vec(), "build.gradle", LEFT), (None, true));
+    assert_eq!(
+        row_of(&files.to_vec(), "build.gradle", LEFT),
+        (Some("1".into()), true)
+    );
     // It has the values of its own folder alone.
     let own = |settings: &str, more: &[(&'static str, &str)]| {
         let mut files = vec![

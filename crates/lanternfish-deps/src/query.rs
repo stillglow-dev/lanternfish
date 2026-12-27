@@ -245,8 +245,10 @@ pub fn form_rank(form: &str) -> u8 {
 /// The stored verdict of dependency row `dep_id`, masked for `vis` (§7.4):
 /// for any caller but [`Visible::All`], a verdict with a basis (it rests
 /// on a POM of another snapshot) is reported exactly as a parent outside
-/// the corpus is (`unchecked` / `external_parent`). On a v2 graph every publishable row is `unchecked`
-/// / `not_computed`.
+/// the corpus is (`unchecked` / `external_parent`). On a v2 graph, and on one
+/// whose build facts are not of this version, every publishable row is
+/// `unchecked` / `not_computed`: the rules of the published form belong to the
+/// resolver version too.
 pub(crate) fn masked_published(
     conn: &Connection,
     dep_id: i64,
@@ -255,7 +257,7 @@ pub(crate) fn masked_published(
     vis: &Visible,
 ) -> Result<Option<PubVerdict>> {
     use crate::model::published_why as why;
-    if !crate::store::has_published_form(conn)? {
+    if !crate::store::has_published_form(conn)? || !crate::facts::store::has_build_facts(conn) {
         return Ok(publishable_scope(scope).then(|| PubVerdict {
             form: "unchecked".into(),
             how: None,
@@ -827,14 +829,28 @@ impl EdgeOut {
     }
 }
 
-/// The `compat_note` of every edge of a graph whose build facts are not of
-/// this version.
-pub const COMPAT_NOT_COMPUTED: &str =
+/// The `compat_note` of every edge of a graph whose build facts are of
+/// another version.
+pub const COMPAT_OF_ANOTHER_VERSION: &str =
     "compared by the rules of another version of lanternfish-deps: build the graph again";
 
 /// The `compat_note` of an edge that is only an earlier release to compare with.
 pub const COMPAT_BASELINE: &str =
     "an earlier release that the package is compared with, not one that is used";
+
+/// The `compat_note` of every edge of a graph that names no version.
+pub const COMPAT_OF_NO_VERSION: &str = "the graph does not say by which rules it was compared, as it was built without build facts: \
+     build the graph again";
+
+/// Why the stored comparisons of a graph are not repeated, if they are not.
+/// It depends on the graph alone.
+fn compat_not_served(conn: &Connection) -> Option<&'static str> {
+    use crate::facts::store::{NO_BUILD_FACTS, build_facts_missing};
+    build_facts_missing(conn).map(|why| match why {
+        NO_BUILD_FACTS => COMPAT_OF_NO_VERSION,
+        _ => COMPAT_OF_ANOTHER_VERSION,
+    })
+}
 
 pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<Vec<EdgeOut>> {
     let mut groups: BTreeMap<(i64, String, String), Vec<&DepRow>> = BTreeMap::new();
@@ -846,7 +862,7 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
     }
     let mut out = Vec::with_capacity(groups.len());
     let forks = Forks::new(conn, vis);
-    let computed = crate::facts::store::has_build_facts(conn);
+    let not_served = compat_not_served(conn);
     for mut g in groups.into_values() {
         // What is certain comes first.
         g.sort_by_key(|r| r.use_unknown);
@@ -887,24 +903,32 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
         // The stored verdict of an ambiguous row compares with its best
         // candidate over the whole corpus, which `vis` may hide (D18):
         // compare again with the best visible one.
-        let verdicts: Vec<(&DepRow, String, Option<String>)> = if !computed {
-            // Stored by the rules of another version, as the build facts.
-            let note = Some(COMPAT_NOT_COMPUTED.to_string());
+        let verdicts: Vec<(&DepRow, String, Option<String>)> = if let Some(why) = not_served {
+            // Stored by other rules, as the build facts.
             let all = g.iter().copied();
-            all.map(|r| (r, "unknown".to_string(), note.clone()))
+            all.map(|r| (r, "unknown".to_string(), Some(why.to_string())))
                 .collect()
         } else if rep.res_kind == "ambiguous" && !matches!(vis, Visible::All) {
             let eco: Ecosystem = rep.ecosystem.parse().map_err(anyhow::Error::msg)?;
             let published = visible.first().and_then(|c| c.version.as_deref());
+            let together = match eco {
+                Ecosystem::Maven => {
+                    crate::facts::store::read_together(conn, first.module_id, &first.name)?
+                }
+                _ => None,
+            };
             g.iter()
                 .map(|r| {
-                    let (c, note) = crate::version::compat(
-                        eco,
-                        Rules::of(eco, &r.manifest_path),
-                        r.constraint_raw.as_deref(),
-                        r.locked.as_deref(),
-                        published,
-                    );
+                    let (c, note) = match together.as_ref().filter(|_| r.locked.is_none()) {
+                        Some(ways) => crate::version::compat_together(ways, published),
+                        None => crate::version::compat(
+                            eco,
+                            Rules::of(eco, &r.manifest_path),
+                            r.constraint_raw.as_deref(),
+                            r.locked.as_deref(),
+                            published,
+                        ),
+                    };
                     (*r, c.as_str().to_string(), note)
                 })
                 .collect()
@@ -913,7 +937,9 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
                 .map(|r| (*r, r.compat.clone(), r.compat_note.clone()))
                 .collect()
         };
-        // Compat: prefer a locked comparison, then a declared one.
+        // Compat: prefer a locked comparison, then a declared one. Those of a
+        // POM that declares a package more than once may differ, as a
+        // classifier or a profile makes them two.
         let visible_target = matches!(
             resolution.kind.as_str(),
             "cross-repo" | "internal-resolved" | "ambiguous"
@@ -927,7 +953,17 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
             .filter(|(_, c, _)| c != "unknown")
             .min_by_key(|(r, _, _)| u8::from(r.source != "locked"))
             .or_else(|| others.find(|(_, _, note)| note.is_some()));
+        let differ = first.ecosystem == Ecosystem::Maven.as_str()
+            && cmp.is_some_and(|(r, one, _)| {
+                r.source != "locked"
+                    && (verdicts.iter().filter(|(r, _, _)| used(r)))
+                        .any(|(_, c, _)| c != "unknown" && c != one)
+            });
         let (compat, compat_note) = match cmp {
+            Some(_) if visible_target && differ => (
+                "unknown".to_string(),
+                Some("the declarations of the package differ".to_string()),
+            ),
             Some((_, c, note)) if visible_target => (c.clone(), note.clone()),
             None if visible_target && !g.iter().any(|r| used(r)) => {
                 ("unknown".to_string(), Some(COMPAT_BASELINE.to_string()))
@@ -4140,7 +4176,10 @@ mod tests {
         conn.execute_batch("UPDATE meta SET value = '5' WHERE key = 'bf_resolver_version'")
             .unwrap();
         for vis in [&Visible::All, &some] {
-            let want = ("unknown".to_string(), Some(COMPAT_NOT_COMPUTED.to_string()));
+            let want = (
+                "unknown".to_string(),
+                Some(COMPAT_OF_ANOTHER_VERSION.to_string()),
+            );
             assert_eq!(of(vis), want);
         }
     }

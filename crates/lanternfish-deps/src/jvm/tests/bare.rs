@@ -49,14 +49,14 @@ fn what_only_a_project_without_a_script_uses_has_a_row() {
         ),
         ("project(':a') { subprojects { D } }", &["b"], "."),
         ("subprojects { D }", &[], "."),
-        // One with a script has it, and says it.
-        ("subprojects { if (name != 'a') { D } }", &["b"], "b"),
-        ("subprojects { D }", &["b"], "b"),
+        // One with a script has it, and those without one too.
+        ("subprojects { if (name != 'a') { D } }", &["b"], ".? b"),
+        ("subprojects { D }", &["b"], ". b"),
         ("subprojects { if (name == 'a') { D } }", &["a"], "a"),
         // It has it when the condition holds, and that is not known.
         ("configure(subprojects.findAll { q }) { D }", &[], ".?"),
         ("subprojects { if (name == 'a' && q) { D } }", &["b"], ".?"),
-        ("subprojects { if (name == 'z') { D } }", &["b"], ""),
+        ("subprojects { if (name == 'z') { D } }", &["b"], ".?"),
         ("allprojects { if (name == 'r') { D } }", &["b"], "."),
     ]);
 }
@@ -78,7 +78,7 @@ fn such_a_row_has_the_value_of_its_project() {
 #[test]
 fn a_project_that_the_settings_may_have_can_use_it() {
     let root = "subprojects { if (name == 'z') { D } }";
-    assert_eq!(of("", root, &["b"]), "");
+    assert_eq!(of("", root, &["b"]), ".?");
     assert_eq!(of("include(q())", root, &["b"]), ".?");
 }
 
@@ -168,6 +168,6 @@ fn a_row_with_the_version_of_each_project_is_not_that_of_another_one() {
         rows(&read(&files))
     };
     assert_eq!(of("${project.version}"), ".=3 b=2");
-    assert_eq!(of("${rootProject.version}"), "b");
-    assert_eq!(of("9"), "b=9");
+    assert_eq!(of("${rootProject.version}"), ". b");
+    assert_eq!(of("9"), ".=9 b=9");
 }

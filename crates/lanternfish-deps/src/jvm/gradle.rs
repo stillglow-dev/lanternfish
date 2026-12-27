@@ -22,6 +22,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::gradle_rows::{Builds, Row, RowVersion};
 use super::{Out, at, dep, gradle_reach, join, maven_coord, toml, version_constraint};
 
 mod away;
@@ -31,6 +32,7 @@ pub(super) mod coords;
 mod given;
 mod helper;
 mod holder;
+mod joined;
 pub(in crate::jvm) mod known;
 mod layout;
 mod names;
@@ -46,6 +48,7 @@ use coords::Part;
 pub(super) use coords::sets_of_code;
 #[cfg(test)]
 pub(in crate::jvm) use given::MAX_GIVEN;
+use joined::{Here, Heres};
 pub(in crate::jvm) use layout::sets_folder;
 use layout::{At, Layout, Placed};
 pub(in crate::jvm) use places::is_control;
@@ -65,16 +68,16 @@ use crate::model::{
 use crate::parser::{ParseInput, SourceFile, basename, classify_role, dirname, ups};
 
 /// Stands in for an escaped `\$` inside a string literal.
-const ESCAPED_DOLLAR: char = '\u{E000}';
+pub(super) const ESCAPED_DOLLAR: char = '\u{E000}';
 /// Follows a string without its closing quote, as a token of its own.
 const BROKEN: char = '\u{FFFE}';
 pub(crate) const NO_MATCH: usize = usize::MAX;
 /// Template expansions (references resolved) per top-level value.
-const EXPANSION_BUDGET: usize = 10_000;
+pub(super) const EXPANSION_BUDGET: usize = 10_000;
 /// Longest expanded string.
-const MAX_EXPANDED_LEN: usize = 64 * 1024;
+pub(super) const MAX_EXPANDED_LEN: usize = 64 * 1024;
 /// Marker for a reference abandoned by the budget or length cap.
-const EXPANSION_CAP: &str = "<expansion cap>";
+pub(super) const EXPANSION_CAP: &str = "<expansion cap>";
 
 // ---------------------------------------------------------------- lexer
 
@@ -104,7 +107,7 @@ impl Tok {
         self.kind == Kind::Ident && self.text == s
     }
 
-    fn is_open(&self) -> bool {
+    pub(super) fn is_open(&self) -> bool {
         self.is_p('(') || self.is_p('[') || self.is_p('{')
     }
 }
@@ -235,20 +238,18 @@ pub(crate) fn lex(src: &str, kotlin: bool, max_nesting: usize) -> Vec<Tok> {
                     break; // unterminated: stop at the line end
                 }
                 if d == '\\' && !raw {
+                    if let Some((said, end)) = unicode_escape(&cs, i, kotlin) {
+                        s.push(if said == '$' { ESCAPED_DOLLAR } else { said });
+                        i = end;
+                        continue;
+                    }
                     match at(i + 1) {
                         Some('$') => s.push(ESCAPED_DOLLAR),
                         Some('n') => s.push('\n'),
                         Some('t') => s.push('\t'),
-                        Some('u') => {
-                            let hex: String = (2..6).filter_map(|k| at(i + k)).collect();
-                            match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                                Some(c) if hex.len() == 4 => {
-                                    s.push(c);
-                                    i += 4;
-                                }
-                                _ => s.push('u'),
-                            }
-                        }
+                        Some('r') => s.push('\r'),
+                        Some('b') => s.push('\u{8}'),
+                        Some('f') if !kotlin => s.push('\u{c}'),
                         Some('\n') => line = line.saturating_add(1),
                         Some(x) => s.push(x),
                         None => {}
@@ -303,6 +304,24 @@ pub(crate) fn lex(src: &str, kotlin: bool, max_nesting: usize) -> Vec<Tok> {
                 }
                 if d == '\n' {
                     line = line.saturating_add(1);
+                }
+                // `"$a.b"` is `${a}.b` in Kotlin, and `${a.b}` in Groovy.
+                if kotlin && c == '"' && d == '$' {
+                    let starts = |c: char| c.is_alphabetic() || c == '_';
+                    let mut end = i + 1;
+                    while at(end).is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                        end += 1;
+                    }
+                    if at(i + 1).is_some_and(starts)
+                        && at(end) == Some('.')
+                        && at(end + 1).is_some_and(starts)
+                    {
+                        s.push_str("${");
+                        s.extend(cs.get(i + 1..end).unwrap_or_default());
+                        s.push('}');
+                        i = end;
+                        continue;
+                    }
                 }
                 s.push(d);
                 i += 1;
@@ -388,6 +407,43 @@ pub(crate) fn lex(src: &str, kotlin: bool, max_nesting: usize) -> Vec<Tok> {
     toks
 }
 
+/// The character that `\u002d` at `at` is, and where it ends. Groovy takes more
+/// than one `u`, and up to three octal digits (`\55`) too.
+fn unicode_escape(cs: &[char], at: usize, kotlin: bool) -> Option<(char, usize)> {
+    let digits = |from: usize, most: usize, radix: u32| {
+        let of = cs.get(from..).unwrap_or_default().iter().take(most);
+        let all: Vec<u32> = of.map_while(|c| c.to_digit(radix)).collect();
+        let value = all.iter().fold(0, |sum, digit| sum * radix + digit);
+        (value, all.len())
+    };
+    let hex = |at: usize| {
+        let us = cs.get(at + 1..)?.iter().take_while(|c| **c == 'u').count();
+        let from = at + 1 + us;
+        let is_one = cs.get(at) == Some(&'\\') && (us == 1 || (us > 1 && !kotlin));
+        let (value, count) = digits(from, 4, 16);
+        (is_one && count == 4).then_some((value, from + 4))
+    };
+    if let Some((high, end)) = hex(at) {
+        // Two of them can be one character.
+        let low = hex(end).filter(|(low, _)| (0xdc00..0xe000).contains(low));
+        if let Some((low, end)) = low.filter(|_| (0xd800..0xdc00).contains(&high)) {
+            let one = 0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00);
+            return Some((char::from_u32(one)?, end));
+        }
+        return Some((
+            char::from_u32(high).unwrap_or(char::REPLACEMENT_CHARACTER),
+            end,
+        ));
+    }
+    let most = match cs.get(at + 1)? {
+        '0'..='3' => 3,
+        '4'..='7' => 2,
+        _ => return None,
+    };
+    let (value, count) = digits(at + 1, most, 8);
+    (!kotlin).then_some((char::from_u32(value)?, at + 1 + count))
+}
+
 /// Whether a value can start after `toks`, so that a `/` does not divide.
 fn takes_value(toks: &[Tok]) -> bool {
     toks.last().is_some_and(|t| {
@@ -445,7 +501,7 @@ pub(crate) fn matching(toks: &[Tok]) -> Vec<usize> {
     m
 }
 
-fn text_of(toks: &[Tok]) -> String {
+pub(super) fn text_of(toks: &[Tok]) -> String {
     let mut s = String::new();
     for t in toks {
         match t.kind {
@@ -512,7 +568,7 @@ pub(crate) fn split_commas(toks: &[Tok]) -> Vec<Vec<Tok>> {
 /// skipped whole; the line ends at a newline not preceded by a continuation
 /// token, or at `;` / `}` / (when `stop_at_brace`) `{` at depth 0, or at the
 /// `else` of an `if` that is in front of `start`.
-fn logical_end(toks: &[Tok], m: &[usize], start: usize, stop_at_brace: bool) -> usize {
+pub(super) fn logical_end(toks: &[Tok], m: &[usize], start: usize, stop_at_brace: bool) -> usize {
     let mut k = start;
     // The `if`s in it, each of which can have an `else` of its own.
     let mut ifs = 0usize;
@@ -589,7 +645,7 @@ pub(super) fn command<'t>(toks: &'t [Tok], m: &[usize], i: usize, max: usize) ->
 
 /// A value assigned in a script.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::jvm) enum Val {
+pub(crate) enum Val {
     /// A string literal (templates expand when `interp`).
     Lit { text: String, interp: bool },
     /// An identifier chain such as `versions.okio`.
@@ -605,7 +661,7 @@ impl Val {
     }
 }
 
-fn val_of(toks: &[Tok]) -> Val {
+pub(super) fn val_of(toks: &[Tok]) -> Val {
     match toks {
         [t] if t.kind == Kind::Str => Val::Lit {
             text: t.text.clone(),
@@ -1355,6 +1411,7 @@ const TRANSPARENT: &[&str] = &[
     "for",
     "while",
     "when",
+    "switch",
     "try",
     "catch",
     "finally",
@@ -1375,7 +1432,7 @@ const TRANSPARENT: &[&str] = &[
     "withType",
 ];
 
-const NOT_CONFIGS: &[&str] = &[
+pub(super) const NOT_CONFIGS: &[&str] = &[
     "val",
     "var",
     "def",
@@ -1384,6 +1441,11 @@ const NOT_CONFIGS: &[&str] = &[
     "for",
     "while",
     "when",
+    "switch",
+    "case",
+    "default",
+    "break",
+    "continue",
     "return",
     "throw",
     "try",
@@ -1411,7 +1473,7 @@ const NOT_CONFIGS: &[&str] = &[
     "logger",
 ];
 
-fn is_transparent(name: &str) -> bool {
+pub(super) fn is_transparent(name: &str) -> bool {
     TRANSPARENT.contains(&name)
 }
 
@@ -1541,7 +1603,7 @@ fn filter_exclusions(head: &[Tok]) -> (Vec<Excl>, bool) {
 /// are identifiers stay names, resolved against the constants later. The
 /// third map holds the constants declared at the top level of the file
 /// (outside any `{}`), which build scripts can reference by name.
-fn scan_name_sets(src: &str, max_nesting: usize) -> NameSets {
+pub(super) fn scan_name_sets(src: &str, max_nesting: usize) -> NameSets {
     let toks = lex(src, true, max_nesting);
     let m = matching(&toks);
     let mut sets = HashMap::new();
@@ -1613,7 +1675,7 @@ fn scan_name_sets(src: &str, max_nesting: usize) -> NameSets {
 }
 
 /// Name sets, all string constants, top-level string constants.
-type NameSets = (
+pub(super) type NameSets = (
     HashMap<String, Vec<Tok>>,
     HashMap<String, String>,
     HashMap<String, String>,
@@ -1864,7 +1926,7 @@ fn included_path(arg: &[Tok]) -> Option<String> {
     (!path.contains('$') && !path.starts_with('/')).then(|| path.to_string())
 }
 
-fn stmt_start(toks: &[Tok], i: usize) -> bool {
+pub(super) fn stmt_start(toks: &[Tok], i: usize) -> bool {
     let Some(t) = toks.get(i) else {
         return false;
     };
@@ -4470,7 +4532,7 @@ impl NameRule {
 const MAX_RULE_BRANCHES: usize = 64;
 
 /// A plain string literal (no template).
-fn plain_str(t: &Tok) -> Option<String> {
+pub(super) fn plain_str(t: &Tok) -> Option<String> {
     (t.kind == Kind::Str && !(t.interp && t.text.contains('$'))).then(|| t.text.clone())
 }
 
@@ -4692,7 +4754,7 @@ fn logic_dir(path: &str) -> Option<&str> {
 }
 
 /// Identifiers (whole words) of an expression's text.
-fn idents_of(text: &str) -> impl Iterator<Item = &str> {
+pub(super) fn idents_of(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|s| {
             s.chars()
@@ -4704,38 +4766,38 @@ fn idents_of(text: &str) -> impl Iterator<Item = &str> {
 // ---------------------------------------------------------------- catalogs
 
 #[derive(Debug, Clone)]
-struct Versioned {
-    raw: String,
-    reason: Option<String>,
+pub(super) struct Versioned {
+    pub(super) raw: String,
+    pub(super) reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct CatLib {
-    group: String,
-    artifact: String,
-    version: Option<Versioned>,
+pub(super) struct CatLib {
+    pub(super) group: String,
+    pub(super) artifact: String,
+    pub(super) version: Option<Versioned>,
     /// The entry of `[versions]` that it takes its version from.
-    via: Option<String>,
+    pub(super) via: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct CatPlugin {
-    id: String,
-    version: Option<Versioned>,
-    via: Option<String>,
+pub(super) struct CatPlugin {
+    pub(super) id: String,
+    pub(super) version: Option<Versioned>,
+    pub(super) via: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
-struct Catalog {
-    name: String,
+pub(super) struct Catalog {
+    pub(super) name: String,
     /// Its file.
-    path: String,
+    pub(super) path: String,
     /// Directory the catalog serves (the build root that owns `gradle/`).
-    root: String,
-    libs: HashMap<String, CatLib>,
-    bundles: HashMap<String, Vec<String>>,
-    plugins: HashMap<String, CatPlugin>,
-    versions: HashMap<String, Versioned>,
+    pub(super) root: String,
+    pub(super) libs: HashMap<String, CatLib>,
+    pub(super) bundles: HashMap<String, Vec<String>>,
+    pub(super) plugins: HashMap<String, CatPlugin>,
+    pub(super) versions: HashMap<String, Versioned>,
 }
 
 /// `.`, `-` and `_` are one separator in accessors; case is compared loosely.
@@ -4744,6 +4806,45 @@ pub(crate) fn alias_key(s: &str) -> String {
         .map(|c| if c == '-' || c == '_' { '.' } else { c })
         .collect::<String>()
         .to_lowercase()
+}
+
+/// A rich version as one text: `strictly=1.5;reject=1.6`, or `1.5` where it
+/// only says `require`.
+pub(super) fn rich_raw(parts: &[(&str, &str)]) -> String {
+    match parts {
+        [("require", s)] => s.to_string(),
+        _ => parts
+            .iter()
+            .map(|(k, s)| format!("{k}={s}"))
+            .collect::<Vec<_>>()
+            .join(";"),
+    }
+}
+
+/// Longest list of rejected versions that is kept as it is written.
+const MAX_REJECTED_LEN: usize = 256;
+
+/// What a version of a catalog rejects: `reject = ["1.6", "1.7"]` as
+/// `1.6,1.7`, and `rejectAll = true` as `+`, which is every version.
+fn rejected(v: &toml::Value) -> Option<String> {
+    let all = match v.get("rejectAll") {
+        None => false,
+        Some(toml::Value::Other(b)) => b != "false",
+        Some(_) => true,
+    };
+    if all {
+        return Some("+".to_string());
+    }
+    match v.get("reject")? {
+        toml::Value::Array(list) if list.is_empty() => None,
+        toml::Value::Array(list) => {
+            let texts: Vec<&str> = list.iter().map(|r| r.as_str().unwrap_or("?")).collect();
+            // Every library that refers to the version has a copy of it.
+            let long = texts.iter().map(|t| t.len() + 1).sum::<usize>() > MAX_REJECTED_LEN;
+            Some(if long { "?".into() } else { texts.join(",") })
+        }
+        one => Some(one.as_str().unwrap_or("?").to_string()),
+    }
 }
 
 fn rich_version(v: &toml::Value, versions: &HashMap<String, Versioned>) -> Option<Versioned> {
@@ -4759,19 +4860,14 @@ fn rich_version(v: &toml::Value, versions: &HashMap<String, Versioned>) -> Optio
                     reason: Some(format!("version.ref {r:?} is not in [versions]")),
                 }));
             }
-            let parts: Vec<(&str, &str)> = ["strictly", "require", "prefer", "reject"]
+            let rejected = rejected(v);
+            let mut parts: Vec<(&str, &str)> = ["strictly", "require", "prefer"]
                 .iter()
                 .filter_map(|k| Some((*k, v.get(k)?.as_str()?)))
                 .collect();
-            let principal = parts.iter().find(|(k, _)| *k != "reject")?.1;
-            let raw = match parts.as_slice() {
-                [("require", s)] => s.to_string(),
-                _ => parts
-                    .iter()
-                    .map(|(k, s)| format!("{k}={s}"))
-                    .collect::<Vec<_>>()
-                    .join(";"),
-            };
+            let principal = parts.first()?.1;
+            parts.extend(rejected.as_deref().map(|r| ("reject", r)));
+            let raw = rich_raw(&parts);
             let (_, reason) = version_constraint(principal);
             Some(Versioned { raw, reason })
         }
@@ -4785,7 +4881,7 @@ fn version_ref(t: &toml::Value) -> Option<String> {
     Some(alias_key(of))
 }
 
-fn parse_catalog(
+pub(super) fn parse_catalog(
     f: &SourceFile,
     text: &str,
     input: &ParseInput<'_>,
@@ -5339,7 +5435,7 @@ fn absolute(from: &Project, path: &str) -> String {
 }
 
 /// `dir` equals `anc` or lies under it.
-fn under(dir: &str, anc: &str) -> bool {
+pub(super) fn under(dir: &str, anc: &str) -> bool {
     anc.is_empty() || dir == anc || dir.strip_prefix(anc).is_some_and(|r| r.starts_with('/'))
 }
 
@@ -5369,6 +5465,9 @@ fn another_version(name: String) -> String {
     format!("version needs evaluation: {name} can have another value")
 }
 
+/// What a version is given that is not worked out.
+const RICH_VERSION: &str = "version { ... }";
+
 /// The resolution of one notation.
 enum Notation {
     Coord {
@@ -5390,6 +5489,14 @@ enum Notation {
 }
 
 impl Notation {
+    /// Whether it names a package or a project that is known.
+    fn is_named(&self) -> bool {
+        match self {
+            Notation::Coord { coord_reason, .. } => coord_reason.is_none(),
+            Notation::Project { target, .. } => target.is_some(),
+        }
+    }
+
     /// Whether the package or the project can be another one.
     fn unsure(&self) -> bool {
         match self {
@@ -7011,7 +7118,7 @@ fn maven_id_part(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
-fn ident_chain(toks: &[Tok]) -> Vec<String> {
+pub(super) fn ident_chain(toks: &[Tok]) -> Vec<String> {
     let mut out = Vec::new();
     let mut expect_ident = true;
     for t in toks {
@@ -7028,7 +7135,7 @@ fn ident_chain(toks: &[Tok]) -> Vec<String> {
 }
 
 /// Lowercase with `-`, `_` and `.` removed (project-accessor matching).
-fn loose(s: &str) -> String {
+pub(super) fn loose(s: &str) -> String {
     s.chars()
         .filter(|c| !matches!(c, '-' | '_' | '.'))
         .flat_map(char::to_lowercase)
@@ -7036,7 +7143,7 @@ fn loose(s: &str) -> String {
 }
 
 /// Split a string notation on `:` outside `${...}` templates.
-fn split_notation(s: &str) -> Vec<String> {
+pub(super) fn split_notation(s: &str) -> Vec<String> {
     let mut parts = vec![String::new()];
     let mut depth = 0usize;
     let mut prev = ' ';
@@ -7198,9 +7305,14 @@ pub(crate) fn lock_scope(confs: &str, buildscript: bool) -> Scope {
 
 /// What is known of the scripts, the projects and the values of `files`, with
 /// the lockfiles among these.
+/// The scripts of projects, with the name that each project has and whether that
+/// is certain.
+pub(crate) type ProjectNames<'n> = HashMap<&'n str, (&'n str, bool)>;
+
 fn load<'a>(
     files: &[(&'a SourceFile, &'a str)],
     input: &ParseInput<'a>,
+    named: &ProjectNames<'_>,
     out: &mut Out<'_>,
 ) -> (Gradle<'a>, Vec<(&'a SourceFile, &'a str)>) {
     let limits = input.limits;
@@ -7341,7 +7453,12 @@ fn load<'a>(
             }
             continue;
         }
-        let kind = script_kind(&f.path);
+        let kind =
+            script_kind(&f.path).map(|kind| match (kind, named.contains_key(f.path.as_str())) {
+                (ScriptKind::Convention | ScriptKind::ScriptPlugin, true) => ScriptKind::Build,
+                (ScriptKind::Build, false) => ScriptKind::ScriptPlugin,
+                (kind, _) => kind,
+            });
         let kotlin = b.ends_with(".kts");
         let toks = lex(text, kotlin, limits.max_nesting);
         let m = matching(&toks);
@@ -7557,8 +7674,13 @@ fn load<'a>(
                     })
                     .flatten()
             })
-            .or(leaf)
-            .unwrap_or_else(|| basename(&dir).to_string());
+            .or(leaf);
+        // The rows know more ways in which settings name a project.
+        let of_rows = named.get(sc.file.path.as_str()).filter(|_| path != ":");
+        let is_sure = name.is_some() && placed == Placed::Known && names_read;
+        let of_rows = of_rows.filter(|(_, is_certain)| *is_certain || !is_sure);
+        let name = of_rows.map(|(name, _)| name.to_string()).or(name);
+        let name = name.unwrap_or_else(|| basename(&dir).to_string());
         // A root project without a name in its settings has that of the folder
         // of the checkout.
         let own_name = path != ":"
@@ -7624,6 +7746,8 @@ pub(crate) struct Judge<'a> {
     others: HashMap<(usize, usize), Option<String>>,
     /// Those that the project of the script does not have, or may not have.
     away: HashSet<(usize, usize)>,
+    /// Those of the project of the script that a condition decides on.
+    open: HashSet<(usize, usize)>,
     /// The projects that have some of the script of another one.
     reached: HashSet<usize>,
 }
@@ -7640,13 +7764,18 @@ pub(crate) enum Judged {
 }
 
 impl<'a> Judge<'a> {
-    pub(crate) fn new(files: &'a [SourceFile], input: &ParseInput<'a>) -> Self {
+    /// `named`: the scripts of projects.
+    pub(crate) fn new(
+        files: &'a [SourceFile],
+        input: &ParseInput<'a>,
+        named: &ProjectNames<'_>,
+    ) -> Self {
         let texts: Vec<(&SourceFile, &str)> = files
             .iter()
             .filter_map(|f| Some((f, std::str::from_utf8(&f.bytes).ok()?)))
             .map(|(f, t)| (f, t.strip_prefix('\u{FEFF}').unwrap_or(t)))
             .collect();
-        let (mut g, _) = load(&texts, input, &mut Out::new(input.limits));
+        let (mut g, _) = load(&texts, input, named, &mut Out::new(input.limits));
         for (i, p) in g.projects.iter_mut().enumerate() {
             p.module = u32::try_from(i).ok().map(ModuleIdx);
         }
@@ -7661,6 +7790,7 @@ impl<'a> Judge<'a> {
         };
         let reached = (0..g.projects.len()).filter(far).collect();
         let mut away = HashSet::new();
+        let mut open = HashSet::new();
         for (i, p) in g.projects.iter().enumerate() {
             let deps = g.scripts.get(p.script).map_or(&[][..], |s| &s.facts.deps);
             for (n, d) in deps.iter().enumerate() {
@@ -7675,9 +7805,11 @@ impl<'a> Judge<'a> {
                 });
                 let own = own && !given.is_idle(i, p.script, n, d);
                 let kept = matches!(given.kept(i, p.script, n, d), Kept::Sure);
-                let runs = g.runs(p.script, d, asked(p, (p, true), d, own)) == Some(true);
-                if d.for_unknown || !runs || !(own || kept) {
+                let runs = g.runs(p.script, d, asked(p, (p, true), d, own));
+                if d.for_unknown || !(own || kept) || runs == Some(false) {
                     away.insert((p.script, d.at));
+                } else if runs.is_none() {
+                    open.insert((p.script, d.at));
                 }
             }
         }
@@ -7706,6 +7838,7 @@ impl<'a> Judge<'a> {
             of,
             others,
             away,
+            open,
             reached,
         }
     }
@@ -7720,6 +7853,67 @@ impl<'a> Judge<'a> {
     pub(crate) fn is_away(&self, script: &str, at: usize) -> bool {
         let script = self.project(script).map(|p| p.script);
         script.is_some_and(|s| self.away.contains(&(s, at)))
+    }
+
+    /// Whether a condition decides on that statement.
+    pub(crate) fn is_open(&self, script: &str, at: usize) -> bool {
+        let script = self.project(script).map(|p| p.script);
+        script.is_some_and(|s| self.open.contains(&(s, at)))
+    }
+
+    /// The version of the package `row` in the statement that starts at the
+    /// token `at` of `script`, as the row of the project of that script has it,
+    /// and why it is not certain. `None`: the statement is not read here.
+    pub(crate) fn version(
+        &self,
+        script: &str,
+        at: usize,
+        row: &RowVersion,
+    ) -> Option<(String, Option<String>)> {
+        let g = &self.g;
+        let p = self.project(script)?;
+        let all = &g.scripts.get(p.script)?.facts.deps;
+        let d = all.get(all.binary_search_by(|d| d.at.cmp(&at)).ok()?)?;
+        let before = g.from.replace(Site {
+            script: Some(p.script),
+            bound: d.bound.clone(),
+            at: Some(at),
+            runs: self.of.get(script).copied(),
+            lazy: false,
+            gives: None,
+            vague: false,
+        });
+        let mut ns = Vec::new();
+        for a in d
+            .args
+            .iter()
+            .filter(|a| !a.first().is_some_and(|t| t.is_p('{')))
+        {
+            g.interpret(p, a, Scope::Compile, 0, &mut ns, &mut Vec::new());
+        }
+        g.from.replace(before);
+        let here = ns.into_iter().find_map(|(n, _)| match n {
+            Notation::Coord {
+                group,
+                artifact,
+                version,
+                ..
+            } if format!("{group}:{artifact}") == row.name => version,
+            _ => None,
+        })?;
+        let of = Versioned {
+            raw: row.raw.clone(),
+            reason: row.reason.clone(),
+        };
+        let one = joined::version(
+            of,
+            joined::By {
+                the_script: row.of_the_script,
+                is_placed: is_placed(p),
+            },
+            here,
+        );
+        Some((one.raw, one.reason))
     }
 
     /// Whether the project of `script` has declarations of another script.
@@ -7830,7 +8024,17 @@ pub(crate) enum Entry<'e> {
 
 pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out: &mut Out<'_>) {
     let limits = input.limits;
-    let (mut g, lockfiles) = load(files, input, out);
+    let mut said = Out::new(limits);
+    let builds = Builds::new(files, input, &mut said);
+    let (mut g, lockfiles) = load(files, input, &builds.scripts(), out);
+    for d in std::mem::take(&mut said.out.diagnostics) {
+        let of_rows = super::gradle_rows::NOTES
+            .iter()
+            .any(|n| d.message.contains(n));
+        if of_rows {
+            out.diag(d.provenance, d.severity, d.code, d.message);
+        }
+    }
 
     // Modules.
     for i in 0..g.projects.len() {
@@ -8198,9 +8402,31 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 .map(|(root, i)| (root.as_str(), *i)),
         )
         .collect();
+    let mut names: HashMap<&str, Coordinate> = HashMap::new();
+    let mut by_script: HashMap<&str, usize> = HashMap::new();
+    for (i, p) in g.projects.iter().enumerate() {
+        if let (Some(_), Some(sc)) = (p.module, g.scripts.get(p.script)) {
+            let name = coordinate_of_project(p, published.get(&i));
+            names.insert(sc.file.path.as_str(), name);
+            by_script.insert(sc.file.path.as_str(), i);
+        }
+    }
+    let mut rows = builds.rows(&names);
+    let capped = std::mem::take(&mut rows.capped);
+    for f in &capped {
+        out.diag(
+            f.at(None),
+            Severity::Warn,
+            DiagCode::CountCap,
+            "too many blocks for other projects; some of their dependencies are left out".into(),
+        );
+    }
     // The declarations that are noted as ones that a filter decides.
     let mut by_filter: HashSet<(usize, usize, String)> = HashSet::new();
     let given = &Reached::new(&g);
+    // What is read here of the declarations that `rows` has.
+    let mut here = Heres::default();
+    let mut forms = Vec::new();
     // The declarations behind a condition, and whether a project has one.
     let mut behind: HashMap<(usize, usize), bool> = HashMap::new();
     // What is left of [`MAX_FAR`], and the scripts that are noted for it.
@@ -8353,7 +8579,8 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             // Those of a root script have the cap of a file alone.
             if whose != i && root.is_none_or(|r| r.script != k) {
                 if far == 0 {
-                    if full.insert(k) {
+                    let is_said = capped.iter().any(|c| c.path == f.path);
+                    if full.insert(k) && !is_said {
                         out.diag(
                             f.at(None),
                             Severity::Warn,
@@ -8386,6 +8613,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 *some |= runs != Some(false);
             }
             if runs == Some(false) {
+                here.not.insert((i, (f.path.clone(), d.at)));
                 continue;
             }
             let of_other = (k != p.script).then_some(k);
@@ -8457,7 +8685,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                         }
                         Rich::Other => Versioned {
                             raw: version.take().map(|v| v.raw).unwrap_or_default(),
-                            reason: Some("version needs evaluation: version { ... }".into()),
+                            reason: Some(format!("version needs evaluation: {RICH_VERSION}")),
                         },
                     });
                 }
@@ -8486,13 +8714,44 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 let line = of_other.is_none().then_some(d.line);
                 unsure = Some(sc.file.at(line));
             }
+            // Who has it and its version are said with the rows of the build.
+            if rows.read.contains(&(f.path.clone(), d.at)) {
+                here.add(
+                    i,
+                    (f.path.clone(), d.at),
+                    Here {
+                        filtered,
+                        is_kept: by.is_none()
+                            && row.is_none()
+                            && (d.for_unknown || !d.to.is_empty()),
+                        is_loose: !(from.names_read && p.names_read)
+                            || !d.within.is_empty()
+                            || (whose == i && p.maybe.contains(&k)),
+                        is_unread: row.is_some_and(|r| r.of.is_none()),
+                        by_what,
+                        ns,
+                        notes,
+                        row: Row {
+                            file: f,
+                            line: d.line,
+                            at: d.at,
+                            config: d.config.clone(),
+                            buildscript: d.buildscript,
+                            test_set: d.test_set,
+                            is_known: false,
+                            is_of_bare: false,
+                            is_kept: false,
+                            of_the_script: false,
+                            sometimes: false,
+                            ns: Vec::new(),
+                            notes: Vec::new(),
+                        },
+                    },
+                );
+                continue;
+            }
             for (code, msg) in notes {
-                let sev = if code == DiagCode::UnevaluatedExpression {
-                    Severity::Info
-                } else {
-                    Severity::Warn
-                };
-                out.diag(at(f, d.line), sev, code, msg);
+                out.diag(at(f, d.line), severity_of(code), code, msg);
             }
             let verdict = match &pre {
                 _ if d.buildscript || d.test_set => None,
@@ -8507,14 +8766,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                     super::gradle_published::row_verdict(pre, &own_shape, &d.config, d.line)
                 }
             };
-            // What a filter decides is not settled for the artifact either.
-            let settled = |v: &Published| v.form != crate::model::PublishedForm::Unchecked;
-            let verdict = verdict.map(|v| match filtered && settled(&v) {
-                true => {
-                    Published::unchecked(crate::model::published_why::CONVENTION_PLUGIN, Vec::new())
-                }
-                false => v,
-            });
+            let verdict = verdict.map(|v| unsettled(v, filtered));
             for (n, s) in ns {
                 // Platform rows keep today's verdict (`not_computed`).
                 let v = verdict.clone().filter(|_| s != Scope::Import);
@@ -8524,6 +8776,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             }
         }
         g.from.take();
+        forms.push((i, module, pre, own_shape));
         // One note says it of the whole script.
         let noted = g.noted.contains(&p.script) && !g.misses.contains(&p.script);
         if let Some(at) = unsure.filter(|_| !noted) {
@@ -8533,6 +8786,99 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 DiagCode::UnevaluatedExpression,
                 crate::model::not_in_full::CODE.into(),
             );
+        }
+    }
+
+    let is_read: HashSet<joined::Place> = (g.scripts.iter())
+        .flat_map(|s| s.facts.deps.iter().map(|d| (s.file.path.clone(), d.at)))
+        .collect();
+    let mut placed = joined::Placed::default();
+    for (script, of) in &rows.of {
+        let i = by_script.get(script.as_str());
+        for row in of {
+            let place = (row.file.path.clone(), row.at);
+            if !i.is_some_and(|i| here.rules_out(*i, row, &place)) {
+                placed.add(place, row.is_known);
+            }
+        }
+    }
+    let mut changed = joined::Changed::default();
+    for (i, module, pre, own_shape) in forms {
+        let Some(sc) = g.projects.get(i).and_then(|p| g.scripts.get(p.script)) else {
+            continue;
+        };
+        let of = rows.of.remove(sc.file.path.as_str()).unwrap_or_default();
+        // Also where it is for others: the project whose script it is does not
+        // come to it.
+        let not = |place: &joined::Place| {
+            let by = |script: &str| rows.not.get(script).is_some_and(|all| all.contains(place));
+            by(&sc.file.path) || by(&place.0)
+        };
+        for (row, here, may_not) in here.join(i, of, &placed, not, |place| is_read.contains(place))
+        {
+            crate::work::step(1);
+            let f = row.file;
+            if out.is_capped(&f.path) {
+                continue;
+            }
+            let verdict = match &pre {
+                _ if row.buildscript || row.test_set => None,
+                None => None,
+                Some(_) if f.path != sc.file.path => Some(Published::unchecked(
+                    crate::model::published_why::CONVENTION_PLUGIN,
+                    Vec::new(),
+                )),
+                Some(pre) => {
+                    super::gradle_published::row_verdict(pre, &own_shape, &row.config, row.line)
+                }
+            };
+            let verdict = verdict.map(|v| unsettled(v, may_not));
+            let (here_ns, mut notes, by_what) = match here {
+                Some(here) => (here.ns, here.notes, here.by_what),
+                None if row.sometimes => (Vec::new(), Vec::new(), cond::BY_CONDITION),
+                None => (Vec::new(), Vec::new(), BY_FILTER),
+            };
+            let by = by_whom(&g.projects[i], &row);
+            let was_open = row.sometimes || !row.is_known;
+            let before = joined::versions(&row.ns);
+            let ns = row.ns.into_iter();
+            let ns = ns.map(|(n, s)| (joined::notation(n, &by_script), s));
+            let ns: Vec<(Notation, Scope)> = ns.collect();
+            let mut ns = joined::notations(ns, by, here_ns);
+            for note in row.notes {
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+            changed.add(&sc.file.path, before, &ns, may_not && !was_open);
+            for (n, _) in ns.iter_mut().filter(|_| may_not) {
+                match n {
+                    Notation::Coord {
+                        version: Some(v), ..
+                    } => {
+                        let why = format!("whether it is used here {by_what}");
+                        v.reason.get_or_insert(why);
+                    }
+                    Notation::Coord { raw, .. } | Notation::Project { raw, .. } => {
+                        let script = g.scripts.iter().position(|s| s.file.path == f.path);
+                        if by_filter.insert((script.unwrap_or(0), row.at, raw.clone())) {
+                            notes.push((
+                                DiagCode::UnevaluatedExpression,
+                                format!("whether {raw} is used here {by_what}"),
+                            ));
+                        }
+                    }
+                }
+            }
+            for (code, msg) in notes {
+                out.diag(at(f, row.line), severity_of(code), code, msg);
+            }
+            for (n, s) in ns {
+                let v = verdict.clone().filter(|_| s != Scope::Import);
+                emit(
+                    out, &g, module, &n, s, f, row.line, &published, &by_coord, v, may_not,
+                );
+            }
         }
     }
 
@@ -8558,6 +8904,14 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                     what.join(", ")
                 ),
             );
+        }
+    }
+
+    for (script, name, together) in rows.together {
+        let p = by_script.get(script.as_str());
+        if let Some(module) = p.and_then(|i| g.projects.get(*i)?.module) {
+            let together = changed.of(&script, &name, together);
+            out.together(module, name, together);
         }
     }
 
@@ -9114,6 +9468,43 @@ impl Reached {
     }
 }
 
+fn severity_of(code: DiagCode) -> Severity {
+    match code {
+        DiagCode::UnevaluatedExpression => Severity::Info,
+        _ => Severity::Warn,
+    }
+}
+
+/// What a filter decides is not settled for the artifact either.
+fn unsettled(v: Published, filtered: bool) -> Published {
+    match filtered && v.form != crate::model::PublishedForm::Unchecked {
+        true => Published::unchecked(crate::model::published_why::CONVENTION_PLUGIN, Vec::new()),
+        false => v,
+    }
+}
+
+fn by_whom(p: &Project, row: &Row<'_>) -> joined::By {
+    joined::By {
+        the_script: row.of_the_script,
+        // Little is known of a project without a script, and the build logic is a
+        // build of its own.
+        is_placed: is_placed(p) && !row.is_of_bare && basename(&p.root) != "buildSrc",
+    }
+}
+
+/// Whether it is known which project of which build it is.
+fn is_placed(p: &Project) -> bool {
+    p.placed == Placed::Known && p.others.is_empty()
+}
+
+/// The coordinate of a project: the one that it publishes, or one by its path.
+fn coordinate_of_project(p: &Project, published: Option<&Coordinate>) -> Coordinate {
+    published.cloned().unwrap_or_else(|| {
+        let name = format!("{}{}", basename(&p.root), p.path);
+        Coordinate::new(Ecosystem::Maven, &name)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit(
     out: &mut Out<'_>,
@@ -9202,12 +9593,7 @@ fn emit(
             let (coordinate, resolution) =
                 match target.and_then(|t| g.projects.get(t).map(|p| (t, p))) {
                     Some((t, tp)) => {
-                        let c = published.get(&t).cloned().unwrap_or_else(|| {
-                            Coordinate::new(
-                                Ecosystem::Maven,
-                                &format!("{}{}", basename(&tp.root), tp.path),
-                            )
-                        });
+                        let c = coordinate_of_project(tp, published.get(&t));
                         match tp.module {
                             Some(m) => (c, Resolution::InternalResolved { module: m }),
                             None => (c, Resolution::Pending),
@@ -9268,6 +9654,12 @@ mod tests {
         );
         assert!(t[2].interp && !t[4].interp);
         assert_eq!(t[0].line, 2);
+        // A value ends before the dot in Kotlin.
+        let of = |kotlin| lex("\"$a.b:$c.\"", kotlin, 8)[0].text.clone();
+        assert_eq!(
+            (of(true), of(false)),
+            ("${a}.b:$c.".into(), "$a.b:$c.".into())
+        );
         // Groovy does not nest block comments.
         let g = lex("/* a /* b */ x", false, 8);
         assert_eq!(ids(&g), ["x"]);

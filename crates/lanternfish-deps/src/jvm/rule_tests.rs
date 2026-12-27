@@ -70,7 +70,6 @@ const UNCERTAIN: &[Build] = &[
     ("ext.sv = f()\next.sv = '2.12'\n", "", &[]),
     ("ext.sv = '2.12'\next.set('sv', '2.13')\n", "", &[]),
     ("ext { set('sv', '2.12') }\next['sv'] = '2.13'\n", "", &[]),
-    ("ext.sv = '2.12'\nsetProperty('sv', '2.13')\n", "", &[]),
     ("ext.base = '2.12'\next.sv = base\nbase = '2.13'\n", "", &[]),
     ("", "def base = '2.12'\ndef sv = base\nbase = '2.13'\n", &[]),
     (
@@ -107,15 +106,22 @@ const UNCERTAIN: &[Build] = &[
     (
         "ext.sv = '2.12'\n",
         "",
+        &[("other/build.gradle", "rootProject.ext.set('sv', '2.13')\n")],
+    ),
+];
+
+/// One value that is read for a version, where a name says that it can have
+/// another one.
+const CERTAIN_IN_ROWS: &[Build] = &[
+    ("ext.sv = '2.12'\nsetProperty('sv', '2.13')\n", "", &[]),
+    // `:other` comes before `:svc`.
+    (
+        "ext.sv = '2.12'\n",
+        "",
         &[(
             "other/build.gradle",
             "project(':svc') { ext.sv = '2.13' }\n",
         )],
-    ),
-    (
-        "ext.sv = '2.12'\n",
-        "",
-        &[("other/build.gradle", "rootProject.ext.set('sv', '2.13')\n")],
     ),
 ];
 
@@ -188,6 +194,12 @@ fn a_value_that_is_not_certain_is_said_to_be_so() {
         let [(_, _, false)] = rows.as_slice() else {
             panic!("{of}: {rows:?}");
         };
+    }
+    for (root, svc, more) in CERTAIN_IN_ROWS {
+        assert!(svc_noted(root, &format!("{svc}{NAME}"), more), "{root}");
+        let (rows, _) = told(root, &format!("{svc}{VERSION}"), more);
+        let of = rows.iter().find(|r| r.0 == "org.ex:left").unwrap();
+        assert_eq!((of.1.as_deref(), of.2), (Some("2.13"), true), "{root}");
     }
     for (root, svc, more) in CERTAIN {
         let of = format!("{root}---\n{svc}--- {more:?}");
@@ -282,10 +294,12 @@ fn every_use_of_a_value_says_so() {
         "v.left = '3'\n",
         "v['left'] = '3'\n",
         "v.put('left', '3')\n",
-        "v += [left: '3']\n",
     ] {
-        assert!(!of(&format!("{map}{more}"))[0].2, "{more}");
+        let of = &of(&format!("{map}{more}"))[0];
+        assert_eq!((of.1.as_deref(), of.2), (Some("3"), true), "{more}");
     }
+    let more = "v += [left: '3']\n";
+    assert!(!of(&format!("{map}{more}"))[0].2, "{more}");
 }
 
 /// The same in Kotlin, where `f(x = y)` names an argument.
@@ -1511,8 +1525,10 @@ fn every_word_on_other_projects_has_its_effect() {
     ] {
         for w in words.split_whitespace() {
             let s = script.replace('@', w);
-            // `project?.ext` is the project of the script.
-            assert_eq!(set(&s), want || w == "project?", "{s}");
+            // `project?.ext` is the project of the script, and the one that is
+            // named has the value that is given there.
+            let is_read = s.starts_with("project(':svc')");
+            assert_eq!(set(&s), want || w == "project?" || is_read, "{s}");
         }
     }
     // Code that runs whatever happens, and code that need not: in the
@@ -1651,8 +1667,8 @@ fn a_value_comes_from_the_nearest_place() {
             "subprojects { ext.sv='3' }\nsubprojects { ext.sv='4' }\n",
             V,
             ONE,
-            None,
-            false,
+            Some("4"),
+            true,
         ),
         // A value is not there before it is given.
         (
@@ -1683,19 +1699,19 @@ fn a_value_comes_from_the_nearest_place() {
             Some("2"),
             true,
         ),
-        // One that was not seen hides the next, or makes it a guess.
+        // A name alone gives the property a value too.
         (
             "",
             "sv='2'\ndependencies { api \"org.ex:left:$sv\" }\n",
             ONE,
-            Some("$sv"),
-            false,
+            Some("2"),
+            true,
         ),
         (
             "",
             "if (x) { sv='2' }\ndependencies { api \"org.ex:left:$sv\" }\n",
             ONE,
-            Some("1"),
+            Some("2 | 1"),
             false,
         ),
         // A value is made with those of its own place.
@@ -1761,7 +1777,6 @@ fn a_use_says_whose_value_it_is() {
         "\"org.ex:left:${property('sv').replace('2', '8')}\"",
         "\"org.ex:left:${sv.trim()}\"",
         "\"org.ex:left:${hasProperty('sv') ? '7' : sv}\"",
-        "\"org.ex:left:${findProperty('sv') ?: x ? '7' : '8'}\"",
         "\"org.ex:left:${property('sv') + property('sv')}\"",
         "\"org.ex:left:${System.getProperty('sv')}\"",
         "\"org.ex:left:${providers.systemProperty('sv').get()}\"",
@@ -1858,20 +1873,25 @@ fn a_name_that_is_not_said_makes_every_name_uncertain() {
         "apply from: 'https://h.invalid/a.gradle'",
         "apply from: 'none.gradle'",
         // Those that say the name.
-        "ext.with { sv='2' }",
-        "configure(ext) { sv='2' }",
         "extensions.extraProperties.set('sv', '2')",
         "extensions.extraProperties['sv']='2'",
         "extensions.getByType(ExtraPropertiesExtension).sv='2'",
         "extensions.add('sv', '2')",
         "project.getExt().sv='2'",
         "it.sv='2'",
-        "sv='2'",
-        "project.sv='2'",
-        "this.sv='2'",
         "ext.sv += '2'",
     ] {
         assert!(!own(s), "{s}");
+    }
+    // These give it one value that is read.
+    for s in [
+        "ext.with { sv='2' }",
+        "configure(ext) { sv='2' }",
+        "sv='2'",
+        "project.sv='2'",
+        "this.sv='2'",
+    ] {
+        assert!(own(s), "{s}");
     }
     for s in [
         "ext['b']='2'",
@@ -2006,7 +2026,6 @@ fn a_map_that_is_handed_on_can_change() {
         "f v",
         "def w = v\nw.a='2'",
         "rootProject.ext.v.putAll([a:'2'])",
-        "rootProject.v.a='2'",
         "v.with { a='2' }",
         "v?.remove('a')",
         "return v",
@@ -2015,6 +2034,11 @@ fn a_map_that_is_handed_on_can_change() {
         assert!(s == "return v" || !run(map, s).1, "svc: {s}");
         assert!(!run(&format!("{map}{s}\n"), "").1, "root: {s}");
     }
+    // This one is read.
+    let two = "rootProject.v.a='2'";
+    assert_eq!(run(map, two), (Some("2".into()), true));
+    let of = run(&format!("{map}{two}\n"), "");
+    assert_eq!(of, (Some("2".into()), true));
     for s in [
         "v.any { x }",
         "v.collect { x }",
@@ -2055,7 +2079,10 @@ fn a_map_that_is_handed_on_can_change() {
         assert_eq!(of.1, certain, "{s}");
     }
     // By two scripts that one applies.
-    for (b, certain) in [("ext.v = [a:'1']\n", true), ("ext.v = [a:'2']\n", false)] {
+    for (b, has, certain) in [
+        ("ext.v = [a:'1']\n", "1", true),
+        ("ext.v = [a:'2']\n", "2 | 1", false),
+    ] {
         let more = [
             (
                 "z.gradle",
@@ -2065,7 +2092,7 @@ fn a_map_that_is_handed_on_can_change() {
             ("y.gradle", b),
         ];
         let of = version_in("apply from: 'z.gradle'\n", read, &more, "svc/build.gradle");
-        assert_eq!(of, (Some("1".into()), certain), "{b}");
+        assert_eq!(of, (Some(has.into()), certain), "{b}");
     }
     // Through another name for it.
     let of = run(map, "ext.v = rootProject.v");
@@ -2094,7 +2121,9 @@ fn a_script_that_is_applied_gives_values() {
         "project(':svc').apply from: 'z.gradle'",
         "def p = project(':svc')\np.apply from: 'z.gradle'",
     ] {
-        assert!(!run(apply, "ext.sv='2'\n"), "{apply}");
+        // The block for others is read with what it applies.
+        let is_read = apply.starts_with("subprojects");
+        assert_eq!(run(apply, "ext.sv='2'\n"), is_read, "{apply}");
         assert!(!run(apply, "ext[k]='2'\n"), "{apply}");
         assert!(run(apply, "ext.sv='1'\n"), "{apply}");
         assert!(run(apply, "ext.b='2'\n"), "{apply}");
@@ -2175,7 +2204,7 @@ fn a_kotlin_value_is_that_of_its_delegate() {
         ("val sv by extra { \"2\" }\n", "$sv", Some("2")),
         ("val sv by extra { f() }\n", "$sv", None),
         ("val sv by extra(f())\n", "$sv", None),
-        ("val f = \"2\"\nval sv by extra(f)\n", "$sv", None),
+        ("val f = \"2\"\nval sv by extra(f)\n", "$sv", Some("2")),
         (
             "val sv by extra { \"2\" }\nextra[\"sv\"] = \"2\"\n",
             "$sv",
@@ -2188,7 +2217,8 @@ fn a_kotlin_value_is_that_of_its_delegate() {
         ("val sv: String by rootProject\n", "$sv", Some("3")),
         ("val sv: String by extra\n", "$sv", Some("1")),
         ("val sv by lazy { \"2\" }\n", "$sv", None),
-        ("val sv: String by f\n", "$sv", None),
+        // Read as the property of that name, whatever `f` is.
+        ("val sv: String by f\n", "$sv", Some("1")),
         ("val sv: String = \"2\"\n", "$sv", Some("2")),
         (
             "val sv: CharSequence = \"2\"\nval b: List<String> = x\n",
@@ -2198,13 +2228,13 @@ fn a_kotlin_value_is_that_of_its_delegate() {
         (
             "val sv: kotlin.String = \"1\"\nrun { val sv: kotlin.String = \"2\" }\n",
             "$sv",
-            None,
+            Some("1"),
         ),
         ("extra[k] = \"2\"\n", "${property(\"sv\")}", None),
         (
             "extra.apply { set(\"sv\", \"2\") }\n",
             "${property(\"sv\")}",
-            None,
+            Some("2"),
         ),
         (
             "extra.apply { set(k, \"2\") }\n",
@@ -2214,7 +2244,7 @@ fn a_kotlin_value_is_that_of_its_delegate() {
         (
             "with(extra) { set(\"sv\", \"2\") }\n",
             "${property(\"sv\")}",
-            None,
+            Some("2"),
         ),
         (
             "mapOf(\"sv\" to \"2\").forEach { (a, b) -> extra[a] = b }\n",
@@ -2229,9 +2259,13 @@ fn a_kotlin_value_is_that_of_its_delegate() {
         (
             "val sv = \"2\"\nsetProperty(\"sv\", \"4\")\n",
             "${property(\"sv\")}",
-            None,
+            Some("4"),
         ),
-        ("val sv = \"2\"\nsetProperty(\"sv\", \"4\")\n", "$sv", None),
+        (
+            "val sv = \"2\"\nsetProperty(\"sv\", \"4\")\n",
+            "$sv",
+            Some("4"),
+        ),
         // A property needs its call: a name alone is something else.
         ("", "$other", None),
         ("", "$named", Some("7")),
@@ -2256,16 +2290,19 @@ fn a_rich_version_is_read_or_said_not_to_be() {
     for (s, want) in [
         (
             "api('org.ex:left:1') { version { strictly '3' } }",
-            Some("3"),
+            Some("strictly=3"),
         ),
         (
             "api('org.ex:left:1') { version { require('3') } }",
             Some("3"),
         ),
-        ("api('org.ex:left') { version { strictly '3' } }", Some("3")),
+        (
+            "api('org.ex:left') { version { strictly '3' } }",
+            Some("strictly=3"),
+        ),
         (
             "api 'org.ex:left:1', { version { strictly '3' } }",
-            Some("3"),
+            Some("strictly=3"),
         ),
         ("api('org.ex:left:1') { exclude group: 'x' }", Some("1")),
         ("api('org.ex:left:1') { version { strictly sv } }", None),
@@ -2273,20 +2310,23 @@ fn a_rich_version_is_read_or_said_not_to_be() {
             "api('org.ex:left:1') { version { strictly \"$sv\" } }",
             None,
         ),
-        ("api('org.ex:left:1') { version { prefer '3' } }", None),
+        (
+            "api('org.ex:left:1') { version { prefer '3' } }",
+            Some("require=1;prefer=3"),
+        ),
         (
             "api('org.ex:left:1') { version { strictly '[1, 4['; prefer '3' } }",
-            None,
+            Some("strictly=[1, 4[;prefer=3"),
         ),
-        ("api('org.ex:left:1') { version(f) }", None),
+        ("api('org.ex:left:1') { version(f) }", Some("1")),
     ] {
         let (v, certain) = run(s);
         assert_eq!(certain.then_some(v).flatten().as_deref(), want, "{s}");
     }
-    let long = format!("api('org.ex:left:1') {{ {} }}", "a; ".repeat(400));
-    assert!(!run(&long).1);
-    let short = format!("api('org.ex:left:1') {{ {} }}", "a; ".repeat(100));
-    assert!(run(&short).1);
+    for n in [100, 400] {
+        let long = format!("api('org.ex:left:1') {{ {} }}", "a; ".repeat(n));
+        assert!(run(&long).1, "{n}");
+    }
 }
 
 /// A project or a configuration that a script keeps can get anything.

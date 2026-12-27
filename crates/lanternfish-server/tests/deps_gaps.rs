@@ -4325,6 +4325,7 @@ fn an_answer_over_an_older_graph_says_to_rebuild_it() {
             tool,
             "lf_deps_dependents"
                 | "lf_deps_dependencies"
+                | "lf_deps_impact"
                 | "lf_deps_build_facts"
                 | "lf_deps_resolved_versions"
         );

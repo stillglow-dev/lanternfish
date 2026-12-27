@@ -1346,12 +1346,16 @@ fn gradle_managed_version_is_no_direct_dependency() {
             ("org.ex:other", Role::Direct)
         ]
     );
-    // It counts for a use that has none of its own.
+    // The plugin has a rule of its own for the versions, which is not read: no
+    // version is certain, not even that of a use that has none of its own.
     let uses = script.replace("org.ex:other:1", "org.ex:codec");
     let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", vec![("build.gradle", &uses)])];
     let m = gradle_facts(&spec, "g", "build.gradle");
     let s = build(&m, gfact(&m, "org.ex:codec", Role::Direct));
-    assert_eq!(s.value.as_deref(), Some(">=1.2"));
+    assert_eq!(
+        (s.value.as_deref(), s.reason.as_deref()),
+        (None, Some("conditional_version"))
+    );
 }
 
 #[test]
@@ -1453,8 +1457,665 @@ configurations.all {
         "{:?}",
         m.reasons
     );
+    // `isCodec` can do anything with what it is given.
     let s = build(&m, gfact(&m, "org.ex:codec", Role::Direct));
-    assert_eq!(s.value.as_deref(), Some(">=1.2"));
+    assert_eq!(s.value.as_deref(), None);
+}
+
+/// An enforced platform that the script gives itself with others is one that is
+/// not read, and a project of another build can replace the package.
+#[test]
+fn a_gradle_fact_is_open_where_all_versions_are() {
+    let dep = "dependencies { implementation 'g:a:1.7' }\n";
+    let all = "allprojects { dependencies { implementation enforcedPlatform('b:o:1') } }\n";
+    let included = "includeBuild 'inc'\n";
+    for (settings, root, want) in [
+        ("", format!("{all}{dep}"), None),
+        (included, dep.to_string(), None),
+        ("", dep.to_string(), Some(">=1.7")),
+    ] {
+        let files = vec![
+            ("settings.gradle", settings),
+            ("build.gradle", root.as_str()),
+            ("inc/settings.gradle", "rootProject.name = 'a'\n"),
+            ("inc/build.gradle", ""),
+        ];
+        let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", files)];
+        let m = gradle_facts(&spec, "g", "build.gradle");
+        let s = build(&m, gfact(&m, "g:a", Role::Direct));
+        assert_eq!(s.value.as_deref(), want, "{settings}{root}");
+    }
+}
+
+/// What is computed or stands under a condition is not known, and neither is
+/// what holds for a part of the classpaths only.
+#[test]
+fn gradle_facts_keep_to_what_always_holds() {
+    let conditional = "conditional_version";
+    for (body, want) in [
+        (
+            "implementation('g:a:1.4') { version { strictly('1.' + '5') } }",
+            Err("unevaluated_expression strictly"),
+        ),
+        (
+            "implementation('g:a:1.4') { version { strictly(v) } }",
+            Err("unevaluated_expression strictly"),
+        ),
+        (
+            "implementation('g:a:1.4') { version { if (x) { strictly '1.5' } } }",
+            Err(conditional),
+        ),
+        (
+            "implementation('g:a:1.4') { version { if (x) strictly '1.5' } }",
+            Err(conditional),
+        ),
+        (
+            "implementation('g:a:1.4') { version { if (x) { reject '1.5' } } }",
+            Ok(">=1.4"),
+        ),
+        (
+            "implementation('g:a:1.4') { version { strictly '1.5' } }",
+            Ok("1.5"),
+        ),
+        (
+            "implementation('g:a:1.4!!') { version { require '1.5' } }",
+            Ok(">=1.5"),
+        ),
+        (
+            "implementation('g:a:1.4') { version { prefer '1.5' } }",
+            Ok(">=1.4"),
+        ),
+        (
+            "implementation 'g:a:1.4'\n if (x) { implementation 'g:a:1.7' }",
+            Ok(">=1.4"),
+        ),
+        (
+            "implementation 'g:a:1.4'\n if (x) { implementation 'g:a:1.3' }",
+            Ok(">=1.4"),
+        ),
+        (
+            "implementation 'g:a:1.4'\n if (x) { implementation 'g:a:1.7!!' }",
+            Ok(">=1.4"),
+        ),
+        ("if (x) { implementation 'g:a:1.7' }", Ok(">=1.7")),
+        (
+            "implementation 'g:a'\n if (x) { implementation 'g:a:1.7!!' }",
+            Err(conditional),
+        ),
+        (
+            "if (x) { api 'g:a:1.7' } else { api 'g:a:1.4' }",
+            Ok(">=1.4"),
+        ),
+        (
+            "if (x) { api 'g:a:1.7!!' } else { api 'g:a:1.4' }",
+            Ok(">=1.4"),
+        ),
+        (
+            "if (x) { api 'g:a:1.7' } else { api 'g:a:1.4!!' }",
+            Ok(">=1.4"),
+        ),
+        (
+            "if (x) { api 'g:a:1.7' } else { api \"g:a:$y\" }",
+            Err(conditional),
+        ),
+        (
+            "if (x) { api 'g:a:1.7' } else { api 'g:a:[1.2,1.5]' }",
+            Err(conditional),
+        ),
+        (
+            "implementation 'g:a:1.4'\n testImplementation 'g:a:1.7'",
+            Ok(">=1.4"),
+        ),
+        (
+            "implementation 'g:a:1.4'\n runtimeOnly 'g:a:1.7!!'",
+            Ok(">=1.4"),
+        ),
+        (
+            "implementation 'g:a:1.4'\n runtimeOnly 'g:a:1.3'",
+            Ok(">=1.4"),
+        ),
+    ] {
+        let src = format!("dependencies {{\n {body}\n}}\n");
+        let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", vec![("build.gradle", &src)])];
+        let m = gradle_facts(&spec, "g", "build.gradle");
+        let direct = |f: &&Fact| f.name == "g:a" && f.role == Role::Direct;
+        let f = m
+            .facts
+            .iter()
+            .filter(direct)
+            .min_by_key(|f| f.scope != Scope::Compile);
+        let s = build(&m, f.expect("fact"));
+        match want {
+            Ok(value) => assert_eq!(s.value.as_deref(), Some(value), "{body}"),
+            Err(reason) => {
+                assert_eq!(
+                    (s.value.as_deref(), s.reason.as_deref()),
+                    (None, Some(reason)),
+                    "{body}"
+                );
+            }
+        }
+    }
+    // A forced version is one where it is forced for all, in any case.
+    let force = "resolutionStrategy { force 'g:a:1.5' }";
+    let each = "resolutionStrategy.eachDependency { d ->\n if (d.requested.name == 'a') { d.useVersion('1.5') }\n }";
+    for rule in [force, each] {
+        for (block, forced) in [
+            (format!("configurations.all {{ {rule} }}"), true),
+            (format!("configurations {{ all {{ {rule} }} }}"), true),
+            (
+                format!("configurations.testRuntimeClasspath {{ {rule} }}"),
+                false,
+            ),
+            (
+                format!("if (x) {{ configurations.all {{ {rule} }} }}"),
+                false,
+            ),
+        ] {
+            let src = format!("dependencies {{\n implementation 'g:a:1.4'\n}}\n{block}\n");
+            let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", vec![("build.gradle", &src)])];
+            let m = gradle_facts(&spec, "g", "build.gradle");
+            let s = build(&m, gfact(&m, "g:a", Role::Direct));
+            let want = if forced { "1.5" } else { ">=1.4" };
+            assert_eq!(s.value.as_deref(), Some(want), "{block}");
+            let said = m.reasons.iter().any(|r| r == "computed_config");
+            assert_eq!(said, !forced, "{block}");
+        }
+    }
+}
+
+/// The value, or the reason, of `g:a` in `app` of a build of these scripts.
+fn app_fact(files: &[(&str, &str)], scope: Scope) -> Result<String, String> {
+    let settings = [("settings.gradle", "include 'app', 'lib'\n")];
+    let files: Vec<(&str, &str)> = settings.iter().chain(files).copied().collect();
+    let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", files)];
+    let m = gradle_facts(&spec, "g", "app/build.gradle");
+    let f =
+        (m.facts.iter()).find(|f| f.name == "g:a" && f.scope == scope && f.role == Role::Direct);
+    let s = build(
+        &m,
+        f.unwrap_or_else(|| panic!("no fact {scope:?}: {:?}", m.facts)),
+    );
+    s.value.ok_or(s.reason.unwrap_or_default())
+}
+
+/// A version that another script of the build forces is the one of the fact,
+/// and cites the line that forces it. By Gradle 8.14 and 9.2.
+#[test]
+fn a_gradle_fact_goes_by_what_other_scripts_force() {
+    let force = |v: &str| format!("configurations.all {{ resolutionStrategy.force 'g:a:{v}' }}");
+    let app = "dependencies { implementation 'g:a:1.7' }\n";
+    let applied = format!("apply from: \"$rootDir/gradle/pins.gradle\"\n{app}");
+    let open = Err("conditional_version".to_string());
+    let least = Ok(">=1.7".to_string());
+    let five = Ok("1.5".to_string());
+    let of = |block: &str, v: &str| format!("{block} {{ {} }}", force(v));
+    let rule = "configurations.all { resolutionStrategy.eachDependency { \
+                if (requested.name == 'a') { useVersion('1.5') } } }";
+    for (root, pins, app, want) in [
+        (of("subprojects", "1.5"), String::new(), app, &five),
+        (of("allprojects", "1.5"), String::new(), app, &five),
+        (of("project(':app')", "1.5"), String::new(), app, &five),
+        (of("project(':lib')", "1.5"), String::new(), app, &least),
+        (
+            format!("subprojects {{ {rule} }}"),
+            String::new(),
+            app,
+            &five,
+        ),
+        (force("1.5"), String::new(), app, &least),
+        // What an enforced platform has is not known here.
+        (
+            "allprojects { dependencies { implementation enforcedPlatform('b:o:1') } }".into(),
+            String::new(),
+            app,
+            &open,
+        ),
+        (String::new(), force("1.5"), &applied, &five),
+        (String::new(), rule.to_string(), &applied, &five),
+        (String::new(), of("if (x)", "1.5"), &applied, &open),
+        (String::new(), "println 'x'".to_string(), &applied, &least),
+        // What may be forced is no lower: the bound still holds.
+        (String::new(), of("if (x)", "1.7"), &applied, &least),
+        (String::new(), of("if (x)", "1.8"), &applied, &least),
+        (of("subprojects", "1.5"), force("1.6"), &applied, &open),
+        (of("subprojects", "1.5"), force("1.5"), &applied, &five),
+        (
+            of("if (x) { subprojects", "1.5") + " }",
+            String::new(),
+            app,
+            &open,
+        ),
+        (
+            format!("subprojects {{ {} }}", force("$v")),
+            String::new(),
+            app,
+            &open,
+        ),
+        (
+            String::new(),
+            force("1.5").replace("all", "runtimeClasspath"),
+            &applied,
+            &open,
+        ),
+        (
+            String::new(),
+            force("1.5").replace("all", "testRuntimeClasspath"),
+            &applied,
+            &least,
+        ),
+        (
+            String::new(),
+            force("1.5").replace("g:a", "g:b"),
+            &applied,
+            &least,
+        ),
+        (
+            format!("buildscript {{ {} }}", force("1.5")),
+            String::new(),
+            app,
+            &least,
+        ),
+    ] {
+        let mut files = vec![("build.gradle", root.as_str()), ("app/build.gradle", app)];
+        if !pins.is_empty() {
+            files.push(("gradle/pins.gradle", pins.as_str()));
+        }
+        assert_eq!(&app_fact(&files, Scope::Compile), want, "{root} / {pins}");
+    }
+    // A script that is not there.
+    let missing = [("app/build.gradle", applied.as_str())];
+    assert_eq!(app_fact(&missing, Scope::Compile), open);
+
+    let pins = format!("// pins\n{}\n", force("1.5"));
+    let files = vec![
+        ("settings.gradle", "include 'app'\n"),
+        ("gradle/pins.gradle", pins.as_str()),
+        ("app/build.gradle", applied.as_str()),
+    ];
+    let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", files)];
+    let m = gradle_facts(&spec, "g", "app/build.gradle");
+    let s = build(&m, gfact(&m, "g:a", Role::Direct));
+    assert_eq!((s.source.as_str(), s.hops.len()), ("force", 1));
+    assert_eq!(s.hops[0].at.render(), "g@main:gradle/pins.gradle#L2");
+    assert!(
+        m.inputs.iter().any(|i| i.2 == "gradle/pins.gradle"),
+        "{:?}",
+        m.inputs
+    );
+    // A package that only another script forces is no fact of this one.
+    assert!(
+        m.facts.iter().all(|f| f.role == Role::Direct),
+        "{:?}",
+        m.facts
+    );
+}
+
+/// The element of a closure can have any name, and a block for other projects
+/// says nothing of this one. By Gradle 7.6, 8.14 and 9.2.
+#[test]
+fn a_gradle_fact_goes_by_what_a_closure_is_given() {
+    let app = "dependencies { implementation 'g:a:1.6' }\n";
+    let of = |v: &str| Ok(v.to_string());
+    let open = || Err("conditional_version".to_string());
+    for (more, want) in [
+        (
+            "configurations.all { it.resolutionStrategy { force 'g:a:1.4' } }",
+            of("1.4"),
+        ),
+        (
+            "configurations.all { c -> c.resolutionStrategy.force 'g:a:1.4' }",
+            of("1.4"),
+        ),
+        (
+            "configurations.each { it.resolutionStrategy.force 'g:a:1.4' }",
+            open(),
+        ),
+        (
+            "def c = configurations.testRuntimeClasspath\nc.resolutionStrategy.force 'g:a:1.4'",
+            of(">=1.6"),
+        ),
+        (
+            "project(':lib') { configurations.all { it.resolutionStrategy.force 'g:a:1.4' } }",
+            of(">=1.6"),
+        ),
+        (
+            "project(':lib').dependencies { implementation 'g:a:1.8' }",
+            of(">=1.6"),
+        ),
+        (
+            "[project(':lib')].each { p -> p.dependencies { implementation 'g:a:1.8' } }",
+            of(">=1.6"),
+        ),
+        (
+            "project.dependencies { implementation 'g:a:1.8' }",
+            of(">=1.8"),
+        ),
+        (
+            "dependencies { [1].each { implementation 'g:a:1.8' } }",
+            of(">=1.6"),
+        ),
+        (
+            "def p = new Properties()\ndependencies { implementation \"g:a:${p.getProperty('v')}\" }",
+            of(">=1.6"),
+        ),
+    ] {
+        let text = format!("{app}{more}\n");
+        let files = [
+            ("gradle.properties", "v=1.8\n"),
+            ("app/build.gradle", text.as_str()),
+        ];
+        assert_eq!(app_fact(&files, Scope::Compile), want, "{more}");
+    }
+    // What the root script says in a loop over the others is none of its own.
+    let root = "subprojects.each { p -> p.dependencies { implementation 'g:a:1.8' } }\n";
+    let files = vec![
+        ("settings.gradle", "include 'app'\n"),
+        ("build.gradle", root),
+        ("app/build.gradle", app),
+    ];
+    let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", files)];
+    assert!(gradle_facts(&spec, "g", "build.gradle").facts.is_empty());
+    let reasons = gradle_facts(&spec, "g", "app/build.gradle").reasons;
+    assert!(
+        reasons.iter().any(|r| r == "cross_project_config"),
+        "{reasons:?}"
+    );
+    // A version of a file that is read is not that of the project.
+    let text =
+        "def p = new Properties()\ndependencies { implementation \"g:a:${p.getProperty('v')}\" }\n";
+    let files = [("gradle.properties", "v=1.8\n"), ("app/build.gradle", text)];
+    assert_eq!(
+        app_fact(&files, Scope::Compile),
+        Err("unevaluated_expression ${p.getProperty('v')}".to_string())
+    );
+}
+
+/// The dependencies of a source set are those of the project around it, and
+/// those of a block that is not read may be for any.
+#[test]
+fn a_gradle_fact_is_one_of_a_block_that_is_known() {
+    for (block, want) in [
+        (
+            "kotlin { sourceSets { commonMain.dependencies { DEP } } }",
+            true,
+        ),
+        (
+            "kotlin { sourceSets { commonMain { dependencies { DEP } } } }",
+            true,
+        ),
+        (
+            "testing { suites { withType<JvmTestSuite> { dependencies { DEP } } } }",
+            true,
+        ),
+        ("jib { dependencies { DEP } }", true),
+        ("fun JvmTestSuite.x() { dependencies { DEP } }", false),
+        ("x { dependencies { DEP } }", false),
+        ("x.dependencies { DEP }", false),
+        ("project(\":app\").dependencies { DEP }", false),
+    ] {
+        let text = block.replace("DEP", "implementation(\"g:a:1.7\")") + "\n";
+        let files = vec![("build.gradle.kts", text.as_str())];
+        let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", files)];
+        let m = gradle_facts(&spec, "g", "build.gradle.kts");
+        let has = m.facts.iter().any(|f| f.name == "g:a");
+        assert_eq!(has, want, "{block}: {:?}", m.facts);
+    }
+}
+
+/// The strict versions and the ways of a build script alone.
+#[test]
+fn a_gradle_fact_with_one_exact_version_keeps_it() {
+    let open = Err("conditional_version".to_string());
+    let of = |v: &str| Ok(v.to_string());
+    for (script, want) in [
+        (
+            "implementation 'g:a:1.5!!'\n}\nif (x) { configurations.all { resolutionStrategy.force 'g:a:1.5' }",
+            of("1.5"),
+        ),
+        (
+            "implementation 'g:a:1.5!!'\n}\nif (x) { configurations.all { resolutionStrategy.force 'g:a:1.6' }",
+            open.clone(),
+        ),
+        (
+            "implementation 'g:a:1.5!!'\n api 'g:a:1.7'\n}\nif (x) { configurations.all { resolutionStrategy.force 'g:a:1.7' }",
+            open.clone(),
+        ),
+        ("implementation 'g:a:1.4'\n api \"g:a:$x\"", of(">=1.4")),
+        ("implementation 'g:a:' + '1.4'", of(">=1.4")),
+        (
+            "implementation 'g:a:' + find()",
+            Err("unevaluated_expression ${?}".to_string()),
+        ),
+        (
+            "implementation 'g:a:1.7'\n}\nconfigurations.all { resolutionStrategy.eachDependency { d -> d.useVersion(y) }",
+            open.clone(),
+        ),
+        (
+            "implementation 'g:a:1.7'\n}\nconfigurations.all { resolutionStrategy.eachDependency { d -> d.useVersion('1.5') }",
+            of("1.5"),
+        ),
+        (
+            "switch (x) {\n case 'a': implementation 'g:a:1.7!!'\n break\n default: implementation 'g:a:1.7!!'\n }",
+            of("1.7"),
+        ),
+    ] {
+        let app = format!("dependencies {{\n {script}\n}}\n");
+        assert_eq!(
+            app_fact(&[("app/build.gradle", &app)], Scope::Compile),
+            want,
+            "{script}"
+        );
+    }
+}
+
+/// A configuration has a say in a fact only where one that is asked for
+/// extends it. By Gradle 8.14 and 9.2.
+#[test]
+fn a_gradle_fact_goes_by_the_configurations_that_count() {
+    let of = |v: &str| Ok(v.to_string());
+    for (more, extends, scope, want) in [
+        (
+            "testAnnotationProcessor 'g:a:1.7'",
+            "",
+            Scope::Compile,
+            of(">=1.4"),
+        ),
+        (
+            "testAnnotationProcessor 'g:a:1.7!!'",
+            "",
+            Scope::Compile,
+            of(">=1.4"),
+        ),
+        (
+            "testFixturesImplementation 'g:a:1.7!!'",
+            "",
+            Scope::Compile,
+            of(">=1.4"),
+        ),
+        (
+            "mine 'g:a:1.7!!'",
+            "configurations { mine }",
+            Scope::Compile,
+            of(">=1.4"),
+        ),
+        ("madeByAPlugin 'g:a:1.7!!'", "", Scope::Compile, of(">=1.4")),
+        (
+            "annotationProcessor 'g:a:1.7!!'",
+            "",
+            Scope::Compile,
+            of(">=1.4"),
+        ),
+        (
+            "mine 'g:a:1.7'",
+            "configurations { mine\n implementation.extendsFrom mine }",
+            Scope::Compile,
+            of(">=1.7"),
+        ),
+        (
+            "mine 'g:a:1.7'",
+            "configurations { mine }",
+            Scope::Other,
+            of(">=1.7"),
+        ),
+        // Each of the two is asked for.
+        (
+            "testImplementation 'g:a:1.5'\n testAnnotationProcessor 'g:a:1.7'",
+            "",
+            Scope::Test,
+            of(">=1.4"),
+        ),
+        (
+            "annotationProcessor 'g:a:1.5'\n testAnnotationProcessor 'g:a:1.7'",
+            "",
+            Scope::Build,
+            of(">=1.5"),
+        ),
+        ("testRuntimeOnly 'g:a:1.7'", "", Scope::Test, of(">=1.4")),
+        ("testImplementation 'g:a:1.7'", "", Scope::Test, of(">=1.7")),
+        (
+            "testImplementation 'g:a:1.7'",
+            "",
+            Scope::Compile,
+            of(">=1.4"),
+        ),
+        ("compileOnly 'g:a:1.7'", "", Scope::Provided, of(">=1.7")),
+        ("compileOnly 'g:a:1.7'", "", Scope::Compile, of(">=1.4")),
+    ] {
+        let app = format!("{extends}\ndependencies {{\n implementation 'g:a:1.4'\n {more}\n}}\n");
+        assert_eq!(
+            app_fact(&[("app/build.gradle", &app)], scope),
+            want,
+            "{more} {extends}"
+        );
+    }
+    // What another script declares may be all there is, or come beside.
+    let root = "subprojects { dependencies { implementation 'g:a:1.3' } }";
+    let app = "dependencies {\n if (x) { implementation 'g:a:1.7' }\n}\n";
+    let files = [("build.gradle", root), ("app/build.gradle", app)];
+    assert_eq!(
+        app_fact(&files, Scope::Compile),
+        Err("conditional_version".to_string())
+    );
+}
+
+/// A variable of a fact has one value in all, or none. By Gradle 8.14 and 9.2.
+#[test]
+fn a_gradle_fact_has_no_variable_that_can_change() {
+    let row = "dependencies { implementation \"g:a:$v\" }\n";
+    let known = |v: &str| Ok(format!(">={v}"));
+    let open = Err("unevaluated_expression ${v}".to_string());
+    for (root, pins, app, props, want) in [
+        ("", "", "def v = '1.4'", "", known("1.4")),
+        ("", "", "def v = '1.4'\nif (x) v = '1.7'", "", open.clone()),
+        (
+            "",
+            "",
+            "def v = '1.4'\n[1].each { v = '1.7' }",
+            "",
+            open.clone(),
+        ),
+        ("", "", "def v = '1.4'\nv = '1.7'", "", known("1.7")),
+        ("", "", "def v = '1.4'\nif (x) v = '1.4'", "", known("1.4")),
+        ("", "", "if (x) ext.v = '1.7'", "v=1.4", open.clone()),
+        ("", "", "", "v=1.4", known("1.4")),
+        ("", "", "def w = '1.4'\ndef v = w", "", known("1.4")),
+        ("ext.v = '1.7'", "", "", "v=1.4", known("1.4")),
+        ("ext.v = '1.7'", "", "", "", known("1.7")),
+        (
+            "",
+            "",
+            "def v = '1.4'\nprintln rootProject.ext.v",
+            "",
+            known("1.4"),
+        ),
+        ("ext.v = '1.7'", "", "ext.v = '1.4'", "", known("1.4")),
+        (
+            "subprojects { ext.v = '1.7' }",
+            "",
+            "",
+            "v=1.4",
+            known("1.7"),
+        ),
+        (
+            "",
+            "ext.v = '1.7'",
+            "ext.v = '1.4'\napply from: '../gradle/pins.gradle'",
+            "",
+            open.clone(),
+        ),
+        (
+            "",
+            "ext.w = '1.7'",
+            "ext.v = '1.4'\napply from: '../gradle/pins.gradle'",
+            "",
+            known("1.4"),
+        ),
+    ] {
+        let app = format!("{app}\n{row}");
+        let files = [
+            ("build.gradle", root),
+            ("gradle/pins.gradle", pins),
+            ("gradle.properties", props),
+            ("app/build.gradle", app.as_str()),
+        ];
+        assert_eq!(
+            app_fact(&files, Scope::Compile),
+            want,
+            "{root} / {pins} / {app} / {props}"
+        );
+    }
+    // The property file of the module comes before the root project.
+    let files = [
+        ("build.gradle", "ext.v = '1.7'"),
+        ("gradle.properties", "v=1.6"),
+        ("app/gradle.properties", "v=1.4"),
+        ("app/build.gradle", row),
+    ];
+    assert_eq!(app_fact(&files, Scope::Compile), known("1.4"));
+    // Every project has the file of the root as its own, and what a project in
+    // between has where that says nothing.
+    for (root_file, want) in [("v=1.6", Some(">=1.6")), ("", Some(">=1.4"))] {
+        let files = vec![
+            ("settings.gradle", "include 'mid', 'mid:app'\n"),
+            ("gradle.properties", root_file),
+            ("mid/gradle.properties", "v=1.4"),
+            ("mid/build.gradle", ""),
+            ("mid/app/build.gradle", row),
+        ];
+        let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", files)];
+        let m = gradle_facts(&spec, "g", "mid/app/build.gradle");
+        let s = build(&m, gfact(&m, "g:a", Role::Direct));
+        assert_eq!(s.value.as_deref(), want, "{root_file}");
+    }
+    // What the root project has by name is not what this one has.
+    let of_root = "dependencies { implementation \"g:a:${rootProject.ext['v']}\" }\n";
+    let own = format!("ext.v = '1.4'\n{of_root}");
+    let own_extra = own.replace("rootProject.ext", "rootProject.extra");
+    let of_extra = of_root.replace("rootProject.ext", "rootProject.extra");
+    for (app, props) in [
+        (own.as_str(), ""),
+        (of_root, "v=1.4"),
+        (own_extra.as_str(), ""),
+        (of_extra.as_str(), "v=1.4"),
+    ] {
+        let files = [
+            ("build.gradle", "ext.v = '1.7'"),
+            ("gradle.properties", props),
+            ("app/build.gradle", app),
+        ];
+        assert_eq!(app_fact(&files, Scope::Compile), known("1.7"), "{app}");
+    }
+    // Any other call with a text is no variable of that name.
+    let call = "def a = '1.7'\ndependencies { implementation \"g:a:${find('a')}\" }\n";
+    let got = app_fact(&[("app/build.gradle", call)], Scope::Compile);
+    assert!(got.is_err(), "{got:?}");
+    let app = "val vs = mapOf(\"a\" to \"1.4\")\nval a = \"1.7\"\n\
+               dependencies { implementation(\"g:a:${vs[\"a\"]}\") }\n";
+    let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", vec![("build.gradle.kts", app)])];
+    let m = gradle_facts(&spec, "g", "build.gradle.kts");
+    let s = build(&m, gfact(&m, "g:a", Role::Direct));
+    assert_eq!(s.value.as_deref(), Some(">=1.4"));
 }
 
 const CATALOG: &str = r#"
@@ -2000,9 +2661,14 @@ fn gradle_intermediate_parent_cross_project_block_is_a_module_reason() {
     // A project outside that parent is not affected.
     let m = gradle_facts(&spec, "g", "other/build.gradle.kts");
     assert!(m.reasons.is_empty(), "{:?}", m.reasons);
-    // Nor is one of a build of its own in the folder of that parent.
+    // One with settings of its own is a build of its own too, and stays a
+    // project of the one that includes it: there the block is for it.
     let mut own = spec.clone();
     own[0].2.push(("libs/core/settings.gradle.kts", ""));
+    let m = gradle_facts(&own, "g", "libs/core/build.gradle.kts");
+    assert_eq!(m.reasons, ["cross_project_config"]);
+    // Where nothing includes it, the block is not.
+    own[0].2[0].1 = "include(\":other\")\n";
     let m = gradle_facts(&own, "g", "libs/core/build.gradle.kts");
     assert!(m.reasons.is_empty(), "{:?}", m.reasons);
 }
@@ -3962,4 +4628,79 @@ fn maven_the_plugins_of_a_parent_that_is_not_seen_are_not_told() {
     for who in [&[][..], &["lib"]] {
         assert!(of("", who).contains("not_inherited"), "{}", of("", who));
     }
+}
+
+/// The project of a platform is where the settings put it.
+#[test]
+fn a_platform_of_the_build_is_found_by_its_settings() {
+    let bom = |v: &str| format!("dependencies {{ constraints {{ api 'g:a:{v}' }} }}\n");
+    let (one, other) = (bom("1.7"), bom("1.9"));
+    let app = "dependencies {\n  implementation 'g:a:1.4'\n  implementation platform(project(':bom'))\n}\n";
+    let value = |settings: &str| {
+        let files = vec![
+            ("settings.gradle", settings),
+            ("app/build.gradle", app),
+            ("bom/build.gradle", other.as_str()),
+            ("x/build.gradle", one.as_str()),
+        ];
+        let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", files)];
+        let m = gradle_facts(&spec, "g", "app/build.gradle");
+        build(&m, gfact(&m, "g:a", Role::Direct)).value
+    };
+    let include = "include 'app', 'bom'\n";
+    assert_eq!(value(include).as_deref(), Some(">=1.9"));
+    let moved = format!("{include}project(':bom').projectDir = file('x')\n");
+    assert_eq!(value(&moved).as_deref(), Some(">=1.7"));
+    let renamed =
+        "include 'app', 'bom', 'x'\nproject(':bom').name = 'z'\nproject(':x').name = 'bom'\n";
+    assert_eq!(value(renamed).as_deref(), Some(">=1.7"));
+    // There is none of that path, and the one in its folder is another.
+    let none = format!("{include}project(':bom').name = 'z'\n");
+    assert_eq!(value(&none).as_deref(), Some(">=1.4"));
+}
+
+/// A project that is not below its settings, or has some of its own, has the
+/// forced version of the build that includes it, and so does one whose script
+/// has another name.
+#[test]
+fn a_project_is_one_of_the_build_that_includes_it() {
+    let app = "dependencies {\n  implementation 'g:a:1.4'\n}\n";
+    let root = "subprojects { configurations.all { resolutionStrategy.force 'g:a:1.5' } }\n";
+    let value = |settings: &str, script: &str, more: &[(&str, &str)]| {
+        let mut files = vec![
+            ("main/settings.gradle", settings),
+            ("main/build.gradle", root),
+            (script, app),
+        ];
+        files.extend_from_slice(more);
+        let spec: Vec<Spec<'_>> = vec![("g", "refs/heads/main", files)];
+        let m = gradle_facts(&spec, "g", script);
+        build(&m, gfact(&m, "g:a", Role::Direct)).value
+    };
+    let beside = "include 'dep'\nproject(':dep').projectDir = file('../node/dep')\n";
+    let own = [("main/dep/settings.gradle", "")];
+    let named = "include 'dep'\nproject(':dep').buildFileName = 'x.gradle'\n";
+    for (settings, script, more) in [
+        ("include 'dep'\n", "main/dep/build.gradle", &[][..]),
+        ("include 'dep'\n", "main/dep/build.gradle", &own),
+        (beside, "node/dep/build.gradle", &[]),
+        ("includeFlat 'dep'\n", "dep/build.gradle", &[]),
+        (named, "main/dep/x.gradle", &[]),
+    ] {
+        let value = value(settings, script, more);
+        assert_eq!(value.as_deref(), Some("1.5"), "{settings} {script}");
+    }
+    // Each script has its facts once, whatever its name is.
+    let files = [
+        (
+            "settings.gradle",
+            "include 'dep', 'b'\nproject(':dep').buildFileName = 'x.gradle'\n",
+        ),
+        ("dep/x.gradle", app),
+        ("b/build.gradle", app),
+    ];
+    let g = GradleSnapshot::from_files(&snap("g", "main"), &self::files(&files), &Limits::DEFAULT);
+    let all = g.resolve(None, &Limits::DEFAULT);
+    let paths: Vec<&str> = all.iter().map(|m| m.manifest_path.as_str()).collect();
+    assert_eq!(paths, ["b/build.gradle", "dep/x.gradle"]);
 }

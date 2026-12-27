@@ -40,7 +40,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use lanternfish_deps::facts::serve as facts;
-use lanternfish_deps::facts::store::{OTHER_BUILD_FACTS, build_facts_missing};
+use lanternfish_deps::facts::store::build_facts_missing;
 use lanternfish_deps::facts::{indirect, manifests};
 use lanternfish_deps::query::{
     self, Filters, IMPACT_DEFAULT_SCOPES, Visible, parse_asked, parse_coordinate,
@@ -1231,10 +1231,10 @@ pub(crate) fn uncovered_refs(
 }
 
 /// The `build_facts_not_computed` shortfall of an answer that build facts are
-/// part of, on a graph whose build facts another version made. It is a
-/// property of the graph: every caller gets the same entry.
-fn other_build_facts_skip(conn: &Connection) -> Option<Skipped> {
-    let why = build_facts_missing(conn).filter(|w| *w == OTHER_BUILD_FACTS)?;
+/// part of, on a graph without build facts of this version. It is a property
+/// of the graph: every caller gets the same entry.
+fn build_facts_skip(conn: &Connection) -> Option<Skipped> {
+    let why = build_facts_missing(conn)?;
     Some(Skipped::new(
         "build_facts_not_computed",
         SkipScope::default(),
@@ -1940,13 +1940,14 @@ pub(crate) fn graph(
         tool,
         "lf_deps_dependents"
             | "lf_deps_dependencies"
+            | "lf_deps_impact"
             | "lf_deps_build_facts"
             | "lf_deps_resolved_versions"
     );
     if with_facts && !core.toolset().arm().is_frozen_deps() {
-        let other = db.with(|conn| Ok(other_build_facts_skip(conn)))?;
-        incomplete |= other.is_some();
-        skipped.extend(other);
+        let missing = db.with(|conn| Ok(build_facts_skip(conn)))?;
+        incomplete |= missing.is_some();
+        skipped.extend(missing);
     }
     if from_graph && !core.toolset().arm().is_frozen_deps() {
         let ctx = pinned

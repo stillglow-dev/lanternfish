@@ -433,12 +433,17 @@ fn scripts() -> impl Iterator<Item = (Vec<(String, String)>, String)> {
 /// that something is missing.
 fn said(files: &[(String, String)]) -> bool {
     let out = parse_all(files, &[]);
+    // Where the script itself gives `LEFT_DEP`, Gradle has that package.
+    let gives = |text: &str| text.contains("LEFT_DEP = 'org.ex:none:1'");
+    let uses = |text: &str| text.matches("LEFT_DEP").count() > 1;
+    let is_none = files.iter().any(|(_, t)| gives(t) && uses(t));
+    let is_left = |name: &str| name == "org.ex:left" || (is_none && name == "org.ex:none");
     // A row without a usable name says so for its own module.
     let row = out.dependencies.iter().any(|d| {
         let module = out.modules.get(d.module.0 as usize);
         let nameless = matches!(&d.target, Resolution::Unresolved { reason }
             if !reason.contains("matches no project"));
-        (nameless || d.coordinate.name == "org.ex:left") && module.is_some_and(|m| m.path == "svc")
+        (nameless || is_left(&d.coordinate.name)) && module.is_some_and(|m| m.path == "svc")
     });
     let counts = |path: &str| ["", "svc"].contains(&dirname(path));
     let noted = out

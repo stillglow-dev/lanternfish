@@ -78,11 +78,33 @@ pub(super) fn fact(files: &Files<'_>, path: &str, name: &str) -> Option<String> 
     Some(v.trim_start_matches(">=").to_string())
 }
 
+/// Whether the build facts leave the version open for what another script or
+/// another build with this project can do to it, which a row does not ask.
+fn is_left_open(files: &Files<'_>, path: &str) -> bool {
+    let all = facts_of(files);
+    let m = all.iter().find(|m| m.manifest_path == path);
+    let m = m.expect("the module");
+    let by_block = m.reasons.iter().any(|r| r == "cross_project_config");
+    let of = m.facts.iter().find(|f| f.name == LEFT);
+    // The one of the root for a project without a script.
+    let is_named = |(p, text): &(&str, String)| *p == path && text.contains("project(");
+    if of.is_none() && files.iter().any(is_named) {
+        return true;
+    }
+    let of = of.and_then(|f| select_all(&m.sources, f, Slot::Declared));
+    by_block || of.is_some_and(|v| v.reason.as_deref() == Some("conditional_version"))
+}
+
 /// What both say, which must be the same. What the script has for another
 /// project is no fact of its own.
 fn both(files: &Files<'_>, path: &str) -> Option<String> {
     let ((r, own), f) = (row_of(files, path, LEFT), fact(files, path, LEFT));
     let want = r.clone().filter(|_| own);
+    // The fact has the kind of the version beside it.
+    let want = want.map(|v| v.trim_start_matches("strictly=").to_string());
+    if want.is_some() && f.is_none() && is_left_open(files, path) {
+        return r;
+    }
     assert_eq!(want, f, "the row and the fact of {files:?}");
     r
 }
@@ -154,7 +176,15 @@ fn a_script_that_reaches_another_project_makes_its_values_uncertain() {
         "evaluate(new File(rootDir, 'x.gradle'))",
         "subprojects.each { q -> q.apply { from rootProject.file('g.gradle') } }",
     ] {
-        assert_eq!(both(&gradle(s, USES, ""), A), None, "{s}");
+        // These are read, and that they are run.
+        let is_read = [
+            "apply from: 'g.gradle', to: subprojects",
+            "project.childProjects.a.ext.va = '2'",
+            "subprojects { p -> p.ext { va = '2' } }",
+            "configure(project(':a')) { apply from: rootProject.file('g.gradle') }",
+        ];
+        let want = is_read.contains(&s).then_some("2");
+        assert_eq!(both(&gradle(s, USES, ""), A).as_deref(), want, "{s}");
     }
 }
 
@@ -290,7 +320,7 @@ fn a_version_block_under_a_condition_is_not_certain() {
         ),
         (
             "api('org.ex:left:9') { version { strictly '1' }; version { strictly '2' } }",
-            None,
+            Some("strictly=2"),
         ),
         (
             "api('org.ex:left:9') { version { if (project.hasProperty('q')) { strictly '1' } } }",
@@ -298,15 +328,15 @@ fn a_version_block_under_a_condition_is_not_certain() {
         ),
         (
             "api('org.ex:left:9') { version { strictly '1' } }",
-            Some("1"),
+            Some("strictly=1"),
         ),
         (
             "api('org.ex:left:9') { it.version { strictly '1' } }",
-            Some("1"),
+            Some("strictly=1"),
         ),
         (
             "api('org.ex:left:9') { d -> d.version { strictly '1' } }",
-            Some("1"),
+            Some("strictly=1"),
         ),
         ("api('org.ex:left:9') { transitive = false }", Some("9")),
         (
@@ -319,7 +349,7 @@ fn a_version_block_under_a_condition_is_not_certain() {
         ),
         (
             "api('org.ex:left:9') { version { strictly '1'; strictly '2' } }",
-            None,
+            Some("strictly=2"),
         ),
     ] {
         let a = format!("dependencies {{ {s} }}\n");
@@ -490,11 +520,11 @@ fn a_variable_holds_in_its_block() {
     for (a, want) in [
         (
             "if (true) { def va = '2' }\ndependencies { api \"org.ex:left:$va\" }\n",
-            None,
+            Some("1"),
         ),
         (
             "if (project.hasProperty('q')) { def va = '2' }\ndependencies { api \"org.ex:left:$va\" }\n",
-            None,
+            Some("1"),
         ),
         (
             "if (true) { def va = '2'\ndependencies { api \"org.ex:left:$va\" }\n}\n",
@@ -506,7 +536,7 @@ fn a_variable_holds_in_its_block() {
         ),
         (
             "['x'].each { def va = '2' }\ndependencies { api \"org.ex:left:$va\" }\n",
-            None,
+            Some("1"),
         ),
         (
             "def va = '2'\ndependencies { api \"org.ex:left:$va\" }\n",
@@ -556,7 +586,12 @@ fn a_variable_holds_in_its_block() {
         "def va\nva = '2'",
     ] {
         let root = format!("{root}\nsubprojects {{\n{USES}}}");
-        assert_eq!(row(&gradle(&root, "", ""), A, LEFT), None, "{root}");
+        let want = (!root.starts_with("def (")).then_some("2");
+        assert_eq!(
+            row(&gradle(&root, "", ""), A, LEFT).as_deref(),
+            want,
+            "{root}"
+        );
     }
 }
 
@@ -1794,11 +1829,13 @@ fn a_shared_value_counts_when_its_statement_always_runs() {
         "if (false) subprojects { ext.va = '2' }",
         "if (false)\nsubprojects { ext { va = '2' } }",
         "if (project.hasProperty('x')) return\nsubprojects { ext.va = '2' }",
-        // In Groovy this gives the variable a value.
-        "def va = '3'\nsubprojects { ext { va = '2' } }",
     ] {
         assert_eq!(both(&gradle(s, USES, ""), A), None, "{s}");
     }
+    // In Groovy this gives the variable a value, and Gradle has 1. It is read as
+    // the property.
+    let s = "def va = '3'\nsubprojects { ext { va = '2' } }";
+    assert_eq!(both(&gradle(s, USES, ""), A).as_deref(), Some("2"));
     // The version that every project has.
     let uses = "dependencies { api \"org.ex:left:$version\" }\n";
     for (s, want) in [
@@ -1846,7 +1883,7 @@ fn a_value_behind_a_branch_without_brackets_is_not_certain() {
     // So it does in a block for other projects, where Gradle has 3.
     let uses = "subprojects { dependencies { api \"org.ex:left:$va\" } }";
     for (first, want) in [
-        ("ext.va = '1'\ndef va = '3'", None),
+        ("ext.va = '1'\ndef va = '3'", Some("3")),
         ("def va = '3'\next.va = '1'", None),
         ("ext.va = '3'", Some("1")),
         ("def va = '3'", Some("3")),

@@ -231,10 +231,44 @@ use crate::version::{Scheme, Version};
 /// however many there are; the publications of a project are read by each way that
 /// leads to them; and a form that is not read, or more of something than is looked at,
 /// leaves a name, a group or a version open. 60 to 73 are left out.
-/// 78: the rules of 74 together with those of a line that was made beside 6 to 74 and
-/// wrote 6: one BOM imported twice counts as in Maven, by its key as it is written, and
-/// is `declared_twice` where a parent in another repository or a profile decides which
-/// one stays; and an import is one of a type that can be `pom`. 75 to 77 are left out.
+/// 78: these rules together with those of three lines that were made beside them.
+/// One was made beside 6 to 74 and wrote 6: one BOM imported twice counts as in
+/// Maven, by its key as it is written, and is `declared_twice` where a parent in
+/// another repository or a profile decides which one stays; and an import is one of
+/// a type that can be `pom`. The second is of Gradle builds, was made beside 19 to
+/// 76, and says who has a dependency and at which versions (`jvm/gradle_rows.rs`).
+/// Its 7: of several Gradle minimums the one that Gradle takes is the highest
+/// (`1.2.3` over `1.2-4`), a declared Gradle version is a minimum for what is
+/// published too, and `strictly`, `reject` and `force` are kept with it. 8: Gradle
+/// keeps a release over a snapshot of its numbers (`1.5` over `1.5-1-SNAPSHOT`), and
+/// a catalog's `reject` list and `rejectAll`, and what the closure of
+/// `platform(...)` and the like says, are kept with the version. 23: all that a
+/// Gradle module says of a package is compared with what is published
+/// (`bf_together`), what stands under a condition or is computed is not known, and a
+/// timestamped snapshot counts as one. 32: a script applied by path is read wherever
+/// the path can be known, blocks for other projects count for the projects they
+/// name, a variable has each value it can be given, a configuration counts where
+/// another extends it, and a fact and the comparison go by the same forced versions.
+/// 44: a rule of a Gradle build counts for the projects and configurations that its
+/// closure is run on, may hold for any where that is not read, and leaves other
+/// packages alone where it names its own. 53: a rule counts for less than everything
+/// only where each token of it is in one of the forms that are written down
+/// (`jvm/gradle_forms.rs`), each branch of it counts for the packages that come to
+/// it, projects without a script go by the rules for them, and an enforced platform,
+/// Spring's dependency management and the projects of builds that are run together
+/// leave the versions that they can reach open. 57: a project of a Gradle build has
+/// the name, the path and the folder that its settings give it
+/// (`jvm/gradle_layout.rs`), and what goes by one that is not known is open; a text
+/// with a value in it is compared as Groovy or Kotlin does it; and projects without
+/// a script count beside those with one. 70: loops and functions of settings are
+/// followed, a project beside its settings or with some of its own goes by the build
+/// that includes it, one of two builds by both, and a row that rests on a project
+/// that is not known is open. 72: settings are run by a closed list of forms, and
+/// what is not on it leaves open what it can change; lists of projects, conditions
+/// in one another, and what leaves a block early say which projects a row or a rule
+/// is for. 76: what a loop of settings includes is never passed over, and a
+/// condition holds for each name that stands for the project or for the text that it
+/// asks.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
 pub const RESOLVER_VERSION: &str = "78";
@@ -1015,7 +1049,7 @@ impl<'a> Walk<'a> {
     }
 }
 
-/// The highest of `bounds` by Gradle's order, and the texts that are not
+/// The one of `bounds` that Gradle takes when all are asked for, and the texts that are not
 /// certain to be at or below it: what is no version, and what Gradle's rule
 /// has no order for.
 fn highest<'c>(bounds: &[(&'c Candidate, &str)]) -> (Option<&'c Candidate>, BTreeSet<String>) {
@@ -1041,13 +1075,15 @@ fn highest<'c>(bounds: &[(&'c Candidate, &str)]) -> (Option<&'c Candidate>, BTre
             break;
         };
         for next in read_in_turn {
-            if next.2.order(&best.2) == Some(Ordering::Greater) {
+            if next.2.wins_over(&best.2) == Some(Ordering::Greater) {
                 best = next;
             }
         }
         let beside: Vec<&str> = read
             .iter()
-            .filter(|(_, _, v)| !matches!(v.order(&best.2), Some(Ordering::Less | Ordering::Equal)))
+            .filter(|(_, _, v)| {
+                !matches!(v.wins_over(&best.2), Some(Ordering::Less | Ordering::Equal))
+            })
             .map(|(_, bare, _)| *bare)
             .collect();
         if beside.is_empty() || sorted {

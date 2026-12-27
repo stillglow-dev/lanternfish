@@ -421,7 +421,7 @@ publishing.publications {
 "#,
             ),
         ],
-        ".~g1:a .~org.y:r a/x=g1:x@9 a/x? c_2/D=g1:D@9 c_2=g1:c_2 c_2? | a/x>d501~9 | 11",
+        ".~g1:a .~org.y:r a/x=g1:x@9 a/x? c_2/D=g1:D@9 c_2=g1:c_2 c_2? | a/x>d501~${project.version} c_2>d501~${project.version}? | 12",
     ),
     (
         &[
@@ -597,7 +597,7 @@ allprojects {
 "#,
             ),
         ],
-        ".=org.late:Z .=org.late:r a=org.late:a |  | 4",
+        ".=org.late:Z .=org.late:r a=org.late:a | >d6~${project.version}? >d7~1? a>d6~${project.version}? a>d7~1? | 8",
     ),
     (
         &[
@@ -699,7 +699,7 @@ dependencies { implementation "${group}:d11:1" }
 "#,
             ),
         ],
-        ".=org.late:r .~*:r | B>d12~3 B>d131 a/D>d14~3 a/D>d15~3 | 16",
+        ".=org.late:r .~*:r | B>d12~${project.version} B>d131 a/D>d14~${version} a/D>d15~${vs14} | 16",
     ),
     (
         &[
@@ -809,7 +809,7 @@ plugins.withId("maven-publish") {
 "#,
             ),
         ],
-        ".~*:w-r .~r:a .~r:c_2 B~*:* b? c_2/D=g2:D c_2/D? | >d9~${project(\":c_2\").version} B>${project(\":Z\").group}:d11~1? B>d10~9? B>d12~${p.version} B>d191 Z>${project(\":Z\").group}:d11~1? Z>d10~9? b>${project(\":Z\").group}:d11~1? b>d10~9? b>d261 c_2/D>${project(\":Z\").group}:d11~1? c_2/D>d10~9? | 21",
+        ".~*:w-r .~r:a .~r:c_2 B~*:* b? c_2/D=g2:D c_2/D? | >d9~${project(\":c_2\").version} B>${project(\":Z\").group}:d11~1? B>d10~9? B>d12~${p.version} B>d191 Z>${project(\":Z\").group}:d11~1? Z>d10~9? b>${project(\":Z\").group}:d11~1? b>d10~9? b>d25~${p.version}? b>d261 c_2/D>${project(\":Z\").group}:d11~1? c_2/D>d10~9? | 22",
     ),
     (
         &[

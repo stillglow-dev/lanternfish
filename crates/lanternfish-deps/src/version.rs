@@ -1018,6 +1018,317 @@ fn python_clause(c: &str) -> Option<Range> {
     Some(range)
 }
 
+/// Between the ways that a version text can go where a condition of a Gradle
+/// build decides: `1.4 | strictly=1.5`.
+pub const WAYS: &str = " | ";
+
+/// What a module of a Gradle build says of one package in one classpath, as
+/// the texts of its declarations, constraints and forced versions.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Together {
+    /// What holds in any case.
+    pub all: Vec<String>,
+    /// What may hold as well.
+    pub maybe: Vec<String>,
+}
+
+impl Together {
+    /// Nothing is known of what is said.
+    pub fn unknown() -> Together {
+        Together {
+            all: Vec::new(),
+            maybe: vec!["force=?".to_string()],
+        }
+    }
+
+    /// Whether the build takes `published` beside all of this, in each way
+    /// that its texts can go.
+    fn compat(&self, published: &str) -> (Compat, Option<String>) {
+        let mut ways: Vec<Vec<&str>> = vec![Vec::new()];
+        for raw in &self.all {
+            let mut longer = Vec::new();
+            for way in &ways {
+                for text in raw.split(WAYS) {
+                    let mut way = way.clone();
+                    if !way.contains(&text) {
+                        way.push(text);
+                    }
+                    longer.push(way);
+                }
+            }
+            if longer.len() > MAX_ALTERNATIVES {
+                return (Compat::Unknown, None);
+            }
+            ways = longer;
+        }
+        let maybe: Vec<&str> = self.maybe.iter().flat_map(|m| m.split(WAYS)).collect();
+        agreed(ways.iter().map(|all| beside(all, &maybe, published)))
+    }
+}
+
+/// The verdict that all of them have, with the first note; else unknown.
+fn agreed(
+    verdicts: impl IntoIterator<Item = (Compat, Option<String>)>,
+) -> (Compat, Option<String>) {
+    let mut out: Option<(Compat, Option<String>)> = None;
+    for (verdict, note) in verdicts {
+        match &mut out {
+            None => out = Some((verdict, note)),
+            Some((first, _)) if *first != verdict => return (Compat::Unknown, None),
+            Some((_, first)) if first.is_none() => *first = note,
+            Some(_) => {}
+        }
+    }
+    out.unwrap_or((Compat::Unknown, None))
+}
+
+/// Whether a Gradle build takes `published` where `all` is said of the package
+/// and each of `maybe` may be. What is forced replaces all else. Without it
+/// Gradle takes a version that every statement allows, and gives up one that a
+/// single statement does not.
+fn beside(all: &[&str], maybe: &[&str], published: &str) -> (Compat, Option<String>) {
+    let forces = |raw: &&&str| raw.starts_with("force=");
+    let is = |raw: &&str| compat_one(raw, published);
+    if all
+        .iter()
+        .chain(maybe)
+        .filter(forces)
+        .any(|f| f.ends_with('?'))
+    {
+        return (Compat::Unknown, None);
+    }
+    let forced: Vec<_> = all.iter().filter(forces).map(is).collect();
+    let may_be_forced = maybe.iter().filter(forces).map(is);
+    if !forced.is_empty() {
+        return agreed(forced.into_iter().chain(may_be_forced));
+    }
+    let unforced = unforced(&parts(all), &parts(maybe), published);
+    agreed(std::iter::once(unforced).chain(may_be_forced))
+}
+
+/// The texts that force nothing. One that cannot be read is among them, and is
+/// not comparable.
+fn parts<'a>(texts: &[&'a str]) -> Vec<Part<'a>> {
+    let kept = texts.iter().filter(|raw| !raw.starts_with("force="));
+    kept.map(|raw| Part::read(raw)).collect()
+}
+
+fn unforced(all: &[Part<'_>], maybe: &[Part<'_>], published: &str) -> (Compat, Option<String>) {
+    if let ([one], []) = (all, maybe) {
+        return compat_one(one.raw, published);
+    }
+    let both = || all.iter().chain(maybe);
+    // One that is rejected is never taken.
+    let rejects = |p: &Part<'_>| p.reject.map_or(Some(false), |r| is_rejected(r, published));
+    if let Some(p) = all.iter().find(|p| rejects(p) == Some(true)) {
+        return (Compat::Outside, compat_one(p.raw, published).1);
+    }
+    let sure = both().all(|p| rejects(p) == Some(false));
+    let judge = |p: &Part<'_>| {
+        p.principal.map(|raw| {
+            let (verdict, note) = compat_one(raw, published);
+            if verdict == Compat::Outside && is_exceeded(raw, published) {
+                (Compat::Unknown, None)
+            } else {
+                (verdict, note)
+            }
+        })
+    };
+    let (all_judged, maybe_judged): (Vec<_>, Vec<_>) = (
+        all.iter().filter_map(judge).collect(),
+        maybe.iter().filter_map(judge).collect(),
+    );
+    if let Some((_, note)) = all_judged.iter().find(|(v, _)| *v == Compat::Outside) {
+        return (Compat::Outside, note.clone());
+    }
+    let mut judged = all_judged.iter().chain(&maybe_judged);
+    if !sure || judged.any(|(v, _)| *v != Compat::Satisfies) {
+        return (Compat::Unknown, None);
+    }
+    // Beside a strict range nothing from elsewhere counts: Gradle takes what
+    // the module itself names in the range, else the preferred or the newest
+    // version. A version below the range is no choice.
+    let ranges: Vec<&Part<'_>> = both().filter(|p| p.is_strict_range()).collect();
+    if !ranges.is_empty() {
+        let inside = |name: &&str| {
+            let mut of = ranges.iter().filter_map(|r| r.principal);
+            of.all(|range| compat_one(range, name).0 != Compat::Outside)
+        };
+        let own: Vec<&str> = (all.iter().filter_map(Part::version))
+            .filter(inside)
+            .collect();
+        if !own.contains(&published) {
+            let mut open = maybe.iter().filter_map(Part::version).filter(inside);
+            let certain = all.iter().any(Part::is_strict_range);
+            if certain && !own.is_empty() && !open.any(|v| v == published) {
+                let texts: Vec<&str> = both().map(|p| p.raw).take(MAX_ALTERNATIVES).collect();
+                let note = format!(
+                    "published@HEAD {published} is not the version that the build takes of {}",
+                    texts.join(", ")
+                );
+                return (Compat::Outside, Some(note));
+            }
+            let newest = own.is_empty() && open.next().is_none();
+            if !certain || !newest || both().any(|p| p.prefer.is_some()) {
+                return (Compat::Unknown, None);
+            }
+        }
+    }
+    if all_judged.is_empty() && maybe_judged.is_empty() {
+        // Only preferred versions, which give way to any other.
+        return both()
+            .next()
+            .map_or((Compat::Satisfies, None), |p| compat_one(p.raw, published));
+    }
+    let note = all_judged.into_iter().chain(maybe_judged).next();
+    (Compat::Satisfies, note.and_then(|(_, note)| note))
+}
+
+/// One version text of a Gradle build in its parts: what is required, what is
+/// preferred and what is rejected.
+#[derive(Debug, Clone, Copy)]
+struct Part<'a> {
+    raw: &'a str,
+    /// `1.5`, `strictly=1.5`; or the whole text where it is not understood.
+    principal: Option<&'a str>,
+    prefer: Option<&'a str>,
+    reject: Option<&'a str>,
+}
+
+impl<'a> Part<'a> {
+    fn read(raw: &'a str) -> Part<'a> {
+        let whole = Part {
+            raw,
+            principal: Some(raw),
+            prefer: None,
+            reject: None,
+        };
+        let mut out = Part {
+            principal: None,
+            ..whole
+        };
+        for part in raw.split(';') {
+            let slot = match part.split_once('=') {
+                Some(("prefer", v)) => {
+                    out.prefer = Some(v);
+                    continue;
+                }
+                Some(("reject", v)) => {
+                    out.reject = Some(v);
+                    continue;
+                }
+                // In a rich version `!!` is a part of the text.
+                Some(("require", v)) if !v.ends_with("!!") => v,
+                Some(("strictly" | "force", _)) | None => part,
+                Some(_) => return whole,
+            };
+            if out.principal.replace(slot).is_some() {
+                return whole;
+            }
+        }
+        out
+    }
+
+    fn strict(&self) -> Option<&'a str> {
+        let raw = self.principal?;
+        raw.strip_prefix("strictly=").or(raw.strip_suffix("!!"))
+    }
+
+    fn is_strict_range(&self) -> bool {
+        self.strict().is_some_and(|v| {
+            v.starts_with(['[', '(', ']']) && one_version(v).is_none() && gradle_ends(v).is_some()
+        })
+    }
+
+    /// The version it names, where it names one.
+    fn version(&self) -> Option<&'a str> {
+        match Takes::read(self.principal?)? {
+            Takes::AtLeast(v) | Takes::Only(v) => Some(v),
+            Takes::Between(_) => None,
+        }
+    }
+}
+
+/// Whether a version text of a Gradle build is a strict range.
+pub(crate) fn is_strict_range(raw: &str) -> bool {
+    Part::read(raw).is_strict_range()
+}
+
+/// Whether `1.6,1.7` rejects `published`. `None`: that is not known, as with
+/// `1.+` and `?`.
+fn is_rejected(list: &str, published: &str) -> Option<bool> {
+    let published = published.trim();
+    let mut known = Some(false);
+    for one in list.split(',').map(str::trim) {
+        if one == published || one == "+" {
+            return Some(true);
+        }
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+        let same = || {
+            let read = |v| Version::read(Scheme::Gradle, v);
+            Some(read(one)?.wins_over(&read(published)?)? == Ordering::Equal)
+        };
+        let is_one = !one.is_empty() && one.chars().all(plain) && !one.starts_with("latest.");
+        if !is_one || same() != Some(false) {
+            known = None;
+        }
+    }
+    known
+}
+
+/// [`compat`] of a published version with all that a module of a Gradle build
+/// says of its package, for each classpath that has it. Where they differ it
+/// is unknown.
+pub fn compat_together(ways: &[Together], published: Option<&str>) -> (Compat, Option<String>) {
+    let Some(published) = published else {
+        return (Compat::Unknown, None);
+    };
+    let verdicts: Vec<_> = ways.iter().map(|w| w.compat(published)).collect();
+    // One that says why, if there is one.
+    let first = (verdicts.iter().find(|(_, note)| note.is_some())).or(verdicts.first());
+    let agreed = first
+        .filter(|(v, _)| *v != Compat::Unknown && verdicts.iter().all(|(other, _)| other == v));
+    match agreed.cloned() {
+        Some(one) => one,
+        None => {
+            let texts: std::collections::BTreeSet<&str> = (ways.iter())
+                .flat_map(|w| w.all.iter().chain(&w.maybe))
+                .map(String::as_str)
+                .collect();
+            let texts: Vec<&str> = texts.into_iter().take(MAX_ALTERNATIVES).collect();
+            let note = format!(
+                "not certain with all that the build says of the package ({}); \
+                 published@HEAD {published}",
+                texts.join(", ")
+            );
+            (Compat::Unknown, Some(note))
+        }
+    }
+}
+
+/// Whether `published` is above a range that is not strict. Beside other
+/// requirements Gradle takes such a version, and for the range alone not.
+fn is_exceeded(raw: &str, published: &str) -> bool {
+    let Some(Takes::Between(range)) =
+        Takes::read(raw).filter(|_| gradle_ends(raw.trim()).is_some())
+    else {
+        return false;
+    };
+    let read = maven_range(range, Scheme::Gradle).zip(Version::read(Scheme::Gradle, published));
+    read.is_none_or(|(range, v)| !range.is_older(&v))
+}
+
+/// [`compat`] of one version text of a Gradle build, in each way it can go.
+fn compat_one(raw: &str, published: &str) -> (Compat, Option<String>) {
+    compat(
+        Ecosystem::Maven,
+        Rules::Gradle,
+        Some(raw),
+        None,
+        Some(published),
+    )
+}
+
 /// Whose rules decide which version a build file's constraint installs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Rules {
@@ -1026,9 +1337,12 @@ pub enum Rules {
     Ecosystem,
     /// Gradle's, for a `maven:` coordinate: every version it declares is a
     /// minimum, which a higher one may replace, and "higher" goes by an order
-    /// of its own. A file of a tool that is not known is judged so too, as
-    /// this allows more than a `pom.xml` does.
+    /// of its own.
     Gradle,
+    /// Those of a file that does not say which tool reads it: as Gradle's,
+    /// which allow more than a `pom.xml` does. Nothing is said where Maven
+    /// and Gradle read the same text differently.
+    Either,
 }
 
 impl Rules {
@@ -1037,8 +1351,10 @@ impl Rules {
         let name = manifest.rsplit('/').next().unwrap_or(manifest);
         if ecosystem != Ecosystem::Maven || name.ends_with(".xml") || name.ends_with(".pom") {
             Rules::Ecosystem
-        } else {
+        } else if name.ends_with(".gradle") || name.ends_with(".gradle.kts") {
             Rules::Gradle
+        } else {
+            Rules::Either
         }
     }
 }
@@ -1047,50 +1363,64 @@ impl Rules {
 /// may be installed lies in it, `Some(false)`: nothing of it does, or `None`:
 /// that cannot be told.
 ///
-/// The range is meant by the ecosystem's order. Under [`Rules::Gradle`] what
-/// may be installed goes by Gradle's, so an answer needs both orders to agree
-/// on it, for the versions that are stated and for those near the ends of the
-/// range.
+/// The range is meant by the ecosystem's order. Under [`Rules::Gradle`] and
+/// [`Rules::Either`] what may be installed goes by Gradle's: a version that is
+/// installed needs both orders to agree on it, and of a minimum only its
+/// leading numbers count ([`Floor`]).
 #[derive(Debug, Clone)]
 pub struct Asked {
     ecosystem: Ecosystem,
     range: Range,
     /// The same range by Gradle's order.
     gradle: Option<Range>,
-    /// Versions near the ends of the range.
-    near: Vec<Both>,
 }
 
-/// One version by the orders of Maven and of Gradle.
-#[derive(Debug, Clone)]
-struct Both {
-    maven: Version,
-    gradle: Version,
-}
+/// What every version that Gradle may install for a minimum has in common:
+/// its leading numbers, the ones with a `.` between them, are these or higher.
+///
+/// Of two versions Gradle takes the one with the higher base, which is the
+/// part up to the first separator that is no `.`: `1.2.1.0.M1` over `1.2.1`,
+/// and `2.1.0-alpha` over `2.1-1`. In a base a number is above any word, and
+/// more numbers are above fewer. So whatever wins has leading numbers that
+/// are at least those of the minimum, and with the same numbers and a zero
+/// more it can be any pre-release of them. Maven compares the leading numbers
+/// first too: a bound whose numbers are lower is below every such version,
+/// and one with the same numbers is not, however many there are.
+struct Floor(Vec<Num>);
 
-impl Both {
-    fn read(s: &str) -> Option<Both> {
-        Some(Both {
-            maven: Version::read(Scheme::Maven, s)?,
-            gradle: Version::read(Scheme::Gradle, s)?,
-        })
+impl Floor {
+    /// The floor of a constraint of a Gradle build.
+    fn of(raw: &str) -> Option<Floor> {
+        let least = gradle_minimum(raw)?;
+        // Both tools must be able to read it.
+        Version::read(Scheme::Gradle, least)?;
+        let mut numbers = Version::read(Scheme::Maven, least)?.leading_numbers();
+        // An empty part is a zero to Maven, and to Gradle below any number: it
+        // takes `2.0` over `2..5`.
+        if let Some(empty) = least.split(['.', '-', '_', '+']).position(str::is_empty) {
+            numbers.truncate(empty);
+        }
+        // A range takes any published version that is in it by the order of
+        // all parts, where `1-7` is above `1.5`: only the first number holds.
+        if raw.starts_with(['[', '(', ']']) && one_version(raw).is_none() {
+            numbers.truncate(1);
+        }
+        Some(Floor(numbers))
     }
 
-    /// `s` and versions with its numbers on which the two orders can differ:
-    /// `1.5.0-rc` is above `1.5` for Gradle, and `1.5-sp` is below it.
-    fn near(s: &str) -> Vec<Both> {
-        let end = s
-            .find(|c: char| !c.is_ascii_digit() && c != '.')
-            .unwrap_or(s.len());
-        let numbers = s.get(..end).unwrap_or(s).trim_end_matches('.');
-        let given = numbers.split('.').count();
-        let mut out: Vec<Both> = Both::read(s).into_iter().collect();
-        for zeros in 0..=3usize.saturating_sub(given) {
-            for end in ["", "-alpha", "-rc", "-SNAPSHOT", ".Final", "-sp", "-x"] {
-                out.extend(Both::read(&format!("{numbers}{}{end}", ".0".repeat(zeros))));
-            }
+    /// Where everything from the floor on lies. There is always a higher
+    /// version, so only an interval without an upper end has them all.
+    fn place(&self, range: &Range) -> Option<bool> {
+        let above =
+            |end: &Option<Bound>| end.as_ref().is_some_and(|b| b.v.is_below_numbers(&self.0));
+        let has_all = |i: &Interval| i.hi.is_none() && (i.lo.is_none() || above(&i.lo));
+        if range.alternatives.iter().any(|a| has_all(&a.interval)) {
+            Some(true)
+        } else if range.alternatives.iter().all(|a| above(&a.interval.hi)) {
+            Some(false)
+        } else {
+            None
         }
-        out
     }
 }
 
@@ -1110,23 +1440,17 @@ impl Asked {
     pub fn parse(ecosystem: Ecosystem, raw: &str) -> Option<Asked> {
         let range = parse_query_range(ecosystem, raw)?;
         let s = raw.trim();
-        let (gradle, near) = if ecosystem != Ecosystem::Maven {
-            (None, Vec::new())
+        let gradle = if ecosystem != Ecosystem::Maven {
+            None
+        } else if s.starts_with(['[', '(']) {
+            bracket_ranges(s, Scheme::Gradle)
         } else {
-            let gradle = if s.starts_with(['[', '(']) {
-                bracket_ranges(s, Scheme::Gradle)
-            } else {
-                Version::read(Scheme::Gradle, s).map(Range::exactly)
-            };
-            let ends = s.split(['[', ']', '(', ')', ',']).map(str::trim);
-            let near = ends.filter(|e| !e.is_empty()).flat_map(Both::near);
-            (gradle, near.collect())
+            Version::read(Scheme::Gradle, s).map(Range::exactly)
         };
         Some(Asked {
             ecosystem,
             range,
             gradle,
-            near,
         })
     }
 
@@ -1145,19 +1469,11 @@ impl Asked {
 
     /// Where `version` and all above it lie.
     pub fn at_least(&self, rules: Rules, version: &str) -> Option<bool> {
-        if rules == Rules::Ecosystem {
-            let least = Version::parse(self.ecosystem, version)?;
-            return settled(&Range::at_least(least), &self.range);
+        if rules != Rules::Ecosystem {
+            return Floor::of(version)?.place(&self.range);
         }
-        let Both { maven, gradle } = Both::read(version)?;
-        let place = settled(&Range::at_least(maven), &self.range)?;
-        // The same place, when it has one: both have the ends of one text.
-        settled(&Range::at_least(gradle.clone()), self.gradle.as_ref()?)?;
-        let agrees = |v: &Both| {
-            let below = matches!(v.gradle.order(&gradle), None | Some(Ordering::Less));
-            below || self.range.place(&v.maven) == Some(place)
-        };
-        self.near.iter().all(agrees).then_some(place)
+        let least = Version::parse(self.ecosystem, version)?;
+        settled(&Range::at_least(least), &self.range)
     }
 
     /// Where all that a declared constraint allows lies. `>=1.5` is `1.5` and
@@ -1166,7 +1482,7 @@ impl Asked {
         let raw = raw.trim();
         let least = raw.strip_prefix(">=").map(str::trim);
         match (rules, least) {
-            (Rules::Gradle, _) => self.at_least(rules, gradle_minimum(least.unwrap_or(raw))?),
+            (Rules::Gradle | Rules::Either, _) => self.at_least(rules, least.unwrap_or(raw)),
             (_, Some(v)) if Version::parse(self.ecosystem, v).is_some() => self.at_least(rules, v),
             _ => settled(&parse_range(self.ecosystem, raw)?, &self.range),
         }
@@ -1178,26 +1494,130 @@ impl Asked {
         if rules == Rules::Ecosystem {
             return Some(parse_range(self.ecosystem, raw)?.intersects(&self.range));
         }
-        let least = Both::read(gradle_minimum(raw.trim())?)?;
-        let maven = Range::at_least(least.maven).intersects(&self.range);
-        let gradle = Range::at_least(least.gradle).intersects(self.gradle.as_ref()?);
-        match (maven, gradle) {
-            (true, true) => Some(true),
-            // None of the releases near them may be in it either.
-            (false, false) => self.constraint(rules, raw),
-            _ => None,
+        let raw = raw.trim();
+        if Floor::of(raw)?.place(&self.range) == Some(false) {
+            return Some(false);
         }
+        let least = gradle_minimum(raw)?;
+        let maven = Range::at_least(Version::read(Scheme::Maven, least)?);
+        let gradle = Range::at_least(Version::read(Scheme::Gradle, least)?);
+        let both = maven.intersects(&self.range) && gradle.intersects(self.gradle.as_ref()?);
+        both.then_some(true)
     }
+}
+
+/// The ends of a range as Gradle reads it: one pair of brackets, `(` or `)` at
+/// an end that is open for good, and one version only as `[1.5]`. Any other
+/// text, a union too, is a version of that name to Gradle: `None`.
+fn gradle_ends(raw: &str) -> Option<(&str, &str)> {
+    let rest = raw.strip_prefix(['[', '(', ']'])?;
+    let body = rest.strip_suffix([']', ')', '['])?;
+    if body.contains(['[', '(', ']', ')']) {
+        return None;
+    }
+    let Some((lo, hi)) = body.split_once(',') else {
+        // `[1.5 ]` is no such range: Gradle allows a blank only before it.
+        let one = body.trim_start();
+        let closed = raw.starts_with('[') && raw.ends_with(']');
+        let whole = !one.is_empty() && !one.contains(char::is_whitespace);
+        return (closed && whole).then_some((one, one));
+    };
+    let (lo, hi) = (lo.trim(), hi.trim());
+    let readable = (!lo.is_empty() || raw.starts_with('('))
+        && (!hi.is_empty() || raw.ends_with(')'))
+        && !(lo.is_empty() && hi.is_empty())
+        && !hi.contains(',')
+        && ![lo, hi].iter().any(|end| end.contains(char::is_whitespace));
+    readable.then_some((lo, hi))
+}
+
+/// The version of `[1.5]` or `[1.5,1.5]`, which Gradle reads as `1.5`.
+fn one_version(raw: &str) -> Option<&str> {
+    let (lo, hi) = gradle_ends(raw)?;
+    (lo == hi && raw.starts_with('[') && raw.ends_with(']')).then_some(lo)
 }
 
 /// The lowest version that a constraint of a Gradle build allows: `1.5` of
 /// `1.5`, and of `[1.5,2.0)`, whose upper end another requirement can exceed.
 fn gradle_minimum(raw: &str) -> Option<&str> {
-    let Some(rest) = raw.strip_prefix(['[', '(', ']']) else {
+    if !raw.starts_with(['[', '(', ']']) {
         return Some(raw);
-    };
-    let least = rest.split([',', ')', ']', '[']).next()?.trim();
+    }
+    let (least, _) = gradle_ends(raw)?;
     (!least.is_empty()).then_some(least)
+}
+
+/// What a declaration of a Gradle build takes when nothing else asks for the
+/// module.
+#[derive(Debug, Clone, Copy)]
+enum Takes<'a> {
+    /// `1.5` and `[1.5]`: a minimum.
+    AtLeast(&'a str),
+    /// `1.5!!` and `strictly=1.5`: that text and no other.
+    Only(&'a str),
+    /// A range is itself.
+    Between(&'a str),
+}
+
+impl Takes<'_> {
+    /// The parsers write a rich version as `key=value` parts. `None`: not
+    /// understood, as is everything beside a `reject`.
+    fn read(raw: &str) -> Option<Takes<'_>> {
+        let mut only = None;
+        for part in raw.split(';') {
+            match part.split_once('=') {
+                Some(("strictly" | "force", v)) => only = Some(v),
+                Some(("prefer", _)) if only.is_some() => {}
+                Some(_) => return None,
+                None => {}
+            }
+        }
+        let only = only.or_else(|| raw.strip_suffix("!!"));
+        // A strict version is that text, blanks and all.
+        let v = only.unwrap_or(raw.trim());
+        let v = match one_version(v) {
+            Some(one) => one,
+            None if v.starts_with(['[', '(', ']']) => {
+                return gradle_ends(v).map(|_| Takes::Between(v));
+            }
+            None => v,
+        };
+        Some(if only.is_some() {
+            Takes::Only(v)
+        } else {
+            Takes::AtLeast(v)
+        })
+    }
+
+    /// The same by the order of `scheme`.
+    fn range(self, scheme: Scheme) -> Option<Range> {
+        match self {
+            Takes::AtLeast(v) => Version::read(scheme, v).map(Range::at_least),
+            Takes::Only(v) => Version::read(scheme, v).map(Range::exactly),
+            Takes::Between(v) => maven_range(v, scheme),
+        }
+    }
+
+    /// Whether Gradle refuses `published` by a rule beside its order, whatever
+    /// that order says of it: a snapshot for the release that is asked for,
+    /// another text than the strict one, and what starts with the text of an
+    /// open upper end, as `2.0-SNAPSHOT` for `[1.0,2.0)`.
+    fn refuses(self, published: &str) -> bool {
+        let published = published.trim();
+        let Some(found) = Version::read(Scheme::Gradle, published) else {
+            return false;
+        };
+        let read = |v| Version::read(Scheme::Gradle, v);
+        match self {
+            Takes::AtLeast(v) => read(v).is_some_and(|v| found.is_snapshot_of(&v)),
+            Takes::Only(v) => read(v).is_some() && v != published,
+            Takes::Between(range) => {
+                let open = !range.ends_with(']');
+                let end = gradle_ends(range).map(|(_, hi)| hi);
+                end.is_some_and(|hi| open && read(hi).is_some() && published.starts_with(hi))
+            }
+        }
+    }
 }
 
 /// Whether `found` is the version `wanted`. PyPI: the local label of the
@@ -1243,7 +1663,10 @@ impl Compat {
 
 /// Compare a declared constraint and/or locked version with a published
 /// version. Returns the verdict and a one-line note for agents. Under
-/// [`Rules::Gradle`] the orders of Maven and Gradle must give the same.
+/// [`Rules::Gradle`] a declared version is a minimum, and the orders of Maven
+/// and Gradle must give the same, but for what Gradle refuses by another rule
+/// than its order. Under [`Rules::Either`] that is unknown too, and so is a
+/// range that Maven reads differently.
 pub fn compat(
     ecosystem: Ecosystem,
     rules: Rules,
@@ -1254,11 +1677,53 @@ pub fn compat(
     let Some((published, scheme)) = published.zip(Scheme::of(ecosystem)) else {
         return (Compat::Unknown, None);
     };
-    let own = compat_by(ecosystem, scheme, constraint, locked, published);
+    if let Some(c) = constraint.filter(|c| c.contains(WAYS) && locked.is_none()) {
+        let mut ways = c.split(WAYS).map(|way| compat_one(way, published));
+        let first = ways.next().filter(|_| rules == Rules::Gradle);
+        return match first.filter(|(v, _)| ways.all(|(w, _)| w == *v)) {
+            Some(one) if one.0 != Compat::Unknown => one,
+            _ => (
+                Compat::Unknown,
+                Some(format!(
+                    "declared {c}: a condition decides; published@HEAD {published}"
+                )),
+            ),
+        };
+    }
+    if let Some(c) = constraint.filter(|_| rules == Rules::Gradle && locked.is_none()) {
+        let part = Part::read(c.trim());
+        if part.prefer.is_some() || part.reject.is_some() {
+            return compat_rich(c, part, published);
+        }
+    }
+    let by = |scheme| compat_by(ecosystem, scheme, rules, constraint, locked, published);
+    let declared = constraint.map(str::trim).filter(|_| locked.is_none());
+    if rules == Rules::Gradle {
+        let takes = declared.and_then(Takes::read);
+        if takes.is_some_and(|t| t.refuses(published)) {
+            return by(Scheme::Gradle);
+        }
+    }
+    let own = by(scheme);
     if rules == Rules::Ecosystem || own.0 == Compat::Unknown {
         return own;
     }
-    if own == compat_by(ecosystem, Scheme::Gradle, constraint, locked, published) {
+    // Which version of a range is forced goes by all that there are.
+    let forced = declared.filter(|c| c.starts_with("force="));
+    let several = matches!(forced.and_then(Takes::read), Some(Takes::Between(_)));
+    if several && own.0 == Compat::Satisfies {
+        let raw = declared.unwrap_or_default();
+        let note = format!("declared {raw}: one of several; published@HEAD {published}");
+        return (Compat::Unknown, Some(note));
+    }
+    let as_maven = || {
+        let maven = Rules::Ecosystem;
+        compat_by(ecosystem, scheme, maven, constraint, locked, published).0
+    };
+    // `[1.5]` is a minimum to Gradle.
+    let in_brackets = declared.is_some_and(|c| c.starts_with('['));
+    let one_reading = rules == Rules::Gradle || !in_brackets || own.0 == as_maven();
+    if own == by(Scheme::Gradle) && one_reading {
         return own;
     }
     let (what, stated) = match (locked, constraint) {
@@ -1272,9 +1737,42 @@ pub fn compat(
     (Compat::Unknown, Some(note))
 }
 
+/// [`compat`] of a version of a Gradle build that prefers or rejects others.
+fn compat_rich(raw: &str, part: Part<'_>, published: &str) -> (Compat, Option<String>) {
+    let readable = |v| Version::read(Scheme::Gradle, v).is_some();
+    let inside = |principal: &str, v| compat_one(principal, v).0;
+    let verdict = match (part.principal, part.prefer) {
+        (Some(p), Some(v)) if part.is_strict_range() => match inside(p, v) {
+            // The range takes the preferred version, and one outside of it is
+            // not looked at.
+            Compat::Satisfies if v == published.trim() => Compat::Satisfies,
+            Compat::Satisfies => Compat::Outside,
+            Compat::Outside => inside(p, published),
+            Compat::Unknown => Compat::Unknown,
+        },
+        (Some(p), _) => inside(p, published),
+        // What is only preferred gives way to any other.
+        (None, Some(v)) if readable(v) && readable(published) => Compat::Satisfies,
+        (None, _) => Compat::Unknown,
+    };
+    let rejected = (part.reject).map_or(Some(false), |list| is_rejected(list, published));
+    let verdict = match (verdict, rejected) {
+        (Compat::Outside, _) | (_, Some(true)) => Compat::Outside,
+        (Compat::Satisfies, None) => Compat::Unknown,
+        (verdict, _) => verdict,
+    };
+    let what = match verdict {
+        Compat::Satisfies => format!("declared {raw} admits published@HEAD {published}"),
+        Compat::Outside => format!("published@HEAD {published} is not admitted by declared {raw}"),
+        Compat::Unknown => format!("constraint {raw:?} not comparable; published@HEAD {published}"),
+    };
+    (verdict, Some(what))
+}
+
 fn compat_by(
     ecosystem: Ecosystem,
     scheme: Scheme,
+    rules: Rules,
     constraint: Option<&str>,
     locked: Option<&str>,
     pub_raw: &str,
@@ -1287,7 +1785,11 @@ fn compat_by(
     };
     if let Some(l) = locked {
         // A lock decides: one that cannot be compared leaves nothing to say.
-        let order = Version::read(scheme, l).and_then(|lv| is_wanted(&pv, &lv));
+        // To Gradle `2.01` is another version than `2.1`, and neither is higher.
+        let named = scheme != Scheme::Gradle || l.trim() == pub_raw.trim();
+        let order = Version::read(scheme, l)
+            .and_then(|lv| is_wanted(&pv, &lv))
+            .filter(|order| named || *order != Ordering::Equal);
         let rel = match order.map(Ordering::reverse) {
             None => {
                 return (
@@ -1317,9 +1819,12 @@ fn compat_by(
             Some(format!("no version declared; published@HEAD {pub_raw}")),
         );
     };
-    let range = match scheme {
-        Scheme::Gradle => maven_range(c.trim(), scheme),
-        _ => parse_range(ecosystem, c),
+    let takes = (rules != Rules::Ecosystem)
+        .then(|| Takes::read(c.trim()))
+        .flatten();
+    let range = match rules {
+        Rules::Gradle | Rules::Either => takes.and_then(|t| t.range(scheme)),
+        Rules::Ecosystem => parse_range(ecosystem, c),
     };
     let Some(range) = range else {
         return (
@@ -1329,7 +1834,15 @@ fn compat_by(
             )),
         );
     };
-    match range.admits(&pv) {
+    // Which of two versions wins is not all in their order.
+    let admitted = match takes.filter(|_| scheme == Scheme::Gradle) {
+        Some(t) if t.refuses(pub_raw) => Some(false),
+        Some(Takes::AtLeast(v)) => Version::read(scheme, v)
+            .and_then(|least| pv.wins_over(&least))
+            .map(|order| order != Ordering::Less),
+        _ => range.admits(&pv),
+    };
+    match admitted {
         None => (
             Compat::Unknown,
             Some(format!(

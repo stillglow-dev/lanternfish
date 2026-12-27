@@ -1664,13 +1664,19 @@ mod tests {
         assert_eq!(of("1.0.0.SP1", "(1.0.0,)"), "maybe");
         assert_eq!(of("1.0.0.SP1", "(,0.9]"), "outside");
         assert_eq!(of("1.0.0.SP1", "[0.9,)"), "inside");
-        assert_eq!(of("1.0.0", "(,1.0.0)"), "outside");
+        // `1.0.0.0-rc` is above it for Gradle, and below for Maven.
+        assert_eq!(of("1.0.0", "(,1.0.0)"), "maybe");
+        assert_eq!(of("1.2.1", "(,1.2.1)"), "maybe");
+        assert_eq!(of("2.1-1", "(,2.1-1)"), "maybe");
+        assert_eq!(of("1.0.1", "(,1.0.0]"), "outside");
         assert_eq!(of("1.5", "(,1.5)"), "maybe");
         assert_eq!(of("1.6", "[1.0,1.5)"), "outside");
         // The upper end of a declared range does not hold.
         assert_eq!(of("[1.0,2.0)", "[3.0,4.0)"), "maybe");
         assert_eq!(of("[1.0,2.0)", "[0.5,2.0)"), "maybe");
         assert_eq!(of("[1.0,2.0)", "(,0.9]"), "outside");
+        assert_eq!(of("]1.0,2.0[", "(,0.9]"), "outside");
+        assert_eq!(of("]1.0,2.0[", "[3.0,4.0)"), "maybe");
     }
 
     #[test]
@@ -1734,6 +1740,90 @@ mod tests {
             let (verdict, note) = compat("h/g");
             assert_eq!(verdict, "unknown");
             assert!(note.contains("Maven and Gradle order it"), "{note}");
+        }
+    }
+
+    /// All that a script says of a package counts for each of its rows, also
+    /// where what a caller sees is compared anew.
+    #[test]
+    fn an_edge_is_compared_with_all_the_script_says() {
+        let pom = |v: &str| {
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>org.acme</groupId>\
+                 <artifactId>a</artifactId><version>{v}</version></project>"
+            )
+        };
+        let row = "implementation('org.acme:a:1.4')";
+        for (rest, want) in [
+            ("", "satisfies"),
+            (
+                "constraints { implementation('org.acme:a') { version { strictly '1.5' } } }",
+                "outside",
+            ),
+            (
+                "constraints { implementation('org.acme:a') { version { reject '1.6' } } }",
+                "outside",
+            ),
+            (
+                "constraints { implementation('org.acme:a') { version { reject x } } }",
+                "unknown",
+            ),
+            ("api('org.acme:a:1.5!!')", "outside"),
+            ("if (x) { api('org.acme:a:1.5!!') }", "unknown"),
+            ("testImplementation('org.acme:a:1.7')", "unknown"),
+            (
+                "constraints { implementation('org.acme:a:1.5') }",
+                "satisfies",
+            ),
+        ] {
+            let script = format!(
+                "plugins {{ id 'java-library' }}\ndependencies {{\n  {row}\n  {rest}\n}}\n"
+            );
+            let (seen, hidden) = (pom("1.6"), pom("1.5"));
+            let (app, lib, other) = (
+                [("build.gradle", script.as_str())],
+                [("pom.xml", seen.as_str())],
+                [("pom.xml", hidden.as_str())],
+            );
+            let one = graph(&[("h/app", &app), ("h/lib", &lib)]);
+            let two = graph(&[("h/app", &app), ("h/lib", &lib), ("h/z", &other)]);
+            let some = Visible::Only(["h/app", "h/lib"].map(String::from).into());
+            for (conn, vis) in [(&one, &Visible::All), (&one, &some), (&two, &some)] {
+                let f = query::Filters::default();
+                let out = query::dependencies(conn, "h/app", &f, vis).unwrap();
+                assert_eq!(out.results[0].compat, want, "{rest}");
+            }
+        }
+    }
+
+    /// A POM that has a package twice, in two versions, settles nothing.
+    #[test]
+    fn two_declarations_of_a_pom_that_differ_settle_nothing() {
+        let dep = |v: &str, more: &str| {
+            format!(
+                "\n<dependency><groupId>org.acme</groupId><artifactId>a</artifactId>\
+                     <version>{v}</version>{more}</dependency>"
+            )
+        };
+        let pom = |name: &str, v: &str, deps: &str| {
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>org.acme</groupId>\
+                     <artifactId>{name}</artifactId><version>{v}</version>\
+                     <dependencies>{deps}</dependencies></project>"
+            )
+        };
+        let lib = pom("a", "1.6", "");
+        for (second, want) in [("1.5", "unknown"), ("1.6", "satisfies")] {
+            let twice = dep("1.6", "") + &dep(second, "<classifier>x</classifier>");
+            let app = pom("app", "1", &twice);
+            let conn = graph(&[
+                ("h/app", &[("pom.xml", app.as_str())]),
+                ("h/lib", &[("pom.xml", lib.as_str())]),
+            ]);
+            let f = query::Filters::default();
+            let out = query::dependencies(&conn, "h/app", &f, &Visible::All).unwrap();
+            let e = &out.results[0];
+            assert_eq!(e.compat, want, "{second}");
         }
     }
 
@@ -1842,6 +1932,112 @@ mod tests {
         assert_eq!(replaced, (open.clone(), open));
     }
 
+    /// The facts of one repository go by the rules of its tool too, in every
+    /// slot.
+    #[test]
+    fn build_facts_of_a_gradle_module_are_a_minimum() {
+        let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+            <artifactId>app</artifactId><version>1</version><dependencies><dependency>\
+            <groupId>org.acme</groupId><artifactId>a</artifactId><version>1.2.1</version>\
+            </dependency></dependencies></project>";
+        let script = gradle("1.2.1");
+        let conn = graph(&[
+            ("h/g", &[("build.gradle.kts", script.as_str())]),
+            ("h/m", &[("pom.xml", pom)]),
+        ]);
+        let ff = FactFilters {
+            module: None,
+            coordinate: None,
+            scopes: Vec::new(),
+            include_lock_only: true,
+            include_nonprimary: true,
+            limit: 10,
+        };
+        let of = |repo: &str, range: &str| {
+            let out = build_facts(&conn, repo, "refs/heads/main", &ff, &Visible::All).unwrap();
+            let asked = r(Ecosystem::Maven, range);
+            let one = &out.results[..];
+            assert_eq!(one.len(), 1);
+            one[0].build.bucket(&asked)
+        };
+        for (range, in_gradle, in_maven) in [
+            ("(,1.2.1)", "maybe", "outside"),
+            ("[1.3,2)", "maybe", "outside"),
+            ("[1.2.1,2)", "maybe", "inside"),
+            ("(,1.2.0]", "outside", "outside"),
+        ] {
+            assert_eq!(of("h/g", range), in_gradle, "{range}");
+            assert_eq!(of("h/m", range), in_maven, "{range}");
+        }
+    }
+
+    /// Without a build fact an npm or Cargo declaration is still settled when
+    /// the graph has the facts of this version, which would name an override.
+    #[test]
+    fn an_npm_or_cargo_row_without_a_fact_is_settled() {
+        let npm = r#"{"name":"a","version":"1.0.0","dependencies":{"x":"1.2.0"}}"#;
+        let cargo = "[package]\nname = \"app\"\nversion = \"1.0.0\"\n\
+                     [dependencies]\nx = \"=1.2.0\"\n";
+        for (files, coordinate) in [
+            (&[("package.json", npm)][..], "npm:x"),
+            (&[("Cargo.toml", cargo), ("src/lib.rs", "")][..], "cargo:x"),
+        ] {
+            let conn = graph(&[("h/app", files)]);
+            conn.execute_batch("DELETE FROM bf_fact").unwrap();
+            let got = buckets_in(&conn, coordinate, &["^1.0.0", ">=2.0.0"]);
+            assert_eq!(got, ["inside", "outside"], "{coordinate}");
+            conn.execute_batch("DELETE FROM meta WHERE key = 'bf_resolver_version'")
+                .unwrap();
+            let got = buckets_in(&conn, coordinate, &["^1.0.0", ">=2.0.0"]);
+            assert_eq!(got, ["maybe", "maybe"], "{coordinate}");
+        }
+    }
+
+    /// More groups than are listed: the total counts all of them, and those
+    /// with as many rows come by value, kind and bucket.
+    #[test]
+    fn version_groups_are_counted_before_the_cut_and_have_one_order() {
+        let manifest = |version: &str, rest: &str| {
+            format!(r#"{{"name":"a","version":"1.0.0","dependencies":{{"x":"{version}"}}{rest}}}"#)
+        };
+        let overridden = r#","overrides":{"x":"9.0.0"}"#;
+        let mut texts: Vec<(String, String)> = (10..68)
+            .map(|n| (format!("h/r{n}"), manifest(&format!("1.{n}.0"), "")))
+            .collect();
+        // The same value again, where an override may replace it.
+        texts.push(("h/s".into(), manifest("1.10.0", overridden)));
+        for turned in [false, true] {
+            if turned {
+                texts.reverse();
+            }
+            let files: Vec<[(&str, &str); 1]> = texts
+                .iter()
+                .map(|(_, t)| [("package.json", t.as_str())])
+                .collect();
+            let repos: Vec<(&str, &[(&str, &str)])> = texts
+                .iter()
+                .zip(&files)
+                .map(|((repo, _), f)| (repo.as_str(), &f[..]))
+                .collect();
+            let out = ask(&graph(&repos), "npm:x", ">=2.0.0", &Visible::All);
+            assert_eq!((out.versions.len(), out.versions_total), (50, 59));
+            let got: Vec<(&str, &str)> = out
+                .versions
+                .iter()
+                .map(|g| (g.value.as_str(), g.bucket.as_deref().unwrap()))
+                .collect();
+            assert_eq!(
+                got[..3],
+                [
+                    ("1.10.0", "outside"),
+                    ("1.10.0", "maybe"),
+                    ("1.11.0", "outside")
+                ]
+            );
+            assert!(got.is_sorted_by_key(|(value, _)| *value), "{got:?}");
+        }
+    }
+
     /// One value, `outside` in one repository and `maybe` in another: two
     /// groups, whose counts add up to those of the buckets.
     #[test]
@@ -1915,7 +2111,7 @@ mod tests {
                 super::super::store::OTHER_BUILD_FACTS,
             ),
             (
-                "UPDATE meta SET value = '70' WHERE key = 'bf_resolver_version'",
+                "UPDATE meta SET value = '700' WHERE key = 'bf_resolver_version'",
                 super::super::store::OTHER_BUILD_FACTS,
             ),
             (
@@ -1935,6 +2131,81 @@ mod tests {
                 assert_eq!((out.computed, out.not_computed), (false, Some(why)));
                 let rows = out.rows.unwrap();
                 assert_eq!((rows.outside, rows.maybe), (0, out.total_repos));
+            }
+        }
+    }
+
+    /// Every query that shows an edge, and the count of what is not read, go
+    /// without the build facts of another version.
+    #[test]
+    fn each_query_goes_without_the_facts_of_another_version() {
+        use crate::facts::indirect;
+        let lib = r#"{"name":"lib","version":"2.0.0"}"#;
+        let app = r#"{"name":"app","version":"1.0.0","dependencies":{"lib":"1.2.0"}}"#;
+        let go_mod = "module example.com/m\n\ngo 1.21\n\nrequire example.com/x v1.2.0\n";
+        let conn = graph(&[
+            ("h/lib", &[("package.json", lib)]),
+            ("h/app", &[("package.json", app)]),
+            ("h/go", &[("go.mod", go_mod)]),
+        ]);
+        let some = Visible::Only(["h/app", "h/lib", "h/go"].map(String::from).into());
+        let refs = Visible::Refs(HashSet::from(
+            ["h/app", "h/lib", "h/go"].map(|r| (r.to_string(), "refs/heads/main".to_string())),
+        ));
+        let row: i64 = conn
+            .query_row(
+                "SELECT dependency_id FROM bf_fact WHERE dependency_id IS NOT NULL LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let edges = |vis: &Visible| {
+            let f = query::Filters::default();
+            let c = query::parse_coordinate("npm:lib").unwrap();
+            let up = query::dependents(&conn, &c, None, &f, vis).unwrap().results;
+            let down = query::dependencies(&conn, "h/app", &f, vis)
+                .unwrap()
+                .results;
+            assert_eq!((up.len(), down.len()), (1, 1));
+            [up, down].map(|mut e| {
+                let e = e.remove(0);
+                (e.resolved.is_some(), e.compat, e.compat_note)
+            })
+        };
+        let unread = |vis: &Visible| {
+            let q = indirect::Query {
+                ecosystem: Some(Ecosystem::Go),
+                refs: None,
+                module: None,
+                include_nonprimary: true,
+            };
+            indirect::unread(&conn, &q, vis).unwrap().modules
+        };
+        let views = [&Visible::All, &some, &refs];
+        for vis in views {
+            for (resolved, compat, _) in edges(vis) {
+                assert_eq!((resolved, compat.as_str()), (true, "outside"));
+            }
+            assert!(edge_resolved(&conn, row, vis).unwrap().is_some());
+            assert_eq!(unread(vis), 0);
+        }
+        for (sql, why) in [
+            (
+                "UPDATE meta SET value = '5' WHERE key = 'bf_resolver_version'",
+                query::COMPAT_OF_ANOTHER_VERSION,
+            ),
+            (
+                "DELETE FROM meta WHERE key = 'bf_resolver_version'",
+                query::COMPAT_OF_NO_VERSION,
+            ),
+        ] {
+            conn.execute_batch(sql).unwrap();
+            for vis in views {
+                for edge in edges(vis) {
+                    assert_eq!(edge, (false, "unknown".into(), Some(why.into())));
+                }
+                assert!(edge_resolved(&conn, row, vis).unwrap().is_none());
+                assert_eq!(unread(vis), 1);
             }
         }
     }

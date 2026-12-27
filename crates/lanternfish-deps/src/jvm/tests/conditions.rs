@@ -132,7 +132,7 @@ fn a_condition_on_a_project_gives_the_row_to_those_for_which_it_holds() {
         ("if (true) { D }", "."),
         ("if (name == 'x') { D }", ""),
         ("if (false) { D }", ""),
-        ("subprojects { if (name == 'gone') { D } }", ""),
+        ("subprojects { if (name == 'gone') { D } }", ".?"),
     ];
     check(false, &cases);
 }
@@ -375,7 +375,7 @@ fn a_switch_is_read_with_what_falls_through() {
         // `default` in front of another one.
         (
             "subprojects { switch (name) {\ndefault:\nD\nbreak\ncase 'a':\nbreak\n} }",
-            "a/c? a? b?",
+            "a/c? b?",
         ),
         (
             "subprojects { switch (name) {\ncase 'a':\nif (x) break\ncase 'b':\nD\n} }",
@@ -433,7 +433,7 @@ fn what_a_condition_that_is_not_read_decides_is_marked() {
         ("while (x) { D }", ".?"),
         ("try { f() } catch (Exception e) { D }", ".?"),
         ("try { D } finally { }", "."),
-        ("x?.with { D }", ".?"),
+        ("x?.with { D }", ".? a/c? a? b?"),
         ("x.y?.z.each { D }", ".?"),
         ("x.each { D }", "."),
         ("x.f(a?.b).each { D }", "."),
@@ -481,7 +481,10 @@ fn what_a_condition_that_is_not_read_decides_is_marked() {
             "subprojects { if (name == 'b') { project(':a') { D } } }",
             "a",
         ),
-        ("project(\":$x\") { if (name == 'b') { D } }", ".?"),
+        (
+            "project(\":$x\") { if (name == 'b') { D } }",
+            ".? a/c? a? b?",
+        ),
     ];
     check(false, &cases);
 }
@@ -510,7 +513,7 @@ fn a_condition_on_a_name_that_is_not_known_is_not_read() {
     let by_path = "subprojects { if (path == ':b') { D } }";
     let renamed = "project(':a').name = 'b'";
     assert_eq!(of(renamed, by_name), "a b");
-    assert_eq!(of(renamed, by_path), "a/c? a? b?");
+    assert_eq!(of(renamed, by_path), "a? b?");
     // The path that a script names it by has that name.
     let own = "if (project(':b').name == 'b') { D }";
     assert_eq!(of("project(':a:c').name = 'd'", own), ".");
@@ -566,7 +569,7 @@ fn a_build_fact_behind_a_condition_is_not_certain() {
     for (root, want) in [
         ("if (name == 'r') { D }", Some("1")),
         ("if (name == 'b') { D }", None),
-        ("if (x) { D }", None),
+        ("if (x) { D }", Some("1")),
         ("if (x) { }\nD", Some("1")),
         (
             "allprojects.each { if (it.path == ':') { it.D } }",
@@ -597,7 +600,7 @@ fn a_convention_script_behind_a_condition_is_one_of_its_projects() {
         ("", c.to_string(), "", "b"),
         ("", format!("if (x) {{ {c} }}"), "", "b?"),
         ("", format!("if (name == 'b') {{ {c} }}"), "", "b"),
-        ("", format!("if (name == 'a') {{ {c} }}"), "", ""),
+        ("", format!("if (name == 'a') {{ {c} }}"), "", "b?"),
         ("", format!("if (x) {{ {c} }}\n{c}"), "", "b"),
         (
             "",
@@ -792,36 +795,42 @@ fn a_computed_project_does_not_leave_a_sure_row_with_the_root() {
     check(
         false,
         &[
-            ("['a', 'b'].each { n -> project(':' + n) { D } }", ".?"),
-            ("['a', 'b'].each { n -> project(':' + n).D }", ".?"),
+            ("['a', 'b'].each { n -> project(':' + n) { D } }", "a? b?"),
+            ("['a', 'b'].each { n -> project(':' + n).D }", "a? b?"),
             (
                 "['a', 'b'].collect { project(\":$it\") }.each { it.D }",
-                ".?",
+                ".? a/c? a? b?",
             ),
             (
                 "['a', 'b'].collect { n -> project(':' + n) }.each { p -> p.D }",
-                ".?",
+                ".? a/c? a? b?",
             ),
-            ("for (p in ['a'].collect { findProject(it) }) { p.D }", ".?"),
-            ("def f(p) { p.D }\nf(project(':a'))", ".?"),
-            ("def f(Project p) { p.D }\nf(project(':a'))", ".?"),
-            ("void f(p) { p.with { D } }", ".?"),
+            (
+                "for (p in ['a'].collect { findProject(it) }) { p.D }",
+                ".? a/c? a? b?",
+            ),
+            ("def f(p) { p.D }\nf(project(':a'))", ".? a/c? a? b?"),
+            (
+                "def f(Project p) { p.D }\nf(project(':a'))",
+                ".? a/c? a? b?",
+            ),
+            ("void f(p) { p.with { D } }", ".? a/c? a? b?"),
             ("def f(p) { p.each { q -> D } }", ".?"),
             // That there is one is noted.
-            ("def f = { p -> p.D }\nf(project(':a'))", ""),
-            ("def f = { it.D }\nsubprojects.each(f)", ""),
-            ("ext.f = { D }", ""),
+            ("def f = { p -> p.D }\nf(project(':a'))", ".? a/c? a? b?"),
+            ("def f = { it.D }\nsubprojects.each(f)", ".? a/c? a? b?"),
+            ("ext.f = { D }", ".? a/c? a? b?"),
             ("def all = [project(':a')]\nall.each { it.D }", "a"),
             (
                 "def all = ['a'].collect { project(it) }\nall.each { it.D }",
-                ".?",
+                ".? a/c? a? b?",
             ),
             // One without an argument is for the project of the script.
             ("def f() { D }\nf()", "."),
             ("def f() { D }", ".?"),
             ("def f() { D }\nif (x) { f() }", ".?"),
             ("def f() { D }\nif (x) return\nf()", ".?"),
-            ("def f = { D }\nf()", ""),
+            ("def f = { D }\nf()", ".?"),
             // The first argument is all of the path.
             ("project(':a', { D })", "a"),
             ("things.each { it.D }", "."),
@@ -832,16 +841,25 @@ fn a_computed_project_does_not_leave_a_sure_row_with_the_root() {
         &[
             (
                 "listOf(\"a\").forEach { n -> project(\":\" + n) { D } }",
-                ".?",
+                "a?",
             ),
             (
                 "listOf(\"a\").map { project(\":$it\") }.forEach { it.D }",
-                ".?",
+                ".? a/c? a? b?",
             ),
-            ("fun f(p: Project) { p.D }\nf(project(\":a\"))", ".?"),
-            ("fun Project.f() { D }\nproject(\":a\").f()", ".?"),
-            ("fun Project.f(): Unit { D }\nproject(\":a\").f()", ".?"),
-            ("fun <T> f(p: T) { D }\nf(1)", ".?"),
+            (
+                "fun f(p: Project) { p.D }\nf(project(\":a\"))",
+                ".? a/c? a? b?",
+            ),
+            (
+                "fun Project.f() { D }\nproject(\":a\").f()",
+                ".? a/c? a? b?",
+            ),
+            (
+                "fun Project.f(): Unit { D }\nproject(\":a\").f()",
+                ".? a/c? a? b?",
+            ),
+            ("fun <T> f(p: T) { D }\nf(1)", ".? a/c? a? b?"),
             ("fun f() { D }\nf()", "."),
             ("fun f(): Unit { D }\nf()", "."),
         ],
@@ -906,7 +924,7 @@ fn a_block_over_a_list_of_one_is_one_for_that_project() {
             // With two of them it is not said whose projects these are.
             (
                 "configure([project(':a'), project(':b')]) { subprojects { D } }",
-                "a/c? a? b?",
+                "a/c",
             ),
         ],
     );
@@ -921,7 +939,7 @@ fn what_a_condition_is_asked_for_has_to_be_known() {
             // Of a project that is not known they are not known either.
             (
                 "configure(project(q).subprojects.findAll { it.path != ':b' }) { D }",
-                "a/c? a? b?",
+                ".? a/c? a? b?",
             ),
             (
                 "configure(project(':a').subprojects.findAll { it.name == 'c' }) { D }",
@@ -929,7 +947,7 @@ fn what_a_condition_is_asked_for_has_to_be_known() {
             ),
             (
                 "configure(project(':a').subprojects.findAll { it.name == 'x' }) { D }",
-                "",
+                ".?",
             ),
             (
                 "configure([project(':a')].findAll { it.name == 'a' }) { D }",
@@ -937,7 +955,7 @@ fn what_a_condition_is_asked_for_has_to_be_known() {
             ),
             (
                 "configure([project(':a')].findAll { it.name == 'b' }) { D }",
-                "",
+                ".?",
             ),
             // The project of the block has it too.
             (
@@ -995,12 +1013,12 @@ fn conditions_behind_the_limits_are_not_read() {
     let open = "a/c? a? b?";
     for (root, want) in [
         (nested(20), "a a/c"),
-        (nested(47), open),
-        (nested(60), open),
+        (nested(47), "a/c? a?"),
+        (nested(60), "a/c? a?"),
         (labels(20, false), "b"),
         (labels(40, false), open),
         (labels(5, true), "b"),
-        (labels(12, true), open),
+        (labels(12, true), "b?"),
         (brackets(5), "b"),
         (brackets(12), open),
         (long(20), "a a/c b"),
@@ -1012,7 +1030,7 @@ fn conditions_behind_the_limits_are_not_read() {
         let all: String = (0..n).map(|k| format!("\"z{k}\" -> {{ }}\n")).collect();
         format!("subprojects {{ when (name) {{ {all}\"b\" -> {{ D }}\n }} }}")
     };
-    check(true, &[(&when(20), "b"), (&when(40), open)]);
+    check(true, &[(&when(20), "b"), (&when(40), "b?")]);
     // So many projects are asked for a block in a block.
     let many = |n: usize| {
         let root = "subprojects { if (name == 'a') { rootProject.subprojects { D } } }";
@@ -1021,8 +1039,9 @@ fn conditions_behind_the_limits_are_not_read() {
         files[0].1.push_str(&more);
         rows(&read(&files))
     };
-    assert_eq!(many(20), "a a/c b");
-    assert_eq!(many(300), open);
+    // The row of the root stands for those without a script.
+    assert_eq!(many(20), ".? a a/c b");
+    assert_eq!(many(300), ".? a/c? a? b?");
 }
 
 /// A project without a script can be the one for which a condition holds.
@@ -1031,7 +1050,8 @@ fn a_condition_can_hold_for_a_project_without_a_script() {
     let root = "subprojects { if (name == 'a') { rootProject.subprojects { D } } }";
     let mut files = build(false, "", &root.replace('D', D), "");
     files.retain(|(p, _)| !p.starts_with("a/"));
-    assert_eq!(rows(&read(&files)), "b");
+    // The row of the root stands for those without a script.
+    assert_eq!(rows(&read(&files)), ".? b");
 }
 
 /// Whether a project has a plugin is known when each script is that says so.

@@ -647,8 +647,11 @@ fn a_gradle_module_meets_a_range_by_both_orders() {
     assert_eq!(turned.version(Rules::Ecosystem, "1.0.0"), Some(true));
     for v in ["1.0.0", "0.1", "9"] {
         assert_eq!(turned.version(g, v), None);
-        assert_eq!(turned.at_least(g, v), None);
     }
+    // A minimum above the numbers of both ends is clear of them.
+    assert_eq!(turned.at_least(g, "1.0.0"), None);
+    assert_eq!(turned.at_least(g, "0.1"), None);
+    assert_eq!(turned.at_least(g, "9"), Some(false));
 }
 
 #[test]
@@ -657,57 +660,600 @@ fn the_manifest_says_whose_rules_apply() {
     assert_eq!(of("a/pom.xml"), Rules::Ecosystem);
     assert_eq!(of("a/build.gradle.kts"), Rules::Gradle);
     assert_eq!(of("settings.gradle"), Rules::Gradle);
-    assert_eq!(of("deps.unknown"), Rules::Gradle);
+    assert_eq!(of("gradle/deps.gradle"), Rules::Gradle);
+    assert_eq!(of("deps.unknown"), Rules::Either);
     assert_eq!(Rules::of(Ecosystem::Npm, "package.json"), Rules::Ecosystem);
 }
 
-/// What is said of a minimum in a Gradle build holds for every version that
-/// Gradle ranks at or above it.
-#[test]
-fn an_answer_about_a_gradle_minimum_holds_for_all_it_allows() {
-    let mut all: Vec<String> = Vec::new();
-    for core in ["1", "1.0", "1.0.0", "1.1", "1.1.0", "2.0.0"] {
-        for end in [
-            "",
-            "-alpha",
-            "-rc",
-            "-SNAPSHOT",
-            ".Final",
-            "-sp",
-            ".SP1",
-            "-jre",
-            "-1",
-        ] {
-            all.push(format!("{core}{end}"));
+/// `count` versions of up to seven numbers with words between and after them.
+fn odd_versions(count: usize) -> Vec<String> {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut pick = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state >> 33).unwrap() % n
+    };
+    let words = [
+        "alpha", "beta", "M1", "rc", "RC2", "SNAPSHOT", "Final", "GA", "sp", "SP1", "jre", "dev",
+        "x", "redhat-1", "1", "0",
+    ];
+    let mut out = Vec::new();
+    while out.len() < count {
+        let mut v = (1 + pick(2)).to_string();
+        for _ in 0..pick(7) {
+            v.push(if pick(5) == 0 { '-' } else { '.' });
+            v.push_str(["0", "0", "1", "2", "10"][pick(5)]);
+        }
+        for _ in 0..pick(3) {
+            v.push_str(["-", "-", ".", "", "_"][pick(5)]);
+            v.push_str(words[pick(words.len())]);
+        }
+        if !out.contains(&v) {
+            out.push(v);
         }
     }
-    let read = |s| Version::read(Scheme::Gradle, s).unwrap();
-    let mut certain = 0;
+    out
+}
+
+/// What is said of a minimum in a Gradle build holds for every version that
+/// Gradle takes over it, whatever its form.
+#[test]
+fn an_answer_about_a_gradle_minimum_holds_for_all_it_allows() {
+    let mut all = odd_versions(130);
+    for v in [
+        "1.2.1",
+        "1.2.1.0.M1",
+        "2.1-1",
+        "2.1-1.0-rc",
+        "2.1.0-alpha",
+        "1-3",
+        "1.2-4",
+    ] {
+        all.push(v.to_string());
+    }
+    let read = |s: &String| Version::read(Scheme::Gradle, s).unwrap();
+    let less = Some(std::cmp::Ordering::Less);
+    let parsed: Vec<Version> = all.iter().map(read).collect();
+    // For each minimum, what may win over it and what a range from it takes.
+    let allowed: Vec<Vec<(bool, bool)>> = parsed
+        .iter()
+        .map(|l| {
+            let of = |v: &Version| (v.wins_over(l) != less, v.order(l) != less);
+            parsed.iter().map(of).collect()
+        })
+        .collect();
+    let (mut certain, mut maybe) = (0, 0);
     for end in &all {
         for range in [
             format!("(,{end}]"),
             format!("(,{end})"),
             format!("[{end},)"),
+            format!("({end},)"),
         ] {
             let a = asked(&range);
-            for least in &all {
-                let Some(place) = a.at_least(Rules::Gradle, least) else {
+            let places: Vec<Option<bool>> =
+                (all.iter().map(|v| a.version(Rules::Ecosystem, v))).collect();
+            for (least, allowed) in all.iter().zip(&allowed) {
+                let minimum = a.constraint(Rules::Gradle, least);
+                let from = a.constraint(Rules::Gradle, &format!("[{least},99)"));
+                if minimum.is_none() {
+                    // What a range allows is more than what a minimum does.
+                    assert_eq!(from, None, "{range} [{least},99)");
+                    maybe += 1;
                     continue;
-                };
+                }
                 certain += 1;
-                for v in &all {
-                    if read(v) >= read(least) {
-                        let got = a.version(Rules::Ecosystem, v);
-                        // A `-1` or a label of another kind is a version that
-                        // nobody named: only the known ones are looked at.
-                        let known = !v.ends_with("-1") && !v.ends_with("-jre");
-                        assert!(got != Some(!place) || !known, "{range} >={least} {v}");
+                for ((v, got), (wins, taken)) in all.iter().zip(&places).zip(allowed) {
+                    if *wins {
+                        assert_ne!(*got, minimum.map(|p| !p), "{range} >={least} {v}");
+                    }
+                    if from.is_some() && *taken {
+                        assert_ne!(*got, from.map(|p| !p), "{range} [{least},99) {v}");
                     }
                 }
             }
         }
     }
-    assert!(certain > 1000, "{certain}");
+    // Near a third: half of all pairs are the other way round.
+    assert!(certain * 5 > maybe * 2, "{certain} {maybe}");
+}
+
+/// The number of parts has no part in it.
+#[test]
+fn a_gradle_minimum_may_lose_to_a_prerelease_of_more_numbers() {
+    let g = Rules::Gradle;
+    let mut v = "1".to_string();
+    for _ in 0..40 {
+        v.push_str(".1");
+        let next = format!("{v}.1");
+        assert_eq!(asked(&format!("(,{v})")).constraint(g, &v), None, "{v}");
+        assert_eq!(asked(&format!("[{v},)")).constraint(g, &v), None, "{v}");
+        let below = asked(&format!("(,{v}]"));
+        assert_eq!(below.constraint(g, &next), Some(false), "{next}");
+        let above = asked(&format!("[{v},)"));
+        assert_eq!(above.constraint(g, &next), Some(true), "{next}");
+    }
+    for (range, least, want) in [
+        ("(,1.2.1)", "1.2.1", None),
+        ("(,2.1]", "2.1-1", None),
+        ("(,2.1-1)", "2.1-1", None),
+        ("(,2.0]", "2.1-1", Some(false)),
+        ("(,1.2.3)", "1.2.5", Some(false)),
+        ("[1.2.3,)", "1.2.5", Some(true)),
+        ("[1.2.3,2)", "1.2.5", None),
+        ("(,1.2.3)", "1.2-4", None),
+        ("(,1.0)", "0.9", None),
+        // One rule of Maven has `1.1-10` above `1.1.3`.
+        ("(,1.1-10.0-M1)", "1.1.3", None),
+        // Of a range Gradle takes `1-7`, and of two versions never.
+        ("(,1.2.3)", "[1.2.5,2)", None),
+        ("(,0.9]", "[1.2.5,2)", Some(false)),
+        // One number of a range counts, and all of a version in brackets.
+        ("(,1.2]", "[1.3.1,2)", None),
+        ("[1.2,)", "[1.3.1,2)", None),
+        ("(,1.2]", "[1.3.1]", Some(false)),
+        ("[1.2,)", "[1.3.1]", Some(true)),
+        ("(,1.3.1]", "[1.3.1]", None),
+        ("(,0.9]", "[1.2,2),[3,4)", None),
+        // One part of a union may have all of them, and only all parts none.
+        ("(,1.0],[2.0,)", "3.0", Some(true)),
+        ("(,1.0],[2.0,)", "1.5", None),
+        ("[0.5,0.9],[2.0,3.0]", "1.5", None),
+        ("[0.5,0.9],[1.0,1.2]", "1.5", Some(false)),
+        ("(,1.2.3)", "]1.2.5,2)", None),
+        ("(,0.9]", "]1.2.5,2)", Some(false)),
+        ("[0.9,)", "]1.2.5,2)", Some(true)),
+    ] {
+        assert_eq!(asked(range).constraint(g, least), want, "{range} {least}");
+    }
+}
+
+/// Which of two requested versions Gradle 8.14.3 resolves to.
+#[test]
+fn gradle_compares_the_bases_of_two_versions_first() {
+    let winner = |a: &str, b: &str| {
+        let read = |s| Version::read(Scheme::Gradle, s).unwrap();
+        read(a).wins_over(&read(b))
+    };
+    for (high, low) in [
+        ("1.2.1.0.M1", "1.2.1"),
+        ("2.1-1.0-rc", "2.1-1"),
+        ("2.1.0-alpha", "2.1-1"),
+        ("1.2.1", "1-3"),
+        ("1.2.3", "1.2-4"),
+        ("1.5", "1.5-rc"),
+        ("1.5.0-rc", "1.5"),
+        ("1.5-rc", "1.2.1"),
+    ] {
+        assert_eq!(
+            winner(high, low),
+            Some(std::cmp::Ordering::Greater),
+            "{high} {low}"
+        );
+        assert_eq!(
+            winner(low, high),
+            Some(std::cmp::Ordering::Less),
+            "{high} {low}"
+        );
+    }
+    // Of a release and a snapshot of its numbers, the release.
+    let less = Some(std::cmp::Ordering::Less);
+    assert_eq!(winner("1.5-1-SNAPSHOT", "1.5"), less);
+    assert_eq!(winner("1.5", "1.5-1-SNAPSHOT").map(|o| o.reverse()), less);
+    assert_eq!(winner("1.5", "1.5-1-snapshot"), less);
+    // Equal but for their text: the one that comes first.
+    assert_eq!(winner("1.5", "1.05"), None);
+    assert_eq!(winner("1.5-1", "1.5_1"), None);
+    assert_eq!(winner("1.5-1", "1.05"), None);
+    // The status of the module decides, and nothing here knows it.
+    assert_eq!(winner("1.5-1SNAPSHOT", "1.5-alpha"), None);
+    assert_eq!(winner("1.5-xSNAPSHOT", "1.5-1"), less);
+    // A snapshot of Maven that is the highest stays, and of two snapshots
+    // the higher one.
+    let greater = Some(std::cmp::Ordering::Greater);
+    assert_eq!(winner("1.5-SNAPSHOT", "1.5-alpha"), greater);
+    assert_eq!(winner("1.5-1SNAPSHOT", "1.5-SNAPSHOT"), greater);
+    // One build of a snapshot is a snapshot.
+    assert_eq!(winner("1.5-20240101.123456-7", "1.5"), less);
+    assert_eq!(winner("1.5-20240101.123456-7", "1.5-SNAPSHOT"), greater);
+    assert_eq!(winner("1.5-20240101.123456-7", "1.5-rc"), greater);
+    assert_eq!(winner("1.5-2024010.123456-7", "1.5"), greater);
+    assert_eq!(winner("1.5-20240101.12345-7", "1.5"), greater);
+    assert_eq!(winner("1.5-20240101.123456-x", "1.5"), greater);
+    // `3-` has the parts of `3` and is no release.
+    assert_eq!(winner("3-6-SNAPSHOT", "3-"), greater);
+    assert_eq!(winner("3-6-SNAPSHOT", "3"), less);
+    assert_eq!(winner("3-", "3"), None);
+    // `1.` and `1` are two bases with the same parts.
+    assert_eq!(winner("1.", "1-SNAPSHOT"), None);
+}
+
+/// A declared version in a Gradle build is a minimum: a higher one that is
+/// published satisfies it.
+#[test]
+fn compat_of_a_gradle_version_is_that_of_a_minimum() {
+    let of = |declared: &str, published| {
+        compat(
+            Ecosystem::Maven,
+            Rules::Gradle,
+            Some(declared),
+            None,
+            Some(published),
+        )
+        .0
+    };
+    use Compat::{Outside, Satisfies, Unknown};
+    for (declared, published, want) in [
+        ("1.5", "1.6", Satisfies),
+        ("1.5", "1.5", Satisfies),
+        ("1.5", "1.4", Outside),
+        ("1.5", "1.5.1-rc", Satisfies),
+        // Gradle takes it, and Maven has it below.
+        ("1.5", "1.5.0-rc", Unknown),
+        ("2.1-1", "2.1.0-alpha", Unknown),
+        // The two rules of Maven differ on it.
+        ("1.2.3", "1.2-4", Unknown),
+        // Between a release and a snapshot of its numbers Gradle keeps the
+        // release, also where the snapshot is the higher one.
+        ("1.5", "1.5-1-SNAPSHOT", Outside),
+        ("1.5", "1.5-1.SNAPSHOT", Outside),
+        ("1.5", "1.5-1", Satisfies),
+        ("1.5", "1.6-SNAPSHOT", Satisfies),
+        ("1.5-1", "1.5-2-SNAPSHOT", Satisfies),
+        ("1.5-1-snapshot", "1.5-1-snapshot-1-SNAPSHOT", Satisfies),
+        // Gradle takes the release, and Maven has it below.
+        ("1.5-20240101.123456-7", "1.5", Unknown),
+        ("1.5", "1.5-20240101.123456-7", Outside),
+        ("3-", "3-6-SNAPSHOT", Satisfies),
+        // All of it is the base of this one: it is a snapshot of nothing.
+        ("1.5.SNAPSHOT", "1.5.SNAPSHOT", Satisfies),
+        ("1.5-1-xSNAPSHOT", "1.5-1-0", Unknown),
+        // Neither is above the other: Gradle keeps the one it meets first.
+        ("1.5", "1.05", Unknown),
+        ("1.5-1", "1.5_1", Unknown),
+        ("1.5!!", "1.5", Satisfies),
+        ("1.5!!", "1.6", Outside),
+        ("strictly=1.5", "1.6", Outside),
+        ("strictly=1.5;prefer=1.4", "1.5", Satisfies),
+        // A strict range takes the preferred version, and one outside of the
+        // range is not looked at.
+        ("strictly=[1.0,2.0);prefer=1.5", "1.6", Outside),
+        ("strictly=[1.0,2.0);prefer=1.5", "1.4", Outside),
+        ("strictly=[1.0,2.0);prefer=1.5", "1.5", Satisfies),
+        ("strictly=[1.0,2.0);prefer=1.5", "2.1", Outside),
+        ("[1.0,2.0)!!;prefer=1.5", "1.6", Outside),
+        ("strictly=[1.0,2.0);prefer=2.5", "1.6", Satisfies),
+        ("strictly=[1.0,2.0);prefer=2.5", "2.5", Outside),
+        ("strictly=[1.0,2.0);prefer=?", "1.6", Unknown),
+        // Beside anything else what is preferred changes nothing.
+        ("require=[1.0,2.0);prefer=1.5", "1.6", Satisfies),
+        ("require=1.4;prefer=1.6", "1.5", Satisfies),
+        ("require=1.4;prefer=1.6", "1.3", Outside),
+        ("strictly=[1.0,2.0)", "2.1", Outside),
+        ("force=1.5", "1.6", Outside),
+        ("force=1.5", "1.5", Satisfies),
+        ("[1.0,2.0)", "1.6", Satisfies),
+        ("[1.0,2.0)", "2.1", Outside),
+        // An open upper end leaves out all that starts with its text.
+        ("[1.0,2.0)", "2.0-SNAPSHOT", Outside),
+        ("[1.0,2.0)", "2.0-rc-1", Outside),
+        ("[1.0,2.0]", "2.0-SNAPSHOT", Satisfies),
+        ("[1.0,2.0)", "1.9-SNAPSHOT", Satisfies),
+        ("(,2.0)", "2.0-SNAPSHOT", Outside),
+        ("strictly=[1.0,2.0)", "2.0-SNAPSHOT", Outside),
+        ("[1.0,2.0)!!", "2.0-SNAPSHOT", Outside),
+        // One version in brackets is a minimum, and strict only by `strictly`.
+        ("[1.5]", "1.6", Satisfies),
+        ("[1.5,1.5]", "1.6", Satisfies),
+        ("[1.5]", "1.4", Outside),
+        ("[1.5]", "1.5", Satisfies),
+        ("strictly=[1.5]", "1.6", Outside),
+        // A blank may come before the version and not after it.
+        ("[ 1.5]", "1.6", Satisfies),
+        ("[1.5 ]", "1.5", Unknown),
+        ("[1.5 ]", "1.4", Unknown),
+        ("[1.5 , 1.7 ]", "1.6", Satisfies),
+        ("[1 .5,1.7]", "1.6", Unknown),
+        // Another bracket at an end leaves nothing in between.
+        ("]1.5,1.5]", "1.6", Unknown),
+        ("[1.5,1.5[", "1.6", Unknown),
+        ("[1.5,1.5)", "1.6", Unknown),
+        ("(1.5,1.5]", "1.6", Unknown),
+        // Gradle has no unions, and no such ends.
+        ("[1.0,2.0),[3.0,4.0)", "2.5", Unknown),
+        ("[1.0,2.0),[3.0,4.0)", "1.5", Unknown),
+        ("[,1.5]", "1.6", Unknown),
+        ("[1.5,]", "1.4", Unknown),
+        // A strict version is that text.
+        ("strictly=2.1", "2.01", Outside),
+        ("strictly=2.1", "2.1.0", Outside),
+        ("2.1!!", "2.01", Outside),
+        ("force=2.1", "2.01", Outside),
+        ("strictly=2.1", "${v}", Unknown),
+        // `!!` counts at the end of a notation, and else is a part of the text.
+        ("2.1!!", "2.1", Satisfies),
+        ("strictly=2.1!!", "2.1", Unknown),
+        ("force=2.1!!", "2.1", Unknown),
+        ("require=2.1!!", "2.2", Unknown),
+        // Where a condition decides, each way it can go has to agree.
+        ("1.4 | strictly=1.5", "1.6", Unknown),
+        ("1.4 | strictly=1.5", "1.5", Satisfies),
+        ("1.4 | strictly=1.5", "1.3", Outside),
+        ("1.4 | strictly=?", "1.6", Unknown),
+        ("strictly=2.+", "2.1", Unknown),
+        // What is rejected is never taken.
+        ("require=1.5;reject=1.6", "1.6", Outside),
+        ("require=1.5;reject=1.6", "1.7", Satisfies),
+        ("require=1.5;reject=1.6", "1.4", Outside),
+        ("require=1.5;reject=1.6,1.7", "1.7", Outside),
+        ("require=1.5;reject=1.6,1.7", "1.8", Satisfies),
+        ("strictly=[1,2);reject=1.6", "1.6", Outside),
+        ("strictly=[1,2);reject=1.6", "1.7", Satisfies),
+        ("strictly=1.5;reject=1.5", "1.5", Outside),
+        ("require=1.5;reject=+", "1.6", Outside),
+        ("require=1.5;reject=?", "1.6", Unknown),
+        ("require=1.5;reject=1.+", "1.6", Unknown),
+        ("require=1.5;reject=[1.6,)", "1.6", Unknown),
+        ("require=1.5;reject=latest.release", "1.6", Unknown),
+        ("require=1.5;reject=?", "1.4", Outside),
+        // The same to Gradle's order, and another text.
+        ("require=1.5;reject=1.6", "1.06", Unknown),
+        // Preferred alone it gives way to any version.
+        ("prefer=1.5", "1.6", Satisfies),
+        ("prefer=1.5", "1.4", Satisfies),
+        ("prefer=?", "1.4", Unknown),
+        ("prefer=1.5;reject=1.6", "1.6", Outside),
+        ("strictly=?", "1.6", Unknown),
+        ("reject=?", "1.6", Unknown),
+        ("1.+", "1.6", Unknown),
+    ] {
+        assert_eq!(of(declared, published), want, "{declared} {published}");
+    }
+}
+
+/// Where Maven takes what Gradle refuses, or the other way round, a file that
+/// does not say which of them reads it settles nothing.
+#[test]
+fn compat_is_unknown_where_the_tool_decides_and_is_not_known() {
+    use Compat::{Outside, Satisfies, Unknown};
+    for (declared, published, maven, gradle, either) in [
+        ("[1.0,2.0)", "2.0-SNAPSHOT", Satisfies, Outside, Unknown),
+        ("[1.0,2.0)", "2.1", Outside, Outside, Outside),
+        ("(1.0,2.0)", "2.0-SNAPSHOT", Satisfies, Outside, Unknown),
+        ("(1.0,2.0)", "1.7", Satisfies, Satisfies, Satisfies),
+        ("[1.0,2.0)", "1.7", Satisfies, Satisfies, Satisfies),
+        ("[1.5]", "1.6", Outside, Satisfies, Unknown),
+        ("[1.5]", "1.5", Satisfies, Satisfies, Satisfies),
+        ("[1.5]", "1.4", Outside, Outside, Outside),
+        ("[1.0,2.0),[3.0,4.0)", "1.5", Satisfies, Unknown, Unknown),
+        ("1.5", "1.5-1-SNAPSHOT", Outside, Outside, Unknown),
+        ("1.5", "1.6", Outside, Satisfies, Satisfies),
+    ] {
+        for (rules, want) in [
+            (Rules::Ecosystem, maven),
+            (Rules::Gradle, gradle),
+            (Rules::Either, either),
+        ] {
+            let got = compat(
+                Ecosystem::Maven,
+                rules,
+                Some(declared),
+                None,
+                Some(published),
+            );
+            assert_eq!(got.0, want, "{rules:?} {declared} {published}");
+        }
+    }
+    // A lock names one version, and its text is that version.
+    let locked = |rules| compat(Ecosystem::Maven, rules, None, Some("2.1"), Some("2.01")).0;
+    assert_eq!(locked(Rules::Ecosystem), Satisfies);
+    assert_eq!(locked(Rules::Gradle), Unknown);
+}
+
+#[test]
+fn what_gradle_refuses_beside_its_order() {
+    let refuses = |raw, published| Takes::read(raw).unwrap().refuses(published);
+    for (raw, published, want) in [
+        ("[1.0,2.0)", "2.0-SNAPSHOT", true),
+        ("[1.0,2.0)", " 2.0-SNAPSHOT ", true),
+        ("[1.0,2.0]", "2.0-SNAPSHOT", false),
+        // An end that is no version is not compared by its text either.
+        ("[1.0,2.0+)", "2.0+1", false),
+        ("2.1!!", " 2.1 ", false),
+        ("2.1!!", "2.01", true),
+        ("2.+!!", "2.1", false),
+        ("1.5.SNAPSHOT", "1.5.SNAPSHOT", false),
+        ("1.5", "1.5-1-SNAPSHOT", true),
+        ("1.5", "x", false),
+    ] {
+        assert_eq!(refuses(raw, published), want, "{raw} {published}");
+    }
+    for raw in [
+        "]1.5,1.5]",
+        "[1.5,1.5[",
+        "[1.5,1.5)",
+        "(1.5,1.5]",
+        "(1.5,1.5)",
+    ] {
+        assert_eq!(one_version(raw), None, "{raw}");
+    }
+    assert_eq!(one_version("[1.5,1.5]"), Some("1.5"));
+}
+
+/// A lock decides alone: what is declared beside it does not count.
+#[test]
+fn a_lock_is_compared_without_the_declaration() {
+    let of = |declared, locked, published| {
+        let g = Rules::Gradle;
+        let (declared, locked) = (Some(declared), Some(locked));
+        compat(Ecosystem::Maven, g, declared, locked, Some(published)).0
+    };
+    assert_eq!(of("1.5!!", "1.6", "1.6"), Compat::Satisfies);
+    // The two orders differ on these, whatever the strict version is.
+    assert_eq!(of("1.0!!", "1.0.0.SP1", "1.0.0"), Compat::Unknown);
+    assert_eq!(of("1.4 | strictly=1.5", "1.6", "1.6"), Compat::Satisfies);
+    // Blanks are no part of a locked version.
+    assert_eq!(of("1.0", " 2.1 ", "2.1"), Compat::Satisfies);
+    assert_eq!(of("1.0", "2.1", " 2.1 "), Compat::Satisfies);
+}
+
+fn together(all: &[&str], maybe: &[&str]) -> Together {
+    let texts = |t: &[&str]| t.iter().map(|s| (*s).to_string()).collect();
+    Together {
+        all: texts(all),
+        maybe: texts(maybe),
+    }
+}
+
+/// As Gradle 8.14.3 resolves the published version beside the others.
+#[test]
+fn compat_with_all_that_a_build_says_of_a_package() {
+    use Compat::{Outside, Satisfies, Unknown};
+    let of = |ways: &[Together], published| compat_together(ways, Some(published)).0;
+    for (all, maybe, published, want) in [
+        (&["1.4", "strictly=1.5"][..], &[][..], "1.6", Outside),
+        (&["1.4", "strictly=1.5"], &[], "1.5", Satisfies),
+        (&["1.4", "1.5!!"], &[], "1.6", Outside),
+        (&["1.4", "1.7"], &[], "1.6", Outside),
+        (&["1.4", "require=1.4;reject=1.6"], &[], "1.6", Outside),
+        (&["1.4", "require=1.4;reject=1.6"], &[], "1.7", Satisfies),
+        (&["1.4", "require=1.4;reject=?"], &[], "1.6", Unknown),
+        (&["1.4", "require=1.4;reject=?"], &[], "1.3", Outside),
+        (&["1.4"], &["require=1.4;reject=1.6"], "1.6", Unknown),
+        (&["1.4"], &["require=1.4;reject=1.6"], "1.7", Satisfies),
+        (&["1.7", "require=1.4;reject=1.6"], &[], "1.6", Outside),
+        (&["1.4"], &["1.7"], "1.6", Unknown),
+        (&["1.4"], &["1.5"], "1.6", Satisfies),
+        (&["1.7"], &["1.4"], "1.6", Outside),
+        // A range that is not strict gives way to a higher version.
+        (&["1.4", "[1.0,2.0)"], &[], "2.5", Unknown),
+        (&["1.4", "[1.0,2.0)"], &[], "0.9", Outside),
+        (&["1.4", "strictly=[1.0,2.0)"], &[], "2.5", Outside),
+        (&["[1.0,2.0)"], &[], "2.5", Outside),
+        // What is forced replaces all else.
+        (&["1.7", "force=1.5"], &[], "1.6", Outside),
+        (&["1.7", "force=1.6"], &[], "1.6", Satisfies),
+        (&["1.7!!", "force=1.6"], &[], "1.6", Satisfies),
+        (&["1.7!!", "force=1.6"], &[], "1.7", Outside),
+        // Of two that are forced the last one counts, which is not known here.
+        (&["force=1.5", "force=1.6"], &[], "1.6", Unknown),
+        (&["force=1.5", "force=1.6"], &[], "1.7", Outside),
+        (&["1.4", "force=1.6"], &["force=1.6"], "1.6", Satisfies),
+        (&["1.4", "force=1.6"], &["force=1.7"], "1.6", Unknown),
+        (&["1.4", "force=1.6"], &["force=1.7"], "1.5", Outside),
+        (&["1.4", "force=1.6"], &["force=?"], "1.5", Unknown),
+        (&["1.4", "force=1.6 | force=1.7"], &[], "1.6", Unknown),
+        (&["1.4", "force=1.6 | force=1.7"], &[], "1.5", Outside),
+        (&["1.4"], &["force=1.6"], "1.6", Satisfies),
+        (&["1.4"], &["force=1.6"], "1.5", Unknown),
+        (&["1.4"], &["force=1.6"], "1.3", Outside),
+        // Each way that a variable can go.
+        (&["1.4 | 1.7"], &[], "1.6", Unknown),
+        (&["1.4 | 1.7", "1.5"], &[], "1.6", Unknown),
+        (&["1.4 | 1.7", "1.5"], &[], "1.7", Satisfies),
+        (&["1.4 | 1.7", "1.5"], &[], "1.4", Outside),
+        (&["1.5"], &["1.4 | 1.7"], "1.6", Unknown),
+        (&["1.5"], &["1.4 | 1.7"], "1.7", Satisfies),
+        // Beside a strict range the module takes the version it names itself.
+        (&["1.4", "strictly=[1.0,2.0)"], &[], "1.6", Outside),
+        (&["1.4", "strictly=[1.0,2.0)"], &[], "1.4", Satisfies),
+        // One below the range leaves the newest version of the range.
+        (&["1.3", "strictly=[1.4,2.0)"], &[], "1.6", Satisfies),
+        (&["1.3", "strictly=[1.4,2.0)"], &[], "1.3", Outside),
+        (&["1.3", "1.5", "strictly=[1.4,2.0)"], &[], "1.6", Outside),
+        (&["strictly=[1.4,2.0)"], &["1.3"], "1.6", Satisfies),
+        (&["1.4", "[1.0,2.0)!!"], &[], "1.6", Outside),
+        (&["1.4", "1.6", "strictly=[1.0,2.0)"], &[], "1.6", Satisfies),
+        (&["1.4", "strictly=[1.0,2.0)"], &["1.6"], "1.6", Unknown),
+        (&["1.4", "strictly=[1.0,2.0)"], &["1.6"], "1.7", Outside),
+        (&["1.4"], &["strictly=[1.0,2.0)"], "1.6", Unknown),
+        (&["1.4"], &["strictly=[1.0,2.0)"], "1.4", Satisfies),
+        (
+            &["strictly=1.6", "strictly=[1.0,2.0)"],
+            &[],
+            "1.6",
+            Satisfies,
+        ),
+        (
+            &["strictly=[1.0,1.8)", "strictly=[1.0,2.0)"],
+            &[],
+            "1.6",
+            Satisfies,
+        ),
+        (&["strictly=[1.0,2.0)"], &["1.5"], "1.6", Unknown),
+        (
+            &["strictly=[1.0,2.0);prefer=1.6", "strictly=[1.0,1.8)"],
+            &[],
+            "1.7",
+            Unknown,
+        ),
+        (
+            &["1.4", "strictly=[1.0,2.0);prefer=1.6"],
+            &[],
+            "1.4",
+            Satisfies,
+        ),
+        (
+            &["1.4", "strictly=[1.0,2.0);prefer=1.6"],
+            &[],
+            "1.6",
+            Outside,
+        ),
+        // What is only preferred counts for nothing beside the rest.
+        (&["1.4", "prefer=1.7"], &[], "1.6", Satisfies),
+        (&["1.4"], &["prefer=1.7"], "1.6", Satisfies),
+        (&["prefer=1.5", "prefer=1.7"], &[], "1.6", Satisfies),
+        (&["1.4", "require=1.5;prefer=1.7"], &[], "1.6", Satisfies),
+        (&["1.4", "require=1.5!!"], &[], "1.6", Unknown),
+        (&["1.4", "force=1.6"], &[], "1.6", Satisfies),
+        (&["1.7"], &["force=?"], "1.6", Unknown),
+        (&["1.7"], &["force=1.6"], "1.6", Unknown),
+        (&[], &["1.4"], "1.6", Satisfies),
+        (&[], &["1.7"], "1.6", Unknown),
+    ] {
+        assert_eq!(
+            of(&[together(all, maybe)], published),
+            want,
+            "{all:?} {maybe:?} {published}"
+        );
+    }
+    let (low, high, none) = (
+        together(&["1.4"], &[]),
+        together(&["1.7"], &[]),
+        together(&[], &[]),
+    );
+    assert_eq!(of(&[low.clone(), high.clone()], "1.8"), Satisfies);
+    assert_eq!(of(&[low.clone(), high.clone()], "1.6"), Unknown);
+    assert_eq!(of(&[low.clone(), high.clone()], "1.3"), Outside);
+    // A classpath without a version takes any.
+    assert_eq!(of(&[none.clone(), low], "1.6"), Satisfies);
+    assert_eq!(of(&[none, high], "1.6"), Unknown);
+    assert_eq!(of(&[Together::unknown()], "1.6"), Unknown);
+    assert_eq!(compat_together(&[], Some("1.6")).0, Unknown);
+    assert_eq!(compat_together(&[], None), (Unknown, None));
+}
+
+/// Gradle has an empty part below any number, and takes `2.0` over `2..5`.
+#[test]
+fn an_empty_part_ends_the_numbers_of_a_gradle_minimum() {
+    let g = Rules::Gradle;
+    for (range, least, want) in [
+        ("(,2.0.4]", "2..5", None),
+        ("[2.0.4,)", "2..5", None),
+        ("[2.0.4,)", "2.0.5", Some(true)),
+        ("[1.9,)", "2..5", Some(true)),
+        ("(,1.9]", "2..5", Some(false)),
+        ("(,2.0.4]", "[2..5]", None),
+        ("(,2..5]", "2.0.6", Some(false)),
+        ("[2..5,)", "2.0.6", Some(true)),
+        ("(5-SNAPSHOT,)", "5..4.2", None),
+        ("(5-SNAPSHOT,)", "5.-4", None),
+    ] {
+        assert_eq!(asked(range).constraint(g, least), want, "{range} {least}");
+    }
+    assert_eq!(asked("[2..5,3)").version(g, "2.0.1"), None);
+    assert_eq!(asked("[2..5,3)").version(g, "2.1"), Some(true));
 }
 
 #[test]
@@ -731,14 +1277,14 @@ fn compat_of_a_gradle_module_needs_both_orders() {
         assert!(note.contains("Maven and Gradle order it"), "{note}");
     }
     for published in ["1.0.0", "1.1.0", "0.9", "1.1.0-SNAPSHOT"] {
-        for stated in [Some("1.0.0"), Some("[1.0,2.0)"), None] {
+        for (stated, locked) in [
+            (Some("[1.0,2.0)"), None),
+            (None, None),
+            (None, Some("1.0.0")),
+        ] {
             assert_eq!(
-                of(g, stated, None, published),
-                of(own, stated, None, published)
-            );
-            assert_eq!(
-                of(g, None, Some("1.0.0"), published),
-                of(own, None, Some("1.0.0"), published)
+                of(g, stated, locked, published),
+                of(own, stated, locked, published)
             );
         }
     }

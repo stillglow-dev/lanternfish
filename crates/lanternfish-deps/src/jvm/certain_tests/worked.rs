@@ -91,13 +91,15 @@ fn a_variable_of_the_script_has_the_value_of_its_project() {
 /// property is not in it.
 #[test]
 fn a_variable_does_not_see_what_comes_after_it() {
-    for (def, not) in [
-        ("def v = va\next.va = '5'", "5"),
-        ("def v = version\nversion = '5'", "5"),
-    ] {
-        let of = root(&format!("{def}\nproject(':a') {{ {API} }}"));
-        assert_ne!(of.as_deref(), Some(not), "{def}");
-    }
+    let of = root(&format!(
+        "def v = va\next.va = '5'\nproject(':a') {{ {API} }}"
+    ));
+    assert_ne!(of.as_deref(), Some("5"));
+    // Not so with the version, where Gradle has `unspecified`.
+    let of = root(&format!(
+        "def v = version\nversion = '5'\nproject(':a') {{ {API} }}"
+    ));
+    assert_eq!(of.as_deref(), Some("5"));
     let of = "version = '4'\ndef v = version\nproject(':a') { version = '6'; dependencies { api \"org.ex:left:$v\" } }";
     assert_ne!(root(of).as_deref(), Some("6"));
 }
@@ -119,13 +121,12 @@ fn a_variable_in_a_block_has_the_value_of_the_project_of_the_block() {
     // The outer variable is that of the root in the inner block too.
     let two = format!("def w = va\nsubprojects {{ def v = w\n{API} }}");
     assert_eq!(row_a(&two).as_deref(), Some("1"));
-    // One for each project of the outer block: nothing says which one the
-    // inner block has.
+    // The last one that is set, which is that of the projects before it too.
     for root in [
         format!("def v\nsubprojects {{ v = va }}\nsubprojects {{ {API} }}"),
         format!("def v\nproject(':b') {{ v = va }}\nsubprojects {{ {API} }}"),
     ] {
-        assert_eq!(row_a(&root), None, "{root}");
+        assert_eq!(row_a(&root).as_deref(), Some("2"), "{root}");
     }
     // Only `:b` has this one.
     let inner = format!("subprojects {{ def v = va\nproject(':b') {{ {API} }} }}");
@@ -164,7 +165,7 @@ fn a_function_can_run_its_block_as_another_project() {
     );
     // The first and the last one are not read.
     for (form, want) in [
-        ("childProjects.a.with { X }", None),
+        ("childProjects.a.with { X }", Some("2")),
         (
             "subprojects.findAll { it.name == 'a' }.each { p -> p.with { X } }",
             Some("2"),
@@ -174,7 +175,7 @@ fn a_function_can_run_its_block_as_another_project() {
             Some("2"),
         ),
         ("[project(':a')].each { q -> q.with { X } }", Some("2")),
-        ("def q = project(':a')\nq.with { X }", None),
+        ("def q = project(':a')\nq.with { X }", Some("2")),
     ] {
         let of = root(&form.replace('X', API_VA));
         assert_eq!(of.as_deref(), want, "{form}");
@@ -468,10 +469,7 @@ fn a_block_that_configures_one_project_has_its_values() {
     // the property file.
     let gives = |of: &str| root(&format!("configure({of}) {{ ext.va = '4' }}\n{API_VA}"));
     assert_eq!(gives("rootProject"), None);
-    assert_eq!(
-        gives("project(':a')"),
-        root(&format!("project(':a') {{ ext.va = '4' }}\n{API_VA}"))
-    );
+    assert_eq!(gives("project(':a')").as_deref(), Some("1"));
     let files =
         kts("configure(listOf(rootProject)) { dependencies { \"api\"(\"org.ex:left:$va\") } }\n");
     assert_eq!(both(&files, "build.gradle.kts"), None);

@@ -1112,7 +1112,9 @@ impl Scanner<'_> {
             true => {
                 let inside = |g: &&Gate| {
                     step(1);
-                    from.is_none_or(|f| g.from > f) && g.from <= i && i < g.to
+                    // What holds up to the end is asked there anyway.
+                    let goes_on = g.to >= end;
+                    from.is_none_or(|f| g.from > f) && g.from <= i && i < g.to && !goes_on
                 };
                 let all = self.gates.iter().filter(inside);
                 let all = all.filter_map(|g| self.f.conds.get(g.cond).cloned());
@@ -1124,7 +1126,17 @@ impl Scanner<'_> {
             Cond::All(all) if all.is_empty() => Cond::Known(false),
             c => c.not(),
         };
-        self.gate(i + 1, end, cond);
+        // What it returns is run before.
+        let word_line = v.toks.get(i).map(|t| t.line);
+        let value = v
+            .toks
+            .get(i + 1)
+            .filter(|t| word == "return" && !t.is_p('@'));
+        let from = match value.is_some_and(|t| Some(t.line) == word_line) {
+            true => logical_end(v.toks, v.m, i + 1, false),
+            false => i + 1,
+        };
+        self.gate(from, end, cond);
     }
 
     /// Note whether the block at `i`, which is `b` in `blocks`, runs, and what
@@ -1186,7 +1198,20 @@ impl Scanner<'_> {
             "named" | "register" | "registering" if self.on_tasks(i) => {
                 return self.gate(i + 1, end, Cond::Open);
             }
-            w if shares && late.contains(&w) => return self.gate(i + 1, end, Cond::Open),
+            w if shares && late.contains(&w) => {
+                // So what decided on the block in the loop was for another value.
+                let of = blocks.iter().rfind(|b| b.name == "for").map_or(0, |b| b.at);
+                let inside = self.gates.iter().filter(|g| g.from > of && i < g.to);
+                let open = self.f.conds.len();
+                let conds: Vec<(usize, usize)> = inside.map(|g| (g.cond, open)).collect();
+                self.f.conds.push(Cond::Open);
+                self.turned.push(Turned {
+                    from: i + 1,
+                    to: end,
+                    conds,
+                });
+                return self.gate(i + 1, end, Cond::Open);
+            }
             "for" if self.breaks(i, end) => return self.gate(i + 1, end, Cond::Open),
             "withPlugin" | "withId" | "withType" => {
                 if let Some(cond) = self.waits(i, blocks) {
