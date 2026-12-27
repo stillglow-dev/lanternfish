@@ -23,6 +23,7 @@ use std::ops::ControlFlow;
 
 use tree_sitter::{Node, ParseOptions, Parser, QueryCursor, QueryCursorOptions, StreamingIterator};
 
+use crate::imports::{self, ImportStatus, ImportTable};
 use crate::lang::Grammar;
 use crate::limits::{NavLimits, prescan};
 use crate::queries::{DefQuery, Spec, def_query, language, spec};
@@ -35,6 +36,9 @@ pub struct Extracted {
     pub record: NavRecord,
     /// Parse progress callbacks seen (0 if the parse never ran).
     pub parse_callbacks: u64,
+    /// The file's imports ([`crate::imports`]). Not part of the record,
+    /// and so not stored or sent by the worker yet.
+    pub imports: ImportTable,
 }
 
 thread_local! {
@@ -52,6 +56,7 @@ pub fn extract(grammar: Grammar, content: &[u8], limits: &NavLimits) -> Extracte
                 prescan(grammar, content, limits).unwrap_or(Status::GrammarUnavailable),
             ),
             parse_callbacks: 0,
+            imports: ImportTable::unknown(ImportStatus::Unreadable),
         },
     }
 }
@@ -68,6 +73,7 @@ pub fn extract_with_query(
         return Extracted {
             record: NavRecord::failed(status),
             parse_callbacks: 0,
+            imports: ImportTable::unknown(ImportStatus::Unreadable),
         };
     }
     PARSER.with(|p| extract_with(&mut p.borrow_mut(), grammar, dq, content, limits))
@@ -83,6 +89,7 @@ fn extract_with(
     let failed = |status, parse_callbacks| Extracted {
         record: NavRecord::failed(status),
         parse_callbacks,
+        imports: ImportTable::unknown(ImportStatus::Unreadable),
     };
     if parser.set_language(&language(grammar)).is_err() {
         return failed(Status::GrammarUnavailable, 0);
@@ -129,15 +136,18 @@ fn extract_with(
     let Some(defs) = run_query(dq, root, content, limits, &errors) else {
         return failed(Status::NodeBudget, callbacks);
     };
+    let has_errors = has_errors || !errors.is_empty();
+    let imports = imports::collect(grammar, root, content, has_errors);
     Extracted {
         record: NavRecord {
             status: Status::Ok,
-            has_errors: has_errors || !errors.is_empty(),
+            has_errors,
             defs,
             noncode,
             errors,
         },
         parse_callbacks: callbacks,
+        imports,
     }
 }
 
