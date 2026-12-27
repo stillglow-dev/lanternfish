@@ -597,7 +597,7 @@ impl Reader<'_> {
                 out.of.push((turn, is(pred)));
             }
             let mut asked: Vec<usize> = out.of[before.0..].iter().map(|(turn, _)| *turn).collect();
-            if let Some((place, pred)) = self.asked(toks, Some(&own).filter(|_| sure)) {
+            if let Some((place, pred)) = self.asked(toks, sure.then_some(&own)) {
                 match &place.spread {
                     // It is asked for nothing that tells it from others.
                     None if !names_one(&pred) => match sure && self.asks_the_name(toks) {

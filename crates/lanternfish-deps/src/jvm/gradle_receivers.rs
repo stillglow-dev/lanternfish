@@ -1613,8 +1613,8 @@ impl<'t> Reader<'t> {
                     .is_some_and(|t| t.is_id("name") || t.is_id("path"))
             };
             let first = t.kind == Kind::Ident && !(k > 0 && is(k - 1, '.'));
-            if let Some((end, place, has)) = Some(k)
-                .filter(|_| first)
+            if let Some((end, place, has)) = first
+                .then_some(k)
                 .and_then(|k| self.asked_to_have(toks, k, own))
             {
                 match &whose {
