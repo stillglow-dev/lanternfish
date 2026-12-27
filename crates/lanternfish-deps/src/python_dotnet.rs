@@ -1452,6 +1452,9 @@ const MAX_PLACE: usize = 300;
 /// [`SOURCES_PER_BYTE`] times the bytes of its pyproject.toml files.
 const MIN_SOURCES_ROOM: usize = 1 << 20;
 const SOURCES_PER_BYTE: usize = 4;
+/// Most requirements that the entries of the table of Poetry make of those of
+/// `[project]`, beside [`MAX_SOURCES`] for each.
+const MIN_ENRICHED: usize = 1 << 12;
 /// Most extras of one build requirement that are looked for in a lockfile, and
 /// most bytes of one.
 const MAX_EXTRAS: usize = 16;
@@ -3188,8 +3191,8 @@ fn poetry_groups(poetry: &toml_lite::Value) -> impl Iterator<Item = (String, &to
 /// Mark the requirements in the tables of Poetry that its version 2 does not
 /// install: where the same group has a list in `[project]` or
 /// `[dependency-groups]` (`listed`), that list names the packages, and the
-/// table only says more of them, so that it asks for none itself. With `mixed`, `[project]` leaves its
-/// requirements or its extras to the table.
+/// table only says more of them, so that it asks for none itself. With `mixed`,
+/// `[project]` leaves its requirements or its extras to the table.
 fn not_in_project(listed: &[RawDep], mixed: bool, deps: &mut [RawDep]) {
     // With each name, whether every requirement for it has a marker.
     let mut names: HashMap<&str, HashMap<String, bool>> = HashMap::new();
@@ -3254,6 +3257,8 @@ fn take_poetry_places(
         }
     }
     let mut unsaid: Option<u32> = None;
+    // How many requirements may come of these together.
+    let mut most = deps.len() * MAX_SOURCES + MIN_ENRICHED;
     for d in std::mem::take(deps) {
         let of = d.group.as_ref().and_then(|g| places.get(g));
         let s = of.and_then(|of| of.get(&norm_py(&d.name)));
@@ -3262,9 +3267,15 @@ fn take_poetry_places(
             deps.push(d);
             continue;
         };
+        let fits = items.len() < most;
+        // With too many it is not said which entry of the table counts.
+        let by = if fits { d.by } else { AskedBy::Older };
+        let d = RawDep { by, ..d };
         if s.places.is_empty() || settled {
             // What is asked for is narrowed all the same.
-            let each = d.left_out.is_none().then(|| enriched(&d, items));
+            let narrowed = fits && d.left_out.is_none();
+            most -= if narrowed { items.len() } else { 0 };
+            let each = narrowed.then(|| enriched(&d, items));
             deps.push(RawDep { each, ..d });
             continue;
         }
@@ -3274,7 +3285,10 @@ fn take_poetry_places(
         if !d.take_places(s, &str::to_string, room, deps) || s.more {
             unsaid.get_or_insert(line);
         }
-        stand_for(&mut deps[from..], enriched(&d, items));
+        if fits {
+            most -= items.len();
+            stand_for(&mut deps[from..], enriched(&d, items));
+        }
     }
     if let Some(line) = unsaid {
         out.info(
@@ -3290,6 +3304,7 @@ fn take_poetry_places(
 /// of both are met. The last one is `d` itself, which stands where it has a marker
 /// that none of them has anything in common with.
 fn enriched(d: &RawDep, items: &[toml_lite::Value]) -> Vec<RawDep> {
+    step(items.len());
     let with = |v: &toml_lite::Value| {
         let text = |k: &str| v.get(k).and_then(|x| x.as_str());
         let on = text("platform").map(|p| format!("sys_platform == '{p}'"));
@@ -3312,7 +3327,7 @@ fn enriched(d: &RawDep, items: &[toml_lite::Value]) -> Vec<RawDep> {
             limits: Some((both, text("python").map(str::to_string))),
             ..d.clone()
         }
-        .or_at(UvPlace::of(v).as_ref())
+        .or_at(UvPlace::of(v).filter(|_| d.url.is_none()).as_ref())
     };
     let own = d.marker.is_some().then(|| d.clone());
     items.iter().map(with).chain(own).collect()
@@ -4526,14 +4541,15 @@ fn poetry_packages(
             place: p.get("source").and_then(|s| {
                 let text = |k: &str| s.get(k).and_then(|x| x.as_str());
                 let at = text("url").unwrap_or(UNKNOWN_SOURCE);
+                // As long as [`UvPlace::of`] keeps one.
                 let place = match text("type") {
                     Some("legacy") => return None,
-                    Some("git") => UvPlace::Url(at_revision(at, None)),
-                    Some("url") => UvPlace::Url(at.into()),
-                    _ => UvPlace::Path(match text("subdirectory") {
+                    Some("git") => UvPlace::Url(short_place(at_revision(at, None))),
+                    Some("url") => UvPlace::Url(short_place(at.into())),
+                    _ => UvPlace::Path(short_place(match text("subdirectory") {
                         Some(sub) => format!("{at}/{sub}"),
                         None => at.into(),
-                    }),
+                    })),
                 };
                 place_of(dir, "", &place)
             }),
@@ -4665,7 +4681,8 @@ fn poetry_needs(
         let bound = v.as_str().or_else(|| text("version"));
         let when = conditions.add(text("markers"), text("python"));
         let of_extras = conditions.extras_of(when).iter();
-        let of_extras: Vec<String> = of_extras.map(|e| norm_py(e)).collect();
+        let mut of_extras: Vec<String> = of_extras.map(|e| norm_py(e)).collect();
+        of_extras.sort_unstable();
         Need {
             name: norm_py(name),
             version: None,
@@ -4746,8 +4763,9 @@ fn extras_with(a: &Asked, extras: &[(String, Vec<String>)]) -> Option<Vec<String
 }
 
 /// What the project, its extras and its groups ask for, and the other members
-/// of its workspace; with `older` also what only an older Poetry reads. An entry of a `uv.lock` for the project itself says it with
-/// the version; what that does not have is asked for by the manifests alone.
+/// of its workspace; with `older` also what only an older Poetry reads. An entry
+/// of a `uv.lock` for the project itself says it with the version; what that does
+/// not have is asked for by the manifests alone.
 fn lock_starts<'p>(
     pkgs: &[LockPkg],
     entries: &'p [Entry],
@@ -14412,6 +14430,38 @@ python-versions = "^3.10"
         assert_eq!(rows, ["a 1.0 compile", "left 1.0; not installed dev"]);
         let rows = rows_of_poetry("a = {version = \"*\", extras = [\"fast\"]}\n", &all, "");
         assert_eq!(rows, ["a 1.0 compile", "left 1.0 runtime"]);
+    }
+
+    /// A list of the project and a list in the table of Poetry, both for one package:
+    /// the work grows with the file. Past a limit it is not said which entry counts.
+    #[test]
+    fn many_requirements_with_many_entries_take_few_steps() {
+        let of = |n: usize, entry: &dyn Fn(usize) -> String| {
+            let needs: Vec<String> = (0..n).map(|i| format!("\"left<{}\"", i + 2)).collect();
+            let list: Vec<String> = (0..n).map(entry).collect();
+            let py = format!(
+                "[project]\nname = \"app\"\ndependencies = [{}]\n[tool.poetry.dependencies]\nleft = [{}]\n",
+                needs.join(", "),
+                list.join(", ")
+            );
+            let lock = "[[package]]\nname = \"left\"\nversion = \"1.0\"\ngroups = [\"main\"]\n[metadata]\nlock-version = \"2.1\"\n";
+            let files = [file("pyproject.toml", &py), file("poetry.lock", lock)];
+            let mut rows = Vec::new();
+            let steps = crate::work::steps_of(|| rows = locked_rows(&run(&files)));
+            (steps, rows)
+        };
+        let bound = |i: usize| format!("{{version = \"*\", python = \">=3.{i}\"}}");
+        let place = |i: usize| format!("{{path = \"l{}\", python = \">=3.{i}\"}}", i % 4);
+        for entry in [&bound as &dyn Fn(usize) -> String, &place] {
+            assert_eq!(of(20, entry).1, ["left 1.0 compile"]);
+            let (few, many) = (of(500, entry), of(2000, entry));
+            assert!(many.0 < few.0 * 6, "{} {}", few.0, many.0);
+            assert!(
+                !many.1.contains(&"left 1.0 compile".to_string()),
+                "{:?}",
+                many.1
+            );
+        }
     }
 
     /// Poetry 1 counts an optional package with the marker of an extra for the

@@ -15,7 +15,7 @@
 //! reads it too. So each rule has environments of its own, and what is certain
 //! is there with every rule ([`Envs::told_in`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::model::Ecosystem;
@@ -186,10 +186,11 @@ impl Conditions {
         }
         let all = Condition::All(both);
         self.sizes.push((size(&all), names_extra(&all)));
-        let mut names = Vec::new();
+        let mut names = BTreeSet::new();
         extras_in(&all, &mut names);
         if !names.is_empty() {
-            self.named.insert(self.all.len(), names);
+            let names = names.into_iter().map(str::to_string);
+            self.named.insert(self.all.len(), names.collect());
         }
         self.all.push(all);
         self.known.insert(key, self.all.len() - 1);
@@ -1105,11 +1106,13 @@ fn names_extra(c: &Condition) -> bool {
     }
 }
 
-/// The extras that it names with `==`, each once.
-fn extras_in(c: &Condition, all: &mut Vec<String>) {
+/// The extras that it names with `==`.
+fn extras_in<'c>(c: &'c Condition, all: &mut BTreeSet<&'c str>) {
     match c {
         Condition::All(of) | Condition::Any(of) => of.iter().for_each(|c| extras_in(c, all)),
-        Condition::Extra(true, name) if !all.contains(name) => all.push(name.clone()),
+        Condition::Extra(true, name) => {
+            all.insert(name);
+        }
         _ => {}
     }
 }

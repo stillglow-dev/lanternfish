@@ -314,9 +314,11 @@ use crate::version::{Scheme, Version};
 /// beside it; places are compared as Poetry compares them; and what only a Poetry
 /// installs that chooses among several versions again has a row. 76 was taken beside
 /// it.
+/// 79: with more entries in the table of Poetry than are looked at for a list of
+/// `[project]`, it is not certain which of them counts.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
-pub const RESOLVER_VERSION: &str = "78";
+pub const RESOLVER_VERSION: &str = "79";
 
 /// The note on the fact of a Maven plugin. An import brings the
 /// `<dependencyManagement>` of a BOM only, so no BOM, here or not, has a say in
