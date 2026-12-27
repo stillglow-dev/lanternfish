@@ -71,6 +71,33 @@ fn specs() -> Vec<RepoSpec> {
                     "import lib.codec.Reader;\n\nclass A { void f() { Reader.NewDecoder(); } }\n",
                 ),
                 f("rs/lib.rs", "fn main() { NewDecoder(); }\n"),
+                // Review cases: each of these files does load the module
+                // asked for, in its language's own terms.
+                f(
+                    "r/wild.java",
+                    "import lib.codec.*;\n\nclass W { void f() { rvSym(); } }\n",
+                ),
+                f(
+                    "r/nested.java",
+                    "import lib.codec.Reader.Inner;\n\nclass N { void f() { rvSym(); } }\n",
+                ),
+                f(
+                    "r/stat.java",
+                    "import static lib.codec.Reader.make;\n\nclass S { void f() { rvSym(); } }\n",
+                ),
+                f(
+                    "r/other.java",
+                    "import lib.codecs.Reader;\n\nclass O { void f() { rvSym(); } }\n",
+                ),
+                f("r/deep.py", "from lib.codec.fast import x\n\nrvSym()\n"),
+                f("r/star.py", "from lib import *\n\nrvSym()\n"),
+                f("r/rel.py", "from . import codec\n\nrvSym()\n"),
+                f("r/abs.py", "import libx.codec\n\nrvSym()\n"),
+                f("r/sub.js", "import m from \"lodash/map\";\nrvSym();\n"),
+                f("r/node.js", "import fs from \"node:fs\";\nrvSym();\n"),
+                f("r/rel.js", "import c from \"./codec.js\";\nrvSym();\n"),
+                f("r/reexp.js", "export * from \"lodash\";\nrvSym();\n"),
+                f("r/none.js", "import x from \"lodashx\";\nrvSym();\n"),
                 f("docs/notes.md", "Call NewDecoder first.\n"),
             ],
         )],
@@ -321,4 +348,78 @@ fn a_cursor_is_bound_to_from_and_the_filter() {
         let v = call(other.clone());
         assert!(v.get("err").is_some(), "{other}: {v}");
     }
+}
+
+#[test]
+fn a_file_that_loads_the_module_in_its_languages_terms_is_never_not_imported() {
+    let of = |from: &str, path: &str| {
+        let v = call(json!({"symbol": "rvSym", "from": from, "path": path}));
+        let l = labels(&v);
+        assert_eq!(l.len(), 1, "{from} {path}: {v}");
+        l[0].1.clone()
+    };
+    for (from, path, want) in [
+        // Java: a wildcard import of the package brings the class; an
+        // import of something inside the package or class names it.
+        ("lib.codec.Reader", "r/wild.java", "imported"),
+        ("lib.codec", "r/wild.java", "imported"),
+        ("lib.codec", "r/nested.java", "imported"),
+        ("lib.codec.Reader", "r/nested.java", "imported"),
+        ("lib.codec", "r/stat.java", "imported"),
+        ("lib.codec.Reader", "r/stat.java", "imported"),
+        ("lib.codec", "r/other.java", "not_imported"),
+        ("lib.cod", "r/wild.java", "not_imported"),
+        // Python: a from-import of a submodule loads its parents; a star
+        // import may bring a submodule.
+        ("lib.codec", "r/deep.py", "imported"),
+        ("lib", "r/deep.py", "imported"),
+        ("lib.codec", "r/star.py", "imported"),
+        ("lib.codec", "r/abs.py", "not_imported"),
+        // A relative import names a module this file cannot spell out:
+        // a miss is not known to be one.
+        ("lib.codec", "r/rel.py", "unknown"),
+        ("lodash", "r/rel.js", "unknown"),
+        ("./codec.js", "r/rel.js", "imported"),
+        // JavaScript: a subpath of a package, the node: prefix, a
+        // re-export.
+        ("lodash", "r/sub.js", "imported"),
+        ("lodash/map", "r/sub.js", "imported"),
+        ("fs", "r/node.js", "imported"),
+        ("node:fs", "r/node.js", "imported"),
+        ("lodash", "r/reexp.js", "imported"),
+        ("lodash", "r/none.js", "not_imported"),
+        ("lod", "r/sub.js", "not_imported"),
+    ] {
+        assert_eq!(of(from, path), want, "from {from} in {path}");
+    }
+}
+
+#[test]
+fn a_filtered_answer_pages_to_its_end() {
+    let a = json!({"symbol": "NewDecoder", "from": "example.com/lib/codec",
+                   "imports": ["imported", "unknown"], "limit": 3});
+    let mut seen = Vec::new();
+    let mut args = a.clone();
+    for _ in 0..10 {
+        let v = call(args.clone());
+        let r = &v["ok"]["results"];
+        for row in r["results"].as_array().unwrap() {
+            seen.push((
+                row["path"].as_str().unwrap().to_string(),
+                row["line"].as_u64().unwrap(),
+                row["col_start"].as_u64().unwrap(),
+            ));
+        }
+        match r["cursor"].as_str() {
+            Some(c) => {
+                args = a.clone();
+                args["cursor"] = json!(c);
+            }
+            None => break,
+        }
+    }
+    let n = seen.len();
+    seen.sort();
+    seen.dedup();
+    assert_eq!((n, seen.len()), (8, 8), "{seen:?}");
 }

@@ -236,13 +236,13 @@ pub const MAX_FROM_BYTES: usize = 256;
 pub enum ImportLabel {
     /// An import statement of the file names the module.
     Imported,
-    /// Every import of the file was read and none names it. A file of the
-    /// module itself needs no import, and a relative or aliased spelling
-    /// is another string.
+    /// Every import of the file was read and none loads it. A file of the
+    /// module itself needs no import.
     NotImported,
     /// The file's imports are not all known: not parsed or parsed with
-    /// errors, a language without import extraction, a dynamic `require(`
-    /// or `import(`, or too many imports.
+    /// errors, a language without import extraction, a dynamic load
+    /// (`require`, `import(`, `__import__`), too many imports, or a
+    /// relative import that may be the module under another spelling.
     Unknown,
 }
 
@@ -264,35 +264,79 @@ impl ImportLabel {
     }
 }
 
-/// Whether an import of `module` (and `member`, when the statement names
-/// one) loads the module `from`, in `grammar`'s own terms:
+/// Whether `inner` is `outer` followed by `sep` and more: inside it, on a
+/// whole component.
+fn inside(inner: &[u8], outer: &[u8], sep: u8) -> bool {
+    inner.len() > outer.len() && inner.starts_with(outer) && inner[outer.len()] == sep
+}
+
+/// Whether an import of `module` (with `member`, when the statement names
+/// one, or `wildcard`, when it brings every name) loads the module
+/// `from`, in `grammar`'s own terms. Every rule errs toward `true`: a
+/// wrong `imported` costs a reader one row, a wrong "not imported" hides
+/// a use.
 ///
-/// - the module as written is `from`;
-/// - Java and Python: `module.member` is `from` (`import a.b.C;` imports
-///   the class `a.b.C`; `from a import b` loads `a.b` when it is a
-///   module);
-/// - Python, no member: `module` is inside `from` (`import a.b.c` loads
-///   `a.b`), on a whole dotted component.
-fn loads(grammar: Grammar, module: &[u8], member: Option<&[u8]>, from: &[u8]) -> bool {
+/// - Everywhere: the module as written is `from`.
+/// - Java and Python, on whole dotted components:
+///   - `module.member` is `from` (`import a.b.C;` imports the class
+///     `a.b.C`; `from a import b` loads `a.b` when it is a module);
+///   - `module` is inside `from` (`import a.b.c` and
+///     `from a.b.c import d` load `a.b`; `import a.b.C.Inner;` and
+///     `import static a.b.C.m;` name the package `a.b`);
+///   - a wildcard import of `module`, with `from` inside it
+///     (`import a.b.*;` brings `a.b.C`; `from a import *` may bring
+///     `a.b`).
+/// - JavaScript and TypeScript: `module` is a path inside the package
+///   `from` (`lodash/map` for `lodash`), and a `node:` prefix is the same
+///   module without it.
+/// - Go: nothing more. An import path names one package.
+fn loads(
+    grammar: Grammar,
+    module: &[u8],
+    member: Option<&[u8]>,
+    wildcard: bool,
+    from: &[u8],
+) -> bool {
     if module == from {
         return true;
     }
-    let dotted = matches!(grammar, Grammar::Java | Grammar::Python);
-    match member {
-        Some(m) if dotted => {
-            from.len() == module.len() + 1 + m.len()
-                && from.starts_with(module)
-                && from[module.len()] == b'.'
-                && from.ends_with(m)
+    match grammar {
+        Grammar::Java | Grammar::Python => {
+            inside(module, from, b'.')
+                || (wildcard && inside(from, module, b'.'))
+                || member.is_some_and(|m| {
+                    from.len() == module.len() + 1 + m.len()
+                        && inside(from, module, b'.')
+                        && from.ends_with(m)
+                })
         }
-        None if grammar == Grammar::Python => {
-            module.len() > from.len() && module.starts_with(from) && module[from.len()] == b'.'
+        Grammar::JavaScript | Grammar::TypeScript | Grammar::Tsx => {
+            let module = module.strip_prefix(b"node:").unwrap_or(module);
+            let from = from.strip_prefix(b"node:").unwrap_or(from);
+            module == from || inside(module, from, b'/')
+        }
+        _ => false,
+    }
+}
+
+/// Whether a module is written relative to the importing file (Python
+/// `.`, `..pkg`; JavaScript `./a`, `../a`, `/a`). What it names depends
+/// on where the file is, which the table does not hold.
+fn relative(grammar: Grammar, module: &[u8]) -> bool {
+    match grammar {
+        Grammar::Python => module.starts_with(b"."),
+        Grammar::JavaScript | Grammar::TypeScript | Grammar::Tsx => {
+            module.starts_with(b".") || module.starts_with(b"/")
         }
         _ => false,
     }
 }
 
 /// The label of a file with nav source `src` and content `content`.
+///
+/// `not_imported` is said only of a file whose every import was read,
+/// none of which loads `from` and none of which is relative: a relative
+/// import may be the same module under another spelling.
 fn import_label(
     src: &Source,
     grammar: Option<Grammar>,
@@ -303,20 +347,33 @@ fn import_label(
         return ImportLabel::Unknown;
     };
     let t = &rec.imports;
-    let listed = matches!(t.status, ImportStatus::Complete | ImportStatus::Dynamic);
-    let hit = listed
-        && t.items.iter().any(|i| {
-            loads(
-                grammar,
-                i.module.of(content),
-                i.member.map(|m| m.of(content)),
-                from,
-            )
-        });
-    match (hit, t.status) {
-        (true, _) => ImportLabel::Imported,
-        (false, ImportStatus::Complete) => ImportLabel::NotImported,
-        (false, _) => ImportLabel::Unknown,
+    if !matches!(t.status, ImportStatus::Complete | ImportStatus::Dynamic) {
+        return ImportLabel::Unknown;
+    }
+    let mut unsure = t.status != ImportStatus::Complete;
+    for i in &t.items {
+        // A range outside this content: the record is not this file's.
+        let Some(module) = i.module.get(content) else {
+            return ImportLabel::Unknown;
+        };
+        let member = match i.member {
+            Some(m) => match m.get(content) {
+                Some(m) => Some(m),
+                None => return ImportLabel::Unknown,
+            },
+            None => None,
+        };
+        let wildcard = matches!(i.local, lanternfish_nav::Local::Wildcard);
+        if loads(grammar, module, member, wildcard, from) {
+            return ImportLabel::Imported;
+        }
+        // Relative and not the same spelling: it may still be `from`.
+        unsure |= relative(grammar, module);
+    }
+    if unsure {
+        ImportLabel::Unknown
+    } else {
+        ImportLabel::NotImported
     }
 }
 
@@ -1962,7 +2019,7 @@ pub fn definitions() -> Vec<Value> {
                   "items": {"type": "string", "enum": ["definition", "code", "comment", "string", "unparsed"]},
                   "description": "keep only these roles; counts still cover every row"},
         "from": {"type": "string", "minLength": 1, "maxLength": MAX_FROM_BYTES,
-                 "description": "a module exactly as an import statement writes it (encoding/json, java.util, lodash, a.b for Python): each row then says whether its file imports it (imported, not_imported, or unknown when the file's imports are not all readable). Nothing is resolved: a file inside the module itself, or one that spells it differently (a relative path), is not_imported"},
+                 "description": "a module exactly as an import statement writes it (encoding/json, java.util, lodash, a.b for Python): each row then says whether its file imports it (imported, not_imported, or unknown when the file's imports are not all readable or one is relative). A package also matches its subpaths and submodules. Nothing is resolved: a file inside the module itself needs no import and is not_imported"},
         "imports": {"type": "array", "minItems": 1,
                     "items": {"type": "string", "enum": ["imported", "not_imported", "unknown"]},
                     "description": "with from: keep only rows with these labels; counts still cover every row. Keep unknown unless you mean to miss files whose imports could not be read"},
