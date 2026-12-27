@@ -825,3 +825,30 @@ fn who_sees_a_default_branch_that_cannot_be_read_is_told_with_each_candidate() {
         }
     }
 }
+
+/// A graph that has lost a table of the fork ranking is not answered from as one
+/// without forks: every answer that would read the table is an error, for a
+/// caller of some refs and for one who sees all. A graph of an older layout is
+/// refused when it is opened, so here the table goes away under an open graph.
+#[test]
+fn a_graph_without_a_table_of_the_ranking_is_not_answered_from() {
+    let b = build(Variant::Base);
+    for table in ["fork_ref", "fork_repo"] {
+        let conn = graph(&b.manifest, false);
+        conn.execute_batch(&format!("DROP TABLE {table};")).unwrap();
+        for vis in [caller(), Visible::All] {
+            let told = answers(&conn, &vis);
+            assert!(
+                told[0].1.starts_with("ERR ") && told[0].1.contains(table),
+                "without {table}: {:?}",
+                told[0]
+            );
+            for (what, a) in &told {
+                assert!(
+                    a.starts_with("ERR ") || !a.contains("\"candidates\""),
+                    "without {table}, {what}: {a}"
+                );
+            }
+        }
+    }
+}

@@ -612,7 +612,7 @@ pub mod published_why {
     pub const NOT_PUBLISHED: &str = "not_published";
     /// A transitive pin (lockfile entry): no published artifact declares it.
     pub const LOCKFILE_PIN: &str = "lockfile_pin";
-    /// No rule for this ecosystem or build tool yet, or a v2 graph.
+    /// No rule for this ecosystem or build tool yet.
     pub const NOT_COMPUTED: &str = "not_computed";
     /// Gradle `compileOnly`: in neither `apiElements` nor `runtimeElements`
     /// (agent-tools §5.1).

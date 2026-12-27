@@ -407,7 +407,7 @@ fn edge_exposure(
     let Some(r) = rows.first() else {
         return Ok((None, None));
     };
-    let v = query::masked_published(conn, r.id, &r.scope, &r.published, vis)?;
+    let v = query::masked_published(conn, r.id, &r.published, vis)?;
     let (e, _) = super::exposure::exposure(&r.ecosystem, &r.scope, v.as_ref());
     Ok((v.map(|p| p.form), Some(e.to_string())))
 }

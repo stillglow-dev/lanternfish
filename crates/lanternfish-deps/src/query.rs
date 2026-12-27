@@ -130,7 +130,7 @@ pub(crate) struct DepRow {
     pub(crate) compat_note: Option<String>,
     pub(crate) path: String,
     pub(crate) line: Option<u32>,
-    /// Stored `published_{form,how,why}` (NULL on a v2 graph).
+    /// Stored `published_{form,how,why}`.
     pub(crate) published: StoredPublished,
 }
 
@@ -145,21 +145,9 @@ const DEP_FROM: &str =
 /// Stored `published_{form,how,why}` of one row.
 pub(crate) type StoredPublished = (Option<String>, Option<String>, Option<String>);
 
-/// The `published_{form,how,why}` columns, or NULLs on a v2 graph.
-fn published_cols(conn: &Connection, alias: &str) -> Result<String> {
-    Ok(if crate::store::has_published_form(conn)? {
-        format!("{alias}.published_form, {alias}.published_how, {alias}.published_why")
-    } else {
-        "NULL, NULL, NULL".to_string()
-    })
-}
-
-/// Scopes whose rows carry a published form (`Scope::publishable`).
-fn publishable_scope(scope: &str) -> bool {
-    matches!(
-        scope,
-        "compile" | "runtime" | "provided" | "optional" | "peer" | "import"
-    )
+/// The `published_{form,how,why}` columns.
+fn published_cols(alias: &str) -> String {
+    format!("{alias}.published_form, {alias}.published_how, {alias}.published_why")
 }
 
 /// A published-form verdict as the caller sees it.
@@ -186,23 +174,14 @@ pub fn form_rank(form: &str) -> u8 {
 /// The stored verdict of dependency row `dep_id`, masked for `vis` (§7.4):
 /// for any caller but [`Visible::All`], a verdict with a basis (it rests
 /// on a POM of another snapshot) is reported exactly as a parent outside
-/// the corpus is (`unchecked` / `external_parent`). On a v2 graph every publishable row is `unchecked`
-/// / `not_computed`.
+/// the corpus is (`unchecked` / `external_parent`).
 pub(crate) fn masked_published(
     conn: &Connection,
     dep_id: i64,
-    scope: &str,
     stored: &StoredPublished,
     vis: &Visible,
 ) -> Result<Option<PubVerdict>> {
     use crate::model::published_why as why;
-    if !crate::store::has_published_form(conn)? {
-        return Ok(publishable_scope(scope).then(|| PubVerdict {
-            form: "unchecked".into(),
-            how: None,
-            why: Some(why::NOT_COMPUTED.into()),
-        }));
-    }
     let Some(form) = &stored.0 else {
         return Ok(None);
     };
@@ -226,9 +205,7 @@ pub(crate) fn masked_published(
             }));
         }
     }
-    if stored.2.as_deref() == Some(why::PACKAGE_METADATA_UNKNOWN)
-        && crate::store::has_nuget_dev(conn)?
-    {
+    if stored.2.as_deref() == Some(why::PACKAGE_METADATA_UNKNOWN) {
         if let Some(v) = settle_dev(conn, dep_id, vis)? {
             return Ok(Some(v));
         }
@@ -361,7 +338,7 @@ pub(crate) fn dep_rows(
     where_sql: &str,
     p: &[&dyn rusqlite::ToSql],
 ) -> Result<Vec<DepRow>> {
-    let cols = published_cols(conn, "d")?;
+    let cols = published_cols("d");
     let sql = format!("{DEP_SELECT}, {cols} {DEP_FROM} WHERE {where_sql} ORDER BY d.id");
     let mut st = conn.prepare(&sql)?;
     let rows = st.query_map(p, dep_row)?;
@@ -422,9 +399,8 @@ impl ForkView {
 /// [`ForkClusters::detect`] over only the pinned refs `vis` admits, so a
 /// ref the caller cannot see never moves the upstream, `is_fork` or a
 /// cluster. [`Visible::All`] reads the stored clusters, which are the same
-/// computation over every ref. A graph without the per-ref inputs
-/// ([`crate::store::has_fork_refs`]) gives a scoped caller no clusters at
-/// all: no candidate is a fork and candidates rank by confidence and id.
+/// computation over every ref. Every graph that is opened has the per-ref
+/// inputs; one that has lost them gives an error, never an answer without forks.
 pub(crate) fn fork_view(conn: &Connection, vis: &Visible) -> Result<ForkView> {
     if matches!(vis, Visible::All) {
         let mut st = conn
@@ -434,27 +410,17 @@ pub(crate) fn fork_view(conn: &Connection, vis: &Visible) -> Result<ForkView> {
             let (c, repo) = r?;
             clusters.entry(c).or_default().push(repo);
         }
-        let mut unread = HashSet::new();
-        let mut root_unread = false;
-        if crate::store::has_fork_refs(conn)? {
-            let of = "SELECT DISTINCT repo_id FROM fork_ref WHERE tag_unread";
-            let mut st = conn.prepare_cached(of)?;
-            let rows = st.query_map([], |r| r.get(0))?;
-            unread = rows.collect::<rusqlite::Result<_>>()?;
-            let any = "SELECT EXISTS (SELECT 1 FROM fork_repo WHERE root_unread)";
-            root_unread = conn.query_row(any, [], |r| r.get(0))?;
-        }
+        let of = "SELECT DISTINCT repo_id FROM fork_ref WHERE tag_unread";
+        let mut st = conn.prepare_cached(of)?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        let unread = rows.collect::<rusqlite::Result<_>>()?;
+        let any = "SELECT EXISTS (SELECT 1 FROM fork_repo WHERE root_unread)";
+        let root_unread = conn.query_row(any, [], |r| r.get(0))?;
         return Ok(ForkView {
             clusters: ForkClusters::from_clusters(clusters.into_values().collect()),
             unread,
             root_unread,
         });
-    }
-    if !crate::store::has_fork_refs(conn)? {
-        // TODO(R44): this is silent: a scoped caller on a graph built
-        // before R44 is not told that fork ranking is off. Disclose it
-        // (an envelope note) or refuse such graphs for scoped callers.
-        return Ok(ForkView::default());
     }
     let mut metas: BTreeMap<String, crate::RepoMeta> = BTreeMap::new();
     let mut st = conn.prepare_cached(
@@ -651,15 +617,12 @@ impl<'a> Targets<'a> {
         if let Some(of) = self.by_url.borrow().get(repo) {
             return Ok(of.clone());
         }
-        let mut of: Vec<String> = Vec::new();
-        if crate::store::has_same_url(self.conn)? {
-            let mut st = self.conn.prepare_cached(
-                "SELECT o.repo_id FROM repo_same_url r JOIN repo_same_url o ON o.url = r.url
-                  WHERE r.repo_id = ?1 ORDER BY o.repo_id",
-            )?;
-            let rows = st.query_map(params![repo], |r| r.get(0))?;
-            of = rows.collect::<rusqlite::Result<_>>()?;
-        }
+        let mut st = self.conn.prepare_cached(
+            "SELECT o.repo_id FROM repo_same_url r JOIN repo_same_url o ON o.url = r.url
+              WHERE r.repo_id = ?1 ORDER BY o.repo_id",
+        )?;
+        let rows = st.query_map(params![repo], |r| r.get(0))?;
+        let mut of: Vec<String> = rows.collect::<rusqlite::Result<_>>()?;
         if of.is_empty() {
             of.push(repo.to_string());
         }
@@ -694,18 +657,14 @@ impl<'a> Targets<'a> {
         if let Some(p) = self.publishers.borrow().get(&key) {
             return Ok(p.clone());
         }
-        // A graph without the refs of each repo knows no default branch.
-        let default = match crate::store::has_fork_refs(self.conn)? {
-            true => "(SELECT f.default_branch FROM fork_repo f WHERE f.repo_id = s.repo_id)",
-            false => "NULL",
-        };
-        let mut st = self.conn.prepare_cached(&format!(
-            "SELECT s.repo_id, s.ref_name, {default}, p.module_id, m.manifest_path, p.version,
-                    p.confidence, p.path, p.line
+        let mut st = self.conn.prepare_cached(
+            "SELECT s.repo_id, s.ref_name,
+                    (SELECT f.default_branch FROM fork_repo f WHERE f.repo_id = s.repo_id),
+                    p.module_id, m.manifest_path, p.version, p.confidence, p.path, p.line
                FROM publication p JOIN module m ON m.id = p.module_id
                JOIN snapshot s ON s.id = p.snapshot_id
-              WHERE p.ecosystem = ?1 AND p.name = ?2 AND p.indexed = 1 ORDER BY p.id"
-        ))?;
+              WHERE p.ecosystem = ?1 AND p.name = ?2 AND p.indexed = 1 ORDER BY p.id",
+        )?;
         let mut all = Vec::new();
         let mut rows = st.query(params![ecosystem, name])?;
         while let Some(r) = rows.next()? {
@@ -1087,7 +1046,7 @@ pub(crate) fn fold(conn: &Connection, rows: &[DepRow], vis: &Visible) -> Result<
         let mut verdicts = Vec::new();
         for pins in [false, true] {
             for r in g.iter().filter(|r| (r.source == "locked") == pins) {
-                if let Some(v) = masked_published(conn, r.id, &r.scope, &r.published, vis)? {
+                if let Some(v) = masked_published(conn, r.id, &r.published, vis)? {
                     verdicts.push((v, r.scope.as_str()));
                 }
             }
@@ -1516,11 +1475,10 @@ pub fn snapshot_refs(conn: &Connection) -> Result<HashMap<(String, String), Stri
 /// branches has the names of the other refs too). A repo of which it has only
 /// other refs is one that is not there, also for who sees it elsewhere.
 pub(crate) fn in_graph(conn: &Connection, repo: &str, vis: &Visible) -> Result<bool> {
-    let mut of = "SELECT ref_name FROM snapshot WHERE repo_id = ?1".to_string();
-    if crate::store::has_fork_refs(conn)? {
-        of += " UNION ALL SELECT ref_name FROM fork_ref WHERE repo_id = ?1";
-    }
-    let mut st = conn.prepare_cached(&of)?;
+    let mut st = conn.prepare_cached(
+        "SELECT ref_name FROM snapshot WHERE repo_id = ?1
+          UNION ALL SELECT ref_name FROM fork_ref WHERE repo_id = ?1",
+    )?;
     let mut rows = st.query(params![repo])?;
     while let Some(r) = rows.next()? {
         if vis.sees_ref(repo, r.get_ref(0)?.as_str()?) {
@@ -2289,7 +2247,7 @@ pub fn impact(
     // overflow-free.
     let max_depth = max_depth.min(MAX_IMPACT_DEPTH);
     let scope_names: Vec<String> = scopes.iter().map(crate::store::kebab).collect();
-    let cols = published_cols(conn, "d")?;
+    let cols = published_cols("d");
     let mut st = conn.prepare(&format!(
         "SELECT e.src_repo, e.dst_repo, e.scope, e.role, e.lock_only, e.via_ambiguous,
                 d.ecosystem, d.name, s.ref_name, d.path, d.line, d.id,
@@ -2389,7 +2347,7 @@ pub fn impact(
             continue;
         }
         let cite = cite(&src, &ref_name, &path, line);
-        let published = masked_published(conn, dep_id, &scope, &stored, vis)?;
+        let published = masked_published(conn, dep_id, &stored, vis)?;
         for (dst, via_ambiguous, dst_module) in to {
             rev.entry(dst.clone()).or_default().push(Edge {
                 src: src.clone(),
@@ -2658,7 +2616,7 @@ fn link_of(
     if start == e.src_module {
         return Ok(("same_module", None, None));
     }
-    let cols = published_cols(conn, "d")?;
+    let cols = published_cols("d");
     let mut st = conn.prepare_cached(&format!(
         "SELECT d.id, d.res_module_id, d.scope, {cols}, d.ecosystem
            FROM dependency d
@@ -2696,7 +2654,7 @@ fn link_of(
             if !scopes.contains(&scope) {
                 continue;
             }
-            let v = masked_published(conn, id, &scope, &stored, vis)?;
+            let v = masked_published(conn, id, &stored, vis)?;
             let f = v.as_ref().map_or(1, |v| form_rank(&v.form));
             let (hop_exp, _) = crate::facts::exposure::exposure(&eco, &scope, v.as_ref());
             let via = here.min(f);
@@ -4642,5 +4600,31 @@ mod tests {
         }
         println!("URLS: {worlds} worlds, drawn {drawn:?}");
         assert!(drawn.iter().all(|n| *n >= worlds / 10), "{drawn:?}");
+    }
+
+    /// A graph that has lost the table of the clone URLs is not answered from
+    /// as one in which every URL is that of a single repo: a row that names a
+    /// URL gives an error, for a caller of some refs and for one who sees all.
+    /// A graph of an older layout is refused when it is opened, so here the
+    /// table goes away under an open graph.
+    #[test]
+    fn a_graph_without_the_clone_urls_is_not_answered_from() {
+        const URL: &str = "https://host/x/lib.git";
+        const MAIN: &str = "refs/heads/main";
+        let refs: Vec<AtUrl> = vec![
+            ("h/a", URL, MAIN, Some("1.0.0"), vec![]),
+            ("h/b", URL, MAIN, Some("2.0.0"), vec![]),
+            ("h/c", "https://host/z.git", MAIN, None, vec![URL]),
+        ];
+        let f = Filters::default();
+        let seen = refs.iter().map(|r| (r.0.to_string(), r.2.to_string()));
+        for vis in [Visible::Refs(seen.collect()), Visible::All] {
+            let conn = url_graph(&refs);
+            assert!(dependencies(&conn, "h/c", &f, &vis).is_ok());
+            conn.execute_batch("DROP TABLE repo_same_url;").unwrap();
+            let told = dependencies(&conn, "h/c", &f, &vis).map(|d| d.total);
+            let why = format!("{:#}", told.unwrap_err());
+            assert!(why.contains("repo_same_url"), "{why}");
+        }
     }
 }
