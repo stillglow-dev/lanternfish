@@ -2226,8 +2226,9 @@ suite_signals() {
       kill -TERM -- "-$n" 2>/dev/null || true
     fi
     wait "$n" && rc=0 || rc=$?
-    # (On macOS a stopped process can get a HUP of the system's as well when
-    # others of its group end, and a shell may take that one first.)
+    # (Seen on macOS: 129, as after a HUP. Probably the system's own, which a
+    # stopped process gets when others of its group end, and which a shell may
+    # take first; that is not known.)
     w=143 sg=TERM
     [ "$pl:$(uname -s):$rc" != orphan:Darwin:129 ] || w=129 sg=HUP
     check "[$SH] TERM to the group, buildx's child outlives docker ($pl): the temporary name and its removal named" "$w" "$rc" "$(cat "$TMP/int.out")" \

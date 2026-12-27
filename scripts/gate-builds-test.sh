@@ -385,7 +385,7 @@ part_tools() {
   export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
   gate --full main
   truth "(main passes with an ordinary rustup)" "$([ "$rc" = 0 ]; echo $?)" "$out"
-  mkdir -p "$TMP/me/.cargo/bin"
+  mkdir -p "$TMP/me/.cargo/bin" "$TMP/bare"
   git checkout -q -b doctest main
   printf '/// ```\n/// panic!();\n/// ```\npub fn shown() {}\n' >>crates/lanternfish-toy/src/lib.rs
   git add . && git commit -q -m "a doctest that fails"
@@ -397,7 +397,9 @@ part_tools() {
   chmod +x "$TMP"/me/.cargo/bin/*
   for v in "HOME=$TMP/me" "CARGO_HOME=$TMP/me/.cargo"; do
     export "$v"
-    [ "$v" = "HOME=$TMP/me" ] || export PATH="$TMP/me/.cargo/bin:$PATH"
+    # In the second round HOME has no .cargo/bin: the gate would put that one, with
+    # rustup's own programs, before the scripts on PATH, and nothing would be shown.
+    [ "$v" = "HOME=$TMP/me" ] || export HOME="$TMP/bare" PATH="$TMP/me/.cargo/bin:$PATH"
     gate --full doctest
     truth "a script for cargo that leaves the doctests out (${v%%=*}): GATE FAIL" \
       "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*:.* doctest' <<<"$out"; echo $?)" "$out"

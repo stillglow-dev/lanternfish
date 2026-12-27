@@ -1558,7 +1558,7 @@ used = {n["id"] for n in meta["resolve"]["nodes"]}
 HELP = {"cc", "pkg-config", "vcpkg", "cmake", "autocfg", "bindgen", "clang-sys"}
 # What cargo sets for a build script, or the gate keeps from it, or changes nothing.
 OWN = re.compile(r"(CARGO|RUST)\w*|OUT_DIR|TARGET|HOST|PROFILE|DEBUG|OPT_LEVEL|NUM_JOBS|PATH|LC_ALL|LOCALAPPDATA|CC_TEST_\w*")
-READ = re.compile(r"""(?:\b(?:\w*env\w*|var|var_os|defined|get_command)!?\(\s*&?(?:format!\()?|rerun-if-env-changed=)"?([^"\s\\)]+)""")
+READ = re.compile(r"""(?:\b(?:\w*env\w*|var|var_os|defined|get_command|get_base_archiver_variant)!?\(\s*&?(?:format!\()?|rerun-if-env-changed=)"?([^"\s\\)]+)""")
 names, scripts = set(), 0
 for p in meta["packages"]:
     if p["id"] not in used or p["source"] is None:
@@ -1573,8 +1573,11 @@ for p in meta["packages"]:
         text = text.split("#[cfg(test)]\nmod ")[0]
         found = READ.findall(text) + re.findall(r'(?m)^\s*(?:pub )?(?:const|static) \w+: &(?:\'static )?str = "([A-Z0-9_]+)";', text)
         # The lists of names that cc gives to cargo for the compiler.
-        found += re.findall(r'"([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|CPATH|INCLUDE|LIBPATH|SDKROOT|TOOLCHAINS)",', text) if p["name"] == "cc" else []
+        found += re.findall(r'"([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|CPATH|INCLUDE|LIBPATH|SDKROOT|TOOLCHAINS)"[],]', text) if p["name"] == "cc" else []
+        # And the names that it chooses between, for C and for C++.
+        found += re.findall(r'(?m)^\s*\("([A-Z]+)", "|\{ "([A-Z]+)" \}', text) if p["name"] == "cc" else []
         for n in found:
+            n = "".join(n)  # of two groups one is empty
             n = re.sub(r"\{[^}]*\}", "X", n)  # a part that is filled in
             if re.fullmatch(r"[A-Z][A-Z0-9_]*[A-Z0-9]", n) and not re.fullmatch("X(_X)*", n) and not OWN.fullmatch(n):
                 names.add(n)
@@ -1582,8 +1585,9 @@ assert scripts > 10, scripts
 print(" ".join(sorted(names)))
 PY
   v="$(cd "$(dirname "$GATE")/.." && python3 -I "$TMP/reads.py" "$host")"
-  truth "(the build scripts of the locked crates read LIBSQLITE3_FLAGS, CC_FORCE_DISABLE, PKG_CONFIG_ALL_STATIC and SDKROOT)" \
-    "$([ "$(tr ' ' '\n' <<<"$v" | grep -cx -e LIBSQLITE3_FLAGS -e CC_FORCE_DISABLE -e PKG_CONFIG_ALL_STATIC -e SDKROOT)" = 4 ]; echo $?)" "$v"
+  truth "(the build scripts of the locked crates read LIBSQLITE3_FLAGS, CC_FORCE_DISABLE, PKG_CONFIG_ALL_STATIC, SDKROOT, AR, RANLIB, CC, CXX, CXXFLAGS and EXTERNAL_INCLUDE)" \
+    "$([ "$(tr ' ' '\n' <<<"$v" | grep -cx -e LIBSQLITE3_FLAGS -e CC_FORCE_DISABLE -e PKG_CONFIG_ALL_STATIC -e SDKROOT \
+      -e AR -e RANLIB -e CC -e CXX -e CXXFLAGS -e EXTERNAL_INCLUDE)" = 10 ]; echo $?)" "$v"
   local unknown="" n
   for n in $v; do builds_with "$n" 2>/dev/null || unknown="$unknown $n"; done
   truth "... and the gate knows each that they read" "$([ -z "$unknown" ]; echo $?)" "not in builds_with:$unknown"
