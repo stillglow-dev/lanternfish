@@ -39,7 +39,7 @@ dc up -d --pull never
 wait_for() { # name url pattern [curl args...]
   local name="$1" url="$2" pat="$3"; shift 3
   local end=$((SECONDS + T))
-  until curl -fsS -m 5 "$@" "$url" 2>/dev/null | grep -Eq "$pat"; do
+  until curl -fsS -m 5 "$@" "$url" 2>/dev/null | grep -E "$pat" >/dev/null; do
     [ $SECONDS -lt $end ] || die "$name not healthy after ${T}s"
     sleep 3
   done

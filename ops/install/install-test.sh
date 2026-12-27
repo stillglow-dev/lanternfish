@@ -997,7 +997,7 @@ nobuilt() {
 TRYTAG='lanternfish/daemon:[0-9.]*-try\.[0-9a-f]\{16\}' # the build's temporary name
 # no image rm but of the build's temporary name alone (without --no-prune:
 # docker then removes only the name, the image having another)
-rm_only_tmp() { ! grep "^image rm" "$TMP/docker.log" | grep -vqx "image rm --no-prune $TRYTAG"; }
+rm_only_tmp() { ! grep "^image rm" "$TMP/docker.log" | grep -vx "image rm --no-prune $TRYTAG" >/dev/null; }
 hx() { printf '%s' "$1" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64; } # the fake's ids
 LABELS=dev.lanternfish.quickstart-tls,org.opencontainers.image.created,org.opencontainers.image.description,org.opencontainers.image.licenses,org.opencontainers.image.revision,org.opencontainers.image.title,org.opencontainers.image.version
 CTX_WANT="ctx -rw-r--r-- Dockerfile
@@ -1158,7 +1158,7 @@ suite_install() {
   check "[$SH] client install" 0 "$rc" "$out" "linked .*$H/.local/bin/lfrg"
   check "[$SH] client install: the signature was checked" 0 "$rc" "$out" "ok: signature on MANIFEST"
   truth "[$SH] client install: lfrg runs from the link" \
-    "$("$H/.local/bin/lfrg" x 2>/dev/null | grep -qx "lfrg $V $TGT x"; echo $?)"
+    "$("$H/.local/bin/lfrg" x 2>/dev/null | grep -x "lfrg $V $TGT x" >/dev/null; echo $?)"
   truth "[$SH] client install: current is $V" "$([ "$(cat "$H/$SHARE/client/current")" = "$V" ]; echo $?)"
   truth "[$SH] client install: no quick start, no wrapper, no image" \
     "$([ ! -e "$H/$SHARE/quickstart" ] && [ ! -e "$H/.local/bin/lanternfish-quickstart" ] && [ ! -e "$H/$SHARE/images" ]; echo $?)"
@@ -1240,7 +1240,7 @@ suite_install() {
   truth "[$SH] --try: without --port the port is 8765 (help text and the fallback line)" \
     "$(grep -q -- '--port N .*(default 8765)' "$TMP/s/good.sh" && grep -qF 'lf_try_port=${lf_port:-8765}' "$TMP/s/good.sh"; echo $?)"
   truth "[$SH] --try: the installer's own lines name no http address, token header or http transport" \
-    "$(! printf '%s\n' "$out" | grep -v '^  claude mcp add' | grep -qE 'http://127|Bearer|--transport http'; echo $?)"
+    "$(! printf '%s\n' "$out" | grep -v '^  claude mcp add' | grep -E 'http://127|Bearer|--transport http' >/dev/null; echo $?)"
   truth "[$SH] --try: quickstart.sh got LF_IMAGE and LF_IMAGE_DIR unset" \
     "$(grep -qx "lf_image unset" "$H/qs.log" && grep -qx "lf_image_dir unset" "$H/qs.log"; echo $?)"
   truth "[$SH] --try: quickstart.sh's docker is the caller's (through a private link)" \
@@ -1253,7 +1253,7 @@ suite_install() {
   truth "[$SH] --try: the engine was asked its version, compose, architecture and builder" \
     "$(grep -q '^version --format' "$TMP/docker.log" && grep -q '^compose version' "$TMP/docker.log" && grep -q '^info --format {{.Architecture}}' "$TMP/docker.log" && grep -qx 'buildx inspect default' "$TMP/docker.log"; echo $?)"
   truth "[$SH] --try: docker builds, inspects and tags; besides, it only pulls the base, runs the one check of DIR, and removes the build's temporary name" \
-    "$(! grep -vE '^(version|info|context (inspect|show)|compose version|image (inspect|ls)|buildx (version|inspect|build)|tag)( |$)' "$TMP/docker.log" | grep -vx "image rm --no-prune $TRYTAG" | grep -vx "pull --platform linux/arm64 $BASEREF" | grep -v '^run --rm --pull never --network none --platform linux/arm64 --name lf-try-check-' | grep -q . && grep -qx "image rm --no-prune $TRYTAG" "$TMP/docker.log" && [ "$(grep -c '^run ' "$TMP/docker.log")" = 1 ] && ! grep -q '^load' "$TMP/docker.log"; echo $?)"
+    "$(! grep -vE '^(version|info|context (inspect|show)|compose version|image (inspect|ls)|buildx (version|inspect|build)|tag)( |$)' "$TMP/docker.log" | grep -vx "image rm --no-prune $TRYTAG" | grep -vx "pull --platform linux/arm64 $BASEREF" | grep -v '^run --rm --pull never --network none --platform linux/arm64 --name lf-try-check-' | grep . >/dev/null && grep -qx "image rm --no-prune $TRYTAG" "$TMP/docker.log" && [ "$(grep -c '^run ' "$TMP/docker.log")" = 1 ] && ! grep -q '^load' "$TMP/docker.log"; echo $?)"
   g="$(gets good)"; : >"$TMP/docker.log"
   inst good --try "$REPOS"
   check "[$SH] --try re-run: safe" 0 "$rc" "$out" "already installed"
@@ -1495,7 +1495,7 @@ suite_install() {
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] containerd image store, classic builder: built and named" 0 "$rc" "$out" "built  *lanternfish/daemon:$V (sha256:$mand)"
   truth "[$SH] ... under a temporary name, which is gone afterwards" \
-    "$(grep -q "^build --force-rm --platform linux/arm64 --tag lanternfish/daemon:$V-try\\.[0-9a-f]\\{16\\} --iidfile " "$TMP/docker.log" && [ "$(cat "$(E)/tags/lanternfish_daemon_$V")" = "sha256:$mand" ] && ! ls "$(E)/tags" | grep -q -- '-try'; echo $?)"
+    "$(grep -q "^build --force-rm --platform linux/arm64 --tag lanternfish/daemon:$V-try\\.[0-9a-f]\\{16\\} --iidfile " "$TMP/docker.log" && [ "$(cat "$(E)/tags/lanternfish_daemon_$V")" = "sha256:$mand" ] && ! ls "$(E)/tags" | grep -e '-try' >/dev/null; echo $?)"
   XENV=(FD_STORE=containerd FD_BAD_FACTS=arch)
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] containerd image store, an image of another platform: refused, naming the engine's id" 1 "$rc" "$out" "the image built (sha256:$(hx "manifest $(hx "$V $C linux/s390x")")) is not this release's image.*platform is linux/s390x"
@@ -1526,7 +1526,7 @@ suite_install() {
   check "[$SH] the release's name gone before the temporary name is removed: that name is left, and said" 0 "$rc" "$out" \
     "note: The build's temporary name lanternfish/daemon:$V-try\.[0-9a-f]\{16\} is left on the image sha256:$cfgd, its only name now; docker image rm lanternfish/daemon:$V-try\.[0-9a-f]\{16\} removes the name and the image"
   truth "[$SH] ... the image stays, under the temporary name; nothing is removed" \
-    "$([ -f "$(E)/ids/$cfgd" ] && ls "$(E)/tags" | grep -q -- "-try\." && ! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
+    "$([ -f "$(E)/ids/$cfgd" ] && ls "$(E)/tags" | grep -e "-try\." >/dev/null && ! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
   # the build gives back an image the engine held, unnamed: never removed
   # (removing the temporary name, its only one, would remove it)
   bi="$(hx "$V $C linux/arm64")"
@@ -1559,7 +1559,7 @@ suite_install() {
   XENV=(FD_LOADED="lanternfish/daemon:0.1.0" "FD_LOADED_FACTS=linux|arm64|10001:10001|0.1.0|feedfacefeedfacefeedfacefeedfacefeedface|1|2025-01-01T00:00:00Z|")
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] lanternfish/daemon:0.1.0 in the engine: this release builds its own" 0 "$rc" "$out" "built  *lanternfish/daemon:$V"
-  truth "[$SH] ... and leaves 0.1.0 alone" "$([ -f "$(E)/tags/lanternfish_daemon_0.1.0" ] && ! grep -E '^(tag|image rm|rm) ' "$TMP/docker.log" | grep -q '0\.1\.0'; echo $?)"
+  truth "[$SH] ... and leaves 0.1.0 alone" "$([ -f "$(E)/tags/lanternfish_daemon_0.1.0" ] && ! grep -E '^(tag|image rm|rm) ' "$TMP/docker.log" | grep '0\.1\.0' >/dev/null; echo $?)"
   XENV=(FD_LOADED="lanternfish/daemon:$V" FD_INSPECT_FAIL=facts)
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] an image of that name whose facts cannot be read: used, not built over" 0 "$rc" "$out" "already in this Docker engine.*could not be read"
@@ -1639,7 +1639,7 @@ suite_install() {
   bfail "an image with no user" "user is (none), not 10001:10001" FD_BAD_FACTS=user
   bfail "output with escape sequences" "the image build failed" FD_BUILD_FAIL=escape
   truth "[$SH] the build's output reaches the terminal without escape sequences" \
-    "$(! printf '%s' "$out" | LC_ALL=C grep -q "$(printf '\033')"; echo $?)"
+    "$(! printf '%s' "$out" | LC_ALL=C grep "$(printf '\033')" >/dev/null; echo $?)"
   bfail "an image with another commit label" "commit label is fedcbafedcba.*, not $C" FD_BAD_FACTS=rev
 
   # --- the created date in the engine's local time: the instant is compared -------
@@ -1945,7 +1945,7 @@ suite_install() {
   else
     echo "skip [$SH] the user's own private group: this user's primary group is not named after it"
   fi
-  if [ "$(uname -s)" = Darwin ] && id -G | tr ' ' '\n' | grep -qx 80 && chgrp 80 "$TMP/wgbin" "$TMP/wgbin/docker"; then
+  if [ "$(uname -s)" = Darwin ] && id -G | tr ' ' '\n' | grep -x 80 >/dev/null && chgrp 80 "$TMP/wgbin" "$TMP/wgbin/docker"; then
     chmod 0775 "$TMP/wgbin" "$TMP/wgbin/docker"
     IPATH="$TMP/wgbin:/usr/bin:/bin:/usr/sbin:/sbin"
     newhome; inst good --try "$REPOS"
@@ -2226,15 +2226,16 @@ suite_signals() {
       kill -TERM -- "-$n" 2>/dev/null || true
     fi
     wait "$n" && rc=0 || rc=$?
-    # (On macOS a stopped process can get a HUP of the system's as well when
-    # others of its group end, and a shell may take that one first.)
+    # (Seen on macOS: 129, as after a HUP. Probably the system's own, which a
+    # stopped process gets when others of its group end, and which a shell may
+    # take first; that is not known.)
     w=143 sg=TERM
     [ "$pl:$(uname -s):$rc" != orphan:Darwin:129 ] || w=129 sg=HUP
     check "[$SH] TERM to the group, buildx's child outlives docker ($pl): the temporary name and its removal named" "$w" "$rc" "$(cat "$TMP/int.out")" \
       "interrupted ($sg): .* may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
     : >"$(E)/go"
-    for _ in $(seq 1 600); do ls "$(E)/tags" | grep -q -- '-try\.' && break; sleep 0.1; done
-    truth "[$SH] ... (and it did load: the message was true)" "$(ls "$(E)/tags" | grep -q -- '-try\.'; echo $?)"
+    for _ in $(seq 1 600); do ls "$(E)/tags" | grep -e '-try\.' >/dev/null && break; sleep 0.1; done
+    truth "[$SH] ... (and it did load: the message was true)" "$(ls "$(E)/tags" | grep -e '-try\.' >/dev/null; echo $?)"
   done
   # TERM to the installer alone just before the build's docker notes its
   # process id: that docker must not start once the installer has looked for

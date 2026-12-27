@@ -373,7 +373,7 @@ team_publish() {
   mine="$(local_addrs || true)"
   while IFS= read -r ip; do
     [[ -n "$ip" && "$ip" != 0.0.0.0 ]] && ipv4_ok "$ip" || continue
-    printf '%s\n' "$mine" | grep -qxF -- "$ip" || continue
+    printf '%s\n' "$mine" | grep -xF -- "$ip" >/dev/null || continue
     [[ " $found " != *" $ip "* ]] || continue
     found="${found:+$found }$ip"
     n=$((n + 1))
@@ -450,9 +450,9 @@ dc() { docker compose -p "$PROJECT" --profile tools "${FILES[@]}" "$@"; }
 # macOS: on lo0).
 has_v6_loopback() {
   if command -v ip >/dev/null 2>&1; then
-    ip -6 addr show dev lo 2>/dev/null | grep -q 'inet6 ::1/128'
+    ip -6 addr show dev lo 2>/dev/null | grep 'inet6 ::1/128' >/dev/null
   else
-    ifconfig lo0 2>/dev/null | grep -q 'inet6 ::1 '
+    ifconfig lo0 2>/dev/null | grep 'inet6 ::1 ' >/dev/null
   fi
 }
 
@@ -516,7 +516,7 @@ preflight_docker() {
       ;;
   esac
   resolve_image
-  if docker compose run --help 2>/dev/null | grep -q -- '--pull'; then RUNPULL=(--pull never); fi
+  if docker compose run --help 2>/dev/null | grep -e '--pull' >/dev/null; then RUNPULL=(--pull never); fi
 }
 
 # The image must be loaded already. `scripts/release.sh --image
@@ -534,7 +534,7 @@ image_present() {
   if err="$(docker image inspect --format '{{.Id}}' "$1" 2>&1 >/dev/null)"; then
     die "could not tell whether the image $1 is loaded: docker image inspect failed, then did not"
   fi
-  if printf '%s\n' "$err" | grep -qxF -e "Error response from daemon: No such image: $1" -e "Error: No such image: $1"; then
+  if printf '%s\n' "$err" | grep -xF -e "Error response from daemon: No such image: $1" -e "Error: No such image: $1" >/dev/null; then
     return 1
   fi
   die "could not tell whether the image $1 is loaded: docker image inspect gave: $(printf '%s' "$err" | tr -c '[:alnum:] ._:()/-' ' ' | cut -c1-200)"
@@ -665,7 +665,7 @@ ours_on_port() {
   if [[ $TEAM == 1 ]]; then
     [[ "$p" == "$(bind_addr):$PORT" ]]
   else
-    printf '%s\n' "$p" | grep -qxE "(127\.0\.0\.1|\[::1\]|::1):$PORT"
+    printf '%s\n' "$p" | grep -xE "(127\.0\.0\.1|\[::1\]|::1):$PORT" >/dev/null
   fi
 }
 
@@ -762,7 +762,7 @@ check_config() {
   dcrun check </dev/null || die "check-config refused the generated config (above); $(not_started)"
 }
 
-container() { dc ps -a -q lanternfish 2>/dev/null | head -1; }
+container() { dc ps -a -q lanternfish 2>/dev/null | sed -n 1p; }
 
 running() {
   local c
@@ -850,7 +850,7 @@ wait_team() {
   say "== waiting for the query listener (up to ${WAIT_S}s)"
   while :; do
     logs="$(docker logs --since "$since" "$c" 2>&1 || true)"
-    if printf '%s\n' "$logs" | grep '"event":"listening"' | grep -q '"listener":"query"'; then
+    if printf '%s\n' "$logs" | grep '"event":"listening"' | grep '"listener":"query"' >/dev/null; then
       return 0
     fi
     if [[ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" != true ]]; then
@@ -953,7 +953,7 @@ wait_hosts() {
     [[ -z "$(printf '%s\n' "$logs" | host_problems)" ]] || return 0
     all=1
     for h in ${HOSTS//,/ }; do
-      printf '%s\n' "$logs" | grep '"role":"sync"' | grep -qF "\"host\":\"$h\"" || all=0
+      printf '%s\n' "$logs" | grep '"role":"sync"' | grep -F "\"host\":\"$h\"" >/dev/null || all=0
     done
     [[ $all == 0 ]] || return 0
     sleep 2
@@ -1511,7 +1511,7 @@ EOF
 # script, before it served TLS: its kept init output names no certificate.
 from_before_tls() {
   [[ -f "$STATE/init.out" ]] || return 1
-  ! grep '^configured: ' "$STATE/init.out" | tail -1 | grep -q '; certificate: '
+  ! grep '^configured: ' "$STATE/init.out" | tail -1 | grep '; certificate: ' >/dev/null
 }
 
 # The `up` command that sets this quick start up again, from the kept

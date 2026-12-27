@@ -59,7 +59,7 @@ if [ -z "$PART" ]; then
     eval "wait \"\$RUN_$p\"" && rc=0 || rc=$?
     cat "$TMP/$p"
     # Its last line, so that a part cut short is none that passed.
-    [ "$rc" = 0 ] && tail -n 1 "$TMP/$p" | grep -q "^gate-scripts-test.sh: [1-9][0-9]* checks of the part $p, 0 failed$" ||
+    [ "$rc" = 0 ] && tail -n 1 "$TMP/$p" | grep "^gate-scripts-test.sh: [1-9][0-9]* checks of the part $p, 0 failed$" >/dev/null ||
       BAD="$BAD $p (exit $rc)"
   done
   [ -z "$BAD" ] || { echo "gate-scripts-test.sh: FAILED:$BAD"; exit 1; }
@@ -72,7 +72,15 @@ noted() { # the processes a toy noted that still run
     # By their start too: the system gives the id of a dead one to another.
     p="$(cat "$f" 2>/dev/null)"
     [ -n "$p" ] && [ "$(ps -o lstart= -p "$p" 2>/dev/null)" = "$(cat "$f.start")" ] || continue
-    case "$(ps -o stat= -p "$p" 2>/dev/null)" in "" | Z*) ;; *) echo "$p" ;; esac
+    case "$(ps -o stat= -p "$p" 2>/dev/null)" in "" | [ZX]*) ;; *) echo "$p" ;; esac
+  done
+}
+facts() { # PID...: what they are and what they do
+  local f p
+  for p; do
+    for f in "$REC"/*.pid; do [ "$(cat "$f")" != "$p" ] || echo "$p was noted as $(basename "$f" .pid)"; done
+    ps -o pid,ppid,pgid,stat,lstart,etime,wchan,args -p "$p"
+    grep -E '^(State|PPid|SigQ|SigPnd|ShdPnd|SigBlk|SigIgn|SigCgt):' "/proc/$p/status" 2>/dev/null
   done
 }
 cleanup() {
@@ -514,11 +522,29 @@ env() {
   fi
   command env "$@" # a step: its shell has to outlive it
 }
-# On a machine under load a process lives on for a moment after its KILL.
+# On a machine under load a process lives on for a moment after its KILL, and one
+# goes on for a moment after its STOP.
 kill() {
+  if [ "$MODE $1" = "nextsleep -STOP" ]; then
+    (command sleep 0.5; builtin kill "$@") >/dev/null 2>&1 &
+    return 0
+  fi
   if [ "$MODE" = slowkill ] && [ -s "$REC/sleeper.pid" ] && [ "$*" = "-KILL $(command cat "$REC/sleeper.pid")" ]; then
     (command sleep 0.5; builtin kill "$@") >/dev/null 2>&1 &
   else builtin kill "$@"; fi
+}
+# The sleep of the disk's watcher is over just when the gate has asked for it: the
+# watcher has two seconds for its next one.
+pgrep() {
+  local was n
+  [ "$MODE" = nextsleep ] || { command pgrep "$@"; return; }
+  was="$(command cat "$REC/sleeper.pid")"
+  command pgrep "$@"
+  : >"$REC/asked" # ends it
+  for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ "$(command cat "$REC/sleeper.pid")" = "$was" ] || break
+    command sleep 0.1
+  done
 }
 # A signal while a step is being started.
 set() {
@@ -541,9 +567,12 @@ df() {
     builtin printf 'x\nx 1 1 0 100%% /\n'
   else command df "$@"; fi
 }
-# The watcher of the disk notes itself and its sleep.
+# The watcher of the disk notes itself and its sleep. In the mode "nextsleep" the
+# first sleep is over, and well, when pgrep above says so.
 sleep() {
   if [ "$1" = 20 ] && [ "$MODE" = lowdisk ]; then command sleep 0.5
+  elif [ "$1 $MODE" = "20 nextsleep" ] && [ ! -e "$REC/asked" ]; then
+    bash -c 'note sleeper $$; note watcher $PPID; until [ -e "$REC/asked" ]; do sleep 0.05; done'
   elif [ "$1" = 20 ]; then bash -c 'note sleeper $$; note watcher $PPID; exec sleep 20'; else command sleep "$1"; fi
 }
 gate="$1"
@@ -584,13 +613,19 @@ all_ran() { # name: each of the five ran, once
   truth "$1" "$([ "$(LC_ALL=C sort "$REC/ran" | tr '\n' ' ')" = "a b c d e " ]; echo $?)" "$(cat "$REC/ran")"
 }
 gone() { # name, seconds it may take: no process a toy noted still runs
-  local left end=$((SECONDS + $2))
+  local left why="" n end=$((SECONDS + $2))
   while :; do
     left="$(noted)"
     [ -n "$left" ] && [ "$SECONDS" -lt "$end" ] || break
     sleep 0.2
   done
-  truth "$1" "$([ -s "$REC/child.pid" ] && [ -s "$REC/hung.pid" ] && [ -z "$left" ]; echo $?)" "left:$left"
+  # At once, while they are as they were found.
+  # shellcheck disable=SC2086
+  [ -z "$left" ] || why="$(facts $left)"
+  for n in child hung; do [ -s "$REC/$n.pid" ] || why="$why
+the toy never noted: $n"; done
+  truth "$1" "$([ -z "$why" ]; echo $?)" "left: $(echo $left)
+$why"
 }
 # A process started with SIGCHLD ignored passes that on, and then the system
 # does not keep the exit codes of its children.
@@ -1229,6 +1264,10 @@ $(grep -E '^(NEXTEST|RUST|CARGO)' "$REC/step.env")"
   truth "the sleep of the disk's watcher takes a moment to die: the gate waits for that" \
     "$([ "$rc" = 0 ] && [ -s "$REC/sleeper.pid" ] && [ -z "$(noted)" ]; echo $?)" "exit $rc, left: $(noted), $out"
 
+  gate nextsleep
+  truth "the watcher's sleep is over just when the gate ends: no next one outlives the gate" \
+    "$([ "$rc" = 0 ] && [ -e "$REC/asked" ] && [ -s "$REC/sleeper.pid" ] && [ -z "$(noted)" ]; echo $?)" "exit $rc, left: $(facts $(noted)), $out"
+
   # ---- the start of a step
   gate nogo
   truth "a step whose file go cannot be written fails, and does not run" \
@@ -1451,7 +1490,7 @@ print(" ".join(sorted(n for n in found if not n.startswith("CARGO_"))))
 PY
   names="$(python3 -I "$TMP/names.py" "$(dirname "$GATE")/..")"
   for v in LANTERNFISH_BLESS LANTERNFISH_NAV_BLESS LANTERNFISH_STORE_VALUES_BLESS SB_GLOBS_WRITE R142A_SEEDS LANTERNFISH_FUZZ_CASES; do
-    truth "(the search finds $v)" "$(tr " " "\n" <<<"$names" | grep -qx "$v"; echo $?)" "$names"
+    truth "(the search finds $v)" "$(tr " " "\n" <<<"$names" | grep -x "$v" >/dev/null; echo $?)" "$names"
   done
   START=(env)
   for v in $names BLESS OTHER_BLESS LANTERNFISH_NEW_ONE CLIPPY_CONF_DIR CLIPPY_ARGS PYTHONOPTIMIZE PYTHONPATH GIT_EXEC_PATH \
@@ -1519,7 +1558,7 @@ used = {n["id"] for n in meta["resolve"]["nodes"]}
 HELP = {"cc", "pkg-config", "vcpkg", "cmake", "autocfg", "bindgen", "clang-sys"}
 # What cargo sets for a build script, or the gate keeps from it, or changes nothing.
 OWN = re.compile(r"(CARGO|RUST)\w*|OUT_DIR|TARGET|HOST|PROFILE|DEBUG|OPT_LEVEL|NUM_JOBS|PATH|LC_ALL|LOCALAPPDATA|CC_TEST_\w*")
-READ = re.compile(r"""(?:\b(?:\w*env\w*|var|var_os|defined|get_command)!?\(\s*&?(?:format!\()?|rerun-if-env-changed=)"?([^"\s\\)]+)""")
+READ = re.compile(r"""(?:\b(?:\w*env\w*|var|var_os|defined|get_command|get_base_archiver_variant)!?\(\s*&?(?:format!\()?|rerun-if-env-changed=)"?([^"\s\\)]+)""")
 names, scripts = set(), 0
 for p in meta["packages"]:
     if p["id"] not in used or p["source"] is None:
@@ -1534,8 +1573,11 @@ for p in meta["packages"]:
         text = text.split("#[cfg(test)]\nmod ")[0]
         found = READ.findall(text) + re.findall(r'(?m)^\s*(?:pub )?(?:const|static) \w+: &(?:\'static )?str = "([A-Z0-9_]+)";', text)
         # The lists of names that cc gives to cargo for the compiler.
-        found += re.findall(r'"([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|CPATH|INCLUDE|LIBPATH|SDKROOT|TOOLCHAINS)",', text) if p["name"] == "cc" else []
+        found += re.findall(r'"([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|CPATH|INCLUDE|LIBPATH|SDKROOT|TOOLCHAINS)"[],]', text) if p["name"] == "cc" else []
+        # And the names that it chooses between, for C and for C++.
+        found += re.findall(r'(?m)^\s*\("([A-Z]+)", "|\{ "([A-Z]+)" \}', text) if p["name"] == "cc" else []
         for n in found:
+            n = "".join(n)  # of two groups one is empty
             n = re.sub(r"\{[^}]*\}", "X", n)  # a part that is filled in
             if re.fullmatch(r"[A-Z][A-Z0-9_]*[A-Z0-9]", n) and not re.fullmatch("X(_X)*", n) and not OWN.fullmatch(n):
                 names.add(n)
@@ -1543,8 +1585,9 @@ assert scripts > 10, scripts
 print(" ".join(sorted(names)))
 PY
   v="$(cd "$(dirname "$GATE")/.." && python3 -I "$TMP/reads.py" "$host")"
-  truth "(the build scripts of the locked crates read LIBSQLITE3_FLAGS, CC_FORCE_DISABLE, PKG_CONFIG_ALL_STATIC and SDKROOT)" \
-    "$([ "$(tr ' ' '\n' <<<"$v" | grep -cx -e LIBSQLITE3_FLAGS -e CC_FORCE_DISABLE -e PKG_CONFIG_ALL_STATIC -e SDKROOT)" = 4 ]; echo $?)" "$v"
+  truth "(the build scripts of the locked crates read LIBSQLITE3_FLAGS, CC_FORCE_DISABLE, PKG_CONFIG_ALL_STATIC, SDKROOT, AR, RANLIB, CC, CXX, CXXFLAGS and EXTERNAL_INCLUDE)" \
+    "$([ "$(tr ' ' '\n' <<<"$v" | grep -cx -e LIBSQLITE3_FLAGS -e CC_FORCE_DISABLE -e PKG_CONFIG_ALL_STATIC -e SDKROOT \
+      -e AR -e RANLIB -e CC -e CXX -e CXXFLAGS -e EXTERNAL_INCLUDE)" = 10 ]; echo $?)" "$v"
   local unknown="" n
   for n in $v; do builds_with "$n" 2>/dev/null || unknown="$unknown $n"; done
   truth "... and the gate knows each that they read" "$([ -z "$unknown" ]; echo $?)" "not in builds_with:$unknown"

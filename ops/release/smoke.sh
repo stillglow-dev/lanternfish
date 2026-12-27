@@ -224,7 +224,7 @@ if [[ "$IMG_ARCH" != "$ENGINE_ARCH" ]]; then
   # The run record names it by other means; it is never assumed.
   HOW="an emulator (not rosetta)"
   if docker run --rm "${PULL[@]}" --network none --entrypoint /bin/cat "$IMAGE" /proc/self/maps 2>/dev/null |
-    grep -q -i rosetta; then
+    grep -i rosetta >/dev/null; then
     HOW=rosetta
   fi
   EMULATED=" (emulated by $HOW: an $IMG_ARCH image on the $ENGINE_ARCH engine)"
@@ -380,7 +380,7 @@ step "run ($DAEMON)"
 docker run -d --name "$DAEMON" "${RUNFLAGS[@]}" --network "$NET" \
   --health-interval 2s --health-start-period 5s ${HEALTH_TIMEOUT:+--health-timeout "${HEALTH_TIMEOUT}s"} \
   -p 127.0.0.1::18765 "$IMAGE" >/dev/null
-PORT="$(docker port "$DAEMON" 18765/tcp | sed -n 's/^127\.0\.0\.1://p' | head -1)"
+PORT="$(docker port "$DAEMON" 18765/tcp | sed -n 's/^127\.0\.0\.1://p' | sed -n 1p)"
 [[ -n "$PORT" ]] || fail "no published query port"
 Q="https://127.0.0.1:$PORT"
 CA=(--cacert "$SNAP/tls.pem")
