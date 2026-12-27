@@ -52,6 +52,7 @@
 # kept, default ~/.local/state/lanternfish-quickstart), LF_WAIT_S (seconds
 # to wait for the first index generation, default 900).
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 umask 077
 export LC_ALL=C
 

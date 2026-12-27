@@ -53,6 +53,7 @@
 # Network: only localhost and the private Docker network, apart from the
 # image build itself (base image pull, cargo fetch, apt-get).
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 cd "$ROOT"

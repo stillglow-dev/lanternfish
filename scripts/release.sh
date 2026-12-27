@@ -122,6 +122,7 @@
 # runs with --network=none. A dirty tree is refused unless --allow-dirty,
 # which marks the version `-dirty`.
 set -euo pipefail
+unset CDPATH # with it, cd can go elsewhere, and prints where it went
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$ROOT"
