@@ -101,22 +101,23 @@ fn golden_text(name: &str) -> String {
 ///
 /// - `openapi_deps1.json` as it was before R67 (`56f59e7a`): a frozen
 ///   evaluation arm never changes (D44 item 2), except `info.version`,
-///   which follows the workspace version (D105, 0.2.0); the test below
+///   which follows the workspace version (D105); the test below
 ///   checks that everything else is still the pre-R67 document.
 /// - `openapi_default.json` as it was before R67, R67 adding nothing the
 ///   default arm without nav can emit, until R92 (D97) changed the default
 ///   arm's contract on purpose (`on_incomplete` and the 422 `incomplete`
 ///   error). The default arm is not frozen (D44 item 1), so its pin moves
 ///   only with a recorded decision; this is D97's document, with
-///   `info.version` 0.2.0 (D105) and `query_note` in `ToolAnswer` and in
+///   the workspace's `info.version` (D105) and `query_note` in `ToolAnswer` and in
 ///   the tool error (R212).
 const PRE_R67_OPENAPI_SHA256: [(Arm, &str, &str); 2] = [
     (
         Arm::Deps1,
         "openapi_deps1.json",
         // Pre-R67, version 0.1.0: b7ff4b75cbbe37a8f88a098e7c42087744243b1eceaa05047607ceef681e74f9
-        // (D105: only info.version moved, to 0.2.0)
-        "92e856db29890f23894bbd8496bfbe2b536d6f313df83501180db5673a99e1a4",
+        // (D105: only info.version moved, to 0.2.0: 92e856db29890f23894bbd8496bfbe2b536d6f313df83501180db5673a99e1a4;
+        // then to 0.2.1)
+        "6bfa73f45d6dde1e3a7d7db39052c8e910eb4c7b44f6c99da455ec6e7d977d57",
     ),
     (
         Arm::Default,
@@ -125,8 +126,9 @@ const PRE_R67_OPENAPI_SHA256: [(Arm, &str, &str); 2] = [
         // D97, version 0.1.0: 44426574a074c2a7a7b2af6a2a17fc3d65f65492a7c5b4d637feec3d4aba02aa
         // D105, only info.version moved, to 0.2.0: 241c23cffbc9d831b3d0d03737433852b1055afa9397ecf994a1ab098d2762f9
         // Then only ToolAnswer's `query_note` was added: 9c2a91f47c6f3e32aff2989718744a7af798fb33e08a024de6abc64d7ecbc9cc
-        // (then only the tool error's `query_note` was added)
-        "f75c0b915fef3b9d938b2277e94345950e2382478e2aec8bd86358132ecf918f",
+        // Then only the tool error's `query_note` was added: f75c0b915fef3b9d938b2277e94345950e2382478e2aec8bd86358132ecf918f
+        // (then only info.version moved, to 0.2.1)
+        "7996ca2b80e328868d8fed37da045b1ea1d1b62947d096d6ff88dc726134e523",
     ),
 ];
 
