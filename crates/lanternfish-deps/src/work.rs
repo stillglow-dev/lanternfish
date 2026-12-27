@@ -16,6 +16,16 @@ pub(crate) fn step(n: usize) {
     let _ = n;
 }
 
+/// The steps that the database took for `st`, after its rows were read. Does
+/// nothing outside of tests.
+#[inline(always)]
+pub(crate) fn step_sql(st: &rusqlite::Statement<'_>) {
+    #[cfg(test)]
+    step(usize::try_from(st.get_status(rusqlite::StatementStatus::VmStep)).unwrap_or(0));
+    #[cfg(not(test))]
+    let _ = st;
+}
+
 /// The steps that `f` takes on this thread.
 #[cfg(test)]
 pub(crate) fn steps_of(f: impl FnOnce()) -> u64 {

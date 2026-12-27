@@ -10496,3 +10496,180 @@ fn a_pin_that_differs_from_the_lockfile_is_told_at_its_row() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Repositories for `lf_deps_impact`: `i/lib` publishes a Python package that
+/// `i/mid` uses, which publishes one for npm that `i/web` uses.
+const IMPACT: &[(&str, Files)] = &[
+    (
+        "i/lib",
+        &[(
+            "pyproject.toml",
+            "[project]\nname = \"left\"\nversion = \"1.0.0\"\n",
+        )],
+    ),
+    (
+        "i/mid",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"mid\"\nversion = \"1\"\ndependencies = [\"left>=1\"]\n",
+            ),
+            ("package.json", r#"{"name": "mid", "version": "1.0.0"}"#),
+        ],
+    ),
+    (
+        "i/web",
+        &[(
+            "package.json",
+            r#"{"name": "web", "version": "1.0.0", "dependencies": {"mid": "^1.0.0"}}"#,
+        )],
+    ),
+    // Beside them, each with a file that may hide a dependent.
+    (
+        "j/computed",
+        &[(
+            "setup.py",
+            "from setuptools import setup\nsetup(name='app', install_requires=open('requirements.in').read().split())\n",
+        )],
+    ),
+    ("j/broken", &[("package.json", "{\n")]),
+    (
+        "j/tests",
+        &[
+            ("pyproject.toml", "[project]\nname = \"t\"\n"),
+            ("tests/a/pyproject.toml", "[project\n"),
+        ],
+    ),
+    // The name of what it publishes is computed.
+    (
+        "k/named",
+        &[(
+            "setup.py",
+            "from setuptools import setup\nsetup(name=N, install_requires=[])\n",
+        )],
+    ),
+];
+
+fn impact_fixture(dir: &Path, shown: impl Fn(&str) -> bool) -> Built {
+    let made = IMPACT.iter().filter(|(id, _)| shown(id));
+    build(dir, made.map(|(id, files)| repo(dir, id, files)).collect())
+}
+
+/// `lf_deps_impact` counts who declares what a repository publishes, so a file
+/// that may declare it and has no row is told, as `lf_deps_dependents` does.
+#[test]
+fn impact_tells_of_files_that_may_hide_a_dependent() {
+    let dir = fixture_dir();
+    let f = impact_fixture(&dir, |_| true);
+    let on = |rules: &[&str], arm: Arm| core_on(&f, &f.graph, rules, arm);
+    let impact = |rules: &[&str], args: Value| ask(&on(rules, Arm::Deps), "lf_deps_impact", args);
+    let lib = || json!({"repo": "i/lib"});
+
+    let a = impact(&["i/*"], lib());
+    assert!(reasons(&a).is_empty(), "{a}");
+    assert_eq!(a["ok"]["results"]["total"], json!(2), "{a}");
+
+    // The entry is the one of `lf_deps_dependents`.
+    let rules = &["i/lib", "j/computed"][..];
+    let a = impact(rules, lib());
+    assert_eq!(reasons(&a), ["computed_dependency"], "{a}");
+    assert_eq!(a["ok"]["results"]["total"], json!(0), "{a}");
+    let args = json!({"coordinate": "pypi:left"});
+    let b = ask(&on(rules, Arm::Deps), "lf_deps_dependents", args);
+    assert_eq!(a["ok"]["skipped"], b["ok"]["skipped"], "{a} {b}");
+    assert!(
+        a["text"]
+            .as_str()
+            .unwrap()
+            .contains("j/computed@main:setup.py"),
+        "{a}"
+    );
+
+    // One of an ecosystem that it does not publish to hides nothing, unless a
+    // repository on the way publishes to it.
+    let a = impact(&["i/lib", "j/broken"], lib());
+    assert!(reasons(&a).is_empty(), "{a}");
+    let all = &["i/*", "j/broken"][..];
+    let a = impact(all, lib());
+    assert_eq!(reasons(&a), ["manifest_not_read"], "{a}");
+    let args = json!({"coordinate": "npm:mid"});
+    let b = ask(&on(all, Arm::Deps), "lf_deps_dependents", args);
+    assert_eq!(a["ok"]["skipped"], b["ok"]["skipped"], "{a} {b}");
+    // Who uses that repository is not looked for with a depth of one.
+    let a = impact(all, json!({"repo": "i/lib", "max_depth": 1}));
+    assert!(
+        a["ok"]["skipped"] == json!([]) && a["ok"]["results"]["depth_capped"] == json!(true),
+        "{a}"
+    );
+    let a = impact(all, json!({"repo": "i/mid"}));
+    assert_eq!(reasons(&a), ["manifest_not_read"], "{a}");
+
+    // What it publishes is not known itself.
+    let a = impact(&["k/named", "i/lib"], json!({"repo": "k/named"}));
+    assert_eq!(reasons(&a), ["computed_name"], "{a}");
+
+    // The files of tests count when they are asked for.
+    for (wide, want) in [(false, &[][..]), (true, &["manifest_not_read"])] {
+        let args = json!({"repo": "i/lib", "include_nonprimary": wide});
+        let a = impact(&["i/lib", "j/tests"], args);
+        assert_eq!(reasons(&a), want, "{a}");
+    }
+
+    // The frozen arms answer as they did.
+    for repo in ["i/lib", "k/named"] {
+        let a = ask(
+            &on(&["*/*"], Arm::Deps1),
+            "lf_deps_impact",
+            json!({"repo": repo}),
+        );
+        assert!(reasons(&a).is_empty(), "{a}");
+    }
+}
+
+/// A file of a repository or of a ref that the caller cannot see changes no
+/// byte of what `lf_deps_impact` says.
+#[test]
+fn impact_tells_of_no_hidden_file() {
+    let (dir, bare) = (fixture_dir(), fixture_dir());
+    let all = impact_fixture(&dir, |_| true);
+    let few = impact_fixture(&bare, |id| id.starts_with("i/"));
+    let args = |repo: &str| {
+        let one = json!({"repo": repo, "max_depth": 1});
+        let wide = json!({"repo": repo, "include_nonprimary": true});
+        [json!({"repo": repo}), one, wide]
+    };
+    let calls: Vec<(&str, Value)> = ["i/lib", "i/mid", "i/web", "k/named"]
+        .iter()
+        .flat_map(|r| args(r))
+        .map(|a| ("lf_deps_impact", a))
+        .collect();
+    assert_hidden_is_absent(&all, &few, &["i/*"], &calls);
+    let core = core_on(&all, &all.graph, &["i/*"], Arm::Full);
+    assert!(reasons(&ask(&core, "lf_deps_impact", json!({"repo": "i/lib"}))).is_empty());
+
+    // The same for another ref of a repository that the caller sees.
+    let dir = fixture_dir();
+    let mut lib = repo(&dir, "i/lib", IMPACT[0].1);
+    let hidden = repo(&dir, "i/hidden", IMPACT[3].1);
+    let (to, from) = (dir.join("i_lib"), dir.join("i_hidden"));
+    git(
+        &to,
+        &[
+            "fetch",
+            "-q",
+            from.to_str().unwrap(),
+            "main:refs/heads/secret",
+        ],
+    );
+    lib.refs.push(RefEntry {
+        name: "refs/heads/secret".into(),
+        ..hidden.refs[0].clone()
+    });
+    let f = build(&dir, vec![lib]);
+    let said = |rules: &[&str]| {
+        let core = core_on(&f, &f.graph, rules, Arm::Deps);
+        reasons(&ask(&core, "lf_deps_impact", json!({"repo": "i/lib"})))
+    };
+    assert_eq!(said(&["i/lib"]), ["computed_dependency"]);
+    assert!(said(&["i/lib@refs/heads/main"]).is_empty());
+}

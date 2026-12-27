@@ -1296,7 +1296,8 @@ fn run_python(
             continue;
         };
         let packaged = d.pyproject.or(d.setup_cfg).or(d.setup_py).is_some();
-        for f in &d.reqs {
+        let mut read = HashSet::new();
+        for f in d.reqs.iter().copied() {
             let mut stack = vec![f.path.clone()];
             let mut scope = requirements_scope(&f.path);
             // A requirements file that installs the packaged module itself
@@ -1316,6 +1317,7 @@ fn run_python(
                 scope,
                 &mut stack,
                 &parsed_reqs,
+                &mut read,
                 &by_path,
                 &dir_modules,
             );
@@ -2418,21 +2420,31 @@ fn strip_extras(p: &str) -> &str {
     }
 }
 
+/// The rows of the requirements file `f` for the module of `info`, and of the
+/// files that it includes. `stack` has the files on the way to it, and `read`
+/// what was read for this module: a file gives the same rows and notes when it
+/// is reached again with the same scope and at the same depth, so it is read
+/// once for these, however many ways lead to it.
 #[allow(clippy::too_many_arguments)]
-fn emit_requirements(
+fn emit_requirements<'r>(
     out: &mut Out<'_>,
-    f: &SourceFile,
+    f: &'r SourceFile,
     info: &PyModuleInfo,
     scope: Scope,
     stack: &mut Vec<String>,
     parsed: &HashMap<String, Vec<ReqEntry>>,
-    by_path: &HashMap<&str, &SourceFile>,
+    read: &mut HashSet<(Scope, usize, &'r str)>,
+    by_path: &HashMap<&'r str, &'r SourceFile>,
     dir_modules: &HashMap<String, PyModuleInfo>,
 ) {
+    if !read.insert((scope, stack.len(), &f.path)) {
+        return;
+    }
     let Some(entries) = parsed.get(&f.path) else {
         return;
     };
     for e in entries {
+        step(1);
         match e {
             ReqEntry::Dep(d) => {
                 let d = RawDep {
@@ -2482,7 +2494,17 @@ fn emit_requirements(
                     continue;
                 }
                 stack.push(path);
-                emit_requirements(out, inc, info, scope, stack, parsed, by_path, dir_modules);
+                emit_requirements(
+                    out,
+                    inc,
+                    info,
+                    scope,
+                    stack,
+                    parsed,
+                    read,
+                    by_path,
+                    dir_modules,
+                );
                 stack.pop();
             }
         }
@@ -3080,9 +3102,22 @@ fn parse_pyproject(
         }
     }
     if let Some(groups) = root.get("dependency-groups").and_then(|v| v.as_table()) {
+        // Of two with one name the first counts.
+        let mut by_name: HashMap<String, &toml_lite::Value> = HashMap::new();
+        for (g, v) in groups {
+            by_name.entry(norm_py(g)).or_insert(v);
+        }
         for (g, _) in groups {
             let mut seen = Vec::new();
-            dependency_group(out, f, groups, g, group_scope(g), &mut seen, &mut pep.deps);
+            dependency_group(
+                out,
+                f,
+                &by_name,
+                g,
+                group_scope(g),
+                &mut seen,
+                &mut pep.deps,
+            );
         }
     }
     pep508_array(
@@ -3338,11 +3373,12 @@ fn poetry_items(val: &toml_lite::Value) -> &[toml_lite::Value] {
     val.as_arr().unwrap_or(std::slice::from_ref(val))
 }
 
-/// PEP 735: strings and `{include-group = "..."}`, cycle-safe.
+/// PEP 735: strings and `{include-group = "..."}`, cycle-safe. `groups` has
+/// each by its normalized name.
 fn dependency_group(
     out: &mut Out<'_>,
     f: &SourceFile,
-    groups: &[(String, toml_lite::Value)],
+    groups: &HashMap<String, &toml_lite::Value>,
     name: &str,
     scope: Scope,
     seen: &mut Vec<String>,
@@ -3361,10 +3397,8 @@ fn dependency_group(
         return;
     }
     seen.push(norm.clone());
-    let Some((_, v)) = groups
-        .iter()
-        .find(|(k, _)| Coordinate::new(Ecosystem::Pypi, k).name == norm)
-    else {
+    step(1);
+    let Some(v) = groups.get(&norm) else {
         out.warn(
             f.at(None),
             DiagCode::ParseError,
@@ -9454,6 +9488,8 @@ mod msbuild_cond {
 }
 
 mod toml_lite {
+    use std::collections::HashMap;
+
     /// A TOML value. Strings, arrays and tables are structured; numbers,
     /// booleans and dates are kept as raw text in `Other`. Each carries the
     /// 1-based line it starts on.
@@ -9461,8 +9497,44 @@ mod toml_lite {
     pub enum Value {
         Str(String, u32),
         Arr(Vec<Value>, u32),
-        Table(Vec<(String, Value)>, u32),
+        Table(Table, u32),
         Other(String, u32),
+    }
+
+    /// The keys of a table in the order of the file.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Table {
+        entries: Vec<(String, Value)>,
+        /// Where each key is, once there are more than [`FEW`]: repository
+        /// content is untrusted, and a table can have as many as it likes.
+        index: HashMap<String, usize>,
+    }
+
+    /// So many keys are compared one by one.
+    const FEW: usize = 8;
+
+    impl Table {
+        fn find(&self, key: &str) -> Option<usize> {
+            if self.index.is_empty() {
+                crate::work::step(self.entries.len() + key.len());
+                return self.entries.iter().position(|(k, _)| k == key);
+            }
+            crate::work::step(1 + key.len());
+            self.index.get(key).copied()
+        }
+
+        /// Add `key`, which is not there yet, and say where it is.
+        fn push(&mut self, key: &str, v: Value) -> usize {
+            let at = self.entries.len();
+            self.entries.push((key.to_string(), v));
+            if at == FEW {
+                let all = self.entries.iter().enumerate();
+                self.index = all.map(|(i, (k, _))| (k.clone(), i)).collect();
+            } else if at > FEW {
+                self.index.insert(key.to_string(), at);
+            }
+            at
+        }
     }
 
     impl Value {
@@ -9488,16 +9560,16 @@ mod toml_lite {
 
         pub fn as_table(&self) -> Option<&[(String, Value)]> {
             match self {
-                Value::Table(t, _) => Some(t),
+                Value::Table(t, _) => Some(&t.entries),
                 _ => None,
             }
         }
 
         pub fn get(&self, key: &str) -> Option<&Value> {
-            self.as_table()?
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v)
+            match self {
+                Value::Table(t, _) => t.entries.get(t.find(key)?).map(|(_, v)| v),
+                _ => None,
+            }
         }
 
         pub fn path(&self, keys: &[&str]) -> Option<&Value> {
@@ -9532,8 +9604,6 @@ mod toml_lite {
         max_depth: usize,
     }
 
-    type Entries = Vec<(String, Value)>;
-
     /// Parse `src`. Errors are collected and the parser resynchronizes at the
     /// next table header; whatever parsed is returned.
     pub fn parse(src: &str, max_depth: usize) -> (Value, Vec<Error>) {
@@ -9544,16 +9614,20 @@ mod toml_lite {
             line: 1,
             max_depth,
         };
-        let mut root: Entries = Vec::new();
+        let mut root = Table::default();
         let mut current: Vec<String> = Vec::new();
         let mut errors = Vec::new();
         loop {
-            p.skip_ws_nl_comments();
-            let Some(c) = p.peek() else { break };
-            let res = if c == b'[' {
-                p.header(&mut root).map(|path| current = path)
-            } else {
-                p.key_value(&mut root, &current)
+            // The name of a table can be long and many keys can stand below
+            // it, so it is looked up once for all of them.
+            let res = match navigate(&mut root, &current, p.line) {
+                Ok(table) => p.keys_of(table),
+                Err(m) => Err(p.err(m)),
+            };
+            let res = match res {
+                Ok(()) if p.peek().is_none() => break,
+                Ok(()) => p.header(&mut root).map(|path| current = path),
+                Err(e) => Err(e),
             };
             if let Err(e) = res {
                 errors.push(e);
@@ -9703,7 +9777,7 @@ mod toml_lite {
             }
         }
 
-        fn header(&mut self, root: &mut Entries) -> Result<Vec<String>, Error> {
+        fn header(&mut self, root: &mut Table) -> Result<Vec<String>, Error> {
             let line = self.line;
             self.expect(b'[')?;
             let array = self.peek() == Some(b'[');
@@ -9722,13 +9796,13 @@ mod toml_lite {
                     return Err(self.err("empty table header"));
                 };
                 let t = navigate(root, parent, line).map_err(|m| self.err(m))?;
-                match t.iter_mut().find(|(k, _)| k == last) {
-                    Some((_, Value::Arr(items, _))) => items.push(Value::Table(Vec::new(), line)),
+                let fresh = Value::Table(Table::default(), line);
+                match t.find(last).map(|i| &mut t.entries[i].1) {
+                    Some(Value::Arr(items, _)) => items.push(fresh),
                     Some(_) => return Err(self.err(format!("{last} is not an array of tables"))),
-                    None => t.push((
-                        last.clone(),
-                        Value::Arr(vec![Value::Table(Vec::new(), line)], line),
-                    )),
+                    None => {
+                        t.push(last, Value::Arr(vec![fresh], line));
+                    }
                 }
             } else {
                 navigate(root, &keys, line).map_err(|m| self.err(m))?;
@@ -9736,7 +9810,18 @@ mod toml_lite {
             Ok(keys)
         }
 
-        fn key_value(&mut self, root: &mut Entries, current: &[String]) -> Result<(), Error> {
+        /// The keys up to the next header or the end.
+        fn keys_of(&mut self, table: &mut Table) -> Result<(), Error> {
+            loop {
+                self.skip_ws_nl_comments();
+                if matches!(self.peek(), None | Some(b'[')) {
+                    return Ok(());
+                }
+                self.key_value(table)?;
+            }
+        }
+
+        fn key_value(&mut self, table: &mut Table) -> Result<(), Error> {
             let line = self.line;
             let keys = self.key()?;
             self.skip_ws();
@@ -9744,8 +9829,7 @@ mod toml_lite {
             self.skip_ws();
             let v = self.value(1)?;
             self.expect_eol()?;
-            let t = navigate(root, current, line).map_err(|m| self.err(m))?;
-            insert(t, &keys, v, line).map_err(|m| self.err(m))
+            insert(table, &keys, v, line).map_err(|m| self.err(m))
         }
 
         fn value(&mut self, depth: usize) -> Result<Value, Error> {
@@ -9803,7 +9887,7 @@ mod toml_lite {
                 }
                 Some(b'{') => {
                     self.bump();
-                    let mut entries = Vec::new();
+                    let mut entries = Table::default();
                     loop {
                         self.skip_ws_nl_comments();
                         if self.peek() == Some(b'}') {
@@ -9954,21 +10038,18 @@ mod toml_lite {
     /// The table at `keys` (creating tables; the last element of an array
     /// of tables stands for the array).
     fn navigate<'t>(
-        entries: &'t mut Entries,
+        table: &'t mut Table,
         keys: &[String],
         line: u32,
-    ) -> Result<&'t mut Entries, String> {
+    ) -> Result<&'t mut Table, String> {
         let Some((first, rest)) = keys.split_first() else {
-            return Ok(entries);
+            return Ok(table);
         };
-        let idx = match entries.iter().position(|(k, _)| k == first) {
+        let idx = match table.find(first) {
             Some(i) => i,
-            None => {
-                entries.push((first.clone(), Value::Table(Vec::new(), line)));
-                entries.len() - 1
-            }
+            None => table.push(first, Value::Table(Table::default(), line)),
         };
-        match &mut entries[idx].1 {
+        match &mut table.entries[idx].1 {
             Value::Table(t, _) => navigate(t, rest, line),
             Value::Arr(items, _) => match items.last_mut() {
                 Some(Value::Table(t, _)) => navigate(t, rest, line),
@@ -9978,18 +10059,18 @@ mod toml_lite {
         }
     }
 
-    fn insert(entries: &mut Entries, keys: &[String], v: Value, line: u32) -> Result<(), String> {
+    fn insert(table: &mut Table, keys: &[String], v: Value, line: u32) -> Result<(), String> {
         let Some((first, rest)) = keys.split_first() else {
             return Err("empty key".into());
         };
         if rest.is_empty() {
-            if entries.iter().any(|(k, _)| k == first) {
+            if table.find(first).is_some() {
                 return Err(format!("duplicate key {first}"));
             }
-            entries.push((first.clone(), v));
+            table.push(first, v);
             return Ok(());
         }
-        let t = navigate(entries, std::slice::from_ref(first), line)?;
+        let t = navigate(table, std::slice::from_ref(first), line)?;
         insert(t, rest, v, line)
     }
 }
@@ -11635,6 +11716,102 @@ not a requirement !!
             Scope::Compile
         );
         assert!(dep(&o, Ecosystem::Pypi, "httpx").is_empty());
+    }
+
+    /// Requirements files that all include each other: the work does not grow
+    /// with the number of ways through them, and each has its rows.
+    #[test]
+    fn requirements_that_include_each_other_take_few_steps() {
+        let files = |n: usize| -> Vec<SourceFile> {
+            let text = |i: usize| {
+                let others = (0..n).filter(|j| *j != i);
+                let all: String = others
+                    .map(|j| format!("-r requirements{j}.txt\n"))
+                    .collect();
+                format!("{all}p{i}==1.{i}\n")
+            };
+            (0..n)
+                .map(|i| file(&format!("requirements{i}.txt"), &text(i)))
+                .collect()
+        };
+        let steps = |n: usize| {
+            let files = files(n);
+            crate::work::steps_of(|| drop(run(&files)))
+        };
+        // The text is four times as long, and the files are in one another at
+        // twice as many depths.
+        let (few, many) = (steps(4), steps(8));
+        assert!(many < 10 * few, "{few} {many}");
+        let out = run(&files(40));
+        for i in 0..40 {
+            let rows = dep(&out, Ecosystem::Pypi, &format!("p{i}"));
+            assert_eq!(rows.len(), 1, "{i}");
+        }
+        // A way through more of them than are followed is told.
+        let caps = out.diagnostics.iter();
+        assert!(caps.filter(|d| d.code == DiagCode::DepthCap).count() > 0);
+    }
+
+    /// Two files that include a third: it has one row for each requirement,
+    /// with the strongest of the scopes that it is asked for with.
+    #[test]
+    fn a_requirements_file_that_two_include_has_its_rows_once() {
+        let files = [
+            file("app/requirements.txt", "-r a.txt\n-r b.txt\ntop==1\n"),
+            file("app/requirements/x.txt", "-r ../../lib/requirements.txt\n"),
+            file("app/requirements-dev.txt", "-r requirements.txt\ndev==1\n"),
+            file(
+                "lib/requirements.txt",
+                "-r requirements/one.txt\n-r requirements/two.txt\n",
+            ),
+            file("lib/requirements/one.txt", "-r base.txt\none==1\n"),
+            file("lib/requirements/two.txt", "-r base.txt\ntwo==1\n"),
+            file("lib/requirements/base.txt", "-r end.txt\nbase==1\n"),
+            file("lib/requirements/end.txt", "end==1\n"),
+        ];
+        let out = run(&files);
+        let mut rows: Vec<String> = out
+            .dependencies
+            .iter()
+            .map(|d| format!("{} {} {:?}", d.module.0, d.coordinate.name, d.scope))
+            .collect();
+        rows.sort();
+        let want = [
+            "0 base Compile",
+            "0 dev Dev",
+            "0 end Compile",
+            "0 one Compile",
+            "0 top Compile",
+            "0 two Compile",
+            "1 base Compile",
+            "1 end Compile",
+            "1 one Compile",
+            "1 two Compile",
+        ];
+        assert_eq!(rows, want);
+    }
+
+    /// A file that is first reached at the end of a way that is too long is
+    /// followed on a short one, also in a circle.
+    #[test]
+    fn a_requirements_file_at_the_depth_cap_is_read_again_on_a_short_way() {
+        for last in ["", "-r ../a/requirements.txt\n"] {
+            let files = [
+                ("a", "-r ../b/requirements.txt\n-r ../c/requirements.txt\n"),
+                ("b", "-r ../c/requirements.txt\n"),
+                ("c", "-r ../d/requirements.txt\n"),
+                ("d", &format!("left==1\n{last}")),
+            ]
+            .map(|(dir, text)| file(&format!("{dir}/requirements.txt"), text));
+            let tight = Limits {
+                max_indirection: 2,
+                ..Limits::DEFAULT
+            };
+            let out = run_with(&files, &tight);
+            let module = |d: &&Dependency| out.modules[d.module.0 as usize].path == "a";
+            let left = dep(&out, Ecosystem::Pypi, "left");
+            assert_eq!(left.iter().filter(|d| module(d)).count(), 1, "{last}");
+        }
     }
 
     #[test]
@@ -15588,6 +15765,95 @@ n = "2"
         assert_eq!(v.path(&["ok", "c"]).and_then(|x| x.as_str()), Some("yes"));
         let (_, errs) = toml_lite::parse("x = 1\nx = 2\n", 64);
         assert_eq!(errs.len(), 1);
+    }
+
+    /// A table with many keys, or many tables, and one with a long name: the
+    /// work grows with the size of the file.
+    #[test]
+    fn a_wide_toml_table_takes_few_steps() {
+        type Shape = fn(usize) -> String;
+        let shapes: &[(&str, Shape)] = &[
+            ("keys", |n| {
+                let all: String = (0..n).map(|i| format!("k{i}=1\n")).collect();
+                format!("version = 1\n[a]\n{all}")
+            }),
+            ("tables", |n| {
+                (0..n).map(|i| format!("[k{i}]\nx=1\n")).collect()
+            }),
+            ("lists of tables", |n| {
+                (0..n).map(|i| format!("[[k{i}]]\nx=1\n")).collect()
+            }),
+            ("inline", |n| {
+                let all: Vec<String> = (0..n).map(|i| format!("k{i}=1")).collect();
+                format!("a = {{{}}}\n", all.join(","))
+            }),
+            ("dotted", |n| {
+                (0..n).map(|i| format!("a.k{i}.x=1\n")).collect()
+            }),
+            ("a long name", |n| {
+                let all: String = (0..n).map(|i| format!("k{i}=1\n")).collect();
+                format!("[{}]\n{all}", "a".repeat(8 * n))
+            }),
+        ];
+        for (shape, text) in shapes {
+            let steps = |n: usize| {
+                let text = text(n);
+                crate::work::steps_of(|| {
+                    let (_, errs) = toml_lite::parse(&text, 64);
+                    assert!(errs.is_empty(), "{shape}: {errs:?}");
+                })
+            };
+            let (few, many) = (steps(250), steps(1000));
+            assert!(many < 6 * few, "{shape}: {few} {many}");
+        }
+    }
+
+    /// The keys of a wide table keep their order, and one that is there twice
+    /// or is no table has its error.
+    #[test]
+    fn a_wide_toml_table_keeps_its_order_and_errors() {
+        let keys: Vec<String> = (0..100).map(|i| format!("k{}", 99 - i)).collect();
+        let all: String = keys.iter().map(|k| format!("{k} = \"{k}\"\n")).collect();
+        let src = format!(
+            "[a]\n{all}k7 = 2\n\n[a.k5]\n\n[[a]]\n\n[a.t]\nx = 1\n[[a.t]]\n\n[a.t]\ny = 2\n"
+        );
+        let (v, errs) = toml_lite::parse(&src, 64);
+        let said: Vec<(u32, &str)> = errs.iter().map(|e| (e.line, e.msg.as_str())).collect();
+        let want = [
+            (103, "duplicate key k7"),
+            (105, "k5 is not a table"),
+            (107, "a is not an array of tables"),
+            (111, "t is not an array of tables"),
+        ];
+        assert_eq!(said, want);
+        let a = v.get("a").and_then(|a| a.as_table()).unwrap();
+        let names: Vec<&str> = a.iter().map(|(k, _)| k.as_str()).collect();
+        let want: Vec<&str> = keys.iter().map(String::as_str).chain(["t"]).collect();
+        assert_eq!(names, want);
+        for k in &keys {
+            assert_eq!(v.path(&["a", k]).and_then(|x| x.as_str()), Some(&**k));
+        }
+        assert!(v.path(&["a", "t", "x"]).is_some() && v.path(&["a", "t", "y"]).is_some());
+    }
+
+    /// Many dependency groups take few steps, and of two with one name the
+    /// first counts.
+    #[test]
+    fn many_dependency_groups_take_few_steps() {
+        let py = |n: usize| {
+            let all: String = (0..n).map(|i| format!("g{i} = []\n")).collect();
+            format!("[project]\nname = \"x\"\n[dependency-groups]\n{all}")
+        };
+        let steps = |n: usize| {
+            let files = [file("pyproject.toml", &py(n))];
+            crate::work::steps_of(|| drop(run(&files)))
+        };
+        let (few, many) = (steps(250), steps(1000));
+        assert!(many < 6 * few, "{few} {many}");
+        let twice = "a_b = [\"one\"]\nA-B = [\"two\"]\nc = [{include-group = \"A.b\"}]\n";
+        let out = run(&[file("pyproject.toml", &(py(0) + twice))]);
+        assert!(!dep(&out, Ecosystem::Pypi, "one").is_empty());
+        assert!(dep(&out, Ecosystem::Pypi, "two").is_empty());
     }
 
     #[test]
