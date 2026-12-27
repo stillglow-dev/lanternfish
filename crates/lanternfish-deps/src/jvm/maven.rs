@@ -1423,13 +1423,8 @@ struct Visited {
     profiles: HashSet<(String, String)>,
 }
 
-fn effective<'a>(
-    ctx: &Ctx<'a>,
-    chain: &Chain<'a>,
-    config: Option<&'a MavenConfig>,
-    depth: usize,
-    visited: &mut Visited,
-) -> Effective<'a> {
+/// What a POM is named, and its properties: [`effective`] without what is managed.
+fn named<'a>(ctx: &Ctx<'a>, chain: &Chain<'a>, config: Option<&'a MavenConfig>) -> Effective<'a> {
     let Some(&(_, me)) = chain.links.first() else {
         return Effective {
             config,
@@ -1509,16 +1504,43 @@ fn effective<'a>(
         vague: Vec::new(),
         capped: false,
     };
-    let max = ctx.limits.max_indirection;
     let mut capped = chain.capped;
     let mut ip = |s: &str| {
-        let r = interp(s, &eff.props, max);
+        let r = interp(s, &eff.props, ctx.limits.max_indirection);
         capped |= r.capped;
         r.value
     };
     let group = group.map(|g| ip(&g));
     let artifact = artifact.map(|a| ip(&a));
     let version = version.map(|v| ip(&v));
+    eff.group = group;
+    eff.artifact = artifact;
+    eff.version = version;
+    eff.capped = capped;
+    eff
+}
+
+/// The view of the first POM of `chain`. It has all that its parents and BOMs manage, so
+/// it is not to be kept for each POM of a build: many can have the same parents.
+fn effective<'a>(
+    ctx: &Ctx<'a>,
+    chain: &Chain<'a>,
+    config: Option<&'a MavenConfig>,
+    depth: usize,
+    visited: &mut Visited,
+) -> Effective<'a> {
+    let mut eff = named(ctx, chain, config);
+    let Some(&(_, me)) = chain.links.first() else {
+        return eff;
+    };
+    let open = chain.open();
+    let max = ctx.limits.max_indirection;
+    let mut capped = eff.capped;
+    let mut ip = |s: &str| {
+        let r = interp(s, &eff.props, max);
+        capped |= r.capped;
+        r.value
+    };
 
     // Managed versions: root of the chain first, so children override.
     let mut managed: BTreeMap<ManagedKey, Managed> = BTreeMap::new();
@@ -1708,9 +1730,6 @@ fn effective<'a>(
         Loc::Corpus(r, _) => Some(r.to_string()),
         Loc::Local(_) => None,
     });
-    eff.group = group;
-    eff.artifact = artifact;
-    eff.version = version;
     eff.managed = managed;
     eff.twice = twice;
     eff.corpus_parent = corpus_parent;
@@ -2172,16 +2191,11 @@ pub(crate) fn extract(
 
     // Modules first, so parents and internal links can point at them.
     let mut chains = Vec::with_capacity(poms.len());
-    let mut effs = Vec::with_capacity(poms.len());
+    let mut names = Vec::with_capacity(poms.len());
     let mut idxs: Vec<Option<ModuleIdx>> = Vec::with_capacity(poms.len());
     for (i, p) in poms.iter().enumerate() {
         let chain = ctx.chain(Loc::Local(i), p);
-        let mut visited = Visited::default();
-        if let Some(k) = p.key(limits) {
-            visited.main.insert(k);
-        }
-        let config = ctx.config(Loc::Local(i));
-        let eff = effective(&ctx, &chain, config, 0, &mut visited);
+        let eff = named(&ctx, &chain, ctx.config(Loc::Local(i)));
         let f = sources.get(i).copied();
         let prov = f.map_or_else(
             || Provenance {
@@ -2202,7 +2216,7 @@ pub(crate) fn extract(
             provenance: prov,
         }));
         chains.push(chain);
-        effs.push(eff);
+        names.push((eff.group, eff.artifact));
     }
 
     // Aggregators (<modules>) win over inheritance parents for Module.parent.
@@ -2262,8 +2276,8 @@ pub(crate) fn extract(
 
     // Sibling coordinates for internal resolution.
     let mut sibling: HashMap<(String, String), ModuleIdx> = HashMap::new();
-    for (i, e) in effs.iter().enumerate() {
-        if let (Some(g), Some(a), Some(Some(m))) = (&e.group, &e.artifact, idxs.get(i)) {
+    for (i, name) in names.iter().enumerate() {
+        if let ((Some(g), Some(a)), Some(Some(m))) = (name, idxs.get(i)) {
             if !g.contains("${") && !a.contains("${") {
                 sibling.entry((g.clone(), a.clone())).or_insert(*m);
             }
@@ -2271,11 +2285,17 @@ pub(crate) fn extract(
     }
 
     for (i, p) in poms.iter().enumerate() {
-        let (Some(Some(module)), Some(f), Some(eff), Some(chain)) =
-            (idxs.get(i), sources.get(i), effs.get(i), chains.get(i))
+        let (Some(Some(module)), Some(f), Some(chain)) =
+            (idxs.get(i), sources.get(i), chains.get(i))
         else {
             continue;
         };
+        let mut visited = Visited::default();
+        if let Some(k) = p.key(limits) {
+            visited.main.insert(k);
+        }
+        let config = ctx.config(Loc::Local(i));
+        let eff = &effective(&ctx, chain, config, 0, &mut visited);
         let module = *module;
         let role = classify_role(&p.path);
         let max = limits.max_indirection;
