@@ -584,6 +584,12 @@ impl Reader<'_> {
                             asked.push(turn);
                             out.of.push((turn, Pred::Unknown));
                         }
+                        // Which one it is that is asked is not known.
+                        Some(None)
+                            if place.spread.as_ref().is_some_and(|s| s.over == Over::Any) =>
+                        {
+                            out.more = true;
+                        }
                         Some(None) => out.given.push(Pred::Unknown),
                     }
                 }
@@ -1263,6 +1269,11 @@ impl Reader<'_> {
         };
         // The block that it leaves.
         let level = self.open.iter().rposition(is_left).map_or(0, |k| k + 1);
+        // A script in Kotlin cannot be left itself: it is a function that is not
+        // seen as one, as in a class.
+        if level == 0 && self.kotlin && word == "return" {
+            return;
+        }
         let mut left = Guard::default();
         let mut always = true;
         let outer = level.checked_sub(1).and_then(|k| self.open.get(k));

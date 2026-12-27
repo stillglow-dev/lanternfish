@@ -11,7 +11,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use super::gradle::{
     Kind, NO_MATCH, Tok, Val, call_args, logical_end, split_commas, stmt_start, val_of,
 };
-use super::gradle_receivers::{BY_NAME as CALLS_BY_NAME, Reader, Spread, is_of_the_container};
+use super::gradle_receivers::{
+    BY_NAME as CALLS_BY_NAME, Over, Reader, Spread, is_of_the_container,
+};
 
 // ---------------------------------------------------------------- blocks
 
@@ -746,7 +748,9 @@ impl Sites<'_> {
                 (site.shared, site.of_root) = (shared, of_root && shared);
                 site.cross |= of_another;
                 if shared && !of_root {
-                    let own = || self.reader.place_at(i).spread;
+                    // In a block that is not read it is taken for its own.
+                    let known = |s: &Spread| s.over != Over::Any;
+                    let own = || self.reader.place_at(i).spread.filter(known);
                     site.spread = place.clone().filter(|_| of_another).or_else(own);
                     site.cross |= site.spread.is_some();
                     if site.cross && site.spread.is_none() {
