@@ -321,6 +321,8 @@ use crate::version::{Scheme, Version};
 /// 80: a publication whose call has no closing bracket gets nothing from the start of
 /// the script. And where requirements files include each other in a circle, there is
 /// no note of a chain that is too deep for a file that was read on a shorter way.
+/// There is a limit to what the modules of a snapshot follow of these files, and one
+/// that is over it has a note.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
 pub const RESOLVER_VERSION: &str = "80";
