@@ -1741,6 +1741,25 @@
                     "description": "results.cursor of the previous page, with the same arguments (implies its snapshot; limit may change)",
                     "type": "string"
                   },
+                  "from": {
+                    "description": "a module exactly as an import statement writes it (encoding/json, java.util, lodash, a.b for Python): each row then says whether its file imports it (imported, not_imported, or unknown when the file's imports are not all readable). Nothing is resolved: a file inside the module itself, or one that spells it differently (a relative path), is not_imported",
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "imports": {
+                    "description": "with from: keep only rows with these labels; counts still cover every row. Keep unknown unless you mean to miss files whose imports could not be read",
+                    "items": {
+                      "enum": [
+                        "imported",
+                        "not_imported",
+                        "unknown"
+                      ],
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
                   "limit": {
                     "default": 50,
                     "description": "rows returned",
@@ -2010,7 +2029,7 @@
     },
     "/v1/tools/lf_nav_references": {
       "post": {
-        "description": "Where a symbol is used: code rows first, then unparsed, string, comment and definition rows. Every word-bounded occurrence of symbol in visible content, each with a tier (syntactic: parsed with tree-sitter; search: lexical only) and a role (definition, code, comment, string, or unparsed with a reason). No occurrence is ever dropped for lack of a parse; roles filters explicitly and counts cover every row. col_start/col_end are byte offsets in the line.\nExamples:\n{\"symbol\": \"parseConfig\"}\n{\"symbol\": \"Widget\", \"repo\": \"host/acme/lib\", \"scope\": \"dependents\"}",
+        "description": "Where a symbol is used: code rows first, then unparsed, string, comment and definition rows. Every word-bounded occurrence of symbol in visible content, each with a tier (syntactic: parsed with tree-sitter; search: lexical only) and a role (definition, code, comment, string, or unparsed with a reason). No occurrence is ever dropped for lack of a parse; roles filters explicitly and counts cover every row. col_start/col_end are byte offsets in the line.\nExamples:\n{\"symbol\": \"parseConfig\"}\n{\"symbol\": \"Widget\", \"repo\": \"host/acme/lib\", \"scope\": \"dependents\"}\n{\"symbol\": \"NewDecoder\", \"from\": \"encoding/json\", \"imports\": [\"imported\", \"unknown\"]}",
         "operationId": "lf_nav_references",
         "requestBody": {
           "content": {
@@ -2021,6 +2040,25 @@
                   "cursor": {
                     "description": "results.cursor of the previous page, with the same arguments (implies its snapshot; limit may change)",
                     "type": "string"
+                  },
+                  "from": {
+                    "description": "a module exactly as an import statement writes it (encoding/json, java.util, lodash, a.b for Python): each row then says whether its file imports it (imported, not_imported, or unknown when the file's imports are not all readable). Nothing is resolved: a file inside the module itself, or one that spells it differently (a relative path), is not_imported",
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "imports": {
+                    "description": "with from: keep only rows with these labels; counts still cover every row. Keep unknown unless you mean to miss files whose imports could not be read",
+                    "items": {
+                      "enum": [
+                        "imported",
+                        "not_imported",
+                        "unknown"
+                      ],
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
                   },
                   "limit": {
                     "default": 50,

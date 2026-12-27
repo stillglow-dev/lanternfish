@@ -48,7 +48,7 @@ use std::sync::Arc;
 
 use lanternfish_deps::Scope as DepScope;
 use lanternfish_deps::query::{self, Filters, Visible};
-use lanternfish_nav::{NavRecord, Status, grammar_of};
+use lanternfish_nav::{ImportStatus, NavRecord, Status, grammar_of};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -131,7 +131,12 @@ C, C++), or search-tier comment, string or unparsed (another language, or a \
 file that could not be parsed; reason says why). code is a use or an \
 uncaptured definition, not a resolved reference. lf_nav_definitions lists \
 definitions first, lf_nav_references code first; roles filters explicitly \
-and counts always cover every row. Scope: repo (with ref), or \
+and counts always cover every row. To tell same-named symbols apart, pass \
+from, the defining module as an import statement writes it (encoding/json): \
+each row then says whether its file imports it (imported, not_imported, or \
+unknown when its imports could not all be read; nothing is resolved, so a \
+file inside that module is not_imported), and imports filters on that label. \
+Scope: repo (with ref), or \
 repos/refs/path as search_code, or deps_of_repo/dependents of a repo where \
 the server has a dependency graph.";
 
@@ -216,6 +221,105 @@ impl Tier {
     }
 }
 
+/// Most bytes of `from`.
+pub const MAX_FROM_BYTES: usize = 256;
+
+/// What a file's own import table says about the module asked for with
+/// `from`. It is a label on a row and never drops one: `imports` filters
+/// explicitly, and the counts cover every row.
+///
+/// The module is matched as written, byte for byte: nothing is resolved
+/// to a repository, a package or a file, so the label is a function of
+/// the row's own file and the caller's argument alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportLabel {
+    /// An import statement of the file names the module.
+    Imported,
+    /// Every import of the file was read and none names it. A file of the
+    /// module itself needs no import, and a relative or aliased spelling
+    /// is another string.
+    NotImported,
+    /// The file's imports are not all known: not parsed or parsed with
+    /// errors, a language without import extraction, a dynamic `require(`
+    /// or `import(`, or too many imports.
+    Unknown,
+}
+
+impl ImportLabel {
+    /// Every label, in response order.
+    pub const ALL: [ImportLabel; 3] = [
+        ImportLabel::Imported,
+        ImportLabel::NotImported,
+        ImportLabel::Unknown,
+    ];
+
+    /// The response name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            ImportLabel::Imported => "imported",
+            ImportLabel::NotImported => "not_imported",
+            ImportLabel::Unknown => "unknown",
+        }
+    }
+}
+
+/// Whether an import of `module` (and `member`, when the statement names
+/// one) loads the module `from`, in `grammar`'s own terms:
+///
+/// - the module as written is `from`;
+/// - Java and Python: `module.member` is `from` (`import a.b.C;` imports
+///   the class `a.b.C`; `from a import b` loads `a.b` when it is a
+///   module);
+/// - Python, no member: `module` is inside `from` (`import a.b.c` loads
+///   `a.b`), on a whole dotted component.
+fn loads(grammar: Grammar, module: &[u8], member: Option<&[u8]>, from: &[u8]) -> bool {
+    if module == from {
+        return true;
+    }
+    let dotted = matches!(grammar, Grammar::Java | Grammar::Python);
+    match member {
+        Some(m) if dotted => {
+            from.len() == module.len() + 1 + m.len()
+                && from.starts_with(module)
+                && from[module.len()] == b'.'
+                && from.ends_with(m)
+        }
+        None if grammar == Grammar::Python => {
+            module.len() > from.len() && module.starts_with(from) && module[from.len()] == b'.'
+        }
+        _ => false,
+    }
+}
+
+/// The label of a file with nav source `src` and content `content`.
+fn import_label(
+    src: &Source,
+    grammar: Option<Grammar>,
+    content: &[u8],
+    from: &[u8],
+) -> ImportLabel {
+    let (Source::Parsed(rec), Some(grammar)) = (src, grammar) else {
+        return ImportLabel::Unknown;
+    };
+    let t = &rec.imports;
+    let listed = matches!(t.status, ImportStatus::Complete | ImportStatus::Dynamic);
+    let hit = listed
+        && t.items.iter().any(|i| {
+            loads(
+                grammar,
+                i.module.of(content),
+                i.member.map(|m| m.of(content)),
+                from,
+            )
+        });
+    match (hit, t.status) {
+        (true, _) => ImportLabel::Imported,
+        (false, ImportStatus::Complete) => ImportLabel::NotImported,
+        (false, _) => ImportLabel::Unknown,
+    }
+}
+
 /// Which tool: the order of the roles (§7.2 step 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavTool {
@@ -288,6 +392,14 @@ pub struct NavArgs {
     /// Keep only these roles (counts still cover every row).
     #[serde(default)]
     pub roles: Option<Vec<Role>>,
+    /// A module as an import statement writes it: every row is labelled
+    /// by whether its file imports it.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Keep only rows with these import labels (needs `from`; counts
+    /// still cover every row).
+    #[serde(default)]
+    pub imports: Option<Vec<ImportLabel>>,
     /// Rows returned.
     #[serde(default)]
     pub limit: Option<usize>,
@@ -312,6 +424,10 @@ pub struct Checked {
     pub scope: NavScope,
     /// Sorted, deduplicated.
     pub roles: Option<Vec<Role>>,
+    /// The module of `from`.
+    pub from: Option<String>,
+    /// Sorted, deduplicated.
+    pub imports: Option<Vec<ImportLabel>>,
     /// Rows returned.
     pub limit: usize,
     /// The literal (and the path filter).
@@ -352,6 +468,33 @@ pub fn check(a: &NavArgs, has_graph: bool) -> Result<Checked, ToolError> {
             r.sort();
             r.dedup();
             Some(r)
+        }
+    };
+    if let Some(f) = &a.from {
+        if f.is_empty() {
+            return Err(invalid("from is empty").hint("omit from for no import labels"));
+        }
+        if f.len() > MAX_FROM_BYTES {
+            return Err(invalid(format!("from is over {MAX_FROM_BYTES} bytes")));
+        }
+        if f.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(invalid("from has whitespace or a control character")
+                .hint("pass the module as the import statement writes it, e.g. encoding/json"));
+        }
+    }
+    let imports = match &a.imports {
+        None => None,
+        Some(_) if a.from.is_none() => {
+            return Err(invalid("imports needs from").hint("name the module with from"));
+        }
+        Some(l) if l.is_empty() => {
+            return Err(invalid("imports is empty").hint("omit imports for every row"));
+        }
+        Some(l) => {
+            let mut l = l.clone();
+            l.sort();
+            l.dedup();
+            Some(l)
         }
     };
     let scope = a.scope.unwrap_or(if a.repo.is_some() {
@@ -403,6 +546,8 @@ pub fn check(a: &NavArgs, has_graph: bool) -> Result<Checked, ToolError> {
         symbol: sym.clone(),
         scope,
         roles,
+        from: a.from.clone(),
+        imports,
         limit,
         program,
     })
@@ -649,6 +794,9 @@ pub struct NavRow {
     /// The nav grammar of the path, if it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grammar: Option<&'static str>,
+    /// With `from`: what the file's imports say about that module.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import: Option<ImportLabel>,
 }
 
 /// Exact counts over the uncut, post-ACL set.
@@ -668,6 +816,10 @@ pub struct Counts {
     pub by_role: BTreeMap<&'static str, u64>,
     /// Per tier (both listed).
     pub by_tier: BTreeMap<&'static str, u64>,
+    /// With `from`: per import label (every label listed), over every
+    /// row, whatever the filters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_import: Option<BTreeMap<&'static str, u64>>,
 }
 
 /// Files of the swept set by how they were labelled.
@@ -690,6 +842,12 @@ pub struct NavResults {
     pub tool_order: &'static str,
     /// The explicit `roles` filter, echoed.
     pub roles_filter: Option<Vec<Role>>,
+    /// The module asked with `from`, echoed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// The explicit `imports` filter, echoed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imports_filter: Option<Vec<ImportLabel>>,
     /// The tiers that ran.
     pub tiers_ran: Vec<Tier>,
     /// `available` or `unavailable` (generation-wide, §6.5).
@@ -797,6 +955,16 @@ fn cursor_digest(a: &NavArgs, c: &Checked) -> [u8; 32] {
         .as_ref()
         .map(|r| r.iter().map(|x| x.name().to_string()).collect());
     list_field(&mut h, roles.as_deref());
+    // Appended only when given: a call without `from` keeps its digest.
+    if let Some(f) = &c.from {
+        field(&mut h, b"from");
+        field(&mut h, f.as_bytes());
+        let imports: Option<Vec<String>> = c
+            .imports
+            .as_ref()
+            .map(|l| l.iter().map(|x| x.name().to_string()).collect());
+        list_field(&mut h, imports.as_deref());
+    }
     *h.finalize().as_bytes()
 }
 
@@ -1271,6 +1439,7 @@ struct Pending {
     line: u64,
     col: usize,
     label: Label,
+    import: Option<ImportLabel>,
     doc: DocId,
     range: Range<usize>,
     start: usize,
@@ -1414,6 +1583,11 @@ pub fn call_with_stop(
         files_syntactic: 0,
         files_search: BTreeMap::new(),
     };
+    let mut by_import: Option<BTreeMap<&'static str, u64>> = c
+        .from
+        .as_ref()
+        .map(|_| ImportLabel::ALL.iter().map(|l| (l.name(), 0)).collect());
+    let mut import_memo: HashMap<(DocId, Option<Grammar>), ImportLabel> = HashMap::new();
     let mut stopped_at: Option<(usize, Cut)> = None;
     // Occurrences held (`pending`, and through it every memoized list):
     // bounded by the occurrence budget plus the first file (§18.5).
@@ -1466,6 +1640,21 @@ pub fn call_with_stop(
                 Some(gr) => source_of(ctx.nav(doc, gr)),
             })
             .clone();
+        // The file's import label: from its own record and content only.
+        let import = match &c.from {
+            None => None,
+            Some(from) => Some(match import_memo.get(&(doc, grammar)) {
+                Some(l) => *l,
+                None => {
+                    let l = import_label(&src, grammar, ctx.doc_content(doc)?, from.as_bytes());
+                    import_memo.insert((doc, grammar), l);
+                    l
+                }
+            }),
+        };
+        if let (Some(l), Some(by)) = (import, by_import.as_mut()) {
+            *by.entry(l.name()).or_default() += occs.len() as u64;
+        }
         let mut file_error_region = false;
         for oc in occs.iter() {
             let l = label(&src, oc.start, sym.len());
@@ -1478,6 +1667,7 @@ pub fn call_with_stop(
                 line: oc.line,
                 col: oc.start - oc.range.start,
                 label: l,
+                import,
                 doc,
                 range: oc.range.clone(),
                 start: oc.start,
@@ -1558,6 +1748,9 @@ pub fn call_with_stop(
     if let Some(r) = &c.roles {
         pending.retain(|x| r.contains(&x.label.role));
     }
+    if let Some(keep) = &c.imports {
+        pending.retain(|x| x.import.is_some_and(|l| keep.contains(&l)));
+    }
     let selected = pending.len() as u64;
     // A page after a cursor starts after the cursor's row, by names: rows
     // of the earlier pages are counted, not returned.
@@ -1611,6 +1804,7 @@ pub fn call_with_stop(
             kind: x.label.kind,
             reason: x.label.reason,
             grammar: grammar_of(&g.path).map(Grammar::name),
+            import: x.import,
         };
         used += serde_json::to_vec(&row).map_or(usize::MAX / 2, |v| v.len()) + 1;
         if used + reserve > b.response_bytes && !(paging && rows.is_empty()) {
@@ -1623,6 +1817,8 @@ pub fn call_with_stop(
         symbol: c.symbol.clone(),
         tool_order: which.order_name(),
         roles_filter: c.roles.clone(),
+        from: c.from.clone(),
+        imports_filter: c.imports.clone(),
         tiers_ran: if available {
             vec![Tier::Syntactic, Tier::Search]
         } else {
@@ -1641,6 +1837,7 @@ pub fn call_with_stop(
             before,
             by_role,
             by_tier,
+            by_import,
         },
         coverage,
         scope_notes: notes,
@@ -1764,6 +1961,11 @@ pub fn definitions() -> Vec<Value> {
         "roles": {"type": "array", "minItems": 1,
                   "items": {"type": "string", "enum": ["definition", "code", "comment", "string", "unparsed"]},
                   "description": "keep only these roles; counts still cover every row"},
+        "from": {"type": "string", "minLength": 1, "maxLength": MAX_FROM_BYTES,
+                 "description": "a module exactly as an import statement writes it (encoding/json, java.util, lodash, a.b for Python): each row then says whether its file imports it (imported, not_imported, or unknown when the file's imports are not all readable). Nothing is resolved: a file inside the module itself, or one that spells it differently (a relative path), is not_imported"},
+        "imports": {"type": "array", "minItems": 1,
+                    "items": {"type": "string", "enum": ["imported", "not_imported", "unknown"]},
+                    "description": "with from: keep only rows with these labels; counts still cover every row. Keep unknown unless you mean to miss files whose imports could not be read"},
         "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT,
                   "description": "rows returned"},
         "snapshot": {"type": "string", "description": "snapshot token from an earlier response (pins the index state)"},
@@ -1809,7 +2011,8 @@ pub fn definitions() -> Vec<Value> {
                 "Where a symbol is used: code rows first, then unparsed, string, comment and \
                  definition rows. {common}\nExamples:\n\
                  {{\"symbol\": \"parseConfig\"}}\n\
-                 {{\"symbol\": \"Widget\", \"repo\": \"host/acme/lib\", \"scope\": \"dependents\"}}"
+                 {{\"symbol\": \"Widget\", \"repo\": \"host/acme/lib\", \"scope\": \"dependents\"}}\n\
+                 {{\"symbol\": \"NewDecoder\", \"from\": \"encoding/json\", \"imports\": [\"imported\", \"unknown\"]}}"
             ),
             "inputSchema": schema,
             "annotations": ann("Find references"),
