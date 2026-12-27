@@ -2021,3 +2021,292 @@ fn names_count_where_they_are_in_scope_in_kotlin() {
         ],
     );
 }
+
+/// Arguments and elements that a `*` spreads, lines that a `\` joins, `; else`,
+/// what is taken out of a list, functions, and members that are called as words
+/// of the language.
+#[test]
+fn what_only_a_token_tells_apart_is_read() {
+    check(
+        false,
+        "",
+        "",
+        &[
+            ("def l=['p','q']\ninclude(*l)", ":p@p :q@q"),
+            (
+                "def l=['p','q']\ninclude('r', *l, 's')",
+                ":r@r :p@p :q@q :s@s",
+            ),
+            ("def f(a, b) { include b }\ndef l=['p','q']\nf(*l)", ":q@q"),
+            (
+                "def f(a, b, c) { include c }\ndef l=['p','q']\nf('r', *l)",
+                ":q@q",
+            ),
+            (
+                "def f(String... all) { all.each { include it } }\nf('p','q')",
+                ":p@p :q@q",
+            ),
+            (
+                "def f(String... all) { include all.size() == 2 ? 'p' : 'q' }\nf('p','q')",
+                ":p@p",
+            ),
+            (
+                "def f(a, String... all) { all.each { include it } }\nf('p','q','r')",
+                ":q@q :r@r",
+            ),
+            (
+                "def f(a, String... all) { include all.size() == 0 ? 'p' : 'q' }\nf('r')",
+                ":p@p",
+            ),
+            (
+                "def f(String... all) { all.each { include it } }\ndef l=['p','q']\nf(*l)",
+                ":p@p :q@q",
+            ),
+            (
+                "def f = { a, b -> include b }\ndef l=['p','q']\nf(*l)",
+                ":q@q",
+            ),
+            ("def f(a, b = 'q') { include b }\nf(*['p'])", ":q@q"),
+            (
+                "def f(a) { include a }\ndef f(a, b) { include b }\nf(*['p','q'])",
+                ":q@q",
+            ),
+            (
+                "def a=['p','q']\n[*a, 'r'].each { include it }",
+                ":p@p :q@q :r@r",
+            ),
+            ("def a=['p','q']\ndef b=['r', *a]\ninclude b[1]", ":p@p"),
+            (
+                "def a=['p','q']\ndef b=[*a, *a]\ninclude b.size() == 4 ? 'r' : 's'",
+                ":r@r",
+            ),
+            (
+                "def a=null\ndef b=['p', *[]]\nb.each { include it }",
+                ":p@p",
+            ),
+            ("include 'p', \\\n 'q'", ":p@p :q@q"),
+            ("include 'p' \\\n, 'q'", ":p@p :q@q"),
+            (
+                "def x = 'p' \\\n + 'q'\ninclude x == 'pq' ? 'r' : 's'",
+                ":r@r",
+            ),
+            ("if (true) \\\n include 'p'\ninclude 'q'", ":p@p :q@q"),
+            ("include \\\n 'p'\ninclude 'q'", ":p@p :q@q"),
+            ("if (true) include 'p'; else include 'q'", ":p@p"),
+            ("if (false) include 'p'; else include 'q'", ":q@q"),
+            (
+                "if (false) include 'p'; else if (true) include 'q'; else include 'r'",
+                ":q@q",
+            ),
+            ("if (false) { include 'p' }; else { include 'q' }", ":q@q"),
+            (
+                "['p','q'].each { if (it == 'p') include it; else include 'r' }",
+                ":p@p :r@r",
+            ),
+            (
+                "def a=['p','q','r']\n(a - ['q']).each { include it }",
+                ":p@p :r@r",
+            ),
+            (
+                "def a=['p','q','r']\n(a - 'q').each { include it }",
+                ":p@p :r@r",
+            ),
+            (
+                "def a=['p','q','q','r']\n(a - 'q').each { include it }",
+                ":p@p :r@r",
+            ),
+            (
+                "def a=['p','q']\ndef b = a - ['q']\ninclude a.size() == 2 ? 'r' : 's'",
+                ":r@r",
+            ),
+            ("def a=['p','q']\na -= 'p'\na.each { include it }", ":q@q"),
+            (
+                "def a=['p','q'] as Set\n(a - ['p']).each { include it }",
+                ":q@q",
+            ),
+            (
+                "def a=['p','q','r']\n(a - ['q'] - 'r').each { include it }",
+                ":p@p",
+            ),
+            (
+                "def a=['p','q','r']\na.minus(['q','r']).each { include it }",
+                ":p@p",
+            ),
+            (
+                "def a=['p','q']\ndef b=['q','r']\n(a + b - ['q']).each { include it }",
+                ":p@p :r@r",
+            ),
+            (
+                "def x = 'p'\ndef f() { try { include x } catch (Exception e) { include 'q' } }\nf()",
+                ":q@q",
+            ),
+            ("ext.x = 'p'\ndef f() { include x }\nf()", ":p@p"),
+            ("def x = 'p'\ndef f = { include x }\nf()", ":p@p"),
+            ("def x = 'p'\ndef f(x) { include x }\nf('q')", ":q@q"),
+            (
+                "def x = 'p'\ndef f() { def x = 'q'; include x }\nf()\ninclude x",
+                ":q@q :p@p",
+            ),
+            ("def x = 'p'\ndef f = { x = 'q' }\nf()\ninclude x", ":q@q"),
+            (
+                "def m=[if: 'p', else: 'q']\ninclude m.if, m.else",
+                ":p@p :q@q",
+            ),
+            (
+                "class X { def a(x) { x() } ; def 'else'(c) { c() } }\nnew X().else { include 'p' }\ninclude 'q'",
+                ":p@p :q@q",
+            ),
+            (
+                "def m=[return: 'p']\ninclude m.return\ninclude 'q'",
+                ":p@p :q@q",
+            ),
+            (
+                "def m=[while: 'p', do: 'q', try: 'r']\ninclude m.while\ninclude m.do\ninclude m.try",
+                ":p@p :q@q :r@r",
+            ),
+            (
+                "def m=[switch: 'p', case: 'q', default: 'r', in: 's', new: 't']\ninclude m.switch, m.case, m.default, m.in, m.new",
+                ":p@p :q@q :r@r :s@s :t@t",
+            ),
+            (
+                "def m=[def: 'p', as: 'q']\ninclude m.def\ninclude m.as",
+                ":p@p :q@q",
+            ),
+        ],
+    );
+    check(
+        true,
+        "",
+        "",
+        &[
+            (
+                "fun f(vararg all: String) { all.forEach { include(it) } }\nf(\"p\", \"q\")",
+                ":p@p :q@q",
+            ),
+            (
+                "fun f(a: String, vararg all: String) { all.forEach { include(it) } }\nf(\"p\", \"q\", \"r\")",
+                ":q@q :r@r",
+            ),
+            (
+                "fun f(vararg all: String) { include(if (all.size == 2) \"p\" else \"q\") }\nf(\"p\", \"q\")",
+                ":p@p",
+            ),
+            ("val l = arrayOf(\"p\", \"q\")\ninclude(*l)", ":p@p :q@q"),
+            (
+                "val l = arrayOf(\"p\", \"q\")\ninclude(\"r\", *l)",
+                ":r@r :p@p :q@q",
+            ),
+            (
+                "fun f(vararg all: String) { all.forEach { include(it) } }\nval l = arrayOf(\"p\", \"q\")\nf(*l)",
+                ":p@p :q@q",
+            ),
+            (
+                "val l = listOf(\"p\", \"q\", \"r\")\n(l - \"q\").forEach { include(it) }",
+                ":p@p :r@r",
+            ),
+            (
+                "val l = listOf(\"p\", \"q\", \"q\")\n(l - \"q\").forEach { include(it) }",
+                ":p@p :q@q",
+            ),
+            (
+                "val l = listOf(\"p\", \"q\", \"r\")\n(l - listOf(\"q\", \"r\")).forEach { include(it) }",
+                ":p@p",
+            ),
+            ("if (false) include(\"p\"); else include(\"q\")", ":q@q"),
+            (
+                "if (true) { include(\"p\") }; else { include(\"q\") }",
+                ":p@p",
+            ),
+            (
+                "var x = \"p\"\nfun f() { x = \"q\" }\nf()\ninclude(x)",
+                ":q@q",
+            ),
+            ("val x = \"p\"\nfun f() { include(x) }\nf()", ":p@p"),
+        ],
+    );
+}
+
+/// A list, a map or a property that is changed where that may not be run, and a
+/// function that does not see a variable of the script.
+#[test]
+fn what_may_be_changed_is_not_known() {
+    check(
+        false,
+        "",
+        "",
+        &[
+            ("def b=[*('p'..'q')]\nb.each { include it }", ""),
+            (
+                "@groovy.transform.Field def x = 'p'\ndef f() { include x }\nf()",
+                "",
+            ),
+            (
+                "def m=[if: { it }, for: 'q']\ninclude m.if('p')\ninclude m.for",
+                "",
+            ),
+            (
+                "def l=['p']\nif (System.getenv('NOPE')) l << 'q'\nl.each { include it }",
+                "",
+            ),
+            (
+                "def l=['p']\nif (System.getenv('NOPE')) l = ['q']\nl.each { include it }",
+                "",
+            ),
+            (
+                "def m=[a:'p']\nif (System.getenv('NOPE')) m.a = 'q'\ninclude m.a",
+                "",
+            ),
+            (
+                "def m=[a:'p']\nif (System.getenv('NOPE')) m.b = 'q'\ninclude m.a",
+                "",
+            ),
+            (
+                "ext.x='p'\nif (System.getenv('NOPE')) ext.x = 'q'\ninclude x",
+                "",
+            ),
+            (
+                "ext.x=['p']\nif (System.getenv('NOPE')) x << 'q'\nx.each { include it }",
+                "",
+            ),
+            (
+                "def l=['p','q']\nif (System.getenv('NOPE')) l.remove('q')\nl.each { include it }",
+                "",
+            ),
+            (
+                "def l=['p']\ndef k=l\nif (System.getenv('NOPE')) k.add('q')\nl.each { include it }",
+                "",
+            ),
+            (
+                "gradle.ext.x='p'\nif (System.getenv('NOPE')) gradle.ext.x = 'q'\ninclude gradle.ext.x",
+                "",
+            ),
+            (
+                "def l=['p']\nif (System.getenv('NOPE')) { l.clear() }\ndef k = l.size() == 1 ? 'r' : 's'\ninclude k",
+                "",
+            ),
+        ],
+    );
+    check(
+        true,
+        "",
+        "",
+        &[
+            (
+                "fun f(vararg all: String, last: String) { include(last) }\nf(\"p\", \"q\", last = \"r\")",
+                "",
+            ),
+            (
+                "val l = mutableListOf(\"p\")\nif (System.getenv(\"NOPE\") != null) l.add(\"q\")\nl.forEach { include(it) }",
+                "",
+            ),
+            (
+                "val m = mutableMapOf(\"a\" to \"p\")\nif (System.getenv(\"NOPE\") != null) m[\"a\"] = \"q\"\ninclude(m[\"a\"]!!)",
+                "",
+            ),
+            (
+                "class X { fun `else`(f: () -> Unit) { f() } ; val `if` = \"q\" }\nX().`else` { include(\"p\") }\ninclude(X().`if`)",
+                ":p@p",
+            ),
+        ],
+    );
+}

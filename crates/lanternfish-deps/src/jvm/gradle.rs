@@ -598,7 +598,8 @@ pub(super) fn logical_end(toks: &[Tok], m: &[usize], start: usize, stop_at_brace
         let Some(next) = toks.get(last + 1) else {
             return toks.len();
         };
-        let cont = [',', '.', '=', '+', '?', ':', '-', '*', '&', '|']
+        // In Groovy a `\` joins the next line to its own.
+        let cont = [',', '.', '=', '+', '?', ':', '-', '*', '&', '|', '\\']
             .iter()
             .any(|&c| lt.is_p(c))
             || next.is_p('.')

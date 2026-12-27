@@ -315,7 +315,9 @@ use crate::version::{Scheme, Version};
 /// installs that chooses among several versions again has a row. 76 was taken beside
 /// it.
 /// 79: with more entries in the table of Poetry than are looked at for a list of
-/// `[project]`, it is not certain which of them counts.
+/// `[project]`, it is not certain which of them counts. And a condition in a loop of a
+/// Gradle script counts for the projects that its texts name, one that looks if a
+/// project is there is told from one on its name, and a `\` goes on with a line.
 /// Raise it with every change of these rules: only facts of the same version
 /// are served ([`store::build_facts_missing`]).
 pub const RESOLVER_VERSION: &str = "79";

@@ -1,6 +1,6 @@
 //! Loops, and what decides in them, as Gradle 7.6, 8.14 and 9.2 have it.
 
-use super::blocks::{check, check_each};
+use super::blocks::{check, check_each, gives};
 use super::{one, raw, rows_of_c, run};
 
 /// The rows of `g:c` that settings give the scripts in `mods`, as folder and
@@ -663,6 +663,11 @@ fn a_property_of_one_project_is_none_of_the_others() {
             "subprojects { ext.v = z ? '2' : '1' }\n@",
             "a=2 | 1 a/x=2 | 1 b=2 | 1",
         ),
+        // It is read between the two.
+        (
+            "subprojects { ext.v = '1' }\nsubprojects { @ }\nsubprojects { ext.v = '2' }",
+            "a=1 | 2 a/x=1 | 2 b=1 | 2",
+        ),
         // A variable of the script comes before all of them.
         (
             "def v = '1'\nproject(':a') { ext.v = '2' }\n@",
@@ -834,6 +839,11 @@ fn what_a_project_is_asked_to_have_is_looked_for() {
         "subprojects {{ afterEvaluate {{ if (!plugins.hasPlugin('java')) {{ {dep} }} }} }}\n"
     );
     assert_eq!(rows(&not, "plugins { id 'java' }", false), [b]);
+    let none = not.replace(
+        "!plugins.hasPlugin('java')",
+        "extensions.findByName('java') == null",
+    );
+    assert_eq!(rows(&none, "plugins { id 'java' }", false), [b]);
     let named = format!(
         "subprojects {{ afterEvaluate {{ p ->\n def e = p.extensions.findByName('android')\n if (e != null && p.name == 'a') p.{dep} }} }}\n"
     );
@@ -947,13 +957,18 @@ fn what_is_long_is_read_in_time() {
                 ("build.gradle", root.as_str()),
                 ("a/build.gradle", ""),
             ];
-            let all = (0..3).map(|_| super::timed(&files).1);
-            all.min().unwrap_or_default().as_secs_f64()
+            super::timed(&files).1.as_secs_f64()
         };
-        let (half, whole) = (time(n / 4), time(n));
         // Four times as long, with room for a machine that does more; a square
-        // would be sixteen.
-        if whole > 9.0 * half + 0.05 {
+        // would be sixteen. What else the machine does only adds to a time, so
+        // the least of some counts.
+        let (mut half, mut whole) = (f64::MAX, f64::MAX);
+        let in_step = (0..12).any(|_| {
+            half = half.min(time(n / 4));
+            whole = whole.min(time(n));
+            whole <= 9.0 * half + 0.05
+        });
+        if !in_step {
             bad.push(format!(
                 "{name}: {half:.3} s, and four times as long {whole:.3} s"
             ));
@@ -1014,5 +1029,575 @@ fn what_is_too_long_is_told_and_open() {
             .iter()
             .any(|d| d.message.contains("than are followed"));
         assert_eq!(is, told, "{start}");
+    }
+}
+
+/// Words of the language where they are a member, `; else`, lines that a `\`
+/// joins, and lists that are put together or may be changed.
+#[test]
+fn what_only_a_token_tells_apart_is_read() {
+    check(
+        false,
+        &[
+            (
+                "subprojects { if (name == 'a') println 'x'; else @D@ }",
+                "b c-bom",
+            ),
+            (
+                "subprojects { if (name == 'a') { println 'x' }; else { @D@ } }",
+                "b c-bom",
+            ),
+            (
+                "subprojects { if (name == 'a') { println 'x' }\n else if (name == 'b') @D@\n else println 'y' }",
+                "b",
+            ),
+            (
+                "subprojects { if (name == 'a') println 'x'; else if (name == 'b') println 'y'; else @D@ }",
+                "c-bom",
+            ),
+            (
+                "subprojects { if (name == 'a') \\\n return\n @D@ }",
+                "b c-bom",
+            ),
+            (
+                "subprojects { if (name \\\n == 'a') return\n @D@ }",
+                "a? b? c-bom?",
+            ),
+            (
+                "class X { def 'if'(a) { this }\n def 'else'(c) { c() } }\nsubprojects { def x = new X(); x.if(name == 'a'); @D@ }",
+                "a b c-bom",
+            ),
+            (
+                "class X { def 'if'(a) { this }\n def 'else'(c) { c() } }\nsubprojects { def x = new X(); x.else { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "subprojects { def x = [return: 1]; if (name == 'a') { x.return }\n @D@ }",
+                "a b c-bom",
+            ),
+            (
+                "subprojects { def x = [return: 1]; x.return\n @D@ }",
+                "a b c-bom",
+            ),
+            (
+                "def l = ['a', 'b']\n(l - 'a').each { project(\":$it\") { @D@ } }",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "def l = ['a', 'b']\n(l - ['a']).each { project(\":$it\") { @D@ } }",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "def l = ['a', 'b'] - 'a'\nl.each { project(\":$it\") { @D@ } }",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "configure(subprojects - [project(':a')]) { @D@ }",
+                "b c-bom",
+            ),
+            (
+                "def l = ['a']\nif (System.getenv('NOPE')) l << 'b'\nsubprojects { if (name in l) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "def l = ['a', 'b']\nif (System.getenv('NOPE')) l.remove('b')\nl.each { project(\":$it\") { @D@ } }",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "def l = ['a']\nif (System.getenv('NOPE')) l = ['b']\nsubprojects { if (l.contains(name)) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "ext.l = ['a']\nif (System.getenv('NOPE')) ext.l = ['b']\nsubprojects { if (rootProject.l.contains(name)) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "def m = [a: 1]\nif (System.getenv('NOPE')) m.b = 2\nsubprojects { if (m.containsKey(name)) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "def x = 'a'\nif (System.getenv('NOPE')) x = 'b'\nsubprojects { if (name == x) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "def x = 'a'\ndef f(p) { p.name == 'a' }\nsubprojects { if (f(it)) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "def l = ['a']\ndef k = l\nif (System.getenv('NOPE')) k << 'b'\nsubprojects { if (name in l) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "def l = ['a']\ndef k = l\ndef j = k\nif (System.getenv('NOPE')) j.add('b')\n['a', 'b'].each { n -> if (n in l) { project(\":$n\") { @D@ } } }",
+                "a? b?",
+            ),
+            (
+                "def l = ['a', 'b']\nconfigure([*l, 'c-bom'].collect { project(\":$it\") }) { @D@ }",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "def l = [project(':a')]\nconfigure([*l, project(':b')]) { @D@ }",
+                "a b",
+            ),
+            (
+                "def skip(p) { return p.name == 'a' }\nsubprojects { p -> if (skip(p)) return\n @D@ }",
+                "a? b? c-bom?",
+            ),
+            (
+                "def all(String... n) { n.each { x -> project(\":$x\") { @D@ } } }\nall('a', 'b')",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "def l = ['a', 'b']\n[*l, 'c-bom'].each { project(\":$it\") { @D@ } }",
+                "a b c-bom",
+            ),
+            (
+                "def l = ['a', 'b']\nconfigure([*l].collect { project(\":$it\") }) { @D@ }",
+                "a? b? c-bom? root?",
+            ),
+        ],
+    );
+    check(
+        true,
+        &[
+            (
+                "subprojects { if (name == \"a\") println(\"x\"); else @D@ }",
+                "b c-bom",
+            ),
+            (
+                "subprojects { if (name == \"a\") { println(\"x\") }\n else if (name == \"b\") @D@\n else println(\"y\") }",
+                "b",
+            ),
+            (
+                "class X { fun `if`(a: Boolean) = this\n fun `else`(c: () -> Unit) { c() } }\nsubprojects { val x = X(); x.`if`(name == \"a\"); @D@ }",
+                "a b c-bom",
+            ),
+            (
+                "val l = listOf(\"a\", \"b\")\n(l - \"a\").forEach { project(\":$it\") { @D@ } }",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "val l = mutableListOf(\"a\")\nif (System.getenv(\"NOPE\") != null) l.add(\"b\")\nsubprojects { if (name in l) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "var x = \"a\"\nif (System.getenv(\"NOPE\") != null) x = \"b\"\nsubprojects { if (name == x) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "fun all(vararg n: String) { n.forEach { project(\":$it\") { @D@ } } }\nall(\"a\", \"b\")",
+                "a? b? c-bom? root?",
+            ),
+        ],
+    );
+}
+
+/// More of the same: each of these is told from the one beside it by one thing.
+#[test]
+fn what_decides_is_told_from_what_looks_like_it() {
+    check(
+        false,
+        &[
+            ("subprojects { name != 'a' && name != 'b' && @D@ }", "c-bom"),
+            (
+                "subprojects { name == 'a' || name == 'b' && @D@ }",
+                "a? b? c-bom?",
+            ),
+            (
+                "afterEvaluate { if (plugins.hasPlugin('zz')) { @D@ } }",
+                "root",
+            ),
+            (
+                "def foo(c) { c.delegate = [name: 'a']; c.resolveStrategy = 1; c() }\nsubprojects { p -> foo { if (name == 'a') return\n p.@D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "subprojects { switch (z ?: 'k') { case 'k': if (name == 'a') break\n @D@ } }",
+                "b c-bom",
+            ),
+            (
+                "['a', 'b'].each { n -> if (\"$n\" in ['a']) return\n project(\":$n\").@D@ }",
+                "a? b?",
+            ),
+            (
+                "['a', 'b', 'c-bom'].each { n -> if (n.startsWith('c')) return\n project(\":$n\").@D@ }",
+                "a b",
+            ),
+            (
+                "['a', 'b', 'c-bom'].each { n -> if (n.endsWith('m')) return\n project(\":$n\").@D@ }",
+                "a b",
+            ),
+            (
+                "subprojects { if (name != 'b') if (name != 'a') println 'x'\n @D@ }",
+                "a b c-bom",
+            ),
+            ("if (name ==~ /zz.*/) { println 'x' }\n@D@", "root"),
+            ("if (name ==~ /r.*/) { @D@ }", "root?"),
+            ("if (name.length() > 3 || name ==~ /r.*/) { @D@ }", "root?"),
+            ("if (z.length() > 3) { @D@ }", "root"),
+            (
+                "def l = ['a']\nif (l.contains('b')) l << 'c-bom'\nl << 'b'\nsubprojects { if (name in l) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "['a', 'b'].each { n -> subprojects { p -> if (n == 'a') if (p.name == 'b') return\n p.@D@ } }",
+                "a b? c-bom",
+            ),
+            (
+                "subprojects { if (name != 'b') if (name == 'a') return\ndependencies.api 'g:c:1' }",
+                "b c-bom",
+            ),
+        ],
+    );
+    // Which of two loops leaves out the project is not told apart.
+    let two = gives(
+        false,
+        "['a', 'b'].each { n -> subprojects { p -> if (n == 'a' && p.name == 'a') return\n p.@D@ } }",
+    );
+    assert!(two.contains("a?"), "{two}");
+    check(
+        true,
+        &[
+            (
+                "fun setOf(vararg x: String) = emptySet<String>()\nlistOf(\"a\", \"b\").forEach { n -> if (n in setOf(\"a\")) return@forEach\n project(\":$n\") { @D@ } }",
+                "a? b?",
+            ),
+            (
+                "val m = \"a\"\nlistOf(z).forEach { m -> listOf(\"a\", \"b\").forEach { n -> if (n != m) project(\":$n\") { @D@ } } }",
+                "a? b?",
+            ),
+            (
+                "subprojects { fun f(n: String): Triple<Map<String, List<String>>, List<String>, Set<String>>? { if (name == \"a\") return null\n return null }\n @D@ }",
+                "a b c-bom",
+            ),
+            (
+                "fun f(n: String): List<*>? { if (name == \"a\") return null\n return null }\n@D@",
+                "root",
+            ),
+        ],
+    );
+}
+
+/// More conditions around one another than are followed.
+#[test]
+fn more_conditions_than_are_followed_are_told() {
+    let root = |n: usize| {
+        let open: String = (0..n).map(|i| format!("if (name != 'x{i}') {{ ")).collect();
+        let dep = "dependencies { api 'g:c:1' }";
+        format!("subprojects {{ {open}{dep}{} }}\n", " }".repeat(n))
+    };
+    for (n, want) in [(60, "a/build.gradle"), (70, "a/build.gradle?")] {
+        let root = root(n);
+        let files = [
+            ("settings.gradle", "include 'a'\n"),
+            ("build.gradle", root.as_str()),
+            ("a/build.gradle", ""),
+        ];
+        assert_eq!(rows_of_c(&files), [want], "{n}");
+        let told = format!("{:?}", run(&files).diagnostics);
+        assert_eq!(told.contains("than are followed"), n > 64, "{told}");
+    }
+}
+
+/// A loop in a loop over projects.
+#[test]
+fn a_condition_on_the_outer_loop_counts_in_the_inner_one() {
+    let dep = "dependencies { api 'g:c:1' }";
+    let mut bad = Vec::new();
+    for (root, want) in [
+        (
+            "subprojects { p -> p.subprojects { q -> if (p.name == 'a') q.@ } }",
+            "a/x? a? b/y? b?",
+        ),
+        (
+            "subprojects { p -> if (p.name == 'a') p.subprojects { q -> q.@ } }",
+            "a/x? a? b/y? b?",
+        ),
+        (
+            "['a', 'b'].each { n -> project(\":$n\").subprojects { if (n == 'a') return\n @ } }",
+            "b/y",
+        ),
+        (
+            "['a', 'b'].each { n -> if (n != 'a') project(\":$n\").subprojects { @ } }",
+            "b/y",
+        ),
+        (
+            "['a', 'b'].each { n -> if (n == 'z') project(\":$n\").subprojects { @ } }",
+            "root?",
+        ),
+        (
+            "['a', 'b'].each { n -> if (n != 'a') project(\":$n\").allprojects { @ } }",
+            "b b/y",
+        ),
+        (
+            "['a', 'b'].each { n -> if (n =~ 'a') project(\":$n\").subprojects { @ } }",
+            "a/x? b/y?",
+        ),
+        (
+            "subprojects { p -> p.childProjects.values().each { q -> if (p.name == 'a') q.@ } }",
+            "a/x? a? b/y? b?",
+        ),
+        (
+            "allprojects { p -> p.childProjects.values().each { q -> q.@ } }",
+            "a a/x b b/y",
+        ),
+        (
+            "allprojects { p -> if (p.name == 'a') p.childProjects.values().each { q -> q.@ } }",
+            "a/x? a? b/y? b?",
+        ),
+        ("childProjects.values().each { q -> q.@ }", "a b"),
+        (
+            "['a', 'b'].each { n -> project(\":$n\") { p -> if (p.name == 'a') p.subprojects { @ } } }",
+            "a/x?",
+        ),
+        (
+            "configure([project(':a'), project(':b')]) { p -> if (p.name == 'a') p.allprojects { @ } }",
+            "a/x? a? b/y? b?",
+        ),
+    ] {
+        let root = root.replace('@', dep);
+        let rows = rows_of_c(&[
+            ("settings.gradle", "include 'a', 'b', 'a:x', 'b:y'\n"),
+            ("build.gradle", root.as_str()),
+            ("a/build.gradle", ""),
+            ("a/x/build.gradle", ""),
+            ("b/build.gradle", ""),
+            ("b/y/build.gradle", ""),
+        ]);
+        let mut rows: Vec<String> = (rows.iter())
+            .map(|row| match row.strip_prefix("build.gradle") {
+                Some(open) => format!("root{open}"),
+                None => row.replace("/build.gradle", ""),
+            })
+            .collect();
+        rows.sort();
+        let is = rows.join(" ");
+        if is != want {
+            bad.push(format!("{root}\n  is   {is}\n  want {want}"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Only the configurations count that the condition leaves of the loop.
+#[test]
+fn a_condition_on_the_name_of_a_configuration_counts() {
+    let is_forced = |rule: &str| {
+        let root = format!(
+            "apply plugin: 'java'\ndependencies {{ runtimeOnly 'g:c:1' }}\n['compileClasspath', 'runtimeClasspath'].each {{ c -> {rule} }}\n"
+        );
+        let out = run(&[("build.gradle", root.as_str())]);
+        format!("{:?}", out.together).contains("force=2")
+    };
+    let force = "configurations[c].resolutionStrategy.force 'g:c:2'";
+    assert!(is_forced(force));
+    for (cond, want) in [
+        ("if (c == 'compileClasspath')", false),
+        ("if (c == 'runtimeClasspath')", true),
+        ("if (c == 'runtimeClasspath') return\n", false),
+        ("if (c == 'compileClasspath') return\n", true),
+        ("if (c =~ 'r')", true),
+    ] {
+        assert_eq!(is_forced(&format!("{cond} {force}")), want, "{cond}");
+        let kept = format!(
+            "def k = configurations[c]\n k.resolutionStrategy.force 'g:z:1'\n {cond} k.resolutionStrategy.force 'g:c:2'"
+        );
+        assert_eq!(is_forced(&kept), want, "{cond}");
+    }
+}
+
+/// Whether a loop over files takes a folder is known where its patterns are.
+#[test]
+fn a_pattern_that_is_not_read_leaves_the_folder_open() {
+    let rows = |files: &str, does: &str, root: &str| {
+        let settings = format!(
+            "include 'mods:x', 'a'\ndef l = ['q/build.gradle']\nif (z) l << '*/build.gradle'\n{files}.each {{ f -> {does} }}\n"
+        );
+        let root = format!("{root} {{ dependencies {{ api 'g:c:1' }} }}\n");
+        rows_of_c(&[
+            ("settings.gradle", settings.as_str()),
+            ("build.gradle", root.as_str()),
+            ("a/build.gradle", ""),
+            ("mods/x/build.gradle", ""),
+        ])
+    };
+    let lib = "def n = \"lib-${f.parentFile.name}\"; include n; project(\":$n\").projectDir = f.parentFile";
+    let (known, open) = (["mods/x/build.gradle"], ["mods/x/build.gradle?"]);
+    for (files, want) in [
+        ("fileTree(dir: 'mods', include: 'q/build.gradle')", known),
+        ("fileTree(dir: 'mods', includes: ['q/build.gradle'])", known),
+        ("fileTree(dir: 'mods', exclude: 'x')", known),
+        ("fileTree(dir: 'mods', include: '*/build.gradle')", open),
+        (
+            "fileTree(dir: 'mods', includes: ['q/build.gradle', z])",
+            open,
+        ),
+        (
+            "fileTree(dir: 'mods', include: 'q/build.gradle', includes: l)",
+            open,
+        ),
+        (
+            "fileTree('mods').matching { include 'q/build.gradle', z }",
+            open,
+        ),
+        (
+            "fileTree('mods') { include 'q/build.gradle'; if (z) include 'x' }",
+            open,
+        ),
+    ] {
+        assert_eq!(
+            rows(
+                files,
+                lib,
+                "configure(subprojects.findAll { it.name == 'x' })"
+            ),
+            want,
+            "{files}"
+        );
+    }
+    let does = "project(':a').buildFileName = 'z.gradle'";
+    for (files, want) in [
+        ("fileTree('mods')", "a/build.gradle"),
+        ("fileTree('mods').matching { include z }", "a/build.gradle?"),
+    ] {
+        assert_eq!(rows(files, does, "project(':a')"), [want], "{files}");
+    }
+}
+
+/// A project that a variable of a loop holds is the one of that text, and a
+/// condition on it counts. By Gradle 7.6, 8.14 and 9.2.
+#[test]
+fn a_condition_on_a_project_in_a_variable_of_a_loop_counts() {
+    let of = |rest: &str| format!("['a', 'b'].each {{ n -> def p = project(\":$n\")\n {rest} }}");
+    let groovy = [
+        ("if (p.name == 'a') return\n p.@D@", "b"),
+        ("if (p.name in ['a']) return\n p.@D@", "b"),
+        ("if (p.name.startsWith('a')) return\n p.@D@", "b"),
+        ("if (p.name.endsWith('b')) return\n p.@D@", "a"),
+        ("if (p.name.contains('b')) return\n p.@D@", "a"),
+        ("if (p.path == ':a') return\n p.@D@", "b"),
+        ("if (p.path in [':a']) return\n p.@D@", "b"),
+        ("if (p.name == 'z' || p.name == 'a') return\n p.@D@", "b"),
+        ("if (p.name != 'z' && p.name != 'a') p.@D@", "b"),
+        ("if (p == project(':a')) return\n p.@D@", "b"),
+        ("if (p != project(':a')) p.@D@", "b"),
+        ("if (p.is(project(':a'))) return\n p.@D@", "a? b?"),
+        ("if (p.name =~ /^a/) return\n p.@D@", "a? b?"),
+        ("afterEvaluate { if (p.name == 'a') return\n p.@D@ }", "b"),
+        ("configure(p) { if (p.name != 'a') { @D@ } }", "b"),
+        ("configure(p) { if (name == 'a') return\n @D@ }", "b"),
+        ("p.with { if (name == 'a') return\n p.@D@ }", "b"),
+        ("p.with { if (name == 'a') return\n @D@ }", "b"),
+        (
+            "p.with { if (name == 'a' && n == 'b') return\n p.@D@ }",
+            "a b",
+        ),
+        ("def q = p\n if (q.name == 'a') return\n p.@D@", "b"),
+        ("while (p.name != 'a') { p.@D@\n break }", "b"),
+        ("if (p.hasProperty('z')) return\n p.@D@", "a b"),
+        ("if (p != null) p.@D@", "a b"),
+        ("if (!p) return\n p.@D@", "a b"),
+        // It is there, and what would come without it is not known.
+        ("if (p == null) return\n p.@D@", "a b"),
+        ("if (p != null) return\n p.@D@", "a? b?"),
+        (
+            "if (p != null) { p.@D@ } else { project(':c-bom').@D@ }",
+            "a b c-bom?",
+        ),
+        ("def s = p != null\n if (!s) p.@D@", "a? b?"),
+        ("def s = p != null\n if (!(s)) return\n p.@D@", "a b"),
+        ("if (p != null && p.name == 'a') return\n p.@D@", "b"),
+        ("if (p == null || p.name == 'a') return\n p.@D@", "b"),
+        ("if (p != null && z || p.name == 'a') return\n p.@D@", "b?"),
+        (
+            "if (p.name.length() > 1) return\n project(':c-bom').@D@",
+            "c-bom?",
+        ),
+        ("if (p.name == n) project(':c-bom').@D@", "c-bom?"),
+        ("if (p.name == 'z') project(':c-bom').@D@", ""),
+        ("if (p.name == 'a') project(':c-bom').@D@", "c-bom"),
+    ];
+    let groovy: Vec<_> = groovy.iter().map(|(c, want)| (of(c), *want)).collect();
+    let groovy: Vec<_> = groovy.iter().map(|(c, want)| (c.as_str(), *want)).collect();
+    check(false, &groovy);
+    check(
+        false,
+        &[
+            (
+                "['a', 'c-bom'].each { n -> def p = project(\":$n\")\n if (p.name.endsWith('m')) return\n p.@D@ }",
+                "a",
+            ),
+            // The body of a `do` is run first.
+            (
+                "subprojects { p -> do { p.@D@ } while (p.name == 'a') }",
+                "a b c-bom",
+            ),
+            (
+                "subprojects { p -> do { z() } while (p.name == 'a')\n p.@D@ }",
+                "a b c-bom",
+            ),
+            // One that may not be there.
+            ("def p = findProject(':zz')\nif (p) p.@D@", "root?"),
+            ("def p = findProject(':zz')\nif (!p) return\np.@D@", "root?"),
+        ],
+    );
+    check(
+        true,
+        &[
+            (
+                "listOf(\"a\", \"b\").forEach { n -> val p = project(\":$n\")\n if (p.name == \"a\") return@forEach\n p.@D@ }",
+                "b",
+            ),
+            (
+                "for (n in listOf(\"a\", \"b\")) { val p = project(\":$n\")\n if (p == project(\":a\")) continue\n p.@D@ }",
+                "b",
+            ),
+            // Its names are those of the script: `apply` is for plugins.
+            (
+                "listOf(\"a\", \"b\").forEach { n -> project(\":$n\").apply { if (name == \"a\") return@apply\n @D@ } }",
+                "root?",
+            ),
+            (
+                "listOf(\"a\", \"b\").forEach { n -> val p = project(\":$n\")\n p.run { if (Regex(\"a.*\").matches(name)) return@run\n p.@D@ } }",
+                "a? b?",
+            ),
+            (
+                "listOf(\"a\", \"b\").filter { it == \"b\" && it.contains(\"a\") }.forEach { n -> @D@ }",
+                "",
+            ),
+            (
+                "listOf(\"a\", \"b\").forEach { n -> project(\":$n\").also { if (it.name != \"a\") it.@D@ } }",
+                "b",
+            ),
+        ],
+    );
+}
+
+/// What is put into a list of settings is found in it, once it has been asked
+/// too, and an element that is not known may be any text.
+#[test]
+fn what_a_list_of_settings_has_is_known_after_it_is_changed() {
+    for (does, root, want) in [
+        (
+            "def l = ['a', 'q']\nif (l.contains('a')) l << 'z'\nif (l.contains('z')) include 'c'",
+            "subprojects",
+            vec!["a/build.gradle", "b/build.gradle", "c/build.gradle"],
+        ),
+        (
+            "def l = [z, 'p']\nif (!l.contains('q')) project(':b').projectDir = file('a')",
+            "project(':b')",
+            vec!["b/build.gradle?"],
+        ),
+    ] {
+        let settings = format!("include 'a', 'b'\n{does}\n");
+        let root = format!("{root} {{ dependencies {{ api 'g:c:1' }} }}\n");
+        let rows = rows_of_c(&[
+            ("settings.gradle", settings.as_str()),
+            ("build.gradle", root.as_str()),
+            ("a/build.gradle", ""),
+            ("b/build.gradle", ""),
+            ("c/build.gradle", ""),
+        ]);
+        assert_eq!(rows, want, "{does}");
     }
 }

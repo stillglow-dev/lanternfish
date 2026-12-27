@@ -899,6 +899,7 @@ impl<'t> Reader<'t> {
                 .and_modify(|v| *v = None)
                 .or_insert(value);
         }
+        with_others(toks, &named, &mut longer);
         Reader {
             toks,
             m,
@@ -1193,6 +1194,8 @@ impl<'t> Reader<'t> {
             let on = (start < name).then(|| self.read(start, self.end_of_receiver(name), 0));
             // `withPlugin` hands on a description, which has a name.
             out.nameless = match on {
+                // `p.apply {` is for plugins.
+                Some(Thing::Project(_)) => text == "apply",
                 Some(on) => matches!(on, Thing::Plugins(_)) && text != "withPlugin",
                 None => NAMELESS.contains(&text),
             };
@@ -1534,7 +1537,11 @@ impl<'t> Reader<'t> {
                 || self.of_projects.contains(t.text.as_str())
             {
                 own.cloned()
-            } else if !is(k + 1, '.') && !is(k + 1, '(') && self.is_one(&t.text, own) {
+            } else if !is(k + 1, '.')
+                && !is(k + 1, '(')
+                && !is_if_there(toks, k)
+                && self.is_one(&t.text, own)
+            {
                 // It is compared, or handed on.
                 named()
             } else {
@@ -1823,7 +1830,13 @@ impl<'t> Reader<'t> {
         let parameter = |b: &Meaning| {
             b.named.iter().any(|(n, _)| n == name) || (name == "it" && b.it.is_some())
         };
-        self.meanings().any(parameter) && self.project_named(name).is_some()
+        if self.meanings().any(parameter) {
+            return self.project_named(name).is_some();
+        }
+        // `def p = project(":$n")`
+        let of = (self.is_variable(name)).then(|| self.project_named(name));
+        let spread = of.flatten().and_then(|place| place.spread);
+        spread.is_some_and(|spread| spread.turn.is_some() || spread.by.is_some())
     }
 
     /// The paths of the projects that `toks` names, which are tokens of the
@@ -2521,12 +2534,18 @@ impl<'t> Reader<'t> {
         let mut of_root = true;
         let mut configurations: Option<(Place, Vec<Which>)> = None;
         let elements = split_commas(self.toks.get(a..b).unwrap_or_default());
-        let texts = elements.iter().map(|e| match &e[..] {
-            [one] => plain(one),
+        // `[*names, "x"]` has those of the other list.
+        let spread = |e: &[Tok]| match e {
+            [star, name] if star.is_p('*') && name.kind == Kind::Ident => self.texts_of(&name.text),
             _ => None,
+        };
+        let texts = elements.iter().map(|e| match &e[..] {
+            [one] => plain(one).map(|text| vec![text]),
+            e => spread(e),
         });
         if let Some(texts) = texts
-            .collect::<Option<Vec<String>>>()
+            .collect::<Option<Vec<Vec<String>>>>()
+            .map(|all| all.concat())
             .filter(|t| !t.is_empty())
         {
             return Thing::Texts(texts, None);
@@ -2538,6 +2557,7 @@ impl<'t> Reader<'t> {
                 k = self.close(k).unwrap_or(k) + 1;
                 continue;
             }
+            from += usize::from(self.is(from, '*'));
             let one = (from < k).then(|| self.read(from, k, depth + 1));
             from = k + 1;
             k += 1;
@@ -3394,6 +3414,34 @@ fn place_in(thing: &mut Thing) -> Option<&mut Place> {
     }
 }
 
+/// Add to `longer` those that are the same list as one of it: `def b = a`.
+fn with_others<'t>(
+    toks: &'t [Tok],
+    named: &HashMap<&'t str, Option<(usize, usize)>>,
+    longer: &mut HashSet<&'t str>,
+) {
+    if longer.is_empty() {
+        return;
+    }
+    let mut same: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (name, value) in named {
+        let of = value.filter(|(a, b)| *b == a + 1);
+        let of = of.and_then(|(a, _)| toks.get(a));
+        if let Some(of) = of.filter(|t| t.kind == Kind::Ident) {
+            same.entry(name).or_default().push(&of.text);
+            same.entry(&of.text).or_default().push(name);
+        }
+    }
+    let mut next: Vec<&str> = longer.iter().copied().collect();
+    while let Some(name) = next.pop() {
+        for other in same.remove(name).into_iter().flatten() {
+            if longer.insert(other) {
+                next.push(other);
+            }
+        }
+    }
+}
+
 /// The functions and the values of a script in Kotlin that are run on a
 /// project: `fun Project.f()`, `val Project.x get()`.
 fn of_projects(toks: &[Tok]) -> HashSet<&str> {
@@ -3445,6 +3493,23 @@ fn at_paths(place: &Place, paths: &[String], by: By) -> Thing {
     }
 }
 
+/// Whether the name at `k` is only asked if it is anything: `p`, `!p` and
+/// `p != null`.
+fn is_if_there(toks: &[Tok], k: usize) -> bool {
+    let is = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
+    let ends = |k: usize| k >= toks.len() || ['&', '|', ')'].iter().any(|c| is(k, *c));
+    let mut from = k;
+    while from > 0 && is(from - 1, '!') {
+        from -= 1;
+    }
+    let starts = from == 0 || ['&', '|', '('].iter().any(|c| is(from - 1, *c));
+    let compares = (is(k + 1, '=') || is(k + 1, '!')) && is(k + 2, '=');
+    let null = compares && toks.get(k + 3).is_some_and(|t| t.is_id("null"));
+    // `f(p)` is asked for something else.
+    let handed = from > 1 && is(from - 1, '(') && toks[from - 2].kind == Kind::Ident;
+    !toks[k].is_id("parent") && starts && !handed && ends(if null { k + 4 } else { k + 1 })
+}
+
 /// Those right below it.
 fn children(place: &Place) -> Thing {
     below(place, Over::Children)
@@ -3483,6 +3548,11 @@ fn below(place: &Place, over: Over) -> Thing {
                 partly: s.partly,
                 by: s.by.clone(),
                 ..Spread::of(over)
+            },
+            // Each but the root project is right below one of them.
+            (Over::All, Over::Children) => Spread {
+                over: Over::Subprojects,
+                ..s.clone()
             },
             (Over::All, over) => Spread { over, ..s.clone() },
             (Over::Subprojects, Over::All) => s.clone(),

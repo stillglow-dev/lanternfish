@@ -2174,10 +2174,14 @@ impl Run<'_, '_> {
                 let Some(of) = of.map(|of: Vec<Value>| self.list(of)) else {
                     return self.new_unread();
                 };
+                // In Kotlin one text takes out the first that is equal to it.
+                let one = self.kotlin() && matches!(b, Value::Text(..));
+                let mut out = false;
                 let mut left = Vec::new();
                 for (value, _) in all.known {
                     match self.contains(&of, &value) {
-                        Some(true) => {}
+                        Some(true) if one && out => left.push(value),
+                        Some(true) => out = true,
                         Some(false) => left.push(value),
                         None => return self.new_unread(),
                     }
@@ -4187,15 +4191,6 @@ impl Run<'_, '_> {
 
     /// Call one of the functions that the script has of a name.
     fn own_call(&mut self, own: &[Closure], args: &[Arg], on: bool) -> Done<Value> {
-        let fits = |f: &&Closure| {
-            let params = f.of.params.as_deref().unwrap_or_default();
-            let least = params
-                .iter()
-                .filter(|p| p.default.is_none() && !p.rest)
-                .count();
-            let rest = params.iter().any(|p| p.rest);
-            args.len() >= least && (rest || args.len() <= params.len())
-        };
         let values = if args.iter().any(|a| a.name.is_some()) {
             match own {
                 [one] if self.kotlin() => self.named_arguments(one, args)?,
@@ -4203,6 +4198,17 @@ impl Run<'_, '_> {
             }
         } else {
             self.arguments(args)?
+        };
+        // `f(*list)` has as many as there are in the list.
+        let many = values.as_ref().map_or(args.len(), Vec::len);
+        let fits = |f: &&Closure| {
+            let params = f.of.params.as_deref().unwrap_or_default();
+            let least = params
+                .iter()
+                .filter(|p| p.default.is_none() && !p.rest)
+                .count();
+            let rest = params.iter().any(|p| p.rest);
+            many >= least && (rest || many <= params.len())
         };
         let mut fitting = own.iter().filter(fits);
         let one = fitting.next().filter(|_| fitting.next().is_none());

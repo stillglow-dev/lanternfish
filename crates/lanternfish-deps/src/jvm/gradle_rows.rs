@@ -2851,6 +2851,8 @@ impl<'a> Gradle<'a> {
             Pred::NameStarts(t) => name.map(|name| name.starts_with(t.as_str())),
             Pred::NameEnds(t) => name.map(|name| name.ends_with(t.as_str())),
             Pred::NameHas(t) => name.map(|name| name.contains(t.as_str())),
+            // What is said then can be of another one.
+            Pred::Not(one) if **one == Pred::IfThere => None,
             Pred::Not(one) => self.meets(p, one).map(|m| !m),
             // All of them hold where none does not.
             Pred::All(all) => any(all.iter().map(|c| self.meets(p, c).map(|m| !m))).map(|m| !m),
