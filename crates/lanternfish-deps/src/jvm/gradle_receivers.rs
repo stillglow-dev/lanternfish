@@ -899,6 +899,7 @@ impl<'t> Reader<'t> {
                 .and_modify(|v| *v = None)
                 .or_insert(value);
         }
+        with_others(toks, &named, &mut longer);
         Reader {
             toks,
             m,
@@ -2521,12 +2522,18 @@ impl<'t> Reader<'t> {
         let mut of_root = true;
         let mut configurations: Option<(Place, Vec<Which>)> = None;
         let elements = split_commas(self.toks.get(a..b).unwrap_or_default());
-        let texts = elements.iter().map(|e| match &e[..] {
-            [one] => plain(one),
+        // `[*names, "x"]` has those of the other list.
+        let spread = |e: &[Tok]| match e {
+            [star, name] if star.is_p('*') && name.kind == Kind::Ident => self.texts_of(&name.text),
             _ => None,
+        };
+        let texts = elements.iter().map(|e| match &e[..] {
+            [one] => plain(one).map(|text| vec![text]),
+            e => spread(e),
         });
         if let Some(texts) = texts
-            .collect::<Option<Vec<String>>>()
+            .collect::<Option<Vec<Vec<String>>>>()
+            .map(|all| all.concat())
             .filter(|t| !t.is_empty())
         {
             return Thing::Texts(texts, None);
@@ -2538,6 +2545,7 @@ impl<'t> Reader<'t> {
                 k = self.close(k).unwrap_or(k) + 1;
                 continue;
             }
+            from += usize::from(self.is(from, '*'));
             let one = (from < k).then(|| self.read(from, k, depth + 1));
             from = k + 1;
             k += 1;
@@ -3391,6 +3399,34 @@ fn place_in(thing: &mut Thing) -> Option<&mut Place> {
         | Thing::Children(p)
         | Thing::Entry(p) => Some(p),
         _ => None,
+    }
+}
+
+/// Add to `longer` those that are the same list as one of it: `def b = a`.
+fn with_others<'t>(
+    toks: &'t [Tok],
+    named: &HashMap<&'t str, Option<(usize, usize)>>,
+    longer: &mut HashSet<&'t str>,
+) {
+    if longer.is_empty() {
+        return;
+    }
+    let mut same: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (name, value) in named {
+        let of = value.filter(|(a, b)| *b == a + 1);
+        let of = of.and_then(|(a, _)| toks.get(a));
+        if let Some(of) = of.filter(|t| t.kind == Kind::Ident) {
+            same.entry(name).or_default().push(&of.text);
+            same.entry(&of.text).or_default().push(name);
+        }
+    }
+    let mut next: Vec<&str> = longer.iter().copied().collect();
+    while let Some(name) = next.pop() {
+        for other in same.remove(name).into_iter().flatten() {
+            if longer.insert(other) {
+                next.push(other);
+            }
+        }
     }
 }
 

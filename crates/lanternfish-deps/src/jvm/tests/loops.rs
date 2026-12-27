@@ -1016,3 +1016,163 @@ fn what_is_too_long_is_told_and_open() {
         assert_eq!(is, told, "{start}");
     }
 }
+
+/// Words of the language where they are a member, `; else`, lines that a `\`
+/// joins, and lists that are put together or may be changed.
+#[test]
+fn what_only_a_token_tells_apart_is_read() {
+    check(
+        false,
+        &[
+            (
+                "subprojects { if (name == 'a') println 'x'; else @D@ }",
+                "b c-bom",
+            ),
+            (
+                "subprojects { if (name == 'a') { println 'x' }; else { @D@ } }",
+                "b c-bom",
+            ),
+            (
+                "subprojects { if (name == 'a') { println 'x' }\n else if (name == 'b') @D@\n else println 'y' }",
+                "b",
+            ),
+            (
+                "subprojects { if (name == 'a') println 'x'; else if (name == 'b') println 'y'; else @D@ }",
+                "c-bom",
+            ),
+            (
+                "subprojects { if (name == 'a') \\\n return\n @D@ }",
+                "a? b? c-bom?",
+            ),
+            (
+                "subprojects { if (name \\\n == 'a') return\n @D@ }",
+                "a? b? c-bom?",
+            ),
+            (
+                "class X { def 'if'(a) { this }\n def 'else'(c) { c() } }\nsubprojects { def x = new X(); x.if(name == 'a'); @D@ }",
+                "a b c-bom",
+            ),
+            (
+                "class X { def 'if'(a) { this }\n def 'else'(c) { c() } }\nsubprojects { def x = new X(); x.else { @D@ } }",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "subprojects { def x = [return: 1]; if (name == 'a') { x.return }\n @D@ }",
+                "a b c-bom",
+            ),
+            (
+                "subprojects { def x = [return: 1]; x.return\n @D@ }",
+                "a b c-bom",
+            ),
+            (
+                "def l = ['a', 'b']\n(l - 'a').each { project(\":$it\") { @D@ } }",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "def l = ['a', 'b']\n(l - ['a']).each { project(\":$it\") { @D@ } }",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "def l = ['a', 'b'] - 'a'\nl.each { project(\":$it\") { @D@ } }",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "configure(subprojects - [project(':a')]) { @D@ }",
+                "b c-bom",
+            ),
+            (
+                "def l = ['a']\nif (System.getenv('NOPE')) l << 'b'\nsubprojects { if (name in l) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "def l = ['a', 'b']\nif (System.getenv('NOPE')) l.remove('b')\nl.each { project(\":$it\") { @D@ } }",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "def l = ['a']\nif (System.getenv('NOPE')) l = ['b']\nsubprojects { if (l.contains(name)) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "ext.l = ['a']\nif (System.getenv('NOPE')) ext.l = ['b']\nsubprojects { if (rootProject.l.contains(name)) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "def m = [a: 1]\nif (System.getenv('NOPE')) m.b = 2\nsubprojects { if (m.containsKey(name)) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "def x = 'a'\nif (System.getenv('NOPE')) x = 'b'\nsubprojects { if (name == x) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "def x = 'a'\ndef f(p) { p.name == 'a' }\nsubprojects { if (f(it)) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "def l = ['a']\ndef k = l\nif (System.getenv('NOPE')) k << 'b'\nsubprojects { if (name in l) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "def l = ['a']\ndef k = l\ndef j = k\nif (System.getenv('NOPE')) j.add('b')\n['a', 'b'].each { n -> if (n in l) { project(\":$n\") { @D@ } } }",
+                "a? b?",
+            ),
+            (
+                "def l = ['a', 'b']\nconfigure([*l, 'c-bom'].collect { project(\":$it\") }) { @D@ }",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "def l = [project(':a')]\nconfigure([*l, project(':b')]) { @D@ }",
+                "a b",
+            ),
+            (
+                "def skip(p) { return p.name == 'a' }\nsubprojects { p -> if (skip(p)) return\n @D@ }",
+                "a? b? c-bom?",
+            ),
+            (
+                "def all(String... n) { n.each { x -> project(\":$x\") { @D@ } } }\nall('a', 'b')",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "def l = ['a', 'b']\n[*l, 'c-bom'].each { project(\":$it\") { @D@ } }",
+                "a b c-bom",
+            ),
+            (
+                "def l = ['a', 'b']\nconfigure([*l].collect { project(\":$it\") }) { @D@ }",
+                "a? b? c-bom? root?",
+            ),
+        ],
+    );
+    check(
+        true,
+        &[
+            (
+                "subprojects { if (name == \"a\") println(\"x\"); else @D@ }",
+                "b c-bom",
+            ),
+            (
+                "subprojects { if (name == \"a\") { println(\"x\") }\n else if (name == \"b\") @D@\n else println(\"y\") }",
+                "b",
+            ),
+            (
+                "class X { fun `if`(a: Boolean) = this\n fun `else`(c: () -> Unit) { c() } }\nsubprojects { val x = X(); x.`if`(name == \"a\"); @D@ }",
+                "a b c-bom",
+            ),
+            (
+                "val l = listOf(\"a\", \"b\")\n(l - \"a\").forEach { project(\":$it\") { @D@ } }",
+                "a? b? c-bom? root?",
+            ),
+            (
+                "val l = mutableListOf(\"a\")\nif (System.getenv(\"NOPE\") != null) l.add(\"b\")\nsubprojects { if (name in l) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "var x = \"a\"\nif (System.getenv(\"NOPE\") != null) x = \"b\"\nsubprojects { if (name == x) { @D@ } }",
+                "a? b? c-bom?",
+            ),
+            (
+                "fun all(vararg n: String) { n.forEach { project(\":$it\") { @D@ } } }\nall(\"a\", \"b\")",
+                "a? b? c-bom? root?",
+            ),
+        ],
+    );
+}

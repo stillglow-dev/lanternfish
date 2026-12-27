@@ -563,7 +563,10 @@ impl Reader<'_> {
             if let Some((place, pred)) = self.asked(toks, Some(&own).filter(|_| sure)) {
                 match &place.spread {
                     // It is asked for nothing that tells it from others.
-                    None if !names_one(&pred) => out.more = true,
+                    None if !names_one(&pred) => match sure && self.asks_the_name(toks) {
+                        true => out.given.push(Pred::Unknown),
+                        false => out.more = true,
+                    },
                     None => out.given.push(is(pred)),
                     Some(Spread {
                         turn: Some(turn), ..
