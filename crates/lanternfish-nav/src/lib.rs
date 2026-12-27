@@ -30,6 +30,7 @@ pub mod protocol;
 pub mod queries;
 pub mod record;
 pub mod scheme;
+pub mod scip;
 pub mod supervisor;
 pub mod worker;
 
