@@ -85,8 +85,9 @@ To use the kit without the plugin, copy these into your own project or agent set
 
 | File | What it is | Where it goes |
 |---|---|---|
-| [`AGENTS-snippet.md`](AGENTS-snippet.md) | A short block of instructions | Paste it into your repository's `AGENTS.md` or `CLAUDE.md`, or your agent's system prompt |
-| [`skills/lanternfish-search/SKILL.md`](skills/lanternfish-search/SKILL.md) | The same rules as a skill, with worked calls | `.claude/skills/lanternfish-search/SKILL.md` in a project, or your user skills directory |
+| [`AGENTS-snippet.md`](AGENTS-snippet.md) | Two blocks of instructions: a long form with every rule, and a short form for a client that loads the skill | Paste one into your repository's `AGENTS.md` or `CLAUDE.md`, or your agent's system prompt |
+| [`skills/lanternfish-search/SKILL.md`](skills/lanternfish-search/SKILL.md) | The rules for every answer as a skill, with worked calls | `.claude/skills/lanternfish-search/SKILL.md` in a project, or your user skills directory |
+| [`skills/lanternfish-search/reference.md`](skills/lanternfish-search/reference.md) | The long form of those rules and the rare cases. The skill names it, and an agent reads it when it needs it | Beside that `SKILL.md`, in the same folder |
 | [`skills/lanternfish-fix-coverage/SKILL.md`](skills/lanternfish-fix-coverage/SKILL.md) | A recipe: which indexed branches and tags still have the code that a fix replaced. It finds gaps and certifies nothing | `.claude/skills/lanternfish-fix-coverage/SKILL.md`, beside the other skill |
 | [`mcp-clients.md`](mcp-clients.md) | How to connect a client to the server's `/mcp` endpoint | Your MCP client's configuration |
 

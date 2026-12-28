@@ -271,8 +271,9 @@ fn rank_eval_is_an_unknown_argument_wherever_it_is_not_served() {
     assert_unknown(&core, "search_code", true, "ui");
     assert_unknown(&core, "explain_query", false, "explain_query");
     // The key on, every evaluation arm (`check_rank` refuses to start
-    // them so; the dispatcher refuses the argument anyway).
-    for arm in ARMS.iter().copied().filter(|a| *a != Arm::Default) {
+    // them so; the dispatcher refuses the argument anyway). `lean` is not
+    // one: it takes what the default arm takes.
+    for arm in ARMS.iter().copied().filter(|a| !a.answers_as_default()) {
         let Ok(t) = Toolset::new(arm, None) else {
             continue;
         };
