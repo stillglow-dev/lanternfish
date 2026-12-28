@@ -98,6 +98,54 @@ A client that cannot run a command, but supports Streamable HTTP servers with cu
 
 A client that hands its model only the JSON of an answer, or refuses a long answer, can send the request header `Lanternfish-Answer: text` (exactly that value) with its `/mcp` requests: a tool answer whose text says all of it then comes as the text alone, without `structuredContent`, at about half the bytes. The JSON is still sent with every error, with `response_format: "detailed"`, with `spans: true`, when the text was cut at its 48 KiB limit, for a search over commits, for a navigation answer that holds a cut path, and for every tool other than the nine above and the `lf_nav_*` tools. The text leaves out a few fields of the JSON that an agent does not act on (the commit id of a row, blob ids, the ranking profile); without the header, and on `/v1/tools/<tool>`, nothing changes.
 
+### Gemini CLI
+
+The kit's directory is also a Gemini CLI extension. [`gemini-extension.json`](gemini-extension.json) names the plugin's server (`lfrg mcp`, the `lfrg` on Gemini CLI's `PATH`) and [`GEMINI.md`](GEMINI.md), a few lines that Gemini CLI puts into every session; the two skills come with the directory. Set up `lfrg` first, as the sections above say. Then install from a checkout of this repository, in its top directory:
+
+```bash
+gemini extensions install ./docs/agents
+gemini extensions list
+gemini mcp list
+```
+
+Gemini CLI asks whether you trust the folder, shows the skills and asks before it installs. It copies the directory, so a later change in the checkout does not reach the installed copy. `gemini extensions list` shows `lanternfish` with its version, the context file, the server and both skills. `gemini mcp list` starts the server and shows its state.
+
+**An install straight from GitHub is not offered.** The manifest is in `docs/agents`, not at the top of this repository, so there is no address to give `gemini extensions install`. Use a checkout.
+
+**Do not count on variables from your shell.** Gemini CLI's documentation says that an extension's server gets only standard variables such as `HOME` and `PATH`, so `XDG_CONFIG_HOME` and `LANTERNFISH_*` set in the shell do not reach `lfrg` there. Seen with 0.74.1, `gemini mcp list` passed more than that: `XDG_CONFIG_HOME` and `LANTERNFISH_SERVER` reached the server, and `LANTERNFISH_TOKEN` and `LANTERNFISH_TOKEN_FILE` did not. So keep the settings where `lfrg` finds them through `HOME` alone: the server and a `token_file` in `~/.config/lanternfish/client.toml`, or `lfrg login`. Name the server there: when `client.toml` names none, a `LANTERNFISH_SERVER` that does reach `lfrg` chooses it ([why](README.md#in-a-folder-you-do-not-trust)). The extension does not set `XDG_CONFIG_HOME`: if the quick start printed a line that sets it, the extension reads another server's settings or none.
+
+Tested with Gemini CLI 0.74.1 on 2026-12-28: `gemini extensions validate`, the install of a copy of the directory, `gemini extensions list`, and `gemini mcp list` with a stand-in program named `lfrg`. No session was started: that a model gets `GEMINI.md`, the skills and the tools was not tested.
+
+### Codex CLI
+
+Codex CLI needs no file of the kit, only a server entry and a copy of the skill. Set up `lfrg` first, as the sections above say. Add the server:
+
+```bash
+codex mcp add lanternfish -- lfrg mcp
+codex mcp list
+```
+
+This writes one table to `~/.codex/config.toml`, which you can also write yourself:
+
+```toml
+[mcp_servers.lanternfish]
+command = "lfrg"
+args = ["mcp"]
+```
+
+Codex CLI then starts the `lfrg` on its `PATH`. To fix which program starts, put the path that `command -v lfrg` prints in place of `lfrg`. Its documentation does not say which variables of your shell the server gets, and that was not tested: keep the settings in `client.toml`.
+
+For the skill, copy `docs/agents/skills/lanternfish-search/` with both of its files to `$HOME/.agents/skills/`, or to `.agents/skills/` in a repository where it should apply:
+
+```bash
+mkdir -p "$HOME/.agents/skills"
+cp -R docs/agents/skills/lanternfish-search "$HOME/.agents/skills/"
+```
+
+The copy does not follow this repository: copy it again after an update.
+
+Tested with Codex CLI 0.180.0 on 2026-12-28: `codex mcp add` wrote that table and `codex mcp list` showed the entry. No session was started: that Codex CLI starts `lfrg` and finds the copied skill is from its documentation and was not tested.
+
 ## Check without an agent
 
 ```bash

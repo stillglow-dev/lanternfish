@@ -3,6 +3,10 @@
 //! the server. The field names are the documented ones:
 //! <https://code.claude.com/docs/en/plugins-reference> and
 //! <https://code.claude.com/docs/en/plugins/marketplace-reference>.
+//!
+//! The same directory is a Gemini CLI extension (`gemini-extension.json`,
+//! fields as in <https://geminicli.com/docs/extensions/reference/>), and
+//! `mcp-clients.md` says how Gemini CLI and Codex CLI take the kit.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -1001,4 +1005,236 @@ fn the_snippet_has_a_short_form_with_the_skills_description() {
     }
     assert!(short.lines().count() <= 6, "{}", short.lines().count());
     assert!(short.len() * 4 < long.len());
+}
+
+const GEMINI: &str = "gemini-extension.json";
+
+/// The fields of the Gemini CLI extension's manifest, all of them: the name
+/// and the server are the plugin's, the version is the workspace's, and the
+/// context file is beside the manifest. Gemini CLI puts that file into every
+/// session, so it is short and names only what the server has.
+#[test]
+fn gemini_extension_is_the_plugin_with_a_short_context_file() {
+    let g = parse(&format!("{PLUGIN}/{GEMINI}"));
+    let keys: Vec<&str> = g
+        .as_object()
+        .expect(GEMINI)
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["contextFileName", "mcpServers", "name", "version"]);
+    let p = plugin();
+    assert_eq!(g["name"], p["name"]);
+    // Lowercase letters, numbers and dashes.
+    let name = text(&g, "name");
+    assert!(
+        name.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    );
+    // Every crate of the workspace has the workspace's version.
+    assert_eq!(text(&g, "version"), env!("CARGO_PKG_VERSION"));
+    assert_eq!(g["mcpServers"], p["mcpServers"]);
+
+    let context = text(&g, "contextFileName");
+    assert!(!context.contains(['/', '\\']), "{context}");
+    let c = source(context);
+    let lines = c.lines().count();
+    assert!((1..=10).contains(&lines), "{context}: {lines} lines");
+    assert_eq!(misnamed(&c), Vec::<String>::new(), "{context}");
+    assert_eq!(unserved(&c), Vec::<String>::new(), "{context}");
+    assert!(backticked(&c).contains(&"complete: false"), "{context}");
+
+    // The skills are where an extension has them, and nothing else is in a
+    // place from which Gemini CLI loads a component.
+    assert!(root().join(PLUGIN).join("skills").is_dir());
+    for other in ["commands", "hooks", "agents", "policies"] {
+        assert!(!root().join(PLUGIN).join(other).exists(), "{other}");
+    }
+}
+
+/// The text of `md` under the heading `heading`, up to the next heading of
+/// its level or above.
+fn section<'a>(md: &'a str, heading: &str) -> &'a str {
+    let level = heading.bytes().take_while(|b| *b == b'#').count();
+    let start = format!("\n{heading}\n");
+    let at = md.find(&start).unwrap_or_else(|| panic!("no {heading:?}"));
+    let rest = &md[at + start.len()..];
+    let mut end = rest.len();
+    let mut pos = 0;
+    for l in rest.split_inclusive('\n') {
+        let hashes = l.bytes().take_while(|b| *b == b'#').count();
+        if (1..=level).contains(&hashes) && l[hashes..].starts_with(' ') {
+            end = pos;
+            break;
+        }
+        pos += l.len();
+    }
+    &rest[..end]
+}
+
+/// Whether `line` says what was tested with `client`, in one of the two
+/// forms: a version and a date, or that nothing was run.
+fn says_what_was_tested(client: &str, line: &str) -> bool {
+    let not = format!("Not tested with a real {client}: the commands are from its documentation");
+    let tested = line
+        .strip_prefix(&format!("Tested with {client} "))
+        .and_then(|r| r.split_once(" on "))
+        .is_some_and(|(version, date)| {
+            let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+            let date: Vec<&str> = date.get(..10).unwrap_or("").split('-').collect();
+            version.starts_with(|c: char| c.is_ascii_digit())
+                && !version.contains(' ')
+                && date.len() == 3
+                && digits(date[0], 4)
+                && digits(date[1], 2)
+                && digits(date[2], 2)
+        });
+    tested || line.starts_with(&not)
+}
+
+/// `mcp-clients.md` has a section for each of the two other clients under
+/// "Other clients". Each has its commands, which name the server as the
+/// plugin's manifest does, and ends with one line that says what was tested.
+#[test]
+fn other_clients_have_their_commands_and_say_what_was_tested() {
+    let clients = source(CLIENTS);
+    let others = section(&clients, "## Other clients");
+    let p = plugin();
+    let name = text(&p, "name");
+    let entry = &p["mcpServers"][name];
+    let command = text(entry, "command");
+    let args: Vec<&str> = entry["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .map(|a| a.as_str().expect("an argument"))
+        .collect();
+
+    let gemini = section(others, "### Gemini CLI");
+    let bash = fenced(gemini, "bash").concat();
+    let install = format!("gemini extensions install ./{PLUGIN}");
+    assert!(bash.lines().any(|l| l == install), "{install}");
+    for said in [
+        "`XDG_CONFIG_HOME`",
+        "`LANTERNFISH_*`",
+        "`HOME`",
+        "`PATH`",
+        "GitHub",
+    ] {
+        assert!(gemini.contains(said), "{said}");
+    }
+
+    let codex = section(others, "### Codex CLI");
+    let bash = fenced(codex, "bash").concat();
+    let add = format!("codex mcp add {name} -- {command} {}", args.join(" "));
+    assert!(bash.lines().any(|l| l == add), "{add}");
+    let tables = fenced(codex, "toml");
+    assert_eq!(tables.len(), 1);
+    let table: toml::Value = toml::from_str(&tables[0]).expect("the table is TOML");
+    let server = &table["mcp_servers"][name];
+    assert_eq!(server["command"].as_str(), Some(command));
+    let table_args: Vec<&str> = server["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .map(|a| a.as_str().expect("an argument"))
+        .collect();
+    assert_eq!(table_args, args);
+    assert_eq!(server.as_table().expect("a table").len(), 2);
+    for said in [
+        "`~/.codex/config.toml`",
+        "`$HOME/.agents/skills/`",
+        "`.agents/skills/`",
+    ] {
+        assert!(codex.contains(said), "{said}");
+    }
+    let skill = Path::new(SEARCH).parent().unwrap();
+    assert!(codex.contains(&format!("{PLUGIN}/{}", skill.display())));
+
+    for (client, text) in [("Gemini CLI", gemini), ("Codex CLI", codex)] {
+        let last = text
+            .lines()
+            .rfind(|l| !l.trim().is_empty())
+            .expect("a line");
+        assert!(says_what_was_tested(client, last), "{client}: {last}");
+        let such = |l: &&str| l.starts_with("Tested with ") || l.starts_with("Not tested with ");
+        assert_eq!(text.lines().filter(such).count(), 1, "{client}");
+    }
+    // The check does not pass on any last line.
+    for bad in [
+        "Tested with Codex CLI.",
+        "Tested with Codex CLI on 2026-12-28.",
+        "Tested with Codex CLI 1.2.3 on a Monday.",
+        "Tested with Gemini CLI 1.2.3 on 2026-12-28.",
+        "Not tested.",
+    ] {
+        assert!(!says_what_was_tested("Codex CLI", bad), "{bad}");
+    }
+    assert!(says_what_was_tested(
+        "Codex CLI",
+        "Tested with Codex CLI 1.2.3 on 2026-12-28: x."
+    ));
+
+    // The README's first paragraph names the three clients and links the
+    // two sections.
+    let readme = source(README);
+    let first = readme.split("\n\n").nth(1).expect("a first paragraph");
+    for said in [
+        "Claude Code",
+        "[Gemini CLI](mcp-clients.md#gemini-cli)",
+        "[Codex CLI](mcp-clients.md#codex-cli)",
+    ] {
+        assert!(first.contains(said), "{said}: {first}");
+    }
+}
+
+/// The tools that few questions need. SKILL.md names them on one line, so
+/// that a client that shows the model only this file knows of them.
+const RARER_TOOLS: [&str; 4] = ["where_else", "read_file", "list_repos", "explain_query"];
+
+/// The default tools that neither `skill` nor `reference` names, and the
+/// rarer ones that `skill` does not name together on exactly one line.
+fn tools_not_named(skill: &str, reference: &str) -> Vec<String> {
+    let names = |md: &str, t: &str| backticked(md).contains(&t);
+    let mut lacks: Vec<String> = TOOL_NAMES
+        .iter()
+        .filter(|t| !names(skill, t) && !names(reference, t))
+        .map(|t| t.to_string())
+        .collect();
+    let together = |l: &&str| RARER_TOOLS.iter().all(|t| names(l, t));
+    if skill.lines().filter(together).count() != 1 {
+        lacks.push(format!("one line with {RARER_TOOLS:?}"));
+    }
+    lacks
+}
+
+/// Every tool of the default tool set is named in SKILL.md, or in the
+/// reference that SKILL.md links; the four rarer ones in SKILL.md itself.
+#[test]
+fn the_search_skill_names_every_default_tool_or_its_reference_does() {
+    for t in RARER_TOOLS {
+        assert!(TOOL_NAMES.contains(&t), "{t}");
+    }
+    let (skill, reference) = (body(SEARCH), source(REFERENCE));
+    // One line of SKILL.md links the reference (or this panics).
+    pointed_cases(&skill);
+    assert_eq!(tools_not_named(&skill, &reference), [""; 0]);
+    // The line that names the four says what each is for: words in
+    // brackets after each name.
+    let line = skill
+        .lines()
+        .find(|l| RARER_TOOLS.iter().all(|t| l.contains(&format!("`{t}`"))))
+        .unwrap();
+    for t in RARER_TOOLS {
+        assert!(line.contains(&format!("`{t}` (")), "{t}: {line}");
+    }
+
+    // The check does not pass on any text.
+    let all: String = TOOL_NAMES.iter().map(|t| format!("`{t}` ")).collect();
+    assert_eq!(tools_not_named(&all, ""), [""; 0]);
+    assert_eq!(tools_not_named("", &all).len(), 1);
+    let without = all.replace("`list_tree` ", "");
+    assert_eq!(tools_not_named(&without, ""), ["list_tree"]);
+    let apart = all.replace("`where_else` ", "\n`where_else` ");
+    assert_eq!(tools_not_named(&apart, "").len(), 1);
 }
