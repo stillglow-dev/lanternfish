@@ -490,8 +490,11 @@ python3() {
       return
     fi
   fi
-  # No digest can be had, and the plan is empty.
-  [ "$MODE" != empty ] || [ "$2" != -c ] || return 0
+  # No digest of a plan can be had, and the plan is empty: all that is read from
+  # a pipe. (What the gate asks of the environment itself is no such thing.)
+  [ "$MODE" != empty ] || [ "$2" != -c ] || [[ "$3" != *sys.stdin* ]] || return 0
+  # In the mode "nonames" the names of the environment cannot be had.
+  [ "$MODE" != nonames ] || [ "$2" != -c ] || [[ "$3" != *os.environb* ]] || return 0
   command python3 "$@"
 }
 # In the mode "nocheckout" git makes no worktree and checks nothing out.
@@ -1396,7 +1399,9 @@ part_tree() {
   # (The toys have no crate, so all builds count as the workspace's; gate-test.sh
   # has real ones.)
   build() { mkdir -p "$f" && : >"$f/invoked.timestamp"; }
-  mark() { : >"$LF_GATE_DIR/target/.gate-built"; }
+  # (The mark says what the caller had set for the crates in C: here nothing, and
+  # this is the digest of nothing.)
+  mark() { echo e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 >"$LF_GATE_DIR/target/.gate-built"; }
   for v in .fingerprint/a-1 build/a/1/fingerprint; do # older and newer cargo
     f="$LF_GATE_DIR/target/debug/$v"
     build
@@ -1409,6 +1414,14 @@ part_tree() {
     build && sleep 0.1 && mark
     touch -t 203801010000 "$LF_GATE_DIR/target/.gate-built"
     cached "a mark that is younger than now" go
+    build && sleep 0.1 && : >"$LF_GATE_DIR/target/.gate-built"
+    cached "a mark that does not say what the caller had set for the crates in C" go
+    build && sleep 0.1 && mark
+    START=(env CFLAGS=-g0)
+    cached "a mark of a run for which the caller had set something else" go
+    build && sleep 0.1 && touch "$LF_GATE_DIR/target/.gate-built"
+    cached "a mark of a run for which the caller had set the same" stay
+    START=(env)
   done
   for v in "" "{"; do
     build && sleep 0.1 && mark
@@ -1546,6 +1559,34 @@ $(grep -e '=/nowhere$' -e '^DYLD_INSERT_LIBRARIES=' "$REC/step.env")"
     truth "a name that this shell passes on to nobody does not reach a step" "$([ "$rc" = 0 ] && ! grep -q "^CFLAGS_$host=" "$REC/step.env"; echo $?)" "$out"
   fi
   VALUE="" chosen "CFLAGS_${host//-/_} CRATE_CC_NO_DEFAULTS"
+  # (As above: bash 3.2 passes no name with a dot on.)
+  if env "CC_a.b=1" bash -c env | grep "^CC_a.b=" >/dev/null; then chosen "CC_a.b"; else
+    START=(env "CC_a.b=1")
+    gate pass
+    START=(env)
+    truth "a name with a dot that this shell passes on to nobody does not reach a step" "$([ "$rc" = 0 ] && ! grep -q "^CC_a.b=" "$REC/step.env"; echo $?)" "$out"
+  fi
+  # What changes no build is not named, and a value of several lines sets nothing
+  # that one of its lines looks like.
+  START=(env GCC_COLORS=error=01)
+  gate pass
+  START=(env)
+  truth "GCC_COLORS, which only colours what the compiler says, is not named and reaches no step" \
+    "$([ "$rc" = 0 ] && grep '^GATE PASS ' <<<"$out" | grep -v 'the caller sets' >/dev/null && ! grep -q '^GCC_COLORS=' "$REC/step.env"; echo $?)" "$out"
+  START=(env "EDITOR=$(printf 'x\nCC=clang\nLANTERNFISH_BLESS=1')")
+  gate pass
+  START=(env)
+  truth "a line of a value that looks like a setting is none: the verdict names no CC, and nothing is said to be kept from the checks" \
+    "$([ "$rc" = 0 ] && grep -q '^GATE PASS ' <<<"$out" && ! grep -q -e 'the caller sets' -e 'do not reach the checks' <<<"$out"; echo $?)" "$out"
+  START=(env CC=cc)
+  gate nonames
+  START=(env)
+  truth "a gate that cannot read the names of the environment: GATE FAIL says so, and nothing runs" \
+    "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: what the caller sets for the crates in C could not be read' <<<"$out" && ! grep -q '^GATE PASS' <<<"$out" && [ ! -e "$REC/ran" ]; echo $?)" "exit $rc, $out"
+  START=(env "EDITOR=$(printf 'x\nCFLAGS=-g0')" CC=cc)
+  gate pass
+  START=(env)
+  truth "... and beside such a value a CC that is set is named, alone" "$([ "$rc" = 0 ] && grep -q '^GATE PASS .*; the caller sets CC\] (' <<<"$out"; echo $?)" "$out"
   # And each that the build scripts of the locked crates read, by their sources.
   # (Asked of the gate's own list: some of them stop Apple's git and python3.)
   cat >"$TMP/reads.py" <<'PY'
@@ -1809,6 +1850,13 @@ part_config() {
   RUSTUP_HOME="$TMP/no-rustup" config "a toolchain from elsewhere" refused "refused: the toolchain .* is not rustup's own 1[.0-9]* in .*/no-rustup/toolchains"
   mkdir -p "$TMP/linked/toolchains" && ln -s "$(rustc --print sysroot)" "$TMP/linked/toolchains/"
   RUSTUP_HOME="$TMP/linked" config "... or a link to one" refused "refused: the toolchain .* is not rustup's own"
+  # The refusal says what to do when the toolchain is one of another rustup home,
+  # as with a rustc on PATH that sets a RUSTUP_HOME of its own.
+  v="$(dirname "$(dirname "$(cd "$(rustc --print sysroot)" && pwd -P)")")"
+  RUSTUP_HOME="$TMP/no-rustup" config "... the refusal names the rustup home that keeps it, and the remedy" refused \
+    "/no-rustup/toolchains: it is a toolchain of another rustup home, $v (.*); run the gate with RUSTUP_HOME=$v\$"
+  tool rustc "--print sysroot" "$TMP/elsewhere/toolchain" "a toolchain that no rustup home keeps" "refused: the toolchain $TMP/elsewhere/toolchain is not rustup's own"
+  truth "... and that refusal names no other home" "$(! grep -q 'RUSTUP_HOME=' <<<"$out"; echo $?)" "$out"
 
   # the manifests'
   printf '[lib]\ntest = false\ndoctest = false\n' >>crates/b/Cargo.toml

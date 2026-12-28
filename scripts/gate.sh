@@ -223,6 +223,7 @@ passes_on() { # NAME: does this variable reach the run?
     LF_GATE_* | LANTERNFISH_DATA | LANTERNFISH_MIN_FREE_GB) ;;
     __CARGO* | CARGO* | RUST* | NEXTEST* | CLIPPY_* | PYTHON* | GIT_*) return 1 ;;
     FORCE_COLOR | CLICOLOR | CLICOLOR_FORCE) return 1 ;; # python's unittest goes by the first
+    GCC_COLORS) return 1 ;; # colours what the compiler says; nothing is built by it
     BASH_ENV | ENV | CDPATH | GREP_OPTIONS | LD_PRELOAD | LD_AUDIT | DYLD_INSERT_LIBRARIES) return 1 ;;
     LANTERNFISH_* | LF_* | SB_* | R142A_* | T0_* | *BLESS*)
       # shellcheck disable=SC2086,SC2116
@@ -240,6 +241,7 @@ builds_with() { # NAME: could it change what the crates in C are built to?
   local name="${1#HOST_}"
   name="${name#TARGET_}"
   case "$name" in
+    GCC_COLORS) return 1 ;; # see passes_on
     CC | CC_* | CXX | CXX_* | AR | AR_* | RANLIB | RANLIB_* | LD | NM | ML | ML_* | NVCC | NVCC_*) ;;
     CFLAGS | CFLAGS_* | CXXFLAGS | CXXFLAGS_* | CPPFLAGS | CPPFLAGS_* | LDFLAGS | LDFLAGS_*) ;;
     ARFLAGS | ARFLAGS_* | RANLIBFLAGS | RANLIBFLAGS_* | ASFLAGS | ASFLAGS_*) ;;
@@ -256,8 +258,25 @@ builds_with() { # NAME: could it change what the crates in C are built to?
     *) return 1 ;;
   esac
 }
+# The names that are set, one a line and sorted, as the environment itself has
+# them: also one that is no name to the shell (CFLAGS_x86_64-unknown-linux-gnu),
+# and none for a line of a value that looks like a setting (`env` prints such a
+# value as it is).
+env_names() {
+  python3 -I -c 'import os, re, sys
+names = sorted(n for n in os.environb if re.fullmatch(rb"[A-Za-z_][A-Za-z0-9_.-]*", n))
+sys.stdout.write("".join(n.decode() + "\n" for n in names))'
+}
+# Those of them that the build of the crates in C goes by. Fails when the names
+# cannot be had: there is never none (PATH is set above).
+build_names() {
+  local v names
+  names="$(env_names)" && [ -n "$names" ] || return 1
+  for v in $names; do ! builds_with "$v" || printf '%s\n' "$v"; done
+}
 DROPPED=""
-for v in $(env | sed -E -n 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p'); do
+# By the names that the shell has: it can unset no other.
+for v in $(compgen -e); do
   passes_on "$v" && continue
   unset "$v"
   case "$v" in LANTERNFISH_* | SB_* | R142A_* | T0_* | *BLESS*) DROPPED="$DROPPED $v" ;; esac
@@ -750,9 +769,8 @@ compute_plan() {
   # By the names in the environment, as the build has them: some are none that the
   # shell knows. An empty one counts, as it can stand before another. (The same in
   # cargo's configuration is named by check_config.)
-  while IFS= read -r v; do
-    ! builds_with "$v" || tools="$tools $v"
-  done < <(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_.-]*\)=.*/\1/p' | LC_ALL=C sort -u)
+  own="$(build_names)" || plan_fail "what the caller sets for the crates in C could not be read"
+  for v in $own; do tools="$tools $v"; done
   [ -z "$tools" ] || NOTE="$NOTE; the caller sets$tools"
   OWN_GATE="" # the commit's gate, which must be this one for the pass to prove anything later
   own="$(git rev-parse --verify --quiet "$SHA:scripts/gate.sh")" && OWN_GATE="$own" &&
@@ -1602,15 +1620,36 @@ shut_out || not_the_commit "could not write the empty settings of clippy and rus
 # one. A run that ends in order marks the time. When a build is younger than that
 # mark, or than now, or there is no mark, the workspace's crates are built anew;
 # those of the registry stay.
+# Not every crate of the registry tells cargo what its build script reads: one
+# that compiles C may name CC and CFLAGS and go by CFLAGS_<target> too, and cargo
+# then keeps its objects when that one comes or goes. So the mark also records
+# what the caller sets for such builds (the names of builds_with with their
+# values, as a digest), and a run that finds another record builds every crate
+# anew, those of the registry too.
 builds() { # [find's tests]: when cargo began each build, in either layout of its directory
   find "$CARGO_TARGET_DIR" -maxdepth 6 -path "$CARGO_TARGET_DIR/tmp" -prune -o -name invoked.timestamp "$@" -print
+}
+BUILT_WITH="" # what this run's builds go by, for the mark
+build_settings() {
+  local names
+  names="$(build_names)" || return 1
+  # shellcheck disable=SC2086
+  python3 -I -c 'import hashlib, os, sys
+h = hashlib.sha256()
+for name in sys.argv[1:]:
+    name = os.fsencode(name)
+    h.update(name + b"\0" + os.environb[name] + b"\0")
+print(h.hexdigest())' $names
 }
 own_builds() {
   local t="$CARGO_TARGET_DIR" all young names n
   : >"$STEPS/now" || return 1
   if [ -d "$t/debug" ]; then
     all="$(builds)" || return 1
-    if [ -f "$BUILT" ] && [ -n "$all" ] && [ -z "$(find "$BUILT" -newer "$STEPS/now")" ] &&
+    if [ -f "$BUILT" ] && [ "$(cat "$BUILT")" != "$BUILT_WITH" ]; then
+      echo "gate: the build cache is not known to be built with what the caller sets now for the crates in C: every crate is built anew"
+      rm -rf "$t"/*/.fingerprint "$t"/*/build "$t/debug" || return 1
+    elif [ -f "$BUILT" ] && [ -n "$all" ] && [ -z "$(find "$BUILT" -newer "$STEPS/now")" ] &&
       young="$(builds -newer "$BUILT")" && [ -z "$young" ]; then :; else
       echo "gate: the build cache is not as a gate left it: the workspace's crates are built anew"
       names="$(cargo metadata --locked --no-deps --format-version 1 2>>"$LOG" | python3 -I -c 'import json, sys
@@ -1625,6 +1664,7 @@ print("\n".join(p["name"] for p in json.load(sys.stdin)["packages"]))' 2>>"$LOG"
   # No mark while this run builds: it could be killed.
   rm -f "$BUILT"
 }
+BUILT_WITH="$(build_settings)" && [ -n "$BUILT_WITH" ] || not_the_commit "what the caller sets for the crates in C could not be read"
 own_builds || not_the_commit "could not clear the build cache in $CARGO_TARGET_DIR"
 
 # ---- nobody else builds in the build cache while the gate runs
@@ -1635,7 +1675,8 @@ own_builds || not_the_commit "could not clear the build cache in $CARGO_TARGET_D
 #   cache nothing   there is what was noted, no more and no less
 #   cache more      nothing that was noted has changed; there may be more
 #   cache any       after a step that builds, which held cargo's lock meanwhile
-#   cache done      as `nothing`, and the mark is written that all is a gate's
+#   cache done      as `nothing`, and the mark is written that all is a gate's,
+#                   with what the caller sets for the crates in C (own_builds)
 # Each looks with cargo's locks in hand: when one is taken, someone builds there.
 # Not looked at: what the tests and nextest write (tmp/, nextest/) and cargo's
 # note of the compiler. What is directly in debug/ and debug/examples/ is compared
@@ -1643,10 +1684,10 @@ own_builds || not_the_commit "could not clear the build cache in $CARGO_TARGET_D
 # the same words, and on macOS copies the programs.
 cache() { # nothing|more|any|done; succeeds when it is so
   [ ! -e "$STEPS/foreign" ] || return 1
-  python3 -I - "$1" "$CARGO_TARGET_DIR" "$STEPS/cache.json" "$BUILT" >"$STEPS/cache.out" 2>&1 <<'PYCACHE' ||
+  python3 -I - "$1" "$CARGO_TARGET_DIR" "$STEPS/cache.json" "$BUILT" "$BUILT_WITH" >"$STEPS/cache.out" 2>&1 <<'PYCACHE' ||
 import fcntl, glob, hashlib, json, os, sys
 
-may, top, record, mark = sys.argv[1:]
+may, top, record, mark, built_with = sys.argv[1:]
 locks = []
 for name in glob.glob(glob.escape(top) + "/*/.cargo*lock") + glob.glob(glob.escape(top) + "/*/*/.cargo*lock"):
     f = open(name)
@@ -1699,7 +1740,8 @@ with open(record + ".new", "w") as f:
 os.replace(record + ".new", record)
 if may == "done":
     os.makedirs(top, exist_ok=True)
-    open(mark, "w").close()
+    with open(mark, "w") as f:
+        f.write(built_with + "\n")
 PYCACHE
     { tail -n 1 "$STEPS/cache.out" | grep . || echo "it could not be looked at"; } >"$STEPS/foreign"
   [ ! -s "$STEPS/cache.out" ] || {
@@ -1992,7 +2034,13 @@ sysroot = os.path.realpath(out("rustc", "--print", "sysroot").strip())
 BIN = sysroot + "/bin/"
 kept = os.path.realpath(os.path.join(os.environ.get("RUSTUP_HOME") or os.environ["HOME"] + "/.rustup", "toolchains"))
 if os.path.dirname(sysroot) != kept or pin and not os.path.basename(sysroot).startswith(pin[1] + "-"):
-    refuse("the toolchain %s is not rustup's own%s in %s" % (sysroot, " " + pin[1] if pin else "", kept))
+    # The gate does not ask a program on PATH where its rustup keeps the
+    # toolchains: the caller says so, with RUSTUP_HOME.
+    there, remedy = os.path.dirname(sysroot), ""
+    if there != kept and os.path.basename(there) == "toolchains":
+        remedy = (": it is a toolchain of another rustup home, %s (the rustc on PATH may set a RUSTUP_HOME of its own);"
+                  " run the gate with RUSTUP_HOME=%s" % ((os.path.dirname(there),) * 2))
+    refuse("the toolchain %s is not rustup's own%s in %s%s" % (sysroot, " " + pin[1] if pin else "", kept, remedy))
 # Where cargo looks for a subcommand: see own_tools.
 dirs = os.environ["PATH"].split(os.pathsep)
 home = PurePath(os.path.abspath(os.environ.get("CARGO_HOME") or os.environ["HOME"] + "/.cargo")) / "bin"

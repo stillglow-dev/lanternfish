@@ -19,7 +19,7 @@ fi
 set -uo pipefail
 unset CDPATH # with it, cd can go elsewhere, and prints where it went
 for v in $(compgen -e); do case "$v" in LF_GATE_*) unset "$v" ;; esac; done
-PARTS="clippy build run blocked quiet verbose progress exits clones times tools"
+PARTS="clippy build run blocked quiet verbose progress exits clones times tools flags"
 PART="${2:-}"
 case "${1:-}" in
   "") ;;
@@ -410,6 +410,77 @@ part_tools() {
     truth "... and main passes, with the toolchain's own (${v%%=*})" "$([ "$rc" = 0 ]; echo $?)" "$out"
     export HOME="$old"
   done
+}
+part_flags() {
+  # A crate that is none of the workspace's compiles C with the cc crate and, as
+  # some crates of the registry do, tells cargo of CC and CFLAGS alone: cargo does
+  # not build it anew when a flag with the target in its name comes or goes. The
+  # test passes when the C code was compiled with what the caller sets now.
+  RUNNER="$GATE"
+  local cc flag built
+  cc="$(sed -n '/^name = "cc"$/{n;s/^version = "\(.*\)"$/\1/p;}' "$(dirname "$GATE")/../Cargo.lock")"
+  flag="CFLAGS_$(rustc -vV | sed -n 's/^host: //p' | tr - _)"
+  git checkout -q -b flags main
+  mkdir -p outside/lanternfish-c/src
+  printf '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\nexclude = ["outside"]\n' >Cargo.toml
+  printf '[package]\nname = "lanternfish-c"\nversion = "0.0.0"\nedition = "2021"\n\n[build-dependencies]\ncc = "=%s"\n' "$cc" >outside/lanternfish-c/Cargo.toml
+  printf '#ifdef LF_FLAGGED\nint lf_flagged(void) { return 1; }\n#else\nint lf_flagged(void) { return 0; }\n#endif\n' >outside/lanternfish-c/src/flagged.c
+  cat >outside/lanternfish-c/build.rs <<'RS'
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/flagged.c");
+    println!("cargo:rerun-if-env-changed=CC");
+    println!("cargo:rerun-if-env-changed=CFLAGS");
+    cc::Build::new()
+        .emit_rerun_if_env_changed(false)
+        .file("src/flagged.c")
+        .compile("flagged");
+}
+RS
+  cat >outside/lanternfish-c/src/lib.rs <<'RS'
+//! C code, compiled with the caller's flags.
+extern "C" {
+    fn lf_flagged() -> i32;
+}
+/// Whether the C code was compiled with -DLF_FLAGGED.
+pub fn flagged() -> bool {
+    // SAFETY: the function takes nothing and returns a number.
+    unsafe { lf_flagged() != 0 }
+}
+RS
+  printf '\n[dependencies]\nlanternfish-c = { path = "../../outside/lanternfish-c" }\n' >>crates/lanternfish-toy/Cargo.toml
+  cat >crates/lanternfish-toy/tests/flags.rs <<'RS'
+#[test]
+fn compiled_with_what_the_caller_sets_now() {
+    let set = std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("CFLAGS_"));
+    assert_eq!(lanternfish_c::flagged(), set);
+}
+RS
+  cargo fmt --all && cargo generate-lockfile --offline 2>"$TMP/out" || { cat "$TMP/out"; exit 1; }
+  git add . && git commit -q -m "C code"
+  built() { find "$LF_GATE_DIR/target/debug/build" -name 'libflagged.a' -exec ls -l {} + 2>&1; }
+  export "$flag=-DLF_FLAGGED"
+  gate --full HEAD
+  truth "with a flag for the target: GATE PASS, and the verdict names it" \
+    "$([ "$rc" = 0 ] && grep -q "^GATE PASS .*the caller sets $flag" <<<"$out"; echo $?)" "$out"
+  unset "$flag"
+  gate --full HEAD
+  truth "the next run, without it, does not test with the C code that was compiled with it" \
+    "$([ "$rc" = 0 ] && grep '^GATE PASS ' <<<"$out" | grep -v 'the caller sets' >/dev/null; echo $?)" "$out"
+  built="$(built)"
+  gate --full HEAD
+  truth "a run with the same settings builds no crate anew that is not the workspace's" \
+    "$([ "$rc" = 0 ] && [ -n "$built" ] && [ "$built" = "$(built)" ] && ! grep -q 'built anew' <<<"$out"; echo $?)" "$out
+$built
+$(built)"
+  export "$flag=-DLF_FLAGGED"
+  gate --full HEAD
+  truth "the flag again: the C code is compiled with it" "$([ "$rc" = 0 ] && grep -q "^GATE PASS .*the caller sets $flag" <<<"$out"; echo $?)" "$out"
+  export "$flag=-DLF_OTHER"
+  gate --full HEAD
+  truth "the same name with another value: compiled anew, and the test says so" \
+    "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: test \[' <<<"$out"; echo $?)" "$out"
+  unset "$flag"
 }
 part_clones() {
   RUNNER="$GATE"
