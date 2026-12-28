@@ -1510,6 +1510,9 @@ fn concise(tool: &str, env: &Value) -> String {
     concise_for(tool, &Value::Null, env)
 }
 
+/// The mode of a file that is not executable: the one a row does not print.
+const PLAIN_FILE_MODE: &str = "100644";
+
 /// What a row whose `path_cut` is set says after its path.
 const PATH_CUT_MARK: &str = " [path cut]";
 
@@ -1845,8 +1848,13 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
                     .and_then(Value::as_str)
                     .map(|x| format!(" [no patch: {x}]"))
                     .unwrap_or_default();
+                // A change of mode, and the one mode of an added or a
+                // deleted file that is not a plain file's.
                 let mode = match (row["old_mode"].as_str(), row["new_mode"].as_str()) {
                     (Some(old), Some(new)) if old != new => format!(" [mode {old} -> {new}]"),
+                    (Some(one), None) | (None, Some(one)) if one != PLAIN_FILE_MODE => {
+                        format!(" [mode {one}]")
+                    }
                     _ => String::new(),
                 };
                 out.push(format!(
@@ -2081,6 +2089,46 @@ mod tests {
             true,
         );
         assert_facts(&detailed);
+    }
+
+    /// A file that is added or deleted has one mode: it is printed when it
+    /// is not a plain file's, as a change of mode is.
+    #[test]
+    fn a_mode_that_is_not_the_plain_one_is_printed() {
+        let row = |status: &str, old: Value, new: Value| {
+            json!({"status": status, "path": "bin/run", "kind": "file",
+                   "old_mode": old, "new_mode": new})
+        };
+        let n = Value::Null;
+        let rows = [
+            (
+                row("added", n.clone(), json!("100755")),
+                "added bin/run [mode 100755]",
+            ),
+            (
+                row("deleted", json!("100755"), n.clone()),
+                "deleted bin/run [mode 100755]",
+            ),
+            (row("added", n.clone(), json!("100644")), "added bin/run"),
+            (
+                row("deleted", json!("100644"), n.clone()),
+                "deleted bin/run",
+            ),
+            (
+                row("modified", json!("100644"), json!("100755")),
+                "modified bin/run [mode 100644 -> 100755]",
+            ),
+            (
+                row("modified", json!("100755"), json!("100755")),
+                "modified bin/run",
+            ),
+        ];
+        for (row, line) in rows {
+            let env = json!({"results": {"repo": "h/a", "change_count": 1,
+                "base": {"commit": "c1"}, "head": {"commit": "c2"}, "changes": [row]}});
+            let text = concise("compare_revisions", &env);
+            assert_eq!(text.lines().nth(1), Some(line), "{text}");
+        }
     }
 
     #[test]
