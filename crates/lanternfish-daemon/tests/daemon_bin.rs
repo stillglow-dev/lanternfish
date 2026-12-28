@@ -990,6 +990,12 @@ fn deps_settings_are_checked() {
             ("", "release_names = [\"\"]", "deps.release_names"),
             ("", "release_name = []", "release_name"),
             ("arm = \"search\"", "enabled = true", "[deps] enabled"),
+            // The lean arm too (operator guide §3.5, reference-config).
+            (
+                "arm = \"lean\"",
+                "enabled = true",
+                "serve.arm = \"lean\" is the lean arm; [deps] enabled is served on the default arm only",
+            ),
         ] {
             let c = deps_config(root, serve, &format!("[deps]\n{deps}"));
             let (ok, err) = deps_cli(cmd, &c, Some("1"));
