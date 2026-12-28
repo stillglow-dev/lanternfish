@@ -119,6 +119,12 @@ fn specs() -> Vec<RepoSpec> {
                 f("py/lib/codec.py", "def inSym():\n    pass\n"),
                 f("py/lib/codec/__init__.py", "import os\n\ninSym()\n"),
                 f("py/lib/else.py", "import os\n\ninSym()\n"),
+                // Relative Python imports, resolved against the file's place.
+                f("py/lib/user.py", "from . import codec\n\nrelSym()\n"),
+                f("py/lib/sub/deep.py", "from ..codec import x\n\nrelSym()\n"),
+                f("py/lib/sub/near.py", "from .helper import y\n\nrelSym()\n"),
+                f("py/lib/sub/star.py", "from . import *\n\nrelSym()\n"),
+                f("top.py", "from .... import z\n\nrelSym()\n"),
                 f("docs/notes.md", "Call NewDecoder first.\n"),
                 // Rust and C: one symbol of their own, `OpenStream`.
                 f(
@@ -583,7 +589,8 @@ fn a_file_that_loads_the_module_in_its_languages_terms_is_never_not_imported() {
         ("lib.codec", "r/abs.py", "not_imported"),
         // A relative import names a module this file cannot spell out:
         // a miss is not known to be one.
-        ("lib.codec", "r/rel.py", "unknown"),
+        ("lib.codec", "r/rel.py", "not_imported"),
+        ("r.codec", "r/rel.py", "imported"),
         ("lodash", "r/rel.js", "unknown"),
         ("./codec.js", "r/rel.js", "imported"),
         // JavaScript: a subpath of a package, the node: prefix, a
@@ -682,4 +689,36 @@ fn a_file_inside_the_module_is_in_module_and_never_not_imported() {
     assert_eq!(c["by_import"]["in_module"], 3, "{v}");
     assert_eq!(c["selected"], 3);
     assert!(v["text"].as_str().unwrap().contains("in_module]"), "{v}");
+}
+
+#[test]
+fn a_relative_python_import_is_resolved_against_the_files_own_path() {
+    let of = |from: &str, path: &str| {
+        let v = call(json!({"symbol": "relSym", "from": from, "path": path}));
+        let l = labels(&v);
+        assert_eq!(l.len(), 1, "{from} {path}: {v}");
+        l[0].1.clone()
+    };
+    for (from, path, want) in [
+        // `from . import codec` in py/lib is lib.codec.
+        ("lib.codec", "py/lib/user.py", "imported"),
+        ("codec", "py/lib/user.py", "imported"),
+        // `from ..codec import x` in py/lib/sub is lib.codec.
+        ("lib.codec", "py/lib/sub/deep.py", "imported"),
+        ("lib.codec.x", "py/lib/sub/deep.py", "imported"),
+        // `from .helper import y` in py/lib/sub is lib.sub.helper: not
+        // lib.codec, and now known not to be.
+        ("lib.codec", "py/lib/sub/near.py", "not_imported"),
+        ("lib.sub.helper", "py/lib/sub/near.py", "imported"),
+        // A name that is no dotted Python module cannot be it.
+        ("example.com/lib/codec", "py/lib/user.py", "not_imported"),
+        ("a::b", "py/lib/user.py", "not_imported"),
+        // A star import of the package may bring any module of it.
+        ("lib.sub.other", "py/lib/sub/star.py", "imported"),
+        ("lib.codec", "py/lib/sub/star.py", "unknown"),
+        // More dots than directories: where it points is not known.
+        ("lib.codec", "top.py", "unknown"),
+    ] {
+        assert_eq!(of(from, path), want, "from {from} in {path}");
+    }
 }

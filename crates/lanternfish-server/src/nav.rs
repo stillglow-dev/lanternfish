@@ -349,6 +349,80 @@ fn relative(grammar: Grammar, module: &[u8]) -> bool {
     }
 }
 
+/// What a relative Python import says about the module `from`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Relative {
+    Loads,
+    /// Where it points is known, and it is not `from`.
+    Other,
+    /// Where it points is not known.
+    Unknown,
+}
+
+/// A relative Python import (`.`, `..pkg`, with `member` or a
+/// `wildcard`), resolved against the importing file's own place: its
+/// repository id and path, as [`in_module`] reads them.
+///
+/// One dot is the file's directory, each further dot one directory up;
+/// the names after the dots, then the member, follow. Where the
+/// top-level package starts is not known, so the resolved names load
+/// `from` when `from`'s dotted names appear in them as a run: any
+/// directory may be the root, and an import of `a.b.c` loads `a.b`.
+/// A `from` that is not a dotted name of identifiers is no Python
+/// module, and no relative import is it.
+fn python_relative(
+    module: &[u8],
+    member: Option<&[u8]>,
+    wildcard: bool,
+    place: (&str, &str),
+    from: &[u8],
+) -> Relative {
+    let ident = |p: &[u8]| {
+        !p.is_empty()
+            && p.iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b >= 0x80)
+    };
+    let want: Vec<&[u8]> = from.split(|b| *b == b'.').collect();
+    if !want.iter().all(|p| ident(p)) {
+        return Relative::Other;
+    }
+    let dots = module.iter().take_while(|b| **b == b'.').count();
+    let (repo, path) = place;
+    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+    let mut names: Vec<&[u8]> = repo
+        .split('/')
+        .chain(dir.split('/'))
+        .filter(|p| !p.is_empty())
+        .map(str::as_bytes)
+        .collect();
+    // The repository id's parts are not Python packages to climb out of.
+    let depth = dir.split('/').filter(|p| !p.is_empty()).count();
+    if dots == 0 || dots - 1 > depth {
+        return Relative::Unknown;
+    }
+    names.truncate(names.len() - (dots - 1));
+    names.extend(
+        module[dots..]
+            .split(|b| *b == b'.')
+            .filter(|p| !p.is_empty()),
+    );
+    let package_len = names.len();
+    names.extend(member);
+    if names.windows(want.len()).any(|w| w == want.as_slice()) {
+        return Relative::Loads;
+    }
+    // A star import brings names that are not written: `from` may be
+    // one more name under the package.
+    if wildcard && want.len() > 1 && names[..package_len].ends_with(&want[..want.len() - 1]) {
+        return Relative::Loads;
+    }
+    if wildcard {
+        Relative::Unknown
+    } else {
+        Relative::Other
+    }
+}
+
 /// Whether a C or C++ include of `module` may be the header `from`
 /// under another spelling: the same file name with other directories
 /// before it (`stream.h`, `../codec/stream.h` for `codec/stream.h`).
@@ -531,12 +605,14 @@ fn in_module(grammar: Grammar, repo: &str, path: &str, from: &str) -> bool {
 /// before its place is looked at ([`in_module`]).
 ///
 /// `not_imported` is said only of a file whose every import was read,
-/// none of which loads `from` and none of which is relative: a relative
-/// import may be the same module under another spelling.
+/// none of which loads `from` and none of which is relative with an
+/// unknown target: a relative import may be the same module under
+/// another spelling. `place` is the file's repository id and path.
 fn import_label(
     src: &Source,
     grammar: Option<Grammar>,
     content: &[u8],
+    place: (&str, &str),
     from: &[u8],
 ) -> ImportLabel {
     let (Source::Parsed(rec), Some(grammar)) = (src, grammar) else {
@@ -566,6 +642,14 @@ fn import_label(
         let wildcard = matches!(i.local, lanternfish_nav::Local::Wildcard);
         if loads(grammar, module, member, wildcard, from) {
             return ImportLabel::Imported;
+        }
+        if grammar == Grammar::Python && relative(grammar, module) {
+            match python_relative(module, member, wildcard, place, from) {
+                Relative::Loads => return ImportLabel::Imported,
+                Relative::Other => {}
+                Relative::Unknown => unsure = true,
+            }
+            continue;
         }
         // Relative and not the same spelling: it may still be `from`.
         unsure |= relative(grammar, module) || (c_family && c_may_be(module, from));
@@ -1844,7 +1928,6 @@ pub fn call_with_stop(
         .from
         .as_ref()
         .map(|_| ImportLabel::ALL.iter().map(|l| (l.name(), 0)).collect());
-    let mut import_memo: HashMap<(DocId, Option<Grammar>), ImportLabel> = HashMap::new();
     let mut stopped_at: Option<(usize, Cut)> = None;
     // Occurrences held (`pending`, and through it every memoized list):
     // bounded by the occurrence budget plus the first file (§18.5).
@@ -1900,14 +1983,15 @@ pub fn call_with_stop(
         // The file's import label: from its own record and content only.
         let import = match &c.from {
             None => None,
-            Some(from) => Some(match import_memo.get(&(doc, grammar)) {
-                Some(l) => *l,
-                None => {
-                    let l = import_label(&src, grammar, ctx.doc_content(doc)?, from.as_bytes());
-                    import_memo.insert((doc, grammar), l);
-                    l
-                }
-            }),
+            // Per file and place: a relative import is resolved against
+            // the path, so the same blob at two paths may differ.
+            Some(from) => Some(import_label(
+                &src,
+                grammar,
+                ctx.doc_content(doc)?,
+                (ctx.ref_name(&g.rf).0, &g.path),
+                from.as_bytes(),
+            )),
         };
         // A file that no import ties to the module, in the module's own
         // place: from the row's own repository id and path.
