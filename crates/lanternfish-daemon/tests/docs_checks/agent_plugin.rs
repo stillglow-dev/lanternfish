@@ -328,7 +328,7 @@ fn clauses(md: &str) -> Vec<String> {
 const OTHER_WORDS: &str = "also binary budget cap changed commit complete contains \
     cursor cut_line_bytes cut_lines excluded_by_config file_too_large files found full \
     generation hint index_lag_s index_stale k_limit kind lanternfish lfrg lfs_pointer \
-    next_offset non_utf8_path none null occurrence_count overflow param perm_stale \
+    next_after next_offset non_utf8_path none null occurrence_count overflow param perm_stale \
     query_note read reason ref_not_indexed ref_stale refs-part refs_unnameable repo_cap \
     repo_held repo_unavailable results.cursor scope.path search setup_skipped short \
     skipped_hint snapshot_expired submodule suggested symlink sync_error tree_unavailable \

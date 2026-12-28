@@ -637,6 +637,7 @@ pub(crate) mod starts {
         AT_COMMIT = "commit ",
         AT_AUTHOR = "author ",
         AT_NO_PATCH = "(no patch: ",
+        AT_FIRST_PAGE = "(message on the first page)",
         AT_MORE = "more: ",
         AT_FILES = "files: ",
         AT_EDGES = "dependency edges not searched: ",
@@ -695,12 +696,13 @@ fn reads_as_ours(name: &str) -> bool {
     name.starts_with(char::is_whitespace) || search || row || starts::ALL.iter().any(|s| start(s))
 }
 
-/// A name from a repository that starts a line. One that would read as a
-/// line of ours has its first character, seen or not, written as
+/// A name from a repository that starts a line; `then` is what the line has
+/// directly after it. A name that would read as a line of ours, alone or
+/// with `then`, has its first character, seen or not, written as
 /// [`one_line`] writes a character; every other name is unchanged.
-pub(crate) fn leading_name(name: &str) -> Cow<'_, str> {
+pub(crate) fn leading_name<'a>(name: &'a str, then: &str) -> Cow<'a, str> {
     match name.chars().next() {
-        Some(c) if reads_as_ours(name) => {
+        Some(c) if reads_as_ours(name) || reads_as_ours(&format!("{name}{then}")) => {
             Cow::Owned(format!("U+{:04X}{}", c as u32, &name[c.len_utf8()..]))
         }
         _ => Cow::Borrowed(name),

@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::admission::CancelToken;
-use crate::compare::{COMPARE_DEFAULT_K, CompareArgs, PATCH_MAX_LINES, compare_revisions};
+use crate::compare::{COMPARE_DEFAULT_K, CompareArgs, PATCH_MAX_LINES, compare_revisions_paged};
 use crate::core::Core;
 use crate::error::{ErrorCode, ToolError};
 use crate::explain::explain_query;
@@ -578,6 +578,10 @@ pub fn call_as(
     // render the page's error. Offer it with `ui` once the view accepts
     // `cursor` and `before`.
     let tree_paging = !ui && set.arm().offers_tree_cursor();
+    // On the same transports a page of `compare_revisions` and of the
+    // history tools holds the rows its text holds, so its cursor continues
+    // after the last row the agent read.
+    let text_args = tree_paging.then_some(args);
     if !nav_paging && tool.starts_with("lf_nav_") && args.get("cursor").is_some() {
         return Err(ToolError::new(ErrorCode::InvalidArgument)
             .detail(crate::nav::NO_CURSOR)
@@ -603,11 +607,11 @@ pub fn call_as(
     if let Some(history) = history {
         // R130: the page says which of its `budget` entries its cursor
         // continues; error mode reads those as the page boundary.
-        let (structured, continuation) = history.run(core, p, tool, &cancel)?;
+        let (structured, continuation) = history.run(core, p, tool, &cancel, text_args)?;
         if strict {
             refuse_incomplete(core, p, &structured, Some(&continuation))?;
         }
-        let text = text_of(tool, args, &structured);
+        let text = text_of(tool, args, &structured, tree_paging);
         return Ok(ToolOutput { structured, text });
     }
     let structured = match tool {
@@ -729,7 +733,7 @@ pub fn call_as(
             } else {
                 parse(args)?
             };
-            to_value(&compare_revisions(core, p, &a, &cancel)?)?
+            to_value(&compare_revisions_paged(core, p, &a, &cancel, text_args)?)?
         }
         t if t.starts_with("lf_deps_") => match set.deps() {
             Some(db) if set.arm().is_union() && crate::deps_union::extends(t) => {
@@ -745,15 +749,35 @@ pub fn call_as(
         crate::sets::NAME => crate::sets::call(core, set.deps(), p, args, cancel)?,
         // The UI's, and the default arm's with nav on (D47 item 1).
         crate::nav::OUTLINE => to_value(&crate::nav::outline(core, p, args, nav_paging)?)?,
-        crate::history::FILE_HISTORY => to_value(&crate::history::file_history(core, p, args)?)?,
-        crate::history::BLAME => to_value(&crate::history::blame(core, p, args)?)?,
-        crate::history::LINE_HISTORY => to_value(&crate::history::line_history(core, p, args)?)?,
-        crate::history::LIST_COMMITS => to_value(&crate::history::list_commits_with_cancel(
-            core, p, args, &cancel,
+        crate::history::FILE_HISTORY => to_value(&crate::history::file_history(
+            core,
+            p,
+            args,
+            text_args.is_some(),
         )?)?,
-        crate::history::READ_COMMIT => {
-            to_value(&crate::history::read_commit(core, p, args, &cancel)?)?
+        crate::history::BLAME => {
+            to_value(&crate::history::blame(core, p, args, text_args.is_some())?)?
         }
+        crate::history::LINE_HISTORY => to_value(&crate::history::line_history(
+            core,
+            p,
+            args,
+            text_args.is_some(),
+        )?)?,
+        crate::history::LIST_COMMITS => to_value(&crate::history::list_commits_with_cancel(
+            core,
+            p,
+            args,
+            &cancel,
+            text_args.is_some(),
+        )?)?,
+        crate::history::READ_COMMIT => to_value(&crate::history::read_commit(
+            core,
+            p,
+            args,
+            &cancel,
+            text_args.is_some(),
+        )?)?,
         t if t.starts_with("lf_nav_") => {
             crate::nav::call(core, set.deps(), p, t, args, cancel, nav_paging)?
         }
@@ -766,7 +790,7 @@ pub fn call_as(
     if strict {
         refuse_incomplete(core, p, &structured, None)?;
     }
-    let text = text_of(tool, args, &structured);
+    let text = text_of(tool, args, &structured, tree_paging);
     Ok(ToolOutput { structured, text })
 }
 
@@ -795,8 +819,14 @@ fn refuse_incomplete(
 /// Naming further cuts (`truncation_reason.also`) takes nothing else out of
 /// the text: when it does not fit with them, it is the text without them,
 /// and if that is cut too, its facts name them in the room the cut leaves.
-fn text_of(tool: &str, args: &Value, structured: &Value) -> String {
+///
+/// `whole_rows`: a cut text of a tool that [`continues_after_a_row`] ends
+/// after a whole row and names it. The default arm's agents get that; the
+/// evaluation arms keep the texts they were measured with.
+fn text_of(tool: &str, args: &Value, structured: &Value, whole_rows: bool) -> String {
     let detailed = format_of(args) == Format::Detailed;
+    let short = with_short_message(tool, args, structured);
+    let structured = short.as_ref();
     let text = |v: &Value| {
         let body = if detailed {
             serde_json::to_string_pretty(v).unwrap_or_default()
@@ -805,21 +835,226 @@ fn text_of(tool: &str, args: &Value, structured: &Value) -> String {
         };
         cap_text(body, &facts(v), detailed)
     };
-    if structured["truncation_reason"]["also"].is_null() || text_fits(tool, args, structured) {
+    let by_row = continues_after_a_row(tool).filter(|_| whole_rows);
+    if text_fits(tool, args, structured) {
         return text(structured);
+    }
+    if structured["truncation_reason"]["also"].is_null() {
+        return match by_row {
+            Some(keys) => cut_after_a_row(tool, structured, detailed, keys),
+            None => text(structured),
+        };
     }
     let mut plain = structured.clone();
     if let Some(t) = plain["truncation_reason"].as_object_mut() {
         t.remove("also");
     }
-    let out = text(&plain);
     if text_fits(tool, args, &plain) {
-        return out;
+        return text(&plain);
     }
+    if let Some(keys) = by_row {
+        return cut_after_a_row(tool, structured, detailed, keys);
+    }
+    let out = text(&plain);
     let (short, full) = (facts(&plain), facts(structured));
     match out.strip_suffix(short.as_str()) {
         Some(body) if body.len() + full.len() <= MAX_TEXT_BYTES => format!("{body}{full}"),
         _ => out,
+    }
+}
+
+/// Most bytes of a commit message in one text, as shown.
+const MAX_MESSAGE_TEXT: usize = 16 << 10;
+
+/// Most bytes of its first line in the text of a later page.
+const MAX_FIRST_LINE_TEXT: usize = 1 << 10;
+
+/// `read_commit`'s answer as its text shows it. A long message leaves room
+/// for the changed files: the first page has its first
+/// [`MAX_MESSAGE_TEXT`] bytes, up to the end of a line, and says how many
+/// are left out; a later page has its first line only. The structured
+/// answer keeps the message whole. Applied twice, it changes nothing more.
+fn with_short_message<'a>(tool: &str, args: &Value, v: &'a Value) -> std::borrow::Cow<'a, Value> {
+    use std::borrow::Cow;
+    let Some(message) = v["results"]["message"].as_str() else {
+        return Cow::Borrowed(v);
+    };
+    if tool != crate::history::READ_COMMIT {
+        return Cow::Borrowed(v);
+    }
+    let later = args.get("cursor").is_some_and(Value::is_string);
+    let detailed = format_of(args) == Format::Detailed;
+    let size = |t: &str| {
+        if detailed {
+            // Its newline is two bytes there; the quotes make up for it.
+            serde_json::to_string(t).map_or(usize::MAX / 2, |t| t.len())
+        } else {
+            // The indent and the newline.
+            crate::meta::one_line(t).len() + 5
+        }
+    };
+    let (max_lines, max) = if later {
+        (1, MAX_FIRST_LINE_TEXT)
+    } else {
+        (usize::MAX, MAX_MESSAGE_TEXT)
+    };
+    let (mut end, mut used) = (0, 0);
+    for line in message.split_inclusive('\n').take(max_lines) {
+        used += size(line.strip_suffix('\n').unwrap_or(line));
+        if used > max {
+            break;
+        }
+        end += line.len();
+    }
+    if end == 0 {
+        // The first line alone is longer: as much of it as fits.
+        used = size("");
+        for c in message.chars().take_while(|c| *c != '\n') {
+            used += size(c.encode_utf8(&mut [0; 4])) - size("");
+            if used > max {
+                break;
+            }
+            end += c.len_utf8();
+        }
+    }
+    if end == message.len() {
+        return Cow::Borrowed(v);
+    }
+    let kept = message[..end].strip_suffix('\n').unwrap_or(&message[..end]);
+    let note = if later {
+        AT_FIRST_PAGE.to_owned()
+    } else {
+        let left = message.len() - end;
+        format!("{AT_CUT}{left} more bytes of the message (structuredContent has them)")
+    };
+    let mut short = v.clone();
+    short["results"]["message"] = json!(kept);
+    short["results"]["message_note"] = json!(note);
+    Cow::Owned(short)
+}
+
+/// The tools whose next page starts after a row the reader names, not at a
+/// cursor: the field of the rows, and that of the value to pass.
+fn continues_after_a_row(tool: &str) -> Option<(&'static str, &'static str)> {
+    match tool {
+        "read_file" => Some(("lines", "next_offset")),
+        "list_repos" => Some(("repos", "next_after")),
+        _ => None,
+    }
+}
+
+/// The text of an answer of [`continues_after_a_row`] that does not fit
+/// [`MAX_TEXT_BYTES`]. It ends after a whole row, and the value under the
+/// cut continues after that row; the structured answer's own value may be
+/// many rows further on.
+fn cut_after_a_row(
+    tool: &str,
+    v: &Value,
+    detailed: bool,
+    (rows_key, next_key): (&str, &str),
+) -> String {
+    let all = rows(&v["results"][rows_key]);
+    // The line that names the value to pass after the first `shown` rows.
+    let next_line = |shown: usize| {
+        let next = match (all.get(shown), tool) {
+            (None, _) => &v["results"][next_key],
+            (Some(row), "read_file") => &row[0],
+            (Some(_), _) => &all[shown.max(1) - 1]["repo"],
+        };
+        match next {
+            Value::Null => String::new(),
+            Value::String(id) => format!("{AT_NEXT_AFTER}{}\n", crate::meta::one_line(id)),
+            n => format!("{AT_NEXT_OFFSET}{n}\n"),
+        }
+    };
+    let (body, ends) = if detailed {
+        // Without its own value, which names another row than the text's.
+        let mut v = v.clone();
+        if let Some(r) = v["results"].as_object_mut() {
+            r.remove(next_key);
+        }
+        pretty_rows(v, rows_key)
+    } else {
+        let body = concise(tool, v);
+        // A row is one line, after the header of `read_file`.
+        let header = usize::from(tool == "read_file");
+        let ends = body.match_indices('\n').map(|(at, _)| at);
+        let ends = ends.chain([body.len()]).skip(header).take(all.len());
+        let ends = ends.collect();
+        (body, ends)
+    };
+    // The facts as `cap_text` keeps them, with the longest line to continue
+    // at, so the right one always has room.
+    let end = facts(v);
+    let longest = (1..=all.len()).map(|n| next_line(n).len()).max();
+    let room = MAX_TEXT_BYTES
+        .saturating_sub(longest.unwrap_or(0) + capped_facts(&end).len() + TRUNCATED.len() + 1);
+    let shown = ends.partition_point(|&end| end <= room);
+    let kept = match shown.checked_sub(1) {
+        Some(last) => body[..ends[last]].to_owned(),
+        // One row longer than the text is cut, and the next one follows it.
+        None => truncate_at(&body, room),
+    };
+    let next = next_line(shown.max(1));
+    format!("{kept}{TRUNCATED}\n{next}{}", capped_facts(&end))
+}
+
+/// `v` as pretty JSON, and where each row of its list `results[key]` ends
+/// in it, wherever in the object the list stands.
+fn pretty_rows(mut v: Value, key: &str) -> (String, Vec<usize>) {
+    let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_default();
+    let body = pretty(&v);
+    let all = match v["results"].get_mut(key) {
+        Some(Value::Array(all)) => std::mem::take(all),
+        _ => return (body, Vec::new()),
+    };
+    // The two texts part after the bracket that opens the list.
+    let same = |(a, b): &(u8, u8)| a == b;
+    let mut at = body
+        .bytes()
+        .zip(pretty(&v).bytes())
+        .take_while(same)
+        .count();
+    let mut ends = Vec::with_capacity(all.len());
+    for (i, row) in all.iter().enumerate() {
+        // A comma, and a line break with the indent of a row.
+        let row = pretty(row);
+        at += usize::from(i > 0) + 7 + row.len() + 6 * row.matches('\n').count();
+        ends.push(at);
+    }
+    (body, ends)
+}
+
+/// How many of a page's `len` rows its text holds whole ([`text_fits`]),
+/// at least one so that every page moves on, and whether that text fits.
+/// `fits`: does the text of the page cut to its first `n` rows fit?
+pub(crate) fn rows_that_fit(len: usize, fits: impl Fn(usize) -> bool) -> (usize, bool) {
+    if fits(len) {
+        return (len, true);
+    }
+    // The text grows with the rows.
+    let (mut lo, mut hi) = (1usize, len.saturating_sub(1).max(1));
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if fits(mid) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let n = lo.min(len);
+    (n, fits(n))
+}
+
+/// Added to the hint of a page whose one row is longer than the text: the
+/// page is cut, and its cursor moves on.
+pub(crate) const ONE_ROW_CUT: &str = "; this page has one row and its text is cut \
+     (structuredContent has all of it), the next page starts after that row";
+
+/// [`ONE_ROW_CUT`] for a page that another one follows.
+pub(crate) fn say_one_row_cut(t: &mut Option<crate::meta::TruncationReason>) {
+    if let Some(hint) = t.as_mut().and_then(|t| t.hint.as_mut()) {
+        hint.push_str(ONE_ROW_CUT);
     }
 }
 
@@ -831,7 +1066,29 @@ pub(crate) fn text_fits(tool: &str, args: &Value, structured: &Value) -> bool {
     text_len(tool, args, structured) <= MAX_TEXT_BYTES
 }
 
-fn text_len(tool: &str, args: &Value, structured: &Value) -> usize {
+/// The bytes one more commit row of `tool` adds to the text of its answer.
+/// The page says that its rows are commits, or their subjects are not shown.
+pub(crate) fn row_text_len(tool: &str, args: &Value, row: &Value) -> usize {
+    let page = |rows: &[&Value]| json!({"order": crate::meta::ORDER_HISTORY, "results": rows});
+    let len = |v: Value| match format_of(args) {
+        Format::Detailed => serde_json::to_string_pretty(&v).map_or(MAX_TEXT_BYTES, |t| t.len()),
+        Format::Concise => concise(tool, &v).len(),
+    };
+    len(page(&[row, row])) - len(page(&[row]))
+}
+
+/// The bytes the entry `s` adds to the text of an answer that has another.
+pub(crate) fn entry_text_len(args: &Value, s: &crate::meta::Skipped) -> usize {
+    let len = |v: Value| match format_of(args) {
+        Format::Detailed => serde_json::to_string_pretty(&v).map_or(MAX_TEXT_BYTES, |t| t.len()),
+        Format::Concise => facts(&v).len(),
+    };
+    len(json!({"skipped": [s, s]})) - len(json!({"skipped": [s]}))
+}
+
+pub(crate) fn text_len(tool: &str, args: &Value, structured: &Value) -> usize {
+    let short = with_short_message(tool, args, structured);
+    let structured = short.as_ref();
     match format_of(args) {
         Format::Detailed => {
             serde_json::to_string_pretty(structured).map_or(usize::MAX, |t| t.len())
@@ -865,17 +1122,22 @@ fn cap_text(body: String, facts: &str, detailed: bool) -> String {
             format!("{body}\n{facts}")
         };
     }
-    // The snapshot token is the last fact and always survives whole.
-    let facts = match facts.rsplit_once('\n') {
-        Some((head, snap)) => format!("{}\n{snap}", truncate_at(head, MAX_TEXT_BYTES / 2)),
-        None => truncate_at(facts, MAX_TEXT_BYTES / 2),
-    };
+    let facts = capped_facts(facts);
     let room = MAX_TEXT_BYTES.saturating_sub(facts.len() + 2 * TRUNCATED.len() + 1);
     let mut out = truncate_at(&body, room);
     out.push_str(TRUNCATED);
     out.push('\n');
     out.push_str(&facts);
     out
+}
+
+/// `facts` in at most half the text. The snapshot token is the last fact
+/// and always survives whole.
+fn capped_facts(facts: &str) -> String {
+    match facts.rsplit_once('\n') {
+        Some((head, snap)) => format!("{}\n{snap}", truncate_at(head, MAX_TEXT_BYTES / 2)),
+        None => truncate_at(facts, MAX_TEXT_BYTES / 2),
+    }
 }
 
 /// `t` cut at a character boundary to at most `max` bytes, with the
@@ -1070,7 +1332,10 @@ fn concise(tool: &str, env: &Value) -> String {
                     .map(|x| format!(" [not searchable: {x}]"))
                     .unwrap_or_default();
                 let slash = if s(e, "kind") == "dir" { "/" } else { "" };
-                out.push(format!("{}{slash}{why}", leading_name(s(e, "path"))));
+                // The space before a reason can complete a start; the reason's
+                // own words say nothing about the name.
+                let then = if why.is_empty() { slash } else { " " };
+                out.push(format!("{}{slash}{why}", leading_name(s(e, "path"), then)));
             }
             // A page reached with a cursor says where it is (default arm).
             if let Some(b) = r.get("before").and_then(Value::as_u64) {
@@ -1612,10 +1877,10 @@ mod tests {
             };
             let c = name.chars().next().unwrap();
             let shown = format!("U+{:04X}{}", c as u32, &name[c.len_utf8()..]);
-            assert_eq!(leading_name(&name), shown);
+            assert_eq!(leading_name(&name, ""), shown);
             assert_eq!(tree(&name), format!("h/a@r:/\n{shown}"));
             // Further on in a name it starts nothing.
-            assert_eq!(leading_name(&format!("a/{name}")), format!("a/{name}"));
+            assert_eq!(leading_name(&format!("a/{name}"), ""), format!("a/{name}"));
         }
         for (name, shown) in [
             ("h/b@main: 0 facts", "U+0068/b@main: 0 facts"),
@@ -1636,7 +1901,7 @@ mod tests {
                 "U+2026 (text truncated; structuredContent has the full answer)",
             ),
         ] {
-            assert_eq!(leading_name(name), shown);
+            assert_eq!(leading_name(name, ""), shown);
         }
         for p in [
             "@types/node",
@@ -1663,7 +1928,242 @@ mod tests {
             "search_code",
             "x y",
         ] {
-            assert_eq!(leading_name(p), p);
+            assert_eq!(leading_name(p, ""), p);
+        }
+    }
+
+    /// Nor does it with the words that follow it on its line.
+    #[test]
+    fn a_path_before_a_reason_does_not_start_a_line_as_ours_do() {
+        let tree = |p: &str| {
+            let r = json!({"repo": "h/a", "ref": "r", "path": "",
+                           "entries": [{"path": p, "kind": "file", "reason": "binary"}]});
+            concise("list_tree", &json!({"results": r}))
+        };
+        let marked = |p: &str| {
+            let c = p.chars().next().unwrap();
+            format!("U+{:04X}{}", c as u32, &p[c.len_utf8()..])
+        };
+        let line = |p: &str| format!("h/a@r:/\n{p} [not searchable: binary]");
+        let mut seen = 0;
+        for s in crate::meta::starts::ALL
+            .iter()
+            .filter(|s| s.ends_with(": "))
+        {
+            let name = s.trim_end();
+            assert_eq!(leading_name(name, ""), name);
+            assert_eq!(tree(name), line(&marked(name)));
+            seen += 1;
+        }
+        assert!(seen > 10, "{seen}");
+        // One start with the space, and one that is a whole line.
+        for name in ["1. search_code", "(no results)"] {
+            assert_eq!(tree(name), line(&marked(name)));
+        }
+        // The reason's `: ` does not complete a start that is a word.
+        for name in [
+            "NEW a.png",
+            "commit rules.bin",
+            "module a",
+            "snapshot",
+            "x@y",
+        ] {
+            assert_eq!(tree(name), line(name));
+        }
+    }
+
+    /// A cut text of `list_repos` and `read_file` names the row its own last
+    /// row is followed by, also where the structured answer names none.
+    #[test]
+    fn a_cut_text_continues_after_its_last_row() {
+        let name = |i: usize| format!("h/{i:04}\u{7f}{}", "r".repeat(100));
+        let (total, page) = (1500, 900);
+        for format in ["concise", "detailed"] {
+            let args = json!({"response_format": format});
+            let (mut from, mut got, mut cut) = (0, Vec::new(), 0);
+            while from < total {
+                let end = total.min(from + page);
+                let row = |i: usize| json!({"repo": name(i), "state": "indexed", "notes": []});
+                let mut r = json!({"repos": (from..end).map(row).collect::<Vec<_>>()});
+                if end < total {
+                    r["next_after"] = json!(name(end - 1));
+                }
+                let v = json!({"complete": end == total, "results": r, "snapshot": "lfs1.t"});
+                let text = text_of("list_repos", &args, &v, true);
+                assert!(text.len() <= MAX_TEXT_BYTES);
+                cut += usize::from(text.contains("text truncated"));
+                let after = text.lines().find_map(|l| l.strip_prefix(AT_NEXT_AFTER));
+                let next = match after {
+                    Some(id) => (from..end)
+                        .find(|&i| crate::meta::one_line(&name(i)) == id)
+                        .map(|i| i + 1)
+                        .unwrap(),
+                    None => total,
+                };
+                // The rows the text holds whole are those before `next`.
+                for i in from..end {
+                    let id = if format == "concise" {
+                        format!("{} indexed\n", crate::meta::one_line(&name(i)))
+                    } else {
+                        format!("\"repo\": {},", json!(name(i)))
+                    };
+                    if text.contains(&id) && i < next {
+                        got.push(i);
+                    }
+                }
+                from = next;
+            }
+            assert_eq!(got, (0..total).collect::<Vec<_>>(), "{format}");
+            assert!(cut > 1, "{format}");
+        }
+        // The whole file is in the structured answer; the text says where
+        // the lines it leaves out begin.
+        let lines: Vec<_> = (1..=2000).map(|i| json!([i, "x".repeat(60)])).collect();
+        let v = json!({"complete": true, "snapshot": "lfs1.t", "results": {"repo": "h/a",
+            "ref": "r", "path": "p", "offset": 1, "total_lines": 2000, "lines": lines,
+            "next_offset": null}});
+        let text = text_of("read_file", &json!({}), &v, true);
+        let next = text.lines().find_map(|l| l.strip_prefix(AT_NEXT_OFFSET));
+        let next: usize = next.unwrap().parse().unwrap();
+        assert!(text.contains(&format!("\n{}: x", next - 1)));
+        assert!(!text.contains(&format!("\n{next}: x")));
+    }
+
+    /// The same where the facts are cut too: the line to go on with is the
+    /// one after the text's last row, and the text keeps its limit.
+    #[test]
+    fn a_cut_text_with_cut_facts_still_names_its_next_row() {
+        let name = |i: usize| format!("h/{i:04}{}", "r".repeat(i % 90));
+        let row = |i: usize| json!({"repo": name(i), "state": "indexed", "notes": []});
+        let skip = json!({"reason": "sync_error", "scope": {"repo": "h/x"},
+            "suggested": {"param": "scope", "hint": "h".repeat(1050)}});
+        for skips in [0, 1, 20, 21, 22, 23, 24, 50] {
+            let v = json!({"complete": false, "snapshot": "lfs1.t", "skipped": vec![&skip; skips],
+                "results": {"next_after": name(1999),
+                    "repos": (0..2000).map(row).collect::<Vec<_>>()}});
+            for format in ["concise", "detailed"] {
+                let text = text_of("list_repos", &json!({"response_format": format}), &v, true);
+                assert!(text.len() <= MAX_TEXT_BYTES, "{format} {skips}");
+                assert!(text.ends_with("snapshot: lfs1.t"), "{format} {skips}");
+                let (kept, facts) = text.split_once(TRUNCATED).unwrap();
+                let shown = |i: &usize| {
+                    let id = match format {
+                        "concise" => format!("{} indexed", name(*i)),
+                        _ => format!("\"repo\": \"{}\",", name(*i)),
+                    };
+                    kept.contains(&id)
+                };
+                let last = (0..2000).take_while(shown).last().unwrap();
+                let next = facts.lines().find_map(|l| l.strip_prefix(AT_NEXT_AFTER));
+                assert_eq!(next, Some(name(last).as_str()), "{format} {skips}");
+            }
+        }
+    }
+
+    /// Where the rows of a JSON text end does not depend on what stands
+    /// before or after their list, or on what a row holds.
+    #[test]
+    fn the_rows_of_a_json_text_are_found_anywhere() {
+        let all = [
+            json!([1, "a\n      ],\n"]),
+            json!({"repo": "}", "notes": [{"reason": "x"}, {}], "z": []}),
+            json!({}),
+            json!("      },"),
+            json!([[], [2]]),
+        ];
+        for key in ["a", "m", "z"] {
+            let other = json!([{"x": [1, 2]}, [3]]);
+            let mut v = json!({"b": [[1], {}], "results": {"b": other, "n": 5, "y": other},
+                "skipped": [{"scope": {}}]});
+            v["results"][key] = json!(all);
+            let (body, ends) = pretty_rows(v.clone(), key);
+            assert_eq!(body, serde_json::to_string_pretty(&v).unwrap());
+            assert_eq!(ends.len(), all.len());
+            let open = format!("\"{key}\": [");
+            let mut from = body.find(&open).unwrap() + open.len();
+            for (row, end) in all.iter().zip(ends) {
+                let part = body[from..end].trim_start_matches(',');
+                assert_eq!(serde_json::from_str::<Value>(part).unwrap(), *row, "{key}");
+                from = end;
+            }
+            assert_eq!(body[from..].trim_start().chars().next(), Some(']'));
+        }
+    }
+
+    /// Without `whole_rows` a cut text is the one of every other tool.
+    #[test]
+    fn the_evaluation_arms_cut_as_before() {
+        let lines: Vec<_> = (1..=2000).map(|i| json!([i, "x".repeat(60)])).collect();
+        let v = json!({"complete": false, "snapshot": "lfs1.t", "results": {"repo": "h/a",
+            "ref": "r", "path": "p", "offset": 1, "total_lines": 3000, "lines": lines,
+            "next_offset": 2001}});
+        for format in ["concise", "detailed"] {
+            let detailed = format == "detailed";
+            let body = if detailed {
+                serde_json::to_string_pretty(&v).unwrap()
+            } else {
+                concise("read_file", &v)
+            };
+            let text = text_of("read_file", &json!({"response_format": format}), &v, false);
+            assert_eq!(text, cap_text(body, &facts(&v), detailed));
+        }
+    }
+
+    /// The message of a commit in the text: whole lines up to the limit, as
+    /// they are shown, and how much is left out; one line on a later page.
+    #[test]
+    fn a_long_message_is_shortened_in_the_text_only() {
+        let tool = crate::history::READ_COMMIT;
+        let first = json!({});
+        let later = json!({"cursor": "lfc1.x"});
+        let shown = |args: &Value, message: &str| {
+            let v = json!({"results": {"message": message}});
+            let r = with_short_message(tool, args, &v).into_owned();
+            let again = with_short_message(tool, args, &r).into_owned();
+            assert_eq!(again, r, "twice");
+            let note = r["results"].get("message_note").cloned();
+            (s(&r["results"], "message").to_owned(), note)
+        };
+        let whole = |m: &str| (m.to_owned(), None);
+        for m in ["", "one line", "one line\n", "two\n\nlines\n"] {
+            assert_eq!(shown(&first, m), whole(m));
+        }
+        assert_eq!(shown(&later, "one line\n"), whole("one line\n"));
+        assert_eq!(
+            shown(&later, "two\n\nlines\n"),
+            ("two".to_owned(), Some(json!(AT_FIRST_PAGE)))
+        );
+        // `\u{7f}` is shown in six bytes, and a line has five of its own.
+        let line = format!("{}\n", "\u{7f}".repeat(100));
+        let (kept, note) = shown(&first, &line.repeat(200));
+        let lines = MAX_MESSAGE_TEXT / 605;
+        assert_eq!(format!("{kept}\n"), line.repeat(lines));
+        let left = (200 - lines) * line.len();
+        assert_eq!(
+            note,
+            Some(json!(format!(
+                "… {left} more bytes of the message (structuredContent has them)"
+            )))
+        );
+        // One line longer than the limit is cut within it.
+        for (args, max) in [(&first, MAX_MESSAGE_TEXT), (&later, MAX_FIRST_LINE_TEXT)] {
+            let (kept, note) = shown(args, &"é".repeat(40_000));
+            assert_eq!(kept.chars().count(), (max - 5) / 2);
+            assert!(note.is_some());
+        }
+        let other = json!({"results": {"message": line.repeat(200)}});
+        assert_eq!(*with_short_message("glob", &later, &other), other);
+    }
+
+    /// A page keeps the most rows that fit, and at least one.
+    #[test]
+    fn a_page_keeps_the_rows_that_fit() {
+        for len in 0..40 {
+            for room in 0..45 {
+                let got = rows_that_fit(len, |n| n <= room);
+                let want = len.min(room.max(1));
+                assert_eq!(got, (want, want <= room), "{len} {room}");
+            }
         }
     }
 
@@ -1691,7 +2191,7 @@ mod tests {
                     let odd = format!("{}{unseen}{}", &name[..at], &name[at..]);
                     let c = odd.chars().next().unwrap();
                     let shown = format!("U+{:04X}{}", c as u32, &odd[c.len_utf8()..]);
-                    assert_eq!(leading_name(&odd), shown, "{odd:?}");
+                    assert_eq!(leading_name(&odd, ""), shown, "{odd:?}");
                     assert_eq!(tree(&odd), format!("h/a@r:/\n{shown}"));
                 }
             }
@@ -1700,11 +2200,14 @@ mod tests {
                 .chars()
                 .flat_map(|c| ['\u{feff}', '\u{200d}', c])
                 .collect();
-            assert_eq!(leading_name(&all), all.replacen('\u{feff}', "U+FEFF", 1));
+            assert_eq!(
+                leading_name(&all, ""),
+                all.replacen('\u{feff}', "U+FEFF", 1)
+            );
         }
         // One that is written out anyway is seen: no other mark is needed.
         for p in ["s\u{200b}napshot: x", "\u{202e}snapshot: x"] {
-            assert_eq!(leading_name(p), p);
+            assert_eq!(leading_name(p, ""), p);
         }
         // These read as no line of ours: unchanged.
         for p in [
@@ -1718,7 +2221,7 @@ mod tests {
             "a/s\u{200d}napshot: x",
             "\u{200d}",
         ] {
-            assert_eq!(leading_name(p), p);
+            assert_eq!(leading_name(p, ""), p);
             assert_eq!(tree(p), format!("h/a@r:/\n{p}"));
         }
     }
@@ -1781,7 +2284,7 @@ mod tests {
                 "skipped": vec![skip; 100],
                 "snapshot": "lfs1.t",
             });
-            let text = text_of("glob", &args, &env);
+            let text = text_of("glob", &args, &env, true);
             assert!(text.len() <= MAX_TEXT_BYTES, "{}", text.len());
             // The rows, which say so twice, and the facts.
             assert_eq!(text.matches("text truncated").count(), 3);
@@ -1844,17 +2347,17 @@ mod tests {
         let (concise, detailed) = (json!({}), json!({"response_format": "detailed"}));
         let small = env(3);
         for args in [&concise, &detailed] {
-            let text = text_of("glob", args, &small);
+            let text = text_of("glob", args, &small, true);
             assert_eq!(text_len("glob", args, &small), text.len(), "{args}");
         }
         assert_eq!(
-            text_of("glob", &detailed, &small),
+            text_of("glob", &detailed, &small, true),
             serde_json::to_string_pretty(&small).unwrap()
         );
         // 200 rows: under the cap as they are, over it as they are shown.
         let big = env(200);
         assert!(!text_fits("glob", &concise, &big));
-        let text = text_of("glob", &concise, &big);
+        let text = text_of("glob", &concise, &big, true);
         assert!(text.contains("text truncated") && text.len() <= MAX_TEXT_BYTES);
         let raw = ["U+007F", "U+2028", "U+202E"]
             .iter()
@@ -1903,8 +2406,8 @@ mod tests {
             let (mut named, mut dropped, mut cut) = (0, 0, 0);
             for pad in (edge - 60..edge + 60).step_by(4) {
                 assert_eq!(len(pad), len(0) + pad);
-                let without = text_of("glob", &args, &env(pad, false));
-                let text = text_of("glob", &args, &env(pad, true));
+                let without = text_of("glob", &args, &env(pad, false), true);
+                let text = text_of("glob", &args, &env(pad, true), true);
                 assert!(text.len() <= MAX_TEXT_BYTES, "{format} {pad}");
                 let is_cut = text.contains("text truncated");
                 assert_eq!(is_cut, without.contains("text truncated"), "{format} {pad}");

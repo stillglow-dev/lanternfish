@@ -429,6 +429,25 @@ fn search_refusal(
     Ok(answer)
 }
 
+/// Bytes kept free in a page's text for what its last lines may say in
+/// more words than the header they were counted with (a total that is not
+/// available, what ended the page).
+const LATE_WORDS: usize = 128;
+
+/// The entry for `count` commits of `repo` that could not be read.
+fn unread(repo: &str, count: u64) -> Skipped {
+    let mut s = skip_repo(repo, "history_unavailable", UNAVAILABLE_HINT);
+    s.count = Some(count);
+    s
+}
+
+/// The entry for `count` commits of `repo` whose data is too large.
+fn oversize(repo: &str, count: u64) -> Skipped {
+    let mut s = skip_repo(repo, "budget", OUTPUT_CAP_HINT);
+    s.count = Some(count);
+    s
+}
+
 impl Request {
     pub(crate) fn run(
         self,
@@ -436,6 +455,7 @@ impl Request {
         p: &Principal,
         tool: &str,
         cancel: &CancelToken,
+        text_args: Option<&Value>,
     ) -> Result<(Value, Continuation), ToolError> {
         let cfg = core.history_config();
         let digest = self.digest(cfg.show_emails);
@@ -449,7 +469,7 @@ impl Request {
             None => (core.begin_history(p, self.args.snapshot.as_deref())?, None),
         };
         let chain = ctx.history_chain.as_ref().ok_or_else(ToolError::internal)?;
-        self.serve(core, p, tool, cancel, &ctx, resume)
+        self.serve(core, p, tool, cancel, &ctx, resume, text_args)
             .inspect_err(|e| {
                 if e.code == ErrorCode::Cancelled {
                     return;
@@ -462,6 +482,7 @@ impl Request {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn serve(
         &self,
         core: &Core,
@@ -470,6 +491,7 @@ impl Request {
         cancel: &CancelToken,
         ctx: &Ctx,
         resume: Option<Frontier>,
+        text_args: Option<&Value>,
     ) -> Result<(Value, Continuation), ToolError> {
         let none = |v: Value| (v, Continuation::default());
         let note = self.query_note();
@@ -700,6 +722,33 @@ impl Request {
                     + 1,
             );
         }
+        // The same count for the text the rows are shown as.
+        let mut shown = text_args.map_or(0, |args| {
+            let mut page = header.clone();
+            page["cursor"] = json!(crate::search_code::cursor_placeholder());
+            page["history"] = coverage
+                .iter()
+                .map(|(repo, (_, total))| coverage_entry(repo, total.unwrap_or(0), *total))
+                .collect();
+            // A repository that stops for good has another entry than the
+            // one its next page would continue; at most this many are shown.
+            let entry = |s: &Skipped| crate::tools::entry_text_len(args, s);
+            let mut more: Vec<usize> = runs
+                .iter()
+                .filter(|run| run.consumed < run.walk.len())
+                .map(|run| {
+                    let unfinished = skip_repo(&run.repo, "budget", SEARCH_NARROW_HINT);
+                    let stopped = skip_repo(&run.repo, "history_unavailable", UNAVAILABLE_HINT);
+                    let late = skip_repo(&run.repo, "budget", BUDGET_HINT);
+                    entry(&stopped)
+                        .max(entry(&late))
+                        .saturating_sub(entry(&unfinished))
+                })
+                .collect();
+            more.sort_unstable_by_key(|n| Reverse(*n));
+            more.truncate(crate::meta::MAX_SKIPPED);
+            crate::tools::text_len(tool, args, &page) + more.iter().sum::<usize>() + LATE_WORDS
+        });
         let mut walked = enumeration_rows.div_ceil(10);
         let mut capped = false;
         let mut k_cut = false;
@@ -801,10 +850,29 @@ impl Request {
                     continue;
                 }
                 let r = &runs[i];
-                if oversized.remove(&(i, key.id.clone())) {
+                let at = (i, key.id.clone());
+                // The first such commit of a repository adds an entry to the
+                // text, which takes its room like a row.
+                if let Some(args) = text_args {
+                    let entry = |s: Skipped| crate::tools::entry_text_len(args, &s);
+                    let most = LIST_WALK_COMMITS as u64;
+                    let mut late = 0;
+                    if oversized.contains(&at) && !too_large.contains_key(&i) {
+                        late += entry(oversize(&r.repo, most));
+                    }
+                    if matches!(metas.get(&at), Some(None)) && !unparsed.contains_key(&i) {
+                        late += entry(unread(&r.repo, most));
+                    }
+                    if late > 0 && shown + late > crate::tools::MAX_TEXT_BYTES && !rows.is_empty() {
+                        capped = true;
+                        break 'page;
+                    }
+                    shown += late;
+                }
+                if oversized.remove(&at) {
                     *too_large.entry(i).or_default() += 1;
                 }
-                match metas.remove(&(i, key.id.clone())) {
+                match metas.remove(&at) {
                     Some(Some(m)) if self.filter.matches_author(&m, cfg.show_emails) => {
                         if rows.len() >= self.k {
                             k_cut = true;
@@ -824,11 +892,16 @@ impl Request {
                             .map_err(|_| ToolError::internal())?
                             .len()
                             + 1;
-                        if bytes + size > ctx.budgets().response_bytes && !rows.is_empty() {
+                        let in_text = text_args
+                            .map_or(0, |args| crate::tools::row_text_len(tool, args, &row));
+                        let full = bytes + size > ctx.budgets().response_bytes
+                            || shown + in_text > crate::tools::MAX_TEXT_BYTES;
+                        if full && !rows.is_empty() {
                             capped = true;
                             break 'page;
                         }
                         bytes += size;
+                        shown += in_text;
                         rows.push(row);
                     }
                     Some(None) => *unparsed.entry(i).or_default() += 1,
@@ -844,14 +917,10 @@ impl Request {
             }
         }
         for (i, n) in unparsed {
-            let mut s = skip_repo(&runs[i].repo, "history_unavailable", UNAVAILABLE_HINT);
-            s.count = Some(n);
-            skipped.push(s);
+            skipped.push(unread(&runs[i].repo, n));
         }
         for (i, n) in too_large {
-            let mut entry = skip_repo(&runs[i].repo, "budget", OUTPUT_CAP_HINT);
-            entry.count = Some(n);
-            skipped.push(entry);
+            skipped.push(oversize(&runs[i].repo, n));
         }
         let live = |i: usize, r: &Run| !dead.contains(&i) && r.consumed < r.walk.len();
         let more = sealed.len() < starts.len() || runs.iter().enumerate().any(|(i, r)| live(i, r));
@@ -918,8 +987,17 @@ impl Request {
         };
         // R130 review HIGH 1: the overflow is judged over the exact list
         // `Envelope` capped, the view's disclosures included.
-        let (mut env, uncapped) =
-            Envelope::of_uncapped(ctx, why.is_none() && skipped.is_empty(), why, skipped, rows);
+        // It is made without the rows, as the header they were counted with:
+        // the searched repositories are in scope already, and a repository
+        // that a commit's subject names is not part of this answer.
+        let (mut env, uncapped) = Envelope::of_uncapped(
+            ctx,
+            why.is_none() && skipped.is_empty(),
+            why,
+            skipped,
+            Vec::<Value>::new(),
+        );
+        env.results = rows;
         env.order = ORDER_HISTORY;
         env.query_note = note;
         let continuation = with_overflow(continuation, &uncapped, &env.skipped);
@@ -929,6 +1007,7 @@ impl Request {
         if env.skipped.iter().any(|s| s.reason != "budget") {
             env.exact_topk = false;
         }
+        let long_row = more && env.results.len() == 1 && shown > crate::tools::MAX_TEXT_BYTES;
         let mut answer = serde_json::to_value(env).map_err(|_| ToolError::internal())?;
         answer["meta"] = json!({"merges":"no diff"});
         answer["history"] = Value::Array(
@@ -937,6 +1016,16 @@ impl Request {
                 .map(|(repo, (consumed, total))| coverage_entry(repo, consumed, total))
                 .collect(),
         );
+        if let Some(args) = text_args.filter(|_| long_row) {
+            // `shown` counts more than the text may hold: look at the text.
+            let mut page = answer.clone();
+            page["cursor"] = json!(crate::search_code::cursor_placeholder());
+            if !crate::tools::text_fits(tool, args, &page)
+                && let Some(Value::String(hint)) = answer.pointer_mut("/truncation_reason/hint")
+            {
+                hint.push_str(crate::tools::ONE_ROW_CUT);
+            }
+        }
         // `also` never costs the page a row or its cursor: the page is
         // judged without it, and it is put back if the finished answer has
         // room.

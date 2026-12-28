@@ -1453,8 +1453,8 @@ fn stable(a: &Value) -> Value {
     a
 }
 
-/// One question per tool other than a file search: two cuts, and a text
-/// longer than an answer's text may be.
+/// One question per tool other than a file search: two cuts, and more rows
+/// (or a longer message) than an answer's text may hold.
 fn too_long() -> Vec<(Question, Limits, Value)> {
     let detailed = |mut a: Value| {
         a["response_format"] = json!("detailed");
@@ -1552,7 +1552,7 @@ fn too_long() -> Vec<(Question, Limits, Value)> {
                     "end_line": 12})),
             ),
             limits(Some(99), None, Some(CUT_DIFF)),
-            json!(["k_limit"]),
+            json!(["cap"]),
         ),
         (
             Question::new(
@@ -1570,14 +1570,16 @@ fn too_long() -> Vec<(Question, Limits, Value)> {
         (
             commits,
             limits(Some(125), None, Some(60 << 10)),
-            json!(["k_limit"]),
+            json!(["cap"]),
         ),
     ]
 }
 
 /// Every tool but the file search of `search_code`: an answer whose text is
 /// too long is the same structured answer, every cut named, over MCP
-/// (`structuredContent`) and over `/v1/tools`, which sends no text.
+/// (`structuredContent`) and over `/v1/tools`, which sends no text. A tool
+/// that pages by its text ends the page there instead, on each of them, and
+/// `read_commit`'s text says how much of the message it leaves out.
 #[test]
 fn a_text_that_is_too_long_never_takes_a_cut_from_the_structured_answer() {
     for (q, l, also) in too_long() {
@@ -1585,11 +1587,27 @@ fn a_text_that_is_too_long_never_takes_a_cut_from_the_structured_answer() {
         let out = call(&core(&q, &l), q.tool, &args);
         let e = &out.structured;
         assert_eq!(e["truncation_reason"]["also"], also, "{q:?}: {e:.300}");
-        assert!(
-            out.text.contains("text truncated"),
-            "{q:?}: the text fits ({} bytes)",
-            out.text.len()
-        );
+        let rows = match q.tool {
+            "compare_revisions" => Some(&e["results"]["changes"]),
+            "line_history" => Some(&e["results"]["commits"]),
+            "search_code" if q.commits => Some(&e["results"]),
+            _ => None,
+        };
+        if let Some(rows) = rows {
+            // The page ends before the row limit does, with a cursor.
+            let n = rows.as_array().unwrap().len() as u64;
+            assert!(n > 1 && n < l.k.unwrap(), "{q:?}: {n} rows");
+            let next = [&e["cursor"], &e["results"]["cursor"]];
+            assert!(next.iter().any(|c| c.is_string()), "{q:?}");
+        }
+        let as_shown = |text: &str| {
+            let cut = text.contains("text truncated");
+            let whole = rows.is_some() || q.tool == "read_commit";
+            assert_eq!(cut, !whole, "{q:?}: a text of {} bytes", text.len());
+            let note = text.contains(" more bytes of the message (structuredContent has them)");
+            assert_eq!(note, q.tool == "read_commit", "{q:?}");
+        };
+        as_shown(&out.text);
         // A server each: one caller may hold two history searches open.
         let addr = serve(core(&q, &l));
         let http = post(&addr, &format!("/v1/tools/{}", q.tool), &args);
@@ -1603,7 +1621,7 @@ fn a_text_that_is_too_long_never_takes_a_cut_from_the_structured_answer() {
         let r = &mcp["result"];
         assert_eq!(stable(&r["structuredContent"]), stable(e), "{q:?}");
         let text = r["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("text truncated"), "{q:?}");
+        as_shown(text);
     }
 }
 
