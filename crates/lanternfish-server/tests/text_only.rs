@@ -1,0 +1,927 @@
+//! `Lanternfish-Answer: text` on `/mcp`: an answer whose text says all of
+//! it is sent without `structuredContent`; every other answer, every error
+//! and every request without the header is as it was.
+//!
+//! The rule rests on two facts that are pinned here too: no tool of any
+//! arm declares an `outputSchema` (a client then expects no structured
+//! answer), and the text of each tool the rule names prints every key of
+//! its JSON but the ones [`tools::TEXT_OMITS`] lists with a reason.
+#[path = "support/raw_repo.rs"]
+mod raw_repo;
+#[path = "support/web.rs"]
+mod web;
+
+use std::collections::BTreeSet;
+use std::sync::OnceLock;
+
+use lanternfish_deps::parser::EcosystemParser;
+use lanternfish_server::deps::DepsDb;
+use lanternfish_server::http::McpHandler;
+use lanternfish_server::tools;
+use lanternfish_server::toolset::{ARMS, Arm, Toolset};
+use raw_repo::{PLAIN, REPO, Repo};
+use serde_json::{Value, json};
+
+// ------------------------------------------------------------ the servers
+
+/// A file name longer than a row may show: its rows have `path_cut`.
+fn long_name() -> String {
+    format!("a{}.java", "p".repeat(300_000))
+}
+
+struct Fx {
+    /// Keeps the repository.
+    repo: Repo,
+    tip: String,
+    /// The default arm with the history and nav tools.
+    default: web::Srv,
+    /// The `full` arm, which has the `lf_deps_*` tools.
+    full: web::Srv,
+}
+
+fn graph(repo: &Repo, tip: &str) -> DepsDb {
+    let m = repo.manifest(tip);
+    let owned = lanternfish_deps::default_parsers();
+    let parsers: Vec<&dyn EcosystemParser> = owned.iter().map(|p| p.as_ref()).collect();
+    let mut corpus = lanternfish_deps::extract_corpus_with(
+        &m,
+        &[],
+        &parsers,
+        &lanternfish_deps::Limits::DEFAULT,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    let resolved = lanternfish_deps::resolve::resolve(&mut corpus);
+    let db = repo.dir.path().join("deps.db");
+    if !db.exists() {
+        lanternfish_deps::store::write_with(&db, &corpus, &resolved, &[], None).unwrap();
+    }
+    DepsDb::open(&db).unwrap()
+}
+
+/// Two commits of: one file with a name too long to show, one with 2,000
+/// matching lines, and two small ones.
+fn fx() -> &'static Fx {
+    static F: OnceLock<Fx> = OnceLock::new();
+    F.get_or_init(|| {
+        let g = Repo::new();
+        let commit = |version: &str, parents: &[String], n: usize| {
+            let small = g.blob(&format!("class Needle {{ int {version}; }}\n"));
+            let pad = "z".repeat(200);
+            let many: String = (0..2_000)
+                .map(|i| format!("Needle {version} {i} {pad}\n"))
+                .collect();
+            let many = g.blob(&many);
+            let files = [
+                (long_name(), small.clone()),
+                ("f".to_owned(), small.clone()),
+                ("g".to_owned(), small),
+                ("lines".to_owned(), many),
+            ];
+            g.commit(&g.tree(&files), parents, PLAIN, "c\n", n)
+        };
+        let base = commit("one", &[], 1);
+        let tip = commit("two", std::slice::from_ref(&base), 2);
+        let set = Toolset::default().with_history(true).unwrap();
+        let default = g.core_with(&tip, set.with_nav(true).unwrap());
+        let full = g.core_with(
+            &tip,
+            Toolset::new(Arm::Full, Some(graph(&g, &tip))).unwrap(),
+        );
+        Fx {
+            default: web::serve(default, web::tokens(), None, |_| {}),
+            full: web::serve(full, web::tokens(), None, |_| {}),
+            tip,
+            repo: g,
+        }
+    })
+}
+
+/// What `Lanternfish-Answer` a request sends.
+#[derive(Clone, Copy)]
+enum Header {
+    None,
+    Is(&'static str),
+}
+
+const TEXT: Header = Header::Is("text");
+
+fn post(srv: &web::Srv, path: &str, header: Header, body: &Value) -> web::Resp {
+    let auth = format!("Bearer {}", web::ALICE);
+    let mut h = vec![
+        ("Host", srv.host.as_str()),
+        ("Authorization", auth.as_str()),
+        ("Content-Type", "application/json"),
+        ("Accept", "application/json, text/event-stream"),
+        ("MCP-Protocol-Version", "2025-06-18"),
+    ];
+    if let Header::Is(v) = header {
+        h.push(("Lanternfish-Answer", v));
+    }
+    let r = web::raw(&srv.addr, "POST", path, &h, body.to_string().as_bytes());
+    assert_eq!(r.status, 200, "{path}: {}", r.text());
+    r
+}
+
+/// The body of a `tools/call` answer.
+fn mcp_body(srv: &web::Srv, header: Header, tool: &str, args: &Value) -> Vec<u8> {
+    let msg = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                     "params": {"name": tool, "arguments": args}});
+    post(srv, "/mcp", header, &msg).body
+}
+
+/// Its `result`.
+fn mcp(srv: &web::Srv, header: Header, tool: &str, args: &Value) -> Value {
+    let v: Value = serde_json::from_slice(&mcp_body(srv, header, tool, args)).unwrap();
+    assert_eq!(v["id"], 7, "{v}");
+    v["result"].clone()
+}
+
+fn text(result: &Value) -> &str {
+    let blocks = result["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1, "{result}");
+    assert_eq!(blocks[0]["type"], "text");
+    blocks[0]["text"].as_str().unwrap()
+}
+
+fn has_structured(result: &Value) -> bool {
+    result.get("structuredContent").is_some()
+}
+
+/// A small search, and the same pinned to its snapshot, so that two
+/// answers to it are the same bytes.
+fn small_search(srv: &web::Srv) -> Value {
+    let mut a = json!({"query": "Needle", "case_sensitive": true, "scope": {"path": "?"}});
+    let first = mcp(srv, Header::None, "search_code", &a);
+    a["snapshot"] = first["structuredContent"]["snapshot"].clone();
+    a
+}
+
+/// An answer's bytes without its cursors: each call makes its own.
+fn without_cursors(body: &[u8]) -> String {
+    let body = std::str::from_utf8(body).unwrap();
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some(at) = rest.find("lfc1.") {
+        out.push_str(&rest[..at]);
+        out.push_str("<cursor>");
+        let token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+        rest = rest[at..].trim_start_matches(token);
+    }
+    out + rest
+}
+
+/// The header takes `structuredContent` off a plain call: the control of
+/// every test of an answer that keeps it.
+fn assert_rule_is_on(srv: &web::Srv) {
+    let r = mcp(srv, TEXT, "search_code", &small_search(srv));
+    assert!(!has_structured(&r), "the header changes nothing: {r}");
+}
+
+// ------------------------------------------------------------- the header
+
+#[test]
+fn the_header_sends_the_text_alone_and_nothing_changes_without_it() {
+    let srv = &fx().default;
+    let args = small_search(srv);
+    let plain = mcp_body(srv, Header::None, "search_code", &args);
+    let both: Value = serde_json::from_slice(&plain).unwrap();
+    let both = &both["result"];
+    assert_eq!(both["isError"], false);
+    let rows = both["structuredContent"]["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{both}");
+    assert_eq!(both["structuredContent"]["complete"], true);
+    // Without the header the text is the tool's own and the envelope is
+    // the one `/v1/tools` sends.
+    let v1 = post(srv, "/v1/tools/search_code", Header::None, &args);
+    let v1: Value = serde_json::from_slice(&v1.body).unwrap();
+    assert_eq!(both["structuredContent"], v1);
+    // (Another server over the same index: its snapshot is its own.)
+    let mut unpinned = args.clone();
+    unpinned.as_object_mut().unwrap().remove("snapshot");
+    let own = raw_repo::output(&fx().repo.core(&fx().tip), "search_code", &unpinned);
+    assert_eq!(own.structured["results"], v1["results"]);
+    assert_eq!(
+        text(both).rsplit_once('\n').unwrap().0,
+        own.text.rsplit_once('\n').unwrap().0,
+        "the text above its snapshot line"
+    );
+
+    let alone = mcp(srv, TEXT, "search_code", &args);
+    assert!(!has_structured(&alone), "{alone}");
+    assert_eq!(alone["isError"], false);
+    assert_eq!(text(&alone), text(both));
+    let mut with_envelope = alone.clone();
+    with_envelope["structuredContent"] = both["structuredContent"].clone();
+    assert_eq!(&with_envelope, both, "only structuredContent is gone");
+
+    // Any other value is no header: the same bytes.
+    for other in [
+        "Text",
+        "TEXT",
+        "json",
+        "both",
+        "",
+        " text ",
+        "text, text",
+        "text;q=1",
+    ] {
+        let body = mcp_body(srv, Header::Is(other), "search_code", &args);
+        // A blank around a value is not part of it (HTTP).
+        if other.trim() == "text" {
+            continue;
+        }
+        assert_eq!(body, plain, "Lanternfish-Answer: {other:?}");
+    }
+    let json = serde_json::to_string(&both["structuredContent"]).unwrap();
+    println!(
+        "search_code, 2 files: {} bytes as JSON, {} bytes as text",
+        json.len(),
+        text(both).len()
+    );
+}
+
+#[test]
+fn a_detailed_answer_keeps_both_forms() {
+    let srv = &fx().default;
+    assert_rule_is_on(srv);
+    let mut args = small_search(srv);
+    args["response_format"] = json!("detailed");
+    let plain = mcp_body(srv, Header::None, "search_code", &args);
+    assert_eq!(mcp_body(srv, TEXT, "search_code", &args), plain);
+    let r = mcp(srv, TEXT, "search_code", &args);
+    assert!(has_structured(&r));
+    let shown: Value = serde_json::from_str(text(&r)).unwrap();
+    assert_eq!(shown, r["structuredContent"]);
+}
+
+#[test]
+fn a_cut_text_keeps_the_structured_answer() {
+    let srv = &fx().default;
+    assert_rule_is_on(srv);
+    let mut args = small_search(srv);
+    args["scope"] = json!({"path": "lines"});
+    args["lines_per_file"] = json!(100_000);
+    let plain = mcp_body(srv, Header::None, "search_code", &args);
+    assert_eq!(mcp_body(srv, TEXT, "search_code", &args), plain);
+    let r = mcp(srv, TEXT, "search_code", &args);
+    assert!(has_structured(&r), "a cut text alone");
+    let t = text(&r);
+    assert!(t.len() <= tools::MAX_TEXT_BYTES, "{}", t.len());
+    assert!(
+        t.contains("… (text truncated; structuredContent has the full answer)"),
+        "the text is not cut: {} bytes",
+        t.len()
+    );
+    // The envelope holds lines the text does not.
+    let lines = r["structuredContent"]["results"][0]["lines"].as_array();
+    let last = lines.unwrap().last().unwrap()[1].as_str().unwrap();
+    assert!(!t.contains(last), "{last}");
+}
+
+#[test]
+fn errors_and_the_other_answers_keep_both_forms() {
+    let (srv, full) = (&fx().default, &fx().full);
+    assert_rule_is_on(srv);
+    assert_rule_is_on(full);
+    let pinned = small_search(srv);
+    let with = |more: Value| {
+        let mut a = pinned.clone();
+        for (k, v) in more.as_object().unwrap() {
+            a[k] = v.clone();
+        }
+        a
+    };
+    let snapshot = &pinned["snapshot"];
+    let same = |srv: &web::Srv, tool: &str, args: &Value| -> Value {
+        let plain = without_cursors(&mcp_body(srv, Header::None, tool, args));
+        let with = without_cursors(&mcp_body(srv, TEXT, tool, args));
+        assert_eq!(with, plain, "{tool} {args}");
+        let r = mcp(srv, TEXT, tool, args);
+        assert!(has_structured(&r), "{tool} {args}: {r}");
+        r
+    };
+    // An error result.
+    for (tool, args) in [
+        ("search_code", json!({"query": 5})),
+        ("read_file", json!({"repo": REPO, "path": "no/such/file"})),
+        ("list_refs", json!({"repo": "fixtures/no-such-repo"})),
+    ] {
+        let r = same(srv, tool, &args);
+        assert_eq!(r["isError"], true, "{tool}: {r}");
+        assert!(r["structuredContent"]["error"]["code"].is_string());
+    }
+    // A history tool, and a search over commits.
+    let r = same(
+        srv,
+        "file_history",
+        &json!({"repo": REPO, "path": "f", "snapshot": snapshot}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    let r = same(
+        srv,
+        "search_code",
+        &json!({"query": "", "history": "commits", "snapshot": snapshot}),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(r["structuredContent"]["order"], "history");
+    assert!(!r["structuredContent"]["results"][0]["commit"].is_null());
+    // `spans: true`.
+    let r = same(srv, "search_code", &with(json!({"spans": true})));
+    assert!(r["structuredContent"]["results"][0]["spans"].is_array());
+    let r = mcp(srv, TEXT, "search_code", &with(json!({"spans": false})));
+    assert!(!has_structured(&r), "spans: false is a plain call");
+    // A nav answer with a cut path; without one it is sent as text.
+    let nav = json!({"symbol": "Needle", "snapshot": snapshot});
+    let r = same(srv, "lf_nav_references", &nav);
+    let rows = r["structuredContent"]["results"]["results"].as_array();
+    assert!(rows.unwrap().iter().any(|r| r["path_cut"] == true), "{r}");
+    let mut whole = nav.clone();
+    whole["path"] = json!("?");
+    let r = mcp(srv, TEXT, "lf_nav_references", &whole);
+    assert_eq!(r["isError"], false, "{r}");
+    assert!(!has_structured(&r), "no cut path: {r}");
+    assert!(text(&r).contains(&format!("{REPO}@main:f:1:")), "{r}");
+    // A deps tool, and a tool that is not on the list.
+    let r = same(full, "lf_deps_resolve", &json!({"coordinate": "npm:lib"}));
+    assert_eq!(r["isError"], false, "{r}");
+    let sets = json!({"terms": {"A": {"query": "Needle"}}, "expr": "A"});
+    let r = same(full, "search_sets", &sets);
+    assert_eq!(r["isError"], false, "{r}");
+}
+
+#[test]
+fn no_tool_of_any_arm_has_an_output_schema() {
+    let f = fx();
+    let mut seen = 0;
+    let mut check = |what: &str, set: Toolset| {
+        let core = std::sync::Arc::new(f.repo.core_with(&f.tip, set));
+        let listed = serde_json::to_value(McpHandler::new(core).served_tools()).unwrap();
+        for t in listed.as_array().unwrap() {
+            assert!(t["name"].is_string());
+            assert!(t.get("outputSchema").is_none(), "{what}: {}", t["name"]);
+            seen += 1;
+        }
+    };
+    for arm in ARMS {
+        let deps = arm.has_deps().then(|| graph(&f.repo, &f.tip));
+        check(arm.as_str(), Toolset::new(arm, deps).unwrap());
+    }
+    let default = || Toolset::new(Arm::Default, None).unwrap();
+    check("default, nav", default().with_nav(true).unwrap());
+    check("default, history", default().with_history(true).unwrap());
+    let both = default().with_history(true).unwrap();
+    check("default, nav and history", both.with_nav(true).unwrap());
+    assert!(seen > 100, "{seen}");
+    // Over the wire too.
+    for srv in [&f.default, &f.full] {
+        let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let body = post(srv, "/mcp", TEXT, &msg).text();
+        assert!(body.contains("inputSchema") && !body.contains("outputSchema"));
+    }
+}
+
+#[test]
+fn the_http_tools_do_not_read_the_header() {
+    let srv = &fx().default;
+    let args = small_search(srv);
+    let plain = post(srv, "/v1/tools/search_code", Header::None, &args);
+    let with = post(srv, "/v1/tools/search_code", TEXT, &args);
+    assert_eq!(with.body, plain.body);
+    let v: Value = serde_json::from_slice(&with.body).unwrap();
+    assert_eq!(v["results"].as_array().unwrap().len(), 2);
+    assert_eq!(with.header("content-type"), plain.header("content-type"));
+}
+
+// ------------------------------------------------------- what the text says
+
+#[test]
+fn a_ref_that_is_not_indexed_says_so() {
+    let refs = |indexed: bool| {
+        json!({"complete": true, "snapshot": "lfs1.t", "results": {"repo": "h/a", "refs": [
+            {"name": "refs/heads/main", "kind": "branch", "commit": "c1", "is_default": true,
+             "indexed": true},
+            {"name": "refs/heads/dev", "kind": "branch", "commit": "c2", "is_default": false,
+             "indexed": indexed}]}})
+    };
+    let args = json!({"repo": "h/a"});
+    let out = tools::output_of("list_refs", &args, refs(false));
+    assert!(out.text_whole);
+    assert_eq!(
+        out.text,
+        "refs/heads/main c1 (default)\nrefs/heads/dev c2 (not indexed)\nsnapshot: lfs1.t"
+    );
+    let out = tools::output_of("list_refs", &args, refs(true));
+    assert_eq!(
+        out.text,
+        "refs/heads/main c1 (default)\nrefs/heads/dev c2\nsnapshot: lfs1.t"
+    );
+    // The repository as the server names it, when the call named it otherwise.
+    let out = tools::output_of("list_refs", &json!({"repo": "H/A"}), refs(true));
+    assert!(out.text.starts_with("note: repo h/a\nrefs/heads/main c1"));
+}
+
+/// The envelope of a sample: every key an envelope can have, none at the
+/// value the text leaves unsaid.
+fn envelope(order: &str, results: Value) -> Value {
+    json!({
+        "complete": false,
+        "truncation_reason": {"kind": "budget", "hint": "hint-of-the-cut", "also": ["k_limit", "cap"]},
+        "exact_topk": false,
+        "order": order,
+        "rank": {"profile": "rank-profile", "version": "rank-version"},
+        "budget_profile": "eval",
+        "generation": "generation-4411",
+        "snapshot": "lfs1.snapshot-5522",
+        "index_lag_s": 6633,
+        "perm_as_of": "2026-01-02T03:04:05Z",
+        "perm_staleness_s": 7744,
+        "perm_source": "static",
+        "skipped": [{"reason": "ref_not_indexed",
+                     "scope": {"repo": "h/skipped-repo", "ref": "refs/heads/skipped-ref"},
+                     "count": 8855, "walked_until": 1_699_990_000,
+                     "suggested": {"param": "refs", "hint": "hint-of-the-entry"}}],
+        "skipped_hint": "the-skipped-hint",
+        "query_note": "the-query-note",
+        "before": 9966,
+        "cursor": "lfc1.envelope-cursor",
+        "results": results,
+    })
+}
+
+/// A row's place: a repository, a ref and a path.
+fn at(path: &str, more: Value) -> Value {
+    let mut o = json!({"repo": "h/sample", "ref": "refs/heads/main", "path": path});
+    for (k, v) in more.as_object().unwrap() {
+        o[k] = v.clone();
+    }
+    o
+}
+
+/// `(tool, arguments, answer)`: for each tool the rule names, answers that
+/// together set every key the tool can send.
+fn samples() -> Vec<(&'static str, Value, Value)> {
+    let nav_row = |more: Value| {
+        at(
+            "src/nav.go",
+            json!({"path_cut": true, "line": 1201, "col_start": 1202, "col_end": 1203,
+                   "line_text": "the-nav-line", "line_cut": true, "text_lossy": true,
+                   "tier": "syntactic", "role": "definition", "grammar": "go"}),
+        )
+        .as_object()
+        .unwrap()
+        .iter()
+        .chain(more.as_object().unwrap())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect::<serde_json::Map<_, _>>()
+    };
+    let nav = json!({
+        "symbol": "NavSymbol", "tool_order": "role", "roles_filter": ["definition"],
+        "tiers_ran": ["syntactic", "search"], "nav": "available",
+        "results": [nav_row(json!({"kind": "function"})),
+                    nav_row(json!({"role": "unparsed", "tier": "search", "reason": "no_grammar"}))],
+        "counts": {"rows": 1301, "selected": 1302, "returned": 2, "before": 1303,
+                   "by_role": {"definition": 1304, "unparsed": 1305},
+                   "by_tier": {"syntactic": 1306, "search": 1307}},
+        "coverage": {"files": 1401, "files_syntactic": 1402, "files_search": {"no_grammar": 1403}},
+        "scope_notes": {"edges_out_of_scope": 1501},
+        "cursor": "lfc1.nav-cursor",
+    });
+    let none = json!({});
+    let mut all = vec![
+        (
+            "search_code",
+            none.clone(),
+            envelope(
+                "rank",
+                json!([at(
+                    "src/match.go",
+                    json!({
+                "path_cut": true, "indexed_commit": "c0ffee01", "match_count": 4101,
+                "lines": [[4102, "the-matching-line"]], "lines_omitted": 4103, "cut_lines": 4104,
+                "context": [[4100, "the-context-line"]], "context_cut_lines": 4105,
+                "context_cut": "response_size", "category": "test",
+                "spans": [[4102, [[4, 12]]]], "text_lossy": true})
+                )]),
+            ),
+        ),
+        (
+            "search_code",
+            json!({"mode": "files"}),
+            envelope(
+                "rank",
+                json!([at(
+                    "src/file.go",
+                    json!({
+                "path_cut": true, "indexed_commit": "c0ffee02", "match_count": 4201,
+                "category": "test"})
+                )]),
+            ),
+        ),
+        (
+            "search_code",
+            json!({"mode": "repo_counts"}),
+            envelope(
+                "rank",
+                json!([{"repo": "h/sample", "ref": "refs/heads/main",
+                "indexed_commit": "c0ffee03", "match_count": 4301, "file_count": 4302,
+                "exact": false}]),
+            ),
+        ),
+        (
+            "glob",
+            none.clone(),
+            envelope(
+                "rank",
+                json!([
+                    at(
+                        "bin/link",
+                        json!({"path_cut": true, "indexed_commit": "c0ffee04",
+                    "kind": "symlink", "searchable": false, "reason": "symlink"})
+                    ),
+                    at(
+                        "vendor/mod",
+                        json!({"indexed_commit": "c0ffee05", "kind": "submodule",
+                    "searchable": false})
+                    )
+                ]),
+            ),
+        ),
+        (
+            "list_tree",
+            none.clone(),
+            envelope(
+                "rank",
+                at(
+                    "the-dir",
+                    json!({"indexed_commit": "c0ffee06", "entries": [
+                {"path": "the-dir/sub", "kind": "dir"},
+                {"path": "the-dir/link", "path_cut": true, "kind": "symlink", "size": 5101,
+                 "searchable": false, "reason": "symlink"}],
+                "before": 5102, "cursor": "lfc1.tree-cursor"}),
+                ),
+            ),
+        ),
+        (
+            "read_file",
+            none.clone(),
+            envelope(
+                "rank",
+                at(
+                    "src/read.go",
+                    json!({"indexed_commit": "c0ffee07", "size": 6101,
+                "total_lines": 6102, "offset": 6103, "lines": [[6103, "the-file-line"]],
+                "next_offset": 6104, "cut_lines": 6105, "text_lossy": true}),
+                ),
+            ),
+        ),
+        (
+            "list_refs",
+            json!({"repo": "H/Sample"}),
+            envelope(
+                "rank",
+                json!({"repo": "h/sample", "contains_commit": "c0ffee08", "refs": [
+                {"name": "refs/tags/v1", "kind": "tag", "commit": "c0ffee09", "is_default": true,
+                 "indexed": false}]}),
+            ),
+        ),
+        (
+            "list_repos",
+            none.clone(),
+            envelope(
+                "rank",
+                json!({"next_after": "h/listed", "repos": [
+                {"repo": "h/listed", "host": "h", "default_ref": "refs/heads/trunk",
+                 "state": "held", "notes": [{"reason": "ref_stale", "ref": "refs/heads/dev",
+                                             "hint": "hint-of-the-note"}]}]}),
+            ),
+        ),
+        (
+            "compare_revisions",
+            none.clone(),
+            envelope(
+                "rank",
+                json!({"repo": "h/sample", "change_count": 7101,
+                "base": {"commit": "c0ffee0a", "ref": "refs/tags/v1"},
+                "head": {"commit": "c0ffee0b", "ref": "refs/heads/main"},
+                "cursor": "lfc1.compare-cursor",
+                "changes": [
+                    {"path": "bin/run", "path_cut": true, "status": "type_changed",
+                     "kind": "symlink", "old_mode": "100644", "new_mode": "120000",
+                     "old_blob": "b10b0001", "new_blob": "b10b0002", "patch": null,
+                     "reason": "symlink"},
+                    {"path": "src/changed.go", "status": "modified", "kind": "submodule",
+                     "old_mode": "100644", "new_mode": "100755", "old_blob": "b10b0003",
+                     "new_blob": "b10b0004", "patch": "@@ -1 +1 @@\n-the-old-line\n+the-new-line\n",
+                     "cut_lines": 7102, "cut_line_bytes": 7103, "text_lossy": true}]}),
+            ),
+        ),
+        (
+            "where_else",
+            none.clone(),
+            envelope(
+                "rank",
+                json!({"mode": "near", "blob": "b10b0005", "occurrence_count": 8101,
+                "occurrences": [at("src/copy.go", json!({"path_cut": true,
+                    "indexed_commit": "c0ffee0c", "line": 8102, "kind": "symlink",
+                    "searchable": false, "match": "near", "matched": 8103, "of": 8104}))]}),
+            ),
+        ),
+        (
+            "explain_query",
+            none.clone(),
+            envelope(
+                "rank",
+                json!({"syntax": "pattern", "mode": "matches", "k": 9101,
+                "class": "interactive",
+                "atoms": [{"pattern": "the-pattern", "regex": true, "case_sensitive": true,
+                           "effective_regex": "the-regex", "positive": false, "grams": 9102,
+                           "full_scan": true}],
+                "scope": {"ref_count": 9103, "refs": ["h/sample@refs/heads/main"]},
+                "budgets": {"candidate_bytes": 9104, "verify_bytes": 9105, "response_bytes": 9106},
+                "candidates": {"docs": 9107, "bytes": 9108},
+                "rank": {"profile": "the-profile", "version": "the-version", "d_max": 9109,
+                         "weights": {"a-weight": 9110}},
+                "warnings": ["the-warning"]}),
+            ),
+        ),
+        (
+            "lf_nav_definitions",
+            none.clone(),
+            envelope("nav_role", nav.clone()),
+        ),
+        ("lf_nav_references", none.clone(), envelope("nav_role", nav)),
+        (
+            "lf_nav_outline",
+            none,
+            envelope(
+                "nav_role",
+                at(
+                    "src/outline.go",
+                    json!({"indexed_commit": "c0ffee0d",
+                "nav": "available", "grammar": "go", "status": "parsed",
+                "in_error_regions": 1601, "parse_errors": true, "total": 1605, "before": 1606,
+                "cursor": "lfc1.outline-cursor",
+                "symbols": [{"name": "OutlineSymbol", "kind": "function", "line": 1602,
+                             "col_start": 1603, "col_end": 1604, "name_cut": true}]}),
+                ),
+            ),
+        ),
+    ];
+    // Only `search_code`, whose results are a list, pages in its envelope.
+    for (tool, _, answer) in &mut all {
+        if *tool != "search_code" {
+            let envelope = answer.as_object_mut().unwrap();
+            envelope.remove("before");
+            envelope.remove("cursor");
+        }
+    }
+    all
+}
+
+/// Every value of `v` with the path of its key: `a.b`, and `[]` for the
+/// rows of a list.
+fn leaves(v: &Value, path: &str, out: &mut Vec<(String, Value)>) {
+    match v {
+        Value::Object(o) => {
+            for (k, x) in o {
+                let p = if path.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{path}.{k}")
+                };
+                leaves(x, &p, out);
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                leaves(x, &format!("{path}[]"), out);
+            }
+        }
+        x => out.push((path.to_owned(), x.clone())),
+    }
+}
+
+/// The reason [`tools::TEXT_OMITS`] gives for leaving `path` of `tool`'s
+/// answer out of the text: the key itself, or one above it.
+fn omitted(tool: &str, path: &str) -> Option<&'static str> {
+    let under = |key: &str| {
+        path == key
+            || path
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with(['.', '[']))
+    };
+    tools::TEXT_OMITS
+        .iter()
+        .filter(|(t, _)| *t == "*" || *t == tool)
+        .flat_map(|(_, keys)| keys.iter())
+        .find(|(key, _)| under(key))
+        .map(|(_, why)| *why)
+}
+
+/// What the text says for a flag or a word that it does not print as it is.
+const SAID: &[(&str, &str, &str)] = &[
+    ("complete", "false", "complete: false ("),
+    ("order", "\"rank\"", "note: order rank"),
+    ("path_cut", "true", "path cut"),
+    ("text_lossy", "true", "U+FFFD"),
+    ("exact", "false", "(lower bound)"),
+    ("searchable", "false", "not searchable"),
+    ("is_default", "true", " (default)"),
+    ("indexed", "false", " (not indexed)"),
+    ("line_cut", "true", " …"),
+    ("parse_errors", "true", "the parse found errors"),
+    ("name_cut", "true", " (name not exact)"),
+    ("kind", "\"dir\"", "the-dir/sub/"),
+];
+
+/// Keys that are neither printed nor in [`tools::TEXT_OMITS`], with the
+/// reason: each is listed in the hand-back of this change.
+const NOT_IN_THE_TABLE: &[(&str, &str, &str)] = &[
+    // The nav tools have one order, and their text is in it.
+    ("lf_nav_", "order", "always nav_role on these tools"),
+];
+
+/// Whether the text of `tool` says the value at `path`.
+fn says(tool: &str, text: &str, path: &str, value: &Value) -> bool {
+    let key = path
+        .trim_end_matches("[]")
+        .rsplit('.')
+        .next()
+        .unwrap()
+        .trim_end_matches("[]");
+    let word = |w: &str| {
+        text.match_indices(w).any(|(at, _)| {
+            let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+            !digit(text[..at].chars().next_back()) && !digit(text[at + w.len()..].chars().next())
+        })
+    };
+    // `explain_query` is shown as JSON: the key and the value as written.
+    if tool == "explain_query" && path.starts_with("results.") {
+        return text.contains(&format!("\"{key}\": {value}"))
+            || (text.contains(&format!("\"{key}\": [")) && text.contains(&value.to_string()));
+    }
+    let written = value.to_string();
+    if let Some((_, _, said)) = SAID.iter().find(|(k, v, _)| *k == key && *v == written) {
+        return text.contains(said);
+    }
+    match value {
+        Value::String(s) => {
+            let short = s.strip_prefix("refs/heads/").unwrap_or(s);
+            let nav = tool.starts_with("lf_nav_") && path.starts_with("results.");
+            s.lines().all(|l| text.contains(l)) || (nav && word(short))
+        }
+        // A column is shown as editors count it, from 1.
+        Value::Number(n) if key == "col_start" => word(&(n.as_u64().unwrap() + 1).to_string()),
+        // The rows before a page: the page says where its own begin.
+        Value::Number(n) if key == "before" => {
+            word(&(n.as_u64().unwrap() + 1).to_string()) || word(&n.to_string())
+        }
+        Value::Number(n) => word(&n.to_string()),
+        Value::Bool(_) | Value::Null => false,
+        Value::Array(_) | Value::Object(_) => unreachable!(),
+    }
+}
+
+#[test]
+fn the_text_says_every_key_or_the_table_names_it() {
+    let mut named = BTreeSet::new();
+    let mut tools_seen = BTreeSet::new();
+    for (tool, args, answer) in samples() {
+        tools_seen.insert(tool);
+        let out = tools::output_of(tool, &args, answer.clone());
+        assert!(out.text_whole, "{tool}");
+        let mut all = Vec::new();
+        leaves(&answer, "", &mut all);
+        let mut missing = Vec::new();
+        for (path, value) in &all {
+            if let Some(why) = omitted(tool, path) {
+                assert!(!why.is_empty(), "{tool}: {path} has no reason");
+                named.insert((tool, path.clone()));
+                continue;
+            }
+            let known = NOT_IN_THE_TABLE
+                .iter()
+                .any(|(t, p, _)| tool.starts_with(t) && path == p);
+            // `patch: null` is said by the row's reason.
+            let no_patch = path.ends_with(".patch") && value.is_null();
+            if known || no_patch {
+                continue;
+            }
+            if !says(tool, &out.text, path, value) {
+                missing.push(format!("{path} = {value}"));
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "{tool} {args}: neither in the text nor in TEXT_OMITS: {missing:#?}\n{}",
+            out.text
+        );
+    }
+    let listed: BTreeSet<&str> = tools::TEXT_ALONE_TOOLS.into_iter().collect();
+    assert_eq!(tools_seen, listed, "a sample for each tool of the rule");
+    // The table names no key that no sample has, and only these tools.
+    for (tool, keys) in tools::TEXT_OMITS {
+        assert!(*tool == "*" || listed.contains(tool), "{tool}");
+        for (key, _) in *keys {
+            let used = |t: &&str| {
+                let under = |p: &String| {
+                    let rest = p.strip_prefix(key);
+                    rest.is_some_and(|r| r.is_empty() || r.starts_with(['.', '[']))
+                };
+                named.iter().any(|(n, p)| *n == *t && under(p))
+            };
+            match *tool {
+                "*" => assert!(listed.iter().all(&used), "{key}"),
+                t => assert!(used(&t), "{t}: {key} is in no sample"),
+            }
+        }
+    }
+}
+
+/// The samples are not short of a key: every key of a real answer of each
+/// tool is a key of its samples.
+#[test]
+fn the_samples_have_every_key_of_a_real_answer() {
+    let srv = &fx().default;
+    let snapshot = small_search(srv)["snapshot"].clone();
+    let search = |more: Value| {
+        let mut a = json!({"query": "Needle"});
+        for (k, v) in more.as_object().unwrap() {
+            a[k] = v.clone();
+        }
+        a
+    };
+    let file = json!({"repo": REPO, "path": "f"});
+    let calls = [
+        (
+            "search_code",
+            search(json!({"order": "rank", "k": 2, "context": 1})),
+        ),
+        ("search_code", search(json!({"mode": "files"}))),
+        ("search_code", search(json!({"mode": "repo_counts"}))),
+        ("glob", json!({"pattern": "*"})),
+        ("list_tree", json!({"repo": REPO})),
+        (
+            "read_file",
+            json!({"repo": REPO, "path": "lines", "limit": 3}),
+        ),
+        ("list_refs", json!({"repo": REPO})),
+        ("list_repos", json!({})),
+        (
+            "compare_revisions",
+            json!({"repo": REPO, "base": "main~1", "head": "main", "patch": true}),
+        ),
+        ("where_else", json!({"target": {"file": file}})),
+        ("explain_query", search(json!({}))),
+        ("lf_nav_definitions", json!({"symbol": "Needle"})),
+        ("lf_nav_references", json!({"symbol": "Needle"})),
+        ("lf_nav_outline", file.clone()),
+    ];
+    // Keys that hold names of the answer's own: counts by role or reason.
+    let open = [
+        "by_role",
+        "by_tier",
+        "files_search",
+        "scope_notes",
+        "weights",
+    ];
+    for (tool, mut args) in calls {
+        if tool != "compare_revisions" {
+            args["snapshot"] = snapshot.clone();
+        } else {
+            args["base"] = json!(
+                raw_repo::answer(
+                    &fx().repo.core(&fx().tip),
+                    "list_commits",
+                    &json!({"repo": REPO})
+                )["results"]["commits"][1]["commit"]
+            );
+        }
+        let r = mcp(srv, Header::None, tool, &args);
+        assert_eq!(r["isError"], false, "{tool} {args}: {r}");
+        let mut real = Vec::new();
+        leaves(&r["structuredContent"], "", &mut real);
+        let mut have = BTreeSet::new();
+        for (t, _, answer) in samples() {
+            if t == tool {
+                let mut all = Vec::new();
+                leaves(&answer, "", &mut all);
+                have.extend(all.into_iter().map(|(p, _)| p));
+            }
+        }
+        for (path, value) in real {
+            let below = |p: &String| {
+                p.starts_with(&format!("{path}.")) || p.starts_with(&format!("{path}["))
+            };
+            let named = open.iter().any(|k| path.contains(&format!(".{k}.")));
+            // An absent value (`null`) of a key the samples set.
+            let unset = value.is_null() && have.iter().any(below);
+            assert!(
+                have.contains(&path) || named || unset,
+                "{tool}: the samples have no {path} (= {value})"
+            );
+        }
+    }
+}
