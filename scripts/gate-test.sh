@@ -393,7 +393,8 @@ out="$(
 check "a change that cannot be read for the Linux tier's advice: --plan fails" 1 $? "$out" "^GATE FAIL .*: the change could not be read"
 out="$(
   find() { case "$*" in (*-mindepth*) return 1 ;; esac; command find "$@"; }
-  python3() { return 120; }
+  # (But for the names of the environment, without which the gate does not begin.)
+  python3() { case "$*" in (*os.environb*) command python3 "$@" ;; (*) return 120 ;; esac; }
   export -f find python3
   plan
 )"
