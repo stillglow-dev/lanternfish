@@ -9,7 +9,7 @@ What a release holds, and how users check it, is in the operator guide (§1.1, "
 | # | Step | Where | Manual? |
 |---|---|---|---|
 | 0 | The release key is in `ops/release/allowed_signers` (once, and when it changes) | a commit | yes |
-| 1 | Set the version in `Cargo.toml` (`[workspace.package]`), commit, land on `main` | a commit | yes |
+| 1 | Set the version in `Cargo.toml` (`[workspace.package]`) and the same version in `docs/agents/gemini-extension.json` (a test holds the two equal), commit, land on `main` | a commit | yes |
 | 1a | The macOS tests have passed on that commit | GitHub Actions or a Mac | yes (nothing checks it for you) |
 | 2 | Run the release workflow on that commit | GitHub Actions | started by hand, then automatic |
 | 3 | Download its artifact | your machine | yes |

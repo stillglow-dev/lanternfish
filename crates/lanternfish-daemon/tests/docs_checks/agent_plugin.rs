@@ -1032,7 +1032,11 @@ fn gemini_extension_is_the_plugin_with_a_short_context_file() {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     );
     // Every crate of the workspace has the workspace's version.
-    assert_eq!(text(&g, "version"), env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        text(&g, "version"),
+        env!("CARGO_PKG_VERSION"),
+        "docs/agents/gemini-extension.json: its version is not the workspace's (docs/releasing.md, step 1)"
+    );
     assert_eq!(g["mcpServers"], p["mcpServers"]);
 
     let context = text(&g, "contextFileName");
