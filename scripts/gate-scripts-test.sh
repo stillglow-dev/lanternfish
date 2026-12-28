@@ -1927,7 +1927,10 @@ part_config() {
   v="$(dirname "$(dirname "$(cd "$(rustc --print sysroot)" && pwd -P)")")"
   RUSTUP_HOME="$TMP/no-rustup" config "... the refusal names the rustup home that keeps it, and the remedy" refused \
     "/no-rustup/toolchains: it is a toolchain of another rustup home, $v (.*); run the gate with RUSTUP_HOME=$v\$"
-  tool rustc "--print sysroot" "$TMP/elsewhere/toolchain" "a toolchain that no rustup home keeps" "refused: the toolchain $TMP/elsewhere/toolchain is not rustup's own"
+  # The gate names the toolchain by its real path: on macOS the temporary
+  # directory is behind a link (/var is /private/var).
+  v="$(cd "$TMP" && pwd -P)"
+  tool rustc "--print sysroot" "$TMP/elsewhere/toolchain" "a toolchain that no rustup home keeps" "refused: the toolchain $v/elsewhere/toolchain is not rustup's own"
   truth "... and that refusal names no other home" "$(! grep -q 'RUSTUP_HOME=' <<<"$out"; echo $?)" "$out"
 
   # the manifests'

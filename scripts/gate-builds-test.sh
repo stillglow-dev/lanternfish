@@ -498,7 +498,12 @@ fn compiled_with_what_the_caller_sets_now() {
     assert_eq!(lanternfish_c::flagged(), set);
 }
 RS
-  cargo fmt --all && cargo generate-lockfile --offline 2>"$TMP/out" || { cat "$TMP/out"; exit 1; }
+  cargo fmt --all || exit 1
+  cargo generate-lockfile --offline 2>"$TMP/out" || {
+    cat "$TMP/out"
+    echo "gate-builds-test.sh: the part flags needs the cc crate of Cargo.lock ($cc) in cargo's home: \`cargo fetch --locked\` puts it there"
+    exit 1
+  }
   git add . && git commit -q -m "C code"
   built() { find "$LF_GATE_DIR/target/debug/build" -name 'libflagged.a' -exec ls -l {} + 2>&1; }
   export "$flag=-DLF_FLAGGED"
