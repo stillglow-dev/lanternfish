@@ -2015,6 +2015,40 @@ b"
 
 }
 
+# file_writes SCRIPT: the lines of a shell script where a builtin (printf,
+# echo) writes into a file outside a subshell. Read line by line: a
+# here-document is another script's text; a single-quoted text is an
+# argument; a subshell is a line that begins with "(", or the lines from a "("
+# that ends a line to the ")" that begins one; a group "{ ... } >FILE" counts
+# for the builtins in it.
+file_writes() {
+  awk '
+    function writes(s) { return s ~ /(^|[^A-Za-z0-9_])(printf|echo)([^A-Za-z0-9_]|$)/ }
+    function tofile(s) { gsub(/[0-9]*>>?[ ]*\/dev\/null/, "", s); gsub(/[0-9]*>&[0-9-]/, "", s); return s ~ />/ }
+    {
+      if (here != "") { if ($0 == here) here = ""; next }
+      line = $0
+      if (match(line, /<<-?[ ]*[\047"]?[A-Za-z_]+/)) { here = substr(line, RSTART, RLENGTH); sub(/^<<-?[ ]*[\047"]?/, "", here) }
+      gsub(/\047[^\047]*\047/, "\047\047", line)
+      sub(/^[ \t]+/, "", line)
+      if (line ~ /^#/) { here = ""; next }
+      if (line ~ /^\)/ && sub_depth > 0) { sub_depth--; next }
+      if (sub_depth == 0) {
+        if (line == "{") { grp++; grp_at[grp] = NR; grp_w[grp] = 0 }
+        else if (line ~ /^\}/ && grp > 0) {
+          if (grp_w[grp] && tofile(line)) print grp_at[grp] ": a group that writes into a file: " $0
+          grp--
+        }
+        else if (writes(line) && line !~ /^\(/) {
+          if (tofile(line)) print NR ": " $0
+          else if (grp > 0) grp_w[grp] = 1
+        }
+      }
+      if (line ~ /^\($/ || line ~ /^\([ ]*#/ || line ~ /\($/ && line !~ /\$\($/) sub_depth++
+    }
+  ' "$1"
+}
+
 suite_signals() {
   local n f g s k l
   IPATH="$TPATH"
@@ -2446,7 +2480,7 @@ suite_signals() {
   # link, of the wrapper, of current): the copy is removed
   for x in "TERM 143" "INT 130" "HUP 129"; do
     read -r s w <<<"$x"
-    for k in 'ln -s "$1" "' '} >"$lf_new" ||' 'lf_put_current() {'; do
+    for k in 'ln -s "$1" "' ') >"$lf_new" ||' 'lf_put_current() {'; do
       l="kill -$s \"\$\$\""
       [ "$k" != 'lf_put_current() {' ] || l="mv() { kill -$s \"\$\$\"; command mv \"\$@\"; }"
       variant copy "$k" after "$l"
@@ -2547,6 +2581,10 @@ suite_signals() {
       && named && notry && clean && ! grep -rqF 'lanternfish-install: ' "$H" && [ -z "$(find "$H" -name '*lanternfish-install:*')" ]; echo $?)"
   truth "[$SH] ... every message goes through lf_put" \
     "$(! grep -nE "(printf|echo) ['\"]?lanternfish-install:" "$TMP/s/good.sh" >&2; echo $?)"
+  # ... and so is a write into a file that fails: no builtin writes into a
+  # file outside a subshell
+  truth "[$SH] ... no builtin writes into a file outside a subshell" \
+    "$(! file_writes "$TMP/s/good.sh" | grep . >&2; echo $?)"
   # no signal, the reader of the output ends (install.sh | head): it ends at
   # its next message, as any program does, and leaves nothing half done
   gone_start pipe FD_HOLD=ask

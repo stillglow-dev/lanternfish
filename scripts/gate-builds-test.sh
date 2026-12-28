@@ -19,7 +19,7 @@ fi
 set -uo pipefail
 unset CDPATH # with it, cd can go elsewhere, and prints where it went
 for v in $(compgen -e); do case "$v" in LF_GATE_*) unset "$v" ;; esac; done
-PARTS="clippy build run blocked quiet verbose progress exits clones times tools"
+PARTS="clippy build run blocked quiet verbose progress exits clones times tools flags"
 PART="${2:-}"
 case "${1:-}" in
   "") ;;
@@ -282,8 +282,50 @@ PY
 }
 part_blocked() {
   gate --full main
+  # A build that still runs in a cache that no gate vouches for (of a gate that was
+  # killed, or someone's own): it holds cargo's lock when the gate comes to clear
+  # the cache. Cleared with the lock's file, the gate's cargo would make a new one
+  # and build beside it.
+  local t="$LF_GATE_DIR/target" was holder
+  listed() { (cd "$t" && find . -path ./tmp -prune -o -print | LC_ALL=C sort && ls -i debug/.cargo-lock); }
+  free() { # is cargo's lock there, and free?
+    python3 -I -c 'import fcntl, sys
+fcntl.flock(open(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$t/debug/.cargo-lock" 2>/dev/null
+  }
+  cat >"$TMP/holder" <<'PY'
+import fcntl, sys, time
+f = open(sys.argv[1])
+fcntl.flock(f, fcntl.LOCK_EX)
+open(sys.argv[2], "w").close()
+time.sleep(600)
+PY
+  truth "(main passes, and cargo's lock is there)" "$([ "$rc" = 0 ] && [ -f "$t/.gate-built" ] && free; echo $?)" "$out"
+  rm -f "$t/.gate-built"
+  mkdir -p "$t/debug/deps" "$t/debug/.fingerprint" && : >"$t/debug/deps/left" && : >"$t/debug/.fingerprint/left" && : >"$t/debug/left"
+  python3 -I "$TMP/holder" "$t/debug/.cargo-lock" "$TMP/held" >/dev/null 2>&1 &
+  holder=$!
+  until [ -e "$TMP/held" ]; do sleep 0.05; done
+  was="$(listed)"
+  gate --full main
+  truth "a build holds cargo's lock in a cache without a mark: GATE FAIL says that another build runs in it" \
+    "$([ "$rc" = 1 ] && grep -q "^GATE FAIL [0-9a-f]*: cache: the build cache is not known to be the gate's own: another build runs in it (" <<<"$out" &&
+      ! grep -q -e '^GATE PASS' -e '^  ok ' <<<"$out"; echo $?)" "exit $rc, $out"
+  truth "... nothing there is deleted, and nothing built" "$([ -n "$was" ] && [ "$was" = "$(listed)" ] && ! grep -q 'built anew' <<<"$out"; echo $?)" \
+    "$(diff <(echo "$was") <(listed) 2>&1)"
+  truth "... and the lock is still held, in the file that is there" "$(kill -0 "$holder" && ! free; echo $?)"
+  kill "$holder"
+  wait "$holder" 2>/dev/null
+  gate --full main
+  truth "the same cache when nobody holds the lock: every crate is built anew, and main passes" \
+    "$([ "$rc" = 0 ] && grep -qx 'gate: the build cache is not as a gate left it: every crate is built anew' <<<"$out" &&
+      [ ! -e "$t/debug/deps/left" ] && [ ! -e "$t/debug/.fingerprint/left" ] && [ ! -e "$t/debug/left" ]; echo $?)" "$out
+$(ls -d "$t"/debug/left "$t"/debug/*/left 2>&1)"
+  truth "... cargo's lock is the file that it was: a build that waited for it would wait for the gate's too" \
+    "$([ "$(tail -n 1 <<<"$was")" = "$(cd "$t" && ls -i debug/.cargo-lock)" ]; echo $?)" "$(tail -n 1 <<<"$was"), now $(ls -i "$t/debug/.cargo-lock" 2>&1)"
   wrong_word
   locked "cargo has to wait for another build" 4 "another build ran in it when the step clippy began"
+  # That run left no mark, and the next clears the build cache: cargo's lock stays
+  # there, for the other build to take.
   locked "another build runs when a step has ended" 2 "another build runs in it"
 }
 # A setting for what cargo prints, wherever the caller has it: the counts are read
@@ -410,6 +452,109 @@ part_tools() {
     truth "... and main passes, with the toolchain's own (${v%%=*})" "$([ "$rc" = 0 ]; echo $?)" "$out"
     export HOME="$old"
   done
+}
+part_flags() {
+  # A crate that is none of the workspace's compiles C with the cc crate and, as
+  # some crates of the registry do, tells cargo of CC and CFLAGS alone: cargo does
+  # not build it anew when a flag with the target in its name comes or goes. The
+  # test passes when the C code was compiled with what the caller sets now.
+  RUNNER="$GATE"
+  local cc flag built
+  cc="$(sed -n '/^name = "cc"$/{n;s/^version = "\(.*\)"$/\1/p;}' "$(dirname "$GATE")/../Cargo.lock")"
+  flag="CFLAGS_$(rustc -vV | sed -n 's/^host: //p' | tr - _)"
+  git checkout -q -b flags main
+  mkdir -p outside/lanternfish-c/src
+  printf '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\nexclude = ["outside"]\n' >Cargo.toml
+  printf '[package]\nname = "lanternfish-c"\nversion = "0.0.0"\nedition = "2021"\n\n[build-dependencies]\ncc = "=%s"\n' "$cc" >outside/lanternfish-c/Cargo.toml
+  printf '#ifdef LF_FLAGGED\nint lf_flagged(void) { return 1; }\n#else\nint lf_flagged(void) { return 0; }\n#endif\n' >outside/lanternfish-c/src/flagged.c
+  cat >outside/lanternfish-c/build.rs <<'RS'
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/flagged.c");
+    println!("cargo:rerun-if-env-changed=CC");
+    println!("cargo:rerun-if-env-changed=CFLAGS");
+    cc::Build::new()
+        .emit_rerun_if_env_changed(false)
+        .file("src/flagged.c")
+        .compile("flagged");
+}
+RS
+  cat >outside/lanternfish-c/src/lib.rs <<'RS'
+//! C code, compiled with the caller's flags.
+extern "C" {
+    fn lf_flagged() -> i32;
+}
+/// Whether the C code was compiled with -DLF_FLAGGED.
+pub fn flagged() -> bool {
+    // SAFETY: the function takes nothing and returns a number.
+    unsafe { lf_flagged() != 0 }
+}
+RS
+  printf '\n[dependencies]\nlanternfish-c = { path = "../../outside/lanternfish-c" }\n' >>crates/lanternfish-toy/Cargo.toml
+  cat >crates/lanternfish-toy/tests/flags.rs <<'RS'
+#[test]
+fn compiled_with_what_the_caller_sets_now() {
+    let set = std::env::vars_os().any(|(name, _)| name.to_string_lossy().starts_with("CFLAGS_"));
+    assert_eq!(lanternfish_c::flagged(), set);
+}
+RS
+  cargo fmt --all || exit 1
+  cargo generate-lockfile --offline 2>"$TMP/out" || {
+    cat "$TMP/out"
+    echo "gate-builds-test.sh: the part flags needs the cc crate of Cargo.lock ($cc) in cargo's home: \`cargo fetch --locked\` puts it there"
+    exit 1
+  }
+  git add . && git commit -q -m "C code"
+  built() { find "$LF_GATE_DIR/target/debug/build" -name 'libflagged.a' -exec ls -l {} + 2>&1; }
+  export "$flag=-DLF_FLAGGED"
+  gate --full HEAD
+  truth "with a flag for the target: GATE PASS, and the verdict names it" \
+    "$([ "$rc" = 0 ] && grep -q "^GATE PASS .*the caller sets $flag" <<<"$out"; echo $?)" "$out"
+  unset "$flag"
+  gate --full HEAD
+  truth "the next run, without it, does not test with the C code that was compiled with it" \
+    "$([ "$rc" = 0 ] && grep '^GATE PASS ' <<<"$out" | grep -v 'the caller sets' >/dev/null; echo $?)" "$out"
+  built="$(built)"
+  gate --full HEAD
+  truth "a run with the same settings builds no crate anew that is not the workspace's" \
+    "$([ "$rc" = 0 ] && [ -n "$built" ] && [ "$built" = "$(built)" ] && ! grep -q 'built anew' <<<"$out"; echo $?)" "$out
+$built
+$(built)"
+  export "$flag=-DLF_FLAGGED"
+  gate --full HEAD
+  truth "the flag again: the C code is compiled with it" "$([ "$rc" = 0 ] && grep -q "^GATE PASS .*the caller sets $flag" <<<"$out"; echo $?)" "$out"
+  export "$flag=-DLF_OTHER"
+  gate --full HEAD
+  truth "the same name with another value: compiled anew, and the test says so" \
+    "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: test \[' <<<"$out"; echo $?)" "$out"
+  unset "$flag"
+  # A run with the flag is killed once the C code is compiled and cargo has noted
+  # that (the crate itself is compiled after it). It leaves no mark, and so no
+  # record of the flag: the next run, without it, compiles the C code anew.
+  gate --full HEAD
+  truth "(without the flag: GATE PASS)" "$([ "$rc" = 0 ]; echo $?)" "$out"
+  : >"$TMP/before"
+  compiled() { find "$LF_GATE_DIR/target/debug" -name 'liblanternfish_c-*.rmeta' -newer "$TMP/before" 2>/dev/null; }
+  export "$flag=-DLF_FLAGGED"
+  bash "$GATE" --full HEAD >"$TMP/out" 2>&1 </dev/null &
+  G=$!
+  unset "$flag"
+  for _ in $(seq 1 6000); do
+    [ -z "$(compiled)" ] && kill -0 "$G" 2>/dev/null || break
+    sleep 0.05
+  done
+  truth "(a run with the flag is killed while it builds, after the C code)" \
+    "$([ -n "$(compiled)" ] && kill -KILL "$G" 2>/dev/null && [ -n "$(find "$LF_GATE_DIR/target/debug/build" -name libflagged.a -newer "$TMP/before")" ]; echo $?)" "$(cat "$TMP/out")"
+  wait "$G" 2>/dev/null
+  # Its guard ends what it had started, and is gone then.
+  for _ in $(seq 1 600); do
+    pgrep -f "$LF_GATE_DIR/steps" >/dev/null || break
+    sleep 0.05
+  done
+  rm -rf "$LF_GATE_DIR/lock"
+  gate --full HEAD
+  truth "the run after a killed one, without its flag, does not test with the C code that was compiled with it" \
+    "$([ "$rc" = 0 ] && grep '^GATE PASS ' <<<"$out" | grep -v 'the caller sets' >/dev/null && grep -q '^gate: the build cache is not as a gate left it: every crate is built anew$' <<<"$out"; echo $?)" "$out"
 }
 part_clones() {
   RUNNER="$GATE"

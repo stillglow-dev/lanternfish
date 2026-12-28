@@ -76,7 +76,11 @@ A pass is of the commit and of nothing else:
   how it reaches the network and who commits. Nor do those that the tests read:
   `LANTERNFISH_BLESS` and its like, by which a test rewrites what it expects,
   and those that change how much a test does. The gate says which of these it was
-  given. A new variable that a test reads begins with `LANTERNFISH_` or `LF_`,
+  given. A name that is none to the shell, whatever is in it
+  (`LANTERNFISH_BLESS.x`, `LANTERNFISH_BLESS+x`, one with a space or with a digit
+  first), it cannot unset: the gate then starts itself anew without it, and names
+  it in a line of its own. When it cannot ask which names these are, it ends with
+  2 and runs nothing. A new variable that a test reads begins with `LANTERNFISH_` or `LF_`,
   or is added to `passes_on` in the script; `gate-scripts-test.sh` fails on one
   that would reach the run.
 - **What cargo and nextest print.** The gate reads it, for the counts and for
@@ -102,12 +106,17 @@ A pass is of the commit and of nothing else:
   toolchain; the gate knows it only by the version that it gives.
 - **The build cache.** Cargo does not tell two checkouts that share a target
   directory apart. When something other than a gate has built in the gate's, or a
-  gate was killed there, the workspace's crates are built anew. Cargo goes by the
+  gate was killed there, or the caller sets something else for the crates in C
+  than the run before, every crate is built anew, those of the registry too: what
+  was set for builds that no gate vouches for is not known. Cargo goes by the
   times of the files, so the gate sets these itself: a file whose content is that
   of the run before keeps its time, any other gets the time of now. No hook of
   git's runs in the gate's checkout. A build there
   while a gate runs is `GATE FAIL` (`cache`): the gate notes what is in the
   directory after each step, and what it finds before the next must be the same.
+  A build that still runs there when a gate comes to clear the directory holds
+  cargo's lock: that gate clears nothing, runs nothing and says so in its
+  `GATE FAIL`. The files of cargo's locks are never cleared away.
   A test must not build in the gate's target directory either.
 - **The worktree.** One that cannot be used, as after a run that was killed in
   git (`index.lock`) or a directory without its `.git`, is made anew. Only the

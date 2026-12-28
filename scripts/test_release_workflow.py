@@ -85,6 +85,20 @@ class EveryWorkflow(unittest.TestCase):
                     self.assertIn(label, RUNNERS, f"{p.name}: job {name}")
 
 
+    def test_no_step_pipes_into_a_grep_that_ends_at_its_first_match(self):
+        # The steps run under bash with pipefail: `grep -q` ends at its first
+        # match, and a writer that has more to say then fails the step by the
+        # pipe. The form here is `| grep ... >/dev/null`.
+        quiet = re.compile(r"(?<!\|)\|\s*[ef]?grep\b[^|;&\n]*?\s(-[A-Za-z]*q[A-Za-z]*|--quiet|--silent)(?=[\s;|&)]|$)", re.M)
+        for bad in ("a | grep -q x", "a |grep -Eq x", "a | grep -e x -qF", "a | grep --quiet x", "a 2>&1 | egrep -q x\n"):
+            self.assertRegex(bad, quiet)
+        for good in ("a | grep x >/dev/null", "a || grep -q x f", "grep -q x f", "a | grep x-q", "a | grep x | b -q"):
+            self.assertNotRegex(good, quiet)
+        for p in workflows():
+            code = "\n".join(l for l in p.read_text().splitlines() if not l.lstrip().startswith("#"))
+            self.assertEqual([m.group(0) for m in quiet.finditer(code)], [], p.name)
+
+
 class GateWorkflow(unittest.TestCase):
     def test_fetches_every_platforms_crates_before_the_gate(self):
         # The gate's licence check reads the whole dependency graph with
@@ -439,7 +453,9 @@ open(a["--out"], "w").write("".join(
         for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(s, signal.SIG_DFL)
 
-    def run_script(self, *args, env=None, pipe=False, limit=120, script=HB_SCRIPT):
+    def run_script(self, *args, env=None, pipe=False, limit=120, script=HB_SCRIPT, after=None):
+        """after: a point (see await_file) that the script must reach before
+        its time limit starts."""
         import os, subprocess
         e = {"PATH": f"{self.trap}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(self.d / "realhome"),
              "TMPDIR": str(self.tmp), "LF_BREW": str(self.brew), "LF_BREW_PREFIX": str(self.fake / "prefix"), "FAKE": str(self.fake), "FAKE_V": self.V,
@@ -454,6 +470,8 @@ open(a["--out"], "w").write("".join(
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                              preexec_fn=self.default_signals)
         try:
+            if after:
+                self.await_file(after, p)
             out, err = p.communicate(timeout=limit)
         except subprocess.TimeoutExpired as x:
             self.fail(f"the script did not end in {limit} s" + self.words(x.stdout, x.stderr))
@@ -673,6 +691,78 @@ open(a["--out"], "w").write("".join(
         given = re.search(self.SERVERS[path], (ROOT / path).read_text())
         self.assertTrue(given and 10 <= int(given.group(1)) <= 60, "the script gives the server no fit time limit")
 
+    def test_a_download_may_last_longer_than_the_limit(self):
+        # The limit is for each wait of the server, not for a connection: a
+        # client that goes on reading is served to the end.
+        for path in self.SERVERS:
+            with self.subTest(script=path):
+                self.reads_slowly(path)
+
+    def reads_slowly(self, path):
+        import socket, time
+        # The limit is far above a pause, so that a standstill of this process
+        # between two reads is not taken for the server's fault.
+        limit, part, pause = 5, 65536, 0.2
+        p, port, get = self.server(limit, path)
+        s = socket.socket()
+        self.addCleanup(s.close)
+        # A small buffer: what the server has not sent yet is not here already.
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, part)
+        s.settimeout(15)
+        s.connect(("127.0.0.1", port))
+        s = self.tls.wrap_socket(s, server_hostname="127.0.0.1")
+        self.addCleanup(s.close)
+        s.sendall(b"GET /big HTTP/1.0\r\n\r\n")
+        f = s.makefile("rb")
+        self.addCleanup(f.close)
+        self.assertRegex(f.readline(), rb"^HTTP/1\.[01] 200 ")
+        while f.readline() not in (b"\r\n", b""):
+            pass
+        got = 0
+        try:
+            # A second more than the limit in pauses alone, each far shorter
+            # than the limit: a limit for the whole connection would end it here.
+            for _ in range(int((limit + 1) / pause)):
+                got += len(f.read(part))
+                time.sleep(pause)
+            self.assertLess(got, 16 << 20, "most of it came in the slow part")
+            while more := f.read(1 << 20):
+                got += len(more)
+        except OSError as x:
+            self.fail(f"dropped after {got} bytes: {x}")
+        self.assertEqual(got, 32 << 20, "the server ended the download")
+        self.assertIsNone(p.poll())
+
+    def test_every_local_server_binds_127_0_0_1(self):
+        for path in self.SERVERS:
+            with self.subTest(script=path):
+                binds = re.findall(r"(?m)^\w+ = Server\(\((.*?), ", self.server_code(path))
+                self.assertEqual(binds, ['"127.0.0.1"'])
+
+    def other_addresses(self):
+        """Addresses that this machine really has beside 127.0.0.1: on Linux
+        all of 127.0.0.0/8 is its own, macOS has 127.0.0.1 alone there. And
+        the address it would send from to another network, when it has one
+        (nothing is sent to find it)."""
+        import socket
+        found = ["127.0.0.2"]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            try:
+                s.connect(("192.0.2.1", 9))
+                found.append(s.getsockname()[0])
+            except OSError:
+                pass
+        has = []
+        for a in found:
+            with socket.socket() as s:
+                try:
+                    s.bind((a, 0))
+                except OSError:
+                    continue
+            if a != "127.0.0.1" and a not in has:
+                has.append(a)
+        return has
+
     def test_a_server_that_has_ended_is_not_waited_for_and_its_log_is_shown(self):
         import os, subprocess
         self.shim("python3", f"""#!/bin/sh
@@ -700,8 +790,11 @@ exec {sys.executable} "$@"
     def test_the_server_outlives_resets_and_many_idle_connections(self):
         import socket, struct
         p, port, get = self.server(60)
-        with self.assertRaises(OSError, msg="listens on more than 127.0.0.1"):
-            socket.create_connection(("127.0.0.2", port), timeout=2)
+        # No connection by another address of this machine. That the address
+        # is 127.0.0.1 is in test_every_local_server_binds_127_0_0_1.
+        for other in self.other_addresses():
+            with self.assertRaises(OSError, msg=f"listens on more than 127.0.0.1: on {other}"):
+                socket.create_connection((other, port), timeout=2).close()
         for tls in (False, True) * 10:
             s = socket.create_connection(("127.0.0.1", port), timeout=15)
             if tls:
@@ -916,7 +1009,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         round of looks (a minute) the wait goes on if the script did anything
         in it. The rounds have an end for a script that goes round in a loop."""
         import time
-        before = None
+        before = self.progress(p)
         for _ in range(rounds):
             for _ in range(looks):
                 ended = p.poll() is not None  # looked at first: it may reach the point and end
@@ -1309,6 +1402,19 @@ trap '[[ "$BASH_COMMAND" != "$SIG_BEFORE" || "$*" != *"$SIG_ARG"* || -e "$FAKE/s
                                                     r".*brew install lf-ci/local/lfrg.*processes.*tlimit\.py 900 "):
             self.interrupted({"FAKE_HANG": "install"}, drive)
 
+    def test_a_script_that_does_nothing_is_given_up_after_one_round(self):
+        import subprocess
+        p = subprocess.Popen([sys.executable, "-I", "-c", "import time\nprint('x', flush=True)\ntime.sleep(300)", str(self.d)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(p.communicate)
+        self.addCleanup(p.kill)
+        p.stdout.read(2)  # it has started, and sleeps
+        looked, poll = [], p.poll
+        p.poll = lambda: looked.append(1) or poll()
+        with self.assertRaisesRegex(AssertionError, "never reached the point"):
+            self.await_file("never", p, looks=3)
+        self.assertEqual(len(looked), 3)  # the looks of one round
+
     def test_a_point_reached_as_the_script_ends_counts(self):
         class Ends:  # runs at the first look, has reached the point and ended at the second
             returncode, stdout, stderr = None, io.BytesIO(), io.BytesIO()
@@ -1319,6 +1425,8 @@ trap '[[ "$BASH_COMMAND" != "$SIG_BEFORE" || "$*" != *"$SIG_ARG"* || -e "$FAKE/s
                 looks.append(1)
                 return p.returncode
         looks = []
+        Ends.stdout.close()  # the wait looks at what the script has said
+        Ends.stderr.close()
         self.await_file("sent", Ends())
         self.assertEqual(len(looks), 2)
 
@@ -1389,9 +1497,11 @@ trap '[[ "$BASH_COMMAND" != "$SIG_BEFORE" || "$*" != *"$SIG_ARG"* || -e "$FAKE/s
         self.assertEqual([x for x in self.hung() if not self.gone(x)], [])
         for pipe in (False, True):
             with self.subTest(pipe=pipe):
-                (self.fake / "hung").unlink(missing_ok=True)
+                for f in ("hung", "hanging"):
+                    (self.fake / f).unlink(missing_ok=True)
                 with self.assertRaisesRegex(AssertionError, r"(?s)did not end in 4 s.*its output so far"):
-                    self.local(env={"FAKE_HANG": "install"}, pipe=pipe, limit=4)
+                    self.local(env={"FAKE_HANG": "install"}, pipe=pipe, limit=4, after="hanging")
+                self.assertEqual(len(self.hung()), 2)  # the brew and its child: they were there
                 self.assertEqual([x for x in self.hung() if not self.gone(x)], [])
                 self.assertEqual(self.running(), [])
 

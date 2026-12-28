@@ -187,7 +187,7 @@ jobs:
           { echo "lfrg ELF: $(bash ops/release/elf-arch.sh "$D/lfrg")"
             "$D/lfrg" --version
             echo "--- file (lfrg: static musl, no glibc floor)"; file "$D/lfrg" "$D/lanternfish-daemon" "$D/lanternfish"
-            file "$D/lfrg" | grep -q 'static'
+            file "$D/lfrg" | grep 'static' >/dev/null
             echo "--- glibc floor, objdump -T on the runner (BUILDINFO.json has the builder's)"
             for b in lanternfish-daemon lanternfish; do
               echo "$b $(objdump -T "$D/$b" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -t. -k2,2n -k3,3n -u | tail -1)"

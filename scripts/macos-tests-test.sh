@@ -317,6 +317,11 @@ check "... and the Macs after it, or by hand" 0 0 "$macos" \
   "^    if: \${{ !cancelled() && ((github.event_name == 'schedule' && needs.macos-needed.outputs.run == 'true') || inputs.macos) }}\$"
 check "... which waits for it" 0 0 "$macos" '^    needs: macos-needed$'
 check "the step the question reads is the tests" 0 0 "$macos" '^      - name: tests$'
+# gate-builds-test.sh resolves a crate of Cargo.lock offline, and the part
+# scripts builds nothing that would have fetched it.
+check "the crates are fetched before the tests" 0 0 \
+  "$(grep -n -e '^        run: cargo fetch --locked$' -e '^      - name: tests$' <<<"$macos" | sed 's/^[0-9]*: *//' | tr '\n' '|')" \
+  '^run: cargo fetch --locked|- name: tests|$'
 summary="$(job macos-summary)"
 for j in "$needed" "$summary"; do
   check "$(sed -n '1s/[ :]//gp' <<<"$j") may read, and nothing else" 0 0 \
