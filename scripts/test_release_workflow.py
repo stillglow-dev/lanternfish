@@ -700,7 +700,9 @@ open(a["--out"], "w").write("".join(
 
     def reads_slowly(self, path):
         import socket, time
-        limit, part, pause = 3, 65536, 0.2
+        # The limit is far above a pause, so that a standstill of this process
+        # between two reads is not taken for the server's fault.
+        limit, part, pause = 5, 65536, 0.2
         p, port, get = self.server(limit, path)
         s = socket.socket()
         self.addCleanup(s.close)
@@ -718,8 +720,9 @@ open(a["--out"], "w").write("".join(
             pass
         got = 0
         try:
-            # Twice the limit in pauses alone, each far shorter than the limit.
-            for _ in range(int(2 * limit / pause)):
+            # A second more than the limit in pauses alone, each far shorter
+            # than the limit: a limit for the whole connection would end it here.
+            for _ in range(int((limit + 1) / pause)):
                 got += len(f.read(part))
                 time.sleep(pause)
             self.assertLess(got, 16 << 20, "most of it came in the slow part")
