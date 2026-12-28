@@ -1,10 +1,12 @@
 //! What a client cuts: the server instructions and the tool descriptions of
 //! every tool set the server can serve stay under the lengths at which
 //! Claude Code cuts them, <https://code.claude.com/docs/en/mcp>
-//! ("For MCP server authors"): 4,096 characters for server instructions,
-//! 16,384 for the description of a tool that is loaded through tool search.
-//! The model sees only the text before the cut, and nothing says that there
-//! was more.
+//! ("For MCP server authors"): 4,096 characters for server instructions
+//! and for the description of a tool that loads up front, 16,384 for the
+//! description of a tool that is loaded through tool search. The server
+//! cannot tell which way a client loads a tool, so every description is
+//! held to the smaller number. The model sees only the text before the
+//! cut, and nothing says that there was more.
 //!
 //! The lengths are of what each [`Toolset`] serves, not of one constant:
 //! every arm, with the navigation tools where the arm takes them, and with
@@ -18,8 +20,10 @@ use lanternfish_server::toolset::{ARMS, Toolset};
 
 /// Server instructions are cut after this many characters.
 const MAX_INSTRUCTIONS: usize = 4096;
-/// A tool description is cut after this many characters.
-const MAX_DESCRIPTION: usize = 16384;
+/// A tool description is cut after this many characters where the tool
+/// loads up front. The cut is at 16,384 only where the tool is loaded
+/// through tool search, and that number is not the bound here.
+const MAX_DESCRIPTION: usize = 4096;
 
 /// Tool sets whose instructions are already over [`MAX_INSTRUCTIONS`], each
 /// with its length when it was listed. A client that cuts shows such a set's
