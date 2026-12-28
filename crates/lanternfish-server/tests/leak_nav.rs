@@ -120,6 +120,11 @@ fn specs() -> Vec<RepoSpec> {
                             "broken/b.go",
                             "package b\nfunc ( { parseConfig ]]] {{\n".into(),
                         ),
+                        ("imp/vis.go", IMP_VIS_GO.into()),
+                        // The same bytes as hidden `imp/s.go`: A holds a Go
+                        // record with an import table for a blob the
+                        // target sees only as text.
+                        ("imp/s.txt", IMP_SHARED_GO.into()),
                     ],
                 ),
                 (
@@ -131,6 +136,8 @@ fn specs() -> Vec<RepoSpec> {
                         ("inc/y.hpp", Y_HPP.into()),
                         ("hid/a.ts", A_TS.into()),
                         ("hid/hidden.go", HIDDEN_GO.into()),
+                        ("imp/s.go", IMP_SHARED_GO.into()),
+                        ("imp/hid.go", IMP_HID_GO.into()),
                     ],
                 ),
                 (
@@ -161,6 +168,7 @@ fn specs() -> Vec<RepoSpec> {
                     ("src/Hidden.java", HIDDEN_JAVA.into()),
                     ("src/many.go", many_go(true)),
                     ("notes/x.txt", X_GO.into()),
+                    ("imp/v.go", IMP_VIS_GO.into()),
                     (
                         "src/Vault.java",
                         "class Vault {\n  void vaultOnlyDef() {}\n}\n".into(),
@@ -170,6 +178,31 @@ fn specs() -> Vec<RepoSpec> {
         ),
     ]
 }
+
+/// Imports for the `from` labels: a visible file, a blob shared between a
+/// hidden Go path and a visible text path, and a hidden file whose module
+/// no visible content names.
+const IMP_VIS_GO: &str = "package imp
+
+import (
+\t\"fmt\"
+\t\"vis/mod\"
+)
+
+func importedSym() { fmt.Println(mod.X, parseConfig) }
+";
+const IMP_SHARED_GO: &str = "package imp
+
+import \"shared/mod\"
+
+func g() { importedSym(); parseConfig() }
+";
+const IMP_HID_GO: &str = "package imp
+
+import \"hidden/only/zq\"
+
+func h() { importedSym(); parseConfig() }
+";
 
 /// The target sees `api@main` and `lib@main`.
 fn target_sees(repo: &str, rf: &str) -> bool {
@@ -192,6 +225,10 @@ const TAINT: &[&str] = &[
     "hid/a.ts",
     "hid/hidden.go",
     "hid/more.go",
+    "imp/s.go",
+    "imp/hid.go",
+    "imp/v.go",
+    "hidden/only/zq",
     "src/Hidden.java",
     "src/Vault.java",
     "class Vault",
@@ -443,6 +480,45 @@ fn battery() -> Vec<(&'static str, Value)> {
                     "lf_nav_references"
                 };
                 out.push((tool, a));
+            }
+        }
+    }
+    // Import labels (`from`, `imports`): modules that visible files, the
+    // shared blob, only a hidden file, and no file import.
+    let mut n = 0usize;
+    for sym in ["importedSym", "parseConfig"] {
+        for from in [
+            "fmt",
+            "vis/mod",
+            "shared/mod",
+            "hidden/only/zq",
+            "no/such/mod",
+        ] {
+            for sc in [
+                json!({}),
+                json!({"refs": ["refs/heads/*"]}),
+                json!({"repo": "h/acme/api", "ref": "secret"}),
+                json!({"repos": ["h/acme/vault"]}),
+                json!({"path": "imp/**"}),
+            ] {
+                for op in [
+                    json!({}),
+                    json!({"imports": ["imported"]}),
+                    json!({"imports": ["not_imported", "unknown"], "limit": 1}),
+                    json!({"response_format": "detailed", "roles": ["code", "unparsed"]}),
+                ] {
+                    let mut a = json!({"symbol": sym, "from": from});
+                    let o = a.as_object_mut().unwrap();
+                    o.extend(sc.as_object().unwrap().clone());
+                    o.extend(op.as_object().unwrap().clone());
+                    n += 1;
+                    let tool = if n % 2 == 0 {
+                        "lf_nav_definitions"
+                    } else {
+                        "lf_nav_references"
+                    };
+                    out.push((tool, a));
+                }
             }
         }
     }
