@@ -17,14 +17,15 @@ use crate::error::{ErrorCode, ToolError};
 use crate::explain::explain_query;
 use crate::file_tools::{
     GLOB_DEFAULT_K, GlobArgs, ListRefsArgs, ListTreeArgs, MAX_READ_LINES, MAX_TREE_DEPTH,
-    ReadFileArgs, TreePaging, glob, list_refs, list_tree, list_tree_paged, read_file,
+    ReadFileArgs, TreePaging, glob_fitted, list_refs_fitted, list_tree, list_tree_paged,
+    read_file_fitted,
 };
 use crate::principal::Principal;
 use crate::search_code::{
-    DEFAULT_K, Format, MAX_K, SearchCodeArgs, search_code, search_code_paged,
+    DEFAULT_K, Format, MAX_K, SearchCodeArgs, search_code_fitted, search_code_paged,
 };
 use crate::where_else::{
-    MAX_SNIPPET_BYTES, MAX_SNIPPET_LINES, WHERE_DEFAULT_K, WhereArgs, where_else,
+    MAX_SNIPPET_BYTES, MAX_SNIPPET_LINES, WHERE_DEFAULT_K, WhereArgs, where_else_fitted,
 };
 
 /// The default tool names, in `tools/list` order: the original eight plus
@@ -43,7 +44,8 @@ pub const TOOL_NAMES: [&str; 9] = [
 ];
 
 /// Most bytes of the text rendering (MCP concise budget); the structured
-/// content always has everything.
+/// content always has everything. The last guard: a page of a tool that is
+/// fitted ([`crate::page`]) is under it already.
 pub const MAX_TEXT_BYTES: usize = 48 << 10;
 
 /// Server instructions sent at MCP `initialize`.
@@ -714,8 +716,9 @@ pub fn call_as(
     call_in_form(core, p, tool, args, cancel, ui, AnswerForm::Both)
 }
 
-/// [`call_as`] for a caller that asked for `form`. The answer is the same
-/// in both forms: the transport leaves the envelope out ([`text_alone`]).
+/// [`call_as`] for a caller that asked for `form`. The transport leaves the
+/// envelope out ([`text_alone`]); a fitted page ([`crate::page`]) holds
+/// the rows that fit in the form that is sent.
 pub fn call_in_form(
     core: &Core,
     p: &Principal,
@@ -725,8 +728,6 @@ pub fn call_in_form(
     ui: bool,
     form: AnswerForm,
 ) -> Result<ToolOutput, ToolError> {
-    // Nothing here reads the form yet.
-    let _ = form;
     let set = core.toolset();
     let allowed = if ui {
         (UI_TOOLS.contains(&tool) && (!tool.starts_with("lf_nav_") || set.has_nav()))
@@ -812,6 +813,11 @@ pub fn call_in_form(
     // history tools holds the rows its text holds, so its cursor continues
     // after the last row the agent read.
     let text_args = tree_paging.then_some(args);
+    // One page of an answer fits the client's limit in the form it is sent
+    // in ([`crate::page`]): the agent transports of every arm that is not
+    // a frozen copy. A frozen arm and the UI's calls answer as before.
+    let page: Option<crate::page::Asked<'_>> =
+        (!ui && set.arm().frozen_copy().is_none()).then_some((args, form));
     if !nav_paging && tool.starts_with("lf_nav_") && args.get("cursor").is_some() {
         return Err(ToolError::new(ErrorCode::InvalidArgument)
             .detail(crate::nav::NO_CURSOR)
@@ -906,6 +912,7 @@ pub fn call_in_form(
             let paging = crate::search_code::Paging {
                 cursor,
                 text_args: (!ui).then(|| args.clone()),
+                form,
                 // The default arm's agent transports (`search_paging`
                 // without `ui`). TODO(web): the UI's calls get no budget
                 // page's cursor yet.
@@ -917,9 +924,16 @@ pub fn call_in_form(
             to_value(&search_code_paged(core, p, &a, cancel, Some(&paging)).map_err(nav_sym)?)?
         }
         "search_code" => to_value(
-            &search_code(core, p, &parse::<SearchCodeArgs>(args)?, cancel).map_err(nav_sym)?,
+            &search_code_fitted(core, p, &parse::<SearchCodeArgs>(args)?, cancel, page)
+                .map_err(nav_sym)?,
         )?,
-        "glob" => to_value(&glob(core, p, &parse::<GlobArgs>(args)?, &cancel)?)?,
+        "glob" => to_value(&glob_fitted(
+            core,
+            p,
+            &parse::<GlobArgs>(args)?,
+            &cancel,
+            page,
+        )?)?,
         "list_tree" if tree_paging => {
             let mut rest = args.clone();
             let cursor = match rest.as_object_mut().and_then(|o| o.remove("cursor")) {
@@ -934,6 +948,8 @@ pub fn call_in_form(
             let paging = TreePaging {
                 cursor,
                 text_args: Some(args.clone()),
+                form,
+                no_cursor: false,
             };
             to_value(&list_tree_paged(
                 core,
@@ -942,19 +958,53 @@ pub fn call_in_form(
                 Some(&paging),
             )?)?
         }
+        // A live evaluation arm has no cursor: its page is fitted and
+        // names what the listing always named.
+        "list_tree" if page.is_some() => {
+            let paging = TreePaging {
+                cursor: None,
+                text_args: Some(args.clone()),
+                form,
+                no_cursor: true,
+            };
+            to_value(&list_tree_paged(
+                core,
+                p,
+                &parse::<ListTreeArgs>(args)?,
+                Some(&paging),
+            )?)?
+        }
         "list_tree" => to_value(&list_tree(core, p, &parse::<ListTreeArgs>(args)?)?)?,
-        "read_file" => to_value(&read_file(core, p, &parse::<ReadFileArgs>(args)?)?)?,
-        "list_refs" => to_value(&list_refs(core, p, &parse::<ListRefsArgs>(args)?, &cancel)?)?,
-        "list_repos" => to_value(&crate::list_repos::list_repos(
+        "read_file" => to_value(&read_file_fitted(
+            core,
+            p,
+            &parse::<ReadFileArgs>(args)?,
+            page,
+        )?)?,
+        "list_refs" => to_value(&list_refs_fitted(
+            core,
+            p,
+            &parse::<ListRefsArgs>(args)?,
+            &cancel,
+            page,
+        )?)?,
+        "list_repos" => to_value(&crate::list_repos::list_repos_fitted(
             core,
             p,
             &parse::<crate::list_repos::ListReposArgs>(args)?,
             &cancel,
+            page,
         )?)?,
         "explain_query" => to_value(
             &explain_query(core, p, &parse::<SearchCodeArgs>(args)?, &cancel).map_err(nav_sym)?,
         )?,
-        "where_else" => to_value(&where_else(core, p, &parse::<WhereArgs>(args)?, cancel)?)?,
+        "where_else" => to_value(&where_else_fitted(
+            core,
+            p,
+            &parse::<WhereArgs>(args)?,
+            cancel,
+            page,
+        )?)?,
         "compare_revisions" => {
             let a = if ui {
                 let mut rest = args.clone();
@@ -967,7 +1017,9 @@ pub fn call_in_form(
             } else {
                 parse(args)?
             };
-            to_value(&compare_revisions_paged(core, p, &a, &cancel, text_args)?)?
+            to_value(&compare_revisions_paged(
+                core, p, &a, &cancel, text_args, page,
+            )?)?
         }
         t if t.starts_with("lf_deps_") => match set.deps() {
             Some(db) if set.arm().is_union() && crate::deps_union::extends(t) => {

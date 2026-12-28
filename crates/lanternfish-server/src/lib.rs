@@ -88,6 +88,7 @@ pub mod nav_text;
 pub mod on_incomplete;
 pub mod openapi;
 pub mod oplog;
+pub mod page;
 /// The in-process unified diff, moved to `lanternfish_core::patch` so the
 /// history oracle renders with the same code (design/history.md §3.1, I-M3).
 pub use lanternfish_core::patch;

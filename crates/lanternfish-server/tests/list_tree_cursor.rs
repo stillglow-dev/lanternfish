@@ -37,6 +37,7 @@ use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
 use lanternfish_server::file_tools::{TREE_CAP_HINT, TREE_CURSOR_HINT};
+use lanternfish_server::page::PAGE_BYTES;
 use lanternfish_server::principal::Principal;
 use lanternfish_server::snapshot::{IndexSnapshot, StaticSource};
 use lanternfish_server::tools;
@@ -350,12 +351,13 @@ fn pages_concatenate_to_the_one_uncut_listing() {
                 assert_eq!(pages, want.len(), "{dir:?} depth {depth}");
             }
             if cap == usize::MAX && dir == "big" {
-                // The entry cap: 1,000 a page.
-                assert_eq!(pages, 2, "{dir:?} depth {depth}");
+                // One page of the client (`page::PAGE_BYTES`) is full
+                // before the entry cap of 1,000: its JSON holds fewer.
+                assert_eq!(pages, 3, "{dir:?} depth {depth}");
                 cut_by_entries = true;
             }
             if cap == usize::MAX && dir == "long" {
-                // The text cap: the structured answer would fit.
+                // The page's size: the response size cap would hold it.
                 assert!(pages > 1, "{dir:?} depth {depth}");
                 cut_by_text = true;
             }
@@ -699,15 +701,29 @@ fn evaluation_arms_and_the_ui_neither_offer_nor_accept_a_cursor() {
             assert_eq!(e["complete"], json!(false));
             assert_eq!(e["truncation_reason"]["kind"], "cap");
             assert_eq!(e["truncation_reason"]["hint"], TREE_CAP_HINT);
-            assert_eq!(entries(e).len(), 1_000);
             assert!(!v["text"].as_str().unwrap().contains("cursor"), "{v}");
+            let l = call_as(&c, "alice", "list_tree", &long, ui);
+            if !ui && !arm.is_frozen() {
+                // A live arm's agent gets the entries that fit one page of
+                // its client (`page::PAGE_BYTES`), the first of the
+                // listing, and the same words; the text is whole.
+                let n = entries(e).len();
+                assert!((100..1_000).contains(&n), "{arm:?}: {n}");
+                assert_eq!(entries(e), entries(ok(&ui_def))[..n]);
+                assert!(v["text"].as_str().unwrap().len() <= PAGE_BYTES);
+                assert_eq!(ok(&l)["complete"], json!(false), "{l}");
+                assert_eq!(ok(&l)["truncation_reason"]["hint"], TREE_CAP_HINT);
+                assert!(entries(ok(&l)).len() < LONG);
+                assert!(!l["text"].as_str().unwrap().contains("text truncated"));
+                continue;
+            }
+            assert_eq!(entries(e).len(), 1_000);
             // The same answer as the UI's call on the default arm, token
             // aside.
             let mut x = e.clone();
             x["snapshot"] = ok(&ui_def)["snapshot"].clone();
             assert_eq!(&x, ok(&ui_def), "{arm:?} ui={ui}");
             // Over the text cap the text is cut as before, not paged.
-            let l = call_as(&c, "alice", "list_tree", &long, ui);
             assert_eq!(ok(&l)["complete"], json!(true), "{l}");
             assert_eq!(entries(ok(&l)).len(), LONG);
             assert!(l["text"].as_str().unwrap().contains("text truncated"));

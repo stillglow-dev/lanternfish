@@ -184,12 +184,28 @@ enum Kind {
     Empty,
 }
 
+/// The tool name.
+const NAME: &str = "list_repos";
+
 /// Run `list_repos`.
 pub fn list_repos(
     core: &Core,
     p: &Principal,
     a: &ListReposArgs,
     cancel: &CancelToken,
+) -> Result<Envelope<ReposOut>, ToolError> {
+    list_repos_fitted(core, p, a, cancel, None)
+}
+
+/// [`list_repos`]; with `page` (what an agent's call asked) the listing
+/// stops where one page is full ([`crate::page`]), and `next_after` is its
+/// last row.
+pub(crate) fn list_repos_fitted(
+    core: &Core,
+    p: &Principal,
+    a: &ListReposArgs,
+    cancel: &CancelToken,
+    page: Option<crate::page::Asked<'_>>,
 ) -> Result<Envelope<ReposOut>, ToolError> {
     let f = Filters {
         host: text_arg("host", &a.host)?,
@@ -250,38 +266,53 @@ pub fn list_repos(
         }
         keep += 1;
     }
-    let cut = more || keep < rows.len();
-    for r in &rows[keep..] {
-        ctx.forget_scope(&r.repo);
+    let mut cut = more || keep < rows.len();
+    loop {
+        for r in &rows[keep..] {
+            ctx.forget_scope(&r.repo);
+        }
+        rows.truncate(keep);
+        // Disclosures of a dropped row leave with it.
+        own.retain(|s| {
+            s.scope
+                .repo
+                .as_deref()
+                .is_none_or(|r| rows.iter().any(|x| x.repo == r))
+        });
+        let next_after = if cut {
+            rows.last().map(|r| r.repo.clone())
+        } else {
+            None
+        };
+        let reason = next_after.as_ref().map(|_| TruncationReason {
+            also: Vec::new(),
+            kind: Truncation::Cap,
+            hint: Some("more repositories: pass next_after as after".to_string()),
+        });
+        let env = Envelope::of(
+            &ctx,
+            reason.is_none(),
+            reason,
+            own.clone(),
+            ReposOut {
+                repos: rows.clone(),
+                next_after,
+            },
+        );
+        // One page of it ([`crate::page`]): rows leave from the end, each
+        // with its scope and its disclosures as above, until the rest
+        // fits. The first row always stays.
+        let Some(asked) = page.filter(|_| keep > 1) else {
+            return Ok(env);
+        };
+        if crate::page::fits(NAME, asked, &env) {
+            return Ok(env);
+        }
+        // An eighth at a time: a page is never much under its size, and
+        // the listing is rendered a few times at most.
+        keep -= (keep / 8).max(1);
+        cut = true;
     }
-    rows.truncate(keep);
-    // Disclosures of a dropped row leave with it.
-    own.retain(|s| {
-        s.scope
-            .repo
-            .as_deref()
-            .is_none_or(|r| rows.iter().any(|x| x.repo == r))
-    });
-    let next_after = if cut {
-        rows.last().map(|r| r.repo.clone())
-    } else {
-        None
-    };
-    let reason = next_after.as_ref().map(|_| TruncationReason {
-        also: Vec::new(),
-        kind: Truncation::Cap,
-        hint: Some("more repositories: pass next_after as after".to_string()),
-    });
-    Ok(Envelope::of(
-        &ctx,
-        reason.is_none(),
-        reason,
-        own,
-        ReposOut {
-            repos: rows,
-            next_after,
-        },
-    ))
 }
 
 /// Candidate ids passing the filters, in byte order, each with where it

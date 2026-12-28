@@ -33,9 +33,10 @@ use corpus::{RepoSpec, build_index, make_corpus};
 use lanternfish_server::admission::{BudgetProfile, Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
+use lanternfish_server::page::PAGE_BYTES;
 use lanternfish_server::principal::Principal;
 use lanternfish_server::rank::{ProfileSetting, RankConfig};
-use lanternfish_server::search_code::{CAP_CURSOR_HINT, MORE_FILES_CURSOR_HINT};
+use lanternfish_server::search_code::{CAP_CURSOR_HINT, MORE_FILES_CURSOR_HINT, PAGE_HINT};
 use lanternfish_server::snapshot::{IndexSnapshot, StaticSource};
 use lanternfish_server::tools;
 use lanternfish_server::toolset::{Arm, Toolset};
@@ -864,11 +865,25 @@ fn evaluation_arms_neither_offer_nor_accept_a_cursor() {
             "more files matched: raise k, or narrow the scope"
         );
         assert!(!v["text"].as_str().unwrap().contains("cursor"), "{v}");
-        // Over the text cap the text is cut as before, not paged.
         let b = call(&c, "alice", &json!({"query": "bulkterm"}));
-        assert_eq!(ok(&b)["complete"], json!(true), "{b}");
-        assert_eq!(rows(ok(&b)).len(), 10);
-        assert!(b["text"].as_str().unwrap().contains("text truncated"));
+        if arm.is_frozen() {
+            // Over the text cap the text is cut as before, not paged.
+            assert_eq!(ok(&b)["complete"], json!(true), "{b}");
+            assert_eq!(rows(ok(&b)).len(), 10);
+            assert!(b["text"].as_str().unwrap().contains("text truncated"));
+        } else {
+            // A live arm's agent gets the rows that fit one page of its
+            // client (`page::PAGE_BYTES`), with no cursor: the cut is
+            // `cap` and its hint names what to narrow.
+            let e = ok(&b);
+            assert_eq!(e["complete"], json!(false), "{b}");
+            assert!(e.get("cursor").is_none(), "{b}");
+            assert_eq!(e["truncation_reason"]["kind"], "cap", "{b}");
+            assert_eq!(e["truncation_reason"]["hint"], PAGE_HINT, "{b}");
+            assert!((1..10).contains(&rows(e).len()), "{b}");
+            let text = b["text"].as_str().unwrap();
+            assert!(!text.contains("text truncated") && text.len() <= PAGE_BYTES);
+        }
         // A cursor argument is the unknown field it always was.
         for cur in [json!(GARBAGE), json!("x"), json!(null)] {
             let r = call(&c, "alice", &with(&a, json!({"cursor": cur})));
@@ -1077,7 +1092,9 @@ fn a_budget_answer_cut_by_the_cap_keeps_a_row_says_both_and_pages() {
                 let first = call(&c, "alice", &a);
                 let e = ok(&first);
                 let n = rows(e).len();
-                let fits = if response_bytes == 5_000 { 1 } else { 2 };
+                // Two of these rows are 30,000 bytes: more than one page
+                // of the client (`page::PAGE_BYTES`, 28,000) holds.
+                let fits = 1;
                 assert_eq!(n, fits, "{a} at {response_bytes}: {first}");
                 let (got, pages) = follow_budget(&c, &a, whole);
                 assert_eq!(names(&got), names(&rows(whole)), "{a} at {response_bytes}");

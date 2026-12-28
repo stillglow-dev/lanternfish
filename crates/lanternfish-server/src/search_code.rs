@@ -702,11 +702,14 @@ pub struct Paging {
     /// The `cursor` argument: the previous page's envelope `cursor`.
     pub cursor: Option<String>,
     /// The call's arguments when its text rendering is read (an agent
-    /// transport): a page that carries a cursor then also fits
-    /// [`crate::tools::MAX_TEXT_BYTES`] whole, so the next page starts
-    /// after the last row the text showed. `None` for the web UI, which
-    /// renders the structured answer.
+    /// transport): a page then also fits one page of the client whole
+    /// ([`crate::page`]), so the next page starts after the last row the
+    /// text showed. `None` for the web UI, which renders the structured
+    /// answer.
     pub text_args: Option<Value>,
+    /// The form of the answer the call asked for: a page fits it
+    /// ([`crate::page`]).
+    pub form: crate::tools::AnswerForm,
     /// A `budget` answer whose rows the response caps cut, when the stop
     /// was the byte budget, pages through the rows found (P5§23.7). The
     /// default arm's agent transports only.
@@ -974,7 +977,26 @@ pub fn search_code_paged(
     cancel: CancelToken,
     paging: Option<&Paging>,
 ) -> Result<SearchCodeResponse, ToolError> {
-    let r = answer(core, p, a, cancel, paging);
+    counted(core, answer(core, p, a, cancel, paging, None))
+}
+
+/// [`search_code`] where no cursor is offered; with `page` (what an
+/// agent's call asked) trailing rows are left out until the answer fits
+/// one page ([`crate::page`]), as the response size cap leaves them out.
+pub(crate) fn search_code_fitted(
+    core: &Core,
+    p: &Principal,
+    a: &SearchCodeArgs,
+    cancel: CancelToken,
+    page: Option<crate::page::Asked<'_>>,
+) -> Result<SearchCodeResponse, ToolError> {
+    counted(core, answer(core, p, a, cancel, None, page))
+}
+
+fn counted(
+    core: &Core,
+    r: Result<SearchCodeResponse, ToolError>,
+) -> Result<SearchCodeResponse, ToolError> {
     // One count per ranked answer served, by the profile it names
     // (ranking design §5.3, the operator's `/readyz`); refusals and the
     // runs inside one call are not counted.
@@ -993,7 +1015,11 @@ fn answer(
     a: &SearchCodeArgs,
     cancel: CancelToken,
     paging: Option<&Paging>,
+    page: Option<crate::page::Asked<'_>>,
 ) -> Result<SearchCodeResponse, ToolError> {
+    // What the call asked, where its answer is fitted to one page: given,
+    // or the paged call's own.
+    let page = page.or(paging.and_then(|pg| Some((pg.text_args.as_ref()?, pg.form))));
     if a.spans && !core.toolset().arm().offers_match_spans() {
         return Err(spans_not_an_argument());
     }
@@ -1320,6 +1346,10 @@ fn answer(
     // R121: no row on this page nor before it is an absence answer.
     env.absence(env.results.is_empty() && before.unwrap_or(0) == 0);
     let Some(pg) = paging else {
+        // No cursor is offered (a live evaluation arm, `repo_counts`).
+        if let Some(asked) = page {
+            fit_without_cursor(&mut env, asked, c.mode);
+        }
         return Ok(env);
     };
     env.before = before;
@@ -1351,11 +1381,15 @@ fn answer(
         .truncation_reason
         .as_ref()
         .is_some_and(|t| t.kind == Truncation::Budget);
-    if let Some(args) = &pg.text_args
-        && (!budget || resumable)
-    {
-        let paged = pageable(&env);
-        fit_text(&mut env, args, paged);
+    if let Some(args) = &pg.text_args {
+        if !budget || resumable {
+            let paged = pageable(&env);
+            fit_text(&mut env, (args, pg.form), paged);
+        } else {
+            // A budget stop that a repeat might not reach again has no
+            // cursor: its page is fitted and names what to narrow.
+            fit_without_cursor(&mut env, (args, pg.form), c.mode);
+        }
     }
     if pageable(&env)
         && let Some(i) = env.results.len().checked_sub(1)
@@ -1420,15 +1454,63 @@ fn as_page(env: &SearchCodeResponse, n: usize) -> SearchCodeResponse {
     e
 }
 
-/// Drop trailing rows until the text rendering of the page for `args`
-/// (with its cursor) fits [`crate::tools::MAX_TEXT_BYTES`] whole, keeping
+/// The truncation hint of an answer without a cursor that one page does
+/// not hold ([`crate::page`]).
+pub const PAGE_HINT: &str = "response size cap: lower k or lines_per_file, or use mode=files, \
+     or narrow the scope";
+
+/// [`PAGE_HINT`] of a `repo_counts` answer.
+pub const PAGE_COUNTS_HINT: &str = "response size cap: narrow the repository or ref scope";
+
+/// Drop trailing rows of an answer that gets no cursor until it fits one
+/// page for what the call `asked` ([`crate::page`]), keeping at least one
+/// row. The cut is `cap` and its hint names what to narrow; a budget stop
+/// stays the first cut, as [`render`] has it. An answer that fits is left
+/// alone.
+fn fit_without_cursor(env: &mut SearchCodeResponse, asked: crate::page::Asked<'_>, mode: Mode) {
+    let len = env.results.len();
+    let cut = |n: usize| {
+        let mut e = env.clone();
+        if n < len {
+            e.results.truncate(n);
+            e.complete = false;
+            e.exact_topk = false;
+            let was = e.truncation_reason.take();
+            let has = |c| {
+                was.as_ref()
+                    .is_some_and(|t| t.kind == c || t.also.contains(&c))
+            };
+            let (kind, hint) = if has(Truncation::Budget) {
+                (Truncation::Budget, BUDGET_CAP_HINT)
+            } else if mode == Mode::RepoCounts {
+                (Truncation::Cap, PAGE_COUNTS_HINT)
+            } else {
+                (Truncation::Cap, PAGE_HINT)
+            };
+            e.truncation_reason = Some(
+                TruncationReason::new(kind, hint)
+                    .and(Truncation::KLimit, has(Truncation::KLimit))
+                    .and(Truncation::Cap, true)
+                    .and(Truncation::RepoCap, has(Truncation::RepoCap)),
+            );
+        }
+        e
+    };
+    let (n, _) = crate::tools::rows_that_fit(len, |n| crate::page::fits(NAME, asked, &cut(n)));
+    if n < len {
+        *env = cut(n);
+    }
+}
+
+/// Drop trailing rows until the page for what the call `asked` (with its
+/// cursor) fits one page whole ([`crate::page`]), keeping
 /// at least one row (progress), as the navigation tools do. A page that
 /// fits is left alone; `paged`: it carries a cursor already. Naming a
 /// further cut never costs a row: `also` gives way first, except `cap`,
 /// which a budget page's cursor rests on.
-fn fit_text(env: &mut SearchCodeResponse, args: &Value, paged: bool) {
+fn fit_text(env: &mut SearchCodeResponse, asked: crate::page::Asked<'_>, paged: bool) {
     let fitted = |mut e: SearchCodeResponse| -> Option<SearchCodeResponse> {
-        while !serde_json::to_value(&e).is_ok_and(|v| crate::tools::text_fits(NAME, args, &v)) {
+        while !crate::page::fits(NAME, asked, &e) {
             let also = &mut e.truncation_reason.as_mut()?.also;
             also.remove(also.iter().rposition(|c| *c != Truncation::Cap)?);
         }
@@ -2359,15 +2441,15 @@ mod fit_tests {
     fn a_page_that_fits_but_for_the_names_keeps_its_rows() {
         use Truncation::{Budget, Cap, KLimit, RepoCap};
         let args = serde_json::json!({"mode": "files"});
+        // The text alone, so that the size is the text's.
+        let asked = (&args, crate::tools::AnswerForm::Text);
         let base: &[(Truncation, &[Truncation])] = &[
             (KLimit, &[RepoCap]),
             (Cap, &[RepoCap]),
             (Budget, &[Cap]),
             (Budget, &[Cap, RepoCap]),
         ];
-        let text = |e: &SearchCodeResponse| {
-            crate::tools::text_fits(NAME, &args, &serde_json::to_value(e).unwrap())
-        };
+        let text = |e: &SearchCodeResponse| crate::page::fits(NAME, asked, e);
         for &(kind, also) in base {
             // The most rows that fit, then a longer first path.
             let of = |rows, pad| {
@@ -2383,7 +2465,7 @@ mod fit_tests {
             for pad in 0..120 {
                 let mut e = of(rows, pad);
                 let all = text(&as_page(&e, rows));
-                fit_text(&mut e, &args, true);
+                fit_text(&mut e, asked, true);
                 let t = e.truncation_reason.clone().unwrap();
                 assert_eq!(
                     t.kind,
@@ -2419,6 +2501,8 @@ mod fit_tests {
     fn a_further_cut_never_costs_a_fitted_page_a_row() {
         use Truncation::{Budget, Cap, KLimit, RepoCap};
         let args = serde_json::json!({"mode": "files"});
+        // The text alone, so that the size is the text's.
+        let asked = (&args, crate::tools::AnswerForm::Text);
         let base: &[(Truncation, &[Truncation], &[Truncation])] = &[
             (KLimit, &[], &[RepoCap]),
             (Cap, &[], &[RepoCap]),
@@ -2429,8 +2513,8 @@ mod fit_tests {
             let (mut dropped, mut named) = (0, 0);
             for pad in (0..100).step_by(4) {
                 let (mut a, mut b) = (page(kind, was, pad), page(kind, now, pad));
-                fit_text(&mut a, &args, true);
-                fit_text(&mut b, &args, true);
+                fit_text(&mut a, asked, true);
+                fit_text(&mut b, asked, true);
                 assert!(a.results.len() < 700, "the page is not cut");
                 assert!(b.results.len() >= a.results.len(), "{kind:?} {pad}");
                 let t = b.truncation_reason.unwrap();

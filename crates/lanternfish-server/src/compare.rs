@@ -470,17 +470,19 @@ pub fn compare_revisions(
     a: &CompareArgs,
     cancel: &CancelToken,
 ) -> Result<Envelope<CompareOut>, ToolError> {
-    compare_revisions_paged(core, p, a, cancel, None)
+    compare_revisions_paged(core, p, a, cancel, None, None)
 }
 
 /// [`compare_revisions`]; with `text_args` (an agent transport's arguments)
-/// a page also ends where its text does.
+/// a page also ends where its text does, and with `fit` (what an agent's
+/// call asked) where one page is full ([`crate::page`]).
 pub(crate) fn compare_revisions_paged(
     core: &Core,
     p: &Principal,
     a: &CompareArgs,
     cancel: &CancelToken,
     text_args: Option<&serde_json::Value>,
+    fit: Option<crate::page::Asked<'_>>,
 ) -> Result<Envelope<CompareOut>, ToolError> {
     // Syntax first, before any lease: the same answer for every principal.
     let digest = checked_digest(a)?;
@@ -499,9 +501,22 @@ pub(crate) fn compare_revisions_paged(
     };
     let head = ctx.resolve_revision(&repo, &a.head)?;
     let repo_name = ctx.repo_name(&repo).to_string();
+    // A fitted page is under the text cap too.
+    let text_args = text_args.or(fit.map(|(args, _)| args));
     let fits = text_args.map(|args| {
         move |env: &Envelope<CompareOut>| {
-            serde_json::to_value(env).is_ok_and(|v| crate::tools::text_fits(TOOL, args, &v))
+            let text =
+                || serde_json::to_value(env).is_ok_and(|v| crate::tools::text_fits(TOOL, args, &v));
+            match fit {
+                // A page keeps one row whatever its size: that row "fits"
+                // while its text is whole, so `page` says that a text is
+                // cut only of one that is.
+                Some(asked) => {
+                    crate::page::fits(TOOL, asked, env)
+                        || (env.results.changes.len() <= 1 && text())
+                }
+                None => text(),
+            }
         }
     });
     page(

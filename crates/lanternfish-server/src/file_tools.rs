@@ -28,10 +28,15 @@ use crate::canon;
 use crate::core::{Core, Ctx, RepoHandle};
 use crate::error::{ErrorCode, ToolError};
 use crate::meta::{Envelope, SkipScope, Skipped, Truncation, TruncationReason};
+use crate::page::Asked;
 use crate::principal::Principal;
 use crate::search_code::{Format, MAX_K, cut_path, long_paths_skip};
 use crate::trees::{ItemKind, TreeItem};
 use crate::visibility::RefHandle;
+
+const READ_FILE: &str = "read_file";
+const GLOB: &str = "glob";
+const LIST_REFS: &str = "list_refs";
 
 /// Most lines in one `read_file` window.
 pub const MAX_READ_LINES: u64 = 500;
@@ -148,6 +153,18 @@ pub fn read_file(
     p: &Principal,
     a: &ReadFileArgs,
 ) -> Result<Envelope<FileWindow>, ToolError> {
+    read_file_fitted(core, p, a, None)
+}
+
+/// [`read_file`]; with `page` (what an agent's call asked) the window ends
+/// where one page is full ([`crate::page`]), and `next_offset` is the
+/// first line it does not hold.
+pub(crate) fn read_file_fitted(
+    core: &Core,
+    p: &Principal,
+    a: &ReadFileArgs,
+    page: Option<Asked<'_>>,
+) -> Result<Envelope<FileWindow>, ToolError> {
     let path = canon::path(&a.path)?;
     let offset = a.offset.unwrap_or(1);
     let limit = a.limit.unwrap_or(MAX_READ_LINES);
@@ -186,10 +203,10 @@ pub fn read_file(
     }
     let b = ctx.budgets();
     let mut used = 0usize;
-    let mut cut_lines = 0;
     let mut lines = Vec::new();
+    // Per line: cut at the line byte budget, and shown not as its bytes.
+    let mut marks: Vec<(bool, bool)> = Vec::new();
     let mut capped = false;
-    let mut text_lossy = false;
     let end = (offset - 1 + limit).min(total);
     for n in offset..=end {
         if n == 0 || n > total {
@@ -202,36 +219,49 @@ pub fn read_file(
             capped = true;
             break;
         }
-        cut_lines += u64::from(was);
-        text_lossy |= lanternfish_core::is_lossy(raw, &text);
+        marks.push((was, lanternfish_core::is_lossy(raw, &text)));
         lines.push((n, text));
     }
-    let shown_end = offset - 1 + lines.len() as u64;
-    let next_offset = (shown_end < total).then_some(shown_end + 1);
-    let w = FileWindow {
-        repo: repo.to_string(),
-        ref_name: rname.to_string(),
-        path: path.to_string(),
-        indexed_commit: ctx.indexed_commit(&rf).to_string(),
-        size: content.len() as u64,
-        total_lines: total,
-        offset,
-        lines,
-        next_offset,
-        cut_lines,
-        text_lossy,
+    // The window of the first `n` lines; `capped`: the size ended it.
+    let window = |n: usize, capped: bool| {
+        let shown_end = offset - 1 + n as u64;
+        let w = FileWindow {
+            repo: repo.to_string(),
+            ref_name: rname.to_string(),
+            path: path.to_string(),
+            indexed_commit: ctx.indexed_commit(&rf).to_string(),
+            size: content.len() as u64,
+            total_lines: total,
+            offset,
+            lines: lines[..n].to_vec(),
+            next_offset: (shown_end < total).then_some(shown_end + 1),
+            cut_lines: marks[..n].iter().filter(|m| m.0).count() as u64,
+            text_lossy: marks[..n].iter().any(|m| m.1),
+        };
+        Envelope::of(
+            &ctx,
+            !capped,
+            if capped {
+                cut_reason("response size cap: continue at next_offset, or lower limit")
+            } else {
+                None
+            },
+            Vec::new(),
+            w,
+        )
     };
-    Ok(Envelope::of(
-        &ctx,
-        !capped,
-        if capped {
-            cut_reason("response size cap: continue at next_offset, or lower limit")
-        } else {
-            None
-        },
-        Vec::new(),
-        w,
-    ))
+    let mut n = lines.len();
+    if let Some(asked) = page {
+        // Lines are left to the next window until the page holds the rest
+        // (at least one, so every window moves on).
+        let (shown, _) = crate::tools::rows_that_fit(n, |m| {
+            crate::page::fits(READ_FILE, asked, &window(m, capped || m < n))
+        });
+        if shown < n {
+            (n, capped) = (shown, true);
+        }
+    }
+    Ok(window(n, capped))
 }
 
 fn cut(s: &str, max: usize) -> (String, bool) {
@@ -341,10 +371,17 @@ pub struct TreePaging {
     /// The `cursor` argument: the previous page's `results.cursor`.
     pub cursor: Option<String>,
     /// The call's arguments when its text rendering is read (an agent
-    /// transport): a page that carries a cursor then also fits
-    /// [`crate::tools::MAX_TEXT_BYTES`] whole, so the next page starts
-    /// after the last entry the text showed.
+    /// transport): a page then also fits one page of the client whole
+    /// ([`crate::page`]), so the next page starts after the last entry the
+    /// text showed.
     pub text_args: Option<serde_json::Value>,
+    /// The form of the answer the call asked for: the page fits it
+    /// ([`crate::page`]).
+    pub form: crate::tools::AnswerForm,
+    /// The page is fitted and no cursor is offered (a live evaluation
+    /// arm's agents): the listing is as [`list_tree`]'s, cut where the
+    /// page is full, with [`TREE_CAP_HINT`].
+    pub no_cursor: bool,
 }
 
 /// The truncation hint of a capped listing without a cursor (unchanged
@@ -426,6 +463,8 @@ pub fn list_tree_paged(
         return Err(invalid_arg(format!("depth must be 1..={MAX_TREE_DEPTH}")));
     }
     let digest = tree_digest(a, dir, depth);
+    // Where the cursor is offered.
+    let cursors = paging.is_some_and(|pg| !pg.no_cursor);
     let (ctx, resume) = match paging.and_then(|pg| pg.cursor.as_deref()) {
         // Unknown, garbage, foreign, evicted and expired cursors are one
         // `snapshot_expired` (lease.rs); another call's live cursor is
@@ -482,11 +521,7 @@ pub fn list_tree_paged(
     let b = ctx.budgets();
     // A page that may carry a cursor keeps its bytes free and always
     // holds one entry (progress), as the nav and search cursors do.
-    let reserve = if paging.is_some() {
-        TREE_CURSOR_RESERVE
-    } else {
-        0
-    };
+    let reserve = if cursors { TREE_CURSOR_RESERVE } else { 0 };
     let mut used = 0usize;
     let mut entries = Vec::new();
     // The whole path of each entry, for the cursor.
@@ -511,7 +546,7 @@ pub fn list_tree_paged(
         }
         let row = TreeRow::of(i);
         used += row_bytes(&row);
-        let over = used + reserve > b.response_bytes && !(paging.is_some() && entries.is_empty());
+        let over = used + reserve > b.response_bytes && !(cursors && entries.is_empty());
         if entries.len() >= MAX_LIST_ENTRIES || over {
             capped = true;
             break;
@@ -562,24 +597,37 @@ pub fn list_tree_paged(
     let Some(pg) = paging else {
         return Ok(envelope(out, capped, TREE_CAP_HINT));
     };
-    // On an agent transport a page also fits the text cap whole: trailing
-    // entries are dropped (`cap`) until the text, with the cursor's bytes,
-    // fits, so the next page starts after the last entry the agent read.
+    let page_hint = if cursors {
+        TREE_CURSOR_HINT
+    } else {
+        TREE_CAP_HINT
+    };
+    // On an agent transport a page also fits one page whole
+    // ([`crate::page`]): trailing entries are dropped (`cap`) until the
+    // answer, with the cursor's bytes, fits, so the next page starts after
+    // the last entry the agent read.
     if let Some(args) = &pg.text_args {
-        loop {
-            let n = out.entries.len();
-            out.cursor = (capped && n > 0).then(cursor_placeholder);
-            let env = envelope(out.clone(), capped, TREE_CURSOR_HINT);
-            let v = serde_json::to_value(&env).map_err(|_| ToolError::internal())?;
-            if n <= 1 || crate::tools::text_fits(LIST_TREE, args, &v) {
-                break;
-            }
-            out.entries.truncate(n - (n / 8).max(1));
+        // The most entries that fit, at least one.
+        let (shown, _) = crate::tools::rows_that_fit(out.entries.len(), |n| {
+            let mut page = out.clone();
+            page.entries.truncate(n);
+            let capped = capped || n < out.entries.len();
+            page.cursor = (cursors && capped && n > 0).then(cursor_placeholder);
+            crate::page::fits(
+                LIST_TREE,
+                (args, pg.form),
+                &envelope(page, capped, page_hint),
+            )
+        });
+        if shown < out.entries.len() {
+            out.entries.truncate(shown);
             capped = true;
         }
-        out.cursor = None;
     }
-    if capped && let Some(last) = out.entries.len().checked_sub(1) {
+    if cursors
+        && capped
+        && let Some(last) = out.entries.len().checked_sub(1)
+    {
         let r = TreeResume {
             commit,
             after: whole[last].to_string(),
@@ -660,6 +708,27 @@ pub fn glob(
     p: &Principal,
     a: &GlobArgs,
     cancel: &CancelToken,
+) -> Result<Envelope<Vec<GlobRow>>, ToolError> {
+    glob_fitted(core, p, a, cancel, None)
+}
+
+/// The truncation hint of a `glob` answer that one page does not hold
+/// ([`crate::page`]).
+pub const GLOB_PAGE_HINT: &str = "response size cap: narrow the pattern or scope.repos, or lower k";
+
+/// [`GLOB_PAGE_HINT`] of an answer that `k` cut too: no other `k` shows
+/// more.
+pub const GLOB_PAGE_K_HINT: &str = "response size cap: narrow the pattern or scope.repos";
+
+/// [`glob`]; with `page` (what an agent's call asked) trailing rows are
+/// left out until the answer fits one page ([`crate::page`]), as the
+/// response size cap leaves them out.
+pub(crate) fn glob_fitted(
+    core: &Core,
+    p: &Principal,
+    a: &GlobArgs,
+    cancel: &CancelToken,
+    page: Option<Asked<'_>>,
 ) -> Result<Envelope<Vec<GlobRow>>, ToolError> {
     let repos = a.scope.as_ref().and_then(|s| s.repos.as_deref());
     crate::search_code::check_lists(repos, a.refs.as_deref())?;
@@ -810,20 +879,45 @@ pub fn glob(
                 .and(Truncation::Budget, cut.is_some())
         });
     }
-    for r in rows.iter().filter(|r| r.path_cut) {
-        let at = SkipScope {
-            repo: Some(r.repo.clone()),
-            ref_name: Some(r.ref_name.clone()),
-        };
-        skipped.push(long_paths_skip(at, 1));
-        short = true;
-    }
-    let complete = truncation.is_none() && !short;
-    let absent = rows.is_empty();
-    let mut env = Envelope::of(&ctx, complete, truncation, skipped, rows);
-    env.absence(absent);
-    env.query_note = query_note;
-    Ok(env)
+    // The answer of the first `n` rows.
+    let answer = |n: usize| {
+        let mut truncation = truncation.clone();
+        if n < rows.len() {
+            let hint = if k_cut {
+                GLOB_PAGE_K_HINT
+            } else {
+                GLOB_PAGE_HINT
+            };
+            truncation = cut_reason(hint).map(|t| {
+                t.and(Truncation::KLimit, k_cut)
+                    .and(Truncation::Budget, cut.is_some())
+            });
+        }
+        let (mut skipped, mut short) = (skipped.clone(), short);
+        for r in rows[..n].iter().filter(|r| r.path_cut) {
+            let at = SkipScope {
+                repo: Some(r.repo.clone()),
+                ref_name: Some(r.ref_name.clone()),
+            };
+            skipped.push(long_paths_skip(at, 1));
+            short = true;
+        }
+        let complete = truncation.is_none() && !short;
+        let mut env = Envelope::of(&ctx, complete, truncation, skipped, rows[..n].to_vec());
+        env.absence(n == 0);
+        env.query_note = query_note;
+        env
+    };
+    // Every row is of a ref in the call's scope, so a page of fewer rows
+    // is over nothing the whole answer is not.
+    let n = match page {
+        Some(asked) => {
+            crate::tools::rows_that_fit(rows.len(), |n| crate::page::fits(GLOB, asked, &answer(n)))
+                .0
+        }
+        None => rows.len(),
+    };
+    Ok(answer(n))
 }
 
 // ------------------------------------------------------------- list_refs
@@ -898,6 +992,19 @@ pub fn list_refs(
     p: &Principal,
     a: &ListRefsArgs,
     cancel: &CancelToken,
+) -> Result<Envelope<RefsOut>, ToolError> {
+    list_refs_fitted(core, p, a, cancel, None)
+}
+
+/// [`list_refs`]; with `page` (what an agent's call asked) trailing refs
+/// are left out until the answer fits one page ([`crate::page`]), as the
+/// entry cap leaves them out.
+pub(crate) fn list_refs_fitted(
+    core: &Core,
+    p: &Principal,
+    a: &ListRefsArgs,
+    cancel: &CancelToken,
+    page: Option<Asked<'_>>,
 ) -> Result<Envelope<RefsOut>, ToolError> {
     let glob = a.glob.as_deref().map(canon::ref_glob).transpose()?;
     let commit = a
@@ -998,23 +1105,42 @@ pub fn list_refs(
     // absence ("no branch holds this commit", "no tag"); an unnameable
     // ref may be the one, so the `refs_unnameable` entry makes it short.
     let filtered = commit.is_some() || a.kind.is_some() || glob.is_some();
-    let absent = filtered && rows.is_empty();
-    let out = RefsOut {
-        repo: ctx.repo_name(&repo).to_string(),
-        contains_commit: commit,
-        refs: rows,
+    // The answer of the first `n` refs; `capped`: more passed the filters.
+    let answer = |n: usize, capped: bool| {
+        let out = RefsOut {
+            repo: ctx.repo_name(&repo).to_string(),
+            contains_commit: commit.clone(),
+            refs: rows[..n].to_vec(),
+        };
+        let mut env = Envelope::of(
+            &ctx,
+            !capped && open == 0,
+            if capped {
+                cut_reason("entry cap: pass kind or glob")
+            } else {
+                None
+            },
+            pending.clone(),
+            out,
+        );
+        env.absence(filtered && n == 0);
+        env
     };
-    let mut env = Envelope::of(
-        &ctx,
-        !capped && open == 0,
-        if capped {
-            cut_reason("entry cap: pass kind or glob")
-        } else {
-            None
-        },
-        pending,
-        out,
-    );
-    env.absence(absent);
-    Ok(env)
+    let mut n = rows.len();
+    if let Some(asked) = page {
+        // Measured with every row's ref noted: a page of fewer refs
+        // discloses no more than that, so it fits too.
+        let (shown, _) = crate::tools::rows_that_fit(n, |m| {
+            crate::page::fits(LIST_REFS, asked, &answer(m, capped || m < n))
+        });
+        if shown < n {
+            (n, capped) = (shown, true);
+            // D37: the answer is over the refs it lists, and no others.
+            ctx.forget_scope(ctx.repo_name(&repo));
+            for h in &refs[..n] {
+                ctx.note_ref(h);
+            }
+        }
+    }
+    Ok(answer(n, capped))
 }

@@ -5976,6 +5976,14 @@ fn a_reader_of_the_text_gets_every_line_once() {
     ] {
         let args = json!({"repo": "fixtures/small", "path": "l", "response_format": format});
         let texts = texts(&core, tool, &args, |t| {
+            if tool == "read_file" && format == "detailed" {
+                // A window that fits one page (`page::PAGE_BYTES`) is the
+                // whole JSON, and names the next line there.
+                let v: Value = serde_json::from_str(t).unwrap();
+                return v["results"]["next_offset"]
+                    .as_u64()
+                    .map(|n| ("offset", json!(n)));
+            }
             if tool == "read_file" {
                 return word_after(t, "next_offset: ")
                     .map(|n| ("offset", json!(n.parse::<u64>().unwrap())));

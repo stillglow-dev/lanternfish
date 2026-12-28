@@ -687,6 +687,19 @@ pub fn where_else(
     where_else_metered(core, p, a, cancel, &mut Meter::default())
 }
 
+/// [`where_else`]; with `page` (what an agent's call asked) trailing rows
+/// are left out until the answer fits one page ([`crate::page`]), as the
+/// response size cap leaves them out.
+pub(crate) fn where_else_fitted(
+    core: &Core,
+    p: &Principal,
+    a: &WhereArgs,
+    cancel: CancelToken,
+    page: Option<crate::page::Asked<'_>>,
+) -> Result<Envelope<WhereOut>, ToolError> {
+    where_else_paged(core, p, a, cancel, &mut Meter::default(), page)
+}
+
 /// [`where_else`], adding what it read to `m`.
 pub(crate) fn where_else_metered(
     core: &Core,
@@ -694,6 +707,17 @@ pub(crate) fn where_else_metered(
     a: &WhereArgs,
     cancel: CancelToken,
     m: &mut Meter,
+) -> Result<Envelope<WhereOut>, ToolError> {
+    where_else_paged(core, p, a, cancel, m, None)
+}
+
+fn where_else_paged(
+    core: &Core,
+    p: &Principal,
+    a: &WhereArgs,
+    cancel: CancelToken,
+    m: &mut Meter,
+    page: Option<crate::page::Asked<'_>>,
 ) -> Result<Envelope<WhereOut>, ToolError> {
     let c = check(a)?;
     let ctx = core.begin(p, a.snapshot.as_deref())?;
@@ -771,7 +795,7 @@ pub(crate) fn where_else_metered(
                                 NearTarget::Content(b) => Some(b),
                                 NearTarget::NotVisible => {
                                     return Ok(envelope(
-                                        &ctx, c.mode, None, true, None, skipped, rows, note,
+                                        &ctx, c.mode, None, true, None, skipped, rows, note, page,
                                     ));
                                 }
                                 NearTarget::Cut => {
@@ -784,6 +808,7 @@ pub(crate) fn where_else_metered(
                                         skipped,
                                         rows,
                                         note,
+                                        page,
                                     ));
                                 }
                             }
@@ -896,7 +921,7 @@ pub(crate) fn where_else_metered(
     }
     let truncation = budget_cut.then_some(Truncation::Budget);
     let mut env = envelope(
-        &ctx, c.mode, echo_blob, complete, truncation, skipped, rows, note,
+        &ctx, c.mode, echo_blob, complete, truncation, skipped, rows, note, page,
     );
     env.skipped_hint = skipped_hint;
     Ok(env)
@@ -982,9 +1007,10 @@ fn envelope(
     blob: Option<String>,
     mut complete: bool,
     mut truncation: Option<Truncation>,
-    mut skipped: Vec<Skipped>,
+    skipped: Vec<Skipped>,
     mut rows: Rows,
     query_note: Option<&'static str>,
+    page: Option<crate::page::Asked<'_>>,
 ) -> Envelope<WhereOut> {
     rows.keep();
     let occurrence_count = rows.count;
@@ -996,7 +1022,9 @@ fn envelope(
     }
     let b = ctx.budgets();
     let mut used = crate::meta::note_bytes(query_note);
-    let mut keep = rows.len();
+    // The rows `k` left.
+    let all = rows.len();
+    let mut keep = all;
     for (n, r) in rows.iter_mut().enumerate() {
         // Only now: until here the whole path is part of a row's key.
         (r.path, r.path_cut) = cut_path(&r.path);
@@ -1006,53 +1034,70 @@ fn envelope(
             break;
         }
     }
-    let cap_cut = keep < rows.len();
-    if cap_cut {
-        rows.truncate(keep);
-        complete = false;
-        if matches!(truncation, None | Some(Truncation::KLimit)) {
-            truncation = Some(Truncation::Cap);
+    rows.truncate(keep);
+    // The answer of the first `n` rows; `occurrence_count` is of the rows
+    // found, whatever the page holds.
+    let answer = |n: usize| {
+        let (mut complete, mut truncation, mut skipped) = (complete, truncation, skipped.clone());
+        let cap_cut = n < all;
+        if cap_cut {
+            complete = false;
+            if matches!(truncation, None | Some(Truncation::KLimit)) {
+                truncation = Some(Truncation::Cap);
+            }
         }
-    }
-    for r in rows.iter().filter(|r| r.path_cut) {
-        let at = SkipScope {
-            repo: Some(r.repo.clone()),
-            ref_name: Some(r.ref_name.clone()),
-        };
-        skipped.push(long_paths_skip(at, 1));
-        complete = false;
-    }
-    let hint = truncation.map(|t| match t {
-        Truncation::KLimit => "more occurrences: raise k, or narrow scope or refs",
-        Truncation::Budget => "see skipped[] for what was not checked; narrow scope or refs",
-        // With both cuts a lower `k` shows no more. A frozen arm keeps its
-        // hint, as it keeps naming one cut.
-        Truncation::Cap if k_cut && ctx.names_every_cut() => {
-            "response size cap: narrow scope or refs"
+        for r in rows[..n].iter().filter(|r| r.path_cut) {
+            let at = SkipScope {
+                repo: Some(r.repo.clone()),
+                ref_name: Some(r.ref_name.clone()),
+            };
+            skipped.push(long_paths_skip(at, 1));
+            complete = false;
         }
-        Truncation::Cap => "response size cap: lower k, or narrow scope or refs",
-        Truncation::RepoCap => "per-repo limit",
-    });
-    let mut env = Envelope::of(
-        ctx,
-        complete,
-        truncation.map(|kind| {
-            TruncationReason::new(kind, hint.unwrap_or_default())
-                .and(Truncation::KLimit, k_cut)
-                .and(Truncation::Cap, cap_cut)
-        }),
-        skipped,
-        WhereOut {
-            mode,
-            blob,
-            occurrence_count,
-            occurrences: rows,
-        },
-    );
-    // R121: no occurrence anywhere in scope is an absence answer.
-    env.absence(occurrence_count == 0);
-    env.query_note = query_note;
-    env
+        let hint = truncation.map(|t| match t {
+            Truncation::KLimit => "more occurrences: raise k, or narrow scope or refs",
+            Truncation::Budget => "see skipped[] for what was not checked; narrow scope or refs",
+            // With both cuts a lower `k` shows no more. A frozen arm keeps its
+            // hint, as it keeps naming one cut.
+            Truncation::Cap if k_cut && ctx.names_every_cut() => {
+                "response size cap: narrow scope or refs"
+            }
+            Truncation::Cap => "response size cap: lower k, or narrow scope or refs",
+            Truncation::RepoCap => "per-repo limit",
+        });
+        let mut env = Envelope::of(
+            ctx,
+            complete,
+            truncation.map(|kind| {
+                TruncationReason::new(kind, hint.unwrap_or_default())
+                    .and(Truncation::KLimit, k_cut)
+                    .and(Truncation::Cap, cap_cut)
+            }),
+            skipped,
+            WhereOut {
+                mode,
+                blob: blob.clone(),
+                occurrence_count,
+                occurrences: rows[..n].to_vec(),
+            },
+        );
+        // R121: no occurrence anywhere in scope is an absence answer.
+        env.absence(occurrence_count == 0);
+        env.query_note = query_note;
+        env
+    };
+    // Every row is of a ref in the call's scope, so a page of fewer rows
+    // is over nothing the whole answer is not.
+    let n = match page {
+        Some(asked) => {
+            crate::tools::rows_that_fit(rows.len(), |n| {
+                crate::page::fits("where_else", asked, &answer(n))
+            })
+            .0
+        }
+        None => rows.len(),
+    };
+    answer(n)
 }
 
 #[cfg(test)]

@@ -246,30 +246,39 @@ fn api_rows(v: &Value) -> BTreeSet<Row> {
     out
 }
 
+/// The rows of the search, and its answer. With `k: null`, the rows of
+/// every page and the last page: one page holds what fits the agent's
+/// client (`page::PAGE_BYTES`).
 fn search_rows(core: &Core, who: &str, query: &str, k: Value) -> (BTreeSet<Row>, Value) {
-    let args = json!({"query": query, "syntax": "zoekt", "refs": ["refs/**"], "k": k});
-    let o = tools::call(
-        core,
-        &Principal::user(who),
-        "search_code",
-        &args,
-        CancelToken::new(),
-    )
-    .unwrap();
-    let v = o.structured;
+    let every_page = k.is_null();
+    let mut args = json!({"query": query, "syntax": "zoekt", "refs": ["refs/**"], "k": k});
     let mut out = BTreeSet::new();
-    for r in v["results"].as_array().unwrap() {
-        for l in r["lines"].as_array().unwrap() {
-            out.insert((
-                r["repo"].as_str().unwrap().to_string(),
-                r["ref"].as_str().unwrap().to_string(),
-                r["path"].as_str().unwrap().to_string(),
-                l[0].as_u64().unwrap(),
-                l[1].as_str().unwrap().to_string(),
-            ));
+    loop {
+        let o = tools::call(
+            core,
+            &Principal::user(who),
+            "search_code",
+            &args,
+            CancelToken::new(),
+        )
+        .unwrap();
+        let v = o.structured;
+        for r in v["results"].as_array().unwrap() {
+            for l in r["lines"].as_array().unwrap() {
+                out.insert((
+                    r["repo"].as_str().unwrap().to_string(),
+                    r["ref"].as_str().unwrap().to_string(),
+                    r["path"].as_str().unwrap().to_string(),
+                    l[0].as_u64().unwrap(),
+                    l[1].as_str().unwrap().to_string(),
+                ));
+            }
+        }
+        match v["cursor"].as_str().filter(|_| every_page) {
+            Some(c) => args["cursor"] = json!(c),
+            None => return (out, v),
         }
     }
-    (out, v)
 }
 
 fn api(core: &Core, who: &str, body: &Value) -> (ApiReply, Value) {
