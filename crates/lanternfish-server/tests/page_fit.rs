@@ -736,8 +736,10 @@ fn a_frozen_arm_answers_as_before() {
     );
 }
 
-/// Recorded on the commit before this lane (83afb3f).
-const FROZEN_DIGEST: &str = "c2601f55c0b1407c7296fa7b1bed377d1759db79df1ce17ea4fc23a9eff5352a";
+/// Recorded on the commit before the text of an answer said more than it had
+/// (38e11c5, by these calls over this fixture run there): a frozen arm's JSON
+/// and text are what they were then.
+const FROZEN_DIGEST: &str = "012a3fe4517e24d730b5c4886ef5fb0ed94558e373f668c2a88602e0ce9a3fed";
 
 /// One row larger than a page is returned alone and whole: the known
 /// limit ([`WHOLE_ROW_BYTES`] of `search_code`, 64 KiB).

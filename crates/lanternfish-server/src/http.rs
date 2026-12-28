@@ -22,8 +22,8 @@
 //! - **`Lanternfish-Answer: text`** on a `/mcp` request asks for the text of
 //!   an answer alone: [`mcp_result_in_form`] then leaves `structuredContent`
 //!   out of a successful answer whose text says all of it
-//!   ([`tools::text_alone`]). Any other value, every error and
-//!   `/v1/tools` are unchanged.
+//!   ([`tools::text_alone`]). Any other value, every error, every answer
+//!   of a frozen arm ([`AnswerForm::on`]) and `/v1/tools` are unchanged.
 //! - Both transports call [`tools::call`] on a blocking thread; dropping
 //!   the request (client disconnect) or an MCP cancel sets the
 //!   [`CancelToken`].
@@ -1058,6 +1058,9 @@ impl ServerHandler for McpHandler {
             let values = parts.headers.get_all(tools::ANSWER_HEADER);
             AnswerForm::of_header(values.iter().map(HeaderValue::as_bytes))
         });
+        // A frozen arm keeps both forms: its text is the one it was frozen
+        // with.
+        let form = form.on(self.core.toolset().arm());
         // An unknown tool is a protocol error (JSON-RPC -32602), not a tool
         // result. The name is the caller's own string, and the set is
         // fixed for the server's life, so the answer depends on the request

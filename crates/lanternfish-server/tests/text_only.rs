@@ -1339,3 +1339,178 @@ fn the_samples_have_every_key_of_a_real_answer() {
         }
     }
 }
+
+// --------------------------------------------------------- the frozen arms
+
+/// What the text has said since it may be sent alone: `(what, the tool or
+/// "" for every tool, the words)`. A frozen arm's text has none of them.
+const ADDITIONS: &[(&str, &str, &str)] = &[
+    ("a cut path, on a row", "", " [path cut]"),
+    (
+        "a cut path, under matching lines",
+        "search_code",
+        "… path cut",
+    ),
+    ("the commit of a listing", "list_tree", " (commit "),
+    (
+        "the size and commit of a file",
+        "read_file",
+        " bytes, commit ",
+    ),
+    ("the kind of a row", "glob", " [symlink]"),
+    ("the kind of an entry", "list_tree", " [symlink]"),
+    ("not searchable, no reason", "glob", " [not searchable]"),
+    ("the repository of a listing", "list_refs", "note: repo "),
+    ("a ref that is not indexed", "list_refs", " (not indexed)"),
+    ("the hint of a note", "list_repos", " (hint-of-the-note)"),
+    ("the count of occurrences", "where_else", " occurrences, "),
+    (
+        "a change of mode",
+        "compare_revisions",
+        " [mode 100644 -> 120000]",
+    ),
+    (
+        "the mode of an added file",
+        "compare_revisions",
+        " [mode 100755]",
+    ),
+    ("how far a walk came", "", " walked_until "),
+    (
+        "the age of the permissions",
+        "",
+        "permissions were last confirmed",
+    ),
+    ("the order", "", "note: order rank"),
+];
+
+fn frozen_arms() -> Vec<Arm> {
+    let frozen: Vec<Arm> = ARMS
+        .into_iter()
+        .filter(|a| a.frozen_copy().is_some())
+        .collect();
+    assert_eq!(frozen.len(), 8);
+    frozen
+}
+
+/// The text of each sample as the renderer of the commit before the
+/// additions gave it (38e11c5: its `text_of` over these samples, written
+/// out as JSON, in a unit test added there for the purpose), by a digest
+/// over `(tool, arguments, text)` in the order of [`samples`].
+const SAMPLES_AS_THEY_WERE: &str =
+    "147ccebae4faf438545b0cb3fdda5ae2ac9fa3e8407b25c0f5751d8119e052db";
+
+/// Each frozen arm, over answers that hold what brings out every one of
+/// the additions (the default arm's text of the same answers says each):
+/// its text says none of them, and is the text of the commit before them.
+#[test]
+fn a_frozen_arm_says_none_of_what_the_text_has_said_since() {
+    let mut brought_out = BTreeSet::new();
+    let mut all = blake3::Hasher::new();
+    for (tool, args, answer) in samples() {
+        let live = tools::output_of(tool, &args, answer.clone()).text;
+        let applies = |of: &str| of.is_empty() || of == tool;
+        for (what, of, words) in ADDITIONS {
+            if applies(of) && live.contains(words) {
+                brought_out.insert(*what);
+            }
+        }
+        let mut texts = BTreeSet::new();
+        for arm in frozen_arms() {
+            let out = tools::output_on(arm, tool, &args, answer.clone());
+            for (what, of, words) in ADDITIONS {
+                assert!(
+                    !(applies(of) && out.text.contains(words)),
+                    "{arm} {tool}: the text says {what} ({words:?}):\n{}",
+                    out.text
+                );
+            }
+            texts.insert(out.text);
+        }
+        assert_eq!(texts.len(), 1, "{tool}: the frozen arms differ");
+        let text = texts.pop_first().unwrap();
+        for part in [
+            tool.as_bytes(),
+            args.to_string().as_bytes(),
+            text.as_bytes(),
+        ] {
+            all.update(&(part.len() as u64).to_le_bytes());
+            all.update(part);
+        }
+        // A live evaluation arm is no frozen copy: it says what the
+        // default arm says.
+        let search = tools::output_on(Arm::Search, tool, &args, answer.clone());
+        for (_, of, words) in ADDITIONS {
+            if applies(of) {
+                assert_eq!(search.text.contains(words), live.contains(words), "{tool}");
+            }
+        }
+    }
+    let all_of_them: BTreeSet<&str> = ADDITIONS.iter().map(|a| a.0).collect();
+    assert_eq!(brought_out, all_of_them, "the samples bring out each");
+    assert_eq!(
+        all.finalize().to_hex().as_str(),
+        SAMPLES_AS_THEY_WERE,
+        "a frozen arm's text of the samples is not the one it had"
+    );
+}
+
+/// A frozen arm's text lacks what the rule of the header rests on, so the
+/// header takes nothing off its answers: they are sent in both forms, byte
+/// for byte as without it. A live evaluation arm keeps the rule.
+#[test]
+fn the_header_takes_nothing_off_a_frozen_arms_answer() {
+    use tools::AnswerForm;
+    let f = fx();
+    for arm in ARMS {
+        let asked = AnswerForm::Text.on(arm);
+        let kept = if arm.frozen_copy().is_some() {
+            AnswerForm::Both
+        } else {
+            AnswerForm::Text
+        };
+        assert_eq!(asked, kept, "{arm}");
+        assert_eq!(AnswerForm::Both.on(arm), AnswerForm::Both, "{arm}");
+    }
+    let serve = |arm: Arm| {
+        let core = f.repo.core_with(&f.tip, Toolset::new(arm, None).unwrap());
+        web::serve(core, web::tokens(), None, |_| {})
+    };
+    let calls = [
+        (
+            "search_code",
+            json!({"query": "Needle", "scope": {"path": "?"}}),
+        ),
+        ("glob", json!({"pattern": "?"})),
+        ("list_tree", json!({"repo": REPO})),
+        ("read_file", json!({"repo": REPO, "path": "f"})),
+        ("list_refs", json!({"repo": REPO})),
+    ];
+    // The control: on the default arm, and on a live evaluation arm, each
+    // of these answers is sent as its text alone.
+    for srv in [&f.default, &serve(Arm::Search)] {
+        for (tool, args) in &calls {
+            let r = mcp(srv, TEXT, tool, args);
+            assert_eq!(r["isError"], false, "{tool}: {r}");
+            assert!(!has_structured(&r), "{tool}: the header changes nothing");
+        }
+    }
+    let frozen = serve(Arm::Search1);
+    for (tool, args) in &calls {
+        let mut args = args.clone();
+        let first = mcp(&frozen, Header::None, tool, &args);
+        assert_eq!(first["isError"], false, "{tool}: {first}");
+        args["snapshot"] = first["structuredContent"]["snapshot"].clone();
+        let plain = mcp_body(&frozen, Header::None, tool, &args);
+        let with = mcp_body(&frozen, TEXT, tool, &args);
+        assert_eq!(without_cursors(&with), without_cursors(&plain), "{tool}");
+        let r = mcp(&frozen, TEXT, tool, &args);
+        assert!(has_structured(&r), "{tool}: the JSON is gone");
+        // The text that would have gone alone does not say what the JSON
+        // says: the commit of the listing, of the file.
+        let commit = format!("commit {}", f.tip);
+        assert!(!text(&r).contains(&commit), "{tool}: {}", text(&r));
+    }
+    // The control of that: the default arm's text says it.
+    let r = mcp(&f.default, TEXT, "list_tree", &json!({"repo": REPO}));
+    assert!(text(&r).contains(&format!("(commit {})", f.tip)));
+}
