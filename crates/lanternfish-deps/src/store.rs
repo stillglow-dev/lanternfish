@@ -39,8 +39,8 @@ CREATE TABLE repo(
 );
 -- The repos that have the clone URL of another one, by its canonical form: the
 -- same number for the same URL. A row resolved by URL (`res_via` = git-url)
--- names one of them and stands for all. Additive: without the table each repo
--- stands for itself.
+-- names one of them and stands for all. Every graph of this schema has the
+-- table: one without it is not read.
 CREATE TABLE repo_same_url(repo_id TEXT PRIMARY KEY, url INTEGER NOT NULL);
 CREATE INDEX repo_same_url_url ON repo_same_url(url, repo_id);
 CREATE TABLE snapshot(
@@ -122,7 +122,7 @@ CREATE INDEX published_basis_dep ON published_basis(dependency_id);
 -- NuGet (agent-tools §5.2): a project's own DevelopmentDependency (1 true,
 -- 0 absent or false, NULL not a literal), and the verdict a reference row
 -- gets when every publisher of its target the caller can see has dev = 0.
--- Additive: a graph without them reads every such row as stored.
+-- Every graph of this schema has both tables: one without them is not read.
 CREATE TABLE nuget_dev_dependency(
   module_id INTEGER PRIMARY KEY REFERENCES module(id),
   dev INTEGER
