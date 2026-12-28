@@ -23,6 +23,12 @@ pub const MAX_LINE: usize = 16 << 20;
 /// Retries of a 429, as searches do.
 const MAX_RETRIES: u32 = 3;
 
+/// With the value `text`, asks the server for an answer's text without its
+/// `structuredContent`, where the text says everything. The server's tools
+/// declare no `outputSchema`, so MCP allows a result without it, and
+/// tools/list is relayed as it is.
+const ANSWER_HEADER: &str = "lanternfish-answer";
+
 /// JSON-RPC error codes the bridge makes itself.
 pub mod code {
     /// Not JSON.
@@ -153,6 +159,8 @@ struct Bridge<'a> {
     source: Source,
     protocol: Option<String>,
     session: Option<String>,
+    /// Send [`ANSWER_HEADER`] with every message (`--text-only`).
+    text_only: bool,
     esc: &'a Escaper,
     /// Stdout went away: stop quietly.
     gone: bool,
@@ -253,6 +261,9 @@ impl Bridge<'_> {
             }
             if let Some(s) = &self.session {
                 h.push(("mcp-session-id", s.clone()));
+            }
+            if self.text_only {
+                h.push((ANSWER_HEADER, "text".to_string()));
             }
             let r = match self.t.request("POST", &self.url, &h, Some(raw)) {
                 Ok(r) => r,
@@ -444,6 +455,7 @@ pub fn run(argv: Vec<String>, sys: &mut dyn Sys, esc: &Escaper) -> i32 {
         t,
         url: format!("{server}/mcp"),
         server,
+        text_only: cli.text_only || cfg.text_only == Some(true),
         cfg,
         token_file: cli.token_file,
         token,

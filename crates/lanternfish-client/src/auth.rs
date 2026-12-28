@@ -50,6 +50,9 @@ pub struct Config {
     /// The pinned certificate's chain was verified at setup and is
     /// verified on every connection too.
     pub pin_chain: Option<bool>,
+    /// `lfrg mcp` asks the server for the text of an answer alone, as its
+    /// flag `--text-only` does.
+    pub text_only: Option<bool>,
 }
 
 impl Config {
