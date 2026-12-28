@@ -992,7 +992,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         round of looks (a minute) the wait goes on if the script did anything
         in it. The rounds have an end for a script that goes round in a loop."""
         import time
-        before = None
+        before = self.progress(p)
         for _ in range(rounds):
             for _ in range(looks):
                 ended = p.poll() is not None  # looked at first: it may reach the point and end
@@ -1385,6 +1385,19 @@ trap '[[ "$BASH_COMMAND" != "$SIG_BEFORE" || "$*" != *"$SIG_ARG"* || -e "$FAKE/s
                                                     r".*brew install lf-ci/local/lfrg.*processes.*tlimit\.py 900 "):
             self.interrupted({"FAKE_HANG": "install"}, drive)
 
+    def test_a_script_that_does_nothing_is_given_up_after_one_round(self):
+        import subprocess
+        p = subprocess.Popen([sys.executable, "-I", "-c", "import time\nprint('x', flush=True)\ntime.sleep(300)", str(self.d)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(p.communicate)
+        self.addCleanup(p.kill)
+        p.stdout.read(2)  # it has started, and sleeps
+        looked, poll = [], p.poll
+        p.poll = lambda: looked.append(1) or poll()
+        with self.assertRaisesRegex(AssertionError, "never reached the point"):
+            self.await_file("never", p, looks=3)
+        self.assertEqual(len(looked), 3)  # the looks of one round
+
     def test_a_point_reached_as_the_script_ends_counts(self):
         class Ends:  # runs at the first look, has reached the point and ended at the second
             returncode, stdout, stderr = None, io.BytesIO(), io.BytesIO()
@@ -1395,6 +1408,8 @@ trap '[[ "$BASH_COMMAND" != "$SIG_BEFORE" || "$*" != *"$SIG_ARG"* || -e "$FAKE/s
                 looks.append(1)
                 return p.returncode
         looks = []
+        Ends.stdout.close()  # the wait looks at what the script has said
+        Ends.stderr.close()
         self.await_file("sent", Ends())
         self.assertEqual(len(looks), 2)
 
