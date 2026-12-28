@@ -798,3 +798,218 @@ pub fn bind(doc: &ScipDocument, content: &[u8]) -> Result<Bound, BindError> {
         relationships,
     })
 }
+
+// ------------------------------------------------------------ stored form
+
+/// Why stored bytes are not a bound document of the blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredError(pub &'static str);
+
+/// The version byte of the stored form.
+const STORED_VERSION: u8 = 1;
+
+fn put(b: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        b.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    b.push(v as u8);
+}
+
+fn put_str(b: &mut Vec<u8>, s: &str) {
+    put(b, s.len() as u64);
+    b.extend_from_slice(s.as_bytes());
+}
+
+/// A reader of the stored form: every length is checked against what is
+/// left before anything is allocated.
+struct Stored<'a> {
+    b: &'a [u8],
+}
+
+impl<'a> Stored<'a> {
+    fn var(&mut self) -> Result<u64, StoredError> {
+        let mut w = Wire::new(self.b);
+        let v = w.varint().map_err(|_| StoredError("bad number"))?;
+        self.b = &self.b[w.at..];
+        Ok(v)
+    }
+
+    fn u32(&mut self) -> Result<u32, StoredError> {
+        u32::try_from(self.var()?).map_err(|_| StoredError("number out of range"))
+    }
+
+    /// A count of items of at least `min` bytes each.
+    fn count(&mut self, min: usize) -> Result<usize, StoredError> {
+        let n = self.var()?;
+        if n > (self.b.len() / min) as u64 {
+            return Err(StoredError("count past the end"));
+        }
+        Ok(n as usize)
+    }
+
+    fn string(&mut self) -> Result<String, StoredError> {
+        let n = self.var()?;
+        if n == 0 || n > ScipLimits::default().symbol_bytes as u64 {
+            return Err(StoredError("symbol length"));
+        }
+        let n = n as usize;
+        if n > self.b.len() {
+            return Err(StoredError("symbol past the end"));
+        }
+        let (head, rest) = self.b.split_at(n);
+        self.b = rest;
+        std::str::from_utf8(head)
+            .map(str::to_string)
+            .map_err(|_| StoredError("symbol is not UTF-8"))
+    }
+}
+
+impl Bound {
+    /// Whether this is a document of a blob of `content_len` bytes, as
+    /// [`bind`] makes one: the tables sorted with nothing twice, every
+    /// index and range inside.
+    pub fn validate(&self, content_len: u64) -> Result<(), StoredError> {
+        let max = ScipLimits::default().symbol_bytes;
+        let named = |s: &str| !s.is_empty() && s.len() <= max;
+        if !self.symbols.iter().all(|s| named(s)) {
+            return Err(StoredError("symbol length"));
+        }
+        if !self.symbols.windows(2).all(|w| w[0] < w[1]) {
+            return Err(StoredError("symbols out of order"));
+        }
+        if !self.occurrences.windows(2).all(|w| w[0] < w[1]) {
+            return Err(StoredError("occurrences out of order"));
+        }
+        for o in &self.occurrences {
+            if o.symbol as usize >= self.symbols.len() {
+                return Err(StoredError("symbol index"));
+            }
+            if u64::from(o.start) + u64::from(o.len) > content_len {
+                return Err(StoredError("range outside the content"));
+            }
+        }
+        if !self
+            .relationships
+            .windows(2)
+            .all(|w| w[0].symbol < w[1].symbol)
+        {
+            return Err(StoredError("relationships out of order"));
+        }
+        let ok = self.relationships.iter().all(|s| {
+            named(&s.symbol)
+                && !s.relationships.is_empty()
+                && s.relationships.iter().all(|r| named(&r.symbol))
+        });
+        if !ok {
+            return Err(StoredError("relationship"));
+        }
+        Ok(())
+    }
+
+    /// The stored bytes. A document that [`Bound::validate`] rejects is
+    /// stored as it is and refused when read.
+    pub fn encode(&self) -> Vec<u8> {
+        self.encode_unchecked()
+    }
+
+    /// The stored bytes of any value, valid or not (tests of the reader).
+    #[doc(hidden)]
+    pub fn encode_unchecked(&self) -> Vec<u8> {
+        let mut b = vec![STORED_VERSION];
+        put(&mut b, self.symbols.len() as u64);
+        for s in &self.symbols {
+            put_str(&mut b, s);
+        }
+        put(&mut b, self.occurrences.len() as u64);
+        for o in &self.occurrences {
+            put(&mut b, u64::from(o.start));
+            put(&mut b, u64::from(o.len));
+            put(&mut b, u64::from(o.symbol));
+            put(&mut b, u64::from(o.roles));
+        }
+        put(&mut b, self.relationships.len() as u64);
+        for s in &self.relationships {
+            put_str(&mut b, &s.symbol);
+            put(&mut b, s.relationships.len() as u64);
+            for r in &s.relationships {
+                put_str(&mut b, &r.symbol);
+                b.push(
+                    u8::from(r.is_reference)
+                        | u8::from(r.is_implementation) << 1
+                        | u8::from(r.is_type_definition) << 2
+                        | u8::from(r.is_definition) << 3,
+                );
+            }
+        }
+        let crc = crate::crc::crc32(&b);
+        b.extend_from_slice(&crc.to_le_bytes());
+        b
+    }
+
+    /// Decode and validate `bytes` as the document of a blob of
+    /// `content_len` bytes. The checksum catches damage; the rules are
+    /// checked on the values, since a writer can seal anything.
+    pub fn decode(bytes: &[u8], content_len: u64) -> Result<Bound, StoredError> {
+        if bytes.len() < 5 {
+            return Err(StoredError("short"));
+        }
+        let (body, crc) = bytes.split_at(bytes.len() - 4);
+        if crate::crc::crc32(body) != u32::from_le_bytes([crc[0], crc[1], crc[2], crc[3]]) {
+            return Err(StoredError("crc mismatch"));
+        }
+        if body[0] != STORED_VERSION {
+            return Err(StoredError("unknown version"));
+        }
+        let mut r = Stored { b: &body[1..] };
+        let mut symbols = Vec::new();
+        for _ in 0..r.count(2)? {
+            symbols.push(r.string()?);
+        }
+        let mut occurrences = Vec::new();
+        for _ in 0..r.count(4)? {
+            occurrences.push(BoundOccurrence {
+                start: r.u32()?,
+                len: r.u32()?,
+                symbol: r.u32()?,
+                roles: r.u32()?,
+            });
+        }
+        let mut relationships = Vec::new();
+        for _ in 0..r.count(4)? {
+            let symbol = r.string()?;
+            let mut rels = Vec::new();
+            for _ in 0..r.count(3)? {
+                let symbol = r.string()?;
+                let Some((&flags, rest)) = r.b.split_first() else {
+                    return Err(StoredError("short"));
+                };
+                r.b = rest;
+                if flags & !0xF != 0 {
+                    return Err(StoredError("unknown relationship bits"));
+                }
+                rels.push(ScipRelationship {
+                    symbol,
+                    is_reference: flags & 1 != 0,
+                    is_implementation: flags & 2 != 0,
+                    is_type_definition: flags & 4 != 0,
+                    is_definition: flags & 8 != 0,
+                });
+            }
+            relationships.push(ScipSymbol {
+                symbol,
+                relationships: rels,
+            });
+        }
+        if !r.b.is_empty() {
+            return Err(StoredError("bytes after the end"));
+        }
+        let b = Bound {
+            symbols,
+            occurrences,
+            relationships,
+        };
+        b.validate(content_len)?;
+        Ok(b)
+    }
+}
