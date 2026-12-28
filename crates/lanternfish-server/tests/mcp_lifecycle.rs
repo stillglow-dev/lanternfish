@@ -69,6 +69,11 @@ impl Drop for Server {
 /// The binary on the fixtures index: alice sees every fixture ref; bob
 /// sees neither `fixtures/alpha-fork` nor alpha's `feature-x`.
 fn spawn() -> Server {
+    spawn_with(&[])
+}
+
+/// [`spawn`], with more `serve` arguments (`--arm lean`, `--nav`).
+fn spawn_with(more: &[&str]) -> Server {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let fx = dir.path().join("fixtures");
     let m: Manifest = fixtures::build(&fx).unwrap();
@@ -99,6 +104,7 @@ fn spawn() -> Server {
         .arg("--visibility")
         .arg(&vis)
         .args(["--allowed-origin", "http://localhost:3000"])
+        .args(more)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -1431,4 +1437,105 @@ fn the_mcp_transcript_is_unchanged() {
     }
 
     golden::check_golden("mcp_transcript.txt", &out);
+}
+
+/// The lean arm over `/mcp` (`--arm lean`, without and with `--nav`), in
+/// `tests/golden/mcp_transcript_lean.txt` and `mcp_transcript_lean_nav.txt`:
+/// `initialize`, `tools/list`, a call of a tool the arm lists and calls of
+/// tools it does not, on both lifecycles. The tools and the instructions
+/// are elided as in [`the_mcp_transcript_is_unchanged`] and compared here
+/// with the arm's own goldens (`lean_arm.rs`). The fixtures index has no
+/// nav files, so with `--nav` the finders are listed and answer at the
+/// search tier.
+#[test]
+fn the_lean_mcp_transcript_is_unchanged() {
+    for (more, suffix) in [
+        (&["--arm", "lean"][..], "lean"),
+        (&["--arm", "lean", "--nav"][..], "lean_nav"),
+    ] {
+        let srv = spawn_with(more);
+        let addr = srv.addr.as_str();
+        let mut out = String::new();
+        let mut sent = |label: &str, m: Modern| {
+            let body = m.msg.to_string();
+            out.push_str(&transcript_entry(
+                label,
+                &m.send_as(addr, addr, body.as_bytes()),
+            ));
+        };
+        sent(
+            "initialize 2025-06-18",
+            legacy(
+                Some(ALICE),
+                1,
+                "initialize",
+                json!({"protocolVersion": V2025, "capabilities": {},
+                       "clientInfo": {"name": "transcript", "version": "1"}}),
+            ),
+        );
+        sent(
+            "2026-07-28 server/discover",
+            modern(Some(ALICE), 2, "server/discover", json!({})),
+        );
+        for (tool, args) in [
+            ("list_refs", json!({"repo": "fixtures/alpha"})),
+            ("lf_nav_definitions", json!({"symbol": "healthHandler"})),
+            ("explain_query", json!({"query": "healthHandler"})),
+            ("list_tree", json!({"repo": "fixtures/alpha"})),
+            (
+                "lf_nav_outline",
+                json!({"repo": "fixtures/alpha", "path": "src/main.go"}),
+            ),
+        ] {
+            let call = tool_call(tool, args);
+            sent(
+                &format!("2026-07-28 tools/call {tool}"),
+                modern(Some(ALICE), 4, "tools/call", call.clone()),
+            );
+            sent(
+                &format!("legacy tools/call {tool}"),
+                legacy(Some(ALICE), 4, "tools/call", call),
+            );
+        }
+        sent(
+            "2026-07-28 tools/list",
+            modern(Some(ALICE), 3, "tools/list", json!({})),
+        );
+        sent(
+            "legacy tools/list",
+            legacy(Some(ALICE), 3, "tools/list", json!({})),
+        );
+        let out = out
+            .replace(
+                "<instructions.txt>",
+                &format!("<instructions_{suffix}.txt>"),
+            )
+            .replace("<tools_list.json>", &format!("<tools_list_{suffix}.json>"));
+        golden::check_golden(&format!("mcp_transcript_{suffix}.txt"), &out);
+
+        // What the transcript elides is the arm's own goldens.
+        let l = ok_json(
+            &modern(Some(ALICE), 2, "tools/list", json!({})).send(addr),
+            2,
+        );
+        golden::check_golden(
+            &format!("tools_list_{suffix}.json"),
+            &golden::tools_text(&l["result"]["tools"]),
+        );
+        let init = ok_json(
+            &legacy(
+                Some(ALICE),
+                3,
+                "initialize",
+                json!({"protocolVersion": V2025, "capabilities": {},
+                       "clientInfo": {"name": "lifecycle-test", "version": "1"}}),
+            )
+            .send(addr),
+            3,
+        );
+        golden::check_golden(
+            &format!("instructions_{suffix}.txt"),
+            init["result"]["instructions"].as_str().unwrap(),
+        );
+    }
 }

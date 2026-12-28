@@ -1,0 +1,400 @@
+{
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Search code"
+      },
+      "description": "Search file contents across repos and refs: the tool to start with, to find code by text or regex. Returns matching lines grouped by (repo, ref, path), with complete and skipped[].\nExample: {\"query\": \"func \\\\w+Handler\", \"regex\": true, \"scope\": {\"path\": \"**/*.go\"}}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "case_sensitive": {
+            "type": "boolean"
+          },
+          "context": {
+            "default": 0,
+            "description": "lines of context around each shown matching line (matches mode)",
+            "maximum": 5,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cursor": {
+            "description": "cursor of the previous answer, with the same arguments, for the next page",
+            "type": "string"
+          },
+          "k": {
+            "default": 50,
+            "description": "files to return; null = exhaustive",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lines_per_file": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "default": "matches",
+            "enum": [
+              "matches",
+              "files",
+              "repo_counts"
+            ],
+            "type": "string"
+          },
+          "on_incomplete": {
+            "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "order": {
+            "description": "canonical: (repo, ref, path) byte order; rank: best matches first; absent: the server's default",
+            "enum": [
+              "canonical",
+              "rank"
+            ],
+            "type": "string"
+          },
+          "per_repo_limit": {
+            "description": "at most this many files per repo; repos with more are listed in skipped[] as repo_cap",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "description": "a literal (default), a regex with regex:true, or a query string with syntax:\"zoekt\"",
+            "type": "string"
+          },
+          "refs": {
+            "description": "refs per repo: exact (\"main\", \"refs/tags/v1\") or globs (\"refs/heads/*\", \"!refs/tags/*-rc*\"); default: each repo's default branch",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "regex": {
+            "type": "boolean"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "concise text lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "scope": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "description": "path glob: * within a segment, ** any depth, ?, [..], {a,b}",
+                "type": "string"
+              },
+              "repos": {
+                "description": "repo ids, e.g. host/owner/name",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "snapshot": {
+            "description": "token from an earlier response: pins the index state",
+            "type": "string"
+          },
+          "spans": {
+            "default": false,
+            "type": "boolean"
+          },
+          "syntax": {
+            "default": "pattern",
+            "description": "zoekt: query is a query string (repo:, file:, lang:, case:, or, -term); a regex that starts with ( must be quoted inside it",
+            "enum": [
+              "pattern",
+              "zoekt"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search_code",
+      "title": "Search code"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Read file"
+      },
+      "description": "Read a window of a file at a ref's pinned commit, at most 500 lines from offset (1-based): use it to read code a search found. Continue at next_offset.\nExample: {\"repo\": \"host/acme/api\", \"path\": \"src/main.go\", \"offset\": 120}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 500,
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 1,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "on_incomplete": {
+            "description": "what to do with an incomplete answer, as on search_code",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "concise text lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "token from an earlier response: pins the index state",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "read_file",
+      "title": "Read file"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Find paths"
+      },
+      "description": "Find file paths matching a glob over visible refs, including files content search skips (binary, too large, symlinks): use it to find files by name.\nExample: {\"pattern\": \"**/*.proto\"}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "k": {
+            "default": 100,
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "on_incomplete": {
+            "description": "what to do with an incomplete answer, as on search_code",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "pattern": {
+            "type": "string"
+          },
+          "refs": {
+            "description": "refs per repo, as search_code",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "concise text lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "scope": {
+            "additionalProperties": false,
+            "properties": {
+              "repos": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "snapshot": {
+            "description": "token from an earlier response: pins the index state",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      },
+      "name": "glob",
+      "title": "Find paths"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "List refs"
+      },
+      "description": "List a repo's branches and tags with their pinned commits, optionally only those containing a commit: use it to learn which refs a repo has.\nExample: {\"repo\": \"host/acme/api\", \"kind\": \"tag\"}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "contains_commit": {
+            "description": "full commit id",
+            "type": "string"
+          },
+          "glob": {
+            "description": "ref glob over full names, e.g. refs/heads/release/*",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "branch",
+              "tag"
+            ],
+            "type": "string"
+          },
+          "on_incomplete": {
+            "description": "what to do with an incomplete answer, as on search_code",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "concise text lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "token from an earlier response: pins the index state",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "type": "object"
+      },
+      "name": "list_refs",
+      "title": "List refs"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "List repositories"
+      },
+      "description": "List the repositories you can read, each with its default branch and state: use it to learn repo ids. Page with after = the previous next_after.\nExample: {\"match\": \"api\"}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "description": "the previous next_after",
+            "type": "string"
+          },
+          "host": {
+            "description": "the id's first segment, exactly",
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "match": {
+            "description": "literal substring of the id, ASCII case-insensitive",
+            "type": "string"
+          },
+          "on_incomplete": {
+            "description": "what to do with an incomplete answer, as on search_code",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "prefix": {
+            "description": "literal id prefix, case-sensitive",
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "concise text lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "token from an earlier response: pins the index state",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "list_repos",
+      "title": "List repositories"
+    }
+  ]
+}

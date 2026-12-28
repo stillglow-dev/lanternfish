@@ -401,9 +401,9 @@ fn request_schema<'a>(doc: &'a Value, tool: &str) -> &'a Value {
 #[test]
 fn every_surface_documents_exactly_its_tools_list() {
     let all = all_toolsets();
-    // 13 arms; nav on the five live ones that take it (the eight frozen
-    // arms refuse it).
-    assert_eq!(all.len(), 13 + 5);
+    // 14 arms; nav on the six live ones that take it, `lean` among them
+    // (the eight frozen arms refuse it).
+    assert_eq!(all.len(), 14 + 6);
     for (what, t) in all {
         let doc = describe(&t);
         let mcp = NotReadyMcp::new(Arc::new(t.clone()));
