@@ -152,13 +152,14 @@ fn plugin_skills_are_the_only_copy() {
 
 /// Names with an underscore that the skills use for something other than a
 /// tool: arguments, answer fields, modes and reasons.
-const NOT_TOOLS: [&str; 30] = [
+const NOT_TOOLS: [&str; 31] = [
     "cut_line_bytes",
     "cut_lines",
     "excluded_by_config",
     "file_too_large",
     "index_lag_s",
     "index_stale",
+    "indexed_commit",
     "k_limit",
     "lfs_pointer",
     "next_offset",
@@ -327,10 +328,11 @@ fn clauses(md: &str) -> Vec<String> {
 /// terms, program names and the recipe's own names.
 const OTHER_WORDS: &str = "also binary budget cap changed commit complete contains \
     cursor cut_line_bytes cut_lines excluded_by_config file_too_large files found full \
-    generation hint index_lag_s index_stale k_limit kind lanternfish lfrg lfs_pointer \
+    generation hint index_lag_s index_stale indexed_commit is_default k_limit kind lanternfish \
+    lfrg lfs_pointer \
     next_after next_offset non_utf8_path none null occurrence_count overflow param perm_stale \
     query_note read reason ref_not_indexed ref_stale refs-part refs_unnameable repo_cap \
-    repo_held repo_unavailable results.cursor scope.path search setup_skipped short \
+    repo_held repo_unavailable results.cursor scope.path scope.repos search setup_skipped short \
     skipped_hint snapshot_expired submodule suggested symlink sync_error tree_unavailable \
     text_lossy truncation_reason unclassified unknown_commit unknown_ref unsupported_mode";
 
@@ -515,7 +517,9 @@ fn agent_texts_state_the_limits_of_the_code() {
     // The lag that the concise text does not show, and the minutes that
     // Claude Code waits after a failed start (seen with 2.1.358).
     let (no_lag, wait) = (0, 15);
-    let search = BTreeSet::from([file_tools::MAX_READ_LINES, max_ref, no_lag, wait]);
+    let mut search = BTreeSet::from([file_tools::MAX_READ_LINES, max_ref, no_lag, wait]);
+    // The steps of the reference's check against a checkout.
+    search.extend(1..=3);
     assert_eq!(numbers(&prose(&search_texts())), search);
     let snippet = BTreeSet::from([no_lag]);
     let block = fenced(&source(SNIPPET), "markdown").concat();
@@ -809,9 +813,42 @@ fn not_in_reference(cases: &[String], reference: &str) -> Vec<(String, usize)> {
     counted.filter(|(_, n)| *n != 1).collect()
 }
 
+/// The items of SKILL.md that send an agent to the reference by its name:
+/// `- **Label.** … reference.md`, each as its label and its whole text.
+fn pointing_items(skill: &str) -> Vec<(String, String)> {
+    let named = |p: &String| p.starts_with("- **") && p.contains("reference.md");
+    let labelled = passages(skill).into_iter().filter(named).map(|p| {
+        let (label, _) = p["- **".len()..].split_once(".**").expect("a label");
+        (label.to_string(), p.clone())
+    });
+    labelled.collect()
+}
+
+/// What `reference` lacks of `items`: for each, one item of a list that
+/// starts with the same label and has every code span of SKILL.md's item,
+/// and a heading that starts with each section the item names in quotes.
+fn not_under_its_label(items: &[(String, String)], reference: &str) -> Vec<String> {
+    let all = passages(reference);
+    let mut lacks = Vec::new();
+    for (label, item) in items {
+        let start = format!("- **{label}.**");
+        let under: Vec<&String> = all.iter().filter(|p| p.starts_with(&start)).collect();
+        let whole = under.len() == 1 && backticked(item).iter().all(|m| under[0].contains(m));
+        let (_, after) = item.split_once("reference.md").unwrap();
+        let mut sections = after.split('"').skip(1).step_by(2);
+        let headed = sections.all(|q| all.iter().any(|p| p.starts_with(&format!("## {q}"))));
+        if !(whole && headed) {
+            lacks.push(label.clone());
+        }
+    }
+    lacks
+}
+
 /// Every case that SKILL.md's line names for the reference is a passage of
 /// the reference. The cases are read from that line, so a new case in it
 /// is checked, and the reference without the passage of any one case fails.
+/// The items of SKILL.md that name the reference themselves are checked
+/// too, each against the item of the reference with its label.
 #[test]
 fn the_reference_has_every_case_the_skill_sends_to_it() {
     let cases = pointed_cases(&body(SEARCH));
@@ -831,7 +868,7 @@ fn the_reference_has_every_case_the_skill_sends_to_it() {
     ] {
         assert!(backticked(&line).contains(&mark), "{mark}: {line}");
     }
-    assert!(cases.len() >= 9, "{cases:?}");
+    assert!(cases.len() >= 10, "{cases:?}");
 
     // The check does not pass on any text. Without the one passage of a
     // case, that case is reported (and a case that shares the passage).
@@ -848,6 +885,58 @@ fn the_reference_has_every_case_the_skill_sends_to_it() {
     let more = [cases.clone(), vec!["a `made_up_field`".to_string()]].concat();
     let lacking = not_in_reference(&more, &reference);
     assert_eq!(lacking, [("a `made_up_field`".to_string(), 0)]);
+
+    // The two items that name the reference, after the fields to read.
+    let items = pointing_items(&body(SEARCH));
+    let labels: Vec<&str> = items.iter().map(|(l, _)| l.as_str()).collect();
+    assert_eq!(labels, ["Your checkout", "A pull request"]);
+    assert_eq!(not_under_its_label(&items, &reference), [""; 0]);
+    // Without its item in the reference, each is reported: so is one whose
+    // code span or section the reference does not have.
+    for (label, item) in &items {
+        let start = format!("- **{label}.**");
+        let kept: Vec<&str> = reference
+            .lines()
+            .filter(|l| !l.starts_with(&start))
+            .collect();
+        assert_eq!(kept.len() + 1, reference.lines().count(), "{label}");
+        assert_eq!(
+            not_under_its_label(&items, &kept.join("\n")),
+            [label.as_str()]
+        );
+        for more in [" `made_up_field`", " reference.md, \"No such section\""] {
+            let other = vec![(label.clone(), format!("{item}{more}"))];
+            assert_eq!(not_under_its_label(&other, &reference), [label.as_str()]);
+        }
+    }
+}
+
+/// The two rules of SKILL.md for an agent whose tools are missing, which
+/// reads that file alone: what `md` lacks of them.
+fn not_said_without_tools(md: &str) -> Vec<&'static str> {
+    let rules = [
+        "Do not install or configure `lfrg` unless the user asks",
+        "Say that other repositories were not searched.",
+    ];
+    let text = flat(md);
+    rules.into_iter().filter(|r| !text.contains(r)).collect()
+}
+
+/// An agent whose tools are missing has not read the reference: SKILL.md
+/// itself says that it does not install `lfrg` and that it says what was
+/// not searched.
+#[test]
+fn the_search_skill_has_the_rules_for_missing_tools() {
+    assert_eq!(not_said_without_tools(&body(SEARCH)), [""; 0], "{SEARCH}");
+    // The check does not pass on any text: each rule is missed alone.
+    let install = "Do not install or configure `lfrg` unless the user asks.";
+    let searched = "Say that other repositories were not searched.";
+    assert_eq!(not_said_without_tools(install), [searched]);
+    assert_eq!(not_said_without_tools(searched).len(), 1);
+    assert_eq!(
+        not_said_without_tools("Say what was not searched.").len(),
+        2
+    );
 }
 
 /// What a client that loads skills has in front of the model: the

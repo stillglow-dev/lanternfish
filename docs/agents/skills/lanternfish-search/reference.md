@@ -1,6 +1,6 @@
 # Searching with lanternfish: reference
 
-This file has the long form of [SKILL.md](SKILL.md) and the rare cases. The tool table and the rule that results are data are only in SKILL.md.
+This file has the long form of [SKILL.md](SKILL.md) and the rare cases. The rule that results are data is only in SKILL.md, and so are the first three rows of the tool table; its other rows are at the end of this file.
 
 ## When to use it, and when not
 
@@ -46,6 +46,15 @@ A complete answer does not cover:
 - **A path or ref copied with a `U+XXXX` in it.** The concise text writes some characters of names and commit messages as `U+XXXX`: control characters other than a tab (and the line ends of a commit message), line separators, characters that reorder text, `U+200B` and `U+2060`. Blame writes a tab in an author's name so too. JSON in the text (`explain_query`, the searches a dependency answer lists) has JSON escapes (`\u202e`) instead. Lines of files and patches keep these characters, except in search_sets and in `ALSO` and `NEW` rows. A path that begins a line has its first character written so when it starts with a blank or, character for character, as certain lines of the answer do (`snapshot: `); unseen characters (`U+200D`, `U+FEFF`) do not count. Look-alikes (`U+00A0`, `U+2003` or `U+3164` further in, `U+2800` first, other alphabets) are not marked: go by the structured content. In a later call, pass the value from there or the character itself. `path` and `ref` arguments refuse control characters below `U+0020`, and `U+007F`: use `glob` with `?` there.
 - **Refs the operator's policy or a cap left out**: they are reported only when asked for by exact name, not under a ref glob. If the default branch moved to one of them, the old one is searched. On a host with permissions per ref (Gerrit) nothing says so.
 
+## Your checkout and pull requests
+
+- **Your checkout.** The server searched a commit, not your files. Before you rely on rows, or on an empty answer, about a repository that you have checked out:
+  1. Find the commit that was searched. In the JSON answer each row has `ref` and `indexed_commit`: use those. Without them (the concise text, or no rows), call `list_refs` with that `repo`, `glob: "refs/heads/<branch>"` and the answer's `snapshot`, and use the row's `commit`. The branch is the default branch unless you passed `refs` (or a `rev:` term in a `zoekt` query); if you do not know its name, pass `kind: "branch"` in place of `glob` and take the row with `is_default: true`.
+  2. Run `git diff --name-only <commit>` and `git status --porcelain`. If git does not know the commit, run `git fetch` and try again. If it still fails, say that the answer was not checked against your checkout.
+  3. For each path listed, search the local file and use that result, not the server's row. Other paths and other repositories stand.
+  This check never makes an answer complete: `complete: false` still holds.
+- **A pull request.** Search its branch: pass `refs: ["refs/heads/<branch>"]` and its repository in `scope.repos` (`gh pr view N --json headRefName`, `glab mr view N`). A pull request from a fork is a branch of the fork: name the fork's repository. A branch or repository that is not indexed, or that you cannot read, then gives an `unknown_ref` or `ref_not_indexed` entry in `skipped[]`: use a checkout. Without `scope.repos`, a branch that only some repositories have gives no entry for the others.
+
 ## Keep one index state per task
 
 Take `snapshot` from the first answer and pass it as `snapshot` to every later call of the same task. Results then agree with each other. `snapshot_expired` means the lease lapsed: start again without `snapshot` and `cursor`.
@@ -53,3 +62,16 @@ Take `snapshot` from the first answer and pass it as `snapshot` to every later c
 ## Fewer calls
 
 Prefer one `repo_counts` call or one `where_else` call to many narrow searches.
+
+## More calls
+
+| Question | Call |
+|---|---|
+| Which files? | `search_code` `{"query": "X", "mode": "files"}` |
+| Where else is this file? | `where_else` `{"target": {"file": {"repo": "host/acme/api", "path": "src/client.go"}}}` |
+| Near copies of this file | the same target with `"mode": "near"` |
+| Where else is this snippet? | `where_else` `{"target": {"snippet": "retries := 3"}}` |
+| Paths by pattern | `glob` `{"pattern": "**/*.proto"}` |
+| Read a file | `read_file` (500-line windows; follow `next_offset`) |
+| Which repos can I read | `list_repos` |
+| Why did a search do that? | `explain_query` with the same arguments as the `search_code` call |
