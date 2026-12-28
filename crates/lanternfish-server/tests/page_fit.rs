@@ -17,10 +17,10 @@ use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
 use lanternfish_server::page::PAGE_BYTES;
 use lanternfish_server::principal::Principal;
-use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
+use lanternfish_server::snapshot::{self, IndexSnapshot, SpikeSnapshot, StaticSource};
 use lanternfish_server::tools::{self, AnswerForm, ToolOutput};
 use lanternfish_server::toolset::{Arm, Toolset};
-use lanternfish_server::visibility::RefSetVisibility;
+use lanternfish_server::visibility::{RefSetVisibility, Visibility, VisibleView};
 use raw_repo::{PLAIN, Repo};
 use serde_json::{Value, json};
 
@@ -34,12 +34,24 @@ const NEEDLES: usize = 400;
 const COPIES: usize = 1100;
 /// Branches of [`BIG`] besides `main`.
 const BRANCHES: usize = 1100;
+/// Branches of [`BIG`] that bob may not see, `refs/heads/a/…`: they sort
+/// before every branch he may see.
+const HIDDEN_REFS: usize = 60;
+/// How long ago the permissions of [`Fx::stale`] were confirmed.
+const STALE_S: u64 = 90;
+/// Commits of the repository of [`hx`].
+const COMMITS: usize = 600;
 /// Small repositories of each owner, each with one file that holds
 /// `Needle`.
 const SMALL: usize = 450;
 /// Lines of `long.txt`, and of each of the two `wide` files.
 const LONG_LINES: usize = 500;
 const WIDE_LINES: usize = 150;
+
+/// The content of the copies: enough lines of their own for a near search.
+const COPY: &str = "one content\nin many files\nwith a third line of its own\n\
+                    and a fourth that no other file has\nthen a fifth, as distinct\n\
+                    a sixth to be sure\nthe seventh\nand the eighth and last\n";
 
 /// What the text of a cut answer says.
 const CUT_MARK: &str = "text truncated";
@@ -59,8 +71,19 @@ struct Fx {
     live: Core,
     /// A frozen arm.
     frozen: Core,
-    /// The default arm over an index without the repositories bob may not
-    /// read.
+    /// The `lean` arm, and the same over HTTP.
+    lean: Core,
+    lean_srv: web::Srv,
+    /// The default arm over HTTP, with permissions confirmed [`STALE_S`]
+    /// seconds ago: every text has a line that says so.
+    stale: web::Srv,
+    /// The default arm over a generation that records no counts of the
+    /// files it did not index: a `where_else` over content has a
+    /// `skipped_hint` there. And the same over HTTP.
+    hinted: Core,
+    hinted_srv: web::Srv,
+    /// The default arm over an index without the repositories and the
+    /// branches bob may not read.
     without_hidden: Core,
 }
 
@@ -72,7 +95,7 @@ fn copy_name(i: usize) -> String {
     format!("dup-{i:04}-{}.txt", pad('d', 40))
 }
 
-fn manifest(g: &Repo, base: &str, tip: &str, owners: &[&str]) -> Manifest {
+fn manifest(g: &Repo, base: &str, tip: &str, owners: &[&str], hidden_refs: usize) -> Manifest {
     let tree = |c: &str| g.piped(&["rev-parse", &format!("{c}^{{tree}}")], b"");
     let (base_tree, tip_tree) = (tree(base), tree(tip));
     let entry = |id: String, refs: Vec<RefEntry>| RepoEntry {
@@ -96,6 +119,10 @@ fn manifest(g: &Repo, base: &str, tip: &str, owners: &[&str]) -> Manifest {
             let name = format!("refs/heads/b/{i:04}-{}", pad('b', 30));
             refs.push(at(name, base, &base_tree));
         }
+        for i in 0..hidden_refs {
+            let name = format!("refs/heads/a/{i:04}-{}", pad('a', 30));
+            refs.push(at(name, base, &base_tree));
+        }
         refs.sort_by(|a, b| a.name.cmp(&b.name));
         repos.push(entry(format!("{owner}/big"), refs));
         for i in 0..SMALL {
@@ -116,12 +143,24 @@ fn manifest(g: &Repo, base: &str, tip: &str, owners: &[&str]) -> Manifest {
 }
 
 fn core(snap: &Arc<dyn IndexSnapshot>, toolset: Toolset, budgets: Budgets) -> Core {
+    core_at(snap, toolset, budgets, 0)
+}
+
+/// [`core`] with permissions confirmed `stale_s` seconds ago.
+fn core_at(
+    snap: &Arc<dyn IndexSnapshot>,
+    toolset: Toolset,
+    budgets: Budgets,
+    stale_s: u64,
+) -> Core {
     let clock = Arc::new(ManualClock::fixed());
-    let (some, all) = (&["fixtures/*"][..], &["fixtures/*", "hidden/*"][..]);
+    // bob: the repositories of one owner, without the `a/` branches.
+    let some = &["fixtures/*", "!fixtures/big@refs/heads/a/**"][..];
+    let all = &["fixtures/*", "hidden/*"][..];
     let vis = RefSetVisibility::from_rules([("bob", some), ("alice", all)], clock.now()).unwrap();
     Core::with_config(
         Arc::new(StaticSource::new(snap.clone())),
-        Arc::new(vis),
+        Arc::new(Aged(vis, stale_s)),
         clock,
         CoreConfig {
             toolset,
@@ -129,6 +168,89 @@ fn core(snap: &Arc<dyn IndexSnapshot>, toolset: Toolset, budgets: Budgets) -> Co
             ..Default::default()
         },
     )
+}
+
+/// The views of the rules, confirmed this many seconds ago.
+#[derive(Debug)]
+struct Aged(RefSetVisibility, u64);
+
+impl Visibility for Aged {
+    fn view(&self, p: &Principal, snap: &dyn IndexSnapshot) -> anyhow::Result<VisibleView> {
+        Ok(self.0.view(p, snap)?.with_freshness(self.1, None))
+    }
+    fn full_view(&self, view: &VisibleView, snap: &dyn IndexSnapshot) -> Option<bool> {
+        self.0.full_view(view, snap)
+    }
+}
+
+/// A generation without the counts of what it did not index
+/// (`ref_skip_counts` is the trait's: unknown).
+#[derive(Debug)]
+struct Uncounted(Arc<dyn IndexSnapshot>);
+
+fn uncounted(snap: &Arc<dyn IndexSnapshot>) -> Arc<dyn IndexSnapshot> {
+    Arc::new(Uncounted(snap.clone()))
+}
+
+impl IndexSnapshot for Uncounted {
+    fn internal_generation(&self) -> u64 {
+        self.0.internal_generation()
+    }
+    fn content_rules(&self) -> &lanternfish_core::SkipRules {
+        self.0.content_rules()
+    }
+    fn repos(&self) -> &[snapshot::RepoInfo] {
+        self.0.repos()
+    }
+    fn refs(&self) -> &[snapshot::RefInfo] {
+        self.0.refs()
+    }
+    fn repo_by_id(&self, id: &str) -> Option<u32> {
+        self.0.repo_by_id(id)
+    }
+    fn ref_by_name(&self, repo: u32, full: &str) -> Option<u32> {
+        self.0.ref_by_name(repo, full)
+    }
+    fn plan(&self, q: &lanternfish_core::Query) -> anyhow::Result<snapshot::Plan> {
+        self.0.plan(q)
+    }
+    fn docs_of_refs(
+        &self,
+        refs: &roaring::RoaringBitmap,
+    ) -> anyhow::Result<Arc<roaring::RoaringBitmap>> {
+        self.0.docs_of_refs(refs)
+    }
+    fn content(&self, doc: snapshot::DocId) -> anyhow::Result<&[u8]> {
+        self.0.content(doc)
+    }
+    fn content_len(&self, doc: snapshot::DocId) -> anyhow::Result<u64> {
+        self.0.content_len(doc)
+    }
+    fn expander(&self) -> anyhow::Result<Box<dyn snapshot::OccExpander + '_>> {
+        self.0.expander()
+    }
+    fn path(&self, path_id: u32) -> anyhow::Result<&str> {
+        self.0.path(path_id)
+    }
+    fn group_order_key(&self, occ: snapshot::Occ) -> anyhow::Result<(u32, u32)> {
+        self.0.group_order_key(occ)
+    }
+    fn blob_key(&self, doc: snapshot::DocId) -> anyhow::Result<lanternfish_core::BlobKey> {
+        self.0.blob_key(doc)
+    }
+    fn doc_of_blob(&self, key: &lanternfish_core::BlobKey) -> Option<snapshot::DocId> {
+        self.0.doc_of_blob(key)
+    }
+    fn lookup(&self, ref_id: u32, path: &str) -> anyhow::Result<Option<snapshot::DocId>> {
+        self.0.lookup(ref_id, path)
+    }
+    fn provenance(&self) -> &str {
+        self.0.provenance()
+    }
+}
+
+fn lean() -> Toolset {
+    Toolset::new(Arm::Lean, None).unwrap()
 }
 
 fn fx() -> &'static Fx {
@@ -142,7 +264,7 @@ fn fx() -> &'static Fx {
             let body = format!("Needle {i} {}\nsecond {i}\n", pad('n', 120));
             files.push((format!("src-{i:04}-{}.txt", pad('p', 40)), g.blob(&body)));
         }
-        let copy = g.blob("one content\nin many files\n");
+        let copy = g.blob(COPY);
         files.extend((0..COPIES).map(|i| (copy_name(i), copy.clone())));
         let long: String = (1..=LONG_LINES)
             .map(|i| format!("line {i} {}\n", pad('l', 200)))
@@ -161,15 +283,15 @@ fn fx() -> &'static Fx {
             "t\n",
             2,
         );
-        let index = |name: &str, owners: &[&str]| -> Arc<dyn IndexSnapshot> {
-            let m = manifest(&g, &base, &tip, owners);
+        let index = |name: &str, owners: &[&str], hidden_refs: usize| -> Arc<dyn IndexSnapshot> {
+            let m = manifest(&g, &base, &tip, owners, hidden_refs);
             let idx = g.dir.path().join(name);
             std::fs::create_dir_all(&idx).unwrap();
             SpikeEngine::legacy_d2().index(&m, &idx).unwrap();
             Arc::new(SpikeSnapshot::open(&m, &idx, 1).unwrap())
         };
-        let snap = index("index", &["fixtures", "hidden"]);
-        let fewer = index("index-fewer", &["fixtures"]);
+        let snap = index("index", &["fixtures", "hidden"], HIDDEN_REFS);
+        let fewer = index("index-fewer", &["fixtures"], 0);
         let roomy = Budgets {
             response_bytes: 64 << 20,
             ..Default::default()
@@ -190,6 +312,26 @@ fn fx() -> &'static Fx {
                 Budgets::default(),
             ),
             without_hidden: core(&fewer, Toolset::default(), Budgets::default()),
+            lean: core(&snap, lean(), Budgets::default()),
+            lean_srv: web::serve(
+                core(&snap, lean(), Budgets::default()),
+                web::tokens(),
+                None,
+                |_| {},
+            ),
+            hinted: core(&uncounted(&snap), Toolset::default(), Budgets::default()),
+            hinted_srv: web::serve(
+                core(&uncounted(&snap), Toolset::default(), Budgets::default()),
+                web::tokens(),
+                None,
+                |_| {},
+            ),
+            stale: web::serve(
+                core_at(&snap, Toolset::default(), Budgets::default(), STALE_S),
+                web::tokens(),
+                None,
+                |_| {},
+            ),
             base,
             _repo: g,
         }
@@ -393,7 +535,10 @@ const FORMS: [AnswerForm; 2] = [AnswerForm::Both, AnswerForm::Text];
 // ------------------------------------------------------- over HTTP (/mcp)
 
 fn mcp(header: bool, tool: &str, args: &Value) -> Value {
-    let srv = &fx().srv;
+    mcp_on(&fx().srv, header, tool, args)
+}
+
+fn mcp_on(srv: &web::Srv, header: bool, tool: &str, args: &Value) -> Value {
     let auth = format!("Bearer {}", web::BOB);
     let mut h = vec![
         ("Host", srv.host.as_str()),
@@ -418,6 +563,69 @@ fn sent_text(result: &Value) -> &str {
     let blocks = result["content"].as_array().unwrap();
     assert_eq!(blocks.len(), 1);
     blocks[0]["text"].as_str().unwrap()
+}
+
+/// What was sent for one call: the text, and the JSON beside it.
+struct Sent {
+    text: String,
+    json: Option<Value>,
+}
+
+impl Sent {
+    /// The bytes of the JSON that was sent, none where the text went alone.
+    fn json_len(&self) -> usize {
+        self.json.as_ref().map_or(0, json_len)
+    }
+}
+
+/// What `/mcp` of `srv` sends bob for the call, with the header or without.
+fn sent(srv: &web::Srv, header: bool, tool: &str, args: &Value) -> Sent {
+    let r = mcp_on(srv, header, tool, args);
+    Sent {
+        text: sent_text(&r).to_owned(),
+        json: r.get("structuredContent").cloned(),
+    }
+}
+
+/// The body `/v1/tools/<tool>` of `srv` sends bob for the call: the JSON
+/// of the answer and nothing else.
+fn sent_http(srv: &web::Srv, tool: &str, args: &Value) -> Vec<u8> {
+    let auth = format!("Bearer {}", web::BOB);
+    let h = [
+        ("Host", srv.host.as_str()),
+        ("Authorization", auth.as_str()),
+        ("Content-Type", "application/json"),
+    ];
+    let path = format!("/v1/tools/{tool}");
+    let r = web::raw(&srv.addr, "POST", &path, &h, args.to_string().as_bytes());
+    assert_eq!(r.status, 200, "{path}: {}", r.text());
+    r.body
+}
+
+/// The size of what is sent, on every way an agent's call takes: `/mcp`
+/// without the header (the text and the JSON) and with it (the text, and
+/// the JSON where the answer keeps it), and `/v1/tools/` (the JSON). Each
+/// part is within the page and no text is cut. The sizes are those of the
+/// bytes that went out, not of an answer made again for the test. Returns
+/// the answer `/mcp` sent without the header.
+fn assert_sent_fits(srv: &web::Srv, tool: &str, args: &Value) -> Value {
+    let both = sent(srv, false, tool, args);
+    let with = sent(srv, true, tool, args);
+    for (form, s) in [("both", &both), ("text", &with)] {
+        let (text, json) = (s.text.len(), s.json_len());
+        eprintln!("page_fit sent {tool} {form} text={text} json={json}");
+        assert!(text <= PAGE_BYTES, "{tool} {args} {form}: text of {text}");
+        assert!(json <= PAGE_BYTES, "{tool} {args} {form}: JSON of {json}");
+        assert!(!s.text.contains(CUT_MARK), "{tool} {args} {form}: cut");
+    }
+    let body = sent_http(srv, tool, args).len();
+    eprintln!("page_fit sent {tool} /v1/tools json={body}");
+    assert!(
+        body <= PAGE_BYTES,
+        "{tool} {args}: /v1/tools body of {body}"
+    );
+    both.json
+        .unwrap_or_else(|| panic!("{tool} {args}: no JSON without the header"))
 }
 
 /// Default arm, several hundred matching files and a large `k`, without
@@ -739,7 +947,7 @@ fn a_frozen_arm_answers_as_before() {
 /// Recorded on the commit before the text of an answer said more than it had
 /// (38e11c5, by these calls over this fixture run there): a frozen arm's JSON
 /// and text are what they were then.
-const FROZEN_DIGEST: &str = "012a3fe4517e24d730b5c4886ef5fb0ed94558e373f668c2a88602e0ce9a3fed";
+const FROZEN_DIGEST: &str = "ea8c89a58941275331400611da8786aef6dc9f39f8725b002b4f556d0019c842";
 
 /// One row larger than a page is returned alone and whole: the known
 /// limit ([`WHOLE_ROW_BYTES`] of `search_code`, 64 KiB).
@@ -887,5 +1095,367 @@ fn pages_as(who: &str, core: &Core, tool: &str, args: &Value) -> Vec<ToolOutput>
             Some(n) => a = n,
             None => return out,
         }
+    }
+}
+
+// ------------------------------------------------- the size of what is sent
+
+/// Every fitted tool over the large fixtures, as it is sent: each way an
+/// agent's call takes, both forms, and every page that `/mcp` hands on.
+#[test]
+fn every_fitted_tool_is_within_the_page_as_it_is_sent() {
+    let f = fx();
+    let large = large_calls().into_iter().map(|c| (&f.srv, c));
+    let hinted = hinted_where_else().into_iter().map(|c| (&f.hinted_srv, c));
+    for (srv, (tool, args)) in large.chain(hinted) {
+        let mut a = args.clone();
+        let mut n = 0;
+        loop {
+            let v = assert_sent_fits(srv, tool, &a);
+            assert!(!rows(tool, &v).is_empty(), "{tool} {a}");
+            n += 1;
+            // The first pages of each: the rest are the same code.
+            match next_args(tool, &a, &v).filter(|_| n < 3) {
+                Some(next) => a = next,
+                None => break,
+            }
+        }
+    }
+}
+
+/// `where_else` calls whose answer has a `skipped_hint`: a snippet, and a
+/// near search, each over more than a thousand rows.
+fn hinted_where_else() -> Vec<(&'static str, Value)> {
+    let file = json!({"file": {"repo": BIG, "path": copy_name(0)}});
+    vec![
+        (
+            "where_else",
+            json!({"target": {"snippet": "one content\nin many files"}, "k": 5000}),
+        ),
+        (
+            "where_else",
+            json!({"target": file, "mode": "near", "k": 5000}),
+        ),
+    ]
+}
+
+/// A snippet and a near `where_else` have a hint in their facts that an
+/// exact file target has not. The page is measured with it: the text and
+/// the compact JSON are each within the page, in both forms.
+#[test]
+fn where_else_with_a_hint_fits_the_page() {
+    for (tool, args) in hinted_where_else() {
+        let whole = where_else_whole(&args);
+        assert!(rows(tool, &whole).len() >= 1000, "{args}");
+        for form in FORMS {
+            let o = call(&fx().hinted, tool, &args, form);
+            let hint = o.structured["skipped_hint"].as_str();
+            let hint = hint.unwrap_or_else(|| panic!("{args}: no skipped_hint"));
+            assert!(o.text.contains(&format!("\nnote: {hint}\n")), "{args}");
+            assert_fits(form, tool, &args, &o);
+            assert_says_cut(tool, &o.structured);
+            let got = rows(tool, &o.structured);
+            assert!(got.len() >= 50, "{args}: {} rows", got.len());
+            assert!(got == &rows(tool, &whole)[..got.len()], "{args}");
+            // To the brim: the next row would not have fitted.
+            let next = &rows(tool, &whole)[got.len()];
+            let over = match form {
+                AnswerForm::Both => json_len(&o.structured) + json_len(next) + 1 > PAGE_BYTES,
+                // A row of the text is at least its three names.
+                AnswerForm::Text => {
+                    let name = |k: &str| next[k].as_str().unwrap().len();
+                    o.text.len() + name("repo") + name("ref") + name("path") > PAGE_BYTES
+                }
+            };
+            assert!(over, "{args} {form:?}: the page is not full");
+        }
+        assert_sent_fits(&fx().hinted_srv, tool, &args);
+    }
+}
+
+/// A line in the facts of every answer (the age of the permissions) is in
+/// the measure too.
+#[test]
+fn a_page_with_stale_permissions_is_within_the_page_as_it_is_sent() {
+    let srv = &fx().stale;
+    for (tool, args) in large_calls() {
+        let v = assert_sent_fits(srv, tool, &args);
+        assert_eq!(v["perm_staleness_s"], STALE_S, "{tool}");
+        let text = sent(srv, true, tool, &args).text;
+        // The detailed text is the JSON.
+        let line = match args["response_format"].as_str() {
+            Some("detailed") => format!("\"perm_staleness_s\": {STALE_S}"),
+            _ => format!("\nnote: permissions were last confirmed {STALE_S} s ago\n"),
+        };
+        assert!(text.contains(&line), "{tool} {args}");
+    }
+}
+
+// ------------------------------------------------------------ the lean arm
+
+/// The `lean` arm is no frozen copy: a large `search_code` answer fits the
+/// page as it is sent, and its cursor returns every row once, in order.
+#[test]
+fn a_large_search_on_the_lean_arm_fits_and_its_cursor_returns_every_row() {
+    let f = fx();
+    assert!(Arm::Lean.frozen_copy().is_none());
+    for mode in ["matches", "files"] {
+        let args = json!({"query": "Needle", "k": 5000, "mode": mode});
+        let v = assert_sent_fits(&f.lean_srv, "search_code", &args);
+        assert!(v["cursor"].is_string(), "{mode}");
+        assert_says_cut("search_code", &v);
+        let whole = ui(
+            &f.wide,
+            "search_code",
+            &json!({"query": "Needle", "k": null, "mode": mode}),
+        );
+        let whole = rows("search_code", &whole);
+        assert_eq!(whole.len(), NEEDLES + 1 + SMALL, "{mode}");
+        for form in FORMS {
+            let got = fitted_rows(&f.lean, "search_code", &args, form);
+            assert_eq!(got.len(), whole.len(), "{mode} {form:?}");
+            assert!(got == whole, "{mode} {form:?}: the rows differ");
+        }
+    }
+}
+
+// ------------------------------------------------------------ /v1/tools/
+
+/// `/v1/tools/<tool>` sends the JSON of the same page: a large search is
+/// within the page, says that it is cut, and its cursor returns every row
+/// once, in order.
+#[test]
+fn the_http_tools_path_is_fitted_to_the_same_page() {
+    let srv = &fx().srv;
+    let whole = ui(
+        &fx().wide,
+        "search_code",
+        &json!({"query": "Needle", "k": null, "mode": "files"}),
+    );
+    let whole = rows("search_code", &whole);
+    let mut a = json!({"query": "Needle", "k": 5000, "mode": "files"});
+    let (mut got, mut pages) = (Vec::new(), 0);
+    loop {
+        let body = sent_http(srv, "search_code", &a);
+        assert!(body.len() <= PAGE_BYTES, "a body of {} bytes", body.len());
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        // The page `/mcp` sends without the header holds the same rows.
+        if pages == 0 {
+            let same = mcp(false, "search_code", &a);
+            let same = rows("search_code", &same["structuredContent"]);
+            assert!(rows("search_code", &v) == same);
+            assert!(same.len() > 20);
+        }
+        got.extend(rows("search_code", &v).iter().cloned());
+        pages += 1;
+        match next_args("search_code", &a, &v) {
+            Some(next) => {
+                assert_says_cut("search_code", &v);
+                a = next;
+            }
+            None => break,
+        }
+    }
+    assert!(pages > 1);
+    assert!(got == whole, "the rows differ");
+    // A tool without a cursor names what to narrow there too.
+    let args = json!({"pattern": "**", "k": 5000});
+    let body = sent_http(srv, "glob", &args);
+    assert!(body.len() <= PAGE_BYTES, "a body of {} bytes", body.len());
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let hint = assert_says_cut("glob", &v);
+    assert!(
+        hint.contains("pattern") && !hint.contains("cursor"),
+        "{hint}"
+    );
+}
+
+// ----------------------------------------------------- a search over commits
+
+struct Hx {
+    repo: Repo,
+    tip: String,
+}
+
+impl Hx {
+    /// A server of its own over the repository: the default arm with the
+    /// history tools, which no other arm serves. Each walk that is not
+    /// followed to its end keeps its place in the server it began on, so
+    /// the walks of one test do not take the room of another's.
+    fn core(&self) -> Core {
+        self.repo.core(&self.tip)
+    }
+}
+
+/// One repository of [`COMMITS`] commits with long subjects.
+fn hx() -> &'static Hx {
+    static H: OnceLock<Hx> = OnceLock::new();
+    H.get_or_init(|| {
+        let g = Repo::new();
+        let tree = g.file("a.txt", "x\n");
+        let mut tip: Option<String> = None;
+        for i in 0..COMMITS {
+            let subject = format!("change {i:04} {}\n", pad('s', 150));
+            let parents: Vec<String> = tip.iter().cloned().collect();
+            tip = Some(g.commit(&tree, &parents, PLAIN, &subject, i));
+        }
+        Hx {
+            tip: tip.unwrap(),
+            repo: g,
+        }
+    })
+}
+
+/// The commit a row of a search over commits is of.
+fn commit_of(row: &Value) -> String {
+    let id = row["commit"].as_str().or(row["commit"]["id"].as_str());
+    id.unwrap_or_else(|| panic!("{row}")).to_owned()
+}
+
+/// `search_code` over commits (`order: history`) is a page of
+/// `search_code` like any other: the text and the JSON, which is always
+/// sent with it, are each within the page, in the concise and in the
+/// detailed format, and the cursor returns every commit once. (No frozen
+/// arm serves the history tools.)
+#[test]
+fn a_search_over_commits_fits_the_page() {
+    let h = hx();
+    for format in ["concise", "detailed"] {
+        let args = json!({"query": "type:commit", "syntax": "zoekt", "k": 5000,
+                          "response_format": format});
+        // As it is sent, each way.
+        let srv = web::serve(h.core(), web::tokens(), None, |_| {});
+        let v = assert_sent_fits(&srv, "search_code", &args);
+        assert_eq!(v["order"], "history", "{format}");
+        assert!(v["cursor"].is_string(), "{format}");
+        assert_eq!(v["complete"], false, "{format}");
+        // The header takes no JSON off an answer over commits.
+        let srv = web::serve(h.core(), web::tokens(), None, |_| {});
+        assert!(sent(&srv, true, "search_code", &args).json.is_some());
+        {
+            for form in FORMS {
+                let core = &h.core();
+                let mut seen = Vec::new();
+                let sizes = std::cell::RefCell::new(Vec::new());
+                let all = pages(core, "search_code", &args, form, |a, o| {
+                    let (text, json) = (o.text.len(), json_len(&o.structured));
+                    sizes.borrow_mut().push(text.max(json));
+                    assert!(text <= PAGE_BYTES, "{a}: text of {text} bytes");
+                    assert!(json <= PAGE_BYTES, "{a}: JSON of {json} bytes");
+                    assert!(!o.text.contains(CUT_MARK), "{a}: the text is cut");
+                });
+                assert!(all.len() > 4, "{format}: {} pages", all.len());
+                for v in &all {
+                    seen.extend(rows("search_code", v).iter().map(commit_of));
+                }
+                assert_eq!(seen.len(), COMMITS, "{format} {form:?}");
+                seen.sort();
+                seen.dedup();
+                assert_eq!(seen.len(), COMMITS, "{format} {form:?}: a commit twice");
+                // A page is full: the larger of its two parts is not much
+                // under the page.
+                let first = sizes.borrow()[0];
+                assert!(first > PAGE_BYTES * 9 / 10, "{format}: a page of {first}");
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------ full pages
+
+/// A page of `list_repos` is the largest that fits, as the other tools'
+/// are: the first row of the next page would not have fitted.
+#[test]
+fn a_page_of_list_repos_is_full() {
+    let args = json!({"limit": 500});
+    for form in FORMS {
+        let all = pages_in(&fx().default, "list_repos", &args, form);
+        assert!(all.len() > 1, "{form:?}");
+        for pair in all.windows(2) {
+            let (page, next) = (&pair[0], &rows("list_repos", &pair[1].structured)[0]);
+            assert_fits(form, "list_repos", &args, page);
+            let over = match form {
+                AnswerForm::Both => json_len(&page.structured) + json_len(next) + 1 > PAGE_BYTES,
+                // A row of the text is its id, its state and its default
+                // ref: more than half the id's bytes again.
+                AnswerForm::Text => {
+                    let line = next["repo"].as_str().unwrap().len() * 3 / 2;
+                    page.text.len() + line > PAGE_BYTES
+                }
+            };
+            assert!(
+                over,
+                "{form:?}: a page of {} rows, text {} and JSON {}, has room for the next row",
+                rows("list_repos", &page.structured).len(),
+                page.text.len(),
+                json_len(&page.structured)
+            );
+        }
+    }
+}
+
+// ------------------------------------------------------------ hidden refs
+
+/// bob may read `fixtures/big` but not its `a/` branches. `list_refs`
+/// gives him pages, counts and hints byte-equal to those of a server whose
+/// index never held those branches, whatever the listing is narrowed to.
+#[test]
+fn list_refs_says_nothing_of_a_ref_the_caller_may_not_see() {
+    let f = fx();
+    let hidden = format!("refs/heads/a/0000-{}", pad('a', 30));
+    // The control: the branches are there, first in the listing, and
+    // alice gets them.
+    let all = json!({"repo": BIG});
+    let hers = call_as(&f.default, "alice", "list_refs", &all, AnswerForm::Both);
+    assert_eq!(hers.structured["results"]["refs"][0]["name"], hidden);
+    let hers = call_as(
+        &f.default,
+        "alice",
+        "list_refs",
+        &json!({"repo": BIG, "glob": "refs/heads/a/**"}),
+        AnswerForm::Both,
+    );
+    assert_eq!(rows("list_refs", &hers.structured).len(), HIDDEN_REFS);
+    let calls = [
+        all,
+        json!({"repo": BIG, "kind": "branch"}),
+        json!({"repo": BIG, "glob": "refs/heads/a/**"}),
+        json!({"repo": BIG, "glob": "refs/heads/*/0000-*"}),
+        json!({"repo": BIG, "glob": "refs/heads/a/**", "response_format": "detailed"}),
+        json!({"repo": BIG, "contains_commit": f.base}),
+        json!({"repo": BIG, "contains_commit": f.base, "glob": "refs/heads/a/**"}),
+    ];
+    for args in &calls {
+        for form in FORMS {
+            let here = call(&f.default, "list_refs", args, form);
+            let there = call(&f.without_hidden, "list_refs", args, form);
+            assert!(!here.text.contains("refs/heads/a/"), "{args}");
+            let names = rows("list_refs", &here.structured);
+            assert!(
+                names
+                    .iter()
+                    .all(|r| !r["name"].as_str().unwrap().starts_with("refs/heads/a/")),
+                "{args}"
+            );
+            assert!(settled(&here) == settled(&there), "{args} {form:?}");
+            assert_eq!(
+                tools::text_alone(form, "list_refs", args, &here),
+                tools::text_alone(form, "list_refs", args, &there),
+                "{args}"
+            );
+        }
+    }
+    // The first page of the whole listing is cut, and starts at the first
+    // branch he may see.
+    let o = call(&f.default, "list_refs", &calls[0], AnswerForm::Both);
+    assert_says_cut("list_refs", &o.structured);
+    let first = o.structured["results"]["refs"][0]["name"].as_str().unwrap();
+    assert!(first.starts_with("refs/heads/b/0000-"), "{first}");
+    // The same of every other fitted tool that reads refs of the
+    // repository: nothing of an answer names such a branch.
+    for (tool, args) in large_calls() {
+        let o = call(&f.default, tool, &args, AnswerForm::Both);
+        let all = format!("{}\n{}", o.structured, o.text);
+        assert!(!all.contains("refs/heads/a/"), "{tool} {args}");
     }
 }

@@ -8,7 +8,8 @@
 //! `next_offset`, `next_after`, or the argument to narrow.
 //!
 //! The default arm and the live evaluation arms fit their pages, on the
-//! agent transports. A frozen arm ([`crate::toolset::Arm::frozen_copy`])
+//! agent transports (`/mcp` and `/v1/tools/`), a `search_code` answer over
+//! commits included. A frozen arm ([`crate::toolset::Arm::frozen_copy`])
 //! and the web UI's calls answer as they did. [`crate::tools::MAX_TEXT_BYTES`]
 //! stays the last guard of every text.
 

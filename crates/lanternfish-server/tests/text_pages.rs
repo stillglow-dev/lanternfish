@@ -20,6 +20,7 @@ use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
 use lanternfish_server::history::HistoryConfig;
+use lanternfish_server::page::PAGE_BYTES;
 use lanternfish_server::principal::Principal;
 use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
 use lanternfish_server::tools::{self, MAX_TEXT_BYTES, ToolOutput};
@@ -440,23 +441,42 @@ fn a_commit_search_keeps_room_for_repositories_that_stop() {
         pages
     };
 
-    // Short rows: one page has rows from before and after the stop.
+    // Short rows: a page has rows from before and after the stop (the one
+    // commit of each stopped repository is between `c020` and `c019`).
     let (_g, _, stops) = cores(50);
-    assert_eq!(check(&stops, "concise").len(), 1);
+    let pages = check(&stops, "concise");
+    let across = |p: &ToolOutput| p.text.contains("c020. ") && p.text.contains("c019. ");
+    assert!(pages.iter().any(across));
     check(&stops, "detailed");
 
-    // Rows that leave a text of 128 of them some 400 bytes of its room.
-    const GUESS: usize = 200;
-    let (_g, works, _) = cores(GUESS);
-    let mut args = commit_search("concise");
-    args["k"] = json!(BATCH);
-    let first = output(&works, "search_code", &args);
-    assert_eq!(first.structured["results"].as_array().unwrap().len(), BATCH);
-    let more = (MAX_TEXT_BYTES - 400 - first.text.len()) / BATCH;
-    for subject in GUESS + more - 1..=GUESS + more + 1 {
+    // A page of an agent's call is one page of its client
+    // (`page::PAGE_BYTES`), in the text and in the JSON, so it is full
+    // before it has the 128 rows after which it learns of the stop. The
+    // names have their room wherever the page was when it learnt of it:
+    // over rows of these sizes the pages end at every distance from the
+    // stop, and each is within the page with the names it has.
+    let within = |pages: &[ToolOutput], what: &str| {
+        for p in pages {
+            let (text, json) = (p.text.len(), p.structured.to_string().len());
+            assert!(text <= PAGE_BYTES, "{what}: a text of {text} bytes");
+            assert!(json <= PAGE_BYTES, "{what}: JSON of {json} bytes");
+        }
+    };
+    let mut lengths = BTreeSet::new();
+    for subject in (40..160).step_by(4) {
         let (_g, _, stops) = cores(subject);
-        assert!(check(&stops, "concise").len() > 1, "{subject}");
+        for format in ["concise", "detailed"] {
+            let pages = check(&stops, format);
+            assert!(pages.len() > 1, "{format} {subject}");
+            within(&pages, &format!("{format} {subject}"));
+            // The page that names the stopped repositories for the first
+            // time, and how many rows it has.
+            let stopped = |p: &&ToolOutput| p.text.contains("history_unavailable");
+            let first = pages.iter().find(stopped).unwrap();
+            lengths.insert(first.structured["results"].as_array().unwrap().len());
+        }
     }
+    assert!(lengths.len() > 10, "{lengths:?}");
 }
 
 /// [`sees_all`], where the last fetch of `fixtures/other00` failed.

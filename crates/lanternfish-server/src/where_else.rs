@@ -795,7 +795,8 @@ fn where_else_paged(
                                 NearTarget::Content(b) => Some(b),
                                 NearTarget::NotVisible => {
                                     return Ok(envelope(
-                                        &ctx, c.mode, None, true, None, skipped, rows, note, page,
+                                        &ctx, c.mode, None, true, None, skipped, rows, note, None,
+                                        page,
                                     ));
                                 }
                                 NearTarget::Cut => {
@@ -808,6 +809,7 @@ fn where_else_paged(
                                         skipped,
                                         rows,
                                         note,
+                                        None,
                                         page,
                                     ));
                                 }
@@ -920,11 +922,19 @@ fn where_else_paged(
         }
     }
     let truncation = budget_cut.then_some(Truncation::Budget);
-    let mut env = envelope(
-        &ctx, c.mode, echo_blob, complete, truncation, skipped, rows, note, page,
-    );
-    env.skipped_hint = skipped_hint;
-    Ok(env)
+    // The hint goes in with the rest: a page is measured as it is sent.
+    Ok(envelope(
+        &ctx,
+        c.mode,
+        echo_blob,
+        complete,
+        truncation,
+        skipped,
+        rows,
+        note,
+        skipped_hint,
+        page,
+    ))
 }
 
 /// Places at which a near blob target is read before giving up.
@@ -1010,6 +1020,7 @@ fn envelope(
     skipped: Vec<Skipped>,
     mut rows: Rows,
     query_note: Option<&'static str>,
+    skipped_hint: Option<String>,
     page: Option<crate::page::Asked<'_>>,
 ) -> Envelope<WhereOut> {
     rows.keep();
@@ -1084,6 +1095,8 @@ fn envelope(
         // R121: no occurrence anywhere in scope is an absence answer.
         env.absence(occurrence_count == 0);
         env.query_note = query_note;
+        // Before the page is measured: the facts print it.
+        env.skipped_hint = skipped_hint.clone();
         env
     };
     // Every row is of a ref in the call's scope, so a page of fewer rows

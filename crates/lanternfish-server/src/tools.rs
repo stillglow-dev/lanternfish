@@ -869,7 +869,8 @@ pub fn call_in_form(
     if let Some(history) = history {
         // R130: the page says which of its `budget` entries its cursor
         // continues; error mode reads those as the page boundary.
-        let (structured, continuation) = history.run(core, p, tool, &cancel, text_args)?;
+        // A page of it is fitted like every other page of `search_code`.
+        let (structured, continuation) = history.run(core, p, tool, &cancel, text_args, page)?;
         if strict {
             refuse_incomplete(core, p, &structured, Some(&continuation))?;
         }
