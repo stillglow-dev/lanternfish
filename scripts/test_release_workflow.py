@@ -85,6 +85,20 @@ class EveryWorkflow(unittest.TestCase):
                     self.assertIn(label, RUNNERS, f"{p.name}: job {name}")
 
 
+    def test_no_step_pipes_into_a_grep_that_ends_at_its_first_match(self):
+        # The steps run under bash with pipefail: `grep -q` ends at its first
+        # match, and a writer that has more to say then fails the step by the
+        # pipe. The form here is `| grep ... >/dev/null`.
+        quiet = re.compile(r"(?<!\|)\|\s*[ef]?grep\b[^|;&\n]*?\s(-[A-Za-z]*q[A-Za-z]*|--quiet|--silent)(?=[\s;|&)]|$)", re.M)
+        for bad in ("a | grep -q x", "a |grep -Eq x", "a | grep -e x -qF", "a | grep --quiet x", "a 2>&1 | egrep -q x\n"):
+            self.assertRegex(bad, quiet)
+        for good in ("a | grep x >/dev/null", "a || grep -q x f", "grep -q x f", "a | grep x-q", "a | grep x | b -q"):
+            self.assertNotRegex(good, quiet)
+        for p in workflows():
+            code = "\n".join(l for l in p.read_text().splitlines() if not l.lstrip().startswith("#"))
+            self.assertEqual([m.group(0) for m in quiet.finditer(code)], [], p.name)
+
+
 class GateWorkflow(unittest.TestCase):
     def test_fetches_every_platforms_crates_before_the_gate(self):
         # The gate's licence check reads the whole dependency graph with
