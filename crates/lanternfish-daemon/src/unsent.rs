@@ -386,12 +386,32 @@ mod tests {
         all
     }
 
-    /// What the server's side holds of `unread` bytes. macOS makes a
-    /// client's buffer larger than it asks for, so there the socket is asked.
-    fn waiting(s: &Accepted, unread: usize) -> usize {
-        if cfg!(target_vendor = "apple") {
-            held(&s.open.as_ref().unwrap().0)
-        } else {
+    /// What the server's side holds of `unread` bytes, which it wrote and
+    /// the client `c` has not read. macOS makes a client's buffer larger than
+    /// it asks for, so there what waits unread in the client's own socket is
+    /// taken off: the rest is still with the server. The socket is asked
+    /// until it gives the same number for a while.
+    async fn waiting(c: &TcpStream, unread: usize) -> usize {
+        #[cfg(target_vendor = "apple")]
+        {
+            let arrived = || {
+                let v = option(c, libc::SOL_SOCKET, libc::SO_NREAD);
+                v.expect("SO_NREAD of the client")[0] as usize
+            };
+            let until = Instant::now() + Duration::from_secs(10);
+            let (mut last, mut same) = (arrived(), 0);
+            while same < 5 {
+                assert!(Instant::now() < until, "{last} bytes and still more");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let now = arrived();
+                same = if now == last { same + 1 } else { 0 };
+                last = now;
+            }
+            unread.saturating_sub(last)
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = c;
             unread
         }
     }
@@ -413,7 +433,7 @@ mod tests {
         let wide = Arc::new(Semaphore::new(1));
         let (mut a, mut a_client, _listener) = pair(&wide).await;
         let unread = fill(&mut a).await;
-        let waits = waiting(&a, unread);
+        let waits = waiting(&a_client, unread).await;
         assert!(waits <= SEND_BUFFER && a.wide.is_none(), "{waits}");
 
         let more = 2 * WIDE_AFTER;
@@ -430,7 +450,7 @@ mod tests {
             assert!(widen(&a.open.as_ref().unwrap().0).is_err());
             return;
         }
-        let waits = waiting(&a, unread + wrote - more);
+        let waits = waiting(&a_client, unread + wrote - more).await;
         assert!(waits > SEND_BUFFER, "{waits}");
 
         // The place is taken.
@@ -441,7 +461,7 @@ mod tests {
         );
         assert!(b.wide.is_none());
         let unread_b = fill(&mut b).await;
-        let waits = waiting(&b, unread_b);
+        let waits = waiting(&b_client, unread_b).await;
         assert!(waits <= SEND_BUFFER, "{waits}");
 
         // A request that comes before all of the reply has left changes
@@ -463,7 +483,7 @@ mod tests {
         // wide too. Without a place it shows that the buffer is small again.
         let _taken = wide.try_acquire().unwrap();
         let unread = fill(&mut a).await;
-        let waits = waiting(&a, unread);
+        let waits = waiting(&a_client, unread).await;
         assert!(waits <= SEND_BUFFER, "{waits}");
     }
 
