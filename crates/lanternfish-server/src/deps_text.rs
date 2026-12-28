@@ -492,7 +492,7 @@ fn build_facts(r: &Value, out: &mut Vec<String>) {
     for f in rows(&r["results"]) {
         if s(f, "module") != module {
             module = s(f, "module");
-            out.push(format!("{}:", leading_name(module)));
+            out.push(format!("{}:", leading_name(module, ":")));
         }
         let mut line = vec![format!(
             "{AT_ROW}{} {} {}",
@@ -915,6 +915,9 @@ mod tests {
         assert!(t("h/b@main: 0 facts").contains("\nU+0068/b@main: 0 facts:\n"));
         assert!(t("lib/snapshot: x").contains("\nlib/snapshot: x:\n"));
         assert!(t("snapshot").contains("\nsnapshot:\n"));
+        // With the `:` of its line it would head another repository's facts.
+        assert!(t("h/b@main").contains("\nU+0068/b@main:\n"));
+        assert!(t("@types/node").contains("\n@types/node:\n"));
         // Nor with characters that are not shown, at its start or inside.
         for c in crate::meta::line_tests::UNSEEN {
             let first = format!("{c}snapshot: lfs1.x");

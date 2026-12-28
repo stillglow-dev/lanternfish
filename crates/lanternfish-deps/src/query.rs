@@ -4286,11 +4286,27 @@ mod tests {
         Vec<&'static str>,
     );
 
+    /// What one ref has that an `AtUrl` does not say: a copy of the npm `lib`
+    /// in a folder, a module that publishes nothing, and `more` npm packages of
+    /// its first module, each of a name of its own or each `lib` once more.
+    #[derive(Clone, Copy, Debug, Default)]
+    struct Beyond {
+        copy: bool,
+        idle: bool,
+        more: usize,
+        same: bool,
+    }
+
     fn url_graph(refs: &[AtUrl]) -> Connection {
+        url_graph_with(refs, &[])
+    }
+
+    /// The graph of `refs`, of which the first ones have what `beyond` says.
+    fn url_graph_with(refs: &[AtUrl], beyond: &[Beyond]) -> Connection {
         use crate::gitlink::GitlinkParser;
         use crate::parser::{EcosystemParser, FileKind, Gitlink, Limits, ParseInput, SourceFile};
         let mut corpus = Corpus::default();
-        for (id, url, rf, version, links) in refs {
+        for (at, (id, url, rf, version, links)) in refs.iter().enumerate() {
             let mut r = Repo::new(id);
             for (eco, file) in [
                 (Ecosystem::Npm, "package.json"),
@@ -4311,6 +4327,18 @@ mod tests {
                         d.target = Resolution::Unresolved { reason };
                     }
                 }
+            }
+            let more = beyond.get(at).copied().unwrap_or_default();
+            if more.copy {
+                let copy = r.module(Ecosystem::Npm, "v/package.json", ModuleRole::Vendored);
+                r.publish(copy, "npm:lib", Some("1.0.0"));
+            }
+            if more.idle {
+                r.module(Ecosystem::Npm, "w/package.json", ModuleRole::Primary);
+            }
+            for k in 0..more.more {
+                let own = format!("npm:{}-{k}", id.replace('/', "-"));
+                r.publish(0, if more.same { "npm:lib" } else { &own }, Some("1.0.0"));
             }
             let snapshot = SnapshotId {
                 repo_id: id.to_string(),
@@ -4367,21 +4395,31 @@ mod tests {
 
     /// Each answer about the repos `ids`, and about what they name.
     fn url_answers(conn: &Connection, ids: &[&str], vis: &Visible) -> Vec<String> {
+        let f = Filters {
+            include_internal: true,
+            ..Filters::default()
+        };
+        url_answers_with(conn, ids, vis, &f)
+    }
+
+    /// The same answers, asked with `f`.
+    fn url_answers_with(
+        conn: &Connection,
+        ids: &[&str],
+        vis: &Visible,
+        f: &Filters,
+    ) -> Vec<String> {
         fn json<T: Serialize>(x: Result<T>) -> String {
             match x {
                 Ok(x) => serde_json::to_string_pretty(&x).unwrap(),
                 Err(e) => e.to_string(),
             }
         }
-        let f = Filters {
-            include_internal: true,
-            ..Filters::default()
-        };
         let mut out = Vec::new();
         for id in ids {
-            out.push(json(dependencies(conn, id, &f, vis)));
-            out.push(json(publishes(conn, id, &f, vis)));
-            out.push(json(impact(conn, id, &IMPACT_DEFAULT_SCOPES, 9, &f, vis)));
+            out.push(json(dependencies(conn, id, f, vis)));
+            out.push(json(publishes(conn, id, f, vis)));
+            out.push(json(impact(conn, id, &IMPACT_DEFAULT_SCOPES, 9, f, vis)));
         }
         for c in [
             "npm:lib",
@@ -4390,10 +4428,32 @@ mod tests {
             "git-submodule:host/y/lib",
         ] {
             let c = parse_coordinate(c).unwrap();
-            out.push(json(dependents(conn, &c, None, &f, vis)));
+            out.push(json(dependents(conn, &c, None, f, vis)));
             out.push(json(resolve(conn, &c, vis)));
         }
         out
+    }
+
+    /// The clone URLs of the made-up worlds: three spellings of one, two of
+    /// another and one that stands alone.
+    const WORLD_URLS: [&str; 6] = [
+        "https://host/x/lib.git",
+        "https://host:8443/x/lib",
+        "ssh://git@host:7999/x/lib.git",
+        "git@host:y/lib.git",
+        "http://HOST:81/y/lib/",
+        "https://host/z.git",
+    ];
+
+    /// The draws of the world of one number: `below(n)` is the next of them.
+    fn world_draws(seed: u64) -> impl FnMut(u64) -> usize {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        move |n| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % n) as usize
+        }
     }
 
     /// Several repos can have one clone URL, as those of two servers on one host
@@ -4539,14 +4599,7 @@ mod tests {
     #[test]
     fn repositories_of_one_url_that_are_not_seen_are_as_absent() {
         const IDS: [&str; 6] = ["h/a", "h/b", "h/c", "h/d", "h/e", "h/f"];
-        const URLS: [&str; 6] = [
-            "https://host/x/lib.git",
-            "https://host:8443/x/lib",
-            "ssh://git@host:7999/x/lib.git",
-            "git@host:y/lib.git",
-            "http://HOST:81/y/lib/",
-            "https://host/z.git",
-        ];
+        const URLS: [&str; 6] = WORLD_URLS;
         const REFS: [&str; 2] = ["refs/heads/main", "refs/heads/next"];
         let worlds = std::env::var("LF_URL_WORLDS").ok();
         let worlds: u64 = worlds.and_then(|n| n.parse().ok()).unwrap_or(300);
@@ -4555,13 +4608,7 @@ mod tests {
         // itself and a hidden one.
         let mut drawn = [0u64; 4];
         for world in 0..worlds {
-            let mut state = world.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-            let mut below = |n: u64| {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                ((state >> 33) % n) as usize
-            };
+            let mut below = world_draws(world);
             let mut refs: Vec<AtUrl> = Vec::new();
             for id in IDS.iter().take(3 + below(4)) {
                 let url = URLS[below(6)];
@@ -4600,6 +4647,118 @@ mod tests {
         }
         println!("URLS: {worlds} worlds, drawn {drawn:?}");
         assert!(drawn.iter().all(|n| *n >= worlds / 10), "{drawn:?}");
+    }
+
+    /// Made-up repos with rows that are equal in all that they are sorted by:
+    /// one module on several refs, a package that a module and a copy of it
+    /// both publish, modules that publish nothing. With them stands a crowd
+    /// that no caller sees, of repos with many packages. Each answer, also a
+    /// short one and one with the modules that are not primary, is the same
+    /// with those that are not seen and without them. `LF_ROW_WORLDS` says how
+    /// many worlds.
+    #[test]
+    fn equal_rows_of_seen_refs_come_as_without_a_crowd_that_is_not_seen() {
+        const IDS: [&str; 4] = ["h/a", "h/b", "h/c", "h/d"];
+        const CROWD: [&str; 40] = [
+            "h/o00", "h/o01", "h/o02", "h/o03", "h/o04", "h/o05", "h/o06", "h/o07", "h/o08",
+            "h/o09", "h/o10", "h/o11", "h/o12", "h/o13", "h/o14", "h/o15", "h/o16", "h/o17",
+            "h/o18", "h/o19", "h/o20", "h/o21", "h/o22", "h/o23", "h/o24", "h/o25", "h/o26",
+            "h/o27", "h/o28", "h/o29", "h/o30", "h/o31", "h/o32", "h/o33", "h/o34", "h/o35",
+            "h/o36", "h/o37", "h/o38", "h/o39",
+        ];
+        const URLS: [&str; 6] = WORLD_URLS;
+        // Not in the order of their names.
+        const REFS: [&str; 4] = [
+            "refs/heads/main",
+            "refs/heads/dev",
+            "refs/heads/z",
+            "refs/tags/v1",
+        ];
+        let worlds = std::env::var("LF_ROW_WORLDS").ok();
+        let worlds: u64 = worlds.and_then(|n| n.parse().ok()).unwrap_or(150);
+        // How often a caller sees: a repo on three or more refs; a package of
+        // a module and of a copy of it on one ref; a module that publishes
+        // nothing on two or more refs of a repo; ten or more hidden repos with
+        // ten times the publications that are seen, of names of their own; the
+        // same, each of them `lib`.
+        let mut drawn = [0u64; 5];
+        for world in 0..worlds {
+            let mut below = world_draws(world + (1 << 40));
+            let mut refs: Vec<AtUrl> = Vec::new();
+            let mut beyond: Vec<Beyond> = Vec::new();
+            for id in IDS.iter().take(2 + below(3)) {
+                let url = URLS[below(6)];
+                let (count, first) = (1 + below(4), below(4));
+                for k in 0..count {
+                    let version = [None, Some("1.0.0"), Some("2.0.0")][below(3)];
+                    let links = (0..below(3)).map(|_| URLS[below(6)]).collect();
+                    refs.push((id, url, REFS[(first + k) % 4], version, links));
+                    beyond.push(Beyond {
+                        copy: below(2) == 0,
+                        idle: below(2) == 0,
+                        more: below(3),
+                        same: below(2) == 0,
+                    });
+                }
+            }
+            let front = refs.len();
+            let (crowd, each) = (5 + below(36), [0, 1, 5, 20][below(4)]);
+            let same = below(2) == 0;
+            for id in CROWD.iter().take(crowd) {
+                let version = [None, Some("1.0.0"), Some("2.0.0")][below(3)];
+                let links = (0..below(2)).map(|_| URLS[below(6)]).collect();
+                refs.push((id, URLS[below(6)], REFS[0], version, links));
+                beyond.push(Beyond {
+                    more: each,
+                    same,
+                    ..Beyond::default()
+                });
+            }
+            let full = url_graph_with(&refs, &beyond);
+            let ids = [IDS[0], IDS[1], IDS[2], IDS[3], CROWD[0]];
+            for _ in 0..4 {
+                let keep: Vec<usize> = (0..front).filter(|_| below(5) < 3).collect();
+                let kept: Vec<AtUrl> = keep.iter().map(|n| refs[*n].clone()).collect();
+                let more: Vec<Beyond> = keep.iter().map(|n| beyond[*n]).collect();
+                let seen = kept.iter().map(|r| (r.0.to_string(), r.2.to_string()));
+                let vis = Visible::Refs(seen.collect());
+                let part = url_graph_with(&kept, &more);
+                let f = Filters {
+                    limit: [1, 3, 50][below(3)],
+                    include_internal: true,
+                    include_nonprimary: true,
+                    ..Filters::default()
+                };
+                let hidden = url_answers_with(&full, &ids, &vis, &f);
+                let absent = url_answers_with(&part, &ids, &Visible::All, &f);
+                for (hidden, absent) in hidden.iter().zip(&absent) {
+                    assert_eq!(
+                        hidden, absent,
+                        "world {world}, limit {}: {refs:?}\n{beyond:?}\nseen: {kept:?}",
+                        f.limit
+                    );
+                }
+                let on = |id: &str, which: &dyn Fn(&AtUrl, &Beyond) -> bool| {
+                    let of = kept.iter().zip(&more);
+                    of.filter(|(r, b)| r.0 == id && which(r, b)).count()
+                };
+                let idle =
+                    |id: &str| on(id, &|_, b| b.idle) > 1 || on(id, &|r, _| r.3.is_none()) > 1;
+                let packages = |r: &AtUrl, b: &Beyond| {
+                    2 * usize::from(r.3.is_some()) + usize::from(b.copy) + b.more
+                };
+                let all: usize = refs.iter().zip(&beyond).map(|(r, b)| packages(r, b)).sum();
+                let seen: usize = kept.iter().zip(&more).map(|(r, b)| packages(r, b)).sum();
+                let many = !kept.is_empty() && crowd >= 10 && all - seen >= 10 * seen.max(1);
+                drawn[0] += u64::from(IDS.iter().any(|id| on(id, &|_, _| true) > 2));
+                drawn[1] += u64::from(kept.iter().zip(&more).any(|(r, b)| r.3.is_some() && b.copy));
+                drawn[2] += u64::from(IDS.iter().any(|id| idle(id)));
+                drawn[3] += u64::from(many && !same);
+                drawn[4] += u64::from(many && same);
+            }
+        }
+        println!("ROWS: {worlds} worlds, drawn {drawn:?}");
+        assert!(drawn.iter().all(|n| *n >= worlds / 4), "{drawn:?}");
     }
 
     /// A graph that has lost the table of the clone URLs is not answered from
