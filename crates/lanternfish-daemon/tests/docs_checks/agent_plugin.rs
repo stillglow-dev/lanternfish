@@ -763,6 +763,93 @@ fn not_always_read(md: &str) -> Vec<String> {
     lacks
 }
 
+/// The cases for which SKILL.md sends an agent to the reference: the line
+/// that links it, after its colon, one case between commas.
+fn pointed_cases(skill: &str) -> Vec<String> {
+    let all = passages(skill);
+    let link = format!("]({})", REFERENCE.rsplit('/').next().unwrap());
+    let lines: Vec<&String> = all.iter().filter(|p| p.contains(&link)).collect();
+    assert_eq!(lines.len(), 1, "one line names the reference: {lines:?}");
+    let (_, list) = lines[0].split_once(": ").expect("a colon before the cases");
+    let list = list
+        .strip_suffix('.')
+        .expect("the line ends with a full stop");
+    list.split(", ")
+        .map(|c| c.trim_start_matches("or ").to_string())
+        .collect()
+}
+
+/// What `passage` must hold to be the passage of `case`: each code span of
+/// the case as it is written, and each of its other words of four letters
+/// or more, in any case of letters.
+fn is_passage_of(case: &str, passage: &str) -> bool {
+    let marks = backticked(case);
+    let rest: String = case.split('`').step_by(2).collect::<Vec<_>>().join(" ");
+    let words: Vec<String> = rest
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4)
+        .map(str::to_lowercase)
+        .collect();
+    assert!(
+        !marks.is_empty() || !words.is_empty(),
+        "nothing to find: {case:?}"
+    );
+    let lower = passage.to_lowercase();
+    marks.iter().all(|m| passage.contains(&format!("`{m}`")))
+        && words.iter().all(|w| lower.contains(w))
+}
+
+/// The cases of `cases` that do not have exactly one passage of `reference`,
+/// each with the number it has. With one passage per case, a reference
+/// that loses the passage fails, whichever passage it is.
+fn not_in_reference(cases: &[String], reference: &str) -> Vec<(String, usize)> {
+    let all = passages(reference);
+    let count = |c: &String| all.iter().filter(|p| is_passage_of(c, p)).count();
+    let counted = cases.iter().map(|c| (c.clone(), count(c)));
+    counted.filter(|(_, n)| *n != 1).collect()
+}
+
+/// Every case that SKILL.md's line names for the reference is a passage of
+/// the reference. The cases are read from that line, so a new case in it
+/// is checked, and the reference without the passage of any one case fails.
+#[test]
+fn the_reference_has_every_case_the_skill_sends_to_it() {
+    let cases = pointed_cases(&body(SEARCH));
+    let reference = source(REFERENCE);
+    assert_eq!(not_in_reference(&cases, &reference), [], "{REFERENCE}");
+
+    // The line names what the reference alone has.
+    let line = cases.join(", ");
+    for mark in [
+        "skipped_hint",
+        "non_utf8_path",
+        "refs_unnameable",
+        "snapshot_expired",
+        "text_lossy: true",
+        "U+XXXX",
+        "lfrg",
+    ] {
+        assert!(backticked(&line).contains(&mark), "{mark}: {line}");
+    }
+    assert!(cases.len() >= 9, "{cases:?}");
+
+    // The check does not pass on any text. Without the one passage of a
+    // case, that case is reported (and a case that shares the passage).
+    for case in &cases {
+        let kept: Vec<&str> = reference
+            .lines()
+            .filter(|l| !is_passage_of(case, &flat(l)))
+            .collect();
+        assert_eq!(kept.len() + 1, reference.lines().count(), "{case}");
+        let lacking = not_in_reference(&cases, &kept.join("\n"));
+        assert!(lacking.contains(&(case.clone(), 0)), "{case}: {lacking:?}");
+    }
+    // A case that the reference never had is reported too.
+    let more = [cases.clone(), vec!["a `made_up_field`".to_string()]].concat();
+    let lacking = not_in_reference(&more, &reference);
+    assert_eq!(lacking, [("a `made_up_field`".to_string(), 0)]);
+}
+
 /// What a client that loads skills has in front of the model: the
 /// description in every session (cut at 1,536 characters), the body of
 /// SKILL.md once the skill is used, and another file of the folder only

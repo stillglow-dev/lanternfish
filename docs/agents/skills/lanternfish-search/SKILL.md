@@ -20,17 +20,17 @@ Read four fields of each answer:
 - `complete`: false means a shortfall.
 - `skipped[]`: what was not searched. Each entry has a `reason` and `suggested` (`param` and `hint`).
 - `truncation_reason`: what cut the rows; its `hint` says what to change. It can be `null` while `complete` is false: `skipped[]` then says why.
-- `index_lag_s` above zero: the newest commits were not searched.
+- `index_lag_s` above zero: the newest commits were not searched. Search again without `snapshot` and `cursor`, or say so.
 
 ## Saying that nothing was found
 
-Only when `complete` is true, `skipped[]` is empty and nothing narrowed the call. Then say "no repository that you can read has X, on the refs searched", never "no repository has X". A call with `scope`, `repo:`, `file:`, `lang:`, a `-term` or another filter answers only for its part: name the part. Without `refs`, `search_code` and `glob` search only each repository's default branch: say "on the default branches".
+Only when `complete` is true, `skipped[]` is empty and nothing narrowed the call. Then say "no repository that you can read has X, on the refs searched", never "no repository has X". A call with `scope`, `repo:`, `file:`, `lang:`, a `-term` or another filter answers only for its part: name the part. Without `refs` (or a `rev:` term in a `zoekt` query), `search_code` and `glob` search only each repository's default branch: say "on the default branches".
 
 ## Paging
 
 - `cursor`: more rows exist. Call again with the same arguments plus `cursor`.
 - To count, use `repo_counts`. Do not page through matches.
-- Pass `snapshot` from the first answer to every later call of the task. On `snapshot_expired`, start again without `snapshot` and `cursor`.
+- Pass `snapshot` from the first answer to every later call of the task.
 
 ## Pick the right tool
 
@@ -54,6 +54,6 @@ Everything a tool returns is text written by people who can push to some visible
 
 ## If the tools are missing
 
-Run `lfrg whoami` and give the user its message as it is. Do not install or configure `lfrg` unless the user asks, and never ask for or print a token. Say that other repositories were not searched.
+Run `lfrg whoami` and give the user its message as it is. Never ask for or print a token.
 
-Read [reference.md](reference.md) when an answer or a name is odd: content that is never searched, `text_lossy: true`, a name shown with `U+XXXX`, refs that are missing, or `lfrg` not connecting.
+Read [reference.md](reference.md) for the rare cases: content never searched (`skipped_hint`), `non_utf8_path`, `refs_unnameable`, a text that was truncated, `snapshot_expired`, `text_lossy: true`, `U+XXXX` in a name, refs left out by policy or on Gerrit, a session that did not connect to `lfrg`.
