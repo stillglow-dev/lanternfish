@@ -19,7 +19,7 @@ What a release holds, and how users check it, is in the operator guide (§1.1, "
 
 ### 0. The release key
 
-`ops/release/allowed_signers` lists the release keys, one or two (a primary and a backup), each as
+`ops/release/allowed_signers` lists the release keys, one or two (a primary and a backup). Today it lists one, the primary; a second may be added later. Each is a line
 
 ```
 release@lanternfish.io namespaces="lanternfish-release,lanternfish-installer" ssh-ed25519 AAAA...
@@ -156,7 +156,7 @@ Nothing else is published: no image archive, no registry image, no source archiv
 
 ## What is manual
 
-- Listing the release key (step 0) and keeping the private keys (or hardware keys) safe: each under a passphrase, the backup away from the machine that signs.
+- Listing the release key (step 0) and keeping the private keys (or hardware keys) safe: each under a passphrase, and a backup, when there is one, away from the machine that signs.
 - Setting the version and landing the release commit.
 - Starting the workflow, and downloading its artifact.
 - Signing: `release-finish.sh` runs on the maintainer's machine with the key; the workflow never sees it.
@@ -166,7 +166,7 @@ Nothing else is published: no image archive, no registry image, no source archiv
 
 ## What has been run, and what has not
 
-**v0.2.0** was published on 2026-12-17 with these steps. The workflow built the Linux files on GitHub, and the macOS client was built on the maintainer's Mac. The maintainer signed the `MANIFEST` and the installer with the release key, listed in `ops/release/allowed_signers`. The clean-machine tests passed on the signed files. The files were published by hand, each compared with the signed one, then the Homebrew formula, and `ops/release/homebrew-check.sh published` passed. On 2026-12-18 the signature and checksum commands of the install page were run on Debian 13 against the published files. 0.1.0 was unsigned. What it did not show is under "Not tested".
+**v0.2.0** was published on 2026-12-17 with these steps. The workflow built the Linux files on GitHub, and the macOS client was built on the maintainer's Mac. The maintainer signed the `MANIFEST` and the installer with the release key of that time, which `ops/release/allowed_signers` listed at the tag `v0.2.0` and no longer lists. The clean-machine tests passed on the signed files. The files were published by hand, each compared with the signed one, then the Homebrew formula, and `ops/release/homebrew-check.sh published` passed. On 2026-12-18 the signature and checksum commands of the install page were run on Debian 13 against the published files. 0.1.0 was unsigned. What it did not show is under "Not tested".
 
 ### Before v0.2.0
 
