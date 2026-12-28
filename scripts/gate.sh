@@ -1617,15 +1617,18 @@ shut_out || not_the_commit "could not write the empty settings of clippy and rus
 # cargo takes a crate for built when no source is younger than the build, and
 # does not tell apart two checkouts that share a target directory. So a build of
 # another commit there, by anyone but the gate, would be tested in place of this
-# one. A run that ends in order marks the time. When a build is younger than that
-# mark, or than now, or there is no mark, the workspace's crates are built anew;
-# those of the registry stay.
+# one. A run that ends in order marks the time.
 # Not every crate of the registry tells cargo what its build script reads: one
 # that compiles C may name CC and CFLAGS and go by CFLAGS_<target> too, and cargo
 # then keeps its objects when that one comes or goes. So the mark also records
 # what the caller sets for such builds (the names of builds_with with their
-# values, as a digest), and a run that finds another record builds every crate
-# anew, those of the registry too.
+# values, as a digest).
+# The cache counts for one thing alone: a mark that is there, older than now,
+# with the record of what the caller sets now, and no build younger than it. In
+# every other case every crate is built anew, those of the registry too. A run
+# has no mark while it builds, so a run that was killed, or whose builds were not
+# known to be its own at the end, leaves none, and nobody knows what was set for
+# the builds that it left: they are not told apart from those of someone else.
 builds() { # [find's tests]: when cargo began each build, in either layout of its directory
   find "$CARGO_TARGET_DIR" -maxdepth 6 -path "$CARGO_TARGET_DIR/tmp" -prune -o -name invoked.timestamp "$@" -print
 }
@@ -1642,23 +1645,18 @@ for name in sys.argv[1:]:
 print(h.hexdigest())' $names
 }
 own_builds() {
-  local t="$CARGO_TARGET_DIR" all young names n
+  local t="$CARGO_TARGET_DIR" all young
   : >"$STEPS/now" || return 1
   if [ -d "$t/debug" ]; then
     all="$(builds)" || return 1
-    if [ -f "$BUILT" ] && [ "$(cat "$BUILT")" != "$BUILT_WITH" ]; then
-      echo "gate: the build cache is not known to be built with what the caller sets now for the crates in C: every crate is built anew"
-      rm -rf "$t"/*/.fingerprint "$t"/*/build "$t/debug" || return 1
-    elif [ -f "$BUILT" ] && [ -n "$all" ] && [ -z "$(find "$BUILT" -newer "$STEPS/now")" ] &&
+    if [ -f "$BUILT" ] && [ "$(cat "$BUILT")" = "$BUILT_WITH" ] && [ -n "$all" ] && [ -z "$(find "$BUILT" -newer "$STEPS/now")" ] &&
       young="$(builds -newer "$BUILT")" && [ -z "$young" ]; then :; else
-      echo "gate: the build cache is not as a gate left it: the workspace's crates are built anew"
-      names="$(cargo metadata --locked --no-deps --format-version 1 2>>"$LOG" | python3 -I -c 'import json, sys
-print("\n".join(p["name"] for p in json.load(sys.stdin)["packages"]))' 2>>"$LOG")" || names=""
-      # Neither the crates nor their builds are known: all goes.
-      if [ -z "$names" ] || [ -z "$all" ]; then rm -rf "$t"/*/.fingerprint "$t"/*/build "$t/debug" || return 1; fi
-      for n in $names; do
-        rm -rf "$t"/*/.fingerprint/"$n"-* "$t"/*/build/"$n" "$t"/*/build/"$n"-* || return 1
-      done
+      if [ -f "$BUILT" ] && [ "$(cat "$BUILT")" != "$BUILT_WITH" ]; then
+        echo "gate: the build cache is not known to be built with what the caller sets now for the crates in C: every crate is built anew"
+      else
+        echo "gate: the build cache is not as a gate left it: every crate is built anew"
+      fi
+      rm -rf "$t"/*/.fingerprint "$t"/*/build "$t/debug" || return 1
     fi
   fi
   # No mark while this run builds: it could be killed.

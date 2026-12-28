@@ -102,7 +102,9 @@ A pass is of the commit and of nothing else:
   toolchain; the gate knows it only by the version that it gives.
 - **The build cache.** Cargo does not tell two checkouts that share a target
   directory apart. When something other than a gate has built in the gate's, or a
-  gate was killed there, the workspace's crates are built anew. Cargo goes by the
+  gate was killed there, or the caller sets something else for the crates in C
+  than the run before, every crate is built anew, those of the registry too: what
+  was set for builds that no gate vouches for is not known. Cargo goes by the
   times of the files, so the gate sets these itself: a file whose content is that
   of the run before keeps its time, any other gets the time of now. No hook of
   git's runs in the gate's checkout. A build there

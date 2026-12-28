@@ -440,6 +440,7 @@ cargo() {
         *) program tests/a.rs 0 0 0 ;;
       esac
       ;;
+    "metadata --locked") echo '{"packages": [{"name": "a"}]}' ;; # the workspace's one crate, to a gate that asks
     "test --doc")
       echo '   Doc-tests a'
       echo 'running 1 test'
@@ -1306,7 +1307,7 @@ $(grep -E '^(NEXTEST|RUST|CARGO)' "$REC/step.env")"
 
 part_tree() {
   # ---- the tree that the steps see is the commit's
-  local names head f v keep
+  local names head f g v keep
   printf '/out/\n*.o\n' >.gitignore
   echo '# lock' >Cargo.lock
   echo 'a note' >eval/note.txt
@@ -1394,19 +1395,22 @@ part_tree() {
   # ---- the build cache
   cached() { # NAME, "stay" or "go": whether the builds that are there stay
     gate pass
-    truth "$1: the workspace's builds $2" "$([ "$rc" = 0 ] && if [ "$2" = stay ]; then [ -e "$f/invoked.timestamp" ]; else [ ! -e "$f" ]; fi; echo $?)" "$out"
+    truth "$1: the builds $2, the workspace's and the registry's" \
+      "$([ "$rc" = 0 ] && if [ "$2" = stay ]; then [ -e "$f/invoked.timestamp" ] && [ -e "$g/invoked.timestamp" ]; else [ ! -e "$f" ] && [ ! -e "$g" ]; fi; echo $?)" "$out
+$(ls -d "$f" "$g" 2>&1)"
   }
-  # (The toys have no crate, so all builds count as the workspace's; gate-test.sh
-  # has real ones.)
-  build() { mkdir -p "$f" && : >"$f/invoked.timestamp"; }
+  # (The toys have no crate. The stand-in for cargo names `a` as the workspace's
+  # one, so the build of `cc` beside it is one of the registry's; gate-test.sh and
+  # gate-builds-test.sh have real ones.)
+  build() { mkdir -p "$f" "$g" && : >"$f/invoked.timestamp" && : >"$g/invoked.timestamp"; }
   # (The mark says what the caller had set for the crates in C: here nothing, and
   # this is the digest of nothing.)
   mark() { echo e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 >"$LF_GATE_DIR/target/.gate-built"; }
-  for v in .fingerprint/a-1 build/a/1/fingerprint; do # older and newer cargo
-    f="$LF_GATE_DIR/target/debug/$v"
+  for v in ".fingerprint/a-1 .fingerprint/cc-1" "build/a/1/fingerprint build/cc/1/fingerprint"; do # older and newer cargo
+    f="$LF_GATE_DIR/target/debug/${v% *}" g="$LF_GATE_DIR/target/debug/${v#* }"
     build
     rm -f "$LF_GATE_DIR/target/.gate-built"
-    cached "a build cache without the gate's mark ($v)" go
+    cached "a build cache without the gate's mark (${v% *})" go
     build && sleep 0.1 && mark
     cached "a build that is older than the mark" stay
     build
@@ -1536,6 +1540,23 @@ $(grep -e '=/nowhere$' -e '^DYLD_INSERT_LIBRARIES=' "$REC/step.env")"
   gate pass
   START=(env)
   truth "... and so are flags for the C compiler" "$([ "$rc" = 0 ] && grep -q '^GATE PASS .*; the caller sets CFLAGS\]' <<<"$out"; echo $?)" "$out"
+  # A run with such a flag that is killed while it builds leaves its builds and no
+  # mark. The next run, without the flag, names none: so it keeps none of them.
+  gate pass
+  build && sleep 0.1 && mark
+  START=(env CFLAGS=-g0)
+  start_stop
+  START=(env)
+  truth "(the run with the flag has cleared the build cache)" "$([ ! -e "$f" ] && [ ! -e "$g" ]; echo $?)" "$(cat "$TMP/out")"
+  build # as its cargo would
+  kill -KILL -- "-$GATE_PID"
+  wait_gate 30
+  gone "(the run with the flag is killed)" 2
+  rm -rf "$LF_GATE_DIR/lock"
+  gate pass
+  truth "after a run with a flag for the C compiler that was killed while it built, a run without it keeps no build, the registry's neither" \
+    "$([ "$rc" = 0 ] && grep '^GATE PASS ' <<<"$out" | grep -v 'the caller sets' >/dev/null && [ ! -e "$f" ] && [ ! -e "$g" ]; echo $?)" "$out
+$(ls -d "$f" "$g" 2>&1)"
   # Whatever else the build of the crates in C goes by: with a target or a host in
   # the name, in a form that is no name to the shell, and with nothing in it.
   local host

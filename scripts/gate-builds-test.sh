@@ -284,6 +284,9 @@ part_blocked() {
   gate --full main
   wrong_word
   locked "cargo has to wait for another build" 4 "another build ran in it when the step clippy began"
+  # (That run left no mark, and the next clears the build cache whole, cargo's
+  # lock with it: a pass of main builds it again.)
+  gate --full main
   locked "another build runs when a step has ended" 2 "another build runs in it"
 }
 # A setting for what cargo prints, wherever the caller has it: the counts are read
@@ -481,6 +484,33 @@ $(built)"
   truth "the same name with another value: compiled anew, and the test says so" \
     "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: test \[' <<<"$out"; echo $?)" "$out"
   unset "$flag"
+  # A run with the flag is killed once the C code is compiled and cargo has noted
+  # that (the crate itself is compiled after it). It leaves no mark, and so no
+  # record of the flag: the next run, without it, compiles the C code anew.
+  gate --full HEAD
+  truth "(without the flag: GATE PASS)" "$([ "$rc" = 0 ]; echo $?)" "$out"
+  : >"$TMP/before"
+  compiled() { find "$LF_GATE_DIR/target/debug" -name 'liblanternfish_c-*.rmeta' -newer "$TMP/before" 2>/dev/null; }
+  export "$flag=-DLF_FLAGGED"
+  bash "$GATE" --full HEAD >"$TMP/out" 2>&1 </dev/null &
+  G=$!
+  unset "$flag"
+  for _ in $(seq 1 6000); do
+    [ -z "$(compiled)" ] && kill -0 "$G" 2>/dev/null || break
+    sleep 0.05
+  done
+  truth "(a run with the flag is killed while it builds, after the C code)" \
+    "$([ -n "$(compiled)" ] && kill -KILL "$G" 2>/dev/null && [ -n "$(find "$LF_GATE_DIR/target/debug/build" -name libflagged.a -newer "$TMP/before")" ]; echo $?)" "$(cat "$TMP/out")"
+  wait "$G" 2>/dev/null
+  # Its guard ends what it had started, and is gone then.
+  for _ in $(seq 1 600); do
+    pgrep -f "$LF_GATE_DIR/steps" >/dev/null || break
+    sleep 0.05
+  done
+  rm -rf "$LF_GATE_DIR/lock"
+  gate --full HEAD
+  truth "the run after a killed one, without its flag, does not test with the C code that was compiled with it" \
+    "$([ "$rc" = 0 ] && grep '^GATE PASS ' <<<"$out" | grep -v 'the caller sets' >/dev/null && grep -q '^gate: the build cache is not as a gate left it: every crate is built anew$' <<<"$out"; echo $?)" "$out"
 }
 part_clones() {
   RUNNER="$GATE"
