@@ -21,7 +21,7 @@ claude plugin install lanternfish@lanternfish
 
 4. Start a new session. `/mcp` lists the server as `plugin:lanternfish:lanternfish`, and the skills are `/lanternfish:lanternfish-search` and `/lanternfish:lanternfish-fix-coverage`.
 
-To ask the server for the text of an answer without its JSON, set `text_only = true` in `client.toml`, which the plugin's `lfrg mcp` reads too, or run `lfrg mcp --text-only` from an entry of your own ([which answers keep both](mcp-clients.md#other-clients)).
+To ask the server for the text of an answer without its JSON, set `text_only = true` in `client.toml`, which the plugin's `lfrg mcp` reads too, or run `lfrg mcp --text-only` from an entry of your own; both need an `lfrg` newer than 0.2.2, and an older one refuses a `client.toml` with that key ([which answers keep both](mcp-clients.md#other-clients)).
 
 From a checkout, run `claude plugin marketplace add ./` in its top directory and install the same way. Claude Code then reads the plugin from the checkout: a change there counts from the next session, with no update.
 
