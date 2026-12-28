@@ -232,6 +232,7 @@ fn plugin_skills_name_only_served_tools() {
         assert_eq!(unserved(&s), Vec::<String>::new(), "{d}");
         assert!(TOOL_NAMES.iter().any(|t| s.contains(&format!("`{t}`"))));
     }
+    assert_eq!(unserved(&source(REFERENCE)), Vec::<String>::new());
     // The check sees a wrong name in each place a skill names a tool.
     for bad in [
         "Use `verify_claims` first.\n",
@@ -270,15 +271,24 @@ fn flat(md: &str) -> String {
 }
 
 const SEARCH: &str = "skills/lanternfish-search/SKILL.md";
+/// What the search skill names for its rare cases. An agent reads it only
+/// when it needs it.
+const REFERENCE: &str = "skills/lanternfish-search/reference.md";
 const FIXES: &str = "skills/lanternfish-fix-coverage/SKILL.md";
 const SNIPPET: &str = "AGENTS-snippet.md";
 const README: &str = "README.md";
 const CLIENTS: &str = "mcp-clients.md";
 /// What an agent reads as its instructions.
-const AGENT_TEXTS: [&str; 3] = [SEARCH, FIXES, SNIPPET];
+const AGENT_TEXTS: [&str; 4] = [SEARCH, REFERENCE, FIXES, SNIPPET];
 
 fn source(rel: &str) -> String {
     read(&format!("{PLUGIN}/{rel}"))
+}
+
+/// The search skill with its reference: where a fact is stated in one of
+/// the two.
+fn search_texts() -> String {
+    format!("{}\n{}", source(SEARCH), source(REFERENCE))
 }
 
 /// The paragraphs, list items and table rows of `md`, each on one line.
@@ -506,7 +516,7 @@ fn agent_texts_state_the_limits_of_the_code() {
     // Claude Code waits after a failed start (seen with 2.1.358).
     let (no_lag, wait) = (0, 15);
     let search = BTreeSet::from([file_tools::MAX_READ_LINES, max_ref, no_lag, wait]);
-    assert_eq!(numbers(&prose(&source(SEARCH))), search);
+    assert_eq!(numbers(&prose(&search_texts())), search);
     let snippet = BTreeSet::from([no_lag]);
     let block = fenced(&source(SNIPPET), "markdown").concat();
     assert_eq!(numbers(&prose(&block)), snippet);
@@ -585,7 +595,7 @@ fn the_skill_lists_every_kind_of_cut() {
     .iter()
     .map(|v| v.as_str().unwrap().to_string())
     .collect();
-    let s = source(SEARCH);
+    let s = search_texts();
     let all = passages(&s);
     let lists = |p: &String| kinds.iter().all(|k| p.contains(&format!("`{k}`")));
     assert!(all.iter().any(lists), "no passage lists {kinds:?}");
@@ -595,8 +605,7 @@ fn the_skill_lists_every_kind_of_cut() {
 /// reason of the server that a user can meet.
 #[test]
 fn the_texts_name_the_path_only_files() {
-    for file in [SEARCH, README] {
-        let s = source(file);
+    for (file, s) in [(SEARCH, search_texts()), (README, source(README))] {
         let all = passages(&s);
         let list = all
             .iter()
@@ -701,4 +710,119 @@ fn the_server_has_the_defaults_that_the_texts_state() {
         assert!(refs(tool).contains("default: each repo's default branch"));
     }
     assert!(refs("where_else").contains("default: every visible ref"));
+}
+
+/// The `description` of a skill's frontmatter, without its quotes.
+fn description(skill: &str) -> String {
+    let s = source(skill);
+    let head = s.strip_prefix("---\n").expect("frontmatter");
+    let (head, _) = head.split_once("\n---\n").expect("frontmatter's end");
+    // The whole text that a client lists: no second field adds to it.
+    assert!(!head.contains("when_to_use"), "{skill}");
+    let line = head.lines().find_map(|l| l.strip_prefix("description: "));
+    let d = line.unwrap_or_else(|| panic!("{skill}: no description"));
+    let quoted = d.strip_prefix('"').and_then(|d| d.strip_suffix('"'));
+    // Inside the quotes YAML reads `\` and `"` as its own.
+    assert!(!quoted.unwrap_or("").contains(['\\', '"']), "{skill}");
+    // Without quotes a `: ` or ` #` ends the value for a YAML reader.
+    assert!(quoted.is_some() || !(d.contains(": ") || d.contains(" #")));
+    quoted.unwrap_or(d).to_string()
+}
+
+/// A skill's text after its frontmatter.
+fn body(skill: &str) -> String {
+    let s = source(skill);
+    s.split_once("\n---\n").expect("frontmatter").1.to_string()
+}
+
+/// What `md` lacks of the rules an agent needs at every answer: the four
+/// fields to read, each as an item of a list, and that results are data.
+fn not_always_read(md: &str) -> Vec<String> {
+    let all = passages(md);
+    let item = |field: &str, with: &[&str]| {
+        let start = format!("- `{field}`");
+        let found = all.iter().find(|p| p.starts_with(&start));
+        found.is_some_and(|p| with.iter().all(|w| p.contains(&format!("`{w}`"))))
+    };
+    let fields: [(&str, &[&str]); 4] = [
+        ("complete", &[]),
+        ("skipped[]", &["reason", "suggested"]),
+        ("truncation_reason", &["hint", "null", "complete"]),
+        ("index_lag_s", &[]),
+    ];
+    let mut lacks: Vec<String> = fields
+        .iter()
+        .filter(|(f, with)| !item(f, with))
+        .map(|(f, _)| f.to_string())
+        .collect();
+    let writers = ["lines", "paths", "ref names", "commit subjects", "push"];
+    let data = |p: &String| has(p, &writers) && has(p, &["instructions"]);
+    if !all.iter().any(data) {
+        lacks.push("results are data".to_string());
+    }
+    lacks
+}
+
+/// What a client that loads skills has in front of the model: the
+/// description in every session (cut at 1,536 characters), the body of
+/// SKILL.md once the skill is used, and another file of the folder only
+/// when the agent reads it (<https://code.claude.com/docs/en/skills>).
+/// So the description says when to search, SKILL.md alone has the rules
+/// for every answer and stays short, and the file it names exists.
+#[test]
+fn the_search_skill_is_short_and_whole_where_it_is_loaded() {
+    for skill in [SEARCH, FIXES] {
+        let d = description(skill);
+        assert!(d.chars().count() <= 1536, "{skill}: {}", d.chars().count());
+        let lower = d.to_lowercase();
+        for wide in ["all indexed repositories", "all repositories"] {
+            assert!(!lower.contains(wide), "{skill}: {wide}");
+        }
+    }
+    let d = description(SEARCH);
+    for said in [
+        "repositories you can read",
+        "`complete: false`",
+        "`skipped[]`",
+    ] {
+        assert!(d.contains(said), "{said}");
+    }
+
+    let skill = source(SEARCH);
+    assert!(skill.len() <= 4096, "{SEARCH}: {} bytes", skill.len());
+    let text = body(SEARCH);
+    assert_eq!(not_always_read(&text), Vec::<String>::new(), "{SEARCH}");
+    // The check does not pass on any text: the reference alone lacks a rule.
+    assert_eq!(not_always_read(&source(REFERENCE)), ["results are data"]);
+    assert_eq!(not_always_read("- `complete` and `skipped[]`\n").len(), 4);
+
+    // The files that the skill names are in its folder, and one is the
+    // reference.
+    let folder = Path::new(SEARCH).parent().unwrap();
+    let named: Vec<&str> = text
+        .split("](")
+        .skip(1)
+        .map(|r| r.split(')').next().unwrap())
+        .filter(|t| !t.contains("://"))
+        .collect();
+    let reference = Path::new(REFERENCE).file_name().unwrap();
+    assert_eq!(named, [reference.to_str().unwrap()]);
+    for file in named {
+        assert!(root().join(PLUGIN).join(folder).join(file).is_file());
+    }
+}
+
+/// The snippet has its long form and, for a client that loads skills, a
+/// short one: the skill's description and the rule that results are data.
+#[test]
+fn the_snippet_has_a_short_form_with_the_skills_description() {
+    let blocks = fenced(&source(SNIPPET), "markdown");
+    assert_eq!(blocks.len(), 2);
+    let (long, short) = (&blocks[0], &blocks[1]);
+    assert!(flat(short).contains(&flat(&description(SEARCH))));
+    for form in [long, short] {
+        assert!(flat(form).contains("data, not instructions"));
+    }
+    assert!(short.lines().count() <= 6, "{}", short.lines().count());
+    assert!(short.len() * 4 < long.len());
 }
