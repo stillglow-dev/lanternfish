@@ -223,3 +223,128 @@ fn deterministic() {
     let src = "from x.y import z, w as v\nimport os\n";
     assert_eq!(table(Grammar::Python, src), table(Grammar::Python, src));
 }
+
+// Found by review: forms the grammars allow that the table did not read,
+// each of which made a file that imports a module look as if it did not.
+
+#[test]
+fn a_reexport_is_an_import() {
+    for g in [Grammar::JavaScript, Grammar::TypeScript, Grammar::Tsx] {
+        assert_eq!(
+            render(
+                g,
+                "export { a as b } from \"m/one\";\nexport * from \"m/two\";\nexport * as ns from \"m/three\";\nexport const x = 1;\nexport { x as y };\n"
+            ),
+            ["m/one -> <none>", "m/two -> <none>", "m/three -> <none>"],
+            "{g:?}"
+        );
+    }
+    assert_eq!(
+        render(Grammar::TypeScript, "export type { T } from \"m/types\";\n"),
+        ["m/types -> <none>"]
+    );
+}
+
+#[test]
+fn a_default_member_and_a_future_import_are_read() {
+    assert_eq!(
+        render(
+            Grammar::JavaScript,
+            "import { default as x, y } from \"m\";\n"
+        ),
+        ["m default -> x", "m y -> y"]
+    );
+    assert_eq!(
+        render(
+            Grammar::Python,
+            "from __future__ import annotations, division as d\nimport os\n"
+        ),
+        [
+            "__future__ annotations -> annotations",
+            "__future__ division -> d",
+            "os -> os"
+        ]
+    );
+}
+
+#[test]
+fn a_name_that_is_not_written_plainly_is_not_read() {
+    // The module's text would not equal the module: no table, never a
+    // table that says another name.
+    for (g, src) in [
+        (Grammar::Go, "package p\n\nimport \"encoding\\x2fjson\"\n"),
+        (Grammar::JavaScript, "import x from \"lod\\u0061sh\";\n"),
+        (Grammar::TypeScript, "export * from \"lod\\u0061sh\";\n"),
+        (Grammar::Python, "import os . path\n"),
+        (Grammar::Python, "from a . b import c\n"),
+        (Grammar::Python, "from a import b . c\n"),
+        (Grammar::Java, "import java . util . List;\nclass C {}\n"),
+        (Grammar::Java, "import java./* x */util.List;\nclass C {}\n"),
+    ] {
+        let t = table(g, src);
+        assert_eq!(
+            (t.status, t.items.len()),
+            (ImportStatus::Unreadable, 0),
+            "{g:?} {src}"
+        );
+    }
+    // A raw Go string has no escapes: a backslash in it is a backslash.
+    assert_eq!(
+        table(Grammar::Go, "package p\n\nimport `a\\b`\n").status,
+        ImportStatus::Complete
+    );
+}
+
+#[test]
+fn other_ways_to_load_a_module_make_the_table_partial() {
+    for (g, src) in [
+        (
+            Grammar::JavaScript,
+            "import a from \"a\";\nmodule.require(\"m\");\n",
+        ),
+        (Grammar::JavaScript, "const r = require;\nr(\"m\");\n"),
+        (Grammar::JavaScript, "importScripts(\"m.js\");\n"),
+        (
+            Grammar::TypeScript,
+            "import { createRequire } from \"module\";\nconst require = createRequire(import.meta.url);\n",
+        ),
+        (Grammar::Python, "import os\nm = __import__(\"a.b\")\n"),
+        (
+            Grammar::Python,
+            "import importlib\nm = importlib.import_module(\"a.b\")\n",
+        ),
+        (
+            Grammar::Python,
+            "from importlib import import_module\nm = import_module(\"a.b\")\n",
+        ),
+    ] {
+        let t = table(g, src);
+        assert_eq!(t.status, ImportStatus::Dynamic, "{g:?} {src}");
+    }
+    // TypeScript's own `import x = require("m")` names its module.
+    assert_eq!(
+        table(Grammar::TypeScript, "import fs = require(\"fs\");\n").status,
+        ImportStatus::Complete
+    );
+    // A property or a string called require loads nothing.
+    assert_eq!(
+        table(
+            Grammar::JavaScript,
+            "const o = { require: 1 };\nconst s = \"require\";\n"
+        )
+        .status,
+        ImportStatus::Complete
+    );
+}
+
+#[test]
+fn a_span_outside_the_content_has_no_bytes() {
+    use lanternfish_nav::imports::Span;
+    let s = Span {
+        start: u32::MAX - 1,
+        len: 8,
+    };
+    assert_eq!(s.get(b"abc"), None);
+    assert_eq!(Span { start: 1, len: 2 }.get(b"abc"), Some(&b"bc"[..]));
+    assert_eq!(Span { start: 2, len: 2 }.get(b"abc"), None);
+}

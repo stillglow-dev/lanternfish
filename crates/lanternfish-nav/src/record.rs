@@ -339,7 +339,9 @@ impl NavRecord {
         let mut defs = Vec::with_capacity(n);
         let mut prev = 0u64;
         for _ in 0..n {
-            let start = prev + r.var()?;
+            let start = prev
+                .checked_add(r.var()?)
+                .ok_or(RecordError("offset overflow"))?;
             let len = r.var()?;
             let kind = DefKind::from_code(r.byte()?).ok_or(RecordError("unknown kind"))?;
             defs.push(Def {
@@ -353,7 +355,9 @@ impl NavRecord {
         let mut noncode = Vec::with_capacity(n);
         let mut end = 0u64;
         for _ in 0..n {
-            let start = end + r.var()?;
+            let start = end
+                .checked_add(r.var()?)
+                .ok_or(RecordError("offset overflow"))?;
             let len = r.var()?;
             let class = match r.byte()? {
                 0 => SpanClass::Comment,
@@ -371,7 +375,9 @@ impl NavRecord {
         let mut errors = Vec::with_capacity(n);
         let mut end = 0u64;
         for _ in 0..n {
-            let start = end + r.var()?;
+            let start = end
+                .checked_add(r.var()?)
+                .ok_or(RecordError("offset overflow"))?;
             let len = r.var()?;
             errors.push(ErrorSpan {
                 start: u32_of(start)?,
@@ -394,7 +400,9 @@ impl NavRecord {
         let mut items = Vec::with_capacity(n);
         let mut prev = 0u64;
         for _ in 0..n {
-            let start = prev + r.var()?;
+            let start = prev
+                .checked_add(r.var()?)
+                .ok_or(RecordError("offset overflow"))?;
             let module = r.span_at(start)?;
             let form = r.byte()?;
             if form & !0b111 != 0 {

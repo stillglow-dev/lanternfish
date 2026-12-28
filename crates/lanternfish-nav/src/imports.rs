@@ -29,6 +29,8 @@
 //! | JS/TS `import * as ns from "m"` | `m` | none | `ns` |
 //! | JS/TS `import {a as b} from "m"` | `m` | `a` | `b` |
 //! | JS/TS `import "m"` | `m` | none | [`Local::Unbound`] |
+//! | JS/TS `export … from "m"` | `m` | none | [`Local::Unbound`] |
+//! | Python `from __future__ import a` | `__future__` | `a` | `a` |
 //!
 //! A module range excludes the quotes of a string. The Go package name of
 //! an import without an alias is not in the file, so its local name is
@@ -37,9 +39,12 @@
 //! Not complete, so never a ground for "this file does not import it":
 //! a file with parse errors or an import statement of a form that is not
 //! read, more than [`MAX_IMPORTS`] imports, a grammar
-//! without import extraction (Rust, C, C++), and a JavaScript or
-//! TypeScript file that calls `require(` or `import(`, whose modules are
-//! not listed here.
+//! without import extraction (Rust, C, C++), a JavaScript or TypeScript
+//! file that uses `require`, `import(` or `importScripts`, and a Python
+//! file that uses `__import__` or `import_module`, whose modules are not
+//! listed here. A name that is not written plainly (an escape in a
+//! string, a space or a comment inside a dotted name) is a form that is
+//! not read: its bytes would not be the module's name.
 
 use tree_sitter::Node;
 
@@ -57,9 +62,16 @@ pub struct Span {
 }
 
 impl Span {
-    /// The bytes of `content` this span covers.
+    /// The bytes of `content` this span covers; none when the span is
+    /// not inside `content` (a record made for other bytes).
+    pub fn get<'a>(&self, content: &'a [u8]) -> Option<&'a [u8]> {
+        let start = self.start as usize;
+        content.get(start..start.checked_add(self.len as usize)?)
+    }
+
+    /// [`Span::get`], empty when the span is not inside `content`.
     pub fn of<'a>(&self, content: &'a [u8]) -> &'a [u8] {
-        &content[self.start as usize..(self.start + self.len) as usize]
+        self.get(content).unwrap_or_default()
     }
 }
 
@@ -215,6 +227,11 @@ impl Out<'_> {
         let text = &self.content[start..end];
         match (text.first(), text.last()) {
             (Some(a), Some(b)) if text.len() >= 2 && a == b && b"\"'`".contains(a) => {
+                // An escape spells a name its bytes do not show
+                // (`"encoding\x2fjson"`). A Go raw string has none.
+                if *a != b'`' && text.contains(&b'\\') {
+                    return Err(Unread);
+                }
                 span(start + 1, end - 1)
             }
             _ => Err(Unread),
@@ -232,6 +249,37 @@ fn span(start: usize, end: usize) -> Result<Span, Unread> {
 
 fn span_of(node: Node<'_>) -> Result<Span, Unread> {
     span(node.start_byte(), node.end_byte())
+}
+
+/// The range of a dotted name, when its bytes are the name: the grammars
+/// allow spaces, line breaks and comments between the parts
+/// (`java . util`, `os . path`), and such a range would not read as the
+/// module it names.
+fn dotted(node: Node<'_>, out: &Out<'_>) -> Result<Span, Unread> {
+    let text = &out.content[node.start_byte()..node.end_byte()];
+    if text
+        .iter()
+        .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'#' | b'\\' | b'*'))
+    {
+        return Err(Unread);
+    }
+    span_of(node)
+}
+
+/// The first direct child of this kind (named or not).
+fn child_of_kind<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+    let mut c = node.walk();
+    if c.goto_first_child() {
+        loop {
+            if c.node().kind() == kind {
+                return Some(c.node());
+            }
+            if !c.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+    None
 }
 
 /// The named children of `node`, with the field each is in.
@@ -283,16 +331,58 @@ impl Family {
             (Family::Go, "import_spec") => go_spec(node, out),
             (Family::Java, "import_declaration") => java_import(node, out),
             (Family::Python, "import_statement") => python_import(node, out),
-            (Family::Python, "import_from_statement") => python_from(node, out),
+            (Family::Python, "import_from_statement") => python_from(node, out, None),
+            (Family::Python, "future_import_statement") => {
+                let module = child_of_kind(node, "__future__").ok_or(Unread)?;
+                python_from(node, out, Some(span_of(module)?))
+            }
+            (Family::Python, "identifier") => {
+                // `__import__("m")`, `importlib.import_module("m")`: a
+                // module that is not listed. Any use of the names counts;
+                // one inside an import statement is not walked.
+                let text = &out.content[node.start_byte()..node.end_byte()];
+                if text == b"__import__" || text == b"import_module" {
+                    out.dynamic = true;
+                }
+                return Ok(false);
+            }
             (Family::Js, "import_statement") => js_import(node, out),
+            (Family::Js, "export_statement") => {
+                // `export … from "m"` loads m; another export is walked.
+                let Some(source) = node.child_by_field_name("source") else {
+                    return Ok(false);
+                };
+                let module = out.unquoted(source)?;
+                out.push(module, None, Local::Unbound);
+                Ok(())
+            }
             (Family::Js, "call_expression") => {
-                // `require(...)` and `import(...)` load a module that is
-                // not listed. The arguments are still walked.
-                if let Some(f) = node.child_by_field_name("function") {
-                    let text = &out.content[f.start_byte()..f.end_byte()];
-                    if f.kind() == "import" || (f.kind() == "identifier" && text == b"require") {
-                        out.dynamic = true;
-                    }
+                // `import(...)` loads a module that is not listed. The
+                // arguments are still walked.
+                if node
+                    .child_by_field_name("function")
+                    .is_some_and(|f| f.kind() == "import")
+                {
+                    out.dynamic = true;
+                }
+                return Ok(false);
+            }
+            (Family::Js, "identifier") => {
+                // `require` however it is used (called, passed on, made
+                // with `createRequire`) and `importScripts` load modules
+                // that are not listed.
+                let text = &out.content[node.start_byte()..node.end_byte()];
+                if text == b"require" || text == b"importScripts" {
+                    out.dynamic = true;
+                }
+                return Ok(false);
+            }
+            (Family::Js, "member_expression") => {
+                // `module.require(...)`.
+                if let Some(p) = node.child_by_field_name("property")
+                    && &out.content[p.start_byte()..p.end_byte()] == b"require"
+                {
+                    out.dynamic = true;
                 }
                 return Ok(false);
             }
@@ -327,6 +417,8 @@ fn java_import(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
     let (Some(name), None) = (names.next(), names.next()) else {
         return Err(Unread);
     };
+    // The whole name, plainly written.
+    dotted(name, out)?;
     if wildcard {
         out.push(span_of(name)?, None, Local::Wildcard);
         return Ok(());
@@ -350,16 +442,16 @@ fn java_import(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
 
 /// `name` or `name as alias` in a Python import list: the name and what
 /// it is bound to.
-fn python_name(node: Node<'_>) -> Result<(Span, Span), Unread> {
+fn python_name(node: Node<'_>, out: &Out<'_>) -> Result<(Span, Span), Unread> {
     match node.kind() {
         "dotted_name" => {
-            let s = span_of(node)?;
+            let s = dotted(node, out)?;
             Ok((s, s))
         }
         "aliased_import" => {
             let name = node.child_by_field_name("name").ok_or(Unread)?;
             let alias = node.child_by_field_name("alias").ok_or(Unread)?;
-            Ok((span_of(name)?, span_of(alias)?))
+            Ok((dotted(name, out)?, span_of(alias)?))
         }
         _ => Err(Unread),
     }
@@ -369,7 +461,7 @@ fn python_import(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
     let mut any = false;
     for (field, child) in named_children(node) {
         if field == Some("name") {
-            let (module, local) = python_name(child)?;
+            let (module, local) = python_name(child, out)?;
             out.push(module, None, Local::Named(local));
             any = true;
         } else if !matches!(child.kind(), "comment" | "line_continuation") {
@@ -379,14 +471,19 @@ fn python_import(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
     if any { Ok(()) } else { Err(Unread) }
 }
 
-fn python_from(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
-    let module = span_of(node.child_by_field_name("module_name").ok_or(Unread)?)?;
+/// `from module import names`; `future` is the module of a
+/// `from __future__ import`, which has no `module_name` field.
+fn python_from(node: Node<'_>, out: &mut Out<'_>, future: Option<Span>) -> Result<(), Unread> {
+    let module = match future {
+        Some(m) => m,
+        None => dotted(node.child_by_field_name("module_name").ok_or(Unread)?, out)?,
+    };
     let mut any = false;
     for (field, child) in named_children(node) {
         match (field, child.kind()) {
             (Some("module_name"), _) | (None, "comment" | "line_continuation") => {}
             (Some("name"), _) => {
-                let (member, local) = python_name(child)?;
+                let (member, local) = python_name(child, out)?;
                 out.push(module, Some(member), Local::Named(local));
                 any = true;
             }
@@ -450,8 +547,10 @@ fn js_import(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
                             "import_specifier" => {
                                 let name = spec.child_by_field_name("name").ok_or(Unread)?;
                                 let local = spec.child_by_field_name("alias").unwrap_or(name);
-                                if !matches!(name.kind(), "identifier" | "type_identifier")
-                                    || !matches!(local.kind(), "identifier" | "type_identifier")
+                                if !matches!(
+                                    name.kind(),
+                                    "identifier" | "type_identifier" | "default"
+                                ) || !matches!(local.kind(), "identifier" | "type_identifier")
                                 {
                                     // `import { "a b" as c }`: a string name.
                                     return Err(Unread);

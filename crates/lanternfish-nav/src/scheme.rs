@@ -16,7 +16,7 @@ use crate::queries::{CRATE_VERSIONS, IGNORED_DIRECTIVES, language, spec};
 
 /// The record encoding version (`record.rs`). Bump on any change to the
 /// encoding or to what `extract` puts in a record.
-pub const RECORD_FORMAT: u32 = 2;
+pub const RECORD_FORMAT: u32 = 3;
 
 /// The worker protocol version (`protocol.rs`), sent in the handshake.
 pub const PROTOCOL: u32 = 1;
