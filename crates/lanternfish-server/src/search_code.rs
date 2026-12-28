@@ -1029,7 +1029,7 @@ fn answer(
     let spans = a.spans.then(|| a.lines_per_file.unwrap_or(usize::MAX));
     // Pages are offered for `matches` and `files` on this engine only.
     let count_cap_hint = c.mode == Mode::RepoCounts
-        && (paging.is_some() || core.toolset().arm() == crate::toolset::Arm::Default);
+        && (paging.is_some() || core.toolset().arm().answers_as_default());
     let paging = paging.filter(|_| c.mode != Mode::RepoCounts && core.backend_name().is_none());
     // The arm's weight table: `r2` on the default arm, `r1` everywhere
     // else (D44 item 2: a frozen arm's answers never change).
