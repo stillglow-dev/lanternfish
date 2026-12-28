@@ -283,6 +283,58 @@ fn rule_3_without_refs_only_default_branches() {
 }
 
 #[test]
+fn rule_3_says_that_a_rev_term_stands_for_refs() {
+    // The text: the rule, the query string's terms and `refs` name `rev:`.
+    let t = toolset(Arm::Lean, false);
+    let text = t.instructions();
+    let r = rule(&text, &["Without `refs`", "default branch"]);
+    assert!(r.contains("rev:") && r.contains("zoekt"), "{r}");
+    let defs = t.definitions();
+    let props = &defs[0]["inputSchema"]["properties"];
+    assert_eq!(name(&defs[0]), "search_code");
+    for arg in ["syntax", "refs"] {
+        let d = props[arg]["description"].as_str().unwrap();
+        assert!(d.contains("rev:"), "{arg}: {d}");
+    }
+    assert!(
+        props["refs"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("not both")
+    );
+    // The code: without `refs` and without rev:, default branches only;
+    // a rev: term of a query string names the refs instead; both together
+    // are refused; outside a query string rev: is text.
+    let c = core(Arm::Lean, false);
+    let refs = |args: Value| -> Vec<String> {
+        let a = call(&c, "search_code", &args);
+        let rows = a["ok"]["results"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{a}"));
+        rows.iter()
+            .map(|r| r["ref"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let plain = refs(json!({"query": "Handler", "syntax": "zoekt"}));
+    assert!(!plain.is_empty());
+    assert!(plain.iter().all(|r| r == "refs/heads/main"), "{plain:?}");
+    let rev = refs(json!({"query": "rev:release-1.0 Handler", "syntax": "zoekt"}));
+    assert!(!rev.is_empty());
+    assert!(rev.iter().all(|r| r == "refs/heads/release-1.0"), "{rev:?}");
+    let both = call(
+        &c,
+        "search_code",
+        &json!({"query": "rev:release-1.0 Handler", "syntax": "zoekt", "refs": ["main"]}),
+    );
+    assert_eq!(outcome(&both), "invalid_argument", "{both}");
+    assert_eq!(
+        both["err"]["error"]["detail"],
+        json!("rev: in the query and the refs parameter are both set")
+    );
+    assert!(refs(json!({"query": "rev:release-1.0 Handler"})).is_empty());
+}
+
+#[test]
 fn rule_4_a_cursor_means_more_rows() {
     let t = toolset(Arm::Lean, false).instructions();
     let r = rule(&t, &["`cursor`", "same arguments"]);
@@ -523,6 +575,369 @@ fn each_lean_tool_answers_as_the_default_arm_does() {
         assert!(called.contains(&"/ok/cursor"), "{called:?}");
         assert_eq!(called.contains(&"/ok/results/cursor"), nav, "{called:?}");
     }
+}
+
+// -------------------------------------------------------------------- hints
+
+/// Every tool name a server of some arm can list.
+fn every_tool_name() -> Vec<&'static str> {
+    tools::TOOL_NAMES
+        .into_iter()
+        .chain(lanternfish_server::deps::DEPS_TOOL_NAMES)
+        .chain(AGENT_TOOL_NAMES)
+        .chain(NAV_TOOL_NAMES)
+        .chain([OUTLINE])
+        .chain(lanternfish_server::history::TOOL_NAMES)
+        .collect()
+}
+
+/// A walk over the lean arm's tools: [`calls`], then calls that fail (a
+/// directory, a missing path, a missing ref, an unknown repository, a file
+/// that is not text, a query term that is refused) and calls whose answer
+/// is cut or empty. Each with the error code it answers, or `ok`.
+fn walk() -> Vec<(&'static str, Value, &'static str)> {
+    let zoekt = |q: &str| json!({"query": q, "syntax": "zoekt"});
+    let alpha = |path: &str| json!({"repo": "fixtures/alpha", "path": path});
+    let edge = |path: &str| json!({"repo": "fixtures/edge", "path": path});
+    let mut walk: Vec<(&'static str, Value, &'static str)> = calls()
+        .into_iter()
+        .map(|(tool, args)| (tool, args, ""))
+        .collect();
+    walk.extend([
+        // A directory, a missing path, a missing ref, an unknown repo.
+        ("read_file", alpha("src"), "not_a_file"),
+        ("read_file", edge("dir with space"), "not_a_file"),
+        ("read_file", alpha("src/none.go"), "unknown_path"),
+        (
+            "read_file",
+            json!({"repo": "fixtures/alpha", "path": "README.md", "ref": "none"}),
+            "unknown_ref",
+        ),
+        ("read_file", edge("README.md"), "unknown_path"),
+        (
+            "read_file",
+            json!({"repo": "fixtures/none", "path": "README.md"}),
+            "unknown_repo",
+        ),
+        // Path-only files, each with its reason.
+        ("read_file", edge("link_to_crlf"), "not_text"),
+        ("read_file", edge("binary.bin"), "not_text"),
+        ("read_file", edge("too_large.txt"), "not_text"),
+        ("read_file", edge("assets/model.bin"), "not_text"),
+        // A window past the end, a bad window, and a cut one.
+        (
+            "read_file",
+            json!({"repo": "fixtures/alpha", "path": "README.md", "offset": 9999}),
+            "invalid_argument",
+        ),
+        (
+            "read_file",
+            json!({"repo": "fixtures/alpha", "path": "README.md", "offset": 0}),
+            "invalid_argument",
+        ),
+        (
+            "read_file",
+            json!({"repo": "fixtures/alpha", "path": "src/main.go", "limit": 2}),
+            "ok",
+        ),
+        ("read_file", edge("empty.txt"), "ok"),
+        // Query terms the server refuses, each with a hint.
+        (
+            "search_code",
+            zoekt("author:ann Handler"),
+            "unsupported_query",
+        ),
+        (
+            "search_code",
+            zoekt("type:commit Handler"),
+            "unsupported_query",
+        ),
+        (
+            "search_code",
+            zoekt("Rev:main Handler"),
+            "unsupported_query",
+        ),
+        (
+            "search_code",
+            zoekt("context:global Handler"),
+            "unsupported_query",
+        ),
+        (
+            "search_code",
+            zoekt("sym:healthHandler"),
+            "unsupported_query",
+        ),
+        ("search_code", zoekt("select:repo Handler"), "ok"),
+        ("search_code", zoekt("file:\\.go$"), "invalid_query"),
+        ("search_code", zoekt("-Handler"), "invalid_query"),
+        (
+            "search_code",
+            zoekt("repo:alpha@v1.0 Handler"),
+            "unsupported_query",
+        ),
+        ("search_code", zoekt("rev:* Handler"), "unsupported_query"),
+        ("search_code", zoekt("(Handler"), "invalid_query"),
+        // A missing ref, an unknown repo, an empty answer, cut answers.
+        (
+            "search_code",
+            json!({"query": "Handler", "refs": ["none"]}),
+            "ok",
+        ),
+        (
+            "search_code",
+            json!({"query": "Handler", "refs": ["*"]}),
+            "invalid_ref",
+        ),
+        ("search_code", json!({"query": "NO_SUCH_TEXT_q9"}), "ok"),
+        ("search_code", json!({"query": ""}), "invalid_query"),
+        (
+            "search_code",
+            json!({"query": "e", "k": 1, "per_repo_limit": 1}),
+            "ok",
+        ),
+        (
+            "search_code",
+            json!({"query": "e", "k": 2, "mode": "files", "refs": ["refs/heads/*"]}),
+            "ok",
+        ),
+        ("search_code", json!({"query": "BINARY_MARKER"}), "ok"),
+        (
+            "search_code",
+            json!({"query": "e", "k": 1, "on_incomplete": "error"}),
+            "ok",
+        ),
+        ("glob", json!({"pattern": "**/*.nothing"}), "ok"),
+        ("glob", json!({"pattern": "**/*", "k": 1}), "ok"),
+        ("glob", json!({"pattern": "src/**"}), "ok"),
+        ("glob", json!({"pattern": "**/*", "refs": ["none"]}), "ok"),
+        (
+            "glob",
+            json!({"pattern": "**/*", "scope": {"repos": ["fixtures/none"]}}),
+            "ok",
+        ),
+        (
+            "glob",
+            json!({"pattern": "a/**/**b[", "k": 1}),
+            "invalid_glob",
+        ),
+        (
+            "glob",
+            json!({"pattern": "**/*", "k": 1, "on_incomplete": "error"}),
+            "",
+        ),
+        (
+            "list_refs",
+            json!({"repo": "fixtures/none"}),
+            "unknown_repo",
+        ),
+        (
+            "list_refs",
+            json!({"repo": "fixtures/alpha", "glob": "refs/heads/zz*"}),
+            "ok",
+        ),
+        (
+            "list_refs",
+            json!({"repo": "fixtures/alpha", "glob": "zz*"}),
+            "invalid_ref",
+        ),
+        (
+            "list_refs",
+            json!({"repo": "fixtures/alpha", "contains_commit": "abc"}),
+            "invalid_commit",
+        ),
+        (
+            "list_refs",
+            json!({"repo": "fixtures/alpha",
+                   "contains_commit": "0123456789abcdef0123456789abcdef01234567"}),
+            "",
+        ),
+        ("list_repos", json!({"match": "zzzz"}), "ok"),
+        ("list_repos", json!({"limit": 1}), "ok"),
+        ("list_repos", json!({"limit": 0}), "invalid_argument"),
+        ("list_repos", json!({"after": "fixtures/zzzz"}), "ok"),
+        (
+            "lf_nav_definitions",
+            json!({"symbol": "noSuchSymbolQ9"}),
+            "ok",
+        ),
+        (
+            "lf_nav_definitions",
+            json!({"symbol": "healthHandler", "repo": "fixtures/none"}),
+            "unknown_repo",
+        ),
+        (
+            "lf_nav_definitions",
+            json!({"symbol": "healthHandler", "repo": "fixtures/alpha", "ref": "none"}),
+            "unknown_ref",
+        ),
+        (
+            "lf_nav_definitions",
+            json!({"symbol": "health handler"}),
+            "invalid_argument",
+        ),
+        (
+            "lf_nav_references",
+            json!({"symbol": "healthHandler", "scope": "deps_of_repo",
+                   "repo": "fixtures/alpha"}),
+            "",
+        ),
+        (
+            "lf_nav_references",
+            json!({"symbol": "healthHandler", "limit": 1, "refs": ["refs/heads/*"]}),
+            "ok",
+        ),
+        (
+            "lf_nav_references",
+            json!({"symbol": "healthHandler", "path": "**/*.nothing"}),
+            "ok",
+        ),
+    ]);
+    walk
+}
+
+/// `ok`, or the error's code.
+fn outcome(answer: &Value) -> &str {
+    match answer.pointer("/err/error/code") {
+        Some(code) => code.as_str().unwrap(),
+        None => "ok",
+    }
+}
+
+/// The walk's answers on `arm`, one call and its answer after the other,
+/// tokens replaced ([`same_run`]).
+fn walked(arm: Arm, nav: bool) -> Vec<(String, Value)> {
+    let c = core(arm, nav);
+    let mut unexpected = Vec::new();
+    let answers = walk()
+        .into_iter()
+        .filter(|(tool, ..)| nav || !tool.starts_with("lf_nav_"))
+        .map(|(tool, args, want)| {
+            let a = call(&c, tool, &args);
+            if !want.is_empty() && outcome(&a) != want {
+                unexpected.push(format!("{tool} {args}: not {want}: {a:.300}"));
+            }
+            (format!("{tool} {args}"), a)
+        })
+        .collect();
+    assert!(unexpected.is_empty(), "{arm}:\n{}", unexpected.join("\n"));
+    answers
+}
+
+#[test]
+fn no_answer_of_the_walk_names_a_tool_the_lean_arm_lacks() {
+    for nav in [false, true] {
+        let names = toolset(Arm::Lean, nav).names();
+        let lacked: Vec<&str> = every_tool_name()
+            .into_iter()
+            .filter(|n| !names.contains(n))
+            .collect();
+        assert!(lacked.contains(&"list_tree") && lacked.contains(&"explain_query"));
+        assert_eq!(lacked.contains(&NAV_TOOL_NAMES[0]), !nav);
+        let answers = walked(Arm::Lean, nav);
+        let mut seen: Vec<&str> = Vec::new();
+        let (mut cut, mut empty, mut hints) = (0, 0, 0);
+        for (called, a) in &answers {
+            // The whole answer as it is sent: the text, and every string of
+            // the envelope or the error (hints, details, skipped entries).
+            let sent = a.to_string();
+            for n in &lacked {
+                assert!(!sent.contains(n), "nav {nav}: {called} names {n}: {a}");
+            }
+            seen.push(outcome(a));
+            hints += usize::from(a.pointer("/err/error/hint").is_some());
+            let ok = &a["ok"];
+            cut += usize::from(
+                ok["complete"] == json!(false)
+                    || ok.get("cursor").is_some()
+                    || ok["skipped"].as_array().is_some_and(|s| !s.is_empty()),
+            );
+            empty += usize::from(
+                ok["results"].as_array().is_some_and(Vec::is_empty)
+                    || a["text"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("(no results)")),
+            );
+        }
+        // The walk met every kind of answer it is there for.
+        for code in [
+            "ok",
+            "not_a_file",
+            "unknown_path",
+            "unknown_ref",
+            "unknown_repo",
+            "not_text",
+            "unsupported_query",
+            "invalid_argument",
+            "incomplete",
+        ] {
+            assert!(seen.contains(&code), "nav {nav}: no {code} in {seen:?}");
+        }
+        assert!(
+            cut >= 4 && empty >= 3 && hints >= 15,
+            "{cut} {empty} {hints}"
+        );
+    }
+}
+
+#[test]
+fn the_lean_nav_text_offers_no_scope_that_needs_a_graph() {
+    // The arm takes no dependency graph (`Toolset::new` refuses one where
+    // `has_deps` is false), so the two graph scopes are always refused.
+    assert!(!Arm::Lean.has_deps());
+    let c = core(Arm::Lean, true);
+    for d in toolset(Arm::Lean, true).definitions() {
+        if !NAV_TOOL_NAMES.contains(&name(&d)) {
+            continue;
+        }
+        let props = d["inputSchema"]["properties"].as_object().unwrap();
+        // The schema is the default arm's: the values stay listed.
+        let scopes = props["scope"]["enum"].as_array().unwrap();
+        for scope in ["deps_of_repo", "dependents"] {
+            assert!(scopes.contains(&json!(scope)));
+            let a = call(
+                &c,
+                name(&d),
+                &json!({"symbol": "healthHandler", "scope": scope, "repo": "fixtures/alpha"}),
+            );
+            assert_eq!(
+                a["err"]["error"]["detail"],
+                json!(lanternfish_server::nav::NO_GRAPH),
+                "{a}"
+            );
+            // No text offers it: where it is named, it is as refused.
+            assert!(!d["description"].as_str().unwrap().contains(scope));
+            for (arg, s) in props {
+                let text = s["description"].as_str().unwrap_or("");
+                assert!(
+                    !text.contains(scope) || (arg == "scope" && text.contains("refused")),
+                    "{}.{arg}: {text}",
+                    name(&d)
+                );
+            }
+        }
+    }
+    assert!(!toolset(Arm::Lean, true).instructions().contains("depend"));
+}
+
+#[test]
+fn the_walk_on_the_default_arm_answers_as_it_did() {
+    // Recorded before any hint was worded for the calling arm: the default
+    // arm lists every tool a hint names, so nothing it answers moved. The
+    // file holds the walk with nav, then the answers that differ without.
+    let entry = |(called, a): &(String, Value)| format!("{called}\n{}\n", same_run(a));
+    let on: Vec<String> = walked(Arm::Default, true).iter().map(entry).collect();
+    let mut text = on.concat();
+    text.push_str("-- without nav, where the answer differs --\n");
+    let mut same = 0;
+    for e in walked(Arm::Default, false).iter().map(entry) {
+        if on.contains(&e) {
+            same += 1;
+        } else {
+            text.push_str(&e);
+        }
+    }
+    assert!(same > 50, "{same}");
+    check_golden("hint_walk_default.txt", &text);
 }
 
 // ----------------------------------------------------------------- refusals
