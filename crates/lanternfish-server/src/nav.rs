@@ -1921,6 +1921,9 @@ mod tests {
                 },
             ],
             errors: vec![ErrorSpan { start: 40, len: 10 }],
+            imports: lanternfish_nav::ImportTable::unknown(
+                lanternfish_nav::ImportStatus::Unreadable,
+            ),
         }))
     }
 
@@ -1950,6 +1953,9 @@ mod tests {
                     len: 1,
                 })
                 .collect(),
+            imports: lanternfish_nav::ImportTable::unknown(
+                lanternfish_nav::ImportStatus::Unreadable,
+            ),
         }));
         let t = std::time::Instant::now();
         let mut code = 0u32;

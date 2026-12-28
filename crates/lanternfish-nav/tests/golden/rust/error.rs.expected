@@ -1,3 +1,4 @@
 status ok has_errors true
 def function good 1:4
 error 2:1-4:1
+imports Unsupported

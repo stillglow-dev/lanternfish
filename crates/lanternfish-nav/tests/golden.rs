@@ -2,7 +2,7 @@
 //!
 //! Each file under `tests/golden/<grammar>/` is extracted and rendered
 //! (status, defs with kind and position, comment and string spans, error
-//! regions); the rendering must equal `<file>.expected`. Set
+//! regions, the import table); the rendering must equal `<file>.expected`. Set
 //! `LANTERNFISH_NAV_BLESS=1` to rewrite the expected files, then review the
 //! diff by hand.
 //!
@@ -70,6 +70,26 @@ fn render(r: &NavRecord, content: &[u8]) -> String {
             "error {}-{}\n",
             pos(content, e.start),
             pos(content, e.start + e.len)
+        );
+    }
+    let text =
+        |sp: &lanternfish_nav::imports::Span| String::from_utf8_lossy(sp.of(content)).into_owned();
+    s += &format!("imports {:?}\n", r.imports.status);
+    for i in &r.imports.items {
+        let member = i
+            .member
+            .as_ref()
+            .map_or(String::new(), |m| format!(" {}", text(m)));
+        let local = match &i.local {
+            lanternfish_nav::Local::Named(sp) => text(sp),
+            lanternfish_nav::Local::Implicit => "<implicit>".into(),
+            lanternfish_nav::Local::Wildcard => "<*>".into(),
+            lanternfish_nav::Local::Unbound => "<none>".into(),
+        };
+        s += &format!(
+            "import {}{member} -> {local} {}\n",
+            text(&i.module),
+            pos(content, i.module.start)
         );
     }
     s

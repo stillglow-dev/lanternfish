@@ -9,7 +9,7 @@
 //!   definition queries, comment and string kinds (§4.2).
 //! - [`extract`]: one parse into a [`NavRecord`] (§4.1).
 //! - [`imports`]: the import table of a parsed file, the input of
-//!   import-aware references (not stored yet).
+//!   import-aware references; part of the record.
 //! - [`limits`]: `NavLimits` and the pre-scans (§4.4).
 //! - [`record`]: the record and its encoding (§4.5).
 //! - [`scheme`]: the nav scheme id (§6.2).

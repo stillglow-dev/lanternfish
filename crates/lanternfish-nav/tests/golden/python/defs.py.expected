@@ -15,3 +15,4 @@ string 12:16-12:19 "f\"x"
 string 12:26-12:28 "y\""
 string 16:5-16:20 "\"\"\"docstring\"\"\""
 string 17:12-17:20 "'single'"
+imports Complete
