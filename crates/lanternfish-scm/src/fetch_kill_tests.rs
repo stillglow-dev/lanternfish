@@ -912,7 +912,9 @@ fn something_git_started_lives(refs: Refs) {
 }
 
 /// Without the lease nothing is removed: never taken, released, or lost
-/// because its lock file was replaced during the fetch.
+/// because its lock file was replaced during the fetch. In a reftable mirror
+/// that holds for the locks of the tables too, which the killed git left
+/// with its process id beside them.
 #[test]
 fn nothing_is_removed_without_the_lease() {
     without_the_lease(Refs::Files);
@@ -928,7 +930,7 @@ fn without_the_lease(refs: Refs) {
         let x = Fix::new(refs);
         x.r.advance(MAIN);
         let lease = lanternfish_core::lease::lock_path(&x.m.dir);
-        let (_l, script) = match case {
+        let (_l, mut script) = match case {
             "never" => (None, String::new()),
             "released" => {
                 drop(x.f.lock(&x.m).unwrap());
@@ -939,11 +941,73 @@ fn without_the_lease(refs: Refs) {
                 format!(r#": >"$H/new"; mv "$H/new" '{}'"#, lease.display()),
             ),
         };
+        if refs == Refs::Table {
+            script = format!("{script}\n{COMPACTS}\nlock \"$NEW\" $PPID; lock \"$OLD\" $PPID");
+        }
         x.killed_over_cap(&[MAIN], &script);
         let left = x.stop.left();
         for name in [&x.main_lock(), "objects/pack/tmp_idx_Hook01"] {
             assert!(left.contains(&name.into()), "{case}: {left:?}");
         }
+        let tables = left.iter().filter(|n| n.starts_with("reftable/0x"));
+        let tables: Vec<_> = tables.filter(|n| n.ends_with(".ref.lock")).collect();
+        let new = tables.iter().filter(|n| n.contains("0badcafe")).count();
+        let want = if refs == Refs::Table { (2, 1) } else { (0, 0) };
+        assert_eq!((tables.len(), new), want, "{case}: {left:?}");
+        // Each still has its pid file: `left` names one only without its lock.
+        let alone = |n: &&String| n.starts_with("reftable/0x") && n.ends_with("~pid.lock");
+        assert!(!left.iter().any(|n| alone(&n)), "{case}: {left:?}");
+    }
+}
+
+/// No reftable: no lock of a table. Something else in its place cannot be
+/// listed, which is not the same as nothing there.
+#[test]
+fn the_locks_of_tables_are_none_only_where_there_is_no_reftable() {
+    let d = tempfile::tempdir().unwrap();
+    assert_eq!(super::table_locks(d.path()), Some(Default::default()));
+    std::fs::write(d.path().join("reftable"), "").unwrap();
+    assert_eq!(super::table_locks(d.path()), None);
+    std::fs::remove_file(d.path().join("reftable")).unwrap();
+    std::fs::create_dir(d.path().join("reftable")).unwrap();
+    for name in ["a.ref.lock", "b.ref~pid.lock", "tables.list.lock", "c.ref"] {
+        std::fs::write(d.path().join("reftable").join(name), "").unwrap();
+    }
+    let want = ["reftable/a.ref", "reftable/b.ref"].map(String::from);
+    assert_eq!(super::table_locks(d.path()), Some(want.into()));
+}
+
+/// Where the tables could not be listed before the fetch, or cannot be after
+/// it, nothing says which locks of tables are this fetch's: none is removed.
+/// The lock of the ref goes as ever. What is not a folder cannot be listed,
+/// whoever asks.
+#[test]
+fn no_lock_of_a_table_is_removed_where_the_tables_cannot_be_listed() {
+    const TABLE: &str = "reftable/0x000000000002-0x000000000002-0badcafe.ref";
+    for before in [true, false] {
+        let x = Fix::new(Refs::Files);
+        x.r.advance(MAIN);
+        let _l = x.f.lock(&x.m).unwrap();
+        let in_place = x.m.dir.join("reftable");
+        let script = if before {
+            std::fs::write(&in_place, "").unwrap();
+            r#"rm "$M/reftable"; mkdir "$M/reftable"
+               : >"$M/$T.lock"; printf 'pid %s\n' "$PPID" >"$M/$T~pid.lock""#
+        } else {
+            r#": >"$M/reftable""#
+        };
+        x.killed_over_cap(&[MAIN], &format!("T={TABLE}\n{script}"));
+        let main = x.main_lock();
+        let mut want = x.stop.kept(&[&main]);
+        if before {
+            want.push("reftable/0x000000000002-0x000000000002-0badcafe.ref.lock");
+            let by = std::fs::read_to_string(x.m.dir.join(format!("{TABLE}~pid.lock")));
+            assert!(by.unwrap().starts_with("pid "));
+        } else {
+            assert!(in_place.is_file());
+        }
+        want.sort_unstable();
+        assert_eq!(x.stop.left(), want, "before: {before}");
     }
 }
 
