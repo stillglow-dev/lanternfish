@@ -392,6 +392,22 @@ fn has_child(node: Node<'_>, kind: &str) -> bool {
     false
 }
 
+/// Names that load a module the table does not list, as an identifier or
+/// as a property (`module.require`, `jest.requireActual`,
+/// `vi.importActual`); `createRequire` makes such a function.
+const JS_LOADERS: [&[u8]; 6] = [
+    b"require",
+    b"importScripts",
+    b"createRequire",
+    b"requireActual",
+    b"importActual",
+    b"requireMock",
+];
+
+/// The same for Python; `importorskip` is pytest's, and returns the
+/// module.
+const PYTHON_LOADERS: [&[u8]; 3] = [b"__import__", b"import_module", b"importorskip"];
+
 #[derive(Clone, Copy)]
 enum Family {
     Go,
@@ -421,7 +437,7 @@ impl Family {
                 // module that is not listed. Any use of the names counts;
                 // one inside an import statement is not walked.
                 let text = &out.content[node.start_byte()..node.end_byte()];
-                if text == b"__import__" || text == b"import_module" {
+                if PYTHON_LOADERS.contains(&text) {
                     out.dynamic = true;
                 }
                 return Ok(false);
@@ -452,7 +468,7 @@ impl Family {
                 // with `createRequire`) and `importScripts` load modules
                 // that are not listed.
                 let text = &out.content[node.start_byte()..node.end_byte()];
-                if text == b"require" || text == b"importScripts" {
+                if JS_LOADERS.contains(&text) {
                     out.dynamic = true;
                 }
                 return Ok(false);
@@ -460,7 +476,7 @@ impl Family {
             (Family::Js, "member_expression") => {
                 // `module.require(...)`.
                 if let Some(p) = node.child_by_field_name("property")
-                    && &out.content[p.start_byte()..p.end_byte()] == b"require"
+                    && JS_LOADERS.contains(&&out.content[p.start_byte()..p.end_byte()])
                 {
                     out.dynamic = true;
                 }
