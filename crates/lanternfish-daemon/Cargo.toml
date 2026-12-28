@@ -45,6 +45,10 @@ rcgen = { workspace = true }
 # with lfrg's own rules (`pin::check_self_signed`, `setup::parse_bundle`).
 # A workspace crate, test builds only.
 lanternfish-client = { path = "../lanternfish-client" }
+# The fix-coverage recipe on a frozen tool set that has every tool it
+# calls (`full1`), which reads a dependency graph. A workspace crate,
+# test builds only.
+lanternfish-deps = { workspace = true }
 tempfile = { workspace = true }
 rand = { workspace = true }
 rand_chacha = { workspace = true }

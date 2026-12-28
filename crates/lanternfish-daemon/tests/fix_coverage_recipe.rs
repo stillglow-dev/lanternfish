@@ -27,6 +27,7 @@ use lanternfish_core::git::{git_cmd, hardened_git};
 use lanternfish_core::{Engine, GitRepo, HashAlgo, Manifest, RefEntry, RepoEntry};
 use lanternfish_daemon::perms::MemPermStore;
 use lanternfish_daemon::visibility::{SyncedConfig, SyncedVisibility};
+use lanternfish_deps::parser::EcosystemParser;
 use lanternfish_index::SpikeEngine;
 use lanternfish_scm::caps::HostKind;
 use lanternfish_scm::fetch::{MARKER, mirror_dir};
@@ -37,9 +38,11 @@ use lanternfish_scm::store::PollFacts;
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::ManualClock;
 use lanternfish_server::core::{Core, CoreConfig};
+use lanternfish_server::deps::DepsDb;
 use lanternfish_server::principal::Principal;
 use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
 use lanternfish_server::tools;
+use lanternfish_server::toolset::{Arm, Toolset};
 use lanternfish_server::visibility::{Visibility, VisibleView};
 use serde_json::{Value, json};
 
@@ -324,6 +327,12 @@ impl Repo {
 
     /// Index the repository and serve it to [`WHO`].
     fn serve(self, budgets: Budgets) -> World {
+        self.serve_on(Arm::Default, budgets)
+    }
+
+    /// [`Repo::serve`] with the tool set `arm`, and the dependency graph
+    /// of the repository where the arm reads one.
+    fn serve_on(self, arm: Arm, budgets: Budgets) -> World {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let mirrors = dir.path().join("mirrors");
         let host = HostId::new("ge").unwrap();
@@ -356,6 +365,8 @@ impl Repo {
         std::fs::create_dir_all(&idx).unwrap();
         SpikeEngine::legacy_d2().index(&m, &idx).unwrap();
         let snap = Arc::new(SpikeSnapshot::open(&m, &idx, 1).unwrap());
+        let graph = arm.has_deps().then(|| graph(&m, dir.path()));
+        let toolset = Toolset::new(arm, graph).unwrap();
 
         // A host with permissions per ref: every ref is in class `open`,
         // which the reader has.
@@ -400,6 +411,7 @@ impl Repo {
             clock,
             CoreConfig {
                 budgets,
+                toolset,
                 ..CoreConfig::default()
             },
         );
@@ -415,6 +427,25 @@ impl Repo {
         w.hide(&[]);
         w
     }
+}
+
+/// The dependency graph of `m`, written under `dir`.
+fn graph(m: &Manifest, dir: &Path) -> DepsDb {
+    let owned = lanternfish_deps::default_parsers();
+    let parsers: Vec<&dyn EcosystemParser> = owned.iter().map(|p| p.as_ref()).collect();
+    let mut corpus = lanternfish_deps::extract_corpus_with(
+        m,
+        &[],
+        &parsers,
+        &lanternfish_deps::Limits::DEFAULT,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    let resolved = lanternfish_deps::resolve::resolve(&mut corpus);
+    let db = dir.join("deps.db");
+    lanternfish_deps::store::write_with(&db, &corpus, &resolved, &[], None).unwrap();
+    DepsDb::open(&db).unwrap()
 }
 
 struct World {
@@ -2192,6 +2223,33 @@ fn an_answer_longer_than_a_page_is_asked_in_parts() {
         );
         let parts = got.made.contains(&"search-part".to_string());
         assert!(parts, "text_only {text_only}");
+    }
+}
+
+/// The answer is complete and its text is cut: a frozen tool set, whose
+/// answers are not fitted to a page, still gives that (`full1`, the frozen
+/// one with every tool the recipe calls). A reader of the JSON has all of
+/// it and does not ask in parts; a reader of the text only asks in parts,
+/// and gets the same states.
+#[test]
+fn a_complete_answer_with_a_cut_text_is_asked_in_parts() {
+    let (mut r, fix) = one_line();
+    for i in 0..130 {
+        r.at(&format!("refs/heads/b{i:03}"), 0, Exposed);
+        r.at(&format!("refs/tags/t{i:03}"), 0, Exposed);
+    }
+    assert!(Arm::Full1.frozen_copy().is_some());
+    let w = r.serve_on(Arm::Full1, Budgets::default());
+    for text_only in [false, true] {
+        let got = check(
+            &w,
+            &Fix {
+                text_only,
+                ..fix.clone()
+            },
+        );
+        let parts = got.made.contains(&"search-part".to_string());
+        assert_eq!(parts, text_only);
     }
 }
 
