@@ -402,6 +402,220 @@ pub struct ToolOutput {
     pub structured: Value,
     /// Concise or detailed text.
     pub text: String,
+    /// The text is the rendering of the whole envelope: the text cut
+    /// ([`MAX_TEXT_BYTES`]) removed nothing, and nothing was left out of
+    /// it to make it fit (a commit message shortened, further cuts not
+    /// named).
+    pub text_whole: bool,
+}
+
+/// The form of an answer a caller asked for: the text and the structured
+/// envelope (every caller until now), or the text alone where the text
+/// says all the agent needs (`Lanternfish-Answer: text` on `/mcp`,
+/// [`text_alone`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnswerForm {
+    /// The text and the structured envelope.
+    #[default]
+    Both,
+    /// The text alone, when [`text_alone`] holds.
+    Text,
+}
+
+/// The request header that asks for [`AnswerForm::Text`] on `/mcp`.
+pub const ANSWER_HEADER: &str = "lanternfish-answer";
+
+impl AnswerForm {
+    /// The form the values of [`ANSWER_HEADER`] ask for: one value, exactly
+    /// `text`, is [`AnswerForm::Text`]; no value, any other value and more
+    /// than one value are [`AnswerForm::Both`].
+    pub fn of_header<'a>(mut values: impl Iterator<Item = &'a [u8]>) -> Self {
+        match (values.next(), values.next()) {
+            (Some(b"text"), None) => AnswerForm::Text,
+            _ => AnswerForm::Both,
+        }
+    }
+}
+
+/// The tools whose concise text says what their envelope says, but for the
+/// keys of [`TEXT_OMITS`].
+pub const TEXT_ALONE_TOOLS: [&str; 12] = [
+    "search_code",
+    "glob",
+    "read_file",
+    "list_tree",
+    "list_refs",
+    "list_repos",
+    "compare_revisions",
+    "where_else",
+    "explain_query",
+    "lf_nav_definitions",
+    "lf_nav_references",
+    "lf_nav_outline",
+];
+
+/// Per tool (`*`: every tool's envelope), the keys of the JSON that the
+/// concise text does not print, each with the reason. A key is named by its
+/// path, `[]` for the rows of a list.
+pub const TEXT_OMITS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "*",
+        &[
+            (
+                "exact_topk",
+                "false exactly when the kind of cut is not k_limit, and the kind is printed",
+            ),
+            (
+                "generation",
+                "the snapshot token, which is printed, pins it",
+            ),
+            ("perm_as_of", "a date; its age is printed when above zero"),
+            ("perm_source", "the same for every answer of a server"),
+            (
+                "rank",
+                "the profile and version of a ranked answer; that it is ranked is printed",
+            ),
+            ("budget_profile", "the same for every answer of a server"),
+        ],
+    ),
+    (
+        "search_code",
+        &[
+            (
+                "results[].indexed_commit",
+                "the ref is printed; list_refs prints its commit",
+            ),
+            (
+                "results[].match_count",
+                "on a matches row the lines shown and the count of those left out are printed",
+            ),
+            ("results[].category", "what ranking read, not a place"),
+            (
+                "results[].spans",
+                "sent only when the call asks, and then with the JSON",
+            ),
+        ],
+    ),
+    (
+        "glob",
+        &[(
+            "results[].indexed_commit",
+            "the ref is printed; list_refs prints its commit",
+        )],
+    ),
+    (
+        "list_tree",
+        &[("results.entries[].size", "read_file prints a file's size")],
+    ),
+    (
+        "list_refs",
+        &[
+            ("results.refs[].kind", "the ref's full name says it"),
+            ("results.contains_commit", "the caller's own argument"),
+        ],
+    ),
+    (
+        "list_repos",
+        &[(
+            "results.repos[].host",
+            "the first segment of the id, which is printed",
+        )],
+    ),
+    (
+        "compare_revisions",
+        &[
+            (
+                "results.changes[].old_blob",
+                "an object id; the path and status are printed",
+            ),
+            (
+                "results.changes[].new_blob",
+                "an object id; the path and status are printed",
+            ),
+        ],
+    ),
+    (
+        "where_else",
+        &[
+            (
+                "results.mode",
+                "the caller's own argument; each row prints its match",
+            ),
+            (
+                "results.occurrences[].indexed_commit",
+                "the ref is printed; list_refs prints its commit",
+            ),
+        ],
+    ),
+    ("lf_nav_definitions", NAV_OMITS),
+    ("lf_nav_references", NAV_OMITS),
+    (
+        "lf_nav_outline",
+        &[
+            (
+                "results.indexed_commit",
+                "the ref is printed; list_refs prints its commit",
+            ),
+            (
+                "results.symbols[].col_end",
+                "the line and the first column are printed",
+            ),
+        ],
+    ),
+];
+
+/// [`TEXT_OMITS`] of `lf_nav_definitions` and `lf_nav_references`.
+const NAV_OMITS: &[(&str, &str)] = &[
+    (
+        "results.results[].path_cut",
+        "not printed: an answer with one is never sent as text alone",
+    ),
+    (
+        "results.results[].col_end",
+        "the line and the first column are printed",
+    ),
+    (
+        "results.results[].grammar",
+        "the tier and the role are printed",
+    ),
+    ("results.tiers_ran", "each row prints its tier"),
+    ("results.counts.by_tier", "each row prints its tier"),
+    ("results.counts.returned", "the number of rows in the text"),
+    (
+        "results.tool_order",
+        "the same for every answer of the tool",
+    ),
+    ("results.roles_filter", "the caller's own argument"),
+];
+
+/// Whether the answer `o` of `tool` for `args` is sent as its text alone:
+/// the caller asked for it, the tool is one of [`TEXT_ALONE_TOOLS`], and
+/// the text is the concise one of the whole envelope. An answer that holds
+/// what the text does not print is sent in both forms: one with match
+/// spans, one over commits, and a nav answer with a cut path.
+pub fn text_alone(form: AnswerForm, tool: &str, args: &Value, o: &ToolOutput) -> bool {
+    let cut_path = |row: &Value| row["path_cut"] == json!(true);
+    form == AnswerForm::Text
+        && TEXT_ALONE_TOOLS.contains(&tool)
+        && o.text_whole
+        && format_of(args) != Format::Detailed
+        && args.get("spans") != Some(&json!(true))
+        && o.structured["order"] != crate::meta::ORDER_HISTORY
+        && !(tool.starts_with("lf_nav_")
+            && rows(&o.structured["results"]["results"])
+                .iter()
+                .any(cut_path))
+}
+
+/// The output of a hand-built envelope `structured` of `tool` for `args`,
+/// as the default arm's agents get it. For tests of the text.
+pub fn output_of(tool: &str, args: &Value, structured: Value) -> ToolOutput {
+    let (text, text_whole) = text_and_whole(tool, args, &structured, true);
+    ToolOutput {
+        structured,
+        text,
+        text_whole,
+    }
 }
 
 fn parse<T: DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
@@ -497,6 +711,22 @@ pub fn call_as(
     cancel: CancelToken,
     ui: bool,
 ) -> Result<ToolOutput, ToolError> {
+    call_in_form(core, p, tool, args, cancel, ui, AnswerForm::Both)
+}
+
+/// [`call_as`] for a caller that asked for `form`. The answer is the same
+/// in both forms: the transport leaves the envelope out ([`text_alone`]).
+pub fn call_in_form(
+    core: &Core,
+    p: &Principal,
+    tool: &str,
+    args: &Value,
+    cancel: CancelToken,
+    ui: bool,
+    form: AnswerForm,
+) -> Result<ToolOutput, ToolError> {
+    // Nothing here reads the form yet.
+    let _ = form;
     let set = core.toolset();
     let allowed = if ui {
         (UI_TOOLS.contains(&tool) && (!tool.starts_with("lf_nav_") || set.has_nav()))
@@ -611,8 +841,12 @@ pub fn call_as(
         if strict {
             refuse_incomplete(core, p, &structured, Some(&continuation))?;
         }
-        let text = text_of(tool, args, &structured, tree_paging);
-        return Ok(ToolOutput { structured, text });
+        let (text, text_whole) = text_and_whole(tool, args, &structured, tree_paging);
+        return Ok(ToolOutput {
+            structured,
+            text,
+            text_whole,
+        });
     }
     let structured = match tool {
         // The default arm's and the UI's calls page (`cursor`); every
@@ -790,8 +1024,12 @@ pub fn call_as(
     if strict {
         refuse_incomplete(core, p, &structured, None)?;
     }
-    let text = text_of(tool, args, &structured, tree_paging);
-    Ok(ToolOutput { structured, text })
+    let (text, text_whole) = text_and_whole(tool, args, &structured, tree_paging);
+    Ok(ToolOutput {
+        structured,
+        text,
+        text_whole,
+    })
 }
 
 /// Error mode (R92): [`crate::on_incomplete::check`] over the finished
@@ -823,22 +1061,43 @@ fn refuse_incomplete(
 /// `whole_rows`: a cut text of a tool that [`continues_after_a_row`] ends
 /// after a whole row and names it. The default arm's agents get that; the
 /// evaluation arms keep the texts they were measured with.
-fn text_of(tool: &str, args: &Value, structured: &Value, whole_rows: bool) -> String {
+///
+/// With it, whether the text is the whole envelope's
+/// ([`ToolOutput::text_whole`]).
+fn text_and_whole(
+    tool: &str,
+    args: &Value,
+    structured: &Value,
+    whole_rows: bool,
+) -> (String, bool) {
     let detailed = format_of(args) == Format::Detailed;
     let short = with_short_message(tool, args, structured);
+    let shortened = matches!(short, std::borrow::Cow::Owned(_));
     let structured = short.as_ref();
     let text = |v: &Value| {
         let body = if detailed {
             serde_json::to_string_pretty(v).unwrap_or_default()
         } else {
-            concise(tool, v)
+            concise_for(tool, args, v)
         };
         cap_text(body, &facts(v), detailed)
     };
     let by_row = continues_after_a_row(tool).filter(|_| whole_rows);
     if text_fits(tool, args, structured) {
-        return text(structured);
+        return (text(structured), !shortened);
     }
+    (cut_text(tool, args, structured, by_row, &text), false)
+}
+
+/// The text of an answer that does not fit [`MAX_TEXT_BYTES`] whole.
+fn cut_text(
+    tool: &str,
+    args: &Value,
+    structured: &Value,
+    by_row: Option<(&'static str, &'static str)>,
+    text: &dyn Fn(&Value) -> String,
+) -> String {
+    let detailed = format_of(args) == Format::Detailed;
     if structured["truncation_reason"]["also"].is_null() {
         return match by_row {
             Some(keys) => cut_after_a_row(tool, structured, detailed, keys),
@@ -1093,7 +1352,7 @@ pub(crate) fn text_len(tool: &str, args: &Value, structured: &Value) -> usize {
         Format::Detailed => {
             serde_json::to_string_pretty(structured).map_or(usize::MAX, |t| t.len())
         }
-        Format::Concise => concise(tool, structured).len() + 1 + facts(structured).len(),
+        Format::Concise => concise_for(tool, args, structured).len() + 1 + facts(structured).len(),
     }
 }
 
@@ -1196,6 +1455,24 @@ const LINE_CUT_NOTE: &str = "the line byte budget";
 /// its path or number, or inside a patch; everything else is one printable
 /// line per row ([`Lines`]).
 fn concise(tool: &str, env: &Value) -> String {
+    concise_for(tool, &Value::Null, env)
+}
+
+/// What a row whose `path_cut` is set says after its path.
+const PATH_CUT_MARK: &str = " [path cut]";
+
+/// [`PATH_CUT_MARK`] of `row`, or nothing.
+fn path_cut(row: &Value) -> &'static str {
+    if row["path_cut"] == json!(true) {
+        PATH_CUT_MARK
+    } else {
+        ""
+    }
+}
+
+/// [`concise`] for the call's `args`: `list_refs` names the repository
+/// where the call named it otherwise.
+fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
     let r = &env["results"];
     let mut out = Lines::default();
     match tool {
@@ -1279,6 +1556,12 @@ fn concise(tool: &str, env: &Value) -> String {
                             s(row, "path")
                         ));
                     }
+                    if row["path_cut"] == json!(true) {
+                        out.push(format!(
+                            "{id}:{}: … path cut: the file's path is longer than shown",
+                            s(row, "path")
+                        ));
+                    }
                 } else if row.get("file_count").is_some() {
                     out.push(format!(
                         "{id}: {} matches in {} files{}",
@@ -1292,37 +1575,50 @@ fn concise(tool: &str, env: &Value) -> String {
                     ));
                 } else {
                     out.push(format!(
-                        "{id}:{} ({} matches)",
+                        "{id}:{} ({} matches){}",
                         s(row, "path"),
-                        n(row, "match_count")
+                        n(row, "match_count"),
+                        path_cut(row)
                     ));
                 }
             }
         }
         "glob" => {
             for row in rows(r) {
-                let why = row
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(|x| format!(" [not searchable: {x}]"))
-                    .unwrap_or_default();
+                let why = match (
+                    row.get("reason").and_then(Value::as_str),
+                    &row["searchable"],
+                ) {
+                    (Some(x), _) => format!(" [not searchable: {x}]"),
+                    (None, Value::Bool(false)) => " [not searchable]".to_string(),
+                    _ => String::new(),
+                };
+                let kind = match s(row, "kind") {
+                    "" | "file" => String::new(),
+                    k => format!(" [{k}]"),
+                };
                 out.push(format!(
-                    "{}@{}:{}{why}",
+                    "{}@{}:{}{}{kind}{why}",
                     s(row, "repo"),
                     s(row, "ref"),
-                    s(row, "path")
+                    s(row, "path"),
+                    path_cut(row)
                 ));
             }
         }
         "list_tree" => {
             out.push(format!(
-                "{}@{}:{}",
+                "{}@{}:{}{}",
                 s(r, "repo"),
                 s(r, "ref"),
                 if s(r, "path").is_empty() {
                     "/"
                 } else {
                     s(r, "path")
+                },
+                match r.get("indexed_commit").and_then(Value::as_str) {
+                    Some(c) => format!(" (commit {c})"),
+                    None => String::new(),
                 }
             ));
             for e in rows(&r["entries"]) {
@@ -1331,11 +1627,19 @@ fn concise(tool: &str, env: &Value) -> String {
                     .and_then(Value::as_str)
                     .map(|x| format!(" [not searchable: {x}]"))
                     .unwrap_or_default();
-                let slash = if s(e, "kind") == "dir" { "/" } else { "" };
-                // The space before a reason can complete a start; the reason's
+                let (slash, kind) = match s(e, "kind") {
+                    "dir" => ("/", String::new()),
+                    "" | "file" => ("", String::new()),
+                    k => ("", format!(" [{k}]")),
+                };
+                let marks = format!("{}{kind}{why}", path_cut(e));
+                // The space before a mark can complete a start; the mark's
                 // own words say nothing about the name.
-                let then = if why.is_empty() { slash } else { " " };
-                out.push(format!("{}{slash}{why}", leading_name(s(e, "path"), then)));
+                let then = if marks.is_empty() { slash } else { " " };
+                out.push(format!(
+                    "{}{slash}{marks}",
+                    leading_name(s(e, "path"), then)
+                ));
             }
             // A page reached with a cursor says where it is (default arm).
             if let Some(b) = r.get("before").and_then(Value::as_u64) {
@@ -1348,8 +1652,17 @@ fn concise(tool: &str, env: &Value) -> String {
             }
         }
         "read_file" => {
+            let of = match (
+                r.get("size").and_then(Value::as_u64),
+                r.get("indexed_commit").and_then(Value::as_str),
+            ) {
+                (Some(size), Some(c)) => format!(" ({size} bytes, commit {c})"),
+                (Some(size), None) => format!(" ({size} bytes)"),
+                (None, Some(c)) => format!(" (commit {c})"),
+                (None, None) => String::new(),
+            };
             out.push(format!(
-                "{}@{}:{} lines {}-{} of {}",
+                "{}@{}:{} lines {}-{} of {}{of}",
                 s(r, "repo"),
                 s(r, "ref"),
                 s(r, "path"),
@@ -1374,13 +1687,26 @@ fn concise(tool: &str, env: &Value) -> String {
             }
         }
         "list_refs" => {
+            // The id the server knows the repository by.
+            if let (Some(asked), Some(repo)) = (
+                args.get("repo").and_then(Value::as_str),
+                r.get("repo").and_then(Value::as_str),
+            ) && asked != repo
+            {
+                out.push(format!("{AT_NOTE}repo {repo}"));
+            }
             for e in rows(&r["refs"]) {
                 out.push(format!(
-                    "{} {}{}",
+                    "{} {}{}{}",
                     s(e, "name"),
                     s(e, "commit"),
                     if e["is_default"] == json!(true) {
                         " (default)"
+                    } else {
+                        ""
+                    },
+                    if e["indexed"] == json!(false) {
+                        " (not indexed)"
                     } else {
                         ""
                     }
@@ -1398,6 +1724,9 @@ fn concise(tool: &str, env: &Value) -> String {
                     if let Some(rf) = n.get("ref").and_then(Value::as_str) {
                         line.push_str(&format!(" {rf}"));
                     }
+                    if let Some(hint) = n.get("hint").and_then(Value::as_str) {
+                        line.push_str(&format!(" ({hint})"));
+                    }
                 }
                 out.push(line);
             }
@@ -1406,6 +1735,11 @@ fn concise(tool: &str, env: &Value) -> String {
             }
         }
         "where_else" => {
+            out.push(format!(
+                "{AT_NOTE}{} occurrences, {} listed",
+                n(r, "occurrence_count"),
+                rows(&r["occurrences"]).len()
+            ));
             if let Some(b) = r.get("blob").and_then(Value::as_str) {
                 out.push(format!("{AT_BLOB}{b}"));
             }
@@ -1425,11 +1759,12 @@ fn concise(tool: &str, env: &Value) -> String {
                     _ => String::new(),
                 };
                 out.push(format!(
-                    "{}@{}:{}{line} {}{near}{why}",
+                    "{}@{}:{}{line} {}{near}{why}{}",
                     s(row, "repo"),
                     s(row, "ref"),
                     s(row, "path"),
                     s(row, "match"),
+                    path_cut(row)
                 ));
             }
             if rows(&r["occurrences"]).is_empty() {
@@ -1458,10 +1793,15 @@ fn concise(tool: &str, env: &Value) -> String {
                     .and_then(Value::as_str)
                     .map(|x| format!(" [no patch: {x}]"))
                     .unwrap_or_default();
+                let mode = match (row["old_mode"].as_str(), row["new_mode"].as_str()) {
+                    (Some(old), Some(new)) if old != new => format!(" [mode {old} -> {new}]"),
+                    _ => String::new(),
+                };
                 out.push(format!(
-                    "{} {}{kind}{why}",
+                    "{} {}{}{kind}{mode}{why}",
                     s(row, "status"),
-                    s(row, "path")
+                    s(row, "path"),
+                    path_cut(row)
                 ));
                 if let Some(p) = row.get("patch").and_then(Value::as_str) {
                     out.block(p.trim_end_matches('\n').to_string());
@@ -1572,8 +1912,13 @@ fn facts(env: &Value) -> String {
             .and_then(Value::as_u64)
             .map(|c| format!(" ({c})"))
             .unwrap_or_default();
+        let until = sk
+            .get("walked_until")
+            .and_then(Value::as_i64)
+            .map(|t| format!(" walked_until {t}"))
+            .unwrap_or_default();
         out.push(format!(
-            "{AT_SKIPPED}{}{at}{count}; {}: {}",
+            "{AT_SKIPPED}{}{at}{count}{until}; {}: {}",
             s(sk, "reason"),
             s(&sk["suggested"], "param"),
             s(&sk["suggested"], "hint")
@@ -1584,6 +1929,15 @@ fn facts(env: &Value) -> String {
     }
     if let Some(q) = env.get("query_note").and_then(Value::as_str) {
         out.push(format!("{AT_NOTE}{q}"));
+    }
+    if n(env, "perm_staleness_s") > 0 {
+        out.push(format!(
+            "{AT_NOTE}permissions were last confirmed {} s ago",
+            n(env, "perm_staleness_s")
+        ));
+    }
+    if env["order"] == crate::meta::ORDER_RANK {
+        out.push(format!("{AT_NOTE}order rank"));
     }
     // R123 (absence audit A5, D37): inside the lag bound the answer stays
     // complete, so the lag is the only sign that the newest commits were
@@ -1620,6 +1974,11 @@ pub fn http_status(code: ErrorCode) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text alone.
+    fn text_of(tool: &str, args: &Value, structured: &Value, whole_rows: bool) -> String {
+        text_and_whole(tool, args, structured, whole_rows).0
+    }
 
     /// A search_code envelope whose rows are far over the text cap, with a
     /// budget cut and skipped[] entries.
@@ -1675,7 +2034,7 @@ mod tests {
     #[test]
     fn every_value_of_the_facts_stays_on_its_line() {
         let skip = |scope: Value| {
-            json!({"reason": "no_dep_graph", "scope": scope, "count": 2,
+            json!({"reason": "no_dep_graph", "scope": scope, "count": 2, "walked_until": 5,
                    "suggested": {"param": "refs", "hint": "rebuild"}})
         };
         let env = json!({
@@ -1683,9 +2042,18 @@ mod tests {
             "truncation_reason": {"kind": "cap", "hint": "narrow", "also": ["k_limit"]},
             "skipped": [skip(json!({"repo": "h/a", "ref": "refs/heads/main"})),
                         skip(json!({"repo": "h/b"})), skip(json!({"ref": "refs/heads/dev"}))],
-            "skipped_hint": "sh", "query_note": "qn", "snapshot": "lfs1.t"
+            "skipped_hint": "sh", "query_note": "qn", "perm_staleness_s": 3, "order": "rank",
+            "snapshot": "lfs1.t"
         });
-        crate::meta::line_tests::assert_one_line_each("facts", &env, &[], facts);
+        let text = facts(&env);
+        for line in [
+            "skipped: no_dep_graph h/b (2) walked_until 5; refs: rebuild",
+            "note: permissions were last confirmed 3 s ago",
+            "note: order rank",
+        ] {
+            assert!(text.lines().any(|l| l == line), "{line}:\n{text}");
+        }
+        crate::meta::line_tests::assert_one_line_each("facts", &env, &["order"], facts);
     }
 
     /// `(tool, answer)`: together they print every name each tool can print.
@@ -1705,7 +2073,8 @@ mod tests {
                     at(json!({"lines": [[3, "x"]], "context": [[1, "w"]], "context_cut": "budget",
                               "context_cut_lines": 1, "lines_omitted": 2, "cut_lines": 1,
                               "text_lossy": true})),
-                    at(json!({"match_count": 2})),
+                    at(json!({"match_count": 2, "path_cut": true})),
+                    at(json!({"lines": [[3, "x"]], "path_cut": true})),
                     {"repo": "h/b", "ref": "refs/heads/dev", "file_count": 1, "match_count": 2}
                 ]}),
             ),
@@ -1716,34 +2085,40 @@ mod tests {
             ),
             (
                 "glob",
-                json!({"results": [at(json!({"reason": "binary"}))]}),
+                json!({"results": [
+                    at(json!({"reason": "binary"})),
+                    at(json!({"kind": "symlink", "searchable": false, "path_cut": true}))]}),
             ),
             (
                 "list_tree",
-                json!({"results": at(json!({"entries": [
+                json!({"results": at(json!({"indexed_commit": "c1", "entries": [
                     {"path": "d/sub", "kind": "dir"},
-                    {"path": "d/x.bin", "kind": "file", "reason": "binary"}]}))}),
+                    {"path": "d/x.bin", "kind": "file", "reason": "binary"},
+                    {"path": "d/l", "kind": "symlink", "path_cut": true}]}))}),
             ),
             (
                 "read_file",
                 json!({"results": at(json!({"offset": 1, "total_lines": 2, "lines": [[1, "x"]],
+                                            "size": 4, "indexed_commit": "c1",
                                             "cut_lines": 1, "text_lossy": true, "next_offset": 2}))}),
             ),
             (
                 "list_refs",
                 json!({"results": {"refs": [
-                    {"name": "refs/heads/main", "commit": "c1", "is_default": true}]}}),
+                    {"name": "refs/heads/main", "commit": "c1", "is_default": true},
+                    {"name": "refs/heads/dev", "commit": "c2", "indexed": false}]}}),
             ),
             (
                 "list_repos",
                 json!({"results": {"next_after": "h/z", "repos": [
                     {"repo": "h/a", "state": "ok", "default_ref": "refs/heads/main",
-                     "notes": [{"reason": "ref_stale", "ref": "refs/heads/dev"}]}]}}),
+                     "notes": [{"reason": "ref_stale", "ref": "refs/heads/dev", "hint": "wait"}]}]}}),
             ),
             (
                 "where_else",
-                json!({"results": {"blob": "b1", "occurrences": [
-                    at(json!({"match": "exact", "kind": "symlink", "searchable": false})),
+                json!({"results": {"blob": "b1", "occurrence_count": 3, "occurrences": [
+                    at(json!({"match": "exact", "kind": "symlink", "searchable": false,
+                              "path_cut": true})),
                     at(json!({"match": "near", "line": 4, "matched": 3, "of": 4}))]}}),
             ),
             (
@@ -1751,7 +2126,8 @@ mod tests {
                 json!({"results": {"repo": "h/a", "change_count": 2,
                     "base": {"ref": "refs/heads/main", "commit": "c1"}, "head": {"commit": "c2"},
                     "changes": [
-                        {"status": "added", "path": "l", "kind": "symlink", "reason": "binary"},
+                        {"status": "added", "path": "l", "kind": "symlink", "reason": "binary",
+                         "path_cut": true, "old_mode": "100644", "new_mode": "120000"},
                         {"status": "modified", "path": "m", "kind": "file",
                          "patch": "@@ -1 +1 @@\n-a\n+b\n", "cut_lines": 1, "cut_line_bytes": 1,
                          "text_lossy": true}]}}),
@@ -1772,7 +2148,7 @@ mod tests {
                 .collect();
             // A listed path starts its line.
             let paths: &[&str] = match tool {
-                "list_tree" => &["d/sub", "d/x.bin"],
+                "list_tree" => &["d/sub", "d/x.bin", "d/l"],
                 _ => &[],
             };
             let text = |e: &Value| concise(tool, e);

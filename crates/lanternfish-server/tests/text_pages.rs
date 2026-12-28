@@ -289,7 +289,12 @@ fn left_out(pages: &[ToolOutput], format: &str, reason: &str, hint: &str) -> u64
             let n = e["count"].as_u64().unwrap();
             let repo = e["scope"]["repo"].as_str().unwrap();
             if format == "concise" {
-                let line = format!("skipped: {reason} {repo} ({n}); ");
+                // An entry of a walk that stopped says how far it came.
+                let until = match e["walked_until"].as_i64() {
+                    Some(t) => format!(" walked_until {t}"),
+                    None => String::new(),
+                };
+                let line = format!("skipped: {reason} {repo} ({n}){until}; ");
                 assert!(p.text.contains(&line), "{line}");
             }
             all += n;

@@ -19,6 +19,11 @@
 //! - **Stateless MCP.** `/mcp` runs rmcp's Streamable HTTP service without
 //!   sessions (JSON responses; `GET`/`DELETE` are 405). Every request is
 //!   authenticated on its own, so no session id can carry a principal.
+//! - **`Lanternfish-Answer: text`** on a `/mcp` request asks for the text of
+//!   an answer alone: [`mcp_result_in_form`] then leaves `structuredContent`
+//!   out of a successful answer whose text says all of it
+//!   ([`tools::text_alone`]). Any other value, every error and
+//!   `/v1/tools` are unchanged.
 //! - Both transports call [`tools::call`] on a blocking thread; dropping
 //!   the request (client disconnect) or an MCP cancel sets the
 //!   [`CancelToken`].
@@ -81,7 +86,7 @@ use crate::principal::{Authenticator, Principal, PrincipalId};
 use crate::query_log::{Entry, LogOutcome, QueryLog, class_of};
 use crate::resource_meta::ResourceMetadata;
 use crate::tool_metrics::Outcome;
-use crate::tools;
+use crate::tools::{self, AnswerForm};
 use crate::zoekt_api;
 
 /// The default request body limit (both transports); a deployment sets
@@ -166,12 +171,28 @@ pub fn call_logged(
     args: &Value,
     cancel: CancelToken,
 ) -> Result<tools::ToolOutput, ToolError> {
+    let form = AnswerForm::Both;
+    call_logged_in_form(core, log, transport, p, tool, args, cancel, form)
+}
+
+/// [`call_logged`] for a caller that asked for `form`.
+#[expect(clippy::too_many_arguments, reason = "call_logged's, and the form")]
+pub fn call_logged_in_form(
+    core: &Core,
+    log: Option<&QueryLog>,
+    transport: &'static str,
+    p: &Principal,
+    tool: &str,
+    args: &Value,
+    cancel: CancelToken,
+    form: AnswerForm,
+) -> Result<tools::ToolOutput, ToolError> {
     let started = Instant::now();
     // Measured here, on the thread that runs the call, so a dropped
     // request still finishes and counts once (`cancelled`), and a panic
     // counts once (`internal`) when `call` drops.
     let call = core.tool_metrics().start(transport, tool);
-    let r = tools::call_as(core, p, tool, args, cancel, transport == "ui");
+    let r = tools::call_in_form(core, p, tool, args, cancel, transport == "ui", form);
     let overloaded = matches!(&r, Err(e) if e.code == ErrorCode::Overloaded);
     if let Some(call) = call {
         if overloaded {
@@ -204,6 +225,7 @@ pub fn call_logged(
 /// Run one tool call on the blocking pool, and log it when a query log
 /// is configured. The web UI calls this too (transport `ui`), so its reads
 /// go through the same dispatcher, gating, cancel-on-drop and log.
+#[expect(clippy::too_many_arguments, reason = "a call, and the form")]
 pub(crate) async fn run_tool(
     core: Arc<Core>,
     log: Option<Arc<QueryLog>>,
@@ -212,11 +234,12 @@ pub(crate) async fn run_tool(
     tool: String,
     args: Value,
     cancel: CancelToken,
+    form: AnswerForm,
 ) -> Result<tools::ToolOutput, ToolError> {
     let c = cancel.clone();
     let _guard = CancelOnDrop(cancel);
     tokio::task::spawn_blocking(move || {
-        call_logged(&core, log.as_deref(), transport, &p, &tool, &args, c)
+        call_logged_in_form(&core, log.as_deref(), transport, &p, &tool, &args, c, form)
     })
     .await
     .unwrap_or_else(|_| Err(ToolError::internal()))
@@ -678,6 +701,7 @@ async fn tool_route(
         tool,
         args,
         CancelToken::new(),
+        AnswerForm::Both,
     )
     .await
     {
@@ -930,6 +954,24 @@ pub fn mcp_result(r: Result<tools::ToolOutput, ToolError>) -> CallToolResult {
     }
 }
 
+/// [`mcp_result`] for a caller that asked for `form`: a successful answer
+/// whose text says all of it ([`tools::text_alone`]) is sent without
+/// `structuredContent`. Every other answer, and every error, is
+/// [`mcp_result`]'s.
+pub fn mcp_result_in_form(
+    form: AnswerForm,
+    tool: &str,
+    args: &Value,
+    r: Result<tools::ToolOutput, ToolError>,
+) -> CallToolResult {
+    let alone = matches!(&r, Ok(o) if tools::text_alone(form, tool, args, o));
+    let mut c = mcp_result(r);
+    if alone {
+        c.structured_content = None;
+    }
+    c
+}
+
 /// The answers rmcp 3.10 gave to `resources/list`,
 /// `resources/templates/list`, `prompts/list` and `completion/complete`
 /// (empty results), kept in both handlers. rmcp 3.11 and later (checked
@@ -1003,14 +1045,19 @@ impl ServerHandler for McpHandler {
     ) -> Result<CallToolResponse, ErrorData> {
         // Set by the auth middleware; rmcp hands the HTTP request parts
         // to the handler. Without them there is no principal: refuse.
-        let Some(p) = context
-            .extensions
-            .get::<axum::http::request::Parts>()
+        let parts = context.extensions.get::<axum::http::request::Parts>();
+        let Some(p) = parts
             .and_then(|parts| parts.extensions.get::<Principal>())
             .cloned()
         else {
             return Err(ErrorData::internal_error("unauthenticated", None));
         };
+        // `Lanternfish-Answer`, from the same request parts: only `/mcp`
+        // reads the header, and only for this call.
+        let form = parts.map_or(AnswerForm::Both, |parts| {
+            let values = parts.headers.get_all(tools::ANSWER_HEADER);
+            AnswerForm::of_header(values.iter().map(HeaderValue::as_bytes))
+        });
         // An unknown tool is a protocol error (JSON-RPC -32602), not a tool
         // result. The name is the caller's own string, and the set is
         // fixed for the server's life, so the answer depends on the request
@@ -1023,6 +1070,7 @@ impl ServerHandler for McpHandler {
             ));
         }
         let args = request.arguments.map(Value::Object).unwrap_or(json!({}));
+        let asked = args.clone();
         let cancel = CancelToken::new();
         let ct = context.ct.clone();
         let on_cancel = cancel.clone();
@@ -1038,10 +1086,11 @@ impl ServerHandler for McpHandler {
             request.name.to_string(),
             args,
             cancel,
+            form,
         )
         .await;
         watch.abort();
-        Ok(mcp_result(r).into())
+        Ok(mcp_result_in_form(form, request.name.as_ref(), &asked, r).into())
     }
 }
 

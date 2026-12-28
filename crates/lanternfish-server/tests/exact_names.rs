@@ -484,7 +484,8 @@ fn table(f: &Fixture) -> Vec<Row<'_>> {
                 ("results/occurrences/*/path", go.clone()),
                 ("results/occurrences/*/ref", all(MAIN)),
             ],
-            (0, vec!["results/blob", "results/occurrences/*"]),
+            // The line that counts the occurrences, and the rows.
+            (1, vec!["results/blob", "results/occurrences/*"]),
         );
         row(
             m,
@@ -710,6 +711,7 @@ fn check(r: &Row) {
     let ToolOutput {
         structured: v,
         text,
+        ..
     } = output(r.core, r.tool, &r.args);
     for (place, want) in &r.names {
         let got = at(&v, place)
