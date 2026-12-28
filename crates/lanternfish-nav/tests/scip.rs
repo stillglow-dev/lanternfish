@@ -613,3 +613,119 @@ fn binding_many_ranges_of_a_long_file_is_not_quadratic() {
         t.elapsed()
     );
 }
+
+// ------------------------------------------------------------ stored form
+
+use lanternfish_nav::scip::{Bound, StoredError};
+
+fn bound_sample() -> (Bound, usize) {
+    let content = "package a\n\nfunc é() { NewDecoder(); NewDecoder() }\n".as_bytes();
+    let mut index = doc(
+        "a.go",
+        2,
+        &[
+            occ(&[2, 25, 35], "s lib NewDecoder().", 0),
+            occ(&[2, 5, 6], "s a é().", i64::from(role::DEFINITION)),
+            occ(&[2, 11, 21], "s lib NewDecoder().", 0),
+        ],
+    );
+    // No relationships in this helper's documents: add them by hand.
+    let _ = &mut index;
+    let d = read(&index, &lim()).unwrap().documents.remove(0);
+    let mut b = bind(&d, content).unwrap();
+    b.relationships = vec![lanternfish_nav::scip::ScipSymbol {
+        symbol: "s a é().".into(),
+        relationships: vec![lanternfish_nav::scip::ScipRelationship {
+            symbol: "s lib Iface#m().".into(),
+            is_reference: true,
+            is_implementation: true,
+            is_type_definition: false,
+            is_definition: false,
+        }],
+    }];
+    (b, content.len())
+}
+
+#[test]
+fn a_bound_document_is_stored_and_read_back_the_same() {
+    let (b, len) = bound_sample();
+    let bytes = b.encode();
+    assert_eq!(Bound::decode(&bytes, len as u64).unwrap(), b);
+    // The same document: the same bytes.
+    assert_eq!(b.encode(), bytes);
+    // The empty document too.
+    let e = Bound {
+        symbols: vec![],
+        occurrences: vec![],
+        relationships: vec![],
+    };
+    assert_eq!(Bound::decode(&e.encode(), 0).unwrap(), e);
+}
+
+#[test]
+fn stored_bytes_that_are_not_this_blobs_document_are_refused() {
+    let (b, len) = bound_sample();
+    let bytes = b.encode();
+    // Any one byte changed, or any shorter length.
+    for i in 0..bytes.len() {
+        let mut x = bytes.clone();
+        x[i] ^= 0x41;
+        assert!(Bound::decode(&x, len as u64).is_err(), "byte {i}");
+        assert!(
+            Bound::decode(&bytes[..i], len as u64).is_err(),
+            "cut at {i}"
+        );
+    }
+    // A blob shorter than the ranges.
+    assert_eq!(
+        Bound::decode(&bytes, 20),
+        Err(StoredError("range outside the content"))
+    );
+}
+
+#[test]
+fn a_resealed_document_that_breaks_a_rule_is_refused() {
+    // The checksum is no defence against a writer: every rule is checked
+    // on the values. Each case is a valid document with one thing wrong,
+    // encoded as a writer would.
+    let (good, len) = bound_sample();
+    type Breaker = Box<dyn Fn(&mut Bound)>;
+    let cases: Vec<(&str, Breaker)> = vec![
+        ("symbols unsorted", Box::new(|b| b.symbols.swap(0, 1))),
+        (
+            "symbol twice",
+            Box::new(|b| b.symbols[1] = b.symbols[0].clone()),
+        ),
+        ("symbol index", Box::new(|b| b.occurrences[0].symbol = 9)),
+        (
+            "occurrences unsorted",
+            Box::new(|b| b.occurrences.swap(0, 1)),
+        ),
+        (
+            "occurrence twice",
+            Box::new(|b| b.occurrences[1] = b.occurrences[0]),
+        ),
+        (
+            "range past the end",
+            Box::new(|b| b.occurrences[2].len = 4000),
+        ),
+        ("empty symbol", Box::new(|b| b.symbols[0] = String::new())),
+        (
+            "relationships unsorted",
+            Box::new(|b| {
+                let mut second = b.relationships[0].clone();
+                second.symbol = "a".into();
+                b.relationships.push(second);
+            }),
+        ),
+    ];
+    assert!(Bound::decode(&good.encode_unchecked(), len as u64).is_ok());
+    for (what, breaker) in cases {
+        let mut b = good.clone();
+        breaker(&mut b);
+        assert!(
+            Bound::decode(&b.encode_unchecked(), len as u64).is_err(),
+            "{what}"
+        );
+    }
+}
