@@ -727,6 +727,24 @@ pub fn call_in_form(
 ) -> Result<ToolOutput, ToolError> {
     // Nothing here reads the form yet.
     let _ = form;
+    let answer = call_checked(core, p, tool, args, cancel, ui);
+    if ui {
+        // The UI's own calls are no arm's: their errors stay as raised.
+        return answer;
+    }
+    // A hint names only tools the calling arm lists.
+    answer.map_err(|e| core.toolset().word_for_arm(e))
+}
+
+/// [`call_in_form`] with every error as the code raised it.
+fn call_checked(
+    core: &Core,
+    p: &Principal,
+    tool: &str,
+    args: &Value,
+    cancel: CancelToken,
+    ui: bool,
+) -> Result<ToolOutput, ToolError> {
     let set = core.toolset();
     let allowed = if ui {
         (UI_TOOLS.contains(&tool) && (!tool.starts_with("lf_nav_") || set.has_nav()))

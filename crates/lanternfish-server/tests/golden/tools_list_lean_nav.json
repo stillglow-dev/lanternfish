@@ -76,7 +76,7 @@
             "type": "string"
           },
           "refs": {
-            "description": "refs per repo: exact (\"main\", \"refs/tags/v1\") or globs (\"refs/heads/*\", \"!refs/tags/*-rc*\"); default: each repo's default branch",
+            "description": "refs per repo: exact (\"main\", \"refs/tags/v1\") or globs (\"refs/heads/*\", \"!refs/tags/*-rc*\"); default: each repo's default branch; a rev: term of a zoekt query names them instead (not both)",
             "items": {
               "type": "string"
             },
@@ -123,7 +123,7 @@
           },
           "syntax": {
             "default": "pattern",
-            "description": "zoekt: query is a query string (repo:, file:, lang:, case:, or, -term); a regex that starts with ( must be quoted inside it",
+            "description": "zoekt: query is a query string (repo:, file:, lang:, case:, rev:, or, -term); a regex that starts with ( must be quoted inside it",
             "enum": [
               "pattern",
               "zoekt"
@@ -444,7 +444,7 @@
             "type": "array"
           },
           "repo": {
-            "description": "repo id; scope repo (the default when given), deps_of_repo or dependents",
+            "description": "repo id, with scope repo (the default when given)",
             "type": "string"
           },
           "repos": {
@@ -480,7 +480,7 @@
             "type": "array"
           },
           "scope": {
-            "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo / dependents: repo and the repos it depends on / that depend on it (needs a dependency graph)",
+            "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo and dependents are refused (this tool set has no dependency graph)",
             "enum": [
               "repo",
               "deps_of_repo",
@@ -556,7 +556,7 @@
             "type": "array"
           },
           "repo": {
-            "description": "repo id; scope repo (the default when given), deps_of_repo or dependents",
+            "description": "repo id, with scope repo (the default when given)",
             "type": "string"
           },
           "repos": {
@@ -592,7 +592,7 @@
             "type": "array"
           },
           "scope": {
-            "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo / dependents: repo and the repos it depends on / that depend on it (needs a dependency graph)",
+            "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo and dependents are refused (this tool set has no dependency graph)",
             "enum": [
               "repo",
               "deps_of_repo",

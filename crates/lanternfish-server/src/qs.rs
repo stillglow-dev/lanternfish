@@ -464,7 +464,8 @@ fn refuse(r: Refusal, name: &str, text: &str, how: Rewrite) -> ToolError {
             format!("`{name}:` is not in the query subset"),
             format!(
                 "{lead}; commit and diff search is not available on this server's tool set; \
-                 otherwise drop the term (compare_revisions lists the changes between two refs)"
+                 otherwise drop the term{}",
+                crate::toolset::HINT_COMPARE.with
             ),
         ),
         // `rev:` is refused by `/api/search`, a `search_sets` term and a
@@ -474,7 +475,8 @@ fn refuse(r: Refusal, name: &str, text: &str, how: Rewrite) -> ToolError {
             format!("`{name}:` is not a field"),
             format!(
                 "{lead}; field names are lower-case, and the field is `{lower}:` where the call \
-                 takes it (search_code and explain_query; elsewhere the refs are the call's own)"
+                 takes it ({}; elsewhere the refs are the call's own)",
+                crate::toolset::HINT_REV_TOOLS.with
             ),
         ),
         // `/api/search` refuses `select:` (it has no mode), and the parser

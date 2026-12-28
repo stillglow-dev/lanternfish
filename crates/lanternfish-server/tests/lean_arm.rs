@@ -19,6 +19,11 @@
 //!   the fixture index through the lean arm and through the default arm,
 //!   answers the same, arguments the lean schema does not describe
 //!   included.
+//! - **Hints.** No answer or error of a walk over the arm's tools (failing,
+//!   cut and empty calls included) names a tool the arm lacks; where a
+//!   hint differs from the default arm's, only the hint does. The same
+//!   walk on the default arm answers as recorded before hints were worded
+//!   for the arm (`hint_walk_default.txt`).
 //! - **Unserved tools** are refused as any arm refuses a tool it lacks.
 
 #[path = "support/fixture_dir.rs"]
@@ -315,23 +320,25 @@ fn rule_3_says_that_a_rev_term_stands_for_refs() {
             .map(|r| r["ref"].as_str().unwrap().to_string())
             .collect()
     };
-    let plain = refs(json!({"query": "Handler", "syntax": "zoekt"}));
+    let plain = refs(json!({"query": "func", "syntax": "zoekt"}));
     assert!(!plain.is_empty());
-    assert!(plain.iter().all(|r| r == "refs/heads/main"), "{plain:?}");
-    let rev = refs(json!({"query": "rev:release-1.0 Handler", "syntax": "zoekt"}));
+    // (`trunk` is the default branch of fixtures/vendorer.)
+    let default = |r: &String| r == "refs/heads/main" || r == "refs/heads/trunk";
+    assert!(plain.iter().all(default), "{plain:?}");
+    let rev = refs(json!({"query": "rev:release-1.0 func", "syntax": "zoekt"}));
     assert!(!rev.is_empty());
     assert!(rev.iter().all(|r| r == "refs/heads/release-1.0"), "{rev:?}");
     let both = call(
         &c,
         "search_code",
-        &json!({"query": "rev:release-1.0 Handler", "syntax": "zoekt", "refs": ["main"]}),
+        &json!({"query": "rev:release-1.0 func", "syntax": "zoekt", "refs": ["main"]}),
     );
     assert_eq!(outcome(&both), "invalid_argument", "{both}");
     assert_eq!(
         both["err"]["error"]["detail"],
         json!("rev: in the query and the refs parameter are both set")
     );
-    assert!(refs(json!({"query": "rev:release-1.0 Handler"})).is_empty());
+    assert!(refs(json!({"query": "rev:release-1.0 func"})).is_empty());
 }
 
 #[test]
@@ -877,6 +884,54 @@ fn no_answer_of_the_walk_names_a_tool_the_lean_arm_lacks() {
             "{cut} {empty} {hints}"
         );
     }
+}
+
+#[test]
+fn the_lean_hints_name_glob_for_what_glob_does() {
+    use lanternfish_server::toolset::{
+        ARM_HINTS, HINT_COMPARE, HINT_DIRECTORY, HINT_PATH_ONLY, HINT_PATHS, HINT_REV_TOOLS,
+    };
+    let (lean, default) = (core(Arm::Lean, false), core(Arm::Default, false));
+    let zoekt = |q: &str| json!({"query": q, "syntax": "zoekt"});
+    let edge = |path: &str| json!({"repo": "fixtures/edge", "path": path});
+    // Each hint that names a tool: the call that raises it, as both arms
+    // are sent it. Only the hint differs.
+    let raised = [
+        (HINT_PATHS, "read_file", edge("none.txt")),
+        (HINT_PATH_ONLY, "read_file", edge("binary.bin")),
+        (HINT_DIRECTORY, "read_file", edge("dir with space")),
+        (HINT_COMPARE, "search_code", zoekt("author:ann x")),
+        (HINT_REV_TOOLS, "search_code", zoekt("Rev:main x")),
+    ];
+    assert_eq!(raised.len(), ARM_HINTS.len());
+    for (h, tool, args) in &raised {
+        let (a, b) = (call(&lean, tool, args), call(&default, tool, args));
+        let (at_lean, at_default) = (&a["err"]["error"], &b["err"]["error"]);
+        let hint = at_default["hint"].as_str().unwrap();
+        assert!(hint.contains(h.with), "{hint}");
+        assert_eq!(at_lean["hint"], json!(hint.replace(h.with, h.without)));
+        assert!(!at_lean["hint"].as_str().unwrap().contains(h.tool));
+        let mut same = at_lean.clone();
+        same["hint"] = at_default["hint"].clone();
+        assert_eq!(&same, at_default, "{tool} {args}");
+        // The text of an error is the error.
+        assert_eq!(a["text"], json!(a["err"].to_string()));
+    }
+    // glob does what the lean wording says of it: the paths of a ref, the
+    // files under a directory, and a path-only file with its reason.
+    let rows = |args: Value| -> Vec<Value> {
+        let a = call(&lean, "glob", &args);
+        a["ok"]["results"].as_array().unwrap().clone()
+    };
+    let in_edge =
+        |pattern: &str| rows(json!({"pattern": pattern, "scope": {"repos": ["fixtures/edge"]}}));
+    assert!(in_edge("**/*").len() > 10);
+    let under = in_edge("dir with space/**");
+    assert_eq!(under.len(), 1);
+    assert_eq!(under[0]["path"], json!("dir with space/a b.txt"));
+    let binary = in_edge("binary.bin");
+    assert_eq!(binary[0]["searchable"], json!(false), "{binary:?}");
+    assert_eq!(binary[0]["reason"], json!("binary"), "{binary:?}");
 }
 
 #[test]

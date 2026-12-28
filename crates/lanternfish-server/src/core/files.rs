@@ -45,7 +45,7 @@ pub(crate) fn not_text(reason: &'static str, path: &str) -> ToolError {
         reason: Some(reason),
         ..ToolError::new(ErrorCode::NotText)
             .detail(format!("{path:?} is not searchable text ({reason})"))
-            .hint("glob and list_tree list path-only files with their reason")
+            .hint(crate::toolset::HINT_PATH_ONLY.with)
     }
 }
 
@@ -187,7 +187,7 @@ impl Ctx {
             ItemKind::Dir => {
                 return Err(ToolError::new(ErrorCode::NotAFile)
                     .detail(format!("{:?} is a directory", item.path))
-                    .hint("use list_tree"));
+                    .hint(crate::toolset::HINT_DIRECTORY.with));
             }
             ItemKind::Symlink => return Err(not_text("symlink", &item.path)),
             ItemKind::Submodule => return Err(not_text("submodule", &item.path)),
