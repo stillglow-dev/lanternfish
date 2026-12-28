@@ -2170,10 +2170,12 @@ fn a_search_cut_by_k_is_narrowed_to_the_full_answer() {
     assert!(got.made.contains(&"search-part".to_string()));
 }
 
-/// The answer is complete and its text is cut. A reader of the text only
-/// asks in parts, and gets the same states.
+/// The answer is longer than one page of an agent's client
+/// (`page::PAGE_BYTES`): the server leaves rows out of it and says so, in
+/// the JSON as in the text. Every reader asks in parts, and gets the same
+/// states.
 #[test]
-fn a_complete_answer_with_a_cut_text_is_asked_in_parts() {
+fn an_answer_longer_than_a_page_is_asked_in_parts() {
     let (mut r, fix) = one_line();
     for i in 0..130 {
         r.at(&format!("refs/heads/b{i:03}"), 0, Exposed);
@@ -2189,7 +2191,7 @@ fn a_complete_answer_with_a_cut_text_is_asked_in_parts() {
             },
         );
         let parts = got.made.contains(&"search-part".to_string());
-        assert_eq!(parts, text_only);
+        assert!(parts, "text_only {text_only}");
     }
 }
 
