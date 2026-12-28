@@ -10,8 +10,9 @@
 //!   for the agent evaluation, and the deps-experiment `deps1_union`,
 //!   `deps1_followup` and `deps1_verify`, the ranked `search_ranked1`, and
 //!   `search1` / `full1`, `search` and `full` frozen as agent-runs-2
-//!   measured them); the deps arms read
-//!   the dependency graph given by `--deps-db`.
+//!   measured them; and the opt-in `lean`: a short tool list with short
+//!   descriptions and instructions over the default arm's answers); the
+//!   deps arms read the dependency graph given by `--deps-db`.
 //!   `--rank-enabled`, `--rank-default-order`, `--rank-profile` and
 //!   `--rank-open-note` are `[serve.rank]` (docs/design/ranking.md §4.7).
 //!   An index with `CURRENT` is served from a pinned generation:
@@ -110,6 +111,9 @@ struct SurfaceArgs {
     /// `search_ranked1`, or `search1` / `full1` (`search` / `full` frozen,
     /// R62). Frozen arms reproduce evaluations; they are not for serving
     /// users, since later tool-text fixes never reach them.
+    /// `lean` is opt-in, for agents that pay for every byte of tool text:
+    /// a short tool list with short descriptions and instructions; every
+    /// call is answered as on `default`.
     #[arg(long, default_value = "default")]
     arm: Arm,
     /// The dependency graph (`lanternfish-deps build` output) the deps
@@ -414,6 +418,8 @@ fn check_backend_flags(a: &ServeArgs) -> anyhow::Result<bool> {
     if a.backend == "lanternfish" {
         return Ok(false);
     }
+    // `lean` answers as the default arm does (`order`, cursors, spans), so
+    // like the default arm it runs the lanternfish engine only.
     if !matches!(a.surface.arm, Arm::Search | Arm::Search1) {
         bail!(
             "--backend {} serves only --arm search or search1: the other arms need where_else, \

@@ -63,7 +63,7 @@ use lanternfish_server::http::McpHandler;
 use lanternfish_server::principal::Principal;
 use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
 use lanternfish_server::tools;
-use lanternfish_server::toolset::{AGENT_TOOL_NAMES, ARMS, Arm, Toolset};
+use lanternfish_server::toolset::{AGENT_TOOL_NAMES, ARMS, Arm, LEAN_TOOL_NAMES, Toolset};
 use lanternfish_server::visibility::{AllVisible, RefSetVisibility, Visibility};
 use serde_json::{Value, json};
 
@@ -1013,6 +1013,8 @@ fn tools_list_per_arm() {
                 .chain(DEPS_TOOL_NAMES)
                 .chain(AGENT_TOOL_NAMES)
                 .collect(),
+            // Its own short list, in its own order (`lean_arm.rs`).
+            Arm::Lean => LEAN_TOOL_NAMES.to_vec(),
         };
         assert_eq!(names, want, "{arm}");
         let agent = AGENT_TOOL_NAMES.len();
@@ -1031,7 +1033,8 @@ fn tools_list_per_arm() {
                 15,
                 7,
                 7,
-                15 + agent
+                15 + agent,
+                5
             ][ARMS.iter().position(|a| *a == arm).unwrap()]
         );
         if arm == Arm::Default {
@@ -1690,8 +1693,12 @@ fn context_is_refused_on_every_evaluation_arm() {
     let p = Principal::user("alice");
     for arm in ARMS {
         let c = core(&f.full, Arc::new(AllVisible::new(t0())), arm);
-        for tool in ["search_code", "explain_query"] {
-            for (ctx, offered) in [(json!(3), arm == Arm::Default), (json!(0), true)] {
+        // `lean` is no evaluation arm: it answers as the default arm does,
+        // and does not serve `explain_query`.
+        let served = |tool: &&str| c.toolset().contains(tool);
+        for tool in ["search_code", "explain_query"].into_iter().filter(served) {
+            let offered = arm.answers_as_default();
+            for (ctx, offered) in [(json!(3), offered), (json!(0), true)] {
                 let a = json!({"query": "e", "context": ctx});
                 let r = tools::call(&c, &p, tool, &a, CancelToken::new());
                 match &r {
@@ -1735,6 +1742,11 @@ fn sym_refusal_is_unchanged_on_every_arm_without_nav() {
             for q in ["sym:Foo", "e -sym:Foo", "(sym:Foo or e)"] {
                 let a = json!({"query": q, "syntax": "zoekt"});
                 for ui in [false, true] {
+                    // `lean` does not serve `explain_query` to agents.
+                    if !ui && !c.toolset().contains(tool) {
+                        assert_eq!((arm, tool), (Arm::Lean, "explain_query"));
+                        continue;
+                    }
                     let e = tools::call_as(&c, &p, tool, &a, CancelToken::new(), ui)
                         .err()
                         .unwrap_or_else(|| panic!("{arm} {tool} {q}: accepted"));

@@ -245,7 +245,9 @@ fn the_default_arm_offers_on_incomplete_and_no_evaluation_arm_does() {
             );
         }
     }
-    for arm in ARMS.into_iter().filter(|a| *a != Arm::Default) {
+    // `lean` is no evaluation arm: it answers as the default arm does and
+    // lists the argument on each of its tools (`lean_arm.rs`).
+    for arm in ARMS.into_iter().filter(|a| !a.answers_as_default()) {
         let Ok(set) = Toolset::new(arm, None) else {
             continue;
         };

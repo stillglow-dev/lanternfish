@@ -525,8 +525,9 @@ fn evaluation_arms_refuse_order_and_keep_canonical() {
         default_order: Order::Rank,
         ..RankConfig::default()
     };
-    // Every evaluation arm (the deps arms with a graph).
-    for arm in ARMS.into_iter().filter(|a| *a != Arm::Default) {
+    // Every evaluation arm (the deps arms with a graph). `lean` is not
+    // one: it takes `order` and the default order as the default arm does.
+    for arm in ARMS.into_iter().filter(|a| !a.answers_as_default()) {
         let deps = arm
             .has_deps()
             .then(|| lanternfish_server::deps::DepsDb::open(&fx().graph).unwrap());
