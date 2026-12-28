@@ -282,11 +282,50 @@ PY
 }
 part_blocked() {
   gate --full main
+  # A build that still runs in a cache that no gate vouches for (of a gate that was
+  # killed, or someone's own): it holds cargo's lock when the gate comes to clear
+  # the cache. Cleared with the lock's file, the gate's cargo would make a new one
+  # and build beside it.
+  local t="$LF_GATE_DIR/target" was holder
+  listed() { (cd "$t" && find . -path ./tmp -prune -o -print | LC_ALL=C sort && ls -i debug/.cargo-lock); }
+  free() { # is cargo's lock there, and free?
+    python3 -I -c 'import fcntl, sys
+fcntl.flock(open(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$t/debug/.cargo-lock" 2>/dev/null
+  }
+  cat >"$TMP/holder" <<'PY'
+import fcntl, sys, time
+f = open(sys.argv[1])
+fcntl.flock(f, fcntl.LOCK_EX)
+open(sys.argv[2], "w").close()
+time.sleep(600)
+PY
+  truth "(main passes, and cargo's lock is there)" "$([ "$rc" = 0 ] && [ -f "$t/.gate-built" ] && free; echo $?)" "$out"
+  rm -f "$t/.gate-built"
+  mkdir -p "$t/debug/deps" "$t/debug/.fingerprint" && : >"$t/debug/deps/left" && : >"$t/debug/.fingerprint/left" && : >"$t/debug/left"
+  python3 -I "$TMP/holder" "$t/debug/.cargo-lock" "$TMP/held" >/dev/null 2>&1 &
+  holder=$!
+  until [ -e "$TMP/held" ]; do sleep 0.05; done
+  was="$(listed)"
+  gate --full main
+  truth "a build holds cargo's lock in a cache without a mark: GATE FAIL says that another build runs in it" \
+    "$([ "$rc" = 1 ] && grep -q "^GATE FAIL [0-9a-f]*: cache: the build cache is not known to be the gate's own: another build runs in it (" <<<"$out" &&
+      ! grep -q -e '^GATE PASS' -e '^  ok ' <<<"$out"; echo $?)" "exit $rc, $out"
+  truth "... nothing there is deleted, and nothing built" "$([ -n "$was" ] && [ "$was" = "$(listed)" ] && ! grep -q 'built anew' <<<"$out"; echo $?)" \
+    "$(diff <(echo "$was") <(listed) 2>&1)"
+  truth "... and the lock is still held, in the file that is there" "$(kill -0 "$holder" && ! free; echo $?)"
+  kill "$holder"
+  wait "$holder" 2>/dev/null
+  gate --full main
+  truth "the same cache when nobody holds the lock: every crate is built anew, and main passes" \
+    "$([ "$rc" = 0 ] && grep -qx 'gate: the build cache is not as a gate left it: every crate is built anew' <<<"$out" &&
+      [ ! -e "$t/debug/deps/left" ] && [ ! -e "$t/debug/.fingerprint/left" ] && [ ! -e "$t/debug/left" ]; echo $?)" "$out
+$(ls -d "$t"/debug/left "$t"/debug/*/left 2>&1)"
+  truth "... cargo's lock is the file that it was: a build that waited for it would wait for the gate's too" \
+    "$([ "$(tail -n 1 <<<"$was")" = "$(cd "$t" && ls -i debug/.cargo-lock)" ]; echo $?)" "$(tail -n 1 <<<"$was"), now $(ls -i "$t/debug/.cargo-lock" 2>&1)"
   wrong_word
   locked "cargo has to wait for another build" 4 "another build ran in it when the step clippy began"
-  # (That run left no mark, and the next clears the build cache whole, cargo's
-  # lock with it: a pass of main builds it again.)
-  gate --full main
+  # That run left no mark, and the next clears the build cache: cargo's lock stays
+  # there, for the other build to take.
   locked "another build runs when a step has ended" 2 "another build runs in it"
 }
 # A setting for what cargo prints, wherever the caller has it: the counts are read

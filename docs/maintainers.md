@@ -114,6 +114,9 @@ A pass is of the commit and of nothing else:
   git's runs in the gate's checkout. A build there
   while a gate runs is `GATE FAIL` (`cache`): the gate notes what is in the
   directory after each step, and what it finds before the next must be the same.
+  A build that still runs there when a gate comes to clear the directory holds
+  cargo's lock: that gate clears nothing, runs nothing and says so in its
+  `GATE FAIL`. The files of cargo's locks are never cleared away.
   A test must not build in the gate's target directory either.
 - **The worktree.** One that cannot be used, as after a run that was killed in
   git (`index.lock`) or a directory without its `.git`, is made anew. Only the

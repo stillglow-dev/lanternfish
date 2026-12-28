@@ -1689,26 +1689,87 @@ for name in sys.argv[1:]:
     h.update(name + b"\0" + os.environb[name] + b"\0")
 print(h.hexdigest())' $names
 }
-own_builds() {
-  local t="$CARGO_TARGET_DIR" all young
+# The clearing, with cargo's locks in hand, as `cache` below looks: one that is
+# taken is a build that still runs there (of a gate that was killed, or someone's
+# own), and then nothing is cleared. The files of the locks stay, also while the
+# rest goes: a build that holds one, or waits for one, has that file open, and
+# cargo would make another in its place and build beside it, each with a lock
+# of its own. So a build that begins while this runs waits, and `cache` finds it.
+clear_builds() { # the target directory; says "another build runs in it" and fails when it is so
+  python3 -I - "$1" <<'PYCLEAR'
+import fcntl, glob, os, shutil, sys
+
+top = sys.argv[1]
+
+
+def lock(name):
+    return name.startswith(".cargo") and name.endswith("lock")
+
+
+locks = []
+for name in glob.glob(glob.escape(top) + "/*/.cargo*lock") + glob.glob(glob.escape(top) + "/*/*/.cargo*lock"):
+    f = open(name)
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another build runs in it")
+        sys.exit(1)
+    locks.append(f)
+
+
+def clear(path):
+    if os.path.islink(path) or not os.path.isdir(path):
+        if os.path.lexists(path):
+            os.unlink(path)
+    else:
+        shutil.rmtree(path)
+
+
+for path in glob.glob(glob.escape(top) + "/*/.fingerprint") + glob.glob(glob.escape(top) + "/*/build"):
+    clear(path)
+debug = os.path.join(top, "debug")
+if os.path.islink(debug) or not os.path.isdir(debug):
+    clear(debug)
+else:
+    for e in list(os.scandir(debug)):
+        if not (lock(e.name) and e.is_file(follow_symlinks=False)):
+            clear(e.path)
+    try:
+        os.rmdir(debug)  # when no lock is in it: one that comes now keeps it there
+    except OSError:
+        pass
+PYCLEAR
+}
+own_builds() { # fails with 3 when another build runs there, and has then cleared nothing
+  local t="$CARGO_TARGET_DIR" all young why
   : >"$STEPS/now" || return 1
   if [ -d "$t/debug" ]; then
     all="$(builds)" || return 1
     if [ -f "$BUILT" ] && [ "$(cat "$BUILT")" = "$BUILT_WITH" ] && [ -n "$all" ] && [ -z "$(find "$BUILT" -newer "$STEPS/now")" ] &&
       young="$(builds -newer "$BUILT")" && [ -z "$young" ]; then :; else
       if [ -f "$BUILT" ] && [ "$(cat "$BUILT")" != "$BUILT_WITH" ]; then
-        echo "gate: the build cache is not known to be built with what the caller sets now for the crates in C: every crate is built anew"
+        why="gate: the build cache is not known to be built with what the caller sets now for the crates in C: every crate is built anew"
       else
-        echo "gate: the build cache is not as a gate left it: every crate is built anew"
+        why="gate: the build cache is not as a gate left it: every crate is built anew"
       fi
-      rm -rf "$t"/*/.fingerprint "$t"/*/build "$t/debug" || return 1
+      clear_builds "$t" >"$STEPS/clear.out" 2>&1 || {
+        { echo "== cache (clear):" && cat "$STEPS/clear.out"; } >>"$LOG"
+        [ "$(tail -n 1 "$STEPS/clear.out")" = "another build runs in it" ] || return 1
+        return 3
+      }
+      echo "$why"
     fi
   fi
   # No mark while this run builds: it could be killed.
   rm -f "$BUILT"
 }
 BUILT_WITH="$(build_settings)" && [ -n "$BUILT_WITH" ] || not_the_commit "what the caller sets for the crates in C could not be read"
-own_builds || not_the_commit "could not clear the build cache in $CARGO_TARGET_DIR"
+own_builds
+case $? in
+  0) ;;
+  3) not_the_commit "cache: the build cache is not known to be the gate's own: another build runs in it" ;;
+  *) not_the_commit "could not clear the build cache in $CARGO_TARGET_DIR" ;;
+esac
 
 # ---- nobody else builds in the build cache while the gate runs
 # The same trap, sprung in the middle of a run: after cargo has built the tests
