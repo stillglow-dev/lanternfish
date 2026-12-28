@@ -2783,8 +2783,9 @@ fn odd_paths_stay_on_their_line_and_can_be_asked_for() {
             json!({"query": "RAWMARK", "mode": "files"}),
             4,
         ),
-        // The blob it was asked for is not repeated.
-        ("where_else", json!({"target": {"blob": blob}}), 4),
+        // The blob it was asked for is not repeated; the first line counts
+        // the occurrences.
+        ("where_else", json!({"target": {"blob": blob}}), 5),
         ("list_tree", json!({"repo": "h/raw"}), 6),
         ("read_file", json!({"repo": "h/raw", "path": ODD[1]}), 2),
     ] {

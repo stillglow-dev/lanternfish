@@ -96,6 +96,8 @@ A client that starts stdio servers from a configuration file runs `lfrg mcp`, as
 
 A client that cannot run a command, but supports Streamable HTTP servers with custom headers, takes the `/mcp` URL and the bearer header. Configuration file names and keys differ between clients and change over time, so take them from your client's documentation. Then confirm that the client lists the tools (`search_code`, `glob`, `list_tree`, `read_file`, `list_refs`, `list_repos`, `compare_revisions`, `where_else`, `explain_query`).
 
+A client that hands its model only the JSON of an answer, or refuses a long answer, can send the request header `Lanternfish-Answer: text` (exactly that value) with its `/mcp` requests: a tool answer whose text says all of it then comes as the text alone, without `structuredContent`, at about half the bytes. The JSON is still sent with every error, with `response_format: "detailed"`, with `spans: true`, when the text was cut at its 48 KiB limit, for a search over commits, for a navigation answer that holds a cut path, and for every tool other than the nine above and the `lf_nav_*` tools. The text leaves out a few fields of the JSON that an agent does not act on (the commit id of a row, blob ids, the ranking profile); without the header, and on `/v1/tools/<tool>`, nothing changes.
+
 ## Check without an agent
 
 ```bash
