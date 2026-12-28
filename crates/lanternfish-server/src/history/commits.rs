@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use super::*;
 use crate::admission::CancelToken;
 use crate::compare::{self, COMPARE_DEFAULT_K, CompareArgs};
+use lanternfish_core::git::history::spill::TimedOid;
 
 /// `list_commits`.
 pub const LIST_COMMITS: &str = "list_commits";
@@ -397,7 +398,7 @@ pub fn list_commits(
     p: &Principal,
     args: &Value,
 ) -> Result<Envelope<ListCommitsResults>, ToolError> {
-    list_commits_with_cancel(core, p, args, &CancelToken::new())
+    list_commits_with_cancel(core, p, args, &CancelToken::new(), false)
 }
 
 pub(crate) fn list_commits_with_cancel(
@@ -405,6 +406,7 @@ pub(crate) fn list_commits_with_cancel(
     p: &Principal,
     args: &Value,
     cancel: &CancelToken,
+    fit_text: bool,
 ) -> Result<Envelope<ListCommitsResults>, ToolError> {
     // `message` needs content search (S5): one fixed refusal, before
     // anything else is read (null included: the key is the request).
@@ -440,6 +442,7 @@ pub(crate) fn list_commits_with_cancel(
         filter,
         digest,
         cancel,
+        text_args: fit_text.then_some(args),
     };
     let mut env = serve_list_page(core, p, &ctx, &request, resume.as_ref()).inspect_err(|e| {
         // A cancelled page, and a page refused because another page of the
@@ -463,6 +466,8 @@ struct ListPage<'a> {
     filter: CommitFilter,
     digest: [u8; 32],
     cancel: &'a CancelToken,
+    /// An agent transport's arguments: the page ends where its text does.
+    text_args: Option<&'a Value>,
 }
 
 /// The refusal of a page whose chain another page is still walking.
@@ -609,7 +614,8 @@ fn serve_list_page(
     let mut deadline = matches!(run, PageRun::Pending);
     let mut unparsed = 0u64;
     let mut capped = false;
-    let mut parents_cut = 0u64;
+    // Where the walk stood after each row, for a page that ends there.
+    let mut after_row: Vec<(usize, TimedOid, u64)> = Vec::new();
     let total = run.len();
     let bound = start.saturating_add(LIST_WALK_COMMITS).min(total);
     'walk: while consumed < bound {
@@ -687,13 +693,15 @@ fn serve_list_page(
                             capped = true;
                             break 'walk;
                         }
-                        parents_cut += u64::from(row.parents_cut);
                         out.commits.push(row);
                     }
                     Some(_) => {}
                 }
             }
             consumed += 1;
+            if out.commits.len() > after_row.len() {
+                after_row.push((consumed, key.clone(), unparsed));
+            }
             last = Some(key);
         }
     }
@@ -706,7 +714,78 @@ fn serve_list_page(
         budget = false;
     }
     budget |= deadline;
-    let more = deadline || consumed < total;
+    let mut more = deadline || consumed < total;
+    let budget_entry = |last: Option<&TimedOid>| {
+        let mut entry = Skipped::new(
+            "budget",
+            SkipScope { repo: Some(scope.0.clone()), ref_name: Some(scope.1.clone()) },
+            "",
+            "pass results.cursor as cursor to continue the history walk, or narrow with before/after".to_owned(),
+        );
+        entry.walked_until = last.map(|key| key.time);
+        entry
+    };
+    let parents_cut = |rows: &[ListRow]| rows.iter().filter(|r| r.parents_cut).count() as u64;
+    // The page's `budget` entry, and the one of its rows with parents left
+    // out where there is no other.
+    let entries = |mut cut: Option<Skipped>, parents_cut: u64| {
+        let mut extra = Vec::new();
+        if parents_cut > 0 {
+            let hint = parents_hint(parents_cut);
+            // One entry per reason and scope is kept, with the first hint: a
+            // page short in both ways says both in one.
+            match &mut cut {
+                Some(e) => {
+                    e.count = Some(parents_cut);
+                    e.suggested.hint = format!("{}; {hint}", e.suggested.hint);
+                }
+                None => {
+                    let at = SkipScope {
+                        repo: Some(scope.0.clone()),
+                        ref_name: Some(scope.1.clone()),
+                    };
+                    let mut e = Skipped::new("budget", at, "", hint);
+                    e.count = Some(parents_cut);
+                    extra.push(e);
+                }
+            }
+        }
+        (cut, extra)
+    };
+    let mut one_row_cut = false;
+    if let Some(args) = page.text_args {
+        let len = out.commits.len();
+        let (n, whole) = crate::tools::rows_that_fit(len, |n| {
+            let whole = n == len;
+            let mut o = out.clone();
+            o.commits.truncate(n);
+            o.cursor = (more || !whole).then(crate::search_code::cursor_placeholder);
+            let (cut, extra) = entries(
+                (budget && whole).then(|| budget_entry(last.as_ref())),
+                parents_cut(&o.commits),
+            );
+            let mut env = finish(
+                ctx,
+                scope.clone(),
+                more || !whole,
+                capped || !whole,
+                if whole { unparsed } else { after_row[n - 1].2 },
+                cut,
+                extra,
+                o,
+            );
+            env.query_note = note;
+            let v = serde_json::to_value(&env);
+            v.is_ok_and(|v| crate::tools::text_fits(LIST_COMMITS, args, &v))
+        });
+        if n < len {
+            let (at, key, bad) = after_row.swap_remove(n - 1);
+            (consumed, last, unparsed) = (at, Some(key), bad);
+            out.commits.truncate(n);
+            (more, capped, budget) = (true, true, false);
+        }
+        one_row_cut = !whole && n == 1;
+    }
     if more {
         if let Err(reason) = run.retain(&mut slot, &core.history_spills, &p.id, cfg) {
             slot.take();
@@ -724,38 +803,15 @@ fn serve_list_page(
     } else {
         slot.take();
     }
-    let mut cut = budget.then(|| {
-        let mut entry = Skipped::new(
-            "budget",
-            SkipScope { repo: Some(scope.0.clone()), ref_name: Some(scope.1.clone()) },
-            "",
-            "pass results.cursor as cursor to continue the history walk, or narrow with before/after".to_owned(),
-        );
-        entry.walked_until = last.as_ref().map(|key| key.time);
-        entry
-    });
-    let mut extra = Vec::new();
-    if parents_cut > 0 {
-        let hint = parents_hint(parents_cut);
-        // One entry per reason and scope is kept, with the first hint: a
-        // page short in both ways says both in one.
-        match &mut cut {
-            Some(e) => {
-                e.count = Some(parents_cut);
-                e.suggested.hint = format!("{}; {hint}", e.suggested.hint);
-            }
-            None => {
-                let at = SkipScope {
-                    repo: Some(scope.0.clone()),
-                    ref_name: Some(scope.1.clone()),
-                };
-                let mut e = Skipped::new("budget", at, "", hint);
-                e.count = Some(parents_cut);
-                extra.push(e);
-            }
-        }
+    let (cut, extra) = entries(
+        budget.then(|| budget_entry(last.as_ref())),
+        parents_cut(&out.commits),
+    );
+    let mut env = finish(ctx, scope.clone(), more, capped, unparsed, cut, extra, out);
+    if one_row_cut {
+        crate::tools::say_one_row_cut(&mut env.truncation_reason);
     }
-    Ok(finish(ctx, scope, more, capped, unparsed, cut, extra, out))
+    Ok(env)
 }
 
 // ---------------------------------------------------------- read_commit
@@ -778,6 +834,7 @@ pub fn read_commit(
     p: &Principal,
     args: &Value,
     cancel: &CancelToken,
+    fit_text: bool,
 ) -> Result<Envelope<Value>, ToolError> {
     let a: ReadCommitArgs = parse(args)?;
     let k = a.k.unwrap_or(COMPARE_DEFAULT_K as u64);
@@ -870,7 +927,7 @@ pub fn read_commit(
     let (message, over_text) = cut(&message, MESSAGE_MAX_BYTES);
     // At most half the answer, by its size in JSON. Text without control
     // characters at most doubles there, so it stays whole.
-    let (mut message, mut over_json) = cut_json(&message, b.response_bytes / 2);
+    let (mut message, over_json) = cut_json(&message, b.response_bytes / 2);
     let shown: Vec<_> = parents
         .iter()
         .take(PARENTS_MAX)
@@ -895,7 +952,71 @@ pub fn read_commit(
             .collect(),
         ..Default::default()
     };
-    let page = |head: &compare::PageHead| {
+    // Why the message is cut, if it is.
+    let mut why = if over_json {
+        Some(MESSAGE_FIT_HINT)
+    } else {
+        over_text.then_some(MESSAGE_CUT_HINT)
+    };
+    // The answer of a page with this message.
+    let answer = |env: Envelope<compare::CompareOut>, message: &str, why: Option<&str>| {
+        let c = env.results;
+        let mut results = json!({
+            "repo": c.repo,
+            "commit": id,
+            "parents": shown,
+            "author": author,
+            "committer": committer,
+            "message": message,
+            "diff_against": against,
+            "base": c.base.commit,
+            "change_count": c.change_count,
+            "changes": c.changes,
+        });
+        if let Some(n) = parent_count {
+            results["parent_count"] = json!(n);
+            results["parents_cut"] = json!(true);
+        }
+        // A cut message makes the answer partial (never silently): complete is
+        // false, and when nothing else cut the page the reason is the cap.
+        let mut truncation_reason = env.truncation_reason;
+        if let Some(hint) = why {
+            results["message_cut"] = json!(true);
+            truncation_reason = Some(match truncation_reason {
+                Some(t) => t.and(Truncation::Cap, true),
+                None => TruncationReason::new(Truncation::Cap, hint),
+            });
+        }
+        if let Some(cur) = c.cursor {
+            results["cursor"] = json!(cur);
+        }
+        Envelope {
+            complete: env.complete && why.is_none(),
+            truncation_reason,
+            exact_topk: env.exact_topk,
+            order: env.order,
+            rank: env.rank,
+            budget_profile: env.budget_profile,
+            generation: env.generation,
+            snapshot: env.snapshot,
+            index_lag_s: env.index_lag_s,
+            perm_as_of: env.perm_as_of,
+            perm_staleness_s: env.perm_staleness_s,
+            perm_source: env.perm_source,
+            skipped: env.skipped,
+            skipped_hint: env.skipped_hint,
+            query_note: env.query_note,
+            before: env.before,
+            cursor: env.cursor,
+            results,
+        }
+    };
+    let page = |head: &compare::PageHead, message: &str, why: Option<&str>| {
+        // The text is judged with the message this page is served with.
+        let fits = |env: &Envelope<compare::CompareOut>| {
+            serde_json::to_value(answer(env.clone(), message, why))
+                .is_ok_and(|v| crate::tools::text_fits(READ_COMMIT, args, &v))
+        };
         compare::page(
             core,
             p,
@@ -908,82 +1029,24 @@ pub fn read_commit(
             cancel,
             &wrap,
             head,
+            fit_text.then_some(&fits as compare::PageFits<'_>),
         )
     };
     let full = head(&message);
-    let mut env = page(&full)?;
-    let mut made_room = false;
+    let mut env = page(&full, &message, why)?;
     if full.crowded.get() {
         // The first patch fits an answer but not beside this message, and
         // no argument names one file: the message gives way.
         let (less, _) = cut_json(&message, MESSAGE_ROOM_BYTES);
         let short = head(&less);
-        let again = page(&short)?;
+        let again = page(&short, &less, Some(MESSAGE_ROOM_HINT))?;
         if !short.crowded.get() {
             env = again;
             message = less;
-            over_json = true;
-            made_room = true;
+            why = Some(MESSAGE_ROOM_HINT);
         }
     }
-    let message_cut = over_text || over_json;
-    let c = env.results;
-    let mut results = json!({
-        "repo": c.repo,
-        "commit": id,
-        "parents": shown,
-        "author": author,
-        "committer": committer,
-        "message": message,
-        "diff_against": against,
-        "base": c.base.commit,
-        "change_count": c.change_count,
-        "changes": c.changes,
-    });
-    if let Some(n) = parent_count {
-        results["parent_count"] = json!(n);
-        results["parents_cut"] = json!(true);
-    }
-    // A cut message makes the answer partial (never silently): complete is
-    // false, and when nothing else cut the page the reason is the cap.
-    let mut truncation_reason = env.truncation_reason;
-    if message_cut {
-        results["message_cut"] = json!(true);
-        let hint = if made_room {
-            MESSAGE_ROOM_HINT
-        } else if over_json {
-            MESSAGE_FIT_HINT
-        } else {
-            MESSAGE_CUT_HINT
-        };
-        truncation_reason = Some(match truncation_reason {
-            Some(t) => t.and(Truncation::Cap, true),
-            None => TruncationReason::new(Truncation::Cap, hint),
-        });
-    }
-    if let Some(cur) = c.cursor {
-        results["cursor"] = json!(cur);
-    }
-    Ok(Envelope {
-        complete: env.complete && !message_cut,
-        truncation_reason,
-        exact_topk: env.exact_topk,
-        order: env.order,
-        rank: env.rank,
-        budget_profile: env.budget_profile,
-        generation: env.generation,
-        snapshot: env.snapshot,
-        index_lag_s: env.index_lag_s,
-        perm_as_of: env.perm_as_of,
-        perm_staleness_s: env.perm_staleness_s,
-        perm_source: env.perm_source,
-        skipped: env.skipped,
-        skipped_hint: env.skipped_hint,
-        query_note: env.query_note,
-        before: env.before,
-        cursor: env.cursor,
-        results,
-    })
+    Ok(answer(env, &message, why))
 }
 
 #[cfg(test)]

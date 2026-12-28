@@ -289,6 +289,39 @@ fn one_commit_per_line(g: &Repo, n: usize) -> String {
     at.remove(0)
 }
 
+/// Rows listed without their ranges are counted on the page that lists
+/// them: the row that did not fit a page is counted on the next one only.
+#[test]
+fn line_history_counts_withheld_ranges_on_their_own_page() {
+    let g = Repo::new();
+    let mut at: Vec<String> = Vec::new();
+    for i in 0..24 {
+        let text = ["one\ntwo\n", "one\0\ntwo\n"][i % 2];
+        at = vec![g.commit(&g.file("f", text), &at, PLAIN, "c\n", i)];
+    }
+    // The tip is text again.
+    let tip = g.commit(&g.file("f", "one\ntwo\n"), &at, PLAIN, "c\n", 24);
+    let core = g.core_limited(&tip, 1500, OUTPUT);
+    let args = json!({"repo": REPO, "path": "f", "start_line": 1, "end_line": 2, "k": 200});
+    let pages = cursor_pages(&core, "line_history", &args);
+    assert!(pages.len() > 2, "{} pages", pages.len());
+    let mut withheld = 0;
+    for v in &pages {
+        let rows = v["results"]["commits"].as_array().unwrap();
+        let without = rows.iter().filter(|r| r["reason"].is_string()).count() as u64;
+        let counted: u64 = v["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["reason"] != "merge_side_history")
+            .map(|e| e["count"].as_u64().unwrap())
+            .sum();
+        assert_eq!(counted, without, "{v}");
+        withheld += without;
+    }
+    assert!(withheld > 20, "{withheld}");
+}
+
 /// Follow `blame` from line 1 by the answer's own hint to the last line.
 fn blame_pages(core: &Core) -> Vec<Value> {
     let mut out = Vec::new();
