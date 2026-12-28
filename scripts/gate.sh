@@ -274,10 +274,25 @@ build_names() {
   names="$(env_names)" && [ -n "$names" ] || return 1
   for v in $names; do ! builds_with "$v" || printf '%s\n' "$v"; done
 }
+# A name of the environment that is none to the shell (A.b, A-b) it cannot unset,
+# and gives to all that it starts all the same; bash 3.2 even lists it among its
+# own. So when one of them would not pass, the gate starts itself anew, with an
+# environment that leaves them out: no step and no tool of the gate's own is given
+# one. They are named here, apart from those below, before anything else is said.
+ODD=""
+for v in $(env_names); do
+  case "$v" in *[!A-Za-z0-9_]*) passes_on "$v" || ODD="$ODD $v" ;; esac
+done
+if [ -n "$ODD" ]; then
+  echo "gate: the caller's variables that are no names to the shell, and that nothing the gate starts is given:$ODD"
+  # shellcheck disable=SC2086
+  exec env $(printf -- '-u %s ' $ODD) "${BASH:-bash}" "$SELF" "$@"
+fi
 DROPPED=""
-# By the names that the shell has: it can unset no other.
+# By the names that the shell has, and can unset.
 for v in $(compgen -e); do
   passes_on "$v" && continue
+  case "$v" in *[!A-Za-z0-9_]*) continue ;; esac
   unset "$v"
   case "$v" in LANTERNFISH_* | SB_* | R142A_* | T0_* | *BLESS*) DROPPED="$DROPPED $v" ;; esac
 done

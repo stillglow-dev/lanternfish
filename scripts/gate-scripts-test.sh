@@ -454,6 +454,9 @@ cargo() {
 }
 # The gate's runner of the script tests.
 exec() {
+  # The gate starts itself anew, without the names that its shell cannot unset:
+  # here that is this file again, with the stand-ins.
+  if [ "$1" = env ] && [ $# -gt 3 ] && [ "${*:$#-2}" = "$gate --full HEAD" ]; then builtin exec "${@:1:$#-3}" "$0" "$gate"; fi
   echo "$*" >"$REC/runner.starts"
   [ "$MODE" != idle ] || builtin exec true # ends well and has run nothing
   case "$MODE" in
@@ -1524,6 +1527,18 @@ PY
     "$([ "$rc" = 0 ] && [ -s "$REC/step.env" ] && ! grep -e '=/nowhere$' -e '^DYLD_INSERT_LIBRARIES=' "$REC/step.env" >/dev/null; echo $?)" "$out
 $(grep -e '=/nowhere$' -e '^DYLD_INSERT_LIBRARIES=' "$REC/step.env")"
   truth "... and the gate says which it was given" "$(grep -q "^gate: the caller's variables that do not reach the checks: .*LANTERNFISH_BLESS" <<<"$out"; echo $?)" "$out"
+  # A name with a dot is none to the shell, which cannot unset it and passes it
+  # on all the same; bash 3.2 lists it among its own, bash 5 does not.
+  START=(env CARGO_X.y=/nowhere LANTERNFISH_BLESS.x=/nowhere LANTERNFISH_BLESS=/nowhere)
+  gate pass
+  START=(env)
+  truth "a name with a dot that the tools or the tests could go by reaches no step either" \
+    "$([ "$rc" = 0 ] && [ -s "$REC/step.env" ] && ! grep '=/nowhere$' "$REC/step.env" >/dev/null; echo $?)" "$out
+$(grep '=/nowhere$' "$REC/step.env")"
+  truth "... the shell is not asked to unset it" "$(! grep -q 'not a valid identifier' <<<"$out"; echo $?)" "$out"
+  truth "... and the gate names it as what it is, apart from those that the shell unsets" \
+    "$(grep -qx "gate: the caller's variables that are no names to the shell, and that nothing the gate starts is given: CARGO_X.y LANTERNFISH_BLESS.x" <<<"$out" &&
+      grep -qx "gate: the caller's variables that do not reach the checks: LANTERNFISH_BLESS" <<<"$out"; echo $?)" "$out"
   START=(env GIT_CONFIG_GLOBAL="$TMP/none" GIT_SSL_CAINFO=x CARGO_HOME="$HOME/.cargo" CARGO_NET_RETRY=3 LANTERNFISH_DATA=/data)
   gate pass
   truth "what the machine sets reaches a step" "$([ "$rc" = 0 ] && [ "$(grep -c -x -e "GIT_CONFIG_GLOBAL=$TMP/none" -e GIT_SSL_CAINFO=x \
