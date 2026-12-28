@@ -76,7 +76,7 @@
             "type": "string"
           },
           "refs": {
-            "description": "refs per repo: exact (\"main\", \"refs/tags/v1\") or globs (\"refs/heads/*\", \"!refs/tags/*-rc*\"); default: each repo's default branch",
+            "description": "refs per repo: exact (\"main\", \"refs/tags/v1\") or globs (\"refs/heads/*\", \"!refs/tags/*-rc*\"); default: each repo's default branch; a rev: term of a zoekt query names them instead (not both)",
             "items": {
               "type": "string"
             },
@@ -123,7 +123,7 @@
           },
           "syntax": {
             "default": "pattern",
-            "description": "zoekt: query is a query string (repo:, file:, lang:, case:, or, -term); a regex that starts with ( must be quoted inside it",
+            "description": "zoekt: query is a query string (repo:, file:, lang:, case:, rev:, or, -term); a regex that starts with ( must be quoted inside it",
             "enum": [
               "pattern",
               "zoekt"

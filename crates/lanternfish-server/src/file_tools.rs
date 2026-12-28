@@ -180,7 +180,7 @@ pub(crate) fn read_file_fitted(
     let item = ctx.item(&rf, path)?.ok_or_else(|| {
         ToolError::new(ErrorCode::UnknownPath)
             .detail(format!("no file {path:?} at {repo}@{rname}"))
-            .hint("glob or list_tree show the paths of this ref")
+            .hint(crate::toolset::HINT_PATHS.with)
     })?;
     let content = ctx.file_content(&rf, &item)?;
     // One pass: count the lines, keep only the window's (at most `limit`

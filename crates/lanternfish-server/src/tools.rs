@@ -751,6 +751,25 @@ pub fn call_in_form(
     ui: bool,
     form: AnswerForm,
 ) -> Result<ToolOutput, ToolError> {
+    let answer = call_checked(core, p, tool, args, cancel, ui, form);
+    if ui {
+        // The UI's own calls are no arm's: their errors stay as raised.
+        return answer;
+    }
+    // A hint names only tools the calling arm lists.
+    answer.map_err(|e| core.toolset().word_for_arm(e))
+}
+
+/// [`call_in_form`] with every error as the code raised it.
+fn call_checked(
+    core: &Core,
+    p: &Principal,
+    tool: &str,
+    args: &Value,
+    cancel: CancelToken,
+    ui: bool,
+    form: AnswerForm,
+) -> Result<ToolOutput, ToolError> {
     let set = core.toolset();
     // A frozen arm's texts are measured and written without what the text
     // has said since it was frozen ([`says_more`]), for the whole call.
