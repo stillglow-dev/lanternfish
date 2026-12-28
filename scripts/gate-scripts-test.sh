@@ -497,8 +497,17 @@ python3() {
   # No digest of a plan can be had, and the plan is empty: all that is read from
   # a pipe. (What the gate asks of the environment itself is no such thing.)
   [ "$MODE" != empty ] || [ "$2" != -c ] || [[ "$3" != *sys.stdin* ]] || return 0
-  # In the mode "nonames" the names of the environment cannot be had.
-  [ "$MODE" != nonames ] || [ "$2" != -c ] || [[ "$3" != *os.environb* ]] || return 0
+  # In the mode "nonames" the names of the environment cannot be had, once the
+  # gate has begun; in the modes "nonames_first" and "nonames_cut" not even those
+  # that are none to the shell, at its start: the program fails, or ends well
+  # and has said nothing.
+  if [ "$2" = -c ] && [[ "$3" = *os.environb* ]]; then
+    case "$MODE ${4:-}" in
+      "nonames ") return 0 ;;
+      "nonames_first odd") return 1 ;;
+      "nonames_cut odd") return 0 ;;
+    esac
+  fi
   command python3 "$@"
 }
 # In the mode "nocheckout" git makes no worktree and checks nothing out.
@@ -589,6 +598,7 @@ shift
 source "$gate" --full HEAD
 MOCK
 START=(env) # what starts the gate
+GATE_BASH=bash # the shell that runs it
 wait_gate() { # SECONDS: waits for the gate, so long at most; sets rc and out
   local end=$((SECONDS + $1))
   while kill -0 "$GATE_PID" 2>/dev/null; do
@@ -608,7 +618,7 @@ gate() { # MODE: runs a full gate of the toys; sets rc, out and log
   MODE="$1"
   rm -rf "$REC"
   mkdir "$REC"
-  "${START[@]}" bash "$TMP/runner" "$GATE" >"$TMP/out" 2>&1 <<<"for the gate alone" &
+  "${START[@]}" "$GATE_BASH" "$TMP/runner" "$GATE" >"$TMP/out" 2>&1 <<<"for the gate alone" &
   GATE_PID=$!
   wait_gate 90
   read_log
@@ -1539,6 +1549,32 @@ $(grep '=/nowhere$' "$REC/step.env")"
   truth "... and the gate names it as what it is, apart from those that the shell unsets" \
     "$(grep -qx "gate: the caller's variables that are no names to the shell, and that nothing the gate starts is given: CARGO_X.y LANTERNFISH_BLESS.x" <<<"$out" &&
       grep -qx "gate: the caller's variables that do not reach the checks: LANTERNFISH_BLESS" <<<"$out"; echo $?)" "$out"
+  # So is a name with any other character, or with a digit first: bash 3.2 lists
+  # these too, and no shell unsets them. Under /bin/bash where that is 3.2.
+  if /bin/bash -c '[ "${BASH_VERSINFO[0]}" = 3 ]' 2>/dev/null; then GATE_BASH=/bin/bash; fi
+  START=(env LANTERNFISH_BLESS+x=/nowhere "LANTERNFISH_BLESS x=/nowhere" 9_BLESS=/nowhere "OTHER+x=/elsewhere" LANTERNFISH_BLESS=/nowhere)
+  gate pass
+  START=(env)
+  truth "a name with a plus sign, a space or a digit first that the tests could go by reaches no step (bash $("$GATE_BASH" -c 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"'))" \
+    "$([ "$rc" = 0 ] && [ -s "$REC/step.env" ] && ! grep '=/nowhere$' "$REC/step.env" >/dev/null; echo $?)" "$out
+$(grep '=/nowhere$' "$REC/step.env")"
+  truth "... the shell is not asked to unset it" "$(! grep -q 'not a valid identifier' <<<"$out"; echo $?)" "$out"
+  truth "... and the gate names each, apart from those that the shell unsets" \
+    "$(grep -qxF "gate: the caller's variables that are no names to the shell, and that nothing the gate starts is given: 9_BLESS LANTERNFISH_BLESS\\ x LANTERNFISH_BLESS+x" <<<"$out" &&
+      grep -qx "gate: the caller's variables that do not reach the checks: LANTERNFISH_BLESS" <<<"$out"; echo $?)" "$out"
+  truth "... one that nothing goes by reaches the steps, as any other name does" "$(grep -qx 'OTHER+x=/elsewhere' "$REC/step.env"; echo $?)" "$(cat "$REC/step.env")"
+  # The gate cannot ask which names are none to the shell: it does not go on as if
+  # there were none.
+  for v in nonames_first nonames_cut; do
+    START=(env LANTERNFISH_BLESS+x=/nowhere)
+    gate "$v"
+    START=(env)
+    truth "a gate that cannot read which names are none to the shell ($v) ends with 2 and says so" \
+      "$([ "$rc" = 2 ] && grep -qx "gate: the names of the caller's variables could not be read: nothing runs" <<<"$out"; echo $?)" "exit $rc, $out"
+    truth "... and runs no step" "$([ ! -e "$REC/ran" ] && [ ! -e "$REC/step.env" ] && ! grep -q -e '^GATE' -e '^  ok ' <<<"$out"; echo $?)" "$out
+$(ls "$REC")"
+  done
+  GATE_BASH=bash
   START=(env GIT_CONFIG_GLOBAL="$TMP/none" GIT_SSL_CAINFO=x CARGO_HOME="$HOME/.cargo" CARGO_NET_RETRY=3 LANTERNFISH_DATA=/data)
   gate pass
   truth "what the machine sets reaches a step" "$([ "$rc" = 0 ] && [ "$(grep -c -x -e "GIT_CONFIG_GLOBAL=$TMP/none" -e GIT_SSL_CAINFO=x \

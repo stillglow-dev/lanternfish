@@ -76,9 +76,11 @@ A pass is of the commit and of nothing else:
   how it reaches the network and who commits. Nor do those that the tests read:
   `LANTERNFISH_BLESS` and its like, by which a test rewrites what it expects,
   and those that change how much a test does. The gate says which of these it was
-  given. A name that is none to the shell (`LANTERNFISH_BLESS.x`) it cannot
-  unset: the gate then starts itself anew without it, and names it in a line of
-  its own. A new variable that a test reads begins with `LANTERNFISH_` or `LF_`,
+  given. A name that is none to the shell, whatever is in it
+  (`LANTERNFISH_BLESS.x`, `LANTERNFISH_BLESS+x`, one with a space or with a digit
+  first), it cannot unset: the gate then starts itself anew without it, and names
+  it in a line of its own. When it cannot ask which names these are, it ends with
+  2 and runs nothing. A new variable that a test reads begins with `LANTERNFISH_` or `LF_`,
   or is added to `passes_on` in the script; `gate-scripts-test.sh` fails on one
   that would reach the run.
 - **What cargo and nextest print.** The gate reads it, for the counts and for

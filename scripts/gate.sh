@@ -261,11 +261,22 @@ builds_with() { # NAME: could it change what the crates in C are built to?
 # The names that are set, one a line and sorted, as the environment itself has
 # them: also one that is no name to the shell (CFLAGS_x86_64-unknown-linux-gnu),
 # and none for a line of a value that looks like a setting (`env` prints such a
-# value as it is).
-env_names() {
+# value as it is). With `odd`: those that are no names to the shell, whatever is in
+# them (A.b, A+b, 9A, one with a space or a line's end), each with a NUL after it,
+# and after the last a `=`, which is no name: so none is told apart from no answer.
+env_names() { # [odd]
   python3 -I -c 'import os, re, sys
+if sys.argv[1:] == ["odd"]:
+    odd = sorted(n for n in os.environb if not re.fullmatch(rb"[A-Za-z_][A-Za-z0-9_]*", n))
+    sys.stdout.buffer.write(b"".join(n + b"\0" for n in odd) + b"=\0")
+    sys.exit(0)
 names = sorted(n for n in os.environb if re.fullmatch(rb"[A-Za-z_][A-Za-z0-9_.-]*", n))
-sys.stdout.write("".join(n.decode() + "\n" for n in names))'
+sys.stdout.write("".join(n.decode() + "\n" for n in names))' "$@"
+}
+is_name() { # NAME: is it one to the shell, as to env_names? (Each letter: a range goes by the locale.)
+  case "$1" in
+    "" | [0123456789]* | *[!abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*) return 1 ;;
+  esac
 }
 # Those of them that the build of the crates in C goes by. Fails when the names
 # cannot be had: there is never none (PATH is set above).
@@ -274,25 +285,44 @@ build_names() {
   names="$(env_names)" && [ -n "$names" ] || return 1
   for v in $names; do ! builds_with "$v" || printf '%s\n' "$v"; done
 }
-# A name of the environment that is none to the shell (A.b, A-b) it cannot unset,
-# and gives to all that it starts all the same; bash 3.2 even lists it among its
-# own. So when one of them would not pass, the gate starts itself anew, with an
-# environment that leaves them out: no step and no tool of the gate's own is given
-# one. They are named here, apart from those below, before anything else is said.
-ODD=""
-for v in $(env_names); do
-  case "$v" in *[!A-Za-z0-9_]*) passes_on "$v" || ODD="$ODD $v" ;; esac
-done
-if [ -n "$ODD" ]; then
-  echo "gate: the caller's variables that are no names to the shell, and that nothing the gate starts is given:$ODD"
-  # shellcheck disable=SC2086
-  exec env $(printf -- '-u %s ' $ODD) "${BASH:-bash}" "$SELF" "$@"
+# A name of the environment that is none to the shell (A.b, A-b, A+b, 9A) it
+# cannot unset, and gives to all that it starts all the same; bash 3.2 even lists
+# it among its own. So when one of them would not pass, the gate starts itself
+# anew, with an environment that leaves them out: no step and no tool of the
+# gate's own is given one. They are named here, apart from those below, before
+# anything else is said, and written as the shell would have to be given them.
+# After the names come the list's own last word and how the asking ended (no name
+# begins with =): without both the gate does not know that there is none, and ends.
+ODD=()
+v=""
+while IFS= read -r -d '' a; do
+  case "$a" in
+    =) v="=" ;;
+    =*)
+      v="$v$a"
+      break
+      ;;
+    *) passes_on "$a" || ODD+=("$a") ;;
+  esac
+done < <(
+  env_names odd
+  printf '=%s\0' "$?"
+)
+[ "$v" = "==0" ] || {
+  echo "gate: the names of the caller's variables could not be read: nothing runs" >&2
+  exit 2
+}
+if [ "${#ODD[@]}" -gt 0 ]; then
+  echo "gate: the caller's variables that are no names to the shell, and that nothing the gate starts is given:$(printf ' %q' "${ODD[@]}")"
+  WITHOUT=()
+  for a in "${ODD[@]}"; do WITHOUT+=(-u "$a"); done
+  exec env "${WITHOUT[@]}" "${BASH:-bash}" "$SELF" "$@"
 fi
 DROPPED=""
 # By the names that the shell has, and can unset.
 for v in $(compgen -e); do
   passes_on "$v" && continue
-  case "$v" in *[!A-Za-z0-9_]*) continue ;; esac
+  is_name "$v" || continue
   unset "$v"
   case "$v" in LANTERNFISH_* | SB_* | R142A_* | T0_* | *BLESS*) DROPPED="$DROPPED $v" ;; esac
 done
