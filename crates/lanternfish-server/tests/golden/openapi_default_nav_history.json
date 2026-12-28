@@ -2014,16 +2014,17 @@
                     "type": "string"
                   },
                   "from": {
-                    "description": "a module exactly as an import statement writes it (encoding/json, java.util, lodash, a.b for Python): each row then says whether its file imports it (imported, not_imported, or unknown when the file's imports are not all readable or one is relative). A package also matches its subpaths and submodules. Nothing is resolved: a file inside the module itself needs no import and is not_imported",
+                    "description": "a module exactly as an import statement writes it (encoding/json, java.util, lodash, a.b for Python): each row then says whether its file imports it: imported; in_module (no import, but the file's repo and path end as the module's name does, so it is probably a file of the module itself, which needs none); not_imported; or unknown when the file's imports are not all readable or one is relative. A package also matches its subpaths and submodules. Nothing is resolved; in_module is a guess from names",
                     "maxLength": 256,
                     "minLength": 1,
                     "type": "string"
                   },
                   "imports": {
-                    "description": "with from: keep only rows with these labels; counts still cover every row. Keep unknown unless you mean to miss files whose imports could not be read",
+                    "description": "with from: keep only rows with these labels; counts still cover every row. Keep in_module (the definition and same-package uses are there) and unknown unless you mean to miss them",
                     "items": {
                       "enum": [
                         "imported",
+                        "in_module",
                         "not_imported",
                         "unknown"
                       ],
@@ -2301,7 +2302,7 @@
     },
     "/v1/tools/lf_nav_references": {
       "post": {
-        "description": "Where a symbol is used: code rows first, then unparsed, string, comment and definition rows. Every word-bounded occurrence of symbol in visible content, each with a tier (syntactic: parsed with tree-sitter; search: lexical only) and a role (definition, code, comment, string, or unparsed with a reason). No occurrence is ever dropped for lack of a parse; roles filters explicitly and counts cover every row. col_start/col_end are byte offsets in the line.\nExamples:\n{\"symbol\": \"parseConfig\"}\n{\"symbol\": \"Widget\", \"repo\": \"host/acme/lib\", \"scope\": \"dependents\"}\n{\"symbol\": \"NewDecoder\", \"from\": \"encoding/json\", \"imports\": [\"imported\", \"unknown\"]}",
+        "description": "Where a symbol is used: code rows first, then unparsed, string, comment and definition rows. Every word-bounded occurrence of symbol in visible content, each with a tier (syntactic: parsed with tree-sitter; search: lexical only) and a role (definition, code, comment, string, or unparsed with a reason). No occurrence is ever dropped for lack of a parse; roles filters explicitly and counts cover every row. col_start/col_end are byte offsets in the line.\nExamples:\n{\"symbol\": \"parseConfig\"}\n{\"symbol\": \"Widget\", \"repo\": \"host/acme/lib\", \"scope\": \"dependents\"}\n{\"symbol\": \"NewDecoder\", \"from\": \"encoding/json\", \"imports\": [\"imported\", \"in_module\", \"unknown\"]}",
         "operationId": "lf_nav_references",
         "requestBody": {
           "content": {
@@ -2314,16 +2315,17 @@
                     "type": "string"
                   },
                   "from": {
-                    "description": "a module exactly as an import statement writes it (encoding/json, java.util, lodash, a.b for Python): each row then says whether its file imports it (imported, not_imported, or unknown when the file's imports are not all readable or one is relative). A package also matches its subpaths and submodules. Nothing is resolved: a file inside the module itself needs no import and is not_imported",
+                    "description": "a module exactly as an import statement writes it (encoding/json, java.util, lodash, a.b for Python): each row then says whether its file imports it: imported; in_module (no import, but the file's repo and path end as the module's name does, so it is probably a file of the module itself, which needs none); not_imported; or unknown when the file's imports are not all readable or one is relative. A package also matches its subpaths and submodules. Nothing is resolved; in_module is a guess from names",
                     "maxLength": 256,
                     "minLength": 1,
                     "type": "string"
                   },
                   "imports": {
-                    "description": "with from: keep only rows with these labels; counts still cover every row. Keep unknown unless you mean to miss files whose imports could not be read",
+                    "description": "with from: keep only rows with these labels; counts still cover every row. Keep in_module (the definition and same-package uses are there) and unknown unless you mean to miss them",
                     "items": {
                       "enum": [
                         "imported",
+                        "in_module",
                         "not_imported",
                         "unknown"
                       ],
