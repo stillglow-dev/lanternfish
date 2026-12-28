@@ -26,7 +26,8 @@ PIN1="sha256/$(printf '%064d' 1)"
 mkdir "$T/bin"
 cat >"$T/bin/docker" <<'EOF'
 #!/bin/bash
-# Fake docker. State in $FAKE: image (the image is loaded), label (the
+# Fake docker. State in $FAKE: image (the image is loaded; `load -i` makes it
+# and keeps the archive as loaded), label (the
 # quick-start TLS label's value), conf (the conf volume exists), container
 # (the daemon's container exists), running, cert (init prints
 # "certificate: <cert>"), composev (the version Compose reports;
@@ -144,6 +145,7 @@ case "${1:-} ${2:-}" in
     esac
     exit 0 ;;
   "image ls") exit 0 ;;
+  "load -i") cp "$3" "$FAKE/loaded" && : >"$FAKE/image"; exit ;;
   "volume inspect") [[ "$3" == *_conf && -e "$FAKE/conf" ]] || [[ "$3" == *_data && -e "$FAKE/conf" ]]; exit ;;
   "inspect -f")
     case "$3" in
@@ -349,6 +351,33 @@ run "$d" start
 [[ "$(cat "$d/rc")" == 1 ]] && has "$d/out" "the image lanternfish/daemon:9.9.9"; check "gate: start refuses an image without the TLS form" $? "$(tail -3 "$d/out")"
 ! calls_has "$d" ' up -d '; check "gate: start starts nothing" $?
 ! calls_has "$d" ' init quickstart init'; check "gate: start runs no init" $?
+
+# ---------------------------------------------------------------- an image archive
+
+# The default image is not loaded and its archive lies in LF_IMAGE_DIR with
+# its sum: it is loaded. Here with an output that refuses every write: the
+# bash of macOS (3.2) keeps the text of such a write and adds it to its next
+# output, a file or the value of a $(...), unless the write was in a subshell.
+d="$(new archive-shut)"
+rm -f "$d/fake/image"
+v="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$HERE/../../Cargo.toml")"
+a="lanternfish-daemon-$v-arm64.tar.gz"
+mkdir "$d/images"
+printf 'an image archive\n' >"$d/images/$a"
+if command -v sha256sum >/dev/null 2>&1; then sum="$(sha256sum <"$d/images/$a")"; else sum="$(shasum -a 256 <"$d/images/$a")"; fi
+printf '%s  %s\n' "${sum%% *}" "$a" >"$d/images/IMAGE-SHA256SUMS"
+env -i PATH="$T/bin:/usr/bin:/bin" HOME="$d/home" FAKE="$d/fake" TMPDIR="$T" LF_STATE_DIR="$d/state" LF_WAIT_S=5 \
+  LF_PROJECT=qs-test LF_IMAGE_DIR="$d/images" \
+  "$RUNBASH" "$QS" up --url https://example.invalid/r.git --port 47765 1</dev/null 2>"$d/err" </dev/null
+[[ -n "$v" ]] && grep -E "^load -i .*/$a\$" "$d/fake/calls" >/dev/null && cmp -s "$d/images/$a" "$d/fake/loaded"
+check "archive: with an output that refuses every write the archive is still loaded" $? "$(tail -3 "$d/err")"
+! grep -rE '== loading|checksum matches|compare that file' "$d" >/dev/null
+check "archive: ... and no part of the message is in a file of the run or in a call of docker" $? "$(grep -rlE '== loading|checksum matches|compare that file' "$d" | tr '\n' ' ')"
+# That bites under bash 3.2 alone. On every system: in load_archive, which
+# runs as a condition, no message is written outside a subshell.
+body="$(sed -n '/^load_archive() {$/,/^}$/p' "$QS")"
+printf '%s\n' "$body" | grep -E '^ +\(say "== loading .*\)$' >/dev/null && ! printf '%s\n' "$body" | grep -E '(^|[^(])(say|printf|echo) ' >/dev/null
+check "archive: load_archive writes its message in a subshell" $? "$(printf '%s\n' "$body" | grep -nE '(^|[^(])(say|printf|echo) ')"
 
 # ---------------------------------------------------------------- lfrg's files and the banner
 
