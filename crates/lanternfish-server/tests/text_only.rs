@@ -15,10 +15,28 @@ use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use lanternfish_deps::parser::EcosystemParser;
+use lanternfish_server::compare::{ChangeRow, CompareOut, RevOut};
 use lanternfish_server::deps::DepsDb;
+use lanternfish_server::explain::{
+    AtomOut, BudgetsOut, CandidatesOut, Explanation, RankOut, ScopeOut,
+};
+use lanternfish_server::file_tools::{
+    FileWindow, GlobRow, RefRow, RefsOut, TreeListingOut, TreeRow,
+};
 use lanternfish_server::http::McpHandler;
+use lanternfish_server::list_repos::{RepoNote, RepoRow, ReposOut};
+use lanternfish_server::meta::{
+    Envelope, SkipScope, Skipped, Suggested, Truncation, TruncationReason,
+};
+use lanternfish_server::nav::{
+    Counts, Coverage, NavResults, NavRow, OutlineEntry, OutlineResults, Role, Tier,
+};
+use lanternfish_server::rank::{EvalVariant, Profile, RankInfo, ScoreVariant, WeightVersion};
+use lanternfish_server::search_code::{ContextCut, CountRow, FileRow, MatchRow, Results};
 use lanternfish_server::tools;
 use lanternfish_server::toolset::{ARMS, Arm, Toolset};
+use lanternfish_server::visibility::PermSource;
+use lanternfish_server::where_else::{WhereMode, WhereOut, WhereRow};
 use raw_repo::{PLAIN, REPO, Repo};
 use serde_json::{Value, json};
 
@@ -430,7 +448,8 @@ fn envelope(order: &str, results: Value) -> Value {
         "truncation_reason": {"kind": "budget", "hint": "hint-of-the-cut", "also": ["k_limit", "cap"]},
         "exact_topk": false,
         "order": order,
-        "rank": {"profile": "rank-profile", "version": "rank-version"},
+        "rank": {"profile": "rank-profile", "version": "rank-version",
+                 "eval": {"weights": "r1", "score": "bm25", "profile": "strict"}},
         "budget_profile": "eval",
         "generation": "generation-4411",
         "snapshot": "lfs1.snapshot-5522",
@@ -502,7 +521,7 @@ fn samples() -> Vec<(&'static str, Value, Value)> {
                 "lines": [[4102, "the-matching-line"]], "lines_omitted": 4103, "cut_lines": 4104,
                 "context": [[4100, "the-context-line"]], "context_cut_lines": 4105,
                 "context_cut": "response_size", "category": "test",
-                "spans": [[4102, [[4, 12]]]], "text_lossy": true})
+                "spans": [[[4, 12]]], "text_lossy": true})
                 )]),
             ),
         ),
@@ -612,9 +631,16 @@ fn samples() -> Vec<(&'static str, Value, Value)> {
                      "old_blob": "b10b0001", "new_blob": "b10b0002", "patch": null,
                      "reason": "symlink"},
                     {"path": "src/changed.go", "status": "modified", "kind": "submodule",
-                     "old_mode": "100644", "new_mode": "100755", "old_blob": "b10b0003",
+                     "old_mode": "100644", "new_mode": "160000", "old_blob": "b10b0003",
                      "new_blob": "b10b0004", "patch": "@@ -1 +1 @@\n-the-old-line\n+the-new-line\n",
-                     "cut_lines": 7102, "cut_line_bytes": 7103, "text_lossy": true}]}),
+                     "cut_lines": 7102, "cut_line_bytes": 7103, "text_lossy": true},
+                    // Added and deleted: one mode each, neither a plain file's.
+                    {"path": "bin/added", "status": "added", "kind": "file",
+                     "old_mode": null, "new_mode": "100755", "old_blob": null,
+                     "new_blob": "b10b0006"},
+                    {"path": "bin/deleted", "status": "deleted", "kind": "file",
+                     "old_mode": "100775", "new_mode": null, "old_blob": "b10b0007",
+                     "new_blob": null}]}),
             ),
         ),
         (
@@ -806,7 +832,12 @@ fn the_text_says_every_key_or_the_table_names_it() {
                 .any(|(t, p, _)| tool.starts_with(t) && path == p);
             // `patch: null` is said by the row's reason.
             let no_patch = path.ends_with(".patch") && value.is_null();
-            if known || no_patch {
+            // The side that an added or a deleted file does not have: the
+            // status says it.
+            let no_side = path.ends_with("_mode") && value.is_null();
+            // A row that names no kind is a file.
+            let plain = path.ends_with("changes[].kind") && value == "file";
+            if known || no_patch || no_side || plain {
                 continue;
             }
             if !says(tool, &out.text, path, value) {
@@ -838,6 +869,403 @@ fn the_text_says_every_key_or_the_table_names_it() {
             }
         }
     }
+}
+
+/// Keys that hold names of the answer's own: counts by role or reason.
+const OPEN: [&str; 5] = [
+    "by_role",
+    "by_tier",
+    "files_search",
+    "scope_notes",
+    "weights",
+];
+
+/// The envelope of `tool` as the server builds it, with every field set.
+/// Each struct here and in [`built`] is written field by field, with no
+/// `..`: a field added to one of them does not compile until it is set
+/// here, and then [`the_samples_set_every_field_of_the_answer_structs`]
+/// fails until a sample sets it too.
+fn enveloped<T: serde::Serialize>(tool: &'static str, results: T) -> (&'static str, Value) {
+    let eval = EvalVariant {
+        weights: Some(WeightVersion::R1),
+        score: ScoreVariant::Bm25,
+        profile: Some(Profile::Strict),
+    };
+    let skipped = Skipped {
+        reason: "ref_not_indexed",
+        scope: SkipScope {
+            repo: Some("h/r".into()),
+            ref_name: Some("refs/heads/main".into()),
+        },
+        count: Some(1),
+        walked_until: Some(1),
+        suggested: Suggested {
+            param: "refs",
+            hint: "h".into(),
+        },
+    };
+    let envelope = Envelope {
+        complete: false,
+        truncation_reason: Some(TruncationReason {
+            kind: Truncation::Budget,
+            hint: Some("h".into()),
+            also: vec![Truncation::Cap],
+        }),
+        exact_topk: false,
+        order: "rank",
+        rank: Some(RankInfo {
+            profile: Profile::Strict,
+            version: "v",
+            eval: Some(eval),
+        }),
+        budget_profile: Some("eval"),
+        generation: "g".into(),
+        snapshot: "s".into(),
+        index_lag_s: Some(1),
+        perm_as_of: "t".into(),
+        perm_staleness_s: 1,
+        perm_source: PermSource::Static,
+        skipped: vec![skipped],
+        skipped_hint: Some("h".into()),
+        query_note: Some("n"),
+        before: Some(1),
+        cursor: Some("c".into()),
+        results,
+    };
+    let mut v = serde_json::to_value(envelope).unwrap();
+    // Only `search_code` pages in its envelope, as in `samples`.
+    if tool != "search_code" {
+        let envelope = v.as_object_mut().unwrap();
+        envelope.remove("before");
+        envelope.remove("cursor");
+    }
+    (tool, v)
+}
+
+/// An answer of each tool of the rule (of each mode of `search_code`),
+/// every field of every struct in it set to a value that is sent.
+fn built() -> Vec<(&'static str, Value)> {
+    let s = |t: &str| t.to_owned();
+    let nav = || NavResults {
+        symbol: s("S"),
+        tool_order: "role",
+        roles_filter: Some(vec![Role::Definition]),
+        tiers_ran: vec![Tier::Syntactic],
+        nav: "available",
+        results: vec![NavRow {
+            repo: s("h/r"),
+            ref_name: s("refs/heads/main"),
+            path: s("p"),
+            path_cut: true,
+            line: 1,
+            col_start: 1,
+            col_end: 2,
+            line_text: s("t"),
+            line_cut: true,
+            text_lossy: true,
+            tier: Tier::Syntactic,
+            role: Role::Definition,
+            kind: Some("function"),
+            reason: Some("no_grammar"),
+            grammar: Some("go"),
+        }],
+        counts: Counts {
+            rows: 1,
+            selected: 1,
+            returned: 1,
+            before: Some(1),
+            by_role: [("definition", 1)].into(),
+            by_tier: [("syntactic", 1)].into(),
+        },
+        coverage: Coverage {
+            files: 1,
+            files_syntactic: 1,
+            files_search: [("no_grammar", 1)].into(),
+        },
+        scope_notes: Some([("edges_out_of_scope", 1)].into()),
+        cursor: Some(s("c")),
+    };
+    vec![
+        enveloped(
+            "search_code",
+            Results::Matches(vec![MatchRow {
+                repo: s("h/r"),
+                ref_name: s("refs/heads/main"),
+                path: s("p"),
+                path_cut: true,
+                whole_path: Some("p".into()),
+                indexed_commit: s("c"),
+                match_count: 1,
+                lines: vec![(1, s("l"))],
+                lines_omitted: 1,
+                cut_lines: 1,
+                context: vec![(2, s("c"))],
+                context_cut_lines: 1,
+                context_cut: Some(ContextCut::ResponseSize),
+                category: Some("test"),
+                spans: Some(vec![vec![(0, 1)]]),
+                text_lossy: true,
+            }]),
+        ),
+        enveloped(
+            "search_code",
+            Results::Files(vec![FileRow {
+                repo: s("h/r"),
+                ref_name: s("refs/heads/main"),
+                path: s("p"),
+                path_cut: true,
+                whole_path: Some("p".into()),
+                indexed_commit: s("c"),
+                match_count: 1,
+                category: Some("test"),
+            }]),
+        ),
+        enveloped(
+            "search_code",
+            Results::RepoCounts(vec![CountRow {
+                repo: s("h/r"),
+                ref_name: s("refs/heads/main"),
+                indexed_commit: s("c"),
+                match_count: 1,
+                file_count: 1,
+                exact: false,
+            }]),
+        ),
+        enveloped(
+            "glob",
+            vec![GlobRow {
+                repo: s("h/r"),
+                ref_name: s("refs/heads/main"),
+                path: s("p"),
+                path_cut: true,
+                indexed_commit: s("c"),
+                kind: "symlink",
+                searchable: false,
+                reason: Some("symlink"),
+            }],
+        ),
+        enveloped(
+            "list_tree",
+            TreeListingOut {
+                repo: s("h/r"),
+                ref_name: s("refs/heads/main"),
+                indexed_commit: s("c"),
+                path: s("d"),
+                entries: vec![TreeRow {
+                    path: s("d/p"),
+                    path_cut: true,
+                    kind: "symlink",
+                    size: Some(1),
+                    searchable: Some(false),
+                    reason: Some("symlink"),
+                }],
+                before: Some(1),
+                cursor: Some(s("c")),
+            },
+        ),
+        enveloped(
+            "read_file",
+            FileWindow {
+                repo: s("h/r"),
+                ref_name: s("refs/heads/main"),
+                path: s("p"),
+                indexed_commit: s("c"),
+                size: 1,
+                total_lines: 1,
+                offset: 1,
+                lines: vec![(1, s("l"))],
+                next_offset: Some(2),
+                cut_lines: 1,
+                text_lossy: true,
+            },
+        ),
+        enveloped(
+            "list_refs",
+            RefsOut {
+                repo: s("h/r"),
+                contains_commit: Some(s("c")),
+                refs: vec![RefRow {
+                    name: s("refs/heads/main"),
+                    kind: "branch",
+                    commit: s("c"),
+                    is_default: true,
+                    indexed: false,
+                }],
+            },
+        ),
+        enveloped(
+            "list_repos",
+            ReposOut {
+                repos: vec![RepoRow {
+                    repo: s("h/r"),
+                    host: Some(s("h")),
+                    default_ref: Some(s("refs/heads/main")),
+                    state: "held",
+                    notes: vec![RepoNote {
+                        reason: "ref_stale",
+                        ref_name: Some(s("refs/heads/dev")),
+                        hint: s("h"),
+                    }],
+                }],
+                next_after: Some(s("h/r")),
+            },
+        ),
+        enveloped(
+            "compare_revisions",
+            CompareOut {
+                repo: s("h/r"),
+                base: RevOut {
+                    commit: s("c"),
+                    ref_name: Some(s("refs/tags/v1")),
+                },
+                head: RevOut {
+                    commit: s("c"),
+                    ref_name: Some(s("refs/heads/main")),
+                },
+                change_count: 1,
+                changes: vec![ChangeRow {
+                    path: s("p"),
+                    path_cut: true,
+                    status: "modified",
+                    kind: "file",
+                    old_mode: Some(s("100644")),
+                    new_mode: Some(s("100755")),
+                    old_blob: Some(s("b")),
+                    new_blob: Some(s("b")),
+                    patch: Some(Some(s("@@"))),
+                    reason: Some("binary"),
+                    cut_lines: 1,
+                    cut_line_bytes: 1,
+                    text_lossy: true,
+                }],
+                cursor: Some(s("c")),
+            },
+        ),
+        enveloped(
+            "where_else",
+            WhereOut {
+                mode: WhereMode::Near,
+                blob: Some(s("b")),
+                occurrence_count: 1,
+                occurrences: vec![WhereRow {
+                    repo: s("h/r"),
+                    ref_name: s("refs/heads/main"),
+                    path: s("p"),
+                    path_cut: true,
+                    indexed_commit: s("c"),
+                    line: Some(1),
+                    kind: Some("symlink"),
+                    searchable: Some(false),
+                    match_kind: WhereMode::Near,
+                    matched: Some(1),
+                    of: Some(1),
+                }],
+            },
+        ),
+        enveloped(
+            "explain_query",
+            Explanation {
+                syntax: "pattern",
+                mode: "matches",
+                k: Some(1),
+                class: "interactive",
+                atoms: vec![AtomOut {
+                    pattern: s("p"),
+                    regex: true,
+                    case_sensitive: true,
+                    effective_regex: s("p"),
+                    positive: false,
+                    grams: Some(1),
+                    full_scan: Some(true),
+                }],
+                scope: ScopeOut {
+                    ref_count: 1,
+                    refs: vec![s("h/r@refs/heads/main")],
+                },
+                budgets: Some(BudgetsOut {
+                    candidate_bytes: 1,
+                    verify_bytes: 1,
+                    response_bytes: 1,
+                }),
+                candidates: Some(CandidatesOut { docs: 1, bytes: 1 }),
+                rank: Some(RankOut {
+                    profile: Profile::Strict,
+                    version: "v",
+                    d_max: 1,
+                    weights: lanternfish_server::rank::R2,
+                }),
+                warnings: vec![s("w")],
+            },
+        ),
+        enveloped("lf_nav_definitions", nav()),
+        enveloped("lf_nav_references", nav()),
+        enveloped(
+            "lf_nav_outline",
+            OutlineResults {
+                repo: s("h/r"),
+                ref_name: s("refs/heads/main"),
+                path: s("p"),
+                indexed_commit: s("c"),
+                nav: "available",
+                grammar: Some("go"),
+                status: "parsed",
+                in_error_regions: 1,
+                parse_errors: true,
+                symbols: vec![OutlineEntry {
+                    name: s("S"),
+                    kind: "function",
+                    line: 1,
+                    col_start: 1,
+                    col_end: 2,
+                    name_cut: true,
+                }],
+                total: 1,
+                before: Some(1),
+                cursor: Some(s("c")),
+            },
+        ),
+    ]
+}
+
+/// The paths of the keys the samples of `tool` set.
+fn sample_keys(tool: &str) -> BTreeSet<String> {
+    let mut have = BTreeSet::new();
+    for (t, _, answer) in samples() {
+        if t == tool {
+            let mut all = Vec::new();
+            leaves(&answer, "", &mut all);
+            have.extend(all.into_iter().map(|(p, _)| p));
+        }
+    }
+    have
+}
+
+/// A field that a sample never sets would slip past the check of the text:
+/// every field of every struct an answer of these tools is serialised from
+/// is a key of the tool's samples.
+#[test]
+fn the_samples_set_every_field_of_the_answer_structs() {
+    let mut tools_built = BTreeSet::new();
+    for (tool, answer) in built() {
+        tools_built.insert(tool);
+        let have = sample_keys(tool);
+        let mut all = Vec::new();
+        leaves(&answer, "", &mut all);
+        assert!(all.len() > 20, "{tool}: {answer}");
+        for (path, value) in all {
+            assert!(!value.is_null(), "{tool}: {path} is not set");
+            let named = OPEN.iter().any(|k| path.contains(&format!(".{k}.")));
+            assert!(
+                have.contains(&path) || named,
+                "{tool}: no sample sets {path}"
+            );
+        }
+    }
+    let listed: BTreeSet<&str> = tools::TEXT_ALONE_TOOLS.into_iter().collect();
+    assert_eq!(
+        tools_built, listed,
+        "an answer built for each tool of the rule"
+    );
 }
 
 /// The samples are not short of a key: every key of a real answer of each
@@ -879,14 +1307,7 @@ fn the_samples_have_every_key_of_a_real_answer() {
         ("lf_nav_references", json!({"symbol": "Needle"})),
         ("lf_nav_outline", file.clone()),
     ];
-    // Keys that hold names of the answer's own: counts by role or reason.
-    let open = [
-        "by_role",
-        "by_tier",
-        "files_search",
-        "scope_notes",
-        "weights",
-    ];
+    let open = OPEN;
     for (tool, mut args) in calls {
         if tool != "compare_revisions" {
             args["snapshot"] = snapshot.clone();
@@ -903,14 +1324,7 @@ fn the_samples_have_every_key_of_a_real_answer() {
         assert_eq!(r["isError"], false, "{tool} {args}: {r}");
         let mut real = Vec::new();
         leaves(&r["structuredContent"], "", &mut real);
-        let mut have = BTreeSet::new();
-        for (t, _, answer) in samples() {
-            if t == tool {
-                let mut all = Vec::new();
-                leaves(&answer, "", &mut all);
-                have.extend(all.into_iter().map(|(p, _)| p));
-            }
-        }
+        let have = sample_keys(tool);
         for (path, value) in real {
             let below = |p: &String| {
                 p.starts_with(&format!("{path}.")) || p.starts_with(&format!("{path}["))
@@ -924,4 +1338,179 @@ fn the_samples_have_every_key_of_a_real_answer() {
             );
         }
     }
+}
+
+// --------------------------------------------------------- the frozen arms
+
+/// What the text has said since it may be sent alone: `(what, the tool or
+/// "" for every tool, the words)`. A frozen arm's text has none of them.
+const ADDITIONS: &[(&str, &str, &str)] = &[
+    ("a cut path, on a row", "", " [path cut]"),
+    (
+        "a cut path, under matching lines",
+        "search_code",
+        "… path cut",
+    ),
+    ("the commit of a listing", "list_tree", " (commit "),
+    (
+        "the size and commit of a file",
+        "read_file",
+        " bytes, commit ",
+    ),
+    ("the kind of a row", "glob", " [symlink]"),
+    ("the kind of an entry", "list_tree", " [symlink]"),
+    ("not searchable, no reason", "glob", " [not searchable]"),
+    ("the repository of a listing", "list_refs", "note: repo "),
+    ("a ref that is not indexed", "list_refs", " (not indexed)"),
+    ("the hint of a note", "list_repos", " (hint-of-the-note)"),
+    ("the count of occurrences", "where_else", " occurrences, "),
+    (
+        "a change of mode",
+        "compare_revisions",
+        " [mode 100644 -> 120000]",
+    ),
+    (
+        "the mode of an added file",
+        "compare_revisions",
+        " [mode 100755]",
+    ),
+    ("how far a walk came", "", " walked_until "),
+    (
+        "the age of the permissions",
+        "",
+        "permissions were last confirmed",
+    ),
+    ("the order", "", "note: order rank"),
+];
+
+fn frozen_arms() -> Vec<Arm> {
+    let frozen: Vec<Arm> = ARMS
+        .into_iter()
+        .filter(|a| a.frozen_copy().is_some())
+        .collect();
+    assert_eq!(frozen.len(), 8);
+    frozen
+}
+
+/// The text of each sample as the renderer of the commit before the
+/// additions gave it (38e11c5: its `text_of` over these samples, written
+/// out as JSON, in a unit test added there for the purpose), by a digest
+/// over `(tool, arguments, text)` in the order of [`samples`].
+const SAMPLES_AS_THEY_WERE: &str =
+    "147ccebae4faf438545b0cb3fdda5ae2ac9fa3e8407b25c0f5751d8119e052db";
+
+/// Each frozen arm, over answers that hold what brings out every one of
+/// the additions (the default arm's text of the same answers says each):
+/// its text says none of them, and is the text of the commit before them.
+#[test]
+fn a_frozen_arm_says_none_of_what_the_text_has_said_since() {
+    let mut brought_out = BTreeSet::new();
+    let mut all = blake3::Hasher::new();
+    for (tool, args, answer) in samples() {
+        let live = tools::output_of(tool, &args, answer.clone()).text;
+        let applies = |of: &str| of.is_empty() || of == tool;
+        for (what, of, words) in ADDITIONS {
+            if applies(of) && live.contains(words) {
+                brought_out.insert(*what);
+            }
+        }
+        let mut texts = BTreeSet::new();
+        for arm in frozen_arms() {
+            let out = tools::output_on(arm, tool, &args, answer.clone());
+            for (what, of, words) in ADDITIONS {
+                assert!(
+                    !(applies(of) && out.text.contains(words)),
+                    "{arm} {tool}: the text says {what} ({words:?}):\n{}",
+                    out.text
+                );
+            }
+            texts.insert(out.text);
+        }
+        assert_eq!(texts.len(), 1, "{tool}: the frozen arms differ");
+        let text = texts.pop_first().unwrap();
+        for part in [
+            tool.as_bytes(),
+            args.to_string().as_bytes(),
+            text.as_bytes(),
+        ] {
+            all.update(&(part.len() as u64).to_le_bytes());
+            all.update(part);
+        }
+        // A live evaluation arm is no frozen copy: it says what the
+        // default arm says.
+        let search = tools::output_on(Arm::Search, tool, &args, answer.clone());
+        for (_, of, words) in ADDITIONS {
+            if applies(of) {
+                assert_eq!(search.text.contains(words), live.contains(words), "{tool}");
+            }
+        }
+    }
+    let all_of_them: BTreeSet<&str> = ADDITIONS.iter().map(|a| a.0).collect();
+    assert_eq!(brought_out, all_of_them, "the samples bring out each");
+    assert_eq!(
+        all.finalize().to_hex().as_str(),
+        SAMPLES_AS_THEY_WERE,
+        "a frozen arm's text of the samples is not the one it had"
+    );
+}
+
+/// A frozen arm's text lacks what the rule of the header rests on, so the
+/// header takes nothing off its answers: they are sent in both forms, byte
+/// for byte as without it. A live evaluation arm keeps the rule.
+#[test]
+fn the_header_takes_nothing_off_a_frozen_arms_answer() {
+    use tools::AnswerForm;
+    let f = fx();
+    for arm in ARMS {
+        let asked = AnswerForm::Text.on(arm);
+        let kept = if arm.frozen_copy().is_some() {
+            AnswerForm::Both
+        } else {
+            AnswerForm::Text
+        };
+        assert_eq!(asked, kept, "{arm}");
+        assert_eq!(AnswerForm::Both.on(arm), AnswerForm::Both, "{arm}");
+    }
+    let serve = |arm: Arm| {
+        let core = f.repo.core_with(&f.tip, Toolset::new(arm, None).unwrap());
+        web::serve(core, web::tokens(), None, |_| {})
+    };
+    let calls = [
+        (
+            "search_code",
+            json!({"query": "Needle", "scope": {"path": "?"}}),
+        ),
+        ("glob", json!({"pattern": "?"})),
+        ("list_tree", json!({"repo": REPO})),
+        ("read_file", json!({"repo": REPO, "path": "f"})),
+        ("list_refs", json!({"repo": REPO})),
+    ];
+    // The control: on the default arm, and on a live evaluation arm, each
+    // of these answers is sent as its text alone.
+    for srv in [&f.default, &serve(Arm::Search)] {
+        for (tool, args) in &calls {
+            let r = mcp(srv, TEXT, tool, args);
+            assert_eq!(r["isError"], false, "{tool}: {r}");
+            assert!(!has_structured(&r), "{tool}: the header changes nothing");
+        }
+    }
+    let frozen = serve(Arm::Search1);
+    for (tool, args) in &calls {
+        let mut args = args.clone();
+        let first = mcp(&frozen, Header::None, tool, &args);
+        assert_eq!(first["isError"], false, "{tool}: {first}");
+        args["snapshot"] = first["structuredContent"]["snapshot"].clone();
+        let plain = mcp_body(&frozen, Header::None, tool, &args);
+        let with = mcp_body(&frozen, TEXT, tool, &args);
+        assert_eq!(without_cursors(&with), without_cursors(&plain), "{tool}");
+        let r = mcp(&frozen, TEXT, tool, &args);
+        assert!(has_structured(&r), "{tool}: the JSON is gone");
+        // The text that would have gone alone does not say what the JSON
+        // says: the commit of the listing, of the file.
+        let commit = format!("commit {}", f.tip);
+        assert!(!text(&r).contains(&commit), "{tool}: {}", text(&r));
+    }
+    // The control of that: the default arm's text says it.
+    let r = mcp(&f.default, TEXT, "list_tree", &json!({"repo": REPO}));
+    assert!(text(&r).contains(&format!("(commit {})", f.tip)));
 }

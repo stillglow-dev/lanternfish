@@ -434,6 +434,20 @@ fn search_refusal(
 /// available, what ended the page).
 const LATE_WORDS: usize = 128;
 
+/// Room kept in the JSON of a fitted page for one entry of a stop that
+/// comes after its rows were counted, besides the repository's name.
+const LATE_JSON: usize = 512;
+
+/// Room kept on a fitted page, in the text and in the JSON, for the names
+/// of the further cuts (`truncation_reason.also`), which are put back
+/// after the rows are chosen: the page holds them whatever they are.
+const ALSO_ROOM: usize = 96;
+
+/// The bytes the entry `s` adds to the JSON of an answer that has another.
+fn entry_json_len(s: &Skipped) -> usize {
+    serde_json::to_string(s).map_or(crate::page::PAGE_BYTES, |t| t.len() + 1)
+}
+
 /// The entry for `count` commits of `repo` that could not be read.
 fn unread(repo: &str, count: u64) -> Skipped {
     let mut s = skip_repo(repo, "history_unavailable", UNAVAILABLE_HINT);
@@ -456,6 +470,7 @@ impl Request {
         tool: &str,
         cancel: &CancelToken,
         text_args: Option<&Value>,
+        page: Option<crate::page::Asked<'_>>,
     ) -> Result<(Value, Continuation), ToolError> {
         let cfg = core.history_config();
         let digest = self.digest(cfg.show_emails);
@@ -469,7 +484,7 @@ impl Request {
             None => (core.begin_history(p, self.args.snapshot.as_deref())?, None),
         };
         let chain = ctx.history_chain.as_ref().ok_or_else(ToolError::internal)?;
-        self.serve(core, p, tool, cancel, &ctx, resume, text_args)
+        self.serve(core, p, tool, cancel, &ctx, resume, text_args, page)
             .inspect_err(|e| {
                 if e.code == ErrorCode::Cancelled {
                     return;
@@ -492,8 +507,21 @@ impl Request {
         ctx: &Ctx,
         resume: Option<Frontier>,
         text_args: Option<&Value>,
+        page: Option<crate::page::Asked<'_>>,
     ) -> Result<(Value, Continuation), ToolError> {
         let none = |v: Value| (v, Continuation::default());
+        // One page of the answer ([`crate::page`]): its rows are counted
+        // against the page in the text and in the JSON, which is always
+        // sent with an answer over commits, and the cursor is the way on.
+        // Without `page` (a frozen arm, the web UI) the limits are the
+        // text's and the response's, as they were.
+        let text_args = text_args.or(page.map(|(args, _)| args));
+        let fitted = page.is_some();
+        let text_limit = if fitted {
+            crate::page::PAGE_BYTES
+        } else {
+            crate::tools::MAX_TEXT_BYTES
+        };
         let note = self.query_note();
         let cfg = core.history_config();
         let digest = self.digest(cfg.show_emails);
@@ -714,6 +742,37 @@ impl Request {
         header["meta"] = json!({"merges":"no diff"});
         header["history"] = json!([]);
         let mut bytes = header.to_string().len().saturating_add(CURSOR_RESERVE);
+        // The JSON of a fitted page is counted against the page as well:
+        // `bytes`, which the response's limit is held to as it was, and
+        // what that count leaves out.
+        let mut beside = 0usize;
+        if fitted {
+            // What the text below keeps room for, in the JSON: the entry of
+            // a repository that stops for good in place of the one its
+            // next page would continue, one entry of a late stop, and the
+            // names of the further cuts.
+            let entry = |s: &Skipped| entry_json_len(s);
+            let mut more: Vec<usize> = runs
+                .iter()
+                .filter(|run| run.consumed < run.walk.len())
+                .map(|run| {
+                    let unfinished = skip_repo(&run.repo, "budget", SEARCH_NARROW_HINT);
+                    let stopped = skip_repo(&run.repo, "history_unavailable", UNAVAILABLE_HINT);
+                    let late = skip_repo(&run.repo, "budget", BUDGET_HINT);
+                    entry(&stopped)
+                        .max(entry(&late))
+                        .saturating_sub(entry(&unfinished))
+                })
+                .collect();
+            more.sort_unstable_by_key(|n| Reverse(*n));
+            more.truncate(crate::meta::MAX_SKIPPED);
+            let longest = runs.iter().map(|run| run.repo.len()).max().unwrap_or(0);
+            beside = more.iter().sum::<usize>() + LATE_JSON + longest + ALSO_ROOM;
+        }
+        // Does the JSON of a fitted page hold `n` more bytes?
+        let on_page = |bytes: usize, beside: usize, n: usize| {
+            !fitted || bytes + beside + n <= crate::page::PAGE_BYTES
+        };
         for (repo, (_, total)) in &coverage {
             bytes = bytes.saturating_add(
                 coverage_entry(repo, total.unwrap_or(0), *total)
@@ -749,6 +808,9 @@ impl Request {
             more.truncate(crate::meta::MAX_SKIPPED);
             crate::tools::text_len(tool, args, &page) + more.iter().sum::<usize>() + LATE_WORDS
         });
+        if fitted {
+            shown += ALSO_ROOM;
+        }
         let mut walked = enumeration_rows.div_ceil(10);
         let mut capped = false;
         let mut k_cut = false;
@@ -863,11 +925,23 @@ impl Request {
                     if matches!(metas.get(&at), Some(None)) && !unparsed.contains_key(&i) {
                         late += entry(unread(&r.repo, most));
                     }
-                    if late > 0 && shown + late > crate::tools::MAX_TEXT_BYTES && !rows.is_empty() {
+                    // In the JSON of a fitted page too.
+                    let mut late_json = 0;
+                    if fitted {
+                        if oversized.contains(&at) && !too_large.contains_key(&i) {
+                            late_json += entry_json_len(&oversize(&r.repo, most));
+                        }
+                        if matches!(metas.get(&at), Some(None)) && !unparsed.contains_key(&i) {
+                            late_json += entry_json_len(&unread(&r.repo, most));
+                        }
+                    }
+                    let full = shown + late > text_limit || !on_page(bytes, beside, late_json);
+                    if late > 0 && full && !rows.is_empty() {
                         capped = true;
                         break 'page;
                     }
                     shown += late;
+                    beside += late_json;
                 }
                 if oversized.remove(&at) {
                     *too_large.entry(i).or_default() += 1;
@@ -895,7 +969,8 @@ impl Request {
                         let in_text = text_args
                             .map_or(0, |args| crate::tools::row_text_len(tool, args, &row));
                         let full = bytes + size > ctx.budgets().response_bytes
-                            || shown + in_text > crate::tools::MAX_TEXT_BYTES;
+                            || shown + in_text > text_limit
+                            || !on_page(bytes, beside, size);
                         if full && !rows.is_empty() {
                             capped = true;
                             break 'page;

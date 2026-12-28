@@ -1222,7 +1222,16 @@ fn a_frozen_arm_names_one_cut_on_every_tool() {
             let (t, f) = (&e["truncation_reason"], &full["truncation_reason"]);
             assert!(f["also"].is_array(), "{arm} {q:?}: {f}");
             assert!(t.get("also").is_none(), "{arm} {q:?}: {t}");
-            assert_eq!(t["kind"], f["kind"], "{arm} {q:?}");
+            // A live arm's page of changes ends where one page of the
+            // client is full (`page::PAGE_BYTES`), which is `cap`; the
+            // frozen arm's is not fitted, and ends at `k`.
+            let changes = |e: &Value| e["results"]["changes"].as_array().map(Vec::len);
+            if q.tool == "compare_revisions" && changes(&full) < changes(&e) {
+                assert_eq!((&t["kind"], &f["kind"]), (&json!("k_limit"), &json!("cap")));
+                assert!(f["also"].as_array().unwrap().contains(&json!("budget")));
+            } else {
+                assert_eq!(t["kind"], f["kind"], "{arm} {q:?}");
+            }
             if matches!(q.tool, "glob" | "where_else") {
                 // Its hint is the old one too: with one cut named, that a
                 // lower `k` may help is all it says.
@@ -1579,7 +1588,9 @@ fn too_long() -> Vec<(Question, Limits, Value)> {
 /// too long is the same structured answer, every cut named, over MCP
 /// (`structuredContent`) and over `/v1/tools`, which sends no text. A tool
 /// that pages by its text ends the page there instead, on each of them, and
-/// `read_commit`'s text says how much of the message it leaves out.
+/// `read_commit`'s text says how much of the message it leaves out. `glob`
+/// and `where_else` leave out the rows that one page of the client does
+/// not hold (`page::PAGE_BYTES`), so their text is whole too.
 #[test]
 fn a_text_that_is_too_long_never_takes_a_cut_from_the_structured_answer() {
     for (q, l, also) in too_long() {
@@ -1602,7 +1613,8 @@ fn a_text_that_is_too_long_never_takes_a_cut_from_the_structured_answer() {
         }
         let as_shown = |text: &str| {
             let cut = text.contains("text truncated");
-            let whole = rows.is_some() || q.tool == "read_commit";
+            let fitted = matches!(q.tool, "glob" | "where_else");
+            let whole = rows.is_some() || q.tool == "read_commit" || fitted;
             assert_eq!(cut, !whole, "{q:?}: a text of {} bytes", text.len());
             let note = text.contains(" more bytes of the message (structuredContent has them)");
             assert_eq!(note, q.tool == "read_commit", "{q:?}");
@@ -1626,7 +1638,9 @@ fn a_text_that_is_too_long_never_takes_a_cut_from_the_structured_answer() {
 }
 
 /// A text that fits only without the further cuts leaves them out and is
-/// whole; the structured answer beside it still names them.
+/// whole; the structured answer beside it still names them. Asked as the
+/// web UI calls: an agent's `glob` answer is fitted to one page of its
+/// client (`page::PAGE_BYTES`) and never comes near the text's size.
 #[test]
 fn a_text_that_fits_without_the_names_leaves_them_to_the_structured_answer() {
     let ask = |bytes: usize, n: usize| {
@@ -1637,7 +1651,10 @@ fn a_text_that_fits_without_the_names_leaves_them_to_the_structured_answer() {
             bytes: Some(bytes),
             ..Limits::default()
         };
-        call(&core(&q, &l), q.tool, &q.under(&l))
+        let who = Principal::user("alice");
+        let (core, args) = (core(&q, &l), q.under(&l));
+        tools::call_as(&core, &who, q.tool, &args, CancelToken::new(), true)
+            .unwrap_or_else(|e| panic!("{}", e.to_json()))
     };
     // As many rows as leave the text room for a longer first name.
     let room = |bytes| tools::MAX_TEXT_BYTES.checked_sub(ask(bytes, 1).text.len());

@@ -161,12 +161,15 @@ fn page_rows_equal_the_tool_json() {
             let url = format!("/search?q={}{extra}", enc(q));
             let r = s.get(&url, Some(&c), &[]);
             let args = search_args(&params(url.split_once('?').unwrap().1)).unwrap();
-            let want = tools::call(
+            // The page's own call: an agent's is fitted to one page of its
+            // client (`page::PAGE_BYTES`), the web UI's is not.
+            let want = tools::call_as(
                 &core,
                 &Principal::user("alice"),
                 "search_code",
                 &args,
                 CancelToken::new(),
+                true,
             );
             match want {
                 Ok(o) => {

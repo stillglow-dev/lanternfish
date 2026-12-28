@@ -17,14 +17,15 @@ use crate::error::{ErrorCode, ToolError};
 use crate::explain::explain_query;
 use crate::file_tools::{
     GLOB_DEFAULT_K, GlobArgs, ListRefsArgs, ListTreeArgs, MAX_READ_LINES, MAX_TREE_DEPTH,
-    ReadFileArgs, TreePaging, glob, list_refs, list_tree, list_tree_paged, read_file,
+    ReadFileArgs, TreePaging, glob_fitted, list_refs_fitted, list_tree, list_tree_paged,
+    read_file_fitted,
 };
 use crate::principal::Principal;
 use crate::search_code::{
-    DEFAULT_K, Format, MAX_K, SearchCodeArgs, search_code, search_code_paged,
+    DEFAULT_K, Format, MAX_K, SearchCodeArgs, search_code_fitted, search_code_paged,
 };
 use crate::where_else::{
-    MAX_SNIPPET_BYTES, MAX_SNIPPET_LINES, WHERE_DEFAULT_K, WhereArgs, where_else,
+    MAX_SNIPPET_BYTES, MAX_SNIPPET_LINES, WHERE_DEFAULT_K, WhereArgs, where_else_fitted,
 };
 
 /// The default tool names, in `tools/list` order: the original eight plus
@@ -43,7 +44,8 @@ pub const TOOL_NAMES: [&str; 9] = [
 ];
 
 /// Most bytes of the text rendering (MCP concise budget); the structured
-/// content always has everything.
+/// content always has everything. The last guard: a page of a tool that is
+/// fitted ([`crate::page`]) is under it already.
 pub const MAX_TEXT_BYTES: usize = 48 << 10;
 
 /// Server instructions sent at MCP `initialize`.
@@ -435,6 +437,18 @@ impl AnswerForm {
             _ => AnswerForm::Both,
         }
     }
+
+    /// The form `arm` answers in to a caller that asked for this one. A
+    /// frozen arm's text is the one it had when it was frozen, without
+    /// what the text has said since so that it may be sent alone
+    /// ([`says_more`]): its answers keep both forms, as they had them.
+    pub fn on(self, arm: crate::toolset::Arm) -> Self {
+        if arm.is_frozen() {
+            AnswerForm::Both
+        } else {
+            self
+        }
+    }
 }
 
 /// The tools whose concise text says what their envelope says, but for the
@@ -610,7 +624,18 @@ pub fn text_alone(form: AnswerForm, tool: &str, args: &Value, o: &ToolOutput) ->
 /// The output of a hand-built envelope `structured` of `tool` for `args`,
 /// as the default arm's agents get it. For tests of the text.
 pub fn output_of(tool: &str, args: &Value, structured: Value) -> ToolOutput {
-    let (text, text_whole) = text_and_whole(tool, args, &structured, true);
+    output_on(crate::toolset::Arm::Default, tool, args, structured)
+}
+
+/// [`output_of`] as the agents of `arm` get it.
+pub fn output_on(
+    arm: crate::toolset::Arm,
+    tool: &str,
+    args: &Value,
+    structured: Value,
+) -> ToolOutput {
+    let _text = TextOf::arm(arm);
+    let (text, text_whole) = text_and_whole(tool, args, &structured, arm.offers_tree_cursor());
     ToolOutput {
         structured,
         text,
@@ -714,8 +739,9 @@ pub fn call_as(
     call_in_form(core, p, tool, args, cancel, ui, AnswerForm::Both)
 }
 
-/// [`call_as`] for a caller that asked for `form`. The answer is the same
-/// in both forms: the transport leaves the envelope out ([`text_alone`]).
+/// [`call_as`] for a caller that asked for `form`. The transport leaves the
+/// envelope out ([`text_alone`]); a fitted page ([`crate::page`]) holds
+/// the rows that fit in the form that is sent.
 pub fn call_in_form(
     core: &Core,
     p: &Principal,
@@ -725,9 +751,7 @@ pub fn call_in_form(
     ui: bool,
     form: AnswerForm,
 ) -> Result<ToolOutput, ToolError> {
-    // Nothing here reads the form yet.
-    let _ = form;
-    let answer = call_checked(core, p, tool, args, cancel, ui);
+    let answer = call_checked(core, p, tool, args, cancel, ui, form);
     if ui {
         // The UI's own calls are no arm's: their errors stay as raised.
         return answer;
@@ -744,8 +768,12 @@ fn call_checked(
     args: &Value,
     cancel: CancelToken,
     ui: bool,
+    form: AnswerForm,
 ) -> Result<ToolOutput, ToolError> {
     let set = core.toolset();
+    // A frozen arm's texts are measured and written without what the text
+    // has said since it was frozen ([`says_more`]), for the whole call.
+    let _text = TextOf::arm(set.arm());
     let allowed = if ui {
         (UI_TOOLS.contains(&tool) && (!tool.starts_with("lf_nav_") || set.has_nav()))
             || (UI_HISTORY_TOOLS.contains(&tool) && set.has_history())
@@ -830,6 +858,11 @@ fn call_checked(
     // history tools holds the rows its text holds, so its cursor continues
     // after the last row the agent read.
     let text_args = tree_paging.then_some(args);
+    // One page of an answer fits the client's limit in the form it is sent
+    // in ([`crate::page`]): the agent transports of every arm that is not
+    // a frozen copy. A frozen arm and the UI's calls answer as before.
+    let page: Option<crate::page::Asked<'_>> =
+        (!ui && set.arm().frozen_copy().is_none()).then_some((args, form));
     if !nav_paging && tool.starts_with("lf_nav_") && args.get("cursor").is_some() {
         return Err(ToolError::new(ErrorCode::InvalidArgument)
             .detail(crate::nav::NO_CURSOR)
@@ -855,7 +888,8 @@ fn call_checked(
     if let Some(history) = history {
         // R130: the page says which of its `budget` entries its cursor
         // continues; error mode reads those as the page boundary.
-        let (structured, continuation) = history.run(core, p, tool, &cancel, text_args)?;
+        // A page of it is fitted like every other page of `search_code`.
+        let (structured, continuation) = history.run(core, p, tool, &cancel, text_args, page)?;
         if strict {
             refuse_incomplete(core, p, &structured, Some(&continuation))?;
         }
@@ -924,6 +958,7 @@ fn call_checked(
             let paging = crate::search_code::Paging {
                 cursor,
                 text_args: (!ui).then(|| args.clone()),
+                form,
                 // The default arm's agent transports (`search_paging`
                 // without `ui`). TODO(web): the UI's calls get no budget
                 // page's cursor yet.
@@ -935,9 +970,16 @@ fn call_checked(
             to_value(&search_code_paged(core, p, &a, cancel, Some(&paging)).map_err(nav_sym)?)?
         }
         "search_code" => to_value(
-            &search_code(core, p, &parse::<SearchCodeArgs>(args)?, cancel).map_err(nav_sym)?,
+            &search_code_fitted(core, p, &parse::<SearchCodeArgs>(args)?, cancel, page)
+                .map_err(nav_sym)?,
         )?,
-        "glob" => to_value(&glob(core, p, &parse::<GlobArgs>(args)?, &cancel)?)?,
+        "glob" => to_value(&glob_fitted(
+            core,
+            p,
+            &parse::<GlobArgs>(args)?,
+            &cancel,
+            page,
+        )?)?,
         "list_tree" if tree_paging => {
             let mut rest = args.clone();
             let cursor = match rest.as_object_mut().and_then(|o| o.remove("cursor")) {
@@ -952,6 +994,8 @@ fn call_checked(
             let paging = TreePaging {
                 cursor,
                 text_args: Some(args.clone()),
+                form,
+                no_cursor: false,
             };
             to_value(&list_tree_paged(
                 core,
@@ -960,19 +1004,53 @@ fn call_checked(
                 Some(&paging),
             )?)?
         }
+        // A live evaluation arm has no cursor: its page is fitted and
+        // names what the listing always named.
+        "list_tree" if page.is_some() => {
+            let paging = TreePaging {
+                cursor: None,
+                text_args: Some(args.clone()),
+                form,
+                no_cursor: true,
+            };
+            to_value(&list_tree_paged(
+                core,
+                p,
+                &parse::<ListTreeArgs>(args)?,
+                Some(&paging),
+            )?)?
+        }
         "list_tree" => to_value(&list_tree(core, p, &parse::<ListTreeArgs>(args)?)?)?,
-        "read_file" => to_value(&read_file(core, p, &parse::<ReadFileArgs>(args)?)?)?,
-        "list_refs" => to_value(&list_refs(core, p, &parse::<ListRefsArgs>(args)?, &cancel)?)?,
-        "list_repos" => to_value(&crate::list_repos::list_repos(
+        "read_file" => to_value(&read_file_fitted(
+            core,
+            p,
+            &parse::<ReadFileArgs>(args)?,
+            page,
+        )?)?,
+        "list_refs" => to_value(&list_refs_fitted(
+            core,
+            p,
+            &parse::<ListRefsArgs>(args)?,
+            &cancel,
+            page,
+        )?)?,
+        "list_repos" => to_value(&crate::list_repos::list_repos_fitted(
             core,
             p,
             &parse::<crate::list_repos::ListReposArgs>(args)?,
             &cancel,
+            page,
         )?)?,
         "explain_query" => to_value(
             &explain_query(core, p, &parse::<SearchCodeArgs>(args)?, &cancel).map_err(nav_sym)?,
         )?,
-        "where_else" => to_value(&where_else(core, p, &parse::<WhereArgs>(args)?, cancel)?)?,
+        "where_else" => to_value(&where_else_fitted(
+            core,
+            p,
+            &parse::<WhereArgs>(args)?,
+            cancel,
+            page,
+        )?)?,
         "compare_revisions" => {
             let a = if ui {
                 let mut rest = args.clone();
@@ -985,7 +1063,9 @@ fn call_checked(
             } else {
                 parse(args)?
             };
-            to_value(&compare_revisions_paged(core, p, &a, &cancel, text_args)?)?
+            to_value(&compare_revisions_paged(
+                core, p, &a, &cancel, text_args, page,
+            )?)?
         }
         t if t.starts_with("lf_deps_") => match set.deps() {
             Some(db) if set.arm().is_union() && crate::deps_union::extends(t) => {
@@ -1476,12 +1556,61 @@ fn concise(tool: &str, env: &Value) -> String {
     concise_for(tool, &Value::Null, env)
 }
 
+thread_local! {
+    /// Whether the texts made on this thread are a frozen arm's
+    /// ([`TextOf`]).
+    static FROZEN_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, the texts made on this thread are those of one arm: a
+/// call is answered on one thread, and what measures its text
+/// ([`text_len`], from any module) and what writes it agree without being
+/// told the arm. Dropped, the thread makes the texts it made before.
+pub(crate) struct TextOf {
+    was: bool,
+}
+
+impl TextOf {
+    /// The texts of `arm`.
+    pub(crate) fn arm(arm: crate::toolset::Arm) -> Self {
+        Self {
+            was: FROZEN_TEXT.replace(arm.is_frozen()),
+        }
+    }
+}
+
+impl Drop for TextOf {
+    fn drop(&mut self) {
+        FROZEN_TEXT.set(self.was);
+    }
+}
+
+/// Whether the concise text says what it has said since the text may be
+/// sent alone ([`text_alone`]): the commit and the size in the head lines
+/// of `list_tree` and `read_file`, the count of `where_else`'s
+/// occurrences, a cut path, the kind of a `glob` row and of a `list_tree`
+/// entry that is no file, `glob`'s `[not searchable]` without a reason,
+/// the modes of a `compare_revisions` row, `list_refs`' repository and
+/// ` (not indexed)`, the hint of a `list_repos` note, and in the facts
+/// `walked_until`, the age of the permissions and `order rank`.
+///
+/// Every arm but the frozen ones ([`crate::toolset::Arm::frozen_copy`]): a
+/// frozen arm exists to be compared with what it answered when it was
+/// frozen, so its text is the one it had before these. Every one of them
+/// asks here, and nothing else does.
+fn says_more() -> bool {
+    !FROZEN_TEXT.get()
+}
+
+/// The mode of a file that is not executable: the one a row does not print.
+const PLAIN_FILE_MODE: &str = "100644";
+
 /// What a row whose `path_cut` is set says after its path.
 const PATH_CUT_MARK: &str = " [path cut]";
 
 /// [`PATH_CUT_MARK`] of `row`, or nothing.
 fn path_cut(row: &Value) -> &'static str {
-    if row["path_cut"] == json!(true) {
+    if says_more() && row["path_cut"] == json!(true) {
         PATH_CUT_MARK
     } else {
         ""
@@ -1493,6 +1622,7 @@ fn path_cut(row: &Value) -> &'static str {
 fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
     let r = &env["results"];
     let mut out = Lines::default();
+    let more = says_more();
     match tool {
         "search_code" if env["order"] == "history" => {
             for row in rows(r) {
@@ -1574,7 +1704,7 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
                             s(row, "path")
                         ));
                     }
-                    if row["path_cut"] == json!(true) {
+                    if more && row["path_cut"] == json!(true) {
                         out.push(format!(
                             "{id}:{}: … path cut: the file's path is longer than shown",
                             s(row, "path")
@@ -1608,12 +1738,13 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
                     &row["searchable"],
                 ) {
                     (Some(x), _) => format!(" [not searchable: {x}]"),
-                    (None, Value::Bool(false)) => " [not searchable]".to_string(),
+                    (None, Value::Bool(false)) if more => " [not searchable]".to_string(),
                     _ => String::new(),
                 };
                 let kind = match s(row, "kind") {
                     "" | "file" => String::new(),
-                    k => format!(" [{k}]"),
+                    k if more => format!(" [{k}]"),
+                    _ => String::new(),
                 };
                 out.push(format!(
                     "{}@{}:{}{}{kind}{why}",
@@ -1635,8 +1766,8 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
                     s(r, "path")
                 },
                 match r.get("indexed_commit").and_then(Value::as_str) {
-                    Some(c) => format!(" (commit {c})"),
-                    None => String::new(),
+                    Some(c) if more => format!(" (commit {c})"),
+                    _ => String::new(),
                 }
             ));
             for e in rows(&r["entries"]) {
@@ -1648,7 +1779,8 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
                 let (slash, kind) = match s(e, "kind") {
                     "dir" => ("/", String::new()),
                     "" | "file" => ("", String::new()),
-                    k => ("", format!(" [{k}]")),
+                    k if more => ("", format!(" [{k}]")),
+                    _ => ("", String::new()),
                 };
                 let marks = format!("{}{kind}{why}", path_cut(e));
                 // The space before a mark can complete a start; the mark's
@@ -1671,8 +1803,10 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
         }
         "read_file" => {
             let of = match (
-                r.get("size").and_then(Value::as_u64),
-                r.get("indexed_commit").and_then(Value::as_str),
+                r.get("size").and_then(Value::as_u64).filter(|_| more),
+                r.get("indexed_commit")
+                    .and_then(Value::as_str)
+                    .filter(|_| more),
             ) {
                 (Some(size), Some(c)) => format!(" ({size} bytes, commit {c})"),
                 (Some(size), None) => format!(" ({size} bytes)"),
@@ -1710,6 +1844,7 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
                 args.get("repo").and_then(Value::as_str),
                 r.get("repo").and_then(Value::as_str),
             ) && asked != repo
+                && more
             {
                 out.push(format!("{AT_NOTE}repo {repo}"));
             }
@@ -1723,7 +1858,7 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
                     } else {
                         ""
                     },
-                    if e["indexed"] == json!(false) {
+                    if more && e["indexed"] == json!(false) {
                         " (not indexed)"
                     } else {
                         ""
@@ -1742,7 +1877,9 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
                     if let Some(rf) = n.get("ref").and_then(Value::as_str) {
                         line.push_str(&format!(" {rf}"));
                     }
-                    if let Some(hint) = n.get("hint").and_then(Value::as_str) {
+                    if let Some(hint) = n.get("hint").and_then(Value::as_str)
+                        && more
+                    {
                         line.push_str(&format!(" ({hint})"));
                     }
                 }
@@ -1753,11 +1890,13 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
             }
         }
         "where_else" => {
-            out.push(format!(
-                "{AT_NOTE}{} occurrences, {} listed",
-                n(r, "occurrence_count"),
-                rows(&r["occurrences"]).len()
-            ));
+            if more {
+                out.push(format!(
+                    "{AT_NOTE}{} occurrences, {} listed",
+                    n(r, "occurrence_count"),
+                    rows(&r["occurrences"]).len()
+                ));
+            }
             if let Some(b) = r.get("blob").and_then(Value::as_str) {
                 out.push(format!("{AT_BLOB}{b}"));
             }
@@ -1811,8 +1950,14 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
                     .and_then(Value::as_str)
                     .map(|x| format!(" [no patch: {x}]"))
                     .unwrap_or_default();
+                // A change of mode, and the one mode of an added or a
+                // deleted file that is not a plain file's.
                 let mode = match (row["old_mode"].as_str(), row["new_mode"].as_str()) {
+                    _ if !more => String::new(),
                     (Some(old), Some(new)) if old != new => format!(" [mode {old} -> {new}]"),
+                    (Some(one), None) | (None, Some(one)) if one != PLAIN_FILE_MODE => {
+                        format!(" [mode {one}]")
+                    }
                     _ => String::new(),
                 };
                 out.push(format!(
@@ -1865,6 +2010,7 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
 /// values hold ([`crate::meta::one_line`]).
 fn facts(env: &Value) -> String {
     let mut out = Vec::new();
+    let more = says_more();
     // First, so a cut text keeps it (the head of the facts survives).
     // `search_code`'s is in the envelope (its `results` is an array).
     let cursor = env["results"]
@@ -1933,6 +2079,7 @@ fn facts(env: &Value) -> String {
         let until = sk
             .get("walked_until")
             .and_then(Value::as_i64)
+            .filter(|_| more)
             .map(|t| format!(" walked_until {t}"))
             .unwrap_or_default();
         out.push(format!(
@@ -1948,13 +2095,13 @@ fn facts(env: &Value) -> String {
     if let Some(q) = env.get("query_note").and_then(Value::as_str) {
         out.push(format!("{AT_NOTE}{q}"));
     }
-    if n(env, "perm_staleness_s") > 0 {
+    if more && n(env, "perm_staleness_s") > 0 {
         out.push(format!(
             "{AT_NOTE}permissions were last confirmed {} s ago",
             n(env, "perm_staleness_s")
         ));
     }
-    if env["order"] == crate::meta::ORDER_RANK {
+    if more && env["order"] == crate::meta::ORDER_RANK {
         out.push(format!("{AT_NOTE}order rank"));
     }
     // R123 (absence audit A5, D37): inside the lag bound the answer stays
@@ -2047,6 +2194,46 @@ mod tests {
             true,
         );
         assert_facts(&detailed);
+    }
+
+    /// A file that is added or deleted has one mode: it is printed when it
+    /// is not a plain file's, as a change of mode is.
+    #[test]
+    fn a_mode_that_is_not_the_plain_one_is_printed() {
+        let row = |status: &str, old: Value, new: Value| {
+            json!({"status": status, "path": "bin/run", "kind": "file",
+                   "old_mode": old, "new_mode": new})
+        };
+        let n = Value::Null;
+        let rows = [
+            (
+                row("added", n.clone(), json!("100755")),
+                "added bin/run [mode 100755]",
+            ),
+            (
+                row("deleted", json!("100755"), n.clone()),
+                "deleted bin/run [mode 100755]",
+            ),
+            (row("added", n.clone(), json!("100644")), "added bin/run"),
+            (
+                row("deleted", json!("100644"), n.clone()),
+                "deleted bin/run",
+            ),
+            (
+                row("modified", json!("100644"), json!("100755")),
+                "modified bin/run [mode 100644 -> 100755]",
+            ),
+            (
+                row("modified", json!("100755"), json!("100755")),
+                "modified bin/run",
+            ),
+        ];
+        for (row, line) in rows {
+            let env = json!({"results": {"repo": "h/a", "change_count": 1,
+                "base": {"commit": "c1"}, "head": {"commit": "c2"}, "changes": [row]}});
+            let text = concise("compare_revisions", &env);
+            assert_eq!(text.lines().nth(1), Some(line), "{text}");
+        }
     }
 
     #[test]
