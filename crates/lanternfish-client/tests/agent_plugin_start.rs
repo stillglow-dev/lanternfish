@@ -22,6 +22,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use lanternfish_client::EXIT_ERROR;
+use lanternfish_client::mcp::code;
 use lanternfish_server::tools::TOOL_NAMES;
 use serde_json::{Value, json};
 use support::*;
@@ -347,4 +348,51 @@ fn without_a_client_config_it_stops_with_one_line() {
         assert!(lines[0].contains(cause), "{read}");
         assert!(err.ends_with('\n'), "{read}");
     }
+}
+
+/// A token that the server refuses (a wrong one in the token file) does not
+/// stop the program: the README's last row, "`lfrg` runs, and this is its
+/// message". The request is answered with an error whose number and
+/// message the row covers, stderr has the message once, the program ends
+/// when stdin does, and the token is on neither pipe.
+#[test]
+fn a_refused_token_is_answered_with_lfrgs_message_and_no_token() {
+    const WRONG: &str = "tok-mallory-5550123456";
+    let readme = repo_file(README);
+    let row = readme
+        .lines()
+        .find(|l| l.contains("or another number and message"))
+        .expect("the README's row for a message of lfrg");
+    assert!(row.starts_with("| `-32000: lanternfish: "), "{row}");
+    assert!(
+        row.contains("`lfrg` runs, and this is its message"),
+        "{row}"
+    );
+
+    let dir = tmp();
+    let config = config_for(dir.path(), &server(), WRONG);
+    let mut s = Started::new(dir.path(), Some(&config));
+    if let Err(e) = s.send(INIT) {
+        s.fail(&format!("stdin: {e}"));
+    }
+    let l = s.answers(1);
+    let status = s.end();
+    let read = s.read_so_far();
+
+    assert_eq!(l[0]["id"], 1, "{read}");
+    assert!(l[0].get("result").is_none(), "{read}");
+    let error = &l[0]["error"];
+    assert_eq!(error["code"], code::UNAUTHORIZED, "{read}");
+    let message = error["message"].as_str().expect("a message");
+    let said = "lanternfish: the server refused the token (401)";
+    assert!(message.starts_with(said), "{read}");
+    // One request, one line on stdout, and the same message as one line
+    // on stderr.
+    assert_eq!(s.out.iter().filter(|b| **b == b'\n').count(), 1, "{read}");
+    let err = String::from_utf8(s.err.clone()).expect("stderr is UTF-8");
+    assert_eq!(err, format!("lfrg mcp: {message}\n"), "{read}");
+    for (name, stream) in [("stdout", &s.out), ("stderr", &s.err)] {
+        assert!(!holds(stream, WRONG.as_bytes()), "the token is on {name}");
+    }
+    assert_eq!(status.code(), Some(0), "{read}");
 }
