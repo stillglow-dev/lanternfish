@@ -1,0 +1,26 @@
+# Published installers that carry a release key which ops/release/allowed_signers
+# no longer lists. The build of the lanternfish.io site reads this file beside
+# allowed_signers: without a line here it refuses to serve an installer that
+# carries a key that is not in allowed_signers. The site takes allowed_signers
+# at the release's tag, and this file from a named commit of main at or after
+# that tag, and only after
+#   git diff v<version> <commit> -- ops/release/allowed_signers
+# shows nothing (docs/releasing.md, step 0).
+#
+# One line for each such installer and each such key:
+#
+#   v<version> <sha256 of its install.sh> signed <key type> <key>
+#   v<version> <sha256 of its install.sh> carried <key type> <key>
+#
+# "signed": that key signed the installer. "carried": the installer has the key
+# among its release keys, and a key that allowed_signers still lists signed it.
+# A line is for that one file, by its version and its SHA-256, and admits no
+# other: a new installer is always signed with a key in allowed_signers and
+# carries no other key. A key that allowed_signers lists never appears here.
+#
+# The key below was listed as the primary up to 0.2.1 (ssh-keygen -l):
+#   SHA256:35mqPHLS4chvbgl4SSaoH40HgHmTB3Gv0EPh5W+teqU
+# It was taken out because its passphrase was lost, so nothing can be signed
+# with it; it is not known to have been stolen or copied.
+v0.2.0 8feb5d7bdacaf650b8abae67c42fd55219dc9f3b65dd356f994b0efb93dcc17e signed ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILhyaVvKfvVREjGA6IYoNVMFKENLMen3ygIxkulP3jZN
+v0.2.1 9f531fb929be9f5f4b4735e410ecf020b6ec61933f68a4c2460d6c0c103b5b92 carried ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILhyaVvKfvVREjGA6IYoNVMFKENLMen3ygIxkulP3jZN
