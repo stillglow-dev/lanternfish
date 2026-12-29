@@ -148,9 +148,12 @@ const UNUSED: Duration = Duration::from_secs(7 * DAY.as_secs());
 /// Between two attempts at a lock.
 const PAUSE: Duration = Duration::from_millis(20);
 
-/// How long a caller waits for others in all. Longer than any build takes,
-/// and shorter than nextest lets a test run.
-const WAIT: Duration = Duration::from_secs(10 * 60);
+/// How long a caller waits for others in all: over 30 times the slowest
+/// build, and far less than nextest lets a test run (30 minutes). Measured on
+/// 2026-12-29 in a run of all the server's tests on a machine with 4 cores, 4
+/// tests at a time: an index of `page_fit` took 8.9 s, the next slowest build
+/// 4.0 s.
+const WAIT: Duration = Duration::from_secs(5 * 60);
 
 /// The directory `build` fills, for this program, `name` and `inputs`.
 /// `inputs` holds whatever else the content depends on that is read at run
@@ -504,13 +507,18 @@ impl<'a> Cache<'a> {
                     continue;
                 }
             }
+            let waited = since.elapsed();
             assert!(
-                since.elapsed() < self.wait,
-                "the fixture {} is not to be had after {:?}: {} is locked by another process \
-                 or thread that builds the fixture, or hangs",
+                waited < self.wait,
+                "the fixture {} is not to be had: waited {waited:.1?}, the limit is {:?}. {lock} \
+                 is locked by another process or thread that builds the fixture, or hangs. \
+                 To do: see who has it open (`lsof {lock}`). A test program that hangs: stop it \
+                 and run the test again, the lock goes with it. One that still builds: the \
+                 machine is slow or busy, so run fewer tests at once, or raise `WAIT` in \
+                 tests/support/cached.rs, which says what it was measured from",
                 link.display(),
                 self.wait,
-                beside(&link, LOCK).display()
+                lock = beside(&link, LOCK).display()
             );
             std::thread::sleep(PAUSE);
         }

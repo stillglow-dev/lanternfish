@@ -439,6 +439,11 @@ fn a_caller_that_waits_too_long_says_for_what() {
     let fixture = lock.strip_suffix(".in-use").unwrap();
     assert!(e.contains(&format!("the fixture {fixture} ")), "{e}");
     assert!(e.contains(&format!("{lock} is locked")), "{e}");
+    // How long it waited and what the limit was, and what to do about it.
+    assert!(e.contains("waited 2"), "{e}");
+    assert!(e.contains("the limit is 200ms"), "{e}");
+    assert!(e.contains(&format!("`lsof {lock}`")), "{e}");
+    assert!(e.contains("raise `WAIT`"), "{e}");
     cached::remove_dir(dir.path());
 }
 
