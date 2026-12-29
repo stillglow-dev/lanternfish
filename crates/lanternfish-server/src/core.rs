@@ -436,6 +436,7 @@ impl Core {
                     budgets: self.budgets,
                     budget_profile: self.budget_profile.named(),
                     names_every_cut: !self.toolset.arm().is_frozen(),
+                    answers_cite: self.toolset.arm() != crate::toolset::Arm::Lean,
                     trees: self.trees.clone(),
                     diff: self.diff.clone(),
                     backend: self.backend.clone(),
@@ -463,6 +464,7 @@ impl Core {
                     budgets: self.budgets,
                     budget_profile: self.budget_profile.named(),
                     names_every_cut: !self.toolset.arm().is_frozen(),
+                    answers_cite: self.toolset.arm() != crate::toolset::Arm::Lean,
                     trees: self.trees.clone(),
                     diff: self.diff.clone(),
                     backend: self.backend.clone(),
@@ -508,6 +510,7 @@ impl Core {
                 budgets: self.budgets,
                 budget_profile: self.budget_profile.named(),
                 names_every_cut: !self.toolset.arm().is_frozen(),
+                answers_cite: self.toolset.arm() != crate::toolset::Arm::Lean,
                 trees: self.trees.clone(),
                 diff: self.diff.clone(),
                 backend: self.backend.clone(),
@@ -877,6 +880,10 @@ pub struct Ctx {
     /// Whether an answer names every cut ([`Ctx::reason_as_served`]):
     /// every arm but the frozen ones.
     names_every_cut: bool,
+    /// Whether an answer may cite, as `repo@ref:path`, a repo that the
+    /// request did not resolve ([`Ctx::widen_scope_to_answer`]): not on the
+    /// lean arm, which has no dependency graph and no claims.
+    answers_cite: bool,
     trees: Arc<dyn TreeSource>,
     diff: Arc<dyn RevisionDiff>,
     backend: Option<AltBackend>,
@@ -1490,17 +1497,22 @@ impl Ctx {
     /// Walks `"repo"` fields and `repo@ref:path` cites. Never scopes an
     /// unscoped request, so it only ever adds disclosures. A name the
     /// principal cannot read changes nothing (no disclosure names it).
+    ///
+    /// A path or a line of a file may read as a cite. On the lean arm no
+    /// answer holds one of ours, so only `"repo"` fields count there: its
+    /// status line speaks of the call's scope, whatever the content says.
     pub fn widen_scope_to_answer(&self, v: &serde_json::Value) {
         use serde_json::Value;
         let mut g = self.lag_scope.lock().unwrap_or_else(|e| e.into_inner());
         let Some(set) = g.as_mut() else { return };
-        fn walk(v: &Value, set: &mut BTreeSet<String>, under_repo: bool) {
+        fn walk(v: &Value, set: &mut BTreeSet<String>, under_repo: bool, cites: bool) {
             match v {
                 Value::String(s) if under_repo => {
                     set.insert(s.clone());
                 }
                 Value::String(s) => {
-                    if let Some((repo, rest)) = s.split_once('@')
+                    if cites
+                        && let Some((repo, rest)) = s.split_once('@')
                         && rest.contains(':')
                         && !repo.is_empty()
                         && !repo.contains(char::is_whitespace)
@@ -1508,16 +1520,16 @@ impl Ctx {
                         set.insert(repo.to_string());
                     }
                 }
-                Value::Array(a) => a.iter().for_each(|x| walk(x, set, false)),
+                Value::Array(a) => a.iter().for_each(|x| walk(x, set, false, cites)),
                 Value::Object(m) => {
                     for (k, x) in m {
-                        walk(x, set, k == "repo");
+                        walk(x, set, k == "repo", cites);
                     }
                 }
                 _ => {}
             }
         }
-        walk(v, set, false);
+        walk(v, set, false, self.answers_cite);
     }
 
     /// D37: this answer draws on repos it does not name (a dependency

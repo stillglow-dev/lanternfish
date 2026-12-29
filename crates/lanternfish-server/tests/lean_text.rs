@@ -23,6 +23,7 @@ use std::sync::{Arc, OnceLock};
 use lanternfish_core::{Engine, HashAlgo, Manifest, RefEntry, RepoEntry};
 use lanternfish_deps::parser::EcosystemParser;
 use lanternfish_index::SpikeEngine;
+use lanternfish_index::nav::NavBuild;
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
@@ -1591,8 +1592,146 @@ fn the_status_line_names_a_disabled_repository() {
     assert!(!status(&a).contains("disabled"), "{}", status(&a));
 }
 
+/// The snapshot of `m` with navigation data; `name` is the index's.
+fn with_nav(m: &Manifest, name: &str) -> Arc<dyn IndexSnapshot> {
+    let nb = NavBuild::in_process();
+    let scheme = nb.scheme();
+    let dir = cached::index_with(m, name, || SpikeEngine::legacy_d2().with_nav(nb));
+    let snap = SpikeSnapshot::open(m, &dir, 1).unwrap();
+    let snap = snap.with_nav(scheme).unwrap();
+    assert!(snap.nav_available());
+    Arc::new(snap)
+}
+
+/// The lean tools, the navigation tools with them.
+fn lean_with_nav() -> Toolset {
+    let lean = Toolset::new(Arm::Lean, None).unwrap();
+    lean.with_nav(true).unwrap()
+}
+
+/// The status line counts a disabled repository that the caller can see only
+/// where the call is over it: what a call reads, a path, a line of a file or
+/// a symbol's line, widens no scope, though it be written as a place in that
+/// repository.
+#[test]
+fn no_content_brings_a_disabled_repository_into_the_scope() {
+    const OFF: &str = "fixtures/off";
+    const CITES: &str = "fixtures/cites";
+    const OTHER: &str = "fixtures/other";
+    let g = Repo::new();
+    // `<repo>@<ref>:<path>`, as a citation of ours is written.
+    let place = format!("{OFF}@main:Needle\n");
+    let dir = tree(
+        &g,
+        &[("100644", "off@main:Needle".to_owned(), g.blob(&place))],
+    );
+    let listing = format!(
+        "100644 blob {}\tcites.txt\0040000 tree {dir}\tfixtures\0",
+        g.blob(&place)
+    );
+    let root = g.piped(&["mktree", "-z"], listing.as_bytes());
+    let commit = g.commit(&root, &[], PLAIN, "c\n", 1);
+    let entry = |id: &str| RepoEntry {
+        repo_id: id.to_owned(),
+        host: "fixtures".into(),
+        clone_url: String::new(),
+        mirror_path: g.git_dir.clone(),
+        hash_algo: HashAlgo::Sha1,
+        default_branch: "refs/heads/main".into(),
+        refs: vec![RefEntry {
+            name: "refs/heads/main".into(),
+            commit: commit.clone(),
+            root_tree: root.clone(),
+        }],
+    };
+    let m = Manifest {
+        format_version: lanternfish_core::manifest::MANIFEST_FORMAT_VERSION,
+        tier: "fixtures".into(),
+        repos: vec![entry(CITES), entry(OTHER)],
+    };
+    m.validate().unwrap();
+    let idx = g.dir.path().join("cites");
+    std::fs::create_dir_all(&idx).unwrap();
+    let nb = NavBuild::in_process();
+    let scheme = nb.scheme();
+    let mut engine = SpikeEngine::legacy_d2().with_nav(nb);
+    engine.index(&m, &idx).unwrap();
+    let snap = SpikeSnapshot::open(&m, &idx, 1).unwrap();
+    let snap = snap.with_nav(scheme).unwrap();
+    let clock = Arc::new(ManualClock::fixed());
+    let sees = RefSetVisibility::from_rules([("bob", &["fixtures/*"][..])], clock.now());
+    let pending = PendingView {
+        unavailable_repos: [(OFF.to_owned(), Unavailable::Disabled)].into(),
+        ..PendingView::default()
+    };
+    let core = Core::with_config(
+        Arc::new(StaticSource::new(Arc::new(snap))),
+        Arc::new(Told(sees.unwrap(), pending)),
+        clock,
+        CoreConfig {
+            toolset: lean_with_nav(),
+            budgets: Budgets::default().without_wall_time(),
+            ..Default::default()
+        },
+    );
+    let one = json!({"repos": [CITES]});
+    let calls = [
+        ("search_code", json!({"query": "Needle", "scope": one})),
+        (
+            "search_code",
+            json!({"query": "repo:cites Needle", "syntax": "zoekt"}),
+        ),
+        ("glob", json!({"pattern": "**", "scope": one})),
+        ("read_file", json!({"repo": CITES, "path": "cites.txt"})),
+        ("list_refs", json!({"repo": CITES})),
+        ("list_repos", json!({"match": "cites"})),
+        ("list_repos", json!({"limit": 1})),
+        (
+            "lf_nav_definitions",
+            json!({"symbol": "Needle", "repo": CITES}),
+        ),
+        (
+            "lf_nav_references",
+            json!({"symbol": "Needle", "repo": CITES}),
+        ),
+        (
+            "lf_nav_references",
+            json!({"symbol": "Needle", "repos": [CITES]}),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (tool, args) in &calls {
+        let a = ask(&core, tool, args);
+        // The control: the answer does hold what looks like a place.
+        if !tool.starts_with("list_") {
+            assert!(a["ok"]["results"].to_string().contains("off@main:"), "{a}");
+        }
+        if status(&a).contains("disabled") || a["ok"]["skipped"] != json!([]) {
+            wrong.push(format!("{tool} {args}: {}", status(&a)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // Every tool of the arm was asked.
+    for d in core.toolset().definitions() {
+        assert!(calls.iter().any(|(tool, _)| d["name"] == *tool), "{d}");
+    }
+    // The control: over every repository, each tool that takes such a scope
+    // counts it.
+    for (tool, args) in [
+        ("search_code", json!({"query": "Needle"})),
+        ("glob", json!({"pattern": "**"})),
+        ("list_repos", json!({})),
+        ("lf_nav_definitions", json!({"symbol": "Needle"})),
+        ("lf_nav_references", json!({"symbol": "Needle"})),
+    ] {
+        let a = ask(&core, tool, &args);
+        assert!(status(&a).contains("; 1 repo unavailable ("), "{tool}: {a}");
+    }
+}
+
 /// A disabled repository that the caller cannot see reads as one that does
-/// not exist: by name, by pattern, and where no repository is named.
+/// not exist: by name, by pattern, by a `repo:` term, to the navigation
+/// tools, and where no repository is named.
 #[test]
 fn a_hidden_disabled_repository_reads_as_a_missing_one() {
     /// Tells of the disabled repository only whom `.0` lets see it, as the
@@ -1608,6 +1747,7 @@ fn a_hidden_disabled_repository_reads_as_a_missing_one() {
             Ok(self.0.view(p, s)?.with_pending(s, told))
         }
     }
+    let snap = with_nav(&fx().manifest, "idx-nav");
     let core = |off: bool| {
         let clock = Arc::new(ManualClock::fixed());
         let rules = &["fixtures/*"][..];
@@ -1619,11 +1759,11 @@ fn a_hidden_disabled_repository_reads_as_a_missing_one() {
             ..PendingView::default()
         };
         Core::with_config(
-            Arc::new(StaticSource::new(fx().all.clone())),
+            Arc::new(StaticSource::new(snap.clone())),
             Arc::new(ToAlice(sees.unwrap(), pending)),
             clock,
             CoreConfig {
-                toolset: Toolset::new(Arm::Lean, None).unwrap(),
+                toolset: lean_with_nav(),
                 budgets: Budgets::default().without_wall_time(),
                 ..Default::default()
             },
@@ -1644,12 +1784,42 @@ fn a_hidden_disabled_repository_reads_as_a_missing_one() {
             all.push(("search_code", json!({"query": "Needle", "scope": scope})));
             all.push(("glob", json!({"pattern": "**", "scope": scope})));
         }
+        // A term of the query names it: alone, beside another, as a pattern
+        // and left out.
+        for q in [
+            format!("repo:{repo} Needle"),
+            format!("(repo:{repo} or repo:{NAMES}) Needle"),
+            format!("repo:^{repo}$ Needle"),
+            format!("-repo:{repo} Needle"),
+        ] {
+            let args = json!({"query": q, "syntax": "zoekt"});
+            for more in [
+                json!({"k": 3}),
+                json!({"mode": "repo_counts"}),
+                json!({"k": 3, "scope": {"repos": [repo, NAMES]}}),
+            ] {
+                all.push(("search_code", with(&args, more)));
+            }
+        }
+        for tool in ["lf_nav_definitions", "lf_nav_references"] {
+            let of = |more: Value| (tool, with(&json!({"symbol": "Needle"}), more));
+            all.extend([
+                of(json!({"path": "many.txt"})),
+                of(json!({"repo": repo})),
+                of(json!({"repo": repo, "ref": "main"})),
+                of(json!({"repo": repo, "scope": "dependents"})),
+                of(json!({"repos": [repo]})),
+                of(json!({"repos": [repo, NAMES], "path": "many.txt"})),
+                of(json!({"repos": [repo], "refs": ["refs/heads/*"]})),
+                of(json!({"repos": [repo], "roles": ["definition"]})),
+            ]);
+        }
         all
     };
     let answer = |core: &Core, who: &str, tool: &str, args: &Value| {
         settled(&call_as(core, who, false, AnswerForm::Both, tool, args))
     };
-    let mut seen = 0;
+    let mut seen = std::collections::BTreeMap::new();
     for ((tool, off), (_, none)) in calls("host/off").into_iter().zip(calls("host/non")) {
         let bob = answer(&with_it, "bob", tool, &off);
         // As where it is not there at all, and as a name nobody has.
@@ -1658,9 +1828,19 @@ fn a_hidden_disabled_repository_reads_as_a_missing_one() {
         assert_eq!(bob.replace("host/off", "host/non"), missing, "{tool} {off}");
         assert!(!bob.contains("disabled"), "{tool} {off}: {bob}");
         // The control: alice, who can see it, is told.
-        seen += usize::from(answer(&with_it, "alice", tool, &off).contains("disabled"));
+        let told = answer(&with_it, "alice", tool, &off).contains("disabled");
+        *seen.entry(tool).or_insert(0) += usize::from(told);
     }
-    assert!(seen >= 8, "{seen}");
+    let want = [
+        ("glob", 3),
+        ("lf_nav_definitions", 7),
+        ("lf_nav_references", 7),
+        ("list_refs", 1),
+        ("list_repos", 2),
+        ("read_file", 1),
+        ("search_code", 12),
+    ];
+    assert_eq!(seen, want.into());
 }
 
 /// `on_incomplete: "error"` goes by the JSON's `complete`, as on every arm,
