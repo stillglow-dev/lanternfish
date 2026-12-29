@@ -1066,32 +1066,52 @@ fn tools_list_per_arm() {
 /// these go unseen; this does not.
 #[test]
 fn what_the_instructions_leave_to_the_tool_descriptions_is_there() {
-    // (tool, is it the text of the `coordinate` argument, the words)
+    // (tool, the argument whose text it is or else the tool's, the words)
     let facts = [
-        ("lf_deps_impact", false, "a repo id, not a coordinate"),
+        ("lf_deps_impact", None, "a repo id, not a coordinate"),
         (
             "lf_deps_resolved_versions",
-            false,
+            None,
             "With range, rows are split into inside, outside and maybe",
         ),
-        ("lf_deps_dependencies", false, "how each edge resolved"),
+        ("lf_deps_dependencies", None, "how each edge resolved"),
         (
             "lf_deps_build_facts",
-            false,
+            None,
             "the cited chain that supplies it",
         ),
-        ("lf_deps_dependents", true, "npm:@acme/ui"),
-        ("lf_deps_dependents", true, "go:example.com/acme/lib"),
+        ("lf_deps_dependents", Some("coordinate"), "npm:@acme/ui"),
+        (
+            "lf_deps_dependents",
+            Some("coordinate"),
+            "go:example.com/acme/lib",
+        ),
+        // The kinds of a claim.
+        (
+            "verify_claims",
+            None,
+            "typed claims about repos (contains, depends_on, resolved_version_in_range, \
+             exposes, publishes, vendors)",
+        ),
+        // The terms of a set query, and what combines them.
+        ("search_sets", None, "name up to 8 terms and combine them"),
+        ("search_sets", None, "(content, like search_code)"),
+        ("search_sets", None, "(a path exists)"),
+        ("search_sets", None, "\"eco:name[@range]\""),
+        (
+            "search_sets",
+            Some("expr"),
+            "terms combined with AND, OR, NOT and parentheses",
+        ),
     ];
     for arm in ARMS.into_iter().filter(|a| a.has_deps() && !a.is_frozen()) {
         let defs = arm_core(arm).toolset().definitions();
-        for (tool, of_argument, words) in facts {
+        for (tool, argument, words) in facts {
             let d = defs.iter().find(|d| d["name"] == tool);
             let d = d.unwrap_or_else(|| panic!("{arm}: no {tool}"));
-            let text = if of_argument {
-                &d["inputSchema"]["properties"]["coordinate"]["description"]
-            } else {
-                &d["description"]
+            let text = match argument {
+                Some(a) => &d["inputSchema"]["properties"][a]["description"],
+                None => &d["description"],
             };
             let text = text.as_str().unwrap();
             assert!(
