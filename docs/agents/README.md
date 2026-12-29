@@ -19,7 +19,7 @@ claude plugin marketplace add stillglow-dev/lanternfish
 claude plugin install lanternfish@lanternfish
 ```
 
-   To fetch only the directories that the plugin needs, and the files at the top, use this as the first line instead:
+   To fetch only the directories that the plugin needs, and the files at the top and directly in `docs`, use this as the first line instead:
 
 ```bash
 claude plugin marketplace add stillglow-dev/lanternfish --sparse .claude-plugin docs/agents

@@ -162,19 +162,33 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: the client that the plugin starts
         run: cargo build --locked -p lanternfish-client --bin lfrg
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.24.0 # comes with the npm that the next step wants
+          package-manager-cache: false
       - name: Claude Code, the version and digests of scripts/agent-plugin/package-lock.json
         # npm ci installs what the lock file names and fails when a package has
         # another digest, but not for one that is only optional: package.json
         # therefore names the package with the program itself. Outside the checkout, which the check reads.
+        # No package's install script runs (--ignore-scripts): whether npm runs
+        # them by itself depends on its version. The one that is needed is run by
+        # name: install.cjs of claude-code puts the program where a placeholder
+        # is. It succeeds without the program too, so the version is asked.
         run: |
+          [ "$(npm --version)" = 11.21.3 ] || { echo "::error::npm is $(npm --version), not the 11.21.3 of the pinned Node"; exit 1; }
           mkdir "$RUNNER_TEMP/claude"
           cp scripts/agent-plugin/package.json scripts/agent-plugin/package-lock.json "$RUNNER_TEMP/claude/"
-          npm ci --prefix "$RUNNER_TEMP/claude" --no-audit --no-fund
+          npm ci --prefix "$RUNNER_TEMP/claude" --ignore-scripts --no-audit --no-fund
+          node "$RUNNER_TEMP/claude/node_modules/@anthropic-ai/claude-code/install.cjs"
+          want="$(node -p 'require("./scripts/agent-plugin/package.json").dependencies["@anthropic-ai/claude-code"]')"
+          got="$(DISABLE_UPDATES=1 "$RUNNER_TEMP/claude/node_modules/.bin/claude" --version)" || got="nothing"
+          [ "${got%% *}" = "$want" ] || { echo "::error::claude is missing after the install, or is not $want: it says $got"; exit 1; }
       - name: the plugin
         run: |
           rc=0
           PATH="$RUNNER_TEMP/claude/node_modules/.bin:$PATH" scripts/check-agent-plugin.sh --lfrg target/debug/lfrg || rc=$?
           if [ "$rc" = 77 ]; then echo "::error::claude was not installed, so nothing was checked"; exit 1; fi
+          if [ "$rc" = 78 ]; then echo "::error::this runner has a managed configuration of Claude Code, so the connection was not checked"; exit 1; fi
           exit "$rc"
 
   # Whether a daily run needs the Macs; scripts/macos-results.sh has the rules.

@@ -217,28 +217,40 @@ before the fix.
 
 `scripts/check-agent-plugin.sh` checks the [agent kit's plugin](agents/README.md)
 with the real `claude` program, where the docs check `agent_plugin.rs` only knows
-the rules that were copied into it. It runs the official validator on the
-marketplace and, with `--strict`, on the plugin; adds the working tree as a
-marketplace, installs the plugin and looks that it is listed, enabled and without
-a load error; and, with `--lfrg <path of the built lfrg>`, looks that `claude mcp
-list` says the plugin's server is connected, through that `lfrg` to a stand-in
-server on loopback. The validator's warning that the plugin has no version is let
-through, because it has none on purpose; any other warning fails. The validator does
-not know every field: a misspelt `args` passes it, and only the connection shows it.
+the rules that were copied into it. It does this:
+
+- It runs the official validator on the marketplace and on the plugin, both with
+  `--strict`, and prints every warning. The warning that the plugin has no version is let
+  through, in both reports, because it has none on purpose (`ALLOWED` in the script); any
+  other warning fails. The validator does not know every field: a misspelt `args` passes
+  it, and only the connection shows it.
+- It adds the working tree as a marketplace, installs the plugin and looks that it is
+  listed, enabled and without a load error. It does the same with the `--sparse` line of
+  the agent kit's README, where git takes a copy of the working tree in place of GitHub.
+- With `--lfrg <path of the built lfrg>`, it looks that `claude mcp list` says the
+  plugin's server is connected, through that `lfrg` to a stand-in server on loopback.
 
 It needs no sign-in, asks no model, and gives `claude` a throwaway home and
-configuration directory, never yours. A run takes about a minute, most of it
+configuration directory, never yours. A run takes about two minutes, most of it
 `claude` trying to reach Anthropic's server, which the script does not let it.
-Exit codes: 0 pass, 1 a failure, 2 usage or
-no temporary directory, 77 no `claude` on `PATH`. The gate does not run it, only its
-test with a stand-in `claude`. The job `agent-plugin` in `.github/workflows/ci.yml`
-runs it every Sunday, or by hand with the input `agent_plugin`, and there 77 is a
-failure too.
+
+A configuration that an administrator set for the whole machine still applies, and
+`claude mcp list` would start its servers. Where the script finds one (the system
+directory, a macOS profile, or on WSL the Windows ones), it leaves the connection out,
+says why, and exits with 78.
+
+Exit codes: 0 pass, 1 a failure, 2 usage or no temporary directory, 77 no `claude` on
+`PATH`, 78 all passed but the connection, which was left out on a managed machine. The
+gate does not run it, only its test with a stand-in `claude`. The job `agent-plugin` in
+`.github/workflows/ci.yml` runs it every Sunday, or by hand with the input
+`agent_plugin`, and there 77 and 78 are failures too.
 
 The job installs Claude Code 2.1.358 with `npm ci`, from the version and the digests in
 `scripts/agent-plugin/package.json` and `package-lock.json`. The package with the program
 is named there beside the main one, because npm does not enforce the digest of a package
-that is only optional. To raise the version, run this
+that is only optional. Node is pinned in the job, and with it npm. No install script runs
+by itself; the job runs the one that Claude Code needs, `install.cjs`, by name, and stops
+if `claude` is then not the pinned version. To raise the version, run this
 in `scripts/agent-plugin/`, change the number here, and run the script with the new
 version on `PATH`:
 

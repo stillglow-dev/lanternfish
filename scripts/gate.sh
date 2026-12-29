@@ -513,7 +513,7 @@ docs_recheck() {
   for f in lanternfish-client lanternfish-daemon; do
     [ ! -f "crates/$f/Cargo.toml" ] || TEST_ARGS="$TEST_ARGS${TEST_ARGS:+ }-p $f"
   done
-  for f in ops/quickstart/quickstart-test.sh scripts/release-finish-test.sh scripts/release-manifest-test.sh scripts/release-test.sh; do
+  for f in ops/quickstart/quickstart-test.sh scripts/check-agent-plugin-test.sh scripts/release-finish-test.sh scripts/release-manifest-test.sh scripts/release-test.sh; do
     [ ! -f "$f" ] || SCRIPT_TESTS="$SCRIPT_TESTS${SCRIPT_TESTS:+ }$f"
   done
   if [ "$RUNNER" = nextest ]; then
@@ -692,7 +692,8 @@ READERS = {
     "crates/*/Cargo.toml": {"lanternfish-index"},
 }
 SCRIPT_READERS = {
-    "docs": ("ops/quickstart/quickstart-test.sh", "scripts/release-finish-test.sh", "scripts/release-manifest-test.sh", "scripts/release-test.sh"),
+    "docs": ("ops/quickstart/quickstart-test.sh", "scripts/check-agent-plugin-test.sh", "scripts/release-finish-test.sh",
+             "scripts/release-manifest-test.sh", "scripts/release-test.sh"),
     "crates": ("scripts/gate-scripts-test.sh", "scripts/gate-test.sh", "scripts/macos-tests-test.sh",
                "scripts/test_gate_readers.py"),
 }

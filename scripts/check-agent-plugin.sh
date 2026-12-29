@@ -11,17 +11,28 @@
 #   1   a check failed
 #   2   nothing can be said: usage, a missing python3, or no throwaway
 #       directory to work in
-#   77  `SKIPPED: no claude`: there is no `claude` on PATH, nothing was checked.
-#       The job agent-plugin in .github/workflows/ci.yml counts it as a failure.
+#   77  `SKIPPED: no claude`: there is no `claude` on PATH, nothing was checked
+#   78  `NOT CHECKED: managed`: with --lfrg, on a machine with a managed
+#       configuration of Claude Code. The rest passed; the connection was left
+#       out, because `claude mcp list` would start the organisation's servers.
+# The job agent-plugin in .github/workflows/ci.yml counts 77 and 78 as failures.
 #
 # It asks no model, signs in nowhere and needs no network. `claude` gets an
 # empty environment with a HOME and a CLAUDE_CONFIG_DIR of its own, in a
 # temporary directory that is removed at the end: neither your settings nor a
 # token of yours reaches it. Left alone, it also asks Anthropic's server for
 # settings, signed out too; HTTPS_PROXY names a port of this machine where
-# nothing listens, so that this goes nowhere; its retries are most of the
-# minute that a run takes. --lfrg starts that lfrg against a stand-in server
-# on loopback (scripts/agent-plugin/fixture_server.py) and nothing else.
+# nothing listens, so that this goes nowhere; its retries are most of the two
+# minutes that a run takes. The README's --sparse command names the repository on
+# GitHub: git's own configuration, in the throwaway home, sends that address to
+# a copy of the working tree, and the `ssh` that `claude` finds only fails.
+# --lfrg starts that lfrg against a stand-in server on loopback
+# (scripts/agent-plugin/fixture_server.py).
+#
+# One thing a throwaway configuration directory does not keep out: what an
+# administrator set for the whole machine (managed_configuration below). Claude
+# Code reads it for the validator and the install too; the one step that starts
+# servers is then left out (78).
 #
 # What it relies on, as the documentation said it on 2026-12-29:
 # https://code.claude.com/docs/en/plugins/cli-reference
@@ -33,6 +44,8 @@
 #   --json     "Output the validation report as one JSON object with the same
 #              exit codes. Requires Claude Code v2.1.259 or later"
 #   marketplace add <directory>   "Reads the directory in place."
+#   --sparse   "Limit the git checkout to these directories, for monorepos.
+#              `github` and `git` sources only"
 #   list --json   "prints an array with one object per installation. [...]
 #              `id`, `version`, `scope`, `enabled`, and `installPath` are always
 #              present"; `errors` holds "Load errors"
@@ -52,6 +65,15 @@
 #   this path."
 #   DISABLE_UPDATES: "Set to `1` to block all updates including manual `claude
 #   update` and `claude install`."
+# https://code.claude.com/docs/en/managed-settings
+#   "File-based: `managed-settings.json`, an optional `managed-settings.d/`
+#   directory, and `managed-mcp.json` in the system directory:
+#   `/Library/Application Support/ClaudeCode/` on macOS, `/etc/claude-code/` on
+#   Linux and WSL, and `C:\Program Files\ClaudeCode\` on Windows."
+#   "macOS configuration profile: the `com.anthropic.claudecode` managed
+#   preferences domain." "Windows HKLM registry: [...] `Settings` under
+#   `HKLM\SOFTWARE\Policies\ClaudeCode`." WSL can be told to read the Windows ones.
+#   Settings from Anthropic's server need a sign-in, and there is none here.
 set -uo pipefail
 export LC_ALL=C
 unset BASH_ENV ENV CDPATH
@@ -60,6 +82,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd -P)" || exit 2
 PLUGIN=lanternfish@lanternfish
 SERVER=plugin:lanternfish:lanternfish
 NO_CLAUDE=77
+MANAGED=78
 
 stop() { echo "check-agent-plugin: $*" >&2; exit 2; }
 fail() { echo "check-agent-plugin: FAIL: $*" >&2; exit 1; }
@@ -80,6 +103,31 @@ PYTHON="$(type -P python3)" || stop "python3 is missing"
 LIMIT=""
 ! type -P timeout >/dev/null || LIMIT="$(type -P timeout) 120" # seconds for one command
 
+# Where an administrator's configuration of Claude Code is, if there is one. It
+# errs wide: anything in the system directory counts, and so does a directory
+# that cannot be read. AGENT_PLUGIN_CHECK_ROOT is for the test of this script: a
+# directory that stands for / here.
+managed_configuration() {
+  local root="${AGENT_PLUGIN_CHECK_ROOT:-}" p inside
+  for p in "$root/etc/claude-code" "$root/Library/Application Support/ClaudeCode" "$root/mnt/c/Program Files/ClaudeCode"; do
+    { [ -e "$p" ] || [ -L "$p" ]; } || continue
+    if ! inside="$(ls -A "$p/" 2>/dev/null)" || [ -n "$inside" ]; then
+      echo "$p"
+      return 0
+    fi
+  done
+  # Where macOS keeps that domain: for the machine, and for one user.
+  for p in "$root/Library/Managed Preferences"/{,*/}com.anthropic.claudecode.plist; do
+    [ ! -e "$p" ] || { echo "$p"; return 0; }
+  done
+  p="$root/mnt/c/Windows/System32/reg.exe" # WSL
+  if [ -x "$p" ] && "$p" query 'HKLM\SOFTWARE\Policies\ClaudeCode' </dev/null >/dev/null 2>&1; then
+    echo 'HKLM\SOFTWARE\Policies\ClaudeCode'
+    return 0
+  fi
+  return 1
+}
+
 # ---- the throwaway directory
 TMP="" SERVER_PID=""
 cleanup() {
@@ -92,7 +140,7 @@ TMP="$(mktemp -d)" || stop "no temporary directory; nothing was run"
 { [ -n "$TMP" ] && [ -d "$TMP" ]; } || stop "no temporary directory; nothing was run"
 TMP="$(cd "$TMP" && pwd -P)" || stop "no temporary directory; nothing was run"
 CONFIG="$TMP/config"
-mkdir "$CONFIG" "$TMP/home" "$TMP/tmp" "$TMP/work" "$TMP/bin" "$TMP/xdg" || stop "cannot write to $TMP; nothing was run"
+mkdir "$CONFIG" "$TMP/config-sparse" "$TMP/home" "$TMP/tmp" "$TMP/work" "$TMP/bin" "$TMP/xdg" || stop "cannot write to $TMP; nothing was run"
 
 # The user's own configuration directories, which nothing here may touch.
 for real in "${CLAUDE_CONFIG_DIR:-}" "${HOME:+$HOME/.claude}"; do
@@ -121,48 +169,52 @@ pinned="$(sed -n 's/^    "@anthropic-ai\/claude-code": "\([0-9.]*\)",$/\1/p' "$R
 echo "claude ${version%% *}; CI runs $pinned (scripts/agent-plugin/package.json)"
 
 # ---- (a) the validator
-in_dir "$ROOT" plugin validate . --json >"$TMP/report"
-rc=$?
-if [ "$rc" != 0 ]; then
-  cat "$TMP/report"
-  fail "the validator refuses .claude-plugin/marketplace.json (exit $rc)"
-fi
-echo "ok   the marketplace is valid"
-
-# The plugin has no `version`, on purpose: with one, users would stay on an old
-# skill until somebody changes it (docs/agents/README.md, and the docs check
-# agent_plugin.rs). --strict makes an error of the warning about that, so this
-# one warning is let through, and only when the report has nothing else.
-in_dir "$ROOT" plugin validate ./docs/agents --strict --json >"$TMP/report"
-rc=$?
-"$PYTHON" -I - "$rc" "$TMP/report" <<'PY' || { cat "$TMP/report"; fail "the validator refuses docs/agents (exit $rc)"; }
+# With --strict every warning is an error. Each one is printed, and fails the
+# check unless it is in ALLOWED.
+valid() { # what it is, path
+  in_dir "$ROOT" plugin validate "$2" --strict --json >"$TMP/report"
+  local rc=$?
+  "$PYTHON" -I - "$rc" "$TMP/report" <<'PY' || { cat "$TMP/report"; fail "the validator refuses $1 (exit $rc)"; }
 import json, sys
+
+# (the kind of manifest, the field, how the message begins)
+ALLOWED = [
+    # The plugin has no `version`, on purpose: with one, users would stay on an
+    # old skill until somebody changes it (docs/agents/README.md, and the docs
+    # check agent_plugin.rs). The validator says so for the plugin itself, and
+    # again for the marketplace that lists it.
+    ("plugin", "version", "No version specified."),
+    ("marketplace", "plugins[0] plugin.json \u2192 version", "No version specified."),
+]
+sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
 rc, path = sys.argv[1:]
 try:
     r = json.load(open(path, encoding="utf-8"))
-    if rc == "0" and r["success"] is True:
-        sys.exit(0)
     m = r["manifest"]
-    only_version = (
-        rc == "1" and r["strict"] is True
-        and m["errors"] == [] and [w["path"] for w in m["warnings"]] == ["version"]
-        and m["warnings"][0]["message"].startswith("No version specified.")
-        and all(c["errors"] == [] and c["warnings"] == [] for c in r["contents"])
-    )
-except (ValueError, KeyError, TypeError, IndexError) as e:
-    print("not a report: %r" % e, file=sys.stderr)
-    only_version = False
-if only_version:
-    print("     (it has no version, on purpose; the report has nothing else)")
-sys.exit(0 if only_version else 1)
+    errors = m["errors"] + [e for c in r["contents"] for e in c["errors"]]
+    warnings = [(m["type"], w["path"], w["message"]) for w in m["warnings"]]
+    warnings += [("contents", c["file"], w["message"]) for c in r["contents"] for w in c["warnings"]]
+    bad = bool(errors)
+    for kind, field, message in warnings:
+        known = any((kind, field) == a[:2] and message.startswith(a[2]) for a in ALLOWED)
+        bad = bad or not known
+        print("     warning%s: %s: %s" % (" (allowed)" if known else "", field, message))
+    # The exit code has to be the one that these warnings explain.
+    explained = r["strict"] is True and (rc, r["success"]) == (("1", False) if warnings else ("0", True))
+except (ValueError, KeyError, TypeError, AttributeError) as e:
+    sys.exit("not a report: %r" % e)
+sys.exit(1 if bad or not explained else 0)
 PY
-echo "ok   the plugin is valid"
+  echo "ok   $1 is valid"
+}
+valid .claude-plugin/marketplace.json .
+valid docs/agents ./docs/agents
 
 # ---- (b) the install
-in_dir "$ROOT" plugin marketplace add ./ || fail "the marketplace cannot be added from the working tree"
-in_dir "$TMP/work" plugin install "$PLUGIN" || fail "the plugin cannot be installed"
-in_dir "$TMP/work" plugin list --json >"$TMP/list" || { cat "$TMP/list"; fail "claude plugin list"; }
-"$PYTHON" -I - "$PLUGIN" "$TMP/list" <<'PY' || { cat "$TMP/list"; fail "the plugin is not installed as it should be"; }
+installed() { # installs the plugin from the marketplace that was added
+  in_dir "$TMP/work" plugin install "$PLUGIN" || fail "the plugin cannot be installed"
+  in_dir "$TMP/work" plugin list --json >"$TMP/list" || { cat "$TMP/list"; fail "claude plugin list"; }
+  "$PYTHON" -I - "$PLUGIN" "$TMP/list" <<'PY' || { cat "$TMP/list"; fail "the plugin is not installed as it should be"; }
 import json, sys
 name, path = sys.argv[1:]
 try:
@@ -176,12 +228,44 @@ if found[0].get("enabled") is not True:
 if found[0].get("errors"):
     sys.exit("%s has load errors: %s" % (name, found[0]["errors"]))
 PY
+}
+in_dir "$ROOT" plugin marketplace add ./ || fail "the marketplace cannot be added from the working tree"
+installed
 echo "ok   the plugin installs, and is listed and enabled"
+
+# The --sparse line of docs/agents/README.md, as it stands there, with a
+# configuration directory of its own. The repository is a copy of the documents.
+GITHUB=stillglow-dev/lanternfish
+sparse="$(sed -n "s|^claude \(plugin marketplace add $GITHUB --sparse .*\)\$|\1|p" "$ROOT/docs/agents/README.md")"
+[ "$(grep -c . <<<"$sparse")" = 1 ] || fail "docs/agents/README.md does not have one line with --sparse"
+GIT="$(type -P git)" || stop "git is missing"
+in_git() { env -i PATH=/usr/bin:/bin HOME="$TMP/home" GIT_CONFIG_NOSYSTEM=1 "$GIT" "$@" </dev/null; }
+{ mkdir "$TMP/repo" && cp -R "$ROOT/.claude-plugin" "$ROOT/docs" "$ROOT/README.md" "$TMP/repo/" &&
+  [ -d "$TMP/repo/docs/design" ] &&
+  ln -s "$GIT" "$TMP/bin/git" && printf '#!/bin/sh\nexit 255\n' >"$TMP/bin/ssh" && chmod 755 "$TMP/bin/ssh" &&
+  in_git -C "$TMP/repo" init -q && in_git -C "$TMP/repo" add -A -f &&
+  in_git -C "$TMP/repo" -c user.name=check -c user.email=check@example.invalid commit -q -m "the working tree" &&
+  for from in "https://github.com/$GITHUB" "git@github.com:$GITHUB" "ssh://git@github.com/$GITHUB"; do
+    in_git config --file "$TMP/home/.gitconfig" --add "url.file://$TMP/repo.insteadOf" "$from.git" || exit 1
+  done; } || stop "no copy of the working tree as a repository"
+read -ra words <<<"$sparse"
+installed_config="$CONFIG"
+CONFIG="$TMP/config-sparse"
+in_dir "$TMP/work" "${words[@]}" || fail "the marketplace cannot be added with --sparse"
+[ -n "$(find "$CONFIG" -name marketplace.json)" ] || fail "--sparse fetched no marketplace.json"
+[ -z "$(find "$CONFIG" -path '*/docs/design/*')" ] || fail "--sparse fetched other directories too"
+installed
+CONFIG="$installed_config"
+echo "ok   the plugin installs with the README's --sparse line"
 
 # ---- (c) the connection
 if [ -z "$LFRG" ]; then
   echo "NOT CHECKED: that the plugin's server connects (give --lfrg <path of the built lfrg>)"
   exit 0
+fi
+if where="$(managed_configuration)"; then
+  echo "NOT CHECKED: managed: $where configures Claude Code for this whole machine, and claude mcp list would start its servers too"
+  exit "$MANAGED"
 fi
 { ln -s "$LFRG" "$TMP/bin/lfrg" && mkdir "$TMP/xdg/lanternfish"; } || stop "cannot write to $TMP"
 TOKEN=fixture-token

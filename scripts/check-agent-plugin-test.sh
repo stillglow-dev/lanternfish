@@ -53,22 +53,30 @@ echo "\$*" >>"$TMP/calls"
 scenario="\$(cat "$TMP/scenario")"
 STUB
 cat >>"$TMP/claude/claude" <<'STUB'
-valid='"strict":false,"success":true,"manifest":{"errors":[],"warnings":[]},"contents":[]'
+kind=plugin field=version
+valid() { echo '{"strict":true,"success":true,"manifest":{"type":"'"$kind"'","errors":[],"warnings":[]},"contents":[]}'; }
 warned() { # more warnings, errors, contents
-  echo '{"strict":true,"success":false,"manifest":{"errors":['"$2"'],"warnings":[{"path":"version","message":"No version specified. Consider adding one"}'"$1"']},"contents":['"$3"']}'
-  exit 1
+  echo '{"strict":true,"success":false,"manifest":{"type":"'"$kind"'","errors":['"$2"'],"warnings":[{"path":"'"$field"'","message":"No version specified. Consider adding one"}'"$1"']},"contents":['"$3"']}'
+  exit "${warned_rc:-1}"
 }
 found='"enabled":true'
 case "$*" in
   --version) echo "9.9.9 (Claude Code)" ;;
-  "plugin validate . --json")
-    [ "$scenario" != bad-marketplace ] || { echo '{"success":false}'; exit 1; }
-    echo "{$valid}" ;;
+  "plugin validate . --strict --json")
+    kind=marketplace field='plugins[0] plugin.json → version'
+    case "$scenario" in
+      version-given) valid ;;
+      market-refused) echo '{"success":false}'; exit 1 ;;
+      market-error) warned '' '{"path":"plugins","message":"Invalid input"}' '' ;;
+      market-misspelt) warned ',{"path":"descripton","message":"Unknown field"}' '' '' ;;
+      market-lenient) warned_rc=0 warned ',{"path":"descripton","message":"Unknown field"}' '' '' ;;
+      *) warned '' '' '' ;;
+    esac ;;
   "plugin validate ./docs/agents --strict --json")
     case "$scenario" in
-      version-given) echo "{$valid}" ;;
+      version-given) valid ;;
       other-warning) warned ',{"path":"licence","message":"Unknown field"}' '' '' ;;
-      only-other-warning) echo '{"strict":true,"success":false,"manifest":{"errors":[],"warnings":[{"path":"licence","message":"Unknown field"}]},"contents":[]}'; exit 1 ;;
+      only-other-warning) echo '{"strict":true,"success":false,"manifest":{"type":"plugin","errors":[],"warnings":[{"path":"licence","message":"Unknown field"}]},"contents":[]}'; exit 1 ;;
       plugin-error) warned '' '{"path":"mcpServers","message":"Invalid input"}' '' ;;
       skill-warning) warned '' '' '{"file":"SKILL.md","errors":[],"warnings":[{"message":"x"}]}' ;;
       not-json) echo "Validation failed"; exit 1 ;;
@@ -76,6 +84,14 @@ case "$*" in
       *) warned '' '' '' ;;
     esac ;;
   "plugin marketplace add ./") [ "$scenario" != no-add ] || exit 1; echo "from $PWD" ;;
+  "plugin marketplace add stillglow-dev/lanternfish --sparse .claude-plugin docs/agents")
+    [ "$scenario" != no-sparse ] || exit 1
+    # As the real one: it tries ssh, and then clones over https.
+    ! ssh -T git@github.com || exit 1
+    to="$CLAUDE_CONFIG_DIR/checkout"
+    git clone -q --no-local --depth 1 --no-checkout -- https://github.com/stillglow-dev/lanternfish.git "$to" || exit 1
+    [ "$scenario" = sparse-ignored ] || git -C "$to" sparse-checkout set --cone -- "${@:6}" || exit 1
+    git -C "$to" read-tree -u --reset HEAD ;;
   "plugin install lanternfish@lanternfish") [ "$scenario" != no-install ] || exit 1 ;;
   "plugin list --json")
     case "$scenario" in
@@ -127,11 +143,13 @@ run() { # scenario, arguments of the script: sets out and rc
   : >"$TMP/calls"
   : >"$TMP/envs"
   out="$(env -i PATH="$WITH" HOME="$TMP/home" TMPDIR="${T:-$TMP/t}" ${OWN:+CLAUDE_CONFIG_DIR="$OWN"} \
-    ANTHROPIC_API_KEY=not-a-key LANTERNFISH_SERVER=http://127.0.0.1:1 bash "$SCRIPT" "$@" 2>&1)"
+    AGENT_PLUGIN_CHECK_ROOT="$MACHINE" ANTHROPIC_API_KEY=not-a-key LANTERNFISH_SERVER=http://127.0.0.1:1 bash "$SCRIPT" "$@" 2>&1)"
   rc=$?
 }
 WITH="$TMP/claude:$PATH"
-FULL="--version|plugin validate . --json|plugin validate ./docs/agents --strict --json|plugin marketplace add ./|plugin install lanternfish@lanternfish|plugin list --json|mcp list|"
+MACHINE="$TMP/machine" # stands for /, so that a managed machine passes this test too
+mkdir "$MACHINE"
+FULL="--version|plugin validate . --strict --json|plugin validate ./docs/agents --strict --json|plugin marketplace add ./|plugin install lanternfish@lanternfish|plugin list --json|plugin marketplace add stillglow-dev/lanternfish --sparse .claude-plugin docs/agents|plugin install lanternfish@lanternfish|plugin list --json|mcp list|"
 called() { tr '\n' '|' <"$TMP/calls"; }
 
 # ---- it passes
@@ -140,11 +158,15 @@ check "everything passes" 0 "^ok   the plugin's server connects"
 same "... with these commands and no other" "$FULL" "$(called)"
 check "... and says each" 0 "^+ claude plugin list --json$"
 check "... the marketplace is the working tree" 0 "^from $ROOT$"
+check "... the README's --sparse line works" 0 "^ok   the plugin installs with the README's --sparse line$"
+check "... it prints the allowed warning of the marketplace" 0 "^     warning (allowed): plugins\[0\] plugin.json → version: No version"
+check "... and of the plugin" 0 "^     warning (allowed): version: No version"
 run good
 check "without --lfrg it says what it did not look at" 0 "^NOT CHECKED: that the plugin's server connects"
 same "... and does not ask" "${FULL%mcp list|}" "$(called)"
 run version-given
-check "a report without a warning passes" 0 "^ok   the plugin is valid"
+check "a report without a warning passes" 0 "^ok   docs/agents is valid"
+same "... and prints none" "" "$(grep warning <<<"$out")"
 
 # ---- no claude
 WITH="$TMP/tools"
@@ -153,9 +175,12 @@ check "without claude it has a code of its own" 77 "^SKIPPED: no claude$"
 WITH="$TMP/claude:$PATH"
 
 # ---- the validator
-run bad-marketplace
-check "a marketplace that is refused fails" 1 "FAIL: the validator refuses .claude-plugin/marketplace.json"
-same "... and nothing is installed" "--version|plugin validate . --json|" "$(called)"
+for s in market-refused market-error market-misspelt market-lenient; do
+  run "$s"
+  check "the marketplace, $s: fails" 1 "FAIL: the validator refuses .claude-plugin/marketplace.json"
+  same "... and nothing is installed" "--version|plugin validate . --strict --json|" "$(called)"
+done
+check "... and the warning is printed" 1 "^     warning: descripton: Unknown field$"
 for s in plugin-error other-warning only-other-warning skill-warning not-json validator-broke; do
   run "$s"
   check "docs/agents, $s: fails" 1 "FAIL: the validator refuses docs/agents"
@@ -164,6 +189,10 @@ done
 # ---- the install
 run no-add
 check "a marketplace that cannot be added fails" 1 "FAIL: the marketplace cannot be added"
+run no-sparse
+check "a --sparse line that does not work fails" 1 "FAIL: the marketplace cannot be added with --sparse"
+run sparse-ignored
+check "a --sparse that fetches everything fails" 1 "FAIL: --sparse fetched other directories too"
 run no-install
 check "a plugin that cannot be installed fails" 1 "FAIL: the plugin cannot be installed"
 run list-fails
@@ -189,14 +218,48 @@ check "claude mcp list that fails" 1 "FAIL: claude mcp list (exit 3)"
 run never-started --lfrg "$TMP/lfrg"
 check "a connection that lfrg did not make fails" 1 "lfrg did not reach the stand-in server"
 
+# ---- a managed machine
+managed() { # name, the path that says so
+  run good --lfrg "$TMP/lfrg"
+  check "managed, $1: a code of its own" 78 "^NOT CHECKED: managed: $2 "
+  check "... after the rest passed" 78 "^ok   the plugin installs with the README's --sparse line$"
+  same "... and no server is started" "${FULL%mcp list|}" "$(called)"
+}
+for f in etc/claude-code/managed-mcp.json etc/claude-code/managed-settings.d/10-x.json \
+  "Library/Application Support/ClaudeCode/managed-settings.json" "mnt/c/Program Files/ClaudeCode/managed-mcp.json"; do
+  mkdir -p "$MACHINE/$(dirname "$f")"
+  echo '{}' >"$MACHINE/$f"
+  managed "$f" "$MACHINE/${f%%/managed-*}"
+  rm -r "${MACHINE:?}/${f%%/*}"
+done
+for f in com.anthropic.claudecode.plist somebody/com.anthropic.claudecode.plist; do
+  f="Library/Managed Preferences/$f"
+  mkdir -p "$MACHINE/$(dirname "$f")"
+  : >"$MACHINE/$f"
+  managed "$f" "$MACHINE/$f"
+  rm -r "$MACHINE/Library"
+done
+mkdir -p "$MACHINE/mnt/c/Windows/System32"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\n[ "$1 $2" = "query HKLM\\SOFTWARE\\Policies\\ClaudeCode" ]\n' >"$MACHINE/mnt/c/Windows/System32/reg.exe"
+chmod 755 "$MACHINE/mnt/c/Windows/System32/reg.exe"
+managed "the registry, from WSL" 'HKLM.*ClaudeCode'
+rm -r "${MACHINE:?}/mnt"
+mkdir -p "$MACHINE/etc/claude-code/managed-settings.d"
+run good
+check "managed, without --lfrg nothing changes" 0 "^NOT CHECKED: that the plugin's server connects"
+rm -r "$MACHINE/etc/claude-code/managed-settings.d"
+run good --lfrg "$TMP/lfrg"
+check "an empty system directory is no managed configuration" 0 "^ok   the plugin's server connects"
+
 # ---- the user's own configuration
 for OWN in "" "$TMP/own-config"; do
   run good --lfrg "$TMP/lfrg"
   check "with ${OWN:-no} CLAUDE_CONFIG_DIR of the user's it passes" 0 "^ok   the plugin's server connects"
-  same "... each command has a throwaway one" "7 7" \
-    "$(grep -c "^CLAUDE_CONFIG_DIR=$TMP/t/[^/]*/config$" "$TMP/envs") $(grep -c "^HOME=$TMP/t/[^/]*/home$" "$TMP/envs")"
+  same "... each command has a throwaway one" "7 3 10" \
+    "$(grep -c "^CLAUDE_CONFIG_DIR=$TMP/t/[^/]*/config$" "$TMP/envs") $(grep -c "^CLAUDE_CONFIG_DIR=$TMP/t/[^/]*/config-sparse$" "$TMP/envs") $(grep -c "^HOME=$TMP/t/[^/]*/home$" "$TMP/envs")"
   same "... no variable of the user's" "" "$(grep -e ANTHROPIC -e LANTERNFISH -e own-config "$TMP/envs")"
-  same "... updates off, and no way out" "7 7" \
+  same "... updates off, and no way out" "10 10" \
     "$(grep -c '^DISABLE_UPDATES=1$' "$TMP/envs") $(grep -c '^HTTPS_PROXY=http://127.0.0.1:9$' "$TMP/envs")"
 done
 OWN=""
@@ -245,10 +308,18 @@ out="$(awk '/^  [A-Za-z0-9_-]+:$/ { in_job = ($0 == "  agent-plugin:") } /^[^ #]
 check "ci.yml runs it weekly or by hand" 0 \
   "^    if: \${{ (github.event_name == 'schedule' && github.event.schedule == '17 6 \* \* 0') || inputs.agent_plugin }}\$"
 # shellcheck disable=SC2016
-check "... with the pinned version" 0 '^          npm ci --prefix "\$RUNNER_TEMP/claude" '
+check "... with the pinned version" 0 '^          npm ci --prefix "\$RUNNER_TEMP/claude" --ignore-scripts '
+# shellcheck disable=SC2016
+check "... whose one install script it runs by name" 0 '^          node "\$RUNNER_TEMP/claude/node_modules/@anthropic-ai/claude-code/install.cjs"$'
+check "... an exact Node" 0 '^          node-version: [0-9]*\.[0-9]*\.[0-9]* '
+# shellcheck disable=SC2016
+check "... an exact npm" 0 '^          \[ "\$(npm --version)" = [0-9]*\.[0-9]*\.[0-9]* \] || { echo "::error::'
+check "... and stops when claude is not that version" 0 'echo "::error::claude is missing after the install'
 check "... and the client it built" 0 'scripts/check-agent-plugin.sh --lfrg target/debug/lfrg || rc=\$?$'
 # shellcheck disable=SC2016
 check "... and a missing claude is a failure there" 0 '^          if \[ "\$rc" = 77 \]; then echo .*; exit 1; fi$'
+# shellcheck disable=SC2016
+check "... and a managed machine" 0 '^          if \[ "\$rc" = 78 \]; then echo .*; exit 1; fi$'
 
 if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS check(s) failed"
