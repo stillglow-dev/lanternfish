@@ -84,6 +84,13 @@ minutes on a GitHub runner; no figure is recorded for a laptop. While you
 work, `cargo nextest run -p <crate>` (or `cargo test -p <crate>`) tests one
 crate. Run the whole set once before you send the change.
 
+The server crate's tests keep read-only fixtures in `target/tmp/cached`, and
+`cargo clean` stops at them with "Permission denied". Make them writable first:
+
+```bash
+chmod -R u+w target/tmp/cached && cargo clean
+```
+
 `scripts/gate.sh --plan` shows which of these a change needs, and what a
 maintainer's gate will run for it. The gate itself is described in
 [docs/maintainers.md](docs/maintainers.md).

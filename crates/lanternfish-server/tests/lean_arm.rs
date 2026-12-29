@@ -31,15 +31,15 @@
 //!   for the arm (`hint_walk_default.txt`).
 //! - **Unserved tools** are refused as any arm refuses a tool it lacks.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/golden.rs"]
 mod golden;
 
 use std::sync::{Arc, OnceLock};
 
 use golden::{check_golden, tools_text};
-use lanternfish_core::{Engine, Manifest, fixtures};
+use lanternfish_core::Manifest;
 use lanternfish_index::SpikeEngine;
 use lanternfish_index::nav::NavBuild;
 use lanternfish_server::admission::CancelToken;
@@ -69,7 +69,6 @@ fn toolset(arm: Arm, nav: bool) -> Toolset {
 }
 
 struct Fx {
-    _dir: tempfile::TempDir,
     _manifest: Manifest,
     snap: Arc<dyn IndexSnapshot>,
 }
@@ -78,23 +77,16 @@ struct Fx {
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m = fixtures::build(&dir.path().join("fixtures")).unwrap();
-        let idx = dir.path().join("idx");
-        std::fs::create_dir_all(&idx).unwrap();
+        let m = cached::fixtures();
         let nb = NavBuild::in_process();
         let scheme = nb.scheme();
-        SpikeEngine::legacy_d2()
-            .with_nav(nb)
-            .index(&m, &idx)
-            .unwrap();
+        let idx = cached::index_with(&m, "idx-nav", || SpikeEngine::legacy_d2().with_nav(nb));
         let snap = SpikeSnapshot::open(&m, &idx, 1)
             .unwrap()
             .with_nav(scheme)
             .unwrap();
         assert!(snap.nav_available());
         Fx {
-            _dir: dir,
             _manifest: m,
             snap: Arc::new(snap),
         }

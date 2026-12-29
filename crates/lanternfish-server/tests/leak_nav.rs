@@ -260,7 +260,7 @@ fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
         let dir = crate::web::dirs::static_tempdir();
-        let all = make_corpus(&dir.path().join("mirrors"), "navleak", specs());
+        let all = crate::web::cached::manifest("mirrors", |d| make_corpus(d, "navleak", specs()));
         let full = without_next(&all);
         let mut private = full.clone();
         let next = all

@@ -3,8 +3,8 @@
 //! table. The label never drops a row: counts cover every row, and a file
 //! whose table is not complete is `unknown`, never `not_imported`.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 #[path = "support/corpus.rs"]
 mod corpus;
@@ -12,7 +12,6 @@ mod corpus;
 use std::sync::{Arc, OnceLock};
 
 use corpus::{RepoSpec, make_corpus};
-use lanternfish_core::Engine;
 use lanternfish_index::SpikeEngine;
 use lanternfish_index::nav::NavBuild;
 use lanternfish_server::admission::CancelToken;
@@ -664,26 +663,19 @@ fn a_file_that_may_reach_the_module_is_never_not_imported() {
 }
 
 fn snap() -> &'static Arc<dyn IndexSnapshot> {
-    static F: OnceLock<(tempfile::TempDir, Arc<dyn IndexSnapshot>)> = OnceLock::new();
-    &F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m = make_corpus(&dir.path().join("mirrors"), "navimp", specs());
+    static F: OnceLock<Arc<dyn IndexSnapshot>> = OnceLock::new();
+    F.get_or_init(|| {
+        let m = cached::manifest("mirrors", |d| make_corpus(d, "navimp", specs()));
         let nb = NavBuild::in_process();
         let scheme = nb.scheme();
-        let idx = dir.path().join("idx");
-        std::fs::create_dir_all(&idx).unwrap();
-        SpikeEngine::legacy_d2()
-            .with_nav(nb)
-            .index(&m, &idx)
-            .unwrap();
+        let idx = cached::index_with(&m, "idx-nav", || SpikeEngine::legacy_d2().with_nav(nb));
         let s = SpikeSnapshot::open(&m, &idx, 1)
             .unwrap()
             .with_nav(scheme)
             .unwrap();
         assert!(s.nav_available());
-        (dir, Arc::new(s) as Arc<dyn IndexSnapshot>)
+        Arc::new(s) as Arc<dyn IndexSnapshot>
     })
-    .1
 }
 
 fn core() -> &'static Core {

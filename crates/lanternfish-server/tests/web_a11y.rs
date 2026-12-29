@@ -32,7 +32,6 @@ mod web;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use lanternfish_core::Engine;
 use lanternfish_index::SpikeEngine;
 use lanternfish_index::nav::NavBuild;
 use lanternfish_server::clock::{Clock, ManualClock};
@@ -82,14 +81,12 @@ fn nav_copies_match_the_built_corpus() {
 fn nav() -> &'static Arc<dyn IndexSnapshot> {
     static F: OnceLock<Arc<dyn IndexSnapshot>> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = web::fixture_dir();
-        let m = repo_copies::make_corpus_copying(&dir.join("mirrors"), "a11y", nav_specs(101));
-        let d = dir.join("idx");
-        std::fs::create_dir_all(&d).unwrap();
-        SpikeEngine::legacy_d2()
-            .with_nav(NavBuild::in_process())
-            .index(&m, &d)
-            .unwrap();
+        let m = web::cached::manifest("mirrors", |d| {
+            repo_copies::make_corpus_copying(d, "a11y", nav_specs(101))
+        });
+        let d = web::cached::index_with(&m, "idx-nav", || {
+            SpikeEngine::legacy_d2().with_nav(NavBuild::in_process())
+        });
         Arc::new(
             SpikeSnapshot::open(&m, &d, 1)
                 .unwrap()

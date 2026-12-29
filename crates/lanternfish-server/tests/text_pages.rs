@@ -28,6 +28,8 @@ use lanternfish_server::toolset::{Arm, Toolset};
 use lanternfish_server::visibility::{RefSetVisibility, Visibility, VisibleView};
 use serde_json::{Value, json};
 
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/raw_repo.rs"]
 mod raw_repo;
 use raw_repo::{ENVELOPE_BYTES, PLAIN, REPO, Repo, bytes, output};
@@ -103,51 +105,60 @@ fn wide_history(g: &Repo, n: usize) -> String {
     at.remove(0)
 }
 
+/// Commits of [`wide_history`] here.
+const WIDE: usize = 120;
+
 /// Every page of every paged history tool, in both formats, keeps to the
 /// response limit and the text limit, and building it holds at most a few
 /// copies of a page more than building the page that ignores its text (the
-/// web UI's).
-#[test]
-fn a_page_cut_to_its_text_keeps_the_limits() {
-    /// Over the page that is not cut.
-    const MORE: usize = 8 << 20;
-    let g = Repo::new();
-    let n = 120;
-    let tip = wide_history(&g, n);
-    let before = g.piped(&["rev-parse", &format!("{tip}^")], b"");
-    let core = g.core(&tip);
-    let limit = Budgets::default().response_bytes + ENVELOPE_BYTES;
-    let bob = Principal::user("bob");
-    let mut over = Vec::new();
-    for (tool, args) in [
-        ("list_commits", json!({"repo": REPO, "k": 200})),
-        ("file_history", json!({"repo": REPO, "path": "f", "k": 200})),
-        ("blame", json!({"repo": REPO, "path": "f"})),
-        (
-            "line_history",
-            json!({"repo": REPO, "path": "f", "start_line": 1, "end_line": n, "k": 200}),
-        ),
-        (
-            "read_commit",
-            json!({"repo": REPO, "commit": tip, "patch": true, "k": 10_000}),
-        ),
-        (
-            "read_commit",
-            json!({"repo": REPO, "commit": tip, "k": 10_000}),
-        ),
-        (
-            "compare_revisions",
-            json!({"repo": REPO, "base": before, "head": tip, "patch": true, "k": 10_000}),
-        ),
-        (
-            "compare_revisions",
-            json!({"repo": REPO, "base": before, "head": tip, "k": 10_000}),
-        ),
-        (
-            "search_code",
-            json!({"query": "type:commit", "syntax": "zoekt", "k": 200}),
-        ),
-    ] {
+/// web UI's). One test for each call.
+mod a_page_cut_to_its_text_keeps_the_limits {
+    use super::*;
+
+    macro_rules! calls {
+        ($($name:ident: $tool:literal, $args:expr;)*) => {
+            $(#[test] fn $name() { check($tool, $args); })*
+        };
+    }
+    // `$args` takes the last commit and the one before it.
+    calls! {
+        list_commits: "list_commits", |_, _| json!({"repo": REPO, "k": 200});
+        file_history: "file_history", |_, _| json!({"repo": REPO, "path": "f", "k": 200});
+        blame: "blame", |_, _| json!({"repo": REPO, "path": "f"});
+        line_history: "line_history", |_, _| json!({
+            "repo": REPO, "path": "f", "start_line": 1, "end_line": WIDE, "k": 200
+        });
+        read_commit_with_patches: "read_commit", |tip, _| json!({
+            "repo": REPO, "commit": tip, "patch": true, "k": 10_000
+        });
+        read_commit: "read_commit", |tip, _| json!({"repo": REPO, "commit": tip, "k": 10_000});
+        compare_revisions_with_patches: "compare_revisions", |tip, before| json!({
+            "repo": REPO, "base": before, "head": tip, "patch": true, "k": 10_000
+        });
+        compare_revisions: "compare_revisions", |tip, before| json!({
+            "repo": REPO, "base": before, "head": tip, "k": 10_000
+        });
+        search_code: "search_code", |_, _| json!({
+            "query": "type:commit", "syntax": "zoekt", "k": 200
+        });
+    }
+
+    fn check(tool: &str, args: fn(&str, &str) -> Value) {
+        /// Over the page that is not cut.
+        const MORE: usize = 8 << 20;
+        let (d, ids) = cached::with_ids("wide", |d| {
+            let g = Repo::new_at(d.join("r.git"));
+            let tip = wide_history(&g, WIDE);
+            let before = g.piped(&["rev-parse", &format!("{tip}^")], b"");
+            vec![tip, before]
+        });
+        let g = Repo::open(d.join("r.git"));
+        let (tip, before) = (&ids[0], &ids[1]);
+        let args = args(tip, before);
+        let core = g.core(tip);
+        let limit = Budgets::default().response_bytes + ENVELOPE_BYTES;
+        let bob = Principal::user("bob");
+        let mut over = Vec::new();
         let ui = || tools::call_as(&core, &bob, tool, &args, CancelToken::new(), true);
         ui().unwrap_or_else(|e| panic!("{tool}: {}", e.to_json()));
         // The second call finds the caches the first one filled.
@@ -184,8 +195,8 @@ fn a_page_cut_to_its_text_keeps_the_limits() {
                 over.push(format!("{tool} {format}: {size} bytes, {most} / {whole}"));
             }
         }
+        assert!(over.is_empty(), "{}", over.join("\n"));
     }
-    assert!(over.is_empty(), "{}", over.join("\n"));
 }
 
 /// A server whose caller sees every repository of `m`, with this history
@@ -304,6 +315,48 @@ fn left_out(pages: &[ToolOutput], format: &str, reason: &str, hint: &str) -> u64
     all
 }
 
+/// [`Repo::commits`] and [`Repo::blobs`] write what [`Repo::commit`] and
+/// [`Repo::blob`] write one by one: the same files in the repository, byte
+/// for byte, and no other.
+#[test]
+fn commits_of_one_stream_are_those_written_one_by_one() {
+    fn files(dir: &Path, out: &mut Vec<(std::path::PathBuf, Vec<u8>)>, root: &Path) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                files(&p, out, root);
+            } else {
+                let name = p.strip_prefix(root).unwrap().to_owned();
+                out.push((name, std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    let (one, each) = (Repo::new(), Repo::new());
+    let texts = ["x\n".to_owned(), String::new(), "a\r\nb".to_owned()];
+    assert_eq!(one.blobs(&texts), texts.each_ref().map(|t| each.blob(t)));
+    let all: Vec<_> = (0..130)
+        .map(|i| (format!("c{i:03}. {}\n", "s".repeat(i)), 10 * i))
+        .collect();
+    let tip = one.commits(&one.file("f", "x\n"), PLAIN, &all);
+    let tree = each.file("f", "x\n");
+    let mut at: Vec<String> = Vec::new();
+    for (message, n) in &all {
+        at = vec![each.commit(&tree, &at, PLAIN, message, *n)];
+    }
+    assert_eq!(tip, at[0]);
+    let [a, b] = [&one, &each].map(|g| {
+        let mut out = Vec::new();
+        files(&g.git_dir, &mut out, &g.git_dir);
+        out.sort();
+        out
+    });
+    let names = |v: &[(std::path::PathBuf, Vec<u8>)]| -> Vec<_> {
+        v.iter().map(|(n, _)| n.clone()).collect()
+    };
+    assert_eq!(names(&a), names(&b));
+    assert_eq!(a, b);
+}
+
 /// Many repositories over one mirror, each with commits that cannot be
 /// read between those that can: a page keeps room for the entries that say
 /// so, which it learns of while it fills.
@@ -404,13 +457,11 @@ fn a_commit_search_keeps_room_for_repositories_that_stop() {
     let cores = |subject: usize| {
         let g = Repo::new();
         let tree = g.file("f", "x\n");
-        let mut at: Vec<String> = Vec::new();
-        for i in 0..OLDER + BATCH {
-            let text = format!("c{i:03}. {}\n", "s".repeat(subject));
-            at = vec![g.commit(&tree, &at, PLAIN, &text, 10 * i)];
-        }
-        let mut m = g.manifest(&at[0]);
-        m.repos = copies(&g, &at[0], "new", 1, "");
+        let text = |i: usize| format!("c{i:03}. {}\n", "s".repeat(subject));
+        let all: Vec<_> = (0..OLDER + BATCH).map(|i| (text(i), 10 * i)).collect();
+        let tip = g.commits(&tree, PLAIN, &all);
+        let mut m = g.manifest(&tip);
+        m.repos = copies(&g, &tip, "new", 1, "");
         m.repos.extend(copies(&old, &old_tip, "old", STOPPED, ""));
         let idx = g.dir.path().join("many");
         let works = searching(&m, &idx, HistoryConfig::default());

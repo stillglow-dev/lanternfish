@@ -83,24 +83,28 @@ fn graph(repo: &Repo, tip: &str) -> DepsDb {
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let g = Repo::new();
-        let commit = |version: &str, parents: &[String], n: usize| {
-            let small = g.blob(&format!("class Needle {{ int {version}; }}\n"));
-            let pad = "z".repeat(200);
-            let many: String = (0..2_000)
-                .map(|i| format!("Needle {version} {i} {pad}\n"))
-                .collect();
-            let many = g.blob(&many);
-            let files = [
-                (long_name(), small.clone()),
-                ("f".to_owned(), small.clone()),
-                ("g".to_owned(), small),
-                ("lines".to_owned(), many),
-            ];
-            g.commit(&g.tree(&files), parents, PLAIN, "c\n", n)
-        };
-        let base = commit("one", &[], 1);
-        let tip = commit("two", std::slice::from_ref(&base), 2);
+        let (d, mut tip) = web::cached::with_ids("repo", |d| {
+            let g = Repo::new_at(d.join("r.git"));
+            let commit = |version: &str, parents: &[String], n: usize| {
+                let small = g.blob(&format!("class Needle {{ int {version}; }}\n"));
+                let pad = "z".repeat(200);
+                let many: String = (0..2_000)
+                    .map(|i| format!("Needle {version} {i} {pad}\n"))
+                    .collect();
+                let many = g.blob(&many);
+                let files = [
+                    (long_name(), small.clone()),
+                    ("f".to_owned(), small.clone()),
+                    ("g".to_owned(), small),
+                    ("lines".to_owned(), many),
+                ];
+                g.commit(&g.tree(&files), parents, PLAIN, "c\n", n)
+            };
+            let base = commit("one", &[], 1);
+            vec![commit("two", std::slice::from_ref(&base), 2)]
+        });
+        let tip = tip.remove(0);
+        let g = Repo::open(d.join("r.git"));
         let set = Toolset::default().with_history(true).unwrap();
         let default = g.core_with(&tip, set.with_nav(true).unwrap());
         let full = g.core_with(

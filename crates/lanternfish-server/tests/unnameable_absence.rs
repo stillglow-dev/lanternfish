@@ -14,8 +14,8 @@
 //! daemon builds it from its store (and fills `unnameable_refs` only for
 //! a reader of the whole repo).
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 #[path = "support/corpus.rs"]
 mod corpus;
@@ -23,7 +23,6 @@ mod corpus;
 use std::sync::{Arc, OnceLock};
 
 use corpus::{RepoSpec, build_graph, make_corpus};
-use lanternfish_core::Engine;
 use lanternfish_index::SpikeEngine;
 use lanternfish_index::nav::NavBuild;
 use lanternfish_server::admission::CancelToken;
@@ -97,33 +96,24 @@ impl Visibility for Unnameable {
 }
 
 struct Fx {
-    _dir: tempfile::TempDir,
     snap: Arc<dyn IndexSnapshot>,
     graph: std::path::PathBuf,
 }
 
 fn build(with_hidden: bool) -> Fx {
-    let dir = fixture_dirs::static_tempdir();
-    let m = make_corpus(
-        &dir.path().join("mirrors"),
-        "unnameable",
-        specs(with_hidden),
-    );
-    let idx = dir.path().join("idx");
-    std::fs::create_dir_all(&idx).unwrap();
+    let name = if with_hidden { "hidden" } else { "absent" };
+    let m = cached::manifest(name, |d| make_corpus(d, "unnameable", specs(with_hidden)));
     let nb = NavBuild::in_process();
     let scheme = nb.scheme();
-    SpikeEngine::legacy_d2()
-        .with_nav(nb)
-        .index(&m, &idx)
-        .unwrap();
+    let idx = cached::index_with(&m, "idx-nav", || SpikeEngine::legacy_d2().with_nav(nb));
     let snap = SpikeSnapshot::open(&m, &idx, 1)
         .unwrap()
         .with_nav(scheme)
         .unwrap();
-    let graph = build_graph(&m, &dir.path().join("deps.db"));
+    let graph = cached::graph(&m, |p| {
+        build_graph(&m, p);
+    });
     Fx {
-        _dir: dir,
         snap: Arc::new(snap),
         graph,
     }

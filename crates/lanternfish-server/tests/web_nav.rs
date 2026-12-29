@@ -13,7 +13,7 @@ mod web;
 use std::sync::{Arc, OnceLock};
 
 use corpus::{RepoSpec, make_corpus};
-use lanternfish_core::{Engine, Manifest};
+use lanternfish_core::Manifest;
 use lanternfish_index::SpikeEngine;
 use lanternfish_index::nav::NavBuild;
 use lanternfish_server::admission::{Budgets, CancelToken};
@@ -84,7 +84,6 @@ fn specs() -> Vec<RepoSpec> {
 }
 
 struct Fx {
-    _dir: tempfile::TempDir,
     m: Manifest,
     nav: Arc<dyn IndexSnapshot>,
     plain: Arc<dyn IndexSnapshot>,
@@ -93,17 +92,15 @@ struct Fx {
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = crate::web::dirs::static_tempdir();
-        let m = make_corpus(&dir.path().join("mirrors"), "webnav", specs());
+        let m = crate::web::cached::manifest("mirrors", |d| make_corpus(d, "webnav", specs()));
         let open = |name: &str, with: bool| -> Arc<dyn IndexSnapshot> {
-            let d = dir.path().join(name);
-            std::fs::create_dir_all(&d).unwrap();
-            let mut e = if with {
-                SpikeEngine::legacy_d2().with_nav(NavBuild::in_process())
-            } else {
-                SpikeEngine::legacy_d2()
-            };
-            e.index(&m, &d).unwrap();
+            let d = crate::web::cached::index_with(&m, name, || {
+                if with {
+                    SpikeEngine::legacy_d2().with_nav(NavBuild::in_process())
+                } else {
+                    SpikeEngine::legacy_d2()
+                }
+            });
             Arc::new(
                 SpikeSnapshot::open(&m, &d, 1)
                     .unwrap()
@@ -113,12 +110,7 @@ fn fx() -> &'static Fx {
         };
         let nav = open("nav", true);
         let plain = open("plain", false);
-        Fx {
-            _dir: dir,
-            m,
-            nav,
-            plain,
-        }
+        Fx { m, nav, plain }
     })
 }
 

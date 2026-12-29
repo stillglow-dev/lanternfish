@@ -25,8 +25,7 @@ mod web;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
-use lanternfish_core::{Engine, Manifest, fixtures};
-use lanternfish_index::SpikeEngine;
+use lanternfish_core::Manifest;
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
@@ -41,7 +40,6 @@ use lanternfish_server::zoekt_api::PartialMode;
 use serde_json::{Value, json};
 
 struct Fixture {
-    _dir: tempfile::TempDir,
     _manifest: Manifest,
     snap: Arc<dyn IndexSnapshot>,
 }
@@ -49,17 +47,10 @@ struct Fixture {
 fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = crate::web::dirs::static_tempdir();
-        let m = fixtures::build(&dir.path().join("fixtures")).unwrap();
-        let idx = dir.path().join("idx");
-        std::fs::create_dir_all(&idx).unwrap();
-        SpikeEngine::legacy_d2().index(&m, &idx).unwrap();
+        let m = web::cached::fixtures();
+        let idx = web::cached::index(&m);
         let snap: Arc<dyn IndexSnapshot> = Arc::new(SpikeSnapshot::open(&m, &idx, 1).unwrap());
-        Fixture {
-            _dir: dir,
-            _manifest: m,
-            snap,
-        }
+        Fixture { _manifest: m, snap }
     })
 }
 

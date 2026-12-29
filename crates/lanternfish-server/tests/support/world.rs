@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use lanternfish_core::{HashAlgo, Manifest, RefEntry, RepoEntry};
 use rand::Rng;
@@ -48,7 +48,7 @@ fn refs_of(dir: &Path, trees: &[(&str, Tree)]) -> Vec<RefEntry> {
         }
         s.push(b'\n');
     }
-    let mut import = Command::new("git")
+    let mut import = crate::corpus::fixed_git::git()
         .current_dir(dir)
         .args(["fast-import", "--quiet"])
         .stdin(Stdio::piped())

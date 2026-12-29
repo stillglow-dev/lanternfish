@@ -20,16 +20,17 @@
 //! - **Shortfalls.** A budget cut and a path-only build file each give
 //!   `complete: false` with `skipped[]`, never a shorter list.
 
+#[path = "support/cached.rs"]
+mod cached;
+use cached::dirs as fixture_dir;
 #[path = "support/corpus.rs"]
 mod corpus;
-#[path = "support/fixture_dir.rs"]
-mod fixture_dir;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use corpus::{RepoSpec, build_graph, build_index, make_corpus, restrict};
+use corpus::{RepoSpec, build_graph, make_corpus, restrict};
 use lanternfish_core::{Engine, Manifest, Query, QueryClass, SearchOpts};
 use lanternfish_oracle::RgOracle;
 use lanternfish_server::admission::{Budgets, CancelToken};
@@ -314,8 +315,10 @@ fn side(m: &Manifest, dir: &Path) -> Side {
     std::fs::create_dir_all(dir).unwrap();
     Side {
         manifest: m.clone(),
-        snap: build_index(m, &dir.join("idx")),
-        graph: build_graph(m, &dir.join("deps.db")),
+        snap: cached::open(m),
+        graph: cached::graph(m, |p| {
+            build_graph(m, p);
+        }),
         rg_dir: dir.join("rg"),
         rg: OnceLock::new(),
     }
@@ -325,7 +328,7 @@ fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
         let dir = fixture_dir::fixture_dir();
-        let m = make_corpus(&dir.join("mirrors"), "union", specs());
+        let m = cached::manifest("mirrors", |d| make_corpus(d, "union", specs()));
         Fx {
             full: side(&m, &dir.join("full")),
             dir,

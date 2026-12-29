@@ -21,24 +21,21 @@
 //! hidden refs carry appears in an A answer unless the request had it.
 //! Positive checks pin the values both sides should give.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dir;
+#[path = "support/cached.rs"]
+mod cached;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
-use fixture_dir::fixture_dir;
-use lanternfish_core::{Engine, HashAlgo, Manifest, RefEntry, RepoEntry};
+use lanternfish_core::{HashAlgo, Manifest, RefEntry, RepoEntry};
 use lanternfish_deps::{EcosystemParser, ExtractCache, Limits};
-use lanternfish_index::SpikeEngine;
 use lanternfish_server::admission::CancelToken;
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
 use lanternfish_server::deps::DepsDb;
 use lanternfish_server::principal::Principal;
-use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
+use lanternfish_server::snapshot::{IndexSnapshot, StaticSource};
 use lanternfish_server::tools;
 use lanternfish_server::toolset::{Arm, Toolset};
 use lanternfish_server::visibility::{AllVisible, RefSetVisibility, Visibility};
@@ -1125,7 +1122,7 @@ const CAROL_TAINT: &[&str] = &[
 ];
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = cached::fixed_git::git()
         .current_dir(dir)
         .args([
             "-c",
@@ -1148,8 +1145,6 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_EMAIL", "t@example.test")
         .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
         .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("HOME", dir)
         .output()
         .unwrap();
     assert!(
@@ -1170,7 +1165,7 @@ fn make_corpus(root: &Path) -> Manifest {
         git(&work, &["init", "-q"]);
         for (branch, files) in *branches {
             git(&work, &["checkout", "-q", "--orphan", branch]);
-            let _ = Command::new("git")
+            let _ = cached::fixed_git::git()
                 .current_dir(&work)
                 .args(["rm", "-rq", "--cached", "."])
                 .output();
@@ -1272,10 +1267,8 @@ fn restrict(m: &Manifest, keep: fn(&str, &str) -> bool) -> Manifest {
     r
 }
 
-fn build_index(m: &Manifest, dir: &Path) -> Arc<dyn IndexSnapshot> {
-    std::fs::create_dir_all(dir).unwrap();
-    SpikeEngine::legacy_d2().index(m, dir).unwrap();
-    Arc::new(SpikeSnapshot::open(m, dir, 1).unwrap())
+fn build_index(m: &Manifest) -> Arc<dyn IndexSnapshot> {
+    cached::open(m)
 }
 
 /// A graph with build facts and submodule pins over every pinned ref of
@@ -1308,47 +1301,43 @@ struct Side {
 /// oracle tests read a restricted side, each its own. A side is never
 /// written after it is built.
 struct Fixture {
-    dir: PathBuf,
     m: Manifest,
     full: OnceLock<Side>,
     bob: OnceLock<Side>,
     carol: OnceLock<Side>,
 }
 
-impl Fixture {
-    fn side(&self, m: &Manifest, name: &str) -> Side {
-        Side {
-            snap: build_index(m, &self.dir.join(format!("idx-{name}"))),
-            graph: build_graph(m, &self.dir.join(format!("{name}.db"))),
-        }
+fn side(m: &Manifest) -> Side {
+    Side {
+        snap: build_index(m),
+        graph: cached::graph(m, |p| {
+            build_graph(m, p);
+        }),
     }
+}
 
+impl Fixture {
     fn full(&self) -> &Side {
-        self.full.get_or_init(|| self.side(&self.m, "full"))
+        self.full.get_or_init(|| side(&self.m))
     }
 
     fn bob(&self) -> &Side {
-        self.bob
-            .get_or_init(|| self.side(&restrict(&self.m, bob_sees), "bob"))
+        self.bob.get_or_init(|| side(&restrict(&self.m, bob_sees)))
     }
 
     fn carol(&self) -> &Side {
         self.carol
-            .get_or_init(|| self.side(&restrict(&self.m, carol_sees), "carol"))
+            .get_or_init(|| side(&restrict(&self.m, carol_sees)))
     }
 }
 
 fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
-    F.get_or_init(|| {
-        let dir = fixture_dir();
-        Fixture {
-            m: make_corpus(&dir.join("mirrors")),
-            dir,
-            full: OnceLock::new(),
-            bob: OnceLock::new(),
-            carol: OnceLock::new(),
-        }
+    F.get_or_init(|| Fixture {
+        m: cached::manifest("mirrors", make_corpus),
+        full: OnceLock::new(),
+        bob: OnceLock::new(),
+        carol: OnceLock::new(),
     })
 }
 

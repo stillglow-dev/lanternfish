@@ -16,8 +16,8 @@
 //!   before; the web UI's calls page on every arm.
 //! - **Outline** pages the same way.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 #[path = "support/corpus.rs"]
 mod corpus;
@@ -94,7 +94,6 @@ fn specs() -> Vec<RepoSpec> {
 }
 
 struct Fx {
-    _dir: tempfile::TempDir,
     _m: Manifest,
     snap: Arc<dyn IndexSnapshot>,
 }
@@ -102,23 +101,16 @@ struct Fx {
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m = make_corpus(&dir.path().join("mirrors"), "navcur", specs());
+        let m = cached::manifest("mirrors", |d| make_corpus(d, "navcur", specs()));
         let nb = NavBuild::in_process();
         let scheme = nb.scheme();
-        let idx = dir.path().join("idx");
-        std::fs::create_dir_all(&idx).unwrap();
-        SpikeEngine::legacy_d2()
-            .with_nav(nb)
-            .index(&m, &idx)
-            .unwrap();
+        let idx = cached::index_with(&m, "idx-nav", || SpikeEngine::legacy_d2().with_nav(nb));
         let snap = SpikeSnapshot::open(&m, &idx, 1)
             .unwrap()
             .with_nav(scheme)
             .unwrap();
         assert!(snap.nav_available());
         Fx {
-            _dir: dir,
             _m: m,
             snap: Arc::new(snap),
         }

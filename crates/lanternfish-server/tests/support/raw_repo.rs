@@ -38,13 +38,28 @@ impl Repo {
     pub fn new() -> Self {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let git_dir = dir.path().join("r.git");
+        Repo { dir, git_dir }.init()
+    }
+
+    /// An empty repository at `git_dir`, for a fixture that is kept.
+    pub fn new_at(git_dir: std::path::PathBuf) -> Self {
+        Self::open(git_dir).init()
+    }
+
+    /// The repository at `git_dir`, only read. `dir` is this process's own.
+    pub fn open(git_dir: std::path::PathBuf) -> Self {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        Repo { dir, git_dir }
+    }
+
+    fn init(self) -> Self {
         let init = hardened_git()
             .args(["init", "--bare", "-q"])
-            .arg(&git_dir)
+            .arg(&self.git_dir)
             .status()
             .unwrap();
         assert!(init.success());
-        Repo { dir, git_dir }
+        self
     }
 
     pub fn piped(&self, args: &[&str], input: &[u8]) -> String {
@@ -64,6 +79,22 @@ impl Repo {
 
     pub fn blob(&self, content: &str) -> String {
         self.piped(&["hash-object", "-w", "--stdin"], content.as_bytes())
+    }
+
+    /// [`Repo::blob`] of each, by one git process.
+    pub fn blobs(&self, contents: &[String]) -> Vec<String> {
+        let files = tempfile::tempdir_in(self.dir.path()).unwrap();
+        let mut paths = String::new();
+        for (i, content) in contents.iter().enumerate() {
+            let p = files.path().join(i.to_string());
+            std::fs::write(&p, content).unwrap();
+            paths.push_str(&format!("{}\n", p.display()));
+        }
+        let args = ["hash-object", "-w", "--no-filters", "--stdin-paths"];
+        let ids = self.piped(&args, paths.as_bytes());
+        let ids: Vec<String> = ids.lines().map(str::to_owned).collect();
+        assert_eq!(ids.len(), contents.len());
+        ids
     }
 
     /// A tree of `(name, blob id)`.
@@ -104,6 +135,31 @@ impl Repo {
             &["hash-object", "-t", "commit", "-w", "--stdin"],
             o.as_bytes(),
         )
+    }
+
+    /// What [`Repo::commit`] gives for each `(message, n)`, every commit the
+    /// parent of the next: the same objects, stored the same way (loose,
+    /// behind no ref), but written by one git process and not one for each.
+    /// The id of the last.
+    pub fn commits(&self, tree: &str, who: (&str, &str), all: &[(String, usize)]) -> String {
+        let mut s = String::new();
+        for (message, n) in all {
+            let t = 1_700_000_000 + n;
+            let (name, email) = who;
+            s.push_str("commit refs/chain\nmark :1\n");
+            for role in ["author", "committer"] {
+                s.push_str(&format!("{role} {name} <{email}> {t} +0000\n"));
+            }
+            s.push_str(&format!("data {}\n{message}\n", message.len()));
+            s.push_str(&format!("M 040000 {tree} \n\n"));
+        }
+        // The id of the last commit; and no ref is left behind.
+        s.push_str("get-mark :1\nreset refs/chain\nfrom ");
+        s.push_str(&"0".repeat(40));
+        s.push_str("\n\ndone\n");
+        let limit = "fastimport.unpackLimit=1000000";
+        let args = ["-c", limit, "fast-import", "--quiet", "--done"];
+        self.piped(&args, s.as_bytes())
     }
 
     /// The repository with `main` at `tip`.

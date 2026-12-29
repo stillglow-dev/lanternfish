@@ -122,6 +122,17 @@ else
   echo "FAIL one of these ran a gate, or deleted the build cache"
   FAILS=$((FAILS + 1))
 fi
+# The server tests' cached fixtures are read-only directories.
+mkdir -p "$LF_GATE_DIR/target/tmp/cached/ro/sub"
+: >"$LF_GATE_DIR/target/tmp/cached/ro/sub/f"
+chmod -R a-w "$LF_GATE_DIR/target/tmp/cached/ro"
+out="$(bash "$GATE" --clean 2>&1)"
+check "--clean deletes the build cache" 0 $? "$out" "^gate: build cache deleted"
+if [ -e "$LF_GATE_DIR/target" ]; then
+  echo "FAIL ... read-only directories stay"
+  FAILS=$((FAILS + 1))
+  chmod -R u+w "$LF_GATE_DIR/target"
+fi
 
 # The runs below get past the check and then fail, quickly, because the
 # throwaway repository has no workspace to build. Only "not stale" is tested.
@@ -849,6 +860,9 @@ TOML
   mkdir -p "$LF_GATE_DIR/target/tmp/.tmpLEFT/idx" "$LF_GATE_DIR/target/keep"
   echo x >"$LF_GATE_DIR/target/tmp/.tmpLEFT/idx/f"
   echo x >"$LF_GATE_DIR/target/tmp/plain"
+  mkdir -p "$LF_GATE_DIR/target/tmp/cached/ro/sub"
+  echo x >"$LF_GATE_DIR/target/tmp/cached/ro/sub/f"
+  chmod -R a-w "$LF_GATE_DIR/target/tmp/cached/ro"
   echo x >"$LF_GATE_DIR/target/keep/f"
   echo x >"$LF_GATE_DIR/beside"
   run --stale-ok second
@@ -1004,6 +1018,25 @@ if [ -f "$TMP/odd/home/target/tmp/victim" ]; then echo "ok   the home directory 
   echo "FAIL the clean-up emptied target/tmp under the home directory"
   FAILS=$((FAILS + 1))
 fi
+# Read-only directories, as the server tests' cached fixtures are, are
+# removed; what a link in one leads to is left as it is.
+mkdir -p "$TMP/odd/ro/target/tmp/cached/a/b" "$TMP/odd/kept/sub"
+echo x >"$TMP/odd/ro/target/tmp/cached/a/b/f"
+echo x >"$TMP/odd/kept/sub/f"
+ln -s "$TMP/odd/kept" "$TMP/odd/ro/target/tmp/cached/a/link"
+chmod -R a-w "$TMP/odd/ro/target/tmp/cached/a" "$TMP/odd/kept"
+try_clean "$TMP/odd/ro" 1
+if [ -z "$(ls -A "$TMP/odd/ro/target/tmp")" ]; then echo "ok   read-only directories are removed"; else
+  echo "FAIL the clean-up left read-only directories"
+  FAILS=$((FAILS + 1))
+fi
+if [ -f "$TMP/odd/kept/sub/f" ] && [ -z "$(find "$TMP/odd/kept" -perm -u+w)" ]; then
+  echo "ok   and what a link in one leads to is left as it is"
+else
+  echo "FAIL the clean-up followed a link"
+  FAILS=$((FAILS + 1))
+fi
+chmod -R u+w "$TMP/odd"
 out="$(try_clean / 1 2>&1)"
 has "the root as gate directory is refused, and says so" "$out" "not cleaned"
 # target is a link to somewhere else.
@@ -1234,9 +1267,13 @@ for t in server/tests/fuzz_qs server/tests/fuzz_canon server/tests/fuzz_oracle \
     FAILS=$((FAILS + 1))
   fi
 done
-for b in $(sed -n 's/binary(=\([a-z0-9_]*\))/\n\1\n/gp' "$ROOT/.config/nextest.toml" | grep -E '^[a-z0-9_]+$'); do
-  if [ -f "$ROOT/crates/lanternfish-daemon/tests/$b.rs" ]; then echo "ok   serial program $b exists"; else
-    echo "FAIL .config/nextest.toml names $b, which is not a daemon test program"
+# A program belongs to the package that its filter names before it.
+pkg="(no package)"
+for b in $(grep -oE '(package|binary)\(=[a-z0-9_-]+\)' "$ROOT/.config/nextest.toml" | tr -d '()'); do
+  case "$b" in package=*) pkg="${b#package=}"; continue ;; esac
+  b="${b#binary=}"
+  if [ -f "$ROOT/crates/$pkg/tests/$b.rs" ]; then echo "ok   test program $b of $pkg exists"; else
+    echo "FAIL .config/nextest.toml names $b, which is not a test program of $pkg"
     FAILS=$((FAILS + 1))
   fi
 done

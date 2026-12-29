@@ -8,8 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 
-use lanternfish_core::{Engine, Manifest, fixtures};
-use lanternfish_index::SpikeEngine;
+use lanternfish_core::{Manifest, fixtures};
 use lanternfish_server::admission::{CancelToken, Class};
 use lanternfish_server::alt::{AltBackend, BackendPlan, CatalogOnly, SearchBackend};
 use lanternfish_server::clock::{Clock, ManualClock};
@@ -24,6 +23,8 @@ use serde_json::{Value, json};
 
 pub struct Fx {
     pub root: PathBuf,
+    /// The index under `snap`.
+    pub idx: PathBuf,
     pub manifest: Manifest,
     pub snap: Arc<dyn IndexSnapshot>,
 }
@@ -33,13 +34,12 @@ pub fn fixture() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
         let root = crate::fixture_dir();
-        let m = fixtures::build(&root.join("fixtures")).unwrap();
-        let idx = root.join("idx");
-        std::fs::create_dir_all(&idx).unwrap();
-        SpikeEngine::legacy_d2().index(&m, &idx).unwrap();
+        let m = crate::cached::fixtures();
+        let idx = crate::cached::index(&m);
         let snap: Arc<dyn IndexSnapshot> = Arc::new(SpikeSnapshot::open(&m, &idx, 1).unwrap());
         Fx {
             root,
+            idx,
             manifest: m,
             snap,
         }

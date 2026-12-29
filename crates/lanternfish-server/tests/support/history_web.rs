@@ -11,10 +11,9 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use lanternfish_core::fixtures::history::{self as hfx, Hidden, HistoryFixture};
+use lanternfish_core::fixtures::history::{Hidden, HistoryFixture};
 use lanternfish_core::git::hardened_git;
-use lanternfish_core::{Engine, HashAlgo, Manifest, RefEntry, RepoEntry};
-use lanternfish_index::SpikeEngine;
+use lanternfish_core::{HashAlgo, Manifest, RefEntry, RepoEntry};
 use lanternfish_server::admission::Budgets;
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
@@ -27,7 +26,6 @@ pub const REPO: &str = "fixtures/history";
 pub const REPO_Q: &str = "fixtures%2Fhistory";
 
 pub struct Built {
-    _dir: tempfile::TempDir,
     pub fx: HistoryFixture,
     pub snap: Arc<dyn IndexSnapshot>,
 }
@@ -88,18 +86,11 @@ fn manifest(fx: &HistoryFixture, serve_tags: bool) -> Manifest {
 }
 
 fn build_with(v: Hidden, serve_tags: bool) -> Built {
-    let dir = crate::web::dirs::static_tempdir();
-    let fx = hfx::build(&dir.path().join("repo"), HashAlgo::Sha1, v).unwrap();
+    let fx = crate::web::cached::history(v);
     let m = manifest(&fx, serve_tags);
-    let idx = dir.path().join("index");
-    std::fs::create_dir_all(&idx).unwrap();
-    SpikeEngine::legacy_d2().index(&m, &idx).unwrap();
+    let idx = crate::web::cached::index(&m);
     let snap: Arc<dyn IndexSnapshot> = Arc::new(SpikeSnapshot::open(&m, &idx, 1).unwrap());
-    Built {
-        _dir: dir,
-        fx,
-        snap,
-    }
+    Built { fx, snap }
 }
 
 /// One build per (variant, tags served), shared by the tests that read.

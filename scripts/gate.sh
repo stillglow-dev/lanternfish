@@ -372,7 +372,12 @@ case "${1:-}" in
       echo "gate: held by $(holder); not cleaning" >&2
       exit 75
     fi
-    rm -rf "$GATE_DIR/target"
+    # The server tests' cached fixtures are read-only: as in clean_tmp.
+    [ ! -d "$GATE_DIR/target" ] || find "$GATE_DIR/target" -type d ! -perm -u+w -exec chmod u+w {} + 2>/dev/null
+    if ! rm -rf "$GATE_DIR/target"; then
+      echo "gate: the build cache could not be deleted whole: $GATE_DIR/target" >&2
+      exit 1
+    fi
     echo "gate: build cache deleted; $(free_gb) GB free"
     exit 0
     ;;
@@ -938,6 +943,9 @@ clean_tmp() {
       echo "gate: temp directory not cleaned: $t does not resolve to itself" >&2
       exit 0
     }
+    # The cached fixtures' directories are read-only: rm needs them writable.
+    # Links are not followed.
+    find . -mindepth 1 -type d ! -perm -u+w -exec chmod u+w {} + 2>/dev/null
     find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
   )
   return 0

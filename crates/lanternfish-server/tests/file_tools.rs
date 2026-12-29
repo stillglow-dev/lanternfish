@@ -12,16 +12,15 @@
 //!   index of only their visible refs, across every tool, with tokens
 //!   normalized to first-appearance order.
 
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/corpus.rs"]
 mod corpus;
-#[path = "support/fixture_dir.rs"]
-mod dirs;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use lanternfish_core::fixtures;
 use lanternfish_core::git::{GitRepo, git_cmd};
 use lanternfish_core::{Engine, Manifest};
 use lanternfish_index::SpikeEngine;
@@ -42,7 +41,6 @@ struct Built {
 }
 
 struct Fixture {
-    root: PathBuf,
     full: Built,
     bob: OnceLock<Built>,
     carol: OnceLock<Built>,
@@ -50,21 +48,13 @@ struct Fixture {
 
 impl Fixture {
     fn bob(&self) -> &Built {
-        self.bob.get_or_init(|| {
-            build(
-                &restrict(&self.full.manifest, bob_sees),
-                &self.root.join("bob"),
-            )
-        })
+        self.bob
+            .get_or_init(|| build(&restrict(&self.full.manifest, bob_sees)))
     }
 
     fn carol(&self) -> &Built {
-        self.carol.get_or_init(|| {
-            build(
-                &restrict(&self.full.manifest, carol_sees),
-                &self.root.join("carol"),
-            )
-        })
+        self.carol
+            .get_or_init(|| build(&restrict(&self.full.manifest, carol_sees)))
     }
 }
 
@@ -97,27 +87,28 @@ fn restrict(m: &Manifest, keep: fn(&str, &str) -> bool) -> Manifest {
     r
 }
 
-fn build(m: &Manifest, dir: &Path) -> Built {
-    let idx = dir.join("idx");
-    std::fs::create_dir_all(&idx).unwrap();
-    SpikeEngine::legacy_d2().index(m, &idx).unwrap();
+fn build(m: &Manifest) -> Built {
+    let idx = cached::index(m);
     Built {
         manifest: m.clone(),
         snap: Arc::new(SpikeSnapshot::open(m, &idx, 1).unwrap()),
     }
 }
 
+/// The fixtures for one test alone, under `dir`, for a test that writes to
+/// a mirror: the cached ones are shared by every test program.
+fn own(dir: &Path) -> Built {
+    let m = cached::own_fixtures(&dir.join("fixtures"));
+    let snap = corpus::build_index(&m, &dir.join("idx"));
+    Built { manifest: m, snap }
+}
+
 fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
-    F.get_or_init(|| {
-        let root = dirs::fixture_dir();
-        let m = fixtures::build(&root.join("fixtures")).unwrap();
-        Fixture {
-            full: build(&m, &root.join("full")),
-            bob: OnceLock::new(),
-            carol: OnceLock::new(),
-            root,
-        }
+    F.get_or_init(|| Fixture {
+        full: build(&cached::fixtures()),
+        bob: OnceLock::new(),
+        carol: OnceLock::new(),
     })
 }
 
@@ -1136,8 +1127,9 @@ fn contains_names(c: &Core, who: &str, repo: &str, commit: &str) -> Vec<String> 
 /// holds answers with the visible refs that contain it, without an error.
 #[test]
 fn contains_commit_never_peels_and_ignores_hidden_existence() {
-    let f = fixture();
-    let m = &f.full.manifest;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let f = own(dir.path());
+    let m = &f.manifest;
     let alpha = repo_entry(m, "fixtures/alpha");
     let main = tip(m, "fixtures/alpha", "refs/heads/main");
     // A dangling annotated tag object on main's tip: written as a loose
@@ -1165,8 +1157,8 @@ fn contains_commit_never_peels_and_ignores_hidden_existence() {
     assert_ne!(tag, main);
     // git itself would peel it.
     assert!(!git_contains(&alpha.mirror_path, &tag).is_empty());
-    let all = all_visible(&f.full.snap);
-    let bob = ref_sets(&f.full.snap, Budgets::default());
+    let all = all_visible(&f.snap);
+    let bob = ref_sets(&f.snap, Budgets::default());
     let random = "0123456789abcdef0123456789abcdef01234567";
     for (c, who) in [(&all, "alice"), (&bob, "bob")] {
         assert_eq!(
@@ -1498,13 +1490,14 @@ impl lanternfish_server::trees::TreeSource for RecordingTrees {
 /// depends on visible data alone.
 #[test]
 fn contains_commit_probes_the_same_visible_tips_for_any_id() {
-    let f = fixture();
-    let m = &f.full.manifest;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let f = own(dir.path());
+    let m = &f.manifest;
     let alpha = repo_entry(m, "fixtures/alpha");
     let rec = Arc::new(RecordingTrees::default());
     let v = RefSetVisibility::from_rules([("bob", BOB)], clock().now()).unwrap();
     let c = Core::with_config(
-        Arc::new(StaticSource::new(f.full.snap.clone())),
+        Arc::new(StaticSource::new(f.snap.clone())),
         Arc::new(v),
         clock(),
         CoreConfig {
@@ -2345,7 +2338,7 @@ fn check_unknown(a: &Core, r: &Core, who: &str, tool: &str, args: &Value) -> usi
 /// files' blob id.
 fn raw_path_corpus(dir: &Path, paths: &[&[u8]]) -> (Arc<dyn IndexSnapshot>, PathBuf, String) {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let root = dir.join("mirrors");
     let mut m = corpus::make_corpus_bytes(
         &root,
@@ -2359,7 +2352,7 @@ fn raw_path_corpus(dir: &Path, paths: &[&[u8]]) -> (Arc<dyn IndexSnapshot>, Path
     let mirror = root.join("h_raw.git");
     let index = dir.join("raw.index");
     let git = |args: &[&str], stdin: &[u8]| -> String {
-        let mut c = Command::new("git")
+        let mut c = cached::fixed_git::git()
             .current_dir(&mirror)
             .args(args)
             .env("GIT_INDEX_FILE", &index)
@@ -2369,8 +2362,6 @@ fn raw_path_corpus(dir: &Path, paths: &[&[u8]]) -> (Arc<dyn IndexSnapshot>, Path
             .env("GIT_COMMITTER_EMAIL", "t@example.test")
             .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
             .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("HOME", dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

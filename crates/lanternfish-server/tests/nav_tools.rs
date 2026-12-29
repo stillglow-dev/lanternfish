@@ -15,8 +15,8 @@
 //! - **Nav unavailable** (an index built without nav) answers every row at
 //!   the search tier.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 #[path = "support/corpus.rs"]
 mod corpus;
@@ -25,7 +25,6 @@ mod golden;
 #[path = "support/non_utf8.rs"]
 mod non_utf8;
 
-use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use corpus::{RepoSpec, make_corpus};
@@ -88,7 +87,6 @@ fn specs() -> Vec<RepoSpec> {
 }
 
 struct Fx {
-    _dir: tempfile::TempDir,
     manifest: Manifest,
     nav: Arc<dyn IndexSnapshot>,
     plain: Arc<dyn IndexSnapshot>,
@@ -97,24 +95,16 @@ struct Fx {
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m = make_corpus(&dir.path().join("mirrors"), "nav", specs());
+        let m = cached::manifest("mirrors", |d| make_corpus(d, "nav", specs()));
         let nb = NavBuild::in_process();
         let scheme = nb.scheme();
-        let nav_dir = dir.path().join("idx-nav");
-        std::fs::create_dir_all(&nav_dir).unwrap();
-        SpikeEngine::legacy_d2()
-            .with_nav(nb)
-            .index(&m, &nav_dir)
-            .unwrap();
+        let nav_dir = cached::index_with(&m, "idx-nav", || SpikeEngine::legacy_d2().with_nav(nb));
         let nav = SpikeSnapshot::open(&m, &nav_dir, 1)
             .unwrap()
             .with_nav(scheme)
             .unwrap();
         assert!(nav.nav_available(), "the nav build is nav-available");
-        let plain_dir = dir.path().join("idx-plain");
-        std::fs::create_dir_all(&plain_dir).unwrap();
-        SpikeEngine::legacy_d2().index(&m, &plain_dir).unwrap();
+        let plain_dir = cached::index(&m);
         // Served with nav, but built without: unavailable.
         let plain = SpikeSnapshot::open(&m, &plain_dir, 1)
             .unwrap()
@@ -122,7 +112,6 @@ fn fx() -> &'static Fx {
             .unwrap();
         assert!(!plain.nav_available());
         Fx {
-            _dir: dir,
             manifest: m,
             nav: Arc::new(nav),
             plain: Arc::new(plain),
@@ -580,25 +569,18 @@ fn path_only_disclosure_is_search_codes() {
 /// R107: the synthetic fixtures, indexed with nav; `fixtures/edge` holds
 /// `bad-\xff.txt`, a file at a non-UTF-8 path.
 fn fixtures_nav() -> &'static Arc<dyn IndexSnapshot> {
-    static F: OnceLock<(tempfile::TempDir, Arc<dyn IndexSnapshot>)> = OnceLock::new();
-    &F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m = lanternfish_core::fixtures::build(&dir.path().join("fixtures")).unwrap();
+    static F: OnceLock<Arc<dyn IndexSnapshot>> = OnceLock::new();
+    F.get_or_init(|| {
+        let m = cached::fixtures();
         let nb = NavBuild::in_process();
         let scheme = nb.scheme();
-        let idx = dir.path().join("idx");
-        std::fs::create_dir_all(&idx).unwrap();
-        SpikeEngine::legacy_d2()
-            .with_nav(nb)
-            .index(&m, &idx)
-            .unwrap();
+        let idx = cached::index_with(&m, "idx-nav", || SpikeEngine::legacy_d2().with_nav(nb));
         let snap = SpikeSnapshot::open(&m, &idx, 1)
             .unwrap()
             .with_nav(scheme)
             .unwrap();
-        (dir, Arc::new(snap) as Arc<dyn IndexSnapshot>)
+        Arc::new(snap) as Arc<dyn IndexSnapshot>
     })
-    .1
 }
 
 /// R107: a symbol whose only occurrence is in a file at a non-UTF-8 path
@@ -771,7 +753,6 @@ fn an_index_without_nav_answers_at_the_search_tier() {
         p
     };
     assert_eq!(pos(&a), pos(&d), "labels never filter");
-    let _: &Path = fx()._dir.path();
 }
 
 // --------------------------------------------------------------- provenance

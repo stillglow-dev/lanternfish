@@ -13,8 +13,9 @@
 //! - Leases over a swappable source: a private-only publish leaves bob's
 //!   token unchanged and moves his pin; a revocation applies inside a lease.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
+use cached::dirs as fixture_dirs;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -103,7 +104,7 @@ fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
         let dir = fixture_dirs::static_tempdir();
-        let m = fixtures::build(&dir.path().join("fixtures")).unwrap();
+        let m = cached::fixtures();
         assert!(m.repo("fixtures/alpha-fork").is_some());
         assert!(
             m.repo("fixtures/alpha")

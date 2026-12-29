@@ -43,7 +43,11 @@ const BARE: [&str; 5] = ["*", "**", "release-*", "!main", "!*-rc*"];
 fn full_core() -> Core {
     static GRAPH: OnceLock<PathBuf> = OnceLock::new();
     let fx = fixture();
-    let graph = GRAPH.get_or_init(|| corpus::build_graph(&fx.manifest, &fx.root.join("graph.db")));
+    let graph = GRAPH.get_or_init(|| {
+        web::cached::graph(&fx.manifest, |p| {
+            corpus::build_graph(&fx.manifest, p);
+        })
+    });
     Core::with_config(
         Arc::new(StaticSource::new(fx.snap.clone())),
         visibility(),
