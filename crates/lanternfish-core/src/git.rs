@@ -21,6 +21,12 @@ pub mod size;
 
 use child::{ChildLimits, GitChild, GitOutput, LimitKind};
 
+/// The oldest git lanternfish runs, and its tests need (`deploy.md` §4.3;
+/// R88): 2.46, for `git refs migrate` and Bloom filters v2 on top of 2.45's
+/// reftable. One floor on every platform, so every install runs the tested
+/// paths. The daemon's preflight checks it.
+pub const MIN_GIT: (u32, u32) = (2, 46);
+
 /// `(major, minor)` from `git version 2.47.3` or `git version 2.39.5
 /// (Apple Git-154)`.
 pub fn parse_git_version(text: &str) -> Option<(u32, u32)> {

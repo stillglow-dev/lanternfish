@@ -399,12 +399,36 @@ fn system_attributes() -> PathBuf {
     let ask = || {
         let mut git = lanternfish_core::git::hardened_git();
         let out = git.args(["var", "GIT_ATTR_SYSTEM"]).output().unwrap();
-        let said = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "git var GIT_ATTR_SYSTEM: {said}");
+        if !out.status.success() {
+            no_system_attributes(&String::from_utf8_lossy(&out.stderr));
+        }
         let path = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
         OsStr::from_bytes(path).into()
     };
     ASKED.get_or_init(ask).clone()
+}
+
+/// Fail because the product's git does not say where the system's attributes
+/// file is, for which it gave the reason `said`: a git older than the oldest
+/// one supported may not know the variable.
+fn no_system_attributes(said: &str) -> ! {
+    use lanternfish_core::git::{MIN_GIT, git_binary, hardened_git, parse_git_version};
+    let bin = git_binary();
+    let out = hardened_git().arg("--version").output().unwrap();
+    let found = String::from_utf8_lossy(&out.stdout);
+    let found = found.trim();
+    let (major, minor) = MIN_GIT;
+    let old = match parse_git_version(found) {
+        Some(v) if v >= MIN_GIT => String::new(),
+        _ => format!(
+            "the tests need git {major}.{minor} or later (CONTRIBUTING.md); \
+             `LANTERNFISH_GIT` names another one. "
+        ),
+    };
+    panic!(
+        "{old}{} is {found}. `git var GIT_ATTR_SYSTEM` failed: {said}",
+        bin.display()
+    );
 }
 
 /// The program `name` that a `PATH` search finds.
