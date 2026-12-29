@@ -27,6 +27,38 @@
 //! A range that does not land exactly (a line past the end, a character
 //! offset inside a code point or past the line) has no byte range: it is
 //! never moved to a nearby position.
+//!
+//! # A cut file
+//!
+//! An index is a plain run of fields with no count and no end mark. A
+//! file cut inside a field is refused, and so is one that is empty or
+//! does not begin with its metadata. A file cut between two documents is
+//! a well-formed index with fewer of them: this reader alone cannot tell,
+//! and returns the documents that are there.
+//!
+//! # Not decided
+//!
+//! Nothing calls this module or [`crate::scip_store`] yet. Before
+//! anything does, these must be settled:
+//!
+//! - **Whole files.** How a copied index file is known to be whole (a
+//!   size, a hash or a marker written beside it), since a cut between
+//!   documents is not seen here.
+//! - **Stale indexes and the project root.** The index's `project_root`
+//!   is not read. An index made in a subdirectory has paths relative to
+//!   it, so a document can bind to a file of the same name at the
+//!   repository's root. Nor is it known that an index was made from the
+//!   commit it is filed under.
+//! - **Ranges that match other text.** Binding checks that a range lands,
+//!   not that the text there is the symbol's name: an index of other
+//!   bytes can bind when its ranges happen to fit.
+//! - **Conventions of each indexer.** Whether a UTF-8 mark at the start
+//!   counts as a character, and what ends a line besides `\n` and `\r\n`
+//!   (a lone `\r`, U+2028).
+//! - **The storage key.** Never the blob alone: identical bytes in another
+//!   place, or built against other versions, can resolve to other symbols.
+//! - **Memory.** The limits count occurrences and relationships; how much
+//!   memory an index at every limit at once may take is not bounded.
 
 use std::collections::HashSet;
 
@@ -71,6 +103,12 @@ impl Default for ScipLimits {
 /// Why nothing was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScipError {
+    /// No bytes at all: a copy that never came, not an index without
+    /// documents.
+    Empty,
+    /// No metadata message before the first document, or none at all:
+    /// every index begins with one.
+    NoMetadata,
     /// The bytes end inside a field.
     Truncated,
     /// Not the wire format, or a known field with the wrong wire type.
@@ -555,8 +593,12 @@ fn label(b: &[u8]) -> String {
     s[..end].to_string()
 }
 
-/// Read an index.
+/// Read an index: its metadata, then its documents. What it cannot see is
+/// a file cut between two documents (module comment).
 pub fn read(bytes_in: &[u8], limits: &ScipLimits) -> Result<ScipIndex, ScipError> {
+    if bytes_in.is_empty() {
+        return Err(ScipError::Empty);
+    }
     if bytes_in.len() > limits.index_bytes {
         return Err(ScipError::TooLarge("index bytes"));
     }
@@ -564,10 +606,12 @@ pub fn read(bytes_in: &[u8], limits: &ScipLimits) -> Result<ScipIndex, ScipError
     let mut seen: HashSet<String> = HashSet::new();
     let mut total = 0usize;
     let mut docs = 0usize;
+    let mut metadata = false;
     let mut w = Wire::new(bytes_in);
     while let Some((f, val)) = w.field()? {
         match f {
             1 => {
+                metadata = true;
                 let mut m = Wire::new(bytes(val)?);
                 while let Some((mf, mv)) = m.field()? {
                     if mf == 2 {
@@ -583,12 +627,16 @@ pub fn read(bytes_in: &[u8], limits: &ScipLimits) -> Result<ScipIndex, ScipError
                 }
             }
             2 => {
+                let body = bytes(val)?;
+                if !metadata {
+                    return Err(ScipError::NoMetadata);
+                }
                 docs += 1;
                 if docs > limits.documents {
                     return Err(ScipError::TooLarge("documents"));
                 }
                 let before = total;
-                let d = document(bytes(val)?, limits, &mut total)?;
+                let d = document(body, limits, &mut total)?;
                 let path = match &d.path {
                     Some(Ok(p)) => Some(p.clone()),
                     _ => None,
@@ -629,41 +677,61 @@ pub fn read(bytes_in: &[u8], limits: &ScipLimits) -> Result<ScipIndex, ScipError
             _ => {}
         }
     }
+    if !metadata {
+        return Err(ScipError::NoMetadata);
+    }
     Ok(out)
 }
 
-/// The byte offset of `character` on the line `line` of `content`, where
-/// `line` is the line's bytes without its line break.
-fn offset_in(line: &[u8], encoding: PositionEncoding, character: u32) -> Option<usize> {
-    let c = character as usize;
+/// The byte offset of each of `characters`, which ascend, on a line,
+/// given as its bytes without its line break; none where a character does
+/// not land exactly. `out` gets one answer for each, in order. One pass
+/// over the line however many there are.
+fn offsets_in(
+    line: &[u8],
+    encoding: PositionEncoding,
+    characters: impl Iterator<Item = u32>,
+    mut out: impl FnMut(Option<usize>),
+) {
+    let characters = characters.map(|c| c as usize);
     match encoding {
         PositionEncoding::Utf8 => {
-            if c > line.len() {
-                return None;
-            }
-            // Inside a code point of a line that is UTF-8 is no position.
-            match std::str::from_utf8(line) {
-                Ok(s) => s.is_char_boundary(c).then_some(c),
-                Err(_) => Some(c),
+            let text = std::str::from_utf8(line).ok();
+            for c in characters {
+                // Inside a code point of a line that is UTF-8 is no
+                // position.
+                let lands = c <= line.len() && text.is_none_or(|s| s.is_char_boundary(c));
+                out(lands.then_some(c));
             }
         }
-        PositionEncoding::Unspecified => (c <= line.len() && line[..c].is_ascii()).then_some(c),
-        PositionEncoding::Utf16 | PositionEncoding::Utf32 => {
-            let s = std::str::from_utf8(line).ok()?;
-            let mut units = 0usize;
-            for (i, ch) in s.char_indices() {
-                if units == c {
-                    return Some(i);
-                }
-                units += match encoding {
-                    PositionEncoding::Utf16 => ch.len_utf16(),
-                    _ => 1,
-                };
-                if units > c {
-                    return None;
-                }
+        PositionEncoding::Unspecified => {
+            let ascii = line
+                .iter()
+                .position(|b| !b.is_ascii())
+                .unwrap_or(line.len());
+            for c in characters {
+                out((c <= ascii).then_some(c));
             }
-            (units == c).then_some(s.len())
+        }
+        PositionEncoding::Utf16 | PositionEncoding::Utf32 => {
+            let Ok(s) = std::str::from_utf8(line) else {
+                characters.for_each(|_| out(None));
+                return;
+            };
+            // Where the walk is: a byte offset and its units.
+            let mut chars = s.chars();
+            let (mut at, mut units) = (0usize, 0usize);
+            for c in characters {
+                while units < c {
+                    let Some(ch) = chars.next() else { break };
+                    at += ch.len_utf8();
+                    units += match encoding {
+                        PositionEncoding::Utf16 => ch.len_utf16(),
+                        _ => 1,
+                    };
+                }
+                out((units == c).then_some(at));
+            }
         }
     }
 }
@@ -707,11 +775,43 @@ impl<'a> Lines<'a> {
         encoding: PositionEncoding,
         range: ScipRange,
     ) -> Option<std::ops::Range<usize>> {
-        let (s0, sl) = self.line(range.start_line)?;
-        let (e0, el) = self.line(range.end_line)?;
-        let s = s0 + offset_in(sl, encoding, range.start_char)?;
-        let e = e0 + offset_in(el, encoding, range.end_char)?;
-        (s <= e).then_some(s..e)
+        self.ranges(encoding, std::iter::once(range)).pop()?
+    }
+
+    /// [`Lines::range`] of each of `ranges`, in order: one pass over each
+    /// line for all the ends on it.
+    pub fn ranges(
+        &self,
+        encoding: PositionEncoding,
+        ranges: impl Iterator<Item = ScipRange>,
+    ) -> Vec<Option<std::ops::Range<usize>>> {
+        // Each end: its line, its character and its place in `offsets`.
+        let mut ends: Vec<(u32, u32, usize)> = Vec::new();
+        for r in ranges {
+            ends.push((r.start_line, r.start_char, ends.len()));
+            ends.push((r.end_line, r.end_char, ends.len()));
+        }
+        ends.sort_unstable();
+        let mut offsets: Vec<Option<usize>> = vec![None; ends.len()];
+        for of_line in ends.chunk_by(|a, b| a.0 == b.0) {
+            let Some((start, line)) = self.line(of_line[0].0) else {
+                // Past the end of the file: no offset.
+                continue;
+            };
+            let mut slots = of_line.iter().map(|e| e.2);
+            offsets_in(line, encoding, of_line.iter().map(|e| e.1), |at| {
+                if let Some(slot) = slots.next() {
+                    offsets[slot] = at.map(|at| start + at);
+                }
+            });
+        }
+        offsets
+            .chunks_exact(2)
+            .map(|se| match (se[0], se[1]) {
+                (Some(s), Some(e)) if s <= e => Some(s..e),
+                _ => None,
+            })
+            .collect()
     }
 }
 
@@ -760,10 +860,14 @@ pub enum BindError {
     Range(usize),
     /// The content is over 4 GiB.
     TooLarge,
+    /// The result would be refused when read back ([`Bound::validate`]):
+    /// a document read with larger limits than the default ones.
+    NotStorable(&'static str),
 }
 
 /// Bind `doc` to `content`, the bytes of the file at the document's path
-/// in the commit the index was made from.
+/// in the commit the index was made from. What it returns is always read
+/// back from its stored form ([`Bound::decode`]).
 pub fn bind(doc: &ScipDocument, content: &[u8]) -> Result<Bound, BindError> {
     if u32::try_from(content.len()).is_err() {
         return Err(BindError::TooLarge);
@@ -771,12 +875,10 @@ pub fn bind(doc: &ScipDocument, content: &[u8]) -> Result<Bound, BindError> {
     let mut symbols: Vec<&str> = doc.occurrences.iter().map(|o| o.symbol.as_str()).collect();
     symbols.sort_unstable();
     symbols.dedup();
-    let lines = Lines::new(content);
+    let ranges = Lines::new(content).ranges(doc.encoding, doc.occurrences.iter().map(|o| o.range));
     let mut occurrences = Vec::with_capacity(doc.occurrences.len());
-    for (i, o) in doc.occurrences.iter().enumerate() {
-        let r = lines
-            .range(doc.encoding, o.range)
-            .ok_or(BindError::Range(i))?;
+    for (i, (o, r)) in doc.occurrences.iter().zip(ranges).enumerate() {
+        let r = r.ok_or(BindError::Range(i))?;
         let symbol = symbols
             .binary_search(&o.symbol.as_str())
             .expect("every symbol is in the table");
@@ -790,13 +892,39 @@ pub fn bind(doc: &ScipDocument, content: &[u8]) -> Result<Bound, BindError> {
     }
     occurrences.sort_unstable();
     occurrences.dedup();
-    let mut relationships = doc.symbols.clone();
-    relationships.sort_by(|a, b| a.symbol.cmp(&b.symbol));
-    Ok(Bound {
+    let bound = Bound {
         symbols: symbols.into_iter().map(str::to_string).collect(),
         occurrences,
-        relationships,
-    })
+        relationships: one_entry_each(&doc.symbols),
+    };
+    bound
+        .validate(content.len() as u64)
+        .map_err(|e| BindError::NotStorable(e.0))?;
+    Ok(bound)
+}
+
+/// The entries sorted by symbol, each symbol once: a second entry of one
+/// adds its relationships to the first, those that are already there left
+/// out.
+fn one_entry_each(entries: &[ScipSymbol]) -> Vec<ScipSymbol> {
+    let mut sorted: Vec<&ScipSymbol> = entries.iter().collect();
+    // Stable: entries of one symbol stay in the index's order.
+    sorted.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+    sorted
+        .chunk_by(|a, b| a.symbol == b.symbol)
+        .map(|same| {
+            let mut seen = HashSet::new();
+            ScipSymbol {
+                symbol: same[0].symbol.clone(),
+                relationships: same
+                    .iter()
+                    .flat_map(|e| &e.relationships)
+                    .filter(|r| seen.insert(*r))
+                    .cloned()
+                    .collect(),
+            }
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------ stored form

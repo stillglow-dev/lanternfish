@@ -2,7 +2,8 @@
 //! and says, and what it refuses whole.
 
 use lanternfish_nav::scip::{
-    DropReason, PositionEncoding, ScipError, ScipLimits, ScipRange, byte_range, read, role,
+    DropReason, PositionEncoding, ScipError, ScipIndex, ScipLimits, ScipRange, byte_range, read,
+    role,
 };
 
 // ------------------------------------------------------------ wire encoder
@@ -74,6 +75,11 @@ fn metadata() -> Vec<u8> {
 
 fn lim() -> ScipLimits {
     ScipLimits::default()
+}
+
+/// Read an index of these fields after its metadata.
+fn read_docs(fields: &[u8], limits: &ScipLimits) -> Result<ScipIndex, ScipError> {
+    read(&cat(&[metadata(), fields.to_vec()]), limits)
 }
 
 const SYM: &str = "scip-go gomod example.com/lib v1.2.0 codec/NewDecoder().";
@@ -178,11 +184,11 @@ fn a_document_is_read_with_both_range_forms() {
 }
 
 #[test]
-fn an_empty_index_and_unpacked_ranges_are_read() {
-    assert_eq!(read(&[], &lim()).unwrap().documents.len(), 0);
+fn an_index_without_documents_and_unpacked_ranges_are_read() {
+    assert_eq!(read(&metadata(), &lim()).unwrap().documents.len(), 0);
     // `repeated int32` written unpacked, one varint field per element.
     let o = len(2, &cat(&[int(1, 3), int(1, 1), int(1, 2), len(2, b"s x.")]));
-    let idx = read(&doc("a.py", 3, &[o]), &lim()).unwrap();
+    let idx = read_docs(&doc("a.py", 3, &[o]), &lim()).unwrap();
     let d = &idx.documents[0];
     assert_eq!(d.encoding, PositionEncoding::Utf32);
     assert_eq!(
@@ -288,7 +294,7 @@ fn a_document_that_breaks_a_rule_is_dropped_whole_and_said() {
     for (bad, path, reason) in cases {
         // A good document on each side stays, whatever the one between.
         let bytes = cat(&[good("before.go"), bad, good("after.go")]);
-        let idx = read(&bytes, &lim()).unwrap_or_else(|e| panic!("{path:?}: {e:?}"));
+        let idx = read_docs(&bytes, &lim()).unwrap_or_else(|e| panic!("{path:?}: {e:?}"));
         let paths: Vec<_> = idx.documents.iter().map(|d| d.path.as_str()).collect();
         assert_eq!(paths, ["before.go", "after.go"], "{path:?} {reason:?}");
         assert_eq!(idx.dropped.len(), 1, "{path:?}");
@@ -301,7 +307,7 @@ fn a_document_that_breaks_a_rule_is_dropped_whole_and_said() {
 fn a_second_document_of_a_path_is_dropped_and_the_first_stays() {
     let a = doc("a.go", 1, &[occ(&[0, 0, 1], "s first.", 0)]);
     let b = doc("a.go", 1, &[occ(&[0, 0, 1], "s second.", 0)]);
-    let idx = read(&cat(&[a, b]), &lim()).unwrap();
+    let idx = read_docs(&cat(&[a, b]), &lim()).unwrap();
     assert_eq!(idx.documents.len(), 1);
     assert_eq!(idx.documents[0].occurrences[0].symbol, "s first.");
     assert_eq!(idx.dropped[0].reason, DropReason::DuplicatePath);
@@ -325,7 +331,7 @@ fn per_document_limits_drop_the_document_and_index_limits_refuse_the_index() {
         doc_occurrences: 2,
         ..lim()
     };
-    let idx = read(&bytes, &l).unwrap();
+    let idx = read_docs(&bytes, &l).unwrap();
     assert_eq!(idx.documents.len(), 1);
     assert_eq!(idx.documents[0].path, "small.go");
     assert_eq!(idx.dropped[0].reason, DropReason::TooMany);
@@ -335,10 +341,10 @@ fn per_document_limits_drop_the_document_and_index_limits_refuse_the_index() {
         path_bytes: 5,
         ..lim()
     };
-    assert_eq!(read(&bytes, &l).unwrap().dropped.len(), 2);
+    assert_eq!(read_docs(&bytes, &l).unwrap().dropped.len(), 2);
 
     assert_eq!(
-        read(
+        read_docs(
             &bytes,
             &ScipLimits {
                 occurrences: 3,
@@ -348,7 +354,7 @@ fn per_document_limits_drop_the_document_and_index_limits_refuse_the_index() {
         Err(ScipError::TooLarge("occurrences"))
     );
     assert_eq!(
-        read(
+        read_docs(
             &bytes,
             &ScipLimits {
                 documents: 1,
@@ -358,10 +364,10 @@ fn per_document_limits_drop_the_document_and_index_limits_refuse_the_index() {
         Err(ScipError::TooLarge("documents"))
     );
     assert_eq!(
-        read(
+        read_docs(
             &bytes,
             &ScipLimits {
-                index_bytes: bytes.len() - 1,
+                index_bytes: metadata().len() + bytes.len() - 1,
                 ..lim()
             }
         ),
@@ -371,7 +377,7 @@ fn per_document_limits_drop_the_document_and_index_limits_refuse_the_index() {
     // bad ones is refused, not listed without end.
     let bad = doc("/x", 1, &[]);
     assert_eq!(
-        read(
+        read_docs(
             &cat(&[bad.clone(), bad.clone(), bad]),
             &ScipLimits {
                 documents: 2,
@@ -387,7 +393,7 @@ fn bytes_that_are_not_an_index_are_refused_whole() {
     let good = doc("a.go", 1, &[occ(&[0, 0, 1], "s x.", 0)]);
     // Cut anywhere inside: truncated or malformed, never a partial read.
     for cut in 1..good.len() {
-        let r = read(&good[..cut], &lim());
+        let r = read_docs(&good[..cut], &lim());
         assert!(
             matches!(r, Err(ScipError::Truncated | ScipError::Malformed(_))),
             "cut {cut}: {r:?}"
@@ -408,7 +414,7 @@ fn bytes_that_are_not_an_index_are_refused_whole() {
         (vec![0x12, 0xff, 0xff, 0xff, 0xff, 0x0f], "length"),
     ];
     for (bytes, what) in cases {
-        let r = read(&bytes, &lim());
+        let r = read_docs(&bytes, &lim());
         assert!(
             matches!(r, Err(ScipError::Truncated | ScipError::Malformed(_))),
             "{what}: {r:?}"
@@ -419,7 +425,48 @@ fn bytes_that_are_not_an_index_are_refused_whole() {
     let mut fixed = vec![0x95, 0x03, 1, 2, 3, 4];
     fixed.extend([0x99, 0x03, 1, 2, 3, 4, 5, 6, 7, 8]);
     fixed.extend(good.clone());
-    assert_eq!(read(&fixed, &lim()).unwrap().documents.len(), 1);
+    assert_eq!(read_docs(&fixed, &lim()).unwrap().documents.len(), 1);
+}
+
+/// Every index begins with its metadata: a file that does not is no
+/// index, or the end of one, and an empty file is a copy that never came.
+#[test]
+fn an_index_without_its_metadata_first_is_refused() {
+    let d = |p: &str| doc(p, 1, &[occ(&[0, 0, 1], "s x.", 0)]);
+    assert_eq!(read(&[], &lim()), Err(ScipError::Empty));
+    assert_eq!(read(&d("a.go"), &lim()), Err(ScipError::NoMetadata));
+    // After a document is too late, and external symbols alone are none.
+    assert_eq!(
+        read(&cat(&[d("a.go"), metadata()]), &lim()),
+        Err(ScipError::NoMetadata)
+    );
+    assert_eq!(
+        read(&len(3, &len(1, b"s External#")), &lim()),
+        Err(ScipError::NoMetadata)
+    );
+}
+
+/// The format has no count and no end mark: a file cut between two
+/// documents is a well-formed index with fewer of them. The reader cannot
+/// tell, so whoever calls it must know that the file is whole (module
+/// comment, "Not decided").
+#[test]
+fn a_cut_between_documents_is_not_seen_by_the_reader() {
+    let docs: Vec<Vec<u8>> = ["a.go", "b.go", "c.go"]
+        .iter()
+        .map(|p| doc(p, 1, &[occ(&[0, 0, 1], "s x.", 0)]))
+        .collect();
+    let whole = cat(&[metadata(), cat(&docs)]);
+    assert_eq!(read(&whole, &lim()).unwrap().documents.len(), 3);
+    let mut cut = metadata().len();
+    for n in 0..=docs.len() {
+        let idx = read(&whole[..cut], &lim()).unwrap();
+        assert_eq!((idx.documents.len(), idx.dropped.len()), (n, 0));
+        // One byte more or less is seen.
+        assert!(n == docs.len() || read(&whole[..cut + 1], &lim()).is_err());
+        assert!(read(&whole[..cut - 1], &lim()).is_err());
+        cut += docs.get(n).map_or(0, Vec::len);
+    }
 }
 
 #[test]
@@ -529,7 +576,7 @@ fn a_range_becomes_bytes_only_where_it_lands_exactly() {
 use lanternfish_nav::scip::{BindError, bind};
 
 fn one_doc(encoding: i64, occs: &[Vec<u8>]) -> lanternfish_nav::scip::ScipDocument {
-    read(&doc("a.go", encoding, occs), &lim())
+    read_docs(&doc("a.go", encoding, occs), &lim())
         .unwrap()
         .documents
         .remove(0)
@@ -614,6 +661,140 @@ fn binding_many_ranges_of_a_long_file_is_not_quadratic() {
     );
 }
 
+/// One line of a mebibyte with 100,000 ranges in it: one pass over the
+/// line for all of them, not one for each.
+#[test]
+fn binding_many_ranges_of_one_long_line_is_not_quadratic() {
+    // `é` is one unit and two bytes, so no column is its byte.
+    let content = "éx".repeat((1 << 20) / 3);
+    let occs: Vec<Vec<u8>> = (0..100_000i64)
+        .rev()
+        .map(|i| occ(&[0, i * 6 + 1, i * 6 + 2], "s x.", 0))
+        .collect();
+    for encoding in [2, 3] {
+        let d = one_doc(encoding, &occs);
+        let t = std::time::Instant::now();
+        let b = bind(&d, content.as_bytes()).unwrap();
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(b.occurrences.len(), 100_000);
+        for (i, o) in b.occurrences.iter().enumerate() {
+            assert_eq!((o.start as usize, o.len), (i * 9 + 2, 1));
+        }
+    }
+}
+
+/// The ranges of many occurrences land where each would alone, in every
+/// encoding, and the first one that does not is the one named.
+#[test]
+fn binding_agrees_with_each_range_alone() {
+    let content = "aé€🚀b\r\n\n  z\n".as_bytes();
+    for encoding in 0..4 {
+        let all: Vec<[i64; 3]> = (0..4)
+            .flat_map(|l| (0..8).flat_map(move |s| (s..8).map(move |e| [l, s, e])))
+            .collect();
+        let alone: Vec<_> = all
+            .iter()
+            .map(|r| {
+                let d = one_doc(encoding, &[occ(r, "s x.", 0)]);
+                let got = byte_range(content, d.encoding, d.occurrences[0].range);
+                assert_eq!(bind(&d, content).is_ok(), got.is_some());
+                got
+            })
+            .collect();
+        let occs = |keep: &dyn Fn(usize) -> bool| -> Vec<Vec<u8>> {
+            (0..all.len())
+                .filter(|i| keep(*i))
+                .map(|i| occ(&all[i], "s x.", 0))
+                .collect()
+        };
+        let good = one_doc(encoding, &occs(&|i| alone[i].is_some()));
+        let mut want: Vec<_> = alone
+            .iter()
+            .flatten()
+            .map(|r| (r.start as u32, r.len() as u32))
+            .collect();
+        want.sort_unstable();
+        want.dedup();
+        let got: Vec<_> = bind(&good, content)
+            .unwrap()
+            .occurrences
+            .iter()
+            .map(|o| (o.start, o.len))
+            .collect();
+        assert_eq!(got, want);
+        let first = alone.iter().position(Option::is_none).unwrap();
+        assert_eq!(
+            bind(&one_doc(encoding, &occs(&|_| true)), content),
+            Err(BindError::Range(first))
+        );
+    }
+}
+
+/// Two entries for one symbol, both with relationships, are one entry
+/// with the relationships of both: what is bound is always stored and
+/// read back.
+#[test]
+fn two_entries_of_one_symbol_bind_to_one() {
+    let entry = |to: &[(&str, u32)]| {
+        let rels: Vec<Vec<u8>> = to
+            .iter()
+            .map(|(s, flag)| len(4, &cat(&[len(1, s.as_bytes()), int(*flag, 1)])))
+            .collect();
+        len(3, &cat(&[len(1, b"s Dog#"), cat(&rels)]))
+    };
+    let d = one_doc(
+        1,
+        &[
+            entry(&[("s Animal#", 3), ("s Pet#", 3)]),
+            entry(&[("s Pet#", 3), ("s Pet#", 2), ("s Wolf#", 4)]),
+        ],
+    );
+    assert_eq!(d.symbols.len(), 2);
+    let b = bind(&d, b"x\n").unwrap();
+    assert_eq!(b.relationships.len(), 1);
+    let got: Vec<_> = b.relationships[0]
+        .relationships
+        .iter()
+        .map(|r| {
+            (
+                r.symbol.as_str(),
+                r.is_reference,
+                r.is_implementation,
+                r.is_type_definition,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("s Animal#", false, true, false),
+            ("s Pet#", false, true, false),
+            ("s Pet#", true, false, false),
+            ("s Wolf#", false, false, true),
+        ]
+    );
+    assert_eq!(Bound::decode(&b.encode(), 2), Ok(b));
+    // A symbol over the stored limit (an index read with larger limits)
+    // does not bind.
+    let long = format!("s {}.", "x".repeat(5000));
+    let wide = ScipLimits {
+        symbol_bytes: 10_000,
+        ..lim()
+    };
+    let d = read_docs(&doc("a.go", 1, &[occ(&[0, 0, 1], &long, 0)]), &wide)
+        .unwrap()
+        .documents
+        .remove(0);
+    assert_eq!(
+        bind(&d, b"x\n"),
+        Err(BindError::NotStorable("symbol length"))
+    );
+}
+
 // ------------------------------------------------------------ stored form
 
 use lanternfish_nav::scip::{Bound, StoredError};
@@ -631,7 +812,7 @@ fn bound_sample() -> (Bound, usize) {
     );
     // No relationships in this helper's documents: add them by hand.
     let _ = &mut index;
-    let d = read(&index, &lim()).unwrap().documents.remove(0);
+    let d = read_docs(&index, &lim()).unwrap().documents.remove(0);
     let mut b = bind(&d, content).unwrap();
     b.relationships = vec![lanternfish_nav::scip::ScipSymbol {
         symbol: "s a é().".into(),

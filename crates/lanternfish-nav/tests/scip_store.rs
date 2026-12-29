@@ -46,8 +46,7 @@ fn a_commits_indexes_are_listed_by_name_and_read_whole() {
 #[test]
 fn no_directory_is_no_index_and_not_an_error() {
     let (_d, s) = store();
-    // No store at all, no repository, no commit.
-    assert_eq!(s.list("h/acme/api", C1, 1).unwrap(), []);
+    // No repository, no commit.
     put(&s, &format!("h/acme/api/{C2}/x.scip"), b"x");
     assert_eq!(s.list("h/acme/nothere", C1, 1).unwrap(), []);
     assert_eq!(s.list("h/acme/api", C1, 1).unwrap(), []);
@@ -60,9 +59,26 @@ fn no_directory_is_no_index_and_not_an_error() {
     assert_eq!(s.list("h/acme/file", C1, 1).unwrap(), []);
 }
 
+/// A store that is not there (a mount that failed, a path with a typing
+/// error) is not a store without an index.
+#[test]
+fn a_missing_store_is_said() {
+    let (d, s) = store();
+    assert_eq!(s.list("h/acme/api", C1, 1), Err(StoreError::NoStore));
+    fs::write(d.path().join("store"), b"a file").unwrap();
+    assert!(matches!(
+        s.list("h/acme/api", C1, 1),
+        Err(StoreError::Io(_))
+    ));
+    fs::remove_file(d.path().join("store")).unwrap();
+    fs::create_dir(d.path().join("store")).unwrap();
+    assert_eq!(s.list("h/acme/api", C1, 1), Ok(vec![]));
+}
+
 #[test]
 fn names_that_cannot_be_a_store_path_are_refused() {
     let (_d, s) = store();
+    fs::create_dir(s.root()).unwrap();
     for repo in [
         "", "/abs", "a//b", "a/../b", "..", "a/./b", "a/b/", "a\\b", "a/b\nc", "a/\0",
     ] {
@@ -146,6 +162,52 @@ fn symlinks_are_not_followed() {
     let l = s.list("h/files", C1, 100).unwrap();
     assert_eq!((l.len(), l[0].refused), (1, Some(Refused::NotAFile)));
     assert!(s.read(&l[0], 100).is_err());
+}
+
+/// What an entry names may change after the listing: a link on the way to
+/// it, or in its place, is not followed, and a FIFO does not hold the
+/// reader.
+#[cfg(unix)]
+#[test]
+fn an_entry_replaced_after_the_listing_is_not_followed() {
+    use std::os::unix::fs::symlink;
+    let (d, s) = store();
+    let outside = d.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("x.scip"), b"outside").unwrap();
+    let dir = s.root().join(format!("h/r/{C1}"));
+    let listed = || {
+        let _ = fs::remove_file(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        put(&s, &format!("h/r/{C1}/x.scip"), b"inside");
+        let mut l = s.list("h/r", C1, 100).unwrap();
+        assert_eq!(s.read(&l[0], 100).unwrap().0, b"inside");
+        l.remove(0)
+    };
+    // The commit's directory becomes a link.
+    let e = listed();
+    fs::remove_dir_all(&dir).unwrap();
+    symlink(&outside, &dir).unwrap();
+    assert!(s.read(&e, 100).is_err());
+    // The file becomes a link.
+    let e = listed();
+    fs::remove_file(dir.join("x.scip")).unwrap();
+    symlink(outside.join("x.scip"), dir.join("x.scip")).unwrap();
+    assert!(s.read(&e, 100).is_err());
+    // The file becomes a FIFO that nobody writes to.
+    let e = listed();
+    fs::remove_file(dir.join("x.scip")).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(dir.join("x.scip"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    assert!(s.read(&e, 100).is_err());
+    let l = s.list("h/r", C1, 100).unwrap();
+    assert_eq!(l[0].refused, Some(Refused::NotAFile));
+    // An entry of one store is not read from another.
+    let e = listed();
+    assert!(DirStore::new(&outside).read(&e, 100).is_err());
 }
 
 #[test]
