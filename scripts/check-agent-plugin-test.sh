@@ -273,6 +273,20 @@ mkdir "$TMP/own-config/t"
 OWN="$TMP/own-config" T="$TMP/own-config/t" run good
 check "a temporary directory in the user's configuration is refused" 2 "is in your configuration directory .*; nothing was run"
 same "... before claude is called, there too" "" "$(called)"
+# The same directory by other names. Where the file system tells capitals apart,
+# the last name is of no directory, and is refused for that.
+ln -s "$TMP/own-config/t" "$TMP/link-to-t"
+ln -s "$TMP/own-config" "$TMP/link-to-config"
+OWN="$TMP/own-config" T="$TMP/link-to-t" run good
+check "... and through a symbolic link into it" 2 "is in your configuration directory .*; nothing was run"
+same "... before claude is called, by that link" "" "$(called)"
+OWN="$TMP/link-to-config" T="$TMP/own-config/t" run good
+check "... and when the configuration directory is named by a link" 2 "is in your configuration directory .*; nothing was run"
+same "... before claude is called, by that link too" "" "$(called)"
+OWN="$TMP/own-config" T="$TMP/OWN-CONFIG/t" run good
+check "... and in other capitals" 2 "nothing was run"
+same "... before claude is called, in other capitals" "" "$(called)"
+same "... and nothing is left there" "" "$(ls -A "$TMP/own-config/t")"
 
 # ---- usage
 run good --lfrg "$TMP/none"

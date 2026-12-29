@@ -136,19 +136,26 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 143' INT TERM HUP
-TMP="$(mktemp -d)" || stop "no temporary directory; nothing was run"
+# With a template, because mktemp on macOS does not look at TMPDIR without one.
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/check-agent-plugin.XXXXXX")" || stop "no temporary directory; nothing was run"
 { [ -n "$TMP" ] && [ -d "$TMP" ]; } || stop "no temporary directory; nothing was run"
 TMP="$(cd "$TMP" && pwd -P)" || stop "no temporary directory; nothing was run"
 CONFIG="$TMP/config"
 mkdir "$CONFIG" "$TMP/config-sparse" "$TMP/home" "$TMP/tmp" "$TMP/work" "$TMP/bin" "$TMP/xdg" || stop "cannot write to $TMP; nothing was run"
 
-# The user's own configuration directories, which nothing here may touch.
+# The user's own configuration directories, which nothing here may touch. Each
+# directory above CONFIG is compared as a file, not by name: on macOS a directory
+# has several names that `pwd -P` leaves as they are (other capitals, and
+# /System/Volumes/Data in front).
 for real in "${CLAUDE_CONFIG_DIR:-}" "${HOME:+$HOME/.claude}"; do
   { [ -n "$real" ] && [ -d "$real" ]; } || continue
   real="$(cd "$real" && pwd -P)" || stop "cannot tell where $real is; nothing was run"
-  case "$CONFIG/" in
-    "$real"/*) stop "the temporary directory $TMP is in your configuration directory $real; nothing was run" ;;
-  esac
+  above="$CONFIG"
+  while :; do
+    [ ! "${above:-/}" -ef "$real" ] || stop "the temporary directory $TMP is in your configuration directory $real; nothing was run"
+    [ -n "$above" ] || break
+    above="${above%/*}"
+  done
 done
 
 in_dir() { # directory, arguments of claude
