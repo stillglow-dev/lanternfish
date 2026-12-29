@@ -1470,6 +1470,16 @@ impl Ctx {
         }
     }
 
+    /// How many repositories this request scoped so far. Right after
+    /// [`Ctx::scope_where`] those are the repositories the call is over:
+    /// visible ones that its filters keep, and never one it named that is
+    /// hidden or missing. Later the set can hold more
+    /// ([`Ctx::widen_scope_to_answer`]).
+    pub(crate) fn scope_repos(&self) -> u64 {
+        let g = self.lag_scope.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map_or(0, |set| set.len() as u64)
+    }
+
     /// Widen a scoped request to every repo its answer names (second leak
     /// review): a graph or nav answer can cite repos it never resolved
     /// (an impact walk, a publisher in another repo, a claim's evidence).
