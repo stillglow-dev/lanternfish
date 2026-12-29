@@ -31,6 +31,7 @@
 //! | JS/TS `import "m"` | `m` | none | [`Local::Unbound`] |
 //! | JS/TS `export … from "m"` | `m` | none | [`Local::Unbound`] |
 //! | JS/TS `define(["m"], f)`, `require(["m"], f)` | `m` | none | [`Local::Unbound`] |
+//! | JS/TS `new Worker("./m.js")` | `./m.js` | none | [`Local::Unbound`] |
 //! | TS `/// <reference types="m" />` | `m` | none | [`Local::Unbound`] |
 //! | Java `Class.forName("a.b.C")` | `a.b` | `C` | [`Local::Unbound`] |
 //! | Python `from __future__ import a` | `__future__` | `a` | `a` |
@@ -109,8 +110,9 @@
 //!   used, taken out of an object or bound by an import under another
 //!   name. JavaScript and TypeScript: `require`, `import(`,
 //!   `importScripts`, `createRequire`, the loaders of jest and vitest, a
-//!   `Worker`, `import.meta.glob`, SystemJS, an AMD `define` given
-//!   another name or a list that is not written in the call. Python:
+//!   `Worker` made of what is no plain literal or given another name,
+//!   `import.meta.glob`, SystemJS, an AMD `define` given another name or
+//!   a list that is not written in the call. Python:
 //!   `__import__`, `import_module`, `spec_from_file_location` and their
 //!   kind. Java: `Class.forName` of what is no plain literal, a class
 //!   loader's `loadClass`, `ServiceLoader`, a module declaration. Go:
@@ -132,6 +134,8 @@
 //!   `package_dir`), or one import name to another module: names are kept
 //!   as written;
 //! - a loader reached in a way that spells none of the names above.
+
+use std::borrow::Cow;
 
 use tree_sitter::Node;
 
@@ -260,11 +264,14 @@ pub(crate) fn collect(
         },
     };
     // Iterative pre-order walk: nesting depth cannot overflow our stack.
-    // An import statement is read and not descended into.
+    // An import statement is read and not descended into. `up` holds the
+    // ancestors of the node at hand, the root first: `Node::parent`
+    // descends from the root, so asking a node for it costs its depth.
     let mut cursor = root.walk();
+    let mut up: Vec<Node<'_>> = Vec::new();
     'walk: loop {
         let node = cursor.node();
-        let read = match family.read(node, &mut out) {
+        let read = match family.read(node, &up, &mut out) {
             Ok(read) => read,
             Err(Unread) => return ImportTable::unknown(ImportStatus::Unreadable),
         };
@@ -272,6 +279,7 @@ pub(crate) fn collect(
             return ImportTable::unknown(ImportStatus::TooMany);
         }
         if !read && cursor.goto_first_child() {
+            up.push(node);
             continue;
         }
         loop {
@@ -281,6 +289,7 @@ pub(crate) fn collect(
             if !cursor.goto_parent() {
                 break 'walk;
             }
+            up.pop();
         }
     }
     // The record stores modules in file order; a tree that gave another
@@ -425,7 +434,7 @@ fn has_child(node: Node<'_>, kind: &str) -> bool {
 /// or a name an import binds, under whatever local name; `createRequire`
 /// makes such a function, and `importOriginal` is what vitest passes to a
 /// mock's factory.
-const JS_LOADERS: [&[u8]; 11] = [
+const JS_LOADERS: [&[u8]; 9] = [
     b"require",
     b"requirejs",
     b"importScripts",
@@ -435,9 +444,12 @@ const JS_LOADERS: [&[u8]; 11] = [
     b"importOriginal",
     b"requireMock",
     b"importMock",
-    b"Worker",
-    b"SharedWorker",
 ];
+
+/// The constructors that load the script their first argument names. The
+/// names are common ones (a job queue's worker, a class of the file), so
+/// a use counts by what it does: [`js_plain_worker`], [`js_new_worker`].
+const JS_WORKERS: [&[u8]; 2] = [b"Worker", b"SharedWorker"];
 
 /// The same for Python; `importorskip` is pytest's, and returns the
 /// module.
@@ -474,8 +486,9 @@ enum Family {
 
 impl Family {
     /// Read `node` if it is an import statement: `Ok(true)` when it was
-    /// one (the walk does not descend into it).
-    fn read(self, node: Node<'_>, out: &mut Out<'_>) -> Result<bool, Unread> {
+    /// one (the walk does not descend into it). `up` holds the node's
+    /// ancestors, its parent last.
+    fn read(self, node: Node<'_>, up: &[Node<'_>], out: &mut Out<'_>) -> Result<bool, Unread> {
         match (self, node.kind()) {
             (Family::Go, "import_spec") => go_spec(node, out),
             (Family::Go, "comment") => {
@@ -544,8 +557,8 @@ impl Family {
                 // `import("m")`, also in a type: a load that is not
                 // listed. The word of an import statement is not walked;
                 // `import.meta` and `import a = N.b` load nothing.
-                out.dynamic |= !node
-                    .parent()
+                out.dynamic |= !up
+                    .last()
                     .is_some_and(|p| matches!(p.kind(), "meta_property" | "import_alias"));
                 return Ok(false);
             }
@@ -558,8 +571,9 @@ impl Family {
                 // `require` however it is used (called, passed on, made
                 // with `createRequire`) loads modules that are not listed.
                 let name = text(node, out.content);
-                out.dynamic |=
-                    JS_LOADERS.contains(&name) || (name == b"define" && !js_plain_define(node));
+                out.dynamic |= JS_LOADERS.contains(&name)
+                    || (JS_WORKERS.contains(&name) && !js_plain_worker(node, up))
+                    || (name == b"define" && !js_plain_define(node, up));
                 return Ok(false);
             }
             (Family::Js, "member_expression") => {
@@ -571,32 +585,42 @@ impl Family {
                             .is_some_and(|o| o.kind() == kind)
                     };
                     out.dynamic |= JS_LOADERS.contains(&name)
+                        || (JS_WORKERS.contains(&name) && !js_plain_worker(node, up))
                         || (of("meta_property") && name.starts_with(b"glob"));
                 }
                 return Ok(false);
             }
             (Family::Js, "meta_property") => {
                 // `import.meta` under another name (`m.glob`).
-                let read = node
-                    .parent()
-                    .is_some_and(|p| p.kind() == "member_expression");
-                out.dynamic |= !read && text(node, out.content).starts_with(b"import");
+                out.dynamic |= text(node, out.content).starts_with(b"import")
+                    && !js_plain_meta(up, out.content);
+                return Ok(false);
+            }
+            (Family::Js, "new_expression") => {
+                // The arguments are still walked.
+                js_new_worker(node, out);
                 return Ok(false);
             }
             (Family::Js, "pair_pattern") => {
-                // `const { require: r } = module`.
+                // `const { require: r } = module`, `{ ["require"]: r }`.
                 if let Some(key) = node.child_by_field_name("key") {
-                    out.dynamic |= js_names_loader(key, out.content);
+                    out.dynamic |= js_key(key, out.content).may_load();
                 }
+                return Ok(false);
+            }
+            (Family::Js, "variable_declarator" | "assignment_expression") => {
+                // `const { [name]: r } = module`. Looked at here, once,
+                // and not at each key of the pattern.
+                out.dynamic |= js_takes_any_of_module(node, out.content);
                 return Ok(false);
             }
             (Family::Js, "subscript_expression") => {
                 // `module["require"]`, `module[name]`.
                 let object = node.child_by_field_name("object").ok_or(Unread)?;
                 let index = node.child_by_field_name("index").ok_or(Unread)?;
-                out.dynamic |= js_names_loader(index, out.content)
-                    || (text(object, out.content) == b"module"
-                        && !matches!(index.kind(), "string" | "number"));
+                let key = js_key(index, out.content);
+                out.dynamic |= key.may_load()
+                    || (matches!(key, Key::Computed) && text(object, out.content) == b"module");
                 return Ok(false);
             }
             (Family::Js, "comment") => {
@@ -796,7 +820,12 @@ fn js_import(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
                                     return Err(Unread);
                                 }
                                 // `import { createRequire as r }`.
-                                out.dynamic |= JS_LOADERS.contains(&text(name, out.content));
+                                // A `Worker` under its own name is seen
+                                // where it is used.
+                                let named = text(name, out.content);
+                                out.dynamic |= JS_LOADERS.contains(&named)
+                                    || (JS_WORKERS.contains(&named)
+                                        && text(local, out.content) != named);
                                 out.push(
                                     module,
                                     Some(span_of(name)?),
@@ -823,42 +852,304 @@ fn js_import(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
     Ok(())
 }
 
-/// Whether a key or an index is a loader's name (`require`, `"require"`).
-fn js_names_loader(node: Node<'_>, content: &[u8]) -> bool {
-    let t = text(node, content);
-    let t = match node.kind() {
-        "string" => t.get(1..t.len().max(2) - 1).unwrap_or_default(),
-        _ => t,
+/// The value of a JavaScript string literal between its quotes; none when
+/// an escape in it is not one that is read here.
+fn js_unescape(t: &[u8]) -> Option<Cow<'_, [u8]>> {
+    if !t.contains(&b'\\') {
+        return Some(Cow::Borrowed(t));
+    }
+    let hex = |d: &[u8]| {
+        let d = std::str::from_utf8(d).ok()?;
+        d.bytes()
+            .all(|b| b.is_ascii_hexdigit())
+            .then(|| u32::from_str_radix(d, 16).ok())?
     };
-    // `["re" + "quire"]`, an escape: a name that is not written plainly.
-    JS_LOADERS.contains(&t) || (node.kind() == "string" && t.contains(&b'\\'))
+    let mut out = Vec::with_capacity(t.len());
+    let mut rest = t;
+    while let Some((&b, after)) = rest.split_first() {
+        rest = after;
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        let (&e, after) = rest.split_first()?;
+        rest = after;
+        let code = match e {
+            b'n' => 0x0a,
+            b't' => 0x09,
+            b'r' => 0x0d,
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            b'v' => 0x0b,
+            b'x' => {
+                let code = hex(rest.get(..2)?)?;
+                rest = &rest[2..];
+                code
+            }
+            b'u' if rest.first() == Some(&b'{') => {
+                // At most six digits say a code point; more are zeros.
+                let end = rest.iter().take(10).position(|b| *b == b'}')?;
+                let code = hex(&rest[1..end])?;
+                rest = &rest[end + 1..];
+                code
+            }
+            b'u' => {
+                let code = hex(rest.get(..4)?)?;
+                rest = &rest[4..];
+                code
+            }
+            // `\0`, and the old octal form: at most `\377`.
+            b'0'..=b'7' => {
+                let mut code = u32::from(e - b'0');
+                while let Some((d @ b'0'..=b'7', after)) = rest.split_first()
+                    && code * 8 + u32::from(d - b'0') <= 0o377
+                {
+                    code = code * 8 + u32::from(d - b'0');
+                    rest = after;
+                }
+                code
+            }
+            // A line continuation.
+            b'\n' => continue,
+            b'\r' => {
+                rest = rest.strip_prefix(b"\n").unwrap_or(rest);
+                continue;
+            }
+            // Any other character is itself (U+2028 continues the line: no
+            // name asked for holds one).
+            _ => {
+                out.push(e);
+                continue;
+            }
+        };
+        // Half of a surrogate pair is no part of a name asked for.
+        let c = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
+        out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+    Some(Cow::Owned(out))
+}
+
+/// What a key of a pattern or the index of a subscript takes.
+enum Key<'a> {
+    /// The property of this name (`a`, `"a"`, `["a"]`, `` `a` ``, `1`).
+    Name(Cow<'a, [u8]>),
+    /// What an expression gives.
+    Computed,
+    /// A name written with an escape that is not read.
+    Unread,
+}
+
+impl Key<'_> {
+    /// Whether the property it names loads modules, or may.
+    fn may_load(&self) -> bool {
+        match self {
+            Key::Name(n) => JS_LOADERS.contains(&n.as_ref()) || JS_WORKERS.contains(&n.as_ref()),
+            Key::Computed => false,
+            Key::Unread => true,
+        }
+    }
+
+    /// Whether it takes a property of `import.meta` that loads nothing.
+    fn plain_of_meta(&self) -> bool {
+        matches!(self, Key::Name(n) if !n.starts_with(b"glob")) && !self.may_load()
+    }
+}
+
+fn js_key<'a>(node: Node<'_>, content: &'a [u8]) -> Key<'a> {
+    let node = if node.kind() == "computed_property_name" {
+        let mut inner = named_children(node);
+        inner.retain(|(_, n)| n.kind() != "comment");
+        match inner[..] {
+            [(_, n)] => n,
+            _ => return Key::Computed,
+        }
+    } else {
+        node
+    };
+    let t = text(node, content);
+    let name = match node.kind() {
+        "string" => &t[1..t.len().max(2) - 1],
+        "template_string" if !has_child(node, "template_substitution") => &t[1..t.len().max(2) - 1],
+        // `requ\u0069re` is `require`.
+        "property_identifier" | "private_property_identifier" | "number" => t,
+        _ => return Key::Computed,
+    };
+    js_unescape(name).map_or(Key::Unread, Key::Name)
+}
+
+/// Whether `node`, a declarator or an assignment, takes a property of
+/// `module` by a key that is computed: `const { [name]: r } = module`.
+fn js_takes_any_of_module(node: Node<'_>, content: &[u8]) -> bool {
+    let (to, from) = if node.kind() == "variable_declarator" {
+        ("name", "value")
+    } else {
+        ("left", "right")
+    };
+    let field = |f: &str| node.child_by_field_name(f);
+    let (Some(to), Some(from)) = (field(to), field(from)) else {
+        return false;
+    };
+    to.kind() == "object_pattern"
+        && text(from, content) == b"module"
+        && named_children(to).into_iter().any(|(_, n)| {
+            n.kind() == "pair_pattern"
+                && n.child_by_field_name("key")
+                    .is_some_and(|k| matches!(js_key(k, content), Key::Computed))
+        })
+}
+
+/// Whether an `import.meta` whose ancestors are `up` is used where the file shows what it
+/// takes of it: a property ([`Family::read`] looks at its name), an
+/// index that is a plain name, or names in a pattern, none of them a
+/// loader's (`import.meta.glob`). Anywhere else it may be given another
+/// name.
+fn js_plain_meta(up: &[Node<'_>], content: &[u8]) -> bool {
+    let Some(p) = up.last() else {
+        return false;
+    };
+    let plain = |key: Node<'_>| js_key(key, content).plain_of_meta();
+    let pattern = match p.kind() {
+        "member_expression" => return true,
+        "subscript_expression" => return p.child_by_field_name("index").is_some_and(plain),
+        "variable_declarator" => p.child_by_field_name("name"),
+        // The value of the assignment is `import.meta`: only where nothing
+        // takes it, `({ env } = import.meta);`.
+        "assignment_expression"
+            if matches!(up, [.., s, e, _] if s.kind() == "expression_statement"
+                && e.kind() == "parenthesized_expression") =>
+        {
+            p.child_by_field_name("left")
+        }
+        _ => None,
+    };
+    let Some(pattern) = pattern.filter(|n| n.kind() == "object_pattern") else {
+        return false;
+    };
+    let short = |n: Node<'_>| {
+        let name = text(n, content);
+        n.kind() == "shorthand_property_identifier_pattern"
+            && !name.starts_with(b"glob")
+            && !name.contains(&b'\\')
+    };
+    named_children(pattern)
+        .into_iter()
+        .all(|(_, n)| match n.kind() {
+            "comment" => true,
+            // `{ env = 1 }`.
+            "object_assignment_pattern" => n.child_by_field_name("left").is_some_and(short),
+            "pair_pattern" => n.child_by_field_name("key").is_some_and(plain),
+            _ => short(n),
+        })
 }
 
 /// Whether the name `define` at `node` is used where it loads nothing by
 /// itself: called ([`js_call`] reads that), asked for with `typeof`, or
 /// with a property taken (`define.amd`). Anywhere else it may be given
 /// another name.
-fn js_plain_define(node: Node<'_>) -> bool {
-    let Some(p) = node.parent() else {
+fn js_plain_define(node: Node<'_>, up: &[Node<'_>]) -> bool {
+    let Some(p) = up.last() else {
         return false;
     };
-    let is = |field: &str| {
-        p.child_by_field_name(field)
-            .is_some_and(|c| c.id() == node.id())
+    match p.kind() {
+        "call_expression" => is_field(*p, "function", node),
+        "member_expression" => is_field(*p, "object", node),
+        "unary_expression" => child_of_kind(*p, "typeof").is_some(),
+        _ => false,
+    }
+}
+
+/// Whether `node` is what `parent` has in `field`.
+fn is_field(parent: Node<'_>, field: &str, node: Node<'_>) -> bool {
+    parent
+        .child_by_field_name(field)
+        .is_some_and(|c| c.id() == node.id())
+}
+
+/// Whether `Worker` at `node` (the name, or `threads.Worker`) is used
+/// where it loads nothing by itself: constructed ([`js_new_worker`] reads
+/// that), asked about, exported, a JSX element, or the name being bound
+/// here, whose uses are seen as uses of `Worker`. Anywhere else it may be
+/// given another name (`const W = Worker`, `class W extends Worker`).
+fn js_plain_worker(node: Node<'_>, up: &[Node<'_>]) -> bool {
+    if node.kind() == "shorthand_property_identifier_pattern" {
+        // `const { Worker } = threads`.
+        return true;
+    }
+    let Some(p) = up.last() else {
+        return false;
     };
     match p.kind() {
-        "call_expression" => is("function"),
-        "member_expression" => is("object"),
-        "unary_expression" => child_of_kind(p, "typeof").is_some(),
+        "new_expression" => is_field(*p, "constructor", node),
+        "unary_expression" => child_of_kind(*p, "typeof").is_some(),
+        "binary_expression" => {
+            is_field(*p, "right", node) && child_of_kind(*p, "instanceof").is_some()
+        }
+        "class_declaration"
+        | "class"
+        | "function_declaration"
+        | "function_expression"
+        | "variable_declarator" => is_field(*p, "name", node),
+        "formal_parameters" | "export_specifier" | "type_query" => true,
+        "required_parameter" | "optional_parameter" => is_field(*p, "pattern", node),
+        "jsx_opening_element" | "jsx_closing_element" | "jsx_self_closing_element" => {
+            is_field(*p, "name", node)
+        }
         _ => false,
+    }
+}
+
+/// `new Worker("./w.js")` loads the script it names. A plain literal that
+/// is a path or a URL is listed, as an import of it would be; another one
+/// may be the name of a queue or a pool as well, and is not. What is no
+/// plain literal makes the table partial.
+fn js_new_worker(node: Node<'_>, out: &mut Out<'_>) {
+    let Some(made) = node.child_by_field_name("constructor") else {
+        return;
+    };
+    let name = match made.kind() {
+        "member_expression" => made.child_by_field_name("property"),
+        _ => Some(made),
+    };
+    if !name.is_some_and(|n| JS_WORKERS.contains(&text(n, out.content))) {
+        return;
+    }
+    let first = node.child_by_field_name("arguments").and_then(|args| {
+        named_children(args)
+            .into_iter()
+            .map(|(_, n)| n)
+            .find(|n| n.kind() != "comment")
+    });
+    // `new Worker()` names nothing.
+    let Some(first) = first else {
+        return;
+    };
+    if first.kind() != "string" {
+        out.dynamic = true;
+        return;
+    }
+    if first.end_byte() - first.start_byte() == 2 {
+        return;
+    }
+    match out.unquoted(first) {
+        Ok(module) => {
+            let t = module.of(out.content);
+            if matches!(t[0], b'.' | b'/') || t.contains(&b':') {
+                out.push(module, None, Local::Unbound);
+            }
+        }
+        Err(Unread) => out.dynamic = true,
     }
 }
 
 /// The calls that load what an array names: AMD's
 /// `define([name,] ["a", "b"], factory)` and `require(["a"], callback)`.
 /// The specifiers are listed; one that is not a plain string makes the
-/// table partial, as does a list that is not written there. SystemJS's
-/// loads are not read.
+/// table partial, as does a list that is not written there. Only the bare
+/// names and those of `window` and `globalThis` are the loader: `define`
+/// of another object (`registry.define(["title"])`,
+/// `customElements.define`) names no module, and one of an object that
+/// may be the global one makes the table partial. SystemJS's loads are
+/// not read.
 fn js_call(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
     let function = node.child_by_field_name("function").ok_or(Unread)?;
     let mut name = text(function, out.content);
@@ -867,8 +1158,13 @@ fn js_call(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
         let object = function.child_by_field_name("object").ok_or(Unread)?;
         let property = function.child_by_field_name("property").ok_or(Unread)?;
         name = text(property, out.content);
-        plain = false;
-        if text(object, out.content).ends_with(b"System")
+        let object_name = text(object, out.content);
+        plain = matches!(object_name, b"window" | b"globalThis");
+        if !plain && name == b"define" {
+            out.dynamic |= matches!(object_name, b"self" | b"global" | b"root");
+            return Ok(());
+        }
+        if object_name.ends_with(b"System")
             && matches!(name, b"import" | b"register" | b"registerDynamic")
         {
             out.dynamic = true;
@@ -893,10 +1189,14 @@ fn js_call(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
     };
     if first.kind() != "array" {
         // `define(factory)` lists nothing; `define(deps, factory)` and
-        // `define(...args)` list what is not written here. A `define` of
-        // some object (`customElements.define`) is another function.
-        out.dynamic |=
-            define && plain && (args.next().is_some() || first.kind() == "spread_element");
+        // `define(...args)` list what is not written here.
+        out.dynamic |= define && (args.next().is_some() || first.kind() == "spread_element");
+        return Ok(());
+    }
+    if !plain {
+        // `loader.require(["a"])`: the property's name says a loader is
+        // here, not which.
+        out.dynamic = true;
         return Ok(());
     }
     for (_, item) in named_children(first) {

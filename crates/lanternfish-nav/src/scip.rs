@@ -31,8 +31,8 @@
 //! # A cut file
 //!
 //! An index is a plain run of fields with no count and no end mark. A
-//! file cut inside a field is refused, and so is one that is empty or
-//! does not begin with its metadata. A file cut between two documents is
+//! file cut inside a field is refused, and so is one that is empty,
+//! does not begin with its metadata or has it twice. A file cut between two documents is
 //! a well-formed index with fewer of them: this reader alone cannot tell,
 //! and returns the documents that are there.
 //!
@@ -106,12 +106,13 @@ pub enum ScipError {
     /// No bytes at all: a copy that never came, not an index without
     /// documents.
     Empty,
-    /// No metadata message before the first document, or none at all:
-    /// every index begins with one.
+    /// The first field is not the metadata message: every index begins
+    /// with it.
     NoMetadata,
     /// The bytes end inside a field.
     Truncated,
-    /// Not the wire format, or a known field with the wrong wire type.
+    /// Not the wire format, a known field with the wrong wire type, or a
+    /// second metadata message.
     Malformed(&'static str),
     /// Over a whole-index limit.
     TooLarge(&'static str),
@@ -609,8 +610,15 @@ pub fn read(bytes_in: &[u8], limits: &ScipLimits) -> Result<ScipIndex, ScipError
     let mut metadata = false;
     let mut w = Wire::new(bytes_in);
     while let Some((f, val)) = w.field()? {
+        if f != 1 && !metadata {
+            return Err(ScipError::NoMetadata);
+        }
         match f {
             1 => {
+                // Two indexes written one after the other.
+                if metadata {
+                    return Err(ScipError::Malformed("metadata twice"));
+                }
                 metadata = true;
                 let mut m = Wire::new(bytes(val)?);
                 while let Some((mf, mv)) = m.field()? {
@@ -628,9 +636,6 @@ pub fn read(bytes_in: &[u8], limits: &ScipLimits) -> Result<ScipIndex, ScipError
             }
             2 => {
                 let body = bytes(val)?;
-                if !metadata {
-                    return Err(ScipError::NoMetadata);
-                }
                 docs += 1;
                 if docs > limits.documents {
                     return Err(ScipError::TooLarge("documents"));
@@ -839,8 +844,11 @@ pub struct BoundOccurrence {
 }
 
 /// A document bound to the bytes of the file it was made from: every
-/// occurrence is a byte range of that blob, so the data is true of the
-/// blob wherever it is found.
+/// occurrence is a byte range of that blob. The ranges hold for these bytes
+/// anywhere; the symbols do not: the same bytes at another path, in
+/// another repository or built against other versions can resolve to other
+/// symbols, so the data belongs to the document's own place in its commit
+/// (module comment, "The storage key").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bound {
     /// The symbol strings, sorted, each once.

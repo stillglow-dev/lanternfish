@@ -993,3 +993,207 @@ fn literal_specifiers_of_other_loaders_are_read() {
         ["a.b D -> <none>"]
     );
 }
+
+/// The record of `unit` repeated `n` times and `end`, read on a thread of
+/// its own with the default stack, as a worker's is: a recursion over the
+/// tree would end the process. Fails when it takes over `secs`.
+fn read_deep(g: Grammar, unit: &str, n: usize, end: &str, secs: u64) -> NavRecord {
+    let src = unit.repeat(n) + end;
+    let what = format!("{g} {unit:?} x {n}");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        let r = extract(g, src.as_bytes(), &NavLimits::default()).record;
+        let _ = tx.send((r, t.elapsed()));
+    });
+    let (r, took) = rx
+        .recv_timeout(std::time::Duration::from_secs(secs))
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+    eprintln!("{what:40} {:?} {:?} {took:?}", r.status, r.imports.status);
+    r
+}
+
+/// Files with no parse error whose trees are as deep as the file is long
+/// (a left-leaning expression, a chain of conditionals). A walk that asks
+/// a node for its parent pays the node's depth each time (`Node::parent`
+/// descends from the root): the first three once took one to four minutes
+/// in a release build. Now each is well under a second in a debug build,
+/// two orders of magnitude below the bound.
+#[test]
+fn deep_trees_cost_the_walk_no_more_than_their_length() {
+    for (g, unit) in [
+        (Grammar::JavaScript, "define+\n"),
+        (Grammar::JavaScript, "a?define:\n"),
+        (Grammar::JavaScript, "import.meta+\n"),
+        (Grammar::TypeScript, "define+\n"),
+        (Grammar::Tsx, "import.meta+\n"),
+        (Grammar::JavaScript, "Worker+\n"),
+    ] {
+        let r = read_deep(g, unit, 40_000, "1;\n", 90);
+        assert_eq!(r.status, Status::Ok, "{g} {unit:?}");
+        assert_eq!(r.imports.status, ImportStatus::Dynamic, "{g} {unit:?}");
+    }
+}
+
+/// The deepest trees a file may have: no limit on nesting counts an
+/// expression without brackets, and the walk ends in a status. The bound
+/// is there to end a hang, not to measure.
+#[test]
+fn the_deepest_expressions_end_in_a_status() {
+    for (g, unit, end) in [
+        (Grammar::JavaScript, "a+\n", "1;\n"),
+        (Grammar::JavaScript, "define+\n", "1;\n"),
+        (Grammar::TypeScript, "a+\n", "1;\n"),
+        (Grammar::JavaScript, "!\n", "define;\n"),
+    ] {
+        let n = ((1 << 20) - end.len()) / unit.len();
+        let r = read_deep(g, unit, n, end, 900);
+        assert!(
+            matches!(
+                r.status,
+                Status::Ok | Status::NodeBudget | Status::ParseBudget
+            ),
+            "{g} {unit:?}: {:?}",
+            r.status
+        );
+    }
+}
+
+/// What only looks like a loader leaves the table complete, and lists
+/// nothing that is no module.
+#[test]
+fn what_is_no_loader_leaves_the_table_complete() {
+    for (g, src) in [
+        (Grammar::JavaScript, "const c = esc[\"\\n\"];\n"),
+        (
+            Grammar::JavaScript,
+            "const c = esc['\\u001b'] + esc[\"\\\\\"];\n",
+        ),
+        (
+            Grammar::JavaScript,
+            "const c = esc[\"\\033\"] + esc[\"\\0\"];\n",
+        ),
+        (Grammar::JavaScript, "const { \"\\n\": nl } = esc;\n"),
+        (
+            Grammar::JavaScript,
+            "const { [\"a\"]: a, [k]: b } = props;\n",
+        ),
+        (Grammar::TypeScript, "const e = import.meta[\"env\"];\n"),
+        (Grammar::TypeScript, "const { env } = import.meta;\n"),
+        (
+            Grammar::TypeScript,
+            "const { env: { MODE }, url = 1 }: ImportMeta = import.meta;\n",
+        ),
+        (Grammar::JavaScript, "let env;\n({ env } = import.meta);\n"),
+        (Grammar::JavaScript, "registry.define([\"title\"]);\n"),
+        (
+            Grammar::JavaScript,
+            "registry.define(\"a\", [\"title\", x]);\n",
+        ),
+        // A worker by a literal, or none at all.
+        (Grammar::JavaScript, "new Worker(\"jobs\", run);\n"),
+        (Grammar::JavaScript, "new window.Worker(\"w.js\");\n"),
+        (Grammar::JavaScript, "class Worker {}\nnew Worker();\n"),
+        (
+            Grammar::TypeScript,
+            "function f(w: Worker): Worker { return w; }\n",
+        ),
+        (
+            Grammar::JavaScript,
+            "if (typeof Worker === \"undefined\" || w instanceof Worker) f();\n",
+        ),
+        (Grammar::Tsx, "export const a = <Worker name=\"x\" />;\n"),
+    ] {
+        assert_eq!(render(g, src), Vec::<String>::new(), "{g:?} {src}");
+    }
+    assert_eq!(
+        render(
+            Grammar::TypeScript,
+            "import { Worker } from \"bullmq\";\nexport { Worker };\nnew Worker(\"./jobs\", run);\n"
+        ),
+        ["bullmq Worker -> Worker", "./jobs -> <none>"]
+    );
+    assert_eq!(
+        render(
+            Grammar::JavaScript,
+            "globalThis.define([\"jquery\"], f);\nregistry.define([\"title\"]);\n"
+        ),
+        ["jquery -> <none>"]
+    );
+}
+
+/// The same shapes where they do load what is not listed, or may.
+#[test]
+fn loaders_in_the_same_shapes_make_the_table_partial() {
+    for (g, src) in [
+        (Grammar::JavaScript, "module[\"\\x72equire\"](\"m\");\n"),
+        (Grammar::JavaScript, "module[\"re\\u{71}uire\"](\"m\");\n"),
+        (Grammar::JavaScript, "module[\"re\\\nquire\"](\"m\");\n"),
+        (Grammar::JavaScript, "module[\"\\162equire\"](\"m\");\n"),
+        (Grammar::JavaScript, "m[\"requir\\u{000000065}\"](\"m\");\n"),
+        (Grammar::JavaScript, "m[`require`](\"m\");\n"),
+        (
+            Grammar::JavaScript,
+            "const { [\"require\"]: r } = module;\n",
+        ),
+        (
+            Grammar::JavaScript,
+            "const { ['requ\\ire']: r } = module;\n",
+        ),
+        (Grammar::JavaScript, "const { [`require`]: r } = module;\n"),
+        (Grammar::JavaScript, "const { [name]: r } = module;\n"),
+        (Grammar::JavaScript, "let r;\n({ [name]: r } = module);\n"),
+        (Grammar::TypeScript, "import.meta[\"glob\"](\"./*.ts\");\n"),
+        (
+            Grammar::TypeScript,
+            "import.meta[\"\\x67lob\"](\"./*.ts\");\n",
+        ),
+        (Grammar::TypeScript, "import.meta[name](\"./*.ts\");\n"),
+        (Grammar::TypeScript, "const { glob } = import.meta;\n"),
+        (
+            Grammar::TypeScript,
+            "const { globEager = 1 } = import.meta;\n",
+        ),
+        (Grammar::TypeScript, "const { glob: g } = import.meta;\n"),
+        (
+            Grammar::TypeScript,
+            "const { [\"glob\"]: g } = import.meta;\n",
+        ),
+        (Grammar::TypeScript, "const { [name]: g } = import.meta;\n"),
+        (
+            Grammar::TypeScript,
+            "const { env, ...rest } = import.meta;\n",
+        ),
+        // The value of the assignment is `import.meta` itself.
+        (
+            Grammar::JavaScript,
+            "let env;\nconst m = ({ env } = import.meta);\n",
+        ),
+        (Grammar::JavaScript, "self.define([\"a\"], f);\n"),
+        (Grammar::JavaScript, "window.define(deps, f);\n"),
+        (Grammar::JavaScript, "new Worker(url);\n"),
+        (Grammar::JavaScript, "new Worker(...args);\n"),
+        (Grammar::JavaScript, "new Worker(\"\\x6d\");\n"),
+        (Grammar::JavaScript, "new Worker(`./${name}.js`);\n"),
+        (Grammar::JavaScript, "new threads.Worker(url);\n"),
+        (Grammar::JavaScript, "const W = Worker;\nnew W(url);\n"),
+        (
+            Grammar::JavaScript,
+            "class W extends Worker {}\nnew W(url);\n",
+        ),
+        (
+            Grammar::JavaScript,
+            "const { Worker: W } = threads;\nnew W(url);\n",
+        ),
+        (
+            Grammar::JavaScript,
+            "import { Worker as W } from \"worker_threads\";\nnew W(url);\n",
+        ),
+        (
+            Grammar::JavaScript,
+            "import { Worker } from \"worker_threads\";\nnew Worker(url);\n",
+        ),
+    ] {
+        assert_eq!(table(g, src).status, ImportStatus::Dynamic, "{g:?} {src}");
+    }
+}

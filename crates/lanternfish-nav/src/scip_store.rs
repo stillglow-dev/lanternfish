@@ -124,6 +124,21 @@ fn commit_ok(commit: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// The result of a system call that answers a negative number on failure,
+/// made again for as long as a signal interrupts it.
+fn uninterrupted(mut call: impl FnMut() -> libc::c_int) -> std::io::Result<libc::c_int> {
+    loop {
+        let got = call();
+        if got >= 0 {
+            return Ok(got);
+        }
+        let e = Error::last_os_error();
+        if e.kind() != ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
 /// Open `name` in the open directory `dir`: a link in its place is
 /// refused, a FIFO does not hold the caller, and a terminal does not
 /// become the program's.
@@ -139,10 +154,7 @@ fn open_at(dir: &File, name: &OsStr, flags: libc::c_int) -> std::io::Result<File
     // owned by nobody else.
     #[allow(unsafe_code)]
     unsafe {
-        let fd = libc::openat(dir.as_raw_fd(), name.as_ptr(), flags);
-        if fd < 0 {
-            return Err(Error::last_os_error());
-        }
+        let fd = uninterrupted(|| libc::openat(dir.as_raw_fd(), name.as_ptr(), flags))?;
         Ok(File::from_raw_fd(fd))
     }
 }
@@ -189,9 +201,9 @@ fn index_names(list: File, most: usize) -> std::io::Result<Vec<OsString>> {
 }
 
 /// Whether `name` in the open directory `dir` is a regular file, and its
-/// size. A link is not followed, and nothing is opened: an index that
+/// size; none when nothing has that name any more. A link is not followed, and nothing is opened: an index that
 /// cannot be read is still listed.
-fn look_at(dir: &File, name: &OsStr) -> std::io::Result<(bool, u64)> {
+fn look_at(dir: &File, name: &OsStr) -> std::io::Result<Option<(bool, u64)>> {
     let name = CString::new(name.as_bytes())?;
     // SAFETY: `dir` is open, `name` ends in a NUL, and zeros are a `stat`,
     // which the call only writes to.
@@ -199,13 +211,16 @@ fn look_at(dir: &File, name: &OsStr) -> std::io::Result<(bool, u64)> {
     let st = unsafe {
         let mut st = std::mem::zeroed::<libc::stat>();
         let nofollow = libc::AT_SYMLINK_NOFOLLOW;
-        if libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, nofollow) != 0 {
-            return Err(Error::last_os_error());
+        let looked =
+            uninterrupted(|| libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, nofollow));
+        match looked {
+            Ok(_) => st,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
         }
-        st
     };
     let file = st.st_mode & libc::S_IFMT == libc::S_IFREG;
-    Ok((file, if file { st.st_size as u64 } else { 0 }))
+    Ok(Some((file, if file { st.st_size as u64 } else { 0 })))
 }
 
 impl DirStore {
@@ -242,7 +257,10 @@ impl DirStore {
         }
         let mut out = Vec::new();
         for file in names {
-            let (regular, bytes) = look_at(&dir, &file).map_err(io)?;
+            // Deleted since its name was read: no entry of the commit.
+            let Some((regular, bytes)) = look_at(&dir, &file).map_err(io)? else {
+                continue;
+            };
             let refused = if !regular {
                 Some(Refused::NotAFile)
             } else if file.to_str().is_none() {
@@ -329,5 +347,53 @@ impl DirStore {
     /// The store's root.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_deleted_after_the_listing_is_nothing_and_no_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a.scip"), b"abc").unwrap();
+        let dir = File::open(tmp.path()).unwrap();
+        let look = |name: &str| look_at(&dir, OsStr::new(name)).unwrap();
+        assert_eq!(look("a.scip"), Some((true, 3)));
+        assert_eq!(look("gone.scip"), None);
+        // Another failure is still one.
+        let file = File::open(tmp.path().join("a.scip")).unwrap();
+        assert!(look_at(&file, OsStr::new("b.scip")).is_err());
+    }
+
+    #[test]
+    fn an_interrupted_call_is_made_again() {
+        let set_errno = |e: libc::c_int| {
+            // SAFETY: errno is this thread's own.
+            #[allow(unsafe_code)]
+            unsafe {
+                #[cfg(target_os = "linux")]
+                let errno = libc::__errno_location();
+                #[cfg(not(target_os = "linux"))]
+                let errno = libc::__error();
+                *errno = e;
+            }
+        };
+        let mut left = 3;
+        let got = uninterrupted(|| {
+            if left == 0 {
+                return 7;
+            }
+            left -= 1;
+            set_errno(libc::EINTR);
+            -1
+        });
+        assert_eq!((got.unwrap(), left), (7, 0));
+        let e = uninterrupted(|| {
+            set_errno(libc::EACCES);
+            -1
+        });
+        assert_eq!(e.unwrap_err().raw_os_error(), Some(libc::EACCES));
     }
 }

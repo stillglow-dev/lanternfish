@@ -444,6 +444,31 @@ fn an_index_without_its_metadata_first_is_refused() {
         read(&len(3, &len(1, b"s External#")), &lim()),
         Err(ScipError::NoMetadata)
     );
+    // Nothing goes before it: not an external symbol, not a field of
+    // another number, of any wire type.
+    let external = len(3, &len(1, b"s External#"));
+    for first in [
+        external,
+        len(9, b"x"),
+        int(9, 1),
+        vec![0x95, 0x03, 1, 2, 3, 4],
+    ] {
+        assert_eq!(
+            read(&cat(&[first.clone(), metadata(), d("a.go")]), &lim()),
+            Err(ScipError::NoMetadata),
+            "{first:?}"
+        );
+    }
+    // Two indexes in one file are not one index.
+    for twice in [
+        cat(&[metadata(), metadata(), d("a.go")]),
+        cat(&[metadata(), d("a.go"), metadata(), d("b.go")]),
+    ] {
+        assert_eq!(
+            read(&twice, &lim()),
+            Err(ScipError::Malformed("metadata twice"))
+        );
+    }
 }
 
 /// The format has no count and no end mark: a file cut between two
