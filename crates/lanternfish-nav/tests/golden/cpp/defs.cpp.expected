@@ -28,3 +28,5 @@ comment 1:1-1:38 "// Golden: every C++ definition form."
 string 2:10-2:18 "<string>"
 string 26:16-26:31 "R\"(raw string)\""
 string 49:47-49:50 "\"w\""
+imports Complete
+import string -> <none> 2:11

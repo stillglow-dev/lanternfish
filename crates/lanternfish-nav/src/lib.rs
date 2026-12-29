@@ -8,6 +8,8 @@
 //! - [`queries`]: per-grammar languages, the stock plus supplement
 //!   definition queries, comment and string kinds (§4.2).
 //! - [`extract`]: one parse into a [`NavRecord`] (§4.1).
+//! - [`imports`]: the import table of a parsed file, the input of
+//!   import-aware references; part of the record.
 //! - [`limits`]: `NavLimits` and the pre-scans (§4.4).
 //! - [`record`]: the record and its encoding (§4.5).
 //! - [`scheme`]: the nav scheme id (§6.2).
@@ -21,16 +23,20 @@
 mod crc;
 pub mod extract;
 pub mod file;
+pub mod imports;
 pub mod lang;
 pub mod limits;
 pub mod protocol;
 pub mod queries;
 pub mod record;
 pub mod scheme;
+pub mod scip;
+pub mod scip_store;
 pub mod supervisor;
 pub mod worker;
 
 pub use extract::{Extracted, extract};
+pub use imports::{Import, ImportStatus, ImportTable, Local};
 pub use lang::{Grammar, grammar_of};
 pub use limits::NavLimits;
 pub use record::{Def, DefKind, ErrorSpan, NavRecord, NonCode, RecordError, SpanClass, Status};

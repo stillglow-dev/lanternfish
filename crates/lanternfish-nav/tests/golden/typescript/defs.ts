@@ -1,4 +1,5 @@
 // Golden: every TypeScript definition form.
+import { readFile as rf } from "node:fs";
 function foo(): void {}
 function sig(a: number): number;
 interface Shape {

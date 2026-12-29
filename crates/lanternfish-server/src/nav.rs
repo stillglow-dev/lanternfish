@@ -48,7 +48,7 @@ use std::sync::Arc;
 
 use lanternfish_deps::Scope as DepScope;
 use lanternfish_deps::query::{self, Filters, Visible};
-use lanternfish_nav::{NavRecord, Status, grammar_of};
+use lanternfish_nav::{ImportStatus, NavRecord, Status, grammar_of};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -135,6 +135,30 @@ and counts always cover every row. Scope: repo (with ref), or \
 repos/refs/path as search_code, or deps_of_repo/dependents of a repo where \
 the server has a dependency graph.";
 
+/// What the default arm's instructions say of `from` and `imports`: in
+/// [`NAV_INSTRUCTIONS`], before its last sentence ([`nav_instructions`]).
+/// Short: with the history tools' paragraph the instructions must stay
+/// under the length a client cuts at. The argument's own description
+/// ([`add_import_labels`]) says each label and language.
+pub const NAV_IMPORTS_SENTENCES: &str = "\
+For same-named symbols, pass from, the defining module as imported \
+(std::fs, a/b.h): rows say if the file imports it; imports filters. \
+Keeping imported, in_module and unknown drops only not_imported (blind to \
+headers within headers and packages a build remaps). ";
+
+/// The nav paragraph of an arm that offers `from` and `imports`
+/// ([`crate::toolset::Arm::offers_import_labels`]).
+pub fn nav_instructions() -> String {
+    let at = NAV_INSTRUCTIONS
+        .rfind("Scope: repo")
+        .expect("the paragraph ends with its scopes");
+    format!(
+        "{}{NAV_IMPORTS_SENTENCES}{}",
+        &NAV_INSTRUCTIONS[..at],
+        &NAV_INSTRUCTIONS[at..]
+    )
+}
+
 /// Where a call looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -213,6 +237,1080 @@ impl Tier {
             Tier::Syntactic => "syntactic",
             Tier::Search => "search",
         }
+    }
+}
+
+/// Most bytes of `from`. The schema says the same number in words: its
+/// `maxLength` would count characters.
+pub const MAX_FROM_BYTES: usize = 256;
+
+/// What a file's own import table says about the module asked for with
+/// `from`. It is a label on a row and never drops one: `imports` filters
+/// explicitly, and the counts cover every row.
+///
+/// The module is matched as written: nothing is resolved to a repository,
+/// a package or a file, so the label is a function of the row's own file
+/// (its content, repository id and path) and the caller's argument alone.
+///
+/// A wrong [`ImportLabel::NotImported`] points a reader away from a true
+/// reference, so it is said only where nothing in the file speaks
+/// against it; every doubt is [`ImportLabel::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportLabel {
+    /// An import statement of the file names the module.
+    Imported,
+    /// No import names it, and the file's own place (its repository id
+    /// and path) ends as the module's name does, in two names at least: a
+    /// file of the module itself, which needs no import. A guess from
+    /// names, said as one.
+    InModule,
+    /// Every import of the file was read, none loads the module or may
+    /// lead to it, the file does not write the module's path in full, and
+    /// its place is not the module's.
+    ///
+    /// What it does not see: a C or C++ header reached through another
+    /// header; a build that maps a package to a directory of another name
+    /// (Python `package_dir`, a bundler's alias that looks like a
+    /// package); a name that some other module exports again.
+    NotImported,
+    /// The file may use the module, or its imports are not all known:
+    ///
+    /// - not parsed or parsed with errors, a load that the table does not
+    ///   list (`require`, `import(`, `__import__`, a Rust macro that can
+    ///   import, a C include that is not a path, a C++ module), or too
+    ///   many imports;
+    /// - an import that may be the module under another spelling: a
+    ///   relative one, one a build maps (`@/a`, `~/a`, `#a`), in C the
+    ///   same file name under another directory, in Rust a path that
+    ///   starts at a module of the crate;
+    /// - an import of a parent of the module, or of a name from a parent
+    ///   (`import os` for `os.path`), through which it may be reached;
+    /// - the module's path written out in the file (`std::fs::read()`), or
+    ///   a module that needs no import (`java.lang`);
+    /// - a place that has one name of the module and no more: `email` is a
+    ///   directory of many repositories, and not Python's module there.
+    Unknown,
+}
+
+impl ImportLabel {
+    /// Every label, in response order.
+    pub const ALL: [ImportLabel; 4] = [
+        ImportLabel::Imported,
+        ImportLabel::InModule,
+        ImportLabel::NotImported,
+        ImportLabel::Unknown,
+    ];
+
+    /// The response name.
+    pub const fn name(self) -> &'static str {
+        match self {
+            ImportLabel::Imported => "imported",
+            ImportLabel::InModule => "in_module",
+            ImportLabel::NotImported => "not_imported",
+            ImportLabel::Unknown => "unknown",
+        }
+    }
+}
+
+/// Whether `inner` is `outer` followed by `sep` and more: inside it, on a
+/// whole component.
+fn inside(inner: &[u8], outer: &[u8], sep: u8) -> bool {
+    inner.len() > outer.len() && inner.starts_with(outer) && inner[outer.len()] == sep
+}
+
+/// Whether the last part of a dotted Java name is written as a class is.
+fn class_name(name: &[u8]) -> bool {
+    let last = name.iter().rposition(|b| *b == b'.').map_or(0, |n| n + 1);
+    name.get(last).is_some_and(u8::is_ascii_uppercase)
+}
+
+/// What one import says about the module `from`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Loads {
+    /// It names the module, or something inside it.
+    Yes,
+    /// It may be a way to the module: a parent of it, or another spelling.
+    Maybe,
+    No,
+}
+
+impl Loads {
+    /// `Yes` or `Maybe`, else `No`.
+    fn of(yes: bool, maybe: bool) -> Loads {
+        match (yes, maybe) {
+            (true, _) => Loads::Yes,
+            (_, true) => Loads::Maybe,
+            _ => Loads::No,
+        }
+    }
+}
+
+/// Whether an import of `module` (with `member`, when the statement names
+/// one, or `wildcard`, when it brings every name) loads the module
+/// `from`, in `grammar`'s own terms.
+///
+/// - Everywhere: the module as written is `from`.
+/// - Java and Python, on whole dotted components:
+///   - `module.member` is `from` (`import a.b.C;` imports the class
+///     `a.b.C`; `from a import b` loads `a.b` when it is a module);
+///   - `module` is inside `from` (`import a.b.c` and
+///     `from a.b.c import d` load `a.b`; `import a.b.C.Inner;` and
+///     `import static a.b.C.m;` name the package `a.b`);
+///   - a wildcard import of `module`, with `from` inside it
+///     (`import a.b.*;` brings the class `a.b.C`; `from a import *` may
+///     bring `a.b`).
+///   - Java's packages do not nest: `import a.b.*;` brings no name of the
+///     package `a.b.c`, and an import from `a.b.c` none of `a.b`. A name
+///     that starts with a capital is taken for a class, and only a class
+///     directly in the package is brought; else it is a maybe.
+///   - Maybe: `from` is inside what is imported (`import os` for
+///     `os.path`, `import a.b.C;` for `a.b.C.Inner`). In Python also
+///     inside the module a member is taken from, since a package passes
+///     on names of its modules (`from json import JSONDecoder` for
+///     `json.decoder`), and a module of two names or more that `from`
+///     ends with (`import b.c` for `a.b.c`: where the top is, the path
+///     setting says).
+/// - JavaScript and TypeScript: `module` is a path inside the package
+///   `from` (`lodash/map` for `lodash`), and a `node:` prefix is the same
+///   module without it. Maybe: `from` is a path inside `module`, or the
+///   two differ in a file extension or a last `/index` alone.
+/// - Go, C and C++: nothing more. An import path names one package,
+///   and an `#include` one file.
+///
+/// Rust is not matched here but in [`rust_loads`].
+fn loads(
+    grammar: Grammar,
+    module: &[u8],
+    member: Option<&[u8]>,
+    wildcard: bool,
+    from: &[u8],
+) -> Loads {
+    if module == from {
+        return Loads::Yes;
+    }
+    match grammar {
+        Grammar::Java | Grammar::Python => {
+            // What follows `module.member` in `from`, when it starts so.
+            let after_member = member.and_then(|m| {
+                inside(from, module, b'.')
+                    .then(|| from[module.len() + 1..].strip_prefix(m))
+                    .flatten()
+            });
+            let parent = if grammar == Grammar::Python || member.is_none() {
+                inside(from, module, b'.')
+            } else {
+                after_member.is_some_and(|rest| rest.starts_with(b"."))
+            };
+            let tail = grammar == Grammar::Python
+                && module.contains(&b'.')
+                && !module.starts_with(b".")
+                && from
+                    .strip_suffix(module)
+                    .is_some_and(|head| head.ends_with(b"."));
+            let java = grammar == Grammar::Java;
+            // What follows `outer.` in `inner`, when it is inside.
+            let class_in = |inner: &[u8], outer: &[u8]| {
+                inner[outer.len() + 1..]
+                    .first()
+                    .is_some_and(u8::is_ascii_uppercase)
+            };
+            let holds = inside(module, from, b'.');
+            let brings = wildcard && inside(from, module, b'.');
+            Loads::of(
+                (holds && (!java || class_in(module, from) || class_name(from)))
+                    || (brings
+                        && (!java
+                            || (class_in(from, module)
+                                && !from[module.len() + 1..].contains(&b'.'))))
+                    || after_member == Some(b""),
+                parent || tail || holds || brings,
+            )
+        }
+        Grammar::JavaScript | Grammar::TypeScript | Grammar::Tsx => {
+            let module = module.strip_prefix(b"node:").unwrap_or(module);
+            let from = from.strip_prefix(b"node:").unwrap_or(from);
+            Loads::of(
+                module == from || inside(module, from, b'/'),
+                inside(from, module, b'/') || js_file(module) == js_file(from),
+            )
+        }
+        _ => Loads::No,
+    }
+}
+
+/// A JavaScript specifier without a file extension and a last `/index`,
+/// which the resolver may add.
+fn js_file(spec: &[u8]) -> &[u8] {
+    let bare = [
+        &b".d.ts"[..],
+        b".js",
+        b".mjs",
+        b".cjs",
+        b".jsx",
+        b".ts",
+        b".mts",
+        b".cts",
+        b".tsx",
+    ]
+    .iter()
+    .find_map(|x| spec.strip_suffix(*x))
+    .unwrap_or(spec);
+    bare.strip_suffix(b"/index").unwrap_or(bare)
+}
+
+/// Whether a module is written relative to the importing file (Python
+/// `.`, `..pkg`; JavaScript `./a`, `../a`, `/a`), or, in JavaScript, in a
+/// form that a build or a loader maps and that is no package name (`@/a`,
+/// `~/a`, `#a`, `$lib/a`, `npm:a`, `https:...`, `x!./a`, `./a?raw`). What
+/// it names is not in the table.
+fn relative(grammar: Grammar, module: &[u8]) -> bool {
+    match grammar {
+        Grammar::Python => module.starts_with(b"."),
+        Grammar::JavaScript | Grammar::TypeScript | Grammar::Tsx => {
+            let module = module.strip_prefix(b"node:").unwrap_or(module);
+            matches!(module.first(), Some(b'.' | b'/' | b'~' | b'#' | b'$'))
+                || module.starts_with(b"@/")
+                || module.iter().any(|b| matches!(b, b':' | b'!' | b'?'))
+        }
+        _ => false,
+    }
+}
+
+/// A relative Python import (`.`, `..pkg`, with `member` or a
+/// `wildcard`), resolved against the importing file's own place: its
+/// repository id and path, as [`place_of`] reads them.
+///
+/// One dot is the file's directory, each further dot one directory up;
+/// the names after the dots, then the member, follow. Where the
+/// top-level package starts is not known, so the resolved names load
+/// `from` when `from`'s dotted names appear in them as a run: any
+/// directory may be the root, and an import of `a.b.c` loads `a.b`. They
+/// may lead to it when they, or the package the member is taken from,
+/// end with a parent of `from`. A `from` of one name is a top-level
+/// package or module. A relative import names nothing at the top, and that
+/// a directory above the file has the name says little: such an import may
+/// lead to it at most.
+/// A `from` that is not a dotted name of identifiers is no Python
+/// module, and no relative import is it.
+fn python_relative(
+    module: &[u8],
+    member: Option<&[u8]>,
+    wildcard: bool,
+    place: (&str, &str),
+    from: &[u8],
+) -> Loads {
+    let ident = |p: &[u8]| {
+        !p.is_empty()
+            && p.iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b >= 0x80)
+    };
+    let want: Vec<&[u8]> = from.split(|b| *b == b'.').collect();
+    if !want.iter().all(|p| ident(p)) {
+        return Loads::No;
+    }
+    let dots = module.iter().take_while(|b| **b == b'.').count();
+    let (repo, path) = place;
+    let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+    let mut names: Vec<&[u8]> = repo
+        .split('/')
+        .chain(dir.split('/'))
+        .filter(|p| !p.is_empty())
+        .map(str::as_bytes)
+        .collect();
+    // The repository id's parts are not Python packages to climb out of.
+    let depth = dir.split('/').filter(|p| !p.is_empty()).count();
+    if dots == 0 || dots - 1 > depth {
+        return Loads::Maybe;
+    }
+    names.truncate(names.len() - (dots - 1));
+    names.extend(
+        module[dots..]
+            .split(|b| *b == b'.')
+            .filter(|p| !p.is_empty()),
+    );
+    let package_len = names.len();
+    names.extend(member);
+    if names.windows(want.len()).any(|w| w == want.as_slice()) {
+        return Loads::of(want.len() > 1, true);
+    }
+    // A star import brings names that are not written: `from` may be
+    // one more name under the package.
+    if wildcard && want.len() > 1 && names[..package_len].ends_with(&want[..want.len() - 1]) {
+        return Loads::Yes;
+    }
+    let parent = (1..want.len())
+        .any(|k| names.ends_with(&want[..k]) || names[..package_len].ends_with(&want[..k]));
+    Loads::of(false, wildcard || parent)
+}
+
+/// Whether a C or C++ include of `module` may be the header `from`
+/// under another spelling: the same file name with other directories
+/// before it (`stream.h`, `../codec/stream.h` for `codec/stream.h`).
+/// Where an include is looked up is the build's business.
+fn c_may_be(module: &[u8], from: &[u8]) -> bool {
+    let name = |p: &'_ [u8]| {
+        let cut = p.iter().rposition(|b| matches!(b, b'/' | b'\\'));
+        cut.map_or(0, |n| n + 1)
+    };
+    module[name(module)..] == from[name(from)..]
+}
+
+// ---- Rust paths ----
+
+/// Whether `path` starts with `prefix` on whole `::` names.
+fn rust_within(path: &[u8], prefix: &[u8]) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"::"))
+}
+
+/// The names of a path, each without the `r#` of a raw identifier.
+fn rust_names(path: &[u8]) -> Vec<&[u8]> {
+    let mut names = Vec::new();
+    let mut rest = path;
+    while let Some(n) = rest.windows(2).position(|w| w == b"::") {
+        names.push(&rest[..n]);
+        rest = &rest[n + 2..];
+    }
+    names.push(rest);
+    for n in &mut names {
+        *n = n.strip_prefix(b"r#").unwrap_or(n);
+    }
+    names
+}
+
+/// The crates whose items are one library's under three names.
+fn rust_std(name: &[u8]) -> bool {
+    matches!(name, b"std" | b"core" | b"alloc")
+}
+
+/// Whether `name` is a public module at the root of the standard library,
+/// by what `std`, `core` and `alloc` document. A name that is not listed (a
+/// macro, a primitive, a newer module) is only not known to be one.
+/// `prelude` is left out: it is there to pass names on.
+fn rust_std_module(name: &[u8]) -> bool {
+    const MODULES: [&[u8]; 47] = [
+        b"alloc",
+        b"any",
+        b"arch",
+        b"array",
+        b"ascii",
+        b"backtrace",
+        b"borrow",
+        b"boxed",
+        b"cell",
+        b"char",
+        b"clone",
+        b"cmp",
+        b"collections",
+        b"convert",
+        b"default",
+        b"env",
+        b"error",
+        b"f32",
+        b"f64",
+        b"ffi",
+        b"fmt",
+        b"fs",
+        b"future",
+        b"hash",
+        b"hint",
+        b"io",
+        b"iter",
+        b"marker",
+        b"mem",
+        b"net",
+        b"num",
+        b"ops",
+        b"option",
+        b"os",
+        b"panic",
+        b"path",
+        b"pin",
+        b"process",
+        b"ptr",
+        b"rc",
+        b"result",
+        b"slice",
+        b"str",
+        b"string",
+        b"sync",
+        b"thread",
+        b"time",
+    ];
+    MODULES.contains(&name)
+}
+
+/// Whether the names of one path start with the other's: the shorter is
+/// the other, or on the way to it.
+fn rust_along(a: &[&[u8]], b: &[&[u8]]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x == y)
+}
+
+/// Whether `path` may name what `from` names, or a path inside it or on
+/// the way to it, although it is spelled otherwise. Where the file is in
+/// its crate is not in the table, so:
+///
+/// - `self::p` and `super::p` are `m::p` for a module `m` that is not
+///   known and may be inside `from`: always;
+/// - `crate::p` is `x::p` for the crate's own name `x`: `p` is compared
+///   with `from` after its first name, and with all of it, since a file
+///   of the 2015 edition writes `p` alone for it;
+/// - `p` may start at a module of the crate (`mod codec; use codec::X;`,
+///   and every path of the 2015 edition): it is compared with every end
+///   of `from`;
+/// - a `from` that is itself written `crate::p` is compared with `path`
+///   after its first name;
+/// - `std::p`, `core::p` and `alloc::p` are compared as one.
+fn rust_other_spelling(path: &[u8], from: &[u8]) -> bool {
+    let (path, from) = (rust_names(path), rust_names(from));
+    match path[0] {
+        b"self" | b"super" => true,
+        b"crate" => rust_along(&path[1..], &from[1..]) || rust_along(&path[1..], &from),
+        first => {
+            (1..from.len()).any(|k| rust_along(&path, &from[k..]))
+                || (from[0] == b"crate" && path.len() > 1 && rust_along(&path[1..], &from[1..]))
+                || (rust_std(first) && rust_std(from[0]) && rust_along(&path[1..], &from[1..]))
+        }
+    }
+}
+
+/// Whether a Rust import of `path` loads `from`. `path` is the whole
+/// path the import names, `module::member`, with the module as
+/// [`lanternfish_nav::imports::rust_path`] reads its range; `from` is
+/// without a leading `::`. Neither is empty, and neither has an `r#`.
+///
+/// Yes: the path is `from` or continues it (`a::b` is imported by
+/// `use a::b;`, `use a::b::C;`, `use a::b::{C};` and `use a::b::*;`).
+/// Maybe: `from` continues the path (`use a::b;` and `use a::b::*;` for
+/// `a::b::c`), or [`rust_other_spelling`].
+fn rust_loads(path: &[u8], from: &[u8]) -> Loads {
+    Loads::of(
+        rust_within(path, from),
+        rust_within(from, path) || rust_other_spelling(path, from),
+    )
+}
+
+/// `path` without the `r#` of its raw identifiers.
+fn rust_plain(path: &[u8]) -> Vec<u8> {
+    rust_names(path).join(&b"::"[..])
+}
+
+/// The label of a Rust file whose table `t` lists its imports; `from` is
+/// [`rust_plain`] and without a leading `::`. `crate_at` says whether the
+/// file's place names the crate of `from`.
+fn rust_import_label(
+    t: &lanternfish_nav::ImportTable,
+    content: &[u8],
+    from: &[u8],
+    crate_at: bool,
+) -> ImportLabel {
+    use lanternfish_nav::imports::{MAX_RUST_MODULE_BYTES, rust_path};
+    if from.is_empty() {
+        return ImportLabel::Unknown;
+    }
+    let mut unsure = t.status != ImportStatus::Complete;
+    let mut path = Vec::new();
+    // A group's module ranges overlap: a table is written with at most
+    // this many bytes of them, and no more are read back.
+    let mut budget = MAX_RUST_MODULE_BYTES;
+    for i in &t.items {
+        // A range outside this content, or one that does not spell a
+        // path: the record is not this file's.
+        let read = i.module.get(content).is_some_and(|module| {
+            budget.checked_sub(module.len()).is_some_and(|left| {
+                budget = left;
+                rust_path(module, &mut path)
+            })
+        });
+        if !read {
+            return ImportLabel::Unknown;
+        }
+        let mut whole = rust_plain(&path);
+        if let Some(m) = i.member {
+            let Some(m) = m.get(content) else {
+                return ImportLabel::Unknown;
+            };
+            // A module passes on names of the modules inside it
+            // (`use a::B;` for `a::b`, which holds `B`). `use crate::B;`
+            // says so of every module of the crate: only where the
+            // file's place names it.
+            // A module of the standard library passes on no name of
+            // another (`use std::fmt;` for `std::fs`).
+            let m = m.strip_prefix(b"r#").unwrap_or(m);
+            unsure |= (whole != b"crate" || crate_at)
+                && !(rust_std(&whole) && rust_std_module(m) && rust_std(rust_names(from)[0]))
+                && rust_loads(&whole, from) != Loads::No;
+            whole.extend_from_slice(b"::");
+            whole.extend_from_slice(m);
+        }
+        match rust_loads(&whole, from) {
+            Loads::Yes => return ImportLabel::Imported,
+            Loads::Maybe => unsure = true,
+            Loads::No => {}
+        }
+    }
+    if unsure {
+        ImportLabel::Unknown
+    } else {
+        ImportLabel::NotImported
+    }
+}
+
+/// Whether the bytes of a Rust file write a path to `from` that is no
+/// import: `std::fs::read()` and `crate::codec::f()` need none. One pass
+/// over the file's paths (names joined by `::`, blanks between), those in
+/// comments and strings included: a hit too many costs a reader one row.
+///
+/// A path names `from` when it holds `from`'s names as a run, or after
+/// `crate`, `self`, `super` or nothing continues at an end of it.
+/// A path that starts with a name an import of the file binds (`bound`)
+/// is that import's, which the table has already answered for.
+fn rust_writes(content: &[u8], from: &[u8], bound: &dyn Fn(&[u8]) -> bool) -> bool {
+    let want = rust_names(from);
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80;
+    let blanks = |mut i: usize| {
+        while content.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    let same = |a: &[u8], b: &[u8]| a == b || (rust_std(a) && rust_std(b));
+    let mut path: Vec<&[u8]> = Vec::new();
+    let mut i = 0;
+    while i < content.len() {
+        if !word(content[i]) {
+            i += 1;
+            continue;
+        }
+        // A path, from its first name on. One that continues something
+        // that is no name (`<T>::a`) starts with a name nobody binds.
+        path.clear();
+        loop {
+            let start = i;
+            while i < content.len() && word(content[i]) {
+                i += 1;
+            }
+            // `r#name` is `name`.
+            if &content[start..i] == b"r"
+                && content.get(i) == Some(&b'#')
+                && content.get(i + 1).is_some_and(|b| word(*b))
+            {
+                i += 1;
+                continue;
+            }
+            path.push(&content[start..i]);
+            let sep = blanks(i);
+            let next = blanks(sep + 2);
+            let raw = content[next.min(content.len())..].starts_with(b"r#");
+            if content[sep.min(content.len())..].starts_with(b"::")
+                && (raw || content.get(next).is_some_and(|b| word(*b)))
+            {
+                i = next;
+            } else {
+                break;
+            }
+        }
+        // The whole name of the module, with more after it when it is one
+        // name alone: `serde::to_string`, not the word `serde`.
+        let whole = path.windows(want.len()).enumerate().any(|(at, w)| {
+            same(w[0], want[0]) && w[1..] == want[1..] && (want.len() > 1 || at + 1 < path.len())
+        });
+        if whole {
+            return true;
+        }
+        let (first, rest) = (path[0], &path[1..]);
+        let end_of = |p: &[&[u8]], more: bool| {
+            (1..want.len())
+                .any(|k| p.starts_with(&want[k..]) && p.len() >= want.len() - k + usize::from(more))
+        };
+        let other = match first {
+            b"crate" => want.len() > 1 && rest.starts_with(&want[1..]),
+            b"self" | b"super" => {
+                let up = rest.iter().take_while(|n| **n == b"super").count();
+                end_of(&rest[up..], false)
+            }
+            _ => {
+                (end_of(&path, true) && !bound(first))
+                    || (want[0] == b"crate" && want.len() > 1 && rest.starts_with(&want[1..]))
+            }
+        };
+        if other {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `content` spells the dotted name `parts` on whole names, with
+/// blanks (and line continuations) around the dots or none.
+fn dotted_in(content: &[u8], parts: &[&[u8]]) -> bool {
+    let word = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    let blanks = |mut i: usize| {
+        while content
+            .get(i)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'\\')
+        {
+            i += 1;
+        }
+        i
+    };
+    let Some((first, rest)) = parts.split_first() else {
+        return false;
+    };
+    memchr::memmem::find_iter(content, first).any(|s| {
+        if s > 0 && word(content.get(s - 1)) {
+            return false;
+        }
+        let mut at = s + first.len();
+        for p in rest {
+            at = blanks(at);
+            if content.get(at) != Some(&b'.') {
+                return false;
+            }
+            at = blanks(at + 1);
+            if !content[at..].starts_with(p) {
+                return false;
+            }
+            at += p.len();
+        }
+        !word(content.get(at))
+    })
+}
+
+/// Whether a `package` clause of the Java file `content` names a package
+/// that `from` is or is inside: the file's own package needs no import.
+/// The language allows blanks around the dots (`package a . b ;`); a
+/// comment there is not read, and counts as the package.
+fn java_package_of(content: &[u8], from: &[u8]) -> bool {
+    let word = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    memchr::memmem::find_iter(content, b"package").any(|s| {
+        let mut rest = &content[s + b"package".len()..];
+        if word(rest.first()) {
+            return false;
+        }
+        // Along `from`, one name at a time: it ends at the first that
+        // differs.
+        for part in from.split(|b| *b == b'.') {
+            rest = rest.trim_ascii_start();
+            if rest.starts_with(b"/") {
+                return matches!(rest.get(1), Some(b'/' | b'*'));
+            }
+            match rest.strip_prefix(part) {
+                Some(after) if !word(after.first()) => rest = after.trim_ascii_start(),
+                _ => return false,
+            }
+            match rest.split_first() {
+                Some((b';', _)) => return true,
+                Some((b'.', after)) => rest = after,
+                Some((b'/', after)) => return matches!(after.first(), Some(b'/' | b'*')),
+                _ => return false,
+            }
+        }
+        false
+    })
+}
+
+/// Whether the file `content` writes the module `from` out without
+/// importing it, as `grammar`'s language writes a path: the dotted name in
+/// Java and Python, a path in Rust ([`rust_writes`]), the specifier in
+/// quotes in JavaScript and TypeScript (`declare module "m"`,
+/// `jest.mock("m")`). The bytes alone are looked at: a comment or a string
+/// counts too.
+fn writes_out(
+    grammar: Grammar,
+    t: &lanternfish_nav::ImportTable,
+    content: &[u8],
+    from: &[u8],
+) -> bool {
+    match grammar {
+        Grammar::Java | Grammar::Python => {
+            let parts: Vec<&[u8]> = from.split(|b| *b == b'.').collect();
+            if parts.iter().any(|p| p.is_empty()) {
+                return false;
+            }
+            if grammar == Grammar::Java {
+                // A class of the unnamed package is one name.
+                return dotted_in(content, &parts) || java_package_of(content, from);
+            }
+            if parts.len() > 1 {
+                return dotted_in(content, &parts);
+            }
+            // `mock.patch("requests.get")` loads its module; the bare name
+            // without an import is another thing.
+            memchr::memmem::find_iter(content, from).any(|s| {
+                s > 0
+                    && matches!(content[s - 1], b'"' | b'\'')
+                    && content.get(s + from.len()) == Some(&b'.')
+            })
+        }
+        Grammar::JavaScript | Grammar::TypeScript | Grammar::Tsx => {
+            let from = from.strip_prefix(b"node:").unwrap_or(from);
+            memchr::memmem::find_iter(content, from).any(|s| {
+                let before = &content[..s];
+                let before = before.strip_suffix(b"node:").unwrap_or(before);
+                matches!(before.last(), Some(b'"' | b'\'' | b'`'))
+                    && matches!(
+                        content.get(s + from.len()),
+                        Some(b'"' | b'\'' | b'`' | b'/')
+                    )
+            })
+        }
+        Grammar::Rust => {
+            let bound: std::collections::HashSet<&[u8]> = t
+                .items
+                .iter()
+                .filter_map(|i| match i.local {
+                    lanternfish_nav::Local::Named(s) => s.get(content),
+                    _ => None,
+                })
+                .map(|n| n.strip_prefix(b"r#").unwrap_or(n))
+                .collect();
+            rust_writes(content, from, &|n| bound.contains(n))
+        }
+        Grammar::Go | Grammar::C | Grammar::Cpp => false,
+    }
+}
+
+/// Whether a file may use `from` with no import of it at all: the
+/// language brings it into every file, or `from` is relative and names
+/// nothing on its own.
+fn needs_no_import(grammar: Grammar, from: &[u8]) -> bool {
+    match grammar {
+        Grammar::Java => from == b"java.lang" || inside(from, b"java.lang", b'.'),
+        Grammar::Python => {
+            matches!(from, b"builtins" | b"__builtin__" | b"__builtins__")
+                || inside(from, b"builtins", b'.')
+                || relative(grammar, from)
+        }
+        Grammar::JavaScript | Grammar::TypeScript | Grammar::Tsx => relative(grammar, from),
+        Grammar::Go => from == b"builtin",
+        Grammar::Rust => {
+            let names = rust_names(from);
+            matches!(names[0], b"self" | b"super")
+                || (rust_std(names[0])
+                    && names.get(1).is_none_or(|n| {
+                        // The modules the prelude takes its names from.
+                        matches!(
+                            *n,
+                            b"borrow"
+                                | b"boxed"
+                                | b"clone"
+                                | b"cmp"
+                                | b"convert"
+                                | b"default"
+                                | b"fmt"
+                                | b"future"
+                                | b"hash"
+                                | b"iter"
+                                | b"macros"
+                                | b"marker"
+                                | b"mem"
+                                | b"ops"
+                                | b"option"
+                                | b"prelude"
+                                | b"primitive"
+                                | b"result"
+                                | b"string"
+                                | b"vec"
+                        )
+                    }))
+        }
+        Grammar::C | Grammar::Cpp => false,
+    }
+}
+
+/// The parts of a file's place and of a module, as [`place_of`] compares
+/// them.
+struct Parts<'a> {
+    module: Vec<&'a str>,
+    /// `repo/dir`, and the file's own name where a file is a module.
+    place: Vec<&'a str>,
+    /// How many of `place` are the repository id's.
+    repo: usize,
+    grammar: Grammar,
+}
+
+impl<'a> Parts<'a> {
+    fn new(grammar: Grammar, repo: &'a str, path: &'a str, from: &'a str) -> Parts<'a> {
+        let sep = match grammar {
+            Grammar::Java | Grammar::Python => ".",
+            Grammar::Rust => "::",
+            _ => "/",
+        };
+        let module = from
+            .split(sep)
+            .filter(|p| !p.is_empty())
+            .map(|p| p.strip_prefix("r#").unwrap_or(p))
+            .collect();
+        let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+        // Cargo's own layout: `src` is no module.
+        let named = |p: &&str| !p.is_empty() && !(grammar == Grammar::Rust && *p == "src");
+        let mut place: Vec<&str> = repo.split('/').filter(named).collect();
+        let repo = place.len();
+        place.extend(dir.split('/').filter(named));
+        if matches!(grammar, Grammar::Python | Grammar::Rust) {
+            let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
+            if !matches!(stem, "__init__" | "mod" | "lib" | "main") {
+                place.push(stem);
+            }
+        }
+        Parts {
+            module,
+            place,
+            repo,
+            grammar,
+        }
+    }
+
+    /// One part is the other; a crate `a-b` is `a_b` in a path.
+    fn same(&self, a: &str, b: &str) -> bool {
+        a == b
+            || (self.grammar == Grammar::Rust
+                && a.len() == b.len()
+                && a.bytes()
+                    .zip(b.bytes())
+                    .all(|(x, y)| x == y || (matches!(x, b'-' | b'_') && matches!(y, b'-' | b'_'))))
+    }
+
+    fn run(&self, a: &[&str], b: &[&str]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| self.same(x, y))
+    }
+
+    /// The place names the first part of the module, a Rust crate.
+    fn names_crate(&self) -> bool {
+        self.module
+            .first()
+            .is_some_and(|c| self.place.iter().any(|p| self.same(p, c)))
+    }
+}
+
+/// What a file's place says of a module: a file of a package uses the
+/// package's names with no import, so "no import names it" says nothing
+/// there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// Two names agree: a file of the module.
+    In,
+    /// Too little for that, too much to rule it out.
+    May,
+    Elsewhere,
+}
+
+/// Whether a file is, by its place, inside the module `from`.
+///
+/// The module's parts (split on `/`, on `.` for Java and Python, on `::`
+/// for Rust) are compared, from the end, with the parts of `repo/dir` (for
+/// Rust without `src`, and with `-` as `_`), plus the file's own name
+/// without its extension where a file is a module (Python, Rust; not
+/// `__init__`, `mod`, `lib` or `main`). It is [`Place::In`] when the last
+/// two parts agree. One part that agrees is a name that many directories
+/// have (`email`, `log`): for a module of one part that is
+/// [`Place::May`]. In the dotted languages `from` may also name a member of
+/// the module (a class, a function), so it is tried without its last part
+/// too. Go has rules of its own ([`go_place`]).
+///
+/// Names only, and only the row's own: nothing is read or resolved. It
+/// can be wrong both ways (a vendored copy, a module whose directory is
+/// named otherwise), which is why the answer is a label of its own.
+fn place_of(p: &Parts<'_>) -> Place {
+    if p.grammar == Grammar::Go {
+        return go_place(p);
+    }
+    let agrees = |module: &[&str]| {
+        let need = module.len().min(2);
+        let ends = need > 0
+            && p.place.len() >= need
+            && p.run(
+                &module[module.len() - need..],
+                &p.place[p.place.len() - need..],
+            );
+        match (ends, need) {
+            (true, 2) => Place::In,
+            (true, _) => Place::May,
+            _ => Place::Elsewhere,
+        }
+    };
+    let member_form = matches!(p.grammar, Grammar::Java | Grammar::Python | Grammar::Rust);
+    let whole = agrees(&p.module);
+    if whole == Place::Elsewhere && member_form && p.module.len() > 1 {
+        return agrees(&p.module[..p.module.len() - 1]);
+    }
+    whole
+}
+
+/// `v1`, `v2`: a part of a Go import path that is a major version, or a
+/// package directory of that name (`k8s.io/api/core/v1`).
+fn go_version(p: &str) -> bool {
+    p.len() > 1 && p.starts_with('v') && p[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// [`place_of`] for Go, where a directory is a package and the import path
+/// is the module's path and the directory in it.
+///
+/// A version part is compared like any other, and passed over where the
+/// place lacks it: the files of `example.com/m/v2` are at the module's root
+/// or in its `v2`. It never counts as one of the two names that agree
+/// (every `core/v1` would be every other). Passed over, it makes a guess of
+/// what is said where no such module path exists (`v0`, `v1`), or where the
+/// last part names a directory more likely than a version (`core/v2` for a
+/// file in `core`).
+///
+/// The module's path need not be the repository's (`k8s.io/api` in
+/// `kubernetes/api`), so a file whose whole directory in the repository ends
+/// the import path may be of the package, as may one at the root of a
+/// repository whose own name does.
+fn go_place(p: &Parts<'_>) -> Place {
+    let dir = p.place.len() - p.repo;
+    let (mut i, mut j) = (p.module.len(), p.place.len());
+    let (mut names, mut sure) = (0, true);
+    while i > 0 {
+        let part = p.module[i - 1];
+        // `gopkg.in/yaml.v3`: the version is in the name.
+        let bare = part
+            .rsplit_once('.')
+            .map_or(part, |(n, v)| if go_version(v) { n } else { part });
+        if j > 0 && (p.place[j - 1] == part || p.place[j - 1] == bare) {
+            j -= 1;
+            names += usize::from(!go_version(part));
+        } else if go_version(part) {
+            sure &= !matches!(part, "v0" | "v1") && (i < p.module.len() || dir == 0);
+        } else {
+            break;
+        }
+        i -= 1;
+    }
+    let agreed = p.place.len() - j;
+    if names >= 2 && sure {
+        Place::In
+    } else if names >= 2 || agreed >= dir.max(1) || (p.module.len() == 1 && names == 1) {
+        Place::May
+    } else {
+        Place::Elsewhere
+    }
+}
+
+/// Whether a file that is not [`Place::In`] may still be of the module by
+/// its place, in a language whose packages pass on names of the files
+/// under them:
+///
+/// - Python, Rust, JavaScript and TypeScript: a directory of the place is
+///   the module (`json/decoder.py` for `json`), by its last two parts or
+///   its only one; a `from` of three parts or more is tried without its
+///   last too, as a member. A scoped package is found by its own name
+///   (`packages/ui` for `@acme/ui`);
+/// - Rust: a part of the place is the module's own name. A crate's
+///   directory need not be named as the crate.
+fn may_be_in_module(p: &Parts<'_>) -> bool {
+    let under = |module: &[&str]| {
+        let tail = &module[module.len() - module.len().min(2)..];
+        !tail.is_empty() && p.place.windows(tail.len()).any(|w| p.run(w, tail))
+    };
+    let named = |part: Option<&&str>| part.is_some_and(|m| p.place.iter().any(|x| p.same(x, m)));
+    let n = p.module.len();
+    match p.grammar {
+        Grammar::Python => under(&p.module) || (n > 2 && under(&p.module[..n - 1])),
+        Grammar::Rust => named(p.module.last()) || (n > 2 && named(p.module.get(n - 2))),
+        Grammar::JavaScript | Grammar::TypeScript | Grammar::Tsx => match p.module.first() {
+            Some(scope) if scope.starts_with('@') => named(p.module.get(1)),
+            _ => under(&p.module),
+        },
+        Grammar::Go | Grammar::Java | Grammar::C | Grammar::Cpp => false,
+    }
+}
+
+/// The label of a file with nav source `src` and content `content` at
+/// `place` (its repository id and path).
+///
+/// First its imports ([`table_label`]). Where every one of them was read
+/// and none may load `from`, the file's place and its text are looked at:
+/// `not_imported` is what is left when neither names the module.
+fn import_label(
+    src: &Source,
+    grammar: Option<Grammar>,
+    content: &[u8],
+    place: (&str, &str),
+    from: &str,
+) -> ImportLabel {
+    let (Source::Parsed(rec), Some(grammar)) = (src, grammar) else {
+        return ImportLabel::Unknown;
+    };
+    // A leading `::` is not part of a Rust path, here or in the file, and
+    // a raw identifier is its name.
+    let plain;
+    let named = if grammar == Grammar::Rust {
+        plain = rust_plain(from.strip_prefix("::").unwrap_or(from).as_bytes());
+        plain.as_slice()
+    } else {
+        from.as_bytes()
+    };
+    let parts = Parts::new(grammar, place.0, place.1, from);
+    let at = place_of(&parts);
+    match table_label(&rec.imports, grammar, content, place, &parts, named) {
+        ImportLabel::NotImported if at == Place::In => ImportLabel::InModule,
+        ImportLabel::NotImported
+            if at == Place::May
+                || needs_no_import(grammar, named)
+                || may_be_in_module(&parts)
+                || writes_out(grammar, &rec.imports, content, named) =>
+        {
+            ImportLabel::Unknown
+        }
+        l => l,
+    }
+}
+
+/// What the import table `t` alone says: `not_imported` only when every
+/// import was read, none loads `from`, none may, and none is relative
+/// with an unknown target.
+fn table_label(
+    t: &lanternfish_nav::ImportTable,
+    grammar: Grammar,
+    content: &[u8],
+    place: (&str, &str),
+    parts: &Parts<'_>,
+    from: &[u8],
+) -> ImportLabel {
+    if !matches!(t.status, ImportStatus::Complete | ImportStatus::Dynamic) {
+        return ImportLabel::Unknown;
+    }
+    if grammar == Grammar::Rust {
+        return rust_import_label(t, content, from, parts.names_crate());
+    }
+    let c_family = matches!(grammar, Grammar::C | Grammar::Cpp);
+    let mut unsure = t.status != ImportStatus::Complete;
+    for i in &t.items {
+        // A range outside this content: the record is not this file's.
+        let Some(module) = i.module.get(content) else {
+            return ImportLabel::Unknown;
+        };
+        let member = match i.member {
+            Some(m) => match m.get(content) {
+                Some(m) => Some(m),
+                None => return ImportLabel::Unknown,
+            },
+            None => None,
+        };
+        let wildcard = matches!(i.local, lanternfish_nav::Local::Wildcard);
+        let mut says = loads(grammar, module, member, wildcard, from);
+        if says != Loads::Yes && relative(grammar, module) {
+            // Relative and not the same spelling: it may still be `from`.
+            says = if grammar == Grammar::Python {
+                python_relative(module, member, wildcard, place, from)
+            } else {
+                Loads::Maybe
+            };
+        }
+        match says {
+            Loads::Yes => return ImportLabel::Imported,
+            Loads::Maybe => unsure = true,
+            Loads::No => unsure |= c_family && c_may_be(module, from),
+        }
+    }
+    if unsure {
+        ImportLabel::Unknown
+    } else {
+        ImportLabel::NotImported
     }
 }
 
@@ -301,6 +1399,61 @@ pub struct NavArgs {
     /// and the web UI only).
     #[serde(default)]
     pub cursor: Option<String>,
+    /// A module as an import statement writes it: every row is labelled
+    /// by whether its file imports it. The default arm only, as `imports`;
+    /// both are last, so that a list of arguments keeps its order.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Keep only rows with these import labels (needs `from`; counts
+    /// still cover every row).
+    #[serde(default)]
+    pub imports: Option<Vec<ImportLabel>>,
+}
+
+/// The arguments of an arm that does not offer `from` and `imports`.
+mod unlabelled {
+    use super::{Deserialize, Format, NavScope, Role};
+
+    /// [`super::NavArgs`] without the two: here they are unknown fields,
+    /// refused in the words of any other. The other fields are the same, in
+    /// the same order, and so is the type's name, which serde says when the
+    /// arguments are no object (`expected struct NavArgs`; a `rename` does
+    /// not change that text).
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)] // parsed for the refusal alone
+    pub(super) struct NavArgs {
+        symbol: String,
+        #[serde(default)]
+        repo: Option<String>,
+        #[serde(default, rename = "ref")]
+        ref_name: Option<String>,
+        #[serde(default)]
+        scope: Option<NavScope>,
+        #[serde(default)]
+        repos: Option<Vec<String>>,
+        #[serde(default)]
+        refs: Option<Vec<String>>,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        roles: Option<Vec<Role>>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        snapshot: Option<String>,
+        #[serde(default)]
+        response_format: Option<Format>,
+        #[serde(default)]
+        cursor: Option<String>,
+    }
+}
+
+/// Refuse the arguments of `lf_nav_definitions` or `lf_nav_references`
+/// that an arm without the import labels
+/// ([`crate::toolset::Arm::offers_import_labels`]) does not know.
+pub(crate) fn refuse_import_labels(args: &Value) -> Result<(), ToolError> {
+    parse::<unlabelled::NavArgs>(args).map(drop)
 }
 
 /// Arguments after the checks that need no snapshot.
@@ -312,6 +1465,10 @@ pub struct Checked {
     pub scope: NavScope,
     /// Sorted, deduplicated.
     pub roles: Option<Vec<Role>>,
+    /// The module of `from`.
+    pub from: Option<String>,
+    /// Sorted, deduplicated.
+    pub imports: Option<Vec<ImportLabel>>,
     /// Rows returned.
     pub limit: usize,
     /// The literal (and the path filter).
@@ -352,6 +1509,39 @@ pub fn check(a: &NavArgs, has_graph: bool) -> Result<Checked, ToolError> {
             r.sort();
             r.dedup();
             Some(r)
+        }
+    };
+    if let Some(f) = &a.from {
+        if f.is_empty() {
+            return Err(invalid("from is empty").hint("omit from for no import labels"));
+        }
+        if f.len() > MAX_FROM_BYTES {
+            return Err(invalid(format!("from is over {MAX_FROM_BYTES} bytes")));
+        }
+        // `from` is echoed in the text: nothing in it may break a line,
+        // turn the text around or show nothing.
+        if f.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || crate::meta::is_format(c))
+        {
+            return Err(
+                invalid("from has whitespace or a control or format character")
+                    .hint("pass the module as the import statement writes it, e.g. encoding/json"),
+            );
+        }
+    }
+    let imports = match &a.imports {
+        None => None,
+        Some(_) if a.from.is_none() => {
+            return Err(invalid("imports needs from").hint("name the module with from"));
+        }
+        Some(l) if l.is_empty() => {
+            return Err(invalid("imports is empty").hint("omit imports for every row"));
+        }
+        Some(l) => {
+            let mut l = l.clone();
+            l.sort();
+            l.dedup();
+            Some(l)
         }
     };
     let scope = a.scope.unwrap_or(if a.repo.is_some() {
@@ -403,6 +1593,8 @@ pub fn check(a: &NavArgs, has_graph: bool) -> Result<Checked, ToolError> {
         symbol: sym.clone(),
         scope,
         roles,
+        from: a.from.clone(),
+        imports,
         limit,
         program,
     })
@@ -649,6 +1841,9 @@ pub struct NavRow {
     /// The nav grammar of the path, if it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grammar: Option<&'static str>,
+    /// With `from`: what the file's imports say about that module.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub import: Option<ImportLabel>,
 }
 
 /// Exact counts over the uncut, post-ACL set.
@@ -668,6 +1863,10 @@ pub struct Counts {
     pub by_role: BTreeMap<&'static str, u64>,
     /// Per tier (both listed).
     pub by_tier: BTreeMap<&'static str, u64>,
+    /// With `from`: per import label (every label listed), over every
+    /// row, whatever the filters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_import: Option<BTreeMap<&'static str, u64>>,
 }
 
 /// Files of the swept set by how they were labelled.
@@ -690,6 +1889,12 @@ pub struct NavResults {
     pub tool_order: &'static str,
     /// The explicit `roles` filter, echoed.
     pub roles_filter: Option<Vec<Role>>,
+    /// The module asked with `from`, echoed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// The explicit `imports` filter, echoed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imports_filter: Option<Vec<ImportLabel>>,
     /// The tiers that ran.
     pub tiers_ran: Vec<Tier>,
     /// `available` or `unavailable` (generation-wide, §6.5).
@@ -797,6 +2002,16 @@ fn cursor_digest(a: &NavArgs, c: &Checked) -> [u8; 32] {
         .as_ref()
         .map(|r| r.iter().map(|x| x.name().to_string()).collect());
     list_field(&mut h, roles.as_deref());
+    // Appended only when given: a call without `from` keeps its digest.
+    if let Some(f) = &c.from {
+        field(&mut h, b"from");
+        field(&mut h, f.as_bytes());
+        let imports: Option<Vec<String>> = c
+            .imports
+            .as_ref()
+            .map(|l| l.iter().map(|x| x.name().to_string()).collect());
+        list_field(&mut h, imports.as_deref());
+    }
     *h.finalize().as_bytes()
 }
 
@@ -1271,6 +2486,7 @@ struct Pending {
     line: u64,
     col: usize,
     label: Label,
+    import: Option<ImportLabel>,
     doc: DocId,
     range: Range<usize>,
     start: usize,
@@ -1414,6 +2630,10 @@ pub fn call_with_stop(
         files_syntactic: 0,
         files_search: BTreeMap::new(),
     };
+    let mut by_import: Option<BTreeMap<&'static str, u64>> = c
+        .from
+        .as_ref()
+        .map(|_| ImportLabel::ALL.iter().map(|l| (l.name(), 0)).collect());
     let mut stopped_at: Option<(usize, Cut)> = None;
     // Occurrences held (`pending`, and through it every memoized list):
     // bounded by the occurrence budget plus the first file (§18.5).
@@ -1466,6 +2686,22 @@ pub fn call_with_stop(
                 Some(gr) => source_of(ctx.nav(doc, gr)),
             })
             .clone();
+        // The file's import label: from its own record and content only.
+        let import = match &c.from {
+            None => None,
+            // Per file and place: a relative import is resolved against
+            // the path, so the same blob at two paths may differ.
+            Some(from) => Some(import_label(
+                &src,
+                grammar,
+                ctx.doc_content(doc)?,
+                (ctx.ref_name(&g.rf).0, &g.path),
+                from,
+            )),
+        };
+        if let (Some(l), Some(by)) = (import, by_import.as_mut()) {
+            *by.entry(l.name()).or_default() += occs.len() as u64;
+        }
         let mut file_error_region = false;
         for oc in occs.iter() {
             let l = label(&src, oc.start, sym.len());
@@ -1478,6 +2714,7 @@ pub fn call_with_stop(
                 line: oc.line,
                 col: oc.start - oc.range.start,
                 label: l,
+                import,
                 doc,
                 range: oc.range.clone(),
                 start: oc.start,
@@ -1558,6 +2795,9 @@ pub fn call_with_stop(
     if let Some(r) = &c.roles {
         pending.retain(|x| r.contains(&x.label.role));
     }
+    if let Some(keep) = &c.imports {
+        pending.retain(|x| x.import.is_some_and(|l| keep.contains(&l)));
+    }
     let selected = pending.len() as u64;
     // A page after a cursor starts after the cursor's row, by names: rows
     // of the earlier pages are counted, not returned.
@@ -1611,6 +2851,7 @@ pub fn call_with_stop(
             kind: x.label.kind,
             reason: x.label.reason,
             grammar: grammar_of(&g.path).map(Grammar::name),
+            import: x.import,
         };
         used += serde_json::to_vec(&row).map_or(usize::MAX / 2, |v| v.len()) + 1;
         if used + reserve > b.response_bytes && !(paging && rows.is_empty()) {
@@ -1623,6 +2864,8 @@ pub fn call_with_stop(
         symbol: c.symbol.clone(),
         tool_order: which.order_name(),
         roles_filter: c.roles.clone(),
+        from: c.from.clone(),
+        imports_filter: c.imports.clone(),
         tiers_ran: if available {
             vec![Tier::Syntactic, Tier::Search]
         } else {
@@ -1641,6 +2884,7 @@ pub fn call_with_stop(
             before,
             by_role,
             by_tier,
+            by_import,
         },
         coverage,
         scope_notes: notes,
@@ -1817,6 +3061,30 @@ pub fn definitions() -> Vec<Value> {
     ]
 }
 
+/// Add `from` and `imports` to the [`definitions`]: the two arguments, and
+/// an example on `lf_nav_references`. For the arms that offer them alone
+/// ([`crate::toolset::Arm::offers_import_labels`]).
+pub fn add_import_labels(defs: &mut [Value]) {
+    let from = json!({"type": "string", "minLength": 1,
+        "description": format!("a module as an import of the language names it, at most {MAX_FROM_BYTES} bytes: Go encoding/json; Java java.util; Python a.b; JavaScript and TypeScript lodash; Rust std::fs; C and C++ codec/stream.h. Each row then says what its own file shows: imported (an import names the module or something inside it); in_module (no import, but the file's repo and path end as the module's name does, so it is probably a file of the module itself, which needs none); not_imported (every import was read, and none names the module or a parent of it); unknown (its imports are not all readable, one is relative or of a parent of the module, or the module's path is written out in the file). not_imported does not see a name that another module exports again (from mylib import X, use mylib::X, a barrel file), a C or C++ header reached through another header, or a build that maps a package to another directory. Nothing is resolved; in_module is a guess from names")});
+    let imports = json!({"type": "array", "minItems": 1,
+        "items": {"type": "string", "enum": ImportLabel::ALL.map(ImportLabel::name)},
+        "description": "with from: keep only rows with these labels; counts still cover every row. Keeping imported, in_module and unknown keeps every row but the not_imported ones: the definition and same-package uses are in_module, and a file that may use the module is unknown"});
+    for d in defs {
+        if d["name"] == NAV_TOOL_NAMES[1]
+            && let Some(text) = d["description"].as_str()
+        {
+            d["description"] = json!(format!(
+                "{text}\n{{\"symbol\": \"NewDecoder\", \"from\": \"encoding/json\", \"imports\": [\"imported\", \"in_module\", \"unknown\"]}}"
+            ));
+        }
+        if let Some(p) = d["inputSchema"]["properties"].as_object_mut() {
+            p.insert("from".into(), from.clone());
+            p.insert("imports".into(), imports.clone());
+        }
+    }
+}
+
 /// The `tools/list` entry of [`OUTLINE`] (default arm with nav on, D47
 /// item 1).
 pub fn outline_definition() -> Value {
@@ -1856,6 +3124,75 @@ pub fn outline_definition() -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rust_loads_on_whole_names() {
+        use super::{Loads, rust_loads};
+        for (path, from, want) in [
+            ("a::b::C", "a::b", Loads::Yes),
+            ("a::b", "a::b", Loads::Yes),
+            ("a::b::C", "a", Loads::Yes),
+            ("a::b", "a::b::C", Loads::Maybe),
+            ("a", "a::b", Loads::Maybe),
+            ("a::bc", "a::b", Loads::No),
+            ("a::b", "a::bc", Loads::No),
+            ("ab::c", "a", Loads::No),
+            ("a::b", "a::", Loads::No),
+            ("a::b", "a:", Loads::No),
+            ("x::a::b", "a::b", Loads::No),
+            // A path may start at a module of the crate.
+            ("b::C", "a::b", Loads::Maybe),
+            ("b", "x::a::b", Loads::Maybe),
+            ("b::C", "a::b::D", Loads::No),
+            // One library under three names.
+            ("core::cell::Cell", "std::cell", Loads::Maybe),
+            ("core::cell::Cell", "std::fs", Loads::No),
+            // `from` as a file of the crate writes it.
+            ("a::b::C", "crate::b", Loads::Maybe),
+            ("a::c", "crate::b", Loads::No),
+            // `crate` stands for the first name of `from`.
+            ("crate::b::C", "a::b", Loads::Maybe),
+            ("crate::b", "a::b::C", Loads::Maybe),
+            ("crate", "a::b", Loads::Maybe),
+            ("crate::b::C", "a", Loads::Maybe),
+            ("crate::c::D", "a::b", Loads::No),
+            ("crate::a::b", "a::b", Loads::Maybe),
+            ("crate::a::b", "crate::a", Loads::Yes),
+            // `self` and `super` stand for any module.
+            ("super::b::C", "a::b", Loads::Maybe),
+            ("super::super::C", "a::b::C", Loads::Maybe),
+            ("self::b", "a::b::C", Loads::Maybe),
+            ("super", "a::b", Loads::Maybe),
+            ("super::c", "a::b", Loads::Maybe),
+            ("self::bc", "a", Loads::Maybe),
+        ] {
+            assert_eq!(
+                rust_loads(path.as_bytes(), from.as_bytes()),
+                want,
+                "{path} {from}"
+            );
+        }
+    }
+
+    #[test]
+    fn c_may_be_is_the_same_file_name() {
+        use super::c_may_be;
+        for (module, from, want) in [
+            ("stream.h", "codec/stream.h", true),
+            ("../codec/stream.h", "codec/stream.h", true),
+            ("codec\\stream.h", "codec/stream.h", true),
+            ("codec/stream.h", "stream.h", true),
+            ("codec/stream.hpp", "codec/stream.h", false),
+            ("codec/frame.h", "codec/stream.h", false),
+            ("codec/stream.h/x", "codec/stream.h", false),
+        ] {
+            assert_eq!(
+                c_may_be(module.as_bytes(), from.as_bytes()),
+                want,
+                "{module} {from}"
+            );
+        }
+    }
+
     use super::*;
     use lanternfish_nav::{Def, DefKind, ErrorSpan, NonCode, SpanClass};
 
@@ -1921,6 +3258,9 @@ mod tests {
                 },
             ],
             errors: vec![ErrorSpan { start: 40, len: 10 }],
+            imports: lanternfish_nav::ImportTable::unknown(
+                lanternfish_nav::ImportStatus::Unreadable,
+            ),
         }))
     }
 
@@ -1950,6 +3290,9 @@ mod tests {
                     len: 1,
                 })
                 .collect(),
+            imports: lanternfish_nav::ImportTable::unknown(
+                lanternfish_nav::ImportStatus::Unreadable,
+            ),
         }));
         let t = std::time::Instant::now();
         let mut code = 0u32;

@@ -1,4 +1,6 @@
 # Golden: every Python definition form.
+from os.path import join as j
+
 MAX = 8
 first, second = 1, 2
 

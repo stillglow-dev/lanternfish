@@ -114,6 +114,36 @@ To use the kit without the plugin, copy these into your own project or agent set
 - No server-side marking of untrusted text. That is designed but not built. Today the rule is the agent's to follow.
 - No network calls of its own: `lfrg` calls your server, and Claude Code fetches the plugin from GitHub. Every example points at your own server, written here as `https://search.example.test`.
 
+## Navigation: does this file import the module?
+
+`lf_nav_definitions` and `lf_nav_references` find a name wherever it is written, so two symbols of one name come back together. Two arguments tell them apart. They are offered on the default tool set, when the operator enables `[index.nav]`.
+
+- `from` is the module that defines the symbol, as an import of the language names it, at most 256 bytes: `encoding/json` (Go), `java.util` (Java), `a.b` (Python), `lodash` (JavaScript, TypeScript), `std::fs` (Rust), `codec/stream.h` (C, C++). Each row then has a label. A file in another language is `unknown`.
+- `imports` keeps only the rows with the labels you list. The counts still cover every row.
+
+The label comes from the row's own file, never from another one:
+
+| Label | What it means |
+|---|---|
+| `imported` | An import of the file names the module, or something inside it. |
+| `in_module` | No import names it, but the file's repository and path end as the module's name does, in two names or more: probably a file of the module itself, which needs no import. A guess from names. |
+| `not_imported` | Every import was read, and none names the module or a parent of it. |
+| `unknown` | The file may use the module, or its imports are not all known: it did not parse, it loads modules by a call, an import is relative or of a parent of the module, the module's path is written out in the file, or only one directory name speaks for it. |
+
+Keep `imported`, `in_module` and `unknown`. That leaves out only the `not_imported` rows:
+
+```json
+{"symbol": "NewDecoder", "from": "encoding/json", "imports": ["imported", "in_module", "unknown"]}
+```
+
+`not_imported` can miss a use:
+
+- a C or C++ header that the file reaches through another header;
+- a package that a build maps to a directory or a module of another name, such as Python's `package_dir`;
+- a name that another module exports again, where the file imports it from there.
+
+When a use must not be missed, leave `imports` out and read the labels: no row is dropped then.
+
 ## Where the names come from
 
 Every tool, argument and field the kit names is served by the default toolset today. Check them against:

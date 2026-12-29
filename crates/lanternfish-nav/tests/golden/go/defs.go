@@ -1,6 +1,8 @@
 // Package golden: every Go definition form.
 package golden
 
+import enc "encoding/json"
+
 /* block comment */
 var Global = 1
 

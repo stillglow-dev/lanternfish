@@ -219,7 +219,7 @@ fn core(s: &Side, vis: Arc<dyn Visibility>, arm: Arm) -> Core {
         vis,
         Arc::new(ManualClock::fixed()),
         CoreConfig {
-            toolset: Toolset::new(arm, Some(DepsDb::open(&s.graph).unwrap()))
+            toolset: Toolset::new(arm, arm.has_deps().then(|| DepsDb::open(&s.graph).unwrap()))
                 .unwrap()
                 .with_nav(true)
                 .unwrap(),
@@ -411,4 +411,130 @@ fn sym_refusal_is_unchanged_on_the_deps_arms_with_nav() {
             assert_eq!(v["err"]["error"]["hint"], json!(OLD), "{arm} {tool}");
         }
     }
+}
+
+/// `from` and `imports` are the default arm's: every other arm's nav
+/// schemas and instructions are what they were without them, and a call
+/// with one fails there as a call with any unknown argument does.
+#[test]
+fn import_labels_are_on_the_default_arm_only() {
+    let f = fx();
+    let mut seen = 0;
+    for arm in ARMS {
+        if arm.is_frozen() {
+            continue;
+        }
+        let db = arm.has_deps().then(|| DepsDb::open(&f.full.graph).unwrap());
+        let t = Toolset::new(arm, db).unwrap().with_nav(true).unwrap();
+        let offered = arm == Arm::Default;
+        for d in t.definitions() {
+            let name = d["name"].as_str().unwrap();
+            if !lanternfish_server::nav::NAV_TOOL_NAMES.contains(&name) {
+                continue;
+            }
+            seen += 1;
+            for arg in ["from", "imports"] {
+                assert_eq!(
+                    d["inputSchema"]["properties"].get(arg).is_some(),
+                    offered,
+                    "{arm} {name} {arg}"
+                );
+            }
+            // Nor does any text of the definition speak of them.
+            if !offered {
+                let text = d.to_string();
+                for word in ["import", "\\\"from\\\"", "in_module"] {
+                    assert!(!text.contains(word), "{arm} {name}: {word} in {text}");
+                }
+            }
+        }
+        let text = t.instructions();
+        for word in ["pass from", "in_module", "not_imported", "imports filters"] {
+            assert_eq!(text.contains(word), offered, "{arm}: {word}");
+        }
+        if !offered && !arm.is_lean() {
+            assert!(
+                text.contains(
+                    "counts always cover every row. Scope: repo (with ref), or \
+                     repos/refs/path as search_code"
+                ),
+                "{arm}: {text}"
+            );
+        }
+        let c = core(
+            &f.full,
+            Arc::new(AllVisible::new(ManualClock::fixed().now())),
+            arm,
+        );
+        for tool in lanternfish_server::nav::NAV_TOOL_NAMES {
+            let ask = |extra: &str, v: Value| {
+                let mut a = json!({"symbol": "render"});
+                a[extra] = v;
+                answer(&c, "alice", tool, &a)
+            };
+            let unknown = ask("nosuch", json!("x"))["err"]["error"]["detail"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(unknown.starts_with("unknown field `nosuch`"), "{unknown}");
+            // Arguments that are no object come from no client (HTTP and
+            // MCP take objects alone), only from a caller in the process.
+            // An arm without the labels refuses them in the words it
+            // always had.
+            if !offered {
+                for (args, words) in [
+                    (
+                        json!("x"),
+                        "invalid type: string \"x\", expected struct NavArgs",
+                    ),
+                    (
+                        json!(7),
+                        "invalid type: integer `7`, expected struct NavArgs",
+                    ),
+                    (
+                        json!(true),
+                        "invalid type: boolean `true`, expected struct NavArgs",
+                    ),
+                    (
+                        json!([]),
+                        "invalid length 0, expected struct NavArgs with 12 elements",
+                    ),
+                ] {
+                    let got = answer(&c, "alice", tool, &args);
+                    assert_eq!(got["err"]["error"]["detail"], words, "{arm} {tool}");
+                }
+                // A list gives the arguments in order, as it always did.
+                let by_name = answer(&c, "alice", tool, &json!({"symbol": "render"}));
+                let by_place = answer(&c, "alice", tool, &json!(["render"]));
+                assert!(by_name.get("ok").is_some(), "{by_name}");
+                assert_eq!(by_place["ok"], by_name["ok"], "{arm} {tool}");
+                let nine = json!(["render", null, null, null, null, null, null, null, 0]);
+                let nine = answer(&c, "alice", tool, &nine);
+                let limit = answer(&c, "alice", tool, &json!({"symbol": "render", "limit": 0}));
+                assert_eq!(nine["err"], limit["err"], "{arm} {tool}");
+            }
+            for (arg, v) in [("from", json!("a/b")), ("imports", json!(["imported"]))] {
+                let got = ask(arg, v);
+                if offered {
+                    let e = &got["err"]["error"]["detail"];
+                    assert!(
+                        got.get("ok").is_some() || e == "imports needs from",
+                        "{got}"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    got["err"]["error"]["code"], "invalid_argument",
+                    "{arm}: {got}"
+                );
+                assert_eq!(
+                    got["err"]["error"]["detail"],
+                    json!(unknown.replace("nosuch", arg)),
+                    "{arm} {tool}"
+                );
+                assert!(!unknown.contains("`from`"), "{arm}: {unknown}");
+            }
+        }
+    }
+    assert_eq!(seen, 12, "two tools on each of six arms");
 }

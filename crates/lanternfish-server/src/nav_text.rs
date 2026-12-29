@@ -56,7 +56,15 @@ pub fn concise(tool: &str, r: &Value) -> String {
         },
         s(r, "nav"),
         if n(c, "selected") != n(c, "rows") {
-            format!("; {} pass the roles filter", n(c, "selected"))
+            format!(
+                "; {} pass the {}",
+                n(c, "selected"),
+                if r.get("imports_filter").is_some() {
+                    "filters"
+                } else {
+                    "roles filter"
+                }
+            )
         } else {
             String::new()
         }
@@ -73,6 +81,17 @@ pub fn concise(tool: &str, r: &Value) -> String {
             format!("; search: {search}")
         }
     ));
+    // With `from`: the import labels over every row, zeros included, so
+    // "none imported" is said and not left out.
+    if let (Some(from), Some(by)) = (r.get("from").and_then(Value::as_str), c.get("by_import")) {
+        out.push(format!(
+            "{AT_IMPORTS}{from}: imported {}, in_module {}, not_imported {}, unknown {}",
+            n(by, "imported"),
+            n(by, "in_module"),
+            n(by, "not_imported"),
+            n(by, "unknown")
+        ));
+    }
     if let Some(notes) = r.get("scope_notes") {
         let t = counts(notes);
         if !t.is_empty() {
@@ -85,6 +104,10 @@ pub fn concise(tool: &str, r: &Value) -> String {
             (Some(k), _) => format!(" {}", k.as_str().unwrap_or("")),
             (None, Some(x)) => format!(" ({})", x.as_str().unwrap_or("")),
             _ => String::new(),
+        };
+        let label = match row.get("import").and_then(Value::as_str) {
+            Some(i) => format!("{label} {i}"),
+            None => label,
         };
         let head = format!(
             "{}@{}:{}:{}:{} [{} {}{label}] ",

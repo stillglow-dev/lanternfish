@@ -1,6 +1,8 @@
 // Golden: every Java definition form.
 package golden;
 
+import java.util.List;
+
 /* block comment */
 public class Defs {
     private int count;

@@ -2013,6 +2013,25 @@
                     "description": "results.cursor of the previous page, with the same arguments (implies its snapshot; limit may change)",
                     "type": "string"
                   },
+                  "from": {
+                    "description": "a module as an import of the language names it, at most 256 bytes: Go encoding/json; Java java.util; Python a.b; JavaScript and TypeScript lodash; Rust std::fs; C and C++ codec/stream.h. Each row then says what its own file shows: imported (an import names the module or something inside it); in_module (no import, but the file's repo and path end as the module's name does, so it is probably a file of the module itself, which needs none); not_imported (every import was read, and none names the module or a parent of it); unknown (its imports are not all readable, one is relative or of a parent of the module, or the module's path is written out in the file). not_imported does not see a name that another module exports again (from mylib import X, use mylib::X, a barrel file), a C or C++ header reached through another header, or a build that maps a package to another directory. Nothing is resolved; in_module is a guess from names",
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "imports": {
+                    "description": "with from: keep only rows with these labels; counts still cover every row. Keeping imported, in_module and unknown keeps every row but the not_imported ones: the definition and same-package uses are in_module, and a file that may use the module is unknown",
+                    "items": {
+                      "enum": [
+                        "imported",
+                        "in_module",
+                        "not_imported",
+                        "unknown"
+                      ],
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
                   "limit": {
                     "default": 50,
                     "description": "rows returned",
@@ -2282,7 +2301,7 @@
     },
     "/v1/tools/lf_nav_references": {
       "post": {
-        "description": "Where a symbol is used: code rows first, then unparsed, string, comment and definition rows. Every word-bounded occurrence of symbol in visible content, each with a tier (syntactic: parsed with tree-sitter; search: lexical only) and a role (definition, code, comment, string, or unparsed with a reason). No occurrence is ever dropped for lack of a parse; roles filters explicitly and counts cover every row. col_start/col_end are byte offsets in the line.\nExamples:\n{\"symbol\": \"parseConfig\"}\n{\"symbol\": \"Widget\", \"repo\": \"host/acme/lib\", \"scope\": \"dependents\"}",
+        "description": "Where a symbol is used: code rows first, then unparsed, string, comment and definition rows. Every word-bounded occurrence of symbol in visible content, each with a tier (syntactic: parsed with tree-sitter; search: lexical only) and a role (definition, code, comment, string, or unparsed with a reason). No occurrence is ever dropped for lack of a parse; roles filters explicitly and counts cover every row. col_start/col_end are byte offsets in the line.\nExamples:\n{\"symbol\": \"parseConfig\"}\n{\"symbol\": \"Widget\", \"repo\": \"host/acme/lib\", \"scope\": \"dependents\"}\n{\"symbol\": \"NewDecoder\", \"from\": \"encoding/json\", \"imports\": [\"imported\", \"in_module\", \"unknown\"]}",
         "operationId": "lf_nav_references",
         "requestBody": {
           "content": {
@@ -2293,6 +2312,25 @@
                   "cursor": {
                     "description": "results.cursor of the previous page, with the same arguments (implies its snapshot; limit may change)",
                     "type": "string"
+                  },
+                  "from": {
+                    "description": "a module as an import of the language names it, at most 256 bytes: Go encoding/json; Java java.util; Python a.b; JavaScript and TypeScript lodash; Rust std::fs; C and C++ codec/stream.h. Each row then says what its own file shows: imported (an import names the module or something inside it); in_module (no import, but the file's repo and path end as the module's name does, so it is probably a file of the module itself, which needs none); not_imported (every import was read, and none names the module or a parent of it); unknown (its imports are not all readable, one is relative or of a parent of the module, or the module's path is written out in the file). not_imported does not see a name that another module exports again (from mylib import X, use mylib::X, a barrel file), a C or C++ header reached through another header, or a build that maps a package to another directory. Nothing is resolved; in_module is a guess from names",
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "imports": {
+                    "description": "with from: keep only rows with these labels; counts still cover every row. Keeping imported, in_module and unknown keeps every row but the not_imported ones: the definition and same-package uses are in_module, and a file that may use the module is unknown",
+                    "items": {
+                      "enum": [
+                        "imported",
+                        "in_module",
+                        "not_imported",
+                        "unknown"
+                      ],
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
                   },
                   "limit": {
                     "default": 50,
