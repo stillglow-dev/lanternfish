@@ -72,6 +72,8 @@ Prefer one `repo_counts` call or one `where_else` call to many narrow searches.
 | Near copies of this file | the same target with `"mode": "near"` |
 | Where else is this snippet? | `where_else` `{"target": {"snippet": "retries := 3"}}` |
 | Paths by pattern | `glob` `{"pattern": "**/*.proto"}` |
+| What is in a directory? | `list_tree` |
 | Read a file | `read_file` (500-line windows; follow `next_offset`) |
+| What changed between two refs or commits? | `compare_revisions` |
 | Which repos can I read | `list_repos` |
 | Why did a search do that? | `explain_query` with the same arguments as the `search_code` call |

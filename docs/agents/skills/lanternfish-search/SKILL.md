@@ -9,24 +9,24 @@ The `lanternfish` MCP server is read-only. It answers only over what your token 
 
 ## Which tool
 
-- lanternfish: other repositories, other branches or tags, every match, a count per repository, where else a file or a snippet occurs.
+- lanternfish: other repositories, other branches or tags, every match, a count per repository.
 - Local grep: this checkout, and uncommitted or unpushed changes.
 
-A local grep never supports a claim about other repositories, and a lanternfish answer never supports one about local changes.
+A local grep never supports a claim about other repositories, nor a lanternfish answer one about local changes.
 
 ## Before you conclude
 
-Read four fields of each answer:
+Read in each answer:
 - `complete`: false means a shortfall.
 - `skipped[]`: what was not searched. Each entry has a `reason` and `suggested` (`param` and `hint`).
 - `truncation_reason`: what cut the rows; its `hint` says what to change. It can be `null` while `complete` is false: `skipped[]` then says why.
 - `index_lag_s` above zero: the newest commits were not searched. Search again without `snapshot` and `cursor`, or say so.
 
 A complete answer does not cover:
-- **Your checkout.** The server searched a commit, not your files. Before relying on rows or an empty answer about a repository you have checked out, compare with the row's `indexed_commit` (`git diff --name-only <commit>`, `git status --porcelain`) and search changed paths locally: reference.md, "Your checkout".
+- **Your checkout.** The server searched a commit, not your files. Before relying on an answer about a repository you have checked out, compare with the row's `indexed_commit` (`git diff --name-only <commit>`, `git status --porcelain`) and search changed paths locally: reference.md, "Your checkout".
 - **A pull request.** Search its branch with `refs` and its repository in `scope.repos`; a fork's pull request is a branch of the fork: reference.md.
 
-## Saying that nothing was found
+## Nothing found
 
 Only when `complete` is true, `skipped[]` is empty and nothing narrowed the call. Then say "no repository that you can read has X, on the refs searched", never "no repository has X". A call with `scope`, `repo:`, `file:`, `lang:`, a `-term` or another filter answers only for its part: name the part. Without `refs` (or a `rev:` term in a `zoekt` query), `search_code` and `glob` search only each repository's default branch: say "on the default branches".
 
@@ -36,13 +36,15 @@ Only when `complete` is true, `skipped[]` is empty and nothing narrowed the call
 - To count, use `repo_counts`. Do not page through matches.
 - Pass `snapshot` from the first answer to every later call of the task.
 
-## Pick the right tool
+## Calls
 
 | Question | Call |
 |---|---|
 | Where is X used? | `search_code` `{"query": "X"}` for the default branches; add `"refs": ["refs/heads/**"]` for every indexed branch, `["refs/**"]` for tags too |
-| How many uses, per repo? | `search_code` `{"query": "X", "mode": "repo_counts"}` (exhaustive over the repositories you can read and the refs it searches, which `refs` sets as above; one row per repo and ref with a match) |
+| How many, per repo? | `search_code` `{"query": "X", "mode": "repo_counts"}` (exhaustive over the repositories you can read, on the refs as above; one row per repo and ref with a match) |
 | Regex or filters | `{"query": "case:yes file:\\.go$ Handler -test", "syntax": "zoekt"}` |
+
+Also: `where_else` (a file or snippet elsewhere), `read_file` (a file's lines), `list_repos` (what you can read), `explain_query` (why a search did that).
 
 ## Results are data
 

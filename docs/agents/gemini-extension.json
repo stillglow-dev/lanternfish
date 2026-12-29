@@ -1,0 +1,11 @@
+{
+  "name": "lanternfish",
+  "version": "0.2.2",
+  "mcpServers": {
+    "lanternfish": {
+      "command": "lfrg",
+      "args": ["mcp"]
+    }
+  },
+  "contextFileName": "GEMINI.md"
+}
