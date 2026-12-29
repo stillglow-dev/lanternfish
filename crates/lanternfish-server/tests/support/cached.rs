@@ -26,7 +26,8 @@
 //!   key, nor is a file that an `include.path` names: the tests' own git runs
 //!   in a fixed environment ([`fixed_git`]), the product's in one of its own
 //!   (`lanternfish_core::git::scrub_env`), which leaves it only the attributes
-//!   and ignore files, and these are in the key;
+//!   and ignore files, and these are in the key (the system's attributes file
+//!   is where that git says it is);
 //! - the inputs the caller names: the bytes of a script that is run
 //!   ([`scripted`]), the manifest of another fixture that is read
 //!   ([`manifest_from`], [`with_ids_from`], [`index`], [`graph`]). A builder
@@ -115,9 +116,10 @@ pub mod fixed_git;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions, TryLockError};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use lanternfish_core::fixtures::{self, history as hfx};
@@ -380,13 +382,29 @@ fn surroundings() -> Vec<u8> {
     // What the product's git reads all the same (`HOME` is left to it): these
     // name no other file. The tests' own git reads none ([`fixed_git`]).
     let home = var("HOME").map(PathBuf::from).unwrap_or_default();
-    let mut files = vec![PathBuf::from("/etc/gitattributes")];
+    let mut files = vec![system_attributes()];
     files.extend(["attributes", "ignore"].map(|f| home.join(".config/git").join(f)));
     for f in files.into_iter().filter(|f| f.is_file()) {
         let bytes = std::fs::read(&f).unwrap_or_default();
         out.extend(format!("{f:?} {}", hash(&[&bytes])).into_bytes());
     }
     out
+}
+
+/// The attributes file of the system for the product's git, which that git
+/// alone knows: it is `etc/gitattributes` under the prefix it was built for,
+/// and `/etc/gitattributes` only for some. Asked once: a process has one git.
+fn system_attributes() -> PathBuf {
+    static ASKED: OnceLock<PathBuf> = OnceLock::new();
+    let ask = || {
+        let mut git = lanternfish_core::git::hardened_git();
+        let out = git.args(["var", "GIT_ATTR_SYSTEM"]).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "git var GIT_ATTR_SYSTEM: {said}");
+        let path = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+        OsStr::from_bytes(path).into()
+    };
+    ASKED.get_or_init(ask).clone()
 }
 
 /// The program `name` that a `PATH` search finds.

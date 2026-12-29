@@ -580,6 +580,38 @@ fn a_fixture_of_a_name_that_is_gone_goes_too() {
     cached::remove_dir(dir.path());
 }
 
+/// A hash of every file under `root`, by its path, with `root` itself taken
+/// out of the bytes. Not the worktrees that `make_corpus` commits from
+/// (`work`): their index holds times.
+fn content(root: &Path) -> String {
+    fn walk(root: &Path, dir: &Path, h: &mut blake3::Hasher) {
+        let mut all: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        all.sort();
+        for p in all {
+            if p.is_dir() {
+                if p.file_name().unwrap() != "work" {
+                    walk(root, &p, h);
+                }
+                continue;
+            }
+            let bytes = std::fs::read(&p).unwrap();
+            let root_text = regex::bytes::Regex::new(&regex::escape(root.to_str().unwrap()));
+            let bytes = root_text.unwrap().replace_all(&bytes, &b"ROOT"[..]);
+            let name = p.strip_prefix(root).unwrap().to_str().unwrap();
+            for part in [name.as_bytes(), &bytes] {
+                h.update(&(part.len() as u64).to_le_bytes());
+                h.update(part);
+            }
+        }
+    }
+    let mut h = blake3::Hasher::new();
+    walk(root, root, &mut h);
+    h.finalize().to_string()
+}
+
 /// No git configuration of the user or the machine changes a fixture, by
 /// whichever way it is named, also through `include.path`: so the key does
 /// not hold it.
@@ -593,7 +625,11 @@ fn the_users_git_config_changes_no_fixture() {
             std::fs::create_dir_all(&d).unwrap();
             d
         };
-        let files = vec![("a.txt", "one\n".to_owned())];
+        // What attributes and `core.autocrlf` would rewrite.
+        let files = vec![
+            ("a.txt", "one\n".to_owned()),
+            ("b.txt", "two\r\nthree\r\n$Id$\n".to_owned()),
+        ];
         let specs = vec![("t/a", "main", vec![("main", files)])];
         let own = corpus::make_corpus(&sub("corpus"), "t", specs);
         let script = cached::run_script(&fixtures::script_path(), &sub("script"));
@@ -603,6 +639,7 @@ fn the_users_git_config_changes_no_fixture() {
             ids.extend(r.refs.iter().map(|r| format!("{} {}", r.name, r.commit)));
         }
         ids.extend([format!("{:?}", history.commits), history.main]);
+        ids.push(format!("content {}", content(&out)));
         std::fs::write(out.join("ids"), ids.join("\n")).unwrap();
         return;
     }
@@ -610,7 +647,25 @@ fn the_users_git_config_changes_no_fixture() {
     let home = dir.path().join("home");
     std::fs::create_dir_all(home.join(".config/git")).unwrap();
     // It adds a line to every commit, and so changes every commit id.
-    let extra = "[i18n]\n\tcommitEncoding = ISO-8859-1\n";
+    let mut extra = "[i18n]\n\tcommitEncoding = ISO-8859-1\n".to_owned();
+    // These change the bytes of a blob, leave files out of a commit, or make
+    // another kind of repository. The attributes and the ignore file are
+    // named here and lie where git looks without being told.
+    let at = home.join(".config/git");
+    std::fs::write(
+        at.join("attributes"),
+        "* text eol=crlf ident filter=upper\n",
+    )
+    .unwrap();
+    std::fs::write(at.join("ignore"), "*.txt\n").unwrap();
+    extra.push_str(&format!(
+        "[core]\n\tattributesFile = {0}/attributes\n\texcludesFile = {0}/ignore\n\
+         \tautocrlf = true\n\teol = crlf\n\
+         [init]\n\tdefaultBranch = theirs\n\tdefaultObjectFormat = sha256\n\
+         \tdefaultRefFormat = reftable\n\
+         [filter \"upper\"]\n\tclean = tr a-z A-Z\n",
+        at.display()
+    ));
     std::fs::write(home.join("extra"), extra).unwrap();
     let config = "[include]\n\tpath = extra\n";
     for f in [".gitconfig", ".config/git/config"] {
@@ -640,6 +695,47 @@ fn the_users_git_config_changes_no_fixture() {
     let plain = run("plain", false);
     assert!(plain.lines().count() > 5);
     assert_eq!(run("theirs", true), plain);
+}
+
+/// The product's git reads the system's attributes file, which no variable
+/// turns off for it, wherever that git was built to look: the key holds the
+/// file that this git names, not one at a fixed place.
+#[test]
+fn the_system_attributes_of_the_products_git_are_in_the_key() {
+    const THIS: &str = "the_system_attributes_of_the_products_git_are_in_the_key";
+    if let Some((dir, step)) = started() {
+        let d = small(&dir.join("cache"), "one");
+        let name = d.file_name().unwrap().to_str().unwrap();
+        std::fs::write(dir.join(step), name).unwrap();
+        return;
+    }
+    let dir = scratch();
+    let attributes = dir.path().join("etc-gitattributes");
+    let git = dir.path().join("git");
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *GIT_ATTR_SYSTEM*) echo '{}';; *) exec '{}' \"$@\";; esac\n",
+        attributes.display(),
+        lanternfish_core::git::git_binary().display()
+    );
+    std::fs::write(&git, script).unwrap();
+    std::fs::set_permissions(&git, PermissionsExt::from_mode(0o755)).unwrap();
+    let key = |step: &str| {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", THIS]).env("LANTERNFISH_GIT", &git);
+        c.env(DIR, dir.path()).env(STEP, step);
+        assert!(c.status().unwrap().success());
+        let name = std::fs::read_to_string(dir.path().join(step)).unwrap();
+        // `<name>.<key>.<random>`.
+        name.split('.').nth(1).unwrap().to_owned()
+    };
+    let none = key("none");
+    assert_eq!(key("none-again"), none);
+    std::fs::write(&attributes, "* -text\n").unwrap();
+    let one = key("one");
+    std::fs::write(&attributes, "* text eol=crlf\n").unwrap();
+    let other = key("other");
+    assert!(none != one && one != other && none != other);
+    cached::remove_dir(dir.path());
 }
 
 /// Every git that a program with cached fixtures runs itself is the one of
