@@ -1,22 +1,23 @@
 status ok has_errors false
-def class Defs 5:14
-def field count 6:17
-def field NAME 7:25
-def field OTHER 7:44
-def method Defs 9:12
-def method method 11:10
-def interface Store 16:11
-def constant SIZE 17:9
-def method get 18:9
-def enum Mode 21:6
-def constant FAST 22:5
-def constant SLOW 22:11
-def class Point 25:8
-def interface Marker 27:12
-def method value 28:12
+def class Defs 7:14
+def field count 8:17
+def field NAME 9:25
+def field OTHER 9:44
+def method Defs 11:12
+def method method 13:10
+def interface Store 18:11
+def constant SIZE 19:9
+def method get 20:9
+def enum Mode 23:6
+def constant FAST 24:5
+def constant SLOW 24:11
+def class Point 27:8
+def interface Marker 29:12
+def method value 30:12
 comment 1:1-1:39 "// Golden: every Java definition form."
-comment 4:1-4:20 "/* block comment */"
-string 7:32-7:42 "\"a string\""
-string 7:52-7:55 "\"b\""
-string 12:18-12:21 "'x'"
+comment 6:1-6:20 "/* block comment */"
+string 9:32-9:42 "\"a string\""
+string 9:52-9:55 "\"b\""
+string 14:18-14:21 "'x'"
 imports Complete
+import java.util List -> List 4:8

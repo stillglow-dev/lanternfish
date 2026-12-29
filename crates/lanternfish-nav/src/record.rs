@@ -773,6 +773,123 @@ mod tests {
         assert!(bad.validate(10).is_err());
     }
 
+    /// The body of a record that holds an import table alone, up to the
+    /// table, and a seal for what a test appends to it.
+    fn sealed(table: &[u8]) -> Vec<u8> {
+        let mut b = vec![0, 0, 0, 0, 0];
+        b.extend_from_slice(table);
+        let crc = crc32(&b);
+        b.extend_from_slice(&crc.to_le_bytes());
+        b
+    }
+
+    /// One count, offset or length of the import table changed and the
+    /// checksum made again: the decoder's own rules must refuse it. The
+    /// table is `status, count, { delta, len, form, [member], [local] }`.
+    #[test]
+    fn rejects_resealed_import_tables() {
+        let var = |v: u64| {
+            let mut b = Vec::new();
+            put(&mut b, v);
+            b
+        };
+        // `import a.b` as x, at 4..7, with member 8..9 and local 10..11.
+        let fields: [Vec<u8>; 9] = [
+            vec![0],  // complete
+            vec![1],  // one import
+            vec![4],  // module start
+            vec![3],  // module length
+            vec![4],  // a name, with a member
+            vec![8],  // member start
+            vec![1],  // member length
+            vec![10], // local start
+            vec![1],  // local length
+        ];
+        const LEN: u64 = 20;
+        let good = sealed(&fields.concat());
+        let r = NavRecord::decode(&good, LEN).unwrap();
+        assert_eq!(r.imports.items.len(), 1);
+        assert_eq!(r.encode(), good);
+        let refused = |at: usize, with: Vec<u8>, why: &str| {
+            let mut f = fields.clone();
+            f[at] = with;
+            let bytes = sealed(&f.concat());
+            match NavRecord::decode(&bytes, LEN) {
+                Err(RecordError(got)) => assert_eq!(got, why, "field {at}"),
+                Ok(r) => panic!("field {at}: {r:?}"),
+            }
+        };
+        // The count: over what follows, over the cap, one too many or few.
+        for n in [100, 1 << 31, u64::from(u32::MAX), u64::MAX >> 1, u64::MAX] {
+            refused(1, var(n), "list length exceeds the record");
+        }
+        refused(1, vec![2], "truncated");
+        refused(1, vec![0], "trailing bytes");
+        // Each offset past the content, past 32 bits, past 64.
+        refused(2, var(LEN), "import out of bounds");
+        refused(2, var(1 << 32), "offset out of range");
+        refused(2, var(u64::MAX), "offset out of range");
+        for (at, out) in [(5, LEN), (7, LEN)] {
+            refused(at, var(out), "import out of bounds");
+            refused(at, var(u64::from(u32::MAX)), "import out of bounds");
+            refused(at, var(u64::MAX), "offset out of range");
+        }
+        // Each length: none, past the content, past 32 bits.
+        for at in [3, 6, 8] {
+            refused(at, vec![0], "import out of bounds");
+            refused(at, var(LEN), "import out of bounds");
+            refused(at, var(u64::from(u32::MAX)), "import out of bounds");
+            refused(at, var(1 << 32), "offset out of range");
+        }
+        // The second start is a difference: the sum must not wrap.
+        let mut two = fields.to_vec();
+        two[1] = vec![2];
+        two.extend([var(u64::MAX - 2), vec![1], vec![3]]);
+        assert_eq!(
+            NavRecord::decode(&sealed(&two.concat()), LEN),
+            Err(RecordError("offset overflow"))
+        );
+        // More imports than any file has, in a record long enough for them.
+        let mut many = vec![0];
+        put(&mut many, MAX_IMPORTS as u64 + 1);
+        for _ in 0..=MAX_IMPORTS {
+            many.extend([0, 1, 3]);
+        }
+        assert_eq!(
+            NavRecord::decode(&sealed(&many), LEN),
+            Err(RecordError("too many imports"))
+        );
+    }
+
+    /// Every byte of a table set to every value, and every cut, each
+    /// resealed: an error, or a record that is valid and written back as
+    /// the same bytes. Nothing panics.
+    #[test]
+    fn resealed_mutations_of_an_import_table_never_panic() {
+        let whole = with_imports(ImportStatus::Dynamic).encode();
+        let body = &whole[..whole.len() - 4];
+        let seal = |b: &[u8]| {
+            let mut b = b.to_vec();
+            let crc = crc32(&b);
+            b.extend_from_slice(&crc.to_le_bytes());
+            b
+        };
+        let mut refused = 0;
+        for i in 5..body.len() {
+            assert!(NavRecord::decode(&seal(&body[..i]), 70_200).is_err());
+            for v in 0..=u8::MAX {
+                let mut b = body.to_vec();
+                b[i] = v;
+                let b = seal(&b);
+                match NavRecord::decode(&b, 70_200) {
+                    Ok(r) => assert_eq!(r.encode(), b, "byte {i} = {v}"),
+                    Err(_) => refused += 1,
+                }
+            }
+        }
+        assert!(refused > 1000, "{refused}");
+    }
+
     #[test]
     fn round_trip() {
         let r = sample();

@@ -1,22 +1,24 @@
 status ok has_errors false
-def function foo 2:10
-def function sig 3:10
-def interface Shape 4:11
-def field area 5:3
-def method describe 6:3
-def class Base 8:16
-def method run 9:12
-def class Impl 11:7
-def field field 12:10
-def method run 13:3
-def enum Color 15:6
-def constant Red 16:3
-def constant Green 17:3
-def type Alias 19:6
-def module NS 20:11
-def module Mod 21:8
-def function arrow 22:7
-def variable plain 23:5
+def function foo 3:10
+def function sig 4:10
+def interface Shape 5:11
+def field area 6:3
+def method describe 7:3
+def class Base 9:16
+def method run 10:12
+def class Impl 12:7
+def field field 13:10
+def method run 14:3
+def enum Color 16:6
+def constant Red 17:3
+def constant Green 18:3
+def type Alias 20:6
+def module NS 21:11
+def module Mod 22:8
+def function arrow 23:7
+def variable plain 24:5
 comment 1:1-1:45 "// Golden: every TypeScript definition f…"
-string 23:13-23:23 "\"a string\""
+string 2:32-2:41 "\"node:fs\""
+string 24:13-24:23 "\"a string\""
 imports Complete
+import node:fs readFile -> rf 2:33

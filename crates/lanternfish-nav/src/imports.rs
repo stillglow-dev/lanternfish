@@ -30,6 +30,9 @@
 //! | JS/TS `import {a as b} from "m"` | `m` | `a` | `b` |
 //! | JS/TS `import "m"` | `m` | none | [`Local::Unbound`] |
 //! | JS/TS `export … from "m"` | `m` | none | [`Local::Unbound`] |
+//! | JS/TS `define(["m"], f)`, `require(["m"], f)` | `m` | none | [`Local::Unbound`] |
+//! | TS `/// <reference types="m" />` | `m` | none | [`Local::Unbound`] |
+//! | Java `Class.forName("a.b.C")` | `a.b` | `C` | [`Local::Unbound`] |
 //! | Python `from __future__ import a` | `__future__` | `a` | `a` |
 //! | Rust `use a::b::C;` | `a::b` | `C` | `C` |
 //! | Rust `use a::b as c;` | `a` | `b` | `c` |
@@ -86,8 +89,9 @@
 //! The table is [`ImportStatus::Dynamic`] when the file has an include
 //! whose argument is not a path (`#include MACRO`), `#import` or
 //! `#include_next`, or a line that starts as a C++ module declaration
-//! does (`import a.b;`, `import <a>;`, `export import :p;`, `module a;`:
-//! C++ modules are not read, and a header may be parsed as C). The parser does not see every spelling of
+//! does (`import a.b;`, `import <a>;`, `export import :p;`, `module a;`,
+//! with comments and line breaks between: C++ modules are not read, and a
+//! header may be parsed as C, so the content is scanned for them). The parser does not see every spelling of
 //! a directive the language allows (the name over two lines, a comment
 //! after the `#`, `%:` and `??=`), so the content is also scanned for
 //! them: an include directive outside a comment or a string that the
@@ -97,14 +101,37 @@
 //!
 //! # Not complete
 //!
-//! Never a ground for "this file does not import it": a file with parse
-//! errors or an import statement of a form that is not read, more than
-//! [`MAX_IMPORTS`] imports, a JavaScript or TypeScript file that uses
-//! `require`, `import(` or `importScripts`, a Python file that uses
-//! `__import__` or `import_module`, whose modules are not listed here,
-//! and the Rust and C cases above. A name that is not written plainly
-//! (an escape in a string, a space or a comment inside a dotted name) is
-//! a form that is not read: its bytes would not be the module's name.
+//! Never a ground for "this file does not import it":
+//!
+//! - a file with parse errors or an import statement of a form that is
+//!   not read, or more than [`MAX_IMPORTS`] imports;
+//! - a loader whose module is not listed, by its name wherever it is
+//!   used, taken out of an object or bound by an import under another
+//!   name. JavaScript and TypeScript: `require`, `import(`,
+//!   `importScripts`, `createRequire`, the loaders of jest and vitest, a
+//!   `Worker`, `import.meta.glob`, SystemJS, an AMD `define` given
+//!   another name or a list that is not written in the call. Python:
+//!   `__import__`, `import_module`, `spec_from_file_location` and their
+//!   kind. Java: `Class.forName` of what is no plain literal, a class
+//!   loader's `loadClass`, `ServiceLoader`, a module declaration. Go:
+//!   `//go:linkname`;
+//! - TypeScript's `/// <reference path="…" />`, and a JSX pragma;
+//! - the Rust and C cases above.
+//!
+//! A name that is not written plainly (an escape in a string, a space or
+//! a comment inside a dotted name) is a form that is not read: its bytes
+//! would not be the module's name.
+//!
+//! # What a complete table does not show
+//!
+//! These are known, and a reader must not take the table for more:
+//!
+//! - a C or C++ header reached through another header: only the file's own
+//!   includes are listed;
+//! - a build that maps a package to a directory of another name (Python
+//!   `package_dir`), or one import name to another module: names are kept
+//!   as written;
+//! - a loader reached in a way that spells none of the names above.
 
 use tree_sitter::Node;
 
@@ -392,21 +419,47 @@ fn has_child(node: Node<'_>, kind: &str) -> bool {
     false
 }
 
-/// Names that load a module the table does not list, as an identifier or
-/// as a property (`module.require`, `jest.requireActual`,
-/// `vi.importActual`); `createRequire` makes such a function.
-const JS_LOADERS: [&[u8]; 6] = [
+/// Names that load a module the table does not list, as an identifier, a
+/// property (`module.require`, `jest.requireActual`, `vi.importActual`),
+/// a key that is taken out of an object (`const {require: r} = module`)
+/// or a name an import binds, under whatever local name; `createRequire`
+/// makes such a function, and `importOriginal` is what vitest passes to a
+/// mock's factory.
+const JS_LOADERS: [&[u8]; 11] = [
     b"require",
+    b"requirejs",
     b"importScripts",
     b"createRequire",
     b"requireActual",
     b"importActual",
+    b"importOriginal",
     b"requireMock",
+    b"importMock",
+    b"Worker",
+    b"SharedWorker",
 ];
 
 /// The same for Python; `importorskip` is pytest's, and returns the
 /// module.
-const PYTHON_LOADERS: [&[u8]; 3] = [b"__import__", b"import_module", b"importorskip"];
+const PYTHON_LOADERS: [&[u8]; 13] = [
+    b"__import__",
+    b"import_module",
+    b"importorskip",
+    b"find_spec",
+    b"spec_from_file_location",
+    b"spec_from_loader",
+    b"module_from_spec",
+    b"load_module",
+    b"load_source",
+    b"SourceFileLoader",
+    b"SourcelessFileLoader",
+    b"run_module",
+    b"run_path",
+];
+
+fn text<'a>(node: Node<'_>, content: &'a [u8]) -> &'a [u8] {
+    &content[node.start_byte()..node.end_byte()]
+}
 
 #[derive(Clone, Copy)]
 enum Family {
@@ -425,7 +478,35 @@ impl Family {
     fn read(self, node: Node<'_>, out: &mut Out<'_>) -> Result<bool, Unread> {
         match (self, node.kind()) {
             (Family::Go, "import_spec") => go_spec(node, out),
+            (Family::Go, "comment") => {
+                // `//go:linkname f a/b.g` uses a package that no import
+                // names.
+                out.dynamic |= text(node, out.content).starts_with(b"//go:linkname");
+                return Ok(false);
+            }
             (Family::Java, "import_declaration") => java_import(node, out),
+            (Family::Java, "method_invocation") => {
+                java_call(node, out);
+                return Ok(false);
+            }
+            (Family::Java, "method_reference") => {
+                // `Class::forName`, `loader::loadClass`.
+                let t = text(node, out.content);
+                out.dynamic |= [&b"forName"[..], b"loadClass", b"findClass"]
+                    .iter()
+                    .any(|n| t.ends_with(n));
+                return Ok(false);
+            }
+            (Family::Java, "identifier" | "type_identifier") => {
+                // What a `ServiceLoader` loads is named in the build.
+                out.dynamic |= text(node, out.content) == b"ServiceLoader";
+                return Ok(false);
+            }
+            (Family::Java, "module_declaration") => {
+                // `requires a.b;`, `provides a.B with c.D;`.
+                out.dynamic = true;
+                return Ok(false);
+            }
             (Family::Python, "import_statement") => python_import(node, out),
             (Family::Python, "import_from_statement") => python_from(node, out, None),
             (Family::Python, "future_import_statement") => {
@@ -436,10 +517,12 @@ impl Family {
                 // `__import__("m")`, `importlib.import_module("m")`: a
                 // module that is not listed. Any use of the names counts;
                 // one inside an import statement is not walked.
-                let text = &out.content[node.start_byte()..node.end_byte()];
-                if PYTHON_LOADERS.contains(&text) {
-                    out.dynamic = true;
-                }
+                out.dynamic |= PYTHON_LOADERS.contains(&text(node, out.content));
+                return Ok(false);
+            }
+            (Family::Python, "string_content") => {
+                // `getattr(importlib, "import_module")`.
+                out.dynamic |= PYTHON_LOADERS.contains(&text(node, out.content));
                 return Ok(false);
             }
             (Family::Js, "import_statement") => js_import(node, out),
@@ -453,33 +536,71 @@ impl Family {
                 Ok(())
             }
             (Family::Js, "call_expression") => {
-                // `import(...)` loads a module that is not listed. The
-                // arguments are still walked.
-                if node
-                    .child_by_field_name("function")
-                    .is_some_and(|f| f.kind() == "import")
-                {
-                    out.dynamic = true;
-                }
+                // The arguments are still walked.
+                js_call(node, out)?;
                 return Ok(false);
             }
-            (Family::Js, "identifier") => {
+            (Family::Js, "import") => {
+                // `import("m")`, also in a type: a load that is not
+                // listed. The word of an import statement is not walked;
+                // `import.meta` and `import a = N.b` load nothing.
+                out.dynamic |= !node
+                    .parent()
+                    .is_some_and(|p| matches!(p.kind(), "meta_property" | "import_alias"));
+                return Ok(false);
+            }
+            (
+                Family::Js,
+                "identifier"
+                | "shorthand_property_identifier"
+                | "shorthand_property_identifier_pattern",
+            ) => {
                 // `require` however it is used (called, passed on, made
-                // with `createRequire`) and `importScripts` load modules
-                // that are not listed.
-                let text = &out.content[node.start_byte()..node.end_byte()];
-                if JS_LOADERS.contains(&text) {
-                    out.dynamic = true;
-                }
+                // with `createRequire`) loads modules that are not listed.
+                let name = text(node, out.content);
+                out.dynamic |=
+                    JS_LOADERS.contains(&name) || (name == b"define" && !js_plain_define(node));
                 return Ok(false);
             }
             (Family::Js, "member_expression") => {
-                // `module.require(...)`.
-                if let Some(p) = node.child_by_field_name("property")
-                    && JS_LOADERS.contains(&&out.content[p.start_byte()..p.end_byte()])
-                {
-                    out.dynamic = true;
+                // `module.require(...)`, `import.meta.glob(...)`.
+                if let Some(p) = node.child_by_field_name("property") {
+                    let name = text(p, out.content);
+                    let of = |kind: &str| {
+                        node.child_by_field_name("object")
+                            .is_some_and(|o| o.kind() == kind)
+                    };
+                    out.dynamic |= JS_LOADERS.contains(&name)
+                        || (of("meta_property") && name.starts_with(b"glob"));
                 }
+                return Ok(false);
+            }
+            (Family::Js, "meta_property") => {
+                // `import.meta` under another name (`m.glob`).
+                let read = node
+                    .parent()
+                    .is_some_and(|p| p.kind() == "member_expression");
+                out.dynamic |= !read && text(node, out.content).starts_with(b"import");
+                return Ok(false);
+            }
+            (Family::Js, "pair_pattern") => {
+                // `const { require: r } = module`.
+                if let Some(key) = node.child_by_field_name("key") {
+                    out.dynamic |= js_names_loader(key, out.content);
+                }
+                return Ok(false);
+            }
+            (Family::Js, "subscript_expression") => {
+                // `module["require"]`, `module[name]`.
+                let object = node.child_by_field_name("object").ok_or(Unread)?;
+                let index = node.child_by_field_name("index").ok_or(Unread)?;
+                out.dynamic |= js_names_loader(index, out.content)
+                    || (text(object, out.content) == b"module"
+                        && !matches!(index.kind(), "string" | "number"));
+                return Ok(false);
+            }
+            (Family::Js, "comment") => {
+                js_comment(node, out);
                 return Ok(false);
             }
             (Family::Rust, "use_declaration") => rust_use(node, out),
@@ -501,13 +622,6 @@ impl Family {
             ) => {
                 // A directive spelled in here is text.
                 out.directives.seen_in(node.start_byte(), node.end_byte());
-                return Ok(false);
-            }
-            (Family::C | Family::Cpp, "identifier" | "type_identifier") => {
-                // `import a.b;`, `import <a>;`, `module a;`: modules are
-                // not read, and the tree has them as plain names. A
-                // header of C++ may be parsed as C.
-                out.dynamic |= c_module_line(out.content, node.start_byte(), node.end_byte());
                 return Ok(false);
             }
             _ => return Ok(false),
@@ -608,6 +722,8 @@ fn python_from(node: Node<'_>, out: &mut Out<'_>, future: Option<Span>) -> Resul
             (Some("module_name"), _) | (None, "comment" | "line_continuation") => {}
             (Some("name"), _) => {
                 let (member, local) = python_name(child, out)?;
+                // `from importlib import import_module as im`.
+                out.dynamic |= PYTHON_LOADERS.contains(&member.of(out.content));
                 out.push(module, Some(member), Local::Named(local));
                 any = true;
             }
@@ -679,6 +795,8 @@ fn js_import(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
                                     // `import { "a b" as c }`: a string name.
                                     return Err(Unread);
                                 }
+                                // `import { createRequire as r }`.
+                                out.dynamic |= JS_LOADERS.contains(&text(name, out.content));
                                 out.push(
                                     module,
                                     Some(span_of(name)?),
@@ -703,6 +821,199 @@ fn js_import(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
         out.push(module.ok_or(Unread)?, None, Local::Unbound);
     }
     Ok(())
+}
+
+/// Whether a key or an index is a loader's name (`require`, `"require"`).
+fn js_names_loader(node: Node<'_>, content: &[u8]) -> bool {
+    let t = text(node, content);
+    let t = match node.kind() {
+        "string" => t.get(1..t.len().max(2) - 1).unwrap_or_default(),
+        _ => t,
+    };
+    // `["re" + "quire"]`, an escape: a name that is not written plainly.
+    JS_LOADERS.contains(&t) || (node.kind() == "string" && t.contains(&b'\\'))
+}
+
+/// Whether the name `define` at `node` is used where it loads nothing by
+/// itself: called ([`js_call`] reads that), asked for with `typeof`, or
+/// with a property taken (`define.amd`). Anywhere else it may be given
+/// another name.
+fn js_plain_define(node: Node<'_>) -> bool {
+    let Some(p) = node.parent() else {
+        return false;
+    };
+    let is = |field: &str| {
+        p.child_by_field_name(field)
+            .is_some_and(|c| c.id() == node.id())
+    };
+    match p.kind() {
+        "call_expression" => is("function"),
+        "member_expression" => is("object"),
+        "unary_expression" => child_of_kind(p, "typeof").is_some(),
+        _ => false,
+    }
+}
+
+/// The calls that load what an array names: AMD's
+/// `define([name,] ["a", "b"], factory)` and `require(["a"], callback)`.
+/// The specifiers are listed; one that is not a plain string makes the
+/// table partial, as does a list that is not written there. SystemJS's
+/// loads are not read.
+fn js_call(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
+    let function = node.child_by_field_name("function").ok_or(Unread)?;
+    let mut name = text(function, out.content);
+    let mut plain = true;
+    if function.kind() == "member_expression" {
+        let object = function.child_by_field_name("object").ok_or(Unread)?;
+        let property = function.child_by_field_name("property").ok_or(Unread)?;
+        name = text(property, out.content);
+        plain = false;
+        if text(object, out.content).ends_with(b"System")
+            && matches!(name, b"import" | b"register" | b"registerDynamic")
+        {
+            out.dynamic = true;
+            return Ok(());
+        }
+    }
+    let define = name == b"define";
+    if !define && !matches!(name, b"require" | b"requirejs") {
+        return Ok(());
+    }
+    let Some(args) = node.child_by_field_name("arguments") else {
+        return Ok(());
+    };
+    let mut args = named_children(args);
+    args.retain(|(_, n)| n.kind() != "comment");
+    let mut args = args.into_iter().map(|(_, n)| n).peekable();
+    if define && args.peek().is_some_and(|n| n.kind() == "string") {
+        args.next();
+    }
+    let Some(first) = args.next() else {
+        return Ok(());
+    };
+    if first.kind() != "array" {
+        // `define(factory)` lists nothing; `define(deps, factory)` and
+        // `define(...args)` list what is not written here. A `define` of
+        // some object (`customElements.define`) is another function.
+        out.dynamic |=
+            define && plain && (args.next().is_some() || first.kind() == "spread_element");
+        return Ok(());
+    }
+    for (_, item) in named_children(first) {
+        match item.kind() {
+            "comment" => {}
+            // The loader's own names are no modules; `require` is a way
+            // to load others.
+            "string" => match text(item, out.content) {
+                b"\"exports\"" | b"'exports'" | b"\"module\"" | b"'module'" => {}
+                b"\"require\"" | b"'require'" => out.dynamic = true,
+                _ => match out.unquoted(item) {
+                    Ok(module) => out.push(module, None, Local::Unbound),
+                    Err(Unread) => out.dynamic = true,
+                },
+            },
+            _ => out.dynamic = true,
+        }
+    }
+    Ok(())
+}
+
+/// The comments that load a module: TypeScript's
+/// `/// <reference types="m" />`, whose name is listed, and
+/// `/// <reference path="a.d.ts" />`, a file relative to this one without
+/// a mark that says so; an AMD dependency; the module a JSX pragma names.
+fn js_comment(node: Node<'_>, out: &mut Out<'_>) {
+    let t = text(node, out.content);
+    if t.windows(b"@jsxImportSource".len())
+        .any(|w| w == b"@jsxImportSource")
+    {
+        out.dynamic = true;
+        return;
+    }
+    let Some(tag) = t.strip_prefix(b"///") else {
+        return;
+    };
+    let tag = tag.trim_ascii();
+    if tag.starts_with(b"<amd-dependency") {
+        out.dynamic = true;
+        return;
+    }
+    let Some(attrs) = tag.strip_prefix(b"<reference") else {
+        return;
+    };
+    let attrs = attrs.trim_ascii();
+    // The standard library is no module.
+    if attrs.starts_with(b"lib") || attrs.starts_with(b"no-default-lib") {
+        out.dynamic |= attrs.windows(5).any(|w| w == b"types" || w == b"path=");
+        return;
+    }
+    // `types="m"` and nothing before it.
+    let quoted = attrs.strip_prefix(b"types").and_then(|v| {
+        let v = v.trim_ascii_start().strip_prefix(b"=")?.trim_ascii_start();
+        let (quote, v) = v.split_first()?;
+        let end = v.iter().position(|b| b == quote)?;
+        let plain = matches!(quote, b'"' | b'\'')
+            && !v[..end].iter().any(|b| b.is_ascii_whitespace() || *b == b'\\')
+            // One attribute, `/>`.
+            && v[end + 1..].trim_ascii() == b"/>";
+        plain.then_some(&v[..end])
+    });
+    let listed = quoted.and_then(|name| {
+        let start = name.as_ptr() as usize - out.content.as_ptr() as usize;
+        span(start, start + name.len()).ok()
+    });
+    match listed {
+        Some(module) => out.push(module, None, Local::Unbound),
+        None => out.dynamic = true,
+    }
+}
+
+/// The calls that load a class by its name: `Class.forName("a.b.C")`,
+/// whose class is listed as `C` of `a.b` when a plain literal names it,
+/// and a class loader's own methods. `forName` of another class
+/// (`Charset.forName`) is none.
+fn java_call(node: Node<'_>, out: &mut Out<'_>) {
+    let Some(name) = node.child_by_field_name("name") else {
+        return;
+    };
+    match text(name, out.content) {
+        b"loadClass" | b"findClass" | b"defineClass" => {
+            out.dynamic = true;
+            return;
+        }
+        b"forName" => {}
+        _ => return,
+    }
+    // Without an object the name is imported.
+    if let Some(object) = node.child_by_field_name("object")
+        && !text(object, out.content).ends_with(b"Class")
+    {
+        return;
+    }
+    let listed = node.child_by_field_name("arguments").and_then(|args| {
+        let first = named_children(args)
+            .into_iter()
+            .map(|(_, n)| n)
+            .find(|n| !matches!(n.kind(), "line_comment" | "block_comment"))?;
+        if first.kind() != "string_literal" {
+            return None;
+        }
+        let class = out.unquoted(first).ok()?;
+        let t = class.of(out.content);
+        let plain =
+            |p: &[u8]| !p.is_empty() && p.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if !t.split(|b| *b == b'.').all(plain) {
+            return None;
+        }
+        let dot = t.iter().rposition(|b| *b == b'.')?;
+        let start = class.start as usize;
+        let member = span(start + dot + 1, start + t.len()).ok()?;
+        Some((span(start, start + dot).ok()?, member))
+    });
+    match listed {
+        Some((module, member)) => out.push(module, Some(member), Local::Unbound),
+        None => out.dynamic = true,
+    }
 }
 
 // ---- Rust ----
@@ -1120,22 +1431,46 @@ fn c_include(node: Node<'_>, out: &mut Out<'_>) -> Result<(), Unread> {
     Ok(())
 }
 
-/// Whether the name at `start..end` is `import` or `module` where a C++
+/// How far a look for a C++ module declaration goes, each way. What is
+/// further is not looked into, and counts as one.
+const MODULE_LOOK: usize = 256;
+
+/// Whether the word at `start..end`, `import` or `module`, is where a C++
 /// module declaration has it: first on its line, after `export` or a
-/// comment at most, and followed by a name, `<`, `"`, `:` or `;`. A
-/// variable or a field of that name is not.
+/// comment at most, and followed by a name, `<`, `"`, `:` or `;`, with
+/// blanks, comments, line breaks and line splices between. A variable or a
+/// field of that name is not.
 fn c_module_line(content: &[u8], start: usize, end: usize) -> bool {
-    if !matches!(&content[start..end], b"import" | b"module") {
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if content.get(end).is_some_and(|b| ident(*b)) {
         return false;
     }
-    let blank = |b: &u8| matches!(b, b' ' | b'\t' | 0x0b | 0x0c | b'\r');
-    let after = content[end..].iter().find(|b| !blank(b) && **b != b'\n');
-    if !after.is_some_and(|&b| b.is_ascii_alphabetic() || b"_<\":;".contains(&b)) {
+    let mut at = end;
+    let after = loop {
+        if at - end > MODULE_LOOK {
+            return true;
+        }
+        let rest = &content[at..];
+        let skip = match rest {
+            [b' ' | b'\t' | 0x0b | 0x0c | b'\r' | b'\n', ..] => 1,
+            [b'\\', b'\n', ..] => 2,
+            [b'\\', b'\r', b'\n', ..] => 3,
+            [b'/', b'/' | b'*', ..] => {
+                let close: &[u8] = if rest[1] == b'/' { b"\n" } else { b"*/" };
+                let look = &rest[2..rest.len().min(2 + MODULE_LOOK)];
+                match look.windows(close.len()).position(|w| w == close) {
+                    Some(n) => 2 + n + close.len(),
+                    None => return true,
+                }
+            }
+            _ => break rest.first(),
+        };
+        at += skip;
+    };
+    if !after.is_some_and(|&b| b.is_ascii_alphabetic() || b >= 0x80 || b"_<\":;".contains(&b)) {
         return false;
     }
-    // The line before the name, as far back as a short look goes: a
-    // longer one is not looked into, and counts.
-    let from = start.saturating_sub(256);
+    let from = start.saturating_sub(MODULE_LOOK);
     let before = &content[from..start];
     let line = match before.iter().rposition(|&b| b == b'\n') {
         Some(n) => &before[n + 1..],
@@ -1143,15 +1478,19 @@ fn c_module_line(content: &[u8], start: usize, end: usize) -> bool {
         None => return true,
     };
     let line = line.trim_ascii();
+    // A UTF-8 mark may start the file.
+    let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
     line.is_empty() || line == b"export" || line.ends_with(b"*/")
 }
 
-/// The include directives a scan of the bytes finds, whatever the parser
-/// made of them: each must turn out to be an include the tree has and
-/// read, or to be inside a comment or a string.
+/// The include directives and C++ module declarations a scan of the bytes
+/// finds, whatever the parser made of them (a header of C++ may be parsed
+/// as C, and a module declaration is a plain name or a label there): each
+/// must turn out to be an include the tree has and read, or to be inside a
+/// comment or a string.
 #[derive(Default)]
 struct Directives {
-    /// Where each starts (its `#`), ascending.
+    /// Where each starts (its `#`, or its `import` or `module`), ascending.
     at: Vec<usize>,
     seen: Vec<bool>,
 }
@@ -1169,6 +1508,18 @@ impl Directives {
                 b'#' => 1,
                 b'%' if content.get(i + 1) == Some(&b':') => 2,
                 b'?' if content[i..].starts_with(b"??=") => 3,
+                b'i' | b'm' => {
+                    let word = &content[i..];
+                    let start = i == 0
+                        || !(content[i - 1].is_ascii_alphanumeric() || content[i - 1] == b'_');
+                    if start
+                        && (word.starts_with(b"import") || word.starts_with(b"module"))
+                        && c_module_line(content, i, i + 6)
+                    {
+                        at.push(i);
+                    }
+                    0
+                }
                 _ => 0,
             };
             if intro == 0 {

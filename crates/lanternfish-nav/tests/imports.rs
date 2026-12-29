@@ -3,7 +3,9 @@
 //! it does not know.
 
 use lanternfish_nav::imports::{MAX_IMPORTS, MAX_RUST_MODULE_BYTES, rust_path};
-use lanternfish_nav::{Grammar, ImportStatus, ImportTable, Local, NavLimits, NavRecord, extract};
+use lanternfish_nav::{
+    Grammar, ImportStatus, ImportTable, Local, NavLimits, NavRecord, Status, extract,
+};
 
 fn table(g: Grammar, src: &str) -> ImportTable {
     let r = extract(g, src.as_bytes(), &NavLimits::default()).record;
@@ -502,14 +504,26 @@ fn rust_groups_are_bounded() {
     assert!(sum <= MAX_RUST_MODULE_BYTES);
     let t = table(Grammar::Rust, &group(600));
     assert_eq!((t.status, t.items.len()), (ImportStatus::Unreadable, 0));
-    // Nesting is walked without recursion.
-    let deep = format!("use {}x{};\n", "a::{".repeat(3000), "}".repeat(3000));
-    let t = table(Grammar::Rust, &deep);
-    assert!(
-        t.items.len() <= 1 && t.items.iter().all(|i| i.module.len as usize <= deep.len()),
-        "{:?}",
-        t.status
-    );
+}
+
+/// Groups in groups: over the nesting limit the file is not parsed, and
+/// under it the tree is walked without recursion and read whole.
+#[test]
+fn rust_groups_nest_up_to_the_limit() {
+    let nested = |n: usize| format!("use {}x{};\n", "a::{".repeat(n), "}".repeat(n));
+    let limits = NavLimits::default();
+    let status = |src: &str| {
+        extract(Grammar::Rust, src.as_bytes(), &limits)
+            .record
+            .status
+    };
+    let over = nested(3000);
+    assert_eq!(status(&over), Status::TooDeep);
+    assert_eq!(table(Grammar::Rust, &over).status, ImportStatus::Unreadable);
+    let under = nested(limits.max_nesting as usize - 1);
+    assert_eq!(status(&under), Status::Ok);
+    let path = vec!["a"; limits.max_nesting as usize - 1].join("::");
+    assert_eq!(render_rust(&under), [format!("{path} x -> x")]);
 }
 
 /// The normal form of a module range, on its own.
@@ -602,6 +616,13 @@ fn cpp_modules_make_the_table_partial() {
         "#include <a.h>\nmodule foo;\n",
         "#include <a.h>\nmodule;\n#include <b.h>\nexport module foo;\n",
         "#include <a.h>\n  /* c */ import std;\n",
+        // A comment, a line break or a partition after the word.
+        "#include <a.h>\nimport /* c */ std;\n",
+        "#include <a.h>\nimport // c\n  std;\n",
+        "#include <a.h>\nimport \\\nstd;\n",
+        "#include <a.h>\nimport :part;\n",
+        "#include <a.h>\nexport import :part;\n",
+        "#include <a.h>\nmodule /* c */ : private;\n",
     ] {
         // A header of C++ may be parsed as C.
         for g in [Grammar::Cpp, Grammar::C] {
@@ -655,19 +676,97 @@ fn mangled_rust_and_c_never_break_the_table() {
             }
         }
     }
-    for (g, unit) in [
-        (Grammar::C, "# "),
-        (Grammar::C, "#\\\n"),
-        (Grammar::C, "#/*"),
-        (Grammar::C, "#include <a.h> "),
-        (Grammar::Cpp, "import x; "),
-        (Grammar::Rust, "use a::{"),
-        (Grammar::Rust, "use a::{b, c};"),
-        (Grammar::Rust, "m!{use} "),
+}
+
+/// Long runs of what the readers scan for. On one line they are over the
+/// line limit and never parsed; broken into lines they are parsed, and
+/// the table says what the run holds.
+#[test]
+fn long_runs_reach_the_readers_and_end_in_a_table() {
+    let limits = NavLimits::default();
+    let one_line = "use a::{b, c};".repeat(20_000);
+    let r = extract(Grammar::Rust, one_line.as_bytes(), &limits).record;
+    assert_eq!(r.status, Status::LongLines);
+    assert_eq!(r.imports.status, ImportStatus::Unreadable);
+    for (g, unit, n, want, items) in [
+        (
+            Grammar::Rust,
+            "use a::{b, c};\n",
+            2_000,
+            ImportStatus::Complete,
+            4_000,
+        ),
+        (
+            Grammar::Rust,
+            "use a::{b, c};\n",
+            2_100,
+            ImportStatus::TooMany,
+            0,
+        ),
+        (Grammar::Rust, "m!{use}\n", 20_000, ImportStatus::Dynamic, 0),
+        (
+            Grammar::Rust,
+            "use a::{b::*, c::d as _};\n",
+            1_000,
+            ImportStatus::Complete,
+            2_000,
+        ),
+        (
+            Grammar::C,
+            "#include <a.h>\n",
+            4_000,
+            ImportStatus::Complete,
+            4_000,
+        ),
+        (
+            Grammar::C,
+            "#include <a.h>\n",
+            20_000,
+            ImportStatus::TooMany,
+            0,
+        ),
+        (Grammar::C, "#include A\n", 20_000, ImportStatus::Dynamic, 0),
+        (
+            Grammar::Cpp,
+            "import x;\n",
+            20_000,
+            ImportStatus::Dynamic,
+            0,
+        ),
+        (
+            Grammar::Cpp,
+            "import /* c */ x;\n",
+            10_000,
+            ImportStatus::Dynamic,
+            0,
+        ),
+        (
+            Grammar::JavaScript,
+            "define([\"a\"]);\n",
+            4_000,
+            ImportStatus::Complete,
+            4_000,
+        ),
     ] {
-        let src = unit.repeat(20_000);
+        let src = unit.repeat(n);
+        let r = extract(g, src.as_bytes(), &limits).record;
+        assert_eq!(r.status, Status::Ok, "{unit}");
         let t = table(g, &src);
-        assert!(t.items.len() <= MAX_IMPORTS, "{unit}");
+        assert_eq!((t.status, t.items.len()), (want, items), "{unit}");
+    }
+    // Runs that no parser reads as a file: an answer, and no import.
+    for (g, unit) in [
+        (Grammar::C, "# \n"),
+        (Grammar::C, "#\\\n"),
+        (Grammar::C, "#/*\n"),
+        (Grammar::Cpp, "import /*\n"),
+        (Grammar::Cpp, "import \\\n"),
+    ] {
+        let src = unit.repeat(1_000);
+        assert!(!src.lines().any(|l| l.len() > 1000));
+        let t = table(g, &src);
+        assert!(t.items.is_empty(), "{unit}");
+        assert_ne!(t.status, ImportStatus::TooMany, "{unit}");
     }
 }
 
@@ -689,4 +788,208 @@ fn test_framework_loaders_make_the_table_partial() {
     ] {
         assert_eq!(table(g, src).status, ImportStatus::Dynamic, "{g:?} {src}");
     }
+}
+
+/// AMD: the array of specifiers is the module's import list.
+#[test]
+fn amd_dependencies_are_read_or_make_the_table_partial() {
+    for g in [Grammar::JavaScript, Grammar::TypeScript] {
+        assert_eq!(
+            render(
+                g,
+                "define([\"jquery\", './a'], function ($, a) { $(a); });\n"
+            ),
+            ["jquery -> <none>", "./a -> <none>"]
+        );
+        assert_eq!(
+            render(
+                g,
+                "define(\"name\", [\"jquery\", \"exports\", \"module\"], function ($) {});\n"
+            ),
+            ["jquery -> <none>"]
+        );
+        assert_eq!(
+            render(g, "window.define([\"jquery\"], f);\n"),
+            ["jquery -> <none>"]
+        );
+        // No dependencies: no import.
+        for none in [
+            "define({ a: 1 });\n",
+            "define(\"name\", function () {});\n",
+            "customElements.define(\"x-y\", C, { extends: \"p\" });\n",
+        ] {
+            assert_eq!(render(g, none), Vec::<String>::new(), "{none}");
+        }
+        for (src, items) in [
+            // `require` with an array is still `require`; what it names is
+            // read.
+            ("require([\"a\", \"b\"], function (a, b) {});\n", 2),
+            ("requirejs([\"a\"], f);\n", 1),
+            ("define([\"a\", name], f);\n", 1),
+            ("define([\"a\", ...more], f);\n", 1),
+            ("define([\"lod\\u0061sh\"], f);\n", 0),
+            (
+                "define([\"require\", \"a\"], function (r) { r(\"b\"); });\n",
+                1,
+            ),
+            ("define(deps, f);\n", 0),
+            ("define(\"name\", deps, f);\n", 0),
+            ("define(...args);\n", 0),
+            // The loader under another name.
+            ("const d = define;\nd([\"a\"], f);\n", 0),
+            ("(function (d) { d([\"a\"], f); })(define);\n", 0),
+            ("System.register([\"a\"], f);\n", 0),
+            ("System.import(\"a\");\n", 0),
+        ] {
+            let t = table(g, src);
+            assert_eq!(
+                (t.status, t.items.len()),
+                (ImportStatus::Dynamic, items),
+                "{g:?} {src}"
+            );
+        }
+    }
+    // The usual guard of a file for either loader.
+    assert_eq!(
+        table(
+            Grammar::JavaScript,
+            "if (typeof define === \"function\" && define.amd) { define([\"a\"], f); }\n"
+        )
+        .status,
+        ImportStatus::Complete
+    );
+}
+
+/// A loader the walk cannot follow, by what the file writes.
+#[test]
+fn a_loader_under_another_name_makes_the_table_partial() {
+    use Grammar::{Go, Java, JavaScript, Python, Tsx, TypeScript};
+    for (g, src) in [
+        (
+            Python,
+            "from importlib import import_module as im\nim(\"a.b\")\n",
+        ),
+        (Python, "from importlib import import_module\n"),
+        (Python, "f = getattr(importlib, \"import_module\")\n"),
+        (
+            Python,
+            "s = importlib.util.spec_from_file_location(\"m\", p)\n",
+        ),
+        (
+            Python,
+            "from importlib.util import spec_from_file_location as s\n",
+        ),
+        (Python, "importlib.util.find_spec(\"m\")\n"),
+        (Python, "runpy.run_module(\"m\")\n"),
+        (
+            JavaScript,
+            "import { createRequire as cr } from \"module\";\nconst r = cr(u);\nr(\"m\");\n",
+        ),
+        (JavaScript, "module[\"require\"](\"m\");\n"),
+        (JavaScript, "module[name](\"m\");\n"),
+        (JavaScript, "const { require: r } = module;\nr(\"m\");\n"),
+        (JavaScript, "const { require } = module;\n"),
+        (JavaScript, "let r;\n({ require: r } = module);\n"),
+        (JavaScript, "f({ require });\n"),
+        (
+            TypeScript,
+            "vi.mock(\"m\", async (importOriginal) => ({ ...(await importOriginal()) }));\n",
+        ),
+        (
+            TypeScript,
+            "const all = import.meta.glob(\"./dir/*.ts\");\n",
+        ),
+        (
+            TypeScript,
+            "const all = import.meta.globEager(\"./dir/*.ts\");\n",
+        ),
+        (TypeScript, "const m = import.meta;\nm.glob(\"./*.ts\");\n"),
+        (
+            TypeScript,
+            "/// <reference path=\"types/m.d.ts\" />\nlet a = 1;\n",
+        ),
+        (TypeScript, "/// <reference types={x} />\nlet a = 1;\n"),
+        (
+            TypeScript,
+            "/// <amd-dependency path=\"m\" />\nlet a = 1;\n",
+        ),
+        (TypeScript, "let a: import(\"m\").T;\n"),
+        (TypeScript, "let a: typeof import(\"m\");\n"),
+        (Tsx, "/** @jsxImportSource preact */\nexport const a = 1;\n"),
+        (
+            JavaScript,
+            "new Worker(new URL(\"./w.js\", import.meta.url));\n",
+        ),
+        (
+            Java,
+            "class C { Object f(String n) throws Exception { return Class.forName(n); } }\n",
+        ),
+        (
+            Java,
+            "class C { Object f() throws Exception { return Class.forName(\"a.b.C\" + x); } }\n",
+        ),
+        (
+            Java,
+            "class C { Object f() throws Exception { return java.lang.Class.forName(\"a.b.C$D\"); } }\n",
+        ),
+        (Java, "class C { F f = Class::forName; }\n"),
+        (
+            Java,
+            "class C { Object f(ClassLoader l) throws Exception { return l.loadClass(\"a.b.C\"); } }\n",
+        ),
+        (
+            Java,
+            "import java.util.ServiceLoader;\nclass C { Object f() { return ServiceLoader.load(S.class); } }\n",
+        ),
+        (
+            Java,
+            "class C { Object f() { return java.util.ServiceLoader.load(S.class); } }\n",
+        ),
+        (
+            Go,
+            "package p\n\nimport _ \"unsafe\"\n\n//go:linkname f encoding/json.unquote\nfunc f()\n",
+        ),
+    ] {
+        assert_eq!(table(g, src).status, ImportStatus::Dynamic, "{g:?} {src}");
+    }
+    // What only looks like one.
+    for (g, src) in [
+        (Python, "s = \"a call of import_module\"\n"),
+        (
+            JavaScript,
+            "const o = { require: 1 };\no[\"other\"]();\nmodule.exports = o;\n",
+        ),
+        (JavaScript, "const u = import.meta.url;\n"),
+        (TypeScript, "import a = N.b;\n"),
+        (
+            TypeScript,
+            "/// <reference lib=\"dom\" />\n/// a note\nlet a = 1;\n",
+        ),
+        (
+            Java,
+            "class C { Object f() { return Charset.forName(\"UTF-8\"); } }\n",
+        ),
+        (Java, "import java.util.ServiceLoader;\nclass C {}\n"),
+    ] {
+        assert_eq!(table(g, src).status, ImportStatus::Complete, "{g:?} {src}");
+    }
+}
+
+/// Where such a loader names its module in a literal, the name is read.
+#[test]
+fn literal_specifiers_of_other_loaders_are_read() {
+    assert_eq!(
+        render(
+            Grammar::TypeScript,
+            "/// <reference types=\"node\" />\nimport a from \"a\";\n"
+        ),
+        ["node -> <none>", "a -> a"]
+    );
+    assert_eq!(
+        render(
+            Grammar::Java,
+            "class C { Object f() throws Exception { return Class.forName(\"a.b.D\"); } }\n"
+        ),
+        ["a.b D -> <none>"]
+    );
 }

@@ -1,22 +1,24 @@
 status ok has_errors false
-def variable Global 5:5
-def variable a 8:2
-def variable b 8:5
-def constant Max 11:7
-def constant X 14:2
-def constant Y 15:2
-def type Config 18:6
-def field Name 19:2
-def field port 20:2
-def type Store 23:6
-def method Get 24:2
-def type Alias 27:6
-def function ParseConfig 29:6
-def method Method 37:18
+def variable Global 7:5
+def variable a 10:2
+def variable b 10:5
+def constant Max 13:7
+def constant X 16:2
+def constant Y 17:2
+def type Config 20:6
+def field Name 21:2
+def field port 22:2
+def type Store 25:6
+def method Get 26:2
+def type Alias 29:6
+def function ParseConfig 31:6
+def method Method 39:18
 comment 1:1-1:45 "// Package golden: every Go definition f…"
-comment 4:1-4:20 "/* block comment */"
-string 19:14-19:27 "`json:\"name\"`"
-string 30:7-30:27 "\"interpreted string\""
-string 31:7-31:19 "`raw string`"
-string 32:7-32:10 "'x'"
+string 4:12-4:27 "\"encoding/json\""
+comment 6:1-6:20 "/* block comment */"
+string 21:14-21:27 "`json:\"name\"`"
+string 32:7-32:27 "\"interpreted string\""
+string 33:7-33:19 "`raw string`"
+string 34:7-34:10 "'x'"
 imports Complete
+import encoding/json -> enc 4:13

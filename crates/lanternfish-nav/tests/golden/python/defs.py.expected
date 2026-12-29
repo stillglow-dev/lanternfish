@@ -1,18 +1,19 @@
 status ok has_errors false
-def constant MAX 2:1
-def variable first 3:1
-def variable second 3:8
-def class Config 6:7
-def field name 7:5
-def field a 8:5
-def field b 8:8
-def function method 10:9
-def function parse_config 15:5
-def function decorated 21:5
+def constant MAX 4:1
+def variable first 5:1
+def variable second 5:8
+def class Config 8:7
+def field name 9:5
+def field a 10:5
+def field b 10:8
+def function method 12:9
+def function parse_config 17:5
+def function decorated 23:5
 comment 1:1-1:40 "# Golden: every Python definition form."
-string 7:12-7:22 "\"a string\""
-string 12:16-12:19 "f\"x"
-string 12:26-12:28 "y\""
-string 16:5-16:20 "\"\"\"docstring\"\"\""
-string 17:12-17:20 "'single'"
+string 9:12-9:22 "\"a string\""
+string 14:16-14:19 "f\"x"
+string 14:26-14:28 "y\""
+string 18:5-18:20 "\"\"\"docstring\"\"\""
+string 19:12-19:20 "'single'"
 imports Complete
+import os.path join -> j 2:6
