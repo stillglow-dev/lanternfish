@@ -1245,6 +1245,14 @@ fn text_and_whole(
     let short = with_short_message(tool, args, structured);
     let shortened = matches!(short, std::borrow::Cow::Owned(_));
     let structured = short.as_ref();
+    // The grouped text that fits is the one measured.
+    if grouped_text() && !detailed {
+        let body = concise_for(tool, args, structured);
+        let facts = facts(tool, args, structured, false);
+        if body.len() + 1 + facts.len() <= MAX_TEXT_BYTES {
+            return (format!("{body}\n{facts}"), !shortened);
+        }
+    }
     let text = |v: &Value| {
         let body = if detailed {
             serde_json::to_string_pretty(v).unwrap_or_default()
@@ -2247,6 +2255,8 @@ fn facts(tool: &str, args: &Value, env: &Value, text_cut: bool) -> String {
     }
     if grouped {
         out.extend(crate::lean_text::skipped(env));
+        let note = crate::lean_text::written_out_note(tool, env, text_cut);
+        out.extend(note.map(|n| format!("{AT_NOTE}{n}")));
     } else {
         for sk in rows(&env["skipped"]) {
             out.push(format!(

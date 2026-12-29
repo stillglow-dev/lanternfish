@@ -33,6 +33,7 @@ use crate::canon::{self, RefArg};
 use crate::meta::starts::AT_SKIPPED;
 use crate::meta::{LOSSY_NOTE, Lines, is_path_only, one_line};
 use crate::tools::{LINE_CUT_NOTE, glob_marks, merged_lines, n, path_cut, rows, s, skipped_place};
+use crate::visibility::Unavailable;
 
 /// How the lines of this text start that no other text has. (Those of the
 /// facts are [`crate::meta::starts`]'s, whose list decides how every other
@@ -52,6 +53,89 @@ starts! {
     AT_LINE = "  ",
     AT_LINE_GAP = "  --",
     AT_LINE_NOTE = "  … ",
+}
+
+/// A `no_visible_default` entry of a repository with no branch or tag.
+const NO_REFS: &str = "no_visible_default (no branches or tags)";
+/// A `repo_unavailable` entry of a repository its code host disabled.
+const DISABLED: &str = "repo_unavailable (disabled)";
+
+// What the reasons of `skipped[]` say of the verdict, in three lists. Every
+// reason the server can emit is in exactly one (a test reads them from the
+// source), as [`kind`] names it.
+//
+// 1. The files whose content is never searched, `meta::PATH_ONLY_REASONS`:
+//    `complete for searchable content`.
+
+/// 2. There was nothing to search, so the verdict is what it would be
+///    without the entry, which is still listed: the repository has no branch
+///    or tag, or its code host disabled it and serves nothing of it either.
+const NOTHING_TO_SEARCH: [&str; 2] = [NO_REFS, DISABLED];
+
+/// 3. Something was not searched, or it cannot be told: `incomplete (see
+///    skipped)`. The code asks only for the other two lists, so a reason
+///    that is in none is a shortfall too.
+#[cfg(test)]
+const SHORTFALLS: [&str; 26] = [
+    // A default branch the caller may not see, where others can be named.
+    "no_visible_default",
+    // No clone URL: the host may well hold content.
+    "repo_unavailable",
+    // Refs that match the call's glob, or could.
+    "refs_unnameable",
+    // The entries it stands for are not known.
+    "overflow",
+    // Limits of the server, of the call, of a backend.
+    "budget",
+    "cap",
+    "repo_cap",
+    "backend_error",
+    "tree_unavailable",
+    // What the caller may see and the index does not hold, or holds late.
+    "not_indexed",
+    "ref_not_indexed",
+    "ref_stale",
+    "index_stale",
+    "repo_held",
+    "perm_stale",
+    "setup_skipped",
+    "sync_error",
+    // What the caller named and nothing visible has.
+    "unknown_ref",
+    // Files that match and cannot be named.
+    "non_utf8_path",
+    // Answers of tools this arm does not list.
+    "history_unavailable",
+    "merge_side_history",
+    "unknown_membership",
+    "unresolved_version",
+    "indirect_not_read",
+    "indirect_not_counted",
+    "no_dep_graph",
+];
+
+/// The reason of `e`, an entry of `skipped[]`, as the three lists name it.
+/// Two reasons have two causes, which only the hint tells apart.
+fn kind(e: &Value) -> &str {
+    let hint = s(&e["suggested"], "hint");
+    match s(e, "reason") {
+        "no_visible_default" if hint == crate::core::NO_REFS_HINT => NO_REFS,
+        "repo_unavailable" if hint == disabled_hint() => DISABLED,
+        reason => reason,
+    }
+}
+
+/// The hint of the `repo_unavailable` entry of a disabled repository.
+fn disabled_hint() -> String {
+    let e = crate::core::unavailable_skip("", Unavailable::Disabled);
+    e.suggested.hint
+}
+
+/// Does `e` leave the answer short? Every kind does that is in neither of
+/// the other two lists.
+fn is_shortfall(e: &Value) -> bool {
+    let kind = kind(e);
+    !is_path_only(kind) && !NOTHING_TO_SEARCH.contains(&kind)
 }
 
 /// The tools whose rows are grouped.
@@ -84,6 +168,40 @@ fn breaks_a_line(c: char) -> bool {
     )
 }
 
+/// The characters of `text`, each with whether [`escape_breaks`] writes it
+/// out: a line break besides `\n`, but for the CR of a CR LF.
+fn breaks_of(text: &str) -> impl Iterator<Item = (char, bool)> + '_ {
+    let mut rest = text.chars().peekable();
+    std::iter::from_fn(move || {
+        let c = rest.next()?;
+        let ends = c == '\r' && matches!(rest.peek(), None | Some('\n'));
+        Some((c, breaks_a_line(c) && !ends))
+    })
+}
+
+/// What the facts say of a `read_file` body in which [`escape_breaks`] wrote
+/// characters out. `text_cut`: the text may not show all of them.
+pub(crate) fn written_out_note(tool: &str, env: &Value, text_cut: bool) -> Option<String> {
+    if tool != "read_file" {
+        return None;
+    }
+    let all = rows(&env["results"]["lines"]);
+    let of = |l: &Value| {
+        let text = l[1].as_str().unwrap_or("");
+        breaks_of(text).filter(|(_, out)| *out).count() as u64
+    };
+    let many: u64 = all.iter().map(of).sum();
+    let up_to = if text_cut { "up to " } else { "" };
+    let are = if many == 1 { "is" } else { "are" };
+    (many > 0).then(|| {
+        format!(
+            "{up_to}{} of this file's lines {are} written U+XXXX here (they break a line for \
+             some readers); the JSON and response_format detailed have them as they are",
+            count(many, "character")
+        )
+    })
+}
+
 /// A body of the grouped text in which only `\n`, which no file content on
 /// a line holds, starts a line: every other line break is written `U+XXXX`,
 /// as in a name. The CR of a CR LF stays, since nothing follows it on its
@@ -93,10 +211,8 @@ pub(crate) fn escape_breaks(body: String) -> String {
         return body;
     }
     let mut out = String::with_capacity(body.len() + 16);
-    let mut rest = body.chars().peekable();
-    while let Some(c) = rest.next() {
-        let ends = c == '\r' && matches!(rest.peek(), None | Some('\n'));
-        if breaks_a_line(c) && !ends {
+    for (c, written_out) in breaks_of(&body) {
+        if written_out {
             out.push_str(&format!("U+{:04X}", c as u32));
         } else {
             out.push(c);
@@ -279,21 +395,44 @@ fn lines_short(env: &Value) -> Option<&'static str> {
     }
 }
 
+/// The verdict on [`roles_unknown`].
+const NO_ROLES: &str =
+    "cannot be given (nav unavailable, so no row has a role); call again without roles";
+
+/// Is `env` a navigation answer from an index without navigation data? Its
+/// rows are text matches, each `unparsed`.
+fn no_nav(env: &Value) -> bool {
+    env["results"]["nav"] == "unavailable"
+}
+
+/// Does a `roles` filter leave out occurrences whose roles nobody knows?
+/// (Without nav it keeps every row or none; where the symbol does not occur
+/// there is nothing to know.)
+fn roles_unknown(env: &Value) -> bool {
+    let r = &env["results"];
+    no_nav(env)
+        && !r["roles_filter"].is_null()
+        && n(&r["counts"], "rows") > n(&r["counts"], "selected")
+}
+
 /// How whole the answer is. The bare `complete` is said only where nothing
 /// at all is left out: every page is here, nothing was skipped, no line is
 /// missing or cut, the text is whole (`text_cut`), and the index holds what
 /// was fetched. An answer that does not say it is complete is not, and
-/// neither is one with a `skipped[]` entry that is not path-only, whatever
-/// its `complete` says: something in scope was not searched.
+/// neither is one with a shortfall in `skipped[]` ([`is_shortfall`]),
+/// whatever its `complete` says: something in scope was not searched.
 fn verdict(tool: &str, args: &Value, env: &Value, text_cut: bool) -> String {
     let skipped = rows(&env["skipped"]);
+    if roles_unknown(env) {
+        return NO_ROLES.into();
+    }
     let why = &env["truncation_reason"];
     if env["complete"] != json!(true) && !why.is_null() {
         let also = rows(&why["also"]).iter().filter_map(Value::as_str);
         let cuts: Vec<&str> = std::iter::once(s(why, "kind")).chain(also).collect();
         return format!("incomplete ({})", cuts.join(" + "));
     }
-    if env["complete"] != json!(true) || skipped.iter().any(|e| !is_path_only(s(e, "reason"))) {
+    if env["complete"] != json!(true) || skipped.iter().any(is_shortfall) {
         return "incomplete (see skipped)".into();
     }
     let mut out = if more_follows(env) {
@@ -302,7 +441,8 @@ fn verdict(tool: &str, args: &Value, env: &Value, text_cut: bool) -> String {
         "last page".to_owned()
     } else {
         let mut whole = "complete".to_owned();
-        if !skipped.is_empty() || !env["skipped_hint"].is_null() {
+        let path_only = skipped.iter().any(|e| is_path_only(kind(e)));
+        if path_only || !env["skipped_hint"].is_null() {
             whole.push_str(" for searchable content");
         }
         if n(env, "index_lag_s") > 0 {
@@ -310,6 +450,9 @@ fn verdict(tool: &str, args: &Value, env: &Value, text_cut: bool) -> String {
         }
         whole
     };
+    if no_nav(env) {
+        out.push_str(", text matches only");
+    }
     let short = if text_cut {
         Some("text cut")
     } else {
@@ -584,6 +727,214 @@ mod tests {
             assert_eq!(escape_breaks(same.into()), same);
         }
         assert_eq!(escape_breaks("a\r\r\nb".into()), "aU+000D\r\nb");
+    }
+
+    /// The code of every module of the server, without its unit tests and
+    /// comments, by its path under `src`.
+    fn sources() -> Vec<(String, String)> {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![src.clone()];
+        let mut all = Vec::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let code = std::fs::read_to_string(&path).unwrap();
+                    let code = code.split("#[cfg(test)]\nmod tests").next().unwrap();
+                    let lines = code.lines().filter(|l| !l.trim_start().starts_with("//"));
+                    let name = path.strip_prefix(&src).unwrap().to_str().unwrap();
+                    all.push((name.to_owned(), lines.collect::<Vec<_>>().join("\n")));
+                }
+            }
+        }
+        all
+    }
+
+    /// The first arguments of a call, from what follows its bracket.
+    fn arguments(code: &str) -> Vec<String> {
+        let (mut depth, mut quoted, mut escaped) = (0, false, false);
+        let mut all = vec![String::new()];
+        for c in code.chars() {
+            if quoted {
+                quoted = escaped || c != '"';
+                escaped = c == '\\' && !escaped;
+            } else {
+                match c {
+                    '"' => quoted = true,
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' if depth == 0 => break,
+                    ')' | ']' | '}' => depth -= 1,
+                    ',' if depth == 0 => {
+                        all.push(String::new());
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            all.last_mut().unwrap().push(c);
+        }
+        all.iter().map(|a| a.trim().to_owned()).collect()
+    }
+
+    /// Every reason the source gives an entry of `skipped[]`.
+    fn emitted() -> std::collections::BTreeSet<String> {
+        // What makes an entry, or carries a reason to where one is made, and
+        // the argument that is the reason.
+        const MAKERS: [(&str, usize); 7] = [
+            ("Skipped::new(", 0),
+            ("skip_repo(", 1),
+            ("repo_skip(", 1),
+            ("Stop::Skip(", 0),
+            ("RepoRun::Unavailable(", 0),
+            ("empty_answer(", 2),
+            // `read_commit`'s closure over it.
+            ("skip(", 0),
+        ];
+        // Reasons that are no literal where the entry is made, and why the
+        // lists still see them.
+        const NAMED: [(&str, &str); 11] = [
+            // The makers' own parameters.
+            ("meta.rs", "reason"),
+            ("history.rs", "reason"),
+            ("history/search.rs", "reason"),
+            ("history/commits.rs", "reason"),
+            ("compare.rs", "reason"),
+            // From `Stop::Skip`.
+            ("history.rs", "r"),
+            ("history/commits.rs", "r"),
+            // `alt::ShortfallKind::reason`, below.
+            ("alt/select.rs", "reason"),
+            // Why a file is path-only: `trees::reason_name`, below.
+            ("search_code.rs", "reason"),
+            ("deps_union.rs", "reason"),
+            ("compare.rs", "r"),
+        ];
+        let literal = regex::Regex::new(r#"^"([a-z0-9_]+)"$"#).unwrap();
+        let field = regex::Regex::new(r"(?:^|\W)reason(?::\s*(\S+))?$").unwrap();
+        let mut found = std::collections::BTreeSet::new();
+        let mut take = |file: &str, given: &str| match literal.captures(given) {
+            Some(c) => {
+                found.insert(c[1].to_owned());
+            }
+            None => assert!(
+                NAMED.contains(&(file, given)),
+                "{file}: an entry with the reason `{given}`, which this test cannot read"
+            ),
+        };
+        for (file, code) in sources() {
+            for (maker, at) in MAKERS {
+                for (i, _) in code.match_indices(maker) {
+                    let before = &code[..i];
+                    // (`..Skipped::new(` is one, `.skip(` is not.)
+                    let word = before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                        || (before.ends_with('.') && !before.ends_with(".."));
+                    if word || before.ends_with("fn ") {
+                        continue;
+                    }
+                    let args = arguments(&code[i + maker.len()..]);
+                    // A pattern that takes whatever is there.
+                    if !["..", "_"].contains(&args[at.min(args.len() - 1)].as_str()) {
+                        take(&file, &args[at]);
+                    }
+                }
+            }
+            for (i, open) in code.match_indices("Skipped {") {
+                let before = code[..i].trim_end();
+                let is_type = ["struct", "impl", "->", "for"];
+                let word = before.len() == i && before.ends_with(char::is_alphanumeric);
+                if word || is_type.iter().any(|t| before.ends_with(t)) {
+                    continue;
+                }
+                let fields = arguments(&code[i + open.len()..]);
+                match fields.iter().find_map(|f| field.captures(f)) {
+                    Some(c) => take(&file, c.get(1).map_or("reason", |m| m.as_str())),
+                    // The rest of it is a maker's.
+                    None => assert!(
+                        fields.iter().any(|f| f.starts_with("..Skipped::new(")),
+                        "{file}: {fields:?}"
+                    ),
+                }
+            }
+        }
+        use crate::alt::ShortfallKind as Alt;
+        use lanternfish_core::SkipReason as File;
+        let alt = [
+            Alt::Budget,
+            Alt::RefNotIndexed,
+            Alt::NotIndexed,
+            Alt::BackendError,
+        ];
+        let files = [
+            File::Submodule,
+            File::Symlink,
+            File::UnsupportedMode,
+            File::NonUtf8Path,
+            File::TooLarge,
+            File::Binary,
+            File::LfsPointer,
+            File::Excluded,
+        ];
+        found.extend(alt.map(|k| k.reason().to_owned()));
+        found.extend(files.map(|r| crate::trees::reason_name(r).to_owned()));
+        // A file nobody read (`trees`).
+        found.insert("unclassified".to_owned());
+        found
+    }
+
+    /// Every reason the server can emit is in exactly one of the three
+    /// lists, and the lists hold no other. A new one is a decision: is there
+    /// something it leaves unsearched?
+    #[test]
+    fn every_skipped_reason_is_in_exactly_one_list() {
+        let mut want = emitted();
+        // The two reasons with two causes are two kinds each.
+        want.extend(NOTHING_TO_SEARCH.map(str::to_owned));
+        let path_only = crate::meta::PATH_ONLY_REASONS;
+        let lists = [&path_only[..], &NOTHING_TO_SEARCH, &SHORTFALLS];
+        for reason in &want {
+            let many = lists.iter().flat_map(|l| l.iter());
+            let many = many.filter(|r| *r == reason).count();
+            assert_eq!(many, 1, "{reason} is in {many} of the lists");
+        }
+        for listed in lists.iter().flat_map(|l| l.iter()) {
+            assert!(want.contains(*listed), "nothing emits {listed}");
+        }
+    }
+
+    /// The verdict each list gives, and the two causes of one reason.
+    #[test]
+    fn an_entry_is_of_the_list_its_cause_says() {
+        let entry = |e: &crate::meta::Skipped| serde_json::to_value(e).unwrap();
+        let of = |reason: &'static str, hint: &str| {
+            let at = crate::meta::SkipScope::default();
+            entry(&crate::meta::Skipped::new(reason, at, "refs", hint.into()))
+        };
+        let gone = |why| entry(&crate::core::unavailable_skip("h/a", why));
+        for (e, is, short) in [
+            (
+                of("no_visible_default", crate::core::NO_REFS_HINT),
+                NO_REFS,
+                false,
+            ),
+            (
+                of("no_visible_default", "pass refs: one of x"),
+                "no_visible_default",
+                true,
+            ),
+            (gone(Unavailable::Disabled), DISABLED, false),
+            (gone(Unavailable::NoCloneUrl), "repo_unavailable", true),
+        ] {
+            assert_eq!((kind(&e), is_shortfall(&e)), (is, short), "{e}");
+        }
+        for r in crate::meta::PATH_ONLY_REASONS {
+            assert!(!is_shortfall(&of(r, "h")), "{r}");
+        }
+        for r in SHORTFALLS.into_iter().chain(["unheard_of", ""]) {
+            assert!(is_shortfall(&json!({"reason": r})), "{r}");
+        }
+        assert!(is_shortfall(&json!({})));
     }
 
     #[test]

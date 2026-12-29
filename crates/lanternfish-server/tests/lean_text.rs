@@ -1358,7 +1358,7 @@ fn core_told(rules: &[&str], pending: PendingView, budgets: Budgets) -> Core {
 fn an_answer_with_a_part_not_searched_is_never_called_complete() {
     let gone = |n: usize| PendingView {
         unavailable_repos: (0..n)
-            .map(|i| (format!("fixtures/gone-{i:02}"), Unavailable::Disabled))
+            .map(|i| (format!("fixtures/gone-{i:02}"), Unavailable::NoCloneUrl))
             .collect(),
         ..PendingView::default()
     };
@@ -1458,6 +1458,199 @@ fn an_answer_with_a_part_not_searched_is_never_called_complete() {
         "{}",
         status(&a)
     );
+}
+
+/// A repository with no branch and one its host disabled hold nothing to
+/// search: the verdict is the one without them, and they stay listed.
+#[test]
+fn a_repository_with_nothing_to_search_leaves_the_verdict_alone() {
+    let all: &[&str] = &["fixtures/*"];
+    let none = PendingView {
+        empty_repos: ["fixtures/empty".to_owned()].into_iter().collect(),
+        unavailable_repos: [("fixtures/off".to_owned(), Unavailable::Disabled)]
+            .into_iter()
+            .collect(),
+        ..PendingView::default()
+    };
+    let lagging = PendingView {
+        lag_s: [(BULK.to_owned(), 40)].into_iter().collect(),
+        ..none.clone()
+    };
+    let small = Budgets {
+        listing_entries: 332,
+        ..Budgets::default()
+    };
+    let found = json!({"query": "Needle", "scope": {"path": "src-000*"}});
+    let files = json!({"query": "Needle", "scope": {"path": "{bin.dat,12*}"}});
+    let globbed = json!({"pattern": "src-000*"});
+    let plain = || Budgets::default();
+    for (tool, args, pending, budgets, verdict) in [
+        ("search_code", &found, &none, plain(), "complete"),
+        ("glob", &globbed, &none, plain(), "complete"),
+        (
+            "search_code",
+            &files,
+            &none,
+            plain(),
+            "complete for searchable content",
+        ),
+        (
+            "search_code",
+            &found,
+            &lagging,
+            plain(),
+            "complete as of the index",
+        ),
+        // A real shortfall beside them is still one.
+        ("search_code", &found, &none, small, "incomplete (budget)"),
+    ] {
+        let a = ask(&core_told(all, pending.clone(), budgets), tool, args);
+        let line = status(&a);
+        assert!(line.starts_with(&format!("answer: {verdict}; ")), "{line}");
+        assert!(line.contains("other skipped line"), "{line}");
+        let t = text(&a);
+        assert!(
+            t.contains("\nskipped: repo_unavailable fixtures/off; "),
+            "{t}"
+        );
+        assert!(
+            t.contains("\nskipped: no_visible_default fixtures/empty; "),
+            "{t}"
+        );
+    }
+}
+
+/// `on_incomplete: "error"` goes by the JSON's `complete`, as on every arm,
+/// and not by the status line: an answer whose line says `incomplete (see
+/// skipped)` over `complete: true` is served. A change of either is a
+/// decision (docs/operator-guide.md, the lean arm).
+#[test]
+fn error_mode_serves_an_incomplete_line_over_a_complete_json() {
+    let some: &[&str] = &["fixtures/bulk", "fixtures/names@refs/heads/v1"];
+    let core = core_told(some, PendingView::default(), Budgets::default());
+    let args = json!({"query": "Needle", "scope": {"path": "src-000*"},
+                      "on_incomplete": "error"});
+    let a = ask(&core, "search_code", &args);
+    assert_eq!(a["ok"]["skipped"][0]["reason"], "no_visible_default", "{a}");
+    assert_eq!(a["ok"]["complete"], true, "{a}");
+    assert!(
+        status(&a).starts_with("answer: incomplete (see skipped); "),
+        "{}",
+        status(&a)
+    );
+    // The control: `complete: false` is refused.
+    let small = Budgets {
+        listing_entries: 332,
+        ..Budgets::default()
+    };
+    let core = core_told(&["fixtures/*"], PendingView::default(), small);
+    let a = call_as(&core, "bob", false, AnswerForm::Both, "search_code", &args);
+    assert_eq!(code(&a), "incomplete");
+}
+
+/// Where the index has no navigation data, the rows are text matches, and a
+/// `roles` filter that hides them all has no answer.
+#[test]
+fn a_nav_answer_without_nav_is_not_the_bare_complete() {
+    let nav = |snap: &Arc<dyn IndexSnapshot>| {
+        let clock = Arc::new(ManualClock::fixed());
+        let sees = RefSetVisibility::from_rules([("bob", &["fixtures/*"][..])], clock.now());
+        let toolset = Toolset::new(Arm::Lean, None).unwrap().with_nav(true);
+        Core::with_config(
+            Arc::new(StaticSource::new(snap.clone())),
+            Arc::new(sees.unwrap()),
+            clock,
+            CoreConfig {
+                toolset: toolset.unwrap(),
+                ..Default::default()
+            },
+        )
+    };
+    let core = nav(&fx().all);
+    let of = |more: Value| with(&json!({"symbol": "Needle", "path": "many.txt"}), more);
+    for tool in ["lf_nav_definitions", "lf_nav_references"] {
+        for (more, verdict) in [
+            (json!({}), "complete, text matches only"),
+            // Every row is `unparsed`, so this filter does apply.
+            (
+                json!({"roles": ["code", "unparsed"]}),
+                "complete, text matches only",
+            ),
+            (
+                json!({"roles": ["definition"]}),
+                "cannot be given (nav unavailable, so no row has a role); call again without roles",
+            ),
+            // No occurrence at all: none has any role.
+            (
+                json!({"roles": ["definition"], "symbol": "Nowhere"}),
+                "complete, text matches only",
+            ),
+            (json!({"limit": 1, "path": "src-000*"}), "incomplete (cap)"),
+        ] {
+            let a = ask(&core, tool, &of(more.clone()));
+            assert_eq!(a["ok"]["results"]["nav"], "unavailable", "{a}");
+            let line = status(&a);
+            let rest = line.strip_prefix(&format!("answer: {verdict}"));
+            let rest = rest.unwrap_or_else(|| panic!("{tool} {more}: {line}"));
+            assert!(rest.is_empty() || rest.starts_with([';', ',']), "{line}");
+        }
+    }
+    // With what else is left out, and with nav nothing of it is said.
+    let results = |nav: &str| {
+        json!({"nav": nav, "roles_filter": null, "results": [],
+                                     "counts": {"rows": 2, "selected": 2}})
+    };
+    let line = |more: Value| status(&said("lf_nav_references", &json!({}), more)).to_owned();
+    let binary = left_out("binary", Some("h/a"), Some(2));
+    assert_eq!(
+        line(json!({"results": results("unavailable"), "skipped": [binary]})),
+        "answer: complete for searchable content, text matches only"
+    );
+    assert_eq!(
+        line(json!({"results": results("available")})),
+        "answer: complete"
+    );
+}
+
+/// The text of `read_file` says how many characters it wrote out, and of a
+/// file that has none of them it says nothing.
+#[test]
+fn a_read_file_that_writes_out_characters_says_how_many() {
+    let core = core_on(&odd().1, Arm::Lean, Budgets::default());
+    let read = |more: Value| ask(&core, "read_file", &with(&json!({"repo": ODD}), more));
+    let notes = |a: &Value| {
+        let of = |l: &&str| l.starts_with("note: ") && l.contains("U+XXXX");
+        text(a)
+            .lines()
+            .filter(of)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    // Two in every pair of lines, one on each.
+    let a = read(json!({"path": "hostile.txt"}));
+    let all = BREAKS.len() * 3 * 2;
+    assert_eq!(
+        notes(&a),
+        [format!(
+            "note: {all} characters of this file's lines are written U+XXXX here (they break a \
+             line for some readers); the JSON and response_format detailed have them as they are"
+        )]
+    );
+    let shown = text(&a).matches("U+00").count() + text(&a).matches("U+20").count();
+    assert_eq!(shown, all, "{}", text(&a));
+    let after = text(&a).split_once("\nanswer: complete\n").unwrap().1;
+    assert!(after.contains("note: "), "{after}");
+    let a = read(json!({"path": "hostile.txt", "limit": 1}));
+    assert!(notes(&a)[0].starts_with("note: 1 character of this file's lines is written "));
+    // The end of a CR LF line is no such character.
+    let a = read(json!({"path": "crlf.txt"}));
+    assert!(notes(&a).is_empty(), "{}", text(&a));
+    // The other formats have the characters.
+    for format in ["concise", "detailed"] {
+        let a = read(json!({"path": "hostile.txt", "response_format": format}));
+        assert!(notes(&a).is_empty(), "{}", text(&a));
+        assert!(text(&a).contains('\u{2028}'), "{}", text(&a));
+    }
 }
 
 /// A row with lines left out or cut is not the bare `complete`, and the
