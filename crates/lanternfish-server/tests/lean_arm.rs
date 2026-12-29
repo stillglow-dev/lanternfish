@@ -16,7 +16,8 @@
 //! - **Same schema.** Each lean definition is the default arm's without
 //!   the descriptions, but for what [`lean_schema`] names: `response_format`
 //!   has `grouped`, the default; `lines_per_file` is 5 by default and may be
-//!   null; `glob` has `cursor`.
+//!   null; `glob` has `cursor`. It lacks `from` and `imports` of the nav
+//!   finders.
 //! - **Same answers.** Each lean tool, called with the same arguments on
 //!   the fixture index through the lean arm and through the default arm,
 //!   answers the same in the `concise` format with `lines_per_file` null,
@@ -426,9 +427,17 @@ fn each_lean_schema_is_the_default_arms_without_the_descriptions() {
         for d in toolset(Arm::Lean, nav).definitions() {
             let n = name(&d);
             let full = default.iter().find(|f| name(f) == n).unwrap();
+            // The import labels of the nav finders are the default arm's
+            // alone.
+            let mut offered = full["inputSchema"].clone();
+            let args = offered["properties"].as_object_mut().unwrap();
+            for arg in ["from", "imports"] {
+                let had = args.remove(arg).is_some();
+                assert_eq!(had, NAV_TOOL_NAMES.contains(&n), "{n}.{arg}");
+            }
             assert_eq!(
                 without_descriptions(d["inputSchema"].clone()),
-                lean_schema(n, without_descriptions(full["inputSchema"].clone())),
+                lean_schema(n, without_descriptions(offered)),
                 "{n}"
             );
             assert_eq!(d["title"], full["title"], "{n}");

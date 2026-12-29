@@ -1,5 +1,6 @@
 //! Golden: every Rust definition form (stock tags.scm and supplement).
 /* block comment mentions parse_config */
+use std::collections::{BTreeMap, HashMap as Map};
 const MAX: usize = 8;
 static GLOBAL: &str = "a string with parse_config inside";
 pub struct Config {

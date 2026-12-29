@@ -22,7 +22,7 @@ AREAS = ("docs", "ops", "scripts", "eval", "crates")
 # there. "full": only files whose change is a full gate by itself. "manual": only
 # a test marked #[ignore].
 LEAVE = {
-    "crates/lanternfish-client/tests/agent_plugin_start.rs": "docs",  # docs/agents/.claude-plugin/plugin.json, docs/agents/README.md
+    "crates/lanternfish-client/tests/agent_plugin_start.rs": "docs",  # docs/agents/.claude-plugin/plugin.json, docs/agents/gemini-extension.json, docs/agents/README.md
     "crates/lanternfish-client/tests/ci_absence.rs": "docs scripts",  # and its own crate
     "crates/lanternfish-client/tests/setup_mcp.rs": "ops",
     "crates/lanternfish-core/src/fixtures.rs": "full",

@@ -60,7 +60,8 @@
 //! same arguments and constraints but for those of the differences below.
 //! The instructions are its own ([`LEAN_INSTRUCTIONS`],
 //! [`LEAN_NAV_INSTRUCTIONS`]). Every switch below that is "the default arm
-//! only" is the lean arm's too ([`Arm::answers_as_default`]), so a call
+//! only" is the lean arm's too ([`Arm::answers_as_default`]) but the import
+//! labels of the nav finders ([`Arm::offers_import_labels`]), so a call
 //! finds and discloses what it does on the default arm, arguments the lean
 //! schema does not describe included. An agent's answers differ in this:
 //!
@@ -320,7 +321,8 @@ impl Arm {
     /// Whether a call on this arm is answered by the default arm's rules:
     /// the default arm, and `lean`, which adds to them only what the
     /// module's **Lean** lists. Every "default arm only" argument, default
-    /// and answer field below follows it.
+    /// and answer field below follows it, but for the import labels
+    /// ([`Arm::offers_import_labels`]).
     pub fn answers_as_default(self) -> bool {
         matches!(self, Arm::Default | Arm::Lean)
     }
@@ -364,6 +366,15 @@ impl Arm {
     /// every evaluation arm's nav surface stays as it was.
     pub fn offers_nav_extras(self) -> bool {
         self.answers_as_default()
+    }
+
+    /// Whether the arm offers `from` and `imports` on the two nav finders
+    /// (labels from each file's own imports), with their part of the nav
+    /// paragraph: the default arm alone. The lean arm and every evaluation
+    /// arm keep the nav schemas and instructions they had, and refuse the
+    /// two as unknown fields.
+    pub fn offers_import_labels(self) -> bool {
+        self == Arm::Default
     }
 
     /// Whether the arm offers `search_code`'s `cursor`: the default arm
@@ -731,6 +742,9 @@ impl Toolset {
         }
         if self.nav {
             let mut nav = crate::nav::definitions();
+            if self.arm.offers_import_labels() {
+                crate::nav::add_import_labels(&mut nav);
+            }
             if self.arm.offers_nav_extras() {
                 nav.push(crate::nav::outline_definition());
             } else {
@@ -806,7 +820,11 @@ impl Toolset {
         }
         if self.nav {
             s.push('\n');
-            s.push_str(crate::nav::NAV_INSTRUCTIONS);
+            if self.arm.offers_import_labels() {
+                s.push_str(&crate::nav::nav_instructions());
+            } else {
+                s.push_str(crate::nav::NAV_INSTRUCTIONS);
+            }
             if self.arm.offers_nav_extras() {
                 s.push_str(NAV_DEFAULT_BULLETS);
             }
@@ -823,7 +841,7 @@ impl Toolset {
     /// The lean arm's `tools/list`: the default arm's definitions of
     /// [`LEAN_TOOL_NAMES`], in that order, then with nav the two finders
     /// as the default arm lists them (cursor and `on_incomplete` included,
-    /// no outline), each through [`lean_definition`].
+    /// no import labels and no outline), each through [`lean_definition`].
     fn lean_definitions(&self) -> Vec<Value> {
         let all = tools::definitions();
         let mut v: Vec<Value> = LEAN_TOOL_NAMES
@@ -1434,7 +1452,7 @@ mod tests {
                 assert_eq!(on.names(), want, "{a}");
                 assert!(on.instructions().starts_with(&t.instructions()), "{a}");
                 let tail = if extras {
-                    format!("{}{NAV_DEFAULT_BULLETS}", crate::nav::NAV_INSTRUCTIONS)
+                    format!("{}{NAV_DEFAULT_BULLETS}", crate::nav::nav_instructions())
                 } else if a.is_lean() {
                     // Its own, shorter paragraph.
                     LEAN_NAV_INSTRUCTIONS.to_string()

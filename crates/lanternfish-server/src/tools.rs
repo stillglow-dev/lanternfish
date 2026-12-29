@@ -600,6 +600,7 @@ const NAV_OMITS: &[(&str, &str)] = &[
         "the same for every answer of the tool",
     ),
     ("results.roles_filter", "the caller's own argument"),
+    ("results.imports_filter", "the caller's own argument"),
 ];
 
 /// Whether the answer `o` of `tool` for `args` is sent as its text alone:
@@ -1178,6 +1179,11 @@ fn call_checked(
             text_args.is_some(),
         )?)?,
         t if t.starts_with("lf_nav_") => {
+            // `from` and `imports` are the default arm's: elsewhere they
+            // are the unknown fields they always were.
+            if !set.arm().offers_import_labels() {
+                crate::nav::refuse_import_labels(args)?;
+            }
             crate::nav::call(core, set.deps(), p, t, args, cancel, nav_paging)?
         }
         _ => {

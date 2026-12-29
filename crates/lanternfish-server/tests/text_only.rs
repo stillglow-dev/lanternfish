@@ -29,7 +29,7 @@ use lanternfish_server::meta::{
     Envelope, SkipScope, Skipped, Suggested, Truncation, TruncationReason,
 };
 use lanternfish_server::nav::{
-    Counts, Coverage, NavResults, NavRow, OutlineEntry, OutlineResults, Role, Tier,
+    Counts, Coverage, ImportLabel, NavResults, NavRow, OutlineEntry, OutlineResults, Role, Tier,
 };
 use lanternfish_server::rank::{EvalVariant, Profile, RankInfo, ScoreVariant, WeightVersion};
 use lanternfish_server::search_code::{ContextCut, CountRow, FileRow, MatchRow, Results};
@@ -481,6 +481,24 @@ fn at(path: &str, more: Value) -> Value {
 /// `(tool, arguments, answer)`: for each tool the rule names, answers that
 /// together set every key the tool can send.
 fn samples() -> Vec<(&'static str, Value, Value)> {
+    let mut all = samples_without_import_labels();
+    for (tool, _, answer) in &mut all {
+        if matches!(*tool, "lf_nav_definitions" | "lf_nav_references") {
+            let r = &mut answer["results"];
+            r["from"] = json!("the/asked/module");
+            // A name no text has, so that only a printed filter says it.
+            r["imports_filter"] = json!(["the-imports-filter"]);
+            r["results"][0]["import"] = json!("the-import-label");
+            r["counts"]["by_import"] = json!({"imported": 1308, "in_module": 1309,
+                                              "not_imported": 1310, "unknown": 1311});
+        }
+    }
+    all
+}
+
+/// [`samples`] without what a call with `from` adds, which no frozen arm
+/// can answer: the frozen arms' text is pinned over these.
+fn samples_without_import_labels() -> Vec<(&'static str, Value, Value)> {
     let nav_row = |more: Value| {
         at(
             "src/nav.go",
@@ -1018,6 +1036,8 @@ fn built() -> Vec<(&'static str, Value)> {
         symbol: s("S"),
         tool_order: "role",
         roles_filter: Some(vec![Role::Definition]),
+        from: Some(s("m")),
+        imports_filter: Some(vec![ImportLabel::Imported]),
         tiers_ran: vec![Tier::Syntactic],
         nav: "available",
         results: vec![NavRow {
@@ -1036,6 +1056,7 @@ fn built() -> Vec<(&'static str, Value)> {
             kind: Some("function"),
             reason: Some("no_grammar"),
             grammar: Some("go"),
+            import: Some(ImportLabel::Imported),
         }],
         counts: Counts {
             rows: 1,
@@ -1044,6 +1065,7 @@ fn built() -> Vec<(&'static str, Value)> {
             before: Some(1),
             by_role: [("definition", 1)].into(),
             by_tier: [("syntactic", 1)].into(),
+            by_import: Some([("imported", 1)].into()),
         },
         coverage: Coverage {
             files: 1,
@@ -1463,7 +1485,8 @@ fn frozen_arms() -> Vec<Arm> {
 /// The text of each sample as the renderer of the commit before the
 /// additions gave it (38e11c5: its `text_of` over these samples, written
 /// out as JSON, in a unit test added there for the purpose), by a digest
-/// over `(tool, arguments, text)` in the order of [`samples`].
+/// over `(tool, arguments, text)` in the order of
+/// [`samples_without_import_labels`].
 const SAMPLES_AS_THEY_WERE: &str =
     "147ccebae4faf438545b0cb3fdda5ae2ac9fa3e8407b25c0f5751d8119e052db";
 
@@ -1474,7 +1497,7 @@ const SAMPLES_AS_THEY_WERE: &str =
 fn a_frozen_arm_says_none_of_what_the_text_has_said_since() {
     let mut brought_out = BTreeSet::new();
     let mut all = blake3::Hasher::new();
-    for (tool, args, answer) in samples() {
+    for (tool, args, answer) in samples_without_import_labels() {
         let live = tools::output_of(tool, &args, answer.clone()).text;
         let applies = |of: &str| of.is_empty() || of == tool;
         for (what, of, words) in ADDITIONS {

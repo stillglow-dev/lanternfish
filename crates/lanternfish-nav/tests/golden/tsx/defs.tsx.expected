@@ -8,3 +8,4 @@ def constant Red 8:3
 def type Alias 10:6
 comment 1:1-1:46 "// Golden: TSX shares the TypeScript que…"
 string 6:43-6:46 "\"x\""
+imports Complete

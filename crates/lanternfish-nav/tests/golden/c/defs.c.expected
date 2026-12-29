@@ -23,3 +23,5 @@ comment 1:1-1:39 "/* Golden: every C definition form. */"
 string 2:10-2:19 "<stdio.h>"
 string 8:21-8:31 "\"a string\""
 string 28:17-28:20 "'c'"
+imports Complete
+import stdio.h -> <none> 2:11

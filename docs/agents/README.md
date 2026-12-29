@@ -1,6 +1,6 @@
 # Agent kit
 
-These files teach an agent how to use a lanternfish server well. In Claude Code, install them as a plugin. For any other agent, copy them by hand.
+These files teach an agent how to use a lanternfish server well. In Claude Code, install them as a plugin. [Gemini CLI](mcp-clients.md#gemini-cli) takes the same directory as an extension, and [Codex CLI](mcp-clients.md#codex-cli) takes two commands. For any other agent, copy them by hand.
 
 ## Install the Claude Code plugin
 
@@ -90,6 +90,8 @@ To use the kit without the plugin, copy these into your own project or agent set
 | [`skills/lanternfish-search/reference.md`](skills/lanternfish-search/reference.md) | The long form of those rules and the rare cases. The skill names it, and an agent reads it when it needs it | Beside that `SKILL.md`, in the same folder |
 | [`skills/lanternfish-fix-coverage/SKILL.md`](skills/lanternfish-fix-coverage/SKILL.md) | A recipe: which indexed branches and tags still have the code that a fix replaced. It finds gaps and certifies nothing | `.claude/skills/lanternfish-fix-coverage/SKILL.md`, beside the other skill |
 | [`mcp-clients.md`](mcp-clients.md) | How to connect a client to the server's `/mcp` endpoint | Your MCP client's configuration |
+| [`gemini-extension.json`](gemini-extension.json) | The manifest that makes this directory a Gemini CLI extension: the plugin's server and the skills | Stays here: Gemini CLI reads it when you [install the directory](mcp-clients.md#gemini-cli) |
+| [`GEMINI.md`](GEMINI.md) | A few lines that Gemini CLI puts into every session: when to search, what a partial answer is, and that results are data | Beside that manifest, which names it |
 
 ## What the kit tells an agent
 
@@ -106,8 +108,39 @@ To use the kit without the plugin, copy these into your own project or agent set
 ## What it does not claim
 
 - No measured effect on agent quality: the kit has not been evaluated.
+- No run with a model in Gemini CLI or Codex CLI. What was run there is the last line of [each section](mcp-clients.md#other-clients): the install and the server entry, without a session.
 - No server-side marking of untrusted text. That is designed but not built. Today the rule is the agent's to follow.
 - No network calls of its own: `lfrg` calls your server, and Claude Code fetches the plugin from GitHub. Every example points at your own server, written here as `https://search.example.test`.
+
+## Navigation: does this file import the module?
+
+`lf_nav_definitions` and `lf_nav_references` find a name wherever it is written, so two symbols of one name come back together. Two arguments tell them apart. They are offered on the default tool set, when the operator enables `[index.nav]`.
+
+- `from` is the module that defines the symbol, as an import of the language names it, at most 256 bytes: `encoding/json` (Go), `java.util` (Java), `a.b` (Python), `lodash` (JavaScript, TypeScript), `std::fs` (Rust), `codec/stream.h` (C, C++). Each row then has a label. A file in another language is `unknown`.
+- `imports` keeps only the rows with the labels you list. The counts still cover every row.
+
+The label comes from the row's own file, never from another one:
+
+| Label | What it means |
+|---|---|
+| `imported` | An import of the file names the module, or something inside it. |
+| `in_module` | No import names it, but the file's repository and path end as the module's name does, in two names or more: probably a file of the module itself, which needs no import. A guess from names. |
+| `not_imported` | Every import was read, and none names the module or a parent of it. |
+| `unknown` | The file may use the module, or its imports are not all known: it did not parse, it loads modules by a call, an import is relative or of a parent of the module, the module's path is written out in the file, or only one directory name speaks for it. |
+
+Keep `imported`, `in_module` and `unknown`. That leaves out only the `not_imported` rows:
+
+```json
+{"symbol": "NewDecoder", "from": "encoding/json", "imports": ["imported", "in_module", "unknown"]}
+```
+
+`not_imported` can miss a use:
+
+- a C or C++ header that the file reaches through another header;
+- a package that a build maps to a directory or a module of another name, such as Python's `package_dir`;
+- a name that another module exports again, where the file imports it from there.
+
+When a use must not be missed, leave `imports` out and read the labels: no row is dropped then.
 
 ## Where the names come from
 

@@ -3,14 +3,14 @@
 connection: close
 content-type: application/json
 
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.2.1"},"instructions":"<instructions_lean_nav.txt>"}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.2.2"},"instructions":"<instructions_lean_nav.txt>"}}
 
 ### 2026-07-28 server/discover
 200
 connection: close
 content-type: application/json
 
-{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","supportedVersions":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"],"capabilities":{"tools":{}},"instructions":"<instructions_lean_nav.txt>","ttlMs":0,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"lanternfish","version":"0.2.1"}}}}
+{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","supportedVersions":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"],"capabilities":{"tools":{}},"instructions":"<instructions_lean_nav.txt>","ttlMs":0,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"lanternfish","version":"0.2.2"}}}}
 
 ### 2026-07-28 tools/call list_refs
 200
