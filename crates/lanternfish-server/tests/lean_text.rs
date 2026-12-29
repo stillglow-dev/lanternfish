@@ -1520,6 +1520,149 @@ fn a_repository_with_nothing_to_search_leaves_the_verdict_alone() {
     }
 }
 
+/// Where the code host disabled a repository, the status line says so, in the
+/// words of the JSON's own entry: `complete` alone would leave no rows
+/// unexplained.
+#[test]
+fn the_status_line_names_a_disabled_repository() {
+    let off = |n: usize| PendingView {
+        unavailable_repos: (0..n)
+            .map(|i| (format!("fixtures/off-{i:02}"), Unavailable::Disabled))
+            .collect(),
+        ..PendingView::default()
+    };
+    let all: &[&str] = &["fixtures/*"];
+    let one = "; 1 repo unavailable (its code host reports it disabled)";
+    let calls = |scope: &Value| {
+        [
+            ("search_code", json!({"query": "Needle", "scope": scope})),
+            ("glob", json!({"pattern": "**", "scope": scope})),
+        ]
+    };
+    // It alone is asked for: no row, and the reason.
+    let core = core_told(all, off(1), Budgets::default());
+    for (tool, args) in calls(&json!({"repos": ["fixtures/off-00"]})) {
+        let a = ask(&core, tool, &args);
+        assert!(results(&a).is_empty(), "{a}");
+        assert_eq!(a["ok"]["complete"], true, "{a}");
+        let line = status(&a);
+        assert!(line.starts_with("answer: complete; "), "{line}");
+        assert!(line.contains(one), "{tool}: {line}");
+        // The terms are those of the JSON.
+        let hint = a["ok"]["skipped"][0]["suggested"]["hint"].as_str().unwrap();
+        assert!(hint.contains("its code host reports it disabled"), "{hint}");
+    }
+    // Beside others, and on a tool whose rows are not grouped.
+    let a = ask(&core, "search_code", &json!({"query": "Needle"}));
+    assert!(status(&a).contains(one), "{}", status(&a));
+    let a = ask(&core, "list_repos", &json!({}));
+    assert!(status(&a).contains(one), "{}", status(&a));
+    // Out of the scope of the call, it is not spoken of.
+    for (tool, args) in calls(&json!({"repos": [NAMES]})) {
+        let a = ask(&core, tool, &args);
+        assert!(!text(&a).contains("disabled"), "{a}");
+    }
+    // Several, and more than `skipped[]` has room for.
+    for (n, words) in [
+        (
+            2,
+            "; 2 repos unavailable (their code hosts report them disabled)",
+        ),
+        (60, "; at least "),
+    ] {
+        let core = core_told(all, off(n), Budgets::default());
+        let a = ask(&core, "glob", &json!({"pattern": "src-000*"}));
+        let line = status(&a);
+        assert!(line.contains(words), "{line}");
+        assert!(
+            line.contains("(their code hosts report them disabled)"),
+            "{line}"
+        );
+    }
+    // No clone URL is another cause, and is not called disabled.
+    let gone = PendingView {
+        unavailable_repos: [("fixtures/off-00".to_owned(), Unavailable::NoCloneUrl)]
+            .into_iter()
+            .collect(),
+        ..PendingView::default()
+    };
+    let core = core_told(all, gone, Budgets::default());
+    let a = ask(&core, "search_code", &json!({"query": "Needle"}));
+    assert!(!status(&a).contains("disabled"), "{}", status(&a));
+}
+
+/// A disabled repository that the caller cannot see reads as one that does
+/// not exist: by name, by pattern, and where no repository is named.
+#[test]
+fn a_hidden_disabled_repository_reads_as_a_missing_one() {
+    /// Tells of the disabled repository only whom `.0` lets see it, as the
+    /// daemon does.
+    #[derive(Debug)]
+    struct ToAlice(RefSetVisibility, PendingView);
+    impl Visibility for ToAlice {
+        fn view(&self, p: &Principal, s: &dyn IndexSnapshot) -> anyhow::Result<VisibleView> {
+            let told = match *p == Principal::user("alice") {
+                true => self.1.clone(),
+                false => PendingView::default(),
+            };
+            Ok(self.0.view(p, s)?.with_pending(s, told))
+        }
+    }
+    let core = |off: bool| {
+        let clock = Arc::new(ManualClock::fixed());
+        let rules = &["fixtures/*"][..];
+        let sees = RefSetVisibility::from_rules([("bob", rules), ("alice", rules)], clock.now());
+        let pending = PendingView {
+            unavailable_repos: (off.then(|| ("host/off".to_owned(), Unavailable::Disabled)))
+                .into_iter()
+                .collect(),
+            ..PendingView::default()
+        };
+        Core::with_config(
+            Arc::new(StaticSource::new(fx().all.clone())),
+            Arc::new(ToAlice(sees.unwrap(), pending)),
+            clock,
+            CoreConfig {
+                toolset: Toolset::new(Arm::Lean, None).unwrap(),
+                budgets: Budgets::default().without_wall_time(),
+                ..Default::default()
+            },
+        )
+    };
+    let (with_it, without) = (core(true), core(false));
+    let calls = |repo: &str| {
+        let mut all = vec![
+            ("search_code", json!({"query": "Needle", "k": 3})),
+            ("glob", json!({"pattern": "src-000*"})),
+            ("list_repos", json!({})),
+            ("list_repos", json!({"match": repo})),
+            ("list_refs", json!({"repo": repo})),
+            ("read_file", json!({"repo": repo, "path": "a.txt"})),
+        ];
+        for repos in [json!([repo]), json!([repo, NAMES])] {
+            let scope = json!({"repos": repos});
+            all.push(("search_code", json!({"query": "Needle", "scope": scope})));
+            all.push(("glob", json!({"pattern": "**", "scope": scope})));
+        }
+        all
+    };
+    let answer = |core: &Core, who: &str, tool: &str, args: &Value| {
+        settled(&call_as(core, who, false, AnswerForm::Both, tool, args))
+    };
+    let mut seen = 0;
+    for ((tool, off), (_, none)) in calls("host/off").into_iter().zip(calls("host/non")) {
+        let bob = answer(&with_it, "bob", tool, &off);
+        // As where it is not there at all, and as a name nobody has.
+        assert_eq!(bob, answer(&without, "bob", tool, &off), "{tool} {off}");
+        let missing = answer(&with_it, "bob", tool, &none);
+        assert_eq!(bob.replace("host/off", "host/non"), missing, "{tool} {off}");
+        assert!(!bob.contains("disabled"), "{tool} {off}: {bob}");
+        // The control: alice, who can see it, is told.
+        seen += usize::from(answer(&with_it, "alice", tool, &off).contains("disabled"));
+    }
+    assert!(seen >= 8, "{seen}");
+}
+
 /// `on_incomplete: "error"` goes by the JSON's `complete`, as on every arm,
 /// and not by the status line: an answer whose line says `incomplete (see
 /// skipped)` over `complete: true` is served. A change of either is a
