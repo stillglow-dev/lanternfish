@@ -100,11 +100,9 @@ pub const MAX_STRUCTURED_BYTES: usize = 96 << 10;
 
 /// The instructions bullet of the deps arms.
 pub const INSTRUCTIONS: &str = "\n- search_sets answers set questions over repos in one \
-exhaustive call (\"which repos have A but not B\"): name terms (search_code-shaped content, \
-path globs, dep coordinates) and combine them in expr with AND, OR, NOT. Rows are matched or \
+exhaustive call (\"which repos have A but not B\"). Rows are matched or \
 unknown; an unknown row could not be settled (budget, unsearchable files, no graph) and is \
-neither in nor out. Each matched term carries its first evidence line, so you can cite it \
-without read_file.";
+neither in nor out. A matched term carries its first evidence line to cite.";
 
 const RULE_REF: &str = "one row per (repo, ref) in scope; each term is evaluated on that ref";
 const RULE_REPO: &str = "a term holds for a repo when it holds on some in-scope ref, fails when \

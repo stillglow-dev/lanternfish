@@ -86,27 +86,24 @@ pub const MAX_CONCISE_BYTES: usize = 32 << 10;
 
 /// The server instructions paragraph for the deps toolset.
 pub const DEPS_INSTRUCTIONS: &str = "\
-- The lf_deps_* tools answer package-dependency questions from a static \
+- The lf_deps_* tools read a static \
 graph of the manifests and lockfiles (Maven/Gradle, npm, Go, Cargo, PyPI, \
 NuGet, git submodules; Bazel files are not read) on the refs it was built \
 from: each repo's default branch, or every pinned ref. A visible ref the graph does not cover, \
 or that changed since it was built, is reported as a no_dep_graph shortfall. \
-Coordinates are ecosystem:name \
-(\"maven:com.example:widget\", \"npm:@acme/ui\", \"go:example.com/acme/lib\"). \
+Coordinates are ecosystem:name (\"maven:com.example:widget\"). \
 lf_deps_dependents: who depends on a coordinate; lf_deps_dependencies: what a \
-repo depends on and how each edge resolved; lf_deps_publishes: what a repo \
-publishes; lf_deps_resolve: which repo publishes a coordinate; \
-lf_deps_impact: transitive dependents of a repo (takes a repo id, not a \
-coordinate); lf_deps_build_facts: the version each module of a repo@ref \
-actually builds with, and why; lf_deps_resolved_versions: which repos build \
-a coordinate at which version, inside or outside a range. Versions marked \
-resolved are statically resolved build facts with a citation chain: \
+repo depends on; lf_deps_publishes: what a repo publishes; lf_deps_resolve: \
+which repo publishes a coordinate; lf_deps_impact: a repo's transitive \
+dependents; lf_deps_build_facts: the version each module of a repo@ref \
+builds with, and why; lf_deps_resolved_versions: which repos build a \
+coordinate at which version. A resolved version is worked out statically: \
 \"range\" means the build tool picks within it, \"unresolved\" says why. \
 Every fact cites repo@ref:path#Lline; `hidden` counts what the \
 default filters left out. Edges are as declared in source build files; \
 published_form says whether the published artifact keeps them (confirmed, \
 differs, unchecked) and exposure what its consumers inherit: \
-transitive_compile is inherited, transitive_runtime is inherited at run \
+transitive_compile is inherited, transitive_runtime at run \
 time only, conditional only under its note, dropped/bundled/not_transitive/\
 not_published are not inherited, and unknown is not settled (never read it \
 as absent). The graph is static: confirm with read_file or search_code when \

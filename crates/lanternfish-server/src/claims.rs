@@ -317,12 +317,9 @@ pub fn definition() -> Value {
 }
 
 /// The instructions bullet.
-pub const INSTRUCTIONS: &str = "\n- verify_claims checks your draft answer's claims (contains, \
-depends_on, resolved_version_in_range, exposes, publishes, vendors) before you submit: \
-supported comes with evidence, contradicted only from a complete negative or a definite \
-counter-witness; unverifiable is not contradicted (the reason code says what was not settled). \
-Exposure decides what consumers inherit: dropped, bundled and not_transitive are not \
-inherited; transitive_runtime is inherited at run time only.";
+pub const INSTRUCTIONS: &str = "\n- verify_claims checks your draft answer's claims before you \
+submit: supported comes with evidence, contradicted only from a complete negative or a definite \
+counter-witness; unverifiable is not contradicted (the reason code says what was not settled).";
 
 // ---------------------------------------------------------------------------
 // Arguments and results

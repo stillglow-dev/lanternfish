@@ -25,16 +25,6 @@ const MAX_INSTRUCTIONS: usize = 4096;
 /// through tool search, and that number is not the bound here.
 const MAX_DESCRIPTION: usize = 4096;
 
-/// Tool sets whose instructions are already over [`MAX_INSTRUCTIONS`], each
-/// with its length when it was listed. A client that cuts shows such a set's
-/// instructions without their end. A listed set may get shorter and may not
-/// grow; one that fits again is taken off the list.
-const KNOWN_OVER: [(&str, usize); 3] = [
-    ("deps+nav", 4551),
-    ("deps_where+nav", 4667),
-    ("full+nav", 4667),
-];
-
 /// Every tool set the server can serve, by name: `arm`, `arm+nav`,
 /// `arm+history`, `arm+nav+history`.
 fn tool_sets() -> Vec<(String, Toolset)> {
@@ -67,23 +57,20 @@ fn no_tool_set_is_cut_by_a_client() {
     for want in ["default", "default+nav", "default+nav+history", "full+nav"] {
         assert!(sets.iter().any(|(n, _)| n == want), "{want}");
     }
+    // Every arm, with and without the navigation tools: served, or refused
+    // because the arm is frozen.
+    for arm in ARMS {
+        let has = |name: String| sets.iter().any(|(n, _)| *n == name);
+        assert!(has(arm.to_string()), "{arm}");
+        assert_eq!(has(format!("{arm}+nav")), !arm.is_frozen(), "{arm}+nav");
+    }
     let mut failures = Vec::new();
-    let mut over = Vec::new();
     for (name, set) in &sets {
         let len = set.instructions().chars().count();
-        let known = KNOWN_OVER.iter().find(|(n, _)| n == name);
-        match known {
-            Some((_, bound)) if len > *bound => failures.push(format!(
-                "{name}: instructions grew to {len} characters; listed with {bound}"
-            )),
-            Some(_) if len <= MAX_INSTRUCTIONS => failures.push(format!(
-                "{name}: instructions fit again ({len} characters); take it off KNOWN_OVER"
-            )),
-            Some(_) => over.push(name.as_str()),
-            None if len > MAX_INSTRUCTIONS => failures.push(format!(
+        if len > MAX_INSTRUCTIONS {
+            failures.push(format!(
                 "{name}: instructions are {len} characters, over {MAX_INSTRUCTIONS}"
-            )),
-            None => {}
+            ));
         }
         let defs = set.definitions();
         assert_eq!(defs.len(), set.names().len(), "{name}");
@@ -100,12 +87,6 @@ fn no_tool_set_is_cut_by_a_client() {
                 ));
             }
         }
-    }
-    // Every listed name is a tool set that exists.
-    let listed: Vec<&str> = KNOWN_OVER.iter().map(|(n, _)| *n).collect();
-    over.sort_unstable();
-    if failures.is_empty() {
-        assert_eq!(over, listed);
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
