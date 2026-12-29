@@ -19,10 +19,10 @@
 //! - **A text that is too long.** What the text leaves out, the structured
 //!   answer keeps, over MCP and over `/v1/tools`.
 
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/corpus.rs"]
 mod corpus;
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
 #[path = "support/fuzz.rs"]
 mod fuzz;
 
@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
-use corpus::{RepoSpec, build_graph, build_index, make_corpus};
+use corpus::{RepoSpec, build_graph, make_corpus};
 use lanternfish_core::git::hardened_git;
 use lanternfish_core::{HashAlgo, RefEntry, RepoEntry};
 use lanternfish_server::admission::{Budgets, CancelToken};
@@ -217,7 +217,6 @@ const SHORT_HISTORY: usize = 9;
 const FULL_HISTORY: usize = 130;
 
 struct Fx {
-    _dir: tempfile::TempDir,
     snap: Arc<dyn IndexSnapshot>,
     graph: PathBuf,
     /// The commits of `h/hist`, first to last.
@@ -227,17 +226,17 @@ struct Fx {
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let root = dir.path().join("mirrors");
-        let mut m = make_corpus(&root, "secondcut", specs());
-        m.repos
-            .push(history_repo(&root, "h/hist", LONG_HISTORY, true, 0));
-        m.repos
-            .push(history_repo(&root, "h/hist2", SHORT_HISTORY, false, 0));
-        m.repos
-            .push(history_repo(&root, "h/long", FULL_HISTORY, true, 200));
-        m.repos.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
-        m.validate().unwrap();
+        let m = cached::manifest("mirrors", |root| {
+            let mut m = make_corpus(root, "secondcut", specs());
+            m.repos
+                .push(history_repo(root, "h/hist", LONG_HISTORY, true, 0));
+            m.repos
+                .push(history_repo(root, "h/hist2", SHORT_HISTORY, false, 0));
+            m.repos
+                .push(history_repo(root, "h/long", FULL_HISTORY, true, 200));
+            m.repos.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
+            m
+        });
         let hist = m.repos.iter().find(|r| r.repo_id == "h/hist").unwrap();
         let log = hardened_git()
             .arg("--git-dir")
@@ -247,10 +246,11 @@ fn fx() -> &'static Fx {
             .unwrap();
         let commits = String::from_utf8(log.stdout).unwrap();
         Fx {
-            snap: build_index(&m, &dir.path().join("idx")),
-            graph: build_graph(&m, &dir.path().join("graph.db")),
+            snap: cached::open(&m),
+            graph: cached::graph(&m, |p| {
+                build_graph(&m, p);
+            }),
             commits: commits.lines().map(str::to_string).collect(),
-            _dir: dir,
         }
     })
 }

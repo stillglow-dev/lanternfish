@@ -36,8 +36,8 @@
 //! `rank_leak.rs`; the exactness of every variant against the reference
 //! ranker is in `rank_exact.rs`.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 #[path = "support/corpus.rs"]
 mod corpus;
@@ -45,7 +45,7 @@ mod corpus;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use corpus::{build_index, make_corpus};
+use corpus::make_corpus;
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig, RunOpts};
@@ -61,7 +61,6 @@ use lanternfish_server::visibility::{AllVisible, RefSetVisibility, Visibility, V
 use serde_json::{Value, json};
 
 struct Fx {
-    _dir: tempfile::TempDir,
     snap: Arc<dyn IndexSnapshot>,
 }
 
@@ -70,43 +69,44 @@ struct Fx {
 fn fx() -> &'static Fx {
     static FX: std::sync::OnceLock<Fx> = std::sync::OnceLock::new();
     FX.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
         let f = |p: &'static str, c: &str| (p, c.to_string());
-        let m = make_corpus(
-            dir.path(),
-            "rankeval",
-            vec![
-                (
-                    "r/a",
-                    "main",
-                    vec![
-                        ("dev", vec![f("src/handler.go", "func handler() {}\n")]),
-                        (
-                            "main",
-                            vec![
-                                f("src/handler.go", "func handler() {}\nhandler()\n"),
-                                f("vendor/v/handler.go", "func handler() {}\n"),
-                                f("tests/handler_test.go", "handler()\n"),
-                                f("README.md", "the handler\n"),
-                            ],
-                        ),
-                    ],
-                ),
-                (
-                    "r/b",
-                    "main",
-                    vec![(
+        let m = cached::manifest("mirrors", |d| {
+            make_corpus(
+                d,
+                "rankeval",
+                vec![
+                    (
+                        "r/a",
                         "main",
                         vec![
-                            f("b.go", "handler := 1\n"),
-                            f("docs/handler.md", "handler\n"),
+                            ("dev", vec![f("src/handler.go", "func handler() {}\n")]),
+                            (
+                                "main",
+                                vec![
+                                    f("src/handler.go", "func handler() {}\nhandler()\n"),
+                                    f("vendor/v/handler.go", "func handler() {}\n"),
+                                    f("tests/handler_test.go", "handler()\n"),
+                                    f("README.md", "the handler\n"),
+                                ],
+                            ),
                         ],
-                    )],
-                ),
-            ],
-        );
-        let snap = build_index(&m, &dir.path().join("idx"));
-        Fx { _dir: dir, snap }
+                    ),
+                    (
+                        "r/b",
+                        "main",
+                        vec![(
+                            "main",
+                            vec![
+                                f("b.go", "handler := 1\n"),
+                                f("docs/handler.md", "handler\n"),
+                            ],
+                        )],
+                    ),
+                ],
+            )
+        });
+        let snap = cached::open(&m);
+        Fx { snap }
     })
 }
 

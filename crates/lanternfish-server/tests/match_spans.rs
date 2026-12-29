@@ -16,8 +16,8 @@
 //!   oracle (`leak.rs`), but its fixture corpus has no non-UTF-8 content
 //!   line.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 #[path = "support/corpus.rs"]
 mod corpus;
@@ -76,17 +76,15 @@ fn specs() -> Vec<RepoSpec> {
 }
 
 struct Fx {
-    _dir: tempfile::TempDir,
     snap: Arc<dyn IndexSnapshot>,
 }
 
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m = make_corpus(&dir.path().join("mirrors"), "spans", specs());
-        let snap = build_index(&m, &dir.path().join("idx"));
-        Fx { _dir: dir, snap }
+        let m = cached::manifest("mirrors", |d| make_corpus(d, "spans", specs()));
+        let snap = cached::open(&m);
+        Fx { snap }
     })
 }
 
@@ -618,29 +616,21 @@ fn r2_specs() -> Vec<RepoSpec> {
 }
 
 fn r2fx() -> &'static Fx {
-    use lanternfish_core::Engine;
     use lanternfish_index::SpikeEngine;
     use lanternfish_index::nav::NavBuild;
     use lanternfish_server::snapshot::SpikeSnapshot;
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m = make_corpus(&dir.path().join("mirrors"), "spansr2", r2_specs());
-        let idx = dir.path().join("idx");
-        std::fs::create_dir_all(&idx).unwrap();
+        let m = cached::manifest("mirrors-r2", |d| make_corpus(d, "spansr2", r2_specs()));
         let nb = NavBuild::in_process();
         let scheme = nb.scheme();
-        SpikeEngine::legacy_d2()
-            .with_nav(nb)
-            .index(&m, &idx)
-            .unwrap();
+        let idx = cached::index_with(&m, "idx-nav", || SpikeEngine::legacy_d2().with_nav(nb));
         let snap = SpikeSnapshot::open(&m, &idx, 1)
             .unwrap()
             .with_nav(scheme)
             .unwrap();
         assert!(snap.nav_available());
         Fx {
-            _dir: dir,
             snap: Arc::new(snap),
         }
     })

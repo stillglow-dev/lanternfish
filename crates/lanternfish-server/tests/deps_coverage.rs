@@ -29,8 +29,8 @@
 //! `LANTERNFISH_FUZZ_CASES` / 500 cases (default 200);
 //! `LANTERNFISH_FUZZ_SEED` replays a failure.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 #[path = "support/corpus.rs"]
 mod corpus;
@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use corpus::{RepoSpec, build_graph, make_corpus};
-use lanternfish_core::{Engine, Manifest};
+use lanternfish_core::Manifest;
 use lanternfish_index::SpikeEngine;
 use lanternfish_index::nav::NavBuild;
 use lanternfish_server::admission::CancelToken;
@@ -170,7 +170,6 @@ fn specs() -> Vec<RepoSpec> {
 }
 
 struct Fx {
-    _dir: tempfile::TempDir,
     snap: Arc<dyn IndexSnapshot>,
     graph: PathBuf,
     /// Every `(repo, full ref)` of the manifest, in a fixed order.
@@ -181,21 +180,17 @@ struct Fx {
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m: Manifest = make_corpus(&dir.path().join("mirrors"), "depscov", specs());
-        let idx = dir.path().join("idx");
-        std::fs::create_dir_all(&idx).unwrap();
+        let m: Manifest = cached::manifest("mirrors", |d| make_corpus(d, "depscov", specs()));
         let nb = NavBuild::in_process();
         let scheme = nb.scheme();
-        SpikeEngine::legacy_d2()
-            .with_nav(nb)
-            .index(&m, &idx)
-            .unwrap();
+        let idx = cached::index_with(&m, "idx-nav", || SpikeEngine::legacy_d2().with_nav(nb));
         let snap = SpikeSnapshot::open(&m, &idx, 1)
             .unwrap()
             .with_nav(scheme)
             .unwrap();
-        let graph = build_graph(&m, &dir.path().join("all.db"));
+        let graph = cached::graph(&m, |p| {
+            build_graph(&m, p);
+        });
         let mut refs: Vec<(String, String)> = m
             .repos
             .iter()
@@ -203,7 +198,6 @@ fn fx() -> &'static Fx {
             .collect();
         refs.sort();
         Fx {
-            _dir: dir,
             snap: Arc::new(snap),
             graph,
             refs,
@@ -278,7 +272,7 @@ fn oracle_count(w: &World) -> u64 {
 /// not have (no other row moves, so nothing dangles).
 fn graph_of(w: &World, path: &Path) {
     let f = fx();
-    std::fs::copy(&f.graph, path).unwrap();
+    cached::copy(&f.graph, path);
     let conn = rusqlite::Connection::open(path).unwrap();
     for (i, ((repo, rf), (_, g))) in f.refs.iter().zip(&w.cells).enumerate() {
         let n = match g {

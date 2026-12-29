@@ -32,6 +32,8 @@
 
 #[path = "support/alt.rs"]
 mod alt;
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/corpus.rs"]
 mod corpus;
 #[path = "support/fixture_dir.rs"]

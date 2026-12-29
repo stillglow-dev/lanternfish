@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use corpus::{Branch, RepoSpec, build_index};
+use corpus::{Branch, RepoSpec};
 use lanternfish_server::admission::CancelToken;
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
@@ -93,9 +93,8 @@ fn specs(only: Option<&[&str]>) -> Vec<RepoSpec> {
 fn snap() -> &'static Arc<dyn IndexSnapshot> {
     static F: OnceLock<Arc<dyn IndexSnapshot>> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = web::fixture_dir();
-        let m = make_corpus_copying(&dir.join("m"), "ws", specs(None));
-        build_index(&m, &dir.join("idx"))
+        let m = web::cached::manifest("mirrors", |d| make_corpus_copying(d, "ws", specs(None)));
+        web::cached::open(&m)
     })
 }
 

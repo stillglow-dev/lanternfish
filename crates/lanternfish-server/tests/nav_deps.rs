@@ -6,8 +6,8 @@
 //! his visible refs only), and no hidden-only string appears. Also the
 //! arm table with a db: the deps arms take nav, the frozen arms refuse it.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 #[path = "support/corpus.rs"]
 mod corpus;
@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use corpus::{RepoSpec, build_graph, make_corpus, restrict};
-use lanternfish_core::{Engine, Manifest};
+use lanternfish_core::Manifest;
 use lanternfish_index::SpikeEngine;
 use lanternfish_index::nav::NavBuild;
 use lanternfish_server::admission::CancelToken;
@@ -175,20 +175,14 @@ struct Side {
 }
 
 struct Fx {
-    _dir: tempfile::TempDir,
     full: Side,
     bob: Side,
 }
 
-fn side(m: &Manifest, dir: &std::path::Path) -> Side {
-    let idx = dir.join("idx");
-    std::fs::create_dir_all(&idx).unwrap();
+fn side(m: &Manifest) -> Side {
     let nb = NavBuild::in_process();
     let scheme = nb.scheme();
-    SpikeEngine::legacy_d2()
-        .with_nav(nb)
-        .index(m, &idx)
-        .unwrap();
+    let idx = cached::index_with(m, "idx-nav", || SpikeEngine::legacy_d2().with_nav(nb));
     let snap = SpikeSnapshot::open(m, &idx, 1)
         .unwrap()
         .with_nav(scheme)
@@ -196,19 +190,19 @@ fn side(m: &Manifest, dir: &std::path::Path) -> Side {
     assert!(snap.nav_available());
     Side {
         snap: Arc::new(snap),
-        graph: build_graph(m, &dir.join("deps.db")),
+        graph: cached::graph(m, |p| {
+            build_graph(m, p);
+        }),
     }
 }
 
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m = make_corpus(&dir.path().join("mirrors"), "navdeps", specs());
+        let m = cached::manifest("mirrors", |d| make_corpus(d, "navdeps", specs()));
         Fx {
-            full: side(&m, &dir.path().join("full")),
-            bob: side(&restrict(&m, bob_sees), &dir.path().join("bob")),
-            _dir: dir,
+            full: side(&m),
+            bob: side(&restrict(&m, bob_sees)),
         }
     })
 }

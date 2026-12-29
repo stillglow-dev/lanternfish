@@ -12,8 +12,8 @@
 //! concise and detailed text) must be byte-identical across all of them,
 //! and equal to a caller who sees everything of a repo with no hidden ref.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/ticks.rs"]
 mod ticks;
 
@@ -65,7 +65,7 @@ const VARIANTS: [Hidden; 8] = [
 ];
 
 struct Built {
-    _dir: tempfile::TempDir,
+    _dir: Option<tempfile::TempDir>,
     fx: HistoryFixture,
     snap: Arc<dyn IndexSnapshot>,
 }
@@ -128,29 +128,24 @@ fn manifest(fx: &HistoryFixture, serve_tags: bool) -> Manifest {
     m
 }
 
+/// A build of its own, for a test that writes to it.
 fn build(v: Hidden) -> Built {
-    build_with(
-        v,
-        false,
-        tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap(),
-    )
-}
-
-fn build_with(v: Hidden, serve_tags: bool, dir: tempfile::TempDir) -> Built {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let fx = hfx::build(&dir.path().join("repo"), HashAlgo::Sha1, v).unwrap();
-    let m = manifest(&fx, serve_tags);
+    let m = manifest(&fx, false);
     let idx = dir.path().join("index");
     std::fs::create_dir_all(&idx).unwrap();
     SpikeEngine::legacy_d2().index(&m, &idx).unwrap();
     let snap: Arc<dyn IndexSnapshot> = Arc::new(SpikeSnapshot::open(&m, &idx, 1).unwrap());
     Built {
-        _dir: dir,
+        _dir: Some(dir),
         fx,
         snap,
     }
 }
 
-/// One build per variant, shared by the tests that only read.
+/// One build per variant for the whole binary, shared by the tests that
+/// only read.
 fn built(v: Hidden) -> &'static Built {
     built_with(v, false)
 }
@@ -164,11 +159,14 @@ fn built_with(v: Hidden, serve_tags: bool) -> &'static Built {
     if let Some((_, b)) = g.iter().find(|(h, _)| *h == v) {
         return b;
     }
-    let b: &'static Built = Box::leak(Box::new(build_with(
-        v.0,
-        v.1,
-        fixture_dirs::static_tempdir(),
-    )));
+    let fx = cached::history(v.0);
+    let m = manifest(&fx, v.1);
+    let snap = SpikeSnapshot::open(&m, &cached::index(&m), 1).unwrap();
+    let b: &'static Built = Box::leak(Box::new(Built {
+        _dir: None,
+        fx,
+        snap: Arc::new(snap),
+    }));
     g.push((v, b));
     b
 }
@@ -1282,6 +1280,12 @@ impl Mini {
     fn new() -> Self {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let git_dir = dir.path().join("r.git");
+        Self::init(dir, git_dir)
+    }
+
+    /// An empty repository at `git_dir`; what a test adds to it (an index)
+    /// goes to `dir`.
+    fn init(dir: tempfile::TempDir, git_dir: std::path::PathBuf) -> Self {
         let ok_init = hardened_git()
             .args(["init", "--bare", "-q"])
             .arg(&git_dir)
@@ -1925,15 +1929,56 @@ fn oracle_cases(mut each: impl FnMut(&str, Option<GenMode>, &Mini, &LineCase)) {
         ("dup_lines_linear", shape_dup_lines_linear),
         ("repeated_line", shape_repeated_line),
     ];
-    for (name, build) in fixed {
-        let g = Mini::new();
-        let sh = build(&g);
-        each(name, None, &g, &sh);
+    let seeds = || ORACLE_SEEDS.chain(PINNED_SEEDS);
+    let scratch = || tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // The repositories are the same for every oracle test and only read:
+    // built once. An index over one goes to the caller's scratch directory.
+    let all = cached::dir("line-cases", b"", |d| {
+        let store = |name: &str, build: &dyn Fn(&Mini) -> LineCase| {
+            let g = Mini::init(scratch(), d.join(format!("{name}.git")));
+            let c = build(&g);
+            let facts = json!([c.tip, c.tree, c.path, c.start, c.end, c.ids]);
+            std::fs::write(d.join(format!("{name}.json")), facts.to_string()).unwrap();
+        };
+        for (name, build) in fixed {
+            store(name, &build);
+        }
+        // Four at once: the other oracle tests wait for this one.
+        let left = Mutex::new(seeds());
+        let next = || left.lock().unwrap().next();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while let Some(seed) = next() {
+                        store(&format!("seed {seed}"), &|g| shape_generated(g, seed));
+                    }
+                });
+            }
+        });
+    });
+    let mut read = |name: &str, mode: Option<GenMode>| {
+        let facts = std::fs::read_to_string(all.join(format!("{name}.json"))).unwrap();
+        type Facts = (String, String, String, u32, u32, Vec<(String, String)>);
+        let (tip, tree, path, start, end, ids): Facts = serde_json::from_str(&facts).unwrap();
+        let case = LineCase {
+            tip,
+            tree,
+            path: path.leak(),
+            start,
+            end,
+            ids,
+        };
+        let g = Mini {
+            _dir: scratch(),
+            git_dir: all.join(format!("{name}.git")),
+        };
+        each(name, mode, &g, &case);
+    };
+    for (name, _) in fixed {
+        read(name, None);
     }
-    for seed in ORACLE_SEEDS.chain(PINNED_SEEDS) {
-        let g = Mini::new();
-        let sh = shape_generated(&g, seed);
-        each(&format!("seed {seed}"), Some(gen_mode(seed)), &g, &sh);
+    for seed in seeds() {
+        read(&format!("seed {seed}"), Some(gen_mode(seed)));
     }
 }
 
@@ -3074,17 +3119,19 @@ fn history_usable_deadline_equals_absent() {
             },
         )
     };
-    let rec = Arc::new(Rec::default());
     // Only the hang needs a deadline to pass, inside its `merge-base`, so
     // it gets a wide margin over the type check before it. The absent and
     // hidden ids under real git must not depend on wall time at all: a
     // deadline they never reach. `cut` is one that has already passed, so
     // every check is refused before it spawns.
     let secs = std::time::Duration::from_secs;
-    let slow = core(Some(&hang), &rec, secs(10));
-    let real = core(None, &rec, secs(120));
-    let cut = core(None, &rec, std::time::Duration::ZERO);
-    for (i, (tool, _)) in id_requests(RANDOM).into_iter().enumerate() {
+    // Each request waits for a deadline of its own, on servers of its own:
+    // all at once, they wait only as long as one.
+    let check = |i: usize, tool: &str| {
+        let rec = Arc::new(Rec::default());
+        let slow = core(Some(&hang), &rec, secs(10));
+        let real = core(None, &rec, secs(120));
+        let cut = core(None, &rec, std::time::Duration::ZERO);
         let (_, hidden) = id_requests(b.fx.id("hidden")).swap_remove(i);
         let (_, absent) = id_requests(RANDOM).swap_remove(i);
         rec.take();
@@ -3111,16 +3158,22 @@ fn history_usable_deadline_equals_absent() {
         assert_eq!(ch, a, "{tool}: cut hidden vs absent");
         assert_eq!(ca, a, "{tool}: cut absent vs absent");
         assert_eq!(chs, cas, "{tool}: cut spawn sequences");
-    }
-    // And the fake git is in use: a usable id under it times out too, so
-    // it answers as unusable (a false negative under load, never a leak).
-    let v = call(
-        &slow,
-        "carl",
-        "read_commit",
-        &json!({"repo": REPO, "commit": b.fx.id("c10")}),
-    );
-    assert_eq!(err_code(&v), "unknown_commit", "{v}");
+    };
+    std::thread::scope(|s| {
+        for (i, (tool, _)) in id_requests(RANDOM).into_iter().enumerate() {
+            let check = &check;
+            s.spawn(move || check(i, tool));
+        }
+        // And the fake git is in use: a usable id under it times out too, so
+        // it answers as unusable (a false negative under load, never a leak).
+        let v = call(
+            &core(Some(&hang), &Arc::new(Rec::default()), secs(10)),
+            "carl",
+            "read_commit",
+            &json!({"repo": REPO, "commit": b.fx.id("c10")}),
+        );
+        assert_eq!(err_code(&v), "unknown_commit", "{v}");
+    });
 }
 
 /// The root-commit path (S4, design history §3.1, §7.3): `read_commit` of
@@ -4546,14 +4599,17 @@ const COPY: &str = "fixtures/history-copy";
 fn two_repos() -> TwoRepos {
     let b = built(Hidden::Base);
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let copy = dir.path().join("copy-mirror");
-    let status = std::process::Command::new("cp")
-        .arg("-Rp")
-        .arg(&b.fx.git_dir)
-        .arg(&copy)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    // Read only, as the original: what breaks the copy is the fake git.
+    let copy = cached::dir("copy", b"", |d| {
+        let status = std::process::Command::new("cp")
+            .arg("-Rp")
+            .arg(&b.fx.git_dir)
+            .arg(d.join("copy-mirror"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    });
+    let copy = copy.join("copy-mirror");
     let mut m = manifest(&b.fx, false);
     m.repos[0].refs.retain(|r| r.name == "refs/heads/main");
     let mut second = m.repos[0].clone();
@@ -4561,10 +4617,7 @@ fn two_repos() -> TwoRepos {
     second.mirror_path = copy;
     m.repos.push(second);
     m.validate().unwrap();
-    let idx = dir.path().join("index");
-    std::fs::create_dir_all(&idx).unwrap();
-    SpikeEngine::legacy_d2().index(&m, &idx).unwrap();
-    let snap: Arc<dyn IndexSnapshot> = Arc::new(SpikeSnapshot::open(&m, &idx, 1).unwrap());
+    let snap = cached::open(&m);
     let d = dir.path().display();
     let body = format!(
         "copy=; batch=; walk=; for a in \"$@\"; do case \"$a\" in \
@@ -5217,14 +5270,13 @@ impl Visibility for SyncErrorOn {
 
 /// A world of `n` repositories `fixtures/r00`.. plus `fixtures/zz`, every
 /// one the fixture's `main` (one shared mirror), `zz` with a `sync_error`.
-fn many_repos_sync_error(n: usize) -> (tempfile::TempDir, Core) {
-    let (dir, snap) = many_repos_world(n);
-    let core = core_on(&snap, Arc::new(SyncErrorOn("fixtures/zz")), false, None);
-    (dir, core)
+fn many_repos_sync_error(n: usize) -> Core {
+    let snap = many_repos_world(n);
+    core_on(&snap, Arc::new(SyncErrorOn("fixtures/zz")), false, None)
 }
 
 /// [`many_repos_sync_error`]'s repositories, indexed, without the rule.
-fn many_repos_world(n: usize) -> (tempfile::TempDir, Arc<dyn IndexSnapshot>) {
+fn many_repos_world(n: usize) -> Arc<dyn IndexSnapshot> {
     let b = built(Hidden::Base);
     let mut m = manifest(&b.fx, false);
     m.repos[0].refs.retain(|r| r.name == "refs/heads/main");
@@ -5238,12 +5290,7 @@ fn many_repos_world(n: usize) -> (tempfile::TempDir, Arc<dyn IndexSnapshot>) {
         m.repos.push(r);
     }
     m.validate().unwrap();
-    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let idx = dir.path().join("index");
-    std::fs::create_dir_all(&idx).unwrap();
-    SpikeEngine::legacy_d2().index(&m, &idx).unwrap();
-    let snap: Arc<dyn IndexSnapshot> = Arc::new(SpikeSnapshot::open(&m, &idx, 1).unwrap());
-    (dir, snap)
+    cached::open(&m)
 }
 
 /// R130 review HIGH 1, no false negative: a history page whose `skipped`
@@ -5256,7 +5303,7 @@ fn r130_an_overflow_never_hides_a_view_disclosure() {
     let q = json!({"query":"type:commit","syntax":"zoekt","k":1});
     // Positive control: with few repositories the disclosure is shown and
     // error mode refuses the page.
-    let (_d, small) = many_repos_sync_error(2);
+    let small = many_repos_sync_error(2);
     let page = call(&small, "alice", "search_code", &q);
     let skipped = ok(&page)["skipped"].as_array().unwrap();
     assert!(
@@ -5271,7 +5318,7 @@ fn r130_an_overflow_never_hides_a_view_disclosure() {
     );
     // Sixty continued repositories: `zz`'s `sync_error` sorts behind the
     // overflow.
-    let (_d, big) = many_repos_sync_error(60);
+    let big = many_repos_sync_error(60);
     let page = call(&big, "alice", "search_code", &q);
     let env = ok(&page);
     assert!(env["cursor"].is_string(), "{page}");
@@ -5321,7 +5368,7 @@ impl Visibility for UnavailableOn {
 
 /// A world of `n` repositories `fixtures/r00`.. plus `extra`, every one
 /// the fixture's `main` (one shared mirror).
-fn many_repos(n: usize, extra: &[&str], vis: Arc<dyn Visibility>) -> (tempfile::TempDir, Core) {
+fn many_repos(n: usize, extra: &[&str], vis: Arc<dyn Visibility>) -> Core {
     let b = built(Hidden::Base);
     let mut m = manifest(&b.fx, false);
     m.repos[0].refs.retain(|r| r.name == "refs/heads/main");
@@ -5335,13 +5382,7 @@ fn many_repos(n: usize, extra: &[&str], vis: Arc<dyn Visibility>) -> (tempfile::
         m.repos.push(r);
     }
     m.validate().unwrap();
-    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let idx = dir.path().join("index");
-    std::fs::create_dir_all(&idx).unwrap();
-    SpikeEngine::legacy_d2().index(&m, &idx).unwrap();
-    let snap: Arc<dyn IndexSnapshot> = Arc::new(SpikeSnapshot::open(&m, &idx, 1).unwrap());
-    let core = core_on(&snap, vis, false, None);
-    (dir, core)
+    core_on(&cached::open(&m), vis, false, None)
 }
 
 /// Carol sees every fixture but `fixtures/secret`. Her rules go to one
@@ -5409,7 +5450,7 @@ fn r147_an_informational_entry_behind_the_overflow_is_answered() {
     };
     // Positive control: with few repositories the entry is shown, and
     // error mode answers.
-    let (_d, small) = many_repos(2, &["fixtures/zz"], vis(&["fixtures/zz"]));
+    let small = many_repos(2, &["fixtures/zz"], vis(&["fixtures/zz"]));
     let page = call(&small, "carol", "search_code", &q);
     assert!(
         ok(&page)["skipped"]
@@ -5421,10 +5462,10 @@ fn r147_an_informational_entry_behind_the_overflow_is_answered() {
     );
     ok(&call(&small, "carol", "search_code", &strict(&q)));
     // LOW 2: sixty continuations alone.
-    let (_d, plain) = many_repos(60, &["fixtures/zz"], vis(&[]));
+    let plain = many_repos(60, &["fixtures/zz"], vis(&[]));
     assert_error_chain_answers(&plain, &q);
     // Sixty continuations and `zz` unavailable: the entry is hidden.
-    let (_d, big) = many_repos(60, &["fixtures/zz"], vis(&["fixtures/zz"]));
+    let big = many_repos(60, &["fixtures/zz"], vis(&["fixtures/zz"]));
     let page = call(&big, "carol", "search_code", &q);
     let env = ok(&page);
     assert!(env["cursor"].is_string(), "{page}");
@@ -5467,12 +5508,12 @@ fn r147_a_hidden_repository_changes_no_overflowing_page() {
                 unavailable: Vec::leak(u),
             }) as Arc<dyn Visibility>
         };
-        let (_d, absent) = many_repos(60, &["fixtures/zz"], vis(&[]));
+        let absent = many_repos(60, &["fixtures/zz"], vis(&[]));
         let base = transcript(&absent);
         // The error-mode chain is answered on every page.
         assert!(base[1].len() > 1 && base[1].iter().all(|p| p.get("ok").is_some()));
         for hidden in [&[][..], &["fixtures/secret"]] {
-            let (_d, with) = many_repos(60, &["fixtures/secret", "fixtures/zz"], vis(hidden));
+            let with = many_repos(60, &["fixtures/secret", "fixtures/zz"], vis(hidden));
             assert_eq!(transcript(&with), base, "{shown:?} {hidden:?}");
         }
     }
@@ -5485,7 +5526,7 @@ fn r147_a_hidden_repository_changes_no_overflowing_page() {
 #[test]
 fn r130_an_overflow_of_continuations_alone_is_answered() {
     let q = json!({"query":"type:commit","syntax":"zoekt","k":1});
-    let (_d, snap) = many_repos_world(60);
+    let snap = many_repos_world(60);
     let core = core_on(&snap, Arc::new(rules()), false, None);
     let page = call(&core, "alice", "search_code", &strict(&q));
     let env = ok(&page);
@@ -5564,7 +5605,7 @@ fn compare_and_contains_ignore_grafts_and_replace_refs() {
 fn a_budget_commit_search_page_names_what_ended_it() {
     let t = two_repos();
     t.mark("enum-slow", true);
-    for (k, response_bytes, end) in [(1, 256 << 10, "k_limit"), (200, 2048, "cap")] {
+    let check = |k: u64, response_bytes: usize, end: &str| {
         let core = t.core_of(std::time::Duration::from_secs(8), response_bytes);
         let q = json!({"query":"type:commit","syntax":"zoekt","k":k});
         let first = search_page(&core, &q, CancelToken::new());
@@ -5583,7 +5624,12 @@ fn a_budget_commit_search_page_names_what_ended_it() {
         let t = &ok(last)["truncation_reason"];
         assert_eq!(t["kind"], "budget", "{last}");
         assert!(t.get("also").is_none(), "{last}");
-    }
+    };
+    // Each waits out the slow copy: side by side.
+    std::thread::scope(|s| {
+        s.spawn(|| check(1, 256 << 10, "k_limit"));
+        s.spawn(|| check(200, 2048, "cap"));
+    });
 }
 
 /// The mirrors' diffs, each cut before its first entry: no commit's change

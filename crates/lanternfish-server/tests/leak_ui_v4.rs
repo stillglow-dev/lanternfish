@@ -148,7 +148,7 @@ fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
         let dir = crate::web::dirs::static_tempdir();
-        let all = make_corpus(&dir.path().join("mirrors"), "uiv4leak", specs());
+        let all = crate::web::cached::manifest("mirrors", |d| make_corpus(d, "uiv4leak", specs()));
         let mut full = all.clone();
         for repo in &mut full.repos {
             repo.refs.retain(|x| x.name != "refs/heads/secret-next");

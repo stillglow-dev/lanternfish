@@ -14,6 +14,8 @@
 
 #[path = "support/alt.rs"]
 mod alt;
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/corpus.rs"]
 mod corpus;
 #[path = "support/fixture_dir.rs"]
@@ -608,7 +610,7 @@ fn files(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     ]});
     std::fs::write(&tokens, t.to_string()).unwrap();
     std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o600)).unwrap();
-    (m, f.root.join("idx"), tokens)
+    (m, f.idx.clone(), tokens)
 }
 
 fn serve(dir: &Path, extra: &[&str]) -> Command {

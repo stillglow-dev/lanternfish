@@ -62,7 +62,6 @@ fn files(new: bool) -> Vec<(&'static str, Vec<u8>)> {
 }
 
 struct Fx {
-    _dir: tempfile::TempDir,
     m: Manifest,
     snap: Arc<dyn IndexSnapshot>,
 }
@@ -70,44 +69,63 @@ struct Fx {
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = web::dirs::static_tempdir();
-        let m = make_corpus_bytes(
-            &dir.path().join("mirrors"),
-            "enc",
-            vec![
-                (
-                    REPO,
-                    "main",
-                    vec![("main", files(true)), ("old", files(false))],
-                ),
-                (
-                    "h/hidden",
-                    "main",
-                    vec![(
+        let m = web::cached::manifest("enc", |d| {
+            make_corpus_bytes(
+                d,
+                "enc",
+                vec![
+                    (
+                        REPO,
                         "main",
-                        vec![("h.txt", b"HIDDENMARK \xe9 LATINMARK\n".to_vec())],
-                    )],
-                ),
-            ],
-        );
-        fixture(dir, m)
+                        vec![("main", files(true)), ("old", files(false))],
+                    ),
+                    (
+                        "h/hidden",
+                        "main",
+                        vec![(
+                            "main",
+                            vec![("h.txt", b"HIDDENMARK \xe9 LATINMARK\n".to_vec())],
+                        )],
+                    ),
+                ],
+            )
+        });
+        fixture(m)
     })
 }
 
-/// `m`, indexed with navigation data under `dir`.
-fn fixture(dir: tempfile::TempDir, m: Manifest) -> Fx {
-    let idx = dir.path().join("idx");
+/// The engine of every index here.
+fn engine() -> SpikeEngine {
+    SpikeEngine::legacy_d2().with_nav(NavBuild::in_process())
+}
+
+/// `m`, indexed with navigation data, once for the binary.
+fn fixture(m: Manifest) -> Fx {
+    let idx = web::cached::index_with(&m, "idx-nav", engine);
+    open_fixture(m, &idx)
+}
+
+/// [`fixture`] for one test alone, under `dir`.
+fn own_fixture(m: Manifest, dir: &Path) -> Fx {
+    let idx = dir.join("idx");
     std::fs::create_dir_all(&idx).unwrap();
-    SpikeEngine::legacy_d2()
-        .with_nav(NavBuild::in_process())
-        .index(&m, &idx)
-        .unwrap();
-    let snap = SpikeSnapshot::open(&m, &idx, 1)
+    engine().index(&m, &idx).unwrap();
+    open_fixture(m, &idx)
+}
+
+/// The dependency graph over a corpus of the binary.
+fn graph(f: &Fx) -> std::path::PathBuf {
+    web::cached::graph(&f.m, |p| {
+        corpus::build_graph(&f.m, p);
+    })
+}
+
+fn open_fixture(m: Manifest, idx: &Path) -> Fx {
+    let snap = SpikeSnapshot::open(&m, idx, 1)
         .unwrap()
         .with_nav(NavBuild::in_process().scheme())
         .unwrap();
     Fx {
-        _dir: dir,
         m,
         snap: Arc::new(snap),
     }
@@ -132,37 +150,37 @@ const NAV: &[u8] = b"package p\n\n\
 fn more() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = web::dirs::static_tempdir();
-        let root = dir.path().join("mirrors");
-        // The altered byte is past the first window of the file page.
-        let mut tail = "line\n".repeat(700).into_bytes();
-        tail.extend_from_slice(b"\xe9\n");
-        let mut patched = b"caf\xe9\n".to_vec();
-        patched.extend_from_slice("filler\n".repeat(400).as_bytes());
-        let pom = b"<project>\n<!-- caf\xe9 org.example:gadget -->\n</project>\n";
-        let mut m = make_corpus_bytes(
-            &root,
-            "more",
-            vec![(
-                "h/more",
-                "main",
-                vec![
-                    (
-                        "main",
-                        vec![
-                            ("nav.go", NAV.to_vec()),
-                            (PATCHED, patched),
-                            ("pom.xml", pom.to_vec()),
-                            ("tail.txt", tail.clone()),
-                        ],
-                    ),
-                    ("old", vec![("tail.txt", tail)]),
-                ],
-            )],
-        );
-        m.repos.push(moved(&root));
-        m.validate().unwrap();
-        fixture(dir, m)
+        let m = web::cached::manifest("more", |root| {
+            // The altered byte is past the first window of the file page.
+            let mut tail = "line\n".repeat(700).into_bytes();
+            tail.extend_from_slice(b"\xe9\n");
+            let mut patched = b"caf\xe9\n".to_vec();
+            patched.extend_from_slice("filler\n".repeat(400).as_bytes());
+            let pom = b"<project>\n<!-- caf\xe9 org.example:gadget -->\n</project>\n";
+            let mut m = make_corpus_bytes(
+                root,
+                "more",
+                vec![(
+                    "h/more",
+                    "main",
+                    vec![
+                        (
+                            "main",
+                            vec![
+                                ("nav.go", NAV.to_vec()),
+                                (PATCHED, patched),
+                                ("pom.xml", pom.to_vec()),
+                                ("tail.txt", tail.clone()),
+                            ],
+                        ),
+                        ("old", vec![("tail.txt", tail)]),
+                    ],
+                )],
+            );
+            m.repos.push(moved(root));
+            m
+        });
+        fixture(m)
     })
 }
 
@@ -227,13 +245,12 @@ const AUTHOR: &str = "D\u{FFFD}";
 fn held() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = web::dirs::static_tempdir();
-        let root = dir.path().join("mirrors");
-        std::fs::create_dir_all(&root).unwrap();
-        let mut m = make_corpus_bytes(&root, "held", Vec::new());
-        m.repos.push(held_repo(&root));
-        m.validate().unwrap();
-        fixture(dir, m)
+        let m = web::cached::manifest("held", |root| {
+            let mut m = make_corpus_bytes(root, "held", Vec::new());
+            m.repos.push(held_repo(root));
+            m
+        });
+        fixture(m)
     })
 }
 
@@ -493,7 +510,7 @@ fn a_nav_row_says_its_text_was_altered() {
 
 #[test]
 fn a_set_evidence_line_says_its_text_was_altered() {
-    let graph = corpus::build_graph(&fx().m, &fx()._dir.path().join("lossy.db"));
+    let graph = graph(fx());
     let db = lanternfish_server::deps::DepsDb::open(&graph).unwrap();
     let c = core_on(Toolset::new(Arm::Full, Some(db)).unwrap());
     let args = |q: &str| json!({"terms": {"a": {"query": q}}, "expr": "a"});
@@ -522,7 +539,7 @@ fn a_snippet_with_the_replacement_character_gets_the_note() {
 fn a_claim_with_the_replacement_character_gets_the_note() {
     let claim =
         |q: &str| json!({"claims": [{"kind": "contains", "repo": REPO, "subject": {"query": q}}]});
-    let graph = corpus::build_graph(&fx().m, &fx()._dir.path().join("claims.db"));
+    let graph = graph(fx());
     let db = lanternfish_server::deps::DepsDb::open(&graph).unwrap();
     let c = core_on(Toolset::new(Arm::Full, Some(db)).unwrap());
     let (v, _) = call(&c, "verify_claims", claim("caf\u{FFFD} LATINMARK"));
@@ -634,7 +651,7 @@ fn a_patch_left_out_is_not_marked() {
 
 #[test]
 fn a_set_row_of_a_file_is_marked_and_a_cut_is_not_an_alteration() {
-    let graph = corpus::build_graph(&fx().m, &fx()._dir.path().join("sets.db"));
+    let graph = graph(fx());
     let db = lanternfish_server::deps::DepsDb::open(&graph).unwrap();
     let c = core_on(Toolset::new(Arm::Full, Some(db)).unwrap());
     let args = |q: &str, within: &str| json!({"terms": {"a": {"query": q}}, "expr": "a", "within": within});
@@ -661,7 +678,7 @@ fn an_explained_query_with_the_replacement_character_gets_the_note() {
 
 #[test]
 fn a_line_of_the_dependency_text_sweep_says_it_was_altered() {
-    let graph = corpus::build_graph(&more().m, &more()._dir.path().join("union.db"));
+    let graph = graph(more());
     let db = lanternfish_server::deps::DepsDb::open(&graph).unwrap();
     let c = core_of(
         more(),
@@ -731,14 +748,14 @@ fn blame_says_an_old_path_was_altered() {
 
 /// `files` in one repository, and a server over it.
 fn server_over(files: Vec<(&'static str, Vec<u8>)>) -> (Fx, impl Fn(&Fx, Budgets) -> Core) {
-    let dir = web::dirs::static_tempdir();
+    let dir = web::fixture_dir();
     let m = make_corpus_bytes(
-        &dir.path().join("mirrors"),
+        &dir.join("mirrors"),
         "one",
         vec![("h/one", "main", vec![("main", files)])],
     );
     let open = |f: &Fx, b: Budgets| core_of(f, &["h/*"], tools_on(), b);
-    (fixture(dir, m), open)
+    (own_fixture(m, &dir), open)
 }
 
 fn leaked(s: String) -> &'static str {
@@ -1337,7 +1354,6 @@ fn a_refused_commit_page_has_the_note() {
         refused(&c, tool, &args);
     }
     // The counts of 24 repositories do not fit.
-    let dir = web::dirs::static_tempdir();
     let mut m = held().m.clone();
     let one = m.repos[0].clone();
     m.repos = (10..34)
@@ -1346,7 +1362,7 @@ fn a_refused_commit_page_has_the_note() {
             ..one.clone()
         })
         .collect();
-    let many = fixture(dir, m);
+    let many = own_fixture(m, &web::fixture_dir());
     let small = Budgets {
         response_bytes: 1400,
         ..Budgets::default()
@@ -1461,7 +1477,7 @@ const FROZEN_KEYS: &str = "complete exact_topk generation index_lag_s order perm
 /// them. The notes listed in [`frozen_calls`] were there before.
 #[test]
 fn a_frozen_set_gets_no_new_note() {
-    let graph = corpus::build_graph(&held().m, &held()._dir.path().join("frozen.db"));
+    let graph = graph(held());
     let calls = frozen_calls();
     let mut wrong = Vec::new();
     for arm in ARMS.into_iter().filter(|a| a.is_frozen()) {

@@ -6,10 +6,10 @@
 //! The A-versus-R oracle and the daemon's per-state differentials are in
 //! `leak.rs` and `lanternfish-daemon/tests/leak_synced.rs`.
 
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/corpus.rs"]
 mod corpus;
-#[path = "support/fixture_dir.rs"]
-mod fixture_dir;
 #[path = "support/repo_copies.rs"]
 mod repo_copies;
 
@@ -17,8 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
-use corpus::{Branch, RepoSpec, build_index};
-use fixture_dir::fixture_dir;
+use corpus::{Branch, RepoSpec};
 use lanternfish_server::admission::CancelToken;
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
@@ -98,9 +97,8 @@ fn specs(only: Option<&[&str]>) -> Vec<RepoSpec> {
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dir();
-        let m = make_corpus_copying(&dir.join("m"), "lr", specs(None));
-        let snap = build_index(&m, &dir.join("idx"));
+        let m = cached::manifest("mirrors", |d| make_corpus_copying(d, "lr", specs(None)));
+        let snap = cached::open(&m);
         Fx { snap }
     })
 }

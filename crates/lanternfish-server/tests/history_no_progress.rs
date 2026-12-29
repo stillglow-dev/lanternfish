@@ -10,14 +10,14 @@
 //! The deadline is `CancelToken::deadline_after_checks(0)`: the first
 //! check of the page sees it.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
-use lanternfish_core::fixtures::history::{self as hfx, Hidden, HistoryFixture};
+use lanternfish_core::fixtures::history::{Hidden, HistoryFixture};
 use lanternfish_core::git::hardened_git;
 use lanternfish_core::{Engine, HashAlgo, Manifest, RefEntry, RepoEntry};
 use lanternfish_index::SpikeEngine;
@@ -36,16 +36,13 @@ const REPO: &str = "fixtures/history";
 const COPY: &str = "fixtures/history-copy";
 
 struct World {
-    _dir: tempfile::TempDir,
     fx: HistoryFixture,
 }
 
 fn world() -> &'static World {
     static W: OnceLock<World> = OnceLock::new();
-    W.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let fx = hfx::build(&dir.path().join("repo"), HashAlgo::Sha1, Hidden::Base).unwrap();
-        World { _dir: dir, fx }
+    W.get_or_init(|| World {
+        fx: cached::history(Hidden::Base),
     })
 }
 

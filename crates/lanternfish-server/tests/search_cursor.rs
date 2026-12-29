@@ -19,8 +19,8 @@
 //! - **Evaluation arms** neither list nor accept `cursor`, and answer
 //!   without one; the web UI's calls page on every arm.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 #[path = "support/corpus.rs"]
 mod corpus;
@@ -121,17 +121,15 @@ fn specs() -> Vec<RepoSpec> {
 }
 
 struct Fx {
-    _dir: tempfile::TempDir,
     snap: Arc<dyn IndexSnapshot>,
 }
 
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m = make_corpus(&dir.path().join("mirrors"), "searchcur", specs());
-        let snap = build_index(&m, &dir.path().join("idx"));
-        Fx { _dir: dir, snap }
+        let m = cached::manifest("mirrors", |d| make_corpus(d, "searchcur", specs()));
+        let snap = cached::open(&m);
+        Fx { snap }
     })
 }
 

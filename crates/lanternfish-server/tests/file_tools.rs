@@ -12,16 +12,15 @@
 //!   index of only their visible refs, across every tool, with tokens
 //!   normalized to first-appearance order.
 
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/corpus.rs"]
 mod corpus;
-#[path = "support/fixture_dir.rs"]
-mod dirs;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use lanternfish_core::fixtures;
 use lanternfish_core::git::{GitRepo, git_cmd};
 use lanternfish_core::{Engine, Manifest};
 use lanternfish_index::SpikeEngine;
@@ -42,7 +41,6 @@ struct Built {
 }
 
 struct Fixture {
-    root: PathBuf,
     full: Built,
     bob: OnceLock<Built>,
     carol: OnceLock<Built>,
@@ -50,21 +48,13 @@ struct Fixture {
 
 impl Fixture {
     fn bob(&self) -> &Built {
-        self.bob.get_or_init(|| {
-            build(
-                &restrict(&self.full.manifest, bob_sees),
-                &self.root.join("bob"),
-            )
-        })
+        self.bob
+            .get_or_init(|| build(&restrict(&self.full.manifest, bob_sees)))
     }
 
     fn carol(&self) -> &Built {
-        self.carol.get_or_init(|| {
-            build(
-                &restrict(&self.full.manifest, carol_sees),
-                &self.root.join("carol"),
-            )
-        })
+        self.carol
+            .get_or_init(|| build(&restrict(&self.full.manifest, carol_sees)))
     }
 }
 
@@ -97,10 +87,8 @@ fn restrict(m: &Manifest, keep: fn(&str, &str) -> bool) -> Manifest {
     r
 }
 
-fn build(m: &Manifest, dir: &Path) -> Built {
-    let idx = dir.join("idx");
-    std::fs::create_dir_all(&idx).unwrap();
-    SpikeEngine::legacy_d2().index(m, &idx).unwrap();
+fn build(m: &Manifest) -> Built {
+    let idx = cached::index(m);
     Built {
         manifest: m.clone(),
         snap: Arc::new(SpikeSnapshot::open(m, &idx, 1).unwrap()),
@@ -109,15 +97,10 @@ fn build(m: &Manifest, dir: &Path) -> Built {
 
 fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
-    F.get_or_init(|| {
-        let root = dirs::fixture_dir();
-        let m = fixtures::build(&root.join("fixtures")).unwrap();
-        Fixture {
-            full: build(&m, &root.join("full")),
-            bob: OnceLock::new(),
-            carol: OnceLock::new(),
-            root,
-        }
+    F.get_or_init(|| Fixture {
+        full: build(&cached::fixtures()),
+        bob: OnceLock::new(),
+        carol: OnceLock::new(),
     })
 }
 

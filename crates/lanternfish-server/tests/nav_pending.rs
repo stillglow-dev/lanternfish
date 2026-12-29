@@ -15,8 +15,8 @@
 //! store); every entry in it is visible to the target, as the daemon
 //! guarantees.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 #[path = "support/corpus.rs"]
 mod corpus;
@@ -25,7 +25,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use corpus::{RepoSpec, make_corpus};
-use lanternfish_core::Engine;
 use lanternfish_index::SpikeEngine;
 use lanternfish_index::nav::NavBuild;
 use lanternfish_server::admission::CancelToken;
@@ -116,30 +115,22 @@ fn pending() -> PendingView {
 }
 
 struct Fx {
-    _dir: tempfile::TempDir,
     snap: Arc<dyn IndexSnapshot>,
 }
 
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m = make_corpus(&dir.path().join("mirrors"), "navpend", specs());
+        let m = cached::manifest("mirrors", |d| make_corpus(d, "navpend", specs()));
         let nb = NavBuild::in_process();
         let scheme = nb.scheme();
-        let idx = dir.path().join("idx");
-        std::fs::create_dir_all(&idx).unwrap();
-        SpikeEngine::legacy_d2()
-            .with_nav(nb)
-            .index(&m, &idx)
-            .unwrap();
+        let idx = cached::index_with(&m, "idx-nav", || SpikeEngine::legacy_d2().with_nav(nb));
         let snap = SpikeSnapshot::open(&m, &idx, 1)
             .unwrap()
             .with_nav(scheme)
             .unwrap();
         assert!(snap.nav_available());
         Fx {
-            _dir: dir,
             snap: Arc::new(snap),
         }
     })

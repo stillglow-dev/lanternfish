@@ -19,8 +19,8 @@
 //!   `search_ranked1` ranks without `category` and refuses to start with
 //!   ranking disabled; the budget hint; `explain_query`'s `rank`.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 #[path = "support/corpus.rs"]
 mod corpus;
@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use corpus::{build_graph, build_index, make_corpus};
+use corpus::{build_graph, make_corpus};
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::ManualClock;
 use lanternfish_server::core::{Core, CoreConfig};
@@ -47,7 +47,6 @@ use roaring::RoaringBitmap;
 use serde_json::{Value, json};
 
 struct Fx {
-    _dir: tempfile::TempDir,
     snap: Arc<dyn IndexSnapshot>,
     /// A dependency graph for the deps arms.
     graph: std::path::PathBuf,
@@ -56,48 +55,47 @@ struct Fx {
 fn fx() -> &'static Fx {
     static FX: std::sync::OnceLock<Fx> = std::sync::OnceLock::new();
     FX.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
         let f = |p: &'static str, c: &str| (p, c.to_string());
-        let m = make_corpus(
-            dir.path(),
-            "rank",
-            vec![
-                (
-                    "r/a",
-                    "main",
-                    vec![
-                        ("dev", vec![f("src/handler.go", "func handler() {}\n")]),
-                        (
-                            "main",
-                            vec![
-                                f("src/handler.go", "func handler() {}\nhandler()\n"),
-                                f("vendor/v/handler.go", "func handler() {}\n"),
-                                f("tests/handler_test.go", "handler()\n"),
-                                f("README.md", "the handler\n"),
-                            ],
-                        ),
-                    ],
-                ),
-                (
-                    "r/b",
-                    "main",
-                    vec![(
+        let m = cached::manifest("mirrors", |d| {
+            make_corpus(
+                d,
+                "rank",
+                vec![
+                    (
+                        "r/a",
                         "main",
                         vec![
-                            f("b.go", "handler := 1\n"),
-                            f("docs/handler.md", "handler\n"),
+                            ("dev", vec![f("src/handler.go", "func handler() {}\n")]),
+                            (
+                                "main",
+                                vec![
+                                    f("src/handler.go", "func handler() {}\nhandler()\n"),
+                                    f("vendor/v/handler.go", "func handler() {}\n"),
+                                    f("tests/handler_test.go", "handler()\n"),
+                                    f("README.md", "the handler\n"),
+                                ],
+                            ),
                         ],
-                    )],
-                ),
-            ],
-        );
-        let snap = build_index(&m, &dir.path().join("idx"));
-        let graph = build_graph(&m, &dir.path().join("deps.db"));
-        Fx {
-            _dir: dir,
-            snap,
-            graph,
-        }
+                    ),
+                    (
+                        "r/b",
+                        "main",
+                        vec![(
+                            "main",
+                            vec![
+                                f("b.go", "handler := 1\n"),
+                                f("docs/handler.md", "handler\n"),
+                            ],
+                        )],
+                    ),
+                ],
+            )
+        });
+        let snap = cached::open(&m);
+        let graph = cached::graph(&m, |p| {
+            build_graph(&m, p);
+        });
+        Fx { snap, graph }
     })
 }
 

@@ -14,6 +14,8 @@
 
 #[path = "support/alt.rs"]
 mod alt;
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/fixture_dir.rs"]
 mod dirs;
 use dirs::fixture_dir;
@@ -74,10 +76,7 @@ fn serve(core: Core, info: Option<IdentityInfo>) -> String {
 }
 
 fn info() -> IdentityInfo {
-    let m = fixture()
-        .root
-        .join("fixtures")
-        .join("fixtures.manifest.json");
+    let m = cached::fixtures_file();
     let mut build = Map::new();
     build.insert("binary_sha256".into(), json!("test"));
     IdentityInfo {
@@ -449,7 +448,7 @@ fn binary_reports_the_manifest_file_bytes() {
         ])
         .arg(&m)
         .arg("--index")
-        .arg(f.root.join("idx"))
+        .arg(&f.idx)
         .arg("--tokens")
         .arg(&tokens);
         if restricted {

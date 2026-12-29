@@ -10,14 +10,13 @@ mod web;
 
 use std::sync::{Arc, OnceLock};
 
-use lanternfish_core::{Engine, HashAlgo, Manifest, RefEntry, RepoEntry};
-use lanternfish_index::SpikeEngine;
+use lanternfish_core::{HashAlgo, Manifest, RefEntry, RepoEntry};
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
 use lanternfish_server::page::PAGE_BYTES;
 use lanternfish_server::principal::Principal;
-use lanternfish_server::snapshot::{self, IndexSnapshot, SpikeSnapshot, StaticSource};
+use lanternfish_server::snapshot::{self, IndexSnapshot, StaticSource};
 use lanternfish_server::tools::{self, AnswerForm, ToolOutput};
 use lanternfish_server::toolset::{Arm, Toolset};
 use lanternfish_server::visibility::{RefSetVisibility, Visibility, VisibleView};
@@ -256,42 +255,46 @@ fn lean() -> Toolset {
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let g = Repo::new();
-        let base_tree = g.file("a.txt", "Needle base\n");
-        let base = g.commit(&base_tree, &[], PLAIN, "base\n", 1);
-        let mut files = vec![("a.txt".to_owned(), g.blob("Needle base\n"))];
-        for i in 0..NEEDLES {
-            let body = format!("Needle {i} {}\nsecond {i}\n", pad('n', 120));
-            files.push((format!("src-{i:04}-{}.txt", pad('p', 40)), g.blob(&body)));
-        }
-        let copy = g.blob(COPY);
-        files.extend((0..COPIES).map(|i| (copy_name(i), copy.clone())));
-        let long: String = (1..=LONG_LINES)
-            .map(|i| format!("line {i} {}\n", pad('l', 200)))
-            .collect();
-        files.push(("long.txt".to_owned(), g.blob(&long)));
-        for name in ["wide-a.txt", "wide-b.txt"] {
-            let wide: String = (0..WIDE_LINES)
-                .map(|i| format!("Widerow {name} {i} {}\n", pad('w', 200)))
+        let (d, ids) = web::cached::with_ids("repo", |d| {
+            let g = Repo::new_at(d.join("r.git"));
+            let base_tree = g.file("a.txt", "Needle base\n");
+            let base = g.commit(&base_tree, &[], PLAIN, "base\n", 1);
+            let mut files = vec![("a.txt".to_owned(), g.blob("Needle base\n"))];
+            let bodies: Vec<String> = (0..NEEDLES)
+                .map(|i| format!("Needle {i} {}\nsecond {i}\n", pad('n', 120)))
                 .collect();
-            files.push((name.to_owned(), g.blob(&wide)));
-        }
-        let tip = g.commit(
-            &g.tree(&files),
-            std::slice::from_ref(&base),
-            PLAIN,
-            "t\n",
-            2,
-        );
-        let index = |name: &str, owners: &[&str], hidden_refs: usize| -> Arc<dyn IndexSnapshot> {
+            for (i, id) in g.blobs(&bodies).into_iter().enumerate() {
+                files.push((format!("src-{i:04}-{}.txt", pad('p', 40)), id));
+            }
+            let copy = g.blob(COPY);
+            files.extend((0..COPIES).map(|i| (copy_name(i), copy.clone())));
+            let long: String = (1..=LONG_LINES)
+                .map(|i| format!("line {i} {}\n", pad('l', 200)))
+                .collect();
+            files.push(("long.txt".to_owned(), g.blob(&long)));
+            for name in ["wide-a.txt", "wide-b.txt"] {
+                let wide: String = (0..WIDE_LINES)
+                    .map(|i| format!("Widerow {name} {i} {}\n", pad('w', 200)))
+                    .collect();
+                files.push((name.to_owned(), g.blob(&wide)));
+            }
+            let tip = g.commit(
+                &g.tree(&files),
+                std::slice::from_ref(&base),
+                PLAIN,
+                "t\n",
+                2,
+            );
+            vec![base, tip]
+        });
+        let [base, tip] = <[String; 2]>::try_from(ids).unwrap();
+        let g = Repo::open(d.join("r.git"));
+        let index = |owners: &[&str], hidden_refs: usize| -> Arc<dyn IndexSnapshot> {
             let m = manifest(&g, &base, &tip, owners, hidden_refs);
-            let idx = g.dir.path().join(name);
-            std::fs::create_dir_all(&idx).unwrap();
-            SpikeEngine::legacy_d2().index(&m, &idx).unwrap();
-            Arc::new(SpikeSnapshot::open(&m, &idx, 1).unwrap())
+            web::cached::open(&m)
         };
-        let snap = index("index", &["fixtures", "hidden"], HIDDEN_REFS);
-        let fewer = index("index-fewer", &["fixtures"], 0);
+        let snap = index(&["fixtures", "hidden"], HIDDEN_REFS);
+        let fewer = index(&["fixtures"], 0);
         let roomy = Budgets {
             response_bytes: 64 << 20,
             ..Default::default()
@@ -1291,17 +1294,16 @@ impl Hx {
 fn hx() -> &'static Hx {
     static H: OnceLock<Hx> = OnceLock::new();
     H.get_or_init(|| {
-        let g = Repo::new();
-        let tree = g.file("a.txt", "x\n");
-        let mut tip: Option<String> = None;
-        for i in 0..COMMITS {
-            let subject = format!("change {i:04} {}\n", pad('s', 150));
-            let parents: Vec<String> = tip.iter().cloned().collect();
-            tip = Some(g.commit(&tree, &parents, PLAIN, &subject, i));
-        }
+        let (d, mut tip) = web::cached::with_ids("commits", |d| {
+            let g = Repo::new_at(d.join("r.git"));
+            let tree = g.file("a.txt", "x\n");
+            let subject = |i: usize| format!("change {i:04} {}\n", pad('s', 150));
+            let all: Vec<_> = (0..COMMITS).map(|i| (subject(i), i)).collect();
+            vec![g.commits(&tree, PLAIN, &all)]
+        });
         Hx {
-            tip: tip.unwrap(),
-            repo: g,
+            tip: tip.remove(0),
+            repo: Repo::open(d.join("r.git")),
         }
     })
 }

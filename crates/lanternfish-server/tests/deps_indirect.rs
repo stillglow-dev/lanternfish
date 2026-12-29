@@ -13,6 +13,8 @@
 //! compare a restricted caller on the full graph with the same calls on a
 //! graph built from what that caller sees.
 
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/fixture_dir.rs"]
 mod fixture_dir;
 
@@ -22,15 +24,14 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use fixture_dir::fixture_dir;
-use lanternfish_core::{Engine, HashAlgo, Manifest, RefEntry, RepoEntry};
+use lanternfish_core::{HashAlgo, Manifest, RefEntry, RepoEntry};
 use lanternfish_deps::{EcosystemParser, ExtractCache, Limits};
-use lanternfish_index::SpikeEngine;
 use lanternfish_server::admission::CancelToken;
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
 use lanternfish_server::deps::DepsDb;
 use lanternfish_server::principal::Principal;
-use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
+use lanternfish_server::snapshot::{IndexSnapshot, StaticSource};
 use lanternfish_server::tools;
 use lanternfish_server::toolset::{Arm, Toolset};
 use lanternfish_server::visibility::{AllVisible, RefSetVisibility, Visibility};
@@ -1061,10 +1062,8 @@ fn restrict(m: &Manifest, keep: fn(&str, &str) -> bool) -> Manifest {
     r
 }
 
-fn build_index(m: &Manifest, dir: &Path) -> Arc<dyn IndexSnapshot> {
-    std::fs::create_dir_all(dir).unwrap();
-    SpikeEngine::legacy_d2().index(m, dir).unwrap();
-    Arc::new(SpikeSnapshot::open(m, dir, 1).unwrap())
+fn build_index(m: &Manifest) -> Arc<dyn IndexSnapshot> {
+    cached::open(m)
 }
 
 fn build_graph(m: &Manifest, path: &Path) -> PathBuf {
@@ -1096,10 +1095,12 @@ struct Fixture {
     full: Side,
 }
 
-fn side(m: &Manifest, dir: &Path, name: &str) -> Side {
+fn side(m: &Manifest) -> Side {
     Side {
-        snap: build_index(m, &dir.join(format!("idx-{name}"))),
-        graph: build_graph(m, &dir.join(format!("{name}.db"))),
+        snap: build_index(m),
+        graph: cached::graph(m, |p| {
+            build_graph(m, p);
+        }),
     }
 }
 
@@ -1107,9 +1108,9 @@ fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
         let dir = fixture_dir();
-        let m = make_corpus(&dir.join("mirrors"));
+        let m = cached::manifest("mirrors", make_corpus);
         Fixture {
-            full: side(&m, &dir, "full"),
+            full: side(&m),
             m,
             dir,
         }
@@ -1453,7 +1454,7 @@ fn a_graph_without_build_facts_fails_closed() {
         let vis =
             RefSetVisibility::from_rules([("u", &[rule.as_str()][..])], ManualClock::fixed().now())
                 .unwrap();
-        std::fs::copy(&f.full.graph, &old).unwrap();
+        cached::copy(&f.full.graph, &old);
         let core = core_on(&f.full, &old, Arc::new(vis), Arm::Deps);
         without();
         for (tool, args) in asking(repo, c) {
@@ -1482,7 +1483,7 @@ fn a_graph_of_other_rules_is_not_served() {
         ),
         ("DELETE FROM meta", "without a version of the rules"),
     ] {
-        std::fs::copy(&f.full.graph, &copy).unwrap();
+        cached::copy(&f.full.graph, &copy);
         let conn = rusqlite::Connection::open(&copy).unwrap();
         conn.execute_batch(&format!("{edit} WHERE key = 'bf_resolver_version'"))
             .unwrap();
@@ -1508,7 +1509,7 @@ fn a_gradle_declaration_only_one_reader_has_is_disclosed() {
         ("rows-only.db", "UPDATE bf_fact SET notes = '[]'"),
     ] {
         let one = f.dir.join(file);
-        std::fs::copy(&f.full.graph, &one).unwrap();
+        cached::copy(&f.full.graph, &one);
         let conn = rusqlite::Connection::open(&one).unwrap();
         let sql = format!(
             "{edit} WHERE name = 'org.ex:tool' AND snapshot_id =
@@ -1663,7 +1664,7 @@ fn normalize(answers: &[Value]) -> Vec<String> {
 #[test]
 fn hidden_repositories_and_refs_read_as_absent() {
     let f = fixture();
-    let r_side = side(&restrict(&f.m, bob_sees), &f.dir, "bob");
+    let r_side = side(&restrict(&f.m, bob_sees));
     let a = restricted("bob", BOB, Arm::Deps);
     let r = core_on(
         &r_side,

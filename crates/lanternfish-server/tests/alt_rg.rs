@@ -16,6 +16,8 @@
 
 #[path = "support/alt.rs"]
 mod alt;
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/fixture_dir.rs"]
 mod dirs;
 use dirs::fixture_dir;

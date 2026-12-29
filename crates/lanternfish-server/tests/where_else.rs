@@ -12,8 +12,8 @@
 //!   principal's visible refs (the restricted oracle).
 //! - Budgets and argument errors.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 #[path = "support/corpus.rs"]
 mod corpus;
@@ -24,7 +24,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use lanternfish_core::fixtures;
 use lanternfish_core::{Engine, EntryMode, GitRepo, Manifest, SkipRules};
 use lanternfish_index::SpikeEngine;
 use lanternfish_server::admission::{Budgets, CancelToken};
@@ -73,7 +72,6 @@ struct Entry {
 }
 
 struct Fixture {
-    _dir: tempfile::TempDir,
     full: Arc<dyn IndexSnapshot>,
     bob: Arc<dyn IndexSnapshot>,
     entries: Vec<Entry>,
@@ -95,17 +93,14 @@ fn restrict(m: &Manifest, keep: fn(&str, &str) -> bool) -> Manifest {
     r
 }
 
-fn build(m: &Manifest, dir: &Path) -> Arc<dyn IndexSnapshot> {
-    std::fs::create_dir_all(dir).unwrap();
-    SpikeEngine::legacy_d2().index(m, dir).unwrap();
-    Arc::new(SpikeSnapshot::open(m, dir, 1).unwrap())
+fn build(m: &Manifest) -> Arc<dyn IndexSnapshot> {
+    cached::open(m)
 }
 
 fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m = fixtures::build(&dir.path().join("fixtures")).unwrap();
+        let m = cached::fixtures();
         let mut entries = Vec::new();
         let mut non_utf8 = Vec::new();
         let mut subtrees = BTreeSet::new();
@@ -153,12 +148,11 @@ fn fixture() -> &'static Fixture {
             }
         }
         Fixture {
-            full: build(&m, &dir.path().join("full")),
-            bob: build(&restrict(&m, bob_sees), &dir.path().join("bob")),
+            full: build(&m),
+            bob: build(&restrict(&m, bob_sees)),
             entries,
             non_utf8,
             subtrees,
-            _dir: dir,
         }
     })
 }
@@ -1013,7 +1007,7 @@ fn a_near_copy_in_a_non_utf8_path_file_is_never_a_silent_miss() {
     // dev: one fingerprint only, under the threshold.
     let one = format!("{}\n", lines[0]);
     add_raw_file(&mut m, "h/acme/w", "dev", b"one-\xfe.txt", one.as_bytes());
-    let snap = build(&m, &dir.path().join("idx"));
+    let snap = corpus::build_index(&m, &dir.path().join("idx"));
     let c = all_visible(&snap, Budgets::default());
     let v = call(
         &c,

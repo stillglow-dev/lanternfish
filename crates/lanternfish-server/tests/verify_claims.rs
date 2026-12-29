@@ -30,8 +30,8 @@
 mod corpus;
 use corpus::git;
 
-#[path = "support/fixture_dir.rs"]
-mod dirs;
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/golden.rs"]
 mod golden;
 
@@ -371,15 +371,16 @@ struct Fixture {
 fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = dirs::fixture_dir();
-        let m = make_corpus(&dir.join("mirrors"));
-        let side = |m: &Manifest, name: &str| Side {
-            snap: build_index(m, &dir.join(format!("idx-{name}"))),
-            graph: build_graph(m, &dir.join(format!("{name}.db"))),
+        let m = cached::manifest("mirrors", make_corpus);
+        let side = |m: &Manifest| Side {
+            snap: cached::open(m),
+            graph: cached::graph(m, |p| {
+                build_graph(m, p);
+            }),
         };
         Fixture {
-            full: side(&m, "full"),
-            bob: side(&restrict(&m, bob_sees), "bob"),
+            full: side(&m),
+            bob: side(&restrict(&m, bob_sees)),
         }
     })
 }

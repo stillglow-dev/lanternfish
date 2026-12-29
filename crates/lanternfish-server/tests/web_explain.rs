@@ -15,6 +15,7 @@
 
 #[path = "support/alt.rs"]
 mod alt;
+use web::cached;
 use web::fixture_dir;
 #[path = "support/corpus.rs"]
 mod corpus;

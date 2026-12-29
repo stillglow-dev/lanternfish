@@ -142,7 +142,6 @@ struct Pair {
 }
 
 struct Corpus {
-    _dir: tempfile::TempDir,
     manifest: Manifest,
     snap: Arc<dyn IndexSnapshot>,
     pairs: Vec<Pair>,
@@ -294,23 +293,25 @@ fn open_snapshot(m: &Manifest, dir: &Path) -> Arc<dyn IndexSnapshot> {
 fn corpus() -> &'static Corpus {
     static C: OnceLock<Corpus> = OnceLock::new();
     C.get_or_init(|| {
-        let dir = crate::web::dirs::static_tempdir();
-        let mut m = fixtures::build(&dir.path().join("fixtures")).unwrap();
-        add_shadow(
-            &mut m,
-            "fixtures/alpha",
-            "refs/tags/feature-x",
-            "refs/heads/release-1.0",
-        );
-        add_shadow(
-            &mut m,
-            "fixtures/alpha",
-            "refs/heads/v0.9",
-            "refs/heads/main",
-        );
-        add_edge_mix(&mut m);
-        m.validate().unwrap();
-        let snap = open_snapshot(&m, &dir.path().join("full"));
+        let m = crate::web::cached::manifest("mirrors", |d| {
+            let mut m = fixtures::build(d).unwrap();
+            add_shadow(
+                &mut m,
+                "fixtures/alpha",
+                "refs/tags/feature-x",
+                "refs/heads/release-1.0",
+            );
+            add_shadow(
+                &mut m,
+                "fixtures/alpha",
+                "refs/heads/v0.9",
+                "refs/heads/main",
+            );
+            add_edge_mix(&mut m);
+            m
+        });
+        let idx = crate::web::cached::index(&m);
+        let snap: Arc<dyn IndexSnapshot> = Arc::new(SpikeSnapshot::open(&m, &idx, 1).unwrap());
         // The two edge refs' stored counts are known and differ, so a
         // count read from the wrong ref (or summed per repo) shows.
         let edge = snap.repo_by_id("fixtures/edge").unwrap();
@@ -385,21 +386,24 @@ fn corpus() -> &'static Corpus {
         let mut files = file_battery(&m, &pairs, &paths);
         files.extend(where_battery(&pairs, &paths, &lines, &blobs, &snips));
         let searches = search_battery(&pairs, &lines);
-        let ancestor = pairs
+        // One git process for every two refs: asked once for the binary.
+        let (_, ancestor) = crate::web::cached::with_ids("ancestor", |_| {
+            let row = |a: &Pair| {
+                let of = |b: &Pair| {
+                    let mirror = &m.repo(&b.repo).unwrap().mirror_path;
+                    is_ancestor(mirror, &a.commit, &b.commit)
+                };
+                let row = pairs.iter().map(|b| if of(b) { '1' } else { '0' });
+                row.collect()
+            };
+            pairs.iter().map(row).collect()
+        });
+        let ancestor = ancestor
             .iter()
-            .map(|a| {
-                pairs
-                    .iter()
-                    .map(|b| {
-                        let mirror = &m.repo(&b.repo).unwrap().mirror_path;
-                        is_ancestor(mirror, &a.commit, &b.commit)
-                    })
-                    .collect()
-            })
+            .map(|row| row.chars().map(|c| c == '1').collect())
             .collect();
         Corpus {
             ancestor,
-            _dir: dir,
             manifest: m,
             snap,
             pairs,

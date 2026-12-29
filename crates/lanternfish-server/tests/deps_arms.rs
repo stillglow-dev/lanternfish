@@ -39,8 +39,8 @@
 mod corpus;
 use corpus::git;
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 #[path = "support/golden.rs"]
 mod golden;
@@ -466,8 +466,17 @@ struct Side {
     graph: PathBuf,
 }
 
+/// The index and the graph over `m`, built once for this binary.
+fn cached_side(m: &Manifest) -> Side {
+    Side {
+        snap: cached::open(m),
+        graph: cached::graph(m, |p| {
+            build_graph(m, p);
+        }),
+    }
+}
+
 struct Fixture {
-    _dir: tempfile::TempDir,
     full: Side,
     bob: Side,
     carol: Side,
@@ -476,23 +485,15 @@ struct Fixture {
 fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m = make_corpus(&dir.path().join("mirrors"));
-        let side = |m: &Manifest, name: &str| Side {
-            snap: build_index(m, &dir.path().join(format!("idx-{name}"))),
-            graph: build_graph(m, &dir.path().join(format!("{name}.db"))),
-        };
+        let m = cached::manifest("mirrors", make_corpus);
         Fixture {
-            full: side(&m, "full"),
-            bob: side(
-                &own_mirrors(&restrict(&m, bob_sees), &dir.path().join("mirrors-bob")),
-                "bob",
-            ),
-            carol: side(
-                &own_mirrors(&restrict(&m, carol_sees), &dir.path().join("mirrors-carol")),
-                "carol",
-            ),
-            _dir: dir,
+            full: cached_side(&m),
+            bob: cached_side(&cached::manifest("mirrors-bob", |d| {
+                own_mirrors(&restrict(&m, bob_sees), d)
+            })),
+            carol: cached_side(&cached::manifest("mirrors-carol", |d| {
+                own_mirrors(&restrict(&m, carol_sees), d)
+            })),
         }
     })
 }
@@ -832,7 +833,6 @@ fn erin_sees(repo: &str, rf: &str) -> bool {
 const ERIN_TAINT: &[&str] = &["h/up", "v0.1.0", "1.0.0", "v9.0.0", "unpinned-tag"];
 
 struct ForkFixture {
-    _dir: tempfile::TempDir,
     full: Side,
     erin: Side,
 }
@@ -840,19 +840,14 @@ struct ForkFixture {
 fn fork_fixture() -> &'static ForkFixture {
     static F: OnceLock<ForkFixture> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m = make_corpus_of(&dir.path().join("mirrors"), FORK_CORPUS, FORK_POINTS);
-        let side = |m: &Manifest, name: &str| Side {
-            snap: build_index(m, &dir.path().join(format!("idx-{name}"))),
-            graph: build_graph(m, &dir.path().join(format!("{name}.db"))),
-        };
+        let m = cached::manifest("mirrors-fork", |d| {
+            make_corpus_of(d, FORK_CORPUS, FORK_POINTS)
+        });
         ForkFixture {
-            full: side(&m, "full"),
-            erin: side(
-                &own_mirrors(&restrict(&m, erin_sees), &dir.path().join("mirrors-erin")),
-                "erin",
-            ),
-            _dir: dir,
+            full: cached_side(&m),
+            erin: cached_side(&cached::manifest("mirrors-erin", |d| {
+                own_mirrors(&restrict(&m, erin_sees), d)
+            })),
         }
     })
 }

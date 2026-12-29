@@ -5,6 +5,8 @@
 
 #![allow(dead_code)]
 
+#[path = "cached.rs"]
+pub(super) mod cached;
 #[path = "fixture_dir.rs"]
 pub(super) mod dirs;
 pub(super) use dirs::fixture_dir;
@@ -15,9 +17,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use lanternfish_core::fixtures;
-use lanternfish_core::{Engine, Manifest};
-use lanternfish_index::SpikeEngine;
+use lanternfish_core::Manifest;
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
 use lanternfish_server::http::{HttpConfig, router};
@@ -41,10 +41,8 @@ pub fn fixture() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
         let root = fixture_dir();
-        let m = fixtures::build(&root.join("fixtures")).unwrap();
-        let idx = root.join("idx");
-        std::fs::create_dir_all(&idx).unwrap();
-        SpikeEngine::legacy_d2().index(&m, &idx).unwrap();
+        let m = cached::fixtures();
+        let idx = cached::index(&m);
         let snap: Arc<dyn IndexSnapshot> = Arc::new(SpikeSnapshot::open(&m, &idx, 1).unwrap());
         Fx {
             root,

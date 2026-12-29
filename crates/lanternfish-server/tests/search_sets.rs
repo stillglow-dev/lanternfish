@@ -22,6 +22,8 @@
 //! - **T0** (`--ignored`, needs `LF_T0_MANIFEST`, `LF_T0_INDEX`,
 //!   `LF_T0_RG`): the rg oracle over the existing T0 index.
 
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/fixture_dir.rs"]
 mod fixture_dirs;
 
@@ -36,9 +38,7 @@ use std::sync::{Arc, OnceLock};
 
 use corpus::{RepoSpec, build_graph, build_index, make_corpus, restrict};
 use golden::check_golden;
-use lanternfish_core::fixtures;
 use lanternfish_core::{Engine, Hit, Manifest, Query, QueryClass, SearchOpts};
-use lanternfish_index::SpikeEngine;
 use lanternfish_oracle::RgOracle;
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
@@ -159,9 +159,7 @@ fn fx_bob_sees(repo: &str, rf: &str) -> bool {
 }
 
 fn fx_build(m: &Manifest, dir: &Path) -> FxBuilt {
-    let idx = dir.join("idx");
-    std::fs::create_dir_all(&idx).unwrap();
-    SpikeEngine::legacy_d2().index(m, &idx).unwrap();
+    let idx = cached::index(m);
     let snap = SpikeSnapshot::open(m, &idx, 1).unwrap();
     let rg_dir = dir.join("rg");
     std::fs::create_dir_all(&rg_dir).unwrap();
@@ -178,7 +176,7 @@ fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
         let dir = fixture_dirs::static_tempdir();
-        let m = fixtures::build(&dir.path().join("fixtures")).unwrap();
+        let m = cached::fixtures();
         Fx {
             full: fx_build(&m, &dir.path().join("full")),
             bob: fx_build(&restrict(&m, fx_bob_sees), &dir.path().join("bob")),
@@ -735,7 +733,6 @@ struct Side {
 }
 
 struct Sc {
-    _dir: tempfile::TempDir,
     full: Side,
     bob: Side,
 }
@@ -743,16 +740,16 @@ struct Sc {
 fn sc() -> &'static Sc {
     static F: OnceLock<Sc> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m = make_corpus(&dir.path().join("mirrors"), "setsfix", specs());
-        let side = |m: &Manifest, name: &str| Side {
-            snap: build_index(m, &dir.path().join(format!("idx-{name}"))),
-            graph: build_graph(m, &dir.path().join(format!("{name}.db"))),
+        let m = cached::manifest("mirrors", |d| make_corpus(d, "setsfix", specs()));
+        let side = |m: &Manifest| Side {
+            snap: cached::open(m),
+            graph: cached::graph(m, |p| {
+                build_graph(m, p);
+            }),
         };
         Sc {
-            full: side(&m, "full"),
-            bob: side(&restrict(&m, bob_sees), "bob"),
-            _dir: dir,
+            full: side(&m),
+            bob: side(&restrict(&m, bob_sees)),
         }
     })
 }

@@ -21,8 +21,8 @@
 //! - **Evaluation arms** and the web UI's calls neither list nor accept
 //!   nor return a cursor, and answer as before.
 
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 #[path = "support/corpus.rs"]
 mod corpus;
@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use corpus::{RepoSpec, build_index, make_corpus};
+use corpus::{RepoSpec, make_corpus};
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
@@ -116,17 +116,15 @@ fn specs() -> Vec<RepoSpec> {
 }
 
 struct Fx {
-    _dir: tempfile::TempDir,
     snap: Arc<dyn IndexSnapshot>,
 }
 
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let dir = fixture_dirs::static_tempdir();
-        let m = make_corpus(&dir.path().join("mirrors"), "treecur", specs());
-        let snap = build_index(&m, &dir.path().join("idx"));
-        Fx { _dir: dir, snap }
+        let m = cached::manifest("mirrors", |d| make_corpus(d, "treecur", specs()));
+        let snap = cached::open(&m);
+        Fx { snap }
     })
 }
 

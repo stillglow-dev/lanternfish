@@ -13,6 +13,8 @@
 //! - Leases over a swappable source: a private-only publish leaves bob's
 //!   token unchanged and moves his pin; a revocation applies inside a lease.
 
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/fixture_dir.rs"]
 mod fixture_dirs;
 
@@ -103,7 +105,7 @@ fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
         let dir = fixture_dirs::static_tempdir();
-        let m = fixtures::build(&dir.path().join("fixtures")).unwrap();
+        let m = cached::fixtures();
         assert!(m.repo("fixtures/alpha-fork").is_some());
         assert!(
             m.repo("fixtures/alpha")

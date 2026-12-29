@@ -14,6 +14,8 @@
 //!   no generation; `snapshot` replaced by `true`; the principal hash is
 //!   the keyed BLAKE3 and differs under another key; `log_full` once.
 
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/corpus.rs"]
 mod corpus;
 #[path = "support/fixture_dir.rs"]
@@ -32,8 +34,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use lanternfish_core::fixtures;
-use lanternfish_core::{BlobKey, Engine, Manifest, Query, QueryClass};
-use lanternfish_index::SpikeEngine;
+use lanternfish_core::{BlobKey, Manifest, Query, QueryClass};
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
@@ -67,10 +68,8 @@ fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
         let dir = fixture_dirs::static_tempdir();
-        let m = fixtures::build(&dir.path().join("fixtures")).unwrap();
-        let idx = dir.path().join("idx");
-        std::fs::create_dir_all(&idx).unwrap();
-        SpikeEngine::legacy_d2().index(&m, &idx).unwrap();
+        let m = cached::fixtures();
+        let idx = cached::index(&m);
         let snap: Arc<dyn IndexSnapshot> = Arc::new(SpikeSnapshot::open(&m, &idx, 1).unwrap());
         let mp = dir.path().join("manifest.json");
         m.save(&mp).unwrap();

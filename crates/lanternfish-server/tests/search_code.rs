@@ -16,12 +16,13 @@
 //!   scopes, D8 strings, budgets and the response cap.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/fixture_dir.rs"]
 mod dirs;
 #[path = "support/non_utf8.rs"]
 mod non_utf8;
 
-use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -44,12 +45,10 @@ use serde_json::{Value, json};
 struct Built {
     manifest: Manifest,
     snap: Arc<dyn IndexSnapshot>,
-    rg_dir: PathBuf,
     rg: OnceLock<RgOracle>,
 }
 
 struct Fixture {
-    root: PathBuf,
     full: Built,
     bob: OnceLock<Built>,
     carol: OnceLock<Built>,
@@ -86,58 +85,42 @@ fn restrict(m: &Manifest, keep: fn(&str, &str) -> bool) -> Manifest {
 impl Built {
     fn rg(&self) -> &RgOracle {
         self.rg.get_or_init(|| {
-            std::fs::create_dir_all(&self.rg_dir).unwrap();
+            let dir = dirs::fixture_dir();
             let mut rg = RgOracle::legacy_d2();
-            rg.index(&self.manifest, &self.rg_dir).unwrap();
+            rg.index(&self.manifest, &dir).unwrap();
             rg
         })
     }
 }
 
-fn build(manifest: Manifest, dir: PathBuf) -> Built {
-    let idx = dir.join("idx");
-    std::fs::create_dir_all(&idx).unwrap();
-    SpikeEngine::legacy_d2().index(&manifest, &idx).unwrap();
+fn build(manifest: Manifest) -> Built {
+    let idx = cached::index(&manifest);
     let snap = SpikeSnapshot::open(&manifest, &idx, 1).unwrap();
     Built {
         manifest,
         snap: Arc::new(snap),
-        rg_dir: dir.join("rg"),
         rg: OnceLock::new(),
     }
 }
 
 impl Fixture {
     fn bob(&self) -> &Built {
-        self.bob.get_or_init(|| {
-            build(
-                restrict(&self.full.manifest, bob_sees),
-                self.root.join("bob"),
-            )
-        })
+        self.bob
+            .get_or_init(|| build(restrict(&self.full.manifest, bob_sees)))
     }
 
     fn carol(&self) -> &Built {
-        self.carol.get_or_init(|| {
-            build(
-                restrict(&self.full.manifest, carol_sees),
-                self.root.join("carol"),
-            )
-        })
+        self.carol
+            .get_or_init(|| build(restrict(&self.full.manifest, carol_sees)))
     }
 }
 
 fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
-    F.get_or_init(|| {
-        let root = dirs::fixture_dir();
-        let manifest = fixtures::build(&root.join("fixtures")).unwrap();
-        Fixture {
-            full: build(manifest, root.join("full")),
-            bob: OnceLock::new(),
-            carol: OnceLock::new(),
-            root,
-        }
+    F.get_or_init(|| Fixture {
+        full: build(cached::fixtures()),
+        bob: OnceLock::new(),
+        carol: OnceLock::new(),
     })
 }
 

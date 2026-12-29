@@ -14,14 +14,13 @@
 //! the verdicts (`harness/tests/content_rules.rs` and core's `skip.rs`
 //! tests pin those against hand-computed expectations).
 
-#[path = "support/fixture_dir.rs"]
-mod dirs;
+#[path = "support/cached.rs"]
+mod cached;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use lanternfish_core::{Engine, Manifest, SkipReason, SkipRules, fixtures, walk_manifest};
-use lanternfish_index::SpikeEngine;
+use lanternfish_core::{Manifest, SkipReason, SkipRules, walk_manifest};
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
@@ -42,11 +41,8 @@ struct Fixture {
 fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
-        let root = dirs::fixture_dir();
-        let manifest = fixtures::build(&root.join("fixtures")).unwrap();
-        let idx = root.join("idx");
-        std::fs::create_dir_all(&idx).unwrap();
-        SpikeEngine::legacy_d2().index(&manifest, &idx).unwrap();
+        let manifest = cached::fixtures();
+        let idx = cached::index(&manifest);
         let snap = SpikeSnapshot::open(&manifest, &idx, 1).unwrap();
         Fixture {
             manifest,

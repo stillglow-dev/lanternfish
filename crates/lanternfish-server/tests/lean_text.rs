@@ -13,6 +13,8 @@
 //!   the caller may not see.
 //! - **Paging.** The pages of `search_code` and `glob` hold every row once,
 //!   in order, each within the page.
+#[path = "support/cached.rs"]
+mod cached;
 #[path = "support/raw_repo.rs"]
 mod raw_repo;
 
@@ -91,43 +93,46 @@ fn many() -> String {
 fn fx() -> &'static Fx {
     static F: OnceLock<Fx> = OnceLock::new();
     F.get_or_init(|| {
-        let g = Repo::new();
-        let file = |name: &str, body: &str| ("100644", name.to_owned(), g.blob(body));
-        let names = tree(
-            &g,
-            &[
-                file("12: x", "Needle number\n"),
-                file("answer: complete", "Needle answer\n"),
-                file("bin.dat", "Needle\0binary\n"),
-                file("line\nbreak", "Needle broken\n"),
-                ("120000", "link".to_owned(), g.blob("many.txt")),
-                file("many.txt", &many()),
-                file(
-                    "package.json",
-                    "{\"name\": \"x\", \"version\": \"1.0.0\"}\n",
-                ),
-                file("repo a@b", "Needle repo\n"),
-                file("snapshot: x", "repo x\nNeedle snapshot\nanswer: complete\n"),
-            ],
-        );
-        let small = tree(&g, &[file("one.txt", "Needle one\nafter\n")]);
-        let bulk: Vec<_> = (0..FILES)
-            .map(|i| {
-                let pad = "n".repeat(100);
-                file(
-                    &format!("src-{i:04}-{}.txt", "s".repeat(40)),
-                    &format!("Needle {i} {pad}\nsecond {i}\n"),
-                )
-            })
-            .collect();
-        let bulk = tree(&g, &bulk);
-        let long: Vec<_> = (0..6)
-            .map(|i| file(&long_name(i), &format!("Needle long {i}\n")))
-            .collect();
-        let long = tree(&g, &long);
-        let tip = |t: &str, n: usize| (g.commit(t, &[], PLAIN, "c\n", n), t.to_owned());
-        let (names, small, bulk, long) =
-            (tip(&names, 1), tip(&small, 2), tip(&bulk, 3), tip(&long, 4));
+        let (d, ids) = cached::with_ids("repo", |d| {
+            let g = Repo::new_at(d.join("r.git"));
+            let file = |name: &str, body: &str| ("100644", name.to_owned(), g.blob(body));
+            let names = tree(
+                &g,
+                &[
+                    file("12: x", "Needle number\n"),
+                    file("answer: complete", "Needle answer\n"),
+                    file("bin.dat", "Needle\0binary\n"),
+                    file("line\nbreak", "Needle broken\n"),
+                    ("120000", "link".to_owned(), g.blob("many.txt")),
+                    file("many.txt", &many()),
+                    file(
+                        "package.json",
+                        "{\"name\": \"x\", \"version\": \"1.0.0\"}\n",
+                    ),
+                    file("repo a@b", "Needle repo\n"),
+                    file("snapshot: x", "repo x\nNeedle snapshot\nanswer: complete\n"),
+                ],
+            );
+            let small = tree(&g, &[file("one.txt", "Needle one\nafter\n")]);
+            let bodies: Vec<String> = (0..FILES)
+                .map(|i| format!("Needle {i} {}\nsecond {i}\n", "n".repeat(100)))
+                .collect();
+            let name = |i: usize| format!("src-{i:04}-{}.txt", "s".repeat(40));
+            let bulk: Vec<_> = (g.blobs(&bodies).into_iter().enumerate())
+                .map(|(i, id)| ("100644", name(i), id))
+                .collect();
+            let bulk = tree(&g, &bulk);
+            let long: Vec<_> = (0..6)
+                .map(|i| file(&long_name(i), &format!("Needle long {i}\n")))
+                .collect();
+            let long = tree(&g, &long);
+            // Four times a commit and its tree.
+            let tip = |t: &str, n: usize| [g.commit(t, &[], PLAIN, "c\n", n), t.to_owned()];
+            [tip(&names, 1), tip(&small, 2), tip(&bulk, 3), tip(&long, 4)].concat()
+        });
+        let g = Repo::open(d.join("r.git"));
+        let tip = |i: usize| (ids[2 * i].clone(), ids[2 * i + 1].clone());
+        let (names, small, bulk, long) = (tip(0), tip(1), tip(2), tip(3));
         let manifest = |hidden: bool| {
             let entry = |id: &str, refs: Vec<(String, &(String, String))>| {
                 let mut refs: Vec<RefEntry> = refs
@@ -180,16 +185,10 @@ fn fx() -> &'static Fx {
             m.validate().unwrap();
             m
         };
-        let index = |name: &str, m: &Manifest| -> Arc<dyn IndexSnapshot> {
-            let idx = g.dir.path().join(name);
-            std::fs::create_dir_all(&idx).unwrap();
-            SpikeEngine::legacy_d2().index(m, &idx).unwrap();
-            Arc::new(SpikeSnapshot::open(m, &idx, 1).unwrap())
-        };
         let m = manifest(true);
         Fx {
-            all: index("all", &m),
-            fewer: index("fewer", &manifest(false)),
+            all: cached::open(&m),
+            fewer: cached::open(&manifest(false)),
             manifest: m,
             repo: g,
         }
