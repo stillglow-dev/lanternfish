@@ -477,6 +477,42 @@ fn import_labels_are_on_the_default_arm_only() {
                 .unwrap()
                 .to_string();
             assert!(unknown.starts_with("unknown field `nosuch`"), "{unknown}");
+            // Arguments that are no object come from no client (HTTP and
+            // MCP take objects alone), only from a caller in the process.
+            // An arm without the labels refuses them in the words it
+            // always had.
+            if !offered {
+                for (args, words) in [
+                    (
+                        json!("x"),
+                        "invalid type: string \"x\", expected struct NavArgs",
+                    ),
+                    (
+                        json!(7),
+                        "invalid type: integer `7`, expected struct NavArgs",
+                    ),
+                    (
+                        json!(true),
+                        "invalid type: boolean `true`, expected struct NavArgs",
+                    ),
+                    (
+                        json!([]),
+                        "invalid length 0, expected struct NavArgs with 12 elements",
+                    ),
+                ] {
+                    let got = answer(&c, "alice", tool, &args);
+                    assert_eq!(got["err"]["error"]["detail"], words, "{arm} {tool}");
+                }
+                // A list gives the arguments in order, as it always did.
+                let by_name = answer(&c, "alice", tool, &json!({"symbol": "render"}));
+                let by_place = answer(&c, "alice", tool, &json!(["render"]));
+                assert!(by_name.get("ok").is_some(), "{by_name}");
+                assert_eq!(by_place["ok"], by_name["ok"], "{arm} {tool}");
+                let nine = json!(["render", null, null, null, null, null, null, null, 0]);
+                let nine = answer(&c, "alice", tool, &nine);
+                let limit = answer(&c, "alice", tool, &json!({"symbol": "render", "limit": 0}));
+                assert_eq!(nine["err"], limit["err"], "{arm} {tool}");
+            }
             for (arg, v) in [("from", json!("a/b")), ("imports", json!(["imported"]))] {
                 let got = ask(arg, v);
                 if offered {

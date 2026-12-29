@@ -236,12 +236,212 @@ const FP: &[(&str, &str, &str, &str)] = &[
         "lodash",
         "unknown",
     ),
+    // A wildcard brings the classes of the package, not its subpackages,
+    // and a subpackage is another package.
+    (
+        "fp/Star.java",
+        "import java.util.*;\n\nclass S { List fpSym; }\n",
+        "java.util",
+        "imported",
+    ),
+    ("fp/Star.java", "", "java.util.List", "imported"),
+    ("fp/Star.java", "", "java.util.concurrent", "unknown"),
+    ("fp/Star.java", "", "java.util.concurrent.Future", "unknown"),
+    ("fp/Star.java", "", "java.utility", "not_imported"),
+    (
+        "fp/Sub.java",
+        "import java.util.concurrent.*;\nimport java.util.regex.Pattern;\n\nclass S { Future fpSym; }\n",
+        "java.util.concurrent.Future",
+        "imported",
+    ),
+    ("fp/Sub.java", "", "java.util.regex", "imported"),
+    ("fp/Sub.java", "", "java.util", "unknown"),
+    // One name that only the path has: a directory named as a package of
+    // the standard library is not that package.
+    (
+        "fp/email/views.py",
+        "from .models import X\n\nfpSym(X)\n",
+        "email",
+        "unknown",
+    ),
+    ("fp/email/views.py", "", "email.models", "imported"),
+    ("fp/email/views.py", "", "models", "unknown"),
+    ("fp/email/views.py", "", "json", "not_imported"),
+    (
+        "fp/email/__init__.py",
+        "import os\n\nfpSym()\n",
+        "email",
+        "unknown",
+    ),
+    ("fp/email/__init__.py", "", "email.message", "unknown"),
+    (
+        "fp/a/src/log.rs",
+        "fn f() { fpSym(); }\n",
+        "log::Level",
+        "unknown",
+    ),
+    ("fp/a/src/log.rs", "", "log", "unknown"),
+    ("fp/a/src/log.rs", "", "serde::Level", "not_imported"),
+    (
+        "fp/codec/Alone.java",
+        "class Alone { int fpSym; }\n",
+        "codec",
+        "unknown",
+    ),
+    ("fp/codec/Alone.java", "", "codec.Reader", "unknown"),
+    ("fp/codec/alone.js", "fpSym();\n", "codec", "unknown"),
+    (
+        "fp/codec/alone.go",
+        "package codec\n\nfunc f() { fpSym() }\n",
+        "codec",
+        "unknown",
+    ),
+    ("fp/codec/alone.go", "", "example.com/other", "not_imported"),
+    // An import of one module of the standard library says nothing of
+    // another.
+    (
+        "fp/sib.rs",
+        "use std::fmt;\nuse std::{env, path as p};\n\nfn f() { fpSym(); }\n",
+        "std::fs",
+        "not_imported",
+    ),
+    ("fp/sib.rs", "", "std::fs::File", "not_imported"),
+    ("fp/sib.rs", "", "core::cell", "not_imported"),
+    ("fp/sib.rs", "", "std::env", "imported"),
+    ("fp/sib.rs", "", "std::path::Path", "unknown"),
+    // What is no module of it, or the parent itself, may be a way.
+    (
+        "fp/sib_item.rs",
+        "use std::something;\n\nfn f() { fpSym(); }\n",
+        "std::fs",
+        "unknown",
+    ),
+    (
+        "fp/sib_glob.rs",
+        "use std::*;\n\nfn f() { fpSym(); }\n",
+        "std::fs",
+        "unknown",
+    ),
+    (
+        "fp/sib_self.rs",
+        "use std;\n\nfn f() { fpSym(); }\n",
+        "std::fs",
+        "unknown",
+    ),
+    (
+        "fp/sib_as.rs",
+        "use std::{self as s, fmt};\n\nfn f() { s::fs::read(fpSym); }\n",
+        "std::fs",
+        "unknown",
+    ),
+    (
+        "fp/sib_full.rs",
+        "use std::fmt;\n\nfn f() { std::fs::read(fpSym); }\n",
+        "std::fs",
+        "unknown",
+    ),
+    // Another crate passes on names of its modules under any name.
+    (
+        "fp/sib_crate.rs",
+        "use tokio::spawn;\n\nfn f() { fpSym(); }\n",
+        "tokio::task",
+        "unknown",
+    ),
+    // A package clause with blanks in the name.
+    (
+        "fp/Blank.java",
+        "package lib . codec\n    . deep ;\n\nclass P { Reader fpSym; }\n",
+        "lib.codec.deep.Reader",
+        "unknown",
+    ),
+    ("fp/Blank.java", "", "lib.codec.deep", "unknown"),
+    ("fp/Blank.java", "", "lib.code", "not_imported"),
+    ("fp/Blank.java", "", "lib.codec.deeper", "not_imported"),
     (
         "fp/scoped.ts",
         "import c from \"@scope/codec\";\nc.fpSym();\n",
         "codec",
         "not_imported",
     ),
+];
+
+/// Go files that each hold `goSym` once, `(repo, path, from, label)`: a
+/// package's own files are never `not_imported`.
+const GO: &[(&str, &str, &str, &str)] = &[
+    // A package directory named as a version.
+    (
+        "h/kubernetes/api",
+        "core/v1/types.go",
+        "k8s.io/api/core/v1",
+        "in_module",
+    ),
+    // The same two last names in another place: a client of that package.
+    (
+        "h/kubernetes/api",
+        "client/typed/core/v1/pod.go",
+        "k8s.io/api/core/v1",
+        "not_imported",
+    ),
+    (
+        "h/kubernetes/api",
+        "core/v1/types.go",
+        "k8s.io/api/apps/v1",
+        "not_imported",
+    ),
+    (
+        "h/kubernetes/api",
+        "core/v1/types.go",
+        "k8s.io/api/core/v1beta1",
+        "not_imported",
+    ),
+    // The package above it is another one.
+    (
+        "h/kubernetes/api",
+        "core/doc.go",
+        "k8s.io/api/core/v2",
+        "unknown",
+    ),
+    (
+        "h/kubernetes/api",
+        "core/doc.go",
+        "k8s.io/api/core",
+        "in_module",
+    ),
+    // The module's root, under a name that is not the repository's.
+    ("h/kubernetes/api", "root.go", "k8s.io/api", "unknown"),
+    (
+        "h/kubernetes/api",
+        "root.go",
+        "k8s.io/client",
+        "not_imported",
+    ),
+    // A major version: the files are at the root, or in `v2`.
+    ("h/example/m", "root.go", "example.com/m/v2", "unknown"),
+    ("h/example/m", "root.go", "h/example/m/v2", "in_module"),
+    ("h/example/m", "root.go", "h/example/m", "in_module"),
+    ("h/example/m", "v3/m.go", "h/example/m/v3", "in_module"),
+    ("h/example/m", "v3/m.go", "example.com/m/v3", "unknown"),
+    (
+        "h/example/m",
+        "codec/c.go",
+        "h/example/m/v2/codec",
+        "in_module",
+    ),
+    (
+        "h/example/m",
+        "codec/c.go",
+        "example.com/m/v2/codec",
+        "in_module",
+    ),
+    (
+        "h/example/m",
+        "codec/c.go",
+        "example.com/m/v2/other",
+        "not_imported",
+    ),
+    // The directory in full, in a repository of another name.
+    ("h/example/m", "codec/c.go", "vanity.org/x/codec", "unknown"),
+    ("h/example/m", "root.go", "gopkg.in/m.v3", "unknown"),
 ];
 
 fn specs() -> Vec<RepoSpec> {
@@ -415,7 +615,38 @@ fn specs() -> Vec<RepoSpec> {
     specs[0].2[0]
         .1
         .extend(fp.map(|(path, src, _, _)| f(path, src)));
+    for repo in ["h/example/m", "h/kubernetes/api"] {
+        let mut paths: Vec<&str> = GO
+            .iter()
+            .filter(|(r, ..)| *r == repo)
+            .map(|(_, path, ..)| *path)
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        let files = paths
+            .into_iter()
+            .map(|path| f(path, "package p\n\nfunc goSym() {}\n"))
+            .collect();
+        specs.push((repo, "main", vec![("main", files)]));
+    }
     specs
+}
+
+#[test]
+fn a_go_packages_own_files_are_never_not_imported() {
+    let mut wrong = Vec::new();
+    for (repo, path, from, want) in GO {
+        let v = call(
+            json!({"symbol": "goSym", "from": from, "path": path, "scope": "scope",
+                            "repos": [repo]}),
+        );
+        let l = labels(&v);
+        assert_eq!(l.len(), 1, "{from} {repo} {path}: {v}");
+        if l[0].1 != *want {
+            wrong.push(format!("{repo} {path} from {from}: {}, not {want}", l[0].1));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
@@ -957,8 +1188,8 @@ fn a_file_inside_the_module_is_in_module_and_never_not_imported() {
         ),
         // Two trailing parts must agree: another codec is not this one.
         ("example.com/lib/codec", "other/codec/x.go", "not_imported"),
-        // A one-part module agrees on its one part.
-        ("codec", "other/codec/x.go", "in_module"),
+        // One name that a directory has too says nothing sure.
+        ("codec", "other/codec/x.go", "unknown"),
         // Java: the package, or a class of it.
         (
             "lib.codec",
@@ -1002,7 +1233,9 @@ fn a_relative_python_import_is_resolved_against_the_files_own_path() {
     for (from, path, want) in [
         // `from . import codec` in py/lib is lib.codec.
         ("lib.codec", "py/lib/user.py", "imported"),
-        ("codec", "py/lib/user.py", "imported"),
+        // A relative import stays inside a package, so what it names has
+        // two names or more: `codec` alone may be another module.
+        ("codec", "py/lib/user.py", "unknown"),
         // `from ..codec import x` in py/lib/sub is lib.codec.
         ("lib.codec", "py/lib/sub/deep.py", "imported"),
         ("lib.codec.x", "py/lib/sub/deep.py", "imported"),

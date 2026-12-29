@@ -261,8 +261,9 @@ pub enum ImportLabel {
     /// An import statement of the file names the module.
     Imported,
     /// No import names it, and the file's own place (its repository id
-    /// and path) ends as the module's name does: a file of the module
-    /// itself, which needs no import. A guess from names, said as one.
+    /// and path) ends as the module's name does, in two names at least: a
+    /// file of the module itself, which needs no import. A guess from
+    /// names, said as one.
     InModule,
     /// Every import of the file was read, none loads the module or may
     /// lead to it, the file does not write the module's path in full, and
@@ -286,7 +287,9 @@ pub enum ImportLabel {
     /// - an import of a parent of the module, or of a name from a parent
     ///   (`import os` for `os.path`), through which it may be reached;
     /// - the module's path written out in the file (`std::fs::read()`), or
-    ///   a module that needs no import (`java.lang`).
+    ///   a module that needs no import (`java.lang`);
+    /// - a place that has one name of the module and no more: `email` is a
+    ///   directory of many repositories, and not Python's module there.
     Unknown,
 }
 
@@ -314,6 +317,12 @@ impl ImportLabel {
 /// whole component.
 fn inside(inner: &[u8], outer: &[u8], sep: u8) -> bool {
     inner.len() > outer.len() && inner.starts_with(outer) && inner[outer.len()] == sep
+}
+
+/// Whether the last part of a dotted Java name is written as a class is.
+fn class_name(name: &[u8]) -> bool {
+    let last = name.iter().rposition(|b| *b == b'.').map_or(0, |n| n + 1);
+    name.get(last).is_some_and(u8::is_ascii_uppercase)
 }
 
 /// What one import says about the module `from`.
@@ -349,8 +358,12 @@ impl Loads {
 ///     `from a.b.c import d` load `a.b`; `import a.b.C.Inner;` and
 ///     `import static a.b.C.m;` name the package `a.b`);
 ///   - a wildcard import of `module`, with `from` inside it
-///     (`import a.b.*;` brings `a.b.C`; `from a import *` may bring
-///     `a.b`).
+///     (`import a.b.*;` brings the class `a.b.C`; `from a import *` may
+///     bring `a.b`).
+///   - Java's packages do not nest: `import a.b.*;` brings no name of the
+///     package `a.b.c`, and an import from `a.b.c` none of `a.b`. A name
+///     that starts with a capital is taken for a class, and only a class
+///     directly in the package is brought; else it is a maybe.
 ///   - Maybe: `from` is inside what is imported (`import os` for
 ///     `os.path`, `import a.b.C;` for `a.b.C.Inner`). In Python also
 ///     inside the module a member is taken from, since a package passes
@@ -395,11 +408,23 @@ fn loads(
                 && from
                     .strip_suffix(module)
                     .is_some_and(|head| head.ends_with(b"."));
+            let java = grammar == Grammar::Java;
+            // What follows `outer.` in `inner`, when it is inside.
+            let class_in = |inner: &[u8], outer: &[u8]| {
+                inner[outer.len() + 1..]
+                    .first()
+                    .is_some_and(u8::is_ascii_uppercase)
+            };
+            let holds = inside(module, from, b'.');
+            let brings = wildcard && inside(from, module, b'.');
             Loads::of(
-                inside(module, from, b'.')
-                    || (wildcard && inside(from, module, b'.'))
+                (holds && (!java || class_in(module, from) || class_name(from)))
+                    || (brings
+                        && (!java
+                            || (class_in(from, module)
+                                && !from[module.len() + 1..].contains(&b'.'))))
                     || after_member == Some(b""),
-                parent || tail,
+                parent || tail || holds || brings,
             )
         }
         Grammar::JavaScript | Grammar::TypeScript | Grammar::Tsx => {
@@ -454,7 +479,7 @@ fn relative(grammar: Grammar, module: &[u8]) -> bool {
 
 /// A relative Python import (`.`, `..pkg`, with `member` or a
 /// `wildcard`), resolved against the importing file's own place: its
-/// repository id and path, as [`in_module`] reads them.
+/// repository id and path, as [`place_of`] reads them.
 ///
 /// One dot is the file's directory, each further dot one directory up;
 /// the names after the dots, then the member, follow. Where the
@@ -462,7 +487,10 @@ fn relative(grammar: Grammar, module: &[u8]) -> bool {
 /// `from` when `from`'s dotted names appear in them as a run: any
 /// directory may be the root, and an import of `a.b.c` loads `a.b`. They
 /// may lead to it when they, or the package the member is taken from,
-/// end with a parent of `from`.
+/// end with a parent of `from`. A `from` of one name is a top-level
+/// package or module. A relative import names nothing at the top, and that
+/// a directory above the file has the name says little: such an import may
+/// lead to it at most.
 /// A `from` that is not a dotted name of identifiers is no Python
 /// module, and no relative import is it.
 fn python_relative(
@@ -504,7 +532,7 @@ fn python_relative(
     let package_len = names.len();
     names.extend(member);
     if names.windows(want.len()).any(|w| w == want.as_slice()) {
-        return Loads::Yes;
+        return Loads::of(want.len() > 1, true);
     }
     // A star import brings names that are not written: `from` may be
     // one more name under the package.
@@ -554,6 +582,63 @@ fn rust_names(path: &[u8]) -> Vec<&[u8]> {
 /// The crates whose items are one library's under three names.
 fn rust_std(name: &[u8]) -> bool {
     matches!(name, b"std" | b"core" | b"alloc")
+}
+
+/// Whether `name` is a public module at the root of the standard library,
+/// by what `std`, `core` and `alloc` document. A name that is not listed (a
+/// macro, a primitive, a newer module) is only not known to be one.
+/// `prelude` is left out: it is there to pass names on.
+fn rust_std_module(name: &[u8]) -> bool {
+    const MODULES: [&[u8]; 47] = [
+        b"alloc",
+        b"any",
+        b"arch",
+        b"array",
+        b"ascii",
+        b"backtrace",
+        b"borrow",
+        b"boxed",
+        b"cell",
+        b"char",
+        b"clone",
+        b"cmp",
+        b"collections",
+        b"convert",
+        b"default",
+        b"env",
+        b"error",
+        b"f32",
+        b"f64",
+        b"ffi",
+        b"fmt",
+        b"fs",
+        b"future",
+        b"hash",
+        b"hint",
+        b"io",
+        b"iter",
+        b"marker",
+        b"mem",
+        b"net",
+        b"num",
+        b"ops",
+        b"option",
+        b"os",
+        b"panic",
+        b"path",
+        b"pin",
+        b"process",
+        b"ptr",
+        b"rc",
+        b"result",
+        b"slice",
+        b"str",
+        b"string",
+        b"sync",
+        b"thread",
+        b"time",
+    ];
+    MODULES.contains(&name)
 }
 
 /// Whether the names of one path start with the other's: the shorter is
@@ -650,9 +735,14 @@ fn rust_import_label(
             // (`use a::B;` for `a::b`, which holds `B`). `use crate::B;`
             // says so of every module of the crate: only where the
             // file's place names it.
-            unsure |= (whole != b"crate" || crate_at) && rust_loads(&whole, from) != Loads::No;
+            // A module of the standard library passes on no name of
+            // another (`use std::fmt;` for `std::fs`).
+            let m = m.strip_prefix(b"r#").unwrap_or(m);
+            unsure |= (whole != b"crate" || crate_at)
+                && !(rust_std(&whole) && rust_std_module(m) && rust_std(rust_names(from)[0]))
+                && rust_loads(&whole, from) != Loads::No;
             whole.extend_from_slice(b"::");
-            whole.extend_from_slice(m.strip_prefix(b"r#").unwrap_or(m));
+            whole.extend_from_slice(m);
         }
         match rust_loads(&whole, from) {
             Loads::Yes => return ImportLabel::Imported,
@@ -790,20 +880,34 @@ fn dotted_in(content: &[u8], parts: &[&[u8]]) -> bool {
 
 /// Whether a `package` clause of the Java file `content` names a package
 /// that `from` is or is inside: the file's own package needs no import.
+/// The language allows blanks around the dots (`package a . b ;`); a
+/// comment there is not read, and counts as the package.
 fn java_package_of(content: &[u8], from: &[u8]) -> bool {
+    let word = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
     memchr::memmem::find_iter(content, b"package").any(|s| {
-        let rest = &content[s + b"package".len()..];
-        if !rest.first().is_some_and(u8::is_ascii_whitespace) {
+        let mut rest = &content[s + b"package".len()..];
+        if word(rest.first()) {
             return false;
         }
-        // No longer than `from`: a longer name is no package of it.
-        let name = rest.trim_ascii_start();
-        let name = &name[..name.len().min(MAX_FROM_BYTES + 1)];
-        let Some(end) = name.iter().position(|b| *b == b';') else {
-            return false;
-        };
-        let name = name[..end].trim_ascii_end();
-        !name.is_empty() && (name == from || inside(from, name, b'.'))
+        // Along `from`, one name at a time: it ends at the first that
+        // differs.
+        for part in from.split(|b| *b == b'.') {
+            rest = rest.trim_ascii_start();
+            if rest.starts_with(b"/") {
+                return matches!(rest.get(1), Some(b'/' | b'*'));
+            }
+            match rest.strip_prefix(part) {
+                Some(after) if !word(after.first()) => rest = after.trim_ascii_start(),
+                _ => return false,
+            }
+            match rest.split_first() {
+                Some((b';', _)) => return true,
+                Some((b'.', after)) => rest = after,
+                Some((b'/', after)) => return matches!(after.first(), Some(b'/' | b'*')),
+                _ => return false,
+            }
+        }
+        false
     })
 }
 
@@ -916,12 +1020,14 @@ fn needs_no_import(grammar: Grammar, from: &[u8]) -> bool {
     }
 }
 
-/// The parts of a file's place and of a module, as [`in_module`] compares
+/// The parts of a file's place and of a module, as [`place_of`] compares
 /// them.
 struct Parts<'a> {
     module: Vec<&'a str>,
     /// `repo/dir`, and the file's own name where a file is a module.
     place: Vec<&'a str>,
+    /// How many of `place` are the repository id's.
+    repo: usize,
     grammar: Grammar,
 }
 
@@ -932,25 +1038,17 @@ impl<'a> Parts<'a> {
             Grammar::Rust => "::",
             _ => "/",
         };
-        let major = |p: &str| {
-            grammar == Grammar::Go
-                && p.len() > 1
-                && p.starts_with('v')
-                && p[1..].bytes().all(|b| b.is_ascii_digit())
-        };
         let module = from
             .split(sep)
-            .filter(|p| !p.is_empty() && !major(p))
+            .filter(|p| !p.is_empty())
             .map(|p| p.strip_prefix("r#").unwrap_or(p))
             .collect();
         let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
-        let mut place: Vec<&str> = repo
-            .split('/')
-            .chain(dir.split('/'))
-            .filter(|p| !p.is_empty())
-            // Cargo's own layout: `src` is no module.
-            .filter(|p| !(grammar == Grammar::Rust && *p == "src"))
-            .collect();
+        // Cargo's own layout: `src` is no module.
+        let named = |p: &&str| !p.is_empty() && !(grammar == Grammar::Rust && *p == "src");
+        let mut place: Vec<&str> = repo.split('/').filter(named).collect();
+        let repo = place.len();
+        place.extend(dir.split('/').filter(named));
         if matches!(grammar, Grammar::Python | Grammar::Rust) {
             let stem = file.rsplit_once('.').map_or(file, |(s, _)| s);
             if !matches!(stem, "__init__" | "mod" | "lib" | "main") {
@@ -960,6 +1058,7 @@ impl<'a> Parts<'a> {
         Parts {
             module,
             place,
+            repo,
             grammar,
         }
     }
@@ -986,39 +1085,112 @@ impl<'a> Parts<'a> {
     }
 }
 
-/// Whether a file at `path` of the repository `repo` is, by its place,
-/// inside the module `from`: a file of a package uses the package's
-/// names with no import, so "no import names it" says nothing there.
+/// What a file's place says of a module: a file of a package uses the
+/// package's names with no import, so "no import names it" says nothing
+/// there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// Two names agree: a file of the module.
+    In,
+    /// Too little for that, too much to rule it out.
+    May,
+    Elsewhere,
+}
+
+/// Whether a file is, by its place, inside the module `from`.
 ///
 /// The module's parts (split on `/`, on `.` for Java and Python, on `::`
-/// for Rust; a Go major-version part `v2` left out) are compared, from
-/// the end, with the parts of `repo/dir` (for Rust without `src`, and
-/// with `-` as `_`), plus the file's own name without its extension where
-/// a file is a module (Python, Rust; not `__init__`, `mod`, `lib` or
-/// `main`). They agree when the last two parts do, or the only part of a
-/// one-part module. In the dotted languages `from` may also name a member
-/// of the module (a class, a function), so it is tried without its last
-/// part too.
+/// for Rust) are compared, from the end, with the parts of `repo/dir` (for
+/// Rust without `src`, and with `-` as `_`), plus the file's own name
+/// without its extension where a file is a module (Python, Rust; not
+/// `__init__`, `mod`, `lib` or `main`). It is [`Place::In`] when the last
+/// two parts agree. One part that agrees is a name that many directories
+/// have (`email`, `log`): for a module of one part that is
+/// [`Place::May`]. In the dotted languages `from` may also name a member of
+/// the module (a class, a function), so it is tried without its last part
+/// too. Go has rules of its own ([`go_place`]).
 ///
 /// Names only, and only the row's own: nothing is read or resolved. It
 /// can be wrong both ways (a vendored copy, a module whose directory is
 /// named otherwise), which is why the answer is a label of its own.
-fn in_module(p: &Parts<'_>) -> bool {
+fn place_of(p: &Parts<'_>) -> Place {
+    if p.grammar == Grammar::Go {
+        return go_place(p);
+    }
     let agrees = |module: &[&str]| {
         let need = module.len().min(2);
-        need > 0
+        let ends = need > 0
             && p.place.len() >= need
             && p.run(
                 &module[module.len() - need..],
                 &p.place[p.place.len() - need..],
-            )
+            );
+        match (ends, need) {
+            (true, 2) => Place::In,
+            (true, _) => Place::May,
+            _ => Place::Elsewhere,
+        }
     };
     let member_form = matches!(p.grammar, Grammar::Java | Grammar::Python | Grammar::Rust);
-    agrees(&p.module)
-        || (member_form && p.module.len() > 1 && agrees(&p.module[..p.module.len() - 1]))
+    let whole = agrees(&p.module);
+    if whole == Place::Elsewhere && member_form && p.module.len() > 1 {
+        return agrees(&p.module[..p.module.len() - 1]);
+    }
+    whole
 }
 
-/// Whether a file that is not [`in_module`] may still be of the module by
+/// `v1`, `v2`: a part of a Go import path that is a major version, or a
+/// package directory of that name (`k8s.io/api/core/v1`).
+fn go_version(p: &str) -> bool {
+    p.len() > 1 && p.starts_with('v') && p[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// [`place_of`] for Go, where a directory is a package and the import path
+/// is the module's path and the directory in it.
+///
+/// A version part is compared like any other, and passed over where the
+/// place lacks it: the files of `example.com/m/v2` are at the module's root
+/// or in its `v2`. It never counts as one of the two names that agree
+/// (every `core/v1` would be every other). Passed over, it makes a guess of
+/// what is said where no such module path exists (`v0`, `v1`), or where the
+/// last part names a directory more likely than a version (`core/v2` for a
+/// file in `core`).
+///
+/// The module's path need not be the repository's (`k8s.io/api` in
+/// `kubernetes/api`), so a file whose whole directory in the repository ends
+/// the import path may be of the package, as may one at the root of a
+/// repository whose own name does.
+fn go_place(p: &Parts<'_>) -> Place {
+    let dir = p.place.len() - p.repo;
+    let (mut i, mut j) = (p.module.len(), p.place.len());
+    let (mut names, mut sure) = (0, true);
+    while i > 0 {
+        let part = p.module[i - 1];
+        // `gopkg.in/yaml.v3`: the version is in the name.
+        let bare = part
+            .rsplit_once('.')
+            .map_or(part, |(n, v)| if go_version(v) { n } else { part });
+        if j > 0 && (p.place[j - 1] == part || p.place[j - 1] == bare) {
+            j -= 1;
+            names += usize::from(!go_version(part));
+        } else if go_version(part) {
+            sure &= !matches!(part, "v0" | "v1") && (i < p.module.len() || dir == 0);
+        } else {
+            break;
+        }
+        i -= 1;
+    }
+    let agreed = p.place.len() - j;
+    if names >= 2 && sure {
+        Place::In
+    } else if names >= 2 || agreed >= dir.max(1) || (p.module.len() == 1 && names == 1) {
+        Place::May
+    } else {
+        Place::Elsewhere
+    }
+}
+
+/// Whether a file that is not [`Place::In`] may still be of the module by
 /// its place, in a language whose packages pass on names of the files
 /// under them:
 ///
@@ -1073,10 +1245,12 @@ fn import_label(
         from.as_bytes()
     };
     let parts = Parts::new(grammar, place.0, place.1, from);
+    let at = place_of(&parts);
     match table_label(&rec.imports, grammar, content, place, &parts, named) {
-        ImportLabel::NotImported if in_module(&parts) => ImportLabel::InModule,
+        ImportLabel::NotImported if at == Place::In => ImportLabel::InModule,
         ImportLabel::NotImported
-            if needs_no_import(grammar, named)
+            if at == Place::May
+                || needs_no_import(grammar, named)
                 || may_be_in_module(&parts)
                 || writes_out(grammar, &rec.imports, content, named) =>
         {
@@ -1212,14 +1386,6 @@ pub struct NavArgs {
     /// Keep only these roles (counts still cover every row).
     #[serde(default)]
     pub roles: Option<Vec<Role>>,
-    /// A module as an import statement writes it: every row is labelled
-    /// by whether its file imports it. The default arm only, as `imports`.
-    #[serde(default)]
-    pub from: Option<String>,
-    /// Keep only rows with these import labels (needs `from`; counts
-    /// still cover every row).
-    #[serde(default)]
-    pub imports: Option<Vec<ImportLabel>>,
     /// Rows returned.
     #[serde(default)]
     pub limit: Option<usize>,
@@ -1233,35 +1399,61 @@ pub struct NavArgs {
     /// and the web UI only).
     #[serde(default)]
     pub cursor: Option<String>,
+    /// A module as an import statement writes it: every row is labelled
+    /// by whether its file imports it. The default arm only, as `imports`;
+    /// both are last, so that a list of arguments keeps its order.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Keep only rows with these import labels (needs `from`; counts
+    /// still cover every row).
+    #[serde(default)]
+    pub imports: Option<Vec<ImportLabel>>,
 }
 
-/// [`NavArgs`] on an arm that does not offer `from` and `imports`: there
-/// they are unknown fields, refused in the words of any other. The same
-/// fields in the same order otherwise.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-#[allow(dead_code)] // parsed for the refusal alone
-struct UnlabelledArgs {
-    symbol: String,
-    repo: Option<String>,
-    #[serde(rename = "ref")]
-    ref_name: Option<String>,
-    scope: Option<NavScope>,
-    repos: Option<Vec<String>>,
-    refs: Option<Vec<String>>,
-    path: Option<String>,
-    roles: Option<Vec<Role>>,
-    limit: Option<usize>,
-    snapshot: Option<String>,
-    response_format: Option<Format>,
-    cursor: Option<String>,
+/// The arguments of an arm that does not offer `from` and `imports`.
+mod unlabelled {
+    use super::{Deserialize, Format, NavScope, Role};
+
+    /// [`super::NavArgs`] without the two: here they are unknown fields,
+    /// refused in the words of any other. The other fields are the same, in
+    /// the same order, and so is the type's name, which serde says when the
+    /// arguments are no object (`expected struct NavArgs`; a `rename` does
+    /// not change that text).
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)] // parsed for the refusal alone
+    pub(super) struct NavArgs {
+        symbol: String,
+        #[serde(default)]
+        repo: Option<String>,
+        #[serde(default, rename = "ref")]
+        ref_name: Option<String>,
+        #[serde(default)]
+        scope: Option<NavScope>,
+        #[serde(default)]
+        repos: Option<Vec<String>>,
+        #[serde(default)]
+        refs: Option<Vec<String>>,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        roles: Option<Vec<Role>>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        snapshot: Option<String>,
+        #[serde(default)]
+        response_format: Option<Format>,
+        #[serde(default)]
+        cursor: Option<String>,
+    }
 }
 
 /// Refuse the arguments of `lf_nav_definitions` or `lf_nav_references`
 /// that an arm without the import labels
 /// ([`crate::toolset::Arm::offers_import_labels`]) does not know.
 pub(crate) fn refuse_import_labels(args: &Value) -> Result<(), ToolError> {
-    parse::<UnlabelledArgs>(args).map(drop)
+    parse::<unlabelled::NavArgs>(args).map(drop)
 }
 
 /// Arguments after the checks that need no snapshot.
@@ -2874,7 +3066,7 @@ pub fn definitions() -> Vec<Value> {
 /// ([`crate::toolset::Arm::offers_import_labels`]).
 pub fn add_import_labels(defs: &mut [Value]) {
     let from = json!({"type": "string", "minLength": 1,
-        "description": format!("a module as an import of the language names it, at most {MAX_FROM_BYTES} bytes: Go encoding/json; Java java.util; Python a.b; JavaScript and TypeScript lodash; Rust std::fs; C and C++ codec/stream.h. Each row then says what its own file shows: imported (an import names the module or something inside it); in_module (no import, but the file's repo and path end as the module's name does, so it is probably a file of the module itself, which needs none); not_imported (every import was read, and none names the module or a parent of it); unknown (its imports are not all readable, one is relative or of a parent of the module, or the module's path is written out in the file). not_imported does not see a C or C++ header reached through another header, or a build that maps a package to another directory. Nothing is resolved; in_module is a guess from names")});
+        "description": format!("a module as an import of the language names it, at most {MAX_FROM_BYTES} bytes: Go encoding/json; Java java.util; Python a.b; JavaScript and TypeScript lodash; Rust std::fs; C and C++ codec/stream.h. Each row then says what its own file shows: imported (an import names the module or something inside it); in_module (no import, but the file's repo and path end as the module's name does, so it is probably a file of the module itself, which needs none); not_imported (every import was read, and none names the module or a parent of it); unknown (its imports are not all readable, one is relative or of a parent of the module, or the module's path is written out in the file). not_imported does not see a name that another module exports again (from mylib import X, use mylib::X, a barrel file), a C or C++ header reached through another header, or a build that maps a package to another directory. Nothing is resolved; in_module is a guess from names")});
     let imports = json!({"type": "array", "minItems": 1,
         "items": {"type": "string", "enum": ImportLabel::ALL.map(ImportLabel::name)},
         "description": "with from: keep only rows with these labels; counts still cover every row. Keeping imported, in_module and unknown keeps every row but the not_imported ones: the definition and same-package uses are in_module, and a file that may use the module is unknown"});

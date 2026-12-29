@@ -121,9 +121,9 @@ The label comes from the row's own file, never from another one:
 | Label | What it means |
 |---|---|
 | `imported` | An import of the file names the module, or something inside it. |
-| `in_module` | No import names it, but the file's repository and path end as the module's name does: probably a file of the module itself, which needs no import. A guess from names. |
+| `in_module` | No import names it, but the file's repository and path end as the module's name does, in two names or more: probably a file of the module itself, which needs no import. A guess from names. |
 | `not_imported` | Every import was read, and none names the module or a parent of it. |
-| `unknown` | The file may use the module, or its imports are not all known: it did not parse, it loads modules by a call, an import is relative or of a parent of the module, or the module's path is written out in the file. |
+| `unknown` | The file may use the module, or its imports are not all known: it did not parse, it loads modules by a call, an import is relative or of a parent of the module, the module's path is written out in the file, or only one directory name speaks for it. |
 
 Keep `imported`, `in_module` and `unknown`. That leaves out only the `not_imported` rows:
 
