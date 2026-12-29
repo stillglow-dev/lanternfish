@@ -35,7 +35,7 @@
 #   no steps                  no Mac came; nothing was tested. The job
 #                             macos-summary then puts the warning "No Mac
 #                             came" on the run.
-#   step `tests` failed       a test failed, or hung for 75 minutes
+#   step `tests` failed       a test failed, or hung for 120 minutes
 #   step `tests` cancelled    stopped by hand or by the job's own limit; a
 #                             Mac was there, and the tests have no result
 # Manual runs (Actions tab, or):
@@ -230,9 +230,9 @@ jobs:
       - name: tests
         # Less than the job's limit: a step that runs out of time has failed,
         # and a job that does is cancelled, which is no result. The server
-        # part sets the number: it took 54 minutes in one complete run and
-        # was not done at 75 in three others, with 1,496 of 1,567 tests
-        # passed and none failed.
+        # part sets the number: its complete runs took 41 to 68 minutes, and
+        # three others were not done at 75, with 1,406 to 1,547 of 1,567
+        # tests passed and none failed.
         timeout-minutes: 120
         run: |
           umask 022
