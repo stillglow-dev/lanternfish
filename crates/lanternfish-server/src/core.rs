@@ -1355,6 +1355,10 @@ pub fn held_skip(repo: &str, h: &RepoHeld) -> Skipped {
     )
 }
 
+/// The hint of `no_visible_default` for a visible repo with no branch or
+/// tag (A1): there is nothing in it to search.
+pub(crate) const NO_REFS_HINT: &str = "the repository has no branches or tags on its code host";
+
 /// The cause of a host-made unavailability (D37).
 fn unavailable_cause(why: Unavailable) -> &'static str {
     match why {
@@ -2156,13 +2160,8 @@ impl Ctx {
                         .empty_repos
                         .iter()
                         .filter(|id| !p.behind_repos.contains_key(*id))
-                        .map(|id| {
-                            (
-                                id,
-                                "the repository has no branches or tags on its code host",
-                            )
-                        });
-                    for (id, hint) in empty.filter(|(id, _)| keep(id)) {
+                        .filter(|id| keep(id));
+                    for id in empty {
                         skipped.push(Skipped::new(
                             "no_visible_default",
                             SkipScope {
@@ -2170,7 +2169,7 @@ impl Ctx {
                                 ref_name: None,
                             },
                             "refs",
-                            hint.to_string(),
+                            NO_REFS_HINT.to_string(),
                         ));
                     }
                 }
