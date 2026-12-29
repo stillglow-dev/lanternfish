@@ -399,6 +399,48 @@ fn a_builder_that_is_killed_leaves_no_half_fixture() {
     }
 }
 
+/// The file `p`, locked exclusive. A lock that was just let go may be refused
+/// for a moment: a child that another test of this program starts holds a copy
+/// of the handle between `fork` and `exec`.
+fn lock_within(p: &Path, limit: Duration) -> std::fs::File {
+    let f = std::fs::File::open(p).unwrap();
+    let since = std::time::Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return f,
+            Err(std::fs::TryLockError::WouldBlock) => assert!(
+                since.elapsed() < limit,
+                "{} is still locked after {limit:?}: another process, or another handle of \
+                 this one, holds it",
+                p.display()
+            ),
+            Err(std::fs::TryLockError::Error(e)) => panic!("{}: {e}", p.display()),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A lock that is let go in time is got, and one that is not is named.
+#[test]
+fn a_lock_that_stays_held_is_named() {
+    let dir = scratch();
+    let p = dir.path().join("x.in-use");
+    let holder = std::fs::File::create(&p).unwrap();
+    holder.try_lock().unwrap();
+    let get = || lock_within(&p, Duration::from_millis(100));
+    let e = std::panic::catch_unwind(get).unwrap_err();
+    let e = e.downcast::<String>().unwrap();
+    assert!(e.contains(p.to_str().unwrap()), "{e}");
+    assert!(e.contains("still locked after 100ms"), "{e}");
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            holder.unlock().unwrap();
+        });
+        lock_within(&p, LIMIT);
+    });
+}
+
 /// Whoever cannot get a fixture fails in the end, and says which fixture and
 /// which lock file.
 #[test]
@@ -423,8 +465,7 @@ fn a_caller_that_waits_too_long_says_for_what() {
             let mut all = std::fs::read_dir(&at).unwrap().map(|e| e.unwrap().path());
             let lock = all.find(|p| p.extension().is_some_and(|x| x == "in-use"));
             let lock = lock.unwrap();
-            let f = std::fs::File::open(&lock).unwrap();
-            f.try_lock().unwrap();
+            let f = lock_within(&lock, LIMIT);
             *held = Some((lock, f));
         }
     };
