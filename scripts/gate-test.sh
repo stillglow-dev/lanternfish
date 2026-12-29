@@ -849,6 +849,9 @@ TOML
   mkdir -p "$LF_GATE_DIR/target/tmp/.tmpLEFT/idx" "$LF_GATE_DIR/target/keep"
   echo x >"$LF_GATE_DIR/target/tmp/.tmpLEFT/idx/f"
   echo x >"$LF_GATE_DIR/target/tmp/plain"
+  mkdir -p "$LF_GATE_DIR/target/tmp/cached/ro/sub"
+  echo x >"$LF_GATE_DIR/target/tmp/cached/ro/sub/f"
+  chmod -R a-w "$LF_GATE_DIR/target/tmp/cached/ro"
   echo x >"$LF_GATE_DIR/target/keep/f"
   echo x >"$LF_GATE_DIR/beside"
   run --stale-ok second
@@ -1004,6 +1007,25 @@ if [ -f "$TMP/odd/home/target/tmp/victim" ]; then echo "ok   the home directory 
   echo "FAIL the clean-up emptied target/tmp under the home directory"
   FAILS=$((FAILS + 1))
 fi
+# Read-only directories, as the server tests' cached fixtures are, are
+# removed; what a link in one leads to is left as it is.
+mkdir -p "$TMP/odd/ro/target/tmp/cached/a/b" "$TMP/odd/kept/sub"
+echo x >"$TMP/odd/ro/target/tmp/cached/a/b/f"
+echo x >"$TMP/odd/kept/sub/f"
+ln -s "$TMP/odd/kept" "$TMP/odd/ro/target/tmp/cached/a/link"
+chmod -R a-w "$TMP/odd/ro/target/tmp/cached/a" "$TMP/odd/kept"
+try_clean "$TMP/odd/ro" 1
+if [ -z "$(ls -A "$TMP/odd/ro/target/tmp")" ]; then echo "ok   read-only directories are removed"; else
+  echo "FAIL the clean-up left read-only directories"
+  FAILS=$((FAILS + 1))
+fi
+if [ -f "$TMP/odd/kept/sub/f" ] && [ -z "$(find "$TMP/odd/kept" -perm -u+w)" ]; then
+  echo "ok   and what a link in one leads to is left as it is"
+else
+  echo "FAIL the clean-up followed a link"
+  FAILS=$((FAILS + 1))
+fi
+chmod -R u+w "$TMP/odd"
 out="$(try_clean / 1 2>&1)"
 has "the root as gate directory is refused, and says so" "$out" "not cleaned"
 # target is a link to somewhere else.

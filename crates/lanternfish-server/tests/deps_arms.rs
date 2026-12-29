@@ -488,10 +488,10 @@ fn fixture() -> &'static Fixture {
         let m = cached::manifest("mirrors", make_corpus);
         Fixture {
             full: cached_side(&m),
-            bob: cached_side(&cached::manifest("mirrors-bob", |d| {
+            bob: cached_side(&cached::manifest_from("mirrors-bob", &m, |d| {
                 own_mirrors(&restrict(&m, bob_sees), d)
             })),
-            carol: cached_side(&cached::manifest("mirrors-carol", |d| {
+            carol: cached_side(&cached::manifest_from("mirrors-carol", &m, |d| {
                 own_mirrors(&restrict(&m, carol_sees), d)
             })),
         }
@@ -845,7 +845,7 @@ fn fork_fixture() -> &'static ForkFixture {
         });
         ForkFixture {
             full: cached_side(&m),
-            erin: cached_side(&cached::manifest("mirrors-erin", |d| {
+            erin: cached_side(&cached::manifest_from("mirrors-erin", &m, |d| {
                 own_mirrors(&restrict(&m, erin_sees), d)
             })),
         }

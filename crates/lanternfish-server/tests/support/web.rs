@@ -7,8 +7,7 @@
 
 #[path = "cached.rs"]
 pub(super) mod cached;
-#[path = "fixture_dir.rs"]
-pub(super) mod dirs;
+pub(super) use cached::dirs;
 pub(super) use dirs::fixture_dir;
 
 use std::io::{Read, Write};

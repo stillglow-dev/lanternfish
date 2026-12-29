@@ -15,8 +15,7 @@
 
 #[path = "support/cached.rs"]
 mod cached;
-#[path = "support/fixture_dir.rs"]
-mod fixture_dir;
+use cached::dirs as fixture_dir;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

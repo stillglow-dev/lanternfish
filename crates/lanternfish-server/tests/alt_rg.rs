@@ -18,8 +18,7 @@
 mod alt;
 #[path = "support/cached.rs"]
 mod cached;
-#[path = "support/fixture_dir.rs"]
-mod dirs;
+use cached::dirs;
 use dirs::fixture_dir;
 
 use std::collections::{BTreeMap, BTreeSet};

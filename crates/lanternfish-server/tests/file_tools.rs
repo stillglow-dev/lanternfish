@@ -95,6 +95,14 @@ fn build(m: &Manifest) -> Built {
     }
 }
 
+/// The fixtures for one test alone, under `dir`, for a test that writes to
+/// a mirror: the cached ones are shared by every test program.
+fn own(dir: &Path) -> Built {
+    let m = cached::own_fixtures(&dir.join("fixtures"));
+    let snap = corpus::build_index(&m, &dir.join("idx"));
+    Built { manifest: m, snap }
+}
+
 fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| Fixture {
@@ -1119,8 +1127,9 @@ fn contains_names(c: &Core, who: &str, repo: &str, commit: &str) -> Vec<String> 
 /// holds answers with the visible refs that contain it, without an error.
 #[test]
 fn contains_commit_never_peels_and_ignores_hidden_existence() {
-    let f = fixture();
-    let m = &f.full.manifest;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let f = own(dir.path());
+    let m = &f.manifest;
     let alpha = repo_entry(m, "fixtures/alpha");
     let main = tip(m, "fixtures/alpha", "refs/heads/main");
     // A dangling annotated tag object on main's tip: written as a loose
@@ -1148,8 +1157,8 @@ fn contains_commit_never_peels_and_ignores_hidden_existence() {
     assert_ne!(tag, main);
     // git itself would peel it.
     assert!(!git_contains(&alpha.mirror_path, &tag).is_empty());
-    let all = all_visible(&f.full.snap);
-    let bob = ref_sets(&f.full.snap, Budgets::default());
+    let all = all_visible(&f.snap);
+    let bob = ref_sets(&f.snap, Budgets::default());
     let random = "0123456789abcdef0123456789abcdef01234567";
     for (c, who) in [(&all, "alice"), (&bob, "bob")] {
         assert_eq!(
@@ -1481,13 +1490,14 @@ impl lanternfish_server::trees::TreeSource for RecordingTrees {
 /// depends on visible data alone.
 #[test]
 fn contains_commit_probes_the_same_visible_tips_for_any_id() {
-    let f = fixture();
-    let m = &f.full.manifest;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let f = own(dir.path());
+    let m = &f.manifest;
     let alpha = repo_entry(m, "fixtures/alpha");
     let rec = Arc::new(RecordingTrees::default());
     let v = RefSetVisibility::from_rules([("bob", BOB)], clock().now()).unwrap();
     let c = Core::with_config(
-        Arc::new(StaticSource::new(f.full.snap.clone())),
+        Arc::new(StaticSource::new(f.snap.clone())),
         Arc::new(v),
         clock(),
         CoreConfig {

@@ -16,10 +16,9 @@
 
 #[path = "support/cached.rs"]
 mod cached;
+use cached::dirs as fixture_dirs;
 #[path = "support/corpus.rs"]
 mod corpus;
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
 
 #[path = "support/non_utf8.rs"]
 mod non_utf8;

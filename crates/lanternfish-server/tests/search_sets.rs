@@ -24,8 +24,7 @@
 
 #[path = "support/cached.rs"]
 mod cached;
-#[path = "support/fixture_dir.rs"]
-mod fixture_dirs;
+use cached::dirs as fixture_dirs;
 
 #[path = "support/corpus.rs"]
 mod corpus;

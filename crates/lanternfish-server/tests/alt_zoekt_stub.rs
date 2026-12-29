@@ -16,10 +16,9 @@
 mod alt;
 #[path = "support/cached.rs"]
 mod cached;
+use cached::dirs;
 #[path = "support/corpus.rs"]
 mod corpus;
-#[path = "support/fixture_dir.rs"]
-mod dirs;
 use dirs::fixture_dir;
 #[path = "support/golden.rs"]
 mod golden;

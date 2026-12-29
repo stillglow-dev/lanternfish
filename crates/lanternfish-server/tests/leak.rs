@@ -293,22 +293,16 @@ fn open_snapshot(m: &Manifest, dir: &Path) -> Arc<dyn IndexSnapshot> {
 fn corpus() -> &'static Corpus {
     static C: OnceLock<Corpus> = OnceLock::new();
     C.get_or_init(|| {
-        let m = crate::web::cached::manifest("mirrors", |d| {
-            let mut m = fixtures::build(d).unwrap();
+        let script = fixtures::script_path();
+        let m = crate::web::cached::scripted("mirrors", &script, |m| {
             add_shadow(
-                &mut m,
+                m,
                 "fixtures/alpha",
                 "refs/tags/feature-x",
                 "refs/heads/release-1.0",
             );
-            add_shadow(
-                &mut m,
-                "fixtures/alpha",
-                "refs/heads/v0.9",
-                "refs/heads/main",
-            );
-            add_edge_mix(&mut m);
-            m
+            add_shadow(m, "fixtures/alpha", "refs/heads/v0.9", "refs/heads/main");
+            add_edge_mix(m);
         });
         let idx = crate::web::cached::index(&m);
         let snap: Arc<dyn IndexSnapshot> = Arc::new(SpikeSnapshot::open(&m, &idx, 1).unwrap());
@@ -387,7 +381,7 @@ fn corpus() -> &'static Corpus {
         files.extend(where_battery(&pairs, &paths, &lines, &blobs, &snips));
         let searches = search_battery(&pairs, &lines);
         // One git process for every two refs: asked once for the binary.
-        let (_, ancestor) = crate::web::cached::with_ids("ancestor", |_| {
+        let (_, ancestor) = crate::web::cached::with_ids_from("ancestor", &m, |_| {
             let row = |a: &Pair| {
                 let of = |b: &Pair| {
                     let mirror = &m.repo(&b.repo).unwrap().mirror_path;

@@ -397,13 +397,7 @@ fn a_page_that_only_retires_an_unreadable_repo_is_not_a_stall() {
     let fx = &world().fx;
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let mirror = dir.path().join("early-mirror");
-    let status = std::process::Command::new("cp")
-        .arg("-Rp")
-        .arg(&fx.git_dir)
-        .arg(&mirror)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    cached::copy_dir(&fx.git_dir, &mirror);
     let marker = dir.path().join("meta-broken");
     let git = dir.path().join("git");
     std::fs::write(

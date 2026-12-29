@@ -938,6 +938,9 @@ clean_tmp() {
       echo "gate: temp directory not cleaned: $t does not resolve to itself" >&2
       exit 0
     }
+    # The cached fixtures' directories are read-only: rm needs them writable.
+    # Links are not followed.
+    find . -mindepth 1 -type d ! -perm -u+w -exec chmod u+w {} + 2>/dev/null
     find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
   )
   return 0

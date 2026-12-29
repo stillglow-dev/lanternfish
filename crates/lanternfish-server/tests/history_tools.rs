@@ -4600,14 +4600,9 @@ fn two_repos() -> TwoRepos {
     let b = built(Hidden::Base);
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     // Read only, as the original: what breaks the copy is the fake git.
-    let copy = cached::dir("copy", b"", |d| {
-        let status = std::process::Command::new("cp")
-            .arg("-Rp")
-            .arg(&b.fx.git_dir)
-            .arg(d.join("copy-mirror"))
-            .status()
-            .unwrap();
-        assert!(status.success());
+    let from = &b.fx.git_dir;
+    let copy = cached::dir("copy", from.as_os_str().as_encoded_bytes(), |d| {
+        cached::copy_dir(from, &d.join("copy-mirror"));
     });
     let copy = copy.join("copy-mirror");
     let mut m = manifest(&b.fx, false);

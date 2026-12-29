@@ -18,8 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[path = "support/cached.rs"]
 mod cached;
-#[path = "support/fixture_dir.rs"]
-mod dirs;
+use cached::dirs;
 #[path = "support/non_utf8.rs"]
 mod non_utf8;
 

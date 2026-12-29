@@ -34,10 +34,9 @@
 mod alt;
 #[path = "support/cached.rs"]
 mod cached;
+use cached::dirs;
 #[path = "support/corpus.rs"]
 mod corpus;
-#[path = "support/fixture_dir.rs"]
-mod dirs;
 #[path = "support/non_utf8.rs"]
 mod non_utf8;
 use dirs::fixture_dir;

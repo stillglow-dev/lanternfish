@@ -22,10 +22,9 @@
 
 #[path = "support/cached.rs"]
 mod cached;
+use cached::dirs as fixture_dir;
 #[path = "support/corpus.rs"]
 mod corpus;
-#[path = "support/fixture_dir.rs"]
-mod fixture_dir;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
