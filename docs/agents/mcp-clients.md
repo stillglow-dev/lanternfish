@@ -98,7 +98,57 @@ A client that cannot run a command, but supports Streamable HTTP servers with cu
 
 A client that hands its model only the JSON of an answer, or refuses a long answer, can send the request header `Lanternfish-Answer: text` (exactly that value) with its `/mcp` requests: a tool answer whose text says all of it then comes as the text alone, without `structuredContent`, at about half the bytes. The JSON is still sent with every error, with `response_format: "detailed"`, with `spans: true`, when the text was cut at its 48 KiB limit, for a search over commits, for a navigation answer that holds a cut path, for every tool other than the nine above and the `lf_nav_*` tools, and on a frozen evaluation tool set, whose text is the one it was frozen with and says less. The text leaves out a few fields of the JSON that an agent does not act on (the commit id of a row, blob ids, the ranking profile); without the header, and on `/v1/tools/<tool>`, nothing changes.
 
+With `lfrg mcp`, the flag `--text-only` sends that header on every request: `"args": ["mcp", "--text-only"]` in a configuration file, or `text_only = true` in `client.toml`. The server decides per answer. It still sends both forms for an error, for `response_format: "detailed"` or `spans: true`, for a text cut at 48 KiB, for a search over commits, for a navigation answer that holds a cut path, for every tool other than the nine above and `lf_nav_*`, and on a frozen evaluation tool set. Every other answer of a server newer than 0.2.1 comes without `structuredContent` (an older server does not know the header and sends both forms), so do not use the flag where your client reads only the JSON and the agent needs a field that the text leaves out, such as a row's commit id or a blob id. Without either setting, `lfrg mcp` sends no such header. Both need an `lfrg` newer than 0.2.2: an older `lfrg` does not know the flag, and it refuses a `client.toml` that holds `text_only`, in every command that reads the file, so prefer the flag where an older `lfrg` may read the same file. The quick start's `up` writes its own `client.toml` again and drops the key; `lfrg setup` keeps it.
+
 One page of an answer of the nine tools above except `explain_query` holds at most 28,000 bytes of text, and at most 28,000 bytes of JSON where the JSON is sent too: about 20,000 tokens, under the 25,000 tokens and 50,000 characters past which a client replaces a tool answer with an error. A `search_code` answer over commits is such a page too, and its JSON is always sent. `/v1/tools/<tool>` sends the JSON alone and is fitted to the same page: its body is the JSON that `/mcp` sends without the header, at most 28,000 bytes. A page that leaves rows out says `complete: false` with the truncation `cap`, and its hint names the way on. The hint names `cursor` only where the tool has one: `search_code`, `list_tree` and `compare_revisions` on the default tool set, and `compare_revisions` on every tool set that is fitted. `read_file` names `next_offset` and `list_repos` names `next_after`. Otherwise the hint names what to narrow: the pattern, the scope or `k` for `glob`, `glob` or `kind` for `list_refs`, the scope, the refs or `k` for `where_else`, and, where they have no cursor, `k`, `lines_per_file`, the mode or the scope for `search_code` and a deeper path for `list_tree`. A page keeps one row whatever its size, and that lone row is sent whole only up to the limits a row and a text already have: 64 KiB of lines in one `search_code` row, and 48 KiB of text, past which the text is cut and says so while the JSON has the row. The frozen evaluation tool sets, the navigation tools, the history tools other than a search over commits, and the web UI are not fitted, and their text is cut at 48 KiB as before.
+
+### Gemini CLI
+
+The kit's directory is also a Gemini CLI extension. [`gemini-extension.json`](gemini-extension.json) names the plugin's server (`lfrg mcp`, the `lfrg` on Gemini CLI's `PATH`) and [`GEMINI.md`](GEMINI.md), a few lines that Gemini CLI puts into every session; the two skills come with the directory. Set up `lfrg` first, as the sections above say. Then install from a checkout of this repository, in its top directory:
+
+```bash
+gemini extensions install ./docs/agents
+gemini extensions list
+gemini mcp list
+```
+
+Gemini CLI asks whether you trust the folder, shows the skills and asks before it installs. It copies the directory, so a later change in the checkout does not reach the installed copy. `gemini extensions list` shows `lanternfish` with its version, the context file, the server and both skills. `gemini mcp list` starts the server and shows its state.
+
+**An install straight from GitHub is not offered.** The manifest is in `docs/agents`, not at the top of this repository, and Gemini CLI's documentation says an install from GitHub needs the manifest at the top of the repository. That install was not tried. Use a checkout.
+
+**Do not count on variables from your shell.** Gemini CLI's documentation says that an extension's server gets only standard variables such as `HOME` and `PATH`, so `XDG_CONFIG_HOME` and `LANTERNFISH_*` set in the shell do not reach `lfrg` there. Seen with 0.74.1, `gemini mcp list` passed more than that: `XDG_CONFIG_HOME` and `LANTERNFISH_SERVER` reached the server, and `LANTERNFISH_TOKEN` and `LANTERNFISH_TOKEN_FILE` did not. So keep the settings where `lfrg` finds them through `HOME` alone: the server and a `token_file` in `~/.config/lanternfish/client.toml`, or `lfrg login`. Name the server there: when `client.toml` names none, a `LANTERNFISH_SERVER` that does reach `lfrg` chooses it ([why](README.md#in-a-folder-you-do-not-trust)). The extension does not set `XDG_CONFIG_HOME`: if the quick start printed a line that sets it, the extension reads another server's settings or none.
+
+Tested with Gemini CLI 0.74.1 on 2026-12-28: `gemini extensions validate`, the install of a copy of the directory, `gemini extensions list`, and `gemini mcp list` with a stand-in program named `lfrg`. No session was started: that a model gets `GEMINI.md`, the skills and the tools was not tested.
+
+### Codex CLI
+
+Codex CLI needs no file of the kit, only a server entry and a copy of the skill. Set up `lfrg` first, as the sections above say. Add the server:
+
+```bash
+codex mcp add lanternfish -- lfrg mcp
+codex mcp list
+```
+
+This writes one table to `~/.codex/config.toml`, which you can also write yourself:
+
+```toml
+[mcp_servers.lanternfish]
+command = "lfrg"
+args = ["mcp"]
+```
+
+Codex CLI then starts the `lfrg` on its `PATH`. To fix which program starts, put the path that `command -v lfrg` prints in place of `lfrg`. Its documentation does not say which variables of your shell the server gets, and that was not tested: keep the settings in `client.toml`.
+
+For the skill, copy `docs/agents/skills/lanternfish-search/` with both of its files to `$HOME/.agents/skills/`, or to `.agents/skills/` in a repository where it should apply:
+
+```bash
+mkdir -p "$HOME/.agents/skills"
+cp -R docs/agents/skills/lanternfish-search "$HOME/.agents/skills/"
+```
+
+The copy does not follow this repository: copy it again after an update.
+
+Tested with Codex CLI 0.180.0 on 2026-12-28: `codex mcp add` wrote that table and `codex mcp list` showed the entry. No session was started: that Codex CLI starts `lfrg` and finds the copied skill is from its documentation and was not tested.
 
 ## Check without an agent
 

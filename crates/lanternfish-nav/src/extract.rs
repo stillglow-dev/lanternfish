@@ -23,6 +23,7 @@ use std::ops::ControlFlow;
 
 use tree_sitter::{Node, ParseOptions, Parser, QueryCursor, QueryCursorOptions, StreamingIterator};
 
+use crate::imports;
 use crate::lang::Grammar;
 use crate::limits::{NavLimits, prescan};
 use crate::queries::{DefQuery, Spec, def_query, language, spec};
@@ -129,13 +130,16 @@ fn extract_with(
     let Some(defs) = run_query(dq, root, content, limits, &errors) else {
         return failed(Status::NodeBudget, callbacks);
     };
+    let has_errors = has_errors || !errors.is_empty();
+    let imports = imports::collect(grammar, root, content, has_errors);
     Extracted {
         record: NavRecord {
             status: Status::Ok,
-            has_errors: has_errors || !errors.is_empty(),
+            has_errors,
             defs,
             noncode,
             errors,
+            imports,
         },
         parse_callbacks: callbacks,
     }

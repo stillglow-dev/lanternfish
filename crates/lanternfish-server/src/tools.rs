@@ -16,9 +16,9 @@ use crate::core::Core;
 use crate::error::{ErrorCode, ToolError};
 use crate::explain::explain_query;
 use crate::file_tools::{
-    GLOB_DEFAULT_K, GlobArgs, ListRefsArgs, ListTreeArgs, MAX_READ_LINES, MAX_TREE_DEPTH,
-    ReadFileArgs, TreePaging, glob_fitted, list_refs_fitted, list_tree, list_tree_paged,
-    read_file_fitted,
+    GLOB_DEFAULT_K, GlobArgs, GlobPaging, ListRefsArgs, ListTreeArgs, MAX_READ_LINES,
+    MAX_TREE_DEPTH, ReadFileArgs, TreePaging, glob_paged, list_refs_fitted, list_tree,
+    list_tree_paged, read_file_fitted,
 };
 use crate::principal::Principal;
 use crate::search_code::{
@@ -600,6 +600,7 @@ const NAV_OMITS: &[(&str, &str)] = &[
         "the same for every answer of the tool",
     ),
     ("results.roles_filter", "the caller's own argument"),
+    ("results.imports_filter", "the caller's own argument"),
 ];
 
 /// Whether the answer `o` of `tool` for `args` is sent as its text alone:
@@ -634,7 +635,10 @@ pub fn output_on(
     args: &Value,
     structured: Value,
 ) -> ToolOutput {
-    let _text = TextOf::arm(arm);
+    let _text = match arm.is_lean() && matches!(asked_format(args), None | Some("grouped")) {
+        true => TextOf::style(Style::Grouped),
+        false => TextOf::arm(arm),
+    };
     let (text, text_whole) = text_and_whole(tool, args, &structured, arm.offers_tree_cursor());
     ToolOutput {
         structured,
@@ -659,8 +663,53 @@ fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, ToolError> {
     serde_json::to_value(v).map_err(|_| ToolError::internal())
 }
 
+fn asked_format(args: &Value) -> Option<&str> {
+    args.get("response_format").and_then(Value::as_str)
+}
+
+/// Take `response_format` out of a lean agent's `args` where it is absent
+/// or `grouped`, which no tool knows ([`Format`] is every arm's, and so are
+/// the errors that name its values): whether the text is the grouped one.
+/// The other two values stay in.
+fn take_grouped(args: &mut Value) -> Result<bool, ToolError> {
+    let Some(o) = args.as_object_mut() else {
+        // No arguments, or none that parse.
+        return Ok(true);
+    };
+    match o.get("response_format") {
+        None => Ok(true),
+        Some(Value::Null) => {
+            o.remove("response_format");
+            Ok(true)
+        }
+        Some(v) => match v.as_str() {
+            Some("grouped") => {
+                o.remove("response_format");
+                Ok(true)
+            }
+            Some("concise" | "detailed") => Ok(false),
+            _ => Err(ToolError::new(ErrorCode::InvalidArgument)
+                .detail(format!(
+                    "response_format must be \"grouped\", \"concise\" or \"detailed\", not {v}"
+                ))
+                .hint("see the tool's input schema")),
+        },
+    }
+}
+
+/// Take `cursor` out of `args`; `of` names where the answer had it.
+fn take_cursor(args: &mut Value, of: &str) -> Result<Option<String>, ToolError> {
+    match args.as_object_mut().and_then(|o| o.remove("cursor")) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(c)) => Ok(Some(c)),
+        Some(_) => Err(ToolError::new(ErrorCode::InvalidArgument)
+            .detail("cursor must be a string")
+            .hint(format!("pass {of} of the previous answer as it was given"))),
+    }
+}
+
 fn format_of(args: &Value) -> Format {
-    match args.get("response_format").and_then(Value::as_str) {
+    match asked_format(args) {
         Some("detailed") => Format::Detailed,
         _ => Format::Concise,
     }
@@ -800,6 +849,18 @@ fn call_checked(
     } else {
         (None, false)
     };
+    // The lean arm's agents get the grouped text unless they ask for one of
+    // the other two, for the whole call: what measures a page and what
+    // writes it. Every other call parses `response_format` as before.
+    let lean = !ui && set.arm().is_lean();
+    let (rest, grouped) = if lean {
+        let mut rest = rest.unwrap_or_else(|| args.clone());
+        let grouped = take_grouped(&mut rest)?;
+        (Some(rest), grouped)
+    } else {
+        (rest, false)
+    };
+    let _grouped = grouped.then(|| TextOf::style(Style::Grouped));
     let args = rest.as_ref().unwrap_or(args);
     // `context` is offered on the default arm only (web-ui.md §16.2): the
     // evaluation arms are frozen, so an agent there gets the refusal its
@@ -906,15 +967,7 @@ fn call_checked(
         // before, so `cursor` there is the unknown field it always was.
         "search_code" if search_paging => {
             let mut rest = args.clone();
-            let cursor = match rest.as_object_mut().and_then(|o| o.remove("cursor")) {
-                None | Some(Value::Null) => None,
-                Some(Value::String(c)) => Some(c),
-                Some(_) => {
-                    return Err(ToolError::new(ErrorCode::InvalidArgument)
-                        .detail("cursor must be a string")
-                        .hint("pass the cursor of the previous answer as it was given"));
-                }
-            };
+            let cursor = take_cursor(&mut rest, "the cursor")?;
             // `rank_eval` (ranking design §7.8, evaluation variants): taken
             // out and served only where the operator turned it on, on the
             // default arm, from an agent transport. Everywhere else it
@@ -963,6 +1016,11 @@ fn call_checked(
                 // without `ui`). TODO(web): the UI's calls get no budget
                 // page's cursor yet.
                 budget_cap: !ui,
+                // The lean arm's default, where the call says nothing: a
+                // null asks for every line.
+                lines_per_file: (lean && args.get("lines_per_file").is_none())
+                    .then_some(crate::search_code::LEAN_LINES_PER_FILE),
+                count_scope: grouped,
             };
             let mut a = parse::<SearchCodeArgs>(&rest)?;
             a.rank_eval = rank_eval;
@@ -973,24 +1031,34 @@ fn call_checked(
             &search_code_fitted(core, p, &parse::<SearchCodeArgs>(args)?, cancel, page)
                 .map_err(nav_sym)?,
         )?,
-        "glob" => to_value(&glob_fitted(
+        // The lean arm's agents page (`cursor`); everywhere else it stays
+        // in the arguments, the unknown field it always was.
+        "glob" if lean => {
+            let mut rest = args.clone();
+            let paging = GlobPaging {
+                cursor: take_cursor(&mut rest, "the cursor")?,
+                count_scope: grouped,
+            };
+            to_value(&glob_paged(
+                core,
+                p,
+                &parse::<GlobArgs>(&rest)?,
+                &cancel,
+                page,
+                Some(&paging),
+            )?)?
+        }
+        "glob" => to_value(&glob_paged(
             core,
             p,
             &parse::<GlobArgs>(args)?,
             &cancel,
             page,
+            None,
         )?)?,
         "list_tree" if tree_paging => {
             let mut rest = args.clone();
-            let cursor = match rest.as_object_mut().and_then(|o| o.remove("cursor")) {
-                None | Some(Value::Null) => None,
-                Some(Value::String(c)) => Some(c),
-                Some(_) => {
-                    return Err(ToolError::new(ErrorCode::InvalidArgument)
-                        .detail("cursor must be a string")
-                        .hint("pass results.cursor of the previous answer as it was given"));
-                }
-            };
+            let cursor = take_cursor(&mut rest, "results.cursor")?;
             let paging = TreePaging {
                 cursor,
                 text_args: Some(args.clone()),
@@ -1111,6 +1179,11 @@ fn call_checked(
             text_args.is_some(),
         )?)?,
         t if t.starts_with("lf_nav_") => {
+            // `from` and `imports` are the default arm's: elsewhere they
+            // are the unknown fields they always were.
+            if !set.arm().offers_import_labels() {
+                crate::nav::refuse_import_labels(args)?;
+            }
             crate::nav::call(core, set.deps(), p, t, args, cancel, nav_paging)?
         }
         _ => {
@@ -1172,19 +1245,50 @@ fn text_and_whole(
     let short = with_short_message(tool, args, structured);
     let shortened = matches!(short, std::borrow::Cow::Owned(_));
     let structured = short.as_ref();
+    // The grouped text that fits is the one measured.
+    if grouped_text() && !detailed {
+        let body = concise_for(tool, args, structured);
+        let facts = facts(tool, args, structured, false);
+        if body.len() + 1 + facts.len() <= MAX_TEXT_BYTES {
+            return (format!("{body}\n{facts}"), !shortened);
+        }
+    }
     let text = |v: &Value| {
         let body = if detailed {
             serde_json::to_string_pretty(v).unwrap_or_default()
         } else {
             concise_for(tool, args, v)
         };
-        cap_text(body, &facts(v), detailed)
+        let text_cut = !text_fits(tool, args, v);
+        let facts = facts(tool, args, v, text_cut);
+        match (text_cut && grouped_text() && !detailed)
+            .then(|| cut_lone_row(tool, args, v, &facts))
+            .flatten()
+        {
+            Some(text) => text,
+            None => cap_text(body, &facts, detailed),
+        }
     };
     let by_row = continues_after_a_row(tool).filter(|_| whole_rows);
     if text_fits(tool, args, structured) {
         return (text(structured), !shortened);
     }
     (cut_text(tool, args, structured, by_row, &text), false)
+}
+
+/// The grouped text of a `search_code` answer whose one row is longer than
+/// a text: as many of its lines as fit, and a header that counts those.
+/// `None` where that is not the answer ([`crate::lean_text::fewer_lines`]).
+fn cut_lone_row(tool: &str, args: &Value, v: &Value, facts: &str) -> Option<String> {
+    if tool != "search_code" {
+        return None;
+    }
+    let facts = capped_facts(facts);
+    let room = MAX_TEXT_BYTES.saturating_sub(facts.len() + TRUNCATED.len() + 1);
+    let fits = |v: &Value| concise_for(tool, args, v).len() <= room;
+    let short = crate::lean_text::fewer_lines(v, fits)?;
+    let body = concise_for(tool, args, &short);
+    Some(format!("{body}{TRUNCATED}\n{facts}"))
 }
 
 /// The text of an answer that does not fit [`MAX_TEXT_BYTES`] whole.
@@ -1198,7 +1302,7 @@ fn cut_text(
     let detailed = format_of(args) == Format::Detailed;
     if structured["truncation_reason"]["also"].is_null() {
         return match by_row {
-            Some(keys) => cut_after_a_row(tool, structured, detailed, keys),
+            Some(keys) => cut_after_a_row(tool, args, structured, detailed, keys),
             None => text(structured),
         };
     }
@@ -1210,10 +1314,13 @@ fn cut_text(
         return text(&plain);
     }
     if let Some(keys) = by_row {
-        return cut_after_a_row(tool, structured, detailed, keys);
+        return cut_after_a_row(tool, args, structured, detailed, keys);
     }
     let out = text(&plain);
-    let (short, full) = (facts(&plain), facts(structured));
+    let (short, full) = (
+        facts(tool, args, &plain, true),
+        facts(tool, args, structured, true),
+    );
     match out.strip_suffix(short.as_str()) {
         Some(body) if body.len() + full.len() <= MAX_TEXT_BYTES => format!("{body}{full}"),
         _ => out,
@@ -1306,6 +1413,7 @@ fn continues_after_a_row(tool: &str) -> Option<(&'static str, &'static str)> {
 /// many rows further on.
 fn cut_after_a_row(
     tool: &str,
+    args: &Value,
     v: &Value,
     detailed: bool,
     (rows_key, next_key): (&str, &str),
@@ -1342,7 +1450,7 @@ fn cut_after_a_row(
     };
     // The facts as `cap_text` keeps them, with the longest line to continue
     // at, so the right one always has room.
-    let end = facts(v);
+    let end = facts(tool, args, v, true);
     let longest = (1..=all.len()).map(|n| next_line(n).len()).max();
     let room = MAX_TEXT_BYTES
         .saturating_sub(longest.unwrap_or(0) + capped_facts(&end).len() + TRUNCATED.len() + 1);
@@ -1438,7 +1546,8 @@ pub(crate) fn row_text_len(tool: &str, args: &Value, row: &Value) -> usize {
 pub(crate) fn entry_text_len(args: &Value, s: &crate::meta::Skipped) -> usize {
     let len = |v: Value| match format_of(args) {
         Format::Detailed => serde_json::to_string_pretty(&v).map_or(MAX_TEXT_BYTES, |t| t.len()),
-        Format::Concise => facts(&v).len(),
+        // (A history answer's, which are the same for every tool.)
+        Format::Concise => facts("", args, &v, false).len(),
     };
     len(json!({"skipped": [s, s]})) - len(json!({"skipped": [s]}))
 }
@@ -1450,7 +1559,10 @@ pub(crate) fn text_len(tool: &str, args: &Value, structured: &Value) -> usize {
         Format::Detailed => {
             serde_json::to_string_pretty(structured).map_or(usize::MAX, |t| t.len())
         }
-        Format::Concise => concise_for(tool, args, structured).len() + 1 + facts(structured).len(),
+        Format::Concise => {
+            let facts = facts(tool, args, structured, false);
+            concise_for(tool, args, structured).len() + 1 + facts.len()
+        }
     }
 }
 
@@ -1504,14 +1616,20 @@ fn truncate_at(t: &str, max: usize) -> String {
     if t.len() <= max {
         return t.to_string();
     }
-    let mut end = max.saturating_sub(TRUNCATED.len());
-    while !t.is_char_boundary(end) {
-        end -= 1;
-    }
-    let end = written_out_across(t.as_bytes(), end).unwrap_or(end);
+    let end = cut_at(t, max.saturating_sub(TRUNCATED.len()));
     let mut out = t[..end].to_string();
     out.push_str(TRUNCATED);
     out
+}
+
+/// Where to cut `t` to at most `max` bytes of its own: at a character
+/// boundary, and not inside a character that is written out.
+pub(crate) fn cut_at(t: &str, max: usize) -> usize {
+    let mut end = max.min(t.len());
+    while !t.is_char_boundary(end) {
+        end -= 1;
+    }
+    written_out_across(t.as_bytes(), end).unwrap_or(end)
 }
 
 /// Where a character written `U+XXXX` (up to six digits, [`leading_name`])
@@ -1530,15 +1648,15 @@ fn written_out_across(t: &[u8], end: usize) -> Option<usize> {
     })
 }
 
-fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+pub(crate) fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
-fn n(v: &Value, k: &str) -> u64 {
+pub(crate) fn n(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(Value::as_u64).unwrap_or(0)
 }
 
-fn rows(v: &Value) -> &[Value] {
+pub(crate) fn rows(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
 
@@ -1546,7 +1664,7 @@ use crate::meta::starts::*;
 use crate::meta::{LOSSY_NOTE, Lines, leading_name, one_line_json};
 
 /// What a `cut_lines` note says.
-const LINE_CUT_NOTE: &str = "the line byte budget";
+pub(crate) const LINE_CUT_NOTE: &str = "the line byte budget";
 
 /// The concise rendering of the rows: readable `repo@ref:path:line` ids.
 /// [`facts`] follow them. File content is shown as it is, each line after
@@ -1557,9 +1675,24 @@ fn concise(tool: &str, env: &Value) -> String {
 }
 
 thread_local! {
-    /// Whether the texts made on this thread are a frozen arm's
-    /// ([`TextOf`]).
-    static FROZEN_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How the texts made on this thread are written ([`TextOf`]).
+    static STYLE: std::cell::Cell<Style> = const { std::cell::Cell::new(Style::Live) };
+}
+
+/// The style of the concise text. (A detailed text is the JSON in each.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Style {
+    /// A frozen arm's: the text it had when it was frozen ([`says_more`]).
+    Frozen,
+    /// Every other arm's.
+    Live,
+    /// The lean arm's agents', unless they ask for another format
+    /// ([`crate::lean_text`]).
+    Grouped,
+}
+
+fn grouped_text() -> bool {
+    STYLE.get() == Style::Grouped
 }
 
 /// While it lives, the texts made on this thread are those of one arm: a
@@ -1567,21 +1700,29 @@ thread_local! {
 /// ([`text_len`], from any module) and what writes it agree without being
 /// told the arm. Dropped, the thread makes the texts it made before.
 pub(crate) struct TextOf {
-    was: bool,
+    was: Style,
 }
 
 impl TextOf {
     /// The texts of `arm`.
     pub(crate) fn arm(arm: crate::toolset::Arm) -> Self {
+        Self::style(if arm.is_frozen() {
+            Style::Frozen
+        } else {
+            Style::Live
+        })
+    }
+
+    fn style(style: Style) -> Self {
         Self {
-            was: FROZEN_TEXT.replace(arm.is_frozen()),
+            was: STYLE.replace(style),
         }
     }
 }
 
 impl Drop for TextOf {
     fn drop(&mut self) {
-        FROZEN_TEXT.set(self.was);
+        STYLE.set(self.was);
     }
 }
 
@@ -1599,7 +1740,7 @@ impl Drop for TextOf {
 /// frozen, so its text is the one it had before these. Every one of them
 /// asks here, and nothing else does.
 fn says_more() -> bool {
-    !FROZEN_TEXT.get()
+    STYLE.get() != Style::Frozen
 }
 
 /// The mode of a file that is not executable: the one a row does not print.
@@ -1609,7 +1750,7 @@ const PLAIN_FILE_MODE: &str = "100644";
 const PATH_CUT_MARK: &str = " [path cut]";
 
 /// [`PATH_CUT_MARK`] of `row`, or nothing.
-fn path_cut(row: &Value) -> &'static str {
+pub(crate) fn path_cut(row: &Value) -> &'static str {
     if says_more() && row["path_cut"] == json!(true) {
         PATH_CUT_MARK
     } else {
@@ -1617,10 +1758,60 @@ fn path_cut(row: &Value) -> &'static str {
     }
 }
 
+/// What a `glob` row says after its path: that the path is cut, its kind
+/// where it is no file, and why its content is not searched.
+pub(crate) fn glob_marks(row: &Value) -> String {
+    let more = says_more();
+    let why = match (
+        row.get("reason").and_then(Value::as_str),
+        &row["searchable"],
+    ) {
+        (Some(x), _) => format!(" [not searchable: {x}]"),
+        (None, Value::Bool(false)) if more => " [not searchable]".to_string(),
+        _ => String::new(),
+    };
+    let kind = match s(row, "kind") {
+        "" | "file" => String::new(),
+        k if more => format!(" [{k}]"),
+        _ => String::new(),
+    };
+    format!("{}{kind}{why}", path_cut(row))
+}
+
+/// The lines of a `matches` row in line order, `(number, is it a match,
+/// text)`: the matching ones and the context around them.
+pub(crate) fn merged_lines(row: &Value) -> Vec<(u64, bool, &str)> {
+    let of = |key: &str, hit: bool| {
+        rows(&row[key]).iter().map(move |l| {
+            let (no, text) = (l[0].as_u64(), l[1].as_str());
+            (no.unwrap_or(0), hit, text.unwrap_or(""))
+        })
+    };
+    let mut all: Vec<_> = of("lines", true).chain(of("context", false)).collect();
+    all.sort_by_key(|x| x.0);
+    all
+}
+
 /// [`concise`] for the call's `args`: `list_refs` names the repository
-/// where the call named it otherwise.
+/// where the call named it otherwise. In the grouped text no file content
+/// breaks a line ([`crate::lean_text::escape_breaks`]).
 fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
+    let body = concise_rows(tool, args, env);
+    match grouped_text() {
+        true => crate::lean_text::escape_breaks(body),
+        false => body,
+    }
+}
+
+fn concise_rows(tool: &str, args: &Value, env: &Value) -> String {
     let r = &env["results"];
+    let rows_of = |tool| crate::lean_text::rows_of(tool, env);
+    if let Some(mut out) = grouped_text().then(|| rows_of(tool)).flatten() {
+        if out.is_empty() {
+            out.push(AT_NO_RESULTS.into());
+        }
+        return out.join();
+    }
     let mut out = Lines::default();
     let more = says_more();
     match tool {
@@ -1637,35 +1828,13 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
         "search_code" => {
             for row in rows(r) {
                 let id = format!("{}@{}", s(row, "repo"), s(row, "ref"));
-                if let Some(lines) = row.get("lines").and_then(Value::as_array) {
+                if row.get("lines").is_some_and(Value::is_array) {
                     // Matched lines `path:n:` and context lines `path-n-`,
                     // merged in line order, grep style; `--` between blocks.
-                    let none = Vec::new();
-                    let ctx = row
-                        .get("context")
-                        .and_then(Value::as_array)
-                        .unwrap_or(&none);
-                    let mut all: Vec<(u64, bool, &str)> = lines
-                        .iter()
-                        .map(|l| {
-                            (
-                                l[0].as_u64().unwrap_or(0),
-                                true,
-                                l[1].as_str().unwrap_or(""),
-                            )
-                        })
-                        .chain(ctx.iter().map(|l| {
-                            (
-                                l[0].as_u64().unwrap_or(0),
-                                false,
-                                l[1].as_str().unwrap_or(""),
-                            )
-                        }))
-                        .collect();
-                    all.sort_by_key(|x| x.0);
+                    let gaps = !rows(&row["context"]).is_empty();
                     let mut prev: Option<u64> = None;
-                    for (no, hit, text) in all {
-                        if !ctx.is_empty() && prev.is_some_and(|p| no > p + 1) {
+                    for (no, hit, text) in merged_lines(row) {
+                        if gaps && prev.is_some_and(|p| no > p + 1) {
                             out.push(AT_GAP.to_string());
                         }
                         prev = Some(no);
@@ -1733,25 +1902,12 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
         }
         "glob" => {
             for row in rows(r) {
-                let why = match (
-                    row.get("reason").and_then(Value::as_str),
-                    &row["searchable"],
-                ) {
-                    (Some(x), _) => format!(" [not searchable: {x}]"),
-                    (None, Value::Bool(false)) if more => " [not searchable]".to_string(),
-                    _ => String::new(),
-                };
-                let kind = match s(row, "kind") {
-                    "" | "file" => String::new(),
-                    k if more => format!(" [{k}]"),
-                    _ => String::new(),
-                };
                 out.push(format!(
-                    "{}@{}:{}{}{kind}{why}",
+                    "{}@{}:{}{}",
                     s(row, "repo"),
                     s(row, "ref"),
                     s(row, "path"),
-                    path_cut(row)
+                    glob_marks(row)
                 ));
             }
         }
@@ -2005,12 +2161,48 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
     out.join()
 }
 
+/// Where a `skipped[]` entry is, with its count and how far it walked: each
+/// that it has, behind a space. `of_ref`: how the text writes a ref.
+pub(crate) fn skipped_place(sk: &Value, of_ref: impl Fn(&str) -> &str) -> String {
+    let sc = &sk["scope"];
+    let at = match (sc.get("repo"), sc.get("ref")) {
+        (Some(r), Some(f)) => {
+            let f = of_ref(f.as_str().unwrap_or(""));
+            format!(" {}@{f}", r.as_str().unwrap_or(""))
+        }
+        (Some(r), None) => format!(" {}", r.as_str().unwrap_or("")),
+        (None, Some(f)) => format!(" {}", of_ref(f.as_str().unwrap_or(""))),
+        (None, None) => String::new(),
+    };
+    let count = sk
+        .get("count")
+        .and_then(Value::as_u64)
+        .map(|c| format!(" ({c})"))
+        .unwrap_or_default();
+    let until = sk
+        .get("walked_until")
+        .and_then(Value::as_i64)
+        .filter(|_| says_more())
+        .map(|t| format!(" walked_until {t}"))
+        .unwrap_or_default();
+    format!("{at}{count}{until}")
+}
+
 /// The envelope facts, one per line: `complete: false (…)`, each
 /// `skipped:` entry, and `snapshot:`. Each stays one line whatever its
 /// values hold ([`crate::meta::one_line`]).
-fn facts(env: &Value) -> String {
+///
+/// In the grouped text `answer:`, how whole the answer is, comes first and
+/// stands for `complete: false`, and entries that say the same share a line
+/// ([`crate::lean_text`]). `text_cut`: the text they end does not hold the
+/// whole answer, which only that line says.
+fn facts(tool: &str, args: &Value, env: &Value, text_cut: bool) -> String {
     let mut out = Vec::new();
     let more = says_more();
+    let grouped = grouped_text();
+    if grouped {
+        out.push(crate::lean_text::status(tool, args, env, text_cut));
+    }
     // First, so a cut text keeps it (the head of the facts survives).
     // `search_code`'s is in the envelope (its `results` is an array).
     let cursor = env["results"]
@@ -2044,7 +2236,7 @@ fn facts(env: &Value) -> String {
             }
         });
     }
-    if env["complete"] == json!(false) {
+    if !grouped && env["complete"] == json!(false) {
         let why = &env["truncation_reason"];
         out.push(format!(
             "{AT_COMPLETE}false{}",
@@ -2061,33 +2253,20 @@ fn facts(env: &Value) -> String {
             }
         ));
     }
-    for sk in rows(&env["skipped"]) {
-        let sc = &sk["scope"];
-        let at = match (sc.get("repo"), sc.get("ref")) {
-            (Some(r), Some(f)) => {
-                format!(" {}@{}", r.as_str().unwrap_or(""), f.as_str().unwrap_or(""))
-            }
-            (Some(r), None) => format!(" {}", r.as_str().unwrap_or("")),
-            (None, Some(f)) => format!(" {}", f.as_str().unwrap_or("")),
-            (None, None) => String::new(),
-        };
-        let count = sk
-            .get("count")
-            .and_then(Value::as_u64)
-            .map(|c| format!(" ({c})"))
-            .unwrap_or_default();
-        let until = sk
-            .get("walked_until")
-            .and_then(Value::as_i64)
-            .filter(|_| more)
-            .map(|t| format!(" walked_until {t}"))
-            .unwrap_or_default();
-        out.push(format!(
-            "{AT_SKIPPED}{}{at}{count}{until}; {}: {}",
-            s(sk, "reason"),
-            s(&sk["suggested"], "param"),
-            s(&sk["suggested"], "hint")
-        ));
+    if grouped {
+        out.extend(crate::lean_text::skipped(env));
+        let note = crate::lean_text::written_out_note(tool, env, text_cut);
+        out.extend(note.map(|n| format!("{AT_NOTE}{n}")));
+    } else {
+        for sk in rows(&env["skipped"]) {
+            out.push(format!(
+                "{AT_SKIPPED}{}{}; {}: {}",
+                s(sk, "reason"),
+                skipped_place(sk, |full| full),
+                s(&sk["suggested"], "param"),
+                s(&sk["suggested"], "hint")
+            ));
+        }
     }
     if let Some(h) = env.get("skipped_hint").and_then(Value::as_str) {
         out.push(format!("{AT_NOTE}{h}"));
@@ -2139,6 +2318,12 @@ pub fn http_status(code: ErrorCode) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The facts of the texts these tests are of, which are the same for
+    /// every tool and call.
+    fn facts(env: &Value) -> String {
+        super::facts("", &Value::Null, env, false)
+    }
 
     /// The text alone.
     fn text_of(tool: &str, args: &Value, structured: &Value, whole_rows: bool) -> String {

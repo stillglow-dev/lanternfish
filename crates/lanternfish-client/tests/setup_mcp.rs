@@ -817,6 +817,41 @@ fn repin_changes_only_the_pin() {
     assert!(lines(&r)[0].get("result").is_some(), "{}", r.out());
 }
 
+/// `text_only` is the user's choice, not the server's: a new line from the
+/// operator and a new pin both keep it.
+#[test]
+fn setup_and_repin_keep_text_only() {
+    let c = self_signed(&["127.0.0.1", "localhost"], false);
+    let srv = tls_server(
+        server_config(vec![c.der.clone()], c.key.clone_key()),
+        stub(200),
+    );
+    let (dir, mut sys) = home();
+    let line = bundle(srv.port, &pin_of(&c), TOK);
+    let pin = pin_of(&c);
+    let toml = cfg_dir(dir.path()).join("client.toml");
+    let read = || std::fs::read_to_string(&toml).unwrap();
+    assert_eq!(lfrg_with(&mut sys, &["setup", &line]).code, 0);
+    assert!(!read().contains("text_only"), "{}", read());
+    for value in [true, false] {
+        let set = format!("text_only = {value}\n");
+        for again in [
+            ["setup", line.as_str()].as_slice(),
+            &["setup", "--repin", &pin],
+        ] {
+            let without: String = read()
+                .lines()
+                .filter(|l| !l.starts_with("text_only"))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            std::fs::write(&toml, without + &set).unwrap();
+            let r = lfrg_with(&mut sys, again);
+            assert_eq!(r.code, 0, "{}", r.err());
+            assert!(read().contains(&set), "{}: {}", again[1], read());
+        }
+    }
+}
+
 #[test]
 fn login_refuses_a_pinned_config() {
     let (dir, mut sys) = home();

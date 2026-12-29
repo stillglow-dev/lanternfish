@@ -1006,6 +1006,7 @@ pub fn read_commit(
             skipped: env.skipped,
             skipped_hint: env.skipped_hint,
             query_note: env.query_note,
+            scope_repos: env.scope_repos,
             before: env.before,
             cursor: env.cursor,
             results,

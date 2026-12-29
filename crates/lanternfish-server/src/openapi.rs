@@ -851,6 +851,19 @@ fn components(toolset: &Toolset) -> Value {
             },
         },
     });
+    // What the lean arm's agents alone are sent (`/v1/tools/` is one).
+    if toolset.arm().is_lean() {
+        let answer = &mut doc["schemas"]["ToolAnswer"]["properties"];
+        answer["scope_repos"] = json!({
+            "type": "integer",
+            "minimum": 0,
+            "description": "search_code and glob, with response_format grouped: how many \
+                repositories you can see the call was over",
+        });
+        answer["before"]["description"] = json!("search_code and glob pages reached with a cursor");
+        answer["cursor"]["description"] =
+            json!("search_code and glob: pass as cursor for the next page");
+    }
     // A frozen arm's document never changes (D44 item 2).
     if !toolset.arm().is_frozen() {
         doc["schemas"]["ToolAnswer"]["properties"]["query_note"] = json!({

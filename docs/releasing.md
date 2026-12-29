@@ -9,7 +9,7 @@ What a release holds, and how users check it, is in the operator guide (§1.1, "
 | # | Step | Where | Manual? |
 |---|---|---|---|
 | 0 | The release key is in `ops/release/allowed_signers` (once, and when it changes) | a commit | yes |
-| 1 | Set the version in `Cargo.toml` (`[workspace.package]`), commit, land on `main` | a commit | yes |
+| 1 | Set the version in `Cargo.toml` (`[workspace.package]`) and the same version in `docs/agents/gemini-extension.json` (a test holds the two equal), commit, land on `main` | a commit | yes |
 | 1a | The macOS tests have passed on that commit | GitHub Actions or a Mac | yes (nothing checks it for you) |
 | 2 | Run the release workflow on that commit | GitHub Actions | started by hand, then automatic |
 | 3 | Download its artifact | your machine | yes |
@@ -19,13 +19,15 @@ What a release holds, and how users check it, is in the operator guide (§1.1, "
 
 ### 0. The release key
 
-`ops/release/allowed_signers` lists the release keys, one or two (a primary and a backup), each as
+`ops/release/allowed_signers` lists the release keys, one or two (a primary and a backup). Today it lists one, the primary; a second may be added later. Each is a line
 
 ```
 release@lanternfish.io namespaces="lanternfish-release,lanternfish-installer" ssh-ed25519 AAAA...
 ```
 
 (or `sk-ssh-ed25519@openssh.com` for a hardware key). The key signs two things, each in its own namespace: the `MANIFEST` (`lanternfish-release`) and `install.sh` (`lanternfish-installer`), so one signature can never pass as the other. A key listed for `lanternfish-release` only cannot sign the installer, and `release-finish.sh` refuses it. Until a key is listed, `scripts/release-sign.sh` refuses every key and no release can be signed. Publish the key line out of band as well (release notes, the site), so a user can compare it in two places.
+
+**When a key is taken out.** An installer that is already published stays as it is: its bytes are signed, and it goes on carrying the keys of its own release. `ops/release/retired_installers` lists each published installer that carries a key which `allowed_signers` no longer lists, one line for each installer and key: the version, the SHA-256 of its `install.sh`, `signed` or `carried`, and the key. `signed` says that this key signed the installer; `carried` says that the installer has the key among its release keys and was signed with a key that is still listed. The site's build reads the file beside `allowed_signers`, and refuses to serve an older installer with such a key and no line. For the site's build, `allowed_signers` is taken at the release's tag. The retired list is taken from a named commit of `main` at or after that tag, and only after `git diff v<version> <commit> -- ops/release/allowed_signers` shows nothing: the tag of 0.2.2 does not have the file, which came to `main` after it. Record that commit with the deploy. When a key is taken out later, add its lines in the same commit, with the SHA-256 of the installer as the site and the GitHub release serve it (the two must agree). A line is for that one file and never admits a new installer: a new one is signed with a listed key and carries only listed keys.
 
 ### 1. The version
 
@@ -156,7 +158,7 @@ Nothing else is published: no image archive, no registry image, no source archiv
 
 ## What is manual
 
-- Listing the release key (step 0) and keeping the private keys (or hardware keys) safe: each under a passphrase, the backup away from the machine that signs.
+- Listing the release key (step 0) and keeping the private keys (or hardware keys) safe: each under a passphrase, and a backup, when there is one, away from the machine that signs.
 - Setting the version and landing the release commit.
 - Starting the workflow, and downloading its artifact.
 - Signing: `release-finish.sh` runs on the maintainer's machine with the key; the workflow never sees it.
@@ -166,7 +168,9 @@ Nothing else is published: no image archive, no registry image, no source archiv
 
 ## What has been run, and what has not
 
-**v0.2.0** was published on 2026-12-17 with these steps. The workflow built the Linux files on GitHub, and the macOS client was built on the maintainer's Mac. The maintainer signed the `MANIFEST` and the installer with the release key, listed in `ops/release/allowed_signers`. The clean-machine tests passed on the signed files. The files were published by hand, each compared with the signed one, then the Homebrew formula, and `ops/release/homebrew-check.sh published` passed. On 2026-12-18 the signature and checksum commands of the install page were run on Debian 13 against the published files. 0.1.0 was unsigned. What it did not show is under "Not tested".
+**v0.2.0** was published on 2026-12-17 with these steps. The workflow built the Linux files on GitHub, and the macOS client was built on the maintainer's Mac. The maintainer signed the `MANIFEST` and the installer with the release key of that time, which `ops/release/allowed_signers` listed at the tag `v0.2.0` and no longer lists. The clean-machine tests passed on the signed files. The files were published by hand, each compared with the signed one, then the Homebrew formula, and `ops/release/homebrew-check.sh published` passed. On 2026-12-18 the signature and checksum commands of the install page were run on Debian 13 against the published files. 0.1.0 was unsigned. What it did not show is under "Not tested".
+
+**v0.2.1** (published on 2026-12-28) and **v0.2.2** (2026-12-29) are signed with the key that `ops/release/allowed_signers` now lists alone. The installer of v0.2.1 still carries the key that was taken out, and the installer of v0.2.0 was signed with it: both are in `ops/release/retired_installers` (step 0). This section does not yet say which of the steps above were run for these two releases.
 
 ### Before v0.2.0
 

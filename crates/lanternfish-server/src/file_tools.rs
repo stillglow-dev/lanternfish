@@ -19,7 +19,7 @@
 //! are counted in a `non_utf8_path` `skipped[]` entry and make the answer
 //! `complete: false`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -709,7 +709,7 @@ pub fn glob(
     a: &GlobArgs,
     cancel: &CancelToken,
 ) -> Result<Envelope<Vec<GlobRow>>, ToolError> {
-    glob_fitted(core, p, a, cancel, None)
+    glob_paged(core, p, a, cancel, None, None)
 }
 
 /// The truncation hint of a `glob` answer that one page does not hold
@@ -720,15 +720,94 @@ pub const GLOB_PAGE_HINT: &str = "response size cap: narrow the pattern or scope
 /// more.
 pub const GLOB_PAGE_K_HINT: &str = "response size cap: narrow the pattern or scope.repos";
 
+/// The truncation hint of a `glob` page that `k` cut and that has a cursor.
+pub const GLOB_K_CURSOR_HINT: &str =
+    "more paths matched: pass cursor for the next page, or raise k, or narrow the pattern";
+
+/// The truncation hint of a `glob` page that a size limit cut and that has
+/// a cursor.
+pub const GLOB_CAP_CURSOR_HINT: &str =
+    "response size cap: pass cursor for the next page, or narrow the pattern or scope.repos";
+
+/// The truncation hint of a `glob` page with a cursor where a budget also
+/// left refs unlisted: the cursor reaches the paths found, and no others.
+pub const GLOB_BUDGET_CURSOR_HINT: &str = "pass cursor for the rest of the paths found; see \
+     skipped[] for the refs not listed, and narrow scope.repos or refs for those";
+
+/// The truncation hint of a `glob` answer that the listing budget stopped
+/// and that has no cursor, where other pages have one.
+pub const GLOB_BUDGET_LAST_HINT: &str = "no cursor: every path found is shown; for the refs \
+     skipped[] lists as not listed, call again with scope.repos or refs naming those";
+
+/// [`GLOB_BUDGET_LAST_HINT`] of an answer that the time budget stopped: a
+/// repeat finds the trees it listed ready, and gets further.
+pub const GLOB_TIME_LAST_HINT: &str = "no cursor: the time budget stopped the listing; for the \
+     refs skipped[] lists as not listed, repeat this call with the same arguments, or name fewer \
+     in scope.repos or refs";
+
+/// Why a ref was not listed, where the time of the call ended.
+const TIME_BUDGET: &str = "time budget";
+
+/// How a `glob` call pages: the lean arm's agents. Elsewhere no answer
+/// carries a cursor, and `cursor` is not an argument at all.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GlobPaging {
+    /// The `cursor` argument: the previous page's `cursor`.
+    pub cursor: Option<String>,
+    /// The envelope says how many repositories the call is over
+    /// ([`Envelope::scope_repos`]).
+    pub count_scope: bool,
+}
+
+/// Where a `glob` page resumes, stored under the lease (never sent): the
+/// last returned row by names, its path whole where the row shows it cut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct GlobResume {
+    repo: String,
+    #[serde(rename = "ref")]
+    ref_name: String,
+    path: String,
+}
+
+/// The cursor's argument digest: the pattern, `scope.repos` and `refs` as
+/// given. `k`, `snapshot` and `response_format` may change between pages.
+fn glob_digest(a: &GlobArgs, repos: Option<&[String]>) -> [u8; 32] {
+    fn field(h: &mut blake3::Hasher, b: &[u8]) {
+        h.update(&(b.len() as u64).to_le_bytes());
+        h.update(b);
+    }
+    let mut h = blake3::Hasher::new_derive_key("lanternfish-glob-cursor-v1");
+    field(&mut h, a.pattern.as_bytes());
+    for list in [repos, a.refs.as_deref()] {
+        match list {
+            Some(list) => {
+                field(&mut h, b"+");
+                field(&mut h, &(list.len() as u64).to_le_bytes());
+                list.iter().for_each(|x| field(&mut h, x.as_bytes()));
+            }
+            None => field(&mut h, b"-"),
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
 /// [`glob`]; with `page` (what an agent's call asked) trailing rows are
 /// left out until the answer fits one page ([`crate::page`]), as the
-/// response size cap leaves them out.
-pub(crate) fn glob_fitted(
+/// response size cap leaves them out; with `paging` a page that leaves out
+/// rows it found carries a cursor.
+///
+/// A page after a cursor lists the same refs again, on the cursor's pinned
+/// snapshot and through the caller's view as it is now, and leaves out the
+/// rows at or before the cursor's in the answer's one order `(repo, ref,
+/// path)`. So the pages hold every row once, and a ref that a budget left
+/// unlisted is in `skipped[]` of each page it was not listed for.
+pub(crate) fn glob_paged(
     core: &Core,
     p: &Principal,
     a: &GlobArgs,
     cancel: &CancelToken,
     page: Option<Asked<'_>>,
+    paging: Option<&GlobPaging>,
 ) -> Result<Envelope<Vec<GlobRow>>, ToolError> {
     let repos = a.scope.as_ref().and_then(|s| s.repos.as_deref());
     crate::search_code::check_lists(repos, a.refs.as_deref())?;
@@ -737,8 +816,24 @@ pub(crate) fn glob_fitted(
     if k == 0 || k > MAX_K {
         return Err(invalid_arg(format!("k must be 1..={MAX_K}")));
     }
-    let ctx = core.begin(p, a.snapshot.as_deref())?;
+    let digest = glob_digest(a, repos);
+    let (ctx, resume) = match paging.and_then(|pg| pg.cursor.as_deref()) {
+        // The refusals are `list_tree`'s (lease.rs).
+        Some(cur) => {
+            let (ctx, r) = core.begin_cursor(p, cur, GLOB, &digest, a.snapshot.as_deref())?;
+            let r: GlobResume = serde_json::from_str(&r).map_err(|_| ToolError::internal())?;
+            (ctx, Some(r))
+        }
+        None => (core.begin(p, a.snapshot.as_deref())?, None),
+    };
+    let cursors = paging.is_some();
     let scope = ctx.scope_where(repos, a.refs.as_deref(), &|_| true)?;
+    // Now: the answer's own names join the set later.
+    let scope_repos = paging
+        .filter(|pg| pg.count_scope)
+        .map(|_| ctx.scope_repos());
+    // The rows of the earlier pages, under the caller's view as it is now.
+    let mut before = 0u64;
     let mut rows: Vec<GlobRow> = Vec::new();
     // The first `k` rows in canonical order, and one more to tell that
     // there are more.
@@ -772,7 +867,7 @@ pub(crate) fn glob_fitted(
         if cut.is_none() {
             match cancel.check() {
                 Some(Stop::Cancelled) => return Err(ToolError::new(ErrorCode::Cancelled)),
-                Some(Stop::Deadline) => cut = Some("time budget"),
+                Some(Stop::Deadline) => cut = Some(TIME_BUDGET),
                 None => {}
             }
         }
@@ -805,8 +900,19 @@ pub(crate) fn glob_fitted(
             skipped.push(not_looked_at("listing budget"));
             continue;
         }
+        // Is a path of this ref on an earlier page?
+        let seen = |path: &str| {
+            resume.as_ref().is_some_and(|r| {
+                (repo.as_bytes(), rname.as_bytes(), path.as_bytes())
+                    <= (r.repo.as_bytes(), r.ref_name.as_bytes(), r.path.as_bytes())
+            })
+        };
         for i in &tree.items {
             if i.kind != ItemKind::Dir && g.matches(&i.path) {
+                if seen(&i.path) {
+                    before += 1;
+                    continue;
+                }
                 rows.push(GlobRow {
                     repo: repo.to_string(),
                     ref_name: rname.to_string(),
@@ -834,10 +940,17 @@ pub(crate) fn glob_fitted(
         }
     }
     keep_first(&mut rows);
-    let mut truncation = cut.map(|_| TruncationReason {
+    let mut truncation = cut.map(|why| TruncationReason {
         also: Vec::new(),
         kind: Truncation::Budget,
-        hint: Some("see skipped[] for the refs not listed; narrow scope.repos or refs".into()),
+        hint: Some(
+            match (cursors, why) {
+                (false, _) => "see skipped[] for the refs not listed; narrow scope.repos or refs",
+                (true, TIME_BUDGET) => GLOB_TIME_LAST_HINT,
+                (true, _) => GLOB_BUDGET_LAST_HINT,
+            }
+            .into(),
+        ),
     });
     let k_cut = rows.len() > k;
     if k_cut {
@@ -857,14 +970,25 @@ pub(crate) fn glob_fitted(
     };
     let mut used = crate::meta::note_bytes(query_note);
     let mut keep = rows.len();
+    // The whole path of each row that shows it cut, for the cursor.
+    let mut whole: HashMap<usize, String> = HashMap::new();
+    // As in `list_tree`: room for the cursor, and never a page without a
+    // row.
+    let reserve = if cursors { TREE_CURSOR_RESERVE } else { 0 };
     for (n, r) in rows.iter_mut().enumerate() {
-        (r.path, r.path_cut) = cut_path(&r.path);
+        let (path, path_cut) = cut_path(&r.path);
+        let was = std::mem::replace(&mut r.path, path);
+        r.path_cut = path_cut;
         used += row_bytes(r);
-        if used > b.response_bytes {
+        if used + reserve > b.response_bytes && !(cursors && n == 0) {
             keep = n;
             break;
         }
+        if path_cut {
+            whole.insert(n, was);
+        }
     }
+    let size_cut = keep < rows.len();
     if keep < rows.len() {
         rows.truncate(keep);
         // With both cuts no other `k` shows more. A frozen arm keeps its
@@ -882,7 +1006,27 @@ pub(crate) fn glob_fitted(
     // The answer of the first `n` rows.
     let answer = |n: usize| {
         let mut truncation = truncation.clone();
-        if n < rows.len() {
+        // Rows were found that this page does not hold.
+        let more = cursors && n > 0 && (k_cut || size_cut || n < rows.len());
+        if more {
+            // The cursor reaches them all: where a size ends the page, the
+            // rows after `k` too, so `k` is not named.
+            let sized = size_cut || n < rows.len();
+            let hint = match (cut.is_some(), sized) {
+                (true, _) => GLOB_BUDGET_CURSOR_HINT,
+                (false, true) => GLOB_CAP_CURSOR_HINT,
+                (false, false) => GLOB_K_CURSOR_HINT,
+            };
+            truncation = Some(match (sized, cut.is_some()) {
+                (true, budget) => {
+                    TruncationReason::new(Truncation::Cap, hint).and(Truncation::Budget, budget)
+                }
+                (false, true) => {
+                    TruncationReason::new(Truncation::Budget, hint).and(Truncation::KLimit, true)
+                }
+                (false, false) => TruncationReason::new(Truncation::KLimit, hint),
+            });
+        } else if n < rows.len() {
             let hint = if k_cut {
                 GLOB_PAGE_K_HINT
             } else {
@@ -904,8 +1048,12 @@ pub(crate) fn glob_fitted(
         }
         let complete = truncation.is_none() && !short;
         let mut env = Envelope::of(&ctx, complete, truncation, skipped, rows[..n].to_vec());
-        env.absence(n == 0);
+        env.absence(n == 0 && before == 0);
         env.query_note = query_note;
+        env.scope_repos = scope_repos;
+        env.before = resume.as_ref().map(|_| before);
+        // Its bytes, until the page is known.
+        env.cursor = more.then(cursor_placeholder);
         env
     };
     // Every row is of a ref in the call's scope, so a page of fewer rows
@@ -917,7 +1065,20 @@ pub(crate) fn glob_fitted(
         }
         None => rows.len(),
     };
-    Ok(answer(n))
+    let mut env = answer(n);
+    if env.cursor.is_some()
+        && let Some(last) = n.checked_sub(1)
+    {
+        let row = &rows[last];
+        let r = GlobResume {
+            repo: row.repo.clone(),
+            ref_name: row.ref_name.clone(),
+            path: whole.remove(&last).unwrap_or_else(|| row.path.clone()),
+        };
+        let r = serde_json::to_string(&r).map_err(|_| ToolError::internal())?;
+        env.cursor = Some(core.put_cursor(p, &ctx, GLOB, digest, r)?);
+    }
+    Ok(env)
 }
 
 // ------------------------------------------------------------- list_refs

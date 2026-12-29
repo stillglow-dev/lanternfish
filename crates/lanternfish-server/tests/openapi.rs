@@ -116,8 +116,9 @@ const PRE_R67_OPENAPI_SHA256: [(Arm, &str, &str); 2] = [
         "openapi_deps1.json",
         // Pre-R67, version 0.1.0: b7ff4b75cbbe37a8f88a098e7c42087744243b1eceaa05047607ceef681e74f9
         // (D105: only info.version moved, to 0.2.0: 92e856db29890f23894bbd8496bfbe2b536d6f313df83501180db5673a99e1a4;
-        // then to 0.2.1)
-        "6bfa73f45d6dde1e3a7d7db39052c8e910eb4c7b44f6c99da455ec6e7d977d57",
+        // then to 0.2.1: 6bfa73f45d6dde1e3a7d7db39052c8e910eb4c7b44f6c99da455ec6e7d977d57;
+        // then to 0.2.2)
+        "ab618f31b4e1261da88d537dcec530752c14af7000ceab0bac688a691ee02c97",
     ),
     (
         Arm::Default,
@@ -127,8 +128,9 @@ const PRE_R67_OPENAPI_SHA256: [(Arm, &str, &str); 2] = [
         // D105, only info.version moved, to 0.2.0: 241c23cffbc9d831b3d0d03737433852b1055afa9397ecf994a1ab098d2762f9
         // Then only ToolAnswer's `query_note` was added: 9c2a91f47c6f3e32aff2989718744a7af798fb33e08a024de6abc64d7ecbc9cc
         // Then only the tool error's `query_note` was added: f75c0b915fef3b9d938b2277e94345950e2382478e2aec8bd86358132ecf918f
-        // (then only info.version moved, to 0.2.1)
-        "7996ca2b80e328868d8fed37da045b1ea1d1b62947d096d6ff88dc726134e523",
+        // Then only info.version moved, to 0.2.1: 7996ca2b80e328868d8fed37da045b1ea1d1b62947d096d6ff88dc726134e523
+        // (then only info.version moved, to 0.2.2)
+        "f3ee7f665dcf39f940e7f11071346075bbf2b82e7a6f7fa92ff9cda5c1ccf8a3",
     ),
 ];
 
@@ -910,4 +912,23 @@ fn a_server_that_is_not_ready_answers_as_documented() {
             .unwrap()
             .contains(&json!(String::from_utf8_lossy(&r.body)))
     );
+}
+
+/// What only the lean arm's agents are sent, the number of repositories in
+/// scope and `glob`'s cursor, is described in its document and in no other.
+#[test]
+fn the_lean_document_alone_describes_the_lean_answers() {
+    for (what, t) in all_toolsets() {
+        let doc = describe(&t);
+        let lean = t.arm() == Arm::Lean;
+        let answer = &doc["components"]["schemas"]["ToolAnswer"]["properties"];
+        assert_eq!(answer.get("scope_repos").is_some(), lean, "{what}");
+        for key in ["before", "cursor"] {
+            let says = answer[key]["description"].as_str().unwrap();
+            assert!(says.contains("search_code"), "{what}: {says}");
+            assert_eq!(says.contains("glob"), lean, "{what}: {says}");
+        }
+        let glob = &request_schema(&doc, "glob")["properties"];
+        assert_eq!(glob.get("cursor").is_some(), lean, "{what}");
+    }
 }

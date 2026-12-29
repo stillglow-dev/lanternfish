@@ -1355,6 +1355,10 @@ pub fn held_skip(repo: &str, h: &RepoHeld) -> Skipped {
     )
 }
 
+/// The hint of `no_visible_default` for a visible repo with no branch or
+/// tag (A1): there is nothing in it to search.
+pub(crate) const NO_REFS_HINT: &str = "the repository has no branches or tags on its code host";
+
 /// The cause of a host-made unavailability (D37).
 fn unavailable_cause(why: Unavailable) -> &'static str {
     match why {
@@ -1468,6 +1472,16 @@ impl Ctx {
         if let Some(r) = repo {
             set.insert(r.to_string());
         }
+    }
+
+    /// How many repositories this request scoped so far. Right after
+    /// [`Ctx::scope_where`] those are the repositories the call is over:
+    /// visible ones that its filters keep, and never one it named that is
+    /// hidden or missing. Later the set can hold more
+    /// ([`Ctx::widen_scope_to_answer`]).
+    pub(crate) fn scope_repos(&self) -> u64 {
+        let g = self.lag_scope.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map_or(0, |set| set.len() as u64)
     }
 
     /// Widen a scoped request to every repo its answer names (second leak
@@ -2146,13 +2160,8 @@ impl Ctx {
                         .empty_repos
                         .iter()
                         .filter(|id| !p.behind_repos.contains_key(*id))
-                        .map(|id| {
-                            (
-                                id,
-                                "the repository has no branches or tags on its code host",
-                            )
-                        });
-                    for (id, hint) in empty.filter(|(id, _)| keep(id)) {
+                        .filter(|id| keep(id));
+                    for id in empty {
                         skipped.push(Skipped::new(
                             "no_visible_default",
                             SkipScope {
@@ -2160,7 +2169,7 @@ impl Ctx {
                                 ref_name: None,
                             },
                             "refs",
-                            hint.to_string(),
+                            NO_REFS_HINT.to_string(),
                         ));
                     }
                 }
