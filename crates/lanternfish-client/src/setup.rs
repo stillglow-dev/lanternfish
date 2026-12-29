@@ -194,6 +194,9 @@ fn render_config(c: &Config) -> String {
     if let Some(b) = c.pin_chain {
         o.push_str(&format!("pin_chain = {b}\n"));
     }
+    if let Some(b) = c.text_only {
+        o.push_str(&format!("text_only = {b}\n"));
+    }
     if let Some(cmd) = &c.token_command {
         let items: Vec<String> = cmd.iter().map(|a| toml_str(a)).collect();
         o.push_str(&format!("token_command = [{}]\n", items.join(", ")));
@@ -453,6 +456,8 @@ fn fresh(sys: &mut dyn Sys, cli: &crate::cli::SetupCli, cfg: &Config) -> Result<
         pin: Some(p.fingerprint()),
         pin_chain: Some(p.chain),
         ca_file,
+        // The user's choice for their agent, not a setting of the server.
+        text_only: cfg.text_only,
         ..Config::default()
     };
     let cfg_path = write_private(&dir, "client.toml", render_config(&new).as_bytes())?;

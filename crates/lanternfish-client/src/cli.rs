@@ -374,6 +374,13 @@ pub struct McpCli {
     /// Trust only the certificates in this PEM file.
     #[arg(long = "ca-file", value_name = "PATH")]
     pub ca_file: Option<String>,
+    /// Ask the server for the text of each answer without its JSON
+    /// (`structuredContent`): sends `Lanternfish-Answer: text` with every
+    /// request. The server decides per answer and keeps both forms where
+    /// the text does not say everything. `text_only = true` in
+    /// client.toml does the same.
+    #[arg(long = "text-only")]
+    pub text_only: bool,
 }
 
 /// `lfrg open`: the web UI in this computer's browser, signed in through
