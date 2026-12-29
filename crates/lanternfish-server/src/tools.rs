@@ -1566,6 +1566,15 @@ pub(crate) fn text_len(tool: &str, args: &Value, structured: &Value) -> usize {
     }
 }
 
+/// [`text_len`] for the page fit ([`crate::page`]). In the grouped text the
+/// rows of a page are counted as if each file were written out, so that a
+/// page holds the same rows whether or not some of them read the same. What
+/// is sent is never longer ([`crate::lean_text`]).
+pub(crate) fn page_text_len(tool: &str, args: &Value, structured: &Value) -> usize {
+    let _in_full = grouped_text().then(|| TextOf::style(Style::GroupedInFull));
+    text_len(tool, args, structured)
+}
+
 /// The text of an error result.
 pub fn error_text(e: &ToolError) -> String {
     serde_json::to_string(&e.to_json()).unwrap_or_default()
@@ -1689,10 +1698,13 @@ enum Style {
     /// The lean arm's agents', unless they ask for another format
     /// ([`crate::lean_text`]).
     Grouped,
+    /// [`Style::Grouped`] with every file written out, also where some read
+    /// the same: what a page is cut by ([`page_text_len`]). Never sent.
+    GroupedInFull,
 }
 
 fn grouped_text() -> bool {
-    STYLE.get() == Style::Grouped
+    matches!(STYLE.get(), Style::Grouped | Style::GroupedInFull)
 }
 
 /// While it lives, the texts made on this thread are those of one arm: a
@@ -1805,7 +1817,8 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
 
 fn concise_rows(tool: &str, args: &Value, env: &Value) -> String {
     let r = &env["results"];
-    let rows_of = |tool| crate::lean_text::rows_of(tool, env);
+    let fold = STYLE.get() == Style::Grouped;
+    let rows_of = |tool| crate::lean_text::rows_of(tool, env, fold);
     if let Some(mut out) = grouped_text().then(|| rows_of(tool)).flatten() {
         if out.is_empty() {
             out.push(AT_NO_RESULTS.into());

@@ -25,7 +25,44 @@
 //! of its line and content behind its number, so nothing a repository holds
 //! reads as a line of ours; a character in it that some reader takes for a
 //! line break is written out ([`escape_breaks`]). The rows are the JSON's, in
-//! its order.
+//! its order, but for the files below that stand with an earlier one.
+//!
+//! **Files that read the same** ([`folds`]). Forks and branches of one
+//! repository put files with one path and the same lines into one answer of
+//! `search_code`. They are written once, where the first of them stands,
+//! with every other place under the path:
+//!
+//! ```text
+//! repo host/acme/api@heads/main (1 file, 1 line)
+//! file src/retry/Policy.java
+//!   same in 2 more: host/fork/api@heads/main, host/fork/api@heads/dev
+//!   41: matching line
+//! repo host/fork/api@heads/main (1 file, 1 line; 1 more file above)
+//! file src/Own.java
+//!   3: matching line
+//! ```
+//!
+//! - *What is the same.* The path and all that is written of the file: each
+//!   line's number and bytes, and each note under them (a count of further
+//!   lines). The bytes themselves are compared, before anything in them is
+//!   written out, never a digest. A file of which the text shows
+//!   less than it seems to does not fold, since what is not shown may
+//!   differ: a cut path, a cut line, bytes that are not UTF-8. Nor does the
+//!   file where context stops or one after it: that they have no context
+//!   says nothing of the file. `glob`'s rows and those of `mode: "files"`
+//!   have no lines and stay as they are.
+//! - *Every place is listed*, in the order of the rows, and each is a row of
+//!   this answer: the text is made from the envelope, which holds only what
+//!   the caller may see.
+//! - *No count reads as fewer files.* The status line counts the rows. The
+//!   line of the places says how many files it stands for, and the header of
+//!   a repository of which some files stand above says how many. One of
+//!   which all do has no header.
+//! - *Only the text changes.* The page is cut by the size of the text with
+//!   every file written out ([`crate::tools::page_text_len`]), so it holds
+//!   the rows it would hold without this, and its cursor goes on where that
+//!   one would. Files fold only where that makes the text shorter, so the
+//!   text that is sent is never longer than the one that was measured.
 
 use serde_json::{Value, json};
 
@@ -53,6 +90,7 @@ starts! {
     AT_LINE = "  ",
     AT_LINE_GAP = "  --",
     AT_LINE_NOTE = "  … ",
+    AT_SAME = "  same in ",
 }
 
 /// A `no_visible_default` entry of a repository with no branch or tag.
@@ -221,22 +259,162 @@ pub(crate) fn escape_breaks(body: String) -> String {
     out
 }
 
+/// Where a row of an answer is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Fold {
+    /// In its own place, with these places of the later rows that read the
+    /// same (none: it stands for itself).
+    Here(Vec<String>),
+    /// With an earlier row.
+    Above,
+}
+
+/// `repo@ref` as the text writes it.
+fn holder(row: &Value) -> String {
+    let at = format!("{}@{}", s(row, "repo"), short_ref(s(row, "ref")));
+    one_line(&at).into_owned()
+}
+
+/// The line under a path that names the other places of the file.
+fn same_in(places: &[String]) -> String {
+    format!("{AT_SAME}{} more: {}", places.len(), places.join(", "))
+}
+
+/// What a header says of its `n` files that stand with earlier ones.
+fn more_above(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        n => format!("; {} above", count(n as u64, "more file")),
+    }
+}
+
+/// Does the text show of `row` all that its lines are, so that a row which
+/// reads the same is the same? (And can its place stand in a list?)
+fn shown_whole(row: &Value) -> bool {
+    row["lines"].is_array()
+        && row["path_cut"] != json!(true)
+        && row["text_lossy"] != json!(true)
+        && n(row, "cut_lines") == 0
+        && n(row, "context_cut_lines") == 0
+        && !holder(row).contains(' ')
+}
+
+/// A `matches` row as the text writes it, from its path on.
+fn file_block(row: &Value) -> Lines {
+    let mut out = Lines::default();
+    out.push(format!("{AT_FILE}{}", s(row, "path")));
+    matching_lines(row, &mut out);
+    out
+}
+
+/// Do two rows stand in one repository and ref, under one header?
+fn one_place(a: &Value, b: &Value) -> bool {
+    s(a, "repo") == s(b, "repo") && s(a, "ref") == s(b, "ref")
+}
+
+/// Which rows of a `search_code` answer are written with an earlier one
+/// (the module comment says when). Those that read the same fold all or not
+/// at all, and only where the text gets shorter: what goes is their blocks,
+/// and the header of a row that is alone under it; what comes is the line of
+/// their places and at most one [`more_above`] for each.
+fn folds(all: &[Value]) -> Vec<Fold> {
+    let mut out = vec![Fold::Here(Vec::new()); all.len()];
+    let end = all
+        .iter()
+        .position(|r| r["context_cut"].is_string())
+        .unwrap_or(all.len());
+    // The whole text of each is the key: equal is equal to the byte. (Two
+    // paths may be written the same, so the path is in it as it is.)
+    let mut same: std::collections::BTreeMap<(&str, String), Vec<usize>> = Default::default();
+    for (i, row) in all[..end].iter().enumerate() {
+        if !shown_whole(row) {
+            continue;
+        }
+        let key = (s(row, "path"), file_block(row).join());
+        same.entry(key).or_default().push(i);
+    }
+    same.retain(|_, rows| rows.len() > 1);
+    if same.is_empty() {
+        return out;
+    }
+    // The number of rows under the header of each.
+    let mut under = Vec::with_capacity(all.len());
+    for group in all.chunk_by(one_place) {
+        under.extend(std::iter::repeat_n(group.len(), group.len()));
+    }
+    // (A line break ends each line.)
+    let size = |line: &str| line.len() + 1;
+    for ((_, block), rows) in same {
+        let (first, later) = (rows[0], &rows[1..]);
+        let places: Vec<String> = later.iter().map(|i| holder(&all[*i])).collect();
+        let (mut goes, mut comes) = (0, size(&same_in(&places)));
+        for &i in later {
+            goes += size(&block);
+            if under[i] == 1 {
+                let header = header("search_code", &all[i..=i], &[&all[i]]);
+                goes += size(&one_line(&header));
+            } else {
+                // (One more: a count that falls to none is a plural.)
+                comes += size(&more_above(under[i]));
+            }
+        }
+        if comes < goes {
+            out[first] = Fold::Here(places);
+            for &i in later {
+                out[i] = Fold::Above;
+            }
+        }
+    }
+    out
+}
+
+/// The header of `group`, rows of one repository and ref, of which `here`
+/// stand under it.
+fn header(tool: &str, group: &[Value], here: &[&Value]) -> String {
+    let files = count(here.len() as u64, "file");
+    // The matching lines printed below, by name where others are too.
+    let lines: usize = here.iter().map(|r| rows(&r["lines"]).len()).sum();
+    let context = here.iter().any(|r| !rows(&r["context"]).is_empty());
+    let unit = if context { "matching line" } else { "line" };
+    let what = if tool == "glob" {
+        String::new()
+    } else if group[0].get("lines").is_some() {
+        format!(", {}", count(lines as u64, unit))
+    } else {
+        "; (n) = matching lines".to_owned()
+    };
+    format!(
+        "{AT_REPO}{}@{} ({files}{what}{})",
+        s(&group[0], "repo"),
+        short_ref(s(&group[0], "ref")),
+        more_above(group.len() - here.len())
+    )
+}
+
 /// The rows of `env`, an answer of `tool`; `None` for a tool whose rows are
-/// its concise ones.
-pub(crate) fn rows_of(tool: &str, env: &Value) -> Option<Lines> {
+/// its concise ones. `fold`: files that read the same are written once
+/// ([`folds`]).
+pub(crate) fn rows_of(tool: &str, env: &Value, fold: bool) -> Option<Lines> {
     if !grouped(tool) {
         return None;
     }
     let all = rows(&env["results"]);
     let mut out = Lines::default();
-    let place = |r: &Value| (s(r, "repo").to_owned(), s(r, "ref").to_owned());
-    for group in all.chunk_by(|a, b| place(a) == place(b)) {
-        let (repo, rf) = (s(&group[0], "repo"), short_ref(s(&group[0], "ref")));
+    let folded = match fold && tool == "search_code" {
+        true => folds(all),
+        false => vec![Fold::Here(Vec::new()); all.len()],
+    };
+    let mut folded = folded.iter();
+    for group in all.chunk_by(one_place) {
+        let folded = folded.by_ref().take(group.len());
         // A row of `repo_counts` is a whole ref: a line of its own.
         if group[0].get("file_count").is_some() {
+            folded.for_each(drop);
             for row in group {
                 out.push(format!(
-                    "{AT_REPO}{repo}@{rf} {} in {}{}",
+                    "{AT_REPO}{}@{} {} in {}{}",
+                    s(row, "repo"),
+                    short_ref(s(row, "ref")),
                     count(n(row, "match_count"), "line"),
                     count(n(row, "file_count"), "file"),
                     if row["exact"] == json!(false) {
@@ -248,25 +426,27 @@ pub(crate) fn rows_of(tool: &str, env: &Value) -> Option<Lines> {
             }
             continue;
         }
-        let files = count(group.len() as u64, "file");
-        // The matching lines printed below, by name where others are too.
-        let lines: usize = group.iter().map(|r| rows(&r["lines"]).len()).sum();
-        let context = group.iter().any(|r| !rows(&r["context"]).is_empty());
-        let unit = if context { "matching line" } else { "line" };
-        let what = if tool == "glob" {
-            String::new()
-        } else if group[0].get("lines").is_some() {
-            format!(", {}", count(lines as u64, unit))
-        } else {
-            "; (n) = matching lines".to_owned()
-        };
-        out.push(format!("{AT_REPO}{repo}@{rf} ({files}{what})"));
-        for row in group {
+        let (here, places): (Vec<&Value>, Vec<&[String]>) = group
+            .iter()
+            .zip(folded)
+            .filter_map(|(row, f)| match f {
+                Fold::Here(places) => Some((row, places.as_slice())),
+                Fold::Above => None,
+            })
+            .unzip();
+        if here.is_empty() {
+            continue;
+        }
+        out.push(header(tool, group, &here));
+        for (row, places) in here.into_iter().zip(places) {
             let path = s(row, "path");
             if tool == "glob" {
                 out.push(format!("{AT_FILE}{path}{}", glob_marks(row)));
             } else if row.get("lines").is_some() {
                 out.push(format!("{AT_FILE}{path}"));
+                if !places.is_empty() {
+                    out.push(same_in(places));
+                }
                 matching_lines(row, &mut out);
             } else {
                 out.push(format!(
@@ -684,7 +864,7 @@ mod tests {
     /// one of the facts.
     #[test]
     fn every_line_start_is_in_the_modules_list() {
-        assert_eq!(ALL.len(), 6);
+        assert_eq!(ALL.len(), 7);
         let code = include_str!("lean_text.rs");
         let code = code.split("#[cfg(test)]\nmod tests").next().unwrap();
         // What goes into the text goes in behind a constant.

@@ -539,13 +539,16 @@ fn plural(n: u64, one: &str) -> String {
 type Row = (String, String, String, Vec<(u64, bool, String)>);
 
 /// The rows of a grouped text, read from it alone. Each header's counts are
-/// those of what stands under it.
+/// those of what stands under it. A file that stands for others that read the
+/// same is followed by them (`lean_fold.rs` tests what folds).
 fn rows_of_text(text: &str) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     // The header above, what it counts and what was seen since.
     let mut at: Option<(String, String)> = None;
     let mut says: Option<(usize, Option<usize>)> = None;
     let mut seen = (0, 0);
+    // The rows of the file above: itself, and those it stands for.
+    let mut at_file = 0;
     let check = |says: &Option<(usize, Option<usize>)>, seen: (usize, usize)| {
         if let Some((files, lines)) = says {
             assert_eq!(*files, seen.0, "a header's files:\n{text}");
@@ -570,6 +573,11 @@ fn rows_of_text(text: &str) -> Vec<Row> {
             assert_ne!(at.as_ref(), Some(&now), "one header for one group");
             at = Some(now);
             let counts = counts.strip_suffix(')').unwrap();
+            // (Files that stand above are none of those under it.)
+            let counts = match counts.rsplit_once("; ") {
+                Some((counts, above)) if above.ends_with(" above") => counts,
+                _ => counts,
+            };
             let counts = counts
                 .strip_suffix("; (n) = matching lines")
                 .unwrap_or(counts);
@@ -591,7 +599,16 @@ fn rows_of_text(text: &str) -> Vec<Row> {
         } else if let Some(file) = l.strip_prefix("file ") {
             let (repo, rf) = at.clone().expect("a header first");
             seen.0 += 1;
+            at_file = rows.len();
             rows.push((repo, rf, file.into(), Vec::new()));
+        } else if let Some(same) = l.strip_prefix("  same in ") {
+            let (n, places) = same.split_once(" more: ").unwrap();
+            let path = rows[at_file].2.clone();
+            for place in places.split(", ") {
+                let (repo, rf) = place.split_once('@').unwrap();
+                rows.push((repo.into(), rf.into(), path.clone(), Vec::new()));
+            }
+            assert_eq!(n, (rows.len() - at_file - 1).to_string(), "{l}");
         } else if let Some(line) = l.strip_prefix("  ")
             && line.starts_with(|c: char| c.is_ascii_digit())
         {
@@ -599,8 +616,9 @@ fn rows_of_text(text: &str) -> Vec<Row> {
             let hit = line.as_bytes()[end] == b':';
             seen.1 += usize::from(hit);
             let body = &line[end + 2..];
-            let row = rows.last_mut().unwrap();
-            row.3.push((line[..end].parse().unwrap(), hit, body.into()));
+            for row in &mut rows[at_file..] {
+                row.3.push((line[..end].parse().unwrap(), hit, body.into()));
+            }
         } else {
             // A note, a gap, or the facts.
             let ours = [
@@ -666,6 +684,19 @@ fn rows_of_json(tool: &str, a: &Value) -> Vec<Row> {
             (s(r, "repo"), rf, what, lines)
         })
         .collect()
+}
+
+/// The text of `a` holds the rows of its JSON, and in their order but for
+/// files that stand with an earlier one. Whether there are any.
+fn assert_same_rows(tool: &str, args: &Value, a: &Value) -> bool {
+    let (mut said, mut sent) = (rows_of_text(text(a)), rows_of_json(tool, a));
+    let folded = text(a).contains("\n  same in ");
+    if folded {
+        said.sort();
+        sent.sort();
+    }
+    assert!(said == sent, "{tool} {args}:\n{said:?}\n{sent:?}");
+    folded
 }
 
 const FORMS: [AnswerForm; 2] = [AnswerForm::Both, AnswerForm::Text];
@@ -824,15 +855,20 @@ fn grouped_is_what_a_call_gets_that_names_no_format() {
 #[test]
 fn the_grouped_rows_are_the_rows_of_the_json_in_order() {
     let core = lean();
+    let (mut folded, mut plain) = (0, 0);
     for (tool, args) in row_calls() {
         for form in FORMS {
             for a in pages(&core, form, tool, &args) {
-                let (said, sent) = (rows_of_text(text(&a)), rows_of_json(tool, &a));
-                assert!(said == sent, "{tool} {args}:\n{said:?}\n{sent:?}");
-                assert_eq!(sent.is_empty(), text(&a).starts_with("(no results)\n"));
+                match assert_same_rows(tool, &args, &a) {
+                    true => folded += 1,
+                    false => plain += 1,
+                }
+                let none = results(&a).is_empty();
+                assert_eq!(none, text(&a).starts_with("(no results)\n"));
             }
         }
     }
+    assert!(folded > 0 && plain > folded, "{folded} {plain}");
 }
 
 /// A row may leave its context, its later lines and a page its later rows:
@@ -854,7 +890,7 @@ fn the_counts_of_a_header_hold_after_every_cut() {
                 false => args,
             };
             for a in pages(&core, AnswerForm::Text, tool, &args) {
-                assert_eq!(rows_of_text(text(&a)), rows_of_json(tool, &a), "{args}");
+                assert_same_rows(tool, &args, &a);
                 cut += usize::from(a["ok"].get("cursor").is_some());
             }
         }
