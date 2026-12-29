@@ -867,11 +867,11 @@ fn every_key_is_said(
                 continue;
             }
             // The grouped text has a verdict for `complete`, and a branch
-            // of a row without its `refs/`.
+            // of a row or of a `skipped[]` entry without its `refs/`.
             let grouped = arm.is_lean()
                 && match path.as_str() {
                     "complete" => out.text.contains("\nanswer: incomplete ("),
-                    "results[].ref" => {
+                    "results[].ref" | "skipped[].scope.ref" => {
                         let short = value.as_str().unwrap().strip_prefix("refs/").unwrap();
                         out.text.contains(&format!("@{short} "))
                     }

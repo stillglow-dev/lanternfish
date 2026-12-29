@@ -573,16 +573,29 @@ pub fn compile(a: &SearchCodeArgs) -> Result<Compiled, ToolError> {
 pub(crate) fn asks_for_counts(args: &Value) -> bool {
     match args.get("mode").and_then(Value::as_str) {
         Some(mode) => mode == "repo_counts",
-        None if args["syntax"] == "zoekt" => {
-            let given = Defaults {
-                regex: args["regex"].as_bool().unwrap_or(true),
-                case_sensitive: args["case_sensitive"].as_bool(),
-            };
-            let query = args["query"].as_str().unwrap_or("");
-            qs::parse(query, given).is_ok_and(|p| matches!(p.select, Some(Select::Repo)))
-        }
-        None => false,
+        None => query_string(args)
+            .is_some_and(|p| p.is_ok_and(|p| matches!(p.select, Some(Select::Repo)))),
     }
+}
+
+/// Does the query string of a call with the arguments `args`, as sent, name
+/// refs (a `rev:` term)? A query that does not parse gets no answer; it is
+/// not said to be without one.
+pub(crate) fn names_refs(args: &Value) -> bool {
+    query_string(args).is_some_and(|p| p.map_or(true, |p| p.rev.is_some()))
+}
+
+/// The parsed query of a call with `syntax: "zoekt"`, as [`compile`] parses
+/// it; `None` for any other call.
+fn query_string(args: &Value) -> Option<Result<qs::Parsed, ToolError>> {
+    if args["syntax"] != "zoekt" {
+        return None;
+    }
+    let given = Defaults {
+        regex: args["regex"].as_bool().unwrap_or(true),
+        case_sensitive: args["case_sensitive"].as_bool(),
+    };
+    Some(qs::parse(args["query"].as_str().unwrap_or(""), given))
 }
 
 /// [`compile`] for a caller that takes the program and resolves refs from

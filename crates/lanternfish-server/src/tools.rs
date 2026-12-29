@@ -1245,13 +1245,36 @@ fn text_and_whole(
         } else {
             concise_for(tool, args, v)
         };
-        cap_text(body, &facts(tool, args, v), detailed)
+        let text_cut = !text_fits(tool, args, v);
+        let facts = facts(tool, args, v, text_cut);
+        match (text_cut && grouped_text() && !detailed)
+            .then(|| cut_lone_row(tool, args, v, &facts))
+            .flatten()
+        {
+            Some(text) => text,
+            None => cap_text(body, &facts, detailed),
+        }
     };
     let by_row = continues_after_a_row(tool).filter(|_| whole_rows);
     if text_fits(tool, args, structured) {
         return (text(structured), !shortened);
     }
     (cut_text(tool, args, structured, by_row, &text), false)
+}
+
+/// The grouped text of a `search_code` answer whose one row is longer than
+/// a text: as many of its lines as fit, and a header that counts those.
+/// `None` where that is not the answer ([`crate::lean_text::fewer_lines`]).
+fn cut_lone_row(tool: &str, args: &Value, v: &Value, facts: &str) -> Option<String> {
+    if tool != "search_code" {
+        return None;
+    }
+    let facts = capped_facts(facts);
+    let room = MAX_TEXT_BYTES.saturating_sub(facts.len() + TRUNCATED.len() + 1);
+    let fits = |v: &Value| concise_for(tool, args, v).len() <= room;
+    let short = crate::lean_text::fewer_lines(v, fits)?;
+    let body = concise_for(tool, args, &short);
+    Some(format!("{body}{TRUNCATED}\n{facts}"))
 }
 
 /// The text of an answer that does not fit [`MAX_TEXT_BYTES`] whole.
@@ -1280,7 +1303,10 @@ fn cut_text(
         return cut_after_a_row(tool, args, structured, detailed, keys);
     }
     let out = text(&plain);
-    let (short, full) = (facts(tool, args, &plain), facts(tool, args, structured));
+    let (short, full) = (
+        facts(tool, args, &plain, true),
+        facts(tool, args, structured, true),
+    );
     match out.strip_suffix(short.as_str()) {
         Some(body) if body.len() + full.len() <= MAX_TEXT_BYTES => format!("{body}{full}"),
         _ => out,
@@ -1410,7 +1436,7 @@ fn cut_after_a_row(
     };
     // The facts as `cap_text` keeps them, with the longest line to continue
     // at, so the right one always has room.
-    let end = facts(tool, args, v);
+    let end = facts(tool, args, v, true);
     let longest = (1..=all.len()).map(|n| next_line(n).len()).max();
     let room = MAX_TEXT_BYTES
         .saturating_sub(longest.unwrap_or(0) + capped_facts(&end).len() + TRUNCATED.len() + 1);
@@ -1507,7 +1533,7 @@ pub(crate) fn entry_text_len(args: &Value, s: &crate::meta::Skipped) -> usize {
     let len = |v: Value| match format_of(args) {
         Format::Detailed => serde_json::to_string_pretty(&v).map_or(MAX_TEXT_BYTES, |t| t.len()),
         // (A history answer's, which are the same for every tool.)
-        Format::Concise => facts("", args, &v).len(),
+        Format::Concise => facts("", args, &v, false).len(),
     };
     len(json!({"skipped": [s, s]})) - len(json!({"skipped": [s]}))
 }
@@ -1520,7 +1546,8 @@ pub(crate) fn text_len(tool: &str, args: &Value, structured: &Value) -> usize {
             serde_json::to_string_pretty(structured).map_or(usize::MAX, |t| t.len())
         }
         Format::Concise => {
-            concise_for(tool, args, structured).len() + 1 + facts(tool, args, structured).len()
+            let facts = facts(tool, args, structured, false);
+            concise_for(tool, args, structured).len() + 1 + facts.len()
         }
     }
 }
@@ -1752,8 +1779,17 @@ pub(crate) fn merged_lines(row: &Value) -> Vec<(u64, bool, &str)> {
 }
 
 /// [`concise`] for the call's `args`: `list_refs` names the repository
-/// where the call named it otherwise.
+/// where the call named it otherwise. In the grouped text no file content
+/// breaks a line ([`crate::lean_text::escape_breaks`]).
 fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
+    let body = concise_rows(tool, args, env);
+    match grouped_text() {
+        true => crate::lean_text::escape_breaks(body),
+        false => body,
+    }
+}
+
+fn concise_rows(tool: &str, args: &Value, env: &Value) -> String {
     let r = &env["results"];
     let rows_of = |tool| crate::lean_text::rows_of(tool, env);
     if let Some(mut out) = grouped_text().then(|| rows_of(tool)).flatten() {
@@ -2112,15 +2148,16 @@ fn concise_for(tool: &str, args: &Value, env: &Value) -> String {
 }
 
 /// Where a `skipped[]` entry is, with its count and how far it walked: each
-/// that it has, behind a space.
-pub(crate) fn skipped_place(sk: &Value) -> String {
+/// that it has, behind a space. `of_ref`: how the text writes a ref.
+pub(crate) fn skipped_place(sk: &Value, of_ref: impl Fn(&str) -> &str) -> String {
     let sc = &sk["scope"];
     let at = match (sc.get("repo"), sc.get("ref")) {
         (Some(r), Some(f)) => {
-            format!(" {}@{}", r.as_str().unwrap_or(""), f.as_str().unwrap_or(""))
+            let f = of_ref(f.as_str().unwrap_or(""));
+            format!(" {}@{f}", r.as_str().unwrap_or(""))
         }
         (Some(r), None) => format!(" {}", r.as_str().unwrap_or("")),
-        (None, Some(f)) => format!(" {}", f.as_str().unwrap_or("")),
+        (None, Some(f)) => format!(" {}", of_ref(f.as_str().unwrap_or(""))),
         (None, None) => String::new(),
     };
     let count = sk
@@ -2143,13 +2180,14 @@ pub(crate) fn skipped_place(sk: &Value) -> String {
 ///
 /// In the grouped text `answer:`, how whole the answer is, comes first and
 /// stands for `complete: false`, and entries that say the same share a line
-/// ([`crate::lean_text`]).
-fn facts(tool: &str, args: &Value, env: &Value) -> String {
+/// ([`crate::lean_text`]). `text_cut`: the text they end does not hold the
+/// whole answer, which only that line says.
+fn facts(tool: &str, args: &Value, env: &Value, text_cut: bool) -> String {
     let mut out = Vec::new();
     let more = says_more();
     let grouped = grouped_text();
     if grouped {
-        out.push(crate::lean_text::status(tool, args, env));
+        out.push(crate::lean_text::status(tool, args, env, text_cut));
     }
     // First, so a cut text keeps it (the head of the facts survives).
     // `search_code`'s is in the envelope (its `results` is an array).
@@ -2208,7 +2246,7 @@ fn facts(tool: &str, args: &Value, env: &Value) -> String {
             out.push(format!(
                 "{AT_SKIPPED}{}{}; {}: {}",
                 s(sk, "reason"),
-                skipped_place(sk),
+                skipped_place(sk, |full| full),
                 s(&sk["suggested"], "param"),
                 s(&sk["suggested"], "hint")
             ));
@@ -2268,7 +2306,7 @@ mod tests {
     /// The facts of the texts these tests are of, which are the same for
     /// every tool and call.
     fn facts(env: &Value) -> String {
-        super::facts("", &Value::Null, env)
+        super::facts("", &Value::Null, env, false)
     }
 
     /// The text alone.

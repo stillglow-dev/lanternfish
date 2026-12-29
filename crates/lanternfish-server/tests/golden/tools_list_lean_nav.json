@@ -8,7 +8,7 @@
         "readOnlyHint": true,
         "title": "Search code"
       },
-      "description": "Search file contents across repos and refs: the tool to start with, to find code by text or regex. Returns matching lines grouped by (repo, ref, path), with complete and skipped[].\nExample: {\"query\": \"func \\\\w+Handler\", \"regex\": true, \"scope\": {\"path\": \"**/*.go\"}}",
+      "description": "Search file contents across repos and refs: the tool to start with, to find code by text or regex. Returns matching lines by file.\nExample: {\"query\": \"func \\\\w+Handler\", \"regex\": true, \"scope\": {\"path\": \"**/*.go\"}}",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -93,7 +93,7 @@
           },
           "response_format": {
             "default": "grouped",
-            "description": "text, or (detailed) JSON",
+            "description": "grouped: repo headers; concise: id per row; detailed: JSON",
             "enum": [
               "grouped",
               "concise",
@@ -120,7 +120,7 @@
             "type": "object"
           },
           "snapshot": {
-            "description": "token from an earlier response: pins the index state",
+            "description": "an earlier response's token: pins the index",
             "type": "string"
           },
           "spans": {
@@ -169,7 +169,7 @@
             "type": "integer"
           },
           "on_incomplete": {
-            "description": "what to do with an incomplete answer, as on search_code",
+            "description": "as on search_code",
             "enum": [
               "disclose",
               "error"
@@ -187,7 +187,7 @@
           },
           "response_format": {
             "default": "grouped",
-            "description": "text, or (detailed) JSON",
+            "description": "grouped: repo headers; concise: id per row; detailed: JSON",
             "enum": [
               "grouped",
               "concise",
@@ -196,7 +196,7 @@
             "type": "string"
           },
           "snapshot": {
-            "description": "token from an earlier response: pins the index state",
+            "description": "an earlier response's token: pins the index",
             "type": "string"
           }
         },
@@ -232,7 +232,7 @@
             "type": "integer"
           },
           "on_incomplete": {
-            "description": "what to do with an incomplete answer, as on search_code",
+            "description": "as on search_code",
             "enum": [
               "disclose",
               "error"
@@ -252,7 +252,7 @@
           },
           "response_format": {
             "default": "grouped",
-            "description": "text, or (detailed) JSON",
+            "description": "grouped: repo headers; concise: id per row; detailed: JSON",
             "enum": [
               "grouped",
               "concise",
@@ -274,7 +274,7 @@
             "type": "object"
           },
           "snapshot": {
-            "description": "token from an earlier response: pins the index state",
+            "description": "an earlier response's token: pins the index",
             "type": "string"
           }
         },
@@ -294,7 +294,7 @@
         "readOnlyHint": true,
         "title": "List refs"
       },
-      "description": "List a repo's branches and tags with their pinned commits, optionally only those containing a commit: use it to learn which refs a repo has.\nExample: {\"repo\": \"host/acme/api\", \"kind\": \"tag\"}",
+      "description": "List a repo's branches and tags with their pinned commits, optionally only those containing a commit: use it to learn a repo's refs.\nExample: {\"repo\": \"host/acme/api\", \"kind\": \"tag\"}",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -314,7 +314,7 @@
             "type": "string"
           },
           "on_incomplete": {
-            "description": "what to do with an incomplete answer, as on search_code",
+            "description": "as on search_code",
             "enum": [
               "disclose",
               "error"
@@ -326,7 +326,7 @@
           },
           "response_format": {
             "default": "grouped",
-            "description": "text, or (detailed) JSON",
+            "description": "grouped: repo headers; concise: id per row; detailed: JSON",
             "enum": [
               "grouped",
               "concise",
@@ -335,7 +335,7 @@
             "type": "string"
           },
           "snapshot": {
-            "description": "token from an earlier response: pins the index state",
+            "description": "an earlier response's token: pins the index",
             "type": "string"
           }
         },
@@ -378,7 +378,7 @@
             "type": "string"
           },
           "on_incomplete": {
-            "description": "what to do with an incomplete answer, as on search_code",
+            "description": "as on search_code",
             "enum": [
               "disclose",
               "error"
@@ -391,7 +391,7 @@
           },
           "response_format": {
             "default": "grouped",
-            "description": "text, or (detailed) JSON",
+            "description": "grouped: repo headers; concise: id per row; detailed: JSON",
             "enum": [
               "grouped",
               "concise",
@@ -400,7 +400,7 @@
             "type": "string"
           },
           "snapshot": {
-            "description": "token from an earlier response: pins the index state",
+            "description": "an earlier response's token: pins the index",
             "type": "string"
           }
         },
@@ -434,7 +434,7 @@
             "type": "integer"
           },
           "on_incomplete": {
-            "description": "what to do with an incomplete answer, as on search_code",
+            "description": "as on search_code",
             "enum": [
               "disclose",
               "error"
@@ -471,7 +471,7 @@
           },
           "response_format": {
             "default": "grouped",
-            "description": "text, or (detailed) JSON",
+            "description": "grouped: repo headers; concise: id per row; detailed: JSON",
             "enum": [
               "grouped",
               "concise",
@@ -495,7 +495,7 @@
             "type": "array"
           },
           "scope": {
-            "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo and dependents are refused (this tool set has no dependency graph)",
+            "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo and dependents are refused (no dependency graph here)",
             "enum": [
               "repo",
               "deps_of_repo",
@@ -505,7 +505,7 @@
             "type": "string"
           },
           "snapshot": {
-            "description": "token from an earlier response: pins the index state",
+            "description": "an earlier response's token: pins the index",
             "type": "string"
           },
           "symbol": {
@@ -547,7 +547,7 @@
             "type": "integer"
           },
           "on_incomplete": {
-            "description": "what to do with an incomplete answer, as on search_code",
+            "description": "as on search_code",
             "enum": [
               "disclose",
               "error"
@@ -584,7 +584,7 @@
           },
           "response_format": {
             "default": "grouped",
-            "description": "text, or (detailed) JSON",
+            "description": "grouped: repo headers; concise: id per row; detailed: JSON",
             "enum": [
               "grouped",
               "concise",
@@ -608,7 +608,7 @@
             "type": "array"
           },
           "scope": {
-            "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo and dependents are refused (this tool set has no dependency graph)",
+            "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo and dependents are refused (no dependency graph here)",
             "enum": [
               "repo",
               "deps_of_repo",
@@ -618,7 +618,7 @@
             "type": "string"
           },
           "snapshot": {
-            "description": "token from an earlier response: pins the index state",
+            "description": "an earlier response's token: pins the index",
             "type": "string"
           },
           "symbol": {

@@ -1,6 +1,6 @@
 lanternfish searches code across many repos and branches, read-only, and only over what your token may see.
 
-- Start with search_code. Read the `answer:` line (in JSON `complete` and `skipped`): an answer is whole only if it says `complete` and no more (`complete` true, `skipped` empty). Otherwise say what was not searched, or follow the hint: each `skipped` entry says what to change.
+- Start with search_code. An answer is whole only if its `answer:` line begins `answer: complete;` or is just `answer: complete` (JSON: `complete` true, `skipped` empty, no `lines_omitted`). `complete, some lines …` leaves lines out, `complete for searchable content` binary and large files, `complete as of the index` the newest commits; `page complete`, `last page` and `incomplete` are parts. Then say what was not searched, or follow the hint: each `skipped` entry says what to change.
 - A call narrowed by `scope`, by `refs` or by any other filter answers only for that part.
 - Without `refs` and without a rev: term in a syntax:"zoekt" query, only each repo's default branch is searched; pass refs ("refs/heads/*", "v1.0") for others.
 - A `cursor` in an answer means more rows: call again with the same arguments plus the cursor.

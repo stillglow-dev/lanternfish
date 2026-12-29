@@ -734,6 +734,20 @@ pub const GLOB_CAP_CURSOR_HINT: &str =
 pub const GLOB_BUDGET_CURSOR_HINT: &str = "pass cursor for the rest of the paths found; see \
      skipped[] for the refs not listed, and narrow scope.repos or refs for those";
 
+/// The truncation hint of a `glob` answer that the listing budget stopped
+/// and that has no cursor, where other pages have one.
+pub const GLOB_BUDGET_LAST_HINT: &str = "no cursor: every path found is shown; for the refs \
+     skipped[] lists as not listed, call again with scope.repos or refs naming those";
+
+/// [`GLOB_BUDGET_LAST_HINT`] of an answer that the time budget stopped: a
+/// repeat finds the trees it listed ready, and gets further.
+pub const GLOB_TIME_LAST_HINT: &str = "no cursor: the time budget stopped the listing; for the \
+     refs skipped[] lists as not listed, repeat this call with the same arguments, or name fewer \
+     in scope.repos or refs";
+
+/// Why a ref was not listed, where the time of the call ended.
+const TIME_BUDGET: &str = "time budget";
+
 /// How a `glob` call pages: the lean arm's agents. Elsewhere no answer
 /// carries a cursor, and `cursor` is not an argument at all.
 #[derive(Debug, Clone, Default)]
@@ -853,7 +867,7 @@ pub(crate) fn glob_paged(
         if cut.is_none() {
             match cancel.check() {
                 Some(Stop::Cancelled) => return Err(ToolError::new(ErrorCode::Cancelled)),
-                Some(Stop::Deadline) => cut = Some("time budget"),
+                Some(Stop::Deadline) => cut = Some(TIME_BUDGET),
                 None => {}
             }
         }
@@ -926,10 +940,17 @@ pub(crate) fn glob_paged(
         }
     }
     keep_first(&mut rows);
-    let mut truncation = cut.map(|_| TruncationReason {
+    let mut truncation = cut.map(|why| TruncationReason {
         also: Vec::new(),
         kind: Truncation::Budget,
-        hint: Some("see skipped[] for the refs not listed; narrow scope.repos or refs".into()),
+        hint: Some(
+            match (cursors, why) {
+                (false, _) => "see skipped[] for the refs not listed; narrow scope.repos or refs",
+                (true, TIME_BUDGET) => GLOB_TIME_LAST_HINT,
+                (true, _) => GLOB_BUDGET_LAST_HINT,
+            }
+            .into(),
+        ),
     });
     let k_cut = rows.len() > k;
     if k_cut {

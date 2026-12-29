@@ -859,10 +859,12 @@ pub const LEAN_INSTRUCTIONS: &str = "\
 lanternfish searches code across many repos and branches, read-only, and only \
 over what your token may see.
 
-- Start with search_code. Read the `answer:` line (in JSON `complete` and \
-`skipped`): an answer is whole only if it says `complete` and no more (`complete` \
-true, `skipped` empty). Otherwise say what was not searched, or follow the hint: each \
-`skipped` entry says what to change.
+- Start with search_code. An answer is whole only if its `answer:` line begins \
+`answer: complete;` or is just `answer: complete` (JSON: `complete` true, `skipped` \
+empty, no `lines_omitted`). `complete, some lines …` leaves lines out, `complete for \
+searchable content` binary and large files, `complete as of the index` the newest \
+commits; `page complete`, `last page` and `incomplete` are parts. Then say what was not \
+searched, or follow the hint: each `skipped` entry says what to change.
 - A call narrowed by `scope`, by `refs` or by any other filter answers only \
 for that part.
 - Without `refs` and without a rev: term in a syntax:\"zoekt\" query, only \
@@ -890,16 +892,16 @@ use or an uncaptured definition, not a resolved reference. Their cursor is \
 results.cursor.";
 
 /// One short line for `snapshot`, wherever it occurs on the lean arm.
-const LEAN_SNAPSHOT: &str = "token from an earlier response: pins the index state";
+const LEAN_SNAPSHOT: &str = "an earlier response's token: pins the index";
 /// One short line for `response_format`, wherever it occurs.
-const LEAN_RESPONSE_FORMAT: &str = "text, or (detailed) JSON";
+const LEAN_RESPONSE_FORMAT: &str = "grouped: repo headers; concise: id per row; detailed: JSON";
 /// `lines_per_file` of the lean arm's `search_code`.
 const LEAN_LINES_PER_FILE: &str = "matching lines shown per file; null = all";
 /// `cursor` of the lean arm's `glob`.
 const LEAN_GLOB_CURSOR: &str = "as search_code's cursor";
 /// One short line for `on_incomplete` on every lean tool but `search_code`,
 /// which keeps the default arm's full description.
-const LEAN_ON_INCOMPLETE: &str = "what to do with an incomplete answer, as on search_code";
+const LEAN_ON_INCOMPLETE: &str = "as on search_code";
 /// The lean descriptions of the two nav finders' arguments.
 const LEAN_NAV_ARGS: [(&str, &str); 10] = [
     (
@@ -909,7 +911,7 @@ const LEAN_NAV_ARGS: [(&str, &str); 10] = [
     (
         "scope",
         "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); \
-         deps_of_repo and dependents are refused (this tool set has no dependency graph)",
+         deps_of_repo and dependents are refused (no dependency graph here)",
     ),
     ("repo", "repo id, with scope repo (the default when given)"),
     (
@@ -944,8 +946,7 @@ const LEAN_TEXT: [LeanText; 7] = [
     LeanText {
         name: "search_code",
         description: "Search file contents across repos and refs: the tool to start with, to \
-            find code by text or regex. Returns matching lines grouped by (repo, ref, path), \
-            with complete and skipped[].\n\
+            find code by text or regex. Returns matching lines by file.\n\
             Example: {\"query\": \"func \\\\w+Handler\", \"regex\": true, \"scope\": \
             {\"path\": \"**/*.go\"}}",
         args: &[
@@ -1008,7 +1009,7 @@ const LEAN_TEXT: [LeanText; 7] = [
     LeanText {
         name: "list_refs",
         description: "List a repo's branches and tags with their pinned commits, optionally \
-            only those containing a commit: use it to learn which refs a repo has.\n\
+            only those containing a commit: use it to learn a repo's refs.\n\
             Example: {\"repo\": \"host/acme/api\", \"kind\": \"tag\"}",
         args: &[
             ("contains_commit", "full commit id"),
