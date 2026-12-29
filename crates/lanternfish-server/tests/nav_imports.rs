@@ -196,6 +196,12 @@ const FP: &[(&str, &str, &str, &str)] = &[
         "unknown",
     ),
     ("fp/dir/src/codec.rs", "", "my_crate::frame", "not_imported"),
+    (
+        "fp/e/src/lib.rs",
+        "fn f() { crate::codec::fpSym(); }\n",
+        "codec",
+        "unknown",
+    ),
     // A raw identifier is its name.
     (
         "fp/raw.rs",
@@ -636,9 +642,9 @@ fn a_rust_use_counts_for_every_module_on_its_path() {
         ("rs/near.rs", "not_imported"),
         ("rs/none.rs", "not_imported"),
         ("rs/parent.rs", "imported"),
-        // `crate::codec::stream` is `x::codec::stream` for the crate's
-        // name `x`, never `codec::stream`.
-        ("rs/relative.rs", "not_imported"),
+        // `crate::codec::stream` writes `codec::stream` out, which is how
+        // a file of the 2015 edition names it.
+        ("rs/relative.rs", "unknown"),
         // `super::stream` is `codec::stream` in a file of `codec`: where
         // the file is, the table does not say.
         ("rs/sibling.rs", "unknown"),
@@ -667,7 +673,7 @@ fn a_rust_use_counts_for_every_module_on_its_path() {
             ("rs/near.rs", "not_imported"),
             ("rs/none.rs", "not_imported"),
             ("rs/parent.rs", "unknown"),
-            ("rs/relative.rs", "not_imported"),
+            ("rs/relative.rs", "unknown"),
             ("rs/sibling.rs", "unknown"),
         ])
     );

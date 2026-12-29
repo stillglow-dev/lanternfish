@@ -569,7 +569,8 @@ fn rust_along(a: &[&[u8]], b: &[&[u8]]) -> bool {
 /// - `self::p` and `super::p` are `m::p` for a module `m` that is not
 ///   known and may be inside `from`: always;
 /// - `crate::p` is `x::p` for the crate's own name `x`: `p` is compared
-///   with `from` after its first name;
+///   with `from` after its first name, and with all of it, since a file
+///   of the 2015 edition writes `p` alone for it;
 /// - `p` may start at a module of the crate (`mod codec; use codec::X;`,
 ///   and every path of the 2015 edition): it is compared with every end
 ///   of `from`;
@@ -580,7 +581,7 @@ fn rust_other_spelling(path: &[u8], from: &[u8]) -> bool {
     let (path, from) = (rust_names(path), rust_names(from));
     match path[0] {
         b"self" | b"super" => true,
-        b"crate" => rust_along(&path[1..], &from[1..]),
+        b"crate" => rust_along(&path[1..], &from[1..]) || rust_along(&path[1..], &from),
         first => {
             (1..from.len()).any(|k| rust_along(&path, &from[k..]))
                 || (from[0] == b"crate" && path.len() > 1 && rust_along(&path[1..], &from[1..]))
@@ -671,9 +672,8 @@ fn rust_import_label(
 /// over the file's paths (names joined by `::`, blanks between), those in
 /// comments and strings included: a hit too many costs a reader one row.
 ///
-/// A path names `from` when it holds `from`'s names as a run (not after
-/// `crate`, which is another crate than the one `from` starts with), or
-/// after `crate`, `self`, `super` or nothing continues at an end of it.
+/// A path names `from` when it holds `from`'s names as a run, or after
+/// `crate`, `self`, `super` or nothing continues at an end of it.
 /// A path that starts with a name an import of the file binds (`bound`)
 /// is that import's, which the table has already answered for.
 fn rust_writes(content: &[u8], from: &[u8], bound: &dyn Fn(&[u8]) -> bool) -> bool {
@@ -724,10 +724,7 @@ fn rust_writes(content: &[u8], from: &[u8], bound: &dyn Fn(&[u8]) -> bool) -> bo
         // The whole name of the module, with more after it when it is one
         // name alone: `serde::to_string`, not the word `serde`.
         let whole = path.windows(want.len()).enumerate().any(|(at, w)| {
-            same(w[0], want[0])
-                && w[1..] == want[1..]
-                && (at == 0 || path[at - 1] != b"crate")
-                && (want.len() > 1 || at + 1 < path.len())
+            same(w[0], want[0]) && w[1..] == want[1..] && (want.len() > 1 || at + 1 < path.len())
         });
         if whole {
             return true;
@@ -2966,7 +2963,7 @@ mod tests {
             ("crate", "a::b", Loads::Maybe),
             ("crate::b::C", "a", Loads::Maybe),
             ("crate::c::D", "a::b", Loads::No),
-            ("crate::a::b", "a::b", Loads::No),
+            ("crate::a::b", "a::b", Loads::Maybe),
             ("crate::a::b", "crate::a", Loads::Yes),
             // `self` and `super` stand for any module.
             ("super::b::C", "a::b", Loads::Maybe),

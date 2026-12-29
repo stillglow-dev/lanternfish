@@ -308,7 +308,8 @@ impl Arm {
     /// arm: the default arm, and `lean`, which changes what `tools/list`
     /// and the instructions say and nothing a tool does (an error's hint
     /// is worded for the arm's tool list, [`Toolset::word_for_arm`]). Every "default
-    /// arm only" argument, default and answer field below follows it.
+    /// arm only" argument, default and answer field below follows it, but
+    /// for the import labels ([`Arm::offers_import_labels`]).
     pub fn answers_as_default(self) -> bool {
         matches!(self, Arm::Default | Arm::Lean)
     }
