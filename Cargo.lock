@@ -898,7 +898,7 @@ dependencies = [
 
 [[package]]
 name = "lanternfish-client"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "lanternfish-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "lanternfish-corpus"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "lanternfish-daemon"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "lanternfish-deps"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "lanternfish-harness"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1019,7 +1019,7 @@ dependencies = [
 
 [[package]]
 name = "lanternfish-index"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1045,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "lanternfish-mcp"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "lanternfish-nav"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "lanternfish-oracle"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1103,7 +1103,7 @@ dependencies = [
 
 [[package]]
 name = "lanternfish-queries"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1120,7 +1120,7 @@ dependencies = [
 
 [[package]]
 name = "lanternfish-scm"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1142,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "lanternfish-server"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "axum",

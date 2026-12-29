@@ -336,7 +336,7 @@ check "... as the output the Macs wait for" 0 0 "$needed" '^      run: \${{ step
 check "a failed step fails its job" 0 0 "$(grep -c 'continue-on-error' "$CI")" '^0$'
 check "a part that fails does not stop the others" 0 0 "$macos" '^      fail-fast: false$'
 check "a hung test script fails the step, before the job's own limit" 0 0 \
-  "$(grep -n 'timeout-minutes' <<<"$macos" | sed 's/^[0-9]*://' | tr '\n' '|')" '^    timeout-minutes: 90|        timeout-minutes: 75|$'
+  "$(grep -n 'timeout-minutes' <<<"$macos" | sed 's/^[0-9]*://' | tr '\n' '|')" '^    timeout-minutes: 135|        timeout-minutes: 120|$'
 check "after the Macs, whatever happened, a job says what came of them" 0 0 "$summary" \
   "^    if: \${{ always() && needs.macos.result != 'skipped' }}\$"
 check "... it waits for them" 0 0 "$summary" '^    needs: macos$'

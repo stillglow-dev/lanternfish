@@ -1,5 +1,6 @@
 //! The Claude Code plugin's server starts as its manifest says
-//! (`docs/agents/.claude-plugin/plugin.json`, `mcpServers.lanternfish`).
+//! (`docs/agents/.claude-plugin/plugin.json`, `mcpServers.lanternfish`), and
+//! so does the Gemini CLI extension's (`docs/agents/gemini-extension.json`).
 //!
 //! The command and the arguments are read from the manifest, never copied
 //! here. The program is the built `lfrg`, found through a `PATH` that
@@ -31,6 +32,8 @@ use support::*;
 const DEADLINE: Duration = Duration::from_secs(60);
 
 const MANIFEST: &str = "docs/agents/.claude-plugin/plugin.json";
+/// The same directory as a Gemini CLI extension.
+const GEMINI: &str = "docs/agents/gemini-extension.json";
 const README: &str = "docs/agents/README.md";
 
 fn repo_file(rel: &str) -> String {
@@ -40,16 +43,16 @@ fn repo_file(rel: &str) -> String {
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
 }
 
-/// `command` and `args` of the manifest's `mcpServers.lanternfish`.
-fn manifest_entry() -> (String, Vec<String>) {
-    let v: Value = serde_json::from_str(&repo_file(MANIFEST)).expect(MANIFEST);
+/// `command` and `args` of `mcpServers.lanternfish` in the manifest `file`.
+fn manifest_entry(file: &str) -> (String, Vec<String>) {
+    let v: Value = serde_json::from_str(&repo_file(file)).expect(file);
     let entry = v["mcpServers"]["lanternfish"]
         .as_object()
         .expect("mcpServers.lanternfish");
     // This test gives the child nothing else of the entry: a new key (an
     // `env`, a `cwd`) must be given here too before it can pass.
     let keys: Vec<&str> = entry.keys().map(String::as_str).collect();
-    assert_eq!(keys, ["args", "command"], "{MANIFEST}");
+    assert_eq!(keys, ["args", "command"], "{file}");
     let command = entry["command"].as_str().expect("command").to_string();
     let args = entry["args"].as_array().expect("args");
     let args = args
@@ -85,9 +88,13 @@ fn path_dir(root: &Path) -> PathBuf {
 
 /// A config home whose `client.toml` names `server` and a token file.
 fn config_for(root: &Path, server: &str, token: &str) -> PathBuf {
-    let home = config_home(root);
+    config_at(config_home(root), server, token)
+}
+
+/// The same with `home` as the config home.
+fn config_at(home: PathBuf, server: &str, token: &str) -> PathBuf {
     let dir = home.join("lanternfish");
-    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("token");
     std::fs::write(&file, format!("{token}\n")).unwrap();
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -136,9 +143,14 @@ impl Started {
     /// Start what the manifest says. The environment is `PATH`, `HOME` and
     /// `XDG_CONFIG_HOME` when given, and nothing else.
     fn new(root: &Path, config: Option<&Path>) -> Started {
-        let (command, args) = manifest_entry();
+        Started::from(MANIFEST, root, config)
+    }
+
+    /// Start what the manifest `file` says.
+    fn from(file: &str, root: &Path, config: Option<&Path>) -> Started {
+        let (command, args) = manifest_entry(file);
         let home = root.join("home");
-        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
         let mut c = Command::new(&command);
         c.args(&args)
             .env_clear()
@@ -153,7 +165,7 @@ impl Started {
         }
         let mut child = c
             .spawn()
-            .unwrap_or_else(|e| panic!("{MANIFEST}: cannot start {command:?} {args:?}: {e}"));
+            .unwrap_or_else(|e| panic!("{file}: cannot start {command:?} {args:?}: {e}"));
         let stdin = child.stdin.take();
         let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         // One channel for both pipes: the two readers forward into it.
@@ -274,7 +286,21 @@ const LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
 fn the_manifests_command_serves_the_default_tools() {
     let dir = tmp();
     let config = config_for(dir.path(), &server(), ALICE);
-    let mut s = Started::new(dir.path(), Some(&config));
+    serves_the_default_tools(Started::new(dir.path(), Some(&config)));
+}
+
+/// Gemini CLI's documentation says that an extension's server gets `HOME`
+/// and `PATH` and not what the shell exported. So the settings are where
+/// `lfrg` looks without `XDG_CONFIG_HOME`, under `HOME`, and the child gets
+/// those two variables alone.
+#[test]
+fn the_gemini_manifests_command_serves_the_default_tools() {
+    let dir = tmp();
+    config_at(dir.path().join("home/.config"), &server(), ALICE);
+    serves_the_default_tools(Started::from(GEMINI, dir.path(), None));
+}
+
+fn serves_the_default_tools(mut s: Started) {
     for line in [INIT, INITIALIZED, LIST] {
         if let Err(e) = s.send(line) {
             s.fail(&format!("stdin: {e}"));
