@@ -883,21 +883,11 @@ mod tests {
         }
         use crate::alt::ShortfallKind as Alt;
         use lanternfish_core::SkipReason as File;
-        let alt = [
-            Alt::Budget,
-            Alt::RefNotIndexed,
-            Alt::NotIndexed,
-            Alt::BackendError,
-        ];
-        let files = [
-            File::Submodule,
-            File::Symlink,
-            File::UnsupportedMode,
-            File::NonUtf8Path,
-            File::TooLarge,
-            File::Binary,
-            File::LfsPointer,
-            File::Excluded,
+        // (A new variant does not compile until it is named here.)
+        let alt = every_variant![Alt: Budget, RefNotIndexed, NotIndexed, BackendError];
+        let files = every_variant![
+            File: Submodule, Symlink, UnsupportedMode, NonUtf8Path, TooLarge, Binary, LfsPointer,
+            Excluded
         ];
         found.extend(alt.map(|k| k.reason().to_owned()));
         found.extend(files.map(|r| crate::trees::reason_name(r).to_owned()));
@@ -935,6 +925,10 @@ mod tests {
             entry(&crate::meta::Skipped::new(reason, at, "refs", hint.into()))
         };
         let gone = |why| entry(&crate::core::unavailable_skip("h/a", why));
+        let hosts = every_variant![Unavailable: Disabled, NoCloneUrl].map(|why| match why {
+            Unavailable::Disabled => (gone(why), DISABLED, false),
+            Unavailable::NoCloneUrl => (gone(why), "repo_unavailable", true),
+        });
         for (e, is, short) in [
             (
                 of("no_visible_default", crate::core::NO_REFS_HINT),
@@ -946,9 +940,10 @@ mod tests {
                 "no_visible_default",
                 true,
             ),
-            (gone(Unavailable::Disabled), DISABLED, false),
-            (gone(Unavailable::NoCloneUrl), "repo_unavailable", true),
-        ] {
+        ]
+        .into_iter()
+        .chain(hosts)
+        {
             assert_eq!((kind(&e), is_shortfall(&e)), (is, short), "{e}");
         }
         for r in crate::meta::PATH_ONLY_REASONS {
