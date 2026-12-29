@@ -16,7 +16,7 @@ mod corpus;
 mod web;
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
 use corpus::make_corpus_bytes;
@@ -207,7 +207,7 @@ fn imported(root: &Path, name: &str, branches: &[&str], script: &str) -> RepoEnt
     corpus::git(root, &["init", "-q", "--bare", &dir]);
     let path = root.join(format!("{name}.import"));
     std::fs::write(&path, script).unwrap();
-    let ok = Command::new("git")
+    let ok = corpus::fixed_git::git()
         .current_dir(&mirror)
         .args(["fast-import", "--quiet", "--done"])
         .stdin(Stdio::from(std::fs::File::open(&path).unwrap()))

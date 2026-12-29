@@ -1,16 +1,23 @@
 //! The cache of fixtures the server tests share (`support/cached.rs`): its
 //! key holds what a fixture is made from, a fixture cannot be written to,
-//! and one is removed only when it is old and nobody uses it.
+//! one is removed only when it is old and nobody uses it, and no order of
+//! callers, nor a builder that dies, makes one wait for ever or get half a
+//! fixture.
 
 #[path = "support/cached.rs"]
 mod cached;
+#[path = "support/corpus.rs"]
+mod corpus;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
-use lanternfish_core::fixtures;
+use cached::{Cache, Step};
+use lanternfish_core::HashAlgo;
+use lanternfish_core::fixtures::{self, history as hfx};
 use lanternfish_core::git::git_cmd;
 
 fn scratch() -> tempfile::TempDir {
@@ -145,14 +152,7 @@ fn small(dir: &Path, input: &str) -> PathBuf {
 
 /// Make every lock file under `dir`, and so every fixture, two days old.
 fn age(dir: &Path) {
-    for e in std::fs::read_dir(dir).unwrap() {
-        let p = e.unwrap().path();
-        if p.extension().is_some_and(|x| x == "in-use") {
-            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
-            let day = Duration::from_secs(24 * 60 * 60);
-            f.set_modified(SystemTime::now() - 2 * day).unwrap();
-        }
-    }
+    age_by(dir, 2);
 }
 
 /// [`small`] in a process of its own, which has ended when this returns.
@@ -228,4 +228,393 @@ fn a_fixture_is_there_whole_or_not_at_all() {
     // The link, the directory and the lock file: nothing of the first build.
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     cached::remove_dir(dir.path());
+}
+
+const STEP: &str = "LF_CACHED_FIXTURES_TEST_STEP";
+
+/// The test `name` of this program in a process of its own, for `dir` and
+/// `step`. Its standard input stays open until the handle is dropped.
+fn child(name: &str, dir: &Path, step: &str) -> Child {
+    let mut c = Command::new(std::env::current_exe().unwrap());
+    c.args(["--exact", name]).env(DIR, dir).env(STEP, step);
+    c.stdin(Stdio::piped()).stdout(Stdio::null());
+    c.spawn().unwrap()
+}
+
+/// What [`child`] was started with, in the child.
+fn started() -> Option<(PathBuf, String)> {
+    let dir = std::env::var_os(DIR)?;
+    Some((dir.into(), std::env::var(STEP).unwrap()))
+}
+
+/// Say to the parent, by a file, that this process is where it should be,
+/// and stay until it is killed or the parent lets go.
+fn stay(dir: &Path) {
+    std::fs::write(dir.join("there"), b"").unwrap();
+    let _ = std::io::read_to_string(std::io::stdin());
+}
+
+fn wait_for(p: &Path) {
+    let since = std::time::Instant::now();
+    while !p.exists() {
+        assert!(since.elapsed() < LIMIT, "no {}", p.display());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Far more than any step here takes: what is not done by then hangs.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// The order that hung: a caller finds no fixture; before it tries the
+/// exclusive lock another one builds the fixture, and has it in use from then
+/// on. The first must get it at once, whether the other is a thread of the
+/// same process or a process that goes on.
+#[test]
+fn a_caller_that_comes_late_does_not_wait_for_the_users() {
+    const THIS: &str = "a_caller_that_comes_late_does_not_wait_for_the_users";
+    if let Some((dir, _)) = started() {
+        small(&dir.join("cache"), "one");
+        return stay(&dir);
+    }
+    for threads in [true, false] {
+        let dir = scratch();
+        let at = dir.path().join("cache");
+        let (tell, told) = mpsc::channel();
+        let root = dir.path().to_owned();
+        let late = move || {
+            let other = std::cell::RefCell::new(None);
+            let step = |step| {
+                if step != Step::Missing || other.borrow().is_some() {
+                    return;
+                }
+                if threads {
+                    let at = root.join("cache");
+                    std::thread::spawn(move || small(&at, "one"))
+                        .join()
+                        .unwrap();
+                    *other.borrow_mut() = Some(None);
+                } else {
+                    let c = child(THIS, &root, "");
+                    wait_for(&root.join("there"));
+                    *other.borrow_mut() = Some(Some(c));
+                }
+            };
+            let cache = Cache {
+                step: &step,
+                ..Cache::new(&at)
+            };
+            let d = cache.get("x", &[b"one"], |_| panic!("built twice"));
+            // The other process uses it all the time.
+            let c = other.take().expect("the order was forced");
+            if let Some(mut c) = c {
+                assert!(c.try_wait().unwrap().is_none());
+                drop(c.stdin.take());
+                assert!(c.wait().unwrap().success());
+            }
+            tell.send(d).unwrap();
+        };
+        // Not joined: a thread that hangs ends with the process.
+        std::thread::spawn(late);
+        let d = told.recv_timeout(LIMIT);
+        let d = d.unwrap_or_else(|_| panic!("the late caller hangs (threads: {threads})"));
+        assert_eq!(std::fs::read(d.join("sub").join("f")).unwrap(), b"one");
+        cached::remove_dir(dir.path());
+    }
+}
+
+/// A builder that is killed, at each step of a build, leaves nothing that is
+/// taken for a fixture: the next caller gets a whole one, and builds it
+/// unless the link was in place.
+#[test]
+fn a_builder_that_is_killed_leaves_no_half_fixture() {
+    const THIS: &str = "a_builder_that_is_killed_leaves_no_half_fixture";
+    let files = |d: &Path| {
+        std::fs::write(d.join("a"), b"a").unwrap();
+        std::fs::write(d.join("b"), b"b").unwrap();
+    };
+    if let Some((dir, last)) = started() {
+        let at = dir.join("cache");
+        let step = |step| {
+            if format!("{step:?}") == last {
+                stay(&dir);
+            }
+        };
+        let cache = Cache {
+            step: &step,
+            ..Cache::new(&at)
+        };
+        cache.get("x", &[], |d| {
+            std::fs::write(d.join("a"), b"a").unwrap();
+            if last == "half" {
+                stay(&dir);
+            }
+            files(d);
+        });
+        return;
+    }
+    let steps = [
+        ("Missing", true),
+        ("Locked", true),
+        ("Begun", true),
+        ("half", true),
+        ("Filled", true),
+        ("ReadOnly", true),
+        ("Linked", true),
+        ("Published", false),
+        ("Released", false),
+    ];
+    for (step, again) in steps {
+        let dir = scratch();
+        let at = dir.path().join("cache");
+        let mut c = child(THIS, dir.path(), step);
+        wait_for(&dir.path().join("there"));
+        // A caller that comes while the builder hangs is not let in, and
+        // does not wait for ever.
+        if again && step != "Missing" {
+            let cache = Cache {
+                wait: Duration::from_millis(100),
+                ..Cache::new(&at)
+            };
+            let get = || cache.get("x", &[], |_| panic!("two builders"));
+            let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(get)).unwrap_err();
+            let e = e.downcast::<String>().unwrap();
+            assert!(e.contains("is not to be had"), "{step}: {e}");
+        }
+        // SIGKILL.
+        c.kill().unwrap();
+        assert!(!c.wait().unwrap().success());
+
+        let built = std::cell::Cell::new(false);
+        let d = cached::keyed_in(&at, "x", &[], |d| {
+            built.set(true);
+            files(d);
+        });
+        assert_eq!(built.get(), again, "{step}");
+        for f in ["a", "b"] {
+            assert_eq!(std::fs::read(d.join(f)).unwrap(), f.as_bytes(), "{step}");
+        }
+        // The link, the directory and the lock file: the rest is gone.
+        assert_eq!(std::fs::read_dir(&at).unwrap().count(), 3, "{step}");
+        cached::remove_dir(dir.path());
+    }
+}
+
+/// Whoever cannot get a fixture fails in the end, and says which fixture and
+/// which lock file.
+#[test]
+fn a_caller_that_waits_too_long_says_for_what() {
+    let dir = scratch();
+    let at = dir.path().canonicalize().unwrap();
+    let error = |cache: &Cache| {
+        let get = || cache.get("x", &[], |_| panic!("locked"));
+        let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(get)).unwrap_err();
+        *e.downcast::<String>().unwrap()
+    };
+    // Another handle of this very process holds the lock.
+    let held = std::cell::RefCell::new(None);
+    let step = |_| {
+        let mut held = held.borrow_mut();
+        if held.is_none() {
+            // Which key it is shows in the name of a lock file made here.
+            let e = std::panic::catch_unwind(|| {
+                cached::keyed_in(&at, "x", &[], |_| panic!("stopped"));
+            });
+            assert!(e.is_err());
+            let mut all = std::fs::read_dir(&at).unwrap().map(|e| e.unwrap().path());
+            let lock = all.find(|p| p.extension().is_some_and(|x| x == "in-use"));
+            let lock = lock.unwrap();
+            let f = std::fs::File::open(&lock).unwrap();
+            f.try_lock().unwrap();
+            *held = Some((lock, f));
+        }
+    };
+    let cache = Cache {
+        wait: Duration::from_millis(200),
+        step: &step,
+        ..Cache::new(&at)
+    };
+    let e = error(&cache);
+    let held = held.borrow();
+    let lock = held.as_ref().unwrap().0.to_str().unwrap();
+    let fixture = lock.strip_suffix(".in-use").unwrap();
+    assert!(e.contains(&format!("the fixture {fixture} ")), "{e}");
+    assert!(e.contains(&format!("{lock} is locked")), "{e}");
+    cached::remove_dir(dir.path());
+}
+
+/// Four processes of four threads each ask for the same three fixtures: each
+/// is built once, and all get it whole.
+#[test]
+fn many_at_once_build_each_fixture_once() {
+    const THIS: &str = "many_at_once_build_each_fixture_once";
+    if let Some((dir, me)) = started() {
+        let one = |thread: usize| {
+            for i in 0..3 {
+                let n = (i + thread) % 3;
+                let name = format!("x{n}");
+                let d = cached::keyed_in(&dir.join("cache"), &name, &[], |d| {
+                    let log = dir.join(format!("built-{n}-{me}-{thread}"));
+                    std::fs::write(log, b"").unwrap();
+                    std::fs::write(d.join("a"), b"a").unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                    std::fs::write(d.join("b"), b"b").unwrap();
+                });
+                assert!(d.join("a").is_file() && d.join("b").is_file());
+            }
+        };
+        std::thread::scope(|s| {
+            for thread in 0..4 {
+                s.spawn(move || one(thread));
+            }
+        });
+        return;
+    }
+    let dir = scratch();
+    let all: Vec<_> = (0..4)
+        .map(|me| child(THIS, dir.path(), &me.to_string()))
+        .collect();
+    for mut c in all {
+        assert!(c.wait().unwrap().success());
+    }
+    let built = std::fs::read_dir(dir.path()).unwrap();
+    assert_eq!(built.count(), 3 + 1, "three builds, and the cache");
+    cached::remove_dir(dir.path());
+}
+
+/// Set the lock files under `dir` to `days` ago.
+fn age_by(dir: &Path, days: u32) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().is_some_and(|x| x == "in-use") {
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            let ago = days * Duration::from_secs(24 * 60 * 60);
+            f.set_modified(SystemTime::now() - ago).unwrap();
+        }
+    }
+}
+
+/// The fixtures of a test program or a name that is gone are removed by the
+/// next build of any program, seven days after their last use, but not while
+/// a process holds them.
+#[test]
+fn a_fixture_of_a_name_that_is_gone_goes_too() {
+    const THIS: &str = "a_fixture_of_a_name_that_is_gone_goes_too";
+    if let Some((dir, step)) = started() {
+        small(&dir.join("gone"), "old");
+        if step == "stays" {
+            stay(&dir);
+        }
+        return;
+    }
+    let dir = scratch();
+    let (gone, new) = (dir.path().join("gone"), dir.path().join("new"));
+    let count = || std::fs::read_dir(&gone).unwrap().count();
+    let build = |name: &str| {
+        let cache = Cache {
+            siblings: true,
+            ..Cache::new(&new)
+        };
+        cache.get(name, &[], |_| ());
+    };
+    assert!(child(THIS, dir.path(), "").wait().unwrap().success());
+    age_by(&gone, 6);
+    build("a");
+    assert_eq!(count(), 4, "six days: kept");
+
+    let mut user = child(THIS, dir.path(), "stays");
+    wait_for(&dir.path().join("there"));
+    age_by(&gone, 8);
+    build("b");
+    assert_eq!(count(), 4, "in use: kept");
+    drop(user.stdin.take());
+    assert!(user.wait().unwrap().success());
+    build("c");
+    assert_eq!(count(), 0, "eight days, and not used: removed");
+    assert_eq!(std::fs::read_dir(&new).unwrap().count(), 3 * 3);
+    cached::remove_dir(dir.path());
+}
+
+/// No git configuration of the user or the machine changes a fixture, by
+/// whichever way it is named, also through `include.path`: so the key does
+/// not hold it.
+#[test]
+fn the_users_git_config_changes_no_fixture() {
+    const THIS: &str = "the_users_git_config_changes_no_fixture";
+    if let Some((dir, step)) = started() {
+        let out = dir.join(step);
+        let sub = |name: &str| {
+            let d = out.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let files = vec![("a.txt", "one\n".to_owned())];
+        let specs = vec![("t/a", "main", vec![("main", files)])];
+        let own = corpus::make_corpus(&sub("corpus"), "t", specs);
+        let script = cached::run_script(&fixtures::script_path(), &sub("script"));
+        let history = hfx::build(&sub("history"), HashAlgo::Sha1, hfx::Hidden::Base).unwrap();
+        let mut ids = Vec::new();
+        for r in own.repos.iter().chain(&script.repos) {
+            ids.extend(r.refs.iter().map(|r| format!("{} {}", r.name, r.commit)));
+        }
+        ids.extend([format!("{:?}", history.commits), history.main]);
+        std::fs::write(out.join("ids"), ids.join("\n")).unwrap();
+        return;
+    }
+    let dir = scratch();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(home.join(".config/git")).unwrap();
+    // It adds a line to every commit, and so changes every commit id.
+    let extra = "[i18n]\n\tcommitEncoding = ISO-8859-1\n";
+    std::fs::write(home.join("extra"), extra).unwrap();
+    let config = "[include]\n\tpath = extra\n";
+    for f in [".gitconfig", ".config/git/config"] {
+        let f = home.join(f);
+        std::fs::write(
+            &f,
+            config.replace("extra", home.join("extra").to_str().unwrap()),
+        )
+        .unwrap();
+    }
+    let run = |step: &str, theirs: bool| {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", THIS]);
+        c.env(DIR, dir.path()).env(STEP, step);
+        if theirs {
+            c.env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+                .env("GIT_CONFIG_SYSTEM", home.join(".gitconfig"))
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "include.path")
+                .env("GIT_CONFIG_VALUE_0", home.join("extra"));
+        }
+        assert!(c.status().unwrap().success());
+        std::fs::read_to_string(dir.path().join(step).join("ids")).unwrap()
+    };
+    let plain = run("plain", false);
+    assert!(plain.lines().count() > 5);
+    assert_eq!(run("theirs", true), plain);
+}
+
+/// Every git that a program with cached fixtures runs itself is the one of
+/// `support/fixed_git.rs`.
+#[test]
+fn no_fixture_is_made_by_another_git() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let plain = ["Command::new(", "\"git\")"].concat();
+    let mut seen = 0;
+    for dir in [tests.clone(), tests.join("support")] {
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_none_or(|x| x != "rs") || p.ends_with("fixed_git.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            if dir != tests || text.contains("cached") || text.contains("support/web.rs") {
+                seen += 1;
+                assert!(!text.contains(&plain), "{}", p.display());
+            }
+        }
+    }
+    assert!(seen > 40);
 }

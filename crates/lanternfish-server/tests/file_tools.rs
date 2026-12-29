@@ -2338,7 +2338,7 @@ fn check_unknown(a: &Core, r: &Core, who: &str, tool: &str, args: &Value) -> usi
 /// files' blob id.
 fn raw_path_corpus(dir: &Path, paths: &[&[u8]]) -> (Arc<dyn IndexSnapshot>, PathBuf, String) {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     let root = dir.join("mirrors");
     let mut m = corpus::make_corpus_bytes(
         &root,
@@ -2352,7 +2352,7 @@ fn raw_path_corpus(dir: &Path, paths: &[&[u8]]) -> (Arc<dyn IndexSnapshot>, Path
     let mirror = root.join("h_raw.git");
     let index = dir.join("raw.index");
     let git = |args: &[&str], stdin: &[u8]| -> String {
-        let mut c = Command::new("git")
+        let mut c = cached::fixed_git::git()
             .current_dir(&mirror)
             .args(args)
             .env("GIT_INDEX_FILE", &index)
@@ -2362,8 +2362,6 @@ fn raw_path_corpus(dir: &Path, paths: &[&[u8]]) -> (Arc<dyn IndexSnapshot>, Path
             .env("GIT_COMMITTER_EMAIL", "t@example.test")
             .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
             .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("HOME", dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

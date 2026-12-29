@@ -47,7 +47,6 @@ mod golden;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use golden::{check_golden, tools_text};
@@ -293,7 +292,7 @@ fn make_corpus_of(
         git(&work, &["init", "-q"]);
         for (branch, files) in *branches {
             git(&work, &["checkout", "-q", "--orphan", branch]);
-            let _ = Command::new("git")
+            let _ = cached::fixed_git::git()
                 .current_dir(&work)
                 .args(["rm", "-rq", "--cached", "."])
                 .output();

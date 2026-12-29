@@ -26,7 +26,6 @@ mod cached;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use lanternfish_core::{HashAlgo, Manifest, RefEntry, RepoEntry};
@@ -1123,7 +1122,7 @@ const CAROL_TAINT: &[&str] = &[
 ];
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = cached::fixed_git::git()
         .current_dir(dir)
         .args([
             "-c",
@@ -1146,8 +1145,6 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_EMAIL", "t@example.test")
         .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
         .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("HOME", dir)
         .output()
         .unwrap();
     assert!(
@@ -1168,7 +1165,7 @@ fn make_corpus(root: &Path) -> Manifest {
         git(&work, &["init", "-q"]);
         for (branch, files) in *branches {
             git(&work, &["checkout", "-q", "--orphan", branch]);
-            let _ = Command::new("git")
+            let _ = cached::fixed_git::git()
                 .current_dir(&work)
                 .args(["rm", "-rq", "--cached", "."])
                 .output();

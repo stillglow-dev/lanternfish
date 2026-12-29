@@ -118,6 +118,12 @@ A pass is of the commit and of nothing else:
   cargo's lock: that gate clears nothing, runs nothing and says so in its
   `GATE FAIL`. The files of cargo's locks are never cleared away.
   A test must not build in the gate's target directory either.
+- **Cached fixtures.** The server crate's tests build the fixtures they only read
+  once, in `target/tmp/cached`, and take the write bits off, so that a test that
+  writes to one fails. `cargo clean` and `rm -rf target` stop at the read-only
+  directories: run `chmod -R u+w target/tmp/cached` first, when no test runs. The
+  gate does so in its own target directory, when it empties `target/tmp` and in
+  `--clean`. A fixture not used for seven days goes when another is built.
 - **The worktree.** One that cannot be used, as after a run that was killed in
   git (`index.lock`) or a directory without its `.git`, is made anew. Only the
   gate that holds the lock uses it.

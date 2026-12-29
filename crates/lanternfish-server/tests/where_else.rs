@@ -926,7 +926,7 @@ fn a_snippet_in_a_non_utf8_path_file_is_never_a_silent_miss() {
 /// Run git in `dir` with `stdin`, returning stdout bytes.
 fn git_io(dir: &Path, args: &[&str], stdin: &[u8]) -> Vec<u8> {
     use std::io::Write;
-    let mut child = std::process::Command::new("git")
+    let mut child = cached::fixed_git::git()
         .current_dir(dir)
         .args(args)
         .env("GIT_AUTHOR_NAME", "t")
@@ -935,8 +935,6 @@ fn git_io(dir: &Path, args: &[&str], stdin: &[u8]) -> Vec<u8> {
         .env("GIT_COMMITTER_EMAIL", "t@example.test")
         .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
         .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("HOME", dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .spawn()

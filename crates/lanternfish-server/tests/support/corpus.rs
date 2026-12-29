@@ -4,8 +4,12 @@
 
 #![allow(dead_code)]
 
+// A program may have `corpus.rs` and `cached.rs`, and either alone.
+#[allow(clippy::duplicate_mod)]
+#[path = "fixed_git.rs"]
+pub mod fixed_git;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use lanternfish_core::{Engine, HashAlgo, Manifest, RefEntry, RepoEntry};
@@ -21,7 +25,7 @@ pub type Branch = (&'static str, Files);
 pub type RepoSpec = (&'static str, &'static str, Vec<Branch>);
 
 pub fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = fixed_git::git()
         .current_dir(dir)
         .args([
             "-c",
@@ -42,8 +46,6 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_EMAIL", "t@example.test")
         .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
         .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("HOME", dir)
         .output()
         .unwrap();
     assert!(
@@ -94,7 +96,7 @@ pub fn make_corpus_bytes(root: &Path, tier: &str, specs: Vec<RawRepoSpec>) -> Ma
         git(&work, &["init", "-q"]);
         for (branch, files) in &branches {
             git(&work, &["checkout", "-q", "--orphan", branch]);
-            let _ = Command::new("git")
+            let _ = fixed_git::git()
                 .current_dir(&work)
                 .args(["rm", "-rq", "--cached", "."])
                 .output();

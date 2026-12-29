@@ -122,6 +122,17 @@ else
   echo "FAIL one of these ran a gate, or deleted the build cache"
   FAILS=$((FAILS + 1))
 fi
+# The server tests' cached fixtures are read-only directories.
+mkdir -p "$LF_GATE_DIR/target/tmp/cached/ro/sub"
+: >"$LF_GATE_DIR/target/tmp/cached/ro/sub/f"
+chmod -R a-w "$LF_GATE_DIR/target/tmp/cached/ro"
+out="$(bash "$GATE" --clean 2>&1)"
+check "--clean deletes the build cache" 0 $? "$out" "^gate: build cache deleted"
+if [ -e "$LF_GATE_DIR/target" ]; then
+  echo "FAIL ... read-only directories stay"
+  FAILS=$((FAILS + 1))
+  chmod -R u+w "$LF_GATE_DIR/target"
+fi
 
 # The runs below get past the check and then fail, quickly, because the
 # throwaway repository has no workspace to build. Only "not stale" is tested.
@@ -1256,9 +1267,13 @@ for t in server/tests/fuzz_qs server/tests/fuzz_canon server/tests/fuzz_oracle \
     FAILS=$((FAILS + 1))
   fi
 done
-for b in $(sed -n 's/binary(=\([a-z0-9_]*\))/\n\1\n/gp' "$ROOT/.config/nextest.toml" | grep -E '^[a-z0-9_]+$'); do
-  if [ -f "$ROOT/crates/lanternfish-daemon/tests/$b.rs" ]; then echo "ok   serial program $b exists"; else
-    echo "FAIL .config/nextest.toml names $b, which is not a daemon test program"
+# A program belongs to the package that its filter names before it.
+pkg="(no package)"
+for b in $(grep -oE '(package|binary)\(=[a-z0-9_-]+\)' "$ROOT/.config/nextest.toml" | tr -d '()'); do
+  case "$b" in package=*) pkg="${b#package=}"; continue ;; esac
+  b="${b#binary=}"
+  if [ -f "$ROOT/crates/$pkg/tests/$b.rs" ]; then echo "ok   test program $b of $pkg exists"; else
+    echo "FAIL .config/nextest.toml names $b, which is not a test program of $pkg"
     FAILS=$((FAILS + 1))
   fi
 done
