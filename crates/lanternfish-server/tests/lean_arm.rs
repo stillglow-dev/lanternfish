@@ -14,7 +14,8 @@
 //! - **Rules.** The instructions name the field or word each of their six
 //!   rules rests on.
 //! - **Same schema.** Each lean definition is the default arm's without
-//!   the descriptions: no argument, type, enum, default or bound differs.
+//!   the descriptions: no argument, type, enum, default or bound differs,
+//!   but for `from` and `imports` of the nav finders, which it lacks.
 //! - **Same answers.** Each lean tool, called with the same arguments on
 //!   the fixture index through the lean arm and through the default arm,
 //!   answers the same, arguments the lean schema does not describe
@@ -404,9 +405,17 @@ fn each_lean_schema_is_the_default_arms_without_the_descriptions() {
         for d in toolset(Arm::Lean, nav).definitions() {
             let n = name(&d);
             let full = default.iter().find(|f| name(f) == n).unwrap();
+            // The import labels of the nav finders are the default arm's
+            // alone.
+            let mut offered = full["inputSchema"].clone();
+            let args = offered["properties"].as_object_mut().unwrap();
+            for arg in ["from", "imports"] {
+                let had = args.remove(arg).is_some();
+                assert_eq!(had, NAV_TOOL_NAMES.contains(&n), "{n}.{arg}");
+            }
             assert_eq!(
                 without_descriptions(d["inputSchema"].clone()),
-                without_descriptions(full["inputSchema"].clone()),
+                without_descriptions(offered),
                 "{n}"
             );
             assert_eq!(d["title"], full["title"], "{n}");

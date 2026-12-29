@@ -190,6 +190,8 @@ import (
 )
 
 func importedSym() { fmt.Println(mod.X, parseConfig) }
+
+func again() { importedSym(); importedSym() }
 ";
 const IMP_SHARED_GO: &str = "package imp
 
@@ -484,7 +486,9 @@ fn battery() -> Vec<(&'static str, Value)> {
         }
     }
     // Import labels (`from`, `imports`): modules that visible files, the
-    // shared blob, only a hidden file, and no file import.
+    // shared blob, only a hidden file, and no file import; then the
+    // packages that a visible and a hidden directory are, whose files are
+    // `in_module`.
     let mut n = 0usize;
     for sym in ["importedSym", "parseConfig"] {
         for from in [
@@ -493,6 +497,8 @@ fn battery() -> Vec<(&'static str, Value)> {
             "shared/mod",
             "hidden/only/zq",
             "no/such/mod",
+            "example.com/api/imp",
+            "example.com/vault/imp",
         ] {
             for sc in [
                 json!({}),
@@ -505,6 +511,7 @@ fn battery() -> Vec<(&'static str, Value)> {
                     json!({}),
                     json!({"imports": ["imported"]}),
                     json!({"imports": ["not_imported", "unknown"], "limit": 1}),
+                    json!({"imports": ["in_module"], "limit": 1}),
                     json!({"response_format": "detailed", "roles": ["code", "unparsed"]}),
                 ] {
                     let mut a = json!({"symbol": sym, "from": from});
@@ -664,6 +671,10 @@ struct Stats {
     outline_pages: usize,
     /// Alice's cursor tried by the target (D47 item 3).
     foreign_cursors: usize,
+    /// The import labels of the rows compared.
+    imports: BTreeSet<String>,
+    /// Of `pages`, those of a call that keeps `in_module` rows alone.
+    in_module_pages: usize,
 }
 
 /// A step on A between calls, at `at` (a fraction of the calls); R is
@@ -784,6 +795,7 @@ fn run(name: &str, a: &A, r: &Arc<dyn IndexSnapshot>, plan: &[Publish<'_>]) -> S
                 py = call(&rc, TARGET, tool, &ay);
                 st.pages += 1;
                 st.outline_pages += usize::from(*tool == nav::OUTLINE || *tool == AGENT_OUTLINE);
+                st.in_module_pages += usize::from(args["imports"] == json!(["in_module"]));
                 sa.push(px.clone());
                 sr.push(py.clone());
             }
@@ -869,6 +881,8 @@ fn run(name: &str, a: &A, r: &Arc<dyn IndexSnapshot>, plan: &[Publish<'_>]) -> S
             {
                 st.rows += 1;
                 st.syntactic += usize::from(row["tier"] == "syntactic");
+                st.imports
+                    .extend(row["import"].as_str().map(str::to_string));
                 st.unparsed_lang += usize::from(row["reason"] == "unsupported_language");
             }
         }
@@ -884,6 +898,12 @@ fn run(name: &str, a: &A, r: &Arc<dyn IndexSnapshot>, plan: &[Publish<'_>]) -> S
             && st.foreign_cursors > 0,
         "{name}: {st:?}"
     );
+    // Every import label was compared, and a filter on the one that a
+    // file's place gives was paged; without nav records all are unknown.
+    let all = ["imported", "in_module", "not_imported", "unknown"];
+    let want: &[&str] = if st.syntactic > 0 { &all } else { &all[3..] };
+    assert!(st.imports.iter().eq(want), "{name}: {st:?}");
+    assert_eq!(st.in_module_pages > 0, st.syntactic > 0, "{name}: {st:?}");
     st
 }
 

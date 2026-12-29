@@ -25,9 +25,222 @@ use lanternfish_server::toolset::{Arm, Toolset};
 use lanternfish_server::visibility::AllVisible;
 use serde_json::{Value, json};
 
+/// Files that each hold the symbol `fpSym` once, a module asked for and
+/// the label: `(path, content, from, label)`. A path may come again with
+/// another `from`; its content is then empty here.
+const FP: &[(&str, &str, &str, &str)] = &[
+    // An imported parent of the module: it is reached through it.
+    (
+        "fp/join.py",
+        "import os\n\nx = os.path.join(fpSym)\n",
+        "os.path",
+        "unknown",
+    ),
+    (
+        "fp/np.py",
+        "import numpy as np\n\nnp.linalg.fpSym()\n",
+        "numpy.linalg",
+        "unknown",
+    ),
+    ("fp/np.py", "", "numpyx.linalg", "not_imported"),
+    (
+        "fp/up.py",
+        "from json import JSONDecoder\n\nfpSym()\n",
+        "json.decoder",
+        "unknown",
+    ),
+    ("fp/up.py", "", "xml.dom", "not_imported"),
+    (
+        "fp/pkg/rel.py",
+        "from . import a\n\na.b.fpSym()\n",
+        "fp.pkg.a.b",
+        "unknown",
+    ),
+    ("fp/pkg/rel.py", "", "pkg.other.b", "unknown"),
+    ("fp/pkg/rel.py", "", "json.decoder", "not_imported"),
+    (
+        "fp/Outer.java",
+        "import a.b.C;\n\nclass O { C.Inner fpSym; }\n",
+        "a.b.C.Inner",
+        "unknown",
+    ),
+    ("fp/Outer.java", "", "a.b.D", "not_imported"),
+    (
+        "fp/parent.js",
+        "import _ from \"lodash\";\n_.fpSym();\n",
+        "lodash/map",
+        "unknown",
+    ),
+    (
+        "fp/ext.js",
+        "import m from \"lodash/map.js\";\nm.fpSym();\n",
+        "lodash/map",
+        "unknown",
+    ),
+    ("fp/ext.js", "", "lodash/fp", "not_imported"),
+    (
+        "fp/index.ts",
+        "import m from \"lodash/map/index\";\nm.fpSym();\n",
+        "lodash/map",
+        "imported",
+    ),
+    (
+        "fp/re.rs",
+        "use codec::Stream;\n\nfn f() { fpSym(); }\n",
+        "codec::stream",
+        "unknown",
+    ),
+    // `core` and `alloc` are `std` under another name, and the prelude
+    // needs no import.
+    (
+        "fp/core.rs",
+        "use core::cell::Cell;\n\nfn f() { fpSym(); }\n",
+        "std::cell",
+        "unknown",
+    ),
+    ("fp/core.rs", "", "std::vec", "unknown"),
+    ("fp/core.rs", "", "tokio::sync", "not_imported"),
+    // The path in full, with no import.
+    (
+        "fp/full.rs",
+        "fn f() { std::fs::read(fpSym); }\n",
+        "std::fs",
+        "unknown",
+    ),
+    ("fp/full.rs", "", "::std::fs", "unknown"),
+    ("fp/full.rs", "", "std::f", "not_imported"),
+    ("fp/full.rs", "", "std", "unknown"),
+    (
+        "fp/crate.rs",
+        "fn f() { serde::fpSym(); }\n",
+        "serde",
+        "unknown",
+    ),
+    ("fp/crate.rs", "", "serd", "not_imported"),
+    (
+        "fp/blank.rs",
+        "fn f() { tokio ::\n    fs::read(fpSym); }\n",
+        "tokio::fs",
+        "unknown",
+    ),
+    (
+        "fp/Full.java",
+        "class F { java.util.concurrent.Future fpSym; }\n",
+        "java.util.concurrent",
+        "unknown",
+    ),
+    ("fp/Full.java", "", "java.util.conc", "not_imported"),
+    ("fp/Full.java", "", "java.lang", "unknown"),
+    ("fp/Full.java", "", "java.lang.Thread", "unknown"),
+    ("fp/Full.java", "", "java.language", "not_imported"),
+    // The package clause: the file is of the package, wherever it is.
+    (
+        "fp/Pkg.java",
+        "package lib.codec;\n\nclass P { Reader fpSym; }\n",
+        "lib.codec.Reader",
+        "unknown",
+    ),
+    ("fp/Pkg.java", "", "lib.codecs.Reader", "not_imported"),
+    (
+        "fp/text.py",
+        "def f(x: \"a.b.C\"):\n    fpSym(x)\n",
+        "a.b",
+        "unknown",
+    ),
+    ("fp/text.py", "", "a.b.D", "not_imported"),
+    ("fp/text.py", "", "builtins", "unknown"),
+    (
+        "fp/decl.ts",
+        "declare module \"express\" { interface R { fpSym: string } }\n",
+        "express",
+        "unknown",
+    ),
+    ("fp/decl.ts", "", "expres", "not_imported"),
+    // A module of the file's own crate.
+    (
+        "fp/a/src/lib.rs",
+        "mod codec;\nuse codec::X;\n\nfn f() { fpSym(); }\n",
+        "mycrate::codec",
+        "unknown",
+    ),
+    ("fp/a/src/lib.rs", "", "mycrate::frame", "not_imported"),
+    (
+        "fp/b/src/lib.rs",
+        "mod codec;\n\nfn f() { codec::fpSym(); }\n",
+        "mycrate::codec",
+        "unknown",
+    ),
+    (
+        "fp/c/src/lib.rs",
+        "fn f() { crate::codec::fpSym(); }\n",
+        "mycrate::codec",
+        "unknown",
+    ),
+    // There `codec` is what the import says it is.
+    (
+        "fp/d/src/lib.rs",
+        "use other::codec;\n\nfn f() { codec::fpSym(); }\n",
+        "mycrate::codec",
+        "not_imported",
+    ),
+    (
+        "fp/my-crate/src/codec.rs",
+        "fn fpSym() {}\n",
+        "my_crate::codec",
+        "in_module",
+    ),
+    (
+        "fp/dir/src/codec.rs",
+        "fn fpSym() {}\n",
+        "my_crate::codec",
+        "unknown",
+    ),
+    ("fp/dir/src/codec.rs", "", "my_crate::frame", "not_imported"),
+    // A raw identifier is its name.
+    (
+        "fp/raw.rs",
+        "use r#gen::X;\n\nfn f() { fpSym(); }\n",
+        "gen",
+        "imported",
+    ),
+    ("fp/raw.rs", "", "r#gen", "imported"),
+    ("fp/raw.rs", "", "r#gen::X", "imported"),
+    // Specifiers that a build maps.
+    (
+        "fp/at.ts",
+        "import c from \"@/codec\";\nc.fpSym();\n",
+        "codec",
+        "unknown",
+    ),
+    (
+        "fp/tilde.ts",
+        "import c from \"~/codec\";\nc.fpSym();\n",
+        "codec",
+        "unknown",
+    ),
+    (
+        "fp/hash.js",
+        "import c from \"#codec\";\nc.fpSym();\n",
+        "codec",
+        "unknown",
+    ),
+    (
+        "fp/url.js",
+        "import c from \"npm:lodash@4\";\nc.fpSym();\n",
+        "lodash",
+        "unknown",
+    ),
+    (
+        "fp/scoped.ts",
+        "import c from \"@scope/codec\";\nc.fpSym();\n",
+        "codec",
+        "not_imported",
+    ),
+];
+
 fn specs() -> Vec<RepoSpec> {
     let f = |p: &'static str, s: &str| (p, s.to_string());
-    vec![(
+    let mut specs = vec![(
         "h/acme/app",
         "main",
         vec![(
@@ -191,7 +404,26 @@ fn specs() -> Vec<RepoSpec> {
                 ),
             ],
         )],
-    )]
+    )];
+    let fp = FP.iter().filter(|(_, src, _, _)| !src.is_empty());
+    specs[0].2[0]
+        .1
+        .extend(fp.map(|(path, src, _, _)| f(path, src)));
+    specs
+}
+
+#[test]
+fn a_file_that_may_reach_the_module_is_never_not_imported() {
+    let mut wrong = Vec::new();
+    for (path, _, from, want) in FP {
+        let v = call(json!({"symbol": "fpSym", "from": from, "path": path}));
+        let l = labels(&v);
+        assert_eq!(l.len(), 1, "{from} {path}: {v}");
+        if l[0].1 != *want {
+            wrong.push(format!("{path} from {from}: {}, not {want}", l[0].1));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 fn snap() -> &'static Arc<dyn IndexSnapshot> {
@@ -366,9 +598,18 @@ fn a_member_or_a_submodule_import_counts_where_the_language_means_it() {
         let v = call(json!({"symbol": "NewDecoder", "from": from, "path": "java/**"}));
         assert_eq!(labels(&v), want(&[("java/A.java", "imported")]), "{from}");
     }
-    // A prefix that is not a whole component is not the module.
+    // A prefix that is not a whole component is not the module. What
+    // `from lib import codec` binds may come from any module of `lib`.
     let v = call(json!({"symbol": "NewDecoder", "from": "lib.cod", "path": "{py,java}/**"}));
-    assert!(labels(&v).iter().all(|(_, l)| l == "not_imported"), "{v}");
+    assert_eq!(
+        labels(&v),
+        want(&[
+            ("java/A.java", "not_imported"),
+            ("py/member.py", "unknown"),
+            ("py/none.py", "not_imported"),
+            ("py/sub.py", "not_imported"),
+        ])
+    );
     let v = call(json!({"symbol": "NewDecoder", "from": "example.com/lib", "path": "go/uses.go"}));
     assert_eq!(labels(&v), want(&[("go/uses.go", "not_imported")]));
 }
@@ -430,14 +671,20 @@ fn a_rust_use_counts_for_every_module_on_its_path() {
             ("rs/sibling.rs", "unknown"),
         ])
     );
-    // Under the crate's own name, the `crate::` path may be the module.
+    // Under the crate's own name, the `crate::` path may be the module,
+    // and so may a path that starts at a module the file sees.
     assert_eq!(
-        rs("acme::codec::stream")
-            .into_iter()
-            .filter(|(_, l)| l != "not_imported")
-            .collect::<Vec<_>>(),
+        rs("acme::codec::stream"),
         want(&[
+            ("rs/crate_root.rs", "unknown"),
+            ("rs/direct.rs", "unknown"),
+            ("rs/glob.rs", "unknown"),
+            ("rs/global.rs", "unknown"),
+            ("rs/group.rs", "unknown"),
             ("rs/macro.rs", "unknown"),
+            ("rs/near.rs", "not_imported"),
+            ("rs/none.rs", "not_imported"),
+            ("rs/parent.rs", "unknown"),
             ("rs/relative.rs", "unknown"),
             ("rs/sibling.rs", "unknown"),
         ])
@@ -532,10 +779,57 @@ fn bad_arguments_are_refused() {
             json!({"symbol": "x", "from": "m".repeat(300)}),
             "from is over",
         ),
+        // Bytes, not characters: 129 of two bytes each.
+        (
+            json!({"symbol": "x", "from": "é".repeat(129)}),
+            "from is over 256 bytes",
+        ),
+        // Characters that show nothing or turn the text around: `from` is
+        // printed in the answer.
+        (
+            json!({"symbol": "x", "from": "a\u{202e}b"}),
+            "from has whitespace",
+        ),
+        (
+            json!({"symbol": "x", "from": "a\u{2066}b"}),
+            "from has whitespace",
+        ),
+        (
+            json!({"symbol": "x", "from": "a\u{200b}b"}),
+            "from has whitespace",
+        ),
+        (
+            json!({"symbol": "x", "from": "\u{feff}ab"}),
+            "from has whitespace",
+        ),
+        (
+            json!({"symbol": "x", "from": "a\u{ad}b"}),
+            "from has whitespace",
+        ),
+        (
+            json!({"symbol": "x", "from": "a\u{600}b"}),
+            "from has whitespace",
+        ),
     ] {
         let v = call(args.clone());
         assert_eq!(v["err"]["error"]["code"], "invalid_argument", "{args}: {v}");
         assert!(v["text"].as_str().unwrap().contains(want), "{args}: {v}");
+    }
+}
+
+#[test]
+fn the_bound_of_from_is_the_same_in_the_schema_and_the_code() {
+    let v = call(json!({"symbol": "NewDecoder", "from": "é".repeat(128)}));
+    assert!(v.get("ok").is_some(), "256 bytes are accepted: {v}");
+    for d in core().toolset().definitions() {
+        let from = &d["inputSchema"]["properties"]["from"];
+        if from.is_null() {
+            continue;
+        }
+        // A schema counts characters: no `maxLength` says what the code does.
+        assert!(from.get("maxLength").is_none(), "{from}");
+        let text = from["description"].as_str().unwrap();
+        assert!(text.contains("at most 256 bytes"), "{text}");
     }
 }
 

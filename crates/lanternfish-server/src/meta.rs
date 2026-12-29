@@ -663,6 +663,18 @@ fn is_unseen(c: char) -> bool {
     (ignorable || matches!(c, '\u{FFF9}'..='\u{FFFB}')) && !is_escaped(c)
 }
 
+/// Is `c` a character that no name an answer echoes may hold: one that
+/// shows nothing or changes how the text around it is laid out? What
+/// [`is_unseen`] and [`is_escaped`] name, and the rest of Unicode's format
+/// characters (category Cf), which mark numbers and groups of signs.
+pub(crate) fn is_format(c: char) -> bool {
+    is_unseen(c)
+        || is_escaped(c)
+        || matches!(c,
+            '\u{600}'..='\u{605}' | '\u{6DD}' | '\u{70F}' | '\u{890}'..='\u{891}' | '\u{8E2}'
+            | '\u{110BD}' | '\u{110CD}' | '\u{13430}'..='\u{1343F}')
+}
+
 /// Would a line that starts with `name` read as a line of ours: as one of
 /// [`starts`], as a numbered search to run, as a row (`repo@ref:`), or as
 /// part of the row above (an indent)? A start that is a plain word counts
