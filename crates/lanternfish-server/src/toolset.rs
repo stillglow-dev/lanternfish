@@ -271,22 +271,11 @@ pub const VERIFY_MANDATORY: &str = "\n- Before you give your final answer, you m
 verify_claims on every repository you intend to list, and drop or re-check any claim it \
 does not confirm.";
 
-/// Every arm, in CLI order.
-pub const ARMS: [Arm; 14] = [
-    Arm::Default,
-    Arm::Search,
-    Arm::Deps,
-    Arm::DepsWhere,
-    Arm::Full,
-    Arm::Deps1,
-    Arm::DepsWhere1,
-    Arm::Deps1Union,
-    Arm::Deps1Followup,
-    Arm::Deps1Verify,
-    Arm::SearchRanked1,
-    Arm::Search1,
-    Arm::Full1,
-    Arm::Lean,
+/// Every arm, in CLI order. An arm that is not listed does not compile
+/// (`every_variant!`), so no test that goes through them all can miss one.
+pub const ARMS: [Arm; 14] = every_variant![
+    Arm: Default, Search, Deps, DepsWhere, Full, Deps1, DepsWhere1, Deps1Union, Deps1Followup,
+    Deps1Verify, SearchRanked1, Search1, Full1, Lean
 ];
 
 impl Arm {
