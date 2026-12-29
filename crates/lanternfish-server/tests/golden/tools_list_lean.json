@@ -37,8 +37,13 @@
             ]
           },
           "lines_per_file": {
+            "default": 5,
+            "description": "matching lines shown per file; null = all",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "mode": {
             "default": "matches",
@@ -87,9 +92,10 @@
             "type": "boolean"
           },
           "response_format": {
-            "default": "concise",
-            "description": "concise text lines, or the full JSON",
+            "default": "grouped",
+            "description": "text, or (detailed) JSON",
             "enum": [
+              "grouped",
               "concise",
               "detailed"
             ],
@@ -180,9 +186,10 @@
             "type": "string"
           },
           "response_format": {
-            "default": "concise",
-            "description": "concise text lines, or the full JSON",
+            "default": "grouped",
+            "description": "text, or (detailed) JSON",
             "enum": [
+              "grouped",
               "concise",
               "detailed"
             ],
@@ -214,6 +221,10 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "cursor": {
+            "description": "as search_code's cursor",
+            "type": "string"
+          },
           "k": {
             "default": 100,
             "maximum": 10000,
@@ -240,9 +251,10 @@
             "type": "array"
           },
           "response_format": {
-            "default": "concise",
-            "description": "concise text lines, or the full JSON",
+            "default": "grouped",
+            "description": "text, or (detailed) JSON",
             "enum": [
+              "grouped",
               "concise",
               "detailed"
             ],
@@ -313,9 +325,10 @@
             "type": "string"
           },
           "response_format": {
-            "default": "concise",
-            "description": "concise text lines, or the full JSON",
+            "default": "grouped",
+            "description": "text, or (detailed) JSON",
             "enum": [
+              "grouped",
               "concise",
               "detailed"
             ],
@@ -377,9 +390,10 @@
             "type": "string"
           },
           "response_format": {
-            "default": "concise",
-            "description": "concise text lines, or the full JSON",
+            "default": "grouped",
+            "description": "text, or (detailed) JSON",
             "enum": [
+              "grouped",
               "concise",
               "detailed"
             ],

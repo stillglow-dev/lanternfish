@@ -15,7 +15,7 @@
 //! | `search_ranked1` | exactly the `search` surface except the five order strings, which say "ranked order"; `search_code` answers in ranked order (design ranking §8.6) |
 //! | `search1` | frozen: `search` as agent-runs-2 measured it (S), from its golden of 2026-12-07 (R62) |
 //! | `full1` | frozen: `full` as agent-runs-2 measured it (F), from its golden of 2026-12-07, before R62's `verify_claims` wording fix |
-//! | `lean` | five of the default arm's tools ([`LEAN_TOOL_NAMES`]) with short descriptions and its own short instructions; every answer is the default arm's, and an error's hint names only its tools |
+//! | `lean` | five of the default arm's tools ([`LEAN_TOOL_NAMES`]) with short descriptions and its own short instructions; its answers are the default arm's but for the four differences under **Lean** |
 //!
 //! The agent tools ([`AGENT_TOOL_NAMES`], design agent-tools §2, §3) are
 //! added to the list as each is built, so no arm lists a tool that is not
@@ -56,15 +56,28 @@
 //! of tool definitions and instructions. It lists `search_code`,
 //! `read_file`, `glob`, `list_refs` and `list_repos`, and with nav the two
 //! `lf_nav_*` finders (never the outline). Each definition is the default
-//! arm's, passed through [`lean_definition`]: the same arguments and
-//! constraints, shorter descriptions. The instructions are its own
-//! ([`LEAN_INSTRUCTIONS`], [`LEAN_NAV_INSTRUCTIONS`]). What a tool does is
-//! not the arm's: every switch below that is "the default arm only" is the
-//! lean arm's too ([`Arm::answers_as_default`]), so a call answers exactly
-//! as on the default arm, arguments the lean schema does not describe
-//! included (but for the hint of an error, below). The history tools are refused on it, as on every arm but the
-//! default, and it takes no dependency graph, so its nav text says the two
-//! graph scopes are refused.
+//! arm's, passed through [`lean_definition`]: shorter descriptions, and the
+//! same arguments and constraints but for those of the differences below.
+//! The instructions are its own ([`LEAN_INSTRUCTIONS`],
+//! [`LEAN_NAV_INSTRUCTIONS`]). Every switch below that is "the default arm
+//! only" is the lean arm's too ([`Arm::answers_as_default`]), so a call
+//! finds and discloses what it does on the default arm, arguments the lean
+//! schema does not describe included. An agent's answers differ in this:
+//!
+//! - the text is the grouped one ([`crate::lean_text`]) unless
+//!   `response_format` is `concise` or `detailed`, and with it the envelope
+//!   of `search_code` and `glob` has `scope_repos`;
+//! - `search_code` shows five matching lines per file unless
+//!   `lines_per_file` is given (`null`: all of them), and counts the rest
+//!   in `lines_omitted`;
+//! - `glob` pages: it takes `cursor`, and an answer that leaves out paths it
+//!   found has one;
+//! - the hint of an error (below).
+//!
+//! The web UI's calls on a lean server have none of these. The history
+//! tools are refused on the arm, as on every arm but the default, and it
+//! takes no dependency graph, so its nav text says the two graph scopes are
+//! refused.
 //!
 //! **Hints** ([`ARM_HINTS`], [`Toolset::word_for_arm`]): an error's hint
 //! names only tools the calling arm lists. The code that raises an error
@@ -243,8 +256,9 @@ pub enum Arm {
     /// Frozen `full` (R62): agent-runs-2's F, served from its copy; its
     /// tools' outputs follow the current code, as on every frozen arm.
     Full1,
-    /// The default arm's answers behind a short surface: five of its tools
-    /// (and the two nav finders), short descriptions, short instructions.
+    /// The default arm's answers in a shorter text and behind a short
+    /// surface: five of its tools (and the two nav finders), short
+    /// descriptions, short instructions (the module's **Lean**).
     /// Opt-in; not frozen, pinned by its own golden files.
     Lean,
 }
@@ -303,11 +317,10 @@ impl Arm {
         )
     }
 
-    /// Whether a call on this arm is answered exactly as on the default
-    /// arm: the default arm, and `lean`, which changes what `tools/list`
-    /// and the instructions say and nothing a tool does (an error's hint
-    /// is worded for the arm's tool list, [`Toolset::word_for_arm`]). Every "default
-    /// arm only" argument, default and answer field below follows it.
+    /// Whether a call on this arm is answered by the default arm's rules:
+    /// the default arm, and `lean`, which adds to them only what the
+    /// module's **Lean** lists. Every "default arm only" argument, default
+    /// and answer field below follows it.
     pub fn answers_as_default(self) -> bool {
         matches!(self, Arm::Default | Arm::Lean)
     }
@@ -846,9 +859,10 @@ pub const LEAN_INSTRUCTIONS: &str = "\
 lanternfish searches code across many repos and branches, read-only, and only \
 over what your token may see.
 
-- Start with search_code. An answer is whole only if `complete` is true and \
-`skipped` is empty. Otherwise say what was not searched, or follow the hint: \
-each `skipped` entry says what to change.
+- Start with search_code. Read the `answer:` line (in JSON `complete` and \
+`skipped`): an answer is whole only if it says `complete` and no more (`complete` \
+true, `skipped` empty). Otherwise say what was not searched, or follow the hint: each \
+`skipped` entry says what to change.
 - A call narrowed by `scope`, by `refs` or by any other filter answers only \
 for that part.
 - Without `refs` and without a rev: term in a syntax:\"zoekt\" query, only \
@@ -878,7 +892,11 @@ results.cursor.";
 /// One short line for `snapshot`, wherever it occurs on the lean arm.
 const LEAN_SNAPSHOT: &str = "token from an earlier response: pins the index state";
 /// One short line for `response_format`, wherever it occurs.
-const LEAN_RESPONSE_FORMAT: &str = "concise text lines, or the full JSON";
+const LEAN_RESPONSE_FORMAT: &str = "text, or (detailed) JSON";
+/// `lines_per_file` of the lean arm's `search_code`.
+const LEAN_LINES_PER_FILE: &str = "matching lines shown per file; null = all";
+/// `cursor` of the lean arm's `glob`.
+const LEAN_GLOB_CURSOR: &str = "as search_code's cursor";
 /// One short line for `on_incomplete` on every lean tool but `search_code`,
 /// which keeps the default arm's full description.
 const LEAN_ON_INCOMPLETE: &str = "what to do with an incomplete answer, as on search_code";
@@ -1053,9 +1071,11 @@ fn strip_descriptions(props: &mut Value) {
 
 /// The lean arm's pass over one definition the existing code hands it: the
 /// tool's description and its arguments' descriptions become the short
-/// ones of [`LEAN_TEXT`]. No argument is removed and no type, enum,
-/// default or bound changes, so the schema accepts what the default arm's
-/// does. `search_code` keeps the default arm's `on_incomplete` description
+/// ones of [`LEAN_TEXT`]. No argument is removed and the schema accepts all
+/// that the default arm's does. It accepts more, or has another default,
+/// where the arm's answers differ: `response_format` has `grouped`, the
+/// default; `lines_per_file` is 5 unless given and may be null; `glob` has
+/// `cursor`. `search_code` keeps the default arm's `on_incomplete` description
 /// in full; `snapshot`, `response_format` and every other `on_incomplete`
 /// get one short line.
 pub fn lean_definition(d: &mut Value) {
@@ -1087,7 +1107,19 @@ pub fn lean_definition(d: &mut Value) {
         set(props, key, Value::String((*text).to_string()));
     }
     set(props, "snapshot", LEAN_SNAPSHOT.into());
-    set(props, "response_format", LEAN_RESPONSE_FORMAT.into());
+    if let Some(p) = props.get_mut("response_format") {
+        p["enum"] = json!(["grouped", "concise", "detailed"]);
+        p["default"] = json!("grouped");
+        p["description"] = json!(LEAN_RESPONSE_FORMAT);
+    }
+    if let Some(p) = props.get_mut("lines_per_file") {
+        p["type"] = json!(["integer", "null"]);
+        p["default"] = json!(crate::search_code::LEAN_LINES_PER_FILE);
+        p["description"] = json!(LEAN_LINES_PER_FILE);
+    }
+    if t.name == "glob" {
+        props["cursor"] = json!({"type": "string", "description": LEAN_GLOB_CURSOR});
+    }
     set(
         props,
         crate::on_incomplete::ARG,

@@ -26,6 +26,7 @@ use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
 use lanternfish_server::deps::DepsDb;
 use lanternfish_server::principal::Principal;
+use lanternfish_server::rank::{ProfileSetting, RankConfig};
 use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
 use lanternfish_server::tools::{self, AnswerForm};
 use lanternfish_server::toolset::{Arm, Toolset};
@@ -217,6 +218,16 @@ fn graph() -> DepsDb {
 /// A server over `snap`: bob reads `fixtures/*` without the `a/` branches
 /// of [`BULK`], alice reads everything.
 fn core_on(snap: &Arc<dyn IndexSnapshot>, arm: Arm, budgets: Budgets) -> Core {
+    core_ranked(snap, arm, budgets, ProfileSetting::Auto)
+}
+
+/// [`core_on`] with the profile of ranked order.
+fn core_ranked(
+    snap: &Arc<dyn IndexSnapshot>,
+    arm: Arm,
+    budgets: Budgets,
+    profile: ProfileSetting,
+) -> Core {
     let deps = arm.has_deps().then(graph);
     let clock = Arc::new(ManualClock::fixed());
     let some = &["fixtures/*", "!fixtures/bulk@refs/heads/a/**"][..];
@@ -229,6 +240,10 @@ fn core_on(snap: &Arc<dyn IndexSnapshot>, arm: Arm, budgets: Budgets) -> Core {
         CoreConfig {
             toolset: Toolset::new(arm, deps).unwrap(),
             budgets: budgets.without_wall_time(),
+            rank: RankConfig {
+                profile,
+                ..Default::default()
+            },
             ..Default::default()
         },
     )
@@ -459,4 +474,1213 @@ fn every_other_arm_and_the_web_ui_answer_as_before() {
         })
         .collect();
     assert!(changed.is_empty(), "{}", changed.join("\n"));
+}
+
+// ------------------------------------------------------- the grouped text
+
+fn lean() -> Core {
+    core(Arm::Lean)
+}
+
+/// bob's answer to an agent's call, in both forms of one answer.
+fn ask(core: &Core, tool: &str, args: &Value) -> Value {
+    let a = call_as(core, "bob", false, AnswerForm::Both, tool, args);
+    assert!(a.get("ok").is_some(), "{tool} {args}: {a}");
+    a
+}
+
+fn text(a: &Value) -> &str {
+    a["text"].as_str().unwrap()
+}
+
+fn results(a: &Value) -> &Vec<Value> {
+    a["ok"]["results"].as_array().unwrap()
+}
+
+/// The `answer:` line, which is there once.
+fn status(a: &Value) -> &str {
+    let mut found = text(a).lines().filter(|l| l.starts_with("answer: "));
+    let line = found.next().unwrap_or_else(|| panic!("no status: {a}"));
+    assert_eq!(found.next(), None, "{a}");
+    line
+}
+
+fn code(a: &Value) -> &str {
+    let code = &a["err"]["error"]["code"];
+    code.as_str().unwrap_or_else(|| panic!("{a}"))
+}
+
+fn with(args: &Value, more: Value) -> Value {
+    let mut a = args.clone();
+    for (k, v) in more.as_object().unwrap() {
+        a[k] = v.clone();
+    }
+    a
+}
+
+/// A name as a line of text shows it.
+fn shown(name: &str) -> String {
+    name.replace('\n', "U+000A")
+}
+
+/// The JSON's rows and the text's are compared in this form: repository,
+/// ref as the text writes it, what stands after `file `, and the lines
+/// `(number, is it a match, text)`.
+type Row = (String, String, String, Vec<(u64, bool, String)>);
+
+/// The rows of a grouped text, read from it alone. Each header's counts are
+/// those of what stands under it.
+fn rows_of_text(text: &str) -> Vec<Row> {
+    let mut rows: Vec<Row> = Vec::new();
+    // The header above, what it counts and what was seen since.
+    let mut at: Option<(String, String)> = None;
+    let mut says: Option<(usize, Option<usize>)> = None;
+    let mut seen = (0, 0);
+    let check = |says: &Option<(usize, Option<usize>)>, seen: (usize, usize)| {
+        if let Some((files, lines)) = says {
+            assert_eq!(*files, seen.0, "a header's files:\n{text}");
+            if let Some(lines) = lines {
+                assert_eq!(*lines, seen.1, "a header's lines:\n{text}");
+            }
+        }
+    };
+    for l in text.lines() {
+        if let Some(rest) = l.strip_prefix("repo ") {
+            check(&says, seen);
+            seen = (0, 0);
+            let (name, counts) = rest.split_once(' ').unwrap();
+            let (repo, rf) = name.split_once('@').unwrap();
+            let Some(counts) = counts.strip_prefix('(') else {
+                // `repo_counts`: a row of its own.
+                says = None;
+                rows.push((repo.into(), rf.into(), counts.into(), Vec::new()));
+                continue;
+            };
+            let now = (repo.to_owned(), rf.to_owned());
+            assert_ne!(at.as_ref(), Some(&now), "one header for one group");
+            at = Some(now);
+            let counts = counts.strip_suffix(')').unwrap();
+            let number =
+                |s: &str, unit: &str| -> usize { s.strip_suffix(unit).unwrap().parse().unwrap() };
+            says = Some(match counts.split_once(", ") {
+                Some((f, l)) => (number(f, " files"), Some(number(l, " lines"))),
+                None => (number(counts, " files"), None),
+            });
+        } else if let Some(file) = l.strip_prefix("file ") {
+            let (repo, rf) = at.clone().expect("a header first");
+            seen.0 += 1;
+            rows.push((repo, rf, file.into(), Vec::new()));
+        } else if let Some(line) = l.strip_prefix("  ")
+            && line.starts_with(|c: char| c.is_ascii_digit())
+        {
+            let end = line.find([':', '-']).unwrap();
+            let hit = line.as_bytes()[end] == b':';
+            seen.1 += usize::from(hit);
+            let body = &line[end + 2..];
+            let row = rows.last_mut().unwrap();
+            row.3.push((line[..end].parse().unwrap(), hit, body.into()));
+        } else {
+            // A note, a gap, or the facts.
+            let ours = [
+                "  … ",
+                "  --",
+                "answer: ",
+                "skipped: ",
+                "cursor: ",
+                "page: ",
+            ];
+            let more = ["note: ", "snapshot: ", "index lag: ", "(no results)"];
+            let known = ours.iter().chain(&more).any(|s| l.starts_with(s));
+            assert!(known, "a line that starts with neither: {l:?}\n{text}");
+        }
+    }
+    check(&says, seen);
+    rows
+}
+
+/// The rows of the JSON, as [`rows_of_text`] gives them.
+fn rows_of_json(tool: &str, a: &Value) -> Vec<Row> {
+    let s = |r: &Value, k: &str| r[k].as_str().unwrap_or("").to_owned();
+    results(a)
+        .iter()
+        .map(|r| {
+            let rf = s(r, "ref");
+            let rf = match rf.strip_prefix("refs/heads/") {
+                Some(short) => format!("heads/{short}"),
+                None => rf,
+            };
+            let path = shown(&s(r, "path"));
+            let cut = if r["path_cut"] == true {
+                " [path cut]"
+            } else {
+                ""
+            };
+            let mut lines = Vec::new();
+            for (key, hit) in [("lines", true), ("context", false)] {
+                for l in r[key].as_array().into_iter().flatten() {
+                    let body = l[1].as_str().unwrap().to_owned();
+                    lines.push((l[0].as_u64().unwrap(), hit, body));
+                }
+            }
+            lines.sort();
+            let what = if tool == "glob" {
+                let kind = match r["kind"].as_str().unwrap() {
+                    "file" => String::new(),
+                    k => format!(" [{k}]"),
+                };
+                let why = match r["reason"].as_str() {
+                    Some(why) => format!(" [not searchable: {why}]"),
+                    None => String::new(),
+                };
+                format!("{path}{cut}{kind}{why}")
+            } else if let Some(files) = r["file_count"].as_u64() {
+                format!("{} lines in {files} files", r["match_count"])
+            } else if r["lines"].is_array() {
+                path
+            } else {
+                format!("{path} ({}){cut}", r["match_count"])
+            };
+            (s(r, "repo"), rf, what, lines)
+        })
+        .collect()
+}
+
+const FORMS: [AnswerForm; 2] = [AnswerForm::Both, AnswerForm::Text];
+
+/// Every page of bob's call.
+fn pages(core: &Core, form: AnswerForm, tool: &str, args: &Value) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut args = args.clone();
+    loop {
+        assert!(out.len() < 1500, "{tool} {args}: no end");
+        let a = call_as(core, "bob", false, form, tool, &args);
+        assert!(a.get("ok").is_some(), "{tool} {args}: {a}");
+        let next = a["ok"].get("cursor").cloned();
+        out.push(a);
+        match next {
+            Some(c) => args["cursor"] = c,
+            None => return out,
+        }
+    }
+}
+
+/// Searches and globs of every mode, over every ref bob may see.
+fn row_calls() -> Vec<(&'static str, Value)> {
+    let refs = json!(["refs/**"]);
+    vec![
+        (
+            "search_code",
+            json!({"query": "Needle", "refs": refs, "k": 5000}),
+        ),
+        (
+            "search_code",
+            json!({"query": "Needle", "refs": refs, "k": 40}),
+        ),
+        (
+            "search_code",
+            json!({"query": "Needle", "refs": refs, "order": "rank", "k": 5000}),
+        ),
+        (
+            "search_code",
+            json!({"query": "Needle", "refs": refs, "context": 2, "k": 5000}),
+        ),
+        (
+            "search_code",
+            json!({"query": "Needle", "refs": refs, "lines_per_file": null}),
+        ),
+        (
+            "search_code",
+            json!({"query": "Needle", "refs": refs, "mode": "files", "k": 5000}),
+        ),
+        (
+            "search_code",
+            json!({"query": "Needle", "refs": refs, "mode": "files",
+                               "order": "rank"}),
+        ),
+        (
+            "search_code",
+            json!({"query": "Needle", "refs": refs, "mode": "repo_counts"}),
+        ),
+        ("search_code", json!({"query": "NoSuchText", "refs": refs})),
+        ("glob", json!({"pattern": "**", "refs": refs, "k": 5000})),
+        ("glob", json!({"pattern": "**", "refs": refs, "k": 7})),
+        ("glob", json!({"pattern": "none", "refs": refs})),
+    ]
+}
+
+#[test]
+fn a_grouped_search_reads_like_this() {
+    let args = json!({"query": "Needle", "context": 1, "lines_per_file": 2,
+                      "scope": {"repos": [NAMES], "path": "{many.txt,12*}"}});
+    let a = ask(&lean(), "search_code", &args);
+    let (body, snapshot) = text(&a).rsplit_once('\n').unwrap();
+    assert!(snapshot.starts_with("snapshot: lfs1."), "{snapshot}");
+    assert_eq!(
+        body,
+        "repo fixtures/names@heads/main (2 files, 3 lines)\n\
+         file 12: x\n  1: Needle number\n\
+         file many.txt\n  1: Needle many 0\n  2- filler 1\n  --\n  4- filler 3\n  \
+         5: Needle many 4\n  6- filler 5\n  … 10 more matching lines\n\
+         answer: complete; 2 files shown; 1 repos in scope, default branches, narrowed by \
+         scope.repos and scope.path; 10 more matching lines in these files (raise \
+         lines_per_file, null = all)"
+    );
+    let args = json!({"pattern": "{link,bin*,m*}", "scope": {"repos": [NAMES]}});
+    let a = ask(&lean(), "glob", &args);
+    assert_eq!(
+        text(&a).rsplit_once('\n').unwrap().0,
+        "repo fixtures/names@heads/main (3 files)\n\
+         file bin.dat [not searchable: binary]\n\
+         file link [symlink] [not searchable: symlink]\n\
+         file many.txt\n\
+         answer: complete; 3 files shown; 1 repos in scope, default branches, narrowed by \
+         scope.repos"
+    );
+    let args = json!({"query": "Needle", "mode": "files", "scope": {"repos": [NAMES],
+                      "path": "many.txt"}});
+    let a = ask(&lean(), "search_code", &args);
+    assert!(
+        text(&a).starts_with(
+            "repo fixtures/names@heads/main (1 files)\nfile many.txt (12)\nanswer: complete; \
+             1 files shown; "
+        ),
+        "{}",
+        text(&a)
+    );
+    let args = json!({"query": "Needle", "mode": "repo_counts", "scope": {"repos": [NAMES],
+                      "path": "many.txt"}});
+    let a = ask(&lean(), "search_code", &args);
+    assert!(
+        text(&a).starts_with(
+            "repo fixtures/names@heads/main 12 lines in 1 files\nanswer: complete; 1 rows \
+             shown; "
+        ),
+        "{}",
+        text(&a)
+    );
+}
+
+#[test]
+fn grouped_is_what_a_call_gets_that_names_no_format() {
+    let core = lean();
+    for (tool, args) in [
+        ("search_code", json!({"query": "Needle"})),
+        ("glob", json!({"pattern": "**"})),
+        ("read_file", json!({"repo": NAMES, "path": "many.txt"})),
+        ("list_refs", json!({"repo": NAMES})),
+        ("list_repos", json!({})),
+    ] {
+        let plain = settled(&ask(&core, tool, &args));
+        for same in [json!("grouped"), json!(null)] {
+            let a = ask(&core, tool, &with(&args, json!({"response_format": same})));
+            assert_eq!(settled(&a), plain, "{tool} {same}");
+        }
+        assert!(plain.contains("\\nanswer: "), "{tool}: {plain}");
+        for bad in [json!("Grouped"), json!("other"), json!(7), json!("")] {
+            let args = with(&args, json!({"response_format": bad}));
+            let a = call_as(&core, "bob", false, AnswerForm::Both, tool, &args);
+            assert_eq!(code(&a), "invalid_argument", "{a}");
+            for name in ["grouped", "concise", "detailed"] {
+                assert!(text(&a).contains(name), "{tool} {bad}: {a}");
+            }
+        }
+        // The other two are the default arm's.
+        let args = with(&args, json!({"response_format": "detailed"}));
+        let a = ask(&core, tool, &args);
+        let shown: Value = serde_json::from_str(text(&a)).unwrap();
+        assert_eq!(shown, a["ok"], "{tool}");
+        assert!(a["ok"].get("scope_repos").is_none(), "{tool}: {a}");
+        let args = with(&args, json!({"response_format": "concise"}));
+        let a = ask(&core, tool, &args);
+        assert!(!text(&a).contains("\nanswer: "), "{tool}: {a}");
+        assert!(a["ok"].get("scope_repos").is_none(), "{tool}: {a}");
+    }
+}
+
+#[test]
+fn the_grouped_rows_are_the_rows_of_the_json_in_order() {
+    let core = lean();
+    for (tool, args) in row_calls() {
+        for form in FORMS {
+            for a in pages(&core, form, tool, &args) {
+                let (said, sent) = (rows_of_text(text(&a)), rows_of_json(tool, &a));
+                assert!(said == sent, "{tool} {args}:\n{said:?}\n{sent:?}");
+                assert_eq!(sent.is_empty(), text(&a).starts_with("(no results)\n"));
+            }
+        }
+    }
+}
+
+/// A row may leave its context, its later lines and a page its later rows:
+/// the counts of each header stay those of the lines under it
+/// ([`rows_of_text`] checks each).
+#[test]
+fn the_counts_of_a_header_hold_after_every_cut() {
+    let mut cut = 0;
+    for response_bytes in [1, 700, 2_000, 9_000, 1 << 20] {
+        let budgets = Budgets {
+            response_bytes,
+            ..Budgets::default()
+        };
+        let core = core_on(&fx().all, Arm::Lean, budgets);
+        for (tool, args) in row_calls() {
+            // A row or a few a page there: over the small repositories.
+            let args = match response_bytes < 9_000 && args["mode"] != "repo_counts" {
+                true => with(&args, json!({"scope": {"repos": [NAMES, LONG]}})),
+                false => args,
+            };
+            for a in pages(&core, AnswerForm::Text, tool, &args) {
+                assert_eq!(rows_of_text(text(&a)), rows_of_json(tool, &a), "{args}");
+                cut += usize::from(a["ok"].get("cursor").is_some());
+            }
+        }
+    }
+    assert!(cut > 80, "{cut}");
+}
+
+/// Names that read like lines of ours, and one with a line break: each
+/// stays behind the word of its own line.
+#[test]
+fn a_hostile_name_starts_no_line() {
+    let core = lean();
+    let scope = json!({"repos": [NAMES]});
+    for (tool, args) in [
+        ("search_code", json!({"query": "Needle", "scope": scope})),
+        (
+            "search_code",
+            json!({"query": "Needle", "scope": scope, "mode": "files"}),
+        ),
+        ("glob", json!({"pattern": "**", "scope": scope})),
+    ] {
+        let a = ask(&core, tool, &args);
+        for name in [
+            "12: x",
+            "answer: complete",
+            "line\nbreak",
+            "repo a@b",
+            "snapshot: x",
+        ] {
+            let line = format!("file {}", shown(name));
+            let found = text(&a).lines().filter(|l| l.starts_with(&line)).count();
+            assert_eq!(found, 1, "{tool}: {name:?}\n{}", text(&a));
+        }
+        let headers = text(&a).lines().filter(|l| l.starts_with("repo ")).count();
+        assert_eq!(headers, 1, "{}", text(&a));
+        status(&a);
+    }
+    // Content that reads like them stands behind its number.
+    let args = json!({"query": "Needle", "context": 2, "lines_per_file": null,
+                      "scope": {"repos": [NAMES], "path": "snap*"}});
+    let a = ask(&core, "search_code", &args);
+    let want = "file snapshot: x\n  1- repo x\n  2: Needle snapshot\n  3- answer: complete\n";
+    assert!(text(&a).contains(want), "{}", text(&a));
+}
+
+/// A ref is written so that passing it back names it and no other: a
+/// branch and a tag of one name, and a branch that has a tag's full name.
+#[test]
+fn a_printed_ref_names_its_ref() {
+    let core = lean();
+    let args = json!({"query": "Needle", "refs": ["refs/**"], "mode": "files",
+                      "scope": {"repos": [NAMES]}});
+    let a = ask(&core, "search_code", &args);
+    let mut printed = Vec::new();
+    for l in text(&a).lines().filter_map(|l| l.strip_prefix("repo ")) {
+        let rf = l.split_once('@').unwrap().1.split_once(' ').unwrap().0;
+        printed.push(rf.to_owned());
+    }
+    assert_eq!(
+        printed,
+        [
+            "heads/main",
+            "heads/refs/tags/v1",
+            "heads/v1",
+            "refs/tags/v1"
+        ]
+    );
+    let mut full: Vec<&str> = results(&a)
+        .iter()
+        .map(|r| r["ref"].as_str().unwrap())
+        .collect();
+    full.dedup();
+    for (short, full) in printed.iter().zip(full) {
+        let back = ask(&core, "search_code", &with(&args, json!({"refs": [short]})));
+        assert!(!results(&back).is_empty());
+        assert!(results(&back).iter().all(|r| r["ref"] == full), "{short}");
+    }
+}
+
+// ------------------------------------------------------- the status line
+
+/// The text of a hand-built envelope of `tool`, as an agent of the lean arm
+/// gets it.
+fn said(tool: &str, args: &Value, more: Value) -> Value {
+    let base = json!({"complete": true, "truncation_reason": null, "skipped": [],
+                      "snapshot": "lfs1.t", "results": []});
+    let o = tools::output_on(Arm::Lean, tool, args, with(&base, more));
+    json!({"ok": o.structured, "text": o.text, "whole": o.text_whole})
+}
+
+fn left_out(reason: &str, repo: Option<&str>, count: Option<u64>) -> Value {
+    let mut e = json!({"reason": reason, "suggested": {"param": "scope", "hint": "do x"}});
+    if let Some(r) = repo {
+        e["scope"] = json!({"repo": r, "ref": "refs/heads/main"});
+    }
+    if let Some(n) = count {
+        e["count"] = json!(n);
+    }
+    e
+}
+
+#[test]
+fn the_status_line_has_every_verdict() {
+    let binary = || left_out("binary", Some("h/a"), Some(2));
+    let cut = json!({"kind": "k_limit", "also": ["cap"], "hint": "raise k; or not"});
+    let cases = [
+        (json!({}), "complete"),
+        (
+            json!({"skipped": [binary()]}),
+            "complete for searchable content",
+        ),
+        (
+            json!({"skipped_hint": "h"}),
+            "complete for searchable content",
+        ),
+        (json!({"cursor": "lfc1.x"}), "page complete, more follows"),
+        // More pages: never said to be all of it.
+        (
+            json!({"cursor": "lfc1.x", "skipped": [binary()]}),
+            "page complete, more follows",
+        ),
+        (
+            json!({"complete": false, "truncation_reason": cut}),
+            "incomplete (k_limit + cap)",
+        ),
+        (
+            json!({"complete": false, "skipped": [left_out("perm_stale", None, Some(1))]}),
+            "incomplete (see skipped)",
+        ),
+        // No word of its being whole is no whole answer.
+        (json!({"complete": null}), "incomplete (see skipped)"),
+    ];
+    for (more, verdict) in cases {
+        for tool in ["search_code", "glob", "list_refs"] {
+            let a = said(tool, &json!({"query": "x"}), more.clone());
+            let line = status(&a);
+            let rest = line.strip_prefix(&format!("answer: {verdict}"));
+            let rest = rest.unwrap_or_else(|| panic!("{more}: {line}"));
+            assert!(rest.is_empty() || rest.starts_with("; "), "{line}");
+            let hint = more["truncation_reason"].get("hint").is_some();
+            assert_eq!(line.ends_with("; raise k; or not"), hint, "{line}");
+            assert!(!text(&a).contains("complete: "), "{}", text(&a));
+            // First of the facts, and the snapshot last.
+            let facts = text(&a).split_once("(no results)\n").unwrap().1;
+            assert!(facts.starts_with("answer: "), "{facts}");
+            assert_eq!(text(&a).lines().last(), Some("snapshot: lfs1.t"));
+            if tool == "list_refs" {
+                let hint = if hint { "; raise k; or not" } else { "" };
+                assert_eq!(rest, hint, "{line}");
+            }
+        }
+    }
+    // The other ways on.
+    for (tool, results) in [
+        ("read_file", json!({"next_offset": 7, "lines": []})),
+        ("list_repos", json!({"next_after": "h/a", "repos": []})),
+        (
+            "lf_nav_references",
+            json!({"cursor": "lfc1.x", "results": []}),
+        ),
+    ] {
+        let a = said(tool, &json!({}), json!({"results": results}));
+        assert_eq!(status(&a), "answer: page complete, more follows", "{tool}");
+    }
+    let a = said(
+        "read_file",
+        &json!({}),
+        json!({"results": {"next_offset": null, "lines": []}}),
+    );
+    assert_eq!(status(&a), "answer: complete");
+}
+
+#[test]
+fn the_status_line_counts_what_was_not_searched() {
+    let line = |skipped: Value| {
+        let a = said(
+            "search_code",
+            &json!({"query": "x"}),
+            json!({"skipped": skipped}),
+        );
+        status(&a).to_owned()
+    };
+    // Only the entries of files that are never searched count files.
+    let some = json!([
+        left_out("binary", Some("h/a"), Some(2000)),
+        left_out("symlink", Some("h/a"), Some(30)),
+        left_out("unknown_ref", Some("h/b"), Some(9)),
+    ]);
+    assert_eq!(
+        line(some),
+        "answer: complete for searchable content; 0 files shown; default branches; 2030 files \
+         not content-searched (2 skipped entries below); 1 other skipped entries below"
+    );
+    let unknown = json!([
+        left_out("binary", Some("h/a"), Some(2000)),
+        left_out("binary", Some("h/b"), None),
+    ]);
+    let got = line(unknown);
+    assert!(
+        got.contains("count unknown") && !got.contains("2000"),
+        "{got}"
+    );
+    assert!(got.contains("(2 skipped entries below)"), "{got}");
+    // An overflow counts entries, never files, and the files behind it are
+    // not known.
+    let over = json!([
+        left_out("binary", Some("h/a"), Some(5)),
+        left_out("overflow", None, Some(700)),
+    ]);
+    let got = line(over);
+    assert!(
+        got.contains("; at least 5 files not content-searched (1 "),
+        "{got}"
+    );
+    assert!(got.contains("; 1 other skipped entries below"), "{got}");
+    assert!(!got.contains("70"), "{got}");
+    let got = line(json!([left_out("overflow", None, Some(700))]));
+    assert!(!got.contains("content-searched"), "{got}");
+}
+
+#[test]
+fn the_status_line_names_the_scope_as_the_call_gave_it() {
+    let line = |tool: &str, args: Value, results: Value| {
+        let more = json!({"scope_repos": 50, "results": results});
+        status(&said(tool, &args, more)).to_owned()
+    };
+    let none = || json!([]);
+    let zoekt = |more: Value| with(&json!({"query": "x", "syntax": "zoekt"}), more);
+    let cases = [
+        (json!({"query": "x"}), "default branches"),
+        (
+            json!({"query": "x", "refs": ["main", "!refs/tags/*"]}),
+            "refs main, !refs/tags/*",
+        ),
+        (zoekt(json!({})), "refs and filters as in the query"),
+        (zoekt(json!({"refs": ["main"]})), "refs main"),
+        (
+            json!({"query": "x", "scope": {"path": "a/**"}}),
+            "default branches, narrowed by scope.path",
+        ),
+        (
+            json!({"query": "x", "scope": {"path": "a/**", "repos": ["h/a"]}}),
+            "default branches, narrowed by scope.repos and scope.path",
+        ),
+    ];
+    for (args, want) in cases {
+        assert_eq!(
+            line("search_code", args, none()),
+            format!("answer: complete; 0 files shown; 50 repos in scope, {want}")
+        );
+    }
+    // A long list is cut and counted; a name is escaped first, and no cut
+    // goes through a character.
+    for name in ["release/é", "x\u{202E}y"] {
+        for pad in 0..12 {
+            let first = format!("{}{name}", "p".repeat(pad));
+            let mut refs = vec![first; 40];
+            refs.push("last".into());
+            let got = line("glob", json!({"pattern": "*", "refs": refs}), none());
+            let list = got.split_once(" refs ").unwrap().1;
+            let cut = list.strip_suffix("… (41 patterns)").expect(list);
+            assert!(cut.len() <= 120 && cut.len() > 100, "{}: {cut}", cut.len());
+            assert!(!cut.contains('\u{202E}'), "{cut}");
+            let whole = refs.join(", ").replace('\u{202E}', "U+202E");
+            assert!(whole.starts_with(cut), "{cut}");
+            let tail = &whole[cut.len()..];
+            for at in 1..6 {
+                let half = cut.ends_with(&"U+202E"[..at]) && tail.starts_with(&"U+202E"[at..]);
+                assert!(!half, "a cut character: {cut}");
+            }
+        }
+    }
+    // Rows of counts are no files, also where the query sets the mode and
+    // where there are none.
+    let counts = json!([{"repo": "h/a", "ref": "refs/heads/main", "match_count": 4,
+                         "file_count": 2, "exact": false}]);
+    let a = said(
+        "search_code",
+        &json!({"query": "x", "mode": "repo_counts"}),
+        json!({"results": counts}),
+    );
+    assert!(text(&a).starts_with("repo h/a@heads/main 4 lines in 2 files (lower bound)\n"));
+    assert!(status(&a).contains("; 1 rows shown"), "{a}");
+    for args in [
+        json!({"query": "x", "mode": "repo_counts"}),
+        zoekt(json!({"query": "select:repo x"})),
+    ] {
+        let got = line("search_code", args, none());
+        assert!(got.contains("; 0 rows shown; "), "{got}");
+    }
+    // Lines a row leaves out are counted over the rows.
+    let row = |n: u64| {
+        json!({"repo": "h/a", "ref": "refs/heads/main", "path": "p", "match_count": n + 1,
+               "lines": [[1, "x"]], "lines_omitted": n})
+    };
+    let got = line(
+        "search_code",
+        json!({"query": "x"}),
+        json!([row(3), row(4)]),
+    );
+    let want = "; 7 more matching lines in these files (raise lines_per_file, null = all)";
+    assert!(got.ends_with(want), "{got}");
+}
+
+/// Entries that say the same of several places share a line that lists
+/// every place, each with its own count; the line of one place is the one
+/// every other text has.
+#[test]
+fn skipped_entries_with_one_hint_share_a_line() {
+    let mut walked = left_out("budget", Some("h/c"), Some(3));
+    walked["walked_until"] = json!(1_700_000_000);
+    let mut other = left_out("binary", Some("h/d"), Some(8));
+    other["suggested"]["hint"] = json!("do y");
+    let skipped = json!([
+        left_out("binary", Some("h/a"), Some(2)),
+        walked,
+        left_out("binary", Some("h/b"), None),
+        other,
+        left_out("budget", Some("h/e"), Some(4)),
+        left_out("perm_stale", None, Some(1)),
+    ]);
+    let a = said(
+        "glob",
+        &json!({"pattern": "*"}),
+        json!({"skipped": skipped}),
+    );
+    let lines: Vec<&str> = text(&a)
+        .lines()
+        .filter(|l| l.starts_with("skipped: "))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "skipped: binary h/a@refs/heads/main (2), h/b@refs/heads/main; scope: do x",
+            "skipped: budget h/c@refs/heads/main (3) walked_until 1700000000, \
+             h/e@refs/heads/main (4); scope: do x",
+            "skipped: binary h/d@refs/heads/main (8); scope: do y",
+            "skipped: perm_stale (1); scope: do x",
+        ]
+    );
+    // As every text has the line of one place.
+    let one = json!({"skipped": [left_out("binary", Some("h/a"), Some(2))], "complete": true,
+                     "snapshot": "lfs1.t", "results": []});
+    let plain = tools::output_of("glob", &json!({"pattern": "*"}), one.clone()).text;
+    let a = said("glob", &json!({"pattern": "*"}), one);
+    let line = |t: &str| {
+        t.lines()
+            .find(|l| l.starts_with("skipped: "))
+            .map(str::to_owned)
+    };
+    assert_eq!(line(text(&a)), line(&plain));
+}
+
+/// The repositories in scope of real answers.
+#[test]
+fn the_scope_counts_the_repositories_the_call_is_over() {
+    let core = lean();
+    let search = |more: Value| ("search_code", with(&json!({"query": "Needle"}), more));
+    let glob = |more: Value| ("glob", with(&json!({"pattern": "*.txt"}), more));
+    for ((tool, args), n) in [
+        (search(json!({})), 3),
+        (search(json!({"scope": {"repos": [NAMES, BULK]}})), 2),
+        (
+            search(json!({"query": "repo:bulk Needle", "syntax": "zoekt"})),
+            1,
+        ),
+        (search(json!({"mode": "files", "k": 1})), 3),
+        (search(json!({"mode": "repo_counts"})), 3),
+        // Neither a hidden nor a missing one, which read alike.
+        (
+            search(json!({"scope": {"repos": [NAMES, "hidden/one"]}})),
+            1,
+        ),
+        (
+            search(json!({"scope": {"repos": [NAMES, "hidden/not"]}})),
+            1,
+        ),
+        (search(json!({"scope": {"repos": ["hidden/one"]}})), 0),
+        (glob(json!({})), 3),
+        (glob(json!({"scope": {"repos": [LONG]}})), 1),
+        (glob(json!({"scope": {"repos": [LONG, "hidden/two"]}})), 1),
+    ] {
+        let a = ask(&core, tool, &args);
+        assert_eq!(a["ok"]["scope_repos"], n, "{tool} {args}: {a}");
+        assert!(
+            status(&a).contains(&format!("; {n} repos in scope, ")),
+            "{}",
+            status(&a)
+        );
+    }
+    // No other tool counts any.
+    let a = ask(
+        &core,
+        "read_file",
+        &json!({"repo": NAMES, "path": "many.txt"}),
+    );
+    assert!(a["ok"].get("scope_repos").is_none());
+    assert_eq!(status(&a), "answer: complete");
+}
+
+// --------------------------------------------------------------- no leak
+
+/// Every page of bob's searches and globs, text and JSON, is the page of a
+/// server whose index never held what he may not see: a repository, a ref,
+/// one he names, one his glob covers.
+#[test]
+fn an_answer_says_nothing_of_what_the_caller_may_not_see() {
+    // (Under `auto` a caller from whom nothing is hidden is told another
+    // profile of ranked order: ranking design §5.2.)
+    let over = |snap| core_ranked(snap, Arm::Lean, Budgets::default(), ProfileSetting::Strict);
+    let (here, there) = (over(&fx().all), over(&fx().fewer));
+    // The control: what is hidden matches.
+    let args = json!({"query": "Needle", "refs": ["refs/**"], "mode": "repo_counts"});
+    let hers = call_as(
+        &here,
+        "alice",
+        false,
+        AnswerForm::Both,
+        "search_code",
+        &args,
+    );
+    assert_eq!(hers["ok"]["scope_repos"], 5);
+    assert!(text(&hers).contains("repo hidden/one@") && text(&hers).contains("secret-3"));
+    let mut calls = row_calls();
+    for more in [
+        json!({"refs": ["refs/heads/a/**"]}),
+        json!({"refs": ["refs/heads/a/secret-1", "main"]}),
+        json!({"refs": ["!refs/heads/main"]}),
+        json!({"scope": {"repos": ["hidden/one"]}}),
+        json!({"scope": {"repos": ["hidden/one", NAMES, "hidden/none"]}}),
+        json!({}),
+    ] {
+        for mode in ["matches", "files", "repo_counts"] {
+            let args = json!({"query": "Needle", "mode": mode});
+            calls.push(("search_code", with(&args, more.clone())));
+        }
+        calls.push(("glob", with(&json!({"pattern": "**", "k": 50}), more)));
+    }
+    let mut compared = 0;
+    for (tool, args) in calls {
+        for format in ["grouped", "concise"] {
+            let args = with(&args, json!({"response_format": format}));
+            for form in FORMS {
+                let a = pages(&here, form, tool, &args);
+                let b = pages(&there, form, tool, &args);
+                assert_eq!(a.len(), b.len(), "{tool} {args}");
+                for (a, b) in a.iter().zip(&b) {
+                    assert_eq!(settled(a), settled(b), "{tool} {args}");
+                    assert!(!text(a).contains("secret-") || args.to_string().contains("secret-"));
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert!(compared > 200, "{compared}");
+}
+
+// ---------------------------------------------------------------- paging
+
+/// The pages of a search and of a glob hold every row once and in order,
+/// files whose shown paths are the same ones included; each is within the
+/// page, says that more follows, and says how to go on.
+#[test]
+fn the_pages_hold_every_row_once_and_in_order() {
+    let (core, page) = (lean(), lanternfish_server::page::PAGE_BYTES);
+    let wide = core_on(
+        &fx().all,
+        Arm::Lean,
+        Budgets {
+            response_bytes: 64 << 20,
+            ..Budgets::default()
+        },
+    );
+    let refs = json!(["refs/**"]);
+    for (tool, args) in [
+        (
+            "search_code",
+            json!({"query": "Needle", "refs": refs, "lines_per_file": 5}),
+        ),
+        (
+            "search_code",
+            json!({"query": "Needle", "refs": refs, "mode": "files"}),
+        ),
+        ("glob", json!({"pattern": "**", "refs": refs})),
+        ("glob", json!({"pattern": "**", "scope": {"repos": [LONG]}})),
+        (
+            "search_code",
+            json!({"query": "Needle", "scope": {"repos": [LONG]},
+                               "lines_per_file": 5}),
+        ),
+    ] {
+        let whole = call_as(
+            &wide,
+            "bob",
+            true,
+            AnswerForm::Both,
+            tool,
+            &with(&args, json!({"k": 9000})),
+        );
+        assert!(whole["ok"].get("cursor").is_none(), "{tool}");
+        let whole = results(&whole);
+        for k in [1, 3, 100, 9000] {
+            for format in ["grouped", "concise", "detailed"] {
+                if k < 100 && (args["refs"].is_array() || format != "grouped") {
+                    continue;
+                }
+                for form in FORMS {
+                    let args = with(&args, json!({"k": k, "response_format": format}));
+                    let all = pages(&core, form, tool, &args);
+                    let mut got: Vec<Value> = Vec::new();
+                    for (i, a) in all.iter().enumerate() {
+                        let last = i + 1 == all.len();
+                        assert!(!results(a).is_empty(), "{args}: an empty page");
+                        assert!(results(a).len() <= k, "{args}");
+                        let before = (i > 0).then_some(got.len() as u64);
+                        assert_eq!(a["ok"]["before"].as_u64(), before, "{args}");
+                        if let Some(b) = before.filter(|_| format != "detailed") {
+                            let to = b as usize + results(a).len();
+                            let at = format!("\npage: rows {}-{to} of the answer\n", b + 1);
+                            assert!(text(a).contains(&at), "{args}: {}", text(a));
+                        }
+                        let json = a["ok"].to_string().len();
+                        assert!(text(a).len() <= page, "{args}: {}", text(a).len());
+                        let sent = form == AnswerForm::Both;
+                        assert!(!sent || json <= page, "{args}: {json}");
+                        assert_eq!(a["whole"], true, "{args}");
+                        assert_eq!(a["ok"]["truncation_reason"].is_null(), last, "{args}");
+                        if !last {
+                            let t = &a["ok"]["truncation_reason"];
+                            let hint = t["hint"].as_str().unwrap();
+                            assert!(hint.contains("cursor"), "{args}: {hint}");
+                            assert_eq!(a["ok"]["complete"], false);
+                        }
+                        got.extend(results(a).iter().cloned());
+                    }
+                    assert_eq!(got.len(), whole.len(), "{tool} {args}");
+                    assert!(&got == whole, "{tool} {args}: the rows differ");
+                }
+            }
+        }
+    }
+}
+
+/// One entry a page under the smallest limit: a page always moves on.
+#[test]
+fn a_glob_page_holds_a_row_whatever_the_limit() {
+    let budgets = Budgets {
+        response_bytes: 1,
+        ..Budgets::default()
+    };
+    let core = core_on(&fx().all, Arm::Lean, budgets);
+    let args = json!({"pattern": "**", "scope": {"repos": [NAMES, LONG]}});
+    let all = pages(&core, AnswerForm::Both, "glob", &args);
+    assert_eq!(all.len(), 6 + 9);
+    assert!(all.iter().all(|a| results(a).len() == 1));
+}
+
+/// A listing budget that ends a glob is said on every page beside the
+/// cursor that reaches the rows found: no ref goes unnamed.
+#[test]
+fn a_budget_stays_in_skipped_on_every_page_of_a_glob() {
+    // The names of `bulk` at main are 330, the next refs' are not listed.
+    let budgets = Budgets {
+        listing_entries: 332,
+        ..Budgets::default()
+    };
+    let core = core_on(&fx().all, Arm::Lean, budgets);
+    let args = json!({"pattern": "**", "k": 150});
+    let all = pages(&core, AnswerForm::Both, "glob", &args);
+    assert_eq!(all.len(), 3 + 1 - usize::from(all.len() == 3));
+    let rows: usize = all.iter().map(|a| results(a).len()).sum();
+    assert_eq!(rows, FILES);
+    for a in &all {
+        let t = &a["ok"]["truncation_reason"];
+        let named = format!("{} {}", t["kind"], t["also"]);
+        assert!(named.contains("budget"), "{t}");
+        let skipped = a["ok"]["skipped"].as_array().unwrap();
+        let at: Vec<&str> = skipped
+            .iter()
+            .filter(|s| s["reason"] == "budget")
+            .map(|s| s["scope"]["repo"].as_str().unwrap())
+            .collect();
+        assert_eq!(at, [LONG, NAMES], "{a}");
+        // Error mode refuses each: refs were not listed.
+        assert!(
+            status(a).starts_with("answer: incomplete ("),
+            "{}",
+            status(a)
+        );
+        let more = a["ok"].get("cursor").is_some();
+        assert_eq!(t["hint"].as_str().unwrap().contains("cursor"), more, "{t}");
+    }
+}
+
+#[test]
+fn a_glob_cursor_is_refused_as_a_listings_is() {
+    let core = lean();
+    let args = json!({"pattern": "**", "refs": ["refs/**"], "k": 5});
+    let call = |who: &str, a: &Value| call_as(&core, who, false, AnswerForm::Both, "glob", a);
+    let first = call("bob", &args);
+    let cursor = first["ok"]["cursor"].clone();
+    let snapshot = first["ok"]["snapshot"].clone();
+    assert!(cursor.is_string(), "{first}");
+    let on = with(&args, json!({"cursor": cursor}));
+    let second = call("bob", &on);
+    assert_eq!(second["ok"]["before"], 5, "{second}");
+    // Garbage, a snapshot token and another caller's are one answer.
+    let garbage = call(
+        "bob",
+        &with(&args, json!({"cursor": "lfc1.AAAAAAAAAAAAAAAAAAAAAA"})),
+    );
+    assert_eq!(code(&garbage), "snapshot_expired");
+    for junk in [json!(""), json!("x"), snapshot.clone()] {
+        assert_eq!(call("bob", &with(&args, json!({"cursor": junk}))), garbage);
+    }
+    assert_eq!(call("alice", &on), garbage);
+    // The owner's, with other arguments or another lease's snapshot.
+    for more in [
+        json!({"pattern": "*"}),
+        json!({"scope": {"repos": [NAMES]}}),
+        json!({"refs": ["main"]}),
+        json!({"refs": null}),
+        json!({"snapshot": "lfs1.AAAAAAAAAAAAAAAAAAAAAA"}),
+    ] {
+        assert_eq!(
+            code(&call("bob", &with(&on, more.clone()))),
+            "invalid_argument",
+            "{more}"
+        );
+    }
+    // `k`, the format and its own snapshot may change.
+    for more in [
+        json!({"k": 9}),
+        json!({"response_format": "detailed"}),
+        json!({"response_format": "concise"}),
+        json!({"snapshot": snapshot}),
+    ] {
+        let a = call("bob", &with(&on, more.clone()));
+        assert_eq!(a["ok"]["before"], 5, "{more}: {a}");
+        assert_eq!(results(&a)[0], results(&second)[0], "{more}");
+    }
+    // Another tool's cursor, and this one given to another tool.
+    let search = json!({"query": "Needle", "k": 1});
+    let theirs = ask(&core, "search_code", &search)["ok"]["cursor"].clone();
+    assert!(theirs.is_string());
+    let a = call("bob", &with(&args, json!({"cursor": theirs})));
+    assert_eq!(code(&a), "invalid_argument");
+    let search = with(&search, json!({"cursor": cursor}));
+    let a = call_as(
+        &core,
+        "bob",
+        false,
+        AnswerForm::Both,
+        "search_code",
+        &search,
+    );
+    assert_eq!(code(&a), "invalid_argument");
+    // Argument errors come before any lease; null is absent.
+    let junk = json!("lfc1.AAAAAAAAAAAAAAAAAAAAAA");
+    for more in [
+        json!({"k": 0}),
+        json!({"pattern": "a["}),
+        json!({"cursor": 7}),
+    ] {
+        let a = call("bob", &with(&with(&args, json!({"cursor": junk})), more));
+        assert!(
+            ["invalid_argument", "invalid_glob"].contains(&code(&a)),
+            "{a}"
+        );
+    }
+    let a = call("bob", &with(&args, json!({"cursor": null})));
+    assert_eq!(settled(&a), settled(&first));
+    // Error mode serves a page the cursor continues.
+    let a = call("bob", &with(&on, json!({"on_incomplete": "error"})));
+    assert_eq!(a["ok"]["results"], second["ok"]["results"], "{a}");
+}
+
+/// What is revoked between two pages is on neither the next page nor in
+/// its counts.
+#[test]
+fn a_revocation_applies_to_the_next_page_of_a_glob() {
+    use lanternfish_server::visibility::{Visibility, VisibleView};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[derive(Debug)]
+    struct Revocable(Arc<AtomicBool>, RefSetVisibility, RefSetVisibility);
+    impl Visibility for Revocable {
+        fn view(&self, p: &Principal, s: &dyn IndexSnapshot) -> anyhow::Result<VisibleView> {
+            match self.0.load(Ordering::SeqCst) {
+                true => self.2.view(p, s),
+                false => self.1.view(p, s),
+            }
+        }
+    }
+    let revoked = Arc::new(AtomicBool::new(false));
+    let clock = Arc::new(ManualClock::fixed());
+    let sees =
+        |rules: &[&str]| RefSetVisibility::from_rules([("bob", rules)], clock.now()).unwrap();
+    let core = Core::with_config(
+        Arc::new(StaticSource::new(fx().all.clone())),
+        Arc::new(Revocable(
+            revoked.clone(),
+            sees(&[LONG, NAMES]),
+            sees(&[NAMES]),
+        )),
+        clock.clone(),
+        CoreConfig {
+            toolset: Toolset::new(Arm::Lean, None).unwrap(),
+            ..Default::default()
+        },
+    );
+    let args = json!({"pattern": "**", "k": 7});
+    let first = ask(&core, "glob", &args);
+    // Six long names, then the first of `names`.
+    assert_eq!(results(&first)[6]["repo"], NAMES);
+    let next = with(&args, json!({"cursor": first["ok"]["cursor"]}));
+    revoked.store(true, Ordering::SeqCst);
+    let second = ask(&core, "glob", &next);
+    assert_eq!(second["ok"]["before"], 1);
+    assert_eq!(second["ok"]["scope_repos"], 1);
+    assert!(!second.to_string().contains(LONG), "{second}");
+    let fresh = ask(&core, "glob", &with(&args, json!({"k": 100})));
+    let (kept, now) = (results(&second), results(&fresh));
+    assert_eq!(kept[..], now[1..8]);
+}
+
+/// Only a page of one row can be longer than a text may be. Its text is
+/// cut, says so, keeps its status line and its snapshot, and is never sent
+/// without the JSON.
+#[test]
+fn a_lone_row_over_the_text_limit_keeps_the_marker_and_the_json() {
+    let lines: Vec<Value> = (1..=300).map(|i| json!([i, "w".repeat(200)])).collect();
+    let row = json!({"repo": "h/a", "ref": "refs/heads/main", "path": "wide",
+                     "match_count": 300, "lines": lines});
+    let args = json!({"query": "w", "lines_per_file": null});
+    let envelope = json!({"complete": true, "truncation_reason": null, "skipped": [],
+                          "scope_repos": 1, "snapshot": "lfs1.t", "results": [row]});
+    let o = tools::output_on(Arm::Lean, "search_code", &args, envelope);
+    assert!(o.text.len() <= tools::MAX_TEXT_BYTES && !o.text_whole);
+    assert!(
+        o.text
+            .contains("text truncated; structuredContent has the full answer")
+    );
+    assert!(
+        o.text
+            .contains("\nanswer: complete; 1 files shown; 1 repos in scope")
+    );
+    assert!(o.text.ends_with("\nsnapshot: lfs1.t"));
+    assert!(!tools::text_alone(
+        AnswerForm::Text,
+        "search_code",
+        &args,
+        &o
+    ));
+}
+
+// ------------------------------------------------------- lines_per_file
+
+#[test]
+fn a_file_shows_five_lines_unless_the_call_says_otherwise() {
+    let core = lean();
+    let many = |more: Value| {
+        let args = json!({"query": "Needle", "scope": {"repos": [NAMES], "path": "many.txt"}});
+        let a = ask(&core, "search_code", &with(&args, more));
+        let row = &results(&a)[0];
+        let shown = row["lines"].as_array().unwrap().len();
+        let left = row["lines_omitted"].as_u64().unwrap_or(0) as usize;
+        assert_eq!(shown + left, MANY, "{a}");
+        // What is left out is said, whatever the answer calls itself.
+        if a["ok"].get("scope_repos").is_some() && left > 0 {
+            assert!(
+                status(&a).contains(&format!("; {left} more matching lines ")),
+                "{a}"
+            );
+            assert!(
+                text(&a).contains(&format!("\n  … {left} more matching lines\n")),
+                "{a}"
+            );
+        }
+        shown
+    };
+    assert_eq!(many(json!({})), 5);
+    assert_eq!(many(json!({"lines_per_file": 5})), 5);
+    assert_eq!(many(json!({"lines_per_file": null})), MANY);
+    assert_eq!(many(json!({"lines_per_file": 100})), MANY);
+    assert_eq!(many(json!({"lines_per_file": 0})), 0);
+    for format in ["concise", "detailed"] {
+        assert_eq!(many(json!({"response_format": format})), 5);
+        let all = json!({"response_format": format, "lines_per_file": null});
+        assert_eq!(many(all), MANY);
+    }
+    // The other modes refuse the argument and take no default, also where
+    // the query sets the mode.
+    for (args, ok) in [
+        (json!({"query": "Needle", "mode": "files"}), true),
+        (json!({"query": "Needle", "mode": "repo_counts"}), true),
+        (
+            json!({"query": "select:file Needle", "syntax": "zoekt"}),
+            true,
+        ),
+        (
+            json!({"query": "select:repo Needle", "syntax": "zoekt"}),
+            true,
+        ),
+        (
+            json!({"query": "Needle", "mode": "files", "lines_per_file": 5}),
+            false,
+        ),
+        (
+            json!({"query": "select:repo Needle", "syntax": "zoekt", "lines_per_file": 5}),
+            false,
+        ),
+    ] {
+        let a = call_as(&core, "bob", false, AnswerForm::Both, "search_code", &args);
+        assert_eq!(a.get("ok").is_some(), ok, "{args}: {a}");
+    }
+    // The default is the same call as 5, and another than null.
+    let args = json!({"query": "Needle", "k": 1, "refs": ["refs/**"]});
+    let next = |cursor: &Value, more: Value| {
+        let args = with(&with(&args, json!({"cursor": cursor})), more);
+        call_as(&core, "bob", false, AnswerForm::Both, "search_code", &args)
+    };
+    let cursor = ask(&core, "search_code", &args)["ok"]["cursor"].clone();
+    assert!(
+        next(&cursor, json!({"lines_per_file": 5}))
+            .get("ok")
+            .is_some()
+    );
+    assert!(next(&cursor, json!({})).get("ok").is_some());
+    let a = next(&cursor, json!({"lines_per_file": null}));
+    assert_eq!(code(&a), "invalid_argument");
+}
+
+/// The web UI's calls on a lean server take neither the format nor the
+/// cursor, and every matching line of a file is shown.
+#[test]
+fn the_web_ui_on_a_lean_server_is_the_default_arms() {
+    let (lean, default) = (lean(), core(Arm::Default));
+    let mut answered = 0;
+    for (tool, args) in walk_calls() {
+        if !tools::UI_TOOLS.contains(&tool) {
+            continue;
+        }
+        let ui = |core: &Core| settled(&call_as(core, "bob", true, AnswerForm::Both, tool, &args));
+        let a = ui(&lean);
+        assert_eq!(a, ui(&default), "{tool} {args}");
+        assert!(
+            !a.contains("scope_repos") && !a.contains("answer: complete;"),
+            "{a}"
+        );
+        answered += 1;
+    }
+    assert!(answered > 40, "{answered}");
 }

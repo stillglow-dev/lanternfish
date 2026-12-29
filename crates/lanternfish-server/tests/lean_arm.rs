@@ -14,11 +14,15 @@
 //! - **Rules.** The instructions name the field or word each of their six
 //!   rules rests on.
 //! - **Same schema.** Each lean definition is the default arm's without
-//!   the descriptions: no argument, type, enum, default or bound differs.
+//!   the descriptions, but for what [`lean_schema`] names: `response_format`
+//!   has `grouped`, the default; `lines_per_file` is 5 by default and may be
+//!   null; `glob` has `cursor`.
 //! - **Same answers.** Each lean tool, called with the same arguments on
 //!   the fixture index through the lean arm and through the default arm,
-//!   answers the same, arguments the lean schema does not describe
-//!   included.
+//!   answers the same in the `concise` format with `lines_per_file` null,
+//!   arguments the lean schema does not describe included; a `glob` that
+//!   leaves paths out also has its cursor. In the grouped format the JSON
+//!   is the same but for `scope_repos`. (`lean_text.rs` tests what differs.)
 //! - **Hints.** No answer or error of a walk over the arm's tools (failing,
 //!   cut and empty calls included) names a tool the arm lacks; where a
 //!   hint differs from the default arm's, only the hint does. The same
@@ -242,6 +246,7 @@ fn the_lean_surface_is_small() {
         (list_bytes(&t), t.instructions().len())
     };
     let (list, text) = size(Arm::Lean, true);
+    eprintln!("lean surface with nav: {list} + {text} bytes");
     assert!(list + text < 14_000, "with nav: {list} + {text} bytes");
     let (list0, text0) = size(Arm::Lean, false);
     assert!(list0 < list && text0 < text);
@@ -397,6 +402,23 @@ fn without_descriptions(mut v: Value) -> Value {
     v
 }
 
+/// The default arm's schema of `tool` with the constraints that differ on
+/// the lean arm, and no other.
+fn lean_schema(tool: &str, mut full: Value) -> Value {
+    let props = &mut full["properties"];
+    props["response_format"]["enum"] = json!(["grouped", "concise", "detailed"]);
+    props["response_format"]["default"] = json!("grouped");
+    if tool == "search_code" {
+        props["lines_per_file"]["type"] = json!(["integer", "null"]);
+        props["lines_per_file"]["default"] = json!(5);
+    }
+    if tool == "glob" {
+        assert!(props.get("cursor").is_none());
+        props["cursor"] = json!({"type": "string"});
+    }
+    full
+}
+
 #[test]
 fn each_lean_schema_is_the_default_arms_without_the_descriptions() {
     for nav in [false, true] {
@@ -406,7 +428,7 @@ fn each_lean_schema_is_the_default_arms_without_the_descriptions() {
             let full = default.iter().find(|f| name(f) == n).unwrap();
             assert_eq!(
                 without_descriptions(d["inputSchema"].clone()),
-                without_descriptions(full["inputSchema"].clone()),
+                lean_schema(n, without_descriptions(full["inputSchema"].clone())),
                 "{n}"
             );
             assert_eq!(d["title"], full["title"], "{n}");
@@ -426,7 +448,11 @@ fn each_lean_schema_is_the_default_arms_without_the_descriptions() {
                     }
                     // The lean arm describes no argument the default arm
                     // leaves bare, `syntax` excepted (the query-string
-                    // rule of the default arm's instructions).
+                    // rule of the default arm's instructions), and the two
+                    // that differ on it.
+                    "lines_per_file" | "cursor" if was.is_null() => {
+                        assert!(lean.is_string(), "{n}.{arg}");
+                    }
                     _ if was.is_null() && arg != "syntax" => {
                         assert!(lean.is_null(), "{n}.{arg}")
                     }
@@ -540,6 +566,79 @@ fn same_run(answer: &Value) -> String {
     s
 }
 
+/// `args` in the format both arms have, with every matching line: the calls
+/// the two arms answer the same.
+fn alike(tool: &str, args: &Value) -> Value {
+    let mut a = args.clone();
+    if a.get("response_format").is_none() {
+        a["response_format"] = json!("concise");
+    }
+    if tool == "search_code" && a.get("lines_per_file").is_none() {
+        a["lines_per_file"] = json!(null);
+    }
+    a
+}
+
+/// A lean answer of `glob` without its cursor, whose hint then is the
+/// default arm's again.
+fn without_glob_cursor(mut a: Value) -> Value {
+    use lanternfish_server::file_tools::GLOB_K_CURSOR_HINT;
+    let ok = a.get_mut("ok").and_then(Value::as_object_mut);
+    let Some(cursor) = ok.and_then(|o| o.remove("cursor")) else {
+        return a;
+    };
+    let line = format!(
+        "cursor: {} (more results: pass it as cursor)\n",
+        cursor.as_str().unwrap()
+    );
+    let was = "more paths matched: raise k, or narrow the pattern";
+    let text = a["text"].as_str().unwrap().to_owned();
+    assert!(
+        text.contains(&line) && text.contains(GLOB_K_CURSOR_HINT),
+        "{text}"
+    );
+    let text = text.replace(&line, "").replace(GLOB_K_CURSOR_HINT, was);
+    a["text"] = json!(text);
+    let hint = &mut a["ok"]["truncation_reason"]["hint"];
+    assert_eq!(hint, GLOB_K_CURSOR_HINT);
+    *hint = json!(was);
+    a
+}
+
+/// In the grouped format, which it has alone, the lean arm's JSON is the
+/// default arm's with the number of repositories in scope.
+#[test]
+fn the_grouped_answers_hold_what_the_default_arms_do() {
+    let (lean, default) = (core(Arm::Lean, true), core(Arm::Default, true));
+    let mut grouped = 0;
+    for (tool, args) in calls() {
+        if args.get("response_format").is_some() {
+            continue;
+        }
+        let like = alike(tool, &args);
+        let mut mine = like.clone();
+        mine["response_format"] = json!("grouped");
+        let mut a = call(&lean, tool, &mine);
+        let b = call(&default, tool, &like);
+        if tool == "glob" && a.pointer("/ok/cursor").is_some() {
+            // The cursor's own words are compared in the concise text.
+            a["ok"].as_object_mut().unwrap().remove("cursor");
+            a["ok"]["truncation_reason"]["hint"] = b["ok"]["truncation_reason"]["hint"].clone();
+        }
+        let ok = a.get_mut("ok").and_then(Value::as_object_mut);
+        let counted = ok.and_then(|o| o.remove("scope_repos"));
+        let rows = matches!(tool, "search_code" | "glob") && a.get("ok").is_some();
+        assert_eq!(counted.is_some(), rows, "{tool} {args}: {a}");
+        // The JSON alone: the text of an error is the error.
+        for key in ["ok", "err"] {
+            let of = |v: &Value| v.get(key).map(same_run);
+            assert_eq!(of(&a), of(&b), "{tool} {args}");
+        }
+        grouped += usize::from(a.get("ok").is_some());
+    }
+    assert!(grouped >= 12, "{grouped}");
+}
+
 #[test]
 fn each_lean_tool_answers_as_the_default_arm_does() {
     for nav in [false, true] {
@@ -549,7 +648,12 @@ fn each_lean_tool_answers_as_the_default_arm_does() {
             if !nav && tool.starts_with("lf_nav_") {
                 continue;
             }
+            let args = alike(tool, &args);
             let (a, b) = (call(&lean, tool, &args), call(&default, tool, &args));
+            let a = match tool {
+                "glob" => without_glob_cursor(a),
+                _ => a,
+            };
             assert_eq!(same_run(&a), same_run(&b), "{tool} {args}");
             // The page after it, where the answer has one: each server
             // takes its own cursor.

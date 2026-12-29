@@ -80,6 +80,7 @@ pub mod history;
 pub mod http;
 pub mod identity;
 pub mod lang;
+mod lean_text;
 pub mod lease;
 pub mod list_repos;
 pub mod meta;

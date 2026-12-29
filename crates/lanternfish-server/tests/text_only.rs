@@ -706,6 +706,27 @@ fn samples() -> Vec<(&'static str, Value, Value)> {
     all
 }
 
+/// The samples of the lean arm's tools, as its agents' answers are: the two
+/// tools with grouped rows say how many repositories the call was over, and
+/// `glob` pages in its envelope as `search_code` does.
+fn lean_samples() -> Vec<(&'static str, Value, Value)> {
+    let listed = Toolset::new(Arm::Lean, None).unwrap();
+    let listed = listed.with_nav(true).unwrap().names();
+    let mut all = samples();
+    all.retain(|(tool, ..)| listed.contains(tool));
+    for (tool, _, answer) in &mut all {
+        if GROUPED.contains(tool) {
+            answer["scope_repos"] = json!(3377);
+            answer["before"] = json!(9966);
+            answer["cursor"] = json!("lfc1.envelope-cursor");
+        }
+    }
+    all
+}
+
+/// The tools with grouped rows.
+const GROUPED: [&str; 2] = ["search_code", "glob"];
+
 /// Every value of `v` with the path of its key: `a.b`, and `[]` for the
 /// rows of a list.
 fn leaves(v: &Value, path: &str, out: &mut Vec<(String, Value)>) {
@@ -810,13 +831,18 @@ fn says(tool: &str, text: &str, path: &str, value: &Value) -> bool {
     }
 }
 
-#[test]
-fn the_text_says_every_key_or_the_table_names_it() {
+/// Checks that the text `arm`'s agents get of each of `samples` says every
+/// key or [`tools::TEXT_OMITS`] names it. The keys the table names, by tool,
+/// and the tools.
+fn every_key_is_said(
+    arm: Arm,
+    samples: Vec<(&'static str, Value, Value)>,
+) -> (BTreeSet<(&'static str, String)>, BTreeSet<&'static str>) {
     let mut named = BTreeSet::new();
     let mut tools_seen = BTreeSet::new();
-    for (tool, args, answer) in samples() {
+    for (tool, args, answer) in samples {
         tools_seen.insert(tool);
-        let out = tools::output_of(tool, &args, answer.clone());
+        let out = tools::output_on(arm, tool, &args, answer.clone());
         assert!(out.text_whole, "{tool}");
         let mut all = Vec::new();
         leaves(&answer, "", &mut all);
@@ -840,7 +866,18 @@ fn the_text_says_every_key_or_the_table_names_it() {
             if known || no_patch || no_side || plain {
                 continue;
             }
-            if !says(tool, &out.text, path, value) {
+            // The grouped text has a verdict for `complete`, and a branch
+            // of a row without its `refs/`.
+            let grouped = arm.is_lean()
+                && match path.as_str() {
+                    "complete" => out.text.contains("\nanswer: incomplete ("),
+                    "results[].ref" => {
+                        let short = value.as_str().unwrap().strip_prefix("refs/").unwrap();
+                        out.text.contains(&format!("@{short} "))
+                    }
+                    _ => false,
+                };
+            if !grouped && !says(tool, &out.text, path, value) {
                 missing.push(format!("{path} = {value}"));
             }
         }
@@ -850,6 +887,34 @@ fn the_text_says_every_key_or_the_table_names_it() {
             out.text
         );
     }
+    (named, tools_seen)
+}
+
+/// The grouped text of the lean arm says as much: an answer of it is sent
+/// as text alone by the same rule.
+#[test]
+fn the_grouped_text_says_every_key_or_the_table_names_it() {
+    let (_, tools_seen) = every_key_is_said(Arm::Lean, lean_samples());
+    let lean = Toolset::new(Arm::Lean, None).unwrap();
+    let lean = lean.with_nav(true).unwrap();
+    assert_eq!(tools_seen, lean.names().into_iter().collect());
+    for (tool, args, answer) in lean_samples() {
+        let out = tools::output_on(Arm::Lean, tool, &args, answer);
+        assert!(
+            out.text
+                .contains("\nanswer: incomplete (budget + k_limit + cap)")
+        );
+        let spans = json!({"spans": true});
+        let sent = |args: &Value| tools::text_alone(tools::AnswerForm::Text, tool, args, &out);
+        // (A nav answer with a cut path is never sent alone.)
+        assert_eq!(sent(&args), !tool.starts_with("lf_nav_"), "{tool}");
+        assert!(!sent(&spans), "{tool}");
+    }
+}
+
+#[test]
+fn the_text_says_every_key_or_the_table_names_it() {
+    let (named, tools_seen) = every_key_is_said(Arm::Default, samples());
     let listed: BTreeSet<&str> = tools::TEXT_ALONE_TOOLS.into_iter().collect();
     assert_eq!(tools_seen, listed, "a sample for each tool of the rule");
     // The table names no key that no sample has, and only these tools.
@@ -928,14 +993,17 @@ fn enveloped<T: serde::Serialize>(tool: &'static str, results: T) -> (&'static s
         skipped: vec![skipped],
         skipped_hint: Some("h".into()),
         query_note: Some("n"),
+        scope_repos: Some(1),
         before: Some(1),
         cursor: Some("c".into()),
         results,
     };
     let mut v = serde_json::to_value(envelope).unwrap();
-    // Only `search_code` pages in its envelope, as in `samples`.
-    if tool != "search_code" {
+    // Only the tools with grouped rows page in their envelope and count the
+    // repositories in scope (`glob` on the lean arm), as in `lean_samples`.
+    if !GROUPED.contains(&tool) {
         let envelope = v.as_object_mut().unwrap();
+        envelope.remove("scope_repos");
         envelope.remove("before");
         envelope.remove("cursor");
     }
@@ -1230,7 +1298,7 @@ fn built() -> Vec<(&'static str, Value)> {
 /// The paths of the keys the samples of `tool` set.
 fn sample_keys(tool: &str) -> BTreeSet<String> {
     let mut have = BTreeSet::new();
-    for (t, _, answer) in samples() {
+    for (t, _, answer) in samples().into_iter().chain(lean_samples()) {
         if t == tool {
             let mut all = Vec::new();
             leaves(&answer, "", &mut all);

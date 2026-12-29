@@ -801,14 +801,21 @@ pub struct Envelope<T: Serialize> {
     /// request, never on what exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query_note: Option<&'static str>,
-    /// `search_code` only (its `results` is an array): rows of the same
-    /// answer on the earlier pages, present on a page reached with a
-    /// cursor. Absent everywhere else, so every other answer is
-    /// byte-identical.
+    /// How many repositories the call was over: visible ones that pass its
+    /// `scope.repos` and `repo:` ([`crate::core::Ctx::scope_repos`]). Only
+    /// where the grouped text says it (`search_code` and `glob` on the lean
+    /// arm, [`crate::lean_text`]); absent everywhere else, so every other
+    /// answer is byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_repos: Option<u64>,
+    /// `search_code`, and the lean arm's `glob` (their `results` is an
+    /// array): rows of the same answer on the earlier pages, present on a
+    /// page reached with a cursor. Absent everywhere else, so every other
+    /// answer is byte-identical.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub before: Option<u64>,
-    /// `search_code` only: pass as `cursor` for the next page; absent on
-    /// the last page and where cursors are not offered.
+    /// `search_code`, and the lean arm's `glob`: pass as `cursor` for the
+    /// next page; absent on the last page and where cursors are not offered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
     /// The tool's results.
@@ -880,6 +887,7 @@ impl<T: Serialize> Envelope<T> {
             skipped: finish_skipped(skipped),
             skipped_hint: None,
             query_note: None,
+            scope_repos: None,
             before: None,
             cursor: None,
             results,

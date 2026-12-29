@@ -567,6 +567,24 @@ pub fn compile(a: &SearchCodeArgs) -> Result<Compiled, ToolError> {
     })
 }
 
+/// Do the arguments `args` of a call, as sent, ask for `repo_counts`
+/// (`mode`, or `select:repo` in the query)? For the text of an answer
+/// without a row to tell by.
+pub(crate) fn asks_for_counts(args: &Value) -> bool {
+    match args.get("mode").and_then(Value::as_str) {
+        Some(mode) => mode == "repo_counts",
+        None if args["syntax"] == "zoekt" => {
+            let given = Defaults {
+                regex: args["regex"].as_bool().unwrap_or(true),
+                case_sensitive: args["case_sensitive"].as_bool(),
+            };
+            let query = args["query"].as_str().unwrap_or("");
+            qs::parse(query, given).is_ok_and(|p| matches!(p.select, Some(Select::Repo)))
+        }
+        None => false,
+    }
+}
+
 /// [`compile`] for a caller that takes the program and resolves refs from
 /// its own arguments (a `search_sets` term, a `verify_claims` subject): a
 /// `rev:` term is refused, because dropping it would search other refs
@@ -714,7 +732,17 @@ pub struct Paging {
     /// was the byte budget, pages through the rows found (P5§23.7). The
     /// default arm's agent transports only.
     pub budget_cap: bool,
+    /// The `lines_per_file` of a call that gives none, in the mode that
+    /// takes one ([`LEAN_LINES_PER_FILE`] for the lean arm's agents).
+    /// `None`: every line, as everywhere else.
+    pub lines_per_file: Option<usize>,
+    /// The envelope says how many repositories the call is over
+    /// ([`Envelope::scope_repos`]).
+    pub count_scope: bool,
 }
+
+/// Lines shown per file on the lean arm when the call does not say.
+pub const LEAN_LINES_PER_FILE: usize = 5;
 
 /// Bytes kept free in a page that may carry a cursor: `,"cursor":"lfc1.`
 /// with 22 characters and `"`, and `,"before":` with 20 digits, with room
@@ -1024,6 +1052,19 @@ fn answer(
         return Err(spans_not_an_argument());
     }
     let c = compile(a)?;
+    // Only the compiled mode says whether the call shows lines: a query's
+    // `select:` can set it, and the other modes refuse the argument.
+    let defaulted;
+    let a = match paging.and_then(|pg| pg.lines_per_file) {
+        Some(n) if c.mode == Mode::Matches && a.lines_per_file.is_none() => {
+            defaulted = SearchCodeArgs {
+                lines_per_file: Some(n),
+                ..a.clone()
+            };
+            &defaulted
+        }
+        _ => a,
+    };
     let order = effective_order(core, a, &c)?;
     if let Some(e) = &a.rank_eval {
         check_rank_eval(core, e, order)?;
@@ -1053,6 +1094,7 @@ fn answer(
     }
     // Spans for the lines a row shows only (`render`).
     let spans = a.spans.then(|| a.lines_per_file.unwrap_or(usize::MAX));
+    let count_scope = paging.is_some_and(|pg| pg.count_scope);
     // Pages are offered for `matches` and `files` on this engine only.
     let count_cap_hint = c.mode == Mode::RepoCounts
         && (paging.is_some() || core.toolset().arm().answers_as_default());
@@ -1074,6 +1116,8 @@ fn answer(
     };
     let repos = a.scope.as_ref().and_then(|s| s.repos.as_deref());
     let scope = ctx.scope_where(repos, c.refs(a), &|r| c.program.repo_may_pass(r))?;
+    // Now: the answer's own names join the set later.
+    let scope_repos = count_scope.then(|| ctx.scope_repos());
     // The profile is resolved per request, against this request's whole
     // view (ranking design §5.1); R1's score is the same in both. An
     // evaluation variant may force it (`EvalVariant::profile`).
@@ -1343,6 +1387,7 @@ fn answer(
     };
     let mut env = render(&ctx, &c, a, o, &opts.cancel, shown, fit);
     env.skipped_hint = hint;
+    env.scope_repos = scope_repos;
     // R121: no row on this page nor before it is an absence answer.
     env.absence(env.results.is_empty() && before.unwrap_or(0) == 0);
     let Some(pg) = paging else {
@@ -2354,6 +2399,7 @@ pub fn render(
         skipped: finish_skipped(skipped),
         skipped_hint: None,
         query_note,
+        scope_repos: None,
         before: None,
         cursor: None,
         results,
@@ -2399,6 +2445,7 @@ mod fit_tests {
             skipped: Vec::new(),
             skipped_hint: None,
             query_note: None,
+            scope_repos: None,
             before: None,
             cursor: None,
             results: Results::Files(rows),

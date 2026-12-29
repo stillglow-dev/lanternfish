@@ -911,3 +911,22 @@ fn a_server_that_is_not_ready_answers_as_documented() {
             .contains(&json!(String::from_utf8_lossy(&r.body)))
     );
 }
+
+/// What only the lean arm's agents are sent, the number of repositories in
+/// scope and `glob`'s cursor, is described in its document and in no other.
+#[test]
+fn the_lean_document_alone_describes_the_lean_answers() {
+    for (what, t) in all_toolsets() {
+        let doc = describe(&t);
+        let lean = t.arm() == Arm::Lean;
+        let answer = &doc["components"]["schemas"]["ToolAnswer"]["properties"];
+        assert_eq!(answer.get("scope_repos").is_some(), lean, "{what}");
+        for key in ["before", "cursor"] {
+            let says = answer[key]["description"].as_str().unwrap();
+            assert!(says.contains("search_code"), "{what}: {says}");
+            assert_eq!(says.contains("glob"), lean, "{what}: {says}");
+        }
+        let glob = &request_schema(&doc, "glob")["properties"];
+        assert_eq!(glob.get("cursor").is_some(), lean, "{what}");
+    }
+}
