@@ -213,6 +213,41 @@ Other limits of the gate:
 Add tests for what you change. A bug fix comes with a test that failed
 before the fix.
 
+## The Claude Code plugin
+
+`scripts/check-agent-plugin.sh` checks the [agent kit's plugin](agents/README.md)
+with the real `claude` program, where the docs check `agent_plugin.rs` only knows
+the rules that were copied into it. It runs the official validator on the
+marketplace and, with `--strict`, on the plugin; adds the working tree as a
+marketplace, installs the plugin and looks that it is listed, enabled and without
+a load error; and, with `--lfrg <path of the built lfrg>`, looks that `claude mcp
+list` says the plugin's server is connected, through that `lfrg` to a stand-in
+server on loopback. The validator's warning that the plugin has no version is let
+through, because it has none on purpose; any other warning fails. The validator does
+not know every field: a misspelt `args` passes it, and only the connection shows it.
+
+It needs no sign-in, asks no model, and gives `claude` a throwaway home and
+configuration directory, never yours. A run takes about a minute, most of it
+`claude` trying to reach Anthropic's server, which the script does not let it.
+Exit codes: 0 pass, 1 a failure, 2 usage or
+no temporary directory, 77 no `claude` on `PATH`. The gate does not run it, only its
+test with a stand-in `claude`. The job `agent-plugin` in `.github/workflows/ci.yml`
+runs it every Sunday, or by hand with the input `agent_plugin`, and there 77 is a
+failure too.
+
+The job installs Claude Code 2.1.358 with `npm ci`, from the version and the digests in
+`scripts/agent-plugin/package.json` and `package-lock.json`. The package with the program
+is named there beside the main one, because npm does not enforce the digest of a package
+that is only optional. To raise the version, run this
+in `scripts/agent-plugin/`, change the number here, and run the script with the new
+version on `PATH`:
+
+```bash
+V=<version>
+npm install --package-lock-only --ignore-scripts --save-exact \
+  "@anthropic-ai/claude-code@$V" "@anthropic-ai/claude-code-linux-x64@$V"
+```
+
 ## The Linux tier
 
 On macOS, every mirror is in git's reftable format and the filesystem
