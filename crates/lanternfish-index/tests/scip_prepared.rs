@@ -12,9 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use lanternfish_index::scip::prepared::{
-    MAX_RECORD_BYTES, OpenError, PreparedFile, RecordError, Stored, Written, file_name, lookup_in,
+    MAX_RECORD_BYTES, OpenError, PreparedFile, RecordError, StoredForTest, Written, file_name,
+    lookup_in,
 };
-use lanternfish_index::scip::{Label, MAX_PLACES, Outcome, Prepared, View, lookup};
+use lanternfish_index::scip::{
+    Label, Limits, MAX_PLACES, Outcome, Place, Prepared, Preparer, View, lookup,
+};
 use lanternfish_index::update::{TEST_COUNT_FAULTS_ENV, TEST_CRASH_AT_ENV, TEST_ENOSPC_AT_ENV};
 
 #[path = "common/scip_index.rs"]
@@ -127,7 +130,7 @@ const SMALL: [(&str, Range<usize>); 3] = [("a.go", 5..9), ("b.go", 5..9), ("use.
 
 // The layout, written down a second time: the header's fields, one directory
 // entry, and the name as the module's comment gives them.
-const HEADER: usize = 104;
+const HEADER: usize = 128;
 const ENTRY: usize = 92;
 const AT_FORMAT: usize = 8;
 const AT_COUNT: usize = 12;
@@ -135,6 +138,15 @@ const AT_SCHEME: usize = 16;
 const AT_ENTRIES: usize = 80;
 const AT_PATHS: usize = 88;
 const AT_LEN: usize = 96;
+const AT_PLACES: usize = 104;
+const AT_LISTS: usize = 112;
+const AT_LIST_COUNT: usize = 120;
+const AT_ZERO: usize = 124;
+const LIST: usize = 40;
+const PLACE: usize = 12;
+const IN_FIRST: usize = 0;
+const IN_COUNT: usize = 4;
+const IN_LIST_HASH: usize = 8;
 const IN_PATH_AT: usize = 0;
 const IN_PATH_LEN: usize = 8;
 const IN_RECORD_AT: usize = 12;
@@ -161,9 +173,10 @@ fn entry(b: &[u8], n: usize) -> usize {
 /// The name of `b`, by whatever its header says that can be followed.
 fn name_of(b: &[u8]) -> [u8; 32] {
     let within = |at: usize| u64_at(b, at).clamp(HEADER, b.len());
-    let (entries, paths) = (within(AT_ENTRIES), within(AT_PATHS));
+    let (lists, entries, paths) = (within(AT_LISTS), within(AT_ENTRIES), within(AT_PATHS));
     let mut h = blake3::Hasher::new_derive_key("lanternfish scip prepared file v1");
     h.update(&b[..HEADER]);
+    h.update(blake3::hash(&b[lists.min(entries)..entries]).as_bytes());
     h.update(blake3::hash(&b[entries.min(paths)..paths]).as_bytes());
     h.update(blake3::hash(&b[paths..]).as_bytes());
     *h.finalize().as_bytes()
@@ -177,6 +190,17 @@ fn rehash_record(b: &mut [u8], n: usize) {
     h.update(&b[at..at + len]);
     let hash = *h.finalize().as_bytes();
     put(b, e + IN_HASH, &hash);
+}
+
+/// Give list `n` the hash of the places it names.
+fn rehash_list(b: &mut [u8], n: usize) {
+    let l = u64_at(b, AT_LISTS) + n * LIST;
+    let at = u64_at(b, AT_PLACES) + u32_at(b, l + IN_FIRST) * PLACE;
+    let len = u32_at(b, l + IN_COUNT) * PLACE;
+    let mut h = blake3::Hasher::new_derive_key("lanternfish scip prepared list v1");
+    h.update(&b[at..at + len]);
+    let hash = *h.finalize().as_bytes();
+    put(b, l + IN_LIST_HASH, &hash);
 }
 
 /// Open `b` as a file of the name `name`.
@@ -258,6 +282,45 @@ fn stored_bytes_do_not_depend_on_dropped_symbol_names() {
     assert!(text.contains("use.go"));
     for hidden in ["scip", "Open", "Close", "withheld", "example.com", REPO, C1] {
         assert!(!text.contains(hidden), "{hidden}");
+    }
+}
+
+/// A document outside the listing, there or not, and a kept symbol that is
+/// defined in it too, however often.
+#[test]
+fn stored_bytes_do_not_depend_on_a_file_outside_the_listing() {
+    let (tree, _) = small();
+    let with = |outside: &[Vec<u8>]| {
+        let mut docs = vec![
+            doc("a.go", UTF8, &[occ(&[0, 5, 9], SYM, DEF)]),
+            doc("b.go", UTF8, &[occ(&[0, 5, 9], "s . . . Shut().", DEF)]),
+            doc("use.go", UTF8, &[occ(&[0, 2, 6], SYM, 0)]),
+        ];
+        docs.extend_from_slice(outside);
+        let p = prepared(&tree, &[("x.scip", "", &index(&docs))]);
+        assert!(outside.is_empty() || p.dropped().any(|(_, d)| !d.is_empty()));
+        let disk = OnDisk::new(&p);
+        let view = View::new(REPO, C1, &tree.listing);
+        let found = lookup_in(&disk.open(), view, "use.go", 2..6).unwrap();
+        assert_eq!(found, Label::Places(vec![place("a.go", 5..9)]));
+        (disk.written.name, disk.bytes())
+    };
+    let one = with(&[]);
+    let own = occ(&[0, 0, 4], "s . . . Own().", DEF);
+    let second = occ(&[0, 5, 9], SYM, DEF);
+    let many: Vec<_> = (0..=MAX_PLACES as u64)
+        .map(|i| occ(&[i, 0, 4], SYM, DEF))
+        .collect();
+    // Before, between and after the listed paths.
+    for path in ["Z.go", "aa.go", "withheld.go"] {
+        for (what, parts) in [
+            ("nothing", &[][..]),
+            ("a symbol of its own", std::slice::from_ref(&own)),
+            ("a second definition", std::slice::from_ref(&second)),
+            ("a thousand and one more", &many),
+        ] {
+            assert_eq!(with(&[doc(path, UTF8, parts)]), one, "{path}: {what}");
+        }
     }
 }
 
@@ -420,12 +483,12 @@ fn an_occurrence_is_kept_only_for_a_definition_in_its_own_index() {
     assert_eq!(at("use.go", 2..6), Label::None);
     assert_eq!(at("a.go", 5..9), Label::Places(vec![place("a.go", 5..9)]));
     // The file was bound all the same, and nothing is kept of it.
-    let record = |path: &str| match file.record(path).unwrap() {
-        Stored::Record(r) => r,
+    let ranges = |path: &str| match file.stored_for_test(path).unwrap() {
+        StoredForTest::Record { ranges, .. } => ranges,
         other => panic!("{path}: {other:?}"),
     };
-    assert_eq!(record("use.go").ranges().count(), 0);
-    assert_eq!(record("a.go").ranges().collect::<Vec<_>>(), [(5..9, true)]);
+    assert_eq!(ranges("use.go"), []);
+    assert_eq!(ranges("a.go"), [(5..9, true)]);
 }
 
 #[test]
@@ -434,24 +497,28 @@ fn a_record_has_the_blob_key_and_checksum_that_were_bound() {
     let file = OnDisk::new(&p).open();
     let view = View::new(REPO, C1, &tree.listing);
     for (path, _) in SMALL {
-        let Stored::Record(r) = file.record(path).unwrap() else {
+        let StoredForTest::Record {
+            content_id, digest, ..
+        } = file.stored_for_test(path).unwrap()
+        else {
             panic!("{path}")
         };
-        assert_eq!(Some(r.content_id()), tree.listing.content_id(path));
-        assert_eq!(Some(r.digest()), p.content_digest(view, path));
+        assert_eq!(Some(&content_id), tree.listing.content_id(path));
+        assert_eq!(Some(&digest), p.content_digest(view, path));
     }
     for none in ["", "a", "a.go2", "c.go", "zzz"] {
-        assert!(matches!(file.record(none), Ok(Stored::None)), "{none}");
+        let stored = file.stored_for_test(none).unwrap();
+        assert_eq!(stored, StoredForTest::None, "{none}");
     }
     assert_eq!(format!("{file:?}"), "PreparedFile { records: 3, .. }");
 }
 
 /// Definitions of `path`, each of its own symbol, and further uses of them:
-/// as many as fill a record of a path of eight bytes to the last byte.
+/// as many as fill a record of a path of 15 bytes to the last byte.
 fn at_the_cap(path: &str) -> (Tree, Prepared) {
     const SYMBOLS: usize = 100_000;
-    const ROWS: usize = 199_555;
-    const { assert!(81 + 8 + ROWS * 13 + SYMBOLS * (4 + 12) == MAX_RECORD_BYTES) };
+    const ROWS: usize = 322_632;
+    const { assert!(73 + 15 + ROWS * 13 == MAX_RECORD_BYTES) };
     let content = "x ".repeat(ROWS);
     let occs: Vec<_> = (0..ROWS)
         .map(|i| {
@@ -475,7 +542,14 @@ fn at_the_cap(path: &str) -> (Tree, Prepared) {
         .collect();
     docs.push(doc("wide.go", UTF8, &wide));
     let tree = Tree::new(&files);
-    let p = prepared(&tree, &[("x.scip", "", &index(&docs))]);
+    // One index labels no more than 200,000 ranges of a file, which several
+    // together pass: here one does, by a higher limit.
+    let mut limits = Limits::default();
+    limits.reader.doc_occurrences = ROWS;
+    let (_d, s) = store();
+    file_indexes(&s, REPO, C1, &[("x.scip", "", &index(&docs))]);
+    let mut preparer = Preparer::with_limits(limits);
+    let p = prepared_of(tree.prepare_with(&mut preparer, &s, REPO, C1).0);
     (tree, p)
 }
 
@@ -485,28 +559,28 @@ fn a_record_at_every_cap_is_looked_up_in_bounded_memory() {
     const BESIDES: usize = 32 << 10;
     /// Opening reads the directory through buffers.
     const OPEN: usize = 256 << 10;
-    let (tree, p) = at_the_cap("caps1.go");
+    let (tree, p) = at_the_cap("caps/fifteen.go");
     let disk = OnDisk::new(&p);
     assert_eq!(disk.written.not_stored, 0);
     assert!(disk.written.bytes as usize > MAX_RECORD_BYTES + 2000 * 100);
     let (file, opening) = peak(|| disk.open());
-    let Stored::Record(r) = file.record("caps1.go").unwrap() else {
+    let StoredForTest::Record { bytes, .. } = file.stored_for_test("caps/fifteen.go").unwrap()
+    else {
         panic!("not stored")
     };
-    assert_eq!(r.byte_len(), MAX_RECORD_BYTES);
-    drop(r);
+    assert_eq!(bytes, MAX_RECORD_BYTES);
     let view = View::new(REPO, C1, &tree.listing);
-    // The last use, of the symbol 99,554; and a file that uses the symbol 7.
-    let (last, big) = peak(|| lookup_in(&file, view, "caps1.go", 399_108..399_109).unwrap());
+    // The last use, of the symbol 22,631; and a file that uses the symbol 7.
+    let (last, big) = peak(|| lookup_in(&file, view, "caps/fifteen.go", 645_262..645_263).unwrap());
     let (used, little) = peak(|| lookup_in(&file, view, "d/1999.go", 0..1).unwrap());
     let (wide, most) = peak(|| lookup_in(&file, view, "wide.go", 0..1).unwrap());
     assert_eq!(wide, Label::None);
     assert!(most <= MAX_RECORD_BYTES + BESIDES, "{most}");
     assert_eq!(
         last,
-        Label::Places(vec![place("caps1.go", 199_108..199_109)])
+        Label::Places(vec![place("caps/fifteen.go", 45_262..45_263)])
     );
-    assert_eq!(used, Label::Places(vec![place("caps1.go", 14..15)]));
+    assert_eq!(used, Label::Places(vec![place("caps/fifteen.go", 14..15)]));
     println!("peaks: open {opening}, a record at the cap {big}, a small one {little}");
     assert!(opening <= OPEN, "{opening}");
     assert!(
@@ -516,22 +590,57 @@ fn a_record_at_every_cap_is_looked_up_in_bounded_memory() {
     assert!(little <= BESIDES, "{little}");
 }
 
+/// The most places that are given, each in a file of its own.
+#[test]
+fn a_lookup_of_a_thousand_places_is_made_in_bounded_memory() {
+    /// The record, a few paths and keys.
+    const BESIDES: usize = 32 << 10;
+    let names: Vec<String> = (0..MAX_PLACES).map(|i| format!("d/{i:04}.go")).collect();
+    let mut files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x\n"[..])).collect();
+    files.push(("use.go", b"x\n"));
+    let docs: Vec<_> = files
+        .iter()
+        .map(|(n, _)| {
+            let role = if *n == "use.go" { 0 } else { DEF };
+            doc(n, UTF8, &[occ(&[0, 0, 1], SYM, role)])
+        })
+        .collect();
+    let tree = Tree::new(&files);
+    let p = prepared(&tree, &[("x.scip", "", &index(&docs))]);
+    let file = OnDisk::new(&p).open();
+    let view = View::new(REPO, C1, &tree.listing);
+    let (found, most) = peak(|| lookup_in(&file, view, "use.go", 0..1).unwrap());
+    let Label::Places(places) = found else {
+        panic!("{found:?}")
+    };
+    assert!(places.iter().map(|p| &p.path).eq(&names));
+    // The list as it is stored and as it is read; the answer, whose vector is
+    // there twice when it grows from 512 to 1,024; and its paths.
+    let paths: usize = names.iter().map(String::len).sum();
+    let bound = 2 * MAX_PLACES * PLACE + (512 + 1024) * size_of::<Place>() + paths + BESIDES;
+    println!("peak: {most} of {bound}");
+    assert!(most <= bound, "{most} > {bound}");
+}
+
 #[test]
 fn a_record_over_the_cap_is_not_stored_and_is_counted() {
     // One byte longer.
-    let (tree, p) = at_the_cap("caps12.go");
+    let (tree, p) = at_the_cap("caps/fifteen1.go");
     let disk = OnDisk::new(&p);
     assert_eq!(disk.written.not_stored, 1);
-    assert!((disk.written.bytes as usize) < MAX_RECORD_BYTES);
+    // All of its lists are used by `wide.go` too: only the record is gone.
+    let stored = OnDisk::new(&at_the_cap("caps/fifteen.go").1).written.bytes;
+    assert_eq!(disk.written.bytes, stored + 1 - MAX_RECORD_BYTES as u64);
     let file = disk.open();
-    assert!(matches!(file.record("caps12.go"), Ok(Stored::TooLarge)));
+    let stored = file.stored_for_test("caps/fifteen1.go").unwrap();
+    assert_eq!(stored, StoredForTest::TooLarge);
     let view = View::new(REPO, C1, &tree.listing);
     let at = |path: &str, range| lookup_in(&file, view, path, range).unwrap();
-    assert_eq!(at("caps12.go", 0..1), Label::None);
+    assert_eq!(at("caps/fifteen1.go", 0..1), Label::None);
     // Its definitions are still the places of other files' labels.
     assert_eq!(
         at("d/0000.go", 0..1),
-        Label::Places(vec![place("caps12.go", 14..15)])
+        Label::Places(vec![place("caps/fifteen1.go", 14..15)])
     );
 }
 
@@ -570,17 +679,24 @@ fn a_header_that_is_not_this_formats_is_refused() {
         assert!(refused(&b), "{what}");
     }
     // Sizes and places that are past the end, or that overflow.
-    for at in [AT_ENTRIES, AT_PATHS, AT_LEN] {
+    for at in [AT_ENTRIES, AT_PATHS, AT_LEN, AT_PLACES, AT_LISTS] {
         for v in [0, 1, good.len() as u64 + 1, u64::MAX - 8, u64::MAX] {
             let mut b = good.clone();
             put(&mut b, at, &v.to_le_bytes());
             assert!(refused(&b), "{at}: {v}");
         }
     }
-    for n in [0, 2, 4, u32::MAX] {
-        let mut b = good.clone();
-        put(&mut b, AT_COUNT, &n.to_le_bytes());
-        assert!(refused(&b), "{n}");
+    // There are three entries and two lists.
+    for (at, others) in [
+        (AT_COUNT, [0, 2, 4, u32::MAX]),
+        (AT_LIST_COUNT, [0, 1, 3, u32::MAX]),
+        (AT_ZERO, [1, 1 << 8, 1 << 16, 1 << 24]),
+    ] {
+        for n in others {
+            let mut b = good.clone();
+            put(&mut b, at, &n.to_le_bytes());
+            assert!(refused(&b), "{at}: {n}");
+        }
     }
 }
 
@@ -633,7 +749,7 @@ fn a_changed_directory_never_panics() {
     let (tree, p) = small();
     let good = OnDisk::new(&p).bytes();
     let view = View::new(REPO, C1, &tree.listing);
-    let from = u64_at(&good, AT_ENTRIES);
+    let from = u64_at(&good, AT_LISTS);
     for at in (0..HEADER).chain(from..good.len()) {
         for flip in [1, 0x80, 0xff] {
             let mut b = good.clone();
@@ -678,11 +794,8 @@ fn a_flipped_byte_in_a_record_is_bad_for_that_path_alone() {
         let at = u64_at(&good, e + IN_RECORD_AT);
         at..at + u32_at(&good, e + IN_RECORD_LEN)
     };
-    // The records are all there is between the header and the directory.
-    assert_eq!(
-        (of(0).start, of(2).end),
-        (HEADER, u64_at(&good, AT_ENTRIES))
-    );
+    // The records are all there is between the header and the places.
+    assert_eq!((of(0).start, of(2).end), (HEADER, u64_at(&good, AT_PLACES)));
     for hit in 0..3 {
         for at in of(hit) {
             let mut b = good.clone();
@@ -693,7 +806,7 @@ fn a_flipped_byte_in_a_record_is_bad_for_that_path_alone() {
                 let found = lookup_in(&file, view, path, range.clone());
                 if n == hit {
                     assert!(matches!(found, Err(RecordError::Bad)), "{at}: {found:?}");
-                    assert!(matches!(file.record(path), Err(RecordError::Bad)));
+                    assert!(matches!(file.stored_for_test(path), Err(RecordError::Bad)));
                 } else {
                     assert_eq!(found.unwrap(), lookup(&p, view, path, range), "{at}");
                 }
@@ -719,7 +832,7 @@ fn a_hostile_record_with_a_right_checksum_never_panics_and_harms_no_other() {
             assert_eq!(found, lookup(&p, view, path, range.clone()));
         }
         (
-            file.record("use.go").is_err(),
+            file.stored_for_test("use.go").is_err(),
             lookup_in(&file, view, "use.go", 2..6),
         )
     };
@@ -731,22 +844,19 @@ fn a_hostile_record_with_a_right_checksum_never_panics_and_harms_no_other() {
         }
     }
     // The path, 4 + 6; the key and the checksum of the content, 1 + 64; the
-    // counts of rows, labels and places; a row of 13; a label; a place.
-    let counts = from + 4 + 6 + 1 + 64;
-    let place = counts + 12 + 13 + 4;
-    assert_eq!(place + 12, to);
+    // count of rows; a row of 13.
+    let count = from + 4 + 6 + 1 + 64;
+    let row = count + 4;
+    assert_eq!(row + 13, to);
     for (what, at) in [
         ("the path's length", from),
         ("the path", from + 4),
         ("the kind of key", from + 10),
         ("the key", from + 11),
-        ("rows", counts),
-        ("labels", counts + 4),
-        ("places", counts + 8),
-        ("a row's label", counts + 12 + 8),
-        ("a row's role", counts + 12 + 12),
-        ("a label's end", counts + 12 + 13),
-        ("a place's file", place),
+        ("rows", count),
+        ("a row's end", row + 4),
+        ("a row's list", row + 8),
+        ("a row's role", row + 12),
     ] {
         let len = if what == "a row's role" { 1 } else { 4 };
         let mut b = good.clone();
@@ -754,6 +864,104 @@ fn a_hostile_record_with_a_right_checksum_never_panics_and_harms_no_other() {
         let (bad, found) = try_it(&mut b);
         assert!(bad, "{what}");
         assert!(matches!(found, Err(RecordError::Bad)), "{what}: {found:?}");
+    }
+    // The first list that is none.
+    let mut b = good.clone();
+    put(&mut b, row + 8, &2u32.to_le_bytes());
+    assert!(try_it(&mut b).0);
+}
+
+#[test]
+fn a_flipped_byte_in_a_place_list_is_bad_for_what_refers_to_it_alone() {
+    let (tree, p) = small();
+    let disk = OnDisk::new(&p);
+    let good = disk.bytes();
+    let view = View::new(REPO, C1, &tree.listing);
+    let from = u64_at(&good, AT_PLACES);
+    // One place each: `Open`'s in entry 0 and `Shut`'s in entry 1.
+    assert_eq!(u64_at(&good, AT_LISTS), from + 2 * PLACE);
+    for at in from..from + 2 * PLACE {
+        let shut = u32_at(&good, from + (at - from) / PLACE * PLACE) == 1;
+        let mut b = good.clone();
+        b[at] ^= 1;
+        let file = open_as(&b, &disk.written.name).unwrap();
+        for (path, range) in SMALL {
+            let found = lookup_in(&file, view, path, range.clone());
+            if (path == "b.go") == shut {
+                assert!(matches!(found, Err(RecordError::Bad)), "{at}: {found:?}");
+            } else {
+                assert_eq!(found.unwrap(), lookup(&p, view, path, range), "{at}");
+            }
+        }
+    }
+}
+
+/// `Open` with two places, and nothing else: one list.
+fn one_list() -> (Tree, Vec<u8>) {
+    let tree = Tree::new(&[("a.go", b"Open Open\n")]);
+    let twice = [occ(&[0, 0, 4], SYM, DEF), occ(&[0, 5, 9], SYM, DEF)];
+    let bytes = index(&[doc("a.go", UTF8, &twice)]);
+    let good = OnDisk::new(&prepared(&tree, &[("x.scip", "", &bytes)])).bytes();
+    assert_eq!(u32_at(&good, AT_LIST_COUNT), 1);
+    (tree, good)
+}
+
+/// Lists whose checksums are right and whose places are not.
+#[test]
+fn a_hostile_place_list_with_a_right_checksum_never_panics() {
+    let (tree, good) = one_list();
+    let view = View::new(REPO, C1, &tree.listing);
+    let at = u64_at(&good, AT_PLACES);
+    let try_it = |b: &mut Vec<u8>| {
+        rehash_list(b, 0);
+        let file = open_as(b, &name_of(b)).unwrap();
+        lookup_in(&file, view, "a.go", 0..4)
+    };
+    let both = vec![place("a.go", 0..4), place("a.go", 5..9)];
+    assert_eq!(try_it(&mut good.clone()).unwrap(), Label::Places(both));
+    for i in at..at + 2 * PLACE {
+        for flip in [1, 0x80, 0xff] {
+            let mut b = good.clone();
+            b[i] ^= flip;
+            let _ = try_it(&mut b);
+        }
+    }
+    let first = good[at..at + PLACE].to_vec();
+    let second = good[at + PLACE..at + 2 * PLACE].to_vec();
+    for (what, field, bytes) in [
+        ("an entry that is none", 0, &1u32.to_le_bytes()[..]),
+        ("an end that overflows", PLACE + 4, &u32::MAX.to_le_bytes()),
+        ("out of order", 0, &[&second[..], &first].concat()),
+        ("twice", PLACE, &first),
+    ] {
+        let mut b = good.clone();
+        put(&mut b, at + field, bytes);
+        let found = try_it(&mut b);
+        assert!(matches!(found, Err(RecordError::Bad)), "{what}: {found:?}");
+    }
+}
+
+#[test]
+fn a_table_of_lists_that_breaks_a_rule_is_refused() {
+    let good = OnDisk::new(&small().1).bytes();
+    let table = u64_at(&good, AT_LISTS);
+    for n in 0..2 {
+        for field in [IN_FIRST, IN_COUNT] {
+            let was = u32_at(&good, table + n * LIST + field) as u32;
+            for v in [0, 1, 2, was + 1, MAX_PLACES as u32 + 2, u32::MAX] {
+                let mut b = good.clone();
+                put(&mut b, table + n * LIST + field, &v.to_le_bytes());
+                assert_eq!(refused(&b), v != was, "{n} {field} {v}");
+            }
+        }
+    }
+    // The same hash twice, and the two the other way about.
+    let hash = |n: usize| good[table + n * LIST + IN_LIST_HASH..][..32].to_vec();
+    for (first, second) in [(hash(0), hash(0)), (hash(1), hash(0))] {
+        let mut b = good.clone();
+        put(&mut b, table + IN_LIST_HASH, &first);
+        put(&mut b, table + LIST + IN_LIST_HASH, &second);
+        assert!(refused(&b));
     }
 }
 
@@ -763,12 +971,12 @@ fn a_hostile_record_with_a_right_checksum_never_panics_and_harms_no_other() {
 const CHILD_DIR: &str = "LANTERNFISH_TEST_SCIP_PREPARED_DIR";
 
 /// This test again in a process of its own, that only writes to `dir`.
-fn child(dir: &Path, seam: (&str, &str)) -> Output {
+fn child(dir: &Path, seams: &[(&str, &str)]) -> Output {
     Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "--nocapture"])
         .arg("a_kill_before_the_rename_leaves_no_file_under_the_final_name")
         .env(CHILD_DIR, dir)
-        .env(seam.0, seam.1)
+        .envs(seams.iter().copied())
         .output()
         .unwrap()
 }
@@ -792,15 +1000,24 @@ fn a_kill_before_the_rename_leaves_no_file_under_the_final_name() {
 
     // The points of a run, and the file a whole one leaves.
     let dir = tempfile::tempdir().unwrap();
-    let out = child(dir.path(), (TEST_COUNT_FAULTS_ENV, "1"));
+    let out = child(dir.path(), &[(TEST_COUNT_FAULTS_ENV, "1")]);
     assert!(out.status.success(), "{out:?}");
     let err = String::from_utf8_lossy(&out.stderr);
-    let points: Vec<&str> = err.lines().filter(|l| l.starts_with("FAULT ")).collect();
-    assert_eq!(points, ["FAULT 0 scip_prepared_tmp_written"]);
+    let points: Vec<&str> = err.lines().filter(|l| l.contains("FAULT ")).collect();
+    assert_eq!(
+        points,
+        [
+            "IOFAULT 0 scip_prepared_create",
+            // The kill below shows that there is a temporary file here.
+            "FAULT 0 scip_prepared_tmp_written",
+            "IOFAULT 1 scip_prepared_rename",
+            "IOFAULT 2 fsync",
+        ]
+    );
     assert_eq!(names(dir.path()), only);
 
     let dir = tempfile::tempdir().unwrap();
-    let out = child(dir.path(), (TEST_CRASH_AT_ENV, "0"));
+    let out = child(dir.path(), &[(TEST_CRASH_AT_ENV, "0")]);
     assert_eq!(out.status.signal(), Some(9), "{out:?}");
     let left = names(dir.path());
     assert!(!left.contains(&name) && left.len() == 1, "{left:?}");
@@ -814,9 +1031,24 @@ fn a_kill_before_the_rename_leaves_no_file_under_the_final_name() {
     p.write_file(dir.path()).unwrap();
     PreparedFile::open(&path, &again.name).unwrap();
 
-    // A full disk: nothing under any name.
+    // A full disk, before there is a temporary file and after: nothing under
+    // any name.
+    for (at, reached) in [("0", false), ("1", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let seams = [(TEST_ENOSPC_AT_ENV, at), (TEST_COUNT_FAULTS_ENV, "1")];
+        let out = child(dir.path(), &seams);
+        assert!(!out.status.success(), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(err.contains("scip_prepared_tmp_written"), reached, "{err}");
+        assert_eq!(names(dir.path()), BTreeSet::new(), "{at}");
+    }
+
+    // Only the sync of the directory fails: that is an error, and the whole
+    // file is under its name, as `WriteError::Io` says.
     let dir = tempfile::tempdir().unwrap();
-    let out = child(dir.path(), (TEST_ENOSPC_AT_ENV, "0"));
+    let out = child(dir.path(), &[(TEST_ENOSPC_AT_ENV, "2")]);
     assert!(!out.status.success(), "{out:?}");
-    assert_eq!(names(dir.path()), BTreeSet::new());
+    assert_eq!(names(dir.path()), only);
+    PreparedFile::open(&dir.path().join(&name), &want.written.name).unwrap();
+    assert_eq!(p.write_file(dir.path()).unwrap(), want.written);
 }

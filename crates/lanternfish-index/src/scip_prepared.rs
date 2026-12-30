@@ -5,23 +5,35 @@
 //! [`lookup_in`] answers from it as [`lookup`](super::lookup) does from
 //! memory. Nothing names, publishes, shares or deletes these files yet.
 //!
+//! **One file is one result of `prepare`**: one [`Prepared`], which is one
+//! commit of one repository in one listing, with all of the indexes that the
+//! store has for that commit and that were used. Results of two calls are
+//! never put into one file, and one result is never spread over two.
+//!
 //! ```text
-//! 0    magic       [u8; 8] = b"LNFSSCP1"
-//! 8    format      u32     = 1
+//! 0    magic       [u8; 8] = b"LNFSPRP1"
+//! 8    format      u32     = 2
 //! 12   entries     u32     how many directory entries
 //! 16   scheme      [u8; 32]
 //! 48   binding     [u8; 32]
-//! 80   entries_at  u64
+//! 80   entries_at  u64     = lists_at + 40 * lists
 //! 88   paths_at    u64     = entries_at + 92 * entries
 //! 96   file_len    u64
-//! 104  records     back to back, up to entries_at
+//! 104  places_at   u64
+//! 112  lists_at    u64
+//! 120  lists       u32     how many place lists
+//! 124  zero        [u8; 4]
+//! 128  records     back to back, up to places_at
+//!      places      12 bytes each, up to lists_at
+//!      lists       lists x 40 bytes
 //!      entries     entries x 92 bytes
 //!      paths       back to back, up to file_len
 //! ```
 //!
 //! All integers are little-endian, all paths UTF-8, and the lengths of
-//! records and paths are u32. The entries and the paths are the
-//! **directory**, strictly increasing by path. One entry:
+//! records and paths are u32. The lists, the entries and the paths are the
+//! **directory**. The entries and the paths are strictly increasing by path.
+//! One entry:
 //!
 //! ```text
 //! 0    path_at     u64     from paths_at
@@ -38,30 +50,47 @@
 //!
 //! ```text
 //! path_len u32, path, key kind u8, key [u8; 32], digest [u8; 32],
-//! rows u32, labels u32, places u32,
-//! rows    x { start u32, len u32, label u32, definition u8 }
-//! labels  x { end u32 }
-//! places  x { entry u32, start u32, len u32 }
+//! rows u32,
+//! rows    x { start u32, len u32, list u32, definition u8 }
 //! ```
 //!
 //! `digest` is the BLAKE3 of the bytes that the file was bound to. A row is
-//! a range of the file and one of its labels; a range has a row for each
-//! different label that any of the commit's indexes gives it, so that what
-//! they come to is decided when it is asked, by the one function that
-//! decides for memory too. A label is the places from the end of the label
-//! before it to its own. The first may be without places: it is that of a
-//! symbol with more than [`MAX_PLACES`]. The labels are different, in the order
-//! of their places, and so are the rows.
-//! A place is a range of the file that a directory entry names.
+//! a range of the file and the number of a place list, which is the row's
+//! label; a range has a row for each different label that any of the commit's
+//! indexes gives it, so that what they come to is decided when it is asked,
+//! by the one function that decides for memory too. The rows are strictly
+//! increasing.
+//!
+//! # The place lists
+//!
+//! What symbols are defined by is stored once, however many symbols and
+//! files share it, so a file is no larger than its symbols, their places and
+//! its rows together. One place, and one list:
+//!
+//! ```text
+//! entry u32, start u32, len u32       a range of a directory entry's file
+//!
+//! 0    first       u32     its first place, counted from places_at
+//! 4    count       u32     1 to MAX_PLACES + 1
+//! 8    hash        [u8; 32]  of its places' bytes
+//! ```
+//!
+//! The lists are back to back and all different. One of [`MAX_PLACES`] + 1 is
+//! that of a symbol with more than [`MAX_PLACES`]: it is the first that many
+//! of them, which is what it takes to say so, and each is looked for in the
+//! caller's listing before it is said. Those come first, and lists are
+//! otherwise in order of their hashes: the order says nothing that the
+//! places do not. Only lists that a stored record refers to are there.
 //!
 //! # The name
 //!
 //! A file is named by a hash of its content: BLAKE3, in a domain of its own,
-//! over the header, the BLAKE3 of the entries and the BLAKE3 of the paths.
-//! The entries hold the BLAKE3 of every record, so the name fixes every byte
-//! of the file. It is not the hash of the bytes in a row, so that opening a
-//! file can check its name by reading the directory only, and one damaged
-//! record is found when it is read and costs its own path only.
+//! over the header and the BLAKE3 of the lists, of the entries and of the
+//! paths. The lists and the entries hold the BLAKE3 of every list's places and
+//! of every record, so the name fixes every byte of the file. It is not the hash of the bytes in a row, so that opening a
+//! file can check its name by reading the directory only. One damaged
+//! record is found when it is read and costs its own path only; one damaged
+//! place list, the ranges that refer to it.
 //!
 //! # What it holds, and what it does not
 //!
@@ -72,7 +101,7 @@
 //!   new commit with the same tree. It is one hash and none of the three as
 //!   text, and each is known to whoever may ask.
 //! - Per file that an index bound: its path, blob key and digest, its labelled
-//!   ranges, and the places they lead to. All of these files are in the
+//!   ranges, and the place lists they refer to. All of these files are in the
 //!   commit's listing.
 //!
 //! There is no document number of the engine's, so a compaction need not
@@ -96,51 +125,52 @@
 //! A file is input like any other: a wrong size, offset, length, order or
 //! hash is an error and never a panic, and every read is checked against the
 //! size the file had when it was opened. Opening reads the directory once,
-//! through buffers. A lookup holds one record, a few paths and its answer. A
-//! file that is changed in place after it was opened can give
+//! through buffers. A lookup holds one record, then no more than two place
+//! lists, a few paths and its answer. A file that is changed in place after it was opened can give
 //! [`RecordError::Bad`] or, if both a record and its entry are rewritten,
 //! other places: nothing here writes to a file under its final name.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Write};
 use std::ops::Range;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lanternfish_core::{BlobKey, HashAlgo};
 use lanternfish_nav::scip_store::MAX_ROOT_BYTES;
 
-use super::{BoundFile, Label, MAX_PLACES, Prepared, SCHEME, Said, Source, View, decide};
+use super::{BoundFile, Label, MAX_PLACES, Prepared, SCHEME, Said, Source, View, decide, told};
 use crate::snapshot::fsync;
 use crate::update::{test_fault, test_io_fault};
 
 /// Most bytes of one record.
 pub const MAX_RECORD_BYTES: usize = 4 << 20;
-/// Most bytes of a prepared file.
-pub const MAX_FILE_BYTES: u64 = 4 << 30;
+/// Most bytes of a prepared file. A starting value: nothing was measured on
+/// real indexes for it yet.
+pub const MAX_FILE_BYTES: u64 = 1 << 30;
 /// Most bytes of a path: an index's root, a `/` and a document's path.
 pub const MAX_PATH_BYTES: usize = MAX_ROOT_BYTES + 1 + 4096;
-/// The extension of a prepared file's name.
-const EXTENSION: &str = "lfscip";
 /// What the name of a file that is being written begins with. One that a
 /// crash left behind is garbage.
 pub const TMP_PREFIX: &str = ".prepared-";
 
-const MAGIC: [u8; 8] = *b"LNFSSCP1";
-const FORMAT: u32 = 1;
-const HEADER_LEN: usize = 104;
+/// What a prepared file begins with, and its name's extension. `LNFSSCP1` and
+/// `.lfscip` are reserved for another kind of file.
+const MAGIC: [u8; 8] = *b"LNFSPRP1";
+const EXTENSION: &str = "lfprep";
+const FORMAT: u32 = 2;
+const HEADER_LEN: usize = 128;
 const ENTRY_LEN: usize = 92;
-/// A record's bytes besides its path, rows, labels and places.
-const RECORD_FIXED: usize = 4 + 1 + 32 + 32 + 3 * 4;
+/// A record's bytes besides its path and rows.
+const RECORD_FIXED: usize = 4 + 1 + 32 + 32 + 4;
 const ROW_LEN: usize = 13;
-const LABEL_LEN: usize = 4;
+const LIST_LEN: usize = 40;
 const PLACE_LEN: usize = 12;
-/// Bytes read at once while the directory is checked, of its entries and of
-/// its paths each.
+/// Bytes read at once while the directory is checked, of each of its
+/// parts.
 const BUFFER: usize = 64 << 10;
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -191,11 +221,19 @@ fn record_hash(record: &[u8]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-fn name_hash(header: &[u8], entries: &blake3::Hash, paths: &blake3::Hash) -> [u8; 32] {
+fn list_hash(places: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("lanternfish scip prepared list v1");
+    h.update(places);
+    *h.finalize().as_bytes()
+}
+
+/// `directory` is the hashes of the lists, of the entries and of the paths.
+fn name_hash(header: &[u8], directory: &[blake3::Hash; 3]) -> [u8; 32] {
     let mut h = blake3::Hasher::new_derive_key("lanternfish scip prepared file v1");
     h.update(header);
-    h.update(entries.as_bytes());
-    h.update(paths.as_bytes());
+    for part in directory {
+        h.update(part.as_bytes());
+    }
     *h.finalize().as_bytes()
 }
 
@@ -204,7 +242,7 @@ pub fn file_name(name: &[u8; 32]) -> String {
     format!("{}.{EXTENSION}", blake3::Hash::from_bytes(*name).to_hex())
 }
 
-// ------------------------------------------------------------ header, entry
+// ------------------------------------------------------ header, entry, list
 
 struct Header {
     entries: u32,
@@ -213,6 +251,9 @@ struct Header {
     entries_at: u64,
     paths_at: u64,
     file_len: u64,
+    places_at: u64,
+    lists_at: u64,
+    lists: u32,
 }
 
 impl Header {
@@ -226,6 +267,9 @@ impl Header {
         b[80..88].copy_from_slice(&self.entries_at.to_le_bytes());
         b[88..96].copy_from_slice(&self.paths_at.to_le_bytes());
         b[96..104].copy_from_slice(&self.file_len.to_le_bytes());
+        b[104..112].copy_from_slice(&self.places_at.to_le_bytes());
+        b[112..120].copy_from_slice(&self.lists_at.to_le_bytes());
+        b[120..124].copy_from_slice(&self.lists.to_le_bytes());
         b
     }
 
@@ -245,6 +289,9 @@ impl Header {
             entries_at: u64_at(b, 80),
             paths_at: u64_at(b, 88),
             file_len: u64_at(b, 96),
+            places_at: u64_at(b, 104),
+            lists_at: u64_at(b, 112),
+            lists: u32_at(b, 120),
         };
         if h.scheme != scheme() {
             return Err("scheme");
@@ -252,10 +299,15 @@ impl Header {
         if h.file_len != len {
             return Err("file length");
         }
-        let entries_end = (u64::from(h.entries))
-            .checked_mul(ENTRY_LEN as u64)
-            .and_then(|n| n.checked_add(h.entries_at));
-        if h.entries_at < HEADER_LEN as u64 || entries_end != Some(h.paths_at) || h.paths_at > len {
+        let end =
+            |at: u64, n: u32, len: usize| u64::from(n).checked_mul(len as u64)?.checked_add(at);
+        if h.places_at < HEADER_LEN as u64
+            || h.lists_at < h.places_at
+            || end(h.lists_at, h.lists, LIST_LEN) != Some(h.entries_at)
+            || end(h.entries_at, h.entries, ENTRY_LEN) != Some(h.paths_at)
+            || h.paths_at > len
+            || b[124..] != [0; 4]
+        {
             return Err("directory bounds");
         }
         Ok(h)
@@ -332,15 +384,52 @@ impl Entry {
     }
 }
 
+/// One place list, as the directory has it.
+struct ListEntry {
+    first: u32,
+    count: u32,
+    hash: [u8; 32],
+}
+
+impl ListEntry {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend(self.first.to_le_bytes());
+        out.extend(self.count.to_le_bytes());
+        out.extend(self.hash);
+    }
+
+    fn decode(b: &[u8; LIST_LEN]) -> Option<ListEntry> {
+        let l = ListEntry {
+            first: u32_at(b, 0),
+            count: u32_at(b, 4),
+            hash: hash_at(b, 8),
+        };
+        (1..=MAX_PLACES + 1)
+            .contains(&(l.count as usize))
+            .then_some(l)
+    }
+
+    /// What the lists are in order of.
+    fn order(&self) -> (bool, [u8; 32]) {
+        (self.count as usize <= MAX_PLACES, self.hash)
+    }
+}
+
 // ----------------------------------------------------------------- writing
 
-/// Why a prepared file was not written. Nothing is left under a final name.
+/// Why a prepared file was not written.
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
     /// It would be over [`MAX_FILE_BYTES`], or a path is over
-    /// [`MAX_PATH_BYTES`].
+    /// [`MAX_PATH_BYTES`]. Seen before any file is made.
     #[error("the prepared file would be too large")]
     TooLarge,
+    /// No temporary file is left, unless it could not be removed. Under the
+    /// final name there is nothing new, with one exception: when all that
+    /// failed is the last step, the sync of the directory, the whole file is
+    /// there, synced itself, and may be gone after a crash of the machine. It
+    /// is not removed: it is what its name says, and the same file may have
+    /// been there before. Writing again is safe and syncs again.
     #[error("writing a prepared file: {0:#}")]
     Io(#[from] anyhow::Error),
 }
@@ -360,6 +449,9 @@ pub struct Written {
     /// Files whose labels are lost because their record is over
     /// [`MAX_RECORD_BYTES`]. For the operator's log only, never to be served.
     pub not_stored: u64,
+    /// Places and occurrences looked at to write it: no more than each place
+    /// of a symbol once and each occurrence twice.
+    pub steps: u64,
 }
 
 /// A temporary file, removed unless it was renamed.
@@ -394,77 +486,146 @@ type At = (u32, u32, u32);
 /// One file as the commit's indexes bound it: which index, and as what.
 type Bound<'a> = Vec<(usize, &'a BoundFile)>;
 
+/// The different place lists of a [`Prepared`], in the order of the format.
+struct Lists {
+    /// The places of each, as they are stored, in no order.
+    places: Vec<u8>,
+    /// Each one's hash, and where in `places` it is.
+    each: Vec<([u8; 32], Range<usize>)>,
+    /// The list of each symbol of each index.
+    of_symbol: Vec<Vec<u32>>,
+}
+
+/// A row: a start, a length, a list and whether it is a definition.
+type Row = (u32, u32, u32, bool);
+
 impl Prepared {
     /// Write the prepared file of this data into the directory `dir`, under
     /// the name of its content: a temporary file, synced and renamed. A file
     /// that has the name already is replaced.
     pub fn write_file(&self, dir: &Path) -> Result<Written, WriteError> {
+        self.write_capped(dir, MAX_FILE_BYTES)
+    }
+
+    /// As [`write_file`](Self::write_file), with a file of at most `cap`
+    /// bytes. The size is known before anything is written.
+    fn write_capped(&self, dir: &Path, cap: u64) -> Result<Written, WriteError> {
         let mut files: BTreeMap<&str, Bound> = BTreeMap::new();
         for (i, (_, data)) in self.indexes.iter().enumerate() {
             for f in &data.files {
                 files.entry(&f.path).or_default().push((i, f));
             }
         }
-        let number: HashMap<&str, u32> = files.keys().zip(0u32..).map(|(p, n)| (*p, n)).collect();
-
-        test_io_fault("scip_prepared_create")?;
-        let (file, mut temp) = temp_in(dir)?;
-        let mut out = BufWriter::new(file);
-        out.write_all(&[0; HEADER_LEN])?;
-        let mut at = HEADER_LEN as u64;
-        let (mut entries, mut paths) = (Vec::new(), Vec::new());
-        let mut not_stored = 0;
-        for (path, bound) in &files {
-            if !(1..=MAX_PATH_BYTES).contains(&path.len()) {
-                return Err(WriteError::TooLarge);
-            }
-            let record = self.record_of(path, bound, &number);
-            let mut entry = Entry {
-                path_at: paths.len() as u64,
-                path_len: path.len() as u32,
-                record_at: at,
-                record_len: 0,
-                content_id: bound[0].1.content_id.clone(),
-                hash: [0; 32],
-            };
-            match record {
-                Some(record) => {
-                    entry.record_len = record.len() as u32;
-                    entry.hash = record_hash(&record);
-                    at += record.len() as u64;
-                    // Seen before it is written: no disk is filled for a
-                    // file that comes to nothing.
-                    if at > MAX_FILE_BYTES {
-                        return Err(WriteError::TooLarge);
-                    }
-                    out.write_all(&record)?;
-                }
-                None => not_stored += 1,
-            }
-            entry.encode(&mut entries);
-            paths.extend_from_slice(path.as_bytes());
+        let long = |p: &&str| !(1..=MAX_PATH_BYTES).contains(&p.len());
+        if files.keys().any(long) {
+            return Err(WriteError::TooLarge);
         }
-        let paths_at = at + entries.len() as u64;
+        let number: HashMap<&str, u32> = files.keys().zip(0u32..).map(|(p, n)| (*p, n)).collect();
+        let mut steps = 0;
+        let lists = self.lists(&number, &mut steps);
+
+        // Each record's length, 0 for one over the cap, and the lists that
+        // the others refer to.
+        let mut lens = Vec::with_capacity(files.len());
+        let mut used = vec![false; lists.each.len()];
+        for (path, bound) in &files {
+            let rows = rows_of(bound, &lists, &mut steps);
+            let len = RECORD_FIXED + path.len() + rows.len() * ROW_LEN;
+            if len > MAX_RECORD_BYTES {
+                lens.push(0);
+                continue;
+            }
+            lens.push(len as u32);
+            for r in rows {
+                used[r.2 as usize] = true;
+            }
+        }
+        // The number of each list among those, which keeps their order.
+        let mut kept = Vec::new();
+        let mut table = Vec::new();
+        let mut place = 0u64;
+        let renumbered: Vec<u32> = used
+            .iter()
+            .zip(&lists.each)
+            .map(|(used, (hash, at))| {
+                let n = kept.len() as u32;
+                if *used {
+                    let count = at.len() / PLACE_LEN;
+                    let entry = ListEntry {
+                        // Whether it fits is seen below, by the file's size.
+                        first: place as u32,
+                        count: count as u32,
+                        hash: *hash,
+                    };
+                    entry.encode(&mut table);
+                    place += count as u64;
+                    kept.push(at.clone());
+                }
+                n
+            })
+            .collect();
+
+        let places_at = HEADER_LEN as u64 + lens.iter().map(|l| u64::from(*l)).sum::<u64>();
+        let lists_at = places_at + place * PLACE_LEN as u64;
+        let entries_at = lists_at + table.len() as u64;
+        let paths_at = entries_at + (files.len() * ENTRY_LEN) as u64;
         let header = Header {
             entries: files.len() as u32,
             scheme: scheme(),
             binding: binding(&self.repo, &self.commit, &self.listing),
-            entries_at: at,
+            entries_at,
             paths_at,
-            file_len: paths_at + paths.len() as u64,
+            file_len: paths_at + files.keys().map(|p| p.len() as u64).sum::<u64>(),
+            places_at,
+            lists_at,
+            lists: kept.len() as u32,
         };
-        if header.file_len > MAX_FILE_BYTES {
+        if header.file_len > cap {
             return Err(WriteError::TooLarge);
         }
-        out.write_all(&entries)?;
-        out.write_all(&paths)?;
+
+        test_io_fault("scip_prepared_create")?;
+        let (file, mut temp) = temp_in(dir)?;
+        let mut out = BufWriter::new(file);
         let encoded = header.encode();
-        out.seek(SeekFrom::Start(0))?;
         out.write_all(&encoded)?;
+        let mut at = HEADER_LEN as u64;
+        let (mut entries, mut paths) = (Vec::new(), Vec::new());
+        for ((path, bound), len) in files.iter().zip(&lens) {
+            let mut entry = Entry {
+                path_at: paths.len() as u64,
+                path_len: path.len() as u32,
+                record_at: at,
+                record_len: *len,
+                content_id: bound[0].1.content_id.clone(),
+                hash: [0; 32],
+            };
+            if *len > 0 {
+                let mut rows = rows_of(bound, &lists, &mut steps);
+                for r in &mut rows {
+                    r.2 = renumbered[r.2 as usize];
+                }
+                let record = encode_record(path, bound[0].1, &rows);
+                debug_assert_eq!(record.len(), *len as usize);
+                entry.hash = record_hash(&record);
+                out.write_all(&record)?;
+                at += u64::from(*len);
+            }
+            entry.encode(&mut entries);
+            paths.extend_from_slice(path.as_bytes());
+        }
+        for at in kept {
+            out.write_all(&lists.places[at])?;
+        }
+        for part in [&table, &entries, &paths] {
+            out.write_all(part)?;
+        }
         let file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
         file.sync_all()?;
-        let name = name_hash(&encoded, &blake3::hash(&entries), &blake3::hash(&paths));
+        let directory = [&table, &entries, &paths].map(|part| blake3::hash(part));
+        let name = name_hash(&encoded, &directory);
         test_fault("scip_prepared_tmp_written");
+        test_io_fault("scip_prepared_rename")?;
         if let Some(tmp) = &temp.0 {
             fs::rename(tmp, dir.join(file_name(&name)))?;
         }
@@ -473,103 +634,98 @@ impl Prepared {
         Ok(Written {
             name,
             bytes: header.file_len,
-            not_stored,
+            not_stored: lens.iter().filter(|l| **l == 0).count() as u64,
+            steps,
         })
     }
 
-    /// The record of the file at `path`; none when it is over the cap.
-    /// `number` is each path's place in the directory.
-    fn record_of(&self, path: &str, bound: &Bound, number: &HashMap<&str, u32>) -> Option<Vec<u8>> {
-        // Each different label, with a number of the order in which it was
-        // met; and each symbol's, so that a list is looked at once. An empty
-        // list is one of too many places.
-        let mut labels: BTreeMap<Vec<At>, u32> = BTreeMap::new();
-        let mut places = 0;
-        let mut rows: Vec<(u32, u32, u32, bool)> = Vec::new();
-        for (i, file) in bound {
-            let data = &self.indexes[*i].1;
-            let mut of_symbol: HashMap<u32, u32> = HashMap::new();
-            for o in &file.occurrences {
-                let label = match of_symbol.get(&o.symbol) {
-                    Some(l) => *l,
-                    None => {
-                        let definitions = &data.definitions[o.symbol as usize][..];
-                        let few = Some(definitions).filter(|d| d.len() <= MAX_PLACES);
-                        let list: Vec<At> = few
-                            .unwrap_or_default()
-                            .iter()
-                            .map(|d| {
-                                let file = &data.files[d.file as usize];
-                                (number[file.path.as_str()], d.start, d.len)
-                            })
-                            .collect();
-                        let (new, len) = (labels.len() as u32, list.len());
-                        let label = *labels.entry(list).or_insert_with(|| {
-                            places += len;
-                            new
-                        });
-                        // Each label is in the record once, so no more of an
-                        // oversized one is made.
-                        if labels.len() * LABEL_LEN + places * PLACE_LEN > MAX_RECORD_BYTES {
-                            return None;
-                        }
-                        of_symbol.insert(o.symbol, label);
-                        label
+    /// The place list of every symbol, each made once. `number` is each
+    /// path's place in the directory.
+    fn lists(&self, number: &HashMap<&str, u32>, steps: &mut u64) -> Lists {
+        let mut places = Vec::new();
+        let mut each: Vec<([u8; 32], Range<usize>)> = Vec::new();
+        let mut met: HashMap<[u8; 32], u32> = HashMap::new();
+        let mut of_symbol = Vec::with_capacity(self.indexes.len());
+        for (_, data) in &self.indexes {
+            let entry: Vec<u32> = data.files.iter().map(|f| number[&*f.path]).collect();
+            let mut of = Vec::with_capacity(data.definitions.len());
+            for definitions in &data.definitions {
+                let from = places.len();
+                for d in told(definitions) {
+                    for v in [entry[d.file as usize], d.start, d.len] {
+                        places.extend(v.to_le_bytes());
                     }
-                };
-                rows.push((o.start, o.len, label, o.definition));
+                    *steps += 1;
+                }
+                let at = from..places.len();
+                let hash = list_hash(&places[at.clone()]);
+                let new = each.len() as u32;
+                let n = *met.entry(hash).or_insert(new);
+                if n == new {
+                    each.push((hash, at));
+                } else {
+                    places.truncate(from);
+                }
+                of.push(n);
             }
+            of_symbol.push(of);
         }
-        // The labels in order of what they are.
-        let mut order = vec![0u32; labels.len()];
-        for (n, met) in (0u32..).zip(labels.values()) {
-            order[*met as usize] = n;
+        // From the order in which they were met to that of the format.
+        let mut order: Vec<u32> = (0..each.len() as u32).collect();
+        order.sort_unstable_by_key(|n| {
+            let (hash, at) = &each[*n as usize];
+            (at.len() / PLACE_LEN <= MAX_PLACES, *hash)
+        });
+        let mut rank = vec![0; each.len()];
+        for (n, met) in (0u32..).zip(&order) {
+            rank[*met as usize] = n;
         }
-        for r in &mut rows {
-            r.2 = order[r.2 as usize];
+        for n in of_symbol.iter_mut().flatten() {
+            *n = rank[*n as usize];
         }
-        // A range and label is there once, as a definition if any is one.
-        rows.sort_unstable_by_key(|r| (r.0, r.1, r.2, !r.3));
-        rows.dedup_by_key(|r| (r.0, r.1, r.2));
-
-        let len = RECORD_FIXED
-            + path.len()
-            + rows.len() * ROW_LEN
-            + labels.len() * LABEL_LEN
-            + places * PLACE_LEN;
-        if len > MAX_RECORD_BYTES {
-            return None;
+        let each = order.iter().map(|n| each[*n as usize].clone()).collect();
+        Lists {
+            places,
+            each,
+            of_symbol,
         }
-        let first = bound[0].1;
-        let (kind, key) = encode_key(&first.content_id);
-        let mut out = Vec::with_capacity(len);
-        out.extend((path.len() as u32).to_le_bytes());
-        out.extend(path.as_bytes());
-        out.push(kind);
-        out.extend(key);
-        out.extend(first.digest);
-        for n in [rows.len(), labels.len(), places] {
-            out.extend((n as u32).to_le_bytes());
-        }
-        for (start, len, label, definition) in rows {
-            for v in [start, len, label] {
-                out.extend(v.to_le_bytes());
-            }
-            out.push(u8::from(definition));
-        }
-        let mut end = 0u32;
-        for list in labels.keys() {
-            end += list.len() as u32;
-            out.extend(end.to_le_bytes());
-        }
-        for (entry, start, len) in labels.keys().flatten() {
-            for v in [entry, start, len] {
-                out.extend(v.to_le_bytes());
-            }
-        }
-        debug_assert_eq!(out.len(), len);
-        Some(out)
     }
+}
+
+/// The rows of one file, in order: a range and list once, as a definition if
+/// any is one.
+fn rows_of(bound: &Bound, lists: &Lists, steps: &mut u64) -> Vec<Row> {
+    let mut rows: Vec<Row> = Vec::new();
+    for (i, file) in bound {
+        let of_symbol = &lists.of_symbol[*i];
+        rows.extend(
+            file.occurrences
+                .iter()
+                .map(|o| (o.start, o.len, of_symbol[o.symbol as usize], o.definition)),
+        );
+    }
+    *steps += rows.len() as u64;
+    rows.sort_unstable_by_key(|r| (r.0, r.1, r.2, !r.3));
+    rows.dedup_by_key(|r| (r.0, r.1, r.2));
+    rows
+}
+
+fn encode_record(path: &str, file: &BoundFile, rows: &[Row]) -> Vec<u8> {
+    let (kind, key) = encode_key(&file.content_id);
+    let mut out = Vec::with_capacity(RECORD_FIXED + path.len() + rows.len() * ROW_LEN);
+    out.extend((path.len() as u32).to_le_bytes());
+    out.extend(path.as_bytes());
+    out.push(kind);
+    out.extend(key);
+    out.extend(file.digest);
+    out.extend((rows.len() as u32).to_le_bytes());
+    for (start, len, list, definition) in rows {
+        for v in [start, len, list] {
+            out.extend(v.to_le_bytes());
+        }
+        out.push(u8::from(*definition));
+    }
+    out
 }
 
 // ----------------------------------------------------------------- reading
@@ -589,7 +745,7 @@ pub enum OpenError {
 /// Why nothing could be said about one path. Others may still answer.
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
-    /// Its record is not what was written.
+    /// Its record, or a place list it refers to, is not what was written.
     #[error("a bad record in a prepared file")]
     Bad,
     #[error("reading a prepared file: {0}")]
@@ -597,13 +753,30 @@ pub enum RecordError {
 }
 
 /// What a prepared file has for a path.
-#[derive(Debug)]
-pub enum Stored {
+enum Stored {
     /// No index bound a file there.
     None,
     /// Its record was over [`MAX_RECORD_BYTES`]: there are no labels.
     TooLarge,
     Record(Record),
+}
+
+/// What a prepared file has for a path, with no check of who asks (tests).
+#[cfg(feature = "test-seams")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredForTest {
+    None,
+    TooLarge,
+    Record {
+        content_id: BlobKey,
+        /// BLAKE3 of the bytes that were bound.
+        digest: [u8; 32],
+        /// Bytes of the record.
+        bytes: usize,
+        /// Each labelled range, in order, and whether it is a definition:
+        /// once for each different label.
+        ranges: Vec<(Range<usize>, bool)>,
+    },
 }
 
 /// A read that did not give the bytes asked for.
@@ -720,7 +893,7 @@ impl fmt::Debug for PreparedFile {
 impl PreparedFile {
     /// Open the file at `path`, whose name-hash is to be `name`. Its header,
     /// size and whole directory are checked, and that they are what the name
-    /// says; its records are when they are read. A link is not followed.
+    /// says; its records and places are when they are read. A link is not followed.
     pub fn open(path: &Path, name: &[u8; 32]) -> Result<PreparedFile, OpenError> {
         let file = OpenOptions::new()
             .read(true)
@@ -740,16 +913,36 @@ impl PreparedFile {
         let mut head = [0; HEADER_LEN];
         file.read(&mut head, 0)?;
         let header = Header::decode(&head, file.len).map_err(OpenError::Invalid)?;
-        let (entries, paths) = check_directory(&file, &header)?;
-        if name_hash(&head, &entries, &paths) != *name {
+        let directory = check_directory(&file, &header)?;
+        if name_hash(&head, &directory) != *name {
             return Err(OpenError::Invalid("not what its name says"));
         }
         Ok(PreparedFile { file, header })
     }
 
+    /// What is stored for the file at `path`, with no check of who asks
+    /// (tests).
+    #[cfg(feature = "test-seams")]
+    pub fn stored_for_test(&self, path: &str) -> Result<StoredForTest, RecordError> {
+        Ok(match self.record(path)? {
+            Stored::None => StoredForTest::None,
+            Stored::TooLarge => StoredForTest::TooLarge,
+            Stored::Record(r) => StoredForTest::Record {
+                // The four bytes before the rows are their count.
+                digest: hash_at(&r.bytes, r.rows.start - 4 - 32),
+                bytes: r.bytes.len(),
+                ranges: r
+                    .rows_from(0)
+                    .map(|(at, len, _, role)| (at as usize..at as usize + len as usize, role == 1))
+                    .collect(),
+                content_id: r.content_id,
+            },
+        })
+    }
+
     /// What is stored for the file at `path`, with no check of who asks: see
     /// [`lookup_in`]. It holds that one record in memory.
-    pub fn record(&self, path: &str) -> Result<Stored, RecordError> {
+    fn record(&self, path: &str) -> Result<Stored, RecordError> {
         let (mut low, mut high) = (0, self.header.entries);
         let mut found = String::new();
         while low < high {
@@ -765,12 +958,50 @@ impl PreparedFile {
                     if record_hash(&bytes) != entry.hash {
                         return Err(RecordError::Bad);
                     }
-                    let record = Record::parse(bytes, path, &entry, self.header.entries);
+                    let record = Record::parse(bytes, path, &entry, self.header.lists);
                     return record.map(Stored::Record).ok_or(RecordError::Bad);
                 }
             }
         }
         Ok(Stored::None)
+    }
+
+    /// Place list `n`, with no check of who asks.
+    fn list(&self, n: u32) -> Result<PlaceList, RecordError> {
+        let header = &self.header;
+        if n >= header.lists {
+            return Err(RecordError::Bad);
+        }
+        let mut b = [0; LIST_LEN];
+        // Within the lists, whose end is within the file.
+        let at = header.lists_at + u64::from(n) * LIST_LEN as u64;
+        self.file.read(&mut b, at)?;
+        let entry = ListEntry::decode(&b).ok_or(RecordError::Bad)?;
+        // At most a thousand and one: `decode` has seen to it.
+        let mut bytes = vec![0; entry.count as usize * PLACE_LEN];
+        let at = (u64::from(entry.first).checked_mul(PLACE_LEN as u64))
+            .and_then(|from| from.checked_add(header.places_at))
+            .ok_or(RecordError::Bad)?;
+        let end = at.checked_add(bytes.len() as u64);
+        if end.is_none_or(|end| end > header.lists_at) {
+            return Err(RecordError::Bad);
+        }
+        self.file.read(&mut bytes, at)?;
+        if list_hash(&bytes) != entry.hash {
+            return Err(RecordError::Bad);
+        }
+        let places: Vec<At> = bytes
+            .chunks_exact(PLACE_LEN)
+            .map(|p| (u32_at(p, 0), u32_at(p, 4), u32_at(p, 8)))
+            .collect();
+        let sound = places.is_sorted_by(|a, b| a < b)
+            && places.iter().all(|(entry, start, len)| {
+                *entry < header.entries && start.checked_add(*len).is_some()
+            });
+        match sound {
+            true => Ok(PlaceList { number: n, places }),
+            false => Err(RecordError::Bad),
+        }
     }
 
     /// Entry `n` of the directory, and its path in `path`.
@@ -792,13 +1023,32 @@ impl PreparedFile {
     }
 }
 
-/// Check every entry and path, and that each part of the file is where the
-/// one before it ends. The hashes of the entries and of the paths.
-fn check_directory(
-    file: &Sized,
-    header: &Header,
-) -> Result<(blake3::Hash, blake3::Hash), OpenError> {
+/// Check every list, entry and path, and that each part of the file is where
+/// the one before it ends. The hashes of the three.
+fn check_directory(file: &Sized, header: &Header) -> Result<[blake3::Hash; 3], OpenError> {
     let bad = OpenError::Invalid;
+    let mut lists = Stream::new(file, header.lists_at, header.entries_at);
+    let mut place = 0u64;
+    let mut last = None;
+    for _ in 0..header.lists {
+        let b = lists.next(LIST_LEN)?.try_into().expect("a list");
+        let list = ListEntry::decode(b).ok_or(bad("place list"))?;
+        if u64::from(list.first) != place {
+            return Err(bad("place list offsets"));
+        }
+        place += u64::from(list.count);
+        // So no two are the same places.
+        let order = Some(list.order());
+        if order <= last {
+            return Err(bad("place list order"));
+        }
+        last = order;
+    }
+    // No overflow: 2^32 lists of a thousand and one places of 12 bytes.
+    if header.places_at.checked_add(place * PLACE_LEN as u64) != Some(header.lists_at) {
+        return Err(bad("places' length"));
+    }
+    let lists = lists.finish().ok_or(bad("directory length"))?;
     let mut entries = Stream::new(file, header.entries_at, header.paths_at);
     let mut paths = Stream::new(file, header.paths_at, header.file_len);
     let (mut path_at, mut record_at) = (0u64, HEADER_LEN as u64);
@@ -822,87 +1072,49 @@ fn check_directory(
         last.clear();
         last.extend_from_slice(path);
     }
-    if record_at != header.entries_at {
+    if record_at != header.places_at {
         return Err(bad("records' length"));
     }
     match (entries.finish(), paths.finish()) {
-        (Some(e), Some(p)) => Ok((e, p)),
+        (Some(e), Some(p)) => Ok([lists, e, p]),
         _ => Err(bad("directory length")),
     }
 }
 
-/// One file's record, checked. `Debug` shows counts.
-pub struct Record {
+/// One file's record, checked.
+struct Record {
     bytes: Vec<u8>,
     content_id: BlobKey,
-    digest: [u8; 32],
     rows: Range<usize>,
-    labels: Range<usize>,
-    places: Range<usize>,
-}
-
-impl fmt::Debug for Record {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Record")
-            .field("bytes", &self.bytes.len())
-            .field("rows", &(self.rows.len() / ROW_LEN))
-            .finish_non_exhaustive()
-    }
 }
 
 impl Record {
-    /// `bytes` as the record of `path`, whose directory entry is `entry` of
-    /// `entries`. None when it breaks any rule of the format.
-    fn parse(bytes: Vec<u8>, path: &str, entry: &Entry, entries: u32) -> Option<Record> {
+    /// `bytes` as the record of `path`, whose directory entry is `entry`, in
+    /// a file of `lists` place lists. None when it breaks any rule of the
+    /// format.
+    fn parse(bytes: Vec<u8>, path: &str, entry: &Entry, lists: u32) -> Option<Record> {
         let at = 4 + path.len();
         let fixed = bytes.get(..at + RECORD_FIXED - 4)?;
         if u32_at(fixed, 0) as usize != path.len() || &fixed[4..at] != path.as_bytes() {
             return None;
         }
         let content_id = decode_key(fixed[at], &hash_at(fixed, at + 1))?;
-        let count = |n: usize| u32_at(fixed, at + 65 + n * 4) as usize;
-        // Three counts of at most 2^32, times 13 at most: far from a u64's end.
-        let rows = fixed.len()..fixed.len().checked_add(count(0).checked_mul(ROW_LEN)?)?;
-        let labels = rows.end..rows.end.checked_add(count(1).checked_mul(LABEL_LEN)?)?;
-        let places = labels.end..labels.end.checked_add(count(2).checked_mul(PLACE_LEN)?)?;
-        if content_id != entry.content_id || places.end != bytes.len() {
+        let count = u32_at(fixed, at + 65) as usize;
+        let rows = fixed.len()..fixed.len().checked_add(count.checked_mul(ROW_LEN)?)?;
+        if content_id != entry.content_id || rows.end != bytes.len() {
             return None;
         }
         let record = Record {
-            digest: hash_at(&bytes, at + 33),
             content_id,
             rows,
-            labels,
-            places,
             bytes,
         };
-        record.is_sound(entries).then_some(record)
-    }
-
-    /// Whether the rows, labels and places are as they are written.
-    fn is_sound(&self, entries: u32) -> bool {
-        let labels = self.labels.len() / LABEL_LEN;
-        let places = self.places.len() / PLACE_LEN;
         let mut last = None;
-        let rows = self.rows_from(0).all(|(start, len, label, role)| {
-            let after = last.replace((start, len, label)) < Some((start, len, label));
-            after && role <= 1 && (label as usize) < labels && start.checked_add(len).is_some()
+        let sound = record.rows_from(0).all(|(start, len, list, role)| {
+            let after = last.replace((start, len, list)) < Some((start, len, list));
+            after && role <= 1 && list < lists && start.checked_add(len).is_some()
         });
-        let mut from = 0;
-        let ends = (0..labels).all(|l| {
-            let end = u32_at(&self.bytes[self.labels.clone()], l * LABEL_LEN) as usize;
-            let ok = (from..=from + MAX_PLACES).contains(&end) && end <= places;
-            from = end;
-            ok
-        });
-        // In order, so different, and only the first can be without places.
-        rows && ends
-            && from == places
-            && (1..labels as u32).all(|l| self.list(l - 1).lt(self.list(l)))
-            && (0..places).all(|p| {
-                let (entry, start, len) = self.place(p);
-                entry < entries && start.checked_add(len).is_some()
-            })
+        sound.then_some(record)
     }
 
     /// The rows from the `n`th on.
@@ -912,29 +1124,10 @@ impl Record {
             .map(|r| (u32_at(r, 0), u32_at(r, 4), u32_at(r, 8), r[12]))
     }
 
-    fn place(&self, n: usize) -> At {
-        let p = &self.bytes[self.places.clone()][n * PLACE_LEN..];
-        (u32_at(p, 0), u32_at(p, 4), u32_at(p, 8))
-    }
-
-    /// Which places are those of `label`.
-    fn places_of(&self, label: u32) -> Range<usize> {
-        let ends = &self.bytes[self.labels.clone()];
-        let end = |l: usize| u32_at(ends, l * LABEL_LEN) as usize;
-        let label = label as usize;
-        let from = label.checked_sub(1).map_or(0, end);
-        from..end(label)
-    }
-
-    /// The places of `label`.
-    fn list(&self, label: u32) -> impl Iterator<Item = At> {
-        self.places_of(label).map(|p| self.place(p))
-    }
-
-    /// The first two labels of exactly `range`. No more can change what it
-    /// comes to: labels are different, and the one of too many places is
-    /// the first of all.
-    fn labels_at(&self, range: &Range<usize>) -> Vec<u32> {
+    /// The first two lists of exactly `range`. No more can change what it
+    /// comes to: they are different, and those of too many places are the
+    /// first of all.
+    fn lists_at(&self, range: &Range<usize>) -> Vec<u32> {
         let of = |r: (u32, u32, u32, u8)| (r.0 as usize, r.0 as usize + r.1 as usize);
         let wanted = (range.start, range.end);
         let (mut low, mut high) = (0, self.rows.len() / ROW_LEN);
@@ -948,75 +1141,59 @@ impl Record {
         let here = self.rows_from(low).take_while(|r| of(*r) == wanted);
         here.map(|r| r.2).take(2).collect()
     }
+}
 
-    /// The content id of the file that was bound.
-    pub fn content_id(&self) -> &BlobKey {
-        &self.content_id
-    }
-
-    /// BLAKE3 of the bytes that were bound.
-    pub fn digest(&self) -> &[u8; 32] {
-        &self.digest
-    }
-
-    /// Bytes of the record.
-    pub fn byte_len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    /// Each labelled range, in order, and whether it is a definition: once
-    /// for each different label.
-    pub fn ranges(&self) -> impl Iterator<Item = (Range<usize>, bool)> {
-        self.rows_from(0)
-            .map(|(start, len, _, role)| (start as usize..start as usize + len as usize, role == 1))
-    }
+/// A place list, checked.
+pub(super) struct PlaceList {
+    number: u32,
+    places: Vec<At>,
 }
 
 // ------------------------------------------------------------------ lookup
 
 impl Source for PreparedFile {
     type Error = RecordError;
-    type List<'a> = (Rc<Record>, u32);
+    type List<'a> = PlaceList;
 
     fn is_of(&self, view: View<'_>) -> bool {
         self.header.binding == binding(view.repo, view.commit, &view.listing.identity)
     }
 
-    fn said(
-        &self,
-        path: &str,
-        range: &Range<usize>,
-    ) -> Result<Said<(Rc<Record>, u32)>, RecordError> {
+    fn said(&self, path: &str, range: &Range<usize>) -> Result<Said<PlaceList>, RecordError> {
         let record = match self.record(path)? {
-            Stored::Record(r) => Rc::new(r),
+            Stored::Record(r) => r,
             // The writer's count tells the operator of the second.
             Stored::None | Stored::TooLarge => return Ok(Said::default()),
         };
-        let labels = record.labels_at(range);
+        let lists = record.lists_at(range);
+        let bound = vec![record.content_id];
+        // Not held beside the lists.
+        drop(record.bytes);
+        let lists = lists.into_iter().map(|n| self.list(n));
         Ok(Said {
-            bound: vec![record.content_id.clone()],
-            lists: labels.into_iter().map(|l| (record.clone(), l)).collect(),
+            bound,
+            lists: lists.collect::<Result<_, _>>()?,
         })
     }
 
-    fn too_many(&self, (record, label): &(Rc<Record>, u32)) -> bool {
-        record.places_of(*label).is_empty()
+    fn too_many(&self, list: &PlaceList) -> bool {
+        list.places.len() > MAX_PLACES
     }
 
-    fn same(&self, a: &(Rc<Record>, u32), b: &(Rc<Record>, u32)) -> bool {
-        a.0.list(a.1).eq(b.0.list(b.1))
+    fn same(&self, a: &PlaceList, b: &PlaceList) -> bool {
+        // Opening the file has shown that all are different.
+        a.number == b.number
     }
 
     fn all(
         &self,
-        (record, label): &(Rc<Record>, u32),
+        list: &PlaceList,
         ok: &mut dyn FnMut(&str, &BlobKey, Range<usize>) -> bool,
     ) -> Result<bool, RecordError> {
         let mut path = String::new();
         // The entry whose path that is.
         let mut read: Option<(u32, Entry)> = None;
-        for p in record.places_of(*label) {
-            let (n, start, len) = record.place(p);
+        for &(n, start, len) in &list.places {
             let entry = match read.take() {
                 Some((of, e)) if of == n => e,
                 _ => self.entry(n, &mut path)?,
@@ -1036,9 +1213,8 @@ impl Source for PreparedFile {
 /// from the data that the file was written from, except that a file whose
 /// record was not stored has no labels.
 ///
-/// A label with too many places has none in the file, so their files are not
-/// looked for in the listing again: `view` has the very listing that they
-/// were bound in, or nothing is said at all.
+/// The places of a label, and those that say that it has too many, are looked
+/// for in `view`'s listing here as there, by the same function.
 pub fn lookup_in(
     file: &PreparedFile,
     view: View<'_>,
@@ -1050,6 +1226,9 @@ pub fn lookup_in(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use super::super::{Definition, IndexData, Occurrence};
     use super::*;
 
     #[test]
@@ -1090,5 +1269,172 @@ mod tests {
         assert_eq!(decode_key(0, &[0; 32]), None);
         assert_eq!(decode_key(3, &[0; 32]), None);
         assert_eq!(decode_key(1, &[1; 32]), None);
+    }
+
+    /// The name is of this kind of file and of no other.
+    #[test]
+    fn a_prepared_file_has_its_own_magic_and_extension() {
+        assert!(file_name(&[0; 32]).ends_with("00.lfprep"));
+        let dir = tempfile::tempdir().unwrap();
+        let written = shape(1, 1, 1).write_file(dir.path()).unwrap();
+        let bytes = fs::read(dir.path().join(file_name(&written.name))).unwrap();
+        assert_eq!(&bytes[..8], b"LNFSPRP1");
+    }
+
+    fn id(n: usize) -> BlobKey {
+        BlobKey::sha1(&format!("{n:040x}")).unwrap()
+    }
+
+    fn of_files(files: Vec<BoundFile>, definitions: Vec<Vec<Definition>>) -> Prepared {
+        let listed = files.iter().map(|f| (f.path.clone(), f.content_id.clone()));
+        let listing = super::super::Listing::new(listed).unwrap();
+        let data = IndexData {
+            files,
+            definitions,
+            dropped: BTreeMap::new(),
+            unkept: 0,
+        };
+        Prepared {
+            repo: "r".into(),
+            commit: "c".into(),
+            listing: *listing.identity(),
+            indexes: vec![("x.scip".into(), Arc::new(data))],
+            refused: Vec::new(),
+        }
+    }
+
+    fn file(path: String, n: usize, occurrences: Vec<Occurrence>) -> BoundFile {
+        BoundFile {
+            path,
+            content_id: id(n),
+            digest: [0; 32],
+            occurrences,
+        }
+    }
+
+    fn occurrence(start: usize, symbol: usize, definition: bool) -> Occurrence {
+        Occurrence {
+            start: start as u32,
+            len: 1,
+            symbol: symbol as u32,
+            definition,
+        }
+    }
+
+    /// `symbols` with `places` each of their own in one file, each used once
+    /// in every one of `documents`.
+    fn shape(symbols: usize, places: usize, documents: usize) -> Prepared {
+        let at = |s: usize, p: usize| (s * places + p) * 2;
+        let defined = (0..symbols).flat_map(|s| (0..places).map(move |p| (s, p)));
+        let defined = defined.map(|(s, p)| occurrence(at(s, p), s, true));
+        let mut files = vec![file("def".into(), 0, defined.collect())];
+        for d in 0..documents {
+            let used = (0..symbols).map(|s| occurrence(s * 2, s, false));
+            files.push(file(format!("use{d:04}"), d + 1, used.collect()));
+        }
+        let place = |start: usize| Definition {
+            file: 0,
+            start: start as u32,
+            len: 1,
+        };
+        let definitions = (0..symbols)
+            .map(|s| (0..places).map(|p| place(at(s, p))).collect())
+            .collect();
+        of_files(files, definitions)
+    }
+
+    #[test]
+    fn a_file_is_linear_in_symbols_places_and_rows() {
+        const SYMBOLS: usize = 40;
+        const PLACES: usize = 100;
+        const DOCUMENTS: usize = 128;
+        let p = shape(SYMBOLS, PLACES, DOCUMENTS);
+        let dir = tempfile::tempdir().unwrap();
+        let written = p.write_file(dir.path()).unwrap();
+        let rows = SYMBOLS * PLACES + SYMBOLS * DOCUMENTS;
+        let paths = "def".len() + DOCUMENTS * "use0000".len();
+        // A path is in its record and in the directory.
+        let want = HEADER_LEN
+            + (DOCUMENTS + 1) * (RECORD_FIXED + ENTRY_LEN)
+            + 2 * paths
+            + rows * ROW_LEN
+            + SYMBOLS * LIST_LEN
+            + SYMBOLS * PLACES * PLACE_LEN;
+        assert_eq!(written.bytes, want as u64);
+        let on_disk = fs::metadata(dir.path().join(file_name(&written.name))).unwrap();
+        assert_eq!(on_disk.len(), written.bytes);
+        // With its places in every record it was over this.
+        let repeated = SYMBOLS * PLACES * DOCUMENTS * PLACE_LEN;
+        println!("{want} bytes; the places alone were {repeated}");
+        assert!(want * 20 < repeated);
+
+        // The cap is on that very number, and is seen before the directory
+        // is touched: this one does not even exist.
+        let none = dir.path().join("none");
+        let capped = |dir: &Path, cap| p.write_capped(dir, cap);
+        assert!(matches!(
+            capped(&none, written.bytes - 1),
+            Err(WriteError::TooLarge)
+        ));
+        assert!(matches!(
+            capped(&none, written.bytes),
+            Err(WriteError::Io(_))
+        ));
+        let empty = tempfile::tempdir().unwrap();
+        assert!(capped(empty.path(), written.bytes - 1).is_err());
+        assert_eq!(fs::read_dir(empty.path()).unwrap().count(), 0);
+        assert_eq!(capped(empty.path(), written.bytes).unwrap(), written);
+    }
+
+    /// Symbols that share all of their places, used in many documents.
+    #[test]
+    fn a_symbols_places_are_looked_at_once_however_often_it_is_used() {
+        const SYMBOLS: usize = 500;
+        const PLACES: usize = 100;
+        const DOCUMENTS: usize = 700;
+        let mut files = vec![];
+        let all = |starts: usize, definition| {
+            (0..starts)
+                .flat_map(move |p| (0..SYMBOLS).map(move |s| occurrence(p * 2, s, definition)))
+        };
+        files.push(file("def".into(), 0, all(PLACES, true).collect()));
+        for d in 0..DOCUMENTS {
+            files.push(file(format!("use{d:04}"), d + 1, all(1, false).collect()));
+        }
+        let place = |p: usize| Definition {
+            file: 0,
+            start: p as u32 * 2,
+            len: 1,
+        };
+        let places: Vec<_> = (0..PLACES).map(place).collect();
+        let p = of_files(files, vec![places; SYMBOLS]);
+        let dir = tempfile::tempdir().unwrap();
+        let written = p.write_file(dir.path()).unwrap();
+        let occurrences = SYMBOLS * PLACES + SYMBOLS * DOCUMENTS;
+        let bound = SYMBOLS * PLACES + 2 * occurrences;
+        let each_time = SYMBOLS * PLACES * (DOCUMENTS + 1);
+        println!("{} steps of {bound}; were {each_time}", written.steps);
+        assert!(written.steps > 0 && written.steps <= bound as u64);
+        // One list, however many symbols have it.
+        let path = dir.path().join(file_name(&written.name));
+        let file = PreparedFile::open(&path, &written.name).unwrap();
+        assert_eq!(file.header.lists, 1);
+    }
+
+    /// A symbol that only a file without a stored record has.
+    #[test]
+    fn a_list_that_no_stored_record_refers_to_is_not_in_the_file() {
+        let rows = MAX_RECORD_BYTES / ROW_LEN;
+        let used = (0..rows).map(|i| occurrence(i * 2, 0, i == 0)).collect();
+        let place = Definition {
+            file: 0,
+            start: 0,
+            len: 1,
+        };
+        let p = of_files(vec![file("big".into(), 0, used)], vec![vec![place]]);
+        let dir = tempfile::tempdir().unwrap();
+        let written = p.write_file(dir.path()).unwrap();
+        assert_eq!(written.not_stored, 1);
+        assert_eq!(written.bytes as usize, HEADER_LEN + ENTRY_LEN + 3);
     }
 }

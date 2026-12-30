@@ -1171,6 +1171,12 @@ impl<L> Default for Said<L> {
     }
 }
 
+/// What of a symbol's definitions is looked at: all of them, or as many of the
+/// first as show that there are more than [`MAX_PLACES`].
+fn told(definitions: &[Definition]) -> &[Definition] {
+    &definitions[..definitions.len().min(MAX_PLACES + 1)]
+}
+
 /// Where [`decide`] has its data from: memory or a prepared file. A source
 /// only says what is there. What that comes to is not for it to judge.
 trait Source {
@@ -1217,11 +1223,11 @@ fn decide<S: Source>(
     if !said.bound.iter().all(|id| still(path, id)) {
         return Ok(Label::None);
     }
-    // Too many of one is too many, whatever else is there: but only of files
-    // that are listed.
+    // Too many of one is too many, whatever else is there: but only when the
+    // places that show it are of files that are listed.
     let mut too_many = false;
     for list in said.lists.iter().filter(|l| source.too_many(l)) {
-        // There may be millions in one file: it is looked for once.
+        // They may all be in one file: it is looked for once.
         let mut seen: Option<String> = None;
         let mut listed = |path: &str, id: &BlobKey, _| {
             seen.as_deref() == Some(path)
@@ -1282,7 +1288,7 @@ impl Source for Prepared {
             let here = file.occurrences[first..].iter();
             said.lists.extend(
                 here.take_while(|o| of(o) == wanted)
-                    .map(|o| (&**data, &data.definitions[o.symbol as usize][..])),
+                    .map(|o| (&**data, told(&data.definitions[o.symbol as usize]))),
             );
         }
         Ok(said)
@@ -1318,7 +1324,20 @@ impl Source for Prepared {
 
 #[cfg(test)]
 mod tests {
+    use super::prepared::{PreparedFile, lookup_in};
     use super::*;
+
+    /// What `prepared` says of the first byte of `use`: in memory, and the
+    /// same from its prepared file.
+    fn label(prepared: &Prepared, view: View<'_>) -> Label {
+        let dir = tempfile::tempdir().unwrap();
+        let written = prepared.write_file(dir.path()).unwrap();
+        let path = dir.path().join(prepared::file_name(&written.name));
+        let file = PreparedFile::open(&path, &written.name).unwrap();
+        let on_disk = lookup_in(&file, view, "use", 0..1).unwrap();
+        assert_eq!(on_disk, lookup(prepared, view, "use", 0..1));
+        on_disk
+    }
 
     #[test]
     fn a_symbols_own_name_is_its_last_descriptors() {
@@ -1386,7 +1405,7 @@ mod tests {
                 refused: Vec::new(),
             };
             let view = View::new("r", "c", &listing);
-            lookup(&prepared, view, "use", 0..1)
+            label(&prepared, view)
         };
         let def = Place {
             path: "def".into(),
@@ -1441,7 +1460,7 @@ mod tests {
                 indexes: vec![("x.scip".into(), data.clone())],
                 refused: Vec::new(),
             };
-            lookup(&prepared, View::new("r", "c", &listing), "use", 0..1)
+            label(&prepared, View::new("r", "c", &listing))
         };
         let all = [("def", "1"), ("last", "2"), ("use", "3")];
         assert_eq!(found(&all), Label::TooMany);
