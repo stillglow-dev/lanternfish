@@ -739,6 +739,9 @@ pub struct Published {
     pub events: Vec<OperatorOnly>,
     /// Whether another publish could do better.
     pub repair: Option<Repair>,
+    /// What the request gave up and had swept is gone from the staging
+    /// directory. Else the next publish tries again.
+    pub(super) is_cleared: bool,
 }
 
 impl fmt::Debug for Published {
@@ -1313,9 +1316,11 @@ impl<'a> Run<'a> {
     /// with, and no other.
     pub(crate) fn finish(mut self) -> Published {
         self.seek_waiting();
+        let mut is_cleared = false;
         if let Some(publisher) = self.publisher {
-            if let Err(e) = self.remove_done(publisher) {
-                self.events.push(told(LogKind::Staging, format!("{e:#}")));
+            match self.remove_done(publisher) {
+                Ok(all) => is_cleared = all,
+                Err(e) => self.events.push(told(LogKind::Staging, format!("{e:#}"))),
             }
             // Links were made and removed since, here and by the collection of
             // garbage.
@@ -1334,6 +1339,7 @@ impl<'a> Run<'a> {
             repair: self.repair.then_some(Repair {
                 stage_again: self.stage_again,
             }),
+            is_cleared,
         }
     }
 
@@ -1362,7 +1368,8 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn remove_done(&mut self, publisher: &Publisher) -> anyhow::Result<()> {
+    /// Whether nothing is left to be removed.
+    fn remove_done(&mut self, publisher: &Publisher) -> anyhow::Result<bool> {
         let mut pending = lock(&publisher.pending);
         if self.sweep {
             // Not held for longer: whoever stages needs it.
@@ -1380,7 +1387,7 @@ impl<'a> Run<'a> {
         // What is asked for and could not be published is still wanted.
         pending.retain(|name, _| !self.asked.contains(name) || self.named.contains(name));
         if pending.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let staging = self.dir.join(STAGING_DIR);
         let done = pending.iter();
@@ -1388,7 +1395,7 @@ impl<'a> Run<'a> {
         if remove_staged(self.dir, done.collect(), self.wait)?.is_some() {
             pending.clear();
         }
-        Ok(())
+        Ok(pending.is_empty())
     }
 }
 

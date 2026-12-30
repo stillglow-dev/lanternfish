@@ -1094,7 +1094,7 @@ fn leave_two(fx: &Fx) {
 }
 
 #[test]
-fn the_first_pass_over_the_whole_store_sweeps_leftovers() {
+fn leftovers_are_swept_until_a_publish_has_done_it() {
     let fx = Fx::new();
     leave_two(&fx);
     let publisher = start(&fx.dir);
@@ -1102,9 +1102,51 @@ fn the_first_pass_over_the_whole_store_sweeps_leftovers() {
     let mut preparer = fx.preparer(&publisher);
     // Its request was for the sweep, and is not published.
     drop(quiet(preparer.pass(&of, &mut fx.files())));
-    whole(fx.publish(quiet(preparer.pass(&of, &mut fx.files()))));
     assert_eq!(staged(&fx), 2);
+    whole(fx.publish(quiet(preparer.pass(&of, &mut fx.files()))));
+    assert_eq!(staged(&fx), 0);
+}
+
+/// One was staged and is of another index by now. The request that gives it up
+/// is not published, and what an older one came to says nothing of it. Nor does
+/// a publish that found the staging directory in use.
+#[test]
+fn an_unwanted_file_is_given_up_until_it_is_gone() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let of = fx.eligible(&[(0, 0), (1, 0)]);
     let mut preparer = fx.preparer(&publisher);
+    fx.file((1, 0), "tool");
+    let pass = preparer.pass(&of, &mut fx.files());
+    let (oldest, first) = (pass.id, quiet(pass));
+    // Of other content, so that its file has another name.
+    let other = index_by("tool", &[doc("a.go", UTF8, &[occ(&[0, 5, 9], SYM, DEF)])]);
+    file_indexes(&fx.store, A, fx.commit((0, 0)), &[("x.scip", "", &other)]);
+    drop(quiet(preparer.pass(&of, &mut fx.files())));
+    fx.file((0, 0), "tool");
+    // The store goes while that is prepared.
+    let marker = fx.store.root().join(".lanternfish-store");
+    let mut files = fx.files();
+    files.during = Some(Box::new(|| fs::remove_file(&marker).unwrap()));
+    let (events, request) = told(preparer.pass(&of, &mut files));
+    one(&events, LogKind::StoreUnavailable, "store_unavailable");
+    drop(request);
+    fs::write(&marker, b"").unwrap();
+    assert_eq!(staged(&fx), 3);
+    let published = fx.publish(first);
+    preparer.after_publish(oldest, &published);
+    whole(published);
+    assert_eq!(staged(&fx), 2);
+
+    let pass = preparer.pass(&of, &mut fx.files());
+    let (id, request) = (pass.id, quiet(pass));
+    let staging = fs::File::open(fx.dir.join(STAGING_DIR)).unwrap();
+    staging.try_lock().unwrap();
+    let published = fx.publish(request);
+    preparer.after_publish(id, &published);
+    staging.unlock().unwrap();
+    whole(published);
+    assert_eq!((staged(&fx), fx.labels()), (2, vec![(0, 0), (1, 0)]));
     whole(fx.publish(quiet(preparer.pass(&of, &mut fx.files()))));
     assert_eq!(staged(&fx), 0);
 }

@@ -73,8 +73,11 @@
 //!   when it was read and is none that this build can use: then nothing is
 //!   served, and the pass begins with nothing.
 //!
-//! The first pass that gets through the whole store, neither stopped nor ended
-//! early, has leftovers swept ([`Request::sweep_leftovers`]). No other does.
+//! A pass that gets through the whole store, neither stopped nor ended early,
+//! has leftovers swept ([`Request::sweep_leftovers`]), until the publish of a
+//! request that says so is told of. No other does. A file that this process
+//! staged and that is not wanted any more is given up in each request, until a
+//! publish has removed it.
 //!
 //! # What the caller must do
 //!
@@ -475,6 +478,7 @@ struct Sent {
     id: RequestId,
     /// Its commits, in its order.
     asked: Vec<Key>,
+    sweeps: bool,
 }
 
 /// Of so many requests, the last ones. A publish can overlap a pass, and most
@@ -518,9 +522,10 @@ pub struct StorePreparer<'p> {
     /// for again when the serving table does not have them, after a publish that
     /// failed or had to do without a table.
     held: HashMap<Key, Expected>,
-    /// The files that were staged and are not wanted any more, until a publish
-    /// has seen to them.
-    unwanted: Vec<Expected>,
+    /// The files that were staged and are not wanted any more, each with the
+    /// first request that gave it up. Every request does until the publish of
+    /// one has removed them.
+    unwanted: Vec<(RequestId, Expected)>,
     /// The last requests, in order.
     sent: VecDeque<Sent>,
     /// The commits to be prepared again whatever is recorded, in order.
@@ -528,7 +533,7 @@ pub struct StorePreparer<'p> {
     /// The commits whose file did not fit above the floor, each with the
     /// manifest's hash and the file's size. Only of the last pass's.
     too_big: HashMap<Key, ([u8; 32], u64)>,
-    /// A request was told to sweep.
+    /// A request that sweeps was published.
     swept: bool,
     /// The number of this pass.
     number: u64,
@@ -667,7 +672,11 @@ impl<'p> StorePreparer<'p> {
         let Some(sent) = self.sent.remove(at) else {
             return;
         };
-        self.unwanted.clear();
+        self.swept |= sent.sweeps;
+        if published.is_cleared {
+            // One that was given up since may have been staged since.
+            self.unwanted.retain(|(first, _)| first.0 > id.0);
+        }
         let Some(repair) = &published.repair else {
             return;
         };
@@ -715,7 +724,11 @@ impl<'p> StorePreparer<'p> {
                 absent.passes > 0
             });
         }
-        let (request, asked) = self.ask(&commits, done.is_ok(), &mut run);
+        let sweeps = done.is_ok() && run.stop.is_none() && run.left.is_empty() && !self.swept;
+        let (mut request, asked) = self.ask(&commits, id, &mut run);
+        if sweeps {
+            request = request.sweep_leftovers();
+        }
         // A store that has nothing yet, and nothing is served: in order.
         if let Err(down) = done
             && (!down.is_empty || !asked.is_empty())
@@ -723,7 +736,7 @@ impl<'p> StorePreparer<'p> {
             let why = format!("store_unavailable: {}", down.why);
             run.events.push(told(LogKind::StoreUnavailable, why));
         }
-        self.sent.push_back(Sent { id, asked });
+        self.sent.push_back(Sent { id, asked, sweeps });
         if self.sent.len() > MOST_SENT {
             self.sent.pop_front();
         }
@@ -1180,12 +1193,11 @@ impl<'p> StorePreparer<'p> {
     }
 
     /// The request for what the pass has established. The rows of what it has
-    /// not are carried over. `is_whole`: it got through the whole store. The
-    /// second is its commits, in its order.
+    /// not are carried over. The second is its commits, in its order.
     fn ask(
         &mut self,
         commits: &[(Key, &Eligible)],
-        is_whole: bool,
+        id: RequestId,
         run: &mut Run<'p>,
     ) -> (Request<'p>, Vec<Key>) {
         let mut request = self.publisher.request();
@@ -1222,7 +1234,7 @@ impl<'p> StorePreparer<'p> {
                         // The table says it again if this is not published.
                         old.push(expected);
                     } else if wanted.as_ref() != Some(&expected) {
-                        self.unwanted.push(expected);
+                        self.unwanted.push((id, expected));
                     }
                 }
                 if let Some(expected) = wanted {
@@ -1255,7 +1267,7 @@ impl<'p> StorePreparer<'p> {
                 if rest.is_none() && is_usable(&expected) {
                     rest = Some(expected);
                 } else if rest.as_ref() != Some(&expected) {
-                    self.unwanted.push(expected);
+                    self.unwanted.push((id, expected));
                 }
             }
             if let Some(rest) = rest.as_ref().filter(|rest| kept.as_ref() != Some(rest)) {
@@ -1266,18 +1278,15 @@ impl<'p> StorePreparer<'p> {
             }
         }
         // Those of commits that are not served any more.
-        self.unwanted.extend(before.into_values());
+        let not_served = before.into_values();
+        self.unwanted.extend(not_served.map(|e| (id, e)));
         let is_resting = |e: &Expected| e.file_names().any(|name| resting.contains(&name));
-        self.unwanted.retain(|e| !is_resting(e));
+        self.unwanted.retain(|(_, e)| !is_resting(e));
         for expected in old.iter().filter(|e| !is_resting(e)) {
             request = request.give_up(expected);
         }
-        for expected in &self.unwanted {
+        for (_, expected) in &self.unwanted {
             request = request.give_up(expected);
-        }
-        if is_whole && run.stop.is_none() && run.left.is_empty() && !self.swept {
-            self.swept = true;
-            request = request.sweep_leftovers();
         }
         (request, asked)
     }
