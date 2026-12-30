@@ -1148,7 +1148,8 @@ fn what_a_publish_lost_is_prepared_again_first() {
     let known: Vec<_> = known.map(|e| e.unwrap().file_name()).collect();
     drop(first);
     fx.file((1, 1), "tool");
-    let request = quiet(preparer.pass(&fx.eligible(&all), &mut fx.files()));
+    let pass = preparer.pass(&fx.eligible(&all), &mut fx.files());
+    let (id, request) = (pass.id, quiet(pass));
     // The file of the last commit is gone before it is published.
     for e in fs::read_dir(fx.dir.join(STAGING_DIR)).unwrap() {
         let e = e.unwrap();
@@ -1159,7 +1160,7 @@ fn what_a_publish_lost_is_prepared_again_first() {
     let published = fx.publish(request);
     assert!(published.repair.is_some());
     assert_eq!(fx.labels(), [(0, 0)]);
-    preparer.after_publish(&published);
+    preparer.after_publish(id, &published);
     fx.file((0, 1), "tool");
     fx.file((1, 0), "tool");
     let mut files = fx.files();
@@ -1167,6 +1168,30 @@ fn what_a_publish_lost_is_prepared_again_first() {
     assert_eq!(files.prepared, [(1, 1), (0, 1), (1, 0)]);
     whole(fx.publish(quiet(pass)));
     assert_eq!(fx.labels(), all);
+}
+
+/// The second pass is over before the first request is published.
+#[test]
+fn a_result_of_an_older_request_is_matched_to_its_own_commits() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let all = fx.eligible(&[(0, 0), (0, 1), (1, 0)]);
+    let mut preparer = fx.preparer(&publisher);
+    fx.file((1, 0), "tool");
+    let pass = preparer.pass(&all, &mut fx.files());
+    let (id, first) = (pass.id, quiet(pass));
+    fs::remove_dir_all(fx.dir.join(STAGING_DIR)).unwrap();
+    fx.file((0, 0), "tool");
+    fx.file((0, 1), "tool");
+    drop(quiet(preparer.pass(&all, &mut fx.files())));
+    let published = fx.publish(first);
+    assert_eq!(published.repair.as_ref().unwrap().stage_again(), [0]);
+    preparer.after_publish(id, &published);
+    let mut files = fx.files();
+    let pass = preparer.pass(&all, &mut files);
+    assert_eq!(files.prepared, [(1, 0)]);
+    whole(fx.publish(quiet(pass)));
+    assert_eq!(fx.labels(), [(0, 0), (0, 1), (1, 0)]);
 }
 
 /// Every row is lost, and no file: nothing is prepared again.
@@ -1179,13 +1204,14 @@ fn what_lost_its_table_only_is_asked_for_again() {
     fx.served(&publisher, &both[..1]);
     fx.file((1, 0), "tool");
     let mut preparer = fx.preparer(&publisher);
-    let request = quiet(preparer.pass(&fx.eligible(&both), &mut fx.files()));
+    let pass = preparer.pass(&fx.eligible(&both), &mut fx.files());
+    let (id, request) = (pass.id, quiet(pass));
     NO_LINKS.set(true);
     let published = fx.publish(request);
     NO_LINKS.set(false);
     assert!(published.repair.is_some());
     assert_eq!(fx.labels(), []);
-    preparer.after_publish(&published);
+    preparer.after_publish(id, &published);
     let before = indexes_read_for_test();
     whole(fx.publish(quiet(preparer.pass(&fx.eligible(&both), &mut fx.files()))));
     assert_eq!(indexes_read_for_test(), before);

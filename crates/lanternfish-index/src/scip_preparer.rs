@@ -85,7 +85,8 @@
 //!   lock from the first commit that it prepares to the last, so a second process
 //!   waits and then stages nothing; but between passes nothing keeps it out.
 //! - Publish a pass's request, or drop it, and hand what a publish came to back
-//!   ([`StorePreparer::after_publish`]) before the next pass.
+//!   with the request's id ([`StorePreparer::after_publish`]). A pass can begin
+//!   before that.
 //!
 //! No writer lock and no publish lock is taken: a publish can run during a pass.
 //! It leaves the staged files that it is done with to the next publish then.
@@ -459,6 +460,27 @@ fn free_bytes(dir: &Path) -> Option<u64> {
 
 // ---------------------------------------------------------------- the pass
 
+/// The number of a request, of one [`StorePreparer`]. `Debug` does not show it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RequestId(u64);
+
+impl fmt::Debug for RequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RequestId(..)")
+    }
+}
+
+/// What is remembered of a request until its publish is told of.
+struct Sent {
+    id: RequestId,
+    /// Its commits, in its order.
+    asked: Vec<Key>,
+}
+
+/// Of so many requests, the last ones. A publish can overlap a pass, and most
+/// that are older were dropped.
+const MOST_SENT: usize = 4;
+
 /// What a pass gives. `Debug` shows nothing of it.
 #[must_use = "the request is to be published and the operator is to be told"]
 pub struct Pass<'p> {
@@ -466,6 +488,9 @@ pub struct Pass<'p> {
     /// served: nothing is to be published for this pass, and a publish without
     /// a request is no way out, as it has no rows at all.
     pub request: Option<Request<'p>>,
+    /// Which request it is: to be handed back with what its publish came to
+    /// ([`StorePreparer::after_publish`]).
+    pub id: RequestId,
     /// For the operator's log.
     pub events: Vec<OperatorOnly>,
 }
@@ -496,8 +521,8 @@ pub struct StorePreparer<'p> {
     /// The files that were staged and are not wanted any more, until a publish
     /// has seen to them.
     unwanted: Vec<Expected>,
-    /// The commits of the last request, in its order.
-    asked: Vec<Key>,
+    /// The last requests, in order.
+    sent: VecDeque<Sent>,
     /// The commits to be prepared again whatever is recorded, in order.
     again: Vec<Key>,
     /// The commits whose file did not fit above the floor, each with the
@@ -581,7 +606,7 @@ impl<'p> StorePreparer<'p> {
             bound: HashSet::new(),
             held: HashMap::new(),
             unwanted: Vec::new(),
-            asked: Vec::new(),
+            sent: VecDeque::new(),
             again: Vec::new(),
             too_big: HashMap::new(),
             swept: false,
@@ -628,17 +653,26 @@ impl<'p> StorePreparer<'p> {
         self.binder = Preparer::with_limits(limits);
     }
 
-    /// Take what a publish of the last pass's request came to: the commits that
-    /// it names to be staged again are prepared again, first, in the next pass.
+    /// Take what the publish of the request `id` came to: the commits that it
+    /// names to be staged again are prepared again, first, in the next pass.
     /// Those that lost their row and are not named are asked for again by
-    /// themselves. Not to be called for a publish that failed.
-    pub fn after_publish(&mut self, published: &Published) {
+    /// themselves. It is of the commits of that request, also when another pass
+    /// has made one since. Once for each publish, and not for one that failed.
+    pub fn after_publish(&mut self, id: RequestId, published: &Published) {
+        // One that is not known any more says nothing: a file that is gone is
+        // found to be so by the next publish too.
+        let Some(at) = self.sent.iter().position(|sent| sent.id == id) else {
+            return;
+        };
+        let Some(sent) = self.sent.remove(at) else {
+            return;
+        };
         self.unwanted.clear();
         let Some(repair) = &published.repair else {
             return;
         };
         for n in repair.stage_again() {
-            if let Some(key) = self.asked.get(*n)
+            if let Some(key) = sent.asked.get(*n)
                 && !self.again.contains(key)
             {
                 self.again.push(key.clone());
@@ -654,16 +688,18 @@ impl<'p> StorePreparer<'p> {
         let mut commits: Vec<(Key, &Eligible)> = eligible.iter().map(|e| (e.key(), e)).collect();
         commits.retain(|(key, _)| keys.insert(key.clone()));
         self.forget(&commits);
+        self.number += 1;
+        let id = RequestId(self.number);
         let mut run = Run::default();
         if let Err(why) = self.record(&commits, &mut run) {
             let event = told(LogKind::TableUnreadable, format!("table_unreadable: {why}"));
             return Pass {
                 request: None,
+                id,
                 events: vec![event],
             };
         }
 
-        self.number += 1;
         let done = self.prepare(&commits, served, &mut run);
         let done = done.and_then(|()| self.look_again(&commits, &mut run));
         // Whoever publishes needs it from here on.
@@ -679,16 +715,21 @@ impl<'p> StorePreparer<'p> {
                 absent.passes > 0
             });
         }
-        let request = self.ask(&commits, done.is_ok(), &mut run);
+        let (request, asked) = self.ask(&commits, done.is_ok(), &mut run);
         // A store that has nothing yet, and nothing is served: in order.
         if let Err(down) = done
-            && (!down.is_empty || !self.asked.is_empty())
+            && (!down.is_empty || !asked.is_empty())
         {
             let why = format!("store_unavailable: {}", down.why);
             run.events.push(told(LogKind::StoreUnavailable, why));
         }
+        self.sent.push_back(Sent { id, asked });
+        if self.sent.len() > MOST_SENT {
+            self.sent.pop_front();
+        }
         Pass {
             request: Some(request),
+            id,
             events: run.events,
         }
     }
@@ -1139,15 +1180,16 @@ impl<'p> StorePreparer<'p> {
     }
 
     /// The request for what the pass has established. The rows of what it has
-    /// not are carried over. `is_whole`: it got through the whole store.
+    /// not are carried over. `is_whole`: it got through the whole store. The
+    /// second is its commits, in its order.
     fn ask(
         &mut self,
         commits: &[(Key, &Eligible)],
         is_whole: bool,
         run: &mut Run<'p>,
-    ) -> Request<'p> {
+    ) -> (Request<'p>, Vec<Key>) {
         let mut request = self.publisher.request();
-        self.asked.clear();
+        let mut asked = Vec::new();
         let mut before = std::mem::take(&mut self.held);
         // What the table has and is not to have, and the names of the files that
         // are held for a later request.
@@ -1189,7 +1231,7 @@ impl<'p> StorePreparer<'p> {
                         Some(staged) => request.staged(staged, now),
                         None => request.again(&expected, now),
                     };
-                    self.asked.push(key.clone());
+                    asked.push(key.clone());
                     self.held.insert(key.clone(), expected);
                 }
                 continue;
@@ -1203,7 +1245,7 @@ impl<'p> StorePreparer<'p> {
             match recorded {
                 Some(expected) if is_usable(&expected) => {
                     request = request.keep(&expected);
-                    self.asked.push(key.clone());
+                    asked.push(key.clone());
                     kept = Some(expected);
                 }
                 expected => old.extend(expected),
@@ -1237,7 +1279,7 @@ impl<'p> StorePreparer<'p> {
             self.swept = true;
             request = request.sweep_leftovers();
         }
-        request
+        (request, asked)
     }
 }
 
