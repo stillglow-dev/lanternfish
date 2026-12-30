@@ -29,7 +29,7 @@ use lanternfish_core::git::child::LimitKind;
 use lanternfish_core::manifest::{MANIFEST_FORMAT_VERSION, Manifest, RefEntry, RepoEntry};
 use lanternfish_index::limits::{BuildOpts, IndexLimits, overlay_full};
 use lanternfish_index::nav::{NAV_FILE, NAV_TMP_FILE, NavBuild, NavView};
-use lanternfish_index::scip::table::is_segment_file;
+use lanternfish_index::scip::table::{TABLE_FILE, is_segment_file};
 use lanternfish_index::snapshot::{self, SnapshotRecord};
 use lanternfish_index::{SpikeEngine, manifest_fingerprint, update};
 use lanternfish_nav::{NavInfraError, NavLimits, ParseBackend, WorkerCommand, WorkerConfig};
@@ -810,6 +810,30 @@ pub(crate) fn build_room(dir: &Path, rec: &SnapshotRecord, headroom: f64) -> u64
         0 => u64::MAX,
         base => (base as f64 * headroom) as u64,
     }
+}
+
+/// What must be free below the disk floor, besides the bytes of the overlay that
+/// serves, before another one is written that only takes precise data away
+/// **[T]**. The new one is made beside the old and is about as large; this is
+/// for what it has more, its manifest copy and the file system's own needs.
+pub const SCIP_OVERLAY_MARGIN: u64 = 64 << 20;
+
+/// The room that an update to what is served needs: the bytes of the served
+/// overlay, if there is one, and [`SCIP_OVERLAY_MARGIN`]. A prepared file is a
+/// link and takes none.
+fn overlay_room(dir: &Path, rec: &SnapshotRecord) -> Result<u64> {
+    let mut bytes = SCIP_OVERLAY_MARGIN;
+    if let Some(overlay) = &rec.overlay {
+        for e in std::fs::read_dir(dir.join(&overlay.dir))? {
+            let e = e?;
+            let name = e.file_name();
+            let is_link = name != TABLE_FILE && name.to_str().is_some_and(is_segment_file);
+            if !is_link {
+                bytes = bytes.saturating_add(e.metadata()?.len());
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 /// Free bytes on the filesystem holding `p` (`statvfs`).
@@ -1693,8 +1717,7 @@ impl Indexer {
             let waiting = scip.filter(|scip| scip.waiting().is_some());
             let made = waiting.and_then(|scip| {
                 let free = (self.free)(&dir);
-                let has_room = free.is_some_and(|f| f >= self.cfg.disk_floor_bytes);
-                self.publish_scip(&m, &run_rules, scip, has_room)
+                self.publish_scip(&m, &run_rules, scip, free)
             });
             if let Some(generation) = made {
                 return Ok(RunOutcome::Published {
@@ -1718,7 +1741,7 @@ impl Indexer {
                 let rules = cur.as_ref().context("there is no generation");
                 let rules = rules.and_then(|rec| self.base_rules(&dir, rec).cloned());
                 match served.and_then(|served| Ok((served, rules?))) {
-                    Ok((served, rules)) => drop(self.publish_scip(&served, &rules, scip, false)),
+                    Ok((served, rules)) => drop(self.publish_scip(&served, &rules, scip, free)),
                     Err(e) => crate::scip::not_published(&e),
                 }
             }
@@ -2018,29 +2041,55 @@ impl Indexer {
     /// what is wrong with the index the next run that has something to do finds
     /// too. Its time and its overlay say nothing about the next compaction.
     ///
-    /// Below the disk floor (`has_room` is false) it is published without the rows
+    /// While less than the disk floor is `free` it is published without the rows
     /// that it would add. What it removes makes room, and a row that is withdrawn
     /// does not wait for that. One that would only add, or of which that is not
     /// known, is refused: it waits still, and [`Hand::run_ended`] hands it back.
+    /// So is one whose overlay may not fit ([`overlay_room`]): it would fill the
+    /// volume and fail.
     fn publish_scip(
         &mut self,
         m: &Manifest,
         rules: &lanternfish_core::SkipRules,
         scip: &Hand<'_>,
-        has_room: bool,
+        free: Option<u64>,
     ) -> Option<u64> {
         let dir = self.cfg.index_dir.clone();
         let nav = self.cfg.nav.clone().filter(|_| !self.nav_pending);
-        let made = if has_room || scip.only_takes_away() {
-            self.phase("update");
-            self.update(&dir, m, rules, nav.as_ref(), Some(scip))
-        } else {
-            Err(anyhow::anyhow!("the disk floor"))
+        let has_room = free.is_some_and(|f| f >= self.cfg.disk_floor_bytes);
+        let fits = match has_room {
+            true => Ok(()),
+            false => self.fits_below_the_floor(scip, free),
+        };
+        let made = match fits {
+            Ok(()) => {
+                self.phase("update");
+                self.update(&dir, m, rules, nav.as_ref(), Some(scip))
+            }
+            Err(e) => {
+                scip.refused_below_the_floor();
+                Err(e)
+            }
         };
         let made = made.and_then(|()| snapshot::read_record(&dir)?.context("CURRENT is missing"));
         made.map(|rec| rec.generation)
             .map_err(|e| crate::scip::not_published(&e))
             .ok()
+    }
+
+    /// Whether the request that waits is to be published below the disk floor; an
+    /// error is why not.
+    fn fits_below_the_floor(&self, scip: &Hand<'_>, free: Option<u64>) -> Result<()> {
+        ensure!(scip.only_takes_away(), "the disk floor");
+        let dir = &self.cfg.index_dir;
+        let rec = snapshot::read_record(dir)?.context("there is no generation")?;
+        let needed = overlay_room(dir, &rec).context("the size of the served overlay")?;
+        let free = free.context("the disk floor: how much is free is not known")?;
+        ensure!(
+            free >= needed,
+            "the disk floor: no room for another overlay ({free} bytes free, {needed} needed)"
+        );
+        Ok(())
     }
 
     /// The re-enable at a slot (nav design §18.6): `None` when the

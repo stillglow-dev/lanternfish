@@ -316,7 +316,7 @@ pub fn next_generation(dir: &Path, current: Option<&SnapshotRecord>) -> Result<u
 }
 
 /// `manifests/m-<gen>.json`.
-fn manifest_copy_rel(generation: u64) -> String {
+pub(crate) fn manifest_copy_rel(generation: u64) -> String {
     format!("{MANIFESTS_DIR}/m-{generation:08}.json")
 }
 

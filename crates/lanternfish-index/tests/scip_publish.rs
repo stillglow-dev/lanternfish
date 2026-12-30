@@ -1847,3 +1847,44 @@ fn a_request_says_what_it_would_change() {
     assert_eq!(ask(&off, &all).wants(), Wants::Nothing);
     assert_eq!(ask(&off, &all[1..]).wants(), Wants::Removal);
 }
+
+/// Its last step before `CURRENT` cannot be done. Nothing names the overlay that
+/// it wrote, which is gone at once: on a full volume there may be no next writer
+/// to remove it.
+#[test]
+fn a_failed_update_leaves_no_overlay() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let staged = fx.staged(&publisher, &[0]);
+    whole(fx.index(1, &publisher, &staged));
+    whole(fx.update(2, &publisher, &staged));
+    let segments = || {
+        let found = fs::read_dir(fx.dir.join("segments")).unwrap();
+        sorted(found.map(|e| e.unwrap().file_name()).collect())
+    };
+    let before = segments();
+    assert_eq!(before.len(), 1);
+    let (copies, moved) = (fx.dir.join("manifests"), fx.dir.join("moved"));
+    let (from, to, nowhere) = (copies.clone(), moved.clone(), fx.dir.join("nowhere"));
+    at_begin_for_test(move || {
+        fs::rename(&from, &to).unwrap();
+        // Nothing is there, and no directory can be made there.
+        std::os::unix::fs::symlink(&nowhere, &from).unwrap();
+    });
+    let (m, opts) = (fx.manifest(1), BuildOpts::default());
+    let rules = &SkipRules::LEGACY_D2;
+    let request = Some(ask(&publisher, &[]));
+    let made = update_with_scip(&fx.dir, &m, rules, &opts, fx.nav.as_ref(), request);
+    let why = format!("{:#}", made.unwrap_err());
+    assert!(
+        why.contains("creating") && why.contains("manifests"),
+        "{why}"
+    );
+    assert_eq!(segments(), before);
+
+    fs::remove_file(&copies).unwrap();
+    fs::rename(&moved, &copies).unwrap();
+    assert_eq!(fx.labels(), [true, false, false]);
+    whole(fx.update(2, &publisher, &staged));
+    assert_eq!(fx.labels(), [true, false, false]);
+}

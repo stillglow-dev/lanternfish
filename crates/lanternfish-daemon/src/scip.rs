@@ -85,7 +85,10 @@
 //!   next pass makes it anew: one that would only add rows, one of which that
 //!   cannot be told as the table cannot be read, and one whose update failed.
 //! - Such an update writes an overlay as any other does. It takes that much of
-//!   what is left below the floor, until the one before is collected.
+//!   what is left below the floor, until the one before is collected. So it is
+//!   made only while as much is free as the served overlay has, and
+//!   [`SCIP_OVERLAY_MARGIN`](crate::indexer::SCIP_OVERLAY_MARGIN) more; else the
+//!   request is handed back, **and what it withdraws stays until there is room**.
 //!
 //! Files are staged only while there is room for one build above the floor. That
 //! room is an estimate: 1.2 times the base without its sidecars, which are the
@@ -380,6 +383,8 @@ struct State<'p> {
     is_lossy: bool,
     /// There is a generation.
     serves: bool,
+    /// The run that goes on has refused the request for the disk floor.
+    is_below_floor: bool,
 }
 
 impl std::fmt::Debug for Hand<'_> {
@@ -462,6 +467,11 @@ impl<'p> Hand<'p> {
         request.is_some_and(|r| r.leave_out_additions() && r.wants() != Wants::Nothing)
     }
 
+    /// The request that waits is not published by this run, for want of room.
+    pub(crate) fn refused_below_the_floor(&self) {
+        lock(&self.st).is_below_floor = true;
+    }
+
     /// Let `publish` make a generation of `m`, with the request that waits or,
     /// without one, the rows as they are. Without a hand there is no request. What
     /// it gives is of the generation alone.
@@ -537,8 +547,13 @@ impl<'p> Hand<'p> {
         if waiting.is_some_and(is_it) {
             st.request = None;
             st.result = Some(None);
-            self.count(|status| status.count_publish(PublishResult::NotWritten));
+            let why = match st.is_below_floor {
+                true => PublishResult::BelowFloor,
+                false => PublishResult::NotWritten,
+            };
+            self.count(|status| status.count_publish(why));
         }
+        st.is_below_floor = false;
         self.cv.notify_all();
     }
 

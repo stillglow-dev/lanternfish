@@ -1806,3 +1806,58 @@ fn the_worker_begins_though_every_run_fails() {
     assert!(fx.ix.run_with(&fx.store, Some(&hand)).is_err());
     assert!(hand.serves_for_test());
 }
+
+/// The bytes that the served overlay has of its own: a prepared file is a link.
+fn overlay_bytes(fx: &Fx) -> u64 {
+    let dir = fx.cfg.index_dir();
+    let rec = read_record(&dir).unwrap().unwrap();
+    let files = std::fs::read_dir(dir.join(rec.overlay.unwrap().dir)).unwrap();
+    let files = files.map(|e| e.unwrap());
+    let own = files.filter(|e| !e.file_name().to_str().unwrap().ends_with(".lfprep"));
+    own.map(|e| e.metadata().unwrap().len()).sum()
+}
+
+/// Below the floor a withdrawal is published only while another overlay like the
+/// one that serves fits, with 64 MiB to spare. Else it waits for that.
+#[test]
+fn a_removal_waits_until_its_overlay_fits() {
+    let _log = log_sink::alone();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, first) = remote(root, "a", &[]);
+    let store = root.join("store");
+    file_index(&store, A, &first, "tool");
+    let mut fx = Fx::new(root, &[("a", &a)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    let mut now = Instant::now();
+    fx.update(&hand);
+    assert!(fx.pass(&mut worker, &hand, now));
+    let needed = overlay_bytes(&fx) + (64 << 20);
+    let before = generation(&fx);
+
+    fx.with_free(needed - 1);
+    std::fs::remove_file(filed(&store, A, &first).join("index.json")).unwrap();
+    now += PASS_EVERY;
+    assert!(!fx.pass(&mut worker, &hand, now));
+    now += PASS_EVERY;
+    let (asks, told) = events(|| fx.pass(&mut worker, &hand, now));
+    assert!(asks);
+    assert_eq!(generation(&fx), before);
+    let is_refused = |e: &serde_json::Value| {
+        let why = e["reason"].as_str().unwrap();
+        e["event"] == "scip_not_written" && why.contains("no room for another overlay")
+    };
+    assert!(told.iter().any(is_refused), "{told:?}");
+    let text = metrics(&hand);
+    let below = "lf_scip_publishes_total{result=\"below_floor\"} 1";
+    assert!(has_line(&text, below), "{text}");
+
+    fx.with_free(needed);
+    now += PASS_EVERY;
+    assert!(fx.pass(&mut worker, &hand, now));
+    assert_eq!(generation(&fx), before + 1);
+    assert!(!fx.has_row(A, &first, &[]));
+}

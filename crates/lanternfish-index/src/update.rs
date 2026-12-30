@@ -777,6 +777,31 @@ pub(crate) fn publish_with_scip(
     }
 }
 
+/// What an update writes, until it is published. Dropped before that, it removes
+/// it: nothing names it, and when the volume is full the next writer that would
+/// clean up may be long in coming. A failure to remove it is left to that one.
+struct Unpublished<'a> {
+    dir: &'a Path,
+    /// The generation that `CURRENT` named at the start.
+    before: u64,
+    /// The overlay and the manifest copy.
+    made: [PathBuf; 2],
+}
+
+impl Drop for Unpublished<'_> {
+    fn drop(&mut self) {
+        // The writer lock is held, so only this update can have replaced it. A
+        // publish can fail after that, or it cannot be told: then all stays.
+        let is_before =
+            matches!(read_record(self.dir), Ok(Some(rec)) if rec.generation == self.before);
+        if is_before {
+            for path in &self.made {
+                let _ = remove_path(path);
+            }
+        }
+    }
+}
+
 /// Counters of one update.
 #[derive(Debug, Default)]
 struct Counters {
@@ -1165,6 +1190,14 @@ pub fn update_with_scip(
         "{} exists after cleanup",
         ov_dir.display()
     );
+    let _unpublished = Unpublished {
+        dir,
+        before: cur.generation,
+        made: [
+            ov_dir.clone(),
+            dir.join(crate::snapshot::manifest_copy_rel(generation)),
+        ],
+    };
 
     let base = snap.base();
     let meta = base.meta();
