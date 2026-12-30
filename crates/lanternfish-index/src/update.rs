@@ -54,6 +54,7 @@ use crate::locks::{
 use crate::nav::{self, NavBuild, NavView};
 use crate::reader::{ContentCorrupt, Index};
 use crate::scheme::{AnyScheme, TrigramScheme};
+use crate::scip::table;
 use crate::snapshot::{
     Add, BASE_IN_PLACE, BaseRecord, CURRENT_FILE, DocRef, MANIFESTS_DIR, OVERLAY_FILE, OverlayData,
     OverlayRecord, OverlayRef, RefSource, SEGMENTS_DIR, SNAPSHOT_FORMAT, Snapshot, SnapshotRecord,
@@ -566,12 +567,13 @@ pub fn collect_garbage(
         }
     }
     if rec.base.dir != BASE_IN_PLACE {
-        let files: Vec<PathBuf> = [INDEX_FILE, CONTENT_FILE, nav::NAV_FILE]
+        let mut files: Vec<PathBuf> = [INDEX_FILE, CONTENT_FILE, nav::NAV_FILE]
             .into_iter()
             .flat_map(|f| [f.to_owned(), format!("{f}.tmp")])
             .map(|n| dir.join(n))
             .filter(|p| p.exists())
             .collect();
+        files.extend(table::files_in(dir, false)?);
         if !files.is_empty() {
             cands.insert(BASE_IN_PLACE_PIN.to_owned(), files);
         }
@@ -701,12 +703,13 @@ pub fn remove_trash(dir: &Path) -> Result<u64> {
 fn clean_before_build(dir: &Path, cur: &SnapshotRecord, mode: PublishMode) -> Result<GcReport> {
     let g = PublishGuard::take(dir, mode, "lanternfish writer: cleanup")?;
     let mut r = collect_garbage(dir, cur, &g)?;
-    // A nav file being written into the in-place base by a killed `index`
-    // (collect_garbage handles the in-place files once the base has left
-    // the root). Never the live `nav.lfnav`.
+    // A nav, SCIP table or prepared file being written into the in-place
+    // base by a killed writer (collect_garbage handles the in-place files
+    // once the base has left the root). Never a live file.
     if cur.base.dir == BASE_IN_PLACE {
         let tmp = dir.join(nav::NAV_TMP_FILE);
-        if tmp.exists() {
+        let nav_tmp = tmp.exists().then_some(tmp);
+        for tmp in nav_tmp.into_iter().chain(table::files_in(dir, true)?) {
             remove_path(&tmp)?;
             r.removed += 1;
         }

@@ -384,8 +384,10 @@ impl Engine for SpikeEngine {
             std::fs::remove_file(&tmp).with_context(|| format!("removing {}", tmp.display()))?;
         }
         // Never pair an old nav file with the new index (nav on or off):
-        // the binding would also refuse it (design §6.3).
+        // the binding would also refuse it (design §6.3). Nor an old SCIP
+        // table and its prepared files.
         nav::remove_files(index_dir)?;
+        scip::table::remove_files(index_dir)?;
         update::test_fault("index_inplace_start");
         let mut stats = build_any(&self.scheme, &self.rules, manifest, index_dir, &self.opts)?;
         if let Some(nb) = &self.nav {

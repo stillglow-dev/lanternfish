@@ -28,6 +28,7 @@ use lanternfish_core::manifest::{MANIFEST_FORMAT_VERSION, Manifest, RefEntry, Re
 use lanternfish_core::{Engine, HashAlgo};
 use lanternfish_index::limits::{BuildOpts, IndexLimits, overlay_full};
 use lanternfish_index::nav::{NAV_FILE, NAV_TMP_FILE, NavBuild, NavView};
+use lanternfish_index::scip::table::is_segment_file;
 use lanternfish_index::snapshot::{self, SnapshotRecord};
 use lanternfish_index::{SpikeEngine, manifest_fingerprint, update};
 use lanternfish_nav::{NavInfraError, NavLimits, ParseBackend, WorkerCommand, WorkerConfig};
@@ -760,11 +761,12 @@ pub fn should_compact(p: &CompactPolicy, x: &CompactInputs) -> Option<CompactRea
     x.nav_unavailable.then_some(CompactReason::NavUnavailable)
 }
 
-/// A segment's nav file: never a compaction input, so the policy is the
-/// same with nav on or off (nav design §7.6, A10).
-fn is_nav_file(e: &std::fs::DirEntry) -> bool {
+/// A segment's nav file, SCIP table or prepared file: never a compaction
+/// input, so the policy is the same with either on or off (nav design §7.6,
+/// A10).
+fn is_sidecar(e: &std::fs::DirEntry) -> bool {
     let n = e.file_name();
-    n == NAV_FILE || n == NAV_TMP_FILE
+    n == NAV_FILE || n == NAV_TMP_FILE || n.to_str().is_some_and(is_segment_file)
 }
 
 fn dir_bytes(p: &Path) -> u64 {
@@ -772,7 +774,7 @@ fn dir_bytes(p: &Path) -> u64 {
         return 0;
     };
     rd.flatten()
-        .filter(|e| !is_nav_file(e))
+        .filter(|e| !is_sidecar(e))
         .map(|e| match e.file_type() {
             Ok(t) if t.is_dir() => dir_bytes(&e.path()),
             Ok(t) if t.is_file() => e.metadata().map(|m| m.len()).unwrap_or(0),
@@ -787,7 +789,7 @@ fn base_bytes(dir: &Path, rec: &SnapshotRecord) -> u64 {
         std::fs::read_dir(dir)
             .map(|rd| {
                 rd.flatten()
-                    .filter(|e| e.file_type().is_ok_and(|t| t.is_file()) && !is_nav_file(e))
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_file()) && !is_sidecar(e))
                     .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
                     .sum()
             })

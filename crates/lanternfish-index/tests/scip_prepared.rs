@@ -1,9 +1,6 @@
 //! The prepared file: what is kept of one commit's indexes, on disk. The SCIP
 //! bytes are encoded by hand, and so are the hostile files.
-#![allow(unsafe_code)]
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::ops::Range;
@@ -20,52 +17,14 @@ use lanternfish_index::scip::{
 };
 use lanternfish_index::update::{TEST_COUNT_FAULTS_ENV, TEST_CRASH_AT_ENV, TEST_ENOSPC_AT_ENV};
 
+#[path = "common/heap.rs"]
+mod heap;
+use heap::peak;
 #[path = "common/scip_index.rs"]
 mod scip_index;
 use scip_index::{
     C1, C2, DEF, FORK, REPO, SYM, Tree, UTF8, doc, file_indexes, index, index_by, occ, place, store,
 };
-
-/// Counts this thread's heap: other tests may run beside it.
-struct Counting;
-
-thread_local! {
-    static NOW: Cell<isize> = const { Cell::new(0) };
-    static PEAK: Cell<isize> = const { Cell::new(0) };
-}
-
-fn count(change: isize) {
-    let now = NOW.get() + change;
-    NOW.set(now);
-    PEAK.set(PEAK.get().max(now));
-}
-
-// SAFETY: forwards to the system allocator; only counts bytes, in cells that
-// need no allocation and no destructor.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        count(layout.size() as isize);
-        // SAFETY: same contract as the caller's.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        count(-(layout.size() as isize));
-        // SAFETY: same contract as the caller's.
-        unsafe { System.dealloc(ptr, layout) };
-    }
-}
-
-#[global_allocator]
-static GLOBAL: Counting = Counting;
-
-/// What `f` gives, and the most heap it held at once over what was held.
-fn peak<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    let before = NOW.get();
-    PEAK.set(before);
-    let out = f();
-    (out, (PEAK.get() - before) as usize)
-}
 
 // ----------------------------------------------------------------- helpers
 

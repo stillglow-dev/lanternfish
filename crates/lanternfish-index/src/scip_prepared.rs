@@ -3,7 +3,8 @@
 //!
 //! [`Prepared::write_file`] writes it, [`PreparedFile`] reads it, and
 //! [`lookup_in`] answers from it as [`lookup`](super::lookup) does from
-//! memory. Nothing names, publishes, shares or deletes these files yet.
+//! memory. The [`table`](super::table) names these files; nothing publishes or
+//! shares them yet.
 //!
 //! **One file is one result of `prepare`**: one [`Prepared`], which is one
 //! commit of one repository in one listing, with all of the indexes that the
@@ -158,10 +159,10 @@ pub const MAX_PATH_BYTES: usize = MAX_ROOT_BYTES + 1 + 4096;
 pub const TMP_PREFIX: &str = ".prepared-";
 
 /// What a prepared file begins with, and its name's extension. `LNFSSCP1` and
-/// `.lfscip` are reserved for another kind of file.
+/// `.lfscip` are those of the [`table`](super::table).
 const MAGIC: [u8; 8] = *b"LNFSPRP1";
-const EXTENSION: &str = "lfprep";
-const FORMAT: u32 = 2;
+pub(super) const EXTENSION: &str = "lfprep";
+pub(super) const FORMAT: u32 = 2;
 const HEADER_LEN: usize = 128;
 const ENTRY_LEN: usize = 92;
 /// A record's bytes besides its path and rows.
@@ -173,21 +174,21 @@ const PLACE_LEN: usize = 12;
 /// parts.
 const BUFFER: usize = 64 << 10;
 
-fn u32_at(b: &[u8], at: usize) -> u32 {
+pub(super) fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
 }
 
-fn u64_at(b: &[u8], at: usize) -> u64 {
+pub(super) fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
 }
 
-fn hash_at(b: &[u8], at: usize) -> [u8; 32] {
+pub(super) fn hash_at(b: &[u8], at: usize) -> [u8; 32] {
     b[at..at + 32].try_into().expect("32 bytes")
 }
 
 // ------------------------------------------------------------------ hashes
 
-fn hash_fields(context: &str, fields: &[&[u8]]) -> [u8; 32] {
+pub(super) fn hash_fields(context: &str, fields: &[&[u8]]) -> [u8; 32] {
     let mut h = blake3::Hasher::new_derive_key(context);
     for f in fields {
         h.update(&(f.len() as u64).to_le_bytes());
@@ -196,7 +197,7 @@ fn hash_fields(context: &str, fields: &[&[u8]]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
-fn scheme() -> [u8; 32] {
+pub(super) fn scheme() -> [u8; 32] {
     hash_fields(
         "lanternfish scip prepared scheme v1",
         &[
@@ -208,7 +209,7 @@ fn scheme() -> [u8; 32] {
     )
 }
 
-fn binding(repo: &str, commit: &str, listing: &[u8; 32]) -> [u8; 32] {
+pub(super) fn binding(repo: &str, commit: &str, listing: &[u8; 32]) -> [u8; 32] {
     hash_fields(
         "lanternfish scip prepared binding v1",
         &[repo.as_bytes(), commit.as_bytes(), listing],
@@ -780,7 +781,7 @@ pub enum StoredForTest {
 }
 
 /// A read that did not give the bytes asked for.
-enum ReadError {
+pub(super) enum ReadError {
     /// They are not within the file.
     Outside,
     Io(io::Error),
@@ -805,14 +806,37 @@ impl From<ReadError> for RecordError {
 }
 
 /// An open file and the size it had then. Every read is made here.
-struct Sized {
+pub(super) struct Sized {
     file: File,
     len: u64,
 }
 
 impl Sized {
+    /// Open the regular file at `path`, of at most `cap` bytes. A link is not
+    /// followed.
+    pub(super) fn open(path: &Path, cap: u64) -> Result<Sized, OpenError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)?;
+        let about = file.metadata()?;
+        if !about.file_type().is_file() {
+            return Err(OpenError::Invalid("no regular file"));
+        }
+        let len = about.len();
+        if len > cap {
+            return Err(OpenError::Invalid("too large"));
+        }
+        Ok(Sized { file, len })
+    }
+
+    /// The size the file had when it was opened.
+    pub(super) fn len(&self) -> u64 {
+        self.len
+    }
+
     /// Fill `buf` from `at`. Nothing is read that is not within the file.
-    fn read(&self, buf: &mut [u8], at: u64) -> Result<(), ReadError> {
+    pub(super) fn read(&self, buf: &mut [u8], at: u64) -> Result<(), ReadError> {
         let end = at.checked_add(buf.len() as u64);
         if end.is_none_or(|end| end > self.len) {
             return Err(ReadError::Outside);
@@ -895,21 +919,7 @@ impl PreparedFile {
     /// size and whole directory are checked, and that they are what the name
     /// says; its records and places are when they are read. A link is not followed.
     pub fn open(path: &Path, name: &[u8; 32]) -> Result<PreparedFile, OpenError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(path)?;
-        let about = file.metadata()?;
-        if !about.file_type().is_file() {
-            return Err(OpenError::Invalid("no regular file"));
-        }
-        let file = Sized {
-            file,
-            len: about.len(),
-        };
-        if file.len > MAX_FILE_BYTES {
-            return Err(OpenError::Invalid("too large"));
-        }
+        let file = Sized::open(path, MAX_FILE_BYTES)?;
         let mut head = [0; HEADER_LEN];
         file.read(&mut head, 0)?;
         let header = Header::decode(&head, file.len).map_err(OpenError::Invalid)?;
@@ -918,6 +928,48 @@ impl PreparedFile {
             return Err(OpenError::Invalid("not what its name says"));
         }
         Ok(PreparedFile { file, header })
+    }
+
+    /// The file's size.
+    pub(super) fn len(&self) -> u64 {
+        self.file.len
+    }
+
+    /// What its header says it is of: see [`binding`].
+    pub(super) fn binding(&self) -> &[u8; 32] {
+        &self.header.binding
+    }
+
+    /// Whether `a`, a list of this file, and `b`, one of `other`, name the
+    /// same places. The lists of both are in order of path.
+    pub(super) fn same_places(
+        &self,
+        a: &PlaceList,
+        other: &PreparedFile,
+        b: &PlaceList,
+    ) -> Result<bool, RecordError> {
+        if a.places.len() != b.places.len() {
+            return Ok(false);
+        }
+        // The entries whose paths were last found equal: a list may have all
+        // of its places in one file.
+        let mut equal = None;
+        let (mut mine, mut theirs) = (String::new(), String::new());
+        for (x, y) in a.places.iter().zip(&b.places) {
+            if (x.1, x.2) != (y.1, y.2) {
+                return Ok(false);
+            }
+            if equal == Some((x.0, y.0)) {
+                continue;
+            }
+            self.entry(x.0, &mut mine)?;
+            other.entry(y.0, &mut theirs)?;
+            if mine != theirs {
+                return Ok(false);
+            }
+            equal = Some((x.0, y.0));
+        }
+        Ok(true)
     }
 
     /// What is stored for the file at `path`, with no check of who asks
@@ -1180,9 +1232,9 @@ impl Source for PreparedFile {
         list.places.len() > MAX_PLACES
     }
 
-    fn same(&self, a: &PlaceList, b: &PlaceList) -> bool {
+    fn same(&self, a: &PlaceList, b: &PlaceList) -> Result<bool, RecordError> {
         // Opening the file has shown that all are different.
-        a.number == b.number
+        Ok(a.number == b.number)
     }
 
     fn all(

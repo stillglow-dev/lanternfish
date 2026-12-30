@@ -35,6 +35,8 @@ use lanternfish_daemon::indexer::{
 };
 use lanternfish_daemon::sync::{HostSync, inventory, plain_budget, plain_perm_sweep, revive};
 use lanternfish_index::nav::{NAV_FILE, NavBuild, NavView};
+use lanternfish_index::scip::prepared::file_name;
+use lanternfish_index::scip::table::{TABLE_FILE, TABLE_TMP_FILE};
 use lanternfish_index::snapshot::{self, CURRENT_FILE};
 use lanternfish_nav::{ParseBackend, WorkerCommand, WorkerConfig};
 use lanternfish_scm::driver::SyncLoop;
@@ -931,10 +933,18 @@ fn nav_files_are_not_compaction_input() {
         let n = std::fs::metadata(s.join(NAV_FILE)).unwrap().len();
         assert!(n > 0, "{}", s.display());
     }
+    // Nor are a SCIP table and its prepared files, whole or being written.
+    let prepared = file_name(&[7; 32]);
+    let scip = [TABLE_FILE, TABLE_TMP_FILE, &prepared, ".prepared-1-0.tmp"];
+    for f in segs.iter().flat_map(|s| scip.map(|f| s.join(f))) {
+        std::fs::write(f, [0; 5000]).unwrap();
+    }
     let with = fx.ix.compact_inputs(&dir).unwrap().unwrap();
     assert!(!with.nav_unavailable);
     for s in &segs {
-        std::fs::remove_file(s.join(NAV_FILE)).unwrap();
+        for f in scip.into_iter().chain([NAV_FILE]) {
+            std::fs::remove_file(s.join(f)).unwrap();
+        }
     }
     fx.ix.cfg.nav = None;
     let without = fx.ix.compact_inputs(&dir).unwrap().unwrap();

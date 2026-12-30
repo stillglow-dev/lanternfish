@@ -35,7 +35,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -51,6 +51,7 @@ use crate::catalog::TREE_BIT;
 use crate::format::{Header, INDEX_FILE};
 use crate::generation::{GDoc, Generation};
 use crate::reader::Index;
+use crate::scip::table;
 use crate::snapshot::{BASE_IN_PLACE, OVERLAY_FILE, OverlayData, RefSource, fsync, write_synced};
 
 /// The nav file of a segment directory.
@@ -750,7 +751,8 @@ pub(crate) fn view_base_file<'a>(view: &'a NavView<'_>) -> Option<&'a NavFile> {
 /// What [`strip`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StripReport {
-    /// Files removed (`nav.lfnav` and stray `.tmp`s).
+    /// Files removed (`nav.lfnav`, `scip.lfscip`, `*.lfprep` and stray
+    /// temporary files).
     pub removed: Vec<String>,
     /// Non-current segments skipped because a reader pins them.
     pub pinned: Vec<String>,
@@ -760,6 +762,8 @@ pub struct StripReport {
 /// generation does **not** name (unpublished or old ones), and stray
 /// `nav.lfnav.tmp` files anywhere. Never touches a live segment's
 /// `nav.lfnav` (§6.5: a published segment's nav state never changes).
+/// The SCIP table, its prepared files and what a killed writer left of
+/// either ([`table::files_in`]) are treated the same way.
 /// Holds the writer lock, so no update or compaction is in flight, and
 /// skips segments a reader pins.
 pub fn strip(dir: &Path) -> Result<StripReport> {
@@ -794,19 +798,32 @@ pub fn strip(dir: &Path) -> Result<StripReport> {
         let seg = dir.join(&rel);
         let is_live = live.contains(&rel);
         // A stray tmp is never read: remove it even in a live segment.
-        let tmp = seg.join(NAV_TMP_FILE);
-        if tmp.exists() {
-            fs::remove_file(&tmp).with_context(|| format!("removing {}", tmp.display()))?;
-            out.removed.push(format!("{rel}/{NAV_TMP_FILE}"));
+        let mut remove = |path: PathBuf| -> Result<()> {
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            out.removed.push(format!("{rel}/{name}"));
+            Ok(())
+        };
+        let nav_file = |name: &str| Some(seg.join(name)).filter(|p| p.exists());
+        for tmp in nav_file(NAV_TMP_FILE)
+            .into_iter()
+            .chain(table::files_in(&seg, true)?)
+        {
+            remove(tmp)?;
         }
-        if is_live || !seg.join(NAV_FILE).exists() {
+        if is_live {
+            continue;
+        }
+        let mut files: Vec<PathBuf> = nav_file(NAV_FILE).into_iter().collect();
+        files.extend(table::files_in(&seg, false)?);
+        if files.is_empty() {
             continue;
         }
         match lanternfish_core::Lease::exclusive(&pin_path(dir, &pin), "lanternfish nav strip") {
             Ok(_held) => {
-                fs::remove_file(seg.join(NAV_FILE))
-                    .with_context(|| format!("removing {rel}/{NAV_FILE}"))?;
-                out.removed.push(format!("{rel}/{NAV_FILE}"));
+                for file in files {
+                    remove(file)?;
+                }
             }
             Err(lanternfish_core::LeaseError::Held { .. }) => out.pinned.push(rel),
             Err(e) => return Err(e.into()),

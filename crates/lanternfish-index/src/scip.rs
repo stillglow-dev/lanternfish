@@ -4,8 +4,9 @@
 //! [`Preparer::prepare`] reads the indexes that a store
 //! ([`lanternfish_nav::scip_store`]) has for a commit and binds them to the
 //! commit's files as a generation lists them. [`lookup`] says what a range
-//! of a file is defined by. [`prepared`] is the same data on disk. Nothing is
-//! served or published yet.
+//! of a file is defined by. [`prepared`] is the same data on disk, and
+//! [`table`] says which of those files serve which commits. Nothing is served
+//! or published yet.
 //!
 //! # What holds
 //!
@@ -73,6 +74,8 @@ use sha2::{Digest, Sha256};
 // Beside this file: this crate's sources are in one directory.
 #[path = "scip_prepared.rs"]
 pub mod prepared;
+#[path = "scip_table.rs"]
+pub mod table;
 
 /// Most definitions of one index.
 pub const MAX_DEFINITIONS: usize = 5_000_000;
@@ -1177,8 +1180,8 @@ fn told(definitions: &[Definition]) -> &[Definition] {
     &definitions[..definitions.len().min(MAX_PLACES + 1)]
 }
 
-/// Where [`decide`] has its data from: memory or a prepared file. A source
-/// only says what is there. What that comes to is not for it to judge.
+/// Where [`decide`] has its data from: memory, a prepared file, or the files
+/// that a table names for a commit. A source only says what is there. What that comes to is not for it to judge.
 trait Source {
     type Error;
     /// The definitions of one symbol.
@@ -1196,7 +1199,7 @@ trait Source {
     fn too_many(&self, list: &Self::List<'_>) -> bool;
 
     /// Whether two lists name the same places.
-    fn same(&self, a: &Self::List<'_>, b: &Self::List<'_>) -> bool;
+    fn same(&self, a: &Self::List<'_>, b: &Self::List<'_>) -> Result<bool, Self::Error>;
 
     /// Whether `ok` holds for every place of `list` that the source has, each
     /// as its file's path and content id and its range. It stops at the first
@@ -1248,8 +1251,10 @@ fn decide<S: Source>(
     let Some((first, others)) = said.lists.split_first() else {
         return Ok(Label::None);
     };
-    if !others.iter().all(|l| source.same(first, l)) {
-        return Ok(Label::None);
+    for other in others {
+        if !source.same(first, other)? {
+            return Ok(Label::None);
+        }
     }
     let mut places = Vec::new();
     let all = source.all(first, &mut |path, id, range| {
@@ -1298,15 +1303,16 @@ impl Source for Prepared {
         list.len() > MAX_PLACES
     }
 
-    fn same(&self, a: &Self::List<'_>, b: &Self::List<'_>) -> bool {
+    fn same(&self, a: &Self::List<'_>, b: &Self::List<'_>) -> Result<bool, Infallible> {
         if std::ptr::eq(a.0, b.0) {
-            return a.1 == b.1;
+            return Ok(a.1 == b.1);
         }
-        a.1.len() == b.1.len()
+        let same = a.1.len() == b.1.len()
             && a.1.iter().zip(b.1).all(|(x, y)| {
                 (x.start, x.len) == (y.start, y.len)
                     && a.0.files[x.file as usize].path == b.0.files[y.file as usize].path
-            })
+            });
+        Ok(same)
     }
 
     fn all(
