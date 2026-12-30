@@ -47,6 +47,17 @@
 //! An update never waits for a pass or for the store, and no failure here is one
 //! of the update.
 //!
+//! # Known limit: rows are kept until a pass says otherwise
+//!
+//! Before the first pass of a process, and while passes are skipped, every update
+//! carries every row over, but for those of the commits that this process knows to
+//! have been eligible and that are not any more. A process that has just started
+//! knows of none: the row of a ref that was deleted, or that `refs` does not take
+//! any more, stays until its first pass is published, and what was withdrawn in the
+//! store stays until a pass has seen that. Nothing bounds how long passes can be
+//! skipped. The operator sees it by `scip_pass_skipped`, once for each pass that is,
+//! with the reason; of the time before the first pass nothing is said.
+//!
 //! # When
 //!
 //! Updates that are made for precise data alone are [`PUBLISH_EVERY`] apart, but
