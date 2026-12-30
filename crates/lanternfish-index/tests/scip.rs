@@ -310,6 +310,13 @@ fn a_definition_in_a_file_whose_blob_changed_is_not_served() {
         vec![("a.go", &b"func Open() { }\n"[..]), used],
         vec![used],
         vec![("c.go", b"func Open() {}\n"), used],
+        // Another file is new: this is not the listing that was bound.
+        vec![
+            ("a.go", b"func Open() {}\n"),
+            ("b.go", b"func Open() {}\n"),
+            ("n.go", b""),
+            used,
+        ],
     ] {
         assert_eq!(label(&o, &Tree::new(&files), "use.go", 2..6), []);
     }
@@ -339,14 +346,18 @@ fn an_occurrence_is_kept_only_for_a_definition_in_its_own_index() {
             UTF8,
             &[
                 occ(&[0, 5, 9], "local 1", DEF),
-                occ(&[0, 5, 9], "local 1", 0),
+                occ(&[1, 0, 4], "local 1", 0),
             ],
         ),
         use_of("local 1"),
     ]);
+    let tree = Tree::new(&[
+        ("a.go", b"func Open() {}\nOpen()\n"),
+        ("use.go", b"x.Open()\n"),
+    ]);
     let o = prepared(&tree, &[("x.scip", "", &local)]);
     assert_eq!(label(&o, &tree, "use.go", 2..6), []);
-    assert_eq!(label(&o, &tree, "a.go", 5..9), [place("a.go", 5..9)]);
+    assert_eq!(label(&o, &tree, "a.go", 15..19), [place("a.go", 5..9)]);
 }
 
 #[test]
@@ -378,6 +389,14 @@ fn stored_data_does_not_depend_on_dropped_symbol_names() {
     assert_eq!(a, b);
     // Nor on how the names of kept ones sort.
     assert_eq!(a, with("s . . . Close().", "s . . . pen.", q, p));
+    // Nor on the order in which one place's symbols are written.
+    let two = |defs: [&str; 2]| {
+        let mut occs: Vec<_> = defs.iter().map(|s| occ(&[0, 10, 14], s, DEF)).collect();
+        occs.push(occ(&[0, 24, 28], p, 0));
+        let bytes = index(&[doc("a.go", UTF8, &occs)]);
+        prepared(&tree, &[("x.scip", "", &bytes)])
+    };
+    assert_eq!(two([p, q]), two([q, p]));
     // No symbol string is kept.
     for name in ["scip-go", "Close", "example.com"] {
         assert!(!format!("{a:?}").contains(name), "{name}");

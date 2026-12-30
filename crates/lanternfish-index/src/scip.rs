@@ -690,16 +690,17 @@ fn keep(
     dropped: BTreeMap<Dropped, u64>,
     mut unkept: u64,
 ) -> IndexData {
+    let at_row = |file: usize, r: &Row| Definition {
+        file: file as u32,
+        start: r.start,
+        len: r.len,
+    };
     let mut defined: HashSet<(u32, u32)> = HashSet::new();
     let mut places: HashMap<u32, Vec<Definition>> = HashMap::new();
     for (file, (_, _, rows)) in bound.iter().enumerate() {
         for r in rows.iter().filter(|r| r.definition) {
             defined.insert((r.symbol, r.token));
-            places.entry(r.symbol).or_default().push(Definition {
-                file: file as u32,
-                start: r.start,
-                len: r.len,
-            });
+            places.entry(r.symbol).or_default().push(at_row(file, r));
         }
     }
     let mut token_text: Vec<&[u8]> = vec![b""; names.tokens.len()];
@@ -717,7 +718,7 @@ fn keep(
         renamed += u64::from(own.is_some_and(|n| n.as_bytes() != token_text[token as usize]));
     }
     // Rows come in order of place, so each list is sorted.
-    let mut order: Vec<(Vec<Definition>, Vec<(u32, u32, u32)>, u32)> = places
+    let mut order: Vec<(Vec<Definition>, Vec<Definition>, u32)> = places
         .into_iter()
         .map(|(symbol, mut at)| {
             at.dedup();
@@ -728,7 +729,7 @@ fn keep(
     // Symbols defined at the same places are told apart by where else they
     // are, never by their names or by their order in the index. Those that
     // are at the same places everywhere give the same data either way.
-    let mut tied: HashMap<u32, Vec<(u32, u32, u32)>> = order
+    let mut tied: HashMap<u32, Vec<Definition>> = order
         .chunk_by(|a, b| a.0 == b.0)
         .filter(|same| same.len() > 1)
         .flatten()
@@ -740,7 +741,7 @@ fn keep(
                 if defined.contains(&(r.symbol, r.token))
                     && let Some(at) = tied.get_mut(&r.symbol)
                 {
-                    at.push((file as u32, r.start, r.len));
+                    at.push(at_row(file, r));
                 }
             }
         }
