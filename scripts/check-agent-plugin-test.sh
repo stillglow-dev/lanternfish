@@ -133,7 +133,25 @@ answer = urllib.request.urlopen(urllib.request.Request(
     {"Authorization": "Bearer " + open(conf["token_file"]).read().strip()}))
 sys.exit("result" not in json.load(answer))
 STUB
-chmod 755 "$TMP/claude/claude" "$TMP/lfrg"
+# These say what is made, and where: a directory that is made and removed again
+# leaves nothing else to see.
+mkdir "$TMP/spy"
+for t in mktemp mkdir; do
+  p="$(type -P "$t")" || { echo "FAIL $t is missing"; exit 1; }
+  printf '#!/bin/bash\necho "%s $*" >>"%s"\nexec "%s" "$@"\n' "$t" "$TMP/made" "$p" >"$TMP/spy/$t"
+done
+# A git that cannot write a configuration file, and is git for the rest.
+mkdir "$TMP/no-config"
+p="$(type -P git)" || { echo "FAIL git is missing"; exit 1; }
+# shellcheck disable=SC2016
+printf '#!/bin/bash\n[ "$1" != config ] || exit 4\nexec "%s" "$@"\n' "$p" >"$TMP/no-config/git"
+# WSL's own wslpath, for a machine whose drive C: is where the file says.
+mkdir "$TMP/wsl"
+cat >"$TMP/wsl/wslpath" <<STUB
+#!/bin/bash
+[ "\$*" = '-u C:\\' ] && cat "$TMP/drive-c"
+STUB
+chmod 755 "$TMP/claude/claude" "$TMP/lfrg" "$TMP/spy/mktemp" "$TMP/spy/mkdir" "$TMP/no-config/git" "$TMP/wsl/wslpath"
 echo mine >"$TMP/home/.claude/settings.json"
 echo mine >"$TMP/own-config/settings.json"
 
@@ -142,11 +160,12 @@ run() { # scenario, arguments of the script: sets out and rc
   shift
   : >"$TMP/calls"
   : >"$TMP/envs"
+  : >"$TMP/made"
   out="$(env -i PATH="$WITH" HOME="$TMP/home" TMPDIR="${T:-$TMP/t}" ${OWN:+CLAUDE_CONFIG_DIR="$OWN"} \
     AGENT_PLUGIN_CHECK_ROOT="$MACHINE" ANTHROPIC_API_KEY=not-a-key LANTERNFISH_SERVER=http://127.0.0.1:1 bash "$SCRIPT" "$@" 2>&1)"
   rc=$?
 }
-WITH="$TMP/claude:$PATH"
+WITH="$TMP/spy:$TMP/claude:$PATH"
 MACHINE="$TMP/machine" # stands for /, so that a managed machine passes this test too
 mkdir "$MACHINE"
 FULL="--version|plugin validate . --strict --json|plugin validate ./docs/agents --strict --json|plugin marketplace add ./|plugin install lanternfish@lanternfish|plugin list --json|plugin marketplace add stillglow-dev/lanternfish --sparse .claude-plugin docs/agents|plugin install lanternfish@lanternfish|plugin list --json|mcp list|"
@@ -172,7 +191,7 @@ same "... and prints none" "" "$(grep warning <<<"$out")"
 WITH="$TMP/tools"
 run good --lfrg "$TMP/lfrg"
 check "without claude it has a code of its own" 77 "^SKIPPED: no claude$"
-WITH="$TMP/claude:$PATH"
+WITH="$TMP/spy:$TMP/claude:$PATH"
 
 # ---- the validator
 for s in market-refused market-error market-misspelt market-lenient; do
@@ -203,6 +222,8 @@ run disabled
 check "a plugin that is not enabled fails" 1 "lanternfish@lanternfish is not enabled"
 run load-error
 check "a plugin with a load error fails" 1 "load errors: .*Path not found"
+WITH="$TMP/no-config:$WITH" run good
+check "a git that cannot write the throwaway configuration is said" 2 "check-agent-plugin: no copy of the working tree as a repository$"
 
 # ---- the connection
 for s in untrusted not-connected; do
@@ -239,12 +260,40 @@ for f in com.anthropic.claudecode.plist somebody/com.anthropic.claudecode.plist;
   managed "$f" "$MACHINE/$f"
   rm -r "$MACHINE/Library"
 done
-mkdir -p "$MACHINE/mnt/c/Windows/System32"
-# shellcheck disable=SC2016
-printf '#!/bin/sh\n[ "$1 $2" = "query HKLM\\SOFTWARE\\Policies\\ClaudeCode" ]\n' >"$MACHINE/mnt/c/Windows/System32/reg.exe"
-chmod 755 "$MACHINE/mnt/c/Windows/System32/reg.exe"
-managed "the registry, from WSL" 'HKLM.*ClaudeCode'
+# WSL: the drive C: is where the mount table or wslpath says, and only there is a
+# Windows program run.
+windows() { # where C: is: puts a reg.exe there that knows the key
+  mkdir -p "$MACHINE$1/Windows/System32"
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\n: >"%s"\n[ "$1 $2" = "query HKLM\\SOFTWARE\\Policies\\ClaudeCode" ]\n' "$TMP/reg-ran" >"$MACHINE$1/Windows/System32/reg.exe"
+  chmod 755 "$MACHINE$1/Windows/System32/reg.exe"
+}
+mounts() { mkdir -p "$MACHINE/proc" && printf '%s\n' 'none / ext4 rw 0 0' "$@" >"$MACHINE/proc/mounts"; }
+windows /mnt/c
+mounts 'C:\134 /mnt/c 9p rw,aname=drvfs;path=C:\;uid=1000 0 0'
+managed "the registry, from WSL 2" 'HKLM.*ClaudeCode'
+mounts 'C: /mnt/c drvfs rw,noatime 0 0'
+managed "the registry, from WSL 1" 'HKLM.*ClaudeCode'
+rm "$TMP/reg-ran"
+mounts 'D:\134 /mnt/c 9p rw,aname=drvfs;path=D:\ 0 0' 'c: /mnt/c fuse.sshfs rw 0 0' 'C:\134Users /mnt/c 9p rw,aname=drvfs 0 0'
+run good --lfrg "$TMP/lfrg"
+check "a reg.exe that is not on a mounted C: does not count" 0 "^ok   the plugin's server connects"
+same "... and is not run" "" "$(ls "$TMP/reg-ran" 2>/dev/null)"
 rm -r "${MACHINE:?}/mnt"
+windows "/win dir/c"
+mounts 'C:\134 /win\040dir/c 9p rw,aname=drvfs;path=C:\ 0 0'
+managed "the registry, C: mounted elsewhere" 'HKLM.*ClaudeCode'
+rm -r "$MACHINE/win dir/c/Windows"
+mkdir -p "$MACHINE/win dir/c/Program Files/ClaudeCode"
+echo '{}' >"$MACHINE/win dir/c/Program Files/ClaudeCode/managed-settings.json"
+managed "a file, C: mounted elsewhere" "$MACHINE/win dir/c/Program Files/ClaudeCode"
+mounts
+echo "/win dir/c/" >"$TMP/drive-c"
+WITH="$TMP/wsl:$WITH" managed "a file, C: where wslpath says" "$MACHINE/win dir/c/Program Files/ClaudeCode"
+rm -r "$MACHINE/win dir/c/Program Files"
+windows "/win dir/c"
+WITH="$TMP/wsl:$WITH" managed "the registry, C: where wslpath says" 'HKLM.*ClaudeCode'
+rm -r "$MACHINE/win dir" "$MACHINE/proc"
 mkdir -p "$MACHINE/etc/claude-code/managed-settings.d"
 run good
 check "managed, without --lfrg nothing changes" 0 "^NOT CHECKED: that the plugin's server connects"
@@ -259,6 +308,7 @@ for OWN in "" "$TMP/own-config"; do
   same "... each command has a throwaway one" "7 3 10" \
     "$(grep -c "^CLAUDE_CONFIG_DIR=$TMP/t/[^/]*/config$" "$TMP/envs") $(grep -c "^CLAUDE_CONFIG_DIR=$TMP/t/[^/]*/config-sparse$" "$TMP/envs") $(grep -c "^HOME=$TMP/t/[^/]*/home$" "$TMP/envs")"
   same "... no variable of the user's" "" "$(grep -e ANTHROPIC -e LANTERNFISH -e own-config "$TMP/envs")"
+  same "... and a throwaway directory for its internal files" 10 "$(grep -c "^CLAUDE_CODE_TMPDIR=$TMP/t/[^/]*/tmp$" "$TMP/envs")"
   same "... updates off, and no way out" "10 10" \
     "$(grep -c '^DISABLE_UPDATES=1$' "$TMP/envs") $(grep -c '^HTTPS_PROXY=http://127.0.0.1:9$' "$TMP/envs")"
 done
@@ -266,6 +316,7 @@ OWN=""
 same "the user's files are as they were" "mine mine settings.json settings.json" \
   "$(cat "$TMP/home/.claude/settings.json" "$TMP/own-config/settings.json" | tr '\n' ' ')$(ls -A "$TMP/home/.claude") $(ls -A "$TMP/own-config")"
 same "no temporary directory is left" "" "$(ls -A "$TMP/t")"
+same "a directory that is made is seen here" 1 "$(grep -c "^mktemp .*$TMP/t/" "$TMP/made")"
 T="$TMP/none" run good
 check "without a temporary directory it refuses" 2 "nothing was run"
 same "... before claude is called" "" "$(called)"
@@ -273,6 +324,7 @@ mkdir "$TMP/own-config/t"
 OWN="$TMP/own-config" T="$TMP/own-config/t" run good
 check "a temporary directory in the user's configuration is refused" 2 "is in your configuration directory .*; nothing was run"
 same "... before claude is called, there too" "" "$(called)"
+same "... and before anything is made" "" "$(cat "$TMP/made")"
 # The same directory by other names. Where the file system tells capitals apart,
 # the last name is of no directory, and is refused for that.
 ln -s "$TMP/own-config/t" "$TMP/link-to-t"
@@ -280,12 +332,15 @@ ln -s "$TMP/own-config" "$TMP/link-to-config"
 OWN="$TMP/own-config" T="$TMP/link-to-t" run good
 check "... and through a symbolic link into it" 2 "is in your configuration directory .*; nothing was run"
 same "... before claude is called, by that link" "" "$(called)"
+same "... and before anything is made, by that link" "" "$(cat "$TMP/made")"
 OWN="$TMP/link-to-config" T="$TMP/own-config/t" run good
 check "... and when the configuration directory is named by a link" 2 "is in your configuration directory .*; nothing was run"
 same "... before claude is called, by that link too" "" "$(called)"
+same "... and before anything is made, by that link too" "" "$(cat "$TMP/made")"
 OWN="$TMP/own-config" T="$TMP/OWN-CONFIG/t" run good
 check "... and in other capitals" 2 "nothing was run"
 same "... before claude is called, in other capitals" "" "$(called)"
+same "... and before a directory is made in them" "" "$(grep '^mkdir ' "$TMP/made")"
 same "... and nothing is left there" "" "$(ls -A "$TMP/own-config/t")"
 
 # ---- usage

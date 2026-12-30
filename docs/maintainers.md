@@ -236,7 +236,7 @@ configuration directory, never yours. A run takes about two minutes, most of it
 
 A configuration that an administrator set for the whole machine still applies, and
 `claude mcp list` would start its servers. Where the script finds one (the system
-directory, a macOS profile, or on WSL the Windows ones), it leaves the connection out,
+directory, a macOS profile, or on WSL the Windows ones, if drive C: is mounted), it leaves the connection out,
 says why, and exits with 78.
 
 Exit codes: 0 pass, 1 a failure, 2 usage or no temporary directory, 77 no `claude` on
