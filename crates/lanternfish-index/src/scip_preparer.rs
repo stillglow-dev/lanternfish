@@ -22,18 +22,21 @@
 //!
 //! Only what the store positively says:
 //!
-//! - **It has nothing of the commit, twice**: the store is there and the commit
-//!   is not, in two passes running of those that looked at it. Anything else
-//!   that a look comes to starts the count anew.
+//! - **It has nothing of the commit, twice**: the store is there, and the
+//!   commit's directory is not or has no manifest (`index.json`), in two passes
+//!   running of those that looked at it. So a commit is withdrawn by deleting
+//!   either. Anything else that a look comes to starts the count anew. Whoever
+//!   replaces a manifest renames the new one over it: one that is written under
+//!   another name while the old one is gone is a missing one.
 //! - **A valid manifest that lists no index**: at the next request.
 //! - **A valid manifest of something else** than the row was made from: at the
 //!   next request too, also when what it lists is refused or is not ready.
 //!
 //! Everything else keeps the row as it is, and gives up no file: a read that
-//! fails or takes too long, a manifest that is missing in the commit's
-//! directory, is no valid one or is too large, files that are not (yet) those
-//! of the manifest, and a pass that ended before it came to the commit. The
-//! reason is told (`scip_not_prepared`).
+//! fails or takes too long, a manifest that is no valid one or is too large,
+//! files that are not (yet) those of the manifest, a directory with too many
+//! entries, and a pass that ended before it came to the commit. The reason is
+//! told (`scip_not_prepared`), and so is a missing manifest.
 //!
 //! A pass that ends early gives a request all the same: it withdraws what it had
 //! established by then and keeps the other rows.
@@ -143,7 +146,7 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use lanternfish_core::BlobKey;
-use lanternfish_nav::scip_store::{self, DirStore, Found, MARKER, StoreError};
+use lanternfish_nav::scip_store::{self, DirStore, Found, MARKER, StoreError, Wait};
 
 use super::prepared::hash_fields;
 use super::publish::{Expected, Published, Publisher, Request, StageError, Staged, Stager};
@@ -391,8 +394,9 @@ fn check_root(store: &DirStore) -> Result<(), Down> {
 
 /// What one look at the store came to for a commit.
 enum Seen {
-    /// The store is there and has nothing of the commit.
-    Absent,
+    /// The store is there and has nothing of the commit: no directory, or one
+    /// without a manifest, which is what the operator is told then.
+    Absent(Option<String>),
     /// A manifest that lists no index.
     Empty,
     /// It was not to be found out, and why. It says nothing of what is served.
@@ -1135,8 +1139,18 @@ impl<'p> StorePreparer<'p> {
                 return Ok(Seen::Filed(Arc::new(filed), now));
             }
             Ok(Found::Ready(_)) => return Ok(Seen::Empty),
-            Ok(Found::None) => return Ok(Seen::Absent),
-            Ok(Found::Waiting(why)) => format!("waiting: {why:?}"),
+            Ok(Found::None) => return Ok(Seen::Absent(None)),
+            Ok(Found::Waiting(why)) => {
+                let said = format!("waiting: {why:?}");
+                // Each is named: whether it withdraws a row is to be decided.
+                match why {
+                    Wait::NoManifest => return Ok(Seen::Absent(Some(said))),
+                    Wait::BadManifest(_)
+                    | Wait::NotWhole
+                    | Wait::Unlisted
+                    | Wait::TooManyEntries => said,
+                }
+            }
             Err(StoreError::Unavailable) => return Err(Down::new("no store there")),
             Err(StoreError::Io(why)) => {
                 // Of the commit, if the store itself can be read.
@@ -1169,22 +1183,23 @@ impl<'p> StorePreparer<'p> {
             return Ok(None);
         }
         let seen = self.look(key, of)?;
-        if !matches!(seen, Seen::Absent) {
+        if !matches!(seen, Seen::Absent(_)) {
             self.absent.remove(key);
         }
         let (now, filed) = match seen {
             Seen::Filed(filed, now) => (Some(now.clone()), Some((filed, now))),
             Seen::Empty => (None, None),
-            Seen::Absent | Seen::NotKnown(_) => {
+            Seen::Absent(_) | Seen::NotKnown(_) => {
                 if let Some(known) = run.known.get_mut(key) {
                     known.is_now = false;
                 }
-                match seen {
-                    Seen::NotKnown(why) if run.not_known.insert(key.clone()) => {
-                        run.not_prepared(of, why);
-                    }
-                    Seen::Absent => self.count_absent(key, run),
-                    _ => {}
+                if matches!(seen, Seen::Absent(_)) {
+                    self.count_absent(key, run);
+                }
+                if let Seen::Absent(Some(why)) | Seen::NotKnown(why) = seen
+                    && run.not_known.insert(key.clone())
+                {
+                    run.not_prepared(of, why);
                 }
                 return Ok(None);
             }

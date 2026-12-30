@@ -23,7 +23,7 @@ use lanternfish_index::scip::table::{self, LogKind, LogRecord, Opened, Table};
 use lanternfish_index::scip::{Label, Limits, Listing, View};
 use lanternfish_index::snapshot::read_record;
 use lanternfish_index::update::update_with_scip;
-use lanternfish_nav::scip_store::{DirStore, StoreError};
+use lanternfish_nav::scip_store::{DirStore, MAX_COMMIT_ENTRIES, StoreError};
 
 #[path = "common/scip_index.rs"]
 mod scip_index;
@@ -410,7 +410,7 @@ fn a_withdrawn_index_is_given_up() {
     fx.file((0, 0), "tool");
     drop(quiet(preparer.pass(&both, &mut fx.files())));
     assert_eq!(staged(&fx), 1);
-    // While it is not known what the store has, the file stays.
+    // After one pass that finds no manifest the file stays.
     let manifest = fx.filed((0, 0)).join("index.json");
     fs::remove_file(manifest).unwrap();
     let (events, request) = told(preparer.pass(&both, &mut fx.files()));
@@ -522,8 +522,8 @@ fn a_read_error_keeps_the_row() {
     }
 }
 
-/// An upload that has begun, a bad manifest, one that is too large, and a file
-/// that is not all there.
+/// A bad manifest, one that is too large, a file that is not all there or not
+/// at all, one that is not listed, and too many entries.
 #[test]
 fn a_waiting_commit_keeps_the_row() {
     let fx = Fx::new();
@@ -542,8 +542,6 @@ fn a_waiting_commit_keeps_the_row() {
             assert_eq!(fx.labels(), both);
         }
     };
-    fs::remove_file(&manifest).unwrap();
-    keeps("NoManifest");
     fs::write(&manifest, &whole_one[..whole_one.len() / 2]).unwrap();
     keeps("not a manifest");
     fs::write(&manifest, vec![b' '; (1 << 20) + 1]).unwrap();
@@ -551,11 +549,56 @@ fn a_waiting_commit_keeps_the_row() {
     fs::write(&manifest, &whole_one).unwrap();
     fs::write(filed.join("x.scip"), b"not all").unwrap();
     keeps("NotWhole");
+    fs::remove_file(filed.join("x.scip")).unwrap();
+    keeps("NotWhole");
+    fs::write(filed.join("y.scip"), b"another").unwrap();
+    keeps("Unlisted");
+    for n in 0..MAX_COMMIT_ENTRIES {
+        fs::write(filed.join(n.to_string()), b"").unwrap();
+    }
+    keeps("TooManyEntries");
+}
+
+/// The commit's directory stays. A new manifest that is being written has
+/// another name until it is whole; the old one is there meanwhile.
+#[test]
+fn a_deleted_manifest_withdraws_after_two_passes_running() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let both = [(0, 0), (1, 0)];
+    fx.served(&publisher, &both);
+    let mut preparer = fx.preparer(&publisher);
+    let filed = fx.filed((0, 0));
+    let (manifest, away) = (filed.join("index.json"), fx.t.path().join("away"));
+    let mut pass = |why: &[&str]| {
+        let (told, request) = told(preparer.pass(&fx.eligible(&both), &mut fx.files()));
+        let texts = texts(&told);
+        assert_eq!(texts.len(), why.len(), "{texts:?}");
+        assert!(texts.iter().zip(why).all(|(t, why)| t.1.contains(why)));
+        whole(fx.publish(request));
+        fx.labels()
+    };
+    fs::write(filed.join("index.json.new"), b"{").unwrap();
+    assert_eq!([pass(&[]), pass(&[])], [both, both]);
+    fs::rename(&manifest, &away).unwrap();
+    assert_eq!(pass(&["NoManifest"]), both);
+    // It is back.
+    fs::rename(&away, &manifest).unwrap();
+    assert_eq!(pass(&[]), both);
+    fs::rename(&manifest, &away).unwrap();
+    assert_eq!(pass(&["NoManifest"]), both);
+    // Another waiting state is no missing manifest.
+    fs::write(&manifest, b"{").unwrap();
+    assert_eq!(pass(&["not a manifest"]), both);
+    fs::remove_file(&manifest).unwrap();
+    assert_eq!(pass(&["NoManifest"]), both);
+    assert_eq!(pass(&["NoManifest"]), [(1, 0)]);
+    assert!(filed.join("x.scip").is_file());
 }
 
 /// And whatever else is seen of the commit in between starts the count anew.
 #[test]
-fn a_missing_manifest_withdraws_after_two_passes_running() {
+fn a_missing_directory_withdraws_after_two_passes_running() {
     let fx = Fx::new();
     let publisher = start(&fx.dir);
     let both = [(0, 0), (1, 0)];
