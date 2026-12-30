@@ -4407,6 +4407,110 @@ fn a_class_with_no_ref_tells_nothing_of_a_disabled_repo() {
     assert_eq!(skips(v, "repo_unavailable").len(), 1, "{v}");
 }
 
+/// [`synced_core`] on the lean arm, with the navigation tools.
+fn lean_core(f: &Fx, store: Arc<MemPermStore>) -> Core {
+    let c = clock();
+    let vis = SyncedVisibility::new(
+        store,
+        c.clone(),
+        SyncedConfig {
+            max_staleness: Duration::from_secs(86_400),
+            host_max_staleness: Default::default(),
+            public_visible_to_all: true,
+            cache_ttl: Duration::from_secs(30),
+            mirrors_root: f.root.clone(),
+        },
+    );
+    let lean = lanternfish_server::toolset::Arm::Lean;
+    let toolset = lanternfish_server::toolset::Toolset::new(lean, None).unwrap();
+    Core::with_config(
+        Arc::new(StaticSource::new(f.snap.clone())),
+        Arc::new(vis),
+        c,
+        CoreConfig {
+            toolset: toolset.with_nav(true).unwrap(),
+            ..nav_config()
+        },
+    )
+}
+
+/// The lean arm's status line counts disabled repositories. To callers whose
+/// access is by class, and who hold no class that a ref of a disabled one is
+/// in, every whole answer (text, JSON, error) that names it is that for a
+/// name nobody has, and that of a server where it is not disabled. A reader
+/// of a class that a ref is in is told.
+#[test]
+fn a_lean_answer_tells_a_class_reader_nothing_of_a_hidden_disabled_repo() {
+    let f = fixture();
+    let fork = &f.keys["fixtures/alpha-fork"];
+    let w = |off: bool| {
+        let m = world(f, Variant::Base);
+        // dave: a class that no ref is in, and a repository to read.
+        // erin: a class that was taken away since.
+        m.link("dave", &hid("ge"), "202");
+        m.user_snapshot(&hid("ge"), "202", t0(), true, &[class(fork, "c9")]);
+        m.explicit("dave", &unit(&f.keys["fixtures/edge"]), None);
+        m.link("erin", &hid("ge"), "203");
+        m.user_snapshot(&hid("ge"), "203", t0(), true, &[class(fork, "c1")]);
+        m.user_snapshot(&hid("ge"), "203", t0(), true, &[]);
+        if off {
+            m.host_off(fork, Some(HostOff::Disabled));
+        }
+        lean_core(f, m)
+    };
+    let calls = |repo: &str| {
+        let mut all = vec![
+            ("search_code", json!({"query": "func"})),
+            ("glob", json!({"pattern": "**"})),
+            ("list_repos", json!({})),
+            ("list_repos", json!({"match": repo})),
+            ("list_refs", json!({"repo": repo})),
+            ("read_file", json!({"repo": repo, "path": "README.md"})),
+            (
+                "search_code",
+                json!({"query": format!("repo:{repo} func"), "syntax": "zoekt"}),
+            ),
+        ];
+        for repos in [json!([repo]), json!([repo, "fixtures/edge"])] {
+            let scope = json!({"repos": repos});
+            all.push(("search_code", json!({"query": "func", "scope": scope})));
+            all.push(("glob", json!({"pattern": "**", "scope": scope})));
+        }
+        for tool in ["lf_nav_definitions", "lf_nav_references"] {
+            all.push((tool, json!({"symbol": "main"})));
+            all.push((tool, json!({"symbol": "main", "repo": repo})));
+            all.push((tool, json!({"symbol": "main", "repos": [repo]})));
+        }
+        all
+    };
+    // As long as the other name, and in no repository's.
+    let (named, nobodys) = (calls("fixtures/alpha-fork"), calls("fixtures/alpha-none"));
+    let (off, on) = (w(true), w(false));
+    for who in ["dave", "erin"] {
+        let got = run(&off, who, &named);
+        if let Some(d) = first_diff(&run(&on, who, &named), &got, &named) {
+            panic!("{who} learned of the disabled repo:\n{d}");
+        }
+        let missing = run(&off, who, &nobodys);
+        for ((a, b), (tool, args)) in got.iter().zip(&missing).zip(&named) {
+            let a = a.to_string();
+            assert!(!a.contains("disabled"), "{who}: {tool} {args}: {a}");
+            let a = a.replace("fixtures/alpha-fork", "fixtures/alpha-none");
+            assert_eq!(a, b.to_string(), "{who}: {tool} {args}");
+        }
+    }
+    // The control: every call is over it for who can see it.
+    for (v, (tool, args)) in run(&off, TARGET, &named).iter().zip(&named) {
+        let text = v["text"].as_str().unwrap();
+        assert!(text.contains("reports it disabled"), "{tool} {args}: {v}");
+        if v.get("ok").is_some() {
+            let mut lines = text.lines().filter(|l| l.starts_with("answer: "));
+            let line = lines.next().unwrap();
+            assert!(line.contains("; 1 repo unavailable ("), "{tool}: {line}");
+        }
+    }
+}
+
 /// Shorthand for the held states with nothing served (excluded,
 /// quarantined on the first fetch): `fixtures/omega` names the store-only
 /// `ga/fixtures/omega` and answers its hold under its full id, for the

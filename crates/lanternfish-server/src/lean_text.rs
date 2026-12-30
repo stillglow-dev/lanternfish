@@ -544,6 +544,28 @@ fn not_searched(env: &Value) -> Vec<String> {
     out
 }
 
+/// The repositories in scope that their code host disabled, which leave the
+/// verdict as it is ([`NOTHING_TO_SEARCH`]): why there are no rows of them,
+/// in the words of their entries.
+fn disabled_repos(env: &Value) -> Option<String> {
+    let all = rows(&env["skipped"]);
+    let many = all.iter().filter(|e| kind(e) == DISABLED).count() as u64;
+    // The entries an overflow stands for may be of more of them.
+    let least = match all.iter().any(|e| s(e, "reason") == "overflow") {
+        true => "at least ",
+        false => "",
+    };
+    let why = match many {
+        0 => return None,
+        1 => "its code host reports it disabled",
+        _ => "their code hosts report them disabled",
+    };
+    Some(format!(
+        "{least}{} unavailable ({why})",
+        count(many, "repo")
+    ))
+}
+
 /// Is `e` the entry of a lone row that is larger than an answer may be, and
 /// so has lost lines to the size cap?
 fn row_over_the_cap(e: &Value) -> bool {
@@ -608,12 +630,13 @@ fn ways_on(args: &Value, env: &Value) -> Vec<String> {
     out
 }
 
-/// The status line of `env`, `tool`'s answer to `args`: the verdict, for
-/// the tools with grouped rows what the answer is over and what it leaves
-/// out, and last the hint of the cut. `text_cut`: the text does not hold the
-/// whole answer.
+/// The status line of `env`, `tool`'s answer to `args`: the verdict, the
+/// repositories their code host disabled ([`disabled_repos`]), for the tools
+/// with grouped rows what the answer is over and what it leaves out, and last
+/// the hint of the cut. `text_cut`: the text does not hold the whole answer.
 pub(crate) fn status(tool: &str, args: &Value, env: &Value, text_cut: bool) -> String {
     let mut out = vec![verdict(tool, args, env, text_cut)];
+    out.extend(disabled_repos(env));
     if grouped(tool) {
         let all = rows(&env["results"]);
         let counts = tool == "search_code"
@@ -860,21 +883,11 @@ mod tests {
         }
         use crate::alt::ShortfallKind as Alt;
         use lanternfish_core::SkipReason as File;
-        let alt = [
-            Alt::Budget,
-            Alt::RefNotIndexed,
-            Alt::NotIndexed,
-            Alt::BackendError,
-        ];
-        let files = [
-            File::Submodule,
-            File::Symlink,
-            File::UnsupportedMode,
-            File::NonUtf8Path,
-            File::TooLarge,
-            File::Binary,
-            File::LfsPointer,
-            File::Excluded,
+        // (A new variant does not compile until it is named here.)
+        let alt = every_variant![Alt: Budget, RefNotIndexed, NotIndexed, BackendError];
+        let files = every_variant![
+            File: Submodule, Symlink, UnsupportedMode, NonUtf8Path, TooLarge, Binary, LfsPointer,
+            Excluded
         ];
         found.extend(alt.map(|k| k.reason().to_owned()));
         found.extend(files.map(|r| crate::trees::reason_name(r).to_owned()));
@@ -912,6 +925,10 @@ mod tests {
             entry(&crate::meta::Skipped::new(reason, at, "refs", hint.into()))
         };
         let gone = |why| entry(&crate::core::unavailable_skip("h/a", why));
+        let hosts = every_variant![Unavailable: Disabled, NoCloneUrl].map(|why| match why {
+            Unavailable::Disabled => (gone(why), DISABLED, false),
+            Unavailable::NoCloneUrl => (gone(why), "repo_unavailable", true),
+        });
         for (e, is, short) in [
             (
                 of("no_visible_default", crate::core::NO_REFS_HINT),
@@ -923,9 +940,10 @@ mod tests {
                 "no_visible_default",
                 true,
             ),
-            (gone(Unavailable::Disabled), DISABLED, false),
-            (gone(Unavailable::NoCloneUrl), "repo_unavailable", true),
-        ] {
+        ]
+        .into_iter()
+        .chain(hosts)
+        {
             assert_eq!((kind(&e), is_shortfall(&e)), (is, short), "{e}");
         }
         for r in crate::meta::PATH_ONLY_REASONS {

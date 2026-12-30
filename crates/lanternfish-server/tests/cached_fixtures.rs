@@ -254,16 +254,24 @@ fn stay(dir: &Path) {
     let _ = std::io::read_to_string(std::io::stdin());
 }
 
-fn wait_for(p: &Path) {
-    let since = std::time::Instant::now();
-    while !p.exists() {
-        assert!(since.elapsed() < LIMIT, "no {}", p.display());
+/// Wait until `child` has made the file `p`, however long that takes: only a
+/// child that ended without it fails the test.
+fn wait_for(p: &Path, child: &mut Child) {
+    loop {
+        // Asked first: a child may make the file and end between the two.
+        let ended = child.try_wait().unwrap();
+        if p.exists() {
+            return;
+        }
+        assert!(ended.is_none(), "no {}: {ended:?}", p.display());
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-/// Far more than any step here takes: what is not done by then hangs.
-const LIMIT: Duration = Duration::from_secs(60);
+/// What is not done by then hangs. No time that a slow machine may take: it
+/// is only a little less than the 30 minutes after which nextest stops a test
+/// (`.config/nextest.toml`), so that a hang is reported by its name.
+const LIMIT: Duration = Duration::from_secs(25 * 60);
 
 /// The order that hung: a caller finds no fixture; before it tries the
 /// exclusive lock another one builds the fixture, and has it in use from then
@@ -294,8 +302,8 @@ fn a_caller_that_comes_late_does_not_wait_for_the_users() {
                         .unwrap();
                     *other.borrow_mut() = Some(None);
                 } else {
-                    let c = child(THIS, &root, "");
-                    wait_for(&root.join("there"));
+                    let mut c = child(THIS, &root, "");
+                    wait_for(&root.join("there"), &mut c);
                     *other.borrow_mut() = Some(Some(c));
                 }
             };
@@ -367,7 +375,7 @@ fn a_builder_that_is_killed_leaves_no_half_fixture() {
         let dir = scratch();
         let at = dir.path().join("cache");
         let mut c = child(THIS, dir.path(), step);
-        wait_for(&dir.path().join("there"));
+        wait_for(&dir.path().join("there"), &mut c);
         // A caller that comes while the builder hangs is not let in, and
         // does not wait for ever.
         if again && step != "Missing" {
@@ -399,10 +407,83 @@ fn a_builder_that_is_killed_leaves_no_half_fixture() {
     }
 }
 
+/// The file `p`, locked exclusive. A lock that was just let go may be refused
+/// for a moment: a child that another test of this program starts holds a copy
+/// of the handle between `fork` and `exec`.
+fn lock_within(p: &Path, limit: Duration) -> std::fs::File {
+    let f = std::fs::File::open(p).unwrap();
+    let since = std::time::Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return f,
+            Err(std::fs::TryLockError::WouldBlock) => assert!(
+                since.elapsed() < limit,
+                "{} is still locked after {limit:?}: another process, or another handle of \
+                 this one, holds it",
+                p.display()
+            ),
+            Err(std::fs::TryLockError::Error(e)) => panic!("{}: {e}", p.display()),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A lock that is let go in time is got, and one that is not is named.
+#[test]
+fn a_lock_that_stays_held_is_named() {
+    let dir = scratch();
+    let p = dir.path().join("x.in-use");
+    let holder = std::fs::File::create(&p).unwrap();
+    holder.try_lock().unwrap();
+    let get = || lock_within(&p, Duration::from_millis(100));
+    let e = std::panic::catch_unwind(get).unwrap_err();
+    let e = e.downcast::<String>().unwrap();
+    assert!(e.contains(p.to_str().unwrap()), "{e}");
+    assert!(e.contains("still locked after 100ms"), "{e}");
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            holder.unlock().unwrap();
+        });
+        lock_within(&p, LIMIT);
+    });
+}
+
+/// The time that the message `e` says was waited, in milliseconds.
+fn waited_ms(e: &str) -> f64 {
+    let (_, rest) = e.split_once(": waited ").unwrap_or_else(|| panic!("{e}"));
+    let (time, _) = rest.split_once(", the limit is ").unwrap();
+    let unit = time.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let number: f64 = time[..time.len() - unit.len()].parse().unwrap();
+    // The units of a `Duration` as `{:?}` writes it.
+    let ms = match unit {
+        "ns" => 1e-6,
+        "µs" => 1e-3,
+        "ms" => 1.0,
+        "s" => 1e3,
+        _ => panic!("{time}"),
+    };
+    number * ms
+}
+
 /// Whoever cannot get a fixture fails in the end, and says which fixture and
 /// which lock file.
 #[test]
 fn a_caller_that_waits_too_long_says_for_what() {
+    says_for_what_it_waited(Duration::ZERO);
+}
+
+/// It says so however long it took: a machine may stand still for longer than
+/// the limit.
+#[test]
+fn a_caller_that_stood_still_says_for_what_it_waited() {
+    says_for_what_it_waited(Duration::from_millis(1_100));
+}
+
+/// A caller that stands still for `stall` before its first attempt at the
+/// lock, which another one holds.
+fn says_for_what_it_waited(stall: Duration) {
+    let limit = Duration::from_millis(200);
     let dir = scratch();
     let at = dir.path().canonicalize().unwrap();
     let error = |cache: &Cache| {
@@ -423,13 +504,13 @@ fn a_caller_that_waits_too_long_says_for_what() {
             let mut all = std::fs::read_dir(&at).unwrap().map(|e| e.unwrap().path());
             let lock = all.find(|p| p.extension().is_some_and(|x| x == "in-use"));
             let lock = lock.unwrap();
-            let f = std::fs::File::open(&lock).unwrap();
-            f.try_lock().unwrap();
+            let f = lock_within(&lock, LIMIT);
             *held = Some((lock, f));
+            std::thread::sleep(stall);
         }
     };
     let cache = Cache {
-        wait: Duration::from_millis(200),
+        wait: limit,
         step: &step,
         ..Cache::new(&at)
     };
@@ -439,6 +520,13 @@ fn a_caller_that_waits_too_long_says_for_what() {
     let fixture = lock.strip_suffix(".in-use").unwrap();
     assert!(e.contains(&format!("the fixture {fixture} ")), "{e}");
     assert!(e.contains(&format!("{lock} is locked")), "{e}");
+    // How long it waited and what the limit was, and what to do about it.
+    // It is the time measured, so nothing bounds it from above.
+    let least = limit.max(stall).as_millis() as f64;
+    assert!(waited_ms(&e) >= least, "{e}");
+    assert!(e.contains(&format!("the limit is {limit:?}")), "{e}");
+    assert!(e.contains(&format!("`lsof {lock}`")), "{e}");
+    assert!(e.contains("raise `WAIT`"), "{e}");
     cached::remove_dir(dir.path());
 }
 
@@ -522,7 +610,7 @@ fn a_fixture_of_a_name_that_is_gone_goes_too() {
     assert_eq!(count(), 4, "six days: kept");
 
     let mut user = child(THIS, dir.path(), "stays");
-    wait_for(&dir.path().join("there"));
+    wait_for(&dir.path().join("there"), &mut user);
     age_by(&gone, 8);
     build("b");
     assert_eq!(count(), 4, "in use: kept");
@@ -534,9 +622,45 @@ fn a_fixture_of_a_name_that_is_gone_goes_too() {
     cached::remove_dir(dir.path());
 }
 
+/// A hash of every file under `root`, by its path, with `root` itself taken
+/// out of the bytes: as it is given, and without the links in it, as git
+/// writes it to `FETCH_HEAD`. Not the worktrees that `make_corpus` commits
+/// from (`work`): their index holds times.
+fn content(root: &Path) -> String {
+    fn walk(root: &Path, dir: &Path, names: &regex::bytes::Regex, h: &mut blake3::Hasher) {
+        let mut all: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        all.sort();
+        for p in all {
+            if p.is_dir() {
+                if p.file_name().unwrap() != "work" {
+                    walk(root, &p, names, h);
+                }
+                continue;
+            }
+            let bytes = std::fs::read(&p).unwrap();
+            let bytes = names.replace_all(&bytes, &b"ROOT"[..]);
+            let name = p.strip_prefix(root).unwrap().to_str().unwrap();
+            for part in [name.as_bytes(), &bytes] {
+                h.update(&(part.len() as u64).to_le_bytes());
+                h.update(part);
+            }
+        }
+    }
+    let resolved = root.canonicalize().unwrap();
+    let names = [root, &resolved].map(|p| regex::escape(p.to_str().unwrap()));
+    let names = regex::bytes::Regex::new(&names.join("|")).unwrap();
+    let mut h = blake3::Hasher::new();
+    walk(root, root, &names, &mut h);
+    h.finalize().to_string()
+}
+
 /// No git configuration of the user or the machine changes a fixture, by
 /// whichever way it is named, also through `include.path`: so the key does
-/// not hold it.
+/// not hold it. Nor does it matter whether the way to the fixture leads
+/// through a link.
 #[test]
 fn the_users_git_config_changes_no_fixture() {
     const THIS: &str = "the_users_git_config_changes_no_fixture";
@@ -547,7 +671,11 @@ fn the_users_git_config_changes_no_fixture() {
             std::fs::create_dir_all(&d).unwrap();
             d
         };
-        let files = vec![("a.txt", "one\n".to_owned())];
+        // What attributes and `core.autocrlf` would rewrite.
+        let files = vec![
+            ("a.txt", "one\n".to_owned()),
+            ("b.txt", "two\r\nthree\r\n$Id$\n".to_owned()),
+        ];
         let specs = vec![("t/a", "main", vec![("main", files)])];
         let own = corpus::make_corpus(&sub("corpus"), "t", specs);
         let script = cached::run_script(&fixtures::script_path(), &sub("script"));
@@ -557,6 +685,7 @@ fn the_users_git_config_changes_no_fixture() {
             ids.extend(r.refs.iter().map(|r| format!("{} {}", r.name, r.commit)));
         }
         ids.extend([format!("{:?}", history.commits), history.main]);
+        ids.push(format!("content {}", content(&out)));
         std::fs::write(out.join("ids"), ids.join("\n")).unwrap();
         return;
     }
@@ -564,7 +693,25 @@ fn the_users_git_config_changes_no_fixture() {
     let home = dir.path().join("home");
     std::fs::create_dir_all(home.join(".config/git")).unwrap();
     // It adds a line to every commit, and so changes every commit id.
-    let extra = "[i18n]\n\tcommitEncoding = ISO-8859-1\n";
+    let mut extra = "[i18n]\n\tcommitEncoding = ISO-8859-1\n".to_owned();
+    // These change the bytes of a blob, leave files out of a commit, or make
+    // another kind of repository. The attributes and the ignore file are
+    // named here and lie where git looks without being told.
+    let at = home.join(".config/git");
+    std::fs::write(
+        at.join("attributes"),
+        "* text eol=crlf ident filter=upper\n",
+    )
+    .unwrap();
+    std::fs::write(at.join("ignore"), "*.txt\n").unwrap();
+    extra.push_str(&format!(
+        "[core]\n\tattributesFile = {0}/attributes\n\texcludesFile = {0}/ignore\n\
+         \tautocrlf = true\n\teol = crlf\n\
+         [init]\n\tdefaultBranch = theirs\n\tdefaultObjectFormat = sha256\n\
+         \tdefaultRefFormat = reftable\n\
+         [filter \"upper\"]\n\tclean = tr a-z A-Z\n",
+        at.display()
+    ));
     std::fs::write(home.join("extra"), extra).unwrap();
     let config = "[include]\n\tpath = extra\n";
     for f in [".gitconfig", ".config/git/config"] {
@@ -575,10 +722,14 @@ fn the_users_git_config_changes_no_fixture() {
         )
         .unwrap();
     }
-    let run = |step: &str, theirs: bool| {
+    let real = dir.path().join("real");
+    let link = dir.path().join("link");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let run = |at: &Path, step: &str, theirs: bool| {
         let mut c = Command::new(std::env::current_exe().unwrap());
         c.args(["--exact", THIS]);
-        c.env(DIR, dir.path()).env(STEP, step);
+        c.env(DIR, at).env(STEP, step);
         if theirs {
             c.env("HOME", &home)
                 .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -589,11 +740,95 @@ fn the_users_git_config_changes_no_fixture() {
                 .env("GIT_CONFIG_VALUE_0", home.join("extra"));
         }
         assert!(c.status().unwrap().success());
-        std::fs::read_to_string(dir.path().join(step).join("ids")).unwrap()
+        std::fs::read_to_string(at.join(step).join("ids")).unwrap()
     };
-    let plain = run("plain", false);
+    let plain = run(&real, "plain", false);
     assert!(plain.lines().count() > 5);
-    assert_eq!(run("theirs", true), plain);
+    assert_eq!(run(&real, "theirs", true), plain);
+    assert_eq!(run(&link, "plain-by-link", false), plain);
+    assert_eq!(run(&link, "theirs-by-link", true), plain);
+}
+
+/// The product's git reads the system's attributes file, which no variable
+/// turns off for it, wherever that git was built to look: the key holds the
+/// file that this git names, not one at a fixed place.
+#[test]
+fn the_system_attributes_of_the_products_git_are_in_the_key() {
+    const THIS: &str = "the_system_attributes_of_the_products_git_are_in_the_key";
+    if let Some((dir, step)) = started() {
+        let d = small(&dir.join("cache"), "one");
+        let name = d.file_name().unwrap().to_str().unwrap();
+        std::fs::write(dir.join(step), name).unwrap();
+        return;
+    }
+    let dir = scratch();
+    let attributes = dir.path().join("etc-gitattributes");
+    let git = dir.path().join("git");
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *GIT_ATTR_SYSTEM*) echo '{}';; *) exec '{}' \"$@\";; esac\n",
+        attributes.display(),
+        lanternfish_core::git::git_binary().display()
+    );
+    std::fs::write(&git, script).unwrap();
+    std::fs::set_permissions(&git, PermissionsExt::from_mode(0o755)).unwrap();
+    let key = |step: &str| {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", THIS]).env("LANTERNFISH_GIT", &git);
+        c.env(DIR, dir.path()).env(STEP, step);
+        assert!(c.status().unwrap().success());
+        let name = std::fs::read_to_string(dir.path().join(step)).unwrap();
+        // `<name>.<key>.<random>`.
+        name.split('.').nth(1).unwrap().to_owned()
+    };
+    let none = key("none");
+    assert_eq!(key("none-again"), none);
+    std::fs::write(&attributes, "* -text\n").unwrap();
+    let one = key("one");
+    std::fs::write(&attributes, "* text eol=crlf\n").unwrap();
+    let other = key("other");
+    assert!(none != one && one != other && none != other);
+    cached::remove_dir(dir.path());
+}
+
+/// A git that is too old to name the system's attributes file fails a test
+/// with the version that is needed and the one that was found.
+#[test]
+fn a_git_that_is_too_old_is_named_with_the_version_needed() {
+    const THIS: &str = "a_git_that_is_too_old_is_named_with_the_version_needed";
+    if let Some((dir, _)) = started() {
+        small(&dir.join("cache"), "one");
+        return;
+    }
+    let dir = scratch();
+    let git = dir.path().join("git");
+    let run = |version: &str| {
+        // As git 2.39 answers a variable it does not know.
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *--version*) echo 'git version {version}';; \
+             *) echo 'usage: git var (-l | <variable>)' >&2; exit 129;; esac\n"
+        );
+        std::fs::write(&git, script).unwrap();
+        std::fs::set_permissions(&git, PermissionsExt::from_mode(0o755)).unwrap();
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", THIS, "--nocapture"]);
+        c.env("LANTERNFISH_GIT", &git);
+        let out = c.env(DIR, dir.path()).env(STEP, "").output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let (major, minor) = lanternfish_core::git::MIN_GIT;
+    let needed = format!("need git {major}.{minor} or later");
+    let old = run("2.39.5 (Apple Git-154)");
+    assert!(old.contains(&needed), "{old}");
+    assert!(
+        old.contains("is git version 2.39.5 (Apple Git-154)"),
+        "{old}"
+    );
+    assert!(old.contains(git.to_str().unwrap()), "{old}");
+    // One that is new enough fails for another reason, which is git's own.
+    let new = run(&format!("{major}.{minor}.0"));
+    assert!(!new.contains(&needed), "{new}");
+    assert!(new.contains("usage: git var"), "{new}");
 }
 
 /// Every git that a program with cached fixtures runs itself is the one of
