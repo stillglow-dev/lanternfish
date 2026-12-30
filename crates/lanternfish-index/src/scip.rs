@@ -16,7 +16,8 @@
 //!   index serves the commit it is filed under and no other, whatever their
 //!   trees have in common.
 //! - A definition's place is checked again when it is asked for: a path must
-//!   be in the listing asked about, with the blob it was bound to.
+//!   be in the listing asked about, with the content id it was bound to.
+//!   [`lookup`] is the only way to a place.
 //! - No symbol string is kept. A symbol is a number, given in order of its
 //!   definitions' places, and only symbols with a definition have one.
 //!
@@ -54,9 +55,12 @@
 //! file that changed; only the decoding and binding are saved.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::io::Read;
 use std::ops::Range;
 use std::sync::{Arc, Weak};
 
+use lanternfish_core::BlobKey;
 use lanternfish_nav::scip::{
     self, DropReason, Lines, PositionEncoding, ScipDocument, ScipError, ScipLimits, TextEncoding,
     role,
@@ -70,9 +74,11 @@ pub const MAX_DEFINITIONS: usize = 5_000_000;
 pub const MAX_COMMIT_BYTES: usize = 1 << 30;
 /// Most bytes of a file that a document is bound to.
 pub const MAX_BLOB_BYTES: usize = 16 << 20;
+/// Most places of one label. One with more is [`Label::TooMany`].
+pub const MAX_PLACES: usize = 1000;
 
 /// The rules above and their limits. A change to either is another scheme.
-const SCHEME: &str = "scip-bind-1";
+const SCHEME: &str = "scip-bind-2";
 
 /// The limits of a preparation. Production uses the default ones only.
 #[derive(Debug, Clone, Copy)]
@@ -96,19 +102,27 @@ impl Default for Limits {
 
 // ----------------------------------------------------------------- listing
 
-/// A commit's files in a generation, as (path, blob). What is in it depends
-/// on the generation's content rules, never on a caller.
+/// A commit's files in a generation, as (path, content id). What is in it
+/// depends on the generation's content rules, never on a caller.
+///
+/// **The content id must be a content address:** one id, the same bytes, on
+/// every read. What is remembered of an index is found again by the paths
+/// and ids alone, and nothing is read then. [`BlobKey`] is that: git's object
+/// id, a hash of the content (`crates/lanternfish-core/src/blob.rs:70`), which
+/// a generation gives for a document as `Generation::blob_key`
+/// (`crates/lanternfish-index/src/generation.rs:952`). An engine-local number
+/// such as `BlobId` is none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
-    /// By path.
-    files: Vec<(String, String)>,
+    /// (path, content id), by path.
+    files: Vec<(String, BlobKey)>,
     identity: [u8; 32],
 }
 
 impl Listing {
     /// The listing of `files`, in any order; none when a path is there
     /// twice.
-    pub fn new(files: impl IntoIterator<Item = (String, String)>) -> Option<Listing> {
+    pub fn new(files: impl IntoIterator<Item = (String, BlobKey)>) -> Option<Listing> {
         let mut files: Vec<_> = files.into_iter().collect();
         files.sort_unstable();
         if files.windows(2).any(|w| w[0].0 == w[1].0) {
@@ -116,23 +130,46 @@ impl Listing {
         }
         let mut h = blake3::Hasher::new_derive_key("lanternfish scip listing v1");
         h.update(&(files.len() as u64).to_le_bytes());
-        for part in files.iter().flat_map(|(path, blob)| [path, blob]) {
-            h.update(&(part.len() as u64).to_le_bytes());
-            h.update(part.as_bytes());
+        for (path, content_id) in &files {
+            for part in [path, &content_id.to_string()] {
+                h.update(&(part.len() as u64).to_le_bytes());
+                h.update(part.as_bytes());
+            }
         }
         let identity = *h.finalize().as_bytes();
         Some(Listing { files, identity })
     }
 
-    /// The blob at `path`.
-    pub fn blob(&self, path: &str) -> Option<&str> {
+    /// The content id of the file at `path`.
+    pub fn content_id(&self, path: &str) -> Option<&BlobKey> {
         let at = self.files.binary_search_by(|f| f.0.as_str().cmp(path));
-        at.ok().map(|i| self.files[i].1.as_str())
+        at.ok().map(|i| &self.files[i].1)
     }
 
-    /// A hash of every (path, blob), each length first.
+    /// A hash of every (path, content id), each length first.
     pub fn identity(&self) -> &[u8; 32] {
         &self.identity
+    }
+}
+
+/// One commit of one repository as one generation lists it: what is prepared
+/// and what is asked about. Make it once, from one row, and pass it whole:
+/// its three parts belong together (see [`lookup`]).
+#[derive(Debug, Clone, Copy)]
+pub struct View<'a> {
+    repo: &'a str,
+    commit: &'a str,
+    listing: &'a Listing,
+}
+
+impl<'a> View<'a> {
+    /// `listing` is the generation's listing of `commit` in `repo`.
+    pub fn new(repo: &'a str, commit: &'a str, listing: &'a Listing) -> View<'a> {
+        View {
+            repo,
+            commit,
+            listing,
+        }
     }
 }
 
@@ -147,6 +184,10 @@ pub enum Dropped {
     OtherText,
     /// A range that is none, or does not land in the file.
     BadRange,
+    /// It does not say what its positions count, and a range is after a
+    /// character that the encodings count differently. Where every encoding
+    /// fails the range, it is [`Dropped::BadRange`].
+    UnknownEncoding,
     /// A range on a line that is not UTF-8, counted in UTF-16 or UTF-32.
     NotUtf8,
     /// A range that indexers count differently: on the first line after a
@@ -178,8 +219,9 @@ pub enum Refusal {
 /// Why nothing of a commit is used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
-    /// Its indexes come to more than [`MAX_COMMIT_BYTES`].
-    TooLarge,
+    /// Its indexes come to more than [`MAX_COMMIT_BYTES`]. With the name and
+    /// reason of each index refused before that was seen.
+    TooLarge(Vec<(String, Refusal)>),
     /// Every index was refused: each one's name and why.
     Indexes(Vec<(String, Refusal)>),
 }
@@ -200,7 +242,7 @@ pub enum Outcome {
 pub enum PrepareError {
     #[error("the index store: {0:?}")]
     Store(StoreError),
-    /// A listed blob could not be read.
+    /// A listed blob could not be read, or one content id had two contents.
     #[error("a listed blob: {0}")]
     Blob(anyhow::Error),
 }
@@ -219,7 +261,9 @@ pub struct Occurrence {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundFile {
     pub path: String,
-    pub blob: String,
+    pub content_id: BlobKey,
+    /// BLAKE3 of the bytes it was bound to.
+    pub digest: [u8; 32],
     /// Sorted; a range and symbol once.
     pub occurrences: Vec<Occurrence>,
 }
@@ -239,21 +283,26 @@ pub struct IndexData {
     pub files: Vec<BoundFile>,
     /// Each symbol's definitions, in order.
     pub definitions: Vec<Vec<Definition>>,
-    /// Documents not used, by reason.
+    /// Documents not used, by reason. For the operator's log only, never to
+    /// be served: [`Dropped::NoFile`] counts files that are withheld.
     pub dropped: BTreeMap<Dropped, u64>,
-    /// Occurrences of bound documents that are not kept.
+    /// Occurrences of bound documents that are not kept. For the operator's
+    /// log only, as `dropped` is.
     pub unkept: u64,
-    /// Kept definitions whose bytes are not their symbol's own name.
-    pub renamed: u64,
 }
 
 impl IndexData {
+    fn file(&self, path: &str) -> Option<&BoundFile> {
+        let at = self.files.binary_search_by(|f| f.path.as_str().cmp(path));
+        at.ok().map(|i| &self.files[i])
+    }
+
     /// The memory this takes, near enough, and the same for equal data.
     fn bytes(&self) -> usize {
         let files = self.files.iter().map(|f| {
             size_of::<BoundFile>()
                 + f.path.len()
-                + f.blob.len()
+                + f.content_id.oid().len()
                 + f.occurrences.len() * size_of::<Occurrence>()
         });
         let definitions = self
@@ -264,8 +313,9 @@ impl IndexData {
     }
 }
 
-/// The precise data of one commit of one repository.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The precise data of one commit of one repository. Its places come out of
+/// [`lookup`] only; `Debug` shows counts.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Prepared {
     repo: String,
     commit: String,
@@ -275,15 +325,79 @@ pub struct Prepared {
 }
 
 impl Prepared {
-    /// The indexes used, by name.
+    /// The indexes used, by name, with every path and place and no check of
+    /// the listing (tests).
+    #[cfg(feature = "test-seams")]
     pub fn indexes(&self) -> impl Iterator<Item = (&str, &IndexData)> {
         self.indexes.iter().map(|(n, d)| (n.as_str(), &**d))
+    }
+
+    /// How many documents of each index used were dropped, by reason. For
+    /// the operator's log only, never to be served: [`Dropped::NoFile`]
+    /// counts files that are withheld.
+    pub fn dropped(&self) -> impl Iterator<Item = (&str, &BTreeMap<Dropped, u64>)> {
+        self.indexes.iter().map(|(n, d)| (n.as_str(), &d.dropped))
+    }
+
+    /// BLAKE3 of the bytes that the file at `path` was bound to; none when no
+    /// index bound it or `view` is not what was prepared.
+    pub fn content_digest(&self, view: View<'_>, path: &str) -> Option<&[u8; 32]> {
+        if !self.is_of(view) {
+            return None;
+        }
+        self.indexes
+            .iter()
+            .find_map(|(_, d)| d.file(path))
+            .map(|f| &f.digest)
+    }
+
+    fn is_of(&self, view: View<'_>) -> bool {
+        self.repo == view.repo
+            && self.commit == view.commit
+            && self.listing == view.listing.identity
+    }
+
+    /// Whether each content id was bound to the same bytes everywhere, in
+    /// data made now and in data that was held.
+    fn one_content_per_id(&self) -> bool {
+        let mut seen: HashMap<&BlobKey, &[u8; 32]> = HashMap::new();
+        let mut files = self.indexes.iter().flat_map(|(_, d)| &d.files);
+        files.all(|f| *seen.entry(&f.content_id).or_insert(&f.digest) == &f.digest)
     }
 
     /// The indexes not used, by name.
     pub fn refused(&self) -> &[(String, Refusal)] {
         &self.refused
     }
+}
+
+impl fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Prepared")
+            .field("indexes", &self.indexes.len())
+            .field("refused", &self.refused.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a call of [`Preparer::prepare`] found out on the way, for the
+/// operator's log. It depends on symbols' names, so it is no part of
+/// [`Prepared`] and is never stored or served.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Report {
+    /// The indexes that this call bound, by name. One whose data was still
+    /// held is not here.
+    pub bound: Vec<IndexReport>,
+}
+
+/// One index in a [`Report`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexReport {
+    pub name: String,
+    /// Kept definitions whose bytes are not their symbol's own name.
+    pub renamed: u64,
+    /// Bytes of tokens that were hashed: at most those of the files.
+    pub token_bytes: u64,
 }
 
 // --------------------------------------------------------------- preparing
@@ -299,13 +413,38 @@ struct Key {
     listing: [u8; 32],
 }
 
-/// Prepares commits. It remembers, in memory, which indexes were refused,
-/// and shares the data of those that are still held somewhere.
-#[derive(Debug, Default)]
+/// Everything the refusal of a whole commit depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CommitKey {
+    repo: String,
+    commit: String,
+    scheme: &'static str,
+    listing: [u8; 32],
+    /// Each index's name, size, hash and root, by name.
+    indexes: Vec<(String, u64, [u8; 32], String)>,
+}
+
+/// Prepares commits. It remembers, in memory, which indexes and commits were
+/// refused, and shares the data of those that are still held somewhere.
+/// `Debug` shows counts: the keys name every repository.
+#[derive(Default)]
 pub struct Preparer {
     limits: Limits,
     refused: HashMap<Key, Refusal>,
+    /// The commits over [`Limits::commit_bytes`], with the indexes refused
+    /// before that was seen.
+    over: HashMap<CommitKey, Vec<(String, Refusal)>>,
     prepared: HashMap<Key, Weak<IndexData>>,
+}
+
+impl fmt::Debug for Preparer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Preparer")
+            .field("refused", &self.refused.len())
+            .field("over", &self.over.len())
+            .field("prepared", &self.prepared.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Preparer {
@@ -328,23 +467,64 @@ impl Preparer {
         let other = |k: &Key| k.repo != repo || k.commit != commit;
         self.refused.retain(|k, _| other(k));
         self.prepared.retain(|k, _| other(k));
+        self.over
+            .retain(|k, _| k.repo != repo || k.commit != commit);
     }
 
-    /// The precise data of `commit` of `repo`, whose files are `listing`.
-    /// `read_blob` gives the bytes of a listed blob.
-    pub fn prepare(
+    /// The precise data of `view`, and what the operator may log of making
+    /// it.
+    ///
+    /// `read_blob` opens the content of a listed id, which must be the same
+    /// bytes every time ([`Listing`]): data that is still held is given again
+    /// without reading any. No more than one byte over [`MAX_BLOB_BYTES`] is
+    /// read of it.
+    pub fn prepare<R: Read>(
         &mut self,
         store: &DirStore,
-        repo: &str,
-        commit: &str,
-        listing: &Listing,
-        mut read_blob: impl FnMut(&str) -> anyhow::Result<Vec<u8>>,
+        view: View<'_>,
+        mut read_blob: impl FnMut(&BlobKey) -> anyhow::Result<R>,
+    ) -> Result<(Outcome, Report), PrepareError> {
+        let most = self.limits.blob_bytes as u64;
+        let mut read = |id: &BlobKey| {
+            let mut bytes = Vec::new();
+            let blob = read_blob(id)?;
+            blob.take(most.saturating_add(1)).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        let mut report = Report::default();
+        let outcome = self.outcome(store, view, &mut read, &mut report)?;
+        Ok((outcome, report))
+    }
+
+    fn outcome(
+        &mut self,
+        store: &DirStore,
+        view: View<'_>,
+        read_blob: &mut dyn FnMut(&BlobKey) -> anyhow::Result<Vec<u8>>,
+        report: &mut Report,
     ) -> Result<Outcome, PrepareError> {
+        let View {
+            repo,
+            commit,
+            listing,
+        } = view;
         let filed = match store.commit(repo, commit).map_err(PrepareError::Store)? {
             Found::None => return Ok(Outcome::None),
             Found::Waiting(w) => return Ok(Outcome::Waiting(w)),
             Found::Ready(c) => c,
         };
+        let key = CommitKey {
+            repo: repo.to_string(),
+            commit: commit.to_string(),
+            scheme: SCHEME,
+            listing: listing.identity,
+            indexes: filed
+                .indexes()
+                .map(|i| (i.name.clone(), i.bytes, i.sha256, i.root.clone()))
+                .collect(),
+        };
+        // The files are still read below: one may have changed.
+        let known = self.over.get(&key).cloned();
         let mut out = Prepared {
             repo: repo.to_string(),
             commit: commit.to_string(),
@@ -353,7 +533,7 @@ impl Preparer {
             refused: Vec::new(),
         };
         let mut bytes_kept = 0usize;
-        let mut over = false;
+        let mut over = known.is_some();
         for index in filed.indexes() {
             if index.bytes > self.limits.reader.index_bytes as u64 {
                 // Not read, so not hashed: nothing of it is used.
@@ -370,7 +550,7 @@ impl Preparer {
             if over {
                 continue;
             }
-            match self.index(repo, commit, index, &bytes, listing, &mut read_blob)? {
+            match self.index(view, index, &bytes, read_blob, report)? {
                 Ok(data) => {
                     bytes_kept = bytes_kept.saturating_add(data.bytes());
                     out.indexes.push((index.name.clone(), data));
@@ -383,8 +563,14 @@ impl Preparer {
             }
         }
         Ok(if over {
-            Outcome::Refused(Refused::TooLarge)
+            let refused = known.unwrap_or(out.refused);
+            self.over.insert(key, refused.clone());
+            Outcome::Refused(Refused::TooLarge(refused))
         } else if !out.indexes.is_empty() {
+            if !out.one_content_per_id() {
+                let e = anyhow::anyhow!("one content id with two contents");
+                return Err(PrepareError::Blob(e));
+            }
             Outcome::Prepared(out)
         } else if !out.refused.is_empty() {
             Outcome::Refused(Refused::Indexes(out.refused))
@@ -397,20 +583,19 @@ impl Preparer {
     /// One index, whose `bytes` are those its manifest names.
     fn index(
         &mut self,
-        repo: &str,
-        commit: &str,
+        view: View<'_>,
         index: &ListedIndex,
         bytes: &[u8],
-        listing: &Listing,
-        read_blob: &mut dyn FnMut(&str) -> anyhow::Result<Vec<u8>>,
+        read_blob: &mut dyn FnMut(&BlobKey) -> anyhow::Result<Vec<u8>>,
+        report: &mut Report,
     ) -> Result<Result<Arc<IndexData>, Refusal>, PrepareError> {
         let key = Key {
-            repo: repo.to_string(),
-            commit: commit.to_string(),
+            repo: view.repo.to_string(),
+            commit: view.commit.to_string(),
             sha256: index.sha256,
             root: index.root.clone(),
             scheme: SCHEME,
-            listing: listing.identity,
+            listing: view.listing.identity,
         };
         if let Some(why) = self.refused.get(&key) {
             return Ok(Err(*why));
@@ -418,10 +603,14 @@ impl Preparer {
         if let Some(data) = self.prepared.get(&key).and_then(Weak::upgrade) {
             return Ok(Ok(data));
         }
-        let made = bind_index(bytes, &index.root, listing, &self.limits, read_blob)
+        let made = bind_index(bytes, &index.root, view.listing, &self.limits, read_blob)
             .map_err(PrepareError::Blob)?;
         Ok(match made {
-            Ok(data) => {
+            Ok((data, made)) => {
+                report.bound.push(IndexReport {
+                    name: index.name.clone(),
+                    ..made
+                });
                 let data = Arc::new(data);
                 self.prepared.retain(|_, d| d.strong_count() > 0);
                 self.prepared.insert(key, Arc::downgrade(&data));
@@ -453,6 +642,8 @@ struct Names {
     /// Each symbol's own name, where it has one.
     own: Vec<Option<String>>,
     tokens: HashMap<Box<[u8]>, u32>,
+    /// Bytes of tokens looked up, each hashed and compared once then.
+    token_bytes: u64,
 }
 
 impl Names {
@@ -477,6 +668,7 @@ impl Names {
     }
 
     fn token(&mut self, token: &[u8]) -> u32 {
+        self.token_bytes += token.len() as u64;
         if let Some(n) = self.tokens.get(token) {
             return *n;
         }
@@ -486,14 +678,23 @@ impl Names {
     }
 }
 
-/// Bind an index made in `root` to the files of `listing`.
+/// A document bound, with the rows that may be kept.
+struct BoundDoc {
+    path: String,
+    content_id: BlobKey,
+    digest: [u8; 32],
+    rows: Vec<Row>,
+}
+
+/// Bind an index made in `root` to the files of `listing`. The report has no
+/// name yet.
 fn bind_index(
     bytes: &[u8],
     root: &str,
     listing: &Listing,
     limits: &Limits,
-    read_blob: &mut dyn FnMut(&str) -> anyhow::Result<Vec<u8>>,
-) -> anyhow::Result<Result<IndexData, Refusal>> {
+    read_blob: &mut dyn FnMut(&BlobKey) -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<Result<(IndexData, IndexReport), Refusal>> {
     let read = match scip::read(bytes, &limits.reader) {
         Ok(r) => r,
         Err(ScipError::TooLarge(_)) => return Ok(Err(Refusal::TooLarge)),
@@ -537,7 +738,7 @@ fn bind_index(
             DropReason::TooMany => Dropped::TooMany,
         };
         let path = d.path.as_deref().filter(|_| why != Dropped::BadPath);
-        match path.map(|p| listing.blob(&place(p))) {
+        match path.map(|p| listing.content_id(&place(p))) {
             Some(None) => drop(Dropped::NoFile, false),
             Some(Some(_)) => drop(why, true),
             None => drop(why, false),
@@ -546,19 +747,23 @@ fn bind_index(
 
     let mut names = Names::default();
     let mut unkept = 0u64;
-    // The documents bound, with the rows that may be kept.
-    let mut bound: Vec<(String, String, Vec<Row>)> = Vec::new();
+    let mut bound: Vec<BoundDoc> = Vec::new();
     for doc in read.documents {
         let path = place(&doc.path);
-        let Some(blob) = listing.blob(&path) else {
+        let Some(content_id) = listing.content_id(&path) else {
             drop(Dropped::NoFile, false);
             continue;
         };
-        let content = read_blob(blob)?;
+        let content = read_blob(content_id)?;
         match bind_document(&doc, &content, limits, &mut names) {
             Ok(rows) => {
                 unkept += (doc.occurrences.len() - rows.len()) as u64;
-                bound.push((path, blob.to_string(), rows));
+                bound.push(BoundDoc {
+                    path,
+                    content_id: content_id.clone(),
+                    digest: *blake3::hash(&content).as_bytes(),
+                    rows,
+                });
             }
             Err(why) => drop(why, true),
         }
@@ -567,7 +772,7 @@ fn bind_index(
     if of_other_files * 10 > with_file {
         return Ok(Err(Refusal::Stale));
     }
-    bound.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    bound.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(Ok(keep(bound, names, dropped, unkept)))
 }
 
@@ -589,21 +794,21 @@ fn bind_document(
         return Err(Dropped::OtherText);
     }
     check_lines(doc, content)?;
-    let ranges = Lines::new(content).ranges(doc.encoding, doc.occurrences.iter().map(|o| o.range));
-    let mut at = Vec::with_capacity(ranges.len());
-    for (i, r) in ranges.into_iter().enumerate() {
-        let r = r.ok_or(Dropped::BadRange)?;
+    let mut at = Vec::with_capacity(doc.occurrences.len());
+    for (i, r) in byte_ranges(doc, content)?.into_iter().enumerate() {
         at.push((r.start, r.end, i));
     }
     at.sort_unstable();
     let mut local = HashMap::new();
     let mut rows = Vec::new();
     // The token at the last start looked at: each is scanned once, however
-    // many ranges begin there.
+    // many ranges begin there, and numbered once, however many are all of it.
     let mut run = 0..0;
+    let mut number = None;
     for (start, end, i) in at {
         if run.start != start || run.is_empty() {
             run = start..token_end(content, start);
+            number = None;
         }
         if run.is_empty() || run.end != end {
             continue;
@@ -614,11 +819,38 @@ fn bind_document(
             start: start as u32,
             len: (end - start) as u32,
             symbol: names.symbol(&o.symbol, &mut local),
-            token: names.token(&content[start..end]),
+            token: *number.get_or_insert_with(|| names.token(&content[start..end])),
             definition: o.roles & role::DEFINITION != 0,
         });
     }
     Ok(rows)
+}
+
+/// The byte range of each occurrence of `doc`, or why one has none.
+fn byte_ranges(doc: &ScipDocument, content: &[u8]) -> Result<Vec<Range<usize>>, Dropped> {
+    let lines = Lines::new(content);
+    let all = || doc.occurrences.iter().map(|o| o.range);
+    let placed = lines.ranges(doc.encoding, all());
+    if doc.encoding == PositionEncoding::Unspecified && placed.contains(&None) {
+        // Would each that has no place have one, had the encoding been said?
+        let mut lands: Vec<bool> = placed.iter().map(Option::is_some).collect();
+        for encoding in [
+            PositionEncoding::Utf8,
+            PositionEncoding::Utf16,
+            PositionEncoding::Utf32,
+        ] {
+            for (lands, r) in lands.iter_mut().zip(lines.ranges(encoding, all())) {
+                *lands |= r.is_some();
+            }
+        }
+        return Err(if lands.contains(&false) {
+            Dropped::BadRange
+        } else {
+            Dropped::UnknownEncoding
+        });
+    }
+    let placed: Option<Vec<_>> = placed.into_iter().collect();
+    placed.ok_or(Dropped::BadRange)
 }
 
 fn is_token_byte(b: u8) -> bool {
@@ -685,11 +917,11 @@ fn has_other_break(line: &[u8]) -> bool {
 /// Keep the rows whose symbol is defined at an equal token, and number the
 /// symbols by their definitions' places. `bound` is in order of path.
 fn keep(
-    bound: Vec<(String, String, Vec<Row>)>,
+    bound: Vec<BoundDoc>,
     names: Names,
     dropped: BTreeMap<Dropped, u64>,
     mut unkept: u64,
-) -> IndexData {
+) -> (IndexData, IndexReport) {
     let at_row = |file: usize, r: &Row| Definition {
         file: file as u32,
         start: r.start,
@@ -697,8 +929,8 @@ fn keep(
     };
     let mut defined: HashSet<(u32, u32)> = HashSet::new();
     let mut places: HashMap<u32, Vec<Definition>> = HashMap::new();
-    for (file, (_, _, rows)) in bound.iter().enumerate() {
-        for r in rows.iter().filter(|r| r.definition) {
+    for (file, doc) in bound.iter().enumerate() {
+        for r in doc.rows.iter().filter(|r| r.definition) {
             defined.insert((r.symbol, r.token));
             places.entry(r.symbol).or_default().push(at_row(file, r));
         }
@@ -710,7 +942,7 @@ fn keep(
     let mut renamed = 0;
     for (symbol, token) in bound
         .iter()
-        .flat_map(|b| &b.2)
+        .flat_map(|b| &b.rows)
         .filter(|r| r.definition)
         .map(|r| (r.symbol, r.token))
     {
@@ -736,8 +968,8 @@ fn keep(
         .map(|o| (o.2, Vec::new()))
         .collect();
     if !tied.is_empty() {
-        for (file, (_, _, rows)) in bound.iter().enumerate() {
-            for r in rows {
+        for (file, doc) in bound.iter().enumerate() {
+            for r in &doc.rows {
                 if defined.contains(&(r.symbol, r.token))
                     && let Some(at) = tied.get_mut(&r.symbol)
                 {
@@ -761,9 +993,9 @@ fn keep(
     }
     let files = bound
         .into_iter()
-        .map(|(path, blob, rows)| {
+        .map(|doc| {
             let mut occurrences: Vec<Occurrence> = Vec::new();
-            for r in rows {
+            for r in doc.rows {
                 if !defined.contains(&(r.symbol, r.token)) {
                     unkept += 1;
                     continue;
@@ -781,19 +1013,25 @@ fn keep(
             occurrences.dedup_by_key(|o| (o.start, o.len, o.symbol));
             occurrences.shrink_to_fit();
             BoundFile {
-                path,
-                blob,
+                path: doc.path,
+                content_id: doc.content_id,
+                digest: doc.digest,
                 occurrences,
             }
         })
         .collect();
-    IndexData {
+    let data = IndexData {
         files,
         definitions,
         dropped,
         unkept,
+    };
+    let report = IndexReport {
+        name: String::new(),
         renamed,
-    }
+        token_bytes: names.token_bytes,
+    };
+    (data, report)
 }
 
 fn is_local(symbol: &str) -> bool {
@@ -874,56 +1112,90 @@ pub struct Place {
     pub range: Range<usize>,
 }
 
-/// The definitions of what is at exactly `range` of `path`, by path and
-/// place. Empty when there is no precise data for it: also when `prepared`
-/// is of another repository, commit or listing, and when the file or one of
-/// the definitions' files is not the one it was bound to.
-pub fn lookup(
-    prepared: &Prepared,
-    repo: &str,
-    commit: &str,
-    listing: &Listing,
-    path: &str,
-    range: Range<usize>,
-) -> Vec<Place> {
-    if prepared.repo != repo || prepared.commit != commit || prepared.listing != listing.identity {
-        return Vec::new();
+/// What the precise data says about a range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Label {
+    /// There is no precise data for it, or its labels disagree.
+    None,
+    /// The definitions of what is there, by path and place; never empty.
+    Places(Vec<Place>),
+    /// It has more than [`MAX_PLACES`] definitions: none is given.
+    TooMany,
+}
+
+/// The definitions of what is at exactly `range` of `path`.
+///
+/// [`Label::None`] also when `prepared` is of another repository, commit or
+/// listing than `view`, and when the file or one of the definitions' files is
+/// not the one it was bound to.
+///
+/// Silence is not disagreement: where one index labels the range and another
+/// bound the same file and says nothing of the range, the label is given.
+/// Two labels that name different places are a disagreement.
+///
+/// # What `view` must be
+///
+/// This cannot see a ref, and cannot tell a wrong commit from a right one.
+/// For a row of a result the caller passes
+///
+/// - the row's repository;
+/// - the commit that the row's **own** ref stands at in the generation that
+///   gave the row: not another ref's that has the same file, and not what the
+///   ref stands at by now;
+/// - **that** generation's listing of **that** commit.
+///
+/// Whether the reader may see the row, and each place's path at that ref, is
+/// settled by the caller too, as for any other row.
+pub fn lookup(prepared: &Prepared, view: View<'_>, path: &str, range: Range<usize>) -> Label {
+    if !prepared.is_of(view) {
+        return Label::None;
     }
-    let still = |f: &BoundFile| listing.blob(&f.path) == Some(f.blob.as_str());
+    let still = |f: &BoundFile| view.listing.content_id(&f.path) == Some(&f.content_id);
     let mut label: Option<Vec<Place>> = None;
+    let mut disagree = false;
     for (_, data) in &prepared.indexes {
-        let Ok(file) = data.files.binary_search_by(|f| f.path.as_str().cmp(path)) else {
+        let Some(file) = data.file(path) else {
             continue;
         };
-        let file = &data.files[file];
         if !still(file) {
-            return Vec::new();
+            return Label::None;
         }
         let of = |o: &Occurrence| (o.start as usize, o.start as usize + o.len as usize);
         let wanted = (range.start, range.end);
         let first = file.occurrences.partition_point(|o| of(o) < wanted);
+        // This index's label. Its symbols are compared before any place is
+        // made: there may be many at one range.
+        let mut own: Option<&[Definition]> = None;
         for o in file.occurrences[first..]
             .iter()
             .take_while(|o| of(o) == wanted)
         {
-            let mut places = Vec::new();
-            for d in &data.definitions[o.symbol as usize] {
-                let at = &data.files[d.file as usize];
-                if !still(at) {
-                    return Vec::new();
-                }
-                places.push(Place {
-                    path: at.path.clone(),
-                    range: d.start as usize..d.start as usize + d.len as usize,
-                });
+            let definitions = &data.definitions[o.symbol as usize][..];
+            if definitions.len() > MAX_PLACES {
+                return Label::TooMany;
             }
-            match &label {
-                Some(l) if *l != places => return Vec::new(),
-                _ => label = Some(places),
-            }
+            disagree |= *own.get_or_insert(definitions) != definitions;
         }
+        let Some(own) = own else {
+            continue;
+        };
+        let mut places = Vec::with_capacity(own.len());
+        for d in own {
+            let at = &data.files[d.file as usize];
+            if !still(at) {
+                return Label::None;
+            }
+            places.push(Place {
+                path: at.path.clone(),
+                range: d.start as usize..d.start as usize + d.len as usize,
+            });
+        }
+        disagree |= *label.get_or_insert_with(|| places.clone()) != places;
     }
-    label.unwrap_or_default()
+    match label {
+        Some(places) if !disagree => Label::Places(places),
+        _ => Label::None,
+    }
 }
 
 #[cfg(test)]
@@ -962,9 +1234,11 @@ mod tests {
     /// all the same.
     #[test]
     fn a_place_is_served_only_with_the_blob_it_was_bound_to() {
-        let file = |path: &str, blob: &str, definition| BoundFile {
+        let id = |n: &str| BlobKey::sha1(&n.repeat(40)).unwrap();
+        let file = |path: &str, n: &str, definition| BoundFile {
             path: path.into(),
-            blob: blob.into(),
+            content_id: id(n),
+            digest: [0; 32],
             occurrences: vec![Occurrence {
                 start: 0,
                 len: 1,
@@ -981,12 +1255,11 @@ mod tests {
             }]],
             dropped: BTreeMap::new(),
             unkept: 0,
-            renamed: 0,
         };
         let data = Arc::new(data);
         let found = |def: &str, used: &str| {
             let files = [("def", def), ("use", used)];
-            let listing = Listing::new(files.map(|(p, b)| (p.to_string(), b.to_string()))).unwrap();
+            let listing = Listing::new(files.map(|(p, n)| (p.to_string(), id(n)))).unwrap();
             let prepared = Prepared {
                 repo: "r".into(),
                 commit: "c".into(),
@@ -994,10 +1267,15 @@ mod tests {
                 indexes: vec![("x.scip".into(), data.clone())],
                 refused: Vec::new(),
             };
-            lookup(&prepared, "r", "c", &listing, "use", 0..1).len()
+            let view = View::new("r", "c", &listing);
+            lookup(&prepared, view, "use", 0..1)
         };
-        assert_eq!(found("1", "2"), 1);
-        assert_eq!(found("other", "2"), 0);
-        assert_eq!(found("1", "other"), 0);
+        let def = Place {
+            path: "def".into(),
+            range: 0..1,
+        };
+        assert_eq!(found("1", "2"), Label::Places(vec![def]));
+        assert_eq!(found("3", "2"), Label::None);
+        assert_eq!(found("1", "3"), Label::None);
     }
 }
