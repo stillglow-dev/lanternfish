@@ -1483,6 +1483,12 @@ impl<'p> StorePreparer<'p> {
                     .insert(key.clone(), (manifest, vec![Reason::TooLarge], event));
                 Ok(true)
             }
+            // Until the other file is gone, which no manifest tells.
+            Err(StageError::NameTaken(event)) => {
+                run.count(key, &[Reason::NameTaken]);
+                run.events.push(event);
+                Ok(false)
+            }
             Err(StageError::Write(event)) => {
                 run.count(key, &[Reason::NotStaged]);
                 run.events.push(event);

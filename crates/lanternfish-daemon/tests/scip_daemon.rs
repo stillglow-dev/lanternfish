@@ -1920,3 +1920,45 @@ fn a_run_with_room_leaves_out_nothing() {
     let is_left = |e: &serde_json::Value| e["reason"] == "left out: the disk floor";
     assert!(!told.iter().any(is_left), "{told:?}");
 }
+
+/// Its file stays out of the index, and the operator is told why.
+#[test]
+fn a_commit_whose_name_is_taken_in_another_letter_case_has_no_row() {
+    let _log = log_sink::alone();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, first) = remote(root, "a", &[]);
+    file_index(&root.join("store"), A, &first, "tool");
+    let mut fx = Fx::new(root, &[("a", &a)], &scip(root));
+    fx.sync();
+    {
+        let publisher = start(&fx.cfg.index_dir());
+        let hand = Hand::new(&publisher);
+        fx.update(&hand);
+        assert!(fx.worker(&hand).prepare(Instant::now()));
+    }
+    let name = staged(&fx).pop().unwrap();
+    let theirs = format!(
+        "{}.lfprep",
+        name.strip_suffix(".lfprep").unwrap().to_uppercase()
+    );
+    let staging = fx.cfg.index_dir().join(STAGING_DIR);
+    std::fs::remove_file(staging.join(&name)).unwrap();
+    std::fs::write(staging.join(&theirs), b"theirs").unwrap();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    let (_, told) = events(|| fx.pass(&mut worker, &hand, Instant::now()));
+    assert!(!fx.has_row(A, &first, &[]));
+    assert_eq!(staged(&fx), [&*theirs]);
+    assert_eq!(std::fs::read(staging.join(&theirs)).unwrap(), b"theirs");
+    let is_told = |e: &serde_json::Value| {
+        let why = e["reason"].as_str().unwrap();
+        e["event"] == "scip_refused" && e["commit"] == *first && why.contains("letter case")
+    };
+    assert!(told.iter().any(is_told), "{told:?}");
+    let text = metrics(&hand);
+    commits(&text, "waiting", 1);
+    let taken = "lf_scip_refused_total{reason=\"name_taken\"} 1";
+    assert!(has_line(&text, taken), "{text}");
+}

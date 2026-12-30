@@ -1888,3 +1888,26 @@ fn a_failed_update_leaves_no_overlay() {
     whole(fx.update(2, &publisher, &staged));
     assert_eq!(fx.labels(), [true, false, false]);
 }
+
+/// Where letter case does not count, a rename onto the lowercase name would
+/// replace the file that is listed under the other. That is not ours, so nothing
+/// is staged, there or anywhere. Only the uppercase entry is made here.
+#[test]
+fn staging_does_not_replace_a_name_of_another_letter_case() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let ours = fx.stage(&publisher, 0).name;
+    let hex = ours.strip_suffix(".lfprep").unwrap();
+    let theirs = format!("{}.lfprep", hex.to_uppercase());
+    assert_ne!(theirs, ours);
+    let staging = fx.dir.join(STAGING_DIR);
+    fs::remove_file(staging.join(&ours)).unwrap();
+    fs::write(staging.join(&theirs), b"theirs").unwrap();
+    let made = publisher.stage(&fx.prepared(0), stored(0));
+    assert!(made.is_err());
+    assert_eq!(fx.staging(), Some(vec![theirs.clone()]));
+    assert_eq!(fs::read(staging.join(&theirs)).unwrap(), b"theirs");
+    // Another commit's file has another name.
+    let other = fx.stage(&publisher, 1).name;
+    assert_eq!(fx.staging(), Some(sorted(vec![theirs, other])));
+}

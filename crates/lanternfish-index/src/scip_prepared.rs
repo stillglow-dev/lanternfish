@@ -277,6 +277,18 @@ pub fn file_name(name: &[u8; 32]) -> String {
     format!("{}.{EXTENSION}", blake3::Hash::from_bytes(*name).to_hex())
 }
 
+/// Whether `dir` lists `name` in another letter case, by the names as they are
+/// listed: asking for the name says nothing where letter case does not count.
+fn is_taken(dir: &Path, name: &str) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let listed = entry?.file_name();
+        if listed != name && listed.eq_ignore_ascii_case(name) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn is_hex(s: &str, digits: usize) -> bool {
     s.len() == digits && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -492,6 +504,10 @@ pub enum WriteError {
     /// made.
     #[error("no room for the prepared file")]
     NoRoom,
+    /// The directory lists the file's name in another letter case. Where that
+    /// does not count, the rename would replace the other file. No file is left.
+    #[error("the directory has a file of this name in another letter case")]
+    NameTaken,
     /// No temporary file is left, unless it could not be removed. Under the
     /// final name there is nothing new, with one exception: when all that
     /// failed is the last step, the sync of the directory, the whole file is
@@ -622,7 +638,8 @@ type Row = (u32, u32, u32, bool);
 impl Prepared {
     /// Write the prepared file of this data into the directory `dir`, under
     /// the name of its content: a temporary file, synced and renamed. A file
-    /// that has the name already is replaced.
+    /// that has the name already is replaced; one that has it in another letter
+    /// case is not, and then nothing is written.
     pub fn write_file(&self, dir: &Path) -> Result<Written, WriteError> {
         self.write_capped(dir, MAX_FILE_BYTES, &mut |_| true)
     }
@@ -777,6 +794,9 @@ impl Prepared {
         file.sync_all()?;
         let name = name_hash(&encoded, &directory.map(|part| blake3::hash(part)));
         test_fault("scip_prepared_tmp_written");
+        if is_taken(dir, &file_name(&name))? {
+            return Err(WriteError::NameTaken);
+        }
         test_io_fault("scip_prepared_rename")?;
         temp.rename(&dir.join(file_name(&name)))?;
         #[cfg(feature = "test-seams")]

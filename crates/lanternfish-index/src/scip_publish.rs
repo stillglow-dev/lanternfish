@@ -126,6 +126,10 @@
 //! - **What is removed from the staging directory is decided by the name as
 //!   the directory lists it**, also when it was found by asking for its name.
 //!   One of another letter case is not ours and stays.
+//! - **Nothing is staged under a name that the staging directory lists in
+//!   another letter case**: a rename onto it would replace that file. The operator
+//!   is told, and the commit has no row until the other file is gone. It is the
+//!   same on a file system on which the two are different names.
 //! - **What is opened by its name is safe whatever name it is listed by.** It is
 //!   verified against the hash that the row has, before the row names it. The
 //!   stamps of the files that need not be read again are in this process's
@@ -446,6 +450,7 @@ impl Publisher {
             .map_err(|e| match &e {
                 WriteError::TooLarge => StageError::TooLarge(failed(&e)),
                 WriteError::NoRoom => StageError::NoRoom,
+                WriteError::NameTaken => StageError::NameTaken(failed(&e)),
                 WriteError::Io(_) => StageError::Write(failed(&e)),
             })?;
         let row = Row::of(prepared, &written, produced);
@@ -591,6 +596,9 @@ pub enum StageError {
     /// The caller had no room for it: only the [`preparer`](super::preparer)
     /// sets a floor.
     NoRoom,
+    /// The staging directory lists its name in another letter case. That file is
+    /// not ours, and where letter case does not count this one would replace it.
+    NameTaken(OperatorOnly),
     /// It could not be written.
     Write(OperatorOnly),
 }
