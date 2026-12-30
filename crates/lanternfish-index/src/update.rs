@@ -535,9 +535,9 @@ pub struct GcReport {
 /// files that a live segment's SCIP table names; what a killed writer left
 /// among the staged files, which is not counted; and pin files of segments
 /// that are gone. A file that was staged is not garbage, whoever may want it:
-/// only a publish that has it, or is told that it is given up, and `nav strip`
-/// remove one ([`crate::scip::publish`]). Runs only under the publish lock held
-/// exclusive (`_guard`).
+/// only a publish that has it, or is told that it is given up or to sweep what
+/// an ended process left, and `nav strip` remove one ([`crate::scip::publish`]).
+/// Runs only under the publish lock held exclusive (`_guard`).
 ///
 /// A garbage segment is unlinked only after GC takes its pin exclusive (a
 /// pinned one is skipped and counted in [`GcReport::pinned`]): it is

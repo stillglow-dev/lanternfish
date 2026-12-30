@@ -42,7 +42,8 @@
 //! for operators only, and the lookup path never reads it:** opening a table
 //! takes these bytes through the checksum and does not decode or keep them,
 //! and nothing in the lookup section depends on them, not even its length.
-//! Only [`produced`] decodes them. One row:
+//! Only [`produced`] decodes them, and [`Recorded`], by which a publish
+//! compares them with what the store has. One row:
 //!
 //! ```text
 //! manifest [u8; 32], indexes u32,
@@ -632,6 +633,20 @@ impl Produced {
     fn len(&self) -> usize {
         ROW_FIXED + self.indexes.len() * INDEX_LEN
     }
+
+    /// How many indexes the operator section has for the row that starts with
+    /// `fixed`.
+    fn indexes_in(fixed: &[u8]) -> Result<usize, OperatorOnly> {
+        let indexes = u32_at(fixed, 32) as usize;
+        match indexes <= MAX_COMMIT_INDEXES {
+            true => Ok(indexes),
+            false => Err(bad_operator_section()),
+        }
+    }
+}
+
+fn bad_operator_section() -> OperatorOnly {
+    table_is("operator section")
 }
 
 impl fmt::Debug for Produced {
@@ -687,7 +702,7 @@ impl Row {
         }
     }
 
-    /// Whether it was made from what `now` is of.
+    /// Whether it was made from what `now` is of, in full.
     pub(super) fn is_made_from(&self, now: &Produced) -> bool {
         self.produced == *now
     }
@@ -951,14 +966,17 @@ fn table_is(what: impl fmt::Display) -> OperatorOnly {
 
 /// A row as it is read: its files are `files` of the table's.
 struct ReadRow {
+    /// Its number in the table.
+    number: u64,
     binding: [u8; 32],
     files: Range<u64>,
 }
 
 impl ReadRow {
-    fn decode(b: &[u8]) -> ReadRow {
+    fn decode(number: u64, b: &[u8]) -> ReadRow {
         let first = u64::from(u32_at(b, 32));
         ReadRow {
+            number,
             binding: hash_at(b, 0),
             files: first..first + u64::from(u32_at(b, 36)),
         }
@@ -1050,8 +1068,8 @@ impl Lookup {
         let mut files = Stream::new(&self.file, self.files_at(), self.operator_at());
         let mut at = 0;
         let mut last = None;
-        for _ in 0..self.rows {
-            let row = ReadRow::decode(rows.next(ROW_LEN)?);
+        for n in 0..self.rows {
+            let row = ReadRow::decode(n, rows.next(ROW_LEN)?);
             if last.is_some_and(|last| last >= row.binding) {
                 return Err(table_is("order of the rows"));
             }
@@ -1136,7 +1154,7 @@ impl Lookup {
             let mut b = [0; ROW_LEN];
             self.file
                 .read(&mut b, HEADER_LEN as u64 + at * ROW_LEN as u64)?;
-            let row = ReadRow::decode(&b);
+            let row = ReadRow::decode(at, &b);
             if below.is_some_and(|b| row.binding <= b) || above.is_some_and(|a| row.binding >= a) {
                 return Err(changed());
             }
@@ -1419,16 +1437,12 @@ fn path_of(segment: &Segment, file: &TableFile) -> PathBuf {
 /// looked at. An error is why the table is off.
 pub fn produced(segment: &Segment) -> Result<OperatorOnly, OperatorOnly> {
     let lookup = read(segment)?;
-    let bad = || table_is("operator section");
     let mut rows = Stream::new(&lookup.file, lookup.operator_at(), lookup.sum_at());
     let hex = |b: &[u8], at| blake3::Hash::from_bytes(hash_at(b, at)).to_hex();
     let mut text = String::new();
     for n in 0..lookup.rows {
         let fixed = rows.next(ROW_FIXED)?;
-        let indexes = u32_at(fixed, 32) as usize;
-        if indexes > MAX_COMMIT_INDEXES {
-            return Err(bad());
-        }
+        let indexes = Produced::indexes_in(fixed)?;
         let line = if n == 0 { "" } else { "\n" };
         text += &format!("{line}manifest {}", hex(fixed, 0));
         for _ in 0..indexes {
@@ -1436,9 +1450,78 @@ pub fn produced(segment: &Segment) -> Result<OperatorOnly, OperatorOnly> {
             text += &format!(" index {} root {}", hex(index, 0), hex(index, 32));
         }
     }
-    rows.finish().ok_or_else(bad)?;
+    rows.finish().ok_or_else(bad_operator_section)?;
     lookup.unwritten().map_err(|e| table_is(e.text()))?;
     Ok(told(LogKind::Produced, text))
+}
+
+/// What the table that serves a generation says of its rows, for the publish
+/// that replaces the generation: which files each commit has and what they were
+/// made from. [`Expected::recorded`](super::publish::Expected::recorded) takes
+/// one commit from it. No answer is made from it, and `Debug` shows nothing.
+///
+/// The files are not looked at, so one that is bad or gone does not cost the
+/// other rows: each is verified when it is published. The table is read as when
+/// it is opened, and its operator section once more. What is kept is 8 bytes a
+/// row and one file descriptor.
+pub struct Recorded {
+    lookup: Lookup,
+    /// Where each row's part of the operator section is.
+    at: Vec<u64>,
+}
+
+impl fmt::Debug for Recorded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Recorded").finish_non_exhaustive()
+    }
+}
+
+impl Recorded {
+    /// Of the table of [`Segment::serving`], and of no other. An error is why
+    /// there is none that can be read: then no commit is carried over.
+    pub fn serving(dir: &Path, rec: &SnapshotRecord) -> Result<Recorded, OperatorOnly> {
+        let lookup = read(&Segment::serving(dir, rec))?;
+        let mut rows = Stream::new(&lookup.file, lookup.operator_at(), lookup.sum_at());
+        let (mut at, mut next) = (Vec::new(), lookup.operator_at());
+        for _ in 0..lookup.rows {
+            at.push(next);
+            let indexes = Produced::indexes_in(rows.next(ROW_FIXED)?)?;
+            for _ in 0..indexes {
+                rows.next(INDEX_LEN)?;
+            }
+            next += (ROW_FIXED + indexes * INDEX_LEN) as u64;
+        }
+        rows.finish().ok_or_else(bad_operator_section)?;
+        lookup.unwritten().map_err(|e| table_is(e.text()))?;
+        Ok(Recorded { lookup, at })
+    }
+
+    /// The row of `view` as it was given to be written; none when the table has
+    /// none.
+    pub(super) fn row(&self, view: View<'_>) -> Result<Option<Row>, OperatorOnly> {
+        let lookup = &self.lookup;
+        let fault = |e: Fault| table_is(e.text());
+        let Some(row) = lookup.find(&binding_of(view)).map_err(fault)? else {
+            lookup.unwritten().map_err(fault)?;
+            return Ok(None);
+        };
+        let files = lookup.files_of(&row).map_err(fault)?;
+        // Where it is linked is said when the row is published.
+        let files = files.into_iter().map(|(_, f)| f.at(Linked::Here)).collect();
+        let at = self.at[row.number as usize];
+        let mut fixed = [0; ROW_FIXED];
+        lookup.file.read(&mut fixed, at)?;
+        let mut indexes = vec![0; Produced::indexes_in(&fixed)? * INDEX_LEN];
+        lookup.file.read(&mut indexes, at + ROW_FIXED as u64)?;
+        let each = indexes.chunks_exact(INDEX_LEN);
+        let produced = Produced {
+            manifest: hash_at(&fixed, 0),
+            indexes: each.map(|b| (hash_at(b, 0), hash_at(b, 32))).collect(),
+        };
+        // After all was read, so it is of all that was.
+        lookup.unwritten().map_err(fault)?;
+        Ok(Some(Row::new(view, files, produced)))
+    }
 }
 
 // ------------------------------------------------------------------ lookup

@@ -25,15 +25,36 @@
 //!   [`Staged`] value is good for one, which takes it. After that the commit is
 //!   asked for by its [`Expected`] file, and only as that of what the store has
 //!   now: a file that was made from anything else gives no row.
-//! - **A file is verified before a row names it**, where the table will look
-//!   for it. One that fails costs its own commit the row; the operator is told
-//!   and the rest is published.
+//! - **A file is verified in full before it is linked or a row names it**,
+//!   unless this publisher did so and its stamp is the same. One that fails
+//!   costs its own commit the row; the operator is told and the rest is
+//!   published.
 //! - **A file comes from** the base, where it is named and stays; else, by one
 //!   hard link, from the staging directory; else from a segment of the
 //!   generation that is replaced, whose staged file is long gone.
 //! - **A publish never fails because of any of this**, nor does opening an
 //!   index. What went wrong is in [`Published`].
 //! - Nothing here enters the statistics of a build.
+//!
+//! # What the caller must do
+//!
+//! **`now` is read from the store for every request.** It is what the store has
+//! for the commit at this moment, and all that a publish compares a file with.
+//! A [`Produced`] value that was kept from before can bring a withdrawn commit
+//! back: it is equal to what the withdrawn file was made from, and nothing here
+//! can tell. A commit for which the store has nothing is not to be in the
+//! request.
+//!
+//! # After a restart
+//!
+//! A process that has just started has no [`Expected`] value. It takes them from
+//! the table that serves the generation to be replaced ([`Recorded`],
+//! [`Expected::recorded`]): the files that the commit's row names, and what the
+//! table recorded of the store when they were made. The row is kept only when
+//! `now` equals that in full, the manifest's hash and every index's. So a commit
+//! whose store is unchanged is not prepared again, and one whose index was
+//! changed or withdrawn is left out. A generation without a table has nothing to
+//! carry over.
 //!
 //! # Off
 //!
@@ -47,18 +68,32 @@
 //!
 //! # What is removed
 //!
-//! A publish removes a staged file in two cases only:
+//! A publish removes a staged file in three cases only:
 //!
 //! - it linked the file into the segment, the segment's table names it and the
 //!   generation is published;
 //! - the request says that it is given up ([`Request::give_up`]), because its
-//!   commit is no longer served or its index was withdrawn.
+//!   commit is no longer served or its index was withdrawn;
+//! - the request says that leftovers are to be swept
+//!   ([`Request::sweep_leftovers`]), the file is one, the request does not ask
+//!   for it and the published table does not name it.
 //!
-//! In both only the very file that was linked or was there then: one that was
+//! In each only the very file that was linked or was there then: one that was
 //! staged again under its name since stays. Any other staged file is left
 //! alone, whatever its age, also one that the base has already: that is for
-//! the caller to give up. So is one that a process staged which has ended. A
-//! publish without a request touches nothing that is staged.
+//! the caller to give up. A publish without a request touches nothing that is
+//! staged.
+//!
+//! **Leftovers** are the staged files that were there when the publisher
+//! started: regular files of the exact name, by name and stamp. The process that
+//! staged them has ended, and no one holds a value to give them up by. The
+//! directory is listed that once, so a file that this process staged is never
+//! one. One stops being a leftover when this process stages its name again, and
+//! when a request asks for it as that of what the store has now: from then on it
+//! is as any other staged file. One that is asked for and is of something else
+//! is spared by that publish and stays a leftover. What a sweep could not remove
+//! because the staging directory was in use goes with the next publish, unless
+//! that asks for it.
 //!
 //! What else removes from the staging directory cannot lose wanted work:
 //!
@@ -97,14 +132,17 @@
 //! ```
 //!
 //! so that an update which adds one commit reads one file's directory. After a
-//! start each file is read once more, as nothing is known of any.
+//! start each file is read once more, as nothing is known of any. So is one that
+//! was forgotten ([`Publisher::forget`]).
 //!
 //! The making and the removal of links change a file's `ctime`, which is in the
 //! stamp. So what this publish linked is known by its stamp after the publish,
 //! if device, inode, size and time of the last write are still those that were
 //! verified. A write in place during the publish that puts that time back is
 //! not seen here. It is when a table is asked for the file: that verifies by
-//! itself before anything is served.
+//! itself before anything is served. The table is off for everyone then, and
+//! each later one that names the file will be: whoever is told of it has the
+//! publisher forget the file and publishes again.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -117,14 +155,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
-use super::Prepared;
-use super::prepared::{EXTENSION, Stamp, Temp, WriteError, Written, temp_in, temp_name};
-use super::table::{
-    self, Linked, LogKind, OperatorOnly, Produced, Row, Segment, TABLE_FILE, TableFile, told,
-    told_of,
+use super::prepared::{
+    EXTENSION, Stamp, Temp, WriteError, Written, is_file_name, temp_in, temp_name,
 };
+use super::table::{
+    self, Linked, LogKind, OperatorOnly, Produced, Recorded, Row, Segment, TABLE_FILE, TableFile,
+    told, told_of,
+};
+use super::{Prepared, View};
 use crate::locks::{PUBLISH_LOCK_PAUSE, PUBLISH_WAIT, PublishMode};
-use crate::snapshot::{SnapshotRecord, fsync};
+use crate::snapshot::{SnapshotRecord, fsync, read_record};
 use crate::update::test_fault;
 
 /// Where prepared files are staged, in the index directory.
@@ -190,8 +230,7 @@ enum Links {
 
 /// Stages prepared files in one index directory and publishes them. There is
 /// one for a process and an index directory: it knows which files were
-/// verified.
-#[derive(Debug)]
+/// verified. `Debug` shows only whether links work.
 pub struct Publisher {
     dir: PathBuf,
     link: Link,
@@ -202,6 +241,17 @@ pub struct Publisher {
     /// The staged files, by name, that a publish was done with and could not
     /// remove.
     pending: Mutex<HashMap<String, Stamp>>,
+    /// The staged files, by name, that were there at the start and that nobody
+    /// has asked for since.
+    leftovers: Mutex<HashMap<String, Stamp>>,
+}
+
+impl fmt::Debug for Publisher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Publisher")
+            .field("links", &*lock(&self.links))
+            .finish_non_exhaustive()
+    }
 }
 
 impl Publisher {
@@ -214,6 +264,9 @@ impl Publisher {
     /// When another holds the staging directory for too long, nothing is known
     /// yet. The operator is told, and each publish tries again until one could:
     /// those that could not have no table and ask for a repair.
+    ///
+    /// What is staged already is remembered as left by a process that has
+    /// ended: see [`Request::sweep_leftovers`].
     pub fn start(dir: &Path) -> (Publisher, Option<OperatorOnly>) {
         Publisher::start_with(dir, hard_link, PUBLISH_WAIT)
     }
@@ -245,9 +298,20 @@ impl Publisher {
             links: Mutex::new(Links::Unknown),
             verified: Mutex::default(),
             pending: Mutex::default(),
+            leftovers: Mutex::default(),
+        };
+        // Before anything can be staged by this publisher.
+        let unlisted = match leftovers_in(dir) {
+            Ok(found) => {
+                *lock(&publisher.leftovers) = found;
+                None
+            }
+            Err(e) => Some(told(LogKind::Staging, format!("{e:#}"))),
         };
         let (_, event) = publisher.probed(wait);
-        (publisher, event)
+        // A directory that cannot be listed can seldom be used: that is told
+        // first.
+        (publisher, event.or(unlisted))
     }
 
     /// Whether files can be linked, tried now if it is not known; and what the
@@ -293,6 +357,10 @@ impl Publisher {
             WriteError::Io(_) => StageError::Write(failed(&e)),
         })?;
         let row = Row::of(prepared, &written, produced);
+        for file in row.distinct_files() {
+            // It has replaced what an ended process left under the name.
+            lock(&self.leftovers).remove(&file.file_name());
+        }
         let there = Segment::base(&staging.path);
         for file in row.distinct_files() {
             table::verify(&there, &row, &file).map_err(|e| StageError::Write(failed(&e)))?;
@@ -312,20 +380,39 @@ impl Publisher {
             publisher: self,
             asked: Vec::new(),
             given_up: HashMap::new(),
+            sweep: false,
         }
+    }
+
+    /// Forget that a file was verified: a table found it bad later
+    /// ([`LogKind::File`]). `file` is its name, which is the hash of its
+    /// content, as [`LogRecord::file`](table::LogRecord::file) gives it. It is
+    /// verified in full before the next publish names it, and left out if it is
+    /// bad. A publish that runs meanwhile may still name it.
+    pub fn forget(&self, file: &str) {
+        lock(&self.verified).remove(file);
     }
 
     /// The stamp of `file` of `row`, where it is linked for `segment`. It is
     /// verified in full unless it is, by its stamp, the one that was.
     fn check(&self, segment: &Segment, row: &Row, file: &TableFile) -> Result<Stamp, String> {
-        if let Some(stamp) = table::stamp_of(segment, file)
-            && self.is_verified(row, file, &stamp)
-        {
+        let there = table::stamp_of(segment, file);
+        if let Some(stamp) = there.filter(|stamp| self.is_verified(row, file, stamp)) {
             return Ok(stamp);
         }
-        let stamp = table::verify(segment, row, file)?;
-        self.set_verified(row, file, stamp);
-        Ok(stamp)
+        match table::verify(segment, row, file) {
+            Ok(stamp) => {
+                self.set_verified(row, file, stamp);
+                Ok(stamp)
+            }
+            Err(e) => {
+                // One that is not there says nothing of the file elsewhere.
+                if there.is_some() {
+                    self.forget(&file.file_name());
+                }
+                Err(e)
+            }
+        }
     }
 
     fn is_verified(&self, row: &Row, file: &TableFile, stamp: &Stamp) -> bool {
@@ -334,6 +421,14 @@ impl Publisher {
 
     fn set_verified(&self, row: &Row, file: &TableFile, stamp: Stamp) {
         lock(&self.verified).insert(file.file_name(), (row.binding(), stamp));
+    }
+
+    /// The verified file `name` has another stamp since a link was made or
+    /// removed. One that was forgotten meanwhile stays so.
+    fn renew(&self, name: &str, stamp: Stamp) {
+        if let Some((_, known)) = lock(&self.verified).get_mut(name) {
+            *known = stamp;
+        }
     }
 }
 
@@ -379,9 +474,11 @@ pub struct Staged {
 }
 
 impl Staged {
-    /// Which file it is, for the publishes after the one that takes this.
+    /// Which file it is, for the request after the one that takes this.
     pub fn expected(&self) -> Expected {
-        self.expected.clone()
+        Expected {
+            row: self.expected.row.clone(),
+        }
     }
 
     /// What was written.
@@ -405,9 +502,33 @@ impl fmt::Debug for Staged {
 /// it was made from. It says nothing of whether the commit is still to have
 /// it: that is for the store, each time ([`Request::again`]). `Debug` shows
 /// nothing of it.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// **It is valid for one request.** The next one takes it anew from the table
+/// that serves by then ([`recorded`](Self::recorded)), or from what was staged
+/// since. So it cannot be copied:
+///
+/// ```compile_fail,E0599
+/// use lanternfish_index::scip::publish::Expected;
+/// fn twice(expected: Expected) -> (Expected, Expected) {
+///     (expected.clone(), expected)
+/// }
+/// ```
+#[derive(PartialEq, Eq)]
 pub struct Expected {
     row: Row,
+}
+
+impl Expected {
+    /// The files that the commit of `view` has in the generation that is to be
+    /// replaced, and what they were made from, as its serving table recorded
+    /// both; none when the commit has no row there. An error is of the table,
+    /// for the operator.
+    ///
+    /// It is no word of the store: [`Request::again`] takes it with what the
+    /// store has now.
+    pub fn recorded(of: &Recorded, view: View<'_>) -> Result<Option<Expected>, OperatorOnly> {
+        Ok(of.row(view)?.map(|row| Expected { row }))
+    }
 }
 
 impl fmt::Debug for Expected {
@@ -427,16 +548,26 @@ impl fmt::Debug for Expected {
 ///
 /// A publish that fails has taken it too. The files are still staged then, and
 /// the next request asks for them by what is [`Expected`].
-#[derive(Debug)]
+///
+/// `Debug` shows only whether links work.
 #[must_use = "it is to be published"]
 pub struct Request<'a> {
     publisher: &'a Publisher,
     asked: Vec<Asked>,
     /// The staged files that are given up, by name, as they were then.
     given_up: HashMap<String, Stamp>,
+    /// Leftovers are to be removed.
+    sweep: bool,
 }
 
-#[derive(Debug)]
+impl fmt::Debug for Request<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("links", &*lock(&self.publisher.links))
+            .finish_non_exhaustive()
+    }
+}
+
 struct Asked {
     row: Row,
     /// It was made from what the store has now.
@@ -449,9 +580,10 @@ impl Request<'_> {
         self.again(&staged.expected, now)
     }
 
-    /// Ask for a commit whose file was staged before: it is linked from where
-    /// it is, in the staging directory or in a segment of the generation that
-    /// is replaced.
+    /// Ask for a commit whose file was staged before, by this process or by one
+    /// that has ended: it is linked from where it is, in the staging directory
+    /// or in a segment of the generation that is replaced. `now` is read from
+    /// the store for this request.
     pub fn again(mut self, expected: &Expected, now: &Produced) -> Self {
         self.asked.push(Asked {
             row: expected.row.clone(),
@@ -474,6 +606,17 @@ impl Request<'_> {
                 self.given_up.insert(name, stamp);
             }
         }
+        self
+    }
+
+    /// Once this is published, remove what ended processes left in the staging
+    /// directory, but for what this asks for and what the published table names.
+    /// Whoever says so has asked for every commit that is to have precise data,
+    /// as in any request. Nothing that this process staged is touched. A process
+    /// other than this one that stages in the same directory and is still
+    /// running is not told from one that has ended.
+    pub fn sweep_leftovers(mut self) -> Self {
+        self.sweep = true;
         self
     }
 }
@@ -513,7 +656,9 @@ pub struct Repair {
 impl Repair {
     /// The commits of the request, by the order in which they were asked for,
     /// whose file is bad, gone or not of what the store has: a repair has
-    /// nothing to link for them until they are prepared and staged again.
+    /// nothing to link for them until they are prepared and staged again. When
+    /// the generation has no table every commit has lost its row, and the files
+    /// of those that are not named here are where a repair finds them.
     pub fn stage_again(&self) -> &[usize] {
         &self.stage_again
     }
@@ -641,6 +786,13 @@ fn staged_in(dir: &Path, temporary: bool) -> anyhow::Result<Vec<PathBuf>> {
     }
 }
 
+/// The files that are staged in `dir`, by name.
+fn leftovers_in(dir: &Path) -> anyhow::Result<HashMap<String, Stamp>> {
+    let staged = staged_in(dir, false)?.into_iter();
+    let staged = staged.filter_map(|path| Some((name_of(&path), stamp_at(&path)?)));
+    Ok(staged.filter(|(name, _)| is_file_name(name)).collect())
+}
+
 fn name_of(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default();
     name.to_string_lossy().into_owned()
@@ -726,9 +878,16 @@ pub(crate) struct Run<'a> {
     wait: Duration,
     /// The rows that a table can have, each with its place in the request.
     rows: Vec<(usize, Row)>,
+    /// The rows that have none because it is not known whether links work.
+    waiting: Vec<(usize, Row)>,
     /// The names of the files that the request asks for.
     asked: HashSet<String>,
+    /// The names of those that it asks for and that are not of what the store
+    /// has.
+    outdated: HashSet<String>,
     given_up: HashMap<String, Stamp>,
+    /// Leftovers are to be removed.
+    sweep: bool,
     /// The staged files that were linked into the segment, by name.
     linked: HashMap<String, Stamp>,
     /// Where each file that was found good is, and what it was then.
@@ -767,8 +926,11 @@ impl<'a> Run<'a> {
                 PublishMode::CallerHeld => Duration::ZERO,
             },
             rows: Vec::new(),
+            waiting: Vec::new(),
             asked: HashSet::new(),
+            outdated: HashSet::new(),
             given_up: HashMap::new(),
+            sweep: false,
             linked: HashMap::new(),
             good: Vec::new(),
             named: HashSet::new(),
@@ -781,17 +943,26 @@ impl<'a> Run<'a> {
         };
         run.publisher = Some(request.publisher);
         run.given_up = request.given_up;
-        let names = request.asked.iter().filter(|a| a.is_current);
-        let names = names.flat_map(|a| a.row.distinct_files());
-        run.asked = names.map(|f| f.file_name()).collect();
+        run.sweep = request.sweep;
+        for asked in &request.asked {
+            let names = match asked.is_current {
+                true => &mut run.asked,
+                false => &mut run.outdated,
+            };
+            names.extend(asked.row.distinct_files().iter().map(TableFile::file_name));
+        }
+        lock(&request.publisher.leftovers).retain(|name, _| !run.asked.contains(name));
         if request.asked.is_empty() {
             return run;
         }
         let (links, event) = request.publisher.probed(run.wait);
         run.events.extend(event);
-        run.repair = links == Links::Unknown;
-        if links == Links::On {
+        if links != Links::Off {
             run.ask(&request.asked);
+        }
+        if links == Links::Unknown {
+            run.repair = true;
+            run.waiting = std::mem::take(&mut run.rows);
         }
         run
     }
@@ -969,6 +1140,18 @@ impl<'a> Run<'a> {
                     continue;
                 }
             };
+            let is_known = publisher.is_verified(row, file, &before);
+            let before = match is_known {
+                true => before,
+                false => match table::verify(&Segment::base(source), row, &here) {
+                    Ok(stamp) => stamp,
+                    Err(e) => {
+                        publisher.forget(&name);
+                        why = e;
+                        continue;
+                    }
+                },
+            };
             match (publisher.link)(&from, &to) {
                 Ok(()) => test_fault("scip_linked"),
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
@@ -987,24 +1170,30 @@ impl<'a> Run<'a> {
                     });
                 }
             }
-            // The link itself has changed the stamp.
-            let known = table::stamp_of(segment, &here).filter(|after| {
-                publisher.is_verified(row, file, &before) && after.is_but_for_links(&before)
-            });
-            let stamp = match known {
+            // The link itself has changed the stamp. Anything else is another
+            // file than the one that was verified.
+            let after = table::stamp_of(segment, &here);
+            let same = after.filter(|after| after.is_but_for_links(&before));
+            let stamp = match same {
                 Some(stamp) => Ok(stamp),
                 None => table::verify(segment, row, &here),
             };
             match stamp {
                 Ok(stamp) => {
-                    publisher.set_verified(row, file, stamp);
+                    match is_known && same.is_some() {
+                        true => publisher.renew(&name, stamp),
+                        false => publisher.set_verified(row, file, stamp),
+                    }
                     if *source == staging {
                         self.linked.insert(name.clone(), stamp);
                     }
                     self.good.push((to, name, stamp));
                     return Ok(here);
                 }
-                Err(e) => why = e,
+                Err(e) => {
+                    publisher.forget(&name);
+                    why = e;
+                }
             }
             // This code's own link, just made.
             let _ = fs::remove_file(&to);
@@ -1019,6 +1208,7 @@ impl<'a> Run<'a> {
     /// The generation is published: remove the staged files that are done
     /// with, and no other.
     pub(crate) fn finish(mut self) -> Published {
+        self.seek_waiting();
         if let Some(publisher) = self.publisher {
             if let Err(e) = self.remove_done(publisher) {
                 self.events.push(told(LogKind::Staging, format!("{e:#}")));
@@ -1043,8 +1233,43 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// Of the rows that wait for links, those whose files a repair will not
+    /// find are to be staged again. It looks among the staged files and in the
+    /// segments of this generation: the ones before are gone.
+    fn seek_waiting(&mut self) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        // One that cannot be read has nothing for a repair either.
+        let rec = read_record(self.dir).ok().flatten();
+        let mut places = rec.map_or(Vec::new(), |rec| Segment::live(self.dir, &rec));
+        let staging = self.dir.join(STAGING_DIR);
+        if is_dir(&staging) {
+            places.push(Segment::base(&staging));
+        }
+        let is_there = |file: &TableFile| {
+            let here = file.at(Linked::Here);
+            places.iter().any(|p| table::stamp_of(p, &here).is_some())
+        };
+        for (n, row) in std::mem::take(&mut self.waiting) {
+            if !row.distinct_files().iter().all(is_there) {
+                self.stage_again.push(n);
+            }
+        }
+    }
+
     fn remove_done(&mut self, publisher: &Publisher) -> anyhow::Result<()> {
         let mut pending = lock(&publisher.pending);
+        if self.sweep {
+            // Not held for longer: whoever stages needs it.
+            let mut leftovers = lock(&publisher.leftovers);
+            let wanted = |name: &String| {
+                [&self.asked, &self.outdated, &self.named]
+                    .iter()
+                    .any(|names| names.contains(name))
+            };
+            pending.extend(leftovers.extract_if(|name, _| !wanted(name)));
+        }
         pending.extend(self.given_up.drain());
         let linked = self.linked.drain();
         pending.extend(linked.filter(|(name, _)| self.named.contains(name)));
