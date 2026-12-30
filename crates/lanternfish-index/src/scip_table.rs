@@ -225,9 +225,20 @@ const INDEX_LEN: usize = 64;
 /// ```
 #[derive(Clone, PartialEq, Eq)]
 #[must_use = "an operator is to be told"]
-pub struct OperatorOnly(LogRecord);
+pub struct OperatorOnly(LogRecord, Unread);
+
+/// Whether it is told because something could not be read, which says nothing
+/// of what is there.
+type Unread = bool;
 
 impl OperatorOnly {
+    /// Whether the table that this is about may be a good one: it could not be
+    /// read, or was not the same from one read to the next. Else there is none,
+    /// or it was read and is none that this build can use.
+    pub(super) fn is_unread(&self) -> bool {
+        self.1
+    }
+
     /// The record to write to the operator's log.
     pub fn for_log(self) -> LogRecord {
         self.0
@@ -313,6 +324,9 @@ pub enum LogKind {
     /// The index store could not be looked at, or has nothing at all: what is
     /// served stays.
     StoreUnavailable,
+    /// The [`preparer`](super::preparer) could not read what is served, and made
+    /// no request: what is served stays.
+    TableUnreadable,
 }
 
 impl LogKind {
@@ -332,16 +346,15 @@ impl LogKind {
             LogKind::Staged => "scip_staged",
             LogKind::NotPrepared => "scip_not_prepared",
             LogKind::StoreUnavailable => "scip_store_unavailable",
+            LogKind::TableUnreadable => "scip_table_unreadable",
         }
     }
 }
 
 pub(super) fn told(kind: LogKind, text: impl fmt::Display) -> OperatorOnly {
-    OperatorOnly(LogRecord {
-        kind,
-        file: None,
-        text: text.to_string(),
-    })
+    let file = None;
+    let text = text.to_string();
+    OperatorOnly(LogRecord { kind, file, text }, false)
 }
 
 pub(super) fn told_of(kind: LogKind, name: &[u8; 32], text: impl fmt::Display) -> OperatorOnly {
@@ -963,13 +976,19 @@ impl From<ReadError> for OperatorOnly {
     fn from(e: ReadError) -> OperatorOnly {
         match e {
             ReadError::Outside => table_is("cut short"),
-            ReadError::Io(e) => table_is(e),
+            ReadError::Io(e) => unread(e),
         }
     }
 }
 
 fn table_is(what: impl fmt::Display) -> OperatorOnly {
     told(LogKind::Table, what)
+}
+
+/// As [`table_is`], when it is not known what the table is.
+fn unread(what: impl fmt::Display) -> OperatorOnly {
+    let OperatorOnly(record, _) = table_is(what);
+    OperatorOnly(record, true)
 }
 
 /// A row as it is read: its files are `files` of the table's.
@@ -1137,7 +1156,7 @@ impl Lookup {
         for _ in 0..self.files {
             take(&decode_file(&self.segment, files.next(FILE_LEN)?)?)?;
         }
-        self.unwritten().map_err(|e| table_is(e.text()))
+        self.unwritten().map_err(|e| unread(e.text()))
     }
 
     /// The files of the row that is bound to `binding`, each with its number
@@ -1196,7 +1215,7 @@ fn read(segment: &Segment) -> Result<Lookup, OperatorOnly> {
         OpenError::Io(e) if e.kind() == ErrorKind::NotFound => {
             told(LogKind::NoTable, "the segment has no table")
         }
-        OpenError::Io(e) => table_is(e),
+        OpenError::Io(e) => unread(e),
         OpenError::Invalid(what) => table_is(what),
     })?;
     let mut head = [0; HEADER_LEN];
@@ -1215,12 +1234,15 @@ fn read(segment: &Segment) -> Result<Lookup, OperatorOnly> {
     // not after all that its length claims was hashed.
     lookup.check()?;
     lookup.check_sum()?;
-    let binding = segment.binding();
-    if hash_at(&head, 48) != binding.map_err(|e| told(LogKind::Segment, format!("{e:#}")))? {
+    let binding = segment.binding().map_err(|e| {
+        let OperatorOnly(record, _) = told(LogKind::Segment, format!("{e:#}"));
+        OperatorOnly(record, true)
+    })?;
+    if hash_at(&head, 48) != binding {
         return Err(table_is("bound to another segment"));
     }
     // The rows and the checksum were of the same bytes.
-    lookup.unwritten().map_err(|e| table_is(e.text()))?;
+    lookup.unwritten().map_err(|e| unread(e.text()))?;
     Ok(lookup)
 }
 
@@ -1459,7 +1481,7 @@ pub fn produced(segment: &Segment) -> Result<OperatorOnly, OperatorOnly> {
         }
     }
     rows.finish().ok_or_else(bad_operator_section)?;
-    lookup.unwritten().map_err(|e| table_is(e.text()))?;
+    lookup.unwritten().map_err(|e| unread(e.text()))?;
     Ok(told(LogKind::Produced, text))
 }
 
@@ -1500,7 +1522,7 @@ impl Recorded {
             next += (ROW_FIXED + indexes * INDEX_LEN) as u64;
         }
         rows.finish().ok_or_else(bad_operator_section)?;
-        lookup.unwritten().map_err(|e| table_is(e.text()))?;
+        lookup.unwritten().map_err(|e| unread(e.text()))?;
         Ok(Recorded { lookup, at })
     }
 
@@ -1519,7 +1541,7 @@ impl Recorded {
     ) -> Result<Option<Row>, OperatorOnly> {
         let binding = prepared::binding(repo, commit, listing);
         let lookup = &self.lookup;
-        let fault = |e: Fault| table_is(e.text());
+        let fault = |e: Fault| unread(e.text());
         let Some(row) = lookup.find(&binding).map_err(fault)? else {
             lookup.unwritten().map_err(fault)?;
             return Ok(None);

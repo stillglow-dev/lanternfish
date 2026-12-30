@@ -43,6 +43,13 @@
 //!   is not filled yet does not say that every index was withdrawn. Whoever wants
 //!   that has the manifests list no index.
 //!
+//! - **The serving table** says what is served. When it, or the record of the
+//!   generation, cannot be read, that is not known, and a request would leave
+//!   served commits out. So there is none ([`Pass::request`]), and
+//!   `table_unreadable` is told. It is another thing when there is no table, or
+//!   when it was read and is none that this build can use: then nothing is
+//!   served, and the pass begins with nothing.
+//!
 //! The first pass that gets through the whole store, neither stopped nor ended
 //! early, has leftovers swept ([`Request::sweep_leftovers`]). No other does.
 //!
@@ -109,6 +116,9 @@ use crate::snapshot::read_record;
 const WAIT: Duration = Duration::from_secs(60);
 /// How much longer for each MiB of an index.
 const WAIT_PER_MIB: Duration = Duration::from_secs(1);
+/// How often the serving table is looked for when a publish replaces it
+/// meanwhile.
+const READS_OF_THE_TABLE: usize = 4;
 /// How often the clock is looked at while a read is waited for.
 const TICK: Duration = Duration::from_millis(20);
 
@@ -352,8 +362,10 @@ fn free_bytes(dir: &Path) -> Option<u64> {
 /// What a pass gives. `Debug` shows nothing of it.
 #[must_use = "the request is to be published and the operator is to be told"]
 pub struct Pass<'p> {
-    /// For the next build or update.
-    pub request: Request<'p>,
+    /// For the next build or update. None when it could not be read what is
+    /// served: nothing is to be published for this pass, and a publish without
+    /// a request is no way out, as it has no rows at all.
+    pub request: Option<Request<'p>>,
     /// For the operator's log.
     pub events: Vec<OperatorOnly>,
 }
@@ -501,7 +513,13 @@ impl<'p> StorePreparer<'p> {
         commits.retain(|(key, _)| keys.insert(key.clone()));
         self.forget(&commits);
         let mut run = Run::default();
-        self.record(&commits, &mut run);
+        if let Err(why) = self.record(&commits, &mut run) {
+            let event = told(LogKind::TableUnreadable, format!("table_unreadable: {why}"));
+            return Pass {
+                request: None,
+                events: vec![event],
+            };
+        }
 
         let seen = self
             .prepare(&commits, served, &mut run)
@@ -518,7 +536,7 @@ impl<'p> StorePreparer<'p> {
             Err(down) => self.keep(&commits, down, &mut run),
         };
         Pass {
-            request,
+            request: Some(request),
             events: run.events,
         }
     }
@@ -541,31 +559,46 @@ impl<'p> StorePreparer<'p> {
         self.again.retain(|key| served.contains(key));
     }
 
-    /// Take what the serving table has for the commits.
-    fn record(&self, commits: &[(Key, &Eligible)], run: &mut Run<'p>) {
+    /// Take what the serving table has for the commits. An error is why that is
+    /// not known: a request without it would drop what is served.
+    fn record(&self, commits: &[(Key, &Eligible)], run: &mut Run<'p>) -> Result<(), String> {
         let dir = self.publisher.dir();
-        let recorded = match read_record(dir) {
-            Ok(Some(rec)) => Recorded::serving(dir, &rec),
+        let current = || read_record(dir).map_err(|e| format!("{e:#}"));
+        let mut rec = current()?;
+        for _ in 0..READS_OF_THE_TABLE {
+            run.recorded.clear();
             // Nothing was published yet.
-            Ok(None) => return,
-            Err(e) => Err(told(LogKind::Table, format!("{e:#}"))),
-        };
-        let taken = recorded.and_then(|recorded| {
-            for (key, _) in commits {
-                let row = Expected::recorded_of(&recorded, &key.repo, &key.commit, &key.listing);
-                if let Some(expected) = row? {
-                    run.recorded.insert(key.clone(), expected);
+            let Some(of) = &rec else { return Ok(()) };
+            let taken = Recorded::serving(dir, of).and_then(|recorded| {
+                for (key, _) in commits {
+                    let row =
+                        Expected::recorded_of(&recorded, &key.repo, &key.commit, &key.listing);
+                    if let Some(expected) = row? {
+                        run.recorded.insert(key.clone(), expected);
+                    }
                 }
+                Ok(())
+            });
+            let Err(why) = taken else { return Ok(()) };
+            // A publish may have replaced it, and its files are gone.
+            let now = current()?;
+            if now != rec {
+                rec = now;
+                continue;
             }
-            Ok(())
-        });
-        if let Err(why) = taken {
+            let is_unread = why.is_unread();
             let why = why.for_log();
+            if is_unread {
+                run.recorded.clear();
+                return Err(why.text().to_string());
+            }
             // That there is no table is in order.
             if why.kind != LogKind::NoTable {
                 run.events.push(told(why.kind, why.text()));
             }
+            return Ok(());
         }
+        Err("it was replaced each time that it was read".into())
     }
 
     /// Stage each commit whose file is not of what the store has. An error ends

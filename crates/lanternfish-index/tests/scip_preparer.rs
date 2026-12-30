@@ -232,7 +232,7 @@ fn start(dir: &Path) -> Publisher {
 fn told(pass: Pass<'_>) -> (Vec<LogRecord>, Request<'_>) {
     let events = pass.events.into_iter().map(|e| e.for_log());
     let events = events.filter(|e| e.kind != LogKind::Staged);
-    (events.collect(), pass.request)
+    (events.collect(), pass.request.expect("no request"))
 }
 
 /// The request of a pass that had nothing to complain of.
@@ -819,6 +819,56 @@ fn what_lost_its_table_only_is_asked_for_again() {
     let before = indexes_read_for_test();
     whole(fx.publish(quiet(preparer.pass(&fx.eligible(&both), &mut fx.files()))));
     assert_eq!(indexes_read_for_test(), before);
+    assert_eq!(fx.labels(), both);
+}
+
+/// Neither its bytes nor the record of the generation, whatever the store has.
+/// A link to itself is an error for whoever runs the test.
+#[test]
+fn an_unreadable_serving_table_gives_no_request() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let both = [(0, 0), (1, 0)];
+    fx.served(&publisher, &both);
+    let mut preparer = fx.preparer(&publisher);
+    let marker = fx.store.root().join(".lanternfish-store");
+    let away = fx.t.path().join("away");
+    let segment = fx.dir.join(read_record(&fx.dir).unwrap().unwrap().base.dir);
+    let table = segment.join(table::TABLE_FILE);
+    for file in [&table, &fx.dir.join("CURRENT")] {
+        fs::rename(file, &away).unwrap();
+        std::os::unix::fs::symlink(file, file).unwrap();
+        for has_store in [true, false] {
+            if !has_store {
+                fs::remove_file(&marker).unwrap();
+            }
+            let pass = preparer.pass(&fx.eligible(&both), &mut fx.files());
+            assert!(pass.request.is_none());
+            let events: Vec<_> = pass.events.into_iter().map(|e| e.for_log()).collect();
+            one(&events, LogKind::TableUnreadable, "table_unreadable");
+        }
+        fs::write(&marker, b"").unwrap();
+        fs::remove_file(file).unwrap();
+        fs::rename(&away, file).unwrap();
+    }
+    whole(fx.publish(quiet(preparer.pass(&fx.eligible(&both), &mut fx.files()))));
+    assert_eq!(fx.labels(), both);
+}
+
+/// It was read and is no table: nothing is served, and all is made anew.
+#[test]
+fn a_bad_serving_table_does_not_stop_the_passes() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let both = [(0, 0), (1, 0)];
+    fx.served(&publisher, &both);
+    let segment = fx.dir.join(read_record(&fx.dir).unwrap().unwrap().base.dir);
+    fs::write(segment.join(table::TABLE_FILE), b"no table").unwrap();
+    assert_eq!(fx.labels(), []);
+    let mut preparer = fx.preparer(&publisher);
+    let (events, request) = told(preparer.pass(&fx.eligible(&both), &mut fx.files()));
+    one(&events, LogKind::Table, "");
+    whole(fx.publish(request));
     assert_eq!(fx.labels(), both);
 }
 
