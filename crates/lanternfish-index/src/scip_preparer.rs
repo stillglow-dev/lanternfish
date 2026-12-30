@@ -76,9 +76,11 @@
 //!   when it was read and is none that this build can use: then nothing is
 //!   served, and the pass begins with nothing.
 //!
-//! A pass that gets through the whole store, neither stopped nor ended early,
-//! has leftovers swept ([`Request::sweep_leftovers`]), until the publish of a
-//! request that says so is told of. No other does. A file that this process
+//! A pass that gets through the whole store has leftovers swept
+//! ([`Request::sweep_leftovers`]), until the publish of a request that says so is
+//! told of. One that was only short of room does too, as leftovers may be what
+//! fills the disk. One that ended early, or that could stage nothing for another
+//! reason, does not. A file that this process
 //! staged and that is not wanted any more is given up in each request, until a
 //! publish has removed it.
 //!
@@ -739,7 +741,10 @@ impl<'p> StorePreparer<'p> {
         if is_replaced && let Err(why) = self.record(&commits, &mut run) {
             return self.without_request(id, &why, run);
         }
-        let sweeps = done.is_ok() && run.stop.is_none() && run.left.is_empty() && !self.swept;
+        // Short of room only, it has looked at every commit all the same, and
+        // leftovers may be what fills the disk.
+        let is_whole = done.is_ok() && matches!(run.stop, None | Some(Stop::DiskFloor));
+        let sweeps = is_whole && !self.swept;
         let (mut request, asked) = self.ask(&commits, id, &mut run);
         if sweeps {
             request = request.sweep_leftovers();

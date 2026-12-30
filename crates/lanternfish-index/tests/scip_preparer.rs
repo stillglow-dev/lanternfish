@@ -1243,8 +1243,18 @@ fn a_pass_that_was_stopped_sweeps_nothing() {
     let of = fx.eligible(&[(0, 0)]);
     let space = Arc::new(AtomicU64::new(FLOOR));
     let mut preparer = on_disk(&fx, &publisher, &space);
+    // The store goes after the commit was found not to fit: short of room, and
+    // ended early too.
+    let (looks, commit) = (AtomicU64::new(0), fx.commit((0, 0)).to_string());
+    preparer.set_failing_for_test(move |of| {
+        let is_second = of == commit && looks.fetch_add(1, Ordering::SeqCst) == 1;
+        is_second.then_some(StoreError::Unavailable)
+    });
     let (events, request) = told(preparer.pass(&of, &mut fx.files()));
-    one(&events, LogKind::NotPrepared, "disk_floor");
+    let texts = texts(&events);
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[0].1.contains("disk_floor"), "{texts:?}");
+    assert!(texts[1].1.contains("store_unavailable"), "{texts:?}");
     whole(fx.publish(request));
     assert_eq!(staged(&fx), 2);
     let marker = fx.store.root().join(".lanternfish-store");
@@ -1259,6 +1269,29 @@ fn a_pass_that_was_stopped_sweeps_nothing() {
     whole(fx.publish(quiet(preparer.pass(&of, &mut fx.files()))));
     assert_eq!(staged(&fx), 0);
     assert_eq!(fx.labels(), [(0, 0)]);
+}
+
+/// The leftovers are what fills the disk: without a sweep it would stay so.
+#[test]
+fn a_pass_short_of_room_only_still_sweeps() {
+    let fx = Fx::new();
+    leave_two(&fx);
+    let publisher = start(&fx.dir);
+    let both = [(0, 0), (1, 0)];
+    fx.file((0, 0), "tool");
+    fx.file((1, 0), "tool");
+    let space = Arc::new(AtomicU64::new(FLOOR + staged_bytes(&fx.dir)));
+    let mut preparer = on_disk(&fx, &publisher, &space);
+    let pass = preparer.pass(&fx.eligible(&both), &mut fx.files());
+    let id = pass.id;
+    let (events, request) = told(pass);
+    one(&events, LogKind::NotPrepared, "disk_floor");
+    let published = fx.publish(request);
+    preparer.after_publish(id, &published);
+    whole(published);
+    assert_eq!((staged(&fx), fx.labels()), (0, vec![]));
+    whole(fx.publish(quiet(preparer.pass(&fx.eligible(&both), &mut fx.files()))));
+    assert_eq!(fx.labels(), both);
 }
 
 #[test]
