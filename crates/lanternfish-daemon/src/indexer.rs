@@ -1999,6 +1999,10 @@ impl Indexer {
     /// mark on the run: a failure of this alone is the worker's to repeat, and
     /// what is wrong with the index the next run that has something to do finds
     /// too. Its time and its overlay say nothing about the next compaction.
+    ///
+    /// Below the disk floor a request that would add rows is refused. One that
+    /// only removes is not: it is what makes room, and a row that is withdrawn
+    /// does not wait for that.
     fn publish_scip(
         &mut self,
         m: &Manifest,
@@ -2008,12 +2012,12 @@ impl Indexer {
         scip.waiting()?;
         let dir = self.cfg.index_dir.clone();
         let nav = self.cfg.nav.clone().filter(|_| !self.nav_pending);
-        let made = match (self.free)(&dir) {
-            Some(free) if free >= self.cfg.disk_floor_bytes => {
-                self.phase("update");
-                self.update(&dir, m, rules, nav.as_ref(), Some(scip))
-            }
-            _ => Err(anyhow::anyhow!("the disk floor")),
+        let has_room = (self.free)(&dir).is_some_and(|f| f >= self.cfg.disk_floor_bytes);
+        let made = if has_room || !scip.adds_rows() {
+            self.phase("update");
+            self.update(&dir, m, rules, nav.as_ref(), Some(scip))
+        } else {
+            Err(anyhow::anyhow!("the disk floor"))
         };
         let made = made.and_then(|()| snapshot::read_record(&dir)?.context("CURRENT is missing"));
         made.map(|rec| rec.generation)

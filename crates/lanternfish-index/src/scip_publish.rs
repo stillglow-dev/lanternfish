@@ -813,6 +813,30 @@ impl Request<'_> {
     /// table that cannot be read it is not known: [`Wants::Rows`].
     pub fn wants(&self) -> Wants {
         let publisher = self.publisher;
+        match self.changes() {
+            None => return Wants::Rows,
+            Some((true, _)) => return Wants::Removal,
+            Some((false, true)) => return Wants::Rows,
+            Some((false, false)) => {}
+        }
+        let sweeps = self.sweep && !lock(&publisher.leftovers).is_empty();
+        match sweeps || !self.given_up.is_empty() || !lock(&publisher.pending).is_empty() {
+            true => Wants::Cleanup,
+            false => Wants::Nothing,
+        }
+    }
+
+    /// Whether its publish would add a row or change one, whatever else it does:
+    /// then it links files that are not served yet. One that does not only takes
+    /// away. Of a table that cannot be read it is not known: then it would.
+    pub fn adds_rows(&self) -> bool {
+        self.changes().is_none_or(|(_, adds)| adds)
+    }
+
+    /// Whether a row would go, and whether one would be added or changed, by the
+    /// table that serves now; none when that cannot be read.
+    fn changes(&self) -> Option<(bool, bool)> {
+        let publisher = self.publisher;
         let recorded = match read_record(&publisher.dir) {
             Ok(None) => Ok(Vec::new()),
             Ok(Some(rec)) => {
@@ -824,29 +848,18 @@ impl Request<'_> {
             }
             Err(_) => Err(()),
         };
-        let Ok(recorded) = recorded else {
-            return Wants::Rows;
-        };
+        let recorded = recorded.ok()?;
         let all: Vec<Row> = self.asked.iter().map(|a| a.row.clone()).collect();
         let (fit, _) = table::fit(&all);
         let kept = fit.into_iter().map(|(n, _)| n);
         let kept = kept.filter(|n| self.asked[*n].is_current && !self.is_gone(&all[*n]));
         let kept: HashMap<_, _> = kept.map(|n| (all[n].binding(), &all[n])).collect();
         let recorded: HashMap<_, _> = recorded.iter().map(|r| (r.binding(), r)).collect();
-        if recorded.keys().any(|binding| !kept.contains_key(binding)) {
-            return Wants::Removal;
-        }
+        let goes = recorded.keys().any(|binding| !kept.contains_key(binding));
         let is_there = |(of, row): (_, &&Row)| recorded.get(of).is_some_and(|r| r.is_as(row));
         // Without links no row can be added.
         let is_off = *lock(&publisher.links) == Links::Off;
-        if !is_off && !kept.iter().all(is_there) {
-            return Wants::Rows;
-        }
-        let sweeps = self.sweep && !lock(&publisher.leftovers).is_empty();
-        match sweeps || !self.given_up.is_empty() || !lock(&publisher.pending).is_empty() {
-            true => Wants::Cleanup,
-            false => Wants::Nothing,
-        }
+        Some((goes, !is_off && !kept.iter().all(is_there)))
     }
 
     fn is_gone(&self, row: &Row) -> bool {

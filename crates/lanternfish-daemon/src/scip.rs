@@ -43,10 +43,17 @@
 //! # When
 //!
 //! Updates that are made for precise data alone are [`PUBLISH_EVERY`] apart, but
-//! for one that takes a row away, which waits for nothing. A segment that had to
-//! be published with precise data off, or without a row that was asked for, is
-//! repaired after [`REPAIR_FIRST`], then after twice as long each time, up to
-//! [`REPAIR_MOST`]. Until then only what takes a row away is published.
+//! for one that takes a row away, which does not wait for that.
+//!
+//! Below the disk floor only a request that adds no row is published: one that
+//! withdraws rows, gives staged files up or sweeps leftovers. One that adds a row
+//! too is refused whole, so what it withdraws waits as well, until there is room
+//! or no staged file is asked for any more.
+//!
+//! A segment that had to be published with precise data off, or without a row
+//! that was asked for, is repaired after [`REPAIR_FIRST`], then after twice as
+//! long each time, up to [`REPAIR_MOST`]. Until then only what takes a row away
+//! is published.
 //!
 //! # Who is told
 //!
@@ -231,6 +238,12 @@ impl<'p> Hand<'p> {
     /// The request that waits for an update.
     pub(crate) fn waiting(&self) -> Option<RequestId> {
         lock(&self.st).request.as_ref().map(|(id, _)| *id)
+    }
+
+    /// Whether the request that waits would add rows ([`Request::adds_rows`]).
+    pub(crate) fn adds_rows(&self) -> bool {
+        let st = lock(&self.st);
+        st.request.as_ref().is_some_and(|(_, r)| r.adds_rows())
     }
 
     /// Let `publish` make a generation of `m`, with the request that waits or,

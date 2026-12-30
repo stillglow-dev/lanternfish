@@ -857,6 +857,92 @@ fn staging_leaves_room_for_an_ordinary_update() {
     assert!(is_stopped);
 }
 
+impl Fx {
+    /// From here on the index role finds less free than its floor.
+    fn below_the_floor(&mut self) {
+        let mut icfg = self.ix.cfg.clone();
+        icfg.disk_floor_bytes = 1 << 30;
+        self.ix = Indexer::with_free_space(icfg, Box::new(|_| Some((1 << 30) - 1)));
+    }
+}
+
+/// One that would add a row is refused.
+#[test]
+fn a_removal_is_published_below_the_disk_floor() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, first) = remote(root, "a", &[]);
+    let (b, second) = remote(root, "b", &[]);
+    let store = root.join("store");
+    file_index(&store, A, &first, "tool");
+    let mut fx = Fx::new(root, &[("a", &a), ("b", &b)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    let mut now = Instant::now();
+    fx.update(&hand);
+    assert!(fx.pass(&mut worker, &hand, now));
+    assert!(fx.has_row(A, &first, &[]));
+
+    fx.below_the_floor();
+    now += PASS_EVERY;
+    file_index(&store, "plain/b", &second, "tool");
+    let before = generation(&fx);
+    let (asks, told) = events(|| fx.pass(&mut worker, &hand, now));
+    assert!(asks);
+    let is_refused = |e: &serde_json::Value| e["reason"] == "no update: the disk floor";
+    assert!(told.iter().any(is_refused), "{told:?}");
+    assert_eq!(generation(&fx), before);
+
+    // Nothing of either commit, in two passes running.
+    for (repo, commit) in [(A, &first), ("plain/b", &second)] {
+        std::fs::remove_file(filed(&store, repo, commit).join("index.json")).unwrap();
+    }
+    for _ in 0..2 {
+        now += PASS_EVERY;
+        fx.pass(&mut worker, &hand, now);
+    }
+    assert_eq!(generation(&fx), before + 1);
+    assert!(!fx.has_row(A, &first, &[]));
+    assert_eq!(staged(&fx), [""; 0]);
+}
+
+/// What an ended daemon has staged, and that nothing asks for.
+#[test]
+fn a_sweep_is_published_below_the_disk_floor() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, first) = remote(root, "a", &[]);
+    let (b, second) = remote(root, "b", &[]);
+    let store = root.join("store");
+    file_index(&store, A, &first, "tool");
+    let mut fx = Fx::new(root, &[("a", &a), ("b", &b)], &scip(root));
+    fx.sync();
+    let now = Instant::now();
+    {
+        let publisher = start(&fx.cfg.index_dir());
+        let hand = Hand::new(&publisher);
+        let mut worker = fx.worker(&hand);
+        fx.update(&hand);
+        assert!(fx.pass(&mut worker, &hand, now));
+        file_index(&store, "plain/b", &second, "tool");
+        assert!(worker.prepare(now + PASS_EVERY));
+    }
+    assert_eq!(staged(&fx).len(), 1);
+    std::fs::remove_dir_all(filed(&store, "plain/b", &second)).unwrap();
+
+    fx.below_the_floor();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    assert!(fx.pass(&mut worker, &hand, now));
+    assert_eq!(staged(&fx), [""; 0]);
+    assert!(fx.has_row(A, &first, &[]));
+}
+
 /// The first daemon ends after it has staged a file and before it is published.
 /// The commit has another index by the next start, so nothing asks for the file.
 #[test]
