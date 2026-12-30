@@ -363,25 +363,43 @@ fn the_section_is_checked_at_the_start() {
     }
 }
 
-/// Every file below `dir` with its bytes, but for the locks' bytes, which name a
-/// process.
-fn content(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+/// Everything below `dir`: a directory without bytes, and a file with its own,
+/// but for the locks', which name a process.
+fn content(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
         for e in std::fs::read_dir(dir).unwrap() {
             let path = e.unwrap().path();
+            let name = path.strip_prefix(root).unwrap().to_path_buf();
             if path.is_dir() {
                 walk(root, &path, out);
+                out.insert(name, None);
                 continue;
             }
-            let is_lock = path.to_str().unwrap().contains("lock");
+            let is_lock = path.file_name().unwrap().to_str().unwrap().contains("lock");
             let bytes = std::fs::read(&path).unwrap();
-            let name = path.strip_prefix(root).unwrap().to_path_buf();
-            out.insert(name, if is_lock { Vec::new() } else { bytes });
+            out.insert(name, Some(if is_lock { Vec::new() } else { bytes }));
         }
     }
     let mut out = BTreeMap::new();
     walk(dir, dir, &mut out);
     out
+}
+
+/// What [`scip_off_changes_no_file`] compares with.
+#[test]
+fn an_empty_directory_and_a_path_with_lock_are_seen() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("blocks");
+    std::fs::create_dir_all(dir.join(STAGING_DIR)).unwrap();
+    std::fs::write(dir.join("a"), "1").unwrap();
+    std::fs::write(dir.join("x.lock"), "1").unwrap();
+    let all = [
+        ("a", Some(b"1".to_vec())),
+        (STAGING_DIR, None),
+        ("x.lock", Some(Vec::new())),
+    ];
+    let all = all.map(|(name, bytes)| (PathBuf::from(name), bytes));
+    assert_eq!(content(&dir), BTreeMap::from(all));
 }
 
 /// The loop of the index role in a thread of its own, over [`indexer`]'s
