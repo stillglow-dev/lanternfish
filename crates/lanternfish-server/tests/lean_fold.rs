@@ -269,17 +269,28 @@ fn read(text: &str) -> Vec<File> {
         let first = out.len();
         while let Some(path) = lines.peek().and_then(|l| l.strip_prefix("file ")) {
             lines.next();
-            let mut places = vec![at.to_owned()];
+            let (mut places, mut part) = (vec![at.to_owned()], false);
             if let Some(more) = lines.peek().and_then(|l| l.strip_prefix("  same in ")) {
                 lines.next();
-                let (n, all) = more.split_once(" more: ").unwrap();
+                let (n, all) = more.split_once(": ").unwrap();
                 places.extend(all.split(", ").map(str::to_owned));
-                assert_eq!(n.parse::<usize>().unwrap(), places.len() - 1, "{more}");
+                part = n.ends_with(" as far as shown");
+                let n = n.trim_end_matches(" as far as shown");
+                assert_eq!(n, format!("{} more", places.len() - 1), "{more}");
             }
             let mut under = Vec::new();
             while let Some(l) = lines.next_if(|l| l.starts_with("  ")) {
                 under.push(l.to_owned());
             }
+            // Said where matching lines are left out, and only there.
+            let left_out = |l: &String| {
+                l.starts_with("  … ")
+                    && (l.ends_with(" more matching line") || l.ends_with(" more matching lines"))
+            };
+            assert!(
+                places.len() == 1 || part == under.iter().any(left_out),
+                "{text}"
+            );
             out.push(File {
                 places,
                 path: path.to_owned(),
@@ -509,6 +520,37 @@ fn what_the_text_does_not_show_keeps_files_apart() {
     ]);
     assert_eq!(assert_unfolds(&json!({"query": "x"}), &env, &text), 0);
     assert_eq!(text.matches("xU+2028").count(), 2, "{text}");
+}
+
+/// Files of which matching lines are left out are the same only as far as
+/// they are shown, and the line of the places says that. The longer line
+/// counts when the text is measured: it never makes the text longer.
+#[test]
+fn files_with_lines_left_out_are_the_same_as_far_as_shown() {
+    let of = |line: &str, omitted: u64| {
+        let rows = ["h/a", "h/b", "h/c"].map(|r| {
+            let mut r = row(r, "p", line);
+            if omitted > 0 {
+                r["lines_omitted"] = json!(omitted);
+            }
+            r
+        });
+        let (env, text) = said(rows.to_vec());
+        (assert_unfolds(&json!({"query": "x"}), &env, &text), text)
+    };
+    let long = "x".repeat(200);
+    let places = "h/b@heads/main, h/c@heads/main";
+    let (n, text) = of(&long, 0);
+    assert_eq!(n, 2);
+    assert!(text.contains(&format!("\n  same in 2 more: {places}\n  7: x")));
+    let (n, text) = of(&long, 3);
+    assert_eq!(n, 2);
+    let line = format!("\n  same in 2 more as far as shown: {places}\n  7: x");
+    assert!(text.contains(&line), "{text}");
+    assert!(text.contains("\n  … 3 more matching lines\n"), "{text}");
+    for len in 1..60 {
+        of(&"x".repeat(len), 3);
+    }
 }
 
 /// Does anything of a hand-built answer stand with an earlier file?
@@ -1050,24 +1092,28 @@ fn unfolding_gives_what_the_text_without_folds_says() {
 // ------------------------------------------------------------------- size
 
 /// The characters of the text before and after, over the fixture's own
-/// answers (`--no-capture` shows those of each).
+/// answers, of each and in all.
 #[test]
 fn the_folded_text_is_shorter() {
     let core = core_on(&fx().all, Arm::Lean);
     let (mut was, mut is) = (0, 0);
-    for (name, args) in [
-        ("three holders of one file", shared(json!({}))),
+    let mut moved = Vec::new();
+    for (name, args, want) in [
+        ("three holders of one file", shared(json!({})), (444, 297)),
         (
             "forks, default branches",
             json!({"query": "Needle", "k": 5000}),
+            (26_820, 17_318),
         ),
         (
             "forks and branches",
             json!({"query": "Needle", "k": 5000, "refs": ["refs/heads/*"]}),
+            (40_550, 30_185),
         ),
         (
             "files that nearly agree",
             shared(json!({"scope": {"path": "src/{byte,number,more}.rs"}})),
+            (658, 658),
         ),
     ] {
         let (mut b, mut a) = (0, 0);
@@ -1076,11 +1122,14 @@ fn the_folded_text_is_shorter() {
             b += before(&args, &p["ok"]).chars().count();
             a += text(&p).chars().count();
         }
-        eprintln!("{name}: {b} characters before, {a} after");
+        if (b, a) != want {
+            moved.push(format!("{name}: {b} before, {a} after, not {want:?}"));
+        }
         was += b;
         is += a;
     }
-    eprintln!("total: {was} before, {is} after");
-    // What the change was measured by. A text that moves changes them.
+    // What the change was measured by. A text that moves changes them, and
+    // one that saves here what it loses there changes only the first.
+    assert!(moved.is_empty(), "{}", moved.join("\n"));
     assert_eq!((was, is), (68_472, 48_458));
 }

@@ -14,7 +14,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Daemon, eventually, hash, private_file, request, spawn, tool};
 use lanternfish_core::{Engine, fixtures};
@@ -374,12 +374,56 @@ fn backup_has_mark(file: &Path) -> bool {
 /// a thread of its own does, so an answer from its listeners does not mean
 /// the mark is there.
 fn wait_for_clock_mark(w: &World) -> UnixMillis {
-    eventually(Duration::from_secs(30), "the clock mark", || {
-        Store::open_read_only(&default_path(&w.data))
-            .unwrap()
-            .clock_high_water()
-            .unwrap()
-    })
+    clock_mark_within(&default_path(&w.data), Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The clock high-water mark of the store at `path`, asked for until it is
+/// there. A store that cannot be read for a moment is asked again; at the
+/// deadline the error says what the last try found.
+fn clock_mark_within(path: &Path, within: Duration) -> Result<UnixMillis, String> {
+    let deadline = Instant::now() + within;
+    loop {
+        let last = match Store::open_read_only(path).and_then(|s| s.clock_high_water()) {
+            Ok(Some(mark)) => return Ok(mark),
+            Ok(None) => "the store has none".to_owned(),
+            Err(e) => format!("the store cannot be read: {e}"),
+        };
+        if Instant::now() >= deadline {
+            return Err(format!("no clock mark after {within:?}: {last}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The wait goes on while the store cannot be opened, and names the last
+/// error when it gives up.
+#[test]
+fn the_wait_for_the_clock_mark_outlasts_a_store_that_cannot_be_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = default_path(dir.path());
+    // A directory in the store's place: it cannot be opened.
+    std::fs::create_dir_all(&path).unwrap();
+    let opening = Store::open_read_only(&path).expect_err("no store");
+    let e = clock_mark_within(&path, Duration::from_millis(120)).unwrap_err();
+    assert!(e.contains(&opening.to_string()), "{e}");
+
+    let mark = UnixMillis(1_234);
+    std::thread::scope(|s| {
+        let waiting = s.spawn(|| clock_mark_within(&path, Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::remove_dir(&path).unwrap();
+        let mut st = Store::open(&path).unwrap();
+        st.raise_clock_high_water(mark).unwrap();
+        assert_eq!(waiting.join().unwrap(), Ok(mark));
+    });
+
+    // A store without a mark is no error of the store.
+    let bare = default_path(&dir.path().join("bare"));
+    std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+    drop(Store::open(&bare).unwrap());
+    let e = clock_mark_within(&bare, Duration::ZERO).unwrap_err();
+    assert!(e.ends_with("the store has none"), "{e}");
 }
 
 fn restore_cannot_regrant(case: Case) {
@@ -637,6 +681,59 @@ fn restore_of_a_backup_without_a_clock_mark_cannot_regrant_revoked_access() {
 #[test]
 fn hand_copied_backup_cannot_regrant_revoked_access() {
     restore_cannot_regrant(Case::HandCopy);
+}
+
+/// A restored store whose sweep floor is no sweep id is not ready, whatever
+/// ran since, and the log says so once, with the key and without the value.
+#[test]
+fn a_restored_store_with_an_unreadable_floor_is_not_ready_and_says_so_once() {
+    let _serial = common::serial();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let w = world(dir.path());
+    common::private_data_dir(&w.config);
+    let backup = dir.path().join("state.backup");
+    for cmd in ["backup", "restore"] {
+        let out = run_cli(&[cmd], &w.config, &backup);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{cmd}: {err}");
+    }
+    repo_sweep(&w, true);
+    user_round(&w, true);
+    let set = |floor: &str| {
+        let n = rusqlite::Connection::open(default_path(&w.data))
+            .unwrap()
+            .execute(
+                "UPDATE store_meta SET value = ?1 WHERE key = 'restored_sweep_floor'",
+                [floor],
+            );
+        assert_eq!(n.unwrap(), 1);
+    };
+    let said = |d: &Daemon| {
+        let events = d.events.lock().unwrap();
+        let is = |v: &&Value| v["event"] == "restore_floor_unreadable";
+        events.iter().filter(is).cloned().collect::<Vec<_>>()
+    };
+
+    set("-7 evil\u{1b}[31m");
+    let (d, _, ops) = start(&w.config);
+    for _ in 0..3 {
+        let (st, r) = readyz(&ops);
+        assert_eq!(st, 503, "{r}");
+        assert_eq!(r["perms"]["restore"], "restored", "{r}");
+    }
+    let events = said(&d);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["key"], "restored_sweep_floor");
+    assert!(!d.log.lock().unwrap().contains("evil"));
+    drop(d);
+
+    // The same sweeps count over a floor that is one.
+    set("0");
+    let (d, _, ops) = start(&w.config);
+    eventually(Duration::from_secs(10), "ready", || {
+        (readyz(&ops).0 == 200).then_some(())
+    });
+    assert!(said(&d).is_empty());
 }
 
 /// F3 (perm-freshness): at most one process per `data_dir` runs the sync

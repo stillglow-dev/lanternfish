@@ -175,11 +175,15 @@
 ///   with `restored_at`, so with the clock behind at the restore the backup's
 ///   own sweeps counted. A store restored before V23 gets the newest sweep
 ///   that can be the backup's: begun before `restored_at`, or no later than
-///   the backup was taken (`taken_at` of the reset's alert). A store that has
-///   resynced since keeps its later sweeps and stays ready; one whose
+///   `taken_at` of the reset's alert. That is when the backup was taken only
+///   if the copy had a restore marker: `restore` gave a copy without one the
+///   time of the restore, by the clock of the restoring machine. A store that
+///   has resynced since keeps its later sweeps and stays ready; one whose
 ///   backup's sweeps were counted is not ready until its next sweep and
-///   round. When `taken_at` cannot be read, no sweep so far counts. A store
-///   that was never restored gets no row.
+///   round, but for a copy without a marker restored with the clock behind:
+///   its sweeps begun after both times still count, and it is ready too early
+///   (the operator guide, §7). When `taken_at` cannot be read, no sweep so far
+///   counts. A store that was never restored gets no row.
 pub const MIGRATIONS: &[&str] = &[
     V1,
     V2,

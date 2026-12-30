@@ -44,8 +44,9 @@
 //!
 //! - *What is the same.* The path and the lines shown: each one's number and
 //!   bytes, and how many matching lines are left out. Those themselves are not
-//!   compared and may differ: the arm's instructions promise only the same
-//!   lines shown. The bytes themselves are
+//!   compared and may differ, so the line of the places then says `as far as
+//!   shown` (`same in 2 more as far as shown: ...`), and the arm's instructions
+//!   promise only the same lines shown. The bytes themselves are
 //!   compared, before anything in them is written out, never a digest. A file
 //!   of which the text shows less than it seems to does not fold, since what
 //!   is not shown may differ: no line at all (`lines_per_file: 0`), a cut
@@ -289,9 +290,15 @@ fn listable(row: &Value) -> bool {
         && one_line(&at) == at
 }
 
-/// The line under a path that names the other places of the file.
-fn same_in(places: &[String]) -> String {
-    format!("{AT_SAME}{} more: {}", places.len(), places.join(", "))
+/// The line under a path that names the other places of the file. `omitted`:
+/// matching lines are left out of each, and nobody compared those.
+fn same_in(places: &[String], omitted: bool) -> String {
+    let shown = if omitted { " as far as shown" } else { "" };
+    format!(
+        "{AT_SAME}{} more{shown}: {}",
+        places.len(),
+        places.join(", ")
+    )
 }
 
 /// What a header says of its `n` files that stand with earlier ones.
@@ -366,7 +373,8 @@ fn folds(all: &[Value]) -> Vec<Fold> {
         let (first, later) = (rows[0], &rows[1..]);
         let block = file_block(&all[first]).join();
         let places: Vec<String> = later.iter().map(|i| holder(&all[*i])).collect();
-        let (mut goes, mut comes) = (0, size(&same_in(&places)));
+        let omitted = n(&all[first], "lines_omitted") > 0;
+        let (mut goes, mut comes) = (0, size(&same_in(&places, omitted)));
         for &i in later {
             goes += size(&block);
             if under[i] == 1 {
@@ -501,7 +509,7 @@ pub(crate) fn rows_of(tool: &str, env: &Value, fold: bool) -> Option<Lines> {
             } else if row.get("lines").is_some() {
                 out.push(format!("{AT_FILE}{path}"));
                 if !places.is_empty() {
-                    out.push(same_in(places));
+                    out.push(same_in(places, n(row, "lines_omitted") > 0));
                 }
                 matching_lines(row, &mut out);
             } else {
