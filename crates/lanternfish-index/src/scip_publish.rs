@@ -612,6 +612,13 @@ impl Expected {
     pub(super) fn is_made_from(&self, now: &Produced) -> bool {
         self.row.is_made_from(now)
     }
+
+    /// The names of its files. Two that were made from different indexes can
+    /// have one: the name is the hash of the content.
+    pub(super) fn file_names(&self) -> impl Iterator<Item = String> {
+        let files = self.row.distinct_files().into_iter();
+        files.map(|file| file.file_name())
+    }
 }
 
 impl fmt::Debug for Expected {
@@ -675,8 +682,8 @@ impl Request<'_> {
         self
     }
 
-    /// Ask for a commit that is served, as it is, when the store cannot say what
-    /// it has now: an outage withdraws nothing. `expected` is what the serving
+    /// Ask for a commit that is served, as it is, when it is not known what the
+    /// store has now: an outage withdraws nothing. `expected` is what the serving
     /// table [recorded](Expected::recorded), and nothing else.
     pub(super) fn keep(mut self, expected: &Expected) -> Self {
         self.asked.push(Asked {

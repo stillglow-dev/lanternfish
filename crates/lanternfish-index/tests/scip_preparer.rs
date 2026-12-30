@@ -23,7 +23,7 @@ use lanternfish_index::scip::table::{self, LogKind, LogRecord, Opened, Table};
 use lanternfish_index::scip::{Label, Limits, Listing, View};
 use lanternfish_index::snapshot::read_record;
 use lanternfish_index::update::update_with_scip;
-use lanternfish_nav::scip_store::DirStore;
+use lanternfish_nav::scip_store::{DirStore, StoreError};
 
 #[path = "common/scip_index.rs"]
 mod scip_index;
@@ -349,13 +349,14 @@ fn a_publish_can_run_while_a_pass_prepares() {
 }
 
 #[test]
-fn a_withdrawn_index_is_given_up_at_the_next_pass() {
+fn a_withdrawn_index_is_given_up() {
     let fx = Fx::new();
     let publisher = start(&fx.dir);
     let both = fx.eligible(&[(0, 0), (1, 0)]);
     fx.served(&publisher, &[(0, 0), (1, 0)]);
     fs::remove_dir_all(fx.filed((0, 0))).unwrap();
     let mut preparer = fx.preparer(&publisher);
+    drop(quiet(preparer.pass(&both, &mut fx.files())));
     whole(fx.publish(quiet(preparer.pass(&both, &mut fx.files()))));
     assert_eq!(fx.labels(), [(1, 0)]);
 
@@ -363,13 +364,20 @@ fn a_withdrawn_index_is_given_up_at_the_next_pass() {
     fx.file((0, 0), "tool");
     drop(quiet(preparer.pass(&both, &mut fx.files())));
     assert_eq!(staged(&fx), 1);
-    fs::remove_file(fx.filed((0, 0)).join("index.json")).unwrap();
-    // Of a publish that fails nothing is handed back: it is given up again.
+    // While it is not known what the store has, the file stays.
+    let manifest = fx.filed((0, 0)).join("index.json");
+    fs::remove_file(manifest).unwrap();
     let (events, request) = told(preparer.pass(&both, &mut fx.files()));
     one(&events, LogKind::NotPrepared, "NoManifest");
-    drop(request);
-    let (_, request) = told(preparer.pass(&both, &mut fx.files()));
     whole(fx.publish(request));
+    assert_eq!((staged(&fx), fx.labels()), (1, vec![(1, 0)]));
+    fs::remove_dir_all(fx.filed((0, 0))).unwrap();
+    // Of a publish that fails nothing is handed back: it is given up again.
+    for _ in 0..2 {
+        drop(quiet(preparer.pass(&both, &mut fx.files())));
+        assert_eq!(staged(&fx), 1);
+    }
+    whole(fx.publish(quiet(preparer.pass(&both, &mut fx.files()))));
     assert_eq!(staged(&fx), 0);
     assert_eq!(fx.labels(), [(1, 0)]);
 }
@@ -390,14 +398,15 @@ fn what_changes_while_a_pass_prepares_is_not_asked_for() {
     }));
     let mut preparer = fx.preparer(&publisher);
     whole(fx.publish(quiet(preparer.pass(&fx.eligible(&all), &mut files))));
-    assert_eq!(fx.labels(), [(1, 0)]);
+    // The first was not found once: that withdraws nothing yet.
+    assert_eq!(fx.labels(), [(0, 0), (1, 0)]);
     let pass = preparer.pass(&fx.eligible(&all), &mut fx.files());
     whole(fx.publish(quiet(pass)));
     assert_eq!(fx.labels(), [(0, 1), (1, 0)]);
 }
 
 #[test]
-fn an_empty_index_list_withdraws() {
+fn an_empty_index_list_withdraws_at_once() {
     let fx = Fx::new();
     let publisher = start(&fx.dir);
     fx.served(&publisher, &[(0, 0), (1, 0)]);
@@ -409,28 +418,184 @@ fn an_empty_index_list_withdraws() {
     assert_eq!(fx.labels(), [(1, 0)]);
 }
 
+/// It is no manifest of the commit: nothing is made from it, and it withdraws
+/// nothing.
 #[test]
-fn a_manifest_for_another_commit_is_refused() {
+fn a_manifest_for_another_commit_is_not_used() {
     let fx = Fx::new();
     let publisher = start(&fx.dir);
     let all = [(0, 0), (0, 1), (1, 0)];
-    fx.served(&publisher, &all);
+    fx.served(&publisher, &all[..1]);
+    fx.file((0, 1), "tool");
+    fx.file((1, 0), "tool");
     let copy = |from: At, to: At| {
         let manifest = fx.filed(from).join("index.json");
         fs::copy(manifest, fx.filed(to).join("index.json")).unwrap();
     };
     copy((0, 1), (0, 0));
-    let mut preparer = fx.preparer(&publisher);
-    let (events, request) = told(preparer.pass(&fx.eligible(&all), &mut fx.files()));
-    one(&events, LogKind::NotPrepared, "another commit");
-    whole(fx.publish(request));
-    assert_eq!(fx.labels(), [(0, 1), (1, 0)]);
     copy((1, 0), (0, 1));
-    let of = fx.eligible(&all[1..]);
-    let (events, request) = told(preparer.pass(&of, &mut fx.files()));
-    one(&events, LogKind::NotPrepared, "another repository");
+    let mut preparer = fx.preparer(&publisher);
+    let before = indexes_read_for_test();
+    let (events, request) = told(preparer.pass(&fx.eligible(&all), &mut fx.files()));
+    let texts = texts(&events);
+    assert_eq!(texts.len(), 2);
+    assert!(texts[0].1.contains("another commit"), "{texts:?}");
+    assert!(texts[1].1.contains("another repository"), "{texts:?}");
+    assert_eq!(indexes_read_for_test(), before + 1);
+    whole(fx.publish(request));
+    assert_eq!(fx.labels(), [(0, 0), (1, 0)]);
+}
+
+/// A preparer, and the commit that cannot be looked at as long as it is set.
+fn failing<'p>(fx: &Fx, publisher: &'p Publisher) -> (StorePreparer<'p>, Arc<Mutex<String>>) {
+    let mut preparer = fx.preparer(publisher);
+    let commit = Arc::new(Mutex::new(String::new()));
+    let is_it = commit.clone();
+    preparer.set_failing_for_test(move |commit| {
+        let fails = *is_it.lock().unwrap() == commit;
+        fails.then(|| StoreError::Io("too many open files".into()))
+    });
+    (preparer, commit)
+}
+
+/// However often, and also when the store has something else by then.
+#[test]
+fn a_read_error_keeps_the_row() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let both = [(0, 0), (1, 0)];
+    fx.served(&publisher, &both);
+    let (mut preparer, commit) = failing(&fx, &publisher);
+    *commit.lock().unwrap() = fx.commit((0, 0)).into();
+    fx.file((0, 0), "another");
+    for _ in 0..3 {
+        let (events, request) = told(preparer.pass(&fx.eligible(&both), &mut fx.files()));
+        one(&events, LogKind::NotPrepared, "too many open files");
+        whole(fx.publish(request));
+        assert_eq!(fx.labels(), both);
+    }
+}
+
+/// An upload that has begun, a bad manifest, one that is too large, and a file
+/// that is not all there.
+#[test]
+fn a_waiting_commit_keeps_the_row() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let both = [(0, 0), (1, 0)];
+    fx.served(&publisher, &both);
+    let mut preparer = fx.preparer(&publisher);
+    let filed = fx.filed((0, 0));
+    let manifest = filed.join("index.json");
+    let whole_one = fs::read(&manifest).unwrap();
+    let mut keeps = |why: &str| {
+        for _ in 0..2 {
+            let (events, request) = told(preparer.pass(&fx.eligible(&both), &mut fx.files()));
+            one(&events, LogKind::NotPrepared, why);
+            whole(fx.publish(request));
+            assert_eq!(fx.labels(), both);
+        }
+    };
+    fs::remove_file(&manifest).unwrap();
+    keeps("NoManifest");
+    fs::write(&manifest, &whole_one[..whole_one.len() / 2]).unwrap();
+    keeps("not a manifest");
+    fs::write(&manifest, vec![b' '; (1 << 20) + 1]).unwrap();
+    keeps("too large");
+    fs::write(&manifest, &whole_one).unwrap();
+    fs::write(filed.join("x.scip"), b"not all").unwrap();
+    keeps("NotWhole");
+}
+
+/// And whatever else is seen of the commit in between starts the count anew.
+#[test]
+fn a_missing_manifest_withdraws_after_two_passes_running() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let both = [(0, 0), (1, 0)];
+    fx.served(&publisher, &both);
+    let (mut preparer, commit) = failing(&fx, &publisher);
+    let (filed, away) = (fx.filed((0, 0)), fx.t.path().join("away"));
+    let mut pass = |events: usize| {
+        let (told, request) = told(preparer.pass(&fx.eligible(&both), &mut fx.files()));
+        assert_eq!(told.len(), events);
+        whole(fx.publish(request));
+        fx.labels()
+    };
+    fs::rename(&filed, &away).unwrap();
+    assert_eq!(pass(0), both);
+    // It can be read.
+    fs::rename(&away, &filed).unwrap();
+    assert_eq!(pass(0), both);
+    fs::rename(&filed, &away).unwrap();
+    assert_eq!(pass(0), both);
+    // It is not known.
+    *commit.lock().unwrap() = fx.commit((0, 0)).into();
+    assert_eq!(pass(1), both);
+    commit.lock().unwrap().clear();
+    assert_eq!(pass(0), both);
+    // A pass that does not come to the commit says nothing of it.
+    let marker = fx.store.root().join(".lanternfish-store");
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(pass(1), both);
+    fs::write(&marker, b"").unwrap();
+    assert_eq!(pass(0), [(1, 0)]);
+}
+
+/// What the row was made from is not what the store has, whatever becomes of the
+/// new one: refused, or with other bytes than its manifest says.
+#[test]
+fn a_new_manifest_replaces_the_old_even_when_its_index_is_refused() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let all = [(0, 0), (0, 1), (1, 0)];
+    fx.served(&publisher, &all);
+    file_indexes(&fx.store, A, fx.commit((0, 0)), &[("x.scip", "", b"none")]);
+    fx.file((0, 1), "another");
+    let path = fx.filed((0, 1)).join("x.scip");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    let (events, request) = told(
+        fx.preparer(&publisher)
+            .pass(&fx.eligible(&all), &mut fx.files()),
+    );
+    assert_eq!(events.len(), 2);
     whole(fx.publish(request));
     assert_eq!(fx.labels(), [(1, 0)]);
+}
+
+/// The store goes at the last of the commits, in each pass. What was read before
+/// that withdraws, what is staged waits, and nothing is swept.
+#[test]
+fn an_early_ended_pass_applies_what_it_established() {
+    let fx = Fx::new();
+    let all = [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)];
+    fx.served(&start(&fx.dir), &all);
+    let staging = fx.dir.join(STAGING_DIR);
+    fs::create_dir_all(&staging).unwrap();
+    let left = staging.join(format!("{}.lfprep", "0".repeat(64)));
+    fs::write(&left, b"of an ended process").unwrap();
+    let publisher = start(&fx.dir);
+    let mut preparer = fx.preparer(&publisher);
+    let last = fx.commit((1, 2)).to_string();
+    preparer
+        .set_failing_for_test(move |commit| (commit == last).then_some(StoreError::Unavailable));
+    // Nothing at all; no index; another index. Two are as they were.
+    fs::remove_dir_all(fx.filed((0, 0))).unwrap();
+    fs::remove_file(fx.filed((0, 1)).join("x.scip")).unwrap();
+    file_indexes(&fx.store, A, fx.commit((0, 1)), &[]);
+    fx.file((1, 0), "another");
+    let mut pass = || {
+        let (events, request) = told(preparer.pass(&fx.eligible(&all), &mut fx.files()));
+        one(&events, LogKind::StoreUnavailable, "store_unavailable");
+        whole(fx.publish(request));
+        // The one that was prepared, for a pass that can ask for it.
+        assert_eq!((staged(&fx), left.exists()), (2, true));
+        fx.labels()
+    };
+    assert_eq!(pass(), [(0, 0), (0, 2), (1, 1), (1, 2)]);
+    assert_eq!(pass(), [(0, 2), (1, 1), (1, 2)]);
 }
 
 /// By its serving row, also after a restart, and by what was staged when the

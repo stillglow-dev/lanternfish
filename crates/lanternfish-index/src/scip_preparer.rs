@@ -15,9 +15,28 @@
 //!    ([`StorePreparer::after_publish`]), then the repositories in turn, in the
 //!    order of their ids: one such commit of each, so that none waits for all of
 //!    another's.
-//! 3. Every manifest is read once more, and the request is made from that
-//!    alone. A commit that has nothing in the store by then, or something else
-//!    than its file was made from, is not in it.
+//! 3. Every manifest is read once more. A file that was staged is asked for
+//!    only if the store has by then what it was made from.
+//!
+//! # What withdraws a row
+//!
+//! Only what the store positively says:
+//!
+//! - **It has nothing of the commit, twice**: the store is there and the commit
+//!   is not, in two passes running of those that looked at it. Anything else
+//!   that a look comes to starts the count anew.
+//! - **A valid manifest that lists no index**: at the next request.
+//! - **A valid manifest of something else** than the row was made from: at the
+//!   next request too, also when what it lists is refused or is not ready.
+//!
+//! Everything else keeps the row as it is, and gives up no file: a read that
+//! fails or takes too long, a manifest that is missing in the commit's
+//! directory, is no valid one or is too large, files that are not (yet) those
+//! of the manifest, and a pass that ended before it came to the commit. The
+//! reason is told (`scip_not_prepared`).
+//!
+//! A pass that ends early gives a request all the same: it withdraws what it had
+//! established by then and keeps the other rows.
 //!
 //! What the store has for a commit is never kept from one pass to the next. What
 //! is kept is which files were asked for or staged ([`Expected`]), and each is
@@ -25,10 +44,8 @@
 //!
 //! # What costs what
 //!
-//! - **A commit** has no entry when its directory or its manifest is gone, cannot
-//!   be read, is of another repository or commit, lists no index, or is not what
-//!   the directory holds. It is withdrawn, and its old file is given up. An index
-//!   that is refused costs its own commit only.
+//! - **A commit** whose index is refused or cannot be read costs no other commit
+//!   anything.
 //! - **The disk floor** stops the staging, not the pass: no file is staged that
 //!   would leave less free than the floor. What was not prepared is told
 //!   (`disk_floor`). The commit whose file did not fit is the last one to be
@@ -37,12 +54,11 @@
 //!   of something that the store no longer has.
 //! - **The store** is unavailable when its directory or its marker is not there
 //!   or cannot be read, or when a read takes longer than its deadline. The pass
-//!   ends then (`store_unavailable`): every row that the serving table has for an
-//!   eligible commit is asked for again and nothing is given up. The same holds
-//!   for a store without any repository's directory: a bucket that was emptied or
-//!   is not filled yet does not say that every index was withdrawn. Whoever wants
-//!   that has the manifests list no index.
-//!
+//!   ends then (`store_unavailable`). The same holds for a store without any
+//!   repository's directory: a bucket that was emptied or is not filled yet does
+//!   not say that every index was withdrawn, and what was not found in a pass
+//!   that ends so does not count. Whoever wants that has the manifests list no
+//!   index.
 //! - **The serving table** says what is served. When it, or the record of the
 //!   generation, cannot be read, that is not known, and a request would leave
 //!   served commits out. So there is none ([`Pass::request`]), and
@@ -312,12 +328,35 @@ fn check_root(store: &DirStore) -> Result<(), Down> {
     })
 }
 
-/// What the store has for a commit.
+/// What one look at the store came to for a commit.
 enum Seen {
-    /// Nothing that can be used; and why, unless there just is none.
-    Nothing(Option<String>),
+    /// The store is there and has nothing of the commit.
+    Absent,
+    /// A manifest that lists no index.
+    Empty,
+    /// It was not to be found out, and why. It says nothing of what is served.
+    NotKnown(String),
     Filed(Arc<scip_store::Commit>, Produced),
 }
+
+/// The last valid manifest of a commit that a pass has read.
+struct Known {
+    /// None when it lists no index.
+    now: Option<Produced>,
+    /// Nothing else was seen since, and all was staged by then: the store has
+    /// it now.
+    is_now: bool,
+}
+
+/// In how many passes running nothing was found of a commit that has a file.
+struct Absent {
+    passes: u32,
+    /// The number of the last one.
+    last: u64,
+}
+
+/// So many withdraw it.
+const ABSENT_PASSES: u32 = 2;
 
 /// What a file that is made from `filed` was made from. The manifest is hashed
 /// by what it says and not by its bytes: written anew with the same meaning, it
@@ -404,7 +443,18 @@ pub struct StorePreparer<'p> {
     too_big: Option<Key>,
     /// A request was told to sweep.
     swept: bool,
+    /// The number of this pass.
+    number: u64,
+    /// The commits with a file of which the store had nothing when they were
+    /// last looked at. Only of those that the last pass was given.
+    absent: HashMap<Key, Absent>,
+    /// What a look at a commit fails with (tests).
+    #[cfg(feature = "test-seams")]
+    failing: Option<Failing>,
 }
+
+#[cfg(feature = "test-seams")]
+type Failing = Arc<dyn Fn(&str) -> Option<StoreError> + Send + Sync>;
 
 impl fmt::Debug for StorePreparer<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -427,6 +477,11 @@ enum Stop {
 struct Run<'p> {
     /// What the serving table has.
     recorded: HashMap<Key, Expected>,
+    /// What the store said of the commits so far. Not of one that was not
+    /// reached, or of which no valid manifest was read.
+    known: HashMap<Key, Known>,
+    /// The commits of which the operator was told why they are not known.
+    not_known: HashSet<Key>,
     staged: HashMap<Key, Staged>,
     stager: Option<Stager<'p>>,
     stop: Option<Stop>,
@@ -459,7 +514,21 @@ impl<'p> StorePreparer<'p> {
             again: Vec::new(),
             too_big: None,
             swept: false,
+            number: 0,
+            absent: HashMap::new(),
+            #[cfg(feature = "test-seams")]
+            failing: None,
         }
+    }
+
+    /// Where `failing` gives an error for a commit id, that is what a look at
+    /// the commit comes to (tests).
+    #[cfg(feature = "test-seams")]
+    pub fn set_failing_for_test(
+        &mut self,
+        failing: impl Fn(&str) -> Option<StoreError> + Send + Sync + 'static,
+    ) {
+        self.failing = Some(Arc::new(failing));
     }
 
     /// With `free` in the place of the file system's word (tests).
@@ -521,20 +590,30 @@ impl<'p> StorePreparer<'p> {
             };
         }
 
-        let seen = self
-            .prepare(&commits, served, &mut run)
-            .and_then(|()| self.look_again(&commits));
+        self.number += 1;
+        let done = self.prepare(&commits, served, &mut run);
+        let done = done.and_then(|()| self.look_again(&commits, &mut run));
         // Whoever publishes needs it from here on.
         run.stager = None;
         if !run.left.is_empty() {
             let left = run.left.join("\n");
             run.events.push(told(LogKind::NotPrepared, left));
         }
-        self.asked.clear();
-        let request = match seen {
-            Ok(now) => self.ask(&commits, now, &mut run),
-            Err(down) => self.keep(&commits, down, &mut run),
-        };
+        if let Err(Down { is_empty: true, .. }) = done {
+            // What was not found is gone with all the rest.
+            self.absent.retain(|_, absent| {
+                absent.passes -= u32::from(absent.last == self.number);
+                absent.passes > 0
+            });
+        }
+        let request = self.ask(&commits, done.is_ok(), &mut run);
+        // A store that has nothing yet, and nothing is served: in order.
+        if let Err(down) = done
+            && (!down.is_empty || !self.asked.is_empty())
+        {
+            let why = format!("store_unavailable: {}", down.why);
+            run.events.push(told(LogKind::StoreUnavailable, why));
+        }
         Pass {
             request: Some(request),
             events: run.events,
@@ -557,6 +636,7 @@ impl<'p> StorePreparer<'p> {
         });
         let served: HashSet<&Key> = commits.iter().map(|(key, _)| key).collect();
         self.again.retain(|key| served.contains(key));
+        self.absent.retain(|key, _| served.contains(key));
     }
 
     /// Take what the serving table has for the commits. An error is why that is
@@ -652,26 +732,18 @@ impl<'p> StorePreparer<'p> {
         served: &mut S,
         run: &mut Run<'p>,
     ) -> Result<bool, Down> {
-        let (is_changed, is_done) = match self.look(of)? {
-            Seen::Nothing(why) => {
-                if let Some(why) = why {
-                    run.not_prepared(of, why);
-                }
-                (false, true)
-            }
-            Seen::Filed(filed, now) => {
-                let is_current = |e: Option<&Expected>| e.is_some_and(|e| e.is_made_from(&now));
-                let has_file = is_current(run.recorded.get(key)) || is_current(self.held.get(key));
-                if has_file && !self.again.contains(key) {
-                    return Ok(false);
-                }
-                (true, self.prepare_one(key, of, &filed, now, served, run)?)
-            }
+        let Some((filed, now)) = self.observe(key, of, false, run)? else {
+            return Ok(false);
         };
-        if is_done {
+        let is_current = |e: Option<&Expected>| e.is_some_and(|e| e.is_made_from(&now));
+        let has_file = is_current(run.recorded.get(key)) || is_current(self.held.get(key));
+        if has_file && !self.again.contains(key) {
+            return Ok(false);
+        }
+        if self.prepare_one(key, of, &filed, now, served, run)? {
             self.again.retain(|k| k != key);
         }
-        Ok(is_changed)
+        Ok(true)
     }
 
     /// Prepare one commit from `filed` and stage it. Whether that is done with:
@@ -808,115 +880,193 @@ impl<'p> StorePreparer<'p> {
     fn look(&mut self, of: &Eligible) -> Result<Seen, Down> {
         let store = self.store.clone();
         let (repo, commit) = (of.repo.clone(), of.commit.clone());
-        let found = self
-            .reader
-            .read(WAIT, move || store.commit(&repo, &commit))?;
+        #[cfg(feature = "test-seams")]
+        let failing = self.failing.clone();
+        let found = self.reader.read(WAIT, move || {
+            #[cfg(feature = "test-seams")]
+            if let Some(e) = failing.and_then(|failing| failing(&commit)) {
+                return Err(e);
+            }
+            store.commit(&repo, &commit)
+        })?;
         let why = match found {
             Ok(Found::Ready(filed)) if filed.indexes().next().is_some() => {
                 let now = produced(&filed);
                 return Ok(Seen::Filed(Arc::new(filed), now));
             }
-            Ok(Found::Ready(_) | Found::None) => None,
-            Ok(Found::Waiting(why)) => Some(format!("waiting: {why:?}")),
+            Ok(Found::Ready(_)) => return Ok(Seen::Empty),
+            Ok(Found::None) => return Ok(Seen::Absent),
+            Ok(Found::Waiting(why)) => format!("waiting: {why:?}"),
             Err(StoreError::Unavailable) => return Err(Down::new("no store there")),
             Err(StoreError::Io(why)) => {
                 // Of the commit, if the store itself can be read.
                 self.check_root()?;
-                Some(format!("cannot be read: {why}"))
+                format!("cannot be read: {why}")
             }
-            Err(why) => Some(format!("no store can have it: {why:?}")),
+            Err(why) => format!("no store can have it: {why:?}"),
         };
-        Ok(Seen::Nothing(why))
+        Ok(Seen::NotKnown(why))
     }
 
-    /// What the store has for each commit now that all is staged; none where
-    /// there is nothing.
-    fn look_again(&mut self, commits: &[(Key, &Eligible)]) -> Result<HashMap<Key, Produced>, Down> {
-        let mut now = HashMap::new();
-        for (key, of) in commits {
-            if let Seen::Filed(_, produced) = self.look(of)? {
-                now.insert(key.clone(), produced);
+    /// Look at the commit and keep what that says. What it gives is there when
+    /// the commit has an index. `all_staged`: nothing is prepared after it.
+    fn observe(
+        &mut self,
+        key: &Key,
+        of: &Eligible,
+        all_staged: bool,
+        run: &mut Run<'p>,
+    ) -> Result<Option<(Arc<scip_store::Commit>, Produced)>, Down> {
+        let seen = self.look(of)?;
+        if !matches!(seen, Seen::Absent) {
+            self.absent.remove(key);
+        }
+        let (now, filed) = match seen {
+            Seen::Filed(filed, now) => (Some(now.clone()), Some((filed, now))),
+            Seen::Empty => (None, None),
+            Seen::Absent | Seen::NotKnown(_) => {
+                if let Some(known) = run.known.get_mut(key) {
+                    known.is_now = false;
+                }
+                match seen {
+                    Seen::NotKnown(why) if run.not_known.insert(key.clone()) => {
+                        run.not_prepared(of, why);
+                    }
+                    Seen::Absent => self.count_absent(key, run),
+                    _ => {}
+                }
+                return Ok(None);
             }
+        };
+        let is_now = all_staged;
+        run.known.insert(key.clone(), Known { now, is_now });
+        Ok(filed)
+    }
+
+    /// Nothing was found of the commit: once for each pass.
+    fn count_absent(&mut self, key: &Key, run: &Run<'p>) {
+        let has_file = run.recorded.contains_key(key)
+            || run.staged.contains_key(key)
+            || self.held.contains_key(key);
+        if !has_file {
+            return;
+        }
+        let absent = self
+            .absent
+            .entry(key.clone())
+            .or_insert(Absent { passes: 0, last: 0 });
+        if absent.last != self.number {
+            absent.last = self.number;
+            absent.passes = absent.passes.saturating_add(1);
+        }
+    }
+
+    /// See what the store has for each commit now that all is staged.
+    fn look_again(&mut self, commits: &[(Key, &Eligible)], run: &mut Run<'p>) -> Result<(), Down> {
+        for (key, of) in commits {
+            self.observe(key, of, true, run)?;
         }
         // It may have been emptied since the pass began.
-        self.check_root()?;
-        Ok(now)
+        self.check_root()
     }
 
-    /// The request for what the store has `now`.
+    /// The request for what the pass has established. The rows of what it has
+    /// not are carried over. `is_whole`: it got through the whole store.
     fn ask(
         &mut self,
         commits: &[(Key, &Eligible)],
-        now: HashMap<Key, Produced>,
+        is_whole: bool,
         run: &mut Run<'p>,
     ) -> Request<'p> {
         let mut request = self.publisher.request();
+        self.asked.clear();
         let mut before = std::mem::take(&mut self.held);
+        // What the table has and is not to have, and the names of the files that
+        // are held for a later request.
+        let (mut old, mut resting) = (Vec::new(), HashSet::new());
         for (key, _) in commits {
-            let now = now.get(key);
-            let is_current = |e: &Expected| now.is_some_and(|now| e.is_made_from(now));
+            let known = run.known.get(key);
+            let absent = self.absent.get(key);
+            let is_withdrawn = known.is_some_and(|k| k.now.is_none())
+                || absent.is_some_and(|a| a.passes >= ABSENT_PASSES);
             let staged = run.staged.remove(key);
             let recorded = run.recorded.remove(key);
             let held = before.remove(key);
             // A publish did not find it, or found it bad.
             let is_lost = self.again.contains(key);
+            if is_withdrawn {
+                self.again.retain(|k| k != key);
+            }
             let fresh = staged.as_ref().map(Staged::expected);
-            let has_fresh = fresh.as_ref().is_some_and(is_current);
-            let mut wanted = None;
-            let files = [(fresh, true), (recorded, true), (held, !is_lost)];
-            for (n, (expected, is_usable)) in files.into_iter().enumerate() {
-                let Some(expected) = expected else { continue };
-                if wanted.is_none() && is_usable && is_current(&expected) {
-                    wanted = Some(expected);
-                } else if n == 1 {
-                    // The table says it again if this is not published.
-                    request = request.give_up(&expected);
-                } else if wanted.as_ref() != Some(&expected) {
+            let now = known.and_then(|k| k.now.as_ref());
+            if let Some(now) = now.filter(|_| known.is_some_and(|k| k.is_now)) {
+                let is_current = |e: &Expected| e.is_made_from(now);
+                let has_fresh = fresh.as_ref().is_some_and(is_current);
+                let mut wanted = None;
+                let files = [(fresh, true), (recorded, true), (held, !is_lost)];
+                for (n, (expected, is_usable)) in files.into_iter().enumerate() {
+                    let Some(expected) = expected else { continue };
+                    if wanted.is_none() && is_usable && is_current(&expected) {
+                        wanted = Some(expected);
+                    } else if n == 1 {
+                        // The table says it again if this is not published.
+                        old.push(expected);
+                    } else if wanted.as_ref() != Some(&expected) {
+                        self.unwanted.push(expected);
+                    }
+                }
+                if let Some(expected) = wanted {
+                    request = match staged.filter(|_| has_fresh) {
+                        Some(staged) => request.staged(staged, now),
+                        None => request.again(&expected, now),
+                    };
+                    self.asked.push(key.clone());
+                    self.held.insert(key.clone(), expected);
+                }
+                continue;
+            }
+            // A file goes when a valid manifest was read that it is not of. No
+            // other is asked for but what is served: the store did not say that
+            // it still has what the file was made from.
+            let is_usable =
+                |e: &Expected| !is_withdrawn && now.is_none_or(|now| e.is_made_from(now));
+            let mut kept = None;
+            match recorded {
+                Some(expected) if is_usable(&expected) => {
+                    request = request.keep(&expected);
+                    self.asked.push(key.clone());
+                    kept = Some(expected);
+                }
+                expected => old.extend(expected),
+            }
+            let mut rest = None;
+            for expected in [fresh, held].into_iter().flatten() {
+                if rest.is_none() && is_usable(&expected) {
+                    rest = Some(expected);
+                } else if rest.as_ref() != Some(&expected) {
                     self.unwanted.push(expected);
                 }
             }
-            if let (Some(expected), Some(now)) = (wanted, now) {
-                request = match staged.filter(|_| has_fresh) {
-                    Some(staged) => request.staged(staged, now),
-                    None => request.again(&expected, now),
-                };
-                self.asked.push(key.clone());
+            if let Some(rest) = rest.as_ref().filter(|rest| kept.as_ref() != Some(rest)) {
+                resting.extend(rest.file_names());
+            }
+            if let Some(expected) = rest.or(kept) {
                 self.held.insert(key.clone(), expected);
             }
         }
         // Those of commits that are not served any more.
         self.unwanted.extend(before.into_values());
+        let is_resting = |e: &Expected| e.file_names().any(|name| resting.contains(&name));
+        self.unwanted.retain(|e| !is_resting(e));
+        for expected in old.iter().filter(|e| !is_resting(e)) {
+            request = request.give_up(expected);
+        }
         for expected in &self.unwanted {
             request = request.give_up(expected);
         }
-        if run.stop.is_none() && !self.swept {
+        if is_whole && run.stop.is_none() && !self.swept {
             self.swept = true;
             request = request.sweep_leftovers();
-        }
-        request
-    }
-
-    /// The request for what is served already, as the store says nothing.
-    fn keep(&mut self, commits: &[(Key, &Eligible)], down: Down, run: &mut Run<'p>) -> Request<'p> {
-        let mut request = self.publisher.request();
-        for (key, _) in commits {
-            if let Some(expected) = run.recorded.remove(key) {
-                request = request.keep(&expected);
-                self.asked.push(key.clone());
-                self.held.entry(key.clone()).or_insert(expected);
-            }
-        }
-        // What was staged is for a pass that can ask the store about it.
-        for (key, staged) in run.staged.drain() {
-            let staged = staged.expected();
-            if let Some(old) = self.held.insert(key, staged) {
-                self.unwanted.push(old);
-            }
-        }
-        // A store that has nothing yet, and nothing is served: in order.
-        if !down.is_empty || !self.asked.is_empty() {
-            let why = format!("store_unavailable: {}", down.why);
-            run.events.push(told(LogKind::StoreUnavailable, why));
         }
         request
     }
