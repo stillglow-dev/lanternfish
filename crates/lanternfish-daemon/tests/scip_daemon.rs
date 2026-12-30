@@ -1255,6 +1255,10 @@ fn a_withdrawal_is_not_delayed_by_another_repositorys_addition_below_the_floor()
             e["repository"] == "plain/b" && e["reason"] == "left out: the disk floor"
         };
         assert!(told.iter().any(is_left), "{told:?}");
+        // One was refused, and one was published without what it would add.
+        let below = "lf_scip_publishes_total{result=\"below_floor\"} 2";
+        let text = metrics(&hand);
+        assert!(has_line(&text, below), "{text}");
 
         fx.with_free(ROOMY);
         let made = fx.update(&hand);
@@ -1860,4 +1864,59 @@ fn a_removal_waits_until_its_overlay_fits() {
     assert!(fx.pass(&mut worker, &hand, now));
     assert_eq!(generation(&fx), before + 1);
     assert!(!fx.has_row(A, &first, &[]));
+}
+
+/// The request comes while a run is on its way that finds itself below the
+/// floor, so that run does not hand it back. The next one has room: nothing is
+/// left out of it, and the operator is told of no floor.
+#[test]
+fn a_run_with_room_leaves_out_nothing() {
+    let _log = log_sink::alone();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, first) = remote(root, "a", &[]);
+    file_index(&root.join("store"), A, &first, "tool");
+    let mut fx = Fx::new(root, &[("a", &a)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    fx.update(&hand);
+    let settings = Settings::from_config(&fx.cfg, &fx.ix.cfg).unwrap();
+    let settings = settings.unwrap();
+    let (runs, is_running) = mpsc::channel();
+    let (asked, is_asked) = mpsc::channel();
+    let (published, is_published) = mpsc::channel();
+    let at_run = Mutex::new(Some((runs, is_asked)));
+    let mut icfg = fx.ix.cfg.clone();
+    icfg.disk_floor_bytes = 1 << 30;
+    let free = move |_: &Path| {
+        if let Some((runs, is_asked)) = at_run.lock().unwrap().take() {
+            runs.send(()).unwrap();
+            is_asked.recv().unwrap();
+        }
+        Some((1 << 30) - 1)
+    };
+    fx.ix = Indexer::with_free_space(icfg, Box::new(free));
+    let ((), told) = events(|| {
+        std::thread::scope(|scope| {
+            let hand = &hand;
+            scope.spawn(move || {
+                let (mut worker, now) = (Worker::new(settings, hand), Instant::now());
+                is_running.recv().unwrap();
+                assert!(worker.prepare(now));
+                asked.send(()).unwrap();
+                is_published.recv().unwrap();
+                worker.settle(Some(now));
+            });
+            let made = fx.update(hand);
+            assert!(matches!(made, RunOutcome::Unchanged { .. }), "{made:?}");
+            fx.with_free(ROOMY);
+            let made = fx.update(hand);
+            assert!(matches!(made, RunOutcome::Published { .. }), "{made:?}");
+            published.send(()).unwrap();
+        });
+    });
+    assert!(fx.has_row(A, &first, &[]));
+    let is_left = |e: &serde_json::Value| e["reason"] == "left out: the disk floor";
+    assert!(!told.iter().any(is_left), "{told:?}");
 }

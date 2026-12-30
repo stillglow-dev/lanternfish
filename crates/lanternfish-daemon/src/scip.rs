@@ -459,12 +459,13 @@ impl<'p> Hand<'p> {
         lock(&self.st).request.as_ref().map(|(id, _)| *id)
     }
 
-    /// There is no room: have the request that waits add no row
-    /// ([`Request::leave_out_additions`]). Whether it is to be published then.
-    pub(crate) fn only_takes_away(&self) -> bool {
-        let mut st = lock(&self.st);
-        let request = st.request.as_mut().map(|(_, request)| request);
-        request.is_some_and(|r| r.leave_out_additions() && r.wants() != Wants::Nothing)
+    /// Whether the request that waits is to be published though there is no room:
+    /// if it takes something away. It is not changed: what it adds is left out by
+    /// [`publish_below_the_floor`](Self::publish_below_the_floor) alone.
+    pub(crate) fn takes_away(&self) -> bool {
+        let st = lock(&self.st);
+        let request = st.request.as_ref();
+        request.is_some_and(|(_, request)| request.takes_away())
     }
 
     /// The request that waits is not published by this run, for want of room.
@@ -484,18 +485,44 @@ impl<'p> Hand<'p> {
             return publish(None).map(|(made, _)| made);
         };
         let (id, request) = hand.take(m);
+        hand.publish_taken(id, request, publish)
+    }
+
+    /// As [`publish`](Self::publish), without room: the request adds no row
+    /// ([`Request::leave_out_additions`]). Nothing is published when it is not
+    /// known what it would add.
+    pub(crate) fn publish_below_the_floor<T>(
+        &self,
+        m: &Manifest,
+        publish: impl FnOnce(Option<Request<'_>>) -> Result<(T, Published)>,
+    ) -> Result<T> {
+        let (id, mut request) = self.take(m);
+        let is_known = request.leave_out_additions();
+        self.publish_taken(id, request, |request| {
+            ensure!(is_known, "the disk floor: the serving table cannot be read");
+            publish(request)
+        })
+    }
+
+    fn publish_taken<T>(
+        &self,
+        id: Option<RequestId>,
+        request: Request<'_>,
+        publish: impl FnOnce(Option<Request<'_>>) -> Result<(T, Published)>,
+    ) -> Result<T> {
+        let leaves_out = request.leaves_out();
         let (made, published) = match publish(Some(request)) {
             Ok((made, published)) => (Ok(made), Some(published)),
             Err(e) => (Err(e), None),
         };
-        hand.count_published(id.is_some(), published.as_ref());
+        self.count_published(id.is_some(), leaves_out, published.as_ref());
         match (id, published) {
-            (Some(_), published) => hand.answer(published),
+            (Some(_), published) => self.answer(published),
             (None, Some(published)) => {
                 tell(published.events, &mut HashSet::new());
                 if published.repair.is_some() {
-                    lock(&hand.st).is_lossy = true;
-                    hand.cv.notify_all();
+                    lock(&self.st).is_lossy = true;
+                    self.cv.notify_all();
                 }
             }
             (None, None) => {}
@@ -505,8 +532,9 @@ impl<'p> Hand<'p> {
 
     /// Count what an update came to. One that failed says nothing of precise data
     /// unless it had a request.
-    fn count_published(&self, is_asked: bool, published: Option<&Published>) {
+    fn count_published(&self, is_asked: bool, leaves_out: bool, published: Option<&Published>) {
         let result = match published.map(Published::wrote) {
+            Some(Wrote::Written) if leaves_out => PublishResult::BelowFloor,
             Some(Wrote::Written) => PublishResult::Written,
             Some(Wrote::RefusedOlder) => PublishResult::RefusedOlder,
             Some(Wrote::NotWritten) => PublishResult::NotWritten,

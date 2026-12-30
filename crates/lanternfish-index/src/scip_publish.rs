@@ -860,6 +860,23 @@ impl Request<'_> {
         true
     }
 
+    /// Whether there would be anything to publish of this if its additions were
+    /// [left out](Self::leave_out_additions); not when that is not known. The
+    /// request stays as it is: it may be published when there is room after all.
+    pub fn takes_away(&self) -> bool {
+        let mut without = Request {
+            publisher: self.publisher,
+            number: self.number,
+            asked: self.asked.clone(),
+            given_up: self.given_up.clone(),
+            sweep: self.sweep,
+            carries: self.carries,
+            gone: self.gone.clone(),
+            unadded: self.unadded.clone(),
+        };
+        without.leave_out_additions() && without.wants() != Wants::Nothing
+    }
+
     /// Whether [`leave_out_additions`](Self::leave_out_additions) has left
     /// something out.
     pub fn leaves_out(&self) -> bool {

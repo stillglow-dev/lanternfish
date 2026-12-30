@@ -29,6 +29,7 @@ use lanternfish_core::git::child::LimitKind;
 use lanternfish_core::manifest::{MANIFEST_FORMAT_VERSION, Manifest, RefEntry, RepoEntry};
 use lanternfish_index::limits::{BuildOpts, IndexLimits, overlay_full};
 use lanternfish_index::nav::{NAV_FILE, NAV_TMP_FILE, NavBuild, NavView};
+use lanternfish_index::scip::publish::Request;
 use lanternfish_index::scip::table::{TABLE_FILE, is_segment_file};
 use lanternfish_index::snapshot::{self, SnapshotRecord};
 use lanternfish_index::{SpikeEngine, manifest_fingerprint, update};
@@ -1954,7 +1955,7 @@ impl Indexer {
             };
             self.phase("update");
             let t = Instant::now();
-            if let Err(e) = self.update(&dir, &m, &run_rules, nav, scip) {
+            if let Err(e) = self.update(&dir, &m, &run_rules, nav, scip, true) {
                 return infra(e);
             }
             self.last_update = Some(t.elapsed());
@@ -2015,7 +2016,8 @@ impl Indexer {
         })
     }
 
-    /// The update of the generation in `dir` to `m`.
+    /// The update of the generation in `dir` to `m`. Without `has_room` it adds no
+    /// precise data.
     fn update(
         &mut self,
         dir: &Path,
@@ -2023,11 +2025,16 @@ impl Indexer {
         rules: &lanternfish_core::SkipRules,
         nav: Option<&NavBuild>,
         scip: Option<&Hand<'_>>,
+        has_room: bool,
     ) -> Result<()> {
-        let st = Hand::publish(scip, m, |request| {
+        let update = |request: Option<Request<'_>>| {
             update::update_with_scip(dir, m, rules, &self.opts(), nav, request)?
                 .context("CURRENT disappeared during the update")
-        })?;
+        };
+        let st = match scip.filter(|_| !has_room) {
+            Some(scip) => scip.publish_below_the_floor(m, update),
+            None => Hand::publish(scip, m, update),
+        }?;
         let reread = st.extra.get("corrupt_docs_reread");
         if reread.and_then(|v| v.as_u64()).is_some_and(|n| n > 0) {
             self.corrupt_seen = true;
@@ -2064,7 +2071,7 @@ impl Indexer {
         let made = match fits {
             Ok(()) => {
                 self.phase("update");
-                self.update(&dir, m, rules, nav.as_ref(), Some(scip))
+                self.update(&dir, m, rules, nav.as_ref(), Some(scip), has_room)
             }
             Err(e) => {
                 scip.refused_below_the_floor();
@@ -2080,7 +2087,7 @@ impl Indexer {
     /// Whether the request that waits is to be published below the disk floor; an
     /// error is why not.
     fn fits_below_the_floor(&self, scip: &Hand<'_>, free: Option<u64>) -> Result<()> {
-        ensure!(scip.only_takes_away(), "the disk floor");
+        ensure!(scip.takes_away(), "the disk floor");
         let dir = &self.cfg.index_dir;
         let rec = snapshot::read_record(dir)?.context("there is no generation")?;
         let needed = overlay_room(dir, &rec).context("the size of the served overlay")?;
