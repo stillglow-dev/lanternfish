@@ -685,8 +685,8 @@ fn is_dir(path: &Path) -> bool {
 /// empty by then.
 struct Staging {
     path: PathBuf,
-    /// The lock is on it, and goes with it.
-    _held: File,
+    /// The lock is on it.
+    held: File,
 }
 
 impl Staging {
@@ -735,7 +735,7 @@ impl Staging {
         let is_there = fs::symlink_metadata(path).map(id).ok() == Some(id(held.metadata()?));
         Ok(is_there.then(|| Staging {
             path: path.to_path_buf(),
-            _held: held,
+            held,
         }))
     }
 }
@@ -744,6 +744,9 @@ impl Drop for Staging {
     fn drop(&mut self) {
         // It is ours by its name. One with anything in it stays.
         let _ = fs::remove_dir(&self.path);
+        // Not left to the closing: a child that is being started has a copy of
+        // the descriptor until it runs its own program.
+        let _ = self.held.unlock();
     }
 }
 
@@ -1285,5 +1288,23 @@ impl<'a> Run<'a> {
             pending.clear();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As a child process has one until it runs its own program.
+    #[test]
+    fn a_copy_of_the_descriptor_does_not_keep_the_staging_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = || Staging::make(dir.path(), Duration::ZERO).unwrap();
+        let staging = make().unwrap();
+        fs::write(staging.path.join("theirs"), b"").unwrap();
+        let _copy = staging.held.try_clone().unwrap();
+        assert!(make().is_none());
+        drop(staging);
+        assert!(make().is_some());
     }
 }
