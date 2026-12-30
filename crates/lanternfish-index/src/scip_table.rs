@@ -650,6 +650,11 @@ impl Produced {
         Produced { manifest, indexes }
     }
 
+    /// The hash of the store's manifest.
+    pub(super) fn manifest(&self) -> &[u8; 32] {
+        &self.manifest
+    }
+
     /// Its bytes in the operator section.
     fn len(&self) -> usize {
         ROW_FIXED + self.indexes.len() * INDEX_LEN

@@ -52,9 +52,13 @@
 //!   tried in the next pass, so that a large one does not keep smaller ones out.
 //!   A commit whose index has changed loses its row all the same: its old file is
 //!   of something that the store no longer has.
-//! - **The store** is unavailable when its directory or its marker is not there
-//!   or cannot be read, or when a read takes longer than its deadline. The pass
-//!   ends then (`store_unavailable`). The same holds for a store without any
+//! - **A read of a commit that takes too long** costs that commit only, as long
+//!   as the store itself answers. The commit is set aside: it is not tried in
+//!   the next pass, then in the next two, and so on up to 64, until it is
+//!   prepared or its manifest is another. What is served of it stays meanwhile.
+//! - **The store** is unavailable when its directory or its marker is not there,
+//!   cannot be read or is not read in time. The pass ends then
+//!   (`store_unavailable`). The same holds for a store without any
 //!   repository's directory: a bucket that was emptied or is not filled yet does
 //!   not say that every index was withdrawn, and what was not found in a pass
 //!   that ends so does not count. Whoever wants that has the manifests list no
@@ -87,8 +91,10 @@
 //!
 //! Every read of the store is made by one function, on a thread of its own, and
 //! is waited for until its deadline. A system call that hangs cannot be stopped:
-//! its thread is left behind, and no other read is begun until it has come back.
-//! So a hung store holds one thread and never the pass, let alone a publish.
+//! its thread is left behind. While one of the store itself is, no other read is
+//! begun. Of commits' reads two may be left behind before no index is read, and
+//! three before no manifest is. So a hung store holds four threads at most, and
+//! never the pass, let alone a publish.
 //!
 //! # Memory
 //!
@@ -97,8 +103,8 @@
 //! (512 MiB), and what decoding makes of them. Beside it is what was kept of the
 //! same commit's indexes before it, at most
 //! [`MAX_COMMIT_BYTES`](super::MAX_COMMIT_BYTES), and it is dropped once it is
-//! staged. A read that was left behind can hold the bytes of one index more. Of
-//! every eligible commit a few hundred bytes are kept, and 64 for each index
+//! staged. Each of the two reads that may be left behind can hold the bytes of
+//! one index more. Of every eligible commit a few hundred bytes are kept, and 64 for each index
 //! that its manifest lists.
 //!
 //! # Who is told
@@ -116,7 +122,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use lanternfish_core::BlobKey;
@@ -216,22 +222,41 @@ struct Reader {
     clock: Clock,
     /// Takes the reads; none when there is no thread, or none to be used.
     jobs: Option<(Sender<Job>, JoinHandle<()>)>,
-    /// A thread whose read was given up.
-    left: Option<JoinHandle<()>>,
+    /// The threads whose read was given up, and what each reads.
+    left: Vec<(Reads, JoinHandle<()>)>,
     /// Done before each read, on its thread (tests).
     #[cfg(feature = "test-seams")]
     before: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// A read was not done by its deadline.
-struct Late;
+/// What a read is of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    /// The store itself.
+    Store,
+    Manifest,
+    Index,
+}
+
+/// Why a read gave nothing.
+enum NoRead {
+    /// It was not done by its deadline, and is left behind on this thread.
+    Late(ThreadId),
+    /// It was not begun: those that were left behind are too many, or are of
+    /// the store itself; or there is no thread for it.
+    Busy,
+}
+
+/// So many reads of commits may be left behind before no manifest is read; and
+/// one fewer before no index is, so that manifests can still be.
+const MOST_LEFT: usize = 3;
 
 impl Reader {
     fn new() -> Reader {
         Reader {
             clock: Box::new(Instant::now),
             jobs: None,
-            left: None,
+            left: Vec::new(),
             #[cfg(feature = "test-seams")]
             before: None,
         }
@@ -241,13 +266,19 @@ impl Reader {
     /// is made here.**
     fn read<T: Send + 'static>(
         &mut self,
+        what: Reads,
         wait: Duration,
         read: impl FnOnce() -> T + Send + 'static,
-    ) -> Result<T, Late> {
-        if self.left.as_ref().is_some_and(|t| !t.is_finished()) {
-            return Err(Late);
+    ) -> Result<T, NoRead> {
+        self.left.retain(|(_, thread)| !thread.is_finished());
+        let is_free = match what {
+            Reads::Store => true,
+            Reads::Manifest => self.left.len() < MOST_LEFT,
+            Reads::Index => self.left.len() < MOST_LEFT - 1,
+        };
+        if !is_free || self.left.iter().any(|(what, _)| *what == Reads::Store) {
+            return Err(NoRead::Busy);
         }
-        self.left = None;
         let deadline = (self.clock)() + wait;
         #[cfg(feature = "test-seams")]
         let before = self.before.clone();
@@ -266,23 +297,31 @@ impl Reader {
             let name = "scip-store".to_string();
             // Without a thread nothing can be read.
             let thread = thread::Builder::new().name(name).spawn(work);
-            self.jobs = Some((jobs, thread.map_err(|_| Late)?));
+            self.jobs = Some((jobs, thread.map_err(|_| NoRead::Busy)?));
         }
-        let (jobs, _) = self.jobs.as_ref().ok_or(Late)?;
+        let (jobs, _) = self.jobs.as_ref().ok_or(NoRead::Busy)?;
         let mut got = jobs.send(job).map_err(|_| RecvTimeoutError::Disconnected);
-        let result = loop {
+        loop {
             let next = got.and_then(|()| result.recv_timeout(TICK));
             // One that came after its deadline is late too.
             let is_late = (self.clock)() >= deadline;
             match next {
                 Ok(value) if !is_late => return Ok(value),
                 Err(RecvTimeoutError::Timeout) if !is_late => got = Ok(()),
-                _ => break Late,
+                _ => break,
             }
-        };
+        }
         // It ends once its read has come back, as no other will be sent.
-        self.left = self.jobs.take().map(|(_, thread)| thread);
-        Err(result)
+        let (_, thread) = self.jobs.take().ok_or(NoRead::Busy)?;
+        let id = thread.thread().id();
+        self.left.push((what, thread));
+        Err(NoRead::Late(id))
+    }
+
+    /// Whether the read that was left behind on this thread is still there.
+    fn is_reading(&self, id: ThreadId) -> bool {
+        let mut left = self.left.iter();
+        left.any(|(_, thread)| thread.thread().id() == id && !thread.is_finished())
     }
 }
 
@@ -302,11 +341,16 @@ impl Down {
     }
 }
 
-impl From<Late> for Down {
-    fn from(_: Late) -> Down {
-        Down::new("a read took too long")
+impl From<NoRead> for Down {
+    fn from(why: NoRead) -> Down {
+        Down::new(match why {
+            NoRead::Late(_) => TOO_LONG,
+            NoRead::Busy => "reads that took too long are not back yet",
+        })
     }
 }
+
+const TOO_LONG: &str = "a read took too long";
 
 /// That there is a store with at least one repository's directory.
 fn check_root(store: &DirStore) -> Result<(), Down> {
@@ -357,6 +401,20 @@ struct Absent {
 
 /// So many withdraw it.
 const ABSENT_PASSES: u32 = 2;
+
+/// A commit that a pass had to give up, as a read of it took too long.
+struct Aside {
+    /// The manifest whose index it was; none when it was the manifest.
+    manifest: Option<[u8; 32]>,
+    /// For how many passes it is not tried, and the number of the last.
+    passes: u32,
+    until: u64,
+    /// Where the read was left behind.
+    thread: ThreadId,
+}
+
+/// A commit is set aside for no more passes at once.
+const MOST_ASIDE: u32 = 64;
 
 /// What a file that is made from `filed` was made from. The manifest is hashed
 /// by what it says and not by its bytes: written anew with the same meaning, it
@@ -448,6 +506,9 @@ pub struct StorePreparer<'p> {
     /// The commits with a file of which the store had nothing when they were
     /// last looked at. Only of those that the last pass was given.
     absent: HashMap<Key, Absent>,
+    /// Those that are not tried for some passes, and those that were until they
+    /// are prepared. Only of the last pass's.
+    aside: HashMap<Key, Aside>,
     /// What a look at a commit fails with (tests).
     #[cfg(feature = "test-seams")]
     failing: Option<Failing>,
@@ -516,6 +577,7 @@ impl<'p> StorePreparer<'p> {
             swept: false,
             number: 0,
             absent: HashMap::new(),
+            aside: HashMap::new(),
             #[cfg(feature = "test-seams")]
             failing: None,
         }
@@ -637,6 +699,7 @@ impl<'p> StorePreparer<'p> {
         let served: HashSet<&Key> = commits.iter().map(|(key, _)| key).collect();
         self.again.retain(|key| served.contains(key));
         self.absent.retain(|key, _| served.contains(key));
+        self.aside.retain(|key, _| served.contains(key));
     }
 
     /// Take what the serving table has for the commits. An error is why that is
@@ -740,10 +803,45 @@ impl<'p> StorePreparer<'p> {
         if has_file && !self.again.contains(key) {
             return Ok(false);
         }
+        if let Some(aside) = self.aside.get(key).filter(|a| a.manifest.is_some()) {
+            if aside.manifest.as_ref() != Some(now.manifest()) {
+                self.aside.remove(key);
+            } else if self.is_aside(aside) {
+                run.not_prepared(of, self.said_aside(key));
+                return Ok(false);
+            }
+        }
         if self.prepare_one(key, of, &filed, now, served, run)? {
             self.again.retain(|k| k != key);
+            self.aside.remove(key);
         }
         Ok(true)
+    }
+
+    /// A read of the commit was late: of an index of `manifest`, or of the
+    /// manifest itself. It is not tried in the next passes, twice as many as
+    /// the last time.
+    fn set_aside(&mut self, key: &Key, manifest: Option<[u8; 32]>, thread: ThreadId) {
+        let before = self.aside.get(key).map_or(0, |aside| aside.passes);
+        let passes = (before * 2).clamp(1, MOST_ASIDE);
+        let aside = Aside {
+            manifest,
+            passes,
+            until: self.number + u64::from(passes),
+            thread,
+        };
+        self.aside.insert(key.clone(), aside);
+    }
+
+    /// Whether it is not to be tried now. Not while its read is still there
+    /// either: another would hang beside it.
+    fn is_aside(&self, aside: &Aside) -> bool {
+        self.number <= aside.until || self.reader.is_reading(aside.thread)
+    }
+
+    fn said_aside(&self, key: &Key) -> String {
+        let passes = self.aside.get(key).map_or(0, |aside| aside.passes);
+        format!("{TOO_LONG}: set aside, passes: {passes}")
     }
 
     /// Prepare one commit from `filed` and stage it. Whether that is done with:
@@ -803,7 +901,7 @@ impl<'p> StorePreparer<'p> {
             let mib = u32::try_from(index.bytes >> 20).unwrap_or(u32::MAX);
             let wait = WAIT + WAIT_PER_MIB.saturating_mul(mib);
             reader
-                .read(wait, move || filed.read(&name))
+                .read(Reads::Index, wait, move || filed.read(&name))
                 .unwrap_or_else(|e| {
                     late = Some(e);
                     Err(StoreError::Unavailable)
@@ -813,8 +911,17 @@ impl<'p> StorePreparer<'p> {
         let made = self
             .binder
             .prepare_filed(filed, view, &mut read_index, read_blob);
-        if let Some(late) = late {
-            return Err(late.into());
+        match late {
+            Some(NoRead::Late(thread)) => {
+                self.set_aside(key, Some(*now.manifest()), thread);
+                run.not_prepared(of, self.said_aside(key));
+                return Ok(false);
+            }
+            Some(busy) => {
+                run.not_prepared(of, Down::from(busy).why);
+                return Ok(false);
+            }
+            None => {}
         }
         let prepared = match made {
             Ok((Outcome::Prepared(prepared), _)) => prepared,
@@ -873,22 +980,33 @@ impl<'p> StorePreparer<'p> {
 
     fn check_root(&mut self) -> Result<(), Down> {
         let store = self.store.clone();
-        self.reader.read(WAIT, move || check_root(&store))?
+        let read = move || check_root(&store);
+        self.reader.read(Reads::Store, WAIT, read)?
     }
 
     /// What the store has for `of` at this moment.
-    fn look(&mut self, of: &Eligible) -> Result<Seen, Down> {
+    fn look(&mut self, key: &Key, of: &Eligible) -> Result<Seen, Down> {
         let store = self.store.clone();
         let (repo, commit) = (of.repo.clone(), of.commit.clone());
         #[cfg(feature = "test-seams")]
         let failing = self.failing.clone();
-        let found = self.reader.read(WAIT, move || {
+        let found = self.reader.read(Reads::Manifest, WAIT, move || {
             #[cfg(feature = "test-seams")]
             if let Some(e) = failing.and_then(|failing| failing(&commit)) {
                 return Err(e);
             }
             store.commit(&repo, &commit)
-        })?;
+        });
+        let found = match found {
+            Ok(found) => found,
+            Err(NoRead::Late(thread)) => {
+                self.set_aside(key, None, thread);
+                // Of the commit, if the store itself can be read.
+                self.check_root()?;
+                return Ok(Seen::NotKnown(self.said_aside(key)));
+            }
+            Err(busy) => return Err(busy.into()),
+        };
         let why = match found {
             Ok(Found::Ready(filed)) if filed.indexes().next().is_some() => {
                 let now = produced(&filed);
@@ -917,7 +1035,18 @@ impl<'p> StorePreparer<'p> {
         all_staged: bool,
         run: &mut Run<'p>,
     ) -> Result<Option<(Arc<scip_store::Commit>, Produced)>, Down> {
-        let seen = self.look(of)?;
+        // Its manifest is not read either, if that was what took too long.
+        let mut aside = self.aside.get(key).filter(|a| a.manifest.is_none());
+        if aside.take_if(|aside| self.is_aside(aside)).is_some() {
+            if let Some(known) = run.known.get_mut(key) {
+                known.is_now = false;
+            }
+            if run.not_known.insert(key.clone()) {
+                run.not_prepared(of, self.said_aside(key));
+            }
+            return Ok(None);
+        }
+        let seen = self.look(key, of)?;
         if !matches!(seen, Seen::Absent) {
             self.absent.remove(key);
         }
@@ -1016,6 +1145,7 @@ impl<'p> StorePreparer<'p> {
                     }
                 }
                 if let Some(expected) = wanted {
+                    self.aside.remove(key);
                     request = match staged.filter(|_| has_fresh) {
                         Some(staged) => request.staged(staged, now),
                         None => request.again(&expected, now),

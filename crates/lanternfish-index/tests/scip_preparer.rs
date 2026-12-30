@@ -121,6 +121,7 @@ impl Fx {
             fx: self,
             prepared: Vec::new(),
             during: None,
+            before_index: None,
         }
     }
 
@@ -200,6 +201,8 @@ struct Files<'a> {
     prepared: Vec<At>,
     /// Done once, while a commit is prepared.
     during: Option<Box<dyn FnOnce() + 'a>>,
+    /// Done before a commit's index is read, which is the next read then.
+    before_index: Option<Box<dyn Fn(At) + 'a>>,
 }
 
 impl Served for Files<'_> {
@@ -210,6 +213,9 @@ impl Served for Files<'_> {
         let commits = &self.fx.commits[repo];
         let n = commits.iter().position(|c| c.0 == of.commit).unwrap();
         self.prepared.push((repo, n));
+        if let Some(before) = &self.before_index {
+            before((repo, n));
+        }
         Ok(self.fx.tree.listing.clone())
     }
 
@@ -876,6 +882,145 @@ fn a_hung_store_ends_the_pass_and_keeps_what_is_served() {
     };
     whole(fx.publish(request));
     assert_eq!(fx.labels(), all);
+}
+
+/// A preparer whose clock passes every deadline in the next read, each time that
+/// the flag is set. That read comes back when `hung` can be locked.
+fn late<'p>(
+    fx: &Fx,
+    publisher: &'p Publisher,
+    hung: &Arc<Mutex<()>>,
+) -> (StorePreparer<'p>, Arc<AtomicBool>) {
+    let mut preparer = fx.preparer(publisher);
+    let is_late = Arc::new(AtomicBool::new(false));
+    let (flag, hung) = (is_late.clone(), hung.clone());
+    let clock = Arc::new(AtomicU64::new(0));
+    let (seconds, start) = (clock.clone(), Instant::now());
+    preparer.set_reading_for_test(
+        move || start + Duration::from_secs(clock.load(Ordering::SeqCst)),
+        move || {
+            if flag.swap(false, Ordering::SeqCst) {
+                seconds.fetch_add(3600, Ordering::SeqCst);
+                drop(hung.lock().unwrap());
+            }
+        },
+    );
+    (preparer, is_late)
+}
+
+/// What is staged is published and what was withdrawn goes, though the read of
+/// the one index never comes back.
+#[test]
+fn one_late_index_does_not_stop_the_others() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let all = [(0, 0), (0, 1), (0, 2), (1, 0)];
+    fx.served(&publisher, &all[1..2]);
+    fs::remove_file(fx.filed((0, 1)).join("x.scip")).unwrap();
+    file_indexes(&fx.store, A, fx.commit((0, 1)), &[]);
+    for at in [(0, 0), (0, 2), (1, 0)] {
+        fx.file(at, "tool");
+    }
+    let hung = Arc::new(Mutex::new(()));
+    let hangs = hung.lock().unwrap();
+    let (mut preparer, is_late) = late(&fx, &publisher, &hung);
+    for n in 0..3 {
+        let mut files = fx.files();
+        files.before_index = Some(Box::new(|at| {
+            is_late.store(at == (0, 0), Ordering::SeqCst);
+        }));
+        let (events, request) = told(preparer.pass(&fx.eligible(&all), &mut files));
+        one(&events, LogKind::NotPrepared, "set aside, passes: 1");
+        assert!(events[0].text().contains(fx.commit((0, 0))));
+        // It is not tried again beside the read that hangs.
+        assert_eq!(files.prepared.contains(&(0, 0)), n == 0);
+        whole(fx.publish(request));
+        assert_eq!(fx.labels(), [(0, 2), (1, 0)]);
+    }
+    drop(hangs);
+    let until = Instant::now() + Duration::from_secs(30);
+    let request = loop {
+        let (events, request) = told(preparer.pass(&fx.eligible(&all), &mut fx.files()));
+        if events.is_empty() {
+            break request;
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    whole(fx.publish(request));
+    assert_eq!(fx.labels(), [(0, 0), (0, 2), (1, 0)]);
+}
+
+/// Up to a limit, and from the beginning when the manifest is another.
+#[test]
+fn a_late_commit_is_set_aside_for_twice_as_many_passes_each_time() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    fx.file((0, 0), "tool");
+    let (mut preparer, is_late) = late(&fx, &publisher, &Arc::default());
+    let mut pass = || {
+        let mut files = fx.files();
+        files.before_index = Some(Box::new(|_| is_late.store(true, Ordering::SeqCst)));
+        let (events, _) = told(preparer.pass(&fx.eligible(&[(0, 0)]), &mut files));
+        let text = events[0].text();
+        let passes: usize = text.rsplit(' ').next().unwrap().parse().unwrap();
+        (files.prepared.len(), passes)
+    };
+    assert_eq!(pass(), (1, 1));
+    for (before, passes) in [
+        (1, 2),
+        (2, 4),
+        (4, 8),
+        (8, 16),
+        (16, 32),
+        (32, 64),
+        (64, 64),
+    ] {
+        for _ in 0..before {
+            assert_eq!(pass(), (0, before));
+        }
+        // Its thread may still be about to end.
+        let tried = (0..1000).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            Some(pass()).filter(|(tried, _)| *tried == 1)
+        });
+        assert_eq!(tried, Some((1, passes)));
+    }
+    fx.file((0, 0), "another");
+    assert_eq!(pass(), (1, 1));
+}
+
+/// Of a commit whose manifest is not read in time, what is served stays, and
+/// the others are looked at.
+#[test]
+fn one_late_manifest_does_not_stop_the_others() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let both = [(0, 0), (1, 0)];
+    fx.served(&publisher, &both[..1]);
+    fx.file((1, 0), "tool");
+    let hung = Arc::new(Mutex::new(()));
+    let hangs = hung.lock().unwrap();
+    let mut preparer = fx.preparer(&publisher);
+    let (reads, clock) = (AtomicU64::new(0), Arc::new(AtomicU64::new(0)));
+    let (seconds, start, is_hung) = (clock.clone(), Instant::now(), hung.clone());
+    preparer.set_reading_for_test(
+        move || start + Duration::from_secs(clock.load(Ordering::SeqCst)),
+        // The first is of the store itself.
+        move || {
+            if reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                seconds.fetch_add(3600, Ordering::SeqCst);
+                drop(is_hung.lock().unwrap());
+            }
+        },
+    );
+    for _ in 0..3 {
+        let (events, request) = told(preparer.pass(&fx.eligible(&both), &mut fx.files()));
+        one(&events, LogKind::NotPrepared, "set aside");
+        whole(fx.publish(request));
+        assert_eq!(fx.labels(), both);
+    }
+    drop(hangs);
 }
 
 /// Files that an ended process staged for commits that are not served now.
