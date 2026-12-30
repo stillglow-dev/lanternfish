@@ -1194,7 +1194,7 @@ fn a_sweep_is_published_below_the_floor_while_a_push_waits() {
 /// is not made anew.
 #[test]
 fn a_withdrawal_is_not_delayed_by_another_repositorys_addition_below_the_floor() {
-    let _log = log_sink::shared();
+    let _log = log_sink::alone();
     for with_push in [false, true] {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
