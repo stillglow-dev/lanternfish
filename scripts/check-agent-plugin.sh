@@ -29,6 +29,11 @@
 # --lfrg starts that lfrg against a stand-in server on loopback
 # (scripts/agent-plugin/fixture_server.py).
 #
+# Limits: 300 seconds for one command of `claude`, where there is a `timeout`
+# program, and 60 for the stand-in server to write its port.
+# AGENT_PLUGIN_CHECK_START_LIMIT, in whole seconds, changes the second one. It is
+# for the test of this script alone.
+#
 # One thing a throwaway configuration directory does not keep out: what an
 # administrator set for the whole machine (managed_configuration below). Claude
 # Code reads it for the validator and the install too; the one step that starts
@@ -118,7 +123,9 @@ CLAUDE="$(type -P claude)" || { echo "SKIPPED: no claude"; exit "$NO_CLAUDE"; }
 case "$CLAUDE" in /*) ;; *) CLAUDE="$PWD/$CLAUDE" ;; esac
 PYTHON="$(type -P python3)" || stop "python3 is missing"
 LIMIT=""
-! type -P timeout >/dev/null || LIMIT="$(type -P timeout) 120" # seconds for one command
+! type -P timeout >/dev/null || LIMIT="$(type -P timeout) 300" # seconds for one command
+START_LIMIT="${AGENT_PLUGIN_CHECK_START_LIMIT:-60}"
+case "$START_LIMIT" in [1-9] | [1-9][0-9]) ;; *) stop "AGENT_PLUGIN_CHECK_START_LIMIT is not a number from 1 to 99" ;; esac
 
 # Where the Windows drive C: is mounted, one directory on a line; nothing outside
 # WSL. In /proc/mounts it is `C:` of type drvfs (WSL 1) or `C:\` of type 9p (WSL
@@ -321,17 +328,34 @@ if where="$(managed_configuration)"; then
   exit "$MANAGED"
 fi
 { ln -s "$LFRG" "$TMP/bin/lfrg" && mkdir "$TMP/xdg/lanternfish"; } || stop "cannot write to $TMP"
+printable() { tr -cd '\11\12\40-\176'; } # no control characters, and ASCII only
+server_errors() { tail -n 20 "$TMP/server-errors" | printable | sed 's/^/    /' >&2; }
 TOKEN=fixture-token
-"$PYTHON" -I "$ROOT/scripts/agent-plugin/fixture_server.py" "$TMP/port" "$TMP/requests" "$TOKEN" &
+"$PYTHON" -I "$ROOT/scripts/agent-plugin/fixture_server.py" "$TMP/port" "$TMP/requests" "$TOKEN" 2>"$TMP/server-errors" &
 SERVER_PID=$!
-for _ in $(seq 100); do
+for _ in $(seq $((START_LIMIT * 10))); do
   [ ! -f "$TMP/port" ] || break
   kill -0 "$SERVER_PID" 2>/dev/null || break
   sleep 0.1
 done
-[ -f "$TMP/port" ] || stop "the stand-in server did not start"
+if [ ! -f "$TMP/port" ]; then
+  why="did not write its port within $START_LIMIT s"
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    wait "$SERVER_PID"
+    why="ended before it wrote its port (exit $?)"
+    SERVER_PID=""
+  fi
+  echo "check-agent-plugin: the stand-in server $why; its error output ends with:" >&2
+  server_errors
+  exit 2
+fi
+port="$(cat "$TMP/port")"
+case "$port" in
+  [1-9] | [1-9][0-9] | [1-9][0-9][0-9] | [1-9][0-9][0-9][0-9] | [1-9][0-9][0-9][0-9][0-9]) [ "$port" -le 65535 ] ;;
+  *) false ;;
+esac || stop "the stand-in server's port is not a number from 1 to 65535: $(printable <<<"$port" | head -n 1)"
 (umask 077 && echo "$TOKEN" >"$TMP/xdg/lanternfish/token" &&
-  printf 'server = "http://127.0.0.1:%s"\ntoken_file = "%s"\n' "$(cat "$TMP/port")" "$TMP/xdg/lanternfish/token" \
+  printf 'server = "http://127.0.0.1:%s"\ntoken_file = "%s"\n' "$port" "$TMP/xdg/lanternfish/token" \
     >"$TMP/xdg/lanternfish/client.toml") || stop "cannot write to $TMP"
 "$PYTHON" -I - "$CONFIG/.claude.json" "$TMP/work" <<'PY' || stop "the throwaway folder could not be trusted"
 import json, os, sys
@@ -344,6 +368,7 @@ PY
 in_dir "$TMP/work" mcp list >"$TMP/servers"
 rc=$?
 cat "$TMP/servers"
+server_errors
 [ "$rc" = 0 ] || fail "claude mcp list (exit $rc)"
 [ "$(grep -c '^[^ ]*: ' "$TMP/servers")" = 1 ] || fail "claude mcp list has another server than the plugin's, or none"
 grep "^$SERVER: lfrg mcp - .*✔ Connected\$" "$TMP/servers" >/dev/null || fail "the plugin's server is not connected"

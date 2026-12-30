@@ -151,7 +151,36 @@ cat >"$TMP/wsl/wslpath" <<STUB
 #!/bin/bash
 [ "\$*" = '-u C:\\' ] && cat "$TMP/drive-c"
 STUB
-chmod 755 "$TMP/claude/claude" "$TMP/lfrg" "$TMP/spy/mktemp" "$TMP/spy/mkdir" "$TMP/no-config/git" "$TMP/wsl/wslpath"
+# A python3 that is python3, but for the stand-in server, where the file `server`
+# says what happens.
+mkdir "$TMP/python"
+p="$(type -P python3)"
+cat >"$TMP/python/python3" <<STUB
+#!/bin/bash
+real="$p"
+how="\$(cat "$TMP/server")"
+STUB
+cat >>"$TMP/python/python3" <<'STUB'
+case "${2:-}" in */fixture_server.py) ;; *) exec "$real" "$@" ;; esac
+case "$how" in
+  slow) sleep 12 ;;
+  ends)
+    for i in $(seq 30); do echo "line $i." >&2; done
+    printf '\033[31mno socket\033[0m\r\n' >&2
+    exit 3 ;;
+  silent) echo "still thinking" >&2; exec sleep 600 ;;
+  no-number) echo "80 or so" >"$3"; exec sleep 600 ;;
+  too-high) echo 65536 >"$3"; exec sleep 600 ;;
+  no-lookup) # a name lookup, which can take long, is an error here
+    exec "$real" -I -c 'import runpy, socket, sys
+def lookup(*a): sys.exit("a name was looked up")
+socket.getfqdn = socket.gethostbyaddr = lookup
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")' "${@:2}" ;;
+esac
+exec "$real" "$@"
+STUB
+chmod 755 "$TMP/python/python3" "$TMP/claude/claude" "$TMP/lfrg" "$TMP/spy/mktemp" "$TMP/spy/mkdir" "$TMP/no-config/git" "$TMP/wsl/wslpath"
 echo mine >"$TMP/home/.claude/settings.json"
 echo mine >"$TMP/own-config/settings.json"
 
@@ -162,7 +191,7 @@ run() { # scenario, arguments of the script: sets out and rc
   : >"$TMP/envs"
   : >"$TMP/made"
   out="$(env -i PATH="$WITH" HOME="$TMP/home" TMPDIR="${T:-$TMP/t}" ${OWN:+CLAUDE_CONFIG_DIR="$OWN"} \
-    AGENT_PLUGIN_CHECK_ROOT="$MACHINE" ANTHROPIC_API_KEY=not-a-key LANTERNFISH_SERVER=http://127.0.0.1:1 bash "$SCRIPT" "$@" 2>&1)"
+    AGENT_PLUGIN_CHECK_ROOT="$MACHINE" ${START_LIMIT:+AGENT_PLUGIN_CHECK_START_LIMIT="$START_LIMIT"} ANTHROPIC_API_KEY=not-a-key LANTERNFISH_SERVER=http://127.0.0.1:1 bash "$SCRIPT" "$@" 2>&1)"
   rc=$?
 }
 WITH="$TMP/spy:$TMP/claude:$PATH"
@@ -238,6 +267,27 @@ run list-exits --lfrg "$TMP/lfrg"
 check "claude mcp list that fails" 1 "FAIL: claude mcp list (exit 3)"
 run never-started --lfrg "$TMP/lfrg"
 check "a connection that lfrg did not make fails" 1 "lfrg did not reach the stand-in server"
+
+# ---- the start of the stand-in server
+server() { # how it starts, seconds to wait for it (none: as always)
+  echo "$1" >"$TMP/server"
+  WITH="$TMP/python:$WITH" START_LIMIT="${2:-}" run good --lfrg "$TMP/lfrg"
+}
+server slow
+check "a server that needs 12 s to start is waited for (this one case takes 12 s)" 0 "^ok   the plugin's server connects"
+server no-lookup
+check "the server starts without a name lookup" 0 "^ok   the plugin's server connects"
+server ends
+check "a server that ends is said, with its status" 2 "^check-agent-plugin: the stand-in server ended before it wrote its port (exit 3)"
+check "... and its last line, without control characters" 2 '^    \[31mno socket\[0m$'
+same "... and 20 lines of it, no more" "19 line 12." "$(grep -c '^    line ' <<<"$out") $(sed -n 's/^    \(line .*\)/\1/p' <<<"$out" | sed -n 1p)"
+server silent 2
+check "a server that writes no port is said" 2 "^check-agent-plugin: the stand-in server did not write its port within 2 s"
+check "... with what it wrote" 2 "^    still thinking$"
+server no-number
+check "a port that is no number is refused" 2 "^check-agent-plugin: the stand-in server's port is not a number from 1 to 65535: 80 or so$"
+server too-high
+check "... and one that is too high" 2 "^check-agent-plugin: the stand-in server's port is not a number from 1 to 65535: 65536$"
 
 # ---- a managed machine
 managed() { # name, the path that says so
