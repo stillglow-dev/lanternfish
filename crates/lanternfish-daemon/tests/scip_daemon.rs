@@ -12,7 +12,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -673,6 +673,65 @@ fn an_update_is_not_delayed_by_a_hung_store() {
         assert!(is_hung);
     });
     assert!(fx.has_row(A, &main, &[]));
+}
+
+/// The store hangs at the first read of a pass, and at the first one after a
+/// commit was prepared. The base is replaced meanwhile, and nothing keeps it.
+#[test]
+fn a_replaced_base_goes_while_the_store_hangs() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, main) = remote(root, "a", &[]);
+    let (b, mut theirs) = remote(root, "b", &[]);
+    let mut fx = Fx::new(root, &[("a", &a), ("b", &b)], &scip(root));
+    let publisher = start(&fx.cfg.index_dir());
+    let mut compact = |fx: &mut Fx, hand: &Hand<'_>, n: &str| {
+        theirs = b.commit(Some(&theirs), &[FILES, ("n.txt", n)]);
+        b.set_ref("refs/heads/main", &theirs);
+        fx.sync();
+        let made = fx.update(hand);
+        let is_it = |kind| matches!(kind, RunKind::Compacted(_));
+        assert!(matches!(made, RunOutcome::Published { kind, .. } if is_it(kind)));
+    };
+    fx.sync();
+    fx.update(&Hand::new(&publisher));
+    fx.ix.cfg.compact.min_interval = Duration::ZERO;
+    compact(&mut fx, &Hand::new(&publisher), "first");
+    // The store, the manifest and the index of the one, the manifest of the other.
+    for hangs_at in [0, 3] {
+        file_index(&root.join("store"), A, &main, &format!("tool {hangs_at}"));
+        let hand = Hand::new(&publisher);
+        let mut worker = fx.worker(&hand);
+        let hung = Arc::new(Mutex::new(()));
+        let (hangs, reading) = mpsc::channel();
+        let (hold, hangs, now) = (hung.clone(), Mutex::new(hangs), Instant::now());
+        let reads = AtomicUsize::new(0);
+        worker.preparer_for_test().set_reading_for_test(
+            move || now,
+            move || {
+                if reads.fetch_add(1, Ordering::SeqCst) == hangs_at {
+                    let _ = hangs.lock().unwrap().send(());
+                    drop(hold.lock().unwrap());
+                }
+            },
+        );
+        let base = read_record(&fx.cfg.index_dir()).unwrap().unwrap().base.dir;
+        let base = fx.cfg.index_dir().join(base);
+        assert!(base.is_dir());
+        let held = hung.lock().unwrap();
+        std::thread::scope(|scope| {
+            let pass = scope.spawn(|| worker.prepare(now));
+            reading.recv().unwrap();
+            compact(&mut fx, &hand, &format!("{hangs_at}"));
+            let is_there = base.exists();
+            drop(held);
+            pass.join().unwrap();
+            assert!(!is_there, "{hangs_at}");
+        });
+        // It was prepared: both have the same content, and so one name.
+        assert_eq!(staged(&fx).len(), 1);
+    }
 }
 
 /// The daemon's signal ends a pass whose read of the store never comes back.

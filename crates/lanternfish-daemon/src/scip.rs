@@ -472,8 +472,16 @@ fn listing_of(g: &Generation, files: &[(u32, u32)]) -> Result<Listing> {
 
 const STOPPING: &str = "the daemon stops";
 
-/// The files of the served commits, from the generation. It is opened when a
-/// commit is to be prepared, if it is not by then.
+/// The files of the served commits, from the generation.
+///
+/// A generation that is open is pinned: when an update replaces it meanwhile, its
+/// segments stay on the disk. A pass can take hours, as each read of the store
+/// may take a minute. So the generation is not held for the pass: what is
+/// eligible is found out before the store is read, and then it is closed. It is
+/// opened anew for each commit that is prepared, when its manifest was read, and
+/// closed when that commit is done with. **It is held for the reads of one
+/// commit's indexes at most**, each of which has its deadline (a minute, and a
+/// second for each MiB); one that is late ends the commit.
 struct Files<'a> {
     dir: &'a std::path::Path,
     open: Option<Generation>,
@@ -494,10 +502,7 @@ impl Served for Files<'_> {
 
     fn listing(&mut self, of: &Eligible) -> Result<Listing> {
         self.check()?;
-        if self.open.is_none() {
-            self.open = Some(open(self.dir)?);
-        }
-        let g = self.open.as_ref().context("no generation")?;
+        let g = self.open.insert(open(self.dir)?);
         let at = live_refs(g).get(&(&*of.repo, &*of.ref_name)).copied();
         let at = at.context("its ref is not served any more")?;
         let files = files_of(g, &[at], self.stop)?.pop().unwrap_or_default();
@@ -514,6 +519,11 @@ impl Served for Files<'_> {
             (Some(g), Some(doc)) => Ok(Cursor::new(g.content(*doc)?.to_vec())),
             _ => bail!("a file that was not listed"),
         }
+    }
+
+    fn done(&mut self) {
+        self.open = None;
+        self.docs.clear();
     }
 }
 
@@ -609,7 +619,7 @@ impl<'h, 'p> Worker<'h, 'p> {
     }
 
     fn pass(&mut self, now: Instant) -> Result<bool, Skipped> {
-        let (files, Looked { eligible, room, .. }) = self.look()?;
+        let Looked { eligible, room, .. } = self.look()?;
         self.hand.know(&eligible, &self.settings.refs);
         // Staging must leave the index role what it needs: at the plain floor the
         // next update would go below it, and every one after that be refused.
@@ -617,12 +627,11 @@ impl<'h, 'p> Worker<'h, 'p> {
             .set_floor(self.settings.floor.saturating_add(room));
         let mut files = Files {
             dir: &self.settings.index_dir,
-            open: files,
+            open: None,
             docs: HashMap::new(),
             stop: &self.hand.stop,
         };
         let pass = self.preparer.pass(&eligible, &mut files);
-        drop(files);
         if self.hand.is_stopped() {
             return Err(STOPPING.into());
         }
@@ -654,13 +663,13 @@ impl<'h, 'p> Worker<'h, 'p> {
         Ok(true)
     }
 
-    /// The eligible commits, and the generation if it had to be opened for them.
-    fn look(&mut self) -> Result<(Option<Generation>, Looked), Skipped> {
+    /// What there is to know of the served generation, which is open only here.
+    fn look(&mut self) -> Result<Looked, Skipped> {
         let failed = |e: anyhow::Error| format!("the eligible refs are not known: {e:#}");
         let rec = read_record(&self.settings.index_dir).map_err(failed)?;
         let rec = rec.ok_or("there is no generation yet")?;
         if let Some(last) = self.last.as_ref().filter(|last| last.of == rec) {
-            return Ok((None, last.clone()));
+            return Ok(last.clone());
         }
         let Settings {
             index_dir, refs, ..
@@ -673,7 +682,7 @@ impl<'h, 'p> Worker<'h, 'p> {
         let room = build_room(index_dir, &of, self.settings.headroom);
         let looked = Looked { of, eligible, room };
         self.last = Some(looked.clone());
-        Ok((Some(g), looked))
+        Ok(looked)
     }
 
     /// Take what became of the request that was handed over, at `now` or, without

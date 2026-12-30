@@ -260,6 +260,10 @@ pub trait Served {
 
     /// The content of a listed id: see [`Preparer::prepare`].
     fn blob(&mut self, of: &Eligible, id: &BlobKey) -> anyhow::Result<Self::Blob>;
+
+    /// The commit that was listed last is done with: no blob of it is asked for
+    /// any more. What was held for it can go.
+    fn done(&mut self) {}
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -979,7 +983,9 @@ impl<'p> StorePreparer<'p> {
                 return Ok(false);
             }
         }
-        if self.prepare_one(key, of, &filed, now, served, run)? {
+        let is_done = self.prepare_one(key, of, &filed, now, served, run);
+        served.done();
+        if is_done? {
             self.again.retain(|k| k != key);
             self.aside.remove(key);
         }
