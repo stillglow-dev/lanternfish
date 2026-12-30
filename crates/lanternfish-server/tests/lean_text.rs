@@ -608,7 +608,9 @@ fn files_of_text(text: &str) -> Vec<Vec<Row>> {
             starts.push(at_file);
             rows.push((repo, rf, file.into(), Vec::new()));
         } else if let Some(same) = l.strip_prefix("  same in ") {
-            let (n, places) = same.split_once(" more: ").unwrap();
+            let (n, places) = same.split_once(": ").unwrap();
+            let n = n.strip_suffix(" as far as shown").unwrap_or(n);
+            let n = n.strip_suffix(" more").unwrap();
             let path = rows[at_file].2.clone();
             for place in places.split(", ") {
                 let (repo, rf) = place.split_once('@').unwrap();
