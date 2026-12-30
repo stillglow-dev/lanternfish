@@ -23,6 +23,7 @@ use std::sync::{Arc, OnceLock};
 use lanternfish_core::{Engine, HashAlgo, Manifest, RefEntry, RepoEntry};
 use lanternfish_deps::parser::EcosystemParser;
 use lanternfish_index::SpikeEngine;
+use lanternfish_index::nav::NavBuild;
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
@@ -538,14 +539,20 @@ fn plural(n: u64, one: &str) -> String {
 /// `(number, is it a match, text)`.
 type Row = (String, String, String, Vec<(u64, bool, String)>);
 
-/// The rows of a grouped text, read from it alone. Each header's counts are
-/// those of what stands under it.
-fn rows_of_text(text: &str) -> Vec<Row> {
+/// The rows of a grouped text, read from it alone, those of each `file ` line
+/// together: the file itself, then those it stands for because they read the
+/// same (`lean_fold.rs` tests what folds). Each header's counts are those of
+/// what stands under it.
+fn files_of_text(text: &str) -> Vec<Vec<Row>> {
     let mut rows: Vec<Row> = Vec::new();
+    // Where the rows of each file start.
+    let mut starts: Vec<usize> = Vec::new();
     // The header above, what it counts and what was seen since.
     let mut at: Option<(String, String)> = None;
     let mut says: Option<(usize, Option<usize>)> = None;
     let mut seen = (0, 0);
+    // The rows of the file above: itself, and those it stands for.
+    let mut at_file = 0;
     let check = |says: &Option<(usize, Option<usize>)>, seen: (usize, usize)| {
         if let Some((files, lines)) = says {
             assert_eq!(*files, seen.0, "a header's files:\n{text}");
@@ -563,6 +570,7 @@ fn rows_of_text(text: &str) -> Vec<Row> {
             let Some(counts) = counts.strip_prefix('(') else {
                 // `repo_counts`: a row of its own.
                 says = None;
+                starts.push(rows.len());
                 rows.push((repo.into(), rf.into(), counts.into(), Vec::new()));
                 continue;
             };
@@ -570,6 +578,11 @@ fn rows_of_text(text: &str) -> Vec<Row> {
             assert_ne!(at.as_ref(), Some(&now), "one header for one group");
             at = Some(now);
             let counts = counts.strip_suffix(')').unwrap();
+            // (Files that stand above are none of those under it.)
+            let counts = match counts.rsplit_once("; ") {
+                Some((counts, above)) if above.ends_with(" above") => counts,
+                _ => counts,
+            };
             let counts = counts
                 .strip_suffix("; (n) = matching lines")
                 .unwrap_or(counts);
@@ -591,7 +604,17 @@ fn rows_of_text(text: &str) -> Vec<Row> {
         } else if let Some(file) = l.strip_prefix("file ") {
             let (repo, rf) = at.clone().expect("a header first");
             seen.0 += 1;
+            at_file = rows.len();
+            starts.push(at_file);
             rows.push((repo, rf, file.into(), Vec::new()));
+        } else if let Some(same) = l.strip_prefix("  same in ") {
+            let (n, places) = same.split_once(" more: ").unwrap();
+            let path = rows[at_file].2.clone();
+            for place in places.split(", ") {
+                let (repo, rf) = place.split_once('@').unwrap();
+                rows.push((repo.into(), rf.into(), path.clone(), Vec::new()));
+            }
+            assert_eq!(n, (rows.len() - at_file - 1).to_string(), "{l}");
         } else if let Some(line) = l.strip_prefix("  ")
             && line.starts_with(|c: char| c.is_ascii_digit())
         {
@@ -599,8 +622,9 @@ fn rows_of_text(text: &str) -> Vec<Row> {
             let hit = line.as_bytes()[end] == b':';
             seen.1 += usize::from(hit);
             let body = &line[end + 2..];
-            let row = rows.last_mut().unwrap();
-            row.3.push((line[..end].parse().unwrap(), hit, body.into()));
+            for row in &mut rows[at_file..] {
+                row.3.push((line[..end].parse().unwrap(), hit, body.into()));
+            }
         } else {
             // A note, a gap, or the facts.
             let ours = [
@@ -617,10 +641,12 @@ fn rows_of_text(text: &str) -> Vec<Row> {
         }
     }
     check(&says, seen);
-    rows
+    starts.push(rows.len());
+    let files = starts.windows(2).map(|w| rows[w[0]..w[1]].to_vec());
+    files.collect()
 }
 
-/// The rows of the JSON, as [`rows_of_text`] gives them.
+/// The rows of the JSON, as [`files_of_text`] gives them.
 fn rows_of_json(tool: &str, a: &Value) -> Vec<Row> {
     let s = |r: &Value, k: &str| r[k].as_str().unwrap_or("").to_owned();
     results(a)
@@ -666,6 +692,25 @@ fn rows_of_json(tool: &str, a: &Value) -> Vec<Row> {
             (s(r, "repo"), rf, what, lines)
         })
         .collect()
+}
+
+/// The text of `a`, unfolded, holds the rows of its JSON in their order, but
+/// that each file brings those it stands for up to its own place, in their
+/// order too. Whether there are any.
+fn assert_same_rows(tool: &str, args: &Value, a: &Value) -> bool {
+    let files = files_of_text(text(a));
+    let mut sent = rows_of_json(tool, a);
+    let mut want: Vec<Row> = Vec::new();
+    while !sent.is_empty() {
+        let first = sent.remove(0);
+        let with = files.iter().find(|f| f.contains(&first));
+        let with = with.unwrap_or_else(|| panic!("{tool} {args}: no {first:?}\n{}", text(a)));
+        want.push(first);
+        want.extend(sent.extract_if(.., |r| with.contains(r)));
+    }
+    let said = files.concat();
+    assert!(said == want, "{tool} {args}:\n{said:?}\n{want:?}");
+    files.iter().any(|f| f.len() > 1)
 }
 
 const FORMS: [AnswerForm; 2] = [AnswerForm::Both, AnswerForm::Text];
@@ -824,20 +869,25 @@ fn grouped_is_what_a_call_gets_that_names_no_format() {
 #[test]
 fn the_grouped_rows_are_the_rows_of_the_json_in_order() {
     let core = lean();
+    let (mut folded, mut plain) = (0, 0);
     for (tool, args) in row_calls() {
         for form in FORMS {
             for a in pages(&core, form, tool, &args) {
-                let (said, sent) = (rows_of_text(text(&a)), rows_of_json(tool, &a));
-                assert!(said == sent, "{tool} {args}:\n{said:?}\n{sent:?}");
-                assert_eq!(sent.is_empty(), text(&a).starts_with("(no results)\n"));
+                match assert_same_rows(tool, &args, &a) {
+                    true => folded += 1,
+                    false => plain += 1,
+                }
+                let none = results(&a).is_empty();
+                assert_eq!(none, text(&a).starts_with("(no results)\n"));
             }
         }
     }
+    assert!(folded > 0 && plain > folded, "{folded} {plain}");
 }
 
 /// A row may leave its context, its later lines and a page its later rows:
 /// the counts of each header stay those of the lines under it
-/// ([`rows_of_text`] checks each).
+/// ([`files_of_text`] checks each).
 #[test]
 fn the_counts_of_a_header_hold_after_every_cut() {
     let mut cut = 0;
@@ -854,7 +904,7 @@ fn the_counts_of_a_header_hold_after_every_cut() {
                 false => args,
             };
             for a in pages(&core, AnswerForm::Text, tool, &args) {
-                assert_eq!(rows_of_text(text(&a)), rows_of_json(tool, &a), "{args}");
+                assert_same_rows(tool, &args, &a);
                 cut += usize::from(a["ok"].get("cursor").is_some());
             }
         }
@@ -1518,6 +1568,328 @@ fn a_repository_with_nothing_to_search_leaves_the_verdict_alone() {
             "{t}"
         );
     }
+}
+
+/// Where the code host disabled a repository, the status line says so, in the
+/// words of the JSON's own entry: `complete` alone would leave no rows
+/// unexplained.
+#[test]
+fn the_status_line_names_a_disabled_repository() {
+    let off = |n: usize| PendingView {
+        unavailable_repos: (0..n)
+            .map(|i| (format!("fixtures/off-{i:02}"), Unavailable::Disabled))
+            .collect(),
+        ..PendingView::default()
+    };
+    let all: &[&str] = &["fixtures/*"];
+    let one = "; 1 repo unavailable (its code host reports it disabled)";
+    let calls = |scope: &Value| {
+        [
+            ("search_code", json!({"query": "Needle", "scope": scope})),
+            ("glob", json!({"pattern": "**", "scope": scope})),
+        ]
+    };
+    // It alone is asked for: no row, and the reason.
+    let core = core_told(all, off(1), Budgets::default());
+    for (tool, args) in calls(&json!({"repos": ["fixtures/off-00"]})) {
+        let a = ask(&core, tool, &args);
+        assert!(results(&a).is_empty(), "{a}");
+        assert_eq!(a["ok"]["complete"], true, "{a}");
+        let line = status(&a);
+        assert!(line.starts_with("answer: complete; "), "{line}");
+        assert!(line.contains(one), "{tool}: {line}");
+        // The terms are those of the JSON.
+        let hint = a["ok"]["skipped"][0]["suggested"]["hint"].as_str().unwrap();
+        assert!(hint.contains("its code host reports it disabled"), "{hint}");
+    }
+    // Beside others, and on a tool whose rows are not grouped.
+    let a = ask(&core, "search_code", &json!({"query": "Needle"}));
+    assert!(status(&a).contains(one), "{}", status(&a));
+    let a = ask(&core, "list_repos", &json!({}));
+    assert!(status(&a).contains(one), "{}", status(&a));
+    // Out of the scope of the call, it is not spoken of.
+    for (tool, args) in calls(&json!({"repos": [NAMES]})) {
+        let a = ask(&core, tool, &args);
+        assert!(!text(&a).contains("disabled"), "{a}");
+    }
+    // Several, and more than `skipped[]` has room for.
+    for (n, words) in [
+        (
+            2,
+            "; 2 repos unavailable (their code hosts report them disabled)",
+        ),
+        (60, "; at least "),
+    ] {
+        let core = core_told(all, off(n), Budgets::default());
+        let a = ask(&core, "glob", &json!({"pattern": "src-000*"}));
+        let line = status(&a);
+        assert!(line.contains(words), "{line}");
+        assert!(
+            line.contains("(their code hosts report them disabled)"),
+            "{line}"
+        );
+    }
+    // No clone URL is another cause, and is not called disabled.
+    let gone = PendingView {
+        unavailable_repos: [("fixtures/off-00".to_owned(), Unavailable::NoCloneUrl)]
+            .into_iter()
+            .collect(),
+        ..PendingView::default()
+    };
+    let core = core_told(all, gone, Budgets::default());
+    let a = ask(&core, "search_code", &json!({"query": "Needle"}));
+    assert!(!status(&a).contains("disabled"), "{}", status(&a));
+}
+
+/// The snapshot of `m` with navigation data; `name` is the index's.
+fn with_nav(m: &Manifest, name: &str) -> Arc<dyn IndexSnapshot> {
+    let nb = NavBuild::in_process();
+    let scheme = nb.scheme();
+    let dir = cached::index_with(m, name, || SpikeEngine::legacy_d2().with_nav(nb));
+    let snap = SpikeSnapshot::open(m, &dir, 1).unwrap();
+    let snap = snap.with_nav(scheme).unwrap();
+    assert!(snap.nav_available());
+    Arc::new(snap)
+}
+
+/// The lean tools, the navigation tools with them.
+fn lean_with_nav() -> Toolset {
+    let lean = Toolset::new(Arm::Lean, None).unwrap();
+    lean.with_nav(true).unwrap()
+}
+
+/// The status line counts a disabled repository that the caller can see only
+/// where the call is over it: what a call reads, a path, a line of a file or
+/// a symbol's line, widens no scope, though it be written as a place in that
+/// repository.
+#[test]
+fn no_content_brings_a_disabled_repository_into_the_scope() {
+    const OFF: &str = "fixtures/off";
+    const CITES: &str = "fixtures/cites";
+    const OTHER: &str = "fixtures/other";
+    let g = Repo::new();
+    // `<repo>@<ref>:<path>`, as a citation of ours is written.
+    let place = format!("{OFF}@main:Needle\n");
+    let dir = tree(
+        &g,
+        &[("100644", "off@main:Needle".to_owned(), g.blob(&place))],
+    );
+    let listing = format!(
+        "100644 blob {}\tcites.txt\0040000 tree {dir}\tfixtures\0",
+        g.blob(&place)
+    );
+    let root = g.piped(&["mktree", "-z"], listing.as_bytes());
+    let commit = g.commit(&root, &[], PLAIN, "c\n", 1);
+    let entry = |id: &str| RepoEntry {
+        repo_id: id.to_owned(),
+        host: "fixtures".into(),
+        clone_url: String::new(),
+        mirror_path: g.git_dir.clone(),
+        hash_algo: HashAlgo::Sha1,
+        default_branch: "refs/heads/main".into(),
+        refs: vec![RefEntry {
+            name: "refs/heads/main".into(),
+            commit: commit.clone(),
+            root_tree: root.clone(),
+        }],
+    };
+    let m = Manifest {
+        format_version: lanternfish_core::manifest::MANIFEST_FORMAT_VERSION,
+        tier: "fixtures".into(),
+        repos: vec![entry(CITES), entry(OTHER)],
+    };
+    m.validate().unwrap();
+    let idx = g.dir.path().join("cites");
+    std::fs::create_dir_all(&idx).unwrap();
+    let nb = NavBuild::in_process();
+    let scheme = nb.scheme();
+    let mut engine = SpikeEngine::legacy_d2().with_nav(nb);
+    engine.index(&m, &idx).unwrap();
+    let snap = SpikeSnapshot::open(&m, &idx, 1).unwrap();
+    let snap = snap.with_nav(scheme).unwrap();
+    let clock = Arc::new(ManualClock::fixed());
+    let sees = RefSetVisibility::from_rules([("bob", &["fixtures/*"][..])], clock.now());
+    let pending = PendingView {
+        unavailable_repos: [(OFF.to_owned(), Unavailable::Disabled)].into(),
+        ..PendingView::default()
+    };
+    let core = Core::with_config(
+        Arc::new(StaticSource::new(Arc::new(snap))),
+        Arc::new(Told(sees.unwrap(), pending)),
+        clock,
+        CoreConfig {
+            toolset: lean_with_nav(),
+            budgets: Budgets::default().without_wall_time(),
+            ..Default::default()
+        },
+    );
+    let one = json!({"repos": [CITES]});
+    let calls = [
+        ("search_code", json!({"query": "Needle", "scope": one})),
+        (
+            "search_code",
+            json!({"query": "repo:cites Needle", "syntax": "zoekt"}),
+        ),
+        ("glob", json!({"pattern": "**", "scope": one})),
+        ("read_file", json!({"repo": CITES, "path": "cites.txt"})),
+        ("list_refs", json!({"repo": CITES})),
+        ("list_repos", json!({"match": "cites"})),
+        ("list_repos", json!({"limit": 1})),
+        (
+            "lf_nav_definitions",
+            json!({"symbol": "Needle", "repo": CITES}),
+        ),
+        (
+            "lf_nav_references",
+            json!({"symbol": "Needle", "repo": CITES}),
+        ),
+        (
+            "lf_nav_references",
+            json!({"symbol": "Needle", "repos": [CITES]}),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (tool, args) in &calls {
+        let a = ask(&core, tool, args);
+        // The control: the answer does hold what looks like a place.
+        if !tool.starts_with("list_") {
+            assert!(a["ok"]["results"].to_string().contains("off@main:"), "{a}");
+        }
+        if status(&a).contains("disabled") || a["ok"]["skipped"] != json!([]) {
+            wrong.push(format!("{tool} {args}: {}", status(&a)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // Every tool of the arm was asked.
+    for d in core.toolset().definitions() {
+        assert!(calls.iter().any(|(tool, _)| d["name"] == *tool), "{d}");
+    }
+    // The control: over every repository, each tool that takes such a scope
+    // counts it.
+    for (tool, args) in [
+        ("search_code", json!({"query": "Needle"})),
+        ("glob", json!({"pattern": "**"})),
+        ("list_repos", json!({})),
+        ("lf_nav_definitions", json!({"symbol": "Needle"})),
+        ("lf_nav_references", json!({"symbol": "Needle"})),
+    ] {
+        let a = ask(&core, tool, &args);
+        assert!(status(&a).contains("; 1 repo unavailable ("), "{tool}: {a}");
+    }
+}
+
+/// A disabled repository that the caller cannot see reads as one that does
+/// not exist: by name, by pattern, by a `repo:` term, to the navigation
+/// tools, and where no repository is named.
+#[test]
+fn a_hidden_disabled_repository_reads_as_a_missing_one() {
+    /// Tells of the disabled repository only whom `.0` lets see it, as the
+    /// daemon does.
+    #[derive(Debug)]
+    struct ToAlice(RefSetVisibility, PendingView);
+    impl Visibility for ToAlice {
+        fn view(&self, p: &Principal, s: &dyn IndexSnapshot) -> anyhow::Result<VisibleView> {
+            let told = match *p == Principal::user("alice") {
+                true => self.1.clone(),
+                false => PendingView::default(),
+            };
+            Ok(self.0.view(p, s)?.with_pending(s, told))
+        }
+    }
+    let snap = with_nav(&fx().manifest, "idx-nav");
+    let core = |off: bool| {
+        let clock = Arc::new(ManualClock::fixed());
+        let rules = &["fixtures/*"][..];
+        let sees = RefSetVisibility::from_rules([("bob", rules), ("alice", rules)], clock.now());
+        let pending = PendingView {
+            unavailable_repos: (off.then(|| ("host/off".to_owned(), Unavailable::Disabled)))
+                .into_iter()
+                .collect(),
+            ..PendingView::default()
+        };
+        Core::with_config(
+            Arc::new(StaticSource::new(snap.clone())),
+            Arc::new(ToAlice(sees.unwrap(), pending)),
+            clock,
+            CoreConfig {
+                toolset: lean_with_nav(),
+                budgets: Budgets::default().without_wall_time(),
+                ..Default::default()
+            },
+        )
+    };
+    let (with_it, without) = (core(true), core(false));
+    let calls = |repo: &str| {
+        let mut all = vec![
+            ("search_code", json!({"query": "Needle", "k": 3})),
+            ("glob", json!({"pattern": "src-000*"})),
+            ("list_repos", json!({})),
+            ("list_repos", json!({"match": repo})),
+            ("list_refs", json!({"repo": repo})),
+            ("read_file", json!({"repo": repo, "path": "a.txt"})),
+        ];
+        for repos in [json!([repo]), json!([repo, NAMES])] {
+            let scope = json!({"repos": repos});
+            all.push(("search_code", json!({"query": "Needle", "scope": scope})));
+            all.push(("glob", json!({"pattern": "**", "scope": scope})));
+        }
+        // A term of the query names it: alone, beside another, as a pattern
+        // and left out.
+        for q in [
+            format!("repo:{repo} Needle"),
+            format!("(repo:{repo} or repo:{NAMES}) Needle"),
+            format!("repo:^{repo}$ Needle"),
+            format!("-repo:{repo} Needle"),
+        ] {
+            let args = json!({"query": q, "syntax": "zoekt"});
+            for more in [
+                json!({"k": 3}),
+                json!({"mode": "repo_counts"}),
+                json!({"k": 3, "scope": {"repos": [repo, NAMES]}}),
+            ] {
+                all.push(("search_code", with(&args, more)));
+            }
+        }
+        for tool in ["lf_nav_definitions", "lf_nav_references"] {
+            let of = |more: Value| (tool, with(&json!({"symbol": "Needle"}), more));
+            all.extend([
+                of(json!({"path": "many.txt"})),
+                of(json!({"repo": repo})),
+                of(json!({"repo": repo, "ref": "main"})),
+                of(json!({"repo": repo, "scope": "dependents"})),
+                of(json!({"repos": [repo]})),
+                of(json!({"repos": [repo, NAMES], "path": "many.txt"})),
+                of(json!({"repos": [repo], "refs": ["refs/heads/*"]})),
+                of(json!({"repos": [repo], "roles": ["definition"]})),
+            ]);
+        }
+        all
+    };
+    let answer = |core: &Core, who: &str, tool: &str, args: &Value| {
+        settled(&call_as(core, who, false, AnswerForm::Both, tool, args))
+    };
+    let mut seen = std::collections::BTreeMap::new();
+    for ((tool, off), (_, none)) in calls("host/off").into_iter().zip(calls("host/non")) {
+        let bob = answer(&with_it, "bob", tool, &off);
+        // As where it is not there at all, and as a name nobody has.
+        assert_eq!(bob, answer(&without, "bob", tool, &off), "{tool} {off}");
+        let missing = answer(&with_it, "bob", tool, &none);
+        assert_eq!(bob.replace("host/off", "host/non"), missing, "{tool} {off}");
+        assert!(!bob.contains("disabled"), "{tool} {off}: {bob}");
+        // The control: alice, who can see it, is told.
+        let told = answer(&with_it, "alice", tool, &off).contains("disabled");
+        *seen.entry(tool).or_insert(0) += usize::from(told);
+    }
+    let want = [
+        ("glob", 3),
+        ("lf_nav_definitions", 7),
+        ("lf_nav_references", 7),
+        ("list_refs", 1),
+        ("list_repos", 2),
+        ("read_file", 1),
+        ("search_code", 12),
+    ];
+    assert_eq!(seen, want.into());
 }
 
 /// `on_incomplete: "error"` goes by the JSON's `complete`, as on every arm,

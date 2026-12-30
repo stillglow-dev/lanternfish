@@ -1060,6 +1060,68 @@ fn tools_list_per_arm() {
     }
 }
 
+/// What the instructions of the live dependency arms no longer say, since
+/// the tools' own text does (they must fit in 4,096 characters:
+/// `client_text_limits.rs`). A golden that is blessed anew would let one of
+/// these go unseen; this does not.
+#[test]
+fn what_the_instructions_leave_to_the_tool_descriptions_is_there() {
+    // (tool, the argument whose text it is or else the tool's, the words)
+    let facts = [
+        ("lf_deps_impact", None, "a repo id, not a coordinate"),
+        (
+            "lf_deps_resolved_versions",
+            None,
+            "With range, rows are split into inside, outside and maybe",
+        ),
+        ("lf_deps_dependencies", None, "how each edge resolved"),
+        (
+            "lf_deps_build_facts",
+            None,
+            "the cited chain that supplies it",
+        ),
+        ("lf_deps_dependents", Some("coordinate"), "npm:@acme/ui"),
+        (
+            "lf_deps_dependents",
+            Some("coordinate"),
+            "go:example.com/acme/lib",
+        ),
+        // The kinds of a claim.
+        (
+            "verify_claims",
+            None,
+            "typed claims about repos (contains, depends_on, resolved_version_in_range, \
+             exposes, publishes, vendors)",
+        ),
+        // The terms of a set query, and what combines them.
+        ("search_sets", None, "name up to 8 terms and combine them"),
+        ("search_sets", None, "(content, like search_code)"),
+        ("search_sets", None, "(a path exists)"),
+        ("search_sets", None, "\"eco:name[@range]\""),
+        (
+            "search_sets",
+            Some("expr"),
+            "terms combined with AND, OR, NOT and parentheses",
+        ),
+    ];
+    for arm in ARMS.into_iter().filter(|a| a.has_deps() && !a.is_frozen()) {
+        let defs = arm_core(arm).toolset().definitions();
+        for (tool, argument, words) in facts {
+            let d = defs.iter().find(|d| d["name"] == tool);
+            let d = d.unwrap_or_else(|| panic!("{arm}: no {tool}"));
+            let text = match argument {
+                Some(a) => &d["inputSchema"]["properties"][a]["description"],
+                None => &d["description"],
+            };
+            let text = text.as_str().unwrap();
+            assert!(
+                text.contains(words),
+                "{arm}: {tool} lacks {words:?}: {text}"
+            );
+        }
+    }
+}
+
 fn freeze_rules(d: &Value) {
     let name = d["name"].as_str().unwrap();
     let desc = d["description"].as_str().unwrap();

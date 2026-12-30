@@ -26,7 +26,8 @@
 //!   key, nor is a file that an `include.path` names: the tests' own git runs
 //!   in a fixed environment ([`fixed_git`]), the product's in one of its own
 //!   (`lanternfish_core::git::scrub_env`), which leaves it only the attributes
-//!   and ignore files, and these are in the key;
+//!   and ignore files, and these are in the key (the system's attributes file
+//!   is where that git says it is);
 //! - the inputs the caller names: the bytes of a script that is run
 //!   ([`scripted`]), the manifest of another fixture that is read
 //!   ([`manifest_from`], [`with_ids_from`], [`index`], [`graph`]). A builder
@@ -115,9 +116,10 @@ pub mod fixed_git;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions, TryLockError};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use lanternfish_core::fixtures::{self, history as hfx};
@@ -148,9 +150,12 @@ const UNUSED: Duration = Duration::from_secs(7 * DAY.as_secs());
 /// Between two attempts at a lock.
 const PAUSE: Duration = Duration::from_millis(20);
 
-/// How long a caller waits for others in all. Longer than any build takes,
-/// and shorter than nextest lets a test run.
-const WAIT: Duration = Duration::from_secs(10 * 60);
+/// How long a caller waits for others in all: over 30 times the slowest
+/// build, and far less than nextest lets a test run (30 minutes). Measured on
+/// 2026-12-29 in a run of all the server's tests on a machine with 4 cores, 4
+/// tests at a time: an index of `page_fit` took 8.9 s, the next slowest build
+/// 4.0 s.
+const WAIT: Duration = Duration::from_secs(5 * 60);
 
 /// The directory `build` fills, for this program, `name` and `inputs`.
 /// `inputs` holds whatever else the content depends on that is read at run
@@ -377,13 +382,53 @@ fn surroundings() -> Vec<u8> {
     // What the product's git reads all the same (`HOME` is left to it): these
     // name no other file. The tests' own git reads none ([`fixed_git`]).
     let home = var("HOME").map(PathBuf::from).unwrap_or_default();
-    let mut files = vec![PathBuf::from("/etc/gitattributes")];
+    let mut files = vec![system_attributes()];
     files.extend(["attributes", "ignore"].map(|f| home.join(".config/git").join(f)));
     for f in files.into_iter().filter(|f| f.is_file()) {
         let bytes = std::fs::read(&f).unwrap_or_default();
         out.extend(format!("{f:?} {}", hash(&[&bytes])).into_bytes());
     }
     out
+}
+
+/// The attributes file of the system for the product's git, which that git
+/// alone knows: it is `etc/gitattributes` under the prefix it was built for,
+/// and `/etc/gitattributes` only for some. Asked once: a process has one git.
+fn system_attributes() -> PathBuf {
+    static ASKED: OnceLock<PathBuf> = OnceLock::new();
+    let ask = || {
+        let mut git = lanternfish_core::git::hardened_git();
+        let out = git.args(["var", "GIT_ATTR_SYSTEM"]).output().unwrap();
+        if !out.status.success() {
+            no_system_attributes(&String::from_utf8_lossy(&out.stderr));
+        }
+        let path = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+        OsStr::from_bytes(path).into()
+    };
+    ASKED.get_or_init(ask).clone()
+}
+
+/// Fail because the product's git does not say where the system's attributes
+/// file is, for which it gave the reason `said`: a git older than the oldest
+/// one supported may not know the variable.
+fn no_system_attributes(said: &str) -> ! {
+    use lanternfish_core::git::{MIN_GIT, git_binary, hardened_git, parse_git_version};
+    let bin = git_binary();
+    let out = hardened_git().arg("--version").output().unwrap();
+    let found = String::from_utf8_lossy(&out.stdout);
+    let found = found.trim();
+    let (major, minor) = MIN_GIT;
+    let old = match parse_git_version(found) {
+        Some(v) if v >= MIN_GIT => String::new(),
+        _ => format!(
+            "the tests need git {major}.{minor} or later (CONTRIBUTING.md); \
+             `LANTERNFISH_GIT` names another one. "
+        ),
+    };
+    panic!(
+        "{old}{} is {found}. `git var GIT_ATTR_SYSTEM` failed: {said}",
+        bin.display()
+    );
 }
 
 /// The program `name` that a `PATH` search finds.
@@ -504,13 +549,18 @@ impl<'a> Cache<'a> {
                     continue;
                 }
             }
+            let waited = since.elapsed();
             assert!(
-                since.elapsed() < self.wait,
-                "the fixture {} is not to be had after {:?}: {} is locked by another process \
-                 or thread that builds the fixture, or hangs",
+                waited < self.wait,
+                "the fixture {} is not to be had: waited {waited:.1?}, the limit is {:?}. {lock} \
+                 is locked by another process or thread that builds the fixture, or hangs. \
+                 To do: see who has it open (`lsof {lock}`). A test program that hangs: stop it \
+                 and run the test again, the lock goes with it. One that still builds: the \
+                 machine is slow or busy, so run fewer tests at once, or raise `WAIT` in \
+                 tests/support/cached.rs, which says what it was measured from",
                 link.display(),
                 self.wait,
-                beside(&link, LOCK).display()
+                lock = beside(&link, LOCK).display()
             );
             std::thread::sleep(PAUSE);
         }

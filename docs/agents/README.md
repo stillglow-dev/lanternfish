@@ -19,6 +19,12 @@ claude plugin marketplace add stillglow-dev/lanternfish
 claude plugin install lanternfish@lanternfish
 ```
 
+   To fetch only the directories that the plugin needs, and the files at the top and directly in `docs`, use this as the first line instead:
+
+```bash
+claude plugin marketplace add stillglow-dev/lanternfish --sparse .claude-plugin docs/agents
+```
+
 4. Start a new session. `/mcp` lists the server as `plugin:lanternfish:lanternfish`, and the skills are `/lanternfish:lanternfish-search` and `/lanternfish:lanternfish-fix-coverage`.
 
 To ask the server for the text of an answer without its JSON, set `text_only = true` in `client.toml`, which the plugin's `lfrg mcp` reads too, or run `lfrg mcp --text-only` from an entry of your own; both need an `lfrg` newer than 0.2.2, and an older one refuses a `client.toml` with that key ([which answers keep both](mcp-clients.md#other-clients)).

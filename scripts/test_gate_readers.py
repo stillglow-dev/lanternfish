@@ -51,6 +51,7 @@ SCRIPTS = {
     "ops/quickstart/quickstart-test.sh": "docs",  # its messages name the guide only where it is
     "ops/quickstart/smoke-guard-test.sh": "",
     "ops/quickstart/smoke-refusal-test.sh": "",
+    "scripts/check-agent-plugin-test.sh": "docs",  # the version in docs/maintainers.md, and the --sparse line of docs/agents/README.md
     "scripts/cloud-setup-test.sh": "",
     "scripts/gate-builds-test.sh": "",
     "scripts/gate-linux-test.sh": "",

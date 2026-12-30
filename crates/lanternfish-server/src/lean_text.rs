@@ -25,7 +25,49 @@
 //! of its line and content behind its number, so nothing a repository holds
 //! reads as a line of ours; a character in it that some reader takes for a
 //! line break is written out ([`escape_breaks`]). The rows are the JSON's, in
-//! its order.
+//! its order, but for the files below that stand with an earlier one.
+//!
+//! **Files that read the same** ([`folds`]). Forks and branches of one
+//! repository put files with one path and the same lines into one answer of
+//! `search_code`. They are written once, where the first of them stands,
+//! with every other place under the path:
+//!
+//! ```text
+//! repo host/acme/api@heads/main (1 file, 1 line)
+//! file src/retry/Policy.java
+//!   same in 2 more: host/fork/api@heads/main, host/fork/api@heads/dev
+//!   41: matching line
+//! repo host/fork/api@heads/main (1 file, 1 line; 1 more file above)
+//! file src/Own.java
+//!   3: matching line
+//! ```
+//!
+//! - *What is the same.* The path and the lines shown: each one's number and
+//!   bytes, and how many matching lines are left out. Those themselves are not
+//!   compared and may differ: the arm's instructions promise only the same
+//!   lines shown. The bytes themselves are
+//!   compared, before anything in them is written out, never a digest. A file
+//!   of which the text shows less than it seems to does not fold, since what
+//!   is not shown may differ: no line at all (`lines_per_file: 0`), a cut
+//!   path, a cut line, bytes that are not UTF-8. Nor does the file where
+//!   context stops or one after it: that they have no context says nothing of
+//!   the file. `glob`'s rows and those of `mode: "files"` have no lines and
+//!   stay as they are.
+//! - *Every place is listed*, in the order of the rows, and each is a row of
+//!   this answer: the text is made from the envelope, which holds only what
+//!   the caller may see. A place whose name could be read as another or as
+//!   two ([`listable`]) is in no list: its files stand for themselves.
+//! - *No count reads as fewer files.* The status line counts the rows. The
+//!   line of the places says how many files it stands for, and the header of
+//!   a repository of which some files stand above says how many. One of
+//!   which all do has no header, and what stands on both sides of it is as
+//!   if it were not there: rows of one repository and ref that it alone
+//!   parted (in ranked order) share a header ([`groups`]).
+//! - *Only the text changes.* The page is cut by the size of the text with
+//!   every file written out ([`crate::tools::page_text_len`]), so it holds
+//!   the rows it would hold without this, and its cursor goes on where that
+//!   one would. Files fold only where that makes the text shorter, so the
+//!   text that is sent is never longer than the one that was measured.
 
 use serde_json::{Value, json};
 
@@ -53,6 +95,7 @@ starts! {
     AT_LINE = "  ",
     AT_LINE_GAP = "  --",
     AT_LINE_NOTE = "  … ",
+    AT_SAME = "  same in ",
 }
 
 /// A `no_visible_default` entry of a repository with no branch or tag.
@@ -221,22 +264,224 @@ pub(crate) fn escape_breaks(body: String) -> String {
     out
 }
 
+/// Where a row of an answer is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Fold {
+    /// In its own place, with these places of the later rows that read the
+    /// same (none: it stands for itself).
+    Here(Vec<String>),
+    /// With an earlier row.
+    Above,
+}
+
+/// `repo@ref` of `row`, with the ref as the text writes it.
+fn holder(row: &Value) -> String {
+    format!("{}@{}", s(row, "repo"), short_ref(s(row, "ref")))
+}
+
+/// Can `holder(row)` stand in a list of places and be read as that place
+/// alone? The list is read by its commas and the first `@` of each place, and
+/// nothing in it is written out. (A ref may hold an `@`; it comes later.)
+fn listable(row: &Value) -> bool {
+    let at = holder(row);
+    !s(row, "repo").contains('@')
+        && !at.contains(|c: char| c == ',' || c.is_whitespace())
+        && one_line(&at) == at
+}
+
+/// The line under a path that names the other places of the file.
+fn same_in(places: &[String]) -> String {
+    format!("{AT_SAME}{} more: {}", places.len(), places.join(", "))
+}
+
+/// What a header says of its `n` files that stand with earlier ones.
+fn more_above(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        n => format!("; {} above", count(n as u64, "more file")),
+    }
+}
+
+/// May `row` be written with another that shows the same? Only if it shows
+/// lines, and those as they are, and its place can stand in a list.
+fn may_fold(row: &Value) -> bool {
+    !rows(&row["lines"]).is_empty()
+        && row["path_cut"] != json!(true)
+        && row["text_lossy"] != json!(true)
+        && n(row, "cut_lines") == 0
+        && n(row, "context_cut_lines") == 0
+        && listable(row)
+}
+
+/// All that the text says of a row that [`may_fold`], as the row has it: its
+/// path, its lines (number, is it a match, text) and the count of those left
+/// out. Equal is equal to the byte, also where two texts would be written the
+/// same.
+type Shown<'a> = (&'a str, Vec<(u64, bool, &'a str)>, u64);
+
+/// A `matches` row as the text writes it, from its path on.
+fn file_block(row: &Value) -> Lines {
+    let mut out = Lines::default();
+    out.push(format!("{AT_FILE}{}", s(row, "path")));
+    matching_lines(row, &mut out);
+    out
+}
+
+/// Do two rows stand in one repository and ref, under one header?
+fn one_place(a: &Value, b: &Value) -> bool {
+    s(a, "repo") == s(b, "repo") && s(a, "ref") == s(b, "ref")
+}
+
+/// Which rows of a `search_code` answer are written with an earlier one
+/// (the module comment says when). Those that read the same fold all or not
+/// at all, and only where the text gets shorter: what goes is their blocks,
+/// and the header of a row that is alone under it; what comes is the line of
+/// their places and at most one [`more_above`] for each.
+fn folds(all: &[Value]) -> Vec<Fold> {
+    let mut out = vec![Fold::Here(Vec::new()); all.len()];
+    let end = all
+        .iter()
+        .position(|r| r["context_cut"].is_string())
+        .unwrap_or(all.len());
+    let mut same: std::collections::BTreeMap<Shown<'_>, Vec<usize>> = Default::default();
+    for (i, row) in all[..end].iter().enumerate() {
+        if !may_fold(row) {
+            continue;
+        }
+        let key = (s(row, "path"), merged_lines(row), n(row, "lines_omitted"));
+        same.entry(key).or_default().push(i);
+    }
+    same.retain(|_, rows| rows.len() > 1);
+    if same.is_empty() {
+        return out;
+    }
+    // The number of rows in the run of each.
+    let mut under = Vec::with_capacity(all.len());
+    for group in all.chunk_by(one_place) {
+        under.extend(std::iter::repeat_n(group.len(), group.len()));
+    }
+    // (A line break ends each line.)
+    let size = |line: &str| line.len() + 1;
+    for rows in same.into_values() {
+        let (first, later) = (rows[0], &rows[1..]);
+        let block = file_block(&all[first]).join();
+        let places: Vec<String> = later.iter().map(|i| holder(&all[*i])).collect();
+        let (mut goes, mut comes) = (0, size(&same_in(&places)));
+        for &i in later {
+            goes += size(&block);
+            if under[i] == 1 {
+                let header = header("search_code", &[&all[i]], 0);
+                goes += size(&one_line(&header));
+            } else {
+                // (One more: a count that falls to none is a plural.)
+                comes += size(&more_above(under[i]));
+            }
+        }
+        if comes < goes {
+            out[first] = Fold::Here(places);
+            for &i in later {
+                out[i] = Fold::Above;
+            }
+        }
+    }
+    out
+}
+
+/// What stands under one header: rows of one repository and ref, each with
+/// the other places of its file.
+struct Group<'a> {
+    here: Vec<&'a Value>,
+    places: Vec<&'a [String]>,
+    /// How many more of its rows stand above.
+    above: usize,
+}
+
+/// The groups of `all`: each run of rows of one repository and ref of which
+/// any stands in its own place. Two of one repository and ref that follow
+/// each other then, since all that parted them stands above, are one.
+fn groups<'a>(all: &'a [Value], folded: &'a [Fold]) -> Vec<Group<'a>> {
+    let mut out: Vec<Group<'_>> = Vec::new();
+    let mut from = 0;
+    for run in all.chunk_by(one_place) {
+        let folds = &folded[from..from + run.len()];
+        from += run.len();
+        let (here, places): (Vec<&Value>, Vec<&[String]>) = run
+            .iter()
+            .zip(folds)
+            .filter_map(|(row, f)| match f {
+                Fold::Here(places) => Some((row, places.as_slice())),
+                Fold::Above => None,
+            })
+            .unzip();
+        if here.is_empty() {
+            continue;
+        }
+        let above = run.len() - here.len();
+        match out.last_mut() {
+            Some(last) if one_place(last.here[0], here[0]) => {
+                last.here.extend(here);
+                last.places.extend(places);
+                last.above += above;
+            }
+            _ => out.push(Group {
+                here,
+                places,
+                above,
+            }),
+        }
+    }
+    out
+}
+
+/// The header of `here`, rows of one repository and ref, of which `above`
+/// more stand above.
+fn header(tool: &str, here: &[&Value], above: usize) -> String {
+    let files = count(here.len() as u64, "file");
+    // The matching lines printed below, by name where others are too.
+    let lines: usize = here.iter().map(|r| rows(&r["lines"]).len()).sum();
+    let context = here.iter().any(|r| !rows(&r["context"]).is_empty());
+    let unit = if context { "matching line" } else { "line" };
+    let what = if tool == "glob" {
+        String::new()
+    } else if here[0].get("lines").is_some() {
+        format!(", {}", count(lines as u64, unit))
+    } else {
+        "; (n) = matching lines".to_owned()
+    };
+    format!(
+        "{AT_REPO}{}@{} ({files}{what}{})",
+        s(here[0], "repo"),
+        short_ref(s(here[0], "ref")),
+        more_above(above)
+    )
+}
+
 /// The rows of `env`, an answer of `tool`; `None` for a tool whose rows are
-/// its concise ones.
-pub(crate) fn rows_of(tool: &str, env: &Value) -> Option<Lines> {
+/// its concise ones. `fold`: files that read the same are written once
+/// ([`folds`]).
+pub(crate) fn rows_of(tool: &str, env: &Value, fold: bool) -> Option<Lines> {
     if !grouped(tool) {
         return None;
     }
     let all = rows(&env["results"]);
     let mut out = Lines::default();
-    let place = |r: &Value| (s(r, "repo").to_owned(), s(r, "ref").to_owned());
-    for group in all.chunk_by(|a, b| place(a) == place(b)) {
-        let (repo, rf) = (s(&group[0], "repo"), short_ref(s(&group[0], "ref")));
+    let folded = match fold && tool == "search_code" {
+        true => folds(all),
+        false => vec![Fold::Here(Vec::new()); all.len()],
+    };
+    for Group {
+        here,
+        places,
+        above,
+    } in groups(all, &folded)
+    {
         // A row of `repo_counts` is a whole ref: a line of its own.
-        if group[0].get("file_count").is_some() {
-            for row in group {
+        if here[0].get("file_count").is_some() {
+            for row in here {
                 out.push(format!(
-                    "{AT_REPO}{repo}@{rf} {} in {}{}",
+                    "{AT_REPO}{}@{} {} in {}{}",
+                    s(row, "repo"),
+                    short_ref(s(row, "ref")),
                     count(n(row, "match_count"), "line"),
                     count(n(row, "file_count"), "file"),
                     if row["exact"] == json!(false) {
@@ -248,25 +493,16 @@ pub(crate) fn rows_of(tool: &str, env: &Value) -> Option<Lines> {
             }
             continue;
         }
-        let files = count(group.len() as u64, "file");
-        // The matching lines printed below, by name where others are too.
-        let lines: usize = group.iter().map(|r| rows(&r["lines"]).len()).sum();
-        let context = group.iter().any(|r| !rows(&r["context"]).is_empty());
-        let unit = if context { "matching line" } else { "line" };
-        let what = if tool == "glob" {
-            String::new()
-        } else if group[0].get("lines").is_some() {
-            format!(", {}", count(lines as u64, unit))
-        } else {
-            "; (n) = matching lines".to_owned()
-        };
-        out.push(format!("{AT_REPO}{repo}@{rf} ({files}{what})"));
-        for row in group {
+        out.push(header(tool, &here, above));
+        for (row, places) in here.into_iter().zip(places) {
             let path = s(row, "path");
             if tool == "glob" {
                 out.push(format!("{AT_FILE}{path}{}", glob_marks(row)));
             } else if row.get("lines").is_some() {
                 out.push(format!("{AT_FILE}{path}"));
+                if !places.is_empty() {
+                    out.push(same_in(places));
+                }
                 matching_lines(row, &mut out);
             } else {
                 out.push(format!(
@@ -282,6 +518,8 @@ pub(crate) fn rows_of(tool: &str, env: &Value) -> Option<Lines> {
 
 /// The lines of a `matches` row, and what is left out of them.
 fn matching_lines(row: &Value, out: &mut Lines) {
+    #[cfg(test)]
+    tests::RENDERED.with(|n| n.set(n.get() + 1));
     let gaps = !rows(&row["context"]).is_empty();
     let mut prev: Option<u64> = None;
     for (no, hit, text) in merged_lines(row) {
@@ -544,6 +782,28 @@ fn not_searched(env: &Value) -> Vec<String> {
     out
 }
 
+/// The repositories in scope that their code host disabled, which leave the
+/// verdict as it is ([`NOTHING_TO_SEARCH`]): why there are no rows of them,
+/// in the words of their entries.
+fn disabled_repos(env: &Value) -> Option<String> {
+    let all = rows(&env["skipped"]);
+    let many = all.iter().filter(|e| kind(e) == DISABLED).count() as u64;
+    // The entries an overflow stands for may be of more of them.
+    let least = match all.iter().any(|e| s(e, "reason") == "overflow") {
+        true => "at least ",
+        false => "",
+    };
+    let why = match many {
+        0 => return None,
+        1 => "its code host reports it disabled",
+        _ => "their code hosts report them disabled",
+    };
+    Some(format!(
+        "{least}{} unavailable ({why})",
+        count(many, "repo")
+    ))
+}
+
 /// Is `e` the entry of a lone row that is larger than an answer may be, and
 /// so has lost lines to the size cap?
 fn row_over_the_cap(e: &Value) -> bool {
@@ -608,12 +868,13 @@ fn ways_on(args: &Value, env: &Value) -> Vec<String> {
     out
 }
 
-/// The status line of `env`, `tool`'s answer to `args`: the verdict, for
-/// the tools with grouped rows what the answer is over and what it leaves
-/// out, and last the hint of the cut. `text_cut`: the text does not hold the
-/// whole answer.
+/// The status line of `env`, `tool`'s answer to `args`: the verdict, the
+/// repositories their code host disabled ([`disabled_repos`]), for the tools
+/// with grouped rows what the answer is over and what it leaves out, and last
+/// the hint of the cut. `text_cut`: the text does not hold the whole answer.
 pub(crate) fn status(tool: &str, args: &Value, env: &Value, text_cut: bool) -> String {
     let mut out = vec![verdict(tool, args, env, text_cut)];
+    out.extend(disabled_repos(env));
     if grouped(tool) {
         let all = rows(&env["results"]);
         let counts = tool == "search_code"
@@ -680,11 +941,35 @@ pub(crate) fn skipped(env: &Value) -> Vec<String> {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// How often [`matching_lines`] was called on this thread.
+        pub(super) static RENDERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The lines of a row that shares its path with no other, or not its
+    /// lines, are written once. (Cutting a lone row writes it at each step.)
+    #[test]
+    fn a_row_that_stands_for_itself_is_written_once() {
+        let row = |repo: &str, path: &str, line: &str| {
+            json!({"repo": repo, "ref": "refs/heads/main", "path": path,
+                   "lines": [[1, line], [2, line]]})
+        };
+        let times = |rows: Vec<Value>| {
+            let env = json!({"results": rows});
+            RENDERED.set(0);
+            rows_of("search_code", &env, true).unwrap();
+            RENDERED.get()
+        };
+        assert_eq!(times(vec![row("h/a", "p", "x")]), 1);
+        let apart = [("h/a", "p", "x"), ("h/a", "q", "x"), ("h/b", "p", "y")];
+        assert_eq!(times(apart.map(|(r, p, l)| row(r, p, l)).to_vec()), 3);
+    }
+
     /// Every line of the module starts with one of its own starts, or is
     /// one of the facts.
     #[test]
     fn every_line_start_is_in_the_modules_list() {
-        assert_eq!(ALL.len(), 6);
+        assert_eq!(ALL.len(), 7);
         let code = include_str!("lean_text.rs");
         let code = code.split("#[cfg(test)]\nmod tests").next().unwrap();
         // What goes into the text goes in behind a constant.
@@ -860,21 +1145,11 @@ mod tests {
         }
         use crate::alt::ShortfallKind as Alt;
         use lanternfish_core::SkipReason as File;
-        let alt = [
-            Alt::Budget,
-            Alt::RefNotIndexed,
-            Alt::NotIndexed,
-            Alt::BackendError,
-        ];
-        let files = [
-            File::Submodule,
-            File::Symlink,
-            File::UnsupportedMode,
-            File::NonUtf8Path,
-            File::TooLarge,
-            File::Binary,
-            File::LfsPointer,
-            File::Excluded,
+        // (A new variant does not compile until it is named here.)
+        let alt = every_variant![Alt: Budget, RefNotIndexed, NotIndexed, BackendError];
+        let files = every_variant![
+            File: Submodule, Symlink, UnsupportedMode, NonUtf8Path, TooLarge, Binary, LfsPointer,
+            Excluded
         ];
         found.extend(alt.map(|k| k.reason().to_owned()));
         found.extend(files.map(|r| crate::trees::reason_name(r).to_owned()));
@@ -912,6 +1187,10 @@ mod tests {
             entry(&crate::meta::Skipped::new(reason, at, "refs", hint.into()))
         };
         let gone = |why| entry(&crate::core::unavailable_skip("h/a", why));
+        let hosts = every_variant![Unavailable: Disabled, NoCloneUrl].map(|why| match why {
+            Unavailable::Disabled => (gone(why), DISABLED, false),
+            Unavailable::NoCloneUrl => (gone(why), "repo_unavailable", true),
+        });
         for (e, is, short) in [
             (
                 of("no_visible_default", crate::core::NO_REFS_HINT),
@@ -923,9 +1202,10 @@ mod tests {
                 "no_visible_default",
                 true,
             ),
-            (gone(Unavailable::Disabled), DISABLED, false),
-            (gone(Unavailable::NoCloneUrl), "repo_unavailable", true),
-        ] {
+        ]
+        .into_iter()
+        .chain(hosts)
+        {
             assert_eq!((kind(&e), is_shortfall(&e)), (is, short), "{e}");
         }
         for r in crate::meta::PATH_ONLY_REASONS {

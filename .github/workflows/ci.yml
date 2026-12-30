@@ -1,4 +1,4 @@
-# Two jobs that test, chosen by schedule or input and independent of each
+# Three jobs that test, chosen by schedule or input and independent of each
 # other:
 #   gate   the merge gate on GitHub's amd64 Linux runners (2026-12-11). It
 #          runs the same scripts/gate.sh as the local gate, so a pass here is
@@ -7,10 +7,13 @@
 #   macos  the tests whose behaviour depends on macOS (scripts/macos-tests.sh)
 #          on Apple silicon, each part on a runner of its own. Input `macos`,
 #          off by default.
+#   agent-plugin  the Claude Code plugin, with the real `claude` program,
+#          signed out (scripts/check-agent-plugin.sh). Input `agent_plugin`,
+#          off by default.
 #
 # One full gate takes about 83 minutes, so nothing here runs on push or
 # pull_request. Triggers: two schedules, and manual runs.
-#   Sunday 06:17 UTC   the gate.
+#   Sunday 06:17 UTC   the gate and agent-plugin.
 #   every day, 03:13, 05:13, 09:13 and 21:13 UTC
 #                      the macOS tests, on main. GitHub often has no Mac
 #                      free, and then cancels a job that has not run a step,
@@ -42,7 +45,9 @@
 #   gh workflow run ci.yml --ref <branch>                            the gate
 #   gh workflow run ci.yml --ref <branch> -f macos=true              both
 #   gh workflow run ci.yml --ref <branch> -f full=false -f macos=true  macOS
-# With both inputs off nothing runs, and GitHub shows the jobs as skipped.
+#   gh workflow run ci.yml --ref <branch> -f full=false -f agent_plugin=true
+#                                                                    the plugin
+# With every input off nothing runs, and GitHub shows the jobs as skipped.
 #
 # Actions are pinned by commit SHA; the version is in the comment.
 name: gate (amd64)
@@ -61,6 +66,10 @@ on:
         description: Run the tests that depend on macOS
         type: boolean
         default: false
+      agent_plugin:
+        description: Check the Claude Code plugin with the real claude
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -70,7 +79,7 @@ concurrency:
   # gate and a run of the macOS tests do not stop each other. A scheduled run
   # is not stopped: the next one of its schedule waits, and then sees what it
   # found.
-  group: gate-${{ github.ref }}-full-${{ inputs.full }}-macos-${{ inputs.macos }}-${{ github.event.schedule }}
+  group: gate-${{ github.ref }}-full-${{ inputs.full }}-macos-${{ inputs.macos }}-plugin-${{ inputs.agent_plugin }}-${{ github.event.schedule }}
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 jobs:
@@ -134,6 +143,53 @@ jobs:
           path: /home/runner/lf-gate/logs/
           retention-days: 3
           if-no-files-found: warn
+
+  # The Claude Code plugin with the real `claude`: its validator, an install and
+  # a connection. No sign-in, no secret, no model.
+  agent-plugin:
+    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '17 6 * * 0') || inputs.agent_plugin }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: the client that the plugin starts
+        run: cargo build --locked -p lanternfish-client --bin lfrg
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.24.0 # comes with the npm that the next step wants
+          package-manager-cache: false
+      - name: Claude Code, the version and digests of scripts/agent-plugin/package-lock.json
+        # npm ci installs what the lock file names and fails when a package has
+        # another digest, but not for one that is only optional: package.json
+        # therefore names the package with the program itself. Outside the checkout, which the check reads.
+        # No package's install script runs (--ignore-scripts): whether npm runs
+        # them by itself depends on its version. The one that is needed is run by
+        # name: install.cjs of claude-code puts the program where a placeholder
+        # is. It succeeds without the program too, so the version is asked.
+        run: |
+          [ "$(npm --version)" = 11.21.3 ] || { echo "::error::npm is $(npm --version), not the 11.21.3 of the pinned Node"; exit 1; }
+          mkdir "$RUNNER_TEMP/claude"
+          cp scripts/agent-plugin/package.json scripts/agent-plugin/package-lock.json "$RUNNER_TEMP/claude/"
+          npm ci --prefix "$RUNNER_TEMP/claude" --ignore-scripts --no-audit --no-fund
+          node "$RUNNER_TEMP/claude/node_modules/@anthropic-ai/claude-code/install.cjs"
+          want="$(node -p 'require("./scripts/agent-plugin/package.json").dependencies["@anthropic-ai/claude-code"]')"
+          got="$(DISABLE_UPDATES=1 "$RUNNER_TEMP/claude/node_modules/.bin/claude" --version)" || got="nothing"
+          [ "${got%% *}" = "$want" ] || { echo "::error::claude is missing after the install, or is not $want: it says $got"; exit 1; }
+      - name: the plugin
+        run: |
+          rc=0
+          PATH="$RUNNER_TEMP/claude/node_modules/.bin:$PATH" scripts/check-agent-plugin.sh --lfrg target/debug/lfrg || rc=$?
+          if [ "$rc" = 77 ]; then echo "::error::claude was not installed, so nothing was checked"; exit 1; fi
+          if [ "$rc" = 78 ]; then echo "::error::this runner has a managed configuration of Claude Code, so the connection was not checked"; exit 1; fi
+          exit "$rc"
 
   # Whether a daily run needs the Macs; scripts/macos-results.sh has the rules.
   macos-needed:

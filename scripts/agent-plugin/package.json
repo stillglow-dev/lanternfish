@@ -1,0 +1,9 @@
+{
+  "name": "lanternfish-agent-plugin-check",
+  "description": "Pins the Claude Code that scripts/check-agent-plugin.sh runs with in CI. Nothing of it is shipped.",
+  "private": true,
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.358",
+    "@anthropic-ai/claude-code-linux-x64": "2.1.358"
+  }
+}

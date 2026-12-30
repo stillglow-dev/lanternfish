@@ -60,6 +60,18 @@
 //! - [`web`]: the opt-in browser UI (design web-ui), server-rendered
 //!   pages over the same tool calls.
 
+/// The variants of the enum `$of`, all of them, as an array in the order
+/// given. One that is left out does not compile: the `match` has no arm for
+/// it. (Nor does one that is given twice pass clippy: its arm is unreachable.)
+macro_rules! every_variant {
+    ($of:ty: $($variant:ident),+ $(,)?) => {{
+        const _: fn($of) = |v| match v {
+            $(<$of>::$variant => (),)+
+        };
+        [$(<$of>::$variant),+]
+    }};
+}
+
 pub mod admission;
 pub mod alt;
 pub mod canon;

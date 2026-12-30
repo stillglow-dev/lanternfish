@@ -47,10 +47,6 @@ use lanternfish_scm::secfile::Ids;
 
 use crate::config::Config;
 
-/// The oldest git the daemon runs (`deploy.md` §4.3; R88): 2.46, for
-/// `git refs migrate` and Bloom filters v2 on top of 2.45's reftable.
-/// One floor on every platform, so every install runs the tested paths.
-pub const MIN_GIT: (u32, u32) = (2, 46);
 /// How long `git --version` may take **[T]**.
 const GIT_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -608,7 +604,7 @@ fn git_output(git: &Path, arg: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-pub use lanternfish_core::git::parse_git_version;
+pub use lanternfish_core::git::{MIN_GIT, parse_git_version};
 
 /// The directory git runs its helpers from (`git --exec-path`). The
 /// hardened environment clears `GIT_EXEC_PATH`, so this is the build's.
