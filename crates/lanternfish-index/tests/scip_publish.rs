@@ -3,21 +3,32 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::io;
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
-use common::{ref_at, repo_entry, tree_commit};
-use lanternfish_core::{Manifest, SkipRules};
+use common::{ref_at, repo_entry, tree_commit, wait_for_writer_lock};
+use lanternfish_core::{IndexStats, Manifest, SkipRules};
 use lanternfish_index::SpikeEngine;
 use lanternfish_index::limits::BuildOpts;
+use lanternfish_index::nav::{self, NavBuild};
 use lanternfish_index::scip::prepared::{bytes_written_for_test, file_name};
-use lanternfish_index::scip::publish::{Published, Publisher, Staged};
-use lanternfish_index::scip::table::{self, Opened, Produced, Segment, TABLE_FILE, Table};
+use lanternfish_index::scip::publish::{
+    Published, Publisher, Request, STAGING_DIR, StageError, Staged,
+};
+use lanternfish_index::scip::table::{
+    self, LogKind, LogRecord, Opened, Produced, Segment, TABLE_FILE, Table,
+};
 use lanternfish_index::scip::{Label, Outcome, Prepared, View};
-use lanternfish_index::snapshot::read_record;
-use lanternfish_index::update::update_with_scip;
+use lanternfish_index::snapshot::{CURRENT_FILE, SEGMENTS_DIR, read_record};
+use lanternfish_index::update::{
+    TEST_COUNT_FAULTS_ENV, TEST_CRASH_AT_ENV, compact_with_scip, update_with_scip,
+};
 
 #[path = "common/scip_index.rs"]
 mod scip_index;
@@ -30,8 +41,11 @@ const REPO: &str = "synth/scip";
 /// A repository with three commits, each on a branch of its own, and an index
 /// directory.
 struct Fx {
-    t: tempfile::TempDir,
+    /// None in the child of a kill test, which does not own it.
+    _t: Option<tempfile::TempDir>,
+    root: PathBuf,
     dir: PathBuf,
+    nav: Option<NavBuild>,
     /// (commit, root tree)
     commits: Vec<(String, String)>,
 }
@@ -48,10 +62,16 @@ impl Fx {
             ];
             tree_commit(&mirror, &format!("refs/heads/{name}"), &files)
         });
+        Fx::at(t.path().to_path_buf(), commits.to_vec(), Some(t))
+    }
+
+    fn at(root: PathBuf, commits: Vec<(String, String)>, t: Option<tempfile::TempDir>) -> Fx {
         Fx {
-            dir: t.path().join("ix"),
-            t,
-            commits: commits.to_vec(),
+            _t: t,
+            dir: root.join("ix"),
+            root,
+            nav: None,
+            commits,
         }
     }
 
@@ -63,7 +83,7 @@ impl Fx {
         let mut m = Manifest {
             format_version: 1,
             tier: "scip".into(),
-            repos: vec![repo_entry(REPO, &self.t.path().join("g.git"), refs)],
+            repos: vec![repo_entry(REPO, &self.root.join("g.git"), refs)],
         };
         m.sort();
         m
@@ -78,23 +98,73 @@ impl Fx {
         publisher.stage(&self.prepared(n), produced).unwrap()
     }
 
+    fn staged(&self, publisher: &Publisher, of: &[usize]) -> Vec<Staged> {
+        of.iter().map(|n| self.stage(publisher, *n)).collect()
+    }
+
+    fn engine(&self) -> SpikeEngine {
+        match &self.nav {
+            Some(nav) => SpikeEngine::legacy_d2().with_nav(nav.clone()),
+            None => SpikeEngine::legacy_d2(),
+        }
+    }
+
+    fn index_with(&self, n: usize, scip: Option<Request>) -> (IndexStats, Published) {
+        let made = self
+            .engine()
+            .index_with_scip(&self.manifest(n), &self.dir, scip);
+        made.unwrap()
+    }
+
+    fn update_with(&self, n: usize, scip: Option<Request>) -> (IndexStats, Published) {
+        let (m, opts) = (self.manifest(n), BuildOpts::default());
+        let rules = &SkipRules::LEGACY_D2;
+        let made = update_with_scip(&self.dir, &m, rules, &opts, self.nav.as_ref(), scip);
+        made.unwrap().unwrap()
+    }
+
+    fn compact_with(&self, n: usize, scip: Option<Request>) -> (IndexStats, Published) {
+        let (m, opts) = (self.manifest(n), BuildOpts::default());
+        let rules = &SkipRules::LEGACY_D2;
+        compact_with_scip(&self.dir, &m, rules, &opts, self.nav.as_ref(), scip).unwrap()
+    }
+
     fn index(&self, n: usize, publisher: &Publisher, staged: &[Staged]) -> Published {
-        let mut e = SpikeEngine::legacy_d2();
-        let scip = Some(publisher.request(staged));
-        let made = e.index_with_scip(&self.manifest(n), &self.dir, scip);
-        made.unwrap().1
+        self.index_with(n, Some(publisher.request(staged))).1
     }
 
     fn update(&self, n: usize, publisher: &Publisher, staged: &[Staged]) -> Published {
-        let made = update_with_scip(
-            &self.dir,
-            &self.manifest(n),
-            &SkipRules::LEGACY_D2,
-            &BuildOpts::default(),
-            None,
-            Some(publisher.request(staged)),
-        );
-        made.unwrap().unwrap().1
+        self.update_with(n, Some(publisher.request(staged))).1
+    }
+
+    fn compact(&self, n: usize, publisher: &Publisher, staged: &[Staged]) -> Published {
+        self.compact_with(n, Some(publisher.request(staged))).1
+    }
+
+    /// The names in the staging directory; none when it is not there.
+    fn staging(&self) -> Option<Vec<String>> {
+        let entries = fs::read_dir(self.dir.join(STAGING_DIR)).ok()?;
+        let names = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+        Some(sorted(names.collect()))
+    }
+
+    /// Which of the three commits have their label.
+    fn labels(&self) -> [bool; 3] {
+        [0, 1, 2].map(|n| match self.label(n) {
+            Label::None => false,
+            label => {
+                assert_eq!(label, known());
+                true
+            }
+        })
+    }
+
+    /// Why the table that serves is off.
+    fn off(&self) -> LogKind {
+        match Table::open(&self.serving().0) {
+            Opened::Off(why) => why.for_log().kind,
+            Opened::On(_) => panic!("it is on"),
+        }
     }
 
     /// The segment whose table serves, and its directory.
@@ -105,7 +175,8 @@ impl Fx {
     }
 
     fn base(&self) -> PathBuf {
-        self.dir.join(read_record(&self.dir).unwrap().unwrap().base.dir)
+        self.dir
+            .join(read_record(&self.dir).unwrap().unwrap().base.dir)
     }
 
     /// What is said of `Open` in `use.go` of commit `n`.
@@ -153,6 +224,21 @@ fn start(dir: &Path) -> Publisher {
     let (publisher, event) = Publisher::start(dir);
     assert!(event.is_none());
     publisher
+}
+
+/// That all of it was published.
+#[track_caller]
+fn whole(published: Published) {
+    let (events, repair) = told(published);
+    let events: Vec<_> = events.iter().map(LogRecord::text).collect();
+    assert_eq!((events, repair), (vec![], None));
+}
+
+/// What the operator is told, and which commits are to be staged again if a
+/// repair is wanted.
+fn told(published: Published) -> (Vec<LogRecord>, Option<Vec<usize>>) {
+    let events = published.events.into_iter().map(|e| e.for_log()).collect();
+    (events, published.repair.map(|r| r.stage_again().to_vec()))
 }
 
 fn name(staged: &Staged) -> String {
@@ -205,7 +291,7 @@ fn an_update_does_not_copy_stored_scip_bytes() {
     let fx = Fx::new();
     let publisher = start(&fx.dir);
     let first = fx.stage(&publisher, 0);
-    fx.index(1, &publisher, std::slice::from_ref(&first));
+    whole(fx.index(1, &publisher, std::slice::from_ref(&first)));
     let base = fx.base();
     let before = files(&base);
     assert_eq!(before.keys().collect::<Vec<_>>(), [&name(&first)]);
@@ -214,7 +300,7 @@ fn an_update_does_not_copy_stored_scip_bytes() {
 
     let written = bytes_written_for_test();
     let second = fx.stage(&publisher, 1);
-    fx.update(2, &publisher, &[first.clone(), second.clone()]);
+    whole(fx.update(2, &publisher, &[first.clone(), second.clone()]));
     let (_, overlay) = fx.serving();
     assert_ne!(overlay, base);
     let want = sorted(vec![
@@ -232,4 +318,614 @@ fn an_update_does_not_copy_stored_scip_bytes() {
     for n in [0, 1] {
         assert_eq!(fx.label(n), known(), "{n}");
     }
+}
+
+/// The staged file goes once it is linked, and the third generation links it
+/// from the second, which it replaces.
+#[test]
+fn a_file_of_the_replaced_overlay_is_linked_again() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    whole(fx.index(1, &publisher, &[]));
+    let staged = fx.staged(&publisher, &[0, 1]);
+    whole(fx.update(2, &publisher, &staged));
+    assert_eq!(fx.staging(), None);
+    let (_, second) = fx.serving();
+    let before = files(&second);
+    assert_eq!(before.len(), 2);
+
+    let written = bytes_written_for_test();
+    whole(fx.update(3, &publisher, &staged));
+    assert!(!second.exists());
+    assert_eq!(files(&fx.serving().1), before);
+    assert_eq!(bytes_written_for_test(), written);
+    assert_eq!(fx.labels(), [true, true, false]);
+}
+
+thread_local! {
+    static LINKS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn is_probe(to: &Path) -> bool {
+    let name = to.file_name().unwrap().to_str().unwrap();
+    name.starts_with(".lanternfish-tmp-")
+}
+
+/// A file system without hard links.
+fn no_links(_: &Path, _: &Path) -> io::Result<()> {
+    LINKS.set(LINKS.get() + 1);
+    Err(io::Error::from_raw_os_error(libc::EPERM))
+}
+
+/// Links work at the start only.
+fn no_links_later(from: &Path, to: &Path) -> io::Result<()> {
+    match is_probe(to) {
+        true => fs::hard_link(from, to),
+        false => no_links(from, to),
+    }
+}
+
+/// A "link" that takes the room of the file again.
+fn links_are_copies(from: &Path, to: &Path) -> io::Result<()> {
+    fs::copy(from, to).map(|_| ())
+}
+
+/// Links work, and then the table cannot be put under its name.
+fn no_table(from: &Path, to: &Path) -> io::Result<()> {
+    fs::hard_link(from, to)?;
+    if !is_probe(to) {
+        fs::create_dir_all(to.with_file_name(TABLE_FILE))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_system_without_links_turns_scip_off_once() {
+    let fx = Fx::new();
+    let good = start(&fx.dir);
+    let first = fx.staged(&good, &[0]);
+    whole(fx.index(1, &good, &first));
+    assert_eq!(fx.labels(), [true, false, false]);
+
+    let (publisher, event) = Publisher::start_linking_with_for_test(&fx.dir, no_links);
+    let event = event.expect("the operator is told").for_log();
+    assert_eq!(event.kind, LogKind::ScipNotWritten);
+    assert_eq!(event.kind.as_str(), "scip_not_written");
+    assert_eq!(LINKS.get(), 1);
+    // The scratch files are gone.
+    assert_eq!(fx.staging(), None);
+
+    // From here on nothing is tried or said, and what the base has is off too.
+    let refused = publisher.stage(&fx.prepared(1), Produced::default());
+    assert!(matches!(refused, Err(StageError::Off)));
+    whole(fx.update(1, &publisher, &first));
+    assert_eq!(fx.labels(), [false; 3]);
+    whole(fx.update(2, &publisher, &first));
+    assert_eq!(fx.labels(), [false; 3]);
+    whole(fx.compact(2, &publisher, &first));
+    assert_eq!(fx.labels(), [false; 3]);
+    assert_eq!(fx.off(), LogKind::NoTable);
+    assert_eq!(LINKS.get(), 1);
+    assert_eq!(fx.staging(), None);
+
+    let (_, event) = Publisher::start_linking_with_for_test(&fx.dir, links_are_copies);
+    assert_eq!(event.unwrap().for_log().kind, LogKind::ScipNotWritten);
+}
+
+#[test]
+fn an_overlay_without_its_scip_file_serves_no_base_entry() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let staged = fx.staged(&publisher, &[0]);
+    whole(fx.index(1, &publisher, &staged));
+    let base = fx.base();
+    let before = files(&base);
+    let second = fx.staged(&publisher, &[1]);
+    // The first commit is still served, and has no row.
+    whole(fx.update(2, &publisher, &second));
+    assert_eq!(fx.labels(), [false, true, false]);
+    // Nor when the overlay has no table at all.
+    whole(fx.update(2, &publisher, &[]));
+    assert_eq!(fx.off(), LogKind::NoTable);
+    assert_eq!(fx.labels(), [false; 3]);
+    // The base has its file and its table all the while.
+    assert_eq!(files(&base), before);
+    assert_eq!(rows(&base), [[(name(&staged[0]), false)]]);
+}
+
+/// Also when nothing but that changed since the base, which then has a table
+/// that must not serve; and when nobody asks for precise data any more.
+#[test]
+fn a_withdrawn_index_is_gone_at_the_next_publish() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let staged = fx.staged(&publisher, &[0, 1]);
+    whole(fx.index(2, &publisher, &staged));
+    assert_eq!(fx.labels(), [true, true, false]);
+    let base = fx.base();
+
+    whole(fx.update(2, &publisher, &staged[1..]));
+    assert_eq!(fx.labels(), [false, true, false]);
+    assert_eq!(rows(&fx.serving().1), [[(name(&staged[1]), true)]]);
+    whole(fx.update(3, &publisher, &staged[..1]));
+    assert_eq!(fx.labels(), [true, false, false]);
+    whole(fx.update(2, &publisher, &[]));
+    assert_eq!(fx.labels(), [false; 3]);
+    // The base alone serves again once it says what was asked for.
+    whole(fx.update(2, &publisher, &staged));
+    assert_eq!(fx.serving().1, base);
+    assert_eq!(fx.labels(), [true, true, false]);
+    whole(fx.update_with(2, None).1);
+    assert_eq!(fx.labels(), [false; 3]);
+
+    whole(fx.compact(2, &publisher, &staged[1..]));
+    assert_eq!(fx.labels(), [false, true, false]);
+    assert_eq!(rows(&fx.base()), [[(name(&staged[1]), false)]]);
+}
+
+/// Every path in `dir`, and a hash of each file's bytes. Not of locks, which
+/// name a process, nor of the manifest's copy, which names the mirror.
+fn content(dir: &Path) -> Vec<(String, String)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+        for e in fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+            if path.is_dir() {
+                walk(root, &path, out);
+                out.push((name.into(), "a directory".into()));
+                continue;
+            }
+            let mut bytes = fs::read(&path).unwrap();
+            if name == CURRENT_FILE {
+                let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                v.as_object_mut().unwrap().remove("manifest").unwrap();
+                bytes = v.to_string().into_bytes();
+            }
+            if name.starts_with("manifests/") || name.ends_with(".lock") {
+                bytes.clear();
+            }
+            let hash = blake3::hash(&bytes).to_hex()[..16].to_string();
+            out.push((name.into(), hash));
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    sorted(out)
+}
+
+/// The hashes are of what the commit before this module wrote for the same
+/// steps: every file, `nav.lfnav` with them.
+#[test]
+fn publishing_without_scip_writes_what_it_wrote_before() {
+    const BEFORE: [&str; 4] = [
+        "9cc76cafa2de8a8ac0e6f4111c12f79834c8f0b717f6208b41cba179cf0757e3",
+        "d3ae34c005e1d76c75ef908e5a37148bf019cb3fec46de119e8d41abeb9d20bd",
+        "d5183a5de90c0e17c4bc62d1a4c69a04909eb4af97afa2d942a9c301386b47cc",
+        "6ecc2710549206eb1cc8a0a980d005e9217b47e6db10f6311b9506b67fa5b148",
+    ];
+    for asks in [false, true] {
+        let mut fx = Fx::new();
+        fx.nav = Some(NavBuild::in_process());
+        let publisher = asks.then(|| start(&fx.dir));
+        let scip = || publisher.as_ref().map(|p| p.request(&[]));
+        let seen = |(_, published): (IndexStats, Published), step: usize| {
+            whole(published);
+            let now = content(&fx.dir);
+            let hash = blake3::hash(format!("{now:?}").as_bytes()).to_hex();
+            assert_eq!(hash.as_str(), BEFORE[step], "{asks} {step}: {now:#?}");
+        };
+        seen(fx.index_with(1, scip()), 0);
+        seen(fx.update_with(2, scip()), 1);
+        seen(fx.update_with(1, scip()), 2);
+        seen(fx.compact_with(1, scip()), 3);
+    }
+}
+
+/// A build's statistics are no place for what is for operators only.
+#[test]
+fn the_statistics_of_a_publish_do_not_depend_on_scip() {
+    let runs = [false, true].map(|with| {
+        let fx = Fx::new();
+        let publisher = start(&fx.dir);
+        let ask = |step: &dyn Fn(Option<Request>) -> (IndexStats, Published), of: &[usize]| {
+            let staged = fx.staged(&publisher, of);
+            step(with.then(|| publisher.request(&staged)))
+        };
+        let made = [
+            ask(&|scip| fx.index_with(1, scip), &[0]),
+            ask(&|scip| fx.update_with(2, scip), &[0, 1]),
+            ask(&|scip| fx.compact_with(2, scip), &[0]),
+        ];
+        made.map(|(stats, published)| {
+            whole(published);
+            (stats.index_bytes, stats.extra)
+        })
+    });
+    assert_eq!(runs[0], runs[1]);
+}
+
+#[test]
+fn updates_and_a_compaction_give_the_table_of_a_build_from_scratch() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let staged = fx.staged(&publisher, &[0]);
+    whole(fx.index(1, &publisher, &staged));
+    let mut staged = [staged, fx.staged(&publisher, &[1])].concat();
+    whole(fx.update(2, &publisher, &staged));
+    staged.extend(fx.staged(&publisher, &[2]));
+    whole(fx.update(3, &publisher, &staged));
+    let before = bytes_written_for_test();
+    // In another order, too.
+    staged.reverse();
+    whole(fx.compact(3, &publisher, &staged));
+    assert_eq!(bytes_written_for_test(), before);
+
+    let scratch = Fx::new();
+    assert_eq!(scratch.commits, fx.commits);
+    let publisher = start(&scratch.dir);
+    let staged = scratch.staged(&publisher, &[0, 1, 2]);
+    whole(scratch.index(3, &publisher, &staged));
+    let table = |fx: &Fx| fs::read(fx.base().join(TABLE_FILE)).unwrap();
+    assert_eq!(table(&fx), table(&scratch));
+    for fx in [&fx, &scratch] {
+        assert_eq!(fx.labels(), [true; 3]);
+        assert_eq!(files(&fx.base()).len(), 3);
+        assert_eq!(fx.staging(), None);
+    }
+    // And over a generation that is there: a base of its own.
+    let staged = scratch.staged(&publisher, &[0, 1, 2]);
+    whole(scratch.index(3, &publisher, &staged));
+    assert_ne!(scratch.base(), scratch.dir.join("."));
+    assert_eq!(table(&fx), table(&scratch));
+}
+
+/// The base's table would serve, and must not. A repair with links that work
+/// puts everything in place.
+#[test]
+fn a_link_that_fails_publishes_the_segment_with_precise_data_off() {
+    let fx = Fx::new();
+    let good = start(&fx.dir);
+    let (bad, event) = Publisher::start_linking_with_for_test(&fx.dir, no_links_later);
+    assert!(event.is_none());
+    let failed = |published: Published, again: &[usize]| {
+        let (events, repair) = told(published);
+        let kinds: Vec<_> = events.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [LogKind::ScipNotWritten]);
+        assert_eq!(repair.as_deref(), Some(again));
+        assert_eq!(fx.off(), LogKind::NoTable);
+        assert_eq!(fx.labels(), [false; 3]);
+    };
+    let mut staged = fx.staged(&good, &[0]);
+    failed(fx.index(1, &bad, &staged), &[]);
+    // The base's refs are those of the manifest, and it has no table.
+    whole(fx.update(1, &good, &staged));
+    assert_eq!(fx.labels(), [true, false, false]);
+    whole(fx.compact(1, &good, &staged));
+
+    staged.extend(fx.staged(&good, &[1]));
+    failed(fx.update(2, &bad, &staged), &[]);
+    assert_eq!(fx.staging(), Some(vec![name(&staged[1])]));
+    whole(fx.update(2, &good, &staged));
+    assert_eq!(fx.labels(), [true, true, false]);
+    assert_eq!(fx.staging(), None);
+
+    // The second file is in the overlay that goes and nowhere else.
+    staged.extend(fx.staged(&good, &[2]));
+    failed(fx.update(3, &bad, &staged), &[1]);
+    let (events, repair) = told(fx.update(3, &good, &staged));
+    assert_eq!(events[0].kind, LogKind::LeftOut);
+    assert_eq!(repair, Some(vec![1]));
+    assert_eq!(fx.labels(), [true, false, true]);
+    staged[1] = fx.stage(&good, 1);
+    whole(fx.update(3, &good, &staged));
+    assert_eq!(fx.labels(), [true; 3]);
+}
+
+#[test]
+fn a_table_that_cannot_be_written_leaves_precise_data_off() {
+    let fx = Fx::new();
+    let good = start(&fx.dir);
+    let (bad, event) = Publisher::start_linking_with_for_test(&fx.dir, no_table);
+    assert!(event.is_none());
+    let mut staged = fx.staged(&good, &[0]);
+    whole(fx.index(1, &good, &staged));
+    staged.extend(fx.staged(&good, &[1]));
+    let (events, repair) = told(fx.update(2, &bad, &staged));
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, LogKind::ScipNotWritten);
+    assert_eq!(repair, Some(vec![]));
+    assert_eq!(fx.labels(), [false; 3]);
+
+    // The link that was made is enough for the repair.
+    fs::remove_dir_all(fx.dir.join(STAGING_DIR)).unwrap();
+    whole(fx.update(2, &good, &staged));
+    assert_eq!(fx.labels(), [true, true, false]);
+}
+
+/// One that is not whole, one that is not there, a link in its place, another
+/// commit's under its name; staged, and in the base.
+#[test]
+fn a_bad_file_costs_its_own_commit_only() {
+    type Harm = fn(&Path);
+    let harms: [(&str, Harm); 4] = [
+        ("changed", |p| {
+            let mut b = fs::read(p).unwrap();
+            *b.last_mut().unwrap() ^= 1;
+            fs::write(p, b).unwrap();
+        }),
+        ("gone", |p| fs::remove_file(p).unwrap()),
+        ("a link", |p| {
+            let to = p.with_extension("aside");
+            fs::rename(p, &to).unwrap();
+            symlink(to, p).unwrap();
+        }),
+        ("another's", |p| {
+            let other = prepared(&"9".repeat(40))
+                .write_file(p.parent().unwrap())
+                .unwrap();
+            fs::rename(p.with_file_name(file_name(&other.name)), p).unwrap();
+        }),
+    ];
+    for (what, harm) in harms {
+        let fx = Fx::new();
+        let publisher = start(&fx.dir);
+        let mut staged = fx.staged(&publisher, &[0, 1]);
+        let bad = name(&staged[1]);
+        let left_out = |published: Published| {
+            let (events, repair) = told(published);
+            assert_eq!(events.len(), 1, "{what}");
+            assert_eq!(events[0].kind, LogKind::LeftOut, "{what}");
+            let text = events[0].text();
+            assert!(text.contains(&fx.commits[1].0), "{what}: {text}");
+            assert!(!text.contains(&fx.commits[0].0), "{what}: {text}");
+            assert_eq!(repair, Some(vec![1]), "{what}");
+            assert_eq!(fx.labels(), [true, false, false], "{what}");
+        };
+        harm(&fx.dir.join(STAGING_DIR).join(&bad));
+        left_out(fx.index(2, &publisher, &staged));
+        assert!(!files(&fx.base()).contains_key(&bad), "{what}");
+
+        staged[1] = fx.stage(&publisher, 1);
+        whole(fx.update(2, &publisher, &staged));
+        whole(fx.compact(2, &publisher, &staged));
+        assert_eq!(fx.labels(), [true, true, false], "{what}");
+        // Found though nothing else changed, and mended from a new file.
+        harm(&fx.base().join(&bad));
+        left_out(fx.update(2, &publisher, &staged));
+        staged[1] = fx.stage(&publisher, 1);
+        whole(fx.update(2, &publisher, &staged));
+        let want = sorted(vec![
+            vec![(name(&staged[0]), true)],
+            vec![(bad.clone(), false)],
+        ]);
+        assert_eq!(rows(&fx.serving().1), want, "{what}");
+        assert_eq!(fx.labels(), [true, true, false], "{what}");
+    }
+}
+
+/// A row that no table can have is told, and is no reason for a repair.
+#[test]
+fn a_commit_that_is_asked_for_twice_is_left_out_alone() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let staged = fx.staged(&publisher, &[0, 1, 1]);
+    let (events, repair) = told(fx.index(2, &publisher, &staged));
+    assert_eq!((events.len(), repair), (1, None));
+    assert_eq!(events[0].kind, LogKind::LeftOut);
+    assert_eq!(fx.labels(), [true, false, false]);
+    assert_eq!(files(&fx.base()).len(), 1);
+}
+
+#[test]
+fn a_staged_file_goes_when_it_is_published_or_not_asked_for() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let staged = fx.staged(&publisher, &[0, 1, 2]);
+    assert_eq!(fx.staging().unwrap().len(), 3);
+    // What a killed writer left goes at once.
+    let left = ".lanternfish-tmp-lfprep-0123456789abcdef";
+    let staging = fx.dir.join(STAGING_DIR);
+    fs::write(staging.join(left), b"left").unwrap();
+    whole(fx.index(3, &publisher, &staged[..1]));
+    assert_eq!(fx.staging(), None);
+
+    // Strip takes those that a live table has, and leaves what may be for the
+    // next publish.
+    let again = fx.staged(&publisher, &[0, 1]);
+    fs::write(staging.join(left), b"left").unwrap();
+    let report = nav::strip(&fx.dir).unwrap();
+    let want = [left, &name(&again[0])].map(|n| format!("{STAGING_DIR}/{n}"));
+    assert_eq!(sorted(report.removed), sorted(want.to_vec()));
+    assert_eq!(fx.staging(), Some(vec![name(&again[1])]));
+    assert_eq!(fx.labels(), [true, false, false]);
+}
+
+/// Entries of the staging directory that are not ours, and one that is a link
+/// to a directory of someone else's.
+#[test]
+fn cleanup_of_staged_files_takes_nothing_else() {
+    let hex = "ab".repeat(32);
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let staged = fx.staged(&publisher, &[0]);
+    let staging = fx.dir.join(STAGING_DIR);
+    let names = [
+        "notes".to_string(),
+        TABLE_FILE.to_string(),
+        format!("{hex}.lfprep.bak"),
+        format!("{}.lfprep", &hex[1..]),
+    ];
+    for name in &names {
+        fs::write(staging.join(name), b"theirs").unwrap();
+    }
+    let inside = staging.join(format!("{hex}.lfprep"));
+    fs::create_dir(&inside).unwrap();
+    symlink(
+        staging.join("notes"),
+        staging.join(format!("{}.lfprep", "cd".repeat(32))),
+    )
+    .unwrap();
+    let before = fx.staging().unwrap().len();
+    whole(fx.index(1, &publisher, &staged));
+    whole(fx.update(2, &publisher, &staged));
+    whole(fx.compact(2, &publisher, &staged));
+    nav::strip(&fx.dir).unwrap();
+    assert_eq!(fx.staging().unwrap().len(), before - 1);
+    for name in &names {
+        assert_eq!(fs::read(staging.join(name)).unwrap(), b"theirs", "{name}");
+    }
+
+    let theirs = fx.root.join("theirs");
+    fs::rename(&staging, &theirs).unwrap();
+    let file = theirs.join(".lanternfish-tmp-lfprep-0123456789abcdef");
+    fs::write(&file, b"theirs").unwrap();
+    symlink(&theirs, &staging).unwrap();
+    let refused = publisher.stage(&fx.prepared(1), Produced::default());
+    assert!(matches!(refused, Err(StageError::Write(_))));
+    whole(fx.update(3, &publisher, &staged));
+    nav::strip(&fx.dir).unwrap();
+    assert!(file.exists() && inside_of(&theirs, &hex).is_dir());
+    assert_eq!(fx.labels(), [true, false, false]);
+}
+
+fn inside_of(dir: &Path, hex: &str) -> PathBuf {
+    dir.join(format!("{hex}.lfprep"))
+}
+
+// -------------------------------------------------------------------- kill
+
+/// Set in the child of the test below: the directory of the fixture, the
+/// verb, and the commits.
+const CHILD: &str = "LANTERNFISH_TEST_SCIP_PUBLISH";
+
+/// What is published by a run that is killed, as a process does that has just
+/// started: it stages all that it asks for.
+fn run(fx: &Fx, verb: &str) -> Published {
+    let publisher = start(&fx.dir);
+    match verb {
+        "first" => fx.index(2, &publisher, &fx.staged(&publisher, &[1])),
+        "rebuild" => fx.index(3, &publisher, &fx.staged(&publisher, &[1, 2])),
+        "update" => fx.update(3, &publisher, &fx.staged(&publisher, &[1, 2])),
+        "compact" => fx.compact(2, &publisher, &fx.staged(&publisher, &[1])),
+        other => panic!("{other}"),
+    }
+}
+
+fn child(fx: &Fx, verb: &str, seam: (&str, &str)) -> Output {
+    let commits = serde_json::to_string(&(&fx.root, verb, &fx.commits)).unwrap();
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture"])
+        .arg("a_kill_at_any_point_leaves_one_generation_whole")
+        .env(CHILD, commits)
+        .env(seam.0, seam.1)
+        .output()
+        .unwrap()
+}
+
+/// Killed at every point of a publish, in each way there is to publish. The
+/// first commit has its data withdrawn, the second keeps it and the third, if
+/// it is there, is new: the labels tell the generations apart, and a new
+/// segment that answered by an old table.
+#[test]
+fn a_kill_at_any_point_leaves_one_generation_whole() {
+    if let Ok(v) = std::env::var(CHILD) {
+        type Asked = (PathBuf, String, Vec<(String, String)>);
+        let (root, verb, commits): Asked = serde_json::from_str(&v).unwrap();
+        whole(run(&Fx::at(root, commits, None), &verb));
+        return;
+    }
+    let before = |verb: &str| {
+        let fx = Fx::new();
+        if verb != "first" {
+            let publisher = start(&fx.dir);
+            whole(fx.index(1, &publisher, &fx.staged(&publisher, &[0])));
+            whole(fx.update(2, &publisher, &fx.staged(&publisher, &[0, 1])));
+            assert_eq!(fx.labels(), [true, true, false]);
+        }
+        fx
+    };
+    let verbs = ["first", "rebuild", "update", "compact"];
+    // Each verb by itself: they share nothing.
+    std::thread::scope(|threads| {
+        for verb in verbs {
+            threads.spawn(move || kill_everywhere(verb, &before));
+        }
+    });
+}
+
+fn kill_everywhere(verb: &str, before: &dyn Fn(&str) -> Fx) {
+    let new = [false, true, matches!(verb, "rebuild" | "update")];
+    let generation = |fx: &Fx| read_record(&fx.dir).unwrap().map(|r| r.generation);
+    let fx = before(verb);
+    let out = child(&fx, verb, (TEST_COUNT_FAULTS_ENV, "1"));
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fx.labels(), new, "{verb}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    let points: Vec<&str> = err
+        .lines()
+        .filter_map(|l| l.strip_prefix("FAULT ")?.split(' ').nth(1))
+        .collect();
+    for point in [
+        "scip_prepared_tmp_written",
+        "scip_staged",
+        "scip_linked",
+        "scip_table_tmp_written",
+        "scip_table_written",
+        "publish_tmp_written",
+        "after_publish",
+        "scip_staged_removed",
+    ] {
+        assert!(points.contains(&point), "{verb}: {point}: {points:?}");
+    }
+    let published = points.iter().position(|p| *p == "after_publish").unwrap();
+
+    for (k, point) in points.iter().enumerate() {
+        let what = format!("{verb} at {k} {point}");
+        let fx = before(verb);
+        let old = generation(&fx);
+        let out = child(&fx, verb, (TEST_CRASH_AT_ENV, &k.to_string()));
+        assert_eq!(out.status.signal(), Some(9), "{what}: {out:?}");
+        wait_for_writer_lock(&fx.dir);
+        if k < published {
+            assert_eq!(generation(&fx), old, "{what}");
+            if old.is_some() {
+                assert_eq!(fx.labels(), [true, true, false], "{what}");
+            }
+        } else {
+            assert_ne!(generation(&fx), old, "{what}");
+            assert_eq!(fx.labels(), new, "{what}");
+        }
+        // The next run is not in the way of what is left, and leaves nothing.
+        whole(run(&fx, verb));
+        assert_eq!(fx.labels(), new, "{what}");
+        assert_eq!(fx.staging(), None, "{what}");
+        let rec = read_record(&fx.dir).unwrap().unwrap();
+        let live = usize::from(rec.base.dir != ".") + usize::from(rec.overlay.is_some());
+        let there = fs::read_dir(fx.dir.join(SEGMENTS_DIR)).map_or(0, |d| d.count());
+        assert_eq!(there, live, "{what}");
+    }
+}
+
+/// One who is about to stage waits for the one who does, and a publish that
+/// meanwhile cannot remove what it is done with goes on.
+#[test]
+fn staging_and_publishing_do_not_stop_each_other() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let staged = fx.staged(&publisher, &[0]);
+    let held = fs::File::open(fx.dir.join(STAGING_DIR)).unwrap();
+    held.lock().unwrap();
+    whole(fx.index(1, &publisher, &staged));
+    assert_eq!(fx.labels(), [true, false, false]);
+    assert_eq!(fx.staging(), Some(vec![name(&staged[0])]));
+    std::thread::scope(|threads| {
+        let other = threads.spawn(|| fx.stage(&publisher, 1));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!other.is_finished());
+        drop(held);
+        let both = [staged[0].clone(), other.join().unwrap()];
+        whole(fx.update(2, &publisher, &both));
+    });
+    assert_eq!(fx.labels(), [true, true, false]);
+    assert_eq!(fx.staging(), None);
 }

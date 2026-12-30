@@ -3,8 +3,8 @@
 //! [`write`] puts it into a segment's directory as `scip.lfscip`,
 //! [`Table::open`] checks it, [`Table::commit`] checks and gives the files of
 //! one commit, and [`lookup`] answers from them as
-//! [`super::lookup`] does from memory, by the same deciding function. Nothing
-//! publishes it yet.
+//! [`super::lookup`] does from memory, by the same deciding function.
+//! [`publish`](super::publish) writes it when a segment is published.
 //!
 //! ```text
 //! 0    magic            [u8; 8] = b"LNFSSCP1"
@@ -158,7 +158,7 @@ use super::prepared::{
     RecordError, Side, Sized, Stamp, Stream, Written, file_name, hash_at, hash_fields, temp_in,
     u32_at, u64_at,
 };
-use super::{Label, Said, Source, View, decide};
+use super::{Label, Prepared, Said, Source, View, decide};
 use crate::nav::index_header_bytes;
 use crate::snapshot::{OVERLAY_FILE, SnapshotRecord, fsync};
 use crate::update::{test_fault, test_io_fault};
@@ -291,14 +291,39 @@ pub enum LogKind {
     /// The file could not be read just now ([`PASSING`]): the range has no
     /// label. The table is still on.
     Passing,
-    /// What was given to [`write`] and is not in the table: rows that no table
-    /// can have, and a file's second mention in its row.
+    /// What was given to be written and is not in the table: rows that no table
+    /// can have, a file's second mention in its row, and rows with a file that
+    /// the publisher found bad or did not find.
     LeftOut,
     /// What the rows were made from.
     Produced,
+    /// Off, and to be told once: prepared files or a table could not be put
+    /// in place ([`publish`](super::publish)).
+    ScipNotWritten,
+    /// Staged files that are done with could not be removed. The next writer
+    /// tries again.
+    Staging,
 }
 
-fn told(kind: LogKind, text: impl fmt::Display) -> OperatorOnly {
+impl LogKind {
+    /// A fixed snake_case name, for the log.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LogKind::NoTable => "scip_no_table",
+            LogKind::Segment => "scip_segment",
+            LogKind::Table => "scip_table",
+            LogKind::File => "scip_file",
+            LogKind::Record => "scip_record",
+            LogKind::Passing => "scip_passing",
+            LogKind::LeftOut => "scip_left_out",
+            LogKind::Produced => "scip_produced",
+            LogKind::ScipNotWritten => "scip_not_written",
+            LogKind::Staging => "scip_staging",
+        }
+    }
+}
+
+pub(super) fn told(kind: LogKind, text: impl fmt::Display) -> OperatorOnly {
     OperatorOnly(LogRecord {
         kind,
         file: None,
@@ -387,9 +412,21 @@ impl Segment {
         ))
     }
 
+    /// The segment whose table serves the generation that `rec` records in the
+    /// index directory `dir`: the overlay if there is one, else the base. No
+    /// other is asked, whatever this one's table says or if it has none.
+    pub fn serving(dir: &Path, rec: &SnapshotRecord) -> Segment {
+        let mut live = Segment::live(dir, rec);
+        live.pop().expect("a generation has a base")
+    }
+
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// The segments that `rec`, the record of the index directory `dir`,
-    /// names.
-    fn live(dir: &Path, rec: &SnapshotRecord) -> Vec<Segment> {
+    /// names: the base, then the overlay.
+    pub(super) fn live(dir: &Path, rec: &SnapshotRecord) -> Vec<Segment> {
         let base = dir.join(&rec.base.dir);
         let overlay = rec.overlay.as_ref();
         let overlay = overlay.map(|o| Segment::overlay(&dir.join(&o.dir), &base, o.docs > 0));
@@ -397,7 +434,7 @@ impl Segment {
     }
 
     /// The directory that a file is linked in; none for the base of a base.
-    fn dir_of(&self, linked: Linked) -> Option<&Path> {
+    pub(super) fn dir_of(&self, linked: Linked) -> Option<&Path> {
         match linked {
             Linked::Here => Some(&self.dir),
             Linked::Base => self.over.as_ref().map(|(base, _)| &**base),
@@ -483,6 +520,28 @@ pub(crate) fn unnamed_files_in(dir: &Path, rec: &SnapshotRecord) -> anyhow::Resu
     Ok(files)
 }
 
+/// Those of `names` that a table of a segment of `rec` names and that are
+/// there, whole.
+pub(super) fn good_in_live(
+    dir: &Path,
+    rec: &SnapshotRecord,
+    names: &HashSet<String>,
+) -> HashSet<String> {
+    let mut good = HashSet::new();
+    for segment in Segment::live(dir, rec) {
+        let Ok(lookup) = read(&segment) else { continue };
+        // What was found before a table fails was found all the same.
+        let _ = lookup.each_file(|file| {
+            let name = file_name(&file.name);
+            if names.contains(&name) && open_whole(&segment, file).is_ok() {
+                good.insert(name);
+            }
+            Ok(())
+        });
+    }
+    good
+}
+
 /// Remove the table and every prepared file from `dir`.
 pub(crate) fn remove_files(dir: &Path) -> anyhow::Result<()> {
     for path in files_in(dir, false)? {
@@ -519,6 +578,20 @@ impl TableFile {
             bytes: written.bytes,
             linked,
         }
+    }
+
+    /// The name of the file.
+    pub(super) fn file_name(&self) -> String {
+        file_name(&self.name)
+    }
+
+    pub(super) fn linked(&self) -> Linked {
+        self.linked
+    }
+
+    /// The same file in another place.
+    pub(super) fn at(self, linked: Linked) -> TableFile {
+        TableFile { linked, ..self }
     }
 }
 
@@ -591,8 +664,33 @@ impl Row {
         }
     }
 
+    /// The row of what was prepared, whose one file was `written`. Where that
+    /// is linked is said when the row is published.
+    pub(super) fn of(prepared: &Prepared, written: &Written, produced: Produced) -> Row {
+        Row {
+            binding: prepared::binding(&prepared.repo, &prepared.commit, &prepared.listing),
+            of: (prepared.repo.clone(), prepared.commit.clone()),
+            files: vec![TableFile::new(written, Linked::Here)],
+            produced,
+        }
+    }
+
+    /// The same row with these files.
+    pub(super) fn with_files(&self, files: Vec<TableFile>) -> Row {
+        Row {
+            files,
+            ..self.clone()
+        }
+    }
+
+    /// A line of the operator's log about it. Quoted: a name is no line of the
+    /// log.
+    pub(super) fn line(&self, what: &str) -> String {
+        format!("{:?} at {:?}: {what}", self.of.0, self.of.1)
+    }
+
     /// Its files in the order of a table, each once.
-    fn distinct_files(&self) -> Vec<TableFile> {
+    pub(super) fn distinct_files(&self) -> Vec<TableFile> {
         let mut files = self.files.clone();
         files.sort_unstable();
         files.dedup();
@@ -667,14 +765,22 @@ pub enum WriteError {
 /// right. A file that a row names twice is written once. What is given back
 /// says all of that, for the operator's log.
 pub fn write(segment: &Segment, rows: &[Row]) -> Result<Option<OperatorOnly>, WriteError> {
+    let (kept, left_out) = fit(rows);
+    let kept = kept.into_iter().map(|(n, files)| (&rows[n], files));
+    publish(segment, &encode(segment, kept.collect())?)?;
+    Ok(left_out)
+}
+
+/// The rows that a table can have, by number and each with its distinct
+/// files, and what the operator is told of the others: see [`write()`].
+pub(super) fn fit(rows: &[Row]) -> (Vec<(usize, Vec<TableFile>)>, Option<OperatorOnly>) {
     let mut times: HashMap<&[u8; 32], usize> = HashMap::new();
     for row in rows {
         *times.entry(&row.binding).or_default() += 1;
     }
     let (mut kept, mut lines) = (Vec::new(), Vec::new());
-    for row in rows {
-        // Quoted: a name is no line of the log.
-        let mut tell = |what: &str| lines.push(format!("{:?} at {:?}: {what}", row.of.0, row.of.1));
+    for (n, row) in rows.iter().enumerate() {
+        let mut tell = |what: &str| lines.push(row.line(what));
         let times = times[&row.binding];
         if times > 1 {
             tell(&format!("left out: there {times} times"));
@@ -689,14 +795,63 @@ pub fn write(segment: &Segment, rows: &[Row]) -> Result<Option<OperatorOnly>, Wr
         if again > 0 {
             tell(&format!("files named again, written once: {again}"));
         }
-        kept.push((row, files));
+        kept.push((n, files));
     }
-    publish(segment, &encode(segment, kept)?)?;
+    (kept, left_out(lines))
+}
+
+/// What the operator is told of rows that are not in a table as they were
+/// given, a line for each.
+pub(super) fn left_out(mut lines: Vec<String>) -> Option<OperatorOnly> {
     lines.sort_unstable();
     // A commit that was there more than once is told once.
     lines.dedup();
-    Ok((!lines.is_empty()).then(|| told(LogKind::LeftOut, lines.join("\n"))))
+    (!lines.is_empty()).then(|| told(LogKind::LeftOut, lines.join("\n")))
 }
+
+/// Whether the table of `segment` is there, on, and the one that [`write()`]
+/// makes of these rows.
+pub(super) fn is_of(segment: &Segment, rows: &[Row]) -> bool {
+    let (kept, _) = fit(rows);
+    let kept = kept.into_iter().map(|(n, files)| (&rows[n], files));
+    let Ok(want) = encode(segment, kept.collect()) else {
+        return false;
+    };
+    let Ok(lookup) = read(segment) else {
+        return false;
+    };
+    // The checksum is of all that is before it.
+    let mut sum = [0; SUM_LEN];
+    lookup.file.len() == want.len() as u64
+        && lookup.file.read(&mut sum, lookup.sum_at()).is_ok()
+        && want.ends_with(&sum)
+}
+
+/// Open `file` where it is linked for a table of `segment` and see that it is
+/// what a table may say of it, bound to what `row` is. The error is for the
+/// operator.
+pub(super) fn verify(segment: &Segment, row: &Row, file: &TableFile) -> Result<(), String> {
+    let of = open_whole(segment, file).map_err(|fault| fault.text())?;
+    match *of.binding() == row.binding {
+        true => Ok(()),
+        false => Err(OTHER_COMMIT.into()),
+    }
+}
+
+/// `file` of a table of `segment`, whole.
+fn open_whole(segment: &Segment, file: &TableFile) -> Result<PreparedFile, Fault> {
+    check_file(Sized::open(&path_of(segment, file), MAX_FILE_BYTES)?, file)
+}
+
+/// `open` as the `file` that a table names.
+fn check_file(open: Sized, file: &TableFile) -> Result<PreparedFile, Fault> {
+    if open.len() != file.bytes {
+        return Err(Fault::Bad("another size".into()));
+    }
+    Ok(PreparedFile::check(open, &file.name)?)
+}
+
+const OTHER_COMMIT: &str = "bound to another commit";
 
 fn publish(segment: &Segment, bytes: &[u8]) -> anyhow::Result<()> {
     // What it cannot remove when it fails is garbage, as after a kill.
@@ -1175,14 +1330,13 @@ impl Table {
         if let Some((_, known)) = known.filter(|(stamp, _)| *stamp == open.stamp()) {
             return Ok(PreparedFile::known(open, known));
         }
-        if open.len() != file.bytes {
-            return Err(Fault::Bad("another size".into()));
-        }
         #[cfg(feature = "test-seams")]
-        self.verified.fetch_add(1, Ordering::Relaxed);
-        let open = PreparedFile::check(open, &file.name)?;
+        if open.len() == file.bytes {
+            self.verified.fetch_add(1, Ordering::Relaxed);
+        }
+        let open = check_file(open, file)?;
         if open.binding() != binding {
-            return Err(Fault::Bad("bound to another commit".into()));
+            return Err(Fault::Bad(OTHER_COMMIT.into()));
         }
         checked().insert(n, open.checked());
         Ok(open)

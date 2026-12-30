@@ -4,8 +4,8 @@
 //! [`Prepared::write_file`] writes it and [`PreparedFile`] reads it. The
 //! [`table`](super::table) names these files, and a table that is open is the
 //! only way to one: nothing public opens a file or answers from it, so that a
-//! file which no table names any more says nothing. Nothing publishes or
-//! shares them yet.
+//! file which no table names any more says nothing. [`publish`](super::publish)
+//! puts them where a table finds them.
 //!
 //! ```compile_fail,E0624
 //! use lanternfish_index::scip::prepared::PreparedFile;
@@ -518,10 +518,31 @@ pub struct Written {
     pub steps: u64,
 }
 
+#[cfg(feature = "test-seams")]
+thread_local! {
+    static BYTES_WRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes of all prepared files that this thread has written (tests).
+/// [`Prepared::write_file`] is the only thing that writes one.
+#[cfg(feature = "test-seams")]
+pub fn bytes_written_for_test() -> u64 {
+    BYTES_WRITTEN.with(std::cell::Cell::get)
+}
+
 /// A temporary file, removed unless it was renamed.
 pub(super) struct Temp(Option<PathBuf>);
 
 impl Temp {
+    /// The file at `path`, which is this code's own.
+    pub(super) fn of(path: PathBuf) -> Temp {
+        Temp(Some(path))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        self.0.as_deref().unwrap_or(Path::new(""))
+    }
+
     /// Give the file its name, `to`.
     pub(super) fn rename(mut self, to: &Path) -> io::Result<()> {
         if let Some(path) = &self.0 {
@@ -546,15 +567,20 @@ impl Drop for Temp {
 /// `target` is its extension: its name is a hash of what is yet to be written.
 pub(super) fn temp_in(dir: &Path, target: &str) -> io::Result<(File, Temp)> {
     loop {
-        // Its keys are random and differ at each call.
-        let n = RandomState::new().hash_one(std::process::id());
-        let path = dir.join(format!("{TMP_PREFIX}{target}-{n:0TMP_DIGITS$x}"));
+        let path = temp_name(dir, target);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(f) => return Ok((f, Temp(Some(path)))),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
     }
+}
+
+/// A name in `dir` of the shape that [`is_temp`] knows.
+pub(super) fn temp_name(dir: &Path, target: &str) -> PathBuf {
+    // Its keys are random and differ at each call.
+    let n = RandomState::new().hash_one(std::process::id());
+    dir.join(format!("{TMP_PREFIX}{target}-{n:0TMP_DIGITS$x}"))
 }
 
 /// A place as it is stored: a directory entry, a start and a length.
@@ -719,6 +745,8 @@ impl Prepared {
         test_fault("scip_prepared_tmp_written");
         test_io_fault("scip_prepared_rename")?;
         temp.rename(&dir.join(file_name(&name)))?;
+        #[cfg(feature = "test-seams")]
+        BYTES_WRITTEN.with(|n| n.set(n.get() + header.file_len));
         fsync(dir)?;
         Ok(Written {
             name,

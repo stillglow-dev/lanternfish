@@ -51,6 +51,7 @@ use crate::catalog::TREE_BIT;
 use crate::format::{Header, INDEX_FILE};
 use crate::generation::{GDoc, Generation};
 use crate::reader::Index;
+use crate::scip::publish::{self, STAGING_DIR};
 use crate::scip::table;
 use crate::snapshot::{BASE_IN_PLACE, OVERLAY_FILE, OverlayData, RefSource, fsync, write_synced};
 
@@ -765,6 +766,9 @@ pub struct StripReport {
 /// The SCIP table, its prepared files and what a killed writer left of
 /// either ([`table::files_in`]) are treated the same way, but for prepared
 /// files in the index directory that a live segment's table names: they stay.
+/// Of the staged files ([`crate::scip::publish::STAGING_DIR`]) go what a killed
+/// writer left and those that a live segment's table names, which has its own
+/// link; the others wait for a publish.
 /// Holds the writer lock, so no update or compaction is in flight, and
 /// skips segments a reader pins.
 pub fn strip(dir: &Path) -> Result<StripReport> {
@@ -772,6 +776,11 @@ pub fn strip(dir: &Path) -> Result<StripReport> {
     use crate::snapshot::{SEGMENTS_DIR, read_record};
     let _writer = writer_lock(dir, "lanternfish nav strip")?;
     let rec = read_record(dir)?;
+    let mut out = StripReport::default();
+    // Before the publish lock: it may wait.
+    let staged = publish::strip_staging(dir, rec.as_ref())?;
+    let staged = staged.iter().map(|n| format!("{STAGING_DIR}/{n}"));
+    out.removed.extend(staged);
     let _g = PublishGuard::take(dir, PublishMode::Acquire, "lanternfish nav strip")?;
     let mut live: Vec<String> = Vec::new();
     if let Some(r) = &rec {
@@ -794,7 +803,6 @@ pub fn strip(dir: &Path) -> Result<StripReport> {
             }
         }
     }
-    let mut out = StripReport::default();
     for (rel, pin) in cands {
         let seg = dir.join(&rel);
         let is_live = live.contains(&rel);

@@ -74,6 +74,8 @@ use lanternfish_core::{
     walk_manifest_with_trees,
 };
 
+use scip::publish::{Published, Request, Run};
+
 pub use build::{IndexBuilder, SkipCounts};
 pub use reader::Index;
 pub use snapshot::Snapshot;
@@ -272,9 +274,21 @@ impl SpikeEngine {
     /// the directory's data-root lease. This is `lanternfish index` on a
     /// directory that already has a generation, next to a serving daemon.
     pub fn rebuild(&mut self, manifest: &Manifest, index_dir: &Path) -> anyhow::Result<IndexStats> {
+        let rebuilt = self.rebuild_with_scip(manifest, index_dir, None);
+        rebuilt.map(|(stats, _)| stats)
+    }
+
+    /// [`SpikeEngine::rebuild`] with precise data, as
+    /// [`update::update_with_scip`].
+    pub fn rebuild_with_scip(
+        &mut self,
+        manifest: &Manifest,
+        index_dir: &Path,
+        scip: Option<Request<'_>>,
+    ) -> anyhow::Result<(IndexStats, Published)> {
         self.index = None;
         let _writer = locks::writer_lock(index_dir, "lanternfish index")?;
-        self.rebuild_locked(manifest, index_dir, locks::PublishMode::Acquire)
+        self.rebuild_locked(manifest, index_dir, scip, locks::PublishMode::Acquire)
     }
 
     /// [`SpikeEngine::rebuild`] under the writer lock, with the publish lock
@@ -283,21 +297,23 @@ impl SpikeEngine {
         &mut self,
         manifest: &Manifest,
         index_dir: &Path,
+        scip: Option<Request<'_>>,
         mode: locks::PublishMode,
-    ) -> anyhow::Result<IndexStats> {
+    ) -> anyhow::Result<(IndexStats, Published)> {
         read_current_strict(index_dir)?.with_context(|| {
             format!(
                 "{} has no CURRENT; build it with `lanternfish index` first",
                 index_dir.display()
             )
         })?;
-        let stats = update::rebuild_into_segment(
+        let nav = self.nav.as_ref();
+        let made = update::rebuild_into_segment(
             index_dir,
             manifest,
             &self.scheme,
             &self.rules,
             &self.opts,
-            self.nav.as_ref(),
+            update::Sidecars { nav, scip },
             mode,
         )?;
         self.index = Some(Snapshot::open_with_rules(
@@ -305,7 +321,7 @@ impl SpikeEngine {
             Some(&manifest_fingerprint(manifest)),
             &self.rules,
         )?);
-        Ok(stats)
+        Ok(made)
     }
 
     /// Compact the index in `index_dir`, which must answer for `manifest`:
@@ -327,16 +343,6 @@ impl SpikeEngine {
         )?);
         Ok(stats)
     }
-}
-
-impl Engine for SpikeEngine {
-    fn name(&self) -> &str {
-        "lanternfish"
-    }
-
-    fn content_rules(&self) -> Option<&SkipRules> {
-        Some(&self.rules)
-    }
 
     /// Build `manifest` into `index_dir`. The caller holds the directory's
     /// exclusive data-root lease (the publish lock) for the whole call
@@ -352,13 +358,21 @@ impl Engine for SpikeEngine {
     ///
     /// A `CURRENT` that cannot be read is an error, never "no CURRENT": it
     /// is never deleted or rebuilt over.
-    fn index(&mut self, manifest: &Manifest, index_dir: &Path) -> anyhow::Result<IndexStats> {
+    ///
+    /// `scip` is the precise data to publish with it, as in
+    /// [`update::update_with_scip`].
+    pub fn index_with_scip(
+        &mut self,
+        manifest: &Manifest,
+        index_dir: &Path,
+        scip: Option<Request<'_>>,
+    ) -> anyhow::Result<(IndexStats, Published)> {
         self.index = None;
         std::fs::create_dir_all(index_dir)
             .with_context(|| format!("creating {}", index_dir.display()))?;
         let _writer = locks::writer_lock(index_dir, "lanternfish index")?;
         if read_current_strict(index_dir)?.is_some() {
-            return self.rebuild_locked(manifest, index_dir, locks::PublishMode::CallerHeld);
+            return self.rebuild_locked(manifest, index_dir, scip, locks::PublishMode::CallerHeld);
         }
         // The in-place build rewrites `.`: refuse while a reader pins the
         // in-place base (a pre-snapshot directory served unpinned cannot
@@ -388,6 +402,8 @@ impl Engine for SpikeEngine {
         // table and its prepared files.
         nav::remove_files(index_dir)?;
         scip::table::remove_files(index_dir)?;
+        scip::publish::clean_staging(index_dir);
+        let mut scip = Run::begin(index_dir, scip);
         update::test_fault("index_inplace_start");
         let mut stats = build_any(&self.scheme, &self.rules, manifest, index_dir, &self.opts)?;
         if let Some(nb) = &self.nav {
@@ -397,6 +413,8 @@ impl Engine for SpikeEngine {
             let report = nav::build_base(nb, index_dir, &fp, &nav::Reuse::default(), false)?;
             stats.extra.insert("nav".into(), report);
         }
+        let base = index_dir.join(snapshot::BASE_IN_PLACE);
+        scip.put(&scip::table::Segment::base(&base), None);
         update::fsync_index_dir(index_dir)?;
         update::test_fault("index_inplace_built");
         // Never reuse a number, even after an interrupted build.
@@ -413,6 +431,7 @@ impl Engine for SpikeEngine {
             )?),
         };
         update::publish_and_collect(index_dir, None, &rec, locks::PublishMode::CallerHeld)?;
+        let published = scip.finish();
         if let Some(pin) = inplace_pin {
             // As GC does: unlink while held (pin files are opened only under
             // the publish lock, which the caller holds exclusive).
@@ -428,7 +447,23 @@ impl Engine for SpikeEngine {
             Some(&manifest_fingerprint(manifest)),
             &self.rules,
         )?);
-        Ok(stats)
+        Ok((stats, published))
+    }
+}
+
+impl Engine for SpikeEngine {
+    fn name(&self) -> &str {
+        "lanternfish"
+    }
+
+    fn content_rules(&self) -> Option<&SkipRules> {
+        Some(&self.rules)
+    }
+
+    /// [`SpikeEngine::index_with_scip`] without precise data.
+    fn index(&mut self, manifest: &Manifest, index_dir: &Path) -> anyhow::Result<IndexStats> {
+        let built = self.index_with_scip(manifest, index_dir, None);
+        built.map(|(stats, _)| stats)
     }
 
     fn open(&mut self, manifest: &Manifest, index_dir: &Path) -> anyhow::Result<()> {

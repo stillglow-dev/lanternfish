@@ -5,8 +5,8 @@
 //! ([`lanternfish_nav::scip_store`]) has for a commit and binds them to the
 //! commit's files as a generation lists them. [`lookup`] says what a range
 //! of a file is defined by. [`prepared`] is the same data on disk, and
-//! [`table`] says which of those files serve which commits. Nothing is served
-//! or published yet.
+//! [`table`] says which of those files serve which commits. [`publish`] puts
+//! both in place with a segment. Nothing is served yet.
 //!
 //! # What holds
 //!
@@ -74,6 +74,8 @@ use sha2::{Digest, Sha256};
 // Beside this file: this crate's sources are in one directory.
 #[path = "scip_prepared.rs"]
 pub mod prepared;
+#[path = "scip_publish.rs"]
+pub mod publish;
 #[path = "scip_table.rs"]
 pub mod table;
 

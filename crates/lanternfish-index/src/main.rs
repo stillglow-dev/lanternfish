@@ -99,7 +99,8 @@ enum NavCmd {
     /// (`<64 hex digits>.lfprep`). Never from a live segment, and never a
     /// prepared file that a live segment's table names. Also deletes
     /// temporary files that a killed writer left, in every segment:
-    /// `nav.lfnav.tmp` and `.lanternfish-tmp-*`.
+    /// `nav.lfnav.tmp` and `.lanternfish-tmp-*`; and in `scip-staging`
+    /// those and the staged files that a live segment's table names.
     Strip(StripArgs),
     /// Whether the current generation is nav-available under the default
     /// limits, and its nav files' sizes and stats (JSON on stdout).

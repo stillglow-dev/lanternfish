@@ -29,7 +29,9 @@
 //! With a [`NavBuild`] ([`update_with_nav`], [`compact_with_nav`]) each new
 //! segment also gets its `nav.lfnav`, written and fsynced before the
 //! segment directory's fsync and `CURRENT` (docs/design/nav.md §6.3,
-//! [`crate::nav`]).
+//! [`crate::nav`]). With a [`Request`] ([`update_with_scip`],
+//! [`compact_with_scip`]) it then gets its prepared SCIP files and, last of
+//! all, its table ([`crate::scip::publish`]).
 
 use std::collections::HashMap;
 use std::fs;
@@ -54,7 +56,8 @@ use crate::locks::{
 use crate::nav::{self, NavBuild, NavView};
 use crate::reader::{ContentCorrupt, Index};
 use crate::scheme::{AnyScheme, TrigramScheme};
-use crate::scip::table;
+use crate::scip::publish::{self, Published, Request, Run};
+use crate::scip::table::{self, Segment};
 use crate::snapshot::{
     Add, BASE_IN_PLACE, BaseRecord, CURRENT_FILE, DocRef, MANIFESTS_DIR, OVERLAY_FILE, OverlayData,
     OverlayRecord, OverlayRef, RefSource, SEGMENTS_DIR, SNAPSHOT_FORMAT, Snapshot, SnapshotRecord,
@@ -529,8 +532,9 @@ pub struct GcReport {
 /// not name, honouring reader pins (design `serving-incremental.md` §2.4):
 /// `CURRENT.tmp`; unnamed `segments/ov-*` and `segments/base-*`; the
 /// in-place base files once the base lives in a segment, but for prepared
-/// files that a live segment's SCIP table names; and pin files of segments that are gone. Runs only under the publish lock held exclusive
-/// (`_guard`).
+/// files that a live segment's SCIP table names; what a killed writer left
+/// among the staged files, which is not counted; and pin files of segments
+/// that are gone. Runs only under the publish lock held exclusive (`_guard`).
 ///
 /// A garbage segment is unlinked only after GC takes its pin exclusive (a
 /// pinned one is skipped and counted in [`GcReport::pinned`]): it is
@@ -548,6 +552,7 @@ pub fn collect_garbage(
         remove_path(&tmp)?;
         r.removed += 1;
     }
+    publish::clean_staging(dir);
     let keep = record_segments(rec)?;
     // Garbage candidates: pin name -> the paths that make it up.
     let mut cands: std::collections::BTreeMap<String, Vec<PathBuf>> = Default::default();
@@ -1060,6 +1065,21 @@ pub fn update_within(
     opts: &BuildOpts,
     nav: Option<&NavBuild>,
 ) -> Result<Option<IndexStats>> {
+    let updated = update_with_scip(dir, manifest, rules, opts, nav, None)?;
+    Ok(updated.map(|(stats, _)| stats))
+}
+
+/// [`update_within`], publishing the precise data of `scip` with the new
+/// generation ([`crate::scip::publish`]). Without a request the generation has
+/// none. No error comes of it: what went wrong is in [`Published`].
+pub fn update_with_scip(
+    dir: &Path,
+    manifest: &Manifest,
+    rules: &SkipRules,
+    opts: &BuildOpts,
+    nav: Option<&NavBuild>,
+    scip: Option<Request<'_>>,
+) -> Result<Option<(IndexStats, Published)>> {
     manifest.validate()?;
     let started = Instant::now();
     if read_record(dir)?.is_none() {
@@ -1112,6 +1132,7 @@ pub fn update_within(
         );
     }
     let removed = clean_before_build(dir, &cur, PublishMode::Acquire)?;
+    let mut scip = Run::begin(dir, scip);
     test_fault("update_clean_done");
     let fp = crate::manifest_fingerprint(manifest);
     let generation = crate::snapshot::next_generation(dir, Some(&cur))?;
@@ -1468,9 +1489,13 @@ pub fn update_within(
     let deleted_base_refs = read.iter().filter(|r| !**r).count();
     // Any difference from the base, even only in order or tier (both are
     // in the fingerprint), needs an overlay naming the live refs.
+    // So does a base whose SCIP table is not the one of this generation: a
+    // withdrawn index must not come back with it.
+    let base_dir = dir.join(&cur.base.dir);
     let needs_overlay = live_base < meta.refs.len()
         || live_base < refs.len()
-        || fp != cur.base.manifest_fingerprint;
+        || fp != cur.base.manifest_fingerprint
+        || !scip.is_served_by(&Segment::base(&base_dir));
 
     test_fault("update_before_overlay");
     let mut bytes_written = 0u64;
@@ -1532,12 +1557,12 @@ pub fn update_within(
         write_synced(&ov_dir.join(OVERLAY_FILE), &bytes)?;
         test_fault("overlay_json_written");
         if let Some((nb, p)) = &nav_prepared {
-            let base_dir = dir.join(&cur.base.dir);
             let binding = nav::overlay_binding(&nav::base_binding(&base_dir)?, &ov_dir, docs > 0)?;
             let report = nav::write(p, &ov_dir, &nb.scheme(), &binding)?;
             bytes_written += report["file_bytes"].as_u64().unwrap_or(0);
             nav_report = Some(report);
         }
+        scip.put(&Segment::overlay(&ov_dir, &base_dir, docs > 0), Some(&cur));
         fsync(&ov_dir)?;
         fsync(&dir.join(SEGMENTS_DIR))?;
         bytes_written += bytes.len() as u64;
@@ -1570,6 +1595,7 @@ pub fn update_within(
     // keeps the mappings valid on Unix. Pinned readers' segments stay.
     let (written, gc) = publish_and_collect(dir, Some(cur.generation), &rec, PublishMode::Acquire)?;
     bytes_written += written;
+    let published = scip.finish();
 
     let c = &res.c;
     let mut extra = std::collections::BTreeMap::new();
@@ -1603,7 +1629,7 @@ pub fn update_within(
     if let Some(r) = nav_report {
         extra.insert("nav".into(), r);
     }
-    Ok(Some(IndexStats {
+    let stats = IndexStats {
         elapsed: started.elapsed(),
         repos: manifest.repos.len() as u64,
         refs: manifest.ref_count() as u64,
@@ -1612,7 +1638,8 @@ pub fn update_within(
         index_bytes: bytes_written,
         extra,
         ..Default::default()
-    }))
+    };
+    Ok(Some((stats, published)))
 }
 
 /// Compact the snapshot in `dir` (which must answer for `manifest`): a full
@@ -1652,6 +1679,18 @@ pub fn compact_within(
     opts: &BuildOpts,
     nav: Option<&NavBuild>,
 ) -> Result<IndexStats> {
+    compact_with_scip(dir, manifest, rules, opts, nav, None).map(|(stats, _)| stats)
+}
+
+/// [`compact_within`] with precise data, as [`update_with_scip`].
+pub fn compact_with_scip(
+    dir: &Path,
+    manifest: &Manifest,
+    rules: &SkipRules,
+    opts: &BuildOpts,
+    nav: Option<&NavBuild>,
+    scip: Option<Request<'_>>,
+) -> Result<(IndexStats, Published)> {
     let fp = crate::manifest_fingerprint(manifest);
     ensure!(
         read_record(dir)?.is_some(),
@@ -1673,6 +1712,7 @@ pub fn compact_within(
         .transpose()
         .context("nav: reading the current generation's nav files; nothing was published")?;
     clean_before_build(dir, &cur, PublishMode::Acquire)?;
+    let mut scip = Run::begin(dir, scip);
     test_fault("compact_clean_done");
     let generation = crate::snapshot::next_generation(dir, Some(&cur))?;
     let rel = format!("{SEGMENTS_DIR}/base-{generation:08}");
@@ -1686,6 +1726,7 @@ pub fn compact_within(
     }
     drop(nav_view);
     drop(snap);
+    scip.put(&Segment::base(&seg), Some(&cur));
     fsync_index_dir(&seg)?;
     fsync(&dir.join(SEGMENTS_DIR))?;
     test_fault("compact_built");
@@ -1699,6 +1740,7 @@ pub fn compact_within(
         manifest: Some(write_manifest_copy(dir, generation, manifest)?),
     };
     let (_, gc) = publish_and_collect(dir, Some(cur.generation), &rec, PublishMode::Acquire)?;
+    let published = scip.finish();
     stats
         .extra
         .insert("generation".into(), serde_json::json!(generation));
@@ -1712,7 +1754,14 @@ pub fn compact_within(
     stats
         .extra
         .insert("compaction".into(), serde_json::json!(true));
-    Ok(stats)
+    Ok((stats, published))
+}
+
+/// What a build writes beside the index files of a segment.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sidecars<'a> {
+    pub(crate) nav: Option<&'a NavBuild>,
+    pub(crate) scip: Option<Request<'a>>,
 }
 
 /// Rebuild `manifest` from scratch into a new base segment of the
@@ -1731,22 +1780,24 @@ pub(crate) fn rebuild_into_segment(
     scheme: &AnyScheme,
     rules: &SkipRules,
     opts: &BuildOpts,
-    nav: Option<&NavBuild>,
+    sidecars: Sidecars<'_>,
     mode: PublishMode,
-) -> Result<IndexStats> {
+) -> Result<(IndexStats, Published)> {
     let fp = crate::manifest_fingerprint(manifest);
     let cur = read_record(dir)?.context("no CURRENT to rebuild over")?;
     let removed = clean_before_build(dir, &cur, mode)?;
+    let mut scip = Run::begin(dir, sidecars.scip);
     test_fault("rebuild_clean_done");
     let generation = crate::snapshot::next_generation(dir, Some(&cur))?;
     let rel = format!("{SEGMENTS_DIR}/base-{generation:08}");
     let seg = dir.join(&rel);
     fs::create_dir_all(&seg).with_context(|| format!("creating {}", seg.display()))?;
     let mut stats = crate::build_any(scheme, rules, manifest, &seg, opts)?;
-    if let Some(nb) = nav {
+    if let Some(nb) = sidecars.nav {
         let report = nav::build_base(nb, &seg, &fp, &nav::Reuse::default(), false)?;
         stats.extra.insert("nav".into(), report);
     }
+    scip.put(&Segment::base(&seg), Some(&cur));
     fsync_index_dir(&seg)?;
     fsync(&dir.join(SEGMENTS_DIR))?;
     test_fault("rebuild_built");
@@ -1760,6 +1811,7 @@ pub(crate) fn rebuild_into_segment(
         manifest: Some(write_manifest_copy(dir, generation, manifest)?),
     };
     let (_, gc) = publish_and_collect(dir, Some(cur.generation), &rec, mode)?;
+    let published = scip.finish();
     for (k, v) in [
         ("generation", serde_json::json!(generation)),
         ("garbage_removed_before", serde_json::json!(removed.removed)),
@@ -1769,7 +1821,7 @@ pub(crate) fn rebuild_into_segment(
     ] {
         stats.extra.insert(k.into(), v);
     }
-    Ok(stats)
+    Ok((stats, published))
 }
 
 #[cfg(test)]
