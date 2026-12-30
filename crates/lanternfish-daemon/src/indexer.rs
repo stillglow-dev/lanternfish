@@ -1404,10 +1404,15 @@ impl Indexer {
         let waiting = scip.and_then(Hand::waiting);
         let done = self.run_all(store, scip);
         if let Some(scip) = scip {
-            let serves = matches!(
-                done,
-                Ok(RunOutcome::Unchanged { .. } | RunOutcome::Published { .. })
-            );
+            let serves = match done {
+                Ok(RunOutcome::Unchanged { .. } | RunOutcome::Published { .. }) => true,
+                // There can be one from before, and what is withdrawn of it does
+                // not wait for room.
+                Ok(RunOutcome::DiskFloor { .. }) => {
+                    matches!(snapshot::read_record(&self.cfg.index_dir), Ok(Some(_)))
+                }
+                _ => false,
+            };
             scip.run_ended(waiting, serves);
         }
         done
@@ -1710,6 +1715,17 @@ impl Indexer {
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         let free = (self.free)(&dir);
         if free.is_none_or(|f| f < self.cfg.disk_floor_bytes) {
+            // `m` waits for room. What only takes precise data away does not: it
+            // is published with what is served, and the outcome is the same.
+            if let Some(scip) = scip.filter(|scip| scip.waiting().is_some()) {
+                let served = served.context("the served manifest is not known");
+                let rules = cur.as_ref().context("there is no generation");
+                let rules = rules.and_then(|rec| self.base_rules(&dir, rec).cloned());
+                match served.and_then(|served| Ok((served, rules?))) {
+                    Ok((served, rules)) => drop(self.publish_scip(&served, &rules, scip, false)),
+                    Err(e) => crate::scip::not_published(&e),
+                }
+            }
             return Ok(RunOutcome::DiskFloor { free_bytes: free });
         }
         if slot {

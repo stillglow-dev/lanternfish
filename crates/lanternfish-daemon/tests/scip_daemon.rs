@@ -29,7 +29,7 @@ use lanternfish_index::nav::NavBuild;
 use lanternfish_index::scip::publish::{Publisher, STAGING_DIR};
 use lanternfish_index::scip::table::{Opened, Table};
 use lanternfish_index::scip::{Listing, View};
-use lanternfish_index::snapshot::read_record;
+use lanternfish_index::snapshot::{read_manifest_copy, read_record};
 use lanternfish_scm::driver::SyncLoop;
 use lanternfish_scm::gitx::{GitCred, GitOptions};
 use lanternfish_scm::model::UnixMillis;
@@ -1070,6 +1070,123 @@ impl Fx {
         icfg.disk_floor_bytes = 1 << 30;
         self.ix = Indexer::with_free_space(icfg, Box::new(move |_| Some(free)));
     }
+
+    /// The commit of the default branch of `repo` in the manifest that is served.
+    fn served(&self, repo: &str) -> String {
+        let dir = self.cfg.index_dir();
+        let rec = read_record(&dir).unwrap().unwrap();
+        let m = read_manifest_copy(&dir, &rec).unwrap().unwrap();
+        let repo = m.repos.iter().find(|r| r.repo_id == repo).unwrap();
+        let main = repo.refs.iter().find(|r| r.name == repo.default_branch);
+        main.unwrap().commit.clone()
+    }
+}
+
+/// A push to one repository cannot be indexed for want of room, while the row of
+/// another is withdrawn.
+#[test]
+fn a_removal_is_published_below_the_floor_while_a_push_waits() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, first) = remote(root, "a", &[]);
+    let (b, second) = remote(root, "b", &[]);
+    let (c, third) = remote(root, "c", &[]);
+    let store = root.join("store");
+    for (repo, commit) in [(A, &first), ("plain/b", &second), ("plain/c", &third)] {
+        file_index(&store, repo, commit, repo);
+    }
+    let mut fx = Fx::new(root, &[("a", &a), ("b", &b), ("c", &c)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    let mut now = Instant::now();
+    fx.update(&hand);
+    assert!(fx.pass(&mut worker, &hand, now));
+
+    fx.below_the_floor();
+    let next = b.commit(Some(&second), &[&[FILES], MORE].concat());
+    b.set_ref("refs/heads/main", &next);
+    fx.sync();
+    let before = generation(&fx);
+    // A push alone writes nothing.
+    let made = fx.update(&hand);
+    assert!(matches!(made, RunOutcome::DiskFloor { .. }), "{made:?}");
+    assert_eq!(generation(&fx), before);
+
+    // Nothing of the commit, in two passes running.
+    std::fs::remove_file(filed(&store, A, &first).join("index.json")).unwrap();
+    now += PASS_EVERY;
+    assert!(!worker.prepare(now));
+    now += PASS_EVERY;
+    assert!(worker.prepare(now));
+    let made = fx.update(&hand);
+    worker.settle(Some(now));
+    assert!(matches!(made, RunOutcome::DiskFloor { .. }), "{made:?}");
+    assert_eq!(generation(&fx), before + 1);
+    assert!(!fx.has_row(A, &first, &[]));
+    // What is served is as it was.
+    assert_eq!(fx.served("plain/b"), second);
+    assert!(fx.has_row("plain/b", &second, &[]) && fx.has_row("plain/c", &third, &[]));
+
+    fx.with_free(ROOMY);
+    let made = fx.update(&hand);
+    assert!(matches!(made, RunOutcome::Published { .. }), "{made:?}");
+    assert_eq!(fx.served("plain/b"), next);
+    assert!(!fx.has_row(A, &first, &[]) && fx.has_row("plain/c", &third, &[]));
+    assert!(!fx.pass(&mut worker, &hand, now + PASS_EVERY));
+    assert!(!fx.has_row(A, &first, &[]) && fx.has_row("plain/c", &third, &[]));
+}
+
+/// What an ended daemon has staged goes, though a push waits for room.
+#[test]
+fn a_sweep_is_published_below_the_floor_while_a_push_waits() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, first) = remote(root, "a", &[]);
+    let (b, second) = remote(root, "b", &[]);
+    let store = root.join("store");
+    file_index(&store, A, &first, "tool");
+    let mut fx = Fx::new(root, &[("a", &a), ("b", &b)], &scip(root));
+    fx.sync();
+    let now = Instant::now();
+    {
+        let publisher = start(&fx.cfg.index_dir());
+        let hand = Hand::new(&publisher);
+        let mut worker = fx.worker(&hand);
+        fx.update(&hand);
+        assert!(fx.pass(&mut worker, &hand, now));
+        file_index(&store, "plain/b", &second, "other");
+        assert!(worker.prepare(now + PASS_EVERY));
+    }
+    assert_eq!(staged(&fx).len(), 1);
+    std::fs::remove_dir_all(filed(&store, "plain/b", &second)).unwrap();
+    let next = b.commit(Some(&second), &[&[FILES], MORE].concat());
+    b.set_ref("refs/heads/main", &next);
+    fx.sync();
+
+    fx.below_the_floor();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    let before = generation(&fx);
+    assert!(worker.prepare(now));
+    let made = fx.update(&hand);
+    worker.settle(Some(now));
+    assert!(matches!(made, RunOutcome::DiskFloor { .. }), "{made:?}");
+    assert_eq!(staged(&fx), [""; 0]);
+    assert_eq!(generation(&fx), before + 1);
+    assert_eq!(fx.served("plain/b"), second);
+    assert!(fx.has_row(A, &first, &[]));
+
+    fx.with_free(ROOMY);
+    let made = fx.update(&hand);
+    assert!(matches!(made, RunOutcome::Published { .. }), "{made:?}");
+    assert_eq!(fx.served("plain/b"), next);
+    assert!(fx.has_row(A, &first, &[]));
+    assert!(!fx.pass(&mut worker, &hand, now + PASS_EVERY));
 }
 
 /// One repository is withdrawn and another has a file that waits, with a push
@@ -1078,7 +1195,7 @@ impl Fx {
 #[test]
 fn a_withdrawal_is_not_delayed_by_another_repositorys_addition_below_the_floor() {
     let _log = log_sink::shared();
-    for with_push in [false] {
+    for with_push in [false, true] {
         let t = tempfile::tempdir().unwrap();
         let root = t.path();
         let (a, first) = remote(root, "a", &[]);
@@ -1282,4 +1399,38 @@ fn the_index_role_runs_the_worker() {
     role.join().unwrap().unwrap();
     assert!(is_done.into_inner());
     assert!(fx.has_row(A, &main, &[]));
+}
+
+/// A daemon that starts below the floor with a push that waits: no run of it
+/// finds the index in order, and its worker begins all the same.
+#[test]
+fn the_worker_begins_below_the_floor_while_a_push_waits() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, first) = remote(root, "a", &[]);
+    let store = root.join("store");
+    file_index(&store, A, &first, "tool");
+    let mut fx = Fx::new(root, &[("a", &a)], &scip(root));
+    fx.sync();
+    {
+        let publisher = start(&fx.cfg.index_dir());
+        let hand = Hand::new(&publisher);
+        fx.update(&hand);
+        assert!(fx.worker(&hand).prepare(Instant::now()));
+    }
+    assert_eq!(staged(&fx).len(), 1);
+    std::fs::remove_file(filed(&store, A, &first).join("index.json")).unwrap();
+    let next = a.commit(Some(&first), &[&[FILES], MORE].concat());
+    a.set_ref("refs/heads/main", &next);
+    fx.sync();
+
+    let wake = Arc::new(Wake::default());
+    let role = index_loop_above(u64::MAX, &fx.cfg, &wake);
+    common::eventually(Duration::from_secs(60), "a sweep", || {
+        staged(&fx).is_empty().then_some(())
+    });
+    wake.stop();
+    role.join().unwrap().unwrap();
+    assert_eq!(fx.served(A), first);
 }
