@@ -93,7 +93,7 @@
 ///   seeded here so an upgraded store gets one too), `restore_pending`
 ///   (written into a backup copy and by `restore`; any writable open
 ///   resets permissions while it is present) and `restored_at` (when the
-///   last reset ran; sweeps before it count for nothing).
+///   last reset ran; which sweeps count since is V23's floor).
 /// - V8 `repo_sync_error` (security-gaps §3.3, TM-G8): the open sync error
 ///   of a repo whose latest fetch was refused by git's object checks.
 ///   `since` is the first failure (kept across retries); the row goes in
@@ -169,6 +169,17 @@
 ///   `last_agreed_as_of` is the `as_of` of the key's last observation (the
 ///   suspect read, then each agreeing read): an older read never agrees.
 ///   Cleared by a restore reset with the grants it refers to.
+/// - V23 `store_meta.restored_sweep_floor`: the newest `sweep_id` at the
+///   last restore reset, written with `restored_at`. A sweep began after the
+///   restore exactly when its id is larger. Before V23 its start was compared
+///   with `restored_at`, so with the clock behind at the restore the backup's
+///   own sweeps counted. A store restored before V23 gets the newest sweep
+///   that can be the backup's: begun before `restored_at`, or no later than
+///   the backup was taken (`taken_at` of the reset's alert). A store that has
+///   resynced since keeps its later sweeps and stays ready; one whose
+///   backup's sweeps were counted is not ready until its next sweep and
+///   round. When `taken_at` cannot be read, no sweep so far counts. A store
+///   that was never restored gets no row.
 pub const MIGRATIONS: &[&str] = &[
     V1,
     V2,
@@ -192,6 +203,7 @@ pub const MIGRATIONS: &[&str] = &[
     V_UNNAMEABLE,
     V_ENROLLED,
     V_DENY_PENDING,
+    V_RESTORED_SWEEP_FLOOR,
 ];
 
 /// The schema version that adds the enrolled tables (R124). Renumbering
@@ -664,4 +676,21 @@ CREATE TABLE perm_deny_pending (
     PRIMARY KEY (repo_key, unit_id, subject_kind, subject_id)
 );
 CREATE INDEX perm_deny_pending_host ON perm_deny_pending (host_id);
+"#;
+
+// `w.started_at <= NULL` is never true, so the unknown `taken_at` is its
+// own case. An id is the floor: every earlier row is under it too.
+const V_RESTORED_SWEEP_FLOOR: &str = r#"
+INSERT INTO store_meta (key, value)
+SELECT 'restored_sweep_floor',
+       CAST(COALESCE((SELECT MAX(w.sweep_id) FROM sweep w
+                       WHERE b.taken_at IS NULL
+                          OR w.started_at <= b.taken_at
+                          OR w.started_at < CAST(m.value AS INTEGER)), 0) AS TEXT)
+  FROM store_meta m,
+       (SELECT (SELECT CASE WHEN json_valid(a.detail)
+                            THEN CAST(json_extract(a.detail, '$.taken_at') AS INTEGER) END
+                  FROM alert a WHERE a.kind = 'restore'
+                 ORDER BY a.alert_id DESC LIMIT 1) AS taken_at) b
+ WHERE m.key = 'restored_at';
 "#;

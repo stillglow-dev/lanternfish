@@ -1039,6 +1039,7 @@ dependencies = [
  "roaring",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
 ]
@@ -1071,6 +1072,8 @@ dependencies = [
  "libc",
  "rand 0.9.5",
  "rand_chacha",
+ "serde",
+ "serde_json",
  "tempfile",
  "tree-sitter",
  "tree-sitter-c",

@@ -4,88 +4,144 @@
 //! job's copy step, a synced bucket). Its layout is the whole contract:
 //!
 //! ```text
-//! <store>/<repo id>/<commit>/<name>.scip
+//! <store>/.lanternfish-store                  written once by the operator
+//! <store>/<repo id>/<commit>/<name>.scip      one index each
+//! <store>/<repo id>/<commit>/index.json       written last
 //! ```
 //!
-//! `<repo id>` is the repository's id, one directory per `/`-separated
-//! part; `<commit>` is the full commit id the index was made from, in
-//! lowercase hex; `<name>` is free. Every `.scip` file of a commit is one
-//! index (one per language or build target).
+//! `<repo id>` is the repository's id as one directory name: `%` is written
+//! `%25` and `/` is written `%2F`. Were it one directory per part, whoever
+//! writes for `a` would also own `a/b`. `<commit>` is the full commit id the
+//! indexes were made from, in lowercase hex. The manifest names every index:
+//!
+//! ```json
+//! {"format": 1, "repo": "<repo id>", "commit": "<commit>",
+//!  "indexes": [{"name": "go.scip", "bytes": 123, "sha256": "<hex>",
+//!               "root": "services/api"}]}
+//! ```
+//!
+//! Each is an object with exactly these fields: one that is unknown, missing
+//! or there twice makes the manifest a bad one.
+//!
+//! `root` is the directory of the repository the index was made in, empty
+//! for its top. It is never used as a path of this machine.
 //!
 //! lanternfish only lists and reads. It never writes to a store and never
 //! deletes from it.
 //!
-//! What a store is trusted for: whoever can write to it decides what the
-//! precise tier says about that repository's files. It cannot make
-//! lanternfish show content, paths or repositories a caller could not
-//! already see; the files are read as hostile bytes ([`crate::scip`]).
+//! What a store is trusted for: whoever can write a commit's directory
+//! decides what the precise tier says about that commit's files, and what is
+//! there is disclosed to every reader of the commit, as a checked-in file
+//! would be. It cannot make lanternfish show content, paths or repositories
+//! a caller could not already see; the files are read as hostile bytes
+//! ([`crate::scip`]).
 //!
-//! A commit without a directory has no index, which is the ordinary case
-//! and not an error. So has one whose directory, or a directory above it
-//! inside the store, is something else in its place, a symlink or a file:
-//! it is not followed, and the listing is empty. A store whose own
-//! directory is missing is an error ([`StoreError::NoStore`]). In a
-//! commit's directory, an entry named `*.scip` that is not an index to
-//! read (a symlink, a name that is not UTF-8, a file over the size limit)
-//! is said per file, and too many of them refuse the listing.
+//! # What is said
+//!
+//! - The store has no marker, or is not there: [`StoreError::Unavailable`].
+//!   A bucket that is not mounted looks like an empty directory, and must
+//!   not look like a store without indexes.
+//! - The commit has no directory: [`Found::None`], the ordinary case. So has
+//!   one whose directory, or its repository's, is something else in its
+//!   place, a symlink or a file: it is not followed.
+//! - The directory is there and is not (yet) what its manifest says:
+//!   [`Found::Waiting`] with the reason. Nothing of it is used.
+//! - Otherwise [`Found::Ready`]. The sizes agree by then; that the bytes do
+//!   is for whoever reads them to check, against [`ListedIndex::sha256`].
 //!
 //! Every directory is opened from the one above it and every file from its
 //! directory, by descriptor and without following a link, and what was
 //! opened is what is looked at: a writer that swaps a name between two
-//! steps gains nothing. The store's own directory is the operator's and
-//! may be a link.
+//! steps gains nothing. A file is opened by the name the directory's listing
+//! gave, never by the manifest's. The store's own directory is the
+//! operator's and may be a link.
 
 use std::ffi::{CStr, CString, OsStr, OsString};
+use std::fmt;
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read};
+use std::marker::PhantomData;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-/// Most `.scip` files of one commit.
-pub const MAX_COMMIT_INDEXES: usize = 64;
+use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Deserializer, MapAccess, Visitor};
 
-/// Why a listing or a read was refused.
+/// The file that says a directory is a store.
+pub const MARKER: &str = ".lanternfish-store";
+/// The manifest of a commit's directory.
+pub const MANIFEST: &str = "index.json";
+/// Most indexes of one commit.
+pub const MAX_COMMIT_INDEXES: usize = 64;
+/// Most entries, of any name, of one commit's directory.
+pub const MAX_COMMIT_ENTRIES: usize = 4096;
+/// Most bytes of a manifest.
+pub const MAX_MANIFEST_BYTES: u64 = 1 << 20;
+/// Most bytes of an index's root.
+pub const MAX_ROOT_BYTES: usize = 4096;
+/// Most bytes of a directory or file name.
+const MAX_NAME_BYTES: usize = 255;
+/// The manifest format read.
+const FORMAT: u64 = 1;
+
+/// Why a store or a commit could not be looked at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
     /// The repository id or the commit id cannot name a store directory.
     BadName(&'static str),
-    /// The commit's directory holds more than [`MAX_COMMIT_INDEXES`]
-    /// indexes.
-    TooMany,
-    /// The store's own directory does not exist. A commit without an index
-    /// is an empty listing; this is a store that is not there.
-    NoStore,
+    /// The repository id, encoded, is over 255 bytes: no directory can have
+    /// that name.
+    NameTooLong,
+    /// The store's directory does not exist or has no marker.
+    Unavailable,
     /// The store could not be read (the text is for the operator).
     Io(String),
 }
 
-/// Why one file of a commit's directory is not an index to read.
+/// Why nothing of a commit's directory is used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Refused {
-    /// A symlink, a directory or another non-regular file named `*.scip`.
-    NotAFile,
-    /// Over the size limit.
-    TooLarge,
-    /// A name that is not UTF-8.
-    BadName,
+pub enum Wait {
+    /// No manifest: it is written last.
+    NoManifest,
+    /// A manifest that breaks a rule (the text says which).
+    BadManifest(&'static str),
+    /// A listed file is missing, is no regular file, or has another size or
+    /// hash.
+    NotWhole,
+    /// A `.scip` file the manifest does not list.
+    Unlisted,
+    /// More than [`MAX_COMMIT_ENTRIES`] entries.
+    TooManyEntries,
 }
 
-/// One entry of a commit's directory that ends in `.scip`.
+/// One index of a manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoreEntry {
-    /// The file name, lossy when it is not UTF-8.
+pub struct ListedIndex {
     pub name: String,
-    /// Its size in bytes (zero when it is not a regular file).
     pub bytes: u64,
-    /// Why it is not read; none for an index.
-    pub refused: Option<Refused>,
-    /// Where it was listed: the store, the directories under it down to
-    /// the commit's, and the name as it is.
-    root: PathBuf,
-    dirs: Vec<String>,
-    file: OsString,
+    pub sha256: [u8; 32],
+    /// Canonical and relative; empty for the repository's top.
+    pub root: String,
+}
+
+/// A commit's directory that agrees with its manifest, held open.
+#[derive(Debug)]
+pub struct Commit {
+    dir: File,
+    /// By name, each with the name its directory gave.
+    indexes: Vec<(ListedIndex, OsString)>,
+}
+
+/// What a store has for a commit.
+#[derive(Debug)]
+pub enum Found {
+    /// No directory: no index.
+    None,
+    Waiting(Wait),
+    Ready(Commit),
 }
 
 /// A directory store.
@@ -98,22 +154,20 @@ fn io(e: std::io::Error) -> StoreError {
     StoreError::Io(e.to_string())
 }
 
-/// Whether `repo` can be laid out as directories: `/`-separated parts,
-/// none empty, `.` or `..`, none with a backslash, a NUL or a control
-/// character.
-fn repo_parts(repo: &str) -> Result<Vec<&str>, StoreError> {
-    if repo.is_empty() || repo.len() > 1024 {
+/// The one directory name of `repo`. Its `/`-separated parts are none empty,
+/// `.` or `..`, and none has a backslash, a NUL or a control character.
+fn repo_dir(repo: &str) -> Result<String, StoreError> {
+    let ok = repo.split('/').all(|p| {
+        !p.is_empty() && p != "." && p != ".." && !p.chars().any(|c| c == '\\' || c.is_control())
+    });
+    if !ok {
         return Err(StoreError::BadName("repo id"));
     }
-    let parts: Vec<&str> = repo.split('/').collect();
-    let ok = parts.iter().all(|p| {
-        !p.is_empty() && *p != "." && *p != ".." && !p.chars().any(|c| c == '\\' || c.is_control())
-    });
-    if ok {
-        Ok(parts)
-    } else {
-        Err(StoreError::BadName("repo id"))
+    let name = repo.replace('%', "%25").replace('/', "%2F");
+    if name.len() > MAX_NAME_BYTES {
+        return Err(StoreError::NameTooLong);
     }
+    Ok(name)
 }
 
 /// A full commit id: 40 (SHA-1) or 64 (SHA-256) lowercase hex digits.
@@ -159,9 +213,9 @@ fn open_at(dir: &File, name: &OsStr, flags: libc::c_int) -> std::io::Result<File
     }
 }
 
-/// The names in the directory `list` that end in `.scip`, no more than
-/// `most`. An error is never taken for the end of the list.
-fn index_names(list: File, most: usize) -> std::io::Result<Vec<OsString>> {
+/// The names in the directory `list`, no more than `most`. An error is never
+/// taken for the end of the list.
+fn names_in(list: File, most: usize) -> std::io::Result<Vec<OsString>> {
     let mut names = Vec::new();
     // SAFETY: the stream owns the descriptor that `into_raw_fd` gives up, or
     // it is closed here; it is used by this thread alone and closed once. An
@@ -191,7 +245,7 @@ fn index_names(list: File, most: usize) -> std::io::Result<Vec<OsString>> {
                 break;
             }
             let name = CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes();
-            if name.ends_with(b".scip") {
+            if name != b"." && name != b".." {
                 names.push(OsStr::from_bytes(name).to_owned());
             }
         }
@@ -201,8 +255,8 @@ fn index_names(list: File, most: usize) -> std::io::Result<Vec<OsString>> {
 }
 
 /// Whether `name` in the open directory `dir` is a regular file, and its
-/// size; none when nothing has that name any more. A link is not followed, and nothing is opened: an index that
-/// cannot be read is still listed.
+/// size; none when nothing has that name (any more). A link is not followed
+/// and nothing is opened.
 fn look_at(dir: &File, name: &OsStr) -> std::io::Result<Option<(bool, u64)>> {
     let name = CString::new(name.as_bytes())?;
     // SAFETY: `dir` is open, `name` ends in a NUL, and zeros are a `stat`,
@@ -223,79 +277,241 @@ fn look_at(dir: &File, name: &OsStr) -> std::io::Result<Option<(bool, u64)>> {
     Ok(Some((file, if file { st.st_size as u64 } else { 0 })))
 }
 
+/// The bytes of the regular file `name` of `dir`; none when that is no
+/// regular file (any more) or holds more than `most` bytes.
+fn read_file(dir: &File, name: &OsStr, most: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let file = match open_at(dir, name, 0) {
+        Ok(f) => f,
+        // Gone, or a link.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ELOOP)) => {
+            return Ok(None);
+        }
+        // What cannot be opened at all, as a socket, is known by its type:
+        // the error for it is another on each system.
+        Err(e) => {
+            return match look_at(dir, name) {
+                Ok(None | Some((false, _))) => Ok(None),
+                _ => Err(e),
+            };
+        }
+    };
+    // Of what was opened, not of what the name is by now.
+    if !file.metadata()?.file_type().is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take(most.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= most).then_some(bytes))
+}
+
+// ---------------------------------------------------------------- manifest
+
+/// A `T` written as a JSON object. serde also takes a struct from an array of
+/// its values in order; a manifest names each.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Object<T>, D::Error> {
+        struct Fields<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Object<T>, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        d.deserialize_map(Fields(PhantomData))
+    }
+}
+
+// An unknown field is refused, and so is a field written twice.
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawManifest {
+    format: u64,
+    repo: String,
+    commit: String,
+    indexes: Vec<Object<RawIndex>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIndex {
+    name: String,
+    bytes: u64,
+    sha256: String,
+    root: String,
+}
+
+fn name_ok(name: &str) -> bool {
+    name.ends_with(".scip")
+        && name.len() <= MAX_NAME_BYTES
+        && !name
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c.is_control())
+}
+
+fn root_ok(root: &str) -> bool {
+    root.is_empty()
+        || root.len() <= MAX_ROOT_BYTES
+            && !root.chars().any(char::is_control)
+            && root
+                .split('/')
+                .all(|p| !p.is_empty() && p != "." && p != "..")
+}
+
+/// 64 lowercase hex digits.
+fn sha256_of(hex: &str) -> Option<[u8; 32]> {
+    let digit = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    if hex.len() != 64 {
+        return None;
+    }
+    for (o, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+        *o = digit(pair[0])? << 4 | digit(pair[1])?;
+    }
+    Some(out)
+}
+
+/// The indexes `bytes` lists for `commit` of `repo`, by name; the rule it
+/// breaks when it is no such manifest.
+fn manifest(bytes: &[u8], repo: &str, commit: &str) -> Result<Vec<ListedIndex>, &'static str> {
+    let raw: Object<RawManifest> = serde_json::from_slice(bytes).map_err(|_| "not a manifest")?;
+    let raw = raw.0;
+    if raw.format != FORMAT {
+        return Err("format");
+    }
+    if raw.repo != repo {
+        return Err("another repository");
+    }
+    if raw.commit != commit {
+        return Err("another commit");
+    }
+    if raw.indexes.len() > MAX_COMMIT_INDEXES {
+        return Err("too many indexes");
+    }
+    let mut out = Vec::with_capacity(raw.indexes.len());
+    for Object(i) in raw.indexes {
+        if !name_ok(&i.name) {
+            return Err("index name");
+        }
+        if !root_ok(&i.root) {
+            return Err("root");
+        }
+        out.push(ListedIndex {
+            sha256: sha256_of(&i.sha256).ok_or("sha256")?,
+            name: i.name,
+            bytes: i.bytes,
+            root: i.root,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    if out.windows(2).any(|w| w[0].name == w[1].name) {
+        return Err("a name twice");
+    }
+    Ok(out)
+}
+
+impl Commit {
+    /// The indexes the manifest lists, by name.
+    pub fn indexes(&self) -> impl Iterator<Item = &ListedIndex> {
+        self.indexes.iter().map(|(i, _)| i)
+    }
+
+    /// The bytes of the index `name`, read once. None when the file is not
+    /// the regular file of the listed size any more: the commit waits. Their
+    /// hash is the caller's to check. The caller also bounds
+    /// [`ListedIndex::bytes`] first: that much is held in memory.
+    pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let (index, file) = self
+            .indexes
+            .iter()
+            .find(|(i, _)| i.name == name)
+            .ok_or(StoreError::BadName("index name"))?;
+        let bytes = read_file(&self.dir, file, index.bytes).map_err(io)?;
+        Ok(bytes.filter(|b| b.len() as u64 == index.bytes))
+    }
+}
+
 impl DirStore {
     /// A store at `root`. The directory is not touched here.
     pub fn new(root: impl Into<PathBuf>) -> DirStore {
         DirStore { root: root.into() }
     }
 
-    /// The `.scip` entries of `commit` of `repo`, by name. Empty when the
-    /// commit (or the repository) has no directory. `max_bytes` is the
-    /// largest index that will be read.
-    pub fn list(
-        &self,
-        repo: &str,
-        commit: &str,
-        max_bytes: u64,
-    ) -> Result<Vec<StoreEntry>, StoreError> {
-        let parts = repo_parts(repo)?;
+    /// What the store has for `commit` of `repo`.
+    pub fn commit(&self, repo: &str, commit: &str) -> Result<Found, StoreError> {
+        let repo_dir = repo_dir(repo)?;
         if !commit_ok(commit) {
             return Err(StoreError::BadName("commit id"));
         }
-        let dirs: Vec<String> = parts
-            .into_iter()
-            .chain([commit])
-            .map(str::to_string)
-            .collect();
-        let Some(dir) = self.open_dir(&dirs)? else {
-            return Ok(Vec::new());
+        let Some(dir) = self.open_dir(&[&repo_dir, commit])? else {
+            return Ok(Found::None);
         };
         let list = dir.try_clone().map_err(io)?;
-        let names = index_names(list, MAX_COMMIT_INDEXES + 1).map_err(io)?;
-        if names.len() > MAX_COMMIT_INDEXES {
-            return Err(StoreError::TooMany);
+        let names = names_in(list, MAX_COMMIT_ENTRIES + 1).map_err(io)?;
+        if names.len() > MAX_COMMIT_ENTRIES {
+            return Ok(Found::Waiting(Wait::TooManyEntries));
         }
-        let mut out = Vec::new();
-        for file in names {
-            // Deleted since its name was read: no entry of the commit.
-            let Some((regular, bytes)) = look_at(&dir, &file).map_err(io)? else {
-                continue;
-            };
-            let refused = if !regular {
-                Some(Refused::NotAFile)
-            } else if file.to_str().is_none() {
-                Some(Refused::BadName)
-            } else if bytes > max_bytes {
-                Some(Refused::TooLarge)
-            } else {
-                None
-            };
-            out.push(StoreEntry {
-                name: file.to_string_lossy().into_owned(),
-                bytes,
-                refused,
-                root: self.root.clone(),
-                dirs: dirs.clone(),
-                file,
-            });
+        if !names.iter().any(|n| n == MANIFEST) {
+            return Ok(Found::Waiting(Wait::NoManifest));
         }
-        out.sort_by(|a, b| (&a.name, &a.file).cmp(&(&b.name, &b.file)));
-        Ok(out)
+        let bytes = read_file(&dir, OsStr::new(MANIFEST), MAX_MANIFEST_BYTES).map_err(io)?;
+        let listed = match bytes
+            .ok_or("no regular file, or too large")
+            .and_then(|b| manifest(&b, repo, commit))
+        {
+            Ok(l) => l,
+            Err(rule) => return Ok(Found::Waiting(Wait::BadManifest(rule))),
+        };
+        // A name that is not UTF-8 is no listed one.
+        let is_listed = |n: &OsString| {
+            n.to_str()
+                .is_some_and(|n| listed.binary_search_by(|i| i.name.as_str().cmp(n)).is_ok())
+        };
+        if names
+            .iter()
+            .any(|n| n.as_bytes().ends_with(b".scip") && !is_listed(n))
+        {
+            return Ok(Found::Waiting(Wait::Unlisted));
+        }
+        let mut indexes = Vec::with_capacity(listed.len());
+        for index in listed {
+            let Some(file) = names.iter().find(|n| **n == *index.name) else {
+                return Ok(Found::Waiting(Wait::NotWhole));
+            };
+            if look_at(&dir, file).map_err(io)? != Some((true, index.bytes)) {
+                return Ok(Found::Waiting(Wait::NotWhole));
+            }
+            indexes.push((index, file.clone()));
+        }
+        Ok(Found::Ready(Commit { dir, indexes }))
     }
 
     /// The directory `dirs` of the store, opened one real directory at a
     /// time: a symlink on the way would let a writer of one repository's
     /// directory stand in for another's. None when a part is missing or
-    /// is no directory.
-    fn open_dir(&self, dirs: &[String]) -> Result<Option<File>, StoreError> {
+    /// is no directory. The marker is looked for in the directory opened.
+    fn open_dir(&self, dirs: &[&str]) -> Result<Option<File>, StoreError> {
         let mut dir = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
             .open(&self.root)
             .map_err(|e| match e.kind() {
-                ErrorKind::NotFound => StoreError::NoStore,
+                ErrorKind::NotFound => StoreError::Unavailable,
                 _ => io(e),
             })?;
+        let marker = look_at(&dir, OsStr::new(MARKER)).map_err(io)?;
+        if !matches!(marker, Some((true, _))) {
+            return Err(StoreError::Unavailable);
+        }
         for part in dirs {
             dir = match open_at(&dir, OsStr::new(part), libc::O_DIRECTORY) {
                 Ok(d) => d,
@@ -312,36 +528,6 @@ impl DirStore {
             };
         }
         Ok(Some(dir))
-    }
-
-    /// The bytes of an entry that [`DirStore::list`] did not refuse, and
-    /// their BLAKE3 hash. A file that grew past `max_bytes` since the
-    /// listing is refused, not cut.
-    pub fn read(
-        &self,
-        entry: &StoreEntry,
-        max_bytes: u64,
-    ) -> Result<(Vec<u8>, [u8; 32]), StoreError> {
-        if entry.refused.is_some() || entry.root != self.root {
-            return Err(StoreError::BadName("entry"));
-        }
-        let Some(dir) = self.open_dir(&entry.dirs)? else {
-            return Err(StoreError::Io("the commit's directory is gone".into()));
-        };
-        let file = open_at(&dir, &entry.file, 0).map_err(io)?;
-        // Of what was opened, not of what the name is by now.
-        if !file.metadata().map_err(io)?.file_type().is_file() {
-            return Err(StoreError::Io("not a regular file".into()));
-        }
-        let mut bytes = Vec::new();
-        file.take(max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(io)?;
-        if bytes.len() as u64 > max_bytes {
-            return Err(StoreError::Io("grew past the size limit".into()));
-        }
-        let hash = *blake3::hash(&bytes).as_bytes();
-        Ok((bytes, hash))
     }
 
     /// The store's root.

@@ -22,6 +22,9 @@ test = false
 anyhow = { workspace = true }
 blake3 = { workspace = true }
 libc = { workspace = true }
+# The index store's manifest (`scip_store`).
+serde = { workspace = true }
+serde_json = { workspace = true }
 tree-sitter = { workspace = true }
 tree-sitter-rust = { workspace = true }
 tree-sitter-go = { workspace = true }

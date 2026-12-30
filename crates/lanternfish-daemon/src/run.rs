@@ -116,6 +116,8 @@ struct Ops {
     hosts: Vec<String>,
     /// Set once the restored store has resynced (or was never restored).
     resynced: AtomicBool,
+    /// Since when the clock high-water mark could not be raised.
+    mark_failing: Arc<Mutex<Option<Instant>>>,
     /// `max_staleness` per configured host, and the default (seconds).
     staleness: Staleness,
     /// `[index]`'s content rules (what the index role builds under), when
@@ -277,6 +279,22 @@ fn raise_high_water(
     Ok(now)
 }
 
+/// [`raise_high_water`], and `failing` keeps when raises began to fail
+/// (`None` again after one that works), for `/readyz` and `/metrics`.
+fn raise_high_water_noted(
+    store_path: &std::path::Path,
+    last: &mut Option<(UnixMillis, Instant)>,
+    failing: &Mutex<Option<Instant>>,
+) -> Result<Option<UnixMillis>> {
+    let r = raise_high_water(store_path, last);
+    let mut since = failing.lock().unwrap_or_else(|e| e.into_inner());
+    *since = match &r {
+        Ok(_) => None,
+        Err(_) => since.or_else(|| Some(Instant::now())),
+    };
+    r
+}
+
 /// Seconds the wall clock is behind the clock high-water mark (0 when not
 /// behind; `None`: no mark yet) (review M-A).
 fn clock_behind_mark_s(mark: Option<UnixMillis>, wall: UnixMillis) -> Option<u64> {
@@ -328,7 +346,12 @@ const FRESHNESS_CHECK_S: u64 = 60;
 /// hourly while it lasts (F2, perm-freshness). Every process runs it: the
 /// sync role's own, and a serve-only one that would otherwise only see
 /// refusals.
-fn freshness_watch(store_path: PathBuf, st: Staleness, stop: Arc<AtomicBool>) {
+fn freshness_watch(
+    store_path: PathBuf,
+    st: Staleness,
+    mark_failing: Arc<Mutex<Option<Instant>>>,
+    stop: Arc<AtomicBool>,
+) {
     let mut warned = BTreeMap::new();
     let mut unreadable = None;
     let mut raised = None;
@@ -337,7 +360,7 @@ fn freshness_watch(store_path: PathBuf, st: Staleness, stop: Arc<AtomicBool>) {
         // The clock high-water mark (review L1); a failure only leaves the
         // mark where it is (the protection weakens, nothing is granted).
         let now = UnixMillis::now();
-        match raise_high_water(&store_path, &mut raised) {
+        match raise_high_water_noted(&store_path, &mut raised, &mark_failing) {
             Ok(mark) => {
                 let behind = clock_behind_mark_s(mark, now);
                 if first {
@@ -703,6 +726,10 @@ impl OpsSource for Ops {
             .clock_high_water()
             .ok()?;
         clock_mark_lag_s(mark, UnixMillis::now())
+    }
+    fn clock_mark_failing_s(&self) -> Option<u64> {
+        let since = *self.mark_failing.lock().unwrap_or_else(|e| e.into_inner());
+        since.map(|t| t.elapsed().as_secs())
     }
     fn outbox_status(&self) -> Option<lanternfish_scm::store::OutboxCounts> {
         outbox_status(&self.store_path)
@@ -1323,6 +1350,7 @@ pub fn run(cfg: Config) -> Result<()> {
     let not_ready = has(Role::Serve).then(|| Arc::new(Mutex::new(Some("waiting"))));
     let static_refused = Arc::new(AtomicU64::new(0));
     let enroll_refused = Arc::new(crate::enroll::EnrollCounters::default());
+    let mark_failing = Arc::new(Mutex::new(None));
     let ops_src: Arc<dyn OpsSource> = Arc::new(Ops {
         graph_writes,
         gerrit_hosts,
@@ -1338,6 +1366,7 @@ pub fn run(cfg: Config) -> Result<()> {
         not_ready: not_ready.clone(),
         hosts: cfg.hosts.iter().map(|h| h.id.clone()).collect(),
         resynced: AtomicBool::new(false),
+        mark_failing: mark_failing.clone(),
         staleness: Staleness::of(&cfg),
         configured_rules: has(Role::Index).then(|| cfg.content_rules()).transpose()?,
         rank: has(Role::Serve).then(|| cfg.serve.rank.core()),
@@ -1357,7 +1386,7 @@ pub fn run(cfg: Config) -> Result<()> {
         let (path, st, stop) = (cfg.store_path(), Staleness::of(&cfg), stop.clone());
         std::thread::Builder::new()
             .name("freshness".into())
-            .spawn(move || freshness_watch(path, st, stop))?;
+            .spawn(move || freshness_watch(path, st, mark_failing, stop))?;
     }
     let ops_app = ops::router(
         ops_src,
@@ -3710,6 +3739,30 @@ mod freshness_tests {
             "lf_perm_evidence_age_seconds{host=\"gl\"} -1",
             "{r:?}"
         );
+    }
+
+    /// A raise of the clock mark that fails is kept from its first failure
+    /// until one works.
+    #[test]
+    fn a_failing_clock_mark_is_noted_until_a_raise_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sqlite");
+        let failing = Mutex::new(None);
+        let mut last = None;
+        // A directory in the store's place: it cannot be opened.
+        std::fs::create_dir(&path).unwrap();
+        assert!(raise_high_water_noted(&path, &mut last, &failing).is_err());
+        let since = *failing.lock().unwrap();
+        assert!(since.is_some());
+        assert!(raise_high_water_noted(&path, &mut last, &failing).is_err());
+        assert_eq!(*failing.lock().unwrap(), since, "the first failure");
+        std::fs::remove_dir(&path).unwrap();
+        assert!(
+            raise_high_water_noted(&path, &mut last, &failing)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(*failing.lock().unwrap(), None);
     }
 
     /// Review L-i: how far the mark trails the wall clock.

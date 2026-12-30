@@ -6,8 +6,9 @@
 //! and keeps only what navigation uses: per document the path, the
 //! position encoding, each occurrence's range, symbol and roles, and the
 //! relationships between symbols. Everything else (documentation, hover
-//! text, diagnostics, the document text, the build machine's project
-//! root) is skipped unread.
+//! text, diagnostics, the build machine's project root) is skipped unread. Of
+//! a document's text only its length and hash are kept, to compare it with
+//! a file.
 //!
 //! Three outcomes, never a silent partial one:
 //!
@@ -36,29 +37,16 @@
 //! a well-formed index with fewer of them: this reader alone cannot tell,
 //! and returns the documents that are there.
 //!
-//! # Not decided
+//! # What the caller settles
 //!
-//! Nothing calls this module or [`crate::scip_store`] yet. Before
-//! anything does, these must be settled:
-//!
-//! - **Whole files.** How a copied index file is known to be whole (a
-//!   size, a hash or a marker written beside it), since a cut between
-//!   documents is not seen here.
-//! - **Stale indexes and the project root.** The index's `project_root`
-//!   is not read. An index made in a subdirectory has paths relative to
-//!   it, so a document can bind to a file of the same name at the
-//!   repository's root. Nor is it known that an index was made from the
-//!   commit it is filed under.
-//! - **Ranges that match other text.** Binding checks that a range lands,
-//!   not that the text there is the symbol's name: an index of other
-//!   bytes can bind when its ranges happen to fit.
-//! - **Conventions of each indexer.** Whether a UTF-8 mark at the start
-//!   counts as a character, and what ends a line besides `\n` and `\r\n`
-//!   (a lone `\r`, U+2028).
-//! - **The storage key.** Never the blob alone: identical bytes in another
-//!   place, or built against other versions, can resolve to other symbols.
-//! - **Memory.** The limits count occurrences and relationships; how much
-//!   memory an index at every limit at once may take is not bounded.
+//! That a file is whole and is the one meant (its store's manifest,
+//! [`crate::scip_store`]); which file a document is of, and whether it was
+//! made from those bytes; what an indexer's conventions do to a position (a
+//! byte-order mark, line ends besides `\n` and `\r\n`); and the key under
+//! which anything is stored. Never the blob alone: identical bytes in
+//! another place, or built against other versions, can resolve to other
+//! symbols. The limits count things: how much memory an index at every
+//! limit at once may take is not bounded here.
 
 use std::collections::HashSet;
 
@@ -83,6 +71,8 @@ pub struct ScipLimits {
     pub symbol_bytes: usize,
     /// Most bytes of a document path.
     pub path_bytes: usize,
+    /// Most bytes of one document's message.
+    pub doc_bytes: usize,
 }
 
 impl Default for ScipLimits {
@@ -96,6 +86,7 @@ impl Default for ScipLimits {
             relationships: 256,
             symbol_bytes: 4096,
             path_bytes: 4096,
+            doc_bytes: 64 << 20,
         }
     }
 }
@@ -129,6 +120,39 @@ pub enum PositionEncoding {
     Utf16,
     /// Code points.
     Utf32,
+}
+
+/// The encoding of the files on disk, as the metadata declares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextEncoding {
+    /// Not said.
+    #[default]
+    Unspecified,
+    Utf8,
+    Utf16,
+    /// A value the schema does not name.
+    Unknown,
+}
+
+/// A document's own copy of its file, by length and BLAKE3 hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextDigest {
+    len: usize,
+    hash: [u8; 32],
+}
+
+impl TextDigest {
+    fn of(text: &[u8]) -> TextDigest {
+        TextDigest {
+            len: text.len(),
+            hash: *blake3::hash(text).as_bytes(),
+        }
+    }
+
+    /// Whether the text is `content`, byte for byte.
+    pub fn is(&self, content: &[u8]) -> bool {
+        self.len == content.len() && *self == TextDigest::of(content)
+    }
 }
 
 /// A half-open range, 0-based lines and characters.
@@ -193,6 +217,9 @@ pub struct ScipDocument {
     pub symbols: Vec<ScipSymbol>,
     /// Occurrences without a symbol (highlighting only), not kept.
     pub unnamed: u64,
+    /// The document's text, when it has one. An empty one is proto3's "not
+    /// set".
+    pub text: Option<TextDigest>,
 }
 
 /// Why a document was dropped whole.
@@ -213,7 +240,8 @@ pub enum DropReason {
     TooMany,
 }
 
-/// A dropped document: its path when that was readable.
+/// A dropped document: its path when that was readable, cut to 256 bytes
+/// when the path itself is why ([`DropReason::BadPath`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dropped {
     pub path: Option<String>,
@@ -227,6 +255,7 @@ pub struct ScipIndex {
     /// bytes): for the operator, never for a caller.
     pub tool_name: String,
     pub tool_version: String,
+    pub text_encoding: TextEncoding,
     pub documents: Vec<ScipDocument>,
     pub dropped: Vec<Dropped>,
 }
@@ -345,6 +374,7 @@ struct DocState {
     occurrences: Vec<ScipOccurrence>,
     symbols: Vec<ScipSymbol>,
     unnamed: u64,
+    text: Option<TextDigest>,
     bad: Option<DropReason>,
 }
 
@@ -543,8 +573,12 @@ fn document(b: &[u8], limits: &ScipLimits, total: &mut usize) -> Result<DocState
         occurrences: Vec::new(),
         symbols: Vec::new(),
         unnamed: 0,
+        text: None,
         bad: None,
     };
+    if b.len() > limits.doc_bytes {
+        doc.fail(DropReason::TooMany);
+    }
     let mut w = Wire::new(b);
     while let Some((f, val)) = w.field()? {
         match f {
@@ -565,6 +599,13 @@ fn document(b: &[u8], limits: &ScipLimits, total: &mut usize) -> Result<DocState
                 }
             }
             3 => symbol_info(bytes(val)?, limits, &mut doc)?,
+            5 => {
+                let text = bytes(val)?;
+                // No more hashing than a document may hold.
+                if doc.bad.is_none() {
+                    doc.text = (!text.is_empty()).then(|| TextDigest::of(text));
+                }
+            }
             6 => {
                 doc.encoding = match int(val)? {
                     0 => Some(PositionEncoding::Unspecified),
@@ -577,7 +618,7 @@ fn document(b: &[u8], limits: &ScipLimits, total: &mut usize) -> Result<DocState
                     }
                 };
             }
-            // The language and the text are strings this reader skips.
+            // The language is a string this reader skips.
             _ => {}
         }
     }
@@ -622,15 +663,26 @@ pub fn read(bytes_in: &[u8], limits: &ScipLimits) -> Result<ScipIndex, ScipError
                 metadata = true;
                 let mut m = Wire::new(bytes(val)?);
                 while let Some((mf, mv)) = m.field()? {
-                    if mf == 2 {
-                        let mut t = Wire::new(bytes(mv)?);
-                        while let Some((tf, tv)) = t.field()? {
-                            match tf {
-                                1 => out.tool_name = label(bytes(tv)?),
-                                2 => out.tool_version = label(bytes(tv)?),
-                                _ => {}
+                    match mf {
+                        2 => {
+                            let mut t = Wire::new(bytes(mv)?);
+                            while let Some((tf, tv)) = t.field()? {
+                                match tf {
+                                    1 => out.tool_name = label(bytes(tv)?),
+                                    2 => out.tool_version = label(bytes(tv)?),
+                                    _ => {}
+                                }
                             }
                         }
+                        4 => {
+                            out.text_encoding = match int(mv)? {
+                                0 => TextEncoding::Unspecified,
+                                1 => TextEncoding::Utf8,
+                                2 => TextEncoding::Utf16,
+                                _ => TextEncoding::Unknown,
+                            };
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -659,7 +711,10 @@ pub fn read(bytes_in: &[u8], limits: &ScipLimits) -> Result<ScipIndex, ScipError
                         total = before;
                         // A path that broke a rule is shown cut, never
                         // whole: it may be megabytes.
-                        let path = path.map(|p| label(p.as_bytes()));
+                        let path = match reason {
+                            DropReason::BadPath => path.map(|p| label(p.as_bytes())),
+                            _ => path,
+                        };
                         out.dropped.push(Dropped { path, reason });
                     }
                     (None, Some(path)) => {
@@ -670,6 +725,7 @@ pub fn read(bytes_in: &[u8], limits: &ScipLimits) -> Result<ScipIndex, ScipError
                             occurrences: d.occurrences,
                             symbols: d.symbols,
                             unnamed: d.unnamed,
+                            text: d.text,
                         });
                     }
                     (None, None) => unreachable!("a document without a path is dropped"),
