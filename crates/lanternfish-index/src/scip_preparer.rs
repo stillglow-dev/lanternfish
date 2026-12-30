@@ -45,6 +45,17 @@
 //! is kept is which files were asked for or staged ([`Expected`]), and each is
 //! compared with what the store has then.
 //!
+//! # Known limits
+//!
+//! - **A state of the store that does not end keeps the row without bound**: a
+//!   manifest that names another repository or commit, one that cannot be
+//!   parsed, or a read error that every pass meets. The operator is told once in
+//!   each pass, and nothing else ends it. To withdraw the row, delete the
+//!   manifest, or have it list no index.
+//! - **While the serving table cannot be read there is no request**, for as long
+//!   as that lasts, so nothing is withdrawn meanwhile either. The worker that
+//!   calls this must never let that block an ordinary index update.
+//!
 //! # What costs what
 //!
 //! - **A commit** whose index is refused or cannot be read costs no other commit
