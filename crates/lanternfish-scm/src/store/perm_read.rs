@@ -3540,6 +3540,79 @@ mod tests {
         );
     }
 
+    /// A floor that is no sweep id counts as no floor: nothing has run since
+    /// the restore. (A CAST would read most of these as 0, before every
+    /// sweep of the backup.) The error names the key, not the value.
+    #[test]
+    fn a_floor_that_is_no_sweep_id_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = restored(dir.path(), 10 * DAY, 11 * DAY);
+        for h in HOSTS {
+            swept(&mut s, h, "repo", 12 * DAY);
+            swept(&mut s, h, "user", 12 * DAY);
+        }
+        let open_pass = s
+            .begin_sweep(&hid("ga"), "sync", "repo", UnixMillis(13 * DAY))
+            .unwrap();
+        let set = |s: &Store, v: &dyn rusqlite::ToSql| {
+            let n = s.conn.execute(
+                "UPDATE store_meta SET value = ?1 WHERE key = 'restored_sweep_floor'",
+                [v],
+            );
+            assert_eq!(n.unwrap(), 1);
+        };
+        let seen = |s: &Store| {
+            (
+                s.unfinished_repo_sweep(&hid("ga")).unwrap().map(|p| p.0),
+                s.perm_facts(&p("alice")).unwrap().hosts[&hid("ga")].last_repo_sweep,
+                s.perm_freshness().unwrap()[&hid("ga")].last_repo_sweep,
+            )
+        };
+        let at = Some(UnixMillis(12 * DAY));
+        assert_eq!(seen(&s), (Some(open_pass), at, at));
+        assert_eq!(s.unreadable_restore_floor().unwrap(), None);
+        let sound: String = s
+            .conn
+            .query_row(
+                "SELECT value FROM store_meta WHERE key = 'restored_sweep_floor'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let bad: [&dyn rusqlite::ToSql; 9] = [
+            &"evil\u{1b}[31m",
+            &"-1",
+            &"",
+            &"9223372036854775808",
+            &"99999999999999999999999",
+            &"3 sweeps",
+            &" 3",
+            &"3\0",
+            &b"3".as_slice(),
+        ];
+        for (i, v) in bad.into_iter().enumerate() {
+            set(&s, v);
+            assert_eq!(seen(&s), (None, None, None), "{i}");
+            assert_eq!(
+                s.unreadable_restore_floor().unwrap(),
+                Some("restored_sweep_floor"),
+                "{i}"
+            );
+            let e = s.restore_status().unwrap_err().to_string();
+            assert!(e.contains("restored_sweep_floor"), "{i}: {e}");
+            assert!(!e.contains("evil") && !e.contains('\u{1b}'), "{i}: {e}");
+        }
+        // Nor does it count where the time of the restore is gone too.
+        s.conn
+            .execute("DELETE FROM store_meta WHERE key = 'restored_at'", [])
+            .unwrap();
+        assert_eq!(seen(&s), (None, None, None));
+        assert!(s.restore_status().is_err());
+        // The value the reset wrote counts them again.
+        set(&s, &sound);
+        assert_eq!(seen(&s), (Some(open_pass), at, at));
+    }
+
     /// An online backup taken while a writer commits opens and passes
     /// `PRAGMA integrity_check`.
     #[test]

@@ -1124,6 +1124,25 @@ pub fn run(cfg: Config) -> Result<()> {
                 ],
             );
         }
+        // Said here, once: `/readyz` is asked again and again. The key
+        // alone, since the value is nothing this program wrote.
+        if let Some(key) = store.unreadable_restore_floor()? {
+            log::event(
+                LogLevel::Warn,
+                "run",
+                "restore_floor_unreadable",
+                &[
+                    ("key", Value::from(key)),
+                    (
+                        "effect",
+                        Value::from(
+                            "no sweep counts as run since the restore, so /readyz stays at 503; \
+                             restore the store again",
+                        ),
+                    ),
+                ],
+            );
+        }
         // Only the sync role writes the config's links and grants (review
         // M3): a serve- or index-only replica started with an older config
         // must not write back what the operator removed. Others register

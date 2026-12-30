@@ -683,6 +683,59 @@ fn hand_copied_backup_cannot_regrant_revoked_access() {
     restore_cannot_regrant(Case::HandCopy);
 }
 
+/// A restored store whose sweep floor is no sweep id is not ready, whatever
+/// ran since, and the log says so once, with the key and without the value.
+#[test]
+fn a_restored_store_with_an_unreadable_floor_is_not_ready_and_says_so_once() {
+    let _serial = common::serial();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let w = world(dir.path());
+    common::private_data_dir(&w.config);
+    let backup = dir.path().join("state.backup");
+    for cmd in ["backup", "restore"] {
+        let out = run_cli(&[cmd], &w.config, &backup);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{cmd}: {err}");
+    }
+    repo_sweep(&w, true);
+    user_round(&w, true);
+    let set = |floor: &str| {
+        let n = rusqlite::Connection::open(default_path(&w.data))
+            .unwrap()
+            .execute(
+                "UPDATE store_meta SET value = ?1 WHERE key = 'restored_sweep_floor'",
+                [floor],
+            );
+        assert_eq!(n.unwrap(), 1);
+    };
+    let said = |d: &Daemon| {
+        let events = d.events.lock().unwrap();
+        let is = |v: &&Value| v["event"] == "restore_floor_unreadable";
+        events.iter().filter(is).cloned().collect::<Vec<_>>()
+    };
+
+    set("-7 evil\u{1b}[31m");
+    let (d, _, ops) = start(&w.config);
+    for _ in 0..3 {
+        let (st, r) = readyz(&ops);
+        assert_eq!(st, 503, "{r}");
+        assert_eq!(r["perms"]["restore"], "restored", "{r}");
+    }
+    let events = said(&d);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["key"], "restored_sweep_floor");
+    assert!(!d.log.lock().unwrap().contains("evil"));
+    drop(d);
+
+    // The same sweeps count over a floor that is one.
+    set("0");
+    let (d, _, ops) = start(&w.config);
+    eventually(Duration::from_secs(10), "ready", || {
+        (readyz(&ops).0 == 200).then_some(())
+    });
+    assert!(said(&d).is_empty());
+}
+
 /// F3 (perm-freshness): at most one process per `data_dir` runs the sync
 /// role and one the index role; serve-only processes may be several. The
 /// test holds the two role locks as a running `sync` + `index` process

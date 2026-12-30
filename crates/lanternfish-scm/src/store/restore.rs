@@ -109,20 +109,34 @@ pub(super) const RESTORED_AT: &str = "restored_at";
 pub(super) const SWEEP_FLOOR: &str = "restored_sweep_floor";
 pub(super) const INSTANCE: &str = "instance_id";
 
+/// SQL: the row `m` is the floor, and its value a sweep id or 0 as the reset
+/// writes it. A CAST alone reads text and an empty value as 0 and a number
+/// that is too large as the largest one; written back, none is what it was.
+macro_rules! sound_floor {
+    () => {
+        "m.key = 'restored_sweep_floor' AND CAST(m.value AS INTEGER) >= 0
+              AND CAST(CAST(m.value AS INTEGER) AS TEXT) = m.value"
+    };
+}
+
 /// SQL: the sweep row `w` began after the last restore, or the store was
 /// never restored. Decided by the order of the sweep ids, never by a time:
 /// the clock at the restore can be behind the backup's sweeps. A restored
-/// store without its floor counts no sweep (fail closed).
+/// store whose floor is missing or not sound counts no sweep (fail closed).
 macro_rules! after_restore {
     () => {
-        "w.sweep_id > COALESCE(
-            (SELECT CAST(m.value AS INTEGER) FROM store_meta m
-              WHERE m.key = 'restored_sweep_floor'),
-            (SELECT 9223372036854775807 FROM store_meta m WHERE m.key = 'restored_at'),
+        concat!(
+            "w.sweep_id > COALESCE(
+            (SELECT CAST(m.value AS INTEGER) FROM store_meta m WHERE ",
+            $crate::store::restore::sound_floor!(),
+            "),
+            (SELECT 9223372036854775807 FROM store_meta m
+              WHERE m.key IN ('restored_at', 'restored_sweep_floor') LIMIT 1),
             0)"
+        )
     };
 }
-pub(super) use after_restore;
+pub(super) use {after_restore, sound_floor};
 
 fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
@@ -633,21 +647,41 @@ impl Store {
         has_marker(&self.conn)
     }
 
+    /// The `store_meta` key of the sweep floor, if this store was restored
+    /// and its floor is missing or no sweep id: then no sweep counts as
+    /// begun since the restore, and the store is not ready until it is
+    /// restored again. The value is not given: it is not one of ours.
+    pub fn unreadable_restore_floor(&self) -> Result<Option<&'static str>> {
+        let bad: bool = self.conn.query_row(
+            concat!(
+                "SELECT EXISTS (SELECT 1 FROM store_meta m
+                          WHERE m.key IN ('restored_at', 'restored_sweep_floor'))
+                    AND NOT EXISTS (SELECT 1 FROM store_meta m WHERE ",
+                sound_floor!(),
+                ")"
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(bad.then_some(SWEEP_FLOOR))
+    }
+
     /// The last restore and every host's resync progress since, or `None`
     /// if the store was never restored. A user round is a `user` sweep
-    /// row (the daemon records one per round).
+    /// row (the daemon records one per round). An error where the floor
+    /// cannot be read ([`Store::unreadable_restore_floor`]).
     pub fn restore_status(&self) -> Result<Option<RestoreStatus>> {
+        if let Some(key) = self.unreadable_restore_floor()? {
+            return Err(StoreError::Corrupt(format!(
+                "{key} is missing or not a sweep id"
+            )));
+        }
         let Some(at) = meta(&self.conn, RESTORED_AT)? else {
             return Ok(None);
         };
         let at: i64 = at
             .parse()
             .map_err(|_| StoreError::Corrupt(format!("restored_at {at:?}")))?;
-        // Checked here, compared in SQL (`after_restore!`).
-        let floor = meta(&self.conn, SWEEP_FLOOR)?;
-        if floor.as_ref().is_none_or(|f| f.parse::<i64>().is_err()) {
-            return Err(StoreError::Corrupt(format!("{SWEEP_FLOOR} {floor:?}")));
-        }
         let mut st = self.conn.prepare(concat!(
             "SELECT h.host_id, h.kind,
                     EXISTS (SELECT 1 FROM sweep w WHERE w.host_id = h.host_id AND w.kind = 'repo'
