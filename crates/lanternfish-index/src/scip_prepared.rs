@@ -199,7 +199,7 @@ const PLACE_LEN: usize = 12;
 const DROPPED_LEN: usize = 32;
 /// Bytes read at once while the directory is checked, of each of its
 /// parts.
-const BUFFER: usize = 64 << 10;
+pub(super) const BUFFER: usize = 64 << 10;
 
 pub(super) fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
@@ -950,6 +950,14 @@ impl Sized {
         self.len
     }
 
+    /// Whether it has the length and the time of the last write that it had
+    /// when it was opened. Not `ctime`: a rename over the file or a link to it
+    /// sets that and changes no byte of what is open here.
+    pub(super) fn is_unwritten(&self) -> io::Result<bool> {
+        let now = Stamp::of(&self.file.metadata()?);
+        Ok((now.len, now.mtime) == (self.stamp.len, self.stamp.mtime))
+    }
+
     /// Fill `buf` from `at`. Nothing is read that is not within the file.
     pub(super) fn read(&self, buf: &mut [u8], at: u64) -> Result<(), ReadError> {
         let end = at.checked_add(buf.len() as u64);
@@ -966,8 +974,9 @@ impl Sized {
     }
 }
 
-/// The bytes `at..end` of a file, in order, hashed as they are read.
-struct Stream<'a> {
+/// The bytes `at..end` of a file, in order, hashed as they are read. It holds
+/// no more than [`BUFFER`] of them.
+pub(super) struct Stream<'a> {
     file: &'a Sized,
     at: u64,
     end: u64,
@@ -978,7 +987,7 @@ struct Stream<'a> {
 }
 
 impl<'a> Stream<'a> {
-    fn new(file: &'a Sized, at: u64, end: u64) -> Stream<'a> {
+    pub(super) fn new(file: &'a Sized, at: u64, end: u64) -> Stream<'a> {
         Stream {
             file,
             at,
@@ -990,7 +999,7 @@ impl<'a> Stream<'a> {
     }
 
     /// The next `n` bytes, no more than [`BUFFER`].
-    fn next(&mut self, n: usize) -> Result<&[u8], ReadError> {
+    pub(super) fn next(&mut self, n: usize) -> Result<&[u8], ReadError> {
         if self.buf.len() - self.taken < n {
             self.buf.drain(..self.taken);
             self.taken = 0;
@@ -1010,7 +1019,7 @@ impl<'a> Stream<'a> {
     }
 
     /// The hash of the bytes; none when some were not taken.
-    fn finish(self) -> Option<blake3::Hash> {
+    pub(super) fn finish(self) -> Option<blake3::Hash> {
         (self.at == self.end && self.taken == self.buf.len()).then(|| self.hash.finalize())
     }
 }

@@ -15,8 +15,8 @@ use lanternfish_index::scip::prepared::{
     MAX_RECORD_BYTES, PreparedFile, Written, file_name, lookup_in_for_test,
 };
 use lanternfish_index::scip::table::{
-    self, Commit, Linked, LogKind, LogRecord, MAX_ROW_FILES, MAX_ROWS, Opened, OperatorOnly,
-    Produced, Row, Segment, TABLE_FILE, Table, TableFile, WriteError, root_hash,
+    self, Commit, Linked, LogKind, LogRecord, MAX_OPEN_HEAP, MAX_ROW_FILES, MAX_ROWS, Opened,
+    OperatorOnly, Produced, Row, Segment, TABLE_FILE, Table, TableFile, WriteError, root_hash,
 };
 use lanternfish_index::scip::{
     Label, Limits, MAX_PLACES, Outcome, Prepared, Preparer, View, lookup,
@@ -1134,6 +1134,149 @@ fn a_hostile_table_with_a_right_checksum_is_off() {
     fs::remove_dir(&path).unwrap();
     std::os::unix::fs::symlink(s.overlay.join("overlay.json"), &path).unwrap();
     is_table(&off(&s.base()), "");
+}
+
+/// The head of `good` with other counts, and the rest a hole as long as a
+/// table of those counts is.
+fn sparse(s: &Segments, good: &[u8], rows: u64, files: u64) {
+    let at = HEADER as u64 + rows * ROW as u64 + files * FILE as u64;
+    let mut head = good[..HEADER].to_vec();
+    put(&mut head, AT_ROWS, &(rows as u32).to_le_bytes());
+    put(&mut head, AT_FILES, &(files as u32).to_le_bytes());
+    put(&mut head, AT_OPERATOR, &at.to_le_bytes());
+    let path = s.base.join(TABLE_FILE);
+    fs::write(&path, head).unwrap();
+    let f = fs::File::options().write(true).open(&path).unwrap();
+    f.set_len(at + rows * (36 + 64 * 64) + 32).unwrap();
+}
+
+/// What is allocated does not follow from a header or a file's length: a file
+/// of one block that says it is the largest table there can be.
+#[test]
+fn a_sparse_table_of_any_size_is_off_in_little_memory() {
+    let s = Segments::new();
+    let good = sample(&s, false, &made_from);
+    let (most_rows, full) = (MAX_ROWS as u64, MAX_ROW_FILES as u64);
+    for (rows, files, why) in [
+        (100_000, 100_000 * full, "a row's files"),
+        (most_rows, most_rows * full, "a row's files"),
+        (most_rows, most_rows, "a row's files"),
+        // More files than the rows can have, and fewer than they must.
+        (1, full + 1, "bounds: not the files"),
+        (1, most_rows * full, "bounds: not the files"),
+        (100_000, 99_999, "bounds: not the files"),
+    ] {
+        sparse(&s, &good, rows, files);
+        let segment = s.base();
+        let (opened, heap) = peak(|| Table::open(&segment));
+        let Opened::Off(got) = opened else {
+            panic!("a hole serves")
+        };
+        is_table(&got.for_log(), why);
+        assert!(heap <= MAX_OPEN_HEAP, "{rows} {files}: {heap}");
+        let (read, heap) = peak(|| table::produced(&segment));
+        assert!(read.is_err() && heap <= MAX_OPEN_HEAP, "{heap}");
+    }
+}
+
+/// Fifty thousand rows, which are 4.4 MB of rows and files, are opened and
+/// looked up in the same memory, and every row is found.
+#[test]
+fn a_large_table_is_opened_and_read_in_little_memory() {
+    const ROWS: usize = 50_000;
+    let tree = tree();
+    let s = Segments::new();
+    let commits: Vec<String> = (0..ROWS).map(|n| format!("{n:040x}")).collect();
+    let view = |n: usize| View::new(REPO, &commits[n], &tree.listing);
+    let used = [0, 1, 777, ROWS / 2, ROWS - 1];
+    // A file of its own for those that are used. The others share one: it is
+    // seen to be there, and is of none of them.
+    let shared = prepared(REPO, C1).write_file(&s.base).unwrap();
+    let own = used.map(|n| prepared(REPO, &commits[n]).write_file(&s.base).unwrap());
+    let rows: Vec<Row> = (0..ROWS)
+        .map(|n| {
+            let file = used
+                .iter()
+                .position(|u| *u == n)
+                .map_or(&shared, |i| &own[i]);
+            let file = TableFile::new(file, Linked::Here);
+            Row::new(view(n), vec![file], Produced::default())
+        })
+        .collect();
+    assert!(table::write(&s.base(), &rows).unwrap().is_none());
+    let segment = s.base();
+    let (opened, heap) = peak(|| Table::open(&segment));
+    let Opened::On(table) = opened else {
+        panic!("off")
+    };
+    println!("peak: {heap} of {MAX_OPEN_HEAP}");
+    assert!(heap <= MAX_OPEN_HEAP, "{heap}");
+    let def = Label::Places(vec![place("a.go", 5..9)]);
+    for n in used {
+        assert_eq!(label(&table, &tree, REPO, &commits[n]), def, "{n}");
+    }
+    for repo in [FORK, "h/acme/none"] {
+        for commit in &commits[..500] {
+            assert_eq!(label(&table, &tree, repo, commit), Label::None);
+        }
+    }
+    // Every other row is found too, by the file that is not its own.
+    let table = on(&s.base());
+    let (found, event) = table.commit(view(2));
+    assert!(found.is_none() && !table.is_on());
+    assert_eq!(event.unwrap().for_log().file, Some(file_name(&shared.name)));
+}
+
+/// Rows are read from the file that was opened. Another one that is renamed
+/// over it changes nothing; one that is written in place turns the table off,
+/// told once and as the table's.
+#[test]
+fn a_table_that_changes_after_it_was_opened_is_off() {
+    let tree = tree();
+    let s = Segments::new();
+    let good = sample(&s, false, &made_from);
+    let path = s.base.join(TABLE_FILE);
+    let def = Label::Places(vec![place("a.go", 5..9)]);
+    let table = on(&s.base());
+    table::write(&s.base(), &[]).unwrap();
+    assert_eq!(label(&table, &tree, FORK, C1), def);
+    assert_eq!(label(&on(&s.base()), &tree, FORK, C1), Label::None);
+
+    let view = |repo| View::new(repo, C1, &tree.listing);
+    let is_off = |table: &Table, what: &str| {
+        // Whether or not the one who asks has a row.
+        let (found, event) = table.commit(view("h/acme/none"));
+        assert!(found.is_none() && !table.is_on(), "{what}");
+        is_table(&event.expect(what).for_log(), "changed since");
+        for repo in [REPO, FORK] {
+            assert!(matches!(table.commit(view(repo)), (None, None)), "{what}");
+        }
+    };
+    let rows_turned = {
+        let mut b = good.clone();
+        b.copy_within(HEADER..HEADER + 32, HEADER + ROW);
+        b[HEADER..HEADER + 32].fill(0xff);
+        b
+    };
+    let old = std::time::SystemTime::UNIX_EPOCH;
+    let open_old = || {
+        fs::write(&path, &good).unwrap();
+        let f = fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(old).unwrap();
+        (on(&s.base()), f)
+    };
+    let (table, _f) = open_old();
+    fs::write(&path, &good).unwrap();
+    is_off(&table, "written in place");
+    let (table, f) = open_old();
+    f.set_len(HEADER as u64).unwrap();
+    f.set_modified(old).unwrap();
+    is_off(&table, "cut");
+    // With the length and the time put back: seen by the rows themselves.
+    let (table, f) = open_old();
+    fs::write(&path, &rows_turned).unwrap();
+    f.set_modified(old).unwrap();
+    is_off(&table, "rows out of order");
 }
 
 #[test]

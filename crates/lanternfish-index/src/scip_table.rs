@@ -91,10 +91,34 @@
 //! - What is for operators is [`OperatorOnly`]. It is returned beside an
 //!   answer and never in one.
 //!
+//! # Memory
+//!
+//! **No row is kept in memory.** Opening checks the table through two buffers
+//! of 64 KiB, and an open table looks a row up by reads at their place in the
+//! file. A limit on rows in memory would have been one that all repositories
+//! share, and one of them could then turn precise data off for the others. So
+//! opening takes at most [`MAX_OPEN_HEAP`], 192 KiB, whatever the header says
+//! and however long the file is, besides the segment's own `overlay.json`,
+//! which is read for the binding. Counts that the file's real length has no
+//! room for are refused before anything is read by them, and the first row
+//! that is not one ends the reading.
+//!
+//! The price is that a row is read again after the checksum was. The file is
+//! the one that was opened, whatever is renamed over it. A table that has
+//! another length or time of its last write than when it was opened, a row
+//! that is out of order where the search meets it, and one that no table can
+//! have turn the table off. What is left is a write in place that keeps both,
+//! or bytes that go bad on the disk by themselves, and then do not show in
+//! any of that: a commit can lose its precise data so, or have that of files
+//! which are bound to the same commit, as every file is verified by itself.
+//! The writer never writes in place: it renames a whole file.
+//!
 //! # Cost
 //!
-//! Opening a table reads the table once and makes one `lstat` for each file it
-//! names. The first use of a commit reads the header and directory of its
+//! Opening a table reads its lookup section twice and the rest once, reads the
+//! names again and makes one `lstat` for each file it names. An open table
+//! holds one file descriptor. A lookup of a row makes a read for each step of
+//! a binary search, one for the row's files and one `fstat`. The first use of a commit reads the header and directory of its
 //! files; what was found is kept in memory, about 300 bytes a file. Each later
 //! use opens the file and makes one `fstat`: a file that is the one which was
 //! verified, by its device, inode, size and times, is not read again, and any
@@ -102,6 +126,7 @@
 //! use would take the process's file descriptors. Two first uses at once may
 //! each verify.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -115,8 +140,9 @@ use lanternfish_core::BlobKey;
 use lanternfish_nav::scip_store::MAX_COMMIT_INDEXES;
 
 use super::prepared::{
-    self, Checked, MAX_FILE_BYTES, OpenError, PlaceList, PreparedFile, ReadError, RecordError,
-    Side, Sized, Stamp, Written, file_name, hash_at, hash_fields, temp_in, u32_at, u64_at,
+    self, BUFFER, Checked, MAX_FILE_BYTES, OpenError, PlaceList, PreparedFile, ReadError,
+    RecordError, Side, Sized, Stamp, Stream, Written, file_name, hash_at, hash_fields, temp_in,
+    u32_at, u64_at,
 };
 use super::{Label, Said, Source, View, decide};
 use crate::nav::index_header_bytes;
@@ -138,6 +164,11 @@ const MAX_FILES: usize = MAX_ROWS * MAX_ROW_FILES;
 const MAX_TABLE_BYTES: u64 = (HEADER_LEN + SUM_LEN) as u64
     + MAX_ROWS as u64 * (ROW_LEN + MAX_ROW_FILES * FILE_LEN + MAX_ROW_OPERATOR_BYTES) as u64;
 
+/// Most heap that opening a table takes, but for the segment's
+/// `overlay.json`: two buffers, and as much as one for the paths and the
+/// index's header.
+pub const MAX_OPEN_HEAP: usize = 3 * BUFFER;
+
 const MAGIC: [u8; 8] = *b"LNFSSCP1";
 const FORMAT: u32 = 2;
 const HEADER_LEN: usize = 96;
@@ -147,8 +178,6 @@ const SUM_LEN: usize = 32;
 /// A row of the operator section besides its indexes, and one index.
 const ROW_FIXED: usize = 36;
 const INDEX_LEN: usize = 64;
-/// Bytes of the operator section that are read at once for the checksum.
-const BUFFER: usize = 64 << 10;
 
 // ----------------------------------------------------------- operator values
 
@@ -402,10 +431,17 @@ pub(crate) fn unnamed_files_in(dir: &Path, rec: &SnapshotRecord) -> anyhow::Resu
     if !files.iter().any(|p| is_prepared(p)) {
         return Ok(files);
     }
-    let mut named = HashSet::new();
+    // Of the names in the tables only those that are here are kept.
+    let mut unnamed: HashSet<String> = files.iter().filter_map(|p| name(p)).collect();
     for segment in Segment::live(dir, rec) {
-        match read(&segment) {
-            Ok((lookup, ..)) => named.extend(lookup.files.iter().map(|f| file_name(&f.name))),
+        let read = read(&segment).and_then(|lookup| {
+            lookup.each_file(|f| {
+                unnamed.remove(&file_name(&f.name));
+                Ok(())
+            })
+        });
+        match read {
+            Ok(()) => {}
             Err(why) if why.0.kind == LogKind::NoTable => {}
             Err(_) => {
                 files.retain(|p| !is_prepared(p));
@@ -413,7 +449,7 @@ pub(crate) fn unnamed_files_in(dir: &Path, rec: &SnapshotRecord) -> anyhow::Resu
             }
         }
     }
-    files.retain(|p| name(p).is_none_or(|n| !named.contains(&n)));
+    files.retain(|p| !is_prepared(p) || name(p).is_some_and(|n| unnamed.contains(&n)));
     Ok(files)
 }
 
@@ -681,22 +717,222 @@ fn table_is(what: impl fmt::Display) -> OperatorOnly {
     told(LogKind::Table, what)
 }
 
-/// A row as it is read: its files are `files` of [`Lookup::files`].
+/// A row as it is read: its files are `files` of the table's.
 struct ReadRow {
     binding: [u8; 32],
-    files: Range<usize>,
+    files: Range<u64>,
 }
 
-/// The lookup section, checked.
+impl ReadRow {
+    fn decode(b: &[u8]) -> ReadRow {
+        let first = u64::from(u32_at(b, 32));
+        ReadRow {
+            binding: hash_at(b, 0),
+            files: first..first + u64::from(u32_at(b, 36)),
+        }
+    }
+
+    /// Whether a table of `files` files can have so many of them in a row.
+    fn is_within(&self, files: u64) -> bool {
+        let count = self.files.end - self.files.start;
+        (1..=MAX_ROW_FILES as u64).contains(&count) && self.files.end <= files
+    }
+}
+
+/// Entry `b` of the files of a table of `segment`.
+fn decode_file(segment: &Segment, b: &[u8]) -> Result<TableFile, OperatorOnly> {
+    let linked = match b[40] {
+        0 => Linked::Here,
+        1 => Linked::Base,
+        _ => return Err(table_is("where a file is")),
+    };
+    if b[41..] != [0; 7] || segment.dir_of(linked).is_none() {
+        return Err(table_is("where a file is"));
+    }
+    Ok(TableFile {
+        name: hash_at(b, 0),
+        bytes: u64_at(b, 32),
+        linked,
+    })
+}
+
+/// The open file of a table that was checked, and where its parts are. What
+/// it holds does not depend on how many rows there are.
 struct Lookup {
-    rows: Vec<ReadRow>,
-    files: Vec<TableFile>,
+    segment: Segment,
+    file: Sized,
+    rows: u64,
+    files: u64,
+}
+
+impl Lookup {
+    fn files_at(&self) -> u64 {
+        HEADER_LEN as u64 + self.rows * ROW_LEN as u64
+    }
+
+    fn operator_at(&self) -> u64 {
+        self.files_at() + self.files * FILE_LEN as u64
+    }
+
+    fn sum_at(&self) -> u64 {
+        self.file.len() - SUM_LEN as u64
+    }
+
+    /// The table in `file`, by the header `head`, whose counts are possible
+    /// and have room in the file.
+    fn new(segment: &Segment, file: Sized, head: &[u8]) -> Result<Lookup, OperatorOnly> {
+        let (rows, files) = (u64::from(u32_at(head, 12)), u64::from(u32_at(head, 80)));
+        if rows > MAX_ROWS as u64 || files > MAX_FILES as u64 {
+            return Err(table_is("too many rows or files"));
+        }
+        let part = |n: u64, len: usize| n.checked_mul(len as u64);
+        let operator_at = part(rows, ROW_LEN)
+            .zip(part(files, FILE_LEN))
+            .and_then(|(r, f)| r.checked_add(f)?.checked_add(HEADER_LEN as u64));
+        let sum_at = file.len().checked_sub(SUM_LEN as u64);
+        let room = operator_at.zip(sum_at).filter(|(at, sum)| at <= sum);
+        let Some((operator_at, sum_at)) = room else {
+            return Err(table_is("cut short"));
+        };
+        // No row is without a file.
+        if !(rows..=rows * MAX_ROW_FILES as u64).contains(&files) {
+            return Err(table_is("bounds: not the files of so many rows"));
+        }
+        // Nor is more hashed than the rows can have.
+        if u64_at(head, 88) != operator_at
+            || sum_at - operator_at > rows * MAX_ROW_OPERATOR_BYTES as u64
+        {
+            return Err(table_is("bounds"));
+        }
+        Ok(Lookup {
+            segment: segment.clone(),
+            file,
+            rows,
+            files,
+        })
+    }
+
+    /// Check every row and file entry, a row beside its files.
+    fn check(&self) -> Result<(), OperatorOnly> {
+        let mut rows = Stream::new(&self.file, HEADER_LEN as u64, self.files_at());
+        let mut files = Stream::new(&self.file, self.files_at(), self.operator_at());
+        let mut at = 0;
+        let mut last = None;
+        for _ in 0..self.rows {
+            let row = ReadRow::decode(rows.next(ROW_LEN)?);
+            if last.is_some_and(|last| last >= row.binding) {
+                return Err(table_is("order of the rows"));
+            }
+            if row.files.start != at || !row.is_within(self.files) {
+                return Err(table_is("a row's files"));
+            }
+            let mut before = None;
+            for _ in row.files.clone() {
+                let file = decode_file(&self.segment, files.next(FILE_LEN)?)?;
+                if before.is_some_and(|before| before >= file.name) {
+                    return Err(table_is("order of a row's files"));
+                }
+                before = Some(file.name);
+            }
+            at = row.files.end;
+            last = Some(row.binding);
+        }
+        match at == self.files {
+            true => Ok(()),
+            false => Err(table_is("files of no row")),
+        }
+    }
+
+    /// Whether the checksum is that of every byte before it.
+    fn check_sum(&self) -> Result<(), OperatorOnly> {
+        let (mut hash, sum_at) = (checksum(), self.sum_at());
+        let mut buffer = vec![0; sum_at.min(BUFFER as u64) as usize];
+        let mut at = 0;
+        while at < sum_at {
+            let n = (sum_at - at).min(buffer.len() as u64) as usize;
+            self.file.read(&mut buffer[..n], at)?;
+            hash.update(&buffer[..n]);
+            at += n as u64;
+        }
+        let mut sum = [0; SUM_LEN];
+        self.file.read(&mut sum, sum_at)?;
+        match *hash.finalize().as_bytes() == sum {
+            true => Ok(()),
+            false => Err(table_is("checksum")),
+        }
+    }
+
+    /// That what was read since the table was opened is what was checked.
+    fn unwritten(&self) -> Result<(), Fault> {
+        match self.file.is_unwritten()? {
+            true => Ok(()),
+            false => Err(changed()),
+        }
+    }
+
+    /// Every file that the table names, in its order.
+    fn each_file(
+        &self,
+        mut take: impl FnMut(&TableFile) -> Result<(), OperatorOnly>,
+    ) -> Result<(), OperatorOnly> {
+        let mut files = Stream::new(&self.file, self.files_at(), self.operator_at());
+        for _ in 0..self.files {
+            take(&decode_file(&self.segment, files.next(FILE_LEN)?)?)?;
+        }
+        self.unwritten().map_err(|e| table_is(e.text()))
+    }
+
+    /// The files of the row that is bound to `binding`, each with its number
+    /// in the table; none when there is no such row.
+    fn row(&self, binding: &[u8; 32]) -> Result<Option<Vec<(u64, TableFile)>>, Fault> {
+        let found = self.find(binding)?;
+        let files = match &found {
+            Some(row) => self.files_of(row)?,
+            None => Vec::new(),
+        };
+        // After all was read, so it is of all that was.
+        self.unwritten()?;
+        Ok(found.map(|_| files))
+    }
+
+    fn find(&self, binding: &[u8; 32]) -> Result<Option<ReadRow>, Fault> {
+        let (mut low, mut high) = (0, self.rows);
+        // The bindings beside what is left.
+        let (mut below, mut above) = (None, None);
+        while low < high {
+            let at = low + (high - low) / 2;
+            let mut b = [0; ROW_LEN];
+            self.file
+                .read(&mut b, HEADER_LEN as u64 + at * ROW_LEN as u64)?;
+            let row = ReadRow::decode(&b);
+            if below.is_some_and(|b| row.binding <= b) || above.is_some_and(|a| row.binding >= a) {
+                return Err(changed());
+            }
+            match row.binding.cmp(binding) {
+                CmpOrdering::Less => (low, below) = (at + 1, Some(row.binding)),
+                CmpOrdering::Greater => (high, above) = (at, Some(row.binding)),
+                CmpOrdering::Equal if !row.is_within(self.files) => return Err(changed()),
+                CmpOrdering::Equal => return Ok(Some(row)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The files of `row`, which is within the table.
+    fn files_of(&self, row: &ReadRow) -> Result<Vec<(u64, TableFile)>, Fault> {
+        let mut bytes = [0; MAX_ROW_FILES * FILE_LEN];
+        let bytes = &mut bytes[..(row.files.end - row.files.start) as usize * FILE_LEN];
+        let at = self.files_at() + row.files.start * FILE_LEN as u64;
+        self.file.read(bytes, at)?;
+        let each = row.files.clone().zip(bytes.chunks_exact(FILE_LEN));
+        each.map(|(n, b)| Ok((n, decode_file(&self.segment, b).map_err(|_| changed())?)))
+            .collect()
+    }
 }
 
 /// Read the table of `segment`. Everything about the table itself is checked
-/// here, and nothing about the files it names. Also the open table and where
-/// its operator section is.
-fn read(segment: &Segment) -> Result<(Lookup, Sized, Range<u64>), OperatorOnly> {
+/// here, and nothing about the files it names.
+fn read(segment: &Segment) -> Result<Lookup, OperatorOnly> {
     let path = segment.dir.join(TABLE_FILE);
     let file = Sized::open(&path, MAX_TABLE_BYTES).map_err(|e| match e {
         OpenError::Io(e) if e.kind() == ErrorKind::NotFound => {
@@ -716,99 +952,18 @@ fn read(segment: &Segment) -> Result<(Lookup, Sized, Range<u64>), OperatorOnly> 
     if hash_at(&head, 16) != scheme() {
         return Err(table_is("scheme"));
     }
-    let (rows, files) = (u32_at(&head, 12) as usize, u32_at(&head, 80) as usize);
-    if rows > MAX_ROWS || files > MAX_FILES {
-        return Err(table_is("too many rows or files"));
-    }
-    // No overflow: both counts are under their caps.
-    let lookup_len = rows * ROW_LEN + files * FILE_LEN;
-    let operator_at = (HEADER_LEN + lookup_len) as u64;
-    let sum_at = file.len().checked_sub(SUM_LEN as u64);
-    let Some(sum_at) = sum_at.filter(|at| operator_at <= *at) else {
-        return Err(table_is("cut short"));
-    };
-    // Nor is more hashed than the rows can have.
-    if u64_at(&head, 88) != operator_at
-        || sum_at - operator_at > (rows * MAX_ROW_OPERATOR_BYTES) as u64
-    {
-        return Err(table_is("bounds"));
-    }
-    // Within the file and under the caps, so this much is there to be read.
-    let mut lookup = vec![0; lookup_len];
-    file.read(&mut lookup, HEADER_LEN as u64)?;
-    let mut hash = checksum();
-    hash.update(&head).update(&lookup);
-    let mut buffer = vec![0; BUFFER.min((sum_at - operator_at) as usize)];
-    let mut at = operator_at;
-    while at < sum_at {
-        let n = buffer.len().min((sum_at - at) as usize);
-        file.read(&mut buffer[..n], at)?;
-        hash.update(&buffer[..n]);
-        at += n as u64;
-    }
-    let mut sum = [0; SUM_LEN];
-    file.read(&mut sum, sum_at)?;
-    if *hash.finalize().as_bytes() != sum {
-        return Err(table_is("checksum"));
-    }
+    let lookup = Lookup::new(segment, file, &head)?;
+    // The rows first: what is no table is refused by its first bad row, and
+    // not after all that its length claims was hashed.
+    lookup.check()?;
+    lookup.check_sum()?;
     let binding = segment.binding();
     if hash_at(&head, 48) != binding.map_err(|e| told(LogKind::Segment, format!("{e:#}")))? {
         return Err(table_is("bound to another segment"));
     }
-    let lookup = decode(segment, &lookup, rows, files).map_err(table_is)?;
-    Ok((lookup, file, operator_at..sum_at))
-}
-
-/// `bytes`, which are `rows` rows and `files` files.
-fn decode(
-    segment: &Segment,
-    bytes: &[u8],
-    rows: usize,
-    files: usize,
-) -> Result<Lookup, &'static str> {
-    let (table, named) = bytes.split_at(rows * ROW_LEN);
-    let mut out = Lookup {
-        rows: Vec::with_capacity(rows),
-        files: Vec::with_capacity(files),
-    };
-    for f in named.chunks_exact(FILE_LEN) {
-        let linked = match f[40] {
-            0 => Linked::Here,
-            1 => Linked::Base,
-            _ => return Err("where a file is"),
-        };
-        if f[41..] != [0; 7] || segment.dir_of(linked).is_none() {
-            return Err("where a file is");
-        }
-        out.files.push(TableFile {
-            name: hash_at(f, 0),
-            bytes: u64_at(f, 32),
-            linked,
-        });
-    }
-    let mut at = 0;
-    for r in table.chunks_exact(ROW_LEN) {
-        let binding = hash_at(r, 0);
-        let (first, count) = (u32_at(r, 32) as usize, u32_at(r, 36) as usize);
-        if out.rows.last().is_some_and(|last| last.binding >= binding) {
-            return Err("order of the rows");
-        }
-        if first != at || !(1..=MAX_ROW_FILES).contains(&count) || count > files - at {
-            return Err("a row's files");
-        }
-        at += count;
-        if !out.files[first..at].is_sorted_by(|a, b| a.name < b.name) {
-            return Err("order of a row's files");
-        }
-        out.rows.push(ReadRow {
-            binding,
-            files: first..at,
-        });
-    }
-    match at == files {
-        true => Ok(out),
-        false => Err("files of no row"),
-    }
+    // The rows and the checksum were of the same bytes.
+    lookup.unwritten().map_err(|e| table_is(e.text()))?;
+    Ok(lookup)
 }
 
 /// What opening a segment's table came to. It is never an error: the caller
@@ -823,12 +978,11 @@ pub enum Opened {
 /// The table of one segment, checked, and what is known of its files. `Debug`
 /// shows no count: it would be of every commit, whoever may see it.
 pub struct Table {
-    segment: Segment,
     lookup: Lookup,
     /// A file was found bad since the table was opened.
     off: AtomicBool,
     /// The files that were found good, by their number in the table.
-    checked: Mutex<HashMap<usize, (Stamp, Arc<Checked>)>>,
+    checked: Mutex<HashMap<u64, (Stamp, Arc<Checked>)>>,
     #[cfg(feature = "test-seams")]
     verified: std::sync::atomic::AtomicU64,
 }
@@ -839,12 +993,42 @@ impl fmt::Debug for Table {
     }
 }
 
-/// Why a file of a commit cannot be used.
+/// Why a file of a commit, or the table itself, cannot be used.
 enum Fault {
-    /// It is not what the table says.
+    /// It is not what the table says, or the table is not what it was.
     Bad(String),
     /// It could not be read; see [`PASSING`].
     Io(io::Error),
+}
+
+impl Fault {
+    fn text(&self) -> String {
+        match self {
+            Fault::Bad(why) => why.clone(),
+            Fault::Io(e) => e.to_string(),
+        }
+    }
+}
+
+/// The table is not what it was when it was checked.
+fn changed() -> Fault {
+    Fault::Bad("changed since it was opened".into())
+}
+
+impl From<io::Error> for Fault {
+    fn from(e: io::Error) -> Fault {
+        Fault::Io(e)
+    }
+}
+
+/// Of the table's own bytes.
+impl From<ReadError> for Fault {
+    fn from(e: ReadError) -> Fault {
+        match e {
+            ReadError::Outside => changed(),
+            ReadError::Io(e) => Fault::Io(e),
+        }
+    }
 }
 
 impl From<OpenError> for Fault {
@@ -861,8 +1045,8 @@ impl Table {
     /// regular file of the size that the table says is there, where its flag
     /// says. What is in it is verified by [`Table::commit`].
     pub fn open(segment: &Segment) -> Opened {
-        let checked = read(segment).and_then(|(lookup, ..)| {
-            for file in &lookup.files {
+        let checked = read(segment).and_then(|lookup| {
+            lookup.each_file(|file| {
                 let bad = |why: &dyn fmt::Display| told_of(LogKind::File, &file.name, why);
                 let about = fs::symlink_metadata(path_of(segment, file)).map_err(|e| bad(&e))?;
                 if !about.is_file() {
@@ -871,12 +1055,12 @@ impl Table {
                 if about.len() != file.bytes {
                     return Err(bad(&"another size"));
                 }
-            }
+                Ok(())
+            })?;
             Ok(lookup)
         });
         match checked {
             Ok(lookup) => Opened::On(Table {
-                segment: segment.clone(),
                 lookup,
                 off: AtomicBool::new(false),
                 checked: Mutex::default(),
@@ -910,25 +1094,24 @@ impl Table {
             return (None, None);
         }
         let binding = binding_of(view);
-        let rows = &self.lookup.rows;
-        let Ok(at) = rows.binary_search_by(|r| r.binding.cmp(&binding)) else {
-            return (None, None);
+        let row = match self.lookup.row(&binding) {
+            Ok(Some(row)) => row,
+            Ok(None) => return (None, None),
+            Err(fault) => return (None, self.failed(None, fault)),
         };
         let mut files = Vec::new();
-        for n in rows[at].files.clone() {
-            let name = self.lookup.files[n].name;
-            match self.file(n, &binding) {
-                Ok(file) => files.push((name, file)),
-                Err(fault) => return (None, self.failed(&name, fault)),
+        for (n, named) in row {
+            match self.file(n, &named, &binding) {
+                Ok(file) => files.push((named.name, file)),
+                Err(fault) => return (None, self.failed(Some(&named.name), fault)),
             }
         }
         (Some(Commit { table: self, files }), None)
     }
 
-    /// File `n`, of the row that is bound to `binding`.
-    fn file(&self, n: usize, binding: &[u8; 32]) -> Result<PreparedFile, Fault> {
-        let file = &self.lookup.files[n];
-        let open = Sized::open(&path_of(&self.segment, file), MAX_FILE_BYTES)?;
+    /// `file`, the table's file `n`, of the row that is bound to `binding`.
+    fn file(&self, n: u64, file: &TableFile, binding: &[u8; 32]) -> Result<PreparedFile, Fault> {
+        let open = Sized::open(&path_of(&self.lookup.segment, file), MAX_FILE_BYTES)?;
         // Held for a moment only: no one waits for another's file to be read.
         let checked = || self.checked.lock().unwrap_or_else(PoisonError::into_inner);
         let known = checked().get(&n).cloned();
@@ -948,16 +1131,20 @@ impl Table {
         Ok(open)
     }
 
-    /// What an operator is told of `fault` in the file `name`. Unless it is
-    /// passing it turns the table off, which is told once.
-    fn failed(&self, name: &[u8; 32], fault: Fault) -> Option<OperatorOnly> {
-        let why = match fault {
-            Fault::Io(e) if is_passing(&e) => return Some(told_of(LogKind::Passing, name, e)),
-            Fault::Io(e) => e.to_string(),
-            Fault::Bad(why) => why,
+    /// What an operator is told of `fault` in the file `name`, or in the table
+    /// itself. Unless it is passing it turns the table off, which is told
+    /// once.
+    fn failed(&self, name: Option<&[u8; 32]>, fault: Fault) -> Option<OperatorOnly> {
+        let event = |kind| match name {
+            Some(name) => told_of(kind, name, fault.text()),
+            None => told(kind, fault.text()),
         };
+        if matches!(&fault, Fault::Io(e) if is_passing(e)) {
+            return Some(event(LogKind::Passing));
+        }
         let first = !self.off.swap(true, Ordering::AcqRel);
-        first.then(|| told_of(LogKind::File, name, why))
+        let kind = name.map_or(LogKind::Table, |_| LogKind::File);
+        first.then(|| event(kind))
     }
 
     /// How often a file's directory was read and hashed (tests).
@@ -978,42 +1165,27 @@ fn path_of(segment: &Segment, file: &TableFile) -> PathBuf {
 /// their order: for operators only. The files that the table names are not
 /// looked at. An error is why the table is off.
 pub fn produced(segment: &Segment) -> Result<OperatorOnly, OperatorOnly> {
-    let (lookup, file, at) = read(segment)?;
-    // `read` has seen that the rows can have so much.
-    let mut bytes = vec![0; (at.end - at.start) as usize];
-    file.read(&mut bytes, at.start)?;
-    let rows = decode_produced(&bytes, lookup.rows.len());
-    let rows = rows.ok_or_else(|| table_is("operator section"))?;
-    let hex = |b: &[u8; 32]| blake3::Hash::from_bytes(*b).to_hex();
-    let line = |row: &Produced| {
-        let indexes = row.indexes.iter();
-        let indexes = indexes.map(|(sha, root)| format!(" index {} root {}", hex(sha), hex(root)));
-        format!(
-            "manifest {}{}",
-            hex(&row.manifest),
-            indexes.collect::<String>()
-        )
-    };
-    let lines: Vec<String> = rows.iter().map(line).collect();
-    Ok(told(LogKind::Produced, lines.join("\n")))
-}
-
-fn decode_produced(mut bytes: &[u8], rows: usize) -> Option<Vec<Produced>> {
-    let mut take = |n: usize| bytes.split_off(..n);
-    let mut out = Vec::new();
-    for _ in 0..rows {
-        let fixed = take(ROW_FIXED)?;
-        let mut indexes = Vec::new();
-        for _ in 0..u32_at(fixed, 32) {
-            let index = take(INDEX_LEN)?;
-            indexes.push((hash_at(index, 0), hash_at(index, 32)));
+    let lookup = read(segment)?;
+    let bad = || table_is("operator section");
+    let mut rows = Stream::new(&lookup.file, lookup.operator_at(), lookup.sum_at());
+    let hex = |b: &[u8], at| blake3::Hash::from_bytes(hash_at(b, at)).to_hex();
+    let mut text = String::new();
+    for n in 0..lookup.rows {
+        let fixed = rows.next(ROW_FIXED)?;
+        let indexes = u32_at(fixed, 32) as usize;
+        if indexes > MAX_COMMIT_INDEXES {
+            return Err(bad());
         }
-        out.push(Produced {
-            manifest: hash_at(fixed, 0),
-            indexes,
-        });
+        let line = if n == 0 { "" } else { "\n" };
+        text += &format!("{line}manifest {}", hex(fixed, 0));
+        for _ in 0..indexes {
+            let index = rows.next(INDEX_LEN)?;
+            text += &format!(" index {} root {}", hex(index, 0), hex(index, 32));
+        }
     }
-    bytes.is_empty().then_some(out)
+    rows.finish().ok_or_else(bad)?;
+    lookup.unwritten().map_err(|e| table_is(e.text()))?;
+    Ok(told(LogKind::Produced, text))
 }
 
 // ------------------------------------------------------------------ lookup
@@ -1119,7 +1291,7 @@ pub fn lookup(
     let name = &commit.files[n].0;
     let event = match e {
         RecordError::Bad => Some(told_of(LogKind::Record, name, e)),
-        RecordError::Io(e) => commit.table.failed(name, Fault::Io(e)),
+        RecordError::Io(e) => commit.table.failed(Some(name), Fault::Io(e)),
     };
     (Label::None, event)
 }
@@ -1151,11 +1323,15 @@ mod tests {
     /// told once, a passing one every time.
     #[test]
     fn a_hard_error_turns_a_table_off_and_a_passing_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(TABLE_FILE);
+        fs::write(&path, b"").unwrap();
         let table = Table {
-            segment: Segment::base(Path::new("none")),
             lookup: Lookup {
-                rows: Vec::new(),
-                files: Vec::new(),
+                segment: Segment::base(dir.path()),
+                file: Sized::open(&path, 0).unwrap_or_else(|e| panic!("{e}")),
+                rows: 0,
+                files: 0,
             },
             off: AtomicBool::new(false),
             checked: Mutex::default(),
@@ -1163,7 +1339,7 @@ mod tests {
             verified: Default::default(),
         };
         let fails = |n| {
-            let event = table.failed(&[1; 32], Fault::Io(io::Error::from_raw_os_error(n)));
+            let event = table.failed(Some(&[1; 32]), Fault::Io(io::Error::from_raw_os_error(n)));
             event.map(|e| (e.for_log().kind, table.is_on()))
         };
         assert_eq!(fails(libc::EMFILE), Some((LogKind::Passing, true)));
