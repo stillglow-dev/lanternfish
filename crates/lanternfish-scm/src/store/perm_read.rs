@@ -3431,6 +3431,32 @@ mod tests {
         assert_eq!(progress(&Store::open(&path).unwrap()), all_hosts(true));
     }
 
+    /// The known limit of the upgrade (operator guide, §7): a copy without a
+    /// marker got its `taken_at` from the clock of the restoring machine.
+    /// Where that was behind, the copy's own sweeps count after the upgrade.
+    /// Nothing is granted by it, and a restore by this version is right.
+    #[test]
+    fn an_older_store_restored_from_an_unmarked_copy_with_the_clock_behind_is_ready_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = default_path(dir.path());
+        let mut s = open(dir.path());
+        add_repo(&mut s, "ga", "r", Visibility::Private);
+        for h in HOSTS {
+            swept(&mut s, h, "repo", 10 * DAY);
+            swept(&mut s, h, "user", 10 * DAY);
+        }
+        drop(s);
+        // (The marker is written as the store is restored: one time for both.)
+        restore_at(&path, 9 * DAY, 9 * DAY);
+        assert_eq!(progress(&Store::open(&path).unwrap()), all_hosts(false));
+        before_the_floor(&path);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(progress(&s), all_hosts(true));
+        let r = s.repo(&key("ga", "r")).unwrap().unwrap();
+        assert_eq!(r.perm_state, PermState::Pending);
+        assert!(units_of(&s, "alice").is_empty());
+    }
+
     /// An older store that resynced after its restore stays ready through
     /// the upgrade, whether the clock was right at the restore or behind.
     #[test]
