@@ -374,7 +374,17 @@ If the worker pool cannot start (the executable cannot be spawned, or no worker 
 
 Read by: index. Off by default. The index role looks through a store of [SCIP](https://github.com/sourcegraph/scip) indexes that something else has made (a CI job, for example), every five minutes, and keeps prepared data for the served commits beside the index. **Nothing serves that data in this version**: no tool and no answer depends on it. It needs `[index.nav]` with `enabled = true`; without it `check-config` and `run` refuse the section. Whatever is wrong with the store or with an index costs no update of the index, and is told in the log (`scip_*`, operator guide §9).
 
-A store is a directory with an empty file `.lanternfish-store` in it, and a directory `<repo id>/<commit>/` for each indexed commit, where `%` and `/` in the repository's id are written `%25` and `%2F`. It holds the `.scip` files and, written last, `index.json`, which names each with its size, its SHA-256 and the directory it was made in. What is filed under a commit is disclosed to every reader of that commit, as a checked-in file would be. The daemon only reads the store. An index is withdrawn by deleting its `index.json`, or by having that list no index.
+A store is a directory with an empty file `.lanternfish-store` in it, and a directory `<repo id>/<commit>/` for each indexed commit, where `%` and `/` in the repository's id are written `%25` and `%2F`. It holds the `.scip` files and, written last, `index.json`, which names each with its size, its SHA-256 and the directory it was made in. What is filed under a commit is disclosed to every reader of that commit, as a checked-in file would be. The daemon only reads the store.
+
+**Withdrawing an index.** Have its `index.json` list no index: that takes the data away with the next look that is published. Or delete the `index.json` or the commit's directory: that takes it away once it was found gone in two looks running. An empty or unavailable store withdraws nothing. Anything else keeps the data that is there, for as long as it lasts:
+
+- an `index.json` that cannot be parsed, is too large, or names another repository or commit;
+- files that are not those that the `index.json` lists, or too many of them;
+- a read of the commit that fails or takes too long each time;
+- a commit whose tree has a path twice (only with `fsck_objects = false` or an `fsck_skip`);
+- a daemon that cannot find out what is served (`scip_pass_skipped`): then nothing at all is withdrawn.
+
+The log names the commit and the reason (`scip_refused`), or why the look led to nothing.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
