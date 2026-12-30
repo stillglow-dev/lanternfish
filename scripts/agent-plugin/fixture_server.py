@@ -9,7 +9,8 @@ without it gets 401. It has no tools and no data.
 import json
 import os
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
+from socketserver import TCPServer
 
 PORT_FILE, LOG_FILE, TOKEN = sys.argv[1:4]
 
@@ -52,8 +53,19 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-server = HTTPServer(("127.0.0.1", 0), Handler)
+class Server(TCPServer):
+    """HTTPServer without its name lookup.
+
+    HTTPServer asks for the name of 127.0.0.1 before it can be used. Where the
+    resolver does not answer, that takes many seconds, and nothing here needs it.
+    """
+
+    allow_reuse_address = True
+
+
+server = Server(("127.0.0.1", 0), Handler)
+# Renamed when it is complete: whoever sees PORT_FILE can read a whole port.
 with open(PORT_FILE + ".new", "w", encoding="utf-8") as f:
-    f.write(str(server.server_port))
+    f.write(str(server.server_address[1]))
 os.rename(PORT_FILE + ".new", PORT_FILE)
 server.serve_forever()
