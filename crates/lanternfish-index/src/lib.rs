@@ -54,6 +54,7 @@ pub mod plan;
 pub mod reader;
 pub mod refusal;
 pub mod scheme;
+pub mod scip;
 pub mod scrub;
 pub mod search;
 pub mod snapshot;
