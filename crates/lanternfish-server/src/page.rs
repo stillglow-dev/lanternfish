@@ -34,7 +34,10 @@ pub(crate) type Asked<'a> = (&'a Value, AnswerForm);
 /// [`PAGE_BYTES`], and so is its compact JSON where that is sent too: in
 /// the form "both", and with `spans`, whose answers are never sent as text
 /// alone ([`crate::tools::text_alone`]). A detailed text is the JSON, so
-/// it needs no rule of its own.
+/// it needs no rule of its own. The grouped text of the lean arm is counted
+/// before files that read the same are written once, so the text sent may be
+/// shorter than the page and is never longer
+/// ([`crate::tools::page_text_len`]).
 ///
 /// An envelope that cannot be read as JSON does not fit (fail closed: the
 /// caller then leaves rows out).
@@ -42,7 +45,7 @@ pub(crate) fn fits<T: Serialize>(tool: &str, (args, form): Asked<'_>, envelope: 
     let Ok(v) = serde_json::to_value(envelope) else {
         return false;
     };
-    if crate::tools::text_len(tool, args, &v) > PAGE_BYTES {
+    if crate::tools::page_text_len(tool, args, &v) > PAGE_BYTES {
         return false;
     }
     let with_json = form == AnswerForm::Both || args.get("spans") == Some(&json!(true));
