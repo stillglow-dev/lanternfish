@@ -387,6 +387,17 @@ WITH="$TMP/wsl:$WITH" managed "a file, C: where wslpath says" "$MACHINE/win dir/
 rm -r "$MACHINE/win dir/c/Program Files"
 windows "/win dir/c"
 WITH="$TMP/wsl:$WITH" managed "the registry, C: where wslpath says" 'HKLM.*ClaudeCode'
+# The same reg.exe with nothing that says where C: is, and then with a mount
+# that does, next to a wslpath that agrees and to one that knows no C:.
+rm "$TMP/reg-ran"
+run good --lfrg "$TMP/lfrg"
+check "a reg.exe on a drive that only an absent wslpath knows does not count" 0 "^ok   the plugin's server connects"
+same "... and is not run" "" "$(ls "$TMP/reg-ran" 2>/dev/null)"
+mounts 'C:\134 /win\040dir/c 9p rw,aname=drvfs;path=C:\ 0 0'
+managed "the registry, C: mounted, without wslpath" 'HKLM.*ClaudeCode'
+WITH="$TMP/wsl:$WITH" managed "the registry, C: mounted, and wslpath says the same" 'HKLM.*ClaudeCode'
+rm "$TMP/drive-c" # wslpath fails
+WITH="$TMP/wsl:$WITH" managed "the registry, C: mounted, and wslpath knows no C:" 'HKLM.*ClaudeCode'
 rm -r "$MACHINE/win dir" "$MACHINE/proc"
 mkdir -p "$MACHINE/etc/claude-code/managed-settings.d"
 run good
