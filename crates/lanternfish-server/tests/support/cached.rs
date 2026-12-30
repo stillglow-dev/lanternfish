@@ -393,7 +393,8 @@ fn surroundings() -> Vec<u8> {
 
 /// The attributes file of the system for the product's git, which that git
 /// alone knows: it is `etc/gitattributes` under the prefix it was built for,
-/// and `/etc/gitattributes` only for some. Asked once: a process has one git.
+/// and `/etc/gitattributes` only for some. Only its path is kept, for this
+/// process, which has one such git; what is in it is read for each key.
 fn system_attributes() -> PathBuf {
     static ASKED: OnceLock<PathBuf> = OnceLock::new();
     let ask = || {
@@ -422,7 +423,7 @@ fn no_system_attributes(said: &str) -> ! {
         Some(v) if v >= MIN_GIT => String::new(),
         _ => format!(
             "the tests need git {major}.{minor} or later (CONTRIBUTING.md); \
-             `LANTERNFISH_GIT` names another one. "
+             set `LANTERNFISH_GIT` to the path of one. "
         ),
     };
     panic!(
