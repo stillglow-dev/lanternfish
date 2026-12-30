@@ -205,6 +205,31 @@ pub fn reset_clock_mark(cfg: &Config) -> Result<Value> {
     }))
 }
 
+/// `restore`'s advice on the restored store's clock high-water mark
+/// (review L-i). A mark is as old as the backup. There is none in a backup
+/// taken before any process set one; the store then starts like a new one,
+/// whose first raise takes the wall clock. No access with an expiry comes
+/// back with it: the reset drops every snapshot and IdP link, config grants
+/// have no expiry, and each write that gives an enrolled principal one
+/// raises the mark in the same transaction.
+fn clock_note(mark: Option<UnixMillis>) -> &'static str {
+    match mark {
+        Some(_) => {
+            "the store's clock high-water mark is as old as the backup, so a \
+             clock stepped back by up to clock_mark_lag_s would go unseen; when \
+             this host's clock is known correct, run reset-clock-mark before \
+             starting the daemon"
+        }
+        None => {
+            "the backup holds no clock high-water mark, so there is no lag to \
+             report; the daemon's next start sets the mark from this host's clock, \
+             and a clock stepped back before then would go unseen: make sure the \
+             clock is correct, or run reset-clock-mark once it is, before starting \
+             the daemon"
+        }
+    }
+}
+
 /// `lanternfish-daemon restore`: put the store backup `from` in place and
 /// reset every permission (module docs). Refused while any daemon process
 /// holds the `data_dir` lock.
@@ -273,6 +298,7 @@ pub fn restore(cfg: &Config, from: &Path) -> Result<Value> {
             .reset_on_open()
             .cloned()
             .context("the restored store was not reset (no restore marker?)")?;
+        let mark = s.clock_high_water()?;
         Ok(json!({
             "restored": dest.display().to_string(),
             "from": from.display().to_string(),
@@ -285,14 +311,10 @@ pub fn restore(cfg: &Config, from: &Path) -> Result<Value> {
             "acl_epoch": reset.epoch,
             "note": "nothing is visible until every host has a repo sweep and a user round \
                      after the restore; /readyz answers 503 (perms: restored) until then",
-            // Review L-i: the backup's clock mark is as old as the backup.
-            "clock_mark_lag_s": s.clock_high_water()?.map(|m| {
+            "clock_mark_lag_s": mark.map(|m| {
                 (UnixMillis::now().0.saturating_sub(m.0).max(0) / 1000) as u64
             }),
-            "clock_note": "the store's clock high-water mark is as old as the backup, so a \
-                           clock stepped back by up to clock_mark_lag_s would go unseen; when \
-                           this host's clock is known correct, run reset-clock-mark before \
-                           starting the daemon",
+            "clock_note": clock_note(mark),
         }))
     })();
     if r.is_err() {
