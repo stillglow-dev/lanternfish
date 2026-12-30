@@ -711,8 +711,8 @@ fn the_preparer_stops_above_the_disk_floor() {
     assert_eq!(fx.labels(), all);
 }
 
-/// The one that did not fit is tried last. And free space that is not known is
-/// none.
+/// Each is prepared once and not again until there is room. And free space that
+/// is not known is none.
 #[test]
 fn a_file_that_does_not_fit_does_not_keep_the_others_out() {
     let fx = Fx::new();
@@ -724,17 +724,54 @@ fn a_file_that_does_not_fit_does_not_keep_the_others_out() {
     let mut preparer = StorePreparer::new(fx.store.clone(), &publisher, FLOOR);
     let free = fits.clone();
     preparer.set_free_for_test(move |_| *free.lock().unwrap());
-    for first in [(0, 0), (1, 0), (0, 0)] {
+    for prepared in [&all[..1], &all[1..], &[]] {
         let mut files = fx.files();
         let (events, _) = told(preparer.pass(&fx.eligible(&all), &mut files));
         one(&events, LogKind::NotPrepared, "disk_floor");
-        assert_eq!(files.prepared, [first]);
+        assert_eq!(events[0].text().lines().count(), 2);
+        assert_eq!(files.prepared, prepared);
     }
     *fits.lock().unwrap() = None;
     let mut files = fx.files();
     let (events, _) = told(preparer.pass(&fx.eligible(&all), &mut files));
     one(&events, LogKind::NotPrepared, "disk_floor");
     assert_eq!((files.prepared.len(), staged(&fx)), (0, 0));
+    *fits.lock().unwrap() = Some(2 * FLOOR);
+    drop(quiet(preparer.pass(&fx.eligible(&all), &mut fx.files())));
+    assert_eq!(staged(&fx), 2);
+}
+
+/// Two that do not fit are before it.
+#[test]
+fn a_smaller_file_is_staged_in_the_pass_that_large_ones_do_not_fit_in() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let all = [(0, 0), (0, 1), (0, 2)];
+    let of_one = [doc("a.go", UTF8, &[occ(&[0, 5, 9], SYM, DEF)])];
+    let small = |at: At| {
+        let bytes = index_by("tool", &of_one);
+        file_indexes(&fx.store, A, fx.commit(at), &[("x.scip", "", &bytes)]);
+    };
+    small((0, 2));
+    // Of how many bytes its file is.
+    let mut other = fx.preparer(&publisher);
+    drop(quiet(other.pass(&fx.eligible(&all[2..]), &mut fx.files())));
+    let size = staged_bytes(&fx.dir);
+    fs::remove_dir_all(fx.dir.join(STAGING_DIR)).unwrap();
+    fx.file((0, 0), "tool");
+    fx.file((0, 1), "tool");
+    let space = Arc::new(AtomicU64::new(FLOOR + size));
+    let mut preparer = on_disk(&fx, &publisher, &space);
+    let mut files = fx.files();
+    let (events, request) = told(preparer.pass(&fx.eligible(&all), &mut files));
+    one(&events, LogKind::NotPrepared, "disk_floor");
+    let left = events[0].text();
+    assert_eq!(left.lines().count(), 2);
+    assert!(all[..2].iter().all(|at| left.contains(fx.commit(*at))));
+    assert_eq!(files.prepared, [(0, 0), (0, 2)]);
+    assert_eq!((staged(&fx), staged_bytes(&fx.dir)), (1, size));
+    whole(fx.publish(request));
+    assert_eq!(staged(&fx), 0);
 }
 
 /// The old file is of something that the store no longer has.

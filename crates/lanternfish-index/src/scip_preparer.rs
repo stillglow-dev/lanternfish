@@ -49,8 +49,10 @@
 //!   the manifest is another.
 //! - **The disk floor** stops the staging, not the pass: no file is staged that
 //!   would leave less free than the floor. What was not prepared is told
-//!   (`disk_floor`). The commit whose file did not fit is the last one to be
-//!   tried in the next pass, so that a large one does not keep smaller ones out.
+//!   (`disk_floor`). After a file that did not fit the pass goes on with the
+//!   commits whose indexes have fewer bytes. The size of the file is remembered:
+//!   the commit is not prepared again before there is room for it, and the next
+//!   pass tries others, so that large ones do not keep smaller ones out.
 //!   A commit whose index has changed loses its row all the same: its old file is
 //!   of something that the store no longer has.
 //! - **A read of a commit that takes too long** costs that commit only, as long
@@ -498,8 +500,9 @@ pub struct StorePreparer<'p> {
     asked: Vec<Key>,
     /// The commits to be prepared again whatever is recorded, in order.
     again: Vec<Key>,
-    /// The commit whose file did not fit above the floor.
-    too_big: Option<Key>,
+    /// The commits whose file did not fit above the floor, each with the
+    /// manifest's hash and the file's size. Only of the last pass's.
+    too_big: HashMap<Key, ([u8; 32], u64)>,
     /// A request was told to sweep.
     swept: bool,
     /// The number of this pass.
@@ -552,6 +555,9 @@ struct Run<'p> {
     stop: Option<Stop>,
     /// The commits that were not prepared because of that.
     left: Vec<String>,
+    /// The bytes of the indexes whose file did not fit, of those that this pass
+    /// has prepared the least.
+    unfit: Option<u64>,
     events: Vec<OperatorOnly>,
 }
 
@@ -577,7 +583,7 @@ impl<'p> StorePreparer<'p> {
             unwanted: Vec::new(),
             asked: Vec::new(),
             again: Vec::new(),
-            too_big: None,
+            too_big: HashMap::new(),
             swept: false,
             number: 0,
             absent: HashMap::new(),
@@ -706,6 +712,7 @@ impl<'p> StorePreparer<'p> {
         self.absent.retain(|key, _| served.contains(key));
         self.aside.retain(|key, _| served.contains(key));
         self.refused.retain(|key, _| served.contains(key));
+        self.too_big.retain(|key, _| served.contains(key));
     }
 
     /// Take what the serving table has for the commits. An error is why that is
@@ -759,14 +766,11 @@ impl<'p> StorePreparer<'p> {
         run: &mut Run<'p>,
     ) -> Result<(), Down> {
         self.check_root()?;
-        let too_big = self.too_big.take();
-        let (mut first, mut last) = (Vec::new(), None);
+        let mut first = Vec::new();
         let mut by_repo: BTreeMap<&str, VecDeque<_>> = BTreeMap::new();
         for (key, of) in commits {
             if let Some(n) = self.again.iter().position(|k| k == key) {
                 first.push((n, key, *of));
-            } else if too_big.as_ref() == Some(key) {
-                last = Some((key, *of));
             } else {
                 by_repo.entry(&key.repo).or_default().push_back((key, *of));
             }
@@ -785,9 +789,6 @@ impl<'p> StorePreparer<'p> {
                 }
             }
             by_repo.retain(|_, left| !left.is_empty());
-        }
-        if let Some((key, of)) = last {
-            self.prepare_changed(key, of, served, run)?;
         }
         Ok(())
     }
@@ -890,6 +891,24 @@ impl<'p> StorePreparer<'p> {
             Some(Stop::NoStaging) => run.left.push(of.line("nothing can be staged")),
             Some(Stop::Off) | None => {}
         }
+        let free = &self.free;
+        let has_room = |size: u64| free(dir).is_some_and(|free| free >= floor.saturating_add(size));
+        let manifest = *now.manifest();
+        let bytes = filed
+            .indexes()
+            .fold(0u64, |sum, i| sum.saturating_add(i.bytes));
+        if run.stop.is_none() {
+            let known = self.too_big.get(key).filter(|(of, _)| *of == manifest);
+            let is_left = match known {
+                Some((_, size)) => !has_room(*size),
+                // How large the file will be is not known before it is made.
+                None => run.unfit.is_some_and(|unfit| bytes >= unfit),
+            };
+            if is_left {
+                run.left.push(of.line("disk_floor"));
+                return Ok(false);
+            }
+        }
         let Some(stager) = run.stager.as_ref().filter(|_| run.stop.is_none()) else {
             return Ok(false);
         };
@@ -964,20 +983,22 @@ impl<'p> StorePreparer<'p> {
             let why = of.line(format!("without {}", named(prepared.refused())));
             run.events.push(told(LogKind::NotPrepared, why));
         }
-        let free = &self.free;
-        let mut has_room =
-            |size: u64| free(dir).is_some_and(|free| free >= floor.saturating_add(size));
-        let manifest = *now.manifest();
+        let mut size = 0;
+        let mut has_room = |needed: u64| {
+            size = needed;
+            has_room(needed)
+        };
         match stager.stage(&prepared, now, &mut has_room) {
             Ok(staged) => {
+                self.too_big.remove(key);
                 run.events.push(staged.written());
                 run.staged.insert(key.clone(), staged);
                 Ok(true)
             }
             Err(StageError::NoRoom) => {
-                run.stop = Some(Stop::DiskFloor);
                 run.left.push(of.line("disk_floor"));
-                self.too_big = Some(key.clone());
+                run.unfit = Some(bytes);
+                self.too_big.insert(key.clone(), (manifest, size));
                 Ok(false)
             }
             Err(StageError::TooLarge(event)) => {
@@ -1212,7 +1233,7 @@ impl<'p> StorePreparer<'p> {
         for expected in &self.unwanted {
             request = request.give_up(expected);
         }
-        if is_whole && run.stop.is_none() && !self.swept {
+        if is_whole && run.stop.is_none() && run.left.is_empty() && !self.swept {
             self.swept = true;
             request = request.sweep_leftovers();
         }
