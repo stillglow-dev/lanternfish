@@ -4,7 +4,8 @@
 //! [`Preparer::prepare`] reads the indexes that a store
 //! ([`lanternfish_nav::scip_store`]) has for a commit and binds them to the
 //! commit's files as a generation lists them. [`lookup`] says what a range
-//! of a file is defined by. Nothing is served, stored or published yet.
+//! of a file is defined by. [`prepared`] is the same data on disk. Nothing is
+//! served or published yet.
 //!
 //! # What holds
 //!
@@ -55,6 +56,7 @@
 //! file that changed; only the decoding and binding are saved.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::convert::Infallible;
 use std::fmt;
 use std::io::Read;
 use std::ops::Range;
@@ -67,6 +69,10 @@ use lanternfish_nav::scip::{
 };
 use lanternfish_nav::scip_store::{DirStore, Found, ListedIndex, StoreError, Wait};
 use sha2::{Digest, Sha256};
+
+// Beside this file: this crate's sources are in one directory.
+#[path = "scip_prepared.rs"]
+pub mod prepared;
 
 /// Most definitions of one index.
 pub const MAX_DEFINITIONS: usize = 5_000_000;
@@ -349,12 +355,6 @@ impl Prepared {
             .iter()
             .find_map(|(_, d)| d.file(path))
             .map(|f| &f.digest)
-    }
-
-    fn is_of(&self, view: View<'_>) -> bool {
-        self.repo == view.repo
-            && self.commit == view.commit
-            && self.listing == view.listing.identity
     }
 
     /// Whether each content id was bound to the same bytes everywhere, in
@@ -1147,58 +1147,172 @@ pub enum Label {
 /// Whether the reader may see the row, and each place's path at that ref, is
 /// settled by the caller too, as for any other row.
 pub fn lookup(prepared: &Prepared, view: View<'_>, path: &str, range: Range<usize>) -> Label {
-    if !prepared.is_of(view) {
-        return Label::None;
+    match decide(prepared, view, path, range) {
+        Ok(label) => label,
+        Err(e) => match e {},
     }
-    let still = |f: &BoundFile| view.listing.content_id(&f.path) == Some(&f.content_id);
-    let mut label: Option<Vec<Place>> = None;
-    let mut disagree = false;
-    for (_, data) in &prepared.indexes {
-        let Some(file) = data.file(path) else {
-            continue;
-        };
-        if !still(file) {
-            return Label::None;
+}
+
+/// What a source has for a range of a file.
+struct Said<L> {
+    /// The content ids that the file was bound to; empty when it was not.
+    bound: Vec<BlobKey>,
+    /// The definitions of what is there, once for each symbol or label. Two
+    /// may be the same.
+    lists: Vec<L>,
+}
+
+impl<L> Default for Said<L> {
+    fn default() -> Said<L> {
+        Said {
+            bound: Vec::new(),
+            lists: Vec::new(),
         }
-        let of = |o: &Occurrence| (o.start as usize, o.start as usize + o.len as usize);
-        let wanted = (range.start, range.end);
-        let first = file.occurrences.partition_point(|o| of(o) < wanted);
-        // This index's label. Its symbols are compared before any place is
-        // made: there may be many at one range.
-        let mut own: Option<&[Definition]> = None;
-        for o in file.occurrences[first..]
-            .iter()
-            .take_while(|o| of(o) == wanted)
-        {
-            let definitions = &data.definitions[o.symbol as usize][..];
-            if definitions.len() > MAX_PLACES {
-                let mut files = definitions.iter().map(|d| &data.files[d.file as usize]);
-                return match files.all(still) {
-                    true => Label::TooMany,
-                    false => Label::None,
-                };
-            }
-            disagree |= *own.get_or_insert(definitions) != definitions;
-        }
-        let Some(own) = own else {
-            continue;
-        };
-        let mut places = Vec::with_capacity(own.len());
-        for d in own {
-            let at = &data.files[d.file as usize];
-            if !still(at) {
-                return Label::None;
-            }
-            places.push(Place {
-                path: at.path.clone(),
-                range: d.start as usize..d.start as usize + d.len as usize,
-            });
-        }
-        disagree |= *label.get_or_insert_with(|| places.clone()) != places;
     }
-    match label {
-        Some(places) if !disagree => Label::Places(places),
-        _ => Label::None,
+}
+
+/// Where [`decide`] has its data from: memory or a prepared file. A source
+/// only says what is there. What that comes to is not for it to judge.
+trait Source {
+    type Error;
+    /// The definitions of one symbol.
+    type List<'a>
+    where
+        Self: 'a;
+
+    /// Whether this is the data of `view`.
+    fn is_of(&self, view: View<'_>) -> bool;
+
+    /// What there is at exactly `range` of `path`.
+    fn said(&self, path: &str, range: &Range<usize>) -> Result<Said<Self::List<'_>>, Self::Error>;
+
+    /// Whether `list` has more than [`MAX_PLACES`].
+    fn too_many(&self, list: &Self::List<'_>) -> bool;
+
+    /// Whether two lists name the same places.
+    fn same(&self, a: &Self::List<'_>, b: &Self::List<'_>) -> bool;
+
+    /// Whether `ok` holds for every place of `list` that the source has, each
+    /// as its file's path and content id and its range. It stops at the first
+    /// that is not.
+    fn all(
+        &self,
+        list: &Self::List<'_>,
+        ok: &mut dyn FnMut(&str, &BlobKey, Range<usize>) -> bool,
+    ) -> Result<bool, Self::Error>;
+}
+
+/// The one place where what is there becomes a label: [`lookup`] says how.
+fn decide<S: Source>(
+    source: &S,
+    view: View<'_>,
+    path: &str,
+    range: Range<usize>,
+) -> Result<Label, S::Error> {
+    if !source.is_of(view) {
+        return Ok(Label::None);
+    }
+    let still = |path: &str, id: &BlobKey| view.listing.content_id(path) == Some(id);
+    let said = source.said(path, &range)?;
+    if !said.bound.iter().all(|id| still(path, id)) {
+        return Ok(Label::None);
+    }
+    // Too many of one is too many, whatever else is there: but only of files
+    // that are listed.
+    let mut too_many = false;
+    for list in said.lists.iter().filter(|l| source.too_many(l)) {
+        // There may be millions in one file: it is looked for once.
+        let mut seen: Option<String> = None;
+        let mut listed = |path: &str, id: &BlobKey, _| {
+            seen.as_deref() == Some(path)
+                || still(path, id) && {
+                    seen = Some(path.to_string());
+                    true
+                }
+        };
+        if !source.all(list, &mut listed)? {
+            return Ok(Label::None);
+        }
+        too_many = true;
+    }
+    if too_many {
+        return Ok(Label::TooMany);
+    }
+    // Compared before any place is made: there may be many at one range.
+    let Some((first, others)) = said.lists.split_first() else {
+        return Ok(Label::None);
+    };
+    if !others.iter().all(|l| source.same(first, l)) {
+        return Ok(Label::None);
+    }
+    let mut places = Vec::new();
+    let all = source.all(first, &mut |path, id, range| {
+        places.push(Place {
+            path: path.to_string(),
+            range,
+        });
+        still(path, id)
+    })?;
+    Ok(match all && !places.is_empty() {
+        true => Label::Places(places),
+        false => Label::None,
+    })
+}
+
+impl Source for Prepared {
+    type Error = Infallible;
+    type List<'a> = (&'a IndexData, &'a [Definition]);
+
+    fn is_of(&self, view: View<'_>) -> bool {
+        self.repo == view.repo
+            && self.commit == view.commit
+            && self.listing == view.listing.identity
+    }
+
+    fn said(&self, path: &str, range: &Range<usize>) -> Result<Said<Self::List<'_>>, Infallible> {
+        let mut said = Said::default();
+        for (_, data) in &self.indexes {
+            let Some(file) = data.file(path) else {
+                continue;
+            };
+            said.bound.push(file.content_id.clone());
+            let of = |o: &Occurrence| (o.start as usize, o.start as usize + o.len as usize);
+            let wanted = (range.start, range.end);
+            let first = file.occurrences.partition_point(|o| of(o) < wanted);
+            let here = file.occurrences[first..].iter();
+            said.lists.extend(
+                here.take_while(|o| of(o) == wanted)
+                    .map(|o| (&**data, &data.definitions[o.symbol as usize][..])),
+            );
+        }
+        Ok(said)
+    }
+
+    fn too_many(&self, (_, list): &Self::List<'_>) -> bool {
+        list.len() > MAX_PLACES
+    }
+
+    fn same(&self, a: &Self::List<'_>, b: &Self::List<'_>) -> bool {
+        if std::ptr::eq(a.0, b.0) {
+            return a.1 == b.1;
+        }
+        a.1.len() == b.1.len()
+            && a.1.iter().zip(b.1).all(|(x, y)| {
+                (x.start, x.len) == (y.start, y.len)
+                    && a.0.files[x.file as usize].path == b.0.files[y.file as usize].path
+            })
+    }
+
+    fn all(
+        &self,
+        (data, list): &Self::List<'_>,
+        ok: &mut dyn FnMut(&str, &BlobKey, Range<usize>) -> bool,
+    ) -> Result<bool, Infallible> {
+        Ok(list.iter().all(|d| {
+            let file = &data.files[d.file as usize];
+            let range = d.start as usize..d.start as usize + d.len as usize;
+            ok(&file.path, &file.content_id, range)
+        }))
     }
 }
 

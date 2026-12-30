@@ -463,11 +463,17 @@ fn at_the_cap(path: &str) -> (Tree, Prepared) {
     let small: Vec<String> = (0..2000).map(|i| format!("d/{i:04}.go")).collect();
     let mut files: Vec<(&str, &[u8])> = small.iter().map(|n| (n.as_str(), &b"x\n"[..])).collect();
     files.push((path, content.as_bytes()));
+    files.push(("wide.go", b"x\n"));
     let mut docs: Vec<_> = small
         .iter()
         .map(|n| doc(n, UTF8, &[occ(&[0, 0, 1], "s . . . x7.", 0)]))
         .collect();
     docs.push(doc(path, UTF8, &occs));
+    // One range that every symbol is at.
+    let wide: Vec<_> = (0..SYMBOLS)
+        .map(|i| occ(&[0, 0, 1], &format!("s . . . x{i}."), 0))
+        .collect();
+    docs.push(doc("wide.go", UTF8, &wide));
     let tree = Tree::new(&files);
     let p = prepared(&tree, &[("x.scip", "", &index(&docs))]);
     (tree, p)
@@ -493,6 +499,9 @@ fn a_record_at_every_cap_is_looked_up_in_bounded_memory() {
     // The last use, of the symbol 99,554; and a file that uses the symbol 7.
     let (last, big) = peak(|| lookup_in(&file, view, "caps1.go", 399_108..399_109).unwrap());
     let (used, little) = peak(|| lookup_in(&file, view, "d/1999.go", 0..1).unwrap());
+    let (wide, most) = peak(|| lookup_in(&file, view, "wide.go", 0..1).unwrap());
+    assert_eq!(wide, Label::None);
+    assert!(most <= MAX_RECORD_BYTES + BESIDES, "{most}");
     assert_eq!(
         last,
         Label::Places(vec![place("caps1.go", 199_108..199_109)])
@@ -718,7 +727,7 @@ fn a_hostile_record_with_a_right_checksum_never_panics_and_harms_no_other() {
         for flip in [1, 0x80, 0xff] {
             let mut b = good.clone();
             b[at] ^= flip;
-            try_it(&mut b);
+            let _ = try_it(&mut b);
         }
     }
     // The path, 4 + 6; the key and the checksum of the content, 1 + 64; the
