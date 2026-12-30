@@ -51,7 +51,8 @@
 //! # Size
 //!
 //! Every limit is of one row, so no repository can take the room of another.
-//! A row has at most [`MAX_ROW_FILES`] files and [`MAX_ROW_OPERATOR_BYTES`] of
+//! Nor does what is wrong with one row cost another its place: [`write`] says
+//! which rows it leaves out. A row has at most [`MAX_ROW_FILES`] files and [`MAX_ROW_OPERATOR_BYTES`] of
 //! operator data. One over either is left out of the table: its commit has no
 //! precise data, [`write`] says so for the operator's log, and every other row
 //! is written. A table of `R` rows is at most
@@ -91,6 +92,19 @@
 //! - What is for operators is [`OperatorOnly`]. It is returned beside an
 //!   answer and never in one.
 //!
+//! # A record over the cap in one file
+//!
+//! A path whose record was over
+//! [`MAX_RECORD_BYTES`](super::prepared::MAX_RECORD_BYTES) in one file of a
+//! commit has no label from any file of that commit: what was lost may have
+//! disagreed with the rest. The deciding function is the one that memory
+//! answers through too, but memory has no such cap, so nothing is lost there
+//! and it can give a label where the files give none, never another one: see
+//! the test `a_record_over_the_cap_in_one_file_silences_the_path_in_all`,
+//! which compares memory, one prepared file and a table. So one index of a
+//! commit can silence another's labels for that path, within the same commit
+//! only.
+//!
 //! # Memory
 //!
 //! **No row is kept in memory.** Opening checks the table through two buffers
@@ -118,13 +132,13 @@
 //! Opening a table reads its lookup section twice and the rest once, reads the
 //! names again and makes one `lstat` for each file it names. An open table
 //! holds one file descriptor. A lookup of a row makes a read for each step of
-//! a binary search, one for the row's files and one `fstat`. The first use of a commit reads the header and directory of its
-//! files; what was found is kept in memory, about 300 bytes a file. Each later
-//! use opens the file and makes one `fstat`: a file that is the one which was
-//! verified, by its device, inode, size and times, is not read again, and any
-//! other is verified anew. No file stays open between uses, or the commits in
-//! use would take the process's file descriptors. Two first uses at once may
-//! each verify.
+//! a binary search, one for the row's files and one `fstat`. The first use of a
+//! commit reads the header and directory of its files; what was found is kept
+//! in memory, about 300 bytes a file. Each later use opens the file and makes
+//! one `fstat`: a file that is the one which was verified, by its device,
+//! inode, size and times, is not read again, and any other is verified anew. No
+//! file stays open between uses, or the commits in use would take the process's
+//! file descriptors. Two first uses at once may each verify.
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
@@ -225,14 +239,29 @@ impl fmt::Debug for OperatorOnly {
 }
 
 /// One record of the operator's log. It too has no `Display` and no
-/// `Serialize`, and `Debug` shows its kind alone: the log's writer takes the
-/// fields.
+/// `Serialize`, and `Debug` shows its kind alone: the log's writer asks for
+/// the rest. It comes from [`OperatorOnly::for_log`] and from nowhere else:
+///
+/// ```compile_fail,E0451
+/// use lanternfish_index::scip::table::{LogKind, LogRecord};
+/// let made = LogRecord { kind: LogKind::File, file: None, text: String::new() };
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct LogRecord {
     pub kind: LogKind,
+    file: Option<String>,
+    text: String,
+}
+
+impl LogRecord {
     /// The prepared file that it is about, by name.
-    pub file: Option<String>,
-    pub text: String,
+    pub fn file(&self) -> Option<&str> {
+        self.file.as_deref()
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
 }
 
 impl fmt::Debug for LogRecord {
@@ -262,7 +291,8 @@ pub enum LogKind {
     /// The file could not be read just now ([`PASSING`]): the range has no
     /// label. The table is still on.
     Passing,
-    /// Rows that were over a limit of one row and are not in the table.
+    /// What was given to [`write`] and is not in the table: rows that no table
+    /// can have, and a file's second mention in its row.
     LeftOut,
     /// What the rows were made from.
     Produced,
@@ -561,9 +591,24 @@ impl Row {
         }
     }
 
-    /// Which limit of one row it is over.
-    fn over(&self) -> Option<String> {
-        let (files, bytes) = (self.files.len(), self.produced.len());
+    /// Its files in the order of a table, each once.
+    fn distinct_files(&self) -> Vec<TableFile> {
+        let mut files = self.files.clone();
+        files.sort_unstable();
+        files.dedup();
+        files
+    }
+
+    /// Why a table cannot have it with `files`, its
+    /// [`distinct_files`](Self::distinct_files).
+    fn unfit(&self, files: &[TableFile]) -> Option<String> {
+        if files.is_empty() {
+            return Some("no prepared files".into());
+        }
+        if files.windows(2).any(|w| w[0].name == w[1].name) {
+            return Some("a prepared file with two sizes or places".into());
+        }
+        let (files, bytes) = (files.len(), self.produced.len());
         if files > MAX_ROW_FILES {
             return Some(format!("{files} prepared files, over {MAX_ROW_FILES}"));
         }
@@ -615,19 +660,41 @@ pub enum WriteError {
 /// rows, in any order: a temporary file, synced and renamed. The files that the
 /// rows name are not looked at: that is for whoever reads the table.
 ///
-/// A row over a limit of one row ([`MAX_ROW_FILES`],
-/// [`MAX_ROW_OPERATOR_BYTES`]) is left out, and the others are written. What
-/// is given back says which were, for the operator's log.
+/// What is wrong with one row is not the others' loss. Left out are a row
+/// without files, one that names a file with two sizes or places, one over a
+/// limit of one row ([`MAX_ROW_FILES`], [`MAX_ROW_OPERATOR_BYTES`]), and every
+/// row of a commit that is there more than once, as nothing says which is
+/// right. A file that a row names twice is written once. What is given back
+/// says all of that, for the operator's log.
 pub fn write(segment: &Segment, rows: &[Row]) -> Result<Option<OperatorOnly>, WriteError> {
-    let (rows, over): (Vec<&Row>, Vec<&Row>) = rows.iter().partition(|r| r.over().is_none());
-    let bytes = encode(segment, rows)?;
-    publish(segment, &bytes)?;
-    // Quoted: a name is no line of the log.
-    let mut lines: Vec<String> = over
-        .iter()
-        .filter_map(|r| Some(format!("{:?} at {:?}: {}", r.of.0, r.of.1, r.over()?)))
-        .collect();
+    let mut times: HashMap<&[u8; 32], usize> = HashMap::new();
+    for row in rows {
+        *times.entry(&row.binding).or_default() += 1;
+    }
+    let (mut kept, mut lines) = (Vec::new(), Vec::new());
+    for row in rows {
+        // Quoted: a name is no line of the log.
+        let mut tell = |what: &str| lines.push(format!("{:?} at {:?}: {what}", row.of.0, row.of.1));
+        let times = times[&row.binding];
+        if times > 1 {
+            tell(&format!("left out: there {times} times"));
+            continue;
+        }
+        let files = row.distinct_files();
+        if let Some(why) = row.unfit(&files) {
+            tell(&format!("left out: {why}"));
+            continue;
+        }
+        let again = row.files.len() - files.len();
+        if again > 0 {
+            tell(&format!("files named again, written once: {again}"));
+        }
+        kept.push((row, files));
+    }
+    publish(segment, &encode(segment, kept)?)?;
     lines.sort_unstable();
+    // A commit that was there more than once is told once.
+    lines.dedup();
     Ok((!lines.is_empty()).then(|| told(LogKind::LeftOut, lines.join("\n"))))
 }
 
@@ -643,31 +710,21 @@ fn publish(segment: &Segment, bytes: &[u8]) -> anyhow::Result<()> {
     fsync(&segment.dir)
 }
 
-/// The bytes of a table of `rows`, none of which is over a limit of one row.
-fn encode(segment: &Segment, mut rows: Vec<&Row>) -> Result<Vec<u8>, WriteError> {
+/// The bytes of a table of `rows`, each of another commit and with its files
+/// in order, as [`write`] found it fit.
+fn encode(segment: &Segment, mut rows: Vec<(&Row, Vec<TableFile>)>) -> Result<Vec<u8>, WriteError> {
     let bad = |what| Err(WriteError::Rows(what));
-    rows.sort_unstable_by_key(|r| r.binding);
+    rows.sort_unstable_by_key(|(r, _)| r.binding);
     if rows.len() > MAX_ROWS {
         return bad("too many");
     }
-    if rows.windows(2).any(|w| w[0].binding == w[1].binding) {
-        return bad("a commit twice");
-    }
     let (mut table, mut files, mut operator) = (Vec::new(), Vec::new(), Vec::new());
     let mut count = 0;
-    for row in &rows {
-        if row.files.is_empty() {
-            return bad("no files of a commit");
-        }
+    for (row, of_row) in &rows {
         table.extend(row.binding);
         table.extend((count as u32).to_le_bytes());
-        table.extend((row.files.len() as u32).to_le_bytes());
-        count += row.files.len();
-        let mut of_row = row.files.clone();
-        of_row.sort_unstable();
-        if of_row.windows(2).any(|w| w[0].name == w[1].name) {
-            return bad("a file twice");
-        }
+        table.extend((of_row.len() as u32).to_le_bytes());
+        count += of_row.len();
         for f in of_row {
             if segment.dir_of(f.linked).is_none() {
                 return bad("a file in the base of a base");

@@ -134,7 +134,7 @@ fn row(tree: &Tree, repo: &str, commit: &str, files: &[(&Written, Linked)]) -> R
 fn on(segment: &Segment) -> Table {
     match Table::open(segment) {
         Opened::On(t) => t,
-        Opened::Off(why) => panic!("{}", why.for_log().text),
+        Opened::Off(why) => panic!("{}", why.for_log().text()),
     }
 }
 
@@ -153,9 +153,9 @@ fn off(segment: &Segment) -> LogRecord {
 /// That the table itself is why nothing is served, and what of it.
 #[track_caller]
 fn is_table(why: &LogRecord, text: &str) {
-    assert_eq!(why.kind, LogKind::Table, "{}", why.text);
-    assert_eq!(why.file, None);
-    assert!(why.text.contains(text), "{} is not {text}", why.text);
+    assert_eq!(why.kind, LogKind::Table, "{}", why.text());
+    assert_eq!(why.file(), None);
+    assert!(why.text().contains(text), "{} is not {text}", why.text());
 }
 
 /// The names in `dir` of temporary files.
@@ -220,8 +220,8 @@ fn a_table_with_one_bad_file_serves_no_row() {
                 event.expect(what).for_log()
             }
         };
-        assert_eq!(why.kind, LogKind::File, "{what}: {}", why.text);
-        (why.file.unwrap(), why.text)
+        assert_eq!(why.kind, LogKind::File, "{what}: {}", why.text());
+        (why.file().unwrap().to_string(), why.text().to_string())
     };
 
     // The file on disk is not what it was.
@@ -504,7 +504,7 @@ fn a_file_that_goes_bad_later_turns_the_table_off_for_good() {
     assert_eq!(format!("{event:?}"), "Some(OperatorOnly(..))");
     let event = event.unwrap().for_log();
     assert_eq!(event.kind, LogKind::File);
-    assert_eq!(event.file, Some(file_name(&here.name)));
+    assert_eq!(event.file(), Some(&*file_name(&here.name)));
 
     fs::write(&path, &bytes).unwrap();
     for repo in [REPO, FORK] {
@@ -543,7 +543,7 @@ fn a_file_is_verified_once_for_an_opened_table() {
         assert_eq!(label(&table, &tree, REPO, C1), def);
         assert_eq!(table.verified_for_test(), 3);
     }
-    // Another file of the same size, with the same times.
+    // Another file of the same size, with the same `mtime`.
     let path = s.base.join(file_name(&here.name));
     let modified = fs::metadata(&path).unwrap().modified().unwrap();
     let mut bytes = fs::read(&path).unwrap();
@@ -555,6 +555,55 @@ fn a_file_is_verified_once_for_an_opened_table() {
     fs::rename(&aside, &path).unwrap();
     let (found, event) = table.commit(View::new(REPO, C1, &tree.listing));
     assert!(found.is_none() && event.is_some() && !table.is_on());
+}
+
+/// A file that was verified is written to in place, and all that a writer can
+/// put back is as it was: the inode, the size and `mtime`. It is verified
+/// again.
+#[test]
+fn a_file_rewritten_in_place_is_verified_again() {
+    use std::os::unix::fs::MetadataExt;
+    let tree = tree();
+    let s = Segments::new();
+    let here = prepared(REPO, C1).write_file(&s.base).unwrap();
+    let rows = [row(&tree, REPO, C1, &[(&here, Linked::Here)])];
+    table::write(&s.base(), &rows).unwrap();
+    let table = on(&s.base());
+    let path = s.base.join(file_name(&here.name));
+    let good = fs::read(&path).unwrap();
+    let rewrite = |bytes: &[u8]| {
+        let before = fs::metadata(&path).unwrap();
+        // Until the system's clock, which has coarse ticks, is another.
+        let after = loop {
+            let mut f = fs::File::options().write(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut f, bytes).unwrap();
+            f.set_modified(before.modified().unwrap()).unwrap();
+            let after = f.metadata().unwrap();
+            if (after.ctime(), after.ctime_nsec()) != (before.ctime(), before.ctime_nsec()) {
+                break after;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        let same = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+        assert_eq!(same(&after), same(&before));
+    };
+    let def = Label::Places(vec![place("a.go", 5..9)]);
+    assert_eq!(label(&table, &tree, REPO, C1), def);
+    assert_eq!(table.verified_for_test(), 1);
+    rewrite(&good);
+    for _ in 0..2 {
+        assert_eq!(label(&table, &tree, REPO, C1), def);
+        assert_eq!(table.verified_for_test(), 2);
+    }
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    rewrite(&bad);
+    let (found, event) = table.commit(View::new(REPO, C1, &tree.listing));
+    assert_eq!(table.verified_for_test(), 3);
+    assert!(found.is_none() && !table.is_on());
+    let event = event.unwrap().for_log();
+    assert_eq!(event.kind, LogKind::File);
+    assert_eq!(event.file(), Some(&*file_name(&here.name)));
 }
 
 /// Set in the child of the test below.
@@ -595,8 +644,8 @@ fn too_many_open_files_is_no_label_now_and_leaves_the_table_on() {
             let (found, event) = table.commit(view);
             let event = event.unwrap().for_log();
             assert!(found.is_none() && table.is_on());
-            assert_eq!(event.kind, LogKind::Passing, "{}", event.text);
-            assert_eq!(event.file, Some(file_name(&here.name)));
+            assert_eq!(event.kind, LogKind::Passing, "{}", event.text());
+            assert_eq!(event.file(), Some(&*file_name(&here.name)));
         }
         drop(held);
         assert_eq!(label(&table, &tree, REPO, C1), def);
@@ -631,7 +680,7 @@ fn a_bad_record_is_no_label_and_an_event() {
     let event = event.for_log();
     assert_eq!(format!("{event:?}"), "LogRecord { kind: Record, .. }");
     assert_eq!(event.kind, LogKind::Record);
-    assert_eq!(event.file, Some(file_name(&here.name)));
+    assert_eq!(event.file(), Some(&*file_name(&here.name)));
     assert!(table.is_on());
     // The other file's record is good, and the table stays on.
     assert_ne!(label(&table, &tree, REPO, C1), Label::None);
@@ -681,7 +730,7 @@ fn an_event_names_the_file_that_failed() {
         fs::write(&path, &bad).unwrap();
         let (found, event) = table::lookup(&commit, view, "use.go", 2..6);
         assert_eq!(found, Label::None);
-        assert_eq!(event.unwrap().for_log().file, Some(name));
+        assert_eq!(event.unwrap().for_log().file(), Some(&*name));
         fs::write(&path, &good).unwrap();
     }
 }
@@ -788,7 +837,7 @@ fn no_commit_takes_the_room_of_another() {
     assert_eq!(format!("{left_out:?}"), "OperatorOnly(..)");
     let left_out = left_out.for_log();
     assert_eq!(left_out.kind, LogKind::LeftOut);
-    let lines: Vec<&str> = left_out.text.lines().collect();
+    let lines: Vec<&str> = left_out.text().lines().collect();
     assert_eq!(lines.len(), 2, "{lines:?}");
     for (line, commit) in lines.iter().zip(&commits[600..]) {
         assert!(line.contains(REPO) && line.contains(commit), "{line}");
@@ -913,7 +962,7 @@ fn table_bytes_do_not_depend_on_order_or_hidden_names() {
     };
     let back = back.for_log();
     assert_eq!(back.kind, LogKind::Produced);
-    let mut lines: Vec<&str> = back.text.lines().collect();
+    let mut lines: Vec<&str> = back.text().lines().collect();
     lines.sort_unstable();
     let mut want = [line(REPO), line(FORK)];
     want.sort_unstable();
@@ -950,14 +999,14 @@ fn a_table_cut_at_any_byte_or_with_any_byte_flipped_is_off() {
     let good = sample(&s, false, &made_from);
     for len in 0..good.len() {
         let (why, _) = off_as(&s, &good[..len]);
-        assert_eq!(why.kind, LogKind::Table, "{len}: {}", why.text);
+        assert_eq!(why.kind, LogKind::Table, "{len}: {}", why.text());
     }
     for at in 0..good.len() {
         for bit in [1, 0x80] {
             let mut b = good.clone();
             b[at] ^= bit;
             let (why, _) = off_as(&s, &b);
-            assert_eq!(why.kind, LogKind::Table, "{at}: {}", why.text);
+            assert_eq!(why.kind, LogKind::Table, "{at}: {}", why.text());
         }
     }
     off_as(&s, &[&good[..], b"x"].concat());
@@ -1077,8 +1126,8 @@ fn a_hostile_table_with_a_right_checksum_is_off() {
         let mut b = body.to_vec();
         harm(&mut b);
         let (got, heap) = off_as(&s, &summed(&b));
-        assert_eq!(got.kind, LogKind::Table, "{what}: {}", got.text);
-        assert!(got.text.contains(why), "{what}: {}", got.text);
+        assert_eq!(got.kind, LogKind::Table, "{what}: {}", got.text());
+        assert!(got.text().contains(why), "{what}: {}", got.text());
         // No count that the file gives is what is allocated.
         assert!(heap < 64 << 10, "{what}: {heap}");
     }
@@ -1224,7 +1273,10 @@ fn a_large_table_is_opened_and_read_in_little_memory() {
     let table = on(&s.base());
     let (found, event) = table.commit(view(2));
     assert!(found.is_none() && !table.is_on());
-    assert_eq!(event.unwrap().for_log().file, Some(file_name(&shared.name)));
+    assert_eq!(
+        event.unwrap().for_log().file(),
+        Some(&*file_name(&shared.name))
+    );
 }
 
 /// Rows are read from the file that was opened. Another one that is renamed
@@ -1359,21 +1411,89 @@ fn rows_that_no_table_can_have_are_not_written() {
     };
     let view = View::new(REPO, C1, &tree.listing);
     let of = |files| Row::new(view, files, Produced::default());
-    for (what, rows) in [
-        ("a commit twice", vec![of(some(1)), of(some(1))]),
-        ("no files", vec![of(Vec::new())]),
-        ("a file twice", vec![of([some(1), some(1)].concat())]),
-        (
-            "the base of a base",
-            vec![of(vec![TableFile::new(&here, Linked::Base)])],
-        ),
-    ] {
-        let got = table::write(&s.base(), &rows);
-        assert!(matches!(got, Err(WriteError::Rows(_))), "{what}: {got:?}");
-        assert!(!s.base.join(TABLE_FILE).exists(), "{what}");
-    }
+    let rows = [of(vec![TableFile::new(&here, Linked::Base)])];
+    let got = table::write(&s.base(), &rows);
+    assert!(matches!(got, Err(WriteError::Rows(_))), "{got:?}");
+    assert!(!s.base.join(TABLE_FILE).exists());
     table::write(&s.base(), &[of(some(MAX_ROW_FILES))]).unwrap();
     assert_eq!(off(&s.base()).kind, LogKind::File);
+}
+
+/// Write `rows` and [`FORK`]'s good one into a new base. What the operator is
+/// told, by line, and whether [`REPO`]'s and [`FORK`]'s commit are served.
+fn written_beside_a_good_row(rows: impl Fn(&Written) -> Vec<Row>) -> (Vec<String>, [bool; 2]) {
+    let tree = tree();
+    let s = Segments::new();
+    let own = prepared(REPO, C1).write_file(&s.base).unwrap();
+    let fork = prepared(FORK, C1).write_file(&s.base).unwrap();
+    let mut rows = rows(&own);
+    rows.push(row(&tree, FORK, C1, &[(&fork, Linked::Here)]));
+    let event = table::write(&s.base(), &rows).unwrap();
+    let table = on(&s.base());
+    let served = [REPO, FORK].map(|r| label(&table, &tree, r, C1) != Label::None);
+    let lines = event.map(|e| {
+        assert_eq!(format!("{e:?}"), "OperatorOnly(..)");
+        let e = e.for_log();
+        assert_eq!(e.kind, LogKind::LeftOut);
+        e.text().lines().map(str::to_owned).collect()
+    });
+    (lines.unwrap_or_default(), served)
+}
+
+/// That there is one line, of [`REPO`]'s commit, and that it says `what`.
+#[track_caller]
+fn one_line(lines: &[String], what: &str) {
+    let [line] = lines else { panic!("{lines:?}") };
+    for part in [REPO, C1, what] {
+        assert!(line.contains(part), "{line}");
+    }
+}
+
+#[test]
+fn a_file_named_twice_in_a_row_is_written_once() {
+    let tree = tree();
+    let twice = |n: usize| {
+        written_beside_a_good_row(|own| vec![row(&tree, REPO, C1, &vec![(own, Linked::Here); n])])
+    };
+    assert_eq!(twice(1), (Vec::new(), [true; 2]));
+    // Files are counted when each is there once.
+    for n in [2, MAX_ROW_FILES + 1] {
+        let (lines, served) = twice(n);
+        one_line(&lines, &format!("written once: {}", n - 1));
+        assert_eq!(served, [true; 2]);
+    }
+    // Nothing says which of two sizes or places is right.
+    let (lines, served) = written_beside_a_good_row(|own| {
+        let mut other = own.clone();
+        other.bytes += 1;
+        let files = [(own, Linked::Here), (&other, Linked::Here)];
+        vec![row(&tree, REPO, C1, &files)]
+    });
+    one_line(&lines, "left out: a prepared file with two");
+    assert_eq!(served, [false, true]);
+}
+
+#[test]
+fn a_row_without_files_is_left_out_alone() {
+    let (lines, served) = written_beside_a_good_row(|_| vec![row(&tree(), REPO, C1, &[])]);
+    one_line(&lines, "left out: no prepared files");
+    assert_eq!(served, [false, true]);
+}
+
+/// Neither of the two is chosen, also when they are the same or only one of
+/// them could be in a table.
+#[test]
+fn a_commit_that_is_there_twice_is_left_out_alone() {
+    let tree = tree();
+    for second in [true, false] {
+        let (lines, served) = written_beside_a_good_row(|own| {
+            let file = [(own, Linked::Here)];
+            let files = if second { &file[..] } else { &[] };
+            vec![row(&tree, REPO, C1, &file), row(&tree, REPO, C1, files)]
+        });
+        one_line(&lines, "left out: there 2 times");
+        assert_eq!(served, [false, true]);
+    }
 }
 
 // -------------------------------------------------------------------- kill

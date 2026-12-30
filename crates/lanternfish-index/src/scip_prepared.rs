@@ -894,7 +894,17 @@ impl From<ReadError> for RecordError {
 }
 
 /// Which file it is and when it was last changed. Whatever is written to a
-/// file, or put in its place, has another: the system sets `ctime`.
+/// file, or put in its place, has another: the system sets `ctime`, and no
+/// call sets it back as one can `mtime`.
+///
+/// Two writes in place are not seen: one within the same tick of the system's
+/// clock as the change before it, which leaves the file's times as they were;
+/// and one while a [`Commit`](super::table::Commit) is held, whose files are
+/// compared when it is made and not at each lookup. Both are outside what the
+/// publisher does. A prepared file's name is the hash of what is in it, so
+/// other content is a file of another name, and each is written under a
+/// temporary name and renamed when it is whole: nothing writes to one that has
+/// its final name.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Stamp {
     file: (u64, u64),
