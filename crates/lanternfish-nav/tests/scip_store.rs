@@ -404,3 +404,60 @@ fn too_many_entries_or_indexes_are_refused() {
     fs::write(dir.join("one-more"), b"").unwrap();
     assert_eq!(waits(&s, R, C2), Wait::TooManyEntries);
 }
+
+/// Each of the manifest's objects has its fields by name, each once, and no
+/// other.
+#[test]
+fn a_manifest_of_positional_arrays_or_repeated_fields_is_refused() {
+    let (_d, s) = store();
+    let dir = put(&s, R, C1, &[("x.scip", b"x")]);
+    let sha = "0f".repeat(32);
+    let bad = |text: String| {
+        fs::write(dir.join(MANIFEST), &text).unwrap();
+        assert!(is_bad(waits(&s, R, C1)), "{text}");
+    };
+    let good = manifest(R, C1, &[entry("x.scip", 1)]);
+    // The values of either object, in order, without their names.
+    bad(json!([1, R, C1, [entry("x.scip", 1)]]).to_string());
+    let positional = json!(["x.scip", 1, sha, ""]);
+    bad(manifest(R, C1, &[positional]).to_string());
+    // A field twice, with the same value, in either object.
+    let twice = |field: &str| {
+        let text = good.to_string();
+        assert_eq!(text.matches(field).count(), 1, "{field}");
+        text.replace(field, &format!("{field},{field}"))
+    };
+    bad(twice("\"format\":1"));
+    bad(twice("\"bytes\":1"));
+    // An unknown one in an index's object.
+    let mut extra = good.clone();
+    extra["indexes"][0]["later"] = json!(1);
+    bad(extra.to_string());
+    fs::write(dir.join(MANIFEST), good.to_string()).unwrap();
+    ready(&s, R, C1);
+}
+
+/// What cannot be opened, or is no regular file, is a bad manifest and not a
+/// store that failed.
+#[test]
+fn a_manifest_that_is_a_socket_or_a_directory_is_a_bad_one() {
+    let (d, s) = store();
+    let dir = put(&s, R, C1, &[("x.scip", b"x")]);
+    let c = ready(&s, R, C1);
+    // Bound at a short path: a socket's address holds few bytes.
+    let socket = |to: PathBuf| {
+        let at = d.path().join("s");
+        let bound = std::os::unix::net::UnixListener::bind(&at).unwrap();
+        fs::remove_file(&to).unwrap();
+        fs::rename(&at, to).unwrap();
+        bound
+    };
+    let _x = socket(dir.join("x.scip"));
+    assert_eq!(c.read("x.scip").unwrap(), None);
+    assert_eq!(waits(&s, R, C1), Wait::NotWhole);
+    let _m = socket(dir.join(MANIFEST));
+    assert!(is_bad(waits(&s, R, C1)));
+    fs::remove_file(dir.join(MANIFEST)).unwrap();
+    fs::create_dir(dir.join(MANIFEST)).unwrap();
+    assert!(is_bad(waits(&s, R, C1)));
+}

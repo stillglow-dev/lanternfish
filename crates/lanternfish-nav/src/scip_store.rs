@@ -20,6 +20,9 @@
 //!               "root": "services/api"}]}
 //! ```
 //!
+//! Each is an object with exactly these fields: one that is unknown, missing
+//! or there twice makes the manifest a bad one.
+//!
 //! `root` is the directory of the repository the index was made in, empty
 //! for its top. It is never used as a path of this machine.
 //!
@@ -54,14 +57,18 @@
 //! operator's and may be a link.
 
 use std::ffi::{CStr, CString, OsStr, OsString};
+use std::fmt;
 use std::fs::File;
 use std::io::{Error, ErrorKind, Read};
+use std::marker::PhantomData;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Deserializer, MapAccess, Visitor};
 
 /// The file that says a directory is a store.
 pub const MARKER: &str = ".lanternfish-store";
@@ -275,16 +282,18 @@ fn look_at(dir: &File, name: &OsStr) -> std::io::Result<Option<(bool, u64)>> {
 fn read_file(dir: &File, name: &OsStr, most: u64) -> std::io::Result<Option<Vec<u8>>> {
     let file = match open_at(dir, name, 0) {
         Ok(f) => f,
-        // Gone, a link, or a socket.
-        Err(e)
-            if matches!(
-                e.raw_os_error(),
-                Some(libc::ENOENT | libc::ELOOP | libc::ENXIO)
-            ) =>
-        {
+        // Gone, or a link.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ELOOP)) => {
             return Ok(None);
         }
-        Err(e) => return Err(e),
+        // What cannot be opened at all, as a socket, is known by its type:
+        // the error for it is another on each system.
+        Err(e) => {
+            return match look_at(dir, name) {
+                Ok(None | Some((false, _))) => Ok(None),
+                _ => Err(e),
+            };
+        }
     };
     // Of what was opened, not of what the name is by now.
     if !file.metadata()?.file_type().is_file() {
@@ -297,13 +306,35 @@ fn read_file(dir: &File, name: &OsStr, most: u64) -> std::io::Result<Option<Vec<
 
 // ---------------------------------------------------------------- manifest
 
+/// A `T` written as a JSON object. serde also takes a struct from an array of
+/// its values in order; a manifest names each.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Object<T>, D::Error> {
+        struct Fields<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Object<T>, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        d.deserialize_map(Fields(PhantomData))
+    }
+}
+
+// An unknown field is refused, and so is a field written twice.
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawManifest {
     format: u64,
     repo: String,
     commit: String,
-    indexes: Vec<RawIndex>,
+    indexes: Vec<Object<RawIndex>>,
 }
 
 #[derive(Deserialize)]
@@ -352,7 +383,8 @@ fn sha256_of(hex: &str) -> Option<[u8; 32]> {
 /// The indexes `bytes` lists for `commit` of `repo`, by name; the rule it
 /// breaks when it is no such manifest.
 fn manifest(bytes: &[u8], repo: &str, commit: &str) -> Result<Vec<ListedIndex>, &'static str> {
-    let raw: RawManifest = serde_json::from_slice(bytes).map_err(|_| "not a manifest")?;
+    let raw: Object<RawManifest> = serde_json::from_slice(bytes).map_err(|_| "not a manifest")?;
+    let raw = raw.0;
     if raw.format != FORMAT {
         return Err("format");
     }
@@ -366,7 +398,7 @@ fn manifest(bytes: &[u8], repo: &str, commit: &str) -> Result<Vec<ListedIndex>, 
         return Err("too many indexes");
     }
     let mut out = Vec::with_capacity(raw.indexes.len());
-    for i in raw.indexes {
+    for Object(i) in raw.indexes {
         if !name_ok(&i.name) {
             return Err("index name");
         }
