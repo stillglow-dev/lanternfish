@@ -1050,24 +1050,28 @@ fn unfolding_gives_what_the_text_without_folds_says() {
 // ------------------------------------------------------------------- size
 
 /// The characters of the text before and after, over the fixture's own
-/// answers (`--no-capture` shows those of each).
+/// answers, of each and in all.
 #[test]
 fn the_folded_text_is_shorter() {
     let core = core_on(&fx().all, Arm::Lean);
     let (mut was, mut is) = (0, 0);
-    for (name, args) in [
-        ("three holders of one file", shared(json!({}))),
+    let mut moved = Vec::new();
+    for (name, args, want) in [
+        ("three holders of one file", shared(json!({})), (444, 297)),
         (
             "forks, default branches",
             json!({"query": "Needle", "k": 5000}),
+            (26_820, 17_318),
         ),
         (
             "forks and branches",
             json!({"query": "Needle", "k": 5000, "refs": ["refs/heads/*"]}),
+            (40_550, 30_185),
         ),
         (
             "files that nearly agree",
             shared(json!({"scope": {"path": "src/{byte,number,more}.rs"}})),
+            (658, 658),
         ),
     ] {
         let (mut b, mut a) = (0, 0);
@@ -1076,11 +1080,14 @@ fn the_folded_text_is_shorter() {
             b += before(&args, &p["ok"]).chars().count();
             a += text(&p).chars().count();
         }
-        eprintln!("{name}: {b} characters before, {a} after");
+        if (b, a) != want {
+            moved.push(format!("{name}: {b} before, {a} after, not {want:?}"));
+        }
         was += b;
         is += a;
     }
-    eprintln!("total: {was} before, {is} after");
-    // What the change was measured by. A text that moves changes them.
+    // What the change was measured by. A text that moves changes them, and
+    // one that saves here what it loses there changes only the first.
+    assert!(moved.is_empty(), "{}", moved.join("\n"));
     assert_eq!((was, is), (68_472, 48_458));
 }
