@@ -9,8 +9,8 @@
 # Exit codes:
 #   0   everything that was asked for passed
 #   1   a check failed
-#   2   nothing can be said: usage, a missing python3, or no throwaway
-#       directory to work in
+#   2   nothing can be said: usage, a missing python3, no throwaway directory
+#       to work in, or the time for the whole check is spent
 #   77  `SKIPPED: no claude`: there is no `claude` on PATH, nothing was checked
 #   78  `NOT CHECKED: managed`: with --lfrg, on a machine with a managed
 #       configuration of Claude Code. The rest passed; the connection was left
@@ -29,10 +29,14 @@
 # --lfrg starts that lfrg against a stand-in server on loopback
 # (scripts/agent-plugin/fixture_server.py).
 #
-# Limits: 300 seconds for one command of `claude`, where there is a `timeout`
-# program, and 60 for the stand-in server to write its port.
-# AGENT_PLUGIN_CHECK_START_LIMIT, in whole seconds, changes the second one. It is
-# for the test of this script alone.
+# Limits: 600 seconds for the whole check, so that several commands that hang end
+# with a message of this script and not with the CI job, which has 20 minutes.
+# Within them 300 seconds for one command of `claude`, and 60 for the stand-in
+# server to write its port; each gets what is left of the 600 if that is less.
+# Without a `timeout` program no command is ended: the 600 seconds are then only
+# looked at before each one. AGENT_PLUGIN_CHECK_BUDGET (the whole check) and
+# AGENT_PLUGIN_CHECK_START_LIMIT (the server), in whole seconds, change two of
+# these. Both are for the test of this script alone.
 #
 # One thing a throwaway configuration directory does not keep out: what an
 # administrator set for the whole machine (managed_configuration below). Claude
@@ -97,6 +101,7 @@
 #   system drive is not C:. Written from the documentation and tested with
 #   stand-ins, not on a WSL machine.
 set -uo pipefail
+SECONDS=0 # what BUDGET is counted by
 export LC_ALL=C
 unset BASH_ENV ENV CDPATH
 
@@ -122,8 +127,10 @@ esac
 CLAUDE="$(type -P claude)" || { echo "SKIPPED: no claude"; exit "$NO_CLAUDE"; }
 case "$CLAUDE" in /*) ;; *) CLAUDE="$PWD/$CLAUDE" ;; esac
 PYTHON="$(type -P python3)" || stop "python3 is missing"
-LIMIT=""
-! type -P timeout >/dev/null || LIMIT="$(type -P timeout) 300" # seconds for one command
+TIMEOUT="$(type -P timeout)" || TIMEOUT=""
+LIMIT=300 # seconds for one command
+BUDGET="${AGENT_PLUGIN_CHECK_BUDGET:-600}" # and for all of them
+case "$BUDGET" in [1-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;; *) stop "AGENT_PLUGIN_CHECK_BUDGET is not a number from 1 to 999" ;; esac
 START_LIMIT="${AGENT_PLUGIN_CHECK_START_LIMIT:-60}"
 case "$START_LIMIT" in [1-9] | [1-9][0-9]) ;; *) stop "AGENT_PLUGIN_CHECK_START_LIMIT is not a number from 1 to 99" ;; esac
 
@@ -209,20 +216,32 @@ TMP="$(cd "$TMP" && pwd -P)" || stop "no temporary directory; nothing was run"
 CONFIG="$TMP/config"
 mkdir "$CONFIG" "$TMP/config-sparse" "$TMP/home" "$TMP/tmp" "$TMP/work" "$TMP/bin" "$TMP/xdg" || stop "cannot write to $TMP; nothing was run"
 
+spent() { stop "the $BUDGET s for the whole check are spent, in: $*"; }
+
+# Not to be called in $(...): it ends the script when the time is spent.
 in_dir() { # directory, arguments of claude
-  local dir="$1"
+  local dir="$1" left=$((BUDGET - SECONDS)) limit="" rc
   shift
   { [ -n "$CONFIG" ] && [ -d "$CONFIG" ] && [ -d "$TMP/home" ]; } || stop "the throwaway configuration directory is gone"
+  [ "$left" -gt 0 ] || spent "claude $*"
   echo "+ claude $*" >&2
+  [ "$left" -lt "$LIMIT" ] || left="$LIMIT"
+  # Killed 10 s later if it does not end when it is told to.
+  [ -z "$TIMEOUT" ] || limit="$TIMEOUT -k 10 $left"
   # shellcheck disable=SC2086
   (cd "$dir" && exec env -i PATH="$TMP/bin:/usr/bin:/bin" HOME="$TMP/home" \
     CLAUDE_CONFIG_DIR="$CONFIG" XDG_CONFIG_HOME="$TMP/xdg" TMPDIR="$TMP/tmp" CLAUDE_CODE_TMPDIR="$TMP/tmp" \
     DISABLE_UPDATES=1 DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
     CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1 HTTPS_PROXY=http://127.0.0.1:9 \
-    $LIMIT "$CLAUDE" "$@") </dev/null
+    $limit "$CLAUDE" "$@") </dev/null
+  rc=$?
+  # 124 and 137 are what timeout exits with: ended, and killed.
+  case "$rc" in 124 | 137) [ "$SECONDS" -lt "$BUDGET" ] || spent "claude $*" ;; esac
+  return "$rc"
 }
 
-version="$(in_dir "$TMP/work" --version)" || fail "claude --version"
+in_dir "$TMP/work" --version >"$TMP/version" || fail "claude --version"
+version="$(cat "$TMP/version")"
 pinned="$(sed -n 's/^    "@anthropic-ai\/claude-code": "\([0-9.]*\)",$/\1/p' "$ROOT/scripts/agent-plugin/package.json")"
 echo "claude ${version%% *}; CI runs $pinned (scripts/agent-plugin/package.json)"
 
@@ -336,6 +355,7 @@ SERVER_PID=$!
 for _ in $(seq $((START_LIMIT * 10))); do
   [ ! -f "$TMP/port" ] || break
   kill -0 "$SERVER_PID" 2>/dev/null || break
+  [ "$SECONDS" -lt "$BUDGET" ] || spent "the start of the stand-in server"
   sleep 0.1
 done
 if [ ! -f "$TMP/port" ]; then

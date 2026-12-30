@@ -60,6 +60,10 @@ warned() { # more warnings, errors, contents
   exit "${warned_rc:-1}"
 }
 found='"enabled":true'
+case "$scenario $*" in
+  "hangs-first --version" | "hangs plugin validate . "*) exec sleep 60 ;;
+  "slow --version") sleep 6 ;;
+esac
 case "$*" in
   --version) echo "9.9.9 (Claude Code)" ;;
   "plugin validate . --strict --json")
@@ -151,6 +155,13 @@ cat >"$TMP/wsl/wslpath" <<STUB
 #!/bin/bash
 [ "\$*" = '-u C:\\' ] && cat "$TMP/drive-c"
 STUB
+# A timeout that ends nothing and says what it was asked for.
+mkdir "$TMP/no-end"
+cat >"$TMP/no-end/timeout" <<STUB
+#!/bin/bash
+echo "\$1 \$2 \$3" >>"$TMP/limits"
+exec "\${@:4}"
+STUB
 # A python3 that is python3, but for the stand-in server, where the file `server`
 # says what happens.
 mkdir "$TMP/python"
@@ -180,7 +191,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")' "${@:2}" ;;
 esac
 exec "$real" "$@"
 STUB
-chmod 755 "$TMP/python/python3" "$TMP/claude/claude" "$TMP/lfrg" "$TMP/spy/mktemp" "$TMP/spy/mkdir" "$TMP/no-config/git" "$TMP/wsl/wslpath"
+chmod 755 "$TMP/python/python3" "$TMP/claude/claude" "$TMP/lfrg" "$TMP/spy/mktemp" "$TMP/spy/mkdir" "$TMP/no-config/git" "$TMP/wsl/wslpath" "$TMP/no-end/timeout"
 echo mine >"$TMP/home/.claude/settings.json"
 echo mine >"$TMP/own-config/settings.json"
 
@@ -191,7 +202,8 @@ run() { # scenario, arguments of the script: sets out and rc
   : >"$TMP/envs"
   : >"$TMP/made"
   out="$(env -i PATH="$WITH" HOME="$TMP/home" TMPDIR="${T:-$TMP/t}" ${OWN:+CLAUDE_CONFIG_DIR="$OWN"} \
-    AGENT_PLUGIN_CHECK_ROOT="$MACHINE" ${START_LIMIT:+AGENT_PLUGIN_CHECK_START_LIMIT="$START_LIMIT"} ANTHROPIC_API_KEY=not-a-key LANTERNFISH_SERVER=http://127.0.0.1:1 bash "$SCRIPT" "$@" 2>&1)"
+    AGENT_PLUGIN_CHECK_ROOT="$MACHINE" ${START_LIMIT:+AGENT_PLUGIN_CHECK_START_LIMIT="$START_LIMIT"} \
+    ${BUDGET:+AGENT_PLUGIN_CHECK_BUDGET="$BUDGET"} ANTHROPIC_API_KEY=not-a-key LANTERNFISH_SERVER=http://127.0.0.1:1 bash "$SCRIPT" "$@" 2>&1)"
   rc=$?
 }
 WITH="$TMP/spy:$TMP/claude:$PATH"
@@ -288,6 +300,38 @@ server no-number
 check "a port that is no number is refused" 2 "^check-agent-plugin: the stand-in server's port is not a number from 1 to 65535: 80 or so$"
 server too-high
 check "... and one that is too high" 2 "^check-agent-plugin: the stand-in server's port is not a number from 1 to 65535: 65536$"
+
+# ---- the time for the whole check
+# (Whole seconds of the clock: a limit of 1 can be over at once.)
+: >"$TMP/limits"
+WITH="$TMP/no-end:$WITH" run good --lfrg "$TMP/lfrg"
+check "with time enough it passes" 0 "^ok   the plugin's server connects"
+same "... and each command may take 300 s" "10 -k 10 300" "$(sort "$TMP/limits" | uniq -c | sed 's/^ *//')"
+: >"$TMP/limits"
+WITH="$TMP/no-end:$WITH" BUDGET=90 run good
+same "... or what is left, if that is less" "" "$(awk '$3 > last && NR > 1 || $3 > 90 { print } { last = $3 }' "$TMP/limits")"
+same "... in each of them" 9 "$(grep -c . "$TMP/limits")"
+WITH="$TMP/no-end:$WITH" BUDGET=5 run slow
+check "a command does not start when the time is spent" 2 "^check-agent-plugin: the 5 s for the whole check are spent, in: claude plugin validate \. --strict --json$"
+same "... and is not called" "--version|" "$(called)"
+if type -P timeout >/dev/null; then
+  BUDGET=5 run hangs-first
+  check "a command that hangs is ended when the time is spent, and named" 2 "^check-agent-plugin: the 5 s for the whole check are spent, in: claude --version$"
+  same "... and is no failed check" "" "$(grep FAIL <<<"$out")"
+  BUDGET=8 run hangs
+  check "... and a later one too" 2 "^check-agent-plugin: the 8 s for the whole check are spent, in: claude plugin validate \. --strict --json$"
+  same "... after which nothing is called" "--version|plugin validate . --strict --json|" "$(called)"
+else
+  echo "NOT CHECKED: that a command that hangs is ended (no timeout program here)"
+fi
+echo silent >"$TMP/server"
+WITH="$TMP/no-end:$TMP/python:$WITH" BUDGET=20 run good --lfrg "$TMP/lfrg"
+check "the start of the stand-in server counts too" 2 "^check-agent-plugin: the 20 s for the whole check are spent, in: the start of the stand-in server$"
+for BUDGET in 0 1000 x; do
+  run good
+  check "a time of $BUDGET is refused" 2 "AGENT_PLUGIN_CHECK_BUDGET is not a number from 1 to 999$"
+done
+BUDGET=""
 
 # ---- a managed machine
 managed() { # name, the path that says so
