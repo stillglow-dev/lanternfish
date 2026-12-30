@@ -538,11 +538,14 @@ fn plural(n: u64, one: &str) -> String {
 /// `(number, is it a match, text)`.
 type Row = (String, String, String, Vec<(u64, bool, String)>);
 
-/// The rows of a grouped text, read from it alone. Each header's counts are
-/// those of what stands under it. A file that stands for others that read the
-/// same is followed by them (`lean_fold.rs` tests what folds).
-fn rows_of_text(text: &str) -> Vec<Row> {
+/// The rows of a grouped text, read from it alone, those of each `file ` line
+/// together: the file itself, then those it stands for because they read the
+/// same (`lean_fold.rs` tests what folds). Each header's counts are those of
+/// what stands under it.
+fn files_of_text(text: &str) -> Vec<Vec<Row>> {
     let mut rows: Vec<Row> = Vec::new();
+    // Where the rows of each file start.
+    let mut starts: Vec<usize> = Vec::new();
     // The header above, what it counts and what was seen since.
     let mut at: Option<(String, String)> = None;
     let mut says: Option<(usize, Option<usize>)> = None;
@@ -566,6 +569,7 @@ fn rows_of_text(text: &str) -> Vec<Row> {
             let Some(counts) = counts.strip_prefix('(') else {
                 // `repo_counts`: a row of its own.
                 says = None;
+                starts.push(rows.len());
                 rows.push((repo.into(), rf.into(), counts.into(), Vec::new()));
                 continue;
             };
@@ -600,6 +604,7 @@ fn rows_of_text(text: &str) -> Vec<Row> {
             let (repo, rf) = at.clone().expect("a header first");
             seen.0 += 1;
             at_file = rows.len();
+            starts.push(at_file);
             rows.push((repo, rf, file.into(), Vec::new()));
         } else if let Some(same) = l.strip_prefix("  same in ") {
             let (n, places) = same.split_once(" more: ").unwrap();
@@ -635,10 +640,12 @@ fn rows_of_text(text: &str) -> Vec<Row> {
         }
     }
     check(&says, seen);
-    rows
+    starts.push(rows.len());
+    let files = starts.windows(2).map(|w| rows[w[0]..w[1]].to_vec());
+    files.collect()
 }
 
-/// The rows of the JSON, as [`rows_of_text`] gives them.
+/// The rows of the JSON, as [`files_of_text`] gives them.
 fn rows_of_json(tool: &str, a: &Value) -> Vec<Row> {
     let s = |r: &Value, k: &str| r[k].as_str().unwrap_or("").to_owned();
     results(a)
@@ -686,17 +693,23 @@ fn rows_of_json(tool: &str, a: &Value) -> Vec<Row> {
         .collect()
 }
 
-/// The text of `a` holds the rows of its JSON, and in their order but for
-/// files that stand with an earlier one. Whether there are any.
+/// The text of `a`, unfolded, holds the rows of its JSON in their order, but
+/// that each file brings those it stands for up to its own place, in their
+/// order too. Whether there are any.
 fn assert_same_rows(tool: &str, args: &Value, a: &Value) -> bool {
-    let (mut said, mut sent) = (rows_of_text(text(a)), rows_of_json(tool, a));
-    let folded = text(a).contains("\n  same in ");
-    if folded {
-        said.sort();
-        sent.sort();
+    let files = files_of_text(text(a));
+    let mut sent = rows_of_json(tool, a);
+    let mut want: Vec<Row> = Vec::new();
+    while !sent.is_empty() {
+        let first = sent.remove(0);
+        let with = files.iter().find(|f| f.contains(&first));
+        let with = with.unwrap_or_else(|| panic!("{tool} {args}: no {first:?}\n{}", text(a)));
+        want.push(first);
+        want.extend(sent.extract_if(.., |r| with.contains(r)));
     }
-    assert!(said == sent, "{tool} {args}:\n{said:?}\n{sent:?}");
-    folded
+    let said = files.concat();
+    assert!(said == want, "{tool} {args}:\n{said:?}\n{want:?}");
+    files.iter().any(|f| f.len() > 1)
 }
 
 const FORMS: [AnswerForm; 2] = [AnswerForm::Both, AnswerForm::Text];
@@ -873,7 +886,7 @@ fn the_grouped_rows_are_the_rows_of_the_json_in_order() {
 
 /// A row may leave its context, its later lines and a page its later rows:
 /// the counts of each header stay those of the lines under it
-/// ([`rows_of_text`] checks each).
+/// ([`files_of_text`] checks each).
 #[test]
 fn the_counts_of_a_header_hold_after_every_cut() {
     let mut cut = 0;

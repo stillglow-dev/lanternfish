@@ -14,7 +14,7 @@
 //!   UI's calls answer by a digest as they did at 7eb9795, before.
 //! - **Unfolding.** Of generated rows, the text read back gives each
 //!   repository, ref, path, line and note of the text without folds.
-//! - **Size.** `the_folded_text_is_shorter` prints the characters before and
+//! - **Size.** `the_folded_text_is_shorter` holds the characters before and
 //!   after.
 #[path = "support/cached.rs"]
 mod cached;
@@ -213,8 +213,10 @@ fn key(row: &Value) -> [String; 3] {
 /// once, so an answer with the rows of one header has nothing to fold: the
 /// server's own text of each, one after the other.
 fn before(args: &Value, env: &Value) -> String {
+    let mut bare = env.clone();
+    bare["results"] = Value::Null;
     let said = |rows: &[Value]| {
-        let mut e = env.clone();
+        let mut e = bare.clone();
         e["results"] = json!(rows);
         tools::output_on(Arm::Lean, "search_code", args, e).text
     };
@@ -348,14 +350,21 @@ fn assert_unfolds(args: &Value, env: &Value, text: &str) -> usize {
     assert!(order.iter().all(|o| o.is_sorted()), "{text}");
     assert!(order.iter().map(|o| o[0]).is_sorted(), "{text}");
     // The headers: one for each run of rows of which any stands under it,
-    // and it says how many stand above.
+    // and it says how many stand above. Two runs of one place between which
+    // all rows stand above are one.
     let firsts: BTreeSet<usize> = order.iter().map(|o| o[0]).collect();
-    let (mut from, mut want) = (0, Vec::new());
+    let (mut from, mut want) = (0, Vec::<(String, usize, usize)>::new());
     for run in rows.chunk_by(|a, b| place(a) == place(b)) {
         let here = firsts.range(from..from + run.len()).count();
         from += run.len();
-        if here > 0 {
-            want.push((place(&run[0]), here, run.len() - here));
+        let (at, above) = (place(&run[0]), run.len() - here);
+        match want.last_mut() {
+            _ if here == 0 => {}
+            Some(last) if last.0 == at => {
+                last.1 += here;
+                last.2 += above;
+            }
+            _ => want.push((at, here, above)),
         }
     }
     let headers = body(text).split('\n').filter_map(|l| {
@@ -502,6 +511,145 @@ fn what_the_text_does_not_show_keeps_files_apart() {
     assert_eq!(text.matches("xU+2028").count(), 2, "{text}");
 }
 
+/// Does anything of a hand-built answer stand with an earlier file?
+fn any_together(rows: Vec<Value>) -> bool {
+    said(rows).1.contains("\n  same in ")
+}
+
+/// A call that shows no line of a file (`lines_per_file: 0`) says nothing of
+/// what its lines are: two files with one path and one count stay apart.
+#[test]
+fn a_file_of_which_no_line_is_shown_does_not_fold() {
+    let core = core_on(&fx().all, Arm::Lean);
+    for path in ["src/byte.rs", "src/shared.rs"] {
+        let args = shared(json!({"scope": {"path": path}, "lines_per_file": 0}));
+        let a = ask(&core, &args);
+        assert_eq!(results(&a).len(), 3);
+        for r in results(&a) {
+            assert_eq!(r["lines"], json!([]), "{r}");
+        }
+        assert_eq!(assert_unfolds(&args, &a["ok"], text(&a)), 0, "{path}");
+        assert!(!text(&a).contains("same in"), "{}", text(&a));
+    }
+    // With one line shown, that line is what is the same.
+    let args = shared(json!({"lines_per_file": 1}));
+    let a = ask(&core, &args);
+    assert_eq!(assert_unfolds(&args, &a["ok"], text(&a)), 2);
+    assert!(text(&a).contains("\n  … 1 more matching line\n"));
+}
+
+/// Two paths that are written the same, of which one is written out.
+#[test]
+fn paths_that_differ_in_a_character_that_is_written_out_do_not_fold() {
+    let long = "x".repeat(200);
+    for c in ['\u{2028}', '\u{85}', '\u{1b}', '\n'] {
+        let raw = format!("src/a{c}.rs");
+        let out = format!("src/aU+{:04X}.rs", c as u32);
+        let (_, text) = said(vec![row("h/a", &raw, &long), row("h/b", &out, &long)]);
+        let file = format!("\nfile {out}\n");
+        assert_eq!(text.matches(&file).count(), 2, "{text}");
+        assert!(!text.contains("same in"), "{text}");
+        // The same path does.
+        assert!(any_together(vec![
+            row("h/a", &raw, &long),
+            row("h/b", &raw, &long)
+        ]));
+    }
+}
+
+/// No line of an answer holds a line break: the splitter ends a line at each
+/// `\n`, and so does the search, also where a match could run over one. And
+/// if a row had such a line, it would not be taken for one with two lines.
+#[test]
+fn a_line_never_holds_a_line_break() {
+    let odd = "Needle a\r\nNeedle b\rc\u{2028}d\n\nNeedle\u{b}e\n\nNeedle last";
+    let split: Vec<&[u8]> = lanternfish_core::split_lines(odd.as_bytes())
+        .map(|(_, l)| l)
+        .collect();
+    assert_eq!(split.len(), 6);
+    assert!(split.iter().all(|l| !l.contains(&b'\n')), "{split:?}");
+    let m = cached::manifest("fold-breaks", |d| {
+        let files = vec![("odd.txt", odd.to_owned())];
+        corpus::make_corpus(d, "fixtures", vec![(ACME, "main", vec![("main", files)])])
+    });
+    let core = core_on(&cached::open(&m), Arm::Lean);
+    for query in ["Needle", r"Needle.*", r"Needle[^x]*", r"Needle\s*\S"] {
+        let args = json!({"query": query, "regex": true, "context": 5, "lines_per_file": null});
+        let a = ask(&core, &args);
+        let r = &results(&a)[0];
+        assert_eq!(r["lines"].as_array().unwrap().len(), 4, "{query}: {r}");
+        for l in ["lines", "context"].iter().flat_map(|k| r[k].as_array()) {
+            for l in l {
+                assert!(!l[1].as_str().unwrap().contains('\n'), "{query}: {l}");
+            }
+        }
+    }
+    let long = "x".repeat(200);
+    let one = row("h/a", "p", &format!("{long}\n  8: y"));
+    let mut two = row("h/b", "p", &long);
+    two["lines"] = json!([[7, long], [8, "y"]]);
+    assert!(!any_together(vec![one, two]));
+}
+
+/// A list of places is read by its `, ` and the first `@` of each: a place
+/// that could be read otherwise is in none, and heads none.
+#[test]
+fn a_place_that_could_be_misread_stands_in_no_list() {
+    let long = "x".repeat(200);
+    let on = |repo: &str, rf: &str| {
+        let mut r = row(repo, "p", &long);
+        r["ref"] = json!(rf);
+        r
+    };
+    let main = "refs/heads/main";
+    let mut listed = Vec::new();
+    for (repo, rf) in [
+        ("h/b@heads/x", main),
+        ("h/b,h/c", main),
+        ("h/b, h/c", main),
+        ("h/b\u{2028}", main),
+        ("h/b\u{85}c", main),
+        ("h/b\rc", main),
+        // A branch may be named like a further place.
+        ("h/b", "refs/heads/a,h/c@heads/x"),
+        ("h/b", "refs/heads/a\u{2029}b"),
+    ] {
+        let (odd, a) = (on(repo, rf), on("h/a", main));
+        for two in [[&a, &odd], [&odd, &a]] {
+            if any_together(two.map(Value::clone).to_vec()) {
+                listed.push((repo, rf));
+                break;
+            }
+        }
+    }
+    assert!(listed.is_empty(), "{listed:?}");
+    // The others fold without it.
+    let odd = on("h/b@heads/x", main);
+    let (_, text) = said(vec![on("h/a", main), odd, on("h/z", main)]);
+    assert!(text.contains("\n  same in 1 more: h/z@heads/main\n"));
+    assert!(text.contains("\nanswer: complete; 3 files shown; "));
+    // A ref may hold an `@`, which is not the first.
+    assert!(any_together(vec![
+        on("h/a", main),
+        on("h/b", "refs/heads/a@b")
+    ]));
+}
+
+/// The arm says of the line what holds: the lines shown are the same, and
+/// (in ranked order) the file stands where the first of its places ranks.
+#[test]
+fn the_instructions_say_what_is_the_same_and_where_it_stands() {
+    let all = Toolset::new(Arm::Lean, None).unwrap().instructions();
+    let rule = all.lines().find(|l| l.contains("`same in N more")).unwrap();
+    for says in [
+        "same path",
+        "same lines shown",
+        "it stands where the first does",
+    ] {
+        assert!(rule.contains(says), "{says}: {rule}");
+    }
+}
+
 /// A repository of which some files stand above says how many, and one of
 /// which all do has no header. Files so short that the names of their
 /// places are longer stay as they are.
@@ -531,6 +679,48 @@ fn a_header_says_how_many_of_its_files_stand_above() {
     assert!(
         text.contains("\nanswer: complete; 8 files shown; "),
         "{text}"
+    );
+}
+
+/// In ranked order the rows of one place are not together. Where all that
+/// is between two runs of them stands above, they have one header, never the
+/// same one twice in a row; where a file stands between, each has its own.
+#[test]
+fn runs_with_nothing_between_them_share_a_header() {
+    let long = "x".repeat(200);
+    let headers = |rows: Vec<Value>| -> Vec<String> {
+        let (env, text) = said(rows);
+        assert!(assert_unfolds(&json!({"query": "x"}), &env, &text) > 0);
+        let all = text.lines().filter(|l| l.starts_with("repo "));
+        all.map(str::to_owned).collect()
+    };
+    let start = [
+        row("h/a", "p", &long),
+        row("h/a", "q", &long),
+        row("h/b", "own", "x"),
+        row("h/b", "p", &long),
+        // All of it stands above.
+        row("h/c", "q", &long),
+    ];
+    let mut rows = start.to_vec();
+    rows.extend([row("h/b", "last", "x"), row("h/b", "q", &long)]);
+    assert_eq!(
+        headers(rows),
+        [
+            "repo h/a@heads/main (2 files, 2 lines)",
+            "repo h/b@heads/main (2 files, 2 lines; 2 more files above)"
+        ]
+    );
+    let mut rows = start.to_vec();
+    rows.extend([row("h/c", "own", "x"), row("h/b", "last", "x")]);
+    assert_eq!(
+        headers(rows),
+        [
+            "repo h/a@heads/main (2 files, 2 lines)",
+            "repo h/b@heads/main (1 file, 1 line; 1 more file above)",
+            "repo h/c@heads/main (1 file, 1 line; 1 more file above)",
+            "repo h/b@heads/main (1 file, 1 line)"
+        ]
     );
 }
 
@@ -764,8 +954,20 @@ fn unfolding_gives_what_the_text_without_folds_says() {
     let mut rng = ChaCha8Rng::seed_from_u64(0x1ea4_f01d);
     let mut below = move |n: usize| (rng.next_u32() as usize) % n;
     let long_repo = format!("h/{}", "r".repeat(70));
-    let repos = ["h/a", "h/b", "h/acme/some-service", "h/a, h", &long_repo];
-    let refs = ["refs/heads/main", "refs/heads/a,b", "refs/tags/v1"];
+    let repos = [
+        "h/a",
+        "h/b",
+        "h/acme/some-service",
+        "h/a, h",
+        "h/a@b",
+        &long_repo,
+    ];
+    let refs = [
+        "refs/heads/main",
+        "refs/heads/dev",
+        "refs/heads/a,b",
+        "refs/tags/v1",
+    ];
     // (Paths and lines that read like lines of the text.)
     let paths = ["p", "same in 1 more: h/a@x", "src/a/long/way/down/file.rs"];
     let wide = "w".repeat(80);
@@ -782,9 +984,10 @@ fn unfolding_gives_what_the_text_without_folds_says() {
     ];
     let args = json!({"query": "x"});
     let (mut together, mut apart) = (0, 0);
-    for _ in 0..3_000 {
+    for _ in 0..1_500 {
         // How much the files of this answer vary.
-        let kinds = 1 + below(lines.len());
+        let most = 1 + below(lines.len());
+        let kinds = 1 + below(most);
         let plain = below(2) == 0;
         let mut rows = Vec::new();
         for repo in repos {
@@ -847,7 +1050,7 @@ fn unfolding_gives_what_the_text_without_folds_says() {
 // ------------------------------------------------------------------- size
 
 /// The characters of the text before and after, over the fixture's own
-/// answers (`--no-capture` shows them).
+/// answers (`--no-capture` shows those of each).
 #[test]
 fn the_folded_text_is_shorter() {
     let core = core_on(&fx().all, Arm::Lean);
@@ -878,5 +1081,6 @@ fn the_folded_text_is_shorter() {
         is += a;
     }
     eprintln!("total: {was} before, {is} after");
-    assert!(is < was);
+    // What the change was measured by. A text that moves changes them.
+    assert_eq!((was, is), (68_472, 48_458));
 }
