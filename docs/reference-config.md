@@ -41,6 +41,7 @@ Read by: every role.
 | `secrets` | table | see `[secrets]` | How secret files are checked. |
 | `history` | table | see `[history]` | The history tools (off by default). |
 | `deps` | table | see `[deps]` | The dependency graph of the indexed repositories (not available in this version). |
+| `scip` | table | absent (off) | Precise navigation data from an index store; see `[scip]`. Nothing serves it yet. |
 | `quickstart` | table | absent | Written by the quick start's `init` only, when its scan skipped something. See `[quickstart]`. |
 
 ## `[log]`
