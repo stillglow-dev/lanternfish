@@ -14,7 +14,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Daemon, eventually, hash, private_file, request, spawn, tool};
 use lanternfish_core::{Engine, fixtures};
@@ -374,12 +374,56 @@ fn backup_has_mark(file: &Path) -> bool {
 /// a thread of its own does, so an answer from its listeners does not mean
 /// the mark is there.
 fn wait_for_clock_mark(w: &World) -> UnixMillis {
-    eventually(Duration::from_secs(30), "the clock mark", || {
-        Store::open_read_only(&default_path(&w.data))
-            .unwrap()
-            .clock_high_water()
-            .unwrap()
-    })
+    clock_mark_within(&default_path(&w.data), Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The clock high-water mark of the store at `path`, asked for until it is
+/// there. A store that cannot be read for a moment is asked again; at the
+/// deadline the error says what the last try found.
+fn clock_mark_within(path: &Path, within: Duration) -> Result<UnixMillis, String> {
+    let deadline = Instant::now() + within;
+    loop {
+        let last = match Store::open_read_only(path).and_then(|s| s.clock_high_water()) {
+            Ok(Some(mark)) => return Ok(mark),
+            Ok(None) => "the store has none".to_owned(),
+            Err(e) => format!("the store cannot be read: {e}"),
+        };
+        if Instant::now() >= deadline {
+            return Err(format!("no clock mark after {within:?}: {last}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The wait goes on while the store cannot be opened, and names the last
+/// error when it gives up.
+#[test]
+fn the_wait_for_the_clock_mark_outlasts_a_store_that_cannot_be_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = default_path(dir.path());
+    // A directory in the store's place: it cannot be opened.
+    std::fs::create_dir_all(&path).unwrap();
+    let opening = Store::open_read_only(&path).expect_err("no store");
+    let e = clock_mark_within(&path, Duration::from_millis(120)).unwrap_err();
+    assert!(e.contains(&opening.to_string()), "{e}");
+
+    let mark = UnixMillis(1_234);
+    std::thread::scope(|s| {
+        let waiting = s.spawn(|| clock_mark_within(&path, Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(200));
+        std::fs::remove_dir(&path).unwrap();
+        let mut st = Store::open(&path).unwrap();
+        st.raise_clock_high_water(mark).unwrap();
+        assert_eq!(waiting.join().unwrap(), Ok(mark));
+    });
+
+    // A store without a mark is no error of the store.
+    let bare = default_path(&dir.path().join("bare"));
+    std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+    drop(Store::open(&bare).unwrap());
+    let e = clock_mark_within(&bare, Duration::ZERO).unwrap_err();
+    assert!(e.ends_with("the store has none"), "{e}");
 }
 
 fn restore_cannot_regrant(case: Case) {
