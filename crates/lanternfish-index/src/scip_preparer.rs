@@ -101,10 +101,14 @@
 //!   staged is taken for a leftover here and is swept. A pass holds the staging
 //!   lock from the first commit that it prepares to the last, so a second process
 //!   waits and then stages nothing; but between passes nothing keeps it out.
-//! - Publish a pass's request, or drop it, and hand what a publish came to back
-//!   with the request's id ([`StorePreparer::after_publish`]). A pass can begin
-//!   before that. Once a pass has given its request, no older one is to be
-//!   published: the newer does not know of the rows that it would add.
+//! - **Publish one request at a time for an index directory, and each at most
+//!   once**, or drop it. Hand what a publish came to back with the request's id
+//!   ([`StorePreparer::after_publish`]) before a request that was made later is
+//!   published. A pass can begin before that. Once a pass has given its request,
+//!   no publish of an older one is to begin: the newer does not know of the rows
+//!   that it would add. The [`Publisher`] refuses an older one only once a newer
+//!   one is published; what it publishes then has the newer one's rows. It cannot
+//!   tell when the older one is published first.
 //!
 //! No writer lock and no publish lock is taken: a publish can run during a pass.
 //! It leaves the staged files that it is done with to the next publish then.
@@ -126,8 +130,9 @@
 //! same commit's indexes before it, at most
 //! [`MAX_COMMIT_BYTES`](super::MAX_COMMIT_BYTES), and it is dropped once it is
 //! staged. Each of the two reads that may be left behind can hold the bytes of
-//! one index more. Of every eligible commit a few hundred bytes are kept, and 64 for each index
-//! that its manifest lists.
+//! one index more. Of every eligible commit a few hundred bytes are kept, and 64
+//! for each index that its manifest lists; the [`Publisher`] keeps as much again
+//! of the newest request that it has published.
 //!
 //! # Who is told
 //!
@@ -689,6 +694,10 @@ impl<'p> StorePreparer<'p> {
         let Some(sent) = self.sent.remove(at) else {
             return;
         };
+        // Nothing of the request was done.
+        if published.is_refused {
+            return;
+        }
         self.swept |= sent.sweeps;
         if published.is_cleared {
             // One that was given up since may have been staged since.

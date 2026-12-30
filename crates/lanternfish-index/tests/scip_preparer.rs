@@ -1294,6 +1294,45 @@ fn a_pass_short_of_room_only_still_sweeps() {
     assert_eq!(fx.labels(), both);
 }
 
+/// The older one has a row that was withdrawn since and lacks one that is new.
+/// What became of it says nothing of its own commits.
+#[test]
+fn an_older_request_is_refused_after_a_newer_one() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let all = [(0, 0), (0, 1), (1, 0)];
+    fx.served(&publisher, &[(0, 0), (1, 0)]);
+    let mut preparer = fx.preparer(&publisher);
+    let mut pass = || {
+        let pass = preparer.pass(&fx.eligible(&all), &mut fx.files());
+        (pass.id, quiet(pass))
+    };
+    let (_, oldest) = pass();
+    let (old, older) = pass();
+    fs::remove_file(fx.filed((0, 0)).join("x.scip")).unwrap();
+    file_indexes(&fx.store, A, fx.commit((0, 0)), &[]);
+    fx.file((0, 1), "tool");
+    let (new, newer) = pass();
+    // That a newer one was made does not matter, only that it was published.
+    whole(fx.publish(oldest));
+    assert_eq!(fx.labels(), [(0, 0), (1, 0)]);
+    let published = fx.publish(newer);
+    preparer.after_publish(new, &published);
+    whole(published);
+    assert_eq!(fx.labels(), all[1..]);
+
+    let published = fx.publish(older);
+    assert_eq!(fx.labels(), all[1..]);
+    preparer.after_publish(old, &published);
+    assert!(published.repair.is_none());
+    let events: Vec<_> = published.events.into_iter().map(|e| e.for_log()).collect();
+    one(&events, LogKind::LeftOut, "older");
+    let before = indexes_read_for_test();
+    whole(fx.publish(quiet(preparer.pass(&fx.eligible(&all), &mut fx.files()))));
+    assert_eq!((indexes_read_for_test(), staged(&fx)), (before, 0));
+    assert_eq!(fx.labels(), all[1..]);
+}
+
 #[test]
 fn what_a_publish_lost_is_prepared_again_first() {
     let fx = Fx::new();

@@ -21,6 +21,10 @@
 //!   the generation that is published, whatever the one before had: if nothing
 //!   else changed since the base, an overlay is written for that alone.
 //!   Without a request there is no commit.
+//! - **A request that is older than one that was published is refused.** The
+//!   newer may have withdrawn what it asks for, and has rows that it lacks. The
+//!   segment is published with the rows of the newer one, nothing is given up or
+//!   swept, and the operator is told ([`LogKind::LeftOut`]).
 //! - **The caller makes the request anew from the store for each publish.** A
 //!   [`Staged`] value is good for one, which takes it. After that the commit is
 //!   asked for by its [`Expected`] file, and only as that of what the store has
@@ -150,6 +154,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -246,6 +251,10 @@ pub struct Publisher {
     /// The staged files, by name, that were there at the start and that nobody
     /// has asked for since.
     leftovers: Mutex<HashMap<String, Stamp>>,
+    /// How many requests were made.
+    made: AtomicU64,
+    /// The newest request that was published: its number, and what it asked for.
+    newest: Mutex<(u64, Vec<Asked>)>,
 }
 
 impl fmt::Debug for Publisher {
@@ -301,6 +310,8 @@ impl Publisher {
             verified: Mutex::default(),
             pending: Mutex::default(),
             leftovers: Mutex::default(),
+            made: AtomicU64::new(0),
+            newest: Mutex::default(),
         };
         // Before anything can be staged by this publisher.
         let unlisted = match leftovers_in(dir) {
@@ -422,10 +433,12 @@ impl Publisher {
 
     /// What a build or an update is to publish, to be filled with every commit
     /// that is to have precise data. It is made anew from the store for each
-    /// publish.
+    /// publish. Once it is published, one that was made before it is refused:
+    /// the operator is told, and what is published has the rows of the newer.
     pub fn request(&self) -> Request<'_> {
         Request {
             publisher: self,
+            number: self.made.fetch_add(1, Ordering::Relaxed) + 1,
             asked: Vec::new(),
             given_up: HashMap::new(),
             sweep: false,
@@ -654,6 +667,8 @@ impl fmt::Debug for Expected {
 #[must_use = "it is to be published"]
 pub struct Request<'a> {
     publisher: &'a Publisher,
+    /// Of the publisher's requests, in the order in which they were made.
+    number: u64,
     asked: Vec<Asked>,
     /// The staged files that are given up, by name, as they were then.
     given_up: HashMap<String, Stamp>,
@@ -669,6 +684,7 @@ impl fmt::Debug for Request<'_> {
     }
 }
 
+#[derive(Clone)]
 struct Asked {
     row: Row,
     /// It was made from what the store has now.
@@ -753,6 +769,9 @@ pub struct Published {
     /// What the request gave up and had swept is gone from the staging
     /// directory. Else the next publish tries again.
     pub(super) is_cleared: bool,
+    /// The request was older than one that was published before. This is of the
+    /// rows of that one.
+    pub(super) is_refused: bool,
 }
 
 impl fmt::Debug for Published {
@@ -1017,6 +1036,9 @@ pub(crate) struct Run<'a> {
     repair: bool,
     /// The commits that are to be staged again for that.
     stage_again: Vec<usize>,
+    /// The request's number and what it asks for, until it is published; none
+    /// when it was refused.
+    newest: Option<(u64, Vec<Asked>)>,
 }
 
 /// Why a file is not where a table could name it.
@@ -1055,10 +1077,22 @@ impl<'a> Run<'a> {
             events: Vec::new(),
             repair: false,
             stage_again: Vec::new(),
+            newest: None,
         };
-        let Some(request) = request else {
+        let Some(mut request) = request else {
             return run;
         };
+        // No other publish can come between: the writer lock is held.
+        let (newest, asked) = &*lock(&request.publisher.newest);
+        if request.number < *newest {
+            let why = "a request older than the one that is published: its rows are kept";
+            run.events.push(told(LogKind::LeftOut, why));
+            request.asked = asked.clone();
+            request.given_up.clear();
+            request.sweep = false;
+        } else {
+            run.newest = Some((request.number, request.asked.clone()));
+        }
         run.publisher = Some(request.publisher);
         run.given_up = request.given_up;
         run.sweep = request.sweep;
@@ -1345,12 +1379,21 @@ impl<'a> Run<'a> {
             }
         }
         self.stage_again.sort_unstable();
+        let is_refused = self.publisher.is_some() && self.newest.is_none();
+        if is_refused {
+            // They are numbers of another request's commits.
+            self.stage_again.clear();
+        }
+        if let (Some(publisher), Some(newest)) = (self.publisher, self.newest) {
+            *lock(&publisher.newest) = newest;
+        }
         Published {
             events: self.events,
             repair: self.repair.then_some(Repair {
                 stage_again: self.stage_again,
             }),
             is_cleared,
+            is_refused,
         }
     }
 

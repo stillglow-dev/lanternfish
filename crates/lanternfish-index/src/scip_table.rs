@@ -305,8 +305,9 @@ pub enum LogKind {
     /// label. The table is still on.
     Passing,
     /// What was given to be written and is not in the table: rows that no table
-    /// can have, a file's second mention in its row, and rows with a file that
-    /// the publisher found bad or did not find.
+    /// can have, a file's second mention in its row, rows with a file that the
+    /// publisher found bad or did not find, and all of a request that is older
+    /// than the one that is published.
     LeftOut,
     /// What the rows were made from.
     Produced,
