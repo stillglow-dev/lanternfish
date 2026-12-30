@@ -72,10 +72,24 @@
 //! Updates that are made for precise data alone are [`PUBLISH_EVERY`] apart, but
 //! for one that takes a row away, which does not wait for that.
 //!
-//! Below the disk floor only a request that adds no row is published: one that
-//! withdraws rows, gives staged files up or sweeps leftovers. One that adds a row
-//! too is refused whole, so what it withdraws waits as well, until there is room
-//! or no staged file is asked for any more.
+//! Below the disk floor a request is published **without the rows that it would
+//! add** ([`Request::leave_out_additions`]): what it withdraws, gives up and
+//! sweeps goes through. A commit whose index has changed loses its old row then.
+//! What is left out stays staged, and a repair is due: the preparer still holds
+//! the file, so its next pass asks for it again without preparing it anew.
+//!
+//! - **While a push waits for room too**: the request is published with the
+//!   manifest that is served, so what is served does not change, and the run still
+//!   ends with [`RunOutcome::DiskFloor`](crate::indexer::RunOutcome::DiskFloor).
+//! - **A request that is not published is handed back** to the worker, and the
+//!   next pass makes it anew: one that would only add rows, one of which that
+//!   cannot be told as the table cannot be read, and one whose update failed.
+//! - Such an update writes an overlay as any other does. It takes that much of
+//!   what is left below the floor, until the one before is collected.
+//!
+//! Files are staged only while there is room for one build above the floor. That
+//! room is an estimate: 1.2 times the base without its sidecars, which are the
+//! navigation file, the table and the prepared files ([`build_room`]).
 //!
 //! A segment that had to be published with precise data off, or without a row
 //! that was asked for, is repaired after [`REPAIR_FIRST`], then after twice as
@@ -144,7 +158,8 @@ pub struct Settings {
     pub index_dir: PathBuf,
     /// The bytes that stay free on the index volume.
     pub floor: u64,
-    /// The room for one build above that, as a multiple of the base's size.
+    /// The room for one build above that, as a multiple of the base's size without
+    /// its sidecars: an estimate.
     pub headroom: f64,
 }
 
