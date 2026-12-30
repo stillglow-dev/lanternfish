@@ -4,7 +4,16 @@
 //! no answer, no status and no metric depends on anything here.
 //!
 //! Without a `[scip]` store none of this exists: no thread, no staging directory
-//! and no file.
+//! and no file. Nothing cleans up either when the store is taken out of the
+//! configuration: the tables that were written stay in their segments until those
+//! are replaced, and the staging directory stays.
+//!
+//! # What a future reader must do
+//!
+//! - **Check that the store is configured before it opens any table.** One that is
+//!   there says nothing of that, and none is to be read while it is not.
+//! - **Decide by the same `refs` rule as the index role** ([`Refs`]) whether the ref
+//!   that it answers for is eligible. A row does not say by which ref it came.
 //!
 //! # What is eligible
 //!

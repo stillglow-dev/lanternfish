@@ -381,6 +381,8 @@ A store is a directory with an empty file `.lanternfish-store` in it, and a dire
 | `store` | path | absent (off) | Absolute path of the store. It may be missing for a while: what was prepared stays. |
 | `refs` | array of strings, 1 to 256 | absent (each repository's default branch) | Globs over the full ref name, each under `refs/heads/` or `refs/tags/`. Only a commit that such a ref serves has data. They replace the default: a default branch that no pattern takes has none. `*` stops at a `/`, `**` is any number of segments. |
 
+**Taking the section out.** Without the section, or without `store` in it, all SCIP work stops at the next start. Nothing is cleaned up. Tables that were already written stay in their index segments until those segments are replaced, and are not read while the section is absent. The directory `scip-staging` in the index directory stays too; you may delete it while the daemon is stopped.
+
 ## `[history]`
 
 Read by: serve (the `file_history`, `blame`, `line_history`, `list_commits` and `read_commit` tools). Off by default. Served on the default arm only: `enabled = true` with any other `serve.arm` fails `check-config`. The tools walk the bare mirrors read-only, starting only from the pinned commits of refs the caller can see; no lock is taken and nothing is written.
