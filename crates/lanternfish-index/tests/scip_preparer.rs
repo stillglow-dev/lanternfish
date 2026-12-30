@@ -354,6 +354,46 @@ fn a_publish_can_run_while_a_pass_prepares() {
     assert_eq!(staged(&fx), 0);
 }
 
+/// The commit has no row when the pass begins, and cannot be looked at any more
+/// when it ends. Nor is anything lost when the table cannot be read by then.
+#[test]
+fn a_row_that_was_published_during_a_pass_is_kept() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let both = [(0, 0), (1, 0)];
+    let (mut preparer, commit) = failing(&fx, &publisher);
+    fx.file((0, 0), "tool");
+    let first = quiet(preparer.pass(&fx.eligible(&both), &mut fx.files()));
+    fx.file((1, 0), "tool");
+    let (current, away) = (fx.dir.join("CURRENT"), fx.t.path().join("away"));
+    let mut files = fx.files();
+    files.during = Some(Box::new(|| {
+        whole(fx.publish(first));
+        *commit.lock().unwrap() = fx.commit((0, 0)).into();
+    }));
+    let (events, request) = told(preparer.pass(&fx.eligible(&both), &mut files));
+    one(&events, LogKind::NotPrepared, "too many open files");
+    whole(fx.publish(request));
+    assert_eq!(fx.labels(), both);
+
+    commit.lock().unwrap().clear();
+    let other = index_by("tool", &[doc("a.go", UTF8, &[occ(&[0, 5, 9], SYM, DEF)])]);
+    file_indexes(&fx.store, A, fx.commit((0, 1)), &[("x.scip", "", &other)]);
+    let all = fx.eligible(&[(0, 0), (0, 1), (1, 0)]);
+    let mut files = fx.files();
+    files.during = Some(Box::new(|| {
+        fs::rename(&current, &away).unwrap();
+        std::os::unix::fs::symlink(&current, &current).unwrap();
+    }));
+    let pass = preparer.pass(&all, &mut files);
+    assert!(pass.request.is_none());
+    fs::remove_file(&current).unwrap();
+    fs::rename(&away, &current).unwrap();
+    let before = indexes_read_for_test();
+    whole(fx.publish(quiet(preparer.pass(&all, &mut fx.files()))));
+    assert_eq!((indexes_read_for_test(), staged(&fx)), (before, 0));
+}
+
 #[test]
 fn a_withdrawn_index_is_given_up() {
     let fx = Fx::new();

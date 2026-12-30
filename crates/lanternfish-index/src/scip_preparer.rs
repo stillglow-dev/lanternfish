@@ -98,7 +98,8 @@
 //!   waits and then stages nothing; but between passes nothing keeps it out.
 //! - Publish a pass's request, or drop it, and hand what a publish came to back
 //!   with the request's id ([`StorePreparer::after_publish`]). A pass can begin
-//!   before that.
+//!   before that. Once a pass has given its request, no older one is to be
+//!   published: the newer does not know of the rows that it would add.
 //!
 //! No writer lock and no publish lock is taken: a publish can run during a pass.
 //! It leaves the staged files that it is done with to the next publish then.
@@ -148,7 +149,7 @@ use super::prepared::hash_fields;
 use super::publish::{Expected, Published, Publisher, Request, StageError, Staged, Stager};
 use super::table::{LogKind, OperatorOnly, Produced, Recorded, told};
 use super::{Listing, Outcome, PrepareError, Preparer, Refusal, Refused, View};
-use crate::snapshot::read_record;
+use crate::snapshot::{SnapshotRecord, read_record};
 
 /// How long a read of the store may take, besides [`WAIT_PER_MIB`].
 const WAIT: Duration = Duration::from_secs(60);
@@ -582,8 +583,9 @@ enum Stop {
 /// What one pass has come to so far.
 #[derive(Default)]
 struct Run<'p> {
-    /// What the serving table has.
+    /// What the serving table has, and the record of its generation.
     recorded: HashMap<Key, Expected>,
+    serving: Option<SnapshotRecord>,
     /// What the store said of the commits so far. Not of one that was not
     /// reached, or of which no valid manifest was read.
     known: HashMap<Key, Known>,
@@ -710,12 +712,7 @@ impl<'p> StorePreparer<'p> {
         let id = RequestId(self.number);
         let mut run = Run::default();
         if let Err(why) = self.record(&commits, &mut run) {
-            let event = told(LogKind::TableUnreadable, format!("table_unreadable: {why}"));
-            return Pass {
-                request: None,
-                id,
-                events: vec![event],
-            };
+            return self.without_request(id, &why, run);
         }
 
         let done = self.prepare(&commits, served, &mut run);
@@ -732,6 +729,11 @@ impl<'p> StorePreparer<'p> {
                 absent.passes -= u32::from(absent.last == self.number);
                 absent.passes > 0
             });
+        }
+        // A row that a publish has added meanwhile is served too.
+        let is_replaced = read_record(self.publisher.dir()).map_or(true, |rec| rec != run.serving);
+        if is_replaced && let Err(why) = self.record(&commits, &mut run) {
+            return self.without_request(id, &why, run);
         }
         let sweeps = done.is_ok() && run.stop.is_none() && run.left.is_empty() && !self.swept;
         let (mut request, asked) = self.ask(&commits, id, &mut run);
@@ -751,6 +753,23 @@ impl<'p> StorePreparer<'p> {
         }
         Pass {
             request: Some(request),
+            id,
+            events: run.events,
+        }
+    }
+
+    /// The pass whose request cannot be made: it is not known what is served.
+    /// What was staged is for a later one.
+    fn without_request(&mut self, id: RequestId, why: &str, mut run: Run<'p>) -> Pass<'p> {
+        for (key, staged) in run.staged.drain() {
+            if let Some(old) = self.held.insert(key, staged.expected()) {
+                self.unwanted.push((id, old));
+            }
+        }
+        let event = told(LogKind::TableUnreadable, format!("table_unreadable: {why}"));
+        run.events.push(event);
+        Pass {
+            request: None,
             id,
             events: run.events,
         }
@@ -786,6 +805,7 @@ impl<'p> StorePreparer<'p> {
         let mut rec = current()?;
         for _ in 0..READS_OF_THE_TABLE {
             run.recorded.clear();
+            run.serving = rec.clone();
             // Nothing was published yet.
             let Some(of) = &rec else { return Ok(()) };
             let taken = Recorded::serving(dir, of).and_then(|recorded| {
