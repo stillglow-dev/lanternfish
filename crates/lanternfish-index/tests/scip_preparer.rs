@@ -1294,6 +1294,32 @@ fn a_pass_short_of_room_only_still_sweeps() {
     assert_eq!(fx.labels(), both);
 }
 
+/// An index of other bytes that says the same makes the same file, which the
+/// base has. So does one that was withdrawn and has come back.
+#[test]
+fn a_file_that_the_base_has_does_not_stay_staged() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let both = [(0, 0), (1, 0)];
+    fx.served(&publisher, &both);
+    let mut preparer = fx.preparer(&publisher);
+    let mut pass = || {
+        let pass = preparer.pass(&fx.eligible(&both), &mut fx.files());
+        let id = pass.id;
+        let published = fx.publish(quiet(pass));
+        preparer.after_publish(id, &published);
+        whole(published);
+        (staged(&fx), fx.labels())
+    };
+    fx.file((0, 0), "another");
+    assert_eq!(pass(), (0, both.to_vec()));
+    fs::remove_file(fx.filed((0, 0)).join("x.scip")).unwrap();
+    file_indexes(&fx.store, A, fx.commit((0, 0)), &[]);
+    assert_eq!(pass(), (0, vec![(1, 0)]));
+    fx.file((0, 0), "tool");
+    assert_eq!(pass(), (0, both.to_vec()));
+}
+
 /// The older one has a row that was withdrawn since and lacks one that is new.
 /// What became of it says nothing of its own commits.
 #[test]

@@ -1301,6 +1301,9 @@ impl<'p> StorePreparer<'p> {
                         Some(staged) => request.staged(staged, now),
                         None => request.again(&expected, now),
                     };
+                    // What is staged of it is done with once the table names the
+                    // file, also where the base has it and nothing is linked.
+                    request = request.give_up(&expected);
                     asked.push(key.clone());
                     self.held.insert(key.clone(), expected);
                 }
