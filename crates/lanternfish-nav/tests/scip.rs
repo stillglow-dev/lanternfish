@@ -2,8 +2,8 @@
 //! and says, and what it refuses whole.
 
 use lanternfish_nav::scip::{
-    DropReason, PositionEncoding, ScipError, ScipIndex, ScipLimits, ScipRange, byte_range, read,
-    role,
+    DropReason, PositionEncoding, ScipError, ScipIndex, ScipLimits, ScipRange, TextEncoding,
+    byte_range, read, role,
 };
 
 // ------------------------------------------------------------ wire encoder
@@ -386,6 +386,64 @@ fn per_document_limits_drop_the_document_and_index_limits_refuse_the_index() {
         ),
         Err(ScipError::TooLarge("documents"))
     );
+}
+
+#[test]
+fn a_documents_text_is_kept_as_its_digest_only() {
+    let with = |text: &[u8]| {
+        let d = doc("a.go", 1, &[len(5, text)]);
+        read_docs(&d, &lim()).unwrap().documents.remove(0).text
+    };
+    let t = with(b"package a\n").unwrap();
+    assert!(t.is(b"package a\n"));
+    assert!(!t.is(b"package b\n") && !t.is(b"package a") && !t.is(b""));
+    // proto3's "not set".
+    assert_eq!(with(b""), None);
+    // A text that is no string is no index.
+    assert!(read_docs(&doc("a.go", 1, &[int(5, 1)]), &lim()).is_err());
+}
+
+#[test]
+fn the_metadata_says_the_files_encoding() {
+    for (v, want) in [
+        (0, TextEncoding::Unspecified),
+        (1, TextEncoding::Utf8),
+        (2, TextEncoding::Utf16),
+        (3, TextEncoding::Unknown),
+    ] {
+        assert_eq!(
+            read(&len(1, &int(4, v)), &lim()).unwrap().text_encoding,
+            want
+        );
+    }
+    assert_eq!(
+        read(&metadata(), &lim()).unwrap().text_encoding,
+        TextEncoding::Unspecified
+    );
+}
+
+#[test]
+fn a_document_message_over_its_limit_is_dropped() {
+    let small = doc("s.go", 1, &[]);
+    let big = doc("b.go", 1, &[len(5, &[b'x'; 100])]);
+    let l = ScipLimits {
+        doc_bytes: 50,
+        ..lim()
+    };
+    let idx = read_docs(&cat(&[big, small]), &l).unwrap();
+    assert_eq!(idx.documents.len(), 1);
+    assert_eq!(idx.dropped[0].reason, DropReason::TooMany);
+    assert_eq!(idx.dropped[0].path.as_deref(), Some("b.go"));
+}
+
+/// The caller looks a dropped document's file up by its path.
+#[test]
+fn a_dropped_documents_good_path_is_kept_whole() {
+    let long = "d/".repeat(500) + "a.go";
+    let bad = |p: &str| doc(p, 1, &[occ(&[0, 5, 4], "s x.", 0)]);
+    let idx = read_docs(&cat(&[bad(&long), bad(&format!("/{long}"))]), &lim()).unwrap();
+    assert_eq!(idx.dropped[0].path.as_deref(), Some(long.as_str()));
+    assert_eq!(idx.dropped[1].path.as_ref().unwrap().len(), 256);
 }
 
 #[test]
