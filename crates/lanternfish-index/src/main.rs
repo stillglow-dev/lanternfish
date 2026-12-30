@@ -94,8 +94,12 @@ enum Cmd {
 
 #[derive(Debug, Subcommand)]
 enum NavCmd {
-    /// Delete `nav.lfnav` from segments the current generation does not
-    /// name (and stray `nav.lfnav.tmp` files); never from a live segment.
+    /// Delete the sidecars of segments the current generation does not name:
+    /// `nav.lfnav`, the SCIP table `scip.lfscip` and prepared SCIP files
+    /// (`<64 hex digits>.lfprep`). Never from a live segment, and never a
+    /// prepared file that a live segment's table names. Also deletes
+    /// temporary files that a killed writer left, in every segment:
+    /// `nav.lfnav.tmp` and `.lanternfish-tmp-*`.
     Strip(StripArgs),
     /// Whether the current generation is nav-available under the default
     /// limits, and its nav files' sizes and stats (JSON on stdout).
