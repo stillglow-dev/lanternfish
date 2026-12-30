@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail, ensure};
 use lanternfish_scm::caps::HostKind;
 use lanternfish_scm::cred::SecretRef;
 use lanternfish_scm::model::{HostId, UnixMillis};
+use lanternfish_scm::policy::Glob;
 use serde::Deserialize;
 
 use lanternfish_server::admission::InFlightCaps;
@@ -82,6 +83,9 @@ pub struct Config {
     /// default, and in this version always.
     #[serde(default)]
     pub deps: DepsConfig,
+    /// `[scip]`: precise navigation data from an index store. Off when absent.
+    #[serde(default)]
+    pub scip: Option<ScipConfig>,
     /// `[quickstart]` (R175): written by the solo quick start's `init`
     /// only, when its scan skipped something.
     #[serde(default)]
@@ -185,6 +189,57 @@ fn default_history_absolute() -> u32 {
 
 fn default_blame_max_lines() -> u32 {
     lanternfish_server::history::DEFAULT_BLAME_MAX_LINES
+}
+
+/// `[scip]`: the index role takes SCIP indexes that something else has made from
+/// a store and keeps prepared data beside the index ([`crate::scip`]). Nothing
+/// serves it yet. It needs `[index.nav]`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScipConfig {
+    /// The store's directory. Absent: off.
+    #[serde(default)]
+    pub store: Option<PathBuf>,
+    /// The refs whose commits get precise data, as globs over the full ref name.
+    /// Absent: each repository's default branch.
+    #[serde(default)]
+    pub refs: Option<Vec<String>>,
+}
+
+impl ScipConfig {
+    /// Most patterns of `refs`.
+    pub const MAX_REFS: usize = 256;
+
+    /// The patterns of `refs`, none for the default branches.
+    pub fn ref_globs(&self) -> Result<Option<Vec<Glob>>> {
+        let Some(refs) = &self.refs else {
+            return Ok(None);
+        };
+        ensure!(
+            (1..=Self::MAX_REFS).contains(&refs.len()),
+            "scip.refs must have 1 to {} patterns; leave it out for the default branches",
+            Self::MAX_REFS
+        );
+        let parse = |p: &String| {
+            ensure!(
+                p.starts_with("refs/heads/") || p.starts_with("refs/tags/"),
+                "scip.refs: pattern {p:?} must start with refs/heads/ or refs/tags/"
+            );
+            Glob::parse(p).map_err(|e| anyhow::anyhow!("scip.refs: {e}"))
+        };
+        refs.iter().map(parse).collect::<Result<_>>().map(Some)
+    }
+
+    fn validate(&self, has_nav: bool) -> Result<()> {
+        ensure!(
+            has_nav,
+            "[scip] needs [index.nav] with enabled = true: precise data is part of navigation"
+        );
+        if let Some(store) = &self.store {
+            ensure!(store.is_absolute(), "scip.store must be an absolute path");
+        }
+        self.ref_globs().map(|_| ())
+    }
 }
 
 /// `[deps]`: the dependency graph of the indexed repositories. The index
@@ -3388,6 +3443,10 @@ impl Config {
             );
         }
         self.content_rules()?;
+        if let Some(scip) = &self.scip {
+            let nav = self.index.as_ref().and_then(|i| i.nav.as_ref());
+            scip.validate(nav.is_some_and(|n| n.enabled))?;
+        }
         if let Some(q) = &self.quickstart {
             ensure!(
                 q.skipped >= 1,

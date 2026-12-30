@@ -369,6 +369,17 @@ If the worker pool cannot start (the executable cannot be spawned, or no worker 
 | `max_line_bytes` | integer | `65536` | A file with a longer line is not parsed (`long_lines`). |
 | `max_nesting` | integer | `1024` | Deeper nesting is not parsed (`too_deep`). |
 
+## `[scip]`
+
+Read by: index. Off by default. The index role looks through a store of [SCIP](https://github.com/sourcegraph/scip) indexes that something else has made (a CI job, for example), every five minutes, and keeps prepared data for the served commits beside the index. **Nothing serves that data in this version**: no tool and no answer depends on it. It needs `[index.nav]` with `enabled = true`; without it `check-config` and `run` refuse the section. Whatever is wrong with the store or with an index costs no update of the index, and is told in the log (`scip_*`, operator guide §9).
+
+A store is a directory with an empty file `.lanternfish-store` in it, and a directory `<repo id>/<commit>/` for each indexed commit, where `%` and `/` in the repository's id are written `%25` and `%2F`. It holds the `.scip` files and, written last, `index.json`, which names each with its size, its SHA-256 and the directory it was made in. What is filed under a commit is disclosed to every reader of that commit, as a checked-in file would be. The daemon only reads the store. An index is withdrawn by deleting its `index.json`, or by having that list no index.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `store` | path | absent (off) | Absolute path of the store. It may be missing for a while: what was prepared stays. |
+| `refs` | array of strings, 1 to 256 | absent (each repository's default branch) | Globs over the full ref name, each under `refs/heads/` or `refs/tags/`. Only a commit that such a ref serves has data. They replace the default: a default branch that no pattern takes has none. `*` stops at a `/`, `**` is any number of segments. |
+
 ## `[history]`
 
 Read by: serve (the `file_history`, `blame`, `line_history`, `list_commits` and `read_commit` tools). Off by default. Served on the default arm only: `enabled = true` with any other `serve.arm` fails `check-config`. The tools walk the bare mirrors read-only, starting only from the pinned commits of refs the caller can see; no lock is taken and nothing is written.

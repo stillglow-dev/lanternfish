@@ -36,6 +36,8 @@
 //! - [`run`]: the roles of one process (§2.2);
 //! - [`sbimport`]: the importer of a Sourcebot configuration file (design
 //!   `sb-import.md`): `lanternfish-daemon import-sourcebot`;
+//! - [`scip`]: the passes over an index store of `[scip]` and how the index role
+//!   publishes them;
 //! - [`unquarantine`]: `lanternfish-daemon unquarantine`, the operator
 //!   recovery of a quarantined repository (R50).
 //!
@@ -68,6 +70,7 @@ pub mod quickstart;
 pub mod restore;
 pub mod run;
 pub mod sbimport;
+pub mod scip;
 pub mod selfcert;
 pub mod sync;
 pub mod tls;

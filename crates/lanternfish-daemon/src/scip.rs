@@ -1,0 +1,790 @@
+//! `[scip]`: precise navigation data in the daemon. A [`Worker`] beside the
+//! index role looks through the index store every [`PASS_EVERY`], and the index
+//! role publishes what it comes to. **Nothing reads the tables yet**: no tool,
+//! no answer, no status and no metric depends on anything here.
+//!
+//! Without a `[scip]` store none of this exists: no thread, no staging directory
+//! and no file.
+//!
+//! # What is eligible
+//!
+//! It is decided in [`eligible`] and nowhere else: each ref of the served
+//! manifest that `[scip] refs` takes, with its commit and the listing that the
+//! served generation has for it. When that cannot be found out in full, the pass
+//! is left out ([`Skipped`]): a list that is empty or cut short because of an
+//! error would withdraw what it lacks.
+//!
+//! # How passes and publishes are ordered
+//!
+//! - **The index role is the only writer of its index directory, and the worker
+//!   the only one who stages there.** Both are of the process that holds
+//!   `data_dir/.lock-index` exclusively for its whole life
+//!   ([`crate::restore::lock_role`]). A pass takes neither the writer lock nor the
+//!   publish lock, but for the moment in which it pins the generation it reads,
+//!   as any reader does.
+//! - The worker puts the request of a pass into the [`Hand`] and **waits for what
+//!   became of it before it begins another pass**. So there is one request at a
+//!   time, no publish of an older one is running when a pass returns, and the
+//!   preparer knows of each publish before a later request is made.
+//! - The index role takes the request into the next update it makes, once. An
+//!   update that finds nothing else to do is made for it alone. One that
+//!   publishes nothing says so, and the request is gone: the next pass makes it
+//!   anew from what the store has then.
+//! - **Every other update carries the rows over** ([`Publisher::carry_over`]):
+//!   those of the newest request that was published or, before the first one of
+//!   this process, those of the table that serves. It is made for each segment
+//!   that is written, a compaction right after an update included. No update
+//!   goes without one or the other, so none drops a served row. What goes is the
+//!   row of a commit that no eligible ref of the new manifest has any more.
+//!
+//! An update never waits for a pass or for the store, and no failure here is one
+//! of the update.
+//!
+//! # When
+//!
+//! Updates that are made for precise data alone are [`PUBLISH_EVERY`] apart, but
+//! for one that takes a row away, which waits for nothing. A segment that had to
+//! be published with precise data off, or without a row that was asked for, is
+//! repaired after [`REPAIR_FIRST`], then after twice as long each time, up to
+//! [`REPAIR_MOST`]. Until then only what takes a row away is published.
+//!
+//! # Who is told
+//!
+//! The operator's log alone, through [`tell`].
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Cursor;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use lanternfish_core::{BlobKey, Manifest, SkipRules};
+use lanternfish_index::generation::{Generation, SegmentCache};
+use lanternfish_index::scip::Listing;
+use lanternfish_index::scip::preparer::{Eligible, RequestId, Served, StorePreparer};
+use lanternfish_index::scip::publish::{Published, Publisher, Request, Wants};
+use lanternfish_index::scip::table::{LogKind, OperatorOnly};
+use lanternfish_index::snapshot::{SnapshotRecord, read_record};
+use lanternfish_nav::scip_store::DirStore;
+use lanternfish_scm::policy::Glob;
+use roaring::RoaringBitmap;
+use serde_json::Value;
+
+use crate::config::{Config, LogLevel};
+use crate::indexer::Wake;
+use crate::log;
+
+/// The time from the start of one pass to the next **[T]**.
+pub const PASS_EVERY: Duration = Duration::from_secs(5 * 60);
+/// The least time between two updates that only add precise data **[T]**.
+pub const PUBLISH_EVERY: Duration = Duration::from_secs(5 * 60);
+/// The delay of the first repair **[T]**; twice as long after each that was in
+/// vain.
+pub const REPAIR_FIRST: Duration = Duration::from_secs(60);
+/// The longest delay of a repair **[T]**.
+pub const REPAIR_MOST: Duration = Duration::from_secs(60 * 60);
+/// The refs whose files are listed together.
+const LISTED_TOGETHER: usize = 32;
+
+/// The delay of a repair after so many failures in a row.
+fn repair_delay(failures: u32) -> Duration {
+    REPAIR_FIRST
+        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .min(REPAIR_MOST)
+}
+
+fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// ------------------------------------------------------------- settings
+
+/// `[scip]` with a store.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub store: PathBuf,
+    pub refs: Refs,
+    pub index_dir: PathBuf,
+    /// The bytes that stay free on the index volume.
+    pub floor: u64,
+}
+
+impl Settings {
+    /// None when SCIP is off.
+    pub fn from_config(cfg: &Config, floor: u64) -> Result<Option<Settings>> {
+        let Some(scip) = &cfg.scip else {
+            return Ok(None);
+        };
+        let refs = Refs(scip.ref_globs()?);
+        Ok(scip.store.clone().map(|store| Settings {
+            store,
+            refs,
+            index_dir: cfg.index_dir(),
+            floor,
+        }))
+    }
+}
+
+/// `[scip] refs`: none for each repository's default branch.
+#[derive(Debug, Clone, Default)]
+pub struct Refs(Option<Vec<Glob>>);
+
+impl Refs {
+    fn takes(&self, name: &str, default_branch: &str) -> bool {
+        match &self.0 {
+            None => name == default_branch,
+            Some(globs) => globs.iter().any(|g| g.matches(name)),
+        }
+    }
+
+    /// The (repository, commit, root tree, ref) of `m` that it takes.
+    fn of<'m>(&self, m: &'m Manifest) -> Vec<[&'m str; 4]> {
+        let mut of = Vec::new();
+        for repo in &m.repos {
+            let taken = repo
+                .refs
+                .iter()
+                .filter(|r| self.takes(&r.name, &repo.default_branch));
+            of.extend(taken.map(|r| [&*repo.repo_id, &*r.commit, &*r.root_tree, &*r.name]));
+        }
+        of
+    }
+}
+
+// ----------------------------------------------------------------- hand
+
+/// What the worker and the index role hand each other.
+pub struct Hand<'p> {
+    publisher: &'p Publisher,
+    st: Mutex<State<'p>>,
+    cv: Condvar,
+    /// The daemon stops.
+    stop: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct State<'p> {
+    /// The request of the last pass, until an update takes it.
+    request: Option<(RequestId, Request<'p>)>,
+    /// What became of it: none in it when it was not published.
+    result: Option<Option<Published>>,
+    refs: Refs,
+    /// The commits that may have a row, as far as the worker has said.
+    known: Vec<Eligible>,
+    /// An update could not carry every row over.
+    is_lossy: bool,
+    /// There is a generation.
+    serves: bool,
+}
+
+impl std::fmt::Debug for Hand<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hand").finish_non_exhaustive()
+    }
+}
+
+/// Why [`Hand::wait`] came back.
+enum Woken {
+    /// It is time.
+    Due,
+    /// An update lost rows.
+    Lossy,
+    Stopped,
+}
+
+impl<'p> Hand<'p> {
+    pub fn new(publisher: &'p Publisher) -> Hand<'p> {
+        Hand::stopped_by(publisher, Arc::default())
+    }
+
+    /// One whose worker ends once `stop` is set. A worker that waits sees that
+    /// at [`stop`](Self::stop) only.
+    pub fn stopped_by(publisher: &'p Publisher, stop: Arc<AtomicBool>) -> Hand<'p> {
+        Hand {
+            publisher,
+            st: Mutex::default(),
+            cv: Condvar::new(),
+            stop,
+        }
+    }
+
+    /// End the worker, in the middle of a pass too.
+    pub fn stop(&self) {
+        // Under the lock, so that one that is about to wait does not miss it.
+        let _st = lock(&self.st);
+        self.stop.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    // ---- the index role's side
+
+    /// The request that waits for an update.
+    pub(crate) fn waiting(&self) -> Option<RequestId> {
+        lock(&self.st).request.as_ref().map(|(id, _)| *id)
+    }
+
+    /// Let `publish` make a generation of `m`, with the request that waits or,
+    /// without one, the rows as they are. Without a hand there is no request. What
+    /// it gives is of the generation alone.
+    pub(crate) fn publish<T>(
+        hand: Option<&Hand<'p>>,
+        m: &Manifest,
+        publish: impl FnOnce(Option<Request<'_>>) -> Result<(T, Published)>,
+    ) -> Result<T> {
+        let Some(hand) = hand else {
+            return publish(None).map(|(made, _)| made);
+        };
+        let (id, request) = hand.take(m);
+        let (made, published) = match publish(Some(request)) {
+            Ok((made, published)) => (Ok(made), Some(published)),
+            Err(e) => (Err(e), None),
+        };
+        match (id, published) {
+            (Some(_), published) => hand.answer(published),
+            (None, Some(published)) => {
+                tell(published.events, &mut HashSet::new());
+                if published.repair.is_some() {
+                    lock(&hand.st).is_lossy = true;
+                    hand.cv.notify_all();
+                }
+            }
+            (None, None) => {}
+        }
+        made
+    }
+
+    fn take(&self, m: &Manifest) -> (Option<RequestId>, Request<'p>) {
+        let mut st = lock(&self.st);
+        // What an eligible ref had and none has in `m`.
+        let refs = st.refs.of(m).into_iter();
+        let now: HashSet<_> = refs.map(|[repo, commit, ..]| (repo, commit)).collect();
+        let gone = |e: &&Eligible| !now.contains(&(&*e.repo, &*e.commit));
+        let (id, request) = match st.request.take() {
+            Some((id, request)) => (Some(id), request),
+            None => (None, self.publisher.carry_over()),
+        };
+        (id, request.without(st.known.iter().filter(gone)))
+    }
+
+    fn answer(&self, result: Option<Published>) {
+        lock(&self.st).result = Some(result);
+        self.cv.notify_all();
+    }
+
+    /// A run of the index role ended. `waiting` is the request that waited when
+    /// it began: if it waits still, the run could not publish. `serves`: there is
+    /// a generation.
+    pub(crate) fn run_ended(&self, waiting: Option<RequestId>, serves: bool) {
+        let mut st = lock(&self.st);
+        st.serves |= serves;
+        let is_it = |id: RequestId| st.request.as_ref().is_some_and(|(of, _)| *of == id);
+        if waiting.is_some_and(is_it) {
+            st.request = None;
+            st.result = Some(None);
+        }
+        self.cv.notify_all();
+    }
+
+    // ---- the worker's side
+
+    /// The commits that a pass is about.
+    fn know(&self, eligible: &[Eligible], refs: &Refs) {
+        let mut st = lock(&self.st);
+        st.refs = refs.clone();
+        // Those of passes before may have a row still.
+        st.known.extend_from_slice(eligible);
+        let mut seen = HashSet::new();
+        st.known
+            .retain(|e| seen.insert((e.repo.clone(), e.commit.clone(), e.listing)));
+    }
+
+    /// Only these have a row.
+    fn know_only(&self, eligible: &[Eligible]) {
+        lock(&self.st).known = eligible.to_vec();
+    }
+
+    fn offer(&self, id: RequestId, request: Request<'p>) {
+        let mut st = lock(&self.st);
+        st.result = None;
+        st.request = Some((id, request));
+    }
+
+    /// What became of the request; none when the daemon stops first.
+    fn wait_result(&self) -> Option<Option<Published>> {
+        let mut st = lock(&self.st);
+        loop {
+            if let Some(result) = st.result.take() {
+                return Some(result);
+            }
+            if self.is_stopped() {
+                return None;
+            }
+            st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Wait until `until`, and for a generation before all.
+    fn wait(&self, until: Instant) -> Woken {
+        let mut st = lock(&self.st);
+        loop {
+            if self.is_stopped() {
+                return Woken::Stopped;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if !st.serves {
+                st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+            } else if std::mem::take(&mut st.is_lossy) {
+                return Woken::Lossy;
+            } else if left.is_zero() {
+                return Woken::Due;
+            } else {
+                let woken = self.cv.wait_timeout(st, left);
+                st = woken.unwrap_or_else(PoisonError::into_inner).0;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------- eligible
+
+/// The served generation, pinned: its segments stay while it is open.
+fn open(dir: &std::path::Path) -> Result<Generation> {
+    Generation::open_current(dir, &SegmentCache::new()).context("opening the served generation")
+}
+
+/// What a listing's identity depends on: repository, commit and root tree.
+type ListingOf = [String; 3];
+
+/// The identities of the listings that were made, under these content rules. A
+/// listing is a function of the tree and the rules.
+#[derive(Default)]
+struct Identities {
+    rules: Option<SkipRules>,
+    of: HashMap<ListingOf, [u8; 32]>,
+}
+
+/// Each served ref that `refs` takes, with its commit and the identity of its
+/// listing. An error is of all of it: no part is given.
+fn eligible(
+    g: &Generation,
+    refs: &Refs,
+    known: &mut Identities,
+    stop: &AtomicBool,
+) -> Result<Vec<Eligible>> {
+    let m = g
+        .manifest()
+        .context("the served generation has no manifest")?;
+    if known.rules.as_ref() != Some(g.content_rules()) {
+        known.of.clear();
+        known.rules = Some(g.content_rules().clone());
+    }
+    let taken = refs.of(m);
+    let key = |[repo, commit, tree, _]: [&str; 4]| [repo, commit, tree].map(String::from);
+    let live = live_refs(g);
+    let mut left = BTreeMap::new();
+    for of in &taken {
+        let at = live.get(&(of[0], of[3])).copied();
+        let at = at.with_context(|| format!("{:?} of {:?} is not served", of[3], of[0]))?;
+        if !known.of.contains_key(&key(*of)) {
+            left.insert(key(*of), at);
+        }
+    }
+    let left: Vec<_> = left.into_iter().collect();
+    for some in left.chunks(LISTED_TOGETHER) {
+        let at: Vec<u32> = some.iter().map(|(_, at)| *at).collect();
+        for ((key, _), files) in some.iter().zip(files_of(g, &at, stop)?) {
+            let identity = *listing_of(g, &files)?.identity();
+            known.of.insert(key.clone(), identity);
+        }
+    }
+    let used: HashSet<ListingOf> = taken.iter().map(|of| key(*of)).collect();
+    known.of.retain(|key, _| used.contains(key));
+    let each = taken.iter().map(|of| Eligible {
+        repo: of[0].into(),
+        commit: of[1].into(),
+        listing: known.of[&key(*of)],
+        ref_name: of[3].into(),
+    });
+    Ok(each.collect())
+}
+
+/// The live refs by repository and name.
+fn live_refs(g: &Generation) -> HashMap<(&str, &str), u32> {
+    let each = g.live_refs().iter().zip(0..);
+    each.map(|(r, at)| ((&*r.repo, &*r.name), at)).collect()
+}
+
+/// The files of each of the live refs `at`, as (path, document).
+fn files_of(g: &Generation, at: &[u32], stop: &AtomicBool) -> Result<Vec<Vec<(u32, u32)>>> {
+    let place: HashMap<u32, usize> = at.iter().copied().zip(0..).collect();
+    let mut files = vec![Vec::new(); at.len()];
+    let (mut expander, mut found) = (g.expander()?, Vec::new());
+    for doc in g.docs_of_refs(&at.iter().copied().collect::<RoaringBitmap>())? {
+        ensure!(!stop.load(Ordering::Relaxed), STOPPING);
+        found.clear();
+        expander.occurrences(doc, &mut found)?;
+        for (r, path) in &found {
+            if let Some(n) = place.get(r) {
+                files[*n].push((*path, doc));
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn listing_of(g: &Generation, files: &[(u32, u32)]) -> Result<Listing> {
+    let each = files.iter().map(|(path, doc)| {
+        let key: BlobKey = g.blob_key(*doc)?.parse()?;
+        Ok((g.path(*path)?.to_string(), key))
+    });
+    let files = each.collect::<Result<Vec<_>>>()?;
+    Listing::new(files).context("a path is there twice")
+}
+
+const STOPPING: &str = "the daemon stops";
+
+/// The files of the served commits, from the generation. It is opened when a
+/// commit is to be prepared, if it is not by then.
+struct Files<'a> {
+    dir: &'a std::path::Path,
+    open: Option<Generation>,
+    /// The documents of the commit that was listed last.
+    docs: HashMap<BlobKey, u32>,
+    stop: &'a AtomicBool,
+}
+
+impl Files<'_> {
+    fn check(&self) -> Result<()> {
+        ensure!(!self.stop.load(Ordering::Relaxed), STOPPING);
+        Ok(())
+    }
+}
+
+impl Served for Files<'_> {
+    type Blob = Cursor<Vec<u8>>;
+
+    fn listing(&mut self, of: &Eligible) -> Result<Listing> {
+        self.check()?;
+        if self.open.is_none() {
+            self.open = Some(open(self.dir)?);
+        }
+        let g = self.open.as_ref().context("no generation")?;
+        let at = live_refs(g).get(&(&*of.repo, &*of.ref_name)).copied();
+        let at = at.context("its ref is not served any more")?;
+        let files = files_of(g, &[at], self.stop)?.pop().unwrap_or_default();
+        self.docs.clear();
+        for (_, doc) in &files {
+            self.docs.insert(g.blob_key(*doc)?.parse()?, *doc);
+        }
+        listing_of(g, &files)
+    }
+
+    fn blob(&mut self, _: &Eligible, id: &BlobKey) -> Result<Self::Blob> {
+        self.check()?;
+        match (&self.open, self.docs.get(id)) {
+            (Some(g), Some(doc)) => Ok(Cursor::new(g.content(*doc)?.to_vec())),
+            _ => bail!("a file that was not listed"),
+        }
+    }
+}
+
+// --------------------------------------------------------------- worker
+
+/// Why there is nothing to publish of a pass.
+type Skipped = String;
+
+/// What the index store has for the served commits, looked through again and
+/// again. One for a [`Hand`].
+pub struct Worker<'h, 'p> {
+    settings: Settings,
+    hand: &'h Hand<'p>,
+    preparer: StorePreparer<'p>,
+    /// The eligible commits, and the generation they are of.
+    last: Option<(SnapshotRecord, Vec<Eligible>)>,
+    identities: Identities,
+    /// The request that was handed over, and the commits it is of.
+    asked: Option<(RequestId, Vec<Eligible>)>,
+    next_pass: Option<Instant>,
+    last_publish: Option<Instant>,
+    /// Publishes in a row that want a repair, and when the next one is due.
+    failures: u32,
+    repair_at: Option<Instant>,
+    /// What the last pass told of commits.
+    told: HashSet<Told>,
+}
+
+impl std::fmt::Debug for Worker<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Worker").finish_non_exhaustive()
+    }
+}
+
+impl<'h, 'p> Worker<'h, 'p> {
+    pub fn new(settings: Settings, hand: &'h Hand<'p>) -> Worker<'h, 'p> {
+        let store = DirStore::new(&settings.store);
+        let mut preparer = StorePreparer::new(store, hand.publisher, settings.floor);
+        preparer.stop_when(hand.stop.clone());
+        Worker {
+            settings,
+            hand,
+            preparer,
+            last: None,
+            identities: Identities::default(),
+            asked: None,
+            next_pass: None,
+            last_publish: None,
+            failures: 0,
+            repair_at: None,
+            told: HashSet::new(),
+        }
+    }
+
+    /// The preparer, for its test seams.
+    #[doc(hidden)]
+    pub fn preparer_for_test(&mut self) -> &mut StorePreparer<'p> {
+        &mut self.preparer
+    }
+
+    /// When the next pass is due; at once before the first.
+    pub fn next_pass(&self) -> Option<Instant> {
+        self.next_pass
+    }
+
+    /// One pass, at `now`. Whether its request was handed over: then an update is
+    /// to be made, and [`settle`](Self::settle) comes before another pass.
+    pub fn prepare(&mut self, now: Instant) -> bool {
+        if std::mem::take(&mut lock(&self.hand.st).is_lossy) {
+            self.repair_after(now);
+        }
+        self.next_pass = Some(now + PASS_EVERY);
+        match self.pass(now) {
+            Ok(asks) => asks,
+            Err(_) if self.hand.is_stopped() => false,
+            Err(why) => {
+                let reason = [("reason", Value::from(why))];
+                log::event(LogLevel::Warn, "index", "scip_pass_skipped", &reason);
+                false
+            }
+        }
+    }
+
+    fn pass(&mut self, now: Instant) -> Result<bool, Skipped> {
+        let (files, eligible) = self.eligible()?;
+        self.hand.know(&eligible, &self.settings.refs);
+        let mut files = Files {
+            dir: &self.settings.index_dir,
+            open: files,
+            docs: HashMap::new(),
+            stop: &self.hand.stop,
+        };
+        let pass = self.preparer.pass(&eligible, &mut files);
+        drop(files);
+        if self.hand.is_stopped() {
+            return Err(STOPPING.into());
+        }
+        let mut told = HashSet::new();
+        std::mem::swap(&mut told, &mut self.told);
+        self.told = tell(pass.events, &mut told);
+        let request = pass.request.ok_or("the serving table cannot be read")?;
+        match request.wants() {
+            Wants::Nothing => {
+                // Whatever was lost is there again.
+                (self.failures, self.repair_at) = (0, None);
+                return Ok(false);
+            }
+            Wants::Removal => {}
+            Wants::Rows | Wants::Cleanup => {
+                let publish_at = self.last_publish.map(|at| at + PUBLISH_EVERY);
+                let due = self.repair_at.or(publish_at);
+                if let Some(due) = due.filter(|due| now < *due) {
+                    self.next_pass = self.next_pass.min(Some(due));
+                    return Err("its publish is not due yet".into());
+                }
+            }
+        }
+        self.hand.offer(pass.id, request);
+        self.asked = Some((pass.id, eligible));
+        Ok(true)
+    }
+
+    /// The eligible commits, and the generation if it had to be opened for them.
+    fn eligible(&mut self) -> Result<(Option<Generation>, Vec<Eligible>), Skipped> {
+        let failed = |e: anyhow::Error| format!("the eligible refs are not known: {e:#}");
+        let rec = read_record(&self.settings.index_dir).map_err(failed)?;
+        let rec = rec.ok_or("there is no generation yet")?;
+        if let Some((of, eligible)) = &self.last
+            && *of == rec
+        {
+            return Ok((None, eligible.clone()));
+        }
+        let g = open(&self.settings.index_dir).map_err(failed)?;
+        let refs = &self.settings.refs;
+        let found = eligible(&g, refs, &mut self.identities, &self.hand.stop).map_err(failed)?;
+        // Another may have replaced it: then it is of that one.
+        self.last = g.record().map(|rec| (rec.clone(), found.clone()));
+        Ok((Some(g), found))
+    }
+
+    /// Take what became of the request that was handed over, at `now` or, without
+    /// one, when that is known. It waits for that; nothing is done when the daemon
+    /// stops first.
+    pub fn settle(&mut self, now: Option<Instant>) {
+        let Some((id, eligible)) = self.asked.take() else {
+            return;
+        };
+        let Some(result) = self.hand.wait_result() else {
+            return;
+        };
+        let now = now.unwrap_or_else(Instant::now);
+        let Some(published) = result else {
+            // Why is told where it failed.
+            self.repair_after(now);
+            return;
+        };
+        self.preparer.after_publish(id, &published);
+        self.hand.know_only(&eligible);
+        self.last_publish = Some(now);
+        let is_unclean = |e: &OperatorOnly| e.clone().for_log().kind == LogKind::Staging;
+        let is_whole = published.repair.is_none() && !published.events.iter().any(is_unclean);
+        tell(published.events, &mut HashSet::new());
+        if is_whole {
+            (self.failures, self.repair_at) = (0, None);
+            self.next_pass = self.next_pass.max(Some(now + PUBLISH_EVERY));
+        } else {
+            self.repair_after(now);
+        }
+    }
+
+    /// Something was lost: have the next pass repair it. One that is due already
+    /// is not put off.
+    fn repair_after(&mut self, now: Instant) {
+        if self.repair_at.is_some_and(|at| now < at) {
+            return;
+        }
+        self.failures = self.failures.saturating_add(1);
+        let at = now + repair_delay(self.failures);
+        self.repair_at = Some(at);
+        self.next_pass = Some(self.next_pass.map_or(at, |next| next.min(at)));
+    }
+
+    /// Pass after pass until the daemon stops.
+    fn run(&mut self, wake: &Wake) {
+        loop {
+            match self.hand.wait(self.next_pass.unwrap_or_else(Instant::now)) {
+                Woken::Stopped => return,
+                Woken::Lossy => {
+                    self.repair_after(Instant::now());
+                    continue;
+                }
+                Woken::Due => {}
+            }
+            if self.prepare(Instant::now()) {
+                wake.signal();
+                self.settle(None);
+            }
+        }
+    }
+}
+
+/// The worker's thread, until the daemon stops. The index role goes on without it
+/// if it fails, with the rows as they are, and it begins anew after a while.
+pub(crate) fn run_loop(settings: &Settings, hand: &Hand<'_>, wake: &Wake) {
+    let mut failures = 0;
+    while !hand.is_stopped() {
+        let run = || Worker::new(settings.clone(), hand).run(wake);
+        if catch_unwind(AssertUnwindSafe(run)).is_ok() {
+            return;
+        }
+        failures += 1;
+        log::event(
+            LogLevel::Error,
+            "index",
+            "scip_pass_skipped",
+            &[("reason", Value::from("the worker panicked"))],
+        );
+        lock(&hand.st).request = None;
+        let until = Instant::now() + repair_delay(failures);
+        while !matches!(hand.wait(until), Woken::Due | Woken::Stopped) {}
+    }
+}
+
+// ------------------------------------------------------------------ log
+
+/// What was told of a commit: event, repository, commit and reason.
+type Told = (&'static str, String, String, String);
+
+/// Write what the library has for the operator to the log: **the one place where
+/// its values are opened**. What is in `before` was told already and is not told
+/// again. What it told of commits.
+fn tell(events: Vec<OperatorOnly>, before: &mut HashSet<Told>) -> HashSet<Told> {
+    let mut told = HashSet::new();
+    for event in events {
+        let record = event.for_log();
+        let (level, name) = match record.kind {
+            LogKind::Staged if record.file().is_some() => (LogLevel::Info, "scip_prepared"),
+            LogKind::Staged | LogKind::NotPrepared if !record.lines().is_empty() => {
+                (LogLevel::Warn, "scip_refused")
+            }
+            LogKind::StoreUnavailable => (LogLevel::Warn, "scip_store_unavailable"),
+            _ => (LogLevel::Warn, "scip_not_written"),
+        };
+        let kind = ("kind", Value::from(record.kind.as_str()));
+        let file = record.file().map(String::from);
+        if record.lines().is_empty() {
+            let mut fields = vec![kind, ("reason", Value::from(record.text()))];
+            fields.extend(file.map(|file| ("file", Value::from(file))));
+            log::event(level, "index", name, &fields);
+            continue;
+        }
+        for line in record.lines() {
+            let of = (
+                name,
+                line.repo.clone(),
+                line.commit.clone(),
+                line.why.clone(),
+            );
+            if !before.contains(&of) {
+                let indexes = (!line.indexes.is_empty()).then(|| line.indexes.join(", "));
+                let fields = [
+                    ("repository", Value::from(&*line.repo)),
+                    ("commit", Value::from(&*line.commit)),
+                    ("file", Value::from(file.clone().or(indexes))),
+                    ("reason", Value::from(&*line.why)),
+                    kind.clone(),
+                ];
+                log::event(level, "index", name, &fields);
+            }
+            told.insert(of);
+        }
+    }
+    told
+}
+
+/// What [`Publisher::start`] had to say.
+pub(crate) fn tell_start(event: Option<OperatorOnly>) {
+    tell(event.into_iter().collect(), &mut HashSet::new());
+}
+
+/// An update that was made for precise data alone failed.
+pub(crate) fn not_published(e: &anyhow::Error) {
+    let reason = [("reason", Value::from(format!("no update: {e:#}")))];
+    log::event(LogLevel::Warn, "index", "scip_not_written", &reason);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repair_waits_longer_each_time() {
+        let minutes = [1, 2, 3, 4, 5, 6, 7, 8, 40].map(|n| repair_delay(n).as_secs() / 60);
+        assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+    }
+}

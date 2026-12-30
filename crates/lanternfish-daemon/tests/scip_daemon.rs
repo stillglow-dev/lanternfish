@@ -2,24 +2,30 @@
 //! index store, and the updates that publish what they came to
 //! (`lanternfish_daemon::scip`), in process over `file://` fixture remotes.
 //!
-//! The clock is an argument of the worker's two steps, so nothing here sleeps
-//! or measures time.
+//! The clock is an argument of the worker's two steps, so but for the test of
+//! the real loop nothing here waits for time to pass, and nothing measures it.
 
 mod common;
 mod log_sink;
 
+use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use common::Remote;
 use lanternfish_core::BlobKey;
 use lanternfish_daemon::config::Config;
 use lanternfish_daemon::identity::{self, NoResolver};
-use lanternfish_daemon::indexer::{Indexer, IndexerConfig, RunOutcome};
-use lanternfish_daemon::scip::{Hand, Settings, Worker};
+use lanternfish_daemon::indexer::{Indexer, IndexerConfig, RunKind, RunOutcome, Wake};
+use lanternfish_daemon::run::index_loop_detached;
+use lanternfish_daemon::scip::{Hand, PASS_EVERY, PUBLISH_EVERY, REPAIR_FIRST, Settings, Worker};
 use lanternfish_daemon::sync::{HostSync, inventory, plain_budget, plain_perm_sweep, revive};
+use lanternfish_index::SpikeEngine;
 use lanternfish_index::nav::NavBuild;
-use lanternfish_index::scip::publish::Publisher;
+use lanternfish_index::scip::publish::{Publisher, STAGING_DIR};
 use lanternfish_index::scip::table::{Opened, Table};
 use lanternfish_index::scip::{Listing, View};
 use lanternfish_index::snapshot::read_record;
@@ -134,7 +140,7 @@ struct Fx {
     hs: HostSync,
     store: Store,
     ix: Indexer,
-    wake: lanternfish_daemon::indexer::Wake,
+    wake: Wake,
 }
 
 impl Fx {
@@ -195,16 +201,16 @@ impl Fx {
 
     /// One pass, and the update that publishes its request, if it has one.
     /// Whether it had.
-    fn pass(&mut self, worker: &mut Worker<'_>, hand: &Hand<'_>, now: Instant) -> bool {
+    fn pass(&mut self, worker: &mut Worker<'_, '_>, hand: &Hand<'_>, now: Instant) -> bool {
         let asks = worker.prepare(now);
         if asks {
             let _ = self.update(hand);
-            worker.settle(now);
+            worker.settle(Some(now));
         }
         asks
     }
 
-    fn worker<'p>(&self, hand: &'p Hand<'p>) -> Worker<'p> {
+    fn worker<'h, 'p>(&self, hand: &'h Hand<'p>) -> Worker<'h, 'p> {
         let settings = Settings::from_config(&self.cfg, 0).unwrap().unwrap();
         Worker::new(settings, hand)
     }
@@ -230,10 +236,7 @@ impl Fx {
 /// The id that git gives a file of these bytes.
 fn blob(body: &str) -> BlobKey {
     let object = format!("blob {}\0{body}", body.len());
-    let sum = ring::digest::digest(
-        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
-        object.as_bytes(),
-    );
+    let sum = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, object.as_bytes());
     let hex: String = sum.as_ref().iter().map(|b| format!("{b:02x}")).collect();
     BlobKey::sha1(&hex).unwrap()
 }
@@ -271,4 +274,626 @@ fn a_daemon_with_a_store_publishes_a_table_for_the_default_branch() {
     assert!(!fx.has_row(A, &commit, &[]));
     assert!(fx.pass(&mut worker, &hand, Instant::now()));
     assert!(fx.has_row(A, &commit, &[]));
+}
+
+/// A repository on a host, in `root`, with [`FILES`] and `more` on main.
+fn remote(root: &Path, name: &str, more: &[(&str, &str)]) -> (Remote, String) {
+    let remote = Remote::init(&root.join(format!("remotes/{name}.git")));
+    let commit = remote.commit(None, &[&[FILES], more].concat());
+    remote.set_ref("refs/heads/main", &commit);
+    (remote, commit)
+}
+
+/// A second commit, which has a file that the first has not.
+const MORE: &[(&str, &str)] = &[("b.go", "package b\n")];
+
+/// The names of the files that are staged.
+fn staged(fx: &Fx) -> Vec<String> {
+    let entries = std::fs::read_dir(fx.cfg.index_dir().join(STAGING_DIR));
+    let names = entries
+        .into_iter()
+        .flatten()
+        .map(|e| e.unwrap().file_name());
+    names.map(|n| n.into_string().unwrap()).collect()
+}
+
+fn generation(fx: &Fx) -> u64 {
+    let rec = read_record(&fx.cfg.index_dir()).unwrap();
+    rec.unwrap().generation
+}
+
+/// The events of `f` whose name begins with `scip_`.
+fn events<T>(f: impl FnOnce() -> T) -> (T, Vec<serde_json::Value>) {
+    lanternfish_daemon::log::hold();
+    let made = f();
+    let lines = lanternfish_daemon::log::take_held();
+    let lines = lines.iter().map(|l| serde_json::from_str(l).unwrap());
+    let is_ours = |l: &serde_json::Value| l["event"].as_str().unwrap().starts_with("scip_");
+    (made, lines.filter(is_ours).collect())
+}
+
+#[test]
+fn the_section_is_checked_at_the_start() {
+    let _log = log_sink::shared();
+    let nav = "[index.nav]\nenabled = true\n";
+    let t = tempfile::tempdir().unwrap();
+    let tokens = t.path().join("tokens.json");
+    common::private_file(&tokens, "{\"tokens\":[]}");
+    let check = |text: &str| {
+        let head = format!(
+            "data_dir = {:?}\n[serve]\nlisten = \"127.0.0.1:0\"\n[auth]\nmode = \"static\"\n\
+             static_tokens = {tokens:?}\n{text}",
+            t.path().join("data")
+        );
+        let checked = Config::parse(&head).and_then(|c| c.validate().map(|()| c));
+        checked.map_err(|e| format!("{e:#}"))
+    };
+    let on = |body: &str| check(&format!("{nav}[scip]\n{body}"));
+    let is_on = |c: &Config| Settings::from_config(c, 0).unwrap().is_some();
+    assert!(!is_on(&check(nav).unwrap()));
+    assert!(!is_on(&on("").unwrap()));
+    assert!(is_on(&on("store = \"/srv/scip\"").unwrap()));
+    let refs = "store = \"/srv/scip\"\nrefs = [\"refs/heads/main\", \"refs/tags/v*\"]";
+    assert!(is_on(&on(refs).unwrap()));
+
+    for (text, why) in [
+        ("[scip]\nstore = \"/srv/scip\"", "[index.nav]"),
+        (
+            "[index.nav]\nenabled = false\n[scip]\nstore = \"/srv/scip\"",
+            "[index.nav]",
+        ),
+    ] {
+        assert!(check(text).unwrap_err().contains(why));
+    }
+    for (body, why) in [
+        ("store = \"scip\"", "absolute"),
+        ("refs = []", "scip.refs"),
+        ("refs = [\"main\"]", "refs/heads/"),
+        ("refs = [\"refs/heads/a**\"]", "scip.refs"),
+        ("path = \"/srv/scip\"", "unknown field"),
+    ] {
+        let e = on(body).unwrap_err();
+        assert!(e.contains(why), "{body}: {e}");
+    }
+}
+
+/// Every file below `dir` with its bytes, but for the locks' bytes, which name a
+/// process.
+fn content(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+                continue;
+            }
+            let is_lock = path.to_str().unwrap().contains("lock");
+            let bytes = std::fs::read(&path).unwrap();
+            let name = path.strip_prefix(root).unwrap().to_path_buf();
+            out.insert(name, if is_lock { Vec::new() } else { bytes });
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// The loop of the index role in a thread of its own, over [`indexer`]'s
+/// settings and without a wait for more changes.
+fn index_loop(cfg: &Config, wake: &Arc<Wake>) -> std::thread::JoinHandle<anyhow::Result<()>> {
+    let (cfg, wake, mut icfg) = (cfg.clone(), wake.clone(), indexer(cfg).cfg);
+    icfg.debounce = Duration::ZERO;
+    std::thread::spawn(move || index_loop_detached(&cfg, icfg, &wake))
+}
+
+/// The daemon's loop without a `[scip]` section against the build and the update
+/// of the index library, which are asked for no precise data: the calls that the
+/// daemon made before it had the section.
+#[test]
+fn scip_off_changes_no_file() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, commit) = remote(root, "a", &[]);
+    let mut fx = Fx::new(root, &[("a", &a)], "");
+    fx.sync();
+    let dir = fx.cfg.index_dir();
+    let has = |generation: u64| {
+        common::eventually(Duration::from_secs(60), "a generation", || {
+            let rec = read_record(&dir).ok().flatten();
+            rec.filter(|rec| rec.generation == generation)
+        })
+    };
+    let wake = Arc::new(Wake::default());
+    let role = index_loop(&fx.cfg, &wake);
+    has(0);
+    let first = fx.ix.desired(&fx.store).unwrap().0.manifest;
+    a.set_ref(
+        "refs/heads/main",
+        &a.commit(Some(&commit), &[&[FILES], MORE].concat()),
+    );
+    fx.sync();
+    wake.signal();
+    has(1);
+    wake.stop();
+    role.join().unwrap().unwrap();
+
+    let theirs = root.join("library");
+    let icfg = fx.ix.cfg.clone();
+    let engine = || SpikeEngine::legacy_d2().with_rules(icfg.rules.clone());
+    let mut engine = engine()
+        .with_limits(icfg.limits)
+        .with_nav(NavBuild::in_process());
+    {
+        let _lease = lanternfish_core::Lease::exclusive(&theirs, "test").unwrap();
+        lanternfish_core::Engine::index(&mut engine, &first, &theirs).unwrap();
+    }
+    let second = fx.ix.desired(&fx.store).unwrap().0.manifest;
+    let opts = lanternfish_index::limits::BuildOpts {
+        memory_budget: None,
+        limits: icfg.limits,
+    };
+    lanternfish_index::update::update_within(
+        &theirs,
+        &second,
+        &icfg.rules,
+        &opts,
+        Some(&NavBuild::in_process()),
+    )
+    .unwrap()
+    .unwrap();
+    let (ours, theirs) = (content(&dir), content(&theirs));
+    assert_eq!(
+        ours.keys().collect::<Vec<_>>(),
+        theirs.keys().collect::<Vec<_>>()
+    );
+    for (path, bytes) in &ours {
+        assert!(theirs[path] == *bytes, "{} differs", path.display());
+    }
+}
+
+/// The store has an index for it all the same.
+#[test]
+fn a_commit_on_a_ref_that_is_not_eligible_gets_no_row() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, main) = remote(root, "a", &[]);
+    let side = a.commit(Some(&main), &[&[FILES], MORE].concat());
+    a.set_ref("refs/heads/side", &side);
+    let store = root.join("store");
+    file_index(&store, A, &main, "tool");
+    file_index(&store, A, &side, "tool");
+    let mut fx = Fx::new(root, &[("a", &a)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    let now = Instant::now();
+    fx.update(&hand);
+    fx.pass(&mut worker, &hand, now);
+    assert!(fx.has_row(A, &main, &[]));
+    assert!(!fx.has_row(A, &side, MORE));
+    assert_eq!(staged(&fx), [""; 0]);
+
+    // With a pattern it is the other way round: the default branch is none that
+    // the pattern takes.
+    let refs = format!("{}refs = [\"refs/heads/s*\"]\n", scip(root));
+    fx.cfg = config(root, &[("a", &a)], &refs);
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    fx.pass(&mut worker, &hand, now);
+    assert!(!fx.has_row(A, &main, &[]));
+    assert!(fx.has_row(A, &side, MORE));
+}
+
+/// The copy of the manifest that is served cannot be read.
+#[test]
+fn an_error_listing_refs_skips_the_pass_and_keeps_the_rows() {
+    let _log = log_sink::alone();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, main) = remote(root, "a", &[]);
+    file_index(&root.join("store"), A, &main, "tool");
+    let mut fx = Fx::new(root, &[("a", &a)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    let now = Instant::now();
+    fx.update(&hand);
+    fx.pass(&mut worker, &hand, now);
+    assert!(fx.has_row(A, &main, &[]));
+
+    let mut worker = fx.worker(&hand);
+    let rec = read_record(&fx.cfg.index_dir()).unwrap().unwrap();
+    let copy = fx.cfg.index_dir().join(rec.manifest.unwrap().path);
+    let whole = std::fs::read(&copy).unwrap();
+    std::fs::write(&copy, b"{").unwrap();
+    let (asks, told) = events(|| worker.prepare(now + PASS_EVERY));
+    assert!(!asks);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["event"], "scip_pass_skipped");
+    let reason = told[0]["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("the eligible refs are not known"),
+        "{reason}"
+    );
+    assert!(fx.has_row(A, &main, &[]));
+    assert_eq!(worker.next_pass(), Some(now + PASS_EVERY * 2));
+
+    std::fs::write(&copy, whole).unwrap();
+    assert!(!fx.pass(&mut worker, &hand, now + PASS_EVERY * 2));
+    assert!(fx.has_row(A, &main, &[]));
+}
+
+/// By the very update that takes the ref away, if a pass has seen it before. A
+/// daemon that has just started does not know whose the row is: then by the
+/// first pass, whose publish does not wait for the others' interval.
+#[test]
+fn a_deleted_ref_loses_its_row_at_the_next_publish() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, main) = remote(root, "a", &[]);
+    let side = a.commit(Some(&main), &[&[FILES], MORE].concat());
+    let store = root.join("store");
+    file_index(&store, A, &main, "tool");
+    file_index(&store, A, &side, "tool");
+    let refs = format!("{}refs = [\"refs/heads/**\"]\n", scip(root));
+    let mut fx = Fx::new(root, &[("a", &a)], &refs);
+    let publisher = start(&fx.cfg.index_dir());
+    let now = Instant::now();
+    for is_new in [false, true] {
+        a.set_ref("refs/heads/side", &side);
+        fx.sync();
+        let hand = Hand::new(&publisher);
+        let mut worker = fx.worker(&hand);
+        fx.update(&hand);
+        assert!(fx.pass(&mut worker, &hand, now));
+        assert!(fx.has_row(A, &main, &[]) && fx.has_row(A, &side, MORE));
+
+        a.delete_ref("refs/heads/side");
+        fx.sync();
+        let hand = if is_new { Hand::new(&publisher) } else { hand };
+        fx.update(&hand);
+        assert!(fx.has_row(A, &main, &[]));
+        assert_eq!(fx.has_row(A, &side, MORE), is_new);
+        if is_new {
+            let mut worker = fx.worker(&hand);
+            assert!(fx.pass(&mut worker, &hand, now));
+        }
+        assert!(fx.has_row(A, &main, &[]));
+        assert!(!fx.has_row(A, &side, MORE));
+    }
+}
+
+/// A push, the compaction after it, and a pass that finds nothing new, which
+/// publishes nothing.
+#[test]
+fn an_update_and_a_compaction_keep_the_rows() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, main) = remote(root, "a", &[]);
+    let (b, theirs) = remote(root, "b", &[]);
+    file_index(&root.join("store"), A, &main, "tool");
+    let mut fx = Fx::new(root, &[("a", &a), ("b", &b)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    let now = Instant::now();
+    fx.update(&hand);
+    assert!(fx.pass(&mut worker, &hand, now));
+
+    fx.ix.cfg.compact.min_interval = Duration::ZERO;
+    b.set_ref(
+        "refs/heads/main",
+        &b.commit(Some(&theirs), &[&[FILES], MORE].concat()),
+    );
+    fx.sync();
+    let RunOutcome::Published { kind, .. } = fx.update(&hand) else {
+        panic!("nothing was published");
+    };
+    assert!(matches!(kind, RunKind::Compacted(_)), "{kind:?}");
+    assert!(fx.has_row(A, &main, &[]));
+    let before = generation(&fx);
+    assert!(!fx.pass(&mut worker, &hand, now + PASS_EVERY));
+    assert!(matches!(fx.update(&hand), RunOutcome::Unchanged { .. }));
+    assert_eq!(generation(&fx), before);
+}
+
+/// The store does not answer, and no time passes. A push is indexed meanwhile,
+/// and keeps the row that there is.
+#[test]
+fn an_update_is_not_delayed_by_a_hung_store() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, main) = remote(root, "a", &[]);
+    let (b, theirs) = remote(root, "b", &[]);
+    file_index(&root.join("store"), A, &main, "tool");
+    let mut fx = Fx::new(root, &[("a", &a), ("b", &b)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    let now = Instant::now();
+    fx.update(&hand);
+    fx.pass(&mut worker, &hand, now);
+
+    let hung = Arc::new(Mutex::new(()));
+    let (hangs, reading) = mpsc::channel();
+    let (hold, hangs) = (hung.clone(), Mutex::new(hangs));
+    worker.preparer_for_test().set_reading_for_test(
+        move || now,
+        move || {
+            let _ = hangs.lock().unwrap().send(());
+            drop(hold.lock().unwrap());
+        },
+    );
+    let held = hung.lock().unwrap();
+    std::thread::scope(|scope| {
+        let pass = scope.spawn(|| worker.prepare(now + PASS_EVERY));
+        reading.recv().unwrap();
+        let next = b.commit(Some(&theirs), &[&[FILES], MORE].concat());
+        b.set_ref("refs/heads/main", &next);
+        fx.sync();
+        let made = fx.update(&hand);
+        // It is the update that is done, and not the pass.
+        let is_hung = !pass.is_finished();
+        drop(held);
+        assert!(!pass.join().unwrap());
+        assert!(matches!(made, RunOutcome::Published { .. }), "{made:?}");
+        assert!(is_hung);
+    });
+    assert!(fx.has_row(A, &main, &[]));
+}
+
+/// The daemon's signal ends a pass whose read of the store never comes back.
+#[test]
+fn a_stop_ends_a_pass_in_its_middle() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, main) = remote(root, "a", &[]);
+    file_index(&root.join("store"), A, &main, "tool");
+    let mut fx = Fx::new(root, &[("a", &a)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let wake = Wake::default();
+    let hand = Hand::stopped_by(&publisher, wake.stop_flag());
+    let mut worker = fx.worker(&hand);
+    fx.update(&hand);
+    let hung = Arc::new(Mutex::new(()));
+    let (hangs, reading) = mpsc::channel();
+    let (hold, hangs, now) = (hung.clone(), Mutex::new(hangs), Instant::now());
+    worker.preparer_for_test().set_reading_for_test(
+        move || now,
+        move || {
+            let _ = hangs.lock().unwrap().send(());
+            drop(hold.lock().unwrap());
+        },
+    );
+    let held = hung.lock().unwrap();
+    std::thread::scope(|scope| {
+        let pass = scope.spawn(|| worker.prepare(now));
+        reading.recv().unwrap();
+        wake.stop();
+        assert!(!pass.join().unwrap());
+    });
+    drop(held);
+}
+
+thread_local! {
+    static NO_LINKS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Links can be made unless the thread says otherwise.
+fn link(from: &Path, to: &Path) -> std::io::Result<()> {
+    match NO_LINKS.get() {
+        true => Err(std::io::Error::from_raw_os_error(libc::EIO)),
+        false => std::fs::hard_link(from, to),
+    }
+}
+
+/// The segment is served without precise data, by an update for a push as by one
+/// for the request alone. The repair is due after a minute, then after two.
+#[test]
+fn a_failed_table_publishes_the_segment_and_asks_for_a_repair() {
+    let _log = log_sink::alone();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, main) = remote(root, "a", &[]);
+    let (b, theirs) = remote(root, "b", &[]);
+    file_index(&root.join("store"), A, &main, "tool");
+    let mut fx = Fx::new(root, &[("a", &a), ("b", &b)], &scip(root));
+    fx.sync();
+    let (publisher, event) = Publisher::start_linking_with_for_test(&fx.cfg.index_dir(), link);
+    assert!(event.is_none());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    let mut now = Instant::now();
+    fx.update(&hand);
+
+    NO_LINKS.set(true);
+    let (before, delays) = (generation(&fx), [REPAIR_FIRST, REPAIR_FIRST * 2]);
+    for delay in delays {
+        let (asks, told) = events(|| fx.pass(&mut worker, &hand, now));
+        assert!(asks);
+        let names: Vec<_> = told.iter().map(|e| e["event"].as_str().unwrap()).collect();
+        assert!(names.contains(&"scip_not_written"), "{told:?}");
+        assert!(!fx.has_row(A, &main, &[]));
+        assert_eq!(worker.next_pass(), Some(now + delay));
+        now += delay;
+    }
+    assert_eq!(generation(&fx), before + 2);
+    NO_LINKS.set(false);
+    assert!(fx.pass(&mut worker, &hand, now));
+    assert!(fx.has_row(A, &main, &[]));
+
+    // An update for a push: links of the one file are needed for a new base.
+    fx.ix.cfg.compact.min_interval = Duration::ZERO;
+    let next = b.commit(Some(&theirs), &[&[FILES], MORE].concat());
+    b.set_ref("refs/heads/main", &next);
+    fx.sync();
+    NO_LINKS.set(true);
+    let made = fx.update(&hand);
+    NO_LINKS.set(false);
+    assert!(matches!(made, RunOutcome::Published { .. }), "{made:?}");
+    assert!(!fx.has_row(A, &main, &[]));
+    // The worker is told, and what it asks for now is not put off.
+    now += PASS_EVERY;
+    assert!(!fx.pass(&mut worker, &hand, now));
+    // The file went with the overlay that was replaced: the first repair finds
+    // that out, and the second prepares the commit again.
+    for (delay, is_there) in [(REPAIR_FIRST, false), (REPAIR_FIRST * 2, true)] {
+        assert_eq!(worker.next_pass(), Some(now + delay));
+        now += delay;
+        assert!(fx.pass(&mut worker, &hand, now));
+        assert_eq!(fx.has_row(A, &main, &[]), is_there);
+    }
+}
+
+/// What only adds waits for five minutes since the last; what takes away does
+/// not.
+#[test]
+fn updates_for_precise_data_alone_are_apart() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, first) = remote(root, "a", &[]);
+    let (b, second) = remote(root, "b", &[]);
+    let store = root.join("store");
+    file_index(&store, A, &first, "tool");
+    let mut fx = Fx::new(root, &[("a", &a), ("b", &b)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    let now = Instant::now();
+    fx.update(&hand);
+    assert!(fx.pass(&mut worker, &hand, now));
+    file_index(&store, "plain/b", &second, "tool");
+    let soon = now + PUBLISH_EVERY - Duration::from_secs(1);
+    assert!(!fx.pass(&mut worker, &hand, soon));
+    assert_eq!(worker.next_pass(), Some(now + PUBLISH_EVERY));
+    assert!(fx.pass(&mut worker, &hand, now + PUBLISH_EVERY));
+    assert!(fx.has_row("plain/b", &second, &[]));
+
+    // Nothing of the commit, in two passes running.
+    std::fs::remove_dir_all(filed(&store, A, &first)).unwrap();
+    assert!(!fx.pass(&mut worker, &hand, now + PUBLISH_EVERY));
+    assert!(fx.pass(&mut worker, &hand, now + PUBLISH_EVERY));
+    assert!(!fx.has_row(A, &first, &[]));
+    assert!(fx.has_row("plain/b", &second, &[]));
+}
+
+/// The first daemon ends after it has staged a file and before it is published.
+/// The commit has another index by the next start, so nothing asks for the file.
+#[test]
+fn a_restart_keeps_rows_and_sweeps_leftovers() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, first) = remote(root, "a", &[]);
+    let (b, second) = remote(root, "b", &[]);
+    let store = root.join("store");
+    file_index(&store, A, &first, "tool");
+    let mut fx = Fx::new(root, &[("a", &a), ("b", &b)], &scip(root));
+    fx.sync();
+    let now = Instant::now();
+    {
+        let publisher = start(&fx.cfg.index_dir());
+        let hand = Hand::new(&publisher);
+        let mut worker = fx.worker(&hand);
+        fx.update(&hand);
+        assert!(fx.pass(&mut worker, &hand, now));
+        file_index(&store, "plain/b", &second, "tool");
+        assert!(worker.prepare(now + PASS_EVERY));
+    }
+    assert_eq!(staged(&fx).len(), 1);
+    std::fs::remove_dir_all(filed(&store, "plain/b", &second)).unwrap();
+
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    // A push before the first pass.
+    let next = b.commit(Some(&second), &[&[FILES], MORE].concat());
+    b.set_ref("refs/heads/main", &next);
+    fx.sync();
+    assert!(matches!(fx.update(&hand), RunOutcome::Published { .. }));
+    assert!(fx.has_row(A, &first, &[]));
+    assert_eq!(staged(&fx).len(), 1);
+    let mut worker = fx.worker(&hand);
+    assert!(fx.pass(&mut worker, &hand, now));
+    assert!(fx.has_row(A, &first, &[]));
+    assert_eq!(staged(&fx), [""; 0]);
+    // And then all is in order.
+    assert!(!fx.pass(&mut worker, &hand, now + PASS_EVERY));
+}
+
+/// Names, fields and nothing twice in a row.
+#[test]
+fn the_operator_is_told_of_each_commit() {
+    let _log = log_sink::alone();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, first) = remote(root, "a", &[]);
+    let (b, second) = remote(root, "b", &[]);
+    let store = root.join("store");
+    file_index(&store, A, &first, "tool");
+    file_index(&store, "plain/b", &second, "tool");
+    std::fs::write(filed(&store, "plain/b", &second).join("x.scip"), b"short").unwrap();
+    let mut fx = Fx::new(root, &[("a", &a), ("b", &b)], &scip(root));
+    fx.sync();
+    let publisher = start(&fx.cfg.index_dir());
+    let hand = Hand::new(&publisher);
+    let mut worker = fx.worker(&hand);
+    let now = Instant::now();
+    fx.update(&hand);
+    let (_, told) = events(|| fx.pass(&mut worker, &hand, now));
+    assert_eq!(told.len(), 2, "{told:?}");
+    let by_name = |name: &str| told.iter().find(|e| e["event"] == name).unwrap();
+    let prepared = by_name("scip_prepared");
+    assert_eq!(prepared["level"], "info");
+    assert_eq!(
+        (&prepared["repository"], &prepared["commit"]),
+        (&A.into(), &first.into())
+    );
+    assert!(prepared["file"].as_str().unwrap().ends_with(".lfprep"));
+    let refused = by_name("scip_refused");
+    assert_eq!(refused["repository"], "plain/b");
+    assert_eq!(refused["commit"], *second);
+    assert!(refused["reason"].as_str().unwrap().contains("NotWhole"));
+
+    let (_, told) = events(|| fx.pass(&mut worker, &hand, now + PASS_EVERY));
+    assert_eq!(told, [serde_json::Value::Null; 0]);
+    std::fs::remove_file(store.join(".lanternfish-store")).unwrap();
+    let (_, told) = events(|| fx.pass(&mut worker, &hand, now + PASS_EVERY * 2));
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["event"], "scip_store_unavailable");
+}
+
+/// The loop of the index role, with the worker's thread beside it.
+#[test]
+fn the_index_role_runs_the_worker() {
+    let _log = log_sink::shared();
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let (a, main) = remote(root, "a", &[]);
+    file_index(&root.join("store"), A, &main, "tool");
+    let mut fx = Fx::new(root, &[("a", &a)], &scip(root));
+    fx.sync();
+    let wake = Arc::new(Wake::default());
+    let role = index_loop(&fx.cfg, &wake);
+    let is_done = AtomicBool::new(false);
+    common::eventually(Duration::from_secs(60), "a row", || {
+        let has_record = read_record(&fx.cfg.index_dir()).ok().flatten().is_some();
+        (has_record && fx.has_row(A, &main, &[])).then(|| is_done.store(true, Ordering::SeqCst))
+    });
+    wake.stop();
+    role.join().unwrap().unwrap();
+    assert!(is_done.into_inner());
+    assert!(fx.has_row(A, &main, &[]));
 }

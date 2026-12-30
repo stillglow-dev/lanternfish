@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use lanternfish_index::refusal::RebuildReason;
+use lanternfish_index::scip::publish::Publisher;
 use lanternfish_scm::caps::HostKind;
 use lanternfish_scm::model::{HostId, UnixMillis};
 use lanternfish_scm::store::Store;
@@ -61,6 +62,7 @@ use crate::log;
 use crate::oidc::Oidc;
 use crate::ops::{self, IndexStatus, OidcStatus, OpsSource};
 use crate::perms::StorePermSource;
+use crate::scip;
 use crate::sync::{HostSync, RoundHooks, run_host_observed};
 use crate::visibility::{SyncedConfig, SyncedVisibility};
 
@@ -1671,6 +1673,51 @@ fn index_loop_with(
     startup: &FirstRound,
     deps: Option<&deps_build::Signal>,
 ) -> Result<()> {
+    let run = |scip: Option<&scip::Hand<'_>>| {
+        index_runs(cfg, icfg.clone(), wake, serving, state, startup, deps, scip)
+    };
+    let Some(settings) = scip::Settings::from_config(cfg, icfg.disk_floor_bytes)? else {
+        return run(None);
+    };
+    let (publisher, event) = Publisher::start(&settings.index_dir);
+    scip::tell_start(event);
+    let hand = scip::Hand::stopped_by(&publisher, wake.stop_flag());
+    /// The worker ends with the loop, however that ends.
+    struct End<'a>(&'a scip::Hand<'a>);
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+    std::thread::scope(|scope| {
+        let _end = End(&hand);
+        let worker = std::thread::Builder::new().name("scip".into());
+        let spawned = worker.spawn_scoped(scope, || scip::run_loop(&settings, &hand, wake));
+        if let Err(e) = spawned {
+            // Updates still carry the rows over.
+            log::event(
+                LogLevel::Error,
+                "index",
+                "scip_pass_skipped",
+                &[("reason", Value::from(format!("no thread: {e}")))],
+            );
+        }
+        run(Some(&hand))
+    })
+}
+
+/// [`index_loop_with`], with the worker of `[scip]` beside it if there is one.
+#[allow(clippy::too_many_arguments)]
+fn index_runs(
+    cfg: &Config,
+    icfg: IndexerConfig,
+    wake: &Wake,
+    serving: &OnceLock<Serving>,
+    state: &Mutex<IndexState>,
+    startup: &FirstRound,
+    deps: Option<&deps_build::Signal>,
+    scip: Option<&scip::Hand<'_>>,
+) -> Result<()> {
     let mut reported = false;
     let store = Store::open(&cfg.store_path())
         .with_context(|| format!("opening {}", cfg.store_path().display()))?;
@@ -1771,7 +1818,7 @@ fn index_loop_with(
         {
             ix.note_serve_failures(n);
         }
-        let r = ix.run_once(&store);
+        let r = ix.run_with(&store, scip);
         // A format error during a run is a mismatch only if the served
         // generation itself fails to open with it.
         let mismatch_probe = match &r {

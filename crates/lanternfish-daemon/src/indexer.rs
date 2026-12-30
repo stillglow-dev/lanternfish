@@ -18,14 +18,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use lanternfish_core::HashAlgo;
 use lanternfish_core::git::GitRepo;
 use lanternfish_core::git::child::LimitKind;
 use lanternfish_core::manifest::{MANIFEST_FORMAT_VERSION, Manifest, RefEntry, RepoEntry};
-use lanternfish_core::{Engine, HashAlgo};
 use lanternfish_index::limits::{BuildOpts, IndexLimits, overlay_full};
 use lanternfish_index::nav::{NAV_FILE, NAV_TMP_FILE, NavBuild, NavView};
 use lanternfish_index::scip::table::is_segment_file;
@@ -38,6 +39,7 @@ use lanternfish_scm::sink::{AclDelta, AclSink, RefChangeSink, RepoEventSink};
 use lanternfish_scm::store::{RepoRecord, RepoState, Store};
 
 use crate::config::Config;
+use crate::scip::Hand;
 
 /// The manifest tier of every generation the daemon writes.
 pub const TIER: &str = "daemon";
@@ -1380,13 +1382,34 @@ impl Indexer {
     /// full build, which it does again only after such a step. Any other
     /// failure ends the run.
     pub fn run_once(&mut self, store: &Store) -> Result<RunOutcome> {
+        self.run_with(store, None)
+    }
+
+    /// [`Indexer::run_once`] with `[scip]` on: whatever the run publishes has the
+    /// request that waits in `scip`, or carries the rows over. Nothing about
+    /// precise data fails the run or is waited for. A run that has nothing else
+    /// to do makes an update for the request alone.
+    pub fn run_with(&mut self, store: &Store, scip: Option<&Hand<'_>>) -> Result<RunOutcome> {
+        let waiting = scip.and_then(Hand::waiting);
+        let done = self.run_all(store, scip);
+        if let Some(scip) = scip {
+            let serves = matches!(
+                done,
+                Ok(RunOutcome::Unchanged { .. } | RunOutcome::Published { .. })
+            );
+            scip.run_ended(waiting, serves);
+        }
+        done
+    }
+
+    fn run_all(&mut self, store: &Store, scip: Option<&Hand<'_>>) -> Result<RunOutcome> {
         let mut run = Run {
             view: store.index_view().context("reading the store")?,
             left_out: LeftOut::default(),
             rebuild_for: None,
         };
         let done = loop {
-            match self.attempt(&run) {
+            match self.attempt(&run, scip) {
                 Err(e) if self.goes_on(&mut run, &e)? => {}
                 done => break done,
             }
@@ -1563,7 +1586,7 @@ impl Indexer {
     }
 
     /// One attempt of [`Indexer::run_once`].
-    fn attempt(&mut self, run: &Run) -> Result<RunOutcome> {
+    fn attempt(&mut self, run: &Run, scip: Option<&Hand<'_>>) -> Result<RunOutcome> {
         let started = Instant::now();
         let rebuild = run.rebuild_for.is_some();
         self.rerun = false;
@@ -1655,6 +1678,16 @@ impl Indexer {
             && (!rules_changed || rules_defer.is_some())
         {
             self.last_served = served_of(&m);
+            if let Some(generation) = scip.and_then(|s| self.publish_scip(&m, &run_rules, s)) {
+                return Ok(RunOutcome::Published {
+                    generation,
+                    kind: RunKind::Updated,
+                    refs: m.ref_count(),
+                    held,
+                    withheld,
+                    elapsed: started.elapsed(),
+                });
+            }
             return Ok(unchanged_outcome(rec));
         }
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -1676,7 +1709,9 @@ impl Indexer {
             // and its walk would fail there.
             let fresh = same_content.then_some(&m);
             let left = if same_content { None } else { served.clone() };
-            if let Some(out) = self.nav_reenable(&dir, rec, fresh, started, held, withheld)? {
+            if let Some(out) =
+                self.nav_reenable(&dir, rec, fresh, started, (held, withheld), scip)?
+            {
                 if !same_content && matches!(out, RunOutcome::Published { .. }) {
                     self.rerun = true;
                 }
@@ -1726,7 +1761,10 @@ impl Indexer {
             // around clean, publish and GC (this run holds no lease), so a
             // reader resolving `CURRENT` meanwhile never has a segment it
             // is about to pin collected under it (review M1).
-            if let Err(e) = engine.rebuild(&m, &dir) {
+            let made = Hand::publish(scip, &m, |request| {
+                engine.rebuild_with_scip(&m, &dir, request)
+            });
+            if let Err(e) = made {
                 if is_nav_infra(&e) {
                     return Ok(RunOutcome::NavInfra {
                         error: format!("{e:#}"),
@@ -1766,7 +1804,10 @@ impl Indexer {
             };
             self.phase("compact");
             let t = Instant::now();
-            if let Err(e) = update::compact_within(&dir, &m, &run_rules, &self.opts(), nav) {
+            let made = Hand::publish(scip, &m, |request| {
+                update::compact_with_scip(&dir, &m, &run_rules, &self.opts(), nav, request)
+            });
+            if let Err(e) = made {
                 if is_nav_infra(&e) {
                     return Ok(RunOutcome::NavInfra {
                         error: format!("{e:#}"),
@@ -1804,7 +1845,9 @@ impl Indexer {
             if let Some(n) = &self.cfg.nav {
                 engine = engine.with_nav(n.clone());
             }
-            engine.index(&m, &dir)?;
+            Hand::publish(scip, &m, |request| {
+                engine.index_with_scip(&m, &dir, request)
+            })?;
             self.last_full_build = Some(t.elapsed());
             self.built_in_full(&m);
             self.last_compact = Some(Instant::now());
@@ -1824,7 +1867,9 @@ impl Indexer {
             }
             self.phase("rebuild");
             let t = Instant::now();
-            engine.rebuild(&m, &dir)?;
+            Hand::publish(scip, &m, |request| {
+                engine.rebuild_with_scip(&m, &dir, request)
+            })?;
             self.last_full_build = Some(t.elapsed());
             self.built_in_full(&m);
             self.last_compact = Some(Instant::now());
@@ -1857,26 +1902,18 @@ impl Indexer {
             };
             self.phase("update");
             let t = Instant::now();
-            match update::update_within(&dir, &m, &run_rules, &self.opts(), nav) {
-                Ok(r) => {
-                    let st = r.context("CURRENT disappeared during the update")?;
-                    if st
-                        .extra
-                        .get("corrupt_docs_reread")
-                        .and_then(|v| v.as_u64())
-                        .is_some_and(|n| n > 0)
-                    {
-                        self.corrupt_seen = true;
-                    }
-                }
-                Err(e) => return infra(e),
+            if let Err(e) = self.update(&dir, &m, &run_rules, nav, scip) {
+                return infra(e);
             }
             self.last_update = Some(t.elapsed());
             match self.compaction(&dir, &m)? {
                 Some(reason) => {
                     self.phase("compact");
                     let t = Instant::now();
-                    match update::compact_within(&dir, &m, &run_rules, &self.opts(), nav) {
+                    let made = Hand::publish(scip, &m, |request| {
+                        update::compact_with_scip(&dir, &m, &run_rules, &self.opts(), nav, request)
+                    });
+                    match made {
                         Ok(_) => {
                             self.last_full_build = Some(t.elapsed());
                             self.built_in_full(&m);
@@ -1926,6 +1963,53 @@ impl Indexer {
         })
     }
 
+    /// The update of the generation in `dir` to `m`.
+    fn update(
+        &mut self,
+        dir: &Path,
+        m: &Manifest,
+        rules: &lanternfish_core::SkipRules,
+        nav: Option<&NavBuild>,
+        scip: Option<&Hand<'_>>,
+    ) -> Result<()> {
+        let st = Hand::publish(scip, m, |request| {
+            update::update_with_scip(dir, m, rules, &self.opts(), nav, request)?
+                .context("CURRENT disappeared during the update")
+        })?;
+        let reread = st.extra.get("corrupt_docs_reread");
+        if reread.and_then(|v| v.as_u64()).is_some_and(|n| n > 0) {
+            self.corrupt_seen = true;
+        }
+        Ok(())
+    }
+
+    /// Publish the request that waits, if one does, by an update to `m`, which is
+    /// what is served. The generation it made; none when none was. It leaves no
+    /// mark on the run: a failure of this alone is the worker's to repeat, and
+    /// what is wrong with the index the next run that has something to do finds
+    /// too. Its time and its overlay say nothing about the next compaction.
+    fn publish_scip(
+        &mut self,
+        m: &Manifest,
+        rules: &lanternfish_core::SkipRules,
+        scip: &Hand<'_>,
+    ) -> Option<u64> {
+        scip.waiting()?;
+        let dir = self.cfg.index_dir.clone();
+        let nav = self.cfg.nav.clone().filter(|_| !self.nav_pending);
+        let made = match (self.free)(&dir) {
+            Some(free) if free >= self.cfg.disk_floor_bytes => {
+                self.phase("update");
+                self.update(&dir, m, rules, nav.as_ref(), Some(scip))
+            }
+            _ => Err(anyhow::anyhow!("the disk floor")),
+        };
+        let made = made.and_then(|()| snapshot::read_record(&dir)?.context("CURRENT is missing"));
+        made.map(|rec| rec.generation)
+            .map_err(|e| crate::scip::not_published(&e))
+            .ok()
+    }
+
     /// The re-enable at a slot (nav design §18.6): `None` when the
     /// headroom gate refuses it (the run goes on as an ordinary one);
     /// `NavInfra` when the pool cannot start (nothing is written); else
@@ -1938,8 +2022,8 @@ impl Indexer {
         rec: &SnapshotRecord,
         fresh: Option<&Manifest>,
         started: Instant,
-        held: usize,
-        withheld: usize,
+        (held, withheld): (usize, usize),
+        scip: Option<&Hand<'_>>,
     ) -> Result<Option<RunOutcome>> {
         let slot = self.nav_slot();
         let nav = self.cfg.nav.clone().context("nav re-enable without nav")?;
@@ -1991,7 +2075,9 @@ impl Indexer {
         } else {
             self.cfg.rules.clone()
         };
-        let r = update::compact_within(dir, &served, &rules, &self.opts(), Some(&nav));
+        let r = Hand::publish(scip, &served, |request| {
+            update::compact_with_scip(dir, &served, &rules, &self.opts(), Some(&nav), request)
+        });
         // A compaction that published without nav (a respawn failed, N-R7)
         // waits a full min_interval; a failed one a resync period.
         self.nav_next_slot = Some(match &r {
@@ -2653,6 +2739,8 @@ pub fn trigger(st: &WakeState, now: Instant, cfg: &IndexerConfig) -> Trigger {
 pub struct Wake {
     st: Mutex<WakeState>,
     cv: Condvar,
+    /// Set by [`Wake::stop`], for work beside the loop.
+    stop: Arc<AtomicBool>,
 }
 
 impl Default for Wake {
@@ -2667,6 +2755,7 @@ impl Default for Wake {
                 stop: false,
             }),
             cv: Condvar::new(),
+            stop: Arc::default(),
         }
     }
 }
@@ -2691,8 +2780,14 @@ impl Wake {
 
     /// Ask the loop to stop after its current step.
     pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
         self.st.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
         self.cv.notify_all();
+    }
+
+    /// Set once the loop is to stop.
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
     }
 
     pub fn stopped(&self) -> bool {
@@ -2818,6 +2913,7 @@ mod marker_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lanternfish_core::Engine;
 
     fn entry(tree: &str) -> RepoEntry {
         RepoEntry {
