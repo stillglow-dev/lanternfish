@@ -904,7 +904,7 @@ pub struct BoundOccurrence {
 /// anywhere; the symbols do not: the same bytes at another path, in
 /// another repository or built against other versions can resolve to other
 /// symbols, so the data belongs to the document's own place in its commit
-/// (module comment, "The storage key").
+/// (module comment, "What the caller settles").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bound {
     /// The symbol strings, sorted, each once.

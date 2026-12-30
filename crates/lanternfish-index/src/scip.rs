@@ -1172,7 +1172,11 @@ pub fn lookup(prepared: &Prepared, view: View<'_>, path: &str, range: Range<usiz
         {
             let definitions = &data.definitions[o.symbol as usize][..];
             if definitions.len() > MAX_PLACES {
-                return Label::TooMany;
+                let mut files = definitions.iter().map(|d| &data.files[d.file as usize]);
+                return match files.all(still) {
+                    true => Label::TooMany,
+                    false => Label::None,
+                };
             }
             disagree |= *own.get_or_insert(definitions) != definitions;
         }
@@ -1277,5 +1281,58 @@ mod tests {
         assert_eq!(found("1", "2"), Label::Places(vec![def]));
         assert_eq!(found("3", "2"), Label::None);
         assert_eq!(found("1", "3"), Label::None);
+    }
+
+    /// That a label has too many places says that there are definitions: only
+    /// of files that are listed.
+    #[test]
+    fn too_many_places_are_not_told_of_a_file_outside_the_listing() {
+        let id = |n: &str| BlobKey::sha1(&n.repeat(40)).unwrap();
+        let file = |path: &str, n: &str, occurrences| BoundFile {
+            path: path.into(),
+            content_id: id(n),
+            digest: [0; 32],
+            occurrences,
+        };
+        let used = Occurrence {
+            start: 0,
+            len: 1,
+            symbol: 0,
+            definition: false,
+        };
+        let at = |file: u32, start: u32| Definition {
+            file,
+            start,
+            len: 1,
+        };
+        // All but the last are in `def`.
+        let mut definitions: Vec<_> = (0..MAX_PLACES as u32).map(|i| at(0, i)).collect();
+        definitions.push(at(1, 0));
+        let data = Arc::new(IndexData {
+            files: vec![
+                file("def", "1", Vec::new()),
+                file("last", "2", Vec::new()),
+                file("use", "3", vec![used]),
+            ],
+            definitions: vec![definitions],
+            dropped: BTreeMap::new(),
+            unkept: 0,
+        });
+        let found = |files: &[(&str, &str)]| {
+            let listing = Listing::new(files.iter().map(|(p, n)| (p.to_string(), id(n)))).unwrap();
+            let prepared = Prepared {
+                repo: "r".into(),
+                commit: "c".into(),
+                listing: listing.identity,
+                indexes: vec![("x.scip".into(), data.clone())],
+                refused: Vec::new(),
+            };
+            lookup(&prepared, View::new("r", "c", &listing), "use", 0..1)
+        };
+        let all = [("def", "1"), ("last", "2"), ("use", "3")];
+        assert_eq!(found(&all), Label::TooMany);
+        assert_eq!(found(&all[1..]), Label::None);
+        assert_eq!(found(&[all[0], all[2]]), Label::None);
+        assert_eq!(found(&[all[0], ("last", "4"), all[2]]), Label::None);
     }
 }

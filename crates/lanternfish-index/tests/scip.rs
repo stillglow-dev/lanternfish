@@ -7,151 +7,18 @@ use std::fs;
 use std::io::Read;
 use std::ops::Range;
 
-use lanternfish_core::{BlobKey, HashAlgo};
+use lanternfish_core::BlobKey;
 use lanternfish_index::scip::{
     Dropped, IndexData, Label, Limits, Listing, MAX_PLACES, Outcome, Place, PrepareError, Preparer,
-    Refusal, Refused, Report, View, lookup,
+    Refusal, Refused, View, lookup,
 };
-use lanternfish_nav::scip_store::{DirStore, Wait};
-use sha2::{Digest, Sha256};
+use lanternfish_nav::scip_store::Wait;
 
-const REPO: &str = "h/acme/api";
-const FORK: &str = "h/fork/api";
-const C1: &str = "0123456789abcdef0123456789abcdef01234567";
-const C2: &str = "fedcba9876543210fedcba9876543210fedcba98";
-
-// ------------------------------------------------------------ wire encoder
-
-fn varint(mut v: u64, out: &mut Vec<u8>) {
-    while v >= 0x80 {
-        out.push((v as u8) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-/// A length-delimited field.
-fn len(field: u32, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    varint(u64::from(field << 3 | 2), &mut out);
-    varint(body.len() as u64, &mut out);
-    out.extend_from_slice(body);
-    out
-}
-
-/// A varint field.
-fn int(field: u32, v: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    varint(u64::from(field << 3), &mut out);
-    varint(v, &mut out);
-    out
-}
-
-/// An occurrence: `[line, start, end]` or `[line, start, line, end]`.
-fn occ(range: &[u64], symbol: &str, roles: u64) -> Vec<u8> {
-    let mut packed = Vec::new();
-    for v in range {
-        varint(*v, &mut packed);
-    }
-    let body = [len(1, &packed), len(2, symbol.as_bytes()), int(3, roles)].concat();
-    len(2, &body)
-}
-
-const DEF: u64 = 1;
-const UTF8: u64 = 1;
-
-fn doc(path: &str, encoding: u64, parts: &[Vec<u8>]) -> Vec<u8> {
-    let head = [len(1, path.as_bytes()), int(6, encoding)].concat();
-    len(2, &[head, parts.concat()].concat())
-}
-
-/// An index of these documents.
-fn index(docs: &[Vec<u8>]) -> Vec<u8> {
-    let tool = len(2, &[len(1, b"scip-test"), len(2, b"1")].concat());
-    [len(1, &tool), docs.concat()].concat()
-}
-
-// ---------------------------------------------------------- store and tree
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// A store directory with its marker.
-fn store() -> (tempfile::TempDir, DirStore) {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join(".lanternfish-store"), b"").unwrap();
-    let s = DirStore::new(dir.path());
-    (dir, s)
-}
-
-/// File `indexes`, as (name, root, bytes), under `commit` of `repo`.
-fn file_indexes(s: &DirStore, repo: &str, commit: &str, indexes: &[(&str, &str, &[u8])]) {
-    let dir = s
-        .root()
-        .join(repo.replace('%', "%25").replace('/', "%2F"))
-        .join(commit);
-    fs::create_dir_all(&dir).unwrap();
-    let mut listed = Vec::new();
-    for (name, root, bytes) in indexes {
-        fs::write(dir.join(name), bytes).unwrap();
-        listed.push(serde_json::json!({
-            "name": name, "bytes": bytes.len(), "sha256": hex(&Sha256::digest(bytes)), "root": root,
-        }));
-    }
-    let manifest =
-        serde_json::json!({"format": 1, "repo": repo, "commit": commit, "indexes": listed});
-    fs::write(dir.join("index.json"), manifest.to_string()).unwrap();
-}
-
-/// A commit's files.
-struct Tree {
-    listing: Listing,
-    blobs: BTreeMap<BlobKey, Vec<u8>>,
-}
-
-impl Tree {
-    fn new(files: &[(&str, &[u8])]) -> Tree {
-        let key = |b: &[u8]| BlobKey::new(HashAlgo::Sha256, &hex(&Sha256::digest(b))).unwrap();
-        Tree {
-            listing: Listing::new(files.iter().map(|(p, b)| (p.to_string(), key(b)))).unwrap(),
-            blobs: files.iter().map(|(_, b)| (key(b), b.to_vec())).collect(),
-        }
-    }
-
-    fn prepare(&self, s: &DirStore, repo: &str, commit: &str) -> Outcome {
-        self.prepare_with(&mut Preparer::new(), s, repo, commit).0
-    }
-
-    /// With what `p` remembers, and how many blobs were read.
-    fn prepare_with(
-        &self,
-        p: &mut Preparer,
-        s: &DirStore,
-        repo: &str,
-        commit: &str,
-    ) -> (Outcome, usize) {
-        let (outcome, _, reads) = self.report_with(p, s, repo, commit);
-        (outcome, reads)
-    }
-
-    fn report_with(
-        &self,
-        p: &mut Preparer,
-        s: &DirStore,
-        repo: &str,
-        commit: &str,
-    ) -> (Outcome, Report, usize) {
-        let mut reads = 0;
-        let view = View::new(repo, commit, &self.listing);
-        let made = p.prepare(s, view, |b| {
-            reads += 1;
-            Ok(&self.blobs[b][..])
-        });
-        let (outcome, report) = made.unwrap();
-        (outcome, report, reads)
-    }
-}
+#[path = "common/scip_index.rs"]
+mod scip_index;
+use scip_index::{
+    C1, C2, DEF, FORK, REPO, SYM, Tree, UTF8, doc, file_indexes, index, int, len, occ, place, store,
+};
 
 /// What `outcome` says about a range; nothing when it is no data.
 fn places(
@@ -174,15 +41,6 @@ fn places(
         _ => Vec::new(),
     }
 }
-
-fn place(path: &str, range: Range<usize>) -> Place {
-    Place {
-        path: path.to_string(),
-        range,
-    }
-}
-
-const SYM: &str = "scip-go gomod example.com/lib v1 lib/Open().";
 
 // ------------------------------------------------------------------- tests
 
@@ -544,6 +402,48 @@ fn a_document_without_a_file_is_dropped_as_no_file() {
     let o = prepared(&tree, &[("x.scip", "", &index(&docs))]);
     let want = BTreeMap::from([(Dropped::NoFile, 1)]);
     assert_eq!(data(&o).dropped, want);
+}
+
+/// The reader drops a document for its own reasons before anything is known
+/// of its file. Without one that is no reason to be told apart.
+#[test]
+fn a_document_that_the_reader_dropped_and_that_has_no_file_is_dropped_as_no_file() {
+    let tree = two_libs();
+    let not_utf8 = len(2, &[len(1, &[0, 5, 9]), len(2, b"\xff")].concat());
+    let odd = |path: &str| {
+        [
+            // A range of two numbers, a symbol and an encoding that are none.
+            (Dropped::BadRange, doc(path, UTF8, &[occ(&[0, 5], SYM, 0)])),
+            (
+                Dropped::BadSymbol,
+                doc(path, UTF8, std::slice::from_ref(&not_utf8)),
+            ),
+            (Dropped::BadEncoding, doc(path, 9, &[])),
+        ]
+    };
+    let dropped = |odd: &[u8]| {
+        // Enough others that one bad document does not make the index stale.
+        let names: Vec<String> = (0..9).map(|i| format!("good{i}.go")).collect();
+        let mut files: Vec<(&str, &[u8])> =
+            names.iter().map(|n| (n.as_str(), &b"x\n"[..])).collect();
+        files.push(("a.go", b"func Open() {}\n"));
+        let mut docs: Vec<_> = names.iter().map(|n| doc(n, UTF8, &[])).collect();
+        docs.push(odd.to_vec());
+        let o = prepared(&Tree::new(&files), &[("x.scip", "", &index(&docs))]);
+        data(&o).dropped.clone()
+    };
+    for ((why, here), (_, gone)) in odd("a.go").into_iter().zip(odd("gone.go")) {
+        assert_eq!(dropped(&here), BTreeMap::from([(why, 1)]), "{why:?}");
+        let no_file = BTreeMap::from([(Dropped::NoFile, 1)]);
+        assert_eq!(dropped(&gone), no_file, "{why:?}");
+    }
+    // Nor does it count toward a stale index, however many there are.
+    let docs: Vec<_> = (0..20)
+        .map(|i| doc(&format!("gone{i}.go"), UTF8, &[occ(&[0, 5], SYM, 0)]))
+        .chain([def_in("a.go", SYM)])
+        .collect();
+    let o = prepared(&tree, &[("x.scip", "", &index(&docs))]);
+    assert_eq!(data(&o).dropped, BTreeMap::from([(Dropped::NoFile, 20)]));
 }
 
 #[test]
@@ -1073,6 +973,35 @@ fn a_commit_over_its_limit_is_remembered_with_its_refused_indexes() {
     fs::remove_file(&file).unwrap();
     file_indexes(&s, REPO, C1, &[("a.scip", "", b"no index")]);
     assert_eq!(refusal(&run(REPO, false).0), Refusal::NotAnIndex);
+}
+
+/// What is remembered of a commit over its limit is said of no other commit,
+/// and of no other listing of it.
+#[test]
+fn a_commit_over_its_limit_is_remembered_for_its_own_commit_and_listing_only() {
+    let (_d, s) = store();
+    let tree = two_libs();
+    let good = index(&[def_in("a.go", SYM)]);
+    for commit in [C1, C2] {
+        file_indexes(&s, REPO, commit, &[("x.scip", "", &good)]);
+    }
+    let limits = Limits {
+        commit_bytes: 1,
+        ..Limits::default()
+    };
+    let mut p = Preparer::with_limits(limits);
+    let over = Outcome::Refused(Refused::TooLarge(Vec::new()));
+    let (first, reads) = tree.prepare_with(&mut p, &s, REPO, C1);
+    assert_eq!((&first, reads), (&over, 1));
+    // The same indexes and files under another commit are looked at.
+    let (other, reads) = tree.prepare_with(&mut p, &s, REPO, C2);
+    assert_eq!((&other, reads), (&over, 1), "another commit");
+    // The same commit without the file comes to nothing, so to no refusal.
+    let without = Tree::new(&[("use.go", b"x.Open()\n")]);
+    let (o, _) = without.prepare_with(&mut p, &s, REPO, C1);
+    assert_eq!(data(&o).files, [], "another listing");
+    // Each is still remembered for itself.
+    assert_eq!(tree.prepare_with(&mut p, &s, REPO, C1), (over, 0));
 }
 
 /// A blob without an end, and what was read of it.
