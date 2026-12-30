@@ -174,6 +174,8 @@ pub const STAGING_DIR: &str = "scip-staging";
 /// started holds every lock of the one that starts it for a moment.
 const A_MOMENT: Duration = Duration::from_secs(1);
 
+const IN_USE: &str = "the staging directory is in use";
+
 /// Makes the second path a hard link to the first.
 type Link = fn(&Path, &Path) -> io::Result<()>;
 
@@ -338,6 +340,11 @@ impl Publisher {
         (*links, event)
     }
 
+    /// The index directory.
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// Write `prepared` into the staging directory, synced and under its name,
     /// and verify it there. `produced` is what it was made from. It waits for
     /// others that stage or clean up.
@@ -345,17 +352,47 @@ impl Publisher {
         if *lock(&self.links) == Links::Off {
             return Err(StageError::Off);
         }
-        let failed = |why: &dyn fmt::Display| {
-            let of = (&prepared.repo, &prepared.commit);
-            told(LogKind::Staged, format!("{:?} at {:?}: {why}", of.0, of.1))
-        };
         let staging = Staging::make(&self.dir, PUBLISH_WAIT)
-            .map_err(|e| StageError::Write(failed(&format!("{e:#}"))))?
-            .ok_or_else(|| StageError::Write(failed(&"the staging directory is in use")))?;
-        let written = prepared.write_file(&staging.path).map_err(|e| match &e {
-            WriteError::TooLarge => StageError::TooLarge(failed(&e)),
-            WriteError::Io(_) => StageError::Write(failed(&e)),
-        })?;
+            .map_err(|e| StageError::Write(not_staged(prepared, format!("{e:#}"))))?
+            .ok_or_else(|| StageError::Write(not_staged(prepared, IN_USE)))?;
+        self.stage_in(&staging, prepared, produced, &mut |_| true)
+    }
+
+    /// Hold the staging directory, to stage several commits. None when nothing
+    /// can be staged now, and what the operator is told of that: nothing when
+    /// links are off, which was told at the start.
+    pub(super) fn stager(&self) -> (Option<Stager<'_>>, Option<OperatorOnly>) {
+        // Known before the directory is held: whoever publishes meanwhile could
+        // not find it out.
+        let (links, event) = self.probed(PUBLISH_WAIT);
+        if links != Links::On {
+            return (None, event);
+        }
+        match Staging::make(&self.dir, PUBLISH_WAIT) {
+            Ok(Some(staging)) => {
+                let publisher = self;
+                (Some(Stager { publisher, staging }), None)
+            }
+            Ok(None) => (None, Some(told(LogKind::Staged, IN_USE))),
+            Err(e) => (None, Some(told(LogKind::Staged, format!("{e:#}")))),
+        }
+    }
+
+    fn stage_in(
+        &self,
+        staging: &Staging,
+        prepared: &Prepared,
+        produced: Produced,
+        has_room: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Staged, StageError> {
+        let failed = |why: &dyn fmt::Display| not_staged(prepared, why);
+        let written = prepared
+            .write_if(&staging.path, has_room)
+            .map_err(|e| match &e {
+                WriteError::TooLarge => StageError::TooLarge(failed(&e)),
+                WriteError::NoRoom => StageError::NoRoom,
+                WriteError::Io(_) => StageError::Write(failed(&e)),
+            })?;
         let row = Row::of(prepared, &written, produced);
         for file in row.distinct_files() {
             // It has replaced what an ended process left under the name.
@@ -432,6 +469,33 @@ impl Publisher {
     }
 }
 
+/// What the operator is told of a commit that was not staged.
+fn not_staged(prepared: &Prepared, why: impl fmt::Display) -> OperatorOnly {
+    let of = (&prepared.repo, &prepared.commit);
+    told(LogKind::Staged, format!("{:?} at {:?}: {why}", of.0, of.1))
+}
+
+/// The staging directory, held until this is dropped. Whoever publishes
+/// meanwhile leaves the staged files that it is done with to the next publish.
+pub(super) struct Stager<'p> {
+    publisher: &'p Publisher,
+    staging: Staging,
+}
+
+impl Stager<'_> {
+    /// As [`Publisher::stage`], if there `has_room` for a file of the size that
+    /// it is given: else [`StageError::NoRoom`], and nothing was written.
+    pub(super) fn stage(
+        &self,
+        prepared: &Prepared,
+        produced: Produced,
+        has_room: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Staged, StageError> {
+        let publisher = self.publisher;
+        publisher.stage_in(&self.staging, prepared, produced, has_room)
+    }
+}
+
 /// Why nothing was staged. What is to be said of it is for the operator, so it
 /// has no `Display` and is no `Error`, and `Debug` shows nothing:
 ///
@@ -446,6 +510,9 @@ pub enum StageError {
     Off,
     /// The prepared file would be too large: another try is of no use.
     TooLarge(OperatorOnly),
+    /// The caller had no room for it: only the [`preparer`](super::preparer)
+    /// sets a floor.
+    NoRoom,
     /// It could not be written.
     Write(OperatorOnly),
 }
@@ -529,6 +596,22 @@ impl Expected {
     pub fn recorded(of: &Recorded, view: View<'_>) -> Result<Option<Expected>, OperatorOnly> {
         Ok(of.row(view)?.map(|row| Expected { row }))
     }
+
+    /// As [`recorded`](Self::recorded), of a listing with this identity.
+    pub(super) fn recorded_of(
+        of: &Recorded,
+        repo: &str,
+        commit: &str,
+        listing: &[u8; 32],
+    ) -> Result<Option<Expected>, OperatorOnly> {
+        let row = of.row_of(repo, commit, listing)?;
+        Ok(row.map(|row| Expected { row }))
+    }
+
+    /// Whether the file was made from what the store has `now`.
+    pub(super) fn is_made_from(&self, now: &Produced) -> bool {
+        self.row.is_made_from(now)
+    }
 }
 
 impl fmt::Debug for Expected {
@@ -588,6 +671,17 @@ impl Request<'_> {
         self.asked.push(Asked {
             row: expected.row.clone(),
             is_current: expected.row.is_made_from(now),
+        });
+        self
+    }
+
+    /// Ask for a commit that is served, as it is, when the store cannot say what
+    /// it has now: an outage withdraws nothing. `expected` is what the serving
+    /// table [recorded](Expected::recorded), and nothing else.
+    pub(super) fn keep(mut self, expected: &Expected) -> Self {
+        self.asked.push(Asked {
+            row: expected.row.clone(),
+            is_current: true,
         });
         self
     }

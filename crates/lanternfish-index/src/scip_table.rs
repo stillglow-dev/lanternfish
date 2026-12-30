@@ -307,6 +307,12 @@ pub enum LogKind {
     Staging,
     /// A prepared file was staged, or why it was not.
     Staged,
+    /// Commits that the [`preparer`](super::preparer) did not prepare, or not
+    /// with all of their indexes, and why: a line for each.
+    NotPrepared,
+    /// The index store could not be looked at, or has nothing at all: what is
+    /// served stays.
+    StoreUnavailable,
 }
 
 impl LogKind {
@@ -324,6 +330,8 @@ impl LogKind {
             LogKind::ScipNotWritten => "scip_not_written",
             LogKind::Staging => "scip_staging",
             LogKind::Staged => "scip_staged",
+            LogKind::NotPrepared => "scip_not_prepared",
+            LogKind::StoreUnavailable => "scip_store_unavailable",
         }
     }
 }
@@ -1499,9 +1507,20 @@ impl Recorded {
     /// The row of `view` as it was given to be written; none when the table has
     /// none.
     pub(super) fn row(&self, view: View<'_>) -> Result<Option<Row>, OperatorOnly> {
+        self.row_of(view.repo, view.commit, &view.listing.identity)
+    }
+
+    /// As [`row`](Self::row), of the view of a listing with this identity.
+    pub(super) fn row_of(
+        &self,
+        repo: &str,
+        commit: &str,
+        listing: &[u8; 32],
+    ) -> Result<Option<Row>, OperatorOnly> {
+        let binding = prepared::binding(repo, commit, listing);
         let lookup = &self.lookup;
         let fault = |e: Fault| table_is(e.text());
-        let Some(row) = lookup.find(&binding_of(view)).map_err(fault)? else {
+        let Some(row) = lookup.find(&binding).map_err(fault)? else {
             lookup.unwritten().map_err(fault)?;
             return Ok(None);
         };
@@ -1520,7 +1539,12 @@ impl Recorded {
         };
         // After all was read, so it is of all that was.
         lookup.unwritten().map_err(fault)?;
-        Ok(Some(Row::new(view, files, produced)))
+        Ok(Some(Row {
+            binding,
+            of: (repo.to_string(), commit.to_string()),
+            files,
+            produced,
+        }))
     }
 }
 

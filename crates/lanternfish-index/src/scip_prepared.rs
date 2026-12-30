@@ -488,6 +488,10 @@ pub enum WriteError {
     /// dropped paths, or a path is over [`MAX_PATH_BYTES`]. Seen before any file is made.
     #[error("the prepared file would be too large")]
     TooLarge,
+    /// The caller has no room for a file of its size. Seen before any file is
+    /// made.
+    #[error("no room for the prepared file")]
+    NoRoom,
     /// No temporary file is left, unless it could not be removed. Under the
     /// final name there is nothing new, with one exception: when all that
     /// failed is the last step, the sync of the directory, the whole file is
@@ -620,12 +624,26 @@ impl Prepared {
     /// the name of its content: a temporary file, synced and renamed. A file
     /// that has the name already is replaced.
     pub fn write_file(&self, dir: &Path) -> Result<Written, WriteError> {
-        self.write_capped(dir, MAX_FILE_BYTES)
+        self.write_capped(dir, MAX_FILE_BYTES, &mut |_| true)
     }
 
-    /// As [`write_file`](Self::write_file), with a file of at most `cap`
-    /// bytes. The size is known before anything is written.
-    fn write_capped(&self, dir: &Path, cap: u64) -> Result<Written, WriteError> {
+    /// As [`write_file`](Self::write_file), if `has_room` for its size.
+    pub(super) fn write_if(
+        &self,
+        dir: &Path,
+        has_room: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Written, WriteError> {
+        self.write_capped(dir, MAX_FILE_BYTES, has_room)
+    }
+
+    /// As [`write_if`](Self::write_if), with a file of at most `cap` bytes.
+    /// The size is known before anything is written.
+    fn write_capped(
+        &self,
+        dir: &Path,
+        cap: u64,
+        has_room: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<Written, WriteError> {
         let mut files: BTreeMap<&str, Bound> = BTreeMap::new();
         for (i, (_, data)) in self.indexes.iter().enumerate() {
             for f in &data.files {
@@ -712,6 +730,9 @@ impl Prepared {
         };
         if header.file_len > cap {
             return Err(WriteError::TooLarge);
+        }
+        if !has_room(header.file_len) {
+            return Err(WriteError::NoRoom);
         }
 
         test_io_fault("scip_prepared_create")?;
@@ -1717,7 +1738,7 @@ mod tests {
         // The cap is on that very number, and is seen before the directory
         // is touched: this one does not even exist.
         let none = dir.path().join("none");
-        let capped = |dir: &Path, cap| p.write_capped(dir, cap);
+        let capped = |dir: &Path, cap| p.write_capped(dir, cap, &mut |_| true);
         assert!(matches!(
             capped(&none, written.bytes - 1),
             Err(WriteError::TooLarge)

@@ -6,7 +6,8 @@
 //! commit's files as a generation lists them. [`lookup`] says what a range
 //! of a file is defined by. [`prepared`] is the same data on disk, and
 //! [`table`] says which of those files serve which commits. [`publish`] puts
-//! both in place with a segment. Nothing is served yet.
+//! both in place with a segment. [`preparer`] decides what is prepared and
+//! asked for. Nothing is served yet.
 //!
 //! # What holds
 //!
@@ -68,12 +69,14 @@ use lanternfish_nav::scip::{
     self, DropReason, Lines, PositionEncoding, ScipDocument, ScipError, ScipLimits, TextEncoding,
     role,
 };
-use lanternfish_nav::scip_store::{DirStore, Found, ListedIndex, StoreError, Wait};
+use lanternfish_nav::scip_store::{self, DirStore, Found, ListedIndex, StoreError, Wait};
 use sha2::{Digest, Sha256};
 
 // Beside this file: this crate's sources are in one directory.
 #[path = "scip_prepared.rs"]
 pub mod prepared;
+#[path = "scip_preparer.rs"]
+pub mod preparer;
 #[path = "scip_publish.rs"]
 pub mod publish;
 #[path = "scip_table.rs"]
@@ -407,6 +410,9 @@ pub struct IndexReport {
 
 // --------------------------------------------------------------- preparing
 
+/// Reads a listed index whole, as [`scip_store::Commit::read`] does.
+type ReadIndex<'a> = dyn FnMut(&ListedIndex) -> Result<Option<Vec<u8>>, StoreError> + 'a;
+
 /// Everything one index's data depends on.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -487,6 +493,26 @@ impl Preparer {
         &mut self,
         store: &DirStore,
         view: View<'_>,
+        read_blob: impl FnMut(&BlobKey) -> anyhow::Result<R>,
+    ) -> Result<(Outcome, Report), PrepareError> {
+        let found = store.commit(view.repo, view.commit);
+        let filed = match found.map_err(PrepareError::Store)? {
+            Found::None => return Ok((Outcome::None, Report::default())),
+            Found::Waiting(w) => return Ok((Outcome::Waiting(w), Report::default())),
+            Found::Ready(c) => c,
+        };
+        let mut read_index = |index: &ListedIndex| filed.read(&index.name);
+        self.prepare_filed(&filed, view, &mut read_index, read_blob)
+    }
+
+    /// As [`prepare`](Self::prepare), of what the store gave for the commit:
+    /// `filed`, whose files `read_index` reads as [`scip_store::Commit::read`]
+    /// does. So the caller knows which manifest the data is of.
+    fn prepare_filed<R: Read>(
+        &mut self,
+        filed: &scip_store::Commit,
+        view: View<'_>,
+        read_index: &mut ReadIndex<'_>,
         mut read_blob: impl FnMut(&BlobKey) -> anyhow::Result<R>,
     ) -> Result<(Outcome, Report), PrepareError> {
         let most = self.limits.blob_bytes as u64;
@@ -497,14 +523,15 @@ impl Preparer {
             Ok(bytes)
         };
         let mut report = Report::default();
-        let outcome = self.outcome(store, view, &mut read, &mut report)?;
+        let outcome = self.outcome(filed, view, read_index, &mut read, &mut report)?;
         Ok((outcome, report))
     }
 
     fn outcome(
         &mut self,
-        store: &DirStore,
+        filed: &scip_store::Commit,
         view: View<'_>,
+        read_index: &mut ReadIndex<'_>,
         read_blob: &mut dyn FnMut(&BlobKey) -> anyhow::Result<Vec<u8>>,
         report: &mut Report,
     ) -> Result<Outcome, PrepareError> {
@@ -513,11 +540,6 @@ impl Preparer {
             commit,
             listing,
         } = view;
-        let filed = match store.commit(repo, commit).map_err(PrepareError::Store)? {
-            Found::None => return Ok(Outcome::None),
-            Found::Waiting(w) => return Ok(Outcome::Waiting(w)),
-            Found::Ready(c) => c,
-        };
         let key = CommitKey {
             repo: repo.to_string(),
             commit: commit.to_string(),
@@ -546,7 +568,7 @@ impl Preparer {
                 continue;
             }
             // One read: what is hashed here is what is decoded below.
-            let bytes = filed.read(&index.name).map_err(PrepareError::Store)?;
+            let bytes = read_index(index).map_err(PrepareError::Store)?;
             let whole = bytes.filter(|b| Sha256::digest(b)[..] == index.sha256);
             let Some(bytes) = whole else {
                 return Ok(Outcome::Waiting(Wait::NotWhole));

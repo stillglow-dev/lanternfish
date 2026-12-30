@@ -3,18 +3,24 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::fs;
-use std::io::Cursor;
+use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use common::{ref_at, repo_entry, tree_commit};
 use lanternfish_core::{BlobKey, Manifest, SkipRules};
 use lanternfish_index::SpikeEngine;
 use lanternfish_index::limits::BuildOpts;
-use lanternfish_index::scip::preparer::{Eligible, Pass, Served, StorePreparer};
-use lanternfish_index::scip::publish::{Published, Publisher, Request};
+use lanternfish_index::scip::preparer::{
+    Eligible, Pass, Served, StorePreparer, indexes_read_for_test,
+};
+use lanternfish_index::scip::publish::{Published, Publisher, Request, STAGING_DIR};
 use lanternfish_index::scip::table::{self, LogKind, LogRecord, Opened, Table};
-use lanternfish_index::scip::{Label, Listing, View};
+use lanternfish_index::scip::{Label, Limits, Listing, View};
 use lanternfish_index::snapshot::read_record;
 use lanternfish_index::update::update_with_scip;
 use lanternfish_nav::scip_store::DirStore;
@@ -92,6 +98,36 @@ impl Fx {
         );
     }
 
+    /// The commit's directory in the store.
+    fn filed(&self, at: At) -> PathBuf {
+        let repo = [A, B][at.0].replace('/', "%2F");
+        self.store.root().join(repo).join(self.commit(at))
+    }
+
+    /// The commits have an index, and are served with it.
+    fn served(&self, publisher: &Publisher, of: &[At]) {
+        for at in of {
+            self.file(*at, "tool");
+        }
+        let mut preparer = self.preparer(publisher);
+        let pass = preparer.pass(&self.eligible(of), &mut self.files());
+        whole(self.publish(quiet(pass)));
+        assert_eq!(self.labels(), of);
+    }
+
+    /// The files of its commits, for a pass.
+    fn files(&self) -> Files<'_> {
+        Files {
+            fx: self,
+            prepared: Vec::new(),
+            during: None,
+        }
+    }
+
+    fn preparer<'p>(&self, publisher: &'p Publisher) -> StorePreparer<'p> {
+        StorePreparer::new(self.store.clone(), publisher, 0)
+    }
+
     fn eligible(&self, of: &[At]) -> Vec<Eligible> {
         let each = of.iter().map(|at| Eligible {
             repo: [A, B][at.0].into(),
@@ -158,17 +194,30 @@ impl Fx {
 }
 
 /// The served commits' files.
-struct Files<'a>(&'a Fx);
+struct Files<'a> {
+    fx: &'a Fx,
+    /// The commits whose listing was asked for, in order.
+    prepared: Vec<At>,
+    /// Done once, while a commit is prepared.
+    during: Option<Box<dyn FnOnce() + 'a>>,
+}
 
 impl Served for Files<'_> {
     type Blob = Cursor<Vec<u8>>;
 
-    fn listing(&mut self, _: &Eligible) -> anyhow::Result<Listing> {
-        Ok(self.0.tree.listing.clone())
+    fn listing(&mut self, of: &Eligible) -> anyhow::Result<Listing> {
+        let repo = usize::from(of.repo == B);
+        let commits = &self.fx.commits[repo];
+        let n = commits.iter().position(|c| c.0 == of.commit).unwrap();
+        self.prepared.push((repo, n));
+        Ok(self.fx.tree.listing.clone())
     }
 
     fn blob(&mut self, _: &Eligible, id: &BlobKey) -> anyhow::Result<Self::Blob> {
-        Ok(Cursor::new(self.0.tree.blobs[id].clone()))
+        if let Some(during) = self.during.take() {
+            during();
+        }
+        Ok(Cursor::new(self.fx.tree.blobs[id].clone()))
     }
 }
 
@@ -204,10 +253,39 @@ fn whole(published: Published) {
     assert_eq!(events, [""; 0]);
 }
 
-/// The files in the staging directory.
+/// How many files are staged.
 fn staged(fx: &Fx) -> usize {
-    let staging = fx.dir.join(lanternfish_index::scip::publish::STAGING_DIR);
-    fs::read_dir(staging).map_or(0, |d| d.count())
+    fs::read_dir(fx.dir.join(STAGING_DIR)).map_or(0, |d| d.count())
+}
+
+/// The bytes of the files that are staged.
+fn staged_bytes(dir: &Path) -> u64 {
+    let entries = fs::read_dir(dir.join(STAGING_DIR)).into_iter().flatten();
+    entries.map(|e| e.unwrap().metadata().unwrap().len()).sum()
+}
+
+/// The kind and the text of each event.
+fn texts(events: &[LogRecord]) -> Vec<(LogKind, &str)> {
+    events.iter().map(|e| (e.kind, e.text())).collect()
+}
+
+/// The one event there is, of this kind and with `what` in its text.
+#[track_caller]
+fn one(events: &[LogRecord], kind: LogKind, what: &str) {
+    let texts = texts(events);
+    let is_it = texts.len() == 1 && texts[0].0 == kind && texts[0].1.contains(what);
+    assert!(is_it, "{texts:?}");
+}
+
+thread_local! {
+    static NO_LINKS: Cell<bool> = const { Cell::new(false) };
+}
+
+fn link(from: &Path, to: &Path) -> io::Result<()> {
+    match NO_LINKS.get() {
+        true => Err(io::Error::from_raw_os_error(libc::EPERM)),
+        false => fs::hard_link(from, to),
+    }
 }
 
 // ------------------------------------------------------------------- tests
@@ -218,10 +296,544 @@ fn a_pass_prepares_one_index_at_a_time_and_builds_the_request() {
     fx.file((0, 0), "a");
     fx.file((1, 0), "b");
     let publisher = start(&fx.dir);
-    let mut preparer = StorePreparer::new(fx.store.clone(), &publisher, 0);
-    let pass = preparer.pass(&fx.eligible(&[(0, 0), (1, 0), (1, 1)]), &mut Files(&fx));
+    let mut preparer = fx.preparer(&publisher);
+    let pass = preparer.pass(&fx.eligible(&[(0, 0), (1, 0), (1, 1)]), &mut fx.files());
     assert_eq!(staged(&fx), 2);
     whole(fx.publish(quiet(pass)));
     assert_eq!(fx.labels(), [(0, 0), (1, 0)]);
     assert_eq!(staged(&fx), 0);
+}
+
+/// One commit of each repository at a time: the first has three, the second
+/// one.
+#[test]
+fn repositories_are_prepared_in_turn() {
+    let fx = Fx::new();
+    let all = [(0, 0), (0, 1), (0, 2), (1, 0)];
+    for at in all {
+        fx.file(at, "tool");
+    }
+    let publisher = start(&fx.dir);
+    let mut files = fx.files();
+    // Given for two refs, one is prepared once.
+    let mut eligible = fx.eligible(&all);
+    eligible.extend(fx.eligible(&[(0, 0)]));
+    eligible[4].ref_name = "refs/heads/another".into();
+    let pass = fx.preparer(&publisher).pass(&eligible, &mut files);
+    assert_eq!(files.prepared, [(0, 0), (1, 0), (0, 1), (0, 2)]);
+    whole(fx.publish(quiet(pass)));
+    assert_eq!(fx.labels(), all);
+}
+
+/// The staging directory is held meanwhile, and no lock of the index.
+#[test]
+fn a_publish_can_run_while_a_pass_prepares() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    fx.file((0, 0), "tool");
+    let mut preparer = fx.preparer(&publisher);
+    let first = quiet(preparer.pass(&fx.eligible(&[(0, 0)]), &mut fx.files()));
+    fx.file((1, 0), "tool");
+    let mut files = fx.files();
+    files.during = Some(Box::new(|| {
+        let staging = fs::File::open(fx.dir.join(STAGING_DIR)).unwrap();
+        assert!(staging.try_lock().is_err());
+        whole(fx.publish(first));
+        assert_eq!(fx.labels(), [(0, 0)]);
+    }));
+    let pass = preparer.pass(&fx.eligible(&[(0, 0), (1, 0)]), &mut files);
+    assert!(files.during.is_none());
+    whole(fx.publish(quiet(pass)));
+    assert_eq!(fx.labels(), [(0, 0), (1, 0)]);
+    assert_eq!(staged(&fx), 0);
+}
+
+#[test]
+fn a_withdrawn_index_is_given_up_at_the_next_pass() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let both = fx.eligible(&[(0, 0), (1, 0)]);
+    fx.served(&publisher, &[(0, 0), (1, 0)]);
+    fs::remove_dir_all(fx.filed((0, 0))).unwrap();
+    let mut preparer = fx.preparer(&publisher);
+    whole(fx.publish(quiet(preparer.pass(&both, &mut fx.files()))));
+    assert_eq!(fx.labels(), [(1, 0)]);
+
+    // One that was staged and not yet published.
+    fx.file((0, 0), "tool");
+    drop(quiet(preparer.pass(&both, &mut fx.files())));
+    assert_eq!(staged(&fx), 1);
+    fs::remove_file(fx.filed((0, 0)).join("index.json")).unwrap();
+    // Of a publish that fails nothing is handed back: it is given up again.
+    let (events, request) = told(preparer.pass(&both, &mut fx.files()));
+    one(&events, LogKind::NotPrepared, "NoManifest");
+    drop(request);
+    let (_, request) = told(preparer.pass(&both, &mut fx.files()));
+    whole(fx.publish(request));
+    assert_eq!(staged(&fx), 0);
+    assert_eq!(fx.labels(), [(1, 0)]);
+}
+
+/// The request is of what the store has when it is made.
+#[test]
+fn what_changes_while_a_pass_prepares_is_not_asked_for() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let all = [(0, 0), (0, 1), (1, 0)];
+    fx.served(&publisher, &[(0, 0)]);
+    fx.file((0, 1), "tool");
+    fx.file((1, 0), "tool");
+    let mut files = fx.files();
+    files.during = Some(Box::new(|| {
+        fs::remove_dir_all(fx.filed((0, 0))).unwrap();
+        fx.file((0, 1), "another");
+    }));
+    let mut preparer = fx.preparer(&publisher);
+    whole(fx.publish(quiet(preparer.pass(&fx.eligible(&all), &mut files))));
+    assert_eq!(fx.labels(), [(1, 0)]);
+    let pass = preparer.pass(&fx.eligible(&all), &mut fx.files());
+    whole(fx.publish(quiet(pass)));
+    assert_eq!(fx.labels(), [(0, 1), (1, 0)]);
+}
+
+#[test]
+fn an_empty_index_list_withdraws() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    fx.served(&publisher, &[(0, 0), (1, 0)]);
+    fs::remove_file(fx.filed((0, 0)).join("x.scip")).unwrap();
+    file_indexes(&fx.store, A, fx.commit((0, 0)), &[]);
+    let both = fx.eligible(&[(0, 0), (1, 0)]);
+    let pass = fx.preparer(&publisher).pass(&both, &mut fx.files());
+    whole(fx.publish(quiet(pass)));
+    assert_eq!(fx.labels(), [(1, 0)]);
+}
+
+#[test]
+fn a_manifest_for_another_commit_is_refused() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let all = [(0, 0), (0, 1), (1, 0)];
+    fx.served(&publisher, &all);
+    let copy = |from: At, to: At| {
+        let manifest = fx.filed(from).join("index.json");
+        fs::copy(manifest, fx.filed(to).join("index.json")).unwrap();
+    };
+    copy((0, 1), (0, 0));
+    let mut preparer = fx.preparer(&publisher);
+    let (events, request) = told(preparer.pass(&fx.eligible(&all), &mut fx.files()));
+    one(&events, LogKind::NotPrepared, "another commit");
+    whole(fx.publish(request));
+    assert_eq!(fx.labels(), [(0, 1), (1, 0)]);
+    copy((1, 0), (0, 1));
+    let of = fx.eligible(&all[1..]);
+    let (events, request) = told(preparer.pass(&of, &mut fx.files()));
+    one(&events, LogKind::NotPrepared, "another repository");
+    whole(fx.publish(request));
+    assert_eq!(fx.labels(), [(1, 0)]);
+}
+
+/// By its serving row, also after a restart, and by what was staged when the
+/// publish failed.
+#[test]
+fn an_unchanged_commit_is_not_read_again() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let all = [(0, 0), (0, 1), (1, 0)];
+    fx.served(&publisher, &all[..2]);
+    drop(publisher);
+    let publisher = start(&fx.dir);
+    let mut preparer = fx.preparer(&publisher);
+    let before = indexes_read_for_test();
+    let mut files = fx.files();
+    whole(fx.publish(quiet(preparer.pass(&fx.eligible(&all), &mut files))));
+    assert_eq!((indexes_read_for_test(), files.prepared.len()), (before, 0));
+    assert_eq!(fx.labels(), all[..2]);
+
+    fx.file((1, 0), "tool");
+    fx.file((0, 0), "another");
+    drop(quiet(preparer.pass(&fx.eligible(&all), &mut files)));
+    assert_eq!(indexes_read_for_test(), before + 2);
+    let pass = preparer.pass(&fx.eligible(&all), &mut files);
+    assert_eq!(indexes_read_for_test(), before + 2);
+    assert_eq!(files.prepared, [(0, 0), (1, 0)]);
+    whole(fx.publish(quiet(pass)));
+    assert_eq!(fx.labels(), all);
+}
+
+/// A commit that is no longer given has no row, and nothing is said of it.
+#[test]
+fn a_commit_that_is_not_eligible_has_no_row() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    fx.served(&publisher, &[(0, 0), (1, 0)]);
+    let only = fx.eligible(&[(1, 0)]);
+    let pass = fx.preparer(&publisher).pass(&only, &mut fx.files());
+    whole(fx.publish(quiet(pass)));
+    assert_eq!(fx.labels(), [(1, 0)]);
+}
+
+const FLOOR: u64 = 1_000_000;
+
+/// A preparer on a disk that has `space` bytes, of which only what is staged
+/// takes any.
+fn on_disk<'p>(fx: &Fx, publisher: &'p Publisher, space: &Arc<AtomicU64>) -> StorePreparer<'p> {
+    let mut preparer = StorePreparer::new(fx.store.clone(), publisher, FLOOR);
+    let space = space.clone();
+    preparer.set_free_for_test(move |dir| {
+        Some(
+            space
+                .load(Ordering::SeqCst)
+                .saturating_sub(staged_bytes(dir)),
+        )
+    });
+    preparer
+}
+
+#[test]
+fn the_preparer_stops_above_the_disk_floor() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let all = [(0, 0), (0, 1), (0, 2), (1, 0)];
+    fx.served(&publisher, &all[..1]);
+    for at in &all[1..] {
+        fx.file(*at, "tool");
+    }
+    // They differ in nothing that takes room.
+    let serving = read_record(&fx.dir).unwrap().unwrap();
+    let files = fs::read_dir(fx.dir.join(serving.base.dir)).unwrap();
+    let mut files = files.map(|e| e.unwrap()).filter(|e| {
+        let name = e.file_name().into_string().unwrap();
+        name.ends_with(".lfprep")
+    });
+    let size = files.next().unwrap().metadata().unwrap().len();
+
+    let space = Arc::new(AtomicU64::new(FLOOR + size - 1));
+    let mut preparer = on_disk(&fx, &publisher, &space);
+    let mut pass = |most: usize| {
+        let mut files = fx.files();
+        let before = indexes_read_for_test();
+        let (events, request) = told(preparer.pass(&fx.eligible(&all), &mut files));
+        assert!(indexes_read_for_test() - before <= most as u64);
+        assert!(staged_bytes(&fx.dir) + FLOOR <= space.load(Ordering::SeqCst));
+        let left = events
+            .iter()
+            .map(|e| e.text().matches("disk_floor").count());
+        (left.sum::<usize>(), files.prepared, request)
+    };
+    // A byte too few for one. What is served stays.
+    let (left, _, request) = pass(1);
+    assert_eq!((left, staged(&fx)), (3, 0));
+    whole(fx.publish(request));
+    assert_eq!(fx.labels(), all[..1]);
+    // Room for one, and the next pass goes on with the others.
+    space.store(FLOOR + size, Ordering::SeqCst);
+    let (left, _, request) = pass(1);
+    assert_eq!((left, staged(&fx)), (2, 1));
+    let had = fx.labels().len();
+    whole(fx.publish(request));
+    assert_eq!(fx.labels().len(), had + 1);
+    space.store(FLOOR + 9 * size, Ordering::SeqCst);
+    let (left, prepared, request) = pass(2);
+    assert_eq!((left, prepared.len()), (0, 2));
+    whole(fx.publish(request));
+    assert_eq!(fx.labels(), all);
+}
+
+/// The one that did not fit is tried last. And free space that is not known is
+/// none.
+#[test]
+fn a_file_that_does_not_fit_does_not_keep_the_others_out() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let all = [(0, 0), (1, 0)];
+    fx.file((0, 0), "tool");
+    fx.file((1, 0), "tool");
+    let fits = Arc::new(Mutex::new(Some(FLOOR + 1)));
+    let mut preparer = StorePreparer::new(fx.store.clone(), &publisher, FLOOR);
+    let free = fits.clone();
+    preparer.set_free_for_test(move |_| *free.lock().unwrap());
+    for first in [(0, 0), (1, 0), (0, 0)] {
+        let mut files = fx.files();
+        let (events, _) = told(preparer.pass(&fx.eligible(&all), &mut files));
+        one(&events, LogKind::NotPrepared, "disk_floor");
+        assert_eq!(files.prepared, [first]);
+    }
+    *fits.lock().unwrap() = None;
+    let mut files = fx.files();
+    let (events, _) = told(preparer.pass(&fx.eligible(&all), &mut files));
+    one(&events, LogKind::NotPrepared, "disk_floor");
+    assert_eq!((files.prepared.len(), staged(&fx)), (0, 0));
+}
+
+/// The old file is of something that the store no longer has.
+#[test]
+fn a_changed_commit_below_the_disk_floor_loses_its_row() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let both = [(0, 0), (1, 0)];
+    fx.served(&publisher, &both);
+    fx.file((0, 0), "another");
+    let mut preparer = on_disk(&fx, &publisher, &Arc::new(AtomicU64::new(FLOOR)));
+    let (events, request) = told(preparer.pass(&fx.eligible(&both), &mut fx.files()));
+    one(&events, LogKind::NotPrepared, "disk_floor");
+    whole(fx.publish(request));
+    assert_eq!(fx.labels(), [(1, 0)]);
+}
+
+#[test]
+fn a_refused_index_costs_its_own_commit_only() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let all = [(0, 0), (0, 1), (1, 0)];
+    fx.file((1, 0), "tool");
+    // No index; and one whose bytes are not those of its manifest.
+    file_indexes(&fx.store, A, fx.commit((0, 0)), &[("x.scip", "", b"none")]);
+    fx.file((0, 1), "tool");
+    let path = fx.filed((0, 1)).join("x.scip");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&path, bytes).unwrap();
+    let mut preparer = fx.preparer(&publisher);
+    let (events, request) = told(preparer.pass(&fx.eligible(&all), &mut fx.files()));
+    let texts = texts(&events);
+    assert_eq!(texts.len(), 2);
+    for (what, why) in [((0, 0), "NotAnIndex"), ((0, 1), "NotWhole")] {
+        let is_it = |t: &&(LogKind, &str)| t.1.contains(fx.commit(what)) && t.1.contains(why);
+        assert_eq!(texts.iter().filter(is_it).count(), 1, "{texts:?}");
+    }
+    whole(fx.publish(request));
+    assert_eq!(fx.labels(), [(1, 0)]);
+
+    let mut small = Limits::default();
+    small.reader.index_bytes = 8;
+    let mut preparer = fx.preparer(&publisher);
+    preparer.set_limits_for_test(small);
+    fx.file((1, 0), "another");
+    let (events, _) = told(preparer.pass(&fx.eligible(&all[2..]), &mut fx.files()));
+    one(&events, LogKind::NotPrepared, "TooLarge");
+}
+
+/// Its repositories' directories are gone, as in a bucket that was emptied.
+#[test]
+fn an_empty_store_root_retracts_nothing() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let both = [(0, 0), (1, 0)];
+    let mut preparer = fx.preparer(&publisher);
+    // Nothing was ever there: in order.
+    whole(fx.publish(quiet(preparer.pass(&fx.eligible(&both), &mut fx.files()))));
+    fx.served(&publisher, &both);
+    for at in both {
+        fs::remove_dir_all(fx.filed(at).parent().unwrap()).unwrap();
+    }
+    let (events, request) = told(preparer.pass(&fx.eligible(&both), &mut fx.files()));
+    one(&events, LogKind::StoreUnavailable, "no repositories");
+    whole(fx.publish(request));
+    assert_eq!(fx.labels(), both);
+}
+
+/// Without its directory and without its marker; also when it goes while a
+/// commit is prepared, which is staged for a later pass then.
+#[test]
+fn an_unavailable_store_keeps_what_is_served() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let all = [(0, 0), (0, 1), (1, 0)];
+    fx.served(&publisher, &all[..2]);
+    let root = fx.store.root().to_path_buf();
+    let (marker, away) = (root.join(".lanternfish-store"), fx.t.path().join("away"));
+    let mut preparer = fx.preparer(&publisher);
+    let keeps = |preparer: &mut StorePreparer, files: &mut Files| {
+        let (events, request) = told(preparer.pass(&fx.eligible(&all), files));
+        one(&events, LogKind::StoreUnavailable, "store_unavailable");
+        whole(fx.publish(request));
+        assert_eq!(fx.labels(), all[..2]);
+    };
+    for from in [&root, &marker] {
+        fs::rename(from, &away).unwrap();
+        keeps(&mut preparer, &mut fx.files());
+        fs::rename(&away, from).unwrap();
+    }
+    fx.file((1, 0), "tool");
+    let mut files = fx.files();
+    files.during = Some(Box::new(|| fs::rename(&marker, &away).unwrap()));
+    keeps(&mut preparer, &mut files);
+    assert_eq!(staged(&fx), 1);
+    fs::rename(&away, &marker).unwrap();
+    let before = indexes_read_for_test();
+    whole(fx.publish(quiet(preparer.pass(&fx.eligible(&all), &mut fx.files()))));
+    assert_eq!(indexes_read_for_test(), before);
+    assert_eq!(fx.labels(), all);
+}
+
+/// The read hangs until the test lets it go; the clock passes the deadline
+/// then.
+#[test]
+fn a_hung_store_ends_the_pass_and_keeps_what_is_served() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let all = [(0, 0), (1, 0)];
+    fx.served(&publisher, &all[..1]);
+    fx.file((1, 0), "tool");
+    let (go, wait) = mpsc::channel::<()>();
+    let (hangs, wait) = (Arc::new(AtomicBool::new(true)), Mutex::new(wait));
+    let late = Arc::new(AtomicU64::new(0));
+    let mut preparer = fx.preparer(&publisher);
+    let (clock, seconds) = (late.clone(), late.clone());
+    let is_hung = hangs.clone();
+    let start = Instant::now();
+    preparer.set_reading_for_test(
+        move || start + Duration::from_secs(clock.load(Ordering::SeqCst)),
+        move || {
+            if is_hung.swap(false, Ordering::SeqCst) {
+                seconds.fetch_add(3600, Ordering::SeqCst);
+                wait.lock().unwrap().recv().unwrap();
+            }
+        },
+    );
+    // The second finds the read of the first still there.
+    for _ in 0..2 {
+        let (events, request) = told(preparer.pass(&fx.eligible(&all), &mut fx.files()));
+        one(&events, LogKind::StoreUnavailable, "took too long");
+        whole(fx.publish(request));
+        assert_eq!(fx.labels(), all[..1]);
+    }
+    go.send(()).unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    let request = loop {
+        let (events, request) = told(preparer.pass(&fx.eligible(&all), &mut fx.files()));
+        if events.is_empty() {
+            break request;
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    whole(fx.publish(request));
+    assert_eq!(fx.labels(), all);
+}
+
+/// Files that an ended process staged for commits that are not served now.
+fn leave_two(fx: &Fx) {
+    fx.file((0, 2), "tool");
+    fx.file((1, 2), "tool");
+    let publisher = start(&fx.dir);
+    let of = fx.eligible(&[(0, 2), (1, 2)]);
+    drop(quiet(fx.preparer(&publisher).pass(&of, &mut fx.files())));
+    assert_eq!(staged(fx), 2);
+}
+
+#[test]
+fn the_first_pass_over_the_whole_store_sweeps_leftovers() {
+    let fx = Fx::new();
+    leave_two(&fx);
+    let publisher = start(&fx.dir);
+    let of = fx.eligible(&[(0, 0)]);
+    let mut preparer = fx.preparer(&publisher);
+    // Its request was for the sweep, and is not published.
+    drop(quiet(preparer.pass(&of, &mut fx.files())));
+    whole(fx.publish(quiet(preparer.pass(&of, &mut fx.files()))));
+    assert_eq!(staged(&fx), 2);
+    let mut preparer = fx.preparer(&publisher);
+    whole(fx.publish(quiet(preparer.pass(&of, &mut fx.files()))));
+    assert_eq!(staged(&fx), 0);
+}
+
+#[test]
+fn a_pass_that_was_stopped_sweeps_nothing() {
+    let fx = Fx::new();
+    leave_two(&fx);
+    fx.file((0, 0), "tool");
+    let publisher = start(&fx.dir);
+    let of = fx.eligible(&[(0, 0)]);
+    let space = Arc::new(AtomicU64::new(FLOOR));
+    let mut preparer = on_disk(&fx, &publisher, &space);
+    let (events, request) = told(preparer.pass(&of, &mut fx.files()));
+    one(&events, LogKind::NotPrepared, "disk_floor");
+    whole(fx.publish(request));
+    assert_eq!(staged(&fx), 2);
+    let marker = fx.store.root().join(".lanternfish-store");
+    fs::remove_file(&marker).unwrap();
+    let (events, request) = told(preparer.pass(&of, &mut fx.files()));
+    one(&events, LogKind::StoreUnavailable, "store_unavailable");
+    whole(fx.publish(request));
+    assert_eq!(staged(&fx), 2);
+    // The first that is neither.
+    fs::write(&marker, b"").unwrap();
+    space.store(2 * FLOOR, Ordering::SeqCst);
+    whole(fx.publish(quiet(preparer.pass(&of, &mut fx.files()))));
+    assert_eq!(staged(&fx), 0);
+    assert_eq!(fx.labels(), [(0, 0)]);
+}
+
+#[test]
+fn what_a_publish_lost_is_prepared_again_first() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    let all = [(0, 0), (0, 1), (1, 0), (1, 1)];
+    fx.file((0, 0), "tool");
+    let mut preparer = fx.preparer(&publisher);
+    let first = quiet(preparer.pass(&fx.eligible(&all), &mut fx.files()));
+    let known = fs::read_dir(fx.dir.join(STAGING_DIR)).unwrap();
+    let known: Vec<_> = known.map(|e| e.unwrap().file_name()).collect();
+    drop(first);
+    fx.file((1, 1), "tool");
+    let request = quiet(preparer.pass(&fx.eligible(&all), &mut fx.files()));
+    // The file of the last commit is gone before it is published.
+    for e in fs::read_dir(fx.dir.join(STAGING_DIR)).unwrap() {
+        let e = e.unwrap();
+        if !known.contains(&e.file_name()) {
+            fs::remove_file(e.path()).unwrap();
+        }
+    }
+    let published = fx.publish(request);
+    assert!(published.repair.is_some());
+    assert_eq!(fx.labels(), [(0, 0)]);
+    preparer.after_publish(&published);
+    fx.file((0, 1), "tool");
+    fx.file((1, 0), "tool");
+    let mut files = fx.files();
+    let pass = preparer.pass(&fx.eligible(&all), &mut files);
+    assert_eq!(files.prepared, [(1, 1), (0, 1), (1, 0)]);
+    whole(fx.publish(quiet(pass)));
+    assert_eq!(fx.labels(), all);
+}
+
+/// Every row is lost, and no file: nothing is prepared again.
+#[test]
+fn what_lost_its_table_only_is_asked_for_again() {
+    let fx = Fx::new();
+    let (publisher, event) = Publisher::start_linking_with_for_test(&fx.dir, link);
+    assert!(event.is_none());
+    let both = [(0, 0), (1, 0)];
+    fx.served(&publisher, &both[..1]);
+    fx.file((1, 0), "tool");
+    let mut preparer = fx.preparer(&publisher);
+    let request = quiet(preparer.pass(&fx.eligible(&both), &mut fx.files()));
+    NO_LINKS.set(true);
+    let published = fx.publish(request);
+    NO_LINKS.set(false);
+    assert!(published.repair.is_some());
+    assert_eq!(fx.labels(), []);
+    preparer.after_publish(&published);
+    let before = indexes_read_for_test();
+    whole(fx.publish(quiet(preparer.pass(&fx.eligible(&both), &mut fx.files()))));
+    assert_eq!(indexes_read_for_test(), before);
+    assert_eq!(fx.labels(), both);
+}
+
+#[test]
+fn the_debug_text_of_a_pass_does_not_depend_on_its_commits() {
+    let fx = Fx::new();
+    let publisher = start(&fx.dir);
+    fx.file((0, 0), "tool");
+    let mut preparer = fx.preparer(&publisher);
+    let text = |preparer: &StorePreparer, pass: &Pass| format!("{preparer:?} {pass:?}");
+    let none = preparer.pass(&[], &mut fx.files());
+    let none = text(&preparer, &none);
+    let eligible = fx.eligible(&[(0, 0)]);
+    let one = preparer.pass(&eligible, &mut fx.files());
+    assert_eq!(text(&preparer, &one), none);
+    assert_eq!(none, "StorePreparer { .. } Pass { .. }");
+    assert_eq!(format!("{:?}", eligible[0]), "Eligible { .. }");
 }
